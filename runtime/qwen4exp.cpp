@@ -664,10 +664,16 @@ LmHeadLoraDevice upload_lm_head_lora(const LmHeadLora &lora, int64_t d, int64_t 
     static_assert(kLmHeadLoraMaxRank == kernels::kLogitsLoraMaxRank, "the loader's rank limit is the kernel's");
     lora.check_model(d, vocab, "the loaded model");
     LmHeadLoraDevice dev;
-    dev.rank = lora.rank, dev.scale = lora.scale, dev.fingerprint = lora.fingerprint;
+    dev.rank = lora.rank, dev.vocab = lora.vocab, dev.scale = lora.scale, dev.fingerprint = lora.fingerprint;
     dev.a_bf16 = DeviceBuffer<uint16_t>::from_host(lora.a_bf16, "lm_head.lora_A");
     dev.b_bf16 = DeviceBuffer<uint16_t>::from_host(lora.b_bf16, "lm_head.lora_B");
-    dev.bytes = (lora.a_bf16.size() + lora.b_bf16.size()) * sizeof(uint16_t);
+    // The whole-row delta reads B^T ([rank, vocab]): one coalesced read per rank j, shared by a tile of logits
+    // rows. The [vocab, rank] copy stays for the two-stage head's per-candidate gather.
+    std::vector<uint16_t> b_t((size_t)(lora.rank * lora.vocab));
+    for (int64_t id = 0; id < lora.vocab; ++id)
+        for (int64_t j = 0; j < lora.rank; ++j) b_t[(size_t)(j * lora.vocab + id)] = lora.b_bf16[(size_t)(id * lora.rank + j)];
+    dev.b_t_bf16 = DeviceBuffer<uint16_t>::from_host(b_t, "lm_head.lora_B^T");
+    dev.bytes = (lora.a_bf16.size() + lora.b_bf16.size() + b_t.size()) * sizeof(uint16_t);
     return dev;
 }
 
@@ -3996,7 +4002,7 @@ kernels::LogitsLora Qwen4ExpSession::lm_head_lora_rows(const void *h, int64_t ro
     const size_t need = (size_t)(kMaxLogits * l.rank);
     if (lora_z_.size() < need) lora_z_ = DeviceBuffer<float>(need, "lm_head LoRA z");
     kernels::linear_bf16w(h, l.a_bf16.get(), lora_z_.get(), rows, l.rank, m_.dims().d, m_.act(), Act::F32, stream_);
-    return {l.b_bf16.get(), lora_z_.get(), l.rank, l.scale};
+    return {l.b_bf16.get(), l.b_t_bf16.get(), l.vocab, lora_z_.get(), l.rank, l.scale};
 }
 
 std::vector<uint16_t> Qwen4ExpSession::capture_calibration_hidden_states(const std::vector<int32_t> &prompt_ids,
