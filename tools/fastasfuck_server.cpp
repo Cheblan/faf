@@ -547,7 +547,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
         lm_head_lora_key +
-        "+solo12";  // the solo verify grid covers 1..12 rows (suffix chains): older 1..8 caches recalibrate once
+        "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
 
     MtpHardwareProfile hw_prof;
     hw_prof.draft_step_ms = (float)settings.number("mtp-draft-ms");
@@ -671,8 +671,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                 // MTP chain's rows and the suffix chain's (suffix-draft-max 10 -> 11 rows) are measured, not extrapolated
                 const bool cal_cands = model.has_lm_head_2s();
                 const int64_t cal_valid = std::min<int64_t>((int64_t)tok.size(), model.dims().vocab);
-                const std::vector<int> kSoloNodes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-                std::vector<float> solo_grid(13, 0.0f);
+                const std::vector<int> kSoloNodes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+                std::vector<float> solo_grid(17, 0.0f);
                 for (int k : kSoloNodes) {
                     std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
                     std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};

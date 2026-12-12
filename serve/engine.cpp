@@ -24,8 +24,8 @@ namespace {
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 struct HwLatencyStats {
-    std::atomic<uint64_t> verify_count[16]{};
-    std::atomic<uint64_t> verify_time_ns[16]{};
+    std::atomic<uint64_t> verify_count[Engine::HwLatencyReport::kRows]{};
+    std::atomic<uint64_t> verify_time_ns[Engine::HwLatencyReport::kRows]{};
     std::atomic<uint64_t> draft_count{0};
     std::atomic<uint64_t> draft_time_ns{0};
 };
@@ -368,7 +368,7 @@ void Engine::dispatch_locked() {
 
 Engine::HwLatencyReport Engine::hw_latency_report() const {
     HwLatencyReport rep;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < HwLatencyReport::kRows; ++i) {
         rep.verify_counts[i] = g_hw_stats.verify_count[i].load(std::memory_order_relaxed);
         const uint64_t ns = g_hw_stats.verify_time_ns[i].load(std::memory_order_relaxed);
         rep.verify_ms[i] = rep.verify_counts[i] > 0 ? ((double)ns / 1e6 / (double)rep.verify_counts[i]) : 0.0;
@@ -380,7 +380,7 @@ Engine::HwLatencyReport Engine::hw_latency_report() const {
 }
 
 void Engine::reset_hw_latency_stats() {
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < HwLatencyReport::kRows; ++i) {
         g_hw_stats.verify_count[i].store(0, std::memory_order_relaxed);
         g_hw_stats.verify_time_ns[i].store(0, std::memory_order_relaxed);
     }
@@ -1911,7 +1911,11 @@ void Engine::run(Job &job, Slot &sl) {
                 }
 
                 float P_cum = 1.0f;
-                OnlineMtpLut::DraftObs lut_obs[kMtpMaxDraft]{};
+                // The observation array covers the whole draft range the LUT models (kMaxK = 15, matching
+                // mtp-draft 1..15), not kMtpMaxDraft (4): that constant only buckets mtp_reject_at. A shorter array
+                // silently stopped crediting steps >= 4, leaving their cells on the cold prior and decaying P_cum
+                // far faster than the real acceptance, which walled every chain at k = 5.
+                OnlineMtpLut::DraftObs lut_obs[OnlineMtpLut::kMaxK]{};
                 size_t lut_obs_n = 0;
 
                 for (int64_t step = 0; step < steps; ++step) {
@@ -2031,7 +2035,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
 
                         ids.push_back(d);
-                        if (lut_obs_n < (size_t)kMtpMaxDraft) {
+                        if (lut_obs_n < (size_t)OnlineMtpLut::kMaxK) {
                             lut_obs[lut_obs_n++] = {static_cast<int>(step), lut_bin};
                         }
                         P_cum = P_cum_next;
@@ -2043,7 +2047,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                         if (delta_logits < required_margin) break;
                         ids.push_back(d);
-                        if (is_auto_lut && lut_obs_n < (size_t)kMtpMaxDraft) {
+                        if (is_auto_lut && lut_obs_n < (size_t)OnlineMtpLut::kMaxK) {
                             lut_obs[lut_obs_n++] = {static_cast<int>(step), lut_bin};
                         }
                     }
@@ -2060,7 +2064,7 @@ void Engine::run(Job &job, Slot &sl) {
                         ids, k + 1, cands, n_valid, masks_for(std::vector<int32_t>(ids.begin() + 1, ids.end())));
                     const auto t_v1 = std::chrono::steady_clock::now();
                     const uint64_t ns_v = std::chrono::duration_cast<std::chrono::nanoseconds>(t_v1 - t_v0).count();
-                    if (k + 1 < 16) {
+                    if (k + 1 < HwLatencyReport::kRows) {
                         g_hw_stats.verify_time_ns[k + 1].fetch_add(ns_v, std::memory_order_relaxed);
                         g_hw_stats.verify_count[k + 1].fetch_add(1, std::memory_order_relaxed);
                     }

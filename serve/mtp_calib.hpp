@@ -150,6 +150,10 @@ public:
     static constexpr float kLeviathanPriorTrials = 3.5f;
     static constexpr float kGamma = 0.995f;
     static constexpr float kSeenGamma = 0.99f;
+    // A (regime, step) cell needs this much seen weight before its empirical bins replace the optimistic
+    // fallback. Without it, one weak observation on the first pass could pin a deep step forever: the gate breaks
+    // before observe_seen runs, so a doomed step never gathers more samples.
+    static constexpr float kMinSeen = 8.0f;
     static constexpr float kProbMin = 0.01f;
     static constexpr float kProbMax = 0.995f;
 

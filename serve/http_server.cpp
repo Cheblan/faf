@@ -2197,7 +2197,12 @@ void HttpServer::routes() {
 
     auto handle_set_mtp = [this](const httplib::Request &req, httplib::Response &res) {
         if (req.has_param("margin")) engine_.set_mtp_margin(std::stof(req.get_param_value("margin")));
-        if (req.has_param("draft")) engine_.set_mtp_draft(std::stoll(req.get_param_value("draft")));
+        if (req.has_param("draft")) {
+            // Clamp to the platform's 1..kMaxK (matching the config's own 1..15): the LUT indexes steps up to
+            // kMaxK - 1, and a larger value would alias every deeper step onto the last cell.
+            const long long d = std::stoll(req.get_param_value("draft"));
+            engine_.set_mtp_draft(std::clamp<long long>(d, 1, OnlineMtpLut::kMaxK));
+        }
         if (req.has_param("escalating_margin")) {
             const std::string v = req.get_param_value("escalating_margin");
             engine_.set_mtp_escalating_margin(v == "1" || v == "on" || v == "true");
@@ -2236,7 +2241,7 @@ void HttpServer::routes() {
         b.set("draft_count", json::Value::integer((int64_t)rep.draft_count));
         json::Value v_ms = json::Value::array();
         json::Value v_cnt = json::Value::array();
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < Engine::HwLatencyReport::kRows; ++i) {
             v_ms.push(json::Value::number(rep.verify_ms[i]));
             v_cnt.push(json::Value::integer((int64_t)rep.verify_counts[i]));
         }

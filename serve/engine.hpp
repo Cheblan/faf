@@ -872,8 +872,11 @@ public:
     void set_mtp_hw_profile(const MtpHardwareProfile &p) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_hw_profile = p; }
 
     struct HwLatencyReport {
-        double verify_ms[16]{};
-        uint64_t verify_counts[16]{};
+        // Verify rows seen: T = k + 1 for k drafts, and a full mtp-draft=15 chain verifies 16 rows. 25 matches the
+        // backend's max_verify_rows (kMaxLogits = 24) so the histogram never drops a real run.
+        static constexpr int kRows = 25;
+        double verify_ms[kRows]{};
+        uint64_t verify_counts[kRows]{};
         double draft_ms = 0.0;
         uint64_t draft_count = 0;
     };
