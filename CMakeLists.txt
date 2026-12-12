@@ -290,6 +290,11 @@ target_link_libraries(strix_serve_model PUBLIC strix_serve strix_model)
 add_executable(check_stream_calls tools/check_stream_calls.cpp)
 target_link_libraries(check_stream_calls PRIVATE strix_serve)
 
+add_executable(test_token_mask tools/test_token_mask.cpp)
+target_link_libraries(test_token_mask PRIVATE strix_serve)
+add_executable(bench_token_mask tools/bench_token_mask.cpp)
+target_link_libraries(bench_token_mask PRIVATE strix_serve)
+
 add_executable(test_online_mtp_lut tools/test_online_mtp_lut.cpp)
 target_link_libraries(test_online_mtp_lut PRIVATE strix_serve)
 add_executable(test_leviathan_sampler tools/test_leviathan_sampler.cpp)
@@ -413,6 +418,7 @@ add_custom_target(tests DEPENDS
     check_stream_calls
     test_online_mtp_lut
     test_leviathan_sampler
+    test_token_mask
     test_vocab_filter
     test_prompt_cache
     test_slot_lru
