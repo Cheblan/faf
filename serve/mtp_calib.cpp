@@ -242,6 +242,9 @@ std::optional<MtpCalibratedProfile> load_cached_profile(
                 res.hw.solo_verify_latencies.push_back(static_cast<float>(item.as_double("grid_item")));
             }
         }
+        // The fingerprint's "+solo16" segment is what invalidates older grids; this is only the indexing floor
+        // (get_verify_cost reads [1] and [4], the startup log prints 1 and 4). A 9-point grid still extrapolates
+        // correctly, so do not reject it here.
         if (res.hw.solo_verify_latencies.size() < 9) return std::nullopt;
 
         const json::Value *acc = prof->find("acceptance_model");
@@ -371,7 +374,10 @@ void OnlineMtpLut::reset() {
                     : std::clamp(bin_mid * step_decay * kRegimeScale[r], 0.05f, 0.98f);
                 cells_[r][k][b].hits = prior_trials * p0;
                 cells_[r][k][b].trials = prior_trials;
-                seen_bins_[r][k][b] = 0.25f;
+                // No seen mass: expected_option_value falls back to the optimistic estimate until the step has
+                // kMinSeen of real observations. A pre-seeded uniform distribution made the fallback unreachable
+                // and priced every unseen step as if 8/16 bins had already rejected it.
+                seen_bins_[r][k][b] = 0.0f;
             }
             recompute_pava_locked(r, k);
         }
@@ -463,7 +469,7 @@ float OnlineMtpLut::expected_option_value(int regime, int64_t step, float p_cum,
         total += w;
         ev_sum += w * std::max(0.0f, p_cum * tau_global * prob_mono_[r][k][b] - delta_verify);
     }
-    return (total > 1e-6f) ? (ev_sum / total) : std::max(0.0f, p_cum * tau_global - delta_verify);
+    return (total >= kMinSeen) ? (ev_sum / total) : std::max(0.0f, p_cum * tau_global - delta_verify);
 }
 
 void OnlineMtpLut::update(int regime, const DraftObs* obs, size_t count, int accepted, bool ended_or_cut) {
