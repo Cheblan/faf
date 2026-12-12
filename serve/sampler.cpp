@@ -53,7 +53,7 @@ const float *Sampler::penalized_row(const float *logits, std::vector<float> &scr
     if (gen_counts_.empty()) return logits;
     scratch.assign(logits, logits + n_valid_);
     for (const auto &[id, count] : gen_counts_)
-        scratch[(size_t)id] = apply_penalty(logits[id], count);
+        if (id >= 0 && id < n_valid_) scratch[(size_t)id] = apply_penalty(logits[id], count);
     return scratch.data();
 }
 
@@ -654,7 +654,17 @@ int32_t Sampler::sample_all(const float *logits, float *out_margin) {
     return cand_[at - 1].second;
 }
 
+TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k) {
+    return compute_logprob_impl(l, r, chosen_id, top_k, pen_buf_);
+}
+
 TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k) const {
+    std::vector<float> scratch;
+    return compute_logprob_impl(l, r, chosen_id, top_k, scratch);
+}
+
+TokenLogprob Sampler::compute_logprob_impl(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k,
+                                         std::vector<float> &scratch) const {
     STRIX_CHECK(l.cands == 0, "Sampler::compute_logprob: requires full logits row");
     STRIX_CHECK(r >= 0 && r < l.rows, "Sampler::compute_logprob: row ", r, " of ", l.rows);
     STRIX_CHECK(l.full.size() == (size_t)(l.rows * l.row), "Sampler::compute_logprob: ", l.full.size(),
@@ -664,7 +674,6 @@ TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t cho
     STRIX_CHECK(chosen_id >= 0 && chosen_id < n, "Sampler::compute_logprob: chosen_id ", chosen_id,
                 " out of range [0, ", n, ")");
     // Apply history once, before the max, log-sum-exp and optional top-logprobs scans.
-    std::vector<float> scratch;
     const float *logits = penalized_row(l.full.data() + r * l.row, scratch);
     const Top2 t = top2(logits, n);
     STRIX_CHECK(!t.nan, "Sampler::compute_logprob: NaN logit(s) in row ", r);

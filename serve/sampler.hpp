@@ -153,6 +153,8 @@ public:
 
     // Exact log-softmax logprob for `chosen_id` and top `top_k` tokens from full logits row `r` (respecting active
     // penalties at the current gen_counts_ state). Requires l.cands == 0.
+    // Decode reuses sample()'s penalty buffer. Const callers keep independent scratch for concurrent reads.
+    TokenLogprob compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k);
     TokenLogprob compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k) const;
 
 private:
@@ -163,6 +165,8 @@ private:
     std::vector<double> probs_;
     std::vector<float> pen_buf_;
     std::unordered_map<int32_t, int32_t> gen_counts_;
+    TokenLogprob compute_logprob_impl(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k,
+                                     std::vector<float> &scratch) const;
     const float *penalized_row(const float *logits, std::vector<float> &scratch) const;
     float apply_penalty(float logit, int32_t count) const;
     float penalize(int32_t id, float logit) const;

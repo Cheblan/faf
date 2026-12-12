@@ -502,7 +502,7 @@ int main() {
         adjusted.full[stride] = 2;  // ties id 80
         adjusted.full[stride + 64] = -2.75f;
         adjusted.full[stride + 130] = 1.25f;
-        Sampler ref(SamplingParams{}, n);
+        const Sampler ref(SamplingParams{}, n);
         auto check = [&](const LogitRows &expected) {
             for (int k : {0, 2, 5}) {
                 const auto a = s.compute_logprob(rows, 1, 64, k);
@@ -515,6 +515,17 @@ int main() {
         };
         check(adjusted);
         STRIX_CHECK(s.sample(rows, 1) == 0, "greedy must keep the lower id on a penalty tie");
+        // Reuse sample()'s scratch for a different row and history, then return to the original row.
+        auto other = rows;
+        other.full[stride + 80] = 4;
+        s.observe(80);
+        const Sampler &reader = s;
+        const auto fresh = reader.compute_logprob(other, 1, 80, 1);
+        const auto reused = s.compute_logprob(other, 1, 80, 1);
+        STRIX_CHECK(reused.logprob == fresh.logprob && reused.top.size() == 1 && reused.top[0].id == 0,
+                    "logprobs must refresh both logits and penalties");
+        adjusted.full[stride + 80] = 0.25f;
+        check(adjusted);
         s.reset_history();
         check(rows);
         STRIX_CHECK(rows.full[stride] == 6 && rows.full[stride + 64] == -1, "input row modified");
