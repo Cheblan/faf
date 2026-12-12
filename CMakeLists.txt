@@ -359,6 +359,14 @@ target_link_libraries(measure_verify_curve PRIVATE strix_serve_model)
 add_executable(test_linear_q6 tools/test_linear_q6.cpp)
 target_link_libraries(test_linear_q6 PRIVATE strix_kernels strix_formats)
 
+# Dense GEMV row-count sweep at the served verify shapes (cold cache), every row against its own single-row launch.
+add_executable(bench_linear_m tools/bench_linear_m.cpp)
+target_link_libraries(bench_linear_m PRIVATE strix_kernels strix_formats strix_runtime)
+
+# MoE ungrouped vs grouped at fixed routing uniqueness (cold MALL before every launch).
+add_executable(bench_moe_uniq tools/bench_moe_uniq.cpp)
+target_link_libraries(bench_moe_uniq PRIVATE strix_kernels strix_formats strix_runtime)
+
 add_executable(test_q8_experts tools/test_q8_experts.cpp)
 target_link_libraries(test_q8_experts PRIVATE strix_kernels strix_formats strix_runtime)
 

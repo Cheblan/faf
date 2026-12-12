@@ -97,9 +97,11 @@ constexpr int32_t kVisionImageTokenId = 248056;
 // An LM-head LoRA on the device (runtime/lm_head_lora.hpp; shared with Qwen4MoeModel): rank 0 = none.
 struct LmHeadLoraDevice {
     int64_t rank = 0;
+    int64_t vocab = 0;              // LM head rows (the [ids, rank] and [rank, ids] copies' id count)
     float scale = 0.0f;             // the adapter's factor times the configured strength
     DeviceBuffer<uint16_t> a_bf16;  // lora_A [rank, d]
-    DeviceBuffer<uint16_t> b_bf16;  // lora_B [vocab, rank]
+    DeviceBuffer<uint16_t> b_bf16;  // lora_B [vocab, rank]: the two-stage head's gathered candidates
+    DeviceBuffer<uint16_t> b_t_bf16;  // lora_B^T [rank, vocab]: the whole rows' delta (kernels/logits_lora.hip)
     size_t bytes = 0;
     uint64_t fingerprint = 0;       // LmHeadLora::fingerprint
 };
