@@ -328,6 +328,10 @@ add_executable(test_log tools/test_log.cpp)
 target_link_libraries(test_log PRIVATE strix_serve)
 add_executable(test_think_nudge tools/test_think_nudge.cpp)
 target_link_libraries(test_think_nudge PRIVATE strix_serve)
+# render_chat's Qwen4 variant, host only: the effort line, thinking off, the system message as the second
+# system block behind the tools preamble, preserve_thinking trimming, tool-result ordering.
+add_executable(test_chat_template tools/test_chat_template.cpp)
+target_link_libraries(test_chat_template PRIVATE strix_serve)
 # The Anthropic Messages translation (request -> chat body, events -> SSE), host only: test_anthropic_api [tokenizer.json].
 add_executable(test_anthropic_api tools/test_anthropic_api.cpp)
 target_link_libraries(test_anthropic_api PRIVATE strix_serve)
@@ -423,6 +427,7 @@ add_custom_target(tests DEPENDS
     test_prompt_cache
     test_slot_lru
     test_arbiter_prefill
+    test_chat_template
     test_server_config
     test_think_nudge
     test_responses_api
