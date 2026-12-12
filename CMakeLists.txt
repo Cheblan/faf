@@ -416,6 +416,7 @@ add_custom_target(tests DEPENDS
     check_stream_calls
     test_online_mtp_lut
     test_leviathan_sampler
+    test_token_mask
     test_vocab_filter
     test_prompt_cache
     test_slot_lru
