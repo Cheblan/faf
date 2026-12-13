@@ -609,6 +609,8 @@ public:
     KvPagePool &kv_pool() { return *kv_pool_; }
     int64_t kv_pool_free_pages() const { return kv_pool_->free_pages(); }
     int64_t kv_pool_total_pages() const { return kv_pool_->total_pages(); }
+    bool kv_tail_page_shared(int seq) const;
+    int64_t kv_private_pages(int seq) const;
     int64_t probe_shared_prefix(const std::vector<int32_t> &tokens, int64_t max_tokens) const;
     bool publish_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t pos);
     bool restore_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t n_pages);

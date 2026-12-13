@@ -262,6 +262,8 @@ public:
     void restore_snapshot(int slot) override;
     int64_t kv_pool_free_pages() const override { return be().kv_pool_free_pages(); }
     int64_t kv_pool_total_pages() const override { return be().kv_pool_total_pages(); }
+    bool kv_tail_page_shared() const override;
+    int64_t kv_private_pages() const override;
     int64_t probe_shared_prefix(const std::vector<int32_t> &tokens, int64_t max_tokens) const override {
         return be().probe_shared_prefix(tokens, max_tokens);
     }

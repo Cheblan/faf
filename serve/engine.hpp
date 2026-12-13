@@ -402,6 +402,16 @@ public:
     // Paged KV pool prefix sharing & capacity queries.
     virtual int64_t kv_pool_free_pages() const { return 0; }
     virtual int64_t kv_pool_total_pages() const { return 0; }
+    virtual bool kv_tail_page_shared() const { return kv_tail_page_shared(0); }
+    virtual int64_t kv_private_pages() const { return kv_private_pages(0); }
+    virtual bool kv_tail_page_shared(int seq) const {
+        (void)seq;
+        return false;
+    }
+    virtual int64_t kv_private_pages(int seq) const {
+        (void)seq;
+        return 0;
+    }
     virtual int64_t probe_shared_prefix(const std::vector<int32_t> &tokens, int64_t max_tokens) const {
         (void)tokens;
         (void)max_tokens;
@@ -969,7 +979,7 @@ private:
     // the two snapshot slots and the prompt cache (restoring / importing / resetting as needed). src: where the
     // state came from (ResumeSource) - the live session, a VRAM snapshot, a prompt cache tier, or nothing.
     int64_t resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t id, int &src, bool allow_shared = true);
-    bool ensure_kv_pages_for(Slot &sl, int64_t target_tokens);
+    bool ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot = false);
     // Logs where the prompt left the state it shared the most with (the live session before resume_point, or a
     // prompt cache entry) when that cost >= kResumeLossReportTokens of prefill (serve/resume_loss.hpp).
     // Writes the finished request's tokens and MTP steps to options_.capture_dir (serve/capture.hpp); logs, never

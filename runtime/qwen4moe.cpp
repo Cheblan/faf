@@ -985,6 +985,20 @@ int64_t Qwen4MoeSession::probe_shared_prefix(const std::vector<int32_t> &tokens,
     return 0;
 }
 
+bool Qwen4MoeSession::kv_tail_page_shared(int seq) const {
+    if (seq < 0 || seq >= n_slots() || !kv_pool_) return false;
+    const Qwen4MoeSeqState &sq = *seqs_[(size_t)seq];
+    if (sq.pos <= 0 || (sq.pos & kKvPageMask) == 0) return false;
+    const size_t cur_page = (size_t)(sq.pos >> kKvPageShift);
+    if (cur_page >= sq.block_table.size()) return false;
+    return kv_pool_->is_page_shared(sq.block_table[cur_page]);
+}
+
+int64_t Qwen4MoeSession::kv_private_pages(int seq) const {
+    if (seq < 0 || seq >= n_slots() || !kv_pool_) return 0;
+    return kv_pool_->count_private_pages(seqs_[(size_t)seq]->block_table);
+}
+
 bool Qwen4MoeSession::publish_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t pos) {
     if (seq < 0 || seq >= n_slots() || pos < kKvPageSize || (pos & kKvPageMask) != 0) return false;
     if ((int64_t)tokens.size() < pos) return false;

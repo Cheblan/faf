@@ -180,6 +180,14 @@ public:
     void restore_snapshot(int slot) override { restore_snapshot(0, slot); }
     int64_t kv_pool_free_pages() const override { return session_ ? session_->kv_pool_free_pages() : 0; }
     int64_t kv_pool_total_pages() const override { return session_ ? session_->kv_pool_total_pages() : 0; }
+    bool kv_tail_page_shared() const override { return kv_tail_page_shared(0); }
+    int64_t kv_private_pages() const override { return kv_private_pages(0); }
+    bool kv_tail_page_shared(int seq) const override {
+        return session_ ? session_->kv_tail_page_shared(seq) : false;
+    }
+    int64_t kv_private_pages(int seq) const override {
+        return session_ ? session_->kv_private_pages(seq) : 0;
+    }
     int64_t probe_shared_prefix(const std::vector<int32_t> &tokens, int64_t max_tokens) const override {
         return session_ ? session_->probe_shared_prefix(tokens, max_tokens) : 0;
     }

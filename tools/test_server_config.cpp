@@ -289,12 +289,14 @@ void test_literal_tags_auto() {
                 "--help lists literal-tags as auto|on|off");
 
 #ifdef STRIX_SOURCE_DIR
+    STRIX_CHECK(d.integer("chunk") == 8192, "default chunk must be 8192, got ", d.integer("chunk"));
     for (const char *f : {"/deploy/fastasfuck-server.conf", "/deploy/fastasfuck-server.qwen3.8-flash-next.conf",
                           "/deploy/fastasfuck-server.qwen4-35b-a3b.conf"}) {
         ServerSettings dep(fastasfuck_server_options("/tmp/models"));
         dep.load_file(std::string(STRIX_SOURCE_DIR) + f);
         STRIX_CHECK(dep.setting("literal-tags").value == "auto", f, " must ship literal-tags = auto, has '",
                     dep.setting("literal-tags").value, "'");
+        STRIX_CHECK(dep.integer("chunk") == 8192, f, " must ship chunk = 8192, got ", dep.integer("chunk"));
     }
 #endif
     std::printf("  [PASS] test_literal_tags_auto\n");

@@ -61,6 +61,8 @@ public:
     void retain_page(int32_t pid);
     void release_page(int32_t pid);
     int32_t refcount(int32_t pid) const;
+    bool is_page_shared(int32_t pid) const { return refcount(pid) > 1; }
+    int64_t count_private_pages(const std::vector<int32_t> &block_table) const;
     int64_t cached_pages() const;
 
     // Prefix sharing (complete pages only; pages are immutable while indexed).
