@@ -280,6 +280,15 @@ int32_t KvPagePool::refcount(int32_t pid) const {
     return refcount_[(size_t)pid];
 }
 
+int64_t KvPagePool::count_private_pages(const std::vector<int32_t> &block_table) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t n = 0;
+    for (int32_t pid : block_table) {
+        if (pid >= 0 && pid < total_pages_ && refcount_[(size_t)pid] == 1) ++n;
+    }
+    return n;
+}
+
 uint64_t KvPagePool::hash_page(uint64_t prev_hash, const int32_t *tokens) {
     uint64_t h = prev_hash != 0 ? prev_hash : 0x9e3779b97f4a7c15ULL;
     for (int64_t i = 0; i < kKvPageSize; ++i) {

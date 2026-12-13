@@ -399,6 +399,12 @@ target_link_libraries(test_ablit PRIVATE strix_serve_model)
 add_executable(test_kv_page_pool tools/test_kv_page_pool.cpp)
 target_link_libraries(test_kv_page_pool PRIVATE strix_kernels strix_formats strix_runtime)
 
+add_executable(test_kv_eviction tools/test_kv_eviction.cpp)
+target_link_libraries(test_kv_eviction PRIVATE strix_serve)
+
+add_executable(test_moe_hybrid tools/test_moe_hybrid.cpp)
+target_link_libraries(test_moe_hybrid PRIVATE strix_kernels strix_formats strix_runtime)
+
 add_executable(bench_ht4 tools/bench_ht4.cpp)
 target_link_libraries(bench_ht4 PRIVATE strix_kernels strix_formats strix_runtime)
 
@@ -438,6 +444,8 @@ add_custom_target(tests DEPENDS
     test_logits_lora
     test_ablit
     test_kv_page_pool
+    test_kv_eviction
+    test_moe_hybrid
 )
 
 

@@ -55,10 +55,10 @@ __global__ void __launch_bounds__(kInvThreads)
     float ss[kH] = {0.f};
     const float w[kH] = {w_in[t * kH + 0], w_in[t * kH + 1], w_in[t * kH + 2], w_in[t * kH + 3]};
 
+    __shared__ float red[kH][kInvThreads];
     if constexpr (sizeof(T) == 2) {
-        if ((d & 7) == 0 && reinterpret_cast<uintptr_t>(y) % 16 == 0) {
+        if ((d & 7) == 0 && reinterpret_cast<uintptr_t>(y) % 16 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0) {
             __shared__ __attribute__((aligned(16))) uint16_t smem[kH][2048];
-            __shared__ float red[kH][kInvThreads];
             const int tid = (int)threadIdx.x;
             for (int64_t j0 = 0; j0 < d; j0 += 2048) {
                 const int valid = (int)((d - j0) < 2048 ? (d - j0) : 2048);
@@ -111,8 +111,6 @@ __global__ void __launch_bounds__(kInvThreads)
             return;
         }
     }
-
-    __shared__ float red[kH][kInvThreads];
     for (int64_t j = threadIdx.x; j < d; j += kInvThreads) {
         const float yv = to_f32(y[t * d + j]);
 #pragma unroll

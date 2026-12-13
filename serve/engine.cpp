@@ -606,11 +606,23 @@ std::string Engine::fatal_error() const {
     return fatal_;
 }
 
-bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens) {
+bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot) {
     if (sl.be->kv_pool_total_pages() <= 0 || target_tokens <= 0) return true;
     const int64_t cur_pages = ((int64_t)sl.seq.size() + runtime::kKvPageSize - 1) / runtime::kKvPageSize;
     const int64_t want_pages = (target_tokens + runtime::kKvPageSize - 1) / runtime::kKvPageSize;
-    const int64_t need_new = want_pages - cur_pages;
+    auto compute_need = [&]() -> int64_t {
+        if (replace_slot) {
+            // import_state(..., from = 0) frees this slot's private pages first, while shared pages (refcount > 1)
+            // stay pinned by other slots or the prefix index and do not return to free_pages.
+            const int64_t freed_if_reset = sl.be->kv_private_pages();
+            return std::max<int64_t>(0, want_pages - freed_if_reset);
+        }
+        int64_t n = std::max<int64_t>(0, want_pages - cur_pages);
+        // Appending or branching onto an incomplete shared tail page CoW-allocates 1 new page.
+        if (target_tokens > (int64_t)sl.seq.size() && sl.be->kv_tail_page_shared()) n += 1;
+        return n;
+    };
+    int64_t need_new = compute_need();
     if (need_new <= 0) return true;
 
     std::unique_lock<std::mutex> lock(mu_);
@@ -634,6 +646,11 @@ bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens) {
             evict->evict_requested = true;
             cv_.notify_all();
             cv_.wait(lock, [&] { return stop_ || !evict->evict_requested; });
+            // Recompute outside mu_: evicting a sibling slot may drop refcount on sl's shared pages to 1.
+            lock.unlock();
+            need_new = compute_need();
+            lock.lock();
+            if (need_new <= 0) return true;
             continue;
         }
         if (stats_.busy <= 1 || now >= deadline) return false;
@@ -689,7 +706,7 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
     // In the prompt cache (RAM, else disk), if it covers more.
     if (cache_) {
         const int64_t dn = dn_cache;
-        if (dn > best && ensure_kv_pages_for(sl, dn)) {
+        if (dn > best && ensure_kv_pages_for(sl, dn, /*replace_slot=*/true)) {
             const double t0 = now_s();
             size_t bytes = 0;
             bool ram = false;

@@ -952,6 +952,18 @@ void SeqBackend::restore_snapshot(int slot) {
     arb_.run(seq_, GpuArbiter::Kind::Call, [&] { arb_.backend().restore_snapshot(seq_, slot); });
 }
 
+bool SeqBackend::kv_tail_page_shared() const {
+    bool shared = false;
+    arb_.run_concurrent(seq_, true, [&] { shared = arb_.backend().kv_tail_page_shared(seq_); });
+    return shared;
+}
+
+int64_t SeqBackend::kv_private_pages() const {
+    int64_t n = 0;
+    arb_.run_concurrent(seq_, true, [&] { n = arb_.backend().kv_private_pages(seq_); });
+    return n;
+}
+
 bool SeqBackend::publish_shared_prefix(const std::vector<int32_t> &tokens, int64_t pos) {
     bool ok = false;
     arb_.run(seq_, GpuArbiter::Kind::Call, [&] { ok = arb_.backend().publish_shared_prefix(seq_, tokens, pos); });

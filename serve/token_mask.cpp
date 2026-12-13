@@ -55,6 +55,8 @@ TokenMasker::TokenMasker(const Tokenizer &tokenizer, int32_t mask_rows) : mask_r
             path.push_back(static_cast<uint32_t>(edges_.size()));
             edges_.push_back({-1, 0, static_cast<uint16_t>(d), static_cast<uint8_t>(bytes[d])});
         }
+        STRIX_CHECK(edges_.back().id == -1, "TokenMasker: duplicate byte string for token ", id, " and ",
+                    edges_.back().id);
         edges_.back().id = id;  // Tokenizer guarantees unique byte strings, sorted prefixes come first.
     }
     close_to(0);

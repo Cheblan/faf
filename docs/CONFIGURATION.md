@@ -112,7 +112,7 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
-| `chunk` | `Int` | `1` to `16384` | `4096` | Solo prefill quantum in tokens. Matches the RDNA 3.5 compute saturation knee (40 CUs / 20 WGPs), maximizing GEMM bandwidth. |
+| `chunk` | `Int` | `1` to `16384` | `8192` | Solo prefill quantum in tokens. Matches the RDNA 3.5 compute saturation knee (40 CUs / 20 WGPs), maximizing GEMM bandwidth. |
 | `chunk-shared` | `Int` | `0` to `16384` | `1024` | Prefill quantum used when another slot is actively decoding. Prevents inter-token latency (ITL) freezes on active agent turns while maintaining high MoE expert saturation. `0` = always full chunk. |
 | `prefill-yield` | `Int` | `1` to `16` | `2` | Number of decode verify batches executed between exclusive `chunk-shared` prefill chunks while other slots are actively decoding (`1` = yield after every decode batch, `2` = higher prefill throughput with bounded ITL). |
 
@@ -253,7 +253,7 @@ kv-cache = q8
 rope-yarn-factor = 1
 
 # --- Prefill Scheduling (Pareto Saturation Knee) ---
-chunk = 4096
+chunk = 8192
 chunk-shared = 1024
 
 # --- Compute Precision ---
@@ -341,7 +341,7 @@ kv-cache = q8
 rope-yarn-factor = 1
 
 # --- Prefill Scheduling (Pareto Saturation Knee) ---
-chunk = 4096
+chunk = 8192
 chunk-shared = 1024
 
 # --- Compute Precision ---

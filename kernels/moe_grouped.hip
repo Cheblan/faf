@@ -84,7 +84,9 @@ __device__ inline void load_x_chunk(const uint16_t *x, int64_t off, float (&v)[K
 // Workspace layout (int32): header [n_tiles, S, E, n_wtiles], offsets [E + 2] (bucket b's slots at slots[offsets[b]
 // .. offsets[b+1]); bucket E = invalid ids), slots [S], tile_bucket [Tmax], tile_start [Tmax] (R-slot tiles, the
 // FP32 kernels), wtile_bucket [WTmax], wtile_start [WTmax] (kMoeWmmaTileRows-slot tiles, the WMMA kernels),
-// xtile_bucket [XTmax], xtile_start [XTmax] (kMoeWmmaWideRows-slot tiles, MoeMath::WmmaF16Wide), then n_xtiles.
+// xtile_bucket [XTmax], xtile_start [XTmax] (kMoeWmmaWideRows-slot tiles, MoeMath::WmmaF16Wide), n_xtiles,
+// and hybrid tail/wide tile lists (htile_bucket/htile_start, hxtile_bucket/hxtile_start, n_htiles, n_hxtiles)
+// used exclusively when WmmaF16Wide256 dispatches both wide and narrow tail kernels together.
 constexpr int RW = kMoeWmmaTileRows, RX = kMoeWmmaWideRows;
 struct RouteLayout {
     int64_t S, E, Tmax, WTmax, XTmax;
@@ -97,7 +99,13 @@ struct RouteLayout {
     __host__ __device__ int64_t xtile_bucket() const { return wtile_start() + WTmax; }
     __host__ __device__ int64_t xtile_start() const { return xtile_bucket() + XTmax; }
     __host__ __device__ int64_t n_xtiles() const { return xtile_start() + XTmax; }
-    __host__ __device__ int64_t ints() const { return n_xtiles() + 1; }
+    __host__ __device__ int64_t htile_bucket() const { return n_xtiles() + 1; }
+    __host__ __device__ int64_t htile_start() const { return htile_bucket() + WTmax; }
+    __host__ __device__ int64_t hxtile_bucket() const { return htile_start() + WTmax; }
+    __host__ __device__ int64_t hxtile_start() const { return hxtile_bucket() + XTmax; }
+    __host__ __device__ int64_t n_htiles() const { return hxtile_start() + XTmax; }
+    __host__ __device__ int64_t n_hxtiles() const { return n_htiles() + 1; }
+    __host__ __device__ int64_t ints() const { return n_hxtiles() + 1; }
 };
 __host__ __device__ inline RouteLayout route_layout(int64_t S, int64_t E) {
     const int64_t Tmax = S <= 0 ? 0 : (S < S / R + E + 2 ? S : S / R + E + 2);
@@ -145,7 +153,7 @@ __device__ int block_exclusive_scan(int v, int *buf, int *total) {
 // order, an atomic minimum) is what err reports.
 __global__ void __launch_bounds__(kRouteThreads)
     moe_route_kernel(const int32_t *ids, int64_t S, int64_t E, int64_t Tmax, int64_t WTmax, int64_t XTmax, int32_t *ws,
-                     uint32_t *err, bool hybrid) {
+                     uint32_t *err) {
     __shared__ int cnt[kRouteThreads], cursor[kRouteThreads], buf[kRouteThreads];
     __shared__ int first_bad;
     const int t = threadIdx.x;
@@ -169,31 +177,36 @@ __global__ void __launch_bounds__(kRouteThreads)
     const int start = block_exclusive_scan(count, buf, &total_slots);
     const int tiles = (count + R - 1) / R;
     const int tile0 = block_exclusive_scan(tiles, buf, &total_tiles);
-    int total_wtiles;
-    const int full = count / RX, rem = count % RX;
-    const int wtiles = hybrid ? ((rem > 0 && rem <= RW) ? 1 : 0) : ((count + RW - 1) / RW);
+    int total_wtiles, total_xtiles, total_htiles, total_hxtiles;
+    const int wtiles = (count + RW - 1) / RW;
     const int wtile0 = block_exclusive_scan(wtiles, buf, &total_wtiles);
-    int total_xtiles;
-    const int xtiles = hybrid ? (full + (rem > RW ? 1 : 0)) : ((count + RX - 1) / RX);
+    const int xtiles = (count + RX - 1) / RX;
     const int xtile0 = block_exclusive_scan(xtiles, buf, &total_xtiles);
+    const int full = count / RX, rem = count % RX;
+    const int htiles = (rem > 0 && rem <= RW) ? 1 : 0;
+    const int htile0 = block_exclusive_scan(htiles, buf, &total_htiles);
+    const int hxtiles = full + (rem > RW ? 1 : 0);
+    const int hxtile0 = block_exclusive_scan(hxtiles, buf, &total_hxtiles);
     int32_t *offsets = ws + 4, *slots = offsets + E + 2, *tile_bucket = slots + S, *tile_start = tile_bucket + Tmax;
     int32_t *wtile_bucket = tile_start + Tmax, *wtile_start = wtile_bucket + WTmax;
     int32_t *xtile_bucket = wtile_start + WTmax, *xtile_start = xtile_bucket + XTmax;
+    int32_t *htile_bucket = xtile_start + XTmax + 1, *htile_start = htile_bucket + WTmax;
+    int32_t *hxtile_bucket = htile_start + WTmax, *hxtile_start = hxtile_bucket + XTmax;
     if (owner) {
         offsets[t] = start;
         cursor[t] = start;
         for (int i = 0; i < tiles; ++i) tile_bucket[tile0 + i] = t, tile_start[tile0 + i] = start + i * R;
-        if (hybrid) {
-            if (wtiles) wtile_bucket[wtile0] = t, wtile_start[wtile0] = start + full * RX;
-        } else {
-            for (int i = 0; i < wtiles; ++i) wtile_bucket[wtile0 + i] = t, wtile_start[wtile0 + i] = start + i * RW;
-        }
+        for (int i = 0; i < wtiles; ++i) wtile_bucket[wtile0 + i] = t, wtile_start[wtile0 + i] = start + i * RW;
         for (int i = 0; i < xtiles; ++i) xtile_bucket[xtile0 + i] = t, xtile_start[xtile0 + i] = start + i * RX;
+        if (htiles) htile_bucket[htile0] = t, htile_start[htile0] = start + full * RX;
+        for (int i = 0; i < hxtiles; ++i) hxtile_bucket[hxtile0 + i] = t, hxtile_start[hxtile0 + i] = start + i * RX;
     }
     if (t == 0) {
         ws[0] = total_tiles, ws[1] = (int32_t)S, ws[2] = (int32_t)E, ws[3] = total_wtiles;
         offsets[E + 1] = total_slots;
         xtile_start[XTmax] = total_xtiles;  // n_xtiles
+        hxtile_start[XTmax] = total_htiles;  // n_htiles
+        hxtile_start[XTmax + 1] = total_hxtiles;  // n_hxtiles
     }
     __syncthreads();
     for (int64_t s = t; s < S; s += kRouteThreads) {
@@ -398,7 +411,8 @@ __device__ inline f16x2 bf16_bits_to_f16x2(uint16_t b) { return wmma_bf16_bits_t
 template <typename T, int G, bool COMBINE, int TR, bool SWI = false, bool XH = false, int BITS = 4, bool P16 = false>
 __global__ void __launch_bounds__(kWmmaThreads)
     grouped_wmma_f16_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
-                            const int32_t *ws, int64_t A, int64_t N, int64_t K, T *y, float *partial, bool pbf16) {
+                            const int32_t *ws, int64_t A, int64_t N, int64_t K, T *y, float *partial, bool pbf16,
+                            bool hybrid_tail = false) {
     static_assert(TR == RW || TR == 16, "WMMA tile rows: 64 or 16");
     static_assert(!(SWI && COMBINE), "SwiGLU fuses into the gather only");
     static_assert(!XH || ((COMBINE || SWI) && sizeof(T) == 2), "XH: the down's x / the SwiGLU gather's h, BF16 path");
@@ -427,12 +441,14 @@ __global__ void __launch_bounds__(kWmmaThreads)
     uint16_t *sw = smem.k.sw, *mw = smem.k.mw;
     float *ub = smem.ub;
     __shared__ int64_t xoff[TR], ooff[TR];
-    const int32_t S = ws[1], E = ws[2], n_tiles = ws[3];
+    const int32_t S = ws[1], E = ws[2];
+    const RouteLayout L = route_layout(S, E);
+    const int32_t n_tiles = hybrid_tail ? ws[L.n_htiles()] : ws[3];
     const int64_t tile = blockIdx.y;
     if (tile >= n_tiles) return;  // uniform per block, before any barrier
-    const RouteLayout L = route_layout(S, E);
     const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
-    const int32_t *tile_bucket = slots + S + 2 * L.Tmax, *tile_start = tile_bucket + L.WTmax;
+    const int32_t *tile_bucket = ws + (hybrid_tail ? L.htile_bucket() : L.wtile_bucket());
+    const int32_t *tile_start = ws + (hybrid_tail ? L.htile_start() : L.wtile_start());
     const int32_t bucket = tile_bucket[tile], st = tile_start[tile];
     const int total_rows = min(RW, offsets[bucket + 1] - st);
     // SWI: n0 is the block's first h column j0 and rows_w its h columns; otherwise its first and count of output columns.
@@ -680,9 +696,10 @@ __global__ void __launch_bounds__(kWmmaThreads)
     const int32_t S = ws[1], E = ws[2];
     const RouteLayout L = route_layout(S, E);
     const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
-    const int32_t *xtile_bucket = slots + S + 2 * L.Tmax + 2 * L.WTmax, *xtile_start = xtile_bucket + L.XTmax;
+    const int32_t *xtile_bucket = ws + L.xtile_bucket();
+    const int32_t *xtile_start = ws + L.xtile_start();
     const int64_t tile = blockIdx.y;
-    if (tile >= xtile_start[L.XTmax]) return;  // n_xtiles; uniform per block, before any barrier
+    if (tile >= ws[L.n_xtiles()]) return;  // uniform per block, before any barrier
     const int32_t bucket = xtile_bucket[tile], st = xtile_start[tile];
     const int rows = min(TR, offsets[bucket + 1] - st), nt = (rows + 15) / 16;
     constexpr int kCols = SWI ? kHalf : kWmmaBN;
@@ -825,7 +842,8 @@ __global__ void __launch_bounds__(kWmmaThreads)
 template <typename T, int G, bool COMBINE, bool SWI, bool XH = false, int BITS = 4, bool P16 = false>
 __global__ void __launch_bounds__(kWmmaThreads)
     grouped_wmma_f16_wide256_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
-                                    const int32_t *ws, int64_t A, int64_t N, int64_t K, T *y, float *partial, bool pbf16) {
+                                    const int32_t *ws, int64_t A, int64_t N, int64_t K, T *y, float *partial,
+                                    bool pbf16, bool use_hybrid = false) {
     static_assert(!(SWI && COMBINE), "SwiGLU fuses into the gather only");
     static_assert(!XH || ((COMBINE || SWI) && sizeof(T) == 2), "XH: the down's x / the SwiGLU gather's h, BF16 path");
     static_assert(BITS == 4 || BITS == 5 || BITS == 8, "grouped_wmma_f16_wide256_kernel: Q4/Q5/Q8");
@@ -840,9 +858,10 @@ __global__ void __launch_bounds__(kWmmaThreads)
     const int32_t S = ws[1], E = ws[2];
     const RouteLayout L = route_layout(S, E);
     const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
-    const int32_t *xtile_bucket = slots + S + 2 * L.Tmax + 2 * L.WTmax, *xtile_start = xtile_bucket + L.XTmax;
+    const int32_t *xtile_bucket = ws + L.xtile_bucket();
+    const int32_t *xtile_start = ws + L.xtile_start();
     const int64_t tile = blockIdx.y;
-    if (tile >= xtile_start[L.XTmax]) return;  // n_xtiles; uniform per block, before any barrier
+    if (tile >= ws[L.n_xtiles()]) return;  // uniform per block, before any barrier
     const int32_t bucket = xtile_bucket[tile], st = xtile_start[tile];
     const int rows = min(TR, offsets[bucket + 1] - st), nt = (rows + 15) / 16;
     constexpr int kCols = SWI ? BW / 2 : BW;
@@ -1366,18 +1385,18 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
         auto go = [&](auto p16_c) {
             constexpr bool P16 = decltype(p16_c)::value;
             switch (w.G) {
-                case 32: grouped_wmma_f16_wide256_kernel<T, 32, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-                case 64: grouped_wmma_f16_wide256_kernel<T, 64, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-                default: grouped_wmma_f16_wide256_kernel<T, 128, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
+                case 32: grouped_wmma_f16_wide256_kernel<T, 32, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, use_hybrid); break;
+                case 64: grouped_wmma_f16_wide256_kernel<T, 64, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, use_hybrid); break;
+                default: grouped_wmma_f16_wide256_kernel<T, 128, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, use_hybrid); break;
             }
             if (use_hybrid) {
                 const int64_t per_block_w = SWI ? kWmmaBN / 2 : kWmmaBN;
-                const int64_t w_tiles_cap = rl.WTmax < E ? rl.WTmax : E;
+                const int64_t w_tiles_cap = rl.WTmax < (E + 1) ? rl.WTmax : (E + 1);
                 dim3 grid_w((unsigned)((cols + per_block_w - 1) / per_block_w), (unsigned)w_tiles_cap);
                 switch (w.G) {
-                    case 32: grouped_wmma_f16_kernel<T, 32, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-                    case 64: grouped_wmma_f16_kernel<T, 64, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-                    default: grouped_wmma_f16_kernel<T, 128, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
+                    case 32: grouped_wmma_f16_kernel<T, 32, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, true); break;
+                    case 64: grouped_wmma_f16_kernel<T, 64, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, true); break;
+                    default: grouped_wmma_f16_kernel<T, 128, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, true); break;
                 }
             }
         };
@@ -1462,10 +1481,9 @@ void moe_group_routes(const int32_t *ids, int64_t M, int64_t A, int64_t E, void 
                 M, ", A = ", A, ", E = ", E, " (A 1..64, E 1..", kMoeMaxExperts, ", M*A <= ", kMoeMaxSlots, ")");
     STRIX_CHECK(ws_bytes >= moe_route_workspace_bytes(M, A, E), fn, ": workspace of ", ws_bytes, " bytes, needs ",
                 moe_route_workspace_bytes(M, A, E));
-    const bool use_hybrid = E >= 512 && M >= kWideMinMGather;
     const RouteLayout L = route_layout(M, A, E);
     moe_route_kernel<<<1, kRouteThreads, 0, stream>>>(ids, L.S, E, L.Tmax, L.WTmax, L.XTmax, static_cast<int32_t *>(ws),
-                                                      err, use_hybrid);
+                                                      err);
     STRIX_HIP_CHECK_LAUNCH(fn, " M=", M, " A=", A, " E=", E);
 }
 
