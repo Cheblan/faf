@@ -215,6 +215,7 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 | `think-nudge-min-tokens` | `Int` | `1024` to `16777216` | `3072` | Minimum thinking tokens generated before cycle detection activates. |
 | `think-nudge-wording` | `Text` | `commit`, `decide` | `commit` | Guidance prompt wording: `commit` (*"... commit to the most promising approach now"*) or `decide` (*"... state my decision and the exact next command"*). |
 | `think-end-guard` | `OnOff` | `on`, `off` | `on` | Prevents turn finalization if `<think>` or `<tool_call>` blocks remain open. |
+| `text-end-guard` | `OnOff` | `on`, `off` | `on` | Prevents turn finalization *in the answer text* while the message could not have ended there: the last line is a heading with nothing under it, an unclosed inline code span, or a sentence cut at a `,` `:` `;` `(` `[` `{`. Bounded to 12 vetoes per turn, so a model that genuinely finished can still stop. Counts up as `strix_agg_text_end_blocked_total` in `/metrics`, and `text_end_blocked` appears in a response's `strix` extension. |
 | `think-close-on-call` | `OnOff` | `on`, `off` | `on` | Automatically injects `</think>` before an opened `<tool_call>` if the model initiates a call inside reasoning. |
 | `literal-tags` | `OnOff` | `on`, `off` | `on` | Treats tag strings as literal text unless immediately preceded by a newline (guards against hallucinated formatting tags). **Set `off` for `Qwen4-35B-A3B`**, which natively emits `</think><tool_call>` without a leading newline. |
 | `uncensor` | `OnOff` | `on`, `off` | `off` | Runtime refusal-direction projection. Loads `uncensor_spec.json` + `uncensor_direction.st` from the model directory, else falls back to `presets/qwen-uncensor-think/` (Qwen 3.8 Flash Next) or `presets/qwen4-35b-a3b-uncensor/` (Qwen4-35B-A3B). |
@@ -301,6 +302,7 @@ thinking-cap = 0
 thinking-cap-grace = 256
 think-nudge = on
 think-end-guard = on
+text-end-guard = on             # no stop in the answer text at a heading / open code span / a comma
 literal-tags = off              # Qwen4-35B-A3B natively emits '</think><tool_call>' without a leading newline
 think-close-on-call = on
 think-nudge-rate = 0.25
@@ -389,6 +391,7 @@ thinking-cap = 0
 thinking-cap-grace = 256
 think-nudge = on
 think-end-guard = on
+text-end-guard = on
 literal-tags = on
 think-close-on-call = on
 think-nudge-rate = 0.25

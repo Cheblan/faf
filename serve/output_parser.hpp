@@ -88,6 +88,10 @@ public:
     int64_t reasoning_tokens() const { return reasoning_tokens_; }
     bool in_reasoning() const { return phase_ == Phase::Reasoning; }
     bool in_call() const { return phase_ == Phase::Call; }  // between <tool_call> and its </tool_call>
+    bool in_content() const { return phase_ == Phase::Content; }  // the think block closed and no call open
+    // The text channel's last bytes, kept for the engine's end-of-turn guard: it asks whether the message the model
+    // is writing could end here, and the answer is in the line it stopped on (serve/engine.cpp::ends_message).
+    std::string_view content_tail() const { return content_tail_; }
     bool after_newline() const { return after_newline_; }  // the last token fed ended in '\n' (or none was fed yet)
     int64_t tool_calls() const { return tool_calls_; }
     bool dropped_partial_call() const { return dropped_call_; }
@@ -115,6 +119,10 @@ private:
     int32_t think_end_, call_begin_, call_end_;
     enum class Phase { Reasoning, Content, Call } phase_;
     Channel reasoning_{OutputEvent::Kind::Reasoning, {}, {}, false}, content_{OutputEvent::Kind::Content, {}, {}, false};
+    // The content channel's last bytes, newest last, never trimmed: white space at the end is what a heading or an
+    // open code span looks like once it is cut off. kContentTail bytes are more than the guard's last line needs.
+    static constexpr size_t kContentTail = 512;
+    std::string content_tail_;
     std::string call_body_;
     // A streamed call: where in call_body_ it is, what it waits for (Header: "<function="; FnName: the function's
     // name; Next: a parameter or "</function>"; Name: a parameter's name; Value: its value; Done: nothing but white

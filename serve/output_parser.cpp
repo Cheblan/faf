@@ -163,6 +163,12 @@ OutputParser::OutputParser(const Tokenizer &tok, Config cfg)
 
 void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputEvent> &out, bool *stopped) {
     c.bytes += bytes;
+    if (c.kind == OutputEvent::Kind::Content) {
+        // The whole text is not kept, only what a judge of "is this the end?" reads: one append and, past twice the
+        // window, one erase. Every path the text takes (chunked, byte-level, held back by a stop string) comes here.
+        content_tail_ += bytes;
+        if (content_tail_.size() > kContentTail * 2) content_tail_.erase(0, content_tail_.size() - kContentTail);
+    }
     const size_t n = whole_chars(c.bytes);
     // Byte tokens sampled out of UTF-8 order (seen at T 1.0: a lead byte, then ASCII) become U+FFFD - as a byte-level
     // tokenizer's decode does - instead of failing the request at the first decode below.

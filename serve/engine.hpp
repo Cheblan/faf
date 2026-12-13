@@ -580,6 +580,14 @@ constexpr const char *kThinkingStop =
 // tokenize as "engine" + ".cpp", so the dot never ends the tail).
 bool ends_sentence(std::string_view tail);
 
+// Could a message that stopped here be finished? The question the end-of-turn guard asks about the text channel, and
+// deliberately weaker than ends_sentence: a newline is where a heading still owes its section, so a turn ending on one
+// proves nothing. False only for tails a finished report cannot produce - a heading with nothing under it, a code span
+// opened and never closed, or a comma / colon / open bracket where the sentence ran on. Everything else is taken at
+// its word, because a veto spends a token the model did not ask for and most answers do end on a code span, a table
+// row or a bullet with no full stop. An empty or white-space tail is a message with nothing unfinished in it: true.
+bool ends_message(std::string_view tail);
+
 // What the engine feeds ahead of a tool call begun inside the think block (Engine::Options::think_close_on_call):
 // the template's think close; the newline before it is the model's own.
 constexpr const char *kThinkCloseBeforeCall = "</think>\n\n";
@@ -656,6 +664,7 @@ struct GenerationResult {
     bool thinking_budget_hit = false;  // the engine closed the think block (kThinkingStop was fed)
     int64_t think_nudges = 0;          // thinking nudges fed (serve/think_nudge.hpp)
     int64_t think_end_blocked = 0;     // rows where the guard took out an end of turn that was the top token
+    int64_t text_end_blocked = 0;      // the same, in the text channel, where the message could not have ended yet
     int64_t think_closed_for_call = 0;  // think blocks closed ahead of a tool call begun inside them (think_close_on_call)
     std::vector<PeerOverlap> concurrent_peers;  // other slots active during this request's turn
     int64_t shared_prefill_chunks = 0;          // prefill chunks clamped to shared_chunk due to decoding peers
@@ -700,6 +709,7 @@ struct EngineStats {
     int64_t arbiter_verify_batches = 0, arbiter_verify_runs = 0;
     int64_t think_nudges = 0;  // thinking nudges fed
     int64_t think_end_blocked = 0;  // GenerationResult::think_end_blocked, summed
+    int64_t text_end_blocked = 0;   // GenerationResult::text_end_blocked, summed
     int64_t think_closed_for_call = 0;  // GenerationResult::think_closed_for_call, summed
     // The time contract (all measured; the phases run back to back, so it sums exactly):
     //   ttft = queue + cache_load + vision + prefill   (a request's first token, from its enqueue)
@@ -822,6 +832,12 @@ public:
         // The think-block guard (config think-end-guard): <|im_end|> / <|endoftext|> are never sampled while the think
         // block or a tool call is open (ban_tokens). Off only for like-for-like comparisons with engines that don't have it.
         bool think_end_guard = true;
+        // The text-channel guard (config text-end-guard): an end of turn is never sampled while the message the
+        // model has written could not be finished (ends_message) and no tool call has gone out. This is the case the
+        // think guard cannot see - the model writes "### 7", reaches for <|im_end|>, and the client gets a report with
+        // six sections missing and finish_reason "stop". Off only for like-for-like comparisons with engines that
+        // don't have it.
+        bool text_end_guard = true;
         // OutputParser::Config::literal_tags (config literal-tags): a tag not right after a newline is text.
         bool literal_tags = true;
         // Called once, on the worker thread, after a request failed with GpuFatalError (the GPU context is lost, every

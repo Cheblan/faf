@@ -202,6 +202,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::string capture_dir = settings.text("capture-dir");  // empty: no capture
     const bool think_nudge = settings.on("think-nudge");
     const bool think_end_guard = settings.on("think-end-guard");
+    const bool text_end_guard = settings.on("text-end-guard");
     const bool literal_tags = settings.on("literal-tags");
     const bool think_close_on_call = settings.on("think-close-on-call");
     ThinkWatch::Policy nudge_policy;
@@ -836,13 +837,14 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.think_nudge_policy = nudge_policy;
     eng_opts.think_nudge_wording = nudge_wording;
     eng_opts.think_end_guard = think_end_guard;
+    eng_opts.text_end_guard = text_end_guard;
     eng_opts.literal_tags = literal_tags;
     eng_opts.think_close_on_call = think_close_on_call;
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
     eng_opts.degraded = degraded;
-    slog(LogLevel::Debug, "startup: think-block / tool-call guard %s, literal tags %s, think close before a call %s",
-         think_end_guard ? "on" : "off", literal_tags ? "on" : "off", think_close_on_call ? "on" : "off");
+    slog(LogLevel::Debug, "startup: think-block / tool-call guard %s, text guard %s, literal tags %s, think close before a call %s",
+         think_end_guard ? "on" : "off", text_end_guard ? "on" : "off", literal_tags ? "on" : "off", think_close_on_call ? "on" : "off");
     if (think_nudge)
         slog(LogLevel::Debug, "startup: thinking nudge on: %.0f%% self-copy over %lld tokens past %lld, wording %s",
              100.0 * nudge_policy.rate, (long long)nudge_policy.window, (long long)nudge_policy.min_tokens,

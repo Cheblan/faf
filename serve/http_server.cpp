@@ -2192,6 +2192,9 @@ void HttpServer::routes() {
         metric("strix_agg_think_end_blocked_total", "counter",
                "Ends of turn the guard took out inside the think block or a tool call while they were the top token.",
                (double)s.think_end_blocked);
+        metric("strix_agg_text_end_blocked_total", "counter",
+               "Ends of turn the guard took out in the text while the message could not have ended there.",
+               (double)s.text_end_blocked);
         metric("strix_agg_think_closed_for_call_total", "counter",
                "Think blocks the engine closed ahead of a tool call the model began inside them.",
                (double)s.think_closed_for_call);

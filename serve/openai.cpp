@@ -557,6 +557,7 @@ json::Value strix_ext(const GenerationResult &r, bool clamped, const std::string
     s.set("thinking_budget_hit", json::Value::boolean(r.thinking_budget_hit));
     if (r.think_nudges > 0) s.set("think_nudges", json::Value::integer(r.think_nudges));
     if (r.think_end_blocked > 0) s.set("think_end_blocked", json::Value::integer(r.think_end_blocked));
+    if (r.text_end_blocked > 0) s.set("text_end_blocked", json::Value::integer(r.text_end_blocked));
     if (r.think_closed_for_call > 0) s.set("think_closed_for_call", json::Value::integer(r.think_closed_for_call));
     if (!thinking.empty()) s.set("thinking", json::Value::string(thinking));
     if (thinking == "skipped")

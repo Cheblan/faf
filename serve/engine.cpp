@@ -79,6 +79,33 @@ bool ends_sentence(std::string_view tail) {
     return std::isalpha(before) || before == ')' || before == '`' || before == '"' || before == '\'' || before >= 0x80;
 }
 
+bool ends_message(std::string_view tail) {
+    size_t b = tail.size();
+    while (b > 0 && (unsigned char)tail[b - 1] <= ' ') --b;  // white space is not part of the last line
+    if (b == 0) return true;  // nothing written yet: there is no half a sentence here to keep open
+    const size_t nl = tail.rfind('\n', b - 1);
+    const std::string_view line = nl == std::string_view::npos ? tail.substr(0, b) : tail.substr(nl + 1, b - nl - 1);
+    size_t h = 0;
+    while (h < 7 && h < line.size() && line[h] == '#') ++h;
+    if (h >= 1 && h <= 6 && h < line.size() && line[h] == ' ') return false;  // a heading with no section under it
+    int ticks = 0;
+    bool only_ticks = true;
+    for (const char ch : line) {
+        if (ch == '`') ++ticks;
+        else if (ch != ' ' && ch != '\t') only_ticks = false;
+    }
+    if (!only_ticks && (ticks % 2) == 1) return false;  // a code span the stream closed inside
+    switch (line[line.size() - 1]) {
+        case ',': case ':': case ';': case '(': case '[': case '{': return false;  // the sentence ran on
+        default: return true;
+    }
+}
+
+// How many times the text guard may veto one turn. A heading is not a sentence end, so the question comes again on
+// every token until the model reaches a full stop - and past this the model's <|im_end|> is taken at its word, so it
+// cannot be held in a turn it really finished forever.
+constexpr int64_t kTextEndBlocks = 12;
+
 Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     : be_(backend),
       tok_(tok),
@@ -1353,6 +1380,7 @@ void Engine::run(Job &job, Slot &sl) {
             sl.mtp_drafted += res.mtp_drafted_tokens;
             stats_.think_nudges += res.think_nudges;
             stats_.think_end_blocked += res.think_end_blocked;
+            stats_.text_end_blocked += res.text_end_blocked;
             stats_.think_closed_for_call += res.think_closed_for_call;
             stats_.mtp_accepted_tokens += res.mtp_accepted_tokens;
             sl.mtp_accepted += res.mtp_accepted_tokens;
@@ -1671,6 +1699,14 @@ void Engine::run(Job &job, Slot &sl) {
         const auto guard = [&](LogitRows &rows, int64_t r) {
             if (options_.think_end_guard && (parser.in_reasoning() || parser.in_call()) && ban_tokens(rows, r, end_ids))
                 ++res.think_end_blocked;
+            // The same mistake in the channel the answer is written in: the turn ends because an end of turn was the
+            // top token after `### 7`, and the client reads six missing sections as a finished answer. Never while a
+            // call is open (the guard above owns that), never once one went out (a turn that called something is
+            // over, however its last sentence looked), and never past the vetoes a heading needs to reach a stop.
+            if (options_.text_end_guard && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
+                parser.tool_calls() + parser.malformed_calls() == 0 && !ends_message(parser.content_tail()) &&
+                ban_tokens(rows, r, end_ids))
+                ++res.text_end_blocked;
             if (!req.parallel_tool_calls && (parser.tool_calls() + parser.malformed_calls()) >= 1 && !parser.in_call())
                 ban_tokens(rows, r, {call_begin_});
         };
@@ -2391,6 +2427,10 @@ void Engine::run(Job &job, Slot &sl) {
         if (res.think_end_blocked > 0 && log_enabled(LogLevel::Debug))
             slog_event(LogLevel::Debug, "guard", "end of turn blocked inside the think block or a tool call %s time%s "
                        "(it was the top token)", fmt_n(res.think_end_blocked).c_str(), res.think_end_blocked == 1 ? "" : "s");
+        if (res.text_end_blocked > 0 && log_enabled(LogLevel::Debug))
+            slog_event(LogLevel::Debug, "guard", "end of turn blocked in the text %s time%s (the message could not "
+                       "have ended there: a heading, an open code span, or a sentence cut at a comma)",
+                       fmt_n(res.text_end_blocked).c_str(), res.text_end_blocked == 1 ? "" : "s");
         // The dispatcher's user-turn routing, set before the response goes out: a client rewriting the last user
         // message sends its next turn while the export below still runs, and waits for this slot (exporting) or
         // resumes on it after (user_pos). Only a fresh kUserSlot snapshot at this turn's ust counts: can_restore
