@@ -1180,6 +1180,14 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
         hc_ws_bytes_ = kernels::hc_wmma_workspace_bytes(M, D.H, D.r + D.H);
         hc_ws_ = DeviceBuffer<float>(hc_ws_bytes_ / 4, "hc mix partials");
     }
+    if (M >= 2) {
+        small_dedup_ws_bytes_ = kernels::moe_dedup_small_bytes(std::min<int64_t>(M, kGroupedMinTokens - 1), A);
+        small_dedup_ws_ = DeviceBuffer<uint8_t>(small_dedup_ws_bytes_, "small-T expert dedup");
+    }
+    if (const char *de = std::getenv("FAF_DEDUP_SMALL_T")) {
+        const int v = std::atoi(de);
+        small_dedup_min_t_ = (v <= 0) ? 0 : v;
+    }
     if (M >= kGroupedMinTokens) {
         const int64_t Estack = D.experts + (m_.shared_separate() ? 0 : 1);
         group_ws_bytes_ = kernels::moe_route_workspace_bytes(M, A, Estack);
@@ -3211,8 +3219,18 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                                        y_.get(), act, em, stream_, fold_shared ? &shared_add : nullptr,
                                                        h_f16);
         } else {
-            kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(),
-                                                     act, l_expert_err, stream_);
+            if (small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ &&
+                (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 128 &&
+                small_dedup_ws_bytes_ > 0) {
+                kernels::moe_dedup_small(route_ids_.get(), T, A, Estack, small_dedup_ws_.get(),
+                                         small_dedup_ws_bytes_, l_expert_err, stream_);
+                kernels::linear_qw_experts_gather_swiglu_dedup(u_.get(), l.gate_up, Estack, small_dedup_ws_.get(),
+                                                               small_dedup_ws_bytes_, T, A, hh_.get(), act,
+                                                               l_expert_err, stream_);
+            } else {
+                kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(),
+                                                         act, l_expert_err, stream_);
+            }
             kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(), T, A,
                                                y_.get(), act, l_expert_err, stream_);
         }

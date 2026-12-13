@@ -244,6 +244,15 @@ inline void linear_qw_experts_gather_swiglu(const void *x, const QWeightView &w,
         default: STRIX_FAIL("linear_qw_experts_gather_swiglu: experts have ", w.bits, " bits, expected 4, 5 or 8");
     }
 }
+inline void linear_qw_experts_gather_swiglu_dedup(const void *x, const QWeightView &w, int64_t E, const void *ws,
+                                                  size_t ws_bytes, int64_t M, int64_t A, void *h, Act act,
+                                                  uint32_t *err, hipStream_t stream) {
+    switch (w.bits) {
+        case 4: linear_q4_experts_gather_swiglu_dedup(x, w.q4, E, ws, ws_bytes, M, A, h, act, err, stream); return;
+        case 5: linear_q5_experts_gather_swiglu_dedup(x, w.q5, E, ws, ws_bytes, M, A, h, act, err, stream); return;
+        default: STRIX_FAIL("linear_qw_experts_gather_swiglu_dedup: experts have ", w.bits, " bits, expected 4 or 5");
+    }
+}
 inline void linear_qw_experts_combine(const void *h, const QWeightView &w, int64_t E, const int32_t *ids,
                                       const float *coef, int64_t M, int64_t A, void *y, Act act, uint32_t *err,
                                       hipStream_t stream) {
