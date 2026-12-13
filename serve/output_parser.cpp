@@ -168,6 +168,8 @@ void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputE
         // window, one erase. Every path the text takes (chunked, byte-level, held back by a stop string) comes here.
         content_tail_ += bytes;
         if (content_tail_.size() > kContentTail * 2) content_tail_.erase(0, content_tail_.size() - kContentTail);
+        for (const char ch : bytes)
+            if ((unsigned char)ch > ' ') ++content_chars_;
     }
     const size_t n = whole_chars(c.bytes);
     // Byte tokens sampled out of UTF-8 order (seen at T 1.0: a lead byte, then ASCII) become U+FFFD - as a byte-level

@@ -96,15 +96,20 @@ bool ends_message(std::string_view tail) {
     }
     if (!only_ticks && (ticks % 2) == 1) return false;  // a code span the stream closed inside
     switch (line[line.size() - 1]) {
-        case ',': case ':': case ';': case '(': case '[': case '{': return false;  // the sentence ran on
+        // No ';': a finished answer can be one statement (`free(p);`, `SELECT * FROM users;`), and the tail of a
+        // message that ends on it is code, not a sentence the stream cut short.
+        case ',': case ':': case '(': case '[': case '{': return false;  // the sentence ran on
         default: return true;
     }
 }
 
-// How many times the text guard may veto one turn. A heading is not a sentence end, so the question comes again on
-// every token until the model reaches a full stop - and past this the model's <|im_end|> is taken at its word, so it
-// cannot be held in a turn it really finished forever.
-constexpr int64_t kTextEndBlocks = 12;
+// How many times the text guard may veto one turn, and how much text must be there before the first. A veto is not a
+// free "keep going": denied its end of turn at an answer it meant to finish, this model writes the next best token,
+// which was measured to be a stray ``` `, a stray `}`, a run of `;`, or its last line again - so the guard waits
+// until the answer is long enough that a missing tail is worth that risk, and stops early when vetoing stops buying
+// anything (see the progress test in the decode loop's guard).
+constexpr int64_t kTextEndBlocks = 4;
+constexpr int64_t kTextEndMinChars = 256;
 
 Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     : be_(backend),
@@ -1696,17 +1701,24 @@ void Engine::run(Job &job, Slot &sl) {
         // <|im_end|> when it means to name a tag in inline code (`</tool_call>`) or in code it writes into a call
         // (`id_of("<|im_end|>")`), ending the turn mid thought or mid call.
         const std::vector<int32_t> end_ids{im_end_, eot_};
+        // Where the text stood at the last veto (-1: none yet): the guard spends another only on text written since.
+        int64_t text_veto_at = -1;
         const auto guard = [&](LogitRows &rows, int64_t r) {
             if (options_.think_end_guard && (parser.in_reasoning() || parser.in_call()) && ban_tokens(rows, r, end_ids))
                 ++res.think_end_blocked;
             // The same mistake in the channel the answer is written in: the turn ends because an end of turn was the
             // top token after `### 7`, and the client reads six missing sections as a finished answer. Never while a
             // call is open (the guard above owns that), never once one went out (a turn that called something is
-            // over, however its last sentence looked), and never past the vetoes a heading needs to reach a stop.
+            // over, however its last sentence looked), never in an answer too short for a missing tail to be worth
+            // a stray token, and never twice in a row on the same text - a model that answers a veto with white
+            // space or nothing at all has said its piece, so the next one is refused and the cap bounds the rest.
             if (options_.text_end_guard && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
+                parser.content_chars() >= kTextEndMinChars && parser.content_chars() > text_veto_at &&
                 parser.tool_calls() + parser.malformed_calls() == 0 && !ends_message(parser.content_tail()) &&
-                ban_tokens(rows, r, end_ids))
+                ban_tokens(rows, r, end_ids)) {
                 ++res.text_end_blocked;
+                text_veto_at = parser.content_chars();
+            }
             if (!req.parallel_tool_calls && (parser.tool_calls() + parser.malformed_calls()) >= 1 && !parser.in_call())
                 ban_tokens(rows, r, {call_begin_});
         };
