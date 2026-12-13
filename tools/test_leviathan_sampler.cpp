@@ -14,6 +14,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <thread>
@@ -213,6 +214,35 @@ private:
 }  // namespace
 
 int main() {
+    // Full-row guards report the original argmax, including ties, before masking every banned id.
+    {
+        const float inf = std::numeric_limits<float>::infinity();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const auto check = [&](std::vector<float> row, std::vector<int32_t> ids) {
+            const auto n = row.size();
+            auto rows = LogitRows::from_full(std::vector<float>(2 * n, 7.0f), n);
+            std::copy(row.begin(), row.end(), rows.full.begin() + n);
+            auto expected = rows.full;
+            const int32_t best = (int32_t)(std::max_element(row.begin(), row.end()) - row.begin());
+            for (int32_t id : ids) expected[n + id] = -inf;
+            const bool hit = std::find(ids.begin(), ids.end(), best) != ids.end();
+            STRIX_CHECK(strix::ban_tokens(rows, 1, ids) == hit, "ban_tokens: wrong top flag");
+            STRIX_CHECK(std::memcmp(rows.full.data(), expected.data(), expected.size() * sizeof(float)) == 0,
+                        "ban_tokens: changed row bytes");
+        };
+        check({1}, {0});
+        check({1, 3, 3, 3}, {3, 1, 1});
+        check({1, 3, 3, 3}, {3, 2});
+        check({-inf, -inf}, {1});
+        check({-0.0f, 0.0f, -inf}, {2, 0});
+        check({1, inf, 3, inf}, {3, 2});
+        check({1, 2, inf}, {0, 1});
+        check({nan, 3, 4}, {0});
+        check({nan, 3, 4}, {2});
+        check({1, nan, 3}, {1, 2});
+        check({1, nan, 3}, {1});
+        std::printf("%-28s ok\n", "full-row ban_tokens");
+    }
     // 1. Peaked target, flat draft: most drafts accepted; output = p.
     run_scenario({"peaked target / flat draft", ramp(kCands, 20.0, 1.5), ids_from(kCands, 100),
                   ramp(kCands, 12.0, 0.4), ids_from(kCands, 100), 1.0, 0.7, 20, 0.95});
