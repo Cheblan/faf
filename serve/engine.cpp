@@ -99,6 +99,14 @@ bool ends_message(std::string_view tail, TailContext ctx) {
         else if (ch != ' ' && ch != '\t') only_ticks = false;
     }
     if (!only_ticks && (ticks % 2) == 1) return false;  // a code span the stream closed inside
+    // A run of hashes with nothing after it is a heading the stream stopped writing ("### 13. Open Risks" cut after
+    // its first token, which a capped veto run reached). No answer ends on hashes alone, and unlike the sibling test
+    // this needs no context: it is unfinished whatever came before.
+    size_t i = 0;
+    while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;  // CommonMark allows up to 3 spaces
+    size_t hashes = 0;
+    while (i + hashes < line.size() && line[i + hashes] == '#') ++hashes;
+    if (hashes >= 1 && hashes <= 6 && i + hashes == line.size()) return false;
     // One rule, shared with the parser that counts the lines (OutputParser::heading_level): the guard would
     // otherwise disagree with the counter it reads about what a heading is.
     const int level = OutputParser::heading_level(line);
