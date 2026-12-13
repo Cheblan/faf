@@ -56,6 +56,16 @@ void linear_q4_experts_gather_swiglu(const void *x, const Q4DeviceView &w, int64
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream);
 void linear_q5_experts_gather_swiglu(const void *x, const Q5DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream);
+// Small-T (M <= 8) deduplicated gather_swiglu: reads each unique active expert once across rows (0-ULP bit-identical).
+size_t moe_dedup_small_bytes(int64_t M, int64_t A);
+void moe_dedup_small(const int32_t *ids, int64_t M, int64_t A, int64_t E, void *ws, size_t ws_bytes, uint32_t *err,
+                     hipStream_t stream);
+void linear_q4_experts_gather_swiglu_dedup(const void *x, const Q4DeviceView &w, int64_t E, const void *ws,
+                                           size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, uint32_t *err,
+                                           hipStream_t stream);
+void linear_q5_experts_gather_swiglu_dedup(const void *x, const Q5DeviceView &w, int64_t E, const void *ws,
+                                           size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, uint32_t *err,
+                                           hipStream_t stream);
 void check_expert_error(const uint32_t *err, const char *what);
 // The same check on the 3 words already on the host (read back with the forward's one sync).
 void report_expert_error(const uint32_t e[3], const char *what);

@@ -405,6 +405,9 @@ target_link_libraries(test_kv_eviction PRIVATE strix_serve)
 add_executable(test_moe_hybrid tools/test_moe_hybrid.cpp)
 target_link_libraries(test_moe_hybrid PRIVATE strix_kernels strix_formats strix_runtime)
 
+add_executable(bench_moe_small_t tools/bench_moe_small_t.cpp)
+target_link_libraries(bench_moe_small_t PRIVATE strix_kernels strix_formats strix_runtime)
+
 add_executable(bench_ht4 tools/bench_ht4.cpp)
 target_link_libraries(bench_ht4 PRIVATE strix_kernels strix_formats strix_runtime)
 
