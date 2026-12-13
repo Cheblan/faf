@@ -98,9 +98,13 @@ public:
     // Does the text so far end inside a fenced block? A last line that opens with ``` counts: the answer that ends
     // on its own closing fence is finished, and the one that ends on the opener is not.
     bool in_fence() const { return fence_open_ ^ line_opens_fence(); }
-    // Has a heading of the level the *current* (unfinished) line starts with already been written? `#### 18` alone is
+    // Which heading levels (bits 0 to 5) the answer used on a line other than the one it ends on. `#### 18` alone is
     // a GSM8K answer; a `### 7` that follows `### 1.` to `### 6.` is a report the stream stopped in the middle of.
-    bool same_level_heading_before() const;
+    int heading_levels_above() const;
+    // The level of a "### " heading line, 1 to 6; 0 for anything else (a line of seven '#' is not a heading). Public
+    // because serve/engine.cpp::ends_message applies the same rule to the tail, and the two must not disagree: an
+    // answer whose heading the parser counted and the guard failed to recognise would veto on the next one.
+    static int heading_level(std::string_view line);
     bool after_newline() const { return after_newline_; }  // the last token fed ended in '\n' (or none was fed yet)
     int64_t tool_calls() const { return tool_calls_; }
     bool dropped_partial_call() const { return dropped_call_; }
@@ -142,6 +146,7 @@ private:
     std::string line_head_;
     bool fence_open_ = false;
     int64_t headings_[7] = {};  // completed heading lines by level (1 to 6); [0] is unused
+    int last_line_level_ = 0;   // level of the last completed line that had text, 0 if it was not a heading
     std::string call_body_;
     // A streamed call: where in call_body_ it is, what it waits for (Header: "<function="; FnName: the function's
     // name; Next: a parameter or "</function>"; Name: a parameter's name; Value: its value; Done: nothing but white

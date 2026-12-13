@@ -99,13 +99,14 @@ bool ends_message(std::string_view tail, TailContext ctx) {
         else if (ch != ' ' && ch != '\t') only_ticks = false;
     }
     if (!only_ticks && (ticks % 2) == 1) return false;  // a code span the stream closed inside
-    size_t h = 0;
-    while (h < 7 && h < line.size() && line[h] == '#') ++h;
-    if (h < 1 || h > 6 || h >= line.size() || line[h] != ' ') return true;  // not a heading: a finished answer
-    // A heading with nothing under it is unfinished only in a document that already has siblings at its level:
+    // One rule, shared with the parser that counts the lines (OutputParser::heading_level): the guard would
+    // otherwise disagree with the counter it reads about what a heading is.
+    const int level = OutputParser::heading_level(line);
+    if (level == 0) return true;  // not a heading: a finished answer
+    // A heading with nothing under it is unfinished only in a document that already has a sibling at its level:
     // "#### 18" is how every GSM8K answer ends, and guarding that shape is how another engine lost its maths scores
     // (Halogen 0.18.16). The first heading of a level may legitimately be the last line of the answer.
-    return !ctx.same_level_heading_before;
+    return (ctx.heading_levels_above & (1 << (level - 1))) == 0;
 }
 
 // How many times the text guard may veto one turn, and how much text must be there before the first. A veto is not a
@@ -1722,7 +1723,7 @@ void Engine::run(Job &job, Slot &sl) {
             if (options_.text_end_guard && !so && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
                 parser.content_chars() >= kTextEndMinChars && parser.content_chars() > text_veto_at &&
                 parser.tool_calls() + parser.malformed_calls() == 0 &&
-                !ends_message(parser.content_tail(), {parser.in_fence(), parser.same_level_heading_before()}) &&
+                !ends_message(parser.content_tail(), {parser.in_fence(), parser.heading_levels_above()}) &&
                 ban_tokens(rows, r, end_ids)) {
                 ++res.text_end_blocked;
                 text_veto_at = parser.content_chars();

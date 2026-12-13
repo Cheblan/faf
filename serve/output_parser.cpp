@@ -225,16 +225,14 @@ void OutputParser::release(Channel &c, std::vector<OutputEvent> &out, bool drop_
     c.pending.clear();
 }
 
-namespace {
 // The level of a "### " heading line, 1 to 6; 0 for anything else (a line of seven '#' is not a heading).
-int heading_level(std::string_view line) {
+int OutputParser::heading_level(std::string_view line) {
     size_t i = 0;
     while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;  // CommonMark allows up to 3 spaces
     int level = 0;
     while (i + level < line.size() && line[i + level] == '#' && level < 7) ++level;
     return level >= 1 && level <= 6 && i + level < line.size() && line[i + level] == ' ' ? level : 0;
 }
-}  // namespace
 
 void OutputParser::note_line(const std::string &head) {
     const std::string_view line(head);
@@ -244,7 +242,12 @@ void OutputParser::note_line(const std::string &head) {
         fence_open_ = !fence_open_;
         return;
     }
-    if (const int level = heading_level(line)) ++headings_[level];
+    // A line inside a block is the block's text, whatever it starts with: a `# count users` comment in a Python
+    // snippet is not a heading of level 1, and counting it made any later `# ` heading look like a sibling of one.
+    // Blank lines keep the last heading: the guard reads the last line with text on it, and ends_message trims.
+    const int level = fence_open_ ? 0 : heading_level(line);
+    if (level) ++headings_[level];
+    if (line.find_first_not_of(" \t\r") != std::string_view::npos) last_line_level_ = level;
 }
 
 bool OutputParser::line_opens_fence() const {
@@ -254,9 +257,16 @@ bool OutputParser::line_opens_fence() const {
     return line.substr(i, 3) == "```";
 }
 
-bool OutputParser::same_level_heading_before() const {
-    const int level = heading_level(line_head_);
-    return level > 0 && headings_[level] > 0;
+int OutputParser::heading_levels_above() const {
+    // The levels used by a line *other* than the one the answer ends on. The answer ends on the line being written
+    // if it has text (not counted in headings_ yet) and on the last line with text otherwise (counted, so it must not
+    // be its own sibling): "### 6\n### 7" and "### 6\n### 7\n<|im_end|>" are the same unfinished report, and the
+    // model writes the newline far more often than not.
+    const bool ends_mid_line = line_head_.find_first_not_of(" \t\r") != std::string::npos;
+    int above = 0;
+    for (int level = 1; level <= 6; ++level)
+        if (headings_[level] - (ends_mid_line || last_line_level_ != level ? 0 : 1) > 0) above |= 1 << (level - 1);
+    return above;
 }
 
 bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {

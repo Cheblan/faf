@@ -587,8 +587,8 @@ bool ends_sentence(std::string_view tail);
 // its word, because a veto spends a token the model did not ask for and most answers do end on a code span, a table
 // row or a bullet with no full stop. An empty or white-space tail is a message with nothing unfinished in it: true.
 struct TailContext {
-    bool inside_fence = false;              // the text ends inside a ``` block it never closed
-    bool same_level_heading_before = false;  // a heading of the tail line's level was already written
+    bool inside_fence = false;        // the text ends inside a ``` block it never closed
+    int heading_levels_above = 0;     // bit per level: a heading of that level on another line of the answer
 };
 
 // The tails an answer cannot legitimately end on (serve/engine.cpp). The context comes from the parser's line state:
