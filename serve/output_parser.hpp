@@ -95,6 +95,12 @@ public:
     // Non-white-space bytes written to the text channel so far: how long the answer is (the guard's floor) and
     // whether it grew since the last veto (the guard's progress test). UTF-8 bytes all count: none is <= ' '.
     int64_t content_chars() const { return content_chars_; }
+    // Does the text so far end inside a fenced block? A last line that opens with ``` counts: the answer that ends
+    // on its own closing fence is finished, and the one that ends on the opener is not.
+    bool in_fence() const { return fence_open_ ^ line_opens_fence(); }
+    // Has a heading of the level the *current* (unfinished) line starts with already been written? `#### 18` alone is
+    // a GSM8K answer; a `### 7` that follows `### 1.` to `### 6.` is a report the stream stopped in the middle of.
+    bool same_level_heading_before() const;
     bool after_newline() const { return after_newline_; }  // the last token fed ended in '\n' (or none was fed yet)
     int64_t tool_calls() const { return tool_calls_; }
     bool dropped_partial_call() const { return dropped_call_; }
@@ -110,6 +116,10 @@ private:
         bool started = false; // a non-white-space character went out
     };
     void add(Channel &c, const std::string &bytes, std::vector<OutputEvent> &out, bool *stopped);
+    // One finished line of the text channel: fence opener/closer, or a heading of a level.
+    void note_line(const std::string &head);
+    // Does the line being written start like a fence marker? (Up to three spaces of indent, then three backticks.)
+    bool line_opens_fence() const;
     void release(Channel &c, std::vector<OutputEvent> &out, bool drop_trailing_ws);
     // Streamed calls: the bytes of call_body_ from call_at_ on, as far as they can go out yet.
     void advance_call(std::vector<OutputEvent> &out);
@@ -127,6 +137,11 @@ private:
     static constexpr size_t kContentTail = 512;
     std::string content_tail_;
     int64_t content_chars_ = 0;
+    // What the completed lines of the text said: a ``` line opens or closes a block, a "### " line is a heading of
+    // that level. Only the line's start is kept - both rules are decided by its first characters.
+    std::string line_head_;
+    bool fence_open_ = false;
+    int64_t headings_[7] = {};  // completed heading lines by level (1 to 6); [0] is unused
     std::string call_body_;
     // A streamed call: where in call_body_ it is, what it waits for (Header: "<function="; FnName: the function's
     // name; Next: a parameter or "</function>"; Name: a parameter's name; Value: its value; Done: nothing but white

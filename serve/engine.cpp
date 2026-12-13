@@ -79,15 +79,19 @@ bool ends_sentence(std::string_view tail) {
     return std::isalpha(before) || before == ')' || before == '`' || before == '"' || before == '\'' || before >= 0x80;
 }
 
-bool ends_message(std::string_view tail) {
+bool ends_message(std::string_view tail, TailContext ctx) {
     size_t b = tail.size();
     while (b > 0 && (unsigned char)tail[b - 1] <= ' ') --b;  // white space is not part of the last line
     if (b == 0) return true;  // nothing written yet: there is no half a sentence here to keep open
+    if (ctx.inside_fence) return false;  // an answer does not end inside a block it left open
     const size_t nl = tail.rfind('\n', b - 1);
     const std::string_view line = nl == std::string_view::npos ? tail.substr(0, b) : tail.substr(nl + 1, b - nl - 1);
-    size_t h = 0;
-    while (h < 7 && h < line.size() && line[h] == '#') ++h;
-    if (h >= 1 && h <= 6 && h < line.size() && line[h] == ' ') return false;  // a heading with no section under it
+    switch (line[line.size() - 1]) {
+        // No ';': a finished answer can be one statement (`free(p);`, `SELECT * FROM users;`), and a tail that ends on
+        // one is code, not a sentence the stream cut short.
+        case ',': case ':': case '(': case '[': case '{': return false;  // the sentence ran on
+        default: break;
+    }
     int ticks = 0;
     bool only_ticks = true;
     for (const char ch : line) {
@@ -95,12 +99,13 @@ bool ends_message(std::string_view tail) {
         else if (ch != ' ' && ch != '\t') only_ticks = false;
     }
     if (!only_ticks && (ticks % 2) == 1) return false;  // a code span the stream closed inside
-    switch (line[line.size() - 1]) {
-        // No ';': a finished answer can be one statement (`free(p);`, `SELECT * FROM users;`), and the tail of a
-        // message that ends on it is code, not a sentence the stream cut short.
-        case ',': case ':': case '(': case '[': case '{': return false;  // the sentence ran on
-        default: return true;
-    }
+    size_t h = 0;
+    while (h < 7 && h < line.size() && line[h] == '#') ++h;
+    if (h < 1 || h > 6 || h >= line.size() || line[h] != ' ') return true;  // not a heading: a finished answer
+    // A heading with nothing under it is unfinished only in a document that already has siblings at its level:
+    // "#### 18" is how every GSM8K answer ends, and guarding that shape is how another engine lost its maths scores
+    // (Halogen 0.18.16). The first heading of a level may legitimately be the last line of the answer.
+    return !ctx.same_level_heading_before;
 }
 
 // How many times the text guard may veto one turn, and how much text must be there before the first. A veto is not a
@@ -1709,12 +1714,15 @@ void Engine::run(Job &job, Slot &sl) {
             // The same mistake in the channel the answer is written in: the turn ends because an end of turn was the
             // top token after `### 7`, and the client reads six missing sections as a finished answer. Never while a
             // call is open (the guard above owns that), never once one went out (a turn that called something is
-            // over, however its last sentence looked), never in an answer too short for a missing tail to be worth
-            // a stray token, and never twice in a row on the same text - a model that answers a veto with white
-            // space or nothing at all has said its piece, so the next one is refused and the cap bounds the rest.
-            if (options_.text_end_guard && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
+            // over, however its last sentence looked), never under a response_format grammar (which owns the
+            // structure - and whose end-of-generation mask llama.cpp refuses to combine with a ban, see
+            // common/sampling.cpp), never in an answer too short for a missing tail to be worth a stray token, and
+            // never twice in a row on the same text: a model that answers a veto with white space or nothing at all
+            // has said its piece, so the next one is refused and the cap bounds the rest.
+            if (options_.text_end_guard && !so && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
                 parser.content_chars() >= kTextEndMinChars && parser.content_chars() > text_veto_at &&
-                parser.tool_calls() + parser.malformed_calls() == 0 && !ends_message(parser.content_tail()) &&
+                parser.tool_calls() + parser.malformed_calls() == 0 &&
+                !ends_message(parser.content_tail(), {parser.in_fence(), parser.same_level_heading_before()}) &&
                 ban_tokens(rows, r, end_ids)) {
                 ++res.text_end_blocked;
                 text_veto_at = parser.content_chars();

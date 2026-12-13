@@ -586,7 +586,14 @@ bool ends_sentence(std::string_view tail);
 // opened and never closed, or a comma / colon / open bracket where the sentence ran on. Everything else is taken at
 // its word, because a veto spends a token the model did not ask for and most answers do end on a code span, a table
 // row or a bullet with no full stop. An empty or white-space tail is a message with nothing unfinished in it: true.
-bool ends_message(std::string_view tail);
+struct TailContext {
+    bool inside_fence = false;              // the text ends inside a ``` block it never closed
+    bool same_level_heading_before = false;  // a heading of the tail line's level was already written
+};
+
+// The tails an answer cannot legitimately end on (serve/engine.cpp). The context comes from the parser's line state:
+// which fence is open and what headings the answer has already used.
+bool ends_message(std::string_view tail, TailContext ctx = {});
 
 // What the engine feeds ahead of a tool call begun inside the think block (Engine::Options::think_close_on_call):
 // the template's think close; the newline before it is the model's own.

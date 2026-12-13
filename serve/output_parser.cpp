@@ -168,8 +168,14 @@ void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputE
         // window, one erase. Every path the text takes (chunked, byte-level, held back by a stop string) comes here.
         content_tail_ += bytes;
         if (content_tail_.size() > kContentTail * 2) content_tail_.erase(0, content_tail_.size() - kContentTail);
-        for (const char ch : bytes)
+        for (const char ch : bytes) {
             if ((unsigned char)ch > ' ') ++content_chars_;
+            if (ch == '\n') {
+                note_line(line_head_);
+                line_head_.clear();
+            } else if (line_head_.size() < 16)
+                line_head_ += ch;  // fences and headings both live in a line's first characters
+        }
     }
     const size_t n = whole_chars(c.bytes);
     // Byte tokens sampled out of UTF-8 order (seen at T 1.0: a lead byte, then ASCII) become U+FFFD - as a byte-level
@@ -217,6 +223,40 @@ void OutputParser::release(Channel &c, std::vector<OutputEvent> &out, bool drop_
     if (drop_trailing_ws && cfg_.trim_ws) c.pending.erase(trailing_ws_start(c.pending));
     if (!c.pending.empty()) out.push_back({c.kind, c.pending, {}, {}});
     c.pending.clear();
+}
+
+namespace {
+// The level of a "### " heading line, 1 to 6; 0 for anything else (a line of seven '#' is not a heading).
+int heading_level(std::string_view line) {
+    size_t i = 0;
+    while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;  // CommonMark allows up to 3 spaces
+    int level = 0;
+    while (i + level < line.size() && line[i + level] == '#' && level < 7) ++level;
+    return level >= 1 && level <= 6 && i + level < line.size() && line[i + level] == ' ' ? level : 0;
+}
+}  // namespace
+
+void OutputParser::note_line(const std::string &head) {
+    const std::string_view line(head);
+    size_t i = 0;
+    while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (line.substr(i, 3) == "```") {
+        fence_open_ = !fence_open_;
+        return;
+    }
+    if (const int level = heading_level(line)) ++headings_[level];
+}
+
+bool OutputParser::line_opens_fence() const {
+    const std::string_view line(line_head_);
+    size_t i = 0;
+    while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    return line.substr(i, 3) == "```";
+}
+
+bool OutputParser::same_level_heading_before() const {
+    const int level = heading_level(line_head_);
+    return level > 0 && headings_[level] > 0;
 }
 
 bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {

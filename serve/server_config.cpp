@@ -429,10 +429,11 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"think-end-guard", K::OnOff, 0, 0, "on",
          "no end of turn while the think block or a tool call is open (Engine::Options::think_end_guard); off for like-for-like comparisons"},
         {"text-end-guard", K::OnOff, 0, 0, "on",
-         "no end of turn in the text while the answer could not have ended there - a heading with nothing under it, a "
-         "code span left open, a sentence cut at a comma or a bracket (Engine::Options::text_end_guard, "
-         "serve/engine.cpp::ends_message); from 256 characters of answer, at most 4 vetoes a turn and only while the "
-         "text keeps growing, so a model that really finished can still stop; off for like-for-like comparisons"},
+         "no end of turn in the text while the answer could not have ended there - a heading whose siblings already "
+         "have bodies, an inline code span or a ``` block left open, a sentence cut at a comma or a bracket "
+         "(Engine::Options::text_end_guard, serve/engine.cpp::ends_message); from 256 characters of answer, at most "
+         "4 vetoes a turn and only while the text keeps growing, never under a response_format grammar, so a model "
+         "that really finished can still stop; off for like-for-like comparisons"},
         {"literal-tags", K::OnOff, 0, 0, "on",
          "a </think> / <tool_call> / </tool_call> token not right after a newline is text (OutputParser::Config::literal_tags); off for like-for-like comparisons"},
         {"think-close-on-call", K::OnOff, 0, 0, "on",
