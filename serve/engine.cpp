@@ -113,15 +113,7 @@ bool ends_message(std::string_view tail, TailContext ctx) {
 // free "keep going": denied its end of turn at an answer it meant to finish, this model writes the next best token,
 // which was measured to be a stray ``` `, a stray `}`, a run of `;`, or its last line again - so the guard waits
 // until the answer is long enough that a missing tail is worth that risk, and stops early when vetoing stops buying
-// anything, so the count is the brake.
-//
-// It used to stop after a veto that bought nothing: a second veto required the answer to have grown since the last
-// one, counted in non-white-space characters. Measured on the rebuilt server (a report ordered to stop on a heading),
-// the veto at "### 13. Residual Risks" was answered by the newline a heading always wants, which grows nothing, and
-// the next end-of-turn token walked through: one veto spent, the cut survived. And the test never stopped the junk it
-// was written for - the model writing its last line again (`Note:` twelve times, before the cap was 4) grows the
-// answer on every repeat. After a veto something is always written, because the end of turn is masked: so the only
-// continuation the old rule recognised as no progress is the one worth vetoing a second time.
+// anything (see the progress test in the decode loop's guard).
 constexpr int64_t kTextEndBlocks = 4;
 constexpr int64_t kTextEndMinChars = 256;
 
@@ -1716,6 +1708,7 @@ void Engine::run(Job &job, Slot &sl) {
         // (`id_of("<|im_end|>")`), ending the turn mid thought or mid call.
         const std::vector<int32_t> end_ids{im_end_, eot_};
         // Where the text stood at the last veto (-1: none yet): the guard spends another only on text written since.
+        int64_t text_veto_at = -1;
         const auto guard = [&](LogitRows &rows, int64_t r) {
             if (options_.think_end_guard && (parser.in_reasoning() || parser.in_call()) && ban_tokens(rows, r, end_ids))
                 ++res.think_end_blocked;
@@ -1728,11 +1721,12 @@ void Engine::run(Job &job, Slot &sl) {
             // never twice in a row on the same text: a model that answers a veto with white space or nothing at all
             // has said its piece, so the next one is refused and the cap bounds the rest.
             if (options_.text_end_guard && !so && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
-                parser.content_chars() >= kTextEndMinChars &&
+                parser.content_chars() >= kTextEndMinChars && parser.content_chars() > text_veto_at &&
                 parser.tool_calls() + parser.malformed_calls() == 0 &&
                 !ends_message(parser.content_tail(), {parser.in_fence(), parser.heading_levels_above()}) &&
                 ban_tokens(rows, r, end_ids)) {
                 ++res.text_end_blocked;
+                text_veto_at = parser.content_chars();
             }
             if (!req.parallel_tool_calls && (parser.tool_calls() + parser.malformed_calls()) >= 1 && !parser.in_call())
                 ban_tokens(rows, r, {call_begin_});
