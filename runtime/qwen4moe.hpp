@@ -32,6 +32,7 @@
 #include "kernels/norm.hpp"  // Act
 #include "kernels/mtp_pick.hpp"
 #include "runtime/device_buffer.hpp"
+#include "runtime/mtp_readback.hpp"
 #include "runtime/kv_page_pool.hpp"
 #include "runtime/ngram_rows.hpp"
 #include "runtime/ngram_table.hpp"
@@ -939,16 +940,14 @@ private:
     // and full body including legacy dense LM head projection.
     void mtp_batch_trunk(const std::vector<MtpDraftRun> &runs);
     int64_t mtp_batch_body(const std::vector<MtpDraftRun> &runs);
-    // mtp_pick per row + one host copy: the batch's MtpTop2 (vocab-remapped, mtp_done called).
+    // mtp_pick per row + one stream sync: the batch's MtpTop2 (vocab-remapped, mtp_done called).
     std::vector<MtpTop2> mtp_batch_reduce(const std::vector<MtpDraftRun> &runs, int64_t pick_vocab);
     void ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t max_R, int32_t max_cap);
     DeviceBuffer<uint8_t> mtp_pick_;  // kernels::MtpPick on the device (allocated on the first forward_mtp_top2)
-    DeviceBuffer<kernels::MtpPick> mtp_batch_picks_;
-    PinnedHostBuffer host_batch_picks_;
+    MtpReadback<kernels::MtpPick> mtp_batch_picks_;
     PinnedHostBuffer host_batch_ids_;
-    DeviceBuffer<kernels::LogitCand> mtp_batch_cands_;   // [n_slots, kLogitCands] (forward_mtp_cands_batch)
+    MtpReadback<kernels::LogitCand> mtp_batch_cands_;   // [n_slots, kLogitCands] (forward_mtp_cands_batch)
     DeviceBuffer<uint32_t> mtp_batch_cands_nan_;
-    PinnedHostBuffer host_batch_cands_;
     DeviceBuffer<uint8_t> draft2s_ws_;
     size_t draft2s_ws_bytes_ = 0;
     DeviceBuffer<float> mtp_inv_t_dev_;

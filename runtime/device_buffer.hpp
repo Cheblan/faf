@@ -132,9 +132,10 @@ private:
 class PinnedHostBuffer {
 public:
     PinnedHostBuffer() = default;
-    PinnedHostBuffer(size_t bytes, std::string name) : bytes_(bytes), name_(std::move(name)) {
+    PinnedHostBuffer(size_t bytes, std::string name, unsigned flags = hipHostMallocDefault)
+        : bytes_(bytes), name_(std::move(name)) {
         STRIX_CHECK(bytes > 0, "pinned host buffer '", name_, "' requested with 0 bytes");
-        STRIX_HIP_CHECK(hipHostMalloc(&ptr_, bytes, hipHostMallocDefault), "allocating pinned host buffer '", name_,
+        STRIX_HIP_CHECK(hipHostMalloc(&ptr_, bytes, flags), "allocating pinned host buffer '", name_,
                         "', ", bytes, " bytes");
         GpuMemoryTally::add(name_ + " (pinned host)", (int64_t)bytes);
     }

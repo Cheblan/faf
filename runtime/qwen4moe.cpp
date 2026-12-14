@@ -1224,14 +1224,11 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
         std::vector<float> ones((size_t)(M * D.H), 1.0f);
         mtp_ones_ = DeviceBuffer<float>(ones.size(), "MTP ones");
         STRIX_HIP_CHECK(hipMemcpy(mtp_ones_.get(), ones.data(), ones.size() * 4, hipMemcpyHostToDevice), "MTP ones");
-        mtp_batch_picks_ = DeviceBuffer<kernels::MtpPick>((size_t)n_slots, "batched MTP picks");
-        host_batch_picks_ = PinnedHostBuffer((size_t)n_slots * sizeof(kernels::MtpPick), "batched host MTP picks");
+        const bool mapped = mtp_mapped_readback();
+        mtp_batch_picks_.allocate((size_t)n_slots, "picks", mapped);
         host_batch_ids_ = PinnedHostBuffer((size_t)n_slots * sizeof(int32_t), "batched host MTP ids");
-        mtp_batch_cands_ =
-            DeviceBuffer<kernels::LogitCand>((size_t)n_slots * kernels::kLogitCands, "batched MTP candidates");
+        mtp_batch_cands_.allocate((size_t)n_slots * kernels::kLogitCands, "candidates", mapped);
         mtp_batch_cands_nan_ = DeviceBuffer<uint32_t>((size_t)n_slots, "batched MTP candidate NaN flags");
-        host_batch_cands_ = PinnedHostBuffer((size_t)n_slots * kernels::kLogitCands * sizeof(kernels::LogitCand),
-                                              "batched host MTP candidates");
     }
     // The other slots' states (each at the full capacity), each only while it leaves MemAvailable above the floor
     // (its cost measured on slot 0's, +10% for what varies): on this machine the GPU allocates from system RAM, and RAM
@@ -4367,11 +4364,7 @@ std::vector<Qwen4MoeSession::MtpTop2> Qwen4MoeSession::mtp_batch_reduce(const st
         kernels::mtp_pick(r_logits, pick_vocab, runs[r].inv_T, router_err_.get(), expert_err_.get(), attn_err_.get(),
                           emb_err_.get(), dev_pick, stream_);
     }
-    auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
-    STRIX_HIP_CHECK(hipMemcpyAsync(host_picks, mtp_batch_picks_.get(),
-                                   (size_t)T * sizeof(kernels::MtpPick),
-                                   hipMemcpyDeviceToHost, stream_),
-                    "reading batched MTP picks");
+    const auto *host_picks = mtp_batch_picks_.enqueue((size_t)T, stream_);
     STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "syncing batched MTP draft");
     // Decode picks and return MtpTop2 results.
     std::vector<MtpTop2> results((size_t)T);
@@ -4416,10 +4409,7 @@ std::vector<Qwen4MoeSession::MtpTop2> Qwen4MoeSession::forward_mtp_top2_batch(co
         kernels::draft2s_forward(u_.get(), params, T, n_valid, mtp_inv_t_dev_.get(), router_err_.get(),
                                  expert_err_.get(), attn_err_.get(), emb_err_.get(), nullptr, nullptr,
                                  mtp_batch_picks_.get(), draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
-        auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
-        STRIX_HIP_CHECK(hipMemcpyAsync(host_picks, mtp_batch_picks_.get(), (size_t)T * sizeof(kernels::MtpPick),
-                                       hipMemcpyDeviceToHost, stream_),
-                        "reading draft2s MTP picks");
+        const auto *host_picks = mtp_batch_picks_.enqueue((size_t)T, stream_);
         STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "syncing draft2s MTP draft");
         std::vector<MtpTop2> results((size_t)T);
         for (size_t r = 0; r < (size_t)T; ++r) {
@@ -4438,7 +4428,7 @@ std::vector<Qwen4MoeSession::MtpTop2> Qwen4MoeSession::forward_mtp_top2_batch(co
 
 // Leviathan's draft: the same batched head, but every row also gives back its top kernels::kLogitCands candidates
 // (logits_topk) so the host samples the draft from q instead of taking the argmax. best / p_top1 still come from
-// mtp_pick - the cost gate and the LUT bins are unchanged. The candidate copy rides the picks' sync.
+// mtp_pick - the cost gate and the LUT bins are unchanged. Both outputs share one stream sync.
 std::vector<Qwen4MoeSession::MtpCands> Qwen4MoeSession::forward_mtp_cands_batch(const std::vector<MtpDraftRun> &runs) {
     const char *fn = "Qwen4MoeSession::forward_mtp_cands_batch";
     if (runs.empty()) return {};
@@ -4486,15 +4476,8 @@ std::vector<Qwen4MoeSession::MtpCands> Qwen4MoeSession::forward_mtp_cands_batch(
                                          draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
             }
         }
-        auto *host_cands = reinterpret_cast<kernels::LogitCand *>(host_batch_cands_.get());
-        auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
-        STRIX_HIP_CHECK(hipMemcpyAsync(host_cands, mtp_batch_cands_.get(),
-                                       (size_t)T * kernels::kLogitCands * sizeof(kernels::LogitCand),
-                                       hipMemcpyDeviceToHost, stream_),
-                        "reading draft2s MTP candidates");
-        STRIX_HIP_CHECK(hipMemcpyAsync(host_picks, mtp_batch_picks_.get(), (size_t)T * sizeof(kernels::MtpPick),
-                                       hipMemcpyDeviceToHost, stream_),
-                        "reading draft2s MTP picks");
+        const auto *host_cands = mtp_batch_cands_.enqueue((size_t)T * kernels::kLogitCands, stream_);
+        const auto *host_picks = mtp_batch_picks_.enqueue((size_t)T, stream_);
         STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "syncing draft2s MTP cands");
 
         std::vector<MtpCands> out((size_t)T);
@@ -4550,12 +4533,8 @@ std::vector<Qwen4MoeSession::MtpCands> Qwen4MoeSession::forward_mtp_cands_batch(
                                  mtp_batch_cands_nan_.get() + r, cand_ws_.get(), cand_ws_bytes_, stream_);
         }
     }
-    auto *host_cands = reinterpret_cast<kernels::LogitCand *>(host_batch_cands_.get());
-    STRIX_HIP_CHECK(hipMemcpyAsync(host_cands, mtp_batch_cands_.get(),
-                                   (size_t)T * kernels::kLogitCands * sizeof(kernels::LogitCand),
-                                   hipMemcpyDeviceToHost, stream_),
-                    "reading batched MTP candidates");
-    std::vector<MtpTop2> picks = mtp_batch_reduce(runs, pick_vocab);  // syncs the stream (the picks' copy)
+    const auto *host_cands = mtp_batch_cands_.enqueue((size_t)T * kernels::kLogitCands, stream_);
+    std::vector<MtpTop2> picks = mtp_batch_reduce(runs, pick_vocab);  // syncs both outputs
     std::vector<MtpCands> out((size_t)T);
     for (size_t r = 0; r < (size_t)T; ++r) {
         const MtpTop2 &t = picks[r];

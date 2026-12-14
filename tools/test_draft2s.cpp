@@ -10,6 +10,7 @@
 #include "kernels/types.hpp"
 #include "runtime/act_pca.hpp"
 #include "runtime/device_buffer.hpp"
+#include "runtime/mtp_readback.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q8_device.hpp"
 
@@ -190,26 +191,27 @@ void test_draft2s_gpu(hipStream_t stream) {
     // 2-Stage forward
     const size_t ws_bytes = kernels::draft2s_workspace_bytes(T, N_full, R, 1024);
     DeviceBuffer<uint8_t> d_ws(ws_bytes, "d2s_ws");
-    DeviceBuffer<kernels::LogitCand> d_2s_cands((size_t)(T * kernels::kLogitCands), "d2s_cands");
     DeviceBuffer<uint32_t> d_2s_nan((size_t)T, "d2s_nan");
-    DeviceBuffer<kernels::MtpPick> d_2s_picks((size_t)T, "d2s_picks");
+    const bool mapped = strix::mtp_mapped_readback();
+    strix::MtpReadback<kernels::MtpPick> picks;
+    strix::MtpReadback<kernels::LogitCand> cands;
+    picks.allocate(d_ref_picks.size(), "picks", mapped);
+    cands.allocate(d_ref_cands.size(), "candidates", mapped);
 
     kernels::Draft2SParams params{d_E.get(), d_P_sub.view(), d_w_q8.view(), d_map.get(), R, 2048, 512, 1024};
     kernels::draft2s_forward(d_x.get(), params, T, 2048, d_inv_T.get(), d_err.get(), d_err.get() + 3, d_err.get() + 6,
-                             reinterpret_cast<const kernels::EmbeddingError *>(d_err.get() + 9), d_2s_cands.get(),
-                             d_2s_nan.get(), d_2s_picks.get(), d_ws.get(), ws_bytes, stream);
+                             reinterpret_cast<const kernels::EmbeddingError *>(d_err.get() + 9), cands.get(),
+                             d_2s_nan.get(), picks.get(), d_ws.get(), ws_bytes, stream);
 
-    std::vector<kernels::LogitCand> ref_c((size_t)(T * kernels::kLogitCands)), d2s_c((size_t)(T * kernels::kLogitCands));
-    std::vector<kernels::MtpPick> ref_p((size_t)T), d2s_p((size_t)T);
+    std::vector<kernels::LogitCand> ref_c(d_ref_cands.size());
+    std::vector<kernels::MtpPick> ref_p(d_ref_picks.size());
     std::vector<uint32_t> d2s_nan((size_t)T);
+    const auto *d2s_c = cands.enqueue(ref_c.size(), stream);
+    const auto *d2s_p = picks.enqueue(ref_p.size(), stream);
     STRIX_HIP_CHECK(hipMemcpyAsync(ref_c.data(), d_ref_cands.get(), ref_c.size() * sizeof(kernels::LogitCand),
                                    hipMemcpyDeviceToHost, stream), "copy ref_c");
-    STRIX_HIP_CHECK(hipMemcpyAsync(d2s_c.data(), d_2s_cands.get(), d2s_c.size() * sizeof(kernels::LogitCand),
-                                   hipMemcpyDeviceToHost, stream), "copy d2s_c");
     STRIX_HIP_CHECK(hipMemcpyAsync(ref_p.data(), d_ref_picks.get(), ref_p.size() * sizeof(kernels::MtpPick),
                                    hipMemcpyDeviceToHost, stream), "copy ref_p");
-    STRIX_HIP_CHECK(hipMemcpyAsync(d2s_p.data(), d_2s_picks.get(), d2s_p.size() * sizeof(kernels::MtpPick),
-                                   hipMemcpyDeviceToHost, stream), "copy d2s_p");
     STRIX_HIP_CHECK(hipMemcpyAsync(d2s_nan.data(), d_2s_nan.get(), d2s_nan.size() * 4, hipMemcpyDeviceToHost, stream),
                     "copy d2s_nan");
     STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync test_draft2s_gpu");
@@ -235,13 +237,34 @@ void test_draft2s_gpu(hipStream_t stream) {
     DeviceBuffer<uint16_t> d_x_nan = DeviceBuffer<uint16_t>::from_host(x_nan, "test_x_nan");
     kernels::draft2s_forward(d_x_nan.get(), params, 1, 2048, d_inv_T.get(), d_err.get(), d_err.get() + 3,
                              d_err.get() + 6, reinterpret_cast<const kernels::EmbeddingError *>(d_err.get() + 9),
-                             d_2s_cands.get(), d_2s_nan.get(), d_2s_picks.get(), d_ws.get(), ws_bytes, stream);
+                             d_ref_cands.get(), d_2s_nan.get(), d_ref_picks.get(), d_ws.get(), ws_bytes, stream);
     uint32_t nan_flag = 0;
     kernels::MtpPick nan_pick{};
     STRIX_HIP_CHECK(hipMemcpyAsync(&nan_flag, d_2s_nan.get(), 4, hipMemcpyDeviceToHost, stream), "nan flag");
-    STRIX_HIP_CHECK(hipMemcpyAsync(&nan_pick, d_2s_picks.get(), sizeof(nan_pick), hipMemcpyDeviceToHost, stream), "nan pick");
+    STRIX_HIP_CHECK(hipMemcpyAsync(&nan_pick, d_ref_picks.get(), sizeof(nan_pick), hipMemcpyDeviceToHost, stream), "nan pick");
     STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync nan");
     STRIX_CHECK(nan_flag == 1u && nan_pick.nan == 1u, "NaN propagation failed");
+
+    // Compare all bytes with the original D2H path. Reuse the same allocations for a
+    // shrinking, picks-only draft2s batch with a deterministic NaN result.
+    kernels::logits_topk(d_logits.get(), T, 2048, 2048, cands.get(), d_ref_nan.get(), d_tws.get(), tws_bytes, stream);
+    const auto *host_c = cands.enqueue(ref_c.size(), stream);
+    for (int64_t r = 0; r < T; ++r) {
+        kernels::mtp_pick(d_logits.get() + r * 2048, 2048, inv_T[(size_t)r], d_err.get(), d_err.get() + 3, d_err.get() + 6,
+                          reinterpret_cast<const kernels::EmbeddingError *>(d_err.get() + 9), picks.get() + r, stream);
+    }
+    const auto *host_p = picks.enqueue(ref_p.size(), stream);
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync MTP readback");
+    STRIX_CHECK(std::memcmp(host_p, ref_p.data(), ref_p.size() * sizeof(*host_p)) == 0, "MTP pick bytes differ");
+    STRIX_CHECK(std::memcmp(host_c, ref_c.data(), ref_c.size() * sizeof(*host_c)) == 0, "MTP candidate bytes differ");
+
+    kernels::draft2s_forward(d_x_nan.get(), params, 1, 2048, d_inv_T.get(), d_err.get(), d_err.get() + 3,
+                             d_err.get() + 6, reinterpret_cast<const kernels::EmbeddingError *>(d_err.get() + 9),
+                             nullptr, nullptr, picks.get(), d_ws.get(), ws_bytes, stream);
+    host_p = picks.enqueue(1, stream);
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync MTP NaN readback");
+    STRIX_CHECK(std::memcmp(host_p, &nan_pick, sizeof(nan_pick)) == 0, "draft2s NaN pick bytes differ");
+    std::cout << "  PASS (" << (mapped ? "mapped" : "staged") << " MTP readback)\n";
 
     std::cout << "  PASS (T=1/4, row_map remap, p_top1, top-20, NaN)\n";
 }
