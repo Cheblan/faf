@@ -377,7 +377,7 @@ constexpr int kWgWaves = 8;        // 8 x 16 state columns = 128
 constexpr int kWgC = 32;           // chunk length
 constexpr int kWgLd = 128 + 8;     // [t][k] rows (BF16), 16-byte aligned
 constexpr int kWgLdT_Half = kWgC + 2;   // [t][s] rows for Half/Fast/Exact (fits <=32 KiB LDS on Half/Fast)
-constexpr int kWgLdT_Raw = kWgC + 8;    // [t][s] rows for HalfU (16-byte aligned, already >32 KiB with KTl)
+constexpr int kWgLdT_Raw = kWgC + 2;    // [t][s] rows for HalfU (shrinks LDS to 35616 B)
 constexpr int kWgLdKT = kWgC + 2;  // K~^T [k][t] rows (BF16): 128 x 34 fills a Q buffer (32 x 136) exactly; even (32-bit
                                    // fragment reads), 17 words (the 16 rows of a fragment in distinct banks)
 static_assert(128 * kWgLdKT <= kWgC * kWgLd, "K~^T fits the Q buffer it reuses");
@@ -570,22 +570,30 @@ __global__ void __launch_bounds__(kWgWaves * 32)
     if constexpr (kAhead) prefetch(0);
     for (int64_t c0 = 0; c0 < p.T; c0 += kWgC) {
         const int n = p.T - c0 < kWgC ? (int)(p.T - c0) : kWgC;
-        if constexpr (!kAhead) prefetch(c0);
         // Q, K rows: 8 threads per row, 16 contiguous elements each (vector loads); L2-normalized in FP32 (as the
         // scalar kernels), stored hi / lo. Split into Q then K scopes to keep live VGPRs below 256.
         {
             const int r = tid / 8, part = tid % 8;
-            const T *qrow = qkv + (c0 + r) * p.ts + kh * D + part * 16, *krow = qrow + p.Hk * D;
+            const T *qrow = qkv + (c0 + (r < n ? r : 0)) * p.ts + kh * D + part * 16, *krow = qrow + p.Hk * D;
             const bool in = r < n;
             if constexpr (sizeof(T) == 2) {
-                const auto zf = [in](uint4 u) { return in ? u : make_uint4(0, 0, 0, 0); };
-                reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[0] = zf(pv0);
-                reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[1] = zf(pv1);
+                if constexpr (kAhead) {
+                    const auto zf = [in](uint4 u) { return in ? u : make_uint4(0, 0, 0, 0); };
+                    reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[0] = zf(pv0);
+                    reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[1] = zf(pv1);
+                } else {
+                    const T *vrow = qkv + (c0 + (in ? r : 0)) * p.ts + 2 * p.Hk * D + h * D + part * 16;
+                    reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[0] =
+                        in ? reinterpret_cast<const uint4 *>(vrow)[0] : make_uint4(0, 0, 0, 0);
+                    reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[1] =
+                        in ? reinterpret_cast<const uint4 *>(vrow)[1] : make_uint4(0, 0, 0, 0);
+                }
             }
             {
                 float qv[16], sq = 0.0f;
                 if constexpr (sizeof(T) == 2) {
-                    const uint4 qa = in ? pq0 : make_uint4(0, 0, 0, 0), qb = in ? pq1 : make_uint4(0, 0, 0, 0);
+                    const uint4 qa = in ? (kAhead ? pq0 : reinterpret_cast<const uint4 *>(qrow)[0]) : make_uint4(0, 0, 0, 0);
+                    const uint4 qb = in ? (kAhead ? pq1 : reinterpret_cast<const uint4 *>(qrow)[1]) : make_uint4(0, 0, 0, 0);
                     const uint32_t qw[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -624,7 +632,8 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             {
                 float kv[16], sk = 0.0f;
                 if constexpr (sizeof(T) == 2) {
-                    const uint4 ka = in ? pk0 : make_uint4(0, 0, 0, 0), kb = in ? pk1 : make_uint4(0, 0, 0, 0);
+                    const uint4 ka = in ? (kAhead ? pk0 : reinterpret_cast<const uint4 *>(krow)[0]) : make_uint4(0, 0, 0, 0);
+                    const uint4 kb = in ? (kAhead ? pk1 : reinterpret_cast<const uint4 *>(krow)[1]) : make_uint4(0, 0, 0, 0);
                     const uint32_t kw[8] = {ka.x, ka.y, ka.z, ka.w, kb.x, kb.y, kb.z, kb.w};
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -666,7 +675,7 @@ __global__ void __launch_bounds__(kWgWaves * 32)
         if (w == 0) {
             const int t = lane;
             float gv, bv;
-            if constexpr (sizeof(T) == 2) gv = t < n ? g_pf : 0.0f, bv = t < n ? b_pf : 0.0f;
+            if constexpr (kAhead && sizeof(T) == 2) gv = t < n ? g_pf : 0.0f, bv = t < n ? b_pf : 0.0f;
             else gv = t < n ? g[(c0 + t) * p.Hv + h] : 0.0f, bv = t < n ? beta[(c0 + t) * p.Hv + h] : 0.0f;
 #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {

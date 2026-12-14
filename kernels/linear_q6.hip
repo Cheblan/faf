@@ -4,6 +4,7 @@
 #include "kernels/device_info.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace strix::kernels {
@@ -300,6 +301,121 @@ __global__ void __launch_bounds__(kThreads) linear_q6_kernel(const TX *x, const 
         }
 }
 
+template <typename TY, int G, bool P16 = false>
+__global__ void __launch_bounds__(kThreads)
+    linear_q6_wide_rw2_kernel(const uint16_t *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, TY *y,
+                              int64_t M, int64_t N, int64_t K, int KS) {
+    __shared__ float part[kThreads / 32][2][kWideRowsPerPass];
+    const int lane = threadIdx.x % warpSize;
+    const int wave = threadIdx.x / warpSize;
+    const int64_t n0 = ((int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS) * 2;
+    const int ks = wave % KS;
+    const int64_t m0 = (int64_t)blockIdx.y * kWideRowsPerPass;
+    const int rows = (int)((M - m0) < kWideRowsPerPass ? (M - m0) : kWideRowsPerPass);
+
+    float acc[2][kWideRowsPerPass];
+#pragma unroll
+    for (int rw = 0; rw < 2; ++rw)
+#pragma unroll
+        for (int r = 0; r < kWideRowsPerPass; ++r) acc[rw][r] = 0.f;
+
+    if (n0 < N) {
+        const int64_t KT = K / kChunk, groups = K / G;
+        const int64_t row_bytes = K / 2 + K * 2 / 8;
+        for (int64_t k = ((int64_t)ks * warpSize + lane) * kChunk; k < K; k += (int64_t)KS * warpSize * kChunk) {
+            const int64_t c = k / kChunk, g = k / G;
+            uint32_t cp[2][kChunk / 2];
+            float s_v[2], mn_v[2];
+#pragma unroll
+            for (int rw = 0; rw < 2; ++rw) {
+                const int64_t n = n0 + rw;
+                if (n < N) {
+                    uint4 lo;
+                    HighBitsQ6 hb;
+                    if constexpr (P16) {
+                        const int64_t p16_p = n / 16, p16_rr = n & 15;
+                        const uint8_t *tp = q + (p16_p * KT + c) * 384;
+                        lo = reinterpret_cast<const uint4 *>(tp)[p16_rr];
+                        const uint2 v = reinterpret_cast<const uint2 *>(tp + 256)[p16_rr];
+                        hb.w[0] = v.x;
+                        hb.w[1] = v.y;
+                        s_v[rw] = bf16_bits_to_f32(scale[(p16_p * groups + g) * 16 + p16_rr]);
+                        mn_v[rw] = bf16_bits_to_f32(minv[(p16_p * groups + g) * 16 + p16_rr]);
+                    } else {
+                        const uint8_t *row = q + n * row_bytes;
+                        lo = reinterpret_cast<const uint4 *>(row)[c];
+                        hb = HighBitsQ6::load(row + K / 2, k);
+                        s_v[rw] = bf16_bits_to_f32(scale[n * groups + g]);
+                        mn_v[rw] = bf16_bits_to_f32(minv[n * groups + g]);
+                    }
+                    const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
+#pragma unroll
+                    for (int p = 0; p < kChunk / 2; ++p) cp[rw][p] = code_pair_q6(words, hb, p);
+                }
+            }
+            for (int r = 0; r < rows; ++r) {
+                const uint4 *xp = reinterpret_cast<const uint4 *>(x + (m0 + r) * K + k);
+                const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
+                const uint32_t xw0[4] = {u0.x, u0.y, u0.z, u0.w};
+                const uint32_t xw1[4] = {u1.x, u1.y, u1.z, u1.w};
+                const uint32_t xw2[4] = {u2.x, u2.y, u2.z, u2.w};
+                const uint32_t xw3[4] = {u3.x, u3.y, u3.z, u3.w};
+                float xs0 = 0.f, xs1 = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) xs0 = dot2(xw0[j], kOnePair, xs0);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) xs0 = dot2(xw1[j], kOnePair, xs0);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) xs1 = dot2(xw2[j], kOnePair, xs1);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) xs1 = dot2(xw3[j], kOnePair, xs1);
+#pragma unroll
+                for (int rw = 0; rw < 2; ++rw) {
+                    if (n0 + rw < N) {
+                        float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) d0 = dot2(xw0[j], cp[rw][j], d0);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) d0 = dot2(xw1[j], cp[rw][4 + j], d0);
+                        acc[rw][r] = fmaf(s_v[rw], d0, fmaf(mn_v[rw], xs0, acc[rw][r]));
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) d1 = dot2(xw2[j], cp[rw][8 + j], d1);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) d1 = dot2(xw3[j], cp[rw][12 + j], d1);
+                        acc[rw][r] = fmaf(s_v[rw], d1, fmaf(mn_v[rw], xs1, acc[rw][r]));
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int rw = 0; rw < 2; ++rw)
+#pragma unroll
+        for (int r = 0; r < kWideRowsPerPass; ++r)
+            for (int off = warpSize / 2; off > 0; off >>= 1) acc[rw][r] += __shfl_xor(acc[rw][r], off);
+    if (KS == 1) {
+        if (lane == 0)
+            for (int rw = 0; rw < 2; ++rw)
+                if (n0 + rw < N)
+                    for (int r = 0; r < rows; ++r) store(y, (m0 + r) * N + n0 + rw, acc[rw][r]);
+        return;
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int rw = 0; rw < 2; ++rw)
+#pragma unroll
+            for (int r = 0; r < kWideRowsPerPass; ++r) part[wave][rw][r] = acc[rw][r];
+    __syncthreads();
+    if (lane == 0 && ks == 0)
+        for (int rw = 0; rw < 2; ++rw)
+            if (n0 + rw < N)
+                for (int r = 0; r < rows; ++r) {
+                    float v = 0.f;
+                    for (int i = 0; i < KS; ++i) v += part[wave + i][rw][r];
+                    store(y, (m0 + r) * N + n0 + rw, v);
+                }
+}
+
 // Split-K factor: waves per output row, ~2048 codes a wave - linear_q4's rule (the same 32 codes per lane step).
 int split_k(int64_t K) {
     int ks = 1;
@@ -327,6 +443,28 @@ void launch_mr(const char *fn, const TX *x, const Q6DeviceView &w, TY *y, int64_
     else go(std::false_type{});
 }
 
+template <typename TY>
+void launch_wide_rw2(const char *fn, const uint16_t *x, const Q6DeviceView &w, TY *y, int64_t M, int KS,
+                     hipStream_t stream) {
+    const int waves = kThreads / device_warp_size(kThreads);
+    STRIX_CHECK(KS >= 1 && waves % KS == 0, fn, ": split-K factor ", KS, " must divide the ", waves, " waves of a block");
+    const int64_t rows_per_block = (waves / KS) * 2;
+    const dim3 grid((unsigned)((w.N + rows_per_block - 1) / rows_per_block),
+                    (unsigned)((M + kWideRowsPerPass - 1) / kWideRowsPerPass)),
+        block(kThreads);
+    auto go = [&](auto p16_c) {
+        constexpr bool P16 = decltype(p16_c)::value;
+        switch (w.G) {
+            case 32: linear_q6_wide_rw2_kernel<TY, 32, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
+            case 64: linear_q6_wide_rw2_kernel<TY, 64, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
+            case 128: linear_q6_wide_rw2_kernel<TY, 128, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
+            default: STRIX_FAIL(fn, ": group size ", w.G, " unsupported (32, 64 or 128)");
+        }
+    };
+    if (w.layout == WeightLayout::Panel16) go(std::true_type{});
+    else go(std::false_type{});
+}
+
 template <typename TX, typename TY>
 void launch(const char *fn, const TX *x, const Q6DeviceView &w, TY *y, int64_t M, hipStream_t stream) {
     // Exact short-M unrolling for MTP speculative verify and batched verification (M = 1-11)
@@ -341,7 +479,19 @@ void launch(const char *fn, const TX *x, const Q6DeviceView &w, TY *y, int64_t M
     else if (M == 9) launch_mr<TX, TY, 9>(fn, x, w, y, M, split_k(w.K), stream);
     else if (M == 10) launch_mr<TX, TY, 10>(fn, x, w, y, M, split_k(w.K), stream);
     else if (M == 11) launch_mr<TX, TY, 11>(fn, x, w, y, M, split_k(w.K), stream);
-    else launch_mr<TX, TY, kWideRowsPerPass>(fn, x, w, y, M, split_k(w.K), stream);
+    else {
+        if constexpr (std::is_same_v<TX, uint16_t>) {
+            static const bool use_rw2 = [] {
+                const char *e = std::getenv("FAF_Q6_RW2");
+                return !e || std::atoi(e) != 0;
+            }();
+            if (use_rw2) {
+                launch_wide_rw2<TY>(fn, x, w, y, M, split_k(w.K), stream);
+                return;
+            }
+        }
+        launch_mr<TX, TY, kWideRowsPerPass>(fn, x, w, y, M, split_k(w.K), stream);
+    }
 }
 
 }  // namespace
