@@ -1183,7 +1183,6 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
     if (const char *gm = std::getenv("FAF_GROUPED_MIN_T")) {
         grouped_min_t_ = std::max<int64_t>(2, std::atoi(gm));
     }
-    if (const char *v = std::getenv("FAF_WAVE_DOWN")) wave_down_ = std::strcmp(v, "1") == 0;
     if (const char *de = std::getenv("FAF_DEDUP_SMALL_T")) {
         const int v = std::atoi(de);
         small_dedup_min_t_ = (v <= 0) ? 0 : v;
@@ -3272,7 +3271,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(),
                                                          act, l_expert_err, stream_);
             }
-            const bool wave = wave_down_ && l.down.bits == 4 &&
+            const bool wave = l.down.bits == 4 &&
                 kernels::try_q4_combine_wave(hh_.get(), l.down.q4, Estack, route_ids_.get(), route_coef_.get(),
                                              T, A, y_.get(), act, l_expert_err, stream_);
             if (!wave)

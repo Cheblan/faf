@@ -1040,7 +1040,6 @@ private:
     DeviceBuffer<uint8_t> small_dedup_ws_;
     size_t small_dedup_ws_bytes_ = 0;
     int small_dedup_min_t_ = 2;
-    bool wave_down_ = false;
     int64_t grouped_min_t_ = kGroupedMinTokens;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
     // ---------------------------------------- interleaved mRoPE (vision Phase A), per-state position data in
