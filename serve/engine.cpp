@@ -1783,7 +1783,6 @@ void Engine::run(Job &job, Slot &sl) {
         int32_t carry = -1;
         float ema_T = 48.0f;
         float ema_E = 3.2f;
-        HeadRate head_rate;  // the head's rate a suffix chain must beat: its rounds a chain was declined for
         const bool is_auto_lut = (mtp_cfg.lut_mode == Options::MtpLutMode::Auto);
         const int mtp_regime = OnlineMtpLut::regime_for_temp(req.sampling.temperature);
         const float mtp_inv_T = (req.sampling.temperature > 1e-6) ? static_cast<float>(1.0 / req.sampling.temperature) : 1.0f;
@@ -1802,6 +1801,8 @@ void Engine::run(Job &job, Slot &sl) {
         // sl.seq only grows inside this loop).
         const bool suffix_on = options_.suffix_draft && sl.be->has_mtp();
         const int suffix_regime = is_greedy ? 0 : 1;
+        // Persists per slot/regime across turns so short tool-call turns inherit the model's observed head rate.
+        HeadRate &head_rate = sl.suffix_head_rate[suffix_regime];
         const bool has_lookup_view = suffix_on && !req.suffix_lookup_tokens.empty();
         if (suffix_on) {
             sl.suffix.sync(sl.seq);
@@ -2047,7 +2048,7 @@ void Engine::run(Job &job, Slot &sl) {
                 // head's rate in this request (HeadRate: its full chain, then what its rounds against a chain give).
                 // The head's step-0 draft is the agreement check, so a suffix round costs one draft step and one verify.
                 if (suffix_on && !head_rate.started())
-                    head_rate.start((double)(draft_max + 1),
+                    head_rate.start(0.85 * (double)(draft_max + 1),
                                     (double)get_verify_cost(draft_max + 1, &mtp_cfg.hw_profile, true) +
                                         (double)draft_max * (double)draft_step_ms);
                 int64_t sfx_k = 0;  // suffix tokens to verify on agreement (0: no suffix draft this step)

@@ -1006,6 +1006,7 @@ private:
         SuffixIndex suffix;           // seq's suffix drafting index (the slot's thread only)
         SuffixIndex suffix_lookup;    // stripped-line-number tool_response index (slot's thread only)
         SuffixAcceptance suffix_acc;  // its drafts' acceptance (the slot's thread only)
+        HeadRate suffix_head_rate[SuffixAcceptance::kRegimes]{};  // persistent per-regime head rate (slot's thread only)
     };
     void worker(Slot &sl);
     void run(Job &job, Slot &sl);
