@@ -66,6 +66,9 @@ void linear_q4_experts_gather_swiglu_dedup(const void *x, const Q4DeviceView &w,
 void linear_q5_experts_gather_swiglu_dedup(const void *x, const Q5DeviceView &w, int64_t E, const void *ws,
                                            size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, uint32_t *err,
                                            hipStream_t stream);
+// Wave32 Q4 short down. Returns false without launching for other shapes or layouts.
+bool try_q4_combine_wave(const void *h, const Q4DeviceView &w, int64_t E, const int32_t *ids, const float *coef,
+                         int64_t M, int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream);
 void check_expert_error(const uint32_t *err, const char *what);
 // The same check on the 3 words already on the host (read back with the forward's one sync).
 void report_expert_error(const uint32_t e[3], const char *what);

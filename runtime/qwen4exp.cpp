@@ -3271,8 +3271,12 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(),
                                                          act, l_expert_err, stream_);
             }
-            kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(), T, A,
-                                               y_.get(), act, l_expert_err, stream_);
+            const bool wave = l.down.bits == 4 &&
+                kernels::try_q4_combine_wave(hh_.get(), l.down.q4, Estack, route_ids_.get(), route_coef_.get(),
+                                             T, A, y_.get(), act, l_expert_err, stream_);
+            if (!wave)
+                kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(), T, A,
+                                                   y_.get(), act, l_expert_err, stream_);
         }
         show(L + "experts_h", hh_.get(), A * D.inter, h_f16 ? ProbeType::F16 : pt);  // the routed experts' down input, T rows of A slots
         if (overlap_shared && !fold_shared) {

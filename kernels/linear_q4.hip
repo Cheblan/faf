@@ -745,6 +745,52 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// Short 125B down: preserve combine's (token, column) grid and flattened A*K reduction.
+// One wave owns each output. Keep route metadata in lanes 0..A-1 instead of staging terms in LDS.
+__global__ void __launch_bounds__(kThreads)
+    q4_combine_wave_kernel(const uint16_t *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
+                           const int32_t *ids, const float *coef, int E, int A, uint16_t *y, uint32_t *err) {
+    constexpr int K = 640, N = 2560, chunks = K / kChunk;
+    const int m = blockIdx.x, lane = threadIdx.x % 32;
+    const int n = blockIdx.y * (kThreads / 32) + threadIdx.x / 32;
+    const int slot = m * A + lane;
+    const int id = lane < A ? ids[slot] : 0;
+    const float weight = lane < A ? coef[slot] : 0.f;
+    const unsigned bad = (unsigned)__ballot(id < 0 || id >= E);
+    if (bad) {
+        if (n == 0 && lane == __ffs(bad) - 1) expert_id_ok(id, E, err, slot);
+        if (lane == 0) store(y, m * N + n, __int_as_float(0x7fc00000));
+        return;
+    }
+    float acc = 0.f;
+    for (int base = 0; base < A * chunks; base += 32) {
+        const int c = base + lane, a = c / chunks;
+        // All lanes must shuffle before masking the tail. A=10 ends with 8 lanes needing lane 9.
+        const int expert = __shfl(id, a, 32);
+        const float coeff = __shfl(weight, a, 32);
+        if (c >= A * chunks) break;
+        uint32_t words[4];
+        QHigh32<0> hb;
+        float s, mn;
+        load_q4_chunk<128, 0, false>(q, scale, minv, K, chunks, K / 128, expert * N + n, c % chunks, words, hb, s, mn);
+        const auto *hp = reinterpret_cast<const uint4 *>(h + m * A * K + c * kChunk);
+        float dot = 0.f, xsum = 0.f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint4 v = hp[g];
+            const uint32_t x[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                dot = dot2(x[p], code_pair_q45<0>(words[g], 0, g, p), dot);
+                xsum = dot2(x[p], kOnePair, xsum);
+            }
+        }
+        acc = fmaf(coeff, fmaf(s, dot, mn * xsum), acc);
+    }
+    acc = reduce_row(acc, nullptr, 0, 0, 1);
+    if (lane == 0) store(y, m * N + n, acc);
+}
+
 int device_warp_size() { return kernels::device_warp_size(kThreads); }
 
 template <typename TX, typename TY, int MR>
@@ -986,6 +1032,20 @@ void check_expert_error(const uint32_t *err, const char *what) {
 void report_expert_error(const uint32_t e[3], const char *what) {
     STRIX_CHECK(e[0] == 0, what, ": expert id ", (int32_t)e[1], " at slot ", e[2],
                 " (token * A + a) is out of range; outputs for that token are NaN");
+}
+
+bool try_q4_combine_wave(const void *h, const Q4DeviceView &w, int64_t E, const int32_t *ids, const float *coef,
+                         int64_t M, int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream) {
+    if (M < 3 || M > 5 || (A != 10 && A != 11) || E < A || E > 1024 || w.N != E * 2560 ||
+        w.K != 640 || w.G != 128 || w.layout != WeightLayout::RowMajor || act != Act::BF16 ||
+        split_k(w.K) != 1 || device_warp_size() != 32) return false;
+    check_weight_view("try_q4_combine_wave", w);
+    STRIX_CHECK(ids && coef && h && y && err && (uintptr_t)h % 16 == 0, "try_q4_combine_wave: bad pointer or alignment");
+    check_no_overlap("try_q4_combine_wave", h, M * A * w.K * 2, y, M * 2560 * 2);
+    q4_combine_wave_kernel<<<dim3((unsigned)M, 2560 / (kThreads / 32)), kThreads, 0, stream>>>(
+        static_cast<const uint16_t *>(h), w.q, w.scale, w.minv, ids, coef, (int)E, (int)A, static_cast<uint16_t *>(y), err);
+    STRIX_HIP_CHECK_LAUNCH("q4_combine_wave M=", M, " A=", A);
+    return true;
 }
 
 size_t moe_dedup_small_bytes(int64_t M, int64_t A) {
