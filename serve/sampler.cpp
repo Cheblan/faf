@@ -240,12 +240,19 @@ bool ban_tokens(LogitRows &l, int64_t r, const std::vector<int32_t> &ids) {
         STRIX_CHECK(l.full.size() == (size_t)(l.rows * l.row), "ban_tokens: ", l.full.size(), " floats for ", l.rows,
                     " rows of ", l.row);
         float *x = l.full.data() + r * l.row;
-        const int32_t top = (int32_t)(std::max_element(x, x + l.row) - x);  // NaN rows fail in the sampler
+        // Only the best banned id can be the original argmax. Stop at the first logit that beats it
+        // (a tie also wins to its left). Like max_element, keep a leading NaN and ignore later NaNs.
+        int32_t best = -1;
         for (const int32_t id : ids) {
             STRIX_CHECK(id >= 0 && id < l.row, "ban_tokens: id ", id, ", expected 0..", l.row - 1);
-            x[id] = -std::numeric_limits<float>::infinity();
+            if (!std::isnan(x[id]) && (best < 0 || x[id] > x[best] || (x[id] == x[best] && id < best)))
+                best = id;
         }
-        return banned(top);
+        const bool top = std::isnan(x[0]) ? banned(0) :
+            best >= 0 && std::none_of(x, x + best, [v = x[best]](float a) { return a >= v; }) &&
+            std::none_of(x + best + 1, x + l.row, [v = x[best]](float a) { return a > v; });
+        for (const int32_t id : ids) x[id] = -std::numeric_limits<float>::infinity();
+        return top;
     }
     STRIX_CHECK(l.cand_v.size() == (size_t)(l.rows * l.cands) && l.cand_id.size() == l.cand_v.size(),
                 "ban_tokens: candidate arrays ", l.cand_v.size(), " / ", l.cand_id.size(), " for ", l.rows, " rows of ",
