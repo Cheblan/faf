@@ -5,6 +5,7 @@
 #include "kernels/qsplit.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace strix::kernels {
@@ -483,15 +484,15 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 constexpr int kSmallDedupMaxE = 1024;
-constexpr int kSmallDedupMaxM = 8;
-constexpr int kSmallDedupMaxS = 128;
+constexpr int kSmallDedupMaxM = 16;
+constexpr int kSmallDedupMaxS = 256;
 
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(256)
     moe_dedup_small_kernel(const int32_t *ids, int64_t S, int64_t E, int32_t *ws, uint32_t *err) {
     __shared__ int32_t s_uidx[kSmallDedupMaxE];
     __shared__ int32_t s_n;
     const int tid = (int)threadIdx.x;
-    for (int i = tid; i < (int)E; i += 128) s_uidx[i] = -1;
+    for (int i = tid; i < (int)E; i += 256) s_uidx[i] = -1;
     if (tid == 0) s_n = 0;
     __syncthreads();
 
@@ -572,6 +573,16 @@ __global__ void __launch_bounds__(kThreads)
             load_q4_chunk<G, HB, P16>(q, scale, minv, K, chunks, groups, rg, c, wg, hbg, sg, mng);
             load_q4_chunk<G, HB, P16>(q, scale, minv, K, chunks, groups, ru, c, wu, hbu, su, mnu);
             if constexpr (std::is_same_v<T, uint16_t>) {
+                uint32_t cpg[16], cpu[16];
+#pragma unroll
+                for (int g8 = 0; g8 < 4; ++g8) {
+                    const uint32_t wgi = wg[g8], wui = wu[g8];
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        cpg[g8 * 4 + p] = code_pair_q45<HB>(wgi, hbg.w, g8, p);
+                        cpu[g8 * 4 + p] = code_pair_q45<HB>(wui, hbu.w, g8, p);
+                    }
+                }
                 for (int r = 0; r < rows; ++r) {
                     const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)s_m[r] * K + c * kChunk);
                     float dot_g = 0.f, dot_u = 0.f, xsum = 0.f;
@@ -579,11 +590,10 @@ __global__ void __launch_bounds__(kThreads)
                     for (int g8 = 0; g8 < 4; ++g8) {
                         const uint4 xu = xp[g8];
                         const uint32_t xw[4] = {xu.x, xu.y, xu.z, xu.w};
-                        const uint32_t wgi = wg[g8], wui = wu[g8];
 #pragma unroll
                         for (int p = 0; p < 4; ++p) {
-                            dot_g = dot2(xw[p], code_pair_q45<HB>(wgi, hbg.w, g8, p), dot_g);
-                            dot_u = dot2(xw[p], code_pair_q45<HB>(wui, hbu.w, g8, p), dot_u);
+                            dot_g = dot2(xw[p], cpg[g8 * 4 + p], dot_g);
+                            dot_u = dot2(xw[p], cpu[g8 * 4 + p], dot_u);
                             xsum = dot2(xw[p], kOnePair, xsum);
                         }
                     }
@@ -621,6 +631,7 @@ __global__ void __launch_bounds__(kThreads)
             const float hv = as_stored(silu(g), y) * u;
             store(y, (int64_t)s_slot[r] * I + j, ok ? hv : __int_as_float(0x7fc00000));
         }
+        if (KS > 1 && r + 1 < rows) __syncthreads();
     }
 }
 
@@ -639,22 +650,26 @@ __global__ void __launch_bounds__(kThreads)
     __shared__ float part[kThreads / 32];
     __shared__ int32_t s_ids[64];
     __shared__ float s_coef[64];
-    __shared__ int s_bad;
+    __shared__ uint8_t s_ok[64];
     const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
     const int64_t m = blockIdx.x;
     const int64_t n = (int64_t)blockIdx.y * (blockDim.x / warpSize / KS) + wave / KS;
     const uint32_t kc = (uint32_t)(K / kChunk);  // chunks per expert row (32-bit: A*kc < 2^32, checked on launch)
     const int64_t groups = K / G;
-    if (threadIdx.x == 0) s_bad = 0;
-    __syncthreads();
     if (threadIdx.x < A) {
         const int32_t id = ids[m * A + threadIdx.x];
         s_ids[threadIdx.x] = id;
         s_coef[threadIdx.x] = coef[m * A + threadIdx.x];
-        if (id < 0 || id >= E) atomicExch(&s_bad, 1);
+        s_ok[threadIdx.x] = (id >= 0 && id < E) ? 1u : 0u;
     }
     __syncthreads();
-    const bool ok = (s_bad == 0);
+    bool ok = true;
+    for (int a_i = 0; a_i < (int)A; ++a_i) {
+        if (!s_ok[a_i]) {
+            ok = false;
+            break;
+        }
+    }
     float acc = 0.f;
     if (ok && n < N) {
         const uint32_t c0 = (uint32_t)(ks * warpSize + lane);
@@ -984,7 +999,7 @@ void moe_dedup_small(const int32_t *ids, int64_t M, int64_t A, int64_t E, void *
     STRIX_CHECK(M >= 1 && M <= kSmallDedupMaxM && S <= kSmallDedupMaxS && E >= 1 && E <= kSmallDedupMaxE,
                 "moe_dedup_small: M=", M, " A=", A, " E=", E);
     STRIX_CHECK(ws_bytes >= moe_dedup_small_bytes(M, A), "moe_dedup_small: ws_bytes too small");
-    moe_dedup_small_kernel<<<1, 128, 0, stream>>>(ids, S, E, static_cast<int32_t *>(ws), err);
+    moe_dedup_small_kernel<<<1, 256, 0, stream>>>(ids, S, E, static_cast<int32_t *>(ws), err);
     STRIX_HIP_CHECK_LAUNCH("moe_dedup_small M=", M, " A=", A, " E=", E);
 }
 
@@ -1002,6 +1017,12 @@ void launch_experts_dedup(const T *x, const Q4DeviceView &w, int64_t E, const in
         constexpr int G = decltype(g_c)::value;
         if (M <= 5) {
             linear_q4_experts_gather_swiglu_dedup_kernel<T, G, HB, P16, 5><<<grid, block, 0, stream>>>(
+                x, w.q, w.scale, w.minv, ws, S, E, A, y, N, w.K, KS);
+        } else if (M <= 8) {
+            linear_q4_experts_gather_swiglu_dedup_kernel<T, G, HB, P16, 8><<<grid, block, 0, stream>>>(
+                x, w.q, w.scale, w.minv, ws, S, E, A, y, N, w.K, KS);
+        } else if (M <= 12) {
+            linear_q4_experts_gather_swiglu_dedup_kernel<T, G, HB, P16, 12><<<grid, block, 0, stream>>>(
                 x, w.q, w.scale, w.minv, ws, S, E, A, y, N, w.K, KS);
         } else {
             linear_q4_experts_gather_swiglu_dedup_kernel<T, G, HB, P16, kSmallDedupMaxM><<<grid, block, 0, stream>>>(

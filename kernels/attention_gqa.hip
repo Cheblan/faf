@@ -685,7 +685,7 @@ int device_units() {
 
 // n: the most keys any query of the call attends to.
 int64_t keys_per_split(const AttentionShape &s, int64_t n) {
-    if (s.T <= 8) {
+    if (s.T <= 16) {
         int64_t kps = 8 * kTile;  // 128 keys (8 tiles): constant across all dense (< 2048) and QSA (<= 2051) depths
         while (n > kps * 32 && (n + kps * 2 - 1) / (kps * 2) <= kMaxSplits) kps *= 2;
         if ((n + kps - 1) / kps > kMaxSplits) kps = ((n + kMaxSplits - 1) / kMaxSplits + kTile - 1) / kTile * kTile;

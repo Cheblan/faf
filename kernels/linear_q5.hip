@@ -216,28 +216,30 @@ __global__ void __launch_bounds__(kThreads) linear_q5_kernel(const TX *x, const 
                             const uint32_t xw1[4] = {u1_val.x, u1_val.y, u1_val.z, u1_val.w};
                             const uint32_t xw2[4] = {u2_val.x, u2_val.y, u2_val.z, u2_val.w};
                             const uint32_t xw3[4] = {u3_val.x, u3_val.y, u3_val.z, u3_val.w};
-                            float dot = 0.f, xsum = 0.f;
+                            float dot0 = 0.f, xsum0 = 0.f;
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw0[j], cp[j], dot);
-                                xsum = dot2(xw0[j], kOnePair, xsum);
+                                dot0 = dot2(xw0[j], cp[j], dot0);
+                                xsum0 = dot2(xw0[j], kOnePair, xsum0);
                             }
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw1[j], cp[4 + j], dot);
-                                xsum = dot2(xw1[j], kOnePair, xsum);
+                                dot0 = dot2(xw1[j], cp[4 + j], dot0);
+                                xsum0 = dot2(xw1[j], kOnePair, xsum0);
+                            }
+                            acc[r] = fmaf(s, dot0, fmaf(mn, xsum0, acc[r]));
+                            float dot1 = 0.f, xsum1 = 0.f;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                dot1 = dot2(xw2[j], cp[8 + j], dot1);
+                                xsum1 = dot2(xw2[j], kOnePair, xsum1);
                             }
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw2[j], cp[8 + j], dot);
-                                xsum = dot2(xw2[j], kOnePair, xsum);
+                                dot1 = dot2(xw3[j], cp[12 + j], dot1);
+                                xsum1 = dot2(xw3[j], kOnePair, xsum1);
                             }
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw3[j], cp[12 + j], dot);
-                                xsum = dot2(xw3[j], kOnePair, xsum);
-                            }
-                            acc[r] = fmaf(s, dot, fmaf(mn, xsum, acc[r]));
+                            acc[r] = fmaf(s, dot1, fmaf(mn, xsum1, acc[r]));
                         }
                     }
                 }
