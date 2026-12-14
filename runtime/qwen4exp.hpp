@@ -1040,6 +1040,7 @@ private:
     DeviceBuffer<uint8_t> small_dedup_ws_;
     size_t small_dedup_ws_bytes_ = 0;
     int small_dedup_min_t_ = 3;
+    bool dedup_down_ = false;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
     // ---------------------------------------- interleaved mRoPE (vision Phase A), per-state position data in
     // Qwen4ExpSeqState; here the per-forward upload machinery (text-only forwards touch none of it - not one

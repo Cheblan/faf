@@ -730,6 +730,55 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// One block per output column. Share a down-weight chunk across every token routed to that
+// expert. Scatter the unweighted FP32 terms to their ORIGINAL slots in LDS. The order in
+// which moe_dedup_small numbered experts and slots must never become the reduction order.
+__global__ void __launch_bounds__(kThreads)
+    q4_combine_dedup_kernel(const uint16_t *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
+                            const int32_t *ws, const float *coef, int M, int A, uint16_t *y) {
+    constexpr int K = 640, N = 2560, chunks = K / kChunk;
+    __shared__ float terms[5 * 11 * chunks];
+    const int n = blockIdx.x, tid = threadIdx.x, slots = M * A;
+    const int32_t *expert = ws + 1, *count = expert + slots, *route = count + slots;
+    for (int i = tid; i < ws[0] * chunks; i += kThreads) {
+        const int u = i / chunks, c = i % chunks, id = expert[u];
+        if (id < 0) {  // moe_dedup_small already recorded this invalid route in err
+            terms[route[u * kSmallDedupMaxM] * chunks + c] = __int_as_float(0x7fc00000);
+            continue;
+        }
+        uint32_t words[4];
+        QHigh32<0> hb;
+        float s, mn;
+        load_q4_chunk<128, 0, false>(q, scale, minv, K, chunks, K / 128, id * N + n, c, words, hb, s, mn);
+        const int rows = min(count[u], kSmallDedupMaxM);
+        for (int r = 0; r < rows; ++r) {
+            const int slot = route[u * kSmallDedupMaxM + r];
+            const auto *hp = reinterpret_cast<const uint4 *>(h + slot * K + c * kChunk);
+            float dot = 0.f, xsum = 0.f;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint4 v = hp[g];
+                const uint32_t x[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    dot = dot2(x[p], code_pair_q45<0>(words[g], 0, g, p), dot);
+                    xsum = dot2(x[p], kOnePair, xsum);
+                }
+            }
+            terms[slot * chunks + c] = fmaf(s, dot, mn * xsum);
+        }
+    }
+    __syncthreads();
+    // K=640 uses KS=1. Keep the same lane strides, coefficient FMAs and shuffle tree as combine.
+    const int m = tid / 32, lane = tid % 32;
+    if (m >= M) return;
+    float acc = 0.f;
+    for (int c = lane; c < A * chunks; c += 32)
+        acc = fmaf(coef[m * A + c / chunks], terms[m * A * chunks + c], acc);
+    acc = reduce_row(acc, nullptr, m, 0, 1);
+    if (lane == 0) store(y, m * N + n, acc);
+}
+
 int device_warp_size() { return kernels::device_warp_size(kThreads); }
 
 template <typename TX, typename TY, int MR>
@@ -971,6 +1020,22 @@ void check_expert_error(const uint32_t *err, const char *what) {
 void report_expert_error(const uint32_t e[3], const char *what) {
     STRIX_CHECK(e[0] == 0, what, ": expert id ", (int32_t)e[1], " at slot ", e[2],
                 " (token * A + a) is out of range; outputs for that token are NaN");
+}
+
+bool try_q4_combine_dedup(const void *h, const Q4DeviceView &w, int64_t E, const void *ws, size_t ws_bytes,
+                          const float *coef, int64_t M, int64_t A, void *y, Act act, hipStream_t stream) {
+    if (M < 3 || M > 5 || (A != 10 && A != 11) || E < A || E > kSmallDedupMaxE || w.N != E * 2560 ||
+        w.K != 640 || w.G != 128 || w.layout != WeightLayout::RowMajor || act != Act::BF16 ||
+        split_k(w.K) != 1 || device_warp_size() != 32) return false;
+    check_weight_view("try_q4_combine_dedup", w);
+    STRIX_CHECK(ws && ws_bytes >= moe_dedup_small_bytes(M, A) && coef && h && y && (uintptr_t)h % 16 == 0,
+                "try_q4_combine_dedup: bad workspace, pointer or activation alignment");
+    check_no_overlap("try_q4_combine_dedup", h, M * A * w.K * 2, y, M * 2560 * 2);
+    q4_combine_dedup_kernel<<<2560, kThreads, 0, stream>>>(
+        static_cast<const uint16_t *>(h), w.q, w.scale, w.minv, static_cast<const int32_t *>(ws), coef,
+        (int)M, (int)A, static_cast<uint16_t *>(y));
+    STRIX_HIP_CHECK_LAUNCH("q4_combine_dedup M=", M, " A=", A);
+    return true;
 }
 
 size_t moe_dedup_small_bytes(int64_t M, int64_t A) {

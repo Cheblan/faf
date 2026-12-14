@@ -1,4 +1,4 @@
-// Micro-benchmark & 0-ULP Bit-Identity check for small-T (T=2..5) MoE gather_swiglu deduplication.
+// Micro-benchmark & bit-identity check for small-T MoE gather_swiglu and down-weight reuse.
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "common/hip_runtime.hpp"
@@ -25,13 +25,25 @@ namespace kernels = strix::kernels;
 
 namespace {
 
-Q4Device synthetic_q4(int64_t N, int64_t K, int64_t G, uint8_t code, bool panel16, const std::string &name,
+Q4Device synthetic_q4(int64_t N, int64_t K, int64_t G, bool panel16, const std::string &name,
                       hipStream_t stream) {
     strix::Q4Weight w;
     w.N = N, w.K = K, w.G = G;
-    w.q.resize((size_t)(N * K / 2), code);
-    w.scale.resize((size_t)(N * (K / G)), 0x3c00);
-    w.minv.resize((size_t)(N * (K / G)), 0x0000);
+    w.q.resize((size_t)(N * K / 2));
+    w.scale.resize((size_t)(N * (K / G)));
+    w.minv.resize((size_t)(N * (K / G)));
+    // Uniform weights hide swaps between experts. Vary the code stream and the affine parameters by row.
+    for (int64_t r = 0; r < N; ++r) {
+        uint32_t x = (uint32_t)r + 1;
+        for (int64_t j = 0; j < K / 2; ++j) {
+            x = x * 1664525u + 1013904223u;
+            w.q[r * (K / 2) + j] = (uint8_t)(x >> 24);
+        }
+        for (int64_t g = 0; g < K / G; ++g) {
+            w.scale[r * (K / G) + g] = (uint16_t)(0x3b80 + (r + g) % 127);
+            w.minv[r * (K / G) + g] = (uint16_t)(0xbd00 + (r + 3 * g) % 127);
+        }
+    }
     Q4Device dev = Q4Device::upload(w, name);
     if (!panel16) return dev;
     Q4Device p;
@@ -81,7 +93,7 @@ void verify_bit_identity(hipStream_t stream) {
     constexpr int64_t E = 512, A = 10, D = 2560, Inter = 640, G = 128;
     std::mt19937 rng(12345);
     for (bool p16 : {false, true}) {
-        Q4Device w = synthetic_q4(E * 2 * Inter, D, G, 0x5a, p16, "bi_w", stream);
+        Q4Device w = synthetic_q4(E * 2 * Inter, D, G, p16, "bi_w", stream);
         auto wv = w.view();
         wv.layout = p16 ? strix::WeightLayout::Panel16 : strix::WeightLayout::RowMajor;
         for (int64_t T : {2, 3, 4, 5}) {
@@ -114,6 +126,53 @@ void verify_bit_identity(hipStream_t stream) {
     std::printf("0-ULP Bit-Identity check (RowMajor + Panel16, T=2..5): PASS\n");
 }
 
+// Time only the combine. Both paths follow a gather which already produced the routing workspace.
+void bench_down(hipStream_t stream, const auto &time_fn) {
+    constexpr int E = 512, N = 2560, K = 640;
+    const Q4Device w = synthetic_q4(E * N, K, 128, false, "down", stream);
+    std::mt19937 rng(7181);
+    std::printf("\n125B down Q4g128 BF16, cold MALL, median us (5 trials after warmup)\n");
+    for (int A : {10, 11}) for (int T : {3, 4, 5}) {
+        std::vector<uint16_t> h(T * A * K);
+        for (auto &v : h) v = (uint16_t)(0x3c00 + (rng() & 0x83ff));
+        std::vector<float> coef(T * A);
+        for (auto &v : coef) v = (float)(1 + rng() % 1000) / 1024;
+        auto dh = DeviceBuffer<uint16_t>::from_host(h, "h");
+        auto dc = DeviceBuffer<float>::from_host(coef, "coef");
+        DeviceBuffer<uint16_t> ref(T * N, "ref"), out(T * N, "out");
+        DeviceBuffer<uint32_t> err(3, "err");
+        DeviceBuffer<uint8_t> ws(kernels::moe_dedup_small_bytes(T, A), "ws");
+        for (int u : {A, T * A * 2 / 3, T * A}) {
+            auto ids = DeviceBuffer<int32_t>::from_host(routes_per_token_distinct(T, A, E, u, rng), "ids");
+            STRIX_HIP_CHECK(hipMemsetAsync(err.get(), 0, 12, stream), "zero err");
+            kernels::moe_dedup_small(ids.get(), T, A, E, ws.get(), ws.size(), err.get(), stream);
+            const auto baseline = [&] {
+                kernels::linear_q4_experts_combine(dh.get(), w.view(), E, ids.get(), dc.get(), T, A, ref.get(),
+                                                    kernels::Act::BF16, err.get(), stream);
+            };
+            const auto candidate = [&] {
+                STRIX_CHECK(kernels::try_q4_combine_dedup(dh.get(), w.view(), E, ws.get(), ws.size(), dc.get(),
+                                                            T, A, out.get(), kernels::Act::BF16, stream),
+                            "unexpected combine fallback");
+            };
+            STRIX_CHECK(!kernels::try_q4_combine_dedup(dh.get(), w.view(), E, ws.get(), ws.size(), dc.get(),
+                                                         2, A, out.get(), kernels::Act::BF16, stream),
+                        "T=2 must stay on the baseline");
+            baseline();
+            candidate();
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "down");
+            kernels::check_expert_error(err.get(), "down");
+            std::vector<uint16_t> a(T * N), b(T * N);
+            STRIX_HIP_CHECK(hipMemcpy(a.data(), ref.get(), a.size() * 2, hipMemcpyDeviceToHost), "ref");
+            STRIX_HIP_CHECK(hipMemcpy(b.data(), out.get(), b.size() * 2, hipMemcpyDeviceToHost), "out");
+            STRIX_CHECK(a == b, "down mismatch A=", A, " T=", T, " U=", u);
+            const float before = time_fn(baseline, 5), after = time_fn(candidate, 5);
+            std::printf("A=%d T=%d U=%d exact   %.2f -> %.2f (%+.1f%%)\n", A, T, u, before, after,
+                        (after / before - 1) * 100);
+        }
+    }
+}
+
 void bench_shape(const char *label, int64_t E, int64_t A, int64_t D, int64_t Inter, int64_t G, bool panel16,
                  const std::vector<std::pair<int64_t, std::vector<int>>> &cases,
                  const Q4Device &flush_w, const DeviceBuffer<uint16_t> &flush_x, DeviceBuffer<uint16_t> &flush_y,
@@ -123,7 +182,7 @@ void bench_shape(const char *label, int64_t E, int64_t A, int64_t D, int64_t Int
                 panel16 ? "Panel16" : "RowMajor");
     std::printf("%-3s %-4s %-10s %-10s %-10s %-11s\n", "T", "U", "base_us", "dedup_us", "delta", "GB/s");
 
-    const Q4Device w = synthetic_q4(E * 2 * Inter, D, G, 0x55, panel16, "w", stream);
+    const Q4Device w = synthetic_q4(E * 2 * Inter, D, G, panel16, "w", stream);
     auto wv = w.view();
     wv.layout = panel16 ? strix::WeightLayout::Panel16 : strix::WeightLayout::RowMajor;
     hipEvent_t start, stop;
@@ -185,6 +244,7 @@ void bench_shape(const char *label, int64_t E, int64_t A, int64_t D, int64_t Int
                         (long long)T, uniq, base_us, dedup_us, pct, gbps);
         }
     }
+    if (D == 2560 && !panel16) bench_down(stream, time_fn);
     STRIX_HIP_CHECK(hipEventDestroy(start), "destroy start");
     STRIX_HIP_CHECK(hipEventDestroy(stop), "destroy stop");
 }
@@ -197,7 +257,7 @@ int main() {
     verify_bit_identity(stream);
 
     // 40+ MB read-only Q4 weight buffer to evict MALL cleanly without dirty writebacks.
-    Q4Device flush_w = synthetic_q4(8192, 9216, 128, 0x33, false, "mall_flush_w", stream);
+    Q4Device flush_w = synthetic_q4(8192, 9216, 128, false, "mall_flush_w", stream);
     std::vector<uint16_t> fx(9216, 0x3c00);
     auto flush_x = DeviceBuffer<uint16_t>::from_host(fx, "mall_flush_x");
     DeviceBuffer<uint16_t> flush_y(8192, "mall_flush_y");
