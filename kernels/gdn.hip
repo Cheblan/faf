@@ -1285,7 +1285,7 @@ void gdn_decode_fused(const void *in_proj, const GdnFrontShape &s, int64_t z_col
                       const float *gdn_norm, float eps, void *gnorm_out, Act act, hipStream_t stream) {
     STRIX_CHECK(act == Act::BF16, "gdn_decode_fused: only BF16 supported");
     STRIX_CHECK(s.Dk == kGdnHeadDim && s.Dv == kGdnHeadDim, "gdn_decode_fused: D must be 128");
-    STRIX_CHECK(s.T >= 1 && s.T <= 8, "gdn_decode_fused: T = ", s.T, ", expected 1..8");
+    STRIX_CHECK(s.T >= 1 && s.T <= 16, "gdn_decode_fused: T = ", s.T, ", expected 1..16");
     STRIX_CHECK(conv_state_in != conv_state_out || reset_conv,
                 "gdn_decode_fused: conv_state_in == conv_state_out without reset_conv would race across key-head blocks");
     int wsize = 0;
@@ -1322,7 +1322,7 @@ void gdn_decode_fused_batch(const FusedGdnRun *runs, int n_runs, const GdnFrontS
     const bool write_out = runs[0].gnorm_out != nullptr;
     for (int i = 0; i < n_runs; ++i) {
         const FusedGdnRun &r = runs[i];
-        STRIX_CHECK(r.T >= 1 && r.T <= 8, "gdn_decode_fused_batch: run ", i, " T = ", r.T, ", expected 1..8");
+        STRIX_CHECK(r.T >= 1 && r.T <= 16, "gdn_decode_fused_batch: run ", i, " T = ", r.T, ", expected 1..16");
         STRIX_CHECK(r.conv_state_in != r.conv_state_out || r.reset_conv,
                     "gdn_decode_fused_batch: run ", i, " conv_state_in == conv_state_out without reset_conv");
         STRIX_CHECK((r.gnorm_out != nullptr) == write_out,

@@ -636,9 +636,9 @@ public:
     // once per tile, kernels/moe_grouped); shorter ones (decode, MTP verify) the per-slot kernels (grouped measured
     // slower there: +5 ms a 2-token verify). Swept on the served layout (prefill): T = 16 124 vs 99 t/s, 32 136 vs 131, 64 142 vs 154, 128 141 vs 166
     // - break-even ~38 tokens, so 48. Re-swept after the F16 prefill GEMMs (one forward from position 0, ms): T = 6 58.8 per-slot vs 57.0 grouped, 8 72.0 vs 65.9, 12 100.0 vs 84.8, 20 152.6
-    // vs 118.4, 40 203.1 vs 109.8 - so 6. A 4-draft MTP verify (5 tokens) stays per-slot. Tool-call turns (12-32 new
-    // tokens) were paying 40-70 ms each for the old threshold.
-    static constexpr int64_t kGroupedMinTokens = 6;
+    // vs 118.4, 40 203.1 vs 109.8 - so 6. Keep T < 16 on the 0-ULP small_dedup + combine path so greedy AR == MTP
+    // bit-identity holds across single-slot cost + suffix and verify batches up to 15 tokens.
+    static constexpr int64_t kGroupedMinTokens = 16;
     // With PrefillMath::WmmaBf16, forwards of at least this many tokens run the dense Q4 / Q8 linears and the HC
     // mixes on the matrix units (a 64-row tile). Swept on Qwen4-35B-A3B (d=2048, Q5_G64 experts + Q8_G64 dense):
     // vector path beats WMMA across M=1..24 (M=12: 56.1 vs 76.0 ms, M=16: 64.1 vs 80.7 ms, M=24: 81.3 vs 90.4 ms),
@@ -969,6 +969,10 @@ private:
     DeviceBuffer<int32_t> group_ws_;
     DeviceBuffer<float> group_partial_;
     size_t group_ws_bytes_ = 0;
+    DeviceBuffer<uint8_t> small_dedup_ws_;
+    size_t small_dedup_ws_bytes_ = 0;
+    int small_dedup_min_t_ = 2;
+    int64_t grouped_min_t_ = kGroupedMinTokens;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
     // ---------------------------------------- interleaved mRoPE (vision Phase A), per-state position data in
     // Qwen4MoeSeqState; here the per-forward upload machinery (text-only forwards touch none of it - not one
