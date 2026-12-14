@@ -1,5 +1,6 @@
 #include "runtime/qwen4exp.hpp"
 
+#include "runtime/mtp_inputs.hpp"
 #include "runtime/ngram_table.hpp"
 
 #include "formats/q4_from_q8.hpp"
@@ -1093,7 +1094,8 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
     auto act_buf = [&](int64_t per_token, const std::string &name) {
         return DeviceBuffer<uint8_t>((size_t)(M * per_token) * e, name);
     };
-    ids_ = DeviceBuffer<int32_t>((size_t)M, "token ids");
+    const size_t id_words = mtp ? std::max((size_t)M, 2 * (size_t)n_slots) : (size_t)M;
+    ids_ = DeviceBuffer<int32_t>(id_words, "token ids");
     x_ = act_buf(n4, "residual streams");
     u_ = act_buf(D.d, "sublayer input");
     y_ = act_buf(D.d, "sublayer output");
@@ -1180,15 +1182,19 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
         hc_ws_bytes_ = kernels::hc_wmma_workspace_bytes(M, D.H, D.r + D.H);
         hc_ws_ = DeviceBuffer<float>(hc_ws_bytes_ / 4, "hc mix partials");
     }
-    if (M >= 2) {
-        small_dedup_ws_bytes_ = kernels::moe_dedup_small_bytes(std::min<int64_t>(M, kGroupedMinTokens - 1), A);
-        small_dedup_ws_ = DeviceBuffer<uint8_t>(small_dedup_ws_bytes_, "small-T expert dedup");
+    if (const char *gm = std::getenv("FAF_GROUPED_MIN_T")) {
+        grouped_min_t_ = std::max<int64_t>(2, std::atoi(gm));
     }
     if (const char *de = std::getenv("FAF_DEDUP_SMALL_T")) {
         const int v = std::atoi(de);
         small_dedup_min_t_ = (v <= 0) ? 0 : v;
     }
-    if (M >= kGroupedMinTokens) {
+    if (M >= 2) {
+        const int64_t dedup_max_t = std::min<int64_t>(M, 16);
+        small_dedup_ws_bytes_ = kernels::moe_dedup_small_bytes(dedup_max_t, A);
+        small_dedup_ws_ = DeviceBuffer<uint8_t>(small_dedup_ws_bytes_, "small-T expert dedup");
+    }
+    if (M >= std::min(kGroupedMinTokens, grouped_min_t_)) {
         const int64_t Estack = D.experts + (m_.shared_separate() ? 0 : 1);
         group_ws_bytes_ = kernels::moe_route_workspace_bytes(M, A, Estack);
         group_ws_ = DeviceBuffer<int32_t>(group_ws_bytes_ / 4, "expert grouping");
@@ -1210,11 +1216,14 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
         std::vector<float> ones((size_t)(M * D.H), 1.0f);
         mtp_ones_ = DeviceBuffer<float>(ones.size(), "MTP ones");
         STRIX_HIP_CHECK(hipMemcpy(mtp_ones_.get(), ones.data(), ones.size() * 4, hipMemcpyHostToDevice), "MTP ones");
-        const bool mapped = mtp_mapped_readback();
-        mtp_batch_picks_.allocate((size_t)n_slots, "picks", mapped);
-        host_batch_ids_ = PinnedHostBuffer((size_t)n_slots * sizeof(int32_t), "batched host MTP ids");
-        mtp_batch_cands_.allocate((size_t)n_slots * kernels::kLogitCands, "candidates", mapped);
+        mtp_batch_picks_ = DeviceBuffer<kernels::MtpPick>((size_t)n_slots, "batched MTP picks");
+        host_batch_picks_ = PinnedHostBuffer((size_t)n_slots * sizeof(kernels::MtpPick), "batched host MTP picks");
+        host_mtp_inputs_ = PinnedHostBuffer(2 * (size_t)n_slots * sizeof(int32_t), "batched host MTP inputs");
+        mtp_batch_cands_ =
+            DeviceBuffer<kernels::LogitCand>((size_t)n_slots * kernels::kLogitCands, "batched MTP candidates");
         mtp_batch_cands_nan_ = DeviceBuffer<uint32_t>((size_t)n_slots, "batched MTP candidate NaN flags");
+        host_batch_cands_ = PinnedHostBuffer((size_t)n_slots * kernels::kLogitCands * sizeof(kernels::LogitCand),
+                                              "batched host MTP candidates");
     }
     // The other slots' states (each at the full capacity), each only while it leaves MemAvailable above the floor
     // (its cost measured on slot 0's, +10% for what varies): on this machine the GPU allocates from system RAM, and RAM
@@ -2912,7 +2921,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             bool can_fuse_gdn = !probe && act == Act::BF16 && runs.size() <= (size_t)kernels::kMaxFusedGdnBatch;
             if (can_fuse_gdn) {
                 for (const Run &r : runs) {
-                    if (r.Tr > 8 || (wmma && r.Tr >= kWmmaMinTokens) || !(r.sq->gdn_to_spare || r.fresh)) {
+                    if (r.Tr > 16 || (wmma && r.Tr >= kWmmaMinTokens)) {
                         can_fuse_gdn = false;
                         break;
                     }
@@ -2921,24 +2930,52 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             if (can_fuse_gdn && runs.size() == 1) {
                 Run &r = runs[0];
                 Qwen4ExpSeqState &sq = *r.sq;
+                const bool use_spare_swap = !sq.gdn_to_spare && !r.fresh;
+                if (use_spare_swap && sq.conv_spare.empty()) {
+                    for (size_t l_idx = 0; l_idx < sq.conv_state.size(); ++l_idx) {
+                        const std::string tag = "spare layer " + std::to_string(l_idx);
+                        sq.conv_spare.emplace_back(sq.conv_state[l_idx].size()
+                                                       ? DeviceBuffer<uint8_t>(sq.conv_state[l_idx].size(), "conv state " + tag)
+                                                       : DeviceBuffer<uint8_t>());
+                        sq.rec_spare.emplace_back(sq.rec_state[l_idx].size()
+                                                      ? DeviceBuffer<float>(sq.rec_state[l_idx].size(), "recurrent state " + tag)
+                                                      : DeviceBuffer<float>());
+                    }
+                }
                 kernels::gdn_decode_fused(
                     gp, {r.Tr, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
                     D.conv_c, l.conv_w, sq.conv_state[(size_t)i].get(),
-                    (sq.gdn_to_spare ? sq.conv_spare : sq.conv_state)[(size_t)i].get(), r.fresh, l.A_log, l.dt_bias,
+                    ((sq.gdn_to_spare || use_spare_swap) ? sq.conv_spare : sq.conv_state)[(size_t)i].get(), r.fresh, l.A_log, l.dt_bias,
                     sq.rec_state[(size_t)i].get(),
-                    (sq.gdn_to_spare ? sq.rec_spare : sq.rec_state)[(size_t)i].get(), r.fresh, l.gdn_norm, D.eps,
+                    ((sq.gdn_to_spare || use_spare_swap) ? sq.rec_spare : sq.rec_state)[(size_t)i].get(), r.fresh, l.gdn_norm, D.eps,
                     gnorm_.get(), act, stream_);
+                if (use_spare_swap) {
+                    std::swap(sq.conv_state[(size_t)i], sq.conv_spare[(size_t)i]);
+                    std::swap(sq.rec_state[(size_t)i], sq.rec_spare[(size_t)i]);
+                }
             } else if (can_fuse_gdn) {
                 kernels::FusedGdnRun bruns[kernels::kMaxFusedGdnBatch]{};
                 for (size_t ri = 0; ri < runs.size(); ++ri) {
                     Run &r = runs[ri];
                     Qwen4ExpSeqState &sq = *r.sq;
+                    const bool use_spare_swap = !sq.gdn_to_spare && !r.fresh;
+                    if (use_spare_swap && sq.conv_spare.empty()) {
+                        for (size_t l_idx = 0; l_idx < sq.conv_state.size(); ++l_idx) {
+                            const std::string tag = "spare layer " + std::to_string(l_idx);
+                            sq.conv_spare.emplace_back(sq.conv_state[l_idx].size()
+                                                           ? DeviceBuffer<uint8_t>(sq.conv_state[l_idx].size(), "conv state " + tag)
+                                                           : DeviceBuffer<uint8_t>());
+                            sq.rec_spare.emplace_back(sq.rec_state[l_idx].size()
+                                                          ? DeviceBuffer<float>(sq.rec_state[l_idx].size(), "recurrent state " + tag)
+                                                          : DeviceBuffer<float>());
+                        }
+                    }
                     bruns[ri] = {
                         gp + (size_t)(r.base * D.gstride) * e,
                         sq.conv_state[(size_t)i].get(),
-                        (sq.gdn_to_spare ? sq.conv_spare : sq.conv_state)[(size_t)i].get(),
+                        ((sq.gdn_to_spare || use_spare_swap) ? sq.conv_spare : sq.conv_state)[(size_t)i].get(),
                         sq.rec_state[(size_t)i].get(),
-                        (sq.gdn_to_spare ? sq.rec_spare : sq.rec_state)[(size_t)i].get(),
+                        ((sq.gdn_to_spare || use_spare_swap) ? sq.rec_spare : sq.rec_state)[(size_t)i].get(),
                         gnorm_.get() + (size_t)(r.base * D.gz) * e,
                         r.Tr,
                         r.fresh,
@@ -2949,6 +2986,13 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                     bruns, (int)runs.size(),
                     {0, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
                     D.conv_c, l.conv_w, l.A_log, l.dt_bias, l.gdn_norm, D.eps, act, stream_);
+                for (Run &r : runs) {
+                    Qwen4ExpSeqState &sq = *r.sq;
+                    if (!sq.gdn_to_spare && !r.fresh) {
+                        std::swap(sq.conv_state[(size_t)i], sq.conv_spare[(size_t)i]);
+                        std::swap(sq.rec_state[(size_t)i], sq.rec_spare[(size_t)i]);
+                    }
+                }
             } else {
                 for (Run &r : runs) {
                     Qwen4ExpSeqState &sq = *r.sq;
@@ -3123,12 +3167,12 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         show(L + "mlp_in", u_.get(), D.d, pt);
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
         const float mlp_w = ablit_ ? ablit_->mlp_w[(size_t)i] : 0.0f;
-        const bool fold_shared = sep && fuse_inv && T >= kGroupedMinTokens;
+        const bool fold_shared = sep && fuse_inv && T >= grouped_min_t_;
         const bool f16_gu = l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8;
         const bool f16_dn = l.down.bits == 4 || l.down.bits == 5 || l.down.bits == 8;
         const kernels::MoeMath em =
             moe_math == kernels::MoeMath::WmmaBf16 && f16_gu && f16_dn ? kernels::MoeMath::WmmaF16 : moe_math;
-        const bool fused_gather = (T < kGroupedMinTokens) || (em == kernels::MoeMath::WmmaF16 && f16_gu);
+        const bool fused_gather = (T < grouped_min_t_) || (em == kernels::MoeMath::WmmaF16 && f16_gu);
         const bool overlap_shared = sep && !probe && fused_gather && T <= 64 && sh_stream_ != nullptr &&
                                     l.shared_gate_up.bits != 10 && l.shared_down.bits != 10;
         if (overlap_shared) {
@@ -3192,7 +3236,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             can_fuse_inject ? (int)D.H : 0
         };
         bool h_f16 = false;
-        if (T >= kGroupedMinTokens) {
+        if (T >= grouped_min_t_) {
             // Q4, Q5 and Q8 experts on the matrix units take F16 (with fused SwiGLU and h_f16).
             kernels::moe_group_routes(route_ids_.get(), T, A, Estack, group_ws_.get(), group_ws_bytes_,
                                       l_expert_err, stream_);
@@ -3216,9 +3260,10 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                                        y_.get(), act, em, stream_, fold_shared ? &shared_add : nullptr,
                                                        h_f16);
         } else {
-            if (small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ &&
-                (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 128 &&
-                small_dedup_ws_bytes_ > 0) {
+            const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&
+                                    (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 256 &&
+                                    small_dedup_ws_bytes_ > 0;
+            if (used_dedup) {
                 kernels::moe_dedup_small(route_ids_.get(), T, A, Estack, small_dedup_ws_.get(),
                                          small_dedup_ws_bytes_, l_expert_err, stream_);
                 kernels::linear_qw_experts_gather_swiglu_dedup(u_.get(), l.gate_up, Estack, small_dedup_ws_.get(),
@@ -3442,6 +3487,8 @@ void Qwen4ExpSession::verify_prep(Qwen4ExpSeqState &sq) {
             sq.rec_spare.emplace_back(sq.rec_state[l].size() ? DeviceBuffer<float>(sq.rec_state[l].size(), "recurrent state " + tag)
                                                      : DeviceBuffer<float>());
         }
+    }
+    if (sq.verify_in.empty()) {
         if (sq.ple_state.size()) sq.ple_state_kept = DeviceBuffer<uint8_t>(sq.ple_state.size(), "kept PLE conv state");
         if (mtp_) sq.mtp_prev_kept = DeviceBuffer<uint8_t>(sq.mtp_prev.size(), "kept MTP previous streams");
         const Qwen4ExpDims &D = m_.dims();
@@ -3624,7 +3671,7 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
         if (r.rows == R) {
             keep_verify_full(sq);
             sq.verify_carry = r.carry;
-        } else if (sq.pos3_host.empty() && act == Act::BF16 && r.rows <= 8 && (!wmma || r.rows < kWmmaMinTokens)) {
+        } else if (sq.pos3_host.empty() && act == Act::BF16 && r.rows <= 16 && (!wmma || r.rows < kWmmaMinTokens)) {
             prefix_batch.push_back(r);
         } else {
             keep_verify_prefix_seq(sq, r.rows);
@@ -3803,7 +3850,7 @@ void Qwen4ExpSession::keep_verify_prefix_seq(Qwen4ExpSeqState &sq, int64_t rows)
             // GDN: the verify wrote its states to the spare set, so sq.conv_state / sq.rec_state are still the ones
             // before it - replay rows [0, rows) on them with the verify's own path and precision, so
             // the state is exactly the verify's after that row (split invariance).
-            if (act == Act::BF16 && rows <= 8 && (!wmma || rows < kWmmaMinTokens)) {
+            if (act == Act::BF16 && rows <= 16 && (!wmma || rows < kWmmaMinTokens)) {
                 kernels::gdn_decode_fused(
                     sq.verify_in[li].get(),
                     {rows, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
@@ -4017,11 +4064,6 @@ void Qwen4ExpSession::ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t ma
         draft2s_ws_ = DeviceBuffer<uint8_t>(need, "draft2s workspace");
         draft2s_ws_bytes_ = need;
     }
-    if (mtp_inv_t_dev_.size() < (size_t)std::max<int64_t>(max_T, n_slots())) {
-        const size_t n = (size_t)std::max<int64_t>({max_T, n_slots(), kMaxLogits});
-        mtp_inv_t_dev_ = DeviceBuffer<float>(n, "draft2s inv_T");
-        mtp_inv_t_host_ = PinnedHostBuffer(n * sizeof(float), "draft2s host inv_T");
-    }
 }
 
 kernels::LogitsLora Qwen4ExpSession::lm_head_lora_rows(const void *h, int64_t rows) {
@@ -4087,9 +4129,9 @@ std::vector<uint16_t> Qwen4ExpSession::capture_calibration_hidden_states(const s
     return captured;
 }
 
-void Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &runs) {
+const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &runs, bool draft2s) {
     const char *fn = "Qwen4ExpSession::mtp_batch_trunk";
-    if (runs.empty()) return;
+    if (runs.empty()) return nullptr;
     STRIX_CHECK(mtp_, fn, ": the session was made without MTP");
     STRIX_CHECK(!broken_, fn, ": an earlier session call failed midway; reset() the session first");
     const int64_t T = (int64_t)runs.size();
@@ -4129,14 +4171,8 @@ void Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &runs) {
         sq.mtp_chain_step = -1;
     }
 
-    // 2. Upload batched token IDs
-    int32_t *h_ids = reinterpret_cast<int32_t *>(host_batch_ids_.get());
-    for (size_t r = 0; r < (size_t)T; ++r) {
-        h_ids[r] = runs[r].token_id;
-    }
-    STRIX_HIP_CHECK(hipMemcpyAsync(ids_.get(), h_ids, (size_t)T * sizeof(int32_t),
-                                   hipMemcpyHostToDevice, stream_),
-                    "uploading batched MTP token ids");
+    // 2. Upload IDs and, for the two-stage head, inverse temperatures in the same command.
+    const float *inv_t = upload_mtp_inputs(runs, draft2s, host_mtp_inputs_, ids_, stream_);
     kernels::reset_embedding_error(emb_err_.get(), stream_);
 
     // 3. Batched embedding lookup and rmsnorm
@@ -4310,6 +4346,7 @@ void Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &runs) {
         STRIX_HIP_CHECK(hipMemcpy(mtp_calib_sink_->data() + off, u_.get(), add * sizeof(uint16_t), hipMemcpyDeviceToHost),
                         "mtp_calib_sink copy");
     }
+    return inv_t;
 }
 
 int64_t Qwen4ExpSession::mtp_batch_body(const std::vector<MtpDraftRun> &runs) {
@@ -4359,7 +4396,11 @@ std::vector<Qwen4ExpSession::MtpTop2> Qwen4ExpSession::mtp_batch_reduce(const st
         kernels::mtp_pick(r_logits, pick_vocab, runs[r].inv_T, router_err_.get(), expert_err_.get(), attn_err_.get(),
                           emb_err_.get(), dev_pick, stream_);
     }
-    const auto *host_picks = mtp_batch_picks_.enqueue((size_t)T, stream_);
+    auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
+    STRIX_HIP_CHECK(hipMemcpyAsync(host_picks, mtp_batch_picks_.get(),
+                                   (size_t)T * sizeof(kernels::MtpPick),
+                                   hipMemcpyDeviceToHost, stream_),
+                    "reading batched MTP picks");
     STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "syncing batched MTP draft");
     // Decode picks and return MtpTop2 results.
     std::vector<MtpTop2> results((size_t)T);
@@ -4392,19 +4433,17 @@ std::vector<Qwen4ExpSession::MtpTop2> Qwen4ExpSession::forward_mtp_top2_batch(co
         const int64_t ws_r = m_.has_lm_head_2s() ? std::max(h.R, m_.lm_head_2s().R) : h.R;
         const int32_t ws_c = m_.has_lm_head_2s() ? std::max(h.cap, m_.lm_head_2s().cap) : h.cap;
         ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), ws_v, ws_r, ws_c);
-        mtp_batch_trunk(runs);
-        auto *h_inv = reinterpret_cast<float *>(mtp_inv_t_host_.get());
-        for (size_t r = 0; r < (size_t)T; ++r) h_inv[r] = runs[r].inv_T;
-        STRIX_HIP_CHECK(hipMemcpyAsync(mtp_inv_t_dev_.get(), h_inv, (size_t)T * sizeof(float), hipMemcpyHostToDevice,
-                                       stream_),
-                        "uploading draft2s inv_T");
+        const float *inv_t = mtp_batch_trunk(runs, /*draft2s=*/true);
         kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,
                                       h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
         const int64_t n_valid = (params.row_map != nullptr) ? h.V : std::min(h.V, mtp_vocab_);
-        kernels::draft2s_forward(u_.get(), params, T, n_valid, mtp_inv_t_dev_.get(), router_err_.get(),
+        kernels::draft2s_forward(u_.get(), params, T, n_valid, inv_t, router_err_.get(),
                                  expert_err_.get(), attn_err_.get(), emb_err_.get(), nullptr, nullptr,
                                  mtp_batch_picks_.get(), draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
-        const auto *host_picks = mtp_batch_picks_.enqueue((size_t)T, stream_);
+        auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
+        STRIX_HIP_CHECK(hipMemcpyAsync(host_picks, mtp_batch_picks_.get(), (size_t)T * sizeof(kernels::MtpPick),
+                                       hipMemcpyDeviceToHost, stream_),
+                        "reading draft2s MTP picks");
         STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "syncing draft2s MTP draft");
         std::vector<MtpTop2> results((size_t)T);
         for (size_t r = 0; r < (size_t)T; ++r) {
@@ -4423,7 +4462,7 @@ std::vector<Qwen4ExpSession::MtpTop2> Qwen4ExpSession::forward_mtp_top2_batch(co
 
 // Leviathan's draft: the same batched head, but every row also gives back its top kernels::kLogitCands candidates
 // (logits_topk) so the host samples the draft from q instead of taking the argmax. best / p_top1 still come from
-// mtp_pick - the cost gate and the LUT bins are unchanged. Both outputs share one stream sync.
+// mtp_pick - the cost gate and the LUT bins are unchanged. The candidate copy rides the picks' sync.
 std::vector<Qwen4ExpSession::MtpCands> Qwen4ExpSession::forward_mtp_cands_batch(const std::vector<MtpDraftRun> &runs) {
     const char *fn = "Qwen4ExpSession::forward_mtp_cands_batch";
     if (runs.empty()) return {};
@@ -4435,12 +4474,7 @@ std::vector<Qwen4ExpSession::MtpCands> Qwen4ExpSession::forward_mtp_cands_batch(
         const int64_t ws_r = m_.has_lm_head_2s() ? std::max(h.R, m_.lm_head_2s().R) : h.R;
         const int32_t ws_c = m_.has_lm_head_2s() ? std::max(h.cap, m_.lm_head_2s().cap) : h.cap;
         ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), ws_v, ws_r, ws_c);
-        mtp_batch_trunk(runs);
-        auto *h_inv = reinterpret_cast<float *>(mtp_inv_t_host_.get());
-        for (size_t r = 0; r < (size_t)T; ++r) h_inv[r] = runs[r].inv_T;
-        STRIX_HIP_CHECK(hipMemcpyAsync(mtp_inv_t_dev_.get(), h_inv, (size_t)T * sizeof(float), hipMemcpyHostToDevice,
-                                       stream_),
-                        "uploading draft2s cands inv_T");
+        const float *inv_t = mtp_batch_trunk(runs, /*draft2s=*/true);
         kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,
                                       h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
         const bool is_compact = (params.row_map != nullptr);
@@ -4457,7 +4491,7 @@ std::vector<Qwen4ExpSession::MtpCands> Qwen4ExpSession::forward_mtp_cands_batch(
             }
         }
         if (uniform_valid) {
-            kernels::draft2s_forward(u_.get(), params, T, first_valid, mtp_inv_t_dev_.get(), router_err_.get(),
+            kernels::draft2s_forward(u_.get(), params, T, first_valid, inv_t, router_err_.get(),
                                      expert_err_.get(), attn_err_.get(), emb_err_.get(), mtp_batch_cands_.get(),
                                      mtp_batch_cands_nan_.get(), mtp_batch_picks_.get(), draft2s_ws_.get(),
                                      draft2s_ws_bytes_, stream_);
@@ -4465,14 +4499,21 @@ std::vector<Qwen4ExpSession::MtpCands> Qwen4ExpSession::forward_mtp_cands_batch(
             const int64_t d = m_.dims().d;
             for (size_t r = 0; r < (size_t)T; ++r) {
                 kernels::draft2s_forward(u_.get() + r * (size_t)d * sizeof(uint16_t), params, 1, eff_valid_for(runs[r]),
-                                         mtp_inv_t_dev_.get() + r, router_err_.get(), expert_err_.get(), attn_err_.get(),
+                                         inv_t + r, router_err_.get(), expert_err_.get(), attn_err_.get(),
                                          emb_err_.get(), mtp_batch_cands_.get() + r * kernels::kLogitCands,
                                          mtp_batch_cands_nan_.get() + r, mtp_batch_picks_.get() + r,
                                          draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
             }
         }
-        const auto *host_cands = mtp_batch_cands_.enqueue((size_t)T * kernels::kLogitCands, stream_);
-        const auto *host_picks = mtp_batch_picks_.enqueue((size_t)T, stream_);
+        auto *host_cands = reinterpret_cast<kernels::LogitCand *>(host_batch_cands_.get());
+        auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
+        STRIX_HIP_CHECK(hipMemcpyAsync(host_cands, mtp_batch_cands_.get(),
+                                       (size_t)T * kernels::kLogitCands * sizeof(kernels::LogitCand),
+                                       hipMemcpyDeviceToHost, stream_),
+                        "reading draft2s MTP candidates");
+        STRIX_HIP_CHECK(hipMemcpyAsync(host_picks, mtp_batch_picks_.get(), (size_t)T * sizeof(kernels::MtpPick),
+                                       hipMemcpyDeviceToHost, stream_),
+                        "reading draft2s MTP picks");
         STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "syncing draft2s MTP cands");
 
         std::vector<MtpCands> out((size_t)T);
@@ -4528,8 +4569,12 @@ std::vector<Qwen4ExpSession::MtpCands> Qwen4ExpSession::forward_mtp_cands_batch(
                                  mtp_batch_cands_nan_.get() + r, cand_ws_.get(), cand_ws_bytes_, stream_);
         }
     }
-    const auto *host_cands = mtp_batch_cands_.enqueue((size_t)T * kernels::kLogitCands, stream_);
-    std::vector<MtpTop2> picks = mtp_batch_reduce(runs, pick_vocab);  // syncs both outputs
+    auto *host_cands = reinterpret_cast<kernels::LogitCand *>(host_batch_cands_.get());
+    STRIX_HIP_CHECK(hipMemcpyAsync(host_cands, mtp_batch_cands_.get(),
+                                   (size_t)T * kernels::kLogitCands * sizeof(kernels::LogitCand),
+                                   hipMemcpyDeviceToHost, stream_),
+                    "reading batched MTP candidates");
+    std::vector<MtpTop2> picks = mtp_batch_reduce(runs, pick_vocab);  // syncs the stream (the picks' copy)
     std::vector<MtpCands> out((size_t)T);
     for (size_t r = 0; r < (size_t)T; ++r) {
         const MtpTop2 &t = picks[r];

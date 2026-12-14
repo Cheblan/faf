@@ -32,7 +32,6 @@
 #include "kernels/norm.hpp"  // Act
 #include "kernels/mtp_pick.hpp"
 #include "runtime/device_buffer.hpp"
-#include "runtime/mtp_readback.hpp"
 #include "runtime/kv_page_pool.hpp"
 #include "runtime/ngram_rows.hpp"
 #include "runtime/ngram_table.hpp"
@@ -637,9 +636,9 @@ public:
     // once per tile, kernels/moe_grouped); shorter ones (decode, MTP verify) the per-slot kernels (grouped measured
     // slower there: +5 ms a 2-token verify). Swept on the served layout (prefill): T = 16 124 vs 99 t/s, 32 136 vs 131, 64 142 vs 154, 128 141 vs 166
     // - break-even ~38 tokens, so 48. Re-swept after the F16 prefill GEMMs (one forward from position 0, ms): T = 6 58.8 per-slot vs 57.0 grouped, 8 72.0 vs 65.9, 12 100.0 vs 84.8, 20 152.6
-    // vs 118.4, 40 203.1 vs 109.8 - so 6. A 4-draft MTP verify (5 tokens) stays per-slot. Tool-call turns (12-32 new
-    // tokens) were paying 40-70 ms each for the old threshold.
-    static constexpr int64_t kGroupedMinTokens = 6;
+    // vs 118.4, 40 203.1 vs 109.8 - so 6. Keep T < 16 on the 0-ULP small_dedup + combine path so greedy AR == MTP
+    // bit-identity holds across single-slot cost + suffix and verify batches up to 15 tokens.
+    static constexpr int64_t kGroupedMinTokens = 16;
     // With PrefillMath::WmmaBf16, forwards of at least this many tokens run the dense Q4 / Q8 linears and the HC
     // mixes on the matrix units (a 64-row tile). Swept on Qwen4-35B-A3B (d=2048, Q5_G64 experts + Q8_G64 dense):
     // vector path beats WMMA across M=1..24 (M=12: 56.1 vs 76.0 ms, M=16: 64.1 vs 80.7 ms, M=24: 81.3 vs 90.4 ms),
@@ -938,20 +937,20 @@ private:
     void mtp_done(int seq, int64_t step);
     // forward_mtp_top2_batch / forward_mtp_cands_batch's shared body: steps 1-11a (trunk + MTP hc_mixer -> u_)
     // and full body including legacy dense LM head projection.
-    void mtp_batch_trunk(const std::vector<MtpDraftRun> &runs);
+    const float *mtp_batch_trunk(const std::vector<MtpDraftRun> &runs, bool draft2s = false);
     int64_t mtp_batch_body(const std::vector<MtpDraftRun> &runs);
-    // mtp_pick per row + one stream sync: the batch's MtpTop2 (vocab-remapped, mtp_done called).
+    // mtp_pick per row + one host copy: the batch's MtpTop2 (vocab-remapped, mtp_done called).
     std::vector<MtpTop2> mtp_batch_reduce(const std::vector<MtpDraftRun> &runs, int64_t pick_vocab);
     void ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t max_R, int32_t max_cap);
     DeviceBuffer<uint8_t> mtp_pick_;  // kernels::MtpPick on the device (allocated on the first forward_mtp_top2)
-    MtpReadback<kernels::MtpPick> mtp_batch_picks_;
-    PinnedHostBuffer host_batch_ids_;
-    MtpReadback<kernels::LogitCand> mtp_batch_cands_;   // [n_slots, kLogitCands] (forward_mtp_cands_batch)
+    DeviceBuffer<kernels::MtpPick> mtp_batch_picks_;
+    PinnedHostBuffer host_batch_picks_;
+    PinnedHostBuffer host_mtp_inputs_;
+    DeviceBuffer<kernels::LogitCand> mtp_batch_cands_;   // [n_slots, kLogitCands] (forward_mtp_cands_batch)
     DeviceBuffer<uint32_t> mtp_batch_cands_nan_;
+    PinnedHostBuffer host_batch_cands_;
     DeviceBuffer<uint8_t> draft2s_ws_;
     size_t draft2s_ws_bytes_ = 0;
-    DeviceBuffer<float> mtp_inv_t_dev_;
-    PinnedHostBuffer mtp_inv_t_host_;
     std::vector<uint16_t> *mtp_calib_sink_ = nullptr;
     // Grouped experts for multi-token forwards (kernels/moe_grouped): the route grouping and combine's FP32
     // per-slot dots. Allocated when max_tokens reaches kGroupedMinTokens.
@@ -968,6 +967,10 @@ private:
     DeviceBuffer<int32_t> group_ws_;
     DeviceBuffer<float> group_partial_;
     size_t group_ws_bytes_ = 0;
+    DeviceBuffer<uint8_t> small_dedup_ws_;
+    size_t small_dedup_ws_bytes_ = 0;
+    int small_dedup_min_t_ = 2;
+    int64_t grouped_min_t_ = kGroupedMinTokens;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
     // ---------------------------------------- interleaved mRoPE (vision Phase A), per-state position data in
     // Qwen4MoeSeqState; here the per-forward upload machinery (text-only forwards touch none of it - not one

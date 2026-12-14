@@ -506,7 +506,7 @@ void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, 
     STRIX_CHECK(reinterpret_cast<uintptr_t>(x) % 16 == 0, fn, ": x ", x, " must be 16-byte aligned");
     STRIX_CHECK(std::isfinite(eps) && eps > 0.f, fn, ": eps must be finite and > 0, got ", eps);
     const int waves = kThreads / device_warp_size(kThreads);
-    if (ks_override <= 0 && T >= 1 && T <= 8 && device_warp_size(kThreads) == 32) {
+    if (ks_override <= 0 && T >= 1 && T <= 16 && device_warp_size(kThreads) == 32) {
         const int MT_down = (T == 1) ? 1 : 2;
         dim3 grid_mt((unsigned)((R + waves - 1) / waves), (unsigned)((T + MT_down - 1) / MT_down)), block_mt(kThreads);
 #define STRIX_HC_DOWN_MT_CALL(TT, G, MTV, P16V)                                                                   \

@@ -739,7 +739,7 @@ void linear_ht4_raw_wmma(const uint16_t *x_rot_f16, const Ht4DeviceView &w, floa
 }
 
 void linear_ht4_raw(const uint16_t *x_rot_f16, const Ht4DeviceView &w, float *y_rot, int64_t M, hipStream_t stream) {
-    if (M <= 8) {
+    if (M <= 16) {
         linear_ht4_raw_decode(x_rot_f16, w, y_rot, M, stream);
     } else {
         linear_ht4_raw_wmma(x_rot_f16, w, y_rot, M, stream);
