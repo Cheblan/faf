@@ -1202,7 +1202,19 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
         hc_ws_bytes_ = kernels::hc_wmma_workspace_bytes(M, D.H, D.r + D.H);
         hc_ws_ = DeviceBuffer<float>(hc_ws_bytes_ / 4, "hc mix partials");
     }
-    if (M >= kGroupedMinTokens) {
+    if (const char *gm = std::getenv("FAF_GROUPED_MIN_T")) {
+        grouped_min_t_ = std::max<int64_t>(2, std::atoi(gm));
+    }
+    if (const char *de = std::getenv("FAF_DEDUP_SMALL_T")) {
+        const int v = std::atoi(de);
+        small_dedup_min_t_ = (v <= 0) ? 0 : v;
+    }
+    if (M >= 2) {
+        const int64_t dedup_max_t = std::min<int64_t>(M, 16);
+        small_dedup_ws_bytes_ = kernels::moe_dedup_small_bytes(dedup_max_t, A);
+        small_dedup_ws_ = DeviceBuffer<uint8_t>(small_dedup_ws_bytes_, "small-T expert dedup");
+    }
+    if (M >= std::min(kGroupedMinTokens, grouped_min_t_)) {
         const int64_t Estack = D.experts + (m_.shared_separate() ? 0 : 1);
         group_ws_bytes_ = kernels::moe_route_workspace_bytes(M, A, Estack);
         group_ws_ = DeviceBuffer<int32_t>(group_ws_bytes_ / 4, "expert grouping");
@@ -2927,7 +2939,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             bool can_fuse_gdn = !probe && act == Act::BF16 && runs.size() <= (size_t)kernels::kMaxFusedGdnBatch;
             if (can_fuse_gdn) {
                 for (const Run &r : runs) {
-                    if (r.Tr > 8 || (wmma && r.Tr >= kWmmaMinTokens) || !(r.sq->gdn_to_spare || r.fresh)) {
+                    if (r.Tr > 16 || (wmma && r.Tr >= kWmmaMinTokens)) {
                         can_fuse_gdn = false;
                         break;
                     }
@@ -2936,24 +2948,53 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             if (can_fuse_gdn && runs.size() == 1) {
                 Run &r = runs[0];
                 Qwen4MoeSeqState &sq = *r.sq;
+                const bool use_spare_swap = !sq.gdn_to_spare && !r.fresh;
+                if (use_spare_swap && sq.conv_spare.empty()) {
+                    for (size_t l_idx = 0; l_idx < sq.conv_state.size(); ++l_idx) {
+                        const std::string tag = "spare layer " + std::to_string(l_idx);
+                        sq.conv_spare.emplace_back(sq.conv_state[l_idx].size()
+                                                       ? DeviceBuffer<uint8_t>(sq.conv_state[l_idx].size(), "conv state " + tag)
+                                                       : DeviceBuffer<uint8_t>());
+                        sq.rec_spare.emplace_back(sq.rec_state[l_idx].size()
+                                                      ? DeviceBuffer<float>(sq.rec_state[l_idx].size(), "recurrent state " + tag)
+                                                      : DeviceBuffer<float>());
+                    }
+                }
                 kernels::gdn_decode_fused(
                     gp, {r.Tr, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
                     D.conv_c, l.conv_w, sq.conv_state[(size_t)i].get(),
-                    (sq.gdn_to_spare ? sq.conv_spare : sq.conv_state)[(size_t)i].get(), r.fresh, l.A_log, l.dt_bias,
+                    ((sq.gdn_to_spare || use_spare_swap) ? sq.conv_spare : sq.conv_state)[(size_t)i].get(),
+                    r.fresh, l.A_log, l.dt_bias,
                     sq.rec_state[(size_t)i].get(),
-                    (sq.gdn_to_spare ? sq.rec_spare : sq.rec_state)[(size_t)i].get(), r.fresh, l.gdn_norm, D.eps,
-                    gnorm_.get(), act, stream_);
+                    ((sq.gdn_to_spare || use_spare_swap) ? sq.rec_spare : sq.rec_state)[(size_t)i].get(),
+                    r.fresh, l.gdn_norm, D.eps, gnorm_.get(), act, stream_);
+                if (use_spare_swap) {
+                    std::swap(sq.conv_state[(size_t)i], sq.conv_spare[(size_t)i]);
+                    std::swap(sq.rec_state[(size_t)i], sq.rec_spare[(size_t)i]);
+                }
             } else if (can_fuse_gdn) {
                 kernels::FusedGdnRun bruns[kernels::kMaxFusedGdnBatch]{};
                 for (size_t ri = 0; ri < runs.size(); ++ri) {
                     Run &r = runs[ri];
                     Qwen4MoeSeqState &sq = *r.sq;
+                    const bool use_spare_swap = !sq.gdn_to_spare && !r.fresh;
+                    if (use_spare_swap && sq.conv_spare.empty()) {
+                        for (size_t l_idx = 0; l_idx < sq.conv_state.size(); ++l_idx) {
+                            const std::string tag = "spare layer " + std::to_string(l_idx);
+                            sq.conv_spare.emplace_back(sq.conv_state[l_idx].size()
+                                                           ? DeviceBuffer<uint8_t>(sq.conv_state[l_idx].size(), "conv state " + tag)
+                                                           : DeviceBuffer<uint8_t>());
+                            sq.rec_spare.emplace_back(sq.rec_state[l_idx].size()
+                                                          ? DeviceBuffer<float>(sq.rec_state[l_idx].size(), "recurrent state " + tag)
+                                                          : DeviceBuffer<float>());
+                        }
+                    }
                     bruns[ri] = {
                         gp + (size_t)(r.base * D.gstride) * e,
                         sq.conv_state[(size_t)i].get(),
-                        (sq.gdn_to_spare ? sq.conv_spare : sq.conv_state)[(size_t)i].get(),
+                        ((sq.gdn_to_spare || use_spare_swap) ? sq.conv_spare : sq.conv_state)[(size_t)i].get(),
                         sq.rec_state[(size_t)i].get(),
-                        (sq.gdn_to_spare ? sq.rec_spare : sq.rec_state)[(size_t)i].get(),
+                        ((sq.gdn_to_spare || use_spare_swap) ? sq.rec_spare : sq.rec_state)[(size_t)i].get(),
                         gnorm_.get() + (size_t)(r.base * D.gz) * e,
                         r.Tr,
                         r.fresh,
@@ -2964,6 +3005,13 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                     bruns, (int)runs.size(),
                     {0, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
                     D.conv_c, l.conv_w, l.A_log, l.dt_bias, l.gdn_norm, D.eps, act, stream_);
+                for (Run &r : runs) {
+                    Qwen4MoeSeqState &sq = *r.sq;
+                    if (!sq.gdn_to_spare && !r.fresh) {
+                        std::swap(sq.conv_state[(size_t)i], sq.conv_spare[(size_t)i]);
+                        std::swap(sq.rec_state[(size_t)i], sq.rec_spare[(size_t)i]);
+                    }
+                }
             } else {
                 for (Run &r : runs) {
                     Qwen4MoeSeqState &sq = *r.sq;
@@ -3138,12 +3186,12 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         show(L + "mlp_in", u_.get(), D.d, pt);
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
         const float mlp_w = ablit_ ? ablit_->mlp_w[(size_t)i] : 0.0f;
-        const bool fold_shared = sep && fuse_inv && T >= kGroupedMinTokens;
+        const bool fold_shared = sep && fuse_inv && T >= grouped_min_t_;
         const bool f16_gu = l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8;
         const bool f16_dn = l.down.bits == 4 || l.down.bits == 5 || l.down.bits == 8;
         const kernels::MoeMath em =
             moe_math == kernels::MoeMath::WmmaBf16 && f16_gu && f16_dn ? kernels::MoeMath::WmmaF16 : moe_math;
-        const bool fused_gather = (T < kGroupedMinTokens) || (em == kernels::MoeMath::WmmaF16 && f16_gu);
+        const bool fused_gather = (T < grouped_min_t_) || (em == kernels::MoeMath::WmmaF16 && f16_gu);
         const bool overlap_shared = sep && !probe && fused_gather && T <= 64 && sh_stream_ != nullptr &&
                                     l.shared_gate_up.bits != 10 && l.shared_down.bits != 10;
         if (overlap_shared) {
@@ -3207,7 +3255,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             can_fuse_inject ? (int)D.H : 0
         };
         bool h_f16 = false;
-        if (T >= kGroupedMinTokens) {
+        if (T >= grouped_min_t_) {
             // Q4, Q5 and Q8 experts on the matrix units take F16 (with fused SwiGLU and h_f16).
             kernels::moe_group_routes(route_ids_.get(), T, A, Estack, group_ws_.get(), group_ws_bytes_,
                                       l_expert_err, stream_);
@@ -3231,8 +3279,19 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                                                        y_.get(), act, em, stream_, fold_shared ? &shared_add : nullptr,
                                                        h_f16);
         } else {
-            kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(),
-                                                     act, l_expert_err, stream_);
+            const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&
+                                    (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 256 &&
+                                    small_dedup_ws_bytes_ > 0;
+            if (used_dedup) {
+                kernels::moe_dedup_small(route_ids_.get(), T, A, Estack, small_dedup_ws_.get(),
+                                         small_dedup_ws_bytes_, l_expert_err, stream_);
+                kernels::linear_qw_experts_gather_swiglu_dedup(u_.get(), l.gate_up, Estack, small_dedup_ws_.get(),
+                                                               small_dedup_ws_bytes_, T, A, hh_.get(), act,
+                                                               l_expert_err, stream_);
+            } else {
+                kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(),
+                                                         act, l_expert_err, stream_);
+            }
             kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(), T, A,
                                                y_.get(), act, l_expert_err, stream_);
         }
@@ -3447,6 +3506,8 @@ void Qwen4MoeSession::verify_prep(Qwen4MoeSeqState &sq) {
             sq.rec_spare.emplace_back(sq.rec_state[l].size() ? DeviceBuffer<float>(sq.rec_state[l].size(), "recurrent state " + tag)
                                                      : DeviceBuffer<float>());
         }
+    }
+    if (sq.verify_in.empty()) {
         if (sq.ple_state.size()) sq.ple_state_kept = DeviceBuffer<uint8_t>(sq.ple_state.size(), "kept PLE conv state");
         if (mtp_) sq.mtp_prev_kept = DeviceBuffer<uint8_t>(sq.mtp_prev.size(), "kept MTP previous streams");
         const Qwen4MoeDims &D = m_.dims();
@@ -3629,7 +3690,7 @@ void Qwen4MoeSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
         if (r.rows == R) {
             keep_verify_full(sq);
             sq.verify_carry = r.carry;
-        } else if (sq.pos3_host.empty() && act == Act::BF16 && r.rows <= 8 && (!wmma || r.rows < kWmmaMinTokens)) {
+        } else if (sq.pos3_host.empty() && act == Act::BF16 && r.rows <= 16 && (!wmma || r.rows < kWmmaMinTokens)) {
             prefix_batch.push_back(r);
         } else {
             keep_verify_prefix_seq(sq, r.rows);
@@ -3807,7 +3868,7 @@ void Qwen4MoeSession::keep_verify_prefix_seq(Qwen4MoeSeqState &sq, int64_t rows)
             // GDN: the verify wrote its states to the spare set, so sq.conv_state / sq.rec_state are still the ones
             // before it - replay rows [0, rows) on them with the verify's own path and precision, so
             // the state is exactly the verify's after that row (split invariance).
-            if (act == Act::BF16 && rows <= 8 && (!wmma || rows < kWmmaMinTokens)) {
+            if (act == Act::BF16 && rows <= 16 && (!wmma || rows < kWmmaMinTokens)) {
                 kernels::gdn_decode_fused(
                     sq.verify_in[li].get(),
                     {rows, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},

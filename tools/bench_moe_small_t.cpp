@@ -126,7 +126,7 @@ void verify_bit_identity(hipStream_t stream) {
     std::printf("0-ULP Bit-Identity check (RowMajor + Panel16, T=2..5): PASS\n");
 }
 
-// Time only the combine. Both paths follow a gather which already produced the routing workspace.
+// Compare the same combine grid and original expert order at three degrees of route overlap.
 void bench_down(hipStream_t stream, const auto &time_fn) {
     constexpr int E = 512, N = 2560, K = 640;
     const Q4Device w = synthetic_q4(E * N, K, 128, false, "down", stream);
@@ -141,34 +141,41 @@ void bench_down(hipStream_t stream, const auto &time_fn) {
         auto dc = DeviceBuffer<float>::from_host(coef, "coef");
         DeviceBuffer<uint16_t> ref(T * N, "ref"), out(T * N, "out");
         DeviceBuffer<uint32_t> err(3, "err");
-        DeviceBuffer<uint8_t> ws(kernels::moe_dedup_small_bytes(T, A), "ws");
         for (int u : {A, T * A * 2 / 3, T * A}) {
             auto ids = DeviceBuffer<int32_t>::from_host(routes_per_token_distinct(T, A, E, u, rng), "ids");
             STRIX_HIP_CHECK(hipMemsetAsync(err.get(), 0, 12, stream), "zero err");
-            kernels::moe_dedup_small(ids.get(), T, A, E, ws.get(), ws.size(), err.get(), stream);
             const auto baseline = [&] {
                 kernels::linear_q4_experts_combine(dh.get(), w.view(), E, ids.get(), dc.get(), T, A, ref.get(),
                                                     kernels::Act::BF16, err.get(), stream);
             };
             const auto candidate = [&] {
-                STRIX_CHECK(kernels::try_q4_combine_dedup(dh.get(), w.view(), E, ws.get(), ws.size(), dc.get(),
-                                                            T, A, out.get(), kernels::Act::BF16, stream),
+                STRIX_CHECK(kernels::try_q4_combine_wave(dh.get(), w.view(), E, ids.get(), dc.get(),
+                                                          T, A, out.get(), kernels::Act::BF16, err.get(), stream),
                             "unexpected combine fallback");
             };
-            STRIX_CHECK(!kernels::try_q4_combine_dedup(dh.get(), w.view(), E, ws.get(), ws.size(), dc.get(),
-                                                         2, A, out.get(), kernels::Act::BF16, stream),
+            STRIX_CHECK(!kernels::try_q4_combine_wave(dh.get(), w.view(), E, ids.get(), dc.get(),
+                                                       2, A, out.get(), kernels::Act::BF16, err.get(), stream),
                         "T=2 must stay on the baseline");
             baseline();
             candidate();
             STRIX_HIP_CHECK(hipStreamSynchronize(stream), "down");
             kernels::check_expert_error(err.get(), "down");
-            std::vector<uint16_t> a(T * N), b(T * N);
-            STRIX_HIP_CHECK(hipMemcpy(a.data(), ref.get(), a.size() * 2, hipMemcpyDeviceToHost), "ref");
-            STRIX_HIP_CHECK(hipMemcpy(b.data(), out.get(), b.size() * 2, hipMemcpyDeviceToHost), "out");
-            STRIX_CHECK(a == b, "down mismatch A=", A, " T=", T, " U=", u);
+            STRIX_CHECK(ref.to_host() == out.to_host(), "down mismatch A=", A, " T=", T, " U=", u);
             const float before = time_fn(baseline, 5), after = time_fn(candidate, 5);
             std::printf("A=%d T=%d U=%d exact   %.2f -> %.2f (%+.1f%%)\n", A, T, u, before, after,
                         (after / before - 1) * 100);
+            // An invalid final expert must poison just its token and report the same slot.
+            auto bad = ids.to_host();
+            bad.back() = A == 10 ? -1 : E;
+            ids.upload(bad);
+            baseline();
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "bad route baseline");
+            const auto expected = err.to_host();
+            STRIX_HIP_CHECK(hipMemsetAsync(err.get(), 0, 12, stream), "reset err");
+            candidate();
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "bad route candidate");
+            STRIX_CHECK(expected[0] && expected == err.to_host() && ref.to_host() == out.to_host(),
+                        "bad route mismatch A=", A, " T=", T);
         }
     }
 }
