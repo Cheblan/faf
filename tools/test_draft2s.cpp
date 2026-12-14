@@ -10,6 +10,7 @@
 #include "kernels/types.hpp"
 #include "runtime/act_pca.hpp"
 #include "runtime/device_buffer.hpp"
+#include "runtime/mtp_inputs.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q8_device.hpp"
 
@@ -167,7 +168,12 @@ void test_draft2s_gpu(hipStream_t stream) {
 
     DeviceBuffer<uint16_t> d_x = DeviceBuffer<uint16_t>::from_host(x_bf16, "test_x");
     const std::vector<float> inv_T = {1.0f, 1.0f / 0.6f, 1.0f, 1.0f / 0.8f};
-    DeviceBuffer<float> d_inv_T = DeviceBuffer<float>::from_host(inv_T, "test_inv_T");
+    struct Run { int32_t token_id; float inv_T; };
+    std::vector<Run> runs;
+    for (int32_t r = 0; r < T; ++r) runs.push_back({42 + r, inv_T[r]});
+    DeviceBuffer<int32_t> inputs(2 * T, "test_inputs");
+    strix::PinnedHostBuffer staging(2 * T * sizeof(int32_t), "test_input_staging");
+    const float *d_inv_T = strix::upload_mtp_inputs(runs, true, staging, inputs, stream);
     DeviceBuffer<uint32_t> d_err(16, "test_err");
     STRIX_HIP_CHECK(hipMemset(d_err.get(), 0, 16 * 4), "zero err");
 
@@ -195,7 +201,7 @@ void test_draft2s_gpu(hipStream_t stream) {
     DeviceBuffer<kernels::MtpPick> d_2s_picks((size_t)T, "d2s_picks");
 
     kernels::Draft2SParams params{d_E.get(), d_P_sub.view(), d_w_q8.view(), d_map.get(), R, 2048, 512, 1024};
-    kernels::draft2s_forward(d_x.get(), params, T, 2048, d_inv_T.get(), d_err.get(), d_err.get() + 3, d_err.get() + 6,
+    kernels::draft2s_forward(d_x.get(), params, T, 2048, d_inv_T, d_err.get(), d_err.get() + 3, d_err.get() + 6,
                              reinterpret_cast<const kernels::EmbeddingError *>(d_err.get() + 9), d_2s_cands.get(),
                              d_2s_nan.get(), d_2s_picks.get(), d_ws.get(), ws_bytes, stream);
 
@@ -214,7 +220,10 @@ void test_draft2s_gpu(hipStream_t stream) {
                     "copy d2s_nan");
     STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync test_draft2s_gpu");
 
+    const auto packed = inputs.to_host();
+    STRIX_CHECK(std::memcmp(packed.data() + T, inv_T.data(), T * sizeof(float)) == 0, "inv_T bits differ");
     for (int64_t t = 0; t < T; ++t) {
+        STRIX_CHECK(packed[t] == runs[t].token_id, "token ID mismatch at row ", t);
         const int32_t ref_orig_best = row_map[(size_t)ref_p[(size_t)t].best];
         STRIX_CHECK(d2s_nan[(size_t)t] == 0 && d2s_p[(size_t)t].nan == 0, "unexpected NaN at t=", t);
         STRIX_CHECK(d2s_p[(size_t)t].best == ref_orig_best, "top1 mismatch t=", t, " got=", d2s_p[(size_t)t].best,
@@ -233,7 +242,10 @@ void test_draft2s_gpu(hipStream_t stream) {
     // NaN propagation check
     std::vector<uint16_t> x_nan((size_t)K, 0x7FC0u);  // BF16 QNaN
     DeviceBuffer<uint16_t> d_x_nan = DeviceBuffer<uint16_t>::from_host(x_nan, "test_x_nan");
-    kernels::draft2s_forward(d_x_nan.get(), params, 1, 2048, d_inv_T.get(), d_err.get(), d_err.get() + 3,
+    runs = {{91, 0.625f}};
+    d_inv_T = strix::upload_mtp_inputs(runs, true, staging, inputs, stream);
+    STRIX_CHECK(d_inv_T == reinterpret_cast<const float *>(inputs.get() + 1), "stale temperature offset");
+    kernels::draft2s_forward(d_x_nan.get(), params, 1, 2048, d_inv_T, d_err.get(), d_err.get() + 3,
                              d_err.get() + 6, reinterpret_cast<const kernels::EmbeddingError *>(d_err.get() + 9),
                              d_2s_cands.get(), d_2s_nan.get(), d_2s_picks.get(), d_ws.get(), ws_bytes, stream);
     uint32_t nan_flag = 0;
@@ -242,6 +254,13 @@ void test_draft2s_gpu(hipStream_t stream) {
     STRIX_HIP_CHECK(hipMemcpyAsync(&nan_pick, d_2s_picks.get(), sizeof(nan_pick), hipMemcpyDeviceToHost, stream), "nan pick");
     STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync nan");
     STRIX_CHECK(nan_flag == 1u && nan_pick.nan == 1u, "NaN propagation failed");
+    const auto single = inputs.to_host();
+    STRIX_CHECK(single[0] == 91 && std::memcmp(&single[1], &runs[0].inv_T, sizeof(float)) == 0, "single input");
+    runs = {{12, 1.f}};
+    STRIX_CHECK(!strix::upload_mtp_inputs(runs, false, staging, inputs, stream), "dense head got temperatures");
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync dense input");
+    const auto dense = inputs.to_host();
+    STRIX_CHECK(dense[0] == 12 && dense[1] == single[1], "dense upload should touch IDs only");
 
     std::cout << "  PASS (T=1/4, row_map remap, p_top1, top-20, NaN)\n";
 }

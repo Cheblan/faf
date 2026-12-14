@@ -937,7 +937,7 @@ private:
     void mtp_done(int seq, int64_t step);
     // forward_mtp_top2_batch / forward_mtp_cands_batch's shared body: steps 1-11a (trunk + MTP hc_mixer -> u_)
     // and full body including legacy dense LM head projection.
-    void mtp_batch_trunk(const std::vector<MtpDraftRun> &runs);
+    const float *mtp_batch_trunk(const std::vector<MtpDraftRun> &runs, bool draft2s = false);
     int64_t mtp_batch_body(const std::vector<MtpDraftRun> &runs);
     // mtp_pick per row + one host copy: the batch's MtpTop2 (vocab-remapped, mtp_done called).
     std::vector<MtpTop2> mtp_batch_reduce(const std::vector<MtpDraftRun> &runs, int64_t pick_vocab);
@@ -945,14 +945,12 @@ private:
     DeviceBuffer<uint8_t> mtp_pick_;  // kernels::MtpPick on the device (allocated on the first forward_mtp_top2)
     DeviceBuffer<kernels::MtpPick> mtp_batch_picks_;
     PinnedHostBuffer host_batch_picks_;
-    PinnedHostBuffer host_batch_ids_;
+    PinnedHostBuffer host_mtp_inputs_;
     DeviceBuffer<kernels::LogitCand> mtp_batch_cands_;   // [n_slots, kLogitCands] (forward_mtp_cands_batch)
     DeviceBuffer<uint32_t> mtp_batch_cands_nan_;
     PinnedHostBuffer host_batch_cands_;
     DeviceBuffer<uint8_t> draft2s_ws_;
     size_t draft2s_ws_bytes_ = 0;
-    DeviceBuffer<float> mtp_inv_t_dev_;
-    PinnedHostBuffer mtp_inv_t_host_;
     std::vector<uint16_t> *mtp_calib_sink_ = nullptr;
     // Grouped experts for multi-token forwards (kernels/moe_grouped): the route grouping and combine's FP32
     // per-slot dots. Allocated when max_tokens reaches kGroupedMinTokens.

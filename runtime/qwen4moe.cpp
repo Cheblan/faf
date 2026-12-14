@@ -1,5 +1,6 @@
 #include "runtime/qwen4moe.hpp"
 
+#include "runtime/mtp_inputs.hpp"
 #include "runtime/ngram_table.hpp"
 
 #include "formats/q4_from_q8.hpp"
@@ -1115,7 +1116,8 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
     auto act_buf = [&](int64_t per_token, const std::string &name) {
         return DeviceBuffer<uint8_t>((size_t)(M * per_token) * e, name);
     };
-    ids_ = DeviceBuffer<int32_t>((size_t)M, "token ids");
+    const size_t id_words = mtp ? std::max((size_t)M, 2 * (size_t)n_slots) : (size_t)M;
+    ids_ = DeviceBuffer<int32_t>(id_words, "token ids");
     x_ = act_buf(n4, "residual streams");
     u_ = act_buf(D.d, "sublayer input");
     y_ = act_buf(D.d, "sublayer output");
@@ -1238,7 +1240,7 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
         STRIX_HIP_CHECK(hipMemcpy(mtp_ones_.get(), ones.data(), ones.size() * 4, hipMemcpyHostToDevice), "MTP ones");
         mtp_batch_picks_ = DeviceBuffer<kernels::MtpPick>((size_t)n_slots, "batched MTP picks");
         host_batch_picks_ = PinnedHostBuffer((size_t)n_slots * sizeof(kernels::MtpPick), "batched host MTP picks");
-        host_batch_ids_ = PinnedHostBuffer((size_t)n_slots * sizeof(int32_t), "batched host MTP ids");
+        host_mtp_inputs_ = PinnedHostBuffer(2 * (size_t)n_slots * sizeof(int32_t), "batched host MTP inputs");
         mtp_batch_cands_ =
             DeviceBuffer<kernels::LogitCand>((size_t)n_slots * kernels::kLogitCands, "batched MTP candidates");
         mtp_batch_cands_nan_ = DeviceBuffer<uint32_t>((size_t)n_slots, "batched MTP candidate NaN flags");
@@ -4086,11 +4088,6 @@ void Qwen4MoeSession::ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t ma
         draft2s_ws_ = DeviceBuffer<uint8_t>(need, "draft2s workspace");
         draft2s_ws_bytes_ = need;
     }
-    if (mtp_inv_t_dev_.size() < (size_t)std::max<int64_t>(max_T, n_slots())) {
-        const size_t n = (size_t)std::max<int64_t>({max_T, n_slots(), kMaxLogits});
-        mtp_inv_t_dev_ = DeviceBuffer<float>(n, "draft2s inv_T");
-        mtp_inv_t_host_ = PinnedHostBuffer(n * sizeof(float), "draft2s host inv_T");
-    }
 }
 
 kernels::LogitsLora Qwen4MoeSession::lm_head_lora_rows(const void *h, int64_t rows) {
@@ -4156,9 +4153,9 @@ std::vector<uint16_t> Qwen4MoeSession::capture_calibration_hidden_states(const s
     return captured;
 }
 
-void Qwen4MoeSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &runs) {
+const float *Qwen4MoeSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &runs, bool draft2s) {
     const char *fn = "Qwen4MoeSession::mtp_batch_trunk";
-    if (runs.empty()) return;
+    if (runs.empty()) return nullptr;
     STRIX_CHECK(mtp_, fn, ": the session was made without MTP");
     STRIX_CHECK(!broken_, fn, ": an earlier session call failed midway; reset() the session first");
     const int64_t T = (int64_t)runs.size();
@@ -4198,14 +4195,8 @@ void Qwen4MoeSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &runs) {
         sq.mtp_chain_step = -1;
     }
 
-    // 2. Upload batched token IDs
-    int32_t *h_ids = reinterpret_cast<int32_t *>(host_batch_ids_.get());
-    for (size_t r = 0; r < (size_t)T; ++r) {
-        h_ids[r] = runs[r].token_id;
-    }
-    STRIX_HIP_CHECK(hipMemcpyAsync(ids_.get(), h_ids, (size_t)T * sizeof(int32_t),
-                                   hipMemcpyHostToDevice, stream_),
-                    "uploading batched MTP token ids");
+    // 2. Upload IDs and, for the two-stage head, inverse temperatures in the same command.
+    const float *inv_t = upload_mtp_inputs(runs, draft2s, host_mtp_inputs_, ids_, stream_);
     kernels::reset_embedding_error(emb_err_.get(), stream_);
 
     // 3. Batched embedding lookup and rmsnorm
@@ -4379,6 +4370,7 @@ void Qwen4MoeSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &runs) {
         STRIX_HIP_CHECK(hipMemcpy(mtp_calib_sink_->data() + off, u_.get(), add * sizeof(uint16_t), hipMemcpyDeviceToHost),
                         "mtp_calib_sink copy");
     }
+    return inv_t;
 }
 
 int64_t Qwen4MoeSession::mtp_batch_body(const std::vector<MtpDraftRun> &runs) {
@@ -4465,16 +4457,11 @@ std::vector<Qwen4MoeSession::MtpTop2> Qwen4MoeSession::forward_mtp_top2_batch(co
         const int64_t ws_r = m_.has_lm_head_2s() ? std::max(h.R, m_.lm_head_2s().R) : h.R;
         const int32_t ws_c = m_.has_lm_head_2s() ? std::max(h.cap, m_.lm_head_2s().cap) : h.cap;
         ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), ws_v, ws_r, ws_c);
-        mtp_batch_trunk(runs);
-        auto *h_inv = reinterpret_cast<float *>(mtp_inv_t_host_.get());
-        for (size_t r = 0; r < (size_t)T; ++r) h_inv[r] = runs[r].inv_T;
-        STRIX_HIP_CHECK(hipMemcpyAsync(mtp_inv_t_dev_.get(), h_inv, (size_t)T * sizeof(float), hipMemcpyHostToDevice,
-                                       stream_),
-                        "uploading draft2s inv_T");
+        const float *inv_t = mtp_batch_trunk(runs, /*draft2s=*/true);
         kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,
                                       h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
         const int64_t n_valid = (params.row_map != nullptr) ? h.V : std::min(h.V, mtp_vocab_);
-        kernels::draft2s_forward(u_.get(), params, T, n_valid, mtp_inv_t_dev_.get(), router_err_.get(),
+        kernels::draft2s_forward(u_.get(), params, T, n_valid, inv_t, router_err_.get(),
                                  expert_err_.get(), attn_err_.get(), emb_err_.get(), nullptr, nullptr,
                                  mtp_batch_picks_.get(), draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
         auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
@@ -4511,12 +4498,7 @@ std::vector<Qwen4MoeSession::MtpCands> Qwen4MoeSession::forward_mtp_cands_batch(
         const int64_t ws_r = m_.has_lm_head_2s() ? std::max(h.R, m_.lm_head_2s().R) : h.R;
         const int32_t ws_c = m_.has_lm_head_2s() ? std::max(h.cap, m_.lm_head_2s().cap) : h.cap;
         ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), ws_v, ws_r, ws_c);
-        mtp_batch_trunk(runs);
-        auto *h_inv = reinterpret_cast<float *>(mtp_inv_t_host_.get());
-        for (size_t r = 0; r < (size_t)T; ++r) h_inv[r] = runs[r].inv_T;
-        STRIX_HIP_CHECK(hipMemcpyAsync(mtp_inv_t_dev_.get(), h_inv, (size_t)T * sizeof(float), hipMemcpyHostToDevice,
-                                       stream_),
-                        "uploading draft2s cands inv_T");
+        const float *inv_t = mtp_batch_trunk(runs, /*draft2s=*/true);
         kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,
                                       h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
         const bool is_compact = (params.row_map != nullptr);
@@ -4533,7 +4515,7 @@ std::vector<Qwen4MoeSession::MtpCands> Qwen4MoeSession::forward_mtp_cands_batch(
             }
         }
         if (uniform_valid) {
-            kernels::draft2s_forward(u_.get(), params, T, first_valid, mtp_inv_t_dev_.get(), router_err_.get(),
+            kernels::draft2s_forward(u_.get(), params, T, first_valid, inv_t, router_err_.get(),
                                      expert_err_.get(), attn_err_.get(), emb_err_.get(), mtp_batch_cands_.get(),
                                      mtp_batch_cands_nan_.get(), mtp_batch_picks_.get(), draft2s_ws_.get(),
                                      draft2s_ws_bytes_, stream_);
@@ -4541,7 +4523,7 @@ std::vector<Qwen4MoeSession::MtpCands> Qwen4MoeSession::forward_mtp_cands_batch(
             const int64_t d = m_.dims().d;
             for (size_t r = 0; r < (size_t)T; ++r) {
                 kernels::draft2s_forward(u_.get() + r * (size_t)d * sizeof(uint16_t), params, 1, eff_valid_for(runs[r]),
-                                         mtp_inv_t_dev_.get() + r, router_err_.get(), expert_err_.get(), attn_err_.get(),
+                                         inv_t + r, router_err_.get(), expert_err_.get(), attn_err_.get(),
                                          emb_err_.get(), mtp_batch_cands_.get() + r * kernels::kLogitCands,
                                          mtp_batch_cands_nan_.get() + r, mtp_batch_picks_.get() + r,
                                          draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
