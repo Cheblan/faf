@@ -584,6 +584,7 @@ struct GenerationResult {
     double mtp_draft_ms = 0;
     // Suffix drafts (serve/suffix_draft.hpp): also counted in mtp_drafted_tokens / mtp_accepted_tokens.
     int64_t suffix_rounds = 0, suffix_drafted_tokens = 0, suffix_accepted_tokens = 0;
+    int64_t suffix_line_rounds = 0;  // of suffix_rounds: the chain was a source line under a line prefix
     int64_t mtp_reject_at[kMtpMaxDraft] = {};  // rollbacks by drafts j accepted before the rejected one (last: j >= 3)
     double queue_ms = 0, prompt_ms = 0, decode_ms = 0;
     // From the submit to the end of the prefill (the first token's logits are ready) / to the response's end.
@@ -954,6 +955,7 @@ private:
         SuffixIndex suffix;           // seq's suffix drafting index (the slot's thread only)
         SuffixIndex suffix_lookup;    // stripped-line-number tool_response index (slot's thread only)
         SuffixAcceptance suffix_acc;  // its drafts' acceptance (the slot's thread only)
+        HeadRate suffix_head_rate[SuffixAcceptance::kRegimes]{};  // persistent per-regime head rate (slot's thread only)
     };
     void worker(Slot &sl);
     void run(Job &job, Slot &sl);
@@ -1012,6 +1014,7 @@ private:
     const std::vector<int32_t> nudge_nl_[2];    // "\n\n" + kThinkNudge1 / 2, when boundary_wait fires off a newline
     const std::vector<int32_t> think_close_;    // kThinkCloseBeforeCall, tokenized
     const int32_t call_begin_;                  // <tool_call>
+    std::vector<uint8_t> ends_line_;            // [token]: its bytes end in a newline (suffix drafting's line cursor)
     std::unique_ptr<GpuArbiter> arbiter_;  // several slots only
     std::vector<std::unique_ptr<Slot>> slots_;
     mutable std::mutex mu_;
