@@ -763,17 +763,23 @@ It reads the `line`, the `ticks` and the `fence`.
 };
 
 // Which channel the answer's text ended in, as the real parser decided it. A `<tool_call>` at the start of a line is
-// a call the model is making, and the text channel closes; the same tag inside a ``` block the model is showing the
-// reader is an example, and an example is not an instruction (serve/output_parser.cpp::feed_at). Losing the rest of
-// the answer into an argument stream nobody can read is how a guard that documents its own tags loses a report.
+// a call the model is making; the same tag inside a ``` block the model is showing the reader is an example, and an
+// example is not an instruction (serve/output_parser.cpp). Losing the rest of the answer into an argument stream
+// nobody can read is how a guard that documents its own tags loses a report.
+//
+// What the parser has to be asked is the events and the text, not the phase: a call that finished hands the text
+// channel back, so the phase at the end is Content whether the tags opened a call or stayed an example. The first
+// version of this table asked the phase, and the two rows meant to prove a call was a call passed by failing to be
+// a test at all - which is the same trap as a veto counter that cannot say what it stopped.
 struct Channel {
     const char *name;
-    bool stays_text;  // the phase is still Content when the answer ends
+    int calls;          // ToolCall events the answer has to produce
+    bool tags_in_text;  // the literal "<tool_call>" survived as text the reader was given
     std::string text;
 };
 
 const Channel kChannel[] = {
-    {"a_call_at_a_line_start_is_a_call", false,
+    {"a_call_at_a_line_start_is_a_call", 1, false,
      R"X(Let me check the file first:
 <tool_call>
 <function=bash>
@@ -783,7 +789,7 @@ node --version
 </function>
 </tool_call>
 )X"},
-    {"a_documented_call_stays_text", true,
+    {"a_documented_call_stays_text", 0, true,
      R"X(Here is the shape, for the record.
 
 ```
@@ -796,7 +802,7 @@ node --version
 
 That is the shape, and this sentence after the block is the part the reader was meant to get.
 )X"},
-    {"a_documented_call_in_an_open_block_stays_text", true,
+    {"a_documented_call_in_an_open_block_stays_text", 0, true,
      R"X(Here is the shape, for the record.
 
 ```
@@ -806,7 +812,29 @@ That is the shape, and this sentence after the block is the part the reader was 
 </function>
 </tool_call>
 )X"},
-    {"a_call_after_the_block_is_a_call", false,
+    // The row that says the shelter has a door: an example inside a block, the block closed, and a call after it.
+    // Fence state has to be in the fence's state for the example and out of it for the call, or the engine would
+    // trade a swallowed report for a swallowed tool call.
+    {"a_block_example_then_a_real_call", 1, true,
+     R"X(An example, then the real thing.
+
+```
+<tool_call>
+<function=bash>
+</function>
+</tool_call>
+```
+
+And now the real call:
+<tool_call>
+<function=bash>
+<parameter=command>
+node --version
+</parameter>
+</function>
+</tool_call>
+)X"},
+    {"a_call_after_the_block_is_a_call", 1, false,
      R"X(An example, then the real thing:
 ```
 int x = 1;
@@ -823,8 +851,9 @@ node --version
 
 int channel_failures = 0;
 
-// One answer, one channel. Fed whole: a block is open or closed by the time the marker arrives, and a different
-// feeding cannot change that - the marker's own newline is what the phase looks at.
+// One answer, one verdict: the calls the parser reported, and whether the tags it was shown stayed in the text the
+// reader got. Fed whole: whether a block is open or closed by the time the marker arrives is not something another
+// feeding can change - the marker's own newline is what the phase looks at.
 void check_channel(const Tokenizer &tok, const Channel &c) {
     OutputParser::Config cfg;
     cfg.thinking = false;
@@ -832,12 +861,18 @@ void check_channel(const Tokenizer &tok, const Channel &c) {
     OutputParser parser(tok, cfg);
     std::vector<OutputEvent> events;
     for (const int32_t id : tokens(tok, c.text, 0)) parser.feed(id, events);
-    const bool text = parser.in_content();
-    if (text != c.stays_text) {
+    int calls = 0;
+    std::string text;
+    for (const OutputEvent &e : events) {
+        if (e.kind == OutputEvent::Kind::ToolCall) ++calls;
+        else if (e.is_text()) text += e.text;
+    }
+    const bool tags = text.find("<tool_call>") != std::string::npos;
+    if (calls != c.calls || tags != c.tags_in_text) {
         ++channel_failures;
-        std::printf("FAIL  %-44s want %s, got %s (fence=%d chars=%lld tail=...%s)\n", c.name,
-                    c.stays_text ? "text" : "a call", text ? "text" : "a call", (int) parser.in_fence(),
-                    (long long) parser.content_chars(), std::string(c.text.substr(c.text.size() > 24 ? c.text.size() - 24 : 0)).c_str());
+        std::printf("FAIL  %-44s want %d call(s) %s tags, got %d call(s) %s tags (fence=%d text=...%s)\n", c.name,
+                    c.calls, c.tags_in_text ? "with" : "without", calls, tags ? "with" : "without",
+                    (int) parser.in_fence(), text.substr(text.size() > 40 ? text.size() - 40 : 0).c_str());
     }
 }
 
