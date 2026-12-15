@@ -583,12 +583,16 @@ bool ends_sentence(std::string_view tail);
 // Could a message that stopped here be finished? The question the end-of-turn guard asks about the text channel, and
 // deliberately weaker than ends_sentence: a newline is where a heading still owes its section, so a turn ending on one
 // proves nothing. False only for tails a finished report cannot produce - a heading with nothing under it, a code span
-// opened and never closed, or a comma / colon / open bracket where the sentence ran on. Everything else is taken at
-// its word, because a veto spends a token the model did not ask for and most answers do end on a code span, a table
-// row or a bullet with no full stop. An empty or white-space tail is a message with nothing unfinished in it: true.
+// opened and never closed, a comma / colon / open bracket where the sentence ran on, or the last characters of a tool
+// call the model wrote out instead of making. Everything else is taken at its word, because a veto spends a token the
+// model did not ask for and most answers do end on a code span, a table row or a bullet with no full stop. An empty or
+// white-space tail is a message with nothing unfinished in it: true.
 struct TailContext {
     bool inside_fence = false;        // the text ends inside a ``` block it never closed
     int heading_levels_above = 0;     // bit per level: a heading of that level on another line of the answer
+    int line_ticks = -1;              // backticks on the line it ends on; -1: count them in the tail window
+    int heading_level = -1;           // level of the heading it ends on (0: another line); -1: read it from the tail
+    bool call_as_text = false;        // it ends on a tool call the model wrote out instead of making
 };
 
 // The tails an answer cannot legitimately end on (serve/engine.cpp). The context comes from the parser's line state:

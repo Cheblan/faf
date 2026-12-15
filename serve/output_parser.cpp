@@ -170,11 +170,14 @@ void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputE
         if (content_tail_.size() > kContentTail * 2) content_tail_.erase(0, content_tail_.size() - kContentTail);
         for (const char ch : bytes) {
             if ((unsigned char)ch > ' ') ++content_chars_;
+            if (ch == '`') ++line_ticks_;
             if (ch == '\n') {
                 note_line(line_head_);
                 line_head_.clear();
+                line_ticks_ = 0;
             } else if (line_head_.size() < 16)
                 line_head_ += ch;  // fences and headings both live in a line's first characters
+            note_markup(ch);  // after the line state above: it decides whether a tag is text or block markup
         }
     }
     const size_t n = whole_chars(c.bytes);
@@ -255,6 +258,39 @@ bool OutputParser::line_opens_fence() const {
     size_t i = 0;
     while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
     return line.substr(i, 3) == "```";
+}
+
+// One byte of one tag spelling. A miss starts over, and a '<' starts the next attempt: the answer's text is arbitrary,
+// so "<to<tool_call>" must still find the tag at its second '<'.
+bool OutputParser::markup_step(size_t &at, std::string_view tag, char ch) {
+    if (at < tag.size() && ch == tag[at]) return ++at == tag.size();
+    at = ch == tag[0] ? 1 : 0;
+    return false;
+}
+
+// The call the model wrote instead of making. Its tags reach here only as text: a structural one is consumed by
+// feed() and never enters a channel. The shape is the one serve/output_parser.cpp::parse_tool_call demands - open
+// tag, "<function=", close tag - because a model that *names* the tags in a sentence ("a turn ends on `<tool_call>`")
+// writes one of them, not a call. Measured: 2 of 632 finished turns, both of them a stalled agent turn whose tool
+// never ran - the model had asked for a result and the client had been told the answer was complete.
+void OutputParser::note_markup(char ch) {
+    // Inside a fenced block - or on the line that opens or closes it - a tag is the answer's subject, not its intent.
+    if (fence_open_ || line_opens_fence()) {
+        open_step_ = close_step_ = fn_step_ = 0;
+        open_tag_ = fn_tag_ = false;
+        return;
+    }
+    if (markup_step(fn_step_, "<function=", ch) && open_tag_) fn_tag_ = true;
+    if (markup_step(open_step_, "<tool_call>", ch)) {
+        open_tag_ = true;
+        fn_tag_ = false;  // a call begins in the text here, whatever follows is its body
+        return;
+    }
+    if (markup_step(close_step_, "</tool_call>", ch) && open_tag_ && fn_tag_) {
+        open_tag_ = false;
+        fn_tag_ = false;
+        call_text_end_at_ = content_chars_;  // the whole call is prose now; nothing written since keeps the guard up
+    }
 }
 
 int OutputParser::heading_levels_above() const {

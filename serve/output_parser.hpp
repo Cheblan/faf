@@ -101,6 +101,23 @@ public:
     // Which heading levels (bits 0 to 5) the answer used on a line other than the one it ends on. `#### 18` alone is
     // a GSM8K answer; a `### 7` that follows `### 1.` to `### 6.` is a report the stream stopped in the middle of.
     int heading_levels_above() const;
+    // Backticks on the line the answer ends on - the guard's inline-code test, and it cannot come from the tail
+    // window: a finished answer's last line measured up to 1855 bytes where the window keeps 512, and the line of a
+    // span the model closed properly reads as one it left open once its start fell out of the window (measured on
+    // 10 of 632 real finished turns). 0 for the line of a fence marker and inside a block: there the ticks are the
+    // block's markup, which in_fence already judges.
+    int content_line_ticks() const { return fence_open_ || line_opens_fence() ? 0 : line_ticks_; }
+    // The level of the heading the answer ends on (0: it ends on something else), from the line the parser is
+    // writing and not from the window, for the same reason: a heading longer than the window loses its hashes.
+    int ending_heading_level() const {
+        return line_head_.find_first_not_of(" \t\r") != std::string::npos ? heading_level(line_head_) : last_line_level_;
+    }
+    // Does the answer end on a tool call it wrote out as text instead of making? The model still waits for that
+    // call's result, so the turn is not over - and no part of the client knows it: the parser saw the tags where a
+    // newline was missing and kept them as prose (Config::literal_tags). Only a whole call counts - its open tag,
+    // the "<function=" a call must carry, its close tag - and only with nothing written after it, so an answer that
+    // named the tags and moved on, or documented them in a block, is left alone.
+    bool call_written_as_text() const { return call_text_end_at_ >= 0 && content_chars_ == call_text_end_at_; }
     // The level of a "### " heading line, 1 to 6; 0 for anything else (a line of seven '#' is not a heading). Public
     // because serve/engine.cpp::ends_message applies the same rule to the tail, and the two must not disagree: an
     // answer whose heading the parser counted and the guard failed to recognise would veto on the next one.
@@ -122,6 +139,11 @@ private:
     void add(Channel &c, const std::string &bytes, std::vector<OutputEvent> &out, bool *stopped);
     // One finished line of the text channel: fence opener/closer, or a heading of a level.
     void note_line(const std::string &head);
+    // One byte of the text channel, watched for the tags a call is made of: a call the model spelled out instead of
+    // making is the one mistake the tail cannot show (it ends on the call's own closing tag, which reads as finished).
+    void note_markup(char ch);
+    // One byte against one tag spelling: true when the byte completed it. `at` is how far that spelling has got.
+    static bool markup_step(size_t &at, std::string_view tag, char ch);
     // Does the line being written start like a fence marker? (Up to three spaces of indent, then three backticks.)
     bool line_opens_fence() const;
     void release(Channel &c, std::vector<OutputEvent> &out, bool drop_trailing_ws);
@@ -147,6 +169,12 @@ private:
     bool fence_open_ = false;
     int64_t headings_[7] = {};  // completed heading lines by level (1 to 6); [0] is unused
     int last_line_level_ = 0;   // level of the last completed line that had text, 0 if it was not a heading
+    int64_t line_ticks_ = 0;    // backticks on the line being written, reset by its newline
+    // The markup watch: how far each tag spelling has got, whether the answer is inside a spelled-out call, and
+    // where the last complete one ended (-1: none). call_text_end_at_ equal to content_chars_ is "nothing since".
+    size_t open_step_ = 0, close_step_ = 0, fn_step_ = 0;
+    bool open_tag_ = false, fn_tag_ = false;
+    int64_t call_text_end_at_ = -1;
     std::string call_body_;
     // A streamed call: where in call_body_ it is, what it waits for (Header: "<function="; FnName: the function's
     // name; Next: a parameter or "</function>"; Name: a parameter's name; Value: its value; Done: nothing but white

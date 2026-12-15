@@ -84,6 +84,7 @@ bool ends_message(std::string_view tail, TailContext ctx) {
     while (b > 0 && (unsigned char)tail[b - 1] <= ' ') --b;  // white space is not part of the last line
     if (b == 0) return true;  // nothing written yet: there is no half a sentence here to keep open
     if (ctx.inside_fence) return false;  // an answer does not end inside a block it left open
+    if (ctx.call_as_text) return false;  // it ends on a call the model wrote out: it waits for a result, not a period
     const size_t nl = tail.rfind('\n', b - 1);
     const std::string_view line = nl == std::string_view::npos ? tail.substr(0, b) : tail.substr(nl + 1, b - nl - 1);
     switch (line[line.size() - 1]) {
@@ -92,13 +93,21 @@ bool ends_message(std::string_view tail, TailContext ctx) {
         case ',': case ':': case '(': case '[': case '{': return false;  // the sentence ran on
         default: break;
     }
-    int ticks = 0;
-    bool only_ticks = true;
-    for (const char ch : line) {
-        if (ch == '`') ++ticks;
-        else if (ch != ' ' && ch != '\t') only_ticks = false;
+    // A code span the stream stopped inside. The parser's count of the line is the one to trust: the window keeps 512
+    // bytes, a finished answer's last line was measured at up to 1855, and cutting that line in half counted the ticks
+    // of a span the model had closed as one it left open - 10 false vetoes in 632 real finished turns. Without parser
+    // state the window has to do it, where a line of nothing but ticks is fence markup rather than a span.
+    int ticks = ctx.line_ticks;
+    if (ticks < 0) {
+        ticks = 0;
+        bool only_ticks = true;
+        for (const char ch : line) {
+            if (ch == '`') ++ticks;
+            else if (ch != ' ' && ch != '\t') only_ticks = false;
+        }
+        if (only_ticks) ticks = 0;
     }
-    if (!only_ticks && (ticks % 2) == 1) return false;  // a code span the stream closed inside
+    if (ticks % 2 == 1) return false;
     // A run of hashes with nothing after it is a heading the stream stopped writing ("### 13. Open Risks" cut after
     // its first token, which a capped veto run reached). No answer ends on hashes alone, and unlike the sibling test
     // this needs no context: it is unfinished whatever came before.
@@ -108,8 +117,9 @@ bool ends_message(std::string_view tail, TailContext ctx) {
     while (i + hashes < line.size() && line[i + hashes] == '#') ++hashes;
     if (hashes >= 1 && hashes <= 6 && i + hashes == line.size()) return false;
     // One rule, shared with the parser that counts the lines (OutputParser::heading_level): the guard would
-    // otherwise disagree with the counter it reads about what a heading is.
-    const int level = OutputParser::heading_level(line);
+    // otherwise disagree with the counter it reads about what a heading is. The level comes from the parser where it
+    // was asked - the window's line can be the tail of a heading longer than 512 bytes, whose hashes are gone.
+    const int level = ctx.heading_level >= 0 ? ctx.heading_level : OutputParser::heading_level(line);
     if (level == 0) return true;  // not a heading: a finished answer
     // A heading with nothing under it is unfinished only in a document that already has a sibling at its level:
     // "#### 18" is how every GSM8K answer ends, and guarding that shape is how another engine lost its maths scores
@@ -1728,10 +1738,15 @@ void Engine::run(Job &job, Slot &sl) {
             // common/sampling.cpp), never in an answer too short for a missing tail to be worth a stray token, and
             // never twice in a row on the same text: a model that answers a veto with white space or nothing at all
             // has said its piece, so the next one is refused and the cap bounds the rest.
+            // The shortness floor is a bet about a *tail*, and a call written out as text is not a bet: the model
+            // asked for a result that will never come, at any length (serve/output_parser.hpp::call_written_as_text).
+            const bool call_as_text = parser.call_written_as_text();
             if (options_.text_end_guard && !so && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
-                parser.content_chars() >= kTextEndMinChars && parser.content_chars() > text_veto_at &&
-                parser.tool_calls() + parser.malformed_calls() == 0 &&
-                !ends_message(parser.content_tail(), {parser.in_fence(), parser.heading_levels_above()}) &&
+                parser.content_chars() > text_veto_at && parser.tool_calls() + parser.malformed_calls() == 0 &&
+                (call_as_text || parser.content_chars() >= kTextEndMinChars) &&
+                !ends_message(parser.content_tail(), {parser.in_fence(), parser.heading_levels_above(),
+                                                      parser.content_line_ticks(), parser.ending_heading_level(),
+                                                      call_as_text}) &&
                 ban_tokens(rows, r, end_ids)) {
                 ++res.text_end_blocked;
                 text_veto_at = parser.content_chars();
