@@ -395,8 +395,6 @@ enum class KvFormat { Act, Q8 };
 const char *kv_format_name(KvFormat f);  // "bf16" / "q8" (Act is named by the config as bf16)
 KvFormat parse_kv_format(const std::string &v);  // "bf16" -> Act, "q8" -> Q8; anything else throws
 
-inline constexpr int64_t kKvGenerationsAuto = 0;
-
 // The model's dimensions from a faf file's header + index alone (no weights loaded): the layer count and the
 // attention / GDN kind pattern read off the tensors, the rest the qwen4exp family's fixed dims. The model's
 // loader uses it; so does the hand-off check, which needs the real layout without uploading 68 GB.
@@ -541,11 +539,11 @@ public:
     // unchanged; the multi-sequence build addresses slots by run). mtp: keep the MTP draft head's state (its KV
     // cache, filled for every position a forward runs) so forward_mtp can draft; needs a model with the head.
     // Off, forward_mtp throws and forwards skip that work. kv: the attention layers' K/V cache format.
-    // kv_generations: unused (kept for the backends' signature). pool_capacity: the KvPagePool's tokens shared by
-    // all slots (0 = capacity x n_slots); a slot may grow to capacity while the pool has free pages.
+    // pool_capacity: the KvPagePool's tokens shared by all slots (0 = capacity x n_slots); a slot may grow to
+    // capacity while the pool has free pages.
     Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, int64_t max_tokens,
                     PrefillMath prefill_math = PrefillMath::WmmaBf16, bool mtp = false, KvFormat kv = KvFormat::Act,
-                    int64_t n_slots = 1, int64_t kv_generations = kKvGenerationsAuto, int64_t pool_capacity = 0);
+                    int64_t n_slots = 1, int64_t pool_capacity = 0);
     PrefillMath prefill_math() const { return prefill_math_; }
     KvFormat kv_format() const { return kv_format_; }
     // The kernel-step precision choices for every forward from now on (default: all exact).
@@ -561,23 +559,7 @@ public:
     // One slot back to position 0, the others untouched; refused after a failed call (reset() all) or while its
     // verify is pending.
     void reset(int seq);
-    // Paged slot K/V: before a slot's arrays map more pages, f(bytes) is asked for
-    // the RAM (the server's prompt cache makes room - K/V first) and throws to refuse; unset, growth is refused only
-    // when it would leave MemAvailable below the slot floor. A refusal fails the call before any page is mapped.
-    // Pre-commits and maps all capacity pages for every sequence upfront, avoiding runtime growth jitter.
-    void precommit();
-    bool is_precommitted() const { return precommitted_rows_ > 0; }
-    int64_t precommitted_rows() const { return precommitted_rows_; }
-    void set_total_capacity(int64_t tokens) { total_capacity_ = tokens; }
     int64_t total_capacity() const { return total_capacity_; }
-    void set_slot_busy(int seq, bool busy) {
-        if (seq >= 0 && (size_t)seq < slot_busy_.size()) slot_busy_[(size_t)seq] = busy ? 1 : 0;
-    }
-    void set_on_slot_evicted(std::function<void(int seq)> f) { on_slot_evicted_ = std::move(f); }
-    void set_kv_budget(std::function<void(uint64_t bytes)> f) { kv_budget_ = std::move(f); }
-    // The bytes the shared KvPagePool occupies (or mapped bytes per slot).
-    uint64_t kv_full_bytes() const;
-    uint64_t kv_mapped_bytes(int seq) const;
     const KvPagePool &kv_pool() const { return *kv_pool_; }
     KvPagePool &kv_pool() { return *kv_pool_; }
     int64_t kv_pool_free_pages() const { return kv_pool_->free_pages(); }
@@ -884,7 +866,6 @@ public:
 
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
-    bool has_ablit() const { return ablit_.has_value(); }
 
 private:
     struct AblitState {
@@ -904,7 +885,6 @@ private:
     void ensure_rows(Qwen4ExpSeqState &sq, int64_t end);
     void truncate_rows(Qwen4ExpSeqState &sq, int64_t keep);  // pages past keep back to the pool
     void sync_block_table(Qwen4ExpSeqState &sq, hipStream_t stream);
-    std::function<void(uint64_t)> kv_budget_;
     static uint64_t mem_available_bytes();
     // The slot allocation guard's floor: a unified-memory machine with MemAvailable near 0.5 GB hard-hangs.
     static constexpr uint64_t kSlotFloorBytes = 4ull << 30;
@@ -913,10 +893,7 @@ private:
     int64_t capacity_, max_tokens_, cap_blocks_ = 0;
     PrefillMath prefill_math_;
     PrecisionOptions precision_;
-    int64_t precommitted_rows_ = 0;
     int64_t total_capacity_ = 0;
-    std::vector<uint8_t> slot_busy_;
-    std::function<void(int seq)> on_slot_evicted_;
     hipStream_t stream_ = nullptr;
     hipStream_t sh_stream_ = nullptr;
     hipEvent_t sh_start_ev_ = nullptr, sh_done_ev_ = nullptr;
@@ -1040,12 +1017,7 @@ private:
     // included). Sized for the largest grid seen (grow-on-larger; a grid past the attention cap is
     // refused before anything is touched), so a session that has seen a 1080p screenshot holds ~280 MB
     // of tower scratch at the 8192-patch cap - the accepted cost of vision = on.
-    DeviceBuffer<uint8_t> vis_pv_, vis_x_, vis_conv_, vis_ln_, vis_proj_, vis_qkv_, vis_mlp_, vis_merg_,
-        vis_merged_;
-    DeviceBuffer<int32_t> vis_idx_, vis_rows_;
-    DeviceBuffer<float> vis_w_;
-    int64_t vis_patches_ = 0;  // the scratch's patch count (0: never allocated)
-    void ensure_vision_scratch(int64_t grid_h, int64_t grid_w);
+    VisionScratchBuffers vis_;
     // Validates the image against the model and the id stream, runs the tower, and scatters its rows
     // over the embedding's rows in x_ at the image_token_id positions. Called from forward_impl right
     // after the embedding launch.

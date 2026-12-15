@@ -18,10 +18,6 @@ Q6Weight quantize_q6(const float *w, int64_t N, int64_t K, int64_t G) {
                                                });
 }
 
-void append_rows_q6(Q6Weight &dst, const Q6Weight &src, const char *what) {
-    qfmt::append_rows(dst, src, "Q6", what, check_q6);
-}
-
 std::vector<float> dequantize_q6(const Q6Weight &q) {
     return qfmt::dequantize_weight(q, "dequantize_q6", q6_row_bytes(q.K), check_q6, q6_code);
 }

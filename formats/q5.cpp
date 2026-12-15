@@ -18,10 +18,6 @@ Q5Weight quantize_q5(const float *w, int64_t N, int64_t K, int64_t G) {
                                                });
 }
 
-void append_rows_q5(Q5Weight &dst, const Q5Weight &src, const char *what) {
-    qfmt::append_rows(dst, src, "Q5", what, check_q5);
-}
-
 std::vector<float> dequantize_q5(const Q5Weight &q) {
     return qfmt::dequantize_weight(q, "dequantize_q5", q5_row_bytes(q.K), check_q5, q5_code);
 }

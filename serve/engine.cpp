@@ -2378,20 +2378,6 @@ void Engine::run(Job &job, Slot &sl) {
         res.error = e.what();
         res.error_type = kErrorKvBudget;
         finish("error");
-    } catch (const KvBudgetExhausted &e) {
-        // The K/V generation budget is spent (the policy: refuse cleanly, only a restart reclaims). Every such
-        // refusal runs before anything changes (STRIX_CHECK_KV_BUDGET), so the slot still holds its conversation
-        // and sl.seq still names it: no reset - a reset would need the very generation that is missing - and that
-        // conversation keeps being served live. Any other prompt on this slot gets this same named refusal until
-        // the restart.
-        if (sl.be->failed()) {  // can't happen (the refusals touch nothing) - but a broken session is never served on
-            fail_clean(e);
-        } else {
-            slog_event(LogLevel::Error, "error", "REFUSED: %s", e.what());
-            res.error = e.what();
-            res.error_type = kErrorKvBudget;
-            finish("error");
-        }
     } catch (const std::exception &e) {
         fail_clean(e);
     }

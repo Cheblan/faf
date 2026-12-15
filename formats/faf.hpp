@@ -63,7 +63,6 @@ public:
     explicit StrixHasher(size_t n);
     void update(const void *data, size_t len);
     uint64_t final();  // throws unless every byte was fed
-    size_t bytes_fed() const { return fed_; }
 
 private:
     void consume_block(const uint8_t *p);  // one 32-byte block, four lanes

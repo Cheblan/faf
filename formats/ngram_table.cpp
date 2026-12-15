@@ -1,5 +1,6 @@
 #include "formats/ngram_table.hpp"
 
+#include "common/bf16.hpp"
 #include "common/check.hpp"
 #include "formats/faf.hpp"  // strix_hash64
 
@@ -74,18 +75,6 @@ void pwrite_all(int fd, const void *p, size_t n, uint64_t at, const std::string 
     }
 }
 
-float bf16_to_f32(uint16_t b) {
-    const uint32_t u = (uint32_t)b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-uint16_t f32_to_bf16(float f) {  // round to nearest even (no NaN here: decoded values are finite)
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
-
 }  // namespace
 
 const char *ngram_dtype_name(NgramDtype d) {
@@ -142,7 +131,7 @@ void ngram_encode_rows(const NgramTableInfo &info, const uint16_t *bf16, int64_t
     case NgramDtype::FP8E4M3: {
         STRIX_CHECK(info.fp8_scale > 0, "ngram_encode_rows: FP8 scale ", info.fp8_scale);
         const float inv = 1.0f / info.fp8_scale;
-        for (int64_t i = 0; i < n * D; ++i) out[i] = f32_to_e4m3(bf16_to_f32(bf16[i]) * inv);
+        for (int64_t i = 0; i < n * D; ++i) out[i] = f32_to_e4m3(bf16_bits_to_f32(bf16[i]) * inv);
         return;
     }
     case NgramDtype::Q8Row:
@@ -150,12 +139,12 @@ void ngram_encode_rows(const NgramTableInfo &info, const uint16_t *bf16, int64_t
             const uint16_t *x = bf16 + r * D;
             uint8_t *o = out + r * (D + 2);
             float amax = 0;
-            for (int64_t k = 0; k < D; ++k) amax = std::max(amax, std::fabs(bf16_to_f32(x[k])));
-            const uint16_t sb = f32_to_bf16(amax / 127.0f);
-            const float s = bf16_to_f32(sb);
+            for (int64_t k = 0; k < D; ++k) amax = std::max(amax, std::fabs(bf16_bits_to_f32(x[k])));
+            const uint16_t sb = f32_to_bf16_bits(amax / 127.0f);
+            const float s = bf16_bits_to_f32(sb);
             std::memcpy(o, &sb, 2);
             for (int64_t k = 0; k < D; ++k) {
-                const float q = s > 0 ? std::nearbyint(bf16_to_f32(x[k]) / s) : 0.0f;
+                const float q = s > 0 ? std::nearbyint(bf16_bits_to_f32(x[k]) / s) : 0.0f;
                 o[2 + k] = (uint8_t)(int8_t)std::max(-127.0f, std::min(127.0f, q));
             }
         }
@@ -171,16 +160,16 @@ void ngram_decode_row(const NgramTableInfo &info, const uint8_t *in, uint16_t *b
     case NgramDtype::FP8E4M3: {
         const uint8_t * __restrict__ src = in;
         uint16_t * __restrict__ dst = bf16;
-        for (int64_t k = 0; k < D; ++k) dst[k] = f32_to_bf16(e4m3_to_f32(src[k]) * info.fp8_scale);
+        for (int64_t k = 0; k < D; ++k) dst[k] = f32_to_bf16_bits(e4m3_to_f32(src[k]) * info.fp8_scale);
         return;
     }
     case NgramDtype::Q8Row: {
         uint16_t sb;
         std::memcpy(&sb, in, 2);
-        const float s = bf16_to_f32(sb);
+        const float s = bf16_bits_to_f32(sb);
         const uint8_t * __restrict__ src = in + 2;
         uint16_t * __restrict__ dst = bf16;
-        for (int64_t k = 0; k < D; ++k) dst[k] = f32_to_bf16((float)(int8_t)src[k] * s);
+        for (int64_t k = 0; k < D; ++k) dst[k] = f32_to_bf16_bits((float)(int8_t)src[k] * s);
         return;
     }
     }

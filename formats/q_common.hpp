@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/bf16.hpp"
 #include "common/check.hpp"
 
 #include <cfenv>
@@ -9,21 +10,6 @@
 #include <vector>
 
 namespace strix::qfmt {
-
-inline uint16_t f32_to_bf16(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-
-inline float bf16_to_f32(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
 
 inline bool group_size_supported(int64_t G) { return G == 32 || G == 64 || G == 128; }
 
@@ -83,9 +69,9 @@ W quantize_weight(const float *w, int64_t N, int64_t K, int64_t G, int64_t row_b
                 lo = std::fmin(lo, grp[i]);
                 hi = std::fmax(hi, grp[i]);
             }
-            const uint16_t s_bits = f32_to_bf16((hi - lo) / (float)MaxCode);
-            const uint16_t m_bits = f32_to_bf16(lo);
-            const float s = bf16_to_f32(s_bits), m = bf16_to_f32(m_bits);
+            const uint16_t s_bits = f32_to_bf16_bits((hi - lo) / (float)MaxCode);
+            const uint16_t m_bits = f32_to_bf16_bits(lo);
+            const float s = bf16_bits_to_f32(s_bits), m = bf16_bits_to_f32(m_bits);
             const size_t gi = (size_t)(n * (K / G) + g);
             out.scale[gi] = s_bits;
             out.minv[gi] = m_bits;
@@ -113,7 +99,7 @@ std::vector<float> dequantize_weight(const W &q, const char *fn_name, int64_t ro
         for (int64_t k = 0; k < q.K; ++k) {
             const size_t gi = (size_t)(n * (q.K / q.G) + k / q.G);
             w[(size_t)(n * q.K + k)] =
-                (float)get_code(row, q.K, k) * bf16_to_f32(q.scale[gi]) + bf16_to_f32(q.minv[gi]);
+                (float)get_code(row, q.K, k) * bf16_bits_to_f32(q.scale[gi]) + bf16_bits_to_f32(q.minv[gi]);
         }
     }
     return w;

@@ -65,16 +65,6 @@ public:
         }
     }
 
-    size_t size() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return lru_.size();
-    }
-
-    size_t total_bytes() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return total_bytes_;
-    }
-
 private:
     static uint64_t make_key(uint64_t chain_hash, int64_t pos) {
         uint64_t x = (uint64_t)pos * 0x9e3779b97f4a7c15ULL;

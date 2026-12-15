@@ -15,10 +15,6 @@ Q8Weight quantize_q8(const float *w, int64_t N, int64_t K, int64_t G) {
                                                 });
 }
 
-void append_rows_q8(Q8Weight &dst, const Q8Weight &src, const char *what) {
-    qfmt::append_rows(dst, src, "Q8", what, check_q8);
-}
-
 Q8ChunkMajor to_chunk_major(const Q8Weight &w, const char *what) {
     return qfmt::to_chunk_major_weight<Q8ChunkMajor, Q8Weight, 32>(w, "Q8", what, w.K, check_q8);
 }

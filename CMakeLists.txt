@@ -151,6 +151,7 @@ add_library(strix_formats STATIC
     formats/merge_plan.cpp
     formats/faf.cpp
     formats/ngram_table.cpp
+    formats/convert_common.cpp
     formats/convert_qwen4exp.cpp
     formats/convert_qwen4moe.cpp)
 target_include_directories(strix_formats PUBLIC "${CMAKE_SOURCE_DIR}")
@@ -215,6 +216,7 @@ target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
 add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/vision_tower.cpp
+    runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
 # ROCTX ranges (common/trace.hpp) for profiler timelines - off in every shipping build.

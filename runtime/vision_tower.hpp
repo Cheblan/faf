@@ -45,7 +45,6 @@ struct VisionTowerDims {
 struct TowerScratch {
     void *pixel_values = nullptr;  // [n, patch_in]: the caller's upload
     void *x = nullptr;             // [n, hidden]: the persistent stream
-    void *conv = nullptr;          // [n, hidden]
     void *ln = nullptr;            // [n, hidden]
     void *proj = nullptr;          // [n, hidden]
     void *qkv = nullptr;           // [n, 3 * hidden]
@@ -57,7 +56,7 @@ struct TowerScratch {
 };
 // The per-buffer element counts for n patches.
 struct TowerScratchBytes {
-    int64_t patch_in = 0, hidden = 0, qkv = 0, mlp = 0, merg = 0, merged = 0;  // hidden covers x / conv / ln / proj
+    int64_t patch_in = 0, hidden = 0, qkv = 0, mlp = 0, merg = 0, merged = 0;  // hidden covers x / ln / proj
 };
 
 class VisionTower {
@@ -109,6 +108,19 @@ private:
     const uint16_t *m_fc1_w_ = nullptr, *m_fc2_w_ = nullptr;
     const void *m_fc1_b_ = nullptr, *m_fc2_b_ = nullptr;  // by act_: raw bits or widened
     const float *m_norm_g_ = nullptr, *m_norm_b_ = nullptr;
+};
+
+struct VisionScratchBuffers {
+    DeviceBuffer<uint8_t> pv, x, ln, proj, qkv, mlp, merg, merged;
+    DeviceBuffer<int32_t> idx, rows;
+    DeviceBuffer<float> w;
+    int64_t patches = 0;
+
+    void ensure(const VisionTower &V, int64_t grid_h, int64_t grid_w, kernels::Act act);
+    TowerScratch scratch() const {
+        return {pv.get(), x.get(), ln.get(), proj.get(), qkv.get(), mlp.get(), merg.get(),
+                idx.get(), w.get(), merged.get()};
+    }
 };
 
 }  // namespace strix

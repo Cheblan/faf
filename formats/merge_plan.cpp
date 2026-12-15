@@ -47,12 +47,6 @@ const TensorInfo &need(const TensorLookup &lookup, const MergeGroup &g, const st
     return *t;
 }
 
-std::string shape_str(const std::vector<int64_t> &s) {
-    std::string r = "[";
-    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
-    return r + "]";
-}
-
 }  // namespace
 
 MergedLayout resolve_merge(const MergeGroup &g, const TensorLookup &lookup) {
@@ -65,13 +59,13 @@ MergedLayout resolve_merge(const MergeGroup &g, const TensorLookup &lookup) {
         STRIX_CHECK(t.dtype == Dtype::BF16, "merge group '", g.name, "': '", name, "' is ", dtype_name(t.dtype),
                     ", expected BF16");
         STRIX_CHECK(t.shape.size() == 2 || t.shape.size() == 3, "merge group '", g.name, "': '", name, "' has shape ",
-                    shape_str(t.shape), ", expected [N, K] or [E, N, K]");
+                    list_str(t.shape), ", expected [N, K] or [E, N, K]");
         for (int64_t d : t.shape)
-            STRIX_CHECK(d >= 1, "merge group '", g.name, "': '", name, "' has shape ", shape_str(t.shape));
+            STRIX_CHECK(d >= 1, "merge group '", g.name, "': '", name, "' has shape ", list_str(t.shape));
         const int64_t K = t.shape.back();
         const int64_t rows = t.shape.size() == 3 ? t.shape[0] * t.shape[1] : t.shape[0];
         STRIX_CHECK(m.K == 0 || K == m.K, "merge group '", g.name, "': '", name, "' has K = ", K, " (shape ",
-                    shape_str(t.shape), "), but '", g.parts[0], "' has K = ", m.K, "; all parts must share K");
+                    list_str(t.shape), "), but '", g.parts[0], "' has K = ", m.K, "; all parts must share K");
         m.K = K;
         m.offset.push_back(m.rows);
         m.part_rows.push_back(rows);
@@ -85,7 +79,7 @@ MergedLayout resolve_merge(const MergeGroup &g, const TensorLookup &lookup) {
             m.group.expert_rows = t.shape[1];
             STRIX_CHECK(m.rows % t.shape[1] == 0, "merge group '", g.name, "': ", m.rows,
                         " merged rows don't split into whole experts of ", t.shape[1], " rows ('", name, "' is ",
-                        shape_str(t.shape), ")");
+                        list_str(t.shape), ")");
             m.experts = m.rows / t.shape[1];
         }
     }

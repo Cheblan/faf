@@ -24,14 +24,12 @@ public:
     // pool_capacity: shared KvPagePool capacity in tokens (0 = capacity * n_seqs).
     Qwen4MoeBackend(const Qwen4MoeModel &model, int64_t capacity, int64_t chunk, bool use_mtp = true,
                     int64_t mtp_vocab = 0, const PrecisionOptions &precision = {}, KvFormat kv = KvFormat::Act,
-                    int64_t n_seqs = 1, int64_t kv_generations = kKvGenerationsAuto, int64_t pool_capacity = 0);
+                    int64_t n_seqs = 1, int64_t pool_capacity = 0);
     int64_t capacity() const override { return session_->capacity(); }
     int64_t max_chunk() const override { return session_->max_tokens(); }
     int64_t logits_row() const override { return model_.dims().vocab; }
     int64_t pos() const override { return session_->pos(); }
     uint64_t state_bytes_at(int64_t n) const { return session_->state_bytes(n); }  // a whole saved state at n tokens
-    uint64_t kv_full_bytes() const { return session_->kv_full_bytes(); }
-    void set_kv_budget(std::function<void(uint64_t)> f);
     void set_draft_vocab_filter(std::string filter) { draft_vocab_filter_ = std::move(filter); }
     void reset() override { session_->reset(); }
     std::vector<float> forward(const std::vector<int32_t> &ids, bool want_logits) override {
@@ -206,11 +204,6 @@ public:
     void export_snapshot(int slot, HostBuffer &out, int64_t from = 0) override { export_snapshot(0, slot, out, from); }
     uint64_t snapshot_bytes(int slot, int64_t from = 0) const override { return snapshot_bytes(0, slot, from); }
     void import_state(const HostBuffer &state, int64_t n, int64_t from = 0) override { import_state(0, state, n, from); }
-    void precommit() { session_->precommit(); }
-    bool is_precommitted() const { return session_->is_precommitted(); }
-    void set_total_capacity(int64_t tokens) { session_->set_total_capacity(tokens); }
-    void set_slot_busy(int seq, bool busy) override { session_->set_slot_busy(seq, busy); }
-    void set_on_slot_evicted(std::function<void(int seq)> f) override { session_->set_on_slot_evicted(std::move(f)); }
     // Per conversation: its own state and snapshot slots.
     void reset(int seq) override { session_->reset(seq); }
     bool failed() const override { return session_ == nullptr || session_->broken(); }
@@ -226,7 +219,6 @@ public:
 
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
-    bool has_ablit() const { return ablit_.has_value(); }
 
 private:
     LogitRows candidate_rows(int64_t rows) const;  // session_->candidates() of the last forward, checked
@@ -249,10 +241,9 @@ private:
     const int64_t mtp_vocab_;
     const PrecisionOptions precision_;
     const KvFormat kv_;
-    const int64_t n_seqs_, kv_generations_, pool_capacity_;
+    const int64_t n_seqs_, pool_capacity_;
     std::string draft_vocab_filter_;
     std::optional<AblitSpec> ablit_;
-    std::function<void(uint64_t)> kv_budget_;
     std::unique_ptr<Qwen4MoeSession> session_;
     std::vector<std::vector<Qwen4MoeSnapshot>> snapshots_;  // [seq][snapshot slot]
     Qwen4MoeSnapshot &snap(int seq, int slot);

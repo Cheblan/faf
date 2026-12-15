@@ -21,7 +21,7 @@ namespace strix {
 
 Qwen4MoeBackend::Qwen4MoeBackend(const Qwen4MoeModel &model, int64_t capacity, int64_t chunk, bool use_mtp,
                                  int64_t mtp_vocab, const PrecisionOptions &precision, KvFormat kv, int64_t n_seqs,
-                                 int64_t kv_generations, int64_t pool_capacity)
+                                 int64_t pool_capacity)
     : model_(model),
       capacity_(capacity),
       chunk_(chunk),
@@ -30,7 +30,6 @@ Qwen4MoeBackend::Qwen4MoeBackend(const Qwen4MoeModel &model, int64_t capacity, i
       precision_(precision),
       kv_(kv),
       n_seqs_(n_seqs),
-      kv_generations_(kv_generations),
       pool_capacity_(pool_capacity) {
     STRIX_CHECK(mtp_vocab >= 0, "Qwen4MoeBackend: mtp_vocab ", mtp_vocab, ", expected >= 0 (0 = the whole vocabulary)");
     build_session();
@@ -40,14 +39,13 @@ void Qwen4MoeBackend::build_session() {
     STRIX_CHECK(session_ == nullptr && snapshots_.empty(), "Qwen4MoeBackend::build_session: a session (",
                 session_ != nullptr, ") or its snapshots (", snapshots_.size(), ") are still there");
     session_ = std::make_unique<Qwen4MoeSession>(model_, capacity_, chunk_, PrefillMath::WmmaBf16, mtp_, kv_, n_seqs_,
-                                                 kv_generations_, pool_capacity_);
+                                                 pool_capacity_);
     for (int k = 0; k < (int)n_seqs_; ++k) {  // each conversation's own snapshot slots (a snapshot belongs to one state)
         snapshots_.emplace_back();
         for (int i = 0; i < 4; ++i) snapshots_.back().push_back(session_->make_snapshot(k));
     }
     session_->set_precision(precision_);
     if (mtp_vocab_ > 0) session_->set_mtp_vocab(mtp_vocab_);
-    if (kv_budget_) session_->set_kv_budget(kv_budget_);
     if (ablit_) session_->set_ablit(*ablit_);
 }
 
@@ -59,11 +57,6 @@ void Qwen4MoeBackend::set_ablit(const AblitSpec &spec) {
 void Qwen4MoeBackend::clear_ablit() {
     ablit_.reset();
     session_->clear_ablit();
-}
-
-void Qwen4MoeBackend::set_kv_budget(std::function<void(uint64_t)> f) {
-    kv_budget_ = std::move(f);
-    session_->set_kv_budget(kv_budget_);
 }
 
 Qwen4MoeSnapshot &Qwen4MoeBackend::snap(int seq, int slot) {

@@ -47,7 +47,6 @@ public:
     size_t total_bytes() const { return slab_.size(); }
 
     int64_t free_pages() const;
-    int64_t used_pages() const;
 
     // Ensures `block_table` has enough pages for `tokens` positions.
     // Returns false (leaving `block_table` unchanged) if the pool cannot satisfy the request.
