@@ -6,6 +6,7 @@
 #include "serve/chat_template.hpp"
 #include "serve/log.hpp"
 #include "serve/openai.hpp"
+#include "serve/unicode.hpp"
 #include "serve/responses_api.hpp"
 #include "serve/suffix_draft.hpp"
 
@@ -1567,7 +1568,7 @@ void HttpServer::routes() {
                 ids.push_back((int32_t)id);
             }
             json::Value out = json::Value::object();
-            out.set("content", json::Value::string(utf8_safe_token(tok_.decode(ids))));
+            out.set("content", json::Value::string(unicode::replace_invalid_utf8(tok_.decode(ids))));
             res.set_content(out.dump(), "application/json");
         } catch (const ApiError &e) {
             log_error(0, req, e.status, e.what());
@@ -1615,7 +1616,7 @@ void HttpServer::routes() {
                         if (tid < 0 || tid >= tok_.size())
                             throw ApiError(400, "token id " + std::to_string(tid) + " out of range", "prompt");
                     pids = cp.tokens;
-                    echo_texts.push_back(cr.echo ? utf8_safe_token(tok_.decode(pids)) : std::string());
+                    echo_texts.push_back(cr.echo ? unicode::replace_invalid_utf8(tok_.decode(pids)) : std::string());
                 } else if (!cr.suffix.empty()) {
                     try {
                         std::vector<int32_t> p_toks = tok_.encode(cp.text);
@@ -1983,12 +1984,6 @@ void HttpServer::routes() {
             disk.set("ram_hits", json::Value::integer(d.ram_hits));
             disk.set("ram_evicted", json::Value::integer(d.ram_evicted));
             disk.set("ram_only_dropped", json::Value::integer(d.ram_only_dropped));
-            json::Value pts = json::Value::object();
-            pts.set("held", json::Value::integer(d.points)), pts.set("bytes", json::Value::integer(d.point_bytes));
-            pts.set("saved", json::Value::integer(d.point_puts)), pts.set("hits", json::Value::integer(d.point_hits));
-            pts.set("dropped", json::Value::integer(d.points_dropped));
-            pts.set("evicted", json::Value::integer(d.points_evicted));
-            disk.set("resume_points", std::move(pts));
             disk.set("room_refused", json::Value::integer(d.room_refused));
             disk.set("room_waits", json::Value::integer(d.room_waits));
             disk.set("turn_buffers_reused", json::Value::integer(d.turn_buffers_reused));

@@ -8,6 +8,7 @@
 #include "serve/responses_api.hpp"
 #include "serve/sampler.hpp"
 #include "serve/seq_backend.hpp"
+#include "serve/unicode.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -680,14 +681,14 @@ int main() {
                     "oversized ResponseStore::put must not wipe existing entries");
         std::printf("%-28s ok\n", "ResponseStore erase");
     }
-    // 20. Strict UTF-8 sanitization in utf8_safe_token.
+    // 20. Strict UTF-8 sanitization in unicode::replace_invalid_utf8.
     {
         const std::string rep = "\xEF\xBF\xBD";
-        STRIX_CHECK(strix::utf8_safe_token("Привет🚀") == "Привет🚀", "valid UTF-8 preserved");
-        STRIX_CHECK(strix::utf8_safe_token("\xC0\x80") == rep + rep, "overlong rejected");
-        STRIX_CHECK(strix::utf8_safe_token("\xED\xA0\x80") == rep + rep + rep, "surrogate rejected");
-        STRIX_CHECK(strix::utf8_safe_token("\xF5\x80\x80\x80") == rep + rep + rep + rep, ">U+10FFFF rejected");
-        std::printf("%-28s ok\n", "utf8_safe_token strict");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("Привет🚀") == "Привет🚀", "valid UTF-8 preserved");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xC0\x80") == rep + rep, "overlong rejected");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xED\xA0\x80") == rep + rep + rep, "surrogate rejected");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xF5\x80\x80\x80") == rep + rep + rep + rep, ">U+10FFFF rejected");
+        std::printf("%-28s ok\n", "replace_invalid_utf8 strict");
     }
     std::printf("test_leviathan_sampler: all pass\n");
     return 0;

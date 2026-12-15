@@ -115,16 +115,6 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     arbiter_ = std::make_unique<GpuArbiter>(be_);
     arbiter_->set_hw_profile(&options_.mtp_hw_profile);
     arbiter_->set_prefill_yield_batches(options_.prefill_yield_batches);
-    be_.set_on_slot_evicted([this](int k) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (k >= 0 && (size_t)k < slots_.size()) {
-            slots_[(size_t)k]->seq.clear();
-            slots_[(size_t)k]->turn_pos = 0;
-            stats_.slot_live_tokens[(size_t)k] = 0;
-            stats_.live_tokens = 0;
-            for (int64_t v : stats_.slot_live_tokens) stats_.live_tokens += v;
-        }
-    });
     for (int k = 0; k < n; ++k) {
         auto sl = std::make_unique<Slot>();
         sl->index = k;
@@ -207,27 +197,14 @@ void Engine::dispatch_locked() {
         // sent as soon as the reply streamed while the slot still saves its cache) waits for that slot - on another
         // slot it would re-prefill from the prompt cache at best.
         // A rewrite of an old message (PromptCache "Resume points"): the slot still holding the conversation's
-        // previous version resumes at the last point before the edit over its own K/V - on any other slot the
-        // point needs that state loaded first, or finds nothing. Only past what the cache's entries give anyway.
-        // The point a slot's state (its tokens) would give this prompt, past cache_best; 0 = none.
-        const auto point_on = [&](const Slot &sl, const std::vector<int32_t> &held) -> int64_t {
-            (void)sl;
-            (void)held;
-            return 0;
-        };
         if (slots_.size() > 1) {
             const Slot *mine = nullptr;
-            int64_t mine_point = 0;
             bool mine_user = false;
             for (const auto &sl : slots_) {
                 const std::vector<int32_t> &rk = sl->running_key;
                 if (sl->busy && !rk.empty() && rk.size() < key.size() && std::equal(rk.begin(), rk.end(), key.begin()))
-                    mine = sl.get(), mine_point = 0;
+                    mine = sl.get();
             }
-            // A rewrite of the last user message while its slot still exports the states (the response is out,
-            // the RAM entries are not): that slot's kUserSlot snapshot at user_pos is where the rewrite resumes,
-            // and its export is what the next turn must not miss. Only while exporting: a sidebar fork that
-            // arrives mid-decode takes another slot rather than hold the queue for the whole reply.
             if (mine == nullptr)
                 for (const auto &sl : slots_) {
                     const std::vector<int32_t> &rk = sl->running_key;
@@ -236,34 +213,22 @@ void Engine::dispatch_locked() {
                     while (c < (int64_t)rk.size() && c < (int64_t)key.size() && rk[(size_t)c] == key[(size_t)c]) ++c;
                     if (c >= sl->user_pos && c < (int64_t)rk.size()) { mine = sl.get(), mine_user = true; break; }
                 }
-            // The same for a rewrite: the busy slot running this conversation's previous version (a client sends
-            // the edited history right after the reply, while that slot still saves its states) holds the K/V a
-            // point lies on - elsewhere the point needs an entry loaded, or finds none (a held Turn stays live).
-            if (mine == nullptr)
-                for (const auto &sl : slots_)
-                    if (sl->busy && !sl->running_key.empty())
-                        if (const int64_t k = point_on(*sl, sl->running_key); k > mine_point) mine = sl.get(), mine_point = k;
             if (mine != nullptr) {
                 if (held_logged_ != req.id) {
                     held_logged_ = req.id;
-                    // why: rewrite (a resume point on that slot's K/V, at=its position), rewrite-user (the last user
-                    // message rewritten while that slot saves its states, at=its user-turn snapshot), continues
-                    // (the conversation still running there, at=its tokens).
                     LogEvent(LogLevel::Info, "wait", req.id, -1)
                         .num("for_slot", (long long)mine->index)
                         .num("behind", (long long)mine->running_id)
-                        .word("why", mine_point > 0 ? "rewrite" : mine_user ? "rewrite-user" : "continues")
-                        .num("at", mine_point > 0 ? mine_point
-                                   : mine_user    ? mine->user_pos
-                                                  : (long long)mine->running_key.size())
+                        .word("why", mine_user ? "rewrite-user" : "continues")
+                        .num("at", mine_user ? mine->user_pos : (long long)mine->running_key.size())
                         .emit();
                 }
                 return;  // FIFO: the requests behind it wait too
             }
         }
         const double now = now_s();
-        Slot *cont = nullptr, *empty = nullptr, *lru = nullptr, *pointed = nullptr;
-        int64_t cont_common = 0, pointed_at = 0;
+        Slot *cont = nullptr, *empty = nullptr, *lru = nullptr;
+        int64_t cont_common = 0;
         double lru_score = 0.0, lru_idle = 0.0, lru_heat_now = 0.0;
         const double bonus_scale = (cache_ && cache_->options().disk) ? 0.2 : 1.0;
         for (auto &sl : slots_) {
@@ -273,16 +238,11 @@ void Engine::dispatch_locked() {
                 if (!empty) empty = sl.get();
                 continue;
             }
-            // The same conversation: the prompt continues the state, or reaches its last turn point (the client
-            // re-rendered the reply: the engine resumes from that snapshot), or reaches its user-turn point (the
-            // client rewrote that message's tail: resume_point restores the kUserSlot snapshot from ust).
             int64_t c = 0;
             while (c < (int64_t)n && c < (int64_t)key.size() && sl->seq[(size_t)c] == key[(size_t)c]) ++c;
             const bool same = (c == (int64_t)n && n < key.size()) || (sl->turn_pos > 0 && c >= sl->turn_pos) ||
                               (sl->user_pos > 0 && c >= sl->user_pos);
             if (same && (!cont || c > cont_common)) cont = sl.get(), cont_common = c;
-            if (!same)
-                if (const int64_t k = point_on(*sl, sl->seq); k > pointed_at) pointed = sl.get(), pointed_at = k;
             const double sl_idle = std::max(0.0, now - sl->last_used);
             double sl_heat_now = 0.0;
             const double sl_score = slot_evict_effective_idle(sl_idle, (int64_t)n, sl->heat, &sl_heat_now, bonus_scale);
@@ -293,7 +253,7 @@ void Engine::dispatch_locked() {
                 lru_heat_now = sl_heat_now;
             }
         }
-        Slot *best = cont ? cont : pointed ? pointed : empty ? empty : lru;
+        Slot *best = cont ? cont : empty ? empty : lru;
         if (best == nullptr) return;  // FIFO: the oldest request waits for a slot, the ones behind it too
         std::string why;  // the debug "slot" line's text: built only when it prints
         if (slots_.size() > 1 && log_enabled(LogLevel::Debug)) {
@@ -306,8 +266,6 @@ void Engine::dispatch_locked() {
                                                                : "goes back to the prompt cache";
             why = best == cont   ? "continues its live conversation (" + fmt_n(cont_common) + " of " + fmt_n((long long)best->seq.size()) +
                                        " tokens match)"
-                  : best == pointed ? "holds this conversation's previous version: a resume point at " + fmt_n(pointed_at) +
-                                          " tokens lies on its K/V"
                   : best == empty ? std::string("an empty slot")
                                   : "size-aware LRU (idle " + fmt_rate(lru_idle, 0) + " s, heat " +
                                         fmt_rate(lru_heat_now, 1) + ", eff " + fmt_rate(lru_score, 0) + " s): its " +
@@ -318,12 +276,11 @@ void Engine::dispatch_locked() {
         best->job = std::make_unique<Job>(std::move(queue_.front()));
         queue_.pop_front();
         best->job->slot_why = std::move(why);
-        if (best == cont || best == pointed)
+        if (best == cont)
             best->heat = std::min(kSlotLruHeatCap, slot_heat_decay(best->heat, std::max(0.0, now - best->last_used)) + 1.0);
         else
             best->heat = 1.0;
         best->busy = true, best->running_id = best->job->req.id, best->last_used = now;
-        be_.set_slot_busy(best->index, true);
         --stats_.queued, ++stats_.busy;
         stats_.slot_request[(size_t)best->index] = best->running_id;
     }
@@ -467,7 +424,6 @@ void Engine::worker(Slot &sl) {
             released = true;
             std::lock_guard<std::mutex> lock(mu_);
             sl.busy = false, sl.running_id = 0, sl.running_key.clear(), --stats_.busy;
-            be_.set_slot_busy(sl.index, false);
             const double t_idle = now_s();
             sl.last_used = t_idle;
             idle_since_ = t_idle;
@@ -531,7 +487,6 @@ void Engine::worker(Slot &sl) {
                     stats_.queued = 0, --stats_.busy;
                     sl.busy = false, sl.running_id = 0, sl.running_key.clear(), stats_.slot_request[(size_t)sl.index] = 0;
                     sl.user_pos = -1, sl.exporting = false;  // nothing of this slot's state is trustworthy now
-                    be_.set_slot_busy(sl.index, false);
                 }
                 released = true;  // that was this slot's idle bookkeeping; the guard must not redo it
                 for (Job &j : failed) {

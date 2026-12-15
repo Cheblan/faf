@@ -46,11 +46,6 @@ size_t GrammarCache::size() const {
     return entries_.size();
 }
 
-int64_t GrammarCache::hits() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return hits_;
-}
-
 int64_t GrammarCache::misses() const {
     std::lock_guard<std::mutex> lock(mu_);
     return misses_;

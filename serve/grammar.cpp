@@ -121,53 +121,6 @@ void Grammar::validate() const {
     validated_ = true;
 }
 
-namespace {
-std::string byte_text(uint8_t value) {
-    if (value >= 0x20 && value < 0x7f && value != '"' && value != '\\' && value != ']' && value != '-')
-        return std::string(1, static_cast<char>(value));
-    static const char kHex[] = "0123456789abcdef";
-    return std::string("\\x") + kHex[value >> 4] + kHex[value & 15];
-}
-}  // namespace
-
-std::string Grammar::dump() const {
-    std::string out;
-    for (size_t index = 0; index < rules_.size(); ++index) {
-        out += rules_[index].name + (static_cast<int>(index) == root_ ? " (root)" : "") + " :=";
-        for (size_t alternative = 0; alternative < rules_[index].alternatives.size(); ++alternative) {
-            if (alternative) out += " |";
-            const Alternative &elements = rules_[index].alternatives[alternative];
-            if (elements.empty()) out += " \"\"";
-            std::string pending_literal;  // single-byte elements run together as one quoted string
-            auto flush = [&] {
-                if (!pending_literal.empty()) out += " \"" + pending_literal + "\"";
-                pending_literal.clear();
-            };
-            for (const Element &element : elements) {
-                if (element.kind == Element::Kind::Rule) {
-                    flush();
-                    out += " " + (element.rule >= 0 && element.rule < static_cast<int>(rules_.size())
-                                      ? rules_[element.rule].name
-                                      : cat("<bad rule ", element.rule, ">"));
-                } else if (element.ranges.size() == 1 && element.ranges[0].low == element.ranges[0].high) {
-                    pending_literal += byte_text(element.ranges[0].low);
-                } else {
-                    flush();
-                    out += " [";
-                    for (const ByteRange &range : element.ranges) {
-                        out += byte_text(range.low);
-                        if (range.high != range.low) out += "-" + byte_text(range.high);
-                    }
-                    out += "]";
-                }
-            }
-            flush();
-        }
-        out += "\n";
-    }
-    return out;
-}
-
 // ---- GrammarMatcher ----
 
 GrammarMatcher::GrammarMatcher(std::shared_ptr<const Grammar> grammar) : grammar_(std::move(grammar)) {

@@ -125,7 +125,6 @@ struct ResponseMeta {
 // and empty arguments, then deltas with only the index and the next piece of the arguments.
 json::Value tool_call_start_delta(const ToolCallOut &c, int index);
 json::Value tool_call_args_delta(const std::string &piece, int index);
-std::string utf8_safe_token(const std::string &s);
 json::Value chat_logprobs_json(const std::vector<TokenLogprob> &lps, const Tokenizer &tok);
 json::Value text_logprobs_json(const std::vector<TokenLogprob> &lps, const Tokenizer &tok, int64_t &text_offset);
 std::string chunk_body(const ResponseMeta &m, const json::Value &delta, const char *finish_reason, int index = 0,

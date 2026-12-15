@@ -2,6 +2,7 @@
 
 #include "common/check.hpp"
 #include "serve/api_json.hpp"
+#include "serve/unicode.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -548,44 +549,6 @@ CompletionRequest parse_completion_request(const json::Value &body, const Sampli
     return r;
 }
 
-std::string utf8_safe_token(const std::string &s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size();) {
-        const uint8_t b0 = (uint8_t)s[i];
-        size_t len = 0;
-        if (b0 < 0x80) {
-            len = 1;
-        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
-            if (i + 1 < s.size() && ((uint8_t)s[i + 1] & 0xC0) == 0x80) len = 2;
-        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
-            if (i + 2 < s.size()) {
-                const uint8_t b1 = (uint8_t)s[i + 1], b2 = (uint8_t)s[i + 2];
-                const bool ok1 = (b0 == 0xE0) ? (b1 >= 0xA0 && b1 <= 0xBF)
-                               : (b0 == 0xED) ? (b1 >= 0x80 && b1 <= 0x9F)
-                                              : ((b1 & 0xC0) == 0x80);
-                if (ok1 && (b2 & 0xC0) == 0x80) len = 3;
-            }
-        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
-            if (i + 3 < s.size()) {
-                const uint8_t b1 = (uint8_t)s[i + 1], b2 = (uint8_t)s[i + 2], b3 = (uint8_t)s[i + 3];
-                const bool ok1 = (b0 == 0xF0) ? (b1 >= 0x90 && b1 <= 0xBF)
-                               : (b0 == 0xF4) ? (b1 >= 0x80 && b1 <= 0x8F)
-                                              : ((b1 & 0xC0) == 0x80);
-                if (ok1 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) len = 4;
-            }
-        }
-        if (len > 0) {
-            out.append(s, i, len);
-            i += len;
-        } else {
-            out += "\xEF\xBF\xBD";
-            ++i;
-        }
-    }
-    return out;
-}
-
 namespace {
 double finite_lp(float v) { return std::isfinite(v) ? (double)v : -1e30; }
 
@@ -608,14 +571,14 @@ json::Value chat_logprobs_json(const std::vector<TokenLogprob> &lps, const Token
     for (const TokenLogprob &lp : lps) {
         const std::string raw = tok.decode({lp.id});
         json::Value item = json::Value::object();
-        item.set("token", json::Value::string(utf8_safe_token(raw)));
+        item.set("token", json::Value::string(unicode::replace_invalid_utf8(raw)));
         item.set("logprob", json::Value::number(finite_lp(lp.logprob)));
         item.set("bytes", bytes_array(raw));
         json::Value tops = json::Value::array();
         for (const TokenLogprobEntry &t : lp.top) {
             const std::string traw = tok.decode({t.id});
             json::Value ti = json::Value::object();
-            ti.set("token", json::Value::string(utf8_safe_token(traw)));
+            ti.set("token", json::Value::string(unicode::replace_invalid_utf8(traw)));
             ti.set("logprob", json::Value::number(finite_lp(t.logprob)));
             ti.set("bytes", bytes_array(traw));
             tops.push(std::move(ti));
@@ -636,14 +599,14 @@ json::Value text_logprobs_json(const std::vector<TokenLogprob> &lps, const Token
     json::Value offsets = json::Value::array();
     for (const TokenLogprob &lp : lps) {
         const std::string raw = tok.decode({lp.id});
-        const std::string safe = utf8_safe_token(raw);
+        const std::string safe = unicode::replace_invalid_utf8(raw);
         tokens.push(json::Value::string(safe));
         token_lps.push(json::Value::number(finite_lp(lp.logprob)));
         offsets.push(json::Value::integer(text_offset));
         text_offset += utf8_codepoints(safe);
         json::Value top_map = json::Value::object();
         for (const TokenLogprobEntry &t : lp.top) {
-            const std::string key = utf8_safe_token(tok.decode({t.id}));
+            const std::string key = unicode::replace_invalid_utf8(tok.decode({t.id}));
             if (!top_map.find(key)) top_map.set(key, json::Value::number(finite_lp(t.logprob)));
         }
         top_lps.push(std::move(top_map));

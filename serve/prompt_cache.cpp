@@ -200,7 +200,6 @@ PromptCache::PromptCache(std::string dir, uint64_t max_bytes, std::string finger
                 opt_.shutdown_seconds, ", expected >= 0");
     STRIX_CHECK(opt_.checkpoints_per_chain >= 1, "PromptCache: checkpoints_per_chain ", opt_.checkpoints_per_chain,
                 ", expected >= 1");
-    STRIX_CHECK(opt_.max_points >= 0, "PromptCache: max_points ", opt_.max_points, ", expected >= 0 (0 = no points)");
     STRIX_CHECK(opt_.max_spares >= 0 && opt_.max_spares <= kMaxSpares, "PromptCache: max_spares ", opt_.max_spares,
                 ", expected 0..", kMaxSpares);
     // Probe memory once, so a broken probe fails here and not on the request path.
@@ -861,7 +860,7 @@ void PromptCache::enqueue_locked(const EntryPtr &e, Why why) {
 }
 
 bool PromptCache::evictable_locked() const {
-    if (!spares_.empty() || !points_.empty()) return true;
+    if (!spares_.empty()) return true;
     for (const EntryPtr &e : entries_)
         if (can_leave_ram(*e)) return true;
     return false;
@@ -939,12 +938,6 @@ void PromptCache::make_room_locked(uint64_t extra, uint64_t avail_in) {
         spare_bytes_ -= spares_.back().capacity();
         trash_.push_back(std::move(spares_.back()));
         spares_.pop_back();
-    }
-    // Then resume points: the least lost (a point only helps a client that edits old history), and small.
-    while (need > 0 && !points_.empty()) {
-        const uint64_t freed = drop_point_locked();
-        need -= std::min(need, freed);
-        ++stats_.points_evicted;
     }
     auto pick_lru = [&](bool persisted_or_queued_only, bool turns_only, bool leaf_only = false) {
         Entry *lru = nullptr;
@@ -1105,104 +1098,6 @@ void PromptCache::flush() {
     idle_cv_.wait(lock, [&] { return queue_.empty() && !writing_; });
 }
 
-// Reads only the prefix links put_point recorded: no token compares here (points are long, and this holds mu_).
-uint64_t PromptCache::drop_point_locked() {
-    if (points_.empty()) return 0;
-    for (Point &p : points_) p.next = p.tip = 0, p.branch_used = p.last_used;
-    for (Point &p : points_) {
-        const int64_t n = (int64_t)p.tokens.size();
-        if (p.prefix && (!p.prefix->next || n < p.prefix->next)) p.prefix->next = n;
-        for (Point *s = p.prefix; s; s = s->prefix)
-            s->tip = std::max(s->tip, n), s->branch_used = std::max(s->branch_used, p.last_used);
-    }
-    // The smallest key goes: (0, 0, last use) for a stale point, else (1, score, last use); the newest put or hit
-    // only when it is alone.
-    const auto key = [&](const Point &p) {
-        if (p.last_used == point_ops_) return std::make_tuple(2, 0.0, p.last_used);
-        if (point_ops_ - p.branch_used >= (uint64_t)opt_.max_points) return std::make_tuple(0, 0.0, p.last_used);
-        const int64_t prev = p.prefix ? (int64_t)p.prefix->tokens.size() : 0;
-        const double score = p.next ? (double)(p.next - prev) / (double)(p.tip - prev) : 1.0;
-        return std::make_tuple(1, score, p.last_used);
-    };
-    const auto victim = std::min_element(points_.begin(), points_.end(),
-                                         [&](const Point &a, const Point &b) { return key(a) < key(b); });
-    for (Point &p : points_)
-        if (p.prefix == &*victim) p.prefix = victim->prefix;
-    const uint64_t freed = (uint64_t)victim->small->capacity();
-    ram_bytes_ -= std::min<uint64_t>(ram_bytes_, freed);
-    points_.erase(victim);
-    return freed;
-}
-
-bool PromptCache::put_point(std::vector<int32_t> tokens, HostBuffer small, int64_t saved_by) {
-    STRIX_CHECK(!tokens.empty() && !small.empty(), "PromptCache::put_point: ", tokens.size(), " tokens, ", small.size(),
-                " small-state bytes (expected both > 0)");
-    STRIX_CHECK(saved_by >= 0, "PromptCache::put_point: saved_by request id ", saved_by, ", expected >= 0");
-    // No RAM tier (low-memory adapt): nothing stays in RAM, so a point would only be dropped again.
-    if (opt_.max_points <= 0 || !opt_.ram_tier) return false;
-    Handback hb;
-    std::lock_guard<std::mutex> lock(mu_);
-    for (Point &p : points_)
-        if (p.tokens.size() == tokens.size() && std::memcmp(p.tokens.data(), tokens.data(), tokens.size() * 4) == 0) {
-            use_point_locked(p);  // held already: this copy is surplus
-            trash_.push_back(std::move(small));
-            hb.take(this);
-            return true;
-        }
-    // The buffer's owner before the point: a bad_alloc must not leave a point without one, or count bytes not held.
-    const uint64_t bytes = small.capacity();
-    auto state = std::make_shared<const HostBuffer>(std::move(small));
-    Point &p = points_.emplace_back();
-    ram_bytes_ += bytes;
-    p.tokens = std::move(tokens), p.saved_by = saved_by, p.small = std::move(state);
-    use_point_locked(p);
-    // Its prefix links, compared once here: p goes between the longest point that starts it and the points it
-    // starts. Equal lengths (p itself, or another branch) are unrelated.
-    const size_t n = p.tokens.size();
-    for (Point &q : points_) {
-        const size_t m = q.tokens.size();
-        if (m == n || std::memcmp(q.tokens.data(), p.tokens.data(), std::min(m, n) * 4) != 0) continue;
-        Point &shorter = m < n ? q : p, &longer = m < n ? p : q;
-        if (!longer.prefix || longer.prefix->tokens.size() < shorter.tokens.size()) longer.prefix = &shorter;
-    }
-    ++stats_.point_puts;
-    while ((int64_t)points_.size() > opt_.max_points && drop_point_locked()) ++stats_.points_dropped;
-    make_room_locked();
-    hb.take(this);
-    return true;
-}
-
-int64_t PromptCache::best_point(const std::vector<int32_t> &prompt, int64_t max_n) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    int64_t best = 0;
-    for (const Point &p : points_) {
-        const int64_t n = (int64_t)p.tokens.size();
-        if (n <= best || n > max_n || n > (int64_t)prompt.size()) continue;
-        if (std::memcmp(p.tokens.data(), prompt.data(), (size_t)n * 4) == 0) best = n;
-    }
-    return best;
-}
-
-bool PromptCache::with_point(const std::vector<int32_t> &prompt, int64_t n,
-                             const std::function<void(const HostBuffer &)> &use) {
-    STRIX_CHECK(n >= 1 && n <= (int64_t)prompt.size(), "PromptCache::with_point: n = ", n, ", the prompt has ",
-                prompt.size(), " tokens");
-    std::shared_ptr<const HostBuffer> small;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (Point &p : points_)
-            if ((int64_t)p.tokens.size() == n && std::memcmp(p.tokens.data(), prompt.data(), (size_t)n * 4) == 0) {
-                use_point_locked(p);
-                small = p.small;
-                ++stats_.point_hits;
-                break;
-            }
-    }
-    if (!small) return false;
-    use(*small);
-    return true;
-}
-
 PromptCacheStats PromptCache::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     PromptCacheStats s = stats_;
@@ -1211,8 +1106,6 @@ PromptCacheStats PromptCache::stats() const {
     s.ram_bytes = (int64_t)ram_bytes_, s.spare_bytes = (int64_t)spare_bytes_;
     s.bytes = (int64_t)disk_bytes_, s.max_bytes = (int64_t)max_bytes_;
     s.pending = (int64_t)queue_.size();
-    s.points = (int64_t)points_.size();
-    for (const Point &p : points_) s.point_bytes += (int64_t)p.small->capacity();
     return s;
 }
 
