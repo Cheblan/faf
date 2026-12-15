@@ -29,14 +29,6 @@ template <> __device__ inline void store_f32<uint16_t>(uint16_t *p, float v) { *
 
 constexpr int kThreads = 256;
 
-// ---------------------------------------------------------------- bias add
-template <typename T>
-__global__ void __launch_bounds__(kThreads) bias_add_kernel(T *y, const T *bias, int64_t cols, int64_t total) {
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (int64_t)gridDim.x * blockDim.x)
-        store_f32(y + i, load_as_f32(y + i) + load_as_f32(bias + (i % cols)));
-}
-
 // ---------------------------------------------------------------- layernorm
 // One block per row; FP32 stats (block reduce), write back after the reads of the row are done.
 template <typename T>
@@ -459,22 +451,6 @@ dim3 grid_rows(int64_t rows) {
 }
 
 }  // namespace
-
-void vision_bias_add(void *y, const void *bias, int64_t rows, int64_t cols, Act act, hipStream_t stream) {
-    const char *fn = "vision_bias_add";
-    STRIX_CHECK(rows >= 1 && cols >= 1 && rows * cols <= kElemsCap, fn, ": rows x cols = ", rows, " x ", cols);
-    check_act(act, fn);
-    const size_t es = elem_size(act);
-    check_aligned(y, es, fn, "y");
-    check_aligned(bias, es, fn, "bias");
-    const int64_t total = rows * cols;
-    if (act == Act::F32)
-        bias_add_kernel<float><<<grid_for(total), kThreads, 0, stream>>>((float *)y, (const float *)bias, cols, total);
-    else
-        bias_add_kernel<uint16_t><<<grid_for(total), kThreads, 0, stream>>>((uint16_t *)y, (const uint16_t *)bias,
-                                                                            cols, total);
-    STRIX_HIP_CHECK_LAUNCH(fn, " rows=", rows, " cols=", cols, " ", act_name(act));
-}
 
 void vision_layernorm(const void *x, const float *g, const float *beta, void *out, int64_t rows, int64_t d,
                       float eps, Act act, hipStream_t stream) {

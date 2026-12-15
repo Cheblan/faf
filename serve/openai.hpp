@@ -137,8 +137,6 @@ struct ChatChoiceResult {
     std::vector<TokenLogprob> logprobs;
     std::string finish_reason;
 };
-std::string completion_body(const ResponseMeta &m, const std::string &reasoning, const std::string &content,
-                            const std::vector<ToolCallOut> &calls, const GenerationResult &r, bool clamped);
 std::string completion_body_multi(const ResponseMeta &m, const std::vector<ChatChoiceResult> &choices,
                                   const GenerationResult &r, bool clamped, bool has_logprobs,
                                   const Tokenizer *tok = nullptr);
@@ -155,7 +153,6 @@ struct TextChoiceResult {
     int64_t initial_offset = 0;
     std::string finish_reason;
 };
-std::string text_completion_body(const ResponseMeta &m, const std::string &text, const GenerationResult &r, bool clamped);
 std::string text_completion_body_multi(const ResponseMeta &m, const std::vector<TextChoiceResult> &choices,
                                        const GenerationResult &r, bool clamped, bool has_logprobs,
                                        const Tokenizer *tok = nullptr);

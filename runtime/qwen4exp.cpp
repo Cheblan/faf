@@ -821,91 +821,12 @@ Qwen4ExpSeqState::Qwen4ExpSeqState(const Qwen4ExpModel &model, int64_t capacity,
         for (int k = 0; k < 2; ++k)
             mtp_chain_tail[k] = DeviceBuffer<uint8_t>((size_t)(3 * D.idx_d) * e,
                                                        "MTP chain indexer tail " + std::to_string(k));
-
-        // Isolated MTP draft workspace for overlapped / asynchronous drafting:
-        auto &ws = this->mtp_ws;
-        ws.ids = DeviceBuffer<int32_t>(1, "MTP draft id");
-        ws.emb_err = DeviceBuffer<kernels::EmbeddingError>(1, "MTP draft embedding error");
-        ws.router_err = DeviceBuffer<uint32_t>(3, "MTP draft router error");
-        ws.expert_err = DeviceBuffer<uint32_t>(3, "MTP draft expert error");
-        ws.attn_err = DeviceBuffer<uint32_t>(3, "MTP draft attention error");
-        STRIX_HIP_CHECK(hipMemset(ws.emb_err.get(), 0, sizeof(kernels::EmbeddingError)), "zero MTP emb error");
-        STRIX_HIP_CHECK(hipMemset(ws.router_err.get(), 0, 3 * sizeof(uint32_t)), "zero MTP router error");
-        STRIX_HIP_CHECK(hipMemset(ws.expert_err.get(), 0, 3 * sizeof(uint32_t)), "zero MTP expert error");
-        STRIX_HIP_CHECK(hipMemset(ws.attn_err.get(), 0, 3 * sizeof(uint32_t)), "zero MTP attn error");
-
-        ws.mtp_emb = DeviceBuffer<uint8_t>((size_t)D.d * e, "MTP draft emb");
-        ws.mtp_norm_emb = DeviceBuffer<uint8_t>((size_t)D.d * e, "MTP draft norm emb");
-        ws.mtp_norm_hid = DeviceBuffer<uint8_t>((size_t)n4 * e, "MTP draft norm hid");
-        ws.mtp_proj_emb = DeviceBuffer<uint8_t>((size_t)D.d * e, "MTP draft proj emb");
-        ws.mtp_x = DeviceBuffer<uint8_t>((size_t)n4 * e, "MTP draft x");
-
-        std::vector<float> ones((size_t)D.H, 1.0f);
-        ws.mtp_ones = DeviceBuffer<float>((size_t)D.H, "MTP draft ones");
-        STRIX_HIP_CHECK(hipMemcpy(ws.mtp_ones.get(), ones.data(), ones.size() * sizeof(float), hipMemcpyHostToDevice),
-                        "MTP draft ones");
-
-        ws.u = DeviceBuffer<uint8_t>((size_t)D.d * e, "MTP draft u");
-        ws.proj = DeviceBuffer<uint8_t>((size_t)D.astride * e, "MTP draft proj");
-        ws.core = DeviceBuffer<uint8_t>((size_t)std::max(D.gz, D.hq * D.hd) * e, "MTP draft core");
-        ws.y = DeviceBuffer<uint8_t>((size_t)n4 * e, "MTP draft y");
-        if (model.shared_separate())
-            ws.sh_y = DeviceBuffer<uint8_t>((size_t)D.d * e, "MTP draft shared expert output");
-        const int64_t A = D.top_k + (model.shared_separate() ? 0 : 1);
-        ws.gu = DeviceBuffer<uint8_t>((size_t)(A * 2 * D.inter) * e, "MTP draft gate up");
-        ws.hh = DeviceBuffer<uint8_t>((size_t)(A * D.inter) * e, "MTP draft hh");
-
-        ws.h = DeviceBuffer<float>((size_t)D.r, "MTP draft hc low-rank");
-        ws.w_in = DeviceBuffer<float>((size_t)D.H, "MTP draft w_in");
-        ws.inv = DeviceBuffer<float>((size_t)D.H, "MTP draft inv");
-
-        ws.router_logits = DeviceBuffer<float>((size_t)(D.experts + 1), "MTP draft router logits");
-        ws.route_ids = DeviceBuffer<int32_t>((size_t)A, "MTP draft route ids");
-        ws.route_coef = DeviceBuffer<float>((size_t)A, "MTP draft route coef");
-
-        ws.logits = DeviceBuffer<float>((size_t)D.vocab, "MTP draft logits");
-        ws.mtp_pick = DeviceBuffer<uint8_t>(sizeof(kernels::MtpPick), "MTP draft pick dev");
-        ws.host_pick = PinnedHostBuffer(sizeof(kernels::MtpPick), "MTP draft pick host");
-        ws.host_ids = PinnedHostBuffer(sizeof(int32_t), "MTP draft id host");
-
-        const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
-        const int64_t cap_blocks = (capacity + kernels::kQsaBlock - 1) / kernels::kQsaBlock;
-        const bool qsa = capacity > D.dense_key_limit();
-
-        const kernels::AttentionShape s{1, capacity - 1, D.hq, D.hkv, D.hd, D.astride, 2 * D.hd};
-        ws.attn_ws_bytes = kernels::attention_workspace_bytes(s);
-        if (qsa) ws.attn_ws_bytes = std::max(ws.attn_ws_bytes, kernels::attention_gathered_workspace_bytes(s, qsa_k));
-        ws.attn_ws_bytes = std::max(ws.attn_ws_bytes,
-            kernels::attention_wmma_workspace_bytes({1, 0, D.hq, D.hkv, D.hd, D.astride, 2 * D.hd}));
-        if (qsa) ws.attn_ws_bytes = std::max(ws.attn_ws_bytes,
-            kernels::attention_gathered_wmma_workspace_bytes(s, qsa_k));
-        ws.attn_ws = DeviceBuffer<float>(ws.attn_ws_bytes / 4 + 1, "MTP draft attn ws");
-
-        if (qsa) {
-            ws.qsa_scores = DeviceBuffer<float>((size_t)cap_blocks, "MTP draft QSA scores");
-            ws.qsa_sel = DeviceBuffer<int32_t>((size_t)qsa_k, "MTP draft QSA sel");
-            ws.qsa_nsel = DeviceBuffer<int32_t>(1, "MTP draft QSA nsel");
-            ws.qsa_topk_ws_bytes = kernels::qsa_topk_workspace_bytes(1);
-            ws.qsa_topk_ws = DeviceBuffer<uint8_t>(ws.qsa_topk_ws_bytes, "MTP draft QSA topk ws");
-            STRIX_HIP_CHECK(hipMemset(ws.qsa_topk_ws.get(), 0, ws.qsa_topk_ws_bytes), "zero QSA topk ws");
-        }
-
-        STRIX_HIP_CHECK(hipStreamCreateWithFlags(&ws.stream, hipStreamNonBlocking), "MTP draft stream");
-        STRIX_HIP_CHECK(hipEventCreateWithFlags(&ws.verify_done_event, hipEventDisableTiming), "MTP draft verify_done_event");
     }
+
     STRIX_HIP_CHECK(hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking), "Qwen4ExpSeqState: copy stream");
 }
 
 Qwen4ExpSeqState::~Qwen4ExpSeqState() {
-    if (mtp_ws.stream) {
-        (void)hipStreamSynchronize(mtp_ws.stream);
-        (void)hipStreamDestroy(mtp_ws.stream);
-        mtp_ws.stream = nullptr;
-    }
-    if (mtp_ws.verify_done_event) {
-        (void)hipEventDestroy(mtp_ws.verify_done_event);
-        mtp_ws.verify_done_event = nullptr;
-    }
     if (copy_stream) {
         (void)hipStreamSynchronize(copy_stream);
         (void)hipStreamDestroy(copy_stream);
@@ -1037,7 +958,7 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
     : m_(model), capacity_(capacity), max_tokens_(max_tokens), prefill_math_(prefill_math), kv_format_(kv),
       mtp_(mtp), ple_prefetcher_(2) {
     STRIX_CHECK(kv == KvFormat::Act || kv == KvFormat::Q8, "Qwen4ExpSession: unknown KV format ", (int)kv);
-    STRIX_CHECK(prefill_math == PrefillMath::F32 || prefill_math == PrefillMath::WmmaBf16,
+    STRIX_CHECK(prefill_math == PrefillMath::WmmaBf16,
                 "Qwen4ExpSession: unknown prefill math ", (int)prefill_math);
     STRIX_CHECK(!mtp || model.has_mtp(), "Qwen4ExpSession: MTP asked for, but the loaded weights have no MTP head "
                 "(no mtp.fc_embedding.weight)");
@@ -1817,8 +1738,6 @@ void Qwen4ExpSession::reset_seq_state(Qwen4ExpSeqState &s) {
     s.imported_at = -1;
     if (mtp_) {  // position 0's MTP row pairs its token with no trunk state: zeros
         STRIX_HIP_CHECK(hipMemsetAsync(s.mtp_prev.get(), 0, s.mtp_prev.size(), stream_), "Qwen4ExpSession: zero MTP previous streams");
-        if (s.mtp_ws.verify_done_event)
-            STRIX_HIP_CHECK(hipEventRecord(s.mtp_ws.verify_done_event, stream_), "record verify_done_event on reset");
     }
     if (m_.dims().ple_layer >= 0) {
         STRIX_HIP_CHECK(hipMemsetAsync(s.ple_state.get(), 0, s.ple_state.size(), stream_), "Qwen4ExpSession: zero PLE state");
@@ -3420,8 +3339,6 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             STRIX_HIP_CHECK(hipMemcpyAsync(sq.mtp_prev.get(), at(x_, (r.base + r.Tr - 1) * n4), (size_t)n4 * e,
                                            hipMemcpyDeviceToDevice, stream_),
                             "MTP previous streams");
-            if (sq.mtp_ws.verify_done_event)
-                STRIX_HIP_CHECK(hipEventRecord(sq.mtp_ws.verify_done_event, stream_), "record verify_done_event on forward");
         }
     }
     std::vector<float> logits = cands ? read_back(0, "", n_logits) : read_back((size_t)(n_logits * D.vocab), "");
@@ -3602,8 +3519,6 @@ void Qwen4ExpSession::drop_verify(int seq) {
 void Qwen4ExpSession::drop_verify_seq(Qwen4ExpSeqState &sq) {
     copy_state(sq.ple_state_kept, sq.ple_state, stream_, "PLE conv state");
     copy_state(sq.mtp_prev_kept, sq.mtp_prev, stream_, "MTP previous streams");
-    if (sq.mtp_ws.verify_done_event)
-        STRIX_HIP_CHECK(hipEventRecord(sq.mtp_ws.verify_done_event, stream_), "record verify_done_event on drop_verify");
     STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4ExpSession::drop_verify");
     sq.pos = sq.verify_pos, sq.tail_cur = sq.verify_tail_cur, sq.mtp_tail_cur = sq.verify_mtp_tail_cur,
         sq.ple_hist = sq.verify_hist;
@@ -3716,9 +3631,6 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                     STRIX_HIP_CHECK(hipMemcpyAsync(sq.mtp_prev.get(), x_.get() + (size_t)((rbase + r.rows - 1) * n4) * e,
                                                    (size_t)n4 * e, hipMemcpyDeviceToDevice, stream_),
                                     "Qwen4ExpSession::keep_verify_batch: MTP previous streams");
-                    if (sq.mtp_ws.verify_done_event)
-                        STRIX_HIP_CHECK(hipEventRecord(sq.mtp_ws.verify_done_event, stream_),
-                                        "record verify_done_event on keep_verify_batch");
                 }
             }
             for (int64_t i = 0; i < D.layers; ++i) {
@@ -3844,8 +3756,6 @@ void Qwen4ExpSession::keep_verify_prefix_seq(Qwen4ExpSeqState &sq, int64_t rows)
         STRIX_HIP_CHECK(hipMemcpyAsync(sq.mtp_prev.get(), x_.get() + (size_t)((rbase + rows - 1) * n4) * e,
                                        (size_t)n4 * e, hipMemcpyDeviceToDevice, stream_),
                         "Qwen4ExpSession::keep_verify_prefix: MTP previous streams");
-        if (sq.mtp_ws.verify_done_event)
-            STRIX_HIP_CHECK(hipEventRecord(sq.mtp_ws.verify_done_event, stream_), "record verify_done_event on keep_verify_prefix");
     }
     for (int64_t i = 0; i < D.layers; ++i) {
         const Qwen4ExpModel::Layer &l = m_.layer(i);
@@ -4005,47 +3915,17 @@ void Qwen4ExpSession::mtp_input(int64_t row_base, int64_t T, const void *prev0) 
     ++mtp_x_version_;  // the head's rows were rewritten (the draft chain's interruption stamp, see the field)
 }
 
-void Qwen4ExpSession::mtp_input_seq(Qwen4ExpSeqState &sq, int32_t token_id, const void *prev0) {
-    STRIX_CHECK(mtp_, "Qwen4ExpSession::mtp_input_seq: MTP is off");
-    auto &ws = sq.mtp_ws;
-    const Qwen4ExpDims &D = m_.dims();
-    const Act act = m_.act();
-    const Qwen4ExpModel::MtpHead &mtp = m_.mtp();
-    hipStream_t stream = ws.stream;
-
-    *reinterpret_cast<int32_t *>(ws.host_ids.get()) = token_id;
-    STRIX_HIP_CHECK(hipMemcpyAsync(ws.ids.get(), ws.host_ids.get(), sizeof(int32_t), hipMemcpyHostToDevice, stream),
-                    "uploading MTP token id");
-    kernels::reset_embedding_error(ws.emb_err.get(), stream);
-
-    if (m_.is_embed_q8())
-        kernels::embedding_lookup(ws.ids.get(), 1, m_.embed_q8(), ws.mtp_emb.get(), act,
-                                  ws.emb_err.get(), stream);
-    else
-        kernels::embedding_lookup(ws.ids.get(), 1, m_.embed(), D.vocab, D.d, ws.mtp_emb.get(), act,
-                                  ws.emb_err.get(), stream);
-
-    kernels::rmsnorm_zc(ws.mtp_emb.get(), mtp.pre_fc_norm_embedding, ws.mtp_norm_emb.get(), 1, D.d, D.eps, act, stream);
-    STRIX_CHECK(prev0 != nullptr, "Qwen4ExpSession::mtp_input_seq: null previous streams");
-    kernels::group_rmsnorm_zc(prev0, mtp.pre_fc_norm_hidden, ws.mtp_norm_hid.get(), 1, D.H, D.d, D.eps, act, stream);
-
-    kernels::linear_qw(ws.mtp_norm_emb.get(), mtp.fc_embedding, ws.mtp_proj_emb.get(), 1, act, act, stream);
-    kernels::linear_qw(ws.mtp_norm_hid.get(), mtp.fc_hidden, ws.mtp_x.get(), D.H, act, act, stream);
-    kernels::hc_inject(ws.mtp_x.get(), ws.mtp_ones.get(), ws.mtp_proj_emb.get(), 1, D.H, D.d, act, stream);
-}
-
 std::vector<float> Qwen4ExpSession::forward_mtp(int32_t token_id, int64_t step) {
     return forward_mtp_seq(0, token_id, step);
 }
 
 std::vector<float> Qwen4ExpSession::forward_mtp_seq(int seq, int32_t token_id, int64_t step) {
-    run_mtp(seq, token_id, step);
-    auto &ws = seqs_[(size_t)seq]->mtp_ws;
-    std::vector<float> logits((size_t)mtp_vocab_);
-    STRIX_HIP_CHECK(hipMemcpyAsync(logits.data(), ws.logits.get(), (size_t)mtp_vocab_ * sizeof(float),
-                                   hipMemcpyDeviceToHost, ws.stream),
+    const int64_t rows = mtp_batch_body({{seq, token_id, step, 1.0f}});
+    std::vector<float> logits((size_t)rows);
+    STRIX_HIP_CHECK(hipMemcpyAsync(logits.data(), logits_.get(), (size_t)rows * sizeof(float),
+                                   hipMemcpyDeviceToHost, stream_),
                     "reading back MTP logits");
-    STRIX_HIP_CHECK(hipStreamSynchronize(ws.stream), "syncing MTP stream");
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "syncing MTP stream");
     mtp_done(seq, step);
     return logits;
 }
@@ -4621,168 +4501,6 @@ Qwen4ExpSession::MtpCands Qwen4ExpSession::forward_mtp_cands_seq(int seq, int32_
 void Qwen4ExpSession::mtp_done(int seq, int64_t step) {
     Qwen4ExpSeqState &sq = *seqs_[(size_t)seq];
     sq.mtp_chain_step = step, sq.mtp_chain_pos = sq.pos;
-}
-
-void Qwen4ExpSession::run_mtp(int seq, int32_t token_id, int64_t step) {
-    const char *fn = "Qwen4ExpSession::forward_mtp";
-    STRIX_TRACE_RANGE("draft " + std::to_string(step));
-    STRIX_CHECK(mtp_, fn, ": the session was made without MTP");
-    STRIX_CHECK(seq >= 0 && seq < n_slots(), fn, ": seq ", seq, ", expected 0..", n_slots() - 1);
-    Qwen4ExpSeqState &sq = *seqs_[(size_t)seq];
-    STRIX_CHECK(!broken_, fn, ": an earlier session call failed midway; reset() the session first");
-    auto &ws = sq.mtp_ws;
-    hipStream_t stream = ws.stream;
-    const Qwen4ExpDims &D = m_.dims();
-    STRIX_CHECK(token_id >= 0 && token_id < D.vocab, fn, ": token ", token_id, " outside [0, ", D.vocab, ")");
-    STRIX_CHECK(step >= 0, fn, ": step ", step, ", expected >= 0");
-    STRIX_CHECK(!sq.verify_pending, fn, ": seq ", seq,
-                " awaits keep_verify / drop_verify - resolve before drafting");
-
-    if (step == 0 && ws.verify_done_event) {
-        STRIX_HIP_CHECK(hipStreamWaitEvent(stream, ws.verify_done_event, 0), "waiting for stream_ verify_done_event");
-    }
-
-    STRIX_CHECK(step == 0 || (sq.mtp_chain_pos == sq.pos && sq.mtp_chain_step == step - 1), fn, ": step ",
-                step, " doesn't continue a chain (last step ", sq.mtp_chain_step, " at position ", sq.mtp_chain_pos,
-                ", now at ", sq.pos, ")");
-
-    const int64_t p = sq.pos + step;  // this row's sequence position (cache row, dense checks; rope angle below)
-    STRIX_CHECK(p < capacity_, fn, ": position ", p, " is at the capacity ", capacity_);
-    STRIX_CHECK(sq.pending3.empty(), fn, ": set_positions holds ", sq.pending3.size() / 3,
-                " interleaved rows for the next forward - the draft runs at pos() with the trunk's positions; "
-                "forward them first");
-    const Act act = m_.act();
-    const size_t e = es(act);
-    const bool sep = m_.shared_separate();
-    const int64_t T = 1, A = D.top_k + (sep ? 0 : 1), hd = D.hd;
-
-    ensure_rows(sq, p + T);
-    sync_block_table(sq, stream);
-    const int64_t rope_p = p + sq.rope_delta;
-    const kernels::MropePos no_mrope{};
-    const Qwen4ExpModel::MtpHead &mtp = m_.mtp();
-    const Qwen4ExpModel::Layer &l = mtp.layer;
-    auto at = [&](const DeviceBuffer<uint8_t> &b, int64_t elem) { return b.get() + (size_t)elem * e; };
-    auto hc_mix = [&](const Qwen4ExpModel::Hc &hc, bool inject) {
-        float *w_in = inject ? ws.w_in.get() : nullptr;
-        if (hc.down.bits == 8)
-            kernels::hc_mix_down(ws.mtp_x.get(), hc.down.q8, T, D.H, D.d, D.r, inject, D.eps, ws.h.get(), w_in, ws.inv.get(), act, stream);
-        else
-            kernels::hc_mix_down(ws.mtp_x.get(), hc.down.q4, T, D.H, D.d, D.r, inject, D.eps, ws.h.get(), w_in, ws.inv.get(), act, stream);
-        if (hc.up.bits == 8)
-            kernels::hc_mix_up(ws.h.get(), hc.up.q8, ws.mtp_x.get(), hc.norm, ws.inv.get(), T, D.H, D.d, ws.u.get(), act, stream);
-        else
-            kernels::hc_mix_up(ws.h.get(), hc.up.q4, ws.mtp_x.get(), hc.norm, ws.inv.get(), T, D.H, D.d, ws.u.get(), act, stream);
-    };
-
-    sq.mtp_chain_step = -1;
-    // Indexer tails: step 0 continues the committed tail into the spare buffer (not flipped); chain steps continue
-    // from the step before into their own pair.
-    const void *tail_in = step == 0 ? sq.tail_mtp[sq.mtp_tail_cur].get()
-                          : step == 1 ? sq.tail_mtp[1 - sq.mtp_tail_cur].get()
-                                      : sq.mtp_chain_tail[step % 2].get();
-    void *tail_out = step == 0 ? sq.tail_mtp[1 - sq.mtp_tail_cur].get() : sq.mtp_chain_tail[(step + 1) % 2].get();
-    if (step > 0) {  // the step before's output streams, kept by swapping buffers (mtp_input overwrites mtp_x_)
-        STRIX_CHECK(sq.mtp_chain_prev.size() == ws.mtp_x.size(), "Qwen4ExpSession: MTP chain buffers ", sq.mtp_chain_prev.size(),
-                    " / ", ws.mtp_x.size(), " bytes, expected equal (they're swapped)");
-        std::swap(ws.mtp_x, sq.mtp_chain_prev);
-    }
-    mtp_input_seq(sq, token_id, step == 0 ? sq.mtp_prev.get() : sq.mtp_chain_prev.get());
-
-    // The layer, as a trunk full-attention layer at position p. Step 0's KV row and block keys are the ones the next
-    // forward's catch-up writes again from the same inputs; a chain step's, until the position runs, its guess.
-    hc_mix(l.hc_attn, true);
-    uint8_t *kc = kv_pool_->mtp_k_base(), *vc = kv_pool_->mtp_v_base();
-    const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
-    const int32_t *bt = sq.d_block_table.get();
-    kernels::linear_qw(ws.u.get(), l.qkv, ws.proj.get(), ht4_sc_, T, act, act, stream);
-    // q, k, v and (past the dense limit) the indexer queries in one launch, as in the trunk's layers.
-    const bool qsa_layer = p + T > D.dense_key_limit();
-    const kernels::NormRopeJob nr[4] = {
-        {ws.proj.get(), D.astride, 2 * hd, ws.proj.get(), D.astride, 2 * hd, D.hq, hd, l.q_norm},
-        {at(ws.proj, D.hq * 2 * hd), D.astride, hd, kc, D.hkv * hd, hd, D.hkv, hd, l.k_norm, bt, page_stride, p},
-        {at(ws.proj, D.hq * 2 * hd + D.hkv * hd), D.astride, hd, vc, D.hkv * hd, hd, D.hkv,
-         hd, nullptr, bt, page_stride, p},
-        {at(ws.proj, D.idx_col), D.astride, D.idx_d, at(ws.proj, D.idx_col), D.astride, D.idx_d, D.idx_h, D.idx_d,
-         l.idx_q_norm}};
-    kernels::qk_norm_rope_jobs(nr, qsa_layer ? 4 : 3, T, D.eps, D.rot, rope_p, m_.inv_freq(), act, stream,
-                               m_.rope_scale(), no_mrope);
-    kernels::qsa_block_keys(at(ws.proj, D.idx_col + D.idx_h * D.idx_d), D.astride, T, p,
-                            p % kernels::kQsaBlock ? tail_in : nullptr, tail_out, D.idx_d, l.idx_k_norm, D.eps, m_.inv_freq(),
-                            D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream, m_.rope_scale(), no_mrope,
-                            sq.rope_delta, bt, page_stride);
-    const kernels::AttentionShape as{T, p, D.hq, D.hkv, hd, D.astride, 2 * hd};
-    const float scale = 1.0f / std::sqrt((float)hd);
-    const bool wmma_attn = prefill_math_ == PrefillMath::WmmaBf16 && act == Act::BF16 && T >= kWmmaAttnMinTokens;
-    if (!qsa_layer) {
-        if (wmma_attn)
-            kernels::attention_wmma(ws.proj.get(), at(ws.proj, hd), kc, vc, kKvPageSize, as, scale, ws.core.get(),
-                                    ws.attn_ws.get(), ws.attn_ws_bytes, act, stream, precision_.attention, bt,
-                                    page_stride);
-        else
-            kernels::attention(ws.proj.get(), at(ws.proj, hd), kc, vc, kKvPageSize, as, scale, ws.core.get(),
-                               ws.attn_ws.get(), ws.attn_ws_bytes, act, stream, bt, page_stride);
-    } else {
-        const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
-        void *iq = at(ws.proj, D.idx_col);  // normed + roped by the qk_norm_rope_jobs above
-        kernels::qsa_scores(iq, D.astride, D.idx_d, T, p, D.idx_h, D.idx_d, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks,
-                            ws.qsa_scores.get(), cap_blocks_, act, stream, kernels::ScoresPath::Auto, bt, page_stride);
-        kernels::qsa_topk(ws.qsa_scores.get(), cap_blocks_, T, p, qsa_k, ws.qsa_sel.get(), ws.qsa_nsel.get(),
-                          ws.qsa_topk_ws.get(), ws.qsa_topk_ws_bytes, stream);
-        if (wmma_attn)
-            kernels::attention_gathered_wmma(ws.proj.get(), at(ws.proj, hd), kc, vc, kKvPageSize, as, ws.qsa_sel.get(),
-                                              ws.qsa_nsel.get(), qsa_k, scale, ws.core.get(), ws.attn_ws.get(),
-                                              ws.attn_ws_bytes, ws.attn_err.get(), act, stream, precision_.attention, bt,
-                                              page_stride);
-        else
-            kernels::attention_gathered(ws.proj.get(), at(ws.proj, hd), kc, vc, kKvPageSize, as, ws.qsa_sel.get(),
-                                        ws.qsa_nsel.get(), qsa_k, scale, ws.core.get(), ws.attn_ws.get(), ws.attn_ws_bytes,
-                                        ws.attn_err.get(), act, stream, bt, page_stride);
-    }
-    kernels::linear_qw(ws.core.get(), l.o_proj, ws.y.get(), ht4_sc_, T, act, act, stream);
-    kernels::hc_inject(ws.mtp_x.get(), ws.w_in.get(), ws.y.get(), T, D.H, D.d, act, stream);
-
-    hc_mix(l.hc_mlp, true);
-    kernels::linear_bf16w(ws.u.get(), l.router, ws.router_logits.get(), T, D.experts + 1, D.d, act, Act::F32, stream);
-    kernels::moe_router(ws.router_logits.get(), D.experts + 1, T, D.experts, D.top_k,
-                        sep ? nullptr : ws.router_logits.get() + D.experts, D.experts + 1, (int32_t)D.experts,
-                        ws.route_ids.get(), ws.route_coef.get(), Act::F32, ws.router_err.get(), stream);
-    const int64_t Estack = D.experts + (sep ? 0 : 1);
-    kernels::linear_qw_experts_gather_swiglu(ws.u.get(), l.gate_up, Estack, ws.route_ids.get(), T, A, ws.hh.get(), act,
-                                             ws.expert_err.get(), stream);
-    kernels::linear_qw_experts_combine(ws.hh.get(), l.down, Estack, ws.route_ids.get(), ws.route_coef.get(), T, A, ws.y.get(),
-                                       act, ws.expert_err.get(), stream);
-    if (sep) {
-        kernels::linear_qw(ws.u.get(), l.shared_gate_up, ws.gu.get(), ht4_sc_, T, act, act, stream);
-        kernels::swiglu(ws.gu.get(), ws.hh.get(), T, D.inter, act, stream);
-        kernels::linear_qw(ws.hh.get(), l.shared_down, ws.sh_y.get(), ht4_sc_, T, act, act, stream);
-        kernels::moe_shared_add_inject(ws.y.get(), ws.sh_y.get(), ws.router_logits.get() + D.experts, D.experts + 1, T, D.d,
-                                       (uint32_t)D.experts, ws.mtp_x.get(), ws.w_in.get(), D.H, act, ws.router_err.get(),
-                                       stream);
-    } else {
-        kernels::hc_inject(ws.mtp_x.get(), ws.w_in.get(), ws.y.get(), T, D.H, D.d, act, stream);
-    }
-
-    // The head's own collapse, then the LM head's first mtp_vocab_ rows (row-major: a prefix view) - from the model's
-    // Q4 draft copy when it covers mtp_vocab_ (Qwen4ExpModel::make_draft_head_q4: drafts only, the verify decides),
-    // else from the LM head as loaded.
-    hc_mix(mtp.hc_mixer, false);
-    const QWeightView &draft = m_.draft_head_q4();
-    const bool is_compact = !m_.compact_to_vocab().empty();
-    // No LM-head LoRA on a draft, here or in the two-stage draft head (the model's set_lm_head_lora): a draft only
-    // proposes, the verify's corrected row decides the token - and a draft step keeps its launches.
-    QWeightView head = (draft.bits != 0 && (is_compact || mtp_vocab_ <= draft.N())) ? draft : m_.lm_head();
-    const int64_t target_rows = is_compact ? draft.N() : mtp_vocab_;
-    STRIX_CHECK(head.K() == m_.lm_head().K() && target_rows <= head.N(), "Qwen4ExpSession::forward_mtp: draft head [",
-                head.N(), ", ", head.K(), "] for target_rows ", target_rows, " and the LM head's K ", m_.lm_head().K());
-    switch (head.bits) {
-        case 8: head.q8.N = target_rows; break;
-        case 6: head.q6.N = target_rows; break;
-        case 5: head.q5.N = target_rows; break;
-        case 4: head.q4.N = target_rows; break;
-        default: STRIX_FAIL("Qwen4ExpSession::forward_mtp: LM head has ", head.bits, " bits, expected 4, 5, 6 or 8");
-    }
-    kernels::linear_qw(ws.u.get(), head, ws.logits.get(), 1, act, Act::F32, stream);
 }
 
 }  // namespace strix

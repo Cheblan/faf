@@ -113,7 +113,6 @@ void test_hybrid_moe(hipStream_t stream) {
 
     check_moe_math("WmmaF16Wide256", MoeMath::WmmaF16Wide256, d_x.get(), wview, E, d_ws.get(), ws_bytes, M, A, N, href, stream);
     check_moe_math("WmmaF16Narrow",  MoeMath::WmmaF16Narrow,  d_x.get(), wview, E, d_ws.get(), ws_bytes, M, A, N, href, stream);
-    check_moe_math("WmmaF16Wide",    MoeMath::WmmaF16Wide,    d_x.get(), wview, E, d_ws.get(), ws_bytes, M, A, N, href, stream);
     check_moe_math("WmmaBf16",       MoeMath::WmmaBf16,       d_x.get(), wview, E, d_ws.get(), ws_bytes, M, A, N, href, stream);
 }
 

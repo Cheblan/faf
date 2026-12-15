@@ -215,149 +215,6 @@ __global__ void __launch_bounds__(kThreads)
     for (int r = 0; r < kDrRows; ++r) state_out[sbase + r * D] = S[r];
 }
 
-// Chunked delta rule (the matrix form in kernels/gdn.hpp), one block per
-// (value head, 32 state columns) like the per-token kernel - every term of the
-// chunk form splits by state column. The block's state slice S [128][32]
-// lives in LDS for the whole call; per 32-token chunk it stages normalized K
-// and Q (rows padded to 129 floats: the dot products read rows at a lane-
-// varying stride), A, P = e^(G_t - G_s) q_t.k_s (s <= t) and U. Missing
-// tokens of a last partial chunk are zero rows with beta = 0, so their
-// corrections are zero; the state decays by the last real token's G.
-// Stages per chunk: load + L2-normalize Q, K; G = cumsum(g); R = beta (V -
-// e^G K S) into U; A, P; forward substitution (I + A) U = R, one thread per
-// column, U column in registers; O = e^G Q S + P U; S = e^(G_last) S +
-// (e^(G_last - G_s) k_s)^T U.
-constexpr int kCk = 32;                    // chunk length
-constexpr int kCkCols = 32;                // state columns per block
-constexpr int kPad = (int)kGdnHeadDim + 1; // padded Q/K row
-static_assert(kCk * 8 == kThreads, "Q/K load: 8 threads per row");
-static_assert(kCk * kCkCols == 4 * kThreads, "4 (t, j) outputs per thread");
-
-template <typename T>
-__global__ void __launch_bounds__(kThreads)
-    delta_rule_chunked_kernel(const T *qkv, const float *beta, const float *g, const float *state_in,
-                              float *state_out, T *out, DrParams p) {
-    constexpr int D = (int)kGdnHeadDim;
-    const int64_t col_blocks = D / kCkCols;
-    const int64_t h = blockIdx.x / col_blocks, v0 = (blockIdx.x % col_blocks) * kCkCols;
-    const int64_t kh = h / (p.Hv / p.Hk);
-    const int tid = threadIdx.x, j = tid % kCkCols, t_base = tid / kCkCols;  // (t, j) outputs: t = t_base + 8 i
-
-    __shared__ float S[D][kCkCols];
-    __shared__ float K[kCk][kPad], Q[kCk][kPad];
-    __shared__ float A[kCk][kCk + 1], P[kCk][kCk + 1], U[kCk][kCkCols];
-    __shared__ float G[kCk], eG[kCk], B[kCk], eL[kCk];  // eL[s] = e^(G_last - G_s)
-
-    for (int i = tid; i < D * kCkCols; i += kThreads) {
-        const int k = i / kCkCols, c = i % kCkCols;
-        S[k][c] = p.reset ? 0.0f : state_in[h * D * D + (int64_t)k * D + v0 + c];
-    }
-    const float q_scale = rsqrtf((float)D);
-    for (int64_t c0 = 0; c0 < p.T; c0 += kCk) {
-        const int n = p.T - c0 < kCk ? (int)(p.T - c0) : kCk;
-        // Q, K rows: thread (row, part) loads 16 elements of q and then of k, 8 threads per row.
-        {
-            const int r = tid / 8, part = tid % 8;
-            const int64_t row = (c0 + r) * p.ts;
-            {
-                float qv[16], sq = 0.0f;
-#pragma unroll
-                for (int e = 0; e < 16; ++e) {
-                    const int d = part * 16 + e;
-                    qv[e] = r < n ? load(qkv, row + kh * D + d) : 0.0f;
-                    sq = fmaf(qv[e], qv[e], sq);
-                }
-                for (int off = 1; off < 8; off <<= 1) sq += __shfl_xor(sq, off);
-                const float iq = rsqrtf(sq + 1e-6f) * q_scale;
-#pragma unroll
-                for (int e = 0; e < 16; ++e) Q[r][part * 16 + e] = qv[e] * iq;
-            }
-            {
-                float kv[16], sk = 0.0f;
-#pragma unroll
-                for (int e = 0; e < 16; ++e) {
-                    const int d = part * 16 + e;
-                    kv[e] = r < n ? load(qkv, row + p.Hk * D + kh * D + d) : 0.0f;
-                    sk = fmaf(kv[e], kv[e], sk);
-                }
-                for (int off = 1; off < 8; off <<= 1) sk += __shfl_xor(sk, off);
-                const float ik = rsqrtf(sk + 1e-6f);
-#pragma unroll
-                for (int e = 0; e < 16; ++e) K[r][part * 16 + e] = kv[e] * ik;
-            }
-        }
-        if (tid == 0) {
-            float acc = 0.0f;
-            for (int t = 0; t < kCk; ++t) {
-                if (t < n) acc += g[(c0 + t) * p.Hv + h];  // padding rows keep the last real G
-                G[t] = acc;
-                eG[t] = expf(acc);
-                B[t] = t < n ? beta[(c0 + t) * p.Hv + h] : 0.0f;
-            }
-            for (int t = 0; t < kCk; ++t) eL[t] = expf(acc - G[t]);
-        }
-        __syncthreads();
-
-        // R = beta (V - e^G K S) into U; A and P.
-#pragma clang loop unroll(disable)
-        for (int i = 0; i < 4; ++i) {
-            const int t = t_base + 8 * i;
-            float w = 0.0f, a = 0.0f, pq = 0.0f;
-#pragma clang loop unroll(disable)
-            for (int k = 0; k < D; ++k) {
-                w = fmaf(K[t][k], S[k][j], w);
-                a = fmaf(K[t][k], K[j][k], a);   // j doubles as s for the [32][32] matrices
-                pq = fmaf(Q[t][k], K[j][k], pq);
-            }
-            const float v = t < n ? load(qkv, (c0 + t) * p.ts + 2 * p.Hk * D + h * D + v0 + j) : 0.0f;
-            U[t][j] = B[t] * (v - eG[t] * w);
-            const float decay = j <= t ? expf(G[t] - G[j]) : 0.0f;
-            A[t][j] = j < t ? B[t] * decay * a : 0.0f;
-            P[t][j] = decay * pq;
-        }
-        __syncthreads();
-
-        // (I + A) U = R, forward substitution: thread j owns column j.
-        if (tid < kCkCols) {
-            for (int t = 0; t < kCk; ++t) {
-                float x = U[t][tid];
-                for (int s2 = 0; s2 < t; ++s2) x = fmaf(-A[t][s2], U[s2][tid], x);
-                U[t][tid] = x;
-            }
-        }
-        __syncthreads();
-
-        // O = e^G Q S + P U.
-#pragma clang loop unroll(disable)
-        for (int i = 0; i < 4; ++i) {
-            const int t = t_base + 8 * i;
-            if (t >= n) continue;
-            float qs = 0.0f, pu = 0.0f;
-#pragma clang loop unroll(disable)
-            for (int k = 0; k < D; ++k) qs = fmaf(Q[t][k], S[k][j], qs);
-#pragma clang loop unroll(disable)
-            for (int s2 = 0; s2 <= t; ++s2) pu = fmaf(P[t][s2], U[s2][j], pu);
-            store(out, ((c0 + t) * p.Hv + h) * D + v0 + j, eG[t] * qs + pu);
-        }
-        __syncthreads();  // everyone has read S
-
-        // S = e^(G_last) S + (e^(G_last - G_s) k_s)^T U; thread owns rows k = t_base + 8 i (16 of them), column j.
-        const float e_last = eG[kCk - 1];
-#pragma clang loop unroll(disable)
-        for (int i = 0; i < D / 8; ++i) {
-            const int k = t_base + 8 * i;
-            float acc = e_last * S[k][j];
-#pragma clang loop unroll(disable)
-            for (int s2 = 0; s2 < kCk; ++s2) acc = fmaf(eL[s2] * K[s2][k], U[s2][j], acc);
-            S[k][j] = acc;
-        }
-        __syncthreads();  // S complete before the next chunk reads it; Q/K/U free to overwrite
-    }
-    for (int i = tid; i < D * kCkCols; i += kThreads) {
-        const int k = i / kCkCols, c = i % kCkCols;
-        state_out[h * D * D + (int64_t)k * D + v0 + c] = S[k][c];
-    }
-}
 
 // ---- chunked delta rule on the matrix units ----------------------------------------------------------------
 //
@@ -959,8 +816,7 @@ void gdn_front(const void *in_proj, const GdnFrontShape &s, const float *conv_w,
 void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaRuleShape &s, const float *state_in,
                 float *state_out, bool reset_state, void *out, Act act, hipStream_t stream, DeltaRulePath path,
                 DrPrecision precision) {
-    STRIX_CHECK(path == DeltaRulePath::Auto || path == DeltaRulePath::PerToken || path == DeltaRulePath::Chunked ||
-                    path == DeltaRulePath::ChunkedWmma,
+    STRIX_CHECK(path == DeltaRulePath::Auto || path == DeltaRulePath::PerToken || path == DeltaRulePath::ChunkedWmma,
                 "delta_rule: unknown path ", (int)path);
     STRIX_CHECK(precision == DrPrecision::Exact || precision == DrPrecision::Fast || precision == DrPrecision::Half || precision == DrPrecision::HalfU,
                 "delta_rule: unknown precision ",
@@ -1007,7 +863,6 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
                             bufs[j].p, ", +", bufs[j].bytes, " B)");
 
     const DrParams p{s.T, s.Hk, s.Hv, s.qkv_ts, reset_state};
-    const bool chunked = path == DeltaRulePath::Chunked || (path == DeltaRulePath::Auto && s.T >= kDeltaRuleChunkMinT);
     if (path == DeltaRulePath::ChunkedWmma) {
         STRIX_CHECK(wsize == 32, "delta_rule (WMMA): needs wave32 (gfx11 WMMA), wave size ", wsize);
         dim3 grid((unsigned)s.Hv), block(kWgWaves * 32);
@@ -1026,16 +881,6 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
         else if (precision == DrPrecision::Half) launch(std::integral_constant<int, 2>{});
         else if (precision == DrPrecision::HalfU) launch(std::integral_constant<int, 3>{});
         else launch(std::integral_constant<int, 0>{});
-    } else if (chunked) {
-        dim3 grid((unsigned)(s.Hv * (D / kCkCols))), block(kThreads);
-        if (act == Act::F32)
-            delta_rule_chunked_kernel<float><<<grid, block, 0, stream>>>(static_cast<const float *>(qkv), beta, g,
-                                                                         state_in, state_out,
-                                                                         static_cast<float *>(out), p);
-        else
-            delta_rule_chunked_kernel<uint16_t><<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(qkv), beta,
-                                                                            g, state_in, state_out,
-                                                                            static_cast<uint16_t *>(out), p);
     } else {
         dim3 grid((unsigned)(s.Hv * (D / kDrCols))), block(kThreads);
         if (act == Act::F32)
@@ -1046,7 +891,7 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
                                                                     state_in, state_out,
                                                                     static_cast<uint16_t *>(out), p);
     }
-    STRIX_HIP_CHECK_LAUNCH("delta_rule ", path == DeltaRulePath::ChunkedWmma ? "chunked-wmma " : chunked ? "chunked " : "per-token ", act_name(act), " T=", s.T, " Hk=", s.Hk,
+    STRIX_HIP_CHECK_LAUNCH("delta_rule ", path == DeltaRulePath::ChunkedWmma ? "chunked-wmma " : "per-token ", act_name(act), " T=", s.T, " Hk=", s.Hk,
                            " Hv=", s.Hv);
 }
 

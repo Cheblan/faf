@@ -278,13 +278,6 @@ void moe_shared_add_inject(void *y, const void *s, const float *gate_logit, int6
     STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " M=", M, " N=", N);
 }
 
-void check_router_error(const uint32_t *err, const char *what) {
-    STRIX_CHECK(err != nullptr, "check_router_error(", what, "): null err");
-    uint32_t e[3];
-    STRIX_HIP_CHECK(hipMemcpy(e, err, sizeof(e), hipMemcpyDeviceToHost), "reading router error word for ", what);
-    report_router_error(e, what);
-}
-
 void report_router_error(const uint32_t e[3], const char *what) {
     STRIX_CHECK(e[0] == 0, what, ": non-finite router logit at token ", e[1], ", expert ", e[2],
                 " (E = the shared-expert gate); that token's ids are -1 and its coefficients NaN");

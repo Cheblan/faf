@@ -40,10 +40,6 @@ constexpr int64_t kQsaBlock = 4;  // tokens per indexer block (indexer_compress_
 // cos_sin_scale: YaRN's attention factor (kernels/rope.hpp), 1 = plain RoPE. pos3 (kernels/rope.hpp MropePos):
 // interleaved-mRoPE section triples for the sequence positions the block keys rope at (each block's first key),
 // base = 4*(pos0/4), null = scalar (text-only, today's values bit for bit).
-// The byte ranges {offset, bytes} of a block-key cache ([D / 8][cap_blocks][8] elements of es bytes: element (b, d) at
-// ((d / 8) * cap_blocks + b) * 8 + d % 8) that blocks [0, nb) occupy - one range per 8-dimension chunk - for paged
-// storage that maps only what is used.
-std::vector<std::pair<size_t, size_t>> qsa_block_keys_used_ranges(int64_t cap_blocks, int64_t D, size_t es, int64_t nb);
 void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, const void *tail_in, void *tail_out,
                     int64_t D, const float *k_norm, float eps, const float *inv_freq, int64_t rot_dim,
                     void *block_keys, int64_t cap_blocks, Act act, hipStream_t stream, float cos_sin_scale = 1.0f,
@@ -80,20 +76,13 @@ void qsa_scores(const void *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t po
 // Filter (many queries past kQsaTopkRowMaxBlocks: deep prefill chunks; Auto there): a bound from ~1/16 of the row,
 // one pass keeping the blocks at or above it, the exact select on those - the row read about once instead of four
 // times (details at the kernels). A row whose candidates miss (fewer than k, or past the list's 4096) runs the exact
-// select on its whole row: same result. FilterTight: a list of exactly k (it mostly takes the fallback).
-enum class TopkPath { Auto, Split, Row, Coop, Filter, FilterTight };
+// select on its whole row: same result.
+enum class TopkPath { Auto, Split, Row, Filter };
 constexpr int64_t kQsaTopkRowMaxT = 8, kQsaTopkRowMaxBlocks = 16384;
 // For small decode/MTP verify queries (T <= 5), TopkPath::Row outperforms Split up to 128k context (nb <= 32768)
 // while remaining bit-identical to Split.
 constexpr int64_t kQsaTopkRowSmallMaxT = 5, kQsaTopkRowSmallMaxBlocks = 32768;
-// The path Auto takes for T queries over rows of nb complete blocks: Row up to kQsaTopkRowMaxBlocks (or up to
-// kQsaTopkRowSmallMaxBlocks when T <= kQsaTopkRowSmallMaxT), past that Split for T <= kQsaTopkRowMaxT and Filter for
-// more. Never Coop (upstream #31: coop launch hangs when other streams share GPU).
-TopkPath qsa_topk_auto_path(int64_t T, int64_t nb);
 size_t qsa_topk_workspace_bytes(int64_t T);
-// Rows of the filter path that fell back to the whole-row select since the last call (synchronizes stream; resets the
-// count). For tests and benches.
-int64_t qsa_topk_filter_fallbacks(void *workspace, size_t workspace_bytes, hipStream_t stream);
 void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t k, int32_t *sel, int32_t *nsel,
               void *workspace, size_t workspace_bytes, hipStream_t stream, TopkPath path = TopkPath::Auto);
 

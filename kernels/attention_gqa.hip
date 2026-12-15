@@ -1062,13 +1062,6 @@ void attention_gathered(const void *q, const void *gate, const Kv8View &kv, cons
                             workspace, workspace_bytes, err, act, stream);
 }
 
-void check_attention_error(const uint32_t *err, const char *what) {
-    STRIX_CHECK(err != nullptr, "check_attention_error(", what, "): null err");
-    uint32_t e[3];
-    STRIX_HIP_CHECK(hipMemcpy(e, err, sizeof(e), hipMemcpyDeviceToHost), "reading attention error word for ", what);
-    report_attention_error(e, what);
-}
-
 void report_attention_error(const uint32_t e[3], const char *what) {
     STRIX_CHECK(e[0] == 0, what, ": QSA selection out of range for token ", e[1], " (value ", (int32_t)e[2],
                 " - a block id outside the query's complete blocks, or a count above them); outputs are wrong");

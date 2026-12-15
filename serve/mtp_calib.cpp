@@ -21,42 +21,6 @@ float compute_median(std::vector<float> values) {
     return 0.5f * (values[n / 2 - 1] + values[n / 2]);
 }
 
-float compute_trimmed_mean(std::vector<float> values, float trim_pct) {
-    if (values.empty()) return 0.0f;
-    std::sort(values.begin(), values.end());
-    size_t trim_k = static_cast<size_t>(values.size() * trim_pct);
-    if (2 * trim_k >= values.size()) return compute_median(values);
-
-    double sum = 0.0;
-    size_t count = 0;
-    for (size_t i = trim_k; i < values.size() - trim_k; ++i) {
-        sum += values[i];
-        count++;
-    }
-    return static_cast<float>(sum / count);
-}
-
-std::vector<float> filter_iqr_outliers(const std::vector<float>& values, float k) {
-    if (values.size() < 4) return values;
-    std::vector<float> s = values;
-    std::sort(s.begin(), s.end());
-    size_t n = s.size();
-    float q1 = s[n / 4];
-    float q3 = s[(3 * n) / 4];
-    float iqr = q3 - q1;
-    float upper = q3 + k * iqr;
-    float lower = q1 - k * iqr;
-
-    std::vector<float> filtered;
-    filtered.reserve(n);
-    for (float v : values) {
-        if (v >= lower && v <= upper) {
-            filtered.push_back(v);
-        }
-    }
-    return filtered;
-}
-
 std::string compute_weights_fingerprint(
     const std::string& weights_path,
     const std::string& model_id,
@@ -114,79 +78,6 @@ std::string compute_weights_fingerprint(
         << std::setw(16) << h1
         << std::setw(16) << h2;
     return out.str();
-}
-
-MtpAcceptanceProfile fit_acceptance_model(
-    const std::vector<TripletSample>& samples,
-    float l2_reg
-) {
-    MtpAcceptanceProfile res;
-    res.sample_count = static_cast<int>(samples.size());
-    if (samples.empty()) return res;
-
-    double w[3] = {0.85, -0.04, 0.0};
-
-    for (int iter = 0; iter < 20; ++iter) {
-        double grad[3] = {0.0, 0.0, 0.0};
-        double H[3][3] = {{0.0}};
-
-        grad[0] += 2.0 * l2_reg * w[0];
-        grad[1] += 2.0 * l2_reg * w[1];
-        H[0][0] += 2.0 * l2_reg;
-        H[1][1] += 2.0 * l2_reg;
-
-        for (const auto& s : samples) {
-            double eta = w[0] * s.delta_logits + w[1] * static_cast<double>(s.step) + w[2];
-            double p = 1.0 / (1.0 + std::exp(-std::clamp(eta, -20.0, 20.0)));
-            double diff = p - static_cast<double>(s.accepted);
-            double weight = std::max(1e-6, p * (1.0 - p));
-
-            double x[3] = {static_cast<double>(s.delta_logits), static_cast<double>(s.step), 1.0};
-
-            for (int i = 0; i < 3; ++i) {
-                grad[i] += x[i] * diff;
-                for (int j = 0; j < 3; ++j) {
-                    H[i][j] += x[i] * x[j] * weight;
-                }
-            }
-        }
-
-        double det = H[0][0] * (H[1][1] * H[2][2] - H[1][2] * H[2][1])
-                   - H[0][1] * (H[1][0] * H[2][2] - H[1][2] * H[2][0])
-                   + H[0][2] * (H[1][0] * H[2][1] - H[1][1] * H[2][0]);
-
-        if (std::abs(det) < 1e-12) break;
-
-        auto solve_cramer = [&](int col) {
-            double Mc[3][3];
-            for (int r = 0; r < 3; ++r) {
-                for (int c = 0; c < 3; ++c) {
-                    Mc[r][c] = (c == col) ? grad[r] : H[r][c];
-                }
-            }
-            double det_c = Mc[0][0] * (Mc[1][1] * Mc[2][2] - Mc[1][2] * Mc[2][1])
-                         - Mc[0][1] * (Mc[1][0] * Mc[2][2] - Mc[1][2] * Mc[2][0])
-                         + Mc[0][2] * (Mc[1][0] * Mc[2][1] - Mc[1][1] * Mc[2][0]);
-            return det_c / det;
-        };
-
-        double dw0 = solve_cramer(0);
-        double dw1 = solve_cramer(1);
-        double dw2 = solve_cramer(2);
-
-        w[0] -= dw0;
-        w[1] -= dw1;
-        w[2] -= dw2;
-
-        if (std::abs(dw0) < 1e-4 && std::abs(dw1) < 1e-4 && std::abs(dw2) < 1e-4) {
-            break;
-        }
-    }
-
-    res.alpha = static_cast<float>(std::clamp(w[0], 0.05, 5.0));
-    res.beta = static_cast<float>(std::clamp(w[1], -1.0, 0.5));
-    res.bias = static_cast<float>(std::clamp(w[2], -5.0, 5.0));
-    return res;
 }
 
 std::optional<MtpCalibratedProfile> load_cached_profile(

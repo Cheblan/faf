@@ -296,7 +296,7 @@ using Qwen4ExpProbe =
 // How multi-token forwards (prefill) compute their Q4 / Q8 GEMMs: on the matrix units with BF16 inputs and FP32
 // accumulation (the default: drift vs the reference outputs equal to the FP32 path's, 2.5x its prefill), or FP32 on the vector units (the reference semantics, for tests and comparison).
 // Decode (and forwards below kWmmaMinTokens / kGroupedMinTokens) is the same either way.
-enum class PrefillMath { F32, WmmaBf16 };
+enum class PrefillMath { WmmaBf16 };
 
 // Per-step precision / speed choices (the server's gdn-precision and attention-precision). The defaults
 // are the exact math; every non-default choice changes the numbers a forward produces, so it is part of the prompt
@@ -417,31 +417,6 @@ int64_t qwen4exp_routed_experts(const FafTensor *gate_up, const Qwen4ExpDims &D,
 // place), so it is now a member: a snapshot belongs to one state and is valid only against it. Everything else
 // in Qwen4ExpSession is per-forward workspace, sized by the largest forward - shared by the slots.
 // ---------------------------------------------------------------------------
-// Per-slot MTP draft workspace: isolated device & host buffers and an independent HIP stream
-// so draft steps on one slot run overlapped with verify/forward on other slots without serializing.
-// ---------------------------------------------------------------------------
-struct MtpDraftWorkspace {
-    DeviceBuffer<int32_t> ids, route_ids;
-    DeviceBuffer<kernels::EmbeddingError> emb_err;
-    DeviceBuffer<uint32_t> router_err, expert_err, attn_err;
-    DeviceBuffer<uint8_t> mtp_emb, mtp_norm_emb, mtp_norm_hid, mtp_proj_emb, mtp_x;
-    DeviceBuffer<float> mtp_ones;
-    DeviceBuffer<uint8_t> u, proj, core, y, sh_y, gu, hh;
-    DeviceBuffer<float> h, w_in, inv, router_logits, route_coef;
-    DeviceBuffer<float> logits;
-    DeviceBuffer<uint8_t> mtp_pick;
-    PinnedHostBuffer host_pick;
-    PinnedHostBuffer host_ids;
-    DeviceBuffer<float> qsa_scores;
-    DeviceBuffer<int32_t> qsa_sel, qsa_nsel;
-    DeviceBuffer<uint8_t> qsa_topk_ws;
-    size_t qsa_topk_ws_bytes = 0;
-    DeviceBuffer<float> attn_ws;
-    size_t attn_ws_bytes = 0;
-    hipStream_t stream = nullptr;
-    hipEvent_t verify_done_event = nullptr;
-};
-
 // ---------------------------------------------------------------------------
 // Qwen4ExpSeqState (feat/multi-sequence): the per-slot mutable state. Everything in Qwen4ExpSession that is
 // carried across forwards for one sequence - the buffers one serving slot owns. A session holds one SeqState per
@@ -481,7 +456,6 @@ struct Qwen4ExpSeqState {
     // Rewinds for can_restore: epoch e started when the state rewound to rewind_to[e] (reset() = 0).
     std::vector<int64_t> rewind_to{0};
     // The MTP head's state (with mtp): indexer tails and previous streams (MTP K/V & block_keys live in KvPagePool).
-    std::vector<DeviceBuffer<uint8_t>> tail_mtp_unused_;  // kept below as tail_mtp[2]
     DeviceBuffer<uint8_t> tail_mtp[2], mtp_prev;
     DeviceBuffer<uint8_t> mtp_chain_prev, mtp_chain_tail[2];
     int mtp_tail_cur = 0;
@@ -490,7 +464,6 @@ struct Qwen4ExpSeqState {
     // mtp_input): a chain step's prev is the step before's mtp_x_, so if the stamp moved, another draft or
     // a forward interleaved and the chain must not continue (run_mtp refuses).
     uint64_t mtp_chain_xver = 0;
-    MtpDraftWorkspace mtp_ws;
     // forward_verify's machinery, per state (one verify in flight per state): the spare GDN states it writes
     // (gdn_to_spare during it), what drop_verify puts back, whether a keep / drop is owed, and the verify's
     // saved rows / bookkeeping for keep_verify_prefix.
@@ -998,10 +971,6 @@ private:
     // The MTP layer's input for the batch rows [row_base, row_base + T): token ids_[row_base + t] with the
     // streams after the position before (prev0 for t = 0, x_ row row_base + t - 1 after it).
     void mtp_input(int64_t row_base, int64_t T, const void *prev0);
-    void mtp_input_seq(Qwen4ExpSeqState &sq, int32_t token_id, const void *prev0);
-    // forward_mtp / forward_mtp_top2's shared body: the head's layer and the LM head's logits into logits_ (queued on
-    // stream_; broken_ set until the caller's read-back succeeds, which then calls mtp_done(seq, step)).
-    void run_mtp(int seq, int32_t token_id, int64_t step);
     void mtp_done(int seq, int64_t step);
     // forward_mtp_top2_batch / forward_mtp_cands_batch's shared body: steps 1-11a (trunk + MTP hc_mixer -> u_)
     // and full body including legacy dense LM head projection.

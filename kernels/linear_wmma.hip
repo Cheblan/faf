@@ -20,47 +20,6 @@ __device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = wmma_f32_
 // Block tile BMT x BN (BMT 64 or 128 rows of x), 8 waves as 2 x 4, each (BMT / 2) x 32: TM = BMT / 32 by 2 WMMA
 // tiles. A taller tile stages the weight codes once for more rows (the kernel is VALU-bound: staging and the scale
 // epilogue compete with WMMA for the SIMD - SQ counters, perf/gemm-core).
-template <typename TX, typename TY, int BITS, int G, int BMT, bool P16 = false>
-__global__ void __launch_bounds__(kWmmaThreads)
-    linear_wmma_kernel(const TX *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, TY *y, int64_t M,
-                       int64_t N, int64_t K) {
-    constexpr int NSUB = kWmmaKC / wmma_sub<G>(), TM = BMT / 32;
-    __shared__ __attribute__((aligned(16))) uint16_t xs[BMT * kWmmaLd], ws[BN * kWmmaLd];
-    __shared__ float rs[BMT * NSUB];
-    __shared__ uint16_t sw[BN * WmmaWCodes<BITS, G, BN, P16>::kWin], mw[BN * WmmaWCodes<BITS, G, BN, P16>::kWin];
-    __shared__ int64_t xoff[BMT];
-    const int64_t m0 = (int64_t)blockIdx.y * BMT, n0 = (int64_t)blockIdx.x * BN;
-    const int rows_x = (int)(M - m0 < BMT ? M - m0 : BMT), rows_w = (int)(N - n0 < BN ? N - n0 : BN);
-    if (threadIdx.x < BMT) xoff[threadIdx.x] = (m0 + threadIdx.x) * K;
-    const int wave = threadIdx.x / 32, wm = wave / 4, wn = wave % 4;
-    wmma_f32x8 acc[TM][2] = {};
-    __syncthreads();
-    // Software-pipelined: step k0 + kWmmaKC's global loads are in flight during step k0's WMMA work.
-    WmmaXTile<TX, BMT, G> xt;
-    WmmaWCodes<BITS, G, BN, P16> wt;
-    xt.fetch(x, xoff, rows_x, 0);
-    wt.fetch(q, scale, minv, n0, rows_w, K, 0);
-    for (int64_t k0 = 0; k0 < K; k0 += kWmmaKC) {
-        xt.stage(xs, rs);
-        wt.stage(ws, sw, mw);
-        lds_barrier();
-        if (k0 + kWmmaKC < K) {
-            xt.fetch(x, xoff, rows_x, k0 + kWmmaKC);
-            wt.fetch(q, scale, minv, n0, rows_w, K, k0 + kWmmaKC);
-        }
-        wmma_step_scaled<TM, 2, G>(xs, ws, rs, sw, mw, k0, wm * (BMT / 2), wn * 32, acc);
-        lds_barrier();
-    }
-#pragma unroll
-    for (int i = 0; i < TM; ++i)
-#pragma unroll
-        for (int j = 0; j < 2; ++j)
-#pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const int64_t m = m0 + wm * (BMT / 2) + i * 16 + wmma_c_row(v), n = n0 + wn * 32 + j * 16 + threadIdx.x % 16;
-                if (m < M && n < N) store(y, m * N + n, acc[i][j][v]);
-            }
-}
 
 // F16 (Q4 / Q8 weights): the same tiles, but the weight codes are dequantized
 // once while staged (code * scale + min -> F16 in LDS; the two waves sharing a weight fragment read it decoded) and x
@@ -279,33 +238,20 @@ void launch(const TX *x, const View &w, TY *y, int64_t M, hipStream_t stream) {
         constexpr int BMT = decltype(bmt)::value;
         constexpr bool P16 = decltype(p16)::value;
         dim3 grid((unsigned)col_blocks, (unsigned)((M + BMT - 1) / BMT)), block(kWmmaThreads);
-        // Q4 / Q5 / Q6 / Q8 on F16.
-        if constexpr (BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8) {
-            switch (w.G) {
-                case 32: {
-                    if constexpr (BITS == 5 || BITS == 6) {
-                        // For BITS 5/6, G=32 at BMT=128 exceeds 256 VGPRs and spills to DRAM scratch.
-                        // BMT=64 runs at 0 scratch with full occupancy and much higher throughput.
-                        const dim3 grid32((unsigned)col_blocks, (unsigned)((M + 63) / 64));
-                        linear_wmma_f16_kernel<TX, TY, BITS, 32, 64, P16><<<grid32, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
-                    } else {
-                        linear_wmma_f16_kernel<TX, TY, BITS, 32, BMT, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
-                    }
-                    break;
-                }
-                case 64: linear_wmma_f16_kernel<TX, TY, BITS, 64, BMT, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
-                default: linear_wmma_f16_kernel<TX, TY, BITS, 128, BMT, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
-            }
-        } else {
-            switch (w.G) {
-                case 32: {
+        switch (w.G) {
+            case 32: {
+                if constexpr (BITS == 5 || BITS == 6) {
+                    // For BITS 5/6, G=32 at BMT=128 exceeds 256 VGPRs and spills to DRAM scratch.
+                    // BMT=64 runs at 0 scratch with full occupancy and much higher throughput.
                     const dim3 grid32((unsigned)col_blocks, (unsigned)((M + 63) / 64));
-                    linear_wmma_kernel<TX, TY, BITS, 32, 64, P16><<<grid32, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
-                    break;
+                    linear_wmma_f16_kernel<TX, TY, BITS, 32, 64, P16><<<grid32, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
+                } else {
+                    linear_wmma_f16_kernel<TX, TY, BITS, 32, BMT, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
                 }
-                case 64: linear_wmma_kernel<TX, TY, BITS, 64, BMT, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
-                default: linear_wmma_kernel<TX, TY, BITS, 128, BMT, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
+                break;
             }
+            case 64: linear_wmma_f16_kernel<TX, TY, BITS, 64, BMT, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
+            default: linear_wmma_f16_kernel<TX, TY, BITS, 128, BMT, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
         }
     };
     auto go_bmt = [&](auto bmt) {

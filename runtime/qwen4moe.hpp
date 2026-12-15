@@ -430,7 +430,6 @@ struct Qwen4MoeSeqState {
     // mtp_input): a chain step's prev is the step before's mtp_x_, so if the stamp moved, another draft or
     // a forward interleaved and the chain must not continue (run_mtp refuses).
     uint64_t mtp_chain_xver = 0;
-    MtpDraftWorkspace mtp_ws;
     // forward_verify's machinery, per state (one verify in flight per state): the spare GDN states it writes
     // (gdn_to_spare during it), what drop_verify puts back, whether a keep / drop is owed, and the verify's
     // saved rows / bookkeeping for keep_verify_prefix.
@@ -930,10 +929,6 @@ private:
     // The MTP layer's input for the batch rows [row_base, row_base + T): token ids_[row_base + t] with the
     // streams after the position before (prev0 for t = 0, x_ row row_base + t - 1 after it).
     void mtp_input(int64_t row_base, int64_t T, const void *prev0);
-    void mtp_input_seq(Qwen4MoeSeqState &sq, int32_t token_id, const void *prev0);
-    // forward_mtp / forward_mtp_top2's shared body: the head's layer and the LM head's logits into logits_ (queued on
-    // stream_; broken_ set until the caller's read-back succeeds, which then calls mtp_done(seq, step)).
-    void run_mtp(int seq, int32_t token_id, int64_t step);
     void mtp_done(int seq, int64_t step);
     // forward_mtp_top2_batch / forward_mtp_cands_batch's shared body: steps 1-11a (trunk + MTP hc_mixer -> u_)
     // and full body including legacy dense LM head projection.

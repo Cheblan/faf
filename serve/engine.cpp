@@ -32,38 +32,7 @@ struct HwLatencyStats {
 static HwLatencyStats g_hw_stats;
 
 
-// Measured hardware latency profile on AMD Strix Halo (gfx1151, Qwen 3.8-Flash-Next in ms).
-// In-engine steady_clock measurements:
-// T = 1: 26.69 ms, T = 2: 32.12 ms, T = 3: 36.62 ms, T = 4: 41.28 ms,
-// T = 5: 45.91 ms, T = 6: 48.33 ms (Grouped WMMA MoE active), T = 7: 53.54 ms, T = 8: 57.94 ms
-// Measured hardware latency profile on AMD Strix Halo (gfx1151, Qwen 3.8-Flash-Next in ms).
-// Refreshed live steady_clock measurements with Q6-hybrid weights:
-// T = 1: 26.28 ms, T = 2: 31.30 ms, T = 3: 35.91 ms, T = 4: 40.70 ms,
-// T = 5: 45.87 ms, T = 6: 47.06 ms (Grouped WMMA MoE active), T = 7: 51.30 ms, T = 8: 55.34 ms
-static constexpr float kVerifyLatencyMs[] = {
-    0.0f,     // T = 0
-    26.28f,   // T = 1
-    31.30f,   // T = 2
-    35.91f,   // T = 3
-    40.70f,   // T = 4
-    45.87f,   // T = 5
-    47.06f,   // T = 6
-    51.30f,   // T = 7
-    55.34f    // T = 8
-};
 static constexpr float kDefaultMtpDraftStepMs = 1.64f;
-
-inline float get_verify_cost(int64_t T, const MtpHardwareProfile *prof = nullptr, bool is_solo = false) {
-    if (prof && (prof->verify_latencies.size() > 1 || prof->solo_verify_latencies.size() > 1)) {
-        return prof->get_verify_cost(T, is_solo);
-    }
-    if (T < 0) return 0.0f;
-    constexpr size_t N = sizeof(kVerifyLatencyMs) / sizeof(kVerifyLatencyMs[0]);
-    if (T < (int64_t)N) {
-        return kVerifyLatencyMs[T];
-    }
-    return kVerifyLatencyMs[N - 1] + (float)(T - (int64_t)(N - 1)) * 4.3f;
-}
 }  // namespace
 
 
@@ -187,15 +156,6 @@ Engine::~Engine() {
         r.finish_reason = "error", r.error = "server shutting down";
         deliver(j, r);  // never through a destructor, whatever the sink does
     }
-    // Held Turns go to the cache first (parked), so the shutdown flush writes them like any RAM entry - a held
-    // Turn is the newest state of its conversation. The workers are joined: this thread is the slots' only user.
-    if (cache_)
-        for (auto &sl : slots_)
-            try {
-                flush_pending_turn(*sl, "the server stops");
-            } catch (const std::exception &ex) {
-                slog(LogLevel::Error, "engine shutdown: slot %d's held Turn: %s", sl->index, ex.what());
-            }
 }
 
 void Engine::submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink) {
@@ -249,15 +209,11 @@ void Engine::dispatch_locked() {
         // A rewrite of an old message (PromptCache "Resume points"): the slot still holding the conversation's
         // previous version resumes at the last point before the edit over its own K/V - on any other slot the
         // point needs that state loaded first, or finds nothing. Only past what the cache's entries give anyway.
-        const int64_t cache_best =
-            cache_ && cache_->options().max_points > 0 ? cache_->best(key, (int64_t)key.size() - 1) : 0;
         // The point a slot's state (its tokens) would give this prompt, past cache_best; 0 = none.
         const auto point_on = [&](const Slot &sl, const std::vector<int32_t> &held) -> int64_t {
-            if (!points_on(sl) || held.empty()) return 0;
-            int64_t c = 0;
-            while (c < (int64_t)held.size() && c < (int64_t)key.size() && held[(size_t)c] == key[(size_t)c]) ++c;
-            const int64_t k = c > 0 ? cache_->best_point(key, std::min(c, (int64_t)key.size() - 1)) : 0;
-            return k > cache_best ? k : 0;
+            (void)sl;
+            (void)held;
+            return 0;
         };
         if (slots_.size() > 1) {
             const Slot *mine = nullptr;
@@ -487,7 +443,6 @@ void Engine::worker(Slot &sl) {
         }
         if (do_evict) {
             const LogScope log_scope(0, sl.index);
-            if (!sl.pending.tokens.empty() && cache_) flush_pending_turn(sl, "KV page pool pressure");
             sl.be->reset();
             sl.seq.clear();
             sl.suffix_acc.reset();
@@ -548,7 +503,6 @@ void Engine::worker(Slot &sl) {
                 ++stats_.requests_error;
             }
             sl.seq.clear();
-            sl.pending = PendingTurn();  // a suspect state is never saved
             sl.needs_reset = true;  // its state is suspect: reset before anything runs on it again
             release_slot(-1, -1, /*reset_heat=*/true);    // no trustworthy snapshot position after an escape (clears user_pos too)
             cv_.notify_all();
@@ -557,7 +511,6 @@ void Engine::worker(Slot &sl) {
             if (sl.needs_reset || (sl.proxy && sl.proxy->stale())) {  // another slot's call failed midway while this
                                                                        // one sat idle, or the guard escaped above
                 sl.needs_reset = false;
-                sl.pending = PendingTurn();
                 try {
                     sl.be->reset();
                 } catch (const std::exception &ex) {
@@ -671,25 +624,6 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
     const int64_t P = (int64_t)prompt.size();
     int64_t lcp = 0;
     while (lcp < (int64_t)sl.seq.size() && lcp < P && sl.seq[(size_t)lcp] == prompt[(size_t)lcp]) ++lcp;
-    // A resume point (PromptCache "Resume points") worth more than any entry: the prompt rewrote an old message.
-    // When it lies on this slot's live K/V (the conversation's previous version is still here), the held Turn
-    // below must not park - a park takes those K/V pages out of the slot - so it goes to the cache as a copy.
-    const int64_t kp = points_on(sl) ? cache_->best_point(prompt, P - 1) : 0;
-    const bool point_wins = kp > 0 && kp > cache_->best(prompt, P - 1);
-    const bool point_live = point_wins && lcp >= kp && sl.be->pos() >= kp;
-    // A Turn held in the slot (save_state): a prompt that extends it continues the conversation here - live, or
-    // from the Turn snapshot - and this request's own Turn replaces it, so it is dropped unsaved. Any other
-    // prompt is another conversation (or a rewrite of this one): the held Turn goes to the cache first, before
-    // anything below can reset the slot or restore over its rows.
-    if (!sl.pending.tokens.empty()) {
-        const std::vector<int32_t> &pt = sl.pending.tokens;
-        if (P > (int64_t)pt.size() && std::equal(pt.begin(), pt.end(), prompt.begin()))
-            sl.pending = PendingTurn();
-        else
-            flush_pending_turn(sl, point_live ? "the prompt rewrote this conversation (copied: a resume point lies "
-                                                "on the slot's K/V)" : "the slot takes another prompt",
-                               /*allow_park=*/!point_live);
-    }
     // In memory: the live state if the prompt extends it, else the better of the snapshots.
     int64_t best = 0, how = -2;  // -1 = live, >= 0 = slot
     if (lcp == (int64_t)sl.seq.size() && lcp < P && sl.be->pos() == lcp) best = lcp, how = -1;
@@ -821,7 +755,7 @@ void Engine::report_resume_loss(const std::vector<int32_t> &prompt, int64_t star
 }
 
 bool Engine::save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, PromptCache::Kind kind, const char *what,
-                        bool one_shot, int64_t req_id, bool hold_turn, bool allow_park) {
+                        bool one_shot, int64_t req_id) {
     STRIX_CHECK(cache_ != nullptr, "Engine::save_state: no prompt cache");
     STRIX_CHECK(tokens != nullptr || n <= 0, "Engine::save_state: null tokens for a ", n, "-token ", what);
     // Already cached first: a request resumed exactly at its turn entry has no snapshot there, and needs none.
@@ -841,13 +775,6 @@ bool Engine::save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, Pr
     // A deep conversation's Turn goes as a delta on the whole entry it extends (PromptCache "Delta entries"); the
     // same call picks the base a parked whole entry could not be.
     const int64_t base_n = cache_->delta_base(tokens, n, kind);
-    // Park route: a Turn save on a backend with a parked budget that has room hands
-    // over the physical K/V pages the conversation already occupies - those bytes never pass through a host buffer,
-    // which is the multi-GB copy per conversation switch this removes from the request path. Turn only, and always
-    // whole: the record covers the slot's entire mapped K/V and is good for one hand-back, so the request's three
-    // saves cannot share it (a second park of the same slot finds no pages and refuses), and the shallower entries
-    (void)hold_turn;
-    (void)allow_park;
     HostBuffer state = kind == PromptCache::Kind::System ? HostBuffer() : cache_->take_replaced_buffer(tokens, n, base_n);
     if (state.capacity() == 0) state = cache_->take_buffer();
     const uint64_t want = sl.be->snapshot_bytes(slot, base_n);
@@ -880,38 +807,6 @@ bool Engine::save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, Pr
                    fmt_rate(ms, 0).c_str());
     }
     return cache_->put(std::vector<int32_t>(tokens, tokens + n), kind, std::move(state), one_shot, base_n, req_id);
-}
-
-bool Engine::points_on(const Slot &sl) const {
-    (void)sl;
-    return false;
-}
-
-bool Engine::save_point(Slot &sl, const int32_t *tokens, int slot, int64_t n, const char *what, int64_t req_id) {
-    (void)sl; (void)tokens; (void)slot; (void)n; (void)what; (void)req_id;
-    return false;
-}
-
-void Engine::flush_pending_turn(Slot &sl, const char *why, bool allow_park) {
-    if (sl.pending.tokens.empty()) return;
-    PendingTurn pt = std::move(sl.pending);
-    sl.pending = PendingTurn();
-    STRIX_CHECK(cache_ != nullptr, "Engine::flush_pending_turn: a held Turn without a prompt cache");
-    const int64_t n = (int64_t)pt.tokens.size();
-        if (log_enabled(LogLevel::Debug))
-            slog_event(LogLevel::Debug, "cache", "the held Turn of %s tokens (request %lld) goes to the prompt cache: %s",
-                       fmt_n(n).c_str(), (long long)pt.req_id, why);
-    try {
-        save_state(sl, pt.tokens.data(), LmBackend::kTurnSlot, n, PromptCache::Kind::Turn,
-                   "the held turn", pt.one_shot, pt.req_id, /*hold_turn=*/false, allow_park);
-    } catch (const std::exception &ex) {
-        // The held conversation is lost to the cache (it re-prefills if it comes back); the slot must not carry
-        // a half-saved state into the next conversation, so it starts clean. A failed reset propagates.
-        slog_event(LogLevel::Error, "cache", "the held Turn could not be saved (%s) - that conversation re-prefills if "
-                   "it returns; the slot resets", ex.what());
-        sl.seq.clear();
-        sl.be->reset();
-    }
 }
 
 namespace {
@@ -1271,7 +1166,6 @@ void Engine::run(Job &job, Slot &sl) {
     // A failed forward leaves the session unusable until reset: start clean for the next request.
     const auto fail_clean = [&](const std::exception &e) {
         slog_event(LogLevel::Error, "error", "%s", e.what());
-        sl.pending = PendingTurn();  // whatever it held is gone with the state
         try {
             sl.be->reset();
         } catch (const std::exception &e2) {
@@ -1513,7 +1407,7 @@ void Engine::run(Job &job, Slot &sl) {
             if (cache_) {
                 const double t0 = now_s();
                 const auto save = [&](int slot, int64_t n, PromptCache::Kind kind, const char *what) {
-                    save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id, /*hold_turn=*/true);
+                    save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id);
                 };
                 if (save_sys) save(LmBackend::kSystemSlot, sys, PromptCache::Kind::System, "the system prompt's end");
                 if (ust >= 0) save(LmBackend::kUserSlot, ust, PromptCache::Kind::Checkpoint, "the last user message's start");
@@ -1929,7 +1823,7 @@ void Engine::run(Job &job, Slot &sl) {
                 // The head's step-0 draft is the agreement check, so a suffix round costs one draft step and one verify.
                 if (suffix_on && !head_rate.started())
                     head_rate.start(0.85 * (double)(draft_max + 1),
-                                    (double)get_verify_cost(draft_max + 1, &mtp_cfg.hw_profile, true) +
+                                    (double)mtp_cfg.hw_profile.get_verify_cost(draft_max + 1, true) +
                                         (double)draft_max * (double)draft_step_ms);
                 int64_t sfx_k = 0;  // suffix tokens to verify on agreement (0: no suffix draft this step)
                 int sfx_cls = 0;        // what proposed the chain (SuffixAcceptance's classes)
@@ -1964,7 +1858,7 @@ void Engine::run(Job &job, Slot &sl) {
                     sfx_k = SuffixAcceptance::best_len(
                         p, (int64_t)sfx.size(),
                         [&](int64_t rows) {
-                            return get_verify_cost(rows, &mtp_cfg.hw_profile, true) + draft_step_ms;
+                            return mtp_cfg.hw_profile.get_verify_cost(rows, true) + draft_step_ms;
                         },
                         &r_sfx);
                     sfx_worth = r_sfx > head_rate.rate();
@@ -2018,8 +1912,8 @@ void Engine::run(Job &job, Slot &sl) {
                     const int m = (n_dec > 1 && arbiter_) ? arbiter_->active_drafting_count() : 1;
                     const int64_t pending_rows = (n_dec > 1 && arbiter_) ? arbiter_->pending_verify_rows() : 0;
                     const int64_t M_curr = pending_rows + (int64_t)m * (k_curr + 1);
-                    const float v_curr = get_verify_cost(M_curr, &mtp_cfg.hw_profile, is_solo);
-                    const float v_next = get_verify_cost(M_curr + m, &mtp_cfg.hw_profile, is_solo);
+                    const float v_curr = mtp_cfg.hw_profile.get_verify_cost(M_curr, is_solo);
+                    const float v_next = mtp_cfg.hw_profile.get_verify_cost(M_curr + m, is_solo);
                     const float delta_verify = ((v_next - v_curr) / (float)m) * sv;
                     const float c_draft = mtp_cfg.hw_profile.get_draft_cost(m, (int)slots_.size()) * sd;
                     const float delta_T = (c_draft / (float)m) + delta_verify;
@@ -2316,7 +2210,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                         const float decay = mtp_cfg.ema_decay;
                         const float round_T =
-                            get_verify_cost(k + 1, &mtp_cfg.hw_profile, true) + (float)k * draft_step_ms;
+                            mtp_cfg.hw_profile.get_verify_cost(k + 1, true) + (float)k * draft_step_ms;
                         const float round_E = 1.0f + (float)acc;
                         ema_T = (1.0f - decay) * ema_T + decay * round_T;
                         ema_E = (1.0f - decay) * ema_E + decay * round_E;
@@ -2404,9 +2298,9 @@ void Engine::run(Job &job, Slot &sl) {
             sl.seq.push_back(id);
             step(0, 0, 1);
             const float decay = mtp_cfg.ema_decay;
-            ema_T = (1.0f - decay) * ema_T + decay * get_verify_cost(1, &mtp_cfg.hw_profile, true);
+            ema_T = (1.0f - decay) * ema_T + decay * mtp_cfg.hw_profile.get_verify_cost(1, true);
             ema_E = (1.0f - decay) * ema_E + decay * 1.0f;
-            if (sfx_declined) head_rate.observe(1.0, (double)get_verify_cost(1, &mtp_cfg.hw_profile, true), (double)decay);
+            if (sfx_declined) head_rate.observe(1.0, (double)mtp_cfg.hw_profile.get_verify_cost(1, true), (double)decay);
             if (arbiter_) {
                 arbiter_->report_slot_acceptance(sl.index, 1);
             }
@@ -2461,14 +2355,8 @@ void Engine::run(Job &job, Slot &sl) {
         if (cache_ && reason != "cancelled") {
             const double t0 = now_s();
             const auto save = [&](int slot, int64_t n, PromptCache::Kind kind, const char *what) {
-                save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id, /*hold_turn=*/true);
+                save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id);
             };
-            // Resume points first: the saves below may take the snapshots' K/V out of the slot (a park). Past the
-            // system prompt only (a point there would be the System entry again), never for a one-shot request.
-            if (!req.one_shot && points_on(sl)) {
-                if (ust > sys) save_point(sl, prompt.data(), LmBackend::kUserSlot, ust, "resume point: the last user message's start", req.id);
-                if (cut > sys && cut < P) save_point(sl, prompt.data(), LmBackend::kTurnSlot, cut, "resume point: the reply's start", req.id);
-            }
             if (save_sys) save(LmBackend::kSystemSlot, sys, PromptCache::Kind::System, "the system prompt's end");
             // The checkpoint is the start of the user message, not its end: clients rewrite the latest user message
             // on the next one (opencode's plan mode appends a reminder to it and strips it later), so an entry that
@@ -2486,14 +2374,12 @@ void Engine::run(Job &job, Slot &sl) {
                    options_.on_fatal ? ", the server exits for its supervisor to restart it" : "");
         sl.fatal_pending = e.what();
         sl.seq.clear();
-        sl.pending = PendingTurn();
         res.error = e.what();
         finish("error");
     } catch (const runtime::KvPoolExhaustedError &e) {
         slog_event(LogLevel::Warning, "kv_pool", "KV page pool exhausted: %s - resetting slot", e.what());
         sl.be->reset();
         sl.seq.clear();
-        sl.pending = PendingTurn();
         res.error = e.what();
         res.error_type = kErrorKvBudget;
         finish("error");

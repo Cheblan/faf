@@ -863,8 +863,7 @@ bool PromptCache::evictable_locked() const {
     return false;
 }
 
-PromptCache::RoomGrant PromptCache::make_room_for(uint64_t bytes, const RetiredRelease &release_retired) {
-    (void)release_retired;
+PromptCache::RoomGrant PromptCache::make_room_for(uint64_t bytes) {
     STRIX_CHECK(bytes < (1ull << 40), "PromptCache::make_room_for: ", bytes, " bytes, expected < 1 TiB");
     if (bytes == 0) return RoomGrant(nullptr, 0);
     const double deadline = now_s() + opt_.room_wait_seconds;
@@ -1203,22 +1202,6 @@ bool PromptCache::with_point(const std::vector<int32_t> &prompt, int64_t n,
     return true;
 }
 
-std::vector<int32_t> PromptCache::donor(const std::vector<int32_t> &prompt, int64_t n) const {
-    STRIX_CHECK(n >= 1 && n <= (int64_t)prompt.size(), "PromptCache::donor: n = ", n, ", the prompt has ",
-                prompt.size(), " tokens");
-    std::lock_guard<std::mutex> lock(mu_);
-    const Entry *best = nullptr;
-    int best_rank = 3;
-    for (const EntryPtr &e : entries_) {
-        if (e->dead || e->releasing || (int64_t)e->tokens.size() < n) continue;
-        if (std::memcmp(e->tokens.data(), prompt.data(), (size_t)n * 4) != 0) continue;
-        const int rank = e->in_ram() ? 0 : !e->path.empty() ? 1 : 2;
-        if (rank == 2) continue;  // neither in RAM nor on disk (being made): nothing to load
-        if (rank < best_rank || (rank == best_rank && e->tokens.size() < best->tokens.size())) best = e.get(), best_rank = rank;
-    }
-    return best ? best->tokens : std::vector<int32_t>();
-}
-
 PromptCacheStats PromptCache::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     PromptCacheStats s = stats_;
@@ -1467,7 +1450,6 @@ void PromptCache::write_entry(Job &job) {
                  fmt_rate(now_s() - t0, 2).c_str(), freeing.c_str(),
                  job.why == Why::Idle    ? ("unused for " + ago(now_s() - e.touched_s)).c_str()
                  : job.why == Why::Evict ? "leaving RAM (MemAvailable below the margin)"
-                 : job.why == Why::Renew ? "the K/V budget renews (the parked pages go with the old session)"
                                          : "server shutdown",
                  delta.c_str());
         }
@@ -1477,10 +1459,9 @@ void PromptCache::write_entry(Job &job) {
     }
     release_locked(e);  // the last reader's release also finishes a deferred drop_ram (see release_locked)
     ++stats_.writes, stats_.bytes_written += (int64_t)total, stats_.write_seconds += now_s() - t0;
-    (job.why == Why::Evict    ? stats_.writes_evict
-     : job.why == Why::Idle   ? stats_.writes_idle
-     : job.why == Why::Renew  ? stats_.writes_renew
-                              : stats_.writes_shutdown)++;
+    (job.why == Why::Evict  ? stats_.writes_evict
+     : job.why == Why::Idle ? stats_.writes_idle
+                            : stats_.writes_shutdown)++;
     hb.take(this);
 }
 

@@ -817,12 +817,6 @@ std::string completion_body_multi(const ResponseMeta &m, const std::vector<ChatC
     return b.dump();
 }
 
-std::string completion_body(const ResponseMeta &m, const std::string &reasoning, const std::string &content,
-                            const std::vector<ToolCallOut> &calls, const GenerationResult &r, bool clamped) {
-    ChatChoiceResult c{reasoning, content, calls, {}, r.finish_reason};
-    return completion_body_multi(m, {std::move(c)}, r, clamped, false, nullptr);
-}
-
 namespace {
 json::Value text_choice(const std::string &text, const json::Value &finish_reason, int index = 0,
                         const json::Value *logprobs = nullptr) {
@@ -857,11 +851,6 @@ std::string text_completion_body_multi(const ResponseMeta &m, const std::vector<
     b.set("timings", timings_json(r));
     b.set("strix", strix_ext(r, clamped, m.thinking));
     return b.dump();
-}
-
-std::string text_completion_body(const ResponseMeta &m, const std::string &text, const GenerationResult &r, bool clamped) {
-    TextChoiceResult c{text, {}, 0, r.finish_reason};
-    return text_completion_body_multi(m, {std::move(c)}, r, clamped, false, nullptr);
 }
 
 std::string text_chunk_body(const ResponseMeta &m, const std::string &text, const char *finish_reason, int index,

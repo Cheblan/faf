@@ -99,7 +99,7 @@ struct PromptCacheStats {
     int64_t disk_entries = 0, bytes = 0, max_bytes = 0;  // disk
     int64_t ram_hits = 0, loads = 0, load_failures = 0;  // hits from RAM / loads from disk
     int64_t writes = 0, write_failures = 0, bytes_written = 0;
-    int64_t writes_evict = 0, writes_idle = 0, writes_shutdown = 0, writes_renew = 0;  // writes by rule
+    int64_t writes_evict = 0, writes_idle = 0, writes_shutdown = 0;  // writes by rule
     int64_t ram_evicted = 0;  // entries that left RAM for lack of memory (written, already on disk, or dropped)
     int64_t ram_evicted_watch = 0;  // of those, by the writer's margin watch (another process grew between saves)
     int64_t ram_only_dropped = 0;  // RAM-only entries that left RAM (never written, by design)
@@ -238,11 +238,6 @@ public:
     // use(small) with the point of prompt[0, n), off the cache's lock (the point stays alive for the call even if
     // it is dropped meanwhile); false if there is none. Counts a hit.
     bool with_point(const std::vector<int32_t> &prompt, int64_t n, const std::function<void(const HostBuffer &)> &use);
-    // The K/V a point at prompt[0, n) can lie on: the tokens of an entry at least n long that starts with
-    // prompt[0, n) - parked in RAM first (its pages map back), then a RAM copy, then a disk file; the shortest of
-    // a kind (the least to load). Empty: none. The caller loads it with with_paged / with_state, passing these
-    // tokens as the prompt.
-    std::vector<int32_t> donor(const std::vector<int32_t> &prompt, int64_t n) const;
     // A spare buffer (the largest; empty if none) for an export or a load, resized by whoever fills it - and back.
     // Near the margin with no spare of the last saved state's size, the least recently used RAM entry already on
     // disk gives up its buffer instead (no fresh mapping under memory pressure).
@@ -268,7 +263,6 @@ public:
     // Granted, the bytes stay booked with the governor (every other room check sees them as spent) until the
     // returned RoomGrant is released or destroyed - hold it until the allocation has landed (upstream #42: two slots
     // passed on one reading and together took MemAvailable under the floor).
-    using RetiredRelease = std::function<void(const std::vector<int64_t> &)>;
     class RoomGrant {
     public:
         RoomGrant() = default;  // refused: nothing booked
@@ -313,7 +307,7 @@ public:
         uint64_t bytes_ = 0;
         bool granted_ = false;
     };
-    RoomGrant make_room_for(uint64_t bytes, const RetiredRelease &release_retired = {});
+    RoomGrant make_room_for(uint64_t bytes);
     // Called on the writer thread, off the cache's lock, when parked ids wait in the retired list after the
     std::string ram_summary() const;
     uint64_t mem_available_now() const { return mem_available(); }  // MemAvailable (or the test's probe), bytes
@@ -335,7 +329,7 @@ public:
     static constexpr int kMaxSpares = 2;                        // a checkpoint and a turn exported per request
 
 private:
-    enum class Why { Evict, Idle, Shutdown, Renew };
+    enum class Why { Evict, Idle, Shutdown };
     struct Entry {
         std::vector<int32_t> tokens;
         Kind kind;
@@ -409,7 +403,6 @@ private:
     uint64_t leaving_bytes_locked() const;             // RAM of evicted entries not yet written (on its way out)
     // The writer's margin watch (Options::ram_watch_seconds): the RAM rule, its buffers unmapped outside the lock.
     void watch_margin(std::unique_lock<std::mutex> &lock);
-    void evict_disk_locked(uint64_t need);
     // Makes room for `need` bytes on disk by evicting entries used less recently than `last_used`; false if it can't.
     bool disk_room_locked(uint64_t need, uint64_t last_used);
     bool spend_budget_locked(uint64_t bytes, uint64_t reserve = 0);

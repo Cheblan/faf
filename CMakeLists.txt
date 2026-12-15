@@ -177,7 +177,6 @@ target_link_libraries(extract_faf_experts PRIVATE strix_formats)
 
 add_library(strix_runtime STATIC
     runtime/kv_page_pool.cpp
-    runtime/weight_loader.cpp
     runtime/ple_hash.cpp)
 target_include_directories(strix_runtime PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_runtime PUBLIC strix_formats strix_rocm Threads::Threads)
@@ -190,9 +189,9 @@ target_link_libraries(transcode_ngram_table PRIVATE strix_model)
 add_library(strix_kernels STATIC)
 strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/linear.hip kernels/linear_q4.hip kernels/linear_q5.hip kernels/linear_q6.hip kernels/linear_q8.hip
     kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip
-    kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip kernels/moe_grouped.hip kernels/panel16.hip kernels/wmma.hip kernels/linear_wmma.hip kernels/hc_wmma.hip kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
+    kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip kernels/moe_grouped.hip kernels/panel16.hip kernels/linear_wmma.hip kernels/hc_wmma.hip kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
-    kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip)
+    kernels/fwht.hip kernels/linear_ht4.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_kernels PUBLIC strix_rocm strix_formats)
 
@@ -215,7 +214,7 @@ add_library(ht_trellis_cpu SHARED EXCLUDE_FROM_ALL tools/ht_trellis/ht_trellis.c
 target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
-add_library(strix_model STATIC runtime/qwen3_5.cpp runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/vision_tower.cpp
+add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/vision_tower.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
 # ROCTX ranges (common/trace.hpp) for profiler timelines - off in every shipping build.
@@ -368,9 +367,6 @@ target_link_libraries(eval_ppl_kld PRIVATE strix_serve_model)
 add_executable(eval_href_faf tools/eval_href_faf.cpp)
 target_link_libraries(eval_href_faf PRIVATE strix_serve_model)
 
-add_executable(measure_verify_curve tools/measure_verify_curve.cpp)
-target_link_libraries(measure_verify_curve PRIVATE strix_serve_model)
-
 add_executable(test_linear_q6 tools/test_linear_q6.cpp)
 target_link_libraries(test_linear_q6 PRIVATE strix_kernels strix_formats)
 
@@ -385,14 +381,8 @@ target_link_libraries(bench_moe_uniq PRIVATE strix_kernels strix_formats strix_r
 add_executable(test_q8_experts tools/test_q8_experts.cpp)
 target_link_libraries(test_q8_experts PRIVATE strix_kernels strix_formats strix_runtime)
 
-add_executable(breakdown_split tools/breakdown_split.cpp)
-target_link_libraries(breakdown_split PRIVATE strix_kernels strix_formats strix_runtime)
-
-add_executable(bench_threshold_gemv_vs_wmma tools/bench_threshold_gemv_vs_wmma.cpp)
-
 add_executable(test_ngram_cache tools/test_ngram_cache.cpp)
 target_link_libraries(test_ngram_cache PRIVATE strix_model strix_formats strix_runtime)
-target_link_libraries(bench_threshold_gemv_vs_wmma PRIVATE strix_kernels strix_formats strix_runtime)
 
 add_executable(test_draft2s tools/test_draft2s.cpp)
 target_link_libraries(test_draft2s PRIVATE strix_model strix_kernels strix_formats strix_runtime)
@@ -419,9 +409,6 @@ target_link_libraries(bench_moe_small_t PRIVATE strix_kernels strix_formats stri
 add_executable(bench_ht4 tools/bench_ht4.cpp)
 target_link_libraries(bench_ht4 PRIVATE strix_kernels strix_formats strix_runtime)
 
-add_executable(bench_qwen4_pareto tools/bench_qwen4_pareto.cpp)
-target_link_libraries(bench_qwen4_pareto PRIVATE strix_kernels strix_formats strix_runtime)
-
 add_custom_target(tools DEPENDS
     convert_qwen4exp
     convert_qwen4moe
@@ -433,6 +420,7 @@ add_custom_target(tools DEPENDS
 
 add_custom_target(tests DEPENDS
     check_stream_calls
+    test_log
     test_online_mtp_lut
     test_leviathan_sampler
     test_token_mask
@@ -443,6 +431,8 @@ add_custom_target(tests DEPENDS
     test_chat_template
     test_server_config
     test_think_nudge
+    test_suffix_draft
+    test_suffix_engine
     test_responses_api
     test_anthropic_api
     test_messages_api
