@@ -1,6 +1,7 @@
 #include "runtime/ngram_table.hpp"
 
 #include "common/check.hpp"
+#include "common/io.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -227,16 +228,9 @@ std::vector<int64_t> NgramTableRows::unique_rows(const int64_t *rows, int64_t n,
 namespace {
 
 void read_row_pread(const NgramTableFile &file, int64_t row_id, size_t rb, uint8_t *dst, const char *ctx) {
-    uint64_t at = kNgramTableDataOffset + (uint64_t)row_id * rb;
-    size_t left = rb;
-    uint8_t *p = dst;
-    while (left > 0) {
-        const ssize_t got = ::pread(file.fd(), p, left, (off_t)at);
-        if (got < 0 && errno == EINTR) continue;
-        STRIX_CHECK(got > 0, "NgramTableRows: ", ctx, " of row ", row_id, " from '", file.path(),
-                    "' failed: ", got < 0 ? std::strerror(errno) : "end of file");
-        p += got, left -= (size_t)got, at += (uint64_t)got;
-    }
+    io::pread_all(file.fd(), dst, rb, kNgramTableDataOffset + (uint64_t)row_id * rb,
+                  "NgramTableRows: " + std::string(ctx) + " of row " + std::to_string(row_id) + " from '" +
+                      file.path() + "'");
 }
 
 }  // namespace

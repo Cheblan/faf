@@ -196,7 +196,7 @@ void Engine::dispatch_locked() {
         // A prompt that continues a busy slot's running request (its whole prompt a prefix: the client's next turn,
         // sent as soon as the reply streamed while the slot still saves its cache) waits for that slot - on another
         // slot it would re-prefill from the prompt cache at best.
-        // A rewrite of an old message (PromptCache "Resume points"): the slot still holding the conversation's
+        // A rewrite of an old message: re-attach to the busy slot still holding/exporting its user_pos snapshot.
         if (slots_.size() > 1) {
             const Slot *mine = nullptr;
             bool mine_user = false;
@@ -356,7 +356,7 @@ EngineStats Engine::stats() const {
             s.win_verify_steps += b.verify_steps, s.win_reqs += b.reqs;
         }
     }
-    if (arbiter_) {
+    {
         const GpuArbiter::Stats as = arbiter_->stats();
         s.arbiter_verify_batches = as.verify_batches;
         s.arbiter_verify_runs = as.verify_runs;
@@ -1136,7 +1136,7 @@ void Engine::run(Job &job, Slot &sl) {
             std::lock_guard<std::mutex> lock(mu_);
             sl.user_pos = -1;
         }
-        // Image prompt (vision, Phase D): resume / cache matching and sl.seq run on the key stream (image_pad
+        // Image prompt: resume / cache matching and sl.seq run on the key stream (image_pad
         // runs replaced by content-derived pseudo ids, serve/vision_request.cpp), the forwards on the real
         // ids. Text prompts: both are req.prompt - the path is bit-identical and allocation-free.
         const bool has_images = !req.image_pos3.empty();
@@ -1226,8 +1226,8 @@ void Engine::run(Job &job, Slot &sl) {
             return &row_masks;
         };
         // A chunk ends at the backend's max chunk, and at the turn / user-start / system snapshot points.
-        // An image prompt (Phase D) also ends at the image block edges: one forward carries one whole block
-        // (Phase B's one-image-per-forward contract), and a block ends at a max-chunk multiple before any
+        // An image prompt also ends at the image block edges: one forward carries one whole block
+        // (the one-image-per-forward contract), and a block ends at a max-chunk multiple before any
         // forward can start inside it - so every image forward is exactly the block, the text before it in
         // the forward it follows.
         auto block_for = [&](int64_t pos) -> const PrefillImage * {
@@ -1238,8 +1238,7 @@ void Engine::run(Job &job, Slot &sl) {
         auto chunk_end = [&](int64_t pos, bool *was_clamped = nullptr) {
             int64_t step = sl.be->max_chunk();
             bool clamped = false;
-            if (arbiter_ && options_.shared_chunk > 0 && arbiter_->others_decoding(sl.index) &&
-                options_.shared_chunk < step) {
+            if (options_.shared_chunk > 0 && arbiter_->others_decoding(sl.index) && options_.shared_chunk < step) {
                 step = options_.shared_chunk;
                 clamped = true;
             }
@@ -1311,7 +1310,7 @@ void Engine::run(Job &job, Slot &sl) {
                                           (end == P && !req.prefill_only) ? masks_for({}) : nullptr);
             }
             sl.seq.insert(sl.seq.end(), prompt.begin() + pos, prompt.begin() + end);
-            {  // per chunk, so /metrics' prefill counter moves during a long prefill (tools/strix_rate.py)
+            {  // per chunk, so /metrics' prefill counter moves during a long prefill
                 std::lock_guard<std::mutex> lock(mu_);
                 stats_.prefill_tokens += end - pos;
                 sl.prefill_tokens += end - pos;
@@ -1741,11 +1740,9 @@ void Engine::run(Job &job, Slot &sl) {
                 // Several slots decoding: at most as many drafts as let every slot's verify run fit one batched
                 // forward (max_verify_rows / decoding slots - 1: 2 slots 7, 3 slots 4, 4 slots 3). Past the budget the
                 // arbiter splits the batch in two forwards, and each slot's longer chain runs alone on the GPU.
-                int64_t draft_max = mtp_cfg.draft;
-                if (arbiter_) {
-                    const int64_t n = std::max<int64_t>(1, arbiter_->decoding_count());
-                    draft_max = std::min(draft_max, std::max<int64_t>(1, arbiter_->backend().max_verify_rows() / n - 1));
-                }
+                const int64_t n = std::max<int64_t>(1, arbiter_->decoding_count());
+                int64_t draft_max =
+                    std::min(mtp_cfg.draft, std::max<int64_t>(1, arbiter_->backend().max_verify_rows() / n - 1));
                 const int64_t steps = std::min(draft_max, room);
                 std::vector<int32_t> ids{id};
                 // Each token's PLE rows start loading as soon as it is known, while the next draft runs - so the
@@ -1757,9 +1754,9 @@ void Engine::run(Job &job, Slot &sl) {
                 // Under Renewal-Reward theory, each slot evaluates its marginal throughput trade-off:
                 // Auto mode unifies solo & multi-slot via GpuArbiter bucketed by active n_dec;
                 // Static mode keeps legacy solo static EMA for clean A/B comparison.
-                const int n_dec = arbiter_ ? arbiter_->decoding_count() : 1;
+                const int n_dec = arbiter_->decoding_count();
                 const bool is_solo = (n_dec <= 1);
-                const bool use_arbiter_timing = arbiter_ && (is_auto_lut || n_dec > 1);
+                const bool use_arbiter_timing = (is_auto_lut || n_dec > 1);
                 const float tau_global = use_arbiter_timing ? arbiter_->cluster_tau()
                                                             : (ema_T / std::max(1.0f, ema_E));
                 const float sv = use_arbiter_timing ? arbiter_->scale_verify() : 1.0f;
@@ -1785,7 +1782,7 @@ void Engine::run(Job &job, Slot &sl) {
                 int64_t sfx_line_next = -1;
                 sfx.clear();
                 int64_t sfx_cap = suffix_on ? std::min<int64_t>(options_.suffix_draft_max, room) : 0;
-                if (suffix_on && arbiter_)
+                if (suffix_on)
                     sfx_cap = std::min(sfx_cap, std::max<int64_t>(1, arbiter_->backend().max_verify_rows() /
                                                                              std::max(1, n_dec) - 1));
                 // sfx holds a proposed chain: cut it at what a draft never carries, choose its length.
@@ -1859,8 +1856,8 @@ void Engine::run(Job &job, Slot &sl) {
 
                 for (int64_t step = 0; step < steps; ++step) {
                     const int64_t k_curr = step;
-                    const int m = (n_dec > 1 && arbiter_) ? arbiter_->active_drafting_count() : 1;
-                    const int64_t pending_rows = (n_dec > 1 && arbiter_) ? arbiter_->pending_verify_rows() : 0;
+                    const int m = (n_dec > 1) ? arbiter_->active_drafting_count() : 1;
+                    const int64_t pending_rows = (n_dec > 1) ? arbiter_->pending_verify_rows() : 0;
                     const int64_t M_curr = pending_rows + (int64_t)m * (k_curr + 1);
                     const float v_curr = mtp_cfg.hw_profile.get_verify_cost(M_curr, is_solo);
                     const float v_next = mtp_cfg.hw_profile.get_verify_cost(M_curr + m, is_solo);
@@ -2166,9 +2163,7 @@ void Engine::run(Job &job, Slot &sl) {
                         ema_E = (1.0f - decay) * ema_E + decay * round_E;
                         if (sfx_declined) head_rate.observe((double)round_E, (double)round_T, (double)decay);
                     }
-                    if (arbiter_) {
-                        arbiter_->report_slot_acceptance(sl.index, 1 + (int)acc);
-                    }
+                    arbiter_->report_slot_acceptance(sl.index, 1 + (int)acc);
 
                     if (cut) {  // at the budget's stop (above): id and j accepted drafts kept
                         sl.be->keep_verify_prefix(ids, j + 1);
@@ -2229,31 +2224,25 @@ void Engine::run(Job &job, Slot &sl) {
                 }
             }
             ++res.decode_forwards;
-            if (arbiter_) {
-                if (!ple_prefetched) sl.be->prefetch_ple({id}, 0);
-                // Step with no draft (or --mtp off AR) is a 1-token verify: joins batched verify across active slots,
-                // increments verify_batches for DRR prefill yield, and uses fused GDN decode consistently with MTP.
-                const auto t_v0 = std::chrono::steady_clock::now();
-                LogitRows ml = sl.be->forward_verify_rows({id}, 1, cands, n_valid, masks_for({}));
-                const auto t_v1 = std::chrono::steady_clock::now();
-                const uint64_t ns_v = std::chrono::duration_cast<std::chrono::nanoseconds>(t_v1 - t_v0).count();
-                g_hw_stats.verify_time_ns[1].fetch_add(ns_v, std::memory_order_relaxed);
-                g_hw_stats.verify_count[1].fetch_add(1, std::memory_order_relaxed);
-                STRIX_CHECK(ml.rows == 1, "Engine: verify of 1 token (no draft) returned ", ml.rows, " logits rows");
-                sl.be->keep_verify();
-                logits = ml.row_of(0);
-            } else {
-                logits = sl.be->forward_rows({id}, 1, cands, n_valid, masks_for({}));
-            }
+            if (!ple_prefetched) sl.be->prefetch_ple({id}, 0);
+            // Step with no draft (or --mtp off AR) is a 1-token verify: joins batched verify across active slots,
+            // increments verify_batches for DRR prefill yield, and uses fused GDN decode consistently with MTP.
+            const auto t_v0 = std::chrono::steady_clock::now();
+            LogitRows ml = sl.be->forward_verify_rows({id}, 1, cands, n_valid, masks_for({}));
+            const auto t_v1 = std::chrono::steady_clock::now();
+            const uint64_t ns_v = std::chrono::duration_cast<std::chrono::nanoseconds>(t_v1 - t_v0).count();
+            g_hw_stats.verify_time_ns[1].fetch_add(ns_v, std::memory_order_relaxed);
+            g_hw_stats.verify_count[1].fetch_add(1, std::memory_order_relaxed);
+            STRIX_CHECK(ml.rows == 1, "Engine: verify of 1 token (no draft) returned ", ml.rows, " logits rows");
+            sl.be->keep_verify();
+            logits = ml.row_of(0);
             sl.seq.push_back(id);
             step(0, 0, 1);
             const float decay = mtp_cfg.ema_decay;
             ema_T = (1.0f - decay) * ema_T + decay * mtp_cfg.hw_profile.get_verify_cost(1, true);
             ema_E = (1.0f - decay) * ema_E + decay * 1.0f;
             if (sfx_declined) head_rate.observe(1.0, (double)mtp_cfg.hw_profile.get_verify_cost(1, true), (double)decay);
-            if (arbiter_) {
-                arbiter_->report_slot_acceptance(sl.index, 1);
-            }
+            arbiter_->report_slot_acceptance(sl.index, 1);
         }
         const double t_dec_end = now_s();
         decoding.end(t_dec_end);

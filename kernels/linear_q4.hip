@@ -300,7 +300,6 @@ __global__ void __launch_bounds__(kThreads)
                                      const int32_t *ids, const float *coef, int64_t E, int64_t A, T *y, int64_t N,
                                      int64_t K, int KS, uint32_t *err) {
     static_assert(!P16 || HB == 0 || HB == 1, "Panel16 only for Q4/Q5");
-    constexpr int64_t kTileBytes = HB ? 320 : 256;
     __shared__ float part[kThreads / 32];
     __shared__ int32_t s_ids[64];
     __shared__ float s_coef[64];

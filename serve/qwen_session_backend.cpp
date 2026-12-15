@@ -258,7 +258,7 @@ LogitRows QwenSessionBackend<Traits>::forward_image_prefill(int seq, const std::
         masks->check(n_logits, logits_row(), (std::string(Traits::kClassName) + "::forward_image_prefill").c_str());
     STRIX_CHECK(!image.prefill.pixel_values.empty(), Traits::kClassName, "::forward_image_prefill: the image block at row ",
                 image.row_start, " has no pixel_values - the engine decodes a known image before its forward");
-    session_->set_positions(seq, pos3);  // the walk's triples for exactly this forward's rows (Phase A checks)
+    session_->set_positions(seq, pos3);  // the walk's triples for exactly this forward's rows
     ImageInput in;
     in.pixel_values = image.prefill.pixel_values;  // one copy per image forward (the block runs once)
     in.grid_t = image.prefill.grid_t, in.grid_h = image.prefill.grid_h, in.grid_w = image.prefill.grid_w;

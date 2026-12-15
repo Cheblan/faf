@@ -2,6 +2,7 @@
 #include "serve/log.hpp"
 
 #include "common/check.hpp"
+#include "common/io.hpp"
 #include "formats/faf.hpp"  // strix_hash64
 
 #include <fcntl.h>
@@ -58,23 +59,11 @@ uint64_t align4k(uint64_t x) { return (x + 4095) & ~uint64_t{4095}; }
 uint64_t file_total(uint64_t n_tokens, uint64_t state_bytes) { return align4k(kHeaderBytes + n_tokens * 4) + state_bytes; }
 
 void write_all(int fd, const void *p, size_t n, uint64_t at, const std::string &where) {
-    const auto *b = static_cast<const uint8_t *>(p);
-    while (n > 0) {
-        const ssize_t w = ::pwrite(fd, b, n, (off_t)at);
-        if (w < 0 && errno == EINTR) continue;
-        STRIX_CHECK(w > 0, where, ": write of ", n, " bytes at ", at, " failed: ", w < 0 ? std::strerror(errno) : "0 bytes");
-        b += w, n -= (size_t)w, at += (uint64_t)w;
-    }
+    io::pwrite_all(fd, p, n, at, where);
 }
 
 void read_all(int fd, void *p, size_t n, uint64_t at, const std::string &where) {
-    auto *b = static_cast<uint8_t *>(p);
-    while (n > 0) {
-        const ssize_t r = ::pread(fd, b, n, (off_t)at);
-        if (r < 0 && errno == EINTR) continue;
-        STRIX_CHECK(r > 0, where, ": read of ", n, " bytes at ", at, " failed: ", r < 0 ? std::strerror(errno) : "end of file");
-        b += r, n -= (size_t)r, at += (uint64_t)r;
-    }
+    io::pread_all(fd, p, n, at, where);
 }
 
 struct Header {

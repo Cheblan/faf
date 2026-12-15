@@ -408,7 +408,7 @@ private:
         for (const auto &[keyword, value] : schema.as_object(path)) {
             if (kAnnotations.count(keyword)) continue;
             STRIX_CHECK(kEnforced.count(keyword), path, ": keyword '", keyword, "' is not supported by structured "
-                        "output - strix-server can't enforce it while generating (enforced: ", kEnforcedList,
+                        "output - fastasfuck_server can't enforce it while generating (enforced: ", kEnforcedList,
                         "; annotations like description are ignored). Remove it, or check it client-side.");
             if (keyword == "$defs" || keyword == "definitions") {
                 STRIX_CHECK(depth == 0 && &schema == root_schema_, path, ": '", keyword,

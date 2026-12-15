@@ -1,6 +1,7 @@
 #include "common/check.hpp"
 #include "common/log.hpp"
 #include "serve/server_config.hpp"
+#include "tools/test_support.hpp"
 
 #include <unistd.h>
 
@@ -16,18 +17,8 @@ namespace {
 using namespace strix;
 namespace fs = std::filesystem;
 
-struct TempDir {
-    std::string path;
-    explicit TempDir(const std::string &tag) {
-        path = "/var/tmp/strix_test_cfg_" + tag + "_" + std::to_string((long long)::getpid());
-        std::error_code ec;
-        fs::remove_all(path, ec);
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
+struct TempDir : test_support::TempDir {
+    explicit TempDir(const std::string &tag) : test_support::TempDir("strix_test_cfg", tag) {}
 };
 
 void write_file_str(const std::string &p, const std::string &body) {

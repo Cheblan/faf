@@ -2,6 +2,7 @@
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"
+#include "common/io.hpp"
 #include "formats/faf.hpp"  // strix_hash64
 
 #include <fcntl.h>
@@ -66,13 +67,7 @@ void check_info(const NgramTableInfo &in, const std::string &where) {
 }
 
 void pwrite_all(int fd, const void *p, size_t n, uint64_t at, const std::string &where) {
-    const auto *b = static_cast<const uint8_t *>(p);
-    while (n > 0) {
-        const ssize_t w = ::pwrite(fd, b, n, (off_t)at);
-        if (w < 0 && errno == EINTR) continue;
-        STRIX_CHECK(w > 0, where, ": write of ", n, " bytes at ", at, " failed: ", w < 0 ? std::strerror(errno) : "0 bytes");
-        b += w, n -= (size_t)w, at += (uint64_t)w;
-    }
+    io::pwrite_all(fd, p, n, at, where);
 }
 
 }  // namespace

@@ -1558,11 +1558,10 @@ void Qwen4ExpSession::save(int seq, Qwen4ExpSnapshot &s) {
     s.ple_hist_ = st.ple_hist;
     s.pos_ = st.pos;
     s.epoch_ = st.rewind_to.size() - 1;
-    // mRoPE: rope_delta and the last three history rows (the continuation rule a resume needs; whole-history
-    // resume isn't a thing until image serving refuses less, vision Phase A - and restore
-    // refuses an image-row tail outright, so what a snapshot really carries is the delta and the proof the
-    // tail is text). Throws when the tail can't derive a continuation (a saved row in the middle of a single
-    // image block row with nothing to derive the width from) - guessing is not an option.
+    // mRoPE: rope_delta and the last three history rows (restore refuses an image-row tail outright,
+    // so what a snapshot really carries is the delta and the proof the tail is text). Throws when
+    // the tail can't derive a continuation (a saved row in the middle of a single image block row
+    // with nothing to derive the width from) - guessing is not an option.
     s.rope_delta_ = st.rope_delta;
     const int64_t hlen = (int64_t)st.pos3_host.size() / 3;
     s.ntriples_ = std::min<int64_t>(3, hlen);
@@ -1601,7 +1600,7 @@ void Qwen4ExpSession::restore(int seq, const Qwen4ExpSnapshot &s) {
     STRIX_CHECK(st.pending3.empty(), "Qwen4ExpSession::restore: set_positions holds ", st.pending3.size() / 3,
                 " interleaved rows the snapshot doesn't cover - forward them or clear first");
     STRIX_CHECK(s.pos_ >= 0, "Qwen4ExpSession::restore: the snapshot was never saved");
-    // Image-position resumes are refused (vision Phase A decision): a snapshot saved inside or
+    // Image-position resumes are refused: a snapshot saved inside or
     // at the end of an image span can't continue as scalar rows. The block end (the max-position + 1 rule)
     // can't be told from a next image block row when only one block row of the block is saved - those resume
     // with the three carried triples below, the exact block-end continuation stays the pure-scalar one.
@@ -1802,7 +1801,6 @@ void Qwen4ExpSession::export_state(int seq, const Qwen4ExpSnapshot &s, uint8_t *
     STRIX_CHECK((size_t)(cur - out) == bytes, "Qwen4ExpSession::export_state: wrote ", cur - out, " of ", bytes, " bytes");
 }
 
-// The small half of a whole state (removed in Pure Static Paged KV Slab).
 void Qwen4ExpSession::import_state(const uint8_t *in, size_t bytes, int64_t n, int64_t from) {
     import_state(0, in, bytes, n, from);
 }
@@ -1847,7 +1845,7 @@ void Qwen4ExpSession::import_state(int seq, const uint8_t *in, size_t bytes, int
     STRIX_CHECK(hdr.ntriples >= 0 && hdr.ntriples <= 3 && (hdr.ntriples > 0 ? hdr.has_image == 1 : true),
                 "Qwen4ExpSession::import_state: header carries ", hdr.ntriples, " triples with has_image = ",
                 hdr.has_image);
-    // The resume rule (restore's, vision Phase A): rows at or past n must continue uniformly at
+    // The resume rule: rows at or past n must continue uniformly at
     // rope_delta - the state's continuation rule; image-tail states carry their last rows so the first forward
     // can rope its block window with them.
     const bool cont_uniform = cont[0] == cont[1] && cont[1] == cont[2];
@@ -2261,7 +2259,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         STRIX_CHECK(batch[0].seq >= 0 && batch[0].seq < n_slots(), ifn, ": an image forward on seq ", batch[0].seq,
                     ", expected seq in 0..", n_slots() - 1);
         STRIX_CHECK(!runs[0].sq->pending3.empty(), ifn, ": an image forward carries its set_positions triples (the "
-                    "image rows' (t,h,w) section positions) - set them first (Phase A's walk rule)");
+                    "image rows' (t,h,w) section positions) - set them first");
         STRIX_CHECK((int64_t)runs[0].sq->pending3.size() / 3 == T, ifn, ": set_positions holds ",
                     runs[0].sq->pending3.size() / 3, " rows, this forward runs ", T);
         const int64_t n_img = std::count(ids.begin(), ids.end(), kVisionImageTokenId);
@@ -2313,8 +2311,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         // call; a multi-run forward is scalar-only (checked above) and needs no uploads at all.
         if (runs.size() == 1) {
             prepare_positions(sq, r.p, r.Tr);
-            r.rope0 = mk_jobs_.pos3 == nullptr ? r.p + sq.rope_delta : r.p;  // scalar-path rope base (Phase A:
-            // interleaved calls pass the kernels their positions, so pos0 is unused there)
+            r.rope0 = mk_jobs_.pos3 == nullptr ? r.p + sq.rope_delta : r.p;  // scalar-path rope base (interleaved calls pass the kernels their positions, so pos0 is unused there)
         } else {
             r.rope0 = r.p + sq.rope_delta;  // scalar with rope_delta (pure-text state's rope_pos(p) == p + 0)
             // A multi-run forward is scalar-only (checked above), so it must carry no mRoPE window to the

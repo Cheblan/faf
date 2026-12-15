@@ -97,7 +97,7 @@ struct VisionPrefill {
 
 // One image at its row span in the prompt (stream order). row_start is the first image_token_id row, rows the
 // merged count - the engine aligns prefill chunk boundaries to these spans and hands each image to exactly
-// one forward (Phase B's one-image-per-forward contract).
+// one forward (the one-image-per-forward contract).
 struct PrefillImage {
     VisionPrefill prefill;
     int64_t row_start = -1, rows = 0;
@@ -516,8 +516,8 @@ constexpr const char *kThinkCloseBeforeCall = "</think>\n\n";
 
 constexpr int64_t kMtpMaxDraft = 4;  // rejection-point buckets: j = 0, 1, 2 and 3 or more accepted drafts
 
-// GenerationResult::error_type of a request the spent K/V generation budget refused (KvBudgetExhausted): the
-// HTTP layer answers 503 with this as the OpenAI error type.
+// GenerationResult::error_type of a request refused because the shared KV page pool was exhausted
+// (KvPoolExhaustedError): the HTTP layer answers 503 with this as the OpenAI error type.
 constexpr const char *kErrorKvBudget = "kv_budget_exhausted";
 
 // Another slot's request that ran concurrently with this request (prefill and/or decode).
@@ -760,7 +760,7 @@ public:
         bool literal_tags = true;
         // Called once, on the worker thread, after a request failed with GpuFatalError (the GPU context is lost, every
         // later request would fail): that request and the queued ones have their error responses, new ones are
-        // refused. strix_server stops serving and exits non-zero, for its supervisor to restart it. Empty: the
+        // refused. fastasfuck_server stops serving and exits non-zero, for its supervisor to restart it. Empty: the
         // engine only refuses.
         std::function<void(const std::string &)> on_fatal;
         // Non-empty: what startup turned down (serve/memory_plan.hpp, low-memory adapt). Startup warns about it, every

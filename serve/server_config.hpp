@@ -1,6 +1,6 @@
 #pragma once
 
-// strix_server's settings: one table of options drives the command-line
+// fastasfuck_server's settings: one table of options drives the command-line
 // flags, the config file and the usage text, so the three can't drift apart.
 //
 // Config file: one `key = value` a line; `#` starts a comment anywhere on a line; blank lines are ignored. Keys are
@@ -89,13 +89,13 @@ private:
     bool help_ = false;
 };
 
-// The served n-gram row cache (8 M rows, ~3 GiB; deploy/strix-server.conf has the reason) - the server's default. The
+// The served n-gram row cache (8 M rows, ~3 GiB; deploy/fastasfuck-server.conf has the reason) - the server's default. The
 // library's own default (NgramTableRows::kDefaultCacheRows, 2^18) stays for tools and benches.
 constexpr int64_t kServedNgramCacheRows = 8388608;
 
-// strix_server's option table. models_dir: $STRIX_MODELS_DIR (else ~/models/strix-infer), under which the default
+// fastasfuck_server's option table. models_dir: $STRIX_MODELS_DIR (else ~/models/strix-infer), under which the default
 // paths live. Every default is the served value (the defaults are what a dedicated headless Strix Halo serving a
-// coding agent uses), and deploy/strix-server.conf lists the same values.
+// coding agent uses), and deploy/fastasfuck-server.conf lists the same values.
 std::vector<ConfigOption> strix_server_options(const std::string &models_dir);
 inline std::vector<ConfigOption> fastasfuck_server_options(const std::string &models_dir) {
     return strix_server_options(models_dir);

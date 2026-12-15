@@ -127,8 +127,7 @@ void send_anthropic_error(httplib::Response &res, int status, const std::string 
     else if (status == 503) res.set_header("x-should-retry", "true");
 }
 
-// A request the engine failed: the spent K/V generation budget is 503 with its own error type (the server is up
-// and serves the conversation its slot holds; a restart reclaims the budget), anything else 500 server_error.
+// A request the engine failed: KV pool exhaustion (kErrorKvBudget) is a retryable 503; anything else is 500 server_error.
 int engine_error_status(const GenerationResult &r) { return r.error_type == kErrorKvBudget ? 503 : 500; }
 std::string engine_error_type(const GenerationResult &r) { return r.error_type.empty() ? "server_error" : r.error_type; }
 
@@ -1924,18 +1923,15 @@ void HttpServer::routes() {
         const EngineStats s = engine_.stats();
         const std::string fatal = engine_.fatal_error();
         json::Value b = json::Value::object();
-        // After a GpuFatalError: 503 and the error, until the process exits (strix_server) or forever (no on_fatal).
+        // After a GpuFatalError: 503 and the error, until the process exits (fastasfuck_server) or forever (no on_fatal).
         if (!fatal.empty()) res.status = 503;
-        // The K/V generation budget (kv-generations): what is left of it, and "degraded" (HTTP 200 - the server
-        // is up and serves what its slots hold) once a slot's next switch would be refused, the shared parked
-        // budget is spent (switches then save copies), or a request was refused. Only a restart reclaims; the
-        // gauges in /metrics say the same over time.
+        // Health status ("ok" or "error" on fatal GPU failure) and "degraded" if startup adapted low-memory settings.
         b.set("status", json::Value::string(!fatal.empty() ? "error" : "ok"));
         if (!fatal.empty()) b.set("error", json::Value::string(fatal));
         if (!engine_.degraded().empty()) b.set("degraded", json::Value::string(engine_.degraded()));
         b.set("model", json::Value::string(cfg_.model_id));
         b.set("backend", json::Value::string(engine_.backend().describe()));
-        // Vision (Phase D): what the served engine can answer, not what the config asked for.
+        // Vision capability reported by the loaded engine.
         json::Value vis = json::Value::object();
         vis.set("enabled", json::Value::boolean(engine_.backend().has_vision()));
         b.set("vision", std::move(vis));

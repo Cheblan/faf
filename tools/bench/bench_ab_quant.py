@@ -20,12 +20,11 @@ import os
 import statistics
 import sys
 import time
-import urllib.request
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import STANDARD_PROMPTS, compute_sha256, summarize_series
+from common import STANDARD_PROMPTS, query_chat_nonstream, query_chat_stream, summarize_series
 
 
 WARMUP_LONG_PROMPT = (
@@ -36,165 +35,21 @@ WARMUP_LONG_PROMPT = (
 )
 
 
-def query_stream(
-    base_url: str,
-    model: str,
-    prompt: str,
-    max_tokens: int = 256,
-    temperature: float = 0.0,
-    seed: int = 2281488,
-    timeout: float = 180.0,
-) -> Dict[str, Any]:
-    """Streaming chat completion capturing timings, usage, strix MTP stats, ITLs, and SHA-256."""
-    url = f"{base_url.rstrip('/')}/v1/chat/completions"
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "top_p": 1.0,
-        "seed": seed,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-
-    t0 = time.time()
-    ttft_client_ms: Optional[float] = None
-    chunks: List[str] = []
-    chunk_times: List[float] = []
-    usage: Dict[str, Any] = {}
-    timings: Dict[str, Any] = {}
-    strix: Dict[str, Any] = {}
-
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8").strip()
-            if not line or not line.startswith("data: "):
-                continue
-            data_str = line[6:]
-            if data_str == "[DONE]":
-                break
-            try:
-                frame = json.loads(data_str)
-            except Exception:
-                continue
-
-            if frame.get("usage"):
-                usage = frame["usage"]
-            if frame.get("timings"):
-                timings = frame["timings"]
-            if frame.get("strix"):
-                strix = frame["strix"]
-
-            choices = frame.get("choices", [])
-            if not choices:
-                continue
-            delta = choices[0].get("delta", {})
-            piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
-            if piece:
-                now = time.time()
-                if ttft_client_ms is None:
-                    ttft_client_ms = (now - t0) * 1000.0
-                chunks.append(piece)
-                chunk_times.append(now)
-
-    wall_sec = time.time() - t0
-    full_text = "".join(chunks)
-    comp_tokens = int(usage.get("completion_tokens", len(chunk_times)) or len(chunk_times))
-    prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
-    cache_n = int(timings.get("cache_n", 0) or 0)
-    prompt_ms = float(timings.get("prompt_ms", 0.0) or 0.0)
-    pred_tps = float(timings.get("predicted_per_second", 0.0) or 0.0)
-    prefill_tps = float(timings.get("prompt_per_second", 0.0) or 0.0)
-
-    itls_ms = [(chunk_times[i] - chunk_times[i - 1]) * 1000.0 for i in range(1, len(chunk_times))]
-    if pred_tps <= 0.0 and wall_sec > 0.0 and comp_tokens > 1:
-        dec_s = wall_sec - ((ttft_client_ms or 0.0) / 1000.0)
-        pred_tps = (comp_tokens - 1) / dec_s if dec_s > 0.0 else comp_tokens / wall_sec
-
-    return {
-        "text": full_text,
-        "sha256": compute_sha256(full_text),
-        "prompt_tokens": prompt_tokens,
-        "tokens": comp_tokens,
-        "cache_n": cache_n,
-        "ttft_ms": prompt_ms if prompt_ms > 0.0 else (ttft_client_ms or 0.0),
-        "wall_sec": wall_sec,
-        "decode_tps": pred_tps,
-        "prefill_tps": prefill_tps,
-        "mtp_drafted": int(strix.get("mtp_drafted_tokens", 0) or 0),
-        "mtp_accepted": int(strix.get("mtp_accepted_tokens", 0) or 0),
-        "mtp_acc_rate": float(strix.get("mtp_acceptance_rate", 0.0) or 0.0),
-        "mtp_draft_calls": int(strix.get("mtp_draft_calls", 0) or 0),
-        "mtp_avg_draft_ms": float(strix.get("mtp_avg_draft_ms", 0.0) or 0.0),
-        "itls_ms": itls_ms,
-    }
-
-
-def query_nonstream(
-    base_url: str,
-    model: str,
-    prompt: str,
-    max_tokens: int = 5,
-    temperature: float = 0.0,
-    seed: int = 2281488,
-    timeout: float = 240.0,
-) -> Dict[str, Any]:
-    """Non-streaming completion used for prefill scaling and warmup."""
-    url = f"{base_url.rstrip('/')}/v1/chat/completions"
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "top_p": 1.0,
-        "seed": seed,
-        "stream": False,
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    t0 = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    wall_sec = time.time() - t0
-    usage = data.get("usage", {})
-    timings = data.get("timings", {})
-    strix = data.get("strix", {})
-    return {
-        "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
-        "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
-        "prompt_n": int(timings.get("prompt_n", 0) or 0),
-        "cache_n": int(timings.get("cache_n", 0) or 0),
-        "prompt_ms": float(timings.get("prompt_ms", 0.0) or 0.0),
-        "prefill_tps": float(timings.get("prompt_per_second", 0.0) or 0.0),
-        "pred_tps": float(timings.get("predicted_per_second", 0.0) or 0.0),
-        "wall_sec": wall_sec,
-        "mtp_acc_rate": float(strix.get("mtp_acceptance_rate", 0.0) or 0.0),
-    }
-
-
 def flush_slots(base_url: str, model: str, n_slots: int = 4) -> None:
     """Send n_slots concurrent 1-token unique requests to clear live in-slot KV state for sterile runs."""
     nonce = uuid.uuid4().hex[:8]
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_slots) as ex:
         futs = [
             ex.submit(
-                query_nonstream,
+                query_chat_nonstream,
                 base_url,
-                model,
                 f"reset slot {i} {nonce}",
                 1,
                 0.0,
                 2281488 + i,
                 60.0,
+                model,
+                1.0,
             )
             for i in range(n_slots)
         ]
@@ -204,8 +59,10 @@ def flush_slots(base_url: str, model: str, n_slots: int = 4) -> None:
 
 def run_untimed_warmup(base_url: str, model: str) -> None:
     print("\n[WARMUP] Ping + 64-tok untimed warmup (distinct from P1..P6)...")
-    r1 = query_nonstream(base_url, model, "ping", max_tokens=5, temperature=0.0, timeout=60.0)
-    r2 = query_nonstream(base_url, model, WARMUP_LONG_PROMPT, max_tokens=64, temperature=0.0, timeout=120.0)
+    r1 = query_chat_nonstream(base_url, "ping", max_tokens=5, temperature=0.0, timeout=60.0, model=model, top_p=1.0)
+    r2 = query_chat_nonstream(
+        base_url, WARMUP_LONG_PROMPT, max_tokens=64, temperature=0.0, timeout=120.0, model=model, top_p=1.0
+    )
     print(
         f"[WARMUP] Ping: {r1['prompt_tokens']}p/{r1['completion_tokens']}g | "
         f"Turn: {r2['prompt_tokens']}p/{r2['completion_tokens']}g ({r2['pred_tps']:.2f} tok/s, cache_n={r2['cache_n']}) [discarded]\n"
@@ -236,7 +93,9 @@ def run_solo_sterile(base_url: str, model: str, n_trials: int = 5) -> Dict[str, 
     for trial in range(1, n_trials + 1):
         flush_slots(base_url, model, n_slots=4)
         for pid, domain, prompt, max_tokens in STANDARD_PROMPTS:
-            r = query_stream(base_url, model, prompt, max_tokens=max_tokens, temperature=0.0, seed=2281488)
+            r = query_chat_stream(
+                base_url, prompt, max_tokens=max_tokens, temperature=0.0, seed=2281488, timeout=180.0, model=model, top_p=1.0
+            )
             if r["cache_n"] > 0:
                 nonzero_cache += 1
             st = per_pid[pid]
@@ -360,7 +219,7 @@ def run_multislot_4(base_url: str, model: str, n_trials: int = 3, n_slots: int =
         res_list: List[Dict[str, Any]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=n_slots) as ex:
             futs = [
-                ex.submit(query_stream, base_url, model, p[2], p[3], 0.6, seed_base + i)
+                ex.submit(query_chat_stream, base_url, p[2], p[3], 0.6, seed_base + i, 180.0, model, 1.0)
                 for i, p in enumerate(prompts)
             ]
             for f in concurrent.futures.as_completed(futs):
@@ -480,7 +339,9 @@ def run_prefill_short(base_url: str, model: str, repo_dir: str, n_trials: int = 
     for target_tok, label in [(4096, "4k"), (8192, "8k")]:
         cold_p = slice_prompt(corpus, target_tok, offset, f"cold_{uuid.uuid4().hex[:8]}")
         offset += 1
-        rc = query_nonstream(base_url, model, cold_p, max_tokens=5, temperature=0.0)
+        rc = query_chat_nonstream(
+            base_url, cold_p, max_tokens=5, temperature=0.0, timeout=240.0, model=model, top_p=1.0
+        )
         nonzero_cache = 1 if rc["cache_n"] > 0 else 0
         print(
             f"  {label} Cold Pass: {rc['prompt_tokens']} prompt ({rc['prompt_n']} evaluated, cache_n={rc['cache_n']}) -> "
@@ -492,7 +353,9 @@ def run_prefill_short(base_url: str, model: str, repo_dir: str, n_trials: int = 
         prompt_toks = rc["prompt_tokens"]
         for t in range(1, n_trials + 1):
             wp = slice_prompt(corpus, target_tok, offset, f"warm_{t}_{uuid.uuid4().hex[:8]}")
-            rw = query_nonstream(base_url, model, wp, max_tokens=5, temperature=0.0)
+            rw = query_chat_nonstream(
+                base_url, wp, max_tokens=5, temperature=0.0, timeout=240.0, model=model, top_p=1.0
+            )
             if rw["cache_n"] > 0:
                 nonzero_cache += 1
             prompt_toks = rw["prompt_tokens"]

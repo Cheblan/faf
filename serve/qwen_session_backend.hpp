@@ -1,7 +1,6 @@
 #pragma once
 
-// LmBackend on the real model: one Qwen4ExpSession (BF16 activations, WMMA prefill - the shipping settings) and one
-// Snapshot slot.
+// LmBackend on the real model: wraps a Session (BF16 activations, WMMA prefill) and Snapshot slots.
 
 #include "runtime/qwen4exp.hpp"
 #include "serve/engine.hpp"
@@ -24,7 +23,7 @@ public:
     // mtp_vocab: the draft's vocabulary (Session::set_mtp_vocab), 0 = the whole one.
     // precision: the kernel-step choices (runtime/qwen4exp.hpp PrecisionOptions; all exact by default).
     // kv: the attention layers' K/V cache format (runtime/qwen4exp.hpp KvFormat).
-    // n_seqs: conversations held at once (Qwen4ExpSession's slots).
+    // n_seqs: conversations held at once (Session's slots).
     // pool_capacity: shared KvPagePool capacity in tokens (0 = capacity * n_seqs).
     QwenSessionBackend(const Model &model, int64_t capacity, int64_t chunk, bool use_mtp = true,
                     int64_t mtp_vocab = 0, const PrecisionOptions &precision = {}, KvFormat kv = KvFormat::Act,
@@ -83,7 +82,7 @@ public:
                                   const LogitMasks *masks = nullptr) override {
         return rows_of(ids, n_logits, cands, n_valid, masks, true);
     }
-    // Vision (Phase D): the model carries the tower when it was built with a vision.faf; the image
+    // Vision: the model carries the tower when it was built with a vision.faf; the image
     // forward mirrors rows_of, with the block's triples set first (the session checks the continuation).
     bool has_vision() const override { return model_.has_vision(); }
     int64_t max_positions() const override { return model_.dims().max_positions(); }

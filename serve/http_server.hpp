@@ -47,7 +47,7 @@ struct ServerConfig {
     // the (retryable, x-should-retry) 408 goes out; inactivity per socket read, not total upload time (upstream #15:
     // httplib's 5 s default killed whole-history agent uploads over weak Wi-Fi with an empty, unlogged 400).
     int request_read_timeout_s = 30;
-    // Vision (Phase D): non-null when the server loaded with vision on - the image parts parse, preprocess
+    // Vision: non-null when the server loaded with vision on - the image parts parse, preprocess
     // (on the HTTP thread) and reach the engine; /health reports engine_.backend().has_vision().
     // vision_preprocess_limit (config vision-preprocess-limit): how many image preprocesses may run at once -
     // see vision::PreprocessGate (serve/vision_request.hpp).

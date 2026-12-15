@@ -2,6 +2,7 @@
 #include "serve/engine.hpp"
 #include "serve/prompt_cache.hpp"
 #include "serve/server_config.hpp"
+#include "tools/test_support.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -21,19 +22,8 @@ namespace {
 using namespace strix;
 namespace fs = std::filesystem;
 
-struct TempDir {
-    std::string path;
-    explicit TempDir(const std::string &tag) {
-        path = "/var/tmp/strix_test_pcache_" + tag + "_" + std::to_string((long long)::getpid());
-        std::error_code ec;
-        fs::remove_all(path, ec);
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        ::chmod(path.c_str(), 0755);
-        fs::remove_all(path, ec);
-    }
+struct TempDir : test_support::TempDir {
+    explicit TempDir(const std::string &tag) : test_support::TempDir("strix_test_pcache", tag) {}
 };
 
 std::vector<int32_t> make_tokens(int64_t n, int32_t seed = 100) {

@@ -139,7 +139,7 @@ void ServerSettings::load_file(const std::string &raw_path) {
         size_t i = 0;
         while (i < options_.size() && options_[i].name != key) ++i;
         STRIX_CHECK(i < options_.size(), where, ": unknown key '", key, "'",
-                    key.rfind("--", 0) == 0 ? " (keys are flag names without --)" : "", "; see strix_server --help");
+                    key.rfind("--", 0) == 0 ? " (keys are flag names without --)" : "", "; see fastasfuck_server --help");
         const size_t target_i = options_[i].alias_for.empty() ? i : index(options_[i].alias_for, "load_file");
         STRIX_CHECK(seen_at[target_i].empty(), where, ": duplicate key '", key, "', already set on line ", seen_at[target_i]);
         STRIX_CHECK(!value.empty(), where, ": ", key, " has an empty value; expected ", placeholder(options_[target_i].kind));
@@ -175,7 +175,7 @@ void ServerSettings::load(const std::vector<std::string> &args) {
             continue;
         }
         STRIX_CHECK(k.rfind("--", 0) == 0 && k.size() > 2, "command line: '", k,
-                    "' where an option was expected (--name value); see strix_server --help");
+                    "' where an option was expected (--name value); see fastasfuck_server --help");
         STRIX_CHECK(a + 1 < args.size(), "command line: ", k, " has no value");
         const std::string &v = args[++a];
         const std::string name = k.substr(2);
@@ -189,7 +189,7 @@ void ServerSettings::load(const std::vector<std::string> &args) {
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
         size_t i = 0;
         while (i < options_.size() && options_[i].name != name) ++i;
-        STRIX_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see strix_server --help");
+        STRIX_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see fastasfuck_server --help");
         const size_t target_i = options_[i].alias_for.empty() ? i : index(options_[i].alias_for, "load");
         STRIX_CHECK(!flagged[target_i], "command line: ", k, " given twice (or '", options_[target_i].name, "' already set)");
         validate(target_i, v, "command line");
@@ -265,7 +265,7 @@ std::string ServerSettings::usage(const std::string &program) const {
 
 std::string ServerSettings::render() const {
     std::ostringstream r;
-    r << "# strix_server effective settings; each line's source after the value\n";
+    r << "# fastasfuck_server effective settings; each line's source after the value\n";
     for (size_t i = 0; i < options_.size(); ++i) {
         if (!options_[i].alias_for.empty()) continue;
         r << options_[i].name << " = " << settings_[i].value << "  # " << settings_[i].source << '\n';
@@ -352,8 +352,8 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"kv-cache", K::Text, 0, 0, "q8",
          "attention K/V cache: q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes) or bf16"},
         {"mtp", K::OnOff, 0, 0, "on", "MTP drafting"},
-        // MTP defaults: chained drafts at margin 1.5 with a 65536-id draft vocabulary, 7 drafts (reasons in
-        // deploy/strix-server.conf).
+        // MTP defaults: chained drafts at margin 1.5 with mtp-vocab-filter, 7 drafts (reasons in
+        // deploy/fastasfuck-server.conf).
         {"mtp-draft", K::Int, 1, 15, "7", "MTP: most drafts per verify (the head chained)"},
         {"suffix-draft", K::OnOff, 0, 0, "on",
          "suffix drafting: verify the continuation of the context's longest earlier repeat when the MTP head's first "

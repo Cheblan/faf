@@ -28,7 +28,7 @@ std::string error_body(const std::string &message, const std::string &type, cons
 
 struct ChatRequest {
     json::Value messages, tools;  // tools: null unless a non-empty array that will be rendered
-    // Image parts (vision, Phase D; stream order, matching the template's single pads): parsed here (data
+    // Image parts (stream order, matching the template's single pads): parsed here (data
     // URLs only) when the server has vision - empty for text requests. vision off: image parts stay the
     // today's 400.
     std::vector<vision::ParsedImage> images;

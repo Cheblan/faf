@@ -2,6 +2,7 @@
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"
+#include "common/io.hpp"
 #include "formats/merge_plan.hpp"
 #include "formats/q4.hpp"
 #include "formats/q5.hpp"
@@ -225,16 +226,8 @@ public:
         STRIX_CHECK(off <= ti.byte_length && n <= ti.byte_length - off, "convert: read of '", name, "' bytes [", off,
                     ", ", off + n, ") outside its ", ti.byte_length);
         const int fd = fds_[it->second.first];
-        auto *p = static_cast<uint8_t *>(dst);
-        uint64_t at = ti.byte_offset + off;
-        size_t left = n;
-        while (left > 0) {
-            const ssize_t r = ::pread(fd, p, std::min<size_t>(left, 1u << 30), (off_t)at);
-            if (r < 0 && errno == EINTR) continue;
-            STRIX_CHECK(r > 0, "convert: pread of '", name, "' from '", files_[it->second.first]->path(), "' at ", at,
-                        " failed: ", r < 0 ? std::strerror(errno) : "unexpected end of file");
-            p += r, at += (uint64_t)r, left -= (size_t)r;
-        }
+        io::pread_all(fd, dst, n, ti.byte_offset + off,
+                      "convert: pread of '" + name + "' from '" + files_[it->second.first]->path() + "'");
         (void)::posix_fadvise(fd, (off_t)(ti.byte_offset + off), (off_t)n, POSIX_FADV_DONTNEED);
     }
     template <typename T> std::vector<T> read_all(const std::string &name) const {
@@ -365,16 +358,7 @@ private:
         STRIX_CHECK(ti.byte_length == expect_bytes, "convert --prebuilt: '", name, "' has ", ti.byte_length,
                     " bytes, expected ", expect_bytes);
         const int fd = fds_[it->second.first];
-        auto *p = static_cast<uint8_t *>(dst);
-        uint64_t at = ti.byte_offset;
-        size_t left = expect_bytes;
-        while (left > 0) {
-            const ssize_t r = ::pread(fd, p, std::min<size_t>(left, 1u << 30), (off_t)at);
-            if (r < 0 && errno == EINTR) continue;
-            STRIX_CHECK(r > 0, "convert --prebuilt: pread of '", name, "' failed: ",
-                        r < 0 ? std::strerror(errno) : "unexpected EOF");
-            p += r, at += (uint64_t)r, left -= (size_t)r;
-        }
+        io::pread_all(fd, dst, expect_bytes, ti.byte_offset, "convert --prebuilt: pread of '" + name + "'");
         (void)::posix_fadvise(fd, (off_t)ti.byte_offset, (off_t)expect_bytes, POSIX_FADV_DONTNEED);
     }
 

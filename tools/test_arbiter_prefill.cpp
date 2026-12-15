@@ -4,6 +4,7 @@
 
 #include "common/check.hpp"
 #include "serve/seq_backend.hpp"
+#include "tools/test_support.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -28,7 +29,7 @@ namespace {
 using namespace strix;
 using namespace std::chrono_literals;
 
-class FakeBackend : public LmBackend {
+class FakeBackend : public test_support::StubLmBackend {
 public:
     std::function<void(int seq)> on_forward, on_snapshot;
     std::function<void(size_t runs)> on_keep_batch;
@@ -38,21 +39,13 @@ public:
     int64_t capacity() const override { return 1 << 20; }
     int64_t max_chunk() const override { return 4096; }
     int64_t logits_row() const override { return 1; }
-    int64_t pos() const override { return 0; }
     void reset() override { broken = false; }
     void reset(int) override {}
-    std::vector<float> forward(const std::vector<int32_t> &, bool) override { return {}; }
-    void save_snapshot(int) override {}
+    using test_support::StubLmBackend::save_snapshot;
     void save_snapshot(int seq, int) override {
         if (on_snapshot) on_snapshot(seq);
     }
     Top2 forward_mtp_top2(int, int32_t, int64_t, float) override { return {}; }
-    int64_t snapshot_pos(int) const override { return -1; }
-    bool can_restore_snapshot(int) const override { return false; }
-    void restore_snapshot(int) override {}
-    void export_snapshot(int, HostBuffer &, int64_t) override {}
-    uint64_t snapshot_bytes(int, int64_t) const override { return 0; }
-    void import_state(const HostBuffer &, int64_t, int64_t) override {}
     std::string state_fingerprint() const override { return "fake"; }
     std::string describe() const override { return "fake"; }
     LogitRows forward_rows(int seq, const std::vector<int32_t> &, int64_t, bool, int64_t, const LogitMasks *) override {

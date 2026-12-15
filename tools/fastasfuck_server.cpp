@@ -1,9 +1,9 @@
-// strix-server: Qwen3.8-Flash-Next behind the OpenAI Chat Completions API. Loads the converted weights (the shipping
-// layout U - gdn_in - g128 unless --weights), the n-gram table and the tokenizer, then serves on --host:--port (default
-// 0.0.0.0:5300) until SIGINT / SIGTERM.
+// fastasfuck_server: Qwen3.8-Flash-Next and Qwen4-35B-A3B behind the OpenAI / Anthropic HTTP APIs. Loads the
+// converted weights, the n-gram table and the tokenizer, then serves on --host:--port (default 0.0.0.0:5300) until
+// SIGINT / SIGTERM.
 //
 // Settings (serve/server_config.hpp): `--config PATH` reads a key = value file
-// (deploy/strix-server.conf is the served one), `--name value` flags override it, `--print-config` prints the
+// (deploy/fastasfuck-server.conf is the served one), `--name value` flags override it, `--print-config` prints the
 // effective settings and exits, `--help` lists every option with its default and range.
 // Default paths are under $STRIX_MODELS_DIR (else ~/models/strix-infer).
 
@@ -79,7 +79,7 @@ void on_signal(int) {
 // Exit status after a GpuFatalError (the GPU context is lost): non-zero, so systemd's Restart=on-failure (or any
 // supervisor) starts a fresh process - the only recovery (upstream issue #6).
 constexpr int kExitGpuFatal = 3;
-// Exit status when the startup memory check refuses (low-memory = fail): deploy/strix-server.service names it in
+// Exit status when the startup memory check refuses (low-memory = fail): deploy/fastasfuck-server.service names it in
 // RestartPreventExitStatus - a restart would load the weights again only to refuse again.
 constexpr int kExitLowMemory = 4;
 

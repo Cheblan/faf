@@ -276,7 +276,7 @@ private:
     DeviceBuffer<float> inv_freq_;
 };
 
-// What strix_server does at load when MTP is on, shared so every tool that loads the model runs the served path: the Q4 draft head copy (Qwen4ExpModel::make_draft_head_q4, group 64) over the rows the drafts
+// What fastasfuck_server does at load when MTP is on, shared so every tool that loads the model runs the served path: the Q4 draft head copy (Qwen4ExpModel::make_draft_head_q4, group 64) over the rows the drafts
 // score - mtp_vocab rows, or the whole vocabulary when mtp_vocab is 0. Returns the rows copied. Throws (from
 // make_draft_head_q4) when the model has no MTP head or mtp_vocab is outside 0..vocab.
 int64_t make_served_mtp_draft_head(Qwen4ExpModel &model, int64_t mtp_vocab);
@@ -319,7 +319,7 @@ kernels::AttnPrecision parse_attention_precision(const std::string &v);
 // and the trunk's streams after the last position (the next MTP row's input). ~110 MiB on the target, allocated
 // once by Qwen4ExpSession::make_snapshot and reused.
 // The first bytes of an exported state (export_state / import_state): version, then the mRoPE position state.
-// Version 1 is the first layout that carries it; a blob without the header (version 0, before Phase A) is
+// Version 1 is the first layout that carries it; a blob without the header (version 0) is
 // refused - the prompt cache's disk entries from before it are comparison-only and get dropped, never guessed
 // at (no fallback path). The header carries the state's rope_delta, whether its prefix contained image rows,
 // and the continuation rule of row n plus the last (up to 3) rows' triples - the same rule Qwen4ExpSnapshot
@@ -342,12 +342,11 @@ struct Qwen4ExpStateHeader {
 static_assert(std::is_standard_layout_v<Qwen4ExpStateHeader> && std::is_trivially_copyable_v<Qwen4ExpStateHeader>,
               "the state header is memcpy'd as raw bytes");
 
-// mRoPE (vision Phase A): the interleaved-position state at the saved position - rope_delta and the
-// continuation rule, plus the last 3 rows' section triples (enough to continue a uniform text span, the only
-// resume point until image serving: mid-image resume isn't a thing yet). has_triples(): the prefix ran
-// interleaved; restore() refuses a saved position whose last rows were image rows (with today's serve there are
-// no interleaved sessions at all - set_positions has no caller until Phase B - so no served snapshot carries
-// triples).
+// mRoPE: the interleaved-position state at the saved position - rope_delta and the
+// continuation rule, plus the last 3 rows' section triples (enough to continue a uniform text span;
+// mid-image resume isn't supported). has_triples(): the prefix ran
+// interleaved; restore() refuses a saved position whose last rows were image rows (for text-only
+// sessions, set_positions is never called so snapshots carry no triples).
 struct Qwen4ExpSeqState;  // the per-conversation state (below); a snapshot belongs to one
 class Qwen4ExpSnapshot {
 public:
@@ -477,7 +476,7 @@ struct Qwen4ExpSeqState {
     // KvFormat::Q8 followed by their new K | V rows [T, 2 hkv hd]); and the verify's ids / size.
     std::vector<DeviceBuffer<uint8_t>> verify_in;
     std::vector<int32_t> verify_ids;
-    // The interleaved mRoPE position state (vision Phase A), per conversation: rope_delta /
+    // The interleaved mRoPE position state, per conversation: rope_delta /
     // history_ever_interleaved are the scalars; pos3_host holds the (t,h,w) triples of every row from the first
     // interleaved forward on (rows before it are uniform at rope_delta 0 - never stored), reaching to pos.
     // pending3 is set_positions' payload for this state's next forward. Never touched while no positions are
@@ -575,13 +574,13 @@ public:
     int64_t capacity() const { return capacity_; }
     int64_t max_tokens() const { return max_tokens_; }
 
-    // ---------------------------------------------------- interleaved mRoPE positions (the vision build plan step 3,
-    // Phase A). The trunk's rope is interleaved mRoPE: every row carries (t, h, w) section positions and pair j
+    // ---------------------------------------------------- interleaved mRoPE positions.
+    // The trunk's rope is interleaved mRoPE: every row carries (t, h, w) section positions and pair j
     // rotates with triple[j % 3] (kernels/rope.hpp MropePos). Text-only rows have all three sections equal and
     // need no per-row data - after an image block the text rows continue at (max position of the image span + 1),
     // which is a constant rope_delta = (continuation of the last row) - (sequence index of the next row) from
-    // then on. Until a caller sets positions (Phase B does, per image prompt) every session is text-only and
-    // this whole layer costs exactly nothing: no upload, the scalar kernels unchanged.
+    // then on. For text-only sessions where set_positions is not called,
+    // this whole layer costs nothing: no upload, the scalar kernels unchanged.
     //
     // pos3: 3 * rows host int64 (the (t,h,w) section positions of the next forward's rows, sequence order; not
     // sequence indices). Empty (the default of every text-only call) = today's scalar pos() + t path. The rows
@@ -622,8 +621,8 @@ public:
     void save(Qwen4ExpSnapshot &s);
     bool can_restore(const Qwen4ExpSnapshot &s) const;
     // throws unless can_restore(s); pos() = s.pos() after. An interleaved snapshot whose saved rows end inside an
-    // image span (has_triples, continuation != uniform) is refused: mid-image resume isn't a thing yet
-    // (vision Phase A); a snapshot ended after the image resumes at rope_delta as if it had
+    // image span (has_triples, continuation != uniform) is refused: mid-image resume isn't supported;
+    // a snapshot ended after the image resumes at rope_delta as if it had
     // always been scalar.
     void restore(const Qwen4ExpSnapshot &s);
 
@@ -986,7 +985,7 @@ private:
     int small_dedup_min_t_ = 2;
     int64_t grouped_min_t_ = kGroupedMinTokens;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
-    // ---------------------------------------- interleaved mRoPE (vision Phase A), per-state position data in
+    // ---------------------------------------- interleaved mRoPE, per-state position data in
     // Qwen4ExpSeqState; here the per-forward upload machinery (text-only forwards touch none of it - not one
     // byte uploaded, the cost is two int64 adds). The upload array covers a forward's block span
     // [4*(pos/4), pos+T): the jobs read it at an offset (their rows start at pos), qsa_block_keys needs the
@@ -1011,7 +1010,7 @@ private:
     // forward body (trunk + MTP parts, after its pending rows joined the history), by keep_verify_prefix and
     // by run_mtp; the scalar kernels' angle base gets rope_delta added by the callers.
     void prepare_positions(Qwen4ExpSeqState &sq, int64_t seq, int64_t n);
-    // ---------------------------------------- image forward (vision Phase B): the tower's scratch and the
+    // ---------------------------------------- image forward: the tower's scratch and the
     // one image's tower run + scatter. The scratch starts empty and only ever serves an image forward -
     // a text-only session allocates nothing for it (the text path stays byte-identical, upload_probe
     // included). Sized for the largest grid seen (grow-on-larger; a grid past the attention cap is

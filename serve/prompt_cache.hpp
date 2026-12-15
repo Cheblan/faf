@@ -137,7 +137,7 @@ public:
         double ram_watch_seconds = 1;
         uint64_t ram_watch_headroom = 1ull << 30;
         // Budget for eviction and idle writes; 0 = no limit. 32 GiB/h: the served value (reasons in
-        // deploy/strix-server.conf); the old 64 predates delta entries.
+        // deploy/fastasfuck-server.conf); the old 64 predates delta entries.
         double write_gib_per_hour = 32;
         uint64_t disk_free_margin = 32ull << 30;  // a write never leaves less free space on the cache's filesystem
         double shutdown_seconds = 40;       // the destructor's flush stops after this long
@@ -354,7 +354,7 @@ private:
     // An entry the RAM rule may send out of RAM: in RAM, not leaving already, and not being read (one queued for a
     // write counts - it leaves once written). make_room_locked's candidates; evictable_locked asks the same.
     static bool can_leave_ram(const Entry &e) { return e.in_ram() && !e.drop_ram && (e.readers == 0 || e.queued); }
-    // Something make_room_locked could still send out of RAM: a spare, a resume point, or an entry that can leave.
+    // Something make_room_locked could still send out of RAM: a spare or an entry that can leave.
     bool evictable_locked() const;
     uint64_t leaving_bytes_locked() const;             // RAM of evicted entries not yet written (on its way out)
     // The writer's margin watch (Options::ram_watch_seconds): the RAM rule, its buffers unmapped outside the lock.
