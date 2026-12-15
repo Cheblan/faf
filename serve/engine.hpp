@@ -510,6 +510,54 @@ constexpr const char *kThinkingStop =
 // tokenize as "engine" + ".cpp", so the dot never ends the tail).
 bool ends_sentence(std::string_view tail);
 
+// Could a message that stopped here be finished? The question the end-of-turn guard asks about the text channel, and
+// deliberately weaker than ends_sentence: a newline is where a heading still owes its section, so a turn ending on one
+// proves nothing. False only for tails a finished report cannot produce - a heading with nothing under it, a code span
+// opened and never closed, a comma / colon / open bracket where the sentence ran on, or the last characters of a tool
+// call the model wrote out instead of making. Everything else is taken at its word, because a veto spends a token the
+// model did not ask for and most answers do end on a code span, a table row or a bullet with no full stop. An empty or
+// white-space tail is a message with nothing unfinished in it: true.
+struct TailContext {
+    bool inside_fence = false;        // the text ends inside a ``` block it never closed
+    int heading_levels_above = 0;     // bit per level: a heading of that level on another line of the answer
+    int span_open = -1;               // a code span left open on the line it ends on; -1: judge it from the window
+    int heading_level = -1;           // level of the heading it ends on (0: another line); -1: read it from the tail
+    bool call_as_text = false;        // it ends on a tool call the model wrote out instead of making
+};
+
+// The state of the answer a parser has written so far, as the end-of-turn guard reads it. One place, because the
+// decode loop, the label on the response and the test must not disagree about what the parser was asked: counting
+// spans in the window instead of the line misread a closed span as an open one on 11 of 632 real answers.
+TailContext tail_context_of(const OutputParser &parser);
+
+// The last line of an answer that is not a way for an answer to end, named for the response and the counters. The
+// three whose name says the *shape* (`span`, `fence`, `hashes`) and the call are certain; `punctuation` and
+// `heading` are bets, and a short answer is left to finish itself on a bet.
+enum class TailRule : uint8_t { Finished, Span, Fence, Hashes, Call, Punctuation, Heading };
+const char *tail_rule_name(TailRule rule);  // "", "span", "fence", "hashes", "call", "punctuation", "heading"
+
+struct TailVerdict {
+    bool finished;          // true: the answer may stop here
+    bool certain;           // and when false: false whatever the answer's length, so no shortness floor applies
+    TailRule rule = TailRule::Finished;  // which of them, for the label and the counter
+};
+
+TailVerdict ends_where(std::string_view tail, TailContext ctx = {});
+// ends_where().finished, for a caller that only wants the answer.
+bool ends_message(std::string_view tail, TailContext ctx = {});
+
+// What the text guard decides about the answer a parser has written so far - the whole decision, in one place, so
+// the decode loop, the label on the response and tools/check_text_end_guard.cpp cannot disagree about it.
+struct TailDecision {
+    TailVerdict tail;
+    int64_t floor = 0;      // how much answer this tail waits for: 16 for a shape, 256 for a bet
+    bool vetoable = false;  // and an end of turn sampled here is refused: long enough, and grown since the last veto
+};
+// `chars` is OutputParser::content_chars() (non-white-space characters of the answer), `veto_at` where the answer
+// stood at the previous veto (-1: none), `vetoes` how many the turn spent. The channel and the grammar are the
+// caller's business: the guard runs in the text channel, never under a response_format grammar.
+TailDecision text_end_guard(const OutputParser &parser, int64_t chars, int64_t veto_at, int64_t vetoes);
+
 // What the engine feeds ahead of a tool call begun inside the think block (Engine::Options::think_close_on_call):
 // the template's think close; the newline before it is the model's own.
 constexpr const char *kThinkCloseBeforeCall = "</think>\n\n";
@@ -582,6 +630,16 @@ struct GenerationResult {
     int64_t decode_forwards = 0, fed_tokens = 0;
     int64_t tool_calls = 0;       // tool calls in the answer
     bool dropped_partial_call = false;
+    // The answer ends on a tool call it wrote out as text instead of making: the tool did not run, the model waits
+    // for a result, and the client would otherwise read the turn as finished (serve/output_parser.hpp).
+    bool ends_on_written_call = false;
+    // What the answer's last line was when it was handed over, if that line is one an answer cannot end on
+    // (serve/engine.cpp::ends_where). Reported on the response as `strix.cut_tail` and counted per shape.
+    // The guard's veto is only available where the model *asked* to stop and could be refused: a request that spent
+    // its budget, or one a provider cut, reaches the client with the same hole in the text and no signal at all.
+    // A client that can send a turn asks; the label is what makes asking possible.
+    TailRule cut_tail = TailRule::Finished;
+    bool cut_tail_certain = false;  // and a shape no answer ends on, not the guard's bet about a comma
     int64_t malformed_tool_calls = 0;  // streamed calls that went out but weren't well-formed (OutputParser)
     // The stop string that ended the answer (OutputParser::stop_sequence); empty when none did - finish_reason stop
     // is then the end-of-turn token.
@@ -590,6 +648,7 @@ struct GenerationResult {
     bool thinking_budget_hit = false;  // the engine closed the think block (kThinkingStop was fed)
     int64_t think_nudges = 0;          // thinking nudges fed (serve/think_nudge.hpp)
     int64_t think_end_blocked = 0;     // rows where the guard took out an end of turn that was the top token
+    int64_t text_end_blocked = 0;      // the same, in the text channel, where the message could not have ended yet
     int64_t think_closed_for_call = 0;  // think blocks closed ahead of a tool call begun inside them (think_close_on_call)
     std::vector<PeerOverlap> concurrent_peers;  // other slots active during this request's turn
     int64_t shared_prefill_chunks = 0;          // prefill chunks clamped to shared_chunk due to decoding peers
@@ -634,6 +693,12 @@ struct EngineStats {
     int64_t arbiter_verify_batches = 0, arbiter_verify_runs = 0;
     int64_t think_nudges = 0;  // thinking nudges fed
     int64_t think_end_blocked = 0;  // GenerationResult::think_end_blocked, summed
+    int64_t text_end_blocked = 0;   // GenerationResult::text_end_blocked, summed
+    int64_t written_tool_calls = 0;  // GenerationResult::ends_on_written_call, summed
+    // Answers handed over on each refused tail (Engine::run, whatever ended the turn): -1 is not a shape, it is
+    // "the guard vetoed and the model fixed it", which never reaches here.
+    int64_t cut_tail_span = 0, cut_tail_fence = 0, cut_tail_hashes = 0, cut_tail_call = 0, cut_tail_punctuation = 0,
+            cut_tail_heading = 0;
     int64_t think_closed_for_call = 0;  // GenerationResult::think_closed_for_call, summed
     // The time contract (all measured; the phases run back to back, so it sums exactly):
     //   ttft = queue + cache_load + vision + prefill   (a request's first token, from its enqueue)
@@ -756,6 +821,12 @@ public:
         // The think-block guard (config think-end-guard): <|im_end|> / <|endoftext|> are never sampled while the think
         // block or a tool call is open (ban_tokens). Off only for like-for-like comparisons with engines that don't have it.
         bool think_end_guard = true;
+        // The text-channel guard (config text-end-guard): an end of turn is never sampled while the message the
+        // model has written could not be finished (ends_message) and no tool call has gone out. This is the case the
+        // think guard cannot see - the model writes "### 7", reaches for <|im_end|>, and the client gets a report with
+        // six sections missing and finish_reason "stop". Off only for like-for-like comparisons with engines that
+        // don't have it.
+        bool text_end_guard = true;
         // OutputParser::Config::literal_tags (config literal-tags): a tag not right after a newline is text.
         bool literal_tags = true;
         // Called once, on the worker thread, after a request failed with GpuFatalError (the GPU context is lost, every

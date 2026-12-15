@@ -423,8 +423,20 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "the thinking nudge into a think block going in circles (serve/think_nudge.hpp); off for like-for-like comparisons"},
         {"think-end-guard", K::OnOff, 0, 0, "on",
          "no end of turn while the think block or a tool call is open (Engine::Options::think_end_guard); off for like-for-like comparisons"},
+        {"text-end-guard", K::OnOff, 0, 0, "on",
+         "no end of turn in the text while the answer could not have ended there - a heading whose siblings already "
+         "have bodies, an inline code span or a ``` block left open, a sentence cut at a comma or a bracket, or a "
+         "tool call the answer wrote out instead of making (Engine::Options::text_end_guard, "
+         "serve/engine.cpp::ends_where); from 256 characters of answer, from 16 for a shape no prose ends on, at most "
+         "4 vetoes a turn and only while the "
+         "text keeps growing, never under a response_format grammar, so a model that really finished can still stop; "
+         "a written-out call is labelled too (strix.written_tool_call, strix_agg_written_tool_calls_total), because "
+         "denied its end of turn the model writes nothing new; off for like-for-like comparisons"},
         {"literal-tags", K::AutoOnOff, 0, 0, "auto",
-         "a </think> / <tool_call> / </tool_call> token not right after a newline is text (OutputParser::Config::literal_tags): auto (the model's own: off on Qwen4-35B-A3B, which emits </think><tool_call> without a newline; on on Qwen 3.8 Flash Next), on, off"},
+         "a </think> / <tool_call> / </tool_call> token not right after a newline is text, and one right after a "
+         "newline but inside a ``` block the answer has not closed is text too (OutputParser::Config::literal_tags): "
+         "auto (the model's own: off on Qwen4-35B-A3B, which emits </think><tool_call> without a newline; on on Qwen "
+         "3.8 Flash Next), on, off"},
         {"think-close-on-call", K::OnOff, 0, 0, "on",
          "a tool call begun inside the think block gets </think> fed ahead of it, so it runs (Engine::Options::think_close_on_call); off for like-for-like comparisons"},
         {"think-nudge-rate", K::Number, 0.01, 1, "0.25",

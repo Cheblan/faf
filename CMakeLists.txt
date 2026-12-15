@@ -348,6 +348,7 @@ add_custom_target(tools DEPENDS
 
 add_custom_target(tests DEPENDS
     check_stream_calls
+    check_text_end_guard
     test_log
     test_online_mtp_lut
     test_leviathan_sampler

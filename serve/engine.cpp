@@ -50,6 +50,133 @@ bool ends_sentence(std::string_view tail) {
     return std::isalpha(before) || before == ')' || before == '`' || before == '"' || before == '\'' || before >= 0x80;
 }
 
+// Is a code span left open on this line? `span_open_at` is what the parser says when it holds the line (-1: it was
+// not asked, or the answer ended on a line break and the window is all there is). The parser is the authority, and
+// the reason it exists: the window keeps 512 bytes, a finished answer's last line was measured at up to 1855, and
+// cutting that line in half counted a closed span as an open one - 11 false vetoes in 632 real finished turns.
+//
+// CommonMark closes a span with a backtick run of the SAME length, so a line is not balanced because it has an even
+// number of backticks: "``" is one span left open, "`a` `` " is one left open too. Runs are matched by length.
+bool span_left_open(std::string_view line, int known) {
+    if (known >= 0) return known != 0;
+    uint8_t open[8] = {};  // the run lengths waiting for a run of the same length (cap: see the comment below)
+    size_t n = 0;
+    size_t run = 0;
+    bool head = true;  // nothing but ticks and white space so far: a run here of three or more is a fence marker
+    const auto close_one = [&](uint8_t len) {
+        for (size_t i = 0; i < n; ++i)
+            if (open[i] == len) {
+                open[i] = open[--n];
+                return true;
+            }
+        return false;
+    };
+    const auto flush = [&]() {
+        if (!run) return;
+        const uint8_t len = (uint8_t) std::min<size_t>(run, 255);
+        if (!(head && len >= 3) && !close_one(len) && n < sizeof open) open[n++] = len;  // full: an odd line stays odd
+        run = 0;
+    };
+    for (const char ch : line) {
+        if (ch == '`') {
+            ++run;
+            continue;
+        }
+        flush();
+        if (ch != ' ' && ch != '\t') head = false;
+    }
+    flush();
+    return n > 0 || run > 0;  // a run the line ended inside is exactly the cut this rule is for
+}
+
+TailVerdict ends_where(std::string_view tail, TailContext ctx) {
+    size_t b = tail.size();
+    while (b > 0 && (unsigned char)tail[b - 1] <= ' ') --b;  // white space is not part of the last line
+    if (b == 0) return {true, false};  // nothing written yet: there is no half a sentence here to keep open
+    if (ctx.inside_fence) return {false, true, TailRule::Fence};  // an answer does not end inside a block it left open
+    // it ends on a call the model wrote out: it waits for a result, not a period
+    if (ctx.call_as_text) return {false, true, TailRule::Call};
+    const size_t nl = tail.rfind('\n', b - 1);
+    const std::string_view line = nl == std::string_view::npos ? tail.substr(0, b) : tail.substr(nl + 1, b - nl - 1);
+    switch (line[line.size() - 1]) {
+        // No ';': a finished answer can be one statement (`free(p);`, `SELECT * FROM users;`), and a tail that ends on
+        // one is code, not a sentence the stream cut short. A ':' is not certain either: 1598 of the 2165 short
+        // answers in the local logs ended on one before a tool call ("Fixing them:"), which is a finished intent.
+        case ',': case ':': case '(': case '[': case '{': return {false, false, TailRule::Punctuation};  // it ran on
+        default: break;
+    }
+    // A code span the stream stopped inside. The parser's count of the line is the one to trust: the window keeps 512
+    // bytes, a finished answer's last line was measured at up to 1855, and cutting that line in half counted the ticks
+    // of a span the model had closed as one it left open - 11 false vetoes in 632 real finished turns. Without parser
+    // state the window has to do it, where a line of nothing but ticks is fence markup rather than a span.
+    if (span_left_open(line, ctx.span_open)) return {false, true, TailRule::Span};  // a span nobody closed
+    // A run of hashes with nothing after it is a heading the stream stopped writing ("### 13. Open Risks" cut after
+    // its first token, which a capped veto run reached). No answer ends on hashes alone, and unlike the sibling test
+    // this needs no context: it is unfinished whatever came before.
+    size_t i = 0;
+    while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;  // CommonMark allows up to 3 spaces
+    size_t hashes = 0;
+    while (i + hashes < line.size() && line[i + hashes] == '#') ++hashes;
+    if (hashes >= 1 && hashes <= 6 && i + hashes == line.size()) return {false, true, TailRule::Hashes};
+    // One rule, shared with the parser that counts the lines (OutputParser::heading_level): the guard would
+    // otherwise disagree with the counter it reads about what a heading is. The level comes from the parser where it
+    // was asked - the window's line can be the tail of a heading longer than 512 bytes, whose hashes are gone.
+    const int level = ctx.heading_level >= 0 ? ctx.heading_level : OutputParser::heading_level(line);
+    if (level == 0) return {true, false};  // not a heading: a finished answer
+    // A heading with nothing under it is unfinished only in a document that already has a sibling at its level:
+    // "#### 18" is how every GSM8K answer ends, and guarding that shape is how another engine lost its maths scores
+    // (Halogen 0.18.16). The first heading of a level may legitimately be the last line of the answer, and a short
+    // answer that ends on one is a table of contents, not a report the stream abandoned.
+    const bool first_of_level = (ctx.heading_levels_above & (1 << (level - 1))) == 0;
+    return {first_of_level, false, first_of_level ? TailRule::Finished : TailRule::Heading};
+}
+
+bool ends_message(std::string_view tail, TailContext ctx) { return ends_where(tail, ctx).finished; }
+
+// How many times the text guard may veto one turn, and how much text must be there before the first. A veto is not a
+// free "keep going": denied its end of turn at an answer it meant to finish, this model writes the next best token,
+// which was measured to be a stray ``` `, a stray `}`, a run of `;`, or its last line again - so the guard waits
+// until the answer is long enough that a missing tail is worth that risk, and stops early when vetoing stops buying
+// anything (see the progress test in the decode loop's guard).
+constexpr int64_t kTextEndBlocks = 4;
+constexpr int64_t kTextEndMinChars = 256;
+// How much text a *certain* shape waits for: enough that there is an answer to keep open at all. The floor above is
+// what let a 29-character answer end on an unclosed code span (`... the final `) with the model meaning to name a
+// control token in it: the shape was known, the length was not enough to spend a veto on it.
+constexpr int64_t kTextEndCertainChars = 16;
+
+TailDecision text_end_guard(const OutputParser &parser, int64_t chars, int64_t veto_at, int64_t vetoes) {
+    TailDecision d;
+    d.tail = ends_where(parser.content_tail(), tail_context_of(parser));
+    d.floor = d.tail.certain ? kTextEndCertainChars : kTextEndMinChars;
+    // A veto is spent on text written since the last one: a model that answers with its end of turn again has said
+    // its piece, and the cap on vetoes per turn bounds the rest (the decode loop's `text_veto_at`).
+    d.vetoable = !d.tail.finished && chars >= d.floor && chars > veto_at && vetoes < kTextEndBlocks;
+    return d;
+}
+
+TailContext tail_context_of(const OutputParser &parser) {
+    return {parser.in_fence(), parser.heading_levels_above(), parser.content_line_span_open() ? 1 : 0,
+            parser.ending_heading_level(), parser.call_written_as_text() || parser.written_call_open()};
+}
+
+// The same verdict for the caller that finishes a turn and has to say what its last line was. Two answers end on
+// "span": the one the guard rescued, and the one whose budget ran out first - and a client can only ask about the
+// second if the response carries it.
+const char *tail_rule_name(TailRule rule) {
+    switch (rule) {
+        case TailRule::Span: return "span";
+        case TailRule::Fence: return "fence";
+        case TailRule::Hashes: return "hashes";
+        case TailRule::Call: return "call";
+        case TailRule::Punctuation: return "punctuation";
+        case TailRule::Heading: return "heading";
+        case TailRule::Finished: break;
+    }
+    return "";
+}
+
+
 Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     : be_(backend),
       tok_(tok),
@@ -1089,6 +1216,17 @@ void Engine::run(Job &job, Slot &sl) {
             sl.mtp_drafted += res.mtp_drafted_tokens;
             stats_.think_nudges += res.think_nudges;
             stats_.think_end_blocked += res.think_end_blocked;
+            stats_.text_end_blocked += res.text_end_blocked;
+            stats_.written_tool_calls += res.ends_on_written_call ? 1 : 0;
+            switch (res.cut_tail) {
+                case TailRule::Span: ++stats_.cut_tail_span; break;
+                case TailRule::Fence: ++stats_.cut_tail_fence; break;
+                case TailRule::Hashes: ++stats_.cut_tail_hashes; break;
+                case TailRule::Call: ++stats_.cut_tail_call; break;
+                case TailRule::Punctuation: ++stats_.cut_tail_punctuation; break;
+                case TailRule::Heading: ++stats_.cut_tail_heading; break;
+                case TailRule::Finished: break;
+            }
             stats_.think_closed_for_call += res.think_closed_for_call;
             stats_.mtp_accepted_tokens += res.mtp_accepted_tokens;
             sl.mtp_accepted += res.mtp_accepted_tokens;
@@ -1400,9 +1538,31 @@ void Engine::run(Job &job, Slot &sl) {
         // <|im_end|> when it means to name a tag in inline code (`</tool_call>`) or in code it writes into a call
         // (`id_of("<|im_end|>")`), ending the turn mid thought or mid call.
         const std::vector<int32_t> end_ids{im_end_, eot_};
+        // Where the text stood at the last veto (-1: none yet): the guard spends another only on text written since.
+        int64_t text_veto_at = -1;
         const auto guard = [&](LogitRows &rows, int64_t r) {
             if (options_.think_end_guard && (parser.in_reasoning() || parser.in_call()) && ban_tokens(rows, r, end_ids))
                 ++res.think_end_blocked;
+            // The same mistake in the channel the answer is written in: the turn ends because an end of turn was the
+            // top token after `### 7`, and the client reads six missing sections as a finished answer. Never while a
+            // call is open (the guard above owns that), never once one went out (a turn that called something is
+            // over, however its last sentence looked), never under a response_format grammar (which owns the
+            // structure - and whose end-of-generation mask llama.cpp refuses to combine with a ban, see
+            // common/sampling.cpp), never in an answer too short for a missing tail to be worth a stray token, and
+            // never twice in a row on the same text: a model that answers a veto with white space or nothing at all
+            // has said its piece, so the next one is refused and the cap bounds the rest.
+            // A call written out instead of made is a tail no rule about prose recognises, and the model is waiting
+            // for a result that nothing will send. It is vetoed like any other armed tail - measured: denied its end
+            // of turn, it wrote nothing new - and the turn is labelled as well, which is the part a client can act on
+            // (res.ends_on_written_call, serve/openai.cpp).
+            if (options_.text_end_guard && !so && parser.in_content()) {
+                const TailDecision d = text_end_guard(parser, parser.content_chars(), text_veto_at,
+                                                       res.text_end_blocked);
+                if (d.vetoable && ban_tokens(rows, r, end_ids)) {
+                    ++res.text_end_blocked;
+                    text_veto_at = parser.content_chars();
+                }
+            }
             if (!req.parallel_tool_calls && (parser.tool_calls() + parser.malformed_calls()) >= 1 && !parser.in_call())
                 ban_tokens(rows, r, {call_begin_});
         };
@@ -2260,6 +2420,26 @@ void Engine::run(Job &job, Slot &sl) {
         if (!events.empty()) sink.on_events(events);
         res.reasoning_tokens = parser.reasoning_tokens();
         res.dropped_partial_call = parser.dropped_partial_call();
+        // The call the model wrote as prose instead of making, if its answer ends on it: the tool did not run and the
+        // model is still waiting for its result. Rescued from the parser's markup watch, which saw the tags where a
+        // newline was missing (Config::literal_tags) and kept them as text.
+        res.ends_on_written_call = parser.call_written_as_text() || parser.written_call_open();
+        // How the answer stands as it is handed over, whether or not the guard was allowed to act on it: the same
+        // verdict the veto would have used, read once at the end. A turn that spent its budget never samples an end
+        // of turn to refuse, so this label is the only thing that tells a client the text has a hole in it.
+        {
+            const TailVerdict end = ends_where(parser.content_tail(), tail_context_of(parser));
+            res.cut_tail = end.finished ? TailRule::Finished : end.rule;
+            res.cut_tail_certain = !end.finished && end.certain;
+            if (res.cut_tail_certain && reason != "stop")
+                slog_event(LogLevel::Warning, "guard", "the answer was handed over on a tail no answer ends on (%s), "
+                           "and the turn did not end where it could be refused (%s)",
+                           tail_rule_name(res.cut_tail), reason.c_str());
+        }
+        if (res.ends_on_written_call)
+            slog_event(LogLevel::Warning, "tools", "the answer ends on a tool call it wrote out as text: no call was "
+                       "sent, and the model is waiting for a result that cannot come (a tag with no newline before "
+                       "it is text - Config::literal_tags)");
         res.malformed_tool_calls = parser.malformed_calls();
         res.stop_sequence = parser.stop_sequence();
         res.decode_ms = (t_dec_end - t_first) * 1e3;
@@ -2273,6 +2453,10 @@ void Engine::run(Job &job, Slot &sl) {
         if (res.think_end_blocked > 0 && log_enabled(LogLevel::Debug))
             slog_event(LogLevel::Debug, "guard", "end of turn blocked inside the think block or a tool call %s time%s "
                        "(it was the top token)", fmt_n(res.think_end_blocked).c_str(), res.think_end_blocked == 1 ? "" : "s");
+        if (res.text_end_blocked > 0 && log_enabled(LogLevel::Debug))
+            slog_event(LogLevel::Debug, "guard", "end of turn blocked in the text %s time%s (the message could not "
+                       "have ended there: a heading, an open code span, or a sentence cut at a comma)",
+                       fmt_n(res.text_end_blocked).c_str(), res.text_end_blocked == 1 ? "" : "s");
         // The dispatcher's user-turn routing, set before the response goes out: a client rewriting the last user
         // message sends its next turn while the export below still runs, and waits for this slot (exporting) or
         // resumes on it after (user_pos). Only a fresh kUserSlot snapshot at this turn's ust counts: can_restore
