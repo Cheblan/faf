@@ -595,11 +595,11 @@ struct TailContext {
     bool call_as_text = false;        // it ends on a tool call the model wrote out instead of making
 };
 
-// The tails an answer cannot legitimately end on (serve/engine.cpp), and whether the shape is proof on its own.
-// `certain` is a shape no prose ends on whatever its length - a ``` block left open, an inline span left open, a run
-// of hashes with nothing after it, a call written out instead of made. The rest (a comma where the sentence ran on, a
-// heading whose siblings already have bodies) is a bet, and a bet about a short answer is not worth a stray token:
-// measured on 2188 short answers, none ended on a certain shape except the one the guard let through at 29 characters.
+// The state of the answer a parser has written so far, as the end-of-turn guard reads it. One place, because the
+// decode loop, the label on the response and the test must not disagree about what the parser was asked: counting
+// spans in the window instead of the line misread a closed span as an open one on 11 of 632 real answers.
+TailContext tail_context_of(const OutputParser &parser);
+
 // The last line of an answer that is not a way for an answer to end, named for the response and the counters. The
 // three whose name says the *shape* (`span`, `fence`, `hashes`) and the call are certain; `punctuation` and
 // `heading` are bets, and a short answer is left to finish itself on a bet.
@@ -615,6 +615,19 @@ struct TailVerdict {
 TailVerdict ends_where(std::string_view tail, TailContext ctx = {});
 // ends_where().finished, for a caller that only wants the answer.
 bool ends_message(std::string_view tail, TailContext ctx = {});
+
+// What the text guard decides about the answer a parser has written so far - the whole decision, in one place, so
+// the decode loop, the label on the response and tools/check_text_end_guard.cpp cannot disagree about it.
+struct TailDecision {
+    TailVerdict tail;
+    int64_t floor = 0;      // how much answer this tail waits for: 16 for a shape, 256 for a bet
+    bool vetoable = false;  // and an end of turn sampled here is refused: long enough, and grown since the last veto
+};
+// `chars` is OutputParser::content_chars() (non-white-space characters of the answer), `veto_at` where the answer
+// stood at the previous veto (-1: none), `vetoes` how many the turn spent. The channel and the grammar are the
+// caller's business: the guard runs in the text channel, never under a response_format grammar.
+TailDecision text_end_guard(const OutputParser &parser, int64_t chars, int64_t veto_at, int64_t vetoes);
+
 // What the engine feeds ahead of a tool call begun inside the think block (Engine::Options::think_close_on_call):
 // the template's think close; the newline before it is the model's own.
 constexpr const char *kThinkCloseBeforeCall = "</think>\n\n";

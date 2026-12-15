@@ -133,6 +133,33 @@ TailVerdict ends_where(std::string_view tail, TailContext ctx) {
 
 bool ends_message(std::string_view tail, TailContext ctx) { return ends_where(tail, ctx).finished; }
 
+// How many times the text guard may veto one turn, and how much text must be there before the first. A veto is not a
+// free "keep going": denied its end of turn at an answer it meant to finish, this model writes the next best token,
+// which was measured to be a stray ``` `, a stray `}`, a run of `;`, or its last line again - so the guard waits
+// until the answer is long enough that a missing tail is worth that risk, and stops early when vetoing stops buying
+// anything (see the progress test in the decode loop's guard).
+constexpr int64_t kTextEndBlocks = 4;
+constexpr int64_t kTextEndMinChars = 256;
+// How much text a *certain* shape waits for: enough that there is an answer to keep open at all. The floor above is
+// what let a 29-character answer end on an unclosed code span (`... the final `) with the model meaning to name a
+// control token in it: the shape was known, the length was not enough to spend a veto on it.
+constexpr int64_t kTextEndCertainChars = 16;
+
+TailDecision text_end_guard(const OutputParser &parser, int64_t chars, int64_t veto_at, int64_t vetoes) {
+    TailDecision d;
+    d.tail = ends_where(parser.content_tail(), tail_context_of(parser));
+    d.floor = d.tail.certain ? kTextEndCertainChars : kTextEndMinChars;
+    // A veto is spent on text written since the last one: a model that answers with its end of turn again has said
+    // its piece, and the cap on vetoes per turn bounds the rest (the decode loop's `text_veto_at`).
+    d.vetoable = !d.tail.finished && chars >= d.floor && chars > veto_at && vetoes < kTextEndBlocks;
+    return d;
+}
+
+TailContext tail_context_of(const OutputParser &parser) {
+    return {parser.in_fence(), parser.heading_levels_above(), parser.content_line_ticks(),
+            parser.ending_heading_level(), parser.call_written_as_text() || parser.written_call_open()};
+}
+
 // The same verdict for the caller that finishes a turn and has to say what its last line was. Two answers end on
 // "span": the one the guard rescued, and the one whose budget ran out first - and a client can only ask about the
 // second if the response carries it.
@@ -149,17 +176,6 @@ const char *tail_rule_name(TailRule rule) {
     return "";
 }
 
-// How many times the text guard may veto one turn, and how much text must be there before the first. A veto is not a
-// free "keep going": denied its end of turn at an answer it meant to finish, this model writes the next best token,
-// which was measured to be a stray ``` `, a stray `}`, a run of `;`, or its last line again - so the guard waits
-// until the answer is long enough that a missing tail is worth that risk, and stops early when vetoing stops buying
-// anything (see the progress test in the decode loop's guard).
-constexpr int64_t kTextEndBlocks = 4;
-constexpr int64_t kTextEndMinChars = 256;
-// How much text a *certain* shape waits for: enough that there is an answer to keep open at all. The floor above is
-// what let a 29-character answer end on an unclosed code span (`... the final `) with the model meaning to name a
-// control token in it: the shape was known, the length was not enough to spend a veto on it.
-constexpr int64_t kTextEndCertainChars = 16;
 
 Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     : be_(backend),
@@ -1778,22 +1794,12 @@ void Engine::run(Job &job, Slot &sl) {
             // for a result that nothing will send. It is vetoed like any other armed tail - measured: denied its end
             // of turn, it wrote nothing new - and the turn is labelled as well, which is the part a client can act on
             // (res.ends_on_written_call, serve/openai.cpp).
-            const bool call_as_text = parser.call_written_as_text() || parser.written_call_open();
-            const int64_t chars = parser.content_chars();
-            if (options_.text_end_guard && !so && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
-                chars > text_veto_at && chars >= kTextEndCertainChars &&
-                parser.tool_calls() + parser.malformed_calls() == 0) {
-                const TailVerdict tail = ends_where(parser.content_tail(), {parser.in_fence(),
-                                                                             parser.heading_levels_above(),
-                                                                             parser.content_line_ticks(),
-                                                                             parser.ending_heading_level(),
-                                                                             call_as_text});
-                // A shape no answer ends on is judged on its own; a comma or a heading's sibling is a bet, and a bet
-                // about a short answer is not worth the token it spends.
-                if (!tail.finished && chars >= (tail.certain ? kTextEndCertainChars : kTextEndMinChars) &&
-                    ban_tokens(rows, r, end_ids)) {
+            if (options_.text_end_guard && !so && parser.in_content()) {
+                const TailDecision d = text_end_guard(parser, parser.content_chars(), text_veto_at,
+                                                       res.text_end_blocked);
+                if (d.vetoable && ban_tokens(rows, r, end_ids)) {
                     ++res.text_end_blocked;
-                    text_veto_at = chars;
+                    text_veto_at = parser.content_chars();
                 }
             }
             if (!req.parallel_tool_calls && (parser.tool_calls() + parser.malformed_calls()) >= 1 && !parser.in_call())
@@ -2512,10 +2518,7 @@ void Engine::run(Job &job, Slot &sl) {
         // verdict the veto would have used, read once at the end. A turn that spent its budget never samples an end
         // of turn to refuse, so this label is the only thing that tells a client the text has a hole in it.
         {
-            const TailVerdict end = ends_where(parser.content_tail(), {parser.in_fence(), parser.heading_levels_above(),
-                                                                       parser.content_line_ticks(),
-                                                                       parser.ending_heading_level(),
-                                                                       res.ends_on_written_call});
+            const TailVerdict end = ends_where(parser.content_tail(), tail_context_of(parser));
             res.cut_tail = end.finished ? TailRule::Finished : end.rule;
             res.cut_tail_certain = !end.finished && end.certain;
             if (res.cut_tail_certain && reason != "stop")

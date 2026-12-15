@@ -288,6 +288,10 @@ target_link_libraries(strix_serve_model PUBLIC strix_serve strix_model)
 add_executable(check_stream_calls tools/check_stream_calls.cpp)
 target_link_libraries(check_stream_calls PRIVATE strix_serve)
 
+# check_text_end_guard <tokenizer.json>: the end-of-turn guard's cases, host only (tools/check_text_end_guard.cpp).
+add_executable(check_text_end_guard tools/check_text_end_guard.cpp)
+target_link_libraries(check_text_end_guard PRIVATE strix_serve)
+
 add_executable(test_online_mtp_lut tools/test_online_mtp_lut.cpp)
 target_link_libraries(test_online_mtp_lut PRIVATE strix_serve)
 add_executable(test_leviathan_sampler tools/test_leviathan_sampler.cpp)
@@ -385,6 +389,7 @@ add_custom_target(tools DEPENDS
 
 add_custom_target(tests DEPENDS
     check_stream_calls
+    check_text_end_guard
     test_online_mtp_lut
     test_leviathan_sampler
     test_vocab_filter
