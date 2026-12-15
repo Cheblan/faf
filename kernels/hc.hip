@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,27 +19,6 @@ constexpr int64_t kMaxR = 320;     // low rank, held in LDS by hc_mix_up (320 fo
 constexpr int64_t kMaxTokens = 65535;  // grid.y
 constexpr int64_t kMaxD = 1 << 20;
 
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
-
-__device__ inline void load_x32(const float *x, int64_t off, float (&v)[kChunk]) {
-    const float4 *p = reinterpret_cast<const float4 *>(x + off);
-#pragma unroll
-    for (int i = 0; i < kChunk / 4; ++i) {
-        const float4 f = p[i];
-        v[4 * i] = f.x, v[4 * i + 1] = f.y, v[4 * i + 2] = f.z, v[4 * i + 3] = f.w;
-    }
-}
-
 // A 32-code chunk's BITS words (4 at Q4, 8 at Q8): 16-byte loads from p (16-byte aligned), code i out of them.
 template <int BITS> __device__ inline void load_chunk(const uint8_t *p, uint32_t (&w)[BITS]) {
     const uint4 *v = reinterpret_cast<const uint4 *>(p);
@@ -52,12 +32,6 @@ template <int BITS> __device__ inline float code(const uint32_t (&w)[BITS], int 
     constexpr int per = 32 / BITS;
     return (float)((w[i / per] >> (BITS * (i % per))) & ((1u << BITS) - 1u));
 }
-
-typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
-__device__ inline float dot2(uint32_t a, uint32_t b, float c) {
-    return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2, a), __builtin_bit_cast(bf16x2, b), c, false);
-}
-constexpr uint32_t kOnePair = 0x3F803F80u;  // BF16 (1, 1)
 
 template <int BITS> __device__ __forceinline__ uint32_t code_pair_hc(const uint32_t (&w)[BITS], int p) {
     static_assert(BITS == 4 || BITS == 8, "hc_down supports Q4 and Q8");
@@ -647,12 +621,8 @@ void mix_up(const float *h, const QArrays &w_up, const void *x, const float *nor
     switch (MT) {                                                                               \
         case 1: STRIX_HC_UP_MT(TT, G, 1); break;                                                \
         case 2: STRIX_HC_UP_MT(TT, G, 2); break;                                                \
-        case 3: STRIX_HC_UP_MT(TT, G, 3); break;                                                \
         case 4: STRIX_HC_UP_MT(TT, G, 4); break;                                                \
-        case 5: STRIX_HC_UP_MT(TT, G, 5); break;                                                \
-        case 6: STRIX_HC_UP_MT(TT, G, 6); break;                                                \
-        case 7: STRIX_HC_UP_MT(TT, G, 7); break;                                                \
-        default: STRIX_HC_UP_MT(TT, G, 8); break;                                               \
+        default: STRIX_HC_UP_MT(TT, G, 6); break;                                               \
     }
 #define STRIX_HC_UP_G(TT)                                                                       \
     switch (w_up.G) {                                                                           \

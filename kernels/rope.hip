@@ -1,6 +1,7 @@
 #include "kernels/rope.hpp"
 
 #include "common/hip_check.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/rope_math.hpp"
 
 #include <cmath>
@@ -12,14 +13,6 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int64_t kMaxPos = 1ll << 24;  // positions are exact in FP32 below this (as in transformers)
-
-using rope_math::bf16_bits_to_f32;
-using rope_math::f32_to_bf16_bits;
-
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
 
 // One thread per (token, head, pair). BF16 rounds where transformers' BF16 run does.
 template <typename T, bool kBF16>

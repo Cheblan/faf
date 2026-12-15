@@ -255,48 +255,20 @@ struct WmmaWCodes {
     // k0: the step's K offset from k_base (a multiple of G) - the GEMM's K range starts there (hc_wmma: a stream's).
     __device__ void fetch(const uint8_t *codes, const uint16_t *scale, const uint16_t *minv, int64_t row_base,
                           int rows_valid, int64_t K, int64_t k0, int64_t k_base = 0) {
-        const int64_t KT = K / kCodesPerLoad;
-#pragma unroll
-        for (int i = 0; i < kLoads; ++i) {
-            const int l = (int)threadIdx.x + i * NT, r = l / kLoadsPerRow;
-            const int64_t k = k_base + k0 + (l % kLoadsPerRow) * kCodesPerLoad;
-            if constexpr (P16) {
-                const int64_t row = row_base + r, p = row / 16, rr = row & 15, c = k / kCodesPerLoad;
-                q[i] = r < rows_valid ? reinterpret_cast<const uint4 *>(codes + (p * KT + c) * 256)[rr]
-                                      : make_uint4(0, 0, 0, 0);
-            } else {
-                q[i] = r < rows_valid ? *reinterpret_cast<const uint4 *>(codes + (row_base + r) * (K * BITS / 8) + k * BITS / 8)
-                                      : make_uint4(0, 0, 0, 0);
-            }
-        }
-        win = opens_window(k0);
-        if (win) {
-            const int64_t groups = K / G, g0 = (k_base + k0) / G;
-#pragma unroll
-            for (int i = 0; i < kWinLoads; ++i) {
-                const int e = (int)threadIdx.x + i * NT, r = e / kWin;
-                const int64_t g = g0 + e % kWin, row = row_base + r;
-                const bool ok = r < rows_valid && g < groups;
-                if constexpr (P16) {
-                    const int64_t p = row / 16, rr = row & 15, at = (p * groups + g) * 16 + rr;
-                    s[i] = ok ? scale[at] : (uint16_t)0, m[i] = ok ? minv[at] : (uint16_t)0;
-                } else {
-                    const int64_t at = row * groups + g;
-                    s[i] = ok ? scale[at] : (uint16_t)0, m[i] = ok ? minv[at] : (uint16_t)0;
-                }
-            }
-        }
+        fetch_mapped(
+            codes, scale, minv, [row_base, rows_valid](int r) -> int64_t { return r < rows_valid ? row_base + r : -1; },
+            K, k0, k_base);
     }
     // fetch() with staged row r taken from global row row_of(r) (< 0: a zero row) - weight rows that aren't one
-    // contiguous range (the experts' stacked matrices, SwiGLU's gate and up halves). K, k0: as fetch() with k_base 0.
+    // contiguous range (the experts' stacked matrices, SwiGLU's gate and up halves). K, k0: as fetch().
     template <typename RowFn>
     __device__ void fetch_mapped(const uint8_t *codes, const uint16_t *scale, const uint16_t *minv, RowFn row_of,
-                                 int64_t K, int64_t k0) {
+                                 int64_t K, int64_t k0, int64_t k_base = 0) {
         const int64_t KT = K / kCodesPerLoad;
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
             const int l = (int)threadIdx.x + i * NT, r = l / kLoadsPerRow;
-            const int64_t k = k0 + (l % kLoadsPerRow) * kCodesPerLoad, row = row_of(r);
+            const int64_t k = k_base + k0 + (l % kLoadsPerRow) * kCodesPerLoad, row = row_of(r);
             if constexpr (P16) {
                 const int64_t p = row / 16, rr = row & 15, c = k / kCodesPerLoad;
                 q[i] = row >= 0 ? reinterpret_cast<const uint4 *>(codes + (p * KT + c) * 256)[rr]
@@ -308,7 +280,7 @@ struct WmmaWCodes {
         }
         win = opens_window(k0);
         if (win) {
-            const int64_t groups = K / G, g0 = k0 / G;
+            const int64_t groups = K / G, g0 = (k_base + k0) / G;
 #pragma unroll
             for (int i = 0; i < kWinLoads; ++i) {
                 const int e = (int)threadIdx.x + i * NT, r = e / kWin;
@@ -375,58 +347,18 @@ struct WmmaWCodesSplit {
 
     __device__ void fetch(const uint8_t *codes, const uint16_t *scale, const uint16_t *minv, int64_t row_base,
                           int rows_valid, int64_t K, int64_t k0, int64_t k_base = 0) {
-        const int64_t KT = K / kCodesPerLoad;
-#pragma unroll
-        for (int i = 0; i < kLoads; ++i) {
-            const int l = (int)threadIdx.x + i * NT, r = l / kLoadsPerRow;
-            const int64_t k = k_base + k0 + (l % kLoadsPerRow) * kCodesPerLoad;
-            if constexpr (P16) {
-                const int64_t row = row_base + r, p = row / 16, rr = row & 15, c = k / kCodesPerLoad;
-                const uint8_t *tp = codes + (p * KT + c) * kP16TileBytes;
-                lo[i] = r < rows_valid ? reinterpret_cast<const uint4 *>(tp)[rr] : make_uint4(0, 0, 0, 0);
-                if constexpr (HB == 2) {
-                    const uint2 v = r < rows_valid ? reinterpret_cast<const uint2 *>(tp + 256)[rr] : make_uint2(0, 0);
-                    hi[i][0] = v.x, hi[i][1] = v.y;
-                } else {
-                    hi[i][0] = r < rows_valid ? *reinterpret_cast<const uint32_t *>(tp + 256 + rr * 4) : 0u;
-                }
-            } else {
-                const uint8_t *row = codes + (row_base + r) * (K / 2 + K * HB / 8);
-                lo[i] = r < rows_valid ? *reinterpret_cast<const uint4 *>(row + k / 2) : make_uint4(0, 0, 0, 0);
-                if constexpr (HB == 2) {
-                    const uint2 v = r < rows_valid ? *reinterpret_cast<const uint2 *>(row + K / 2 + k / 4) : make_uint2(0, 0);
-                    hi[i][0] = v.x, hi[i][1] = v.y;
-                } else {
-                    hi[i][0] = r < rows_valid ? *reinterpret_cast<const uint32_t *>(row + K / 2 + k / 8) : 0u;
-                }
-            }
-        }
-        win = opens_window(k0);
-        if (win) {
-            const int64_t groups = K / G, g0 = (k_base + k0) / G;
-#pragma unroll
-            for (int i = 0; i < kWinLoads; ++i) {
-                const int e = (int)threadIdx.x + i * NT, r = e / kWin;
-                const int64_t g = g0 + e % kWin, row = row_base + r;
-                const bool ok = r < rows_valid && g < groups;
-                if constexpr (P16) {
-                    const int64_t p = row / 16, rr = row & 15, at = (p * groups + g) * 16 + rr;
-                    s[i] = ok ? scale[at] : (uint16_t)0, m[i] = ok ? minv[at] : (uint16_t)0;
-                } else {
-                    const int64_t at = row * groups + g;
-                    s[i] = ok ? scale[at] : (uint16_t)0, m[i] = ok ? minv[at] : (uint16_t)0;
-                }
-            }
-        }
+        fetch_mapped(
+            codes, scale, minv, [row_base, rows_valid](int r) -> int64_t { return r < rows_valid ? row_base + r : -1; },
+            K, k0, k_base);
     }
     template <typename RowFn>
     __device__ void fetch_mapped(const uint8_t *codes, const uint16_t *scale, const uint16_t *minv, RowFn row_of,
-                                 int64_t K, int64_t k0) {
+                                 int64_t K, int64_t k0, int64_t k_base = 0) {
         const int64_t row_bytes = K / 2 + K * HB / 8, KT = K / kCodesPerLoad;
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
             const int l = (int)threadIdx.x + i * NT, r = l / kLoadsPerRow;
-            const int64_t k = k0 + (l % kLoadsPerRow) * kCodesPerLoad, row = row_of(r);
+            const int64_t k = k_base + k0 + (l % kLoadsPerRow) * kCodesPerLoad, row = row_of(r);
             if constexpr (P16) {
                 const int64_t p = row / 16, rr = row & 15, c = k / kCodesPerLoad;
                 const uint8_t *tp = codes + (p * KT + c) * kP16TileBytes;
@@ -450,7 +382,7 @@ struct WmmaWCodesSplit {
         }
         win = opens_window(k0);
         if (win) {
-            const int64_t groups = K / G, g0 = k0 / G;
+            const int64_t groups = K / G, g0 = (k_base + k0) / G;
 #pragma unroll
             for (int i = 0; i < kWinLoads; ++i) {
                 const int e = (int)threadIdx.x + i * NT, r = e / kWin;
@@ -554,14 +486,15 @@ struct WmmaXTile {
     static_assert((BM * kSegs) % 32 == 0, "whole waves per pass: the row sums shuffle across a segment's lanes");
     uint32_t b[kPasses][4];  // 8 BF16 values per pass, pairs little-endian
 
-    __device__ void fetch(const T *x, const int64_t *xoff, int rows_valid, int64_t k0) {
+    template <typename RowOffFn>
+    __device__ void fetch_impl(const T *x, RowOffFn row_off, int rows_valid, int64_t k0) {
 #pragma unroll
         for (int p = 0; p < kPasses; ++p) {
             const int seg = (int)threadIdx.x + p * NT, r = seg / kSegs;
             b[p][0] = b[p][1] = b[p][2] = b[p][3] = 0;
             if (p > 0 && rows_valid <= p * (NT / kSegs)) continue;
             if (seg >= BM * kSegs || r >= rows_valid) continue;
-            const T *src = x + xoff[r] + k0 + (seg % kSegs) * 8;
+            const T *src = x + row_off(r) + k0 + (seg % kSegs) * 8;
             if constexpr (sizeof(T) == 2) {
                 const uint4 u = *reinterpret_cast<const uint4 *>(src);
                 b[p][0] = u.x, b[p][1] = u.y, b[p][2] = u.z, b[p][3] = u.w;
@@ -574,25 +507,11 @@ struct WmmaXTile {
             }
         }
     }
+    __device__ void fetch(const T *x, const int64_t *xoff, int rows_valid, int64_t k0) {
+        fetch_impl(x, [xoff](int r) { return xoff[r]; }, rows_valid, k0);
+    }
     __device__ void fetch_dense(const T *x, int64_t m0, int64_t K, int rows_valid, int64_t k0) {
-#pragma unroll
-        for (int p = 0; p < kPasses; ++p) {
-            const int seg = (int)threadIdx.x + p * NT, r = seg / kSegs;
-            b[p][0] = b[p][1] = b[p][2] = b[p][3] = 0;
-            if (p > 0 && rows_valid <= p * (NT / kSegs)) continue;
-            if (seg >= BM * kSegs || r >= rows_valid) continue;
-            const T *src = x + (m0 + r) * K + k0 + (seg % kSegs) * 8;
-            if constexpr (sizeof(T) == 2) {
-                const uint4 u = *reinterpret_cast<const uint4 *>(src);
-                b[p][0] = u.x, b[p][1] = u.y, b[p][2] = u.z, b[p][3] = u.w;
-            } else {
-                const float4 f0 = reinterpret_cast<const float4 *>(src)[0], f1 = reinterpret_cast<const float4 *>(src)[1];
-                const float v[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    b[p][i] = (uint32_t)wmma_f32_to_bf16(v[2 * i]) | ((uint32_t)wmma_f32_to_bf16(v[2 * i + 1]) << 16);
-            }
-        }
+        fetch_impl(x, [m0, K](int r) { return (m0 + r) * K; }, rows_valid, k0);
     }
     // F16 path: the fetched (BF16) values to LDS as F16 bits - exact in F16's normal range (the activations' measured
     // |x| <= 180), round-toward-zero only below it.

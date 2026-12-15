@@ -1,6 +1,7 @@
 #include "kernels/gdn.hpp"
 
 #include "common/hip_check.hpp"
+#include "kernels/device_info.hpp"
 #include "kernels/wmma.hpp"
 
 #include <cstdint>
@@ -832,8 +833,7 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
     const int64_t C = (2 * s.Hk + s.Hv) * D;
     STRIX_CHECK(s.qkv_ts >= C, "delta_rule: qkv row stride ", s.qkv_ts, " < q|k|v width ", C, " (Hk = ", s.Hk,
                 ", Hv = ", s.Hv, ", head dim ", D, ")");
-    int wsize = 0;
-    STRIX_HIP_CHECK(hipDeviceGetAttribute(&wsize, hipDeviceAttributeWarpSize, 0), "delta_rule: querying the wave size");
+    const int wsize = device_warp_size(kThreads);
     STRIX_CHECK(wsize >= 32 && D % wsize == 0, "delta_rule: wave size ", wsize, " - the L2-norm reduction needs a wave "
                 "size >= 32 that divides ", D);
     const int64_t es = act == Act::F32 ? 4 : 2;
@@ -1142,8 +1142,7 @@ void gdn_decode_fused(const void *in_proj, const GdnFrontShape &s, int64_t z_col
     STRIX_CHECK(s.T >= 1 && s.T <= 16, "gdn_decode_fused: T = ", s.T, ", expected 1..16");
     STRIX_CHECK(conv_state_in != conv_state_out || reset_conv,
                 "gdn_decode_fused: conv_state_in == conv_state_out without reset_conv would race across key-head blocks");
-    int wsize = 0;
-    STRIX_HIP_CHECK(hipDeviceGetAttribute(&wsize, hipDeviceAttributeWarpSize, 0), "gdn_decode_fused: warp size");
+    const int wsize = device_warp_size(kFusedThreads);
     STRIX_CHECK(wsize == 32, "gdn_decode_fused: needs wave32");
     const int64_t C = s.channels();
     const FusedGdnParams p{s.T, s.Hk, s.Hv, C, s.in_ts, z_col, s.b_col, s.a_col, eps, reset_conv, reset_rec};
@@ -1169,8 +1168,7 @@ void gdn_decode_fused_batch(const FusedGdnRun *runs, int n_runs, const GdnFrontS
                 ", expected 1..", kMaxFusedGdnBatch);
     STRIX_CHECK(act == Act::BF16, "gdn_decode_fused_batch: only BF16 supported");
     STRIX_CHECK(s.Dk == kGdnHeadDim && s.Dv == kGdnHeadDim, "gdn_decode_fused_batch: D must be 128");
-    int wsize = 0;
-    STRIX_HIP_CHECK(hipDeviceGetAttribute(&wsize, hipDeviceAttributeWarpSize, 0), "gdn_decode_fused_batch: warp size");
+    const int wsize = device_warp_size(kFusedThreads);
     STRIX_CHECK(wsize == 32, "gdn_decode_fused_batch: needs wave32");
     FusedGdnBatchArgs args{};
     const bool write_out = runs[0].gnorm_out != nullptr;

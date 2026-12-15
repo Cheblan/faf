@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <cstdint>
 
@@ -14,18 +15,6 @@ constexpr int kRowsPerBlock = 8;  // x rows sharing one pass over a W row
 constexpr int64_t kMaxN = 0x7fffffff;
 constexpr int64_t kMaxM = 65535ll * kRowsPerBlock;  // grid.y limit
 constexpr int64_t kMaxK = 1 << 24;
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
 
 // Block (n, row group): each thread accumulates a K-strided slice of W row n
 // against up to kRowsPerBlock x rows; LDS tree reduction per row.

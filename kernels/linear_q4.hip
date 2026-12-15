@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/linear_q_common.hpp"
 #include "kernels/qsplit.hpp"
 
 #include <cstdint>
@@ -12,47 +13,10 @@ namespace strix::kernels {
 
 namespace {
 
-constexpr int kThreads = 256;
-constexpr int kRowsPerPass = 8;  // x rows accumulated together per W pass
-// M > 8 (several slots' batched verifies below kWmmaMinTokens): 16 rows a pass, so 9-16 rows read W once.
-constexpr int kWideRowsPerPass = 16;
-constexpr int kChunk = 32;       // codes per lane per load (16 bytes)
-constexpr int64_t kMaxN = 0x7fffffff;
-constexpr int64_t kMaxM = 65535ll * kRowsPerPass;
-constexpr int64_t kMaxK = 1 << 24;
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
-
-// 32 consecutive activations of row `row` starting at k, as FP32.
-__device__ inline void load_x32(const float *x, int64_t off, float (&v)[kChunk]) {
-    const float4 *p = reinterpret_cast<const float4 *>(x + off);
-#pragma unroll
-    for (int i = 0; i < kChunk / 4; ++i) {
-        float4 f = p[i];
-        v[4 * i] = f.x, v[4 * i + 1] = f.y, v[4 * i + 2] = f.z, v[4 * i + 3] = f.w;
-    }
-}
-__device__ inline void load_x32(const uint16_t *x, int64_t off, float (&v)[kChunk]) {
-    const uint4 *p = reinterpret_cast<const uint4 *>(x + off);
-#pragma unroll
-    for (int i = 0; i < kChunk / 8; ++i) {
-        uint4 u = p[i];
-        uint32_t w4[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            v[8 * i + 2 * j] = __uint_as_float(w4[j] << 16);
-            v[8 * i + 2 * j + 1] = __uint_as_float(w4[j] & 0xffff0000u);
-        }
-    }
-}
+constexpr int kThreads = kDenseQThreads;
+constexpr int kChunk = 32;  // codes per lane per load (16 bytes)
+constexpr int64_t kMaxN = kDenseQMaxN;
+constexpr int64_t kMaxK = kDenseQMaxK;
 
 __device__ inline void load_x8(const float *x, int64_t off, float (&v)[8]) {
     const float4 *p = reinterpret_cast<const float4 *>(x + off);
@@ -61,219 +25,10 @@ __device__ inline void load_x8(const float *x, int64_t off, float (&v)[8]) {
     v[4] = f1.x, v[5] = f1.y, v[6] = f1.z, v[7] = f1.w;
 }
 
-// BF16 activations: the products go through v_dot2_f32_bf16, as linear_q8_kernel (kernels/linear_q8.hip): the codes
-// (0..15, exact in BF16) are converted to packed BF16 pairs once per chunk and shared by every row, x stays in its
-// packed BF16 pairs, and the group sum of x is a second dot2 against (1, 1). At M = 8 the scalar form ran 2.3x its
-// M = 1 time, against 1.47x for the Q8 kernel with dot2 - instruction-bound on the per-row x conversion and FMAs.
-// Products are exact in FP32; only the summation order differs from the scalar form.
-typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
-__device__ inline float dot2(uint32_t a, uint32_t b, float c) {
-    return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2, a), __builtin_bit_cast(bf16x2, b), c, false);
-}
-// Codes 2p and 2p+1 of a 32-code chunk (nibbles of `words`, low nibble first) as a packed BF16 pair.
-__device__ inline uint32_t code_pair(const uint32_t (&words)[4], int p) {
-    const uint32_t b = (words[p / 4] >> (8 * (p % 4))) & 0xFFu;
-    const float lo = (float)(b & 0xFu), hi = (float)(b >> 4);
-    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
-}
-constexpr uint32_t kOnePair = 0x3F803F80u;  // BF16 (1, 1)
-
-// One output row per KS waves of a block: wave w handles row w / KS and the
-// K chunks with index = w % KS (mod KS), interleaved so the KS waves of a row
-// read adjacent 512-byte runs. Partial sums meet in LDS.
-// TX/TY: activation types of x and y (the same except BF16 -> F32, for outputs kept FP32 such as the router logits).
-template <typename TX, typename TY, int G, int MR, bool P16 = false>
-__global__ void __launch_bounds__(kThreads) linear_q4_kernel(const TX *x, const uint8_t *q, const uint16_t *scale,
-                                                             const uint16_t *minv, TY *y, int64_t M, int64_t N,
-                                                             int64_t K, int KS) {
-    __shared__ float part[kThreads / 32][MR];  // per wave (wave32 worst case)
-    const int lane = threadIdx.x % warpSize;
-    const int wave = threadIdx.x / warpSize;
-    const int64_t n = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
-    const int ks = wave % KS;
-    const int64_t m0 = (int64_t)blockIdx.y * MR;
-    const int rows = (int)((M - m0) < MR ? (M - m0) : MR);
-
-    float acc[MR];
-#pragma unroll
-    for (int r = 0; r < MR; ++r) acc[r] = 0.f;
-
-    if (n < N) {  // no early return: every wave reaches the barrier below
-        const int64_t p16_p = n / 16, p16_rr = n & 15, KT = K / kChunk, groups = K / G;
-        const uint4 *qrow = reinterpret_cast<const uint4 *>(q + n * (K / 2));
-        const uint16_t *srow = scale + n * groups;
-        const uint16_t *mrow = minv + n * groups;
-        auto load_w = [&](int64_t k, uint4 &packed, float &s, float &mn) {
-            if constexpr (P16) {
-                const int64_t c = k / kChunk, g = k / G;
-                packed = reinterpret_cast<const uint4 *>(q + (p16_p * KT + c) * 256)[p16_rr];
-                s = bf16_bits_to_f32(scale[(p16_p * groups + g) * 16 + p16_rr]);
-                mn = bf16_bits_to_f32(minv[(p16_p * groups + g) * 16 + p16_rr]);
-            } else {
-                packed = qrow[k / kChunk];
-                s = bf16_bits_to_f32(srow[k / G]);
-                mn = bf16_bits_to_f32(mrow[k / G]);
-            }
-        };
-        for (int64_t k = ((int64_t)ks * warpSize + lane) * kChunk; k < K; k += (int64_t)KS * warpSize * kChunk) {
-            if constexpr (std::is_same_v<TX, uint16_t>) {
-                if constexpr (MR <= 11) {
-                    uint4 u0[MR], u1[MR], u2[MR], u3[MR];
-#pragma unroll
-                    for (int r = 0; r < MR; ++r) {
-                        if (r < rows) {
-                            const uint4 *xp = reinterpret_cast<const uint4 *>(x + (m0 + r) * K + k);
-                            u0[r] = xp[0];
-                            u1[r] = xp[1];
-                            u2[r] = xp[2];
-                            u3[r] = xp[3];
-                        }
-                    }
-
-                    uint4 packed;
-                    float s, mn;
-                    load_w(k, packed, s, mn);
-                    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-
-                    uint32_t cp[kChunk / 2];
-#pragma unroll
-                    for (int p = 0; p < kChunk / 2; ++p) cp[p] = code_pair(words, p);
-
-#pragma unroll
-                    for (int r = 0; r < MR; ++r) {
-                        if (r < rows) {
-                            const uint32_t xw0[4] = {u0[r].x, u0[r].y, u0[r].z, u0[r].w};
-                            const uint32_t xw1[4] = {u1[r].x, u1[r].y, u1[r].z, u1[r].w};
-                            const uint32_t xw2[4] = {u2[r].x, u2[r].y, u2[r].z, u2[r].w};
-                            const uint32_t xw3[4] = {u3[r].x, u3[r].y, u3[r].z, u3[r].w};
-                            float dot = 0.f, xsum = 0.f;
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw0[j], cp[j], dot);
-                                xsum = dot2(xw0[j], kOnePair, xsum);
-                            }
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw1[j], cp[4 + j], dot);
-                                xsum = dot2(xw1[j], kOnePair, xsum);
-                            }
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw2[j], cp[8 + j], dot);
-                                xsum = dot2(xw2[j], kOnePair, xsum);
-                            }
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw3[j], cp[12 + j], dot);
-                                xsum = dot2(xw3[j], kOnePair, xsum);
-                            }
-                            acc[r] = fmaf(s, dot, fmaf(mn, xsum, acc[r]));
-                        }
-                    }
-                } else {
-                    uint4 packed;
-                    float s, mn;
-                    load_w(k, packed, s, mn);
-                    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-
-                    uint32_t cp[kChunk / 2];
-#pragma unroll
-                    for (int p = 0; p < kChunk / 2; ++p) cp[p] = code_pair(words, p);
-
-#pragma unroll
-                    for (int r = 0; r < MR; ++r) {
-                        if (r < rows) {
-                            const uint4 *xp = reinterpret_cast<const uint4 *>(x + (m0 + r) * K + k);
-                            const uint4 u0_val = xp[0];
-                            const uint4 u1_val = xp[1];
-                            const uint4 u2_val = xp[2];
-                            const uint4 u3_val = xp[3];
-                            const uint32_t xw0[4] = {u0_val.x, u0_val.y, u0_val.z, u0_val.w};
-                            const uint32_t xw1[4] = {u1_val.x, u1_val.y, u1_val.z, u1_val.w};
-                            const uint32_t xw2[4] = {u2_val.x, u2_val.y, u2_val.z, u2_val.w};
-                            const uint32_t xw3[4] = {u3_val.x, u3_val.y, u3_val.z, u3_val.w};
-                            float dot = 0.f, xsum = 0.f;
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw0[j], cp[j], dot);
-                                xsum = dot2(xw0[j], kOnePair, xsum);
-                            }
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw1[j], cp[4 + j], dot);
-                                xsum = dot2(xw1[j], kOnePair, xsum);
-                            }
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw2[j], cp[8 + j], dot);
-                                xsum = dot2(xw2[j], kOnePair, xsum);
-                            }
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                dot = dot2(xw3[j], cp[12 + j], dot);
-                                xsum = dot2(xw3[j], kOnePair, xsum);
-                            }
-                            acc[r] = fmaf(s, dot, fmaf(mn, xsum, acc[r]));
-                        }
-                    }
-                }
-                continue;
-            }
-
-            uint4 packed;
-            float s, mn;
-            load_w(k, packed, s, mn);
-            const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-
-#pragma nounroll
-            for (int r = 0; r < MR; ++r) {
-                if (r < rows) {
-                    float xv[kChunk];
-                    load_x32(x, (m0 + r) * K + k, xv);
-                    float dot = 0.f, xsum = 0.f;
-#pragma unroll
-                    for (int i = 0; i < kChunk; ++i) {
-                        dot = fmaf(xv[i], (float)((words[i / 8] >> (4 * (i % 8))) & 0xFu), dot);
-                        xsum += xv[i];
-                    }
-                    acc[r] = fmaf(s, dot, fmaf(mn, xsum, acc[r]));
-                }
-            }
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < MR; ++r)
-        for (int off = warpSize / 2; off > 0; off >>= 1) acc[r] += __shfl_xor(acc[r], off);
-    if (KS == 1) {
-        if (lane == 0 && n < N)
-            for (int r = 0; r < rows; ++r) store(y, (m0 + r) * N + n, acc[r]);
-        return;
-    }
-    if (lane == 0)
-#pragma unroll
-        for (int r = 0; r < MR; ++r) part[wave][r] = acc[r];
-    __syncthreads();
-    if (lane == 0 && ks == 0 && n < N)
-        for (int r = 0; r < rows; ++r) {
-            float v = 0.f;
-            for (int i = 0; i < KS; ++i) v += part[wave + i][r];
-            store(y, (m0 + r) * N + n, v);
-        }
-}
-
 // Expert kernels (MoE): the weight is E experts stacked as one [E*N, K] Q4
 // matrix, so expert e's rows are e*N .. e*N+N-1. Expert ids come from the
 // device (router output); a bad id sets err (first one wins) and poisons its
 // outputs with NaN instead of reading out of bounds.
-__device__ inline bool expert_id_ok(int32_t id, int64_t E, uint32_t *err, int64_t slot) {
-    if (id >= 0 && id < E) return true;
-    if (atomicCAS(err, 0u, 1u) == 0u) {
-        err[1] = (uint32_t)id;
-        err[2] = (uint32_t)slot;
-    }
-    return false;
-}
-
 template <int HB>
 __device__ __forceinline__ uint32_t code_pair_q45(uint32_t wi, uint32_t hbw, int g8, int p) {
     const uint32_t b = (wi >> (8 * p)) & 0xFFu;
@@ -342,19 +97,6 @@ __device__ inline float q4_row_partial(const uint8_t *qrow, const uint16_t *srow
         acc = fmaf(s, dot, fmaf(mn, xsum, acc));
     }
     return acc;
-}
-
-// Wave-reduce each lane's partial, then combine the KS waves of a row in
-// LDS; returns the row total on lane 0 of the row's first wave (ks == 0).
-__device__ inline float reduce_row(float v, float *part, int wave, int ks, int KS) {
-    for (int off = warpSize / 2; off > 0; off >>= 1) v += __shfl_xor(v, off);
-    if (KS == 1) return v;
-    if (threadIdx.x % warpSize == 0) part[wave] = v;
-    __syncthreads();
-    if (ks != 0) return 0.f;
-    float t = 0.f;
-    for (int i = 0; i < KS; ++i) t += part[wave + i];
-    return t;
 }
 
 // Gather: y[m, a, :] = x[m, :] * W[ids[m, a]]^T  (grid: rows, a, m).
@@ -793,56 +535,6 @@ __global__ void __launch_bounds__(kThreads)
 
 int device_warp_size() { return kernels::device_warp_size(kThreads); }
 
-template <typename TX, typename TY, int MR>
-void launch_mr(const TX *x, const Q4DeviceView &w, TY *y, int64_t M, int KS, hipStream_t stream) {
-    int waves = kThreads / device_warp_size();
-    STRIX_CHECK(KS >= 1 && waves % KS == 0, "linear_q4: split-K factor ", KS, " must divide the ", waves,
-                " waves of a block");
-    int64_t rows_per_block = waves / KS;
-    dim3 grid((unsigned)((w.N + rows_per_block - 1) / rows_per_block), (unsigned)((M + MR - 1) / MR)),
-        block(kThreads);
-    auto go = [&](auto p16_c) {
-        constexpr bool P16 = decltype(p16_c)::value;
-        switch (w.G) {
-            case 32: linear_q4_kernel<TX, TY, 32, MR, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
-            case 64: linear_q4_kernel<TX, TY, 64, MR, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
-            case 128: linear_q4_kernel<TX, TY, 128, MR, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
-            default: STRIX_FAIL("linear_q4: group size ", w.G, " unsupported (32, 64 or 128)");
-        }
-    };
-    if (w.layout == WeightLayout::Panel16) go(std::true_type{});
-    else go(std::false_type{});
-}
-
-// Split-K factor: waves per output row. One wave per row leaves long-K
-// shapes with few, long waves and an underfilled last round on the GPU;
-// splitting so each wave covers ~2048 codes measured best across the bench
-// shapes, while short K loses to the LDS reduction.
-int split_k(int64_t K) {
-    int ks = 1;
-    while (ks < 8 && K / (2048 * (ks * 2)) >= 1) ks *= 2;
-    return ks;
-}
-
-template <typename TX, typename TY>
-void launch(const TX *x, const Q4DeviceView &w, TY *y, int64_t M, hipStream_t stream) {
-    // Rows of x per weight pass: as many as there are, up to kRowsPerPass - fewer accumulators for short M
-    // (MTP verify, M = 2-5) keep the occupancy of the M = 1 kernel.
-    // Exact short-M unrolling for MTP speculative verify and batched verification (M = 1-11)
-    if (M == 1) launch_mr<TX, TY, 1>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 2) launch_mr<TX, TY, 2>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 3) launch_mr<TX, TY, 3>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 4) launch_mr<TX, TY, 4>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 5) launch_mr<TX, TY, 5>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 6) launch_mr<TX, TY, 6>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 7) launch_mr<TX, TY, 7>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 8) launch_mr<TX, TY, 8>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 9) launch_mr<TX, TY, 9>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 10) launch_mr<TX, TY, 10>(x, w, y, M, split_k(w.K), stream);
-    else if (M == 11) launch_mr<TX, TY, 11>(x, w, y, M, split_k(w.K), stream);
-    else launch_mr<TX, TY, kWideRowsPerPass>(x, w, y, M, split_k(w.K), stream);
-}
-
 template <typename T, int HB, bool P16 = false>
 void launch_experts(const T *x, const Q4DeviceView &w, int64_t E, const int32_t *ids, const float *coef, int64_t M,
                     int64_t A, T *y, uint32_t *err, hipStream_t stream, bool swiglu) {
@@ -851,7 +543,7 @@ void launch_experts(const T *x, const Q4DeviceView &w, int64_t E, const int32_t 
     // Split by the contiguous row length (K), as for the dense kernel: combine's
     // A*K reduction is already A separate rows, and splitting it further
     // measured slower (2560x640 x10: 85% unsplit, 78% at 2 waves, 64% at 8).
-    const int KS = split_k(w.K);
+    const int KS = linear_q_split_k<4>(w.K);
     const int waves = kThreads / device_warp_size();
     STRIX_CHECK(waves % KS == 0, "linear_q4 experts: split-K factor ", KS, " must divide the ", waves, " waves");
     const int64_t rows_per_block = waves / KS;
@@ -868,10 +560,7 @@ void launch_experts(const T *x, const Q4DeviceView &w, int64_t E, const int32_t 
             x, w.q, w.scale, w.minv, ids, E, A, y, N, w.K, KS, err);                                                     \
     else if (combine)                                                                                                    \
         linear_q4_experts_combine_kernel<T, G, HB, P16><<<dim3((unsigned)M, bx), block, 0, stream>>>(                    \
-            x, w.q, w.scale, w.minv, ids, coef, E, A, y, N, w.K, KS, err);                                               \
-    else                                                                                                                 \
-        linear_q4_experts_gather_kernel<T, G, HB, P16><<<dim3(bx, (unsigned)A, (unsigned)M), block, 0, stream>>>(        \
-            x, w.q, w.scale, w.minv, ids, E, A, y, N, w.K, KS, err);
+            x, w.q, w.scale, w.minv, ids, coef, E, A, y, N, w.K, KS, err);
     switch (w.G) {
         case 32: STRIX_Q4_EXPERTS(32) break;
         case 64: STRIX_Q4_EXPERTS(64) break;
@@ -951,42 +640,19 @@ void linear_q4(const void *x, const Q4DeviceView &w, void *y, int64_t M, Act act
 }
 
 void linear_q4(const void *x, const Q4DeviceView &w, void *y, int64_t M, Act act, Act out_act, hipStream_t stream) {
-    STRIX_CHECK(x != nullptr && y != nullptr && w.q != nullptr && w.scale != nullptr && w.minv != nullptr,
-                "linear_q4: null pointer (x=", x, ", y=", y, ", q=", (const void *)w.q, ", scale=", w.scale,
-                ", min=", w.minv, ")");
-    STRIX_CHECK(w.G == 32 || w.G == 64 || w.G == 128, "linear_q4: group size ", w.G, " unsupported (32, 64 or 128)");
-    STRIX_CHECK(M >= 1 && M <= kMaxM, "linear_q4: M (rows of x) = ", M, ", expected 1..", kMaxM);
-    STRIX_CHECK(w.N >= 1 && w.N <= kMaxN, "linear_q4: N = ", w.N, ", expected 1..", kMaxN);
-    STRIX_CHECK(w.K >= w.G && w.K <= kMaxK && w.K % w.G == 0, "linear_q4: K = ", w.K,
-                " must be a positive multiple of group size ", w.G, " and <= ", kMaxK);
-    STRIX_CHECK(reinterpret_cast<uintptr_t>(w.q) % 16 == 0, "linear_q4: code array ", (const void *)w.q,
-                " must be 16-byte aligned for vector loads");
-    STRIX_CHECK(reinterpret_cast<uintptr_t>(x) % 16 == 0, "linear_q4: x ", x, " must be 16-byte aligned for vector loads");
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, "linear_q4: unsupported activation dtype ", (int)act);
-    STRIX_CHECK(out_act == act || (act == Act::BF16 && out_act == Act::F32), "linear_q4: output dtype ",
-                act_name(out_act), " with input ", act_name(act), " unsupported (same dtype, or BF16 -> F32)");
-    const size_t es = act == Act::F32 ? 4 : 2, oes = out_act == Act::F32 ? 4 : 2;
-    auto xb = reinterpret_cast<uintptr_t>(x), yb = reinterpret_cast<uintptr_t>(y);
-    uintptr_t xe = xb + (uintptr_t)(M * w.K) * es, ye = yb + (uintptr_t)(M * w.N) * oes;
-    STRIX_CHECK(ye <= xb || xe <= yb, "linear_q4: output y [", y, ", +", M * w.N * (int64_t)oes,
-                " B) overlaps input x [", x, ", +", M * w.K * (int64_t)es, " B)");
-
-    if (act == Act::F32) launch(static_cast<const float *>(x), w, static_cast<float *>(y), M, stream);
-    else if (out_act == Act::F32) launch(static_cast<const uint16_t *>(x), w, static_cast<float *>(y), M, stream);
-    else launch(static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(y), M, stream);
-    STRIX_HIP_CHECK_LAUNCH("linear_q4 ", act_name(act), "->", act_name(out_act), " M=", M, " N=", w.N, " K=", w.K,
+    constexpr const char *fn = "linear_q4";
+    linear_q_validate_dense<4>(fn, x, w, y, M, act, out_act);
+    if (act == Act::F32) linear_q_launch_dense<4>(fn, static_cast<const float *>(x), w, static_cast<float *>(y), M, stream);
+    else if (out_act == Act::F32)
+        linear_q_launch_dense<4>(fn, static_cast<const uint16_t *>(x), w, static_cast<float *>(y), M, stream);
+    else linear_q_launch_dense<4>(fn, static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(y), M, stream);
+    STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), "->", act_name(out_act), " M=", M, " N=", w.N, " K=", w.K,
                            " G=", w.G);
 }
 
 }  // namespace strix::kernels
 
 namespace strix::kernels {
-
-void linear_q4_experts_gather(const void *x, const Q4DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
-                              int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream) {
-    linear_q4_experts("linear_q4_experts_gather", x, w, E, ids, nullptr, M, A, y, act, err, stream, 0, false,
-                      w.layout == WeightLayout::Panel16);
-}
 
 void linear_q4_experts_gather_swiglu(const void *x, const Q4DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream) {
@@ -1006,12 +672,6 @@ void linear_q4_experts_combine(const void *h, const Q4DeviceView &w, int64_t E, 
     STRIX_CHECK(coef != nullptr, "linear_q4_experts_combine: null coef");
     linear_q4_experts("linear_q4_experts_combine", h, w, E, ids, coef, M, A, y, act, err, stream, 0, false,
                       w.layout == WeightLayout::Panel16);
-}
-
-void linear_q5_experts_gather(const void *x, const Q5DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
-                              int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream) {
-    linear_q4_experts("linear_q5_experts_gather", x, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids, nullptr, M, A, y,
-                      act, err, stream, 1, false, w.layout == Q5Layout::Panel16);
 }
 
 void linear_q5_experts_combine(const void *h, const Q5DeviceView &w, int64_t E, const int32_t *ids,
@@ -1038,7 +698,7 @@ bool try_q4_combine_wave(const void *h, const Q4DeviceView &w, int64_t E, const 
                          int64_t M, int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream) {
     if (M < 3 || M > 5 || (A != 10 && A != 11) || E < A || E > 1024 || w.N != E * 2560 ||
         w.K != 640 || w.G != 128 || w.layout != WeightLayout::RowMajor || act != Act::BF16 ||
-        split_k(w.K) != 1 || device_warp_size() != 32) return false;
+        linear_q_split_k<4>(w.K) != 1 || device_warp_size() != 32) return false;
     check_weight_view("try_q4_combine_wave", w);
     STRIX_CHECK(ids && coef && h && y && err && (uintptr_t)h % 16 == 0, "try_q4_combine_wave: bad pointer or alignment");
     check_no_overlap("try_q4_combine_wave", h, M * A * w.K * 2, y, M * 2560 * 2);
@@ -1067,7 +727,7 @@ template <typename T, int HB, bool P16>
 void launch_experts_dedup(const T *x, const Q4DeviceView &w, int64_t E, const int32_t *ws, int64_t M, int64_t A,
                           T *y, hipStream_t stream) {
     const int64_t N = w.N / E, I = N / 2, S = M * A;
-    const int KS = split_k(w.K);
+    const int KS = linear_q_split_k<4>(w.K);
     const int waves = kThreads / device_warp_size();
     const int64_t rows_per_block = waves / KS;
     const unsigned bx = (unsigned)((I + rows_per_block - 1) / rows_per_block);

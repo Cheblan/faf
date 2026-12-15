@@ -1,6 +1,7 @@
 #include "kernels/attention_gqa.hpp"
 
 #include "common/hip_check.hpp"
+#include "kernels/device_info.hpp"
 #include "kernels/kv8_math.hpp"
 #include "kernels/rope_math.hpp"
 #include "kernels/wmma.hpp"
@@ -923,46 +924,56 @@ void refuse_staged(const char *fn, const KvArg &kv) {
 }
 
 int wave_size(const char *fn) {
-    static const int warp = [] {
-        int dev = 0, w = 0;
-        STRIX_HIP_CHECK(hipGetDevice(&dev), "attention: current device");
-        STRIX_HIP_CHECK(hipDeviceGetAttribute(&w, hipDeviceAttributeWarpSize, dev), "attention: warp size");
-        return w;
-    }();
+    const int warp = device_warp_size(32);
     STRIX_CHECK(warp == 32, fn, ": built for wave32 (2 halves of D per key), device wave size ", warp);
     return warp;
 }
 
-void attention_impl(const void *q, const void *gate, const KvArg &kv, int64_t capacity, const AttentionShape &s,
-                    float scale, void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream) {
-    const char *fn = "attention";
-    STRIX_CHECK(q != nullptr && gate != nullptr && out != nullptr && workspace != nullptr, fn, ": null pointer (q=", q,
-                ", gate=", gate, ", out=", out, ", ws=", (const void *)workspace, ")");
+int64_t gathered_max_keys(const AttentionShape &s, int64_t sel_ld) {
+    const int64_t budget = sel_ld * kQsaTokens + (kQsaTokens - 1);  // selected blocks + a tail
+    return s.pos0 + s.T < budget ? s.pos0 + s.T : budget;
+}
+
+template <bool GATHER>
+void attention_dispatch(const void *q, const void *gate, const KvArg &kv, int64_t capacity, const AttentionShape &s,
+                        const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
+                        float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream) {
+    const char *fn = GATHER ? "attention_gathered" : "attention";
+    if constexpr (GATHER) {
+        STRIX_CHECK(q != nullptr && gate != nullptr && out != nullptr && workspace != nullptr && sel != nullptr &&
+                        nsel != nullptr && err != nullptr,
+                    fn, ": null pointer (q=", q, ", gate=", gate, ", out=", out, ", ws=", (const void *)workspace,
+                    ", sel=", (const void *)sel, ", nsel=", (const void *)nsel, ", err=", (const void *)err, ")");
+    } else {
+        STRIX_CHECK(q != nullptr && gate != nullptr && out != nullptr && workspace != nullptr, fn, ": null pointer (q=",
+                    q, ", gate=", gate, ", out=", out, ", ws=", (const void *)workspace, ")");
+    }
     check_shape(s);
     check_kv(fn, kv, capacity, s);
     refuse_staged(fn, kv);
     STRIX_CHECK(std::isfinite(scale) && scale > 0, fn, ": scale = ", scale);
     STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    const size_t need = attention_workspace_bytes(s);
+    const size_t need = GATHER ? attention_gathered_workspace_bytes(s, sel_ld) : attention_workspace_bytes(s);
     STRIX_CHECK(workspace_bytes >= need, fn, ": workspace ", workspace_bytes, " bytes, need ", need);
     const int warp = wave_size(fn);
-    const int64_t kps = keys_per_split(s, s.pos0 + s.T), splits = (s.pos0 + s.T + kps - 1) / kps;
+    const int64_t n = GATHER ? gathered_max_keys(s, sel_ld) : (s.pos0 + s.T);
+    const int64_t kps = keys_per_split(s, n), splits = (n + kps - 1) / kps;
     dim3 grid((unsigned)splits, (unsigned)s.Hk, (unsigned)s.T), block((unsigned)(warp * (s.Hq / s.Hk)));
     dim3 cgrid((unsigned)s.Hq, (unsigned)s.T), cblock(kD);
     const size_t q_lds = (size_t)(s.Hq / s.Hk) * kD * 4;
     if (act == Act::F32) {
         with_reader<float, false>(kv, s.Hk * kD, [&](auto rd) {
-            attention_partial_kernel<float, false><<<grid, block, q_lds, stream>>>(
+            attention_partial_kernel<float, GATHER><<<grid, block, q_lds, stream>>>(
                 static_cast<const float *>(q), s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace, splits,
-                nullptr, nullptr, 0, nullptr);
+                sel, nsel, sel_ld, err);
         });
         attention_combine_kernel<float><<<cgrid, cblock, 0, stream>>>(workspace, splits, static_cast<const float *>(gate),
                                                                       s.q_ts, s.q_hs, s.Hq, static_cast<float *>(out));
     } else {
         with_reader<uint16_t, false>(kv, s.Hk * kD, [&](auto rd) {
-            attention_partial_kernel<uint16_t, false><<<grid, block, q_lds, stream>>>(
+            attention_partial_kernel<uint16_t, GATHER><<<grid, block, q_lds, stream>>>(
                 static_cast<const uint16_t *>(q), s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace,
-                splits, nullptr, nullptr, 0, nullptr);
+                splits, sel, nsel, sel_ld, err);
         });
         attention_combine_kernel<uint16_t><<<cgrid, cblock, 0, stream>>>(workspace, splits,
                                                                          static_cast<const uint16_t *>(gate), s.q_ts,
@@ -977,22 +988,15 @@ void attention_impl(const void *q, const void *gate, const KvArg &kv, int64_t ca
 void attention(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                const AttentionShape &s, float scale, void *out, float *workspace, size_t workspace_bytes, Act act,
                hipStream_t stream, const int32_t *block_table, int64_t page_stride) {
-    attention_impl(q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, scale, out,
-                   workspace, workspace_bytes, act, stream);
+    attention_dispatch<false>(q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, nullptr,
+                              nullptr, 0, scale, out, workspace, workspace_bytes, nullptr, act, stream);
 }
 
 void attention(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s, float scale, void *out,
                float *workspace, size_t workspace_bytes, Act act, hipStream_t stream) {
-    attention_impl(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, scale, out, workspace, workspace_bytes, act,
-                   stream);
+    attention_dispatch<false>(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, nullptr, nullptr, 0, scale, out,
+                              workspace, workspace_bytes, nullptr, act, stream);
 }
-
-namespace {
-int64_t gathered_max_keys(const AttentionShape &s, int64_t sel_ld) {
-    const int64_t budget = sel_ld * kQsaTokens + (kQsaTokens - 1);  // selected blocks + a tail
-    return s.pos0 + s.T < budget ? s.pos0 + s.T : budget;
-}
-}  // namespace
 
 size_t attention_gathered_workspace_bytes(const AttentionShape &s, int64_t sel_ld) {
     check_shape(s);
@@ -1002,64 +1006,19 @@ size_t attention_gathered_workspace_bytes(const AttentionShape &s, int64_t sel_l
     return (size_t)(s.T * s.Hq * splits * (kD + 2)) * 4;
 }
 
-namespace {
-void attention_gathered_impl(const void *q, const void *gate, const KvArg &kv, int64_t capacity,
-                             const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld,
-                             float scale, void *out, float *workspace, size_t workspace_bytes, uint32_t *err, Act act,
-                             hipStream_t stream) {
-    const char *fn = "attention_gathered";
-    STRIX_CHECK(q != nullptr && gate != nullptr && out != nullptr && workspace != nullptr && sel != nullptr &&
-                    nsel != nullptr && err != nullptr,
-                fn, ": null pointer (q=", q, ", gate=", gate, ", out=", out, ", ws=", (const void *)workspace, ", sel=",
-                (const void *)sel, ", nsel=", (const void *)nsel, ", err=", (const void *)err, ")");
-    check_shape(s);
-    check_kv(fn, kv, capacity, s);
-    refuse_staged(fn, kv);
-    STRIX_CHECK(std::isfinite(scale) && scale > 0, fn, ": scale = ", scale);
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    const size_t need = attention_gathered_workspace_bytes(s, sel_ld);
-    STRIX_CHECK(workspace_bytes >= need, fn, ": workspace ", workspace_bytes, " bytes, need ", need);
-    const int warp = wave_size(fn);
-    const int64_t n = gathered_max_keys(s, sel_ld), kps = keys_per_split(s, n), splits = (n + kps - 1) / kps;
-    dim3 grid((unsigned)splits, (unsigned)s.Hk, (unsigned)s.T), block((unsigned)(warp * (s.Hq / s.Hk)));
-    dim3 cgrid((unsigned)s.Hq, (unsigned)s.T), cblock(kD);
-    const size_t q_lds = (size_t)(s.Hq / s.Hk) * kD * 4;
-    if (act == Act::F32) {
-        with_reader<float, false>(kv, s.Hk * kD, [&](auto rd) {
-            attention_partial_kernel<float, true><<<grid, block, q_lds, stream>>>(
-                static_cast<const float *>(q), s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace, splits,
-                sel, nsel, sel_ld, err);
-        });
-        attention_combine_kernel<float><<<cgrid, cblock, 0, stream>>>(workspace, splits, static_cast<const float *>(gate),
-                                                                      s.q_ts, s.q_hs, s.Hq, static_cast<float *>(out));
-    } else {
-        with_reader<uint16_t, false>(kv, s.Hk * kD, [&](auto rd) {
-            attention_partial_kernel<uint16_t, true><<<grid, block, q_lds, stream>>>(
-                static_cast<const uint16_t *>(q), s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace,
-                splits, sel, nsel, sel_ld, err);
-        });
-        attention_combine_kernel<uint16_t><<<cgrid, cblock, 0, stream>>>(workspace, splits,
-                                                                         static_cast<const uint16_t *>(gate), s.q_ts,
-                                                                         s.q_hs, s.Hq, static_cast<uint16_t *>(out));
-    }
-    STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), kv.q8 ? " kv8" : "", " T=", s.T, " pos0=", s.pos0, " Hq=", s.Hq,
-                           " Hk=", s.Hk, " splits=", splits);
-}
-}  // namespace
-
 void attention_gathered(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                         const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale,
                         void *out, float *workspace, size_t workspace_bytes, uint32_t *err, Act act,
                         hipStream_t stream, const int32_t *block_table, int64_t page_stride) {
-    attention_gathered_impl(q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, sel, nsel,
-                            sel_ld, scale, out, workspace, workspace_bytes, err, act, stream);
+    attention_dispatch<true>(q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, sel,
+                             nsel, sel_ld, scale, out, workspace, workspace_bytes, err, act, stream);
 }
 
 void attention_gathered(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
                         const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                         float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream) {
-    attention_gathered_impl(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel, nsel, sel_ld, scale, out,
-                            workspace, workspace_bytes, err, act, stream);
+    attention_dispatch<true>(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel, nsel, sel_ld, scale, out,
+                             workspace, workspace_bytes, err, act, stream);
 }
 
 void report_attention_error(const uint32_t e[3], const char *what) {
@@ -1128,9 +1087,7 @@ void wmma_attention_checks(const char *fn, const void *q, const void *gate, cons
     STRIX_CHECK(std::isfinite(scale) && scale > 0, fn, ": scale = ", scale);
     STRIX_CHECK(reinterpret_cast<uintptr_t>(q) % 16 == 0 && s.q_ts % 8 == 0 && s.q_hs % 8 == 0, fn, ": q ", q,
                 " and its strides (token ", s.q_ts, ", head ", s.q_hs, ") must be 16-byte aligned");
-    int dev = 0, warp = 0;
-    STRIX_HIP_CHECK(hipGetDevice(&dev), fn, ": current device");
-    STRIX_HIP_CHECK(hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev), fn, ": warp size");
+    const int warp = device_warp_size(256);
     STRIX_CHECK(warp == 32, fn, ": needs wave32 (gfx11 WMMA), device wave size ", warp);
 }
 size_t wmma_workspace(const AttentionShape &s, int64_t n) {

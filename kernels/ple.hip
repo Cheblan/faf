@@ -1,6 +1,7 @@
 #include "kernels/ple.hpp"
 
 #include "common/hip_check.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,18 +15,6 @@ constexpr int kThreads = 256;
 constexpr int64_t kMaxTokens = 65535;  // grid.y of ple_gate
 constexpr int64_t kMaxH = 16, kMaxK = 8, kMaxDilation = 16;
 constexpr int64_t kMaxD = 1 << 20;
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
 
 // Block (stream s, token t): the four sums over the stream's d columns, then vn for them.
 template <typename T>

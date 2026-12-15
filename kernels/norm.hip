@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -15,28 +16,8 @@ constexpr int64_t kMaxRowLen = 1 << 20; // far above any real norm width; catche
 constexpr int64_t kMaxRows = 0x7fffffff;
 constexpr int64_t kMaxGroups = 64;      // qwen4_exp has 4; catches a groups/d or tokens/groups mix-up
 
-// BF16 is carried as raw bits. RNE rounding, NaN kept a NaN - same as the
-// host-side round_to_bf16 the tests use.
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-
-template <typename T> __device__ inline float load(const T *p, int64_t i);
-template <> __device__ inline float load<float>(const float *p, int64_t i) { return p[i]; }
-template <> __device__ inline float load<uint16_t>(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-
-template <typename T> __device__ inline void store(T *p, int64_t i, float v);
-template <> __device__ inline void store<float>(float *p, int64_t i, float v) { p[i] = v; }
-template <> __device__ inline void store<uint16_t>(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
-
 // Round through the activation dtype (identity for F32).
-template <typename T> __device__ inline float round_act(float v);
-template <> __device__ inline float round_act<float>(float v) { return v; }
-template <> __device__ inline float round_act<uint16_t>(float v) { return bf16_bits_to_f32(f32_to_bf16_bits(v)); }
+template <typename T> __device__ inline float round_act(float v) { return as_stored<T>(v); }
 
 // 1 / sqrt(mean(x^2) + eps) for this block's row; all threads get the result.
 template <typename T>

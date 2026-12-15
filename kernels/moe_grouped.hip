@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/qsplit.hpp"
 #include "kernels/wmma_gemm.hpp"
 
@@ -17,16 +18,6 @@ constexpr int kThreads = 256;
 constexpr int kRouteThreads = 1024;  // one per bucket: E experts + the invalid-id bucket
 constexpr int kChunk = 32;           // Q4 codes per 16-byte load
 constexpr int R = kMoeTileRows;
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
 // The F16 kernels' x staging: a BF16 pair as F16 bits, rounded toward zero - exact in F16's normal range.
 __device__ inline uint32_t bf16x2_to_f16x2(uint32_t b) {
     return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float(b << 16), __uint_as_float(b & 0xffff0000u)));
@@ -1502,49 +1493,6 @@ void linear_q8_experts_combine_grouped(const void *h, const Q8DeviceView &w, int
     experts_combine_grouped<8>("linear_q8_experts_combine_grouped", h, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids,
                                coef, ws, ws_bytes, partial, M, A, y, act, math, stream, shared, h_f16,
                                w.layout == WeightLayout::Panel16);
-}
-
-namespace {
-
-template <int G>
-__global__ void __launch_bounds__(256)
-    repack_q5_to_p16_kernel(const uint8_t *src_q, const uint16_t *src_s, const uint16_t *src_m, uint8_t *dst_q,
-                            uint16_t *dst_s, uint16_t *dst_m, int64_t N, int64_t K) {
-    const int r = (int)threadIdx.x & 15;
-    const int kt_loc = (int)threadIdx.x >> 4;
-    const int64_t kt = (int64_t)blockIdx.x * 16 + kt_loc;
-    const int64_t p = (int64_t)blockIdx.y;
-    const int64_t KT = K / 32;
-    if (kt >= KT) return;
-    const int64_t row = p * 16 + r;
-    const int64_t k0 = kt * 32;
-    uint8_t *tile = dst_q + (p * KT + kt) * 320;
-    const uint8_t *rp = src_q + row * (K / 2 + K / 8);
-    reinterpret_cast<uint4 *>(tile)[r] = *reinterpret_cast<const uint4 *>(rp + k0 / 2);
-    *reinterpret_cast<uint32_t *>(tile + 256 + r * 4) = *reinterpret_cast<const uint32_t *>(rp + K / 2 + k0 / 8);
-    if (k0 % G == 0) {
-        const int64_t groups = K / G, g = k0 / G;
-        dst_s[(p * groups + g) * 16 + r] = src_s[row * groups + g];
-        dst_m[(p * groups + g) * 16 + r] = src_m[row * groups + g];
-    }
-}
-
-}  // namespace
-
-void repack_q5_to_panel16(const uint8_t *src_q, const uint16_t *src_s, const uint16_t *src_m, uint8_t *dst_q,
-                          uint16_t *dst_s, uint16_t *dst_m, int64_t N, int64_t K, int64_t G, hipStream_t stream) {
-    STRIX_CHECK(src_q && src_s && src_m && dst_q && dst_s && dst_m, "repack_q5_to_panel16: null pointer");
-    STRIX_CHECK(N >= 16 && N % 16 == 0, "repack_q5_to_panel16: N=", N, " must be a positive multiple of 16");
-    STRIX_CHECK(K >= 64 && K % 64 == 0 && K % G == 0, "repack_q5_to_panel16: K=", K,
-                " must be a positive multiple of 64 and G=", G);
-    const dim3 grid((unsigned)((K / 32 + 15) / 16), (unsigned)(N / 16)), block(256);
-    switch (G) {
-        case 32: repack_q5_to_p16_kernel<32><<<grid, block, 0, stream>>>(src_q, src_s, src_m, dst_q, dst_s, dst_m, N, K); break;
-        case 64: repack_q5_to_p16_kernel<64><<<grid, block, 0, stream>>>(src_q, src_s, src_m, dst_q, dst_s, dst_m, N, K); break;
-        case 128: repack_q5_to_p16_kernel<128><<<grid, block, 0, stream>>>(src_q, src_s, src_m, dst_q, dst_s, dst_m, N, K); break;
-        default: STRIX_FAIL("repack_q5_to_panel16: unsupported group size ", G);
-    }
-    STRIX_HIP_CHECK_LAUNCH("repack_q5_to_panel16", " N=", N, " K=", K, " G=", G);
 }
 
 }  // namespace strix::kernels
