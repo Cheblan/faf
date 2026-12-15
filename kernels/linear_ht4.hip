@@ -42,10 +42,12 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     }
 
     const int64_t g_tile_idx = (TileMode == 1) ? (n_tile * 2) : n_tile;
+    const bool has_tile2 = (TileMode == 2) || (TileMode == 1 && (g_tile_idx + 1) * 16 < N);
     const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (g_tile_idx * k_tiles + wave_id) * 32);
     const uint32_t *w_u_ptr = (TileMode == 2)
                                   ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32)
-                                  : ((TileMode == 1) ? ht4_uniform_ptr(w_g_ptr + k_tiles * 32) : nullptr);
+                                  : ((TileMode == 1) ? (has_tile2 ? ht4_uniform_ptr(w_g_ptr + k_tiles * 32) : w_g_ptr)
+                                                     : nullptr);
     const uint16_t *x_ptr[MR];
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
@@ -137,11 +139,13 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
                 for (int w = 0; w < KS; ++w) sg += lds[0][w][m][lane];
                 y_rot[(m0 + m) * N + n] = sg;
                 if constexpr (kDual) {
-                    float su = 0.0f;
+                    if (has_tile2) {
+                        float su = 0.0f;
 #pragma unroll
-                    for (int w = 0; w < KS; ++w) su += lds[1][w][m][lane];
-                    const int64_t n2 = (TileMode == 2) ? (n + (N >> 1)) : (n + 16);
-                    y_rot[(m0 + m) * N + n2] = su;
+                        for (int w = 0; w < KS; ++w) su += lds[1][w][m][lane];
+                        const int64_t n2 = (TileMode == 2) ? (n + (N >> 1)) : (n + 16);
+                        y_rot[(m0 + m) * N + n2] = su;
+                    }
                 }
             }
         }
@@ -677,7 +681,7 @@ template <int MR, bool ExactM = false, int TileMode = 0>
 void launch_decode_mr(const uint16_t *x_rot_f16, const uint32_t *q_u32, float *y_rot, int64_t M, int64_t N,
                       int64_t K, hipStream_t stream) {
     constexpr int kKS = 8;
-    const int64_t n_tiles = (TileMode != 0) ? (N / 32) : (N / 16);
+    const int64_t n_tiles = (TileMode == 1) ? ((N / 16 + 1) / 2) : ((TileMode == 2) ? (N / 32) : (N / 16));
     const dim3 grid((unsigned int)n_tiles, (unsigned int)((M + MR - 1) / MR));
     hipLaunchKernelGGL((linear_ht4_decode_kernel<MR, kKS, ExactM, TileMode>), grid, dim3(kKS * 32), 0, stream,
                        x_rot_f16, q_u32, y_rot, M, N, K);

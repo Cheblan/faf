@@ -140,6 +140,7 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     constexpr bool kDual = (TileMode != 0);
     const int64_t n_tile = (int64_t)blockIdx.x;
     const int64_t g_tile_idx = (TileMode == 1) ? (n_tile * 2) : n_tile;
+    const bool has_tile2 = (TileMode == 2) || (TileMode == 1 && (g_tile_idx + 1) * 16 < N);
     const int64_t slot = (int64_t)blockIdx.z * A + (int64_t)blockIdx.y;
     const int wave_id = ht4_uniform_i32((int)(threadIdx.x >> 5));
     const int lane = (int)(threadIdx.x & 31);
@@ -151,8 +152,11 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
             const float qnan = __int_as_float(0x7fc00000);
             y_rot[slot * N + g_tile_idx * 16 + lane] = qnan;
             if constexpr (kDual) {
-                const int64_t n2 = (TileMode == 2) ? (g_tile_idx * 16 + (N >> 1) + lane) : (g_tile_idx * 16 + 16 + lane);
-                y_rot[slot * N + n2] = qnan;
+                if (has_tile2) {
+                    const int64_t n2 =
+                        (TileMode == 2) ? (g_tile_idx * 16 + (N >> 1) + lane) : (g_tile_idx * 16 + 16 + lane);
+                    y_rot[slot * N + n2] = qnan;
+                }
             }
         }
         return;
@@ -167,7 +171,8 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (((int64_t)id * (N >> 4) + g_tile_idx) * k_tiles + wave_id) * 32);
     const uint32_t *w_u_ptr = (TileMode == 2)
                                   ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32)
-                                  : ((TileMode == 1) ? ht4_uniform_ptr(w_g_ptr + k_tiles * 32) : nullptr);
+                                  : ((TileMode == 1) ? (has_tile2 ? ht4_uniform_ptr(w_g_ptr + k_tiles * 32) : w_g_ptr)
+                                                     : nullptr);
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
@@ -227,8 +232,11 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
         }
         y_rot[slot * N + g_tile_idx * 16 + lane] = sg;
         if constexpr (kDual) {
-            const int64_t n2 = (TileMode == 2) ? (g_tile_idx * 16 + (N >> 1) + lane) : (g_tile_idx * 16 + 16 + lane);
-            y_rot[slot * N + n2] = su_acc;
+            if (has_tile2) {
+                const int64_t n2 =
+                    (TileMode == 2) ? (g_tile_idx * 16 + (N >> 1) + lane) : (g_tile_idx * 16 + 16 + lane);
+                y_rot[slot * N + n2] = su_acc;
+            }
         }
     }
 }
@@ -306,7 +314,7 @@ __device__ __forceinline__ wmma_f16x16 ht4_decode_wmma_b(uint32_t prev, uint32_t
 // ============================================================================
 
 template <bool FusedOut, bool COMBINE, bool XStrideSlot, typename OutT>
-__global__ void __launch_bounds__(256, 2) HT4_CUMODE
+__global__ void __launch_bounds__(256, 2)
     grouped_ht4_wmma_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                             const float *__restrict__ sv, bool sv_per_expert, const int32_t *__restrict__ ws,
                             int64_t A, int64_t N, int64_t K, OutT *__restrict__ out) {
@@ -588,7 +596,7 @@ __global__ void __launch_bounds__(256, 2) HT4_CUMODE
 // ============================================================================
 
 template <bool XStrideSlot, typename OutT, bool OutRotF16>
-__global__ void __launch_bounds__(256, 2) HT4_CUMODE
+__global__ void __launch_bounds__(256, 2)
     grouped_ht4_wmma_swiglu_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                    const float *__restrict__ sv, const float *__restrict__ down_su,
                                    bool down_su_per_expert, const int32_t *__restrict__ ws, int64_t A, int64_t I,
@@ -1058,7 +1066,7 @@ void launch_experts_raw_decode(const uint16_t *x_rot_f16, const Ht4ExpertsView &
                                float *y_rot, int64_t M, int64_t A, uint32_t *err, hipStream_t stream) {
     const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
     constexpr int kTileMode = DualSwi ? 2 : 1;
-    const int64_t n_tiles = w.N / 32;
+    const int64_t n_tiles = (kTileMode == 1) ? ((w.N / 16 + 1) / 2) : (w.N / 32);
     const dim3 grid((unsigned int)n_tiles, (unsigned int)A, (unsigned int)M);
     if (w.K <= 1024) {
         constexpr int kKS = 4;

@@ -122,10 +122,16 @@ __device__ __forceinline__ uint32_t ht4_pack_f16x2_u32(uint32_t src_lo, uint32_t
     const uint32_t h_hi = ht4_hash_u16<UsePk16, HiHi>(src_hi);
     // 0x6400 + s is exact FP16 (1024 + s) for s in 0..1020 (max 0x67FC, no carry into hi16).
     // Keep 0x64006400u in SGPR ("s") so VOP3 encodes 8-byte instruction without 32-bit inline literal.
-    const uint32_t c_magic = 0x64006400u;
     uint32_t pk;
-    asm("v_sad_u8 %0, %1, 0, %2" : "=v"(pk) : "v"(h_lo), "s"(c_magic));
-    asm("v_sad_hi_u8 %0, %1, 0, %2" : "=v"(pk) : "v"(h_hi), "v"(pk));
+    if constexpr (UsePk16) {
+        const uint32_t c_magic = 0x64006400u;
+        asm("v_sad_u8 %0, %1, 0, %2" : "=v"(pk) : "v"(h_lo), "s"(c_magic));
+        asm("v_sad_hi_u8 %0, %1, 0, %2" : "=v"(pk) : "v"(h_hi), "v"(pk));
+    } else {
+        const uint32_t f_lo = __builtin_amdgcn_sad_u8(h_lo, 0u, 0x6400u);
+        const uint32_t f_hi = __builtin_amdgcn_sad_u8(h_hi, 0u, 0x6400u);
+        pk = (f_hi << 16) | f_lo;
+    }
     const ht4_f16x2 v = __builtin_bit_cast(ht4_f16x2, pk);
     const ht4_f16x2 a = {(_Float16)0.00676727294921875f, (_Float16)0.00676727294921875f};
     const ht4_f16x2 b = {(_Float16)-10.3828125f, (_Float16)-10.3828125f};
