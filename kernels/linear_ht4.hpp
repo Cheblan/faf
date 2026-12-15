@@ -71,7 +71,7 @@ struct Ht4Scratch {
 };
 
 // Raw rotated linear: y_rot[M, N] (FP32) = x_rot_f16[M, K] (FP16) * dequant(W)^T.
-// Auto-dispatches decode (M <= 8) or WMMA prefill (M > 8).
+// Auto-dispatches 0-ULP split-invariant decode (M <= 16) or WMMA prefill (M > 16).
 void linear_ht4_raw(const uint16_t *x_rot_f16, const Ht4DeviceView &w, float *y_rot, int64_t M, hipStream_t stream);
 
 // Explicit decode and WMMA entry points (exposed for micro-benchmarking & verification).
