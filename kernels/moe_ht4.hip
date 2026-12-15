@@ -132,15 +132,12 @@ __global__ void __launch_bounds__(128, 4)
 // for both gate row n_tile and up row n_tile + I/16.
 // ============================================================================
 
-template <int KS, bool XStrideSlot, int TileMode>
+template <int KS, bool XStrideSlot, bool DualTile>
 __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     ht4_experts_raw_decode_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                   const int32_t *__restrict__ ids, float *__restrict__ y_rot, int64_t E, int64_t A,
                                   int64_t N, int64_t K, uint32_t *__restrict__ err) {
-    constexpr bool kDual = (TileMode != 0);
     const int64_t n_tile = (int64_t)blockIdx.x;
-    const int64_t g_tile_idx = (TileMode == 1) ? (n_tile * 2) : n_tile;
-    const bool has_tile2 = (TileMode == 2) || (TileMode == 1 && (g_tile_idx + 1) * 16 < N);
     const int64_t slot = (int64_t)blockIdx.z * A + (int64_t)blockIdx.y;
     const int wave_id = ht4_uniform_i32((int)(threadIdx.x >> 5));
     const int lane = (int)(threadIdx.x & 31);
@@ -150,14 +147,8 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
         if (n_tile == 0 && wave_id == 0 && lane == 0) ht4_record_bad_expert(err, id, slot);
         if (wave_id == 0 && lane < 16) {
             const float qnan = __int_as_float(0x7fc00000);
-            y_rot[slot * N + g_tile_idx * 16 + lane] = qnan;
-            if constexpr (kDual) {
-                if (has_tile2) {
-                    const int64_t n2 =
-                        (TileMode == 2) ? (g_tile_idx * 16 + (N >> 1) + lane) : (g_tile_idx * 16 + 16 + lane);
-                    y_rot[slot * N + n2] = qnan;
-                }
-            }
+            y_rot[slot * N + n_tile * 16 + lane] = qnan;
+            if constexpr (DualTile) y_rot[slot * N + (N >> 1) + n_tile * 16 + lane] = qnan;
         }
         return;
     }
@@ -168,11 +159,8 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
     const uint16_t *x_ptr = ht4_uniform_ptr(x_rot_f16 + x_row * K + ((int64_t)wave_id << 4));
 
-    const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (((int64_t)id * (N >> 4) + g_tile_idx) * k_tiles + wave_id) * 32);
-    const uint32_t *w_u_ptr = (TileMode == 2)
-                                  ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32)
-                                  : ((TileMode == 1) ? (has_tile2 ? ht4_uniform_ptr(w_g_ptr + k_tiles * 32) : w_g_ptr)
-                                                     : nullptr);
+    const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (((int64_t)id * (N >> 4) + n_tile) * k_tiles + wave_id) * 32);
+    const uint32_t *w_u_ptr = DualTile ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32) : nullptr;
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
@@ -186,7 +174,7 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
         acc_g = ht4_fdot2_u32(g23, xv.y, acc_g);
         acc_g = ht4_fdot2_u32(g45, xv.z, acc_g);
         acc_g = ht4_fdot2_u32(g67, xv.w, acc_g);
-        if constexpr (kDual) {
+        if constexpr (DualTile) {
             const uint32_t pu = __shfl(cu, (lane - 1) & 31, 32);
             uint32_t u01, u23, u45, u67;
             ht4_decode_u32_to_f16x2_4<true>(pu, cu, u01, u23, u45, u67);
@@ -200,12 +188,12 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     int64_t kt = wave_id;
     if (kt < k_tiles) {
         uint32_t cg = ht4_load_u32_saddr(w_g_ptr, w_lane_off);
-        uint32_t cu = kDual ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
+        uint32_t cu = DualTile ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
         for (; kt + KS < k_tiles; kt += KS) {
             w_g_ptr += KS * 32;
-            if constexpr (kDual) w_u_ptr += KS * 32;
+            if constexpr (DualTile) w_u_ptr += KS * 32;
             const uint32_t ncg = ht4_load_u32_saddr(w_g_ptr, w_lane_off);
-            const uint32_t ncu = kDual ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
+            const uint32_t ncu = DualTile ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
             step_pair(cg, cu);
             cg = ncg;
             cu = ncu;
@@ -215,12 +203,12 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     }
 
     acc_g += __shfl_xor(acc_g, 16, 32);
-    if constexpr (kDual) acc_u += __shfl_xor(acc_u, 16, 32);
+    if constexpr (DualTile) acc_u += __shfl_xor(acc_u, 16, 32);
 
-    __shared__ float lds[kDual ? 2 : 1][KS][16];
+    __shared__ float lds[DualTile ? 2 : 1][KS][16];
     if (lane < 16) {
         lds[0][wave_id][lane] = acc_g;
-        if constexpr (kDual) lds[1][wave_id][lane] = acc_u;
+        if constexpr (DualTile) lds[1][wave_id][lane] = acc_u;
     }
     __syncthreads();
     if (wave_id == 0 && lane < 16) {
@@ -228,16 +216,10 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
 #pragma unroll
         for (int w = 0; w < KS; ++w) {
             sg += lds[0][w][lane];
-            if constexpr (kDual) su_acc += lds[1][w][lane];
+            if constexpr (DualTile) su_acc += lds[1][w][lane];
         }
-        y_rot[slot * N + g_tile_idx * 16 + lane] = sg;
-        if constexpr (kDual) {
-            if (has_tile2) {
-                const int64_t n2 =
-                    (TileMode == 2) ? (g_tile_idx * 16 + (N >> 1) + lane) : (g_tile_idx * 16 + 16 + lane);
-                y_rot[slot * N + n2] = su_acc;
-            }
-        }
+        y_rot[slot * N + n_tile * 16 + lane] = sg;
+        if constexpr (DualTile) y_rot[slot * N + (N >> 1) + n_tile * 16 + lane] = su_acc;
     }
 }
 
@@ -1065,17 +1047,17 @@ template <bool XStrideSlot, bool DualSwi>
 void launch_experts_raw_decode(const uint16_t *x_rot_f16, const Ht4ExpertsView &w, const int32_t *ids,
                                float *y_rot, int64_t M, int64_t A, uint32_t *err, hipStream_t stream) {
     const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
-    constexpr int kTileMode = DualSwi ? 2 : 1;
-    const int64_t n_tiles = (kTileMode == 1) ? ((w.N / 16 + 1) / 2) : (w.N / 32);
+    (void)DualSwi;
+    const int64_t n_tiles = w.N / 32;
     const dim3 grid((unsigned int)n_tiles, (unsigned int)A, (unsigned int)M);
     if (w.K <= 1024) {
         constexpr int kKS = 4;
-        hipLaunchKernelGGL((ht4_experts_raw_decode_kernel<kKS, XStrideSlot, kTileMode>), grid, dim3(kKS * 32), 0,
-                           stream, x_rot_f16, q_u32, ids, y_rot, w.E, A, w.N, w.K, err);
+        hipLaunchKernelGGL((ht4_experts_raw_decode_kernel<kKS, XStrideSlot, true>), grid, dim3(kKS * 32), 0, stream,
+                           x_rot_f16, q_u32, ids, y_rot, w.E, A, w.N, w.K, err);
     } else {
         constexpr int kKS = 8;
-        hipLaunchKernelGGL((ht4_experts_raw_decode_kernel<kKS, XStrideSlot, kTileMode>), grid, dim3(kKS * 32), 0,
-                           stream, x_rot_f16, q_u32, ids, y_rot, w.E, A, w.N, w.K, err);
+        hipLaunchKernelGGL((ht4_experts_raw_decode_kernel<kKS, XStrideSlot, true>), grid, dim3(kKS * 32), 0, stream,
+                           x_rot_f16, q_u32, ids, y_rot, w.E, A, w.N, w.K, err);
     }
     STRIX_HIP_CHECK_LAUNCH("ht4_experts_raw_decode M=", M, " A=", A, " N=", w.N, " K=", w.K);
 }

@@ -20,11 +20,10 @@ namespace {
 // Software-pipelined weight tile prefetch across K tiles with split-K waves.
 // ============================================================================
 
-template <int MR, int KS, bool ExactM = false, int TileMode = 0>
+template <int MR, int KS, bool ExactM = false, bool DualTile = false>
 __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     linear_ht4_decode_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                              float *__restrict__ y_rot, int64_t M, int64_t N, int64_t K) {
-    constexpr bool kDual = (TileMode != 0);
     const int64_t n_tile = (int64_t)blockIdx.x;
     const int64_t m0 = (int64_t)blockIdx.y * MR;
     const int wave_id = ht4_uniform_i32((int)(threadIdx.x >> 5));
@@ -34,20 +33,15 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
 
     float acc_g[MR];
-    float acc_u[kDual ? MR : 1];
+    float acc_u[DualTile ? MR : 1];
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
         acc_g[m] = 0.0f;
-        if constexpr (kDual) acc_u[m] = 0.0f;
+        if constexpr (DualTile) acc_u[m] = 0.0f;
     }
 
-    const int64_t g_tile_idx = (TileMode == 1) ? (n_tile * 2) : n_tile;
-    const bool has_tile2 = (TileMode == 2) || (TileMode == 1 && (g_tile_idx + 1) * 16 < N);
-    const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (g_tile_idx * k_tiles + wave_id) * 32);
-    const uint32_t *w_u_ptr = (TileMode == 2)
-                                  ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32)
-                                  : ((TileMode == 1) ? (has_tile2 ? ht4_uniform_ptr(w_g_ptr + k_tiles * 32) : w_g_ptr)
-                                                     : nullptr);
+    const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (n_tile * k_tiles + wave_id) * 32);
+    const uint32_t *w_u_ptr = DualTile ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32) : nullptr;
     const uint16_t *x_ptr[MR];
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
@@ -73,7 +67,7 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
         uint32_t g01, g23, g45, g67;
         ht4_decode_u32_to_f16x2_4<true>(pg, cg, g01, g23, g45, g67);
         uint32_t u01 = 0u, u23 = 0u, u45 = 0u, u67 = 0u;
-        if constexpr (kDual) {
+        if constexpr (DualTile) {
             const uint32_t pu = __shfl(cu, (lane - 1) & 31, 32);
             ht4_decode_u32_to_f16x2_4<true>(pu, cu, u01, u23, u45, u67);
         }
@@ -84,7 +78,7 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
                 acc_g[m] = ht4_fdot2_u32(g23, xvs[m].y, acc_g[m]);
                 acc_g[m] = ht4_fdot2_u32(g45, xvs[m].z, acc_g[m]);
                 acc_g[m] = ht4_fdot2_u32(g67, xvs[m].w, acc_g[m]);
-                if constexpr (kDual) {
+                if constexpr (DualTile) {
                     acc_u[m] = ht4_fdot2_u32(u01, xvs[m].x, acc_u[m]);
                     acc_u[m] = ht4_fdot2_u32(u23, xvs[m].y, acc_u[m]);
                     acc_u[m] = ht4_fdot2_u32(u45, xvs[m].z, acc_u[m]);
@@ -97,12 +91,12 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     int64_t kt = wave_id;
     if (kt < k_tiles) {
         uint32_t cg = ht4_load_u32_saddr(w_g_ptr, w_lane_off);
-        uint32_t cu = kDual ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
+        uint32_t cu = DualTile ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
         for (; kt + KS < k_tiles; kt += KS) {
             w_g_ptr += KS * 32;
-            if constexpr (kDual) w_u_ptr += KS * 32;
+            if constexpr (DualTile) w_u_ptr += KS * 32;
             const uint32_t ncg = ht4_load_u32_saddr(w_g_ptr, w_lane_off);
-            const uint32_t ncu = kDual ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
+            const uint32_t ncu = DualTile ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
             step(cg, cu);
             cg = ncg;
             cu = ncu;
@@ -117,20 +111,20 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
         acc_g[m] += __shfl_xor(acc_g[m], 16, 32);
-        if constexpr (kDual) acc_u[m] += __shfl_xor(acc_u[m], 16, 32);
+        if constexpr (DualTile) acc_u[m] += __shfl_xor(acc_u[m], 16, 32);
     }
 
-    __shared__ float lds[kDual ? 2 : 1][KS][MR][16];
+    __shared__ float lds[DualTile ? 2 : 1][KS][MR][16];
     if (lane < 16) {
 #pragma unroll
         for (int m = 0; m < MR; ++m) {
             lds[0][wave_id][m][lane] = acc_g[m];
-            if constexpr (kDual) lds[1][wave_id][m][lane] = acc_u[m];
+            if constexpr (DualTile) lds[1][wave_id][m][lane] = acc_u[m];
         }
     }
     __syncthreads();
     if (wave_id == 0 && lane < 16) {
-        const int64_t n = g_tile_idx * 16 + lane;
+        const int64_t n = n_tile * 16 + lane;
 #pragma unroll
         for (int m = 0; m < MR; ++m) {
             if (ExactM || (m0 + m < M)) {
@@ -138,14 +132,11 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
 #pragma unroll
                 for (int w = 0; w < KS; ++w) sg += lds[0][w][m][lane];
                 y_rot[(m0 + m) * N + n] = sg;
-                if constexpr (kDual) {
-                    if (has_tile2) {
-                        float su = 0.0f;
+                if constexpr (DualTile) {
+                    float su = 0.0f;
 #pragma unroll
-                        for (int w = 0; w < KS; ++w) su += lds[1][w][m][lane];
-                        const int64_t n2 = (TileMode == 2) ? (n + (N >> 1)) : (n + 16);
-                        y_rot[(m0 + m) * N + n2] = su;
-                    }
+                    for (int w = 0; w < KS; ++w) su += lds[1][w][m][lane];
+                    y_rot[(m0 + m) * N + (N >> 1) + n] = su;
                 }
             }
         }
@@ -677,37 +668,37 @@ __global__ void ht4_dump_codebook_kernel(uint16_t *out) {
     if (idx < 65536u) out[idx] = ht4_codebook_f16_bits_u16(idx);
 }
 
-template <int MR, bool ExactM = false, int TileMode = 0>
+template <int MR, bool ExactM = false, bool DualTile = false>
 void launch_decode_mr(const uint16_t *x_rot_f16, const uint32_t *q_u32, float *y_rot, int64_t M, int64_t N,
                       int64_t K, hipStream_t stream) {
     constexpr int kKS = 8;
-    const int64_t n_tiles = (TileMode == 1) ? ((N / 16 + 1) / 2) : ((TileMode == 2) ? (N / 32) : (N / 16));
+    const int64_t n_tiles = DualTile ? (N / 32) : (N / 16);
     const dim3 grid((unsigned int)n_tiles, (unsigned int)((M + MR - 1) / MR));
-    hipLaunchKernelGGL((linear_ht4_decode_kernel<MR, kKS, ExactM, TileMode>), grid, dim3(kKS * 32), 0, stream,
+    hipLaunchKernelGGL((linear_ht4_decode_kernel<MR, kKS, ExactM, DualTile>), grid, dim3(kKS * 32), 0, stream,
                        x_rot_f16, q_u32, y_rot, M, N, K);
     STRIX_HIP_CHECK_LAUNCH("linear_ht4_decode M=", M, " N=", N, " K=", K);
 }
 
-template <int TileMode>
+template <bool DualTile>
 void launch_raw_decode_rows(const uint16_t *x_rot_f16, const uint32_t *q_u32, float *y_rot, int64_t M, int64_t N,
                             int64_t K, hipStream_t stream) {
-    if (M == 1) launch_decode_mr<1, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 2) launch_decode_mr<2, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 3) launch_decode_mr<3, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 4) launch_decode_mr<4, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 5) launch_decode_mr<5, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 6) launch_decode_mr<6, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 7) launch_decode_mr<7, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 8) launch_decode_mr<8, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 9) launch_decode_mr<5, false, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 10) launch_decode_mr<5, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 11) launch_decode_mr<6, false, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 12) launch_decode_mr<6, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 13) launch_decode_mr<7, false, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 14) launch_decode_mr<7, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (M == 15) launch_decode_mr<8, false, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if ((M % 8) == 0) launch_decode_mr<8, true, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else launch_decode_mr<8, false, TileMode>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    if (M == 1) launch_decode_mr<1, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 2) launch_decode_mr<2, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 3) launch_decode_mr<3, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 4) launch_decode_mr<4, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 5) launch_decode_mr<5, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 6) launch_decode_mr<6, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 7) launch_decode_mr<7, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 8) launch_decode_mr<8, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 9) launch_decode_mr<5, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 10) launch_decode_mr<5, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 11) launch_decode_mr<6, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 12) launch_decode_mr<6, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 13) launch_decode_mr<7, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 14) launch_decode_mr<7, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (M == 15) launch_decode_mr<8, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if ((M % 8) == 0) launch_decode_mr<8, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else launch_decode_mr<8, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
 }
 
 void check_ht4_view(const char *fn, const Ht4DeviceView &w) {
@@ -735,10 +726,10 @@ void linear_ht4_raw_decode(const uint16_t *x_rot_f16, const Ht4DeviceView &w, fl
     ht4_check_no_overlap("linear_ht4_raw_decode", "y_rot", y_rot, M * w.N * 4, "x_rot_f16", x_rot_f16, M * w.K * 2);
 
     const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
-    if (w.N <= 2560) {
-        launch_raw_decode_rows<1>(x_rot_f16, q_u32, y_rot, M, w.N, w.K, stream);
+    if (w.N <= 2560 && (w.N % 32) == 0) {
+        launch_raw_decode_rows<true>(x_rot_f16, q_u32, y_rot, M, w.N, w.K, stream);
     } else {
-        launch_raw_decode_rows<0>(x_rot_f16, q_u32, y_rot, M, w.N, w.K, stream);
+        launch_raw_decode_rows<false>(x_rot_f16, q_u32, y_rot, M, w.N, w.K, stream);
     }
 }
 
@@ -878,7 +869,7 @@ void linear_ht4_swiglu_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &
         ht4_check_no_overlap("linear_ht4_swiglu_from_rot", "scratch_y_f32", scratch_y_f32, M * w_gate_up.N * 4, "h", h,
                              M * I * es_out);
         const auto *q_u32 = reinterpret_cast<const uint32_t *>(w_gate_up.q);
-        launch_raw_decode_rows<2>(x_rot_f16, q_u32, scratch_y_f32, M, w_gate_up.N, w_gate_up.K, stream);
+        launch_raw_decode_rows<true>(x_rot_f16, q_u32, scratch_y_f32, M, w_gate_up.N, w_gate_up.K, stream);
         fwht128_out_swiglu(scratch_y_f32, w_gate_up.sv, h, M, I, out_act, stream, nullptr, 0, nullptr, down_su, false,
                            force_down_rot_f16);
         return;
