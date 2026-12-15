@@ -600,9 +600,16 @@ struct TailContext {
 // of hashes with nothing after it, a call written out instead of made. The rest (a comma where the sentence ran on, a
 // heading whose siblings already have bodies) is a bet, and a bet about a short answer is not worth a stray token:
 // measured on 2188 short answers, none ended on a certain shape except the one the guard let through at 29 characters.
+// The last line of an answer that is not a way for an answer to end, named for the response and the counters. The
+// three whose name says the *shape* (`span`, `fence`, `hashes`) and the call are certain; `punctuation` and
+// `heading` are bets, and a short answer is left to finish itself on a bet.
+enum class TailRule : uint8_t { Finished, Span, Fence, Hashes, Call, Punctuation, Heading };
+const char *tail_rule_name(TailRule rule);  // "", "span", "fence", "hashes", "call", "punctuation", "heading"
+
 struct TailVerdict {
-    bool finished;  // true: the answer may stop here
-    bool certain;   // and when false: false whatever the answer's length, so no shortness floor applies
+    bool finished;          // true: the answer may stop here
+    bool certain;           // and when false: false whatever the answer's length, so no shortness floor applies
+    TailRule rule = TailRule::Finished;  // which of them, for the label and the counter
 };
 
 TailVerdict ends_where(std::string_view tail, TailContext ctx = {});
@@ -682,6 +689,13 @@ struct GenerationResult {
     // The answer ends on a tool call it wrote out as text instead of making: the tool did not run, the model waits
     // for a result, and the client would otherwise read the turn as finished (serve/output_parser.hpp).
     bool ends_on_written_call = false;
+    // What the answer's last line was when it was handed over, if that line is one an answer cannot end on
+    // (serve/engine.cpp::ends_where). Reported on the response as `strix.cut_tail` and counted per shape.
+    // The guard's veto is only available where the model *asked* to stop and could be refused: a request that spent
+    // its budget, or one a provider cut, reaches the client with the same hole in the text and no signal at all.
+    // A client that can send a turn asks; the label is what makes asking possible.
+    TailRule cut_tail = TailRule::Finished;
+    bool cut_tail_certain = false;  // and a shape no answer ends on, not the guard's bet about a comma
     int64_t malformed_tool_calls = 0;  // streamed calls that went out but weren't well-formed (OutputParser)
     BackendStats backend;  // this request's share (wait_max: the longest wait of the session so far)
     bool thinking_budget_hit = false;  // the engine closed the think block (kThinkingStop was fed)
@@ -734,6 +748,10 @@ struct EngineStats {
     int64_t think_end_blocked = 0;  // GenerationResult::think_end_blocked, summed
     int64_t text_end_blocked = 0;   // GenerationResult::text_end_blocked, summed
     int64_t written_tool_calls = 0;  // GenerationResult::ends_on_written_call, summed
+    // Answers handed over on each refused tail (Engine::run, whatever ended the turn): -1 is not a shape, it is
+    // "the guard vetoed and the model fixed it", which never reaches here.
+    int64_t cut_tail_span = 0, cut_tail_fence = 0, cut_tail_hashes = 0, cut_tail_call = 0, cut_tail_punctuation = 0,
+            cut_tail_heading = 0;
     int64_t think_closed_for_call = 0;  // GenerationResult::think_closed_for_call, summed
     // The time contract (all measured; the phases run back to back, so it sums exactly):
     //   ttft = queue + cache_load + vision + prefill   (a request's first token, from its enqueue)

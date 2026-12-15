@@ -2198,6 +2198,23 @@ void HttpServer::routes() {
         metric("strix_agg_written_tool_calls_total", "counter",
                "Answers that ended on a tool call the model wrote out as text, which no client received.",
                (double)s.written_tool_calls);
+        // Answers handed over on a tail the engine's own rules refuse. The guard vetoes an end of turn it is offered;
+        // a turn that ran out of its budget never offers one, and this is the only count that says it happened.
+        const std::pair<const char *, double> cut_tails[] = {
+            {"span", (double) s.cut_tail_span},   {"fence", (double) s.cut_tail_fence},
+            {"hashes", (double) s.cut_tail_hashes}, {"call", (double) s.cut_tail_call},
+            {"punctuation", (double) s.cut_tail_punctuation}, {"heading", (double) s.cut_tail_heading},
+        };
+        for (size_t k = 0; k < sizeof cut_tails / sizeof *cut_tails; ++k) {
+            if (cut_tails[k].second <= 0) continue;
+            const std::string lbl = "{tail=\"" + std::string(cut_tails[k].first) + "\"}";
+            if (k == 0)
+                metric("strix_agg_cut_tails_total", "counter",
+                       "Answers handed over on a tail ends_where refuses, by shape (serve/engine.cpp).",
+                       cut_tails[k].second, lbl.c_str());
+            else
+                sample("strix_agg_cut_tails_total", lbl.c_str(), cut_tails[k].second);
+        }
         metric("strix_agg_think_closed_for_call_total", "counter",
                "Think blocks the engine closed ahead of a tool call the model began inside them.",
                (double)s.think_closed_for_call);
