@@ -132,14 +132,14 @@ __global__ void __launch_bounds__(128, 4)
 // for both gate row n_tile and up row n_tile + I/16.
 // ============================================================================
 
-template <int KS, bool XStrideSlot, bool DualSwi>
-__global__ void __launch_bounds__(KS * 32, 4)
+template <int KS, bool XStrideSlot, bool DualTile>
+__global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
     ht4_experts_raw_decode_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                   const int32_t *__restrict__ ids, float *__restrict__ y_rot, int64_t E, int64_t A,
                                   int64_t N, int64_t K, uint32_t *__restrict__ err) {
     const int64_t n_tile = (int64_t)blockIdx.x;
     const int64_t slot = (int64_t)blockIdx.z * A + (int64_t)blockIdx.y;
-    const int wave_id = (int)(threadIdx.x >> 5);
+    const int wave_id = ht4_uniform_i32((int)(threadIdx.x >> 5));
     const int lane = (int)(threadIdx.x & 31);
 
     const int32_t id = ids[slot];
@@ -148,26 +148,25 @@ __global__ void __launch_bounds__(KS * 32, 4)
         if (wave_id == 0 && lane < 16) {
             const float qnan = __int_as_float(0x7fc00000);
             y_rot[slot * N + n_tile * 16 + lane] = qnan;
-            if constexpr (DualSwi) y_rot[slot * N + (N >> 1) + n_tile * 16 + lane] = qnan;
+            if constexpr (DualTile) y_rot[slot * N + (N >> 1) + n_tile * 16 + lane] = qnan;
         }
         return;
     }
 
     const int64_t k_tiles = K >> 4;
-    const int64_t tiles_per_expert = (N >> 4) * k_tiles;
     const int64_t x_row = XStrideSlot ? slot : (int64_t)blockIdx.z;
-    const int64_t x_col_off = (lane >= 16) ? 8 : 0;
-    const uint16_t *x_base = x_rot_f16 + x_row * K + x_col_off;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
+    const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
+    const uint16_t *x_ptr = ht4_uniform_ptr(x_rot_f16 + x_row * K + ((int64_t)wave_id << 4));
 
-    const uint32_t *w_g_base = q_u32 + ((int64_t)id * (N >> 4) + n_tile) * k_tiles * 32;
-    const uint32_t *w_u_base = DualSwi ? (w_g_base + (N >> 5) * k_tiles * 32) : nullptr;
-    (void)tiles_per_expert;
+    const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (((int64_t)id * (N >> 4) + n_tile) * k_tiles + wave_id) * 32);
+    const uint32_t *w_u_ptr = DualTile ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32) : nullptr;
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
 
-    auto step_pair = [&](uint32_t cg, uint32_t cu, int64_t kt_cur) {
-        const uint4 xv = *reinterpret_cast<const uint4 *>(x_base + (kt_cur << 4));
+    auto step_pair = [&](uint32_t cg, uint32_t cu) {
+        const uint4 xv = ht4_load_u4_saddr(x_ptr, x_lane_off);
         const uint32_t pg = __shfl(cg, (lane - 1) & 31, 32);
         uint32_t g01, g23, g45, g67;
         ht4_decode_u32_to_f16x2_4<true>(pg, cg, g01, g23, g45, g67);
@@ -175,7 +174,7 @@ __global__ void __launch_bounds__(KS * 32, 4)
         acc_g = ht4_fdot2_u32(g23, xv.y, acc_g);
         acc_g = ht4_fdot2_u32(g45, xv.z, acc_g);
         acc_g = ht4_fdot2_u32(g67, xv.w, acc_g);
-        if constexpr (DualSwi) {
+        if constexpr (DualTile) {
             const uint32_t pu = __shfl(cu, (lane - 1) & 31, 32);
             uint32_t u01, u23, u45, u67;
             ht4_decode_u32_to_f16x2_4<true>(pu, cu, u01, u23, u45, u67);
@@ -188,25 +187,28 @@ __global__ void __launch_bounds__(KS * 32, 4)
 
     int64_t kt = wave_id;
     if (kt < k_tiles) {
-        uint32_t cg = w_g_base[kt * 32 + lane];
-        uint32_t cu = DualSwi ? w_u_base[kt * 32 + lane] : 0u;
+        uint32_t cg = ht4_load_u32_saddr(w_g_ptr, w_lane_off);
+        uint32_t cu = DualTile ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
         for (; kt + KS < k_tiles; kt += KS) {
-            const uint32_t ncg = w_g_base[(kt + KS) * 32 + lane];
-            const uint32_t ncu = DualSwi ? w_u_base[(kt + KS) * 32 + lane] : 0u;
-            step_pair(cg, cu, kt);
+            w_g_ptr += KS * 32;
+            if constexpr (DualTile) w_u_ptr += KS * 32;
+            const uint32_t ncg = ht4_load_u32_saddr(w_g_ptr, w_lane_off);
+            const uint32_t ncu = DualTile ? ht4_load_u32_saddr(w_u_ptr, w_lane_off) : 0u;
+            step_pair(cg, cu);
             cg = ncg;
             cu = ncu;
+            x_ptr += KS * 16;
         }
-        step_pair(cg, cu, kt);
+        step_pair(cg, cu);
     }
 
     acc_g += __shfl_xor(acc_g, 16, 32);
-    if constexpr (DualSwi) acc_u += __shfl_xor(acc_u, 16, 32);
+    if constexpr (DualTile) acc_u += __shfl_xor(acc_u, 16, 32);
 
-    __shared__ float lds[DualSwi ? 2 : 1][KS][16];
+    __shared__ float lds[DualTile ? 2 : 1][KS][16];
     if (lane < 16) {
         lds[0][wave_id][lane] = acc_g;
-        if constexpr (DualSwi) lds[1][wave_id][lane] = acc_u;
+        if constexpr (DualTile) lds[1][wave_id][lane] = acc_u;
     }
     __syncthreads();
     if (wave_id == 0 && lane < 16) {
@@ -214,10 +216,10 @@ __global__ void __launch_bounds__(KS * 32, 4)
 #pragma unroll
         for (int w = 0; w < KS; ++w) {
             sg += lds[0][w][lane];
-            if constexpr (DualSwi) su_acc += lds[1][w][lane];
+            if constexpr (DualTile) su_acc += lds[1][w][lane];
         }
         y_rot[slot * N + n_tile * 16 + lane] = sg;
-        if constexpr (DualSwi) y_rot[slot * N + (N >> 1) + n_tile * 16 + lane] = su_acc;
+        if constexpr (DualTile) y_rot[slot * N + (N >> 1) + n_tile * 16 + lane] = su_acc;
     }
 }
 
@@ -344,10 +346,11 @@ __global__ void __launch_bounds__(256, 2)
         return;
     }
 
-    const int wave = tid >> 5, lane = tid & 31;
+    const int wave = ht4_uniform_i32(tid >> 5), lane = tid & 31;
     const int64_t k_tiles = K >> 4;
     const int64_t my_n_tile = (int64_t)bucket * (N >> 4) + (bn_base >> 4) + wave;
-    const uint32_t *w_tile_row = q_u32 + my_n_tile * k_tiles * 32;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
+    const uint32_t *w_tile_ptr = ht4_uniform_ptr(q_u32 + my_n_tile * k_tiles * 32);
 
     const auto emit_fwht_strip = [&](int r, int lr, const float4 &sv4) {
         if (r >= rows) return;
@@ -388,7 +391,8 @@ __global__ void __launch_bounds__(256, 2)
 
         const int x_r = tid >> 2, x_c8 = (tid & 3) * 8;
         const uint16_t *x_ptr = (tid < TMA * 64 && x_r < rows) ? (x_rot_f16 + xoff[x_r] + x_c8) : nullptr;
-        uint32_t q_cur[2] = {w_tile_row[lane], w_tile_row[32 + lane]};
+        uint32_t q_cur[2] = {ht4_load_u32_saddr(w_tile_ptr, w_lane_off),
+                             ht4_load_u32_saddr(w_tile_ptr + 32, w_lane_off)};
         uint4 x_pf = x_ptr ? *reinterpret_cast<const uint4 *>(x_ptr) : make_uint4(0, 0, 0, 0);
 
         int buf = 0;
@@ -401,9 +405,9 @@ __global__ void __launch_bounds__(256, 2)
             const uint32_t q0 = q_cur[0], q1 = q_cur[1];
             const bool has_next = (k0 + BK < K);
             if (has_next) {
-                const int64_t kt = (k0 + BK) >> 4;
-                q_cur[0] = w_tile_row[kt * 32 + lane];
-                q_cur[1] = w_tile_row[(kt + 1) * 32 + lane];
+                w_tile_ptr += 64;
+                q_cur[0] = ht4_load_u32_saddr(w_tile_ptr, w_lane_off);
+                q_cur[1] = ht4_load_u32_saddr(w_tile_ptr + 32, w_lane_off);
                 if (x_ptr) x_pf = *reinterpret_cast<const uint4 *>(x_ptr + k0 + BK);
             }
 
@@ -467,7 +471,8 @@ __global__ void __launch_bounds__(256, 2)
 
         const int x_r = tid >> 2, x_c8 = (tid & 3) * 8;
         const uint16_t *x_ptr = (x_r < rows) ? (x_rot_f16 + xoff[x_r] + x_c8) : nullptr;
-        uint32_t q_cur[2] = {w_tile_row[lane], w_tile_row[32 + lane]};
+        uint32_t q_cur[2] = {ht4_load_u32_saddr(w_tile_ptr, w_lane_off),
+                             ht4_load_u32_saddr(w_tile_ptr + 32, w_lane_off)};
         uint4 x_pf = x_ptr ? *reinterpret_cast<const uint4 *>(x_ptr) : make_uint4(0, 0, 0, 0);
 
         const int ws_row = wave * 16 + (lane & 15);
@@ -493,9 +498,9 @@ __global__ void __launch_bounds__(256, 2)
 
             const bool has_next = (k0 + BK < K);
             if (has_next) {
-                const int64_t kt = (k0 + BK) >> 4;
-                q_cur[0] = w_tile_row[kt * 32 + lane];
-                q_cur[1] = w_tile_row[(kt + 1) * 32 + lane];
+                w_tile_ptr += 64;
+                q_cur[0] = ht4_load_u32_saddr(w_tile_ptr, w_lane_off);
+                q_cur[1] = ht4_load_u32_saddr(w_tile_ptr + 32, w_lane_off);
                 if (x_ptr) x_pf = *reinterpret_cast<const uint4 *>(x_ptr + k0 + BK);
             }
 
@@ -628,12 +633,13 @@ __global__ void __launch_bounds__(256, 2)
         return;
     }
 
-    const int wave = tid >> 5, lane = tid & 31;
+    const int wave = ht4_uniform_i32(tid >> 5), lane = tid & 31;
     const int64_t N = 2 * I;
     const int64_t k_tiles = K >> 4;
     const int64_t exp_tile_off = (int64_t)bucket * (N >> 4);
-    const uint32_t *wg_base = q_u32 + (exp_tile_off + (bi_base >> 4) + wave) * k_tiles * 32;
-    const uint32_t *wu_base = q_u32 + (exp_tile_off + ((I + bi_base) >> 4) + wave) * k_tiles * 32;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
+    const uint32_t *wg_ptr = ht4_uniform_ptr(q_u32 + (exp_tile_off + (bi_base >> 4) + wave) * k_tiles * 32);
+    const uint32_t *wu_ptr = ht4_uniform_ptr(q_u32 + (exp_tile_off + ((I + bi_base) >> 4) + wave) * k_tiles * 32);
 
     const int col_in_tile = lane & 15;
     const int64_t fw_col0 = bi_base + (int64_t)lane * 4;
@@ -714,8 +720,8 @@ __global__ void __launch_bounds__(256, 2)
 
         const int x_r = tid >> 2, x_c8 = (tid & 3) * 8;
         const uint16_t *x_ptr = (tid < TMA * 64 && x_r < rows) ? (x_rot_f16 + xoff[x_r] + x_c8) : nullptr;
-        uint32_t qg_cur[2] = {wg_base[lane], wg_base[32 + lane]};
-        uint32_t qu_cur[2] = {wu_base[lane], wu_base[32 + lane]};
+        uint32_t qg_cur[2] = {ht4_load_u32_saddr(wg_ptr, w_lane_off), ht4_load_u32_saddr(wg_ptr + 32, w_lane_off)};
+        uint32_t qu_cur[2] = {ht4_load_u32_saddr(wu_ptr, w_lane_off), ht4_load_u32_saddr(wu_ptr + 32, w_lane_off)};
         uint4 x_pf = x_ptr ? *reinterpret_cast<const uint4 *>(x_ptr) : make_uint4(0, 0, 0, 0);
 
         int buf = 0;
@@ -729,11 +735,12 @@ __global__ void __launch_bounds__(256, 2)
             const uint32_t qu0 = qu_cur[0], qu1 = qu_cur[1];
             const bool has_next = (k0 + BK < K);
             if (has_next) {
-                const int64_t kt = (k0 + BK) >> 4;
-                qg_cur[0] = wg_base[kt * 32 + lane];
-                qg_cur[1] = wg_base[(kt + 1) * 32 + lane];
-                qu_cur[0] = wu_base[kt * 32 + lane];
-                qu_cur[1] = wu_base[(kt + 1) * 32 + lane];
+                wg_ptr += 64;
+                wu_ptr += 64;
+                qg_cur[0] = ht4_load_u32_saddr(wg_ptr, w_lane_off);
+                qg_cur[1] = ht4_load_u32_saddr(wg_ptr + 32, w_lane_off);
+                qu_cur[0] = ht4_load_u32_saddr(wu_ptr, w_lane_off);
+                qu_cur[1] = ht4_load_u32_saddr(wu_ptr + 32, w_lane_off);
                 if (x_ptr) x_pf = *reinterpret_cast<const uint4 *>(x_ptr + k0 + BK);
             }
 
@@ -798,8 +805,8 @@ __global__ void __launch_bounds__(256, 2)
 
         const int x_r = tid >> 2, x_c8 = (tid & 3) * 8;
         const uint16_t *x_ptr = (x_r < rows) ? (x_rot_f16 + xoff[x_r] + x_c8) : nullptr;
-        uint32_t qg_cur[2] = {wg_base[lane], wg_base[32 + lane]};
-        uint32_t qu_cur[2] = {wu_base[lane], wu_base[32 + lane]};
+        uint32_t qg_cur[2] = {ht4_load_u32_saddr(wg_ptr, w_lane_off), ht4_load_u32_saddr(wg_ptr + 32, w_lane_off)};
+        uint32_t qu_cur[2] = {ht4_load_u32_saddr(wu_ptr, w_lane_off), ht4_load_u32_saddr(wu_ptr + 32, w_lane_off)};
         uint4 x_pf = x_ptr ? *reinterpret_cast<const uint4 *>(x_ptr) : make_uint4(0, 0, 0, 0);
 
         const int ws_row = wave * 16 + (lane & 15);
@@ -825,9 +832,9 @@ __global__ void __launch_bounds__(256, 2)
 
             const bool has_next = (k0 + BK < K);
             if (has_next) {
-                const int64_t kt = (k0 + BK) >> 4;
-                qg_cur[0] = wg_base[kt * 32 + lane];
-                qg_cur[1] = wg_base[(kt + 1) * 32 + lane];
+                wg_ptr += 64;
+                qg_cur[0] = ht4_load_u32_saddr(wg_ptr, w_lane_off);
+                qg_cur[1] = ht4_load_u32_saddr(wg_ptr + 32, w_lane_off);
                 if (x_ptr) x_pf = *reinterpret_cast<const uint4 *>(x_ptr + k0 + BK);
             }
 
@@ -854,9 +861,9 @@ __global__ void __launch_bounds__(256, 2)
             lds_barrier();
 
             if (has_next) {
-                const int64_t kt = (k0 + BK) >> 4;
-                qu_cur[0] = wu_base[kt * 32 + lane];
-                qu_cur[1] = wu_base[(kt + 1) * 32 + lane];
+                wu_ptr += 64;
+                qu_cur[0] = ht4_load_u32_saddr(wu_ptr, w_lane_off);
+                qu_cur[1] = ht4_load_u32_saddr(wu_ptr + 32, w_lane_off);
             }
 
 #pragma unroll
@@ -1040,16 +1047,17 @@ template <bool XStrideSlot, bool DualSwi>
 void launch_experts_raw_decode(const uint16_t *x_rot_f16, const Ht4ExpertsView &w, const int32_t *ids,
                                float *y_rot, int64_t M, int64_t A, uint32_t *err, hipStream_t stream) {
     const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
-    const int64_t n_tiles = DualSwi ? (w.N / 32) : (w.N / 16);
+    (void)DualSwi;
+    const int64_t n_tiles = w.N / 32;
     const dim3 grid((unsigned int)n_tiles, (unsigned int)A, (unsigned int)M);
     if (w.K <= 1024) {
         constexpr int kKS = 4;
-        hipLaunchKernelGGL((ht4_experts_raw_decode_kernel<kKS, XStrideSlot, DualSwi>), grid, dim3(kKS * 32), 0,
-                           stream, x_rot_f16, q_u32, ids, y_rot, w.E, A, w.N, w.K, err);
+        hipLaunchKernelGGL((ht4_experts_raw_decode_kernel<kKS, XStrideSlot, true>), grid, dim3(kKS * 32), 0, stream,
+                           x_rot_f16, q_u32, ids, y_rot, w.E, A, w.N, w.K, err);
     } else {
         constexpr int kKS = 8;
-        hipLaunchKernelGGL((ht4_experts_raw_decode_kernel<kKS, XStrideSlot, DualSwi>), grid, dim3(kKS * 32), 0,
-                           stream, x_rot_f16, q_u32, ids, y_rot, w.E, A, w.N, w.K, err);
+        hipLaunchKernelGGL((ht4_experts_raw_decode_kernel<kKS, XStrideSlot, true>), grid, dim3(kKS * 32), 0, stream,
+                           x_rot_f16, q_u32, ids, y_rot, w.E, A, w.N, w.K, err);
     }
     STRIX_HIP_CHECK_LAUNCH("ht4_experts_raw_decode M=", M, " A=", A, " N=", w.N, " K=", w.K);
 }
