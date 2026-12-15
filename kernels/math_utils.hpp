@@ -10,6 +10,48 @@
 
 namespace strix::kernels {
 
+#if defined(__HIP_DEVICE_COMPILE__)
+#define STRIX_CUMODE __attribute__((target("cumode")))
+#else
+#define STRIX_CUMODE
+#endif
+
+__device__ __forceinline__ int strix_uniform_i32(int v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_readfirstlane(v);
+#else
+    return v;
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ const T *strix_uniform_ptr(const T *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint64_t u = reinterpret_cast<uintptr_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane((uint32_t)u);
+    const uint32_t hi = __builtin_amdgcn_readfirstlane((uint32_t)(u >> 32));
+    return reinterpret_cast<const T *>((uint64_t)lo | ((uint64_t)hi << 32));
+#else
+    return p;
+#endif
+}
+
+__device__ __forceinline__ uint32_t strix_saddr_off(uint32_t byte_off) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(byte_off));
+#endif
+    return byte_off;
+}
+
+// Pack two exact BF16 values already in FP32 (integers 0..255 have low 16 bits == 0) into one bf16x2 u32.
+__device__ __forceinline__ uint32_t pack_bf16_pair_exact(float lo, float hi) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(__float_as_uint(hi), __float_as_uint(lo), 0x07060302u);
+#else
+    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+#endif
+}
+
 __device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
 
 __device__ inline uint16_t f32_to_bf16_bits(float f) {
