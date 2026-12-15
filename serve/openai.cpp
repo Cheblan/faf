@@ -553,6 +553,7 @@ json::Value strix_ext(const GenerationResult &r, bool clamped, const std::string
     json::Value s = json::Value::object();
     s.set("max_tokens_clamped", json::Value::boolean(clamped));
     if (r.dropped_partial_call) s.set("dropped_partial_tool_call", json::Value::boolean(true));
+    if (r.ends_on_written_call) s.set("written_tool_call", json::Value::boolean(true));
     if (r.malformed_tool_calls > 0) s.set("malformed_tool_calls", json::Value::integer(r.malformed_tool_calls));
     s.set("thinking_budget_hit", json::Value::boolean(r.thinking_budget_hit));
     if (r.think_nudges > 0) s.set("think_nudges", json::Value::integer(r.think_nudges));

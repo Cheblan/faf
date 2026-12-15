@@ -169,12 +169,23 @@ void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputE
         content_tail_ += bytes;
         if (content_tail_.size() > kContentTail * 2) content_tail_.erase(0, content_tail_.size() - kContentTail);
         for (const char ch : bytes) {
-            if ((unsigned char)ch > ' ') ++content_chars_;
+            if ((unsigned char)ch > ' ') {
+                if (!line_text_) line_markup_ = ch == '<';  // a line's first character says prose or markup
+                ++content_chars_, line_text_ = true;
+            }
             if (ch == '`') ++line_ticks_;
             if (ch == '\n') {
+                // Read the head before note_line, which is what flips the fence state the head is judged in.
+                const bool fence = line_opens_fence();
                 note_line(line_head_);
+                // Keep the count of the last line that had text, the way the heading level is kept: a guard reading
+                // the answer after its final newline is still reading the line that ended there. A fence line's own
+                // backticks are not a span - it is the closer of a block that would otherwise read as one left open.
+                if (line_text_) last_line_ticks_ = fence ? 0 : line_ticks_, last_line_markup_ = line_markup_;
                 line_head_.clear();
                 line_ticks_ = 0;
+                line_text_ = false;
+                line_markup_ = false;
             } else if (line_head_.size() < 16)
                 line_head_ += ch;  // fences and headings both live in a line's first characters
             note_markup(ch);  // after the line state above: it decides whether a tag is text or block markup

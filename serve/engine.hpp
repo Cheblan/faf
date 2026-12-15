@@ -595,10 +595,19 @@ struct TailContext {
     bool call_as_text = false;        // it ends on a tool call the model wrote out instead of making
 };
 
-// The tails an answer cannot legitimately end on (serve/engine.cpp). The context comes from the parser's line state:
-// which fence is open and what headings the answer has already used.
-bool ends_message(std::string_view tail, TailContext ctx = {});
+// The tails an answer cannot legitimately end on (serve/engine.cpp), and whether the shape is proof on its own.
+// `certain` is a shape no prose ends on whatever its length - a ``` block left open, an inline span left open, a run
+// of hashes with nothing after it, a call written out instead of made. The rest (a comma where the sentence ran on, a
+// heading whose siblings already have bodies) is a bet, and a bet about a short answer is not worth a stray token:
+// measured on 2188 short answers, none ended on a certain shape except the one the guard let through at 29 characters.
+struct TailVerdict {
+    bool finished;  // true: the answer may stop here
+    bool certain;   // and when false: false whatever the answer's length, so no shortness floor applies
+};
 
+TailVerdict ends_where(std::string_view tail, TailContext ctx = {});
+// ends_where().finished, for a caller that only wants the answer.
+bool ends_message(std::string_view tail, TailContext ctx = {});
 // What the engine feeds ahead of a tool call begun inside the think block (Engine::Options::think_close_on_call):
 // the template's think close; the newline before it is the model's own.
 constexpr const char *kThinkCloseBeforeCall = "</think>\n\n";
@@ -670,6 +679,9 @@ struct GenerationResult {
     int64_t decode_forwards = 0, fed_tokens = 0;
     int64_t tool_calls = 0;       // tool calls in the answer
     bool dropped_partial_call = false;
+    // The answer ends on a tool call it wrote out as text instead of making: the tool did not run, the model waits
+    // for a result, and the client would otherwise read the turn as finished (serve/output_parser.hpp).
+    bool ends_on_written_call = false;
     int64_t malformed_tool_calls = 0;  // streamed calls that went out but weren't well-formed (OutputParser)
     BackendStats backend;  // this request's share (wait_max: the longest wait of the session so far)
     bool thinking_budget_hit = false;  // the engine closed the think block (kThinkingStop was fed)
@@ -721,6 +733,7 @@ struct EngineStats {
     int64_t think_nudges = 0;  // thinking nudges fed
     int64_t think_end_blocked = 0;  // GenerationResult::think_end_blocked, summed
     int64_t text_end_blocked = 0;   // GenerationResult::text_end_blocked, summed
+    int64_t written_tool_calls = 0;  // GenerationResult::ends_on_written_call, summed
     int64_t think_closed_for_call = 0;  // GenerationResult::think_closed_for_call, summed
     // The time contract (all measured; the phases run back to back, so it sums exactly):
     //   ttft = queue + cache_load + vision + prefill   (a request's first token, from its enqueue)

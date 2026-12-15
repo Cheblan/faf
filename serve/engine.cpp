@@ -79,23 +79,25 @@ bool ends_sentence(std::string_view tail) {
     return std::isalpha(before) || before == ')' || before == '`' || before == '"' || before == '\'' || before >= 0x80;
 }
 
-bool ends_message(std::string_view tail, TailContext ctx) {
+TailVerdict ends_where(std::string_view tail, TailContext ctx) {
     size_t b = tail.size();
     while (b > 0 && (unsigned char)tail[b - 1] <= ' ') --b;  // white space is not part of the last line
-    if (b == 0) return true;  // nothing written yet: there is no half a sentence here to keep open
-    if (ctx.inside_fence) return false;  // an answer does not end inside a block it left open
-    if (ctx.call_as_text) return false;  // it ends on a call the model wrote out: it waits for a result, not a period
+    if (b == 0) return {true, false};  // nothing written yet: there is no half a sentence here to keep open
+    if (ctx.inside_fence) return {false, true};  // an answer does not end inside a block it left open
+    // it ends on a call the model wrote out: it waits for a result, not a period
+    if (ctx.call_as_text) return {false, true};
     const size_t nl = tail.rfind('\n', b - 1);
     const std::string_view line = nl == std::string_view::npos ? tail.substr(0, b) : tail.substr(nl + 1, b - nl - 1);
     switch (line[line.size() - 1]) {
         // No ';': a finished answer can be one statement (`free(p);`, `SELECT * FROM users;`), and a tail that ends on
-        // one is code, not a sentence the stream cut short.
-        case ',': case ':': case '(': case '[': case '{': return false;  // the sentence ran on
+        // one is code, not a sentence the stream cut short. A ':' is not certain either: 1598 of the 2165 short
+        // answers in the local logs ended on one before a tool call ("Fixing them:"), which is a finished intent.
+        case ',': case ':': case '(': case '[': case '{': return {false, false};  // the sentence ran on
         default: break;
     }
     // A code span the stream stopped inside. The parser's count of the line is the one to trust: the window keeps 512
     // bytes, a finished answer's last line was measured at up to 1855, and cutting that line in half counted the ticks
-    // of a span the model had closed as one it left open - 10 false vetoes in 632 real finished turns. Without parser
+    // of a span the model had closed as one it left open - 11 false vetoes in 632 real finished turns. Without parser
     // state the window has to do it, where a line of nothing but ticks is fence markup rather than a span.
     int ticks = ctx.line_ticks;
     if (ticks < 0) {
@@ -107,7 +109,7 @@ bool ends_message(std::string_view tail, TailContext ctx) {
         }
         if (only_ticks) ticks = 0;
     }
-    if (ticks % 2 == 1) return false;
+    if (ticks % 2 == 1) return {false, true};  // no sentence ends inside a code span it never closed
     // A run of hashes with nothing after it is a heading the stream stopped writing ("### 13. Open Risks" cut after
     // its first token, which a capped veto run reached). No answer ends on hashes alone, and unlike the sibling test
     // this needs no context: it is unfinished whatever came before.
@@ -115,17 +117,20 @@ bool ends_message(std::string_view tail, TailContext ctx) {
     while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;  // CommonMark allows up to 3 spaces
     size_t hashes = 0;
     while (i + hashes < line.size() && line[i + hashes] == '#') ++hashes;
-    if (hashes >= 1 && hashes <= 6 && i + hashes == line.size()) return false;
+    if (hashes >= 1 && hashes <= 6 && i + hashes == line.size()) return {false, true};
     // One rule, shared with the parser that counts the lines (OutputParser::heading_level): the guard would
     // otherwise disagree with the counter it reads about what a heading is. The level comes from the parser where it
     // was asked - the window's line can be the tail of a heading longer than 512 bytes, whose hashes are gone.
     const int level = ctx.heading_level >= 0 ? ctx.heading_level : OutputParser::heading_level(line);
-    if (level == 0) return true;  // not a heading: a finished answer
+    if (level == 0) return {true, false};  // not a heading: a finished answer
     // A heading with nothing under it is unfinished only in a document that already has a sibling at its level:
     // "#### 18" is how every GSM8K answer ends, and guarding that shape is how another engine lost its maths scores
-    // (Halogen 0.18.16). The first heading of a level may legitimately be the last line of the answer.
-    return (ctx.heading_levels_above & (1 << (level - 1))) == 0;
+    // (Halogen 0.18.16). The first heading of a level may legitimately be the last line of the answer, and a short
+    // answer that ends on one is a table of contents, not a report the stream abandoned.
+    return {(ctx.heading_levels_above & (1 << (level - 1))) == 0, false};
 }
+
+bool ends_message(std::string_view tail, TailContext ctx) { return ends_where(tail, ctx).finished; }
 
 // How many times the text guard may veto one turn, and how much text must be there before the first. A veto is not a
 // free "keep going": denied its end of turn at an answer it meant to finish, this model writes the next best token,
@@ -134,6 +139,10 @@ bool ends_message(std::string_view tail, TailContext ctx) {
 // anything (see the progress test in the decode loop's guard).
 constexpr int64_t kTextEndBlocks = 4;
 constexpr int64_t kTextEndMinChars = 256;
+// How much text a *certain* shape waits for: enough that there is an answer to keep open at all. The floor above is
+// what let a 29-character answer end on an unclosed code span (`... the final `) with the model meaning to name a
+// control token in it: the shape was known, the length was not enough to spend a veto on it.
+constexpr int64_t kTextEndCertainChars = 16;
 
 Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     : be_(backend),
@@ -1410,6 +1419,7 @@ void Engine::run(Job &job, Slot &sl) {
             stats_.think_nudges += res.think_nudges;
             stats_.think_end_blocked += res.think_end_blocked;
             stats_.text_end_blocked += res.text_end_blocked;
+            stats_.written_tool_calls += res.ends_on_written_call ? 1 : 0;
             stats_.think_closed_for_call += res.think_closed_for_call;
             stats_.mtp_accepted_tokens += res.mtp_accepted_tokens;
             sl.mtp_accepted += res.mtp_accepted_tokens;
@@ -1738,18 +1748,27 @@ void Engine::run(Job &job, Slot &sl) {
             // common/sampling.cpp), never in an answer too short for a missing tail to be worth a stray token, and
             // never twice in a row on the same text: a model that answers a veto with white space or nothing at all
             // has said its piece, so the next one is refused and the cap bounds the rest.
-            // The shortness floor is a bet about a *tail*, and a call written out as text is not a bet: the model
-            // asked for a result that will never come, at any length (serve/output_parser.hpp::call_written_as_text).
-            const bool call_as_text = parser.call_written_as_text();
+            // A call written out instead of made is a tail no rule about prose recognises, and the model is waiting
+            // for a result that nothing will send. It is vetoed like any other armed tail - measured: denied its end
+            // of turn, it wrote nothing new - and the turn is labelled as well, which is the part a client can act on
+            // (res.ends_on_written_call, serve/openai.cpp).
+            const bool call_as_text = parser.call_written_as_text() || parser.written_call_open();
+            const int64_t chars = parser.content_chars();
             if (options_.text_end_guard && !so && parser.in_content() && res.text_end_blocked < kTextEndBlocks &&
-                parser.content_chars() > text_veto_at && parser.tool_calls() + parser.malformed_calls() == 0 &&
-                (call_as_text || parser.content_chars() >= kTextEndMinChars) &&
-                !ends_message(parser.content_tail(), {parser.in_fence(), parser.heading_levels_above(),
-                                                      parser.content_line_ticks(), parser.ending_heading_level(),
-                                                      call_as_text}) &&
-                ban_tokens(rows, r, end_ids)) {
-                ++res.text_end_blocked;
-                text_veto_at = parser.content_chars();
+                chars > text_veto_at && chars >= kTextEndCertainChars &&
+                parser.tool_calls() + parser.malformed_calls() == 0) {
+                const TailVerdict tail = ends_where(parser.content_tail(), {parser.in_fence(),
+                                                                             parser.heading_levels_above(),
+                                                                             parser.content_line_ticks(),
+                                                                             parser.ending_heading_level(),
+                                                                             call_as_text});
+                // A shape no answer ends on is judged on its own; a comma or a heading's sibling is a bet, and a bet
+                // about a short answer is not worth the token it spends.
+                if (!tail.finished && chars >= (tail.certain ? kTextEndCertainChars : kTextEndMinChars) &&
+                    ban_tokens(rows, r, end_ids)) {
+                    ++res.text_end_blocked;
+                    text_veto_at = chars;
+                }
             }
             if (!req.parallel_tool_calls && (parser.tool_calls() + parser.malformed_calls()) >= 1 && !parser.in_call())
                 ban_tokens(rows, r, {call_begin_});
@@ -2459,6 +2478,14 @@ void Engine::run(Job &job, Slot &sl) {
         if (!events.empty()) sink.on_events(events);
         res.reasoning_tokens = parser.reasoning_tokens();
         res.dropped_partial_call = parser.dropped_partial_call();
+        // The call the model wrote as prose instead of making, if its answer ends on it: the tool did not run and the
+        // model is still waiting for its result. Rescued from the parser's markup watch, which saw the tags where a
+        // newline was missing (Config::literal_tags) and kept them as text.
+        res.ends_on_written_call = parser.call_written_as_text() || parser.written_call_open();
+        if (res.ends_on_written_call)
+            slog_event(LogLevel::Warning, "tools", "the answer ends on a tool call it wrote out as text: no call was "
+                       "sent, and the model is waiting for a result that cannot come (a tag with no newline before "
+                       "it is text - Config::literal_tags)");
         res.malformed_tool_calls = parser.malformed_calls();
         res.decode_ms = (t_dec_end - t_first) * 1e3;
         res.tool_calls = parser.tool_calls();

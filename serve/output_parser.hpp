@@ -104,9 +104,12 @@ public:
     // Backticks on the line the answer ends on - the guard's inline-code test, and it cannot come from the tail
     // window: a finished answer's last line measured up to 1855 bytes where the window keeps 512, and the line of a
     // span the model closed properly reads as one it left open once its start fell out of the window (measured on
-    // 10 of 632 real finished turns). 0 for the line of a fence marker and inside a block: there the ticks are the
-    // block's markup, which in_fence already judges.
-    int content_line_ticks() const { return fence_open_ || line_opens_fence() ? 0 : line_ticks_; }
+    // 11 of 632 real finished turns). 0 for the line of a fence marker and inside a block: there the ticks are the
+    // block's markup, which in_fence already judges. A tail ending on a newline answers for the last line that had
+    // text, as ending_heading_level does: a line break does not close an inline span.
+    int content_line_ticks() const {
+        return fence_open_ || line_opens_fence() ? 0 : line_text_ ? line_ticks_ : last_line_ticks_;
+    }
     // The level of the heading the answer ends on (0: it ends on something else), from the line the parser is
     // writing and not from the window, for the same reason: a heading longer than the window loses its hashes.
     int ending_heading_level() const {
@@ -118,6 +121,11 @@ public:
     // the "<function=" a call must carry, its close tag - and only with nothing written after it, so an answer that
     // named the tags and moved on, or documented them in a block, is left alone.
     bool call_written_as_text() const { return call_text_end_at_ >= 0 && content_chars_ == call_text_end_at_; }
+    // A call the model wrote out and never closed, whose markup is the last thing the answer wrote: the same wait
+    // for a result, cut short (measured live: prose, ":", the open tag, "<function=bash>", a parameter,
+    // "</function>", and the end of the turn with no closing tag). The line test is what leaves a report that named
+    // the tags and then went back to prose alone.
+    bool written_call_open() const { return open_tag_ && fn_tag_ && (line_text_ ? line_markup_ : last_line_markup_); }
     // The level of a "### " heading line, 1 to 6; 0 for anything else (a line of seven '#' is not a heading). Public
     // because serve/engine.cpp::ends_message applies the same rule to the tail, and the two must not disagree: an
     // answer whose heading the parser counted and the guard failed to recognise would veto on the next one.
@@ -170,6 +178,10 @@ private:
     int64_t headings_[7] = {};  // completed heading lines by level (1 to 6); [0] is unused
     int last_line_level_ = 0;   // level of the last completed line that had text, 0 if it was not a heading
     int64_t line_ticks_ = 0;    // backticks on the line being written, reset by its newline
+    int64_t last_line_ticks_ = 0;  // backticks of the last completed line that had text, 0 for a fence marker line
+    bool line_text_ = false;    // the line being written has a character other than white space on it
+    bool line_markup_ = false;      // its first character is a '<': the line is markup, not prose
+    bool last_line_markup_ = false;  // the same, for the last completed line that had text
     // The markup watch: how far each tag spelling has got, whether the answer is inside a spelled-out call, and
     // where the last complete one ended (-1: none). call_text_end_at_ equal to content_chars_ is "nothing since".
     size_t open_step_ = 0, close_step_ = 0, fn_step_ = 0;

@@ -432,9 +432,11 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "no end of turn in the text while the answer could not have ended there - a heading whose siblings already "
          "have bodies, an inline code span or a ``` block left open, a sentence cut at a comma or a bracket, or a "
          "tool call the answer wrote out instead of making (Engine::Options::text_end_guard, "
-         "serve/engine.cpp::ends_message); from 256 characters of answer (except the written-out call, which is not a "
-         "guess), at most 4 vetoes a turn and only while the text keeps growing, never under a response_format "
-         "grammar, so a model that really finished can still stop; off for like-for-like comparisons"},
+         "serve/engine.cpp::ends_where); from 256 characters of answer, from 16 for a shape no prose ends on, at most "
+         "4 vetoes a turn and only while the "
+         "text keeps growing, never under a response_format grammar, so a model that really finished can still stop; "
+         "a written-out call is labelled too (strix.written_tool_call, strix_agg_written_tool_calls_total), because "
+         "denied its end of turn the model writes nothing new; off for like-for-like comparisons"},
         {"literal-tags", K::OnOff, 0, 0, "on",
          "a </think> / <tool_call> / </tool_call> token not right after a newline is text (OutputParser::Config::literal_tags); off for like-for-like comparisons"},
         {"think-close-on-call", K::OnOff, 0, 0, "on",
