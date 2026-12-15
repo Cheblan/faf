@@ -105,9 +105,9 @@ void judge(const Tokenizer &tok, const Case &c, int mode) {
     ++checked;
     if (got != c.want) {
         ++failures;
-        std::printf("FAIL  %-34s mode %d: want %s, got %s (rule=%s certain=%d ticks=%d heading=%d chars=%lld)\n",
+        std::printf("FAIL  %-34s mode %d: want %s, got %s (rule=%s certain=%d span=%d heading=%d chars=%lld)\n",
                     c.name, mode, want_name(c.want), want_name(got), tail_rule_name(d.tail.rule), (int) d.tail.certain,
-                    parser.content_line_ticks(), parser.ending_heading_level(), (long long) parser.content_chars());
+                    parser.content_line_span_open() ? 1 : 0, parser.ending_heading_level(), (long long) parser.content_chars());
         const std::string tail = std::string(parser.content_tail());
         std::printf("      tail: [%s]\n", tail.substr(tail.size() > 90 ? tail.size() - 90 : 0).c_str());
         return;
@@ -120,26 +120,20 @@ void check(const Tokenizer &tok, const Case &c) {
 }
 
 const Case kCases[] = {
-        // The turn this guard was changed for: an agent naming a control token inside inline code, at 29 characters,
-        // ended with a clean stop on the open span. The shape was known; the 256-character floor spent no veto on it.
-        {"cut_short_open_span", kVeto,
-         R"X(The model kept dropping the final `)X"},
-        // The same tail one character short of anything worth refusing: there is no answer here to keep open.
-        {"ctl_shorter_than_the_shape_floor", kShort, R"X(a `)X"},
-        {"000_ctl_gsm8k_heading", kFinished,
-         R"CASE(Solve for x: 3x + 5 = 17.
+    {"000_ctl_gsm8k_heading", kFinished,
+     R"CASE(Solve for x: 3x + 5 = 17.
 
 Subtract 5 from both sides: 3x = 12. Divide by 3.
 
 #### 18
 )CASE"},
-        {"001_ctl_first_heading_last_line", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. A shape no answer ends on - an open code span, a block never closed, a run of hashes - is refused at any length; a comma, or a heading whose siblings already have bodies, is a bet, and a bet is only worth refusing in an answer long enough to be missing a tail. Everything else is taken at its word, because a veto spends a token the model did not ask for, and the model answers a veto with what it finds next: measured to be a backtick, a brace, a run of semicolons, or its own last line again.
+    {"001_ctl_first_heading_last_line", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. A shape no answer ends on - an open code span, a block never closed, a run of hashes - is refused at any length; a comma, or a heading whose siblings already have bodies, is a bet, and a bet is only worth refusing in an answer long enough to be missing a tail. Everything else is taken at its word, because a veto spends a token the model did not ask for, and the model answers a veto with what it finds next: measured to be a backtick, a brace, a run of semicolons, or its own last line again.
 
 ### 2. Open risks
 )CASE"},
-        {"002_ctl_heading_with_body", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"002_ctl_heading_with_body", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -149,8 +143,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The veto budget is the risk: four vetoes and the guard stops.
 )CASE"},
-        {"003_ctl_closed_fence", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"003_ctl_closed_fence", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -163,8 +157,8 @@ if (options_.text_end_guard && !so)
     ban_tokens(rows, r, end_ids);
 ```
 )CASE"},
-        {"004_ctl_code_fence_then_sentence", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"004_ctl_code_fence_then_sentence", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -176,8 +170,8 @@ int x = 1;
 
 That is the whole of it.
 )CASE"},
-        {"005_ctl_statement_semicolon", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"005_ctl_statement_semicolon", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -189,8 +183,8 @@ The cleanup is one line:
 free(p);
 ```
 )CASE"},
-        {"006_ctl_sql_in_prose", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"006_ctl_sql_in_prose", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -198,8 +192,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The query to run is SELECT * FROM users;
 )CASE"},
-        {"007_ctl_bare_semicolon", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"007_ctl_bare_semicolon", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -207,8 +201,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 So the last statement is: free(p);
 )CASE"},
-        {"008_ctl_ends_on_inline_code", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"008_ctl_ends_on_inline_code", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -216,8 +210,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The counter lives in `content_chars_`.
 )CASE"},
-        {"009_ctl_ends_on_bold", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"009_ctl_ends_on_bold", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -225,8 +219,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 which is why **the veto is bounded**.
 )CASE"},
-        {"010_ctl_table_row", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"010_ctl_table_row", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -234,8 +228,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 | prefill | 4.1 ms | 16k |
 )CASE"},
-        {"011_ctl_bullet", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"011_ctl_bullet", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -244,8 +238,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 - the tail rule
 - the floor
 )CASE"},
-        {"012_ctl_ends_on_period", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"012_ctl_ends_on_period", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -253,8 +247,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 That is the fix.
 )CASE"},
-        {"013_ctl_colon_then_period", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"013_ctl_colon_then_period", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -262,8 +256,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 Note: the answer ends with a period.
 )CASE"},
-        {"014_ctl_json_object", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"014_ctl_json_object", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -271,8 +265,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 {"ok": true}
 )CASE"},
-        {"015_ctl_tag_in_code_span", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"015_ctl_tag_in_code_span", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -280,8 +274,27 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The model writes `<tool_call>` and the parser reads it.
 )CASE"},
-        {"017_ctl_control_token_prose", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"016_ctl_tool_call_in_fence", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+The wire format looks like this:
+
+```
+<tool_call>
+<function=bash>
+<parameter=command>
+ls
+</parameter>
+</function>
+</tool_call>
+```
+)CASE"},
+    {"017_ctl_control_token_prose", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -289,8 +302,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 We kept the marker <|im_start|> out of the mask.
 )CASE"},
-        {"018_ctl_ends_on_closed_tag_prose", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"018_ctl_ends_on_closed_tag_prose", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -298,8 +311,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The element closes with </function>.
 )CASE"},
-        {"019_ctl_fence_closer_no_newline", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"019_ctl_fence_closer_no_newline", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -308,8 +321,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 ```sh
 go test ./... && go build ./...
 ```)CASE"},
-        {"020_ctl_fence_closer_newline", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"020_ctl_fence_closer_newline", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -319,8 +332,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 go test ./...
 ```
 )CASE"},
-        {"021_ctl_two_blocks_then_prose", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"021_ctl_two_blocks_then_prose", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -332,8 +345,8 @@ go test
 
 and that is the whole check.
 )CASE"},
-        {"022_ctl_ends_on_bold_no_period", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"022_ctl_ends_on_bold_no_period", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -341,8 +354,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 **VERDICT: VERIFIED GREEN**
 )CASE"},
-        {"023_ctl_ends_on_closed_quote", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"023_ctl_ends_on_closed_quote", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -350,8 +363,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 All of it is in the note "do exactly this and nothing else."
 )CASE"},
-        {"024_ctl_ends_on_path_in_span", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"024_ctl_ends_on_path_in_span", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -360,8 +373,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 The log is the one at
 `/home/jang/.pi/agent/sessions/x/y.jsonl`
 )CASE"},
-        {"025_ctl_prompt_echo_close_tag", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"025_ctl_prompt_echo_close_tag", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -371,8 +384,8 @@ and the file list ends with
 /tmp/zchat-q.md
 </modified-files>
 )CASE"},
-        {"026_cut_heading_no_sibling_body", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"026_cut_heading_no_sibling_body", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -383,8 +396,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 ### 2. Method
 
 )CASE"},
-        {"027_cut_bare_hashes", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"027_cut_bare_hashes", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -393,8 +406,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 and the notes follow
 
 ###)CASE"},
-        {"028_cut_open_fence", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"028_cut_open_fence", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -406,40 +419,40 @@ The function is:
 def guard(tail):
     return tail
 )CASE"},
-        {"029_cut_comma", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"029_cut_comma", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
 Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
 
 The three rules are the tail, the floor,)CASE"},
-        {"030_cut_colon", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"030_cut_colon", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
 Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
 
 Which leaves two options:)CASE"},
-        {"031_cut_open_bracket", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"031_cut_open_bracket", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
 Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
 
 The rule sits in serve/engine.cpp (next to the tail test ()CASE"},
-        {"032_cut_inline_code", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"032_cut_inline_code", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
 Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
 
 The counter lives in `content)CASE"},
-        {"033_cut_open_span_newline", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"033_cut_open_span_newline", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -447,8 +460,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The difference is `in_reasoning or the content flag
 )CASE"},
-        {"034_cut_open_span_blank_lines", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"034_cut_open_span_blank_lines", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -458,8 +471,8 @@ The difference is `in_reasoning or the content flag
 
 
 )CASE"},
-        {"035_ctl_two_open_spans", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"035_ctl_two_open_spans", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -467,8 +480,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The difference is `in_reasoning or `parser.in_content
 )CASE"},
-        {"036_ctl_closed_span_newline", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"036_ctl_closed_span_newline", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -477,8 +490,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 The difference is `in_reasoning` or `parser.in_content()`.
 
 )CASE"},
-        {"037_ctl_fence_closer_then_blank", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"037_ctl_fence_closer_then_blank", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -492,24 +505,24 @@ if (!ends_message(tail, ctx))
 ```
 
 )CASE"},
-        {"038_cut_inline_code_quote", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"038_cut_inline_code_quote", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
 Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
 
 The note you quoted is verbatim from `pi-gate/loop-guard/loop-guard.ts::duplicateCallText` (terse style). The "model writes `)CASE"},
-        {"039_knows_nothing_bare_word_tail", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"039_knows_nothing_bare_word_tail", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
 Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
 
 and the reason this matters for the)CASE"},
-        {"040_cut_call_unclosed", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"040_cut_call_unclosed", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -522,8 +535,8 @@ node --version
 </parameter>
 </function>
 )CASE"},
-        {"042_ctl_call_then_prose", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"042_ctl_call_then_prose", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -536,8 +549,8 @@ node --version
 </parameter>
 </function>
  That is the call it meant, written as text, and the report goes on to say why no result can come back for it here.)CASE"},
-        {"043_cut_call_written_as_text", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"043_cut_call_written_as_text", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -550,24 +563,24 @@ node --version; grep -n isShellTool inspect.ts
 </parameter>
 </function>
 </tool_call>)CASE"},
-        {"044_cut_call_written_as_text_short", kVeto,
-         R"CASE(Let me check the loop guard's own test before judging:<tool_call>
+    {"044_cut_call_written_as_text_short", kVeto,
+     R"CASE(Let me check the loop guard's own test before judging:<tool_call>
 <function=bash>
 <parameter=command>
 node --version; grep -n isShellTool inspect.ts
 </parameter>
 </function>
 </tool_call>)CASE"},
-        {"046_ctl_call_then_more_answer", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"046_ctl_call_then_more_answer", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
 Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
 
  For instance <tool_call> <function=bash> <parameter=command> node --version; grep -n isShellTool inspect.ts </parameter> </function> </tool_call> is what a call looks like on the wire. That is the whole of the format.)CASE"},
-        {"047_ctl_tags_named_but_no_call", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"047_ctl_tags_named_but_no_call", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -575,8 +588,27 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The stream opens with <tool_call> and closes it with </tool_call>.
 )CASE"},
-        {"049_ctl_call_in_a_closed_span", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"048_ctl_call_inside_a_fence", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+The wire format is:
+
+```
+<tool_call>
+<function=bash>
+<parameter=command>
+node --version; grep -n isShellTool inspect.ts
+</parameter>
+</function>
+</tool_call>
+```
+)CASE"},
+    {"049_ctl_call_in_a_closed_span", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -584,8 +616,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The exact bytes are `<tool_call> <function=bash> <parameter=command> node --version; grep -n isShellTool inspect.ts </parameter> </function> </tool_call>`
 )CASE"},
-        {"050_ctl_long_line_even_ticks", kFinished,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"050_ctl_long_line_even_ticks", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -594,8 +626,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 The guard arms only when the line the answer ends on is one no finished report could produce, which is the whole reason it is safe to run on a report as dense as this one, where a single line of prose carries a dozen `code spans` of file names like `serve/output_parser.cpp` and `pi-gate/loop-guard/loop-guard.ts` and every one of them is closed before the line ends, which the tail window of 512 bytes cannot see from its own end of the line, so it counted the ticks it could see and was wrong about a span the model had closed.
 )CASE"},
-        {"051_cut_long_line_odd_ticks", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"051_cut_long_line_odd_ticks", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -603,8 +635,8 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 
 The guard arms only when the line the answer ends on is one no finished report could produce, which is the whole reason it is safe to run on a report as dense as this one, where a single line of prose carries a dozen `code spans` of file names like `serve/output_parser.cpp` and `pi-gate/loop-guard/loop-guard.ts` and every one of them is closed before the line ends, which the tail window of 512 bytes cannot see from its own end of the line, so it counted the ticks it could see and was wrong about a span the model had closed.`)CASE"},
-        {"052_cut_long_heading_sibling", kVeto,
-         R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+    {"052_cut_long_heading_sibling", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
 
 ### 1. What was measured
 
@@ -612,13 +644,203 @@ Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token lat
 
 ### 5. The section heading of a report, long enough to fall out of the tail window entirely, so that the guard reading the window alone cannot tell that this line is a heading at all, which is precisely the mistake the parser's own count of the line it is writing fixes here, and the sibling rule above has to still see it as a heading of level three with nothing written under it.
 )CASE"},
-        {"053_floor_comma_short", kShort,
-         R"CASE(The three rules are the tail, the floor,)CASE"},
-        {"054_floor_open_fence_short", kShort,
-         R"CASE(def f():
+    {"053_floor_comma_short", kShort,
+     R"CASE(The three rules are the tail, the floor,)CASE"},
+    {"054_floor_open_fence_short", kShort,
+     R"CASE(def f():
     return (
 )CASE"},
+    {"055_cut_tick_last_char", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+and the last character the model wrote is a backtick `)CASE"},
+    {"056_cut_tick_own_line", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+and the character it kept dropping, on a line of its own:
+`
+)CASE"},
+    {"057_cut_tick_two_on_own_line", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+and the delimiter it kept dropping:
+``
+)CASE"},
+    {"058_cut_tick_after_closed_pair", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+The rule lives in `ends_where`, in `text_end_guard`, and in ``)CASE"},
+    {"059_cut_tick_odd_three_in_line", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+A `span`, another `span`, and the third one `)CASE"},
+    {"060_cut_tick_long_dense_line_odd", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` The spans in this line are `all` `closed` `properly` and the `)CASE"},
+    {"061_cut_tick_in_heading", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+### 4. What the `
+)CASE"},
+    {"062_ctl_tick_closed_pair", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+The rule lives in `ends_where` and in `text_end_guard`.
+)CASE"},
+    {"063_cut_fence_opener_is_the_last_line", kVeto,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+The delimiter it drops is a backtick:
+```
+)CASE"},
+    {"064_ctl_tick_closed_pair_own_line", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+The delimiter it drops is a backtick:
+```
+x
+```
+)CASE"},
+    {"065_ctl_tick_double_and_single_runs", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+Use ``inline code`` and `a span` here
+)CASE"},
+    {"066_ctl_tick_even_then_period", kFinished,
+     R"CASE(The guard is the difference between a turn that ended and a turn that stopped. It reads the last line of the answer when the model reaches for its end of turn, and it has to be right about two things at once: the shape of the line, and the document that line belongs to. Measured against the answers this engine has served, the false positives came from reading a window of bytes instead of the line, and the misses from a rule about prose that a call written out as text never had to satisfy.
+
+### 1. What was measured
+
+Solo prefill on the 16k prompt held at 4.1 ms per token, and the inter-token latency stayed under the budget on all four slots while a 32k cold prefill ran beside them.
+
+It reads the `line`, the `ticks` and the `fence`.
+)CASE"},
 };
+
+// Which channel the answer's text ended in, as the real parser decided it. A `<tool_call>` at the start of a line is
+// a call the model is making, and the text channel closes; the same tag inside a ``` block the model is showing the
+// reader is an example, and an example is not an instruction (serve/output_parser.cpp::feed_at). Losing the rest of
+// the answer into an argument stream nobody can read is how a guard that documents its own tags loses a report.
+struct Channel {
+    const char *name;
+    bool stays_text;  // the phase is still Content when the answer ends
+    std::string text;
+};
+
+const Channel kChannel[] = {
+    {"a_call_at_a_line_start_is_a_call", false,
+     R"X(Let me check the file first:
+<tool_call>
+<function=bash>
+<parameter=command>
+node --version
+</parameter>
+</function>
+</tool_call>
+)X"},
+    {"a_documented_call_stays_text", true,
+     R"X(Here is the shape, for the record.
+
+```
+<tool_call>
+<function=bash>
+
+</function>
+</tool_call>
+```
+
+That is the shape, and this sentence after the block is the part the reader was meant to get.
+)X"},
+    {"a_documented_call_in_an_open_block_stays_text", true,
+     R"X(Here is the shape, for the record.
+
+```
+<tool_call>
+<function=bash>
+
+</function>
+</tool_call>
+)X"},
+    {"a_call_after_the_block_is_a_call", false,
+     R"X(An example, then the real thing:
+```
+int x = 1;
+```
+<tool_call>
+<function=bash>
+<parameter=command>
+node --version
+</parameter>
+</function>
+</tool_call>
+)X"}
+};
+
+int channel_failures = 0;
+
+// One answer, one channel. Fed whole: a block is open or closed by the time the marker arrives, and a different
+// feeding cannot change that - the marker's own newline is what the phase looks at.
+void check_channel(const Tokenizer &tok, const Channel &c) {
+    OutputParser::Config cfg;
+    cfg.thinking = false;
+    cfg.literal_tags = true;  // as shipped
+    OutputParser parser(tok, cfg);
+    std::vector<OutputEvent> events;
+    for (const int32_t id : tokens(tok, c.text, 0)) parser.feed(id, events);
+    const bool text = parser.in_content();
+    if (text != c.stays_text) {
+        ++channel_failures;
+        std::printf("FAIL  %-44s want %s, got %s (fence=%d chars=%lld tail=...%s)\n", c.name,
+                    c.stays_text ? "text" : "a call", text ? "text" : "a call", (int) parser.in_fence(),
+                    (long long) parser.content_chars(), std::string(c.text.substr(c.text.size() > 24 ? c.text.size() - 24 : 0)).c_str());
+    }
+}
+
 
 }  // namespace
 
@@ -629,7 +851,10 @@ int main(int argc, char **argv) {
     }
     const Tokenizer tok(argv[1]);
     for (const Case &c : kCases) check(tok, c);
-    std::printf("%s: %d checks over %d cases, 3 feedings each (%d failures)\n", failures ? "FAILURES" : "all agree",
-                checked, (int) (sizeof kCases / sizeof *kCases), failures);
-    return failures ? 1 : 0;
+    for (const Channel &c : kChannel) check_channel(tok, c);
+    std::printf("%s: %d checks over %d cases x 3 feedings, %d channel cases x 1 (%d + %d failures)\n",
+                failures || channel_failures ? "FAILURES" : "all agree", checked,
+                (int) (sizeof kCases / sizeof *kCases), (int) (sizeof kChannel / sizeof *kChannel),
+                failures, channel_failures);
+    return failures || channel_failures ? 1 : 0;
 }

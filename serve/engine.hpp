@@ -590,7 +590,7 @@ bool ends_sentence(std::string_view tail);
 struct TailContext {
     bool inside_fence = false;        // the text ends inside a ``` block it never closed
     int heading_levels_above = 0;     // bit per level: a heading of that level on another line of the answer
-    int line_ticks = -1;              // backticks on the line it ends on; -1: count them in the tail window
+    int span_open = -1;               // a code span left open on the line it ends on; -1: judge it from the window
     int heading_level = -1;           // level of the heading it ends on (0: another line); -1: read it from the tail
     bool call_as_text = false;        // it ends on a tool call the model wrote out instead of making
 };

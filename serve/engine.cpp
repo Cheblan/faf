@@ -79,6 +79,45 @@ bool ends_sentence(std::string_view tail) {
     return std::isalpha(before) || before == ')' || before == '`' || before == '"' || before == '\'' || before >= 0x80;
 }
 
+// Is a code span left open on this line? `span_open_at` is what the parser says when it holds the line (-1: it was
+// not asked, or the answer ended on a line break and the window is all there is). The parser is the authority, and
+// the reason it exists: the window keeps 512 bytes, a finished answer's last line was measured at up to 1855, and
+// cutting that line in half counted a closed span as an open one - 11 false vetoes in 632 real finished turns.
+//
+// CommonMark closes a span with a backtick run of the SAME length, so a line is not balanced because it has an even
+// number of backticks: "``" is one span left open, "`a` `` " is one left open too. Runs are matched by length.
+bool span_left_open(std::string_view line, int known) {
+    if (known >= 0) return known != 0;
+    uint8_t open[8] = {};  // the run lengths waiting for a run of the same length (cap: see the comment below)
+    size_t n = 0;
+    size_t run = 0;
+    bool head = true;  // nothing but ticks and white space so far: a run here of three or more is a fence marker
+    const auto close_one = [&](uint8_t len) {
+        for (size_t i = 0; i < n; ++i)
+            if (open[i] == len) {
+                open[i] = open[--n];
+                return true;
+            }
+        return false;
+    };
+    const auto flush = [&]() {
+        if (!run) return;
+        const uint8_t len = (uint8_t) std::min<size_t>(run, 255);
+        if (!(head && len >= 3) && !close_one(len) && n < sizeof open) open[n++] = len;  // full: an odd line stays odd
+        run = 0;
+    };
+    for (const char ch : line) {
+        if (ch == '`') {
+            ++run;
+            continue;
+        }
+        flush();
+        if (ch != ' ' && ch != '\t') head = false;
+    }
+    flush();
+    return n > 0 || run > 0;  // a run the line ended inside is exactly the cut this rule is for
+}
+
 TailVerdict ends_where(std::string_view tail, TailContext ctx) {
     size_t b = tail.size();
     while (b > 0 && (unsigned char)tail[b - 1] <= ' ') --b;  // white space is not part of the last line
@@ -99,17 +138,7 @@ TailVerdict ends_where(std::string_view tail, TailContext ctx) {
     // bytes, a finished answer's last line was measured at up to 1855, and cutting that line in half counted the ticks
     // of a span the model had closed as one it left open - 11 false vetoes in 632 real finished turns. Without parser
     // state the window has to do it, where a line of nothing but ticks is fence markup rather than a span.
-    int ticks = ctx.line_ticks;
-    if (ticks < 0) {
-        ticks = 0;
-        bool only_ticks = true;
-        for (const char ch : line) {
-            if (ch == '`') ++ticks;
-            else if (ch != ' ' && ch != '\t') only_ticks = false;
-        }
-        if (only_ticks) ticks = 0;
-    }
-    if (ticks % 2 == 1) return {false, true, TailRule::Span};  // no sentence ends inside a span it never closed
+    if (span_left_open(line, ctx.span_open)) return {false, true, TailRule::Span};  // a span nobody closed
     // A run of hashes with nothing after it is a heading the stream stopped writing ("### 13. Open Risks" cut after
     // its first token, which a capped veto run reached). No answer ends on hashes alone, and unlike the sibling test
     // this needs no context: it is unfinished whatever came before.
@@ -156,7 +185,7 @@ TailDecision text_end_guard(const OutputParser &parser, int64_t chars, int64_t v
 }
 
 TailContext tail_context_of(const OutputParser &parser) {
-    return {parser.in_fence(), parser.heading_levels_above(), parser.content_line_ticks(),
+    return {parser.in_fence(), parser.heading_levels_above(), parser.content_line_span_open() ? 1 : 0,
             parser.ending_heading_level(), parser.call_written_as_text() || parser.written_call_open()};
 }
 

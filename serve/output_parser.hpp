@@ -101,14 +101,15 @@ public:
     // Which heading levels (bits 0 to 5) the answer used on a line other than the one it ends on. `#### 18` alone is
     // a GSM8K answer; a `### 7` that follows `### 1.` to `### 6.` is a report the stream stopped in the middle of.
     int heading_levels_above() const;
-    // Backticks on the line the answer ends on - the guard's inline-code test, and it cannot come from the tail
-    // window: a finished answer's last line measured up to 1855 bytes where the window keeps 512, and the line of a
-    // span the model closed properly reads as one it left open once its start fell out of the window (measured on
-    // 11 of 632 real finished turns). 0 for the line of a fence marker and inside a block: there the ticks are the
-    // block's markup, which in_fence already judges. A tail ending on a newline answers for the last line that had
-    // text, as ending_heading_level does: a line break does not close an inline span.
-    int content_line_ticks() const {
-        return fence_open_ || line_opens_fence() ? 0 : line_text_ ? line_ticks_ : last_line_ticks_;
+    // Is a code span left open on the line the answer ends on? The guard's inline-code test, and it cannot come from
+    // the tail window: a finished answer's last line measured up to 1855 bytes where the window keeps 512, and the line
+    // of a span the model closed properly reads as one it left open once its start fell out of the window (measured on
+    // 11 of 632 real finished turns). Runs of backticks are matched by length, the way CommonMark closes them: ``` `` ```
+    // is one span left open, not two closed. False inside a block and on a fence line, where the ticks are the block's
+    // markup and `in_fence` already judges it. A tail ending on a newline answers for the last line that had text, as
+    // ending_heading_level does: a line break does not close an inline span.
+    bool content_line_span_open() const {
+        return fence_open_ || line_opens_fence() ? false : line_text_ ? line_span_open_ : last_line_span_open_;
     }
     // The level of the heading the answer ends on (0: it ends on something else), from the line the parser is
     // writing and not from the window, for the same reason: a heading longer than the window loses its hashes.
@@ -121,6 +122,9 @@ public:
     // the "<function=" a call must carry, its close tag - and only with nothing written after it, so an answer that
     // named the tags and moved on, or documented them in a block, is left alone.
     bool call_written_as_text() const { return call_text_end_at_ >= 0 && content_chars_ == call_text_end_at_; }
+    // Is the text channel inside a ``` block it has not closed? A documented call is written inside one, and a
+    // reader of the answer reads it as an example, not as a request - so a marker there stays text (see FeedAt).
+    bool content_in_fence() const { return fence_open_; }
     // A call the model wrote out and never closed, whose markup is the last thing the answer wrote: the same wait
     // for a result, cut short (measured live: prose, ":", the open tag, "<function=bash>", a parameter,
     // "</function>", and the end of the turn with no closing tag). The line test is what leaves a report that named
@@ -147,6 +151,12 @@ private:
     void add(Channel &c, const std::string &bytes, std::vector<OutputEvent> &out, bool *stopped);
     // One finished line of the text channel: fence opener/closer, or a heading of a level.
     void note_line(const std::string &head);
+    // One backtick of the run being written, and the end of that run. A run closes a pending run of the same length
+    // the moment it reaches it (so the guard's answer is correct mid-run, which is where a cut ends), and a run of
+    // three at the head of a line is fence markup rather than a span, which `in_fence` judges instead.
+    void note_tick();
+    void end_tick_run();
+    int find_pending_tick(uint8_t len) const;  // index in open_ticks_, or -1
     // One byte of the text channel, watched for the tags a call is made of: a call the model spelled out instead of
     // making is the one mistake the tail cannot show (it ends on the call's own closing tag, which reads as finished).
     void note_markup(char ch);
@@ -177,8 +187,12 @@ private:
     bool fence_open_ = false;
     int64_t headings_[7] = {};  // completed heading lines by level (1 to 6); [0] is unused
     int last_line_level_ = 0;   // level of the last completed line that had text, 0 if it was not a heading
-    int64_t line_ticks_ = 0;    // backticks on the line being written, reset by its newline
-    int64_t last_line_ticks_ = 0;  // backticks of the last completed line that had text, 0 for a fence marker line
+    int64_t line_ticks_ = 0;       // length of the backtick run being written (CommonMark matches runs by length)
+    uint8_t open_ticks_[8] = {};   // lengths of the runs on this line still waiting for one of the same length
+    uint8_t n_open_ticks_ = 0;
+    bool line_ticks_only_ = true;  // nothing but ticks and white space on the line so far
+    bool line_span_open_ = false;  // something on the line being written is unclosed
+    bool last_line_span_open_ = false;  // the same, for the last completed line that had text
     bool line_text_ = false;    // the line being written has a character other than white space on it
     bool line_markup_ = false;      // its first character is a '<': the line is markup, not prose
     bool last_line_markup_ = false;  // the same, for the last completed line that had text

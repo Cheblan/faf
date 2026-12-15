@@ -161,6 +161,39 @@ OutputParser::OutputParser(const Tokenizer &tok, Config cfg)
     }
 }
 
+int OutputParser::find_pending_tick(uint8_t len) const {
+    for (uint8_t i = 0; i < n_open_ticks_; ++i)
+        if (open_ticks_[i] == len) return i;
+    return -1;
+}
+
+// One more backtick of the run being written. The line counts as open while the run grows (a cut lands here, with no
+// closer coming), and stops counting the moment the run reaches a length it was waiting for.
+void OutputParser::note_tick() {
+    if (line_ticks_ >= 255) return;  // a 255-backtick run is not a span anyone meant to close
+    ++line_ticks_;
+    const uint8_t len = (uint8_t)line_ticks_;
+    if (line_ticks_only_ && len >= 3) {
+        line_span_open_ = n_open_ticks_ > 0;  // the head of a fence marker: the block's markup, judged by in_fence
+        return;
+    }
+    line_span_open_ = find_pending_tick(len) >= 0 ? n_open_ticks_ > 1 : true;
+}
+
+// The run ended. Its final length decides: the same length pending closes it, anything else opens one of its own.
+void OutputParser::end_tick_run() {
+    if (!line_ticks_) return;
+    const uint8_t len = (uint8_t)line_ticks_;
+    if (!(line_ticks_only_ && len >= 3)) {
+        if (const int at = find_pending_tick(len); at >= 0)
+            open_ticks_[at] = open_ticks_[--n_open_ticks_];
+        else if (n_open_ticks_ < sizeof open_ticks_)
+            open_ticks_[n_open_ticks_++] = len;
+        line_span_open_ = n_open_ticks_ > 0;
+    }
+    line_ticks_ = 0;
+}
+
 void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputEvent> &out, bool *stopped) {
     c.bytes += bytes;
     if (c.kind == OutputEvent::Kind::Content) {
@@ -169,21 +202,31 @@ void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputE
         content_tail_ += bytes;
         if (content_tail_.size() > kContentTail * 2) content_tail_.erase(0, content_tail_.size() - kContentTail);
         for (const char ch : bytes) {
-            if ((unsigned char)ch > ' ') {
+            if ((unsigned char) ch > ' ') {
                 if (!line_text_) line_markup_ = ch == '<';  // a line's first character says prose or markup
                 ++content_chars_, line_text_ = true;
             }
-            if (ch == '`') ++line_ticks_;
+            // Not "count the backticks": CommonMark closes a span with a run of the SAME length, so "``" is one span
+            // left open and not two closed, and a run of three at the head of a line is fence markup, which in_fence
+            // judges instead of the span rule. A run is decided when it ends; while it is still growing it counts as
+            // open, because where a cut lands is exactly where nothing more will come to close it.
+            if (ch == '`')
+                note_tick();
+            else {
+                end_tick_run();
+                if (ch != ' ' && ch != '\t' && ch != '\n') line_ticks_only_ = false;
+            }
             if (ch == '\n') {
                 // Read the head before note_line, which is what flips the fence state the head is judged in.
                 const bool fence = line_opens_fence();
                 note_line(line_head_);
-                // Keep the count of the last line that had text, the way the heading level is kept: a guard reading
-                // the answer after its final newline is still reading the line that ended there. A fence line's own
-                // backticks are not a span - it is the closer of a block that would otherwise read as one left open.
-                if (line_text_) last_line_ticks_ = fence ? 0 : line_ticks_, last_line_markup_ = line_markup_;
+                // Keep the verdict of the last line that had text, the way the heading level is kept: a guard reading
+                // the answer after its final newline is still reading the line that ended there - a line break does not
+                // close a span. A fence marker line's own ticks are the block's markup, so it reports no span.
+                if (line_text_) last_line_span_open_ = fence ? false : line_span_open_, last_line_markup_ = line_markup_;
                 line_head_.clear();
-                line_ticks_ = 0;
+                line_ticks_ = 0, n_open_ticks_ = 0;
+                line_span_open_ = false, line_ticks_only_ = true;
                 line_text_ = false;
                 line_markup_ = false;
             } else if (line_head_.size() < 16)
@@ -319,9 +362,17 @@ int OutputParser::heading_levels_above() const {
 bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
     STRIX_CHECK(!stopped_, "OutputParser::feed after a stop string ended generation");
     const std::string &bytes = tok_.token_bytes(id);
-    // A tag not after a newline is the tag's text (Config::literal_tags).
-    const bool structure = !cfg_.literal_tags || after_newline_;
+    // A tag not after a newline is the tag's text (Config::literal_tags): the model naming a control token in prose
+    // does not open a call.
+    const bool after_nl = after_newline_;
     after_newline_ = !bytes.empty() && bytes.back() == '\n';
+    // And a tag at the head of a line inside a ``` block the answer has not closed is an example the model is showing
+    // the reader, not a request to run something: an engine that eats a guard's own documentation as an argument
+    // stream loses the rest of the report silently. Only the text channel gets that shelter - inside a call the
+    // closer still has to close, whatever the argument's JSON happens to mention - and it is the newline rule
+    // inverted, so it cannot turn a real call (which the template puts after a newline) into prose.
+    const bool structure = !cfg_.literal_tags || after_nl;
+    const bool prose = structure && cfg_.literal_tags && in_fence();  // a tag the answer is only quoting
     switch (phase_) {
     case Phase::Reasoning:
         ++reasoning_tokens_;
@@ -335,7 +386,7 @@ bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
         }
         return false;
     case Phase::Content:
-        if (id == call_begin_ && structure) {  // held content stays held: trimmed if the call parses, kept if it doesn't
+        if (id == call_begin_ && structure && !prose) {  // held content stays held
             phase_ = Phase::Call;
             call_body_.clear();
             call_state_ = CallState::Header, call_at_ = name_scan_ = value_scan_ = value_start_ = value_sent_ = 0;
