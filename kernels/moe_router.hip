@@ -379,47 +379,7 @@ __global__ void __launch_bounds__(kFusedLinThreads)
         }
         return;
     }
-
-    auto lane_best = [&](float &bv, int &bi) {
-        bv = -INFINITY, bi = INT_MAX;
-#pragma unroll
-        for (int j = 0; j < NV; ++j)
-            if (v[j] > bv) bv = v[j], bi = lane + j * kLanes;
-    };
-    float lv;
-    int li;
-    lane_best(lv, li);
-    float my_v = -INFINITY, top = 0.f;
-    int my_i = -1;
-    for (int r = 0; r < k; ++r) {
-        float bv = lv;
-        int bi = li;
-        for (int off = kLanes / 2; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(bv, off, kLanes);
-            const int oi = __shfl_xor(bi, off, kLanes);
-            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
-        }
-        if (r == 0) top = bv;
-        if (lane == r) my_v = bv, my_i = bi;
-        if (bi == li) {
-#pragma unroll
-            for (int j = 0; j < NV; ++j)
-                if (lane + j * kLanes == bi) v[j] = -INFINITY;
-            lane_best(lv, li);
-        }
-    }
-
-    const float ex = lane < k ? expf(my_v - top) : 0.f;
-    float sum = ex;
-    for (int off = kLanes / 2; off > 0; off >>= 1) sum += __shfl_xor(sum, off, kLanes);
-    if (lane < k) {
-        id_row[lane] = my_i;
-        coef_row[lane] = ex / sum;
-    }
-    if (has_shared && lane == 0) {
-        id_row[k] = shared_id;
-        coef_row[k] = 1.0f / (1.0f + expf(-sl));
-    }
+    router_topk_wave<NV>(v, k, lane, id_row, coef_row, has_shared, shared_id, sl);
 }
 
 }  // namespace

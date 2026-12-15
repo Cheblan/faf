@@ -505,18 +505,13 @@ void check_shape(const char *fn, int64_t T, int64_t H, int64_t d) {
                 " in ", kChunk, "..", kMaxD);
 }
 
-size_t act_size(const char *fn, Act act) {
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    return act == Act::F32 ? 4 : 2;
-}
-
 template <int BITS>
 void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, int64_t r, bool inject, float eps,
               float *h, float *w_in, float *inv, Act act, hipStream_t stream, int ks_override = 0) {
     const char *fn = "hc_mix_down";
     check_shape(fn, T, H, d);
     check_weight(fn, w, BITS);
-    act_size(fn, act);
+    act_elem_size(fn, act);
     STRIX_CHECK(x != nullptr && h != nullptr && inv != nullptr, fn, ": null pointer (x=", x, ", h=", (void *)h,
                 ", inv=", (void *)inv, ")");
     STRIX_CHECK(inject == (w_in != nullptr), fn, ": w_in must be given exactly when inject (inject=", inject,
@@ -601,15 +596,14 @@ void mix_up(const float *h, const QArrays &w_up, const void *x, const float *nor
     const char *fn = "hc_mix_up";
     check_shape(fn, T, H, d);
     check_weight(fn, w_up, BITS);
-    const size_t es = act_size(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(h != nullptr && x != nullptr && norm_w != nullptr && inv != nullptr && u != nullptr, fn,
                 ": null pointer (h=", (const void *)h, ", x=", x, ", norm_w=", (const void *)norm_w,
                 ", inv=", (const void *)inv, ", u=", u, ")");
     STRIX_CHECK(w_up.N == H * d, fn, ": W_up has ", w_up.N, " rows, expected H*d = ", H * d);
     STRIX_CHECK(w_up.K >= kChunk && w_up.K <= kMaxR && w_up.K % kChunk == 0, fn, ": W_up K (the rank r) = ", w_up.K,
                 ", expected a multiple of ", kChunk, " up to ", kMaxR);
-    auto ub = reinterpret_cast<uintptr_t>(u), xb = reinterpret_cast<uintptr_t>(x);
-    STRIX_CHECK(ub + (uintptr_t)(T * d) * es <= xb || xb + (uintptr_t)(T * H * d) * es <= ub, fn,
+    STRIX_CHECK(!buffers_overlap(u, (size_t)(T * d) * es, x, (size_t)(T * H * d) * es), fn,
                 ": u overlaps the streams x");
     const int MT = tokens_per_block(T);
     dim3 grid((unsigned)((d + kUpJ - 1) / kUpJ), (unsigned)((T + MT - 1) / MT)), block(kThreads);
@@ -662,11 +656,10 @@ void hc_inject(void *x, const float *w_in, const void *y, int64_t T, int64_t H, 
                hipStream_t stream) {
     const char *fn = "hc_inject";
     check_shape(fn, T, H, d);
-    const size_t es = act_size(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(x != nullptr && w_in != nullptr && y != nullptr, fn, ": null pointer (x=", x, ", w_in=",
                 (const void *)w_in, ", y=", y, ")");
-    auto xb = reinterpret_cast<uintptr_t>(x), yb = reinterpret_cast<uintptr_t>(y);
-    STRIX_CHECK(yb + (uintptr_t)(T * d) * es <= xb || xb + (uintptr_t)(T * H * d) * es <= yb, fn,
+    STRIX_CHECK(!buffers_overlap(x, (size_t)(T * H * d) * es, y, (size_t)(T * d) * es), fn,
                 ": y overlaps the streams x");
     const int64_t n_rows = T * H;
     const unsigned grid_x = (unsigned)((d + kThreads - 1) / kThreads);

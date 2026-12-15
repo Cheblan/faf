@@ -104,21 +104,11 @@ __global__ void kv8_dequant_kernel(const uint8_t *store, int64_t capacity, const
     else dk[i] = k, dv[i] = v;
 }
 
-size_t es_of(const char *fn, Act act) {
-    STRIX_CHECK(act == Act::BF16 || act == Act::F32, fn, ": activation dtype ", (int)act, ", expected BF16 or F32");
-    return act == Act::F32 ? 4 : 2;
-}
-
 void check_layout(const char *fn, int64_t capacity, int64_t W) {
     STRIX_CHECK(W >= kKv8Block && W <= kMaxW && W % kKv8Block == 0, fn, ": W = ", W, ", expected a multiple of ",
                 kKv8Block, " up to ", kMaxW);
     STRIX_CHECK(capacity >= kKv8Group && capacity % kKv8Group == 0, fn, ": capacity ", capacity,
                 ", expected a positive multiple of ", kKv8Group);
-}
-
-bool overlaps(const void *a, size_t an, const void *b, size_t bn) {
-    const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
-    return x < y + bn && y < x + an;
 }
 
 }  // namespace
@@ -129,27 +119,16 @@ size_t kv8_bytes(int64_t capacity, int64_t W) {
            (size_t)(capacity * (W / kKv8Block)) * 4;
 }
 
-std::array<std::pair<size_t, size_t>, 4> kv8_used_ranges(int64_t capacity, int64_t W, int64_t rows) {
-    check_layout("kv8_used_ranges", capacity, W);
-    STRIX_CHECK(rows >= 0 && rows <= capacity && rows % kKv8Group == 0, "kv8_used_ranges: rows = ", rows,
-                ", expected a multiple of ", kKv8Group, " in [0, capacity = ", capacity, "]");
-    const size_t kc = (size_t)(capacity * W), kp = (size_t)((capacity / kKv8Group) * W) * 4, vc = kc;
-    return {{{0, (size_t)(rows * W)},
-             {kc, (size_t)((rows / kKv8Group) * W) * 4},
-             {kc + kp, (size_t)(rows * W)},
-             {kc + kp + vc, (size_t)(rows * (W / kKv8Block)) * 4}}};
-}
-
 size_t kv8_tail_bytes(int64_t W, Act act) {
     check_layout("kv8_tail_bytes", kKv8Group, W);
-    return (size_t)(2 * kKv8Group * W) * es_of("kv8_tail_bytes", act);
+    return (size_t)(2 * kKv8Group * W) * act_elem_size("kv8_tail_bytes", act);
 }
 
 void kv8_commit(const void *k_new, const void *v_new, int64_t new_ts, int64_t T, int64_t pos0, const void *tail_in,
                 void *tail_out, uint8_t *store, int64_t capacity, int64_t W, Act act, uint32_t *err,
                 hipStream_t stream, const int32_t *block_table, int64_t page_stride) {
     const char *fn = "kv8_commit";
-    const size_t es = es_of(fn, act);
+    const size_t es = act_elem_size(fn, act);
     check_layout(fn, capacity, W);
     STRIX_CHECK(k_new && v_new && tail_out && store && err && (tail_in || pos0 % kKv8Group == 0), fn,
                 ": null pointer (k_new=", k_new, ", v_new=", v_new, ", tail_in=", tail_in, ", tail_out=", tail_out,
@@ -163,10 +142,10 @@ void kv8_commit(const void *k_new, const void *v_new, int64_t new_ts, int64_t T,
                 fn, ": store / tails must be 16-byte aligned (store=", (const void *)store, ", tail_in=", tail_in,
                 ", tail_out=", tail_out, ")");
     const size_t tb = kv8_tail_bytes(W, act);
-    STRIX_CHECK(tail_in == nullptr || !overlaps(tail_in, tb, tail_out, tb), fn,
+    STRIX_CHECK(tail_in == nullptr || !buffers_overlap(tail_in, tb, tail_out, tb), fn,
                 ": tail_out overlaps tail_in (two buffers: a dropped verify keeps tail_in)");
-    STRIX_CHECK(!overlaps(tail_out, tb, k_new, (size_t)((T - 1) * new_ts + W) * es) &&
-                    !overlaps(tail_out, tb, v_new, (size_t)((T - 1) * new_ts + W) * es),
+    STRIX_CHECK(!buffers_overlap(tail_out, tb, k_new, (size_t)((T - 1) * new_ts + W) * es) &&
+                    !buffers_overlap(tail_out, tb, v_new, (size_t)((T - 1) * new_ts + W) * es),
                 fn, ": tail_out overlaps the new rows");
     const int64_t ga = pos0 / kKv8Group, gb = (pos0 + T) / kKv8Group, g1 = gb * kKv8Group, n = pos0 + T - g1;
     if (act == Act::BF16) {
@@ -199,7 +178,7 @@ void report_kv8_error(const uint32_t e[3], const char *what) {
 void kv8_dequant(const uint8_t *store, int64_t capacity, int64_t W, int64_t r0, int64_t r1, void *dst_k, void *dst_v,
                  Act act, bool k_f16, hipStream_t stream, const int32_t *block_table, int64_t page_stride) {
     const char *fn = "kv8_dequant";
-    es_of(fn, act);
+    act_elem_size(fn, act);
     STRIX_CHECK(!k_f16 || act == Act::BF16, fn, ": F16 K (the WMMA attention's staging) needs BF16 activations, got "
                 "dtype ", (int)act);
     check_layout(fn, capacity, W);

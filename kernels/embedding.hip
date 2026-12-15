@@ -140,14 +140,6 @@ void embedding_lookup(const int32_t *ids, int64_t n_tokens, const Q8DeviceView &
     STRIX_HIP_CHECK_LAUNCH("embedding_lookup_q8 ", act_name(act), " n_tokens=", n_tokens, " vocab=", table.N, " d=", table.K);
 }
 
-void check_embedding_error(const EmbeddingError *err_dev, int64_t vocab, hipStream_t stream) {
-    STRIX_CHECK(err_dev != nullptr, "embedding error slot is null");
-    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "before reading the embedding error slot");
-    EmbeddingError e{};
-    STRIX_HIP_CHECK(hipMemcpy(&e, err_dev, sizeof(e), hipMemcpyDeviceToHost), "reading the embedding error slot");
-    report_embedding_error(e, vocab);
-}
-
 void report_embedding_error(const EmbeddingError &e, int64_t vocab) {
     STRIX_CHECK(e.packed == kNoError, "embedding_lookup: token id ", (int32_t)(uint32_t)(e.packed & 0xffffffffull),
                 " at position ", e.packed >> 32, " is outside [0, ", vocab,

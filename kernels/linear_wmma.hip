@@ -274,14 +274,12 @@ void linear_wmma(const char *fn, const void *x, const View &w, void *y, int64_t 
                 ", expected a multiple of ", kWmmaKC, " (the K step) and of the group size ", w.G, ", <= 2^24");
     STRIX_CHECK(reinterpret_cast<uintptr_t>(w.q) % 16 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0, fn,
                 ": code array ", (const void *)w.q, " and x ", x, " must be 16-byte aligned");
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
+    const size_t es = act_elem_size(fn, act), oes = act_elem_size(fn, out_act);
     STRIX_CHECK(out_act == act || (act == Act::BF16 && out_act == Act::F32), fn, ": output dtype ", act_name(out_act),
                 " with input ", act_name(act), " unsupported (same dtype, or BF16 -> F32)");
     STRIX_CHECK(device_warp_size(kWmmaThreads) == 32, fn, ": needs wave32 (gfx11 WMMA)");
-    const int64_t es = act == Act::F32 ? 4 : 2, oes = out_act == Act::F32 ? 4 : 2;
-    const auto xb = reinterpret_cast<uintptr_t>(x), yb = reinterpret_cast<uintptr_t>(y);
-    STRIX_CHECK(yb + (uintptr_t)(M * w.N * oes) <= xb || xb + (uintptr_t)(M * w.K * es) <= yb, fn, ": output y [", y,
-                ", +", M * w.N * oes, " B) overlaps input x [", x, ", +", M * w.K * es, " B)");
+    STRIX_CHECK(!buffers_overlap(x, (size_t)(M * w.K) * es, y, (size_t)(M * w.N) * oes), fn, ": output y [", y,
+                ", +", M * w.N * (int64_t)oes, " B) overlaps input x [", x, ", +", M * w.K * (int64_t)es, " B)");
     if (act == Act::F32) launch<float, float, BITS>(static_cast<const float *>(x), w, static_cast<float *>(y), M, stream);
     else if (out_act == Act::F32)
         launch<uint16_t, float, BITS>(static_cast<const uint16_t *>(x), w, static_cast<float *>(y), M, stream);
@@ -317,14 +315,12 @@ void linear_bf16w_wmma(const void *x, const uint16_t *w, void *y, int64_t M, int
                 kWmmaKC, " (the K step), <= 2^24");
     STRIX_CHECK(reinterpret_cast<uintptr_t>(w) % 16 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0, fn,
                 ": weights ", (const void *)w, " and x ", x, " must be 16-byte aligned");
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
+    const size_t es = act_elem_size(fn, act), oes = act_elem_size(fn, out_act);
     STRIX_CHECK(out_act == act || (act == Act::BF16 && out_act == Act::F32), fn, ": output dtype ", act_name(out_act),
                 " with input ", act_name(act), " unsupported (same dtype, or BF16 -> F32)");
     STRIX_CHECK(device_warp_size(kWmmaThreads) == 32, fn, ": needs wave32 (gfx11 WMMA)");
-    const int64_t es = act == Act::F32 ? 4 : 2, oes = out_act == Act::F32 ? 4 : 2;
-    const auto xb = reinterpret_cast<uintptr_t>(x), yb = reinterpret_cast<uintptr_t>(y);
-    STRIX_CHECK(yb + (uintptr_t)(M * N * oes) <= xb || xb + (uintptr_t)(M * K * es) <= yb, fn, ": output y [", y,
-                ", +", M * N * oes, " B) overlaps input x [", x, ", +", M * K * es, " B)");
+    STRIX_CHECK(!buffers_overlap(x, (size_t)(M * K) * es, y, (size_t)(M * N) * oes), fn, ": output y [", y,
+                ", +", M * N * (int64_t)oes, " B) overlaps input x [", x, ", +", M * K * (int64_t)es, " B)");
     const dim3 grid((unsigned)((N + BN - 1) / BN), (unsigned)((M + BM - 1) / BM)), block(kWmmaThreads);
     if (act == Act::F32)
         linear_bf16w_wmma_kernel<float, float><<<grid, block, 0, stream>>>(static_cast<const float *>(x), w,

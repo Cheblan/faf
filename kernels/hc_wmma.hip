@@ -107,18 +107,19 @@ __global__ void __launch_bounds__(kInvThreads)
                 }
             }
         }
-    } else {
-        for (int64_t j = threadIdx.x; j < d; j += kInvThreads) {
-            const float yv = to_f32(y[t * d + j]);
+        goto done_vec;
+    }
+    for (int64_t j = threadIdx.x; j < d; j += kInvThreads) {
+        const float yv = to_f32(y[t * d + j]);
 #pragma unroll
-            for (int s = 0; s < kH; ++s) {
-                T *xs = x + (t * kH + s) * d;
-                store(xs, j, fmaf(w[s], yv, to_f32(xs[j])));
-                const float v = to_f32(xs[j]);
-                ss[s] = fmaf(v, v, ss[s]);
-            }
+        for (int s = 0; s < kH; ++s) {
+            T *xs = x + (t * kH + s) * d;
+            store(xs, j, fmaf(w[s], yv, to_f32(xs[j])));
+            const float v = to_f32(xs[j]);
+            ss[s] = fmaf(v, v, ss[s]);
         }
     }
+done_vec:
 
 #pragma unroll
     for (int s = 0; s < kH; ++s) red[s][threadIdx.x] = ss[s];
@@ -255,33 +256,8 @@ __global__ void __launch_bounds__(kWmmaThreads)
         wmma_f32x8 acc[2][2] = {};
         lds_barrier();
 
-        WmmaXTile<T, BM, G, false> xa, xb;
-        WCodes wa, wb;
-        xa.fetch(x, xoff, rows_x, 0);
-        wa.fetch(q, scale, minv, n0, rows_w, K, 0, s * d);
-        if (kWmmaKC < d) {
-            xb.fetch(x, xoff, rows_x, kWmmaKC);
-            wb.fetch(q, scale, minv, n0, rows_w, K, kWmmaKC, s * d);
-        }
-        auto step = [&](WmmaXTile<T, BM, G, false> &xt, WCodes &wt, int64_t k0) {
-            if (wt.win) {
-                wt.stage_window(sw, mw);
-                lds_barrier();
-            }
-            xt.stage_f16(xs);
-            wt.stage_f16(ws, sw, mw, k0);
-            lds_barrier();
-            if (k0 + 2 * kWmmaKC < d) {
-                xt.fetch(x, xoff, rows_x, k0 + 2 * kWmmaKC);
-                wt.fetch(q, scale, minv, n0, rows_w, K, k0 + 2 * kWmmaKC, s * d);
-            }
-            wmma_step_f16<2, 2>(xs, ws, wm * 32, wn * 32, acc);
-            lds_barrier();
-        };
-        for (int64_t k0 = 0; k0 < d; k0 += 2 * kWmmaKC) {
-            step(xa, wa, k0);
-            if (k0 + kWmmaKC < d) step(xb, wb, k0 + kWmmaKC);
-        }
+        hc_down_k_loop<2, 2, WmmaXTile<T, BM, G, false>, WCodes>(x, q, scale, minv, xoff, rows_x, n0, rows_w, K, d, s * d,
+                                                                 xs, ws, sw, mw, wm * 32, wn * 32, acc);
 
 #pragma unroll
         for (int i = 0; i < 2; ++i)

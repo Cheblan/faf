@@ -322,24 +322,23 @@ __global__ void __launch_bounds__(kThreads)
 // per block, 8 waves each a 16-column strip of up to TR / 16 16x16 WMMA tiles - only the ones holding slots run, so a
 // weight pass serves up to TR slots. K in steps of kWmmaKC over scaled codes (kernels/wmma_gemm.hpp numerics).
 constexpr int kWmmaBN = 128;
-template <typename T, int G, bool COMBINE, int TR, int BITS>
+template <typename T, int G, bool COMBINE, int BITS>
 __global__ void __launch_bounds__(kWmmaThreads)
     grouped_wmma_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, const int32_t *ws,
                         int64_t A, int64_t N, int64_t K, T *y, float *partial) {
-    static_assert(TR == R || TR == RW, "the route kernel's tile sizes");
     static_assert(BITS == 4 || BITS == 5 || BITS == 8, "grouped_wmma_kernel: Q4/Q5/Q8");
-    constexpr int TM = TR / 16, NSUB = kWmmaKC / wmma_sub<G>();
+    constexpr int TR = RW, TM = TR / 16, NSUB = kWmmaKC / wmma_sub<G>();
     __shared__ __attribute__((aligned(16))) uint16_t xs[TR * kWmmaLd], wsm[kWmmaBN * kWmmaLd];
     __shared__ float rs[TR * NSUB];
     __shared__ uint16_t sw[kWmmaBN * WmmaWCodes<BITS, G, kWmmaBN>::kWin], mw[kWmmaBN * WmmaWCodes<BITS, G, kWmmaBN>::kWin];
     __shared__ int64_t xoff[TR], ooff[TR];
-    const int32_t S = ws[1], E = ws[2], n_tiles = TR == R ? ws[0] : ws[3];
+    const int32_t S = ws[1], E = ws[2], n_tiles = ws[3];
     const int64_t tile = blockIdx.y;
     if (tile >= n_tiles) return;  // uniform per block, before any barrier
     const RouteLayout L = route_layout(S, E);
     const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
-    const int32_t *tile_bucket = TR == R ? slots + S : slots + S + 2 * L.Tmax;
-    const int32_t *tile_start = tile_bucket + (TR == R ? L.Tmax : L.WTmax);
+    const int32_t *tile_bucket = slots + S + 2 * L.Tmax;
+    const int32_t *tile_start = tile_bucket + L.WTmax;
     const int32_t bucket = tile_bucket[tile], st = tile_start[tile];
     const int rows = min(TR, offsets[bucket + 1] - st), tm = (rows + 15) / 16;
     if ((int)threadIdx.x < rows) {
@@ -687,10 +686,10 @@ __global__ void __launch_bounds__(kWmmaThreads)
     const int32_t S = ws[1], E = ws[2];
     const RouteLayout L = route_layout(S, E);
     const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
-    const int32_t *xtile_bucket = ws + L.xtile_bucket();
-    const int32_t *xtile_start = ws + L.xtile_start();
+    const int32_t *xtile_bucket = ws + (use_hybrid ? L.hxtile_bucket() : L.xtile_bucket());
+    const int32_t *xtile_start = ws + (use_hybrid ? L.hxtile_start() : L.xtile_start());
     const int64_t tile = blockIdx.y;
-    if (tile >= ws[L.n_xtiles()]) return;  // uniform per block, before any barrier
+    if (tile >= ws[use_hybrid ? L.n_hxtiles() : L.n_xtiles()]) return;  // uniform per block, before any barrier
     const int32_t bucket = xtile_bucket[tile], st = xtile_start[tile];
     const int rows = min(TR, offsets[bucket + 1] - st), nt = (rows + 15) / 16;
     constexpr int kCols = SWI ? BW / 2 : BW;
@@ -1249,9 +1248,9 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
         STRIX_CHECK(tiles <= 65535, "moe grouped (WMMA): ", tiles, " tile slots exceed the grid");
         dim3 grid((unsigned)((N + kWmmaBN - 1) / kWmmaBN), (unsigned)tiles), block(kWmmaThreads);
         switch (w.G) {
-            case 32: grouped_wmma_kernel<T, 32, COMBINE, RW, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
-            case 64: grouped_wmma_kernel<T, 64, COMBINE, RW, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
-            default: grouped_wmma_kernel<T, 128, COMBINE, RW, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
+            case 32: grouped_wmma_kernel<T, 32, COMBINE, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
+            case 64: grouped_wmma_kernel<T, 64, COMBINE, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
+            default: grouped_wmma_kernel<T, 128, COMBINE, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
         }
         return;
     }

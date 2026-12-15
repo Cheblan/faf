@@ -737,16 +737,6 @@ __global__ void __launch_bounds__(kRowThreads)
 }
 
 
-size_t act_bytes(const char *fn, Act act) {
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    return act == Act::F32 ? 4 : 2;
-}
-
-bool overlaps(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
-    auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
-    return x < y + b_bytes && y < x + a_bytes;
-}
-
 }  // namespace
 
 
@@ -755,7 +745,7 @@ void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, co
                     void *block_keys, int64_t cap_blocks, Act act, hipStream_t stream, float cos_sin_scale,
                     const MropePos &pos3, int64_t rope_delta, const int32_t *block_table, int64_t page_stride) {
     const char *fn = "qsa_block_keys";
-    const size_t es = act_bytes(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(raw && k_norm && inv_freq && block_keys && tail_out && (tail_in || pos0 % kQsaBlock == 0), fn,
                 ": null pointer (raw=", raw, ", k_norm=", (const void *)k_norm, ", inv_freq=", (const void *)inv_freq,
                 ", block_keys=", block_keys, ", tail_in=", tail_in, ", tail_out=", tail_out, ")");
@@ -773,8 +763,8 @@ void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, co
     } else {
         STRIX_CHECK(b1 <= cap_blocks, fn, ": block ", b1 - 1, " beyond the cache's ", cap_blocks, " blocks");
     }
-    STRIX_CHECK(tail_in == nullptr || !overlaps(tail_in, (size_t)(3 * D) * es, tail_out, (size_t)(3 * D) * es), fn,
-                ": tail_out overlaps tail_in (use two buffers: other workgroups may still read tail_in)");
+    STRIX_CHECK(tail_in == nullptr || !buffers_overlap(tail_in, (size_t)(3 * D) * es, tail_out, (size_t)(3 * D) * es),
+                fn, ": tail_out overlaps tail_in (use two buffers: other workgroups may still read tail_in)");
     if (pos3.pos3 != nullptr) {
         const int64_t tail0 = b0 * kQsaBlock;  // the earliest position a completed block's key ropes at
         STRIX_CHECK(pos3.base == tail0 && pos3.rows >= pos0 + T - tail0 &&
@@ -801,7 +791,7 @@ void qsa_scores(const void *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t po
                 const void *block_keys, int64_t cap_blocks, float *scores, int64_t ld, Act act, hipStream_t stream,
                 ScoresPath path, const int32_t *block_table, int64_t page_stride) {
     const char *fn = "qsa_scores";
-    act_bytes(fn, act);
+    act_elem_size(fn, act);
     STRIX_CHECK(q && block_keys && scores, fn, ": null pointer (q=", q, ", block_keys=", block_keys, ", scores=",
                 (void *)scores, ")");
     STRIX_CHECK(T >= 1 && T <= kMaxTokens && pos0 >= 0, fn, ": T = ", T, " (1..", kMaxTokens, "), pos0 = ", pos0);

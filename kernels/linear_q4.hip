@@ -43,96 +43,6 @@ __device__ __forceinline__ uint32_t code_pair_q45(uint32_t wi, uint32_t hbw, int
     return (__float_as_uint(f0) >> 16) | (__float_as_uint(f1) & 0xffff0000u);
 }
 
-// Lane partial of dot(W row, x) over the chunks c = ks*warp + lane (mod
-// KS*warp) of chunk range [0, chunks); chunk c covers codes 32c..32c+31.
-// HB: the row's high-bit plane (kernels/qsplit.hpp) - 0 for Q4, 1 for Q5.
-// P16 (HB == 1 only): Q5 Panel16 layout ([N/16][K/32][256B lo | 64B hi], scales/mins [N/16][K/G][16]).
-template <typename T, int G, int HB = 0, bool P16 = false>
-__device__ inline float q4_row_partial(const uint8_t *qrow, const uint16_t *srow, const uint16_t *mrow, const T *xrow,
-                                       int64_t chunks, int ks, int KS, int lane, int64_t K = 0, int64_t row = 0) {
-    static_assert(!P16 || HB == 0 || HB == 1, "Panel16 only for Q4/Q5");
-    constexpr int64_t kTileBytes = HB ? 320 : 256;
-    const int64_t groups = K / G, p = row / 16, rr = row & 15;
-    float acc = 0.f;
-    for (int64_t c = (int64_t)ks * warpSize + lane; c < chunks; c += (int64_t)KS * warpSize) {
-        uint4 packed;
-        uint32_t hi_p16 = 0;
-        float s, mn;
-        if constexpr (P16) {
-            const uint8_t *tp = qrow + (p * chunks + c) * kTileBytes;
-            packed = reinterpret_cast<const uint4 *>(tp)[rr];
-            if constexpr (HB == 1) hi_p16 = *reinterpret_cast<const uint32_t *>(tp + 256 + rr * 4);
-            s = bf16_bits_to_f32(srow[(p * groups + c * kChunk / G) * 16 + rr]);
-            mn = bf16_bits_to_f32(mrow[(p * groups + c * kChunk / G) * 16 + rr]);
-        } else {
-            packed = reinterpret_cast<const uint4 *>(qrow)[c];
-            s = bf16_bits_to_f32(srow[c * kChunk / G]);
-            mn = bf16_bits_to_f32(mrow[c * kChunk / G]);
-        }
-        uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-        const QHigh32<HB> hb = P16 ? QHigh32<HB>{hi_p16} : QHigh32<HB>::load(qrow, K, c * kChunk);
-        float dot = 0.f, xsum = 0.f;
-        if constexpr (std::is_same_v<T, uint16_t>) {
-            const uint4 *xp = reinterpret_cast<const uint4 *>(xrow + c * kChunk);
-#pragma unroll
-            for (int g8 = 0; g8 < 4; ++g8) {
-                const uint4 xu = xp[g8];
-                const uint32_t xw[4] = {xu.x, xu.y, xu.z, xu.w};
-                const uint32_t wi = words[g8];
-#pragma unroll
-                for (int pp = 0; pp < 4; ++pp) {
-                    dot = dot2(xw[pp], code_pair_q45<HB>(wi, hb.w, g8, pp), dot);
-                    xsum = dot2(xw[pp], kOnePair, xsum);
-                }
-            }
-        } else {
-            float xv[kChunk];
-            load_x32(xrow, c * kChunk, xv);
-#pragma unroll
-            for (int i = 0; i < kChunk; ++i) {
-                dot = fmaf(xv[i], (float)(((words[i / 8] >> (4 * (i % 8))) & 0xFu) | hb.at(i)), dot);
-                xsum += xv[i];
-            }
-        }
-        acc = fmaf(s, dot, fmaf(mn, xsum, acc));
-    }
-    return acc;
-}
-
-// Gather: y[m, a, :] = x[m, :] * W[ids[m, a]]^T  (grid: rows, a, m).
-template <typename T, int G, int HB, bool P16 = false>
-__global__ void __launch_bounds__(kThreads)
-    linear_q4_experts_gather_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
-                                    const int32_t *ids, int64_t E, int64_t A, T *y, int64_t N, int64_t K, int KS,
-                                    uint32_t *err) {
-    __shared__ float part[kThreads / 32];
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
-    const int64_t n = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
-    const int64_t slot = (int64_t)blockIdx.z * A + blockIdx.y;
-    const int32_t id = ids[slot];
-    const bool ok = id >= 0 && id < E;
-    float v = 0.f;
-    if (ok && n < N) {  // no early return: every wave reaches reduce_row's barrier
-        const int64_t row = (int64_t)id * N + n;
-        if constexpr (P16)
-            v = q4_row_partial<T, G, HB, true>(q, scale, minv, x + (int64_t)blockIdx.z * K, K / kChunk, ks, KS, lane, K,
-                                               row);
-        else
-            v = q4_row_partial<T, G, HB>(q + row * qsplit_row_bytes<HB>(K), scale + row * (K / G), minv + row * (K / G),
-                                         x + (int64_t)blockIdx.z * K, K / kChunk, ks, KS, lane, K);
-    }
-    v = reduce_row(v, part, wave, ks, KS);
-    if (lane == 0 && ks == 0 && n < N) {
-        if (!ok && n == 0) expert_id_ok(id, E, err, slot);
-        store(y, slot * N + n, ok ? v : __int_as_float(0x7fc00000));
-    }
-}
-
-// A value as its store and reload in dtype T would give it back (BF16: rounded to nearest even; F32: itself).
-__device__ inline float as_stored(float v, const float *) { return v; }
-__device__ inline float as_stored(float v, const uint16_t *) { return bf16_bits_to_f32(f32_to_bf16_bits(v)); }
-__device__ inline float silu(float v) { return v / (1.0f + expf(-v)); }  // kernels/swiglu.hip's form
-
 // Helper: load one 32-code Q4/Q5 chunk (codes, high bits, scale, min).
 template <int G, int HB, bool P16>
 __device__ __forceinline__ void load_q4_chunk(const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
@@ -219,8 +129,9 @@ __global__ void __launch_bounds__(kThreads)
     vu = reduce_row(vu, part_u, wave, ks, KS);
     if (lane == 0 && ks == 0 && j < I) {
         if (!ok && j == 0) expert_id_ok(id, E, err, slot);
-        const float g = as_stored(vg, y), u = as_stored(vu, y);
-        const float hv = as_stored(silu(g), y) * u;  // BF16: bf16(bf16(silu(g)) * u), as swiglu_bf16
+        using OutT = std::remove_pointer_t<decltype(y)>;
+        const float g = as_stored<OutT>(vg), u = as_stored<OutT>(vu);
+        const float hv = as_stored<OutT>(silu(g)) * u;  // BF16: bf16(bf16(silu(g)) * u), as swiglu_bf16
         store(y, slot * I + j, ok ? hv : __int_as_float(0x7fc00000));
     }
 }
@@ -369,8 +280,9 @@ __global__ void __launch_bounds__(kThreads)
         const float rg_v = reduce_row(vg[r], part_g, wave, ks, KS);
         const float ru_v = reduce_row(vu[r], part_u, wave, ks, KS);
         if (lane == 0 && ks == 0 && j < I) {
-            const float g = as_stored(rg_v, y), u = as_stored(ru_v, y);
-            const float hv = as_stored(silu(g), y) * u;
+            using OutT = std::remove_pointer_t<decltype(y)>;
+            const float g = as_stored<OutT>(rg_v), u = as_stored<OutT>(ru_v);
+            const float hv = as_stored<OutT>(silu(g)) * u;
             store(y, (int64_t)s_slot[r] * I + j, ok ? hv : __int_as_float(0x7fc00000));
         }
         if (KS > 1 && r + 1 < rows) __syncthreads();
@@ -421,25 +333,10 @@ __global__ void __launch_bounds__(kThreads)
         const uint32_t step_a = step / kc, step_cc = step % kc;
         for (uint32_t c = c0; c < total_c; c += step) {
             const int64_t row = (int64_t)s_ids[a] * N + n;
-            uint4 packed;
-            uint32_t hi_p16 = 0;
+            uint32_t words[4];
+            QHigh32<HB> hb;
             float s, mn;
-            const uint8_t *qrow = nullptr;
-            if constexpr (P16) {
-                const int64_t p = row / 16, rr = row & 15;
-                const uint8_t *tp = q + (p * kc + cc) * kTileBytes;
-                packed = reinterpret_cast<const uint4 *>(tp)[rr];
-                if constexpr (HB == 1) hi_p16 = *reinterpret_cast<const uint32_t *>(tp + 256 + rr * 4);
-                s = bf16_bits_to_f32(scale[(p * groups + (int64_t)cc * kChunk / G) * 16 + rr]);
-                mn = bf16_bits_to_f32(minv[(p * groups + (int64_t)cc * kChunk / G) * 16 + rr]);
-            } else {
-                qrow = q + row * qsplit_row_bytes<HB>(K);
-                packed = reinterpret_cast<const uint4 *>(qrow)[cc];
-                s = bf16_bits_to_f32(scale[row * groups + (int64_t)cc * kChunk / G]);
-                mn = bf16_bits_to_f32(minv[row * groups + (int64_t)cc * kChunk / G]);
-            }
-            const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-            const QHigh32<HB> hb = P16 ? QHigh32<HB>{hi_p16} : QHigh32<HB>::load(qrow, K, (int64_t)cc * kChunk);
+            load_q4_chunk<G, HB, P16>(q, scale, minv, K, kc, groups, row, cc, words, hb, s, mn);
             float dot = 0.f, xsum = 0.f;
             const int64_t hoff = (m * A + a) * K + (int64_t)cc * kChunk;
             if constexpr (std::is_same_v<T, uint16_t>) {
@@ -640,19 +537,8 @@ void linear_q4(const void *x, const Q4DeviceView &w, void *y, int64_t M, Act act
 }
 
 void linear_q4(const void *x, const Q4DeviceView &w, void *y, int64_t M, Act act, Act out_act, hipStream_t stream) {
-    constexpr const char *fn = "linear_q4";
-    linear_q_validate_dense<4>(fn, x, w, y, M, act, out_act);
-    if (act == Act::F32) linear_q_launch_dense<4>(fn, static_cast<const float *>(x), w, static_cast<float *>(y), M, stream);
-    else if (out_act == Act::F32)
-        linear_q_launch_dense<4>(fn, static_cast<const uint16_t *>(x), w, static_cast<float *>(y), M, stream);
-    else linear_q_launch_dense<4>(fn, static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(y), M, stream);
-    STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), "->", act_name(out_act), " M=", M, " N=", w.N, " K=", w.K,
-                           " G=", w.G);
+    linear_q_dense<4>("linear_q4", x, w, y, M, act, out_act, stream);
 }
-
-}  // namespace strix::kernels
-
-namespace strix::kernels {
 
 void linear_q4_experts_gather_swiglu(const void *x, const Q4DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream) {

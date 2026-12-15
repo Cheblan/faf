@@ -69,8 +69,8 @@ void launch_rmsnorm_zc(const char *op, const void *x, const float *w, void *out,
 
 template <typename T>
 __global__ void __launch_bounds__(kThreads)
-    rmsnorm_gated_kernel(const T *x, const T *z, const float *w, T *out, int64_t d, float eps, bool sigmoid_gate,
-                         int64_t z_heads, int64_t z_ts) {
+    rmsnorm_gated_kernel(const T *x, const T *z, const float *w, T *out, int64_t d, float eps, int64_t z_heads,
+                         int64_t z_ts) {
     __shared__ float red[kThreads];
     int64_t base = (int64_t)blockIdx.x * d;
     const int64_t zbase = z_heads > 0 ? (int64_t)blockIdx.x / z_heads * z_ts + (int64_t)blockIdx.x % z_heads * d : base;
@@ -78,10 +78,7 @@ __global__ void __launch_bounds__(kThreads)
     for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
         float n = round_act<T>(load(x, base + j) * inv);  // reference casts the normed value back first
         float zv = load(z, zbase + j);
-        // silu keeps its original form z / (1 + e^-z): z * sigmoid(z) rounds differently, and the Qwen3.5
-        // BF16 forward is sensitive to that (a one-ulp shift here moved its logits error by ~28%).
-        const float den = 1.0f + expf(-zv);  // sigmoid_gate is uniform across the block: no divergence
-        store(out, base + j, (w[j] * n) * (sigmoid_gate ? 1.0f / den : zv / den));
+        store(out, base + j, (w[j] * n) * (1.0f / (1.0f + expf(-zv))));
     }
 }
 
@@ -103,7 +100,7 @@ __device__ inline float4 add4(float4 a, float4 b) { return make_float4(a.x + b.x
 
 __global__ void __launch_bounds__(kGatedRows * 32)
     rmsnorm_gated_d128_kernel(const uint16_t *x, const uint16_t *z, const float *w, uint16_t *out, int64_t rows,
-                              float eps, bool sigmoid_gate, int64_t z_heads, int64_t z_ts) {
+                              float eps, int64_t z_heads, int64_t z_ts) {
     const int lane = (int)threadIdx.x % 32;
     const int64_t row = (int64_t)blockIdx.x * kGatedRows + threadIdx.x / 32;
     if (row >= rows) return;  // wave-uniform
@@ -130,8 +127,7 @@ __global__ void __launch_bounds__(kGatedRows * 32)
 #pragma unroll
     for (int i = 0; i < 4; ++i) {  // the same per-element expression as rmsnorm_gated_kernel
         const float n = round_act<uint16_t>(xv[i] * inv);
-        const float den = 1.0f + expf(-zv[i]);
-        o[i] = f32_to_bf16_bits((ww[i] * n) * (sigmoid_gate ? 1.0f / den : zv[i] / den));
+        o[i] = f32_to_bf16_bits((ww[i] * n) * (1.0f / (1.0f + expf(-zv[i]))));
     }
     *reinterpret_cast<uint2 *>(out + base) =
         make_uint2((uint32_t)o[0] | ((uint32_t)o[1] << 16), (uint32_t)o[2] | ((uint32_t)o[3] << 16));
@@ -174,14 +170,6 @@ void group_rmsnorm_zc(const void *x, const float *w, void *out, int64_t tokens, 
     STRIX_HIP_CHECK_LAUNCH("group_rmsnorm_zc ", act_name(act), " tokens=", tokens, " groups=", groups, " d=", d);
 }
 
-const char *gate_act_name(GateAct g) {
-    switch (g) {
-        case GateAct::SiLU: return "silu";
-        case GateAct::Sigmoid: return "sigmoid";
-    }
-    return "?";
-}
-
 void rmsnorm_gated(const void *x, const void *z, const float *w, void *out, int64_t rows, int64_t d, float eps,
                    GateAct gate, Act act, hipStream_t stream, int64_t z_heads, int64_t z_token_stride) {
     check_common("rmsnorm_gated", x, w, out, rows, d, eps);
@@ -189,36 +177,34 @@ void rmsnorm_gated(const void *x, const void *z, const float *w, void *out, int6
     STRIX_CHECK(z_heads >= 0 && (z_heads == 0 || (rows % z_heads == 0 && z_token_stride >= z_heads * d)),
                 "rmsnorm_gated: z layout z_heads = ", z_heads, ", z_token_stride = ", z_token_stride, " for rows = ", rows,
                 ", d = ", d, " (expected z_heads 0, or dividing rows with a token stride >= z_heads * d)");
-    STRIX_CHECK(gate == GateAct::SiLU || gate == GateAct::Sigmoid, "rmsnorm_gated: unknown gate activation ",
-                (int)gate);
-    const bool sig = gate == GateAct::Sigmoid;
+    STRIX_CHECK(gate == GateAct::Sigmoid, "rmsnorm_gated: unknown gate activation ", (int)gate);
     if (gated_d128_fits(x, z, w, out, d, act, z_heads, z_token_stride)) {
         STRIX_CHECK(device_warp_size(kGatedRows * 32) == 32, "rmsnorm_gated: the d128 kernel needs wave32, the device "
                     "runs wave", device_warp_size(kGatedRows * 32));
         dim3 grid((unsigned)((rows + kGatedRows - 1) / kGatedRows)), block(kGatedRows * 32);
         rmsnorm_gated_d128_kernel<<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x),
                                                               static_cast<const uint16_t *>(z), w,
-                                                              static_cast<uint16_t *>(out), rows, eps, sig, z_heads,
+                                                              static_cast<uint16_t *>(out), rows, eps, z_heads,
                                                               z_token_stride);
-        STRIX_HIP_CHECK_LAUNCH("rmsnorm_gated d128 ", gate_act_name(gate), " rows=", rows);
+        STRIX_HIP_CHECK_LAUNCH("rmsnorm_gated d128 sigmoid rows=", rows);
         return;
     }
     dim3 grid((unsigned)rows), block(kThreads);
     switch (act) {
         case Act::F32:
             rmsnorm_gated_kernel<float><<<grid, block, 0, stream>>>(
-                static_cast<const float *>(x), static_cast<const float *>(z), w, static_cast<float *>(out), d, eps, sig,
+                static_cast<const float *>(x), static_cast<const float *>(z), w, static_cast<float *>(out), d, eps,
                 z_heads, z_token_stride);
             break;
         case Act::BF16:
             rmsnorm_gated_kernel<uint16_t><<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x),
                                                                        static_cast<const uint16_t *>(z), w,
-                                                                       static_cast<uint16_t *>(out), d, eps, sig,
+                                                                       static_cast<uint16_t *>(out), d, eps,
                                                                        z_heads, z_token_stride);
             break;
         default: STRIX_FAIL("rmsnorm_gated: unsupported activation dtype ", (int)act);
     }
-    STRIX_HIP_CHECK_LAUNCH("rmsnorm_gated ", gate_act_name(gate), " ", act_name(act), " rows=", rows, " d=", d);
+    STRIX_HIP_CHECK_LAUNCH("rmsnorm_gated sigmoid ", act_name(act), " rows=", rows, " d=", d);
 }
 
 }  // namespace strix::kernels

@@ -2,6 +2,7 @@
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/wmma.hpp"
 
 #include <cmath>
@@ -10,15 +11,6 @@
 namespace strix::kernels {
 
 namespace {
-
-// Shared helper shape (kernels/residual.hip does the same for its two ops).
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
 
 template <typename T> __device__ inline float load_as_f32(const T *p);
 template <> __device__ inline float load_as_f32<float>(const float *p) { return *p; }
@@ -430,10 +422,6 @@ namespace {
 
 constexpr int64_t kElemsCap = 1ll << 40;
 
-void check_act(Act act, const char *fn) {
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-}
-size_t elem_size(Act act) { return act == Act::F32 ? 4 : 2; }
 void check_aligned(const void *p, size_t es, const char *fn, const char *what) {
     STRIX_CHECK(p != nullptr, fn, ": null ", what);
     STRIX_CHECK(reinterpret_cast<uintptr_t>(p) % es == 0, fn, ": ", what, " = ", p, " not ", es, "-byte aligned");
@@ -457,9 +445,9 @@ void vision_layernorm(const void *x, const float *g, const float *beta, void *ou
     const char *fn = "vision_layernorm";
     STRIX_CHECK(rows >= 1 && d >= 1, fn, ": rows = ", rows, ", d = ", d);
     STRIX_CHECK(std::isfinite(eps) && eps > 0.f, fn, ": eps = ", eps);
-    check_act(act, fn);
-    check_aligned(x, elem_size(act), fn, "x");
-    check_aligned(out, elem_size(act), fn, "out");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(x, es, fn, "x");
+    check_aligned(out, es, fn, "out");
     check_aligned(g, 4, fn, "g");
     check_aligned(beta, 4, fn, "beta");
     if (act == Act::F32)
@@ -471,13 +459,11 @@ void vision_layernorm(const void *x, const float *g, const float *beta, void *ou
     STRIX_HIP_CHECK_LAUNCH(fn, " rows=", rows, " d=", d, " ", act_name(act));
 }
 
-const char *vision_gelu_name(VisionGelu g) { return g == VisionGelu::Tanh ? "gelu_tanh" : "gelu_erf"; }
-
 void vision_gelu(void *x, int64_t n, VisionGelu gelu, Act act, hipStream_t stream) {
     const char *fn = "vision_gelu";
     STRIX_CHECK(n >= 1 && n <= kElemsCap, fn, ": n = ", n);
-    check_act(act, fn);
-    check_aligned(x, elem_size(act), fn, "x");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(x, es, fn, "x");
     const bool tanh_form = gelu == VisionGelu::Tanh;
     if (act == Act::F32)
         gelu_kernel<float><<<grid_for(n), kThreads, 0, stream>>>((float *)x, n, tanh_form);
@@ -491,9 +477,9 @@ void vision_pos_add(const void *in, const uint16_t *table, const int32_t *idx, c
     const char *fn = "vision_pos_add";
     STRIX_CHECK(rows >= 1 && d >= 1, fn, ": rows = ", rows, ", d = ", d);
     STRIX_CHECK(taps >= 1 && taps <= 4, fn, ": taps = ", taps, ", expected 1..4 (bilinear)");
-    check_act(act, fn);
-    check_aligned(in, elem_size(act), fn, "in");
-    check_aligned(out, elem_size(act), fn, "out");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(in, es, fn, "in");
+    check_aligned(out, es, fn, "out");
     check_aligned(table, 2, fn, "table");
     check_aligned(idx, 4, fn, "idx");
     check_aligned(w, 4, fn, "w");
@@ -516,8 +502,8 @@ void vision_rope_qk(void *qkv, int64_t n, int64_t heads, int64_t hd, int64_t gri
                 fn, ": grid ", grid_h, "x", grid_w, " merge ", merge);
     STRIX_CHECK(n == grid_h * grid_w, fn, ": rows ", n, " != grid cells ", grid_h * grid_w);
     STRIX_CHECK(std::isfinite(theta) && theta > 0.f, fn, ": theta = ", theta);
-    check_act(act, fn);
-    check_aligned(qkv, elem_size(act), fn, "qkv");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(qkv, es, fn, "qkv");
     if (act == Act::F32)
         rope_qk_kernel<float><<<grid_rows(n), kThreads, 0, stream>>>((float *)qkv, n, heads, hd, grid_h, grid_w,
                                                                     merge, theta);
@@ -532,12 +518,10 @@ void vision_attn(const void *qkv, void *out, int64_t n, int64_t heads, int64_t h
     STRIX_CHECK(n >= 1 && n <= kMaxVisionSeq, fn, ": n = ", n, ", expected 1..", kMaxVisionSeq,
                 " (per-segment length; one image = one segment)");
     STRIX_CHECK(heads >= 1 && hd >= 1 && heads * hd <= kElemsCap, fn, ": heads x head_dim = ", heads, " x ", hd);
-    check_act(act, fn);
-    const size_t es = elem_size(act);
+    const size_t es = act_elem_size(fn, act);
     check_aligned(qkv, es, fn, "qkv");
     check_aligned(out, es, fn, "out");
-    const auto qb = reinterpret_cast<uintptr_t>(qkv), ob = reinterpret_cast<uintptr_t>(out);
-    STRIX_CHECK(ob >= qb + (uintptr_t)(n * 3 * heads * hd) * es || qb >= ob + (uintptr_t)(n * heads * hd) * es,
+    STRIX_CHECK(!buffers_overlap(out, (size_t)(n * heads * hd) * es, qkv, (size_t)(n * 3 * heads * hd) * es),
                 fn, ": out [", out, ", +", n * heads * hd * (int64_t)es,
                 " B) overlaps qkv [", qkv, ", +", n * 3 * heads * hd * (int64_t)es,
                 " B) - rows are read across all outputs (two buffers)");
@@ -561,14 +545,12 @@ void vision_linear_bias(const void *x, const uint16_t *w, const void *bias, void
                         int64_t K, Act act, hipStream_t stream) {
     const char *fn = "vision_linear_bias";
     STRIX_CHECK(M >= 1 && N >= 1 && K >= 1, fn, ": M,N,K = ", M, ", ", N, ", ", K);
-    check_act(act, fn);
-    const size_t es = elem_size(act);
+    const size_t es = act_elem_size(fn, act);
     check_aligned(x, es, fn, "x");
     check_aligned(w, 2, fn, "w");
     check_aligned(bias, es, fn, "bias");
     check_aligned(y, es, fn, "y");
-    const auto xb = reinterpret_cast<uintptr_t>(x), yb = reinterpret_cast<uintptr_t>(y);
-    STRIX_CHECK(yb >= xb + (uintptr_t)(M * K) * es || xb >= yb + (uintptr_t)(M * N) * es,
+    STRIX_CHECK(!buffers_overlap(y, (size_t)(M * N) * es, x, (size_t)(M * K) * es),
                 fn, ": y overlaps x (in-place isn't supported)");
     const int64_t total = M * N;
     if (act == Act::F32)
@@ -593,8 +575,7 @@ void vision_merge_regroup(const void *in, void *out, int64_t rows, int64_t d, in
     const char *fn = "vision_merge_regroup";
     const int64_t m2 = merge * merge;
     STRIX_CHECK(rows >= m2 && rows % m2 == 0 && d >= 1, fn, ": rows = ", rows, ", merge^2 = ", m2, ", d = ", d);
-    check_act(act, fn);
-    const size_t es = elem_size(act);
+    const size_t es = act_elem_size(fn, act);
     check_aligned(in, es, fn, "in");
     check_aligned(out, es, fn, "out");
     const int64_t total = rows * d;
@@ -614,8 +595,7 @@ void vision_embedding_scatter(void *x, const int32_t *row_dev, int64_t rows, con
     STRIX_CHECK(copies >= 1 && out_ts >= copies * d, fn, ": copies = ", copies, ", out_ts = ", out_ts,
                 ", expected out_ts >= copies * d = ", copies * d);
     STRIX_CHECK(total_rows >= 1, fn, ": total_rows = ", total_rows);
-    check_act(act, fn);
-    const size_t es = elem_size(act);
+    const size_t es = act_elem_size(fn, act);
     check_aligned(x, es, fn, "x");
     check_aligned(row_dev, 4, fn, "row_dev");
     check_aligned(merged, es, fn, "merged");

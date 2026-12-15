@@ -72,17 +72,6 @@ __device__ inline void norm_rope_head(const T *x, T *o, int64_t D, const float *
     }
 }
 
-template <typename T>
-__global__ void __launch_bounds__(kNormThreads)
-    qk_norm_rope_kernel(const T *in, int64_t in_ts, int64_t in_hs, T *out, int64_t out_ts, int64_t out_hs,
-                        int64_t heads, int64_t D, const float *w, float eps, int64_t half, int64_t pos0,
-                        const int64_t *pos3, const float *inv_freq, float cos_sin_scale) {
-    extern __shared__ float row[];  // D normalized values, then kNormThreads partial sums
-    const int64_t t = blockIdx.x / heads, h = blockIdx.x % heads;
-    norm_rope_head(in + t * in_ts + h * in_hs, out + t * out_ts + h * out_hs, D, w, eps, half, pos0 + t,
-                   pos3 ? pos3 + 3 * t : nullptr, inv_freq, cos_sin_scale, row, row + D);
-}
-
 // Multi-job: blocks job-major, T * heads of each; a job without w copies its heads verbatim.
 struct NormRopeJobsArg {
     NormRopeJob j[kMaxNormRopeJobs];
@@ -673,18 +662,6 @@ __global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_
 // CU of its 40 - is best; fewer, longer contiguous key ranges beat more splits (0.8B at 32K context: 92%
 // of read peak at 80 blocks, 65% at 160, 52% at 320, 78% at 40); at least 2 tiles per split.
 // HIP's multiprocessor count is in WGPs on this device (20 = 40 CUs / 2), hence 4 per reported unit.
-int device_units() {
-    static const int cus = [] {
-        int dev = 0, n = 0;
-        STRIX_HIP_CHECK(hipGetDevice(&dev), "attention: current device");
-        STRIX_HIP_CHECK(hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev), "attention: multiprocessor count");
-        STRIX_CHECK(n >= 1, "attention: device reports ", n, " multiprocessors");
-        return n;
-    }();
-    return cus;
-}
-
-// n: the most keys any query of the call attends to.
 int64_t keys_per_split(const AttentionShape &s, int64_t n) {
     if (s.T <= 16) {
         int64_t kps = 8 * kTile;  // 128 keys (8 tiles): constant across all dense (< 2048) and QSA (<= 2051) depths
@@ -692,7 +669,7 @@ int64_t keys_per_split(const AttentionShape &s, int64_t n) {
         if ((n + kps - 1) / kps > kMaxSplits) kps = ((n + kMaxSplits - 1) / kMaxSplits + kTile - 1) / kTile * kTile;
         return kps;
     }
-    const int64_t want_blocks = 4 * (int64_t)device_units();
+    const int64_t want_blocks = 4 * (int64_t)device_mps();
     int64_t splits = want_blocks / (s.Hk * s.T);
     if (splits < 1) splits = 1;
     int64_t kps = (n + splits - 1) / splits;
@@ -714,54 +691,6 @@ void check_shape(const AttentionShape &s) {
 }
 
 }  // namespace
-
-void qk_norm_rope(const void *in, int64_t in_ts, int64_t in_hs, void *out, int64_t out_ts, int64_t out_hs, int64_t T,
-                  int64_t heads, int64_t D, const float *w, float eps, int64_t rot_dim, int64_t pos0,
-                  const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale, const MropePos &pos3) {
-    const char *fn = "qk_norm_rope";
-    STRIX_CHECK(in != nullptr && out != nullptr && w != nullptr && inv_freq != nullptr,
-                "qk_norm_rope: null pointer (in=", in, ", out=", out, ", w=", (const void *)w,
-                ", inv_freq=", (const void *)inv_freq, ")");
-    STRIX_CHECK(T >= 1 && heads >= 1 && T * heads <= 0x7fffffff, "qk_norm_rope: T = ", T, ", heads = ", heads);
-    STRIX_CHECK(D >= 2 && D <= 4096, "qk_norm_rope: D = ", D, ", expected 2..4096");
-    STRIX_CHECK(rot_dim >= 2 && rot_dim % 2 == 0 && rot_dim <= D, "qk_norm_rope: rot_dim = ", rot_dim,
-                ", expected even, 2..D = ", D);
-    STRIX_CHECK(std::isfinite(eps) && eps > 0, "qk_norm_rope: eps = ", eps);
-    STRIX_CHECK(std::isfinite(cos_sin_scale) && cos_sin_scale >= 1.0f && cos_sin_scale <= 2.0f,
-                "qk_norm_rope: cos_sin_scale = ", cos_sin_scale, ", expected finite, 1..2 (YaRN's attention factor)");
-    STRIX_CHECK(pos0 >= 0 && pos0 + T <= kMaxPos, "qk_norm_rope: positions [", pos0, ", ", pos0 + T, ") outside [0, ",
-                kMaxPos, ")");
-    if (pos3.pos3 != nullptr)
-        STRIX_CHECK(pos3.rows >= T && pos3.base == pos0 && reinterpret_cast<uintptr_t>(pos3.pos3) % 8 == 0, fn,
-                    ": mRoPE positions cover rows [", pos3.base, ", ", pos3.base + pos3.rows, "), expected to start at ",
-                    pos0, " and cover ", T, " (aligned to ", 8, " B)");
-    for (auto [ts, hs, what] : {std::tuple{in_ts, in_hs, "in"}, std::tuple{out_ts, out_hs, "out"}})
-        STRIX_CHECK((heads == 1 || hs >= D) && hs >= 0 && ts >= (heads - 1) * hs + D, "qk_norm_rope: ", what,
-                    " strides (token ", ts, ", head ", hs, ") overlap for ", heads, " heads of ", D);
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, "qk_norm_rope: unsupported activation dtype ", (int)act);
-    const int64_t es = act == Act::F32 ? 4 : 2;
-    const bool in_place = in == out && in_ts == out_ts && in_hs == out_hs;
-    if (!in_place) {
-        auto ib = reinterpret_cast<uintptr_t>(in), ob = reinterpret_cast<uintptr_t>(out);
-        const uintptr_t ie = ib + (uintptr_t)(((T - 1) * in_ts + (heads - 1) * in_hs + D) * es),
-                        oe = ob + (uintptr_t)(((T - 1) * out_ts + (heads - 1) * out_hs + D) * es);
-        STRIX_CHECK(oe <= ib || ie <= ob, "qk_norm_rope: out [", out, ", ", (const void *)oe, ") overlaps in [", in,
-                    ", ", (const void *)ie, ") without being exactly in place");
-    }
-    const size_t lds = (size_t)(D + kNormThreads) * 4;
-    dim3 grid((unsigned)(T * heads)), block(kNormThreads);
-    if (act == Act::F32)
-        qk_norm_rope_kernel<float><<<grid, block, lds, stream>>>(static_cast<const float *>(in), in_ts, in_hs,
-                                                                 static_cast<float *>(out), out_ts, out_hs, heads, D, w,
-                                                                 eps, rot_dim / 2, pos0, pos3.pos3, inv_freq,
-                                                                 cos_sin_scale);
-    else
-        qk_norm_rope_kernel<uint16_t><<<grid, block, lds, stream>>>(static_cast<const uint16_t *>(in), in_ts, in_hs,
-                                                                    static_cast<uint16_t *>(out), out_ts, out_hs, heads,
-                                                                    D, w, eps, rot_dim / 2, pos0, pos3.pos3, inv_freq,
-                                                                    cos_sin_scale);
-    STRIX_HIP_CHECK_LAUNCH("qk_norm_rope ", act_name(act), " T=", T, " heads=", heads, " D=", D);
-}
 
 void qk_norm_rope_jobs(const NormRopeJob *jobs, int n, int64_t T, float eps, int64_t rot_dim, int64_t pos0,
                        const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale, const MropePos &pos3) {
@@ -1095,30 +1024,20 @@ size_t wmma_workspace(const AttentionShape &s, int64_t n) {
     return (size_t)(s.T * s.Hq * splits * (kD + 2)) * 4;
 }
 
-void attention_wmma_impl(const void *q, const void *gate, const KvArg &kv, int64_t capacity, const AttentionShape &s,
-                         float scale, void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
-                         AttnPrecision precision) {
-    const char *fn = "attention_wmma";
+template <bool GATHER>
+void attention_wmma_dispatch(const char *fn, const void *q, const void *gate, const KvArg &kv, int64_t capacity,
+                             const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld,
+                             float scale, void *out, float *workspace, size_t workspace_bytes, uint32_t *err, Act act,
+                             hipStream_t stream, AttnPrecision precision) {
     wmma_attention_checks(fn, q, gate, kv, out, workspace, capacity, s, scale, act);
-    const size_t need = attention_wmma_workspace_bytes(s);
+    if constexpr (GATHER)
+        STRIX_CHECK(sel != nullptr && nsel != nullptr && err != nullptr, fn, ": null pointer (sel=", (const void *)sel,
+                    ", nsel=", (const void *)nsel, ", err=", (const void *)err, ")");
+    const size_t need = GATHER ? attention_gathered_wmma_workspace_bytes(s, sel_ld) : attention_wmma_workspace_bytes(s);
     STRIX_CHECK(workspace_bytes >= need, fn, ": workspace ", workspace_bytes, " bytes, need ", need);
-    wmma_attention_launch(false, q, gate, kv, s, s.pos0 + s.T, nullptr, nullptr, 0, scale, out, workspace, nullptr,
-                          stream, precision);
-    STRIX_HIP_CHECK_LAUNCH(fn, kv.q8 ? " kv8" : "", " T=", s.T, " pos0=", s.pos0, " Hq=", s.Hq, " Hk=", s.Hk);
-}
-
-void attention_gathered_wmma_impl(const void *q, const void *gate, const KvArg &kv, int64_t capacity,
-                                  const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld,
-                                  float scale, void *out, float *workspace, size_t workspace_bytes, uint32_t *err,
-                                  Act act, hipStream_t stream, AttnPrecision precision) {
-    const char *fn = "attention_gathered_wmma";
-    wmma_attention_checks(fn, q, gate, kv, out, workspace, capacity, s, scale, act);
-    STRIX_CHECK(sel != nullptr && nsel != nullptr && err != nullptr, fn, ": null pointer (sel=", (const void *)sel,
-                ", nsel=", (const void *)nsel, ", err=", (const void *)err, ")");
-    const size_t need = attention_gathered_wmma_workspace_bytes(s, sel_ld);
-    STRIX_CHECK(workspace_bytes >= need, fn, ": workspace ", workspace_bytes, " bytes, need ", need);
-    wmma_attention_launch(true, q, gate, kv, s, gathered_max_keys(s, sel_ld), sel, nsel, sel_ld, scale, out, workspace,
-                          err, stream, precision);
+    const int64_t max_keys = GATHER ? gathered_max_keys(s, sel_ld) : s.pos0 + s.T;
+    wmma_attention_launch(GATHER, q, gate, kv, s, max_keys, sel, nsel, sel_ld, scale, out, workspace, err, stream,
+                          precision);
     STRIX_HIP_CHECK_LAUNCH(fn, kv.q8 ? " kv8" : "", " T=", s.T, " pos0=", s.pos0, " Hq=", s.Hq, " Hk=", s.Hk);
 }
 }  // namespace
@@ -1131,15 +1050,16 @@ size_t attention_wmma_workspace_bytes(const AttentionShape &s) {
 void attention_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                     const AttentionShape &s, float scale, void *out, float *workspace, size_t workspace_bytes, Act act,
                     hipStream_t stream, AttnPrecision precision, const int32_t *block_table, int64_t page_stride) {
-    attention_wmma_impl(q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, scale, out,
-                        workspace, workspace_bytes, act, stream, precision);
+    attention_wmma_dispatch<false>("attention_wmma", q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride},
+                                   capacity, s, nullptr, nullptr, 0, scale, out, workspace, workspace_bytes, nullptr,
+                                   act, stream, precision);
 }
 
 void attention_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s, float scale,
                     void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
                     AttnPrecision precision) {
-    attention_wmma_impl(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, scale, out, workspace, workspace_bytes,
-                        act, stream, precision);
+    attention_wmma_dispatch<false>("attention_wmma", q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, nullptr,
+                                   nullptr, 0, scale, out, workspace, workspace_bytes, nullptr, act, stream, precision);
 }
 
 size_t attention_gathered_wmma_workspace_bytes(const AttentionShape &s, int64_t sel_ld) {
@@ -1154,16 +1074,17 @@ void attention_gathered_wmma(const void *q, const void *gate, const void *k_cach
                              int64_t sel_ld, float scale, void *out, float *workspace, size_t workspace_bytes,
                              uint32_t *err, Act act, hipStream_t stream, AttnPrecision precision,
                              const int32_t *block_table, int64_t page_stride) {
-    attention_gathered_wmma_impl(q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, sel,
-                                 nsel, sel_ld, scale, out, workspace, workspace_bytes, err, act, stream, precision);
+    attention_wmma_dispatch<true>("attention_gathered_wmma", q, gate,
+                                  KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, sel, nsel,
+                                  sel_ld, scale, out, workspace, workspace_bytes, err, act, stream, precision);
 }
 
 void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
                              const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                              float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
                              AttnPrecision precision) {
-    attention_gathered_wmma_impl(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel, nsel, sel_ld, scale, out,
-                                 workspace, workspace_bytes, err, act, stream, precision);
+    attention_wmma_dispatch<true>("attention_gathered_wmma", q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel,
+                                  nsel, sel_ld, scale, out, workspace, workspace_bytes, err, act, stream, precision);
 }
 
 }  // namespace strix::kernels

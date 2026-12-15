@@ -18,10 +18,6 @@ constexpr int kChunk = 32;  // 32 codes per lane per load (16 bytes lo + 8 bytes
 
 using HighBitsQ6 = QuantTraits<6>::HighBits;
 
-__device__ inline uint32_t code_pair_q6(const uint32_t (&words)[4], const HighBitsQ6 &hb, int p) {
-    return QuantTraits<6>::code_pair(words, hb, p);
-}
-
 template <typename TY, int G, bool P16 = false>
 __global__ void __launch_bounds__(kThreads)
     linear_q6_wide_rw2_kernel(const uint16_t *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, TY *y,
@@ -41,10 +37,7 @@ __global__ void __launch_bounds__(kThreads)
         for (int r = 0; r < kWideRowsPerPass; ++r) acc[rw][r] = 0.f;
 
     if (n0 < N) {
-        const int64_t KT = K / kChunk, groups = K / G;
-        const int64_t row_bytes = K / 2 + K * 2 / 8;
         for (int64_t k = ((int64_t)ks * warpSize + lane) * kChunk; k < K; k += (int64_t)KS * warpSize * kChunk) {
-            const int64_t c = k / kChunk, g = k / G;
             uint32_t cp[2][kChunk / 2];
             float s_v[2], mn_v[2];
 #pragma unroll
@@ -53,27 +46,10 @@ __global__ void __launch_bounds__(kThreads)
                 if (n < N) {
                     uint4 lo;
                     HighBitsQ6 hb;
-                    if constexpr (P16) {
-                        const int64_t p16_p = n / 16, p16_rr = n & 15;
-                        const uint8_t *tp = q + (p16_p * KT + c) * 384;
-                        lo = reinterpret_cast<const uint4 *>(tp)[p16_rr];
-                        const uint2 v = reinterpret_cast<const uint2 *>(tp + 256)[p16_rr];
-                        hb.w[0] = v.x;
-                        hb.w[1] = v.y;
-                        s_v[rw] = bf16_bits_to_f32(scale[(p16_p * groups + g) * 16 + p16_rr]);
-                        mn_v[rw] = bf16_bits_to_f32(minv[(p16_p * groups + g) * 16 + p16_rr]);
-                    } else {
-                        const uint8_t *row = q + n * row_bytes;
-                        lo = reinterpret_cast<const uint4 *>(row)[c];
-                        const uint2 hv = *reinterpret_cast<const uint2 *>(row + K / 2 + k / 4);
-                        hb.w[0] = hv.x;
-                        hb.w[1] = hv.y;
-                        s_v[rw] = bf16_bits_to_f32(scale[n * groups + g]);
-                        mn_v[rw] = bf16_bits_to_f32(minv[n * groups + g]);
-                    }
+                    QuantTraits<6>::load_w<G, P16>(q, scale, minv, n, K, k, lo, hb, s_v[rw], mn_v[rw]);
                     const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
 #pragma unroll
-                    for (int p = 0; p < kChunk / 2; ++p) cp[rw][p] = code_pair_q6(words, hb, p);
+                    for (int p = 0; p < kChunk / 2; ++p) cp[rw][p] = QuantTraits<6>::code_pair(words, hb, p);
                 }
             }
             for (int r = 0; r < rows; ++r) {

@@ -93,6 +93,18 @@ void linear_ht4(const void *x, const Ht4DeviceView &w, void *y, uint16_t *scratc
 void linear_ht4_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, void *y, float *scratch_y_f32, int64_t M,
                          Act out_act, hipStream_t stream);
 
+// Fused gate_up + SwiGLU (+ optional input FWHT-128 for the downstream down projection):
+//   w.N = 2 * I (gate rows [0, I) then up rows [I, 2I)), I % 128 == 0.
+//   h [M, I] = silu(gate) * up (when down_su == nullptr && !force_down_rot_f16), or
+//   h [M, I] = f16(H_128((silu(gate) * up) * down_su)) (when down_su != nullptr || force_down_rot_f16).
+// `_from_rot` skips the initial fwht128_in_f16 on `x`.
+void linear_ht4_swiglu(const void *x, const Ht4DeviceView &w_gate_up, void *h, uint16_t *scratch_x_f16,
+                       float *scratch_y_f32, int64_t M, Act act, Act out_act, hipStream_t stream,
+                       const float *down_su = nullptr, bool force_down_rot_f16 = false);
+void linear_ht4_swiglu_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w_gate_up, void *h,
+                                float *scratch_y_f32, int64_t M, Act out_act, hipStream_t stream,
+                                const float *down_su = nullptr, bool force_down_rot_f16 = false);
+
 // Verification helper: write all 65536 ht4_codebook_f16_bits values on device.
 void ht4_dump_codebook_f16(uint16_t *out65536, hipStream_t stream);
 

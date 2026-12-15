@@ -29,20 +29,6 @@
 
 namespace strix::kernels {
 
-// Zero-centred RMSNorm over each head's D dims (weight w [D], FP32, applied
-// as 1 + w), then RoPE on its first rot_dim dims (kernels/rope.hpp), for T
-// tokens x heads heads at positions pos0 + t. Element (t, h, d) is read from
-// in[t*in_ts + h*in_hs + d] and written to out[t*out_ts + h*out_hs + d].
-// In place (out == in with the same strides) is allowed; otherwise the two
-// must not overlap. BF16 rounds the norm output, then RoPE rounds as usual -
-// the same values as rmsnorm_zc followed by rope (cos_sin_scale as there: YaRN's attention factor, 1 = plain).
-// pos3 (kernels/rope.hpp MropePos): interleaved-mRoPE section positions for the rows, null = scalar pos0 + t
-// (the text path's default - a null pos3 keeps today's kernel and values bit-for-bit).
-void qk_norm_rope(const void *in, int64_t in_ts, int64_t in_hs, void *out, int64_t out_ts, int64_t out_hs, int64_t T,
-                  int64_t heads, int64_t D, const float *w, float eps, int64_t rot_dim, int64_t pos0,
-                  const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale = 1.0f,
-                  const MropePos &pos3 = {});
-
 // Several qk_norm_rope jobs (and verbatim head copies) in one launch, for T tokens at positions pos0 + t: an
 // attention layer's q (in place), k (into the K cache), v (copied into the V cache), the indexer queries and a verify's
 // raw indexer-key save.

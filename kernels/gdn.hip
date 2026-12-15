@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/wmma.hpp"
 
 #include <cstdint>
@@ -21,24 +22,6 @@ constexpr int64_t kW = kGdnConvWidth, kS = kGdnConvWidth - 1;  // taps, state ro
 static_assert(kS == 3, "the state write below selects among exactly 3 old values");
 constexpr int64_t kMaxT = 1 << 24;
 constexpr int64_t kMaxChannels = 1 << 20;  // far above any real C; catches a shape mix-up
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-
-template <typename T> __device__ inline float load(const T *p, int64_t i);
-template <> __device__ inline float load<float>(const float *p, int64_t i) { return p[i]; }
-template <> __device__ inline float load<uint16_t>(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-
-template <typename T> __device__ inline void store(T *p, int64_t i, float v);
-template <> __device__ inline void store<float>(float *p, int64_t i, float v) { p[i] = v; }
-template <> __device__ inline void store<uint16_t>(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
-
-__device__ inline float silu(float v) { return v / (1.0f + expf(-v)); }  // same form as the other kernels
 
 struct Params {
     int64_t T, C, in_ts, b_col, a_col, Hv, tiles, conv_blocks;
@@ -335,14 +318,7 @@ __device__ inline float wg_tiles_max(const wmma_f32x8 *t, int n) {
     return wg_wave_max(m);
 }
 
-// A workgroup barrier that orders LDS only (as attention_gqa.hip's lds_barrier): __syncthreads' workgroup fence also
-// waits for every global load in flight (s_waitcnt vmcnt(0) - a workgroup spans two CUs' L0 caches in WGP mode), so
-// with 5-6 barriers a chunk a load issued ahead was drained at the next barrier. The waves share only LDS.
-__device__ __forceinline__ void wg_lds_barrier() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-}
+__device__ __forceinline__ void wg_lds_barrier() { lds_barrier(); }
 
 template <typename T, bool One, bool F16, bool U2 = false>
 __global__ void __launch_bounds__(kWgWaves * 32)
@@ -1106,16 +1082,6 @@ __device__ inline void gdn_decode_fused_body(const uint16_t *in_proj, const floa
     }
 }
 
-template <bool WRITE_OUT>
-__global__ void __launch_bounds__(kFusedThreads)
-    gdn_decode_fused_kernel(const uint16_t *in_proj, const float *conv_w, const uint16_t *conv_state_in,
-                            uint16_t *conv_state_out, const float *A_log, const float *dt_bias,
-                            const float *rec_state_in, float *rec_state_out, const float *gdn_norm,
-                            uint16_t *gnorm_out, FusedGdnParams p) {
-    gdn_decode_fused_body<WRITE_OUT>(in_proj, conv_w, conv_state_in, conv_state_out, A_log, dt_bias, rec_state_in,
-                                     rec_state_out, gdn_norm, gnorm_out, p.T, p.reset_conv, p.reset_rec, p);
-}
-
 struct FusedGdnBatchArgs {
     FusedGdnRun runs[kMaxFusedGdnBatch];
 };
@@ -1137,28 +1103,9 @@ void gdn_decode_fused(const void *in_proj, const GdnFrontShape &s, int64_t z_col
                       const void *conv_state_in, void *conv_state_out, bool reset_conv, const float *A_log,
                       const float *dt_bias, const float *rec_state_in, float *rec_state_out, bool reset_rec,
                       const float *gdn_norm, float eps, void *gnorm_out, Act act, hipStream_t stream) {
-    STRIX_CHECK(act == Act::BF16, "gdn_decode_fused: only BF16 supported");
-    STRIX_CHECK(s.Dk == kGdnHeadDim && s.Dv == kGdnHeadDim, "gdn_decode_fused: D must be 128");
-    STRIX_CHECK(s.T >= 1 && s.T <= 16, "gdn_decode_fused: T = ", s.T, ", expected 1..16");
-    STRIX_CHECK(conv_state_in != conv_state_out || reset_conv,
-                "gdn_decode_fused: conv_state_in == conv_state_out without reset_conv would race across key-head blocks");
-    const int wsize = device_warp_size(kFusedThreads);
-    STRIX_CHECK(wsize == 32, "gdn_decode_fused: needs wave32");
-    const int64_t C = s.channels();
-    const FusedGdnParams p{s.T, s.Hk, s.Hv, C, s.in_ts, z_col, s.b_col, s.a_col, eps, reset_conv, reset_rec};
-    dim3 grid((unsigned)s.Hv), block(kFusedThreads);
-    if (gnorm_out != nullptr) {
-        gdn_decode_fused_kernel<true><<<grid, block, 0, stream>>>(
-            static_cast<const uint16_t *>(in_proj), conv_w, static_cast<const uint16_t *>(conv_state_in),
-            static_cast<uint16_t *>(conv_state_out), A_log, dt_bias, rec_state_in, rec_state_out, gdn_norm,
-            static_cast<uint16_t *>(gnorm_out), p);
-    } else {
-        gdn_decode_fused_kernel<false><<<grid, block, 0, stream>>>(
-            static_cast<const uint16_t *>(in_proj), conv_w, static_cast<const uint16_t *>(conv_state_in),
-            static_cast<uint16_t *>(conv_state_out), A_log, dt_bias, rec_state_in, rec_state_out, gdn_norm,
-            nullptr, p);
-    }
-    STRIX_HIP_CHECK_LAUNCH("gdn_decode_fused BF16 T=", s.T, " Hk=", s.Hk, " Hv=", s.Hv);
+    const FusedGdnRun run{in_proj, conv_state_in, conv_state_out, rec_state_in, rec_state_out,
+                          gnorm_out, s.T, reset_conv, reset_rec};
+    gdn_decode_fused_batch(&run, 1, s, z_col, conv_w, A_log, dt_bias, gdn_norm, eps, act, stream);
 }
 
 void gdn_decode_fused_batch(const FusedGdnRun *runs, int n_runs, const GdnFrontShape &s, int64_t z_col,

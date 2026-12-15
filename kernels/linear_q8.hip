@@ -44,8 +44,7 @@ __device__ __forceinline__ void load_q8_chunk(const uint8_t *q, const uint16_t *
     }
 }
 
-__device__ __forceinline__ float q8_dot_chunk(const uint16_t *xptr, const uint4 &packed, float s, float mn,
-                                              float *xsum_out = nullptr) {
+__device__ __forceinline__ float q8_dot_chunk(const uint16_t *xptr, const uint4 &packed, float s, float mn) {
     const uint4 *xp = reinterpret_cast<const uint4 *>(xptr);
     const uint4 u0 = xp[0], u1 = xp[1];
     const uint32_t xw[kChunk / 2] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
@@ -56,12 +55,10 @@ __device__ __forceinline__ float q8_dot_chunk(const uint16_t *xptr, const uint4 
         dot = dot2(xw[p], code_pair(words, p), dot);
         xsum = dot2(xw[p], kOnePair, xsum);
     }
-    if (xsum_out) *xsum_out = xsum;
     return fmaf(s, dot, mn * xsum);
 }
 
-__device__ __forceinline__ float q8_dot_chunk(const float *xptr, const uint4 &packed, float s, float mn,
-                                              float *xsum_out = nullptr) {
+__device__ __forceinline__ float q8_dot_chunk(const float *xptr, const uint4 &packed, float s, float mn) {
     float xv[kChunk];
     load_x16(xptr, 0, xv);
     const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
@@ -71,7 +68,6 @@ __device__ __forceinline__ float q8_dot_chunk(const float *xptr, const uint4 &pa
         dot = fmaf(xv[i], (float)((words[i / 4] >> (8 * (i % 4))) & 0xFFu), dot);
         xsum += xv[i];
     }
-    if (xsum_out) *xsum_out = xsum;
     return fmaf(s, dot, mn * xsum);
 }
 
@@ -329,19 +325,8 @@ void linear_q8_experts_combine(const void *h, const Q8DeviceView &w, int64_t E, 
     linear_q8_experts_impl("linear_q8_experts_combine", h, w, E, ids, coef, M, A, y, act, err, stream, false);
 }
 
-void linear_q8(const void *x, const Q8DeviceView &w, void *y, int64_t M, Act act, hipStream_t stream) {
-    linear_q8(x, w, y, M, act, act, stream);
-}
-
 void linear_q8(const void *x, const Q8DeviceView &w, void *y, int64_t M, Act act, Act out_act, hipStream_t stream) {
-    constexpr const char *fn = "linear_q8";
-    linear_q_validate_dense<8>(fn, x, w, y, M, act, out_act);
-    if (act == Act::F32) linear_q_launch_dense<8>(fn, static_cast<const float *>(x), w, static_cast<float *>(y), M, stream);
-    else if (out_act == Act::F32)
-        linear_q_launch_dense<8>(fn, static_cast<const uint16_t *>(x), w, static_cast<float *>(y), M, stream);
-    else linear_q_launch_dense<8>(fn, static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(y), M, stream);
-    STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), "->", act_name(out_act), " M=", M, " N=", w.N, " K=", w.K,
-                           " G=", w.G);
+    linear_q_dense<8>("linear_q8", x, w, y, M, act, out_act, stream);
 }
 
 }  // namespace strix::kernels
