@@ -5,6 +5,7 @@
 #include "serve/json.hpp"
 #include "serve/prompt_cache.hpp"
 #include "serve/tokenizer.hpp"
+#include "tools/test_support.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -21,59 +22,8 @@ using namespace strix;
 
 namespace {
 
-std::string utf8_cp(uint32_t cp) {
-    std::string out;
-    if (cp < 0x80) out.push_back((char)cp);
-    else if (cp < 0x800) { out.push_back((char)(0xC0 | (cp >> 6))); out.push_back((char)(0x80 | (cp & 0x3F))); }
-    else { out.push_back((char)(0xE0 | (cp >> 12))); out.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); out.push_back((char)(0x80 | (cp & 0x3F))); }
-    return out;
-}
-
 std::string write_tok() {
-    json::Value root = json::Value::object();
-    json::Value norm = json::Value::object(); norm.set("type", json::Value::string("NFC")); root.set("normalizer", std::move(norm));
-    json::Value pat = json::Value::object();
-    pat.set("Regex", json::Value::string(
-        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|"
-        "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"));
-    json::Value sp0 = json::Value::object();
-    sp0.set("type", json::Value::string("Split"));
-    sp0.set("pattern", std::move(pat));
-    sp0.set("behavior", json::Value::string("Isolated"));
-    sp0.set("invert", json::Value::boolean(false));
-    json::Value bl = json::Value::object(); bl.set("type", json::Value::string("ByteLevel"));
-    json::Value pres = json::Value::array();
-    pres.push(std::move(sp0));
-    pres.push(bl);
-    json::Value seq_pre = json::Value::object();
-    seq_pre.set("type", json::Value::string("Sequence"));
-    seq_pre.set("pretokenizers", std::move(pres));
-    root.set("pre_tokenizer", std::move(seq_pre));
-    root.set("decoder", bl);
-    json::Value vocab = json::Value::object();
-    uint32_t next_cp = 256;
-    for (uint32_t b = 0; b < 256; ++b) {
-        const bool p = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-        vocab.set(utf8_cp(p ? b : next_cp++), json::Value::integer((int64_t)b));
-    }
-    json::Value model = json::Value::object();
-    model.set("type", json::Value::string("BPE")); model.set("unk_token", json::Value::null());
-    model.set("byte_fallback", json::Value::boolean(false)); model.set("ignore_merges", json::Value::boolean(false));
-    model.set("continuing_subword_prefix", json::Value::string("")); model.set("end_of_word_suffix", json::Value::string(""));
-    model.set("dropout", json::Value::null()); model.set("vocab", std::move(vocab)); model.set("merges", json::Value::array());
-    root.set("model", std::move(model));
-    json::Value added = json::Value::array();
-    int64_t id = 256;
-    for (const char *sp : {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"}) {
-        json::Value t = json::Value::object(); t.set("id", json::Value::integer(id++)); t.set("content", json::Value::string(sp));
-        t.set("special", json::Value::boolean(true)); t.set("single_word", json::Value::boolean(false));
-        t.set("lstrip", json::Value::boolean(false)); t.set("rstrip", json::Value::boolean(false)); t.set("normalized", json::Value::boolean(false));
-        added.push(std::move(t));
-    }
-    root.set("added_tokens", std::move(added));
-    std::string path = "/tmp/test_kv_evict_tok_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
-    std::ofstream f(path, std::ios::binary | std::ios::trunc); f << root.dump();
-    return path;
+    return test_support::write_synthetic_tokenizer("test_kv_evict");
 }
 
 struct FakePool {
@@ -172,14 +122,13 @@ struct FakePool {
     }
 };
 
-class PoolGroupBackend : public LmBackend {
+class PoolGroupBackend : public test_support::StubLmBackend {
 public:
     PoolGroupBackend(std::shared_ptr<FakePool> pool, int n_seqs, int64_t vocab, int32_t eos)
         : pool_(std::move(pool)), seqs_((size_t)n_seqs), vocab_(vocab), eos_id_(eos) {}
 
     int n_seqs() const override { return (int)seqs_.size(); }
     int64_t capacity() const override { return 2048; }
-    int64_t max_chunk() const override { return 512; }
     int64_t logits_row() const override { return vocab_; }
 
     int64_t pos() const override { return pos(0); }

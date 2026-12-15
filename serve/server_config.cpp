@@ -139,7 +139,7 @@ void ServerSettings::load_file(const std::string &raw_path) {
         size_t i = 0;
         while (i < options_.size() && options_[i].name != key) ++i;
         STRIX_CHECK(i < options_.size(), where, ": unknown key '", key, "'",
-                    key.rfind("--", 0) == 0 ? " (keys are flag names without --)" : "", "; see strix_server --help");
+                    key.rfind("--", 0) == 0 ? " (keys are flag names without --)" : "", "; see fastasfuck_server --help");
         const size_t target_i = options_[i].alias_for.empty() ? i : index(options_[i].alias_for, "load_file");
         STRIX_CHECK(seen_at[target_i].empty(), where, ": duplicate key '", key, "', already set on line ", seen_at[target_i]);
         STRIX_CHECK(!value.empty(), where, ": ", key, " has an empty value; expected ", placeholder(options_[target_i].kind));
@@ -175,7 +175,7 @@ void ServerSettings::load(const std::vector<std::string> &args) {
             continue;
         }
         STRIX_CHECK(k.rfind("--", 0) == 0 && k.size() > 2, "command line: '", k,
-                    "' where an option was expected (--name value); see strix_server --help");
+                    "' where an option was expected (--name value); see fastasfuck_server --help");
         STRIX_CHECK(a + 1 < args.size(), "command line: ", k, " has no value");
         const std::string &v = args[++a];
         const std::string name = k.substr(2);
@@ -189,7 +189,7 @@ void ServerSettings::load(const std::vector<std::string> &args) {
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
         size_t i = 0;
         while (i < options_.size() && options_[i].name != name) ++i;
-        STRIX_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see strix_server --help");
+        STRIX_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see fastasfuck_server --help");
         const size_t target_i = options_[i].alias_for.empty() ? i : index(options_[i].alias_for, "load");
         STRIX_CHECK(!flagged[target_i], "command line: ", k, " given twice (or '", options_[target_i].name, "' already set)");
         validate(target_i, v, "command line");
@@ -265,7 +265,7 @@ std::string ServerSettings::usage(const std::string &program) const {
 
 std::string ServerSettings::render() const {
     std::ostringstream r;
-    r << "# strix_server effective settings; each line's source after the value\n";
+    r << "# fastasfuck_server effective settings; each line's source after the value\n";
     for (size_t i = 0; i < options_.size(); ++i) {
         if (!options_[i].alias_for.empty()) continue;
         r << options_[i].name << " = " << settings_[i].value << "  # " << settings_[i].source << '\n';
@@ -310,18 +310,6 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "conversations served at once, each its own state at the full capacity (one slot's state is ~8 GiB at 512k "
          "with 8-bit K/V); requests past them wait in arrival order. Startup refuses a count the memory doesn't hold, "
          "naming the one that fits"},
-        {"kv-generations", K::Int, 0, 4096, "0",
-         "K/V generations per slot (0 = auto: the most, up to 1024, that fit the slots and capacity under the 32 TiB "
-         "address-space ceiling - 1024 at 1-2 slots of 512k, fewer past that; startup logs the count): when a slot switches conversations, the finished one's K/V pages leave (parked "
-         "into the prompt cache, or released) and the next conversation maps at addresses the process never used "
-         "(one-use addresses: re-using a released address on this GPU reads wrong memory silently). Each switch "
-         "spends one slot generation and one parked generation; a conversation that continues in its slot spends "
-         "none. Near the last the session is rebuilt on the loaded model and the budget starts over (kv-renew-margin); "
-         "past it, the switch is refused cleanly and /metrics' generation gauges are at capacity. Address space, not RAM: "
-         "each generation takes one slot's K/V carve (~8.2 GiB at 512k q8) in every slot region and in the parked "
-         "region, so (total-slots + 1) x generations x the carve must fit in 32 TiB; an explicit count that doesn't "
-         "fails startup, naming the most that fit"},
-        {"kv-renew-margin", K::Int, 0, 1024, "0", "obsolete / ignored in flat KV"},
         {"rope-yarn-factor", K::Number, 1, 8, "1",
          "YaRN context extension: positions as trained (262144) x this; 1 = off (RoPE as trained). A change makes "
          "the prompt cache's entries from the other setting unusable (dropped at startup)"},
@@ -352,9 +340,6 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "a cache write never leaves less than this many GiB free on the cache's filesystem"},
         {"prompt-cache-checkpoints", K::Int, 1, 1000, std::to_string(cache.checkpoints_per_chain),
          "prompt cache checkpoints kept per conversation"},
-        {"prompt-cache-points", K::Int, 0, 1000, std::to_string(cache.max_points),
-         "resume points kept in RAM (~0.11 GB each): a client that edits an old message resumes at the last message "
-         "boundary before the edit; 0 = none"},
         {"prompt-cache-delta-max-tokens", K::Int, 0, 1 << 24, std::to_string(cache.delta_max_tokens),
          "a turn is saved as a delta on the whole entry it extends while it adds at most this many tokens (and a "
          "quarter of the base); 0 = every entry whole"},
@@ -366,11 +351,9 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "prefill attention's P * V: exact (P as BF16 hi + lo) or fast (P as one BF16 term, as flash attention does)"},
         {"kv-cache", K::Text, 0, 0, "q8",
          "attention K/V cache: q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes) or bf16"},
-        {"kv-precommit", K::OnOff, 0, 0, "on",
-         "pre-commit and map the full capacity for every slot upfront at startup (eliminates mid-generation OOM and page-fault latency spikes)"},
         {"mtp", K::OnOff, 0, 0, "on", "MTP drafting"},
-        // MTP defaults: chained drafts at margin 1.5 with a 65536-id draft vocabulary, 7 drafts (reasons in
-        // deploy/strix-server.conf).
+        // MTP defaults: chained drafts at margin 1.5 with mtp-vocab-filter, 7 drafts (reasons in
+        // deploy/fastasfuck-server.conf).
         {"mtp-draft", K::Int, 1, 15, "7", "MTP: most drafts per verify (the head chained)"},
         {"suffix-draft", K::OnOff, 0, 0, "on",
          "suffix drafting: verify the continuation of the context's longest earlier repeat when the MTP head's first "

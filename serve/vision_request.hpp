@@ -24,7 +24,7 @@
 namespace strix::vision {
 
 // The served vision configuration: the preprocessor values (from the checkpoint's own files) + the tower file
-// alongside the served weights. Built once at startup (strix_server); the HTTP layer only reads it.
+// alongside the served weights. Built once at startup (fastasfuck_server); the HTTP layer only reads it.
 struct ServedVision {
     PreprocConfig cfg;
     std::string vision_weights;  // vision.faf ("" only before configure - a served engine has one)

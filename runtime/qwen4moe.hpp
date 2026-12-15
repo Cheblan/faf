@@ -262,7 +262,7 @@ private:
     DeviceBuffer<float> inv_freq_;
 };
 
-// What strix_server does at load when MTP is on, shared so every tool that loads the model runs the served path: the Q4 draft head copy (Qwen4MoeModel::make_draft_head_q4, group 64) over the rows the drafts
+// What fastasfuck_server does at load when MTP is on, shared so every tool that loads the model runs the served path: the Q4 draft head copy (Qwen4MoeModel::make_draft_head_q4, group 64) over the rows the drafts
 // score - mtp_vocab rows, or the whole vocabulary when mtp_vocab is 0. Returns the rows copied. Throws (from
 // make_draft_head_q4) when the model has no MTP head or mtp_vocab is outside 0..vocab.
 int64_t make_served_mtp_draft_head(Qwen4MoeModel &model, int64_t mtp_vocab);
@@ -292,7 +292,7 @@ using Qwen4MoeProbe =
 // and the trunk's streams after the last position (the next MTP row's input). ~110 MiB on the target, allocated
 // once by Qwen4MoeSession::make_snapshot and reused.
 // The first bytes of an exported state (export_state / import_state): version, then the mRoPE position state.
-// Version 1 is the first layout that carries it; a blob without the header (version 0, before Phase A) is
+// Version 1 is the first layout that carries it; a blob without the header (version 0) is
 // refused - the prompt cache's disk entries from before it are comparison-only and get dropped, never guessed
 // at (no fallback path). The header carries the state's rope_delta, whether its prefix contained image rows,
 // and the continuation rule of row n plus the last (up to 3) rows' triples - the same rule Qwen4MoeSnapshot
@@ -315,12 +315,11 @@ struct Qwen4MoeStateHeader {
 static_assert(std::is_standard_layout_v<Qwen4MoeStateHeader> && std::is_trivially_copyable_v<Qwen4MoeStateHeader>,
               "the state header is memcpy'd as raw bytes");
 
-// mRoPE (vision Phase A): the interleaved-position state at the saved position - rope_delta and the
-// continuation rule, plus the last 3 rows' section triples (enough to continue a uniform text span, the only
-// resume point until image serving: mid-image resume isn't a thing yet). has_triples(): the prefix ran
-// interleaved; restore() refuses a saved position whose last rows were image rows (with today's serve there are
-// no interleaved sessions at all - set_positions has no caller until Phase B - so no served snapshot carries
-// triples).
+// mRoPE: the interleaved-position state at the saved position - rope_delta and the
+// continuation rule, plus the last 3 rows' section triples (enough to continue a uniform text span;
+// mid-image resume isn't supported). has_triples(): the prefix ran
+// interleaved; restore() refuses a saved position whose last rows were image rows (for text-only
+// sessions, set_positions is never called so snapshots carry no triples).
 struct Qwen4MoeSeqState;  // the per-conversation state (below); a snapshot belongs to one
 class Qwen4MoeSnapshot {
 public:
@@ -430,7 +429,6 @@ struct Qwen4MoeSeqState {
     // mtp_input): a chain step's prev is the step before's mtp_x_, so if the stamp moved, another draft or
     // a forward interleaved and the chain must not continue (run_mtp refuses).
     uint64_t mtp_chain_xver = 0;
-    MtpDraftWorkspace mtp_ws;
     // forward_verify's machinery, per state (one verify in flight per state): the spare GDN states it writes
     // (gdn_to_spare during it), what drop_verify puts back, whether a keep / drop is owed, and the verify's
     // saved rows / bookkeeping for keep_verify_prefix.
@@ -503,11 +501,11 @@ public:
     // unchanged; the multi-sequence build addresses slots by run). mtp: keep the MTP draft head's state (its KV
     // cache, filled for every position a forward runs) so forward_mtp can draft; needs a model with the head.
     // Off, forward_mtp throws and forwards skip that work. kv: the attention layers' K/V cache format.
-    // kv_generations: unused (kept for the backends' signature). pool_capacity: the KvPagePool's tokens shared by
-    // all slots (0 = capacity x n_slots); a slot may grow to capacity while the pool has free pages.
+    // pool_capacity: the KvPagePool's tokens shared by all slots (0 = capacity x n_slots); a slot may grow to
+    // capacity while the pool has free pages.
     Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, int64_t max_tokens,
                     PrefillMath prefill_math = PrefillMath::WmmaBf16, bool mtp = false, KvFormat kv = KvFormat::Act,
-                    int64_t n_slots = 1, int64_t kv_generations = kKvGenerationsAuto, int64_t pool_capacity = 0);
+                    int64_t n_slots = 1, int64_t pool_capacity = 0);
     PrefillMath prefill_math() const { return prefill_math_; }
     KvFormat kv_format() const { return kv_format_; }
     // The kernel-step precision choices for every forward from now on (default: all exact).
@@ -523,23 +521,7 @@ public:
     // One slot back to position 0, the others untouched; refused after a failed call (reset() all) or while its
     // verify is pending.
     void reset(int seq);
-    // Paged slot K/V: before a slot's arrays map more pages, f(bytes) is asked for
-    // the RAM (the server's prompt cache makes room - K/V first) and throws to refuse; unset, growth is refused only
-    // when it would leave MemAvailable below the slot floor. A refusal fails the call before any page is mapped.
-    // Pre-commits and maps all capacity pages for every sequence upfront, avoiding runtime growth jitter.
-    void precommit();
-    bool is_precommitted() const { return precommitted_rows_ > 0; }
-    int64_t precommitted_rows() const { return precommitted_rows_; }
-    void set_total_capacity(int64_t tokens) { total_capacity_ = tokens; }
     int64_t total_capacity() const { return total_capacity_; }
-    void set_slot_busy(int seq, bool busy) {
-        if (seq >= 0 && (size_t)seq < slot_busy_.size()) slot_busy_[(size_t)seq] = busy ? 1 : 0;
-    }
-    void set_on_slot_evicted(std::function<void(int seq)> f) { on_slot_evicted_ = std::move(f); }
-    void set_kv_budget(std::function<void(uint64_t bytes)> f) { kv_budget_ = std::move(f); }
-    // The bytes the shared KvPagePool occupies (or mapped bytes per slot).
-    uint64_t kv_full_bytes() const;
-    uint64_t kv_mapped_bytes(int seq) const;
     const KvPagePool &kv_pool() const { return *kv_pool_; }
     KvPagePool &kv_pool() { return *kv_pool_; }
     int64_t kv_pool_free_pages() const { return kv_pool_->free_pages(); }
@@ -555,13 +537,13 @@ public:
     int64_t capacity() const { return capacity_; }
     int64_t max_tokens() const { return max_tokens_; }
 
-    // ---------------------------------------------------- interleaved mRoPE positions (the vision build plan step 3,
-    // Phase A). The trunk's rope is interleaved mRoPE: every row carries (t, h, w) section positions and pair j
+    // ---------------------------------------------------- interleaved mRoPE positions.
+    // The trunk's rope is interleaved mRoPE: every row carries (t, h, w) section positions and pair j
     // rotates with triple[j % 3] (kernels/rope.hpp MropePos). Text-only rows have all three sections equal and
     // need no per-row data - after an image block the text rows continue at (max position of the image span + 1),
     // which is a constant rope_delta = (continuation of the last row) - (sequence index of the next row) from
-    // then on. Until a caller sets positions (Phase B does, per image prompt) every session is text-only and
-    // this whole layer costs exactly nothing: no upload, the scalar kernels unchanged.
+    // then on. For text-only sessions where set_positions is not called,
+    // this whole layer costs nothing: no upload, the scalar kernels unchanged.
     //
     // pos3: 3 * rows host int64 (the (t,h,w) section positions of the next forward's rows, sequence order; not
     // sequence indices). Empty (the default of every text-only call) = today's scalar pos() + t path. The rows
@@ -602,8 +584,8 @@ public:
     void save(Qwen4MoeSnapshot &s);
     bool can_restore(const Qwen4MoeSnapshot &s) const;
     // throws unless can_restore(s); pos() = s.pos() after. An interleaved snapshot whose saved rows end inside an
-    // image span (has_triples, continuation != uniform) is refused: mid-image resume isn't a thing yet
-    // (vision Phase A); a snapshot ended after the image resumes at rope_delta as if it had
+    // image span (has_triples, continuation != uniform) is refused: mid-image resume isn't supported;
+    // a snapshot ended after the image resumes at rope_delta as if it had
     // always been scalar.
     void restore(const Qwen4MoeSnapshot &s);
 
@@ -845,7 +827,6 @@ public:
 
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
-    bool has_ablit() const { return ablit_.has_value(); }
 
 private:
     struct AblitState {
@@ -865,7 +846,6 @@ private:
     void ensure_rows(Qwen4MoeSeqState &sq, int64_t end);
     void truncate_rows(Qwen4MoeSeqState &sq, int64_t keep);  // pages past keep back to the pool
     void sync_block_table(Qwen4MoeSeqState &sq, hipStream_t stream);
-    std::function<void(uint64_t)> kv_budget_;
     static uint64_t mem_available_bytes();
     // The slot allocation guard's floor: a unified-memory machine with MemAvailable near 0.5 GB hard-hangs.
     static constexpr uint64_t kSlotFloorBytes = 4ull << 30;
@@ -874,10 +854,7 @@ private:
     int64_t capacity_, max_tokens_, cap_blocks_ = 0;
     PrefillMath prefill_math_;
     PrecisionOptions precision_;
-    int64_t precommitted_rows_ = 0;
     int64_t total_capacity_ = 0;
-    std::vector<uint8_t> slot_busy_;
-    std::function<void(int seq)> on_slot_evicted_;
     hipStream_t stream_ = nullptr;
     hipStream_t sh_stream_ = nullptr;
     hipEvent_t sh_start_ev_ = nullptr, sh_done_ev_ = nullptr;
@@ -930,10 +907,6 @@ private:
     // The MTP layer's input for the batch rows [row_base, row_base + T): token ids_[row_base + t] with the
     // streams after the position before (prev0 for t = 0, x_ row row_base + t - 1 after it).
     void mtp_input(int64_t row_base, int64_t T, const void *prev0);
-    void mtp_input_seq(Qwen4MoeSeqState &sq, int32_t token_id, const void *prev0);
-    // forward_mtp / forward_mtp_top2's shared body: the head's layer and the LM head's logits into logits_ (queued on
-    // stream_; broken_ set until the caller's read-back succeeds, which then calls mtp_done(seq, step)).
-    void run_mtp(int seq, int32_t token_id, int64_t step);
     void mtp_done(int seq, int64_t step);
     // forward_mtp_top2_batch / forward_mtp_cands_batch's shared body: steps 1-11a (trunk + MTP hc_mixer -> u_)
     // and full body including legacy dense LM head projection.
@@ -972,7 +945,7 @@ private:
     int small_dedup_min_t_ = 2;
     int64_t grouped_min_t_ = kGroupedMinTokens;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
-    // ---------------------------------------- interleaved mRoPE (vision Phase A), per-state position data in
+    // ---------------------------------------- interleaved mRoPE, per-state position data in
     // Qwen4MoeSeqState; here the per-forward upload machinery (text-only forwards touch none of it - not one
     // byte uploaded, the cost is two int64 adds). The upload array covers a forward's block span
     // [4*(pos/4), pos+T): the jobs read it at an offset (their rows start at pos), qsa_block_keys needs the
@@ -997,18 +970,13 @@ private:
     // forward body (trunk + MTP parts, after its pending rows joined the history), by keep_verify_prefix and
     // by run_mtp; the scalar kernels' angle base gets rope_delta added by the callers.
     void prepare_positions(Qwen4MoeSeqState &sq, int64_t seq, int64_t n);
-    // ---------------------------------------- image forward (vision Phase B): the tower's scratch and the
+    // ---------------------------------------- image forward: the tower's scratch and the
     // one image's tower run + scatter. The scratch starts empty and only ever serves an image forward -
     // a text-only session allocates nothing for it (the text path stays byte-identical, upload_probe
     // included). Sized for the largest grid seen (grow-on-larger; a grid past the attention cap is
     // refused before anything is touched), so a session that has seen a 1080p screenshot holds ~280 MB
     // of tower scratch at the 8192-patch cap - the accepted cost of vision = on.
-    DeviceBuffer<uint8_t> vis_pv_, vis_x_, vis_conv_, vis_ln_, vis_proj_, vis_qkv_, vis_mlp_, vis_merg_,
-        vis_merged_;
-    DeviceBuffer<int32_t> vis_idx_, vis_rows_;
-    DeviceBuffer<float> vis_w_;
-    int64_t vis_patches_ = 0;  // the scratch's patch count (0: never allocated)
-    void ensure_vision_scratch(int64_t grid_h, int64_t grid_w);
+    VisionScratchBuffers vis_;
     // Validates the image against the model and the id stream, runs the tower, and scatters its rows
     // over the embedding's rows in x_ at the image_token_id positions. Called from forward_impl right
     // after the embedding launch.

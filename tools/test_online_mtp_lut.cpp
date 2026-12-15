@@ -1,6 +1,7 @@
 #include "common/check.hpp"
 #include "serve/mtp_calib.hpp"
 #include "serve/seq_backend.hpp"
+#include "tools/test_support.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -112,15 +113,11 @@ void test_regimes_and_bins() {
     }
 }
 
-class MockLmBackend final : public strix::LmBackend {
+class MockLmBackend final : public strix::test_support::StubLmBackend {
 public:
     explicit MockLmBackend(int n) : n_(n) {}
     int64_t capacity() const override { return 1024; }
-    int64_t max_chunk() const override { return 512; }
-    int64_t logits_row() const override { return 16; }
     std::string describe() const override { return "mock"; }
-    int64_t pos() const override { return 0; }
-    void reset() override {}
     bool has_mtp() const override { return true; }
     int n_seqs() const override { return n_; }
 
@@ -137,15 +134,6 @@ public:
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits) override {
         (void)ids;
         return std::vector<float>((size_t)n_logits * 16, 0.0f);
-    }
-    void save_snapshot(int slot) override { (void)slot; }
-    int64_t snapshot_pos(int slot) const override { (void)slot; return -1; }
-    bool can_restore_snapshot(int slot) const override { (void)slot; return false; }
-    void restore_snapshot(int slot) override { (void)slot; }
-    void export_snapshot(int slot, strix::HostBuffer &out, int64_t from) override { (void)slot, (void)out, (void)from; }
-    uint64_t snapshot_bytes(int slot, int64_t from) const override { (void)slot, (void)from; return 0; }
-    void import_state(const strix::HostBuffer &state, int64_t n, int64_t from) override {
-        (void)state, (void)n, (void)from;
     }
     std::string state_fingerprint() const override { return "mock"; }
     Top2 forward_mtp_top2(int seq, int32_t token_id, int64_t step, float inv_T = 1.0f) override {

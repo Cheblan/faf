@@ -80,16 +80,6 @@ struct BackendStats {
     // counts they ran, and the time they took (the journal line's span: upload + tower + scatter).
     int64_t vision_images = 0, vision_patches = 0, vision_merged_tokens = 0;
     double vision_tower_seconds = 0, vision_tower_max_seconds = 0;
-    // K/V generations (runtime/qwen4exp.hpp Qwen4ExpSession::kv_generation, the kv-generations budget): per slot,
-    // the generation its K/V is mapped in (+1 per park, and per reset or resume of a used generation) and the reservation's capacity of them;
-    // -1 capacities from a backend without the generation cursor. /metrics' gauges.
-    std::vector<int64_t> kv_generation_used, kv_generation_capacity;
-    // The shared parked-generation budget (runtime/qwen4exp.hpp Qwen4ExpSession::parked_generations_used): parks
-    // taken across the session's life (a resume or eviction never returns one), of the capacity = kv-generations. -1 capacity from a backend without the parked budget.
-    int64_t parked_generation_used = 0, parked_generation_capacity = -1;
-    // Soft K/V resets (LmBackend::renew): sessions rebuilt on the loaded model since startup. The gauges above
-    // start over at each one.
-    int64_t kv_renewals = 0;
 };
 
 // One tower input for an image prefill (vision): the rows the tower runs over (FP32,
@@ -107,7 +97,7 @@ struct VisionPrefill {
 
 // One image at its row span in the prompt (stream order). row_start is the first image_token_id row, rows the
 // merged count - the engine aligns prefill chunk boundaries to these spans and hands each image to exactly
-// one forward (Phase B's one-image-per-forward contract).
+// one forward (the one-image-per-forward contract).
 struct PrefillImage {
     VisionPrefill prefill;
     int64_t row_start = -1, rows = 0;
@@ -130,8 +120,6 @@ public:
         (void)seq;
         set_lookahead(next_ids);
     }
-    virtual void set_slot_busy(int seq, bool busy) { (void)seq, (void)busy; }
-    virtual void set_on_slot_evicted(std::function<void(int seq)> f) { (void)f; }
     virtual std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits) {
         return forward(ids, n_logits > 0);
     }
@@ -576,8 +564,8 @@ constexpr const char *kThinkCloseBeforeCall = "</think>\n\n";
 
 constexpr int64_t kMtpMaxDraft = 4;  // rejection-point buckets: j = 0, 1, 2 and 3 or more accepted drafts
 
-// GenerationResult::error_type of a request the spent K/V generation budget refused (KvBudgetExhausted): the
-// HTTP layer answers 503 with this as the OpenAI error type.
+// GenerationResult::error_type of a request refused because the shared KV page pool was exhausted
+// (KvPoolExhaustedError): the HTTP layer answers 503 with this as the OpenAI error type.
 constexpr const char *kErrorKvBudget = "kv_budget_exhausted";
 
 // Another slot's request that ran concurrently with this request (prefill and/or decode).
@@ -843,7 +831,7 @@ public:
         bool literal_tags = true;
         // Called once, on the worker thread, after a request failed with GpuFatalError (the GPU context is lost, every
         // later request would fail): that request and the queued ones have their error responses, new ones are
-        // refused. strix_server stops serving and exits non-zero, for its supervisor to restart it. Empty: the
+        // refused. fastasfuck_server stops serving and exits non-zero, for its supervisor to restart it. Empty: the
         // engine only refuses.
         std::function<void(const std::string &)> on_fatal;
         // Non-empty: what startup turned down (serve/memory_plan.hpp, low-memory adapt). Startup warns about it, every
@@ -861,13 +849,6 @@ public:
         // Read per chunk, so a prefill alone runs full chunks again as soon as the others finish.
         int64_t shared_chunk = 2048;
         int64_t prefill_yield_batches = 2;
-        // A held Turn whose whole state copies in at most this many bytes goes to the cache as a copy at the
-        // switch, not parked (Engine::save_state): a copy that small costs about what the park's own small-state
-        // copy does, holds less RAM than the pages (whole 2 MiB pages per array: 0.5 GB for a 40-token state), and
-        // spends no parked generation (the shared budget several slots draw on; the slot's own generation goes
-        // either way - the next conversation's resume or reset advances past it). 0: every held Turn parks (the
-        // tests that drive the park route on tiny states).
-        uint64_t park_min_bytes = 256ull << 20;
     };
 
     Engine(LmBackend &backend, const Tokenizer &tok, const Options &options);
@@ -924,13 +905,9 @@ public:
     int64_t mtp_draft() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_draft; }
     bool mtp_escalating_margin() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_escalating_margin; }
     float mtp_margin_slope() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_margin_slope; }
-    Options::MtpGateRule mtp_gate_rule() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_gate_rule; }
     std::string mtp_gate_rule_str() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_gate_rule_str(); }
-    Options::MtpGateRule sampled_gate() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.sampled_gate; }
     std::string sampled_gate_str() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.sampled_gate_str(); }
-    Options::MtpLutMode mtp_lut_mode() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_lut_mode; }
     std::string mtp_lut_mode_str() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_lut_mode_str(); }
-    Options::MtpSpec mtp_speculative() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_speculative; }
     std::string mtp_speculative_str() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_speculative_str(); }
     float mtp_lut_step_penalty() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_lut_step_penalty; }
     float mtp_ema_decay() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_ema_decay; }
@@ -944,14 +921,6 @@ public:
     void set_mtp_speculative(const std::string &r) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.set_mtp_speculative(r); }
     void set_mtp_lut_step_penalty(float p) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_lut_step_penalty = p; }
     void set_mtp_ema_decay(float d) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_ema_decay = d; }
-    float mtp_alpha() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_alpha; }
-    float mtp_beta() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_beta; }
-    float mtp_bias() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_bias; }
-    MtpHardwareProfile mtp_hw_profile() const { std::lock_guard<std::mutex> lk(mtp_mu_); return options_.mtp_hw_profile; }
-    void set_mtp_alpha(float a) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_alpha = a; }
-    void set_mtp_beta(float b) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_beta = b; }
-    void set_mtp_bias(float b) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_bias = b; }
-    void set_mtp_hw_profile(const MtpHardwareProfile &p) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_hw_profile = p; }
 
     struct HwLatencyReport {
         // Verify rows seen: T = k + 1 for k drafts, and a full mtp-draft=15 chain verifies 16 rows. 25 matches the
@@ -981,13 +950,6 @@ private:
     };
     // One conversation slot: its backend view (the backend itself with one slot, else a SeqBackend), the tokens its
     // state holds, its worker and the request it was given.
-    // A Turn save the park route held in its slot instead of parking it right away (Engine::save_state): the
-    // conversation stays live, and the park happens when another conversation needs the slot or at shutdown.
-    struct PendingTurn {
-        std::vector<int32_t> tokens;  // the entry's key, prompt[0, n); empty: nothing held
-        bool one_shot = false;
-        int64_t req_id = 0;
-    };
     struct Slot {
         int index = 0;
         LmBackend *be = nullptr;
@@ -1022,7 +984,6 @@ private:
         double last_prefill_tps = 0, last_decode_tps = 0;                     // under mu_
         int64_t mtp_drafted = 0, mtp_accepted = 0;                            // under mu_
         double last_step_t = 0;       // steady clock at the last decode-step tick (the 60 s ring); under mu_
-        PendingTurn pending;          // a held Turn (the slot's thread only; ~Engine after the join)
         SuffixIndex suffix;           // seq's suffix drafting index (the slot's thread only)
         SuffixIndex suffix_lookup;    // stripped-line-number tool_response index (slot's thread only)
         SuffixAcceptance suffix_acc;  // its drafts' acceptance (the slot's thread only)
@@ -1060,17 +1021,8 @@ private:
     void capture(Slot &sl, const GenerationRequest &req, const std::vector<CaptureStep> &steps, const std::string &reason);
     void report_resume_loss(const std::vector<int32_t> &prompt, int64_t start, int64_t live_common, int64_t live_n,
                             int64_t id);
-    // One prompt-cache save of the slot's snapshot `slot` at n (tokens[0, n) its key).
-    // hold_turn: a Turn is held in the slot instead (Slot::pending) - the request-end save; flush_pending_turn passes false. True when an entry was put.
     bool save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, PromptCache::Kind kind, const char *what,
-                    bool one_shot, int64_t req_id, bool hold_turn, bool allow_park = true);
-    bool points_on(const Slot &sl) const;
-    bool save_point(Slot &sl, const int32_t *tokens, int slot, int64_t n, const char *what, int64_t req_id);
-    // Parks the held Turn into the prompt cache (why: for the log) - before another conversation takes the slot,
-    // and at shutdown. A failure loses that entry and resets the slot; it never fails the caller's request.
-    // allow_park false: the copy route even where a park could go (the soft K/V reset - a park would only be
-    // written to disk again before the session goes).
-    void flush_pending_turn(Slot &sl, const char *why, bool allow_park = true);
+                    bool one_shot, int64_t req_id);
 
     LmBackend &be_;
     const Tokenizer &tok_;

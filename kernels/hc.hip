@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,27 +19,6 @@ constexpr int64_t kMaxR = 320;     // low rank, held in LDS by hc_mix_up (320 fo
 constexpr int64_t kMaxTokens = 65535;  // grid.y
 constexpr int64_t kMaxD = 1 << 20;
 
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
-
-__device__ inline void load_x32(const float *x, int64_t off, float (&v)[kChunk]) {
-    const float4 *p = reinterpret_cast<const float4 *>(x + off);
-#pragma unroll
-    for (int i = 0; i < kChunk / 4; ++i) {
-        const float4 f = p[i];
-        v[4 * i] = f.x, v[4 * i + 1] = f.y, v[4 * i + 2] = f.z, v[4 * i + 3] = f.w;
-    }
-}
-
 // A 32-code chunk's BITS words (4 at Q4, 8 at Q8): 16-byte loads from p (16-byte aligned), code i out of them.
 template <int BITS> __device__ inline void load_chunk(const uint8_t *p, uint32_t (&w)[BITS]) {
     const uint4 *v = reinterpret_cast<const uint4 *>(p);
@@ -52,12 +32,6 @@ template <int BITS> __device__ inline float code(const uint32_t (&w)[BITS], int 
     constexpr int per = 32 / BITS;
     return (float)((w[i / per] >> (BITS * (i % per))) & ((1u << BITS) - 1u));
 }
-
-typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
-__device__ inline float dot2(uint32_t a, uint32_t b, float c) {
-    return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2, a), __builtin_bit_cast(bf16x2, b), c, false);
-}
-constexpr uint32_t kOnePair = 0x3F803F80u;  // BF16 (1, 1)
 
 template <int BITS> __device__ __forceinline__ uint32_t code_pair_hc(const uint32_t (&w)[BITS], int p) {
     static_assert(BITS == 4 || BITS == 8, "hc_down supports Q4 and Q8");
@@ -531,18 +505,13 @@ void check_shape(const char *fn, int64_t T, int64_t H, int64_t d) {
                 " in ", kChunk, "..", kMaxD);
 }
 
-size_t act_size(const char *fn, Act act) {
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    return act == Act::F32 ? 4 : 2;
-}
-
 template <int BITS>
 void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, int64_t r, bool inject, float eps,
               float *h, float *w_in, float *inv, Act act, hipStream_t stream, int ks_override = 0) {
     const char *fn = "hc_mix_down";
     check_shape(fn, T, H, d);
     check_weight(fn, w, BITS);
-    act_size(fn, act);
+    act_elem_size(fn, act);
     STRIX_CHECK(x != nullptr && h != nullptr && inv != nullptr, fn, ": null pointer (x=", x, ", h=", (void *)h,
                 ", inv=", (void *)inv, ")");
     STRIX_CHECK(inject == (w_in != nullptr), fn, ": w_in must be given exactly when inject (inject=", inject,
@@ -627,15 +596,14 @@ void mix_up(const float *h, const QArrays &w_up, const void *x, const float *nor
     const char *fn = "hc_mix_up";
     check_shape(fn, T, H, d);
     check_weight(fn, w_up, BITS);
-    const size_t es = act_size(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(h != nullptr && x != nullptr && norm_w != nullptr && inv != nullptr && u != nullptr, fn,
                 ": null pointer (h=", (const void *)h, ", x=", x, ", norm_w=", (const void *)norm_w,
                 ", inv=", (const void *)inv, ", u=", u, ")");
     STRIX_CHECK(w_up.N == H * d, fn, ": W_up has ", w_up.N, " rows, expected H*d = ", H * d);
     STRIX_CHECK(w_up.K >= kChunk && w_up.K <= kMaxR && w_up.K % kChunk == 0, fn, ": W_up K (the rank r) = ", w_up.K,
                 ", expected a multiple of ", kChunk, " up to ", kMaxR);
-    auto ub = reinterpret_cast<uintptr_t>(u), xb = reinterpret_cast<uintptr_t>(x);
-    STRIX_CHECK(ub + (uintptr_t)(T * d) * es <= xb || xb + (uintptr_t)(T * H * d) * es <= ub, fn,
+    STRIX_CHECK(!buffers_overlap(u, (size_t)(T * d) * es, x, (size_t)(T * H * d) * es), fn,
                 ": u overlaps the streams x");
     const int MT = tokens_per_block(T);
     dim3 grid((unsigned)((d + kUpJ - 1) / kUpJ), (unsigned)((T + MT - 1) / MT)), block(kThreads);
@@ -647,12 +615,8 @@ void mix_up(const float *h, const QArrays &w_up, const void *x, const float *nor
     switch (MT) {                                                                               \
         case 1: STRIX_HC_UP_MT(TT, G, 1); break;                                                \
         case 2: STRIX_HC_UP_MT(TT, G, 2); break;                                                \
-        case 3: STRIX_HC_UP_MT(TT, G, 3); break;                                                \
         case 4: STRIX_HC_UP_MT(TT, G, 4); break;                                                \
-        case 5: STRIX_HC_UP_MT(TT, G, 5); break;                                                \
-        case 6: STRIX_HC_UP_MT(TT, G, 6); break;                                                \
-        case 7: STRIX_HC_UP_MT(TT, G, 7); break;                                                \
-        default: STRIX_HC_UP_MT(TT, G, 8); break;                                               \
+        default: STRIX_HC_UP_MT(TT, G, 6); break;                                               \
     }
 #define STRIX_HC_UP_G(TT)                                                                       \
     switch (w_up.G) {                                                                           \
@@ -692,11 +656,10 @@ void hc_inject(void *x, const float *w_in, const void *y, int64_t T, int64_t H, 
                hipStream_t stream) {
     const char *fn = "hc_inject";
     check_shape(fn, T, H, d);
-    const size_t es = act_size(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(x != nullptr && w_in != nullptr && y != nullptr, fn, ": null pointer (x=", x, ", w_in=",
                 (const void *)w_in, ", y=", y, ")");
-    auto xb = reinterpret_cast<uintptr_t>(x), yb = reinterpret_cast<uintptr_t>(y);
-    STRIX_CHECK(yb + (uintptr_t)(T * d) * es <= xb || xb + (uintptr_t)(T * H * d) * es <= yb, fn,
+    STRIX_CHECK(!buffers_overlap(x, (size_t)(T * H * d) * es, y, (size_t)(T * d) * es), fn,
                 ": y overlaps the streams x");
     const int64_t n_rows = T * H;
     const unsigned grid_x = (unsigned)((d + kThreads - 1) / kThreads);

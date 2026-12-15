@@ -8,6 +8,7 @@
 #include "serve/json.hpp"
 #include "serve/tokenizer.hpp"
 #include "serve/unicode.hpp"
+#include "tools/test_support.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -458,13 +459,11 @@ struct TempTokenizerFile {
     ~TempTokenizerFile() { std::remove(path.c_str()); }
 };
 
-class FakeMultiSlotBackend : public LmBackend {
+class FakeMultiSlotBackend : public test_support::StubLmBackend {
 public:
     FakeMultiSlotBackend(int64_t vocab, int32_t emit_tok, int32_t b_prompt_tok)
         : vocab_(vocab), emit_tok_(emit_tok), b_prompt_tok_(b_prompt_tok) {}
     int n_seqs() const override { return 2; }
-    int64_t capacity() const override { return 4096; }
-    int64_t max_chunk() const override { return 512; }
     int64_t logits_row() const override { return vocab_; }
     int64_t pos() const override { return pos(0); }
     int64_t pos(int seq) const override {
@@ -552,7 +551,6 @@ public:
         ctx_[(size_t)seq] = snaps_[(size_t)seq].at(slot);
     }
     void export_snapshot(int, HostBuffer &, int64_t) override { STRIX_FAIL("no export"); }
-    uint64_t snapshot_bytes(int, int64_t) const override { return 0; }
     void import_state(const HostBuffer &, int64_t, int64_t) override { STRIX_FAIL("no import"); }
     std::string state_fingerprint() const override { return "fake-multi"; }
     std::string describe() const override { return "fake 2-slot backend"; }

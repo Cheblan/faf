@@ -208,11 +208,6 @@ int64_t KvPagePool::free_pages() const {
     return lru_size_;
 }
 
-int64_t KvPagePool::used_pages() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return total_pages_ - lru_size_;
-}
-
 int64_t KvPagePool::cached_pages() const {
     std::lock_guard<std::mutex> lk(mu_);
     int64_t n = 0;

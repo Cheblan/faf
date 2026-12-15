@@ -16,7 +16,7 @@ This document specifies the quantization geometry, `.faf` v5 binary layout, 258k
   - `uncensor_spec.json` + `uncensor_direction.st`: Runtime refusal-direction projection (`hidden = 2048`, `n_layers = 40`, `L=31` raw; shipped in [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)).
 - **Multilingual-Leak Fix (optional):** `lm-head-lora = <dir>` applies [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`peft/`, rank 29, `lora_A [29, 2048]`, 14.5 MB) to the logits at run time; `weights.faf` and its `lm_head.weight` are not modified. See [CONFIGURATION.md](CONFIGURATION.md) Section 7.
 - **Hardware-Grounded Pareto Search (`326,592` combinations):** Selected from a 3-stage search over exact `gfx1151` `Panel16` + `HT4` kernel latencies and full 40-layer KLD verification (`tools/solve_qwen4moe_pareto.py`). Replaces the previous RTN dense layers (`gdn_in=q5, gdn_out/attn_qkv=q6`) with calibrated **258k FP64 ActOrder GPTQ** (`gdn_in/out=q6g64`, `sh_gu/down=q5g64`) and **Block-16 LDLQ + QTIP/HT4** (`attn_qkv`, `attn_o`), cutting held-out Mean KLD by **`-5.0%`** (`0.037111 → 0.035250`) and `p95` tail KLD by **`-16.0%`** (`0.163328 → 0.137162`) while accelerating prefill by **`+11.0%..+12.6%`** across `16k–128k` context.
-- **Prompt Cache Isolation:** Embedded `"calibration"` metadata and `"prebuilt_fingerprint"` in the `.faf` v5 header ensure `Qwen4MoeBackend::state_fingerprint()` (`serve/qwen4moe_backend.cpp`) automatically isolates `.pcache` and `mtp_calib_cache.json` entries per calibrated build.
+- **Prompt Cache Isolation:** Embedded `"calibration"` metadata and `"prebuilt_fingerprint"` in the `.faf` v5 header ensure `Qwen4MoeBackend::state_fingerprint()` (`serve/qwen_session_backend.cpp`) automatically isolates `.pcache` and `mtp_calib_cache.json` entries per calibrated build.
 
 ---
 
@@ -107,7 +107,6 @@ Measured on bare-metal **AMD Ryzen AI Max+ 395** (40 CUs RDNA 3.5 `gfx1151`, 128
 | **[tools/quantize_qwen4moe_gptq.py](../tools/quantize_qwen4moe_gptq.py)** | 258k FP64 ActOrder GPTQ `Q5_G64` routed-expert quantizer for `qwen4_moe`. |
 | **[tools/quantize_qwen4moe_ht4.py](../tools/quantize_qwen4moe_ht4.py)** | 258k GPU Block-16 LDLQ + QTIP/HT4 dense-layer quantizer (saves per-class shards). |
 | **[tools/quantize_qwen4moe_pareto_gptq.py](../tools/quantize_qwen4moe_pareto_gptq.py)** | Single-pass 258k FP64 ActOrder GPTQ calibrator for dense (`q4g32/q4g64/q5g64/q6g64`) + experts (`q4g32/q4g64`). |
-| **[tools/bench_qwen4_pareto.cpp](../tools/bench_qwen4_pareto.cpp)** | `gfx1151` `Panel16` + `HT4` per-class latency micro-benchmark (`M ∈ {1, 4, 8, 4096}`). |
 | **[tools/solve_qwen4moe_pareto.py](../tools/solve_qwen4moe_pareto.py)** | 3-stage Pareto solver (single-piece ablations → 326,592-combo enumeration → exact 40-layer KLD verification). |
 | **[tools/eval_qwen4moe_ht4_kld.py](../tools/eval_qwen4moe_ht4_kld.py)** | Modular constructor KLD/PPL evaluator mixing arbitrary per-class shards over prod `weights.faf` experts. |
 | **[tools/convert_qwen4moe.cpp](../tools/convert_qwen4moe.cpp)** | `.faf` v5 assembler (`--prebuilt DIR` imports GPTQ `.q/.scale/.minv` and HT4 `.q/.su/.sv` shards). |

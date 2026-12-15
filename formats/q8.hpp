@@ -22,15 +22,12 @@ struct Q8Weight {
     std::vector<uint16_t> minv;    // N * K / G
 
     size_t bytes() const { return q.size() + 2 * scale.size() + 2 * minv.size(); }
-    double bits_per_weight() const { return 8.0 * (double)bytes() / (double)(N * K); }
 };
 
 // w: N*K finite FP32 values. Throws on bad shapes, unsupported G (32/64/128), or non-finite input.
 Q8Weight quantize_q8(const float *w, int64_t N, int64_t K, int64_t G);
 // Throws unless the arrays are consistent with N, K, G.
 void check_q8(const Q8Weight &q, const char *what);
-// Appends src's rows below dst's (dst empty = copy); exact, as for Q4. Throws unless K and G match.
-void append_rows_q8(Q8Weight &dst, const Q8Weight &src, const char *what);
 // Dequantized FP32 [N, K] - the exact values the kernel must use (q*s then +m, no FMA contraction).
 std::vector<float> dequantize_q8(const Q8Weight &q);
 

@@ -5,6 +5,7 @@
 #include "kernels/linear.hpp"
 #include "kernels/linear_q4.hpp"
 #include "kernels/logits_lora_math.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/types.hpp"
 
 #include <algorithm>
@@ -201,10 +202,6 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
-__device__ __forceinline__ float dot2(uint32_t a, uint32_t b, float c) {
-    return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2, a), __builtin_bit_cast(bf16x2, b), c, false);
-}
 __device__ __forceinline__ uint32_t q8_code_pair(const uint32_t (&words)[4], int p) {
     const uint32_t w = words[p / 2], sh = 16 * (p % 2);
     const float lo = (float)((w >> sh) & 0xFFu), hi = (float)((w >> (sh + 8)) & 0xFFu);
@@ -231,7 +228,6 @@ __global__ void __launch_bounds__(kGatherThreads)
     float partial = 0.0f;
     const int64_t n_chunks = w.K / 16;
     const int64_t n_grp = w.K / w.G;
-    constexpr uint32_t kOnePair = 0x3F803F80u;
     for (int64_t lane_chunk = threadIdx.x; lane_chunk < n_chunks; lane_chunk += blockDim.x) {
         const int64_t k = lane_chunk * 16;
         const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)t * w.K + k);

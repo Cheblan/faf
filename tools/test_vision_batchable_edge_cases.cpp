@@ -67,7 +67,6 @@ int main(int argc, char **argv) {
     const int64_t capacity = 65536;
     const int64_t chunk = 16384;
     const int64_t total_slots = 4;
-    const int64_t kv_generations = 128;
 
     printf("Loading Tokenizer: %s\n", tok_path.c_str());
     Tokenizer tokenizer(tok_path);
@@ -81,7 +80,7 @@ int main(int argc, char **argv) {
 
     printf("Initializing Qwen4ExpBackend with %ld slots at capacity %ld...\n",
            (long)total_slots, (long)capacity);
-    Qwen4ExpBackend backend(model, capacity, chunk, true, 0, prec, KvFormat::Q8, total_slots, kv_generations);
+    Qwen4ExpBackend backend(model, capacity, chunk, true, 0, prec, KvFormat::Q8, total_slots);
 
     printf("Loading Vision Preprocessing Config: %s\n", preproc_cfg.c_str());
     vision::ServedVision sv = vision::load_vision_config(preproc_cfg, model_cfg, 8192);

@@ -1,9 +1,9 @@
-// strix-server: Qwen3.8-Flash-Next behind the OpenAI Chat Completions API. Loads the converted weights (the shipping
-// layout U - gdn_in - g128 unless --weights), the n-gram table and the tokenizer, then serves on --host:--port (default
-// 0.0.0.0:5300) until SIGINT / SIGTERM.
+// fastasfuck_server: Qwen3.8-Flash-Next and Qwen4-35B-A3B behind the OpenAI / Anthropic HTTP APIs. Loads the
+// converted weights, the n-gram table and the tokenizer, then serves on --host:--port (default 0.0.0.0:5300) until
+// SIGINT / SIGTERM.
 //
 // Settings (serve/server_config.hpp): `--config PATH` reads a key = value file
-// (deploy/strix-server.conf is the served one), `--name value` flags override it, `--print-config` prints the
+// (deploy/fastasfuck-server.conf is the served one), `--name value` flags override it, `--print-config` prints the
 // effective settings and exits, `--help` lists every option with its default and range.
 // Default paths are under $STRIX_MODELS_DIR (else ~/models/strix-infer).
 
@@ -79,7 +79,7 @@ void on_signal(int) {
 // Exit status after a GpuFatalError (the GPU context is lost): non-zero, so systemd's Restart=on-failure (or any
 // supervisor) starts a fresh process - the only recovery (upstream issue #6).
 constexpr int kExitGpuFatal = 3;
-// Exit status when the startup memory check refuses (low-memory = fail): deploy/strix-server.service names it in
+// Exit status when the startup memory check refuses (low-memory = fail): deploy/fastasfuck-server.service names it in
 // RestartPreventExitStatus - a restart would load the weights again only to refuse again.
 constexpr int kExitLowMemory = 4;
 
@@ -148,7 +148,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
     const int64_t total_slots = settings.integer("total-slots");
-    const bool kv_precommit = settings.on("kv-precommit");
     if (total_capacity > 0) {
         STRIX_CHECK(slot_capacity <= total_capacity,
                     "startup: slot-capacity (", slot_capacity, ") cannot exceed total-capacity (", total_capacity, ")");
@@ -169,7 +168,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     cache_opts.idle_seconds = settings.number("prompt-cache-idle-s");
     cache_opts.write_gib_per_hour = settings.number("prompt-cache-write-gib-per-hour");
     cache_opts.checkpoints_per_chain = (int)settings.integer("prompt-cache-checkpoints");
-    cache_opts.max_points = (int)settings.integer("prompt-cache-points");
     cache_opts.delta_max_tokens = settings.integer("prompt-cache-delta-max-tokens");
     cache_opts.disk_free_margin = (uint64_t)settings.integer("prompt-cache-disk-free-gib") << 30;
     PrecisionOptions precision;
@@ -340,26 +338,21 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::optional<AblitSpec> ablit_spec =
         use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
 
-    const int64_t kv_generations = 1;
     BackendT backend(model, slot_capacity, chunk, use_mtp, /*mtp_vocab=*/0, precision, kv_format, total_slots,
-                     kv_generations, total_capacity);
+                     total_capacity);
     backend.set_draft_vocab_filter(filter_spec.canonical);
     if (ablit_spec) {
         backend.set_ablit(*ablit_spec);
         slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
              (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
     }
-    if (kv_precommit) {
-        backend.precommit();
-        slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s pool tokens, max %s/slot, %lld slots)",
-             fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
-             fmt_n(slot_capacity).c_str(), (long long)total_slots);
-    }
+    slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s pool tokens, max %s/slot, %lld slots)",
+         fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
+         fmt_n(slot_capacity).c_str(), (long long)total_slots);
     if (total_slots > 1)
-        slog(LogLevel::Debug, "startup: %lld slots: %lld conversations at once, each at slot-capacity %s (total-capacity: %s, kv-precommit: %s)",
+        slog(LogLevel::Debug, "startup: %lld slots: %lld conversations at once, each at slot-capacity %s (total-capacity: %s)",
              (long long)total_slots, (long long)total_slots, fmt_n(slot_capacity).c_str(),
-             total_capacity > 0 ? fmt_n(total_capacity).c_str() : "unconstrained",
-             kv_precommit ? "on" : "off");
+             total_capacity > 0 ? fmt_n(total_capacity).c_str() : "unconstrained");
     slog(LogLevel::Debug, "startup: KV cache: pure static flat pre-allocation (zero VMM overcommit, infinite uptime)");
     slog(LogLevel::Debug, "startup: precision %s%s", precision.describe().c_str(),
          precision.exact() ? "" : " (faster, less exact math than all-exact)");
@@ -451,12 +444,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                  (long long)cache_gib, used / gib, margin / gib,
                  free <= margin ? "; below the free margin: no entry is written" : "");
     }
-    if (cache)
-        backend.set_kv_budget([c = cache.get()](uint64_t bytes) {
-            STRIX_CHECK(c->make_room_for(bytes), "K/V growth of ", bytes >> 20, " MiB refused: the prompt cache can't ",
-                        "keep its RAM margin after it (MemAvailable ", c->mem_available_now() >> 20, " MiB) - every ",
-                        "slot together holds more K/V than this machine has room for");
-        });
     if (want_draft_2s || want_lm_2s) {
         constexpr int64_t kPcaRank = 512;
         const auto t_2s0 = std::chrono::steady_clock::now();
@@ -874,10 +861,10 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
              (long long)model.dims().layers, layout.c_str(),
              (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
         const std::string total_cap = total_capacity > 0 ? ", total-capacity " + fmt_n(total_capacity) : std::string();
-        slog(LogLevel::Info, "startup: memory: GPU %.1f GiB, MemAvailable %.1f GiB; KV %s, %lld slot%s x %s tokens%s%s; "
+        slog(LogLevel::Info, "startup: memory: GPU %.1f GiB, MemAvailable %.1f GiB; KV %s, %lld slot%s x %s tokens%s, pre-committed; "
              "precision %s", (double)gpu_total / gib, (double)proc_mem_available() / gib, kv_format_name(kv_format),
              (long long)total_slots, total_slots == 1 ? "" : "s", fmt_n(slot_capacity).c_str(), total_cap.c_str(),
-             kv_precommit ? ", pre-committed" : "", precision.describe().c_str());
+             precision.describe().c_str());
         const std::string mtp = use_mtp && model.has_mtp()
                                     ? "on (draft " + std::to_string((long long)mtp_draft) + ", vocab " +
                                           filter_spec.canonical + (model.has_draft_head_2s() ? ", two-stage head" : "") + ")"

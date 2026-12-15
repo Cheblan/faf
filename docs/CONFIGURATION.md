@@ -101,7 +101,6 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 | `total-slots` | `Int` | `1` to `8` | `4` | Number of concurrent agent sessions served simultaneously with complete hardware state isolation. |
 | `capacity`<br>*(alias: `slot-capacity`)* | `Int` | `4096` to `1048576` | `262144` | Context capacity per slot in tokens (256K tokens per active slot). |
 | `total-capacity` | `Int` | `0` to `16777216` | `1048576` | Global physical capacity ceiling across all slots (4 slots x 262,144 = 1,048,576 tokens). `0` = unconstrained by a global ceiling. |
-| `kv-precommit` | `OnOff` | `on`, `off` | `on` | **Critical for Strix Halo.** Statically pre-commits 100% of flat KV-cache pages into physical DRAM at startup. Eliminates virtual memory overcommit, runtime allocator locks, and ROCm SVM page faults. |
 | `kv-cache` | `Text` | `q8`, `bf16` | `q8` | KV cache quantization format: `q8` (saves 50% DRAM vs BF16 with negligible perplexity difference) or `bf16`. |
 | `rope-yarn-factor` | `Number` | `1.0` to `8.0` | `1` | Context extension multiplier using YaRN: positions = 262,144 x factor. `1` uses trained RoPE without scaling. |
 | `placement` | `Text` | `device`, `host-experts` | `device` | Weight physical residency: `device` (unified GPU DRAM) or `host-experts` (MoE stacks pinned in host RAM for undersized GPUs; slow, development only). |
@@ -183,10 +182,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `prompt-cache-write-gib-per-hour` | `Int` | `1` to `1024` | `48` | Maximum disk write bandwidth throttle (GiB/hour) to protect NVMe endurance. |
 | `prompt-cache-disk-free-gib` | `Int` | `1` to `1024` | `32` | Minimum free disk space floor required before pausing snapshot persistence. |
 | `prompt-cache-checkpoints` | `Int` | `1` to `64` | `16` | Maximum full session checkpoints retained per conversation. |
-| `prompt-cache-points` | `Int` | `1` to `128` | `32` | Maximum incremental delta resume points preserved. |
 | `prompt-cache-delta-max-tokens` | `Int` | `1024` to `1048576` | `65536` | Token delta ceiling before forcing a fresh full checkpoint snapshot. |
-
-When a resume point has to go (`prompt-cache-points` exceeded, or RAM short), points of idle conversations and abandoned branches go first, and the rest are thinned so that a conversation keeps them close together near its end and ever further apart back to its start; the point saved or used last is not dropped while another is held.
 
 #### Size+Frequency-Aware Slot Eviction LRU
 
@@ -250,7 +246,6 @@ total-slots = 4
 # --- Slot Memory Controls ---
 capacity = 262144
 total-capacity = 1048576
-kv-precommit = on
 kv-cache = q8
 rope-yarn-factor = 1
 
@@ -294,7 +289,6 @@ prompt-cache-idle-s = 300       # 0 = evict-only (write to disk only on RAM pres
 prompt-cache-write-gib-per-hour = 48
 prompt-cache-disk-free-gib = 32
 prompt-cache-checkpoints = 16
-prompt-cache-points = 32
 prompt-cache-delta-max-tokens = 65536
 
 # --- Reasoning & Guardrails ---
@@ -339,7 +333,6 @@ total-slots = 4
 # --- Slot Memory Controls ---
 capacity = 262144
 total-capacity = 1048576
-kv-precommit = on
 kv-cache = q8
 rope-yarn-factor = 1
 
@@ -383,7 +376,6 @@ prompt-cache-idle-s = 300       # 0 = evict-only (write to disk only on RAM pres
 prompt-cache-write-gib-per-hour = 48
 prompt-cache-disk-free-gib = 32
 prompt-cache-checkpoints = 16
-prompt-cache-points = 32
 prompt-cache-delta-max-tokens = 65536
 
 # --- Reasoning & Guardrails ---

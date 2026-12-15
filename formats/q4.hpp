@@ -18,9 +18,7 @@ struct Q4Weight {
     std::vector<uint16_t> scale;   // N * K / G
     std::vector<uint16_t> minv;    // N * K / G
 
-    int64_t groups_per_row() const { return K / G; }
     size_t bytes() const { return q.size() + 2 * scale.size() + 2 * minv.size(); }
-    double bits_per_weight() const { return 8.0 * (double)bytes() / (double)(N * K); }
 };
 
 bool q4_group_size_supported(int64_t G);  // 32, 64 or 128

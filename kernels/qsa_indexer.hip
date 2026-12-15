@@ -4,7 +4,6 @@
 #include "kernels/rope_math.hpp"
 #include "kernels/wmma.hpp"
 
-#include <hip/hip_cooperative_groups.h>
 
 #include <algorithm>
 #include <climits>
@@ -737,188 +736,16 @@ __global__ void __launch_bounds__(kRowThreads)
     row_select(CandSrc{c_key, c_id}, m, k, out, nsel + t, hist, scan, s_wave, s_digit, s_above);
 }
 
-// Cooperative top-k: the split path's parallelism in one launch. Grid (W, T) of kThreads, all resident
-// (hipLaunchCooperativeKernel); workgroup w of query t owns a contiguous chunk of its row. Each of the three radix
-// passes: chunk histogram in LDS, nonzero bins added into the row's global histogram for that pass, grid sync, then
-// every workgroup reads the whole histogram and picks the same digit (no hand-off). Select: each workgroup counts its
-// chunk's keys above / equal to the threshold, grid sync, an exclusive sum over the lower workgroups gives where its
-// chunk's selection starts and how many equal keys came before - so the output is in index order (no sort) with
-// ties to the lower block. After that sync every histogram has been read: each workgroup zeroes its share of them,
-// so the workspace is zeros again for the next call. Rows with n <= k take everything (they still join the syncs).
-constexpr int kCoopMaxWgs = 64;  // workgroups per query at most
-// Per-query coop workspace, uint32 words: three pass histograms, then (above, equal) per workgroup.
-constexpr int64_t kCoopHist = 0, kCoopCounts = 3 * kBins, kCoopStride = 3 * kBins + 2 * kCoopMaxWgs,
-                  kCoopWords = kQsaTopkRowMaxT * kCoopStride;  // at the workspace's start, before the split rows
-
-__device__ inline int wg_scan_flag(bool f, int *s_wave, int &total) {  // as row_scan_flag, for kThreads
-    const int lane = (int)threadIdx.x % warpSize, wave = (int)threadIdx.x / warpSize, nw = kThreads / warpSize;
-    const unsigned long long b = __ballot(f);
-    const int in_wave = __popcll(b & ((1ull << lane) - 1ull));
-    if (lane == 0) s_wave[wave] = __popcll(b);
-    __syncthreads();
-    int before = 0, tot = 0;
-    for (int w = 0; w < nw; ++w) {
-        const int c = s_wave[w];
-        before += w < wave ? c : 0;
-        tot += c;
-    }
-    __syncthreads();
-    total = tot;
-    return before + in_wave;
-}
-
-__global__ void __launch_bounds__(kThreads)
-    topk_coop_kernel(const float *scores, int64_t ld, int64_t pos0, int k, int32_t *sel, int32_t *nsel, uint32_t *ws) {
-    namespace cg = cooperative_groups;
-    cg::grid_group grid = cg::this_grid();
-    __shared__ uint32_t hist[kBins];
-    __shared__ int scan[kThreads];
-    __shared__ int s_wave[kThreads / 32];
-    __shared__ uint32_t s_digit, s_above;
-    const int64_t t = blockIdx.y, n = (pos0 + t + 1) / kQsaBlock;
-    const int W = (int)gridDim.x, w = (int)blockIdx.x;
-    const int64_t chunk = (n + W - 1) / W, i0 = std::min<int64_t>(n, (int64_t)w * chunk), i1 = std::min<int64_t>(n, i0 + chunk);
-    const bool all = n <= k;
-    int32_t *out = sel + t * k;
-    uint32_t *cw = ws + t * kCoopStride;
-    const float *row = scores + t * ld;
-    uint32_t prefix = 0u, remaining = (uint32_t)k;
-    for (int pass = 0; pass < 3; ++pass) {
-        const int shift = kPassShift[pass];
-        const uint32_t mask = kPassMask[pass], dmask = pass == 2 ? 1023u : 2047u;
-        uint32_t *gh = cw + kCoopHist + pass * kBins;
-        if (!all) {
-            for (int i = threadIdx.x; i < kBins; i += kThreads) hist[i] = 0u;
-            __syncthreads();
-            for (int64_t i = i0 + threadIdx.x; i < i1; i += kThreads) {
-                const uint32_t key = order_key(row[i]);
-                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & dmask], 1u);
-            }
-            __syncthreads();
-            for (int i = threadIdx.x; i < kBins; i += kThreads)
-                if (hist[i]) atomicAdd(&gh[i], hist[i]);
-        }
-        grid.sync();
-        if (all) continue;
-        for (int i = threadIdx.x; i < kBins; i += kThreads) hist[i] = atomic_load(&gh[i]);
-        __syncthreads();
-        constexpr int kPer = kBins / kThreads;
-        const int j = threadIdx.x;
-        uint32_t own = 0;
-        for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
-        scan[kThreads - 1 - j] = (int)own;
-        __syncthreads();
-        for (int o = 1; o < kThreads; o <<= 1) {
-            const int v = j >= o ? scan[j - o] : 0;
-            __syncthreads();
-            scan[j] += v;
-            __syncthreads();
-        }
-        uint32_t above = (uint32_t)scan[kThreads - 1 - j] - own;
-        if (above < remaining && above + own >= remaining) {
-            for (int b = kPer - 1; b >= 0; --b) {
-                const uint32_t c = hist[j * kPer + b];
-                if (above + c >= remaining) {
-                    s_digit = (uint32_t)(j * kPer + b), s_above = above;
-                    break;
-                }
-                above += c;
-            }
-        }
-        __syncthreads();
-        prefix |= s_digit << shift;
-        remaining -= s_above;
-        __syncthreads();
-    }
-    // Counts per workgroup chunk: above the threshold, equal to it.
-    if (!all) {
-        int gt = 0, eq = 0;
-        for (int64_t start = i0; start < i1; start += kThreads) {
-            const int64_t i = start + threadIdx.x;
-            const uint32_t key = i < i1 ? order_key(row[i]) : 0u;
-            int tg, te;
-            wg_scan_flag(i < i1 && key > prefix, s_wave, tg);
-            wg_scan_flag(i < i1 && key == prefix, s_wave, te);
-            gt += tg, eq += te;
-        }
-        if (threadIdx.x == 0) cw[kCoopCounts + 2 * w] = (uint32_t)gt, cw[kCoopCounts + 2 * w + 1] = (uint32_t)eq;
-    }
-    grid.sync();
-    // Every histogram has been read: zero this workgroup's share for the next call.
-    for (int64_t i = (int64_t)w * kThreads + threadIdx.x; i < 3 * kBins; i += (int64_t)W * kThreads) cw[kCoopHist + i] = 0u;
-    if (all) {
-        for (int64_t i = i0 + threadIdx.x; i < i1; i += kThreads) out[i] = (int32_t)i;
-        if (w == 0 && threadIdx.x == 0) nsel[t] = (int32_t)n;
-        return;
-    }
-    int gt_before = 0, eq_before = 0, gt_all = 0, eq_all = 0;
-    for (int v = 0; v < W; ++v) {
-        const int g = (int)atomic_load(&cw[kCoopCounts + 2 * v]), e = (int)atomic_load(&cw[kCoopCounts + 2 * v + 1]);
-        if (v < w) gt_before += g, eq_before += e;
-        gt_all += g, eq_all += e;
-    }
-    int taken = gt_before + std::min(eq_before, (int)remaining), eq_seen = eq_before;
-    for (int64_t start = i0; start < i1; start += kThreads) {
-        const int64_t i = start + threadIdx.x;
-        const uint32_t key = i < i1 ? order_key(row[i]) : 0u;
-        const bool eq = i < i1 && key == prefix;
-        int eq_total;
-        const int eq_rank = wg_scan_flag(eq, s_wave, eq_total);
-        const bool take = (i < i1 && key > prefix) || (eq && eq_seen + eq_rank < (int)remaining);
-        int total;
-        const int at = wg_scan_flag(take, s_wave, total);
-        if (take && taken + at < k) out[taken + at] = (int32_t)i;  // more than k would be a bug: nsel reports it
-        taken += total, eq_seen += eq_total;
-    }
-    if (w == W - 1 && threadIdx.x == 0) nsel[t] = (int32_t)(gt_all + std::min(eq_all, (int)remaining));
-}
-
-// Workgroups the cooperative kernel may have resident at once on this device (queried once).
-int64_t coop_max_resident() {
-    static const int64_t r = [] {
-        int dev = 0, per = 0;
-        hipDeviceProp_t prop{};
-        STRIX_HIP_CHECK(hipGetDevice(&dev), "qsa_topk coop: hipGetDevice");
-        STRIX_HIP_CHECK(hipGetDeviceProperties(&prop, dev), "qsa_topk coop: hipGetDeviceProperties");
-        STRIX_CHECK(prop.cooperativeLaunch, "qsa_topk coop: device ", dev, " has no cooperative launch");
-        STRIX_HIP_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, reinterpret_cast<const void *>(topk_coop_kernel),
-                                                                     kThreads, 0),
-                        "qsa_topk coop: occupancy");
-        STRIX_CHECK(per >= 1 && prop.multiProcessorCount >= 1, "qsa_topk coop: occupancy ", per, " x ",
-                    prop.multiProcessorCount, " multiprocessors");
-        return (int64_t)per * prop.multiProcessorCount;  // HIP counts WGPs on gfx1151: per WGP x WGPs, same units
-    }();
-    return r;
-}
-
-size_t act_bytes(const char *fn, Act act) {
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    return act == Act::F32 ? 4 : 2;
-}
-
-bool overlaps(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
-    auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
-    return x < y + b_bytes && y < x + a_bytes;
-}
 
 }  // namespace
 
-std::vector<std::pair<size_t, size_t>> qsa_block_keys_used_ranges(int64_t cap_blocks, int64_t D, size_t es, int64_t nb) {
-    STRIX_CHECK(cap_blocks >= 1 && D >= 8 && D % 8 == 0 && (es == 2 || es == 4) && nb >= 0 && nb <= cap_blocks,
-                "qsa_block_keys_used_ranges: cap_blocks = ", cap_blocks, ", D = ", D, ", es = ", es, ", nb = ", nb,
-                " (expected cap_blocks >= 1, D % 8 == 0, es 2 or 4, nb in [0, cap_blocks])");
-    std::vector<std::pair<size_t, size_t>> r;
-    if (nb == 0) return r;
-    for (int64_t c = 0; c < D / 8; ++c) r.push_back({(size_t)(c * cap_blocks * 8) * es, (size_t)(nb * 8) * es});
-    return r;
-}
 
 void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, const void *tail_in, void *tail_out,
                     int64_t D, const float *k_norm, float eps, const float *inv_freq, int64_t rot_dim,
                     void *block_keys, int64_t cap_blocks, Act act, hipStream_t stream, float cos_sin_scale,
                     const MropePos &pos3, int64_t rope_delta, const int32_t *block_table, int64_t page_stride) {
     const char *fn = "qsa_block_keys";
-    const size_t es = act_bytes(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(raw && k_norm && inv_freq && block_keys && tail_out && (tail_in || pos0 % kQsaBlock == 0), fn,
                 ": null pointer (raw=", raw, ", k_norm=", (const void *)k_norm, ", inv_freq=", (const void *)inv_freq,
                 ", block_keys=", block_keys, ", tail_in=", tail_in, ", tail_out=", tail_out, ")");
@@ -936,8 +763,8 @@ void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, co
     } else {
         STRIX_CHECK(b1 <= cap_blocks, fn, ": block ", b1 - 1, " beyond the cache's ", cap_blocks, " blocks");
     }
-    STRIX_CHECK(tail_in == nullptr || !overlaps(tail_in, (size_t)(3 * D) * es, tail_out, (size_t)(3 * D) * es), fn,
-                ": tail_out overlaps tail_in (use two buffers: other workgroups may still read tail_in)");
+    STRIX_CHECK(tail_in == nullptr || !buffers_overlap(tail_in, (size_t)(3 * D) * es, tail_out, (size_t)(3 * D) * es),
+                fn, ": tail_out overlaps tail_in (use two buffers: other workgroups may still read tail_in)");
     if (pos3.pos3 != nullptr) {
         const int64_t tail0 = b0 * kQsaBlock;  // the earliest position a completed block's key ropes at
         STRIX_CHECK(pos3.base == tail0 && pos3.rows >= pos0 + T - tail0 &&
@@ -964,7 +791,7 @@ void qsa_scores(const void *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t po
                 const void *block_keys, int64_t cap_blocks, float *scores, int64_t ld, Act act, hipStream_t stream,
                 ScoresPath path, const int32_t *block_table, int64_t page_stride) {
     const char *fn = "qsa_scores";
-    act_bytes(fn, act);
+    act_elem_size(fn, act);
     STRIX_CHECK(q && block_keys && scores, fn, ": null pointer (q=", q, ", block_keys=", block_keys, ", scores=",
                 (void *)scores, ")");
     STRIX_CHECK(T >= 1 && T <= kMaxTokens && pos0 >= 0, fn, ": T = ", T, " (1..", kMaxTokens, "), pos0 = ", pos0);
@@ -1025,29 +852,7 @@ static int64_t filter_words(int64_t T) { return T * kFwStride + 1; }
 
 size_t qsa_topk_workspace_bytes(int64_t T) {
     STRIX_CHECK(T >= 1 && T <= kMaxTokens, "qsa_topk_workspace_bytes: T = ", T, ", expected 1..", kMaxTokens);
-    // The coop path's words for kQsaTopkRowMaxT queries first, then the split path's per query - fixed offsets, so a
-    // call with one T never meets words another T's call left behind (the coop words once sat at T * kWsStride,
-    // and a decode call's counts landed inside a later prefill's split rows - NaNs in a real forward). The filter
-    // path's words go at the very end (filter_words below), past every T's split rows: they aren't kept zero.
-    return (size_t)(kCoopWords + T * kWsStride + filter_words(T)) * sizeof(uint32_t);
-}
-
-int64_t qsa_topk_filter_fallbacks(void *workspace, size_t workspace_bytes, hipStream_t stream) {
-    STRIX_CHECK(workspace && workspace_bytes % 4 == 0 && workspace_bytes >= 4, "qsa_topk_filter_fallbacks: workspace ",
-                workspace, " of ", workspace_bytes, " bytes");
-    uint32_t *counter = static_cast<uint32_t *>(workspace) + workspace_bytes / 4 - 1;  // the last word
-    uint32_t v = 0;
-    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "qsa_topk_filter_fallbacks");
-    STRIX_HIP_CHECK(hipMemcpy(&v, counter, 4, hipMemcpyDeviceToHost), "qsa_topk_filter_fallbacks: read");
-    STRIX_HIP_CHECK(hipMemset(counter, 0, 4), "qsa_topk_filter_fallbacks: reset");
-    return (int64_t)v;
-}
-
-TopkPath qsa_topk_auto_path(int64_t T, int64_t nb) {
-    STRIX_CHECK(T >= 1 && nb >= 0, "qsa_topk_auto_path: T = ", T, ", nb = ", nb, " (expected T >= 1, nb >= 0)");
-    if (nb <= kQsaTopkRowMaxBlocks) return TopkPath::Row;
-    if (T <= kQsaTopkRowSmallMaxT && nb <= kQsaTopkRowSmallMaxBlocks) return TopkPath::Row;
-    return T <= kQsaTopkRowMaxT ? TopkPath::Split : TopkPath::Filter;  // never Coop (upstream #31: coop launch hangs when other streams share GPU)
+    return (size_t)(T * kWsStride + filter_words(T)) * sizeof(uint32_t);
 }
 
 void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t k, int32_t *sel, int32_t *nsel,
@@ -1063,15 +868,16 @@ void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t 
     STRIX_CHECK(workspace_bytes >= qsa_topk_workspace_bytes(T), fn, ": workspace ", workspace_bytes,
                 " bytes, need ", qsa_topk_workspace_bytes(T), " for T = ", T);
     STRIX_CHECK(reinterpret_cast<uintptr_t>(workspace) % 4 == 0, fn, ": workspace must be 4-byte aligned");
-    STRIX_CHECK(path == TopkPath::Auto || path == TopkPath::Split || path == TopkPath::Row || path == TopkPath::Coop ||
-                    path == TopkPath::Filter || path == TopkPath::FilterTight,
+    STRIX_CHECK(path == TopkPath::Auto || path == TopkPath::Split || path == TopkPath::Row || path == TopkPath::Filter,
                 fn, ": path ", (int)path);
-    const bool small_t = T <= kQsaTopkRowMaxT;
-    if (path == TopkPath::Auto) path = qsa_topk_auto_path(T, nb);
-    // Filter for many queries past the row path's limit (prefill chunks at depth); FilterTight: a candidate list of
-    // exactly k, so most rows take the fallback (tests).
-    if (path == TopkPath::Filter || path == TopkPath::FilterTight) {
-        const int64_t cap = path == TopkPath::FilterTight ? k : kFilterCap;
+    if (path == TopkPath::Auto) {
+        if (nb <= kQsaTopkRowMaxBlocks || (T <= kQsaTopkRowSmallMaxT && nb <= kQsaTopkRowSmallMaxBlocks))
+            path = TopkPath::Row;
+        else
+            path = T <= kQsaTopkRowMaxT ? TopkPath::Split : TopkPath::Filter;
+    }
+    if (path == TopkPath::Filter) {
+        const int64_t cap = kFilterCap;
         // The filter words at the end of the workspace (qsa_topk_workspace_bytes): past every T's split rows.
         uint32_t *end = static_cast<uint32_t *>(workspace) + workspace_bytes / 4;
         uint32_t *fallbacks = end - 1, *fw = end - filter_words(T);
@@ -1085,22 +891,6 @@ void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t 
         STRIX_HIP_CHECK_LAUNCH(fn, " filter exact T=", T, " pos0=", pos0, " k=", k);
         return;
     }
-    // Explicit Coop only: cooperative launch requires all workgroups resident simultaneously. Auto never picks it (upstream #31).
-    if (path == TopkPath::Coop) {
-        STRIX_CHECK(small_t, fn, ": the coop path takes T <= ", kQsaTopkRowMaxT, ", got T = ", T);
-        const int64_t W = std::clamp<int64_t>(std::min<int64_t>((nb + kTopkChunk - 1) / kTopkChunk,
-                                                                  coop_max_resident() / T),
-                                              1, kCoopMaxWgs);
-        STRIX_CHECK(W * T <= coop_max_resident(), fn, ": coop grid ", W, " x ", T, " exceeds the ", coop_max_resident(),
-                    " resident workgroups");
-        uint32_t *cws = static_cast<uint32_t *>(workspace);
-        int ki = (int)k;
-        void *args[] = {(void *)&scores, (void *)&ld, (void *)&pos0, (void *)&ki, (void *)&sel, (void *)&nsel, (void *)&cws};
-        STRIX_HIP_CHECK(hipLaunchCooperativeKernel(reinterpret_cast<const void *>(topk_coop_kernel), dim3((unsigned)W, (unsigned)T),
-                                                   dim3(kThreads), args, 0, stream),
-                        fn, " coop T=", T, " pos0=", pos0, " k=", k, " W=", W);
-        return;
-    }
     // Row also for prefill chunks (any T) up to kQsaTopkRowMaxBlocks: T = 2048 - row 0.33 / 0.47 /
     // 0.71 / 1.24 / 1.80 ms vs split 1.23 / 3.91 / 4.53 / 5.11 / 5.82 at 1k / 4k / 8k / 12k / 16k blocks; at 32k
     // blocks row 14.7 vs split 9.2, so split past the limit.
@@ -1111,7 +901,7 @@ void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t 
         STRIX_HIP_CHECK_LAUNCH(fn, " row T=", T, " pos0=", pos0, " k=", k);
         return;
     }
-    auto *ws = static_cast<uint32_t *>(workspace) + kCoopWords;  // the split rows follow the coop words
+    auto *ws = static_cast<uint32_t *>(workspace);
     const dim3 grid((unsigned)std::max<int64_t>(1, (nb + kTopkChunk - 1) / kTopkChunk), (unsigned)T);
     if (nb > k)  // otherwise every query takes all its blocks
         for (int pass = 0; pass < 3; ++pass) {

@@ -481,28 +481,21 @@ std::string render_chat(const json::Value &messages, const json::Value *tools, c
     };
     const bool have_tools = tools && tools->is_array() && !tools->as_array("tools").empty();
     const bool first_is_system = !roles.empty() && roles[0] == "system";
-    if (have_tools) {
+    const std::string sys_text =
+        first_is_system ? content_of(msgs[0], "messages[0].content", true, vision).text : std::string();
+    if (have_tools || !sys_text.empty() || !reasoning.empty()) {
         out += "<|im_start|>system\n";
-        if (!reasoning.empty()) out += reasoning + "\n\n";
-        out += kToolsIntro;
-        for (const json::Value &tool : tools->as_array("tools")) out += "\n", plain(tool.dump_python());
-        out += "\n</tools>";
-        out += kToolsFormat;
-        if (first_is_system) {
-            const std::string c = content_of(msgs[0], "messages[0].content", true, vision).text;
-            if (!c.empty()) out += "\n\n", plain(c);
+        if (!reasoning.empty()) out += reasoning + ((have_tools || !sys_text.empty()) ? "\n\n" : "");
+        if (have_tools) {
+            out += kToolsIntro;
+            for (const json::Value &tool : tools->as_array("tools")) out += "\n", plain(tool.dump_python());
+            out += "\n</tools>";
+            out += kToolsFormat;
+            if (!sys_text.empty()) out += "\n\n", plain(sys_text);
+        } else if (!sys_text.empty()) {
+            plain(sys_text);
         }
         out += "<|im_end|>\n";
-    } else if (first_is_system) {
-        const std::string c = content_of(msgs[0], "messages[0].content", true, vision).text;
-        if (!c.empty()) {
-            out += "<|im_start|>system\n" + (reasoning.empty() ? "" : reasoning + "\n\n");
-            plain(c);
-            out += "<|im_end|>\n";
-        }
-        else if (!reasoning.empty()) out += "<|im_start|>system\n" + reasoning + "<|im_end|>\n";
-    } else if (!reasoning.empty()) {
-        out += "<|im_start|>system\n" + reasoning + "<|im_end|>\n";
     }
 
     // The last real user query (a user message that isn't just wrapped tool responses).

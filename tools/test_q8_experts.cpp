@@ -359,8 +359,8 @@ void test_grouped_experts(int64_t E, int64_t M, int64_t A, int64_t N_gu, int64_t
                     download_act_as_f32(d_y.get(), (size_t)(M * K), Act::BF16), ref_y, 0.12f, 0.03f);
     }
 
-    // 2. Test F16 fused SwiGLU + h_f16 paths (Narrow, Wide, Wide256) + Panel16 parity + MoeSharedAdd
-    for (MoeMath math : {MoeMath::WmmaF16Narrow, MoeMath::WmmaF16Wide, MoeMath::WmmaF16Wide256}) {
+    // 2. Test F16 fused SwiGLU + h_f16 paths (Narrow, Wide256) + Panel16 parity + MoeSharedAdd
+    for (MoeMath math : {MoeMath::WmmaF16Narrow, MoeMath::WmmaF16Wide256}) {
         for (bool h_f16 : {false, true}) {
             linear_q8_experts_gather_grouped_swiglu(d_x.get(), gu_rm, E, d_ws.get(), ws_bytes, M, A, d_h.get(),
                                                     Act::BF16, math, stream, h_f16);

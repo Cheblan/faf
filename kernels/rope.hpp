@@ -40,13 +40,6 @@ struct YarnRope {
 };
 YarnRope rope_yarn(float theta, int64_t rot_dim, float factor, int64_t original_max_pos);
 
-// In place. Element (t, h, d) of x is at x[t * token_stride + h * head_stride
-// + d] (so q/k heads can be rotated where they sit in the merged qkv output).
-// inv_freq: device array of rot_dim/2 floats from rope_inv_freq (or rope_yarn). cos_sin_scale: YaRN's attention
-// factor (rope_yarn), 1..2; the default 1 is plain RoPE.
-void rope(void *x, int64_t T, int64_t heads, int64_t token_stride, int64_t head_stride, int64_t rot_dim, int64_t pos0,
-          const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale = 1.0f);
-
 // ---------------------------------------------------------------- interleaved mRoPE (vision, build plan step 3)
 // The trunk's rope is interleaved mRoPE (config rope_parameters: mrope_interleaved, mrope_section [11, 11, 10]
 // over the rot_dim/2 = 32 pairs): pair j takes its angle from position section j % 3 (0 = t, 1 = h, 2 = w - the

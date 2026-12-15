@@ -37,9 +37,7 @@ void embedding_lookup(const int32_t *ids, int64_t n_tokens, const uint16_t *tabl
 void embedding_lookup(const int32_t *ids, int64_t n_tokens, const Q8DeviceView &table, void *out,
                       Act act, EmbeddingError *err_dev, hipStream_t stream, int64_t copies = 1, int64_t out_ts = 0);
 
-// Synchronizes `stream`, reads the error slot, throws if a bad id was seen.
-void check_embedding_error(const EmbeddingError *err_dev, int64_t vocab, hipStream_t stream);
-// The same check on a slot already on the host (read back with the forward's one sync).
+// Check an error slot already on the host (read back with the forward's one sync).
 void report_embedding_error(const EmbeddingError &e, int64_t vocab);
 
 }  // namespace strix::kernels

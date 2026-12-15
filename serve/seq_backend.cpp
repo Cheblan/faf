@@ -11,6 +11,18 @@ namespace {
 double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+void update_clamped_ema(float &sample, int64_t rounds, uint32_t &outliers, float &ema, int64_t warmup, float decay) {
+    if (rounds >= warmup) {
+        const float lo = 0.5f * ema, hi = 2.0f * ema;
+        if (sample < lo || sample > hi) {
+            if (++outliers < 3) sample = std::clamp(sample, lo, hi);
+        } else {
+            outliers = 0;
+        }
+    }
+    ema = (rounds == 0) ? sample : ((1.0f - decay) * ema + decay * sample);
+}
 }  // namespace
 
 GpuArbiter::GpuArbiter(LmBackend &be)
@@ -304,18 +316,8 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
         }
         MtpBucket &bk = buckets_[(size_t)b];
         float round_gpu_ms = std::max(0.1f, (float)actual_verify_ms + (float)batch_draft_ms);
-        if (bk.verify_rounds >= kOutlierWarmupRounds) {
-            const float lo = 0.5f * bk.ema_round_gpu_ms;
-            const float hi = 2.0f * bk.ema_round_gpu_ms;
-            if (round_gpu_ms < lo || round_gpu_ms > hi) {
-                ++bk.verify_outliers;
-                if (bk.verify_outliers < 3) {
-                    round_gpu_ms = std::clamp(round_gpu_ms, lo, hi);
-                }
-            } else {
-                bk.verify_outliers = 0;
-            }
-        }
+        update_clamped_ema(round_gpu_ms, bk.verify_rounds, bk.verify_outliers, bk.ema_round_gpu_ms,
+                           kOutlierWarmupRounds, kEmaDecay);
         if (hw_prof_) {
             const bool is_solo = (members.size() == 1);
             const float expected_v_ms = hw_prof_->get_verify_cost(rows, is_solo);
@@ -325,8 +327,6 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
                 bk.s_verify = (bk.verify_rounds == 0) ? ratio : ((1.0f - kEmaDecay) * bk.s_verify + kEmaDecay * ratio);
             }
         }
-        bk.ema_round_gpu_ms = (bk.verify_rounds == 0) ? round_gpu_ms
-                                                      : ((1.0f - kEmaDecay) * bk.ema_round_gpu_ms + kEmaDecay * round_gpu_ms);
         ++bk.verify_rounds;
     }
     if (err && be_.failed()) {
@@ -425,20 +425,8 @@ void GpuArbiter::run_draft_batch(std::unique_lock<std::mutex> &lock) {
         const int bd = std::clamp(std::max((int)members.size(), (int)decoding_.size()), 1, kMaxBuckets);
         MtpBucket &bk = buckets_[(size_t)bd];
         float step_ms = std::max(0.05f, (float)actual_draft_ms);
-        if (bk.draft_rounds >= kOutlierWarmupRounds) {
-            const float lo = 0.5f * bk.ema_draft_step_ms;
-            const float hi = 2.0f * bk.ema_draft_step_ms;
-            if (step_ms < lo || step_ms > hi) {
-                ++bk.draft_outliers;
-                if (bk.draft_outliers < 3) {
-                    step_ms = std::clamp(step_ms, lo, hi);
-                }
-            } else {
-                bk.draft_outliers = 0;
-            }
-        }
-        bk.ema_draft_step_ms = (bk.draft_rounds == 0) ? step_ms
-                                                      : ((1.0f - kEmaDecay) * bk.ema_draft_step_ms + kEmaDecay * step_ms);
+        update_clamped_ema(step_ms, bk.draft_rounds, bk.draft_outliers, bk.ema_draft_step_ms,
+                           kOutlierWarmupRounds, kEmaDecay);
         if (hw_prof_) {
             const float expected_d_ms = hw_prof_->get_draft_cost((int)members.size(), (int)epoch_.size());
             if (expected_d_ms > 0.1f) {
@@ -646,19 +634,13 @@ void GpuArbiter::resolve_verify(int seq, int64_t rows, int32_t carry, bool drop)
             }
             lock.lock();
             busy_ = false;
-            if (err && be_.failed()) {
-                for (int m : members) {
-                    pending_resolves_[m].done = true;
-                    pending_resolves_[m].error = err;
-                }
-                fail_locked();
-            } else {
-                for (int m : members) {
-                    pending_resolves_[m].done = true;
-                    pending_resolves_[m].error = err;
-                    if (!err) resolving_.erase(m);
-                }
+            const bool fatal = err && be_.failed();
+            for (int m : members) {
+                pending_resolves_[m].done = true;
+                pending_resolves_[m].error = err;
+                if (!fatal && !err) resolving_.erase(m);
             }
+            if (fatal) fail_locked();
             mark_gpu_free_locked();
             cv_.notify_all();
             break;

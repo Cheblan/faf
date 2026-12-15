@@ -1,44 +1,11 @@
 #include "kernels/rope.hpp"
 
 #include "common/hip_check.hpp"
-#include "kernels/rope_math.hpp"
 
 #include <cmath>
 #include <cstdint>
 
 namespace strix::kernels {
-
-namespace {
-
-constexpr int kThreads = 256;
-constexpr int64_t kMaxPos = 1ll << 24;  // positions are exact in FP32 below this (as in transformers)
-
-using rope_math::bf16_bits_to_f32;
-using rope_math::f32_to_bf16_bits;
-
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
-
-// One thread per (token, head, pair). BF16 rounds where transformers' BF16 run does.
-template <typename T, bool kBF16>
-__global__ void __launch_bounds__(kThreads) rope_kernel(T *x, int64_t n, int64_t heads, int64_t half,
-                                                        int64_t token_stride, int64_t head_stride, int64_t pos0,
-                                                        const float *inv_freq, float cos_sin_scale) {
-    for (int64_t w = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; w < n; w += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t i = w % half, h = (w / half) % heads, t = w / (half * heads);
-        float c, s;
-        rope_math::cos_sin<kBF16>(pos0 + t, inv_freq[i], cos_sin_scale, c, s);
-        const int64_t base = t * token_stride + h * head_stride + i;
-        float y0, y1;
-        rope_math::rotate<kBF16>(load(x, base), load(x, base + half), c, s, y0, y1);
-        store(x, base, y0);
-        store(x, base + half, y1);
-    }
-}
-
-}  // namespace
 
 std::vector<float> rope_inv_freq(float theta, int64_t rot_dim) {
     STRIX_CHECK(std::isfinite(theta) && theta > 1.0f, "rope_inv_freq: theta = ", theta, ", expected finite and > 1");
@@ -90,37 +57,6 @@ YarnRope rope_yarn(float theta, int64_t rot_dim, float factor, int64_t original_
     }
     r.cos_sin_scale = (float)(0.1 * std::log((double)factor) + 1.0);
     return r;
-}
-
-void rope(void *x, int64_t T, int64_t heads, int64_t token_stride, int64_t head_stride, int64_t rot_dim, int64_t pos0,
-          const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale) {
-    STRIX_CHECK(x != nullptr && inv_freq != nullptr, "rope: null pointer (x=", x, ", inv_freq=", (const void *)inv_freq,
-                ")");
-    STRIX_CHECK(T >= 1 && heads >= 1, "rope: T = ", T, ", heads = ", heads, ", both must be >= 1");
-    STRIX_CHECK(rot_dim >= 2 && rot_dim % 2 == 0, "rope: rot_dim = ", rot_dim, ", expected even and >= 2");
-    STRIX_CHECK(heads == 1 || head_stride >= rot_dim, "rope: head_stride = ", head_stride, " < rot_dim = ", rot_dim,
-                " - heads would overlap");
-    STRIX_CHECK(head_stride >= 0 && token_stride >= (heads - 1) * head_stride + rot_dim, "rope: token_stride = ",
-                token_stride, " too small for ", heads, " heads at stride ", head_stride, " + rot_dim ", rot_dim,
-                " - tokens would overlap");
-    STRIX_CHECK(pos0 >= 0 && pos0 + T <= kMaxPos, "rope: positions [", pos0, ", ", pos0 + T, ") outside [0, ", kMaxPos,
-                ")");
-    STRIX_CHECK(T <= ((int64_t)1 << 40) / (heads * rot_dim), "rope: T * heads * rot_dim too large (T = ", T, ")");
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, "rope: unsupported activation dtype ", (int)act);
-    STRIX_CHECK(std::isfinite(cos_sin_scale) && cos_sin_scale >= 1.0f && cos_sin_scale <= 2.0f,
-                "rope: cos_sin_scale = ", cos_sin_scale, ", expected finite, 1..2 (YaRN's attention factor)");
-    const int64_t es = act == Act::F32 ? 4 : 2;
-    STRIX_CHECK(reinterpret_cast<uintptr_t>(x) % es == 0, "rope: x ", x, " not aligned to its ", es, "-byte dtype");
-    const int64_t half = rot_dim / 2, n = T * heads * half;
-    const int64_t blocks = (n + kThreads - 1) / kThreads;
-    dim3 grid((unsigned)(blocks < 65535 * 16 ? blocks : 65535 * 16)), block(kThreads);
-    if (act == Act::F32)
-        rope_kernel<float, false><<<grid, block, 0, stream>>>(static_cast<float *>(x), n, heads, half, token_stride,
-                                                              head_stride, pos0, inv_freq, cos_sin_scale);
-    else
-        rope_kernel<uint16_t, true><<<grid, block, 0, stream>>>(static_cast<uint16_t *>(x), n, heads, half,
-                                                                token_stride, head_stride, pos0, inv_freq, cos_sin_scale);
-    STRIX_HIP_CHECK_LAUNCH("rope ", act_name(act), " T=", T, " heads=", heads, " rot_dim=", rot_dim, " pos0=", pos0);
 }
 
 }  // namespace strix::kernels

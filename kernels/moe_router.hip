@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <climits>
 #include <cmath>
@@ -19,56 +20,14 @@ constexpr int64_t kMaxExperts = 1024;  // qwen4_exp has 512; up to 32 logits a l
 constexpr int64_t kMaxTopK = kLanes;   // lane r holds the r-th pick
 constexpr int64_t kMaxTokens = 0x7fffffff;
 
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-
-template <typename T> __device__ inline float load(const T *p, int64_t i);
-template <> __device__ inline float load<float>(const float *p, int64_t i) { return p[i]; }
-template <> __device__ inline float load<uint16_t>(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-
 // The logits stay in registers: lane l holds experts l, l + 32, .. (NV of them, -inf past E) and its own best
 // (value, index). A round is one 32-lane arg-max over the lanes' bests; only the lane whose best was picked marks it
 // -inf and rescans its NV registers. The previous form rescanned all of E from LDS every round (9.6 us traced for
 // E = 512, k = 10). Order: larger logit first, then lower index - within a lane the ascending scan with a strict >
 // keeps the lower index, across lanes the compare does. Same picks, order and softmax code as before.
-template <typename T, int NV>
-__global__ void __launch_bounds__(kLanes)
-    moe_router_kernel(const T *logits, int64_t ld, int E, int k, const T *shared, int64_t shared_ld, int32_t shared_id,
-                      int32_t *ids, float *coef, int A, uint32_t *err) {
-    const int64_t m = blockIdx.x;
-    const int lane = threadIdx.x;
-    const T *row = logits + m * ld;
-
-    // Load; the smallest index of a non-finite logit (E = the shared one), INT_MAX if none.
-    float v[NV];
-    int bad = INT_MAX;
-#pragma unroll
-    for (int j = 0; j < NV; ++j) {
-        const int e = lane + j * kLanes;
-        const float x = e < E ? load(row, e) : -INFINITY;
-        v[j] = x;
-        if (e < E && !isfinite(x) && e < bad) bad = e;
-    }
-    float sl = 0.f;
-    if (shared != nullptr) {
-        sl = load(shared, m * shared_ld);
-        if (!isfinite(sl) && E < bad) bad = E;
-    }
-    for (int off = kLanes / 2; off > 0; off >>= 1) bad = min(bad, __shfl_xor(bad, off, kLanes));
-    int32_t *id_row = ids + m * A;
-    float *coef_row = coef + m * A;
-    if (bad != INT_MAX) {
-        if (lane == 0 && atomicCAS(&err[0], 0u, 1u) == 0u) {
-            err[1] = (uint32_t)m;
-            err[2] = (uint32_t)bad;
-        }
-        for (int a = lane; a < A; a += kLanes) {
-            id_row[a] = -1;
-            coef_row[a] = __builtin_nanf("");
-        }
-        return;
-    }
-
-    // This lane's best (static register indices only - a dynamic index would put v in scratch).
+template <int NV>
+__device__ inline void router_topk_wave(float (&v)[NV], int k, int lane, int32_t *id_row, float *coef_row,
+                                        bool has_shared, int32_t shared_id, float sl) {
     auto lane_best = [&](float &bv, int &bi) {
         bv = -INFINITY, bi = INT_MAX;
 #pragma unroll
@@ -106,23 +65,53 @@ __global__ void __launch_bounds__(kLanes)
         id_row[lane] = my_i;
         coef_row[lane] = ex / sum;
     }
-    if (shared != nullptr && lane == 0) {
+    if (has_shared && lane == 0) {
         id_row[k] = shared_id;
         coef_row[k] = 1.0f / (1.0f + expf(-sl));
     }
 }
 
-constexpr int kAddThreads = 256;
+template <typename T, int NV>
+__global__ void __launch_bounds__(kLanes)
+    moe_router_kernel(const T *logits, int64_t ld, int E, int k, const T *shared, int64_t shared_ld, int32_t shared_id,
+                      int32_t *ids, float *coef, int A, uint32_t *err) {
+    const int64_t m = blockIdx.x;
+    const int lane = threadIdx.x;
+    const T *row = logits + m * ld;
 
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
+    // Load; the smallest index of a non-finite logit (E = the shared one), INT_MAX if none.
+    float v[NV];
+    int bad = INT_MAX;
+#pragma unroll
+    for (int j = 0; j < NV; ++j) {
+        const int e = lane + j * kLanes;
+        const float x = e < E ? load(row, e) : -INFINITY;
+        v[j] = x;
+        if (e < E && !isfinite(x) && e < bad) bad = e;
+    }
+    float sl = 0.f;
+    if (shared != nullptr) {
+        sl = load(shared, m * shared_ld);
+        if (!isfinite(sl) && E < bad) bad = E;
+    }
+    for (int off = kLanes / 2; off > 0; off >>= 1) bad = min(bad, __shfl_xor(bad, off, kLanes));
+    int32_t *id_row = ids + m * A;
+    float *coef_row = coef + m * A;
+    if (bad != INT_MAX) {
+        if (lane == 0 && atomicCAS(&err[0], 0u, 1u) == 0u) {
+            err[1] = (uint32_t)m;
+            err[2] = (uint32_t)bad;
+        }
+        for (int a = lane; a < A; a += kLanes) {
+            id_row[a] = -1;
+            coef_row[a] = __builtin_nanf("");
+        }
+        return;
+    }
+    router_topk_wave<NV>(v, k, lane, id_row, coef_row, shared != nullptr, shared_id, sl);
 }
-template <typename T> __device__ inline void store(T *p, int64_t i, float v);
-template <> __device__ inline void store<float>(float *p, int64_t i, float v) { p[i] = v; }
-template <> __device__ inline void store<uint16_t>(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
+
+constexpr int kAddThreads = 256;
 
 // Grid (column slices, token rows): a block covers kAddThreads columns of one row. One block per row put a decode
 // step's whole row on one workgroup (moe_shared_add_inject measured 15.7 us traced vs 3.4 + 1.9 for the two
@@ -144,11 +133,6 @@ __global__ void __launch_bounds__(kAddThreads)
     const int64_t n = (int64_t)blockIdx.x * kAddThreads + threadIdx.x;
     if (n < N) store(yr, n, load(yr, n) + g * load(sr, n));
 }
-
-// The stored value of v in T (BF16: rounded once, as store() then load() would give).
-template <typename T> __device__ inline float as_stored(float v);
-template <> __device__ inline float as_stored<float>(float v) { return v; }
-template <> __device__ inline float as_stored<uint16_t>(float v) { return __uint_as_float((uint32_t)f32_to_bf16_bits(v) << 16); }
 
 // moe_shared_add then hc_inject in one pass, bit-identical to the two kernels: y as moe_shared_add stores it, then
 // each stream x[m, s*N + n] = fma(w_in[m, s], y, x) rounded once (hc_inject's arithmetic on the stored y).
@@ -278,13 +262,6 @@ void moe_shared_add_inject(void *y, const void *s, const float *gate_logit, int6
     STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " M=", M, " N=", N);
 }
 
-void check_router_error(const uint32_t *err, const char *what) {
-    STRIX_CHECK(err != nullptr, "check_router_error(", what, "): null err");
-    uint32_t e[3];
-    STRIX_HIP_CHECK(hipMemcpy(e, err, sizeof(e), hipMemcpyDeviceToHost), "reading router error word for ", what);
-    report_router_error(e, what);
-}
-
 void report_router_error(const uint32_t e[3], const char *what) {
     STRIX_CHECK(e[0] == 0, what, ": non-finite router logit at token ", e[1], ", expert ", e[2],
                 " (E = the shared-expert gate); that token's ids are -1 and its coefficients NaN");
@@ -402,47 +379,7 @@ __global__ void __launch_bounds__(kFusedLinThreads)
         }
         return;
     }
-
-    auto lane_best = [&](float &bv, int &bi) {
-        bv = -INFINITY, bi = INT_MAX;
-#pragma unroll
-        for (int j = 0; j < NV; ++j)
-            if (v[j] > bv) bv = v[j], bi = lane + j * kLanes;
-    };
-    float lv;
-    int li;
-    lane_best(lv, li);
-    float my_v = -INFINITY, top = 0.f;
-    int my_i = -1;
-    for (int r = 0; r < k; ++r) {
-        float bv = lv;
-        int bi = li;
-        for (int off = kLanes / 2; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(bv, off, kLanes);
-            const int oi = __shfl_xor(bi, off, kLanes);
-            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
-        }
-        if (r == 0) top = bv;
-        if (lane == r) my_v = bv, my_i = bi;
-        if (bi == li) {
-#pragma unroll
-            for (int j = 0; j < NV; ++j)
-                if (lane + j * kLanes == bi) v[j] = -INFINITY;
-            lane_best(lv, li);
-        }
-    }
-
-    const float ex = lane < k ? expf(my_v - top) : 0.f;
-    float sum = ex;
-    for (int off = kLanes / 2; off > 0; off >>= 1) sum += __shfl_xor(sum, off, kLanes);
-    if (lane < k) {
-        id_row[lane] = my_i;
-        coef_row[lane] = ex / sum;
-    }
-    if (has_shared && lane == 0) {
-        id_row[k] = shared_id;
-        coef_row[k] = 1.0f / (1.0f + expf(-sl));
-    }
+    router_topk_wave<NV>(v, k, lane, id_row, coef_row, has_shared, shared_id, sl);
 }
 
 }  // namespace

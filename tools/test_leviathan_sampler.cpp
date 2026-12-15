@@ -8,6 +8,8 @@
 #include "serve/responses_api.hpp"
 #include "serve/sampler.hpp"
 #include "serve/seq_backend.hpp"
+#include "serve/unicode.hpp"
+#include "tools/test_support.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -155,27 +157,14 @@ std::vector<int32_t> ids_from(int64_t n, int32_t base) {
     return id;
 }
 
-class MixedDraftMockBackend final : public strix::LmBackend {
+class MixedDraftMockBackend final : public strix::test_support::StubLmBackend {
 public:
     explicit MixedDraftMockBackend(int n) : n_(n) {}
     int64_t capacity() const override { return 1024; }
-    int64_t max_chunk() const override { return 512; }
-    int64_t logits_row() const override { return 16; }
     std::string describe() const override { return "mixed_mock"; }
-    int64_t pos() const override { return 0; }
-    void reset() override {}
     bool has_mtp() const override { return true; }
     bool supports_draft_cands() const override { return true; }
     int n_seqs() const override { return n_; }
-
-    std::vector<float> forward(const std::vector<int32_t> &, bool) override { return {}; }
-    void save_snapshot(int) override {}
-    int64_t snapshot_pos(int) const override { return -1; }
-    bool can_restore_snapshot(int) const override { return false; }
-    void restore_snapshot(int) override {}
-    void export_snapshot(int, strix::HostBuffer &, int64_t) override {}
-    uint64_t snapshot_bytes(int, int64_t) const override { return 0; }
-    void import_state(const strix::HostBuffer &, int64_t, int64_t) override {}
     std::string state_fingerprint() const override { return "mixed_mock"; }
 
     std::vector<strix::Top2> forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) override {
@@ -680,14 +669,14 @@ int main() {
                     "oversized ResponseStore::put must not wipe existing entries");
         std::printf("%-28s ok\n", "ResponseStore erase");
     }
-    // 20. Strict UTF-8 sanitization in utf8_safe_token.
+    // 20. Strict UTF-8 sanitization in unicode::replace_invalid_utf8.
     {
         const std::string rep = "\xEF\xBF\xBD";
-        STRIX_CHECK(strix::utf8_safe_token("Привет🚀") == "Привет🚀", "valid UTF-8 preserved");
-        STRIX_CHECK(strix::utf8_safe_token("\xC0\x80") == rep + rep, "overlong rejected");
-        STRIX_CHECK(strix::utf8_safe_token("\xED\xA0\x80") == rep + rep + rep, "surrogate rejected");
-        STRIX_CHECK(strix::utf8_safe_token("\xF5\x80\x80\x80") == rep + rep + rep + rep, ">U+10FFFF rejected");
-        std::printf("%-28s ok\n", "utf8_safe_token strict");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("Привет🚀") == "Привет🚀", "valid UTF-8 preserved");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xC0\x80") == rep + rep, "overlong rejected");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xED\xA0\x80") == rep + rep + rep, "surrogate rejected");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xF5\x80\x80\x80") == rep + rep + rep + rep, ">U+10FFFF rejected");
+        std::printf("%-28s ok\n", "replace_invalid_utf8 strict");
     }
     std::printf("test_leviathan_sampler: all pass\n");
     return 0;

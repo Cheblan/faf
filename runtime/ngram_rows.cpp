@@ -1,6 +1,7 @@
 #include "runtime/ngram_rows.hpp"
 
 #include "common/check.hpp"
+#include "common/io.hpp"
 #include "formats/safetensors.hpp"
 
 #include <fcntl.h>
@@ -104,15 +105,8 @@ void NgramRowsFromShards::gather(const int64_t *rows, int64_t n, uint16_t *out) 
         const int64_t r = uniq[u];
         const Shard &s = shards_[(size_t)(r / rows_per_shard_)];
         const uint64_t at = s.offset + (uint64_t)(r % rows_per_shard_) * rb;
-        auto *p = reinterpret_cast<uint8_t *>(buf.data() + u * (size_t)row_dim_);
-        size_t left = rb, done = 0;
-        while (left > 0) {
-            const ssize_t got = ::pread(s.fd, p + done, left, (off_t)(at + done));
-            if (got < 0 && errno == EINTR) continue;
-            STRIX_CHECK(got > 0, "NgramRowsFromShards::gather: pread of row ", r, " from '", s.path, "' failed: ",
-                        got < 0 ? std::strerror(errno) : "end of file");
-            done += (size_t)got, left -= (size_t)got;
-        }
+        io::pread_all(s.fd, buf.data() + u * (size_t)row_dim_, rb, at,
+                      "NgramRowsFromShards::gather: row " + std::to_string(r) + " from '" + s.path + "'");
     };
     parallel_rows(uniq.size(), kReadThreads, read_one);
     for (int64_t i = 0; i < n; ++i) {

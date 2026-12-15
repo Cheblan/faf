@@ -1,5 +1,6 @@
 #include "serve/anthropic_api.hpp"
 
+#include "serve/api_json.hpp"
 #include "serve/openai.hpp"
 
 #include <cstdio>
@@ -8,17 +9,11 @@ namespace strix {
 
 namespace {
 
-[[noreturn]] void bad(const std::string &param, const std::string &msg) { throw ApiError(400, msg, param); }
+using api_json::find_field;
+using api_json::get_string;
 
-// A field that is there and not null.
-const json::Value *field(const json::Value &o, const char *name) {
-    const json::Value *v = o.is_object() ? o.find(name) : nullptr;
-    return v && !v->is_null() ? v : nullptr;
-}
-const std::string &get_string(const json::Value &v, const std::string &path) {
-    if (!v.is_string()) bad(path, "'" + path + "' must be a string, got " + json::type_name(v.type()));
-    return v.as_string(path);
-}
+[[noreturn]] void bad(const std::string &param, const std::string &msg) { throw ApiError(400, msg, param); }
+inline const json::Value *field(const json::Value &o, const char *name) { return find_field(o, name); }
 // o.name, required and a string; path names o ("" at the top level).
 const std::string &string_field(const json::Value &o, const char *name, const std::string &path) {
     const std::string p = path.empty() ? std::string(name) : path + "." + name;

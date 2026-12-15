@@ -10,7 +10,6 @@
 namespace strix::kernels {
 // Requires: q 16-byte aligned (so K % 16 == 0 rows stay aligned: implied by K % G == 0); x 16-byte aligned;
 // y must not overlap x. out_act == act, or BF16 x -> F32 y (the accumulator stored unrounded).
-void linear_q8(const void *x, const Q8DeviceView &w, void *y, int64_t M, Act act, hipStream_t stream);
 void linear_q8(const void *x, const Q8DeviceView &w, void *y, int64_t M, Act act, Act out_act, hipStream_t stream);
 
 // Routed MoE expert kernels for Q8 weights (decode / MTP verify, mirroring kernels/linear_q4.hpp):
