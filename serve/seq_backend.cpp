@@ -952,6 +952,30 @@ void SeqBackend::restore_snapshot(int slot) {
     arb_.run(seq_, GpuArbiter::Kind::Call, [&] { arb_.backend().restore_snapshot(seq_, slot); });
 }
 
+bool SeqBackend::kv_tail_page_shared() const {
+    bool shared = false;
+    arb_.run_concurrent(seq_, true, [&] { shared = arb_.backend().kv_tail_page_shared(seq_); });
+    return shared;
+}
+
+int64_t SeqBackend::kv_private_pages() const {
+    int64_t n = 0;
+    arb_.run_concurrent(seq_, true, [&] { n = arb_.backend().kv_private_pages(seq_); });
+    return n;
+}
+
+bool SeqBackend::publish_shared_prefix(const std::vector<int32_t> &tokens, int64_t pos) {
+    bool ok = false;
+    arb_.run(seq_, GpuArbiter::Kind::Call, [&] { ok = arb_.backend().publish_shared_prefix(seq_, tokens, pos); });
+    return ok;
+}
+
+bool SeqBackend::restore_shared_prefix(const std::vector<int32_t> &tokens, int64_t n_pages) {
+    bool ok = false;
+    arb_.run(seq_, GpuArbiter::Kind::Call, [&] { ok = arb_.backend().restore_shared_prefix(seq_, tokens, n_pages); });
+    return ok;
+}
+
 void SeqBackend::export_snapshot(int slot, HostBuffer &out, int64_t from) {
     arb_.run_concurrent(seq_, false, [&] { arb_.backend().export_snapshot(seq_, slot, out, from); });
 }
@@ -964,42 +988,6 @@ uint64_t SeqBackend::snapshot_bytes(int slot, int64_t from) const {
 
 void SeqBackend::import_state(const HostBuffer &state, int64_t n, int64_t from) {
     arb_.run(seq_, GpuArbiter::Kind::Call, [&] { arb_.backend().import_state(seq_, state, n, from); });
-}
-
-PagedSnapshot SeqBackend::park_snapshot(int slot) {
-    PagedSnapshot out;
-    arb_.run(seq_, GpuArbiter::Kind::Call, [&] { out = arb_.backend().park_snapshot(seq_, slot); });
-    return out;
-}
-
-void SeqBackend::resume_paged(const HostBuffer &small, const PagedState &paged, int64_t n) {
-    // No release on a failed resume: the session spends the parked id as part of mapping it, and a refusal that
-    // happened before any mapping leaves the entry - still pinned by the cache - to release it when it leaves RAM.
-    arb_.run(seq_, GpuArbiter::Kind::Call, [&] { arb_.backend().resume_paged(seq_, small, paged, n); });
-}
-
-uint64_t SeqBackend::small_snapshot_bytes(int slot) const {
-    uint64_t b = 0;
-    arb_.run_concurrent(seq_, true, [&] { b = arb_.backend().small_snapshot_bytes(seq_, slot); });
-    return b;
-}
-
-void SeqBackend::export_small_snapshot(int slot, HostBuffer &out) {
-    arb_.run_concurrent(seq_, false, [&] { arb_.backend().export_small_snapshot(seq_, slot, out); });
-}
-
-void SeqBackend::resume_small(const HostBuffer &small, int64_t n) {
-    arb_.run(seq_, GpuArbiter::Kind::Call, [&] { arb_.backend().resume_small(seq_, small, n); });
-}
-
-void SeqBackend::release_parked(int64_t parked_id) {
-    arb_.run(seq_, GpuArbiter::Kind::Call, [&] { arb_.backend().release_parked(seq_, parked_id); });
-}
-
-bool SeqBackend::park_budget_left() const {
-    bool left = false;  // poisoned: false - the save path takes the host copy (a park needs the GPU anyway)
-    arb_.run_concurrent(seq_, true, [&] { left = arb_.backend().park_budget_left(seq_); });
-    return left;
 }
 
 }  // namespace strix

@@ -176,6 +176,7 @@ target_link_libraries(extract_faf_experts PRIVATE strix_formats)
 
 
 add_library(strix_runtime STATIC
+    runtime/kv_page_pool.cpp
     runtime/weight_loader.cpp
     runtime/ple_hash.cpp)
 target_include_directories(strix_runtime PUBLIC "${CMAKE_SOURCE_DIR}")
@@ -256,6 +257,7 @@ add_library(strix_serve STATIC
     serve/vision_request.cpp
     serve/vocab_filter.cpp
     serve/lm_head_lora.cpp
+    serve/anthropic_api.cpp
     serve/mtp_calib.cpp)
 target_include_directories(strix_serve PUBLIC "${CMAKE_SOURCE_DIR}")
 target_include_directories(strix_serve SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib"
@@ -288,6 +290,10 @@ target_link_libraries(strix_serve_model PUBLIC strix_serve strix_model)
 add_executable(check_stream_calls tools/check_stream_calls.cpp)
 target_link_libraries(check_stream_calls PRIVATE strix_serve)
 
+add_executable(test_token_mask tools/test_token_mask.cpp)
+target_link_libraries(test_token_mask PRIVATE strix_serve)
+add_executable(bench_token_mask tools/bench_token_mask.cpp)
+target_link_libraries(bench_token_mask PRIVATE strix_serve)
 # check_text_end_guard <tokenizer.json>: the end-of-turn guard's cases, host only (tools/check_text_end_guard.cpp).
 add_executable(check_text_end_guard tools/check_text_end_guard.cpp)
 target_link_libraries(check_text_end_guard PRIVATE strix_serve)
@@ -296,6 +302,8 @@ add_executable(test_online_mtp_lut tools/test_online_mtp_lut.cpp)
 target_link_libraries(test_online_mtp_lut PRIVATE strix_serve)
 add_executable(test_leviathan_sampler tools/test_leviathan_sampler.cpp)
 target_link_libraries(test_leviathan_sampler PRIVATE strix_serve)
+add_executable(bench_logprob tools/bench_logprob.cpp)
+target_link_libraries(bench_logprob PRIVATE strix_serve)
 add_executable(test_vocab_filter tools/test_vocab_filter.cpp)
 target_link_libraries(test_vocab_filter PRIVATE strix_serve)
 # The LM-head LoRA's PEFT reader and reference arithmetic, host only. With a published adapter:
@@ -317,20 +325,36 @@ add_executable(bench_arbiter_prefill tools/bench_arbiter_prefill.cpp)
 target_link_libraries(bench_arbiter_prefill PRIVATE strix_serve)
 add_executable(test_server_config tools/test_server_config.cpp)
 target_link_libraries(test_server_config PRIVATE strix_serve)
+target_compile_definitions(test_server_config PRIVATE STRIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # common/log.hpp, host only: level filter, text / journal / colour prefixes, req / slot context, json escaping.
 add_executable(test_log tools/test_log.cpp)
 target_link_libraries(test_log PRIVATE strix_serve)
 add_executable(test_think_nudge tools/test_think_nudge.cpp)
 target_link_libraries(test_think_nudge PRIVATE strix_serve)
+# render_chat's Qwen4 variant, host only: the effort line, thinking off, the system message as the second
+# system block behind the tools preamble, preserve_thinking trimming, tool-result ordering.
+add_executable(test_chat_template tools/test_chat_template.cpp)
+target_link_libraries(test_chat_template PRIVATE strix_serve)
+# The Anthropic Messages translation (request -> chat body, events -> SSE), host only: test_anthropic_api [tokenizer.json].
+add_executable(test_anthropic_api tools/test_anthropic_api.cpp)
+target_link_libraries(test_anthropic_api PRIVATE strix_serve)
 add_executable(test_suffix_draft tools/test_suffix_draft.cpp)
 target_link_libraries(test_suffix_draft PRIVATE strix_serve)
 # Suffix drafting through Engine's decode loop on a fake copying model, host only: test_suffix_engine <tokenizer.json>.
 add_executable(test_suffix_engine tools/test_suffix_engine.cpp)
 target_link_libraries(test_suffix_engine PRIVATE strix_serve)
+# Drafting policies replayed on recorded agent turns (tools/make_suffix_replay_corpus.py), host only:
+# bench_suffix_replay <tokenizer.json> <corpus.jsonl>.
+add_executable(bench_suffix_replay tools/bench_suffix_replay.cpp)
+target_link_libraries(bench_suffix_replay PRIVATE strix_serve)
 
 add_executable(test_responses_api tools/test_responses_api.cpp)
 target_link_libraries(test_responses_api PRIVATE strix_serve)
 target_include_directories(test_responses_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
+# /v1/messages over HTTP: an in-process HttpServer on test_responses_api's scripted fake backend.
+add_executable(test_messages_api tools/test_messages_api.cpp)
+target_link_libraries(test_messages_api PRIVATE strix_serve)
+target_include_directories(test_messages_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
 
 add_executable(fastasfuck_server tools/fastasfuck_server.cpp)
 target_link_libraries(fastasfuck_server PRIVATE strix_serve_model)
@@ -353,6 +377,17 @@ target_link_libraries(measure_verify_curve PRIVATE strix_serve_model)
 add_executable(test_linear_q6 tools/test_linear_q6.cpp)
 target_link_libraries(test_linear_q6 PRIVATE strix_kernels strix_formats)
 
+# Dense GEMV row-count sweep at the served verify shapes (cold cache), every row against its own single-row launch.
+add_executable(bench_linear_m tools/bench_linear_m.cpp)
+target_link_libraries(bench_linear_m PRIVATE strix_kernels strix_formats strix_runtime)
+
+# MoE ungrouped vs grouped at fixed routing uniqueness (cold MALL before every launch).
+add_executable(bench_moe_uniq tools/bench_moe_uniq.cpp)
+target_link_libraries(bench_moe_uniq PRIVATE strix_kernels strix_formats strix_runtime)
+
+add_executable(test_q8_experts tools/test_q8_experts.cpp)
+target_link_libraries(test_q8_experts PRIVATE strix_kernels strix_formats strix_runtime)
+
 add_executable(breakdown_split tools/breakdown_split.cpp)
 target_link_libraries(breakdown_split PRIVATE strix_kernels strix_formats strix_runtime)
 
@@ -371,6 +406,18 @@ target_link_libraries(test_logits_lora PRIVATE strix_model strix_kernels strix_f
 
 add_executable(test_ablit tools/test_ablit.cpp)
 target_link_libraries(test_ablit PRIVATE strix_serve_model)
+
+add_executable(test_kv_page_pool tools/test_kv_page_pool.cpp)
+target_link_libraries(test_kv_page_pool PRIVATE strix_kernels strix_formats strix_runtime)
+
+add_executable(test_kv_eviction tools/test_kv_eviction.cpp)
+target_link_libraries(test_kv_eviction PRIVATE strix_serve)
+
+add_executable(test_moe_hybrid tools/test_moe_hybrid.cpp)
+target_link_libraries(test_moe_hybrid PRIVATE strix_kernels strix_formats strix_runtime)
+
+add_executable(bench_moe_small_t tools/bench_moe_small_t.cpp)
+target_link_libraries(bench_moe_small_t PRIVATE strix_kernels strix_formats strix_runtime)
 
 add_executable(bench_ht4 tools/bench_ht4.cpp)
 target_link_libraries(bench_ht4 PRIVATE strix_kernels strix_formats strix_runtime)
@@ -392,21 +439,29 @@ add_custom_target(tests DEPENDS
     check_text_end_guard
     test_online_mtp_lut
     test_leviathan_sampler
+    test_token_mask
     test_vocab_filter
     test_prompt_cache
     test_slot_lru
     test_arbiter_prefill
+    test_chat_template
     test_server_config
     test_think_nudge
     test_responses_api
+    test_anthropic_api
+    test_messages_api
     test_split_invariance
     test_vision_batchable_edge_cases
     test_linear_q6
+    test_q8_experts
     test_ngram_cache
     test_draft2s
     test_lm_head_lora
     test_logits_lora
     test_ablit
+    test_kv_page_pool
+    test_kv_eviction
+    test_moe_hybrid
 )
 
 

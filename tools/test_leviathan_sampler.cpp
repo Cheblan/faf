@@ -14,6 +14,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <thread>
@@ -213,6 +214,35 @@ private:
 }  // namespace
 
 int main() {
+    // Full-row guards report the original argmax, including ties, before masking every banned id.
+    {
+        const float inf = std::numeric_limits<float>::infinity();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const auto check = [&](std::vector<float> row, std::vector<int32_t> ids) {
+            const auto n = row.size();
+            auto rows = LogitRows::from_full(std::vector<float>(2 * n, 7.0f), n);
+            std::copy(row.begin(), row.end(), rows.full.begin() + n);
+            auto expected = rows.full;
+            const int32_t best = (int32_t)(std::max_element(row.begin(), row.end()) - row.begin());
+            for (int32_t id : ids) expected[n + id] = -inf;
+            const bool hit = std::find(ids.begin(), ids.end(), best) != ids.end();
+            STRIX_CHECK(strix::ban_tokens(rows, 1, ids) == hit, "ban_tokens: wrong top flag");
+            STRIX_CHECK(std::memcmp(rows.full.data(), expected.data(), expected.size() * sizeof(float)) == 0,
+                        "ban_tokens: changed row bytes");
+        };
+        check({1}, {0});
+        check({1, 3, 3, 3}, {3, 1, 1});
+        check({1, 3, 3, 3}, {3, 2});
+        check({-inf, -inf}, {1});
+        check({-0.0f, 0.0f, -inf}, {2, 0});
+        check({1, inf, 3, inf}, {3, 2});
+        check({1, 2, inf}, {0, 1});
+        check({nan, 3, 4}, {0});
+        check({nan, 3, 4}, {2});
+        check({1, nan, 3}, {1, 2});
+        check({1, nan, 3}, {1});
+        std::printf("%-28s ok\n", "full-row ban_tokens");
+    }
     // 1. Peaked target, flat draft: most drafts accepted; output = p.
     run_scenario({"peaked target / flat draft", ramp(kCands, 20.0, 1.5), ids_from(kCands, 100),
                   ramp(kCands, 12.0, 0.4), ids_from(kCands, 100), 1.0, 0.7, 20, 0.95});
@@ -480,6 +510,55 @@ int main() {
         const double psum = std::exp((double)lpm.top[0].logprob) + std::exp((double)lpm.top[1].logprob);
         STRIX_CHECK(std::abs(psum - 1.0) < 1e-5, "masked compute_logprob probabilities must sum to 1.0");
         std::printf("%-28s ok (lp1=%.4f)\n", "compute_logprob", lp0.logprob);
+    }
+    // Compare against an explicitly penalized second row. Cross a 64-logit block and leave NaNs in padding.
+    {
+        constexpr int n = 131, stride = 136;
+        SamplingParams sp;
+        sp.temperature = 0;
+        sp.presence_penalty = 0.5;
+        sp.frequency_penalty = 0.25;
+        sp.repetition_penalty = 2;
+        Sampler s(sp, n);
+        for (int id : {-1, 0, 0, 64, 65, 130, n}) s.observe(id);
+        std::vector<float> raw(2 * stride, std::numeric_limits<float>::quiet_NaN());
+        std::fill_n(raw.begin() + stride, n, -std::numeric_limits<float>::infinity());
+        raw[stride] = 6;
+        raw[stride + 64] = -1;
+        raw[stride + 80] = 2;
+        raw[stride + 130] = 4;
+        const auto rows = LogitRows::from_full(raw, stride);
+        auto adjusted = rows;
+        adjusted.full[stride] = 2;  // ties id 80
+        adjusted.full[stride + 64] = -2.75f;
+        adjusted.full[stride + 130] = 1.25f;
+        const Sampler ref(SamplingParams{}, n);
+        auto check = [&](const LogitRows &expected) {
+            for (int k : {0, 2, 5}) {
+                const auto a = s.compute_logprob(rows, 1, 64, k);
+                const auto b = ref.compute_logprob(expected, 1, 64, k);
+                STRIX_CHECK(a.logprob == b.logprob && a.top.size() == b.top.size(), "chosen logprob / top size");
+                for (size_t i = 0; i < a.top.size(); ++i)
+                    STRIX_CHECK(a.top[i].id == b.top[i].id && a.top[i].logprob == b.top[i].logprob,
+                                "top logprob mismatch at ", i);
+            }
+        };
+        check(adjusted);
+        STRIX_CHECK(s.sample(rows, 1) == 0, "greedy must keep the lower id on a penalty tie");
+        // Reuse sample()'s scratch for a different row and history, then return to the original row.
+        auto other = rows;
+        other.full[stride + 80] = 4;
+        s.observe(80);
+        const Sampler &reader = s;
+        const auto fresh = reader.compute_logprob(other, 1, 80, 1);
+        const auto reused = s.compute_logprob(other, 1, 80, 1);
+        STRIX_CHECK(reused.logprob == fresh.logprob && reused.top.size() == 1 && reused.top[0].id == 0,
+                    "logprobs must refresh both logits and penalties");
+        adjusted.full[stride + 80] = 0.25f;
+        check(adjusted);
+        s.reset_history();
+        check(rows);
+        STRIX_CHECK(rows.full[stride] == 6 && rows.full[stride + 64] == -1, "input row modified");
     }
     // 18. OpenAI & Responses API parsing for logprobs, top_logprobs, min_p, n, echo, stream_options.
     {

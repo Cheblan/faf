@@ -67,6 +67,8 @@ In addition to the 14 layout fields:
 
 ### Verified 40-Layer Pareto Frontier (Same Harness, Exact Prod `Q5_G64` Experts)
 
+> **Note on `All-Q8_G64`:** The `All-Q8_G64` row below is a layer-by-layer PyTorch simulation (`fake_quant`) computed alongside `BF16 Reference` as an 8-bit accuracy baseline, rather than an assembled `.faf` artifact. `convert_qwen4moe` and the runtime also support `exp_gu=q8g64,exp_down=q8g64` end-to-end if you want to convert and serve an All-Q8 build directly.
+
 | Variant | Dense Layout (`gdn_in / out / qkv / o / sh_gu / sh_dn`) | Size | Mean KLD vs BF16 | p95 KLD | PPL | Δ PPL |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **BF16 Reference** | Unquantized | `65.50 GiB` | `0.000000` | `0.000000` | **`3.4276`** | `+0.0000` |
@@ -134,6 +136,13 @@ python3 -u tools/quantize_qwen4moe_pareto_gptq.py \
   --git "$(git rev-parse HEAD)" \
   --layout default=q8g64,exp_gu=q5g64,exp_down=q5g64,gdn_in=q6g64,gdn_out=q6g64,attn_qkv=ht4,attn_o=ht4,sh_gu=q5g64,sh_down=q5g64,hc_down=q8g64,hc_up=q8g64,ple_kv=q8g64,lm_head=q8g64,mtp_fc=q8g64,embed=bf16
 
+# Optional uncalibrated All-Q8_G64 build (~36.1 GiB, Q8 experts + dense):
+./build/prod/convert_qwen4moe \
+  --src /path/to/Qwen4-35B-A3B \
+  --out /path/to/Qwen4-35B-A3B-q8-faf \
+  --git "$(git rev-parse HEAD)" \
+  --layout default=q8g64,embed=bf16
+
 ./build/prod/inspect_faf /path/to/Qwen4-35B-A3B-faf/weights.faf --verify | tail -n 5
 ```
 
@@ -159,7 +168,7 @@ weights = /models/Qwen4-35B-A3B-faf/weights.faf
 ngram = /models/Qwen4-35B-A3B-faf/ngram.table
 tokenizer = /models/Qwen4-35B-A3B-faf/tokenizer.json
 generation-config = /models/Qwen4-35B-A3B-faf/generation_config.json
-literal-tags = off       # Qwen4 natively emits </think><tool_call> without a leading newline
+literal-tags = auto      # resolves to off on Qwen4 (natively emits </think><tool_call> without a leading newline)
 draft-head-2stage = on   # Lossless MTP draft accelerator (exact Q8 gather)
 lm-head-2stage = on      # Fast verify head; auto-fallback on top_k=0/>20/grammars
 uncensor = off           # Set 'on' to use uncensor_spec.json or presets/qwen4-35b-a3b-uncensor/

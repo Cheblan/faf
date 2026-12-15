@@ -45,6 +45,7 @@ const char *placeholder(ConfigOption::Kind k) {
     case ConfigOption::Kind::PathOrOff: return "PATH|off";
     case ConfigOption::Kind::Text: return "TEXT";
     case ConfigOption::Kind::TextOrOff: return "TEXT|off";
+    case ConfigOption::Kind::AutoOnOff: return "auto|on|off";
     }
     return "?";
 }
@@ -102,6 +103,9 @@ void ServerSettings::validate(size_t i, const std::string &value, const std::str
     case ConfigOption::Kind::Number: parse_double(value, what, o.lo, o.hi); break;
     case ConfigOption::Kind::OnOff:
         STRIX_CHECK(value == "on" || value == "off", what, " = '", value, "'; expected on or off");
+        break;
+    case ConfigOption::Kind::AutoOnOff:
+        STRIX_CHECK(value == "auto" || value == "on" || value == "off", what, " = '", value, "'; expected auto, on or off");
         break;
     case ConfigOption::Kind::Path:
     case ConfigOption::Kind::PathOrOff:
@@ -221,6 +225,14 @@ bool ServerSettings::on(const std::string &name) const {
     return settings_[i].value == "on";
 }
 
+bool ServerSettings::auto_on(const std::string &name, bool fallback) const {
+    const size_t i = index(name, "auto_on");
+    STRIX_CHECK(options_[i].kind == ConfigOption::Kind::AutoOnOff, "ServerSettings::auto_on: '", name,
+                "' isn't an auto|on|off option");
+    const std::string &v = settings_[i].value;
+    return v == "auto" ? fallback : v == "on";
+}
+
 const std::string &ServerSettings::text(const std::string &name) const {
     static const std::string none;
     const size_t i = index(name, "text");
@@ -313,7 +325,7 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"rope-yarn-factor", K::Number, 1, 8, "1",
          "YaRN context extension: positions as trained (262144) x this; 1 = off (RoPE as trained). A change makes "
          "the prompt cache's entries from the other setting unusable (dropped at startup)"},
-        {"chunk", K::Int, 1, 16384, "4096", "prefill chunk in tokens; progress and cancellation are checked per chunk"},
+        {"chunk", K::Int, 1, 16384, "8192", "prefill chunk in tokens; progress and cancellation are checked per chunk"},
         {"chunk-shared", K::Int, 0, 16384, "1024",
          "prefill chunk in tokens while another slot is decoding (several slots): a slot's chunk holds the GPU, so the "
          "other slots' decode steps run only between chunks; 0 = always the full chunk"},
@@ -437,8 +449,11 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "text keeps growing, never under a response_format grammar, so a model that really finished can still stop; "
          "a written-out call is labelled too (strix.written_tool_call, strix_agg_written_tool_calls_total), because "
          "denied its end of turn the model writes nothing new; off for like-for-like comparisons"},
-        {"literal-tags", K::OnOff, 0, 0, "on",
-         "a </think> / <tool_call> / </tool_call> token not right after a newline is text (OutputParser::Config::literal_tags); off for like-for-like comparisons"},
+        {"literal-tags", K::AutoOnOff, 0, 0, "auto",
+         "a </think> / <tool_call> / </tool_call> token not right after a newline is text, and one right after a "
+         "newline but inside a ``` block the answer has not closed is text too (OutputParser::Config::literal_tags): "
+         "auto (the model's own: off on Qwen4-35B-A3B, which emits </think><tool_call> without a newline; on on Qwen "
+         "3.8 Flash Next), on, off"},
         {"think-close-on-call", K::OnOff, 0, 0, "on",
          "a tool call begun inside the think block gets </think> fed ahead of it, so it runs (Engine::Options::think_close_on_call); off for like-for-like comparisons"},
         {"think-nudge-rate", K::Number, 0.01, 1, "0.25",
@@ -459,6 +474,10 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"thinking", K::OnOff, 0, 0, "on",
          "thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = "
          "rendered without the think block unless the request asks"},
+        {"chat-template", K::Text, 0, 0, "flash-next",
+         "the chat template requests render with: flash-next (Qwen3.8-Flash-Next's chat_template.jinja: effort xhigh / "
+         "medium / low, default xhigh, high = xhigh) or qwen4 (Qwen4-35B-A3B's chat_template.jinja: effort xhigh / high / "
+         "low, default high, tool results on the tool channel)"},
         {"uncensor", K::OnOff, 0, 0, "off",
          "runtime refusal-direction projection (no weight edits): loads uncensor_spec.json from the model directory "
          "or presets/qwen-uncensor-think/ (Flash Next) / presets/qwen4-35b-a3b-uncensor/ (Qwen4-35B-A3B)"},

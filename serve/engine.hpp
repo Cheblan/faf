@@ -15,7 +15,6 @@
 
 #include "common/check.hpp"
 #include "common/log.hpp"
-#include "runtime/paged_state.hpp"  // PagedState, in the paged-state calls below
 #include "serve/capture.hpp"
 #include "serve/output_parser.hpp"
 #include "serve/prompt_cache.hpp"
@@ -112,15 +111,6 @@ struct VisionPrefill {
 struct PrefillImage {
     VisionPrefill prefill;
     int64_t row_start = -1, rows = 0;
-};
-
-// A snapshot's state in its parked form (LmBackend::park_snapshot). The small half is an ordinary host buffer
-// - the mRoPE header, the n-gram history, the per-layer tails; the big half is the conversation's own K/V pages,
-// named by an id the session that parked them knows (runtime/paged_state.hpp).
-struct PagedSnapshot {
-    HostBuffer small;
-    PagedState paged;
-    int64_t n = -1;  // the position the parked conversation stands at
 };
 
 class LmBackend {
@@ -409,6 +399,42 @@ public:
     virtual int64_t snapshot_pos(int slot) const = 0;  // -1 if none
     virtual bool can_restore_snapshot(int slot) const = 0;
     virtual void restore_snapshot(int slot) = 0;
+    // Paged KV pool prefix sharing & capacity queries.
+    virtual int64_t kv_pool_free_pages() const { return 0; }
+    virtual int64_t kv_pool_total_pages() const { return 0; }
+    virtual bool kv_tail_page_shared() const { return kv_tail_page_shared(0); }
+    virtual int64_t kv_private_pages() const { return kv_private_pages(0); }
+    virtual bool kv_tail_page_shared(int seq) const {
+        (void)seq;
+        return false;
+    }
+    virtual int64_t kv_private_pages(int seq) const {
+        (void)seq;
+        return 0;
+    }
+    virtual int64_t probe_shared_prefix(const std::vector<int32_t> &tokens, int64_t max_tokens) const {
+        (void)tokens;
+        (void)max_tokens;
+        return 0;
+    }
+    virtual bool publish_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t pos) {
+        check_seq(seq, "publish_shared_prefix");
+        return publish_shared_prefix(tokens, pos);
+    }
+    virtual bool restore_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t n_pages) {
+        check_seq(seq, "restore_shared_prefix");
+        return restore_shared_prefix(tokens, n_pages);
+    }
+    virtual bool publish_shared_prefix(const std::vector<int32_t> &tokens, int64_t pos) {
+        (void)tokens;
+        (void)pos;
+        return false;
+    }
+    virtual bool restore_shared_prefix(const std::vector<int32_t> &tokens, int64_t n_pages) {
+        (void)tokens;
+        (void)n_pages;
+        return false;
+    }
     // States for the prompt cache: a slot's state (KV below its position included) out to host bytes, and host bytes
     // in as the state for positions [0, n) (pos() = n; every slot invalid after). from > 0: a delta - only what changed
     // since position `from` (the KV rows [from, n) and every per-step part; Qwen4ExpSession::state_bytes), imported
@@ -417,90 +443,6 @@ public:
     // The bytes export_snapshot(slot, out, from) will size out to (the prompt cache makes room for them first).
     virtual uint64_t snapshot_bytes(int slot, int64_t from = 0) const = 0;
     virtual void import_state(const HostBuffer &state, int64_t n, int64_t from = 0) = 0;
-    // The paged form of export_snapshot / import_state: take a snapshot's K/V
-    // out as the physical pages it already occupies - no host copy - plus the small state the pages do not
-    // cover. This is the whole point of the slice: the multi-GB export that a conversation switch used to pay
-    // in host memory becomes a handful of MB. A paged state is WHOLE (`from` = 0): a delta's rows [from, n) are
-    // not whole paged arrays. The record may cover MORE rows than the entry's pack describes (a conversation
-    // saved at a checkpoint is shorter than its slot's position) - the extra rows cost RAM while the entry
-    // lives and are simply overwritten on resume, which is what the file's smaller state can mean.
-    // Backends whose K/V is not paged answer paged_states() false and are never asked.
-    virtual bool paged_states() const { return false; }
-    // The snapshot's state in two halves: `small` the bytes that are not parked pages (in pack order, so the
-    // file's state region is `small` with the parked ranges stitched in) and `paged` the record + those ranges.
-    virtual PagedSnapshot park_snapshot(int slot) {
-        STRIX_CHECK(false, "LmBackend::park_snapshot: this backend (", describe(), ") has no paged states - "
-                    "paged_states() is false, so nothing here can park a conversation");
-    }
-    // ... and back: the pages mapped into the seq's next generation, the small half imported over them, pos() =
-    // n. Every other slot's snapshot is invalid afterwards, exactly as after an import_state.
-    virtual void resume_paged(const HostBuffer &small, const PagedState &paged, int64_t n) {
-        (void)small, (void)paged, (void)n;
-        STRIX_CHECK(false, "LmBackend::resume_paged: this backend (", describe(), ") has no paged states");
-    }
-    // Resume points (upstream #32 / #33): a snapshot's small half alone - the per-step state (GDN, conv and
-    // indexer tails, PLE, MTP streams, the mRoPE header) without a single K/V row, ~0.11 GB however deep. The K/V
-    // rows below a point are the same for every state that starts with the same tokens, so a point resumes over
-    // any K/V that holds them: the live slot, or a longer entry of the same conversation loaded first. That is
-    // what lets a client edit an old message and resume just before the edit, not at the system prompt.
-    // small_states() false (the default): the backend has none and is never asked.
-    virtual bool small_states() const { return false; }
-    // The bytes export_small_snapshot(slot, out) sizes out to.
-    virtual uint64_t small_snapshot_bytes(int slot) const {
-        (void)slot;
-        STRIX_CHECK(false, "LmBackend::small_snapshot_bytes: this backend (", describe(), ") has no small states");
-    }
-    virtual void export_small_snapshot(int slot, HostBuffer &out) {  // resizes out
-        (void)slot, (void)out;
-        STRIX_CHECK(false, "LmBackend::export_small_snapshot: this backend (", describe(), ") has no small states");
-    }
-    // A point's small half over the K/V this seq holds now: pos() >= n and its rows [0, n) are the point's - the
-    // CALLER guarantees that (the same tokens: Engine::resume_point checks them; the backend cannot). pos() = n
-    // after, every snapshot invalid, as after an import_state.
-    virtual void resume_small(const HostBuffer &small, int64_t n) {
-        (void)small, (void)n;
-        STRIX_CHECK(false, "LmBackend::resume_small: this backend (", describe(), ") has no small states");
-    }
-    virtual uint64_t small_snapshot_bytes(int seq, int slot) const {
-        check_seq(seq, "small_snapshot_bytes");
-        return small_snapshot_bytes(slot);
-    }
-    virtual void export_small_snapshot(int seq, int slot, HostBuffer &out) {
-        check_seq(seq, "export_small_snapshot");
-        export_small_snapshot(slot, out);
-    }
-    virtual void resume_small(int seq, const HostBuffer &small, int64_t n) {
-        check_seq(seq, "resume_small");
-        resume_small(small, n);
-    }
-    // Eviction of a paged entry: the pages go back to the pool they came from (RAM returns; that parked
-    // generation's addresses stay spent, like every released generation's).
-    virtual void release_parked(int64_t parked_id) {
-        (void)parked_id;
-        STRIX_CHECK(false, "LmBackend::release_parked: this backend (", describe(), ") has no paged states");
-    }
-    // Room for one more park: the shared parked budget has a generation left AND this slot has the next
-    // generation a park advances its cursor into. The save path asks to CHOOSE its route (park vs the host
-    // copy) - the exhaustion refusal inside park_snapshot is atomic but is an error, and an error message is
-    // not a control signal. False from backends without a paged seam, and past either budget.
-    virtual bool park_budget_left() const { return false; }
-    virtual bool park_budget_left(int seq) const {
-        check_seq(seq, "park_budget_left");
-        return park_budget_left();
-    }
-    // The seq-checked forms (how the engine's per-sequence view reaches them, as with the calls above).
-    virtual PagedSnapshot park_snapshot(int seq, int slot) {
-        check_seq(seq, "park_snapshot");
-        return park_snapshot(slot);
-    }
-    virtual void resume_paged(int seq, const HostBuffer &small, const PagedState &paged, int64_t n) {
-        check_seq(seq, "resume_paged");
-        resume_paged(small, paged, n);
-    }
-    virtual void release_parked(int seq, int64_t parked_id) {
-        check_seq(seq, "release_parked");
-        release_parked(parked_id);
-    }
     // What a saved state fits: model, weights, layout, activation dtype (PromptCache refuses others).
     virtual std::string state_fingerprint() const = 0;
     virtual std::string describe() const = 0;  // for /health and logs
@@ -690,6 +632,7 @@ struct GenerationResult {
     double mtp_draft_ms = 0;
     // Suffix drafts (serve/suffix_draft.hpp): also counted in mtp_drafted_tokens / mtp_accepted_tokens.
     int64_t suffix_rounds = 0, suffix_drafted_tokens = 0, suffix_accepted_tokens = 0;
+    int64_t suffix_line_rounds = 0;  // of suffix_rounds: the chain was a source line under a line prefix
     int64_t mtp_reject_at[kMtpMaxDraft] = {};  // rollbacks by drafts j accepted before the rejected one (last: j >= 3)
     double queue_ms = 0, prompt_ms = 0, decode_ms = 0;
     // From the submit to the end of the prefill (the first token's logits are ready) / to the response's end.
@@ -710,6 +653,9 @@ struct GenerationResult {
     TailRule cut_tail = TailRule::Finished;
     bool cut_tail_certain = false;  // and a shape no answer ends on, not the guard's bet about a comma
     int64_t malformed_tool_calls = 0;  // streamed calls that went out but weren't well-formed (OutputParser)
+    // The stop string that ended the answer (OutputParser::stop_sequence); empty when none did - finish_reason stop
+    // is then the end-of-turn token.
+    std::string stop_sequence;
     BackendStats backend;  // this request's share (wait_max: the longest wait of the session so far)
     bool thinking_budget_hit = false;  // the engine closed the think block (kThinkingStop was fed)
     int64_t think_nudges = 0;          // thinking nudges fed (serve/think_nudge.hpp)
@@ -1008,8 +954,11 @@ public:
     void set_mtp_hw_profile(const MtpHardwareProfile &p) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_hw_profile = p; }
 
     struct HwLatencyReport {
-        double verify_ms[16]{};
-        uint64_t verify_counts[16]{};
+        // Verify rows seen: T = k + 1 for k drafts, and a full mtp-draft=15 chain verifies 16 rows. 25 matches the
+        // backend's max_verify_rows (kMaxLogits = 24) so the histogram never drops a real run.
+        static constexpr int kRows = 25;
+        double verify_ms[kRows]{};
+        uint64_t verify_counts[kRows]{};
         double draft_ms = 0.0;
         uint64_t draft_count = 0;
     };
@@ -1058,6 +1007,7 @@ private:
         std::string fatal_pending;    // set by run()'s handler (the slot's thread only)
         bool needs_reset = false;     // the worker's guard saw an error escape the request path: reset before the
                                       // next job (the slot's thread only) - an unclean state must not carry over
+        bool evict_requested = false; // another slot needs KV pages from the pool; under mu_
         bool in_turn = false;         // currently executing a turn (post-queue prefill + decode); under mu_
         bool in_prefill = false;      // currently in prefill phase (begin_turn -> begin_decode/end_turn); under mu_
         bool in_decode = false;       // currently inside decode loop; under mu_
@@ -1076,6 +1026,7 @@ private:
         SuffixIndex suffix;           // seq's suffix drafting index (the slot's thread only)
         SuffixIndex suffix_lookup;    // stripped-line-number tool_response index (slot's thread only)
         SuffixAcceptance suffix_acc;  // its drafts' acceptance (the slot's thread only)
+        HeadRate suffix_head_rate[SuffixAcceptance::kRegimes]{};  // persistent per-regime head rate (slot's thread only)
     };
     void worker(Slot &sl);
     void run(Job &job, Slot &sl);
@@ -1100,7 +1051,8 @@ private:
     // Sets the backend up to prefill from the returned position: the longest reusable prefix among the live state,
     // the two snapshot slots and the prompt cache (restoring / importing / resetting as needed). src: where the
     // state came from (ResumeSource) - the live session, a VRAM snapshot, a prompt cache tier, or nothing.
-    int64_t resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t id, int &src);
+    int64_t resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t id, int &src, bool allow_shared = true);
+    bool ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot = false);
     // Logs where the prompt left the state it shared the most with (the live session before resume_point, or a
     // prompt cache entry) when that cost >= kResumeLossReportTokens of prefill (serve/resume_loss.hpp).
     // Writes the finished request's tokens and MTP steps to options_.capture_dir (serve/capture.hpp); logs, never
@@ -1108,20 +1060,11 @@ private:
     void capture(Slot &sl, const GenerationRequest &req, const std::vector<CaptureStep> &steps, const std::string &reason);
     void report_resume_loss(const std::vector<int32_t> &prompt, int64_t start, int64_t live_common, int64_t live_n,
                             int64_t id);
-    // Hand back the parked records the prompt cache has retired. Giving pages back is HIP work on the session
-    // that carved them, so the cache - host-only - only lists the ids (PromptCache::take_retired) and the
-    // engine drains them on a worker, through the arbiter like any other device work. At the start of a
-    // request (so its K/V growth can use that RAM) and again after its saves.
-    void drain_parked(Slot &sl);
-    // One prompt-cache save of the slot's snapshot `slot` at n (tokens[0, n) its key): the park route for a whole
-    // Turn, else the host copy. hold_turn: a Turn the park route would take is held in the slot instead
-    // (Slot::pending) - the request-end save; flush_pending_turn passes false. True when an entry was put.
+    // One prompt-cache save of the slot's snapshot `slot` at n (tokens[0, n) its key).
+    // hold_turn: a Turn is held in the slot instead (Slot::pending) - the request-end save; flush_pending_turn passes false. True when an entry was put.
     bool save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, PromptCache::Kind kind, const char *what,
                     bool one_shot, int64_t req_id, bool hold_turn, bool allow_park = true);
-    // Resume points (PromptCache "Resume points"): on when the cache keeps them and the backend has small states.
     bool points_on(const Slot &sl) const;
-    // One resume point: the small half of the slot's snapshot `slot` at n (tokens[0, n) its key) into the cache.
-    // Skipped (logged) when the snapshot is not there or no longer valid, or the RAM rule has no room. True if put.
     bool save_point(Slot &sl, const int32_t *tokens, int slot, int64_t n, const char *what, int64_t req_id);
     // Parks the held Turn into the prompt cache (why: for the log) - before another conversation takes the slot,
     // and at shutdown. A failure loses that entry and resets the slot; it never fails the caller's request.
@@ -1142,6 +1085,7 @@ private:
     const std::vector<int32_t> nudge_nl_[2];    // "\n\n" + kThinkNudge1 / 2, when boundary_wait fires off a newline
     const std::vector<int32_t> think_close_;    // kThinkCloseBeforeCall, tokenized
     const int32_t call_begin_;                  // <tool_call>
+    std::vector<uint8_t> ends_line_;            // [token]: its bytes end in a newline (suffix drafting's line cursor)
     std::unique_ptr<GpuArbiter> arbiter_;  // several slots only
     std::vector<std::unique_ptr<Slot>> slots_;
     mutable std::mutex mu_;
@@ -1152,7 +1096,6 @@ private:
     std::condition_variable cv_;
     std::deque<Job> queue_;
     bool stop_ = false;
-    bool drain_wanted_ = false;  // the prompt cache's retired hook fired: an idle worker drains (under mu_)
     std::string fatal_;  // the GpuFatalError's text once one was thrown; under mu_
     EngineStats stats_;
     int64_t active_turns_ = 0, active_decodes_ = 0;

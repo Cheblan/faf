@@ -62,7 +62,7 @@ The engine **never silently ignores unknown or invalid configuration options**. 
 | `port` | `Int` | `1` to `65535` | `5300` | TCP port for HTTP/REST and WebSocket endpoints. |
 | `model-id` | `Text` | Any non-empty string | `qwen3.8-flash-next` | Model identifier string reported by `/v1/models` and completion responses. |
 | `model-aliases` | `TextOrOff` | Comma-separated strings, `off` | `off` | Additional model aliases for `/v1/models` to ensure client compatibility (e.g. `gpt-4o,qwen-turbo`). |
-| `api-key` | `TextOrOff` | Secret token string, `off` | `off` | Optional Bearer API key required for client requests. `off` disables authentication. |
+| `api-key` | `TextOrOff` | Secret token string, `off` | `off` | Optional API key required for client requests, sent as `Authorization: Bearer <key>` or `x-api-key: <key>` (the Anthropic clients' header). `off` disables authentication. |
 | `request-read-timeout-s` | `Int` | `1` to `3600` | `30` | Maximum socket idle time (seconds) while request body is streaming before aborting with HTTP 408. |
 | `log-level` | `Text` | `error`, `warn`, `info`, `debug` | `info` | Logging verbosity: `error`, `warn`, `info` (startup summary, the settings that differ from their defaults, and one `start` + one `done` line per request), or `debug` (adds every setting, the memory breakdown, and each request's routing / resume / sampling / MTP / suffix / PLE / cache detail lines). See 2.2.1. |
 | `log-format` | `Text` | `text`, `json` | `text` | Log line format: `text` (under systemd the journal's `<N>` priority prefix; run by hand a timestamp and an `INF`/`WRN`/`ERR`/`DBG` tag, colored on a terminal unless `NO_COLOR` is set) or `json` (one object per line for log aggregators). See 2.2.1. |
@@ -112,7 +112,7 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
-| `chunk` | `Int` | `1` to `16384` | `4096` | Solo prefill quantum in tokens. Matches the RDNA 3.5 compute saturation knee (40 CUs / 20 WGPs), maximizing GEMM bandwidth. |
+| `chunk` | `Int` | `1` to `16384` | `8192` | Solo prefill quantum in tokens. Matches the RDNA 3.5 compute saturation knee (40 CUs / 20 WGPs), maximizing GEMM bandwidth. |
 | `chunk-shared` | `Int` | `0` to `16384` | `1024` | Prefill quantum used when another slot is actively decoding. Prevents inter-token latency (ITL) freezes on active agent turns while maintaining high MoE expert saturation. `0` = always full chunk. |
 | `prefill-yield` | `Int` | `1` to `16` | `2` | Number of decode verify batches executed between exclusive `chunk-shared` prefill chunks while other slots are actively decoding (`1` = yield after every decode batch, `2` = higher prefill throughput with bounded ITL). |
 
@@ -208,6 +208,7 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `thinking` | `OnOff` | `on`, `off` | `on` | Enables reasoning output blocks (`<think>...</think>`) for requests that do not specify thinking parameters. |
+| `chat-template` | `Text` | `flash-next`, `qwen4` | `flash-next` | The chat template requests render with. `flash-next`: Qwen3.8-Flash-Next's `chat_template.jinja` - effort `xhigh` / `medium` / `low`, default `xhigh`, `high` renders as `xhigh`. `qwen4`: Qwen4-35B-A3B's own `chat_template.jinja` (the pack ships it) - effort `xhigh` / `high` / `low`, default `high`, each rendered as the one line "Reasoning effort is set to <effort>."; its own tools preamble, a request's system message as a second system block, and tool results on the `tool` channel. Pick the pack's own template; the default keeps the 1.7.1 rendering of every pack. |
 | `thinking-cap` | `Int` | `0` to `1048576` | `0` | Upper bound on generated thinking tokens (`0` = unconstrained). Forces reasoning termination and triggers answer generation. |
 | `thinking-cap-grace` | `Int` | `0` to `65536` | `256` | Token grace period past `thinking-cap` allowing the model to finish its active sentence before closing the block. `0` = hard stop at the cap. |
 | `think-nudge` | `OnOff` | `on`, `off` | `on` | Loop detection heuristic. Detects repetitive reasoning patterns and nudges the model to commit to a decision. |
@@ -217,7 +218,7 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 | `think-end-guard` | `OnOff` | `on`, `off` | `on` | Prevents turn finalization if `<think>` or `<tool_call>` blocks remain open. |
 | `text-end-guard` | `OnOff` | `on`, `off` | `on` | Prevents turn finalization *in the answer text* while the message could not have ended there: the last line is a heading at a level the answer already used (`### 7` after `### 1.` to `### 6.` - but not `#### 18`, which is how a GSM8K answer ends), an inline code span or a ```` ``` ```` block left open (spans and headings are counted on the parser's line rather than on the 512-byte tail window - a finished answer's last line measured up to 1855 bytes, and the window's half-line misread a closed span as an open one on 11 of 632 real turns, and judged the same answer twice by how it was cut into tokens), the line ends on `,` `:` `(` `[` `{` (not `;`: `free(p);` is a finished answer), or the answer ends on a tool call it **wrote out instead of making** (`<tool_call>` + `<function=`, closed or not, as the last thing it wrote: the tool never ran and the model is still waiting for its result. Naming the tags in a sentence, or showing a call inside a ```` ``` ```` block, is an answer about calls and stays finished. Denied its end of turn the model writes nothing new - it wants a result, not more prose - so the turn is labelled as well: `written_tool_call: true` in the `strix` extension, `strix_agg_written_tool_calls_total` in `/metrics`, and a warning line in the log. Every answer also carries the shape it was handed over on when that shape is one the rules refuse: `strix.cut_tail` = `span` / `fence` / `hashes` / `call` / `punctuation` / `heading`, with `cut_tail_certain: true` when no length would excuse it, counted as `strix_agg_cut_tails_total{tail="span"}` - the case the guard cannot reach is a turn that spent its budget or was cut by the provider, which never offers an end of turn to veto, so a client that can send a turn has to be told in words. It arms from 256 characters of answer - or from 16 for a shape no prose ever ends on (an open ``` block, an inline span left open, a run of hashes, a written-out call): measured on 2188 short answers from the local logs, not one legitimate one ended on such a shape, and the single one that did was the turn the guard let end at 29 characters inside a code span because of the floor. A `:` tail stays at 256 because 1598 of those short answers ended on one before a tool call, which is a finished intent. It vetoes at most 4 times a turn, grants a second veto only when the text grew since the last one, and never runs under a `response_format` grammar - because a model denied its end of turn writes its next-best token, which was measured to be a stray fence, a stray `}`, or its own last line twelve times over. Counts up as `strix_agg_text_end_blocked_total` in `/metrics` and `text_end_blocked` in a response's `strix` extension, which a streamed turn carries in its last chunk (measured: a veto fires on a streamed answer too). The whole decision - tail, floor, veto - is `Engine::text_end_guard()`, and `tools/check_text_end_guard.cpp` runs 53 answers through the real parser and the real guard in three feedings each: host only, no GPU, no model weights, seconds (`check_text_end_guard <tokenizer.json>`). |
 | `think-close-on-call` | `OnOff` | `on`, `off` | `on` | Automatically injects `</think>` before an opened `<tool_call>` if the model initiates a call inside reasoning. |
-| `literal-tags` | `OnOff` | `on`, `off` | `on` | Treats tag strings as literal text unless immediately preceded by a newline (guards against hallucinated formatting tags). **Set `off` for `Qwen4-35B-A3B`**, which natively emits `</think><tool_call>` without a leading newline. |
+| `literal-tags` | `AutoOnOff` | `auto`, `on`, `off` | `auto` | Treats tag strings as literal text unless immediately preceded by a newline (guards against hallucinated formatting tags). `auto` picks per model: `off` on `Qwen4-35B-A3B` (it natively emits `</think><tool_call>` without a leading newline), `on` on `Qwen 3.8 Flash Next`. |
 | `uncensor` | `OnOff` | `on`, `off` | `off` | Runtime refusal-direction projection. Loads `uncensor_spec.json` + `uncensor_direction.st` from the model directory, else falls back to `presets/qwen-uncensor-think/` (Qwen 3.8 Flash Next) or `presets/qwen4-35b-a3b-uncensor/` (Qwen4-35B-A3B). |
 
 ---
@@ -254,7 +255,7 @@ kv-cache = q8
 rope-yarn-factor = 1
 
 # --- Prefill Scheduling (Pareto Saturation Knee) ---
-chunk = 4096
+chunk = 8192
 chunk-shared = 1024
 
 # --- Compute Precision ---
@@ -270,7 +271,7 @@ suffix-min-match = 4
 mtp-margin = 1.5
 mtp-escalating-margin = on
 mtp-margin-slope = 0.08
-mtp-gate-rule = margin
+mtp-gate-rule = cost
 sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
@@ -303,7 +304,7 @@ thinking-cap-grace = 256
 think-nudge = on
 think-end-guard = on
 text-end-guard = on             # no stop in the answer text at a heading / open code span / a comma
-literal-tags = off              # Qwen4-35B-A3B natively emits '</think><tool_call>' without a leading newline
+literal-tags = auto             # off on Qwen4-35B-A3B (natively emits '</think><tool_call>' without a newline), on on Flash Next
 think-close-on-call = on
 think-nudge-rate = 0.25
 think-nudge-min-tokens = 3072
@@ -343,7 +344,7 @@ kv-cache = q8
 rope-yarn-factor = 1
 
 # --- Prefill Scheduling (Pareto Saturation Knee) ---
-chunk = 4096
+chunk = 8192
 chunk-shared = 1024
 
 # --- Compute Precision ---
@@ -359,7 +360,7 @@ suffix-min-match = 4
 mtp-margin = 1.5
 mtp-escalating-margin = on
 mtp-margin-slope = 0.08
-mtp-gate-rule = margin
+mtp-gate-rule = cost
 sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
@@ -392,7 +393,7 @@ thinking-cap-grace = 256
 think-nudge = on
 think-end-guard = on
 text-end-guard = on
-literal-tags = on
+literal-tags = auto
 think-close-on-call = on
 think-nudge-rate = 0.25
 think-nudge-min-tokens = 3072
@@ -495,17 +496,28 @@ Live decode audits show `TVD_mean ≈ 9.2e-8 .. 1.14e-7` and `KLD_mean ≈ 1.4e-
 Agentic coding turns re-emit long spans that already sit in the context: file contents being edited, diff context lines, tool-call arguments, paths, identifiers, quoted error text. The chained MTP head saturates at ~2.1–2.4 tokens per verify on such spans because its acceptance collapses after step 0. Suffix drafting adds a second, model-free drafter that is near-free on the host (`serve/suffix_draft.hpp`):
 
 1. **Index (`SuffixIndex`):** LZ77-style hash chains over the slot's token history (prompt + output). Every position is filed under the hash of the 3-gram ending there; a lookup walks at most 48 candidates newest-first and keeps the longest true backward match (up to 64 tokens). Append is O(1); a new prompt that shares a prefix with the slot's previous state re-syncs in O(changed tokens). Memory: 8 bytes per token + a 4 MiB head table per slot. `lookup_view` also strips leading line-number prefixes (e.g. `123: ` or `123| `) when matching so `edit`/`apply_patch` turns still hit long suffix chains against `read_file` output.
-2. **Agreement check:** the MTP head still drafts step 0 (~0.9 ms). If its token equals the suffix continuation's first token, the continuation becomes the verify chain and the remaining head steps are skipped. If they disagree, the step continues as a normal MTP step, so suffix drafting only ever replaces a chain the head itself agreed to start.
-3. **Length (`SuffixAcceptance::best_len`):** k maximizes `E(k) / cost(k + 1)`, where `E(k) = (1 - a^(k+1)) / (1 - a)` and `cost` is the calibrated solo verify curve plus one draft step. The verify curve carries the MoE expert-union growth (SpecDec++ arXiv 2405.19715, MoESD arXiv 2505.19645), and the acceptance `a` is a per-slot, decayed Beta estimate keyed by match-length bucket and by regime (greedy or sampled). The suffix chain is taken only when that rate beats the head's running `ema_E / ema_T`.
+2. **Agreement check:** the MTP head still drafts step 0 (~0.9 ms). If its token equals the suffix continuation's first token and the chain's expected rate beats the head's (item 3), the continuation becomes the verify chain and the remaining head steps are skipped. If they disagree, the step continues as a normal MTP step, so suffix drafting only ever replaces a chain the head itself agreed to start.
+3. **Length (`SuffixAcceptance::best_len`):** k maximizes `E(k) / cost(k + 1)`, where `E(k) = 1 + p0 + p0·p1 + … + p0·…·p(k-1)` and `cost` is the calibrated solo verify curve plus one draft step. The verify curve carries the MoE expert-union growth (SpecDec++ arXiv 2405.19715, MoESD arXiv 2505.19645). The chances are by position, because a chain is not accepted evenly along its length: `p0` is the head's own draft, `p1` the entry (does the copy follow at all — the weakest position of a short repeat), the rest the run (a copy under way). Entry and run are per-slot, decayed Beta estimates keyed by what proposed the chain (match-length class, or a line prefix — item 5) and by regime (greedy or sampled). A position that starts a line carries one more factor, learned per request: a file written out copies across line ends, while a diff starts every line with a mark of its own, so a chain there is cut at the line end. The suffix chain is taken only when its rate beats the head's (`HeadRate`): tokens per ms over the request's rounds in which a chain agreed with the head's first draft and was declined, starting from the head's full chain (`mtp-draft` + 1 tokens for their verify and draft steps). Only such a round measures the head, while the declined chain is scored on it as well (item 4), so a request opens with the head and hands a round to a chain where a long repeat proposes it or the head has shown less: with a head that keeps 7 of 8 tokens a round, the chains of short repeats lose that comparison (a 4–9 token repeat's first chain is worth 0.07–0.08 tokens per ms on the 125B's verify curve, the head's round 0.11–0.12), with one that keeps 2 they win it after two to four such rounds.
 4. **Full-information learning (HedgeSpec, arXiv 2510.20064):** under greedy decoding, a suffix chain that agreed with the head but was declined is still scored against the verified tokens. Low-prior buckets therefore keep learning without exploration rounds.
+5. **Line prefix:** a line written with other bytes in front of its source line (a unified diff's ` `, `-` or `+`, a quote's `> `, a deeper indent) starts with different tokens than the source, so no repeat is found until the line is half written. The engine keeps a line cursor: once an output line ends like a source line (the lookup view's, else one in the prompt), the source line after it is due. When the head's step-0 draft, together with the line's first tokens (at most 4), reads as up to 8 inserted ASCII bytes followed by the first bytes of that line (or of the one before it — a `+` line rewriting the line its `-` line just copied) and confirms a non-blank byte of it, the source line is retokenized behind the inserted bytes and becomes the chain. It is a class of its own in `SuffixAcceptance`.
 
 **Losslessness:** a suffix token is an ordinary draft, so the verify accepts it only when the target's own row picks it (greedy: the argmax; `T > 0`: Leviathan with `q` a point mass on the token). `tools/test_suffix_engine.cpp` runs `Engine`'s real decode loop on a deterministic fake target. It checks that greedy output is identical with suffix drafting on and off, including chains rejected mid-way. `tools/test_suffix_draft.cpp` checks the index against a brute-force search.
 
 **Calibration:** the solo verify grid now spans 1–12 rows, which covers suffix chains up to `suffix-draft-max = 10` and `suffix-min-match = 4`. The calibration cache key gained `+solo12`, so existing `mtp_calib_cache.json` profiles recalibrate once.
 
-**Metrics:** per response, `strix.suffix_rounds`, `strix.suffix_drafted_tokens` and `strix.suffix_accepted_tokens`. Suffix tokens are also counted in `mtp_drafted_tokens` and `mtp_accepted_tokens`. The request log's debug `suffix` line reports the same counts.
+**Metrics:** per response, `strix.suffix_rounds`, `strix.suffix_drafted_tokens`, `strix.suffix_accepted_tokens` and `strix.suffix_line_rounds` (the rounds whose chain came from a line prefix). Suffix tokens are also counted in `mtp_drafted_tokens` and `mtp_accepted_tokens`. The request log's debug `suffix` line reports the same counts.
 
 **A/B:** run the same suite with `suffix-draft = off` and `suffix-draft = on`. For greedy (P1–P6, `prompt-cache = off`), the SHA-256 set must stay identical. Copy-heavy agent turns (editing a file that is in the context, multi-turn tool loops) are where the gain shows; on fresh prose the suffix path rarely engages and the decode loop runs as before.
+
+**Replay bench (no GPU):** `tools/bench_suffix_replay.cpp` runs `Engine`'s real decode loop on recorded agent turns with a fake target that writes the recorded answer and a seeded model of the MTP head (`--head weak | mid | strong`, set to the tokens per decode forward of the published `suffix-draft = off` runs; default `strong`, the heads of 1.7.1), counts the verify forwards by rows and the draft steps, and prices them with the solo verify curve measured on gfx1151 (`--profile`). A turn's time is that of all its decode forwards; `--clock stream` takes the ones between its first and its last streamed chunk instead, which is what `tools/bench_agentic_tools.py` reports as tok/s (a tool call's first chunk is its name: the forward that reaches it is not in the time, its tokens are in the count). Every run checks that the output is the recorded answer and that a second pass repeats the first one's verify shapes. `tools/make_suffix_replay_corpus.py` cuts the turns out of a git history: each changed file as a whole-file `rewrite`, as search/replace `edit` calls, as an `apply_patch` unified diff (`patch`), and as a `fresh` control with nothing to copy from. `tools/make_suffix_replay_suite.py` writes suite B (E1–E11) as turns: the suite's prompts, with answers written to the tool names and token counts of the published runs (the answers themselves are not published), and the short ones in a few forms. It compares drafting policies token-exactly in seconds; it is not a measurement (the head is a model, the costs a table), so a change it favours still needs the gfx1151 A/B above.
+
+```bash
+python3 tools/make_suffix_replay_corpus.py --repo . --out corpus.jsonl
+python3 tools/make_suffix_replay_suite.py --out suite.jsonl                 # E1..E11
+./build/bench_suffix_replay tokenizer.json corpus.jsonl --profile 35b      # or 125b; default variants: mtp, suffix
+./build/bench_suffix_replay tokenizer.json suite.jsonl --cases 1 --clock stream  # per turn, timed as the suite times it
+./build/bench_suffix_replay tokenizer.json suite.jsonl --trace E2-edit           # one turn's forwards
+```
 
 ## 7. LM-Head LoRA (`--lm-head-lora` & `--lm-head-lora-scale`)
 

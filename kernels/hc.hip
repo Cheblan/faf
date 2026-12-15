@@ -198,7 +198,7 @@ __global__ void __launch_bounds__(kThreads)
 // Multi-token hc_mix_down for small verify batches (MT = 2..8): 1 row per wave, KS = 1, grid.y = 1.
 // Loads each W_down chunk once with 1-step software prefetch and shares it across MT tokens in the wave,
 // preserving exact FP32 accumulation & __shfl_xor reduction order of hc_down_kernel (KS = 1).
-template <typename T, int G, int BITS, int MT, bool P16 = false>
+template <typename T, int G, int BITS, int MT, bool P16 = false, bool COMPUTE_INV = true>
 __global__ void __launch_bounds__(kThreads)
     hc_down_mt_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, int64_t R, int64_t K,
                       int64_t d, int r, float eps, int64_t Tn, float *h, float *w_in, float *inv) {
@@ -212,7 +212,7 @@ __global__ void __launch_bounds__(kThreads)
     const int64_t p = n / 16, rr = n & 15;
 
     float v[MT][kH] = {};
-    float sq_acc[MT][kH] = {};
+    float sq_acc[COMPUTE_INV ? MT : 1][COMPUTE_INV ? kH : 1] = {};
 
     uint32_t nwords[BITS];
     float nsc = 0.f, nmn = 0.f;
@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         xsum = dot2(xw[j], kOnePair, xsum);
-                        sq = dot2(xw[j], xw[j], sq);
+                        if constexpr (COMPUTE_INV) sq = dot2(xw[j], xw[j], sq);
                         dot = dot2(xw[j], cp[u * 4 + j], dot);
                     }
                 }
@@ -273,7 +273,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
                 for (int i = 0; i < kChunk; ++i) {
                     xsum += xv[i];
-                    sq = fmaf(xv[i], xv[i], sq);
+                    if constexpr (COMPUTE_INV) sq = fmaf(xv[i], xv[i], sq);
                     dot = fmaf(xv[i], code<BITS>(words, i), dot);
                 }
             }
@@ -282,7 +282,7 @@ __global__ void __launch_bounds__(kThreads)
             for (int s = 0; s < kH; ++s) {
                 if (s == g) {
                     v[tt][s] += pv;
-                    sq_acc[tt][s] += sq;
+                    if constexpr (COMPUTE_INV) sq_acc[tt][s] += sq;
                 }
             }
         }
@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(kThreads)
         for (int s = 0; s < kH; ++s) {
             for (int off = warpSize / 2; off > 0; off >>= 1) {
                 v[tt][s] += __shfl_xor(v[tt][s], off);
-                sq_acc[tt][s] += __shfl_xor(sq_acc[tt][s], off);
+                if constexpr (COMPUTE_INV) sq_acc[tt][s] += __shfl_xor(sq_acc[tt][s], off);
             }
         }
     }
@@ -303,20 +303,65 @@ __global__ void __launch_bounds__(kThreads)
     if (lane == 0) {
         for (int tt = 0; tt < nt; ++tt) {
             const int64_t t = t0 + tt;
-            float iv[kH];
-#pragma unroll
-            for (int s = 0; s < kH; ++s) iv[s] = 1.0f / sqrtf(sq_acc[tt][s] / (float)d + eps);
             float a = 0.f;
+            if constexpr (COMPUTE_INV) {
+                float iv[kH];
 #pragma unroll
-            for (int s = 0; s < kH; ++s) a = fmaf(iv[s], v[tt][s], a);
+                for (int s = 0; s < kH; ++s) iv[s] = 1.0f / sqrtf(sq_acc[tt][s] / (float)d + eps);
+#pragma unroll
+                for (int s = 0; s < kH; ++s) a = fmaf(iv[s], v[tt][s], a);
+                if (n == 0) {
+#pragma unroll
+                    for (int s = 0; s < kH; ++s) inv[t * kH + s] = iv[s];
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < kH; ++s) a = fmaf(inv[t * kH + s], v[tt][s], a);
+            }
             const float z = a / (float)kH;
             if (n < r) h[t * r + n] = z / (1.0f + expf(-z));
             else w_in[t * kH + (n - r)] = 2.0f / (1.0f + expf(-z));
-            if (n == 0) {
-#pragma unroll
-                for (int s = 0; s < kH; ++s) inv[t * kH + s] = iv[s];
-            }
         }
+    }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(32)
+    hc_inv_exact_kernel(const T *x, int64_t K, int64_t d, float eps, float *inv) {
+    const int lane = threadIdx.x;
+    const int64_t t = blockIdx.x;
+    const int64_t nc = K / kChunk;
+    float sq_acc[kH] = {};
+    for (int64_t c = lane; c < nc; c += 32) {
+        const int g = (int)(c * kChunk / d);
+        float sq = 0.f;
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            const uint4 *xp = reinterpret_cast<const uint4 *>(x + t * K + c * kChunk);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint4 xu = xp[u];
+                const uint32_t xw[4] = {xu.x, xu.y, xu.z, xu.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sq = dot2(xw[j], xw[j], sq);
+            }
+        } else {
+            float xv[kChunk];
+            load_x32(x + t * K, c * kChunk, xv);
+#pragma unroll
+            for (int i = 0; i < kChunk; ++i) sq = fmaf(xv[i], xv[i], sq);
+        }
+#pragma unroll
+        for (int s = 0; s < kH; ++s) {
+            if (s == g) sq_acc[s] += sq;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < kH; ++s) {
+        for (int off = 16; off > 0; off >>= 1) sq_acc[s] += __shfl_xor(sq_acc[s], off);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int s = 0; s < kH; ++s) inv[t * kH + s] = 1.0f / sqrtf(sq_acc[s] / (float)d + eps);
     }
 }
 
@@ -453,10 +498,13 @@ __global__ void __launch_bounds__(kThreads)
 int split_k(int64_t) { return 1; }
 int rows_per_wave(int64_t T) { return T == 1 ? 1 : 2; }
 
-// Tokens per block (MT) for hc_mix_up: cap at 2 so grid.y scales on 20 WGPs with minimal VGPR/LDS.
+// Tokens per block (MT) for hc_mix_up: MT <= 2 for T <= 8 keeps grid.y scaling on 20 WGPs with minimal VGPR/LDS;
+// T = 9..16 uses MT = 4, and T >= 17 uses MT = 6 to amortize weight reads across larger batches.
 int tokens_per_block(int64_t T) {
     if (T <= 2) return (int)T;
-    return 2;
+    if (T <= 8) return 2;
+    if (T <= 16) return 4;
+    return 6;
 }
 
 // A weight's arrays whichever format it's in (the kernels take raw pointers + BITS).
@@ -506,20 +554,30 @@ void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, 
     STRIX_CHECK(reinterpret_cast<uintptr_t>(x) % 16 == 0, fn, ": x ", x, " must be 16-byte aligned");
     STRIX_CHECK(std::isfinite(eps) && eps > 0.f, fn, ": eps must be finite and > 0, got ", eps);
     const int waves = kThreads / device_warp_size(kThreads);
-    if (ks_override <= 0 && T >= 1 && T <= 8 && device_warp_size(kThreads) == 32) {
-        const int MT_down = (T == 1) ? 1 : 2;
-        dim3 grid_mt((unsigned)((R + waves - 1) / waves), (unsigned)((T + MT_down - 1) / MT_down)), block_mt(kThreads);
-#define STRIX_HC_DOWN_MT_CALL(TT, G, MTV, P16V)                                                                   \
-    hc_down_mt_kernel<TT, G, BITS, MTV, P16V><<<grid_mt, block_mt, 0, stream>>>(                                 \
+    if (ks_override <= 0 && T >= 1 && device_warp_size(kThreads) == 32) {
+        const int MT_down = (T == 1) ? 1 : (T <= 8 ? 2 : 6);
+        dim3 grid_mt((unsigned)((R + waves - 1) / waves), (unsigned)((T + MT_down - 1) / MT_down)),
+            block_mt(kThreads);
+        if (T >= 9) {
+            if (act == Act::F32)
+                hc_inv_exact_kernel<float><<<(unsigned)T, 32, 0, stream>>>(static_cast<const float *>(x), w.K, d, eps,
+                                                                           inv);
+            else
+                hc_inv_exact_kernel<uint16_t><<<(unsigned)T, 32, 0, stream>>>(static_cast<const uint16_t *>(x), w.K, d,
+                                                                              eps, inv);
+        }
+#define STRIX_HC_DOWN_MT_CALL(TT, G, MTV, P16V, CINV) \
+    hc_down_mt_kernel<TT, G, BITS, MTV, P16V, CINV><<<grid_mt, block_mt, 0, stream>>>( \
         static_cast<const TT *>(x), w.q, w.scale, w.minv, R, w.K, d, (int)r, eps, T, h, w_in, inv)
-#define STRIX_HC_DOWN_MT_DISPATCH(TT, G, P16V)                                                                    \
-    if (T == 1) STRIX_HC_DOWN_MT_CALL(TT, G, 1, P16V);                                                            \
-    else STRIX_HC_DOWN_MT_CALL(TT, G, 2, P16V)
-#define STRIX_HC_DOWN_MT_G(TT, P16V)                                                                              \
-    switch (w.G) {                                                                                                \
-        case 32: STRIX_HC_DOWN_MT_DISPATCH(TT, 32, P16V); break;                                                  \
-        case 64: STRIX_HC_DOWN_MT_DISPATCH(TT, 64, P16V); break;                                                  \
-        default: STRIX_HC_DOWN_MT_DISPATCH(TT, 128, P16V); break;                                                 \
+#define STRIX_HC_DOWN_MT_DISPATCH(TT, G, P16V) \
+    if (T == 1) STRIX_HC_DOWN_MT_CALL(TT, G, 1, P16V, true); \
+    else if (T <= 8) STRIX_HC_DOWN_MT_CALL(TT, G, 2, P16V, true); \
+    else STRIX_HC_DOWN_MT_CALL(TT, G, 6, P16V, false)
+#define STRIX_HC_DOWN_MT_G(TT, P16V) \
+    switch (w.G) { \
+        case 32: STRIX_HC_DOWN_MT_DISPATCH(TT, 32, P16V); break; \
+        case 64: STRIX_HC_DOWN_MT_DISPATCH(TT, 64, P16V); break; \
+        default: STRIX_HC_DOWN_MT_DISPATCH(TT, 128, P16V); break; \
     }
         if (w.layout == WeightLayout::Panel16) {
             if (act == Act::F32) STRIX_HC_DOWN_MT_G(float, true) else STRIX_HC_DOWN_MT_G(uint16_t, true)
