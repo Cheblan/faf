@@ -276,6 +276,12 @@ void test_literal_tags_auto() {
     STRIX_CHECK(refused({"--config", conf}, "literal-tags = bogus\n"), "literal-tags = bogus in a file must be refused");
     STRIX_CHECK(refused({"--config", conf}, "literal-tags = true\n"), "literal-tags = true must be refused");
     STRIX_CHECK(refused({"--literal-tags", "yes"}, ""), "--literal-tags yes must be refused");
+    STRIX_CHECK(d.on("text-end-guard"), "default text-end-guard must be on");
+    {
+        ServerSettings off(fastasfuck_server_options("/tmp/models"));
+        off.load({"--text-end-guard", "off"});
+        STRIX_CHECK(!off.on("text-end-guard"), "--text-end-guard off must set false");
+    }
     STRIX_CHECK(d.usage("fastasfuck_server").find("--literal-tags auto|on|off  (default auto)") != std::string::npos,
                 "--help lists literal-tags as auto|on|off");
 

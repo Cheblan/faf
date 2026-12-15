@@ -392,6 +392,48 @@ int main() {
         std::printf("[PASS] 7. Non-streaming /v1/responses (usage, store:false, generate:false)\n");
     }
 
+    // 8. text-end-guard suppression after tool calls + strix_agg_cut_tails_total /metrics header when span == 0
+    {
+        httplib::Client cli("127.0.0.1", port);
+        // Case A: >256-char preamble ending in ':' followed by a real tool call must not veto or set cut_tail.
+        const std::string long_preamble(280, 'a');
+        be->set_script(tok.encode("thought\n</think>\n\n" + long_preamble +
+                                  ":\n<tool_call>\n<function=ask>\n<parameter=q>\nhi\n</parameter>\n</function>\n</tool_call>"));
+        json::Value req = json::Value::object();
+        req.set("model", json::Value::string("test-model"));
+        req.set("input", json::Value::string("call with colon preamble"));
+        req.set("tools", make_tools());
+        req.set("stream", json::Value::boolean(false));
+        auto res = cli.Post("/v1/responses", req.dump(), "application/json");
+        STRIX_CHECK(res && res->status == 200, "8A HTTP status");
+        json::Value body = json::Value::parse(res->body);
+        const json::Value *strix = body.find("strix");
+        if (strix) {
+            STRIX_CHECK(strix->find("cut_tail") == nullptr, "8A tool-call turn must not set cut_tail");
+            STRIX_CHECK(strix->find("text_end_blocked") == nullptr, "8A tool-call turn must not block end of turn");
+        }
+
+        // Case B: answer cut by max_tokens inside an open fence (cut_tail_span == 0, cut_tail_fence > 0)
+        be->set_script(tok.encode("</think>\n\nHere is a snippet:\n```python\nprint(1)\nprint(2)\nprint(3)\n```\n"));
+        json::Value fence_req = json::Value::object();
+        fence_req.set("model", json::Value::string("test-model"));
+        fence_req.set("input", json::Value::string("cut fence"));
+        fence_req.set("max_output_tokens", json::Value::integer(30));
+        fence_req.set("stream", json::Value::boolean(false));
+        auto fres = cli.Post("/v1/responses", fence_req.dump(), "application/json");
+        STRIX_CHECK(fres && fres->status == 200, "8B HTTP status");
+
+        auto mres = cli.Get("/metrics");
+        STRIX_CHECK(mres && mres->status == 200, "8B /metrics HTTP status");
+        STRIX_CHECK(mres->body.find("# HELP strix_agg_cut_tails_total") != std::string::npos,
+                    "8B /metrics missing # HELP strix_agg_cut_tails_total");
+        STRIX_CHECK(mres->body.find("# TYPE strix_agg_cut_tails_total counter") != std::string::npos,
+                    "8B /metrics missing # TYPE strix_agg_cut_tails_total");
+        STRIX_CHECK(mres->body.find("strix_agg_cut_tails_total{tail=\"fence\"} 1") != std::string::npos,
+                    "8B /metrics missing cut_tails{tail=\"fence\"} 1");
+        std::printf("[PASS] 8. text-end-guard tool-call suppression + /metrics cut_tails header\n");
+    }
+
     server.stop();
     srv_thread.join();
     std::remove(tok_path.c_str());

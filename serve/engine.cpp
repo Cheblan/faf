@@ -1555,7 +1555,8 @@ void Engine::run(Job &job, Slot &sl) {
             // for a result that nothing will send. It is vetoed like any other armed tail - measured: denied its end
             // of turn, it wrote nothing new - and the turn is labelled as well, which is the part a client can act on
             // (res.ends_on_written_call, serve/openai.cpp).
-            if (options_.text_end_guard && !so && parser.in_content()) {
+            if (options_.text_end_guard && !so && parser.in_content() &&
+                parser.tool_calls() == 0 && parser.malformed_calls() == 0) {
                 const TailDecision d = text_end_guard(parser, parser.content_chars(), text_veto_at,
                                                        res.text_end_blocked);
                 if (d.vetoable && ban_tokens(rows, r, end_ids)) {
@@ -2423,11 +2424,12 @@ void Engine::run(Job &job, Slot &sl) {
         // The call the model wrote as prose instead of making, if its answer ends on it: the tool did not run and the
         // model is still waiting for its result. Rescued from the parser's markup watch, which saw the tags where a
         // newline was missing (Config::literal_tags) and kept them as text.
-        res.ends_on_written_call = parser.call_written_as_text() || parser.written_call_open();
+        const bool any_call = parser.tool_calls() > 0 || parser.malformed_calls() > 0;
+        res.ends_on_written_call = !any_call && (parser.call_written_as_text() || parser.written_call_open());
         // How the answer stands as it is handed over, whether or not the guard was allowed to act on it: the same
         // verdict the veto would have used, read once at the end. A turn that spent its budget never samples an end
         // of turn to refuse, so this label is the only thing that tells a client the text has a hole in it.
-        {
+        if (!any_call) {
             const TailVerdict end = ends_where(parser.content_tail(), tail_context_of(parser));
             res.cut_tail = end.finished ? TailRule::Finished : end.rule;
             res.cut_tail_certain = !end.finished && end.certain;

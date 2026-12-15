@@ -2191,15 +2191,18 @@ void HttpServer::routes() {
             {"hashes", (double) s.cut_tail_hashes}, {"call", (double) s.cut_tail_call},
             {"punctuation", (double) s.cut_tail_punctuation}, {"heading", (double) s.cut_tail_heading},
         };
+        bool cut_tail_hdr = false;
         for (size_t k = 0; k < sizeof cut_tails / sizeof *cut_tails; ++k) {
             if (cut_tails[k].second <= 0) continue;
             const std::string lbl = "{tail=\"" + std::string(cut_tails[k].first) + "\"}";
-            if (k == 0)
+            if (!cut_tail_hdr) {
                 metric("strix_agg_cut_tails_total", "counter",
                        "Answers handed over on a tail ends_where refuses, by shape (serve/engine.cpp).",
                        cut_tails[k].second, lbl.c_str());
-            else
+                cut_tail_hdr = true;
+            } else {
                 sample("strix_agg_cut_tails_total", lbl.c_str(), cut_tails[k].second);
+            }
         }
         metric("strix_agg_think_closed_for_call_total", "counter",
                "Think blocks the engine closed ahead of a tool call the model began inside them.",
