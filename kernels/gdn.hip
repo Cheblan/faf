@@ -108,15 +108,15 @@ struct DrParams {
 };
 
 template <typename T>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     delta_rule_kernel(const T *qkv, const float *beta, const float *g, const float *state_in, float *state_out, T *out,
                       DrParams p) {
     constexpr int64_t D = kGdnHeadDim;
     const int64_t col_blocks = D / kDrCols;
     const int64_t h = blockIdx.x / col_blocks, v0 = (blockIdx.x % col_blocks) * kDrCols;
     const int64_t kh = h / (p.Hv / p.Hk);
-    const int tid = threadIdx.x, vl = tid % kDrCols, ks = tid / kDrCols;
-    const int lane = tid % warpSize, wave = tid / warpSize, waves_per_vec = (int)D / warpSize;
+    const int tid = threadIdx.x, vl = tid % kDrCols, ks = strix_uniform_i32(tid / kDrCols);
+    const int lane = tid % warpSize, wave = strix_uniform_i32(tid / warpSize), waves_per_vec = (int)D / warpSize;
 
     __shared__ float qn[D], kn[D];                 // normalized q (scaled) and k of this token
     __shared__ float red_kv[kDrSlices][kDrCols];   // partial S^T k

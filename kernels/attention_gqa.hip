@@ -132,7 +132,11 @@ __device__ inline void unpack<float>(const uint4 &u, float (&f)[4]) {
 // 0..pos (dense, causal).
 // R: the K/V reader (kernels/kv8_math.hpp) - the BF16 / FP32 cache or the 8-bit one.
 template <typename T, bool GATHER, typename R>
-__global__ void attention_partial_kernel(const T *q, int64_t q_ts, int64_t q_hs, R kv,
+__global__ void
+#if defined(__HIP_DEVICE_COMPILE__)
+    __attribute__((target("cumode")))
+#endif
+    attention_partial_kernel(const T *q, int64_t q_ts, int64_t q_hs, R kv,
                                          int64_t Hq, int64_t Hk, int64_t pos0, int64_t kps, float scale,
                                          float *ws, int64_t splits, const int32_t *sel, const int32_t *nsel,
                                          int64_t sel_ld, uint32_t *err) {
@@ -142,7 +146,12 @@ __global__ void attention_partial_kernel(const T *q, int64_t q_ts, int64_t q_hs,
     extern __shared__ float qs_flat[];  // [G][kD], sized at launch
     float(*qs)[kD] = reinterpret_cast<float(*)[kD]>(qs_flat);
     const int G = (int)(Hq / Hk);
-    const int lane = threadIdx.x % warpSize, wv = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int wv = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / warpSize));
+#else
+    const int wv = (int)(threadIdx.x / warpSize);
+#endif
     const int64_t sp = blockIdx.x, kh = blockIdx.y, t = blockIdx.z;
     const int64_t h = kh * G + wv;
     const int64_t pos = pos0 + t;
