@@ -416,6 +416,7 @@ private:
     uint64_t prefault_want_locked() const;  // bytes of the spare to populate now; 0 = none
     uint64_t mem_available() const;
     uint64_t disk_free() const;
+    uint64_t disk_cap_locked() const;
 
     std::string dir_, fingerprint_;
     uint64_t max_bytes_;

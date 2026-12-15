@@ -810,11 +810,15 @@ bool PromptCache::spend_budget_locked(uint64_t bytes, uint64_t reserve) {
     return true;
 }
 
-bool PromptCache::disk_room_locked(uint64_t need, uint64_t last_used) {
+uint64_t PromptCache::disk_cap_locked() const {
     const uint64_t free = disk_free();
-    // The cap: max_bytes, and never less than disk_free_margin left on the filesystem.
     const uint64_t fs_cap = disk_bytes_ + (free > opt_.disk_free_margin ? free - opt_.disk_free_margin : 0);
-    const uint64_t cap = std::min(max_bytes_, fs_cap);
+    return std::min(max_bytes_, fs_cap);
+}
+
+bool PromptCache::disk_room_locked(uint64_t need, uint64_t last_used) {
+    // The cap: max_bytes, and never less than disk_free_margin left on the filesystem.
+    const uint64_t cap = disk_cap_locked();
     if (need > cap) return false;
     // Enough to evict? Only entries used less recently than the one being written count.
     uint64_t evictable = 0;
@@ -987,12 +991,11 @@ void PromptCache::make_room_locked(uint64_t extra, uint64_t avail_in) {
         }
         // The eviction rule: write it, unless the queue, the budget or the disk says no - then it's gone.
         const uint64_t total = write_bytes_locked(*lru);
-        const uint64_t free = disk_free();
-        const uint64_t fs_cap = disk_bytes_ + (free > opt_.disk_free_margin ? free - opt_.disk_free_margin : 0);
+        const uint64_t cap = disk_cap_locked();
         const uint64_t queue_cap = opt_.max_pending_bytes ? opt_.max_pending_bytes
                                                             : std::max(kMaxPendingBytes, 4 * prefault_bytes_);
         const char *no = pending_bytes_ + lru->state_size() > queue_cap ? "queue"
-                         : total > std::min(max_bytes_, fs_cap)               ? "space"
+                         : total > cap                                        ? "space"
                          : !spend_budget_locked(total)                        ? "budget"
                                                                               : nullptr;
         if (no == nullptr) {
@@ -1019,7 +1022,7 @@ void PromptCache::make_room_locked(uint64_t extra, uint64_t avail_in) {
                        " GB queued)";
             else if (no[0] == 's')
                 disk = "no disk room (needs " + fmt_rate(total / 1e9, 1) + " GB, the cap leaves " +
-                       fmt_rate(std::min(max_bytes_, fs_cap) / 1e9, 1) + " GB)";
+                       fmt_rate(cap / 1e9, 1) + " GB)";
             else {
                 const double rate = opt_.write_gib_per_hour * (double)(1ull << 30) / 3600.0;  // bytes per second
                 disk = "the write budget is spent (" + fmt_rate(budget_bytes_ / (double)(1ull << 30), 1) + " of " +
@@ -1073,9 +1076,7 @@ void PromptCache::write_idle_locked(double now) {
             now - e->touched_s < opt_.idle_seconds)
             continue;
         const uint64_t total = write_bytes_locked(*e);
-        const uint64_t free = disk_free();
-        const uint64_t fs_cap = disk_bytes_ + (free > opt_.disk_free_margin ? free - opt_.disk_free_margin : 0);
-        if (total > std::min(max_bytes_, fs_cap) || !spend_budget_locked(total, reserve)) continue;  // keep reserve for evictions
+        if (total > disk_cap_locked() || !spend_budget_locked(total, reserve)) continue;  // keep reserve for evictions
         enqueue_locked(e, Why::Idle);
     }
 }

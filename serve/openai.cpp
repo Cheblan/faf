@@ -1,6 +1,7 @@
 #include "serve/openai.hpp"
 
 #include "common/check.hpp"
+#include "serve/api_json.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,37 +10,14 @@ namespace strix {
 
 namespace {
 
-[[noreturn]] void bad(const std::string &param, const std::string &msg) { throw ApiError(400, msg, param); }
+using api_json::find_field;
+using api_json::get_bool;
+using api_json::get_int;
+using api_json::get_number;
+using api_json::get_string;
 
-// Typed field access that turns a wrong type into a 400 naming the field.
-const json::Value *field(const json::Value &body, const char *name) {
-    const json::Value *v = body.find(name);
-    return v && !v->is_null() ? v : nullptr;
-}
-bool get_bool(const json::Value &v, const char *name) {
-    if (!v.is_bool()) bad(name, std::string("'") + name + "' must be a boolean, got " + json::type_name(v.type()));
-    return v.as_bool(name);
-}
-double get_number(const json::Value &v, const char *name) {
-    if (!v.is_number()) bad(name, std::string("'") + name + "' must be a number, got " + json::type_name(v.type()));
-    return v.as_double(name);
-}
-int64_t get_int(const json::Value &v, const char *name) {
-    if (v.is_number() && !v.is_int()) {
-        const double d = v.as_double(name);
-        if (d == std::floor(d) && std::fabs(d) < 9e15) return (int64_t)d;  // 100.0 is an integer too
-    }
-    if (!v.is_int()) bad(name, std::string("'") + name + "' must be an integer, got " + json::type_name(v.type()));
-    try {
-        return v.as_int(name);
-    } catch (const Error &) {
-        bad(name, std::string("'") + name + "' is out of range");
-    }
-}
-const std::string &get_string(const json::Value &v, const char *name) {
-    if (!v.is_string()) bad(name, std::string("'") + name + "' must be a string, got " + json::type_name(v.type()));
-    return v.as_string(name);
-}
+[[noreturn]] void bad(const std::string &param, const std::string &msg) { throw ApiError(400, msg, param); }
+inline const json::Value *field(const json::Value &body, const char *name) { return find_field(body, name); }
 
 // The level the template renders. Qwen4's has high of its own; Flash-Next's does not, and high is its xhigh.
 // OpenAI clients commonly send "medium"; on Qwen4 (whose grid has no medium rung) it lands on high.
@@ -129,38 +107,8 @@ template <typename R> void parse_common(const json::Value &body, R &r, bool lega
         r.max_tokens = get_int(*mt, "max_tokens");
         if (*r.max_tokens < 1) bad("max_tokens", "'max_tokens' must be >= 1, got " + std::to_string(*r.max_tokens));
     }
-    if (const json::Value *v = field(body, "temperature")) {
-        r.sampling.temperature = get_number(*v, "temperature");
-        r.sampling_asked.push_back("temperature");
-        if (!(r.sampling.temperature >= 0 && r.sampling.temperature <= 2)) bad("temperature", "'temperature' must be in [0, 2]");
-    }
-    if (const json::Value *v = field(body, "top_p")) {
-        r.sampling.top_p = get_number(*v, "top_p");
-        r.sampling_asked.push_back("top_p");
-        if (!(r.sampling.top_p > 0 && r.sampling.top_p <= 1)) bad("top_p", "'top_p' must be in (0, 1]");
-    }
-    if (const json::Value *v = field(body, "top_k")) {
-        r.sampling.top_k = get_int(*v, "top_k");
-        r.sampling_asked.push_back("top_k");
-        if (r.sampling.top_k < 0) bad("top_k", "'top_k' must be >= 0 (0 = off)");
-    }
-    if (const json::Value *v = field(body, "seed"))
-        r.sampling.seed = (uint64_t)get_int(*v, "seed"), r.seeded = true, r.sampling_asked.push_back("seed");
-    if (const json::Value *v = field(body, "min_p")) {
-        r.sampling.min_p = get_number(*v, "min_p");
-        r.sampling_asked.push_back("min_p");
-        if (!(std::isfinite(r.sampling.min_p) && r.sampling.min_p >= 0.0 && r.sampling.min_p <= 1.0))
-            bad("min_p", "'min_p' must be in [0, 1]");
-    }
-    if (const json::Value *v = field(body, "stop")) {
-        if (v->is_string()) r.stop.push_back(v->as_string("stop"));
-        else if (v->is_array())
-            for (const json::Value &s : v->as_array("stop")) r.stop.push_back(get_string(s, "stop"));
-        else bad("stop", "'stop' must be a string or an array of strings");
-        if (r.stop.size() > 16) bad("stop", "at most 16 stop strings");
-        for (const std::string &s : r.stop)
-            if (s.empty()) bad("stop", "stop strings must be non-empty");
-    }
+    api_json::parse_sampling_params(body, r.sampling, &r.seeded, &r.sampling_asked);
+    api_json::parse_stop_strings(body, r.stop);
     if (const json::Value *v = field(body, "n")) {
         const int64_t n = get_int(*v, "n");
         if (n < 1 || n > 16) bad("n", "'n' must be in [1, 16]");
@@ -192,49 +140,7 @@ template <typename R> void parse_common(const json::Value &body, R &r, bool lega
             }
         }
     }
-    if (const json::Value *v = field(body, "presence_penalty")) {
-        r.sampling.presence_penalty = get_number(*v, "presence_penalty");
-        r.sampling_asked.push_back("presence_penalty");
-        if (!(std::isfinite(r.sampling.presence_penalty) && r.sampling.presence_penalty >= -2.0 &&
-              r.sampling.presence_penalty <= 2.0))
-            bad("presence_penalty", "'presence_penalty' must be in [-2, 2]");
-    }
-    if (const json::Value *v = field(body, "frequency_penalty")) {
-        r.sampling.frequency_penalty = get_number(*v, "frequency_penalty");
-        r.sampling_asked.push_back("frequency_penalty");
-        if (!(std::isfinite(r.sampling.frequency_penalty) && r.sampling.frequency_penalty >= -2.0 &&
-              r.sampling.frequency_penalty <= 2.0))
-            bad("frequency_penalty", "'frequency_penalty' must be in [-2, 2]");
-    }
-    if (const json::Value *v = field(body, "repetition_penalty")) {
-        r.sampling.repetition_penalty = get_number(*v, "repetition_penalty");
-        r.sampling_asked.push_back("repetition_penalty");
-        if (!(std::isfinite(r.sampling.repetition_penalty) && r.sampling.repetition_penalty > 0.0 &&
-              r.sampling.repetition_penalty <= 2.0))
-            bad("repetition_penalty", "'repetition_penalty' must be in (0, 2]");
-    }
-    if (const json::Value *v = field(body, "logit_bias"); v && !v->is_null()) {
-        if (!v->is_object()) bad("logit_bias", "'logit_bias' must be an object mapping token ids to biases");
-        std::vector<std::pair<int32_t, float>> entries;
-        for (const auto &[key, value] : v->as_object("logit_bias")) {
-            // A token id in plain decimal: "5", not "05", "+5", "5.0" or " 5" - so two keys never name one token.
-            const bool digits = !key.empty() && key.size() <= 9 &&
-                                std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; }) &&
-                                (key.size() == 1 || key[0] != '0');
-            if (!digits)
-                bad("logit_bias", "'logit_bias' keys must be token ids in decimal (\"1234\"), got \"" +
-                                      key.substr(0, 32) + (key.size() > 32 ? "..." : "") + "\"");
-            const double b = get_number(value, "logit_bias");
-            if (!(std::isfinite(b) && b >= -LogitBias::kMax && b <= LogitBias::kMax))
-                bad("logit_bias", "'logit_bias' of token " + key + " must be in [-100, 100]");
-            if (b != 0) entries.push_back({(int32_t)std::stol(key), (float)b});
-        }
-        std::sort(entries.begin(), entries.end());
-        auto bias = std::make_shared<LogitBias>();
-        for (const auto &[id, b] : entries) bias->id.push_back(id), bias->v.push_back(b);
-        if (!bias->empty()) r.logit_bias = std::move(bias);
-        r.sampling_asked.push_back("logit_bias");
-    }
+    r.logit_bias = api_json::parse_logit_bias(body, &r.sampling_asked);
 }
 
 }  // namespace
@@ -272,22 +178,8 @@ ChatRequest parse_chat_request(const json::Value &body, const SamplingParams &de
                 if (t == "image_url" || t == "image") {
                     if (!vision_enabled)
                         bad(mp, "content part type '" + t + "' is not supported (text only; no vision)");
-                    // The URL: image_url.url (the OpenAI shape; also a bare image_url string) or image (the
-                    // HF shape the template also accepts).
-                    const json::Value *iu = part.find("image_url"), *im = part.find("image");
-                    std::string url;
-                    if (im && im->is_string()) url = im->as_string(mp + ".image");
-                    else if (iu && iu->is_object() && iu->find("url") && iu->find("url")->is_string())
-                        url = iu->find("url")->as_string(mp + ".image_url.url");
-                    else if (iu && iu->is_string())
-                        url = iu->as_string(mp + ".image_url");  // the lax shape some clients send
-                    else
-                        bad(mp, "an " + t + " part needs image_url.url (a data: URL string)");
-                    try {
-                        r.images.push_back(vision::parse_data_url(url, mp));
-                    } catch (const Error &e) {
-                        bad(mp, e.what());
-                    }
+                    const std::string missing = "an " + t + " part needs image_url.url (a data: URL string)";
+                    r.images.push_back(api_json::extract_image_data_url(part, mp, missing.c_str()));
                     continue;
                 }
                 if (t == "video")
@@ -778,13 +670,19 @@ std::string chunk_body(const ResponseMeta &m, const json::Value &delta, const ch
     return b.dump();
 }
 
-std::string usage_chunk_body(const ResponseMeta &m, const GenerationResult &r, bool clamped) {
-    json::Value b = envelope(m, "chat.completion.chunk");
+namespace {
+std::string usage_chunk_impl(const ResponseMeta &m, const GenerationResult &r, bool clamped, const char *obj) {
+    json::Value b = envelope(m, obj);
     b.set("choices", json::Value::array());
     b.set("usage", usage_json(r));
     b.set("timings", timings_json(r));
     b.set("strix", strix_ext(r, clamped, m.thinking));
     return b.dump();
+}
+}  // namespace
+
+std::string usage_chunk_body(const ResponseMeta &m, const GenerationResult &r, bool clamped) {
+    return usage_chunk_impl(m, r, clamped, "chat.completion.chunk");
 }
 
 std::string completion_body_multi(const ResponseMeta &m, const std::vector<ChatChoiceResult> &choices_in,
@@ -863,12 +761,7 @@ std::string text_chunk_body(const ResponseMeta &m, const std::string &text, cons
 }
 
 std::string text_usage_chunk_body(const ResponseMeta &m, const GenerationResult &r, bool clamped) {
-    json::Value b = envelope(m, "text_completion");
-    b.set("choices", json::Value::array());
-    b.set("usage", usage_json(r));
-    b.set("timings", timings_json(r));
-    b.set("strix", strix_ext(r, clamped, m.thinking));
-    return b.dump();
+    return usage_chunk_impl(m, r, clamped, "text_completion");
 }
 
 std::string prompt_progress_chunk_body(const ResponseMeta &m, bool legacy_completions, const PrefillProgress &p) {

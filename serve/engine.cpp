@@ -1641,6 +1641,19 @@ void Engine::run(Job &job, Slot &sl) {
                     carry = -1;
                 }
             }
+            const auto inject_tokens = [&](const std::vector<int32_t> &ids) {
+                const int64_t n = (int64_t)ids.size();
+                for (int32_t id : ids) {
+                    parser.feed(id, events);
+                    if (so) so->feed(id);
+                }
+                if (!events.empty()) sink.on_events(events), events.clear();
+                res.completion_tokens += n;
+                res.fed_tokens += n;
+                logits = sl.be->forward_rows(ids, 1, cands, n_valid, masks_for({}));
+                sl.seq.insert(sl.seq.end(), ids.begin(), ids.end());
+                step(kThinkingStopStep, 0, n);
+            };
             // Thinking budget spent: the engine closes the think block itself (fed, not sampled), then goes on sampling. Never
             // while a carried token waits (flushed just above when due): the injection would be forwarded ahead of it.
             if (carry < 0 && stop_due()) {
@@ -1650,16 +1663,7 @@ void Engine::run(Job &job, Slot &sl) {
                     break;
                 }
                 res.thinking_budget_hit = true;
-                res.fed_tokens += n;
-                for (int32_t id : thinking_stop_) {
-                    parser.feed(id, events);
-                    if (so) so->feed(id);
-                }
-                if (!events.empty()) sink.on_events(events), events.clear();
-                res.completion_tokens += n;
-                logits = sl.be->forward_rows(thinking_stop_, 1, cands, n_valid, masks_for({}));
-                sl.seq.insert(sl.seq.end(), thinking_stop_.begin(), thinking_stop_.end());
-                step(kThinkingStopStep, 0, n);
+                inject_tokens(thinking_stop_);
                 continue;
             }
             // Thinking going in circles: feed a nudge into the think block (never a </think>), then go on sampling.
@@ -1675,17 +1679,8 @@ void Engine::run(Job &job, Slot &sl) {
                             .num("repeat", 100.0 * watch.window_rate(), 0, "%")
                             .num("window", (long long)options_.think_nudge_policy.window)
                             .emit();
-                        for (int32_t t : nt) {
-                            parser.feed(t, events);
-                            if (so) so->feed(t);
-                        }
-                        if (!events.empty()) sink.on_events(events), events.clear();
-                        res.completion_tokens += n;
                         ++res.think_nudges;
-                        res.fed_tokens += n;
-                        logits = sl.be->forward_rows(nt, 1, cands, n_valid, masks_for({}));
-                        sl.seq.insert(sl.seq.end(), nt.begin(), nt.end());
-                        step(kThinkingStopStep, 0, n);
+                        inject_tokens(nt);
                         watch.fired();
                         continue;
                     }
