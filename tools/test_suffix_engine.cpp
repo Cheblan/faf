@@ -10,6 +10,7 @@
 #include "common/check.hpp"
 #include "serve/engine.hpp"
 #include "serve/tokenizer.hpp"
+#include "tools/test_support.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -47,14 +48,13 @@ int32_t target_next(const std::vector<int32_t> &ctx) {
     return kPool0 + (int32_t)(mix(h + 17) % kPoolN);
 }
 
-class FakeBackend : public LmBackend {
+class FakeBackend : public test_support::StubLmBackend {
 public:
     // script: the whole session (prompt + answer) the target writes out, token for token; empty: the copying target.
     // exact_head: the head is never wrong.
     explicit FakeBackend(int64_t vocab, std::vector<int32_t> script = {}, bool exact_head = false)
         : vocab_(vocab), script_(std::move(script)), exact_head_(exact_head) {}
     int64_t capacity() const override { return 1 << 16; }
-    int64_t max_chunk() const override { return 512; }
     int64_t logits_row() const override { return vocab_; }
     int64_t pos() const override { return (int64_t)ctx_.size(); }
     void reset() override { ctx_.clear(), snaps_.clear(); }
@@ -92,7 +92,6 @@ public:
     bool can_restore_snapshot(int slot) const override { return snaps_.count(slot) != 0; }
     void restore_snapshot(int slot) override { ctx_ = snaps_.at(slot); }
     void export_snapshot(int, HostBuffer &, int64_t) override { STRIX_FAIL("FakeBackend: no export"); }
-    uint64_t snapshot_bytes(int, int64_t) const override { return 0; }
     void import_state(const HostBuffer &, int64_t, int64_t) override { STRIX_FAIL("FakeBackend: no import"); }
     std::string state_fingerprint() const override { return "fake"; }
     std::string describe() const override { return "fake copy model"; }

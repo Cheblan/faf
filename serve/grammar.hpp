@@ -79,9 +79,6 @@ public:
     const std::vector<Rule> &rules() const { return rules_; }
     int find_rule(const std::string &name) const;  // -1 if absent
 
-    // One line per rule, `name := a b | c`, bytes as quoted strings or [ranges] - for tests and debugging.
-    std::string dump() const;
-
 private:
     std::vector<Rule> rules_;
     int root_ = -1;

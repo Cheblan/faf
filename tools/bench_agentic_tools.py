@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import statistics
+import sys
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench"))
+from common import compute_sha256, iter_sse_frames
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -288,11 +292,6 @@ def stream_chat(base_url: str, model: str, messages: list[dict], max_tokens: int
     if tool_choice:
         payload["tool_choice"] = tool_choice
 
-    req = urllib.request.Request(
-        f"{base_url}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
     t_start = time.perf_counter()
     t_first = t_last = last_ev_t = None
     itls = []
@@ -306,57 +305,49 @@ def stream_chat(base_url: str, model: str, messages: list[dict], max_tokens: int
     timings = {}  # the server's own clock and counters, in the usage chunk
     strix = {}
 
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
-            now = time.perf_counter()
-            ev = json.loads(data_str)
-            if ev.get("usage"):
-                usage = ev["usage"]
-            timings = ev.get("timings") or timings
-            strix = ev.get("strix") or strix
-            choices = ev.get("choices") or []
-            if not choices:
-                continue
-            delta = choices[0].get("delta") or {}
-            rc = delta.get("reasoning_content")
-            cc = delta.get("content")
-            tc = delta.get("tool_calls")
-            if rc or cc or tc:
-                if t_first is None:
-                    t_first = now
-                elif last_ev_t is not None:
-                    itls.append((now - last_ev_t) * 1000.0)
-                last_ev_t = now
-                t_last = now
+    for ev in iter_sse_frames(base_url, payload, timeout=600.0):
+        now = time.perf_counter()
+        if ev.get("usage"):
+            usage = ev["usage"]
+        timings = ev.get("timings") or timings
+        strix = ev.get("strix") or strix
+        choices = ev.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        rc = delta.get("reasoning_content")
+        cc = delta.get("content")
+        tc = delta.get("tool_calls")
+        if rc or cc or tc:
+            if t_first is None:
+                t_first = now
+            elif last_ev_t is not None:
+                itls.append((now - last_ev_t) * 1000.0)
+            last_ev_t = now
+            t_last = now
 
-            if rc:
-                if t_think_start is None:
-                    t_think_start = now
-                t_think_end = now
-                think_chunks += 1
-                reasoning_parts.append(rc)
-            if cc:
-                content_chunks += 1
-                content_parts.append(cc)
-            if tc:
-                if t_tool_start is None:
-                    t_tool_start = now
-                t_tool_end = now
-                tool_chunks += 1
-                for item in tc:
-                    idx = item.get("index", 0)
-                    fn = item.get("function") or {}
-                    entry = tool_calls_acc.setdefault(idx, {"name": "", "args": []})
-                    if fn.get("name"):
-                        entry["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        entry["args"].append(fn["arguments"])
+        if rc:
+            if t_think_start is None:
+                t_think_start = now
+            t_think_end = now
+            think_chunks += 1
+            reasoning_parts.append(rc)
+        if cc:
+            content_chunks += 1
+            content_parts.append(cc)
+        if tc:
+            if t_tool_start is None:
+                t_tool_start = now
+            t_tool_end = now
+            tool_chunks += 1
+            for item in tc:
+                idx = item.get("index", 0)
+                fn = item.get("function") or {}
+                entry = tool_calls_acc.setdefault(idx, {"name": "", "args": []})
+                if fn.get("name"):
+                    entry["name"] += fn["name"]
+                if fn.get("arguments"):
+                    entry["args"].append(fn["arguments"])
 
     t_end = t_last or time.perf_counter()
     decode_s = max(1e-6, (t_end - t_first)) if t_first else max(1e-6, t_end - t_start)
@@ -369,8 +360,8 @@ def stream_chat(base_url: str, model: str, messages: list[dict], max_tokens: int
     content = "".join(content_parts)
     tools_out = [{"name": v["name"], "arguments": "".join(v["args"])} for _, v in sorted(tool_calls_acc.items())]
     full_blob = json.dumps({"reasoning": reasoning, "content": content, "tools": tools_out}, ensure_ascii=False, sort_keys=True)
-    sha = hashlib.sha256(full_blob.encode("utf-8")).hexdigest()[:16]
-    sha_text = hashlib.sha256((reasoning + content).encode("utf-8")).hexdigest()[:16]
+    sha = compute_sha256(full_blob)[:16]
+    sha_text = compute_sha256(reasoning + content)[:16]
 
     think_dt = (t_think_end - t_think_start) if (t_think_start and t_think_end and t_think_end > t_think_start) else 0.0
     tool_dt = (t_tool_end - t_tool_start) if (t_tool_start and t_tool_end and t_tool_end > t_tool_start) else 0.0

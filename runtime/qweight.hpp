@@ -223,15 +223,6 @@ inline void linear_qw_wmma(const void *x, const QWeightView &w, void *y, int64_t
 
 // MoE experts stacked [E*N, K] in Q4, Q5 or Q8 (the expert kernels' formats; kernels/linear_q4.hpp, linear_q8.hpp,
 // moe_grouped.hpp).
-inline void linear_qw_experts_gather(const void *x, const QWeightView &w, int64_t E, const int32_t *ids, int64_t M,
-                                     int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream) {
-    switch (w.bits) {
-        case 4: linear_q4_experts_gather(x, w.q4, E, ids, M, A, y, act, err, stream); return;
-        case 5: linear_q5_experts_gather(x, w.q5, E, ids, M, A, y, act, err, stream); return;
-        case 8: linear_q8_experts_gather(x, w.q8, E, ids, M, A, y, act, err, stream); return;
-        default: STRIX_FAIL("linear_qw_experts_gather: experts have ", w.bits, " bits, expected 4, 5 or 8");
-    }
-}
 // The gather with the SwiGLU in its epilogue: w's expert rows [gate | up], h [M, A, N/2] (bit-identical to the
 // gather then kernels::swiglu).
 inline void linear_qw_experts_gather_swiglu(const void *x, const QWeightView &w, int64_t E, const int32_t *ids,

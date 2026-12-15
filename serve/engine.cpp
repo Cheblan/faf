@@ -32,38 +32,7 @@ struct HwLatencyStats {
 static HwLatencyStats g_hw_stats;
 
 
-// Measured hardware latency profile on AMD Strix Halo (gfx1151, Qwen 3.8-Flash-Next in ms).
-// In-engine steady_clock measurements:
-// T = 1: 26.69 ms, T = 2: 32.12 ms, T = 3: 36.62 ms, T = 4: 41.28 ms,
-// T = 5: 45.91 ms, T = 6: 48.33 ms (Grouped WMMA MoE active), T = 7: 53.54 ms, T = 8: 57.94 ms
-// Measured hardware latency profile on AMD Strix Halo (gfx1151, Qwen 3.8-Flash-Next in ms).
-// Refreshed live steady_clock measurements with Q6-hybrid weights:
-// T = 1: 26.28 ms, T = 2: 31.30 ms, T = 3: 35.91 ms, T = 4: 40.70 ms,
-// T = 5: 45.87 ms, T = 6: 47.06 ms (Grouped WMMA MoE active), T = 7: 51.30 ms, T = 8: 55.34 ms
-static constexpr float kVerifyLatencyMs[] = {
-    0.0f,     // T = 0
-    26.28f,   // T = 1
-    31.30f,   // T = 2
-    35.91f,   // T = 3
-    40.70f,   // T = 4
-    45.87f,   // T = 5
-    47.06f,   // T = 6
-    51.30f,   // T = 7
-    55.34f    // T = 8
-};
 static constexpr float kDefaultMtpDraftStepMs = 1.64f;
-
-inline float get_verify_cost(int64_t T, const MtpHardwareProfile *prof = nullptr, bool is_solo = false) {
-    if (prof && (prof->verify_latencies.size() > 1 || prof->solo_verify_latencies.size() > 1)) {
-        return prof->get_verify_cost(T, is_solo);
-    }
-    if (T < 0) return 0.0f;
-    constexpr size_t N = sizeof(kVerifyLatencyMs) / sizeof(kVerifyLatencyMs[0]);
-    if (T < (int64_t)N) {
-        return kVerifyLatencyMs[T];
-    }
-    return kVerifyLatencyMs[N - 1] + (float)(T - (int64_t)(N - 1)) * 4.3f;
-}
 }  // namespace
 
 
@@ -146,16 +115,6 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     arbiter_ = std::make_unique<GpuArbiter>(be_);
     arbiter_->set_hw_profile(&options_.mtp_hw_profile);
     arbiter_->set_prefill_yield_batches(options_.prefill_yield_batches);
-    be_.set_on_slot_evicted([this](int k) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (k >= 0 && (size_t)k < slots_.size()) {
-            slots_[(size_t)k]->seq.clear();
-            slots_[(size_t)k]->turn_pos = 0;
-            stats_.slot_live_tokens[(size_t)k] = 0;
-            stats_.live_tokens = 0;
-            for (int64_t v : stats_.slot_live_tokens) stats_.live_tokens += v;
-        }
-    });
     for (int k = 0; k < n; ++k) {
         auto sl = std::make_unique<Slot>();
         sl->index = k;
@@ -187,15 +146,6 @@ Engine::~Engine() {
         r.finish_reason = "error", r.error = "server shutting down";
         deliver(j, r);  // never through a destructor, whatever the sink does
     }
-    // Held Turns go to the cache first (parked), so the shutdown flush writes them like any RAM entry - a held
-    // Turn is the newest state of its conversation. The workers are joined: this thread is the slots' only user.
-    if (cache_)
-        for (auto &sl : slots_)
-            try {
-                flush_pending_turn(*sl, "the server stops");
-            } catch (const std::exception &ex) {
-                slog(LogLevel::Error, "engine shutdown: slot %d's held Turn: %s", sl->index, ex.what());
-            }
 }
 
 void Engine::submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink) {
@@ -246,32 +196,15 @@ void Engine::dispatch_locked() {
         // A prompt that continues a busy slot's running request (its whole prompt a prefix: the client's next turn,
         // sent as soon as the reply streamed while the slot still saves its cache) waits for that slot - on another
         // slot it would re-prefill from the prompt cache at best.
-        // A rewrite of an old message (PromptCache "Resume points"): the slot still holding the conversation's
-        // previous version resumes at the last point before the edit over its own K/V - on any other slot the
-        // point needs that state loaded first, or finds nothing. Only past what the cache's entries give anyway.
-        const int64_t cache_best =
-            cache_ && cache_->options().max_points > 0 ? cache_->best(key, (int64_t)key.size() - 1) : 0;
-        // The point a slot's state (its tokens) would give this prompt, past cache_best; 0 = none.
-        const auto point_on = [&](const Slot &sl, const std::vector<int32_t> &held) -> int64_t {
-            if (!points_on(sl) || held.empty()) return 0;
-            int64_t c = 0;
-            while (c < (int64_t)held.size() && c < (int64_t)key.size() && held[(size_t)c] == key[(size_t)c]) ++c;
-            const int64_t k = c > 0 ? cache_->best_point(key, std::min(c, (int64_t)key.size() - 1)) : 0;
-            return k > cache_best ? k : 0;
-        };
+        // A rewrite of an old message: re-attach to the busy slot still holding/exporting its user_pos snapshot.
         if (slots_.size() > 1) {
             const Slot *mine = nullptr;
-            int64_t mine_point = 0;
             bool mine_user = false;
             for (const auto &sl : slots_) {
                 const std::vector<int32_t> &rk = sl->running_key;
                 if (sl->busy && !rk.empty() && rk.size() < key.size() && std::equal(rk.begin(), rk.end(), key.begin()))
-                    mine = sl.get(), mine_point = 0;
+                    mine = sl.get();
             }
-            // A rewrite of the last user message while its slot still exports the states (the response is out,
-            // the RAM entries are not): that slot's kUserSlot snapshot at user_pos is where the rewrite resumes,
-            // and its export is what the next turn must not miss. Only while exporting: a sidebar fork that
-            // arrives mid-decode takes another slot rather than hold the queue for the whole reply.
             if (mine == nullptr)
                 for (const auto &sl : slots_) {
                     const std::vector<int32_t> &rk = sl->running_key;
@@ -280,34 +213,22 @@ void Engine::dispatch_locked() {
                     while (c < (int64_t)rk.size() && c < (int64_t)key.size() && rk[(size_t)c] == key[(size_t)c]) ++c;
                     if (c >= sl->user_pos && c < (int64_t)rk.size()) { mine = sl.get(), mine_user = true; break; }
                 }
-            // The same for a rewrite: the busy slot running this conversation's previous version (a client sends
-            // the edited history right after the reply, while that slot still saves its states) holds the K/V a
-            // point lies on - elsewhere the point needs an entry loaded, or finds none (a held Turn stays live).
-            if (mine == nullptr)
-                for (const auto &sl : slots_)
-                    if (sl->busy && !sl->running_key.empty())
-                        if (const int64_t k = point_on(*sl, sl->running_key); k > mine_point) mine = sl.get(), mine_point = k;
             if (mine != nullptr) {
                 if (held_logged_ != req.id) {
                     held_logged_ = req.id;
-                    // why: rewrite (a resume point on that slot's K/V, at=its position), rewrite-user (the last user
-                    // message rewritten while that slot saves its states, at=its user-turn snapshot), continues
-                    // (the conversation still running there, at=its tokens).
                     LogEvent(LogLevel::Info, "wait", req.id, -1)
                         .num("for_slot", (long long)mine->index)
                         .num("behind", (long long)mine->running_id)
-                        .word("why", mine_point > 0 ? "rewrite" : mine_user ? "rewrite-user" : "continues")
-                        .num("at", mine_point > 0 ? mine_point
-                                   : mine_user    ? mine->user_pos
-                                                  : (long long)mine->running_key.size())
+                        .word("why", mine_user ? "rewrite-user" : "continues")
+                        .num("at", mine_user ? mine->user_pos : (long long)mine->running_key.size())
                         .emit();
                 }
                 return;  // FIFO: the requests behind it wait too
             }
         }
         const double now = now_s();
-        Slot *cont = nullptr, *empty = nullptr, *lru = nullptr, *pointed = nullptr;
-        int64_t cont_common = 0, pointed_at = 0;
+        Slot *cont = nullptr, *empty = nullptr, *lru = nullptr;
+        int64_t cont_common = 0;
         double lru_score = 0.0, lru_idle = 0.0, lru_heat_now = 0.0;
         const double bonus_scale = (cache_ && cache_->options().disk) ? 0.2 : 1.0;
         for (auto &sl : slots_) {
@@ -317,16 +238,11 @@ void Engine::dispatch_locked() {
                 if (!empty) empty = sl.get();
                 continue;
             }
-            // The same conversation: the prompt continues the state, or reaches its last turn point (the client
-            // re-rendered the reply: the engine resumes from that snapshot), or reaches its user-turn point (the
-            // client rewrote that message's tail: resume_point restores the kUserSlot snapshot from ust).
             int64_t c = 0;
             while (c < (int64_t)n && c < (int64_t)key.size() && sl->seq[(size_t)c] == key[(size_t)c]) ++c;
             const bool same = (c == (int64_t)n && n < key.size()) || (sl->turn_pos > 0 && c >= sl->turn_pos) ||
                               (sl->user_pos > 0 && c >= sl->user_pos);
             if (same && (!cont || c > cont_common)) cont = sl.get(), cont_common = c;
-            if (!same)
-                if (const int64_t k = point_on(*sl, sl->seq); k > pointed_at) pointed = sl.get(), pointed_at = k;
             const double sl_idle = std::max(0.0, now - sl->last_used);
             double sl_heat_now = 0.0;
             const double sl_score = slot_evict_effective_idle(sl_idle, (int64_t)n, sl->heat, &sl_heat_now, bonus_scale);
@@ -337,7 +253,7 @@ void Engine::dispatch_locked() {
                 lru_heat_now = sl_heat_now;
             }
         }
-        Slot *best = cont ? cont : pointed ? pointed : empty ? empty : lru;
+        Slot *best = cont ? cont : empty ? empty : lru;
         if (best == nullptr) return;  // FIFO: the oldest request waits for a slot, the ones behind it too
         std::string why;  // the debug "slot" line's text: built only when it prints
         if (slots_.size() > 1 && log_enabled(LogLevel::Debug)) {
@@ -350,8 +266,6 @@ void Engine::dispatch_locked() {
                                                                : "goes back to the prompt cache";
             why = best == cont   ? "continues its live conversation (" + fmt_n(cont_common) + " of " + fmt_n((long long)best->seq.size()) +
                                        " tokens match)"
-                  : best == pointed ? "holds this conversation's previous version: a resume point at " + fmt_n(pointed_at) +
-                                          " tokens lies on its K/V"
                   : best == empty ? std::string("an empty slot")
                                   : "size-aware LRU (idle " + fmt_rate(lru_idle, 0) + " s, heat " +
                                         fmt_rate(lru_heat_now, 1) + ", eff " + fmt_rate(lru_score, 0) + " s): its " +
@@ -362,12 +276,11 @@ void Engine::dispatch_locked() {
         best->job = std::make_unique<Job>(std::move(queue_.front()));
         queue_.pop_front();
         best->job->slot_why = std::move(why);
-        if (best == cont || best == pointed)
+        if (best == cont)
             best->heat = std::min(kSlotLruHeatCap, slot_heat_decay(best->heat, std::max(0.0, now - best->last_used)) + 1.0);
         else
             best->heat = 1.0;
         best->busy = true, best->running_id = best->job->req.id, best->last_used = now;
-        be_.set_slot_busy(best->index, true);
         --stats_.queued, ++stats_.busy;
         stats_.slot_request[(size_t)best->index] = best->running_id;
     }
@@ -443,7 +356,7 @@ EngineStats Engine::stats() const {
             s.win_verify_steps += b.verify_steps, s.win_reqs += b.reqs;
         }
     }
-    if (arbiter_) {
+    {
         const GpuArbiter::Stats as = arbiter_->stats();
         s.arbiter_verify_batches = as.verify_batches;
         s.arbiter_verify_runs = as.verify_runs;
@@ -487,7 +400,6 @@ void Engine::worker(Slot &sl) {
         }
         if (do_evict) {
             const LogScope log_scope(0, sl.index);
-            if (!sl.pending.tokens.empty() && cache_) flush_pending_turn(sl, "KV page pool pressure");
             sl.be->reset();
             sl.seq.clear();
             sl.suffix_acc.reset();
@@ -512,7 +424,6 @@ void Engine::worker(Slot &sl) {
             released = true;
             std::lock_guard<std::mutex> lock(mu_);
             sl.busy = false, sl.running_id = 0, sl.running_key.clear(), --stats_.busy;
-            be_.set_slot_busy(sl.index, false);
             const double t_idle = now_s();
             sl.last_used = t_idle;
             idle_since_ = t_idle;
@@ -548,7 +459,6 @@ void Engine::worker(Slot &sl) {
                 ++stats_.requests_error;
             }
             sl.seq.clear();
-            sl.pending = PendingTurn();  // a suspect state is never saved
             sl.needs_reset = true;  // its state is suspect: reset before anything runs on it again
             release_slot(-1, -1, /*reset_heat=*/true);    // no trustworthy snapshot position after an escape (clears user_pos too)
             cv_.notify_all();
@@ -557,7 +467,6 @@ void Engine::worker(Slot &sl) {
             if (sl.needs_reset || (sl.proxy && sl.proxy->stale())) {  // another slot's call failed midway while this
                                                                        // one sat idle, or the guard escaped above
                 sl.needs_reset = false;
-                sl.pending = PendingTurn();
                 try {
                     sl.be->reset();
                 } catch (const std::exception &ex) {
@@ -578,7 +487,6 @@ void Engine::worker(Slot &sl) {
                     stats_.queued = 0, --stats_.busy;
                     sl.busy = false, sl.running_id = 0, sl.running_key.clear(), stats_.slot_request[(size_t)sl.index] = 0;
                     sl.user_pos = -1, sl.exporting = false;  // nothing of this slot's state is trustworthy now
-                    be_.set_slot_busy(sl.index, false);
                 }
                 released = true;  // that was this slot's idle bookkeeping; the guard must not redo it
                 for (Job &j : failed) {
@@ -671,25 +579,6 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
     const int64_t P = (int64_t)prompt.size();
     int64_t lcp = 0;
     while (lcp < (int64_t)sl.seq.size() && lcp < P && sl.seq[(size_t)lcp] == prompt[(size_t)lcp]) ++lcp;
-    // A resume point (PromptCache "Resume points") worth more than any entry: the prompt rewrote an old message.
-    // When it lies on this slot's live K/V (the conversation's previous version is still here), the held Turn
-    // below must not park - a park takes those K/V pages out of the slot - so it goes to the cache as a copy.
-    const int64_t kp = points_on(sl) ? cache_->best_point(prompt, P - 1) : 0;
-    const bool point_wins = kp > 0 && kp > cache_->best(prompt, P - 1);
-    const bool point_live = point_wins && lcp >= kp && sl.be->pos() >= kp;
-    // A Turn held in the slot (save_state): a prompt that extends it continues the conversation here - live, or
-    // from the Turn snapshot - and this request's own Turn replaces it, so it is dropped unsaved. Any other
-    // prompt is another conversation (or a rewrite of this one): the held Turn goes to the cache first, before
-    // anything below can reset the slot or restore over its rows.
-    if (!sl.pending.tokens.empty()) {
-        const std::vector<int32_t> &pt = sl.pending.tokens;
-        if (P > (int64_t)pt.size() && std::equal(pt.begin(), pt.end(), prompt.begin()))
-            sl.pending = PendingTurn();
-        else
-            flush_pending_turn(sl, point_live ? "the prompt rewrote this conversation (copied: a resume point lies "
-                                                "on the slot's K/V)" : "the slot takes another prompt",
-                               /*allow_park=*/!point_live);
-    }
     // In memory: the live state if the prompt extends it, else the better of the snapshots.
     int64_t best = 0, how = -2;  // -1 = live, >= 0 = slot
     if (lcp == (int64_t)sl.seq.size() && lcp < P && sl.be->pos() == lcp) best = lcp, how = -1;
@@ -821,7 +710,7 @@ void Engine::report_resume_loss(const std::vector<int32_t> &prompt, int64_t star
 }
 
 bool Engine::save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, PromptCache::Kind kind, const char *what,
-                        bool one_shot, int64_t req_id, bool hold_turn, bool allow_park) {
+                        bool one_shot, int64_t req_id) {
     STRIX_CHECK(cache_ != nullptr, "Engine::save_state: no prompt cache");
     STRIX_CHECK(tokens != nullptr || n <= 0, "Engine::save_state: null tokens for a ", n, "-token ", what);
     // Already cached first: a request resumed exactly at its turn entry has no snapshot there, and needs none.
@@ -841,13 +730,6 @@ bool Engine::save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, Pr
     // A deep conversation's Turn goes as a delta on the whole entry it extends (PromptCache "Delta entries"); the
     // same call picks the base a parked whole entry could not be.
     const int64_t base_n = cache_->delta_base(tokens, n, kind);
-    // Park route: a Turn save on a backend with a parked budget that has room hands
-    // over the physical K/V pages the conversation already occupies - those bytes never pass through a host buffer,
-    // which is the multi-GB copy per conversation switch this removes from the request path. Turn only, and always
-    // whole: the record covers the slot's entire mapped K/V and is good for one hand-back, so the request's three
-    // saves cannot share it (a second park of the same slot finds no pages and refuses), and the shallower entries
-    (void)hold_turn;
-    (void)allow_park;
     HostBuffer state = kind == PromptCache::Kind::System ? HostBuffer() : cache_->take_replaced_buffer(tokens, n, base_n);
     if (state.capacity() == 0) state = cache_->take_buffer();
     const uint64_t want = sl.be->snapshot_bytes(slot, base_n);
@@ -880,38 +762,6 @@ bool Engine::save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, Pr
                    fmt_rate(ms, 0).c_str());
     }
     return cache_->put(std::vector<int32_t>(tokens, tokens + n), kind, std::move(state), one_shot, base_n, req_id);
-}
-
-bool Engine::points_on(const Slot &sl) const {
-    (void)sl;
-    return false;
-}
-
-bool Engine::save_point(Slot &sl, const int32_t *tokens, int slot, int64_t n, const char *what, int64_t req_id) {
-    (void)sl; (void)tokens; (void)slot; (void)n; (void)what; (void)req_id;
-    return false;
-}
-
-void Engine::flush_pending_turn(Slot &sl, const char *why, bool allow_park) {
-    if (sl.pending.tokens.empty()) return;
-    PendingTurn pt = std::move(sl.pending);
-    sl.pending = PendingTurn();
-    STRIX_CHECK(cache_ != nullptr, "Engine::flush_pending_turn: a held Turn without a prompt cache");
-    const int64_t n = (int64_t)pt.tokens.size();
-        if (log_enabled(LogLevel::Debug))
-            slog_event(LogLevel::Debug, "cache", "the held Turn of %s tokens (request %lld) goes to the prompt cache: %s",
-                       fmt_n(n).c_str(), (long long)pt.req_id, why);
-    try {
-        save_state(sl, pt.tokens.data(), LmBackend::kTurnSlot, n, PromptCache::Kind::Turn,
-                   "the held turn", pt.one_shot, pt.req_id, /*hold_turn=*/false, allow_park);
-    } catch (const std::exception &ex) {
-        // The held conversation is lost to the cache (it re-prefills if it comes back); the slot must not carry
-        // a half-saved state into the next conversation, so it starts clean. A failed reset propagates.
-        slog_event(LogLevel::Error, "cache", "the held Turn could not be saved (%s) - that conversation re-prefills if "
-                   "it returns; the slot resets", ex.what());
-        sl.seq.clear();
-        sl.be->reset();
-    }
 }
 
 namespace {
@@ -1271,7 +1121,6 @@ void Engine::run(Job &job, Slot &sl) {
     // A failed forward leaves the session unusable until reset: start clean for the next request.
     const auto fail_clean = [&](const std::exception &e) {
         slog_event(LogLevel::Error, "error", "%s", e.what());
-        sl.pending = PendingTurn();  // whatever it held is gone with the state
         try {
             sl.be->reset();
         } catch (const std::exception &e2) {
@@ -1287,7 +1136,7 @@ void Engine::run(Job &job, Slot &sl) {
             std::lock_guard<std::mutex> lock(mu_);
             sl.user_pos = -1;
         }
-        // Image prompt (vision, Phase D): resume / cache matching and sl.seq run on the key stream (image_pad
+        // Image prompt: resume / cache matching and sl.seq run on the key stream (image_pad
         // runs replaced by content-derived pseudo ids, serve/vision_request.cpp), the forwards on the real
         // ids. Text prompts: both are req.prompt - the path is bit-identical and allocation-free.
         const bool has_images = !req.image_pos3.empty();
@@ -1377,8 +1226,8 @@ void Engine::run(Job &job, Slot &sl) {
             return &row_masks;
         };
         // A chunk ends at the backend's max chunk, and at the turn / user-start / system snapshot points.
-        // An image prompt (Phase D) also ends at the image block edges: one forward carries one whole block
-        // (Phase B's one-image-per-forward contract), and a block ends at a max-chunk multiple before any
+        // An image prompt also ends at the image block edges: one forward carries one whole block
+        // (the one-image-per-forward contract), and a block ends at a max-chunk multiple before any
         // forward can start inside it - so every image forward is exactly the block, the text before it in
         // the forward it follows.
         auto block_for = [&](int64_t pos) -> const PrefillImage * {
@@ -1389,8 +1238,7 @@ void Engine::run(Job &job, Slot &sl) {
         auto chunk_end = [&](int64_t pos, bool *was_clamped = nullptr) {
             int64_t step = sl.be->max_chunk();
             bool clamped = false;
-            if (arbiter_ && options_.shared_chunk > 0 && arbiter_->others_decoding(sl.index) &&
-                options_.shared_chunk < step) {
+            if (options_.shared_chunk > 0 && arbiter_->others_decoding(sl.index) && options_.shared_chunk < step) {
                 step = options_.shared_chunk;
                 clamped = true;
             }
@@ -1462,7 +1310,7 @@ void Engine::run(Job &job, Slot &sl) {
                                           (end == P && !req.prefill_only) ? masks_for({}) : nullptr);
             }
             sl.seq.insert(sl.seq.end(), prompt.begin() + pos, prompt.begin() + end);
-            {  // per chunk, so /metrics' prefill counter moves during a long prefill (tools/strix_rate.py)
+            {  // per chunk, so /metrics' prefill counter moves during a long prefill
                 std::lock_guard<std::mutex> lock(mu_);
                 stats_.prefill_tokens += end - pos;
                 sl.prefill_tokens += end - pos;
@@ -1513,7 +1361,7 @@ void Engine::run(Job &job, Slot &sl) {
             if (cache_) {
                 const double t0 = now_s();
                 const auto save = [&](int slot, int64_t n, PromptCache::Kind kind, const char *what) {
-                    save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id, /*hold_turn=*/true);
+                    save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id);
                 };
                 if (save_sys) save(LmBackend::kSystemSlot, sys, PromptCache::Kind::System, "the system prompt's end");
                 if (ust >= 0) save(LmBackend::kUserSlot, ust, PromptCache::Kind::Checkpoint, "the last user message's start");
@@ -1747,6 +1595,19 @@ void Engine::run(Job &job, Slot &sl) {
                     carry = -1;
                 }
             }
+            const auto inject_tokens = [&](const std::vector<int32_t> &ids) {
+                const int64_t n = (int64_t)ids.size();
+                for (int32_t id : ids) {
+                    parser.feed(id, events);
+                    if (so) so->feed(id);
+                }
+                if (!events.empty()) sink.on_events(events), events.clear();
+                res.completion_tokens += n;
+                res.fed_tokens += n;
+                logits = sl.be->forward_rows(ids, 1, cands, n_valid, masks_for({}));
+                sl.seq.insert(sl.seq.end(), ids.begin(), ids.end());
+                step(kThinkingStopStep, 0, n);
+            };
             // Thinking budget spent: the engine closes the think block itself (fed, not sampled), then goes on sampling. Never
             // while a carried token waits (flushed just above when due): the injection would be forwarded ahead of it.
             if (carry < 0 && stop_due()) {
@@ -1756,16 +1617,7 @@ void Engine::run(Job &job, Slot &sl) {
                     break;
                 }
                 res.thinking_budget_hit = true;
-                res.fed_tokens += n;
-                for (int32_t id : thinking_stop_) {
-                    parser.feed(id, events);
-                    if (so) so->feed(id);
-                }
-                if (!events.empty()) sink.on_events(events), events.clear();
-                res.completion_tokens += n;
-                logits = sl.be->forward_rows(thinking_stop_, 1, cands, n_valid, masks_for({}));
-                sl.seq.insert(sl.seq.end(), thinking_stop_.begin(), thinking_stop_.end());
-                step(kThinkingStopStep, 0, n);
+                inject_tokens(thinking_stop_);
                 continue;
             }
             // Thinking going in circles: feed a nudge into the think block (never a </think>), then go on sampling.
@@ -1781,17 +1633,8 @@ void Engine::run(Job &job, Slot &sl) {
                             .num("repeat", 100.0 * watch.window_rate(), 0, "%")
                             .num("window", (long long)options_.think_nudge_policy.window)
                             .emit();
-                        for (int32_t t : nt) {
-                            parser.feed(t, events);
-                            if (so) so->feed(t);
-                        }
-                        if (!events.empty()) sink.on_events(events), events.clear();
-                        res.completion_tokens += n;
                         ++res.think_nudges;
-                        res.fed_tokens += n;
-                        logits = sl.be->forward_rows(nt, 1, cands, n_valid, masks_for({}));
-                        sl.seq.insert(sl.seq.end(), nt.begin(), nt.end());
-                        step(kThinkingStopStep, 0, n);
+                        inject_tokens(nt);
                         watch.fired();
                         continue;
                     }
@@ -1897,11 +1740,9 @@ void Engine::run(Job &job, Slot &sl) {
                 // Several slots decoding: at most as many drafts as let every slot's verify run fit one batched
                 // forward (max_verify_rows / decoding slots - 1: 2 slots 7, 3 slots 4, 4 slots 3). Past the budget the
                 // arbiter splits the batch in two forwards, and each slot's longer chain runs alone on the GPU.
-                int64_t draft_max = mtp_cfg.draft;
-                if (arbiter_) {
-                    const int64_t n = std::max<int64_t>(1, arbiter_->decoding_count());
-                    draft_max = std::min(draft_max, std::max<int64_t>(1, arbiter_->backend().max_verify_rows() / n - 1));
-                }
+                const int64_t n = std::max<int64_t>(1, arbiter_->decoding_count());
+                int64_t draft_max =
+                    std::min(mtp_cfg.draft, std::max<int64_t>(1, arbiter_->backend().max_verify_rows() / n - 1));
                 const int64_t steps = std::min(draft_max, room);
                 std::vector<int32_t> ids{id};
                 // Each token's PLE rows start loading as soon as it is known, while the next draft runs - so the
@@ -1913,9 +1754,9 @@ void Engine::run(Job &job, Slot &sl) {
                 // Under Renewal-Reward theory, each slot evaluates its marginal throughput trade-off:
                 // Auto mode unifies solo & multi-slot via GpuArbiter bucketed by active n_dec;
                 // Static mode keeps legacy solo static EMA for clean A/B comparison.
-                const int n_dec = arbiter_ ? arbiter_->decoding_count() : 1;
+                const int n_dec = arbiter_->decoding_count();
                 const bool is_solo = (n_dec <= 1);
-                const bool use_arbiter_timing = arbiter_ && (is_auto_lut || n_dec > 1);
+                const bool use_arbiter_timing = (is_auto_lut || n_dec > 1);
                 const float tau_global = use_arbiter_timing ? arbiter_->cluster_tau()
                                                             : (ema_T / std::max(1.0f, ema_E));
                 const float sv = use_arbiter_timing ? arbiter_->scale_verify() : 1.0f;
@@ -1929,7 +1770,7 @@ void Engine::run(Job &job, Slot &sl) {
                 // The head's step-0 draft is the agreement check, so a suffix round costs one draft step and one verify.
                 if (suffix_on && !head_rate.started())
                     head_rate.start(0.85 * (double)(draft_max + 1),
-                                    (double)get_verify_cost(draft_max + 1, &mtp_cfg.hw_profile, true) +
+                                    (double)mtp_cfg.hw_profile.get_verify_cost(draft_max + 1, true) +
                                         (double)draft_max * (double)draft_step_ms);
                 int64_t sfx_k = 0;  // suffix tokens to verify on agreement (0: no suffix draft this step)
                 int sfx_cls = 0;        // what proposed the chain (SuffixAcceptance's classes)
@@ -1941,7 +1782,7 @@ void Engine::run(Job &job, Slot &sl) {
                 int64_t sfx_line_next = -1;
                 sfx.clear();
                 int64_t sfx_cap = suffix_on ? std::min<int64_t>(options_.suffix_draft_max, room) : 0;
-                if (suffix_on && arbiter_)
+                if (suffix_on)
                     sfx_cap = std::min(sfx_cap, std::max<int64_t>(1, arbiter_->backend().max_verify_rows() /
                                                                              std::max(1, n_dec) - 1));
                 // sfx holds a proposed chain: cut it at what a draft never carries, choose its length.
@@ -1964,7 +1805,7 @@ void Engine::run(Job &job, Slot &sl) {
                     sfx_k = SuffixAcceptance::best_len(
                         p, (int64_t)sfx.size(),
                         [&](int64_t rows) {
-                            return get_verify_cost(rows, &mtp_cfg.hw_profile, true) + draft_step_ms;
+                            return mtp_cfg.hw_profile.get_verify_cost(rows, true) + draft_step_ms;
                         },
                         &r_sfx);
                     sfx_worth = r_sfx > head_rate.rate();
@@ -2015,11 +1856,11 @@ void Engine::run(Job &job, Slot &sl) {
 
                 for (int64_t step = 0; step < steps; ++step) {
                     const int64_t k_curr = step;
-                    const int m = (n_dec > 1 && arbiter_) ? arbiter_->active_drafting_count() : 1;
-                    const int64_t pending_rows = (n_dec > 1 && arbiter_) ? arbiter_->pending_verify_rows() : 0;
+                    const int m = (n_dec > 1) ? arbiter_->active_drafting_count() : 1;
+                    const int64_t pending_rows = (n_dec > 1) ? arbiter_->pending_verify_rows() : 0;
                     const int64_t M_curr = pending_rows + (int64_t)m * (k_curr + 1);
-                    const float v_curr = get_verify_cost(M_curr, &mtp_cfg.hw_profile, is_solo);
-                    const float v_next = get_verify_cost(M_curr + m, &mtp_cfg.hw_profile, is_solo);
+                    const float v_curr = mtp_cfg.hw_profile.get_verify_cost(M_curr, is_solo);
+                    const float v_next = mtp_cfg.hw_profile.get_verify_cost(M_curr + m, is_solo);
                     const float delta_verify = ((v_next - v_curr) / (float)m) * sv;
                     const float c_draft = mtp_cfg.hw_profile.get_draft_cost(m, (int)slots_.size()) * sd;
                     const float delta_T = (c_draft / (float)m) + delta_verify;
@@ -2316,15 +2157,13 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                         const float decay = mtp_cfg.ema_decay;
                         const float round_T =
-                            get_verify_cost(k + 1, &mtp_cfg.hw_profile, true) + (float)k * draft_step_ms;
+                            mtp_cfg.hw_profile.get_verify_cost(k + 1, true) + (float)k * draft_step_ms;
                         const float round_E = 1.0f + (float)acc;
                         ema_T = (1.0f - decay) * ema_T + decay * round_T;
                         ema_E = (1.0f - decay) * ema_E + decay * round_E;
                         if (sfx_declined) head_rate.observe((double)round_E, (double)round_T, (double)decay);
                     }
-                    if (arbiter_) {
-                        arbiter_->report_slot_acceptance(sl.index, 1 + (int)acc);
-                    }
+                    arbiter_->report_slot_acceptance(sl.index, 1 + (int)acc);
 
                     if (cut) {  // at the budget's stop (above): id and j accepted drafts kept
                         sl.be->keep_verify_prefix(ids, j + 1);
@@ -2385,31 +2224,25 @@ void Engine::run(Job &job, Slot &sl) {
                 }
             }
             ++res.decode_forwards;
-            if (arbiter_) {
-                if (!ple_prefetched) sl.be->prefetch_ple({id}, 0);
-                // Step with no draft (or --mtp off AR) is a 1-token verify: joins batched verify across active slots,
-                // increments verify_batches for DRR prefill yield, and uses fused GDN decode consistently with MTP.
-                const auto t_v0 = std::chrono::steady_clock::now();
-                LogitRows ml = sl.be->forward_verify_rows({id}, 1, cands, n_valid, masks_for({}));
-                const auto t_v1 = std::chrono::steady_clock::now();
-                const uint64_t ns_v = std::chrono::duration_cast<std::chrono::nanoseconds>(t_v1 - t_v0).count();
-                g_hw_stats.verify_time_ns[1].fetch_add(ns_v, std::memory_order_relaxed);
-                g_hw_stats.verify_count[1].fetch_add(1, std::memory_order_relaxed);
-                STRIX_CHECK(ml.rows == 1, "Engine: verify of 1 token (no draft) returned ", ml.rows, " logits rows");
-                sl.be->keep_verify();
-                logits = ml.row_of(0);
-            } else {
-                logits = sl.be->forward_rows({id}, 1, cands, n_valid, masks_for({}));
-            }
+            if (!ple_prefetched) sl.be->prefetch_ple({id}, 0);
+            // Step with no draft (or --mtp off AR) is a 1-token verify: joins batched verify across active slots,
+            // increments verify_batches for DRR prefill yield, and uses fused GDN decode consistently with MTP.
+            const auto t_v0 = std::chrono::steady_clock::now();
+            LogitRows ml = sl.be->forward_verify_rows({id}, 1, cands, n_valid, masks_for({}));
+            const auto t_v1 = std::chrono::steady_clock::now();
+            const uint64_t ns_v = std::chrono::duration_cast<std::chrono::nanoseconds>(t_v1 - t_v0).count();
+            g_hw_stats.verify_time_ns[1].fetch_add(ns_v, std::memory_order_relaxed);
+            g_hw_stats.verify_count[1].fetch_add(1, std::memory_order_relaxed);
+            STRIX_CHECK(ml.rows == 1, "Engine: verify of 1 token (no draft) returned ", ml.rows, " logits rows");
+            sl.be->keep_verify();
+            logits = ml.row_of(0);
             sl.seq.push_back(id);
             step(0, 0, 1);
             const float decay = mtp_cfg.ema_decay;
-            ema_T = (1.0f - decay) * ema_T + decay * get_verify_cost(1, &mtp_cfg.hw_profile, true);
+            ema_T = (1.0f - decay) * ema_T + decay * mtp_cfg.hw_profile.get_verify_cost(1, true);
             ema_E = (1.0f - decay) * ema_E + decay * 1.0f;
-            if (sfx_declined) head_rate.observe(1.0, (double)get_verify_cost(1, &mtp_cfg.hw_profile, true), (double)decay);
-            if (arbiter_) {
-                arbiter_->report_slot_acceptance(sl.index, 1);
-            }
+            if (sfx_declined) head_rate.observe(1.0, (double)mtp_cfg.hw_profile.get_verify_cost(1, true), (double)decay);
+            arbiter_->report_slot_acceptance(sl.index, 1);
         }
         const double t_dec_end = now_s();
         decoding.end(t_dec_end);
@@ -2461,14 +2294,8 @@ void Engine::run(Job &job, Slot &sl) {
         if (cache_ && reason != "cancelled") {
             const double t0 = now_s();
             const auto save = [&](int slot, int64_t n, PromptCache::Kind kind, const char *what) {
-                save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id, /*hold_turn=*/true);
+                save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id);
             };
-            // Resume points first: the saves below may take the snapshots' K/V out of the slot (a park). Past the
-            // system prompt only (a point there would be the System entry again), never for a one-shot request.
-            if (!req.one_shot && points_on(sl)) {
-                if (ust > sys) save_point(sl, prompt.data(), LmBackend::kUserSlot, ust, "resume point: the last user message's start", req.id);
-                if (cut > sys && cut < P) save_point(sl, prompt.data(), LmBackend::kTurnSlot, cut, "resume point: the reply's start", req.id);
-            }
             if (save_sys) save(LmBackend::kSystemSlot, sys, PromptCache::Kind::System, "the system prompt's end");
             // The checkpoint is the start of the user message, not its end: clients rewrite the latest user message
             // on the next one (opencode's plan mode appends a reminder to it and strips it later), so an entry that
@@ -2486,31 +2313,15 @@ void Engine::run(Job &job, Slot &sl) {
                    options_.on_fatal ? ", the server exits for its supervisor to restart it" : "");
         sl.fatal_pending = e.what();
         sl.seq.clear();
-        sl.pending = PendingTurn();
         res.error = e.what();
         finish("error");
     } catch (const runtime::KvPoolExhaustedError &e) {
         slog_event(LogLevel::Warning, "kv_pool", "KV page pool exhausted: %s - resetting slot", e.what());
         sl.be->reset();
         sl.seq.clear();
-        sl.pending = PendingTurn();
         res.error = e.what();
         res.error_type = kErrorKvBudget;
         finish("error");
-    } catch (const KvBudgetExhausted &e) {
-        // The K/V generation budget is spent (the policy: refuse cleanly, only a restart reclaims). Every such
-        // refusal runs before anything changes (STRIX_CHECK_KV_BUDGET), so the slot still holds its conversation
-        // and sl.seq still names it: no reset - a reset would need the very generation that is missing - and that
-        // conversation keeps being served live. Any other prompt on this slot gets this same named refusal until
-        // the restart.
-        if (sl.be->failed()) {  // can't happen (the refusals touch nothing) - but a broken session is never served on
-            fail_clean(e);
-        } else {
-            slog_event(LogLevel::Error, "error", "REFUSED: %s", e.what());
-            res.error = e.what();
-            res.error_type = kErrorKvBudget;
-            finish("error");
-        }
     } catch (const std::exception &e) {
         fail_clean(e);
     }

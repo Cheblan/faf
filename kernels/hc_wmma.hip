@@ -95,21 +95,19 @@ __global__ void __launch_bounds__(kInvThreads)
                 }
                 __syncthreads();
             }
+        } else {
+            for (int64_t j = threadIdx.x; j < d; j += kInvThreads) {
+                const float yv = to_f32(y[t * d + j]);
 #pragma unroll
-            for (int s = 0; s < kH; ++s) red[s][tid] = ss[s];
-            __syncthreads();
-            for (int off = kInvThreads / 2; off > 0; off >>= 1) {
-                if (tid < off) {
-#pragma unroll
-                    for (int s = 0; s < kH; ++s) red[s][tid] += red[s][tid + off];
+                for (int s = 0; s < kH; ++s) {
+                    T *xs = x + (t * kH + s) * d;
+                    store(xs, j, fmaf(w[s], yv, to_f32(xs[j])));
+                    const float v = to_f32(xs[j]);
+                    ss[s] = fmaf(v, v, ss[s]);
                 }
-                __syncthreads();
             }
-            if (tid < kH) {
-                inv[t * kH + tid] = 1.0f / sqrtf(red[tid][0] / (float)d + eps);
-            }
-            return;
         }
+        goto done_vec;
     }
     for (int64_t j = threadIdx.x; j < d; j += kInvThreads) {
         const float yv = to_f32(y[t * d + j]);
@@ -121,6 +119,7 @@ __global__ void __launch_bounds__(kInvThreads)
             ss[s] = fmaf(v, v, ss[s]);
         }
     }
+done_vec:
 
 #pragma unroll
     for (int s = 0; s < kH; ++s) red[s][threadIdx.x] = ss[s];
@@ -141,6 +140,40 @@ __global__ void __launch_bounds__(kInvThreads)
 
 
 
+template <int TM, int WN, typename XT, typename WT, typename T>
+__device__ inline void hc_down_k_loop(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
+                                       const int64_t *xoff, int rows_x, int64_t n0, int rows_w, int64_t K, int64_t d,
+                                       int64_t k_off, uint16_t *xs, uint16_t *ws, uint16_t *sw, uint16_t *mw,
+                                       int wm_off, int wn_off, wmma_f32x8 (&acc)[TM][WN]) {
+    XT xa, xb;
+    WT wa, wb;
+    xa.fetch(x, xoff, rows_x, 0);
+    wa.fetch(q, scale, minv, n0, rows_w, K, 0, k_off);
+    if (kWmmaKC < d) {
+        xb.fetch(x, xoff, rows_x, kWmmaKC);
+        wb.fetch(q, scale, minv, n0, rows_w, K, kWmmaKC, k_off);
+    }
+    auto step = [&](XT &xt, WT &wt, int64_t k0) {
+        if (wt.win) {
+            wt.stage_window(sw, mw);
+            lds_barrier();
+        }
+        xt.stage_f16(xs);
+        wt.stage_f16(ws, sw, mw, k0);
+        lds_barrier();
+        if (k0 + 2 * kWmmaKC < d) {
+            xt.fetch(x, xoff, rows_x, k0 + 2 * kWmmaKC);
+            wt.fetch(q, scale, minv, n0, rows_w, K, k0 + 2 * kWmmaKC, k_off);
+        }
+        wmma_step_f16<TM, WN>(xs, ws, wm_off, wn_off, acc);
+        lds_barrier();
+    };
+    for (int64_t k0 = 0; k0 < d; k0 += 2 * kWmmaKC) {
+        step(xa, wa, k0);
+        if (k0 + kWmmaKC < d) step(xb, wb, k0 + kWmmaKC);
+    }
+}
+
 // Down, one stream per blockIdx.z: P_s [T, R] FP32 = X_s W'_s^T over the stream's d inputs, on F16: the codes
 // dequantized once while staged (code * scale + min -> F16 in LDS), x staged as F16, the whole stream's K range
 // accumulated in FP32 by the matrix units. A step that opens a scale window stages it first and synchronizes before the
@@ -159,35 +192,8 @@ __global__ void __launch_bounds__(kWmmaThreads)
     const int wave = threadIdx.x / 32, wm = wave / 4, wn = wave % 4;
     wmma_f32x8 acc[2][2] = {};
     lds_barrier();
-    // Over the stream's K range [s d, (s + 1) d), software-pipelined two steps deep: two register sets (a, b) take
-    // turns, so while a step's tiles are staged and multiplied the loads for the next two steps are in flight.
-    WmmaXTile<T, BM, G, false> xa, xb;
-    WCodes wa, wb;
-    xa.fetch(x, xoff, rows_x, 0);
-    wa.fetch(q, scale, minv, n0, rows_w, K, 0, s * d);
-    if (kWmmaKC < d) {
-        xb.fetch(x, xoff, rows_x, kWmmaKC);
-        wb.fetch(q, scale, minv, n0, rows_w, K, kWmmaKC, s * d);
-    }
-    auto step = [&](WmmaXTile<T, BM, G, false> &xt, WCodes &wt, int64_t k0) {
-        if (wt.win) {  // uniform: depends on k0 only
-            wt.stage_window(sw, mw);
-            lds_barrier();
-        }
-        xt.stage_f16(xs);
-        wt.stage_f16(ws, sw, mw, k0);
-        lds_barrier();
-        if (k0 + 2 * kWmmaKC < d) {
-            xt.fetch(x, xoff, rows_x, k0 + 2 * kWmmaKC);
-            wt.fetch(q, scale, minv, n0, rows_w, K, k0 + 2 * kWmmaKC, s * d);
-        }
-        wmma_step_f16<2, 2>(xs, ws, wm * 32, wn * 32, acc);
-        lds_barrier();
-    };
-    for (int64_t k0 = 0; k0 < d; k0 += 2 * kWmmaKC) {
-        step(xa, wa, k0);
-        if (k0 + kWmmaKC < d) step(xb, wb, k0 + kWmmaKC);
-    }
+    hc_down_k_loop<2, 2, WmmaXTile<T, BM, G, false>, WCodes>(x, q, scale, minv, xoff, rows_x, n0, rows_w, K, d, s * d,
+                                                             xs, ws, sw, mw, wm * 32, wn * 32, acc);
     float *P = partial + s * Tn * R;
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -216,33 +222,9 @@ __global__ void __launch_bounds__(64)
     const int wave = (int)threadIdx.x / 32;
     wmma_f32x8 acc[TM][1] = {};
     lds_barrier();
-    WmmaXTile<T, BMT, G, false, kSmallThreads> xa, xb;
-    WCodes wa, wb;
-    xa.fetch(x, xoff, rows_x, 0);
-    wa.fetch(q, scale, minv, n0, rows_w, K, 0, s * d);
-    if (kWmmaKC < d) {
-        xb.fetch(x, xoff, rows_x, kWmmaKC);
-        wb.fetch(q, scale, minv, n0, rows_w, K, kWmmaKC, s * d);
-    }
-    auto step = [&](WmmaXTile<T, BMT, G, false, kSmallThreads> &xt, WCodes &wt, int64_t k0) {
-        if (wt.win) {
-            wt.stage_window(sw, mw);
-            lds_barrier();
-        }
-        xt.stage_f16(xs);
-        wt.stage_f16(ws, sw, mw, k0);
-        lds_barrier();
-        if (k0 + 2 * kWmmaKC < d) {
-            xt.fetch(x, xoff, rows_x, k0 + 2 * kWmmaKC);
-            wt.fetch(q, scale, minv, n0, rows_w, K, k0 + 2 * kWmmaKC, s * d);
-        }
-        wmma_step_f16<TM, 1>(xs, ws, 0, wave * 16, acc);
-        lds_barrier();
-    };
-    for (int64_t k0 = 0; k0 < d; k0 += 2 * kWmmaKC) {
-        step(xa, wa, k0);
-        if (k0 + kWmmaKC < d) step(xb, wb, k0 + kWmmaKC);
-    }
+    hc_down_k_loop<TM, 1, WmmaXTile<T, BMT, G, false, kSmallThreads>, WCodes>(x, q, scale, minv, xoff, rows_x, n0,
+                                                                               rows_w, K, d, s * d, xs, ws, sw, mw, 0,
+                                                                               wave * 16, acc);
     float *P = partial + s * Tn * R;
 #pragma unroll
     for (int i = 0; i < TM; ++i)
@@ -274,33 +256,8 @@ __global__ void __launch_bounds__(kWmmaThreads)
         wmma_f32x8 acc[2][2] = {};
         lds_barrier();
 
-        WmmaXTile<T, BM, G, false> xa, xb;
-        WCodes wa, wb;
-        xa.fetch(x, xoff, rows_x, 0);
-        wa.fetch(q, scale, minv, n0, rows_w, K, 0, s * d);
-        if (kWmmaKC < d) {
-            xb.fetch(x, xoff, rows_x, kWmmaKC);
-            wb.fetch(q, scale, minv, n0, rows_w, K, kWmmaKC, s * d);
-        }
-        auto step = [&](WmmaXTile<T, BM, G, false> &xt, WCodes &wt, int64_t k0) {
-            if (wt.win) {
-                wt.stage_window(sw, mw);
-                lds_barrier();
-            }
-            xt.stage_f16(xs);
-            wt.stage_f16(ws, sw, mw, k0);
-            lds_barrier();
-            if (k0 + 2 * kWmmaKC < d) {
-                xt.fetch(x, xoff, rows_x, k0 + 2 * kWmmaKC);
-                wt.fetch(q, scale, minv, n0, rows_w, K, k0 + 2 * kWmmaKC, s * d);
-            }
-            wmma_step_f16<2, 2>(xs, ws, wm * 32, wn * 32, acc);
-            lds_barrier();
-        };
-        for (int64_t k0 = 0; k0 < d; k0 += 2 * kWmmaKC) {
-            step(xa, wa, k0);
-            if (k0 + kWmmaKC < d) step(xb, wb, k0 + kWmmaKC);
-        }
+        hc_down_k_loop<2, 2, WmmaXTile<T, BM, G, false>, WCodes>(x, q, scale, minv, xoff, rows_x, n0, rows_w, K, d, s * d,
+                                                                 xs, ws, sw, mw, wm * 32, wn * 32, acc);
 
 #pragma unroll
         for (int i = 0; i < 2; ++i)
@@ -406,94 +363,33 @@ struct UpCodes {
     }
 };
 
-template <typename T, int BITS, int G, int BMT>
-__global__ void __launch_bounds__(128)
-    hc_up_wmma_small_m_kernel(const float *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
-                              const T *x, const float *norm_w, const float *inv, int64_t Tn, int64_t d,
-                              int64_t r, T *u) {
-    static_assert(BMT == 16 || BMT == 32, "small_m: BMT 16 or 32");
-    constexpr int kUpSmallThreads = 128, TM = BMT / 16;
+template <typename T, int BITS, int G, int BMT, int NT>
+__global__ void __launch_bounds__(NT)
+    hc_up_wmma_kernel(const float *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, const T *x,
+                      const float *norm_w, const float *inv, int64_t Tn, int64_t d, int64_t r, T *u) {
+    static_assert((NT == 128 && (BMT == 16 || BMT == 32)) || (NT == kWmmaThreads && BMT == BM),
+                  "hc_up_wmma_kernel: invalid (BMT, NT)");
+    constexpr int TM = (NT == 128) ? (BMT / 16) : 2;
     constexpr int kTileBytes = (BMT + BN) * kWmmaLd * 2;
     constexpr int kContribBytes = kH * BMT * kUpJ * 4;
     constexpr int kSmemBytes = kTileBytes > kContribBytes ? kTileBytes : kContribBytes;
     __shared__ __attribute__((aligned(16))) unsigned char smem[kSmemBytes];
     uint16_t *xs = reinterpret_cast<uint16_t *>(smem), *ws = xs + BMT * kWmmaLd;
     float *contrib = reinterpret_cast<float *>(smem);
-    __shared__ uint16_t sw[BN * UpCodes<BITS, G, kUpSmallThreads>::kWin],
-        mw[BN * UpCodes<BITS, G, kUpSmallThreads>::kWin];
+    __shared__ uint16_t sw[BN * UpCodes<BITS, G, NT>::kWin], mw[BN * UpCodes<BITS, G, NT>::kWin];
     __shared__ int64_t hoff[BMT];
-    const int64_t j0 = (int64_t)blockIdx.x * kUpJ, N = kH * d;
-    const int rows_x = (int)(Tn < BMT ? Tn : BMT);
-    if ((int)threadIdx.x < BMT) hoff[threadIdx.x] = (int64_t)threadIdx.x * r;
-    const int wn = (int)threadIdx.x / 32;  // 4 waves: one per stream 0..3
+    const int64_t j0 = (int64_t)blockIdx.x * kUpJ;
+    const int64_t m0 = (NT == 128) ? 0 : (int64_t)blockIdx.y * BMT;
+    const int64_t N = kH * d;
+    const int rows_x = (int)(Tn - m0 < BMT ? Tn - m0 : BMT);
+    if ((int)threadIdx.x < BMT) hoff[threadIdx.x] = (m0 + threadIdx.x) * r;
+    const int wave = (int)threadIdx.x / 32;
+    const int wm = (NT == 128) ? 0 : (wave / 4);
+    const int wn = (NT == 128) ? wave : (wave % 4);
     wmma_f32x8 acc[TM][2] = {};
     lds_barrier();
-    WmmaXTileF32ToF16<BMT, kUpSmallThreads> xt;
-    UpCodes<BITS, G, kUpSmallThreads> wt;
-    xt.fetch(h, hoff, rows_x, 0);
-    wt.fetch(q, scale, minv, N, r, d, j0, 0);
-    for (int64_t k0 = 0; k0 < r; k0 += kWmmaKC) {
-        if (wt.win) {
-            wt.stage_window(sw, mw);
-            lds_barrier();
-        }
-        xt.stage_f16(xs);
-        wt.stage_f16(ws, sw, mw, k0);
-        lds_barrier();
-        if (k0 + kWmmaKC < r) {
-            xt.fetch(h, hoff, rows_x, k0 + kWmmaKC);
-            wt.fetch(q, scale, minv, N, r, d, j0, k0 + kWmmaKC);
-        }
-        wmma_step_f16<TM, 2>(xs, ws, 0, wn * 32, acc);
-        lds_barrier();
-    }
-    const int s = wn;
-#pragma unroll
-    for (int i = 0; i < TM; ++i)
-#pragma unroll
-        for (int j = 0; j < 2; ++j)
-#pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const int row = i * 16 + wmma_c_row(v), jj = j * 16 + (int)threadIdx.x % 16;
-                const int64_t t = row, g = (int64_t)s * d + j0 + jj;
-                float c = 0.f;
-                if (t < Tn) {
-                    const float z = 1.0f / (1.0f + expf(-acc[i][j][v]));
-                    c = z * (to_f32(x[t * N + g]) * inv[t * kH + s] * (1.0f + norm_w[g]));
-                }
-                contrib[(s * BMT + row) * kUpJ + jj] = c;
-            }
-    lds_barrier();
-    for (int i = (int)threadIdx.x; i < BMT * kUpJ; i += kUpSmallThreads) {
-        const int row = i / kUpJ, jj = i % kUpJ;
-        const int64_t t = row;
-        if (t >= Tn) continue;
-        float sum = 0.f;
-#pragma unroll
-        for (int k = 0; k < kH; ++k) sum += contrib[(k * BMT + row) * kUpJ + jj];
-        store(u, t * d + j0 + jj, sum / (float)kH);
-    }
-}
-
-template <typename T, int BITS, int G>
-__global__ void __launch_bounds__(kWmmaThreads)
-    hc_up_wmma_kernel(const float *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, const T *x,
-                      const float *norm_w, const float *inv, int64_t Tn, int64_t d, int64_t r, T *u) {
-    // The tiles, then (after the last step) the per-stream contributions [H][BM][kUpJ] in the same LDS.
-    __shared__ __attribute__((aligned(16))) unsigned char smem[kH * BM * kUpJ * 4];
-    static_assert((BM + BN) * kWmmaLd * 2 <= kH * BM * kUpJ * 4, "tiles fit the contribution buffer");
-    uint16_t *xs = reinterpret_cast<uint16_t *>(smem), *ws = xs + BM * kWmmaLd;
-    float *contrib = reinterpret_cast<float *>(smem);
-    __shared__ uint16_t sw[BN * UpCodes<BITS, G>::kWin], mw[BN * UpCodes<BITS, G>::kWin];
-    __shared__ int64_t hoff[BM];
-    const int64_t j0 = (int64_t)blockIdx.x * kUpJ, m0 = (int64_t)blockIdx.y * BM, N = kH * d;
-    const int rows_x = (int)(Tn - m0 < BM ? Tn - m0 : BM);
-    if (threadIdx.x < BM) hoff[threadIdx.x] = (m0 + threadIdx.x) * r;
-    const int wave = threadIdx.x / 32, wm = wave / 4, wn = wave % 4;
-    wmma_f32x8 acc[2][2] = {};
-    lds_barrier();
-    WmmaXTileF32ToF16<BM> xt;
-    UpCodes<BITS, G> wt;
+    WmmaXTileF32ToF16<BMT, NT> xt;
+    UpCodes<BITS, G, NT> wt;
     xt.fetch(h, hoff, rows_x, 0);
     wt.fetch(q, scale, minv, N, r, d, j0, 0);
     for (int64_t k0 = 0; k0 < r; k0 += kWmmaKC) {
@@ -508,12 +404,12 @@ __global__ void __launch_bounds__(kWmmaThreads)
             xt.fetch(h, hoff, rows_x, k0 + kWmmaKC);
             wt.fetch(q, scale, minv, N, r, d, j0, k0 + kWmmaKC);
         }
-        wmma_step_f16<2, 2>(xs, ws, wm * 32, wn * 32, acc);
+        wmma_step_f16<TM, 2>(xs, ws, wm * 32, wn * 32, acc);
         lds_barrier();
     }
     const int s = wn;  // this wave's columns are stream s
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < TM; ++i)
 #pragma unroll
         for (int j = 0; j < 2; ++j)
 #pragma unroll
@@ -525,16 +421,16 @@ __global__ void __launch_bounds__(kWmmaThreads)
                     const float z = 1.0f / (1.0f + expf(-acc[i][j][v]));
                     c = z * (to_f32(x[t * N + g]) * inv[t * kH + s] * (1.0f + norm_w[g]));
                 }
-                contrib[(s * BM + row) * kUpJ + jj] = c;
+                contrib[(s * BMT + row) * kUpJ + jj] = c;
             }
     lds_barrier();
-    for (int i = (int)threadIdx.x; i < BM * kUpJ; i += kWmmaThreads) {
+    for (int i = (int)threadIdx.x; i < BMT * kUpJ; i += NT) {
         const int row = i / kUpJ, jj = i % kUpJ;
         const int64_t t = m0 + row;
         if (t >= Tn) continue;
         float sum = 0.f;
 #pragma unroll
-        for (int k = 0; k < kH; ++k) sum += contrib[(k * BM + row) * kUpJ + jj];
+        for (int k = 0; k < kH; ++k) sum += contrib[(k * BMT + row) * kUpJ + jj];
         store(u, t * d + j0 + jj, sum / (float)kH);
     }
 }
@@ -815,9 +711,9 @@ void mix_up(const float *h, const QArrays &w, const void *x, const float *norm_w
             auto go_small = [&](auto bmt_c) {
                 constexpr int BMT = decltype(bmt_c)::value;
                 switch (w.G) {
-                    case 32: hc_up_wmma_small_m_kernel<TX, BITS, 32, BMT><<<grid_small, block_small, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
-                    case 64: hc_up_wmma_small_m_kernel<TX, BITS, 64, BMT><<<grid_small, block_small, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
-                    default: hc_up_wmma_small_m_kernel<TX, BITS, 128, BMT><<<grid_small, block_small, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
+                    case 32: hc_up_wmma_kernel<TX, BITS, 32, BMT, 128><<<grid_small, block_small, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
+                    case 64: hc_up_wmma_kernel<TX, BITS, 64, BMT, 128><<<grid_small, block_small, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
+                    default: hc_up_wmma_kernel<TX, BITS, 128, BMT, 128><<<grid_small, block_small, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
                 }
             };
             if (T <= 16) go_small(std::integral_constant<int, 16>{});
@@ -830,9 +726,9 @@ void mix_up(const float *h, const QArrays &w, const void *x, const float *norm_w
             }
         } else {
             switch (w.G) {
-                case 32: hc_up_wmma_kernel<TX, BITS, 32><<<grid, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
-                case 64: hc_up_wmma_kernel<TX, BITS, 64><<<grid, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
-                default: hc_up_wmma_kernel<TX, BITS, 128><<<grid, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
+                case 32: hc_up_wmma_kernel<TX, BITS, 32, BM, kWmmaThreads><<<grid, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
+                case 64: hc_up_wmma_kernel<TX, BITS, 64, BM, kWmmaThreads><<<grid, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
+                default: hc_up_wmma_kernel<TX, BITS, 128, BM, kWmmaThreads><<<grid, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
             }
         }
     };

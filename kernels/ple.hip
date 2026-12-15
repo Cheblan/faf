@@ -1,6 +1,7 @@
 #include "kernels/ple.hpp"
 
 #include "common/hip_check.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,18 +15,6 @@ constexpr int kThreads = 256;
 constexpr int64_t kMaxTokens = 65535;  // grid.y of ple_gate
 constexpr int64_t kMaxH = 16, kMaxK = 8, kMaxDilation = 16;
 constexpr int64_t kMaxD = 1 << 20;
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
 
 // Block (stream s, token t): the four sums over the stream's d columns, then vn for them.
 template <typename T>
@@ -92,13 +81,8 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-bool overlaps(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
-    auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
-    return x < y + b_bytes && y < x + a_bytes;
-}
-
 size_t check_ple(const char *fn, const PleShape &sh, Act act) {
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(sh.T >= 1 && sh.T <= kMaxTokens, fn, ": T = ", sh.T, " tokens, expected 1..", kMaxTokens);
     STRIX_CHECK(sh.H >= 1 && sh.H <= kMaxH, fn, ": H = ", sh.H, " streams, expected 1..", kMaxH);
     STRIX_CHECK(sh.d >= 1 && sh.d <= kMaxD, fn, ": d = ", sh.d, ", expected 1..", kMaxD);
@@ -107,7 +91,7 @@ size_t check_ple(const char *fn, const PleShape &sh, Act act) {
                 kMaxDilation);
     STRIX_CHECK(sh.ld >= sh.H * sh.d + sh.d, fn, ": kv row stride ld = ", sh.ld, " < H*d + d = ", sh.H * sh.d + sh.d,
                 " (key then value)");
-    return act == Act::F32 ? 4 : 2;
+    return es;
 }
 
 }  // namespace
@@ -124,9 +108,9 @@ void ple_gate(const void *kv, const void *x, const float *norm_key, const float 
     STRIX_CHECK(std::isfinite(eps) && eps > 0.f, fn, ": eps must be finite and > 0, got ", eps);
     const int64_t n4 = sh.H * sh.d, S = sh.state_rows();
     const size_t hist_bytes = (size_t)((S + sh.T) * n4) * es;
-    STRIX_CHECK(!overlaps(hist, hist_bytes, x, (size_t)(sh.T * n4) * es) &&
-                    !overlaps(hist, hist_bytes, kv, (size_t)(sh.T * sh.ld) * es) &&
-                    (S == 0 || !overlaps(hist, hist_bytes, state_in, (size_t)(S * n4) * es)),
+    STRIX_CHECK(!buffers_overlap(hist, hist_bytes, x, (size_t)(sh.T * n4) * es) &&
+                    !buffers_overlap(hist, hist_bytes, kv, (size_t)(sh.T * sh.ld) * es) &&
+                    (S == 0 || !buffers_overlap(hist, hist_bytes, state_in, (size_t)(S * n4) * es)),
                 fn, ": the history buffer overlaps x, kv or state_in");
     dim3 grid((unsigned)sh.H, (unsigned)sh.T), block(kThreads);
     if (act == Act::F32)
@@ -149,10 +133,10 @@ void ple_conv(const void *hist, const float *sigma, const void *kv, const float 
                 ", sigma=", (const void *)sigma, ", kv=", kv, ", conv_w=", (const void *)conv_w, ", x=", x,
                 ", state_out=", state_out, ")");
     const size_t hist_bytes = (size_t)((S + sh.T) * n4) * es;
-    STRIX_CHECK(!overlaps(x, (size_t)(sh.T * n4) * es, hist, hist_bytes) &&
-                    !overlaps(x, (size_t)(sh.T * n4) * es, kv, (size_t)(sh.T * sh.ld) * es) &&
-                    (S == 0 || (!overlaps(state_out, (size_t)(S * n4) * es, hist, hist_bytes) &&
-                                !overlaps(state_out, (size_t)(S * n4) * es, x, (size_t)(sh.T * n4) * es))),
+    STRIX_CHECK(!buffers_overlap(x, (size_t)(sh.T * n4) * es, hist, hist_bytes) &&
+                    !buffers_overlap(x, (size_t)(sh.T * n4) * es, kv, (size_t)(sh.T * sh.ld) * es) &&
+                    (S == 0 || (!buffers_overlap(state_out, (size_t)(S * n4) * es, hist, hist_bytes) &&
+                                !buffers_overlap(state_out, (size_t)(S * n4) * es, x, (size_t)(sh.T * n4) * es))),
                 fn, ": x or state_out overlaps the history or kv, or each other");
     const int64_t n = (sh.T + S) * n4;
     const unsigned blocks = (unsigned)std::min<int64_t>((n + kThreads - 1) / kThreads, 8192);

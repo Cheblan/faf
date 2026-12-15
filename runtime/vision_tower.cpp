@@ -22,12 +22,6 @@ constexpr double kVisionRopeTheta = 1e4;  // vision_config rope_theta (the trunk
 constexpr int64_t kVisionHeads = 16;
 constexpr int64_t kElemsCap = 1ll << 40;  // same element-count ceiling the kernel launchers use
 
-std::string shape_str_local(const std::vector<int64_t> &v) {
-    std::string out = "[";
-    for (size_t i = 0; i < v.size(); ++i) out += (i ? " x " : "") + std::to_string(v[i]);
-    return out + "]";
-}
-
 std::vector<float> widen_f32(const uint16_t *bits, int64_t n) {
     std::vector<float> out((size_t)n);
     for (int64_t i = 0; i < n; ++i) out[(size_t)i] = bf16_bits_to_f32(bits[i]);
@@ -78,7 +72,7 @@ VisionTower::VisionTower(const std::string &path, const FafFile &text_weights, k
     int64_t patch_in = 1;
     for (size_t i = 1; i < pe.size(); ++i) {
         STRIX_CHECK(pe[i] >= 1 && patch_in <= kElemsCap / pe[i], fn, ": patch_embed shape dimension ", i,
-                    " = ", pe[i], " in ", shape_str_local(pe));
+                    " = ", pe[i], " in ", list_str(pe));
         patch_in *= pe[i];
     }
     STRIX_CHECK(pe.size() >= 1 && pe[0] >= 1, fn, ": patch_embed.proj.weight rank ", pe.size(), " with a "
@@ -269,7 +263,7 @@ void VisionTower::forward(int64_t grid_h, int64_t grid_w, const int32_t *idx_dev
     STRIX_CHECK(n <= kernels::kMaxVisionSeq, fn, ": ", n, " patches exceeds the dense-attention cap ",
                 kernels::kMaxVisionSeq);
     STRIX_CHECK(idx_dev != nullptr && w_dev != nullptr, fn, ": null position-tap arrays");
-    const void *bufs[] = {s.pixel_values, s.x, s.conv, s.ln, s.proj, s.qkv, s.mlp, s.merg, s.merged};
+    const void *bufs[] = {s.pixel_values, s.x, s.ln, s.proj, s.qkv, s.mlp, s.merg, s.merged};
     for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); ++i)
         STRIX_CHECK(bufs[i] != nullptr, fn, ": scratch buffer #", i, " is null (see TowerScratch)");
 
@@ -300,6 +294,25 @@ void VisionTower::forward(int64_t grid_h, int64_t grid_w, const int32_t *idx_dev
     kernels::vision_gelu(s.qkv, (n / m2) * m2 * h, kernels::VisionGelu::Erf, act_, stream);
     kernels::vision_linear_bias(s.qkv, m_fc2_w_, m_fc2_b_, s.merged, n / m2, dims_.out_hidden, m2 * h, act_,
                                 stream);
+}
+
+void VisionScratchBuffers::ensure(const VisionTower &V, int64_t grid_h, int64_t grid_w, kernels::Act act) {
+    const int64_t n = grid_h * grid_w;
+    if (n <= patches) return;
+    const TowerScratchBytes b = V.scratch_bytes(grid_h, grid_w);
+    const size_t e = act == kernels::Act::F32 ? 4 : 2;
+    pv = DeviceBuffer<uint8_t>((size_t)(b.patch_in) * e, "vision pixel values");
+    x = DeviceBuffer<uint8_t>((size_t)(b.hidden) * e, "vision x");
+    ln = DeviceBuffer<uint8_t>((size_t)(b.hidden) * e, "vision ln");
+    proj = DeviceBuffer<uint8_t>((size_t)(b.hidden) * e, "vision proj");
+    qkv = DeviceBuffer<uint8_t>((size_t)(b.qkv) * e, "vision qkv");
+    mlp = DeviceBuffer<uint8_t>((size_t)(b.mlp) * e, "vision mlp");
+    merg = DeviceBuffer<uint8_t>((size_t)(b.merg) * e, "vision merge block");
+    merged = DeviceBuffer<uint8_t>((size_t)(b.merged) * e, "vision merged rows");
+    idx = DeviceBuffer<int32_t>((size_t)(n * 4), "vision tap indices");
+    w = DeviceBuffer<float>((size_t)(n * 4), "vision tap weights");
+    rows = DeviceBuffer<int32_t>((size_t)(n / (V.dims().merge * V.dims().merge)), "vision scatter row indices");
+    patches = n;
 }
 
 }  // namespace strix

@@ -1,6 +1,7 @@
 #include "serve/responses_api.hpp"
 
 #include "common/check.hpp"
+#include "serve/api_json.hpp"
 #include "serve/chat_template.hpp"
 #include "serve/openai.hpp"
 
@@ -13,42 +14,11 @@ namespace strix {
 
 namespace {
 
-[[noreturn]] void bad_req(const std::string &param, const std::string &msg, const std::string &code = {}) {
-    throw ApiError(400, msg, param, "invalid_request_error", code);
-}
-
-const json::Value *find_field(const json::Value &body, const char *name) {
-    const json::Value *v = body.find(name);
-    return v && !v->is_null() ? v : nullptr;
-}
-
-std::string get_str(const json::Value &v, const char *name) {
-    if (!v.is_string()) bad_req(name, std::string("'") + name + "' must be a string");
-    return v.as_string(name);
-}
-
-int64_t get_integer(const json::Value &v, const char *name) {
-    if (v.is_number() && !v.is_int()) {
-        const double d = v.as_double(name);
-        if (d == std::floor(d) && std::fabs(d) < 9e15) return (int64_t)d;
-    }
-    if (!v.is_int()) bad_req(name, std::string("'") + name + "' must be an integer");
-    try {
-        return v.as_int(name);
-    } catch (const Error &) {
-        bad_req(name, std::string("'") + name + "' is out of range");
-    }
-}
-
-double get_flt(const json::Value &v, const char *name) {
-    if (!v.is_number()) bad_req(name, std::string("'") + name + "' must be a number");
-    return v.as_double(name);
-}
-
-bool get_boolean(const json::Value &v, const char *name) {
-    if (!v.is_bool()) bad_req(name, std::string("'") + name + "' must be a boolean");
-    return v.as_bool(name);
-}
+using api_json::bad_req;
+using api_json::find_field;
+inline const std::string &get_str(const json::Value &v, const char *name) { return api_json::get_string(v, name); }
+inline int64_t get_integer(const json::Value &v, const char *name) { return api_json::get_int(v, name); }
+inline bool get_boolean(const json::Value &v, const char *name) { return api_json::get_bool(v, name); }
 
 // One content / output parts array, parsed into: text (appended to `text`), the byte offsets of the image
 // parts (`at`, into `text`), and their decoded images (`images`). Image parts are the input_image / image /
@@ -70,19 +40,8 @@ void parse_content_parts(const std::vector<json::Value> &parts, const std::strin
             if (!images_allowed)
                 bad_req(pp, "image parts are only accepted in user messages and tool outputs");
             if (!vision_enabled) bad_req(pp, "input_image parts are not supported (no vision tower)");
-            const json::Value *iu = p.find("image_url"), *im = p.find("image");
-            std::string url;
-            if (im && im->is_string()) url = im->as_string(pp + ".image");
-            else if (iu && iu->is_object() && iu->find("url") && iu->find("url")->is_string())
-                url = iu->find("url")->as_string(pp + ".image_url.url");
-            else if (iu && iu->is_string()) url = iu->as_string(pp + ".image_url");
-            else bad_req(pp, "an image part needs image_url (a data: URL string)");
             at.push_back(text.size());
-            try {
-                images.push_back(vision::parse_data_url(url, pp));
-            } catch (const Error &e) {
-                bad_req(pp, e.what());
-            }
+            images.push_back(api_json::extract_image_data_url(p, pp, "an image part needs image_url (a data: URL string)"));
             continue;
         }
         if (type == "file" || type == "input_file" || p.find("file_id"))
@@ -159,42 +118,7 @@ ResponsesRequest parse_responses_request(const json::Value &body, const Sampling
         if (*r.max_output_tokens < 1) bad_req("max_output_tokens", "'max_output_tokens' must be >= 1");
     }
 
-    if (const json::Value *v = find_field(body, "temperature")) {
-        r.sampling.temperature = get_flt(*v, "temperature");
-        if (!(r.sampling.temperature >= 0 && r.sampling.temperature <= 2)) bad_req("temperature", "'temperature' must be in [0, 2]");
-    }
-    if (const json::Value *v = find_field(body, "top_p")) {
-        r.sampling.top_p = get_flt(*v, "top_p");
-        if (!(r.sampling.top_p > 0 && r.sampling.top_p <= 1)) bad_req("top_p", "'top_p' must be in (0, 1]");
-    }
-    if (const json::Value *v = find_field(body, "top_k")) {
-        r.sampling.top_k = get_integer(*v, "top_k");
-        if (r.sampling.top_k < 0) bad_req("top_k", "'top_k' must be >= 0");
-    }
-    if (const json::Value *v = find_field(body, "seed")) r.sampling.seed = (uint64_t)get_integer(*v, "seed");
-    if (const json::Value *v = find_field(body, "min_p")) {
-        r.sampling.min_p = get_flt(*v, "min_p");
-        if (!(std::isfinite(r.sampling.min_p) && r.sampling.min_p >= 0.0 && r.sampling.min_p <= 1.0))
-            bad_req("min_p", "'min_p' must be in [0, 1]");
-    }
-    if (const json::Value *v = find_field(body, "presence_penalty")) {
-        r.sampling.presence_penalty = get_flt(*v, "presence_penalty");
-        if (!(std::isfinite(r.sampling.presence_penalty) && r.sampling.presence_penalty >= -2.0 &&
-              r.sampling.presence_penalty <= 2.0))
-            bad_req("presence_penalty", "'presence_penalty' must be in [-2, 2]");
-    }
-    if (const json::Value *v = find_field(body, "frequency_penalty")) {
-        r.sampling.frequency_penalty = get_flt(*v, "frequency_penalty");
-        if (!(std::isfinite(r.sampling.frequency_penalty) && r.sampling.frequency_penalty >= -2.0 &&
-              r.sampling.frequency_penalty <= 2.0))
-            bad_req("frequency_penalty", "'frequency_penalty' must be in [-2, 2]");
-    }
-    if (const json::Value *v = find_field(body, "repetition_penalty")) {
-        r.sampling.repetition_penalty = get_flt(*v, "repetition_penalty");
-        if (!(std::isfinite(r.sampling.repetition_penalty) && r.sampling.repetition_penalty > 0.0 &&
-              r.sampling.repetition_penalty <= 2.0))
-            bad_req("repetition_penalty", "'repetition_penalty' must be in (0, 2]");
-    }
+    api_json::parse_sampling_params(body, r.sampling);
 
     // Reasoning effort mapping: reasoning: {"effort": "none" | "low" | "medium" | "high"}
     // OpenAI clients commonly send "medium"; on Qwen4 (whose grid has no medium rung) it lands on high.
@@ -287,35 +211,8 @@ ResponsesRequest parse_responses_request(const json::Value &body, const Sampling
         r.tool_choice_name = tc_name;
     }
 
-    if (const json::Value *v = find_field(body, "stop")) {
-        if (v->is_string()) r.stop.push_back(v->as_string("stop"));
-        else if (v->is_array())
-            for (const json::Value &s : v->as_array("stop")) r.stop.push_back(get_str(s, "stop"));
-        else bad_req("stop", "'stop' must be a string or an array of strings");
-        if (r.stop.size() > 16) bad_req("stop", "at most 16 stop strings");
-        for (const std::string &s : r.stop)
-            if (s.empty()) bad_req("stop", "stop strings must be non-empty");
-    }
-
-    if (const json::Value *v = find_field(body, "logit_bias")) {
-        if (!v->is_object()) bad_req("logit_bias", "'logit_bias' must be an object mapping token ids to biases");
-        std::vector<std::pair<int32_t, float>> entries;
-        for (const auto &[key, value] : v->as_object("logit_bias")) {
-            const bool digits = !key.empty() && key.size() <= 9 &&
-                                std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; }) &&
-                                (key.size() == 1 || key[0] != '0');
-            if (!digits)
-                bad_req("logit_bias", "'logit_bias' keys must be token ids in decimal (\"1234\")");
-            const double b = get_flt(value, "logit_bias");
-            if (!(std::isfinite(b) && b >= -LogitBias::kMax && b <= LogitBias::kMax))
-                bad_req("logit_bias", "'logit_bias' of token " + key + " must be in [-100, 100]");
-            if (b != 0) entries.push_back({(int32_t)std::stol(key), (float)b});
-        }
-        std::sort(entries.begin(), entries.end());
-        auto bias = std::make_shared<LogitBias>();
-        for (const auto &[id, b] : entries) bias->id.push_back(id), bias->v.push_back(b);
-        if (!bias->empty()) r.logit_bias = std::move(bias);
-    }
+    api_json::parse_stop_strings(body, r.stop);
+    r.logit_bias = api_json::parse_logit_bias(body);
 
     if (const json::Value *tx = find_field(body, "text")) {
         if (!tx->is_object()) bad_req("text", "'text' must be an object");
@@ -663,134 +560,99 @@ std::string response_event_frame(int64_t seq, const std::string &type, json::Val
     return payload.dump();
 }
 
+namespace {
+std::string response_status_event(int64_t seq, const char *ev_type, const std::string &resp_id,
+                                  const std::string &model, int64_t created_at) {
+    json::Value r = json::Value::object();
+    r.set("id", json::Value::string(resp_id));
+    r.set("object", json::Value::string("response"));
+    r.set("status", json::Value::string("in_progress"));
+    r.set("model", json::Value::string(model));
+    r.set("created_at", json::Value::integer(created_at));
+    r.set("output", json::Value::array());
+    r.set("error", json::Value::null());
+    r.set("incomplete_details", json::Value::null());
+    json::Value b = json::Value::object();
+    b.set("response", std::move(r));
+    return response_event_frame(seq, ev_type, std::move(b));
+}
+
+std::string response_item_event(int64_t seq, const char *ev_type, const std::string &resp_id, int output_index,
+                                const json::Value &item) {
+    json::Value b = json::Value::object();
+    b.set("response_id", json::Value::string(resp_id));
+    b.set("output_index", json::Value::integer(output_index));
+    b.set("item", item);
+    return response_event_frame(seq, ev_type, std::move(b));
+}
+
+std::string response_text_event(int64_t seq, const char *ev_type, const std::string &resp_id,
+                                const std::string &item_id, int output_index, int content_index,
+                                const char *text_key, const std::string &text, bool wrap_part = false) {
+    json::Value b = json::Value::object();
+    b.set("response_id", json::Value::string(resp_id));
+    b.set("item_id", json::Value::string(item_id));
+    b.set("output_index", json::Value::integer(output_index));
+    if (content_index >= 0) b.set("content_index", json::Value::integer(content_index));
+    if (wrap_part) {
+        json::Value p = json::Value::object();
+        p.set("type", json::Value::string("output_text"));
+        p.set("text", json::Value::string(text));
+        b.set("part", std::move(p));
+    } else {
+        b.set(text_key, json::Value::string(text));
+    }
+    return response_event_frame(seq, ev_type, std::move(b));
+}
+
+std::string response_fc_args_event(int64_t seq, const char *ev_type, const std::string &resp_id,
+                                   const std::string &item_id, int output_index, const std::string &call_id,
+                                   const char *key, const std::string &val) {
+    json::Value b = json::Value::object();
+    b.set("response_id", json::Value::string(resp_id));
+    b.set("item_id", json::Value::string(item_id));
+    b.set("output_index", json::Value::integer(output_index));
+    b.set("call_id", json::Value::string(call_id));
+    b.set(key, json::Value::string(val));
+    return response_event_frame(seq, ev_type, std::move(b));
+}
+}  // namespace
+
 std::string response_created_event(int64_t seq, const std::string &resp_id, const std::string &model, int64_t created_at) {
-    json::Value r = json::Value::object();
-    r.set("id", json::Value::string(resp_id));
-    r.set("object", json::Value::string("response"));
-    r.set("status", json::Value::string("in_progress"));
-    r.set("model", json::Value::string(model));
-    r.set("created_at", json::Value::integer(created_at));
-    r.set("output", json::Value::array());
-    r.set("error", json::Value::null());
-    r.set("incomplete_details", json::Value::null());
-    json::Value b = json::Value::object();
-    b.set("response", std::move(r));
-    return response_event_frame(seq, "response.created", std::move(b));
+    return response_status_event(seq, "response.created", resp_id, model, created_at);
 }
-
 std::string response_in_progress_event(int64_t seq, const std::string &resp_id, const std::string &model, int64_t created_at) {
-    json::Value r = json::Value::object();
-    r.set("id", json::Value::string(resp_id));
-    r.set("object", json::Value::string("response"));
-    r.set("status", json::Value::string("in_progress"));
-    r.set("model", json::Value::string(model));
-    r.set("created_at", json::Value::integer(created_at));
-    r.set("output", json::Value::array());
-    r.set("error", json::Value::null());
-    r.set("incomplete_details", json::Value::null());
-    json::Value b = json::Value::object();
-    b.set("response", std::move(r));
-    return response_event_frame(seq, "response.in_progress", std::move(b));
+    return response_status_event(seq, "response.in_progress", resp_id, model, created_at);
 }
-
 std::string response_output_item_added_event(int64_t seq, const std::string &resp_id, int output_index, const json::Value &item) {
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("item", item);
-    return response_event_frame(seq, "response.output_item.added", std::move(b));
+    return response_item_event(seq, "response.output_item.added", resp_id, output_index, item);
 }
-
 std::string response_output_item_done_event(int64_t seq, const std::string &resp_id, int output_index, const json::Value &item) {
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("item", item);
-    return response_event_frame(seq, "response.output_item.done", std::move(b));
+    return response_item_event(seq, "response.output_item.done", resp_id, output_index, item);
 }
-
 std::string response_content_part_added_event(int64_t seq, const std::string &resp_id, const std::string &item_id, int output_index, int content_index) {
-    json::Value p = json::Value::object();
-    p.set("type", json::Value::string("output_text"));
-    p.set("text", json::Value::string(""));
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("item_id", json::Value::string(item_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("content_index", json::Value::integer(content_index));
-    b.set("part", std::move(p));
-    return response_event_frame(seq, "response.content_part.added", std::move(b));
+    return response_text_event(seq, "response.content_part.added", resp_id, item_id, output_index, content_index, "", "", true);
 }
-
 std::string response_output_text_delta_event(int64_t seq, const std::string &resp_id, const std::string &item_id, int output_index, int content_index, const std::string &delta) {
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("item_id", json::Value::string(item_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("content_index", json::Value::integer(content_index));
-    b.set("delta", json::Value::string(delta));
-    return response_event_frame(seq, "response.output_text.delta", std::move(b));
+    return response_text_event(seq, "response.output_text.delta", resp_id, item_id, output_index, content_index, "delta", delta);
 }
-
 std::string response_output_text_done_event(int64_t seq, const std::string &resp_id, const std::string &item_id, int output_index, int content_index, const std::string &text) {
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("item_id", json::Value::string(item_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("content_index", json::Value::integer(content_index));
-    b.set("text", json::Value::string(text));
-    return response_event_frame(seq, "response.output_text.done", std::move(b));
+    return response_text_event(seq, "response.output_text.done", resp_id, item_id, output_index, content_index, "text", text);
 }
-
 std::string response_content_part_done_event(int64_t seq, const std::string &resp_id, const std::string &item_id, int output_index, int content_index, const std::string &text) {
-    json::Value p = json::Value::object();
-    p.set("type", json::Value::string("output_text"));
-    p.set("text", json::Value::string(text));
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("item_id", json::Value::string(item_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("content_index", json::Value::integer(content_index));
-    b.set("part", std::move(p));
-    return response_event_frame(seq, "response.content_part.done", std::move(b));
+    return response_text_event(seq, "response.content_part.done", resp_id, item_id, output_index, content_index, "", text, true);
 }
-
 std::string response_reasoning_text_delta_event(int64_t seq, const std::string &resp_id, const std::string &item_id, int output_index, const std::string &delta) {
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("item_id", json::Value::string(item_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("delta", json::Value::string(delta));
-    return response_event_frame(seq, "response.reasoning_text.delta", std::move(b));
+    return response_text_event(seq, "response.reasoning_text.delta", resp_id, item_id, output_index, -1, "delta", delta);
 }
-
 std::string response_reasoning_text_done_event(int64_t seq, const std::string &resp_id, const std::string &item_id, int output_index, const std::string &text) {
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("item_id", json::Value::string(item_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("text", json::Value::string(text));
-    return response_event_frame(seq, "response.reasoning_text.done", std::move(b));
+    return response_text_event(seq, "response.reasoning_text.done", resp_id, item_id, output_index, -1, "text", text);
 }
-
 std::string response_function_call_args_delta_event(int64_t seq, const std::string &resp_id, const std::string &item_id, int output_index, const std::string &call_id, const std::string &delta) {
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("item_id", json::Value::string(item_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("call_id", json::Value::string(call_id));
-    b.set("delta", json::Value::string(delta));
-    return response_event_frame(seq, "response.function_call_arguments.delta", std::move(b));
+    return response_fc_args_event(seq, "response.function_call_arguments.delta", resp_id, item_id, output_index, call_id, "delta", delta);
 }
-
 std::string response_function_call_args_done_event(int64_t seq, const std::string &resp_id, const std::string &item_id, int output_index, const std::string &call_id, const std::string &arguments) {
-    json::Value b = json::Value::object();
-    b.set("response_id", json::Value::string(resp_id));
-    b.set("item_id", json::Value::string(item_id));
-    b.set("output_index", json::Value::integer(output_index));
-    b.set("call_id", json::Value::string(call_id));
-    b.set("arguments", json::Value::string(arguments));
-    return response_event_frame(seq, "response.function_call_arguments.done", std::move(b));
+    return response_fc_args_event(seq, "response.function_call_arguments.done", resp_id, item_id, output_index, call_id, "arguments", arguments);
 }
 
 namespace {

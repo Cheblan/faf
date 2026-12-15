@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/qsplit.hpp"
 #include "kernels/wmma_gemm.hpp"
 
@@ -17,16 +18,6 @@ constexpr int kThreads = 256;
 constexpr int kRouteThreads = 1024;  // one per bucket: E experts + the invalid-id bucket
 constexpr int kChunk = 32;           // Q4 codes per 16-byte load
 constexpr int R = kMoeTileRows;
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
 // The F16 kernels' x staging: a BF16 pair as F16 bits, rounded toward zero - exact in F16's normal range.
 __device__ inline uint32_t bf16x2_to_f16x2(uint32_t b) {
     return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float(b << 16), __uint_as_float(b & 0xffff0000u)));
@@ -327,25 +318,27 @@ __global__ void __launch_bounds__(kThreads)
 // On the matrix units: a tile (up to TR slots of one expert: the R-slot tiles or the RW-slot ones) x 128 expert rows
 // per block, 8 waves each a 16-column strip of up to TR / 16 16x16 WMMA tiles - only the ones holding slots run, so a
 // weight pass serves up to TR slots. K in steps of kWmmaKC over scaled codes (kernels/wmma_gemm.hpp numerics).
+// On the matrix units: a tile (up to TR slots of one expert: the R-slot tiles or the RW-slot ones) x 128 expert rows
+// per block, 8 waves each a 16-column strip of up to TR / 16 16x16 WMMA tiles - only the ones holding slots run, so a
+// weight pass serves up to TR slots. K in steps of kWmmaKC over scaled codes (kernels/wmma_gemm.hpp numerics).
 constexpr int kWmmaBN = 128;
-template <typename T, int G, bool COMBINE, int TR, int BITS>
+template <typename T, int G, bool COMBINE, int BITS>
 __global__ void __launch_bounds__(kWmmaThreads)
     grouped_wmma_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, const int32_t *ws,
                         int64_t A, int64_t N, int64_t K, T *y, float *partial) {
-    static_assert(TR == R || TR == RW, "the route kernel's tile sizes");
     static_assert(BITS == 4 || BITS == 5 || BITS == 8, "grouped_wmma_kernel: Q4/Q5/Q8");
-    constexpr int TM = TR / 16, NSUB = kWmmaKC / wmma_sub<G>();
+    constexpr int TR = RW, TM = TR / 16, NSUB = kWmmaKC / wmma_sub<G>();
     __shared__ __attribute__((aligned(16))) uint16_t xs[TR * kWmmaLd], wsm[kWmmaBN * kWmmaLd];
     __shared__ float rs[TR * NSUB];
     __shared__ uint16_t sw[kWmmaBN * WmmaWCodes<BITS, G, kWmmaBN>::kWin], mw[kWmmaBN * WmmaWCodes<BITS, G, kWmmaBN>::kWin];
     __shared__ int64_t xoff[TR], ooff[TR];
-    const int32_t S = ws[1], E = ws[2], n_tiles = TR == R ? ws[0] : ws[3];
+    const int32_t S = ws[1], E = ws[2], n_tiles = ws[3];
     const int64_t tile = blockIdx.y;
     if (tile >= n_tiles) return;  // uniform per block, before any barrier
     const RouteLayout L = route_layout(S, E);
     const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
-    const int32_t *tile_bucket = TR == R ? slots + S : slots + S + 2 * L.Tmax;
-    const int32_t *tile_start = tile_bucket + (TR == R ? L.Tmax : L.WTmax);
+    const int32_t *tile_bucket = slots + S + 2 * L.Tmax;
+    const int32_t *tile_start = tile_bucket + L.WTmax;
     const int32_t bucket = tile_bucket[tile], st = tile_start[tile];
     const int rows = min(TR, offsets[bucket + 1] - st), tm = (rows + 15) / 16;
     if ((int)threadIdx.x < rows) {
@@ -666,171 +659,6 @@ __global__ void __launch_bounds__(kWmmaThreads)
     }
 }
 
-// MoeMath::WmmaF16Wide: grouped_wmma_f16_kernel's math on linear_wmma_f16_kernel's structure. A block takes up to
-// RX = 128 slots of one expert x 128 weight rows; each K step dequantizes the weight tile once into LDS (every code
-// once, by all 256 threads) where the F16 kernel's waves decode their own 16 rows in registers (lanes l and l + 16 the
-// same row: twice) for at most 4 row tiles. Waves are 2 (row tiles, interleaved: wave row wm takes tiles wm, wm + 2,
-// ..) x 4 (32 weight rows each, 2 column tiles), so a block's active tiles split evenly and the per-wave count is
-// block-uniform (one specialized K loop per count, no branch around a WMMA). The F16 weights (wmma_stage_codes_f16 - the same
-// wmma_q4_word_to_f16 decode), the F16 x and each output tile's WMMA sequence over K are the F16 kernel's, so the
-// outputs are bit-identical to it. SWI: staged rows [0, 64) are gate rows, [64, 128) the matching up rows; waves of
-// column group wn < 2 hold gate columns, wn >= 2 the up columns, met in LDS (the tiles' bytes, free after the loop).
-template <typename T, int G, bool COMBINE, bool SWI, bool XH = false, int BITS = 4>
-__global__ void __launch_bounds__(kWmmaThreads)
-    grouped_wmma_f16_wide_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
-                                 const int32_t *ws, int64_t A, int64_t N, int64_t K, T *y, float *partial, bool pbf16) {
-    static_assert(!(SWI && COMBINE), "SwiGLU fuses into the gather only");
-    static_assert(!XH || ((COMBINE || SWI) && sizeof(T) == 2), "XH: the down's x / the SwiGLU gather's h, BF16 path");
-    static_assert(BITS == 4 || BITS == 5 || BITS == 8, "grouped_wmma_f16_wide_kernel: Q4/Q5/Q8");
-    static_assert(G == 32 || G == 64 || G == 128, "group sizes: a 16-byte code load lies in one group");
-    using WT = WmmaWCodes<BITS, G, kWmmaBN>;
-    constexpr int TR = RX, kHalf = kWmmaBN / 2, kTileElems = (TR + kWmmaBN) * kWmmaLd;
-    static_assert(!SWI || TR * (kHalf + 1) * 4 <= kTileElems * 2, "SWI: the up accumulators fit in the tiles' LDS");
-    constexpr int kOutLd = kWmmaBN + 8;  // COMBINE: the BF16 output tile's LDS row stride (16-byte aligned rows)
-    static_assert(TR * kOutLd <= kTileElems && kOutLd * 2 % 16 == 0, "COMBINE: the output tile fits in the tiles' LDS");
-    __shared__ __attribute__((aligned(16))) uint16_t tiles_lds[kTileElems];
-    uint16_t *xs = tiles_lds, *wsm = tiles_lds + TR * kWmmaLd;
-    float *ub = reinterpret_cast<float *>(tiles_lds);  // SWI, after the K loop
-    __shared__ uint16_t sw[kWmmaBN * WT::kWin], mw[kWmmaBN * WT::kWin];
-    __shared__ int64_t xoff[TR], ooff[TR];
-    const int32_t S = ws[1], E = ws[2];
-    const RouteLayout L = route_layout(S, E);
-    const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
-    const int32_t *xtile_bucket = ws + L.xtile_bucket();
-    const int32_t *xtile_start = ws + L.xtile_start();
-    const int64_t tile = blockIdx.y;
-    if (tile >= ws[L.n_xtiles()]) return;  // uniform per block, before any barrier
-    const int32_t bucket = xtile_bucket[tile], st = xtile_start[tile];
-    const int rows = min(TR, offsets[bucket + 1] - st), nt = (rows + 15) / 16;
-    constexpr int kCols = SWI ? kHalf : kWmmaBN;
-    const int64_t n0 = (int64_t)blockIdx.x * kCols, Nh = SWI ? N / 2 : N;
-    const int rows_w = (int)(Nh - n0 < kCols ? Nh - n0 : kCols);
-    if ((int)threadIdx.x < rows) {
-        const int64_t slot = slots[st + threadIdx.x];
-        xoff[threadIdx.x] = (COMBINE ? slot : slot / A) * K;
-        ooff[threadIdx.x] = slot * (SWI ? N / 2 : N);
-    }
-    __syncthreads();
-    if (bucket == E) {  // invalid ids: NaN outputs (err was set by moe_group_routes)
-        for (int i = threadIdx.x; i < rows * rows_w; i += kWmmaThreads) {
-            const int r = i / rows_w, c = i % rows_w;
-            if (COMBINE) put_partial(partial, ooff[r] + n0 + c, __int_as_float(0x7fc00000), pbf16);
-            else store_h<XH>(y, ooff[r] + n0 + c, __int_as_float(0x7fc00000));
-        }
-        return;
-    }
-    const int wave = (int)threadIdx.x / 32, wm = wave / 4, wn = wave % 4;
-    const int64_t wbase = (int64_t)bucket * N + n0;
-    // 16-byte partial stores: every slot row's columns start 16-byte aligned and the block's columns are whole 8-column
-    // chunks (uniform per launch)
-    const bool vec_out = N % 8 == 0 && reinterpret_cast<uintptr_t>(partial) % 16 == 0;
-    // Staged weight row r -> its global row in the stacked [E * N, K] codes (< 0: past the block's columns). Arithmetic,
-    // not an LDS table: the table cost ~30 VGPRs (250 -> occupancy 4; this form 217 -> 6, gfx1151).
-    const auto row_of = [&](int r) -> int64_t {
-        const int c = SWI ? r % kHalf : r;
-        return c < rows_w ? wbase + (SWI && r >= kHalf ? N / 2 - kHalf : 0) + r : -1;
-    };
-    WmmaXTile<T, TR, G, false> xt;
-    WT wt;
-    auto k_loop = [&](auto tma_c) {
-        constexpr int TMA = decltype(tma_c)::value;  // this wave's row tiles: wm, wm + 2, .., 2 (TMA - 1) + wm
-        wmma_f32x8 acc[TMA][2] = {};
-        xt.fetch(x, xoff, rows, 0);
-        wt.fetch_mapped(q, scale, minv, row_of, K, 0);
-        for (int64_t k0 = 0; k0 < K; k0 += kWmmaKC) {
-            if (wt.win) {  // uniform: depends on k0 only
-                wt.stage_window(sw, mw);
-                lds_barrier();
-            }
-            if constexpr (XH && COMBINE) xt.stage(xs, nullptr);  // x is F16 already: staged as it is
-            else xt.stage_f16(xs);
-            wt.stage_f16(wsm, sw, mw, k0);
-            lds_barrier();
-            if (k0 + kWmmaKC < K) {  // the next step's loads in flight during this one's math
-                xt.fetch(x, xoff, rows, k0 + kWmmaKC);
-                wt.fetch_mapped(q, scale, minv, row_of, K, k0 + kWmmaKC);
-            }
-#pragma unroll
-            for (int kk = 0; kk < kWmmaKC; kk += 16) {
-                wmma_f16x16 a[TMA], b[2];
-#pragma unroll
-                for (int i = 0; i < TMA; ++i) a[i] = wmma_load_rows_a16_f16(xs + 16 * (2 * i + wm) * kWmmaLd + kk, kWmmaLd);
-#pragma unroll
-                for (int j = 0; j < 2; ++j) b[j] = wmma_load_rows_a16_f16(wsm + (wn * 32 + 16 * j) * kWmmaLd + kk, kWmmaLd);
-#pragma unroll
-                for (int i = 0; i < TMA; ++i)
-#pragma unroll
-                    for (int j = 0; j < 2; ++j) acc[i][j] = wmma_f16(a[i], b[j], acc[i][j]);
-            }
-            lds_barrier();  // the next step's loads stay in flight
-        }
-        if constexpr (SWI) {
-            if (wn >= 2)  // up columns: hand them to the gate waves
-#pragma unroll
-                for (int i = 0; i < TMA; ++i)
-#pragma unroll
-                    for (int j = 0; j < 2; ++j)
-#pragma unroll
-                        for (int v = 0; v < 8; ++v) {
-                            const int r = 16 * (2 * i + wm) + wmma_c_row(v), c = (wn - 2) * 32 + 16 * j + (int)threadIdx.x % 16;
-                            ub[r * (kHalf + 1) + c] = acc[i][j][v];
-                        }
-            __syncthreads();
-            if (wn < 2)
-#pragma unroll
-                for (int i = 0; i < TMA; ++i)
-#pragma unroll
-                    for (int j = 0; j < 2; ++j)
-#pragma unroll
-                        for (int v = 0; v < 8; ++v) {
-                            const int r = 16 * (2 * i + wm) + wmma_c_row(v), c = wn * 32 + 16 * j + (int)threadIdx.x % 16;
-                            if (r < rows && c < rows_w)
-                                store_h<XH>(y, ooff[r] + n0 + c, silu_f32(acc[i][j][v]) * ub[r * (kHalf + 1) + c]);
-                        }
-        } else if (COMBINE && pbf16 && vec_out) {
-            // BF16 partials through LDS (the tiles' bytes, free after the loop's last barrier): each value rounded as
-            // put_partial does, then written a 16-byte chunk (8 columns of one slot's row) a store - where 2-byte
-            // stores, a half-wave's 32 bytes each, were the down's epilogue.
-#pragma unroll
-            for (int i = 0; i < TMA; ++i)
-#pragma unroll
-                for (int j = 0; j < 2; ++j)
-#pragma unroll
-                    for (int v = 0; v < 8; ++v) {
-                        const int r = 16 * (2 * i + wm) + wmma_c_row(v), c = wn * 32 + 16 * j + (int)threadIdx.x % 16;
-                        tiles_lds[r * kOutLd + c] = f32_to_bf16_bits(acc[i][j][v]);
-                    }
-            __syncthreads();
-            uint16_t *pb = reinterpret_cast<uint16_t *>(partial);
-            for (int e = (int)threadIdx.x; e < rows * (kWmmaBN / 8); e += kWmmaThreads) {
-                const int r = e / (kWmmaBN / 8), c = e % (kWmmaBN / 8) * 8;
-                if (c >= rows_w) continue;  // rows_w % 8 == 0 (N % 8 == 0, n0 % kWmmaBN == 0): whole chunks only
-                *reinterpret_cast<uint4 *>(pb + ooff[r] + n0 + c) =
-                    *reinterpret_cast<const uint4 *>(tiles_lds + r * kOutLd + c);
-            }
-        } else {
-#pragma unroll
-            for (int i = 0; i < TMA; ++i)
-#pragma unroll
-                for (int j = 0; j < 2; ++j)
-#pragma unroll
-                    for (int v = 0; v < 8; ++v) {
-                        const int r = 16 * (2 * i + wm) + wmma_c_row(v), c = wn * 32 + 16 * j + (int)threadIdx.x % 16;
-                        if (r < rows && c < rows_w) {
-                            if (COMBINE) put_partial(partial, ooff[r] + n0 + c, acc[i][j][v], pbf16);
-                            else store(y, ooff[r] + n0 + c, acc[i][j][v]);
-                        }
-                    }
-        }
-    };
-    switch ((nt + 1) / 2) {  // uniform per block: the busier wave row's tiles
-        case 1: k_loop(std::integral_constant<int, 1>{}); break;
-        case 2: k_loop(std::integral_constant<int, 2>{}); break;
-        case 3: k_loop(std::integral_constant<int, 3>{}); break;
-        default: k_loop(std::integral_constant<int, 4>{}); break;
-    }
-}
-
 // MoeMath::WmmaF16Wide256: the wide kernel's math on 128-slot x 256-weight-row blocks, K steps of 32, each wave 4 x 4
 // output tiles where the 128 x 128 form held 4 x 2. Per WMMA that halves the fragment loads from LDS and the x tile's
 // conversion and loads. Thread t stages weight row t: its 32 codes a step (one 16-byte load, one group) and that
@@ -858,10 +686,10 @@ __global__ void __launch_bounds__(kWmmaThreads)
     const int32_t S = ws[1], E = ws[2];
     const RouteLayout L = route_layout(S, E);
     const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
-    const int32_t *xtile_bucket = ws + L.xtile_bucket();
-    const int32_t *xtile_start = ws + L.xtile_start();
+    const int32_t *xtile_bucket = ws + (use_hybrid ? L.hxtile_bucket() : L.xtile_bucket());
+    const int32_t *xtile_start = ws + (use_hybrid ? L.hxtile_start() : L.xtile_start());
     const int64_t tile = blockIdx.y;
-    if (tile >= ws[L.n_xtiles()]) return;  // uniform per block, before any barrier
+    if (tile >= ws[use_hybrid ? L.n_hxtiles() : L.n_xtiles()]) return;  // uniform per block, before any barrier
     const int32_t bucket = xtile_bucket[tile], st = xtile_start[tile];
     const int rows = min(TR, offsets[bucket + 1] - st), nt = (rows + 15) / 16;
     constexpr int kCols = SWI ? BW / 2 : BW;
@@ -1316,8 +1144,7 @@ void check_no_overlap(const char *fn, const char *a_name, const void *a, int64_t
 }
 
 bool is_f16(MoeMath m) {
-    return m == MoeMath::WmmaF16 || m == MoeMath::WmmaF16Narrow || m == MoeMath::WmmaF16Wide ||
-           m == MoeMath::WmmaF16Wide256;
+    return m == MoeMath::WmmaF16 || m == MoeMath::WmmaF16Narrow || m == MoeMath::WmmaF16Wide256;
 }
 const char *math_label(MoeMath m) {
     switch (m) {
@@ -1325,7 +1152,6 @@ const char *math_label(MoeMath m) {
         case MoeMath::WmmaBf16: return " wmma";
         case MoeMath::WmmaF16: return " wmma-f16";
         case MoeMath::WmmaF16Narrow: return " wmma-f16-narrow";
-        case MoeMath::WmmaF16Wide: return " wmma-f16-wide";
         case MoeMath::WmmaF16Wide256: return " wmma-f16-wide256";
     }
     return " ?";
@@ -1356,21 +1182,6 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
                 "even gate_up width, got math ", (int)math, ", N = ", N);
     STRIX_CHECK(!XH || is_f16(math), "moe grouped (F16 h): needs a MoeMath::WmmaF16 kind, got math ", (int)math);
     const auto *wsi = static_cast<const int32_t *>(ws);
-    if (math == MoeMath::WmmaF16Wide) {
-        STRIX_CHECK(!p16, "moe grouped (WMMA F16 wide): Panel16 unsupported");
-        STRIX_CHECK(w.K % kWmmaKC == 0, "moe grouped (WMMA F16 wide): K = ", w.K, ", expected a multiple of ", kWmmaKC);
-        STRIX_CHECK(device_warp_size(kWmmaThreads) == 32, "moe grouped (WMMA F16 wide): needs wave32 (gfx11 WMMA)");
-        const int64_t tiles = route_layout(M, A, E).XTmax;
-        STRIX_CHECK(tiles <= 65535, "moe grouped (WMMA F16 wide): ", tiles, " tile slots exceed the grid");
-        const int64_t cols = SWI ? N / 2 : N, per_block = SWI ? kWmmaBN / 2 : kWmmaBN;  // SWI: h columns
-        dim3 grid((unsigned)((cols + per_block - 1) / per_block), (unsigned)tiles), block(kWmmaThreads);
-        switch (w.G) {
-            case 32: grouped_wmma_f16_wide_kernel<T, 32, COMBINE, SWI, XH, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-            case 64: grouped_wmma_f16_wide_kernel<T, 64, COMBINE, SWI, XH, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-            default: grouped_wmma_f16_wide_kernel<T, 128, COMBINE, SWI, XH, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-        }
-        return;
-    }
     if (math == MoeMath::WmmaF16Wide256) {
         STRIX_CHECK(w.K % 32 == 0, "moe grouped (WMMA F16 wide256): K = ", w.K, ", expected a multiple of 32 (its K step)");
         STRIX_CHECK(device_warp_size(kWmmaThreads) == 32, "moe grouped (WMMA F16 wide256): needs wave32 (gfx11 WMMA)");
@@ -1437,9 +1248,9 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
         STRIX_CHECK(tiles <= 65535, "moe grouped (WMMA): ", tiles, " tile slots exceed the grid");
         dim3 grid((unsigned)((N + kWmmaBN - 1) / kWmmaBN), (unsigned)tiles), block(kWmmaThreads);
         switch (w.G) {
-            case 32: grouped_wmma_kernel<T, 32, COMBINE, RW, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
-            case 64: grouped_wmma_kernel<T, 64, COMBINE, RW, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
-            default: grouped_wmma_kernel<T, 128, COMBINE, RW, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
+            case 32: grouped_wmma_kernel<T, 32, COMBINE, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
+            case 64: grouped_wmma_kernel<T, 64, COMBINE, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
+            default: grouped_wmma_kernel<T, 128, COMBINE, BITS><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial); break;
         }
         return;
     }
@@ -1681,49 +1492,6 @@ void linear_q8_experts_combine_grouped(const void *h, const Q8DeviceView &w, int
     experts_combine_grouped<8>("linear_q8_experts_combine_grouped", h, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids,
                                coef, ws, ws_bytes, partial, M, A, y, act, math, stream, shared, h_f16,
                                w.layout == WeightLayout::Panel16);
-}
-
-namespace {
-
-template <int G>
-__global__ void __launch_bounds__(256)
-    repack_q5_to_p16_kernel(const uint8_t *src_q, const uint16_t *src_s, const uint16_t *src_m, uint8_t *dst_q,
-                            uint16_t *dst_s, uint16_t *dst_m, int64_t N, int64_t K) {
-    const int r = (int)threadIdx.x & 15;
-    const int kt_loc = (int)threadIdx.x >> 4;
-    const int64_t kt = (int64_t)blockIdx.x * 16 + kt_loc;
-    const int64_t p = (int64_t)blockIdx.y;
-    const int64_t KT = K / 32;
-    if (kt >= KT) return;
-    const int64_t row = p * 16 + r;
-    const int64_t k0 = kt * 32;
-    uint8_t *tile = dst_q + (p * KT + kt) * 320;
-    const uint8_t *rp = src_q + row * (K / 2 + K / 8);
-    reinterpret_cast<uint4 *>(tile)[r] = *reinterpret_cast<const uint4 *>(rp + k0 / 2);
-    *reinterpret_cast<uint32_t *>(tile + 256 + r * 4) = *reinterpret_cast<const uint32_t *>(rp + K / 2 + k0 / 8);
-    if (k0 % G == 0) {
-        const int64_t groups = K / G, g = k0 / G;
-        dst_s[(p * groups + g) * 16 + r] = src_s[row * groups + g];
-        dst_m[(p * groups + g) * 16 + r] = src_m[row * groups + g];
-    }
-}
-
-}  // namespace
-
-void repack_q5_to_panel16(const uint8_t *src_q, const uint16_t *src_s, const uint16_t *src_m, uint8_t *dst_q,
-                          uint16_t *dst_s, uint16_t *dst_m, int64_t N, int64_t K, int64_t G, hipStream_t stream) {
-    STRIX_CHECK(src_q && src_s && src_m && dst_q && dst_s && dst_m, "repack_q5_to_panel16: null pointer");
-    STRIX_CHECK(N >= 16 && N % 16 == 0, "repack_q5_to_panel16: N=", N, " must be a positive multiple of 16");
-    STRIX_CHECK(K >= 64 && K % 64 == 0 && K % G == 0, "repack_q5_to_panel16: K=", K,
-                " must be a positive multiple of 64 and G=", G);
-    const dim3 grid((unsigned)((K / 32 + 15) / 16), (unsigned)(N / 16)), block(256);
-    switch (G) {
-        case 32: repack_q5_to_p16_kernel<32><<<grid, block, 0, stream>>>(src_q, src_s, src_m, dst_q, dst_s, dst_m, N, K); break;
-        case 64: repack_q5_to_p16_kernel<64><<<grid, block, 0, stream>>>(src_q, src_s, src_m, dst_q, dst_s, dst_m, N, K); break;
-        case 128: repack_q5_to_p16_kernel<128><<<grid, block, 0, stream>>>(src_q, src_s, src_m, dst_q, dst_s, dst_m, N, K); break;
-        default: STRIX_FAIL("repack_q5_to_panel16: unsupported group size ", G);
-    }
-    STRIX_HIP_CHECK_LAUNCH("repack_q5_to_panel16", " N=", N, " K=", K, " G=", G);
 }
 
 }  // namespace strix::kernels

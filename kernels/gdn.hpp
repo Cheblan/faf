@@ -87,11 +87,10 @@ void gdn_front(const void *in_proj, const GdnFrontShape &s, const float *conv_w,
 //   and is kept as the correct baseline to tune. MTP rollback is bit-exact
 //   only when the verify and the re-run take the same path.
 constexpr int64_t kGdnHeadDim = 128;  // Dk = Dv, both models
-constexpr int64_t kDeltaRuleChunkMinT = INT64_MAX;  // chunked not faster yet (see above)
 //   ChunkedWmma - the chunk form on the matrix units (one block per value head, the state in WMMA accumulators,
 //              every product as BF16 hi + lo on both operands): prefill. Not bit-identical to the others (FP32
 //              rounding-level differences), so MTP rollback must not mix it with PerToken for one step.
-enum class DeltaRulePath { Auto, PerToken, Chunked, ChunkedWmma };
+enum class DeltaRulePath { Auto, PerToken, ChunkedWmma };
 // ChunkedWmma's products (config gdn-precision): Exact - BF16 hi + lo on both
 // operands, three products (state rel RMS vs the FP32 per-token kernel ~6e-6 after 4096 tokens); Fast - one BF16
 // product (~40% less kernel time, state rel RMS ~3e-3); Half - one F16 product, every unbounded operand power-of-two

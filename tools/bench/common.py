@@ -117,100 +117,124 @@ def warmup_server(base_url: str = "http://127.0.0.1:5300", timeout: float = 30.0
         print(f"[WARMUP] Warning: Server warmup ping failed: {e}")
         return False
 
+def iter_sse_frames(
+    base_url: str,
+    payload: Dict[str, Any],
+    timeout: float = 120.0,
+):
+    """Stream /v1/chat/completions and yield parsed SSE JSON frames."""
+    url = f"{base_url.rstrip('/')}/v1/chat/completions"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                yield json.loads(data_str)
+            except Exception:
+                continue
+
+
 def query_chat_stream(
     base_url: str,
     prompt: str,
     max_tokens: int = 256,
     temperature: float = 0.0,
     seed: int = 2281488,
-    timeout: float = 120.0
+    timeout: float = 120.0,
+    model: str = "thinkingcap-qwen3.8-flash-next",
+    top_p: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Query /v1/chat/completions with streaming to capture exact TTFT and inter-token intervals.
     Uses stream_options.include_usage to read exact token count from the server.
     """
-    url = f"{base_url.rstrip('/')}/v1/chat/completions"
-    payload = {
-        "model": "thinkingcap-qwen3.8-flash-next",
+    payload: Dict[str, Any] = {
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
         "seed": seed,
         "stream": True,
-        "stream_options": {"include_usage": True}
+        "stream_options": {"include_usage": True},
     }
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    
+    if top_p is not None:
+        payload["top_p"] = top_p
+
     start_time = time.time()
     ttft: Optional[float] = None
     chunks: List[str] = []
     chunk_times: List[float] = []
-    completion_tokens: Optional[int] = None
-    gpu_tps: Optional[float] = None
-    prompt_ms: Optional[float] = None
-    mtp_acc_rate: float = 0.0
-    
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8").strip()
-            if not line or not line.startswith("data: "):
-                continue
-            data_str = line[6:]
-            if data_str == "[DONE]":
-                break
-            try:
-                frame = json.loads(data_str)
-            except Exception:
-                continue
-            
-            # Check for usage chunk
-            if "usage" in frame and frame["usage"]:
-                completion_tokens = frame["usage"].get("completion_tokens", 0)
-            if "timings" in frame and frame["timings"]:
-                gpu_tps = frame["timings"].get("predicted_per_second")
-                prompt_ms = frame["timings"].get("prompt_ms")
-            if "strix" in frame and frame["strix"]:
-                mtp_acc_rate = frame["strix"].get("mtp_acceptance_rate", 0.0)
+    usage: Dict[str, Any] = {}
+    timings: Dict[str, Any] = {}
+    strix: Dict[str, Any] = {}
 
-            choices = frame.get("choices", [])
-            if not choices:
-                continue
-            delta = choices[0].get("delta", {})
-            content = delta.get("content") or delta.get("reasoning_content") or ""
-            if content:
-                now = time.time()
-                if ttft is None:
-                    ttft = (now - start_time) * 1000.0  # ms
-                chunks.append(content)
-                chunk_times.append(now)
-                
+    for frame in iter_sse_frames(base_url, payload, timeout=timeout):
+        if frame.get("usage"):
+            usage = frame["usage"]
+        if frame.get("timings"):
+            timings = frame["timings"]
+        if frame.get("strix"):
+            strix = frame["strix"]
+
+        choices = frame.get("choices", [])
+        if not choices:
+            continue
+        delta = choices[0].get("delta", {})
+        content = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+        if content:
+            now = time.time()
+            if ttft is None:
+                ttft = (now - start_time) * 1000.0  # ms
+            chunks.append(content)
+            chunk_times.append(now)
+
     end_time = time.time()
     full_text = "".join(chunks)
-    actual_tokens = completion_tokens if (completion_tokens is not None and completion_tokens > 0) else len(chunk_times)
+    comp_raw = usage.get("completion_tokens")
+    actual_tokens = int(comp_raw) if (comp_raw is not None and int(comp_raw) > 0) else len(chunk_times)
+    prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+    cache_n = int(timings.get("cache_n", 0) or 0)
+    gpu_tps_raw = timings.get("predicted_per_second")
+    gpu_tps = float(gpu_tps_raw) if gpu_tps_raw is not None else None
+    prompt_ms_raw = timings.get("prompt_ms")
+    prompt_ms = float(prompt_ms_raw) if prompt_ms_raw is not None else None
+    prefill_tps = float(timings.get("prompt_per_second", 0.0) or 0.0)
+    mtp_acc_rate = float(strix.get("mtp_acceptance_rate", 0.0) or 0.0)
     wall_sec = end_time - start_time
-    
-    itls_ms: List[float] = []
-    for i in range(1, len(chunk_times)):
-        itls_ms.append((chunk_times[i] - chunk_times[i - 1]) * 1000.0)
-        
+
+    itls_ms = [(chunk_times[i] - chunk_times[i - 1]) * 1000.0 for i in range(1, len(chunk_times))]
+
     decode_sec = (end_time - (start_time + (ttft / 1000.0))) if (ttft and actual_tokens > 1) else wall_sec
     wall_decode_tps = (actual_tokens - 1) / decode_sec if (decode_sec > 0 and actual_tokens > 1) else (actual_tokens / wall_sec if wall_sec > 0 else 0.0)
-    final_tps = gpu_tps if gpu_tps is not None else wall_decode_tps
-    final_ttft = prompt_ms if prompt_ms is not None else (ttft or 0.0)
+    final_tps = gpu_tps if (gpu_tps is not None and gpu_tps > 0.0) else wall_decode_tps
+    final_ttft = prompt_ms if (prompt_ms is not None and prompt_ms > 0.0) else (ttft or 0.0)
 
     return {
         "text": full_text,
         "sha256": compute_sha256(full_text),
+        "prompt_tokens": prompt_tokens,
         "tokens": actual_tokens,
+        "cache_n": cache_n,
         "ttft_ms": final_ttft,
         "wall_sec": wall_sec,
         "decode_tps": final_tps,
         "wall_tps": wall_decode_tps,
         "gpu_tps": gpu_tps or wall_decode_tps,
+        "prefill_tps": prefill_tps,
+        "mtp_drafted": int(strix.get("mtp_drafted_tokens", 0) or 0),
+        "mtp_accepted": int(strix.get("mtp_accepted_tokens", 0) or 0),
         "mtp_acc_rate": mtp_acc_rate,
-        "itls_ms": itls_ms
+        "mtp_draft_calls": int(strix.get("mtp_draft_calls", 0) or 0),
+        "mtp_avg_draft_ms": float(strix.get("mtp_avg_draft_ms", 0.0) or 0.0),
+        "itls_ms": itls_ms,
     }
+
 
 def query_chat_nonstream(
     base_url: str,
@@ -218,57 +242,64 @@ def query_chat_nonstream(
     max_tokens: int = 256,
     temperature: float = 0.0,
     seed: int = 2281488,
-    timeout: float = 180.0
+    timeout: float = 180.0,
+    model: str = "thinkingcap-qwen3.8-flash-next",
+    top_p: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Query /v1/chat/completions without streaming, capturing usage and strix acceleration stats.
     """
     url = f"{base_url.rstrip('/')}/v1/chat/completions"
-    payload = {
-        "model": "thinkingcap-qwen3.8-flash-next",
+    payload: Dict[str, Any] = {
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
         "seed": seed,
-        "stream": False
+        "stream": False,
     }
+    if top_p is not None:
+        payload["top_p"] = top_p
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    
+
     start_time = time.time()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         resp_data = json.loads(resp.read().decode("utf-8"))
     end_time = time.time()
-    
+
     wall_sec = end_time - start_time
     usage = resp_data.get("usage", {})
     timings = resp_data.get("timings", {})
     strix = resp_data.get("strix", {})
     choices = resp_data.get("choices", [])
-    
+
     content = ""
     if choices:
         msg = choices[0].get("message", {})
         content = msg.get("content") or ""
-        
-    completion_tokens = usage.get("completion_tokens", 0)
-    prompt_tokens = usage.get("prompt_tokens", 0)
-    pred_tps = timings.get("predicted_per_second", 0.0)
-    prefill_tps = timings.get("prompt_per_second", 0.0)
-    prompt_ms = timings.get("prompt_ms", 0.0)
-    
+
+    completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+    prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+    pred_tps = float(timings.get("predicted_per_second", 0.0) or 0.0)
+    prefill_tps = float(timings.get("prompt_per_second", 0.0) or 0.0)
+    prompt_ms = float(timings.get("prompt_ms", 0.0) or 0.0)
+
     return {
         "text": content,
         "sha256": compute_sha256(content),
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
+        "prompt_n": int(timings.get("prompt_n", 0) or 0),
+        "cache_n": int(timings.get("cache_n", 0) or 0),
         "wall_sec": wall_sec,
         "ttft_ms": prompt_ms,
+        "prompt_ms": prompt_ms,
         "pred_tps": pred_tps,
         "prefill_tps": prefill_tps,
         "mtp_drafted": strix.get("mtp_drafted_tokens", 0),
         "mtp_accepted": strix.get("mtp_accepted_tokens", 0),
-        "mtp_acc_rate": strix.get("mtp_acceptance_rate", 0.0)
+        "mtp_acc_rate": float(strix.get("mtp_acceptance_rate", 0.0) or 0.0),
     }
 
 def summarize_series(values: List[float]) -> Dict[str, float]:

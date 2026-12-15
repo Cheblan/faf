@@ -1,5 +1,6 @@
 #include "runtime/act_pca.hpp"
 
+#include "common/bf16.hpp"
 #include "common/check.hpp"
 
 #include <algorithm>
@@ -13,21 +14,6 @@
 namespace strix {
 
 namespace {
-
-inline float bf16_to_f32(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    float f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline uint16_t f32_to_bf16(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, sizeof(u));
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
 
 // Classic EISPACK Householder tridiagonalization (0-based n x n symmetric matrix z, outputs d[n], e[n], eigenvectors z).
 void tred2(int n, std::vector<double> &z, std::vector<double> &d, std::vector<double> &e) {
@@ -166,7 +152,7 @@ std::vector<uint16_t> compute_act_pca_basis_bf16(const uint16_t *u_bf16, int64_t
         const int64_t src_i = (n_use == N) ? i : (i * N) / n_use;
         const uint16_t *sp = u_bf16 + src_i * K;
         double *dp = U.data() + i * K;
-        for (int64_t k = 0; k < K; ++k) dp[k] = (double)bf16_to_f32(sp[k]);
+        for (int64_t k = 0; k < K; ++k) dp[k] = (double)bf16_bits_to_f32(sp[k]);
     }
 
     // Dual Gram matrix G = U * U^T [n_use, n_use] in FP64
@@ -269,7 +255,7 @@ std::vector<uint16_t> compute_act_pca_basis_bf16(const uint16_t *u_bf16, int64_t
                 " < ", R, ")");
 
     std::vector<uint16_t> E_bf16((size_t)(R * K));
-    for (size_t i = 0; i < E_bf16.size(); ++i) E_bf16[i] = f32_to_bf16((float)E_f64[i]);
+    for (size_t i = 0; i < E_bf16.size(); ++i) E_bf16[i] = f32_to_bf16_bits((float)E_f64[i]);
     return E_bf16;
 }
 

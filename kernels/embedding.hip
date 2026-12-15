@@ -1,6 +1,7 @@
 #include "kernels/embedding.hpp"
 
 #include "common/hip_check.hpp"
+#include "kernels/math_utils.hpp"
 
 namespace strix::kernels {
 
@@ -10,14 +11,6 @@ constexpr int kThreads = 256;
 constexpr unsigned long long kNoError = ~0ull;
 constexpr int64_t kMaxTokens = 0x7fffffff;
 constexpr int64_t kMaxRowLen = 1 << 20;
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
 
 template <typename T>
 __global__ void __launch_bounds__(kThreads)
@@ -145,14 +138,6 @@ void embedding_lookup(const int32_t *ids, int64_t n_tokens, const Q8DeviceView &
         default: STRIX_FAIL("embedding_lookup: unsupported activation dtype ", (int)act);
     }
     STRIX_HIP_CHECK_LAUNCH("embedding_lookup_q8 ", act_name(act), " n_tokens=", n_tokens, " vocab=", table.N, " d=", table.K);
-}
-
-void check_embedding_error(const EmbeddingError *err_dev, int64_t vocab, hipStream_t stream) {
-    STRIX_CHECK(err_dev != nullptr, "embedding error slot is null");
-    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "before reading the embedding error slot");
-    EmbeddingError e{};
-    STRIX_HIP_CHECK(hipMemcpy(&e, err_dev, sizeof(e), hipMemcpyDeviceToHost), "reading the embedding error slot");
-    report_embedding_error(e, vocab);
 }
 
 void report_embedding_error(const EmbeddingError &e, int64_t vocab) {

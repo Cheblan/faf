@@ -1,6 +1,7 @@
 #include "kernels/residual.hpp"
 
 #include "common/hip_check.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <cstdint>
 
@@ -10,14 +11,6 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int64_t kMaxElems = 1ll << 40;  // far above any real activation; catches a size mix-up
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
 
 __global__ void __launch_bounds__(kThreads) add_f32(float *x, const float *y, int64_t n) {
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x)

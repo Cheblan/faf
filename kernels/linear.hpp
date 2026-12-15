@@ -17,11 +17,8 @@
 namespace strix::kernels {
 
 // y must not overlap x (other blocks may still be reading x while y is written).
-void linear_bf16w(const void *x, const uint16_t *w, void *y, int64_t M, int64_t N, int64_t K, Act act,
-                  hipStream_t stream);
-// Same with y in its own dtype: out_act == act, or BF16 x -> F32 y (outputs
-// kept FP32 in a BF16 run - the router logits); the FP32
-// accumulator is stored unrounded.
+// out_act == act, or BF16 x -> F32 y (outputs kept FP32 in a BF16 run - the router logits);
+// the FP32 accumulator is stored unrounded.
 void linear_bf16w(const void *x, const uint16_t *w, void *y, int64_t M, int64_t N, int64_t K, Act act, Act out_act,
                   hipStream_t stream);
 

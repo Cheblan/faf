@@ -35,7 +35,6 @@ public:
     std::shared_ptr<grammar::GrammarAutomaton> schema(const json::Value &schema, const std::string &path);
 
     size_t size() const;
-    int64_t hits() const;
     int64_t misses() const;
 
 private:

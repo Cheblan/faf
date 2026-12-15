@@ -14,10 +14,6 @@
 
 namespace strix::kernels {
 
-// y[r, c] += bias[c], rows x cols contiguous. Separate from residual_add (per-row vector, not elementwise
-// equal-length); the tower adds a bias after every GEMM.
-void vision_bias_add(void *y, const void *bias, int64_t rows, int64_t cols, Act act, hipStream_t stream);
-
 // LayerNorm (mean-centred, unlike the trunk's RMSNorms): out = (x - mean) / sqrt(var + eps) * g + beta,
 // over rows of d. g/beta FP32 [d]. out == x is allowed (one block per row, reads finish before writes).
 void vision_layernorm(const void *x, const float *g, const float *beta, void *out, int64_t rows, int64_t d,
@@ -25,7 +21,6 @@ void vision_layernorm(const void *x, const float *g, const float *beta, void *ou
 
 // The two GELUs of the tower: the block MLP's gelu_pytorch_tanh and the merger's plain (erf) GELU.
 enum class VisionGelu { Tanh, Erf };
-const char *vision_gelu_name(VisionGelu g);
 void vision_gelu(void *x, int64_t n, VisionGelu gelu, Act act, hipStream_t stream);
 
 // out[r, :] = in[r, :] + sum_t w[r][t] * table[idx[r][t], :] - the learned 48x48 position table

@@ -32,10 +32,8 @@
 
 #include "common/hip_runtime.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <utility>
 
 namespace strix::kernels {
 
@@ -46,10 +44,6 @@ constexpr int64_t kv8_exact_from(int64_t p) { return (p + 1) / kKv8Group * kKv8G
 
 // Bytes of one layer's 8-bit storage (no tail) for capacity rows of W values.
 size_t kv8_bytes(int64_t capacity, int64_t W);
-// The byte ranges {offset, bytes} of one layer's storage (kv8_bytes layout) that rows [0, rows) occupy - K codes, K
-// params, V codes, V params - for paged storage that maps only what is used. rows: a multiple of kKv8Group, at most
-// capacity.
-std::array<std::pair<size_t, size_t>, 4> kv8_used_ranges(int64_t capacity, int64_t W, int64_t rows);
 // Bytes of one tail buffer: [2][kKv8Group][W] in the activation dtype.
 size_t kv8_tail_bytes(int64_t W, Act act);
 
