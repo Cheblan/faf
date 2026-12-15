@@ -467,7 +467,13 @@ void launch_wide_rw2(const char *fn, const uint16_t *x, const Q6DeviceView &w, T
 
 template <typename TX, typename TY>
 void launch(const char *fn, const TX *x, const Q6DeviceView &w, TY *y, int64_t M, hipStream_t stream) {
-    // Exact short-M unrolling for MTP speculative verify and batched verification (M = 1-11)
+    if constexpr (std::is_same_v<TX, uint16_t>) {
+        if (M >= 10) {
+            launch_wide_rw2<TY>(fn, x, w, y, M, split_k(w.K), stream);
+            return;
+        }
+    }
+    // Exact short-M unrolling for MTP speculative verify and batched verification (M = 1-9)
     if (M == 1) launch_mr<TX, TY, 1>(fn, x, w, y, M, split_k(w.K), stream);
     else if (M == 2) launch_mr<TX, TY, 2>(fn, x, w, y, M, split_k(w.K), stream);
     else if (M == 3) launch_mr<TX, TY, 3>(fn, x, w, y, M, split_k(w.K), stream);
@@ -477,21 +483,7 @@ void launch(const char *fn, const TX *x, const Q6DeviceView &w, TY *y, int64_t M
     else if (M == 7) launch_mr<TX, TY, 7>(fn, x, w, y, M, split_k(w.K), stream);
     else if (M == 8) launch_mr<TX, TY, 8>(fn, x, w, y, M, split_k(w.K), stream);
     else if (M == 9) launch_mr<TX, TY, 9>(fn, x, w, y, M, split_k(w.K), stream);
-    else if (M == 10) launch_mr<TX, TY, 10>(fn, x, w, y, M, split_k(w.K), stream);
-    else if (M == 11) launch_mr<TX, TY, 11>(fn, x, w, y, M, split_k(w.K), stream);
-    else {
-        if constexpr (std::is_same_v<TX, uint16_t>) {
-            static const bool use_rw2 = [] {
-                const char *e = std::getenv("FAF_Q6_RW2");
-                return !e || std::atoi(e) != 0;
-            }();
-            if (use_rw2) {
-                launch_wide_rw2<TY>(fn, x, w, y, M, split_k(w.K), stream);
-                return;
-            }
-        }
-        launch_mr<TX, TY, kWideRowsPerPass>(fn, x, w, y, M, split_k(w.K), stream);
-    }
+    else launch_mr<TX, TY, kWideRowsPerPass>(fn, x, w, y, M, split_k(w.K), stream);
 }
 
 }  // namespace
