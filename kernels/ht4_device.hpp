@@ -40,11 +40,12 @@ __device__ __forceinline__ uint32_t ht4_hash_u16(uint32_t state16_masked) {
     if constexpr (UseU24) {
         // Full-rate 24-bit muls speed up VALU-bound decode kernels; WMMA kernels prefer 1-issue v_mul_lo_u32.
         uint32_t lo, hi, h;
-        asm("v_mul_u32_u24 %0, %3, 0xd12d\n\t"
-            "v_mul_u32_u24 %1, %3, 0x83dc\n\t"
+        const uint32_t c_lo = 0xd12du, c_hi = 0x83dcu;
+        asm("v_mul_u32_u24 %0, %4, %3\n\t"
+            "v_mul_u32_u24 %1, %5, %3\n\t"
             "v_lshl_add_u32 %2, %1, 16, %0"
             : "=&v"(lo), "=v"(hi), "=v"(h)
-            : "v"(state16_masked));
+            : "v"(state16_masked), "s"(c_lo), "s"(c_hi));
         return h;
     }
 #endif
@@ -59,25 +60,37 @@ __device__ __forceinline__ float ht4_codebook_f32_u16(uint32_t state16_masked) {
     return fmaf((float)s, 0.00676727294921875f, -3.453125f);
 }
 
-__device__ __forceinline__ uint16_t ht4_codebook_f16_bits_u16(uint32_t state16_masked) {
-    const _Float16 hf = (_Float16)ht4_codebook_f32_u16<true>(state16_masked);
-    uint16_t bits;
-    __builtin_memcpy(&bits, &hf, sizeof(bits));
-    return bits;
-}
-
 template <bool UseU24>
 __device__ __forceinline__ uint32_t ht4_pack_f16x2_u32(uint32_t s_lo, uint32_t s_hi) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t h_lo = ht4_hash_u16<UseU24>(s_lo);
+    const uint32_t h_hi = ht4_hash_u16<UseU24>(s_hi);
+    // 0x6400 + s is exact FP16 (1024 + s) for s in 0..1020; -1329/128 = -10.3828125 = 0xc931.
+    const uint32_t f_lo = __builtin_amdgcn_sad_u8(h_lo, 0u, 0x6400u);
+    const uint32_t f_hi = __builtin_amdgcn_sad_u8(h_hi, 0u, 0x6400u);
+    const uint32_t pk = (f_hi << 16) | f_lo;
+    const ht4_f16x2 v = __builtin_bit_cast(ht4_f16x2, pk);
+    const ht4_f16x2 a = {(_Float16)0.00676727294921875f, (_Float16)0.00676727294921875f};
+    const ht4_f16x2 b = {(_Float16)-10.3828125f, (_Float16)-10.3828125f};
+    const ht4_f16x2 res = __builtin_elementwise_fma(v, a, b);
+    return __builtin_bit_cast(uint32_t, res);
+#else
     const ht4_f16x2 v = {(_Float16)ht4_codebook_f32_u16<UseU24>(s_lo), (_Float16)ht4_codebook_f32_u16<UseU24>(s_hi)};
     return __builtin_bit_cast(uint32_t, v);
+#endif
+}
+
+__device__ __forceinline__ uint16_t ht4_codebook_f16_bits_u16(uint32_t state16_masked) {
+    return (uint16_t)(ht4_pack_f16x2_u32<true>(state16_masked, 0u) & 0xFFFFu);
 }
 
 template <bool UseU24 = true>
 __device__ __forceinline__ void ht4_decode_u32_to_f16x2_4(uint32_t prev, uint32_t cur, uint32_t &p01, uint32_t &p23,
                                                           uint32_t &p45, uint32_t &p67) {
-    const uint32_t s0 = __builtin_amdgcn_alignbit(prev, cur, 28) & 0xFFFFu;
-    const uint32_t s1 = __builtin_amdgcn_alignbit(prev, cur, 24) & 0xFFFFu;
-    const uint32_t s2 = __builtin_amdgcn_alignbit(prev, cur, 20) & 0xFFFFu;
+    const uint32_t pc = __builtin_amdgcn_alignbit(prev, cur, 16);
+    const uint32_t s0 = __builtin_amdgcn_ubfe(pc, 12, 16);
+    const uint32_t s1 = __builtin_amdgcn_ubfe(pc, 8, 16);
+    const uint32_t s2 = __builtin_amdgcn_ubfe(pc, 4, 16);
     const uint32_t s3 = cur >> 16;
     const uint32_t s4 = __builtin_amdgcn_ubfe(cur, 12, 16);
     const uint32_t s5 = __builtin_amdgcn_ubfe(cur, 8, 16);

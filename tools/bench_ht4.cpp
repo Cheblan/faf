@@ -332,6 +332,37 @@ bool verify_linear_ht4(hipStream_t stream) {
                     (long long)M, (long long)N, (long long)K, max_abs, rel, pass ? "PASS" : "FAIL");
     }
 
+    // 0-ULP split invariance: every row m of M in 1..16 must match M=1 bit-for-bit (AR == MTP/suffix verify law).
+    {
+        constexpr int64_t kMaxSplitM = 16;
+        std::vector<uint16_t> h_x_bf16((size_t)(kMaxSplitM * K));
+        for (auto &v : h_x_bf16) v = f32_to_bf16(dist(rng));
+        GpuBuf<uint16_t> d_x((size_t)(kMaxSplitM * K)), d_y1((size_t)(kMaxSplitM * N)), d_ym((size_t)(kMaxSplitM * N));
+        GpuBuf<uint16_t> d_sx((size_t)(kMaxSplitM * K));
+        GpuBuf<float> d_sy((size_t)(kMaxSplitM * N));
+        d_x.upload(h_x_bf16.data(), h_x_bf16.size());
+        for (int64_t m = 0; m < kMaxSplitM; ++m) {
+            linear_ht4(d_x.ptr + m * K, w, d_y1.ptr + m * N, d_sx.ptr, d_sy.ptr, 1, Act::BF16, Act::BF16, stream);
+        }
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<uint16_t> ref_y1((size_t)(kMaxSplitM * N));
+        d_y1.download(ref_y1.data(), ref_y1.size());
+
+        int64_t bad_bits = 0;
+        for (int64_t M : {2, 5, 8, 9, 11, 13, 16}) {
+            linear_ht4(d_x.ptr, w, d_ym.ptr, d_sx.ptr, d_sy.ptr, M, Act::BF16, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<uint16_t> got((size_t)(M * N));
+            d_ym.download(got.data(), got.size());
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (got[i] != ref_y1[i]) ++bad_bits;
+            }
+        }
+        if (bad_bits != 0) ok = false;
+        std::printf("[VERIFY] linear_ht4 0-ULP split invariance (M=1 vs M=2..16): %lld mismatches -> %s\n",
+                    (long long)bad_bits, bad_bits == 0 ? "PASS" : "FAIL");
+    }
+
     return ok;
 }
 
@@ -449,6 +480,42 @@ bool verify_swiglu_fused(hipStream_t stream) {
         if (!pass) ok = false;
         std::printf("[VERIFY] linear_ht4_swiglu_chain M=%-3lld: rel_h=%.6f rel_y=%.6f -> %s\n", (long long)M, rel_h,
                     rel_y, pass ? "PASS" : "FAIL");
+    }
+
+    // 0-ULP split invariance for fused SwiGLU chain across M = 1..16.
+    {
+        constexpr int64_t kMaxSplitM = 16;
+        std::vector<uint16_t> h_x((size_t)(kMaxSplitM * K));
+        for (auto &v : h_x) v = f32_to_bf16(dist(rng));
+        GpuBuf<uint16_t> d_x((size_t)(kMaxSplitM * K)), d_h((size_t)(kMaxSplitM * I));
+        GpuBuf<uint16_t> d_y1((size_t)(kMaxSplitM * N_dn)), d_ym((size_t)(kMaxSplitM * N_dn));
+        GpuBuf<uint16_t> d_sx((size_t)(kMaxSplitM * K));
+        GpuBuf<float> d_sy((size_t)(kMaxSplitM * std::max(N_gu, N_dn)));
+        d_x.upload(h_x.data(), h_x.size());
+        for (int64_t m = 0; m < kMaxSplitM; ++m) {
+            linear_ht4_swiglu(d_x.ptr + m * K, w_gu, d_h.ptr, d_sx.ptr, d_sy.ptr, 1, Act::BF16, Act::BF16, stream,
+                              w_dn.su, true);
+            linear_ht4_from_rot(d_h.ptr, w_dn, d_y1.ptr + m * N_dn, d_sy.ptr, 1, Act::BF16, stream);
+        }
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<uint16_t> ref_y1((size_t)(kMaxSplitM * N_dn));
+        d_y1.download(ref_y1.data(), ref_y1.size());
+
+        int64_t bad_bits = 0;
+        for (int64_t M : {2, 5, 8, 9, 11, 13, 16}) {
+            linear_ht4_swiglu(d_x.ptr, w_gu, d_h.ptr, d_sx.ptr, d_sy.ptr, M, Act::BF16, Act::BF16, stream, w_dn.su,
+                              true);
+            linear_ht4_from_rot(d_h.ptr, w_dn, d_ym.ptr, d_sy.ptr, M, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<uint16_t> got((size_t)(M * N_dn));
+            d_ym.download(got.data(), got.size());
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (got[i] != ref_y1[i]) ++bad_bits;
+            }
+        }
+        if (bad_bits != 0) ok = false;
+        std::printf("[VERIFY] linear_ht4_swiglu 0-ULP split invariance (M=1 vs M=2..16): %lld mismatches -> %s\n",
+                    (long long)bad_bits, bad_bits == 0 ? "PASS" : "FAIL");
     }
     return ok;
 }
