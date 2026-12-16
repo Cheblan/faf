@@ -116,12 +116,22 @@ __device__ inline void load8(const uint16_t *p, int64_t i, float (&v)[8]) {
 // QN: queries per block - kScQ, or 1 for a one-row call (decode): the rows loop's bookkeeping made T = 1 ~3% slower
 // than the one-query kernel it replaced; the QN = 1 instance has that kernel's shape again. Same products in the same
 // order either way.
+template <typename P>
+__device__ inline const P *uniform_ptr_wave(const P *p) {
+    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+    return reinterpret_cast<const P *>((static_cast<uintptr_t>(hi) << 32) | lo);
+}
+
 constexpr int kScQ = 8;
-template <typename T, int QN>
+template <typename T, int QN, int HN>
 __global__ void __launch_bounds__(kThreads)
-    scores_kernel(const T *__restrict__ q, int64_t q_ts, int64_t q_hs, int64_t T_rows, int64_t pos0, int H, int D,
+    scores_kernel(const T *__restrict__ q, int64_t q_ts, int64_t q_hs, int64_t T_rows, int64_t pos0, int H_rt, int D,
                   const T *__restrict__ bk, int64_t cap, float *__restrict__ scores, int64_t ld,
                   const int32_t *__restrict__ block_table, int64_t page_stride) {
+    constexpr int kH = HN > 0 ? HN : kMaxH;
+    const int H = HN > 0 ? HN : H_rt;
     extern __shared__ float qs[];  // [QN][H][D]
     const int64_t t0 = (int64_t)blockIdx.y * QN;
     const int nq = (int)(T_rows - t0 < QN ? T_rows - t0 : QN);
@@ -133,15 +143,16 @@ __global__ void __launch_bounds__(kThreads)
     // The last query sees the most blocks; a key past it is past every query of the group.
     const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= (pos0 + t0 + nq) / kQsaBlock) return;
-    float acc[QN][kMaxH];
+    float acc[QN][kH];
 #pragma unroll
     for (int tq = 0; tq < QN; ++tq)
 #pragma unroll
-        for (int h = 0; h < kMaxH; ++h) acc[tq][h] = 0.f;
+        for (int h = 0; h < kH; ++h) acc[tq][h] = 0.f;
     const int64_t bp = block_table ? (b & 63) : b;
-    const T *bk_p = block_table ? reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(bk) +
-                                                              (int64_t)block_table[b >> 6] * page_stride)
-                                : bk;
+    const T *bk_p = block_table
+                        ? uniform_ptr_wave(reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(bk) +
+                                                                       (int64_t)block_table[b >> 6] * page_stride))
+                        : bk;
     for (int c = 0; c < D / 8; ++c) {
         float v[8];
         load8(bk_p, ((int64_t)c * cap + bp) * 8, v);
@@ -149,8 +160,8 @@ __global__ void __launch_bounds__(kThreads)
         for (int tq = 0; tq < QN; ++tq)
             if (tq < nq)
 #pragma unroll
-                for (int h = 0; h < kMaxH; ++h)
-                    if (h < H)
+                for (int h = 0; h < kH; ++h)
+                    if (HN > 0 || h < H)
 #pragma unroll
                         for (int e = 0; e < 8; ++e) acc[tq][h] = fmaf(qs[(tq * H + h) * D + c * 8 + e], v[e], acc[tq][h]);
     }
@@ -160,8 +171,8 @@ __global__ void __launch_bounds__(kThreads)
         if (tq >= nq || b >= (pos0 + t0 + tq + 1) / kQsaBlock) continue;  // query t0 + tq doesn't see block b
         float s = 0.f;
 #pragma unroll
-        for (int h = 0; h < kMaxH; ++h)
-            if (h < H) s += fmaxf(acc[tq][h], 0.f);
+        for (int h = 0; h < kH; ++h)
+            if (HN > 0 || h < H) s += fmaxf(acc[tq][h], 0.f);
         scores[(t0 + tq) * ld + b] = s / sqrt_d;
     }
 }
@@ -177,23 +188,23 @@ constexpr int kSwKeys = 64, kSwQ = 128, kSwWaves = kSwQ / 16, kSwThreads = kSwWa
 constexpr int64_t kQsaScoresWmmaMinT = 64;  // below: the scalar kernel (decode, MTP verifies, short prefill tails)
 
 __global__ void __launch_bounds__(kSwThreads)
-    scores_wmma_kernel(const uint16_t *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t pos0, int H, int D,
-                       const uint16_t *bk, int64_t cap, int64_t nb, float *scores, int64_t ld,
-                       const int32_t *block_table, int64_t page_stride) {
+    scores_wmma_kernel(const uint16_t *__restrict__ q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t pos0, int H, int D,
+                       const uint16_t *__restrict__ bk, int64_t cap, int64_t nb, float *__restrict__ scores, int64_t ld,
+                       const int32_t *__restrict__ block_table, int64_t page_stride) {
     extern __shared__ __attribute__((aligned(16))) uint16_t ks[];  // kSwKeys * (D + 8)
     const int kld = D + 8;  // padded row (16-byte multiple)
     const int64_t b0 = (int64_t)blockIdx.x * kSwKeys;
+    const uint16_t *__restrict__ bk_p =
+        block_table ? reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(bk) +
+                                                         (int64_t)block_table[blockIdx.x] * page_stride)
+                    : bk;
     // The 64 keys' rows: element (b, d) of the block-key cache sits at ((d / 8) * cap + b) * 8 + d % 8.
     for (int i = threadIdx.x; i < kSwKeys * (D / 8); i += kSwThreads) {
         const int j = i % kSwKeys, c = i / kSwKeys;
         const int64_t b = b0 + j;
         uint4 v = {0u, 0u, 0u, 0u};
         if (b < nb) {
-            const int64_t bp = block_table ? (b & 63) : b;
-            const uint16_t *bk_p =
-                block_table ? reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(bk) +
-                                                                   (int64_t)block_table[b >> 6] * page_stride)
-                            : bk;
+            const int64_t bp = block_table ? (int64_t)j : b;
             v = *reinterpret_cast<const uint4 *>(bk_p + ((int64_t)c * cap + bp) * 8);
         }
         *reinterpret_cast<uint4 *>(ks + j * kld + c * 8) = v;
@@ -973,28 +984,33 @@ void qsa_scores(const void *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t po
         STRIX_HIP_CHECK_LAUNCH(fn, " wmma T=", T, " pos0=", pos0, " blocks=", nb);
         return;
     }
-    const int qn = T == 1 ? 1 : kScQ;
+    const int qn = T == 1 ? 1 : (T <= 4 ? 4 : kScQ);
     dim3 grid((unsigned)((nb + kThreads - 1) / kThreads), (unsigned)((T + qn - 1) / qn)), block(kThreads);
     const size_t lds = (size_t)qn * (size_t)H * (size_t)D * sizeof(float);
     STRIX_CHECK(lds <= 64 * 1024, fn, ": ", qn, " queries x ", H, " heads x ", D, " dims = ", lds,
                 " bytes of LDS, over 64 KiB");
-    auto launch = [&](auto qn_c) {
+    auto launch = [&](auto qn_c, auto hn_c) {
         constexpr int QN = decltype(qn_c)::value;
+        constexpr int HN = decltype(hn_c)::value;
         if (act == Act::F32)
-            scores_kernel<float, QN><<<grid, block, lds, stream>>>(static_cast<const float *>(q), q_ts, q_hs, T, pos0,
-                                                                   (int)H, (int)D,
-                                                                   static_cast<const float *>(block_keys), cap_blocks,
-                                                                   scores, ld, block_table, page_stride);
+            scores_kernel<float, QN, HN><<<grid, block, lds, stream>>>(
+                static_cast<const float *>(q), q_ts, q_hs, T, pos0, (int)H, (int)D,
+                static_cast<const float *>(block_keys), cap_blocks, scores, ld, block_table, page_stride);
         else
-            scores_kernel<uint16_t, QN><<<grid, block, lds, stream>>>(static_cast<const uint16_t *>(q), q_ts, q_hs, T,
-                                                                      pos0, (int)H, (int)D,
-                                                                      static_cast<const uint16_t *>(block_keys),
-                                                                      cap_blocks, scores, ld, block_table, page_stride);
+            scores_kernel<uint16_t, QN, HN><<<grid, block, lds, stream>>>(
+                static_cast<const uint16_t *>(q), q_ts, q_hs, T, pos0, (int)H, (int)D,
+                static_cast<const uint16_t *>(block_keys), cap_blocks, scores, ld, block_table, page_stride);
+    };
+    auto dispatch_h = [&](auto qn_c) {
+        if (H == 4) launch(qn_c, std::integral_constant<int, 4>{});
+        else launch(qn_c, std::integral_constant<int, 0>{});
     };
     if (qn == 1)
-        launch(std::integral_constant<int, 1>{});
+        dispatch_h(std::integral_constant<int, 1>{});
+    else if (qn == 4)
+        dispatch_h(std::integral_constant<int, 4>{});
     else
-        launch(std::integral_constant<int, kScQ>{});
+        dispatch_h(std::integral_constant<int, kScQ>{});
     STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " T=", T, " pos0=", pos0, " blocks=", nb);
 }
 
