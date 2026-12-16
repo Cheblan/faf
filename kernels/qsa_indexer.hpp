@@ -78,10 +78,10 @@ void qsa_scores(const void *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t po
 // times (details at the kernels). A row whose candidates miss (fewer than k, or past the list's 4096) runs the exact
 // select on its whole row: same result.
 enum class TopkPath { Auto, Split, Row, Filter };
-constexpr int64_t kQsaTopkRowMaxT = 8, kQsaTopkRowMaxBlocks = 16384;
-// For small decode/MTP verify queries (T <= 5), TopkPath::Row outperforms Split up to 128k context (nb <= 32768)
-// while remaining bit-identical to Split.
-constexpr int64_t kQsaTopkRowSmallMaxT = 5, kQsaTopkRowSmallMaxBlocks = 32768;
+constexpr int64_t kQsaTopkRowMaxT = 8, kQsaTopkRowMaxBlocks = 12288;
+// For decode/MTP verify queries (T <= 8), TopkPath::Row outperforms Filter up to ~80k context (nb <= 20480);
+// past that, Auto switches directly to the optimized 3-kernel Filter path (eliminating the 5-kernel Split cliff).
+constexpr int64_t kQsaTopkRowSmallMaxT = 8, kQsaTopkRowSmallMaxBlocks = 20480;
 size_t qsa_topk_workspace_bytes(int64_t T);
 void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t k, int32_t *sel, int32_t *nsel,
               void *workspace, size_t workspace_bytes, hipStream_t stream, TopkPath path = TopkPath::Auto);

@@ -1555,7 +1555,7 @@ void Engine::run(Job &job, Slot &sl) {
             // for a result that nothing will send. It is vetoed like any other armed tail - measured: denied its end
             // of turn, it wrote nothing new - and the turn is labelled as well, which is the part a client can act on
             // (res.ends_on_written_call, serve/openai.cpp).
-            if (options_.text_end_guard && !so && parser.in_content() &&
+            if (options_.text_end_guard && !req.raw_completion && !so && parser.in_content() &&
                 parser.tool_calls() == 0 && parser.malformed_calls() == 0) {
                 const TailDecision d = text_end_guard(parser, parser.content_chars(), text_veto_at,
                                                        res.text_end_blocked);
@@ -1856,6 +1856,8 @@ void Engine::run(Job &job, Slot &sl) {
                 id = sampler.sample(logits, 0);
                 ++res.completion_tokens;
                 if (id == im_end_ || id == eot_) {
+                    if (req.raw_completion && req.logprobs)
+                        pending_lps.push_back(sampler.compute_logprob(logits, 0, id, req.top_logprobs));
                     reason = "stop";
                     break;
                 }
@@ -2360,6 +2362,8 @@ void Engine::run(Job &job, Slot &sl) {
                     sl.be->keep_verify_prefix(ids, j + 1);
                     sl.seq.insert(sl.seq.end(), ids.begin(), ids.begin() + j + 1);
                     if (v == im_end_ || v == eot_) {
+                        if (req.raw_completion && req.logprobs)
+                            pending_lps.push_back(sampler.compute_logprob(ml, j, v, req.top_logprobs));
                         step(k, j, j + 1);
                         reason = "stop";
                         break;
@@ -2409,12 +2413,18 @@ void Engine::run(Job &job, Slot &sl) {
         decoding.end(t_dec_end);
         parser.finish(events);
         if (req.logprobs && !pending_lps.empty()) {
+            OutputEvent *target = nullptr;
             for (auto it = events.rbegin(); it != events.rend(); ++it) {
                 if (it->kind == OutputEvent::Kind::Content) {
-                    it->logprobs.insert(it->logprobs.end(), std::make_move_iterator(pending_lps.begin()),
-                                        std::make_move_iterator(pending_lps.end()));
+                    target = &(*it);
                     break;
                 }
+            }
+            if (target) {
+                target->logprobs.insert(target->logprobs.end(), std::make_move_iterator(pending_lps.begin()),
+                                        std::make_move_iterator(pending_lps.end()));
+            } else if (req.raw_completion) {
+                events.push_back({OutputEvent::Kind::Content, {}, {}, std::move(pending_lps)});
             }
             pending_lps.clear();
         }

@@ -1666,6 +1666,7 @@ void HttpServer::routes() {
         }
         base_gen.id = id, base_gen.stream = cr.stream;
         base_gen.one_shot = true;
+        base_gen.raw_completion = true;
         base_gen.logprobs = cr.logprobs.has_value() || (cr.best_of > cr.n);
         base_gen.top_logprobs = cr.logprobs.value_or(0);
         base_gen.sampling = cr.sampling;
@@ -1820,7 +1821,7 @@ void HttpServer::routes() {
                                 return false;
                         }
                         for (const OutputEvent &e : it.events)
-                            if (e.is_text() && !e.text.empty()) {
+                            if (e.is_text() && (!e.text.empty() || (has_lp && !e.logprobs.empty()))) {
                                 json::Value lp_json;
                                 bool attach_lp = false;
                                 if (has_lp && !e.logprobs.empty()) {
