@@ -107,12 +107,12 @@ __device__ __forceinline__ void q8_dot_pair(const float *xptr, const uint4 &pg, 
 }
 
 template <typename T, int G, bool P16 = false>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     linear_q8_experts_gather_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                     const int32_t *ids, int64_t E, int64_t A, T *y, int64_t N, int64_t K, int KS,
                                     uint32_t *err) {
     __shared__ float part[kThreads / 32];
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
+    const int lane = threadIdx.x % warpSize, wave = strix_uniform_i32(threadIdx.x / warpSize), ks = wave % KS;
     const int64_t n = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
     const int64_t slot = (int64_t)blockIdx.z * A + blockIdx.y;
     const int32_t id = ids[slot];
@@ -137,12 +137,12 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 template <typename T, int G, bool P16 = false>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     linear_q8_experts_gather_swiglu_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                            const int32_t *ids, int64_t E, int64_t A, T *y, int64_t N, int64_t K,
                                            int KS, uint32_t *err) {
     __shared__ float part_g[kThreads / 32], part_u[kThreads / 32];
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
+    const int lane = threadIdx.x % warpSize, wave = strix_uniform_i32(threadIdx.x / warpSize), ks = wave % KS;
     const int64_t I = N / 2, j = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
     const int64_t slot = (int64_t)blockIdx.z * A + blockIdx.y;
     const int32_t id = ids[slot];
@@ -171,7 +171,7 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 template <typename T, int G, bool P16 = false>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     linear_q8_experts_combine_kernel(const T *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                      const int32_t *ids, const float *coef, int64_t E, int64_t A, T *y, int64_t N,
                                      int64_t K, int KS, uint32_t *err) {
@@ -179,7 +179,7 @@ __global__ void __launch_bounds__(kThreads)
     __shared__ int32_t s_ids[64];
     __shared__ float s_coef[64];
     __shared__ int s_bad;
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
+    const int lane = threadIdx.x % warpSize, wave = strix_uniform_i32(threadIdx.x / warpSize), ks = wave % KS;
     const int64_t m = blockIdx.x;
     const int64_t n = (int64_t)blockIdx.y * (blockDim.x / warpSize / KS) + wave / KS;
     const uint32_t kc = (uint32_t)(K / kChunk);

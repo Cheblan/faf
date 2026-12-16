@@ -52,7 +52,7 @@ template <> struct QuantTraits<4> {
     __device__ static inline uint32_t code_pair(const uint32_t (&words)[4], const HighBits &, int p) {
         const uint32_t b = (words[p / 4] >> (8 * (p % 4))) & 0xFFu;
         const float lo = (float)(b & 0xFu), hi = (float)(b >> 4);
-        return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+        return pack_bf16_pair_exact(lo, hi);
     }
 
     __device__ static inline uint32_t code_at(const uint32_t (&words)[4], const HighBits &, int i) {
@@ -95,7 +95,7 @@ template <> struct QuantTraits<5> {
         const uint32_t hn = (hb.w >> (2 * p)) & 0x3u;
         const float c0 = (float)((b & 0xFu) | ((hn & 1u) << 4));
         const float c1 = (float)((b >> 4) | ((hn >> 1) << 4));
-        return (__float_as_uint(c0) >> 16) | (__float_as_uint(c1) & 0xffff0000u);
+        return pack_bf16_pair_exact(c0, c1);
     }
 
     __device__ static inline uint32_t code_at(const uint32_t (&words)[4], const HighBits &hb, int i) {
@@ -143,7 +143,7 @@ template <> struct QuantTraits<6> {
         const uint32_t hn = (hw >> (4 * (p % 8))) & 0xFu;
         const float c0 = (float)((b & 0xFu) | ((hn & 0x3u) << 4));
         const float c1 = (float)((b >> 4) | ((hn >> 2) << 4));
-        return (__float_as_uint(c0) >> 16) | (__float_as_uint(c1) & 0xffff0000u);
+        return pack_bf16_pair_exact(c0, c1);
     }
 
     __device__ static inline uint32_t code_at(const uint32_t (&words)[4], const HighBits &hb, int i) {
@@ -181,7 +181,7 @@ template <> struct QuantTraits<8> {
     __device__ static inline uint32_t code_pair(const uint32_t (&words)[4], const HighBits &, int p) {
         const uint32_t w = words[p / 2], sh = 16 * (p % 2);
         const float lo = (float)((w >> sh) & 0xFFu), hi = (float)((w >> (sh + 8)) & 0xFFu);
-        return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+        return pack_bf16_pair_exact(lo, hi);
     }
 
     __device__ static inline uint32_t code_at(const uint32_t (&words)[4], const HighBits &, int i) {
@@ -197,7 +197,7 @@ __global__ void __launch_bounds__(kDenseQThreads)
     constexpr int kChunk = Traits::kChunk;
     __shared__ float part[kDenseQThreads / 32][MR];
     const int lane = threadIdx.x % warpSize;
-    const int wave = threadIdx.x / warpSize;
+    const int wave = strix_uniform_i32(threadIdx.x / warpSize);
     const int64_t n = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
     const int ks = wave % KS;
     const int64_t m0 = (int64_t)blockIdx.y * MR;

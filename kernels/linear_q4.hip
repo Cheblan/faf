@@ -40,7 +40,7 @@ __device__ __forceinline__ uint32_t code_pair_q45(uint32_t wi, uint32_t hbw, int
         c1 |= (hn >> 1) << 4;
     }
     const float f0 = (float)c0, f1 = (float)c1;
-    return (__float_as_uint(f0) >> 16) | (__float_as_uint(f1) & 0xffff0000u);
+    return pack_bf16_pair_exact(f0, f1);
 }
 
 // Helper: load one 32-code Q4/Q5 chunk (codes, high bits, scale, min).
@@ -70,12 +70,12 @@ __device__ __forceinline__ void load_q4_chunk(const uint8_t *q, const uint16_t *
 }
 
 template <typename T, int G, int HB, bool P16 = false>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     linear_q4_experts_gather_swiglu_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                            const int32_t *ids, int64_t E, int64_t A, T *y, int64_t N, int64_t K,
                                            int KS, uint32_t *err) {
     __shared__ float part_g[kThreads / 32], part_u[kThreads / 32];
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
+    const int lane = threadIdx.x % warpSize, wave = strix_uniform_i32(threadIdx.x / warpSize), ks = wave % KS;
     const int64_t I = N / 2, j = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
     const int64_t slot = (int64_t)blockIdx.z * A + blockIdx.y;
     const int32_t id = ids[slot];
@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(256)
 }
 
 template <typename T, int G, int HB, bool P16, int MAX_R>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     linear_q4_experts_gather_swiglu_dedup_kernel(const T *x, const uint8_t *q, const uint16_t *scale,
                                                  const uint16_t *minv, const int32_t *ws, int64_t S, int64_t E,
                                                  int64_t A, T *y, int64_t N, int64_t K, int KS) {
@@ -209,7 +209,7 @@ __global__ void __launch_bounds__(kThreads)
     }
     __syncthreads();
 
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
+    const int lane = threadIdx.x % warpSize, wave = strix_uniform_i32(threadIdx.x / warpSize), ks = wave % KS;
     const int64_t I = N / 2, j = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
     const bool ok = id >= 0 && id < E;
     float vg[MAX_R], vu[MAX_R];
@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(kThreads)
 // Co-schedules tokens on blockIdx.x (m = blockIdx.x, col_blk = blockIdx.y) for L2/MALL reuse,
 // caches ids/coef in LDS, and eliminates integer division/modulo from the K loop.
 template <typename T, int G, int HB, bool P16 = false>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     linear_q4_experts_combine_kernel(const T *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                      const int32_t *ids, const float *coef, int64_t E, int64_t A, T *y, int64_t N,
                                      int64_t K, int KS, uint32_t *err) {
@@ -304,7 +304,7 @@ __global__ void __launch_bounds__(kThreads)
     __shared__ int32_t s_ids[64];
     __shared__ float s_coef[64];
     __shared__ uint8_t s_ok[64];
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
+    const int lane = threadIdx.x % warpSize, wave = strix_uniform_i32(threadIdx.x / warpSize), ks = wave % KS;
     const int64_t m = blockIdx.x;
     const int64_t n = (int64_t)blockIdx.y * (blockDim.x / warpSize / KS) + wave / KS;
     const uint32_t kc = (uint32_t)(K / kChunk);  // chunks per expert row (32-bit: A*kc < 2^32, checked on launch)
@@ -385,12 +385,12 @@ __global__ void __launch_bounds__(kThreads)
 
 // Short 125B down: preserve combine's (token, column) grid and flattened A*K reduction.
 // One wave owns each output. Keep route metadata in lanes 0..A-1 instead of staging terms in LDS.
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     q4_combine_wave_kernel(const uint16_t *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                            const int32_t *ids, const float *coef, int E, int A, uint16_t *y, uint32_t *err) {
     constexpr int K = 640, N = 2560, chunks = K / kChunk;
     const int m = blockIdx.x, lane = threadIdx.x % 32;
-    const int n = blockIdx.y * (kThreads / 32) + threadIdx.x / 32;
+    const int n = blockIdx.y * (kThreads / 32) + strix_uniform_i32(threadIdx.x / 32);
     const int slot = m * A + lane;
     const int id = lane < A ? ids[slot] : 0;
     const float weight = lane < A ? coef[slot] : 0.f;

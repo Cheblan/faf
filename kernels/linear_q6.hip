@@ -24,7 +24,7 @@ __global__ void __launch_bounds__(kThreads)
                               int64_t M, int64_t N, int64_t K, int KS) {
     __shared__ float part[kThreads / 32][2][kWideRowsPerPass];
     const int lane = threadIdx.x % warpSize;
-    const int wave = threadIdx.x / warpSize;
+    const int wave = strix_uniform_i32(threadIdx.x / warpSize);
     const int64_t n0 = ((int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS) * 2;
     const int ks = wave % KS;
     const int64_t m0 = (int64_t)blockIdx.y * kWideRowsPerPass;
