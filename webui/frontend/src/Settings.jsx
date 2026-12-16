@@ -303,8 +303,10 @@ function Option({ id, option, value, changed, paths, onChange }) {
   if (wide && pathOptions.length > 0) {
     return (
       <Autocomplete
+        id={id}
         freeSolo
         disableClearable
+        openOnFocus
         options={pathOptions}
         value={value ?? ''}
         inputValue={value ?? ''}
@@ -315,6 +317,11 @@ function Option({ id, option, value, changed, paths, onChange }) {
         onInputChange={(_, next, reason) => {
           if (reason === 'input') onChange(next);
         }}
+        filterOptions={(opts, state) => {
+          const q = state.inputValue.trim().toLowerCase();
+          if (!q || state.inputValue === (value ?? '')) return opts;
+          return opts.filter((o) => o.toLowerCase().includes(q));
+        }}
         renderOption={(props, opt) => (
           <Box component="li" {...props} key={opt} sx={{ fontFamily: mono, fontSize: '0.8125rem' }}>
             {opt}
@@ -322,6 +329,8 @@ function Option({ id, option, value, changed, paths, onChange }) {
         )}
         sx={{
           gridColumn: '1 / -1',
+          '& .MuiOutlinedInput-root.MuiAutocomplete-inputRoot': { py: 0, pl: 0, pr: '6px !important' },
+          '& .MuiOutlinedInput-root.MuiAutocomplete-inputRoot .MuiAutocomplete-input': { py: '8.5px', px: '14px' },
           ...(changed && !error && {
             '& .MuiOutlinedInput-notchedOutline': { borderColor: (t) => t.vars.palette.md.primary, borderWidth: 2 },
             '& .MuiInputLabel-root': { color: 'md.primary', fontWeight: 700 },
@@ -331,7 +340,6 @@ function Option({ id, option, value, changed, paths, onChange }) {
         renderInput={(params) => (
           <TextField
             {...params}
-            id={id}
             fullWidth
             label={label}
             placeholder={option.default}
@@ -339,16 +347,15 @@ function Option({ id, option, value, changed, paths, onChange }) {
             helperText={error || undefined}
             autoComplete="off"
             slotProps={{
-              inputLabel: { shrink: true },
+              inputLabel: { ...params.slotProps?.inputLabel, shrink: true },
               htmlInput: {
-                ...params.inputProps,
+                ...params.slotProps?.htmlInput,
                 spellCheck: false,
                 style: { fontFamily: mono, fontSize: '0.8125rem' },
               },
               input: {
-                ...params.InputProps,
+                ...params.slotProps?.input,
                 notched: true,
-                sx: { pr: '6px !important' },
                 endAdornment: (
                   <InputAdornment position="end" sx={{ ml: 0.5 }}>
                     <IconButton
