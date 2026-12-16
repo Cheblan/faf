@@ -6,6 +6,7 @@ import UndoRounded from '@mui/icons-material/UndoRounded';
 import VisibilityOffRounded from '@mui/icons-material/VisibilityOffRounded';
 import VisibilityRounded from '@mui/icons-material/VisibilityRounded';
 import Alert from '@mui/material/Alert';
+import Autocomplete from '@mui/material/Autocomplete';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import ButtonBase from '@mui/material/ButtonBase';
@@ -161,7 +162,7 @@ function problem(option, value) {
   return null;
 }
 
-function Option({ id, option, value, changed, onChange }) {
+function Option({ id, option, value, changed, paths, onChange }) {
   const [reveal, setReveal] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
   const unset = value == null;
@@ -298,6 +299,83 @@ function Option({ id, option, value, changed, onChange }) {
     );
   }
 
+  const pathOptions = wide ? (paths?.[option.name] ?? []) : [];
+  if (wide && pathOptions.length > 0) {
+    return (
+      <Autocomplete
+        freeSolo
+        disableClearable
+        options={pathOptions}
+        value={value ?? ''}
+        inputValue={value ?? ''}
+        open={selectOpen}
+        onOpen={() => setSelectOpen(true)}
+        onClose={() => setSelectOpen(false)}
+        onChange={(_, next) => onChange(next ?? '')}
+        onInputChange={(_, next, reason) => {
+          if (reason === 'input') onChange(next);
+        }}
+        renderOption={(props, opt) => (
+          <Box component="li" {...props} key={opt} sx={{ fontFamily: mono, fontSize: '0.8125rem' }}>
+            {opt}
+          </Box>
+        )}
+        sx={{
+          gridColumn: '1 / -1',
+          ...(changed && !error && {
+            '& .MuiOutlinedInput-notchedOutline': { borderColor: (t) => t.vars.palette.md.primary, borderWidth: 2 },
+            '& .MuiInputLabel-root': { color: 'md.primary', fontWeight: 700 },
+            '& .MuiOutlinedInput-notchedOutline legend': { fontWeight: 700 },
+          }),
+        }}
+        renderInput={(params) => (
+          <TextField
+            {...params}
+            id={id}
+            fullWidth
+            label={label}
+            placeholder={option.default}
+            error={Boolean(error)}
+            helperText={error || undefined}
+            autoComplete="off"
+            slotProps={{
+              inputLabel: { shrink: true },
+              htmlInput: {
+                ...params.inputProps,
+                spellCheck: false,
+                style: { fontFamily: mono, fontSize: '0.8125rem' },
+              },
+              input: {
+                ...params.InputProps,
+                notched: true,
+                sx: { pr: '6px !important' },
+                endAdornment: (
+                  <InputAdornment position="end" sx={{ ml: 0.5 }}>
+                    <IconButton
+                      size="small"
+                      aria-label={`Open ${option.name} paths`}
+                      tabIndex={-1}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setSelectOpen((v) => !v);
+                      }}
+                      sx={{ width: 28, height: 28 }}
+                    >
+                      <ArrowDropDownRounded
+                        sx={{ fontSize: 20, transform: selectOpen ? 'rotate(180deg)' : 'none', transition: 'transform 150ms' }}
+                      />
+                    </IconButton>
+                    {tools}
+                  </InputAdornment>
+                ),
+              },
+            }}
+          />
+        )}
+      />
+    );
+  }
+
   return (
     <TextField
       id={id}
@@ -410,7 +488,7 @@ function Groups({ schema, group, changes, query, onPick }) {
   );
 }
 
-function Editor({ name, visible, missing, toolbar, schema, schemaError, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
+function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
   const [doc, setDoc] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [view, setView] = useState('form');
@@ -620,6 +698,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, group, s
                         id={`${name}--${option.name}`}
                         option={option}
                         changed={changed}
+                        paths={paths}
                         value={changed ? changes[option.name] : doc.values[option.name]}
                         onChange={(value) => edit(option, value)}
                       />
@@ -708,6 +787,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, group, s
 export default function Settings({ active, data, offline, selected, onSelect, ...rest }) {
   const [schema, setSchema] = useState(null);
   const [schemaError, setSchemaError] = useState(null);
+  const [paths, setPaths] = useState({});
   const [group, setGroup] = useState(0);
   const [query, setQuery] = useState('');
   const [visited, setVisited] = useState([]);
@@ -731,6 +811,11 @@ export default function Settings({ active, data, offline, selected, onSelect, ..
       (e) => setSchemaError(e.message),
     );
   }, [active, schema, checker]);
+
+  useEffect(() => {
+    if (!active || offline) return;
+    api('/api/paths').then(setPaths, () => {});
+  }, [active, offline]);
 
   const unsaved = names.some((n) => dirty[n]);
   useEffect(() => {
@@ -783,6 +868,7 @@ export default function Settings({ active, data, offline, selected, onSelect, ..
             toolbar={toolbar}
             schema={schema}
             schemaError={schemaError}
+            paths={paths}
             group={group}
             setGroup={setGroup}
             query={query}

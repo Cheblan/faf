@@ -189,6 +189,86 @@ func (a *app) checkerArgs(args ...string) []string {
 	return append([]string{"--models-dir", a.modelsDir}, args...)
 }
 
+// paths discovers model weights, n-gram tables, tokenizers, configs, LoRA directories, and cache dirs under modelsDir.
+func (a *app) paths() map[string][]string {
+	root := a.modelsDir
+	if root == "" {
+		root = "/models"
+	}
+	sets := map[string]map[string]bool{
+		"weights":              {},
+		"ngram":                {},
+		"tokenizer":            {},
+		"generation-config":    {},
+		"prompt-cache-dir":     {},
+		"lm-head-lora":         {},
+		"mtp-calib-cache-file": {},
+		"capture-dir":          {},
+	}
+	visited := 0
+	const maxVisited = 4096
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if visited >= maxVisited {
+			return fs.SkipAll
+		}
+		visited++
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return nil
+		}
+		if rel == "." {
+			return nil
+		}
+		depth := strings.Count(rel, string(filepath.Separator)) + 1
+		name := d.Name()
+		if d.IsDir() {
+			if strings.HasPrefix(name, ".") {
+				return filepath.SkipDir
+			}
+			if depth == 1 {
+				sets["prompt-cache-dir"][p] = true
+				sets["capture-dir"][p] = true
+				if name == "prompt-cache" {
+					return filepath.SkipDir
+				}
+			}
+			if depth >= 4 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		switch {
+		case strings.HasSuffix(name, ".faf") && name != "vision.faf":
+			sets["weights"][p] = true
+		case strings.HasSuffix(name, ".table"):
+			sets["ngram"][p] = true
+		case name == "tokenizer.json":
+			sets["tokenizer"][p] = true
+		case name == "generation_config.json":
+			sets["generation-config"][p] = true
+		case name == "adapter_config.json":
+			sets["lm-head-lora"][filepath.Dir(p)] = true
+		case strings.HasSuffix(name, ".json") && strings.Contains(strings.ToLower(name), "calib"):
+			sets["mtp-calib-cache-file"][p] = true
+		}
+		return nil
+	})
+
+	out := make(map[string][]string, len(sets))
+	offFirst := map[string]bool{"lm-head-lora": true, "mtp-calib-cache-file": true, "capture-dir": true}
+	for k, m := range sets {
+		items := slices.Sorted(maps.Keys(m))
+		if offFirst[k] {
+			items = append([]string{"off"}, items...)
+		}
+		out[k] = items
+	}
+	return out
+}
+
 // check is the engine's own validation of a file; 422 with its message.
 func (a *app) check(path, label string) error {
 	stdout, stderr, code, err := a.runChecker(a.checkerArgs("--config", path, "--print-config")...)

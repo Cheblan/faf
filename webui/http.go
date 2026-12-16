@@ -151,6 +151,8 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 	case get && path == "/api/schema":
 		groups, err := a.groups()
 		return http.StatusOK, map[string]any{"groups": groups}, err
+	case get && path == "/api/paths":
+		return http.StatusOK, a.paths(), nil
 	case get && path == "/api/metrics":
 		return http.StatusOK, a.metrics(), nil
 	case get && path == "/api/metrics/history":

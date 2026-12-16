@@ -811,3 +811,42 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 		t.Error(a.names())
 	}
 }
+
+func TestPathsDiscoversModelsAndLoras(t *testing.T) {
+	e := newEnv(t, time.Second)
+	e.app.modelsDir = e.models
+	for _, rel := range []string{
+		"m1/weights.faf",
+		"m1/vision.faf",
+		"m1/ngram.table",
+		"m1/tokenizer.json",
+		"m1/generation_config.json",
+		"lora1/peft/adapter_config.json",
+		"prompt-cache/blob.bin",
+	} {
+		p := filepath.Join(e.models, rel)
+		must(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		must(t, os.WriteFile(p, []byte("x"), 0o644))
+	}
+	got := e.get("/api/paths")
+	toStrs := func(key string) []string {
+		raw := got[key].([]any)
+		out := make([]string, len(raw))
+		for i, v := range raw {
+			out[i] = v.(string)
+		}
+		return out
+	}
+	if !slices.Contains(toStrs("weights"), filepath.Join(e.models, "m1/weights.faf")) {
+		t.Errorf("missing weights: %v", toStrs("weights"))
+	}
+	if slices.Contains(toStrs("weights"), filepath.Join(e.models, "m1/vision.faf")) {
+		t.Errorf("vision.faf must not be listed in weights: %v", toStrs("weights"))
+	}
+	if !slices.Equal(toStrs("lm-head-lora"), []string{"off", filepath.Join(e.models, "lora1/peft")}) {
+		t.Errorf("lm-head-lora: %v", toStrs("lm-head-lora"))
+	}
+	if !slices.Contains(toStrs("prompt-cache-dir"), filepath.Join(e.models, "prompt-cache")) {
+		t.Errorf("prompt-cache-dir: %v", toStrs("prompt-cache-dir"))
+	}
+}
