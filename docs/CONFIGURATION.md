@@ -164,7 +164,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
-| `ngram-cache-rows` | `Int` | `0` to `67108864` | `8388608` | Capacity of hot n-gram table LRU row cache in host RAM (8,388,608 rows ≈ 1.5 GiB RAM). Enables instant RAM-tier lookahead without NVMe disk latency. `0` disables row caching. |
+| `ngram-cache-rows` | `Int` | `0` to `67108864` | `16777216` | Capacity of hot n-gram table LRU row cache in host RAM (16,777,216 rows, ~2.5 GiB on 35B / ~3.0 GiB on 125B for Q8 tables). Enables instant RAM-tier lookahead without NVMe disk latency. `0` disables row caching. |
 
 ---
 
