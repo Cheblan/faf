@@ -27,6 +27,127 @@ import { api, count, missingFiles, profileUrl } from './util.js';
 const isNumber = (option) => option.kind === 'int' || option.kind === 'number';
 const range = (option) => option.lo != null && option.hi != null && `${count(option.lo)} – ${count(option.hi)}`;
 
+function splitTopLevel(text) {
+  const parts = [];
+  let depth = 0;
+  let inQuote = false;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuote) {
+      if (ch === '"' && text[i - 1] !== '\\') inQuote = false;
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+    } else if (ch === '(') {
+      depth++;
+    } else if (ch === ')' && depth > 0) {
+      depth--;
+    } else if (depth === 0) {
+      for (const sep of [', or ', '; ', ', ', ' or ']) {
+        if (text.startsWith(sep, i)) {
+          parts.push(text.slice(start, i).trim());
+          i += sep.length - 1;
+          start = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function parseHelpChoices(help, choices) {
+  if (!help) return null;
+  const colons = [];
+  let depth = 0;
+  let inQuote = false;
+  for (let i = 0; i < help.length - 1; i++) {
+    const ch = help[i];
+    if (inQuote) {
+      if (ch === '"' && help[i - 1] !== '\\') inQuote = false;
+      continue;
+    }
+    if (ch === '"') inQuote = true;
+    else if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    else if (depth === 0 && ch === ':' && help[i + 1] === ' ') colons.push(i);
+  }
+  if (!colons.length) return null;
+
+  const sortedChoices = choices?.length ? [...choices].sort((a, b) => b.length - a.length) : [];
+  let splitAt = -1;
+  for (const idx of colons) {
+    const tail = help.slice(idx + 2).trimStart();
+    if (sortedChoices.some((c) => tail.startsWith(c)) || tail.startsWith("'")) {
+      splitAt = idx;
+      break;
+    }
+  }
+  if (splitAt < 0) splitAt = colons.at(-1);
+
+  const intro = help.slice(0, splitAt).trim();
+  const tail = help.slice(splitAt + 2).trim();
+  const parts = splitTopLevel(tail);
+  if (parts.length < 2) return null;
+
+  const items = [];
+  for (const part of parts) {
+    if (sortedChoices.length) {
+      const matched = sortedChoices.find((c) => {
+        if (!part.startsWith(c)) return false;
+        const next = part[c.length];
+        return next == null || next === ' ' || next === '(' || next === '=';
+      });
+      if (!matched) return null;
+      const rest = part.slice(matched.length).trim();
+      let desc = '';
+      if (rest.startsWith('(') && rest.endsWith(')')) desc = rest.slice(1, -1).trim();
+      else if (rest.startsWith('=')) desc = rest.slice(1).trim();
+      else if (rest) return null;
+      if (/^both\b/i.test(desc)) return null;
+      items.push({ name: matched, desc });
+    } else {
+      const m = part.match(/^('[^']+'[^()]*?)\s*\((.*)\)$/);
+      if (!m) return null;
+      items.push({ name: m[1].trim(), desc: m[2].trim() });
+    }
+  }
+
+  if (items.length < 2 || (!items.some((i) => i.desc) && items.length < 3)) return null;
+  return { intro, items };
+}
+
+function OptionHelp({ option }) {
+  const parsed = parseHelpChoices(option.help, option.choices);
+  if (!parsed) return option.help;
+  return (
+    <>
+      <Box>{parsed.intro}:</Box>
+      <Box component="ul" sx={{ m: '8px 0 0', p: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+        {parsed.items.map((item) => (
+          <Box component="li" key={item.name} sx={{ lineHeight: 1.4 }}>
+            <Box
+              component="span"
+              sx={{
+                fontFamily: mono,
+                fontWeight: 700,
+                color: item.name === option.default ? 'md.primary' : 'md.onSurface',
+              }}
+            >
+              {item.name}
+            </Box>
+            {item.desc && `: ${item.desc}`}
+          </Box>
+        ))}
+      </Box>
+    </>
+  );
+}
+
 // Early feedback only; the engine's own checker decides on save.
 function problem(option, value) {
   if (value == null) return null;
@@ -63,7 +184,7 @@ function Option({ id, option, value, changed, onChange }) {
         </IconButton>
       )}
       <Info label={`About ${option.name}`}>
-        {option.help}
+        <OptionHelp option={option} />
         <Box sx={{ mt: 1, fontWeight: 600, overflowWrap: 'anywhere' }}>
           Default {option.default || 'empty'}
           {limits && `, range ${limits}`}

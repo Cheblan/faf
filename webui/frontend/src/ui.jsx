@@ -33,7 +33,7 @@ export function Info({ label, children }) {
           slotProps={{
             tooltip: {
               sx: {
-                maxWidth: 360,
+                maxWidth: 440,
                 p: 1.5,
                 borderRadius: '12px',
                 typography: 'body2',
