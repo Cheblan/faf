@@ -243,14 +243,15 @@ port = 5300
 total-slots = 4
 
 # --- Slot Memory Controls ---
-capacity = 262144
-total-capacity = 1048576
+capacity = 1048576
+total-capacity = 2097152
 kv-cache = q8
 rope-yarn-factor = 1
 
 # --- Prefill Scheduling (Pareto Saturation Knee) ---
 chunk = 8192
 chunk-shared = 1024
+prefill-yield = 2
 
 # --- Compute Precision ---
 gdn-precision = half-u
@@ -297,6 +298,7 @@ think-nudge = on
 think-end-guard = on
 text-end-guard = on             # no stop in the answer text at a heading / open code span / a comma
 literal-tags = auto             # off on Qwen4-35B-A3B (natively emits '</think><tool_call>' without a newline), on on Flash Next
+chat-template = qwen4
 think-close-on-call = on
 think-nudge-rate = 0.25
 think-nudge-min-tokens = 3072
@@ -329,14 +331,15 @@ port = 5300
 total-slots = 4
 
 # --- Slot Memory Controls ---
-capacity = 262144
+capacity = 524288
 total-capacity = 1048576
 kv-cache = q8
-rope-yarn-factor = 1
+rope-yarn-factor = 2
 
 # --- Prefill Scheduling (Pareto Saturation Knee) ---
 chunk = 8192
 chunk-shared = 1024
+prefill-yield = 2
 
 # --- Compute Precision ---
 gdn-precision = half-u
