@@ -282,10 +282,31 @@ __device__ inline bool arrive_last(uint32_t *count, uint32_t nwg) {
     return s_last;
 }
 
+// Exclusive sum of v over the threads before this one (thread order) and the workgroup's total, for kThreads = 256.
+__device__ inline uint32_t wg256_scan_u32(uint32_t v, int *s_wave, uint32_t &total) {
+    const int lane = (int)threadIdx.x % warpSize, wave = (int)threadIdx.x / warpSize, nw = kThreads / warpSize;
+    uint32_t inc = v;
+    for (int off = 1; off < warpSize; off <<= 1) {
+        const uint32_t o = (uint32_t)__shfl_up((int)inc, off);
+        if (lane >= off) inc += o;
+    }
+    if (lane == warpSize - 1) s_wave[wave] = (int)inc;
+    __syncthreads();
+    uint32_t wbefore = 0, tot = 0;
+    for (int w = 0; w < nw; ++w) {
+        const uint32_t c = (uint32_t)s_wave[w];
+        wbefore += w < wave ? c : 0u;
+        tot += c;
+    }
+    __syncthreads();  // s_wave is reused
+    total = tot;
+    return wbefore + inc - v;
+}
+
 __global__ void __launch_bounds__(kThreads)
     topk_hist_kernel(const float *scores, int64_t ld, int64_t pos0, int k, int pass, uint32_t *ws) {
     __shared__ uint32_t hist[kBins];
-    __shared__ int scan[kThreads];
+    __shared__ int s_wave[kThreads / 32];
     __shared__ uint32_t s_digit, s_above;
     __shared__ int s_idx;
     const int64_t t = blockIdx.y, n = (pos0 + t + 1) / kQsaBlock;
@@ -319,15 +340,9 @@ __global__ void __launch_bounds__(kThreads)
     const int j = threadIdx.x;
     uint32_t own = 0;
     for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
-    scan[kThreads - 1 - j] = (int)own;  // reversed: an inclusive scan then sums the bins from the top down
-    __syncthreads();
-    for (int o = 1; o < kThreads; o <<= 1) {
-        const int v = (int)threadIdx.x >= o ? scan[threadIdx.x - o] : 0;
-        __syncthreads();
-        scan[threadIdx.x] += v;
-        __syncthreads();
-    }
-    uint32_t above = (uint32_t)scan[kThreads - 1 - j] - own;
+    uint32_t total_bins = 0;
+    const uint32_t before = wg256_scan_u32(own, s_wave, total_bins);
+    uint32_t above = total_bins - (before + own);
     if (above < remaining && above + own >= remaining) {  // exactly one thread (the matching keys >= remaining)
         for (int b = kPer - 1; b >= 0; --b) {
             const uint32_t c = hist[j * kPer + b];
@@ -350,19 +365,22 @@ __global__ void __launch_bounds__(kThreads)
     if (equal <= need) return;
     __syncthreads();
     int taken = 0;
+    const int lane = (int)threadIdx.x % warpSize, wave = (int)threadIdx.x / warpSize, nw = kThreads / warpSize;
     for (int64_t start = 0; start < n && taken < (int)need; start += kThreads) {
         const int64_t i = start + threadIdx.x;
-        const int f = (i < n && order_key(row[i]) == key) ? 1 : 0;
-        scan[threadIdx.x] = f;
+        const bool f = (i < n && order_key(row[i]) == key);
+        const unsigned long long bm = __ballot(f);
+        const int in_wave = __popcll(bm & ((1ull << lane) - 1ull)) + (f ? 1 : 0);
+        if (lane == 0) s_wave[wave] = __popcll(bm);
         __syncthreads();
-        for (int o = 1; o < kThreads; o <<= 1) {  // inclusive scan (Hillis-Steele)
-            const int v = (int)threadIdx.x >= o ? scan[threadIdx.x - o] : 0;
-            __syncthreads();
-            scan[threadIdx.x] += v;
-            __syncthreads();
+        int wbefore = 0, wtot = 0;
+        for (int w_i = 0; w_i < nw; ++w_i) {
+            const int c = s_wave[w_i];
+            wbefore += w_i < wave ? c : 0;
+            wtot += c;
         }
-        if (f && taken + scan[threadIdx.x] == (int)need) s_idx = (int)i;
-        taken += scan[kThreads - 1];
+        if (f && taken + wbefore + in_wave == (int)need) s_idx = (int)i;
+        taken += wtot;
         __syncthreads();
     }
     if (threadIdx.x == 0) w[kWsIdxThr] = (uint32_t)s_idx;
@@ -593,7 +611,9 @@ constexpr int kBoundPer = 4;
 constexpr int kBoundSurvivors = kThreads * kBoundPer;
 __global__ void __launch_bounds__(kThreads) topk_filter_bound_kernel(const float *scores, int64_t ld, int64_t pos0, int k,
                                                                      uint32_t *fw) {
-    __shared__ uint32_t surv[kBoundSurvivors];
+    __shared__ uint32_t hist[kBins];
+    __shared__ int s_wave[kThreads / 32];
+    __shared__ uint32_t s_digit, s_above;
     const int64_t t = blockIdx.x, n = (pos0 + t + 1) / kQsaBlock;
     uint32_t *w = fw + t * kFwStride;
     if (threadIdx.x == 0) w[kFwCount] = 0u;
@@ -619,29 +639,50 @@ __global__ void __launch_bounds__(kThreads) topk_filter_bound_kernel(const float
                 best[b] = key, key = x;
             }
     }
+    // 3-pass radix select over the <= 1024 non-zero survivors in registers to find the rank-r key.
+    uint32_t prefix = 0u, remaining = (uint32_t)r;
+    constexpr int kPer = kBins / kThreads;
+    const int j = threadIdx.x;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = kPassShift[pass];
+        const uint32_t mask = kPassMask[pass], dmask = pass == 2 ? 1023u : 2047u;
+        for (int i = j; i < kBins; i += kThreads) hist[i] = 0u;
+        __syncthreads();
 #pragma unroll
-    for (int b = 0; b < kBoundPer; ++b) surv[threadIdx.x * kBoundPer + b] = best[b];
-    if (threadIdx.x == 0) w[kFwBound] = 0u;  // stays 0 if fewer than r real survivors: everything (fallback past the cap)
-    __syncthreads();
-    // The rank-r survivor by counting (as kernels/logits_topk places its candidates): a survivor with fewer than r
-    // greater and at least r greater-or-equal is it - one barrier and broadcast LDS reads instead of a sort's 55
-    // barrier stages (17.5 ms at 8192 x 117,760, rocprofv3).
-#pragma unroll
-    for (int b = 0; b < kBoundPer; ++b) {
-        const uint32_t key = best[b];
-        if (key == 0u) continue;
-        int gt = 0, ge = 0;
-        for (int c = 0; c < kBoundSurvivors; ++c) {
-            const uint32_t o = surv[c];
-            gt += o > key ? 1 : 0;
-            ge += o >= key ? 1 : 0;
+        for (int b = 0; b < kBoundPer; ++b) {
+            const uint32_t key = best[b];
+            if (key != 0u && (key & mask) == prefix) atomicAdd(&hist[(key >> shift) & dmask], 1u);
         }
-        if (gt < r && ge >= r) w[kFwBound] = key;  // every thread that finds it writes the same key
+        __syncthreads();
+        uint32_t own = 0u;
+        for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
+        uint32_t tot = 0u;
+        const uint32_t before = wg256_scan_u32(own, s_wave, tot);
+        if (pass == 0 && tot < remaining) {
+            if (j == 0) w[kFwBound] = 0u;
+            return;
+        }
+        uint32_t above = tot - (before + own);
+        if (above < remaining && above + own >= remaining) {
+            for (int b = kPer - 1; b >= 0; --b) {
+                const uint32_t c = hist[j * kPer + b];
+                if (above + c >= remaining) {
+                    s_digit = (uint32_t)(j * kPer + b), s_above = above;
+                    break;
+                }
+                above += c;
+            }
+        }
+        __syncthreads();
+        prefix |= s_digit << shift;
+        remaining -= s_above;
+        __syncthreads();
     }
+    if (j == 0) w[kFwBound] = prefix;
 }
 
-// Grid (chunks, T): a workgroup's chunk of kTopkChunk blocks; its picks compacted in LDS, then one atomic reserves
-// their place in the query's list (entries past the cap are counted, not stored).
+// Grid (chunks, T): a workgroup's chunk of kTopkChunk blocks; its picks compacted in LDS via wave ballot, then one
+// atomic reserves their place in the query's list (entries past the cap are counted, not stored).
 __global__ void __launch_bounds__(kThreads)
     topk_filter_kernel(const float *scores, int64_t ld, int64_t pos0, int k, uint32_t *fw, int64_t cap) {
     __shared__ uint32_t s_key[kTopkChunk];
@@ -656,10 +697,18 @@ __global__ void __launch_bounds__(kThreads)
     __syncthreads();
     const int64_t i1 = std::min<int64_t>(n, i0 + kTopkChunk);
     const float *row = scores + t * ld;
-    for (int64_t i = i0 + threadIdx.x; i < i1; i += kThreads) {
-        const uint32_t key = order_key(row[i]);
-        if (key >= bound) {
-            const uint32_t at = atomicAdd(&s_n, 1u);
+    const uint32_t lane = (uint32_t)(threadIdx.x % warpSize);
+    for (int64_t base = i0; base < i1; base += kThreads) {
+        const int64_t i = base + threadIdx.x;
+        const uint32_t key = (i < i1) ? order_key(row[i]) : 0u;
+        const bool keep = (i < i1) && (key >= bound);
+        const unsigned long long bm = __ballot(keep);
+        const uint32_t wcnt = (uint32_t)__popcll(bm);
+        uint32_t wbase = 0u;
+        if (lane == 0u && wcnt) wbase = atomicAdd(&s_n, wcnt);
+        wbase = (uint32_t)__shfl((int)wbase, 0);
+        if (keep) {
+            const uint32_t at = wbase + (uint32_t)__popcll(bm & ((1ull << lane) - 1ull));
             s_key[at] = key, s_id[at] = (int32_t)i;
         }
     }
@@ -706,12 +755,98 @@ __global__ void __launch_bounds__(kRowThreads)
         row_select(RowSrc{scores + t * ld}, n, k, out, nsel + t, hist, scan, s_wave, s_digit, s_above);
         return;
     }
-    // Candidates into LDS, padded to a power of two with block index INT_MAX, then a bitonic sort by block index.
+    // Load unsorted candidates into LDS; run 3-pass radix on c_key[0..m) first.
+    // Only if ties at the threshold exceed remaining (eq_total > remaining) do we sort all m by c_id for tie-breaking.
+    for (int64_t i = threadIdx.x; i < m; i += kRowThreads) {
+        c_key[i] = w[kFwCand + 2 * i];
+        c_id[i] = w[kFwCand + 2 * i + 1];
+    }
+    __syncthreads();
+    uint32_t prefix = 0u, remaining = (uint32_t)k;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = kPassShift[pass];
+        const uint32_t mask = kPassMask[pass], dmask = pass == 2 ? 1023u : 2047u;
+        for (int i = threadIdx.x; i < kBins; i += kRowThreads) hist[i] = 0u;
+        __syncthreads();
+        for (int64_t i = threadIdx.x; i < m; i += kRowThreads) {
+            const uint32_t key = c_key[i];
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & dmask], 1u);
+        }
+        __syncthreads();
+        constexpr int kPer = kBins / kRowThreads;
+        const int j = threadIdx.x;
+        uint32_t own = 0;
+        for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
+        uint32_t total_bins = 0;
+        const uint32_t before = row_scan_u32(own, s_wave, total_bins);
+        uint32_t above = total_bins - (before + own);
+        if (above < remaining && above + own >= remaining) {
+            for (int b = kPer - 1; b >= 0; --b) {
+                const uint32_t c = hist[j * kPer + b];
+                if (above + c >= remaining) {
+                    s_digit = (uint32_t)(j * kPer + b), s_above = above;
+                    break;
+                }
+                above += c;
+            }
+        }
+        __syncthreads();
+        prefix |= s_digit << shift;
+        remaining -= s_above;
+        __syncthreads();
+    }
+    const int64_t per = (m + kRowThreads - 1) / kRowThreads;
+    const int64_t b0 = std::min<int64_t>(m, (int64_t)threadIdx.x * per), b1 = std::min<int64_t>(m, b0 + per);
+    uint32_t gt = 0, eq = 0;
+    for (int64_t i = b0; i < b1; ++i) {
+        const uint32_t key = c_key[i];
+        gt += key > prefix ? 1u : 0u;
+        eq += key == prefix ? 1u : 0u;
+    }
+    uint32_t total;
+    const uint32_t before = row_scan_u32((gt << kRowEqBits) | eq, s_wave, total);
+    const uint32_t eq_total = total & kRowEqMask;
+    if (eq_total <= remaining) {
+        // Common path: all eq candidates fit, so no id-order tie-breaking is needed; collect k winners and sort k IDs.
+        uint32_t s_out[8];
+        int n_local = 0;
+        uint32_t at = (before >> kRowEqBits) + (before & kRowEqMask);
+        for (int64_t i = b0; i < b1; ++i) {
+            if (c_key[i] >= prefix && at < (uint32_t)k) {
+                s_out[n_local++] = c_id[i];
+                ++at;
+            }
+        }
+        __syncthreads();
+        int p2_k = 1;
+        while (p2_k < k) p2_k <<= 1;
+        for (int i = threadIdx.x; i < p2_k; i += kRowThreads) c_id[i] = 0xffffffffu;
+        __syncthreads();
+        uint32_t at2 = (before >> kRowEqBits) + (before & kRowEqMask);
+        for (int l = 0; l < n_local; ++l) c_id[at2 + l] = s_out[l];
+        __syncthreads();
+        for (int size = 2; size <= p2_k; size <<= 1)
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int i = threadIdx.x; i < p2_k; i += kRowThreads) {
+                    const int j = i ^ stride;
+                    if (j > i) {
+                        const bool up = (i & size) == 0;
+                        const uint32_t a = c_id[i], b = c_id[j];
+                        if ((a > b) == up) c_id[i] = b, c_id[j] = a;
+                    }
+                }
+                __syncthreads();
+            }
+        for (int i = threadIdx.x; i < k; i += kRowThreads) out[i] = (int32_t)c_id[i];
+        if (threadIdx.x == 0) nsel[t] = (int32_t)((total >> kRowEqBits) + eq_total);
+        return;
+    }
+    // Tie-break path: sort candidates by block index ascending, then select lowest indices for ties.
     int64_t p2 = 1;
     while (p2 < m) p2 <<= 1;
-    for (int64_t i = threadIdx.x; i < p2; i += kRowThreads) {
-        c_key[i] = i < m ? w[kFwCand + 2 * i] : 0u;
-        c_id[i] = i < m ? w[kFwCand + 2 * i + 1] : 0xffffffffu;
+    for (int64_t i = m + threadIdx.x; i < p2; i += kRowThreads) {
+        c_key[i] = 0u;
+        c_id[i] = 0xffffffffu;
     }
     __syncthreads();
     for (int64_t size = 2; size <= p2; size <<= 1)
@@ -730,7 +865,27 @@ __global__ void __launch_bounds__(kRowThreads)
             }
             __syncthreads();
         }
-    row_select(CandSrc{c_key, c_id}, m, k, out, nsel + t, hist, scan, s_wave, s_digit, s_above);
+    const int64_t per_s = (m + kRowThreads - 1) / kRowThreads;
+    const int64_t s0 = std::min<int64_t>(m, (int64_t)threadIdx.x * per_s), s1 = std::min<int64_t>(m, s0 + per_s);
+    uint32_t s_gt = 0, s_eq = 0;
+    for (int64_t i = s0; i < s1; ++i) {
+        const uint32_t key = c_key[i];
+        s_gt += key > prefix ? 1u : 0u;
+        s_eq += key == prefix ? 1u : 0u;
+    }
+    uint32_t s_tot;
+    const uint32_t s_bef = row_scan_u32((s_gt << kRowEqBits) | s_eq, s_wave, s_tot);
+    const uint32_t gt_before = s_bef >> kRowEqBits, eq_before = s_bef & kRowEqMask;
+    int64_t at = (int64_t)gt_before + std::min<uint32_t>(eq_before, remaining);
+    uint32_t eq_rank = eq_before;
+    for (int64_t i = s0; i < s1; ++i) {
+        const uint32_t key = c_key[i];
+        const bool take = key > prefix || (key == prefix && eq_rank++ < remaining);
+        if (take && at < k) out[at] = (int32_t)c_id[i];
+        at += take ? 1 : 0;
+    }
+    if (threadIdx.x == 0)
+        nsel[t] = (int32_t)((s_tot >> kRowEqBits) + std::min<uint32_t>(s_tot & kRowEqMask, remaining));
 }
 
 
@@ -871,7 +1026,7 @@ void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t 
         if (nb <= kQsaTopkRowMaxBlocks || (T <= kQsaTopkRowSmallMaxT && nb <= kQsaTopkRowSmallMaxBlocks))
             path = TopkPath::Row;
         else
-            path = T <= kQsaTopkRowMaxT ? TopkPath::Split : TopkPath::Filter;
+            path = TopkPath::Filter;
     }
     if (path == TopkPath::Filter) {
         const int64_t cap = kFilterCap;
