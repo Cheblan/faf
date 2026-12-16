@@ -83,7 +83,7 @@ export default function Logs({ lines, error }) {
           minHeight: 120,
           overflow: 'auto',
           py: 1.5,
-          borderRadius: '20px',
+          borderRadius: '16px',
           bgcolor: 'md.surfaceContainer',
           fontFamily: mono,
           fontSize: '0.75rem',

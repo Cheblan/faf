@@ -140,15 +140,15 @@ export default createTheme({
           height: 40,
           minWidth: 0,
           padding: '0 20px',
-          borderRadius: 20,
+          borderRadius: 12,
           whiteSpace: 'nowrap',
           transition: `border-radius 200ms ${ease}`,
-          '&:active': { borderRadius: 10 },
+          '&:active': { borderRadius: 8 },
           '&.Mui-disabled': { color: mix(md(theme).onSurface, 38) },
           variants: [
             {
               props: { size: 'small' },
-              style: { height: 32, padding: '0 14px', borderRadius: 16, '&:active': { borderRadius: 8 } },
+              style: { height: 32, padding: '0 14px', borderRadius: 10, '&:active': { borderRadius: 6 } },
             },
             {
               props: { size: 'large' },
@@ -156,8 +156,8 @@ export default createTheme({
                 ...theme.typography.subtitle1,
                 height: 56,
                 padding: '0 28px',
-                borderRadius: 28,
-                '&:active': { borderRadius: 16 },
+                borderRadius: 16,
+                '&:active': { borderRadius: 10 },
               },
             },
             ...['primary', 'error'].map((color) => ({
@@ -285,13 +285,13 @@ export default createTheme({
           backgroundColor: md(theme).secondaryContainer,
           transition: `border-radius 200ms ${ease}`,
           '&:hover': { backgroundColor: md(theme).secondaryContainer },
-          '&.MuiToggleButtonGroup-grouped': { border: 0, margin: 0, borderRadius: 8 },
-          '&.MuiToggleButtonGroup-firstButton': { borderRadius: '20px 8px 8px 20px' },
-          '&.MuiToggleButtonGroup-lastButton': { borderRadius: '8px 20px 20px 8px' },
+          '&.MuiToggleButtonGroup-grouped': { border: 0, margin: 0, borderRadius: 6 },
+          '&.MuiToggleButtonGroup-firstButton': { borderRadius: '12px 6px 6px 12px' },
+          '&.MuiToggleButtonGroup-lastButton': { borderRadius: '6px 12px 12px 6px' },
           '&.Mui-selected, &.Mui-selected:hover': {
             backgroundColor: md(theme).secondary,
             color: md(theme).onSecondary,
-            borderRadius: 20,
+            borderRadius: 12,
           },
         }),
       },
@@ -335,7 +335,7 @@ export default createTheme({
       styleOverrides: {
         paper: ({ theme }) => ({
           marginTop: 4,
-          borderRadius: 16,
+          borderRadius: 12,
           backgroundColor: md(theme).surfaceContainer,
           boxShadow: '0 4px 8px 3px rgb(0 0 0 / .12), 0 1px 3px rgb(0 0 0 / .2)',
         }),
@@ -346,7 +346,7 @@ export default createTheme({
       styleOverrides: {
         root: ({ theme }) => ({
           minHeight: 44,
-          borderRadius: 12,
+          borderRadius: 8,
           '&:hover, &.Mui-focusVisible': { backgroundColor: 'transparent' },
           '&.Mui-focusVisible': { outlineOffset: -3 },
           '&.Mui-selected, &.Mui-selected:hover, &.Mui-selected.Mui-focusVisible': {
@@ -361,7 +361,7 @@ export default createTheme({
       styleOverrides: {
         paper: ({ theme }) => ({
           margin: 24,
-          borderRadius: 28,
+          borderRadius: 20,
           backgroundColor: md(theme).surfaceContainerHigh,
           boxShadow: 'none',
         }),
@@ -406,7 +406,7 @@ export default createTheme({
       styleOverrides: {
         root: ({ theme }) => ({
           ...theme.typography.body2,
-          borderRadius: 16,
+          borderRadius: 12,
           alignItems: 'center',
           variants: [
             ['error', 'errorContainer', 'onErrorContainer'],
@@ -435,7 +435,7 @@ export default createTheme({
       styleOverrides: {
         paper: ({ theme }) => ({
           marginTop: 4,
-          borderRadius: 16,
+          borderRadius: 12,
           backgroundColor: md(theme).surfaceContainer,
           boxShadow: '0 4px 8px 3px rgb(0 0 0 / .12), 0 1px 3px rgb(0 0 0 / .2)',
         }),
@@ -445,7 +445,7 @@ export default createTheme({
           backgroundColor: md(theme).surfaceContainer,
           color: md(theme).primary,
         }),
-        option: { borderRadius: 12, marginInline: 4, overflowWrap: 'anywhere' },
+        option: { borderRadius: 8, marginInline: 4, overflowWrap: 'anywhere' },
         groupUl: { '& .MuiAutocomplete-option': { paddingLeft: 12 } },
       },
     },
@@ -464,7 +464,7 @@ export default createTheme({
     MuiSkeleton: {
       styleOverrides: {
         root: ({ theme }) => ({ backgroundColor: md(theme).surfaceContainerHigh }),
-        rounded: { borderRadius: 28 },
+        rounded: { borderRadius: 16 },
       },
     },
   },

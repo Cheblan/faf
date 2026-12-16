@@ -114,7 +114,7 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
       sx={{
         // The selected row takes the full round shape (M3 Expressive list selection).
         // Doubled selector: outranks the list's own item style.
-        ...(active && { '&&': { bgcolor: 'md.secondaryContainer', borderRadius: '20px' }, color: 'md.onSecondaryContainer' }),
+        ...(active && { '&&': { bgcolor: 'md.secondaryContainer', borderRadius: '12px' }, color: 'md.onSecondaryContainer' }),
       }}
     >
       <Box
@@ -135,7 +135,7 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
             height: 48,
             display: 'grid',
             placeItems: 'center',
-            borderRadius: '16px',
+            borderRadius: '12px',
             bgcolor: broken ? 'md.errorContainer' : serving ? 'md.primary' : 'md.surfaceContainerHighest',
             color: broken ? 'md.onErrorContainer' : serving ? 'md.onPrimary' : 'md.onSurfaceVariant',
           }}

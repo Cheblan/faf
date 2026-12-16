@@ -463,7 +463,7 @@ function Groups({ schema, group, changes, query, onPick }) {
                 minHeight: 40,
                 px: 2,
                 py: 0.75,
-                borderRadius: '22px',
+                borderRadius: '12px',
                 textAlign: 'left',
                 typography: 'button',
                 color: 'md.onSurfaceVariant',
@@ -646,7 +646,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
             resize: 'none',
             p: 2.5,
             border: 0,
-            borderRadius: '20px',
+            borderRadius: '16px',
             bgcolor: 'md.surfaceContainer',
             color: 'md.onSurface',
             fontFamily: mono,
@@ -686,7 +686,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
                     rowGap: 2,
                     p: { xs: 1.5, sm: 2 },
                     pt: { xs: 2, sm: 2.5 },
-                    borderRadius: '20px',
+                    borderRadius: '16px',
                     bgcolor: 'md.surfaceContainer',
                   }}
                 >
@@ -718,7 +718,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
               maxWidth: 720,
               mx: 'auto',
               p: 1.5,
-              borderRadius: '28px',
+              borderRadius: '16px',
               bgcolor: 'md.surfaceContainerHighest',
               boxShadow: '0 4px 8px 3px rgb(0 0 0 / .12), 0 1px 3px rgb(0 0 0 / .2)',
             }}
@@ -839,7 +839,7 @@ export default function Settings({ active, data, offline, selected, onSelect, ..
             onChange={(e) => onSelect(e.target.value)}
             // The closed field shows the name alone; the menu marks active and unsaved.
             slotProps={{ select: { renderValue: (name) => name } }}
-            sx={{ flex: { xs: '1 1 0', md: '0 0 248px' }, minWidth: 0, '& .MuiOutlinedInput-root': { height: 48, borderRadius: '24px' } }}
+            sx={{ flex: { xs: '1 1 0', md: '0 0 248px' }, minWidth: 0, '& .MuiOutlinedInput-root': { height: 48, borderRadius: '12px' } }}
           >
             {names.map((n) => (
               <MenuItem key={n} value={n}>

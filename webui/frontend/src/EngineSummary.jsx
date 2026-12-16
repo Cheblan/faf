@@ -54,7 +54,7 @@ function Pill({ icon: Icon, iconColor, children, sx }) {
         height: 32,
         pl: 1,
         pr: 1.5,
-        borderRadius: '16px',
+        borderRadius: '12px',
         bgcolor: 'md.surface',
         color: 'md.onSurface',
         typography: 'button',
@@ -158,7 +158,7 @@ export default function EngineSummary({ engine, profiles, offline, pending, last
       sx={{
         bgcolor: `md.${background}`,
         color: `md.${color}`,
-        borderRadius: '28px',
+        borderRadius: '16px',
         p: compact ? { xs: 1.5, sm: '12px 16px' } : { xs: 2, sm: 3 },
       }}
     >

@@ -80,7 +80,7 @@ function Metrics({ samples, help, charts }) {
           <SearchField label="Filter metrics" value={filter} onChange={setFilter} sx={{ flex: '0 1 22rem' }} />
         </Box>
       </Box>
-      <Box sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '20px', overflow: 'hidden' }}>
+      <Box sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '16px', overflow: 'hidden' }}>
         <Table size="small" sx={{ tableLayout: 'fixed', '& tr:last-of-type td': { border: 0 }, '& td': { py: 0.25, overflowWrap: 'anywhere' } }}>
           <TableHead>
             <TableRow>
@@ -199,7 +199,7 @@ export default function Status({ active, data, offline }) {
         <>
           <Box
             component="dl"
-            sx={{ display: 'flex', flexWrap: 'wrap', columnGap: 4, rowGap: 1, m: 0, px: 2.5, py: 1.5, borderRadius: '20px', bgcolor: 'md.surfaceContainer' }}
+            sx={{ display: 'flex', flexWrap: 'wrap', columnGap: 4, rowGap: 1, m: 0, px: 2.5, py: 1.5, borderRadius: '16px', bgcolor: 'md.surfaceContainer' }}
           >
             {facts.map(([term, value]) => (
               <Box key={term} sx={{ minWidth: 0, maxWidth: '100%', ...(term === 'Backend' && { flexBasis: '100%' }) }}>

@@ -62,8 +62,8 @@ export const segmented = {
   flexDirection: 'column',
   gap: '2px',
   '& > li': { bgcolor: 'md.surfaceContainer', borderRadius: '4px', minWidth: 0 },
-  '& > li:first-of-type': { borderTopLeftRadius: '20px', borderTopRightRadius: '20px' },
-  '& > li:last-of-type': { borderBottomLeftRadius: '20px', borderBottomRightRadius: '20px' },
+  '& > li:first-of-type': { borderTopLeftRadius: '16px', borderTopRightRadius: '16px' },
+  '& > li:last-of-type': { borderBottomLeftRadius: '16px', borderBottomRightRadius: '16px' },
 };
 
 export function SearchField({ label, value, onChange, sx }) {
@@ -86,7 +86,7 @@ export function SearchField({ label, value, onChange, sx }) {
         height: 48,
         pl: 2,
         pr: 1,
-        borderRadius: '24px',
+        borderRadius: '12px',
         bgcolor: 'md.surfaceContainerHigh',
         '&.Mui-focused': { outline: 2, outlineColor: 'md.primary', outlineStyle: 'solid' },
         ...sx,
@@ -129,7 +129,7 @@ export function Empty({ icon: Icon, title, children }) {
           height: 72,
           display: 'grid',
           placeItems: 'center',
-          borderRadius: '28px',
+          borderRadius: '16px',
           bgcolor: 'md.surfaceContainerHigh',
           color: 'md.onSurfaceVariant',
         }}

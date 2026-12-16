@@ -343,7 +343,7 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
       onMouseLeave={() => {
         if (!isPinned) onHoverTime(null);
       }}
-      sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '20px', p: 1, minWidth: 0 }}
+      sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '12px', p: 1, minWidth: 0 }}
     >
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, pl: 1 }}>
         <Typography variant="subtitle2" component="h4" noWrap title={spec.title} sx={{ flex: 1, minWidth: 0 }}>
@@ -523,7 +523,7 @@ function Picker({ state, available }) {
       onChange={(_, option) => option && state.add(option.chart)}
       noOptionsText="No metrics"
       renderInput={(params) => <TextField {...params} label="Add chart" />}
-      sx={{ flex: '1 1 14rem', maxWidth: 360, '& .MuiOutlinedInput-root': { borderRadius: '24px' } }}
+      sx={{ flex: '1 1 14rem', maxWidth: 360, '& .MuiOutlinedInput-root': { borderRadius: '12px' } }}
     />
   );
 }
@@ -593,7 +593,7 @@ export default function Charts({ state, available, active }) {
               gap: 0.5,
               height: 32,
               px: 1.5,
-              borderRadius: '16px',
+              borderRadius: '10px',
               bgcolor: 'md.primaryContainer',
               color: 'md.onPrimaryContainer',
               typography: 'button',
