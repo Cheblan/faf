@@ -1,3 +1,4 @@
+import ArrowDropDownRounded from '@mui/icons-material/ArrowDropDownRounded';
 import RestartAltRounded from '@mui/icons-material/RestartAltRounded';
 import SearchOffRounded from '@mui/icons-material/SearchOffRounded';
 import TuneRounded from '@mui/icons-material/TuneRounded';
@@ -40,6 +41,7 @@ function problem(option, value) {
 
 function Option({ id, option, value, changed, onChange }) {
   const [reveal, setReveal] = useState(false);
+  const [selectOpen, setSelectOpen] = useState(false);
   const unset = value == null;
   const wide = option.kind === 'path' || option.kind === 'path_or_off';
   const error = problem(option, value);
@@ -116,9 +118,8 @@ function Option({ id, option, value, changed, onChange }) {
         value={value ?? option.default}
         onChange={(e) => onChange(e.target.value)}
         sx={{
-          '& .MuiSelect-icon': { right: unset ? 36 : 66 },
           '& .MuiSelect-select': {
-            pr: unset ? '64px !important' : '94px !important',
+            pr: '8px !important',
             color: unset ? 'md.onSurfaceVariant' : 'inherit',
           },
           ...(changed && {
@@ -129,11 +130,31 @@ function Option({ id, option, value, changed, onChange }) {
         }}
         slotProps={{
           inputLabel: { shrink: true },
+          select: {
+            open: selectOpen,
+            onOpen: () => setSelectOpen(true),
+            onClose: () => setSelectOpen(false),
+            IconComponent: () => null,
+          },
           input: {
             notched: true,
             sx: { pr: 0.75 },
             endAdornment: (
               <InputAdornment position="end" sx={{ ml: 0.5 }}>
+                <IconButton
+                  size="small"
+                  aria-label={`Open ${option.name} options`}
+                  tabIndex={-1}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setSelectOpen((v) => !v);
+                  }}
+                  sx={{ width: 28, height: 28 }}
+                >
+                  <ArrowDropDownRounded
+                    sx={{ fontSize: 20, transform: selectOpen ? 'rotate(180deg)' : 'none', transition: 'transform 150ms' }}
+                  />
+                </IconButton>
                 {tools}
               </InputAdornment>
             ),
