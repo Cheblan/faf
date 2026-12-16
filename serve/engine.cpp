@@ -1609,26 +1609,12 @@ void Engine::run(Job &job, Slot &sl) {
                 }
                 const bool now_content = !parser.in_reasoning() && !parser.in_call();
                 if (st) {
-                    if (req.raw_completion) {
-                        if (content_ev) {
-                            if (!pending_lps.empty()) {
-                                content_ev->logprobs.insert(content_ev->logprobs.end(),
-                                                            std::make_move_iterator(pending_lps.begin()),
-                                                            std::make_move_iterator(pending_lps.end()));
-                                pending_lps.clear();
-                            }
-                            content_ev->logprobs.push_back(std::move(*lp));
-                        } else {
-                            pending_lps.push_back(std::move(*lp));
-                        }
-                    } else {
-                        if (content_ev && !pending_lps.empty()) {
-                            content_ev->logprobs.insert(content_ev->logprobs.end(),
-                                                        std::make_move_iterator(pending_lps.begin()),
-                                                        std::make_move_iterator(pending_lps.end()));
-                        }
-                        pending_lps.clear();
+                    if (content_ev && !pending_lps.empty()) {
+                        content_ev->logprobs.insert(content_ev->logprobs.end(),
+                                                    std::make_move_iterator(pending_lps.begin()),
+                                                    std::make_move_iterator(pending_lps.end()));
                     }
+                    pending_lps.clear();
                 } else if (content_ev) {
                     if (!pending_lps.empty()) {
                         content_ev->logprobs.insert(content_ev->logprobs.end(),

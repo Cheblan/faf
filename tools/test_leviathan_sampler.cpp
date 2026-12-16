@@ -761,6 +761,54 @@ int main() {
         STRIX_CHECK(got_text.empty() && got_lps.size() == 1 && got_lps[0].id == im_end_id &&
                         got_lps[0].top.size() == 5 && got_lps[0].top[0].id == im_end_id,
                     "raw_completion must emit EOS logprobs even when text is empty");
+
+        // Sub-case: user stop string ("END") stripped from text must not emit logprob for the stop token.
+        class StopStrBackend final : public strix::test_support::StubLmBackend {
+        public:
+            StopStrBackend(int32_t vocab, int32_t t0, int32_t t1) : vocab_(vocab), t0_(t0), t1_(t1) {}
+            int64_t logits_row() const override { return vocab_; }
+            std::vector<float> forward(const std::vector<int32_t> &, bool) override {
+                std::vector<float> l((size_t)vocab_, -10.0f);
+                l[(size_t)(step_++ == 0 ? t0_ : t1_)] = 5.0f;
+                return l;
+            }
+        private:
+            int32_t vocab_, t0_, t1_;
+            int step_ = 0;
+        };
+        const std::vector<int32_t> bang_ids = tok.encode("!");
+        STRIX_CHECK(bang_ids.size() == 1, "synthetic tokenizer '!' must be 1 token");
+        StopStrBackend sbe(tok.size(), ok_id, bang_ids[0]);
+        strix::Engine seng(sbe, tok, opts);
+        strix::GenerationRequest sreq;
+        sreq.prompt = {ok_id};
+        sreq.max_tokens = 4;
+        sreq.sampling.temperature = 0.0;
+        sreq.parser.thinking = false;
+        sreq.parser.trim_ws = false;
+        sreq.parser.stop = {"!"};
+        sreq.logprobs = true;
+        sreq.top_logprobs = 5;
+        sreq.raw_completion = true;
+        auto ssink = std::make_shared<TestSink>();
+        seng.submit(std::move(sreq), ssink);
+        std::vector<strix::TokenLogprob> s_lps;
+        std::string s_text;
+        {
+            std::unique_lock<std::mutex> lk(ssink->mu);
+            STRIX_CHECK(ssink->cv.wait_for(lk, std::chrono::seconds(5), [&] { return ssink->done; }),
+                        "stop-string completion timed out");
+            STRIX_CHECK(ssink->res.finish_reason == "stop", "expected stop finish_reason on stop string");
+            for (const auto &ev : ssink->evs) {
+                if (ev.is_text()) {
+                    s_text += ev.text;
+                    s_lps.insert(s_lps.end(), ev.logprobs.begin(), ev.logprobs.end());
+                }
+            }
+        }
+        STRIX_CHECK(s_text == tok.decode({ok_id}) && s_lps.size() == 1 && s_lps[0].id == ok_id,
+                    "stop-string token must not emit logprob when stripped from text (got text='", s_text,
+                    "', lps=", s_lps.size(), ")");
         std::printf("%-28s ok\n", "EOS completion logprobs");
     }
     std::printf("test_leviathan_sampler: all pass\n");
