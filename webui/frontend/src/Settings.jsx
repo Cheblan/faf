@@ -122,6 +122,11 @@ function Option({ id, option, value, changed, onChange }) {
             pr: '8px !important',
             color: unset ? 'md.onSurfaceVariant' : 'inherit',
           },
+          '& .MuiSelect-select ~ .MuiInputAdornment-root': {
+            position: 'static',
+            transform: 'none',
+            right: 'auto',
+          },
           ...(changed && {
             '& .MuiOutlinedInput-notchedOutline': { borderColor: (t) => t.vars.palette.md.primary, borderWidth: 2 },
             '& .MuiInputLabel-root': { color: 'md.primary', fontWeight: 700 },
@@ -138,7 +143,7 @@ function Option({ id, option, value, changed, onChange }) {
           },
           input: {
             notched: true,
-            sx: { pr: 0.75 },
+            sx: { pr: '6px !important' },
             endAdornment: (
               <InputAdornment position="end" sx={{ ml: 0.5 }}>
                 <IconButton
