@@ -92,7 +92,7 @@ if [ "$runtime" = podman ]; then
         -v "$socket:/run/podman.sock" \
         -v "$PROFILES_DIR:/profiles:rw" \
         -v "$MODELS_DIR:/models:ro" \
-        fastasfuck-webui:latest --runtime podman --socket /run/podman.sock >/dev/null
+        fastasfuck-webui:latest --host 0.0.0.0 --runtime podman --socket /run/podman.sock >/dev/null
 else
     cli=docker
     socket=${DOCKER_SOCKET:-/var/run/docker.sock}
@@ -148,7 +148,7 @@ else
         -v "$socket:/run/docker.sock" \
         -v "$PROFILES_DIR:/profiles:rw" \
         -v "$MODELS_DIR:/models:ro" \
-        fastasfuck-webui:latest --runtime docker --socket /run/docker.sock >/dev/null
+        fastasfuck-webui:latest --host 0.0.0.0 --runtime docker --socket /run/docker.sock >/dev/null
 fi
 
 echo "up.sh: web UI ($runtime) on http://$(uname -n):5380/ (no password); profiles in $PROFILES_DIR"

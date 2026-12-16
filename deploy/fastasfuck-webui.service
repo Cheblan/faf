@@ -14,7 +14,7 @@ ExecStart=%h/fastasfuck/webui/bin/fastasfuck-webui \
   --static %h/fastasfuck/webui/frontend/dist \
   --docs %h/fastasfuck/docs/CONFIGURATION.md \
   --seed %h/fastasfuck/deploy \
-  --host 0.0.0.0 \
+  --host 127.0.0.1 \
   --port 5380
 Restart=on-failure
 RestartSec=5

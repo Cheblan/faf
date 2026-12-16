@@ -33,4 +33,4 @@ COPY --from=checker /cfgcheck /app/cfgcheck
 COPY --from=ui /ui/dist /app/static
 COPY docs/CONFIGURATION.md /app/CONFIGURATION.md
 COPY deploy/*.conf /app/deploy/
-ENTRYPOINT ["/app/webui"]
+ENTRYPOINT ["/app/webui", "--host", "0.0.0.0"]

@@ -47,7 +47,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now fastasfuck-webui.service
 ```
 
-Then open `http://<box>:5380/`.
+Then open `http://127.0.0.1:5380/` (native systemd binds `127.0.0.1` by default; tunnel over SSH or pass `--host 0.0.0.0` on a trusted LAN, whereas `Containerfile` / `up.sh` bind `0.0.0.0`).
 
 ## What is where
 
@@ -65,7 +65,7 @@ Then open `http://<box>:5380/`.
 **There is no password.** Anyone who can reach port 5380 can read and change the profiles (including `api-key`),
 read the engine's logs, and start or stop the engine. In container mode the web UI holds the Podman/Docker API socket,
 which is equivalent to host shell access for that user. Keep port 5380 on a trusted LAN and firewall it from
-everything else (or pass `--host 127.0.0.1` and tunnel over SSH).
+everything else (native runs default to `--host 127.0.0.1` for SSH tunneling; container runs via `Containerfile` / `up.sh` pass `--host 0.0.0.0`).
 
 What is checked protects against web pages open in a LAN user's browser, not against people on the network: the
 `Host` header must be an IP address, `localhost`, this machine's name or `*.local` (DNS rebinding); changes need

@@ -95,7 +95,7 @@ func main() {
 	static := flag.String("static", "/app/static", "the built frontend")
 	docs := flag.String("docs", "/app/CONFIGURATION.md", "option groups come from its section 2")
 	seed := flag.String("seed", "/app/deploy", "configs copied into an empty profiles directory")
-	host := flag.String("host", "0.0.0.0", "address to listen on")
+	host := flag.String("host", "127.0.0.1", "address to listen on")
 	port := flag.Int("port", 5380, "port to listen on")
 	flag.Parse()
 	log.SetPrefix("[webui] ")
