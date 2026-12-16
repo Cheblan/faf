@@ -176,7 +176,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));  // an unknown value fails startup
     cfg.chat_template = parse_chat_template(settings.text("chat-template"));
     const bool use_mtp = settings.on("mtp");
-    const bool draft_head_q4 = settings.on("draft-head-q4");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
     const bool lm_head_2stage = settings.on("lm-head-2stage");
     const int64_t mtp_draft = settings.integer("mtp-draft");
@@ -272,36 +271,22 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
             const int64_t max_v = std::min((int64_t)tok.size(), model.dims().vocab);
             compact_ids = vocab_filter::filter_vocabulary(tok, filter_spec, max_v, &eu_ascii_boundary);
             if (!want_draft_2s) {
-                model.make_draft_head(compact_ids, /*quantize_q4=*/draft_head_q4, /*G=*/64, /*threads=*/16);
+                model.make_draft_head(compact_ids);
                 const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 slog(LogLevel::Debug,
                      "startup: MTP draft head: compact Q%d filter '%s' retained %lld / %lld tokens (%.1f%%), %.1f MB, "
                      "eu_ascii_start=%lld, made in %.2f s",
-                     model.draft_head_q4().bits, filter_spec.canonical.c_str(), (long long)compact_ids.size(),
+                     model.draft_head().bits, filter_spec.canonical.c_str(), (long long)compact_ids.size(),
                      (long long)model.dims().vocab, 100.0 * (double)compact_ids.size() / (double)model.dims().vocab,
-                     (double)model.draft_head_q4_bytes() / 1e6, (long long)eu_ascii_boundary, dur_s);
+                     (double)model.draft_head_bytes() / 1e6, (long long)eu_ascii_boundary, dur_s);
             }
         } else if (!want_draft_2s) {
-            if (draft_head_q4) {
-                const int64_t rows = model.dims().vocab;
-                model.make_draft_head(rows, /*quantize_q4=*/true, /*G=*/64, /*threads=*/16);
-                slog(LogLevel::Debug, "startup: MTP draft head: Q4 G64 copy of all %lld LM head rows, %.1f MB, made in %.2f s",
-                     (long long)rows, (double)model.draft_head_q4_bytes() / 1e6,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-                slog(LogLevel::Warning,
-                     "startup: WARNING: --mtp-vocab-filter is set to 'all' (full %lld-token draft head, %.1f MB): "
-                     "MTP drafting will be slower and you are losing decode tok/s. "
-                     "Read docs/CONFIGURATION.md and configure a filter for your languages (e.g. 'en', 'en+ru', 'en+eu', 'en+ja').",
-                     (long long)rows, (double)model.draft_head_q4_bytes() / 1e6);
-            } else {
-                slog(LogLevel::Debug, "startup: MTP draft head: Q4 copy disabled (--draft-head-q4 off); using loaded Q%d LM head directly",
-                     model.lm_head().bits);
-                slog(LogLevel::Warning,
-                     "startup: WARNING: --mtp-vocab-filter is set to 'all' (full %lld-token Q%d draft head): "
-                     "MTP drafting will be slower and you are losing decode tok/s. "
-                     "Read docs/CONFIGURATION.md and configure a filter for your languages (e.g. 'en', 'en+ru', 'en+eu', 'en+ja').",
-                     (long long)model.dims().vocab, model.lm_head().bits);
-            }
+            slog(LogLevel::Debug, "startup: MTP draft head: using loaded Q%d LM head directly", model.lm_head().bits);
+            slog(LogLevel::Warning,
+                 "startup: WARNING: --mtp-vocab-filter is set to 'all' (full %lld-token Q%d draft head): "
+                 "MTP drafting will be slower and you are losing decode tok/s. "
+                 "Read docs/CONFIGURATION.md and configure a filter for your languages (e.g. 'en', 'en+ru', 'en+eu', 'en+ja').",
+                 (long long)model.dims().vocab, model.lm_head().bits);
         }
     }
     std::unique_ptr<vision::ServedVision> served_vision;
@@ -768,7 +753,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                 p_save.weights_size = fsize;
                 p_save.weights_mtime = fmtime;
                 p_save.draft_head_bits = draft_head_bits;
-                p_save.draft_head_q4 = (draft_head_bits == 4);
                 p_save.mtp_vocab_filter = calib_vocab_key;
                 p_save.gdn_precision = settings.text("gdn-precision");
                 p_save.grouped_min_tokens = static_cast<int>(GroupedMinTokens);

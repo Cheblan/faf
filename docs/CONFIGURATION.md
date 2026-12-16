@@ -143,7 +143,6 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-gate-rule` | `Text` | `cost`, `margin` | `cost` | Gating rule for greedy decoding (T = 0): `cost` or `margin` (both produce identical lossless greedy output). |
 | `sampled-gate` | `Text` | `cost`, `margin` | `cost` | Gating rule for stochastic sampling (T > 0): `cost` (evaluates expected time speedup using empirical verify latency tables) or `margin`. |
 | `mtp-vocab-filter` | `Text` | `all`, `en`, or `en+<blocks>` | `en` | Lossless draft-head vocabulary filter. Default `en` retains ~93,294 rows (core + English/code, lossless since the full 248k verifier is unchanged); `all` retains all 248,320 rows (slower drafting, emits startup warning). Filter mode requires mandatory `en` with blocks combined via `+`: `eu`, `ru` (`cyrillic`), `zh` (`cn`), `ja` (`jp`), `ko` (`kr`), `ar` (`fa`), `other`. See Section 4. |
-| `draft-head-q4` | `OnOff` | `on`, `off` | `on` | Quantizes draft head LM rows to Q4 at startup. Superseded when `draft-head-2stage = on`. |
 | `draft-head-2stage` | `OnOff` | `on`, `off` | `on` | Two-Stage Act-PCA MTP draft head (`R=512`, `M_cand=512`, `cap=1024`, exact Q8 gather). **100% lossless** (`KLD = 0.0000`), cuts draft step latency ~30–44%, and saves ~126 MB VRAM vs. legacy Q4 draft (`en+ru`). See Section 5. |
 | `lm-head-2stage` | `OnOff` | `on`, `off` | `on` | Two-Stage Act-PCA verify LM head (`R=512`, `M_cand=1536`, `cap=2048`, exact Q8 gather). Saves 2.2–2.7 ms per verify round (+6–12% end-to-end tok/s). Automatically falls back to Full Q8 on `top_k=0`, `top_k > 20`, grammars, `logit_bias`, and FP32. See Section 5. |
 | `lm-head-lora` | `PathOrOff` | Adapter directory, `off` | `off` | **Currently accepts `lm_head`-only PEFT adapters (`target_modules = ["lm_head"]`)** — a fast targeted fix for the multilingual-leak issue (full multi-layer LoRA support is planned; adapters targeting other layers are rejected). Adds `scale * B * (A * h)` to every logits row at run time (verify, decode, prefill; full rows and two-stage verify head) without modifying `weights.faf` or MTP drafts. `off` = no adapter. See Section 7. |
@@ -271,7 +270,6 @@ sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
 mtp-vocab-filter = en
-draft-head-q4 = on
 draft-head-2stage = on
 lm-head-2stage = on
 lm-head-lora = off              # Or a PEFT lm_head adapter directory (Section 7)
@@ -358,7 +356,6 @@ sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
 mtp-vocab-filter = en
-draft-head-q4 = on
 draft-head-2stage = on
 lm-head-2stage = on
 lm-head-lora = off              # Or a PEFT lm_head adapter directory (Section 7)
@@ -401,7 +398,7 @@ vision-preprocess-limit = 2
 
 ## 4. Draft Vocabulary Filtering (`--mtp-vocab-filter`)
 
-`--mtp-vocab-filter` prunes unused language blocks from the MTP **draft** head matrix (`lm_head.mtp_draft_q4`) while keeping the full 248,320-token base model `lm_head` untouched.
+`--mtp-vocab-filter` prunes unused language blocks from the MTP **draft** head matrix while keeping the full 248,320-token base model `lm_head` untouched.
 
 > [!NOTE]
 > The legacy `--mtp-vocab` integer flag has been removed. Passing `mtp-vocab` in a config file or CLI flag fails immediately at startup with a migration hint to use `--mtp-vocab-filter`.

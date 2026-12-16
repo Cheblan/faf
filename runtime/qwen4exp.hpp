@@ -182,31 +182,16 @@ public:
     bool has_mtp() const { return has_mtp_; }
     const MtpHead &mtp() const { return mtp_; }
 
-    // The MTP draft's own Q4 copy of the LM head's first `rows` rows (upstream PR #2 by @TheBeaninator, rewritten;
-    // formats/q4_from_q8.hpp). Every draft call scores the first mtp_vocab rows of the LM head; the served head is
-    // Q8, so at 65,536 rows a draft reads 178 MB of it. The copy halves that (94 MB at G 64).
-    //   - Only drafts use it: lm_head() - the trunk's logits, the verify, sampling - never changes, and the verify
-    //     decides every drafted token, so the copy can change how many drafts are accepted, never the output.
-    //   - Q8 head: read back from the device, dequantized exactly, quantized as formats/q4 does with group G.
-    //     Q4 head: used as loaded (G must then equal the head's own group size). Other widths (5 / 6 bits): refused.
-    //   - Sessions draft over it whenever it covers their mtp_vocab() rows (Qwen4ExpSession::run_mtp), else over
-    //     lm_head() as before - a model that never makes the copy behaves exactly as before.
-    // Preconditions (each a thrown error naming the values): the model has an MTP head; 1 <= rows <= vocab; G is
-    // 32 / 64 / 128 and divides the head's K; no copy made yet (call once, at load, before any session drafts -
-    // sessions read it without locking). threads: 1..64 CPU workers for the requantization (~0.1 s at 65,536 rows).
-    void make_draft_head(int64_t rows, bool quantize_q4 = true, int64_t G = 64, int threads = 16);
-    void make_draft_head(const std::vector<int32_t> &selected_rows, bool quantize_q4 = true, int64_t G = 64, int threads = 16);
-    void make_draft_head_q4(int64_t rows, int64_t G = 64, int threads = 16) { make_draft_head(rows, true, G, threads); }
-    void make_draft_head_q4(const std::vector<int32_t> &selected_rows, int64_t G = 64, int threads = 16) { make_draft_head(selected_rows, true, G, threads); }
-    // The copy (bits == 0 until make_draft_head ran).
-    const QWeightView &draft_head_q4() const { return draft_head_; }
+    // Compact native draft head slice (used only when draft-head-2stage = off).
+    void make_draft_head(const std::vector<int32_t> &selected_rows);
+    // The compact copy (bits == 0 until make_draft_head ran).
     const QWeightView &draft_head() const { return draft_head_; }
     // Mapping from compact draft index to original vocab ID (empty if unfiltered).
     const std::vector<int32_t> &compact_to_vocab() const { return compact_to_vocab_; }
-    // Device bytes the copy holds (0 when none, or when it is the loaded Q4 head itself).
-    size_t draft_head_q4_bytes() const {
+    // Device bytes the draft head holds.
+    size_t draft_head_bytes() const {
         if (has_draft_head_2s()) return draft_head_2s_.bytes;
-        return draft_q4_ ? draft_q4_bytes_ : (draft_q6_ ? draft_q6_bytes_ : (draft_q8_ ? draft_q8_bytes_ : 0));
+        return draft_q6_ ? draft_q6_bytes_ : (draft_q8_ ? draft_q8_bytes_ : 0);
     }
 
     // Two-Stage Act-PCA + Q4 preview + exact Q8 gather head (kernels/draft2s):
@@ -259,12 +244,10 @@ private:
     const uint16_t *embed_ = nullptr;
     Q8DeviceView embed_q8_{};
     QWeightView lm_head_;
-    QWeightView draft_head_;                 // make_draft_head_q4's copy (bits 0: none)
+    QWeightView draft_head_;                 // compact native draft head slice (bits 0: none)
     std::vector<int32_t> compact_to_vocab_;  // remap table for compact draft head
-    std::unique_ptr<Q4Device> draft_q4_;     // its storage when made from a Q8 head
     std::unique_ptr<Q6Device> draft_q6_;     // its storage when kept as native Q6
     std::unique_ptr<Q8Device> draft_q8_;     // its storage when kept as native Q8
-    size_t draft_q4_bytes_ = 0;
     size_t draft_q6_bytes_ = 0;
     size_t draft_q8_bytes_ = 0;
     Head2S draft_head_2s_;
@@ -275,11 +258,6 @@ private:
     Hc final_;
     DeviceBuffer<float> inv_freq_;
 };
-
-// What fastasfuck_server does at load when MTP is on, shared so every tool that loads the model runs the served path: the Q4 draft head copy (Qwen4ExpModel::make_draft_head_q4, group 64) over the rows the drafts
-// score - mtp_vocab rows, or the whole vocabulary when mtp_vocab is 0. Returns the rows copied. Throws (from
-// make_draft_head_q4) when the model has no MTP head or mtp_vocab is outside 0..vocab.
-int64_t make_served_mtp_draft_head(Qwen4ExpModel &model, int64_t mtp_vocab);
 
 // Called with each intermediate under the reference implementation's names where they exist ("embed", "L<i>.attn_in",
 // "L<i>.mixer", "L<i>.mlp_in", "L<i>.router_logits", "L<i>.moe", "L<i>.out", "final_mixed") plus what a

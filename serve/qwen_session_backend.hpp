@@ -49,7 +49,7 @@ public:
         if (model_.has_draft_head_2s()) {
             return 0.250f + 0.160f * (float(model_.draft_head_2s().V) / 248320.0f);
         }
-        const auto &draft = model_.draft_head_q4();
+        const auto &draft = model_.draft_head();
         if (draft.bits == 4 && draft.N() > 0) {
             return 0.550f + 1.090f * (float(draft.N()) / 248320.0f);
         }

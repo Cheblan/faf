@@ -5,8 +5,6 @@
 #include "runtime/mtp_inputs.hpp"
 #include "runtime/ngram_table.hpp"
 
-#include "formats/q4_from_q8.hpp"
-
 #include "common/bf16.hpp"
 #include "common/hip_check.hpp"
 #include "common/log.hpp"
@@ -274,94 +272,9 @@ const VisionTower &Qwen4MoeModel::vision() const {
     return *vision_;
 }
 
-void Qwen4MoeModel::make_draft_head(int64_t rows, bool quantize_q4, int64_t G, int threads) {
-    const char *fn = "Qwen4MoeModel::make_draft_head";
-    STRIX_CHECK(has_mtp_, fn, ": the model has no MTP head - nothing drafts");
-    STRIX_CHECK(draft_head_.bits == 0, fn, ": a draft head copy of ", draft_head_.N(), " rows was already made (call once)");
-    STRIX_CHECK(lm_head_.bits != 0, fn, ": the LM head isn't loaded");
-    const int64_t N = lm_head_.N(), K = lm_head_.K();
-    STRIX_CHECK(N == dims_.vocab, fn, ": the LM head has ", N, " rows, expected the vocabulary's ", dims_.vocab);
-    STRIX_CHECK(rows >= 1 && rows <= N, fn, ": rows ", rows, ", expected 1..", N, " (the LM head's rows)");
-
-    if (!quantize_q4) {
-        draft_head_ = lm_head_;
-        switch (draft_head_.bits) {
-            case 8: draft_head_.q8.N = rows; break;
-            case 6: draft_head_.q6.N = rows; break;
-            case 4: draft_head_.q4.N = rows; break;
-            default: STRIX_FAIL(fn, ": unsupported bits ", draft_head_.bits);
-        }
-        compact_to_vocab_.clear();
-        return;
-    }
-
-    STRIX_CHECK(q4_group_size_supported(G), fn, ": group size ", G, ", expected 32, 64 or 128");
-    STRIX_CHECK(K % G == 0, fn, ": the LM head's K = ", K, " is not a multiple of group size ", G);
-    STRIX_CHECK(threads >= 1 && threads <= 64, fn, ": threads ", threads, ", expected 1..64");
-
-    if (lm_head_.bits == 4) {  // already Q4: the draft reads the loaded head (a row prefix of it)
-        STRIX_CHECK(lm_head_.q4.G == G, fn, ": the LM head is Q4 with group size ", lm_head_.q4.G, ", asked for ", G,
-                    " - a Q4 head is used as loaded, not requantized");
-        draft_head_ = lm_head_;
-        draft_head_.q4.N = rows;
-        return;
-    }
-    STRIX_CHECK(lm_head_.bits == 8 || lm_head_.bits == 6, fn, ": the LM head has ", lm_head_.bits,
-                " bits, expected 8, 6 (requantized) or 4 (used as loaded)");
-
-    Q4Weight q4;
-    if (lm_head_.bits == 8) {
-        // Read the Q8 rows back (row-major: the first `rows` rows are a prefix of each array).
-        const Q8DeviceView &v = lm_head_.q8;
-        STRIX_CHECK(v.q && v.scale && v.minv && v.K == K && v.G >= 1 && K % v.G == 0, fn, ": the Q8 LM head view is ",
-                    "incomplete (codes ", (const void *)v.q, ", scales ", (const void *)v.scale, ", mins ",
-                    (const void *)v.minv, ", K ", v.K, ", G ", v.G, ")");
-        Q8Weight q8;
-        q8.N = rows, q8.K = K, q8.G = v.G;
-        q8.q.resize((size_t)(rows * K));
-        q8.scale.resize((size_t)(rows * (K / v.G)));
-        q8.minv.resize(q8.scale.size());
-        STRIX_HIP_CHECK(hipMemcpy(q8.q.data(), v.q, q8.q.size(), hipMemcpyDeviceToHost), fn, ": read back ", q8.q.size(),
-                        " bytes of Q8 codes");
-        STRIX_HIP_CHECK(hipMemcpy(q8.scale.data(), v.scale, q8.scale.size() * 2, hipMemcpyDeviceToHost), fn, ": read back ",
-                        q8.scale.size(), " Q8 scales");
-        STRIX_HIP_CHECK(hipMemcpy(q8.minv.data(), v.minv, q8.minv.size() * 2, hipMemcpyDeviceToHost), fn, ": read back ",
-                        q8.minv.size(), " Q8 mins");
-
-        q4 = quantize_q4_from_q8(q8, G, threads);
-    } else {
-        // Read the Q6 rows back (row-major: the first `rows` rows are a prefix of each array).
-        const Q6DeviceView &v = lm_head_.q6;
-        STRIX_CHECK(v.q && v.scale && v.minv && v.K == K && v.G >= 1 && K % v.G == 0, fn, ": the Q6 LM head view is ",
-                    "incomplete (codes ", (const void *)v.q, ", scales ", (const void *)v.scale, ", mins ",
-                    (const void *)v.minv, ", K ", v.K, ", G ", v.G, ")");
-        const int64_t rb = q6_row_bytes(K);
-        Q6Weight q6;
-        q6.N = rows, q6.K = K, q6.G = v.G;
-        q6.q.resize((size_t)(rows * rb));
-        q6.scale.resize((size_t)(rows * (K / v.G)));
-        q6.minv.resize(q6.scale.size());
-        STRIX_HIP_CHECK(hipMemcpy(q6.q.data(), v.q, q6.q.size(), hipMemcpyDeviceToHost), fn, ": read back ", q6.q.size(),
-                        " bytes of Q6 codes");
-        STRIX_HIP_CHECK(hipMemcpy(q6.scale.data(), v.scale, q6.scale.size() * 2, hipMemcpyDeviceToHost), fn, ": read back ",
-                        q6.scale.size(), " Q6 scales");
-        STRIX_HIP_CHECK(hipMemcpy(q6.minv.data(), v.minv, q6.minv.size() * 2, hipMemcpyDeviceToHost), fn, ": read back ",
-                        q6.minv.size(), " Q6 mins");
-
-        q4 = quantize_q4_from_q6(q6, G, threads);
-    }
-
-    draft_q4_ = std::make_unique<Q4Device>(Q4Device::upload(q4, "lm_head.mtp_draft_q4"));
-    draft_q4_bytes_ = q4.bytes();
-    draft_head_ = qweight(draft_q4_->view());
-    compact_to_vocab_.clear();
-    STRIX_CHECK(draft_head_.N() == rows && draft_head_.K() == K, fn, ": the uploaded copy is [", draft_head_.N(), ", ",
-                draft_head_.K(), "], expected [", rows, ", ", K, "]");
-}
-
-void Qwen4MoeModel::make_draft_head(const std::vector<int32_t> &selected_rows, bool quantize_q4, int64_t G, int threads) {
+void Qwen4MoeModel::make_draft_head(const std::vector<int32_t> &selected_rows) {
     if (selected_rows.empty()) {
-        make_draft_head(dims_.vocab, quantize_q4, G, threads);
+        compact_to_vocab_.clear();
         return;
     }
     const char *fn = "Qwen4MoeModel::make_draft_head(selected_rows)";
@@ -373,58 +286,25 @@ void Qwen4MoeModel::make_draft_head(const std::vector<int32_t> &selected_rows, b
     const int64_t rows = (int64_t)selected_rows.size();
     STRIX_CHECK(rows >= 1 && rows <= N, fn, ": rows ", rows, ", expected 1..", N, " (the LM head's rows)");
 
-    if (!quantize_q4) {
-        if (lm_head_.bits == 6) {
-            Q6Weight q6 = runtime::slice_q6_rows(fn, lm_head_.q6, selected_rows);
-            draft_q6_ = std::make_unique<Q6Device>(Q6Device::upload(q6, "lm_head.mtp_draft_q6"));
-            draft_q6_bytes_ = q6.bytes();
-            draft_head_ = qweight(draft_q6_->view());
-            compact_to_vocab_ = selected_rows;
-            STRIX_CHECK(draft_head_.N() == rows && draft_head_.K() == K, fn, ": the uploaded copy is [", draft_head_.N(), ", ",
-                        draft_head_.K(), "], expected [", rows, ", ", K, "]");
-            return;
-        } else if (lm_head_.bits == 8) {
-            Q8Weight q8 = runtime::slice_q8_rows(fn, lm_head_.q8, selected_rows);
-            draft_q8_ = std::make_unique<Q8Device>(Q8Device::upload(q8, "lm_head.mtp_draft_q8"));
-            draft_q8_bytes_ = q8.bytes();
-            draft_head_ = qweight(draft_q8_->view());
-            compact_to_vocab_ = selected_rows;
-            STRIX_CHECK(draft_head_.N() == rows && draft_head_.K() == K, fn, ": the uploaded copy is [", draft_head_.N(), ", ",
-                        draft_head_.K(), "], expected [", rows, ", ", K, "]");
-            return;
-        } else {
-            STRIX_FAIL(fn, ": native slicing unsupported for bits ", lm_head_.bits);
-        }
-    }
-
-    STRIX_CHECK(q4_group_size_supported(G), fn, ": group size ", G, ", expected 32, 64 or 128");
-    STRIX_CHECK(K % G == 0, fn, ": the LM head's K = ", K, " is not a multiple of group size ", G);
-    STRIX_CHECK(threads >= 1 && threads <= 64, fn, ": threads ", threads, ", expected 1..64");
-
-    STRIX_CHECK(lm_head_.bits == 8 || lm_head_.bits == 6, fn, ": compact filtering requires Q8 or Q6 LM head, got ",
-                lm_head_.bits, " bits");
-
-    Q4Weight q4;
-    if (lm_head_.bits == 8) {
-        q4 = quantize_q4_from_q8(runtime::slice_q8_rows(fn, lm_head_.q8, selected_rows), G, threads);
+    if (lm_head_.bits == 6) {
+        Q6Weight q6 = runtime::slice_q6_rows(fn, lm_head_.q6, selected_rows);
+        draft_q6_ = std::make_unique<Q6Device>(Q6Device::upload(q6, "lm_head.mtp_draft_q6"));
+        draft_q6_bytes_ = q6.bytes();
+        draft_head_ = qweight(draft_q6_->view());
+        compact_to_vocab_ = selected_rows;
+        STRIX_CHECK(draft_head_.N() == rows && draft_head_.K() == K, fn, ": the uploaded copy is [", draft_head_.N(), ", ",
+                    draft_head_.K(), "], expected [", rows, ", ", K, "]");
+    } else if (lm_head_.bits == 8) {
+        Q8Weight q8 = runtime::slice_q8_rows(fn, lm_head_.q8, selected_rows);
+        draft_q8_ = std::make_unique<Q8Device>(Q8Device::upload(q8, "lm_head.mtp_draft_q8"));
+        draft_q8_bytes_ = q8.bytes();
+        draft_head_ = qweight(draft_q8_->view());
+        compact_to_vocab_ = selected_rows;
+        STRIX_CHECK(draft_head_.N() == rows && draft_head_.K() == K, fn, ": the uploaded copy is [", draft_head_.N(), ", ",
+                    draft_head_.K(), "], expected [", rows, ", ", K, "]");
     } else {
-        q4 = quantize_q4_from_q6(runtime::slice_q6_rows(fn, lm_head_.q6, selected_rows), G, threads);
+        STRIX_FAIL(fn, ": native slicing unsupported for bits ", lm_head_.bits);
     }
-    draft_q4_ = std::make_unique<Q4Device>(Q4Device::upload(q4, "lm_head.mtp_draft_q4"));
-    draft_q4_bytes_ = q4.bytes();
-    draft_head_ = qweight(draft_q4_->view());
-    compact_to_vocab_ = selected_rows;
-    STRIX_CHECK(draft_head_.N() == rows && draft_head_.K() == K, fn, ": the uploaded copy is [", draft_head_.N(), ", ",
-                draft_head_.K(), "], expected [", rows, ", ", K, "]");
-}
-
-int64_t make_served_mtp_draft_head(Qwen4MoeModel &model, int64_t mtp_vocab) {
-    const int64_t vocab = model.dims().vocab;
-    STRIX_CHECK(mtp_vocab >= 0 && mtp_vocab <= vocab, "make_served_mtp_draft_head: mtp_vocab ", mtp_vocab, ", expected 0..",
-                vocab, " (0 = the whole vocabulary)");
-    const int64_t rows = mtp_vocab == 0 ? vocab : mtp_vocab;
-    model.make_draft_head_q4(rows, /*G=*/64, /*threads=*/16);
-    return rows;
 }
 
 void Qwen4MoeModel::build_head_2s(const char *fn, Head2S &out, const std::vector<uint16_t> &e_bf16, int64_t R,
@@ -3961,7 +3841,7 @@ int64_t Qwen4MoeSession::mtp_batch_body(const std::vector<MtpDraftRun> &runs) {
     mtp_batch_trunk(runs);
     const Act act = m_.act();
     const int64_t T = (int64_t)runs.size();
-    const QWeightView &draft = m_.draft_head_q4();
+    const QWeightView &draft = m_.draft_head();
     const bool is_compact = !m_.compact_to_vocab().empty();
     // No LM-head LoRA on a draft, here or in the two-stage draft head (the model's set_lm_head_lora): a draft only
     // proposes, the verify's corrected row decides the token - and a draft step keeps its launches.
