@@ -66,8 +66,7 @@ struct MtpCalibratedProfile {
     uint64_t weights_strix_hash = 0;
     uint64_t weights_size = 0;
     int64_t weights_mtime = 0;
-    int draft_head_bits = 4;
-    bool draft_head_q4 = true;
+    int draft_head_bits = 8;
     std::string mtp_vocab_filter = "all";
     std::string gdn_precision = "half-u";
     int grouped_min_tokens = 6;

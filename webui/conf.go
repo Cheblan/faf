@@ -176,7 +176,6 @@ var advancedMtpOptions = map[string]bool{
 	"mtp-margin":                true,
 	"mtp-escalating-margin":     true,
 	"mtp-margin-slope":          true,
-	"draft-head-q4":             true,
 	"mtp-calib":                 true,
 	"mtp-calib-cache":           true,
 	"mtp-calib-cache-file":      true,

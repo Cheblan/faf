@@ -89,9 +89,9 @@ private:
     bool help_ = false;
 };
 
-// The served n-gram row cache (8 M rows, ~3 GiB; deploy/fastasfuck-server.conf has the reason) - the server's default. The
+// The served n-gram row cache (16 M rows, ~2.5-3.0 GiB for Q8 tables; deploy/fastasfuck-server.conf matches) - the server's default. The
 // library's own default (NgramTableRows::kDefaultCacheRows, 2^18) stays for tools and benches.
-constexpr int64_t kServedNgramCacheRows = 8388608;
+constexpr int64_t kServedNgramCacheRows = 16777216;
 
 // fastasfuck_server's option table. models_dir: $STRIX_MODELS_DIR (else ~/models/strix-infer), under which the default
 // paths live. Every default is the served value (the defaults are what a dedicated headless Strix Halo serving a

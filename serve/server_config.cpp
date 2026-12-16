@@ -390,9 +390,6 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "MTP draft vocabulary filter: 'en' (default, mandatory core + English/code, lossless), "
          "'+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), "
          "or 'all' (full vocab, slower drafting)"},
-        {"draft-head-q4", K::OnOff, 0, 0, "on",
-         "MTP draft head: quantize a Q4 copy of the draft vocabulary's LM head rows at load for faster drafting; "
-         "off uses the loaded Q8 LM head directly"},
         {"draft-head-2stage", K::OnOff, 0, 0, "on",
          "Two-stage Act-PCA MTP draft head (R=512, M=512, exact Q8 gather; lossless, saves ~126 MB VRAM vs Q4; "
          "off falls back to dense Q4/Q8)"},

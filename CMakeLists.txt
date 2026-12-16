@@ -144,7 +144,6 @@ find_package(Threads REQUIRED)
 add_library(strix_formats STATIC
     formats/safetensors.cpp
     formats/q4.cpp
-    formats/q4_from_q8.cpp
     formats/q5.cpp
     formats/q6.cpp
     formats/q8.cpp

@@ -158,12 +158,10 @@ std::optional<MtpCalibratedProfile> load_cached_profile(
             const json::Value *v_bits = meta->find("draft_head_bits");
             if (v_bits) {
                 res.draft_head_bits = static_cast<int>(v_bits->as_int("draft_head_bits"));
-                res.draft_head_q4 = (res.draft_head_bits == 4);
             } else {
                 const json::Value *v_q4 = meta->find("draft_head_q4");
                 if (v_q4) {
-                    res.draft_head_q4 = v_q4->as_bool("draft_head_q4");
-                    res.draft_head_bits = res.draft_head_q4 ? 4 : 8;
+                    res.draft_head_bits = v_q4->as_bool("draft_head_q4") ? 4 : 8;
                 }
             }
             const json::Value *v_grp = meta->find("grouped_min_tokens");
@@ -206,7 +204,6 @@ bool save_cached_profile(
     meta.set("weights_size", json::Value::integer(profile.weights_size));
     meta.set("weights_mtime", json::Value::integer(profile.weights_mtime));
     meta.set("draft_head_bits", json::Value::integer(profile.draft_head_bits));
-    meta.set("draft_head_q4", json::Value::boolean(profile.draft_head_q4));
     meta.set("mtp_vocab_filter", json::Value::string(profile.mtp_vocab_filter));
     meta.set("gdn_precision", json::Value::string(profile.gdn_precision));
     meta.set("grouped_min_tokens", json::Value::integer(profile.grouped_min_tokens));
