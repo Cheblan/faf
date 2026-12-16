@@ -119,8 +119,9 @@ __device__ inline void load8(const uint16_t *p, int64_t i, float (&v)[8]) {
 constexpr int kScQ = 8;
 template <typename T, int QN>
 __global__ void __launch_bounds__(kThreads)
-    scores_kernel(const T *q, int64_t q_ts, int64_t q_hs, int64_t T_rows, int64_t pos0, int H, int D, const T *bk,
-                  int64_t cap, float *scores, int64_t ld, const int32_t *block_table, int64_t page_stride) {
+    scores_kernel(const T *__restrict__ q, int64_t q_ts, int64_t q_hs, int64_t T_rows, int64_t pos0, int H, int D,
+                  const T *__restrict__ bk, int64_t cap, float *__restrict__ scores, int64_t ld,
+                  const int32_t *__restrict__ block_table, int64_t page_stride) {
     extern __shared__ float qs[];  // [QN][H][D]
     const int64_t t0 = (int64_t)blockIdx.y * QN;
     const int nq = (int)(T_rows - t0 < QN ? T_rows - t0 : QN);
@@ -153,6 +154,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
                         for (int e = 0; e < 8; ++e) acc[tq][h] = fmaf(qs[(tq * H + h) * D + c * 8 + e], v[e], acc[tq][h]);
     }
+    const float sqrt_d = sqrtf((float)D);
 #pragma unroll
     for (int tq = 0; tq < QN; ++tq) {
         if (tq >= nq || b >= (pos0 + t0 + tq + 1) / kQsaBlock) continue;  // query t0 + tq doesn't see block b
@@ -160,7 +162,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
         for (int h = 0; h < kMaxH; ++h)
             if (h < H) s += fmaxf(acc[tq][h], 0.f);
-        scores[(t0 + tq) * ld + b] = s / sqrtf((float)D);
+        scores[(t0 + tq) * ld + b] = s / sqrt_d;
     }
 }
 
@@ -478,15 +480,10 @@ __device__ inline void row_select(const Src &src, int64_t n, int k, int32_t *out
         const int j = threadIdx.x;
         uint32_t own = 0;
         for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
-        scan[kRowThreads - 1 - j] = (int)own;  // reversed: an inclusive scan then sums the bins from the top down
-        __syncthreads();
-        for (int o = 1; o < kRowThreads; o <<= 1) {
-            const int v = j >= o ? scan[j - o] : 0;
-            __syncthreads();
-            scan[j] += v;
-            __syncthreads();
-        }
-        uint32_t above = (uint32_t)scan[kRowThreads - 1 - j] - own;
+        (void)scan;
+        uint32_t total_bins = 0;
+        const uint32_t before = row_scan_u32(own, s_wave, total_bins);
+        uint32_t above = total_bins - (before + own);
         if (above < remaining && above + own >= remaining) {  // exactly one thread
             for (int b = kPer - 1; b >= 0; --b) {
                 const uint32_t c = hist[j * kPer + b];
