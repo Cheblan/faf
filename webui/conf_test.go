@@ -66,6 +66,16 @@ func TestHelpFixtureParsesIntoDocumentedGroups(t *testing.T) {
 		byName["weights"].Lo != nil {
 		t.Errorf("aliases or ranges: %v", kindsSeen)
 	}
+	for _, name := range []string{
+		"prompt-cache", "low-memory", "gdn-precision", "attention-precision", "kv-cache",
+		"mtp-gate-rule", "sampled-gate", "mtp-lut-mode", "mtp-speculative", "log-level",
+		"log-format", "literal-tags", "think-nudge-wording", "placement", "chat-template",
+	} {
+		o := byName[name]
+		if len(o.Choices) == 0 || !slices.Contains(o.Choices, o.Default) {
+			t.Errorf("option %q choices %v must contain default %q", name, o.Choices, o.Default)
+		}
+	}
 	groups := groupOptions(options, aliases, string(doc))
 	if groups[0].Title != "Model Files & Binary Formats" || groups[len(groups)-1].Title != "Other" {
 		t.Errorf("titles %q ... %q", groups[0].Title, groups[len(groups)-1].Title)

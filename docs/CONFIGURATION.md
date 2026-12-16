@@ -140,7 +140,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-margin` | `Number` | `0.0` to `100.0` | `1.5` | Base logit margin between top-1 and top-2 candidates under greedy decoding (T = 0). Candidate is drafted only if logit_1 - logit_2 >= margin. |
 | `mtp-escalating-margin` | `OnOff` | `on`, `off` | `on` | Increases margin threshold with each successive step in the draft chain to suppress tail hallucinations. |
 | `mtp-margin-slope` | `Number` | `0.0` to `1.0` | `0.08` | Margin increase per draft step: margin_k = margin_0 + k * slope. |
-| `mtp-gate-rule` | `Text` | `margin`, `cost` | `margin` | Gating rule for greedy decoding (T = 0): `margin` (deterministic exactness) or `cost`. |
+| `mtp-gate-rule` | `Text` | `cost`, `margin` | `cost` | Gating rule for greedy decoding (T = 0): `cost` or `margin` (both produce identical lossless greedy output). |
 | `sampled-gate` | `Text` | `cost`, `margin` | `cost` | Gating rule for stochastic sampling (T > 0): `cost` (evaluates expected time speedup using empirical verify latency tables) or `margin`. |
 | `mtp-vocab-filter` | `Text` | `all`, `en`, or `en+<blocks>` | `en` | Lossless draft-head vocabulary filter. Default `en` retains ~93,294 rows (core + English/code, lossless since the full 248k verifier is unchanged); `all` retains all 248,320 rows (slower drafting, emits startup warning). Filter mode requires mandatory `en` with blocks combined via `+`: `eu`, `ru` (`cyrillic`), `zh` (`cn`), `ja` (`jp`), `ko` (`kr`), `ar` (`fa`), `other`. See Section 4. |
 | `draft-head-q4` | `OnOff` | `on`, `off` | `on` | Quantizes draft head LM rows to Q4 at startup. Superseded when `draft-head-2stage = on`. |

@@ -16,7 +16,8 @@ const light = {
   surfaceContainerHigh: '#ECE6F0', surfaceContainerHighest: '#E6E0E9',
   outline: '#79747E', outlineVariant: '#CAC4D0',
   inverseSurface: '#322F35', inverseOnSurface: '#F5EFF7', inversePrimary: '#D0BCFF',
-  chart1: '#6750A4', chart2: '#B25E02',
+  chart1: '#6750A4', chart2: '#B25E02', chart3: '#006A6A', chart4: '#BA1A1A',
+  chart5: '#005AC1', chart6: '#146C2E', chart7: '#984061', chart8: '#006783',
 };
 
 const dark = {
@@ -31,7 +32,8 @@ const dark = {
   surfaceContainerHigh: '#2B2930', surfaceContainerHighest: '#36343B',
   outline: '#938F99', outlineVariant: '#49454F',
   inverseSurface: '#E6E0E9', inverseOnSurface: '#322F35', inversePrimary: '#6750A4',
-  chart1: '#9A82DB', chart2: '#C97A00',
+  chart1: '#9A82DB', chart2: '#E5953A', chart3: '#4FD8D8', chart4: '#F28B82',
+  chart5: '#8AB4F8', chart6: '#6DD58C', chart7: '#F48FB1', chart8: '#67D4FF',
 };
 
 const scheme = (c) => ({

@@ -18,6 +18,7 @@ type option struct {
 	Default string   `json:"default"`
 	Help    string   `json:"help"`
 	Secret  bool     `json:"secret"`
+	Choices []string `json:"choices,omitempty"`
 }
 
 type group struct {
@@ -43,6 +44,23 @@ var (
 		`  \((?:default (.*)|alias for --(\S+))\)$`)
 	kinds = map[string]string{"N": "int", "X": "number", "auto|on|off": "text", "on|off": "onoff", "PATH": "path",
 		"PATH|off": "path_or_off", "TEXT": "text", "TEXT|off": "text_or_off"}
+	optionChoices = map[string][]string{
+		"prompt-cache":        {"on", "ram", "off"},
+		"low-memory":          {"adapt", "fail"},
+		"gdn-precision":       {"half-u", "exact", "half", "fast"},
+		"attention-precision": {"fast", "exact"},
+		"kv-cache":            {"q8", "bf16"},
+		"mtp-gate-rule":       {"cost", "margin"},
+		"sampled-gate":        {"cost", "margin"},
+		"mtp-lut-mode":        {"auto", "static"},
+		"mtp-speculative":     {"auto", "on", "off"},
+		"log-level":           {"error", "warn", "info", "debug"},
+		"log-format":          {"text", "json"},
+		"literal-tags":        {"auto", "on", "off"},
+		"think-nudge-wording": {"commit", "decide"},
+		"placement":           {"device", "host-experts"},
+		"chat-template":       {"flash-next", "qwen4"},
+	}
 	sectionRE  = regexp.MustCompile(`^[\d.]+\s+`)
 	backtickRE = regexp.MustCompile("`([^`]+)`")
 	sampleRE   = regexp.MustCompile(`^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(.*)\})?[ \t]+(\S+)(?:[ \t]+-?\d+)?$`)
@@ -137,8 +155,14 @@ func parseHelp(text string) ([]option, map[string]string) {
 				aliases[name] = aliasFor
 				continue
 			}
+			var choices []string
+			if c, ok := optionChoices[name]; ok {
+				choices = slices.Clone(c)
+			} else if strings.Contains(placeholder, "|") && placeholder != "on|off" && placeholder != "PATH|off" && placeholder != "TEXT|off" {
+				choices = strings.Split(placeholder, "|")
+			}
 			options = append(options, option{Name: name, Kind: kinds[placeholder], Lo: number(m[3]), Hi: number(m[4]),
-				Default: m[5], Secret: name == "api-key"})
+				Default: m[5], Secret: name == "api-key", Choices: choices})
 		} else if described && strings.HasPrefix(line, "      ") {
 			last := &options[len(options)-1]
 			last.Help = strings.TrimSpace(last.Help + " " + strings.TrimSpace(line))

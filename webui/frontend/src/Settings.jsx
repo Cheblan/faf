@@ -105,6 +105,51 @@ function Option({ id, option, value, changed, onChange }) {
     );
   }
 
+  if (option.choices?.length > 0) {
+    const choices = value != null && !option.choices.includes(value) ? [...option.choices, value] : option.choices;
+    return (
+      <TextField
+        select
+        id={id}
+        fullWidth
+        label={label}
+        value={value ?? option.default}
+        onChange={(e) => onChange(e.target.value)}
+        sx={{
+          '& .MuiSelect-icon': { right: unset ? 36 : 66 },
+          '& .MuiSelect-select': {
+            pr: unset ? '64px !important' : '94px !important',
+            color: unset ? 'md.onSurfaceVariant' : 'inherit',
+          },
+          ...(changed && {
+            '& .MuiOutlinedInput-notchedOutline': { borderColor: (t) => t.vars.palette.md.primary, borderWidth: 2 },
+            '& .MuiInputLabel-root': { color: 'md.primary', fontWeight: 700 },
+            '& .MuiOutlinedInput-notchedOutline legend': { fontWeight: 700 },
+          }),
+        }}
+        slotProps={{
+          inputLabel: { shrink: true },
+          input: {
+            notched: true,
+            sx: { pr: 0.75 },
+            endAdornment: (
+              <InputAdornment position="end" sx={{ ml: 0.5 }}>
+                {tools}
+              </InputAdornment>
+            ),
+          },
+        }}
+      >
+        {choices.map((c) => (
+          <MenuItem key={c} value={c}>
+            {c}
+            {c === option.default ? ' (default)' : ''}
+          </MenuItem>
+        ))}
+      </TextField>
+    );
+  }
+
   return (
     <TextField
       id={id}
@@ -263,7 +308,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, group, s
     setSavedSince(undefined);
     const next = value === '' ? null : value;
     const original = doc.values[option.name] ?? null;
-    const same = next === original || (original === null && option.kind === 'onoff' && next === option.default);
+    const same = next === original || (original === null && (option.kind === 'onoff' || option.choices?.length > 0) && next === option.default);
     setChanges((current) => {
       const { [option.name]: _, ...rest } = current;
       return same ? rest : { ...rest, [option.name]: next };

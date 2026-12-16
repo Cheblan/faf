@@ -12,7 +12,7 @@ const (
 	sampleEvery = 5 * time.Second
 	historyLen  = int(6 * time.Hour / sampleEvery)
 	maxSeries   = 2000 // with historyLen this bounds memory (about 70 MB) whatever the engine exposes
-	maxQueried  = 50
+	maxQueried  = 200
 )
 
 type history struct {

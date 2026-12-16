@@ -766,7 +766,7 @@ public:
             On,    // same as auto (kept for A/B: off vs on)
             Off    // argmax draft + exact-match verify (the pre-Leviathan path)
         };
-        MtpGateRule mtp_gate_rule = MtpGateRule::Margin;  // default for deterministic/greedy (T = 0)
+        MtpGateRule mtp_gate_rule = MtpGateRule::Cost;    // default for deterministic/greedy (T = 0)
         MtpGateRule sampled_gate = MtpGateRule::Cost;     // default for sampling (T > 0)
         MtpLutMode mtp_lut_mode = MtpLutMode::Auto;       // acceptance model: auto (online LUT) or static
         MtpSpec mtp_speculative = MtpSpec::Auto;          // Leviathan speculative sampling at T > 0

@@ -85,8 +85,8 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       margin increase per draft step in escalating mode
   --mtp-margin X [0, 100]  (default 1.5)
       MTP: draft only while the top-1 logit margin is at least this
-  --mtp-gate-rule TEXT  (default margin)
-      MTP gate rule for deterministic/greedy (T = 0): margin or cost
+  --mtp-gate-rule TEXT  (default cost)
+      MTP gate rule for greedy (T = 0): cost or margin (both produce identical lossless greedy output)
   --sampled-gate TEXT  (default cost)
       MTP gate rule for sampling (T > 0): cost or margin
   --mtp-lut-mode TEXT  (default auto)

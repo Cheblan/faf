@@ -2,7 +2,9 @@ import AddchartRounded from '@mui/icons-material/AddchartRounded';
 import CheckRounded from '@mui/icons-material/CheckRounded';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
+import FormControlLabel from '@mui/material/FormControlLabel';
 import IconButton from '@mui/material/IconButton';
+import Switch from '@mui/material/Switch';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
@@ -10,7 +12,7 @@ import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
 import Typography from '@mui/material/Typography';
 import { Fragment, useState } from 'react';
-import Charts, { useCharts } from './Charts.jsx';
+import Charts, { isNoisyMetric, useCharts } from './Charts.jsx';
 import { mono } from './theme.jsx';
 import { Info, SearchField, segmented, srOnly } from './ui.jsx';
 import { api, count, duration, usePoll } from './util.js';
@@ -55,8 +57,13 @@ function Meter({ fraction, label }) {
 
 function Metrics({ samples, help, charts }) {
   const [filter, setFilter] = useState('');
+  const [showBuckets, setShowBuckets] = useState(false);
   const needle = filter.trim().toLowerCase();
-  const rows = samples.filter((m) => !needle || `${m.key} ${help[m.name] ?? ''}`.toLowerCase().includes(needle));
+  const counts = {};
+  for (const m of samples) counts[m.name] = (counts[m.name] ?? 0) + 1;
+  const rows = samples.filter(
+    (m) => (showBuckets || !isNoisyMetric(m.name)) && (!needle || `${m.key} ${help[m.name] ?? ''}`.toLowerCase().includes(needle)),
+  );
 
   return (
     <Box component="section" aria-labelledby="metrics-heading">
@@ -64,7 +71,14 @@ function Metrics({ samples, help, charts }) {
         <Typography id="metrics-heading" variant="h6" component="h3" sx={{ px: 0.5 }}>
           Metrics
         </Typography>
-        <SearchField label="Filter metrics" value={filter} onChange={setFilter} sx={{ flex: '0 1 22rem' }} />
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5, ml: 'auto' }}>
+          <FormControlLabel
+            control={<Switch checked={showBuckets} onChange={(e) => setShowBuckets(e.target.checked)} />}
+            label="Show buckets"
+            sx={{ m: 0, gap: 1, '& .MuiFormControlLabel-label': { fontSize: '0.875rem', color: 'md.onSurfaceVariant' } }}
+          />
+          <SearchField label="Filter metrics" value={filter} onChange={setFilter} sx={{ flex: '0 1 22rem' }} />
+        </Box>
       </Box>
       <Box sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '20px', overflow: 'hidden' }}>
         <Table size="small" sx={{ tableLayout: 'fixed', '& tr:last-of-type td': { border: 0 }, '& td': { py: 0.25, overflowWrap: 'anywhere' } }}>
@@ -83,8 +97,10 @@ function Metrics({ samples, help, charts }) {
           </TableHead>
           <TableBody>
             {rows.map((m) => {
-              const charted = charts.has(m.key);
-              const label = charted ? `Remove chart ${m.key}` : `Chart ${m.key}`;
+              const grouped = counts[m.name] > 1 && !isNoisyMetric(m.name);
+              const targetId = grouped ? `group:${m.name}` : m.key;
+              const charted = charts.has(targetId);
+              const label = charted ? `Remove chart ${targetId}` : grouped ? `Chart all ${m.name} series` : `Chart ${m.key}`;
               return (
                 <TableRow key={m.key}>
                   <TableCell sx={{ px: { xs: 1, sm: 2 } }}>
@@ -107,7 +123,7 @@ function Metrics({ samples, help, charts }) {
                       aria-label={label}
                       aria-pressed={charted}
                       title={label}
-                      onClick={() => (charted ? charts.remove(m.key) : charts.add({ key: m.key, rate: m.rate }))}
+                      onClick={() => (charted ? charts.remove(targetId) : charts.add(grouped ? targetId : { key: m.key, rate: m.rate }))}
                       sx={charted ? { '&, &:hover': { bgcolor: 'md.secondaryContainer' }, color: 'md.onSecondaryContainer' } : null}
                     >
                       {charted ? <CheckRounded sx={{ fontSize: 18 }} /> : <AddchartRounded sx={{ fontSize: 18 }} />}
@@ -186,12 +202,19 @@ export default function Status({ active, data, offline }) {
             sx={{ display: 'flex', flexWrap: 'wrap', columnGap: 4, rowGap: 1, m: 0, px: 2.5, py: 1.5, borderRadius: '20px', bgcolor: 'md.surfaceContainer' }}
           >
             {facts.map(([term, value]) => (
-              <Box key={term}>
+              <Box key={term} sx={{ minWidth: 0, maxWidth: '100%', ...(term === 'Backend' && { flexBasis: '100%' }) }}>
                 <Typography variant="caption" component="dt" sx={{ color: 'md.onSurfaceVariant' }}>
                   {term}
                 </Typography>
-                <Box component="dd" sx={{ m: 0, fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
-                  {value}
+                <Box component="dd" sx={{ m: 0, fontWeight: 600, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>
+                  {term === 'Backend' && typeof value === 'string'
+                    ? value.split(/(?<=,)/).map((part, i) => (
+                        <Fragment key={i}>
+                          {part}
+                          <wbr />
+                        </Fragment>
+                      ))
+                    : value}
                 </Box>
               </Box>
             ))}
