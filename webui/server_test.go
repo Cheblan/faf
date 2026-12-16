@@ -402,7 +402,7 @@ func TestCheckerMessage(t *testing.T) {
 	e := newEnv(t, time.Second)
 	for text, want := range map[string]string{
 		"port = 70000\n":      "config file alpha.conf:1: port = 70000 is out of range [1, 65535]",
-		"#\nbogus-key = 1\n":  "config file alpha.conf:2: unknown key 'bogus-key'; see strix_server --help",
+		"#\nbogus-key = 1\n":  "config file alpha.conf:2: unknown key 'bogus-key'; see fastasfuck_server --help",
 		"mtp-margin = wide\n": `config file alpha.conf:1: mtp-margin = "wide" is not a number`,
 	} {
 		body := map[string]any{"version": e.version("alpha"), "text": text}

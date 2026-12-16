@@ -5,12 +5,25 @@
 #include "serve/server_config.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <exception>
+#include <string>
+#include <vector>
 
 int main(int argc, char **argv) {
     try {
-        strix::ServerSettings s(strix::fastasfuck_server_options("/models"));  // /models: the engine image's models dir
-        s.load({argv + 1, argv + argc});
+        std::string models_dir = "/models";
+        std::vector<std::string> args;
+        args.reserve((size_t)argc);
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--models-dir") == 0 && i + 1 < argc) {
+                models_dir = argv[++i];
+                continue;
+            }
+            args.push_back(argv[i]);
+        }
+        strix::ServerSettings s(strix::fastasfuck_server_options(models_dir));
+        s.load(args);
         if (s.help()) std::fputs(s.usage("fastasfuck_server").c_str(), stdout);
         else if (s.print_config()) std::fputs(s.render().c_str(), stdout);
         return 0;

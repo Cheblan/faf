@@ -39,10 +39,10 @@ type metricsReply struct {
 }
 
 var (
-	helpRE = regexp.MustCompile(`^  --(\S+) (N|X|on\|off|PATH\|off|PATH|TEXT\|off|TEXT)(?: \[(\S+), (\S+)\])?` +
+	helpRE = regexp.MustCompile(`^  --(\S+) (N|X|auto\|on\|off|on\|off|PATH\|off|PATH|TEXT\|off|TEXT)(?: \[(\S+), (\S+)\])?` +
 		`  \((?:default (.*)|alias for --(\S+))\)$`)
-	kinds = map[string]string{"N": "int", "X": "number", "on|off": "onoff", "PATH": "path", "PATH|off": "path_or_off",
-		"TEXT": "text", "TEXT|off": "text_or_off"}
+	kinds = map[string]string{"N": "int", "X": "number", "auto|on|off": "text", "on|off": "onoff", "PATH": "path",
+		"PATH|off": "path_or_off", "TEXT": "text", "TEXT|off": "text_or_off"}
 	sectionRE  = regexp.MustCompile(`^[\d.]+\s+`)
 	backtickRE = regexp.MustCompile("`([^`]+)`")
 	sampleRE   = regexp.MustCompile(`^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(.*)\})?[ \t]+(\S+)(?:[ \t]+-?\d+)?$`)

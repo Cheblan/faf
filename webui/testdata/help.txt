@@ -29,16 +29,14 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       global physical capacity ceiling across all slots in tokens; 0 = unconstrained by a global ceiling
   --total-slots N [1, 8]  (default 4)
       conversations served at once, each its own state at the full capacity (one slot's state is ~8 GiB at 512k with 8-bit K/V); requests past them wait in arrival order. Startup refuses a count the memory doesn't hold, naming the one that fits
-  --kv-generations N [0, 4096]  (default 0)
-      K/V generations per slot (0 = auto: the most, up to 1024, that fit the slots and capacity under the 32 TiB address-space ceiling - 1024 at 1-2 slots of 512k, fewer past that; startup logs the count): when a slot switches conversations, the finished one's K/V pages leave (parked into the prompt cache, or released) and the next conversation maps at addresses the process never used (one-use addresses: re-using a released address on this GPU reads wrong memory silently). Each switch spends one slot generation and one parked generation; a conversation that continues in its slot spends none. Near the last the session is rebuilt on the loaded model and the budget starts over (kv-renew-margin); past it, the switch is refused cleanly and /metrics' generation gauges are at capacity. Address space, not RAM: each generation takes one slot's K/V carve (~8.2 GiB at 512k q8) in every slot region and in the parked region, so (total-slots + 1) x generations x the carve must fit in 32 TiB; an explicit count that doesn't fails startup, naming the most that fit
-  --kv-renew-margin N [0, 1024]  (default 0)
-      obsolete / ignored in flat KV
   --rope-yarn-factor X [1, 8]  (default 1)
       YaRN context extension: positions as trained (262144) x this; 1 = off (RoPE as trained). A change makes the prompt cache's entries from the other setting unusable (dropped at startup)
-  --chunk N [1, 16384]  (default 4096)
+  --chunk N [1, 16384]  (default 8192)
       prefill chunk in tokens; progress and cancellation are checked per chunk
   --chunk-shared N [0, 16384]  (default 1024)
       prefill chunk in tokens while another slot is decoding (several slots): a slot's chunk holds the GPU, so the other slots' decode steps run only between chunks; 0 = always the full chunk
+  --prefill-yield N [1, 16]  (default 2)
+      number of decode verify batches between exclusive prefill chunks while other slots are decoding
   --model-id TEXT  (default qwen3.8-flash-next)
       the model name the API reports
   --model-aliases TEXT|off  (default off)
@@ -63,8 +61,6 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       a cache write never leaves less than this many GiB free on the cache's filesystem
   --prompt-cache-checkpoints N [1, 1000]  (default 2)
       prompt cache checkpoints kept per conversation
-  --prompt-cache-points N [0, 1000]  (default 16)
-      resume points kept in RAM (~0.11 GB each): a client that edits an old message resumes at the last message boundary before the edit; 0 = none
   --prompt-cache-delta-max-tokens N [0, 16777216]  (default 65536)
       a turn is saved as a delta on the whole entry it extends while it adds at most this many tokens (and a quarter of the base); 0 = every entry whole
   --gdn-precision TEXT  (default half-u)
@@ -73,8 +69,6 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       prefill attention's P * V: exact (P as BF16 hi + lo) or fast (P as one BF16 term, as flash attention does)
   --kv-cache TEXT  (default q8)
       attention K/V cache: q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes) or bf16
-  --kv-precommit on|off  (default on)
-      pre-commit and map the full capacity for every slot upfront at startup (eliminates mid-generation OOM and page-fault latency spikes)
   --mtp on|off  (default on)
       MTP drafting
   --mtp-draft N [1, 15]  (default 7)
@@ -133,8 +127,8 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       MTP cost-gating LUT step penalty deduction
   --mtp-ema-decay X [0.01, 1]  (default 0.15)
       MTP cost-gating Renewal-Reward EMA smoothing factor
-  --mtp-vocab-filter TEXT  (default all)
-      MTP draft vocabulary filter: 'all' (full vocab, slower drafting), 'en' (mandatory core + English/code), or '+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja)
+  --mtp-vocab-filter TEXT  (default en)
+      MTP draft vocabulary filter: 'en' (default, mandatory core + English/code, lossless), '+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), or 'all' (full vocab, slower drafting)
   --draft-head-q4 on|off  (default on)
       MTP draft head: quantize a Q4 copy of the draft vocabulary's LM head rows at load for faster drafting; off uses the loaded Q8 LM head directly
   --draft-head-2stage on|off  (default on)
@@ -157,8 +151,10 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       the thinking nudge into a think block going in circles (serve/think_nudge.hpp); off for like-for-like comparisons
   --think-end-guard on|off  (default on)
       no end of turn while the think block or a tool call is open (Engine::Options::think_end_guard); off for like-for-like comparisons
-  --literal-tags on|off  (default on)
-      a </think> / <tool_call> / </tool_call> token not right after a newline is text (OutputParser::Config::literal_tags); off for like-for-like comparisons
+  --text-end-guard on|off  (default on)
+      no end of turn in the text while the answer could not have ended there - a heading whose siblings already have bodies, an inline code span or a ``` block left open, a sentence cut at a comma or a bracket, or a tool call the answer wrote out instead of making (Engine::Options::text_end_guard, serve/engine.cpp::ends_where); from 256 characters of answer, from 16 for a shape no prose ends on, at most 4 vetoes a turn and only while the text keeps growing, never under a response_format grammar, so a model that really finished can still stop; a written-out call is labelled too (strix.written_tool_call, strix_agg_written_tool_calls_total), because denied its end of turn the model writes nothing new; off for like-for-like comparisons
+  --literal-tags auto|on|off  (default auto)
+      a </think> / <tool_call> / </tool_call> token not right after a newline is text, and one right after a newline but inside a ``` block the answer has not closed is text too (OutputParser::Config::literal_tags): auto (the model's own: off on Qwen4-35B-A3B, which emits </think><tool_call> without a newline; on on Qwen 3.8 Flash Next), on, off
   --think-close-on-call on|off  (default on)
       a tool call begun inside the think block gets </think> fed ahead of it, so it runs (Engine::Options::think_close_on_call); off for like-for-like comparisons
   --think-nudge-rate X [0.01, 1]  (default 0.25)
@@ -175,5 +171,7 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       past the thinking cap, wait at most this many more thinking tokens for a sentence end before the stop (0 = stop at the cap)
   --thinking on|off  (default on)
       thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = rendered without the think block unless the request asks
+  --chat-template TEXT  (default flash-next)
+      the chat template requests render with: flash-next (Qwen3.8-Flash-Next's chat_template.jinja: effort xhigh / medium / low, default xhigh, high = xhigh) or qwen4 (Qwen4-35B-A3B's chat_template.jinja: effort xhigh / high / low, default high, tool results on the tool channel)
   --uncensor on|off  (default off)
       runtime refusal-direction projection (no weight edits): loads uncensor_spec.json from the model directory or presets/qwen-uncensor-think/ (Flash Next) / presets/qwen4-35b-a3b-uncensor/ (Qwen4-35B-A3B)
