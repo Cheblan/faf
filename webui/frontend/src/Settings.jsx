@@ -210,8 +210,8 @@ function Option({ id, option, value, changed, onChange }) {
         }}
       >
         <Typography
-          component="label"
-          htmlFor={id}
+          component="span"
+          id={`${id}-label`}
           noWrap
           title={option.name}
           sx={{ flex: 1, minWidth: 0, fontWeight: changed ? 700 : 400, color: changed ? 'md.primary' : 'inherit' }}
@@ -222,7 +222,7 @@ function Option({ id, option, value, changed, onChange }) {
         <Switch
           checked={(value ?? option.default) === 'on'}
           onChange={(e) => onChange(e.target.checked ? 'on' : 'off')}
-          slotProps={{ input: { id, role: 'switch' } }}
+          slotProps={{ input: { id, role: 'switch', 'aria-labelledby': `${id}-label` } }}
           sx={{ ml: 0.5 }}
         />
       </Box>
