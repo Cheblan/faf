@@ -32,9 +32,9 @@ var (
 )
 
 type app struct {
-	dir, checker, docs, static string
-	podman                     *podman
-	history                    history // sampled metrics (history.go)
+	dir, checker, docs, static, modelsDir string
+	rt                                    engineRuntime
+	history                               history // sampled metrics (history.go)
 
 	profileMu sync.Mutex // serializes profile writes
 
@@ -80,7 +80,7 @@ type update struct {
 }
 
 // newApp seeds an empty profiles directory and makes sure there is an .active.conf.
-func newApp(dir, checker, docs, static, seed string, p *podman) (*app, error) {
+func newApp(dir, checker, docs, static, seed string, rt engineRuntime) (*app, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -88,7 +88,7 @@ func newApp(dir, checker, docs, static, seed string, p *podman) (*app, error) {
 	if checker, err = filepath.Abs(checker); err != nil {
 		return nil, err
 	}
-	a := &app{dir: dir, checker: checker, docs: docs, static: static, podman: p}
+	a := &app{dir: dir, checker: checker, docs: docs, static: static, rt: rt}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -182,9 +182,16 @@ func (a *app) runChecker(args ...string) (stdout, stderr string, code int, err e
 	return out.String(), errOut.String(), command.ProcessState.ExitCode(), nil
 }
 
+func (a *app) checkerArgs(args ...string) []string {
+	if a.modelsDir == "" {
+		return args
+	}
+	return append([]string{"--models-dir", a.modelsDir}, args...)
+}
+
 // check is the engine's own validation of a file; 422 with its message.
 func (a *app) check(path, label string) error {
-	stdout, stderr, code, err := a.runChecker("--config", path, "--print-config")
+	stdout, stderr, code, err := a.runChecker(a.checkerArgs("--config", path, "--print-config")...)
 	if err != nil || code == 0 {
 		return err
 	}
@@ -215,7 +222,7 @@ func (a *app) schema() ([]option, map[string]string) {
 	a.schemaMu.Lock()
 	defer a.schemaMu.Unlock()
 	if a.schemaOf != identity {
-		stdout, _, code, err := a.runChecker("--help")
+		stdout, _, code, err := a.runChecker(a.checkerArgs("--help")...)
 		if err != nil || code != 0 {
 			return nil, nil
 		}

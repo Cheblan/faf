@@ -1,4 +1,4 @@
-// The engine container: its state, and one start / stop / switch at a time in the background.
+// The engine runtime: its state, and one start / stop / switch at a time in the background.
 package main
 
 import (
@@ -19,7 +19,10 @@ type engineState struct {
 	Since     *float64 `json:"since"`
 	ExitCode  *int     `json:"exit_code"`
 	Stale     bool     `json:"stale"`
+	Runtime   string   `json:"runtime"`
+	Target    string   `json:"target"`
 	Container string   `json:"container"`
+	Guidance  string   `json:"guidance,omitempty"`
 	CheckerOK bool     `json:"checker_ok"`
 }
 
@@ -76,7 +79,7 @@ func (a *app) engineAddress() string {
 }
 
 func (a *app) missing() string {
-	return fmt.Sprintf("there is no container named %s; run webui/up.sh", a.podman.container)
+	return a.rt.missingMsg()
 }
 
 // snapshot is the "engine" object of /api/state and the engine's /health (nil if it doesn't answer).
@@ -85,15 +88,15 @@ func (a *app) snapshot() (engineState, json.RawMessage) {
 	phase, failure, failedRun, stoppedRun := a.phase, a.failure, a.failedRun, a.stoppedRun
 	a.mu.Unlock()
 	profile := a.active()
-	s := engineState{Status: "stopped", Profile: optional(profile), Container: a.podman.container,
-		CheckerOK: a.checkerOK()}
+	s := engineState{Status: "stopped", Profile: optional(profile), Runtime: a.rt.kind(), Target: a.rt.target(),
+		Container: a.rt.target(), CheckerOK: a.checkerOK()}
 	var raw json.RawMessage
-	c, err := a.podman.inspect()
+	c, err := a.rt.inspect()
 	switch {
 	case err != nil:
-		s.Status, s.Detail = "unavailable", optional(err.Error())
+		s.Status, s.Detail, s.Guidance = "unavailable", optional(err.Error()), a.rt.unavailableHint()
 	case c == nil:
-		s.Status, s.Detail = "missing", optional(a.missing())
+		s.Status, s.Detail, s.Guidance = "missing", optional(a.missing()), a.rt.missingHint()
 	case phase == "stopping" || c.Status == "stopping":
 		s.Status, s.Since = "stopping", parseTime(c.StartedAt)
 	case c.running():
@@ -148,17 +151,16 @@ func (a *app) state() any {
 }
 
 func (a *app) logs(tail int) (any, error) {
-	data, err := a.podman.logs(tail)
+	lines, err := a.rt.logs(tail)
 	if err != nil {
 		return nil, fail(http.StatusServiceUnavailable, "%v", err)
 	}
-	lines := demuxLogs(data)
-	return map[string]any{"lines": lines[max(0, len(lines)-tail):]}, nil
+	return map[string]any{"lines": lines}, nil
 }
 
 func (a *app) metrics() metricsReply {
 	none := metricsReply{Help: map[string]string{}, Type: map[string]string{}}
-	c, err := a.podman.inspect()
+	c, err := a.rt.inspect()
 	if err != nil || !c.running() {
 		return none
 	}
@@ -181,7 +183,7 @@ func (a *app) uses(name string) bool {
 	if active != name {
 		return false
 	}
-	c, err := a.podman.inspect()
+	c, err := a.rt.inspect()
 	return err == nil && c.running() // unreachable: the engine reads its own copy, deleting can't hurt it
 }
 
@@ -198,7 +200,7 @@ func (a *app) action(action, name string) error {
 	if busy {
 		return fail(http.StatusConflict, "the engine is already stopping, starting or switching")
 	}
-	c, err := a.podman.inspect()
+	c, err := a.rt.inspect()
 	if err != nil {
 		return fail(http.StatusServiceUnavailable, "%v", err)
 	}
@@ -256,7 +258,7 @@ func (a *app) perform(running bool, startedAt, name string, data []byte) {
 	err := func() error {
 		if running {
 			log.Print("stopping the engine")
-			if err := a.podman.stop(); err != nil {
+			if err := a.rt.stop(); err != nil {
 				return err
 			}
 			a.mu.Lock()
@@ -273,12 +275,12 @@ func (a *app) perform(running bool, startedAt, name string, data []byte) {
 		if err := a.activate(name, data); err != nil {
 			return err
 		}
-		return a.podman.start()
+		return a.rt.start()
 	}()
 	var run string
 	if err != nil {
 		log.Print(err)
-		if c, inspectErr := a.podman.inspect(); inspectErr == nil && c != nil {
+		if c, inspectErr := a.rt.inspect(); inspectErr == nil && c != nil {
 			run = c.StartedAt
 		}
 	}

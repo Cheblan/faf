@@ -30,6 +30,13 @@ const STATES = {
   offline: ['Disconnected', CloudOffRounded, 'surfaceContainerHigh', 'onSurface', 'onSurfaceVariant'],
 };
 
+const RUNTIME_LABEL = {
+  podman: 'Podman',
+  docker: 'Docker',
+  systemd: 'systemd',
+  'systemd-user': 'systemd',
+};
+
 // One command to run on the box (click selects all of it).
 const GUIDANCE = {
   missing: 'webui/up.sh',
@@ -65,12 +72,20 @@ export default function EngineSummary({ engine, profiles, offline, pending, last
   if (!engine) return <Skeleton variant="rounded" height={compact ? 72 : 188} />;
 
   const status = offline ? 'offline' : engine.status;
-  const [label, Icon, background, color, accent] = STATES[status] ?? STATES.stopped;
+  const rtLabel = RUNTIME_LABEL[engine.runtime] ?? 'Podman';
+  const isSystemd = engine.runtime === 'systemd' || engine.runtime === 'systemd-user';
+  const stateEntry =
+    status === 'missing'
+      ? [isSystemd ? 'No engine service' : 'No engine container', SearchOffRounded, 'errorContainer', 'onErrorContainer', 'error']
+      : status === 'unavailable'
+        ? [`${rtLabel} unavailable`, LinkOffRounded, 'errorContainer', 'onErrorContainer', 'error']
+        : (STATES[status] ?? STATES.stopped);
+  const [label, Icon, background, color, accent] = stateEntry;
   const profile = profiles.find((p) => p.name === engine.profile);
   const loading = status === 'starting' || status === 'stopping';
   // A fatal GPU error leaves the container up (no exit code): it needs a restart, not a start.
   const containerUp = status === 'running' || status === 'starting' || (status === 'failed' && engine.exit_code == null);
-  const guidance = GUIDANCE[status];
+  const guidance = engine.guidance || GUIDANCE[status];
   const size = compact ? 'small' : 'large';
 
   const elapsed = engine.since && containerUp && status !== 'failed' ? duration(Date.now() / 1000 - engine.since) : null;

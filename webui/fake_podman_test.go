@@ -30,7 +30,7 @@ type fakePodman struct {
 	config     string
 	startup    time.Duration
 	gone       bool // no such container
-	state      containerState
+	state      runtimeState
 	lines      []string
 	requests   []string // "start", "stop?t=90"
 	directives map[string]bool
@@ -45,7 +45,7 @@ func startFakePodman(socket, config string, startup time.Duration) (*fakePodman,
 		return nil, err
 	}
 	f := &fakePodman{config: config, startup: startup,
-		state: containerState{Status: "created", StartedAt: never}}
+		state: runtimeState{Status: "created", StartedAt: never}}
 	f.api = &http.Server{Handler: f}
 	go f.api.Serve(listener)
 	return f, nil
@@ -151,7 +151,7 @@ func (f *fakePodman) start() (int, string) {
 	}
 	values := parseConf(string(text), nil)
 	run := time.Now().Format(time.RFC3339Nano)
-	f.state = containerState{Status: "running", Running: true, StartedAt: run}
+	f.state = runtimeState{Status: "running", Running: true, StartedAt: run}
 	f.log("\x1b[32mINF\x1b[0m startup: loading " + values["model-id"])
 	f.timer = time.AfterFunc(f.startup, func() { f.loaded(run, values) })
 	return 204, ""
