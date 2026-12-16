@@ -285,8 +285,8 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"ngram", K::Path, 0, 0, models_dir + "/converted/Qwen3.8-Flash-Next.ngram-q8/ngram.table",
          "the n-gram table (int8 rows)"},
         {"vision", K::OnOff, 0, 0, "on",
-         "image input: load vision.faf or vision.strixw from the weights' directory, allow image parts "
-         "(data: URLs only); off keeps image parts the 400, loads no tower, and serves no image kernels"},
+         "image input: load vision.faf from the weights directory and allow image parts (data: URLs only); "
+         "off rejects image parts with 400, loads no vision tower, and serves no image kernels"},
         {"vision-preprocess-limit", K::Int, 1, 16, "2",
          "how many images may decode / resize / pack at once (on the request threads; each one's worst case "
          "is a few hundred MB of transient host RAM): an image request past the limit is refused with a "
@@ -298,8 +298,7 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"port", K::Int, 1, 65535, std::to_string(server.port), "port to listen on"},
         {"request-read-timeout-s", K::Int, 1, 3600, "30",
          "seconds a connection may go silent while its request body is still arriving before the read is abandoned "
-         "and a retryable 408 goes out; per-read inactivity, not total upload time (httplib's default was 5 s, too "
-         "short for multi-MB histories over weak Wi-Fi - upstream #15)"},
+         "and a retryable 408 goes out; per-read inactivity, not total upload time"},
         {"slot-capacity", K::Int, 4096, 1 << 20, "262144",
          "positions per slot/session (at most 262144 x rope-yarn-factor)"},
         {"capacity", K::Int, 4096, 1 << 20, "262144",
@@ -329,9 +328,9 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"prompt-cache-ram-margin-gib", K::Int, 0, 1 << 12, "4",
          "RAM tier: keep MemAvailable above this many GiB"},
         {"low-memory", K::Text, 0, 0, "adapt",
-         "startup memory check (serve/memory_plan.hpp): fail = refuse to start when MemAvailable after loading is short "
-         "of the prompt cache's margin + one full-capacity state, naming the settings that fit; adapt = start with the "
-         "RAM caches turned down, each step logged"},
+         "startup memory check: adapt (start with RAM caches turned down, each step logged) or fail (refuse to start "
+         "when MemAvailable after loading is short of the prompt cache margin plus one full-capacity state, naming "
+         "settings that fit)"},
         {"prompt-cache-idle-s", K::Number, 0, 1e7, "300",
          "RAM tier: an entry idle this many seconds is written to disk; 0 = evict-only (write to disk only on RAM pressure or shutdown)"},
         {"prompt-cache-write-gib-per-hour", K::Number, 0, 1e6, "48",
@@ -365,7 +364,8 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"mtp-escalating-margin", K::OnOff, 0, 0, "on", "escalate MTP margin with draft depth (slope 0.08 per step)"},
         {"mtp-margin-slope", K::Number, 0, 10, "0.08", "margin increase per draft step in escalating mode"},
         {"mtp-margin", K::Number, 0, 100, "1.5", "MTP: draft only while the top-1 logit margin is at least this"},
-        {"mtp-gate-rule", K::Text, 0, 0, "margin", "MTP gate rule for deterministic/greedy (T = 0): margin or cost"},
+        {"mtp-gate-rule", K::Text, 0, 0, "cost",
+         "MTP gate rule for greedy (T = 0): cost or margin (both produce identical lossless greedy output)"},
         {"sampled-gate", K::Text, 0, 0, "cost", "MTP gate rule for sampling (T > 0): cost or margin"},
         {"mtp-lut-mode", K::Text, 0, 0, "auto", "MTP cost-gating acceptance model: auto (online LUT) or static (alpha/beta/bias)"},
         {"mtp-speculative", K::Text, 0, 0, "auto", "Leviathan speculative sampling at T > 0: auto (on when it applies), on, off"},
@@ -405,8 +405,7 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "touched, verify / decode / prefill rows and the two-stage verify head all get it, the MTP drafts don't "
          "(the verify decides every token). off = none: outputs and cost exactly as without the option"},
         {"lm-head-lora-scale", K::Number, 0.01, 8, "1",
-         "LM-head LoRA strength: multiplies the adapter's own lora_alpha / r (llama.cpp's --lora-scaled value); "
-         "ignored while lm-head-lora = off"},
+         "LM-head LoRA strength: multiplies the adapter's lora_alpha / r; ignored while lm-head-lora = off"},
         {"ngram-cache-rows", K::Int, 0, 1 << 26, std::to_string(kServedNgramCacheRows),
          "the n-gram table's LRU row cache in rows (320 B each, plus index); 0 = none"},
         {"log-level", K::Text, 0, 0, "info",
@@ -418,27 +417,20 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "coloured on a terminal unless NO_COLOR) or json (one object per line: ts, level, req, slot, event, fields "
          "or msg)"},
         {"capture-dir", K::PathOrOff, 0, 0, "off",
-         "write each request's token ids and MTP steps here (serve/capture.hpp); off = no capture"},
+         "write each request's token ids and MTP steps here; off = no capture"},
         {"think-nudge", K::OnOff, 0, 0, "on",
-         "the thinking nudge into a think block going in circles (serve/think_nudge.hpp); off for like-for-like comparisons"},
+         "nudge a thinking block that starts going in circles; off for like-for-like comparisons"},
         {"think-end-guard", K::OnOff, 0, 0, "on",
-         "no end of turn while the think block or a tool call is open (Engine::Options::think_end_guard); off for like-for-like comparisons"},
+         "prevent end of turn while a think block or tool call is still open; off for like-for-like comparisons"},
         {"text-end-guard", K::OnOff, 0, 0, "on",
-         "no end of turn in the text while the answer could not have ended there - a heading whose siblings already "
-         "have bodies, an inline code span or a ``` block left open, a sentence cut at a comma or a bracket, or a "
-         "tool call the answer wrote out instead of making (Engine::Options::text_end_guard, "
-         "serve/engine.cpp::ends_where); from 256 characters of answer, from 16 for a shape no prose ends on, at most "
-         "4 vetoes a turn and only while the "
-         "text keeps growing, never under a response_format grammar, so a model that really finished can still stop; "
-         "a written-out call is labelled too (strix.written_tool_call, strix_agg_written_tool_calls_total), because "
-         "denied its end of turn the model writes nothing new; off for like-for-like comparisons"},
+         "prevent premature end of turn when the answer is clearly incomplete (unfinished heading, unclosed code "
+         "span/fence, sentence cut at a comma/bracket, or a written-out tool call); at most 4 vetoes per turn, "
+         "disabled under response_format grammar; off for like-for-like comparisons"},
         {"literal-tags", K::AutoOnOff, 0, 0, "auto",
-         "a </think> / <tool_call> / </tool_call> token not right after a newline is text, and one right after a "
-         "newline but inside a ``` block the answer has not closed is text too (OutputParser::Config::literal_tags): "
-         "auto (the model's own: off on Qwen4-35B-A3B, which emits </think><tool_call> without a newline; on on Qwen "
-         "3.8 Flash Next), on, off"},
+         "treat </think> / <tool_call> / </tool_call> not immediately after a newline (or inside an unclosed code "
+         "fence) as literal text: auto (model default: off on Qwen4-35B-A3B, on on Qwen 3.8 Flash Next), on, off"},
         {"think-close-on-call", K::OnOff, 0, 0, "on",
-         "a tool call begun inside the think block gets </think> fed ahead of it, so it runs (Engine::Options::think_close_on_call); off for like-for-like comparisons"},
+         "inject </think> before a tool call started inside a think block so the call executes; off for like-for-like comparisons"},
         {"think-nudge-rate", K::Number, 0.01, 1, "0.25",
          "thinking nudge: due when this share of the last 1024 thinking tokens repeat earlier 8-grams"},
         {"think-nudge-min-tokens", K::Int, 1024, 1 << 24, "3072", "thinking nudge: no rate trigger before this many thinking tokens"},
