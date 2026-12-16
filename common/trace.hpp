@@ -5,8 +5,7 @@
 // macros expand to nothing and their name arguments are never evaluated, so they cost nothing.
 //
 // Ranges are host-side: they mark when the host *enqueued* the work, which runs ahead of the GPU. A kernel's range is
-// the one around the HIP launch that queued it (rocpd links each dispatch to its launch call; tools/trace_gaps.py
-// labels kernels that way).
+// the one around the HIP launch that queued it (rocpd links each dispatch to its launch call).
 //
 //   STRIX_TRACE_RANGE("forward");        // pushed here, popped at the end of the scope
 //   STRIX_TRACE_STAGE(stage);            // a range that moves along a scope: set() pops the last one, pushes

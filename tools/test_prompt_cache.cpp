@@ -2,6 +2,7 @@
 #include "serve/engine.hpp"
 #include "serve/prompt_cache.hpp"
 #include "serve/server_config.hpp"
+#include "tools/test_support.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -21,19 +22,8 @@ namespace {
 using namespace strix;
 namespace fs = std::filesystem;
 
-struct TempDir {
-    std::string path;
-    explicit TempDir(const std::string &tag) {
-        path = "/var/tmp/strix_test_pcache_" + tag + "_" + std::to_string((long long)::getpid());
-        std::error_code ec;
-        fs::remove_all(path, ec);
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        ::chmod(path.c_str(), 0755);
-        fs::remove_all(path, ec);
-    }
+struct TempDir : test_support::TempDir {
+    explicit TempDir(const std::string &tag) : test_support::TempDir("strix_test_pcache", tag) {}
 };
 
 std::vector<int32_t> make_tokens(int64_t n, int32_t seed = 100) {
@@ -366,6 +356,40 @@ void test_readonly_dir_fails_fast() {
     std::printf("  [PASS] test_readonly_dir_fails_fast\n");
 }
 
+void test_prefault_watch_margin_no_oscillation() {
+    PromptCache::Options opts;
+    opts.disk = false;
+    opts.ram_tier = true;
+    opts.ram_margin = 2ull << 30;
+    opts.ram_watch_seconds = 0.02;
+    opts.ram_watch_headroom = 1ull << 30;
+    opts.prefault = true;
+    opts.max_spares = 2;
+    opts.mem_available = [] { return 4500ull << 20; };
+
+    PromptCache cache("", 1ull << 30, "test-fp-osc", opts);
+    STRIX_CHECK(cache.put(make_tokens(100, 77), PromptCache::Kind::Turn, make_state(4 << 20, 0x44), true),
+                "put failed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const int64_t pref = cache.stats().prefaulted;
+    STRIX_CHECK(pref <= 2, "prefault must not oscillate with watch_margin (prefaulted=", pref, ")");
+    std::printf("  [PASS] test_prefault_watch_margin_no_oscillation (prefaulted=%lld)\n", (long long)pref);
+}
+
+void test_heat_cap_and_bonus_scale() {
+    STRIX_CHECK(kSlotLruHeatCap == 8.0, "expected kSlotLruHeatCap == 8.0");
+    const double eff_full = slot_evict_effective_idle(100.0, 131072, 8.0, nullptr, 1.0);
+    const double eff_disk = slot_evict_effective_idle(100.0, 131072, 8.0, nullptr, 0.2);
+    const double bonus_full = 100.0 - eff_full;
+    const double bonus_disk = 100.0 - eff_disk;
+    STRIX_CHECK(std::abs(bonus_disk - 0.2 * bonus_full) < 1e-9, "bonus_scale=0.2 must scale total bonus by 0.2");
+    const double finished_subagent = slot_evict_effective_idle(30.0, 125000, 0.0, nullptr, 1.0);
+    const double active_main = slot_evict_effective_idle(30.0, 84000, kSlotLruHeatCap, nullptr, 1.0);
+    STRIX_CHECK(finished_subagent > active_main,
+                "finished subagent (heat=0) must have higher eff_idle than hot active main agent");
+    std::printf("  [PASS] test_heat_cap_and_bonus_scale\n");
+}
+
 }  // namespace
 
 int main() {
@@ -376,9 +400,11 @@ int main() {
     test_evict_only_mode();
     test_config_options();
     test_slot_lru_scoring();
+    test_heat_cap_and_bonus_scale();
     test_ram_only_evicts_turn_before_system();
     test_write_fail_sets_no_room();
     test_readonly_dir_fails_fast();
+    test_prefault_watch_margin_no_oscillation();
     std::printf("All prompt cache & slot LRU tests passed!\n");
     return 0;
 }

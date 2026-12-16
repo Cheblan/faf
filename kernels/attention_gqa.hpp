@@ -29,20 +29,6 @@
 
 namespace strix::kernels {
 
-// Zero-centred RMSNorm over each head's D dims (weight w [D], FP32, applied
-// as 1 + w), then RoPE on its first rot_dim dims (kernels/rope.hpp), for T
-// tokens x heads heads at positions pos0 + t. Element (t, h, d) is read from
-// in[t*in_ts + h*in_hs + d] and written to out[t*out_ts + h*out_hs + d].
-// In place (out == in with the same strides) is allowed; otherwise the two
-// must not overlap. BF16 rounds the norm output, then RoPE rounds as usual -
-// the same values as rmsnorm_zc followed by rope (cos_sin_scale as there: YaRN's attention factor, 1 = plain).
-// pos3 (kernels/rope.hpp MropePos): interleaved-mRoPE section positions for the rows, null = scalar pos0 + t
-// (the text path's default - a null pos3 keeps today's kernel and values bit-for-bit).
-void qk_norm_rope(const void *in, int64_t in_ts, int64_t in_hs, void *out, int64_t out_ts, int64_t out_hs, int64_t T,
-                  int64_t heads, int64_t D, const float *w, float eps, int64_t rot_dim, int64_t pos0,
-                  const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale = 1.0f,
-                  const MropePos &pos3 = {});
-
 // Several qk_norm_rope jobs (and verbatim head copies) in one launch, for T tokens at positions pos0 + t: an
 // attention layer's q (in place), k (into the K cache), v (copied into the V cache), the indexer queries and a verify's
 // raw indexer-key save.
@@ -56,6 +42,9 @@ struct NormRopeJob {
     void *out = nullptr;
     int64_t out_ts = 0, out_hs = 0, heads = 0, D = 0;
     const float *w = nullptr;
+    const int32_t *out_block_table = nullptr;
+    int64_t out_page_stride = 0;
+    int64_t out_pos0 = 0;
 };
 constexpr int kMaxNormRopeJobs = 5;
 void qk_norm_rope_jobs(const NormRopeJob *jobs, int n, int64_t T, float eps, int64_t rot_dim, int64_t pos0,
@@ -77,7 +66,7 @@ size_t attention_workspace_bytes(const AttentionShape &s);
 // models); Hq % Hk == 0 with Hq/Hk <= 16 (0.8B: 4, target: 12).
 void attention(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                const AttentionShape &s, float scale, void *out, float *workspace, size_t workspace_bytes, Act act,
-               hipStream_t stream);
+               hipStream_t stream, const int32_t *block_table = nullptr, int64_t page_stride = 0);
 // The same over the 8-bit K/V cache (kernels/kv8.hpp): kv holds rows [0, pos0 + T) - each query at position p
 // reads the groups complete at p from the 8-bit storage and rows from kv8_math::exact_from(p) on from the tail
 // before the call / the call's new rows - and kv.capacity stands for the cache's. Values read are the
@@ -96,11 +85,10 @@ size_t attention_gathered_workspace_bytes(const AttentionShape &s, int64_t sel_l
 void attention_gathered(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                         const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale,
                         void *out, float *workspace, size_t workspace_bytes, uint32_t *err, Act act,
-                        hipStream_t stream);
+                        hipStream_t stream, const int32_t *block_table = nullptr, int64_t page_stride = 0);
 void attention_gathered(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
                         const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                         float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream);
-void check_attention_error(const uint32_t *err, const char *what);
 // The same check on the 3 words already on the host (read back with the forward's one sync).
 void report_attention_error(const uint32_t e[3], const char *what);
 
@@ -114,7 +102,8 @@ enum class AttnPrecision { Exact, Fast };
 size_t attention_wmma_workspace_bytes(const AttentionShape &s);
 void attention_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                     const AttentionShape &s, float scale, void *out, float *workspace, size_t workspace_bytes, Act act,
-                    hipStream_t stream, AttnPrecision precision = AttnPrecision::Exact);
+                    hipStream_t stream, AttnPrecision precision = AttnPrecision::Exact,
+                    const int32_t *block_table = nullptr, int64_t page_stride = 0);
 void attention_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s, float scale,
                     void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
                     AttnPrecision precision = AttnPrecision::Exact);
@@ -123,7 +112,8 @@ void attention_gathered_wmma(const void *q, const void *gate, const void *k_cach
                              int64_t capacity, const AttentionShape &s, const int32_t *sel, const int32_t *nsel,
                              int64_t sel_ld, float scale, void *out, float *workspace, size_t workspace_bytes,
                              uint32_t *err, Act act, hipStream_t stream,
-                             AttnPrecision precision = AttnPrecision::Exact);
+                             AttnPrecision precision = AttnPrecision::Exact, const int32_t *block_table = nullptr,
+                             int64_t page_stride = 0);
 void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
                              const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                              float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,

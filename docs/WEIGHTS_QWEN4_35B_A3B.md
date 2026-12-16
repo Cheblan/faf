@@ -9,14 +9,14 @@ This document specifies the quantization geometry, `.faf` v5 binary layout, 258k
 ## 1. Executive Summary: `P02_SweetSpot` (Calibrated `Q5/Q6` GPTQ + `HT4` Attention)
 
 - **Target Baseline Model:** `Qwen/Qwen4-35B-A3B` (`35B` total parameters / `~3B` active per token, 40 hybrid layers: 30 GDN + 10 QSA, 256 routed experts top-8 + 1 shared expert, `mtp.layers.0`, 1M native context, `qwen4_moe`).
-- **Weights Container (`weights.faf`):** `.faf` v5, **`25,800,142,848` bytes (`24.03 GiB`)**, `717` tensors, `prebuilt_fingerprint = 4f33d9afa1e362bb`.
+- **Weights Container (`weights.faf`):** `.faf` v5, **`25,800,142,848` bytes (`24.03 GiB`)**, `717` tensors, `prebuilt_fingerprint = 4f33d9afa1e362bb`. All `693/717` quantized `P02_SweetSpot` main trunk tensors are preserved byte-for-byte, with the `24` `mtp.*` tensors updated from the upstream Qwen Team MTP refresh ([`Qwen/Qwen4-35B-A3B@e45bb9529f`](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f2e6c3f4c2c91984926a3e1619f296d), *"Update MTP weights (1207)"*), boosting solo decode from `94.01` to **`107.83 tok/s`** (`T = 0.0`, `P1–P6` Grand Mean).
 - **Companion Artifacts:**
   - `ngram.table`: **`19.37 GiB`** (`160,003,584`-row `q8` PLE table, `rel_row_err_median = 0.00644`).
   - `vision.faf`: **`852.2 MiB`** (`333` BF16 tensors for native image input).
   - `uncensor_spec.json` + `uncensor_direction.st`: Runtime refusal-direction projection (`hidden = 2048`, `n_layers = 40`, `L=31` raw; shipped in [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)).
 - **Multilingual-Leak Fix (optional):** `lm-head-lora = <dir>` applies [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`peft/`, rank 29, `lora_A [29, 2048]`, 14.5 MB) to the logits at run time; `weights.faf` and its `lm_head.weight` are not modified. See [CONFIGURATION.md](CONFIGURATION.md) Section 7.
 - **Hardware-Grounded Pareto Search (`326,592` combinations):** Selected from a 3-stage search over exact `gfx1151` `Panel16` + `HT4` kernel latencies and full 40-layer KLD verification (`tools/solve_qwen4moe_pareto.py`). Replaces the previous RTN dense layers (`gdn_in=q5, gdn_out/attn_qkv=q6`) with calibrated **258k FP64 ActOrder GPTQ** (`gdn_in/out=q6g64`, `sh_gu/down=q5g64`) and **Block-16 LDLQ + QTIP/HT4** (`attn_qkv`, `attn_o`), cutting held-out Mean KLD by **`-5.0%`** (`0.037111 → 0.035250`) and `p95` tail KLD by **`-16.0%`** (`0.163328 → 0.137162`) while accelerating prefill by **`+11.0%..+12.6%`** across `16k–128k` context.
-- **Prompt Cache Isolation:** Embedded `"calibration"` metadata and `"prebuilt_fingerprint"` in the `.faf` v5 header ensure `Qwen4MoeBackend::state_fingerprint()` (`serve/qwen4moe_backend.cpp`) automatically isolates `.pcache` and `mtp_calib_cache.json` entries per calibrated build.
+- **Prompt Cache Isolation:** Embedded `"calibration"` metadata and `"prebuilt_fingerprint"` in the `.faf` v5 header ensure `Qwen4MoeBackend::state_fingerprint()` (`serve/qwen_session_backend.cpp`) automatically isolates `.pcache` and `mtp_calib_cache.json` entries per calibrated build.
 
 ---
 
@@ -67,6 +67,8 @@ In addition to the 14 layout fields:
 
 ### Verified 40-Layer Pareto Frontier (Same Harness, Exact Prod `Q5_G64` Experts)
 
+> **Note on `All-Q8_G64`:** The `All-Q8_G64` row below is a layer-by-layer PyTorch simulation (`fake_quant`) computed alongside `BF16 Reference` as an 8-bit accuracy baseline, rather than an assembled `.faf` artifact. `convert_qwen4moe` and the runtime also support `exp_gu=q8g64,exp_down=q8g64` end-to-end if you want to convert and serve an All-Q8 build directly.
+
 | Variant | Dense Layout (`gdn_in / out / qkv / o / sh_gu / sh_dn`) | Size | Mean KLD vs BF16 | p95 KLD | PPL | Δ PPL |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **BF16 Reference** | Unquantized | `65.50 GiB` | `0.000000` | `0.000000` | **`3.4276`** | `+0.0000` |
@@ -105,7 +107,6 @@ Measured on bare-metal **AMD Ryzen AI Max+ 395** (40 CUs RDNA 3.5 `gfx1151`, 128
 | **[tools/quantize_qwen4moe_gptq.py](../tools/quantize_qwen4moe_gptq.py)** | 258k FP64 ActOrder GPTQ `Q5_G64` routed-expert quantizer for `qwen4_moe`. |
 | **[tools/quantize_qwen4moe_ht4.py](../tools/quantize_qwen4moe_ht4.py)** | 258k GPU Block-16 LDLQ + QTIP/HT4 dense-layer quantizer (saves per-class shards). |
 | **[tools/quantize_qwen4moe_pareto_gptq.py](../tools/quantize_qwen4moe_pareto_gptq.py)** | Single-pass 258k FP64 ActOrder GPTQ calibrator for dense (`q4g32/q4g64/q5g64/q6g64`) + experts (`q4g32/q4g64`). |
-| **[tools/bench_qwen4_pareto.cpp](../tools/bench_qwen4_pareto.cpp)** | `gfx1151` `Panel16` + `HT4` per-class latency micro-benchmark (`M ∈ {1, 4, 8, 4096}`). |
 | **[tools/solve_qwen4moe_pareto.py](../tools/solve_qwen4moe_pareto.py)** | 3-stage Pareto solver (single-piece ablations → 326,592-combo enumeration → exact 40-layer KLD verification). |
 | **[tools/eval_qwen4moe_ht4_kld.py](../tools/eval_qwen4moe_ht4_kld.py)** | Modular constructor KLD/PPL evaluator mixing arbitrary per-class shards over prod `weights.faf` experts. |
 | **[tools/convert_qwen4moe.cpp](../tools/convert_qwen4moe.cpp)** | `.faf` v5 assembler (`--prebuilt DIR` imports GPTQ `.q/.scale/.minv` and HT4 `.q/.su/.sv` shards). |
@@ -134,6 +135,13 @@ python3 -u tools/quantize_qwen4moe_pareto_gptq.py \
   --git "$(git rev-parse HEAD)" \
   --layout default=q8g64,exp_gu=q5g64,exp_down=q5g64,gdn_in=q6g64,gdn_out=q6g64,attn_qkv=ht4,attn_o=ht4,sh_gu=q5g64,sh_down=q5g64,hc_down=q8g64,hc_up=q8g64,ple_kv=q8g64,lm_head=q8g64,mtp_fc=q8g64,embed=bf16
 
+# Optional uncalibrated All-Q8_G64 build (~36.1 GiB, Q8 experts + dense):
+./build/prod/convert_qwen4moe \
+  --src /path/to/Qwen4-35B-A3B \
+  --out /path/to/Qwen4-35B-A3B-q8-faf \
+  --git "$(git rev-parse HEAD)" \
+  --layout default=q8g64,embed=bf16
+
 ./build/prod/inspect_faf /path/to/Qwen4-35B-A3B-faf/weights.faf --verify | tail -n 5
 ```
 
@@ -159,7 +167,7 @@ weights = /models/Qwen4-35B-A3B-faf/weights.faf
 ngram = /models/Qwen4-35B-A3B-faf/ngram.table
 tokenizer = /models/Qwen4-35B-A3B-faf/tokenizer.json
 generation-config = /models/Qwen4-35B-A3B-faf/generation_config.json
-literal-tags = off       # Qwen4 natively emits </think><tool_call> without a leading newline
+literal-tags = auto      # resolves to off on Qwen4 (natively emits </think><tool_call> without a leading newline)
 draft-head-2stage = on   # Lossless MTP draft accelerator (exact Q8 gather)
 lm-head-2stage = on      # Fast verify head; auto-fallback on top_k=0/>20/grammars
 uncensor = off           # Set 'on' to use uncensor_spec.json or presets/qwen4-35b-a3b-uncensor/

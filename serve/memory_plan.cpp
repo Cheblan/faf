@@ -1,6 +1,7 @@
 #include "serve/memory_plan.hpp"
 
 #include "common/check.hpp"
+#include "serve/log.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -13,12 +14,6 @@ std::string gib(uint64_t bytes) {
     char b[32];
     std::snprintf(b, sizeof b, "%.1f GiB", (double)bytes / (double)(1ull << 30));
     return b;
-}
-
-std::string tokens(int64_t n) {
-    std::string s = std::to_string(n);
-    for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert((size_t)i, ",");
-    return s;
 }
 
 // The largest n (multiple of 1024, <= capacity) whose state fits in `room` bytes; 0 if none does.
@@ -70,22 +65,17 @@ MemoryPlan plan_memory(const MemoryPlanInput &in) {
 
     MemoryPlan p;
     p.row_cache_rows = in.row_cache_rows;
-    STRIX_CHECK(in.kv_unmapped < (1ull << 50), "plan_memory: unmapped K/V ", in.kv_unmapped, " bytes, expected < 1 PiB");
-    // One slot's full K/V is committed though not mapped yet: what the rules below see is MemAvailable without it.
-    const uint64_t A = in.mem_available - std::min(in.mem_available, in.kv_unmapped), F = kLowMemoryFloor;
+    const uint64_t A = in.mem_available, F = kLowMemoryFloor;
     const uint64_t S = in.prompt_cache ? in.state_bytes(in.capacity) : 0;
     const uint64_t M = std::max(in.ram_margin, F);
     const uint64_t row_cache = (uint64_t)in.row_cache_rows * in.row_cache_row_bytes;
     p.need = in.prompt_cache ? M + S : F;
     const std::string measured = "MemAvailable " + gib(A) + " after loading (GPU buffers " + gib(in.gpu_bytes) +
                                  (in.slots > 1 ? " for " + std::to_string(in.slots) + " slots" : std::string()) +
-                                 ", n-gram row cache " + gib(row_cache) + ")" +
-                                 (in.kv_unmapped > 0 ? " less " + gib(in.kv_unmapped) + " held for one slot's K/V at full "
-                                                       "capacity (paged: mapped as conversations fill it)"
-                                                     : std::string());
+                                 ", n-gram row cache " + gib(row_cache) + ")";
     const std::string rule = in.prompt_cache
                                  ? "the prompt cache's RAM margin " + gib(M) + " + one state at full capacity (" +
-                                       tokens(in.capacity) + " tokens) " + gib(S) + " = " + gib(p.need)
+                                       fmt_n((long long)in.capacity) + " tokens) " + gib(S) + " = " + gib(p.need)
                                  : "the floor " + gib(F) + " (no prompt cache)";
     p.info.push_back("startup: memory: " + measured + "; needs " + rule +
                      (in.adapt ? " (low-memory adapt: short of it, the RAM caches are turned down)"
@@ -164,10 +154,10 @@ MemoryPlan plan_memory(const MemoryPlanInput &in) {
     if (in.prompt_cache && avail < F + S) {
         // 4. Saves past what fits above the floor are skipped (make_room_for refuses them).
         p.max_saved_tokens = avail > F ? largest_fitting(in, avail - F) : 0;
-        status.push_back("saves up to " + tokens(p.max_saved_tokens) + " tokens");
+        status.push_back("saves up to " + fmt_n((long long)p.max_saved_tokens) + " tokens");
         p.warnings.push_back("WARNING: low memory: " + gib(avail) + " leaves room above the " + gib(F) +
                              " floor for a state of " + gib(avail > F ? avail - F : 0) +
-                             ": conversations past ~" + tokens(p.max_saved_tokens) +
+                             ": conversations past ~" + fmt_n((long long)p.max_saved_tokens) +
                              " tokens are not saved (they re-prefill after a switch). To fix: " + capacity_options(in));
     }
     if (avail < F)

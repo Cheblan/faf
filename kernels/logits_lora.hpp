@@ -11,8 +11,11 @@
 // and the adapter stays a switch.
 //
 // Cost a logits row: ids x rank multiply-adds (248,320 x 29 = 7.2 M, against 509 - 636 M for the head's own row) and
-// one read of B (14.4 MB as BF16) per launch - B's rows are read from memory once and from cache for the launch's
-// further logits rows.
+// one read of B (14.4 MB as BF16) per launch. B is read in its transposed copy b_t ([rank, ids], row j = 256
+// consecutive ids), so a workgroup reads it coalesced and each id's row is fetched once for a tile of up to 8 logits
+// rows - a [ids, rank] row is 58 bytes at rank 29, which no workgroup reads coalesced and which the kernel re-read per
+// row. b (the [ids, rank] layout) stays for the two-stage head's gathered candidates (kernels/draft2s.hip), whose
+// access is one row per id.
 //
 // Arithmetic, fixed so every reader adds the same value (kernels/logits_lora_math.hpp; the host twin is
 // lm_head_lora_add_reference): acc = 0; acc = fma(B[id, j], z[t, j], acc) for j ascending; logit = fma(scale, acc,
@@ -27,14 +30,16 @@ namespace strix::kernels {
 constexpr int64_t kLogitsLoraMaxRank = 256;
 
 struct LogitsLora {
-    const uint16_t *b = nullptr;  // lora_B [ids, rank] BF16 on the device, row = token id
-    const float *z = nullptr;     // [rows, rank] FP32 on the device: A * h of each logits row
-    int64_t rank = 0;             // 1..kLogitsLoraMaxRank
-    float scale = 0.0f;           // the adapter's lora_alpha / r times the configured strength; finite
+    const uint16_t *b = nullptr;    // lora_B [ids, rank] BF16 on the device, row = token id (draft2s's gather)
+    const uint16_t *b_t = nullptr;  // lora_B^T [rank, ids] BF16 on the device, row = rank j, ids consecutive
+    int64_t b_t_ld = 0;             // ids per b_t row (the adapter's vocab); >= n
+    const float *z = nullptr;       // [rows, rank] FP32 on the device: A * h of each logits row
+    int64_t rank = 0;               // 1..kLogitsLoraMaxRank
+    float scale = 0.0f;             // the adapter's lora_alpha / r times the configured strength; finite
 };
 
-// logits [rows, ld] FP32 on the device. Ids [0, n) of every row get the delta: 1 <= n <= ld, and l.b holds at
-// least n rows. l.z holds `rows` rows in the logits rows' order.
+// logits [rows, ld] FP32 on the device. Ids [0, n) of every row get the delta: 1 <= n <= ld, and l.b / l.b_t hold at
+// least n ids. l.z holds `rows` rows in the logits rows' order.
 void logits_lora(float *logits, int64_t rows, int64_t ld, int64_t n, const LogitsLora &l, hipStream_t stream);
 
 }  // namespace strix::kernels

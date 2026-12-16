@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <cstdint>
 
@@ -14,18 +15,6 @@ constexpr int kRowsPerBlock = 8;  // x rows sharing one pass over a W row
 constexpr int64_t kMaxN = 0x7fffffff;
 constexpr int64_t kMaxM = 65535ll * kRowsPerBlock;  // grid.y limit
 constexpr int64_t kMaxK = 1 << 24;
-
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
 
 // Block (n, row group): each thread accumulates a K-strided slice of W row n
 // against up to kRowsPerBlock x rows; LDS tree reduction per row.
@@ -193,11 +182,6 @@ void launch_bf16w(const TX *x, const uint16_t *w, TY *y, int64_t M, int64_t N, i
 
 }  // namespace
 
-void linear_bf16w(const void *x, const uint16_t *w, void *y, int64_t M, int64_t N, int64_t K, Act act,
-                  hipStream_t stream) {
-    linear_bf16w(x, w, y, M, N, K, act, act, stream);
-}
-
 void linear_bf16w(const void *x, const uint16_t *w, void *y, int64_t M, int64_t N, int64_t K, Act act, Act out_act,
                   hipStream_t stream) {
     STRIX_CHECK(x != nullptr && w != nullptr && y != nullptr, "linear_bf16w: null pointer (x=", x, ", w=", w, ", y=", y,
@@ -205,14 +189,12 @@ void linear_bf16w(const void *x, const uint16_t *w, void *y, int64_t M, int64_t 
     STRIX_CHECK(M >= 1 && M <= kMaxM, "linear_bf16w: M (rows of x) = ", M, ", expected 1..", kMaxM);
     STRIX_CHECK(N >= 1 && N <= kMaxN, "linear_bf16w: N (rows of W / outputs) = ", N, ", expected 1..", kMaxN);
     STRIX_CHECK(K >= 1 && K <= kMaxK, "linear_bf16w: K (inner dim) = ", K, ", expected 1..", kMaxK);
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, "linear_bf16w: unsupported activation dtype ", (int)act);
     STRIX_CHECK(out_act == act || (act == Act::BF16 && out_act == Act::F32), "linear_bf16w: output dtype ",
                 act_name(out_act), " with input ", act_name(act), " unsupported (same dtype, or BF16 -> F32)");
-    const size_t es = act == Act::F32 ? 4 : 2, oes = out_act == Act::F32 ? 4 : 2;
-    auto xb = reinterpret_cast<uintptr_t>(x), yb = reinterpret_cast<uintptr_t>(y);
-    uintptr_t xe = xb + (uintptr_t)(M * K) * es, ye = yb + (uintptr_t)(M * N) * oes;
-    STRIX_CHECK(ye <= xb || xe <= yb, "linear_bf16w: output y [", y, ", +", M * N * (int64_t)oes,
-                " B) overlaps input x [", x, ", +", M * K * (int64_t)es, " B); in-place isn't supported");
+    const size_t es = act_elem_size("linear_bf16w", act), oes = act_elem_size("linear_bf16w", out_act);
+    STRIX_CHECK(!buffers_overlap(x, (size_t)(M * K) * es, y, (size_t)(M * N) * oes), "linear_bf16w: output y [", y,
+                ", +", M * N * (int64_t)oes, " B) overlaps input x [", x, ", +", M * K * (int64_t)es,
+                " B); in-place isn't supported");
 
     if (act == Act::F32)
         launch_bf16w(static_cast<const float *>(x), w, static_cast<float *>(y), M, N, K, stream);

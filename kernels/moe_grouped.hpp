@@ -18,6 +18,7 @@
 #include "kernels/types.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q5_device.hpp"
+#include "runtime/q8_device.hpp"
 
 #include "common/hip_runtime.hpp"
 
@@ -36,7 +37,7 @@ namespace strix::kernels {
 // GEMMs' tile structure, 128-slot x 128-row blocks with each weight tile dequantized once into LDS and read by the
 // waves sharing it - or WmmaF16Wide256 - 128-slot x 256-row blocks, 4 x 4 output tiles a wave -, the wide ones faster
 // once the experts' tiles are full (moe_grouped.hip, kWideMinM*). Narrow / Wide / Wide256 force one (tests, benches).
-enum class MoeMath { F32, WmmaBf16, WmmaF16, WmmaF16Narrow, WmmaF16Wide, WmmaF16Wide256 };
+enum class MoeMath { F32, WmmaBf16, WmmaF16, WmmaF16Narrow, WmmaF16Wide256 };
 
 constexpr int kMoeTileRows = 16;       // slots per tile (one expert's rows; a weight pass serves them all)
 constexpr int kMoeWmmaTileRows = 64;   // the WMMA kernels' tiles: up to 4 16-row WMMA tiles per weight pass
@@ -104,6 +105,18 @@ void linear_q5_experts_gather_grouped_swiglu(const void *x, const Q5DeviceView &
                                              size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, MoeMath math,
                                              hipStream_t stream, bool h_f16 = false);
 void linear_q5_experts_combine_grouped(const void *h, const Q5DeviceView &w, int64_t E, const int32_t *ids,
+                                       const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
+                                       int64_t A, void *y, Act act, MoeMath math, hipStream_t stream,
+                                       const MoeSharedAdd *shared = nullptr, bool h_f16 = false);
+
+// The same with Q8 experts (formats/q8.hpp rows, K % G == 0; Panel16 requires N % 16 == 0 and K % 64 == 0).
+void linear_q8_experts_gather_grouped(const void *x, const Q8DeviceView &w, int64_t E, const void *ws,
+                                      size_t ws_bytes, int64_t M, int64_t A, void *y, Act act, MoeMath math,
+                                      hipStream_t stream);
+void linear_q8_experts_gather_grouped_swiglu(const void *x, const Q8DeviceView &w, int64_t E, const void *ws,
+                                             size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, MoeMath math,
+                                             hipStream_t stream, bool h_f16 = false);
+void linear_q8_experts_combine_grouped(const void *h, const Q8DeviceView &w, int64_t E, const int32_t *ids,
                                        const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
                                        int64_t A, void *y, Act act, MoeMath math, hipStream_t stream,
                                        const MoeSharedAdd *shared = nullptr, bool h_f16 = false);

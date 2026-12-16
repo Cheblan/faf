@@ -10,6 +10,7 @@
 #include "common/bf16.hpp"
 #include "common/check.hpp"
 #include "serve/lm_head_lora.hpp"
+#include "tools/test_support.hpp"
 
 #include <unistd.h>
 
@@ -29,18 +30,8 @@ namespace {
 using namespace strix;
 namespace fs = std::filesystem;
 
-struct TempDir {
-    std::string path;
-    explicit TempDir(const std::string &tag) {
-        path = "/var/tmp/strix_test_lmlora_" + tag + "_" + std::to_string((long long)::getpid());
-        std::error_code ec;
-        fs::remove_all(path, ec);
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
+struct TempDir : test_support::TempDir {
+    explicit TempDir(const std::string &tag) : test_support::TempDir("strix_test_lmlora", tag) {}
 };
 
 struct Tensor {

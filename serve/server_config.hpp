@@ -1,6 +1,6 @@
 #pragma once
 
-// strix_server's settings: one table of options drives the command-line
+// fastasfuck_server's settings: one table of options drives the command-line
 // flags, the config file and the usage text, so the three can't drift apart.
 //
 // Config file: one `key = value` a line; `#` starts a comment anywhere on a line; blank lines are ignored. Keys are
@@ -27,6 +27,7 @@ struct ConfigOption {
         PathOrOff,  // a path, or "off" for none
         Text,       // any non-empty text
         TextOrOff,  // any text, or "off" for none
+        AutoOnOff,  // "auto", "on" or "off"; auto = the caller picks (ServerSettings::auto_on)
     };
     std::string name;  // the flag without "--" and the file's key
     Kind kind = Kind::Text;
@@ -42,6 +43,11 @@ struct ConfigSetting {
     std::string source;
 };
 
+// literal-tags = auto, per model: Qwen4-35B-A3B (qwen4moe) natively emits </think><tool_call> with no newline
+// between, so its tags must be structure anywhere (off); Qwen 3.8 Flash Next (qwen4exp) hallucinates them mid-line,
+// so there they count only right after a newline (on).
+inline bool literal_tags_default(bool qwen4moe) { return !qwen4moe; }
+
 class ServerSettings {
 public:
     explicit ServerSettings(std::vector<ConfigOption> options);
@@ -56,6 +62,8 @@ public:
     int64_t integer(const std::string &name) const;
     double number(const std::string &name) const;
     bool on(const std::string &name) const;
+    // AutoOnOff: the explicit on / off, or `fallback` for auto.
+    bool auto_on(const std::string &name, bool fallback) const;
     const std::string &text(const std::string &name) const;  // Path / Text; PathOrOff: "" for off
     const ConfigSetting &setting(const std::string &name) const;
 
@@ -81,13 +89,13 @@ private:
     bool help_ = false;
 };
 
-// The served n-gram row cache (8 M rows, ~3 GiB; deploy/strix-server.conf has the reason) - the server's default. The
+// The served n-gram row cache (8 M rows, ~3 GiB; deploy/fastasfuck-server.conf has the reason) - the server's default. The
 // library's own default (NgramTableRows::kDefaultCacheRows, 2^18) stays for tools and benches.
 constexpr int64_t kServedNgramCacheRows = 8388608;
 
-// strix_server's option table. models_dir: $STRIX_MODELS_DIR (else ~/models/strix-infer), under which the default
+// fastasfuck_server's option table. models_dir: $STRIX_MODELS_DIR (else ~/models/strix-infer), under which the default
 // paths live. Every default is the served value (the defaults are what a dedicated headless Strix Halo serving a
-// coding agent uses), and deploy/strix-server.conf lists the same values.
+// coding agent uses), and deploy/fastasfuck-server.conf lists the same values.
 std::vector<ConfigOption> strix_server_options(const std::string &models_dir);
 inline std::vector<ConfigOption> fastasfuck_server_options(const std::string &models_dir) {
     return strix_server_options(models_dir);

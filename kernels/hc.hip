@@ -2,6 +2,7 @@
 
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,40 +19,6 @@ constexpr int64_t kMaxR = 320;     // low rank, held in LDS by hc_mix_up (320 fo
 constexpr int64_t kMaxTokens = 65535;  // grid.y
 constexpr int64_t kMaxD = 1 << 20;
 
-__device__ inline float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-__device__ inline uint16_t f32_to_bf16_bits(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-__device__ inline float load(const float *p, int64_t i) { return p[i]; }
-__device__ inline float load(const uint16_t *p, int64_t i) { return bf16_bits_to_f32(p[i]); }
-__device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
-__device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = f32_to_bf16_bits(v); }
-
-__device__ inline void load_x32(const float *x, int64_t off, float (&v)[kChunk]) {
-    const float4 *p = reinterpret_cast<const float4 *>(x + off);
-#pragma unroll
-    for (int i = 0; i < kChunk / 4; ++i) {
-        const float4 f = p[i];
-        v[4 * i] = f.x, v[4 * i + 1] = f.y, v[4 * i + 2] = f.z, v[4 * i + 3] = f.w;
-    }
-}
-__device__ inline void load_x32(const uint16_t *x, int64_t off, float (&v)[kChunk]) {
-    const uint4 *p = reinterpret_cast<const uint4 *>(x + off);
-#pragma unroll
-    for (int i = 0; i < kChunk / 8; ++i) {
-        const uint4 u = p[i];
-        const uint32_t w4[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            v[8 * i + 2 * j] = __uint_as_float(w4[j] << 16);
-            v[8 * i + 2 * j + 1] = __uint_as_float(w4[j] & 0xffff0000u);
-        }
-    }
-}
-
 // A 32-code chunk's BITS words (4 at Q4, 8 at Q8): 16-byte loads from p (16-byte aligned), code i out of them.
 template <int BITS> __device__ inline void load_chunk(const uint8_t *p, uint32_t (&w)[BITS]) {
     const uint4 *v = reinterpret_cast<const uint4 *>(p);
@@ -64,6 +31,21 @@ template <int BITS> __device__ inline void load_chunk(const uint8_t *p, uint32_t
 template <int BITS> __device__ inline float code(const uint32_t (&w)[BITS], int i) {
     constexpr int per = 32 / BITS;
     return (float)((w[i / per] >> (BITS * (i % per))) & ((1u << BITS) - 1u));
+}
+
+template <int BITS> __device__ __forceinline__ uint32_t code_pair_hc(const uint32_t (&w)[BITS], int p) {
+    static_assert(BITS == 4 || BITS == 8, "hc_down supports Q4 and Q8");
+    float c0, c1;
+    if constexpr (BITS == 4) {
+        const uint32_t b = (w[p / 4] >> (8 * (p % 4))) & 0xFFu;
+        c0 = (float)(b & 0xFu);
+        c1 = (float)(b >> 4);
+    } else {
+        const uint32_t word = w[p / 2], sh = 16 * (p % 2);
+        c0 = (float)((word >> sh) & 0xFFu);
+        c1 = (float)((word >> (sh + 8)) & 0xFFu);
+    }
+    return (__float_as_uint(c0) >> 16) | (__float_as_uint(c1) & 0xffff0000u);
 }
 
 // hc_mix_down: RW weight rows per wave sharing each X load, KS waves per row group (split-K over the H*d
@@ -91,11 +73,26 @@ __global__ void __launch_bounds__(kThreads)
     for (int i = 0; i < kV; ++i) v[i] = 0.f;
     if (n0 < R) {  // no early return: every wave reaches the barrier below
         for (int64_t c = (int64_t)ks * warpSize + lane; c < nc; c += (int64_t)KS * warpSize) {
-            float xv[kChunk];
-            load_x32(xr, c * kChunk, xv);
             float xsum = 0.f, sq = 0.f;
+            float xv[std::is_same_v<T, uint16_t> ? 1 : kChunk];
+            uint32_t xw[std::is_same_v<T, uint16_t> ? 16 : 1];
+            if constexpr (std::is_same_v<T, uint16_t>) {
+                const uint4 *xp = reinterpret_cast<const uint4 *>(xr + c * kChunk);
 #pragma unroll
-            for (int i = 0; i < kChunk; ++i) xsum += xv[i], sq = fmaf(xv[i], xv[i], sq);
+                for (int u = 0; u < 4; ++u) {
+                    const uint4 xu = xp[u];
+                    xw[u * 4 + 0] = xu.x, xw[u * 4 + 1] = xu.y, xw[u * 4 + 2] = xu.z, xw[u * 4 + 3] = xu.w;
+                }
+#pragma unroll
+                for (int p = 0; p < 16; ++p) {
+                    xsum = dot2(xw[p], kOnePair, xsum);
+                    sq = dot2(xw[p], xw[p], sq);
+                }
+            } else {
+                load_x32(xr, c * kChunk, xv);
+#pragma unroll
+                for (int i = 0; i < kChunk; ++i) xsum += xv[i], sq = fmaf(xv[i], xv[i], sq);
+            }
             const int g = (int)(c * kChunk / d);
 #pragma unroll
             for (int rw = 0; rw < RW; ++rw) {
@@ -119,8 +116,13 @@ __global__ void __launch_bounds__(kThreads)
                     mn = bf16_bits_to_f32(minv[n * groups + c * kChunk / G]);
                 }
                 float dot = 0.f;
+                if constexpr (std::is_same_v<T, uint16_t>) {
 #pragma unroll
-                for (int i = 0; i < kChunk; ++i) dot = fmaf(xv[i], code<BITS>(words, i), dot);
+                    for (int p = 0; p < 16; ++p) dot = dot2(xw[p], code_pair_hc<BITS>(words, p), dot);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < kChunk; ++i) dot = fmaf(xv[i], code<BITS>(words, i), dot);
+                }
                 const float pv = fmaf(sc, dot, mn * xsum);
 #pragma unroll
                 for (int s = 0; s < kH; ++s)  // static indices keep v in registers
@@ -170,7 +172,7 @@ __global__ void __launch_bounds__(kThreads)
 // Multi-token hc_mix_down for small verify batches (MT = 2..8): 1 row per wave, KS = 1, grid.y = 1.
 // Loads each W_down chunk once with 1-step software prefetch and shares it across MT tokens in the wave,
 // preserving exact FP32 accumulation & __shfl_xor reduction order of hc_down_kernel (KS = 1).
-template <typename T, int G, int BITS, int MT, bool P16 = false>
+template <typename T, int G, int BITS, int MT, bool P16 = false, bool COMPUTE_INV = true>
 __global__ void __launch_bounds__(kThreads)
     hc_down_mt_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, int64_t R, int64_t K,
                       int64_t d, int r, float eps, int64_t Tn, float *h, float *w_in, float *inv) {
@@ -184,7 +186,7 @@ __global__ void __launch_bounds__(kThreads)
     const int64_t p = n / 16, rr = n & 15;
 
     float v[MT][kH] = {};
-    float sq_acc[MT][kH] = {};
+    float sq_acc[COMPUTE_INV ? MT : 1][COMPUTE_INV ? kH : 1] = {};
 
     uint32_t nwords[BITS];
     float nsc = 0.f, nmn = 0.f;
@@ -209,35 +211,52 @@ __global__ void __launch_bounds__(kThreads)
 
     if (lane < nc) fetch_w(lane);
     for (int64_t c = lane; c < nc; c += warpSize) {
-        uint32_t words[BITS];
+        uint32_t cp[std::is_same_v<T, uint16_t> ? 16 : 1];
+        uint32_t words[std::is_same_v<T, uint16_t> ? 1 : BITS];
+        if constexpr (std::is_same_v<T, uint16_t>) {
 #pragma unroll
-        for (int i = 0; i < BITS; ++i) words[i] = nwords[i];
+            for (int p = 0; p < 16; ++p) cp[p] = code_pair_hc<BITS>(nwords, p);
+        } else {
+#pragma unroll
+            for (int i = 0; i < BITS; ++i) words[i] = nwords[i];
+        }
         const float sc = nsc, mn = nmn;
         if (c + warpSize < nc) fetch_w(c + warpSize);
-
-        float w_f[kChunk];
-#pragma unroll
-        for (int i = 0; i < kChunk; ++i) w_f[i] = code<BITS>(words, i);
 
         const int g = (int)(c * kChunk / d);
 #pragma unroll
         for (int tt = 0; tt < MT; ++tt) {
             if (tt >= nt) break;
-            float xv[kChunk];
-            load_x32(x + (t0 + tt) * K, c * kChunk, xv);
             float xsum = 0.f, sq = 0.f, dot = 0.f;
+            if constexpr (std::is_same_v<T, uint16_t>) {
+                const uint4 *xp = reinterpret_cast<const uint4 *>(x + (t0 + tt) * K + c * kChunk);
 #pragma unroll
-            for (int i = 0; i < kChunk; ++i) {
-                xsum += xv[i];
-                sq = fmaf(xv[i], xv[i], sq);
-                dot = fmaf(xv[i], w_f[i], dot);
+                for (int u = 0; u < 4; ++u) {
+                    const uint4 xu = xp[u];
+                    const uint32_t xw[4] = {xu.x, xu.y, xu.z, xu.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        xsum = dot2(xw[j], kOnePair, xsum);
+                        if constexpr (COMPUTE_INV) sq = dot2(xw[j], xw[j], sq);
+                        dot = dot2(xw[j], cp[u * 4 + j], dot);
+                    }
+                }
+            } else {
+                float xv[kChunk];
+                load_x32(x + (t0 + tt) * K, c * kChunk, xv);
+#pragma unroll
+                for (int i = 0; i < kChunk; ++i) {
+                    xsum += xv[i];
+                    if constexpr (COMPUTE_INV) sq = fmaf(xv[i], xv[i], sq);
+                    dot = fmaf(xv[i], code<BITS>(words, i), dot);
+                }
             }
             const float pv = fmaf(sc, dot, mn * xsum);
 #pragma unroll
             for (int s = 0; s < kH; ++s) {
                 if (s == g) {
                     v[tt][s] += pv;
-                    sq_acc[tt][s] += sq;
+                    if constexpr (COMPUTE_INV) sq_acc[tt][s] += sq;
                 }
             }
         }
@@ -250,7 +269,7 @@ __global__ void __launch_bounds__(kThreads)
         for (int s = 0; s < kH; ++s) {
             for (int off = warpSize / 2; off > 0; off >>= 1) {
                 v[tt][s] += __shfl_xor(v[tt][s], off);
-                sq_acc[tt][s] += __shfl_xor(sq_acc[tt][s], off);
+                if constexpr (COMPUTE_INV) sq_acc[tt][s] += __shfl_xor(sq_acc[tt][s], off);
             }
         }
     }
@@ -258,20 +277,65 @@ __global__ void __launch_bounds__(kThreads)
     if (lane == 0) {
         for (int tt = 0; tt < nt; ++tt) {
             const int64_t t = t0 + tt;
-            float iv[kH];
-#pragma unroll
-            for (int s = 0; s < kH; ++s) iv[s] = 1.0f / sqrtf(sq_acc[tt][s] / (float)d + eps);
             float a = 0.f;
+            if constexpr (COMPUTE_INV) {
+                float iv[kH];
 #pragma unroll
-            for (int s = 0; s < kH; ++s) a = fmaf(iv[s], v[tt][s], a);
+                for (int s = 0; s < kH; ++s) iv[s] = 1.0f / sqrtf(sq_acc[tt][s] / (float)d + eps);
+#pragma unroll
+                for (int s = 0; s < kH; ++s) a = fmaf(iv[s], v[tt][s], a);
+                if (n == 0) {
+#pragma unroll
+                    for (int s = 0; s < kH; ++s) inv[t * kH + s] = iv[s];
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < kH; ++s) a = fmaf(inv[t * kH + s], v[tt][s], a);
+            }
             const float z = a / (float)kH;
             if (n < r) h[t * r + n] = z / (1.0f + expf(-z));
             else w_in[t * kH + (n - r)] = 2.0f / (1.0f + expf(-z));
-            if (n == 0) {
-#pragma unroll
-                for (int s = 0; s < kH; ++s) inv[t * kH + s] = iv[s];
-            }
         }
+    }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(32)
+    hc_inv_exact_kernel(const T *x, int64_t K, int64_t d, float eps, float *inv) {
+    const int lane = threadIdx.x;
+    const int64_t t = blockIdx.x;
+    const int64_t nc = K / kChunk;
+    float sq_acc[kH] = {};
+    for (int64_t c = lane; c < nc; c += 32) {
+        const int g = (int)(c * kChunk / d);
+        float sq = 0.f;
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            const uint4 *xp = reinterpret_cast<const uint4 *>(x + t * K + c * kChunk);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint4 xu = xp[u];
+                const uint32_t xw[4] = {xu.x, xu.y, xu.z, xu.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sq = dot2(xw[j], xw[j], sq);
+            }
+        } else {
+            float xv[kChunk];
+            load_x32(x + t * K, c * kChunk, xv);
+#pragma unroll
+            for (int i = 0; i < kChunk; ++i) sq = fmaf(xv[i], xv[i], sq);
+        }
+#pragma unroll
+        for (int s = 0; s < kH; ++s) {
+            if (s == g) sq_acc[s] += sq;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < kH; ++s) {
+        for (int off = 16; off > 0; off >>= 1) sq_acc[s] += __shfl_xor(sq_acc[s], off);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int s = 0; s < kH; ++s) inv[t * kH + s] = 1.0f / sqrtf(sq_acc[s] / (float)d + eps);
     }
 }
 
@@ -405,13 +469,16 @@ __global__ void __launch_bounds__(kThreads)
 // Q4 G64; RW 1/2/4 x KS 1/2/4/8): T = 1 best at RW 1, KS 2
 // (13.2 us, 62% of read peak - the ~1.9 MB matrix is latency-bound like linear_q4's of that size); T = 4 at
 // RW 2, KS 1 (21.3 us), where sharing each X load across rows starts to pay. Sharing X didn't help at T = 1.
-int split_k(int64_t T) { return T == 1 ? 2 : 1; }
+int split_k(int64_t) { return 1; }
 int rows_per_wave(int64_t T) { return T == 1 ? 1 : 2; }
 
-// Tokens per block (MT) for hc_mix_up: every token of a block shares each weight load. Instantiated for 1..8.
+// Tokens per block (MT) for hc_mix_up: MT <= 2 for T <= 8 keeps grid.y scaling on 20 WGPs with minimal VGPR/LDS;
+// T = 9..16 uses MT = 4, and T >= 17 uses MT = 6 to amortize weight reads across larger batches.
 int tokens_per_block(int64_t T) {
-    if (T <= 8) return (int)T;
-    return 8;
+    if (T <= 2) return (int)T;
+    if (T <= 8) return 2;
+    if (T <= 16) return 4;
+    return 6;
 }
 
 // A weight's arrays whichever format it's in (the kernels take raw pointers + BITS).
@@ -438,18 +505,13 @@ void check_shape(const char *fn, int64_t T, int64_t H, int64_t d) {
                 " in ", kChunk, "..", kMaxD);
 }
 
-size_t act_size(const char *fn, Act act) {
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    return act == Act::F32 ? 4 : 2;
-}
-
 template <int BITS>
 void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, int64_t r, bool inject, float eps,
               float *h, float *w_in, float *inv, Act act, hipStream_t stream, int ks_override = 0) {
     const char *fn = "hc_mix_down";
     check_shape(fn, T, H, d);
     check_weight(fn, w, BITS);
-    act_size(fn, act);
+    act_elem_size(fn, act);
     STRIX_CHECK(x != nullptr && h != nullptr && inv != nullptr, fn, ": null pointer (x=", x, ", h=", (void *)h,
                 ", inv=", (void *)inv, ")");
     STRIX_CHECK(inject == (w_in != nullptr), fn, ": w_in must be given exactly when inject (inject=", inject,
@@ -461,26 +523,30 @@ void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, 
     STRIX_CHECK(reinterpret_cast<uintptr_t>(x) % 16 == 0, fn, ": x ", x, " must be 16-byte aligned");
     STRIX_CHECK(std::isfinite(eps) && eps > 0.f, fn, ": eps must be finite and > 0, got ", eps);
     const int waves = kThreads / device_warp_size(kThreads);
-    if (ks_override <= 0 && T >= 2 && T <= 8 && device_warp_size(kThreads) == 32) {
-        dim3 grid_mt((unsigned)((R + waves - 1) / waves), 1), block_mt(kThreads);
-#define STRIX_HC_DOWN_MT_CALL(TT, G, MTV, P16V)                                                                   \
-    hc_down_mt_kernel<TT, G, BITS, MTV, P16V><<<grid_mt, block_mt, 0, stream>>>(                                 \
+    if (ks_override <= 0 && T >= 1 && device_warp_size(kThreads) == 32) {
+        const int MT_down = (T == 1) ? 1 : (T <= 8 ? 2 : 6);
+        dim3 grid_mt((unsigned)((R + waves - 1) / waves), (unsigned)((T + MT_down - 1) / MT_down)),
+            block_mt(kThreads);
+        if (T >= 9) {
+            if (act == Act::F32)
+                hc_inv_exact_kernel<float><<<(unsigned)T, 32, 0, stream>>>(static_cast<const float *>(x), w.K, d, eps,
+                                                                           inv);
+            else
+                hc_inv_exact_kernel<uint16_t><<<(unsigned)T, 32, 0, stream>>>(static_cast<const uint16_t *>(x), w.K, d,
+                                                                              eps, inv);
+        }
+#define STRIX_HC_DOWN_MT_CALL(TT, G, MTV, P16V, CINV) \
+    hc_down_mt_kernel<TT, G, BITS, MTV, P16V, CINV><<<grid_mt, block_mt, 0, stream>>>( \
         static_cast<const TT *>(x), w.q, w.scale, w.minv, R, w.K, d, (int)r, eps, T, h, w_in, inv)
-#define STRIX_HC_DOWN_MT(TT, G, P16V)                                                                             \
-    switch ((int)T) {                                                                                             \
-        case 2: STRIX_HC_DOWN_MT_CALL(TT, G, 2, P16V); break;                                                     \
-        case 3: STRIX_HC_DOWN_MT_CALL(TT, G, 3, P16V); break;                                                     \
-        case 4: STRIX_HC_DOWN_MT_CALL(TT, G, 4, P16V); break;                                                     \
-        case 5: STRIX_HC_DOWN_MT_CALL(TT, G, 5, P16V); break;                                                     \
-        case 6: STRIX_HC_DOWN_MT_CALL(TT, G, 6, P16V); break;                                                     \
-        case 7: STRIX_HC_DOWN_MT_CALL(TT, G, 7, P16V); break;                                                     \
-        default: STRIX_HC_DOWN_MT_CALL(TT, G, 8, P16V); break;                                                    \
-    }
-#define STRIX_HC_DOWN_MT_G(TT, P16V)                                                                              \
-    switch (w.G) {                                                                                                \
-        case 32: STRIX_HC_DOWN_MT(TT, 32, P16V); break;                                                           \
-        case 64: STRIX_HC_DOWN_MT(TT, 64, P16V); break;                                                           \
-        default: STRIX_HC_DOWN_MT(TT, 128, P16V); break;                                                          \
+#define STRIX_HC_DOWN_MT_DISPATCH(TT, G, P16V) \
+    if (T == 1) STRIX_HC_DOWN_MT_CALL(TT, G, 1, P16V, true); \
+    else if (T <= 8) STRIX_HC_DOWN_MT_CALL(TT, G, 2, P16V, true); \
+    else STRIX_HC_DOWN_MT_CALL(TT, G, 6, P16V, false)
+#define STRIX_HC_DOWN_MT_G(TT, P16V) \
+    switch (w.G) { \
+        case 32: STRIX_HC_DOWN_MT_DISPATCH(TT, 32, P16V); break; \
+        case 64: STRIX_HC_DOWN_MT_DISPATCH(TT, 64, P16V); break; \
+        default: STRIX_HC_DOWN_MT_DISPATCH(TT, 128, P16V); break; \
     }
         if (w.layout == WeightLayout::Panel16) {
             if (act == Act::F32) STRIX_HC_DOWN_MT_G(float, true) else STRIX_HC_DOWN_MT_G(uint16_t, true)
@@ -488,7 +554,7 @@ void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, 
             if (act == Act::F32) STRIX_HC_DOWN_MT_G(float, false) else STRIX_HC_DOWN_MT_G(uint16_t, false)
         }
 #undef STRIX_HC_DOWN_MT_G
-#undef STRIX_HC_DOWN_MT
+#undef STRIX_HC_DOWN_MT_DISPATCH
 #undef STRIX_HC_DOWN_MT_CALL
         STRIX_HIP_CHECK_LAUNCH(fn, " mt Q", BITS, " ", act_name(act), " T=", T, " R=", R, " K=", w.K, " G=", w.G);
         return;
@@ -530,15 +596,14 @@ void mix_up(const float *h, const QArrays &w_up, const void *x, const float *nor
     const char *fn = "hc_mix_up";
     check_shape(fn, T, H, d);
     check_weight(fn, w_up, BITS);
-    const size_t es = act_size(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(h != nullptr && x != nullptr && norm_w != nullptr && inv != nullptr && u != nullptr, fn,
                 ": null pointer (h=", (const void *)h, ", x=", x, ", norm_w=", (const void *)norm_w,
                 ", inv=", (const void *)inv, ", u=", u, ")");
     STRIX_CHECK(w_up.N == H * d, fn, ": W_up has ", w_up.N, " rows, expected H*d = ", H * d);
     STRIX_CHECK(w_up.K >= kChunk && w_up.K <= kMaxR && w_up.K % kChunk == 0, fn, ": W_up K (the rank r) = ", w_up.K,
                 ", expected a multiple of ", kChunk, " up to ", kMaxR);
-    auto ub = reinterpret_cast<uintptr_t>(u), xb = reinterpret_cast<uintptr_t>(x);
-    STRIX_CHECK(ub + (uintptr_t)(T * d) * es <= xb || xb + (uintptr_t)(T * H * d) * es <= ub, fn,
+    STRIX_CHECK(!buffers_overlap(u, (size_t)(T * d) * es, x, (size_t)(T * H * d) * es), fn,
                 ": u overlaps the streams x");
     const int MT = tokens_per_block(T);
     dim3 grid((unsigned)((d + kUpJ - 1) / kUpJ), (unsigned)((T + MT - 1) / MT)), block(kThreads);
@@ -550,12 +615,8 @@ void mix_up(const float *h, const QArrays &w_up, const void *x, const float *nor
     switch (MT) {                                                                               \
         case 1: STRIX_HC_UP_MT(TT, G, 1); break;                                                \
         case 2: STRIX_HC_UP_MT(TT, G, 2); break;                                                \
-        case 3: STRIX_HC_UP_MT(TT, G, 3); break;                                                \
         case 4: STRIX_HC_UP_MT(TT, G, 4); break;                                                \
-        case 5: STRIX_HC_UP_MT(TT, G, 5); break;                                                \
-        case 6: STRIX_HC_UP_MT(TT, G, 6); break;                                                \
-        case 7: STRIX_HC_UP_MT(TT, G, 7); break;                                                \
-        default: STRIX_HC_UP_MT(TT, G, 8); break;                                               \
+        default: STRIX_HC_UP_MT(TT, G, 6); break;                                               \
     }
 #define STRIX_HC_UP_G(TT)                                                                       \
     switch (w_up.G) {                                                                           \
@@ -595,11 +656,10 @@ void hc_inject(void *x, const float *w_in, const void *y, int64_t T, int64_t H, 
                hipStream_t stream) {
     const char *fn = "hc_inject";
     check_shape(fn, T, H, d);
-    const size_t es = act_size(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(x != nullptr && w_in != nullptr && y != nullptr, fn, ": null pointer (x=", x, ", w_in=",
                 (const void *)w_in, ", y=", y, ")");
-    auto xb = reinterpret_cast<uintptr_t>(x), yb = reinterpret_cast<uintptr_t>(y);
-    STRIX_CHECK(yb + (uintptr_t)(T * d) * es <= xb || xb + (uintptr_t)(T * H * d) * es <= yb, fn,
+    STRIX_CHECK(!buffers_overlap(x, (size_t)(T * H * d) * es, y, (size_t)(T * d) * es), fn,
                 ": y overlaps the streams x");
     const int64_t n_rows = T * H;
     const unsigned grid_x = (unsigned)((d + kThreads - 1) / kThreads);

@@ -1,9 +1,9 @@
-// strix-server: Qwen3.8-Flash-Next behind the OpenAI Chat Completions API. Loads the converted weights (the shipping
-// layout U - gdn_in - g128 unless --weights), the n-gram table and the tokenizer, then serves on --host:--port (default
-// 0.0.0.0:5300) until SIGINT / SIGTERM.
+// fastasfuck_server: Qwen3.8-Flash-Next and Qwen4-35B-A3B behind the OpenAI / Anthropic HTTP APIs. Loads the
+// converted weights, the n-gram table and the tokenizer, then serves on --host:--port (default 0.0.0.0:5300) until
+// SIGINT / SIGTERM.
 //
 // Settings (serve/server_config.hpp): `--config PATH` reads a key = value file
-// (deploy/strix-server.conf is the served one), `--name value` flags override it, `--print-config` prints the
+// (deploy/fastasfuck-server.conf is the served one), `--name value` flags override it, `--print-config` prints the
 // effective settings and exits, `--help` lists every option with its default and range.
 // Default paths are under $STRIX_MODELS_DIR (else ~/models/strix-infer).
 
@@ -79,7 +79,7 @@ void on_signal(int) {
 // Exit status after a GpuFatalError (the GPU context is lost): non-zero, so systemd's Restart=on-failure (or any
 // supervisor) starts a fresh process - the only recovery (upstream issue #6).
 constexpr int kExitGpuFatal = 3;
-// Exit status when the startup memory check refuses (low-memory = fail): deploy/strix-server.service names it in
+// Exit status when the startup memory check refuses (low-memory = fail): deploy/fastasfuck-server.service names it in
 // RestartPreventExitStatus - a restart would load the weights again only to refuse again.
 constexpr int kExitLowMemory = 4;
 
@@ -148,16 +148,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
     const int64_t total_slots = settings.integer("total-slots");
-    const bool kv_precommit = settings.on("kv-precommit");
     if (total_capacity > 0) {
         STRIX_CHECK(slot_capacity <= total_capacity,
                     "startup: slot-capacity (", slot_capacity, ") cannot exceed total-capacity (", total_capacity, ")");
-        if (kv_precommit) {
-            STRIX_CHECK(total_slots * slot_capacity <= total_capacity,
-                        "startup: kv-precommit: total-slots (", total_slots, ") * slot-capacity (", slot_capacity,
-                        " = ", total_slots * slot_capacity, " tokens) exceeds total-capacity (", total_capacity,
-                        "); to use dynamic oversubscription across slots, set kv-precommit = off");
-        }
     }
     const int64_t chunk = settings.integer("chunk");
     const int64_t chunk_shared = settings.integer("chunk-shared");
@@ -175,13 +168,13 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     cache_opts.idle_seconds = settings.number("prompt-cache-idle-s");
     cache_opts.write_gib_per_hour = settings.number("prompt-cache-write-gib-per-hour");
     cache_opts.checkpoints_per_chain = (int)settings.integer("prompt-cache-checkpoints");
-    cache_opts.max_points = (int)settings.integer("prompt-cache-points");
     cache_opts.delta_max_tokens = settings.integer("prompt-cache-delta-max-tokens");
     cache_opts.disk_free_margin = (uint64_t)settings.integer("prompt-cache-disk-free-gib") << 30;
     PrecisionOptions precision;
     precision.gdn = parse_gdn_precision(settings.text("gdn-precision"));  // an unknown value fails startup
     precision.attention = parse_attention_precision(settings.text("attention-precision"));
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));  // an unknown value fails startup
+    cfg.chat_template = parse_chat_template(settings.text("chat-template"));
     const bool use_mtp = settings.on("mtp");
     const bool draft_head_q4 = settings.on("draft-head-q4");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
@@ -202,7 +195,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::string capture_dir = settings.text("capture-dir");  // empty: no capture
     const bool think_nudge = settings.on("think-nudge");
     const bool think_end_guard = settings.on("think-end-guard");
-    const bool literal_tags = settings.on("literal-tags");
+    const bool text_end_guard = settings.on("text-end-guard");
+    const bool literal_tags =
+        settings.auto_on("literal-tags", literal_tags_default(std::is_same_v<ModelT, Qwen4MoeModel>));
     const bool think_close_on_call = settings.on("think-close-on-call");
     ThinkWatch::Policy nudge_policy;
     nudge_policy.rate = settings.number("think-nudge-rate");
@@ -343,26 +338,21 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::optional<AblitSpec> ablit_spec =
         use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
 
-    const int64_t kv_generations = 1;
     BackendT backend(model, slot_capacity, chunk, use_mtp, /*mtp_vocab=*/0, precision, kv_format, total_slots,
-                     kv_generations);
+                     total_capacity);
     backend.set_draft_vocab_filter(filter_spec.canonical);
     if (ablit_spec) {
         backend.set_ablit(*ablit_spec);
         slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
              (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
     }
-    if (total_capacity > 0) backend.set_total_capacity(total_capacity);
-    if (kv_precommit) {
-        backend.precommit();
-        slog(LogLevel::Debug, "startup: KV cache: statically pre-committed full capacity (%s tokens per slot, %lld slots, total %s tokens)",
-             fmt_n(slot_capacity).c_str(), (long long)total_slots, fmt_n(slot_capacity * total_slots).c_str());
-    }
+    slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s pool tokens, max %s/slot, %lld slots)",
+         fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
+         fmt_n(slot_capacity).c_str(), (long long)total_slots);
     if (total_slots > 1)
-        slog(LogLevel::Debug, "startup: %lld slots: %lld conversations at once, each at slot-capacity %s (total-capacity: %s, kv-precommit: %s)",
+        slog(LogLevel::Debug, "startup: %lld slots: %lld conversations at once, each at slot-capacity %s (total-capacity: %s)",
              (long long)total_slots, (long long)total_slots, fmt_n(slot_capacity).c_str(),
-             total_capacity > 0 ? fmt_n(total_capacity).c_str() : "unconstrained",
-             kv_precommit ? "on" : "off");
+             total_capacity > 0 ? fmt_n(total_capacity).c_str() : "unconstrained");
     slog(LogLevel::Debug, "startup: KV cache: pure static flat pre-allocation (zero VMM overcommit, infinite uptime)");
     slog(LogLevel::Debug, "startup: precision %s%s", precision.describe().c_str(),
          precision.exact() ? "" : " (faster, less exact math than all-exact)");
@@ -402,7 +392,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         mi.row_cache_min_rows = std::min<int64_t>(mi.row_cache_rows, NgramTableRows::kDefaultCacheRows);
         mi.slots = total_slots;
         mi.slot_bytes = backend.state_bytes_at(slot_capacity);
-        mi.kv_unmapped = backend.is_precommitted() ? 0 : backend.kv_full_bytes();
         const MemoryPlan plan = plan_memory(mi);
         for (const std::string &l : plan.info) slog(LogLevel::Debug, "%s", l.c_str());
         if (plan.refuse) {
@@ -455,21 +444,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                  (long long)cache_gib, used / gib, margin / gib,
                  free <= margin ? "; below the free margin: no entry is written" : "");
     }
-    // K/V first: a slot's K/V growth asks the prompt cache for the RAM - spares go,
-    // then RAM-tier entries leave (least recently used first) - and is refused only when that can't keep the margin.
-    // Without a prompt cache the session's own floor check stands.
-    if (cache)
-        // The growth runs inside a session call (this thread holds the GPU), so parked records the room rule
-        // retires go back right here, straight on the backend - else their pages would stay held until the
-        // engine's next drain while this growth waits on that very RAM.
-        backend.set_kv_budget([c = cache.get(), &backend](uint64_t bytes) {
-            const auto release = [&backend](const std::vector<int64_t> &ids) {
-                for (const int64_t id : ids) backend.release_parked(id);
-            };
-            STRIX_CHECK(c->make_room_for(bytes, release), "K/V growth of ", bytes >> 20, " MiB refused: the prompt cache can't ",
-                        "keep its RAM margin after it (MemAvailable ", c->mem_available_now() >> 20, " MiB) - every ",
-                        "slot together holds more K/V than this machine has room for");
-        });
     if (want_draft_2s || want_lm_2s) {
         constexpr int64_t kPcaRank = 512;
         const auto t_2s0 = std::chrono::steady_clock::now();
@@ -562,7 +536,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
         lm_head_lora_key +
-        "+solo12";  // the solo verify grid covers 1..12 rows (suffix chains): older 1..8 caches recalibrate once
+        "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
 
     MtpHardwareProfile hw_prof;
     hw_prof.draft_step_ms = (float)settings.number("mtp-draft-ms");
@@ -686,8 +660,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                 // MTP chain's rows and the suffix chain's (suffix-draft-max 10 -> 11 rows) are measured, not extrapolated
                 const bool cal_cands = model.has_lm_head_2s();
                 const int64_t cal_valid = std::min<int64_t>((int64_t)tok.size(), model.dims().vocab);
-                const std::vector<int> kSoloNodes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-                std::vector<float> solo_grid(13, 0.0f);
+                const std::vector<int> kSoloNodes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+                std::vector<float> solo_grid(17, 0.0f);
                 for (int k : kSoloNodes) {
                     std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
                     std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};
@@ -836,12 +810,15 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.think_nudge_policy = nudge_policy;
     eng_opts.think_nudge_wording = nudge_wording;
     eng_opts.think_end_guard = think_end_guard;
+    eng_opts.text_end_guard = text_end_guard;
     eng_opts.literal_tags = literal_tags;
     eng_opts.think_close_on_call = think_close_on_call;
     eng_opts.shared_chunk = chunk_shared;
+    eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
     eng_opts.degraded = degraded;
-    slog(LogLevel::Debug, "startup: think-block / tool-call guard %s, literal tags %s, think close before a call %s",
-         think_end_guard ? "on" : "off", literal_tags ? "on" : "off", think_close_on_call ? "on" : "off");
+    slog(LogLevel::Info, "startup: think-block / tool-call guard %s, text guard %s, literal tags %s%s, think close before a call %s",
+         think_end_guard ? "on" : "off", text_end_guard ? "on" : "off", literal_tags ? "on" : "off",
+         settings.setting("literal-tags").value == "auto" ? " (auto)" : "", think_close_on_call ? "on" : "off");
     if (think_nudge)
         slog(LogLevel::Debug, "startup: thinking nudge on: %.0f%% self-copy over %lld tokens past %lld, wording %s",
              100.0 * nudge_policy.rate, (long long)nudge_policy.window, (long long)nudge_policy.min_tokens,
@@ -884,10 +861,10 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
              (long long)model.dims().layers, layout.c_str(),
              (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
         const std::string total_cap = total_capacity > 0 ? ", total-capacity " + fmt_n(total_capacity) : std::string();
-        slog(LogLevel::Info, "startup: memory: GPU %.1f GiB, MemAvailable %.1f GiB; KV %s, %lld slot%s x %s tokens%s%s; "
+        slog(LogLevel::Info, "startup: memory: GPU %.1f GiB, MemAvailable %.1f GiB; KV %s, %lld slot%s x %s tokens%s, pre-committed; "
              "precision %s", (double)gpu_total / gib, (double)proc_mem_available() / gib, kv_format_name(kv_format),
              (long long)total_slots, total_slots == 1 ? "" : "s", fmt_n(slot_capacity).c_str(), total_cap.c_str(),
-             kv_precommit ? ", pre-committed" : "", precision.describe().c_str());
+             precision.describe().c_str());
         const std::string mtp = use_mtp && model.has_mtp()
                                     ? "on (draft " + std::to_string((long long)mtp_draft) + ", vocab " +
                                           filter_spec.canonical + (model.has_draft_head_2s() ? ", two-stage head" : "") + ")"

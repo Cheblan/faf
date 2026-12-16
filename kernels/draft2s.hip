@@ -5,6 +5,7 @@
 #include "kernels/linear.hpp"
 #include "kernels/linear_q4.hpp"
 #include "kernels/logits_lora_math.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/types.hpp"
 
 #include <algorithm>
@@ -201,14 +202,104 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
-__device__ __forceinline__ float dot2(uint32_t a, uint32_t b, float c) {
-    return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2, a), __builtin_bit_cast(bf16x2, b), c, false);
-}
 __device__ __forceinline__ uint32_t q8_code_pair(const uint32_t (&words)[4], int p) {
     const uint32_t w = words[p / 2], sh = 16 * (p % 2);
-    const float lo = (float)((w >> sh) & 0xFFu), hi = (float)((w >> (sh + 8)) & 0xFFu);
-    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+    return pack_bf16_pair_exact((float)((w >> sh) & 0xFFu), (float)((w >> (sh + 8)) & 0xFFu));
+}
+
+template <int MR, bool FUSE_HIST1, bool P16>
+__global__ void __launch_bounds__(kThreads)
+    draft2s_preview_q4_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ q,
+                              const uint16_t *__restrict__ scale, const uint16_t *__restrict__ minv,
+                              float *__restrict__ y, uint32_t *__restrict__ hist1, uint32_t *__restrict__ row_nan,
+                              int64_t M, int64_t N) {
+    constexpr int64_t K = 512;
+    constexpr int G = 64;
+    constexpr int64_t kChunks = K / 32;
+    constexpr int64_t kGroups = K / G;
+    __shared__ uint32_t lhist[FUSE_HIST1 ? kBins : 1];
+    if constexpr (FUSE_HIST1) {
+        for (int i = threadIdx.x; i < kBins; i += kThreads) lhist[i] = 0u;
+        __syncthreads();
+    }
+    const int lane = threadIdx.x % warpSize;
+    const int wave = threadIdx.x / warpSize;
+    const int hw = lane >> 4;
+    const int h = lane & 15;
+    const int64_t n = (int64_t)blockIdx.x * 16 + wave * 2 + hw;
+    const int64_t m0 = (int64_t)blockIdx.y * MR;
+    const int rows = (int)((M - m0) < MR ? (M - m0) : MR);
+    const int64_t k = (int64_t)h * 32;
+
+    float acc[MR] = {};
+    if (n < N) {
+        uint4 u0[MR], u1[MR], u2[MR], u3[MR];
+#pragma unroll
+        for (int r = 0; r < MR; ++r) {
+            if (r < rows) {
+                const uint4 *xp = reinterpret_cast<const uint4 *>(x + (m0 + r) * K + k);
+                u0[r] = xp[0];
+                u1[r] = xp[1];
+                u2[r] = xp[2];
+                u3[r] = xp[3];
+            }
+        }
+        uint4 lo;
+        float s, mn;
+        const int64_t c = k / 32;
+        if constexpr (P16) {
+            const int64_t p = n / 16, rr = n & 15;
+            const uint8_t *tp = q + (p * kChunks + c) * 256;
+            lo = reinterpret_cast<const uint4 *>(tp)[rr];
+            s = bf16_bits_to_f32(scale[(p * kGroups + k / G) * 16 + rr]);
+            mn = bf16_bits_to_f32(minv[(p * kGroups + k / G) * 16 + rr]);
+        } else {
+            const uint8_t *row = q + n * (K / 2);
+            lo = reinterpret_cast<const uint4 *>(row)[c];
+            s = bf16_bits_to_f32(scale[n * kGroups + k / G]);
+            mn = bf16_bits_to_f32(minv[n * kGroups + k / G]);
+        }
+        const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
+        uint32_t cp[16];
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            const uint32_t b = (words[p / 4] >> (8 * (p % 4))) & 0xFFu;
+            cp[p] = pack_bf16_pair_exact((float)(b & 0xFu), (float)(b >> 4));
+        }
+#pragma unroll
+        for (int r = 0; r < MR; ++r) {
+            if (r < rows) {
+                float dot = 0.f, xsum = 0.f;
+                const uint32_t xw[16] = {u0[r].x, u0[r].y, u0[r].z, u0[r].w, u1[r].x, u1[r].y, u1[r].z, u1[r].w,
+                                         u2[r].x, u2[r].y, u2[r].z, u2[r].w, u3[r].x, u3[r].y, u3[r].z, u3[r].w};
+#pragma unroll
+                for (int p = 0; p < 16; ++p) {
+                    dot = dot2(xw[p], cp[p], dot);
+                    xsum = dot2(xw[p], kOnePair, xsum);
+                }
+                acc[r] = fmaf(s, dot, fmaf(mn, xsum, 0.f));
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        for (int off = 8; off >= 1; off >>= 1) acc[r] += __shfl_xor(acc[r], off);
+        if (n < N && r < rows && h == 0) {
+            y[(m0 + r) * N + n] = acc[r];
+            if constexpr (FUSE_HIST1) {
+                if (isnan(acc[r])) atomicOr(&row_nan[m0 + r], 1u);
+                else atomicAdd(&lhist[order_key(acc[r]) >> 20], 1u);
+            }
+        }
+    }
+    if constexpr (FUSE_HIST1) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < kBins; i += kThreads) {
+            const uint32_t c = lhist[i];
+            if (c) atomicAdd(&hist1[i], c);
+        }
+    }
 }
 
 __global__ void __launch_bounds__(kGatherThreads)
@@ -231,7 +322,6 @@ __global__ void __launch_bounds__(kGatherThreads)
     float partial = 0.0f;
     const int64_t n_chunks = w.K / 16;
     const int64_t n_grp = w.K / w.G;
-    constexpr uint32_t kOnePair = 0x3F803F80u;
     for (int64_t lane_chunk = threadIdx.x; lane_chunk < n_chunks; lane_chunk += blockDim.x) {
         const int64_t k = lane_chunk * 16;
         const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)t * w.K + k);
@@ -562,15 +652,42 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
     linear_bf16w(x_bf16, p.E_bf16, xr, T, p.R, p.W_q8.K, Act::BF16, Act::BF16, stream);
 
     // Stage 2: Q4 preview scores + exact zero-overflow 24-bit radix selection
-    linear_q4(xr, p.P_q4, preview, T, Act::BF16, Act::F32, stream);
-    if (lora != nullptr) logits_lora(preview, T, p.V, n_valid, *lora, stream);  // the cutoff sees the corrected scores
-
     const unsigned zg = (unsigned)std::min<int64_t>(256, std::max<int64_t>(1, (T * kBins + kThreads - 1) / kThreads));
     preview_zero_kernel<<<zg, kThreads, 0, stream>>>(hist1, hist2, cnt_gt, cnt_eq, row_nan, T);
 
+    const bool fast_q4 = (p.R == 512 && p.P_q4.G == 64 && T <= 8 && p.P_q4.N == p.V);
+    const bool fuse_h1 = (fast_q4 && T == 1 && lora == nullptr && n_valid == p.V);
+    if (fast_q4) {
+        const dim3 qgrid((unsigned)((p.V + 15) / 16), 1);
+        const bool p16 = (p.P_q4.layout == WeightLayout::Panel16);
+        auto launch_q4 = [&](auto mr_c) {
+            constexpr int MR = decltype(mr_c)::value;
+            if (fuse_h1) {
+                if (p16) draft2s_preview_q4_kernel<MR, true, true><<<qgrid, kThreads, 0, stream>>>(xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V);
+                else draft2s_preview_q4_kernel<MR, true, false><<<qgrid, kThreads, 0, stream>>>(xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V);
+            } else {
+                if (p16) draft2s_preview_q4_kernel<MR, false, true><<<qgrid, kThreads, 0, stream>>>(xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V);
+                else draft2s_preview_q4_kernel<MR, false, false><<<qgrid, kThreads, 0, stream>>>(xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V);
+            }
+        };
+        switch (T) {
+            case 1: launch_q4(std::integral_constant<int, 1>{}); break;
+            case 2: launch_q4(std::integral_constant<int, 2>{}); break;
+            case 3: launch_q4(std::integral_constant<int, 3>{}); break;
+            case 4: launch_q4(std::integral_constant<int, 4>{}); break;
+            case 5: launch_q4(std::integral_constant<int, 5>{}); break;
+            case 6: launch_q4(std::integral_constant<int, 6>{}); break;
+            case 7: launch_q4(std::integral_constant<int, 7>{}); break;
+            default: launch_q4(std::integral_constant<int, 8>{}); break;
+        }
+    } else {
+        linear_q4(xr, p.P_q4, preview, T, Act::BF16, Act::F32, stream);
+    }
+    if (lora != nullptr) logits_lora(preview, T, p.V, n_valid, *lora, stream);  // the cutoff sees the corrected scores
+
     const dim3 hgrid((unsigned)std::min<int64_t>(256, std::max<int64_t>(1, (n_valid + 1023) / 1024)), (unsigned)T);
     const int32_t eff_M = (int32_t)std::min<int64_t>(p.M_cand, n_valid);
-    preview_hist1_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, hist1, row_nan);
+    if (!fuse_h1) preview_hist1_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, hist1, row_nan);
     preview_thresh1_kernel<<<(unsigned)T, kThreads, 0, stream>>>(hist1, eff_M, thr1, need2, gt1);
     preview_hist2_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, thr1, hist2);
     preview_thresh2_kernel<<<(unsigned)T, kThreads, 0, stream>>>(hist2, thr1, need2, gt1, p.cap, thr24, gt_tot, cand_cnt);
@@ -578,7 +695,8 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
                                                            cnt_eq);
 
     // Stage 3: exact Q8 dot products on gathered candidates + fused top-kLogitCands / MtpPick
-    q8_gather_rows_kernel<<<dim3((unsigned)p.cap, (unsigned)T), kGatherThreads, 0, stream>>>(
+    const int gthreads = (int)std::min<int64_t>(kGatherThreads, std::max<int64_t>(32, ((p.W_q8.K / 16 + 31) / 32) * 32));
+    q8_gather_rows_kernel<<<dim3((unsigned)p.cap, (unsigned)T), gthreads, 0, stream>>>(
         static_cast<const uint16_t *>(x_bf16), p.W_q8, p.row_map, cand_idx, cand_cnt, p.cap, row_nan, row_nan,
         exact_vals, exact_ids, lora ? lora->b : nullptr, lora ? lora->z : nullptr, lora ? (int)lora->rank : 0,
         lora ? lora->scale : 0.0f);

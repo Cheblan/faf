@@ -1,11 +1,13 @@
 #pragma once
 
-// The HTTP surface on cpp-httplib: POST /v1/chat/completions (JSON or SSE),
+// The HTTP surface on cpp-httplib: POST /v1/chat/completions (JSON or SSE), POST /v1/messages (Anthropic Messages,
+// JSON or SSE - serve/anthropic_api.hpp) and /v1/messages/count_tokens,
 // GET /v1/models, /health, /metrics (Prometheus text), /cache (prefix-reuse counters). Requests are
 // rendered and tokenized on the HTTP thread, then queued on the Engine; a streaming response relays the engine's
 // events as they come, with SSE comment keep-alives while the request waits or prefills; a client that goes away
 // cancels its request.
 
+#include "serve/chat_template.hpp"
 #include "serve/engine.hpp"
 #include "serve/response_store.hpp"
 #include "serve/grammar_cache.hpp"
@@ -18,6 +20,7 @@
 
 namespace httplib {
 class Server;
+struct Request;
 }
 
 namespace strix {
@@ -44,12 +47,14 @@ struct ServerConfig {
     // the (retryable, x-should-retry) 408 goes out; inactivity per socket read, not total upload time (upstream #15:
     // httplib's 5 s default killed whole-history agent uploads over weak Wi-Fi with an empty, unlogged 400).
     int request_read_timeout_s = 30;
-    // Vision (Phase D): non-null when the server loaded with vision on - the image parts parse, preprocess
+    // Vision: non-null when the server loaded with vision on - the image parts parse, preprocess
     // (on the HTTP thread) and reach the engine; /health reports engine_.backend().has_vision().
     // vision_preprocess_limit (config vision-preprocess-limit): how many image preprocesses may run at once -
     // see vision::PreprocessGate (serve/vision_request.hpp).
     const vision::ServedVision *vision = nullptr;
     int64_t vision_preprocess_limit = 2;
+    // chat-template: the template requests render with (default FlashNext; the Qwen4 pack takes Qwen4).
+    ChatTemplate chat_template = ChatTemplate::FlashNext;
 };
 
 class HttpServer {
@@ -75,6 +80,22 @@ private:
     static constexpr int kMaxActiveWsConns = 16;
     std::unique_ptr<httplib::Server> svr_;
     void routes();
+    // A chat completions request on its way to the engine - /v1/chat/completions' and /v1/messages' (its body
+    // translated, serve/anthropic_api.hpp), so both render the same prompt for the same conversation. prepare_chat:
+    // parse, render, encode, the vision pipeline, max_tokens clamped - throws ApiError before anything reaches the
+    // engine; fill_chat_generation: the GenerationRequest's log fields, forced tool prefix, parser, thinking budget.
+    struct ChatPrep;
+    struct ResponsesPrep;
+    void prepare_chat(const json::Value &body, ChatPrep &p);
+    void fill_chat_generation(const httplib::Request &req, int64_t id, ChatPrep &p);
+    void prepare_responses(const json::Value &body, const char *method, const std::string &path,
+                           const std::string &remote_addr, int64_t id, bool stream_override, ResponsesPrep &p);
+    void save_responses_entry(const std::string &resp_id, int64_t created_at, const ResponsesRequest &rr,
+                              const std::vector<int32_t> &prompt_ids, const std::vector<StoredImage> &session_images,
+                              std::vector<int32_t> tokens_to_save, const GenerationResult &r,
+                              const json::Value &output_items, bool incomplete, bool resolve_prev);
+    void attach_vision_plan(GenerationRequest &gen, std::vector<vision::ServedImage> &served,
+                            const vision::VisionPromptPlan &plan, const char *err_param);
     // The /v1/responses vision path (the chat path's vision block, serve/vision_request.hpp): preprocess the
     // stored turn's images and this turn's (memoized grids, gated decodes), build the prompt with the delta's
     // pads expanded, walk it, fill gen's image fields (image_pos3 / cache_key / prefill_images). session_images

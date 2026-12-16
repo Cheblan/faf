@@ -32,17 +32,29 @@ void Sampler::observe(int32_t token_id) {
 void Sampler::reset_history() { gen_counts_.clear(); }
 
 float Sampler::penalize(int32_t id, float logit) const {
-    if (!std::isfinite(logit)) return logit;
     const auto it = gen_counts_.find(id);
-    if (it == gen_counts_.end() || it->second <= 0) return logit;
+    return it == gen_counts_.end() ? logit : apply_penalty(logit, it->second);
+}
+
+float Sampler::apply_penalty(float logit, int32_t count) const {
+    if (!std::isfinite(logit) || count <= 0) return logit;
     double v = (double)logit;
     if (p_.repetition_penalty != 1.0)
         v = (v > 0.0) ? (v / p_.repetition_penalty) : (v * p_.repetition_penalty);
     if (p_.presence_penalty != 0.0) v -= p_.presence_penalty;
-    if (p_.frequency_penalty != 0.0) v -= p_.frequency_penalty * (double)it->second;
+    if (p_.frequency_penalty != 0.0) v -= p_.frequency_penalty * (double)count;
     if (!std::isfinite(v) || v > 1e30) return 1e30f;
     if (v < -1e30) return -1e30f;
     return (float)v;
+}
+
+// Only observed ids can change. Keep unpenalized rows zero-copy and leave the caller's logits intact.
+const float *Sampler::penalized_row(const float *logits, std::vector<float> &scratch) const {
+    if (gen_counts_.empty()) return logits;
+    scratch.assign(logits, logits + n_valid_);
+    for (const auto &[id, count] : gen_counts_)
+        if (id >= 0 && id < n_valid_) scratch[(size_t)id] = apply_penalty(logits[id], count);
+    return scratch.data();
 }
 
 int32_t Sampler::sample(const std::vector<float> &logits, float *out_margin) {
@@ -158,14 +170,7 @@ int32_t Sampler::sample(const float *logits, size_t size, float *out_margin) {
     STRIX_CHECK(logits != nullptr, "Sampler::sample: null logits");
     STRIX_CHECK((int64_t)size >= n_valid_, "Sampler::sample: ", size, " logits, expected >= ", n_valid_);
     const int64_t n = n_valid_;
-    if (p_.has_penalties() && !gen_counts_.empty()) {
-        pen_buf_.assign(logits, logits + n);
-        for (const auto &[tid, cnt] : gen_counts_) {
-            (void)cnt;
-            if (tid >= 0 && tid < n) pen_buf_[(size_t)tid] = penalize(tid, pen_buf_[(size_t)tid]);
-        }
-        logits = pen_buf_.data();
-    }
+    logits = penalized_row(logits, pen_buf_);
     if (p_.temperature == 0) {
         const Top2 t = top2(logits, n);
         STRIX_CHECK(!t.nan, "Sampler::sample: NaN logit(s) in the row of ", n);
@@ -235,12 +240,19 @@ bool ban_tokens(LogitRows &l, int64_t r, const std::vector<int32_t> &ids) {
         STRIX_CHECK(l.full.size() == (size_t)(l.rows * l.row), "ban_tokens: ", l.full.size(), " floats for ", l.rows,
                     " rows of ", l.row);
         float *x = l.full.data() + r * l.row;
-        const int32_t top = (int32_t)(std::max_element(x, x + l.row) - x);  // NaN rows fail in the sampler
+        // Only the best banned id can be the original argmax. Stop at the first logit that beats it
+        // (a tie also wins to its left). Like max_element, keep a leading NaN and ignore later NaNs.
+        int32_t best = -1;
         for (const int32_t id : ids) {
             STRIX_CHECK(id >= 0 && id < l.row, "ban_tokens: id ", id, ", expected 0..", l.row - 1);
-            x[id] = -std::numeric_limits<float>::infinity();
+            if (!std::isnan(x[id]) && (best < 0 || x[id] > x[best] || (x[id] == x[best] && id < best)))
+                best = id;
         }
-        return banned(top);
+        const bool top = std::isnan(x[0]) ? banned(0) :
+            best >= 0 && std::none_of(x, x + best, [v = x[best]](float a) { return a >= v; }) &&
+            std::none_of(x + best + 1, x + l.row, [v = x[best]](float a) { return a > v; });
+        for (const int32_t id : ids) x[id] = -std::numeric_limits<float>::infinity();
+        return top;
     }
     STRIX_CHECK(l.cand_v.size() == (size_t)(l.rows * l.cands) && l.cand_id.size() == l.cand_v.size(),
                 "ban_tokens: candidate arrays ", l.cand_v.size(), " / ", l.cand_id.size(), " for ", l.rows, " rows of ",
@@ -649,7 +661,17 @@ int32_t Sampler::sample_all(const float *logits, float *out_margin) {
     return cand_[at - 1].second;
 }
 
+TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k) {
+    return compute_logprob_impl(l, r, chosen_id, top_k, pen_buf_);
+}
+
 TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k) const {
+    std::vector<float> scratch;
+    return compute_logprob_impl(l, r, chosen_id, top_k, scratch);
+}
+
+TokenLogprob Sampler::compute_logprob_impl(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k,
+                                         std::vector<float> &scratch) const {
     STRIX_CHECK(l.cands == 0, "Sampler::compute_logprob: requires full logits row");
     STRIX_CHECK(r >= 0 && r < l.rows, "Sampler::compute_logprob: row ", r, " of ", l.rows);
     STRIX_CHECK(l.full.size() == (size_t)(l.rows * l.row), "Sampler::compute_logprob: ", l.full.size(),
@@ -658,32 +680,23 @@ TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t cho
     STRIX_CHECK(l.row >= n, "Sampler::compute_logprob: row width ", l.row, ", expected >= ", n);
     STRIX_CHECK(chosen_id >= 0 && chosen_id < n, "Sampler::compute_logprob: chosen_id ", chosen_id,
                 " out of range [0, ", n, ")");
-    const float *raw = l.full.data() + r * l.row;
-    const bool apply_pen = p_.has_penalties() && !gen_counts_.empty();
-    auto logit_of = [&](int64_t i) -> float {
-        return apply_pen ? penalize((int32_t)i, raw[i]) : raw[i];
-    };
-
-    float max_v = -std::numeric_limits<float>::infinity();
-    bool nan = false;
-    for (int64_t i = 0; i < n; ++i) {
-        const float v = logit_of(i);
-        nan |= v != v;
-        if (v > max_v) max_v = v;
-    }
-    STRIX_CHECK(!nan, "Sampler::compute_logprob: NaN logit(s) in row ", r);
+    // Apply history once, before the max, log-sum-exp and optional top-logprobs scans.
+    const float *logits = penalized_row(l.full.data() + r * l.row, scratch);
+    const Top2 t = top2(logits, n);
+    STRIX_CHECK(!t.nan, "Sampler::compute_logprob: NaN logit(s) in row ", r);
+    const float max_v = t.best_v;
     STRIX_CHECK(std::isfinite(max_v), "Sampler::compute_logprob: non-finite max logit ", max_v);
 
     double sum_exp = 0.0;
     for (int64_t i = 0; i < n; ++i) {
-        const float v = logit_of(i);
+        const float v = logits[i];
         if (v > -std::numeric_limits<float>::infinity()) sum_exp += std::exp((double)v - (double)max_v);
     }
     const double lse = (double)max_v + std::log(sum_exp);
 
     TokenLogprob out;
     out.id = chosen_id;
-    const float v_chosen = logit_of(chosen_id);
+    const float v_chosen = logits[chosen_id];
     out.logprob = !std::isfinite(v_chosen) ? -1e30f : (float)((double)v_chosen - lse);
     if (!std::isfinite(out.logprob)) out.logprob = -1e30f;
 
@@ -695,7 +708,7 @@ TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t cho
         std::vector<std::pair<float, int32_t>> top;
         top.reserve(m);
         for (int64_t i = 0; i < n; ++i) {
-            const float v = logit_of(i);
+            const float v = logits[i];
             if (!std::isfinite(v)) continue;
             if (top.size() == m) {
                 if (!(v > top.back().first)) continue;

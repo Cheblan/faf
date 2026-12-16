@@ -1,6 +1,7 @@
 #include "formats/faf.hpp"
 
 #include "common/check.hpp"
+#include "common/io.hpp"
 #include "formats/q4.hpp"
 
 #include <fcntl.h>
@@ -337,15 +338,7 @@ std::vector<uint8_t> FafWriter::encode_index() const {
 namespace {
 
 void pwrite_all(int fd, const void *data, size_t bytes, uint64_t offset, const std::string &where) {
-    const auto *p = static_cast<const uint8_t *>(data);
-    while (bytes > 0) {
-        const size_t chunk = std::min<size_t>(bytes, 1u << 30);
-        const ssize_t w = ::pwrite(fd, p, chunk, (off_t)offset);
-        if (w < 0 && errno == EINTR) continue;
-        STRIX_CHECK(w > 0, where, ": pwrite of ", chunk, " bytes at offset ", offset, " failed: ",
-                    w < 0 ? std::strerror(errno) : "wrote 0 bytes");
-        p += w, bytes -= (size_t)w, offset += (uint64_t)w;
-    }
+    io::pwrite_all(fd, data, bytes, offset, where);
 }
 
 }  // namespace

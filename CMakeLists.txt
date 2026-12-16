@@ -151,6 +151,7 @@ add_library(strix_formats STATIC
     formats/merge_plan.cpp
     formats/faf.cpp
     formats/ngram_table.cpp
+    formats/convert_common.cpp
     formats/convert_qwen4exp.cpp
     formats/convert_qwen4moe.cpp)
 target_include_directories(strix_formats PUBLIC "${CMAKE_SOURCE_DIR}")
@@ -176,7 +177,7 @@ target_link_libraries(extract_faf_experts PRIVATE strix_formats)
 
 
 add_library(strix_runtime STATIC
-    runtime/weight_loader.cpp
+    runtime/kv_page_pool.cpp
     runtime/ple_hash.cpp)
 target_include_directories(strix_runtime PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_runtime PUBLIC strix_formats strix_rocm Threads::Threads)
@@ -189,7 +190,7 @@ target_link_libraries(transcode_ngram_table PRIVATE strix_model)
 add_library(strix_kernels STATIC)
 strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/linear.hip kernels/linear_q4.hip kernels/linear_q5.hip kernels/linear_q6.hip kernels/linear_q8.hip
     kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip
-    kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip kernels/moe_grouped.hip kernels/panel16.hip kernels/wmma.hip kernels/linear_wmma.hip kernels/hc_wmma.hip kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
+    kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip kernels/moe_grouped.hip kernels/panel16.hip kernels/linear_wmma.hip kernels/hc_wmma.hip kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
@@ -214,7 +215,8 @@ add_library(ht_trellis_cpu SHARED EXCLUDE_FROM_ALL tools/ht_trellis/ht_trellis.c
 target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
-add_library(strix_model STATIC runtime/qwen3_5.cpp runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/vision_tower.cpp
+add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/vision_tower.cpp
+    runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
 # ROCTX ranges (common/trace.hpp) for profiler timelines - off in every shipping build.
@@ -256,6 +258,7 @@ add_library(strix_serve STATIC
     serve/vision_request.cpp
     serve/vocab_filter.cpp
     serve/lm_head_lora.cpp
+    serve/anthropic_api.cpp
     serve/mtp_calib.cpp)
 target_include_directories(strix_serve PUBLIC "${CMAKE_SOURCE_DIR}")
 target_include_directories(strix_serve SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib"
@@ -279,87 +282,60 @@ set_target_properties(strix_webp PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF POSIT
 target_compile_options(strix_webp PRIVATE -O2 -w)  # third-party code kept unmodified, warnings included
 
 # The server on the real model (HIP runtime via strix_model).
-add_library(strix_serve_model STATIC serve/qwen4exp_backend.cpp serve/qwen4moe_backend.cpp)
+add_library(strix_serve_model STATIC serve/qwen_session_backend.cpp)
 target_link_libraries(strix_serve_model PUBLIC strix_serve strix_model)
 
 
 # Streamed tool calls against the buffered parser, host only (no model, no GPU; the model's tokenizer.json):
+function(strix_add_exe name)
+    add_executable(${name} tools/${name}.cpp)
+    target_link_libraries(${name} PRIVATE ${ARGN})
+endfunction()
+
 # check_stream_calls <tokenizer.json> [random cases] [seed].
-add_executable(check_stream_calls tools/check_stream_calls.cpp)
-target_link_libraries(check_stream_calls PRIVATE strix_serve)
-
-add_executable(test_online_mtp_lut tools/test_online_mtp_lut.cpp)
-target_link_libraries(test_online_mtp_lut PRIVATE strix_serve)
-add_executable(test_leviathan_sampler tools/test_leviathan_sampler.cpp)
-target_link_libraries(test_leviathan_sampler PRIVATE strix_serve)
-add_executable(test_vocab_filter tools/test_vocab_filter.cpp)
-target_link_libraries(test_vocab_filter PRIVATE strix_serve)
-# The LM-head LoRA's PEFT reader and reference arithmetic, host only. With a published adapter:
+strix_add_exe(check_stream_calls strix_serve)
+strix_add_exe(test_token_mask strix_serve)
+strix_add_exe(bench_token_mask strix_serve)
+strix_add_exe(test_online_mtp_lut strix_serve)
+strix_add_exe(test_leviathan_sampler strix_serve)
+strix_add_exe(bench_logprob strix_serve)
+strix_add_exe(test_vocab_filter strix_serve)
 # test_lm_head_lora --adapter <peft dir> --d <hidden size> [--ref <tools/lm_head_lora_ref.py's file>].
-add_executable(test_lm_head_lora tools/test_lm_head_lora.cpp)
-target_link_libraries(test_lm_head_lora PRIVATE strix_serve)
-add_executable(test_prompt_cache tools/test_prompt_cache.cpp)
-target_link_libraries(test_prompt_cache PRIVATE strix_serve)
-add_executable(test_slot_lru tools/test_slot_lru.cpp)
-target_link_libraries(test_slot_lru PRIVATE strix_serve)
-add_executable(test_server_config tools/test_server_config.cpp)
-target_link_libraries(test_server_config PRIVATE strix_serve)
-# common/log.hpp, host only: level filter, text / journal / colour prefixes, req / slot context, json escaping.
-add_executable(test_log tools/test_log.cpp)
-target_link_libraries(test_log PRIVATE strix_serve)
-add_executable(test_think_nudge tools/test_think_nudge.cpp)
-target_link_libraries(test_think_nudge PRIVATE strix_serve)
-add_executable(test_suffix_draft tools/test_suffix_draft.cpp)
-target_link_libraries(test_suffix_draft PRIVATE strix_serve)
-# Suffix drafting through Engine's decode loop on a fake copying model, host only: test_suffix_engine <tokenizer.json>.
-add_executable(test_suffix_engine tools/test_suffix_engine.cpp)
-target_link_libraries(test_suffix_engine PRIVATE strix_serve)
-
-add_executable(fastasfuck_server tools/fastasfuck_server.cpp)
-target_link_libraries(fastasfuck_server PRIVATE strix_serve_model)
-
-add_executable(test_split_invariance tools/test_split_invariance.cpp)
-target_link_libraries(test_split_invariance PRIVATE strix_serve_model)
-
-add_executable(test_vision_batchable_edge_cases tools/test_vision_batchable_edge_cases.cpp)
-target_link_libraries(test_vision_batchable_edge_cases PRIVATE strix_serve_model)
-
-add_executable(eval_ppl_kld tools/eval_ppl_kld.cpp)
-target_link_libraries(eval_ppl_kld PRIVATE strix_serve_model)
-
-add_executable(eval_href_faf tools/eval_href_faf.cpp)
-target_link_libraries(eval_href_faf PRIVATE strix_serve_model)
-
-add_executable(measure_verify_curve tools/measure_verify_curve.cpp)
-target_link_libraries(measure_verify_curve PRIVATE strix_serve_model)
-
-add_executable(test_linear_q6 tools/test_linear_q6.cpp)
-target_link_libraries(test_linear_q6 PRIVATE strix_kernels strix_formats)
-
-add_executable(breakdown_split tools/breakdown_split.cpp)
-target_link_libraries(breakdown_split PRIVATE strix_kernels strix_formats strix_runtime)
-
-add_executable(bench_threshold_gemv_vs_wmma tools/bench_threshold_gemv_vs_wmma.cpp)
-
-add_executable(test_ngram_cache tools/test_ngram_cache.cpp)
-target_link_libraries(test_ngram_cache PRIVATE strix_model strix_formats strix_runtime)
-target_link_libraries(bench_threshold_gemv_vs_wmma PRIVATE strix_kernels strix_formats strix_runtime)
-
-add_executable(test_draft2s tools/test_draft2s.cpp)
-target_link_libraries(test_draft2s PRIVATE strix_model strix_kernels strix_formats strix_runtime)
-
-# The LM-head LoRA's kernels on the GPU (no model): full rows and the two-stage head against the host reference.
-add_executable(test_logits_lora tools/test_logits_lora.cpp)
-target_link_libraries(test_logits_lora PRIVATE strix_model strix_kernels strix_formats strix_runtime)
-
-add_executable(test_ablit tools/test_ablit.cpp)
-target_link_libraries(test_ablit PRIVATE strix_serve_model)
-
-add_executable(bench_ht4 tools/bench_ht4.cpp)
-target_link_libraries(bench_ht4 PRIVATE strix_kernels strix_formats strix_runtime)
-
-add_executable(bench_qwen4_pareto tools/bench_qwen4_pareto.cpp)
-target_link_libraries(bench_qwen4_pareto PRIVATE strix_kernels strix_formats strix_runtime)
+strix_add_exe(test_lm_head_lora strix_serve)
+strix_add_exe(test_prompt_cache strix_serve)
+strix_add_exe(test_arbiter_prefill strix_serve)
+strix_add_exe(bench_arbiter_prefill strix_serve)
+strix_add_exe(test_server_config strix_serve)
+target_compile_definitions(test_server_config PRIVATE STRIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+strix_add_exe(test_log strix_serve)
+strix_add_exe(test_think_nudge strix_serve)
+strix_add_exe(test_chat_template strix_serve)
+strix_add_exe(test_anthropic_api strix_serve)
+strix_add_exe(test_suffix_draft strix_serve)
+strix_add_exe(test_suffix_engine strix_serve)
+strix_add_exe(bench_suffix_replay strix_serve)
+strix_add_exe(test_responses_api strix_serve)
+target_include_directories(test_responses_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
+strix_add_exe(test_messages_api strix_serve)
+target_include_directories(test_messages_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
+strix_add_exe(fastasfuck_server strix_serve_model)
+strix_add_exe(test_split_invariance strix_serve_model)
+strix_add_exe(test_vision_batchable_edge_cases strix_serve_model)
+strix_add_exe(eval_ppl_kld strix_serve_model)
+strix_add_exe(eval_href_faf strix_serve_model)
+strix_add_exe(test_linear_q6 strix_kernels strix_formats)
+strix_add_exe(bench_linear_m strix_kernels strix_formats strix_runtime)
+strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
+strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)
+strix_add_exe(test_ngram_cache strix_model strix_formats strix_runtime)
+strix_add_exe(test_draft2s strix_model strix_kernels strix_formats strix_runtime)
+strix_add_exe(test_logits_lora strix_model strix_kernels strix_formats strix_runtime)
+strix_add_exe(test_ablit strix_serve_model)
+strix_add_exe(test_kv_page_pool strix_kernels strix_formats strix_runtime)
+strix_add_exe(test_kv_eviction strix_serve)
+strix_add_exe(test_moe_hybrid strix_kernels strix_formats strix_runtime)
+strix_add_exe(bench_moe_small_t strix_kernels strix_formats strix_runtime)
+strix_add_exe(bench_ht4 strix_kernels strix_formats strix_runtime)
 
 add_custom_target(tools DEPENDS
     convert_qwen4exp
@@ -372,21 +348,34 @@ add_custom_target(tools DEPENDS
 
 add_custom_target(tests DEPENDS
     check_stream_calls
+    check_text_end_guard
+    test_log
     test_online_mtp_lut
     test_leviathan_sampler
+    test_token_mask
     test_vocab_filter
     test_prompt_cache
-    test_slot_lru
+    test_arbiter_prefill
+    test_chat_template
     test_server_config
     test_think_nudge
+    test_suffix_draft
+    test_suffix_engine
+    test_responses_api
+    test_anthropic_api
+    test_messages_api
     test_split_invariance
     test_vision_batchable_edge_cases
     test_linear_q6
+    test_q8_experts
     test_ngram_cache
     test_draft2s
     test_lm_head_lora
     test_logits_lora
     test_ablit
+    test_kv_page_pool
+    test_kv_eviction
+    test_moe_hybrid
 )
 
 

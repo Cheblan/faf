@@ -332,6 +332,37 @@ bool verify_linear_ht4(hipStream_t stream) {
                     (long long)M, (long long)N, (long long)K, max_abs, rel, pass ? "PASS" : "FAIL");
     }
 
+    // 0-ULP split invariance: every row m of M in 1..16 must match M=1 bit-for-bit (AR == MTP/suffix verify law).
+    {
+        constexpr int64_t kMaxSplitM = 16;
+        std::vector<uint16_t> h_x_bf16((size_t)(kMaxSplitM * K));
+        for (auto &v : h_x_bf16) v = f32_to_bf16(dist(rng));
+        GpuBuf<uint16_t> d_x((size_t)(kMaxSplitM * K)), d_y1((size_t)(kMaxSplitM * N)), d_ym((size_t)(kMaxSplitM * N));
+        GpuBuf<uint16_t> d_sx((size_t)(kMaxSplitM * K));
+        GpuBuf<float> d_sy((size_t)(kMaxSplitM * N));
+        d_x.upload(h_x_bf16.data(), h_x_bf16.size());
+        for (int64_t m = 0; m < kMaxSplitM; ++m) {
+            linear_ht4(d_x.ptr + m * K, w, d_y1.ptr + m * N, d_sx.ptr, d_sy.ptr, 1, Act::BF16, Act::BF16, stream);
+        }
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<uint16_t> ref_y1((size_t)(kMaxSplitM * N));
+        d_y1.download(ref_y1.data(), ref_y1.size());
+
+        int64_t bad_bits = 0;
+        for (int64_t M : {2, 5, 8, 9, 11, 13, 16}) {
+            linear_ht4(d_x.ptr, w, d_ym.ptr, d_sx.ptr, d_sy.ptr, M, Act::BF16, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<uint16_t> got((size_t)(M * N));
+            d_ym.download(got.data(), got.size());
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (got[i] != ref_y1[i]) ++bad_bits;
+            }
+        }
+        if (bad_bits != 0) ok = false;
+        std::printf("[VERIFY] linear_ht4 0-ULP split invariance (M=1 vs M=2..16): %lld mismatches -> %s\n",
+                    (long long)bad_bits, bad_bits == 0 ? "PASS" : "FAIL");
+    }
+
     return ok;
 }
 
@@ -449,6 +480,42 @@ bool verify_swiglu_fused(hipStream_t stream) {
         if (!pass) ok = false;
         std::printf("[VERIFY] linear_ht4_swiglu_chain M=%-3lld: rel_h=%.6f rel_y=%.6f -> %s\n", (long long)M, rel_h,
                     rel_y, pass ? "PASS" : "FAIL");
+    }
+
+    // 0-ULP split invariance for fused SwiGLU chain across M = 1..16.
+    {
+        constexpr int64_t kMaxSplitM = 16;
+        std::vector<uint16_t> h_x((size_t)(kMaxSplitM * K));
+        for (auto &v : h_x) v = f32_to_bf16(dist(rng));
+        GpuBuf<uint16_t> d_x((size_t)(kMaxSplitM * K)), d_h((size_t)(kMaxSplitM * I));
+        GpuBuf<uint16_t> d_y1((size_t)(kMaxSplitM * N_dn)), d_ym((size_t)(kMaxSplitM * N_dn));
+        GpuBuf<uint16_t> d_sx((size_t)(kMaxSplitM * K));
+        GpuBuf<float> d_sy((size_t)(kMaxSplitM * std::max(N_gu, N_dn)));
+        d_x.upload(h_x.data(), h_x.size());
+        for (int64_t m = 0; m < kMaxSplitM; ++m) {
+            linear_ht4_swiglu(d_x.ptr + m * K, w_gu, d_h.ptr, d_sx.ptr, d_sy.ptr, 1, Act::BF16, Act::BF16, stream,
+                              w_dn.su, true);
+            linear_ht4_from_rot(d_h.ptr, w_dn, d_y1.ptr + m * N_dn, d_sy.ptr, 1, Act::BF16, stream);
+        }
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<uint16_t> ref_y1((size_t)(kMaxSplitM * N_dn));
+        d_y1.download(ref_y1.data(), ref_y1.size());
+
+        int64_t bad_bits = 0;
+        for (int64_t M : {2, 5, 8, 9, 11, 13, 16}) {
+            linear_ht4_swiglu(d_x.ptr, w_gu, d_h.ptr, d_sx.ptr, d_sy.ptr, M, Act::BF16, Act::BF16, stream, w_dn.su,
+                              true);
+            linear_ht4_from_rot(d_h.ptr, w_dn, d_ym.ptr, d_sy.ptr, M, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<uint16_t> got((size_t)(M * N_dn));
+            d_ym.download(got.data(), got.size());
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (got[i] != ref_y1[i]) ++bad_bits;
+            }
+        }
+        if (bad_bits != 0) ok = false;
+        std::printf("[VERIFY] linear_ht4_swiglu 0-ULP split invariance (M=1 vs M=2..16): %lld mismatches -> %s\n",
+                    (long long)bad_bits, bad_bits == 0 ? "PASS" : "FAIL");
     }
     return ok;
 }
@@ -601,6 +668,74 @@ bool verify_moe_ht4(hipStream_t stream) {
         if (!pass) ok = false;
         std::printf("[VERIFY] moe_ht4_%-7s M=%-3lld: rel_sv_sh=%.6f rel_sv_exp=%.6f err=%u -> %s\n",
                     grouped ? "grouped" : "decode", (long long)M, r_sh, r_exp, h_err[0], pass ? "PASS" : "FAIL");
+    }
+
+    // 0-ULP split invariance for moe_ht4_decode across M = 1 vs M = 4, 8 (both sv_shared and sv_exp).
+    {
+        constexpr int64_t kMaxSplitM = 8;
+        const int64_t S = kMaxSplitM * A;
+        std::vector<uint16_t> h_x((size_t)(kMaxSplitM * K));
+        for (auto &v : h_x) v = f32_to_bf16(dist(rng));
+        std::vector<int32_t> h_ids((size_t)S);
+        std::vector<float> h_coef((size_t)S);
+        for (int64_t m = 0; m < kMaxSplitM; ++m) {
+            for (int64_t a = 0; a < A; ++a) {
+                h_ids[(size_t)(m * A + a)] = (int32_t)(rng() % (uint32_t)E);
+                h_coef[(size_t)(m * A + a)] = 0.25f * (float)(a + 1);
+            }
+        }
+        GpuBuf<uint16_t> d_x((size_t)(kMaxSplitM * K)), d_hrot((size_t)(S * I)), d_sx((size_t)(S * K));
+        GpuBuf<uint16_t> d_y_sh1((size_t)(kMaxSplitM * N_dn)), d_y_exp1((size_t)(kMaxSplitM * N_dn));
+        GpuBuf<uint16_t> d_y_shm((size_t)(kMaxSplitM * N_dn)), d_y_expm((size_t)(kMaxSplitM * N_dn));
+        GpuBuf<int32_t> d_ids((size_t)S);
+        GpuBuf<float> d_coef((size_t)S), d_sy((size_t)(S * std::max(N_gu, N_dn)));
+        GpuBuf<uint32_t> d_err(3);
+        STRIX_HIP_CHECK(hipMemset(d_err.ptr, 0, 3 * sizeof(uint32_t)));
+        d_x.upload(h_x.data(), h_x.size());
+        d_ids.upload(h_ids.data(), h_ids.size());
+        d_coef.upload(h_coef.data(), h_coef.size());
+
+        for (int64_t m = 0; m < kMaxSplitM; ++m) {
+            linear_ht4_experts_gather_swiglu(d_x.ptr + m * K, w_gu, d_ids.ptr + m * A, 1, A, d_hrot.ptr, d_sx.ptr,
+                                             d_sy.ptr, Act::BF16, d_err.ptr, stream, w_dn_sh.su, w_dn_sh.su_per_expert,
+                                             true);
+            linear_ht4_experts_combine(d_hrot.ptr, w_dn_sh, d_ids.ptr + m * A, d_coef.ptr + m * A, 1, A,
+                                       d_y_sh1.ptr + m * N_dn, nullptr, d_sy.ptr, Act::BF16, d_err.ptr, stream, true);
+            linear_ht4_experts_combine(d_hrot.ptr, w_dn_exp, d_ids.ptr + m * A, d_coef.ptr + m * A, 1, A,
+                                       d_y_exp1.ptr + m * N_dn, nullptr, d_sy.ptr, Act::BF16, d_err.ptr, stream, true);
+        }
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+        uint32_t h_err[3] = {1, 1, 1};
+        d_err.download(h_err, 3);
+        if (h_err[0] != 0) ok = false;
+
+        std::vector<uint16_t> ref_sh((size_t)(kMaxSplitM * N_dn)), ref_exp((size_t)(kMaxSplitM * N_dn));
+        d_y_sh1.download(ref_sh.data(), ref_sh.size());
+        d_y_exp1.download(ref_exp.data(), ref_exp.size());
+
+        int64_t bad_bits = 0;
+        for (int64_t M : {4, 8}) {
+            linear_ht4_experts_gather_swiglu(d_x.ptr, w_gu, d_ids.ptr, M, A, d_hrot.ptr, d_sx.ptr, d_sy.ptr,
+                                             Act::BF16, d_err.ptr, stream, w_dn_sh.su, w_dn_sh.su_per_expert, true);
+            linear_ht4_experts_combine(d_hrot.ptr, w_dn_sh, d_ids.ptr, d_coef.ptr, M, A, d_y_shm.ptr, nullptr,
+                                       d_sy.ptr, Act::BF16, d_err.ptr, stream, true);
+            linear_ht4_experts_combine(d_hrot.ptr, w_dn_exp, d_ids.ptr, d_coef.ptr, M, A, d_y_expm.ptr, nullptr,
+                                       d_sy.ptr, Act::BF16, d_err.ptr, stream, true);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+            d_err.download(h_err, 3);
+            if (h_err[0] != 0) ok = false;
+
+            std::vector<uint16_t> got_sh((size_t)(M * N_dn)), got_exp((size_t)(M * N_dn));
+            d_y_shm.download(got_sh.data(), got_sh.size());
+            d_y_expm.download(got_exp.data(), got_exp.size());
+            for (size_t i = 0; i < got_sh.size(); ++i) {
+                if (got_sh[i] != ref_sh[i]) ++bad_bits;
+                if (got_exp[i] != ref_exp[i]) ++bad_bits;
+            }
+        }
+        if (bad_bits != 0) ok = false;
+        std::printf("[VERIFY] moe_ht4_decode 0-ULP split invariance (M=1 vs M=4,8): %lld mismatches -> %s\n",
+                    (long long)bad_bits, bad_bits == 0 ? "PASS" : "FAIL");
     }
 
     // Invalid expert id bounds + NaN verification

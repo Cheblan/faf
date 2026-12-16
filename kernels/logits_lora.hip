@@ -4,7 +4,6 @@
 #include "common/hip_check.hpp"
 #include "kernels/logits_lora_math.hpp"
 
-#include <algorithm>
 #include <climits>
 #include <cmath>
 
@@ -13,22 +12,35 @@ namespace strix::kernels {
 namespace {
 
 constexpr int kThreads = 256;
-constexpr int64_t kMaxZ = 8192;  // z values one launch keeps in LDS (32 KiB): its rows x rank
+constexpr int kRowTile = 8;  // logits rows accumulated per pass over B^T
 
-// One thread per token id, a loop over the launch's logits rows: a workgroup reads its 256 rows of B from memory
-// once (rank x 2 bytes each) and from cache for every further row. z of the launch's rows is staged in LDS.
+// One thread per token id. B^T (rank-major) is read once per tile: row j of it is 256 consecutive ids, so a
+// workgroup's read is coalesced and no id's row is fetched twice for the tile's rows. Every row keeps the exact
+// fma chain of logits_lora_math::add - j ascending, acc from 0.f, then fmaf(scale, acc, logit) - so the delta is
+// bit-identical to the [ids, rank] path's, whatever the tile split.
 __global__ void __launch_bounds__(kThreads)
-    lora_kernel(float *__restrict__ logits, int64_t ld, int64_t n, const uint16_t *__restrict__ b,
-                const float *__restrict__ z, int rows, int rank, float scale) {
-    extern __shared__ float s_z[];  // [rows, rank]
-    for (int i = (int)threadIdx.x; i < rows * rank; i += kThreads) s_z[i] = z[i];
-    __syncthreads();
+    lora_kernel(float *__restrict__ logits, int64_t ld, int64_t n, const uint16_t *__restrict__ b_t,
+                int64_t b_t_ld, const float *__restrict__ z, int64_t rows, int rank, float scale) {
     const int64_t id = (int64_t)blockIdx.x * kThreads + threadIdx.x;
     if (id >= n) return;
-    const uint16_t *b_row = b + id * rank;
-    for (int t = 0; t < rows; ++t) {
-        float *p = logits + (int64_t)t * ld + id;
-        *p = logits_lora_math::add(*p, b_row, s_z + t * rank, rank, scale);
+    for (int64_t r0 = 0; r0 < rows; r0 += kRowTile) {
+        const int nr = (int)((rows - r0) < kRowTile ? (rows - r0) : kRowTile);
+        float acc[kRowTile];
+#pragma unroll
+        for (int t = 0; t < kRowTile; ++t) acc[t] = 0.f;
+        const float *zr = z + r0 * (int64_t)rank;
+        for (int j = 0; j < rank; ++j) {
+            const float bj = bf16_bits_to_f32(b_t[(int64_t)j * b_t_ld + id]);
+#pragma unroll
+            for (int t = 0; t < kRowTile; ++t)
+                if (t < nr) acc[t] = fmaf(bj, zr[(int64_t)t * rank + j], acc[t]);
+        }
+#pragma unroll
+        for (int t = 0; t < kRowTile; ++t)
+            if (t < nr) {
+                float *p = logits + (r0 + t) * ld + id;
+                *p = fmaf(scale, acc[t], *p);
+            }
     }
 }
 
@@ -36,22 +48,20 @@ __global__ void __launch_bounds__(kThreads)
 
 void logits_lora(float *logits, int64_t rows, int64_t ld, int64_t n, const LogitsLora &l, hipStream_t stream) {
     const char *fn = "kernels::logits_lora";
-    STRIX_CHECK(logits != nullptr && l.b != nullptr && l.z != nullptr, fn, ": logits ", (const void *)logits, ", B ",
-                (const void *)l.b, ", z ", (const void *)l.z, ", expected all non-null");
+    STRIX_CHECK(logits != nullptr && l.b != nullptr && l.b_t != nullptr && l.z != nullptr, fn, ": logits ",
+                (const void *)logits, ", B ", (const void *)l.b, ", B^T ", (const void *)l.b_t, ", z ", (const void *)l.z,
+                ", expected all non-null");
     STRIX_CHECK(rows >= 1 && rows <= INT32_MAX, fn, ": rows = ", rows, ", expected 1..", INT32_MAX);
     STRIX_CHECK(ld >= 1 && ld <= INT32_MAX, fn, ": ld = ", ld, ", expected 1..", INT32_MAX);
     STRIX_CHECK(n >= 1 && n <= ld, fn, ": n = ", n, " ids, expected 1..ld = ", ld);
+    STRIX_CHECK(l.b_t_ld >= n, fn, ": B^T stride ", l.b_t_ld, " < ", n, " ids");
     STRIX_CHECK(l.rank >= 1 && l.rank <= kLogitsLoraMaxRank, fn, ": rank = ", l.rank, ", expected 1..",
                 kLogitsLoraMaxRank);
     STRIX_CHECK(std::isfinite(l.scale), fn, ": non-finite scale ", l.scale);
-    const int64_t rows_per_launch = kMaxZ / l.rank;  // >= 32 at the largest rank
     const int64_t blocks = (n + kThreads - 1) / kThreads;
-    for (int64_t r0 = 0; r0 < rows; r0 += rows_per_launch) {
-        const int64_t nr = std::min(rows_per_launch, rows - r0);
-        lora_kernel<<<(unsigned)blocks, kThreads, (size_t)(nr * l.rank) * sizeof(float), stream>>>(
-            logits + r0 * ld, ld, n, l.b, l.z + r0 * l.rank, (int)nr, (int)l.rank, l.scale);
-        STRIX_HIP_CHECK_LAUNCH("logits_lora rows=", r0, "..", r0 + nr, " of ", rows, " n=", n, " rank=", l.rank);
-    }
+    lora_kernel<<<(unsigned)blocks, kThreads, 0, stream>>>(logits, ld, n, l.b_t, l.b_t_ld, l.z, rows, (int)l.rank,
+                                                          l.scale);
+    STRIX_HIP_CHECK_LAUNCH("logits_lora rows=", rows, " n=", n, " rank=", l.rank);
 }
 
 }  // namespace strix::kernels

@@ -38,7 +38,6 @@ namespace strix::kernels {
 void moe_router(const void *logits, int64_t ld, int64_t M, int64_t E, int64_t k, const void *shared_logit,
                 int64_t shared_ld, int32_t shared_id, int32_t *ids, float *coef, Act act, uint32_t *err,
                 hipStream_t stream);
-void check_router_error(const uint32_t *err, const char *what);
 // The same check on the 3 words already on the host (read back with the forward's one sync).
 void report_router_error(const uint32_t e[3], const char *what);
 

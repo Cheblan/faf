@@ -56,6 +56,14 @@ LmHeadLora synth(int64_t rank, int64_t d, int64_t vocab, float scale, float a_sd
     return l;
 }
 
+// lora_B [vocab, rank] -> [rank, vocab]: the whole-row delta's layout (kernels/logits_lora.hip).
+std::vector<uint16_t> transpose_b(const std::vector<uint16_t> &b, int64_t vocab, int64_t rank) {
+    std::vector<uint16_t> bt((size_t)(rank * vocab));
+    for (int64_t id = 0; id < vocab; ++id)
+        for (int64_t j = 0; j < rank; ++j) bt[(size_t)(j * vocab + id)] = b[(size_t)(id * rank + j)];
+    return bt;
+}
+
 // kernels::logits_lora against lm_head_lora_add_reference, bit for bit (the same fma chain), over the launch
 // shapes: one row, the serving maximum, a rank that splits the rows over several launches, ids short of the row.
 void test_rows(hipStream_t stream) {
@@ -75,7 +83,9 @@ void test_rows(hipStream_t stream) {
         auto d_logits = DeviceBuffer<float>::from_host(logits, "test_logits");
         auto d_z = DeviceBuffer<float>::from_host(z, "test_z");
         auto d_b = DeviceBuffer<uint16_t>::from_host(l.b_bf16, "test_b");
-        kernels::logits_lora(d_logits.get(), c.rows, c.ld, c.n, {d_b.get(), d_z.get(), c.rank, c.scale}, stream);
+        auto d_bt = DeviceBuffer<uint16_t>::from_host(transpose_b(l.b_bf16, c.n, c.rank), "test_b_t");
+        kernels::logits_lora(d_logits.get(), c.rows, c.ld, c.n,
+                             {d_b.get(), d_bt.get(), c.n, d_z.get(), c.rank, c.scale}, stream);
         const std::vector<float> got = read_back(d_logits.get(), logits.size(), stream);
         std::vector<float> want = logits;
         strix::lm_head_lora_add_reference(l, z.data(), c.rows, want.data(), c.ld, c.n);
@@ -158,9 +168,10 @@ void test_two_stage(hipStream_t stream) {
             l.b_bf16[(size_t)(id * rank + j)] = strix::f32_to_bf16_bits(id % 2 == 0 && j == id % rank ? -4.0f : 0.0f);
     auto d_a = DeviceBuffer<uint16_t>::from_host(l.a_bf16, "test_a");
     auto d_b = DeviceBuffer<uint16_t>::from_host(l.b_bf16, "test_b");
+    auto d_bt = DeviceBuffer<uint16_t>::from_host(transpose_b(l.b_bf16, N, rank), "test_b_t");
     DeviceBuffer<float> d_z((size_t)(T * rank), "test_z");
     kernels::linear_bf16w(d_x.get(), d_a.get(), d_z.get(), T, rank, K, kernels::Act::BF16, kernels::Act::F32, stream);
-    const kernels::LogitsLora ll{d_b.get(), d_z.get(), rank, l.scale};
+    const kernels::LogitsLora ll{d_b.get(), d_bt.get(), N, d_z.get(), rank, l.scale};
 
     // The full rows: plain, then with the delta - which must be the host reference's, given the device's z.
     DeviceBuffer<float> d_logits((size_t)(T * N), "test_logits");
@@ -211,7 +222,7 @@ void test_two_stage(hipStream_t stream) {
     std::vector<float> z_nan = z;
     z_nan[0] = std::nanf("");
     auto d_z_nan = DeviceBuffer<float>::from_host(z_nan, "test_z_nan");
-    const kernels::LogitsLora ll_nan{d_b.get(), d_z_nan.get(), rank, l.scale};
+    const kernels::LogitsLora ll_nan{d_b.get(), d_bt.get(), N, d_z_nan.get(), rank, l.scale};
     kernels::draft2s_forward(d_x.get(), params, T, N, nullptr, nullptr, nullptr, nullptr, nullptr, d_2s.get(),
                              d_nan.get(), nullptr, d_ws.get(), ws_bytes, stream, &ll_nan);
     const auto nan2 = read_back(d_nan.get(), (size_t)T, stream);
@@ -220,12 +231,61 @@ void test_two_stage(hipStream_t stream) {
                 "NaN)\n", kTop, (long long)T, (long long)changed);
 }
 
+// The served shape (248,320 ids x rank 29) at the verify depths: milliseconds per launch and the DRAM the launch
+// must move (B^T once + the rows' read-modify-write). Run: test_logits_lora bench
+void bench_rows(hipStream_t stream) {
+    constexpr int64_t N = 248320, rank = 29;
+    constexpr int kReps = 200;
+    std::mt19937_64 rng(99);
+    const LmHeadLora l = synth(rank, 1, N, 1.0f, 1.0f, rng);
+    auto d_bt = DeviceBuffer<uint16_t>::from_host(transpose_b(l.b_bf16, N, rank), "bench_b_t");
+    auto d_b = DeviceBuffer<uint16_t>::from_host(l.b_bf16, "bench_b");
+    std::vector<float> z((size_t)(24 * rank), 0.5f);
+    auto d_z = DeviceBuffer<float>::from_host(z, "bench_z");
+    std::printf("  %-6s %-11s %-10s %-10s %-12s %-9s\n", "rows", "ms/launch", "MB moved", "GB/s", "MB (old B)", "speedup");
+    for (const int64_t rows : {(int64_t)1, (int64_t)4, (int64_t)8, (int64_t)24}) {
+        auto d_logits = DeviceBuffer<float>((size_t)(rows * N), "bench_logits");
+        STRIX_HIP_CHECK(hipMemsetAsync(d_logits.get(), 0, (size_t)(rows * N) * 4, stream), "bench memset");
+        const kernels::LogitsLora ll{d_b.get(), d_bt.get(), N, d_z.get(), rank, l.scale};
+        for (int i = 0; i < 20; ++i) kernels::logits_lora(d_logits.get(), rows, N, N, ll, stream);
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream), "bench warmup");
+        hipEvent_t t0, t1;
+        STRIX_HIP_CHECK(hipEventCreate(&t0), "event");
+        STRIX_HIP_CHECK(hipEventCreate(&t1), "event");
+        STRIX_HIP_CHECK(hipEventRecord(t0, stream), "record");
+        for (int i = 0; i < kReps; ++i) kernels::logits_lora(d_logits.get(), rows, N, N, ll, stream);
+        STRIX_HIP_CHECK(hipEventRecord(t1, stream), "record");
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream), "bench sync");
+        float ms = 0.0f;
+        STRIX_HIP_CHECK(hipEventElapsedTime(&ms, t0, t1), "elapsed");
+        ms /= (float)kReps;
+        // B^T is read once per tile (kRowTile = 8 rows), so 24 rows cross it three times.
+        const int64_t tiles = (rows + 7) / 8;
+        const double b_t_mb = (double)(rank * N) * 2 / 1e6;
+        const double rows_mb = (double)(rows * N) * 8 / 1e6;  // read + write of the delta's rows
+        const double new_mb = (double)tiles * b_t_mb + rows_mb;
+        const double old_mb = (double)rows * b_t_mb + rows_mb;
+        const double old_ms = old_mb / 75.0;  // the [ids, rank] kernel's measured 75 GB/s (its B row is re-read per row)
+        std::printf("  %-6lld %-11.3f %-10.1f %-10.1f %-12.1f %-9.1fx\n", (long long)rows, ms, new_mb,
+                    new_mb / ms, old_mb, old_ms / ms);
+        STRIX_HIP_CHECK(hipEventDestroy(t0), "destroy");
+        STRIX_HIP_CHECK(hipEventDestroy(t1), "destroy");
+    }
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "bench end");
+}
+
 }  // namespace
 
-int main() {
-    std::printf("Running LM-head LoRA GPU tests...\n");
+int main(int argc, char **argv) {
     hipStream_t stream = nullptr;
     STRIX_HIP_CHECK(hipStreamCreate(&stream), "stream create");
+    if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {
+        std::printf("LM-head LoRA whole-row bench (%lld ids, rank 29)...\n", (long long)248320);
+        bench_rows(stream);
+        STRIX_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
+        return 0;
+    }
+    std::printf("Running LM-head LoRA GPU tests...\n");
     test_rows(stream);
     test_z(stream);
     test_two_stage(stream);

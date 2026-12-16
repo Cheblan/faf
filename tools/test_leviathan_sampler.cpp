@@ -8,12 +8,15 @@
 #include "serve/responses_api.hpp"
 #include "serve/sampler.hpp"
 #include "serve/seq_backend.hpp"
+#include "serve/unicode.hpp"
+#include "tools/test_support.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <thread>
@@ -154,27 +157,14 @@ std::vector<int32_t> ids_from(int64_t n, int32_t base) {
     return id;
 }
 
-class MixedDraftMockBackend final : public strix::LmBackend {
+class MixedDraftMockBackend final : public strix::test_support::StubLmBackend {
 public:
     explicit MixedDraftMockBackend(int n) : n_(n) {}
     int64_t capacity() const override { return 1024; }
-    int64_t max_chunk() const override { return 512; }
-    int64_t logits_row() const override { return 16; }
     std::string describe() const override { return "mixed_mock"; }
-    int64_t pos() const override { return 0; }
-    void reset() override {}
     bool has_mtp() const override { return true; }
     bool supports_draft_cands() const override { return true; }
     int n_seqs() const override { return n_; }
-
-    std::vector<float> forward(const std::vector<int32_t> &, bool) override { return {}; }
-    void save_snapshot(int) override {}
-    int64_t snapshot_pos(int) const override { return -1; }
-    bool can_restore_snapshot(int) const override { return false; }
-    void restore_snapshot(int) override {}
-    void export_snapshot(int, strix::HostBuffer &, int64_t) override {}
-    uint64_t snapshot_bytes(int, int64_t) const override { return 0; }
-    void import_state(const strix::HostBuffer &, int64_t, int64_t) override {}
     std::string state_fingerprint() const override { return "mixed_mock"; }
 
     std::vector<strix::Top2> forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) override {
@@ -213,6 +203,35 @@ private:
 }  // namespace
 
 int main() {
+    // Full-row guards report the original argmax, including ties, before masking every banned id.
+    {
+        const float inf = std::numeric_limits<float>::infinity();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const auto check = [&](std::vector<float> row, std::vector<int32_t> ids) {
+            const auto n = row.size();
+            auto rows = LogitRows::from_full(std::vector<float>(2 * n, 7.0f), n);
+            std::copy(row.begin(), row.end(), rows.full.begin() + n);
+            auto expected = rows.full;
+            const int32_t best = (int32_t)(std::max_element(row.begin(), row.end()) - row.begin());
+            for (int32_t id : ids) expected[n + id] = -inf;
+            const bool hit = std::find(ids.begin(), ids.end(), best) != ids.end();
+            STRIX_CHECK(strix::ban_tokens(rows, 1, ids) == hit, "ban_tokens: wrong top flag");
+            STRIX_CHECK(std::memcmp(rows.full.data(), expected.data(), expected.size() * sizeof(float)) == 0,
+                        "ban_tokens: changed row bytes");
+        };
+        check({1}, {0});
+        check({1, 3, 3, 3}, {3, 1, 1});
+        check({1, 3, 3, 3}, {3, 2});
+        check({-inf, -inf}, {1});
+        check({-0.0f, 0.0f, -inf}, {2, 0});
+        check({1, inf, 3, inf}, {3, 2});
+        check({1, 2, inf}, {0, 1});
+        check({nan, 3, 4}, {0});
+        check({nan, 3, 4}, {2});
+        check({1, nan, 3}, {1, 2});
+        check({1, nan, 3}, {1});
+        std::printf("%-28s ok\n", "full-row ban_tokens");
+    }
     // 1. Peaked target, flat draft: most drafts accepted; output = p.
     run_scenario({"peaked target / flat draft", ramp(kCands, 20.0, 1.5), ids_from(kCands, 100),
                   ramp(kCands, 12.0, 0.4), ids_from(kCands, 100), 1.0, 0.7, 20, 0.95});
@@ -481,6 +500,55 @@ int main() {
         STRIX_CHECK(std::abs(psum - 1.0) < 1e-5, "masked compute_logprob probabilities must sum to 1.0");
         std::printf("%-28s ok (lp1=%.4f)\n", "compute_logprob", lp0.logprob);
     }
+    // Compare against an explicitly penalized second row. Cross a 64-logit block and leave NaNs in padding.
+    {
+        constexpr int n = 131, stride = 136;
+        SamplingParams sp;
+        sp.temperature = 0;
+        sp.presence_penalty = 0.5;
+        sp.frequency_penalty = 0.25;
+        sp.repetition_penalty = 2;
+        Sampler s(sp, n);
+        for (int id : {-1, 0, 0, 64, 65, 130, n}) s.observe(id);
+        std::vector<float> raw(2 * stride, std::numeric_limits<float>::quiet_NaN());
+        std::fill_n(raw.begin() + stride, n, -std::numeric_limits<float>::infinity());
+        raw[stride] = 6;
+        raw[stride + 64] = -1;
+        raw[stride + 80] = 2;
+        raw[stride + 130] = 4;
+        const auto rows = LogitRows::from_full(raw, stride);
+        auto adjusted = rows;
+        adjusted.full[stride] = 2;  // ties id 80
+        adjusted.full[stride + 64] = -2.75f;
+        adjusted.full[stride + 130] = 1.25f;
+        const Sampler ref(SamplingParams{}, n);
+        auto check = [&](const LogitRows &expected) {
+            for (int k : {0, 2, 5}) {
+                const auto a = s.compute_logprob(rows, 1, 64, k);
+                const auto b = ref.compute_logprob(expected, 1, 64, k);
+                STRIX_CHECK(a.logprob == b.logprob && a.top.size() == b.top.size(), "chosen logprob / top size");
+                for (size_t i = 0; i < a.top.size(); ++i)
+                    STRIX_CHECK(a.top[i].id == b.top[i].id && a.top[i].logprob == b.top[i].logprob,
+                                "top logprob mismatch at ", i);
+            }
+        };
+        check(adjusted);
+        STRIX_CHECK(s.sample(rows, 1) == 0, "greedy must keep the lower id on a penalty tie");
+        // Reuse sample()'s scratch for a different row and history, then return to the original row.
+        auto other = rows;
+        other.full[stride + 80] = 4;
+        s.observe(80);
+        const Sampler &reader = s;
+        const auto fresh = reader.compute_logprob(other, 1, 80, 1);
+        const auto reused = s.compute_logprob(other, 1, 80, 1);
+        STRIX_CHECK(reused.logprob == fresh.logprob && reused.top.size() == 1 && reused.top[0].id == 0,
+                    "logprobs must refresh both logits and penalties");
+        adjusted.full[stride + 80] = 0.25f;
+        check(adjusted);
+        s.reset_history();
+        check(rows);
+        STRIX_CHECK(rows.full[stride] == 6 && rows.full[stride + 64] == -1, "input row modified");
+    }
     // 18. OpenAI & Responses API parsing for logprobs, top_logprobs, min_p, n, echo, stream_options.
     {
         SamplingParams def;
@@ -601,14 +669,147 @@ int main() {
                     "oversized ResponseStore::put must not wipe existing entries");
         std::printf("%-28s ok\n", "ResponseStore erase");
     }
-    // 20. Strict UTF-8 sanitization in utf8_safe_token.
+    // 20. Strict UTF-8 sanitization in unicode::replace_invalid_utf8.
     {
         const std::string rep = "\xEF\xBF\xBD";
-        STRIX_CHECK(strix::utf8_safe_token("Привет🚀") == "Привет🚀", "valid UTF-8 preserved");
-        STRIX_CHECK(strix::utf8_safe_token("\xC0\x80") == rep + rep, "overlong rejected");
-        STRIX_CHECK(strix::utf8_safe_token("\xED\xA0\x80") == rep + rep + rep, "surrogate rejected");
-        STRIX_CHECK(strix::utf8_safe_token("\xF5\x80\x80\x80") == rep + rep + rep + rep, ">U+10FFFF rejected");
-        std::printf("%-28s ok\n", "utf8_safe_token strict");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("Привет🚀") == "Привет🚀", "valid UTF-8 preserved");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xC0\x80") == rep + rep, "overlong rejected");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xED\xA0\x80") == rep + rep + rep, "surrogate rejected");
+        STRIX_CHECK(strix::unicode::replace_invalid_utf8("\xF5\x80\x80\x80") == rep + rep + rep + rep, ">U+10FFFF rejected");
+        std::printf("%-28s ok\n", "replace_invalid_utf8 strict");
+    }
+    // 21. /v1/completions EOS logprobs emission and text_logprobs_json special-token keys.
+    {
+        strix::test_support::TempDir tmp("leviathan", "eos_lp");
+        const std::string tok_path = strix::test_support::write_synthetic_tokenizer("leviathan_eos_lp");
+        const strix::Tokenizer tok(tok_path);
+        const int32_t eot_id = tok.id_of("<|endoftext|>");
+        const int32_t im_end_id = tok.id_of("<|im_end|>");
+        const int32_t ok_id = tok.encode("ok")[0];
+
+        std::vector<strix::TokenLogprob> lps(1);
+        lps[0].id = im_end_id;
+        lps[0].logprob = -0.1f;
+        lps[0].top = {{im_end_id, -0.1f}, {eot_id, -2.5f}, {ok_id, -3.0f}};
+        int64_t off = 0;
+        const auto j = strix::text_logprobs_json(lps, tok, off);
+        STRIX_CHECK(j.find("tokens")->as_array("t")[0].as_string("s") == "<|im_end|>",
+                    "text_logprobs_json must preserve <|im_end|>");
+        const auto *top0 = j.find("top_logprobs")->as_array("tl")[0].find("<|endoftext|>");
+        STRIX_CHECK(top0 && std::abs(top0->as_double("eot") - (-2.5)) < 1e-4,
+                    "text_logprobs_json top_logprobs must preserve <|endoftext|>");
+
+        class EosBackend final : public strix::test_support::StubLmBackend {
+        public:
+            explicit EosBackend(int32_t vocab, int32_t pick) : vocab_(vocab), pick_(pick) {}
+            int64_t logits_row() const override { return vocab_; }
+            std::vector<float> forward(const std::vector<int32_t> &, bool) override {
+                std::vector<float> l((size_t)vocab_, -10.0f);
+                l[(size_t)pick_] = 5.0f;
+                return l;
+            }
+        private:
+            int32_t vocab_, pick_;
+        };
+        EosBackend be(tok.size(), im_end_id);
+        strix::Engine::Options opts;
+        strix::Engine eng(be, tok, opts);
+        strix::GenerationRequest req;
+        req.prompt = {ok_id};
+        req.max_tokens = 1;
+        req.sampling.temperature = 0.0;
+        req.parser.thinking = false;
+        req.parser.trim_ws = false;
+        req.logprobs = true;
+        req.top_logprobs = 5;
+        req.raw_completion = true;
+        struct TestSink final : strix::GenerationSink {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+            strix::GenerationResult res;
+            std::vector<strix::OutputEvent> evs;
+            void on_start() override {}
+            void on_events(std::vector<strix::OutputEvent> &e) override {
+                std::lock_guard<std::mutex> lk(mu);
+                evs.insert(evs.end(), e.begin(), e.end());
+            }
+            void on_done(const strix::GenerationResult &r) override {
+                std::lock_guard<std::mutex> lk(mu);
+                res = r;
+                done = true;
+                cv.notify_all();
+            }
+            bool cancelled() override { return false; }
+        };
+        auto sink = std::make_shared<TestSink>();
+        eng.submit(std::move(req), sink);
+        std::vector<strix::TokenLogprob> got_lps;
+        std::string got_text;
+        {
+            std::unique_lock<std::mutex> lk(sink->mu);
+            STRIX_CHECK(sink->cv.wait_for(lk, std::chrono::seconds(5), [&] { return sink->done; }),
+                        "EOS completion timed out");
+            STRIX_CHECK(sink->res.finish_reason == "stop", "expected stop finish_reason");
+            for (const auto &ev : sink->evs) {
+                if (ev.is_text()) {
+                    got_text += ev.text;
+                    got_lps.insert(got_lps.end(), ev.logprobs.begin(), ev.logprobs.end());
+                }
+            }
+        }
+        STRIX_CHECK(got_text.empty() && got_lps.size() == 1 && got_lps[0].id == im_end_id &&
+                        got_lps[0].top.size() == 5 && got_lps[0].top[0].id == im_end_id,
+                    "raw_completion must emit EOS logprobs even when text is empty");
+
+        // Sub-case: user stop string ("END") stripped from text must not emit logprob for the stop token.
+        class StopStrBackend final : public strix::test_support::StubLmBackend {
+        public:
+            StopStrBackend(int32_t vocab, int32_t t0, int32_t t1) : vocab_(vocab), t0_(t0), t1_(t1) {}
+            int64_t logits_row() const override { return vocab_; }
+            std::vector<float> forward(const std::vector<int32_t> &, bool) override {
+                std::vector<float> l((size_t)vocab_, -10.0f);
+                l[(size_t)(step_++ == 0 ? t0_ : t1_)] = 5.0f;
+                return l;
+            }
+        private:
+            int32_t vocab_, t0_, t1_;
+            int step_ = 0;
+        };
+        const std::vector<int32_t> bang_ids = tok.encode("!");
+        STRIX_CHECK(bang_ids.size() == 1, "synthetic tokenizer '!' must be 1 token");
+        StopStrBackend sbe(tok.size(), ok_id, bang_ids[0]);
+        strix::Engine seng(sbe, tok, opts);
+        strix::GenerationRequest sreq;
+        sreq.prompt = {ok_id};
+        sreq.max_tokens = 4;
+        sreq.sampling.temperature = 0.0;
+        sreq.parser.thinking = false;
+        sreq.parser.trim_ws = false;
+        sreq.parser.stop = {"!"};
+        sreq.logprobs = true;
+        sreq.top_logprobs = 5;
+        sreq.raw_completion = true;
+        auto ssink = std::make_shared<TestSink>();
+        seng.submit(std::move(sreq), ssink);
+        std::vector<strix::TokenLogprob> s_lps;
+        std::string s_text;
+        {
+            std::unique_lock<std::mutex> lk(ssink->mu);
+            STRIX_CHECK(ssink->cv.wait_for(lk, std::chrono::seconds(5), [&] { return ssink->done; }),
+                        "stop-string completion timed out");
+            STRIX_CHECK(ssink->res.finish_reason == "stop", "expected stop finish_reason on stop string");
+            for (const auto &ev : ssink->evs) {
+                if (ev.is_text()) {
+                    s_text += ev.text;
+                    s_lps.insert(s_lps.end(), ev.logprobs.begin(), ev.logprobs.end());
+                }
+            }
+        }
+        STRIX_CHECK(s_text == tok.decode({ok_id}) && s_lps.size() == 1 && s_lps[0].id == ok_id,
+                    "stop-string token must not emit logprob when stripped from text (got text='", s_text,
+                    "', lps=", s_lps.size(), ")");
+        std::printf("%-28s ok\n", "EOS completion logprobs");
     }
     std::printf("test_leviathan_sampler: all pass\n");
     return 0;

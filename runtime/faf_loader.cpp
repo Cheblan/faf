@@ -24,12 +24,6 @@ namespace {
 
 constexpr size_t kStageBytes = 256ull << 20;
 
-std::string shape_str(const std::vector<int64_t> &s) {
-    std::string r = "[";
-    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
-    return r + "]";
-}
-
 // n bytes at file offset off into dst, split over `threads` concurrent preads (NVMe queue depth).
 void pread_parallel(int fd, void *dst, size_t n, uint64_t off, int threads, const std::string &path) {
     std::vector<std::thread> pool;
@@ -201,8 +195,8 @@ const FafTensor &FafDevice::tensor(const std::string &name, FafEncoding enc,
                                          const std::vector<int64_t> &shape) const {
     const FafTensor &t = file_->get(name);
     STRIX_CHECK(t.encoding == enc && t.shape == shape, "FafDevice: '", name, "' in '", file_->path(), "' is ",
-                faf_encoding_name(t.encoding), " ", shape_str(t.shape), ", expected ", faf_encoding_name(enc),
-                " ", shape_str(shape));
+                faf_encoding_name(t.encoding), " ", list_str(t.shape), ", expected ", faf_encoding_name(enc),
+                " ", list_str(shape));
     return t;
 }
 
@@ -223,28 +217,25 @@ const void *FafDevice::ptr(const FafTensor &t, FafRole role) const {
     return nullptr;
 }
 
+template <typename View, FafEncoding Enc>
+View faf_qview(const FafDevice &d, const std::string &name, const std::vector<int64_t> &shape) {
+    const FafTensor &t = d.tensor(name, Enc, shape);
+    return {static_cast<const uint8_t *>(d.ptr(t, FafRole::Q)),
+            static_cast<const uint16_t *>(d.ptr(t, FafRole::Scale)),
+            static_cast<const uint16_t *>(d.ptr(t, FafRole::Min)), shape[0], shape[1], t.group_size};
+}
+
 Q4DeviceView FafDevice::q4(const std::string &name, const std::vector<int64_t> &shape) const {
-    const FafTensor &t = tensor(name, FafEncoding::Q4RowMajor, shape);
-    return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)), static_cast<const uint16_t *>(ptr(t, FafRole::Scale)),
-            static_cast<const uint16_t *>(ptr(t, FafRole::Min)), shape[0], shape[1], t.group_size};
+    return faf_qview<Q4DeviceView, FafEncoding::Q4RowMajor>(*this, name, shape);
 }
-
 Q8DeviceView FafDevice::q8(const std::string &name, const std::vector<int64_t> &shape) const {
-    const FafTensor &t = tensor(name, FafEncoding::Q8RowMajor, shape);
-    return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)), static_cast<const uint16_t *>(ptr(t, FafRole::Scale)),
-            static_cast<const uint16_t *>(ptr(t, FafRole::Min)), shape[0], shape[1], t.group_size};
+    return faf_qview<Q8DeviceView, FafEncoding::Q8RowMajor>(*this, name, shape);
 }
-
 Q6DeviceView FafDevice::q6(const std::string &name, const std::vector<int64_t> &shape) const {
-    const FafTensor &t = tensor(name, FafEncoding::Q6RowMajor, shape);
-    return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)), static_cast<const uint16_t *>(ptr(t, FafRole::Scale)),
-            static_cast<const uint16_t *>(ptr(t, FafRole::Min)), shape[0], shape[1], t.group_size};
+    return faf_qview<Q6DeviceView, FafEncoding::Q6RowMajor>(*this, name, shape);
 }
-
 Q5DeviceView FafDevice::q5(const std::string &name, const std::vector<int64_t> &shape) const {
-    const FafTensor &t = tensor(name, FafEncoding::Q5RowMajor, shape);
-    return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)), static_cast<const uint16_t *>(ptr(t, FafRole::Scale)),
-            static_cast<const uint16_t *>(ptr(t, FafRole::Min)), shape[0], shape[1], t.group_size};
+    return faf_qview<Q5DeviceView, FafEncoding::Q5RowMajor>(*this, name, shape);
 }
 
 kernels::Ht4DeviceView FafDevice::ht4(const std::string &name, const std::vector<int64_t> &shape) const {
@@ -263,21 +254,16 @@ QWeightView FafDevice::qw(const std::string &name, const std::vector<int64_t> &s
         case FafEncoding::HT4: return qweight(ht4(name, shape));
         default:
             STRIX_FAIL("FafDevice: '", name, "' in '", file_->path(), "' is ", faf_encoding_name(t.encoding), " ",
-                       shape_str(t.shape),
-                       ", expected a dense projection: q4, q5, q6, q8 row-major or ht4 ", shape_str(shape));
+                       list_str(t.shape),
+                       ", expected a dense projection: q4, q5, q6, q8 row-major or ht4 ", list_str(shape));
     }
 }
 
 Q4ChunkMajorView FafDevice::q4_chunk_major(const std::string &name, const std::vector<int64_t> &shape) const {
-    const FafTensor &t = tensor(name, FafEncoding::Q4ChunkMajor, shape);
-    return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)), static_cast<const uint16_t *>(ptr(t, FafRole::Scale)),
-            static_cast<const uint16_t *>(ptr(t, FafRole::Min)), shape[0], shape[1], t.group_size};
+    return faf_qview<Q4ChunkMajorView, FafEncoding::Q4ChunkMajor>(*this, name, shape);
 }
-
 Q8ChunkMajorView FafDevice::q8_chunk_major(const std::string &name, const std::vector<int64_t> &shape) const {
-    const FafTensor &t = tensor(name, FafEncoding::Q8ChunkMajor, shape);
-    return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)), static_cast<const uint16_t *>(ptr(t, FafRole::Scale)),
-            static_cast<const uint16_t *>(ptr(t, FafRole::Min)), shape[0], shape[1], t.group_size};
+    return faf_qview<Q8ChunkMajorView, FafEncoding::Q8ChunkMajor>(*this, name, shape);
 }
 
 QChunkMajorView FafDevice::qw_chunk_major(const std::string &name, const std::vector<int64_t> &shape) const {
@@ -287,7 +273,7 @@ QChunkMajorView FafDevice::qw_chunk_major(const std::string &name, const std::ve
         case FafEncoding::Q8ChunkMajor: return qweight(q8_chunk_major(name, shape));
         default:
             STRIX_FAIL("FafDevice: '", name, "' in '", file_->path(), "' is ", faf_encoding_name(t.encoding), " ",
-                       shape_str(t.shape), ", expected q4 or q8 chunk-major ", shape_str(shape));
+                       list_str(t.shape), ", expected q4 or q8 chunk-major ", list_str(shape));
     }
 }
 

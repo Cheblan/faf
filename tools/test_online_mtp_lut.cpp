@@ -1,6 +1,7 @@
 #include "common/check.hpp"
 #include "serve/mtp_calib.hpp"
 #include "serve/seq_backend.hpp"
+#include "tools/test_support.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -112,15 +113,11 @@ void test_regimes_and_bins() {
     }
 }
 
-class MockLmBackend final : public strix::LmBackend {
+class MockLmBackend final : public strix::test_support::StubLmBackend {
 public:
     explicit MockLmBackend(int n) : n_(n) {}
     int64_t capacity() const override { return 1024; }
-    int64_t max_chunk() const override { return 512; }
-    int64_t logits_row() const override { return 16; }
     std::string describe() const override { return "mock"; }
-    int64_t pos() const override { return 0; }
-    void reset() override {}
     bool has_mtp() const override { return true; }
     int n_seqs() const override { return n_; }
 
@@ -137,15 +134,6 @@ public:
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits) override {
         (void)ids;
         return std::vector<float>((size_t)n_logits * 16, 0.0f);
-    }
-    void save_snapshot(int slot) override { (void)slot; }
-    int64_t snapshot_pos(int slot) const override { (void)slot; return -1; }
-    bool can_restore_snapshot(int slot) const override { (void)slot; return false; }
-    void restore_snapshot(int slot) override { (void)slot; }
-    void export_snapshot(int slot, strix::HostBuffer &out, int64_t from) override { (void)slot, (void)out, (void)from; }
-    uint64_t snapshot_bytes(int slot, int64_t from) const override { (void)slot, (void)from; return 0; }
-    void import_state(const strix::HostBuffer &state, int64_t n, int64_t from) override {
-        (void)state, (void)n, (void)from;
     }
     std::string state_fingerprint() const override { return "mock"; }
     Top2 forward_mtp_top2(int seq, int32_t token_id, int64_t step, float inv_T = 1.0f) override {
@@ -380,6 +368,51 @@ void test_option_value_and_seen_bins() {
     STRIX_CHECK(ev_half <= ev_low + 1e-6f, "option value must be monotone in P_cum");
 }
 
+void test_deep_steps_update() {
+    // Regression: the engine's observation array was sized kMtpMaxDraft (4), so update() never credited steps >= 4
+    // and their cells stayed on the cold prior, decaying P_cum far faster than the real acceptance. update()
+    // itself must cover the whole kMaxK range the LUT models.
+    OnlineMtpLut lut;
+    OnlineMtpLut::DraftObs obs[OnlineMtpLut::kMaxK];
+    for (int k = 0; k < OnlineMtpLut::kMaxK; ++k) obs[k] = {k, 10};
+
+    OnlineMtpLut::Cell pre[OnlineMtpLut::kMaxK];
+    for (int k = 0; k < OnlineMtpLut::kMaxK; ++k) pre[k] = lut.cell(1, k, 10);
+
+    constexpr int kAccepted = 12;  // steps 0..11 accepted, the chain cut before step 12
+    lut.update(1, obs, OnlineMtpLut::kMaxK, kAccepted, true);
+
+    for (int k = 0; k < kAccepted; ++k) {
+        const auto c = lut.cell(1, k, 10);
+        STRIX_CHECK(c.trials > pre[k].trials + 1e-3f, "step ", k, " trial not credited (", c.trials, " vs ",
+                    pre[k].trials, ")");
+        STRIX_CHECK(c.hits > pre[k].hits + 1e-3f, "step ", k, " hit not credited");
+    }
+    for (int k = kAccepted; k < OnlineMtpLut::kMaxK; ++k) {
+        const auto c = lut.cell(1, k, 10);
+        STRIX_CHECK(std::abs(c.trials - pre[k].trials) < 1e-6f && std::abs(c.hits - pre[k].hits) < 1e-6f,
+                    "censored step ", k, " must remain untouched");
+    }
+}
+
+void test_cold_step_not_locked() {
+    // A deep step starts with no seen mass: expected_option_value must use the optimistic fallback until kMinSeen
+    // observations, so one unlucky weak token on the first pass cannot pin the step forever (the gate breaks
+    // before observe_seen, so a doomed step never gathers more samples).
+    OnlineMtpLut lut;
+    const float tau = 14.0f, delta_verify = 5.0f, c_draft = 1.0f;
+    const float ev_cold = lut.expected_option_value(3, 9, 0.9f, tau, delta_verify);
+    STRIX_CHECK(ev_cold > c_draft, "cold step must use the optimistic fallback, got ", ev_cold);
+
+    lut.observe_seen(3, 9, 0);  // one weak sample, far below kMinSeen
+    const float ev_one = lut.expected_option_value(3, 9, 0.9f, tau, delta_verify);
+    STRIX_CHECK(ev_one > c_draft, "one weak observation locked the step, got ", ev_one);
+
+    for (int i = 0; i < 400; ++i) lut.observe_seen(3, 9, 0);  // now well past kMinSeen
+    const float ev_many = lut.expected_option_value(3, 9, 0.9f, tau, delta_verify);
+    STRIX_CHECK(ev_many < c_draft, "weak bins must take over after kMinSeen, got ", ev_many);
+}
+
 }  // namespace
 
 int main() {
@@ -392,6 +425,8 @@ int main() {
     test_calib_fingerprint_grouped_threshold();
     test_online_draft_temp_tuner();
     test_option_value_and_seen_bins();
+    test_deep_steps_update();
+    test_cold_step_not_locked();
     std::printf("PASS: test_online_mtp_lut\n");
     return 0;
 }

@@ -45,6 +45,7 @@ const char *placeholder(ConfigOption::Kind k) {
     case ConfigOption::Kind::PathOrOff: return "PATH|off";
     case ConfigOption::Kind::Text: return "TEXT";
     case ConfigOption::Kind::TextOrOff: return "TEXT|off";
+    case ConfigOption::Kind::AutoOnOff: return "auto|on|off";
     }
     return "?";
 }
@@ -103,6 +104,9 @@ void ServerSettings::validate(size_t i, const std::string &value, const std::str
     case ConfigOption::Kind::OnOff:
         STRIX_CHECK(value == "on" || value == "off", what, " = '", value, "'; expected on or off");
         break;
+    case ConfigOption::Kind::AutoOnOff:
+        STRIX_CHECK(value == "auto" || value == "on" || value == "off", what, " = '", value, "'; expected auto, on or off");
+        break;
     case ConfigOption::Kind::Path:
     case ConfigOption::Kind::PathOrOff:
     case ConfigOption::Kind::Text:
@@ -135,7 +139,7 @@ void ServerSettings::load_file(const std::string &raw_path) {
         size_t i = 0;
         while (i < options_.size() && options_[i].name != key) ++i;
         STRIX_CHECK(i < options_.size(), where, ": unknown key '", key, "'",
-                    key.rfind("--", 0) == 0 ? " (keys are flag names without --)" : "", "; see strix_server --help");
+                    key.rfind("--", 0) == 0 ? " (keys are flag names without --)" : "", "; see fastasfuck_server --help");
         const size_t target_i = options_[i].alias_for.empty() ? i : index(options_[i].alias_for, "load_file");
         STRIX_CHECK(seen_at[target_i].empty(), where, ": duplicate key '", key, "', already set on line ", seen_at[target_i]);
         STRIX_CHECK(!value.empty(), where, ": ", key, " has an empty value; expected ", placeholder(options_[target_i].kind));
@@ -171,7 +175,7 @@ void ServerSettings::load(const std::vector<std::string> &args) {
             continue;
         }
         STRIX_CHECK(k.rfind("--", 0) == 0 && k.size() > 2, "command line: '", k,
-                    "' where an option was expected (--name value); see strix_server --help");
+                    "' where an option was expected (--name value); see fastasfuck_server --help");
         STRIX_CHECK(a + 1 < args.size(), "command line: ", k, " has no value");
         const std::string &v = args[++a];
         const std::string name = k.substr(2);
@@ -185,7 +189,7 @@ void ServerSettings::load(const std::vector<std::string> &args) {
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
         size_t i = 0;
         while (i < options_.size() && options_[i].name != name) ++i;
-        STRIX_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see strix_server --help");
+        STRIX_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see fastasfuck_server --help");
         const size_t target_i = options_[i].alias_for.empty() ? i : index(options_[i].alias_for, "load");
         STRIX_CHECK(!flagged[target_i], "command line: ", k, " given twice (or '", options_[target_i].name, "' already set)");
         validate(target_i, v, "command line");
@@ -221,6 +225,14 @@ bool ServerSettings::on(const std::string &name) const {
     return settings_[i].value == "on";
 }
 
+bool ServerSettings::auto_on(const std::string &name, bool fallback) const {
+    const size_t i = index(name, "auto_on");
+    STRIX_CHECK(options_[i].kind == ConfigOption::Kind::AutoOnOff, "ServerSettings::auto_on: '", name,
+                "' isn't an auto|on|off option");
+    const std::string &v = settings_[i].value;
+    return v == "auto" ? fallback : v == "on";
+}
+
 const std::string &ServerSettings::text(const std::string &name) const {
     static const std::string none;
     const size_t i = index(name, "text");
@@ -253,7 +265,7 @@ std::string ServerSettings::usage(const std::string &program) const {
 
 std::string ServerSettings::render() const {
     std::ostringstream r;
-    r << "# strix_server effective settings; each line's source after the value\n";
+    r << "# fastasfuck_server effective settings; each line's source after the value\n";
     for (size_t i = 0; i < options_.size(); ++i) {
         if (!options_[i].alias_for.empty()) continue;
         r << options_[i].name << " = " << settings_[i].value << "  # " << settings_[i].source << '\n';
@@ -298,25 +310,15 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "conversations served at once, each its own state at the full capacity (one slot's state is ~8 GiB at 512k "
          "with 8-bit K/V); requests past them wait in arrival order. Startup refuses a count the memory doesn't hold, "
          "naming the one that fits"},
-        {"kv-generations", K::Int, 0, 4096, "0",
-         "K/V generations per slot (0 = auto: the most, up to 1024, that fit the slots and capacity under the 32 TiB "
-         "address-space ceiling - 1024 at 1-2 slots of 512k, fewer past that; startup logs the count): when a slot switches conversations, the finished one's K/V pages leave (parked "
-         "into the prompt cache, or released) and the next conversation maps at addresses the process never used "
-         "(one-use addresses: re-using a released address on this GPU reads wrong memory silently). Each switch "
-         "spends one slot generation and one parked generation; a conversation that continues in its slot spends "
-         "none. Near the last the session is rebuilt on the loaded model and the budget starts over (kv-renew-margin); "
-         "past it, the switch is refused cleanly and /metrics' generation gauges are at capacity. Address space, not RAM: "
-         "each generation takes one slot's K/V carve (~8.2 GiB at 512k q8) in every slot region and in the parked "
-         "region, so (total-slots + 1) x generations x the carve must fit in 32 TiB; an explicit count that doesn't "
-         "fails startup, naming the most that fit"},
-        {"kv-renew-margin", K::Int, 0, 1024, "0", "obsolete / ignored in flat KV"},
         {"rope-yarn-factor", K::Number, 1, 8, "1",
          "YaRN context extension: positions as trained (262144) x this; 1 = off (RoPE as trained). A change makes "
          "the prompt cache's entries from the other setting unusable (dropped at startup)"},
-        {"chunk", K::Int, 1, 16384, "4096", "prefill chunk in tokens; progress and cancellation are checked per chunk"},
+        {"chunk", K::Int, 1, 16384, "8192", "prefill chunk in tokens; progress and cancellation are checked per chunk"},
         {"chunk-shared", K::Int, 0, 16384, "1024",
          "prefill chunk in tokens while another slot is decoding (several slots): a slot's chunk holds the GPU, so the "
          "other slots' decode steps run only between chunks; 0 = always the full chunk"},
+        {"prefill-yield", K::Int, 1, 16, "2",
+         "number of decode verify batches between exclusive prefill chunks while other slots are decoding"},
         {"model-id", K::Text, 0, 0, server.model_id, "the model name the API reports"},
         {"model-aliases", K::TextOrOff, 0, 0, "off", "comma-separated model aliases for /v1/models (off = none)"},
         {"api-key", K::TextOrOff, 0, 0, "off", "optional bearer API key for authorization (off = open without auth)"},
@@ -338,9 +340,6 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "a cache write never leaves less than this many GiB free on the cache's filesystem"},
         {"prompt-cache-checkpoints", K::Int, 1, 1000, std::to_string(cache.checkpoints_per_chain),
          "prompt cache checkpoints kept per conversation"},
-        {"prompt-cache-points", K::Int, 0, 1000, std::to_string(cache.max_points),
-         "resume points kept in RAM (~0.11 GB each): a client that edits an old message resumes at the last message "
-         "boundary before the edit; 0 = none"},
         {"prompt-cache-delta-max-tokens", K::Int, 0, 1 << 24, std::to_string(cache.delta_max_tokens),
          "a turn is saved as a delta on the whole entry it extends while it adds at most this many tokens (and a "
          "quarter of the base); 0 = every entry whole"},
@@ -352,11 +351,9 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "prefill attention's P * V: exact (P as BF16 hi + lo) or fast (P as one BF16 term, as flash attention does)"},
         {"kv-cache", K::Text, 0, 0, "q8",
          "attention K/V cache: q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes) or bf16"},
-        {"kv-precommit", K::OnOff, 0, 0, "on",
-         "pre-commit and map the full capacity for every slot upfront at startup (eliminates mid-generation OOM and page-fault latency spikes)"},
         {"mtp", K::OnOff, 0, 0, "on", "MTP drafting"},
-        // MTP defaults: chained drafts at margin 1.5 with a 65536-id draft vocabulary, 7 drafts (reasons in
-        // deploy/strix-server.conf).
+        // MTP defaults: chained drafts at margin 1.5 with mtp-vocab-filter, 7 drafts (reasons in
+        // deploy/fastasfuck-server.conf).
         {"mtp-draft", K::Int, 1, 15, "7", "MTP: most drafts per verify (the head chained)"},
         {"suffix-draft", K::OnOff, 0, 0, "on",
          "suffix drafting: verify the continuation of the context's longest earlier repeat when the MTP head's first "
@@ -389,9 +386,10 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"mtp-bias", K::Number, -100.0, 100.0, "0.0", "MTP cost-gating sigmoid bias shift"},
         {"mtp-lut-step-penalty", K::Number, 0.0, 1.0, "0.015", "MTP cost-gating LUT step penalty deduction"},
         {"mtp-ema-decay", K::Number, 0.01, 1.0, "0.15", "MTP cost-gating Renewal-Reward EMA smoothing factor"},
-        {"mtp-vocab-filter", K::Text, 0, 0, "all",
-         "MTP draft vocabulary filter: 'all' (full vocab, slower drafting), 'en' (mandatory core + English/code), "
-         "or '+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja)"},
+        {"mtp-vocab-filter", K::Text, 0, 0, "en",
+         "MTP draft vocabulary filter: 'en' (default, mandatory core + English/code, lossless), "
+         "'+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), "
+         "or 'all' (full vocab, slower drafting)"},
         {"draft-head-q4", K::OnOff, 0, 0, "on",
          "MTP draft head: quantize a Q4 copy of the draft vocabulary's LM head rows at load for faster drafting; "
          "off uses the loaded Q8 LM head directly"},
@@ -425,8 +423,20 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "the thinking nudge into a think block going in circles (serve/think_nudge.hpp); off for like-for-like comparisons"},
         {"think-end-guard", K::OnOff, 0, 0, "on",
          "no end of turn while the think block or a tool call is open (Engine::Options::think_end_guard); off for like-for-like comparisons"},
-        {"literal-tags", K::OnOff, 0, 0, "on",
-         "a </think> / <tool_call> / </tool_call> token not right after a newline is text (OutputParser::Config::literal_tags); off for like-for-like comparisons"},
+        {"text-end-guard", K::OnOff, 0, 0, "on",
+         "no end of turn in the text while the answer could not have ended there - a heading whose siblings already "
+         "have bodies, an inline code span or a ``` block left open, a sentence cut at a comma or a bracket, or a "
+         "tool call the answer wrote out instead of making (Engine::Options::text_end_guard, "
+         "serve/engine.cpp::ends_where); from 256 characters of answer, from 16 for a shape no prose ends on, at most "
+         "4 vetoes a turn and only while the "
+         "text keeps growing, never under a response_format grammar, so a model that really finished can still stop; "
+         "a written-out call is labelled too (strix.written_tool_call, strix_agg_written_tool_calls_total), because "
+         "denied its end of turn the model writes nothing new; off for like-for-like comparisons"},
+        {"literal-tags", K::AutoOnOff, 0, 0, "auto",
+         "a </think> / <tool_call> / </tool_call> token not right after a newline is text, and one right after a "
+         "newline but inside a ``` block the answer has not closed is text too (OutputParser::Config::literal_tags): "
+         "auto (the model's own: off on Qwen4-35B-A3B, which emits </think><tool_call> without a newline; on on Qwen "
+         "3.8 Flash Next), on, off"},
         {"think-close-on-call", K::OnOff, 0, 0, "on",
          "a tool call begun inside the think block gets </think> fed ahead of it, so it runs (Engine::Options::think_close_on_call); off for like-for-like comparisons"},
         {"think-nudge-rate", K::Number, 0.01, 1, "0.25",
@@ -447,6 +457,10 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"thinking", K::OnOff, 0, 0, "on",
          "thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = "
          "rendered without the think block unless the request asks"},
+        {"chat-template", K::Text, 0, 0, "flash-next",
+         "the chat template requests render with: flash-next (Qwen3.8-Flash-Next's chat_template.jinja: effort xhigh / "
+         "medium / low, default xhigh, high = xhigh) or qwen4 (Qwen4-35B-A3B's chat_template.jinja: effort xhigh / high / "
+         "low, default high, tool results on the tool channel)"},
         {"uncensor", K::OnOff, 0, 0, "off",
          "runtime refusal-direction projection (no weight edits): loads uncensor_spec.json from the model directory "
          "or presets/qwen-uncensor-think/ (Flash Next) / presets/qwen4-35b-a3b-uncensor/ (Qwen4-35B-A3B)"},

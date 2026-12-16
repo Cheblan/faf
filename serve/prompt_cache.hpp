@@ -77,13 +77,13 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "runtime/paged_state.hpp"  // PagedState: the host-only view of a parked conversation
 #include "serve/host_buffer.hpp"
 #include "serve/memory_governor.hpp"
 
@@ -99,7 +99,7 @@ struct PromptCacheStats {
     int64_t disk_entries = 0, bytes = 0, max_bytes = 0;  // disk
     int64_t ram_hits = 0, loads = 0, load_failures = 0;  // hits from RAM / loads from disk
     int64_t writes = 0, write_failures = 0, bytes_written = 0;
-    int64_t writes_evict = 0, writes_idle = 0, writes_shutdown = 0, writes_renew = 0;  // writes by rule
+    int64_t writes_evict = 0, writes_idle = 0, writes_shutdown = 0;  // writes by rule
     int64_t ram_evicted = 0;  // entries that left RAM for lack of memory (written, already on disk, or dropped)
     int64_t ram_evicted_watch = 0;  // of those, by the writer's margin watch (another process grew between saves)
     int64_t ram_only_dropped = 0;  // RAM-only entries that left RAM (never written, by design)
@@ -115,9 +115,6 @@ struct PromptCacheStats {
     int64_t deltas_dropped = 0;               // deltas removed with their base (or whose base file was missing)
     double load_seconds = 0, write_seconds = 0;
     int64_t pending = 0;  // queued writes
-    // Resume points (PromptCache "Resume points"): held now and their bytes; saved, resumed from, dropped over the
-    // cap (Options::max_points), and left RAM for the margin (they go before any entry).
-    int64_t points = 0, point_bytes = 0, point_puts = 0, point_hits = 0, points_dropped = 0, points_evicted = 0;
 };
 
 class PromptCache {
@@ -140,14 +137,11 @@ public:
         double ram_watch_seconds = 1;
         uint64_t ram_watch_headroom = 1ull << 30;
         // Budget for eviction and idle writes; 0 = no limit. 32 GiB/h: the served value (reasons in
-        // deploy/strix-server.conf); the old 64 predates delta entries.
+        // deploy/fastasfuck-server.conf); the old 64 predates delta entries.
         double write_gib_per_hour = 32;
         uint64_t disk_free_margin = 32ull << 30;  // a write never leaves less free space on the cache's filesystem
         double shutdown_seconds = 40;       // the destructor's flush stops after this long
         int checkpoints_per_chain = 2;      // Checkpoints kept per conversation (>= 1)
-        // Resume points kept (put_point; 0 = none saved): ~0.11 GB each. 16 is ~1.8 GiB at most, and the RAM rule
-        // drops them before any entry. See "Resume points" below.
-        int max_points = 16;
         // Delta entries: a Turn is a delta on its base while it adds at most this many tokens (and at most a quarter of
         // the base's); 0 = every entry whole. 65536 (was 32768): below a 262k base the quarter rule
         // decides - a delta of <= ~1.4 GB (27 KiB a token + ~0.12 GB) instead of a whole rebase every 32k tokens.
@@ -214,54 +208,6 @@ public:
     // about the entry later (0: none).
     bool put(std::vector<int32_t> tokens, Kind kind, HostBuffer state, bool ram_only = false, int64_t base_n = 0,
              int64_t saved_by = 0);
-    // The paged form: the state's big ranges are the parked pages `paged` describes
-    // and `small` is the rest of it - together exactly the bytes put() would have been handed as one buffer, so
-    // the entry's file is byte for byte the same (write_paged_state gathers them back into order). The point is
-    // the request path: those bytes never pass through a host buffer, so switching conversations copies ~10 MB
-    // per save instead of multiple GB. Same rules as put (a duplicate refreshes, turns are replaced, RAM is made
-    // room for); the record's bytes count in the RAM tier from this call until it is given back - through
-    // take_retired(), the only way a parked record ever leaves this cache: the cache is host-only and never
-    // touches the pages, its owner releases the ids it drains. Resume: with_paged, or the file once written.
-    bool put_paged(std::vector<int32_t> tokens, Kind kind, HostBuffer small, PagedState paged,
-                   bool ram_only = false, int64_t base_n = 0, int64_t saved_by = 0);
-    // The ids of parked records no entry holds anymore (written, evicted, dropped, or surplus in a duplicate
-    // put). Releasing one is HIP work on the session that carved the pages, so the cache never does it - the
-    // engine drains this list while it holds the GPU, through the arbiter like any other device work. The
-    // pages come back a moment late instead of never; a parked id must never outlive that session (the
-    // server's declaration order: backend before cache, the cache's writer flushed before the backend goes).
-    std::vector<int64_t> take_retired();
-    // Hands a paged entry that is IN RAM to `use` (its small bytes + the record's byte map), synchronously, on
-    // the caller's thread: the resume maps the parked pages into a slot's next generation and imports the
-    // small half. The entry is pinned (readers) for the call, so nothing evicts its pages mid-read. False =
-    // no entry, or it is on disk (its file holds the whole state - with_state reads that), or a write has it.
-    // `consumed` (default: yes): use mapped the record's pages into a slot - a parked record is handed back
-    // exactly once, so the entry gives up its paged half inside the same pin. What can remain of it is the
-    // file (which has the whole state); with no file yet, the entry is gone (a miss later, never a half
-    // state). A caller that only reads the byte map passes false.
-    bool with_paged(const std::vector<int32_t> &prompt, int64_t n,
-                    const std::function<void(const HostBuffer &, const PagedState &)> &use, bool consumed = true);
-    // Resume points (upstream #32 / #33). A client that edits a message it sent long ago (an agent pruning old tool
-    // output, a front-end dropping old screenshots, an edited message) leaves no entry that matches past the edit
-    // but the system prompt's: the recurrent state can only resume where it was saved. A point is a saved state's
-    // small half alone (LmBackend::small_states - no K/V rows, ~0.11 GB at any depth) at a message boundary of a
-    // conversation; the K/V below it is the same in every state that starts with those tokens, so the engine lays
-    // a point over K/V that holds them - the slot's live state, or a longer entry of the same conversation it
-    // loads first (donor()). The resume then starts at the last point before the edit.
-    // Points live in RAM only: never written, not entries (best(), contains(), nearest() and delta_base() don't
-    // see them), at most Options::max_points, least recently used dropped first; under the RAM rule they leave
-    // before any entry (they are the cheapest thing to lose). A duplicate refreshes the one held. False (nothing
-    // kept): max_points 0, or no RAM tier.
-    bool put_point(std::vector<int32_t> tokens, HostBuffer small, int64_t saved_by = 0);
-    // The point covering the longest prefix of prompt with at most max_n tokens; 0 if none.
-    int64_t best_point(const std::vector<int32_t> &prompt, int64_t max_n) const;
-    // use(small) with the point of prompt[0, n), off the cache's lock (the point stays alive for the call even if
-    // it is dropped meanwhile); false if there is none. Counts a hit.
-    bool with_point(const std::vector<int32_t> &prompt, int64_t n, const std::function<void(const HostBuffer &)> &use);
-    // The K/V a point at prompt[0, n) can lie on: the tokens of an entry at least n long that starts with
-    // prompt[0, n) - parked in RAM first (its pages map back), then a RAM copy, then a disk file; the shortest of
-    // a kind (the least to load). Empty: none. The caller loads it with with_paged / with_state, passing these
-    // tokens as the prompt.
-    std::vector<int32_t> donor(const std::vector<int32_t> &prompt, int64_t n) const;
     // A spare buffer (the largest; empty if none) for an export or a load, resized by whoever fills it - and back.
     // Near the margin with no spare of the last saved state's size, the least recently used RAM entry already on
     // disk gives up its buffer instead (no fresh mapping under memory pressure).
@@ -287,7 +233,6 @@ public:
     // Granted, the bytes stay booked with the governor (every other room check sees them as spent) until the
     // returned RoomGrant is released or destroyed - hold it until the allocation has landed (upstream #42: two slots
     // passed on one reading and together took MemAvailable under the floor).
-    using RetiredRelease = std::function<void(const std::vector<int64_t> &)>;
     class RoomGrant {
     public:
         RoomGrant() = default;  // refused: nothing booked
@@ -332,34 +277,17 @@ public:
         uint64_t bytes_ = 0;
         bool granted_ = false;
     };
-    RoomGrant make_room_for(uint64_t bytes, const RetiredRelease &release_retired = {});
+    RoomGrant make_room_for(uint64_t bytes);
     // Called on the writer thread, off the cache's lock, when parked ids wait in the retired list after the
-    // writer's own work (a margin-watch eviction, a finished eviction write): the owner's cue to drain them while
-    // it is idle. The hook must not call back into this cache. Set {} to clear it - that waits for a call in
-    // progress, so the owner may go away right after.
-    void set_retired_hook(std::function<void()> hook);
-    // What holds the RAM tier, for the line after a refusal: entries (in use by a reader or the writer / queued for a
-    // write / free to leave), spares, bytes still leaving. Free-to-leave entries left after a refusal are a bug.
     std::string ram_summary() const;
     uint64_t mem_available_now() const { return mem_available(); }  // MemAvailable (or the test's probe), bytes
     // The RAM budget owner (floor, the rule, one reading at a time): the governor every consumer of this memory
-    // answers to - K/V growth and the RAM tier decide on the same number through it, and parking will ask it too.
+    // answers to - K/V growth and the RAM tier decide on the same number through it.
     const MemoryGovernor &governor() const { return gov_; }
     uint64_t disk_free_now() const { return disk_free(); }          // free bytes on the directory's filesystem
     void give_back(HostBuffer b);
     // Queues the idle rule's writes now (the writer also does this on its own every few seconds).
     void write_idle();
-    // The soft K/V reset's first half (Engine::renew_kv): every entry whose state is parked pages is written to
-    // disk now - no budget, like the shutdown rule - and its record retired (take_retired), or, when it cannot be
-    // (a one-shot entry, no disk room, a failed write), it leaves the cache. Waits up to max_seconds for the
-    // writes. After a call with left == 0 no entry holds a parked record, which is what lets the session that
-    // owns the pages be destroyed; left > 0 (a write still running at the deadline) = do not destroy it.
-    struct Spill {
-        int64_t written = 0, dropped = 0, left = 0;
-        uint64_t bytes = 0;  // the parked page bytes of the entries now on disk
-        double seconds = 0;
-    };
-    Spill spill_parked(double max_seconds);
     void flush();  // waits until no write is queued or running (tests)
     PromptCacheStats stats() const;
     const std::string &dir() const { return dir_; }
@@ -371,14 +299,13 @@ public:
     static constexpr int kMaxSpares = 2;                        // a checkpoint and a turn exported per request
 
 private:
-    enum class Why { Evict, Idle, Shutdown, Renew };
+    enum class Why { Evict, Idle, Shutdown };
     struct Entry {
         std::vector<int32_t> tokens;
         Kind kind;
         uint64_t last_used = 0;  // LRU clock
         double touched_s = 0;    // put or last hit (the idle rule)
-        HostBuffer ram;          // empty: not in RAM (for a paged entry: the state's small bytes only)
-        PagedState paged;        // non-empty: the state's big ranges are parked pages, held until written
+        HostBuffer ram;          // empty: not in RAM
         std::string path;        // empty: not on disk
         uint64_t file_bytes = 0;
         int readers = 0;           // with_state / the writer using ram (it must stay put)
@@ -391,22 +318,11 @@ private:
         std::shared_ptr<Entry> base;  // a delta's base (a full entry, tokens[0, base->tokens.size())); null: whole
         int dependents = 0;           // deltas on this entry
         int64_t saved_by = 0;         // the request that put it (log lines; 0: none)
-        // What the rest of the cache asks about an entry's state. A paged entry's state is in two places -
-        // `ram` the small bytes, `paged` the parked pages - and NEITHER half alone is a state, so a paged entry
-        // whose record was given back is a DISK entry: both halves go empty together (write_entry, drop_ram).
-        size_t state_size() const { return paged.empty() ? ram.size() : paged.state_bytes; }  // 0: no RAM copy
-        uint64_t ram_cost() const { return ram.capacity() + paged.bytes(); }  // what ram_bytes_ counts
+        size_t state_size() const { return ram.size(); }  // 0: no RAM copy
+        uint64_t ram_cost() const { return ram.capacity(); }  // what ram_bytes_ counts
         bool in_ram() const { return ram_cost() > 0; }
     };
     using EntryPtr = std::shared_ptr<Entry>;
-    struct Point {  // a resume point (put_point): tokens [0, n) and the state's small half at n
-        std::vector<int32_t> tokens;
-        std::shared_ptr<const HostBuffer> small;
-        uint64_t last_used = 0;
-        int64_t saved_by = 0;
-    };
-    // Drops the least recently used point and returns its freed RAM bytes (0 if there is none).
-    uint64_t drop_point_locked();
     struct Job {
         EntryPtr e;
         Why why;
@@ -414,13 +330,8 @@ private:
     };
     void writer();
     void write_entry(Job &job);
-    bool put_impl(std::vector<int32_t> tokens, Kind kind, HostBuffer state, PagedState paged, bool ram_only,
-                  int64_t base_n, int64_t saved_by);  // put() and put_paged() both land here
-    // Gathers a paged entry's state to the file in whole 4 KiB blocks (O_DIRECT's requirement): the parked
-    // ranges and, in the gaps between them, the small buffer, in pack order - the bytes put() would have
-    // written from one buffer. Hashed on the way, and the value comes back for the header, which for a paged
-    // entry is therefore written AFTER its state (the whole-buffer path has its hash before it writes).
-    uint64_t write_paged_state(int fd, const Entry &e, uint64_t state_at, const std::string &path) const;
+    bool put_impl(std::vector<int32_t> tokens, Kind kind, HostBuffer state, bool ram_only,
+                  int64_t base_n, int64_t saved_by);
     // A state from disk: header, tokens (must equal prompt[0, n)) and checksum checked; throws.
     void load_file(const std::string &path, const std::vector<int32_t> &prompt, int64_t n, HostBuffer &state,
                    RoomGrant *room = nullptr) const;
@@ -443,12 +354,11 @@ private:
     // An entry the RAM rule may send out of RAM: in RAM, not leaving already, and not being read (one queued for a
     // write counts - it leaves once written). make_room_locked's candidates; evictable_locked asks the same.
     static bool can_leave_ram(const Entry &e) { return e.in_ram() && !e.drop_ram && (e.readers == 0 || e.queued); }
-    // Something make_room_locked could still send out of RAM: a spare, a resume point, or an entry that can leave.
+    // Something make_room_locked could still send out of RAM: a spare or an entry that can leave.
     bool evictable_locked() const;
     uint64_t leaving_bytes_locked() const;             // RAM of evicted entries not yet written (on its way out)
     // The writer's margin watch (Options::ram_watch_seconds): the RAM rule, its buffers unmapped outside the lock.
     void watch_margin(std::unique_lock<std::mutex> &lock);
-    void evict_disk_locked(uint64_t need);
     // Makes room for `need` bytes on disk by evicting entries used less recently than `last_used`; false if it can't.
     bool disk_room_locked(uint64_t need, uint64_t last_used);
     bool spend_budget_locked(uint64_t bytes, uint64_t reserve = 0);
@@ -462,6 +372,7 @@ private:
     uint64_t prefault_want_locked() const;  // bytes of the spare to populate now; 0 = none
     uint64_t mem_available() const;
     uint64_t disk_free() const;
+    uint64_t disk_cap_locked() const;
 
     std::string dir_, fingerprint_;
     uint64_t max_bytes_;
@@ -472,22 +383,9 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_, idle_cv_;
     std::vector<EntryPtr> entries_;
-    std::vector<Point> points_;  // resume points, unordered (LRU by last_used)
     std::deque<Job> queue_;
     std::vector<HostBuffer> spares_;
     std::vector<HostBuffer> trash_;  // unmapped after the lock is released (~20 ms for 5 GiB of huge pages)
-    // Parked ids whose record no entry holds anymore, waiting for the engine's take_retired(): releasing is
-    // HIP work the cache must not do (it runs on the writer thread), so the ids wait here - added under mu_
-    // (a vector swap is not the slow part; the hip calls are), taken whole off-lock.
-    std::vector<int64_t> retired_;
-    // The owner's drain cue (set_retired_hook) and its own lock: held across the call, so clearing the hook
-    // waits for a running call - never taken while mu_ is held.
-    std::mutex hook_mu_;
-    std::function<void()> retired_hook_;
-    void poke_retired();  // calls the hook if ids wait (takes mu_ briefly, then hook_mu_; call without mu_)
-    // What a method hands back when it lets RAM go: buffers the destructor unmaps outside the lock. (Parked
-    // records stay in retired_ - their owner takes them with take_retired(), never under mu_.)
-    // Declared before the lock_guard, as the trash idiom does, so it goes out of scope after the lock is gone.
     struct Handback {
         std::vector<HostBuffer> trash;
         void take(PromptCache *c) { trash.swap(c->trash_); }

@@ -4,38 +4,12 @@
 // non-owning view the kernels take.
 
 #include "formats/q5.hpp"
-#include "runtime/device_buffer.hpp"
-#include "runtime/weight_layout.hpp"
-
-#include <string>
+#include "runtime/q_device_common.hpp"
 
 namespace strix {
 
 using Q5Layout = WeightLayout;
-
-struct Q5DeviceView {
-    const uint8_t *q = nullptr;  // N rows of 5K/8 bytes: low plane [K/2], high plane [K/8] (or Panel16)
-    const uint16_t *scale = nullptr;
-    const uint16_t *minv = nullptr;
-    int64_t N = 0, K = 0, G = 0;
-    WeightLayout layout = WeightLayout::RowMajor;
-};
-
-struct Q5Device {
-    DeviceBuffer<uint8_t> q;
-    DeviceBuffer<uint16_t> scale, minv;
-    int64_t N = 0, K = 0, G = 0;
-
-    static Q5Device upload(const Q5Weight &w, const std::string &name) {
-        check_q5(w, name.c_str());
-        Q5Device d;
-        d.q = DeviceBuffer<uint8_t>::from_host(w.q, name + ".q");
-        d.scale = DeviceBuffer<uint16_t>::from_host(w.scale, name + ".scale");
-        d.minv = DeviceBuffer<uint16_t>::from_host(w.minv, name + ".min");
-        d.N = w.N, d.K = w.K, d.G = w.G;
-        return d;
-    }
-    Q5DeviceView view() const { return {q.get(), scale.get(), minv.get(), N, K, G}; }
-};
+using Q5DeviceView = QDeviceViewT<5>;
+using Q5Device = QDeviceT<Q5Weight, Q5DeviceView, check_q5>;
 
 }  // namespace strix

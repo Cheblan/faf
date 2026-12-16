@@ -161,8 +161,79 @@ OutputParser::OutputParser(const Tokenizer &tok, Config cfg)
     }
 }
 
+int OutputParser::find_pending_tick(uint8_t len) const {
+    for (uint8_t i = 0; i < n_open_ticks_; ++i)
+        if (open_ticks_[i] == len) return i;
+    return -1;
+}
+
+// One more backtick of the run being written. The line counts as open while the run grows (a cut lands here, with no
+// closer coming), and stops counting the moment the run reaches a length it was waiting for.
+void OutputParser::note_tick() {
+    if (line_ticks_ >= 255) return;  // a 255-backtick run is not a span anyone meant to close
+    ++line_ticks_;
+    const uint8_t len = (uint8_t)line_ticks_;
+    if (line_ticks_only_ && len >= 3) {
+        line_span_open_ = n_open_ticks_ > 0;  // the head of a fence marker: the block's markup, judged by in_fence
+        return;
+    }
+    line_span_open_ = find_pending_tick(len) >= 0 ? n_open_ticks_ > 1 : true;
+}
+
+// The run ended. Its final length decides: the same length pending closes it, anything else opens one of its own.
+void OutputParser::end_tick_run() {
+    if (!line_ticks_) return;
+    const uint8_t len = (uint8_t)line_ticks_;
+    if (!(line_ticks_only_ && len >= 3)) {
+        if (const int at = find_pending_tick(len); at >= 0)
+            open_ticks_[at] = open_ticks_[--n_open_ticks_];
+        else if (n_open_ticks_ < sizeof open_ticks_)
+            open_ticks_[n_open_ticks_++] = len;
+        line_span_open_ = n_open_ticks_ > 0;
+    }
+    line_ticks_ = 0;
+}
+
 void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputEvent> &out, bool *stopped) {
     c.bytes += bytes;
+    if (c.kind == OutputEvent::Kind::Content) {
+        // The whole text is not kept, only what a judge of "is this the end?" reads: one append and, past twice the
+        // window, one erase. Every path the text takes (chunked, byte-level, held back by a stop string) comes here.
+        content_tail_ += bytes;
+        if (content_tail_.size() > kContentTail * 2) content_tail_.erase(0, content_tail_.size() - kContentTail);
+        for (const char ch : bytes) {
+            if ((unsigned char) ch > ' ') {
+                if (!line_text_) line_markup_ = ch == '<';  // a line's first character says prose or markup
+                ++content_chars_, line_text_ = true;
+            }
+            // Not "count the backticks": CommonMark closes a span with a run of the SAME length, so "``" is one span
+            // left open and not two closed, and a run of three at the head of a line is fence markup, which in_fence
+            // judges instead of the span rule. A run is decided when it ends; while it is still growing it counts as
+            // open, because where a cut lands is exactly where nothing more will come to close it.
+            if (ch == '`')
+                note_tick();
+            else {
+                end_tick_run();
+                if (ch != ' ' && ch != '\t' && ch != '\n') line_ticks_only_ = false;
+            }
+            if (ch == '\n') {
+                // Read the head before note_line, which is what flips the fence state the head is judged in.
+                const bool fence = line_opens_fence();
+                note_line(line_head_);
+                // Keep the verdict of the last line that had text, the way the heading level is kept: a guard reading
+                // the answer after its final newline is still reading the line that ended there - a line break does not
+                // close a span. A fence marker line's own ticks are the block's markup, so it reports no span.
+                if (line_text_) last_line_span_open_ = fence ? false : line_span_open_, last_line_markup_ = line_markup_;
+                line_head_.clear();
+                line_ticks_ = 0, n_open_ticks_ = 0;
+                line_span_open_ = false, line_ticks_only_ = true;
+                line_text_ = false;
+                line_markup_ = false;
+            } else if (line_head_.size() < 16)
+                line_head_ += ch;  // fences and headings both live in a line's first characters
+            note_markup(ch);  // after the line state above: it decides whether a tag is text or block markup
+        }
+    }
     const size_t n = whole_chars(c.bytes);
     // Byte tokens sampled out of UTF-8 order (seen at T 1.0: a lead byte, then ASCII) become U+FFFD - as a byte-level
     // tokenizer's decode does - instead of failing the request at the first decode below.
@@ -185,7 +256,8 @@ void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputE
     c.pending += whole;
     if (stopped && !cfg_.stop.empty()) {
         size_t hit = std::string::npos;
-        for (const std::string &s : cfg_.stop) hit = std::min(hit, c.pending.find(s));
+        for (const std::string &s : cfg_.stop)
+            if (const size_t at = c.pending.find(s); at < hit) hit = at, stop_hit_ = s;
         if (hit != std::string::npos) {
             c.pending.erase(hit);
             release(c, out, true);
@@ -200,23 +272,108 @@ void OutputParser::add(Channel &c, const std::string &bytes, std::vector<OutputE
     while (cut > 0 && cut < c.pending.size() && ((unsigned char)c.pending[cut] & 0xC0) == 0x80) --cut;
     const size_t keep = cfg_.trim_ws ? trailing_ws_start(c.pending.substr(0, cut)) : cut;
     if (keep == 0) return;
-    out.push_back({c.kind, c.pending.substr(0, keep), {}});
+    out.push_back({c.kind, c.pending.substr(0, keep), {}, {}});
     c.pending.erase(0, keep);
 }
 
 void OutputParser::release(Channel &c, std::vector<OutputEvent> &out, bool drop_trailing_ws) {
     c.bytes.clear();  // an incomplete character at the end can't be shown
     if (drop_trailing_ws && cfg_.trim_ws) c.pending.erase(trailing_ws_start(c.pending));
-    if (!c.pending.empty()) out.push_back({c.kind, c.pending, {}});
+    if (!c.pending.empty()) out.push_back({c.kind, c.pending, {}, {}});
     c.pending.clear();
+}
+
+// The level of a "### " heading line, 1 to 6; 0 for anything else (a line of seven '#' is not a heading).
+int OutputParser::heading_level(std::string_view line) {
+    size_t i = 0;
+    while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;  // CommonMark allows up to 3 spaces
+    int level = 0;
+    while (i + level < line.size() && line[i + level] == '#' && level < 7) ++level;
+    return level >= 1 && level <= 6 && i + level < line.size() && line[i + level] == ' ' ? level : 0;
+}
+
+void OutputParser::note_line(const std::string &head) {
+    const std::string_view line(head);
+    size_t i = 0;
+    while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (line.substr(i, 3) == "```") {
+        fence_open_ = !fence_open_;
+        return;
+    }
+    // A line inside a block is the block's text, whatever it starts with: a `# count users` comment in a Python
+    // snippet is not a heading of level 1, and counting it made any later `# ` heading look like a sibling of one.
+    // Blank lines keep the last heading: the guard reads the last line with text on it, and ends_message trims.
+    const int level = fence_open_ ? 0 : heading_level(line);
+    if (level) ++headings_[level];
+    if (line.find_first_not_of(" \t\r") != std::string_view::npos) last_line_level_ = level;
+}
+
+bool OutputParser::line_opens_fence() const {
+    const std::string_view line(line_head_);
+    size_t i = 0;
+    while (i < 4 && i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    return line.substr(i, 3) == "```";
+}
+
+// One byte of one tag spelling. A miss starts over, and a '<' starts the next attempt: the answer's text is arbitrary,
+// so "<to<tool_call>" must still find the tag at its second '<'.
+bool OutputParser::markup_step(size_t &at, std::string_view tag, char ch) {
+    if (at < tag.size() && ch == tag[at]) return ++at == tag.size();
+    at = ch == tag[0] ? 1 : 0;
+    return false;
+}
+
+// The call the model wrote instead of making. Its tags reach here only as text: a structural one is consumed by
+// feed() and never enters a channel. The shape is the one serve/output_parser.cpp::parse_tool_call demands - open
+// tag, "<function=", close tag - because a model that *names* the tags in a sentence ("a turn ends on `<tool_call>`")
+// writes one of them, not a call. Measured: 2 of 632 finished turns, both of them a stalled agent turn whose tool
+// never ran - the model had asked for a result and the client had been told the answer was complete.
+void OutputParser::note_markup(char ch) {
+    // Inside a fenced block - or on the line that opens or closes it - a tag is the answer's subject, not its intent.
+    if (fence_open_ || line_opens_fence()) {
+        open_step_ = close_step_ = fn_step_ = 0;
+        open_tag_ = fn_tag_ = false;
+        return;
+    }
+    if (markup_step(fn_step_, "<function=", ch) && open_tag_) fn_tag_ = true;
+    if (markup_step(open_step_, "<tool_call>", ch)) {
+        open_tag_ = true;
+        fn_tag_ = false;  // a call begins in the text here, whatever follows is its body
+        return;
+    }
+    if (markup_step(close_step_, "</tool_call>", ch) && open_tag_ && fn_tag_) {
+        open_tag_ = false;
+        fn_tag_ = false;
+        call_text_end_at_ = content_chars_;  // the whole call is prose now; nothing written since keeps the guard up
+    }
+}
+
+int OutputParser::heading_levels_above() const {
+    // The levels used by a line *other* than the one the answer ends on. The answer ends on the line being written
+    // if it has text (not counted in headings_ yet) and on the last line with text otherwise (counted, so it must not
+    // be its own sibling): "### 6\n### 7" and "### 6\n### 7\n<|im_end|>" are the same unfinished report, and the
+    // model writes the newline far more often than not.
+    const bool ends_mid_line = line_head_.find_first_not_of(" \t\r") != std::string::npos;
+    int above = 0;
+    for (int level = 1; level <= 6; ++level)
+        if (headings_[level] - (ends_mid_line || last_line_level_ != level ? 0 : 1) > 0) above |= 1 << (level - 1);
+    return above;
 }
 
 bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
     STRIX_CHECK(!stopped_, "OutputParser::feed after a stop string ended generation");
     const std::string &bytes = tok_.token_bytes(id);
-    // A tag not after a newline is the tag's text (Config::literal_tags).
-    const bool structure = !cfg_.literal_tags || after_newline_;
+    // A tag not after a newline is the tag's text (Config::literal_tags): the model naming a control token in prose
+    // does not open a call.
+    const bool after_nl = after_newline_;
     after_newline_ = !bytes.empty() && bytes.back() == '\n';
+    // And a tag at the head of a line inside a ``` block the answer has not closed is an example the model is showing
+    // the reader, not a request to run something: an engine that eats a guard's own documentation as an argument
+    // stream loses the rest of the report silently. Only the text channel gets that shelter - inside a call the
+    // closer still has to close, whatever the argument's JSON happens to mention - and it is the newline rule
+    // inverted, so it cannot turn a real call (which the template puts after a newline) into prose.
+    const bool structure = !cfg_.literal_tags || after_nl;
+    const bool prose = structure && cfg_.literal_tags && in_fence();  // a tag the answer is only quoting
     switch (phase_) {
     case Phase::Reasoning:
         ++reasoning_tokens_;
@@ -230,7 +387,7 @@ bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
         }
         return false;
     case Phase::Content:
-        if (id == call_begin_ && structure) {  // held content stays held: trimmed if the call parses, kept if it doesn't
+        if (id == call_begin_ && structure && !prose) {  // held content stays held
             phase_ = Phase::Call;
             call_body_.clear();
             call_state_ = CallState::Header, call_at_ = name_scan_ = value_scan_ = value_start_ = value_sent_ = 0;
@@ -264,12 +421,12 @@ bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
                     tail.clear();
                 if (!tail.empty() && !shadow.empty()) {
                     streamed_args_ += shadow;
-                    out.push_back({OutputEvent::Kind::ToolCallArgs, std::move(shadow), {}});
+                    out.push_back({OutputEvent::Kind::ToolCallArgs, std::move(shadow), {}, {}});
                 }
             }
             if (!tail.empty()) {
                 streamed_args_ += tail;
-                out.push_back({OutputEvent::Kind::ToolCallArgs, std::move(tail), {}});
+                out.push_back({OutputEvent::Kind::ToolCallArgs, std::move(tail), {}, {}});
                 ++tool_calls_;
             } else {
                 ++malformed_calls_;
@@ -279,7 +436,7 @@ bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
         if (ToolCallOut call; json::valid_utf8(call_body_) && parse_tool_call(call_body_, cfg_.tools, call)) {
             call.id = new_call_id();
             release(content_, out, true);
-            out.push_back({OutputEvent::Kind::ToolCall, {}, std::move(call)});
+            out.push_back({OutputEvent::Kind::ToolCall, {}, std::move(call), {}});
             ++tool_calls_;
         } else {  // not a call the model formed correctly: show it as the text it is
             add(content_, "<tool_call>" + call_body_ + "</tool_call>", out, &stopped_);
@@ -335,7 +492,7 @@ void OutputParser::advance_call(std::vector<OutputEvent> &out) {
                 name_scan_, " value_sent_", value_sent_, " past the call body's ", b.size(), " bytes");
     const auto args = [&](std::string piece) {
         streamed_args_ += piece;
-        out.push_back({OutputEvent::Kind::ToolCallArgs, std::move(piece), {}});
+        out.push_back({OutputEvent::Kind::ToolCallArgs, std::move(piece), {}, {}});
     };
     // A name between call_at_ and the next '>': its end, npos to wait, or 0 when it can't be one (empty, or a newline
     // before the '>'). name_scan_: where the last look stopped (no '>' or newline before it).
@@ -394,7 +551,7 @@ void OutputParser::advance_call(std::vector<OutputEvent> &out) {
             release(content_, out, true);
             ToolCallOut start;
             start.id = new_call_id(), start.name = call_name_ = name;
-            out.push_back({OutputEvent::Kind::ToolCallStart, {}, std::move(start)});
+            out.push_back({OutputEvent::Kind::ToolCallStart, {}, std::move(start), {}});
             args("{");
             first_param_ = true, params_seen_.clear();
             call_at_ = end + 1, call_state_ = CallState::Next;

@@ -24,7 +24,6 @@ struct Q6Weight {
     std::vector<uint16_t> minv;    // N * K / G
 
     size_t bytes() const { return q.size() + 2 * scale.size() + 2 * minv.size(); }
-    double bits_per_weight() const { return 8.0 * (double)bytes() / (double)(N * K); }
 };
 
 constexpr int64_t q6_row_bytes(int64_t K) { return K / 2 + K / 4; }
@@ -38,8 +37,6 @@ inline int q6_code(const uint8_t *row, int64_t K, int64_t k) {
 Q6Weight quantize_q6(const float *w, int64_t N, int64_t K, int64_t G);
 // Throws unless the arrays are consistent with N, K, G.
 void check_q6(const Q6Weight &q, const char *what);
-// Appends src's rows below dst's (dst empty = copy); exact, as for Q4 / Q8. Throws unless K and G match.
-void append_rows_q6(Q6Weight &dst, const Q6Weight &src, const char *what);
 // Dequantized FP32 [N, K] - the exact values the kernel must use (q*s then +m, no FMA contraction).
 std::vector<float> dequantize_q6(const Q6Weight &q);
 

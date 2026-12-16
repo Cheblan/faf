@@ -28,7 +28,7 @@ std::string error_body(const std::string &message, const std::string &type, cons
 
 struct ChatRequest {
     json::Value messages, tools;  // tools: null unless a non-empty array that will be rendered
-    // Image parts (vision, Phase D; stream order, matching the template's single pads): parsed here (data
+    // Image parts (stream order, matching the template's single pads): parsed here (data
     // URLs only) when the server has vision - empty for text requests. vision off: image parts stay the
     // today's 400.
     std::vector<vision::ParsedImage> images;
@@ -105,8 +105,9 @@ constexpr int64_t kExplicitAnswerRoom = 64;
 // Validates body (already parsed JSON) against the contract. defaults: generation_config's sampling
 // values. vision_enabled (the server's tower): image_url / image parts are parsed into r.images instead of
 // the (unchanged) 400; remote URLs and other media types are 400s either way.
+// variant (config chat-template): which template the request's options are read for and rendered with.
 ChatRequest parse_chat_request(const json::Value &body, const SamplingParams &defaults,
-                               bool vision_enabled = false);
+                               bool vision_enabled = false, ChatTemplate variant = ChatTemplate::FlashNext);
 
 // max_tokens against the room the prompt leaves: returns the tokens to allow and sets clamped when the request
 // asked for more (or for nothing, meaning "all the room"). Throws ApiError 400 when the prompt alone fills the
@@ -124,7 +125,6 @@ struct ResponseMeta {
 // and empty arguments, then deltas with only the index and the next piece of the arguments.
 json::Value tool_call_start_delta(const ToolCallOut &c, int index);
 json::Value tool_call_args_delta(const std::string &piece, int index);
-std::string utf8_safe_token(const std::string &s);
 json::Value chat_logprobs_json(const std::vector<TokenLogprob> &lps, const Tokenizer &tok);
 json::Value text_logprobs_json(const std::vector<TokenLogprob> &lps, const Tokenizer &tok, int64_t &text_offset);
 std::string chunk_body(const ResponseMeta &m, const json::Value &delta, const char *finish_reason, int index = 0,
@@ -136,8 +136,6 @@ struct ChatChoiceResult {
     std::vector<TokenLogprob> logprobs;
     std::string finish_reason;
 };
-std::string completion_body(const ResponseMeta &m, const std::string &reasoning, const std::string &content,
-                            const std::vector<ToolCallOut> &calls, const GenerationResult &r, bool clamped);
 std::string completion_body_multi(const ResponseMeta &m, const std::vector<ChatChoiceResult> &choices,
                                   const GenerationResult &r, bool clamped, bool has_logprobs,
                                   const Tokenizer *tok = nullptr);
@@ -154,7 +152,6 @@ struct TextChoiceResult {
     int64_t initial_offset = 0;
     std::string finish_reason;
 };
-std::string text_completion_body(const ResponseMeta &m, const std::string &text, const GenerationResult &r, bool clamped);
 std::string text_completion_body_multi(const ResponseMeta &m, const std::vector<TextChoiceResult> &choices,
                                        const GenerationResult &r, bool clamped, bool has_logprobs,
                                        const Tokenizer *tok = nullptr);

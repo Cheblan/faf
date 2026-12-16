@@ -1,6 +1,7 @@
 #include "kernels/attention_gqa.hpp"
 
 #include "common/hip_check.hpp"
+#include "kernels/device_info.hpp"
 #include "kernels/kv8_math.hpp"
 #include "kernels/rope_math.hpp"
 #include "kernels/wmma.hpp"
@@ -71,17 +72,6 @@ __device__ inline void norm_rope_head(const T *x, T *o, int64_t D, const float *
     }
 }
 
-template <typename T>
-__global__ void __launch_bounds__(kNormThreads)
-    qk_norm_rope_kernel(const T *in, int64_t in_ts, int64_t in_hs, T *out, int64_t out_ts, int64_t out_hs,
-                        int64_t heads, int64_t D, const float *w, float eps, int64_t half, int64_t pos0,
-                        const int64_t *pos3, const float *inv_freq, float cos_sin_scale) {
-    extern __shared__ float row[];  // D normalized values, then kNormThreads partial sums
-    const int64_t t = blockIdx.x / heads, h = blockIdx.x % heads;
-    norm_rope_head(in + t * in_ts + h * in_hs, out + t * out_ts + h * out_hs, D, w, eps, half, pos0 + t,
-                   pos3 ? pos3 + 3 * t : nullptr, inv_freq, cos_sin_scale, row, row + D);
-}
-
 // Multi-job: blocks job-major, T * heads of each; a job without w copies its heads verbatim.
 struct NormRopeJobsArg {
     NormRopeJob j[kMaxNormRopeJobs];
@@ -101,7 +91,12 @@ __global__ void __launch_bounds__(kNormThreads)
     const NormRopeJob &jb = a.j[k];
     const int64_t t = b / jb.heads, h = b % jb.heads;
     const T *x = static_cast<const T *>(jb.in) + t * jb.in_ts + h * jb.in_hs;
-    T *o = static_cast<T *>(jb.out) + t * jb.out_ts + h * jb.out_hs;
+    const int64_t pos = jb.out_pos0 + t;
+    T *o = jb.out_block_table
+               ? reinterpret_cast<T *>(static_cast<uint8_t *>(jb.out) +
+                                       (int64_t)jb.out_block_table[pos >> 8] * jb.out_page_stride) +
+                     (pos & 255) * jb.out_ts + h * jb.out_hs
+               : static_cast<T *>(jb.out) + t * jb.out_ts + h * jb.out_hs;
     if (jb.w == nullptr) {
         for (int64_t j = threadIdx.x; j < jb.D; j += blockDim.x) o[j] = x[j];
         return;
@@ -137,7 +132,11 @@ __device__ inline void unpack<float>(const uint4 &u, float (&f)[4]) {
 // 0..pos (dense, causal).
 // R: the K/V reader (kernels/kv8_math.hpp) - the BF16 / FP32 cache or the 8-bit one.
 template <typename T, bool GATHER, typename R>
-__global__ void attention_partial_kernel(const T *q, int64_t q_ts, int64_t q_hs, R kv,
+__global__ void
+#if defined(__HIP_DEVICE_COMPILE__)
+    __attribute__((target("cumode")))
+#endif
+    attention_partial_kernel(const T *q, int64_t q_ts, int64_t q_hs, R kv,
                                          int64_t Hq, int64_t Hk, int64_t pos0, int64_t kps, float scale,
                                          float *ws, int64_t splits, const int32_t *sel, const int32_t *nsel,
                                          int64_t sel_ld, uint32_t *err) {
@@ -147,7 +146,12 @@ __global__ void attention_partial_kernel(const T *q, int64_t q_ts, int64_t q_hs,
     extern __shared__ float qs_flat[];  // [G][kD], sized at launch
     float(*qs)[kD] = reinterpret_cast<float(*)[kD]>(qs_flat);
     const int G = (int)(Hq / Hk);
-    const int lane = threadIdx.x % warpSize, wv = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int wv = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / warpSize));
+#else
+    const int wv = (int)(threadIdx.x / warpSize);
+#endif
     const int64_t sp = blockIdx.x, kh = blockIdx.y, t = blockIdx.z;
     const int64_t h = kh * G + wv;
     const int64_t pos = pos0 + t;
@@ -281,7 +285,10 @@ __global__ void __launch_bounds__(kD) attention_combine_kernel(const float *ws, 
     const float L = red[0];
     float a = 0.f;
 #pragma unroll 8
-    for (int64_t i = 0; i < splits; ++i) a = fmaf(p[i * (kD + 2) + 2 + d], wgt[i], a);
+    for (int64_t i = 0; i < splits; ++i) {
+        const float wi = wgt[i];
+        if (wi != 0.f) a = fmaf(p[i * (kD + 2) + 2 + d], wi, a);
+    }
     const float g = load(gate, t * q_ts + h * q_hs + d);
     store(out, t * Hq * kD + h * kD + d, (a / L) * (1.0f / (1.0f + expf(-g))));
 }
@@ -439,14 +446,27 @@ __global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_
         if constexpr (kDeferK) {
             // Codes raw, or the exact BF16 row (a key past ke reads the call's own row, exact; its S is masked).
             const bool kx_load = t0 + col >= ke32 || krow >= g032;
+            if (kx_load) {
 #pragma unroll
-            for (int i = 0; i < kKLoads; ++i) {
-                if (kx_load) {
-                    kr[i] = kv.kexact(krow, c0 + 8 * i);
-                } else {
-                    const uint2 u = kv.kcodes(krow, c0 + 8 * i);
+                for (int i = 0; i < kKLoads; ++i) kr[i] = kv.kexact(krow, c0 + 8 * i);
+            } else {
+                const auto h = kv.krow(krow);  // the row's page and bases once, not per chunk
+#pragma unroll
+                for (int i = 0; i < kKLoads; ++i) {
+                    const uint2 u = kv.kcodes_at(h, c0 + 8 * i);
                     kr[i] = make_uint4(u.x, u.y, 0u, 0u);
                 }
+            }
+        } else if constexpr (R::kRows && R::kKF16) {
+            // k16 per chunk, with the row's addressing hoisted: krow >= g0q is k16's own exact test (a key past ke
+            // reads the call's row, pos >= g0q).
+            if (krow >= g032) {
+#pragma unroll
+                for (int i = 0; i < kKLoads; ++i) kr[i] = kv8_math::bf16_to_f16x8(kv.kexact(krow, c0 + 8 * i));
+            } else {
+                const auto h = kv.krow(krow);
+#pragma unroll
+                for (int i = 0; i < kKLoads; ++i) kr[i] = kv.k16_at(h, c0 + 8 * i);
             }
         } else {
 #pragma unroll
@@ -456,11 +476,23 @@ __global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_
             }
         }
         const int32_t ra = ka < ke32 ? kpos_of(ka) : -1, rb2 = kb2 < ke32 ? kpos_of(kb2) : -1;
+        if constexpr (R::kRows) {
+            // v per chunk with each key's addressing hoisted (v's exact test: row >= g0q).
+            const bool qa = ra >= 0 && ra < g032, qb = rb2 >= 0 && rb2 < g032;
+            const auto ha = qa ? kv.vrow(ra) : typename R::Row{}, hb = qb ? kv.vrow(rb2) : typename R::Row{};
 #pragma unroll
-        for (int i = 0; i < kVLoads; ++i) {
-            const int c = grp * 8 + 32 * i;
-            va_r[i] = ra >= 0 ? kv.v(ra, c0 + c, g0q) : make_uint4(0, 0, 0, 0);
-            vb_r[i] = rb2 >= 0 ? kv.v(rb2, c0 + c, g0q) : make_uint4(0, 0, 0, 0);
+            for (int i = 0; i < kVLoads; ++i) {
+                const int c = grp * 8 + 32 * i;
+                va_r[i] = ra < 0 ? make_uint4(0, 0, 0, 0) : qa ? kv.v_at(ha, c0 + c) : kv.vexact(ra, c0 + c);
+                vb_r[i] = rb2 < 0 ? make_uint4(0, 0, 0, 0) : qb ? kv.v_at(hb, c0 + c) : kv.vexact(rb2, c0 + c);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < kVLoads; ++i) {
+                const int c = grp * 8 + 32 * i;
+                va_r[i] = ra >= 0 ? kv.v(ra, c0 + c, g0q) : make_uint4(0, 0, 0, 0);
+                vb_r[i] = rb2 >= 0 ? kv.v(rb2, c0 + c, g0q) : make_uint4(0, 0, 0, 0);
+            }
         }
     };
     if (GATHER && kb < ke) fill_table(kb);
@@ -639,20 +671,14 @@ __global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_
 // CU of its 40 - is best; fewer, longer contiguous key ranges beat more splits (0.8B at 32K context: 92%
 // of read peak at 80 blocks, 65% at 160, 52% at 320, 78% at 40); at least 2 tiles per split.
 // HIP's multiprocessor count is in WGPs on this device (20 = 40 CUs / 2), hence 4 per reported unit.
-int device_units() {
-    static const int cus = [] {
-        int dev = 0, n = 0;
-        STRIX_HIP_CHECK(hipGetDevice(&dev), "attention: current device");
-        STRIX_HIP_CHECK(hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev), "attention: multiprocessor count");
-        STRIX_CHECK(n >= 1, "attention: device reports ", n, " multiprocessors");
-        return n;
-    }();
-    return cus;
-}
-
-// n: the most keys any query of the call attends to.
 int64_t keys_per_split(const AttentionShape &s, int64_t n) {
-    const int64_t want_blocks = 4 * (int64_t)device_units();
+    if (s.T <= 16) {
+        int64_t kps = 8 * kTile;  // 128 keys (8 tiles): constant across all dense (< 2048) and QSA (<= 2051) depths
+        while (n > kps * 32 && (n + kps * 2 - 1) / (kps * 2) <= kMaxSplits) kps *= 2;
+        if ((n + kps - 1) / kps > kMaxSplits) kps = ((n + kMaxSplits - 1) / kMaxSplits + kTile - 1) / kTile * kTile;
+        return kps;
+    }
+    const int64_t want_blocks = 4 * (int64_t)device_mps();
     int64_t splits = want_blocks / (s.Hk * s.T);
     if (splits < 1) splits = 1;
     int64_t kps = (n + splits - 1) / splits;
@@ -674,54 +700,6 @@ void check_shape(const AttentionShape &s) {
 }
 
 }  // namespace
-
-void qk_norm_rope(const void *in, int64_t in_ts, int64_t in_hs, void *out, int64_t out_ts, int64_t out_hs, int64_t T,
-                  int64_t heads, int64_t D, const float *w, float eps, int64_t rot_dim, int64_t pos0,
-                  const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale, const MropePos &pos3) {
-    const char *fn = "qk_norm_rope";
-    STRIX_CHECK(in != nullptr && out != nullptr && w != nullptr && inv_freq != nullptr,
-                "qk_norm_rope: null pointer (in=", in, ", out=", out, ", w=", (const void *)w,
-                ", inv_freq=", (const void *)inv_freq, ")");
-    STRIX_CHECK(T >= 1 && heads >= 1 && T * heads <= 0x7fffffff, "qk_norm_rope: T = ", T, ", heads = ", heads);
-    STRIX_CHECK(D >= 2 && D <= 4096, "qk_norm_rope: D = ", D, ", expected 2..4096");
-    STRIX_CHECK(rot_dim >= 2 && rot_dim % 2 == 0 && rot_dim <= D, "qk_norm_rope: rot_dim = ", rot_dim,
-                ", expected even, 2..D = ", D);
-    STRIX_CHECK(std::isfinite(eps) && eps > 0, "qk_norm_rope: eps = ", eps);
-    STRIX_CHECK(std::isfinite(cos_sin_scale) && cos_sin_scale >= 1.0f && cos_sin_scale <= 2.0f,
-                "qk_norm_rope: cos_sin_scale = ", cos_sin_scale, ", expected finite, 1..2 (YaRN's attention factor)");
-    STRIX_CHECK(pos0 >= 0 && pos0 + T <= kMaxPos, "qk_norm_rope: positions [", pos0, ", ", pos0 + T, ") outside [0, ",
-                kMaxPos, ")");
-    if (pos3.pos3 != nullptr)
-        STRIX_CHECK(pos3.rows >= T && pos3.base == pos0 && reinterpret_cast<uintptr_t>(pos3.pos3) % 8 == 0, fn,
-                    ": mRoPE positions cover rows [", pos3.base, ", ", pos3.base + pos3.rows, "), expected to start at ",
-                    pos0, " and cover ", T, " (aligned to ", 8, " B)");
-    for (auto [ts, hs, what] : {std::tuple{in_ts, in_hs, "in"}, std::tuple{out_ts, out_hs, "out"}})
-        STRIX_CHECK((heads == 1 || hs >= D) && hs >= 0 && ts >= (heads - 1) * hs + D, "qk_norm_rope: ", what,
-                    " strides (token ", ts, ", head ", hs, ") overlap for ", heads, " heads of ", D);
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, "qk_norm_rope: unsupported activation dtype ", (int)act);
-    const int64_t es = act == Act::F32 ? 4 : 2;
-    const bool in_place = in == out && in_ts == out_ts && in_hs == out_hs;
-    if (!in_place) {
-        auto ib = reinterpret_cast<uintptr_t>(in), ob = reinterpret_cast<uintptr_t>(out);
-        const uintptr_t ie = ib + (uintptr_t)(((T - 1) * in_ts + (heads - 1) * in_hs + D) * es),
-                        oe = ob + (uintptr_t)(((T - 1) * out_ts + (heads - 1) * out_hs + D) * es);
-        STRIX_CHECK(oe <= ib || ie <= ob, "qk_norm_rope: out [", out, ", ", (const void *)oe, ") overlaps in [", in,
-                    ", ", (const void *)ie, ") without being exactly in place");
-    }
-    const size_t lds = (size_t)(D + kNormThreads) * 4;
-    dim3 grid((unsigned)(T * heads)), block(kNormThreads);
-    if (act == Act::F32)
-        qk_norm_rope_kernel<float><<<grid, block, lds, stream>>>(static_cast<const float *>(in), in_ts, in_hs,
-                                                                 static_cast<float *>(out), out_ts, out_hs, heads, D, w,
-                                                                 eps, rot_dim / 2, pos0, pos3.pos3, inv_freq,
-                                                                 cos_sin_scale);
-    else
-        qk_norm_rope_kernel<uint16_t><<<grid, block, lds, stream>>>(static_cast<const uint16_t *>(in), in_ts, in_hs,
-                                                                    static_cast<uint16_t *>(out), out_ts, out_hs, heads,
-                                                                    D, w, eps, rot_dim / 2, pos0, pos3.pos3, inv_freq,
-                                                                    cos_sin_scale);
-    STRIX_HIP_CHECK_LAUNCH("qk_norm_rope ", act_name(act), " T=", T, " heads=", heads, " D=", D);
-}
 
 void qk_norm_rope_jobs(const NormRopeJob *jobs, int n, int64_t T, float eps, int64_t rot_dim, int64_t pos0,
                        const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale, const MropePos &pos3) {
@@ -776,6 +754,11 @@ void qk_norm_rope_jobs(const NormRopeJob *jobs, int n, int64_t T, float eps, int
     };
     for (int k = 0; k < n; ++k)
         for (int m = 0; m < n; ++m) {
+            if (jobs[k].out_block_table || jobs[m].out_block_table) {
+                STRIX_CHECK(k == m || jobs[k].out != jobs[m].out, fn, ": paged jobs ", k, " and ", m,
+                            " share the same base pointer");
+                continue;
+            }
             const bool self_in_place = k == m && jobs[k].in == jobs[k].out && jobs[k].in_ts == jobs[k].out_ts &&
                                        jobs[k].in_hs == jobs[k].out_hs;
             STRIX_CHECK(self_in_place || disjoint(outs[k], ins[m]), fn, ": job ", k, "'s out overlaps job ", m, "'s in");
@@ -805,6 +788,8 @@ namespace {
 struct KvArg {
     const void *k = nullptr, *v = nullptr;
     const Kv8View *q8 = nullptr;
+    const int32_t *block_table = nullptr;
+    int64_t page_stride = 0;
 };
 
 // Pointers, alignment and - for the 8-bit view - that it holds every row [0, pos0 + T): storage below g0, the tail
@@ -814,7 +799,11 @@ void check_kv(const char *fn, const KvArg &kv, int64_t capacity, const Attention
         STRIX_CHECK(kv.k != nullptr && kv.v != nullptr, fn, ": null K/V cache (k=", kv.k, ", v=", kv.v, ")");
         STRIX_CHECK(reinterpret_cast<uintptr_t>(kv.k) % 16 == 0 && reinterpret_cast<uintptr_t>(kv.v) % 16 == 0, fn,
                     ": K/V caches (", kv.k, ", ", kv.v, ") must be 16-byte aligned for vector loads");
-        STRIX_CHECK(capacity >= s.pos0 + s.T, fn, ": KV cache capacity ", capacity, " < pos0 + T = ", s.pos0 + s.T);
+        if (kv.block_table) {
+            STRIX_CHECK(capacity == 256 && kv.page_stride > 0, fn, ": paged KV requires page size 256 and page_stride > 0");
+        } else {
+            STRIX_CHECK(capacity >= s.pos0 + s.T, fn, ": KV cache capacity ", capacity, " < pos0 + T = ", s.pos0 + s.T);
+        }
         return;
     }
     const Kv8View &x = *kv.q8;
@@ -827,8 +816,12 @@ void check_kv(const char *fn, const KvArg &kv, int64_t capacity, const Attention
                 ": 8-bit K/V store / tail / new rows must be 16-byte aligned (", (const void *)x.store, ", ", x.tail_in,
                 ", ", x.k_new, ", ", x.v_new, ")");
     STRIX_CHECK(x.W == s.Hk * s.D, fn, ": 8-bit K/V view has rows of ", x.W, " values, the shape Hk * D = ", s.Hk * s.D);
-    STRIX_CHECK(x.capacity % kKv8Group == 0 && x.capacity >= s.pos0 + s.T, fn, ": 8-bit K/V capacity ", x.capacity,
-                ", expected a multiple of ", kKv8Group, " >= pos0 + T = ", s.pos0 + s.T);
+    if (x.block_table) {
+        STRIX_CHECK(x.capacity == 256 && x.page_stride > 0, fn, ": paged 8-bit K/V requires capacity 256 and page_stride > 0");
+    } else {
+        STRIX_CHECK(x.capacity % kKv8Group == 0 && x.capacity >= s.pos0 + s.T, fn, ": 8-bit K/V capacity ", x.capacity,
+                    ", expected a multiple of ", kKv8Group, " >= pos0 + T = ", s.pos0 + s.T);
+    }
     STRIX_CHECK(x.pos0 == s.pos0, fn, ": 8-bit K/V view is for a call at ", x.pos0, ", the shape's pos0 is ", s.pos0);
     STRIX_CHECK(x.capacity * x.W <= (int64_t)UINT32_MAX, fn, ": 8-bit K/V capacity ", x.capacity, " rows of ", x.W,
                 " values - over 2^32 codes, past the readers' 32-bit offsets (kv8_math::Kv8Reader)");
@@ -840,8 +833,9 @@ void check_kv(const char *fn, const KvArg &kv, int64_t capacity, const Attention
                     "(staged_k=", x.staged_k, ", staged_v=", x.staged_v, ")");
         STRIX_CHECK(a16(x.staged_k) && a16(x.staged_v), fn, ": staged K/V (", x.staged_k, ", ", x.staged_v,
                     ") must be 16-byte aligned");
-        STRIX_CHECK(x.staged_rows >= need && x.staged_rows <= x.capacity, fn, ": 8-bit K/V view stages ",
-                    x.staged_rows, " rows, the call's last query needs ", need, " (capacity ", x.capacity, ")");
+        STRIX_CHECK(x.staged_rows >= need && (x.block_table || x.staged_rows <= x.capacity), fn,
+                    ": 8-bit K/V view stages ", x.staged_rows, " rows, the call's last query needs ", need,
+                    " (capacity ", x.capacity, ")");
         // The WMMA kernel's staged loads take 32-bit byte offsets (StagedReader::ks_at); FP32 is the widest dtype.
         STRIX_CHECK(x.staged_rows * x.W * 4 <= (int64_t)UINT32_MAX, fn, ": 8-bit K/V view stages ", x.staged_rows,
                     " rows of ", x.W, " values - over 4 GiB a copy, past the kernels' 32-bit offsets");
@@ -856,7 +850,8 @@ void with_reader(const KvArg &kv, int64_t W, F &&f) {
         if (kv.q8 && kv.q8->staged_k) return f(kv8_math::StagedReader<T>(*kv.q8));
     }
     if (kv.q8) f(kv8_math::Kv8Reader<T>(*kv.q8));
-    else f(kv8_math::PlainReader<T>{static_cast<const T *>(kv.k), static_cast<const T *>(kv.v), W});
+    else f(kv8_math::PlainReader<T>{static_cast<const T *>(kv.k), static_cast<const T *>(kv.v), W, kv.block_table,
+                                   kv.page_stride});
 }
 
 // The staged copy holds K in F16 for the WMMA kernel's F16 scores (kv8_dequant k_f16); the vector kernels read BF16.
@@ -867,46 +862,56 @@ void refuse_staged(const char *fn, const KvArg &kv) {
 }
 
 int wave_size(const char *fn) {
-    static const int warp = [] {
-        int dev = 0, w = 0;
-        STRIX_HIP_CHECK(hipGetDevice(&dev), "attention: current device");
-        STRIX_HIP_CHECK(hipDeviceGetAttribute(&w, hipDeviceAttributeWarpSize, dev), "attention: warp size");
-        return w;
-    }();
+    const int warp = device_warp_size(32);
     STRIX_CHECK(warp == 32, fn, ": built for wave32 (2 halves of D per key), device wave size ", warp);
     return warp;
 }
 
-void attention_impl(const void *q, const void *gate, const KvArg &kv, int64_t capacity, const AttentionShape &s,
-                    float scale, void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream) {
-    const char *fn = "attention";
-    STRIX_CHECK(q != nullptr && gate != nullptr && out != nullptr && workspace != nullptr, fn, ": null pointer (q=", q,
-                ", gate=", gate, ", out=", out, ", ws=", (const void *)workspace, ")");
+int64_t gathered_max_keys(const AttentionShape &s, int64_t sel_ld) {
+    const int64_t budget = sel_ld * kQsaTokens + (kQsaTokens - 1);  // selected blocks + a tail
+    return s.pos0 + s.T < budget ? s.pos0 + s.T : budget;
+}
+
+template <bool GATHER>
+void attention_dispatch(const void *q, const void *gate, const KvArg &kv, int64_t capacity, const AttentionShape &s,
+                        const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
+                        float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream) {
+    const char *fn = GATHER ? "attention_gathered" : "attention";
+    if constexpr (GATHER) {
+        STRIX_CHECK(q != nullptr && gate != nullptr && out != nullptr && workspace != nullptr && sel != nullptr &&
+                        nsel != nullptr && err != nullptr,
+                    fn, ": null pointer (q=", q, ", gate=", gate, ", out=", out, ", ws=", (const void *)workspace,
+                    ", sel=", (const void *)sel, ", nsel=", (const void *)nsel, ", err=", (const void *)err, ")");
+    } else {
+        STRIX_CHECK(q != nullptr && gate != nullptr && out != nullptr && workspace != nullptr, fn, ": null pointer (q=",
+                    q, ", gate=", gate, ", out=", out, ", ws=", (const void *)workspace, ")");
+    }
     check_shape(s);
     check_kv(fn, kv, capacity, s);
     refuse_staged(fn, kv);
     STRIX_CHECK(std::isfinite(scale) && scale > 0, fn, ": scale = ", scale);
     STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    const size_t need = attention_workspace_bytes(s);
+    const size_t need = GATHER ? attention_gathered_workspace_bytes(s, sel_ld) : attention_workspace_bytes(s);
     STRIX_CHECK(workspace_bytes >= need, fn, ": workspace ", workspace_bytes, " bytes, need ", need);
     const int warp = wave_size(fn);
-    const int64_t kps = keys_per_split(s, s.pos0 + s.T), splits = (s.pos0 + s.T + kps - 1) / kps;
+    const int64_t n = GATHER ? gathered_max_keys(s, sel_ld) : (s.pos0 + s.T);
+    const int64_t kps = keys_per_split(s, n), splits = (n + kps - 1) / kps;
     dim3 grid((unsigned)splits, (unsigned)s.Hk, (unsigned)s.T), block((unsigned)(warp * (s.Hq / s.Hk)));
     dim3 cgrid((unsigned)s.Hq, (unsigned)s.T), cblock(kD);
     const size_t q_lds = (size_t)(s.Hq / s.Hk) * kD * 4;
     if (act == Act::F32) {
         with_reader<float, false>(kv, s.Hk * kD, [&](auto rd) {
-            attention_partial_kernel<float, false><<<grid, block, q_lds, stream>>>(
+            attention_partial_kernel<float, GATHER><<<grid, block, q_lds, stream>>>(
                 static_cast<const float *>(q), s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace, splits,
-                nullptr, nullptr, 0, nullptr);
+                sel, nsel, sel_ld, err);
         });
         attention_combine_kernel<float><<<cgrid, cblock, 0, stream>>>(workspace, splits, static_cast<const float *>(gate),
                                                                       s.q_ts, s.q_hs, s.Hq, static_cast<float *>(out));
     } else {
         with_reader<uint16_t, false>(kv, s.Hk * kD, [&](auto rd) {
-            attention_partial_kernel<uint16_t, false><<<grid, block, q_lds, stream>>>(
+            attention_partial_kernel<uint16_t, GATHER><<<grid, block, q_lds, stream>>>(
                 static_cast<const uint16_t *>(q), s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace,
-                splits, nullptr, nullptr, 0, nullptr);
+                splits, sel, nsel, sel_ld, err);
         });
         attention_combine_kernel<uint16_t><<<cgrid, cblock, 0, stream>>>(workspace, splits,
                                                                          static_cast<const uint16_t *>(gate), s.q_ts,
@@ -920,23 +925,16 @@ void attention_impl(const void *q, const void *gate, const KvArg &kv, int64_t ca
 
 void attention(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                const AttentionShape &s, float scale, void *out, float *workspace, size_t workspace_bytes, Act act,
-               hipStream_t stream) {
-    attention_impl(q, gate, KvArg{k_cache, v_cache, nullptr}, capacity, s, scale, out, workspace, workspace_bytes, act,
-                   stream);
+               hipStream_t stream, const int32_t *block_table, int64_t page_stride) {
+    attention_dispatch<false>(q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, nullptr,
+                              nullptr, 0, scale, out, workspace, workspace_bytes, nullptr, act, stream);
 }
 
 void attention(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s, float scale, void *out,
                float *workspace, size_t workspace_bytes, Act act, hipStream_t stream) {
-    attention_impl(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, scale, out, workspace, workspace_bytes, act,
-                   stream);
+    attention_dispatch<false>(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, nullptr, nullptr, 0, scale, out,
+                              workspace, workspace_bytes, nullptr, act, stream);
 }
-
-namespace {
-int64_t gathered_max_keys(const AttentionShape &s, int64_t sel_ld) {
-    const int64_t budget = sel_ld * kQsaTokens + (kQsaTokens - 1);  // selected blocks + a tail
-    return s.pos0 + s.T < budget ? s.pos0 + s.T : budget;
-}
-}  // namespace
 
 size_t attention_gathered_workspace_bytes(const AttentionShape &s, int64_t sel_ld) {
     check_shape(s);
@@ -946,71 +944,19 @@ size_t attention_gathered_workspace_bytes(const AttentionShape &s, int64_t sel_l
     return (size_t)(s.T * s.Hq * splits * (kD + 2)) * 4;
 }
 
-namespace {
-void attention_gathered_impl(const void *q, const void *gate, const KvArg &kv, int64_t capacity,
-                             const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld,
-                             float scale, void *out, float *workspace, size_t workspace_bytes, uint32_t *err, Act act,
-                             hipStream_t stream) {
-    const char *fn = "attention_gathered";
-    STRIX_CHECK(q != nullptr && gate != nullptr && out != nullptr && workspace != nullptr && sel != nullptr &&
-                    nsel != nullptr && err != nullptr,
-                fn, ": null pointer (q=", q, ", gate=", gate, ", out=", out, ", ws=", (const void *)workspace, ", sel=",
-                (const void *)sel, ", nsel=", (const void *)nsel, ", err=", (const void *)err, ")");
-    check_shape(s);
-    check_kv(fn, kv, capacity, s);
-    refuse_staged(fn, kv);
-    STRIX_CHECK(std::isfinite(scale) && scale > 0, fn, ": scale = ", scale);
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    const size_t need = attention_gathered_workspace_bytes(s, sel_ld);
-    STRIX_CHECK(workspace_bytes >= need, fn, ": workspace ", workspace_bytes, " bytes, need ", need);
-    const int warp = wave_size(fn);
-    const int64_t n = gathered_max_keys(s, sel_ld), kps = keys_per_split(s, n), splits = (n + kps - 1) / kps;
-    dim3 grid((unsigned)splits, (unsigned)s.Hk, (unsigned)s.T), block((unsigned)(warp * (s.Hq / s.Hk)));
-    dim3 cgrid((unsigned)s.Hq, (unsigned)s.T), cblock(kD);
-    const size_t q_lds = (size_t)(s.Hq / s.Hk) * kD * 4;
-    if (act == Act::F32) {
-        with_reader<float, false>(kv, s.Hk * kD, [&](auto rd) {
-            attention_partial_kernel<float, true><<<grid, block, q_lds, stream>>>(
-                static_cast<const float *>(q), s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace, splits,
-                sel, nsel, sel_ld, err);
-        });
-        attention_combine_kernel<float><<<cgrid, cblock, 0, stream>>>(workspace, splits, static_cast<const float *>(gate),
-                                                                      s.q_ts, s.q_hs, s.Hq, static_cast<float *>(out));
-    } else {
-        with_reader<uint16_t, false>(kv, s.Hk * kD, [&](auto rd) {
-            attention_partial_kernel<uint16_t, true><<<grid, block, q_lds, stream>>>(
-                static_cast<const uint16_t *>(q), s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace,
-                splits, sel, nsel, sel_ld, err);
-        });
-        attention_combine_kernel<uint16_t><<<cgrid, cblock, 0, stream>>>(workspace, splits,
-                                                                         static_cast<const uint16_t *>(gate), s.q_ts,
-                                                                         s.q_hs, s.Hq, static_cast<uint16_t *>(out));
-    }
-    STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), kv.q8 ? " kv8" : "", " T=", s.T, " pos0=", s.pos0, " Hq=", s.Hq,
-                           " Hk=", s.Hk, " splits=", splits);
-}
-}  // namespace
-
 void attention_gathered(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                         const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale,
                         void *out, float *workspace, size_t workspace_bytes, uint32_t *err, Act act,
-                        hipStream_t stream) {
-    attention_gathered_impl(q, gate, KvArg{k_cache, v_cache, nullptr}, capacity, s, sel, nsel, sel_ld, scale, out,
-                            workspace, workspace_bytes, err, act, stream);
+                        hipStream_t stream, const int32_t *block_table, int64_t page_stride) {
+    attention_dispatch<true>(q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, sel,
+                             nsel, sel_ld, scale, out, workspace, workspace_bytes, err, act, stream);
 }
 
 void attention_gathered(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
                         const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                         float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream) {
-    attention_gathered_impl(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel, nsel, sel_ld, scale, out,
-                            workspace, workspace_bytes, err, act, stream);
-}
-
-void check_attention_error(const uint32_t *err, const char *what) {
-    STRIX_CHECK(err != nullptr, "check_attention_error(", what, "): null err");
-    uint32_t e[3];
-    STRIX_HIP_CHECK(hipMemcpy(e, err, sizeof(e), hipMemcpyDeviceToHost), "reading attention error word for ", what);
-    report_attention_error(e, what);
+    attention_dispatch<true>(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel, nsel, sel_ld, scale, out,
+                             workspace, workspace_bytes, err, act, stream);
 }
 
 void report_attention_error(const uint32_t e[3], const char *what) {
@@ -1079,9 +1025,7 @@ void wmma_attention_checks(const char *fn, const void *q, const void *gate, cons
     STRIX_CHECK(std::isfinite(scale) && scale > 0, fn, ": scale = ", scale);
     STRIX_CHECK(reinterpret_cast<uintptr_t>(q) % 16 == 0 && s.q_ts % 8 == 0 && s.q_hs % 8 == 0, fn, ": q ", q,
                 " and its strides (token ", s.q_ts, ", head ", s.q_hs, ") must be 16-byte aligned");
-    int dev = 0, warp = 0;
-    STRIX_HIP_CHECK(hipGetDevice(&dev), fn, ": current device");
-    STRIX_HIP_CHECK(hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev), fn, ": warp size");
+    const int warp = device_warp_size(256);
     STRIX_CHECK(warp == 32, fn, ": needs wave32 (gfx11 WMMA), device wave size ", warp);
 }
 size_t wmma_workspace(const AttentionShape &s, int64_t n) {
@@ -1089,30 +1033,20 @@ size_t wmma_workspace(const AttentionShape &s, int64_t n) {
     return (size_t)(s.T * s.Hq * splits * (kD + 2)) * 4;
 }
 
-void attention_wmma_impl(const void *q, const void *gate, const KvArg &kv, int64_t capacity, const AttentionShape &s,
-                         float scale, void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
-                         AttnPrecision precision) {
-    const char *fn = "attention_wmma";
+template <bool GATHER>
+void attention_wmma_dispatch(const char *fn, const void *q, const void *gate, const KvArg &kv, int64_t capacity,
+                             const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld,
+                             float scale, void *out, float *workspace, size_t workspace_bytes, uint32_t *err, Act act,
+                             hipStream_t stream, AttnPrecision precision) {
     wmma_attention_checks(fn, q, gate, kv, out, workspace, capacity, s, scale, act);
-    const size_t need = attention_wmma_workspace_bytes(s);
+    if constexpr (GATHER)
+        STRIX_CHECK(sel != nullptr && nsel != nullptr && err != nullptr, fn, ": null pointer (sel=", (const void *)sel,
+                    ", nsel=", (const void *)nsel, ", err=", (const void *)err, ")");
+    const size_t need = GATHER ? attention_gathered_wmma_workspace_bytes(s, sel_ld) : attention_wmma_workspace_bytes(s);
     STRIX_CHECK(workspace_bytes >= need, fn, ": workspace ", workspace_bytes, " bytes, need ", need);
-    wmma_attention_launch(false, q, gate, kv, s, s.pos0 + s.T, nullptr, nullptr, 0, scale, out, workspace, nullptr,
-                          stream, precision);
-    STRIX_HIP_CHECK_LAUNCH(fn, kv.q8 ? " kv8" : "", " T=", s.T, " pos0=", s.pos0, " Hq=", s.Hq, " Hk=", s.Hk);
-}
-
-void attention_gathered_wmma_impl(const void *q, const void *gate, const KvArg &kv, int64_t capacity,
-                                  const AttentionShape &s, const int32_t *sel, const int32_t *nsel, int64_t sel_ld,
-                                  float scale, void *out, float *workspace, size_t workspace_bytes, uint32_t *err,
-                                  Act act, hipStream_t stream, AttnPrecision precision) {
-    const char *fn = "attention_gathered_wmma";
-    wmma_attention_checks(fn, q, gate, kv, out, workspace, capacity, s, scale, act);
-    STRIX_CHECK(sel != nullptr && nsel != nullptr && err != nullptr, fn, ": null pointer (sel=", (const void *)sel,
-                ", nsel=", (const void *)nsel, ", err=", (const void *)err, ")");
-    const size_t need = attention_gathered_wmma_workspace_bytes(s, sel_ld);
-    STRIX_CHECK(workspace_bytes >= need, fn, ": workspace ", workspace_bytes, " bytes, need ", need);
-    wmma_attention_launch(true, q, gate, kv, s, gathered_max_keys(s, sel_ld), sel, nsel, sel_ld, scale, out, workspace,
-                          err, stream, precision);
+    const int64_t max_keys = GATHER ? gathered_max_keys(s, sel_ld) : s.pos0 + s.T;
+    wmma_attention_launch(GATHER, q, gate, kv, s, max_keys, sel, nsel, sel_ld, scale, out, workspace, err, stream,
+                          precision);
     STRIX_HIP_CHECK_LAUNCH(fn, kv.q8 ? " kv8" : "", " T=", s.T, " pos0=", s.pos0, " Hq=", s.Hq, " Hk=", s.Hk);
 }
 }  // namespace
@@ -1124,16 +1058,17 @@ size_t attention_wmma_workspace_bytes(const AttentionShape &s) {
 
 void attention_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
                     const AttentionShape &s, float scale, void *out, float *workspace, size_t workspace_bytes, Act act,
-                    hipStream_t stream, AttnPrecision precision) {
-    attention_wmma_impl(q, gate, KvArg{k_cache, v_cache, nullptr}, capacity, s, scale, out, workspace, workspace_bytes,
-                        act, stream, precision);
+                    hipStream_t stream, AttnPrecision precision, const int32_t *block_table, int64_t page_stride) {
+    attention_wmma_dispatch<false>("attention_wmma", q, gate, KvArg{k_cache, v_cache, nullptr, block_table, page_stride},
+                                   capacity, s, nullptr, nullptr, 0, scale, out, workspace, workspace_bytes, nullptr,
+                                   act, stream, precision);
 }
 
 void attention_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s, float scale,
                     void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
                     AttnPrecision precision) {
-    attention_wmma_impl(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, scale, out, workspace, workspace_bytes,
-                        act, stream, precision);
+    attention_wmma_dispatch<false>("attention_wmma", q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, nullptr,
+                                   nullptr, 0, scale, out, workspace, workspace_bytes, nullptr, act, stream, precision);
 }
 
 size_t attention_gathered_wmma_workspace_bytes(const AttentionShape &s, int64_t sel_ld) {
@@ -1146,17 +1081,19 @@ size_t attention_gathered_wmma_workspace_bytes(const AttentionShape &s, int64_t 
 void attention_gathered_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache,
                              int64_t capacity, const AttentionShape &s, const int32_t *sel, const int32_t *nsel,
                              int64_t sel_ld, float scale, void *out, float *workspace, size_t workspace_bytes,
-                             uint32_t *err, Act act, hipStream_t stream, AttnPrecision precision) {
-    attention_gathered_wmma_impl(q, gate, KvArg{k_cache, v_cache, nullptr}, capacity, s, sel, nsel, sel_ld, scale, out,
-                                 workspace, workspace_bytes, err, act, stream, precision);
+                             uint32_t *err, Act act, hipStream_t stream, AttnPrecision precision,
+                             const int32_t *block_table, int64_t page_stride) {
+    attention_wmma_dispatch<true>("attention_gathered_wmma", q, gate,
+                                  KvArg{k_cache, v_cache, nullptr, block_table, page_stride}, capacity, s, sel, nsel,
+                                  sel_ld, scale, out, workspace, workspace_bytes, err, act, stream, precision);
 }
 
 void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
                              const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                              float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
                              AttnPrecision precision) {
-    attention_gathered_wmma_impl(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel, nsel, sel_ld, scale, out,
-                                 workspace, workspace_bytes, err, act, stream, precision);
+    attention_wmma_dispatch<true>("attention_gathered_wmma", q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel,
+                                  nsel, sel_ld, scale, out, workspace, workspace_bytes, err, act, stream, precision);
 }
 
 }  // namespace strix::kernels

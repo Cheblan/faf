@@ -19,7 +19,7 @@
 
 namespace strix {
 
-enum class Arch { Qwen3_5, Qwen4Exp, Qwen4Moe };  // Qwen3.5 dense (0.8B), qwen4_exp (125B), qwen4_moe (35B-A3B)
+enum class Arch { Qwen4Exp, Qwen4Moe };  // qwen4_exp (125B), qwen4_moe (35B-A3B)
 enum class LayerKind { LinearAttention, FullAttention };
 
 struct MergeGroup {
@@ -36,7 +36,6 @@ struct MergeGroup {
 std::vector<MergeGroup> merge_plan(Arch arch, const std::string &prefix, LayerKind kind);
 
 using TensorLookup = std::function<const TensorInfo *(const std::string &name)>;  // nullptr if absent
-using TensorData = std::function<const void *(const TensorInfo &t)>;
 
 struct MergedLayout {
     MergeGroup group;
@@ -49,10 +48,5 @@ struct MergedLayout {
 // share K (and, for experts, the rows split into whole experts). Throws naming
 // the group, part and shapes otherwise.
 MergedLayout resolve_merge(const MergeGroup &g, const TensorLookup &lookup);
-
-// Quantizes the merged weight part by part, in row chunks (a 512-expert part
-// never needs a full FP32 copy). Byte-identical to quantizing each part alone
-// and appending.
-Q4Weight quantize_merged(const MergedLayout &m, const TensorLookup &lookup, const TensorData &data, int64_t G);
 
 }  // namespace strix

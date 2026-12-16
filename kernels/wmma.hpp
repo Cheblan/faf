@@ -18,10 +18,6 @@
 
 namespace strix::kernels {
 
-// Host entry point for the layout test: c [16, 16] FP32 = a [16, 16] * b^T, with a and bt [16, 16] as BF16 bits
-// row-major (bt = B transposed, the weight layout). Device pointers; synchronous on the null stream.
-void wmma_tile_product(const uint16_t *a, const uint16_t *bt, float *c);
-
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
 typedef __bf16 wmma_bf16x16 __attribute__((ext_vector_type(16)));
 typedef float wmma_f32x8 __attribute__((ext_vector_type(8)));
@@ -68,6 +64,12 @@ __device__ inline wmma_f16x16 wmma_load_rows_a16_f16(const uint16_t *p, int ld) 
 
 // Row of accumulator element v on this lane (its column is lane % 16).
 __device__ inline int wmma_c_row(int v) { return 2 * v + (int)(threadIdx.x % 32) / 16; }
+
+__device__ inline void lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
 #endif
 
 }  // namespace strix::kernels

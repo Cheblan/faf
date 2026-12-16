@@ -4,7 +4,6 @@
 #include "kernels/rope_math.hpp"
 #include "kernels/wmma.hpp"
 
-#include <hip/hip_cooperative_groups.h>
 
 #include <algorithm>
 #include <climits>
@@ -39,7 +38,8 @@ template <typename T>
 __global__ void __launch_bounds__(kThreads)
     block_keys_kernel(const T *raw, int64_t raw_ts, int64_t T_, int64_t pos0, const T *tail_in, T *tail_out, int D,
                       const float *w, float eps, const float *inv_freq, float cos_sin_scale, int rot, T *bk,
-                      int64_t cap, int64_t b0, int64_t nblocks, const int64_t *pos3, int64_t p3base, int64_t rope_delta) {
+                      int64_t cap, int64_t b0, int64_t nblocks, const int64_t *pos3, int64_t p3base, int64_t rope_delta,
+                      const int32_t *block_table, int64_t page_stride) {
     __shared__ float xs[kMaxD];
     __shared__ float red[kThreads];
     const int64_t tail0 = (pos0 / kQsaBlock) * kQsaBlock;  // first position held by tail_in
@@ -81,6 +81,10 @@ __global__ void __launch_bounds__(kThreads)
     const int half = rot / 2;
     constexpr bool kBF16 = sizeof(T) == 2;
     const int64_t *tr = pos3 ? pos3 + 3 * (b * kQsaBlock - p3base) : nullptr;  // the block's first key's triple
+    const int64_t bp = block_table ? (b & 63) : b;
+    T *bk_p = block_table ? reinterpret_cast<T *>(reinterpret_cast<uint8_t *>(bk) +
+                                                  (int64_t)block_table[b >> 6] * page_stride)
+                          : bk;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float y = xs[d];
         if (d < rot) {
@@ -90,7 +94,7 @@ __global__ void __launch_bounds__(kThreads)
             rm::rotate<kBF16>(xs[i], xs[i + half], c, s, y0, y1);
             y = d < half ? y0 : y1;
         }
-        store(bk, ((int64_t)(d / 8) * cap + b) * 8 + d % 8, y);
+        store(bk_p, ((int64_t)(d / 8) * cap + bp) * 8 + d % 8, y);
     }
 }
 
@@ -112,11 +116,22 @@ __device__ inline void load8(const uint16_t *p, int64_t i, float (&v)[8]) {
 // QN: queries per block - kScQ, or 1 for a one-row call (decode): the rows loop's bookkeeping made T = 1 ~3% slower
 // than the one-query kernel it replaced; the QN = 1 instance has that kernel's shape again. Same products in the same
 // order either way.
+template <typename P>
+__device__ inline const P *uniform_ptr_wave(const P *p) {
+    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+    return reinterpret_cast<const P *>((static_cast<uintptr_t>(hi) << 32) | lo);
+}
+
 constexpr int kScQ = 8;
-template <typename T, int QN>
+template <typename T, int QN, int HN>
 __global__ void __launch_bounds__(kThreads)
-    scores_kernel(const T *q, int64_t q_ts, int64_t q_hs, int64_t T_rows, int64_t pos0, int H, int D, const T *bk,
-                  int64_t cap, float *scores, int64_t ld) {
+    scores_kernel(const T *__restrict__ q, int64_t q_ts, int64_t q_hs, int64_t T_rows, int64_t pos0, int H_rt, int D,
+                  const T *__restrict__ bk, int64_t cap, float *__restrict__ scores, int64_t ld,
+                  const int32_t *__restrict__ block_table, int64_t page_stride) {
+    constexpr int kH = HN > 0 ? HN : kMaxH;
+    const int H = HN > 0 ? HN : H_rt;
     extern __shared__ float qs[];  // [QN][H][D]
     const int64_t t0 = (int64_t)blockIdx.y * QN;
     const int nq = (int)(T_rows - t0 < QN ? T_rows - t0 : QN);
@@ -128,31 +143,37 @@ __global__ void __launch_bounds__(kThreads)
     // The last query sees the most blocks; a key past it is past every query of the group.
     const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= (pos0 + t0 + nq) / kQsaBlock) return;
-    float acc[QN][kMaxH];
+    float acc[QN][kH];
 #pragma unroll
     for (int tq = 0; tq < QN; ++tq)
 #pragma unroll
-        for (int h = 0; h < kMaxH; ++h) acc[tq][h] = 0.f;
+        for (int h = 0; h < kH; ++h) acc[tq][h] = 0.f;
+    const int64_t bp = block_table ? (b & 63) : b;
+    const T *bk_p = block_table
+                        ? uniform_ptr_wave(reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(bk) +
+                                                                       (int64_t)block_table[b >> 6] * page_stride))
+                        : bk;
     for (int c = 0; c < D / 8; ++c) {
         float v[8];
-        load8(bk, ((int64_t)c * cap + b) * 8, v);
+        load8(bk_p, ((int64_t)c * cap + bp) * 8, v);
 #pragma unroll
         for (int tq = 0; tq < QN; ++tq)
             if (tq < nq)
 #pragma unroll
-                for (int h = 0; h < kMaxH; ++h)
-                    if (h < H)
+                for (int h = 0; h < kH; ++h)
+                    if (HN > 0 || h < H)
 #pragma unroll
                         for (int e = 0; e < 8; ++e) acc[tq][h] = fmaf(qs[(tq * H + h) * D + c * 8 + e], v[e], acc[tq][h]);
     }
+    const float sqrt_d = sqrtf((float)D);
 #pragma unroll
     for (int tq = 0; tq < QN; ++tq) {
         if (tq >= nq || b >= (pos0 + t0 + tq + 1) / kQsaBlock) continue;  // query t0 + tq doesn't see block b
         float s = 0.f;
 #pragma unroll
-        for (int h = 0; h < kMaxH; ++h)
-            if (h < H) s += fmaxf(acc[tq][h], 0.f);
-        scores[(t0 + tq) * ld + b] = s / sqrtf((float)D);
+        for (int h = 0; h < kH; ++h)
+            if (HN > 0 || h < H) s += fmaxf(acc[tq][h], 0.f);
+        scores[(t0 + tq) * ld + b] = s / sqrt_d;
     }
 }
 
@@ -167,17 +188,25 @@ constexpr int kSwKeys = 64, kSwQ = 128, kSwWaves = kSwQ / 16, kSwThreads = kSwWa
 constexpr int64_t kQsaScoresWmmaMinT = 64;  // below: the scalar kernel (decode, MTP verifies, short prefill tails)
 
 __global__ void __launch_bounds__(kSwThreads)
-    scores_wmma_kernel(const uint16_t *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t pos0, int H, int D,
-                       const uint16_t *bk, int64_t cap, int64_t nb, float *scores, int64_t ld) {
+    scores_wmma_kernel(const uint16_t *__restrict__ q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t pos0, int H, int D,
+                       const uint16_t *__restrict__ bk, int64_t cap, int64_t nb, float *__restrict__ scores, int64_t ld,
+                       const int32_t *__restrict__ block_table, int64_t page_stride) {
     extern __shared__ __attribute__((aligned(16))) uint16_t ks[];  // kSwKeys * (D + 8)
     const int kld = D + 8;  // padded row (16-byte multiple)
     const int64_t b0 = (int64_t)blockIdx.x * kSwKeys;
+    const uint16_t *__restrict__ bk_p =
+        block_table ? reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(bk) +
+                                                         (int64_t)block_table[blockIdx.x] * page_stride)
+                    : bk;
     // The 64 keys' rows: element (b, d) of the block-key cache sits at ((d / 8) * cap + b) * 8 + d % 8.
     for (int i = threadIdx.x; i < kSwKeys * (D / 8); i += kSwThreads) {
         const int j = i % kSwKeys, c = i / kSwKeys;
         const int64_t b = b0 + j;
         uint4 v = {0u, 0u, 0u, 0u};
-        if (b < nb) v = *reinterpret_cast<const uint4 *>(bk + ((int64_t)c * cap + b) * 8);
+        if (b < nb) {
+            const int64_t bp = block_table ? (int64_t)j : b;
+            v = *reinterpret_cast<const uint4 *>(bk_p + ((int64_t)c * cap + bp) * 8);
+        }
         *reinterpret_cast<uint4 *>(ks + j * kld + c * 8) = v;
     }
     __syncthreads();
@@ -264,10 +293,31 @@ __device__ inline bool arrive_last(uint32_t *count, uint32_t nwg) {
     return s_last;
 }
 
+// Exclusive sum of v over the threads before this one (thread order) and the workgroup's total, for kThreads = 256.
+__device__ inline uint32_t wg256_scan_u32(uint32_t v, int *s_wave, uint32_t &total) {
+    const int lane = (int)threadIdx.x % warpSize, wave = (int)threadIdx.x / warpSize, nw = kThreads / warpSize;
+    uint32_t inc = v;
+    for (int off = 1; off < warpSize; off <<= 1) {
+        const uint32_t o = (uint32_t)__shfl_up((int)inc, off);
+        if (lane >= off) inc += o;
+    }
+    if (lane == warpSize - 1) s_wave[wave] = (int)inc;
+    __syncthreads();
+    uint32_t wbefore = 0, tot = 0;
+    for (int w = 0; w < nw; ++w) {
+        const uint32_t c = (uint32_t)s_wave[w];
+        wbefore += w < wave ? c : 0u;
+        tot += c;
+    }
+    __syncthreads();  // s_wave is reused
+    total = tot;
+    return wbefore + inc - v;
+}
+
 __global__ void __launch_bounds__(kThreads)
     topk_hist_kernel(const float *scores, int64_t ld, int64_t pos0, int k, int pass, uint32_t *ws) {
     __shared__ uint32_t hist[kBins];
-    __shared__ int scan[kThreads];
+    __shared__ int s_wave[kThreads / 32];
     __shared__ uint32_t s_digit, s_above;
     __shared__ int s_idx;
     const int64_t t = blockIdx.y, n = (pos0 + t + 1) / kQsaBlock;
@@ -301,15 +351,9 @@ __global__ void __launch_bounds__(kThreads)
     const int j = threadIdx.x;
     uint32_t own = 0;
     for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
-    scan[kThreads - 1 - j] = (int)own;  // reversed: an inclusive scan then sums the bins from the top down
-    __syncthreads();
-    for (int o = 1; o < kThreads; o <<= 1) {
-        const int v = (int)threadIdx.x >= o ? scan[threadIdx.x - o] : 0;
-        __syncthreads();
-        scan[threadIdx.x] += v;
-        __syncthreads();
-    }
-    uint32_t above = (uint32_t)scan[kThreads - 1 - j] - own;
+    uint32_t total_bins = 0;
+    const uint32_t before = wg256_scan_u32(own, s_wave, total_bins);
+    uint32_t above = total_bins - (before + own);
     if (above < remaining && above + own >= remaining) {  // exactly one thread (the matching keys >= remaining)
         for (int b = kPer - 1; b >= 0; --b) {
             const uint32_t c = hist[j * kPer + b];
@@ -332,19 +376,22 @@ __global__ void __launch_bounds__(kThreads)
     if (equal <= need) return;
     __syncthreads();
     int taken = 0;
+    const int lane = (int)threadIdx.x % warpSize, wave = (int)threadIdx.x / warpSize, nw = kThreads / warpSize;
     for (int64_t start = 0; start < n && taken < (int)need; start += kThreads) {
         const int64_t i = start + threadIdx.x;
-        const int f = (i < n && order_key(row[i]) == key) ? 1 : 0;
-        scan[threadIdx.x] = f;
+        const bool f = (i < n && order_key(row[i]) == key);
+        const unsigned long long bm = __ballot(f);
+        const int in_wave = __popcll(bm & ((1ull << lane) - 1ull)) + (f ? 1 : 0);
+        if (lane == 0) s_wave[wave] = __popcll(bm);
         __syncthreads();
-        for (int o = 1; o < kThreads; o <<= 1) {  // inclusive scan (Hillis-Steele)
-            const int v = (int)threadIdx.x >= o ? scan[threadIdx.x - o] : 0;
-            __syncthreads();
-            scan[threadIdx.x] += v;
-            __syncthreads();
+        int wbefore = 0, wtot = 0;
+        for (int w_i = 0; w_i < nw; ++w_i) {
+            const int c = s_wave[w_i];
+            wbefore += w_i < wave ? c : 0;
+            wtot += c;
         }
-        if (f && taken + scan[threadIdx.x] == (int)need) s_idx = (int)i;
-        taken += scan[kThreads - 1];
+        if (f && taken + wbefore + in_wave == (int)need) s_idx = (int)i;
+        taken += wtot;
         __syncthreads();
     }
     if (threadIdx.x == 0) w[kWsIdxThr] = (uint32_t)s_idx;
@@ -462,15 +509,10 @@ __device__ inline void row_select(const Src &src, int64_t n, int k, int32_t *out
         const int j = threadIdx.x;
         uint32_t own = 0;
         for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
-        scan[kRowThreads - 1 - j] = (int)own;  // reversed: an inclusive scan then sums the bins from the top down
-        __syncthreads();
-        for (int o = 1; o < kRowThreads; o <<= 1) {
-            const int v = j >= o ? scan[j - o] : 0;
-            __syncthreads();
-            scan[j] += v;
-            __syncthreads();
-        }
-        uint32_t above = (uint32_t)scan[kRowThreads - 1 - j] - own;
+        (void)scan;
+        uint32_t total_bins = 0;
+        const uint32_t before = row_scan_u32(own, s_wave, total_bins);
+        uint32_t above = total_bins - (before + own);
         if (above < remaining && above + own >= remaining) {  // exactly one thread
             for (int b = kPer - 1; b >= 0; --b) {
                 const uint32_t c = hist[j * kPer + b];
@@ -580,7 +622,9 @@ constexpr int kBoundPer = 4;
 constexpr int kBoundSurvivors = kThreads * kBoundPer;
 __global__ void __launch_bounds__(kThreads) topk_filter_bound_kernel(const float *scores, int64_t ld, int64_t pos0, int k,
                                                                      uint32_t *fw) {
-    __shared__ uint32_t surv[kBoundSurvivors];
+    __shared__ uint32_t hist[kBins];
+    __shared__ int s_wave[kThreads / 32];
+    __shared__ uint32_t s_digit, s_above;
     const int64_t t = blockIdx.x, n = (pos0 + t + 1) / kQsaBlock;
     uint32_t *w = fw + t * kFwStride;
     if (threadIdx.x == 0) w[kFwCount] = 0u;
@@ -606,29 +650,50 @@ __global__ void __launch_bounds__(kThreads) topk_filter_bound_kernel(const float
                 best[b] = key, key = x;
             }
     }
+    // 3-pass radix select over the <= 1024 non-zero survivors in registers to find the rank-r key.
+    uint32_t prefix = 0u, remaining = (uint32_t)r;
+    constexpr int kPer = kBins / kThreads;
+    const int j = threadIdx.x;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = kPassShift[pass];
+        const uint32_t mask = kPassMask[pass], dmask = pass == 2 ? 1023u : 2047u;
+        for (int i = j; i < kBins; i += kThreads) hist[i] = 0u;
+        __syncthreads();
 #pragma unroll
-    for (int b = 0; b < kBoundPer; ++b) surv[threadIdx.x * kBoundPer + b] = best[b];
-    if (threadIdx.x == 0) w[kFwBound] = 0u;  // stays 0 if fewer than r real survivors: everything (fallback past the cap)
-    __syncthreads();
-    // The rank-r survivor by counting (as kernels/logits_topk places its candidates): a survivor with fewer than r
-    // greater and at least r greater-or-equal is it - one barrier and broadcast LDS reads instead of a sort's 55
-    // barrier stages (17.5 ms at 8192 x 117,760, rocprofv3).
-#pragma unroll
-    for (int b = 0; b < kBoundPer; ++b) {
-        const uint32_t key = best[b];
-        if (key == 0u) continue;
-        int gt = 0, ge = 0;
-        for (int c = 0; c < kBoundSurvivors; ++c) {
-            const uint32_t o = surv[c];
-            gt += o > key ? 1 : 0;
-            ge += o >= key ? 1 : 0;
+        for (int b = 0; b < kBoundPer; ++b) {
+            const uint32_t key = best[b];
+            if (key != 0u && (key & mask) == prefix) atomicAdd(&hist[(key >> shift) & dmask], 1u);
         }
-        if (gt < r && ge >= r) w[kFwBound] = key;  // every thread that finds it writes the same key
+        __syncthreads();
+        uint32_t own = 0u;
+        for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
+        uint32_t tot = 0u;
+        const uint32_t before = wg256_scan_u32(own, s_wave, tot);
+        if (pass == 0 && tot < remaining) {
+            if (j == 0) w[kFwBound] = 0u;
+            return;
+        }
+        uint32_t above = tot - (before + own);
+        if (above < remaining && above + own >= remaining) {
+            for (int b = kPer - 1; b >= 0; --b) {
+                const uint32_t c = hist[j * kPer + b];
+                if (above + c >= remaining) {
+                    s_digit = (uint32_t)(j * kPer + b), s_above = above;
+                    break;
+                }
+                above += c;
+            }
+        }
+        __syncthreads();
+        prefix |= s_digit << shift;
+        remaining -= s_above;
+        __syncthreads();
     }
+    if (j == 0) w[kFwBound] = prefix;
 }
 
-// Grid (chunks, T): a workgroup's chunk of kTopkChunk blocks; its picks compacted in LDS, then one atomic reserves
-// their place in the query's list (entries past the cap are counted, not stored).
+// Grid (chunks, T): a workgroup's chunk of kTopkChunk blocks; its picks compacted in LDS via wave ballot, then one
+// atomic reserves their place in the query's list (entries past the cap are counted, not stored).
 __global__ void __launch_bounds__(kThreads)
     topk_filter_kernel(const float *scores, int64_t ld, int64_t pos0, int k, uint32_t *fw, int64_t cap) {
     __shared__ uint32_t s_key[kTopkChunk];
@@ -643,10 +708,18 @@ __global__ void __launch_bounds__(kThreads)
     __syncthreads();
     const int64_t i1 = std::min<int64_t>(n, i0 + kTopkChunk);
     const float *row = scores + t * ld;
-    for (int64_t i = i0 + threadIdx.x; i < i1; i += kThreads) {
-        const uint32_t key = order_key(row[i]);
-        if (key >= bound) {
-            const uint32_t at = atomicAdd(&s_n, 1u);
+    const uint32_t lane = (uint32_t)(threadIdx.x % warpSize);
+    for (int64_t base = i0; base < i1; base += kThreads) {
+        const int64_t i = base + threadIdx.x;
+        const uint32_t key = (i < i1) ? order_key(row[i]) : 0u;
+        const bool keep = (i < i1) && (key >= bound);
+        const unsigned long long bm = __ballot(keep);
+        const uint32_t wcnt = (uint32_t)__popcll(bm);
+        uint32_t wbase = 0u;
+        if (lane == 0u && wcnt) wbase = atomicAdd(&s_n, wcnt);
+        wbase = (uint32_t)__shfl((int)wbase, 0);
+        if (keep) {
+            const uint32_t at = wbase + (uint32_t)__popcll(bm & ((1ull << lane) - 1ull));
             s_key[at] = key, s_id[at] = (int32_t)i;
         }
     }
@@ -693,12 +766,98 @@ __global__ void __launch_bounds__(kRowThreads)
         row_select(RowSrc{scores + t * ld}, n, k, out, nsel + t, hist, scan, s_wave, s_digit, s_above);
         return;
     }
-    // Candidates into LDS, padded to a power of two with block index INT_MAX, then a bitonic sort by block index.
+    // Load unsorted candidates into LDS; run 3-pass radix on c_key[0..m) first.
+    // Only if ties at the threshold exceed remaining (eq_total > remaining) do we sort all m by c_id for tie-breaking.
+    for (int64_t i = threadIdx.x; i < m; i += kRowThreads) {
+        c_key[i] = w[kFwCand + 2 * i];
+        c_id[i] = w[kFwCand + 2 * i + 1];
+    }
+    __syncthreads();
+    uint32_t prefix = 0u, remaining = (uint32_t)k;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = kPassShift[pass];
+        const uint32_t mask = kPassMask[pass], dmask = pass == 2 ? 1023u : 2047u;
+        for (int i = threadIdx.x; i < kBins; i += kRowThreads) hist[i] = 0u;
+        __syncthreads();
+        for (int64_t i = threadIdx.x; i < m; i += kRowThreads) {
+            const uint32_t key = c_key[i];
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & dmask], 1u);
+        }
+        __syncthreads();
+        constexpr int kPer = kBins / kRowThreads;
+        const int j = threadIdx.x;
+        uint32_t own = 0;
+        for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
+        uint32_t total_bins = 0;
+        const uint32_t before = row_scan_u32(own, s_wave, total_bins);
+        uint32_t above = total_bins - (before + own);
+        if (above < remaining && above + own >= remaining) {
+            for (int b = kPer - 1; b >= 0; --b) {
+                const uint32_t c = hist[j * kPer + b];
+                if (above + c >= remaining) {
+                    s_digit = (uint32_t)(j * kPer + b), s_above = above;
+                    break;
+                }
+                above += c;
+            }
+        }
+        __syncthreads();
+        prefix |= s_digit << shift;
+        remaining -= s_above;
+        __syncthreads();
+    }
+    const int64_t per = (m + kRowThreads - 1) / kRowThreads;
+    const int64_t b0 = std::min<int64_t>(m, (int64_t)threadIdx.x * per), b1 = std::min<int64_t>(m, b0 + per);
+    uint32_t gt = 0, eq = 0;
+    for (int64_t i = b0; i < b1; ++i) {
+        const uint32_t key = c_key[i];
+        gt += key > prefix ? 1u : 0u;
+        eq += key == prefix ? 1u : 0u;
+    }
+    uint32_t total;
+    const uint32_t before = row_scan_u32((gt << kRowEqBits) | eq, s_wave, total);
+    const uint32_t eq_total = total & kRowEqMask;
+    if (eq_total <= remaining) {
+        // Common path: all eq candidates fit, so no id-order tie-breaking is needed; collect k winners and sort k IDs.
+        uint32_t s_out[8];
+        int n_local = 0;
+        uint32_t at = (before >> kRowEqBits) + (before & kRowEqMask);
+        for (int64_t i = b0; i < b1; ++i) {
+            if (c_key[i] >= prefix && at < (uint32_t)k) {
+                s_out[n_local++] = c_id[i];
+                ++at;
+            }
+        }
+        __syncthreads();
+        int p2_k = 1;
+        while (p2_k < k) p2_k <<= 1;
+        for (int i = threadIdx.x; i < p2_k; i += kRowThreads) c_id[i] = 0xffffffffu;
+        __syncthreads();
+        uint32_t at2 = (before >> kRowEqBits) + (before & kRowEqMask);
+        for (int l = 0; l < n_local; ++l) c_id[at2 + l] = s_out[l];
+        __syncthreads();
+        for (int size = 2; size <= p2_k; size <<= 1)
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int i = threadIdx.x; i < p2_k; i += kRowThreads) {
+                    const int j = i ^ stride;
+                    if (j > i) {
+                        const bool up = (i & size) == 0;
+                        const uint32_t a = c_id[i], b = c_id[j];
+                        if ((a > b) == up) c_id[i] = b, c_id[j] = a;
+                    }
+                }
+                __syncthreads();
+            }
+        for (int i = threadIdx.x; i < k; i += kRowThreads) out[i] = (int32_t)c_id[i];
+        if (threadIdx.x == 0) nsel[t] = (int32_t)((total >> kRowEqBits) + eq_total);
+        return;
+    }
+    // Tie-break path: sort candidates by block index ascending, then select lowest indices for ties.
     int64_t p2 = 1;
     while (p2 < m) p2 <<= 1;
-    for (int64_t i = threadIdx.x; i < p2; i += kRowThreads) {
-        c_key[i] = i < m ? w[kFwCand + 2 * i] : 0u;
-        c_id[i] = i < m ? w[kFwCand + 2 * i + 1] : 0xffffffffu;
+    for (int64_t i = m + threadIdx.x; i < p2; i += kRowThreads) {
+        c_key[i] = 0u;
+        c_id[i] = 0xffffffffu;
     }
     __syncthreads();
     for (int64_t size = 2; size <= p2; size <<= 1)
@@ -717,191 +876,39 @@ __global__ void __launch_bounds__(kRowThreads)
             }
             __syncthreads();
         }
-    row_select(CandSrc{c_key, c_id}, m, k, out, nsel + t, hist, scan, s_wave, s_digit, s_above);
+    const int64_t per_s = (m + kRowThreads - 1) / kRowThreads;
+    const int64_t s0 = std::min<int64_t>(m, (int64_t)threadIdx.x * per_s), s1 = std::min<int64_t>(m, s0 + per_s);
+    uint32_t s_gt = 0, s_eq = 0;
+    for (int64_t i = s0; i < s1; ++i) {
+        const uint32_t key = c_key[i];
+        s_gt += key > prefix ? 1u : 0u;
+        s_eq += key == prefix ? 1u : 0u;
+    }
+    uint32_t s_tot;
+    const uint32_t s_bef = row_scan_u32((s_gt << kRowEqBits) | s_eq, s_wave, s_tot);
+    const uint32_t gt_before = s_bef >> kRowEqBits, eq_before = s_bef & kRowEqMask;
+    int64_t at = (int64_t)gt_before + std::min<uint32_t>(eq_before, remaining);
+    uint32_t eq_rank = eq_before;
+    for (int64_t i = s0; i < s1; ++i) {
+        const uint32_t key = c_key[i];
+        const bool take = key > prefix || (key == prefix && eq_rank++ < remaining);
+        if (take && at < k) out[at] = (int32_t)c_id[i];
+        at += take ? 1 : 0;
+    }
+    if (threadIdx.x == 0)
+        nsel[t] = (int32_t)((s_tot >> kRowEqBits) + std::min<uint32_t>(s_tot & kRowEqMask, remaining));
 }
 
-// Cooperative top-k: the split path's parallelism in one launch. Grid (W, T) of kThreads, all resident
-// (hipLaunchCooperativeKernel); workgroup w of query t owns a contiguous chunk of its row. Each of the three radix
-// passes: chunk histogram in LDS, nonzero bins added into the row's global histogram for that pass, grid sync, then
-// every workgroup reads the whole histogram and picks the same digit (no hand-off). Select: each workgroup counts its
-// chunk's keys above / equal to the threshold, grid sync, an exclusive sum over the lower workgroups gives where its
-// chunk's selection starts and how many equal keys came before - so the output is in index order (no sort) with
-// ties to the lower block. After that sync every histogram has been read: each workgroup zeroes its share of them,
-// so the workspace is zeros again for the next call. Rows with n <= k take everything (they still join the syncs).
-constexpr int kCoopMaxWgs = 64;  // workgroups per query at most
-// Per-query coop workspace, uint32 words: three pass histograms, then (above, equal) per workgroup.
-constexpr int64_t kCoopHist = 0, kCoopCounts = 3 * kBins, kCoopStride = 3 * kBins + 2 * kCoopMaxWgs,
-                  kCoopWords = kQsaTopkRowMaxT * kCoopStride;  // at the workspace's start, before the split rows
-
-__device__ inline int wg_scan_flag(bool f, int *s_wave, int &total) {  // as row_scan_flag, for kThreads
-    const int lane = (int)threadIdx.x % warpSize, wave = (int)threadIdx.x / warpSize, nw = kThreads / warpSize;
-    const unsigned long long b = __ballot(f);
-    const int in_wave = __popcll(b & ((1ull << lane) - 1ull));
-    if (lane == 0) s_wave[wave] = __popcll(b);
-    __syncthreads();
-    int before = 0, tot = 0;
-    for (int w = 0; w < nw; ++w) {
-        const int c = s_wave[w];
-        before += w < wave ? c : 0;
-        tot += c;
-    }
-    __syncthreads();
-    total = tot;
-    return before + in_wave;
-}
-
-__global__ void __launch_bounds__(kThreads)
-    topk_coop_kernel(const float *scores, int64_t ld, int64_t pos0, int k, int32_t *sel, int32_t *nsel, uint32_t *ws) {
-    namespace cg = cooperative_groups;
-    cg::grid_group grid = cg::this_grid();
-    __shared__ uint32_t hist[kBins];
-    __shared__ int scan[kThreads];
-    __shared__ int s_wave[kThreads / 32];
-    __shared__ uint32_t s_digit, s_above;
-    const int64_t t = blockIdx.y, n = (pos0 + t + 1) / kQsaBlock;
-    const int W = (int)gridDim.x, w = (int)blockIdx.x;
-    const int64_t chunk = (n + W - 1) / W, i0 = std::min<int64_t>(n, (int64_t)w * chunk), i1 = std::min<int64_t>(n, i0 + chunk);
-    const bool all = n <= k;
-    int32_t *out = sel + t * k;
-    uint32_t *cw = ws + t * kCoopStride;
-    const float *row = scores + t * ld;
-    uint32_t prefix = 0u, remaining = (uint32_t)k;
-    for (int pass = 0; pass < 3; ++pass) {
-        const int shift = kPassShift[pass];
-        const uint32_t mask = kPassMask[pass], dmask = pass == 2 ? 1023u : 2047u;
-        uint32_t *gh = cw + kCoopHist + pass * kBins;
-        if (!all) {
-            for (int i = threadIdx.x; i < kBins; i += kThreads) hist[i] = 0u;
-            __syncthreads();
-            for (int64_t i = i0 + threadIdx.x; i < i1; i += kThreads) {
-                const uint32_t key = order_key(row[i]);
-                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & dmask], 1u);
-            }
-            __syncthreads();
-            for (int i = threadIdx.x; i < kBins; i += kThreads)
-                if (hist[i]) atomicAdd(&gh[i], hist[i]);
-        }
-        grid.sync();
-        if (all) continue;
-        for (int i = threadIdx.x; i < kBins; i += kThreads) hist[i] = atomic_load(&gh[i]);
-        __syncthreads();
-        constexpr int kPer = kBins / kThreads;
-        const int j = threadIdx.x;
-        uint32_t own = 0;
-        for (int b = 0; b < kPer; ++b) own += hist[j * kPer + b];
-        scan[kThreads - 1 - j] = (int)own;
-        __syncthreads();
-        for (int o = 1; o < kThreads; o <<= 1) {
-            const int v = j >= o ? scan[j - o] : 0;
-            __syncthreads();
-            scan[j] += v;
-            __syncthreads();
-        }
-        uint32_t above = (uint32_t)scan[kThreads - 1 - j] - own;
-        if (above < remaining && above + own >= remaining) {
-            for (int b = kPer - 1; b >= 0; --b) {
-                const uint32_t c = hist[j * kPer + b];
-                if (above + c >= remaining) {
-                    s_digit = (uint32_t)(j * kPer + b), s_above = above;
-                    break;
-                }
-                above += c;
-            }
-        }
-        __syncthreads();
-        prefix |= s_digit << shift;
-        remaining -= s_above;
-        __syncthreads();
-    }
-    // Counts per workgroup chunk: above the threshold, equal to it.
-    if (!all) {
-        int gt = 0, eq = 0;
-        for (int64_t start = i0; start < i1; start += kThreads) {
-            const int64_t i = start + threadIdx.x;
-            const uint32_t key = i < i1 ? order_key(row[i]) : 0u;
-            int tg, te;
-            wg_scan_flag(i < i1 && key > prefix, s_wave, tg);
-            wg_scan_flag(i < i1 && key == prefix, s_wave, te);
-            gt += tg, eq += te;
-        }
-        if (threadIdx.x == 0) cw[kCoopCounts + 2 * w] = (uint32_t)gt, cw[kCoopCounts + 2 * w + 1] = (uint32_t)eq;
-    }
-    grid.sync();
-    // Every histogram has been read: zero this workgroup's share for the next call.
-    for (int64_t i = (int64_t)w * kThreads + threadIdx.x; i < 3 * kBins; i += (int64_t)W * kThreads) cw[kCoopHist + i] = 0u;
-    if (all) {
-        for (int64_t i = i0 + threadIdx.x; i < i1; i += kThreads) out[i] = (int32_t)i;
-        if (w == 0 && threadIdx.x == 0) nsel[t] = (int32_t)n;
-        return;
-    }
-    int gt_before = 0, eq_before = 0, gt_all = 0, eq_all = 0;
-    for (int v = 0; v < W; ++v) {
-        const int g = (int)atomic_load(&cw[kCoopCounts + 2 * v]), e = (int)atomic_load(&cw[kCoopCounts + 2 * v + 1]);
-        if (v < w) gt_before += g, eq_before += e;
-        gt_all += g, eq_all += e;
-    }
-    int taken = gt_before + std::min(eq_before, (int)remaining), eq_seen = eq_before;
-    for (int64_t start = i0; start < i1; start += kThreads) {
-        const int64_t i = start + threadIdx.x;
-        const uint32_t key = i < i1 ? order_key(row[i]) : 0u;
-        const bool eq = i < i1 && key == prefix;
-        int eq_total;
-        const int eq_rank = wg_scan_flag(eq, s_wave, eq_total);
-        const bool take = (i < i1 && key > prefix) || (eq && eq_seen + eq_rank < (int)remaining);
-        int total;
-        const int at = wg_scan_flag(take, s_wave, total);
-        if (take && taken + at < k) out[taken + at] = (int32_t)i;  // more than k would be a bug: nsel reports it
-        taken += total, eq_seen += eq_total;
-    }
-    if (w == W - 1 && threadIdx.x == 0) nsel[t] = (int32_t)(gt_all + std::min(eq_all, (int)remaining));
-}
-
-// Workgroups the cooperative kernel may have resident at once on this device (queried once).
-int64_t coop_max_resident() {
-    static const int64_t r = [] {
-        int dev = 0, per = 0;
-        hipDeviceProp_t prop{};
-        STRIX_HIP_CHECK(hipGetDevice(&dev), "qsa_topk coop: hipGetDevice");
-        STRIX_HIP_CHECK(hipGetDeviceProperties(&prop, dev), "qsa_topk coop: hipGetDeviceProperties");
-        STRIX_CHECK(prop.cooperativeLaunch, "qsa_topk coop: device ", dev, " has no cooperative launch");
-        STRIX_HIP_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, reinterpret_cast<const void *>(topk_coop_kernel),
-                                                                     kThreads, 0),
-                        "qsa_topk coop: occupancy");
-        STRIX_CHECK(per >= 1 && prop.multiProcessorCount >= 1, "qsa_topk coop: occupancy ", per, " x ",
-                    prop.multiProcessorCount, " multiprocessors");
-        return (int64_t)per * prop.multiProcessorCount;  // HIP counts WGPs on gfx1151: per WGP x WGPs, same units
-    }();
-    return r;
-}
-
-size_t act_bytes(const char *fn, Act act) {
-    STRIX_CHECK(act == Act::F32 || act == Act::BF16, fn, ": unsupported activation dtype ", (int)act);
-    return act == Act::F32 ? 4 : 2;
-}
-
-bool overlaps(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
-    auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
-    return x < y + b_bytes && y < x + a_bytes;
-}
 
 }  // namespace
 
-std::vector<std::pair<size_t, size_t>> qsa_block_keys_used_ranges(int64_t cap_blocks, int64_t D, size_t es, int64_t nb) {
-    STRIX_CHECK(cap_blocks >= 1 && D >= 8 && D % 8 == 0 && (es == 2 || es == 4) && nb >= 0 && nb <= cap_blocks,
-                "qsa_block_keys_used_ranges: cap_blocks = ", cap_blocks, ", D = ", D, ", es = ", es, ", nb = ", nb,
-                " (expected cap_blocks >= 1, D % 8 == 0, es 2 or 4, nb in [0, cap_blocks])");
-    std::vector<std::pair<size_t, size_t>> r;
-    if (nb == 0) return r;
-    for (int64_t c = 0; c < D / 8; ++c) r.push_back({(size_t)(c * cap_blocks * 8) * es, (size_t)(nb * 8) * es});
-    return r;
-}
 
 void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, const void *tail_in, void *tail_out,
                     int64_t D, const float *k_norm, float eps, const float *inv_freq, int64_t rot_dim,
                     void *block_keys, int64_t cap_blocks, Act act, hipStream_t stream, float cos_sin_scale,
-                    const MropePos &pos3, int64_t rope_delta) {
+                    const MropePos &pos3, int64_t rope_delta, const int32_t *block_table, int64_t page_stride) {
     const char *fn = "qsa_block_keys";
-    const size_t es = act_bytes(fn, act);
+    const size_t es = act_elem_size(fn, act);
     STRIX_CHECK(raw && k_norm && inv_freq && block_keys && tail_out && (tail_in || pos0 % kQsaBlock == 0), fn,
                 ": null pointer (raw=", raw, ", k_norm=", (const void *)k_norm, ", inv_freq=", (const void *)inv_freq,
                 ", block_keys=", block_keys, ", tail_in=", tail_in, ", tail_out=", tail_out, ")");
@@ -914,9 +921,13 @@ void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, co
     STRIX_CHECK(std::isfinite(cos_sin_scale) && cos_sin_scale >= 1.0f && cos_sin_scale <= 2.0f, fn,
                 ": cos_sin_scale = ", cos_sin_scale, ", expected finite, 1..2 (YaRN's attention factor)");
     const int64_t b0 = pos0 / kQsaBlock, b1 = (pos0 + T) / kQsaBlock, nblocks = std::max<int64_t>(0, b1 - b0);
-    STRIX_CHECK(b1 <= cap_blocks, fn, ": block ", b1 - 1, " beyond the cache's ", cap_blocks, " blocks");
-    STRIX_CHECK(tail_in == nullptr || !overlaps(tail_in, (size_t)(3 * D) * es, tail_out, (size_t)(3 * D) * es), fn,
-                ": tail_out overlaps tail_in (use two buffers: other workgroups may still read tail_in)");
+    if (block_table) {
+        STRIX_CHECK(cap_blocks == 64 && page_stride > 0, fn, ": paged mode requires cap_blocks = 64 and page_stride > 0");
+    } else {
+        STRIX_CHECK(b1 <= cap_blocks, fn, ": block ", b1 - 1, " beyond the cache's ", cap_blocks, " blocks");
+    }
+    STRIX_CHECK(tail_in == nullptr || !buffers_overlap(tail_in, (size_t)(3 * D) * es, tail_out, (size_t)(3 * D) * es),
+                fn, ": tail_out overlaps tail_in (use two buffers: other workgroups may still read tail_in)");
     if (pos3.pos3 != nullptr) {
         const int64_t tail0 = b0 * kQsaBlock;  // the earliest position a completed block's key ropes at
         STRIX_CHECK(pos3.base == tail0 && pos3.rows >= pos0 + T - tail0 &&
@@ -929,27 +940,32 @@ void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, co
         block_keys_kernel<float><<<grid, kThreads, 0, stream>>>(
             static_cast<const float *>(raw), raw_ts, T, pos0, static_cast<const float *>(tail_in),
             static_cast<float *>(tail_out), (int)D, k_norm, eps, inv_freq, cos_sin_scale, (int)rot_dim, static_cast<float *>(block_keys),
-            cap_blocks, b0, nblocks, pos3.pos3, pos3.base, rope_delta);
+            cap_blocks, b0, nblocks, pos3.pos3, pos3.base, rope_delta, block_table, page_stride);
     else
         block_keys_kernel<uint16_t><<<grid, kThreads, 0, stream>>>(
             static_cast<const uint16_t *>(raw), raw_ts, T, pos0, static_cast<const uint16_t *>(tail_in),
             static_cast<uint16_t *>(tail_out), (int)D, k_norm, eps, inv_freq, cos_sin_scale, (int)rot_dim,
-            static_cast<uint16_t *>(block_keys), cap_blocks, b0, nblocks, pos3.pos3, pos3.base, rope_delta);
+            static_cast<uint16_t *>(block_keys), cap_blocks, b0, nblocks, pos3.pos3, pos3.base, rope_delta,
+            block_table, page_stride);
     STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " T=", T, " pos0=", pos0, " blocks=", nblocks);
 }
 
 void qsa_scores(const void *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t pos0, int64_t H, int64_t D,
                 const void *block_keys, int64_t cap_blocks, float *scores, int64_t ld, Act act, hipStream_t stream,
-                ScoresPath path) {
+                ScoresPath path, const int32_t *block_table, int64_t page_stride) {
     const char *fn = "qsa_scores";
-    act_bytes(fn, act);
+    act_elem_size(fn, act);
     STRIX_CHECK(q && block_keys && scores, fn, ": null pointer (q=", q, ", block_keys=", block_keys, ", scores=",
                 (void *)scores, ")");
     STRIX_CHECK(T >= 1 && T <= kMaxTokens && pos0 >= 0, fn, ": T = ", T, " (1..", kMaxTokens, "), pos0 = ", pos0);
     STRIX_CHECK(H >= 1 && H <= kMaxH, fn, ": H = ", H, " heads, expected 1..", kMaxH);
     STRIX_CHECK(D >= 8 && D <= kMaxD && D % 8 == 0, fn, ": D = ", D, ", expected a multiple of 8 up to ", kMaxD);
     const int64_t nb = (pos0 + T) / kQsaBlock;
-    STRIX_CHECK(nb <= cap_blocks, fn, ": ", nb, " blocks beyond the cache's ", cap_blocks);
+    if (block_table) {
+        STRIX_CHECK(cap_blocks == 64 && page_stride > 0, fn, ": paged mode requires cap_blocks = 64 and page_stride > 0");
+    } else {
+        STRIX_CHECK(nb <= cap_blocks, fn, ": ", nb, " blocks beyond the cache's ", cap_blocks);
+    }
     STRIX_CHECK(ld >= std::max<int64_t>(nb, 1), fn, ": scores row stride ld = ", ld, " < ", nb, " blocks");
     STRIX_CHECK(reinterpret_cast<uintptr_t>(block_keys) % 16 == 0, fn, ": block_keys must be 16-byte aligned");
     if (nb == 0) return;  // no complete block yet: nothing to score
@@ -964,32 +980,37 @@ void qsa_scores(const void *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t po
         const size_t ks_bytes = (size_t)kSwKeys * (size_t)(D + 8) * sizeof(uint16_t);
         scores_wmma_kernel<<<(unsigned)((nb + kSwKeys - 1) / kSwKeys), kSwThreads, ks_bytes, stream>>>(
             static_cast<const uint16_t *>(q), q_ts, q_hs, T, pos0, (int)H, (int)D,
-            static_cast<const uint16_t *>(block_keys), cap_blocks, nb, scores, ld);
+            static_cast<const uint16_t *>(block_keys), cap_blocks, nb, scores, ld, block_table, page_stride);
         STRIX_HIP_CHECK_LAUNCH(fn, " wmma T=", T, " pos0=", pos0, " blocks=", nb);
         return;
     }
-    const int qn = T == 1 ? 1 : kScQ;
+    const int qn = T == 1 ? 1 : (T <= 4 ? 4 : kScQ);
     dim3 grid((unsigned)((nb + kThreads - 1) / kThreads), (unsigned)((T + qn - 1) / qn)), block(kThreads);
     const size_t lds = (size_t)qn * (size_t)H * (size_t)D * sizeof(float);
     STRIX_CHECK(lds <= 64 * 1024, fn, ": ", qn, " queries x ", H, " heads x ", D, " dims = ", lds,
                 " bytes of LDS, over 64 KiB");
-    auto launch = [&](auto qn_c) {
+    auto launch = [&](auto qn_c, auto hn_c) {
         constexpr int QN = decltype(qn_c)::value;
+        constexpr int HN = decltype(hn_c)::value;
         if (act == Act::F32)
-            scores_kernel<float, QN><<<grid, block, lds, stream>>>(static_cast<const float *>(q), q_ts, q_hs, T, pos0,
-                                                                   (int)H, (int)D,
-                                                                   static_cast<const float *>(block_keys), cap_blocks,
-                                                                   scores, ld);
+            scores_kernel<float, QN, HN><<<grid, block, lds, stream>>>(
+                static_cast<const float *>(q), q_ts, q_hs, T, pos0, (int)H, (int)D,
+                static_cast<const float *>(block_keys), cap_blocks, scores, ld, block_table, page_stride);
         else
-            scores_kernel<uint16_t, QN><<<grid, block, lds, stream>>>(static_cast<const uint16_t *>(q), q_ts, q_hs, T,
-                                                                      pos0, (int)H, (int)D,
-                                                                      static_cast<const uint16_t *>(block_keys),
-                                                                      cap_blocks, scores, ld);
+            scores_kernel<uint16_t, QN, HN><<<grid, block, lds, stream>>>(
+                static_cast<const uint16_t *>(q), q_ts, q_hs, T, pos0, (int)H, (int)D,
+                static_cast<const uint16_t *>(block_keys), cap_blocks, scores, ld, block_table, page_stride);
+    };
+    auto dispatch_h = [&](auto qn_c) {
+        if (H == 4) launch(qn_c, std::integral_constant<int, 4>{});
+        else launch(qn_c, std::integral_constant<int, 0>{});
     };
     if (qn == 1)
-        launch(std::integral_constant<int, 1>{});
+        dispatch_h(std::integral_constant<int, 1>{});
+    else if (qn == 4)
+        dispatch_h(std::integral_constant<int, 4>{});
     else
-        launch(std::integral_constant<int, kScQ>{});
+        dispatch_h(std::integral_constant<int, kScQ>{});
     STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " T=", T, " pos0=", pos0, " blocks=", nb);
 }
 
@@ -999,29 +1020,7 @@ static int64_t filter_words(int64_t T) { return T * kFwStride + 1; }
 
 size_t qsa_topk_workspace_bytes(int64_t T) {
     STRIX_CHECK(T >= 1 && T <= kMaxTokens, "qsa_topk_workspace_bytes: T = ", T, ", expected 1..", kMaxTokens);
-    // The coop path's words for kQsaTopkRowMaxT queries first, then the split path's per query - fixed offsets, so a
-    // call with one T never meets words another T's call left behind (the coop words once sat at T * kWsStride,
-    // and a decode call's counts landed inside a later prefill's split rows - NaNs in a real forward). The filter
-    // path's words go at the very end (filter_words below), past every T's split rows: they aren't kept zero.
-    return (size_t)(kCoopWords + T * kWsStride + filter_words(T)) * sizeof(uint32_t);
-}
-
-int64_t qsa_topk_filter_fallbacks(void *workspace, size_t workspace_bytes, hipStream_t stream) {
-    STRIX_CHECK(workspace && workspace_bytes % 4 == 0 && workspace_bytes >= 4, "qsa_topk_filter_fallbacks: workspace ",
-                workspace, " of ", workspace_bytes, " bytes");
-    uint32_t *counter = static_cast<uint32_t *>(workspace) + workspace_bytes / 4 - 1;  // the last word
-    uint32_t v = 0;
-    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "qsa_topk_filter_fallbacks");
-    STRIX_HIP_CHECK(hipMemcpy(&v, counter, 4, hipMemcpyDeviceToHost), "qsa_topk_filter_fallbacks: read");
-    STRIX_HIP_CHECK(hipMemset(counter, 0, 4), "qsa_topk_filter_fallbacks: reset");
-    return (int64_t)v;
-}
-
-TopkPath qsa_topk_auto_path(int64_t T, int64_t nb) {
-    STRIX_CHECK(T >= 1 && nb >= 0, "qsa_topk_auto_path: T = ", T, ", nb = ", nb, " (expected T >= 1, nb >= 0)");
-    if (nb <= kQsaTopkRowMaxBlocks) return TopkPath::Row;
-    if (T <= kQsaTopkRowSmallMaxT && nb <= kQsaTopkRowSmallMaxBlocks) return TopkPath::Row;
-    return T <= kQsaTopkRowMaxT ? TopkPath::Split : TopkPath::Filter;  // never Coop (upstream #31: coop launch hangs when other streams share GPU)
+    return (size_t)(T * kWsStride + filter_words(T)) * sizeof(uint32_t);
 }
 
 void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t k, int32_t *sel, int32_t *nsel,
@@ -1037,15 +1036,16 @@ void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t 
     STRIX_CHECK(workspace_bytes >= qsa_topk_workspace_bytes(T), fn, ": workspace ", workspace_bytes,
                 " bytes, need ", qsa_topk_workspace_bytes(T), " for T = ", T);
     STRIX_CHECK(reinterpret_cast<uintptr_t>(workspace) % 4 == 0, fn, ": workspace must be 4-byte aligned");
-    STRIX_CHECK(path == TopkPath::Auto || path == TopkPath::Split || path == TopkPath::Row || path == TopkPath::Coop ||
-                    path == TopkPath::Filter || path == TopkPath::FilterTight,
+    STRIX_CHECK(path == TopkPath::Auto || path == TopkPath::Split || path == TopkPath::Row || path == TopkPath::Filter,
                 fn, ": path ", (int)path);
-    const bool small_t = T <= kQsaTopkRowMaxT;
-    if (path == TopkPath::Auto) path = qsa_topk_auto_path(T, nb);
-    // Filter for many queries past the row path's limit (prefill chunks at depth); FilterTight: a candidate list of
-    // exactly k, so most rows take the fallback (tests).
-    if (path == TopkPath::Filter || path == TopkPath::FilterTight) {
-        const int64_t cap = path == TopkPath::FilterTight ? k : kFilterCap;
+    if (path == TopkPath::Auto) {
+        if (nb <= kQsaTopkRowMaxBlocks || (T <= kQsaTopkRowSmallMaxT && nb <= kQsaTopkRowSmallMaxBlocks))
+            path = TopkPath::Row;
+        else
+            path = TopkPath::Filter;
+    }
+    if (path == TopkPath::Filter) {
+        const int64_t cap = kFilterCap;
         // The filter words at the end of the workspace (qsa_topk_workspace_bytes): past every T's split rows.
         uint32_t *end = static_cast<uint32_t *>(workspace) + workspace_bytes / 4;
         uint32_t *fallbacks = end - 1, *fw = end - filter_words(T);
@@ -1059,22 +1059,6 @@ void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t 
         STRIX_HIP_CHECK_LAUNCH(fn, " filter exact T=", T, " pos0=", pos0, " k=", k);
         return;
     }
-    // Explicit Coop only: cooperative launch requires all workgroups resident simultaneously. Auto never picks it (upstream #31).
-    if (path == TopkPath::Coop) {
-        STRIX_CHECK(small_t, fn, ": the coop path takes T <= ", kQsaTopkRowMaxT, ", got T = ", T);
-        const int64_t W = std::clamp<int64_t>(std::min<int64_t>((nb + kTopkChunk - 1) / kTopkChunk,
-                                                                  coop_max_resident() / T),
-                                              1, kCoopMaxWgs);
-        STRIX_CHECK(W * T <= coop_max_resident(), fn, ": coop grid ", W, " x ", T, " exceeds the ", coop_max_resident(),
-                    " resident workgroups");
-        uint32_t *cws = static_cast<uint32_t *>(workspace);
-        int ki = (int)k;
-        void *args[] = {(void *)&scores, (void *)&ld, (void *)&pos0, (void *)&ki, (void *)&sel, (void *)&nsel, (void *)&cws};
-        STRIX_HIP_CHECK(hipLaunchCooperativeKernel(reinterpret_cast<const void *>(topk_coop_kernel), dim3((unsigned)W, (unsigned)T),
-                                                   dim3(kThreads), args, 0, stream),
-                        fn, " coop T=", T, " pos0=", pos0, " k=", k, " W=", W);
-        return;
-    }
     // Row also for prefill chunks (any T) up to kQsaTopkRowMaxBlocks: T = 2048 - row 0.33 / 0.47 /
     // 0.71 / 1.24 / 1.80 ms vs split 1.23 / 3.91 / 4.53 / 5.11 / 5.82 at 1k / 4k / 8k / 12k / 16k blocks; at 32k
     // blocks row 14.7 vs split 9.2, so split past the limit.
@@ -1085,7 +1069,7 @@ void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t 
         STRIX_HIP_CHECK_LAUNCH(fn, " row T=", T, " pos0=", pos0, " k=", k);
         return;
     }
-    auto *ws = static_cast<uint32_t *>(workspace) + kCoopWords;  // the split rows follow the coop words
+    auto *ws = static_cast<uint32_t *>(workspace);
     const dim3 grid((unsigned)std::max<int64_t>(1, (nb + kTopkChunk - 1) / kTopkChunk), (unsigned)T);
     if (nb > k)  // otherwise every query takes all its blocks
         for (int pass = 0; pass < 3; ++pass) {
