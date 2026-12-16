@@ -118,6 +118,7 @@ function parseHelpChoices(help, choices) {
   }
 
   if (items.length < 2 || (!items.some((i) => i.desc) && items.length < 3)) return null;
+  if (choices?.length) items.sort((a, b) => choices.indexOf(a.name) - choices.indexOf(b.name));
   return { intro, items };
 }
 

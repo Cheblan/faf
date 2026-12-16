@@ -47,9 +47,9 @@ var (
 	optionChoices = map[string][]string{
 		"prompt-cache":        {"on", "ram", "off"},
 		"low-memory":          {"adapt", "fail"},
-		"gdn-precision":       {"half-u", "exact", "half", "fast"},
-		"attention-precision": {"fast", "exact"},
-		"kv-cache":            {"q8", "bf16"},
+		"gdn-precision":       {"exact", "half-u", "half", "fast"},
+		"attention-precision": {"exact", "fast"},
+		"kv-cache":            {"bf16", "q8"},
 		"mtp-gate-rule":       {"cost", "margin"},
 		"sampled-gate":        {"cost", "margin"},
 		"mtp-lut-mode":        {"auto", "static"},
