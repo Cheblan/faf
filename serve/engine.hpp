@@ -483,6 +483,7 @@ struct GenerationRequest {
     bool prefill_only = false;    // prefill + cache state only (max_tokens = 0, no decode/sampling)
     bool logprobs = false;        // compute exact logprobs on full logits rows for content tokens
     int top_logprobs = 0;         // 0..20 top alternatives per token when logprobs is true
+    bool raw_completion = false;  // /v1/completions: no text_end_guard, emit logprobs on EOS/flushed tokens
     std::vector<int32_t> force_tool_prefix;  // forced <tool_call>\n<function=... prefix for tool_choice="required"/named
     bool parallel_tool_calls = true;         // false: ban <tool_call> after first completed call
     // Optional stripped-line-number tool-response tokens (separated by -1 sentinels) for SuffixIndex lookup_view.
