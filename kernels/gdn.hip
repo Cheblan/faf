@@ -107,6 +107,13 @@ struct DrParams {
     bool reset;
 };
 
+struct DrNormParams {
+    const uint16_t *z_in = nullptr;
+    int64_t z_ts = 0;
+    const float *gdn_norm = nullptr;
+    float eps = 0.0f;
+};
+
 template <typename T>
 __global__ void __launch_bounds__(kThreads) STRIX_CUMODE
     delta_rule_kernel(const T *qkv, const float *beta, const float *g, const float *state_in, float *state_out, T *out,
@@ -320,10 +327,19 @@ __device__ inline float wg_tiles_max(const wmma_f32x8 *t, int n) {
 
 __device__ __forceinline__ void wg_lds_barrier() { lds_barrier(); }
 
-template <typename T, bool One, bool F16, bool U2 = false>
+__device__ inline float4 shfl_down4_32(float4 v, int s) {
+    return make_float4(__shfl_down(v.x, s, 32), __shfl_down(v.y, s, 32), __shfl_down(v.z, s, 32),
+                       __shfl_down(v.w, s, 32));
+}
+__device__ inline float4 add4_f(float4 a, float4 b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+template <typename T, bool One, bool F16, bool U2 = false, bool FusedNorm = false>
 __global__ void __launch_bounds__(kWgWaves * 32)
     delta_rule_wmma_kernel(const T *qkv, const float *beta, const float *g, const float *state_in, float *state_out,
-                           T *out, DrParams p) {
+                           T *out, DrParams p, std::conditional_t<FusedNorm, DrNormParams, int> np) {
+    static_assert(!FusedNorm || sizeof(T) == 2, "FusedNorm requires BF16");
     constexpr int D = (int)kGdnHeadDim;
     const int64_t h = blockIdx.x, kh = h / (p.Hv / p.Hk);
     const int tid = threadIdx.x, lane = tid % 32, w = tid / 32, col = lane % 16, half = lane / 16, v_w = 16 * w;
@@ -332,18 +348,19 @@ __global__ void __launch_bounds__(kWgWaves * 32)
     // U2 (gdn-precision half-u) = half with the two U-path products (U = T R, S += K~^T U) as F16 hi + lo pairs - K, T,
     // K~^T keep their lo halves; everything else one F16 product.
     // kRaw (U2, BF16 activations): Q, K staged raw - BF16 x a power of two is exact in F16 - with 1/|q|, 1/|k| (and the
-    // scale) applied to the FP32 products, so no product sees Q / K rounding; K~^T's lo half lives in Vs (free after R).
+    // scale) applied to the FP32 products, so no product sees Q / K rounding; K~^T's lo half lives in shared_tp.
     // P as an F16 hi + lo pair too (P U is the chunk's smallest product).
     static_assert(!U2 || (One && F16), "U2 is a half variant");
     constexpr bool OneU = One && !U2;  // the U-path products' form (and P U's)
     constexpr bool kRaw = U2 && sizeof(T) == 2;
     constexpr bool kQKlo = !One || (U2 && !kRaw);  // Kl / Ql hold Q / K lo halves (or K~^T's lo, F32 half-u)
     constexpr int kWgLdT = kRaw ? kWgLdT_Raw : kWgLdT_Half;
+    constexpr bool kAhead = F16 && !U2 && !FusedNorm;
+    constexpr bool kUseVs = (sizeof(T) == 2) && (kAhead || kRaw);
+    constexpr int kWgLdV = (!kRaw && One) ? D : kWgLd;  // half/fast use D=128 to fit <=32KiB LDS; others share kWgLd
+
     __shared__ __attribute__((aligned(16))) uint16_t Kh[kWgC * kWgLd], Kl[kQKlo ? kWgC * kWgLd : 8];
     __shared__ __attribute__((aligned(16))) uint16_t Qh[kWgC * kWgLd], Ql[kQKlo ? kWgC * kWgLd : 8];  // later: K~^T [k][t]
-    // At 256 VGPRs the state S[8] and the chunk prefetch (6 x uint4) leave no room for four separate LDS bases: at_u,
-    // Ph and Pl as sibling __shared__ arrays pushed 4 registers into scratch (20 B). One struct gives the four tiles
-    // constant offsets from a single LDS base - the same 37152 B of shared memory and no spills.
     __shared__ struct {
         union {
             struct {
@@ -358,13 +375,10 @@ __global__ void __launch_bounds__(kWgWaves * 32)
     auto &at_u = shared_tp.at;
     uint16_t *Ph = shared_tp.Ph, *Pl = shared_tp.Pl;
     __shared__ float Qsc[kRaw ? kWgC : 1], Ksc[kRaw ? kWgC : 1];  // kRaw: a row's factor back to normalized
-    // BF16 activations: the chunk's V rows (this value head), loaded with Q and K (16-byte loads, one latency) instead of
-    // 16 scattered 2-byte loads per lane after W and QS. F32 activations (tests) keep the direct loads.
-    constexpr int kWgLdV = (!kRaw && One) ? D : kWgLd;  // half/fast use D=128 to fit <=32KiB LDS; others share kWgLd
-    __shared__ __attribute__((aligned(16))) uint16_t Vs[sizeof(T) == 2 ? kWgC * kWgLdV : 8];
+    __shared__ __attribute__((aligned(16))) uint16_t Vs[kUseVs ? kWgC * kWgLdV : 8];
     __shared__ float G[kWgC], eG[kWgC], B[kWgC], eL[kWgC];
     __shared__ float t_max[kWgWaves];  // half: each wave's max |T| of the chunk (written every chunk: nothing to reset)
-    uint16_t *KTh = Qh, *KTl = kRaw ? Vs : Ql;  // K~^T [128][kWgLdKT], reusing the Q buffers (kRaw: its lo in Vs)
+    uint16_t *KTh = Qh, *KTl = kRaw ? Vs : Ql;  // K~^T [128][kWgLdKT]
 
     // S slice: tile rt holds k rows [16 rt, 16 rt + 16), element v = row 16 rt + 2v + half, column v_w + col.
     wmma_f32x8 S[D / 16];
@@ -375,17 +389,10 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             S[rt][v] = p.reset ? 0.0f : state_in[(h * D + 16 * rt + 2 * v + half) * D + v_w + col];
 
     const float q_scale = rsqrtf((float)D);
-    // BF16 activations: a chunk's Q, K, V (this thread's 16 elements of row tid / 8 each) and wave 0's g / beta are
-    // loaded into registers one chunk ahead - issued right after the previous chunk's staging, so their latency runs
-    // under that chunk's compute. The loads are unconditional at clamped addresses (rows past the end re-read the last
-    // row and are zeroed where staged): a branch around them makes the compiler drain them (vmcnt(0)) before the
-    // compute - the prefetch with guarded loads spilled and lost on the half path.
-    // Named registers, not an array: an indexed uint4 array went to scratch (each prefetch load stored there right
-    // after it returned - its latency exposed at the issue point), though the resource report showed no spills.
     uint4 pq0, pq1, pk0, pk1, pv0, pv1;
     float g_pf = 0.0f, b_pf = 0.0f;
     const auto prefetch = [&](int64_t c) {
-        if constexpr (sizeof(T) == 2) {
+        if constexpr (kAhead && sizeof(T) == 2) {
             const int r = tid / 8, part = tid % 8;
             const int64_t row = c + r < p.T ? c + r : p.T - 1;
             const T *qrow = qkv + row * p.ts + kh * D + part * 16, *krow = qrow + p.Hk * D,
@@ -395,12 +402,10 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             pv0 = reinterpret_cast<const uint4 *>(vrow)[0], pv1 = reinterpret_cast<const uint4 *>(vrow)[1];
             const int64_t tr = c + lane < p.T ? c + lane : p.T - 1;
             g_pf = g[tr * p.Hv + h], b_pf = beta[tr * p.Hv + h];
-        } else
+        } else {
             (void)c;
+        }
     };
-    // Ahead only for half, where it measured faster; the one-pass BF16 and exact variants load at the chunk start.
-    // Not for half-u: the prefetch's registers spill it at 256 VGPRs.
-    constexpr bool kAhead = F16 && !U2;
     if constexpr (kAhead) prefetch(0);
     for (int64_t c0 = 0; c0 < p.T; c0 += kWgC) {
         const int n = p.T - c0 < kWgC ? (int)(p.T - c0) : kWgC;
@@ -410,13 +415,13 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             const int r = tid / 8, part = tid % 8;
             const T *qrow = qkv + (c0 + (r < n ? r : 0)) * p.ts + kh * D + part * 16, *krow = qrow + p.Hk * D;
             const bool in = r < n;
-            if constexpr (sizeof(T) == 2) {
+            if constexpr (kUseVs) {
+                const auto zf = [in](uint4 u) { return in ? u : make_uint4(0, 0, 0, 0); };
                 if constexpr (kAhead) {
-                    const auto zf = [in](uint4 u) { return in ? u : make_uint4(0, 0, 0, 0); };
                     reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[0] = zf(pv0);
                     reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[1] = zf(pv1);
                 } else {
-                    const T *vrow = qkv + (c0 + (in ? r : 0)) * p.ts + 2 * p.Hk * D + h * D + part * 16;
+                    const T *vrow = qkv + (c0 + (r < n ? r : 0)) * p.ts + 2 * p.Hk * D + h * D + part * 16;
                     reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[0] =
                         in ? reinterpret_cast<const uint4 *>(vrow)[0] : make_uint4(0, 0, 0, 0);
                     reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[1] =
@@ -426,8 +431,14 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             {
                 float qv[16], sq = 0.0f;
                 if constexpr (sizeof(T) == 2) {
-                    const uint4 qa = in ? (kAhead ? pq0 : reinterpret_cast<const uint4 *>(qrow)[0]) : make_uint4(0, 0, 0, 0);
-                    const uint4 qb = in ? (kAhead ? pq1 : reinterpret_cast<const uint4 *>(qrow)[1]) : make_uint4(0, 0, 0, 0);
+                    uint4 qa, qb;
+                    if constexpr (kAhead) {
+                        qa = in ? pq0 : make_uint4(0, 0, 0, 0);
+                        qb = in ? pq1 : make_uint4(0, 0, 0, 0);
+                    } else {
+                        qa = in ? reinterpret_cast<const uint4 *>(qrow)[0] : make_uint4(0, 0, 0, 0);
+                        qb = in ? reinterpret_cast<const uint4 *>(qrow)[1] : make_uint4(0, 0, 0, 0);
+                    }
                     const uint32_t qw[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -453,7 +464,8 @@ __global__ void __launch_bounds__(kWgWaves * 32)
                     const int eq = wg_exp(mq);
                     const float sq2 = ldexpf(1.0f, -eq);
 #pragma unroll
-                    for (int e = 0; e < 16; ++e) wg_split<true, F16>(qv[e] * sq2, Qh[r * kWgLd + part * 16 + e], Ql[0]);
+                    for (int e = 0; e < 16; ++e)
+                        wg_split<true, F16>(qv[e] * sq2, Qh[r * kWgLd + part * 16 + e], Ql[0]);
                     if (part == 0) Qsc[r] = ldexpf(iq, eq);
                 } else {
 #pragma unroll
@@ -466,8 +478,14 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             {
                 float kv[16], sk = 0.0f;
                 if constexpr (sizeof(T) == 2) {
-                    const uint4 ka = in ? (kAhead ? pk0 : reinterpret_cast<const uint4 *>(krow)[0]) : make_uint4(0, 0, 0, 0);
-                    const uint4 kb = in ? (kAhead ? pk1 : reinterpret_cast<const uint4 *>(krow)[1]) : make_uint4(0, 0, 0, 0);
+                    uint4 ka, kb;
+                    if constexpr (kAhead) {
+                        ka = in ? pk0 : make_uint4(0, 0, 0, 0);
+                        kb = in ? pk1 : make_uint4(0, 0, 0, 0);
+                    } else {
+                        ka = in ? reinterpret_cast<const uint4 *>(krow)[0] : make_uint4(0, 0, 0, 0);
+                        kb = in ? reinterpret_cast<const uint4 *>(krow)[1] : make_uint4(0, 0, 0, 0);
+                    }
                     const uint32_t kw[8] = {ka.x, ka.y, ka.z, ka.w, kb.x, kb.y, kb.z, kb.w};
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -493,13 +511,15 @@ __global__ void __launch_bounds__(kWgWaves * 32)
                     const int ek = wg_exp(mk);
                     const float sk2 = ldexpf(1.0f, -ek);
 #pragma unroll
-                    for (int e = 0; e < 16; ++e) wg_split<true, F16>(kv[e] * sk2, Kh[r * kWgLd + part * 16 + e], Kl[0]);
+                    for (int e = 0; e < 16; ++e)
+                        wg_split<true, F16>(kv[e] * sk2, Kh[r * kWgLd + part * 16 + e], Kl[0]);
                     if (part == 0) Ksc[r] = ldexpf(ik, ek);
                 } else {
 #pragma unroll
                     for (int e = 0; e < 16; ++e) {
                         const int d = part * 16 + e;
-                        wg_split<kQKlo ? false : true, F16>(kv[e] * ik, Kh[r * kWgLd + d], Kl[kQKlo ? r * kWgLd + d : 0]);
+                        wg_split<kQKlo ? false : true, F16>(kv[e] * ik, Kh[r * kWgLd + d],
+                                                            Kl[kQKlo ? r * kWgLd + d : 0]);
                     }
                 }
             }
@@ -549,11 +569,7 @@ __global__ void __launch_bounds__(kWgWaves * 32)
         }
         wg_lds_barrier();
 
-        // T = (I + A)^-1 over all 8 waves: lane r owns row r, wave w the columns [4w, 4w + 4). Column-oriented forward
-        // substitution: at step q row q of every column is final, so each lane takes A[r][q] (one LDS read; 0 for
-        // r <= q) and row q's value by readlane, and updates its 4 columns - no barrier, no per-FMA LDS read. (Was:
-        // wave 0 alone, 32 dependent steps with an LDS read per FMA, the other waves waiting at the next barrier -
-        // 26.5% of the kernel's instruction latency.)
+        // T = (I + A)^-1 over all 8 waves: lane r owns row r, wave w the columns [4w, 4w + 4).
         int e_T = 0;
         {
             constexpr int kCpw = kWgC / kWgWaves;
@@ -624,12 +640,11 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             for (int v = 0; v < 8; ++v) {
                 const int t = ti * 16 + 2 * v + half;
                 float vv;
-                if constexpr (sizeof(T) == 2) vv = wg_f32(Vs[t * kWgLdV + v_w + col]);  // zero past n (staged so)
+                if constexpr (kUseVs) vv = wg_f32(Vs[t * kWgLdV + v_w + col]);
                 else vv = t < n ? load(qkv, (c0 + t) * p.ts + 2 * p.Hk * D + h * D + v_w + col) : 0.0f;
                 R[ti][v] = B[t] * (vv - eG[t] * W[ti][v]);
             }
-        wg_lds_barrier();  // T complete; every wave done reading Q (its buffer becomes K~^T below)
-
+        wg_lds_barrier();  // T complete; every wave done reading Q (its buffer becomes o_bf16 / K~^T below)
         // U = T R: A = T rows (t), K = s (2 steps); B = R's tiles (one ks at a time, so only one R tile's hi/lo pair is
         // live in VGPRs during the product instead of both).
         const int e_R = F16 ? wg_exp(wg_tiles_max(R, 2)) : 0;
@@ -654,22 +669,86 @@ __global__ void __launch_bounds__(kWgWaves * 32)
                 for (int v = 0; v < 8; ++v) U[ti][v] = ldexpf(U[ti][v], eTR);
             e_U = wg_exp(wg_tiles_max(U, 2));
         }
-        // O = e^G QS + P U, stored.
+        // O = e^G QS + P U, stored (or fused through rmsnorm_gated directly into out).
+        const float sU = ldexpf(1.0f, -e_U);
         wmma_bf16x16 ubh[2], ubl[2];
-        wg_c_to_b<OneU, F16>(U[0], ubh[0], ubl[0], ldexpf(1.0f, -e_U));
-        wg_c_to_b<OneU, F16>(U[1], ubh[1], ubl[1], ldexpf(1.0f, -e_U));
+        wg_c_to_b<OneU, F16>(U[0], ubh[0], ubl[0], sU);
+        wg_c_to_b<OneU, F16>(U[1], ubh[1], ubl[1], sU);
+        if constexpr (FusedNorm) {
 #pragma unroll
-        for (int ti = 0; ti < 2; ++ti) {
-            wmma_f32x8 PU = {};
+            for (int ti = 0; ti < 2; ++ti) {
+                wmma_f32x8 PU = {};
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
-                const int off = ti * 16 * kWgLdT + ks * 16;
-                PU = wg_mma3<OneU, F16>(wmma_load_rows(Ph + off, kWgLdT), wg_load_lo<OneU, F16>(Pl + off, kWgLdT), ubh[ks], ubl[ks], PU);
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int off = ti * 16 * kWgLdT + ks * 16;
+                    PU = wg_mma3<OneU, F16>(wmma_load_rows(Ph + off, kWgLdT), wg_load_lo<OneU, F16>(Pl + off, kWgLdT),
+                                            ubh[ks], ubl[ks], PU);
+                }
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int t = ti * 16 + 2 * v + half;
+                    if (t < n)
+                        Qh[t * kWgLd + v_w + col] =
+                            f32_to_bf16_bits(eG[t] * QS[ti][v] + (F16 ? ldexpf(PU[v], e_U) : PU[v]));
+                }
             }
+            wg_lds_barrier();  // o_bf16 visible in Qh and all waves finished reading Ph/Pl from shared_tp
+            const float4 wv = *reinterpret_cast<const float4 *>(np.gdn_norm + 4 * lane);
+            const float ww[4] = {wv.x, wv.y, wv.z, wv.w};
+            const int uw = strix_uniform_i32(w);
+#pragma nounroll
+            for (int k = 0; k < 4; ++k) {
+                const int t = uw + k * 8;
+                if (t < n) {
+                    const uint16_t *z_row = np.z_in + (c0 + t) * np.z_ts + h * D;
+                    uint16_t *o_row = out + ((c0 + t) * p.Hv + h) * D;
+                    const uint2 ob = *reinterpret_cast<const uint2 *>(&Qh[t * kWgLd + 4 * lane]);
+                    const uint2 zb = *reinterpret_cast<const uint2 *>(z_row + 4 * lane);
+                    const float xv[4] = {__uint_as_float(ob.x << 16), __uint_as_float(ob.x & 0xffff0000u),
+                                         __uint_as_float(ob.y << 16), __uint_as_float(ob.y & 0xffff0000u)};
+                    float4 sq4 = make_float4(__fmul_rn(xv[0], xv[0]), __fmul_rn(xv[1], xv[1]),
+                                             __fmul_rn(xv[2], xv[2]), __fmul_rn(xv[3], xv[3]));
+                    sq4 = add4_f(sq4, shfl_down4_32(sq4, 16));
+                    sq4 = add4_f(sq4, shfl_down4_32(sq4, 8));
+                    sq4 = add4_f(sq4, shfl_down4_32(sq4, 4));
+                    sq4 = add4_f(sq4, shfl_down4_32(sq4, 2));
+                    sq4 = add4_f(sq4, shfl_down4_32(sq4, 1));
+                    const float s2x = sq4.x + sq4.z, s2y = sq4.y + sq4.w;
+                    const float total = __shfl(s2x + s2y, 0, 32);
+                    const float inv = 1.0f / sqrtf(total / (float)D + np.eps);
+                    const float zv[4] = {__uint_as_float(zb.x << 16), __uint_as_float(zb.x & 0xffff0000u),
+                                         __uint_as_float(zb.y << 16), __uint_as_float(zb.y & 0xffff0000u)};
+                    uint16_t out16[4];
 #pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const int t = ti * 16 + 2 * v + half;
-                if (t < n) store(out, ((c0 + t) * p.Hv + h) * D + v_w + col, eG[t] * QS[ti][v] + (F16 ? ldexpf(PU[v], e_U) : PU[v]));
+                    for (int i = 0; i < 4; ++i) {
+                        const float nv = bf16_bits_to_f32(f32_to_bf16_bits(xv[i] * inv));
+                        const float den = 1.0f + expf(-zv[i]);
+                        out16[i] = f32_to_bf16_bits((ww[i] * nv) * (1.0f / den));
+                    }
+                    *reinterpret_cast<uint2 *>(o_row + 4 * lane) =
+                        make_uint2((uint32_t)out16[0] | ((uint32_t)out16[1] << 16),
+                                   (uint32_t)out16[2] | ((uint32_t)out16[3] << 16));
+                }
+            }
+            wg_lds_barrier();  // all waves done reading o_bf16 from Qh before KTh overwrites Qh
+        } else {
+            (void)np;
+#pragma unroll
+            for (int ti = 0; ti < 2; ++ti) {
+                wmma_f32x8 PU = {};
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int off = ti * 16 * kWgLdT + ks * 16;
+                    PU = wg_mma3<OneU, F16>(wmma_load_rows(Ph + off, kWgLdT), wg_load_lo<OneU, F16>(Pl + off, kWgLdT),
+                                            ubh[ks], ubl[ks], PU);
+                }
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int t = ti * 16 + 2 * v + half;
+                    if (t < n)
+                        store(out, ((c0 + t) * p.Hv + h) * D + v_w + col,
+                              eG[t] * QS[ti][v] + (F16 ? ldexpf(PU[v], e_U) : PU[v]));
+                }
             }
         }
         // K~^T [k][t] = (e^(G_last - G_t) K[t][k]) into Q's buffer, hi / lo: 256 threads x 16 elements.
@@ -689,15 +768,14 @@ __global__ void __launch_bounds__(kWgWaves * 32)
         const float e_last = eG[kWgC - 1];
 #pragma unroll
         for (int rt = 0; rt < D / 16; ++rt) {
-            // half: S x 2^-e_U, the scaled product added, then x 2^e_U - powers of two, so the same as adding the
-            // product x 2^e_U.
             const float pre = F16 ? ldexpf(e_last, -e_U) : e_last;
 #pragma unroll
             for (int v = 0; v < 8; ++v) S[rt][v] *= pre;
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 const int off = rt * 16 * kWgLdKT + ks * 16;
-                S[rt] = wg_mma3<OneU, F16>(wmma_load_rows(KTh + off, kWgLdKT), wg_load_lo<OneU, F16>(KTl + off, kWgLdKT), ubh[ks], ubl[ks], S[rt]);
+                S[rt] = wg_mma3<OneU, F16>(wmma_load_rows(KTh + off, kWgLdKT), wg_load_lo<OneU, F16>(KTl + off, kWgLdKT),
+                                           ubh[ks], ubl[ks], S[rt]);
             }
             if constexpr (F16)
 #pragma unroll
@@ -792,7 +870,7 @@ void gdn_front(const void *in_proj, const GdnFrontShape &s, const float *conv_w,
 
 void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaRuleShape &s, const float *state_in,
                 float *state_out, bool reset_state, void *out, Act act, hipStream_t stream, DeltaRulePath path,
-                DrPrecision precision) {
+                DrPrecision precision, DeltaRuleNorm norm) {
     STRIX_CHECK(path == DeltaRulePath::Auto || path == DeltaRulePath::PerToken || path == DeltaRulePath::ChunkedWmma,
                 "delta_rule: unknown path ", (int)path);
     STRIX_CHECK(precision == DrPrecision::Exact || precision == DrPrecision::Fast || precision == DrPrecision::Half || precision == DrPrecision::HalfU,
@@ -820,6 +898,19 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
         STRIX_CHECK(reinterpret_cast<uintptr_t>(p) % 4 == 0, "delta_rule: ", name, " = ", p, " not 4-byte aligned");
     const int64_t qkv_bytes = s.T * s.qkv_ts * es, gate_bytes = s.T * s.Hv * 4, state_bytes = s.Hv * D * D * 4,
                   out_bytes = s.T * s.Hv * D * es;
+    const bool fused_norm = norm.z != nullptr;
+    int64_t z_bytes = 0;
+    if (fused_norm) {
+        STRIX_CHECK(act == Act::BF16, "delta_rule (fused norm): requires BF16 activations");
+        STRIX_CHECK(path == DeltaRulePath::ChunkedWmma, "delta_rule (fused norm): requires ChunkedWmma path");
+        STRIX_CHECK(norm.w != nullptr && norm.eps > 0.0f, "delta_rule (fused norm): null weight or non-positive eps");
+        STRIX_CHECK(norm.z_ts >= s.Hv * D && norm.z_ts % 4 == 0, "delta_rule (fused norm): z_ts = ", norm.z_ts,
+                    " must be >= ", s.Hv * D, " and a multiple of 4");
+        STRIX_CHECK(reinterpret_cast<uintptr_t>(norm.z) % 8 == 0 && reinterpret_cast<uintptr_t>(out) % 8 == 0,
+                    "delta_rule (fused norm): z and out must be 8-byte aligned");
+        STRIX_CHECK(reinterpret_cast<uintptr_t>(norm.w) % 16 == 0, "delta_rule (fused norm): w must be 16-byte aligned");
+        z_bytes = ((s.T - 1) * norm.z_ts + s.Hv * D) * es;
+    }
     const struct {
         const void *p;
         int64_t bytes;
@@ -829,29 +920,33 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
                 {g, gate_bytes, "g"},
                 {state_out, state_bytes, "state_out"},
                 {out, out_bytes, "out"},
+                {fused_norm ? norm.z : nullptr, z_bytes, "z"},
                 // In place is fine (see the kernel); otherwise the old state must be separate from everything.
                 {state_in == state_out ? nullptr : state_in, state_bytes, "state_in"}};
     for (size_t i = 0; i < std::size(bufs); ++i)
         for (size_t j = i + 1; j < std::size(bufs); ++j)
-            if (bufs[i].p && bufs[j].p)
+            // qkv (i=0) and norm.z (j=5) are read-only column slices of the same in_proj buffer.
+            if (bufs[i].p && bufs[j].p && !(i == 0 && j == 5))
                 STRIX_CHECK(!overlaps(bufs[i].p, bufs[i].bytes, bufs[j].p, bufs[j].bytes), "delta_rule: ",
                             bufs[i].name, " [", bufs[i].p, ", +", bufs[i].bytes, " B) overlaps ", bufs[j].name, " [",
                             bufs[j].p, ", +", bufs[j].bytes, " B)");
 
     const DrParams p{s.T, s.Hk, s.Hv, s.qkv_ts, reset_state};
+    const DrNormParams np{static_cast<const uint16_t *>(norm.z), norm.z_ts, norm.w, norm.eps};
     if (path == DeltaRulePath::ChunkedWmma) {
         STRIX_CHECK(wsize == 32, "delta_rule (WMMA): needs wave32 (gfx11 WMMA), wave size ", wsize);
         dim3 grid((unsigned)s.Hv), block(kWgWaves * 32);
         auto launch = [&](auto one) {
             constexpr bool One = decltype(one)::value != 0, F16 = decltype(one)::value >= 2, U2 = decltype(one)::value == 3;
             if (act == Act::F32)
-                delta_rule_wmma_kernel<float, One, F16, U2><<<grid, block, 0, stream>>>(static_cast<const float *>(qkv), beta, g,
-                                                                               state_in, state_out,
-                                                                               static_cast<float *>(out), p);
+                delta_rule_wmma_kernel<float, One, F16, U2, false><<<grid, block, 0, stream>>>(
+                    static_cast<const float *>(qkv), beta, g, state_in, state_out, static_cast<float *>(out), p, 0);
+            else if (fused_norm)
+                delta_rule_wmma_kernel<uint16_t, One, F16, U2, true><<<grid, block, 0, stream>>>(
+                    static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, np);
             else
-                delta_rule_wmma_kernel<uint16_t, One, F16, U2><<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(qkv), beta,
-                                                                                  g, state_in, state_out,
-                                                                                  static_cast<uint16_t *>(out), p);
+                delta_rule_wmma_kernel<uint16_t, One, F16, U2, false><<<grid, block, 0, stream>>>(
+                    static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, 0);
         };
         if (precision == DrPrecision::Fast) launch(std::integral_constant<int, 1>{});
         else if (precision == DrPrecision::Half) launch(std::integral_constant<int, 2>{});
@@ -875,14 +970,6 @@ namespace {
 
 constexpr int kFusedThreads = 512;
 constexpr int kFusedRows = 32;  // 128 / 4 slices
-
-__device__ inline float4 shfl_down4_32(float4 v, int s) {
-    return make_float4(__shfl_down(v.x, s, 32), __shfl_down(v.y, s, 32), __shfl_down(v.z, s, 32),
-                       __shfl_down(v.w, s, 32));
-}
-__device__ inline float4 add4_f(float4 a, float4 b) {
-    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
-}
 
 struct FusedGdnParams {
     int64_t T, Hk, Hv, C, in_ts, z_col, b_col, a_col;

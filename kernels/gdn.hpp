@@ -105,10 +105,18 @@ struct DeltaRuleShape {
     int64_t qkv_ts = 0;      // row stride of qkv (elements), >= (2*Hk + Hv) * 128
 };
 
+struct DeltaRuleNorm {
+    const void *z = nullptr;     // [T, z_ts] BF16 gate input (at z column offset); null = unfused
+    int64_t z_ts = 0;            // row stride of z in elements (>= Hv * 128, multiple of 4)
+    const float *w = nullptr;    // [128] FP32 rmsnorm weight
+    float eps = 0.0f;
+};
+
 // Buffers must not overlap, except state_in == state_out.
 void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaRuleShape &s, const float *state_in,
                 float *state_out, bool reset_state, void *out, Act act, hipStream_t stream,
-                DeltaRulePath path = DeltaRulePath::Auto, DrPrecision precision = DrPrecision::Exact);
+                DeltaRulePath path = DeltaRulePath::Auto, DrPrecision precision = DrPrecision::Exact,
+                DeltaRuleNorm norm = {});
 
 // Fused decode/verify GDN (BF16, D = 128, GateAct::Sigmoid, T <= 8, conv_state_in != conv_state_out or reset_state):
 // combines gdn_front + delta_rule (PerToken) + rmsnorm_gated into one kernel launch.

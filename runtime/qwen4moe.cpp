@@ -2516,6 +2516,10 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                     }
                 }
             } else {
+                bool all_fused_wmma = (act == Act::BF16 && wmma);
+                for (const Run &r : runs)
+                    if (r.Tr < kWmmaMinTokens) all_fused_wmma = false;
+                const uint8_t *z_base = (direct_verify_rows ? gp : proj_.get()) + (size_t)D.conv_c * e;
                 for (Run &r : runs) {
                     Qwen4MoeSeqState &sq = *r.sq;
                     const int64_t qkv_off = (size_t)(r.base * D.conv_c) * e;
@@ -2526,21 +2530,31 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                                        l.dt_bias, qkv_.get() + qkv_off, beta_.get() + (size_t)(r.base * D.gv),
                                        g_.get() + (size_t)(r.base * D.gv), act, stream_);
                     // Prefill-sized WMMA forwards: the chunked delta rule on the matrix units; decode / MTP verify per token.
-                    kernels::delta_rule(qkv_.get() + qkv_off, beta_.get() + (size_t)(r.base * D.gv),
-                                        g_.get() + (size_t)(r.base * D.gv), {r.Tr, D.gk, D.gv, D.conv_c},
-                                        sq.rec_state[(size_t)i].get(),
-                                        (sq.gdn_to_spare ? sq.rec_spare : sq.rec_state)[(size_t)i].get(), r.fresh,
-                                        core_.get() + (size_t)(r.base * D.gz) * e, act, stream_,
-                                        wmma && r.Tr >= kWmmaMinTokens ? kernels::DeltaRulePath::ChunkedWmma
-                                                                       : kernels::DeltaRulePath::Auto,
-                                        precision_.gdn);
+                    if (all_fused_wmma) {
+                        kernels::delta_rule(qkv_.get() + qkv_off, beta_.get() + (size_t)(r.base * D.gv),
+                                            g_.get() + (size_t)(r.base * D.gv), {r.Tr, D.gk, D.gv, D.conv_c},
+                                            sq.rec_state[(size_t)i].get(),
+                                            (sq.gdn_to_spare ? sq.rec_spare : sq.rec_state)[(size_t)i].get(), r.fresh,
+                                            gnorm_.get() + (size_t)(r.base * D.gz) * e, act, stream_,
+                                            kernels::DeltaRulePath::ChunkedWmma, precision_.gdn,
+                                            {z_base + (size_t)(r.base * D.gstride) * e, D.gstride, l.gdn_norm, D.eps});
+                    } else {
+                        kernels::delta_rule(qkv_.get() + qkv_off, beta_.get() + (size_t)(r.base * D.gv),
+                                            g_.get() + (size_t)(r.base * D.gv), {r.Tr, D.gk, D.gv, D.conv_c},
+                                            sq.rec_state[(size_t)i].get(),
+                                            (sq.gdn_to_spare ? sq.rec_spare : sq.rec_state)[(size_t)i].get(), r.fresh,
+                                            core_.get() + (size_t)(r.base * D.gz) * e, act, stream_,
+                                            wmma && r.Tr >= kWmmaMinTokens ? kernels::DeltaRulePath::ChunkedWmma
+                                                                           : kernels::DeltaRulePath::Auto,
+                                            precision_.gdn);
+                    }
                 }
                 // z (gv heads of kHD a token) read in place from the in_proj rows (gp: all rows; the verifying
                 // runs' rows are in proj_ too, the bytes their verify_in copies).
-                kernels::rmsnorm_gated(core_.get(),
-                                       (direct_verify_rows ? gp : proj_.get()) + (size_t)D.conv_c * e, l.gdn_norm,
-                                       gnorm_.get(), T * D.gv, kHD, D.eps,
-                                       kernels::GateAct::Sigmoid, act, stream_, D.gv, D.gstride);
+                if (!all_fused_wmma) {
+                    kernels::rmsnorm_gated(core_.get(), z_base, l.gdn_norm, gnorm_.get(), T * D.gv, kHD, D.eps,
+                                           kernels::GateAct::Sigmoid, act, stream_, D.gv, D.gstride);
+                }
             }
             show(L + "gdn_core", gnorm_.get(), D.gz, pt);
             lin(gnorm_.get(), l.out_proj, y_.get(), T, act);
