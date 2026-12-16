@@ -171,6 +171,24 @@ func parseHelp(text string) ([]option, map[string]string) {
 	return options, aliases
 }
 
+// Low-level MTP calibration and cost-gating knobs live in "Other" to keep the main MTP panel concise.
+var advancedMtpOptions = map[string]bool{
+	"mtp-margin":                true,
+	"mtp-escalating-margin":     true,
+	"mtp-margin-slope":          true,
+	"draft-head-q4":             true,
+	"mtp-calib":                 true,
+	"mtp-calib-cache":           true,
+	"mtp-calib-cache-file":      true,
+	"mtp-calib-draft-samples":   true,
+	"mtp-calib-verify-samples":  true,
+	"mtp-calib-warmup":          true,
+	"mtp-calib-tolerance-ms":    true,
+	"mtp-calib-triplets":        true,
+	"mtp-lut-step-penalty":      true,
+	"mtp-ema-decay":             true,
+}
+
 // groupOptions groups by the "### 2.x Title" tables of docs/CONFIGURATION.md; unlisted keys go to "Other".
 func groupOptions(options []option, aliases map[string]string, doc string) []group {
 	byName := map[string]option{}
@@ -190,11 +208,23 @@ func groupOptions(options []option, aliases map[string]string, doc string) []gro
 			first := strings.Split(line, "|")[1]
 			for _, m := range backtickRE.FindAllStringSubmatch(first, -1) {
 				key := canonical(m[1], aliases)
+				if advancedMtpOptions[key] {
+					continue
+				}
 				if o, ok := byName[key]; ok && !used[key] {
 					used[key] = true
 					last := &groups[len(groups)-1]
 					last.Options = append(last.Options, o)
 				}
+			}
+		}
+	}
+	if o, ok := byName["mtp-speculative"]; ok && !used["mtp-speculative"] {
+		for i := range groups {
+			if strings.Contains(groups[i].Title, "Multi-Token Prediction") {
+				groups[i].Options = append(groups[i].Options, o)
+				used["mtp-speculative"] = true
+				break
 			}
 		}
 	}

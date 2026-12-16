@@ -90,6 +90,26 @@ func TestHelpFixtureParsesIntoDocumentedGroups(t *testing.T) {
 	if !slices.Equal(grouped, slices.Sorted(maps.Keys(byName))) {
 		t.Errorf("every option must be in exactly one group: %v", grouped)
 	}
+	otherOpts := map[string]bool{}
+	for _, o := range groups[len(groups)-1].Options {
+		otherOpts[o.Name] = true
+	}
+	if !otherOpts["mtp-calib"] {
+		t.Errorf("expected mtp-calib in Other group")
+	}
+	var mtpSpecFound bool
+	for _, g := range groups {
+		if g.Title == "Multi-Token Prediction (MTP) Speculative Drafting" {
+			for _, o := range g.Options {
+				if o.Name == "mtp-speculative" {
+					mtpSpecFound = true
+				}
+			}
+		}
+	}
+	if !mtpSpecFound {
+		t.Errorf("expected mtp-speculative in MTP group")
+	}
 }
 
 func TestMetricsParsing(t *testing.T) {

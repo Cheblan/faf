@@ -8,7 +8,7 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --ngram PATH  (default /models/converted/Qwen3.8-Flash-Next.ngram-q8/ngram.table)
       the n-gram table (int8 rows)
   --vision on|off  (default on)
-      image input: load vision.faf or vision.strixw from the weights' directory, allow image parts (data: URLs only); off keeps image parts the 400, loads no tower, and serves no image kernels
+      image input: load vision.faf from the weights directory and allow image parts (data: URLs only); off rejects image parts with 400, loads no vision tower, and serves no image kernels
   --vision-preprocess-limit N [1, 16]  (default 2)
       how many images may decode / resize / pack at once (on the request threads; each one's worst case is a few hundred MB of transient host RAM): an image request past the limit is refused with a retryable 503, never queued into a memory spike
   --tokenizer PATH  (default /models/Qwen3.8-Flash-Next/tokenizer.json)
@@ -20,7 +20,7 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --port N [1, 65535]  (default 5300)
       port to listen on
   --request-read-timeout-s N [1, 3600]  (default 30)
-      seconds a connection may go silent while its request body is still arriving before the read is abandoned and a retryable 408 goes out; per-read inactivity, not total upload time (httplib's default was 5 s, too short for multi-MB histories over weak Wi-Fi - upstream #15)
+      seconds a connection may go silent while its request body is still arriving before the read is abandoned and a retryable 408 goes out; per-read inactivity, not total upload time
   --slot-capacity N [4096, 1048576]  (default 262144)
       positions per slot/session (at most 262144 x rope-yarn-factor)
   --capacity N [4096, 1048576]  (alias for --slot-capacity)
@@ -52,7 +52,7 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --prompt-cache-ram-margin-gib N [0, 4096]  (default 4)
       RAM tier: keep MemAvailable above this many GiB
   --low-memory TEXT  (default adapt)
-      startup memory check (serve/memory_plan.hpp): fail = refuse to start when MemAvailable after loading is short of the prompt cache's margin + one full-capacity state, naming the settings that fit; adapt = start with the RAM caches turned down, each step logged
+      startup memory check: adapt (start with RAM caches turned down, each step logged) or fail (refuse to start when MemAvailable after loading is short of the prompt cache margin plus one full-capacity state, naming settings that fit)
   --prompt-cache-idle-s X [0, 10000000]  (default 300)
       RAM tier: an entry idle this many seconds is written to disk; 0 = evict-only (write to disk only on RAM pressure or shutdown)
   --prompt-cache-write-gib-per-hour X [0, 1000000]  (default 48)
@@ -138,7 +138,7 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --lm-head-lora PATH|off  (default off)
       LM-head LoRA: a PEFT adapter directory (adapter_config.json + adapter_model.safetensors, target_modules ["lm_head"]) whose low-rank delta is added to every logits row at run time - the quantized head is not touched, verify / decode / prefill rows and the two-stage verify head all get it, the MTP drafts don't (the verify decides every token). off = none: outputs and cost exactly as without the option
   --lm-head-lora-scale X [0.01, 8]  (default 1)
-      LM-head LoRA strength: multiplies the adapter's own lora_alpha / r (llama.cpp's --lora-scaled value); ignored while lm-head-lora = off
+      LM-head LoRA strength: multiplies the adapter's lora_alpha / r; ignored while lm-head-lora = off
   --ngram-cache-rows N [0, 67108864]  (default 8388608)
       the n-gram table's LRU row cache in rows (320 B each, plus index); 0 = none
   --log-level TEXT  (default info)
@@ -146,17 +146,17 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --log-format TEXT  (default text)
       log line format: text (under systemd the journal's <N> priority prefix; else a timestamp and level tag, coloured on a terminal unless NO_COLOR) or json (one object per line: ts, level, req, slot, event, fields or msg)
   --capture-dir PATH|off  (default off)
-      write each request's token ids and MTP steps here (serve/capture.hpp); off = no capture
+      write each request's token ids and MTP steps here; off = no capture
   --think-nudge on|off  (default on)
-      the thinking nudge into a think block going in circles (serve/think_nudge.hpp); off for like-for-like comparisons
+      nudge a thinking block that starts going in circles; off for like-for-like comparisons
   --think-end-guard on|off  (default on)
-      no end of turn while the think block or a tool call is open (Engine::Options::think_end_guard); off for like-for-like comparisons
+      prevent end of turn while a think block or tool call is still open; off for like-for-like comparisons
   --text-end-guard on|off  (default on)
-      no end of turn in the text while the answer could not have ended there - a heading whose siblings already have bodies, an inline code span or a ``` block left open, a sentence cut at a comma or a bracket, or a tool call the answer wrote out instead of making (Engine::Options::text_end_guard, serve/engine.cpp::ends_where); from 256 characters of answer, from 16 for a shape no prose ends on, at most 4 vetoes a turn and only while the text keeps growing, never under a response_format grammar, so a model that really finished can still stop; a written-out call is labelled too (strix.written_tool_call, strix_agg_written_tool_calls_total), because denied its end of turn the model writes nothing new; off for like-for-like comparisons
+      prevent premature end of turn when the answer is clearly incomplete (unfinished heading, unclosed code span/fence, sentence cut at a comma/bracket, or a written-out tool call); at most 4 vetoes per turn, disabled under response_format grammar; off for like-for-like comparisons
   --literal-tags auto|on|off  (default auto)
-      a </think> / <tool_call> / </tool_call> token not right after a newline is text, and one right after a newline but inside a ``` block the answer has not closed is text too (OutputParser::Config::literal_tags): auto (the model's own: off on Qwen4-35B-A3B, which emits </think><tool_call> without a newline; on on Qwen 3.8 Flash Next), on, off
+      treat </think> / <tool_call> / </tool_call> not immediately after a newline (or inside an unclosed code fence) as literal text: auto (model default: off on Qwen4-35B-A3B, on on Qwen 3.8 Flash Next), on, off
   --think-close-on-call on|off  (default on)
-      a tool call begun inside the think block gets </think> fed ahead of it, so it runs (Engine::Options::think_close_on_call); off for like-for-like comparisons
+      inject </think> before a tool call started inside a think block so the call executes; off for like-for-like comparisons
   --think-nudge-rate X [0.01, 1]  (default 0.25)
       thinking nudge: due when this share of the last 1024 thinking tokens repeat earlier 8-grams
   --think-nudge-min-tokens N [1024, 16777216]  (default 3072)
