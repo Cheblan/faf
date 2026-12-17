@@ -152,7 +152,8 @@ add_library(strix_formats STATIC
     formats/ngram_table.cpp
     formats/convert_common.cpp
     formats/convert_qwen4exp.cpp
-    formats/convert_qwen4moe.cpp)
+    formats/convert_qwen4moe.cpp
+    formats/convert_mistral5.cpp)
 target_include_directories(strix_formats PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_formats PUBLIC Threads::Threads)
 
@@ -163,6 +164,10 @@ target_link_libraries(convert_qwen4exp PRIVATE strix_formats)
 add_executable(convert_qwen4moe tools/convert_qwen4moe.cpp)
 target_sources(convert_qwen4moe PRIVATE serve/json.cpp)
 target_link_libraries(convert_qwen4moe PRIVATE strix_formats)
+
+add_executable(convert_mistral5 tools/convert_mistral5.cpp)
+target_sources(convert_mistral5 PRIVATE serve/json.cpp)
+target_link_libraries(convert_mistral5 PRIVATE strix_formats)
 
 add_executable(convert_ngram_table tools/convert_ngram_table.cpp)
 target_link_libraries(convert_ngram_table PRIVATE strix_formats)
@@ -201,7 +206,8 @@ strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/l
     kernels/hc_wmma_q4_down.hip kernels/hc_wmma_q4_up.hip kernels/hc_wmma_q8_down.hip kernels/hc_wmma_q8_up.hip
     kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
-    kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip)
+    kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
+    kernels/moe_mxfp4.hip kernels/mistral5_ops.hip kernels/gdp.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_kernels PUBLIC strix_rocm strix_formats)
 
@@ -333,6 +339,7 @@ strix_add_exe(test_vision_batchable_edge_cases strix_serve_model)
 strix_add_exe(eval_ppl_kld strix_serve_model)
 strix_add_exe(eval_href_faf strix_serve_model)
 strix_add_exe(test_linear_q6 strix_kernels strix_formats)
+strix_add_exe(test_mistral5_kernels strix_kernels strix_formats)
 strix_add_exe(bench_linear_m strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)
@@ -349,6 +356,7 @@ strix_add_exe(bench_ht4 strix_kernels strix_formats strix_runtime)
 add_custom_target(tools DEPENDS
     convert_qwen4exp
     convert_qwen4moe
+    convert_mistral5
     convert_ngram_table
     inspect_faf
     extract_faf_experts
@@ -376,6 +384,7 @@ add_custom_target(tests DEPENDS
     test_split_invariance
     test_vision_batchable_edge_cases
     test_linear_q6
+    test_mistral5_kernels
     test_q8_experts
     test_ngram_cache
     test_draft2s

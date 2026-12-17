@@ -1,0 +1,67 @@
+#pragma once
+
+// Mistral 5 primitive HIP kernels: Wide Residual, Clamped Squared-ReLU,
+// Sigmoid+Bias Top-K Router, LayerNorm, DSA Indexer, and Sparse MQA Attention.
+
+#include "kernels/types.hpp"
+
+#include "common/hip_runtime.hpp"
+
+#include <cstdint>
+
+namespace strix::kernels {
+
+// Mix S residual streams with sigmoid(read_logit) and apply RMSNorm:
+//   mix[t, d] = sum_s round_act(sigmoid(read_logit[s])) * streams[t, s, d]
+//   out[t, d] = (mix[t, d] * rsqrt(mean_d(mix^2) + eps)) * norm_w[d]
+void wide_residual_read_rmsnorm(const void *streams, const float *read_logit, const float *norm_w, void *out,
+                                int64_t T, int64_t S, int64_t D, float eps, Act act, hipStream_t stream);
+
+// Update S residual streams in place:
+//   u = update + (extra_update ? extra_update : 0)
+//   streams[t, s, d] = (1 - max_forget * sigmoid(-retention_logit[s])) * streams[t, s, d]
+//                    + (2 * sigmoid(write_logit[s])) * u[t, d]
+void wide_residual_write(void *streams, const void *update, const void *extra_update, const float *write_logit,
+                         const float *retention_logit, float max_forget, int64_t T, int64_t S, int64_t D, Act act,
+                         hipStream_t stream);
+
+// Elementwise clamped squared-ReLU: out[i] = relu(clamp_scale * tanh(x[i] / clamp_scale))^2
+void clamped_relu2(const void *x, void *out, int64_t N, float clamp_scale, Act act, hipStream_t stream);
+
+// Fused sigmoid + load-balancing bias Top-K router:
+//   scores[t, e] = sigmoid(logits[t, e]) + bias[e]
+//   topk_ids[t, k] = arg-top-K(scores[t])
+//   w[t, k] = sigmoid(logits[t, topk_ids[t, k]]), normalized by sum(w[t]) * routed_scale
+void sigmoid_bias_router_topk(const float *logits, const float *bias, int32_t *topk_ids, float *topk_weights,
+                              int64_t T, int64_t E, int64_t K, float routed_scale, hipStream_t stream);
+
+// Standard LayerNorm: out[t, d] = ((x[t, d] - mean) * rsqrt(var + eps)) * w[d] + b[d]
+void layernorm_f32(const void *x, const float *w, const float *b, void *out, int64_t T, int64_t D, float eps,
+                   Act act_in, Act act_out, hipStream_t stream);
+
+// Copy T rows of K [T, D] and V [T, D] into [cap, D] MQA KV cache at rows [pos0, pos0 + T).
+void copy_kv_mqa(const void *k_in, const void *v_in, void *k_cache, void *v_cache, int64_t T, int64_t pos0,
+                 int64_t D, Act act, hipStream_t stream);
+
+// Workspace bytes for parallel multi-block DSA Top-K selection.
+size_t dsa_topk_workspace_bytes(int64_t max_T);
+
+// DSA Indexer scores + top-K selection (H_idx=4, D_idx=128).
+// scores_ws: scratch [T, scores_ld] F32 (only needed when pos0 + T > topk; scores_ld >= pos0 + T).
+// topk_ws: optional scratch (dsa_topk_workspace_bytes(T)) for multi-block parallel radix select on long contexts.
+void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float *w_idx, int32_t *topk_out,
+                             float *scores_ws, int64_t scores_ld, int64_t T, int64_t pos0, int64_t H_idx,
+                             int64_t D_idx, int64_t topk, float weights_scale, Act act, hipStream_t stream,
+                             void *topk_ws = nullptr);
+
+// Workspace bytes for Split-K DSA MQA decode attention.
+size_t dsa_mqa_split_workspace_bytes(int64_t max_T, int64_t Hq, int64_t D);
+
+// NoPE Sparse/Dense MQA Attention (Hq query heads, 1 KV head, D=256).
+// When topk_idx == nullptr (or pos0 + t + 1 <= topk), attends densely over [0, pos0 + t].
+// split_ws: optional scratch (dsa_mqa_split_workspace_bytes(T, Hq, D)) for Split-K decode parallelism.
+void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, const int32_t *topk_idx, void *out,
+                       int64_t T, int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                       hipStream_t stream, float *split_ws = nullptr);
+
+}  // namespace strix::kernels

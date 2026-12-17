@@ -1,0 +1,39 @@
+#pragma once
+
+// Native OCP MXFP4 MoE kernels for Mistral 5 (clamped squared-ReLU, no gate matrix w3).
+
+#include "kernels/types.hpp"
+#include "runtime/mxfp4_device.hpp"
+
+#include "common/hip_runtime.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strix::kernels {
+
+// Decode / small-batch gathered first projection + clamped squared-ReLU:
+//   x [M, K], w1 [E * I, K] MXFP4 (group_size=32), ids [M, A] -> h [M, A, I]
+//   h[m, a, n] = relu(clamp_scale * tanh((x[m] . w1[ids[m,a], n]) / clamp_scale))^2
+void linear_mxfp4_experts_gather_clamped_relu2(const void *x, const Mxfp4DeviceView &w1, int64_t E,
+                                               const int32_t *ids, int64_t M, int64_t A, void *h,
+                                               float clamp_scale, Act act, hipStream_t stream);
+
+// Decode / small-batch weighted second projection & combine:
+//   h [M, A, I], w2 [E * K_out, I] MXFP4 (group_size=32), ids [M, A], coef [M, A] F32 -> y [M, K_out]
+//   If partial != nullptr (at least M * A * K_out floats), runs a 2-stage parallel combine across M*A slots.
+void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
+                                  const float *coef, int64_t M, int64_t A, void *y, Act act, hipStream_t stream,
+                                  float *partial = nullptr);
+
+// Prefill / multi-token grouped WMMA first projection + clamped squared-ReLU (uses moe_group_routes workspace).
+void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp4DeviceView &w1, int64_t E,
+                                                       const void *ws, size_t ws_bytes, int64_t M, int64_t A,
+                                                       void *h, float clamp_scale, Act act, hipStream_t stream);
+
+// Prefill / multi-token grouped WMMA second projection & combine (partial must hold at least M * A * K_out floats).
+void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
+                                          const float *coef, const void *ws, size_t ws_bytes, float *partial,
+                                          int64_t M, int64_t A, void *y, Act act, hipStream_t stream);
+
+}  // namespace strix::kernels

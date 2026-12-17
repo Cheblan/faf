@@ -1,0 +1,42 @@
+#pragma once
+
+// Mistral 5 Gated DeltaProduct (GDP, Householder rank-3) linear-attention kernels.
+
+#include "kernels/types.hpp"
+
+#include "common/hip_runtime.hpp"
+
+#include <cstdint>
+
+namespace strix::kernels {
+
+constexpr int64_t kGdpConvWidth = 4;
+
+struct GdpFrontShape {
+    int64_t T = 0;
+    int64_t Hk = 24, Dk = 128, Hv = 24, Dv = 64, nh = 3;
+    int64_t in_ts = 0;  // row stride of in_proj (elements); q|k|v at column 0
+    int64_t db_ts = 0;  // row stride of decay_beta (elements); decay[Hv] | beta_logits[Hv*nh]
+    int64_t channels() const { return Hk * Dk + Hk * nh * Dk + Hv * nh * Dv; }
+};
+
+// Causal depthwise conv1d + silu on q|k|v and decay/beta gate computation.
+void gdp_front(const void *in_proj, const void *decay_beta, const GdpFrontShape &s, const float *conv_w,
+               const void *conv_state_in, void *conv_state_out, bool reset_state, const float *A_log,
+               const float *dt_bias, void *qkv_out, float *beta, float *g, Act act, hipStream_t stream);
+
+enum class GdpPath { Auto, PerToken, Chunked };
+
+// Householder-3 Gated DeltaProduct recurrence:
+//   qkv [T, C] (q[Hk,Dk] | k[Hk,nh,Dk] | v[Hv,nh,Dv]), beta [T, Hv, nh] F32, g [T, Hv] F32
+//   state_in / state_out [Hv, Dk, Dv] F32 -> out [T, Hv, Dv]
+void gdp_delta_rule(const void *qkv, const float *beta, const float *g, int64_t T, int64_t Hk, int64_t Dk, int64_t Hv,
+                    int64_t Dv, int64_t nh, const float *state_in, float *state_out, bool reset_state, void *out,
+                    Act act, hipStream_t stream, GdpPath path = GdpPath::Auto);
+
+// RMSNormGated(norm_before_gate=False, group_size=Dv, activation="silu", eps=1e-5):
+//   z = out * silu(gate); y = (z * rsqrt(mean_d(z^2) + eps)) * o_norm_w
+void gdp_gated_rmsnorm(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col, const float *o_norm_w,
+                       void *y_out, int64_t T, int64_t Hv, int64_t Dv, float eps, Act act, hipStream_t stream);
+
+}  // namespace strix::kernels

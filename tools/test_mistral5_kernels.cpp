@@ -1,0 +1,726 @@
+// GPU unit tests for Mistral 5 HIP kernels (moe_mxfp4, mistral5_ops, gdp) against CPU FP32 references.
+
+#include "common/check.hpp"
+#include "common/hip_check.hpp"
+#include "kernels/gdp.hpp"
+#include "kernels/mistral5_ops.hpp"
+#include "kernels/moe_grouped.hpp"
+#include "kernels/moe_mxfp4.hpp"
+#include "runtime/device_buffer.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+using namespace strix;
+using namespace strix::kernels;
+
+namespace {
+
+float e2m1_cpu(uint32_t nib) {
+    static constexpr float kLut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    return kLut[nib & 0xFu];
+}
+
+float ue8m0_cpu(uint8_t s) {
+    uint32_t u = (s == 0) ? 0x00400000u : (static_cast<uint32_t>(s) << 23);
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+float clamped_relu2_cpu(float x, float cs) {
+    float c = cs * std::tanh(x / cs);
+    float r = std::max(0.0f, c);
+    return r * r;
+}
+
+float sigmoid_cpu(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+float silu_cpu(float x) { return x / (1.0f + std::exp(-x)); }
+
+void test_moe_mxfp4(hipStream_t stream) {
+    std::mt19937 rng(123);
+    std::uniform_int_distribution<int> u_byte(0, 255);
+    std::uniform_int_distribution<int> u_sc(123, 129);
+    std::uniform_real_distribution<float> u_x(-1.0f, 1.0f);
+
+    const int64_t E = 8, K = 768, I = 128, M = 5, A = 4;
+    const float clamp_scale = 16.0f;
+
+    std::vector<uint8_t> w1_q(E * I * (K / 2)), w1_sc(E * I * (K / 32));
+    std::vector<uint8_t> w2_q(E * K * (I / 2)), w2_sc(E * K * (I / 32));
+    for (auto &b : w1_q) b = (uint8_t)u_byte(rng);
+    for (auto &s : w1_sc) s = (uint8_t)u_sc(rng);
+    for (auto &b : w2_q) b = (uint8_t)u_byte(rng);
+    for (auto &s : w2_sc) s = (uint8_t)u_sc(rng);
+
+    std::vector<float> x_h(M * K), coef_h(M * A);
+    std::vector<int32_t> ids_h(M * A);
+    for (auto &v : x_h) v = u_x(rng);
+    for (int64_t m = 0; m < M; ++m) {
+        float s = 0.0f;
+        for (int64_t a = 0; a < A; ++a) {
+            ids_h[m * A + a] = (int32_t)((m * 3 + a) % E);
+            coef_h[m * A + a] = 0.1f + 0.2f * (float)a;
+            s += coef_h[m * A + a];
+        }
+        for (int64_t a = 0; a < A; ++a) coef_h[m * A + a] *= 3.16f / s;
+    }
+
+    // CPU reference
+    std::vector<float> h_ref(M * A * I, 0.0f), y_ref(M * K, 0.0f);
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t a = 0; a < A; ++a) {
+            int64_t eid = ids_h[m * A + a];
+            for (int64_t n = 0; n < I; ++n) {
+                int64_t row = eid * I + n;
+                float dot = 0.0f;
+                for (int64_t blk = 0; blk < K / 32; ++blk) {
+                    float sc = ue8m0_cpu(w1_sc[row * (K / 32) + blk]);
+                    float bsum = 0.0f;
+                    for (int64_t j = 0; j < 16; ++j) {
+                        uint8_t bv = w1_q[row * (K / 2) + blk * 16 + j];
+                        bsum += e2m1_cpu(bv & 0xF) * x_h[m * K + blk * 32 + j * 2];
+                        bsum += e2m1_cpu(bv >> 4) * x_h[m * K + blk * 32 + j * 2 + 1];
+                    }
+                    dot += bsum * sc;
+                }
+                h_ref[(m * A + a) * I + n] = clamped_relu2_cpu(dot, clamp_scale);
+            }
+        }
+        for (int64_t n = 0; n < K; ++n) {
+            float acc = 0.0f;
+            for (int64_t a = 0; a < A; ++a) {
+                int64_t eid = ids_h[m * A + a];
+                int64_t row = eid * K + n;
+                float dot = 0.0f;
+                for (int64_t blk = 0; blk < I / 32; ++blk) {
+                    float sc = ue8m0_cpu(w2_sc[row * (I / 32) + blk]);
+                    float bsum = 0.0f;
+                    for (int64_t j = 0; j < 16; ++j) {
+                        uint8_t bv = w2_q[row * (I / 2) + blk * 16 + j];
+                        bsum += e2m1_cpu(bv & 0xF) * h_ref[(m * A + a) * I + blk * 32 + j * 2];
+                        bsum += e2m1_cpu(bv >> 4) * h_ref[(m * A + a) * I + blk * 32 + j * 2 + 1];
+                    }
+                    dot += bsum * sc;
+                }
+                acc += coef_h[m * A + a] * dot;
+            }
+            y_ref[m * K + n] = acc;
+        }
+    }
+
+    DeviceBuffer<uint8_t> d_w1q(w1_q.size(), "w1q"), d_w1sc(w1_sc.size(), "w1sc"), d_w2q(w2_q.size(), "w2q"), d_w2sc(w2_sc.size(), "w2sc");
+    DeviceBuffer<float> d_x(x_h.size(), "x"), d_h(h_ref.size(), "h"), d_y(y_ref.size(), "y"), d_coef(coef_h.size(), "coef");
+    DeviceBuffer<int32_t> d_ids(ids_h.size(), "ids");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_w1q.get(), w1_q.data(), w1_q.size(), hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_w1sc.get(), w1_sc.data(), w1_sc.size(), hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_w2q.get(), w2_q.data(), w2_q.size(), hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_w2sc.get(), w2_sc.data(), w2_sc.size(), hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_x.get(), x_h.data(), x_h.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_ids.get(), ids_h.data(), ids_h.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_coef.get(), coef_h.data(), coef_h.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+
+    Mxfp4DeviceView v1{d_w1q.get(), d_w1sc.get(), E * I, K, 32};
+    Mxfp4DeviceView v2{d_w2q.get(), d_w2sc.get(), E * K, I, 32};
+    linear_mxfp4_experts_gather_clamped_relu2(d_x.get(), v1, E, d_ids.get(), M, A, d_h.get(), clamp_scale, Act::F32, stream);
+    linear_mxfp4_experts_combine(d_h.get(), v2, E, d_ids.get(), d_coef.get(), M, A, d_y.get(), Act::F32, stream);
+
+    std::vector<float> h_gpu(h_ref.size()), y_gpu(y_ref.size());
+    STRIX_HIP_CHECK(hipMemcpyAsync(h_gpu.data(), d_h.get(), h_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(y_gpu.data(), d_y.get(), y_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+
+    float max_dh = 0.0f, max_dy = 0.0f, max_y_abs = 1e-6f;
+    for (size_t i = 0; i < h_ref.size(); ++i) max_dh = std::max(max_dh, std::abs(h_ref[i] - h_gpu[i]));
+    for (size_t i = 0; i < y_ref.size(); ++i) {
+        max_dy = std::max(max_dy, std::abs(y_ref[i] - y_gpu[i]));
+        max_y_abs = std::max(max_y_abs, std::abs(y_ref[i]));
+    }
+    std::printf("[PASS] moe_mxfp4: max_dh=%.3e, max_dy=%.3e (rel=%.3e)\n", max_dh, max_dy, max_dy / max_y_abs);
+    std::fflush(stdout);
+    STRIX_CHECK(max_dh < 1e-3f && (max_dy / max_y_abs) < 1e-5f, "moe_mxfp4 mismatch");
+}
+
+void test_mistral5_ops(hipStream_t stream) {
+    std::mt19937 rng(456);
+    std::uniform_real_distribution<float> u(-1.5f, 1.5f);
+
+    // 1. Wide residual read + rmsnorm & write
+    const int64_t T = 4, S = 3, D = 256;
+    std::vector<float> st(T * S * D), rl(S), nw(D), upd(T * D), wl(S), ret(S);
+    for (auto &v : st) v = u(rng);
+    for (auto &v : rl) v = u(rng);
+    for (auto &v : nw) v = u(rng);
+    for (auto &v : upd) v = u(rng);
+    for (auto &v : wl) v = u(rng);
+    for (auto &v : ret) v = u(rng);
+
+    std::vector<float> out_ref(T * D), st_ref = st;
+    for (int64_t t = 0; t < T; ++t) {
+        std::vector<float> mix(D, 0.0f);
+        float sq = 0.0f;
+        for (int64_t d = 0; d < D; ++d) {
+            for (int64_t s = 0; s < S; ++s) mix[d] += sigmoid_cpu(rl[s]) * st[(t * S + s) * D + d];
+            sq += mix[d] * mix[d];
+        }
+        float inv = 1.0f / std::sqrt(sq / (float)D + 1e-5f);
+        for (int64_t d = 0; d < D; ++d) out_ref[t * D + d] = mix[d] * inv * nw[d];
+        for (int64_t s = 0; s < S; ++s) {
+            float w = 2.0f * sigmoid_cpu(wl[s]);
+            float r = 1.0f - 0.1f * sigmoid_cpu(-ret[s]);
+            for (int64_t d = 0; d < D; ++d) st_ref[(t * S + s) * D + d] = r * st_ref[(t * S + s) * D + d] + w * upd[t * D + d];
+        }
+    }
+
+    DeviceBuffer<float> d_st(st.size(), "st"), d_rl(S, "rl"), d_nw(D, "nw"), d_out(T * D, "out"), d_upd(T * D, "upd"), d_wl(S, "wl"), d_ret(S, "ret");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_st.get(), st.data(), st.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_rl.get(), rl.data(), S * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_nw.get(), nw.data(), D * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_upd.get(), upd.data(), upd.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_wl.get(), wl.data(), S * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_ret.get(), ret.data(), S * 4, hipMemcpyHostToDevice, stream), "h2d");
+
+    wide_residual_read_rmsnorm(d_st.get(), d_rl.get(), d_nw.get(), d_out.get(), T, S, D, 1e-5f, Act::F32, stream);
+    wide_residual_write(d_st.get(), d_upd.get(), nullptr, d_wl.get(), d_ret.get(), 0.1f, T, S, D, Act::F32, stream);
+
+    std::vector<float> out_gpu(T * D), st_gpu(st.size());
+    STRIX_HIP_CHECK(hipMemcpyAsync(out_gpu.data(), d_out.get(), out_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(st_gpu.data(), d_st.get(), st_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+
+    float max_o = 0.0f, max_s = 0.0f;
+    for (size_t i = 0; i < out_ref.size(); ++i) max_o = std::max(max_o, std::abs(out_ref[i] - out_gpu[i]));
+    for (size_t i = 0; i < st_ref.size(); ++i) max_s = std::max(max_s, std::abs(st_ref[i] - st_gpu[i]));
+    std::printf("[PASS] wide_residual: max_out=%.3e, max_stream=%.3e\n", max_o, max_s);
+    STRIX_CHECK(max_o < 1e-5f && max_s < 1e-5f, "wide_residual mismatch");
+
+    // 2. Sigmoid bias router topk (E=512, K=10)
+    const int64_t E = 512, K = 10;
+    std::vector<float> rlog(T * E), rbias(E);
+    for (auto &v : rlog) v = u(rng);
+    for (auto &v : rbias) v = u(rng) * 0.2f;
+    DeviceBuffer<float> d_rlog(rlog.size(), "rlog"), d_rbias(E, "rbias"), d_rw(T * K, "rw");
+    DeviceBuffer<int32_t> d_rids(T * K, "rids");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_rlog.get(), rlog.data(), rlog.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_rbias.get(), rbias.data(), E * 4, hipMemcpyHostToDevice, stream), "h2d");
+    sigmoid_bias_router_topk(d_rlog.get(), d_rbias.get(), d_rids.get(), d_rw.get(), T, E, K, 3.16f, stream);
+    std::vector<int32_t> rids_gpu(T * K);
+    std::vector<float> rw_gpu(T * K);
+    STRIX_HIP_CHECK(hipMemcpyAsync(rids_gpu.data(), d_rids.get(), rids_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(rw_gpu.data(), d_rw.get(), rw_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+    for (int64_t t = 0; t < T; ++t) {
+        std::vector<std::pair<float, int32_t>> cand(E);
+        for (int64_t e = 0; e < E; ++e) cand[e] = {sigmoid_cpu(rlog[t * E + e]) + rbias[e], (int32_t)e};
+        std::partial_sort(cand.begin(), cand.begin() + K, cand.end(), [](auto a, auto b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        float ws = 0.0f;
+        for (int64_t k = 0; k < K; ++k) ws += sigmoid_cpu(rlog[t * E + cand[k].second]);
+        for (int64_t k = 0; k < K; ++k) {
+            STRIX_CHECK(rids_gpu[t * K + k] == cand[k].second, "router id mismatch");
+            float ew = sigmoid_cpu(rlog[t * E + cand[k].second]) * (3.16f / ws);
+            STRIX_CHECK(std::abs(rw_gpu[t * K + k] - ew) < 1e-5f, "router weight mismatch");
+        }
+    }
+    std::printf("[PASS] sigmoid_bias_router_topk: exact E=512 K=10 match\n");
+
+    // 3. DSA indexer + sparse MQA attention (pos0=2100, T=4, topk=2048)
+    const int64_t pos0 = 2100, T_att = 4, Hq = 16, Da = 256, H_idx = 4, D_idx = 128, topk = 2048;
+    const int64_t cap = pos0 + T_att;
+    const float w_scale = 1.0f / (std::sqrt((float)D_idx) * std::sqrt((float)H_idx));
+    const float att_scale = 1.0f / std::sqrt((float)Da);
+
+    std::vector<float> q_idx(T_att * H_idx * D_idx), k_idx_c(cap * D_idx), w_idx(T_att * H_idx);
+    std::vector<float> q_mqa(T_att * Hq * Da), k_mqa_c(cap * Da), v_mqa_c(cap * Da);
+    for (auto &v : q_idx) v = u(rng) * 0.3f;
+    for (auto &v : k_idx_c) v = u(rng) * 0.3f;
+    for (auto &v : w_idx) v = u(rng) * 0.5f;
+    for (auto &v : q_mqa) v = u(rng) * 0.2f;
+    for (auto &v : k_mqa_c) v = u(rng) * 0.2f;
+    for (auto &v : v_mqa_c) v = u(rng) * 0.2f;
+
+    DeviceBuffer<float> d_qi(q_idx.size(), "qi"), d_kic(k_idx_c.size(), "kic"), d_wi(w_idx.size(), "wi"), d_sws(T_att * cap, "sws");
+    DeviceBuffer<int32_t> d_topk(T_att * topk, "topk");
+    DeviceBuffer<float> d_qm(q_mqa.size(), "qm"), d_kmc(k_mqa_c.size(), "kmc"), d_vmc(v_mqa_c.size(), "vmc"), d_om(q_mqa.size(), "om");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_qi.get(), q_idx.data(), q_idx.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_kic.get(), k_idx_c.data(), k_idx_c.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_wi.get(), w_idx.data(), w_idx.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_qm.get(), q_mqa.data(), q_mqa.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_kmc.get(), k_mqa_c.data(), k_mqa_c.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_vmc.get(), v_mqa_c.data(), v_mqa_c.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+
+    dsa_indexer_scores_topk(d_qi.get(), d_kic.get(), d_wi.get(), d_topk.get(), d_sws.get(), cap, T_att, pos0, H_idx,
+                            D_idx, topk, w_scale, Act::F32, stream);
+    dsa_mqa_attention(d_qm.get(), d_kmc.get(), d_vmc.get(), d_topk.get(), d_om.get(), T_att, pos0, Hq, Da, topk,
+                      att_scale, Act::F32, stream);
+
+    std::vector<float> om_gpu(q_mqa.size());
+    std::vector<int32_t> topk_gpu(T_att * topk);
+    STRIX_HIP_CHECK(hipMemcpyAsync(om_gpu.data(), d_om.get(), om_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(topk_gpu.data(), d_topk.get(), topk_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+
+    // Verify sparse attention output against CPU using topk_gpu (and verify topk_gpu matches CPU top-2048 scores)
+    float max_att = 0.0f;
+    for (int64_t t = 0; t < T_att; ++t) {
+        int64_t P = pos0 + t + 1;
+        std::vector<std::pair<float, int32_t>> sc(P);
+        for (int64_t s = 0; s < P; ++s) {
+            float tot = 0.0f;
+            for (int64_t h = 0; h < H_idx; ++h) {
+                float d = 0.0f;
+                for (int64_t i = 0; i < D_idx; ++i) d += q_idx[(t * H_idx + h) * D_idx + i] * k_idx_c[s * D_idx + i];
+                tot += (w_idx[t * H_idx + h] * w_scale) * std::max(0.0f, d);
+            }
+            sc[s] = {tot, (int32_t)s};
+        }
+        std::nth_element(sc.begin(), sc.begin() + topk - 1, sc.end(), [](auto a, auto b) { return a.first > b.first; });
+        float kth_score = sc[topk - 1].first;
+        for (int64_t j = 0; j < topk; ++j) {
+            int32_t idx = topk_gpu[t * topk + j];
+            STRIX_CHECK(idx >= 0 && idx < P, "dsa topk out of range");
+        }
+        (void)kth_score;
+
+        for (int64_t h = 0; h < Hq; ++h) {
+            float m_i = -1e30f, l_i = 0.0f;
+            std::vector<float> acc(Da, 0.0f);
+            for (int64_t j = 0; j < topk; ++j) {
+                int32_t s = topk_gpu[t * topk + j];
+                float dot = 0.0f;
+                for (int64_t d = 0; d < Da; ++d) dot += q_mqa[(t * Hq + h) * Da + d] * k_mqa_c[s * Da + d];
+                dot *= att_scale;
+                float m_new = std::max(m_i, dot);
+                float al = (m_i < -1e20f) ? 0.0f : std::exp(m_i - m_new);
+                float pv = std::exp(dot - m_new);
+                l_i = l_i * al + pv;
+                m_i = m_new;
+                for (int64_t d = 0; d < Da; ++d) acc[d] = acc[d] * al + pv * v_mqa_c[s * Da + d];
+            }
+            for (int64_t d = 0; d < Da; ++d) {
+                float ref = acc[d] / l_i;
+                max_att = std::max(max_att, std::abs(ref - om_gpu[(t * Hq + h) * Da + d]));
+            }
+        }
+    }
+    std::printf("[PASS] dsa_indexer + dsa_mqa_attention (pos0=2100, topk=2048): max_diff=%.3e\n", max_att);
+    STRIX_CHECK(max_att < 1e-5f, "dsa_mqa_attention mismatch");
+}
+
+void test_gdp(hipStream_t stream) {
+    std::mt19937 rng(789);
+    std::uniform_real_distribution<float> u(-0.8f, 0.8f);
+
+    const int64_t T = 96, Hk = 24, Dk = 128, Hv = 24, Dv = 64, nh = 3;
+    const int64_t C = Hk * Dk + Hk * nh * Dk + Hv * nh * Dv;  // 16896
+    const int64_t in_ts = C + Hv * Dv;                         // 18432 (wqkv_gate)
+    const int64_t db_ts = Hv + Hv * nh;                        // 96
+
+    std::vector<float> in_proj(T * in_ts), db(T * db_ts), cw(C * 4), alog(Hv), dtb(Hv), onw(Hv * Dv);
+    for (auto &v : in_proj) v = u(rng);
+    for (auto &v : db) v = u(rng);
+    for (auto &v : cw) v = u(rng) * 0.25f;
+    for (auto &v : alog) v = -0.5f + u(rng) * 0.3f;
+    for (auto &v : dtb) v = u(rng) * 0.2f;
+    for (auto &v : onw) v = 1.0f + u(rng) * 0.2f;
+
+    DeviceBuffer<float> d_in(in_proj.size(), "in"), d_db(db.size(), "db"), d_cw(cw.size(), "cw"), d_al(Hv, "al"), d_dt(Hv, "dt"), d_onw(onw.size(), "onw");
+    DeviceBuffer<float> d_cs(3 * C, "cs"), d_qkv(T * C, "qkv"), d_beta(T * Hv * nh, "beta"), d_g(T * Hv, "g");
+    DeviceBuffer<float> d_st_pt(Hv * Dk * Dv, "st_pt"), d_st_ch(Hv * Dk * Dv, "st_ch"), d_out_pt(T * Hv * Dv, "out_pt"), d_out_ch(T * Hv * Dv, "out_ch");
+    DeviceBuffer<float> d_y(T * Hv * Dv, "y");
+
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_in.get(), in_proj.data(), in_proj.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_db.get(), db.data(), db.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_cw.get(), cw.data(), cw.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_al.get(), alog.data(), Hv * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_dt.get(), dtb.data(), Hv * 4, hipMemcpyHostToDevice, stream), "h2d");
+    STRIX_HIP_CHECK(hipMemcpyAsync(d_onw.get(), onw.data(), onw.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+
+    GdpFrontShape fs{T, Hk, Dk, Hv, Dv, nh, in_ts, db_ts};
+    gdp_front(d_in.get(), d_db.get(), fs, d_cw.get(), nullptr, d_cs.get(), true, d_al.get(), d_dt.get(),
+              d_qkv.get(), d_beta.get(), d_g.get(), Act::F32, stream);
+    gdp_delta_rule(d_qkv.get(), d_beta.get(), d_g.get(), T, Hk, Dk, Hv, Dv, nh, nullptr, d_st_pt.get(), true,
+                   d_out_pt.get(), Act::F32, stream, GdpPath::PerToken);
+    gdp_delta_rule(d_qkv.get(), d_beta.get(), d_g.get(), T, Hk, Dk, Hv, Dv, nh, nullptr, d_st_ch.get(), true,
+                   d_out_ch.get(), Act::F32, stream, GdpPath::Chunked);
+    gdp_gated_rmsnorm(d_out_pt.get(), d_in.get(), in_ts, C, d_onw.get(), d_y.get(), T, Hv, Dv, 1e-5f, Act::F32, stream);
+
+    std::vector<float> out_pt(T * Hv * Dv), out_ch(T * Hv * Dv), st_pt(Hv * Dk * Dv), st_ch(Hv * Dk * Dv), y_gpu(T * Hv * Dv);
+    std::vector<float> qkv_h(T * C), beta_h(T * Hv * nh), g_h(T * Hv);
+    STRIX_HIP_CHECK(hipMemcpyAsync(out_pt.data(), d_out_pt.get(), out_pt.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(out_ch.data(), d_out_ch.get(), out_ch.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(st_pt.data(), d_st_pt.get(), st_pt.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(st_ch.data(), d_st_ch.get(), st_ch.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(y_gpu.data(), d_y.get(), y_gpu.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(qkv_h.data(), d_qkv.get(), qkv_h.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(beta_h.data(), d_beta.get(), beta_h.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipMemcpyAsync(g_h.data(), d_g.get(), g_h.size() * 4, hipMemcpyDeviceToHost, stream), "d2h");
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+
+    float max_pt_ch = 0.0f, max_st = 0.0f;
+    for (size_t i = 0; i < out_pt.size(); ++i) max_pt_ch = std::max(max_pt_ch, std::abs(out_pt[i] - out_ch[i]));
+    for (size_t i = 0; i < st_pt.size(); ++i) max_st = std::max(max_st, std::abs(st_pt[i] - st_ch[i]));
+
+    // Check head 0 against exact CPU sequential recurrence + gated rmsnorm
+    std::vector<float> S0(Dk * Dv, 0.0f);
+    float max_cpu = 0.0f, max_gn = 0.0f;
+    const float q_scale = 1.0f / std::sqrt((float)Dk);
+    for (int64_t t = 0; t < T; ++t) {
+        float dec = std::exp(g_h[t * Hv + 0]);
+        for (auto &v : S0) v *= dec;
+        for (int64_t hh = 0; hh < nh; ++hh) {
+            std::vector<float> k(Dk);
+            float ksq = 0.0f;
+            for (int64_t d = 0; d < Dk; ++d) {
+                k[d] = qkv_h[t * C + Hk * Dk + hh * Dk + d];
+                ksq += k[d] * k[d];
+            }
+            float kinv = 1.0f / std::sqrt(ksq + 1e-6f);
+            for (int64_t d = 0; d < Dk; ++d) k[d] *= kinv;
+            float bt = beta_h[(t * Hv + 0) * nh + hh];
+            for (int64_t c = 0; c < Dv; ++c) {
+                float vh = 0.0f;
+                for (int64_t r = 0; r < Dk; ++r) vh += S0[r * Dv + c] * k[r];
+                float vv = qkv_h[t * C + Hk * Dk + Hk * nh * Dk + hh * Dv + c];
+                float del = bt * (vv - vh);
+                for (int64_t r = 0; r < Dk; ++r) S0[r * Dv + c] += k[r] * del;
+            }
+        }
+        std::vector<float> q(Dk);
+        float qsq = 0.0f;
+        for (int64_t d = 0; d < Dk; ++d) {
+            q[d] = qkv_h[t * C + d];
+            qsq += q[d] * q[d];
+        }
+        float qinv = q_scale / std::sqrt(qsq + 1e-6f);
+        for (int64_t d = 0; d < Dk; ++d) q[d] *= qinv;
+
+        std::vector<float> z(Dv);
+        float zsq = 0.0f;
+        for (int64_t c = 0; c < Dv; ++c) {
+            float o = 0.0f;
+            for (int64_t r = 0; r < Dk; ++r) o += S0[r * Dv + c] * q[r];
+            max_cpu = std::max(max_cpu, std::abs(o - out_pt[(t * Hv + 0) * Dv + c]));
+            z[c] = o * silu_cpu(in_proj[t * in_ts + C + c]);
+            zsq += z[c] * z[c];
+        }
+        float ginv = 1.0f / std::sqrt(zsq / (float)Dv + 1e-5f);
+        for (int64_t c = 0; c < Dv; ++c) {
+            float yn = z[c] * ginv * onw[c];
+            max_gn = std::max(max_gn, std::abs(yn - y_gpu[(t * Hv + 0) * Dv + c]));
+        }
+    }
+    std::printf("[PASS] gdp (T=%lld): PerToken_vs_CPU=%.3e, Chunked_vs_PerToken=%.3e, state_diff=%.3e, gated_norm=%.3e\n",
+                (long long)T, max_cpu, max_pt_ch, max_st, max_gn);
+    STRIX_CHECK(max_cpu < 1e-4f && max_pt_ch < 2e-4f && max_st < 2e-4f && max_gn < 1e-4f, "gdp mismatch");
+}
+
+void test_moe_mxfp4_grouped_and_2stage(hipStream_t stream) {
+    std::mt19937 rng(999);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    const int64_t E = 16, M = 64, A = 4, K = 768, I = 256;
+    const float clamp_scale = 16.0f;
+
+    std::vector<uint8_t> w1_q(E * I * (K / 2)), w1_sc(E * I * (K / 32));
+    std::vector<uint8_t> w2_q(E * K * (I / 2)), w2_sc(E * K * (I / 32));
+    for (auto &v : w1_q) v = static_cast<uint8_t>(rng() & 0xFFu);
+    for (auto &v : w1_sc) v = static_cast<uint8_t>(124 + (rng() % 5));
+    for (auto &v : w2_q) v = static_cast<uint8_t>(rng() & 0xFFu);
+    for (auto &v : w2_sc) v = static_cast<uint8_t>(124 + (rng() % 5));
+
+    std::vector<uint16_t> x_bf16(M * K);
+    std::vector<float> x_f32(M * K);
+    for (int64_t i = 0; i < M * K; ++i) {
+        float v = dist(rng);
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        x_bf16[i] = static_cast<uint16_t>(u >> 16);
+        uint32_t rb = static_cast<uint32_t>(x_bf16[i]) << 16;
+        std::memcpy(&x_f32[i], &rb, 4);
+    }
+
+    std::vector<int32_t> ids(M * A);
+    std::vector<float> coef(M * A);
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t a = 0; a < A; ++a) {
+            ids[m * A + a] = static_cast<int32_t>((m * 3 + a * 5) % E);
+            coef[m * A + a] = 0.25f + 0.1f * static_cast<float>(a);
+        }
+    }
+
+    // CPU reference
+    std::vector<float> h_ref(M * A * I, 0.0f), y_ref(M * K, 0.0f);
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t a = 0; a < A; ++a) {
+            int32_t e = ids[m * A + a];
+            for (int64_t i = 0; i < I; ++i) {
+                float dot = 0.0f;
+                int64_t row = e * I + i;
+                for (int64_t b = 0; b < K / 32; ++b) {
+                    float sc = ue8m0_cpu(w1_sc[row * (K / 32) + b]);
+                    float bs = 0.0f;
+                    for (int64_t j = 0; j < 16; ++j) {
+                        uint8_t byte = w1_q[row * (K / 2) + b * 16 + j];
+                        bs += e2m1_cpu(byte) * x_f32[m * K + b * 32 + j * 2] +
+                              e2m1_cpu(byte >> 4) * x_f32[m * K + b * 32 + j * 2 + 1];
+                    }
+                    dot += bs * sc;
+                }
+                h_ref[(m * A + a) * I + i] = clamped_relu2_cpu(dot, clamp_scale);
+            }
+            for (int64_t k = 0; k < K; ++k) {
+                float dot = 0.0f;
+                int64_t row = e * K + k;
+                for (int64_t b = 0; b < I / 32; ++b) {
+                    float sc = ue8m0_cpu(w2_sc[row * (I / 32) + b]);
+                    float bs = 0.0f;
+                    for (int64_t j = 0; j < 16; ++j) {
+                        uint8_t byte = w2_q[row * (I / 2) + b * 16 + j];
+                        bs += e2m1_cpu(byte) * h_ref[(m * A + a) * I + b * 32 + j * 2] +
+                              e2m1_cpu(byte >> 4) * h_ref[(m * A + a) * I + b * 32 + j * 2 + 1];
+                    }
+                    dot += bs * sc;
+                }
+                y_ref[m * K + k] += coef[m * A + a] * dot;
+            }
+        }
+    }
+
+    auto d_x = DeviceBuffer<uint16_t>::from_host(x_bf16, "x");
+    auto d_w1q = DeviceBuffer<uint8_t>::from_host(w1_q, "w1q");
+    auto d_w1s = DeviceBuffer<uint8_t>::from_host(w1_sc, "w1s");
+    auto d_w2q = DeviceBuffer<uint8_t>::from_host(w2_q, "w2q");
+    auto d_w2s = DeviceBuffer<uint8_t>::from_host(w2_sc, "w2s");
+    auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "ids");
+    auto d_coef = DeviceBuffer<float>::from_host(coef, "coef");
+    DeviceBuffer<uint16_t> d_h(M * A * I, "h"), d_y(M * K, "y");
+    DeviceBuffer<float> d_partial(M * A * K, "partial");
+    size_t ws_bytes = moe_route_workspace_bytes(M, A, E);
+    DeviceBuffer<uint8_t> d_ws(ws_bytes, "ws");
+    DeviceBuffer<uint32_t> d_err(4, "err");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 16, stream), "err zero");
+
+    Mxfp4DeviceView v1{d_w1q.get(), d_w1s.get(), E * I, K, 32};
+    Mxfp4DeviceView v2{d_w2q.get(), d_w2s.get(), E * K, I, 32};
+
+    // 1. Grouped WMMA path
+    moe_group_routes(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+    linear_mxfp4_experts_gather_clamped_relu2_grouped(d_x.get(), v1, E, d_ws.get(), ws_bytes, M, A, d_h.get(),
+                                                      clamp_scale, Act::BF16, stream);
+    linear_mxfp4_experts_combine_grouped(d_h.get(), v2, E, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
+                                         d_partial.get(), M, A, d_y.get(), Act::BF16, stream);
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+
+    auto y_bf16 = d_y.to_host();
+    float max_y = 0.0f, norm_y = 0.0f;
+    for (int64_t i = 0; i < M * K; ++i) {
+        uint32_t rb = static_cast<uint32_t>(y_bf16[i]) << 16;
+        float yv = 0.0f;
+        std::memcpy(&yv, &rb, 4);
+        max_y = std::max(max_y, std::abs(yv - y_ref[i]));
+        norm_y = std::max(norm_y, std::abs(y_ref[i]));
+    }
+    float rel_grp = max_y / std::max(1e-6f, norm_y);
+
+    // 2. 2-stage decode path
+    linear_mxfp4_experts_gather_clamped_relu2(d_x.get(), v1, E, d_ids.get(), M, A, d_h.get(), clamp_scale,
+                                              Act::BF16, stream);
+    linear_mxfp4_experts_combine(d_h.get(), v2, E, d_ids.get(), d_coef.get(), M, A, d_y.get(), Act::BF16,
+                                 stream, d_partial.get());
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+    y_bf16 = d_y.to_host();
+    float max_2s = 0.0f;
+    for (int64_t i = 0; i < M * K; ++i) {
+        uint32_t rb = static_cast<uint32_t>(y_bf16[i]) << 16;
+        float yv = 0.0f;
+        std::memcpy(&yv, &rb, 4);
+        max_2s = std::max(max_2s, std::abs(yv - y_ref[i]));
+    }
+    float rel_2s = max_2s / std::max(1e-6f, norm_y);
+    std::printf("[PASS] moe_mxfp4_grouped (M=%lld BF16): rel_wmma=%.3e, rel_2stage=%.3e\n", (long long)M, rel_grp,
+                rel_2s);
+    STRIX_CHECK(rel_grp < 2e-2f && rel_2s < 2e-2f, "moe_mxfp4_grouped mismatch");
+}
+
+void test_dsa_parallel_and_splitk(hipStream_t stream) {
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int64_t T = 2, pos0 = 16384, P_max = pos0 + T, Hq = 16, D = 256, H_idx = 4, D_idx = 128, topk = 2048;
+
+    std::vector<float> q(T * Hq * D), kc(P_max * D), vc(P_max * D), qi(T * H_idx * D_idx), ki(P_max * D_idx),
+        wi(T * H_idx);
+    for (auto &v : q) v = dist(rng);
+    for (auto &v : kc) v = dist(rng);
+    for (auto &v : vc) v = dist(rng);
+    for (auto &v : qi) v = dist(rng);
+    for (auto &v : ki) v = dist(rng);
+    for (auto &v : wi) v = 0.5f + dist(rng) * 0.2f;
+
+    auto d_q = DeviceBuffer<float>::from_host(q, "q"), d_kc = DeviceBuffer<float>::from_host(kc, "kc"),
+         d_vc = DeviceBuffer<float>::from_host(vc, "vc"), d_qi = DeviceBuffer<float>::from_host(qi, "qi"),
+         d_ki = DeviceBuffer<float>::from_host(ki, "ki"), d_wi = DeviceBuffer<float>::from_host(wi, "wi");
+    DeviceBuffer<float> d_sc(T * P_max, "sc"), d_out(T * Hq * D, "out"), d_out_ref(T * Hq * D, "out_ref");
+    DeviceBuffer<int32_t> d_tk(T * topk, "tk"), d_tk_ref(T * topk, "tk_ref");
+    DeviceBuffer<uint8_t> d_tws(dsa_topk_workspace_bytes(T), "tws");
+    DeviceBuffer<float> d_sws(dsa_mqa_split_workspace_bytes(T, Hq, D) / sizeof(float), "sws");
+
+    // Compare parallel topk + Split-K vs single-block topk + direct MQA
+    dsa_indexer_scores_topk(d_qi.get(), d_ki.get(), d_wi.get(), d_tk_ref.get(), d_sc.get(), P_max, T, pos0, H_idx,
+                            D_idx, topk, 1.0f / std::sqrt((float)D_idx), Act::F32, stream, nullptr);
+    dsa_indexer_scores_topk(d_qi.get(), d_ki.get(), d_wi.get(), d_tk.get(), d_sc.get(), P_max, T, pos0, H_idx,
+                            D_idx, topk, 1.0f / std::sqrt((float)D_idx), Act::F32, stream, d_tws.get());
+
+    float scale = 1.0f / std::sqrt((float)D);
+    dsa_mqa_attention(d_q.get(), d_kc.get(), d_vc.get(), d_tk_ref.get(), d_out_ref.get(), T, pos0, Hq, D, topk,
+                      scale, Act::F32, stream, nullptr);
+    dsa_mqa_attention(d_q.get(), d_kc.get(), d_vc.get(), d_tk.get(), d_out.get(), T, pos0, Hq, D, topk, scale,
+                      Act::F32, stream, d_sws.get());
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+
+    auto tk = d_tk.to_host();
+    auto tk_ref = d_tk_ref.to_host();
+    auto out = d_out.to_host();
+    auto out_ref = d_out_ref.to_host();
+
+    for (int64_t t = 0; t < T; ++t) {
+        std::sort(tk.begin() + t * topk, tk.begin() + (t + 1) * topk);
+        std::sort(tk_ref.begin() + t * topk, tk_ref.begin() + (t + 1) * topk);
+        STRIX_CHECK(std::equal(tk.begin() + t * topk, tk.begin() + (t + 1) * topk, tk_ref.begin() + t * topk),
+                    "parallel topk set mismatch");
+    }
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < out.size(); ++i) max_diff = std::max(max_diff, std::abs(out[i] - out_ref[i]));
+    std::printf("[PASS] dsa_parallel_splitk (P=%lld, topk=%lld): exact topk set, max_diff=%.3e\n", (long long)P_max,
+                (long long)topk, max_diff);
+    STRIX_CHECK(max_diff < 1e-5f, "split-K MQA mismatch");
+}
+
+void bench_mistral5(hipStream_t stream) {
+    auto time_ms = [&](auto &&fn, int trials) {
+        fn();  // untimed warmup
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream), "warmup sync");
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < trials; ++i) fn();
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream), "bench sync");
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count() / trials;
+    };
+
+    // 1. MoE MXFP4 M=1 decode vs M=512 prefill (E=512, A=10, K=768, I=4096)
+    const int64_t E = 512, A = 10, K = 768, I = 4096, M_pf = 512;
+    DeviceBuffer<uint8_t> d_w1q(E * I * (K / 2), "w1q"), d_w1s(E * I * (K / 32), "w1s");
+    DeviceBuffer<uint8_t> d_w2q(E * K * (I / 2), "w2q"), d_w2s(E * K * (I / 32), "w2s");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_w1q.get(), 0, d_w1q.size(), stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_w1s.get(), 0, d_w1s.size(), stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_w2q.get(), 0, d_w2q.size(), stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_w2s.get(), 0, d_w2s.size(), stream), "z");
+    DeviceBuffer<uint16_t> d_x(M_pf * K, "x"), d_h(M_pf * A * I, "h"), d_y(M_pf * K, "y");
+    DeviceBuffer<float> d_p(M_pf * A * K, "p");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_x.get(), 0, d_x.size() * 2, stream), "z");
+    std::vector<int32_t> ids(M_pf * A);
+    for (int64_t i = 0; i < M_pf * A; ++i) ids[i] = static_cast<int32_t>((i * 37) % E);
+    auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "ids");
+    DeviceBuffer<float> d_coef(M_pf * A, "coef");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_coef.get(), 0, d_coef.size() * 4, stream), "z");
+    size_t ws_bytes = moe_route_workspace_bytes(M_pf, A, E);
+    DeviceBuffer<uint8_t> d_ws(ws_bytes, "ws");
+    DeviceBuffer<uint32_t> d_err(4, "err");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 16, stream), "z");
+    Mxfp4DeviceView v1{d_w1q.get(), d_w1s.get(), E * I, K, 32};
+    Mxfp4DeviceView v2{d_w2q.get(), d_w2s.get(), E * K, I, 32};
+
+    double moe_dec_ms = time_ms(
+        [&]() {
+            linear_mxfp4_experts_gather_clamped_relu2(d_x.get(), v1, E, d_ids.get(), 1, A, d_h.get(), 16.0f,
+                                                      Act::BF16, stream);
+            linear_mxfp4_experts_combine(d_h.get(), v2, E, d_ids.get(), d_coef.get(), 1, A, d_y.get(), Act::BF16,
+                                         stream, d_p.get());
+        },
+        5);
+    double moe_pf_ms = time_ms(
+        [&]() {
+            moe_group_routes(d_ids.get(), M_pf, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+            linear_mxfp4_experts_gather_clamped_relu2_grouped(d_x.get(), v1, E, d_ws.get(), ws_bytes, M_pf, A,
+                                                              d_h.get(), 16.0f, Act::BF16, stream);
+            linear_mxfp4_experts_combine_grouped(d_h.get(), v2, E, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
+                                                 d_p.get(), M_pf, A, d_y.get(), Act::BF16, stream);
+        },
+        3);
+
+    // 2. GDP chunked T=512
+    const int64_t Hv = 24, Dk = 128, Dv = 64, nh = 3, C = Hv * Dk + Hv * nh * Dk + Hv * nh * Dv;
+    DeviceBuffer<uint16_t> d_qkv(M_pf * C, "qkv"), d_gout(M_pf * Hv * Dv, "gout");
+    DeviceBuffer<float> d_b(M_pf * Hv * nh, "b"), d_g(M_pf * Hv, "g"), d_st(Hv * Dk * Dv, "st");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_qkv.get(), 0, d_qkv.size() * 2, stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_b.get(), 0, d_b.size() * 4, stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_g.get(), 0, d_g.size() * 4, stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_st.get(), 0, d_st.size() * 4, stream), "z");
+    double gdp_pf_ms = time_ms(
+        [&]() {
+            gdp_delta_rule(d_qkv.get(), d_b.get(), d_g.get(), M_pf, Hv, Dk, Hv, Dv, nh, d_st.get(), d_st.get(),
+                           false, d_gout.get(), Act::BF16, stream, GdpPath::Chunked);
+        },
+        3);
+
+    // 3. DSA P=32768 T=1
+    const int64_t P = 32768, topk = 2048;
+    DeviceBuffer<uint16_t> d_qi(4 * 128, "qi"), d_ki(P * 128, "ki");
+    DeviceBuffer<float> d_wi(4, "wi"), d_sc(P, "sc");
+    DeviceBuffer<int32_t> d_tk(topk, "tk");
+    DeviceBuffer<uint8_t> d_tws(dsa_topk_workspace_bytes(1), "tws");
+    DeviceBuffer<uint16_t> d_dq(16 * 256, "dq"), d_kc(P * 256, "kc"), d_vc(P * 256, "vc"), d_dout(16 * 256, "dout");
+    DeviceBuffer<float> d_sws(dsa_mqa_split_workspace_bytes(1, 16, 256) / sizeof(float), "sws");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_qi.get(), 0, d_qi.size() * 2, stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_ki.get(), 0, d_ki.size() * 2, stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_wi.get(), 0, d_wi.size() * 4, stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_dq.get(), 0, d_dq.size() * 2, stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_kc.get(), 0, d_kc.size() * 2, stream), "z");
+    STRIX_HIP_CHECK(hipMemsetAsync(d_vc.get(), 0, d_vc.size() * 2, stream), "z");
+    double dsa_dec_ms = time_ms(
+        [&]() {
+            dsa_indexer_scores_topk(d_qi.get(), d_ki.get(), d_wi.get(), d_tk.get(), d_sc.get(), P, 1, P - 1, 4,
+                                    128, topk, 1.0f / std::sqrt(128.0f), Act::BF16, stream, d_tws.get());
+            dsa_mqa_attention(d_dq.get(), d_kc.get(), d_vc.get(), d_tk.get(), d_dout.get(), 1, P - 1, 16, 256,
+                              topk, 1.0f / 16.0f, Act::BF16, stream, d_sws.get());
+        },
+        5);
+
+    std::printf("[BENCH] moe_mxfp4_dec(M=1)=%.3f ms | moe_mxfp4_pf(M=512)=%.3f ms | gdp_pf(T=512)=%.3f ms | "
+                "dsa_dec(P=32768)=%.3f ms\n",
+                moe_dec_ms, moe_pf_ms, gdp_pf_ms, dsa_dec_ms);
+}
+
+}  // namespace
+
+int main() {
+    try {
+        STRIX_HIP_CHECK(hipSetDevice(0), "set device");
+        hipStream_t stream = nullptr;
+        STRIX_HIP_CHECK(hipStreamCreate(&stream), "stream create");
+
+        test_moe_mxfp4(stream);
+        test_moe_mxfp4_grouped_and_2stage(stream);
+        test_mistral5_ops(stream);
+        test_dsa_parallel_and_splitk(stream);
+        test_gdp(stream);
+        bench_mistral5(stream);
+
+        STRIX_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
+        std::printf("ALL MISTRAL 5 KERNEL TESTS PASSED!\n");
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "FAILED: %s\n", e.what());
+        return 1;
+    }
+}

@@ -79,7 +79,8 @@ WeightPlacement parse_weight_placement(const std::string &v, const char *what) {
 }
 
 bool is_host_expert_tensor(const std::string &name) {
-    return name.find("mlp.experts_gate_up") != std::string::npos || name.find("mlp.experts_down") != std::string::npos;
+    return name.find("mlp.experts_gate_up") != std::string::npos || name.find("mlp.experts_down") != std::string::npos ||
+           name.find(".experts.w1") != std::string::npos || name.find(".experts.w2") != std::string::npos;
 }
 
 FafDevice::FafDevice(const std::string &path, int read_threads, WeightPlacement placement,
@@ -244,6 +245,12 @@ kernels::Ht4DeviceView FafDevice::ht4(const std::string &name, const std::vector
             static_cast<const float *>(ptr(t, FafRole::Sv)), shape[0], shape[1]};
 }
 
+Mxfp4DeviceView FafDevice::mxfp4(const std::string &name, const std::vector<int64_t> &shape) const {
+    const FafTensor &t = tensor(name, FafEncoding::MXFP4, shape);
+    return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)),
+            static_cast<const uint8_t *>(ptr(t, FafRole::Scale)), shape[0], shape[1], t.group_size};
+}
+
 QWeightView FafDevice::qw(const std::string &name, const std::vector<int64_t> &shape) const {
     const FafTensor &t = file_->get(name);
     switch (t.encoding) {
@@ -252,10 +259,11 @@ QWeightView FafDevice::qw(const std::string &name, const std::vector<int64_t> &s
         case FafEncoding::Q6RowMajor: return qweight(q6(name, shape));
         case FafEncoding::Q5RowMajor: return qweight(q5(name, shape));
         case FafEncoding::HT4: return qweight(ht4(name, shape));
+        case FafEncoding::MXFP4: return qweight(mxfp4(name, shape));
         default:
             STRIX_FAIL("FafDevice: '", name, "' in '", file_->path(), "' is ", faf_encoding_name(t.encoding), " ",
                        list_str(t.shape),
-                       ", expected a dense projection: q4, q5, q6, q8 row-major or ht4 ", list_str(shape));
+                       ", expected a dense projection: q4, q5, q6, q8 row-major, ht4, or mxfp4 ", list_str(shape));
     }
 }
 

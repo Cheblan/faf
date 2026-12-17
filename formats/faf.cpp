@@ -106,6 +106,7 @@ const char *faf_encoding_name(FafEncoding e) {
     case FafEncoding::Q6RowMajor: return "q6";
     case FafEncoding::Q5RowMajor: return "q5";
     case FafEncoding::HT4: return "ht4";
+    case FafEncoding::MXFP4: return "mxfp4";
     }
     return "unknown";
 }
@@ -192,6 +193,13 @@ std::vector<FafComponent> faf_components(const FafTensor &t) {
         // q: [N/16, K/16, 128] bytes = N*K/2 (4-bit codes, [E*N, K] + experts=E for stacked MoE);
         // su: FP32 [K] shared or [E, K] per-expert; sv: FP32 [N] / [E, N] (N = rows/E per expert).
         return {comp(FafRole::Q, N * K / 2), comp(FafRole::Su, E * K * 4), comp(FafRole::Sv, N * 4)};
+    }
+    case FafEncoding::MXFP4: {  // OCP MXFP4: packed E2M1 nibbles [N, K/2] + UE8M0 uint8 scales [N, K/32]
+        STRIX_CHECK(t.shape.size() == 2, "faf tensor '", t.name, "': mxfp4 needs shape [N, K], got ", shape_str(t.shape));
+        const int64_t N = t.shape[0], K = t.shape[1];
+        STRIX_CHECK(t.group_size == 32 && K % 32 == 0, "faf tensor '", t.name, "': mxfp4 with K = ", K,
+                    ", group size ", t.group_size, " (expected group_size=32 and K % 32 == 0)");
+        return {comp(FafRole::Q, N * (K / 2)), comp(FafRole::Scale, N * (K / 32))};
     }
     case FafEncoding::BF16:
     case FafEncoding::F32:
