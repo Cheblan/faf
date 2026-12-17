@@ -4,6 +4,7 @@
 #include "common/hip_check.hpp"
 #include "kernels/fwht_device.hpp"
 #include "kernels/math_utils.hpp"
+#include "kernels/wmma.hpp"
 
 namespace strix::kernels {
 
@@ -432,6 +433,315 @@ void gdp_chunked_8tok_kernel(const T *__restrict__ qkv, int64_t C, const float *
     }
 }
 
+__launch_bounds__(128) __global__
+void gdp_chunked_16tok_wmma_kernel(const uint16_t *__restrict__ qkv, int64_t C, const float *__restrict__ beta,
+                                   const float *__restrict__ g, int64_t T_len, int64_t Hk, int64_t Dk, int64_t Hv,
+                                   int64_t Dv, int64_t nh, const float *__restrict__ state_in,
+                                   float *__restrict__ state_out, bool reset_state, uint16_t *__restrict__ out) {
+    (void)Hk;
+    (void)Dk;
+    (void)nh;
+    const int64_t h = blockIdx.x;
+    const int64_t v_base = static_cast<int64_t>(blockIdx.y) * 32;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    constexpr int kCTok = 16;
+    constexpr int kSteps = 48;  // 16 * 3
+    constexpr int kColTile = 32;
+
+    alignas(16) __shared__ uint16_t s_ST[kColTile][136];
+    alignas(16) __shared__ uint16_t s_K[kSteps][136];
+    alignas(16) __shared__ float s_U[kSteps][kColTile];
+    alignas(16) __shared__ uint16_t s_UT[kColTile][56];
+    alignas(16) __shared__ union {
+        struct {
+            alignas(16) uint16_t Q[kCTok][136];
+            alignas(16) float M[kSteps][kSteps];
+            alignas(16) uint16_t P[kCTok][56];
+        } p1;
+        alignas(16) uint16_t KT[128][56];
+    } u_lds;
+    __shared__ float s_beta[kSteps];
+    __shared__ float s_G[kSteps];
+    __shared__ float s_exp_g[kSteps];
+    __shared__ float s_exp_last_diff[kSteps];
+
+    const int64_t s_base = h * Dv * 128;
+    wmma_f32x8 S_acc[2][2];
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt) {
+#pragma unroll
+        for (int ct = 0; ct < 2; ++ct) {
+            const int col = static_cast<int>(v_base) + ct * 16 + (lane & 15);
+            const int r_base = wid * 32 + rt * 16;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int row = r_base + wmma_c_row(v);
+                S_acc[rt][ct][v] =
+                    (reset_state || state_in == nullptr) ? 0.0f : state_in[s_base + static_cast<int64_t>(col) * 128 + row];
+            }
+        }
+    }
+
+    const int64_t k_off = Hk * 128;
+    const int64_t v_off = k_off + Hk * 3 * 128;
+    const float q_scale = rsqrtf(128.0f);
+
+    for (int64_t t0 = 0; t0 < T_len; t0 += kCTok) {
+        const int n_tok = static_cast<int>((T_len - t0 < kCTok) ? (T_len - t0) : kCTok);
+        const int n_st = n_tok * 3;
+
+        // 0. Stage current S_acc -> s_ST[32][136] in BF16 (S^T[col, row])
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) {
+#pragma unroll
+            for (int ct = 0; ct < 2; ++ct) {
+                const int col_l = ct * 16 + (lane & 15);
+                const int r_base = wid * 32 + rt * 16;
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    s_ST[col_l][r_base + wmma_c_row(v)] = f32_to_bf16_bits(S_acc[rt][ct][v]);
+                }
+            }
+        }
+
+        // 1. Load & L2-normalize K[n_st, 128] -> s_K (BF16) and Q[n_tok, 128] -> u_lds.p1.Q (BF16)
+        for (int st = wid; st < kSteps; st += 4) {
+            if (st < n_st) {
+                const int tok = st / 3;
+                const int hh = st - tok * 3;
+                const int64_t base = (t0 + tok) * C + k_off + (h * 3 + hh) * 128;
+                float v[4];
+                float sq = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    v[i] = load(qkv, base + lane + i * 32);
+                    sq += v[i] * v[i];
+                }
+                const float inv = __shfl(rsqrtf(wave32_sum(sq) + 1e-6f), 0, 32);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    s_K[st][lane + i * 32] = f32_to_bf16_bits(v[i] * inv);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s_K[st][lane + i * 32] = 0;
+            }
+        }
+        for (int tok = wid; tok < kCTok; tok += 4) {
+            if (tok < n_tok) {
+                const int64_t base = (t0 + tok) * C + h * 128;
+                float v[4];
+                float sq = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    v[i] = load(qkv, base + lane + i * 32);
+                    sq += v[i] * v[i];
+                }
+                const float inv = __shfl(rsqrtf(wave32_sum(sq) + 1e-6f), 0, 32) * q_scale;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    u_lds.p1.Q[tok][lane + i * 32] = f32_to_bf16_bits(v[i] * inv);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) u_lds.p1.Q[tok][lane + i * 32] = 0;
+            }
+        }
+        for (int idx = tid; idx < n_st * kColTile; idx += 128) {
+            const int st = idx >> 5;
+            const int c_l = idx & 31;
+            const int tok = st / 3;
+            const int hh = st - tok * 3;
+            s_U[st][c_l] = load(qkv, (t0 + tok) * C + v_off + (h * 3 + hh) * Dv + v_base + c_l);
+        }
+        if (tid < n_st) {
+            const int tok = tid / 3;
+            const int hh = tid - tok * 3;
+            s_beta[tid] = beta[((t0 + tok) * Hv + h) * 3 + hh];
+        }
+        if (tid == 0) {
+            float cum = 0.0f;
+            for (int st = 0; st < n_st; ++st) {
+                if (st % 3 == 0) cum += g[(t0 + st / 3) * Hv + h];
+                s_G[st] = cum;
+                s_exp_g[st] = expf(cum);
+            }
+            const float g_last = s_G[n_st - 1];
+            for (int st = 0; st < n_st; ++st) {
+                s_exp_last_diff[st] = expf(g_last - s_G[st]);
+            }
+        }
+        lds_barrier();
+
+        // 2a. M = I + A in u_lds.p1.M[48][48] via WMMA (6 lower-triangular 16x16 tiles)
+        for (int tile_idx = wid; tile_idx < 6; tile_idx += 4) {
+            const int rt = (tile_idx == 0) ? 0 : (tile_idx <= 2 ? 1 : 2);
+            const int ct = (tile_idx == 0) ? 0 : (tile_idx <= 2 ? tile_idx - 1 : tile_idx - 3);
+            wmma_f32x8 acc = {};
+#pragma unroll
+            for (int k = 0; k < 128; k += 16) {
+                const wmma_bf16x16 a = wmma_load_rows_a16(&s_K[rt * 16][k], 136);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&s_K[ct * 16][k], 136);
+                acc = wmma_bf16(a, b, acc);
+            }
+            const int col = ct * 16 + (lane & 15);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int r = rt * 16 + wmma_c_row(v);
+                float val = 0.0f;
+                if (r < n_st && col < n_st) {
+                    if (r == col) val = 1.0f;
+                    else if (col < r) val = s_beta[r] * expf(s_G[r] - s_G[col]) * acc[v];
+                }
+                u_lds.p1.M[r][col] = val;
+            }
+        }
+
+        // 2b. P = exp(G_q - G_s) * (Q @ K^T) in u_lds.p1.P[16][56] via WMMA (3 tiles)
+        if (wid < 3) {
+            const int ct = wid;
+            wmma_f32x8 acc = {};
+#pragma unroll
+            for (int k = 0; k < 128; k += 16) {
+                const wmma_bf16x16 a = wmma_load_rows_a16(&u_lds.p1.Q[0][k], 136);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&s_K[ct * 16][k], 136);
+                acc = wmma_bf16(a, b, acc);
+            }
+            const int s = ct * 16 + (lane & 15);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int tok = wmma_c_row(v);
+                const int st_q = tok * 3 + 2;
+                float val = 0.0f;
+                if (tok < n_tok && s <= st_q) {
+                    val = expf(s_G[st_q] - s_G[s]) * acc[v];
+                }
+                u_lds.p1.P[tok][s] = f32_to_bf16_bits(val);
+            }
+        }
+
+        // 3. rhs = beta * (V - exp(G) * (K @ S)) in s_U[48][32] via WMMA (6 tiles)
+        for (int tile_idx = wid; tile_idx < 6; tile_idx += 4) {
+            const int rt = tile_idx >> 1;
+            const int ct = tile_idx & 1;
+            wmma_f32x8 acc = {};
+#pragma unroll
+            for (int k = 0; k < 128; k += 16) {
+                const wmma_bf16x16 a = wmma_load_rows_a16(&s_K[rt * 16][k], 136);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&s_ST[ct * 16][k], 136);
+                acc = wmma_bf16(a, b, acc);
+            }
+            const int col = ct * 16 + (lane & 15);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int r = rt * 16 + wmma_c_row(v);
+                if (r < n_st) {
+                    s_U[r][col] = s_beta[r] * (s_U[r][col] - s_exp_g[r] * acc[v]);
+                }
+            }
+        }
+        lds_barrier();
+
+        // 4. Solve (I + A) U = rhs in-place in s_U[n_st, 32] (32 columns in parallel on wave 0)
+        if (wid == 0) {
+            for (int st = 1; st < n_st; ++st) {
+                float u_val = s_U[st][lane];
+                for (int prev = 0; prev < st; ++prev) {
+                    u_val -= u_lds.p1.M[st][prev] * s_U[prev][lane];
+                }
+                s_U[st][lane] = u_val;
+            }
+        }
+        lds_barrier();
+
+        // Stage U^T[32][56] in BF16 for P @ U and K_scaled^T @ U
+        for (int idx = tid; idx < kColTile * kSteps; idx += 128) {
+            const int c_l = idx / kSteps;
+            const int st = idx - c_l * kSteps;
+            s_UT[c_l][st] = (st < n_st) ? f32_to_bf16_bits(s_U[st][c_l]) : 0;
+        }
+        lds_barrier();
+
+        // 5. Output O = exp(G) * (Q @ S) + P @ U via WMMA (2 tiles: ct = 0, 1)
+        if (wid < 2) {
+            const int ct = wid;
+            wmma_f32x8 acc_qs = {};
+#pragma unroll
+            for (int k = 0; k < 128; k += 16) {
+                const wmma_bf16x16 a = wmma_load_rows_a16(&u_lds.p1.Q[0][k], 136);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&s_ST[ct * 16][k], 136);
+                acc_qs = wmma_bf16(a, b, acc_qs);
+            }
+            wmma_f32x8 acc = {};
+            const int col = ct * 16 + (lane & 15);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int tok = wmma_c_row(v);
+                if (tok < n_tok) acc[v] = s_exp_g[tok * 3 + 2] * acc_qs[v];
+            }
+#pragma unroll
+            for (int k = 0; k < 48; k += 16) {
+                const wmma_bf16x16 a = wmma_load_rows_a16(&u_lds.p1.P[0][k], 56);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&s_UT[ct * 16][k], 56);
+                acc = wmma_bf16(a, b, acc);
+            }
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int tok = wmma_c_row(v);
+                if (tok < n_tok) {
+                    store(out, ((t0 + tok) * Hv + h) * Dv + v_base + col, acc[v]);
+                }
+            }
+        }
+        lds_barrier();
+
+        // 6. State update S = exp(g_last) * S + K_scaled^T @ U via WMMA
+        for (int idx = tid; idx < 128 * kSteps; idx += 128) {
+            const int d = idx / kSteps;
+            const int s = idx - d * kSteps;
+            u_lds.KT[d][s] =
+                (s < n_st) ? f32_to_bf16_bits(bf16_bits_to_f32(s_K[s][d]) * s_exp_last_diff[s]) : 0;
+        }
+        lds_barrier();
+
+        const float exp_last = s_exp_g[n_st - 1];
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) {
+#pragma unroll
+            for (int ct = 0; ct < 2; ++ct) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v) S_acc[rt][ct][v] *= exp_last;
+#pragma unroll
+                for (int k = 0; k < 48; k += 16) {
+                    const wmma_bf16x16 a = wmma_load_rows_a16(&u_lds.KT[(wid * 32 + rt * 16)][k], 56);
+                    const wmma_bf16x16 b = wmma_load_rows_a16(&s_UT[ct * 16][k], 56);
+                    S_acc[rt][ct] = wmma_bf16(a, b, S_acc[rt][ct]);
+                }
+            }
+        }
+        lds_barrier();
+    }
+
+    if (state_out != nullptr) {
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) {
+#pragma unroll
+            for (int ct = 0; ct < 2; ++ct) {
+                const int col = static_cast<int>(v_base) + ct * 16 + (lane & 15);
+                const int r_base = wid * 32 + rt * 16;
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int row = r_base + wmma_c_row(v);
+                    state_out[s_base + static_cast<int64_t>(col) * 128 + row] = S_acc[rt][ct][v];
+                }
+            }
+        }
+    }
+}
+
 template <typename T>
 __launch_bounds__(32) __global__
 void gdp_gated_rmsnorm_kernel(const T *__restrict__ out_in, const T *__restrict__ gate, int64_t gate_ts,
@@ -544,12 +854,13 @@ void gdp_delta_rule(const void *qkv, const float *beta, const float *g, int64_t 
     const int64_t C = Hk * Dk + Hk * nh * Dk + Hv * nh * Dv;
     const bool use_chunked = (path == GdpPath::Chunked) || (path == GdpPath::Auto && T >= 32);
     if (use_chunked) {
-        const dim3 grid_ch(static_cast<unsigned>(Hv), static_cast<unsigned>(Dv / 16));
         if (act == Act::BF16) {
-            hipLaunchKernelGGL(gdp_chunked_8tok_kernel<uint16_t>, grid_ch, dim3(128), 0, stream,
+            const dim3 grid_ch(static_cast<unsigned>(Hv), static_cast<unsigned>(Dv / 32));
+            hipLaunchKernelGGL(gdp_chunked_16tok_wmma_kernel, grid_ch, dim3(128), 0, stream,
                                static_cast<const uint16_t *>(qkv), C, beta, g, T, Hk, Dk, Hv, Dv, nh, state_in,
                                state_out, reset_state, static_cast<uint16_t *>(out));
         } else {
+            const dim3 grid_ch(static_cast<unsigned>(Hv), static_cast<unsigned>(Dv / 16));
             hipLaunchKernelGGL(gdp_chunked_8tok_kernel<float>, grid_ch, dim3(128), 0, stream,
                                static_cast<const float *>(qkv), C, beta, g, T, Hk, Dk, Hv, Dv, nh, state_in,
                                state_out, reset_state, static_cast<float *>(out));

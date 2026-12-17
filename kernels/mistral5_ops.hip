@@ -5,6 +5,7 @@
 #include "kernels/fwht.hpp"
 #include "kernels/fwht_device.hpp"
 #include "kernels/math_utils.hpp"
+#include "kernels/wmma.hpp"
 
 #include <cfloat>
 
@@ -989,6 +990,191 @@ void dsa_mqa_attention_kernel(const T *__restrict__ q, const T *__restrict__ k_c
     }
 }
 
+__launch_bounds__(128) __global__
+void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t *__restrict__ k_cache,
+                                 const uint16_t *__restrict__ v_cache, const int32_t *__restrict__ topk_idx,
+                                 uint16_t *__restrict__ out, int64_t T_len, int64_t pos0, int64_t topk,
+                                 float scale) {
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    constexpr int Bc = 64;
+    constexpr int Hq = 16;
+    constexpr int D = 256;
+
+    alignas(16) __shared__ uint16_t s_Q[Hq][D];
+    alignas(16) __shared__ uint16_t s_KV[Bc][264];
+    alignas(16) __shared__ uint16_t s_P[Hq][72];
+    __shared__ int32_t s_key_idx[Bc];
+    __shared__ float s_m_wave[4][Hq];
+    __shared__ float s_l_wave[4][Hq];
+    __shared__ float s_m[Hq];
+    __shared__ float s_l[Hq];
+    __shared__ float s_rescale[Hq];
+
+    // Load Q[t, 0..15, 0..255] coalesced (16 * 32 uint4 = 512 uint4s / 128 threads = 4 uint4s per thread)
+    const uint4 *q_src = reinterpret_cast<const uint4 *>(q + t * (Hq * D));
+    uint4 *q_dst = reinterpret_cast<uint4 *>(&s_Q[0][0]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        q_dst[tid + i * 128] = q_src[tid + i * 128];
+    }
+    if (tid < Hq) {
+        s_m[tid] = -FLT_MAX;
+        s_l[tid] = 0.0f;
+        s_rescale[tid] = 1.0f;
+    }
+
+    wmma_f32x8 O_acc[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) O_acc[i][v] = 0.0f;
+    }
+
+    const int64_t pos = pos0 + t;
+    const bool dense = (topk_idx == nullptr) || (pos < topk);
+    const int64_t total_keys = dense ? (pos + 1) : topk;
+    const int32_t *t_topk = dense ? nullptr : (topk_idx + t * topk);
+    lds_barrier();
+
+    for (int64_t j0 = 0; j0 < total_keys; j0 += Bc) {
+        if (tid < Bc) {
+            const int64_t idx = j0 + tid;
+            int32_t k_pos = -1;
+            if (idx < total_keys) {
+                const int32_t raw = dense ? static_cast<int32_t>(idx) : t_topk[idx];
+                if (raw >= 0 && static_cast<int64_t>(raw) <= pos) k_pos = raw;
+            }
+            s_key_idx[tid] = k_pos;
+        }
+        lds_barrier();
+
+        // 1. Load K[Bc, 256] into s_KV[Bc][264] (each wave loads 16 keys, 1 key per step across 32 lanes)
+        for (int j_off = 0; j_off < 16; ++j_off) {
+            const int j = wid * 16 + j_off;
+            const int32_t k_pos = s_key_idx[j];
+            uint4 val = {0, 0, 0, 0};
+            if (k_pos >= 0) {
+                val = *reinterpret_cast<const uint4 *>(k_cache + static_cast<int64_t>(k_pos) * D + lane * 8);
+            }
+            *reinterpret_cast<uint4 *>(&s_KV[j][lane * 8]) = val;
+        }
+        lds_barrier();
+
+        // 2. S_tile = Q @ K^T via WMMA (wave `wid` handles key sub-tile `c = wid`, 16 keys)
+        wmma_f32x8 S_acc = {};
+#pragma unroll
+        for (int k = 0; k < D; k += 16) {
+            const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], D);
+            const wmma_bf16x16 b = wmma_load_rows_a16(&s_KV[wid * 16][k], 264);
+            S_acc = wmma_bf16(a, b, S_acc);
+        }
+
+        // 3. Wave-level row max across 16 columns (half-wave 16 lanes)
+        const int j_local = wid * 16 + (lane & 15);
+        const bool key_valid = (s_key_idx[j_local] >= 0);
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            float sc = key_valid ? (S_acc[v] * scale) : -FLT_MAX;
+            S_acc[v] = sc;
+            float mx = sc;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+            }
+            if ((lane & 15) == 0) {
+                s_m_wave[wid][2 * v + (lane >> 4)] = mx;
+            }
+        }
+        lds_barrier();
+
+        if (tid < Hq) {
+            const float m_old = s_m[tid];
+            float m_new = m_old;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) m_new = fmaxf(m_new, s_m_wave[w][tid]);
+            s_rescale[tid] = (m_old > -1e30f && m_new > -1e30f) ? expf(m_old - m_new) : 0.0f;
+            s_m[tid] = m_new;
+        }
+        lds_barrier();
+
+        // Compute P = exp(S - m_new) into s_P[16][72] and wave sum into s_l_wave
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int row = 2 * v + (lane >> 4);
+            const float m_new = s_m[row];
+            const float p = (key_valid && m_new > -1e30f) ? expf(S_acc[v] - m_new) : 0.0f;
+            s_P[row][j_local] = f32_to_bf16_bits(p);
+            float sm = p;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                sm += __shfl_xor(sm, off, 32);
+            }
+            if ((lane & 15) == 0) {
+                s_l_wave[wid][row] = sm;
+            }
+        }
+        lds_barrier();
+
+        if (tid < Hq) {
+            float l_add = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) l_add += s_l_wave[w][tid];
+            s_l[tid] = s_l[tid] * s_rescale[tid] + l_add;
+        }
+
+        // 4. Load V[Bc, 256] coalesced into s_KV[Bc][264]
+        for (int j_off = 0; j_off < 16; ++j_off) {
+            const int j = wid * 16 + j_off;
+            const int32_t k_pos = s_key_idx[j];
+            uint4 val = {0, 0, 0, 0};
+            if (k_pos >= 0) {
+                val = *reinterpret_cast<const uint4 *>(v_cache + static_cast<int64_t>(k_pos) * D + lane * 8);
+            }
+            *reinterpret_cast<uint4 *>(&s_KV[j][lane * 8]) = val;
+        }
+        lds_barrier();
+
+        // 5. O_acc = rescale * O_acc + P @ V via WMMA (each wave handles 4 D-tiles of 16 cols)
+#pragma unroll
+        for (int dt_i = 0; dt_i < 4; ++dt_i) {
+            const int d_col = (wid * 4 + dt_i) * 16 + (lane & 15);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                O_acc[dt_i][v] *= s_rescale[wmma_c_row(v)];
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], 72);
+                wmma_bf16x16 b;
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    b[k] = __builtin_bit_cast(__bf16, s_KV[c * 16 + k][d_col]);
+                }
+                O_acc[dt_i] = wmma_bf16(a, b, O_acc[dt_i]);
+            }
+        }
+        lds_barrier();
+    }
+
+    // Store normalized output out[t, 0..15, 0..255]
+#pragma unroll
+    for (int dt_i = 0; dt_i < 4; ++dt_i) {
+        const int col = (wid * 4 + dt_i) * 16 + (lane & 15);
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int row = wmma_c_row(v);
+            const float denom = s_l[row];
+            const float val = (denom > 0.0f) ? (O_acc[dt_i][v] / denom) : 0.0f;
+            out[(t * Hq + row) * D + col] = f32_to_bf16_bits(val);
+        }
+    }
+}
+
 template <typename T>
 __launch_bounds__(32) __global__
 void dsa_mqa_split_kernel(const T *__restrict__ q, const T *__restrict__ k_cache, const T *__restrict__ v_cache,
@@ -1423,7 +1609,12 @@ void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, 
                        hipStream_t stream, float *split_ws) {
     if (T <= 0) return;
     STRIX_CHECK(D == 256, "dsa_mqa_attention: expected D=256, got ", D);
-    if (split_ws != nullptr && T <= 8 && (pos0 + 1) >= 32) {
+    if (act == Act::BF16 && Hq == 16 && D == 256 && T >= 16) {
+        hipLaunchKernelGGL(dsa_mqa_prefill_wmma_kernel, dim3(static_cast<unsigned>(T)), dim3(128), 0, stream,
+                           static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
+                           static_cast<const uint16_t *>(v_cache), topk_idx, static_cast<uint16_t *>(out), T, pos0,
+                           topk, scale);
+    } else if (split_ws != nullptr && T <= 8 && (pos0 + 1) >= 32) {
         const dim3 sgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T), static_cast<unsigned>(kDsaSplits));
         const dim3 mgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T));
         if (act == Act::BF16) {

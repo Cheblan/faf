@@ -521,57 +521,65 @@ void mxfp4_combine_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w
     }
 }
 
-// ---- Grouped WMMA Prefill Kernels (BM=64, BN=64, BK=64, 4 waves = 128 threads) ----------------------------
+// ---- Grouped WMMA Prefill Kernels (BM=64 / BM=128, BN=64, BK=64) ----------------------------
 
-constexpr int kWmBM = 64;
 constexpr int kWmBN = 64;
 constexpr int kWmBK = 64;
 constexpr int kWmPad = 8;
 constexpr int kWmLd = kWmBK + kWmPad;  // 72 uint16_t = 144 bytes (16B aligned)
 
 // Matches RouteLayout in kernels/moe_grouped.hip
-__device__ __forceinline__ void read_wtile(const int32_t *ws, int64_t S, int64_t E, int64_t wt, int32_t &eid,
-                                           int32_t &tile_s0, int32_t &rows_in_tile) {
+template <int BM>
+__device__ __forceinline__ void read_grouped_tile(const int32_t *ws, int64_t S, int64_t E, int64_t tid_y,
+                                                  int32_t &n_tiles, int32_t &eid, int32_t &tile_s0,
+                                                  int32_t &rows_in_tile) {
     const int64_t Tmax = S <= 0 ? 0 : (S < S / kMoeTileRows + E + 2 ? S : S / kMoeTileRows + E + 2);
     const int64_t WTmax = S <= 0 ? 0 : (S < S / kMoeWmmaTileRows + E + 2 ? S : S / kMoeWmmaTileRows + E + 2);
+    const int64_t XTmax = S <= 0 ? 0 : (S < S / kMoeWmmaWideRows + E + 2 ? S : S / kMoeWmmaWideRows + E + 2);
     const int32_t *offsets = ws + 4;
-    const int32_t *wtile_bucket = ws + 4 + (E + 2) + S + 2 * Tmax;
-    const int32_t *wtile_start = wtile_bucket + WTmax;
-
-    eid = wtile_bucket[wt];
-    tile_s0 = wtile_start[wt];
-    const int32_t bucket_end = offsets[eid + 1];
+    if constexpr (BM == kMoeWmmaTileRows) {
+        n_tiles = strix_uniform_i32(ws[3]);
+        if (tid_y >= n_tiles) return;
+        const int32_t *wtile_bucket = ws + 4 + (E + 2) + S + 2 * Tmax;
+        const int32_t *wtile_start = wtile_bucket + WTmax;
+        eid = strix_uniform_i32(wtile_bucket[tid_y]);
+        tile_s0 = strix_uniform_i32(wtile_start[tid_y]);
+    } else {
+        const int32_t *xtile_bucket = ws + 4 + (E + 2) + S + 2 * Tmax + 2 * WTmax;
+        const int32_t *xtile_start = xtile_bucket + XTmax;
+        n_tiles = strix_uniform_i32(xtile_start[XTmax]);
+        if (tid_y >= n_tiles) return;
+        eid = strix_uniform_i32(xtile_bucket[tid_y]);
+        tile_s0 = strix_uniform_i32(xtile_start[tid_y]);
+    }
+    const int32_t bucket_end = strix_uniform_i32(offsets[eid + 1]);
     const int32_t rem = bucket_end - tile_s0;
-    rows_in_tile = rem < kWmBM ? rem : kWmBM;
+    rows_in_tile = rem < BM ? rem : BM;
 }
 
-template <typename T, bool IsGather>
-__launch_bounds__(128) __global__
+template <typename T, bool IsGather, int BM>
+__launch_bounds__(BM == 128 ? 256 : 128) STRIX_CUMODE __global__
 void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restrict__ w_q,
                                const uint8_t *__restrict__ w_sc, int64_t E, const int32_t *__restrict__ ws, int64_t M,
                                int64_t A, int64_t N, int64_t K, void *__restrict__ out, float clamp_scale) {
-    const int32_t n_wtiles = ws[3];
-    const int64_t wt = static_cast<int64_t>(blockIdx.y);
-    if (wt >= n_wtiles) return;
-
+    constexpr int kWmThreads = (BM == 128) ? 256 : 128;
     const int64_t S = M * A;
-    int32_t eid = 0, tile_s0 = 0, rows_in_tile = 0;
-    read_wtile(ws, S, E, wt, eid, tile_s0, rows_in_tile);
-    if (eid < 0 || eid >= E || rows_in_tile <= 0) return;
+    const int64_t wt = static_cast<int64_t>(blockIdx.y);
+    int32_t n_tiles = 0, eid = 0, tile_s0 = 0, rows_in_tile = 0;
+    read_grouped_tile<BM>(ws, S, E, wt, n_tiles, eid, tile_s0, rows_in_tile);
+    if (wt >= n_tiles || eid < 0 || eid >= E || rows_in_tile <= 0) return;
 
     const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kWmBN;
     if (n0 >= N) return;
 
-    const int64_t Tmax = S < S / kMoeTileRows + E + 2 ? S : S / kMoeTileRows + E + 2;
     const int32_t *slots = ws + 4 + (E + 2);
-    (void)Tmax;
 
-    __shared__ __align__(16) uint16_t s_A[kWmBM * kWmLd];  // 64 * 72 * 2 = 9216 B
+    __shared__ __align__(16) uint16_t s_A[BM * kWmLd];     // BM=64: 9216 B, BM=128: 18432 B
     __shared__ __align__(16) uint16_t s_B[kWmBN * kWmLd];  // 64 * 72 * 2 = 9216 B
 
-    const int tid = threadIdx.x;  // 0..127
-    const int wid = tid >> 5;     // 0..3
-    const int wm = wid >> 1;      // 0..1 -> m_off = wm * 32
+    const int tid = threadIdx.x;  // 0..kWmThreads-1
+    const int wid = tid >> 5;     // 0..3 (BM=64) or 0..7 (BM=128)
+    const int wm = wid >> 1;      // 0..1 (BM=64) or 0..3 (BM=128) -> m_off = wm * 32
     const int wn = wid & 1;       // 0..1 -> n_off = wn * 32
 
     wmma_f32x8 acc[2][2];
@@ -584,9 +592,9 @@ void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restric
     const int64_t exp_row_base = static_cast<int64_t>(eid) * N + n0;
 
     for (int64_t k0 = 0; k0 < K; k0 += kWmBK) {
-        // 1. Load A[64, 64] into s_A as BF16: 128 threads, 512 chunks of 8 elements (4 chunks/thread)
-        for (int idx = tid; idx < kWmBM * (kWmBK / 8); idx += 128) {
-            const int r = idx >> 3;         // 0..63
+        // 1. Load A[BM, 64] into s_A as BF16
+        for (int idx = tid; idx < BM * (kWmBK / 8); idx += kWmThreads) {
+            const int r = idx >> 3;         // 0..BM-1
             const int c8 = (idx & 7) << 3;  // 0, 8, .., 56
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (r < rows_in_tile && (k0 + c8) < K) {
@@ -611,8 +619,51 @@ void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restric
             *reinterpret_cast<uint4 *>(s_A + r * kWmLd + c8) = v;
         }
 
-        // 2. Load & decode B[64, 64] MXFP4 -> BF16 into s_B: 128 threads, 128 MXFP4 blocks (1 block/thread)
-        {
+        // 2. Load & decode B[64, 64] MXFP4 -> BF16 into s_B
+        if constexpr (kWmThreads == 256) {
+            const int r = tid >> 2;             // 0..63
+            const int q_half = tid & 3;         // 0..3 (16 elems = 2 words each)
+            const int blk_in_tile = q_half >> 1;
+            const int64_t gk_blk = k0 + blk_in_tile * 32;
+            const int64_t gk = k0 + q_half * 16;
+            uint32_t *dst32 = reinterpret_cast<uint32_t *>(s_B + r * kWmLd + q_half * 16);
+            if ((n0 + r) < N && gk < K) {
+                const int64_t wrow = exp_row_base + r;
+                const uint32_t s = w_sc[wrow * num_blk_k + (gk_blk >> 5)];
+                const uint2 q2 = *reinterpret_cast<const uint2 *>(w_q + wrow * (K >> 1) + (gk >> 1));
+                const uint32_t words[2] = {q2.x, q2.y};
+                if (s >= 2u && s < 254u) {
+                    const uint32_t base = (s - 1u) << 7;
+#pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        const uint32_t word = words[w];
+                        dst32[w * 4 + 0] = mxfp4_pair_bf16(word & 0xFFu, base, 0xFFFFFFFFu);
+                        dst32[w * 4 + 1] = mxfp4_pair_bf16((word >> 8) & 0xFFu, base, 0xFFFFFFFFu);
+                        dst32[w * 4 + 2] = mxfp4_pair_bf16((word >> 16) & 0xFFu, base, 0xFFFFFFFFu);
+                        dst32[w * 4 + 3] = mxfp4_pair_bf16((word >> 24) & 0xFFu, base, 0xFFFFFFFFu);
+                    }
+                } else if (s != 0u) {
+                    const float sc = ue8m0_to_f32(static_cast<uint8_t>(s));
+#pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        const uint32_t word = words[w];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t bv = (word >> (b * 8)) & 0xFFu;
+                            const uint16_t b0 = f32_to_bf16_bits(e2m1_decode_f32(bv) * sc);
+                            const uint16_t b1 = f32_to_bf16_bits(e2m1_decode_f32(bv >> 4) * sc);
+                            dst32[w * 4 + b] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) dst32[i] = 0u;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dst32[i] = 0u;
+            }
+        } else {
             const int r = tid >> 1;            // 0..63
             const int blk_in_tile = tid & 1;   // 0..1 (32 elements each)
             const int64_t gk = k0 + blk_in_tile * 32;
@@ -659,17 +710,25 @@ void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restric
 
         lds_barrier();
 
-        // 3. 4 x WMMA k-steps (16 each)
+        // 3. 4 x WMMA k-steps (16 each), skipping padded row tiles
+        const bool live0 = (wm * 32 + 0) < rows_in_tile;
+        const bool live1 = (wm * 32 + 16) < rows_in_tile;
 #pragma unroll
         for (int kk = 0; kk < kWmBK; kk += 16) {
-            const wmma_bf16x16 a0 = wmma_load_rows_a16(s_A + (wm * 32 + 0) * kWmLd + kk, kWmLd);
-            const wmma_bf16x16 a1 = wmma_load_rows_a16(s_A + (wm * 32 + 16) * kWmLd + kk, kWmLd);
-            const wmma_bf16x16 b0 = wmma_load_rows_a16(s_B + (wn * 32 + 0) * kWmLd + kk, kWmLd);
-            const wmma_bf16x16 b1 = wmma_load_rows_a16(s_B + (wn * 32 + 16) * kWmLd + kk, kWmLd);
-            acc[0][0] = wmma_bf16(a0, b0, acc[0][0]);
-            acc[0][1] = wmma_bf16(a0, b1, acc[0][1]);
-            acc[1][0] = wmma_bf16(a1, b0, acc[1][0]);
-            acc[1][1] = wmma_bf16(a1, b1, acc[1][1]);
+            if (live0 || live1) {
+                const wmma_bf16x16 b0 = wmma_load_rows_a16(s_B + (wn * 32 + 0) * kWmLd + kk, kWmLd);
+                const wmma_bf16x16 b1 = wmma_load_rows_a16(s_B + (wn * 32 + 16) * kWmLd + kk, kWmLd);
+                if (live0) {
+                    const wmma_bf16x16 a0 = wmma_load_rows_a16(s_A + (wm * 32 + 0) * kWmLd + kk, kWmLd);
+                    acc[0][0] = wmma_bf16(a0, b0, acc[0][0]);
+                    acc[0][1] = wmma_bf16(a0, b1, acc[0][1]);
+                }
+                if (live1) {
+                    const wmma_bf16x16 a1 = wmma_load_rows_a16(s_A + (wm * 32 + 16) * kWmLd + kk, kWmLd);
+                    acc[1][0] = wmma_bf16(a1, b0, acc[1][0]);
+                    acc[1][1] = wmma_bf16(a1, b1, acc[1][1]);
+                }
+            }
         }
         lds_barrier();
     }
@@ -837,17 +896,32 @@ void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp
     const int64_t I = w1.N / E;
     const int64_t K = w1.K;
     const int64_t S = M * A;
-    const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
-    const dim3 grid(static_cast<unsigned>((I + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_wtiles));
-    const dim3 block(128);
-    if (act == Act::BF16) {
-        hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true>), grid, block, 0, stream,
-                           static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
-                           A, I, K, h, clamp_scale);
+    if (S / E >= 32) {
+        const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
+        const dim3 grid(static_cast<unsigned>((I + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_xtiles));
+        const dim3 block(256);
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 128>), grid, block, 0, stream,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, I, K, h, clamp_scale);
+        } else {
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 128>), grid, block, 0, stream,
+                               static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
+                               A, I, K, h, clamp_scale);
+        }
     } else {
-        hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true>), grid, block, 0, stream,
-                           static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M, A,
-                           I, K, h, clamp_scale);
+        const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
+        const dim3 grid(static_cast<unsigned>((I + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_wtiles));
+        const dim3 block(128);
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 64>), grid, block, 0, stream,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, I, K, h, clamp_scale);
+        } else {
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 64>), grid, block, 0, stream,
+                               static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
+                               A, I, K, h, clamp_scale);
+        }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 grouped gather launch");
 }
@@ -863,21 +937,39 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
     const int64_t K_out = w2.N / E;
     const int64_t I = w2.K;
     const int64_t S = M * A;
-    const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
-    const dim3 grid(static_cast<unsigned>((K_out + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_wtiles));
     const dim3 rgrid(static_cast<unsigned>((M * K_out + 255) / 256));
-    if (act == Act::BF16) {
-        hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false>), grid, dim3(128), 0, stream,
-                           static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
-                           A, K_out, I, partial, 0.0f);
-        hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef, E, M,
-                           A, K_out, static_cast<uint16_t *>(y));
+    if (S / E >= 32) {
+        const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
+        const dim3 grid(static_cast<unsigned>((K_out + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_xtiles));
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false, 128>), grid, dim3(256), 0, stream,
+                               static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, K_out, I, partial, 0.0f);
+            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef,
+                               E, M, A, K_out, static_cast<uint16_t *>(y));
+        } else {
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false, 128>), grid, dim3(256), 0, stream,
+                               static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
+                               A, K_out, I, partial, 0.0f);
+            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E,
+                               M, A, K_out, static_cast<float *>(y));
+        }
     } else {
-        hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false>), grid, dim3(128), 0, stream,
-                           static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M, A,
-                           K_out, I, partial, 0.0f);
-        hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E, M,
-                           A, K_out, static_cast<float *>(y));
+        const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
+        const dim3 grid(static_cast<unsigned>((K_out + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_wtiles));
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false, 64>), grid, dim3(128), 0, stream,
+                               static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, K_out, I, partial, 0.0f);
+            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef,
+                               E, M, A, K_out, static_cast<uint16_t *>(y));
+        } else {
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false, 64>), grid, dim3(128), 0, stream,
+                               static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
+                               A, K_out, I, partial, 0.0f);
+            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E,
+                               M, A, K_out, static_cast<float *>(y));
+        }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 grouped combine launch");
 }

@@ -670,10 +670,6 @@ void launch_raw_decode_rows(const uint16_t *x_rot_f16, const uint32_t *q_u32, fl
     else if (M == 6) launch_decode_mr<6, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 7) launch_decode_mr<7, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 8) launch_decode_mr<8, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (!DualTile && M <= 11) launch_decode_mr<12, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (!DualTile && M == 12) launch_decode_mr<12, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (!DualTile && M <= 15) launch_decode_mr<16, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
-    else if (!DualTile && M == 16) launch_decode_mr<16, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 9) launch_decode_mr<5, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 10) launch_decode_mr<5, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 11) launch_decode_mr<6, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
