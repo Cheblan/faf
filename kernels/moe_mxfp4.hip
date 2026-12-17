@@ -466,7 +466,7 @@ void mxfp4_combine_reduce_kernel(const float *__restrict__ partial, const int32_
     float acc = 0.0f;
     for (int64_t a = 0; a < A; ++a) {
         const int64_t ma = m * A + a;
-        const int32_t eid = strix_uniform_i32(ids[ma]);
+        const int32_t eid = ids[ma];
         const float c = coef[ma];
         if (eid >= 0 && eid < E && c != 0.0f) {
             acc += c * partial[ma * K_out + n];
@@ -494,7 +494,7 @@ void mxfp4_combine_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w
     float acc = 0.0f;
     for (int64_t a = 0; a < A; ++a) {
         const int64_t ma = m * A + a;
-        const int32_t eid = strix_uniform_i32(ids[ma]);
+        const int32_t eid = ids[ma];
         const float c = coef[ma];
         if (eid < 0 || eid >= E || c == 0.0f) continue;
 

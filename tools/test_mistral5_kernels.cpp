@@ -157,7 +157,7 @@ void test_moe_mxfp4_dedup_bit_identity(hipStream_t stream) {
     std::uniform_int_distribution<int> u_sc(123, 129);
     std::uniform_real_distribution<float> u_x(-1.0f, 1.0f);
 
-    const int64_t E = 16, K = 768, I = 4096, A = 10, M_max = 8;
+    const int64_t E = 16, K = 768, I = 4096, A = 10, M_max = 16;
     const float clamp_scale = 7.0f;
 
     std::vector<uint8_t> w1_q(E * I * (K / 2)), w1_sc(E * I * (K / 32));
@@ -211,7 +211,7 @@ void test_moe_mxfp4_dedup_bit_identity(hipStream_t stream) {
         return static_cast<uint16_t>(u >> 16);
     };
 
-    for (int64_t M : {2, 4, 8}) {
+    for (int64_t M : {2, 4, 8, 16}) {
         std::vector<float> x_f(M * K), coef_h(M * A);
         std::vector<uint16_t> x_bf(M * K);
         std::vector<int32_t> ids_h(M * A);
@@ -291,7 +291,7 @@ void test_moe_mxfp4_dedup_bit_identity(hipStream_t stream) {
                         " max_dh=", max_dh, " max_dy=", max_dy);
         }
     }
-    std::printf("[PASS] moe_mxfp4_dedup_bit_identity (M=2,4,8 BF16+F32, K=768, I=4096): max_dh=0.0, max_dy=0.0\n");
+    std::printf("[PASS] moe_mxfp4_dedup_bit_identity (M=2,4,8,16 BF16+F32, K=768, I=4096): max_dh=0.0, max_dy=0.0\n");
 }
 
 void test_mistral5_ops(hipStream_t stream) {
