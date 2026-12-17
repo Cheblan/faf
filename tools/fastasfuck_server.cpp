@@ -934,17 +934,222 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
 
     const WeightPlacement placement = parse_weight_placement(settings.text("placement"), "placement");
     const bool use_mtp = settings.on("mtp");
+    const bool draft_head_2stage = settings.on("draft-head-2stage");
+    const bool lm_head_2stage = settings.on("lm-head-2stage");
     const int64_t mtp_draft = settings.integer("mtp-draft");
+    const std::string vocab_filter_spec_raw = settings.text("mtp-vocab-filter");
+    const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
+    const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
     Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, placement);
+
+    std::vector<int32_t> compact_ids;
+    int64_t eu_ascii_boundary = 0;
+    const bool want_draft_2s = use_mtp && model.has_mtp() && draft_head_2stage && model.lm_head().bits == 8;
+    const bool want_lm_2s = lm_head_2stage && model.lm_head().bits == 8;
+    if (use_mtp && model.has_mtp()) {
+        if (is_filtered) {
+            const int64_t max_v = std::min<int64_t>(tok.size(), model.dims().vocab);
+            compact_ids = vocab_filter::filter_vocabulary(tok, filter_spec, max_v, &eu_ascii_boundary);
+            if (!want_draft_2s) {
+                model.make_draft_head(compact_ids);
+                slog(LogLevel::Debug, "startup: MTP draft head: compact Q8 filter '%s' retained %zu / %lld tokens",
+                     filter_spec.canonical.c_str(), compact_ids.size(), (long long)model.dims().vocab);
+            }
+        }
+    }
+
     Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots);
+    backend.set_draft_vocab_filter(filter_spec.canonical);
+
+    if (want_draft_2s || want_lm_2s) {
+        constexpr int64_t kPcaRank = 512;
+        const auto t_2s0 = std::chrono::steady_clock::now();
+        const std::string cal_text = default_act_pca_calibration_text();
+        uint64_t cal_hash = 14695981039346656037ULL;
+        for (unsigned char c : cal_text) {
+            cal_hash ^= c;
+            cal_hash *= 1099511628211ULL;
+        }
+        char cal_tag[48];
+        std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r512_v2_%016llx", (unsigned long long)cal_hash);
+        uint64_t pca_h = 0, pca_fs = 0;
+        int64_t pca_mt = 0;
+        const std::string pca_fp = compute_weights_fingerprint(
+            weights, cfg.model_id, 8, cal_tag, "exact", &pca_h, &pca_fs, &pca_mt, 8);
+        const std::string pca_cache_path = weights + ".pca_r512.bin";
+        std::vector<uint16_t> e_bf16;
+        const bool pca_hit = load_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
+        if (!pca_hit) {
+            const std::vector<int32_t> cal_ids = tok.encode(cal_text);
+            const std::vector<uint16_t> u_cal =
+                backend.session().capture_calibration_hidden_states(cal_ids, use_mtp && model.has_mtp() ? 64 : 0);
+            const int64_t n_cal = static_cast<int64_t>(u_cal.size()) / model.dims().d;
+            e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kPcaRank);
+            save_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
+            slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld computed from %lld hidden states and cached to %s",
+                 (long long)kPcaRank, (long long)n_cal, pca_cache_path.c_str());
+        }
+        if (want_draft_2s) {
+            model.make_draft_head_2s(e_bf16, kPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
+            const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_2s0).count();
+            slog(LogLevel::Info,
+                 "startup: MTP draft head: two-stage Act-PCA (R=%lld, M=512, exact Q8 gather) filter '%s' "
+                 "retained %lld / %lld tokens (%.1f%%), %.1f MB, %s in %.2f s",
+                 (long long)kPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V,
+                 (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V / (double)model.dims().vocab,
+                 (double)model.draft_head_2s_bytes() / 1e6, pca_hit ? "cache-hit" : "calibrated", dur_s);
+        }
+        if (want_lm_2s) {
+            const auto t_lm0 = std::chrono::steady_clock::now();
+            model.make_lm_head_2s(e_bf16, kPcaRank, /*M_cand=*/1536, /*cap=*/2048, /*threads=*/16);
+            const double lm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lm0).count();
+            slog(LogLevel::Info,
+                 "startup: verify LM head: two-stage Act-PCA (R=%lld, M=1536, exact Q8 gather) %.1f MB, built in %.2f s",
+                 (long long)kPcaRank, (double)model.lm_head_2s_bytes() / 1e6, lm_s);
+        }
+    }
+
+    const std::string calib_vocab_key =
+        vocab_filter::cache_key(filter_spec, compact_ids) +
+        (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
+        (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
+        "+mistral5_solo16";
+
+    MtpHardwareProfile hw_prof;
+    hw_prof.draft_step_ms = (float)settings.number("mtp-draft-ms");
+    hw_prof.verify_base_ms = (float)settings.number("mtp-verify-base-ms");
+    hw_prof.verify_step_ms = (float)settings.number("mtp-verify-step-ms");
+    float eff_alpha = (float)settings.number("mtp-alpha");
+    float eff_beta = (float)settings.number("mtp-beta");
+    float eff_bias = (float)settings.number("mtp-bias");
+
+    if (use_mtp && model.has_mtp() && settings.on("mtp-calib")) {
+        uint64_t strix_h = 0, fsize = 0;
+        int64_t fmtime = 0;
+        const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
+        const std::string fp = compute_weights_fingerprint(
+            weights, cfg.model_id, draft_head_bits, calib_vocab_key, "exact", &strix_h, &fsize, &fmtime, 8);
+        std::string cache_path = settings.text("mtp-calib-cache-file");
+        if (cache_path.empty() || cache_path == "off") {
+            const size_t slash = weights.rfind('/');
+            cache_path = (slash != std::string::npos ? weights.substr(0, slash) : std::string(".")) +
+                         "/mtp_calib_cache.json";
+        }
+        std::optional<MtpCalibratedProfile> cached_prof;
+        if (settings.on("mtp-calib-cache")) cached_prof = load_cached_profile(cache_path, fp);
+        if (cached_prof) {
+            hw_prof = cached_prof->hw;
+            eff_alpha = cached_prof->acceptance.alpha;
+            eff_beta = cached_prof->acceptance.beta;
+            eff_bias = cached_prof->acceptance.bias;
+            slog(LogLevel::Info, "startup: [MTP_CALIB] loaded cached profile %s (draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms)",
+                 fp.substr(0, 12).c_str(), hw_prof.draft_step_ms, hw_prof.solo_verify_latencies[1],
+                 hw_prof.solo_verify_latencies[4]);
+        } else {
+            slog(LogLevel::Info, "startup: MTP calibration profile %s not cached: calibrating on the hardware",
+                 fp.substr(0, 12).c_str());
+            try {
+                backend.forward_rows({100}, 1, false, 0);
+                std::vector<float> draft_times;
+                for (int t = 0; t < 2; ++t) backend.forward_mtp_top2(100, 0);
+                for (int t = 0; t < 5; ++t) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    backend.forward_mtp_top2(100, 0);
+                    draft_times.push_back((float)std::chrono::duration<double, std::milli>(
+                                              std::chrono::steady_clock::now() - t0)
+                                              .count());
+                }
+                const float meas_draft_ms = compute_median(draft_times);
+                if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) hw_prof.draft_step_ms = meas_draft_ms;
+                hw_prof.draft_batch_step_ms = hw_prof.draft_step_ms;
+
+                const std::string calib_text =
+                    "Write a robust, production-ready asynchronous task execution DAG in Python 3.12 using asyncio. "
+                    "State and prove the Riemann-Lebesgue Lemma for functions in L1(R) using step functions. "
+                    "Explain the exact mechanical walk of a 4-level x86_64 page table lookup from VA to PA. "
+                    "Deficit Round Robin fairness between prefill and decode passes on AMD Strix Halo.";
+                const std::vector<int32_t> calib_all = tok.encode(calib_text);
+                backend.forward_rows(0, std::vector<int32_t>(calib_all.begin(), calib_all.begin() + 48), 1, false, 0);
+
+                const bool cal_cands = model.has_lm_head_2s();
+                const int64_t cal_valid = std::min<int64_t>(tok.size(), model.dims().vocab);
+                std::vector<float> solo_grid(17, 0.0f);
+                for (int k = 1; k <= 16; ++k) {
+                    std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
+                    std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};
+                    backend.verify_batch(runs, cal_cands, cal_valid);
+                    backend.drop_verify(0);
+                    std::vector<float> k_times;
+                    for (int t = 0; t < 3; ++t) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        backend.verify_batch(runs, cal_cands, cal_valid);
+                        const double ms = std::chrono::duration<double, std::milli>(
+                                              std::chrono::steady_clock::now() - t0)
+                                              .count();
+                        backend.drop_verify(0);
+                        k_times.push_back((float)ms);
+                    }
+                    solo_grid[k] = compute_median(k_times);
+                }
+                for (size_t k = 2; k < solo_grid.size(); ++k) {
+                    if (solo_grid[k] <= solo_grid[k - 1]) solo_grid[k] = solo_grid[k - 1] + 0.5f;
+                }
+                hw_prof.solo_verify_latencies = solo_grid;
+                hw_prof.verify_base_ms = solo_grid[1];
+                hw_prof.verify_latencies.resize(25, 0.0f);
+                for (int k = 1; k <= 16; ++k) hw_prof.verify_latencies[k] = solo_grid[k];
+                hw_prof.verify_step_ms = std::max(0.1f, (solo_grid[16] - solo_grid[4]) / 12.0f);
+                for (int k = 17; k <= 24; ++k) {
+                    hw_prof.verify_latencies[k] = solo_grid[16] + (float)(k - 16) * hw_prof.verify_step_ms;
+                }
+                backend.reset();
+                slog(LogLevel::Info,
+                     "startup: [MTP_CALIB] done: draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, solo_v[8]=%.2f ms, solo_v[16]=%.2f ms",
+                     hw_prof.draft_step_ms, solo_grid[1], solo_grid[4], solo_grid[8], solo_grid[16]);
+                if (settings.on("mtp-calib-cache")) {
+                    MtpCalibratedProfile p_save;
+                    p_save.fingerprint = fp;
+                    p_save.model_id = cfg.model_id;
+                    p_save.weights_path = weights;
+                    p_save.weights_strix_hash = strix_h;
+                    p_save.weights_size = fsize;
+                    p_save.weights_mtime = fmtime;
+                    p_save.draft_head_bits = draft_head_bits;
+                    p_save.mtp_vocab_filter = calib_vocab_key;
+                    p_save.gdn_precision = "exact";
+                    p_save.grouped_min_tokens = 8;
+                    p_save.hw = hw_prof;
+                    p_save.acceptance.alpha = eff_alpha;
+                    p_save.acceptance.beta = eff_beta;
+                    p_save.acceptance.bias = eff_bias;
+                    save_cached_profile(cache_path, p_save);
+                }
+            } catch (const std::exception &ex) {
+                slog(LogLevel::Warning, "startup: [MTP_CALIB] live calibration failed (%s); using baseline", ex.what());
+                backend.reset();
+            }
+        }
+    }
 
     Engine::Options eng_opts;
+    eng_opts.mtp_hw_profile = hw_prof;
+    eng_opts.mtp_alpha = eff_alpha;
+    eng_opts.mtp_beta = eff_beta;
+    eng_opts.mtp_bias = eff_bias;
     eng_opts.mtp_margin = (float)settings.number("mtp-margin");
     eng_opts.mtp_draft = mtp_draft;
     eng_opts.suffix_draft = settings.on("suffix-draft");
     eng_opts.suffix_draft_max = settings.integer("suffix-draft-max");
     eng_opts.suffix_min_match = (int)settings.integer("suffix-min-match");
+    eng_opts.mtp_escalating_margin = settings.on("mtp-escalating-margin");
+    eng_opts.mtp_margin_slope = (float)settings.number("mtp-margin-slope");
+    eng_opts.set_mtp_gate_rule(settings.text("mtp-gate-rule"));
+    eng_opts.set_sampled_gate(settings.text("sampled-gate"));
+    eng_opts.set_mtp_lut_mode(settings.text("mtp-lut-mode"));
+    eng_opts.set_mtp_speculative(settings.text("mtp-speculative"));
+    eng_opts.mtp_lut_step_penalty = (float)settings.number("mtp-lut-step-penalty");
+    eng_opts.mtp_ema_decay = (float)settings.number("mtp-ema-decay");
     eng_opts.think_nudge = settings.on("think-nudge");
     eng_opts.think_end_guard = settings.on("think-end-guard");
     eng_opts.text_end_guard = settings.on("text-end-guard");
@@ -968,9 +1173,15 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     std::signal(SIGTERM, on_signal);
 
     const double gib = (double)(1ull << 30);
-    slog(LogLevel::Info, "startup: model %s: mistral5, %lld blocks, %.1f GiB loaded in %.1f s (%s)",
-         cfg.model_id.c_str(), (long long)model.dims().n_blocks, (double)model.weights().data_bytes() / gib,
-         model.weights().load_seconds(), weights.c_str());
+    const auto &meta = model.weights().file().meta();
+    const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
+    slog(LogLevel::Info, "startup: model %s: mistral5 (%s), %lld blocks, %.1f GiB loaded in %.1f s (%s)",
+         cfg.model_id.c_str(), pack.c_str(), (long long)model.dims().n_blocks,
+         (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
+    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s",
+         (use_mtp && model.has_mtp()) ? "on" : "off", model.has_draft_head_2s() ? "on" : "off",
+         model.has_lm_head_2s() ? "on" : "off", eng_opts.suffix_draft ? "on" : "off",
+         cfg.thinking_default ? "on" : "off");
     slog(LogLevel::Info, "startup: serving %s on %s:%d", cfg.model_id.c_str(), cfg.host.c_str(), port);
     server.serve();
     g_server = nullptr;

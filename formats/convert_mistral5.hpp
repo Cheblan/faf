@@ -11,6 +11,7 @@ namespace strix {
 struct Mistral5ConvertOptions {
     std::string checkpoint_dir;
     std::string out_path;
+    std::string prebuilt_ht4_dir;  // optional HT4 pre-quantized body shards (speedy-ht4)
     int threads = 16;
     int max_blocks = 0;  // 0 = all blocks + MTP; > 0 = first max_blocks only (truncated)
 };

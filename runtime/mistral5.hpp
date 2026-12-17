@@ -7,10 +7,16 @@
 //   - Optional 1-layer MTP draft head
 
 #include "kernels/embedding.hpp"
+#include "kernels/linear_ht4.hpp"
+#include "kernels/logits_bias.hpp"
+#include "kernels/logits_topk.hpp"
+#include "kernels/mtp_pick.hpp"
 #include "kernels/types.hpp"
 #include "runtime/device_buffer.hpp"
 #include "runtime/faf_loader.hpp"
 #include "runtime/mxfp4_device.hpp"
+#include "runtime/q4_device.hpp"
+#include "runtime/q8_device.hpp"
 #include "runtime/qweight.hpp"
 
 #include <cstdint>
@@ -114,12 +120,36 @@ public:
         Block block;  // single-stream DSA + MoE (no wide_residual logits)
     };
 
+    struct Head2S {
+        DeviceBuffer<uint16_t> E_bf16;
+        Q4Device P_q4;
+        DeviceBuffer<int32_t> row_map;
+        int64_t R = 0, V = 0;
+        int32_t M_cand = 0, cap = 0;
+        size_t bytes = 0;
+    };
+
     const Block &block(int64_t i) const { return blocks_.at(static_cast<size_t>(i)); }
     const uint16_t *embed() const { return embed_; }
     const float *readout_logit() const { return readout_logit_; }
     const float *final_norm() const { return final_norm_; }
     const QWeightView &lm_head() const { return lm_head_; }
     const MtpHead &mtp() const { return mtp_; }
+
+    void make_draft_head(const std::vector<int32_t> &selected_rows);
+    void make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, const std::vector<int32_t> &selected_rows,
+                            int32_t M_cand, int32_t cap, int threads);
+    void make_lm_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, int32_t M_cand, int32_t cap, int threads);
+
+    const QWeightView &draft_head() const { return draft_head_.bits ? draft_head_ : lm_head_; }
+    size_t draft_head_bytes() const { return draft_q8_bytes_; }
+    const std::vector<int32_t> &compact_to_vocab() const { return compact_to_vocab_; }
+    bool has_draft_head_2s() const { return draft_head_2s_.V > 0; }
+    bool has_lm_head_2s() const { return lm_head_2s_.V > 0; }
+    const Head2S &draft_head_2s() const { return draft_head_2s_; }
+    const Head2S &lm_head_2s() const { return lm_head_2s_; }
+    size_t draft_head_2s_bytes() const { return draft_head_2s_.bytes; }
+    size_t lm_head_2s_bytes() const { return lm_head_2s_.bytes; }
 
 private:
     Mistral5Dims dims_;
@@ -133,6 +163,11 @@ private:
     const float *final_norm_ = nullptr;
     QWeightView lm_head_;
     MtpHead mtp_;
+    std::unique_ptr<Q8Device> draft_q8_;
+    size_t draft_q8_bytes_ = 0;
+    QWeightView draft_head_;
+    std::vector<int32_t> compact_to_vocab_;
+    Head2S draft_head_2s_, lm_head_2s_;
 };
 
 struct Mistral5Snapshot {
@@ -160,11 +195,51 @@ public:
     void save_snapshot(Mistral5Snapshot &snap, int seq = 0) const;
     void restore_snapshot(const Mistral5Snapshot &snap, int seq = 0);
 
-    // Forward tokens for sequence `seq` at its current pos(), returning last `n_logits` rows [n_logits, vocab] F32.
+    static constexpr int64_t kMaxVerifyRows = 16;
+
+    struct Candidates {
+        int64_t rows = 0;
+        std::vector<kernels::LogitCand> cand;
+        std::vector<uint32_t> nan;
+    };
+
+    struct MtpTop2 {
+        int32_t best = 0;
+        float best_v = 0.0f, second_v = 0.0f;
+        bool nan = false;
+        float p_top1 = 0.0f;
+    };
+
+    struct MtpCands {
+        int32_t best = 0;
+        float best_v = 0.0f, second_v = 0.0f;
+        bool nan = false;
+        float p_top1 = 0.0f;
+        int32_t id[kernels::kLogitCands]{};
+        float v[kernels::kLogitCands]{};
+    };
+
+    void want_candidates(int64_t n_valid, const uint32_t *mask_bits = nullptr, int64_t mask_rows = 0,
+                         int64_t mask_words = 0, const kernels::LogitBiasEntry *bias = nullptr, int64_t bias_n = 0);
+    const Candidates &candidates() const { return cands_; }
+
+    // Forward tokens for sequence `seq` at its current pos(), returning last `n_logits` rows [n_logits, vocab] F32
+    // (or empty when `want_candidates` was called, populating `candidates()`).
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
+
+    // Fast GPU-side verify rollback: forward_verify saves GDP states to spare buffers + GDP projections for partial keep.
+    std::vector<float> forward_verify(const std::vector<int32_t> &ids, int64_t n_logits, int seq = 0);
+    void keep_verify(int seq, int64_t rows);
+    void drop_verify(int seq);
 
     // Single-step MTP draft forward using saved last_h and `token_id`, returning [vocab] F32 logits.
     std::vector<float> forward_mtp(int32_t token_id, int64_t step, int seq = 0);
+    MtpTop2 forward_mtp_top2(int seq, int32_t token_id, int64_t step, float inv_T = 1.0f);
+    MtpCands forward_mtp_cands(int seq, int32_t token_id, int64_t step, float inv_T = 1.0f, int64_t n_valid = 0);
+
+    // Captures post-final_norm (and optional MTP post-mtp_norm) hidden states in BF16 for Act-PCA calibration.
+    std::vector<uint16_t> capture_calibration_hidden_states(const std::vector<int32_t> &prompt_ids,
+                                                          int mtp_probe_steps = 0);
 
 private:
     struct GdpState {
@@ -178,16 +253,26 @@ private:
         int64_t pos = 0;
         int64_t mtp_pos = 0;
         std::vector<GdpState> gdp;
+        std::vector<GdpState> gdp_spare;
         std::vector<DsaState> dsa;
         DsaState mtp_dsa;
         DeviceBuffer<uint8_t> last_h;
+        DeviceBuffer<uint8_t> mtp_chain_h;
+        DeviceBuffer<uint8_t> verify_prev_h;
+        bool verify_pending = false;
+        int64_t verify_pos0 = 0;
+        int64_t verify_T = 0;
     };
 
-    void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0);
+    std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify);
+    void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify);
     void run_dsa_block(const Mistral5Model::Block &b, DsaState &st, const void *x_in, void *out, int64_t T,
                        int64_t pos0);
     void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
+    void run_mtp_body(int seq, int32_t token_id, int64_t step);
+    void ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t max_R, int32_t max_cap);
+    void ensure_cand_ws(int64_t rows, int64_t n_valid);
 
     const Mistral5Model &model_;
     int64_t cap_ = 0, max_chunk_ = 0, n_seqs_ = 1, elem_bytes_ = 2;
@@ -196,9 +281,12 @@ private:
     std::vector<SeqState> seqs_;
 
     // Shared scratch buffers
+    kernels::Ht4Scratch ht4_sc_;
     DeviceBuffer<uint8_t> streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_;
     DeviceBuffer<uint8_t> gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_, gdp_normed_;
     DeviceBuffer<float> gdp_beta_, gdp_g_;
+    std::vector<DeviceBuffer<uint8_t>> verify_gdp_proj_, verify_gdp_db_;
+    DeviceBuffer<uint8_t> verify_h_post_;
     DeviceBuffer<uint8_t> dsa_qkv_, dsa_q_, dsa_ao_;
     DeviceBuffer<uint8_t> idx_q_in_, idx_q_, idx_k_;
     DeviceBuffer<float> idx_w_, idx_scores_;
@@ -211,9 +299,25 @@ private:
     DeviceBuffer<uint8_t> moe_lat_, moe_h_, moe_e_acc_, moe_ws_;
     DeviceBuffer<uint32_t> moe_err_;
     DeviceBuffer<uint8_t> mtp_emb_, mtp_cat_, mtp_h_;
+    DeviceBuffer<uint8_t> mtp_emb_batch_, mtp_h_batch_, mtp_cat_batch_;
     DeviceBuffer<float> logits_buf_;
     DeviceBuffer<int32_t> ids_dev_;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
+
+    // GPU candidate & MTP pick reduction buffers
+    bool want_cands_ = false;
+    int64_t cand_n_valid_ = 0;
+    const uint32_t *mask_bits_host_ = nullptr;
+    int64_t mask_rows_ = 0, mask_words_ = 0;
+    std::vector<kernels::LogitBiasEntry> bias_host_;
+    Candidates cands_;
+    DeviceBuffer<uint8_t> cand_dev_, cand_ws_, draft2s_ws_;
+    size_t cand_ws_bytes_ = 0, draft2s_ws_bytes_ = 0;
+    DeviceBuffer<uint32_t> mask_dev_;
+    DeviceBuffer<kernels::LogitBiasEntry> bias_dev_;
+    DeviceBuffer<kernels::MtpPick> mtp_pick_dev_;
+    DeviceBuffer<float> inv_T_dev_;
+    DeviceBuffer<uint32_t> zero_err_;
 };
 
 }  // namespace strix

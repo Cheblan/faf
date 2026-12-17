@@ -38,8 +38,10 @@ struct ShardEntry {
 
 class CheckpointReader {
 public:
-    explicit CheckpointReader(const std::string &dir) : dir_(dir) {
-        std::string idx_path = dir + "/consolidated.safetensors.index.json";
+    explicit CheckpointReader(const std::string &dir,
+                              const std::string &index_name = "consolidated.safetensors.index.json")
+        : dir_(dir) {
+        std::string idx_path = dir + "/" + index_name;
         std::string idx_text = read_text_file(idx_path);
         auto root = json::Value::parse(idx_text);
         const auto *wm = root.find("weight_map");
@@ -226,10 +228,11 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
         if (opt.max_blocks > 0 && static_cast<int>(blocks.size()) >= opt.max_blocks) break;
     }
 
+    const bool has_ht4 = !opt.prebuilt_ht4_dir.empty();
     const bool truncated = (opt.max_blocks > 0 && opt.max_blocks < 40);
     std::map<std::string, std::string> meta;
     meta["arch"] = "mistral5";
-    meta["pack"] = "near-native";
+    meta["pack"] = has_ht4 ? "speedy-ht4" : "near-native";
     if (truncated) meta["truncated"] = "1";
     meta["dim"] = std::to_string(dim);
     meta["n_blocks"] = std::to_string(blocks.size());
@@ -400,6 +403,16 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
     }
 
     CheckpointReader reader(opt.checkpoint_dir);
+    std::unique_ptr<CheckpointReader> ht4_reader;
+    if (has_ht4) {
+        ht4_reader = std::make_unique<CheckpointReader>(opt.prebuilt_ht4_dir, "model.safetensors.index.json");
+        for (auto &t : tasks) {
+            if (t.enc == FafEncoding::Q8RowMajor && ht4_reader->has(t.faf_name + ".q")) {
+                t.enc = FafEncoding::HT4;
+                t.group_size = 0;
+            }
+        }
+    }
     std::vector<FafTensor> faf_tensors;
     faf_tensors.reserve(tasks.size());
     for (const auto &t : tasks) {
@@ -465,6 +478,23 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
             writer.write(i, FafRole::Q, q8.q.data(), q8.q.size());
             writer.write(i, FafRole::Scale, q8.scale.data(), q8.scale.size() * 2);
             writer.write(i, FafRole::Min, q8.minv.data(), q8.minv.size() * 2);
+        } else if (t.enc == FafEncoding::HT4) {
+            const int64_t N = t.shape[0], K = t.shape[1];
+            const auto &se_q = ht4_reader->get(t.faf_name + ".q");
+            const auto &se_su = ht4_reader->get(t.faf_name + ".su");
+            const auto &se_sv = ht4_reader->get(t.faf_name + ".sv");
+            const size_t q_bytes = static_cast<size_t>(N * (K / 2));
+            const size_t su_bytes = static_cast<size_t>(K) * 4;
+            const size_t sv_bytes = static_cast<size_t>(N) * 4;
+            STRIX_CHECK(se_q.info->dtype == Dtype::U8 && se_q.info->byte_length == q_bytes, "bad HT4 q ", t.faf_name);
+            STRIX_CHECK(se_su.info->dtype == Dtype::F32 && se_su.info->byte_length == su_bytes, "bad HT4 su ", t.faf_name);
+            STRIX_CHECK(se_sv.info->dtype == Dtype::F32 && se_sv.info->byte_length == sv_bytes, "bad HT4 sv ", t.faf_name);
+            writer.write(i, FafRole::Q, se_q.file->data(*se_q.info), q_bytes);
+            writer.write(i, FafRole::Su, se_su.file->data(*se_su.info), su_bytes);
+            writer.write(i, FafRole::Sv, se_sv.file->data(*se_sv.info), sv_bytes);
+            se_q.file->drop_pages(*se_q.info);
+            se_su.file->drop_pages(*se_su.info);
+            se_sv.file->drop_pages(*se_sv.info);
         } else if (t.enc == FafEncoding::MXFP4) {
             const int64_t N = t.shape[0], K = t.shape[1];
             const int64_t E = t.experts;

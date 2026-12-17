@@ -37,29 +37,76 @@ void Mistral5Backend::reset(int seq) {
     verify_ids_per_seq_[static_cast<size_t>(seq)].clear();
 }
 
+void Mistral5Backend::prepare_candidates(int64_t n_valid, const LogitMasks *masks, int64_t n_logits) {
+    const bool bits = masks != nullptr && masks->has_bits();
+    std::vector<kernels::LogitBiasEntry> bias;
+    if (masks != nullptr && masks->has_bias()) {
+        const LogitBias &b = *masks->bias;
+        bias.reserve(b.id.size());
+        for (size_t i = 0; i < b.id.size(); ++i) {
+            bias.push_back({0, static_cast<int32_t>(n_logits), b.id[i], b.v[i]});
+        }
+    }
+    session_->want_candidates(n_valid, bits ? masks->bits.data() : nullptr, bits ? masks->rows : 0,
+                              bits ? masks->words : 0, bias.empty() ? nullptr : bias.data(),
+                              static_cast<int64_t>(bias.size()));
+}
+
+LogitRows Mistral5Backend::candidate_rows(int64_t rows) const {
+    const auto &c = session_->candidates();
+    constexpr int64_t K = kernels::kLogitCands;
+    STRIX_CHECK(c.rows == rows && c.cand.size() == static_cast<size_t>(rows * K) && c.nan.size() == static_cast<size_t>(rows),
+                "Mistral5Backend: candidate row mismatch");
+    LogitRows l;
+    l.rows = rows;
+    l.row = logits_row();
+    l.cands = K;
+    l.cand_v.resize(c.cand.size());
+    l.cand_id.resize(c.cand.size());
+    l.nan.resize(static_cast<size_t>(rows));
+    for (size_t i = 0; i < c.cand.size(); ++i) {
+        l.cand_v[i] = c.cand[i].v;
+        l.cand_id[i] = c.cand[i].id;
+    }
+    for (size_t r = 0; r < static_cast<size_t>(rows); ++r) l.nan[r] = c.nan[r] != 0;
+    return l;
+}
+
 LogitRows Mistral5Backend::forward_rows(int seq, const std::vector<int32_t> &ids, int64_t n_logits, bool cands,
                                         int64_t n_valid, const LogitMasks *masks) {
     check_seq(seq, "forward_rows");
-    (void)cands, (void)n_valid;
-    LogitRows l = LogitRows::from_full(session_->forward(ids, n_logits, seq), logits_row());
-    if (masks != nullptr) apply_masks(l, *masks);
-    return l;
+    if (masks != nullptr) masks->check(n_logits, logits_row(), "Mistral5Backend::forward_rows");
+    if (!cands || n_logits == 0) {
+        LogitRows l = LogitRows::from_full(session_->forward(ids, n_logits, seq), logits_row());
+        if (masks != nullptr) apply_masks(l, *masks);
+        return l;
+    }
+    prepare_candidates(n_valid, masks, n_logits);
+    session_->forward(ids, n_logits, seq);
+    return candidate_rows(n_logits);
 }
 
 Top2 Mistral5Backend::forward_mtp_top2(int seq, int32_t token_id, int64_t step, float inv_T) {
     check_seq(seq, "forward_mtp_top2");
-    const std::vector<float> ml = session_->forward_mtp(token_id, step, seq);
-    Top2 t = top2(ml.data(), static_cast<int64_t>(ml.size()));
-    if (!t.nan) {
-        const float eff_inv_T = (inv_T > 0.0f && std::isfinite(inv_T)) ? inv_T : 1.0f;
-        double sum_exp = 0.0;
-        for (float v : ml) {
-            const float diff = (v == t.best_v) ? 0.0f : (v - t.best_v) * eff_inv_T;
-            if (std::isfinite(diff)) sum_exp += std::exp(static_cast<double>(diff));
-        }
-        if (sum_exp > 0.0 && std::isfinite(sum_exp)) t.p_top1 = static_cast<float>(1.0 / sum_exp);
+    const auto t = session_->forward_mtp_top2(seq, token_id, step, inv_T);
+    return {t.best, t.best_v, t.second_v, t.nan, t.p_top1};
+}
+
+LmBackend::MtpDraftCands Mistral5Backend::forward_mtp_cands(int seq, int32_t token_id, int64_t step, float inv_T,
+                                                              int64_t n_valid) {
+    check_seq(seq, "forward_mtp_cands");
+    const auto c = session_->forward_mtp_cands(seq, token_id, step, inv_T, n_valid);
+    MtpDraftCands out;
+    out.best = c.best;
+    out.best_v = c.best_v;
+    out.second_v = c.second_v;
+    out.nan = c.nan;
+    out.p_top1 = c.p_top1;
+    for (int64_t i = 0; i < MtpDraftCands::kCands; ++i) {
+        out.id[i] = c.id[i];
+        out.v[i] = c.v[i];
     }
-    return t;
+    return out;
 }
 
 std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) {
@@ -67,9 +114,18 @@ std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun
     out.reserve(runs.size());
     for (const auto &r : runs) {
         check_seq(r.seq, "verify_batch");
-        save_snapshot(r.seq, kDraftSlot);
+        const int64_t n_logits = static_cast<int64_t>(r.ids.size());
+        if (r.masks != nullptr) r.masks->check(n_logits, logits_row(), "Mistral5Backend::verify_batch");
         verify_ids_per_seq_[static_cast<size_t>(r.seq)] = r.ids;
-        out.push_back(forward_rows(r.seq, r.ids, static_cast<int64_t>(r.ids.size()), cands, n_valid, r.masks));
+        if (!cands || n_logits == 0) {
+            LogitRows l = LogitRows::from_full(session_->forward_verify(r.ids, n_logits, r.seq), logits_row());
+            if (r.masks != nullptr) apply_masks(l, *r.masks);
+            out.push_back(std::move(l));
+        } else {
+            prepare_candidates(n_valid, r.masks, n_logits);
+            session_->forward_verify(r.ids, n_logits, r.seq);
+            out.push_back(candidate_rows(n_logits));
+        }
     }
     return out;
 }
@@ -77,20 +133,13 @@ std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun
 void Mistral5Backend::keep_verify(int seq, int64_t rows, int32_t carry) {
     check_seq(seq, "keep_verify");
     (void)carry;
-    auto &vids = verify_ids_per_seq_[static_cast<size_t>(seq)];
-    STRIX_CHECK(rows >= 1 && rows <= static_cast<int64_t>(vids.size()), "Mistral5Backend::keep_verify: invalid rows=",
-                rows);
-    if (rows < static_cast<int64_t>(vids.size())) {
-        restore_snapshot(seq, kDraftSlot);
-        std::vector<int32_t> keep(vids.begin(), vids.begin() + rows);
-        session_->forward(keep, 0, seq);
-    }
-    vids.clear();
+    session_->keep_verify(seq, rows);
+    verify_ids_per_seq_[static_cast<size_t>(seq)].clear();
 }
 
 void Mistral5Backend::drop_verify(int seq) {
     check_seq(seq, "drop_verify");
-    restore_snapshot(seq, kDraftSlot);
+    session_->drop_verify(seq);
     verify_ids_per_seq_[static_cast<size_t>(seq)].clear();
 }
 
@@ -129,10 +178,16 @@ void Mistral5Backend::import_state(const HostBuffer &state, int64_t n, int64_t f
 }
 
 std::string Mistral5Backend::describe() const {
-    char buf[192];
-    std::snprintf(buf, sizeof buf, "Mistral5Backend (%lld blocks, %lld seqs, cap=%lld, mtp=%s)",
-                  (long long)model_.dims().n_blocks, (long long)n_seqs_, (long long)capacity(), mtp_ ? "on" : "off");
-    return buf;
+    const auto &meta = model_.weights().file().meta();
+    const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
+    std::string s = "Mistral5Backend (" + pack + ", " + std::to_string(model_.dims().n_blocks) + " blocks, " +
+                    std::to_string(n_seqs_) + " seqs, cap=" + std::to_string(capacity()) + ", mtp=" +
+                    (mtp_ ? "on" : "off");
+    if (mtp_ && model_.has_draft_head_2s()) s += ", 2s-pca";
+    if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
+    if (model_.has_lm_head_2s()) s += ", lm_head_2s";
+    s += ")";
+    return s;
 }
 
 }  // namespace strix

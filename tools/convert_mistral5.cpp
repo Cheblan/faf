@@ -7,7 +7,9 @@
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "Usage: %s <checkpoint_dir> <out.faf> [--threads N]\n", argv[0]);
+        std::fprintf(stderr,
+                     "Usage: %s <checkpoint_dir> <out.faf> [--threads N] [--max-blocks N] [--prebuilt-ht4 <dir>]\n",
+                     argv[0]);
         return 2;
     }
     strix::Mistral5ConvertOptions opt;
@@ -19,6 +21,8 @@ int main(int argc, char **argv) {
             opt.threads = std::atoi(argv[++i]);
         } else if (a == "--max-blocks" && i + 1 < argc) {
             opt.max_blocks = std::atoi(argv[++i]);
+        } else if (a == "--prebuilt-ht4" && i + 1 < argc) {
+            opt.prebuilt_ht4_dir = argv[++i];
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return 2;

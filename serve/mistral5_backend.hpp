@@ -17,6 +17,9 @@ public:
     Mistral5Backend(const Mistral5Model &model, int64_t capacity, int64_t chunk, bool use_mtp = true,
                     int64_t n_seqs = 1);
 
+    Mistral5Session &session() { return *session_; }
+    void set_draft_vocab_filter(std::string f) { draft_vocab_filter_ = std::move(f); }
+
     int64_t capacity() const override { return session_->capacity(); }
     int64_t max_chunk() const override { return session_->max_tokens(); }
     int64_t logits_row() const override { return model_.dims().vocab; }
@@ -55,6 +58,13 @@ public:
         return forward_mtp_top2(0, token_id, step, inv_T);
     }
     Top2 forward_mtp_top2(int seq, int32_t token_id, int64_t step, float inv_T = 1.0f) override;
+    bool supports_draft_cands() const override { return mtp_; }
+    MtpDraftCands forward_mtp_cands(int32_t token_id, int64_t step, float inv_T = 1.0f,
+                                    int64_t n_valid = 0) override {
+        return forward_mtp_cands(0, token_id, step, inv_T, n_valid);
+    }
+    MtpDraftCands forward_mtp_cands(int seq, int32_t token_id, int64_t step, float inv_T = 1.0f,
+                                    int64_t n_valid = 0) override;
 
     std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) override;
     void keep_verify(int seq, int64_t rows, int32_t carry) override;
@@ -80,9 +90,13 @@ public:
     std::string describe() const override;
 
 private:
+    LogitRows candidate_rows(int64_t rows) const;
+    void prepare_candidates(int64_t n_valid, const LogitMasks *masks, int64_t n_logits);
+
     const Mistral5Model &model_;
     int64_t n_seqs_ = 1;
     bool mtp_ = false;
+    std::string draft_vocab_filter_;
     std::unique_ptr<Mistral5Session> session_;
     std::vector<std::vector<Mistral5Snapshot>> snapshots_;
     std::vector<std::vector<bool>> snap_valid_;
