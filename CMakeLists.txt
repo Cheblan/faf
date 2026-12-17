@@ -189,7 +189,17 @@ target_link_libraries(transcode_ngram_table PRIVATE strix_model)
 add_library(strix_kernels STATIC)
 strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/linear.hip kernels/linear_q4.hip kernels/linear_q5.hip kernels/linear_q6.hip kernels/linear_q8.hip
     kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip
-    kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip kernels/moe_grouped.hip kernels/panel16.hip kernels/linear_wmma.hip kernels/hc_wmma.hip kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
+    kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip
+    kernels/moe_grouped.hip
+    kernels/moe_grouped_q4_gather.hip kernels/moe_grouped_q4_swiglu.hip kernels/moe_grouped_q4_combine.hip
+    kernels/moe_grouped_q5_gather.hip kernels/moe_grouped_q5_swiglu.hip kernels/moe_grouped_q5_combine.hip
+    kernels/moe_grouped_q8_gather.hip kernels/moe_grouped_q8_swiglu.hip kernels/moe_grouped_q8_combine.hip
+    kernels/panel16.hip
+    kernels/linear_wmma.hip
+    kernels/linear_wmma_q4.hip kernels/linear_wmma_q5.hip kernels/linear_wmma_q6.hip kernels/linear_wmma_q8.hip
+    kernels/hc_wmma.hip
+    kernels/hc_wmma_q4_down.hip kernels/hc_wmma_q4_up.hip kernels/hc_wmma_q8_down.hip kernels/hc_wmma_q8_up.hip
+    kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
