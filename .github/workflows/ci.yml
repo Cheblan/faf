@@ -52,10 +52,15 @@ jobs:
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             case "$f" in
-              .github/workflows/ci.yml|CMakeLists.txt|CMakePresets.json)
+              .github/workflows/ci.yml)
                 host_tests=true
                 hip_build=true
                 webui_go=true
+                webui_frontend=true
+                ;;
+              CMakeLists.txt|CMakePresets.json)
+                host_tests=true
+                hip_build=true
                 ;;
               common/*|formats/*|serve/*)
                 host_tests=true
