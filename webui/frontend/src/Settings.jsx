@@ -1,4 +1,5 @@
 import ArrowDropDownRounded from '@mui/icons-material/ArrowDropDownRounded';
+import FolderOutlined from '@mui/icons-material/FolderOutlined';
 import RestartAltRounded from '@mui/icons-material/RestartAltRounded';
 import SearchOffRounded from '@mui/icons-material/SearchOffRounded';
 import TuneRounded from '@mui/icons-material/TuneRounded';
@@ -791,7 +792,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
   );
 }
 
-export default function Settings({ active, data, offline, selected, onSelect, ...rest }) {
+export default function Settings({ active, data, offline, selected, onSelect, scanDirsCount = 0, pathsVersion = 0, onOpenSetup, ...rest }) {
   const [schema, setSchema] = useState(null);
   const [schemaError, setSchemaError] = useState(null);
   const [paths, setPaths] = useState({});
@@ -822,7 +823,7 @@ export default function Settings({ active, data, offline, selected, onSelect, ..
   useEffect(() => {
     if (!active || offline) return;
     api('/api/paths').then(setPaths, () => {});
-  }, [active, offline]);
+  }, [active, offline, pathsVersion]);
 
   const unsaved = names.some((n) => dirty[n]);
   useEffect(() => {
@@ -858,6 +859,28 @@ export default function Settings({ active, data, offline, selected, onSelect, ..
           </TextField>
         )}
         <Box ref={setToolbar} sx={{ display: 'contents' }} />
+        {onOpenSetup && (
+          <Box sx={{ display: 'flex', gap: 1, ml: { md: 'auto' } }}>
+            <Button
+              size="small"
+              variant="outlined"
+              startIcon={<FolderOutlined />}
+              onClick={() => onOpenSetup(1)}
+              sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
+            >
+              Scan folders ({scanDirsCount || 1})
+            </Button>
+            <Button
+              size="small"
+              variant="text"
+              startIcon={<RestartAltRounded />}
+              onClick={() => onOpenSetup(0)}
+              sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
+            >
+              Repeat setup
+            </Button>
+          </Box>
+        )}
       </Box>
 
       {!data && <Skeleton variant="rounded" height={360} />}
