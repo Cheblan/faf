@@ -267,9 +267,10 @@ private:
 
     std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify);
     void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify);
-    void run_dsa_block(const Mistral5Model::Block &b, DsaState &st, const void *x_in, void *out, int64_t T,
-                       int64_t pos0);
-    void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T);
+    bool run_dsa_block(const Mistral5Model::Block &b, DsaState &st, const void *x_in, void *out, int64_t T,
+                       int64_t pos0, bool x_rot_ready = false);
+    void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T,
+                     bool shared_from_rot = false);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
     void run_mtp_body(int seq, int32_t token_id, int64_t step);
     void ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t max_R, int32_t max_cap);

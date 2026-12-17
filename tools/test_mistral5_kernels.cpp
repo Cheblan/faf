@@ -2,6 +2,7 @@
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/fwht.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/linear_q4.hpp"
 #include "kernels/mistral5_ops.hpp"
@@ -860,6 +861,107 @@ int main() {
         test_dsa_parallel_and_splitk(stream);
         test_gdp(stream);
         bench_mistral5(stream);
+
+        // Pass 3 fused kernels vs unfused reference
+        {
+            std::mt19937 rng(777);
+            std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+            auto to_bf16 = [](float f) -> uint16_t {
+                uint32_t x;
+                std::memcpy(&x, &f, 4);
+                x += 0x7FFFu + ((x >> 16) & 1u);
+                return static_cast<uint16_t>(x >> 16);
+            };
+            const int64_t T = 4, S = 3, D = 512, Hv = 4, Dv = 64;
+            std::vector<uint16_t> st_bf(T * S * D), ext_bf(T * D), gdp_o(T * Hv * Dv), gdp_g(T * Hv * Dv);
+            std::vector<float> rl(S), nw(D), su(D), sv(D), wl(S), ret(S), y_rot(T * D), onw(Hv * Dv);
+            for (auto &v : st_bf) v = to_bf16(u(rng));
+            for (auto &v : ext_bf) v = to_bf16(u(rng));
+            for (auto &v : gdp_o) v = to_bf16(u(rng));
+            for (auto &v : gdp_g) v = to_bf16(u(rng));
+            for (auto &v : rl) v = u(rng);
+            for (auto &v : nw) v = u(rng);
+            for (auto &v : su) v = u(rng);
+            for (auto &v : sv) v = u(rng);
+            for (auto &v : wl) v = u(rng);
+            for (auto &v : ret) v = u(rng);
+            for (auto &v : y_rot) v = u(rng);
+            for (auto &v : onw) v = u(rng);
+
+            auto d_st1 = DeviceBuffer<uint16_t>::from_host(st_bf, "st1");
+            auto d_st2 = DeviceBuffer<uint16_t>::from_host(st_bf, "st2");
+            auto d_ext = DeviceBuffer<uint16_t>::from_host(ext_bf, "ext");
+            auto d_rl = DeviceBuffer<float>::from_host(rl, "rl");
+            auto d_nw = DeviceBuffer<float>::from_host(nw, "nw");
+            auto d_su = DeviceBuffer<float>::from_host(su, "su");
+            auto d_sv = DeviceBuffer<float>::from_host(sv, "sv");
+            auto d_wl = DeviceBuffer<float>::from_host(wl, "wl");
+            auto d_ret = DeviceBuffer<float>::from_host(ret, "ret");
+            auto d_yrot = DeviceBuffer<float>::from_host(y_rot, "yrot");
+            DeviceBuffer<uint16_t> d_act1(T * D, "act1"), d_act2(T * D, "act2"), d_rot1(T * D, "rot1"),
+                d_rot2(T * D, "rot2");
+
+            // Fuse A
+            wide_residual_read_rmsnorm(d_st1.get(), d_rl.get(), d_nw.get(), d_act1.get(), T, S, D, 1e-5f, Act::BF16,
+                                       stream);
+            fwht128_in_f16(d_act1.get(), d_su.get(), d_rot1.get(), T, D, Act::BF16, stream);
+            wide_residual_read_rmsnorm_fwht128_in_f16(d_st2.get(), d_rl.get(), d_nw.get(), d_su.get(), d_act2.get(),
+                                                      d_rot2.get(), T, S, D, 1e-5f, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            auto a1 = d_act1.to_host(), a2 = d_act2.to_host(), r1 = d_rot1.to_host(), r2 = d_rot2.to_host();
+            int diff_a = 0, diff_r = 0;
+            for (size_t i = 0; i < a1.size(); ++i)
+                if (a1[i] != a2[i]) ++diff_a;
+            for (size_t i = 0; i < r1.size(); ++i)
+                if (r1[i] != r2[i]) ++diff_r;
+            STRIX_CHECK(diff_a == 0 && diff_r == 0, "Fuse A mismatch: diff_a=", diff_a, " diff_r=", diff_r);
+
+            // Fuse B
+            fwht128_out(d_yrot.get(), d_sv.get(), d_act1.get(), T, D, Act::BF16, stream);
+            clamped_relu2(d_act1.get(), d_act1.get(), T * D, 7.0f, Act::BF16, stream);
+            fwht128_in_f16(d_act1.get(), d_su.get(), d_rot1.get(), T, D, Act::BF16, stream);
+            fwht128_out_clamped_relu2_fwht128_in_f16(d_yrot.get(), d_sv.get(), d_su.get(), d_rot2.get(), T, D, 7.0f,
+                                                     Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            r1 = d_rot1.to_host();
+            r2 = d_rot2.to_host();
+            int diff_b = 0;
+            for (size_t i = 0; i < r1.size(); ++i)
+                if (r1[i] != r2[i]) ++diff_b;
+            STRIX_CHECK(diff_b == 0, "Fuse B mismatch: diff_b=", diff_b);
+
+            // Fuse C
+            fwht128_out(d_yrot.get(), d_sv.get(), d_act1.get(), T, D, Act::BF16, stream);
+            wide_residual_write(d_st1.get(), d_act1.get(), d_ext.get(), d_wl.get(), d_ret.get(), 0.1f, T, S, D,
+                                Act::BF16, stream);
+            fwht128_out_wide_residual_write(d_st2.get(), d_yrot.get(), d_sv.get(), d_ext.get(), d_wl.get(), d_ret.get(),
+                                            0.1f, T, S, D, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            auto s1 = d_st1.to_host(), s2 = d_st2.to_host();
+            int diff_c = 0;
+            for (size_t i = 0; i < s1.size(); ++i)
+                if (s1[i] != s2[i]) ++diff_c;
+            STRIX_CHECK(diff_c == 0, "Fuse C mismatch: diff_c=", diff_c);
+
+            // Fuse D (GDP gated_rmsnorm + fwht128_in_f16)
+            auto d_go = DeviceBuffer<uint16_t>::from_host(gdp_o, "go");
+            auto d_gg = DeviceBuffer<uint16_t>::from_host(gdp_g, "gg");
+            auto d_onw = DeviceBuffer<float>::from_host(onw, "onw");
+            DeviceBuffer<uint16_t> d_gn(T * Hv * Dv, "gn"), d_gr1(T * Hv * Dv, "gr1"), d_gr2(T * Hv * Dv, "gr2");
+            gdp_gated_rmsnorm(d_go.get(), d_gg.get(), Hv * Dv, 0, d_onw.get(), d_gn.get(), T, Hv, Dv, 1e-5f, Act::BF16,
+                              stream);
+            fwht128_in_f16(d_gn.get(), d_su.get(), d_gr1.get(), T, Hv * Dv, Act::BF16, stream);
+            gdp_gated_rmsnorm_fwht128_in_f16(d_go.get(), d_gg.get(), Hv * Dv, 0, d_onw.get(), d_su.get(), d_gr2.get(),
+                                             T, Hv, Dv, 1e-5f, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            r1 = d_gr1.to_host();
+            r2 = d_gr2.to_host();
+            int diff_d = 0;
+            for (size_t i = 0; i < r1.size(); ++i)
+                if (r1[i] != r2[i]) ++diff_d;
+            STRIX_CHECK(diff_d == 0, "Fuse D mismatch: diff_d=", diff_d);
+            std::printf("[PASS] pass3_fuses (A, B, C, D): 0-ULP exact match!\n");
+        }
 
         STRIX_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
         std::printf("ALL MISTRAL 5 KERNEL TESTS PASSED!\n");

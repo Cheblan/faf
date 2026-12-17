@@ -39,4 +39,9 @@ void gdp_delta_rule(const void *qkv, const float *beta, const float *g, int64_t 
 void gdp_gated_rmsnorm(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col, const float *o_norm_w,
                        void *y_out, int64_t T, int64_t Hv, int64_t Dv, float eps, Act act, hipStream_t stream);
 
+// Fused gdp_gated_rmsnorm + fwht128_in_f16 (requires Dv == 64, Hv % 2 == 0).
+void gdp_gated_rmsnorm_fwht128_in_f16(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col,
+                                      const float *o_norm_w, const float *wo_su, uint16_t *out_rot_f16, int64_t T,
+                                      int64_t Hv, int64_t Dv, float eps, Act act, hipStream_t stream);
+
 }  // namespace strix::kernels

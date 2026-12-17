@@ -2,6 +2,7 @@
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/fwht_device.hpp"
 #include "kernels/math_utils.hpp"
 
 namespace strix::kernels {
@@ -22,9 +23,27 @@ constexpr int64_t kConvTile = 16;
 
 template <typename T>
 __launch_bounds__(256) __global__
-void gdp_conv_kernel(const T *__restrict__ in_proj, int64_t in_ts, const float *__restrict__ conv_w,
-                     const T *__restrict__ conv_state_in, T *__restrict__ conv_state_out, bool reset_state,
-                     T *__restrict__ qkv_out, int64_t T_len, int64_t C, int64_t cblocks) {
+void gdp_front_fused_kernel(const T *__restrict__ in_proj, int64_t in_ts, const float *__restrict__ conv_w,
+                            const T *__restrict__ conv_state_in, T *__restrict__ conv_state_out, bool reset_state,
+                            T *__restrict__ qkv_out, int64_t T_len, int64_t C, int64_t cblocks,
+                            const T *__restrict__ decay_beta, int64_t db_ts, const float *__restrict__ A_log,
+                            const float *__restrict__ dt_bias, float *__restrict__ beta, float *__restrict__ g,
+                            int64_t Hv, int64_t nh) {
+    if (blockIdx.x == gridDim.x - 1) {
+        const int64_t total = T_len * Hv;
+        for (int64_t idx = threadIdx.x; idx < total; idx += blockDim.x) {
+            const int64_t t = idx / Hv;
+            const int64_t h = idx - t * Hv;
+            const float dec = load(decay_beta, t * db_ts + h);
+            g[idx] = -expf(A_log[h]) * softplus_f32(dec + dt_bias[h]);
+            for (int64_t hh = 0; hh < nh; ++hh) {
+                const float bl = load(decay_beta, t * db_ts + Hv + h * nh + hh);
+                beta[idx * nh + hh] = sigmoid_f32(bl);
+            }
+        }
+        return;
+    }
+
     const int64_t c = static_cast<int64_t>(blockIdx.x % cblocks) * blockDim.x + threadIdx.x;
     const int64_t tile = static_cast<int64_t>(blockIdx.x / cblocks);
     if (c >= C) return;
@@ -63,26 +82,6 @@ void gdp_conv_kernel(const T *__restrict__ in_proj, int64_t in_ts, const float *
             const float from_old = (k == 0) ? old0 : (k == 1) ? old1 : old2;
             store(conv_state_out, r * C + c, (i >= 0) ? load(in_proj, i * in_ts + c) : from_old);
         }
-    }
-}
-
-template <typename T>
-__launch_bounds__(256) __global__
-void gdp_gates_kernel(const T *__restrict__ decay_beta, int64_t db_ts, const float *__restrict__ A_log,
-                      const float *__restrict__ dt_bias, float *__restrict__ beta, float *__restrict__ g,
-                      int64_t T_len, int64_t Hv, int64_t nh) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t total = T_len * Hv;
-    if (idx >= total) return;
-    const int64_t t = idx / Hv;
-    const int64_t h = idx - t * Hv;
-
-    const float dec = load(decay_beta, t * db_ts + h);
-    g[idx] = -expf(A_log[h]) * softplus_f32(dec + dt_bias[h]);
-
-    for (int64_t hh = 0; hh < nh; ++hh) {
-        const float bl = load(decay_beta, t * db_ts + Hv + h * nh + hh);
-        beta[idx * nh + hh] = sigmoid_f32(bl);
     }
 }
 
@@ -458,6 +457,58 @@ void gdp_gated_rmsnorm_kernel(const T *__restrict__ out_in, const T *__restrict_
     store(y_out, o_base + d1, z1 * inv * o_norm_w[h * Dv + d1]);
 }
 
+template <typename T>
+__launch_bounds__(32) STRIX_CUMODE __global__
+void gdp_gated_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ out_in, const T *__restrict__ gate, int64_t gate_ts,
+                                             int64_t gate_col, const float *__restrict__ o_norm_w,
+                                             const float *__restrict__ wo_su, uint16_t *__restrict__ out_rot_f16,
+                                             int64_t T_len, int64_t Hv, float eps) {
+    // 1 Wave32 per (t, h_pair), Dv = 64 -> 2 heads * 64 = 128 elems -> 4 elems/lane
+    const int lane = threadIdx.x & 31;
+    const int64_t h_pair = static_cast<int64_t>(blockIdx.x);
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    if (t >= T_len || (h_pair * 2 + 1) >= Hv) return;
+
+    const int sub_h = lane >> 4;     // 0 or 1
+    const int sub_lane = lane & 15;  // 0..15
+    const int64_t h = h_pair * 2 + sub_h;
+    const int64_t d_in_h = sub_lane * 4;
+    const int64_t o_base = (t * Hv + h) * 64 + d_in_h;
+    const int64_t g_base = t * gate_ts + gate_col + h * 64 + d_in_h;
+
+    float z[4];
+    float sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        z[j] = load(out_in, o_base + j) * silu(load(gate, g_base + j));
+        sq += z[j] * z[j];
+    }
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 32);
+    const float inv = rsqrtf(sq / 64.0f + eps);
+
+    const int64_t d_full = h_pair * 128 + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = as_stored<T>(z[j] * inv * o_norm_w[h * 64 + d_in_h + j]);
+    }
+    if (wo_su != nullptr) {
+        const float4 suf = *reinterpret_cast<const float4 *>(wo_su + d_full);
+        v[0] *= suf.x;
+        v[1] *= suf.y;
+        v[2] *= suf.z;
+        v[3] *= suf.w;
+    }
+    fwht128_wave(v[0], v[1], v[2], v[3], lane);
+    const uint64_t packed =
+        static_cast<uint64_t>(fwht_f32_to_f16(v[0] * kInvSqrt128)) |
+        (static_cast<uint64_t>(fwht_f32_to_f16(v[1] * kInvSqrt128)) << 16) |
+        (static_cast<uint64_t>(fwht_f32_to_f16(v[2] * kInvSqrt128)) << 32) |
+        (static_cast<uint64_t>(fwht_f32_to_f16(v[3] * kInvSqrt128)) << 48);
+    *reinterpret_cast<uint64_t *>(out_rot_f16 + t * (Hv * 64) + d_full) = packed;
+}
+
 }  // namespace
 
 void gdp_front(const void *in_proj, const void *decay_beta, const GdpFrontShape &s, const float *conv_w,
@@ -467,23 +518,19 @@ void gdp_front(const void *in_proj, const void *decay_beta, const GdpFrontShape 
     const int64_t C = s.channels();
     const int64_t cblocks = (C + 255) / 256;
     const int64_t t_tiles = (s.T + kConvTile - 1) / kConvTile;
-    const dim3 grid_c(static_cast<unsigned>(cblocks * t_tiles));
-    const dim3 grid_g(static_cast<unsigned>((s.T * s.Hv + 255) / 256));
+    const dim3 grid_fused(static_cast<unsigned>(cblocks * t_tiles + 1));
     if (act == Act::BF16) {
-        hipLaunchKernelGGL(gdp_conv_kernel<uint16_t>, grid_c, dim3(256), 0, stream,
+        hipLaunchKernelGGL(gdp_front_fused_kernel<uint16_t>, grid_fused, dim3(256), 0, stream,
                            static_cast<const uint16_t *>(in_proj), s.in_ts, conv_w,
                            static_cast<const uint16_t *>(conv_state_in), static_cast<uint16_t *>(conv_state_out),
-                           reset_state, static_cast<uint16_t *>(qkv_out), s.T, C, cblocks);
-        hipLaunchKernelGGL(gdp_gates_kernel<uint16_t>, grid_g, dim3(256), 0, stream,
-                           static_cast<const uint16_t *>(decay_beta), s.db_ts, A_log, dt_bias, beta, g, s.T, s.Hv,
-                           s.nh);
+                           reset_state, static_cast<uint16_t *>(qkv_out), s.T, C, cblocks,
+                           static_cast<const uint16_t *>(decay_beta), s.db_ts, A_log, dt_bias, beta, g, s.Hv, s.nh);
     } else {
-        hipLaunchKernelGGL(gdp_conv_kernel<float>, grid_c, dim3(256), 0, stream,
+        hipLaunchKernelGGL(gdp_front_fused_kernel<float>, grid_fused, dim3(256), 0, stream,
                            static_cast<const float *>(in_proj), s.in_ts, conv_w,
                            static_cast<const float *>(conv_state_in), static_cast<float *>(conv_state_out),
-                           reset_state, static_cast<float *>(qkv_out), s.T, C, cblocks);
-        hipLaunchKernelGGL(gdp_gates_kernel<float>, grid_g, dim3(256), 0, stream,
-                           static_cast<const float *>(decay_beta), s.db_ts, A_log, dt_bias, beta, g, s.T, s.Hv, s.nh);
+                           reset_state, static_cast<float *>(qkv_out), s.T, C, cblocks,
+                           static_cast<const float *>(decay_beta), s.db_ts, A_log, dt_bias, beta, g, s.Hv, s.nh);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "gdp launch");
 }
@@ -537,6 +584,24 @@ void gdp_gated_rmsnorm(const void *out_in, const void *gate, int64_t gate_ts, in
                            o_norm_w, static_cast<float *>(y_out), T, Hv, Dv, eps);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "gdp launch");
+}
+
+void gdp_gated_rmsnorm_fwht128_in_f16(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col,
+                                      const float *o_norm_w, const float *wo_su, uint16_t *out_rot_f16, int64_t T,
+                                      int64_t Hv, int64_t Dv, float eps, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    STRIX_CHECK(Dv == 64 && (Hv % 2) == 0, "gdp_gated_rmsnorm_fwht128_in_f16: expected Dv=64, even Hv");
+    const dim3 grid(static_cast<unsigned>(Hv / 2), static_cast<unsigned>(T));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(gdp_gated_rmsnorm_fwht128_in_f16_kernel<uint16_t>, grid, dim3(32), 0, stream,
+                           static_cast<const uint16_t *>(out_in), static_cast<const uint16_t *>(gate), gate_ts,
+                           gate_col, o_norm_w, wo_su, out_rot_f16, T, Hv, eps);
+    } else {
+        hipLaunchKernelGGL(gdp_gated_rmsnorm_fwht128_in_f16_kernel<float>, grid, dim3(32), 0, stream,
+                           static_cast<const float *>(out_in), static_cast<const float *>(gate), gate_ts, gate_col,
+                           o_norm_w, wo_su, out_rot_f16, T, Hv, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "gdp fused norm_rot launch");
 }
 
 }  // namespace strix::kernels

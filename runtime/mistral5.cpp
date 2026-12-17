@@ -3,6 +3,7 @@
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "kernels/draft2s.hpp"
+#include "kernels/fwht.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/linear.hpp"
 #include "kernels/linear_ht4.hpp"
@@ -509,14 +510,19 @@ void Mistral5Session::want_candidates(int64_t n_valid, const uint32_t *mask_bits
     }
 }
 
-void Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, DsaState &st, const void *x_in, void *out, int64_t T,
-                                    int64_t pos0) {
+bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, DsaState &st, const void *x_in, void *out, int64_t T,
+                                    int64_t pos0, bool x_rot_ready) {
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const int64_t q_dim = dm.q_dim(), kv_dim = dm.kv_dim();
 
     // 1. QKV projection + split into dsa_q_, k_cache, v_cache
-    run_linear(x_in, b.attn_qkv, dsa_qkv_.get(), T, act);
+    if (x_rot_ready && b.attn_qkv.bits == 10) {
+        ht4_sc_.ensure_y(T * b.attn_qkv.ht4.N);
+        linear_ht4_from_rot(ht4_sc_.x_f16, b.attn_qkv.ht4, dsa_qkv_.get(), ht4_sc_.y_f32, T, act, stream_);
+    } else {
+        run_linear(x_in, b.attn_qkv, dsa_qkv_.get(), T, act);
+    }
     split_dsa_qkv_and_cache(dsa_qkv_.get(), dsa_q_.get(), st.k_cache.get(), st.v_cache.get(), T, pos0, q_dim, kv_dim,
                             act, stream_);
 
@@ -551,11 +557,19 @@ void Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, DsaState &st,
     float *sws = (T <= 8 && (pos0 + 1) >= 32) ? dsa_split_ws_.get() : nullptr;
     dsa_mqa_attention(dsa_q_.get(), st.k_cache.get(), st.v_cache.get(), topk_ptr, dsa_ao_.get(), T, pos0, dm.n_heads,
                       dm.head_dim, dm.dsa_topk, attn_scale, act, stream_, sws);
+    if (b.attn_wo.bits == 10 && T <= 16) {
+        ht4_sc_.ensure_x(T * b.attn_wo.ht4.K);
+        ht4_sc_.ensure_y(T * b.attn_wo.ht4.N);
+        fwht128_in_f16(dsa_ao_.get(), b.attn_wo.ht4.su, ht4_sc_.x_f16, T, b.attn_wo.ht4.K, act, stream_);
+        linear_ht4_raw(ht4_sc_.x_f16, b.attn_wo.ht4, ht4_sc_.y_f32, T, stream_);
+        return true;
+    }
     run_linear(dsa_ao_.get(), b.attn_wo, out, T, act);
+    return false;
 }
 
 void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out,
-                                  int64_t T) {
+                                  int64_t T, bool shared_from_rot) {
     const auto &dm = model_.dims();
     const Act act = model_.act();
 
@@ -599,10 +613,17 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                      stream_);
     run_linear(moe_e_acc_.get(), b.moe_up_proj, routed_out_.get(), T, act);
 
-    // 3. Shared expert (out = shared(f_in))
-    run_linear(f_in, b.shared_w1, moe_h_.get(), T, act);
-    clamped_relu2(moe_h_.get(), moe_h_.get(), T * dm.exp_hidden, dm.clamp_scale, act, stream_);
-    run_linear(moe_h_.get(), b.shared_w2, out, T, act);
+    // 3. Shared expert (out = shared(f_in) or ht4_sc_.y_f32 when shared_from_rot)
+    if (shared_from_rot) {
+        linear_ht4_raw(ht4_sc_.x_f16, b.shared_w1.ht4, ht4_sc_.y_f32, T, stream_);
+        fwht128_out_clamped_relu2_fwht128_in_f16(ht4_sc_.y_f32, b.shared_w1.ht4.sv, b.shared_w2.ht4.su, ht4_sc_.x_f16, T,
+                                                 dm.exp_hidden, dm.clamp_scale, act, stream_);
+        linear_ht4_raw(ht4_sc_.x_f16, b.shared_w2.ht4, ht4_sc_.y_f32, T, stream_);
+    } else {
+        run_linear(f_in, b.shared_w1, moe_h_.get(), T, act);
+        clamped_relu2(moe_h_.get(), moe_h_.get(), T * dm.exp_hidden, dm.clamp_scale, act, stream_);
+        run_linear(moe_h_.get(), b.shared_w2, out, T, act);
+    }
 }
 
 void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify) {
@@ -613,8 +634,8 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
     SeqState &st = seqs_[static_cast<size_t>(seq)];
 
     // 1. Mixer
-    wide_residual_read_rmsnorm(streams_.get(), b.attn_read_logit, b.attn_norm, x_buf_.get(), T, dm.num_res, dm.d,
-                               dm.norm_eps, act, stream_);
+    bool mixer_y_rot_ready = false;
+    const float *mixer_sv = nullptr;
     if (bi.mixer == 'M') {
         const size_t g = static_cast<size_t>(bi.state_idx);
         const GdpState &gs_in = st.gdp[g];
@@ -622,7 +643,19 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         const int64_t gdp_c = dm.gdp_conv_c(), gdp_o = dm.gdp_o_dim();
         void *proj_dst = (save_verify && T > 1) ? verify_gdp_proj_[g].get() : gdp_proj_.get();
         void *db_dst = (save_verify && T > 1) ? verify_gdp_db_[g].get() : gdp_db_.get();
-        run_linear(x_buf_.get(), b.gdp_in_proj, proj_dst, T, act);
+
+        if (b.gdp_in_proj.bits == 10) {
+            ht4_sc_.ensure_x(T * b.gdp_in_proj.ht4.K);
+            ht4_sc_.ensure_y(T * b.gdp_in_proj.ht4.N);
+            wide_residual_read_rmsnorm_fwht128_in_f16(streams_.get(), b.attn_read_logit, b.attn_norm,
+                                                      b.gdp_in_proj.ht4.su, x_buf_.get(), ht4_sc_.x_f16, T, dm.num_res,
+                                                      dm.d, dm.norm_eps, act, stream_);
+            linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_in_proj.ht4, proj_dst, ht4_sc_.y_f32, T, act, stream_);
+        } else {
+            wide_residual_read_rmsnorm(streams_.get(), b.attn_read_logit, b.attn_norm, x_buf_.get(), T, dm.num_res, dm.d,
+                                       dm.norm_eps, act, stream_);
+            run_linear(x_buf_.get(), b.gdp_in_proj, proj_dst, T, act);
+        }
         linear_bf16w(x_buf_.get(), b.gdp_decay_beta, db_dst, T, dm.gdp_hv + dm.gdp_hv * dm.gdp_nh, dm.d, act, act,
                      stream_);
 
@@ -639,11 +672,36 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                   b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
         gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), T, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
                        dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_);
-        gdp_gated_rmsnorm(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm, gdp_normed_.get(), T, dm.gdp_hv,
-                          dm.gdp_dv, dm.norm_eps, act, stream_);
-        run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+        if (b.gdp_wo.bits == 10 && T <= 16 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+            ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
+            ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
+            gdp_gated_rmsnorm_fwht128_in_f16(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
+                                             b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act,
+                                             stream_);
+            linear_ht4_raw(ht4_sc_.x_f16, b.gdp_wo.ht4, ht4_sc_.y_f32, T, stream_);
+            mixer_y_rot_ready = true;
+            mixer_sv = b.gdp_wo.ht4.sv;
+        } else {
+            gdp_gated_rmsnorm(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm, gdp_normed_.get(), T, dm.gdp_hv,
+                              dm.gdp_dv, dm.norm_eps, act, stream_);
+            run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+        }
     } else {
-        run_dsa_block(b, st.dsa[static_cast<size_t>(bi.state_idx)], x_buf_.get(), mixer_out_.get(), T, pos0);
+        bool x_rot_ready = false;
+        if (b.attn_qkv.bits == 10) {
+            ht4_sc_.ensure_x(T * b.attn_qkv.ht4.K);
+            wide_residual_read_rmsnorm_fwht128_in_f16(streams_.get(), b.attn_read_logit, b.attn_norm,
+                                                      b.attn_qkv.ht4.su, x_buf_.get(), ht4_sc_.x_f16, T, dm.num_res,
+                                                      dm.d, dm.norm_eps, act, stream_);
+            x_rot_ready = true;
+        } else {
+            wide_residual_read_rmsnorm(streams_.get(), b.attn_read_logit, b.attn_norm, x_buf_.get(), T, dm.num_res, dm.d,
+                                       dm.norm_eps, act, stream_);
+        }
+        mixer_y_rot_ready =
+            run_dsa_block(b, st.dsa[static_cast<size_t>(bi.state_idx)], x_buf_.get(), mixer_out_.get(), T, pos0,
+                          x_rot_ready);
+        if (mixer_y_rot_ready) mixer_sv = b.attn_wo.ht4.sv;
     }
 
     // MoE shortcut reads streams BEFORE mixer wide_residual_write!
@@ -652,24 +710,57 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                                    T, dm.num_res, dm.d, dm.norm_eps, act, stream_);
     }
 
-    wide_residual_write(streams_.get(), mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit,
-                        dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+    if (mixer_y_rot_ready) {
+        fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, mixer_sv, nullptr, b.attn_write_logit,
+                                        b.attn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+    } else {
+        wide_residual_write(streams_.get(), mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit,
+                            dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+    }
 
     // 2. FFN
     if (bi.ffn == '-') {
-        wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
-                                   dm.norm_eps, act, stream_);
-        run_linear(x_buf_.get(), b.ffn_w1, ffn_mid_.get(), T, act);
-        clamped_relu2(ffn_mid_.get(), ffn_mid_.get(), T * dm.hidden_dim, dm.clamp_scale, act, stream_);
-        run_linear(ffn_mid_.get(), b.ffn_w2, ffn_out_.get(), T, act);
-        wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget,
-                            T, dm.num_res, dm.d, act, stream_);
+        if (b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10 && T <= 16) {
+            ht4_sc_.ensure_x(T * std::max(b.ffn_w1.ht4.K, b.ffn_w2.ht4.K));
+            ht4_sc_.ensure_y(T * std::max(b.ffn_w1.ht4.N, b.ffn_w2.ht4.N));
+            wide_residual_read_rmsnorm_fwht128_in_f16(streams_.get(), b.ffn_read_logit, b.ffn_norm, b.ffn_w1.ht4.su,
+                                                      nullptr, ht4_sc_.x_f16, T, dm.num_res, dm.d, dm.norm_eps, act,
+                                                      stream_);
+            linear_ht4_raw(ht4_sc_.x_f16, b.ffn_w1.ht4, ht4_sc_.y_f32, T, stream_);
+            fwht128_out_clamped_relu2_fwht128_in_f16(ht4_sc_.y_f32, b.ffn_w1.ht4.sv, b.ffn_w2.ht4.su, ht4_sc_.x_f16,
+                                                     T, dm.hidden_dim, dm.clamp_scale, act, stream_);
+            linear_ht4_raw(ht4_sc_.x_f16, b.ffn_w2.ht4, ht4_sc_.y_f32, T, stream_);
+            fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.ffn_w2.ht4.sv, nullptr, b.ffn_write_logit,
+                                            b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+        } else {
+            wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
+                                       dm.norm_eps, act, stream_);
+            run_linear(x_buf_.get(), b.ffn_w1, ffn_mid_.get(), T, act);
+            clamped_relu2(ffn_mid_.get(), ffn_mid_.get(), T * dm.hidden_dim, dm.clamp_scale, act, stream_);
+            run_linear(ffn_mid_.get(), b.ffn_w2, ffn_out_.get(), T, act);
+            wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
+                                dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+        }
     } else if (bi.ffn == 'E') {
-        wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
-                                   dm.norm_eps, act, stream_);
-        run_moe_ffn(b, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), T);
-        wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit, b.ffn_ret_logit,
-                            dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+        const bool shared_rot = (b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
+                                 b.shared_w1.bits == 10 && b.shared_w2.bits == 10 && T <= 16);
+        if (shared_rot) {
+            ht4_sc_.ensure_x(T * std::max(b.shared_w1.ht4.K, b.shared_w2.ht4.K));
+            ht4_sc_.ensure_y(T * std::max(b.shared_w1.ht4.N, b.shared_w2.ht4.N));
+            wide_residual_read_rmsnorm_fwht128_in_f16(streams_.get(), b.ffn_read_logit, b.ffn_norm, b.shared_w1.ht4.su,
+                                                      nullptr, ht4_sc_.x_f16, T, dm.num_res, dm.d, dm.norm_eps, act,
+                                                      stream_);
+            run_moe_ffn(b, s_in_buf_.get(), nullptr, ffn_out_.get(), T, /*shared_from_rot=*/true);
+            fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.shared_w2.ht4.sv, routed_out_.get(),
+                                            b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act,
+                                            stream_);
+        } else {
+            wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
+                                       dm.norm_eps, act, stream_);
+            run_moe_ffn(b, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), T, /*shared_from_rot=*/false);
+            wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit, b.ffn_ret_logit,
+                                dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+        }
     }
 }
 

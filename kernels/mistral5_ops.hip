@@ -2,6 +2,8 @@
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/fwht.hpp"
+#include "kernels/fwht_device.hpp"
 #include "kernels/math_utils.hpp"
 
 #include <cfloat>
@@ -125,6 +127,190 @@ void clamped_relu2_kernel(const T *__restrict__ x, T *__restrict__ out, int64_t 
     const float c = clamp_scale * tanhf(v / clamp_scale);
     const float r = fmaxf(0.0f, c);
     store(out, i, r * r);
+}
+
+template <typename T>
+__launch_bounds__(256) STRIX_CUMODE __global__
+void wide_residual_read_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ streams,
+                                                      const float *__restrict__ read_logit,
+                                                      const float *__restrict__ norm_w, const float *__restrict__ su,
+                                                      T *__restrict__ out_act, uint16_t *__restrict__ out_rot_f16,
+                                                      int64_t T_len, int64_t S, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t n_blk = D >> 7;
+
+    float f[4];
+    for (int64_t s = 0; s < S; ++s) {
+        f[s] = as_stored<T>(sigmoid_f32(read_logit[s]));
+    }
+
+    float mr[4][4];
+    float sq_sum = 0.0f;
+    int k = 0;
+    for (int64_t b = wid; b < n_blk; b += 8) {
+        const int64_t d_base = (b << 7) + (lane << 2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float mix = 0.0f;
+            for (int64_t s = 0; s < S; ++s) {
+                mix += f[s] * load(streams, (t * S + s) * D + d_base + j);
+            }
+            const float mval = as_stored<T>(mix);
+            mr[k][j] = mval;
+            sq_sum += mval * mval;
+        }
+        ++k;
+    }
+
+    const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
+    const float inv = rsqrtf(mean_sq + eps);
+
+    k = 0;
+    for (int64_t b = wid; b < n_blk; b += 8) {
+        const int64_t d_base = (b << 7) + (lane << 2);
+        float v0 = mr[k][0] * inv * norm_w[d_base + 0];
+        float v1 = mr[k][1] * inv * norm_w[d_base + 1];
+        float v2 = mr[k][2] * inv * norm_w[d_base + 2];
+        float v3 = mr[k][3] * inv * norm_w[d_base + 3];
+        if (out_act != nullptr) {
+            store(out_act, t * D + d_base + 0, v0);
+            store(out_act, t * D + d_base + 1, v1);
+            store(out_act, t * D + d_base + 2, v2);
+            store(out_act, t * D + d_base + 3, v3);
+        }
+        v0 = as_stored<T>(v0);
+        v1 = as_stored<T>(v1);
+        v2 = as_stored<T>(v2);
+        v3 = as_stored<T>(v3);
+        if (su != nullptr) {
+            const float4 suf = *reinterpret_cast<const float4 *>(su + d_base);
+            v0 *= suf.x;
+            v1 *= suf.y;
+            v2 *= suf.z;
+            v3 *= suf.w;
+        }
+        fwht128_wave(v0, v1, v2, v3, lane);
+        const uint64_t packed =
+            static_cast<uint64_t>(fwht_f32_to_f16(v0 * kInvSqrt128)) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v1 * kInvSqrt128)) << 16) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v2 * kInvSqrt128)) << 32) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v3 * kInvSqrt128)) << 48);
+        *reinterpret_cast<uint64_t *>(out_rot_f16 + t * D + d_base) = packed;
+        ++k;
+    }
+}
+
+template <typename T>
+__launch_bounds__(32) STRIX_CUMODE __global__
+void fwht128_out_clamped_relu2_fwht128_in_f16_kernel(const float *__restrict__ y_rot, const float *__restrict__ sv,
+                                                     const float *__restrict__ next_su,
+                                                     uint16_t *__restrict__ out_rot_f16, int64_t M, int64_t N,
+                                                     float clamp_scale) {
+    const int64_t b = static_cast<int64_t>(blockIdx.x);
+    const int64_t m = static_cast<int64_t>(blockIdx.y);
+    if (m >= M) return;
+
+    const int lane = threadIdx.x & 31;
+    const int64_t d_base = (b << 7) + (lane << 2);
+    const int64_t off = m * N + d_base;
+
+    const float4 y4 = *reinterpret_cast<const float4 *>(y_rot + off);
+    float v0 = y4.x, v1 = y4.y, v2 = y4.z, v3 = y4.w;
+    fwht128_wave(v0, v1, v2, v3, lane);
+    v0 *= kInvSqrt128;
+    v1 *= kInvSqrt128;
+    v2 *= kInvSqrt128;
+    v3 *= kInvSqrt128;
+    if (sv != nullptr) {
+        const float4 sv4 = *reinterpret_cast<const float4 *>(sv + d_base);
+        v0 *= sv4.x;
+        v1 *= sv4.y;
+        v2 *= sv4.z;
+        v3 *= sv4.w;
+    }
+
+    auto act_fn = [&](float x) {
+        x = as_stored<T>(x);
+        const float c = clamp_scale * tanhf(x / clamp_scale);
+        const float r = fmaxf(0.0f, c);
+        return as_stored<T>(r * r);
+    };
+    v0 = act_fn(v0);
+    v1 = act_fn(v1);
+    v2 = act_fn(v2);
+    v3 = act_fn(v3);
+
+    if (next_su != nullptr) {
+        const float4 su4 = *reinterpret_cast<const float4 *>(next_su + d_base);
+        v0 *= su4.x;
+        v1 *= su4.y;
+        v2 *= su4.z;
+        v3 *= su4.w;
+    }
+    fwht128_wave(v0, v1, v2, v3, lane);
+    const uint64_t packed =
+        static_cast<uint64_t>(fwht_f32_to_f16(v0 * kInvSqrt128)) |
+        (static_cast<uint64_t>(fwht_f32_to_f16(v1 * kInvSqrt128)) << 16) |
+        (static_cast<uint64_t>(fwht_f32_to_f16(v2 * kInvSqrt128)) << 32) |
+        (static_cast<uint64_t>(fwht_f32_to_f16(v3 * kInvSqrt128)) << 48);
+    *reinterpret_cast<uint64_t *>(out_rot_f16 + off) = packed;
+}
+
+template <typename T>
+__launch_bounds__(32) STRIX_CUMODE __global__
+void fwht128_out_wide_residual_write_kernel(T *__restrict__ streams, const float *__restrict__ y_rot,
+                                            const float *__restrict__ sv, const T *__restrict__ extra_update,
+                                            const float *__restrict__ write_logit,
+                                            const float *__restrict__ retention_logit, float max_forget, int64_t T_len,
+                                            int64_t S, int64_t D) {
+    const int64_t b = static_cast<int64_t>(blockIdx.x);
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    if (t >= T_len) return;
+
+    const int lane = threadIdx.x & 31;
+    const int64_t d_base = (b << 7) + (lane << 2);
+    const int64_t off = t * D + d_base;
+
+    const float4 y4 = *reinterpret_cast<const float4 *>(y_rot + off);
+    float v0 = y4.x, v1 = y4.y, v2 = y4.z, v3 = y4.w;
+    fwht128_wave(v0, v1, v2, v3, lane);
+    v0 *= kInvSqrt128;
+    v1 *= kInvSqrt128;
+    v2 *= kInvSqrt128;
+    v3 *= kInvSqrt128;
+    if (sv != nullptr) {
+        const float4 sv4 = *reinterpret_cast<const float4 *>(sv + d_base);
+        v0 *= sv4.x;
+        v1 *= sv4.y;
+        v2 *= sv4.z;
+        v3 *= sv4.w;
+    }
+
+    float u0 = as_stored<T>(v0);
+    float u1 = as_stored<T>(v1);
+    float u2 = as_stored<T>(v2);
+    float u3 = as_stored<T>(v3);
+    if (extra_update != nullptr) {
+        u0 = as_stored<T>(u0 + load(extra_update, off + 0));
+        u1 = as_stored<T>(u1 + load(extra_update, off + 1));
+        u2 = as_stored<T>(u2 + load(extra_update, off + 2));
+        u3 = as_stored<T>(u3 + load(extra_update, off + 3));
+    }
+
+    for (int64_t s = 0; s < S; ++s) {
+        const float w = as_stored<T>(2.0f * sigmoid_f32(write_logit[s]));
+        const float r = as_stored<T>(1.0f - max_forget * sigmoid_f32(-retention_logit[s]));
+        const int64_t pos = (t * S + s) * D + d_base;
+        store(streams, pos + 0, r * load(streams, pos + 0) + w * u0);
+        store(streams, pos + 1, r * load(streams, pos + 1) + w * u1);
+        store(streams, pos + 2, r * load(streams, pos + 2) + w * u2);
+        store(streams, pos + 3, r * load(streams, pos + 3) + w * u3);
+    }
 }
 
 __launch_bounds__(32) __global__
@@ -1040,6 +1226,29 @@ void wide_residual_read_rmsnorm(const void *streams, const float *read_logit, co
     STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops launch");
 }
 
+void wide_residual_read_rmsnorm_fwht128_in_f16(const void *streams, const float *read_logit, const float *norm_w,
+                                               const float *su, void *out_act, uint16_t *out_rot_f16, int64_t T,
+                                               int64_t S, int64_t D, float eps, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    STRIX_CHECK(S >= 1 && D >= 1, "wide_residual_read_rmsnorm_fwht128_in_f16: invalid S/D");
+    if (S <= 4 && (D % 128) == 0 && D <= 4096) {
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL(wide_residual_read_rmsnorm_fwht128_in_f16_kernel<uint16_t>, dim3((unsigned)T), dim3(256),
+                               0, stream, static_cast<const uint16_t *>(streams), read_logit, norm_w, su,
+                               static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps);
+        } else {
+            hipLaunchKernelGGL(wide_residual_read_rmsnorm_fwht128_in_f16_kernel<float>, dim3((unsigned)T), dim3(256), 0,
+                               stream, static_cast<const float *>(streams), read_logit, norm_w, su,
+                               static_cast<float *>(out_act), out_rot_f16, T, S, D, eps);
+        }
+        STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops fused read_rot launch");
+    } else {
+        STRIX_CHECK(out_act != nullptr, "wide_residual_read_rmsnorm_fwht128_in_f16: fallback needs out_act");
+        wide_residual_read_rmsnorm(streams, read_logit, norm_w, out_act, T, S, D, eps, act, stream);
+        fwht128_in_f16(out_act, su, out_rot_f16, T, D, act, stream);
+    }
+}
+
 void wide_residual_write(void *streams, const void *update, const void *extra_update, const float *write_logit,
                          const float *retention_logit, float max_forget, int64_t T, int64_t S, int64_t D, Act act,
                          hipStream_t stream) {
@@ -1059,6 +1268,24 @@ void wide_residual_write(void *streams, const void *update, const void *extra_up
     STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops launch");
 }
 
+void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const float *sv, const void *extra_update,
+                                     const float *write_logit, const float *retention_logit, float max_forget,
+                                     int64_t T, int64_t S, int64_t D, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    STRIX_CHECK((D % 128) == 0 && S >= 1, "fwht128_out_wide_residual_write: invalid S/D");
+    const dim3 grid(static_cast<unsigned>(D / 128), static_cast<unsigned>(T));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(fwht128_out_wide_residual_write_kernel<uint16_t>, grid, dim3(32), 0, stream,
+                           static_cast<uint16_t *>(streams), y_rot, sv, static_cast<const uint16_t *>(extra_update),
+                           write_logit, retention_logit, max_forget, T, S, D);
+    } else {
+        hipLaunchKernelGGL(fwht128_out_wide_residual_write_kernel<float>, grid, dim3(32), 0, stream,
+                           static_cast<float *>(streams), y_rot, sv, static_cast<const float *>(extra_update),
+                           write_logit, retention_logit, max_forget, T, S, D);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops fused write launch");
+}
+
 void clamped_relu2(const void *x, void *out, int64_t N, float clamp_scale, Act act, hipStream_t stream) {
     if (N <= 0) return;
     const dim3 grid(static_cast<unsigned>((N + 255) / 256));
@@ -1070,6 +1297,22 @@ void clamped_relu2(const void *x, void *out, int64_t N, float clamp_scale, Act a
                            static_cast<float *>(out), N, clamp_scale);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops launch");
+}
+
+void fwht128_out_clamped_relu2_fwht128_in_f16(const float *y_rot, const float *sv, const float *next_su,
+                                              uint16_t *out_rot_f16, int64_t M, int64_t N, float clamp_scale, Act act,
+                                              hipStream_t stream) {
+    if (M <= 0 || N <= 0) return;
+    STRIX_CHECK((N % 128) == 0, "fwht128_out_clamped_relu2_fwht128_in_f16: N must be multiple of 128");
+    const dim3 grid(static_cast<unsigned>(N / 128), static_cast<unsigned>(M));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(fwht128_out_clamped_relu2_fwht128_in_f16_kernel<uint16_t>, grid, dim3(32), 0, stream, y_rot,
+                           sv, next_su, out_rot_f16, M, N, clamp_scale);
+    } else {
+        hipLaunchKernelGGL(fwht128_out_clamped_relu2_fwht128_in_f16_kernel<float>, grid, dim3(32), 0, stream, y_rot, sv,
+                           next_su, out_rot_f16, M, N, clamp_scale);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops fused relu2_rot launch");
 }
 
 void sigmoid_bias_router_topk(const float *logits, const float *bias, int32_t *topk_ids, float *topk_weights,
