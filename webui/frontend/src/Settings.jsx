@@ -1,4 +1,5 @@
 import ArrowDropDownRounded from '@mui/icons-material/ArrowDropDownRounded';
+import FolderOutlined from '@mui/icons-material/FolderOutlined';
 import RestartAltRounded from '@mui/icons-material/RestartAltRounded';
 import SearchOffRounded from '@mui/icons-material/SearchOffRounded';
 import TuneRounded from '@mui/icons-material/TuneRounded';
@@ -10,6 +11,8 @@ import Autocomplete from '@mui/material/Autocomplete';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import ButtonBase from '@mui/material/ButtonBase';
+import Checkbox from '@mui/material/Checkbox';
+import Divider from '@mui/material/Divider';
 import IconButton from '@mui/material/IconButton';
 import InputAdornment from '@mui/material/InputAdornment';
 import MenuItem from '@mui/material/MenuItem';
@@ -27,6 +30,39 @@ import { api, count, missingFiles, profileUrl } from './util.js';
 
 const isNumber = (option) => option.kind === 'int' || option.kind === 'number';
 const range = (option) => option.lo != null && option.hi != null && `${count(option.lo)} – ${count(option.hi)}`;
+
+const VOCAB_BLOCKS = [
+  { id: 'en', label: 'English / code (base)' },
+  { id: 'eu', label: 'European' },
+  { id: 'ru', label: 'Cyrillic' },
+  { id: 'zh', label: 'Chinese' },
+  { id: 'ja', label: 'Japanese' },
+  { id: 'ko', label: 'Korean' },
+  { id: 'ar', label: 'Arabic / Persian' },
+  { id: 'other', label: 'Other scripts' },
+];
+const VOCAB_ORDER = new Map(VOCAB_BLOCKS.map((b, i) => [b.id, i]));
+const VOCAB_ALIASES = { cyrillic: 'ru', cn: 'zh', jp: 'ja', kr: 'ko', fa: 'ar' };
+
+function parseVocabFilter(raw) {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (!s || s === 'all') return ['all'];
+  const picked = new Set(['en']);
+  for (const part of s.split('+')) {
+    const t = VOCAB_ALIASES[part.trim()] ?? part.trim();
+    if (t === 'all') return ['all'];
+    if (VOCAB_ORDER.has(t)) picked.add(t);
+  }
+  return [...picked].sort((a, b) => VOCAB_ORDER.get(a) - VOCAB_ORDER.get(b));
+}
+
+function nextVocabFilter(prev, nextArr) {
+  if (!prev.includes('all') && nextArr.includes('all')) return 'all';
+  const picked = new Set(nextArr.filter((t) => t !== 'all' && VOCAB_ORDER.has(t)));
+  if (picked.size === 0) return 'en';
+  picked.add('en');
+  return [...picked].sort((a, b) => VOCAB_ORDER.get(a) - VOCAB_ORDER.get(b)).join('+');
+}
 
 function splitTopLevel(text) {
   const parts = [];
@@ -227,6 +263,95 @@ function Option({ id, option, value, changed, paths, onChange }) {
           sx={{ ml: 0.5 }}
         />
       </Box>
+    );
+  }
+
+  if (option.name === 'mtp-vocab-filter') {
+    const selected = parseVocabFilter(value ?? option.default);
+    const allSelected = selected.includes('all');
+    return (
+      <TextField
+        select
+        id={id}
+        fullWidth
+        label={label}
+        value={selected}
+        onChange={(e) => onChange(nextVocabFilter(selected, e.target.value))}
+        sx={{
+          '& .MuiSelect-select': {
+            pr: '8px !important',
+            fontFamily: mono,
+            fontSize: '0.875rem',
+            color: unset ? 'md.onSurfaceVariant' : 'inherit',
+          },
+          '& .MuiSelect-select ~ .MuiInputAdornment-root': {
+            position: 'static',
+            transform: 'none',
+            right: 'auto',
+          },
+          ...(changed && {
+            '& .MuiOutlinedInput-notchedOutline': { borderColor: (t) => t.vars.palette.md.primary, borderWidth: 2 },
+            '& .MuiInputLabel-root': { color: 'md.primary', fontWeight: 700 },
+            '& .MuiOutlinedInput-notchedOutline legend': { fontWeight: 700 },
+          }),
+        }}
+        slotProps={{
+          inputLabel: { shrink: true },
+          select: {
+            multiple: true,
+            open: selectOpen,
+            onOpen: () => setSelectOpen(true),
+            onClose: () => setSelectOpen(false),
+            IconComponent: () => null,
+            renderValue: (vals) => {
+              const text = vals.join('+');
+              return unset ? `${text} (default)` : text;
+            },
+          },
+          input: {
+            notched: true,
+            sx: { pr: '6px !important' },
+            endAdornment: (
+              <InputAdornment position="end" sx={{ ml: 0.5 }}>
+                <IconButton
+                  size="small"
+                  aria-label={`Open ${option.name} options`}
+                  tabIndex={-1}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setSelectOpen((v) => !v);
+                  }}
+                  sx={{ width: 28, height: 28 }}
+                >
+                  <ArrowDropDownRounded
+                    sx={{ fontSize: 20, transform: selectOpen ? 'rotate(180deg)' : 'none', transition: 'transform 150ms' }}
+                  />
+                </IconButton>
+                {tools}
+              </InputAdornment>
+            ),
+          },
+        }}
+      >
+        <MenuItem value="all" dense>
+          <Checkbox size="small" checked={allSelected} sx={{ p: 0.5, mr: 1 }} />
+          <Typography variant="body2" sx={{ fontFamily: mono, fontWeight: 600, mr: 1 }}>all</Typography>
+          <Typography variant="caption" color="md.onSurfaceVariant">Full vocab</Typography>
+        </MenuItem>
+        <Divider sx={{ my: 0.5 }} />
+        {VOCAB_BLOCKS.map((b) => (
+          <MenuItem key={b.id} value={b.id} dense>
+            <Checkbox
+              size="small"
+              checked={!allSelected && selected.includes(b.id)}
+              disabled={!allSelected && b.id === 'en'}
+              sx={{ p: 0.5, mr: 1 }}
+            />
+            <Typography variant="body2" sx={{ fontFamily: mono, fontWeight: 600, minWidth: 52 }}>{b.id}</Typography>
+            <Typography variant="caption" color="md.onSurfaceVariant">{b.label}</Typography>
+          </MenuItem>
+        ))}
+      </TextField>
     );
   }
 
@@ -541,7 +666,9 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
     setSavedSince(undefined);
     const next = value === '' ? null : value;
     const original = doc.values[option.name] ?? null;
-    const same = next === original || (original === null && (option.kind === 'onoff' || option.choices?.length > 0) && next === option.default);
+    const same =
+      next === original ||
+      (original === null && (option.kind === 'onoff' || option.choices?.length > 0 || option.name === 'mtp-vocab-filter') && next === option.default);
     setChanges((current) => {
       const { [option.name]: _, ...rest } = current;
       return same ? rest : { ...rest, [option.name]: next };
@@ -791,7 +918,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
   );
 }
 
-export default function Settings({ active, data, offline, selected, onSelect, ...rest }) {
+export default function Settings({ active, data, offline, selected, onSelect, scanDirsCount = 0, pathsVersion = 0, onOpenSetup, ...rest }) {
   const [schema, setSchema] = useState(null);
   const [schemaError, setSchemaError] = useState(null);
   const [paths, setPaths] = useState({});
@@ -822,7 +949,7 @@ export default function Settings({ active, data, offline, selected, onSelect, ..
   useEffect(() => {
     if (!active || offline) return;
     api('/api/paths').then(setPaths, () => {});
-  }, [active, offline]);
+  }, [active, offline, pathsVersion]);
 
   const unsaved = names.some((n) => dirty[n]);
   useEffect(() => {
@@ -858,6 +985,28 @@ export default function Settings({ active, data, offline, selected, onSelect, ..
           </TextField>
         )}
         <Box ref={setToolbar} sx={{ display: 'contents' }} />
+        {onOpenSetup && (
+          <Box sx={{ display: 'flex', gap: 1, ml: { md: 'auto' } }}>
+            <Button
+              size="small"
+              variant="outlined"
+              startIcon={<FolderOutlined />}
+              onClick={() => onOpenSetup(1)}
+              sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
+            >
+              Scan folders ({scanDirsCount || 1})
+            </Button>
+            <Button
+              size="small"
+              variant="text"
+              startIcon={<RestartAltRounded />}
+              onClick={() => onOpenSetup(0)}
+              sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
+            >
+              Repeat setup
+            </Button>
+          </Box>
+        )}
       </Box>
 
       {!data && <Skeleton variant="rounded" height={360} />}

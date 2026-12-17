@@ -153,6 +153,18 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, map[string]any{"groups": groups}, err
 	case get && path == "/api/paths":
 		return http.StatusOK, a.paths(), nil
+	case get && path == "/api/webui/config":
+		return http.StatusOK, a.webuiConfigResponse(), nil
+	case r.Method == http.MethodPut && path == "/api/webui/config":
+		var body struct {
+			SetupDone *bool     `json:"setup_done"`
+			ScanDirs  *[]string `json:"scan_dirs"`
+		}
+		if err := readJSON(r, &body); err != nil {
+			return 0, nil, err
+		}
+		res, err := a.saveWebuiConfig(body.SetupDone, body.ScanDirs)
+		return http.StatusOK, res, err
 	case get && path == "/api/metrics":
 		return http.StatusOK, a.metrics(), nil
 	case get && path == "/api/metrics/history":
