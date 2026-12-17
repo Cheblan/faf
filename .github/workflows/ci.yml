@@ -1,0 +1,236 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: faf-pr
+    outputs:
+      host_tests: ${{ steps.filter.outputs.host_tests }}
+      hip_build: ${{ steps.filter.outputs.hip_build }}
+      webui_go: ${{ steps.filter.outputs.webui_go }}
+      webui_frontend: ${{ steps.filter.outputs.webui_frontend }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          host_tests=false
+          hip_build=false
+          webui_go=false
+          webui_frontend=false
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            files=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...HEAD")
+          else
+            before="${{ github.event.before }}"
+            if [[ "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              host_tests=true
+              hip_build=true
+              webui_go=true
+              webui_frontend=true
+              files=""
+            else
+              files=$(git diff --name-only "$before" "${{ github.sha }}")
+            fi
+          fi
+
+          while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            case "$f" in
+              .github/workflows/ci.yml|CMakeLists.txt|CMakePresets.json)
+                host_tests=true
+                hip_build=true
+                webui_go=true
+                ;;
+              common/*|formats/*|serve/*)
+                host_tests=true
+                hip_build=true
+                ;;
+              kernels/*|runtime/*)
+                hip_build=true
+                ;;
+              tools/test_*.cpp)
+                host_tests=true
+                hip_build=true
+                ;;
+              tools/*)
+                hip_build=true
+                ;;
+              webui/frontend/*)
+                webui_frontend=true
+                ;;
+              webui/*)
+                webui_go=true
+                ;;
+              docs/CONFIGURATION.md|deploy/*.conf)
+                webui_go=true
+                ;;
+            esac
+            if [[ "$f" == serve/server_config.* ]]; then
+              webui_go=true
+            fi
+          done <<< "$files"
+
+          {
+            echo "host_tests=$host_tests"
+            echo "hip_build=$hip_build"
+            echo "webui_go=$webui_go"
+            echo "webui_frontend=$webui_frontend"
+          } >> "$GITHUB_OUTPUT"
+
+  host-tests:
+    needs: [changes]
+    if: needs.changes.outputs.host_tests == 'true'
+    runs-on: faf-pr
+    env:
+      CCACHE_DIR: /tmp/ccache
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build host tests
+        run: |
+          if [[ -n "${FAF_CCACHE_URL:-}" ]]; then
+            if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+              export CCACHE_REMOTE_STORAGE="${FAF_CCACHE_URL}"
+            else
+              export CCACHE_REMOTE_STORAGE="${FAF_CCACHE_URL}|read-only"
+            fi
+          fi
+          cmake --preset prod \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/prod --target \
+            test_log \
+            test_server_config \
+            test_chat_template \
+            test_responses_api \
+            test_messages_api \
+            test_anthropic_api \
+            test_vocab_filter \
+            test_prompt_cache \
+            test_arbiter_prefill \
+            test_think_nudge \
+            test_suffix_draft \
+            test_online_mtp_lut \
+            test_leviathan_sampler \
+            test_kv_eviction \
+            -j"$(nproc)"
+      - name: Run standalone host tests
+        run: |
+          set -euo pipefail
+          for t in \
+            test_log \
+            test_server_config \
+            test_chat_template \
+            test_responses_api \
+            test_messages_api \
+            test_anthropic_api \
+            test_vocab_filter \
+            test_prompt_cache \
+            test_arbiter_prefill \
+            test_think_nudge \
+            test_suffix_draft \
+            test_online_mtp_lut \
+            test_leviathan_sampler \
+            test_kv_eviction; do
+            echo "=== Running $t ==="
+            "./build/prod/$t"
+          done
+
+  hip-build-audit:
+    needs: [changes]
+    if: needs.changes.outputs.hip_build == 'true'
+    runs-on: faf-pr
+    env:
+      CCACHE_DIR: /tmp/ccache
+    steps:
+      - uses: actions/checkout@v4
+      - name: Print runner toolchain metadata
+        run: cat /etc/fastasfuck-toolchain.json || true
+      - name: Configure and build fastasfuck_server + tools (gfx1151)
+        run: |
+          if [[ -n "${FAF_CCACHE_URL:-}" ]]; then
+            if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+              export CCACHE_REMOTE_STORAGE="${FAF_CCACHE_URL}"
+            else
+              export CCACHE_REMOTE_STORAGE="${FAF_CCACHE_URL}|read-only"
+            fi
+          fi
+          cmake --preset prod \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/prod --target fastasfuck_server tools -j"$(nproc)"
+      - name: Audit HIP kernels (0 spills required)
+        run: |
+          python3 tools/audit_kernels.py build/prod/fastasfuck_server --max-spills 0
+          ccache -s
+
+  webui-go:
+    needs: [changes]
+    if: needs.changes.outputs.webui_go == 'true'
+    runs-on: faf-pr
+    steps:
+      - uses: actions/checkout@v4
+      - name: Go vet and race tests (offline)
+        working-directory: webui
+        env:
+          GOPROXY: off
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+  webui-frontend:
+    needs: [changes]
+    if: needs.changes.outputs.webui_frontend == 'true'
+    runs-on: faf-pr
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check baked npm cache freshness
+        working-directory: webui/frontend
+        run: |
+          cat /etc/fastasfuck-toolchain.json || true
+          baked=$(python3 -c 'import json; print(json.load(open("/etc/fastasfuck-toolchain.json")).get("package_lock_sha256",""))' 2>/dev/null || true)
+          actual=$(sha256sum package-lock.json | awk '{print $1}')
+          if [[ -n "$baked" && "$baked" != "$actual" ]]; then
+            echo "::warning::package-lock.json ($actual) differs from runner image ($baked); rebuild toolchain image on main if new npm packages were added."
+          fi
+      - name: Install and build frontend (offline)
+        working-directory: webui/frontend
+        run: |
+          npm ci --offline
+          npm run build
+
+  ci-gate:
+    needs: [changes, host-tests, hip-build-audit, webui-go, webui-frontend]
+    if: always()
+    runs-on: faf-pr
+    steps:
+      - name: Check all triggered jobs
+        run: |
+          set -euo pipefail
+          for res in \
+            "${{ needs.changes.result }}" \
+            "${{ needs.host-tests.result }}" \
+            "${{ needs.hip-build-audit.result }}" \
+            "${{ needs.webui-go.result }}" \
+            "${{ needs.webui-frontend.result }}"; do
+            if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
+              echo "CI gate failed: upstream job result=$res"
+              exit 1
+            fi
+          done
+          echo "CI gate passed."

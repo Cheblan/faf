@@ -1,0 +1,168 @@
+name: CI Runner Toolchain
+
+on:
+  workflow_call:
+    outputs:
+      base_exists:
+        description: "Whether :base existed or was pushed"
+        value: ${{ jobs.ensure-images.outputs.base_exists }}
+      builder_exists:
+        description: "Whether :builder existed or was pushed"
+        value: ${{ jobs.ensure-images.outputs.builder_exists }}
+      toolchain_hash:
+        description: "Computed toolchain fingerprint"
+        value: ${{ jobs.ensure-images.outputs.toolchain_hash }}
+      rebuilt:
+        description: "Whether images were rebuilt in this run"
+        value: ${{ jobs.ensure-images.outputs.rebuilt }}
+  schedule:
+    - cron: '0 2 * * *'
+  push:
+    branches:
+      - main
+      - feat/ci-pipeline
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force rebuild even if :base and :builder exist with matching fingerprint'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: toolchain-image
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/cheblan/fastasfuck-ci-runner
+
+jobs:
+  ensure-images:
+    if: github.event_name != 'pull_request'
+    runs-on: faf-release
+    outputs:
+      base_exists: ${{ steps.result.outputs.base_exists }}
+      builder_exists: ${{ steps.result.outputs.builder_exists }}
+      toolchain_hash: ${{ steps.fp.outputs.toolchain_hash }}
+      rebuilt: ${{ steps.result.outputs.rebuilt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check registry existence and toolchain freshness
+        id: fp
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 packaging/ci-runner/fingerprint.py \
+            --image "${{ env.IMAGE_NAME }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Decide toolchain action
+        id: plan
+        run: |
+          set -euo pipefail
+          needs_build="${{ steps.fp.outputs.needs_build }}"
+          force="${{ inputs.force_rebuild }}"
+          action="skip"
+
+          if [[ "$force" == "true" || "$needs_build" == "true" ]]; then
+            action="build_and_push"
+          fi
+
+          echo "action=$action"
+          echo "action=$action" >> "$GITHUB_OUTPUT"
+
+      - name: Validate :base and :builder via rootless BuildKit (--target validate)
+        if: steps.plan.outputs.action != 'skip'
+        run: |
+          set -euo pipefail
+          export BUILDKIT_HOST="${BUILDKIT_HOST:-tcp://127.0.0.1:1234}"
+          for i in $(seq 1 15); do
+            if buildctl debug workers >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          buildctl build \
+            --frontend dockerfile.v0 \
+            --local context=. \
+            --local dockerfile=packaging/ci-runner \
+            --opt filename=Containerfile \
+            --opt target=validate \
+            --opt build-arg:TOOLCHAIN_HASH="${{ steps.fp.outputs.toolchain_hash }}" \
+            --opt build-arg:NFPM_VERSION="${{ steps.fp.outputs.nfpm_version }}" \
+            --export-cache type=local,dest=/tmp/bk-cache,mode=max
+
+      - name: Push :base and :builder to GHCR
+        if: steps.plan.outputs.action == 'build_and_push'
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export BUILDKIT_HOST="${BUILDKIT_HOST:-tcp://127.0.0.1:1234}"
+          mkdir -p "$HOME/.docker"
+          auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$GITHUB_TOKEN" | base64 -w0)
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' "$auth" > "$HOME/.docker/config.json"
+          chmod 0600 "$HOME/.docker/config.json"
+          trap 'rm -rf "$HOME/.docker/config.json" /tmp/bk-cache' EXIT
+
+          buildctl build \
+            --frontend dockerfile.v0 \
+            --local context=. \
+            --local dockerfile=packaging/ci-runner \
+            --opt filename=Containerfile \
+            --opt target=base \
+            --opt build-arg:TOOLCHAIN_HASH="${{ steps.fp.outputs.toolchain_hash }}" \
+            --import-cache type=local,src=/tmp/bk-cache \
+            --output type=image,name=${{ env.IMAGE_NAME }}:base,push=true
+
+          buildctl build \
+            --frontend dockerfile.v0 \
+            --local context=. \
+            --local dockerfile=packaging/ci-runner \
+            --opt filename=Containerfile \
+            --opt target=builder \
+            --opt build-arg:TOOLCHAIN_HASH="${{ steps.fp.outputs.toolchain_hash }}" \
+            --opt build-arg:NFPM_VERSION="${{ steps.fp.outputs.nfpm_version }}" \
+            --import-cache type=local,src=/tmp/bk-cache \
+            --output type=image,name=${{ env.IMAGE_NAME }}:builder,push=true
+
+      - name: Check anonymous GHCR pull visibility
+        if: steps.plan.outputs.action == 'build_and_push'
+        run: |
+          set -euo pipefail
+          repo_lc=$(printf '%s' "${{ github.repository_owner }}/fastasfuck-ci-runner" | tr '[:upper:]' '[:lower:]')
+          tok=$(curl -fsSL "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo_lc}:pull" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+          code="000"
+          if [[ -n "$tok" ]]; then
+            code=$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${tok}" \
+              -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/${repo_lc}/manifests/builder" || true)
+          fi
+          echo "Anonymous GHCR manifest check HTTP status: $code"
+          if [[ "$code" != "200" ]]; then
+            echo "::warning::ghcr.io/${repo_lc} is not anonymously readable (HTTP ${code}). Switch package visibility to Public in GitHub Package Settings or configure imagePullSecrets on runners."
+          fi
+
+      - name: Record outputs
+        id: result
+        run: |
+          if [[ "${{ steps.plan.outputs.action }}" == "build_and_push" ]]; then
+            echo "base_exists=true" >> "$GITHUB_OUTPUT"
+            echo "builder_exists=true" >> "$GITHUB_OUTPUT"
+            echo "rebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "base_exists=${{ steps.fp.outputs.base_exists }}" >> "$GITHUB_OUTPUT"
+            echo "builder_exists=${{ steps.fp.outputs.builder_exists }}" >> "$GITHUB_OUTPUT"
+            echo "rebuilt=false" >> "$GITHUB_OUTPUT"
+          fi

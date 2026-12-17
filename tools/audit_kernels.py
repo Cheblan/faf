@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
+import argparse
 import subprocess
 import os
 import sys
 import re
 import tempfile
 
-def audit_binary(bin_path):
+def audit_binary(bin_path, max_spills=None):
     if not os.path.exists(bin_path):
         print(f"ERROR: binary not found: {bin_path}")
         sys.exit(1)
@@ -114,6 +115,15 @@ def audit_binary(bin_path):
             for cat, name, v, s, p in spilled_kernels:
                 print(f"[{cat}] VGPR: {v:>3} | Spill: {s:>2} | Private: {p:>3} B | {name[:75]}")
 
+        if max_spills is not None and len(spilled_kernels) > max_spills:
+            print(f"\nFAIL: found {len(spilled_kernels)} spilled kernels (max allowed: {max_spills})")
+            sys.exit(1)
+
 if __name__ == "__main__":
-    target_bin = sys.argv[1] if len(sys.argv) > 1 else "/home/cheblan/fastasfuck/build/strix/fastasfuck_server"
-    audit_binary(target_bin)
+    parser = argparse.ArgumentParser(description="Audit compiled gfx1151 HIP kernels for VGPR usage and spills.")
+    parser.add_argument("binary", nargs="?", default="/home/cheblan/fastasfuck/build/strix/fastasfuck_server",
+                        help="Path to ELF binary containing .hip_fatbin")
+    parser.add_argument("--max-spills", type=int, default=None,
+                        help="Fail with exit code 1 if spilled kernel count exceeds this threshold")
+    args = parser.parse_args()
+    audit_binary(args.binary, max_spills=args.max_spills)
