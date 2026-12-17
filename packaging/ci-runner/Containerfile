@@ -1,0 +1,202 @@
+FROM ghcr.io/actions/actions-runner:latest AS runner-src
+
+# --- Target 1: :base (minimal Arch + HIP runtime for release containers) ---
+FROM docker.io/archlinux:base AS base
+
+ARG TOOLCHAIN_HASH=dev
+
+RUN printf 'Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist && \
+    sed -i 's/^#ParallelDownloads/ParallelDownloads/' /etc/pacman.conf && \
+    pacman -Syu --noconfirm --overwrite '*' && \
+    pacman -S --noconfirm --needed --overwrite '*' \
+        hip-runtime-amd \
+        hsa-rocr \
+        comgr \
+        libdrm \
+        numactl \
+        zstd \
+        zlib \
+        ca-certificates && \
+    rm -rf /var/cache/pacman/pkg/* /var/lib/pacman/sync/* /tmp/*
+
+RUN python3 - <<'EOF'
+import json, os, subprocess
+pkgs = ["glibc", "gcc-libs", "hip-runtime-amd", "hsa-rocr", "comgr", "rocm-llvm", "libdrm", "numactl", "zstd", "zlib"]
+versions = {}
+for p in pkgs:
+    out = subprocess.check_output(["pacman", "-Q", p], text=True).strip().split()
+    versions[out[0]] = out[1]
+meta = {
+    "role": "base",
+    "toolchain_hash": os.environ["TOOLCHAIN_HASH"],
+    "arch_packages": versions,
+}
+with open("/etc/fastasfuck-toolchain.json", "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2, sort_keys=True)
+    f.write("\n")
+EOF
+
+LABEL io.fastasfuck.toolchain_hash="${TOOLCHAIN_HASH}" \
+      io.fastasfuck.role="base" \
+      org.opencontainers.image.source="https://github.com/Cheblan/fastasfuck"
+
+# --- Target 2: :builder (full CI runner + build/packaging toolchain + offline caches) ---
+FROM base AS builder
+
+ARG NFPM_VERSION=2.49.2
+ARG TOOLCHAIN_HASH=dev
+
+RUN pacman -Sy --noconfirm --needed \
+        base-devel \
+        rocm-llvm \
+        rocm-device-libs \
+        cmake \
+        ninja \
+        ccache \
+        go \
+        nodejs \
+        npm \
+        python \
+        patchelf \
+        git \
+        jq \
+        curl \
+        icu \
+        krb5 \
+        openssl \
+        tar \
+        gzip \
+        createrepo_c \
+        dpkg \
+        rpm-tools && \
+    rm -rf /var/cache/pacman/pkg/* /var/lib/pacman/sync/*
+
+RUN curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+    | tar -xz -C /usr/local/bin nfpm && \
+    chmod 0755 /usr/local/bin/nfpm
+
+RUN groupadd -g 1001 runner && \
+    useradd -m -u 1001 -g 1001 -s /bin/bash runner
+
+COPY --from=runner-src --chown=1001:1001 /home/runner /home/runner
+
+# Pre-bake Go modules and npm tarball cache so PR jobs run completely offline.
+RUN mkdir -p /opt/ci-cache/gomod /opt/ci-cache/npm && \
+    chown -R 1001:1001 /opt/ci-cache
+COPY webui/go.mo[d] webui/go.su[m] /tmp/bake-go/
+RUN cd /tmp/bake-go && \
+    GOMODCACHE=/opt/ci-cache/gomod go mod download && \
+    rm -rf /tmp/bake-go
+
+COPY webui/frontend/package.json webui/frontend/package-lock.json /tmp/bake-npm/
+RUN cd /tmp/bake-npm && \
+    npm ci --cache /opt/ci-cache/npm --no-audit --no-fund && \
+    sha256sum package-lock.json | awk '{print $1}' > /opt/ci-cache/package-lock.sha256 && \
+    rm -rf /tmp/bake-npm && \
+    chown -R 1001:1001 /opt/ci-cache && \
+    chmod -R a+rX /opt/ci-cache
+
+RUN python3 - <<'EOF'
+import json, os, subprocess
+pkgs = [
+    "glibc", "gcc-libs", "rocm-llvm", "hip-runtime-amd", "hsa-rocr",
+    "comgr", "rocm-device-libs", "go", "nodejs", "cmake", "ninja",
+    "ccache", "patchelf",
+]
+versions = {}
+for p in pkgs:
+    out = subprocess.check_output(["pacman", "-Q", p], text=True).strip().split()
+    versions[out[0]] = out[1]
+runner_ver = subprocess.check_output(["/home/runner/bin/Runner.Listener", "--version"], text=True).strip()
+with open("/opt/ci-cache/package-lock.sha256", encoding="utf-8") as f:
+    lock_sha = f.read().strip()
+meta = {
+    "role": "builder",
+    "toolchain_hash": os.environ["TOOLCHAIN_HASH"],
+    "nfpm_version": os.environ["NFPM_VERSION"],
+    "runner_version": runner_ver,
+    "package_lock_sha256": lock_sha,
+    "arch_packages": versions,
+}
+with open("/etc/fastasfuck-toolchain.json", "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2, sort_keys=True)
+    f.write("\n")
+EOF
+RUN rm -rf /home/runner/_diag
+
+ENV STRIX_ROCM_ROOT=/opt/rocm \
+    PATH=/opt/rocm/lib/llvm/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    GOMODCACHE=/opt/ci-cache/gomod \
+    NPM_CONFIG_CACHE=/opt/ci-cache/npm \
+    DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false
+
+LABEL io.fastasfuck.toolchain_hash="${TOOLCHAIN_HASH}" \
+      io.fastasfuck.role="builder" \
+      org.opencontainers.image.source="https://github.com/Cheblan/fastasfuck"
+
+USER 1001
+WORKDIR /home/runner
+
+# --- Target 3: validate-build (fast ~10s builder + synthetic gfx1151 HIP canary) ---
+FROM builder AS validate-build
+
+USER root
+RUN pacman -Q rocm-llvm hip-runtime-amd hsa-rocr comgr rocm-device-libs gcc cmake ninja ccache go nodejs npm patchelf createrepo_c dpkg rpm-tools && \
+    pacman -Qk rocm-llvm hip-runtime-amd hsa-rocr comgr rocm-device-libs gcc cmake ninja ccache go nodejs npm patchelf createrepo_c dpkg rpm-tools
+
+USER 1001
+RUN /home/runner/bin/Runner.Listener --version && \
+    nfpm --version | head -n 1 && \
+    cmake --version | head -n 1 && \
+    ninja --version && \
+    ccache --version | head -n 1 && \
+    go version && \
+    node --version && \
+    npm --version && \
+    patchelf --version && \
+    test -d /opt/ci-cache/gomod && \
+    test -n "$(ls -A /opt/ci-cache/npm)"
+
+RUN cat <<'EOF' > /tmp/hip_canary.hip
+#include <hip/hip_runtime.h>
+#include <cstdio>
+#include <cstdint>
+
+typedef _Float16 half16 __attribute__((ext_vector_type(16)));
+typedef float float8 __attribute__((ext_vector_type(8)));
+
+__global__ void gfx1151_canary(const _Float16 *in, float *out, const uint32_t *u, uint32_t sel) {
+    half16 va = {};
+    float8 vc = {};
+    va[0] = in[threadIdx.x];
+    vc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, va, vc);
+    uint32_t p = __builtin_amdgcn_perm(u[threadIdx.x], u[threadIdx.x + 1], sel);
+    uint32_t pl = __builtin_amdgcn_permlanex16(p, p, 0x76543210u, 0xfedcba98u, true, false);
+    if (threadIdx.x < 32) {
+        out[threadIdx.x] = vc[0] + (float)pl;
+    }
+}
+
+int main() {
+    int ver = 0;
+    hipError_t err = hipRuntimeGetVersion(&ver);
+    std::printf("hipRuntimeGetVersion=%d err=%d\n", ver, (int)err);
+    return (err == hipSuccess && ver > 0) ? 0 : 1;
+}
+EOF
+
+RUN /opt/rocm/lib/llvm/bin/clang++ -x hip --offload-arch=gfx1151 --cuda-device-only -O3 -S \
+        /tmp/hip_canary.hip -o /tmp/hip_canary.s && \
+    for insn in v_wmma_f32_16x16x16_f16 v_perm_b32 v_permlanex16_b32; do \
+        grep -q "$insn" /tmp/hip_canary.s || { echo "FAIL: missing $insn"; exit 1; }; \
+    done && \
+    hipcc -O3 --offload-arch=gfx1151 -Wl,-rpath,/opt/rocm/lib /tmp/hip_canary.hip -o /tmp/hip_canary
+
+# --- Target 4: validate (:base runtime + ABI compatibility check without GPU) ---
+FROM base AS validate
+
+COPY --from=validate-build /tmp/hip_canary /tmp/hip_canary
+RUN pacman -Qk hip-runtime-amd hsa-rocr comgr libdrm numactl zstd zlib ca-certificates && \
+    LD_LIBRARY_PATH="" ldd /tmp/hip_canary /opt/rocm/lib/libamdhip64.so /opt/rocm/lib/libamd_comgr.so | tee /tmp/ldd.txt && \
+    if grep -q "not found" /tmp/ldd.txt; then echo "FAIL: missing library in :base"; exit 1; fi && \
+    LD_LIBRARY_PATH="" /tmp/hip_canary --abi-smoke

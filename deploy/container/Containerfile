@@ -27,21 +27,13 @@
 #   - Override config cleanly by mounting your own overlay conf and chaining --config:
 #     --config /opt/fastasfuck/fastasfuck-server.conf --config /etc/fastasfuck/my.conf
 
+ARG BUILDER_IMAGE=ghcr.io/cheblan/fastasfuck-ci-runner:builder
+ARG BASE_IMAGE=ghcr.io/cheblan/fastasfuck-ci-runner:base
+
 # --- Stage 1: Build ---
-FROM docker.io/archlinux:base-devel AS build
+FROM ${BUILDER_IMAGE} AS build
 
-# Configure fast mirrors and parallel downloads
-RUN printf 'Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch\nServer = https://wan.metrosg.ru/archlinux/$repo/os/$arch\nServer = https://mirror.truenetwork.ru/archlinux/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist && \
-    sed -i 's/^#ParallelDownloads/ParallelDownloads/' /etc/pacman.conf && \
-    pacman -Sy --noconfirm && \
-    pacman -S --noconfirm --needed \
-        hip-runtime-amd \
-        rocm-llvm \
-        cmake \
-        ninja \
-        git && \
-    pacman -Scc --noconfirm
-
+USER root
 COPY . /src
 WORKDIR /src
 
@@ -61,15 +53,7 @@ RUN mkdir -p /opt/fastasfuck/bin /opt/fastasfuck/share && \
     cp LICENSE THIRD_PARTY.md /opt/fastasfuck/share/
 
 # --- Stage 2: Runtime ---
-FROM docker.io/archlinux:base AS runtime
-
-# Configure fast mirrors and install ONLY runtime HIP stack (hip-runtime-amd) - NO bloated rocblas / miopen
-RUN printf 'Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch\nServer = https://wan.metrosg.ru/archlinux/$repo/os/$arch\nServer = https://mirror.truenetwork.ru/archlinux/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist && \
-    sed -i 's/^#ParallelDownloads/ParallelDownloads/' /etc/pacman.conf && \
-    pacman -Syu --noconfirm --overwrite '*' && \
-    pacman -S --noconfirm --needed --overwrite '*' \
-        hip-runtime-amd && \
-    rm -rf /var/cache/pacman/pkg/* /var/lib/pacman/sync/* /tmp/*
+FROM ${BASE_IMAGE} AS runtime
 
 COPY --from=build /opt/fastasfuck /opt/fastasfuck
 
