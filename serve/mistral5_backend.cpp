@@ -10,7 +10,7 @@ namespace strix {
 Mistral5Backend::Mistral5Backend(const Mistral5Model &model, int64_t capacity, int64_t chunk, bool use_mtp,
                                  int64_t n_seqs)
     : model_(model), n_seqs_(n_seqs), mtp_(use_mtp && model.has_mtp()) {
-    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_);
+    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_);
     snapshots_.resize(static_cast<size_t>(n_seqs_));
     snap_valid_.resize(static_cast<size_t>(n_seqs_));
     verify_ids_per_seq_.resize(static_cast<size_t>(n_seqs_));

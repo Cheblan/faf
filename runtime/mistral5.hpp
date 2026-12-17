@@ -180,7 +180,8 @@ struct Mistral5Snapshot {
 
 class Mistral5Session {
 public:
-    Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs = 1);
+    Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs = 1,
+                    bool use_mtp = true);
     ~Mistral5Session();
     Mistral5Session(const Mistral5Session &) = delete;
     Mistral5Session &operator=(const Mistral5Session &) = delete;
@@ -276,6 +277,7 @@ private:
 
     const Mistral5Model &model_;
     int64_t cap_ = 0, max_chunk_ = 0, n_seqs_ = 1, elem_bytes_ = 2;
+    bool use_mtp_ = false;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     hipStream_t stream_ = nullptr;
     std::vector<SeqState> seqs_;

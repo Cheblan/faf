@@ -89,7 +89,7 @@ void gdp_gates_kernel(const T *__restrict__ decay_beta, int64_t db_ts, const flo
 // PerToken Householder-3 GDP recurrence:
 // Grid: (Hv, Dv / 2), Block: 32 (1 Wave32). Each lane holds 4 rows of Dk=128 across 2 columns of Dv.
 template <typename T>
-__launch_bounds__(32) __global__
+__launch_bounds__(32) STRIX_CUMODE __global__
 void gdp_per_token_kernel(const T *__restrict__ qkv, int64_t C, const float *__restrict__ beta,
                           const float *__restrict__ g, int64_t T_len, int64_t Hk, int64_t Dk, int64_t Hv, int64_t Dv,
                           int64_t nh, const float *__restrict__ state_in, float *__restrict__ state_out,
@@ -105,14 +105,21 @@ void gdp_per_token_kernel(const T *__restrict__ qkv, int64_t C, const float *__r
     const int64_t k_off = Hk * Dk;
     const int64_t v_off = k_off + Hk * nh * Dk;
 
-    const int64_t s_base = h * Dk * Dv;
+    const int64_t s_base = h * Dv * Dk;
     float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (!reset_state && state_in != nullptr) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            s0[i] = state_in[s_base + (d0 + i) * Dv + v0];
-            if (v1 < Dv) s1[i] = state_in[s_base + (d0 + i) * Dv + v1];
+        const float4 f0 = *reinterpret_cast<const float4 *>(state_in + s_base + v0 * Dk + d0);
+        s0[0] = f0.x;
+        s0[1] = f0.y;
+        s0[2] = f0.z;
+        s0[3] = f0.w;
+        if (v1 < Dv) {
+            const float4 f1 = *reinterpret_cast<const float4 *>(state_in + s_base + v1 * Dk + d0);
+            s1[0] = f1.x;
+            s1[1] = f1.y;
+            s1[2] = f1.z;
+            s1[3] = f1.w;
         }
     }
 
@@ -185,10 +192,9 @@ void gdp_per_token_kernel(const T *__restrict__ qkv, int64_t C, const float *__r
     }
 
     if (state_out != nullptr) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            state_out[s_base + (d0 + i) * Dv + v0] = s0[i];
-            if (v1 < Dv) state_out[s_base + (d0 + i) * Dv + v1] = s1[i];
+        *reinterpret_cast<float4 *>(state_out + s_base + v0 * Dk + d0) = make_float4(s0[0], s0[1], s0[2], s0[3]);
+        if (v1 < Dv) {
+            *reinterpret_cast<float4 *>(state_out + s_base + v1 * Dk + d0) = make_float4(s1[0], s1[1], s1[2], s1[3]);
         }
     }
 }
@@ -225,11 +231,11 @@ void gdp_chunked_8tok_kernel(const T *__restrict__ qkv, int64_t C, const float *
     const int64_t v_col = v_base + col;
 
     float S_reg[16];
-    const int64_t s_base = h * Dk * Dv;
+    const int64_t s_base = h * Dv * Dk;
     if (!reset_state && state_in != nullptr) {
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            S_reg[i] = state_in[s_base + (r_grp + i * 8) * Dv + v_col];
+            S_reg[i] = state_in[s_base + v_col * Dk + (r_grp + i * 8)];
         }
     } else {
 #pragma unroll
@@ -422,7 +428,7 @@ void gdp_chunked_8tok_kernel(const T *__restrict__ qkv, int64_t C, const float *
     if (state_out != nullptr) {
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            state_out[s_base + (r_grp + i * 8) * Dv + v_col] = S_reg[i];
+            state_out[s_base + v_col * Dk + (r_grp + i * 8)] = S_reg[i];
         }
     }
 }

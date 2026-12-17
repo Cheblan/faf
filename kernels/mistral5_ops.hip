@@ -32,13 +32,40 @@ __device__ __forceinline__ float block_sum_256(float v, float *smem) {
 }
 
 template <typename T>
-__launch_bounds__(256) __global__
+__launch_bounds__(256) STRIX_CUMODE __global__
 void wide_residual_read_rmsnorm_kernel(const T *__restrict__ streams, const float *__restrict__ read_logit,
                                        const float *__restrict__ norm_w, T *__restrict__ out, int64_t T_len, int64_t S,
                                        int64_t D, float eps) {
     __shared__ float smem[8];
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
+
+    if (S <= 4 && D <= 4096) {
+        float f[4];
+        for (int64_t s = 0; s < S; ++s) {
+            f[s] = as_stored<T>(sigmoid_f32(read_logit[s]));
+        }
+        float mr_buf[16];
+        float sq_sum = 0.0f;
+        int n_elem = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            float mix = 0.0f;
+            for (int64_t s = 0; s < S; ++s) {
+                mix += f[s] * load(streams, (t * S + s) * D + d);
+            }
+            const float mr = as_stored<T>(mix);
+            mr_buf[n_elem++] = mr;
+            sq_sum += mr * mr;
+        }
+        const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
+        const float inv = rsqrtf(mean_sq + eps);
+
+        int idx = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            store(out, t * D + d, mr_buf[idx++] * inv * norm_w[d]);
+        }
+        return;
+    }
 
     float sq_sum = 0.0f;
     for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
@@ -98,6 +125,66 @@ void clamped_relu2_kernel(const T *__restrict__ x, T *__restrict__ out, int64_t 
     const float c = clamp_scale * tanhf(v / clamp_scale);
     const float r = fmaxf(0.0f, c);
     store(out, i, r * r);
+}
+
+__launch_bounds__(32) __global__
+void sigmoid_bias_router_topk_wave32_kernel(const float *__restrict__ logits, const float *__restrict__ bias,
+                                            int32_t *__restrict__ topk_ids, float *__restrict__ topk_weights,
+                                            int64_t T_len, int64_t K, float routed_scale) {
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    const int lane = threadIdx.x;
+    const float *row = logits + t * 512;
+    float sc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int e = lane + i * 32;
+        sc[i] = sigmoid_f32(row[e]) + bias[e];
+    }
+
+    int32_t sel_id[16];
+    float sel_w[16];
+    float w_sum = 0.0f;
+    for (int64_t k = 0; k < K; ++k) {
+        float best_v = -FLT_MAX;
+        int32_t best_i = 0x7fffffff;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float v = sc[i];
+            const int32_t e = lane + i * 32;
+            if (v > best_v || (v == best_v && e < best_i)) {
+                best_v = v;
+                best_i = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const int32_t oi = __shfl_xor(best_i, off, 32);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if ((best_i & 31) == lane) {
+            sc[best_i >> 5] = -FLT_MAX;
+        }
+        if (lane == 0) {
+            const float w = sigmoid_f32(row[best_i]);
+            sel_id[k] = best_i;
+            sel_w[k] = w;
+            w_sum += w;
+        }
+    }
+
+    if (lane == 0) {
+        const float inv = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            topk_ids[t * K + k] = sel_id[k];
+            topk_weights[t * K + k] = sel_w[k] * inv;
+        }
+    }
 }
 
 __launch_bounds__(256) __global__
@@ -989,8 +1076,13 @@ void sigmoid_bias_router_topk(const float *logits, const float *bias, int32_t *t
                               int64_t T, int64_t E, int64_t K, float routed_scale, hipStream_t stream) {
     if (T <= 0) return;
     STRIX_CHECK(E <= 512 && K >= 1 && K <= E, "sigmoid_bias_router_topk: unsupported E=", E, " K=", K);
-    hipLaunchKernelGGL(sigmoid_bias_router_topk_kernel, dim3((unsigned)T), dim3(256), 0, stream, logits, bias,
-                       topk_ids, topk_weights, T, E, K, routed_scale);
+    if (E == 512 && K <= 16) {
+        hipLaunchKernelGGL(sigmoid_bias_router_topk_wave32_kernel, dim3((unsigned)T), dim3(32), 0, stream, logits, bias,
+                           topk_ids, topk_weights, T, K, routed_scale);
+    } else {
+        hipLaunchKernelGGL(sigmoid_bias_router_topk_kernel, dim3((unsigned)T), dim3(256), 0, stream, logits, bias,
+                           topk_ids, topk_weights, T, E, K, routed_scale);
+    }
     STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops launch");
 }
 
@@ -1088,7 +1180,7 @@ void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, 
                        hipStream_t stream, float *split_ws) {
     if (T <= 0) return;
     STRIX_CHECK(D == 256, "dsa_mqa_attention: expected D=256, got ", D);
-    if (split_ws != nullptr && T <= 8 && (pos0 + 1) >= 256) {
+    if (split_ws != nullptr && T <= 8 && (pos0 + 1) >= 32) {
         const dim3 sgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T), static_cast<unsigned>(kDsaSplits));
         const dim3 mgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T));
         if (act == Act::BF16) {

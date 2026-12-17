@@ -85,7 +85,7 @@ public:
         return 0;
     }
     void import_state(const HostBuffer &state, int64_t n, int64_t from = 0) override;
-    std::string state_fingerprint() const override { return "mistral5"; }
+    std::string state_fingerprint() const override { return "mistral5-v2-gdp-hvd"; }
 
     std::string describe() const override;
 
