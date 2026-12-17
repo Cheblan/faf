@@ -6,6 +6,7 @@
 #include "kernels/gdp.hpp"
 #include "kernels/linear.hpp"
 #include "kernels/linear_ht4.hpp"
+#include "kernels/linear_q4.hpp"
 #include "kernels/linear_q8.hpp"
 #include "kernels/linear_wmma.hpp"
 #include "kernels/logits_bias.hpp"
@@ -357,8 +358,9 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     moe_h_ = alloc_act(max_chunk_ * dm.top_k * dm.exp_hidden, "moe_h");
     moe_partial_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent), "moe_partial");
     moe_e_acc_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_e_acc");
-    moe_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, moe_route_workspace_bytes(max_chunk_, dm.top_k, dm.experts)),
-                                    "moe_ws");
+    const size_t moe_ws_bytes = std::max<size_t>(
+        64, std::max(moe_route_workspace_bytes(max_chunk_, dm.top_k, dm.experts), moe_dedup_small_bytes(8, dm.top_k)));
+    moe_ws_ = DeviceBuffer<uint8_t>(moe_ws_bytes, "moe_ws");
     moe_err_ = DeviceBuffer<uint32_t>(4, "moe_err");
     STRIX_HIP_CHECK(hipMemsetAsync(moe_err_.get(), 0, 16, stream_), "moe_err zero");
 
@@ -568,7 +570,8 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
 
     // 2. Latent down proj -> MXFP4 routed experts -> expert_norm -> latent up proj
     run_linear(s_in, b.moe_down_proj, moe_lat_.get(), T, act);
-    if (T > 8) {
+    constexpr int64_t kMxfp4GroupedMinM = 9;
+    if (T >= kMxfp4GroupedMinM) {
         moe_group_routes(moe_ids_.get(), T, dm.top_k, dm.experts, moe_ws_.get(), moe_ws_.size(), moe_err_.get(),
                          stream_);
         linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
@@ -577,6 +580,15 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
         linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(),
                                              moe_ws_.get(), moe_ws_.size(), moe_partial_.get(), T, dm.top_k,
                                              moe_e_acc_.get(), act, stream_);
+    } else if (T >= 2) {
+        moe_dedup_small(moe_ids_.get(), T, dm.top_k, dm.experts, moe_ws_.get(), moe_ws_.size(), moe_err_.get(),
+                        stream_);
+        linear_mxfp4_experts_gather_clamped_relu2_dedup(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
+                                                        moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale, act,
+                                                        stream_);
+        linear_mxfp4_experts_combine_dedup(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(),
+                                           moe_ws_.get(), moe_ws_.size(), moe_partial_.get(), T, dm.top_k,
+                                           moe_e_acc_.get(), act, stream_);
     } else {
         linear_mxfp4_experts_gather_clamped_relu2(moe_lat_.get(), b.experts_w1, dm.experts, moe_ids_.get(), T,
                                                   dm.top_k, moe_h_.get(), dm.clamp_scale, act, stream_);

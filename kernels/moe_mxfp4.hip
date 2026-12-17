@@ -2,6 +2,7 @@
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/linear_q4.hpp"
 #include "kernels/math_utils.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/wmma.hpp"
@@ -50,32 +51,83 @@ __device__ __forceinline__ float wave32_sum(float v) {
 constexpr int kDecodeChunk = 1024;
 constexpr int kDecodeWaves = 8;
 constexpr int kDecodeThreads = kDecodeWaves * 32;  // 256
+constexpr int kDedupThreads = 128;                // 4 waves = 16 rows/block (w1 8-lane) or 4 rows/block (w2 32-lane)
+constexpr int kDedupSlotBatch = 8;
 
-template <typename T>
+__device__ __forceinline__ void init_e2m1_lut_lds(uint32_t *__restrict__ s_lut, int tid, int nthreads) {
+    constexpr uint32_t c_lo0 = 0xC0800000u;
+    constexpr uint32_t c_lo1 = 0xC0804000u;
+    constexpr uint32_t c_hi0 = 0x3F3F3F00u;
+    constexpr uint32_t c_hi1 = 0x40404040u;
+    for (int i = tid; i < 256; i += nthreads) {
+        const uint32_t a_mag = static_cast<uint32_t>(i) & 7u;
+        const uint32_t b_mag = (static_cast<uint32_t>(i) >> 4) & 7u;
+        const uint32_t sel_lo = a_mag | (b_mag << 16);
+        const uint32_t lo_b = __builtin_amdgcn_perm(c_lo1, c_lo0, sel_lo);
+        const uint32_t hi_b = __builtin_amdgcn_perm(c_hi1, c_hi0, sel_lo << 8);
+        const uint32_t sgn = ((static_cast<uint32_t>(i) & 0x08u) << 12) | ((static_cast<uint32_t>(i) & 0x80u) << 24);
+        s_lut[i] = lo_b | hi_b | sgn;
+    }
+}
+
+template <typename T, int NThreads = kDecodeThreads>
 __device__ __forceinline__ void stage_vec_lds(const T *__restrict__ src, uint16_t *__restrict__ lds, int64_t kc,
                                               int tid) {
     if constexpr (sizeof(T) == 2) {
         const int64_t vecs = kc >> 3;
-        for (int64_t i = tid; i < vecs; i += kDecodeThreads) {
+        for (int64_t i = tid; i < vecs; i += NThreads) {
             *reinterpret_cast<uint4 *>(lds + i * 8) = *reinterpret_cast<const uint4 *>(src + i * 8);
         }
-        for (int64_t i = vecs * 8 + tid; i < kc; i += kDecodeThreads) {
+        for (int64_t i = vecs * 8 + tid; i < kc; i += NThreads) {
             lds[i] = src[i];
         }
     } else {
         float *lds_f = reinterpret_cast<float *>(lds);
         const int64_t vecs = kc >> 2;
-        for (int64_t i = tid; i < vecs; i += kDecodeThreads) {
+        for (int64_t i = tid; i < vecs; i += NThreads) {
             *reinterpret_cast<float4 *>(lds_f + i * 4) = *reinterpret_cast<const float4 *>(src + i * 4);
         }
-        for (int64_t i = vecs * 4 + tid; i < kc; i += kDecodeThreads) {
+        for (int64_t i = vecs * 4 + tid; i < kc; i += NThreads) {
             lds_f[i] = src[i];
         }
     }
 }
 
+__device__ __forceinline__ void unpack_mxfp4_q4(const uint32_t *__restrict__ s_lut, uint4 q4, uint32_t (&p)[16]) {
+    const uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t word = words[w];
+        p[w * 4 + 0] = s_lut[word & 0xFFu];
+        p[w * 4 + 1] = s_lut[(word >> 8) & 0xFFu];
+        p[w * 4 + 2] = s_lut[(word >> 16) & 0xFFu];
+        p[w * 4 + 3] = s_lut[(word >> 24) & 0xFFu];
+    }
+}
+
 template <typename T>
-__device__ __forceinline__ float dot_mxfp4_row_lds_wave32(const uint16_t *__restrict__ x_lds,
+__device__ __forceinline__ float dot_mxfp4_unpacked_lds(const uint32_t (&p)[16], float sc,
+                                                        const uint16_t *__restrict__ x_lds, int64_t lk, float acc) {
+    float bsum = 0.0f;
+    if constexpr (sizeof(T) == 2) {
+        const uint32_t *x32 = reinterpret_cast<const uint32_t *>(x_lds + lk);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) bsum = dot2(p[j], x32[j], bsum);
+    } else {
+        const float *xf = reinterpret_cast<const float *>(x_lds) + lk;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t pv = p[j];
+            bsum += __uint_as_float((pv & 0xFFFFu) << 16) * xf[j * 2 + 0];
+            bsum += __uint_as_float(pv & 0xFFFF0000u) * xf[j * 2 + 1];
+        }
+    }
+    return fmaf(bsum, sc, acc);
+}
+
+template <typename T>
+__device__ __forceinline__ float dot_mxfp4_row_lds_wave32(const uint32_t *__restrict__ s_lut,
+                                                          const uint16_t *__restrict__ x_lds,
                                                           const uint8_t *__restrict__ q_row,
                                                           const uint8_t *__restrict__ sc_row, int64_t k0, int64_t kc,
                                                           int lane) {
@@ -83,78 +135,167 @@ __device__ __forceinline__ float dot_mxfp4_row_lds_wave32(const uint16_t *__rest
     float acc = 0.0f;
     for (int64_t blk = lane; blk < num_blk; blk += 32) {
         const int64_t gk = k0 + (blk << 5);
-        const uint32_t s = sc_row[gk >> 5];
+        const float sc = ue8m0_to_f32(sc_row[gk >> 5]);
         const uint4 q4 = *reinterpret_cast<const uint4 *>(q_row + (gk >> 1));
-        const uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
-        const int64_t lk = blk << 5;
-
-        if (s >= 2u && s < 254u) {
-            const uint32_t base = (s - 1u) << 7;
-            if constexpr (sizeof(T) == 2) {
-                const uint32_t *x32 = reinterpret_cast<const uint32_t *>(x_lds + lk);
-#pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    const uint32_t word = words[w];
-                    acc = dot2(mxfp4_pair_bf16(word & 0xFFu, base, 0xFFFFFFFFu), x32[w * 4 + 0], acc);
-                    acc = dot2(mxfp4_pair_bf16((word >> 8) & 0xFFu, base, 0xFFFFFFFFu), x32[w * 4 + 1], acc);
-                    acc = dot2(mxfp4_pair_bf16((word >> 16) & 0xFFu, base, 0xFFFFFFFFu), x32[w * 4 + 2], acc);
-                    acc = dot2(mxfp4_pair_bf16((word >> 24) & 0xFFu, base, 0xFFFFFFFFu), x32[w * 4 + 3], acc);
-                }
-            } else {
-                const float *xf = reinterpret_cast<const float *>(x_lds) + lk;
-#pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    const uint32_t word = words[w];
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        const uint32_t bv = (word >> (b * 8)) & 0xFFu;
-                        const uint32_t p = mxfp4_pair_bf16(bv, base, 0xFFFFFFFFu);
-                        acc += __uint_as_float((p & 0xFFFFu) << 16) * xf[w * 8 + b * 2];
-                        acc += __uint_as_float(p & 0xFFFF0000u) * xf[w * 8 + b * 2 + 1];
-                    }
-                }
-            }
-        } else if (s != 0u) {
-            const float sc = ue8m0_to_f32(static_cast<uint8_t>(s));
-            float bsum = 0.0f;
-            if constexpr (sizeof(T) == 2) {
-#pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    const uint32_t word = words[w];
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        const uint32_t bv = (word >> (b * 8)) & 0xFFu;
-                        bsum += e2m1_decode_f32(bv) * bf16_bits_to_f32(x_lds[lk + w * 8 + b * 2]) +
-                                e2m1_decode_f32(bv >> 4) * bf16_bits_to_f32(x_lds[lk + w * 8 + b * 2 + 1]);
-                    }
-                }
-            } else {
-                const float *xf = reinterpret_cast<const float *>(x_lds) + lk;
-#pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    const uint32_t word = words[w];
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        const uint32_t bv = (word >> (b * 8)) & 0xFFu;
-                        bsum += e2m1_decode_f32(bv) * xf[w * 8 + b * 2] +
-                                e2m1_decode_f32(bv >> 4) * xf[w * 8 + b * 2 + 1];
-                    }
-                }
-            }
-            acc += bsum * sc;
-        }
+        uint32_t p[16];
+        unpack_mxfp4_q4(s_lut, q4, p);
+        acc = dot_mxfp4_unpacked_lds<T>(p, sc, x_lds, blk << 5, acc);
     }
     return acc;
 }
 
+// 8-lane per row (4 rows/Wave32, 16 rows/block) for K % 256 == 0 (e.g. K=768 -> 24 blocks, 3 blocks/lane).
 template <typename T>
-__launch_bounds__(kDecodeThreads) __global__
+__launch_bounds__(kDedupThreads) STRIX_CUMODE __global__
+void mxfp4_gather_clamped_relu2_8lane_kernel(const T *__restrict__ x, const uint8_t *__restrict__ w_q,
+                                             const uint8_t *__restrict__ w_sc, int64_t E, const int32_t *__restrict__ ids,
+                                             int64_t M, int64_t A, int64_t I, int64_t K, T *__restrict__ h,
+                                             float clamp_scale) {
+    __shared__ __align__(16) uint16_t s_x[sizeof(T) == 2 ? kDecodeChunk : kDecodeChunk * 2];
+    __shared__ uint32_t s_lut[256];
+    const int tid = threadIdx.x;
+    init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
+
+    const int ma = static_cast<int>(blockIdx.y);
+    if (ma >= M * A) return;
+    const int lane = tid & 31;
+    const int sub_row = lane >> 3;   // 0..3
+    const int sub_lane = lane & 7;   // 0..7
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * 16 + (tid >> 5) * 4 + sub_row;
+
+    const int32_t eid = strix_uniform_i32(ids[ma]);
+    if (eid < 0 || eid >= E) {
+        if (n < I && sub_lane == 0) store(h, static_cast<int64_t>(ma) * I + n, 0.0f);
+        return;
+    }
+
+    const int64_t m = ma / A;
+    const int64_t row = static_cast<int64_t>(eid) * I + n;
+    const uint8_t *q_row = w_q + row * (K >> 1);
+    const uint8_t *sc_row = w_sc + row * (K >> 5);
+    const bool live = (n < I);
+
+    float acc = 0.0f;
+    for (int64_t k0 = 0; k0 < K; k0 += kDecodeChunk) {
+        const int64_t kc = (K - k0 < kDecodeChunk) ? (K - k0) : kDecodeChunk;
+        stage_vec_lds<T, kDedupThreads>(x + m * K + k0, s_x, kc, tid);
+        __syncthreads();
+        if (live) {
+            const int64_t num_blk = kc >> 5;
+            for (int64_t blk = sub_lane; blk < num_blk; blk += 8) {
+                const int64_t gk = k0 + (blk << 5);
+                const float sc = ue8m0_to_f32(sc_row[gk >> 5]);
+                const uint4 q4 = *reinterpret_cast<const uint4 *>(q_row + (gk >> 1));
+                uint32_t p[16];
+                unpack_mxfp4_q4(s_lut, q4, p);
+                acc = dot_mxfp4_unpacked_lds<T>(p, sc, s_x, blk << 5, acc);
+            }
+        }
+        __syncthreads();
+    }
+    if (live) {
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) acc += __shfl_down(acc, off, 32);
+        if (sub_lane == 0) {
+            store(h, static_cast<int64_t>(ma) * I + n, clamped_relu2_f32(acc, clamp_scale));
+        }
+    }
+}
+
+// Small-T deduplicated gather + clamped_relu2 (uses moe_dedup_small workspace, bit-identical to 8-lane M=1).
+template <typename T>
+__launch_bounds__(kDedupThreads) STRIX_CUMODE __global__
+void mxfp4_gather_clamped_relu2_dedup_kernel(const T *__restrict__ x, const uint8_t *__restrict__ w_q,
+                                             const uint8_t *__restrict__ w_sc, int64_t E,
+                                             const int32_t *__restrict__ ws, int64_t M, int64_t A, int64_t I, int64_t K,
+                                             T *__restrict__ h, float clamp_scale) {
+    const int32_t n_unique = strix_uniform_i32(ws[0]);
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= n_unique) return;
+
+    const int64_t S = M * A;
+    const int32_t *u_expert = ws + 1;
+    const int32_t *u_count = u_expert + S;
+    const int32_t *u_slots = u_count + S;
+
+    const int32_t eid = strix_uniform_i32(u_expert[u]);
+    const int cnt = strix_uniform_i32(u_count[u]);
+    const int32_t *slots = u_slots + u * 16;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int sub_row = lane >> 3;
+    const int sub_lane = lane & 7;
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * 16 + (tid >> 5) * 4 + sub_row;
+    const bool live = (n < I);
+
+    if (eid < 0 || eid >= E) {
+        if (live && sub_lane == 0) {
+            for (int r = 0; r < cnt; ++r) store(h, static_cast<int64_t>(slots[r]) * I + n, 0.0f);
+        }
+        return;
+    }
+
+    __shared__ __align__(16) uint16_t s_x[kDedupSlotBatch * (sizeof(T) == 2 ? kDecodeChunk : kDecodeChunk * 2)];
+    __shared__ uint32_t s_lut[256];
+    init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
+
+    const int64_t row = static_cast<int64_t>(eid) * I + n;
+    const uint8_t *q_row = w_q + row * (K >> 1);
+    const uint8_t *sc_row = w_sc + row * (K >> 5);
+    constexpr int64_t kLdsStride = (sizeof(T) == 2) ? kDecodeChunk : (kDecodeChunk * 2);
+
+    for (int r0 = 0; r0 < cnt; r0 += kDedupSlotBatch) {
+        const int batch = (cnt - r0 < kDedupSlotBatch) ? (cnt - r0) : kDedupSlotBatch;
+        float acc[kDedupSlotBatch];
+#pragma unroll
+        for (int r = 0; r < kDedupSlotBatch; ++r) acc[r] = 0.0f;
+
+        for (int64_t k0 = 0; k0 < K; k0 += kDecodeChunk) {
+            const int64_t kc = (K - k0 < kDecodeChunk) ? (K - k0) : kDecodeChunk;
+            for (int r = 0; r < batch; ++r) {
+                const int64_t m = slots[r0 + r] / A;
+                stage_vec_lds<T, kDedupThreads>(x + m * K + k0, s_x + r * kLdsStride, kc, tid);
+            }
+            __syncthreads();
+            if (live) {
+                const int64_t num_blk = kc >> 5;
+                for (int64_t blk = sub_lane; blk < num_blk; blk += 8) {
+                    const int64_t gk = k0 + (blk << 5);
+                    const float sc = ue8m0_to_f32(sc_row[gk >> 5]);
+                    const uint4 q4 = *reinterpret_cast<const uint4 *>(q_row + (gk >> 1));
+                    uint32_t p[16];
+                    unpack_mxfp4_q4(s_lut, q4, p);
+                    for (int r = 0; r < batch; ++r) {
+                        acc[r] = dot_mxfp4_unpacked_lds<T>(p, sc, s_x + r * kLdsStride, blk << 5, acc[r]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (live) {
+            for (int r = 0; r < batch; ++r) {
+                float v = acc[r];
+#pragma unroll
+                for (int off = 4; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+                if (sub_lane == 0) {
+                    store(h, static_cast<int64_t>(slots[r0 + r]) * I + n, clamped_relu2_f32(v, clamp_scale));
+                }
+            }
+        }
+    }
+}
+
+template <typename T>
+__launch_bounds__(kDecodeThreads) STRIX_CUMODE __global__
 void mxfp4_gather_clamped_relu2_kernel(const T *__restrict__ x, const uint8_t *__restrict__ w_q,
                                        const uint8_t *__restrict__ w_sc, int64_t E, const int32_t *__restrict__ ids,
                                        int64_t M, int64_t A, int64_t I, int64_t K, T *__restrict__ h,
                                        float clamp_scale) {
     __shared__ __align__(16) uint16_t s_x[sizeof(T) == 2 ? kDecodeChunk : kDecodeChunk * 2];
+    __shared__ uint32_t s_lut[256];
     const int tid = threadIdx.x;
+    init_e2m1_lut_lds(s_lut, tid, kDecodeThreads);
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
     const int64_t n = static_cast<int64_t>(blockIdx.x) * kDecodeWaves + wave_id;
@@ -162,7 +303,7 @@ void mxfp4_gather_clamped_relu2_kernel(const T *__restrict__ x, const uint8_t *_
     if (ma >= M * A) return;
 
     const int64_t m = ma / A;
-    const int32_t eid = ids[ma];
+    const int32_t eid = strix_uniform_i32(ids[ma]);
     if (eid < 0 || eid >= E) {
         if (n < I && lane == 0) store(h, ma * I + n, 0.0f);
         return;
@@ -179,7 +320,7 @@ void mxfp4_gather_clamped_relu2_kernel(const T *__restrict__ x, const uint8_t *_
         stage_vec_lds(x + m * K + k0, s_x, kc, tid);
         __syncthreads();
         if (live) {
-            acc += dot_mxfp4_row_lds_wave32<T>(s_x, q_row, sc_row, k0, kc, lane);
+            acc += dot_mxfp4_row_lds_wave32<T>(s_lut, s_x, q_row, sc_row, k0, kc, lane);
         }
         __syncthreads();
     }
@@ -192,19 +333,21 @@ void mxfp4_gather_clamped_relu2_kernel(const T *__restrict__ x, const uint8_t *_
 }
 
 template <typename T>
-__launch_bounds__(kDecodeThreads) __global__
+__launch_bounds__(kDedupThreads) STRIX_CUMODE __global__
 void mxfp4_combine_partial_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w_q,
                                   const uint8_t *__restrict__ w_sc, int64_t E, const int32_t *__restrict__ ids,
                                   int64_t M, int64_t A, int64_t K_out, int64_t I, float *__restrict__ partial) {
     __shared__ __align__(16) uint16_t s_h[sizeof(T) == 2 ? kDecodeChunk : kDecodeChunk * 2];
+    __shared__ uint32_t s_lut[256];
     const int tid = threadIdx.x;
+    init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
-    const int64_t n = static_cast<int64_t>(blockIdx.x) * kDecodeWaves + wave_id;
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * 4 + wave_id;
     const int64_t ma = static_cast<int64_t>(blockIdx.y);
     if (ma >= M * A) return;
 
-    const int32_t eid = ids[ma];
+    const int32_t eid = strix_uniform_i32(ids[ma]);
     if (eid < 0 || eid >= E) {
         if (n < K_out && lane == 0) partial[ma * K_out + n] = 0.0f;
         return;
@@ -218,16 +361,94 @@ void mxfp4_combine_partial_kernel(const T *__restrict__ h, const uint8_t *__rest
     float acc = 0.0f;
     for (int64_t k0 = 0; k0 < I; k0 += kDecodeChunk) {
         const int64_t kc = (I - k0 < kDecodeChunk) ? (I - k0) : kDecodeChunk;
-        stage_vec_lds(h + ma * I + k0, s_h, kc, tid);
+        stage_vec_lds<T, kDedupThreads>(h + ma * I + k0, s_h, kc, tid);
         __syncthreads();
         if (live) {
-            acc += dot_mxfp4_row_lds_wave32<T>(s_h, q_row, sc_row, k0, kc, lane);
+            acc += dot_mxfp4_row_lds_wave32<T>(s_lut, s_h, q_row, sc_row, k0, kc, lane);
         }
         __syncthreads();
     }
     if (live) {
         acc = wave32_sum(acc);
         if (lane == 0) partial[ma * K_out + n] = acc;
+    }
+}
+
+template <typename T>
+__launch_bounds__(kDedupThreads) STRIX_CUMODE __global__
+void mxfp4_combine_partial_dedup_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w_q,
+                                        const uint8_t *__restrict__ w_sc, int64_t E,
+                                        const int32_t *__restrict__ ws, int64_t M, int64_t A, int64_t K_out,
+                                        int64_t I, float *__restrict__ partial) {
+    const int32_t n_unique = strix_uniform_i32(ws[0]);
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= n_unique) return;
+
+    const int64_t S = M * A;
+    const int32_t *u_expert = ws + 1;
+    const int32_t *u_count = u_expert + S;
+    const int32_t *u_slots = u_count + S;
+
+    const int32_t eid = strix_uniform_i32(u_expert[u]);
+    const int cnt = strix_uniform_i32(u_count[u]);
+    const int32_t *slots = u_slots + u * 16;
+
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * 4 + wave_id;
+    const bool live = (n < K_out);
+
+    if (eid < 0 || eid >= E) {
+        if (live && lane == 0) {
+            for (int r = 0; r < cnt; ++r) partial[static_cast<int64_t>(slots[r]) * K_out + n] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __align__(16) uint16_t s_h[kDedupSlotBatch * (sizeof(T) == 2 ? kDecodeChunk : kDecodeChunk * 2)];
+    __shared__ uint32_t s_lut[256];
+    init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
+
+    const int64_t row = static_cast<int64_t>(eid) * K_out + n;
+    const uint8_t *q_row = w_q + row * (I >> 1);
+    const uint8_t *sc_row = w_sc + row * (I >> 5);
+    constexpr int64_t kLdsStride = (sizeof(T) == 2) ? kDecodeChunk : (kDecodeChunk * 2);
+
+    for (int r0 = 0; r0 < cnt; r0 += kDedupSlotBatch) {
+        const int batch = (cnt - r0 < kDedupSlotBatch) ? (cnt - r0) : kDedupSlotBatch;
+        float acc[kDedupSlotBatch];
+#pragma unroll
+        for (int r = 0; r < kDedupSlotBatch; ++r) acc[r] = 0.0f;
+
+        for (int64_t k0 = 0; k0 < I; k0 += kDecodeChunk) {
+            const int64_t kc = (I - k0 < kDecodeChunk) ? (I - k0) : kDecodeChunk;
+            for (int r = 0; r < batch; ++r) {
+                stage_vec_lds<T, kDedupThreads>(h + static_cast<int64_t>(slots[r0 + r]) * I + k0,
+                                                s_h + r * kLdsStride, kc, tid);
+            }
+            __syncthreads();
+            if (live) {
+                const int64_t num_blk = kc >> 5;
+                for (int64_t blk = lane; blk < num_blk; blk += 32) {
+                    const int64_t gk = k0 + (blk << 5);
+                    const float sc = ue8m0_to_f32(sc_row[gk >> 5]);
+                    const uint4 q4 = *reinterpret_cast<const uint4 *>(q_row + (gk >> 1));
+                    uint32_t p[16];
+                    unpack_mxfp4_q4(s_lut, q4, p);
+                    for (int r = 0; r < batch; ++r) {
+                        acc[r] = dot_mxfp4_unpacked_lds<T>(p, sc, s_h + r * kLdsStride, blk << 5, acc[r]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (live) {
+            for (int r = 0; r < batch; ++r) {
+                const float v = wave32_sum(acc[r]);
+                if (lane == 0) partial[static_cast<int64_t>(slots[r0 + r]) * K_out + n] = v;
+            }
+        }
     }
 }
 
@@ -245,7 +466,7 @@ void mxfp4_combine_reduce_kernel(const float *__restrict__ partial, const int32_
     float acc = 0.0f;
     for (int64_t a = 0; a < A; ++a) {
         const int64_t ma = m * A + a;
-        const int32_t eid = ids[ma];
+        const int32_t eid = strix_uniform_i32(ids[ma]);
         const float c = coef[ma];
         if (eid >= 0 && eid < E && c != 0.0f) {
             acc += c * partial[ma * K_out + n];
@@ -260,7 +481,9 @@ void mxfp4_combine_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w
                           int64_t E, const int32_t *__restrict__ ids, const float *__restrict__ coef, int64_t M,
                           int64_t A, int64_t K_out, int64_t I, T *__restrict__ y) {
     __shared__ __align__(16) uint16_t s_h[sizeof(T) == 2 ? kDecodeChunk : kDecodeChunk * 2];
+    __shared__ uint32_t s_lut[256];
     const int tid = threadIdx.x;
+    init_e2m1_lut_lds(s_lut, tid, kDecodeThreads);
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
     const int64_t n = static_cast<int64_t>(blockIdx.x) * kDecodeWaves + wave_id;
@@ -271,7 +494,7 @@ void mxfp4_combine_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w
     float acc = 0.0f;
     for (int64_t a = 0; a < A; ++a) {
         const int64_t ma = m * A + a;
-        const int32_t eid = ids[ma];
+        const int32_t eid = strix_uniform_i32(ids[ma]);
         const float c = coef[ma];
         if (eid < 0 || eid >= E || c == 0.0f) continue;
 
@@ -284,7 +507,7 @@ void mxfp4_combine_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w
             stage_vec_lds(h + ma * I + k0, s_h, kc, tid);
             __syncthreads();
             if (live) {
-                sub += dot_mxfp4_row_lds_wave32<T>(s_h, q_row, sc_row, k0, kc, lane);
+                sub += dot_mxfp4_row_lds_wave32<T>(s_lut, s_h, q_row, sc_row, k0, kc, lane);
             }
             __syncthreads();
         }
@@ -486,18 +709,56 @@ void linear_mxfp4_experts_gather_clamped_relu2(const void *x, const Mxfp4DeviceV
                 "linear_mxfp4_experts_gather_clamped_relu2: invalid w1 shape");
     const int64_t I = w1.N / E;
     const int64_t K = w1.K;
-    const dim3 grid(static_cast<unsigned>((I + kDecodeWaves - 1) / kDecodeWaves), static_cast<unsigned>(M * A));
-    const dim3 block(kDecodeThreads);
-    if (act == Act::BF16) {
-        hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_kernel<uint16_t>, grid, block, 0, stream,
-                           static_cast<const uint16_t *>(x), w1.q, w1.scale, E, ids, M, A, I, K,
-                           static_cast<uint16_t *>(h), clamp_scale);
+    if (K % 256 == 0) {
+        const dim3 grid(static_cast<unsigned>((I + 15) / 16), static_cast<unsigned>(M * A));
+        const dim3 block(kDedupThreads);
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_8lane_kernel<uint16_t>, grid, block, 0, stream,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, ids, M, A, I, K,
+                               static_cast<uint16_t *>(h), clamp_scale);
+        } else {
+            hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_8lane_kernel<float>, grid, block, 0, stream,
+                               static_cast<const float *>(x), w1.q, w1.scale, E, ids, M, A, I, K,
+                               static_cast<float *>(h), clamp_scale);
+        }
     } else {
-        hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_kernel<float>, grid, block, 0, stream,
-                           static_cast<const float *>(x), w1.q, w1.scale, E, ids, M, A, I, K,
-                           static_cast<float *>(h), clamp_scale);
+        const dim3 grid(static_cast<unsigned>((I + kDecodeWaves - 1) / kDecodeWaves), static_cast<unsigned>(M * A));
+        const dim3 block(kDecodeThreads);
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_kernel<uint16_t>, grid, block, 0, stream,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, ids, M, A, I, K,
+                               static_cast<uint16_t *>(h), clamp_scale);
+        } else {
+            hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_kernel<float>, grid, block, 0, stream,
+                               static_cast<const float *>(x), w1.q, w1.scale, E, ids, M, A, I, K,
+                               static_cast<float *>(h), clamp_scale);
+        }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 launch");
+}
+
+void linear_mxfp4_experts_gather_clamped_relu2_dedup(const void *x, const Mxfp4DeviceView &w1, int64_t E,
+                                                     const void *ws, size_t ws_bytes, int64_t M, int64_t A, void *h,
+                                                     float clamp_scale, Act act, hipStream_t stream) {
+    if (M <= 0 || A <= 0) return;
+    STRIX_CHECK(E >= 1 && w1.G == 32 && w1.K % 256 == 0 && w1.N % E == 0,
+                "linear_mxfp4_experts_gather_clamped_relu2_dedup: invalid w1 shape");
+    STRIX_CHECK(ws != nullptr && ws_bytes >= moe_dedup_small_bytes(M, A),
+                "linear_mxfp4_experts_gather_clamped_relu2_dedup: invalid workspace");
+    const int64_t I = w1.N / E;
+    const int64_t K = w1.K;
+    const dim3 grid(static_cast<unsigned>((I + 15) / 16), static_cast<unsigned>(M * A));
+    const dim3 block(kDedupThreads);
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_dedup_kernel<uint16_t>, grid, block, 0, stream,
+                           static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
+                           A, I, K, static_cast<uint16_t *>(h), clamp_scale);
+    } else {
+        hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_dedup_kernel<float>, grid, block, 0, stream,
+                           static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M, A,
+                           I, K, static_cast<float *>(h), clamp_scale);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 dedup gather launch");
 }
 
 void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
@@ -509,16 +770,15 @@ void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int6
     const int64_t K_out = w2.N / E;
     const int64_t I = w2.K;
     if (partial != nullptr) {
-        const dim3 grid(static_cast<unsigned>((K_out + kDecodeWaves - 1) / kDecodeWaves),
-                        static_cast<unsigned>(M * A));
+        const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
         const dim3 rgrid(static_cast<unsigned>((M * K_out + 255) / 256));
         if (act == Act::BF16) {
-            hipLaunchKernelGGL(mxfp4_combine_partial_kernel<uint16_t>, grid, dim3(kDecodeThreads), 0, stream,
+            hipLaunchKernelGGL(mxfp4_combine_partial_kernel<uint16_t>, grid, dim3(kDedupThreads), 0, stream,
                                static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out, I, partial);
             hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef,
                                E, M, A, K_out, static_cast<uint16_t *>(y));
         } else {
-            hipLaunchKernelGGL(mxfp4_combine_partial_kernel<float>, grid, dim3(kDecodeThreads), 0, stream,
+            hipLaunchKernelGGL(mxfp4_combine_partial_kernel<float>, grid, dim3(kDedupThreads), 0, stream,
                                static_cast<const float *>(h), w2.q, w2.scale, E, ids, M, A, K_out, I, partial);
             hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E,
                                M, A, K_out, static_cast<float *>(y));
@@ -536,6 +796,34 @@ void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int6
         }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 launch");
+}
+
+void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
+                                        const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
+                                        int64_t A, void *y, Act act, hipStream_t stream) {
+    if (M <= 0 || A <= 0) return;
+    STRIX_CHECK(E >= 1 && w2.G == 32 && w2.K % 32 == 0 && w2.N % E == 0,
+                "linear_mxfp4_experts_combine_dedup: invalid w2 shape");
+    STRIX_CHECK(ws != nullptr && ws_bytes >= moe_dedup_small_bytes(M, A) && partial != nullptr,
+                "linear_mxfp4_experts_combine_dedup: invalid workspace/partial");
+    const int64_t K_out = w2.N / E;
+    const int64_t I = w2.K;
+    const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
+    const dim3 rgrid(static_cast<unsigned>((M * K_out + 255) / 256));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(mxfp4_combine_partial_dedup_kernel<uint16_t>, grid, dim3(kDedupThreads), 0, stream,
+                           static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
+                           A, K_out, I, partial);
+        hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef, E, M,
+                           A, K_out, static_cast<uint16_t *>(y));
+    } else {
+        hipLaunchKernelGGL(mxfp4_combine_partial_dedup_kernel<float>, grid, dim3(kDedupThreads), 0, stream,
+                           static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M, A,
+                           K_out, I, partial);
+        hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E, M, A,
+                           K_out, static_cast<float *>(y));
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 dedup combine launch");
 }
 
 void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp4DeviceView &w1, int64_t E,
