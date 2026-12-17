@@ -17,6 +17,8 @@ int main(int argc, char **argv) {
         std::string a = argv[i];
         if (a == "--threads" && i + 1 < argc) {
             opt.threads = std::atoi(argv[++i]);
+        } else if (a == "--max-blocks" && i + 1 < argc) {
+            opt.max_blocks = std::atoi(argv[++i]);
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return 2;

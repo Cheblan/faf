@@ -230,7 +230,7 @@ add_library(ht_trellis_cpu SHARED EXCLUDE_FROM_ALL tools/ht_trellis/ht_trellis.c
 target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
-add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/vision_tower.cpp
+add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
     runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
@@ -340,6 +340,7 @@ strix_add_exe(eval_ppl_kld strix_serve_model)
 strix_add_exe(eval_href_faf strix_serve_model)
 strix_add_exe(test_linear_q6 strix_kernels strix_formats)
 strix_add_exe(test_mistral5_kernels strix_kernels strix_formats)
+strix_add_exe(test_mistral5_runtime strix_serve_model)
 strix_add_exe(bench_linear_m strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)

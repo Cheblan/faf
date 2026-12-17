@@ -37,13 +37,18 @@ public:
                                                                // form); throws if absent
     int32_t size() const { return (int32_t)bytes_.size(); }     // vocab + added tokens
     int32_t byte_token(uint8_t b) const { return byte_id_[b]; }  // the single-byte token of b
-    bool is_added(int32_t id) const { return id >= n_vocab_; }
+    bool is_added(int32_t id) const { return is_tekken_ ? (id < n_special_) : (id >= n_vocab_); }
+    bool is_tekken() const { return is_tekken_; }
+    bool has_token(std::string_view token_text) const { return by_text_.find(std::string(token_text)) != by_text_.end(); }
 
     // The pre-tokenizer's split of NFC-normalized code points into [begin, end) spans (exposed for tests).
     static std::vector<std::pair<size_t, size_t>> pretokenize(const std::vector<uint32_t> &cps);
+    static std::vector<std::pair<size_t, size_t>> pretokenize_tekken(const std::vector<uint32_t> &cps);
 
 private:
+    bool is_tekken_ = false;
     int32_t n_vocab_ = 0;
+    int32_t n_special_ = 0;
     std::vector<std::string> bytes_;                    // id -> raw bytes
     std::unordered_map<std::string, int32_t> by_bytes_;  // raw bytes -> vocab id (not added tokens)
     std::unordered_map<std::string, int32_t> by_text_;   // byte-level text / added content -> id
@@ -53,6 +58,7 @@ private:
     bool added_first_[256] = {};  // bytes an added token starts with
 
     void bpe(std::string_view piece, std::vector<int32_t> &out) const;
+    void bpe_tekken(std::string_view piece, std::vector<int32_t> &out) const;
     void encode_plain(std::string_view text, std::vector<int32_t> &out) const;
 };
 

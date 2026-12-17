@@ -223,11 +223,14 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
             i += 1;
         }
         blocks.push_back(bs);
+        if (opt.max_blocks > 0 && static_cast<int>(blocks.size()) >= opt.max_blocks) break;
     }
 
+    const bool truncated = (opt.max_blocks > 0 && opt.max_blocks < 40);
     std::map<std::string, std::string> meta;
     meta["arch"] = "mistral5";
     meta["pack"] = "near-native";
+    if (truncated) meta["truncated"] = "1";
     meta["dim"] = std::to_string(dim);
     meta["n_blocks"] = std::to_string(blocks.size());
     meta["hybrid_layer_pattern"] = pattern;
@@ -355,8 +358,8 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
         }
     }
 
-    // MTP
-    {
+    // MTP (skip when truncated)
+    if (!truncated) {
         add_task("mtp.linear", FafEncoding::Q8RowMajor, {dim, dim * 2}, kG8, 0, {"mtp_linear.weight"});
         add_task("mtp.norm", FafEncoding::F32, {dim}, 0, 0, {"mtp_norm.weight"});
         add_task("mtp.norm_e", FafEncoding::F32, {dim}, 0, 0, {"mtp_norm_e.weight"});

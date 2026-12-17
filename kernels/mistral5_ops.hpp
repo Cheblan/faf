@@ -64,4 +64,25 @@ void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, 
                        int64_t T, int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
                        hipStream_t stream, float *split_ws = nullptr);
 
+// Standard RMSNorm: out[r, d] = (x[r, d] * rsqrt(mean_d(x^2) + eps)) * w[d] (in-place allowed).
+void rmsnorm_standard(const void *x, const float *w, void *out, int64_t rows, int64_t D, float eps, Act act,
+                      hipStream_t stream);
+
+// Indexer head weights projection: out_f32[t, h] = dot(x[t], w_f32[h]) * scale.
+void dsa_indexer_weights_proj(const void *x, const float *w_f32, float *out_f32, int64_t T, int64_t H_idx, int64_t D,
+                              float scale, Act act, hipStream_t stream);
+
+// Elementwise residual add: out[i] = a[i] + b[i].
+void residual_add(const void *a, const void *b, void *out, int64_t N, Act act, hipStream_t stream);
+
+// Concatenate along last dim: out[t, 0..D-1] = a[t], out[t, D..2D-1] = b[t].
+void concat_last_dim(const void *a, const void *b, void *out, int64_t T, int64_t D, Act act, hipStream_t stream);
+
+// Copy indexer K [T, D] into [cap, D] at rows [pos0, pos0 + T).
+void copy_k_idx(const void *k_in, void *k_cache, int64_t T, int64_t pos0, int64_t D, Act act, hipStream_t stream);
+
+// Split merged attn_qkv [T, q_dim + 2*kv_dim] -> q_out [T, q_dim], k_cache[pos0..], v_cache[pos0..].
+void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,
+                             int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream);
+
 }  // namespace strix::kernels

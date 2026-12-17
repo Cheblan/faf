@@ -853,6 +853,88 @@ void dsa_mqa_merge_kernel(const float *__restrict__ split_ws, T *__restrict__ ou
     }
 }
 
+template <typename T>
+__launch_bounds__(256) __global__
+void rmsnorm_standard_kernel(const T *__restrict__ x, const float *__restrict__ w, T *__restrict__ out, int64_t rows,
+                             int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    float sq_sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = load(x, r * D + d);
+        sq_sum += v * v;
+    }
+    const float inv = rsqrtf(block_sum_256(sq_sum, smem) / static_cast<float>(D) + eps);
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        store(out, r * D + d, load(x, r * D + d) * inv * w[d]);
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void dsa_indexer_weights_proj_kernel(const T *__restrict__ x, const float *__restrict__ w_f32, float *__restrict__ out,
+                                     int64_t T_len, int64_t H_idx, int64_t D, float scale) {
+    __shared__ float smem[8];
+    const int64_t h = static_cast<int64_t>(blockIdx.x);
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    if (h >= H_idx || t >= T_len) return;
+    float dot = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        dot += load(x, t * D + d) * w_f32[h * D + d];
+    }
+    const float tot = block_sum_256(dot, smem);
+    if (threadIdx.x == 0) out[t * H_idx + h] = tot * scale;
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void residual_add_kernel(const T *__restrict__ a, const T *__restrict__ b, T *__restrict__ out, int64_t N) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < N) store(out, i, load(a, i) + load(b, i));
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void concat_last_dim_kernel(const T *__restrict__ a, const T *__restrict__ b, T *__restrict__ out, int64_t T_len,
+                            int64_t D) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = T_len * 2 * D;
+    if (idx >= total) return;
+    const int64_t t = idx / (2 * D);
+    const int64_t c = idx - t * (2 * D);
+    out[idx] = (c < D) ? a[t * D + c] : b[t * D + (c - D)];
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void copy_k_idx_kernel(const T *__restrict__ k_in, T *__restrict__ k_cache, int64_t T_len, int64_t pos0, int64_t D) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= T_len * D) return;
+    const int64_t t = idx / D;
+    const int64_t d = idx - t * D;
+    k_cache[(pos0 + t) * D + d] = k_in[idx];
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void split_dsa_qkv_and_cache_kernel(const T *__restrict__ qkv, T *__restrict__ q_out, T *__restrict__ k_cache,
+                                    T *__restrict__ v_cache, int64_t T_len, int64_t pos0, int64_t q_dim,
+                                    int64_t kv_dim) {
+    const int64_t row_w = q_dim + 2 * kv_dim;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= T_len * row_w) return;
+    const int64_t t = idx / row_w;
+    const int64_t c = idx - t * row_w;
+    if (c < q_dim) {
+        q_out[t * q_dim + c] = qkv[idx];
+    } else if (c < q_dim + kv_dim) {
+        k_cache[(pos0 + t) * kv_dim + (c - q_dim)] = qkv[idx];
+    } else {
+        v_cache[(pos0 + t) * kv_dim + (c - q_dim - kv_dim)] = qkv[idx];
+    }
+}
+
 }  // namespace
 
 void wide_residual_read_rmsnorm(const void *streams, const float *read_logit, const float *norm_w, void *out,
@@ -1037,6 +1119,90 @@ void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, 
         }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops launch");
+}
+
+void rmsnorm_standard(const void *x, const float *w, void *out, int64_t rows, int64_t D, float eps, Act act,
+                      hipStream_t stream) {
+    if (rows <= 0) return;
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(rmsnorm_standard_kernel<uint16_t>, dim3((unsigned)rows), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(out), rows, D, eps);
+    } else {
+        hipLaunchKernelGGL(rmsnorm_standard_kernel<float>, dim3((unsigned)rows), dim3(256), 0, stream,
+                           static_cast<const float *>(x), w, static_cast<float *>(out), rows, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "rmsnorm_standard launch");
+}
+
+void dsa_indexer_weights_proj(const void *x, const float *w_f32, float *out_f32, int64_t T, int64_t H_idx, int64_t D,
+                              float scale, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    const dim3 grid(static_cast<unsigned>(H_idx), static_cast<unsigned>(T));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(dsa_indexer_weights_proj_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w_f32, out_f32, T, H_idx, D, scale);
+    } else {
+        hipLaunchKernelGGL(dsa_indexer_weights_proj_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<const float *>(x), w_f32, out_f32, T, H_idx, D, scale);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "dsa_indexer_weights_proj launch");
+}
+
+void residual_add(const void *a, const void *b, void *out, int64_t N, Act act, hipStream_t stream) {
+    if (N <= 0) return;
+    const dim3 grid(static_cast<unsigned>((N + 255) / 256));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(residual_add_kernel<uint16_t>, grid, dim3(256), 0, stream, static_cast<const uint16_t *>(a),
+                           static_cast<const uint16_t *>(b), static_cast<uint16_t *>(out), N);
+    } else {
+        hipLaunchKernelGGL(residual_add_kernel<float>, grid, dim3(256), 0, stream, static_cast<const float *>(a),
+                           static_cast<const float *>(b), static_cast<float *>(out), N);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "residual_add launch");
+}
+
+void concat_last_dim(const void *a, const void *b, void *out, int64_t T, int64_t D, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    const dim3 grid(static_cast<unsigned>((T * 2 * D + 255) / 256));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(concat_last_dim_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(a), static_cast<const uint16_t *>(b),
+                           static_cast<uint16_t *>(out), T, D);
+    } else {
+        hipLaunchKernelGGL(concat_last_dim_kernel<float>, grid, dim3(256), 0, stream, static_cast<const float *>(a),
+                           static_cast<const float *>(b), static_cast<float *>(out), T, D);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "concat_last_dim launch");
+}
+
+void copy_k_idx(const void *k_in, void *k_cache, int64_t T, int64_t pos0, int64_t D, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    const dim3 grid(static_cast<unsigned>((T * D + 255) / 256));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(copy_k_idx_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(k_in), static_cast<uint16_t *>(k_cache), T, pos0, D);
+    } else {
+        hipLaunchKernelGGL(copy_k_idx_kernel<float>, grid, dim3(256), 0, stream, static_cast<const float *>(k_in),
+                           static_cast<float *>(k_cache), T, pos0, D);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "copy_k_idx launch");
+}
+
+void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,
+                             int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    const int64_t total = T * (q_dim + 2 * kv_dim);
+    const dim3 grid(static_cast<unsigned>((total + 255) / 256));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(split_dsa_qkv_and_cache_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(qkv), static_cast<uint16_t *>(q_out),
+                           static_cast<uint16_t *>(k_cache), static_cast<uint16_t *>(v_cache), T, pos0, q_dim, kv_dim);
+    } else {
+        hipLaunchKernelGGL(split_dsa_qkv_and_cache_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<const float *>(qkv), static_cast<float *>(q_out),
+                           static_cast<float *>(k_cache), static_cast<float *>(v_cache), T, pos0, q_dim, kv_dim);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "split_dsa_qkv_and_cache launch");
 }
 
 }  // namespace strix::kernels

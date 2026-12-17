@@ -12,6 +12,7 @@ struct Mistral5ConvertOptions {
     std::string checkpoint_dir;
     std::string out_path;
     int threads = 16;
+    int max_blocks = 0;  // 0 = all blocks + MTP; > 0 = first max_blocks only (truncated)
 };
 
 struct Mistral5ConvertResult {

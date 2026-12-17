@@ -1,0 +1,219 @@
+#pragma once
+
+// Mistral 5 Nano (mistral5) text model on GPU:
+//   - 3-stream Wide Residual backbone (num_residuals=3, max_forget=0.1)
+//   - 40 blocks: 32 Householder-3 Gated DeltaProduct (GDP) + 8 NoPE DSA Sparse MQA
+//   - 4 Dense FFNs (clamped_relu2) + 28 Latent-Shortcut MXFP4 MoE (512 experts, top-10) + 1 shared expert
+//   - Optional 1-layer MTP draft head
+
+#include "kernels/embedding.hpp"
+#include "kernels/types.hpp"
+#include "runtime/device_buffer.hpp"
+#include "runtime/faf_loader.hpp"
+#include "runtime/mxfp4_device.hpp"
+#include "runtime/qweight.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strix {
+
+struct Mistral5BlockInfo {
+    char mixer = 'M';  // 'M' = GDP, '*' = DSA
+    char ffn = 0;      // '-' = Dense, 'E' = MoE, 0 = none
+    int state_idx = 0; // index into GDP states (if 'M') or DSA KV caches (if '*')
+};
+
+struct Mistral5Dims {
+    int64_t d = 3072, n_blocks = 40, head_dim = 256, n_heads = 16, n_kv_heads = 1;
+    int64_t hidden_dim = 12288, vocab = 262144, max_positions = 1048576;
+    float norm_eps = 1e-5f, clamp_scale = 16.0f;
+
+    int64_t dsa_topk = 2048, idx_heads = 4, idx_dim = 128;
+    float dsa_norm_eps = 1e-6f;
+
+    int64_t experts = 512, top_k = 10, exp_hidden = 4096, exp_latent = 768;
+    float routed_scale = 3.16f;
+
+    int64_t gdp_hk = 24, gdp_hv = 24, gdp_dk = 128, gdp_dv = 64, gdp_conv = 4, gdp_nh = 3;
+    int64_t num_res = 3;
+    float max_forget = 0.1f;
+
+    std::string hybrid_layer_pattern;
+    std::vector<Mistral5BlockInfo> blocks;
+    int n_gdp = 0, n_dsa = 0;
+
+    int64_t gdp_conv_c() const { return gdp_hk * gdp_dk + gdp_hk * gdp_nh * gdp_dk + gdp_hv * gdp_nh * gdp_dv; }
+    int64_t gdp_o_dim() const { return gdp_hv * gdp_dv; }
+    int64_t q_dim() const { return n_heads * head_dim; }
+    int64_t kv_dim() const { return n_kv_heads * head_dim; }
+};
+
+class Mistral5Model {
+public:
+    Mistral5Model(const std::string &weights_path, kernels::Act act, bool allow_truncated = false,
+                  WeightPlacement placement = WeightPlacement::Device);
+
+    const Mistral5Dims &dims() const { return dims_; }
+    kernels::Act act() const { return act_; }
+    const FafDevice &weights() const { return *w_; }
+    bool truncated() const { return truncated_; }
+    bool has_mtp() const { return has_mtp_; }
+
+    struct Block {
+        const float *attn_read_logit = nullptr;
+        const float *attn_write_logit = nullptr;
+        const float *attn_ret_logit = nullptr;
+        const float *attn_norm = nullptr;
+
+        // GDP ('M')
+        QWeightView gdp_in_proj;
+        const uint16_t *gdp_decay_beta = nullptr;
+        const float *gdp_conv1d = nullptr;
+        const float *gdp_A_log = nullptr;
+        const float *gdp_dt_bias = nullptr;
+        const float *gdp_o_norm = nullptr;
+        QWeightView gdp_wo;
+
+        // DSA ('*')
+        QWeightView attn_qkv, attn_wo;
+        const float *idx_q_norm_w = nullptr, *idx_q_norm_b = nullptr;
+        QWeightView idx_wq_b;
+        const uint16_t *idx_wk = nullptr;
+        const float *idx_k_norm_w = nullptr, *idx_k_norm_b = nullptr;
+        const float *idx_weights_proj = nullptr;
+
+        // FFN ('-' or 'E')
+        const float *ffn_read_logit = nullptr;
+        const float *ffn_write_logit = nullptr;
+        const float *ffn_ret_logit = nullptr;
+        const float *ffn_norm = nullptr;
+
+        // Dense ('-')
+        QWeightView ffn_w1, ffn_w2;
+
+        // MoE ('E')
+        const float *moe_shortcut_read_logit = nullptr;
+        const float *moe_shortcut_pre_norm = nullptr;
+        const uint16_t *moe_gate = nullptr;
+        const float *moe_router_bias = nullptr;
+        QWeightView moe_down_proj;
+        const float *moe_expert_norm = nullptr;
+        QWeightView moe_up_proj;
+        QWeightView shared_w1, shared_w2;
+        Mxfp4DeviceView experts_w1, experts_w2;
+    };
+
+    struct MtpHead {
+        QWeightView mtp_linear;
+        const float *mtp_norm = nullptr;
+        const float *mtp_norm_e = nullptr;
+        const float *mtp_norm_h = nullptr;
+        Block block;  // single-stream DSA + MoE (no wide_residual logits)
+    };
+
+    const Block &block(int64_t i) const { return blocks_.at(static_cast<size_t>(i)); }
+    const uint16_t *embed() const { return embed_; }
+    const float *readout_logit() const { return readout_logit_; }
+    const float *final_norm() const { return final_norm_; }
+    const QWeightView &lm_head() const { return lm_head_; }
+    const MtpHead &mtp() const { return mtp_; }
+
+private:
+    Mistral5Dims dims_;
+    kernels::Act act_;
+    bool truncated_ = false;
+    bool has_mtp_ = false;
+    std::unique_ptr<FafDevice> w_;
+    std::vector<Block> blocks_;
+    const uint16_t *embed_ = nullptr;
+    const float *readout_logit_ = nullptr;
+    const float *final_norm_ = nullptr;
+    QWeightView lm_head_;
+    MtpHead mtp_;
+};
+
+struct Mistral5Snapshot {
+    int64_t pos = 0;
+    int64_t mtp_pos = 0;
+    std::vector<std::vector<uint8_t>> gdp_conv_states;
+    std::vector<std::vector<float>> gdp_s_states;
+    std::vector<uint8_t> last_h;
+};
+
+class Mistral5Session {
+public:
+    Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs = 1);
+    ~Mistral5Session();
+    Mistral5Session(const Mistral5Session &) = delete;
+    Mistral5Session &operator=(const Mistral5Session &) = delete;
+
+    int64_t capacity() const { return cap_; }
+    int64_t max_tokens() const { return max_chunk_; }
+    int64_t pos(int seq = 0) const;
+    void reset(int seq = 0);
+    void reset_all();
+
+    Mistral5Snapshot make_snapshot(int seq = 0) const;
+    void save_snapshot(Mistral5Snapshot &snap, int seq = 0) const;
+    void restore_snapshot(const Mistral5Snapshot &snap, int seq = 0);
+
+    // Forward tokens for sequence `seq` at its current pos(), returning last `n_logits` rows [n_logits, vocab] F32.
+    std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
+
+    // Single-step MTP draft forward using saved last_h and `token_id`, returning [vocab] F32 logits.
+    std::vector<float> forward_mtp(int32_t token_id, int64_t step, int seq = 0);
+
+private:
+    struct GdpState {
+        DeviceBuffer<uint8_t> conv;
+        DeviceBuffer<float> s;
+    };
+    struct DsaState {
+        DeviceBuffer<uint8_t> k_cache, v_cache, k_idx_cache;
+    };
+    struct SeqState {
+        int64_t pos = 0;
+        int64_t mtp_pos = 0;
+        std::vector<GdpState> gdp;
+        std::vector<DsaState> dsa;
+        DsaState mtp_dsa;
+        DeviceBuffer<uint8_t> last_h;
+    };
+
+    void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0);
+    void run_dsa_block(const Mistral5Model::Block &b, DsaState &st, const void *x_in, void *out, int64_t T,
+                       int64_t pos0);
+    void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T);
+    void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
+
+    const Mistral5Model &model_;
+    int64_t cap_ = 0, max_chunk_ = 0, n_seqs_ = 1, elem_bytes_ = 2;
+    int64_t scores_batch_ = 64, max_logits_rows_ = 16;
+    hipStream_t stream_ = nullptr;
+    std::vector<SeqState> seqs_;
+
+    // Shared scratch buffers
+    DeviceBuffer<uint8_t> streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_;
+    DeviceBuffer<uint8_t> gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_, gdp_normed_;
+    DeviceBuffer<float> gdp_beta_, gdp_g_;
+    DeviceBuffer<uint8_t> dsa_qkv_, dsa_q_, dsa_ao_;
+    DeviceBuffer<uint8_t> idx_q_in_, idx_q_, idx_k_;
+    DeviceBuffer<float> idx_w_, idx_scores_;
+    DeviceBuffer<int32_t> idx_topk_;
+    DeviceBuffer<uint8_t> idx_topk_ws_;
+    DeviceBuffer<float> dsa_split_ws_;
+    DeviceBuffer<uint8_t> ffn_mid_;
+    DeviceBuffer<float> moe_logits_, moe_weights_, moe_partial_;
+    DeviceBuffer<int32_t> moe_ids_;
+    DeviceBuffer<uint8_t> moe_lat_, moe_h_, moe_e_acc_, moe_ws_;
+    DeviceBuffer<uint32_t> moe_err_;
+    DeviceBuffer<uint8_t> mtp_emb_, mtp_cat_, mtp_h_;
+    DeviceBuffer<float> logits_buf_;
+    DeviceBuffer<int32_t> ids_dev_;
+    DeviceBuffer<kernels::EmbeddingError> emb_err_;
+};
+
+}  // namespace strix
