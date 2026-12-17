@@ -13,6 +13,7 @@
 #include "runtime/device_buffer.hpp"
 #include "runtime/qwen4exp.hpp"
 #include "runtime/qwen4moe.hpp"
+#include "runtime/mistral5.hpp"
 #include "serve/engine.hpp"
 #include "serve/http_server.hpp"
 #include "serve/json.hpp"
@@ -22,6 +23,7 @@
 #include "serve/prompt_cache.hpp"
 #include "serve/qwen4exp_backend.hpp"
 #include "serve/qwen4moe_backend.hpp"
+#include "serve/mistral5_backend.hpp"
 #include "serve/server_config.hpp"
 #include "serve/tokenizer.hpp"
 #include "serve/vocab_filter.hpp"
@@ -887,6 +889,99 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     return 0;
 }
 
+int run_mistral5(const ServerSettings &settings, const std::string &weights, const std::string &tokenizer_in,
+                 const std::string &gen_config) {
+    ServerConfig cfg;
+    cfg.host = settings.text("host");
+    cfg.port = (int)settings.integer("port");
+    cfg.request_read_timeout_s = (int)settings.integer("request-read-timeout-s");
+    cfg.model_id = settings.text("model-id");
+    cfg.model_aliases = settings.text("model-aliases");
+    cfg.api_key = settings.text("api-key");
+    const int64_t slot_capacity = settings.integer("slot-capacity");
+    const int64_t chunk = settings.integer("chunk");
+    const int64_t chunk_shared = settings.integer("chunk-shared");
+    const int64_t total_slots = settings.integer("total-slots");
+
+    std::string resolved_tok = tokenizer_in;
+    if (!std::filesystem::is_regular_file(resolved_tok)) {
+        const auto p_dir = std::filesystem::path(tokenizer_in).parent_path();
+        const auto w_dir = std::filesystem::path(weights).parent_path();
+        if (std::filesystem::is_regular_file(p_dir / "tekken.json")) resolved_tok = (p_dir / "tekken.json").string();
+        else if (std::filesystem::is_regular_file(w_dir / "tekken.json")) resolved_tok = (w_dir / "tekken.json").string();
+    }
+    const Tokenizer tok(resolved_tok);
+    slog(LogLevel::Debug, "startup: tokenizer %s (%d tokens, tekken=%s)", resolved_tok.c_str(), tok.size(),
+         tok.is_tekken() ? "yes" : "no");
+
+    if (settings.setting("chat-template").source == "default") {
+        cfg.chat_template = ChatTemplate::Mistral5;
+    } else {
+        cfg.chat_template = parse_chat_template(settings.text("chat-template"));
+    }
+
+    if (std::filesystem::is_regular_file(gen_config)) {
+        cfg.defaults = sampling_defaults(gen_config);
+    } else {
+        cfg.defaults.temperature = 1.0f;
+        cfg.defaults.top_k = 0;
+        cfg.defaults.top_p = 1.0f;
+    }
+
+    cfg.thinking_default = settings.on("thinking");
+    cfg.thinking_cap = settings.integer("thinking-cap");
+    cfg.thinking_cap_grace = settings.integer("thinking-cap-grace");
+
+    const WeightPlacement placement = parse_weight_placement(settings.text("placement"), "placement");
+    const bool use_mtp = settings.on("mtp");
+    const int64_t mtp_draft = settings.integer("mtp-draft");
+
+    Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, placement);
+    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots);
+
+    Engine::Options eng_opts;
+    eng_opts.mtp_margin = (float)settings.number("mtp-margin");
+    eng_opts.mtp_draft = mtp_draft;
+    eng_opts.suffix_draft = settings.on("suffix-draft");
+    eng_opts.suffix_draft_max = settings.integer("suffix-draft-max");
+    eng_opts.suffix_min_match = (int)settings.integer("suffix-min-match");
+    eng_opts.think_nudge = settings.on("think-nudge");
+    eng_opts.think_end_guard = settings.on("think-end-guard");
+    eng_opts.text_end_guard = settings.on("text-end-guard");
+    eng_opts.literal_tags = false;
+    eng_opts.think_close_on_call = settings.on("think-close-on-call");
+    eng_opts.shared_chunk = chunk_shared;
+    eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
+
+    std::atomic<bool> gpu_fatal{false};
+    HttpServer *server_ptr = nullptr;
+    eng_opts.on_fatal = [&](const std::string &) {
+        gpu_fatal = true;
+        if (server_ptr) server_ptr->stop();
+    };
+    Engine engine(backend, tok, eng_opts);
+    HttpServer server(engine, tok, cfg);
+    const int port = server.bind();
+    server_ptr = &server;
+    g_server = &server;
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+
+    const double gib = (double)(1ull << 30);
+    slog(LogLevel::Info, "startup: model %s: mistral5, %lld blocks, %.1f GiB loaded in %.1f s (%s)",
+         cfg.model_id.c_str(), (long long)model.dims().n_blocks, (double)model.weights().data_bytes() / gib,
+         model.weights().load_seconds(), weights.c_str());
+    slog(LogLevel::Info, "startup: serving %s on %s:%d", cfg.model_id.c_str(), cfg.host.c_str(), port);
+    server.serve();
+    g_server = nullptr;
+    if (gpu_fatal) {
+        std::fflush(nullptr);
+        std::_Exit(kExitGpuFatal);
+    }
+    slog(LogLevel::Info, "stopped");
+    return 0;
+}
+
 int run(int argc, char **argv) {
     ServerSettings settings(fastasfuck_server_options(models_dir()));
     settings.load(std::vector<std::string>(argv + 1, argv + argc));
@@ -923,6 +1018,8 @@ int run(int argc, char **argv) {
     const std::string weights = settings.text("weights"), ngram = settings.text("ngram");
     const std::string tokenizer = settings.text("tokenizer"), gen_config = settings.text("generation-config");
     const std::string arch = FafFile(weights).meta("arch");
+    if (arch == "mistral5")
+        return run_mistral5(settings, weights, tokenizer, gen_config);
     if (arch == "qwen4moe")
         return run_with_arch<Qwen4MoeModel, Qwen4MoeBackend, Qwen4MoeSession::kGroupedMinTokens>(
             settings, weights, ngram, tokenizer, gen_config);

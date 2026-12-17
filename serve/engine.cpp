@@ -183,17 +183,19 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
       options_(options),
       cache_(options.cache),
       capacity_(backend.capacity()),
-      im_start_(tok.id_of("<|im_start|>")),
-      im_end_(tok.id_of("<|im_end|>")),
-      eot_(tok.id_of("<|endoftext|>")),
-      think_end_(tok.id_of("</think>")),
+      im_start_(tok.is_tekken() ? tok.id_of("[/INST]") : tok.id_of("<|im_start|>")),
+      im_end_(tok.is_tekken() ? tok.id_of("</s>") : tok.id_of("<|im_end|>")),
+      eot_(tok.is_tekken() ? tok.id_of("</s>") : tok.id_of("<|endoftext|>")),
+      think_end_(tok.is_tekken() ? tok.id_of("[/THINK]") : tok.id_of("</think>")),
       masker_(tok, backend.logits_row()),
-      thinking_stop_(tok.encode(kThinkingStop)),
+      thinking_stop_(tok.is_tekken()
+                         ? tok.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n[/THINK]\n\n")
+                         : tok.encode(kThinkingStop)),
       nudge_{tok.encode(think_nudge1_text(options.think_nudge_wording)), tok.encode(kThinkNudge2)},
       nudge_nl_{tok.encode(std::string("\n\n") + think_nudge1_text(options.think_nudge_wording)),
                 tok.encode(std::string("\n\n") + kThinkNudge2)},
-      think_close_(tok.encode(kThinkCloseBeforeCall)),
-      call_begin_(tok.id_of("<tool_call>")) {
+      think_close_(tok.is_tekken() ? tok.encode("[/THINK]\n") : tok.encode(kThinkCloseBeforeCall)),
+      call_begin_(tok.is_tekken() ? tok.id_of("[TOOL_CALLS]") : tok.id_of("<tool_call>")) {
     STRIX_CHECK(backend.logits_row() >= tok.size(), "Engine: logits rows of ", backend.logits_row(),
                 " are shorter than the tokenizer's ", tok.size(), " tokens");
     STRIX_CHECK(options.shared_chunk >= 0, "Engine: shared_chunk ", options.shared_chunk, ", expected >= 0 (0 = off)");
@@ -201,13 +203,13 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
                 "Engine: prefill_yield_batches ", options.prefill_yield_batches, ", expected 1..16");
     STRIX_CHECK(backend.max_chunk() >= (int64_t)thinking_stop_.size() && backend.capacity() >= 2, "Engine: backend chunk ",
                 backend.max_chunk(), " (the thinking stop is ", thinking_stop_.size(), " tokens), capacity ", backend.capacity());
-    STRIX_CHECK(std::count(thinking_stop_.begin(), thinking_stop_.end(), tok.id_of("</think>")) == 1,
+    STRIX_CHECK(std::count(thinking_stop_.begin(), thinking_stop_.end(), think_end_) == 1,
                 "Engine: the thinking stop text doesn't tokenize to exactly one </think>");
     for (const auto *arr : {nudge_, nudge_nl_})
         for (int i = 0; i < 2; ++i) {
             const auto &n = arr[i];
             STRIX_CHECK(!n.empty() && (int64_t)n.size() <= backend.max_chunk() &&
-                            std::count(n.begin(), n.end(), tok.id_of("</think>")) == 0,
+                            std::count(n.begin(), n.end(), think_end_) == 0,
                         "Engine: a thinking nudge tokenizes to ", n.size(), " tokens (backend chunk ", backend.max_chunk(),
                         ") or contains </think> - it must leave the think block open");
         }

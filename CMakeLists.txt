@@ -297,7 +297,7 @@ set_target_properties(strix_webp PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF POSIT
 target_compile_options(strix_webp PRIVATE -O2 -w)  # third-party code kept unmodified, warnings included
 
 # The server on the real model (HIP runtime via strix_model).
-add_library(strix_serve_model STATIC serve/qwen_session_backend.cpp)
+add_library(strix_serve_model STATIC serve/qwen_session_backend.cpp serve/mistral5_backend.cpp)
 target_link_libraries(strix_serve_model PUBLIC strix_serve strix_model)
 
 
@@ -341,6 +341,7 @@ strix_add_exe(eval_href_faf strix_serve_model)
 strix_add_exe(test_linear_q6 strix_kernels strix_formats)
 strix_add_exe(test_mistral5_kernels strix_kernels strix_formats)
 strix_add_exe(test_mistral5_runtime strix_serve_model)
+strix_add_exe(test_mistral5_serve strix_serve_model)
 strix_add_exe(bench_linear_m strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)

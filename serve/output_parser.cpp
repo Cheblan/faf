@@ -152,9 +152,38 @@ bool parse_tool_call(const std::string &body, const json::Value *tools, ToolCall
     return true;
 }
 
+bool parse_mistral5_tool_call(const std::string &body, ToolCallOut &out) {
+    const size_t args_pos = body.find("[ARGS]");
+    if (args_pos == std::string::npos) return false;
+    std::string left = body.substr(0, args_pos);
+    std::string right = body.substr(args_pos + 6);
+    const size_t cid_pos = left.find("[CALL_ID]");
+    ToolCallOut call;
+    if (cid_pos != std::string::npos) {
+        call.name = unicode::python_strip(left.substr(0, cid_pos));
+        call.id = unicode::python_strip(left.substr(cid_pos + 9));
+    } else {
+        call.name = unicode::python_strip(left);
+    }
+    if (call.name.empty()) return false;
+    try {
+        json::Value v = json::Value::parse(right);
+        if (!v.is_object()) return false;
+        call.arguments = std::move(v);
+    } catch (...) {
+        return false;
+    }
+    out = std::move(call);
+    return true;
+}
+
 OutputParser::OutputParser(const Tokenizer &tok, Config cfg)
-    : tok_(tok), cfg_(std::move(cfg)), think_end_(tok.id_of("</think>")), call_begin_(tok.id_of("<tool_call>")),
-      call_end_(tok.id_of("</tool_call>")), phase_(cfg_.thinking ? Phase::Reasoning : Phase::Content), rng_(cfg_.id_seed) {
+    : tok_(tok), cfg_(std::move(cfg)), is_mistral5_(tok.is_tekken()),
+      think_begin_(is_mistral5_ ? tok.id_of("[THINK]") : -1),
+      think_end_(is_mistral5_ ? tok.id_of("[/THINK]") : tok.id_of("</think>")),
+      call_begin_(is_mistral5_ ? tok.id_of("[TOOL_CALLS]") : tok.id_of("<tool_call>")),
+      call_end_(is_mistral5_ ? -1 : tok.id_of("</tool_call>")),
+      phase_(cfg_.thinking ? Phase::Reasoning : Phase::Content), rng_(cfg_.id_seed) {
     for (const std::string &s : cfg_.stop) {
         STRIX_CHECK(!s.empty() && json::valid_utf8(s), "OutputParser: stop strings must be non-empty UTF-8");
         max_stop_ = std::max(max_stop_, s.size());
@@ -360,20 +389,27 @@ int OutputParser::heading_levels_above() const {
     return above;
 }
 
+bool OutputParser::flush_mistral5_call(std::vector<OutputEvent> &out) {
+    if (ToolCallOut call; json::valid_utf8(call_body_) && parse_mistral5_tool_call(call_body_, call)) {
+        if (call.id.empty()) call.id = new_call_id();
+        release(content_, out, true);
+        out.push_back({OutputEvent::Kind::ToolCall, {}, std::move(call), {}});
+        ++tool_calls_;
+        return true;
+    }
+    add(content_, "[TOOL_CALLS]" + call_body_, out, &stopped_);
+    return false;
+}
+
 bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
     STRIX_CHECK(!stopped_, "OutputParser::feed after a stop string ended generation");
     const std::string &bytes = tok_.token_bytes(id);
     // A tag not after a newline is the tag's text (Config::literal_tags): the model naming a control token in prose
-    // does not open a call.
+    // does not open a call. For Tekken (is_mistral5_), dedicated control tokens are always structural.
     const bool after_nl = after_newline_;
     after_newline_ = !bytes.empty() && bytes.back() == '\n';
-    // And a tag at the head of a line inside a ``` block the answer has not closed is an example the model is showing
-    // the reader, not a request to run something: an engine that eats a guard's own documentation as an argument
-    // stream loses the rest of the report silently. Only the text channel gets that shelter - inside a call the
-    // closer still has to close, whatever the argument's JSON happens to mention - and it is the newline rule
-    // inverted, so it cannot turn a real call (which the template puts after a newline) into prose.
-    const bool structure = !cfg_.literal_tags || after_nl;
-    const bool prose = structure && cfg_.literal_tags && in_fence();  // a tag the answer is only quoting
+    const bool structure = is_mistral5_ || !cfg_.literal_tags || after_nl;
+    const bool prose = !is_mistral5_ && structure && cfg_.literal_tags && in_fence();
     switch (phase_) {
     case Phase::Reasoning:
         ++reasoning_tokens_;
@@ -387,6 +423,11 @@ bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
         }
         return false;
     case Phase::Content:
+        if (is_mistral5_ && id == think_begin_) {
+            release(content_, out, true);
+            phase_ = Phase::Reasoning;
+            return false;
+        }
         if (id == call_begin_ && structure && !prose) {  // held content stays held
             phase_ = Phase::Call;
             call_body_.clear();
@@ -397,6 +438,15 @@ bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
         add(content_, bytes, out, &stopped_);
         return stopped_;
     case Phase::Call:
+        if (is_mistral5_) {
+            if (id == call_begin_) {
+                flush_mistral5_call(out);
+                call_body_.clear();
+                return stopped_;
+            }
+            call_body_ += bytes;
+            return false;
+        }
         if (id != call_end_ || !structure) {
             call_body_ += bytes;
             if (cfg_.stream_calls) advance_call(out);
@@ -667,11 +717,16 @@ void OutputParser::advance_call(std::vector<OutputEvent> &out) {
 
 void OutputParser::finish(std::vector<OutputEvent> &out) {
     if (phase_ == Phase::Call) {
-        dropped_call_ = true;
-        // A streamed one went out: it stays a call, unterminated (finish_reason tool_calls unless it's length).
-        if (cfg_.stream_calls && call_state_ != CallState::Header && call_state_ != CallState::FnName &&
-            call_state_ != CallState::NoHeader)
-            ++malformed_calls_;
+        if (is_mistral5_) {
+            flush_mistral5_call(out);
+            phase_ = Phase::Content;
+        } else {
+            dropped_call_ = true;
+            // A streamed one went out: it stays a call, unterminated (finish_reason tool_calls unless it's length).
+            if (cfg_.stream_calls && call_state_ != CallState::Header && call_state_ != CallState::FnName &&
+                call_state_ != CallState::NoHeader)
+                ++malformed_calls_;
+        }
     }
     release(reasoning_, out, true);
     release(content_, out, true);
