@@ -4,6 +4,7 @@
 #include "common/hip_check.hpp"
 #include "kernels/fwht.hpp"
 #include "kernels/gdp.hpp"
+#include "kernels/linear_ht4.hpp"
 #include "kernels/linear_q4.hpp"
 #include "kernels/mistral5_ops.hpp"
 #include "kernels/moe_grouped.hpp"
@@ -961,6 +962,61 @@ int main() {
                 if (r1[i] != r2[i]) ++diff_d;
             STRIX_CHECK(diff_d == 0, "Fuse D mismatch: diff_d=", diff_d);
             std::printf("[PASS] pass3_fuses (A, B, C, D): 0-ULP exact match!\n");
+        }
+
+        // HT4 M=9,12,16 0-ULP vs M=1 + partial-prefix DSA (pos0=1500, T=1000, topk=2048)
+        {
+            std::mt19937 rng(888);
+            const int64_t N = 3072, K = 3072, M_max = 16;
+            std::vector<uint8_t> h_q((N / 16) * (K / 16) * 128);
+            for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = static_cast<uint8_t>((i * 131 + 7) & 0xFFu);
+            std::vector<uint16_t> h_x(M_max * K);
+            for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = static_cast<uint16_t>(0x3C00u ^ ((i * 29) & 0x03FFu));
+            auto d_q = DeviceBuffer<uint8_t>::from_host(h_q, "ht4_q");
+            auto d_x = DeviceBuffer<uint16_t>::from_host(h_x, "ht4_x");
+            DeviceBuffer<float> d_y1(M_max * N, "ht4_y1"), d_ym(M_max * N, "ht4_ym");
+            Ht4DeviceView hv{d_q.get(), nullptr, nullptr, N, K};
+            for (int64_t m = 0; m < M_max; ++m) {
+                linear_ht4_raw_decode(d_x.get() + m * K, hv, d_y1.get() + m * N, 1, stream);
+            }
+            for (int64_t M : {9, 12, 16}) {
+                linear_ht4_raw_decode(d_x.get(), hv, d_ym.get(), M, stream);
+                STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+                auto y1 = d_y1.to_host(), ym = d_ym.to_host();
+                float max_d = 0.0f;
+                for (int64_t i = 0; i < M * N; ++i) max_d = std::max(max_d, std::abs(y1[i] - ym[i]));
+                STRIX_CHECK(max_d == 0.0f, "HT4 M=", M, " vs M=1 mismatch max_d=", max_d);
+            }
+
+            const int64_t T = 1000, pos0 = 1500, Hq = 4, D = 256, topk = 2048;
+            std::vector<uint16_t> qv(T * Hq * D, 0x3C00), kv((pos0 + T) * D, 0x3C00), vv((pos0 + T) * D, 0x3C00);
+            std::vector<int32_t> topk_full(T * topk, -1), topk_part(T * topk, -999999);
+            for (int64_t t = 0; t < T; ++t) {
+                if (pos0 + t + 1 > topk) {
+                    for (int64_t k = 0; k < topk; ++k) {
+                        int32_t idx = static_cast<int32_t>((k * 7) % (pos0 + t + 1));
+                        topk_full[t * topk + k] = idx;
+                        topk_part[t * topk + k] = idx;
+                    }
+                }
+            }
+            auto d_qd = DeviceBuffer<uint16_t>::from_host(qv, "dq");
+            auto d_kd = DeviceBuffer<uint16_t>::from_host(kv, "dk");
+            auto d_vd = DeviceBuffer<uint16_t>::from_host(vv, "dv");
+            auto d_tf = DeviceBuffer<int32_t>::from_host(topk_full, "tf");
+            auto d_tp = DeviceBuffer<int32_t>::from_host(topk_part, "tp");
+            DeviceBuffer<uint16_t> d_o1(T * Hq * D, "do1"), d_o2(T * Hq * D, "do2");
+            dsa_mqa_attention(d_qd.get(), d_kd.get(), d_vd.get(), d_tf.get(), d_o1.get(), T, pos0, Hq, D, topk,
+                              1.0f / 16.0f, Act::BF16, stream);
+            dsa_mqa_attention(d_qd.get(), d_kd.get(), d_vd.get(), d_tp.get(), d_o2.get(), T, pos0, Hq, D, topk,
+                              1.0f / 16.0f, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            auto o1 = d_o1.to_host(), o2 = d_o2.to_host();
+            int dsa_diff = 0;
+            for (size_t i = 0; i < o1.size(); ++i)
+                if (o1[i] != o2[i]) ++dsa_diff;
+            STRIX_CHECK(dsa_diff == 0, "DSA partial-prefix mismatch: dsa_diff=", dsa_diff);
+            std::printf("[PASS] ht4_m9_12_16 (0-ULP vs M=1) + dsa_partial_prefix (pos0=1500, T=1000)\n");
         }
 
         STRIX_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");

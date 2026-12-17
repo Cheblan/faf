@@ -42,27 +42,9 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
 
     const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (n_tile * k_tiles + wave_id) * 32);
     const uint32_t *w_u_ptr = DualTile ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32) : nullptr;
-    const uint16_t *x_ptr[MR];
-#pragma unroll
-    for (int m = 0; m < MR; ++m) {
-        if constexpr (ExactM) {
-            x_ptr[m] = ht4_uniform_ptr(x_rot_f16 + (m0 + m) * K + ((int64_t)wave_id << 4));
-        } else {
-            x_ptr[m] = (MR == 1 || (m0 + m < M)) ? ht4_uniform_ptr(x_rot_f16 + (m0 + m) * K + ((int64_t)wave_id << 4))
-                                                 : nullptr;
-        }
-    }
+    const uint16_t *x_base = ht4_uniform_ptr(x_rot_f16 + m0 * K + ((int64_t)wave_id << 4));
 
     auto step = [&](uint32_t cg, uint32_t cu) {
-        uint4 xvs[MR];
-#pragma unroll
-        for (int m = 0; m < MR; ++m) {
-            if constexpr (ExactM) {
-                xvs[m] = ht4_load_u4_saddr(x_ptr[m], x_lane_off);
-            } else if (x_ptr[m]) {
-                xvs[m] = ht4_load_u4_saddr(x_ptr[m], x_lane_off);
-            }
-        }
         const uint32_t pg = __shfl(cg, (lane - 1) & 31, 32);
         uint32_t g01, g23, g45, g67;
         ht4_decode_u32_to_f16x2_4<true>(pg, cg, g01, g23, g45, g67);
@@ -73,16 +55,17 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
         }
 #pragma unroll
         for (int m = 0; m < MR; ++m) {
-            if (ExactM || x_ptr[m]) {
-                acc_g[m] = ht4_fdot2_u32(g01, xvs[m].x, acc_g[m]);
-                acc_g[m] = ht4_fdot2_u32(g23, xvs[m].y, acc_g[m]);
-                acc_g[m] = ht4_fdot2_u32(g45, xvs[m].z, acc_g[m]);
-                acc_g[m] = ht4_fdot2_u32(g67, xvs[m].w, acc_g[m]);
+            if (ExactM || (m0 + m < M)) {
+                const uint4 xv = ht4_load_u4_saddr(x_base + (int64_t)m * K, x_lane_off);
+                acc_g[m] = ht4_fdot2_u32(g01, xv.x, acc_g[m]);
+                acc_g[m] = ht4_fdot2_u32(g23, xv.y, acc_g[m]);
+                acc_g[m] = ht4_fdot2_u32(g45, xv.z, acc_g[m]);
+                acc_g[m] = ht4_fdot2_u32(g67, xv.w, acc_g[m]);
                 if constexpr (DualTile) {
-                    acc_u[m] = ht4_fdot2_u32(u01, xvs[m].x, acc_u[m]);
-                    acc_u[m] = ht4_fdot2_u32(u23, xvs[m].y, acc_u[m]);
-                    acc_u[m] = ht4_fdot2_u32(u45, xvs[m].z, acc_u[m]);
-                    acc_u[m] = ht4_fdot2_u32(u67, xvs[m].w, acc_u[m]);
+                    acc_u[m] = ht4_fdot2_u32(u01, xv.x, acc_u[m]);
+                    acc_u[m] = ht4_fdot2_u32(u23, xv.y, acc_u[m]);
+                    acc_u[m] = ht4_fdot2_u32(u45, xv.z, acc_u[m]);
+                    acc_u[m] = ht4_fdot2_u32(u67, xv.w, acc_u[m]);
                 }
             }
         }
@@ -100,10 +83,7 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
             step(cg, cu);
             cg = ncg;
             cu = ncu;
-#pragma unroll
-            for (int m = 0; m < MR; ++m) {
-                if (ExactM || x_ptr[m]) x_ptr[m] += KS * 16;
-            }
+            x_base += KS * 16;
         }
         step(cg, cu);
     }
@@ -690,6 +670,10 @@ void launch_raw_decode_rows(const uint16_t *x_rot_f16, const uint32_t *q_u32, fl
     else if (M == 6) launch_decode_mr<6, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 7) launch_decode_mr<7, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 8) launch_decode_mr<8, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (!DualTile && M <= 11) launch_decode_mr<12, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (!DualTile && M == 12) launch_decode_mr<12, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (!DualTile && M <= 15) launch_decode_mr<16, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
+    else if (!DualTile && M == 16) launch_decode_mr<16, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 9) launch_decode_mr<5, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 10) launch_decode_mr<5, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 11) launch_decode_mr<6, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);

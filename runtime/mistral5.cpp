@@ -527,27 +527,36 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, DsaState &st,
                             act, stream_);
 
     // 2. Always populate indexer k_idx_cache (needed if future tokens exceed dsa_topk!)
-    linear_bf16w(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
+    if (T >= 16 && (dm.d % 64) == 0) {
+        linear_bf16w_wmma(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
+    } else {
+        linear_bf16w(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
+    }
     layernorm_f32(idx_k_.get(), b.idx_k_norm_w, b.idx_k_norm_b, idx_k_.get(), T, dm.idx_dim, dm.dsa_norm_eps, act, act,
                   stream_);
     copy_k_idx(idx_k_.get(), st.k_idx_cache.get(), T, pos0, dm.idx_dim, act, stream_);
 
     const int32_t *topk_ptr = nullptr;
     if (pos0 + T > dm.dsa_topk) {
-        layernorm_f32(x_in, b.idx_q_norm_w, b.idx_q_norm_b, idx_q_in_.get(), T, dm.d, dm.dsa_norm_eps, act, act,
+        const int64_t t_start = std::max<int64_t>(0, dm.dsa_topk - pos0);
+        const int64_t t_cnt = T - t_start;
+        const uint8_t *x_slice = static_cast<const uint8_t *>(x_in) + static_cast<size_t>(t_start * dm.d) * elem_bytes_;
+        layernorm_f32(x_slice, b.idx_q_norm_w, b.idx_q_norm_b, idx_q_in_.get(), t_cnt, dm.d, dm.dsa_norm_eps, act, act,
                       stream_);
-        run_linear(idx_q_in_.get(), b.idx_wq_b, idx_q_.get(), T, act);
+        run_linear(idx_q_in_.get(), b.idx_wq_b, idx_q_.get(), t_cnt, act);
         const float w_scale = 1.0f / (std::sqrt(static_cast<float>(dm.idx_dim)) *
                                       std::sqrt(static_cast<float>(dm.idx_heads)));
-        dsa_indexer_weights_proj(x_in, b.idx_weights_proj, idx_w_.get(), T, dm.idx_heads, dm.d, w_scale, act, stream_);
+        dsa_indexer_weights_proj(x_slice, b.idx_weights_proj, idx_w_.get(), t_cnt, dm.idx_heads, dm.d, w_scale, act,
+                                 stream_);
 
-        for (int64_t q0 = 0; q0 < T; q0 += scores_batch_) {
-            const int64_t qb = std::min<int64_t>(scores_batch_, T - q0);
+        for (int64_t q0 = 0; q0 < t_cnt; q0 += scores_batch_) {
+            const int64_t qb = std::min<int64_t>(scores_batch_, t_cnt - q0);
             const size_t q_off = static_cast<size_t>(q0 * dm.idx_heads * dm.idx_dim) * elem_bytes_;
-            void *tws = (qb <= 16 && (pos0 + q0 + qb) > 8192) ? idx_topk_ws_.get() : nullptr;
+            void *tws = (qb <= 16 && (pos0 + t_start + q0 + qb) > 8192) ? idx_topk_ws_.get() : nullptr;
             dsa_indexer_scores_topk(idx_q_.get() + q_off, st.k_idx_cache.get(), idx_w_.get() + q0 * dm.idx_heads,
-                                    idx_topk_.get() + q0 * dm.dsa_topk, idx_scores_.get(), cap_, qb, pos0 + q0,
-                                    dm.idx_heads, dm.idx_dim, dm.dsa_topk, 1.0f, act, stream_, tws);
+                                    idx_topk_.get() + (t_start + q0) * dm.dsa_topk, idx_scores_.get(), cap_, qb,
+                                    pos0 + t_start + q0, dm.idx_heads, dm.idx_dim, dm.dsa_topk, 1.0f, act, stream_,
+                                    tws);
         }
         topk_ptr = idx_topk_.get();
     }
@@ -656,8 +665,13 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                                        dm.norm_eps, act, stream_);
             run_linear(x_buf_.get(), b.gdp_in_proj, proj_dst, T, act);
         }
-        linear_bf16w(x_buf_.get(), b.gdp_decay_beta, db_dst, T, dm.gdp_hv + dm.gdp_hv * dm.gdp_nh, dm.d, act, act,
-                     stream_);
+        if (T >= 16 && (dm.d % 64) == 0) {
+            linear_bf16w_wmma(x_buf_.get(), b.gdp_decay_beta, db_dst, T, dm.gdp_hv + dm.gdp_hv * dm.gdp_nh, dm.d, act,
+                              act, stream_);
+        } else {
+            linear_bf16w(x_buf_.get(), b.gdp_decay_beta, db_dst, T, dm.gdp_hv + dm.gdp_hv * dm.gdp_nh, dm.d, act, act,
+                         stream_);
+        }
 
         GdpFrontShape fs;
         fs.T = T;
@@ -935,8 +949,13 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                     split_dsa_qkv_and_cache(dsa_qkv_.get(), nullptr, st.mtp_dsa.k_cache.get(),
                                             st.mtp_dsa.v_cache.get(), cn, mtp_pos0 + off, /*q_dim=*/0, dm.kv_dim(),
                                             act, stream_);
-                    linear_bf16w(mtp_h_batch_.get(), mtp.block.idx_wk, idx_k_.get(), cn, dm.idx_dim, dm.d, act, act,
-                                 stream_);
+                    if (cn >= 16 && (dm.d % 64) == 0) {
+                        linear_bf16w_wmma(mtp_h_batch_.get(), mtp.block.idx_wk, idx_k_.get(), cn, dm.idx_dim, dm.d, act,
+                                          act, stream_);
+                    } else {
+                        linear_bf16w(mtp_h_batch_.get(), mtp.block.idx_wk, idx_k_.get(), cn, dm.idx_dim, dm.d, act, act,
+                                     stream_);
+                    }
                     layernorm_f32(idx_k_.get(), mtp.block.idx_k_norm_w, mtp.block.idx_k_norm_b, idx_k_.get(), cn,
                                   dm.idx_dim, dm.dsa_norm_eps, act, act, stream_);
                     copy_k_idx(idx_k_.get(), st.mtp_dsa.k_idx_cache.get(), cn, mtp_pos0 + off, dm.idx_dim, act,
