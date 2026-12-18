@@ -133,7 +133,7 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
     alignas(16) __shared__ uint16_t s_Q[Hq][D];
     alignas(16) __shared__ union {
         alignas(16) uint16_t K[Bc][264];
-        alignas(16) uint16_t Vt[D][32];
+        alignas(16) uint16_t Vt[D][40];
     } u_kv;
     alignas(16) __shared__ uint16_t s_P[Hq][32];
     __shared__ int32_t s_key_idx[Bc];
@@ -253,29 +253,41 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
             s_l[tid] = s_l[tid] * s_rescale[tid] + (s_l_wave[0][tid] + s_l_wave[1][tid]);
         }
 
-        // 4. Load V[32, 256] transposed into u_kv.Vt[256][32]: 4 groups of 8 lanes load 4 keys at once
-        const int g = lane >> 3;   // 0..3
-        const int l8 = lane & 7;   // 0..7
-        for (int j4 = 0; j4 < 4; ++j4) {
-            const int j = wid * 16 + j4 * 4 + g;
-            const int32_t k_pos = s_key_idx[j];
-            for (int d_blk = 0; d_blk < 4; ++d_blk) {
-                const int d0 = d_blk * 64 + l8 * 8;
-                uint4 val = {0, 0, 0, 0};
-                if (k_pos >= 0) {
-                    const int64_t row_off = block_table
-                        ? (static_cast<int64_t>(k_pos >> 8) * page_stride_elems +
-                           static_cast<int64_t>(k_pos & 255) * D)
-                        : (static_cast<int64_t>(k_pos) * D);
-                    val = *reinterpret_cast<const uint4 *>(v_cache + row_off + d0);
-                }
-                const uint32_t w[4] = {val.x, val.y, val.z, val.w};
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    u_kv.Vt[d0 + i * 2 + 0][j] = static_cast<uint16_t>(w[i] & 0xFFFFu);
-                    u_kv.Vt[d0 + i * 2 + 1][j] = static_cast<uint16_t>(w[i] >> 16);
-                }
+        // 4. Load V[32, 256] transposed into u_kv.Vt[256][40] with 0 LDS bank conflicts via 4x4 warp-butterfly
+        const int k4 = lane & 3;
+        const int j4 = (lane >> 2) & 3;
+        const int half = lane >> 4;
+        const int j_base = wid * 16 + j4 * 4;
+        const int32_t k_pos = s_key_idx[j_base + k4];
+        for (int d_iter = 0; d_iter < 16; ++d_iter) {
+            const int d0 = d_iter * 16 + half * 8;
+            uint4 val = {0, 0, 0, 0};
+            if (k_pos >= 0) {
+                const int64_t row_off = block_table
+                    ? (static_cast<int64_t>(k_pos >> 8) * page_stride_elems +
+                       static_cast<int64_t>(k_pos & 255) * D)
+                    : (static_cast<int64_t>(k_pos) * D);
+                val = *reinterpret_cast<const uint4 *>(v_cache + row_off + d0);
             }
+            const uint32_t p0 = (k4 & 1) ? val.x : val.y;
+            const uint32_t p1 = (k4 & 1) ? val.z : val.w;
+            const uint32_t r0 = __shfl_xor(p0, 1, 32);
+            const uint32_t r1 = __shfl_xor(p1, 1, 32);
+            const uint32_t q_lo0 = (k4 & 1) ? r0 : val.x;
+            const uint32_t q_lo1 = (k4 & 1) ? val.y : r0;
+            const uint32_t q_hi0 = (k4 & 1) ? r1 : val.z;
+            const uint32_t q_hi1 = (k4 & 1) ? val.w : r1;
+            const uint32_t s0 = __shfl_xor((k4 & 2) ? q_lo0 : q_hi0, 2, 32);
+            const uint32_t s1 = __shfl_xor((k4 & 2) ? q_lo1 : q_hi1, 2, 32);
+            const uint32_t k0w = (k4 & 2) ? s0    : q_lo0;
+            const uint32_t k1w = (k4 & 2) ? s1    : q_lo1;
+            const uint32_t k2w = (k4 & 2) ? q_hi0 : s0;
+            const uint32_t k3w = (k4 & 2) ? q_hi1 : s1;
+            const uint2 row_even = make_uint2((k0w & 0xFFFFu) | (k1w << 16), (k2w & 0xFFFFu) | (k3w << 16));
+            const uint2 row_odd  = make_uint2((k0w >> 16) | (k1w & 0xFFFF0000u), (k2w >> 16) | (k3w & 0xFFFF0000u));
+            const int d_row = d0 + k4 * 2;
+            *reinterpret_cast<uint2 *>(&u_kv.Vt[d_row + 0][j_base]) = row_even;
+            *reinterpret_cast<uint2 *>(&u_kv.Vt[d_row + 1][j_base]) = row_odd;
         }
         lds_barrier();
 
@@ -290,7 +302,7 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
                 const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], 32);
-                const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.Vt[d_tile * 16][c * 16], 32);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.Vt[d_tile * 16][c * 16], 40);
                 O_acc[dt_i] = wmma_bf16(a, b, O_acc[dt_i]);
             }
         }
@@ -773,7 +785,7 @@ void dsa_mqa_prefill_wmma_kv8_kernel(const uint16_t *__restrict__ q, Kv8View kv,
     alignas(16) __shared__ uint16_t s_Q[Hq][D];
     alignas(16) __shared__ union {
         alignas(16) uint16_t K[Bc][264];
-        alignas(16) uint16_t Vt[D][32];
+        alignas(16) uint16_t Vt[D][40];
     } u_kv;
     alignas(16) __shared__ uint16_t s_P[Hq][32];
     __shared__ int32_t s_key_idx[Bc];
@@ -890,35 +902,47 @@ void dsa_mqa_prefill_wmma_kv8_kernel(const uint16_t *__restrict__ q, Kv8View kv,
             s_l[tid] = s_l[tid] * s_rescale[tid] + (s_l_wave[0][tid] + s_l_wave[1][tid]);
         }
 
-        // 4. Load V[32, 256] transposed into u_kv.Vt[256][32]
-        const int g = lane >> 3;
-        const int l8 = lane & 7;
-        for (int j4 = 0; j4 < 4; ++j4) {
-            const int j = wid * 16 + j4 * 4 + g;
-            const int32_t s = s_key_idx[j];
-            kv8_math::Kv8Reader<uint16_t>::Row vr{};
-            if constexpr (!kStaged) {
-                if (s >= 0 && s < g0) vr = reader.vrow(s);
-            }
-            for (int d_blk = 0; d_blk < 4; ++d_blk) {
-                const int d0 = d_blk * 64 + l8 * 8;
-                uint4 val = {0, 0, 0, 0};
-                if (s >= 0) {
-                    if (s >= g0) {
-                        val = reader.vexact(s, d0);
-                    } else if constexpr (kStaged) {
-                        val = *reinterpret_cast<const uint4 *>(staged_v + static_cast<int64_t>(s) * D + d0);
-                    } else {
-                        val = reader.v_at(vr, d0);
-                    }
-                }
-                const uint32_t w[4] = {val.x, val.y, val.z, val.w};
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    u_kv.Vt[d0 + i * 2 + 0][j] = static_cast<uint16_t>(w[i] & 0xFFFFu);
-                    u_kv.Vt[d0 + i * 2 + 1][j] = static_cast<uint16_t>(w[i] >> 16);
+        // 4. Load V[32, 256] transposed into u_kv.Vt[256][40] with 0 LDS bank conflicts via 4x4 warp-butterfly
+        const int k4 = lane & 3;
+        const int j4 = (lane >> 2) & 3;
+        const int half = lane >> 4;
+        const int j_base = wid * 16 + j4 * 4;
+        const int32_t s = s_key_idx[j_base + k4];
+        kv8_math::Kv8Reader<uint16_t>::Row vr{};
+        if constexpr (!kStaged) {
+            if (s >= 0 && s < g0) vr = reader.vrow(s);
+        }
+        for (int d_iter = 0; d_iter < 16; ++d_iter) {
+            const int d0 = d_iter * 16 + half * 8;
+            uint4 val = {0, 0, 0, 0};
+            if (s >= 0) {
+                if (s >= g0) {
+                    val = reader.vexact(s, d0);
+                } else if constexpr (kStaged) {
+                    val = *reinterpret_cast<const uint4 *>(staged_v + static_cast<int64_t>(s) * D + d0);
+                } else {
+                    val = reader.v_at(vr, d0);
                 }
             }
+            const uint32_t p0 = (k4 & 1) ? val.x : val.y;
+            const uint32_t p1 = (k4 & 1) ? val.z : val.w;
+            const uint32_t r0 = __shfl_xor(p0, 1, 32);
+            const uint32_t r1 = __shfl_xor(p1, 1, 32);
+            const uint32_t q_lo0 = (k4 & 1) ? r0 : val.x;
+            const uint32_t q_lo1 = (k4 & 1) ? val.y : r0;
+            const uint32_t q_hi0 = (k4 & 1) ? r1 : val.z;
+            const uint32_t q_hi1 = (k4 & 1) ? val.w : r1;
+            const uint32_t s0 = __shfl_xor((k4 & 2) ? q_lo0 : q_hi0, 2, 32);
+            const uint32_t s1 = __shfl_xor((k4 & 2) ? q_lo1 : q_hi1, 2, 32);
+            const uint32_t k0w = (k4 & 2) ? s0    : q_lo0;
+            const uint32_t k1w = (k4 & 2) ? s1    : q_lo1;
+            const uint32_t k2w = (k4 & 2) ? q_hi0 : s0;
+            const uint32_t k3w = (k4 & 2) ? q_hi1 : s1;
+            const uint2 row_even = make_uint2((k0w & 0xFFFFu) | (k1w << 16), (k2w & 0xFFFFu) | (k3w << 16));
+            const uint2 row_odd  = make_uint2((k0w >> 16) | (k1w & 0xFFFF0000u), (k2w >> 16) | (k3w & 0xFFFF0000u));
+            const int d_row = d0 + k4 * 2;
+            *reinterpret_cast<uint2 *>(&u_kv.Vt[d_row + 0][j_base]) = row_even;
+            *reinterpret_cast<uint2 *>(&u_kv.Vt[d_row + 1][j_base]) = row_odd;
         }
         lds_barrier();
 
@@ -931,7 +955,7 @@ void dsa_mqa_prefill_wmma_kv8_kernel(const uint16_t *__restrict__ q, Kv8View kv,
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
                 const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], 32);
-                const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.Vt[d_tile * 16][c * 16], 32);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.Vt[d_tile * 16][c * 16], 40);
                 O_acc[dt_i] = wmma_bf16(a, b, O_acc[dt_i]);
             }
         }

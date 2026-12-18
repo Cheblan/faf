@@ -1173,10 +1173,22 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         fs.in_ts = gdp_c + gdp_o;
         fs.db_ts = dm.gdp_hv + dm.gdp_hv * dm.gdp_nh;
         if (T >= 32) {
-            gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
-                           b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), b.gdp_o_norm, gdp_normed_.get(),
-                           dm.norm_eps, act, stream_);
-            run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+            if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+                gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
+                               b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), nullptr, gdp_normed_.get(),
+                               dm.norm_eps, act, stream_);
+                ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
+                ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
+                gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
+                                                 b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps,
+                                                 act, stream_);
+                linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_wo.ht4, mixer_out_.get(), ht4_sc_.y_f32, T, act, stream_);
+            } else {
+                gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
+                               b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), b.gdp_o_norm,
+                               gdp_normed_.get(), dm.norm_eps, act, stream_);
+                run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+            }
         } else {
             gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log,
                       b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);

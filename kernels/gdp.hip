@@ -462,40 +462,44 @@ void gdp_chunked_8tok_kernel(const T *__restrict__ qkv, int64_t C, const float *
 // Grid: Hv (24), Block: 512 (16 Wave32 waves).
 // Holds S[64, 128] in registers (4 rows x 4 floats = 16 VGPRs/thread) + 3-tap conv1d history in registers.
 template <typename T>
-__launch_bounds__(512) __global__
-void gdp_fused_scan_kernel(const T *__restrict__ in_proj, int64_t in_ts, const T *__restrict__ decay_beta,
-                           int64_t db_ts, const float *__restrict__ conv_w, const T *__restrict__ conv_state_in,
-                           T *__restrict__ conv_state_out, bool reset_state, const float *__restrict__ A_log,
-                           const float *__restrict__ dt_bias, const float *__restrict__ state_in,
-                           float *__restrict__ state_out, const float *__restrict__ o_norm_w, T *__restrict__ y_out,
-                           int64_t T_len, int64_t Hk, int64_t Hv, float eps) {
+__launch_bounds__(128) __global__
+void gdp_fused_scan_tile16_kernel(const T *__restrict__ in_proj, int64_t in_ts, const T *__restrict__ decay_beta,
+                                  int64_t db_ts, const float *__restrict__ conv_w,
+                                  const T *__restrict__ conv_state_in, T *__restrict__ conv_state_out,
+                                  bool reset_state, const float *__restrict__ A_log,
+                                  const float *__restrict__ dt_bias, const float *__restrict__ state_in,
+                                  float *__restrict__ state_out, T *__restrict__ out_raw, int64_t T_len,
+                                  int64_t Hk, int64_t Hv) {
     constexpr int kTileT = 8;
     constexpr int kDk = 128;
     constexpr int kDv = 64;
     constexpr int kNh = 3;
+    constexpr int kTileV = 16;
 
-    alignas(16) __shared__ float s_qk[kTileT][4][kDk];   // 16 KiB
-    alignas(16) __shared__ float s_v[kTileT][kNh][kDv];  // 6 KiB
-    __shared__ float s_decay[kTileT];                    // 32 B
-    __shared__ float s_beta[kTileT][kNh];                // 96 B
-    __shared__ float s_out[kTileT][kDv];                 // 2 KiB
+    alignas(16) __shared__ float s_qk[kTileT][4][kDk];      // 16 KiB
+    alignas(16) __shared__ float s_v[kTileT][kNh][kTileV];  // 1.5 KiB
+    __shared__ float s_decay[kTileT];                       // 32 B
+    __shared__ float s_beta[kTileT][kNh];                   // 96 B
+    __shared__ float s_out[kTileT][kTileV];                 // 512 B
 
     const int64_t h = static_cast<int64_t>(blockIdx.x);
-    if (h >= Hv) return;
+    const int64_t vt = static_cast<int64_t>(blockIdx.y);
+    if (h >= Hv || vt >= 4) return;
 
-    const int tid = threadIdx.x;  // 0..511
-    const int wid = tid >> 5;     // 0..15
+    const int tid = threadIdx.x;  // 0..127
+    const int wid = tid >> 5;     // 0..3
     const int lane = tid & 31;    // 0..31
-    const int v_base = wid * 4;   // 0, 4, ..., 60
-    const int d0 = lane * 4;      // 0, 4, ..., 124
+    const int v_tile_off = static_cast<int>(vt) * kTileV;
+    const int v_local_base = wid * 4;
+    const int v_base = v_tile_off + v_local_base;
+    const int d0 = lane * 4;
 
     const int64_t k_off = Hk * kDk;
     const int64_t v_off = k_off + Hk * kNh * kDk;
     const int64_t C = v_off + Hv * kNh * kDv;
-    const int64_t gate_col = C;
     const float q_scale = rsqrtf(static_cast<float>(kDk));
 
-    // Load S[64, 128] into 4 float4 registers (layout [Hv, Dv, Dk])
+    // Load S[16, 128] slice into 4 float4 registers (layout [Hv, Dv, Dk])
     const int64_t s_base = h * kDv * kDk;
     float4 s0 = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 s1 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -508,22 +512,31 @@ void gdp_fused_scan_kernel(const T *__restrict__ in_proj, int64_t in_ts, const T
         s3 = *reinterpret_cast<const float4 *>(state_in + s_base + (v_base + 3) * kDk + d0);
     }
 
-    // Load 3-tap conv1d history + weights into registers
-    const int qk_kind = tid >> 7;  // 0=Q, 1..3=K[0..2]
-    const int qk_d = tid & 127;
-    const int64_t c_qk = (qk_kind == 0) ? (h * kDk + qk_d) : (k_off + (h * kNh + (qk_kind - 1)) * kDk + qk_d);
-    const float4 qk_w = *reinterpret_cast<const float4 *>(conv_w + c_qk * 4);
-    float qk_h0 = 0.f, qk_h1 = 0.f, qk_h2 = 0.f;
+    // Q + K[0..2] conv1d history & weights (all 128 threads active, 1 channel/kind each)
+    const int64_t c_qk0 = h * kDk + tid;
+    const int64_t c_qk1 = k_off + (h * kNh + 0) * kDk + tid;
+    const int64_t c_qk2 = k_off + (h * kNh + 1) * kDk + tid;
+    const int64_t c_qk3 = k_off + (h * kNh + 2) * kDk + tid;
+    const float4 qk0_w = *reinterpret_cast<const float4 *>(conv_w + c_qk0 * 4);
+    const float4 qk1_w = *reinterpret_cast<const float4 *>(conv_w + c_qk1 * 4);
+    const float4 qk2_w = *reinterpret_cast<const float4 *>(conv_w + c_qk2 * 4);
+    const float4 qk3_w = *reinterpret_cast<const float4 *>(conv_w + c_qk3 * 4);
+    float qk0_h0 = 0.f, qk0_h1 = 0.f, qk0_h2 = 0.f;
+    float qk1_h0 = 0.f, qk1_h1 = 0.f, qk1_h2 = 0.f;
+    float qk2_h0 = 0.f, qk2_h1 = 0.f, qk2_h2 = 0.f;
+    float qk3_h0 = 0.f, qk3_h1 = 0.f, qk3_h2 = 0.f;
     if (!reset_state && conv_state_in != nullptr) {
-        qk_h0 = load(conv_state_in, 0 * C + c_qk);
-        qk_h1 = load(conv_state_in, 1 * C + c_qk);
-        qk_h2 = load(conv_state_in, 2 * C + c_qk);
+        qk0_h0 = load(conv_state_in, 0 * C + c_qk0); qk0_h1 = load(conv_state_in, 1 * C + c_qk0); qk0_h2 = load(conv_state_in, 2 * C + c_qk0);
+        qk1_h0 = load(conv_state_in, 0 * C + c_qk1); qk1_h1 = load(conv_state_in, 1 * C + c_qk1); qk1_h2 = load(conv_state_in, 2 * C + c_qk1);
+        qk2_h0 = load(conv_state_in, 0 * C + c_qk2); qk2_h1 = load(conv_state_in, 1 * C + c_qk2); qk2_h2 = load(conv_state_in, 2 * C + c_qk2);
+        qk3_h0 = load(conv_state_in, 0 * C + c_qk3); qk3_h1 = load(conv_state_in, 1 * C + c_qk3); qk3_h2 = load(conv_state_in, 2 * C + c_qk3);
     }
 
-    const bool has_v = (tid < kNh * kDv);  // 192 threads
-    const int v_hh = tid >> 6;
-    const int v_d = tid & 63;
-    const int64_t c_v = v_off + (h * kNh + v_hh) * kDv + v_d;
+    // V[0..2] conv1d history & weights for this 16-col Dv tile (48 threads)
+    const bool has_v = (tid < kNh * kTileV);
+    const int v_hh = tid >> 4;
+    const int v_d = tid & 15;
+    const int64_t c_v = v_off + (h * kNh + v_hh) * kDv + v_tile_off + v_d;
     float4 v_w = make_float4(0.f, 0.f, 0.f, 0.f);
     float v_h0 = 0.f, v_h1 = 0.f, v_h2 = 0.f;
     if (has_v) {
@@ -537,110 +550,47 @@ void gdp_fused_scan_kernel(const T *__restrict__ in_proj, int64_t in_ts, const T
 
     const float neg_exp_a = -expf(A_log[h]);
     const float dt_b = dt_bias[h];
-    const float onw0 = (wid < kTileT) ? o_norm_w[h * kDv + lane] : 0.f;
-    const float onw1 = (wid < kTileT) ? o_norm_w[h * kDv + lane + 32] : 0.f;
-
-    // Prefetch helpers (compile-time unrolled so all arrays stay in VGPRs)
-    float raw_qk0 = 0.f, raw_qk1 = 0.f, raw_qk2 = 0.f, raw_qk3 = 0.f;
-    float raw_qk4 = 0.f, raw_qk5 = 0.f, raw_qk6 = 0.f, raw_qk7 = 0.f;
-    float raw_v0 = 0.f, raw_v1 = 0.f, raw_v2 = 0.f, raw_v3 = 0.f;
-    float raw_v4 = 0.f, raw_v5 = 0.f, raw_v6 = 0.f, raw_v7 = 0.f;
-    float raw_db = 0.f;
-
-#define GDP_PREFETCH_TILE(t_start_expr)                                                                         \
-    do {                                                                                                        \
-        const int64_t t_start = (t_start_expr);                                                                 \
-        const int rem = static_cast<int>(T_len - t_start);                                                      \
-        raw_qk0 = (0 < rem) ? load(in_proj, (t_start + 0) * in_ts + c_qk) : 0.f;                                \
-        raw_qk1 = (1 < rem) ? load(in_proj, (t_start + 1) * in_ts + c_qk) : 0.f;                                \
-        raw_qk2 = (2 < rem) ? load(in_proj, (t_start + 2) * in_ts + c_qk) : 0.f;                                \
-        raw_qk3 = (3 < rem) ? load(in_proj, (t_start + 3) * in_ts + c_qk) : 0.f;                                \
-        raw_qk4 = (4 < rem) ? load(in_proj, (t_start + 4) * in_ts + c_qk) : 0.f;                                \
-        raw_qk5 = (5 < rem) ? load(in_proj, (t_start + 5) * in_ts + c_qk) : 0.f;                                \
-        raw_qk6 = (6 < rem) ? load(in_proj, (t_start + 6) * in_ts + c_qk) : 0.f;                                \
-        raw_qk7 = (7 < rem) ? load(in_proj, (t_start + 7) * in_ts + c_qk) : 0.f;                                \
-        if (has_v) {                                                                                            \
-            raw_v0 = (0 < rem) ? load(in_proj, (t_start + 0) * in_ts + c_v) : 0.f;                              \
-            raw_v1 = (1 < rem) ? load(in_proj, (t_start + 1) * in_ts + c_v) : 0.f;                              \
-            raw_v2 = (2 < rem) ? load(in_proj, (t_start + 2) * in_ts + c_v) : 0.f;                              \
-            raw_v3 = (3 < rem) ? load(in_proj, (t_start + 3) * in_ts + c_v) : 0.f;                              \
-            raw_v4 = (4 < rem) ? load(in_proj, (t_start + 4) * in_ts + c_v) : 0.f;                              \
-            raw_v5 = (5 < rem) ? load(in_proj, (t_start + 5) * in_ts + c_v) : 0.f;                              \
-            raw_v6 = (6 < rem) ? load(in_proj, (t_start + 6) * in_ts + c_v) : 0.f;                              \
-            raw_v7 = (7 < rem) ? load(in_proj, (t_start + 7) * in_ts + c_v) : 0.f;                              \
-        } else if (tid < 200) {                                                                                 \
-            const int ti = tid - 192;                                                                           \
-            raw_db = (ti < rem) ? load(decay_beta, (t_start + ti) * db_ts + h) : 0.f;                           \
-        } else if (tid < 224) {                                                                                 \
-            const int u = tid - 200;                                                                            \
-            const int ti = u / 3;                                                                               \
-            const int hh = u - ti * 3;                                                                          \
-            raw_db = (ti < rem) ? load(decay_beta, (t_start + ti) * db_ts + Hv + h * kNh + hh) : 0.f;           \
-        }                                                                                                       \
-    } while (0)
-
-    GDP_PREFETCH_TILE(0);
 
     for (int64_t t0 = 0; t0 < T_len; t0 += kTileT) {
         const int nt = static_cast<int>((T_len - t0 < kTileT) ? (T_len - t0) : kTileT);
 
         // 1. Conv1d + SiLU + decay/beta into LDS
-        if (0 < nt) s_qk[0][qk_kind][qk_d] = gdp_conv_step(qk_h0, qk_h1, qk_h2, qk_w, raw_qk0);
-        if (1 < nt) s_qk[1][qk_kind][qk_d] = gdp_conv_step(qk_h0, qk_h1, qk_h2, qk_w, raw_qk1);
-        if (2 < nt) s_qk[2][qk_kind][qk_d] = gdp_conv_step(qk_h0, qk_h1, qk_h2, qk_w, raw_qk2);
-        if (3 < nt) s_qk[3][qk_kind][qk_d] = gdp_conv_step(qk_h0, qk_h1, qk_h2, qk_w, raw_qk3);
-        if (4 < nt) s_qk[4][qk_kind][qk_d] = gdp_conv_step(qk_h0, qk_h1, qk_h2, qk_w, raw_qk4);
-        if (5 < nt) s_qk[5][qk_kind][qk_d] = gdp_conv_step(qk_h0, qk_h1, qk_h2, qk_w, raw_qk5);
-        if (6 < nt) s_qk[6][qk_kind][qk_d] = gdp_conv_step(qk_h0, qk_h1, qk_h2, qk_w, raw_qk6);
-        if (7 < nt) s_qk[7][qk_kind][qk_d] = gdp_conv_step(qk_h0, qk_h1, qk_h2, qk_w, raw_qk7);
-
-        if (has_v) {
-            if (0 < nt) s_v[0][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, raw_v0);
-            if (1 < nt) s_v[1][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, raw_v1);
-            if (2 < nt) s_v[2][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, raw_v2);
-            if (3 < nt) s_v[3][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, raw_v3);
-            if (4 < nt) s_v[4][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, raw_v4);
-            if (5 < nt) s_v[5][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, raw_v5);
-            if (6 < nt) s_v[6][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, raw_v6);
-            if (7 < nt) s_v[7][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, raw_v7);
-        } else if (tid < 200) {
-            const int ti = tid - 192;
-            if (ti < nt) s_decay[ti] = expf(neg_exp_a * softplus_f32(raw_db + dt_b));
-        } else if (tid < 224) {
-            const int u = tid - 200;
+#pragma unroll
+        for (int i = 0; i < kTileT; ++i) {
+            if (i < nt) {
+                const int64_t rb = (t0 + i) * in_ts;
+                s_qk[i][0][tid] = gdp_conv_step(qk0_h0, qk0_h1, qk0_h2, qk0_w, load(in_proj, rb + c_qk0));
+                s_qk[i][1][tid] = gdp_conv_step(qk1_h0, qk1_h1, qk1_h2, qk1_w, load(in_proj, rb + c_qk1));
+                s_qk[i][2][tid] = gdp_conv_step(qk2_h0, qk2_h1, qk2_h2, qk2_w, load(in_proj, rb + c_qk2));
+                s_qk[i][3][tid] = gdp_conv_step(qk3_h0, qk3_h1, qk3_h2, qk3_w, load(in_proj, rb + c_qk3));
+                if (has_v) {
+                    s_v[i][v_hh][v_d] = gdp_conv_step(v_h0, v_h1, v_h2, v_w, load(in_proj, rb + c_v));
+                }
+            }
+        }
+        if (tid >= 48 && tid < 56) {
+            const int ti = tid - 48;
+            if (ti < nt) s_decay[ti] = expf(neg_exp_a * softplus_f32(load(decay_beta, (t0 + ti) * db_ts + h) + dt_b));
+        } else if (tid >= 56 && tid < 80) {
+            const int u = tid - 56;
             const int ti = u / 3;
             const int hh = u - ti * 3;
-            if (ti < nt) s_beta[ti][hh] = sigmoid_f32(raw_db);
+            if (ti < nt) s_beta[ti][hh] = sigmoid_f32(load(decay_beta, (t0 + ti) * db_ts + Hv + h * kNh + hh));
         }
         lds_barrier();
 
-        // 2. L2-normalize Q and K across all 16 waves (2 vectors/wave)
+        // 2. L2-normalize Q and K across 4 waves (wave wid handles kind = wid)
 #pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int vec = wid + pass * 16;
-            const int i = vec >> 2;
-            const int kind = vec & 3;
+        for (int i = 0; i < kTileT; ++i) {
             if (i < nt) {
-                float4 v4 = *reinterpret_cast<const float4 *>(&s_qk[i][kind][d0]);
+                float4 v4 = *reinterpret_cast<const float4 *>(&s_qk[i][wid][d0]);
                 const float sq = wave32_sum_all(v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w);
-                const float inv = rsqrtf(sq + 1e-6f) * (kind == 0 ? q_scale : 1.0f);
-                v4.x *= inv;
-                v4.y *= inv;
-                v4.z *= inv;
-                v4.w *= inv;
-                *reinterpret_cast<float4 *>(&s_qk[i][kind][d0]) = v4;
+                const float inv = rsqrtf(sq + 1e-6f) * (wid == 0 ? q_scale : 1.0f);
+                v4.x *= inv; v4.y *= inv; v4.z *= inv; v4.w *= inv;
+                *reinterpret_cast<float4 *>(&s_qk[i][wid][d0]) = v4;
             }
         }
         lds_barrier();
-
-        // Overlap next tile's global reads & current tile's gate reads with the recurrence loop
-        if (t0 + kTileT < T_len) GDP_PREFETCH_TILE(t0 + kTileT);
-        float gate0 = 0.f, gate1 = 0.f;
-        if (wid < nt) {
-            const int64_t gb = (t0 + wid) * in_ts + gate_col + h * kDv;
-            gate0 = silu(load(in_proj, gb + lane));
-            gate1 = silu(load(in_proj, gb + lane + 32));
-        }
 
         // 3. 8-token FP32 Householder-3 recurrence (zero inter-wave barriers!)
         for (int i = 0; i < nt; ++i) {
@@ -654,10 +604,10 @@ void gdp_fused_scan_kernel(const T *__restrict__ in_proj, int64_t in_ts, const T
             for (int hh = 0; hh < kNh; ++hh) {
                 const float4 kv = *reinterpret_cast<const float4 *>(&s_qk[i][1 + hh][d0]);
                 const float bt = s_beta[i][hh];
-                gdp_hh_upd(s0, kv, bt, s_v[i][hh][v_base + 0]);
-                gdp_hh_upd(s1, kv, bt, s_v[i][hh][v_base + 1]);
-                gdp_hh_upd(s2, kv, bt, s_v[i][hh][v_base + 2]);
-                gdp_hh_upd(s3, kv, bt, s_v[i][hh][v_base + 3]);
+                gdp_hh_upd(s0, kv, bt, s_v[i][hh][v_local_base + 0]);
+                gdp_hh_upd(s1, kv, bt, s_v[i][hh][v_local_base + 1]);
+                gdp_hh_upd(s2, kv, bt, s_v[i][hh][v_local_base + 2]);
+                gdp_hh_upd(s3, kv, bt, s_v[i][hh][v_local_base + 3]);
             }
 
             const float4 qv = *reinterpret_cast<const float4 *>(&s_qk[i][0][d0]);
@@ -666,31 +616,31 @@ void gdp_fused_scan_kernel(const T *__restrict__ in_proj, int64_t in_ts, const T
             const float o2 = wave32_sum(s2.x * qv.x + s2.y * qv.y + s2.z * qv.z + s2.w * qv.w);
             const float o3 = wave32_sum(s3.x * qv.x + s3.y * qv.y + s3.z * qv.z + s3.w * qv.w);
             if (lane == 0) {
-                s_out[i][v_base + 0] = o0;
-                s_out[i][v_base + 1] = o1;
-                s_out[i][v_base + 2] = o2;
-                s_out[i][v_base + 3] = o3;
+                s_out[i][v_local_base + 0] = o0;
+                s_out[i][v_local_base + 1] = o1;
+                s_out[i][v_local_base + 2] = o2;
+                s_out[i][v_local_base + 3] = o3;
             }
         }
         lds_barrier();
 
-        // 4. Gated RMSNorm on waves 0..7
-        if (wid < nt) {
-            const float z0 = s_out[wid][lane] * gate0;
-            const float z1 = s_out[wid][lane + 32] * gate1;
-            const float inv = rsqrtf(wave32_sum_all(z0 * z0 + z1 * z1) / static_cast<float>(kDv) + eps);
-            const int64_t yb = ((t0 + wid) * Hv + h) * kDv;
-            store(y_out, yb + lane, z0 * inv * onw0);
-            store(y_out, yb + lane + 32, z1 * inv * onw1);
+        // 4. Coalesced write of raw pre-norm output (128 threads = 8 rows * 16 cols)
+        const int oi = tid >> 4;
+        const int oc = tid & 15;
+        if (oi < nt) {
+            store(out_raw, ((t0 + oi) * Hv + h) * kDv + v_tile_off + oc, s_out[oi][oc]);
         }
         lds_barrier();
     }
 
-    // Store final conv1d history + recurrent state
+    // Store final conv1d history (only vt == 0 writes Q/K to avoid race; each vt writes its disjoint V)
     if (conv_state_out != nullptr) {
-        store(conv_state_out, 0 * C + c_qk, qk_h0);
-        store(conv_state_out, 1 * C + c_qk, qk_h1);
-        store(conv_state_out, 2 * C + c_qk, qk_h2);
+        if (vt == 0) {
+            store(conv_state_out, 0 * C + c_qk0, qk0_h0); store(conv_state_out, 1 * C + c_qk0, qk0_h1); store(conv_state_out, 2 * C + c_qk0, qk0_h2);
+            store(conv_state_out, 0 * C + c_qk1, qk1_h0); store(conv_state_out, 1 * C + c_qk1, qk1_h1); store(conv_state_out, 2 * C + c_qk1, qk1_h2);
+            store(conv_state_out, 0 * C + c_qk2, qk2_h0); store(conv_state_out, 1 * C + c_qk2, qk2_h1); store(conv_state_out, 2 * C + c_qk2, qk2_h2);
+            store(conv_state_out, 0 * C + c_qk3, qk3_h0); store(conv_state_out, 1 * C + c_qk3, qk3_h1); store(conv_state_out, 2 * C + c_qk3, qk3_h2);
+        }
         if (has_v) {
             store(conv_state_out, 0 * C + c_v, v_h0);
             store(conv_state_out, 1 * C + c_v, v_h1);
@@ -851,21 +801,24 @@ void gdp_fused_scan(const void *in_proj, const void *decay_beta, const GdpFrontS
     if (s.T <= 0) return;
     STRIX_CHECK(s.Hk == s.Hv && s.Dk == 128 && s.Dv == 64 && s.nh == 3,
                 "gdp_fused_scan: expected Hk=Hv, Dk=128, Dv=64, nh=3");
-    const dim3 grid(static_cast<unsigned>(s.Hv));
+    const dim3 grid(static_cast<unsigned>(s.Hv), 4);
     if (act == Act::BF16) {
-        hipLaunchKernelGGL(gdp_fused_scan_kernel<uint16_t>, grid, dim3(512), 0, stream,
+        hipLaunchKernelGGL(gdp_fused_scan_tile16_kernel<uint16_t>, grid, dim3(128), 0, stream,
                            static_cast<const uint16_t *>(in_proj), s.in_ts, static_cast<const uint16_t *>(decay_beta),
                            s.db_ts, conv_w, static_cast<const uint16_t *>(conv_state_in),
                            static_cast<uint16_t *>(conv_state_out), reset_state, A_log, dt_bias, state_in, state_out,
-                           o_norm_w, static_cast<uint16_t *>(y_out), s.T, s.Hk, s.Hv, eps);
+                           static_cast<uint16_t *>(y_out), s.T, s.Hk, s.Hv);
     } else {
-        hipLaunchKernelGGL(gdp_fused_scan_kernel<float>, grid, dim3(512), 0, stream,
+        hipLaunchKernelGGL(gdp_fused_scan_tile16_kernel<float>, grid, dim3(128), 0, stream,
                            static_cast<const float *>(in_proj), s.in_ts, static_cast<const float *>(decay_beta),
                            s.db_ts, conv_w, static_cast<const float *>(conv_state_in),
                            static_cast<float *>(conv_state_out), reset_state, A_log, dt_bias, state_in, state_out,
-                           o_norm_w, static_cast<float *>(y_out), s.T, s.Hk, s.Hv, eps);
+                           static_cast<float *>(y_out), s.T, s.Hk, s.Hv);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "gdp_fused_scan launch");
+    if (o_norm_w != nullptr) {
+        gdp_gated_rmsnorm(y_out, in_proj, s.in_ts, s.channels(), o_norm_w, y_out, s.T, s.Hv, s.Dv, eps, act, stream);
+    }
 }
 
 void gdp_gated_rmsnorm(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col, const float *o_norm_w,
