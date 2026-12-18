@@ -47,8 +47,7 @@ The engine **never silently ignores unknown or invalid configuration options**. 
 | :--- | :---: | :---: | :---: | :--- |
 | `weights` | `Path` | Valid file path | `/models/weights.faf` | Absolute path to quantized base model weights in `.faf` binary format (FastAsFuck unified tensor layout). |
 | `ngram` | `Path` | Valid file path | `/models/ngram.table` | Absolute path to the prefix n-gram lookup table (int8 rows) powering the Prefix Lookahead Engine (PLE). |
-| `tokenizer` | `Path` | Valid file path | `/models/tokenizer.json` | Absolute path to the HuggingFace `tokenizer.json` vocabulary file. |
-| `generation-config` | `Path` | Valid file path | `/models/generation_config.json` | Path to default sampling parameters (`temperature`, `top_p`, `top_k`, repetition penalties). |
+| `tokenizer` | `Path` | Valid file path | `/models/tokenizer.json` | Absolute path to the HuggingFace `tokenizer.json` or Mistral `tekken.json` vocabulary file. |
 | `vision` | `OnOff` | `on`, `off` | `on` | Enables multimodal vision encoder (`vision.faf` loaded from weights directory; accepts `data:` URL images). When `off`, image parts return HTTP 400 and vision kernels are not loaded. |
 | `vision-preprocess-limit` | `Int` | `1` to `16` | `2` | Maximum concurrent images processed (decode, resize, patch tensor pack) across request threads. Protects against host RAM memory spikes. Requests exceeding the limit receive a retryable HTTP 503. |
 
@@ -150,11 +149,6 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-calib` | `OnOff` | `on`, `off` | `on` | Executes automated hardware latency calibration on physical GPU silicon at server startup. |
 | `mtp-calib-cache` | `OnOff` | `on`, `off` | `on` | Persists calibrated profile to `mtp_calib_cache.json` alongside model weights for instant subsequent launches. |
 | `mtp-calib-cache-file` | `PathOrOff` | Valid file path, `off` | `off` | Explicit path to calibration JSON file (`off` = automatic based on model directory). |
-| `mtp-calib-draft-samples` | `Int` | `10` to `5000` | `300` | Number of timing samples for draft head latency calibration. |
-| `mtp-calib-verify-samples` | `Int` | `10` to `500` | `50` | Number of timing samples for verify pass latency calibration. |
-| `mtp-calib-warmup` | `Int` | `0` to `100` | `15` | Warmup iterations discarded before timing measurement. |
-| `mtp-calib-tolerance-ms` | `Number` | `0.001` to `10.0` | `0.08` | Latency convergence tolerance in ms for early stopping. |
-| `mtp-calib-triplets` | `Int` | `50` to `10000` | `1000` | Number of draft/verify triplets used for logistic regression. |
 | `mtp-lut-step-penalty` | `Number` | `0.0` to `1.0` | `0.015` | MTP cost-gating empirical LUT step penalty deduction. |
 | `mtp-ema-decay` | `Number` | `0.01` to `1.0` | `0.15` | MTP cost-gating Renewal-Reward exponential moving average (EMA) smoothing factor. |
 
@@ -218,6 +212,18 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 
 ---
 
+### 2.10 Default Sampling Parameters
+
+Used when a request omits `temperature`, `top_p`, or `top_k`. Explicit request fields always override these defaults.
+
+| Key | Type | Options | Default | Description |
+| :--- | :---: | :---: | :---: | :--- |
+| `temperature` | `Number` | `0.0` to `2.0` | `0.6` | Default sampling temperature (`0` = greedy). |
+| `top-p` | `Number` | `0.0001` to `1.0` | `0.95` | Default nucleus sampling `top_p`. |
+| `top-k` | `Int` | `0` to `1000000` | `20` | Default `top_k` (`0` = off; `1..20` enables GPU candidate reduction, `lm-head-2stage`, and Leviathan speculative MTP on sampled requests). |
+
+---
+
 ## 3. Production Golden Configurations (`deploy/`)
 
 The repository ships two model-specific default configurations for **AMD Strix Halo (128 GB LPDDR5X-8533, 40 CUs RDNA 3.5)** (`deploy/fastasfuck-server.conf` remains available for generic `/models/` container mounts):
@@ -234,7 +240,9 @@ The repository ships two model-specific default configurations for **AMD Strix H
 weights = /models/Qwen4-35B-A3B-faf/weights.faf
 ngram = /models/Qwen4-35B-A3B-faf/ngram.table
 tokenizer = /models/Qwen4-35B-A3B-faf/tokenizer.json
-generation-config = /models/Qwen4-35B-A3B-faf/generation_config.json
+temperature = 0.6
+top-p = 0.95
+top-k = 20
 model-id = qwen4-35b-a3b
 
 # --- HTTP & Concurrency ---
@@ -322,7 +330,9 @@ vision-preprocess-limit = 2
 weights = /models/Thinking-Cap-Qwen-3.8-FN-faf/weights.faf
 ngram = /models/Thinking-Cap-Qwen-3.8-FN-faf/ngram.table
 tokenizer = /models/Thinking-Cap-Qwen-3.8-FN-faf/tokenizer.json
-generation-config = /models/Thinking-Cap-Qwen-3.8-FN-faf/generation_config.json
+temperature = 0.6
+top-p = 0.95
+top-k = 20
 model-id = qwen3.8-flash-next
 
 # --- HTTP & Concurrency ---

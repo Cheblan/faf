@@ -236,6 +236,10 @@ public:
     void set_lookahead(const std::vector<int32_t> &next_ids) override;
     bool has_mtp() const override { return be().has_mtp(); }
     float mtp_draft_step_ms() const override { return arb_.backend().mtp_draft_step_ms(); }
+    float mtp_draft_extra_ms(int64_t pos) const override { return arb_.backend().mtp_draft_extra_ms(pos); }
+    float mtp_verify_extra_ms(int64_t pos, int64_t rows) const override {
+        return arb_.backend().mtp_verify_extra_ms(pos, rows);
+    }
     Top2 forward_mtp_top2(int32_t token_id, int64_t step, float inv_T = 1.0f) override;
     bool supports_draft_cands() const override { return arb_.backend().supports_draft_cands(); }
     MtpDraftCands forward_mtp_cands(int32_t token_id, int64_t step, float inv_T = 1.0f,

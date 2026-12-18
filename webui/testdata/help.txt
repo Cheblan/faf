@@ -13,8 +13,12 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       how many images may decode / resize / pack at once (on the request threads; each one's worst case is a few hundred MB of transient host RAM): an image request past the limit is refused with a retryable 503, never queued into a memory spike
   --tokenizer PATH  (default /models/Qwen3.8-Flash-Next/tokenizer.json)
       tokenizer.json
-  --generation-config PATH  (default /models/Qwen3.8-Flash-Next/generation_config.json)
-      generation_config.json: the sampling defaults (temperature, top_k, top_p)
+  --temperature X [0, 2]  (default 0.6)
+      default sampling temperature when a request omits temperature (0 = greedy)
+  --top-p X [0.0001, 1]  (default 0.95)
+      default nucleus sampling top_p when a request omits top_p
+  --top-k N [0, 1000000]  (default 20)
+      default top_k when a request omits top_k (0 = off; 1..20 enables GPU candidate reduction and Leviathan MTP)
   --host TEXT  (default 0.0.0.0)
       address to listen on
   --port N [1, 65535]  (default 5300)
@@ -95,16 +99,6 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       Leviathan speculative sampling at T > 0: auto (on when it applies), on, off
   --mtp-calib on|off  (default on)
       MTP auto-calibration at server startup
-  --mtp-calib-draft-samples N [10, 5000]  (default 300)
-      number of timing samples for draft head latency
-  --mtp-calib-verify-samples N [10, 500]  (default 50)
-      number of timing samples for verify pass latency
-  --mtp-calib-warmup N [0, 100]  (default 15)
-      number of initial warmup iterations discarded before timing
-  --mtp-calib-tolerance-ms X [0.001, 10]  (default 0.08)
-      latency convergence tolerance in ms for early stopping
-  --mtp-calib-triplets N [50, 10000]  (default 1000)
-      number of draft/verify triplets for logistic regression
   --mtp-calib-cache on|off  (default on)
       enable disk caching of calibrated MTP profiles
   --mtp-calib-cache-file PATH|off  (default off)
@@ -170,6 +164,6 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --thinking on|off  (default on)
       thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = rendered without the think block unless the request asks
   --chat-template TEXT  (default flash-next)
-      the chat template requests render with: flash-next (Qwen3.8-Flash-Next's chat_template.jinja: effort xhigh / medium / low, default xhigh, high = xhigh) or qwen4 (Qwen4-35B-A3B's chat_template.jinja: effort xhigh / high / low, default high, tool results on the tool channel)
+      the chat template requests render with: flash-next, qwen4, or mistral5
   --uncensor on|off  (default off)
-      runtime refusal-direction projection (no weight edits): loads uncensor_spec.json from the model directory or presets/qwen-uncensor-think/ (Flash Next) / presets/qwen4-35b-a3b-uncensor/ (Qwen4-35B-A3B)
+      runtime refusal-direction projection (no weight edits): loads uncensor_spec.json from the model directory or presets/qwen-uncensor-think/ (Flash Next) / presets/qwen4-35b-a3b-uncensor/ (Qwen4-35B-A3B) / presets/mistral5-nano-uncensor/ (Mistral 5 Nano)

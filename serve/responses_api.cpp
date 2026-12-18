@@ -125,28 +125,32 @@ ResponsesRequest parse_responses_request(const json::Value &body, const Sampling
     // Flash-Next has no "high" of its own, where high is its xhigh.
     const auto map_effort = [variant](const std::string &e) -> std::string {
         if (variant == ChatTemplate::Qwen4) return e == "medium" ? "high" : e;
+        if (variant == ChatTemplate::Mistral5) {
+            if (e == "max" || e == "xhigh") return "max";
+            if (e == "high" || e == "medium") return "high";
+            if (e == "low" || e == "minimal") return "low";
+        }
         return e == "high" ? "xhigh" : e;
+    };
+    const auto apply_effort = [&](const std::string &effort_str) {
+        if (effort_str == "none" ||
+            ((variant == ChatTemplate::Qwen4 || variant == ChatTemplate::Mistral5) && effort_str == "off")) {
+            r.template_options.enable_thinking = false;
+        } else if (effort_str == "minimal" || effort_str == "low" || effort_str == "medium" ||
+                   effort_str == "high" || effort_str == "xhigh" || effort_str == "max") {
+            r.template_options.enable_thinking = true;
+            r.template_options.reasoning_effort = map_effort(effort_str);
+        }
     };
     if (const json::Value *re = find_field(body, "reasoning")) {
         if (re->is_object()) {
             if (const json::Value *eff = find_field(*re, "effort"); eff && eff->is_string()) {
-                const std::string effort_str = eff->as_string("reasoning.effort");
-                if (effort_str == "none") {
-                    r.template_options.enable_thinking = false;
-                } else if (effort_str == "low" || effort_str == "medium" || effort_str == "high" || effort_str == "xhigh") {
-                    r.template_options.enable_thinking = true;
-                    r.template_options.reasoning_effort = map_effort(effort_str);
-                }
+                apply_effort(eff->as_string("reasoning.effort"));
             }
         }
     }
     if (const json::Value *reff = find_field(body, "reasoning_effort"); reff && reff->is_string()) {
-        const std::string effort_str = reff->as_string("reasoning_effort");
-        if (effort_str == "none") r.template_options.enable_thinking = false;
-        else if (effort_str == "low" || effort_str == "medium" || effort_str == "high" || effort_str == "xhigh") {
-            r.template_options.enable_thinking = true;
-            r.template_options.reasoning_effort = map_effort(effort_str);
-        }
+        apply_effort(reff->as_string("reasoning_effort"));
     }
 
     // Tools (flat or nested)
@@ -327,7 +331,10 @@ std::vector<int32_t> build_responses_prompt(
     bool &is_continuation,
     int64_t &prefix_len,
     int32_t image_pad_id,
-    const std::vector<int64_t> &new_merged_counts
+    const std::vector<int64_t> &new_merged_counts,
+    int32_t image_break_id,
+    int32_t image_end_id,
+    const std::vector<std::pair<int64_t, int64_t>> &new_hw_toks
 ) {
     std::vector<std::pair<size_t, size_t>> plain_spans;
     // A content string as the template's parts: text runs with the image parts between them (render_chat
@@ -437,7 +444,12 @@ std::vector<int32_t> build_responses_prompt(
         if (rendered.empty()) return {};
         std::vector<int32_t> ids = tok.encode(rendered, plain_spans);
         // A cold turn: every image of the prompt is new, so the counts cover the whole prompt.
-        if (!new_merged_counts.empty()) ids = vision::expand_image_pads(ids, image_pad_id, new_merged_counts);
+        if (!new_merged_counts.empty()) {
+            if (image_break_id >= 0 && image_end_id >= 0)
+                ids = vision::expand_image_pads_pixtral(ids, image_pad_id, image_break_id, image_end_id, new_hw_toks);
+            else
+                ids = vision::expand_image_pads(ids, image_pad_id, new_merged_counts);
+        }
         return ids;
     }
 
@@ -489,7 +501,7 @@ std::vector<int32_t> build_responses_prompt(
                 delta_str.append(src, pos, end - pos);
                 plain_spans.emplace_back(s, delta_str.size());
             }
-            if (k < at.size()) delta_str += kVisionTriplet;
+            if (k < at.size()) delta_str += (req.template_options.variant == ChatTemplate::Mistral5 ? "[IMG]" : kVisionTriplet);
             pos = end;
         }
     };
@@ -544,8 +556,12 @@ std::vector<int32_t> build_responses_prompt(
 
     std::vector<int32_t> delta_tokens = tok.encode(delta_str, plain_spans);
     // Expand only the delta: the stored turn's pads sit expanded in prev->tokens already.
-    if (!new_merged_counts.empty())
-        delta_tokens = vision::expand_image_pads(delta_tokens, image_pad_id, new_merged_counts);
+    if (!new_merged_counts.empty()) {
+        if (image_break_id >= 0 && image_end_id >= 0)
+            delta_tokens = vision::expand_image_pads_pixtral(delta_tokens, image_pad_id, image_break_id, image_end_id, new_hw_toks);
+        else
+            delta_tokens = vision::expand_image_pads(delta_tokens, image_pad_id, new_merged_counts);
+    }
 
     std::vector<int32_t> prompt = base;
     prefix_len = (int64_t)prompt.size();

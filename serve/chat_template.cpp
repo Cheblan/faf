@@ -155,7 +155,7 @@ std::optional<json::Value> arguments_of(const json::Value &call, const std::stri
 // Appends request-supplied text, recording its span (render_chat's `plain`): the bytes at `images` are the vision
 // placeholder, each expanded to the template's vision triplet - server control tokens, outside the spans.
 void append_plain(std::string &out, std::vector<std::pair<size_t, size_t>> *spans, const std::string &raw,
-                  const std::vector<size_t> &images = {}) {
+                  const std::vector<size_t> &images = {}, const char *vision_marker = kVisionTokens) {
     size_t at = 0;
     for (size_t k = 0; k <= images.size(); ++k) {
         const size_t nxt = k < images.size() ? images[k] : raw.size();
@@ -167,7 +167,7 @@ void append_plain(std::string &out, std::vector<std::pair<size_t, size_t>> *span
             out.append(raw, at, nxt - at);
         }
         if (k == images.size()) break;
-        out += kVisionTokens;
+        out += vision_marker;
         at = nxt + 1;
     }
 }
@@ -448,10 +448,152 @@ std::string render_chat_qwen4(const json::Value &messages, const json::Value *to
 
 }  // namespace
 
+std::string dump_mistral5_tools_py(const json::Value &tools) {
+    json::Value out = json::Value::array();
+    for (const json::Value &t : tools.as_array("tools")) {
+        if (!t.is_object()) {
+            out.push(t);
+            continue;
+        }
+        json::Value tc = json::Value::object();
+        for (const auto &[k, v] : t.as_object("tools[]")) {
+            if (k == "function" && v.is_object()) {
+                json::Value fn = json::Value::object();
+                for (const auto &[fk, fv] : v.as_object("tools[].function")) {
+                    if (fk != "strict") fn.set(fk, fv);
+                }
+                tc.set(k, std::move(fn));
+            } else {
+                tc.set(k, v);
+            }
+        }
+        out.push(std::move(tc));
+    }
+    return out.dump_python();
+}
+
+std::string render_chat_mistral5(const json::Value &messages, const json::Value *tools, const ChatTemplateOptions &opt,
+                                  std::vector<std::pair<size_t, size_t>> *plain_spans, bool vision) {
+    if (plain_spans) plain_spans->clear();
+    const auto &msgs = messages.as_array("messages");
+    STRIX_CHECK(opt.allow_no_user || !msgs.empty(), "chat template: No messages provided.");
+
+    const std::string raw_level = opt.reasoning_effort.value_or("");
+    const bool off_level = (raw_level == "off" || raw_level == "none");
+    bool thinking = !off_level && (!opt.enable_thinking.has_value() || *opt.enable_thinking);
+    std::string effort = "high";
+    if (thinking && !raw_level.empty()) {
+        if (raw_level == "xhigh" || raw_level == "max") effort = "max";
+        else if (raw_level == "high" || raw_level == "medium") effort = "high";
+        else if (raw_level == "low") effort = "low";
+        else STRIX_FAIL("chat template: Unexpected reasoning effort ", raw_level, " for mistral5");
+    }
+
+    std::string out = "<s>";
+    const auto plain = [&](const std::string &raw, const std::vector<size_t> &images = {}) {
+        append_plain(out, plain_spans, raw, images, "[IMG]");
+    };
+
+    size_t start_idx = 0;
+    while (start_idx < msgs.size()) {
+        std::string r = role_of(msgs[start_idx], "messages[" + std::to_string(start_idx) + "]");
+        if (r != "developer" && r != "system") break;
+        const Content c = content_of(msgs[start_idx], "messages[" + std::to_string(start_idx) + "].content", true, vision);
+        if (!c.text.empty()) {
+            out += "[SYSTEM_PROMPT]";
+            plain(c.text);
+            out += "[/SYSTEM_PROMPT]";
+        }
+        ++start_idx;
+    }
+
+    bool emitted_first_user_prefix = false;
+    const auto emit_tools_and_settings = [&]() {
+        if (emitted_first_user_prefix) return;
+        emitted_first_user_prefix = true;
+        if (tools && tools->is_array() && !tools->as_array("tools").empty()) {
+            out += "[AVAILABLE_TOOLS]";
+            plain(dump_mistral5_tools_py(*tools));
+            out += "[/AVAILABLE_TOOLS]";
+        }
+        if (thinking) {
+            out += "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + effort + "\"}[/MODEL_SETTINGS]";
+        }
+    };
+
+    const bool preserve_think = opt.preserve_thinking.value_or(true);
+    for (size_t k = start_idx; k < msgs.size(); ++k) {
+        const std::string mp = "messages[" + std::to_string(k) + "]";
+        std::string role = role_of(msgs[k], mp);
+        if (role == "developer") role = "system";
+        STRIX_CHECK(role != "system", "chat template: ", mp, ": System message must be first.");
+
+        if (role == "user") {
+            emit_tools_and_settings();
+            const Content c = content_of(msgs[k], mp + ".content", false, vision);
+            out += "[INST]";
+            plain(c.text, c.images);
+            out += "[/INST]";
+        } else if (role == "assistant") {
+            const Content c = content_of(msgs[k], mp + ".content", false, vision);
+            const json::Value *rc = msgs[k].find("reasoning_content");
+            const std::string reasoning =
+                (preserve_think && rc && rc->is_string()) ? rc->as_string(mp + ".reasoning_content") : std::string();
+            if (!reasoning.empty()) {
+                out += "[THINK]";
+                plain(reasoning);
+                out += "[/THINK]";
+            }
+            if (!c.text.empty()) plain(c.text);
+            const json::Value *tcs = msgs[k].find("tool_calls");
+            if (tcs && tcs->is_array()) {
+                for (size_t ti = 0; ti < tcs->as_array(mp + ".tool_calls").size(); ++ti) {
+                    const json::Value &tc = tcs->as_array(mp + ".tool_calls")[ti];
+                    const std::string tp = mp + ".tool_calls[" + std::to_string(ti) + "]";
+                    const json::Value *fn = tc.find("function");
+                    STRIX_CHECK(fn && fn->is_object(), "chat template: ", tp, " missing function");
+                    const std::string &name = fn->find("name")->as_string(tp + ".function.name");
+                    const json::Value *argv = fn->find("arguments");
+                    std::string args_str = "{}";
+                    if (argv && argv->is_string()) {
+                        const std::string &raw_args = argv->as_string(tp + ".arguments");
+                        try {
+                            args_str = json::Value::parse(raw_args).dump_python();
+                        } catch (...) {
+                            args_str = raw_args;
+                        }
+                    } else if (argv && argv->is_object()) {
+                        args_str = argv->dump_python();
+                    }
+                    out += "[TOOL_CALLS]";
+                    plain(name);
+                    out += "[ARGS]";
+                    plain(args_str);
+                }
+            }
+            out += "</s>";
+        } else if (role == "tool") {
+            const Content c = content_of(msgs[k], mp + ".content", false, vision);
+            out += "[TOOL_RESULTS]";
+            plain(c.text, c.images);
+            out += "[/TOOL_RESULTS]";
+        } else {
+            STRIX_FAIL("chat template: ", mp, ": unexpected role '", role, "'");
+        }
+    }
+    emit_tools_and_settings();
+
+    if (opt.add_generation_prompt && !thinking) {
+        out += "[THINK][/THINK]";
+    }
+    return out;
+}
+
 std::string render_chat(const json::Value &messages, const json::Value *tools, const ChatTemplateOptions &opt,
                         std::vector<std::pair<size_t, size_t>> *plain_spans, bool vision) {
     if (plain_spans) plain_spans->clear();
     if (opt.variant == ChatTemplate::Qwen4) return render_chat_qwen4(messages, tools, opt, plain_spans, vision);
+    if (opt.variant == ChatTemplate::Mistral5) return render_chat_mistral5(messages, tools, opt, plain_spans, vision);
     const auto &msgs = messages.as_array("messages");
     STRIX_CHECK(opt.allow_no_user || !msgs.empty(), "chat template: No messages provided.");
     std::vector<std::string> roles;
@@ -592,7 +734,8 @@ std::string render_chat(const json::Value &messages, const json::Value *tools, c
 ChatTemplate parse_chat_template(const std::string &name) {
     if (name == "flash-next") return ChatTemplate::FlashNext;
     if (name == "qwen4") return ChatTemplate::Qwen4;
-    STRIX_FAIL("parse_chat_template: chat-template '", name, "', expected flash-next or qwen4");
+    if (name == "mistral5") return ChatTemplate::Mistral5;
+    STRIX_FAIL("parse_chat_template: chat-template '", name, "', expected flash-next, qwen4 or mistral5");
 }
 
 }  // namespace strix

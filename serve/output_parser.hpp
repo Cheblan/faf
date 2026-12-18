@@ -172,10 +172,12 @@ private:
     // A streamed value's closing text (up to the </parameter> at v_end, JSON-closed): see advance_call.
     bool close_value_text(std::string &into, size_t v_end);
     std::string new_call_id();
+    bool flush_mistral5_call(std::vector<OutputEvent> &out, bool at_finish = false);
 
     const Tokenizer &tok_;
     Config cfg_;
-    int32_t think_end_, call_begin_, call_end_;
+    bool is_mistral5_ = false;
+    int32_t think_begin_ = -1, think_end_, call_begin_, call_end_;
     enum class Phase { Reasoning, Content, Call } phase_;
     Channel reasoning_{OutputEvent::Kind::Reasoning, {}, {}, false}, content_{OutputEvent::Kind::Content, {}, {}, false};
     // The content channel's last bytes, newest last, never trimmed: white space at the end is what a heading or an

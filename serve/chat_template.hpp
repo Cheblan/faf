@@ -35,9 +35,9 @@ inline constexpr const char *kVisionTriplet = "<|vision_start|><|image_pad|><|vi
 // its own (no <IMPORTANT> reminder), a request's system message is a second system block after that first one,
 // tool results go on the `tool` channel (no <tool_response> wrapper inside a user turn), and a finished
 // assistant turn renders as <think>reasoning</think>content with no newlines of the template's own.
-enum class ChatTemplate { FlashNext, Qwen4 };
+enum class ChatTemplate { FlashNext, Qwen4, Mistral5 };
 
-// "flash-next" | "qwen4"; any other value fails startup.
+// "flash-next" | "qwen4" | "mistral5"; any other value fails startup.
 ChatTemplate parse_chat_template(const std::string &name);
 
 struct ChatTemplateOptions {

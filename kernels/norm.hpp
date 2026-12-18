@@ -45,4 +45,28 @@ enum class GateAct { Sigmoid };
 void rmsnorm_gated(const void *x, const void *z, const float *w, void *out, int64_t rows, int64_t d, float eps,
                    GateAct gate, Act act, hipStream_t stream, int64_t z_heads = 0, int64_t z_token_stride = 0);
 
+// Standard RMSNorm: out[r, d] = (x[r, d] * rsqrt(mean_d(x^2) + eps)) * w[d] (in-place allowed).
+void rmsnorm_standard(const void *x, const float *w, void *out, int64_t rows, int64_t D, float eps, Act act,
+                      hipStream_t stream);
+
+// Fused pair of RMSNorms concatenated along last dim: out[r, 0..D-1] = norm(a, wa), out[r, D..2D-1] = norm(b, wb).
+void rmsnorm_pair_concat(const void *a, const float *wa, const void *b, const float *wb, void *out, int64_t rows,
+                         int64_t D, float eps, Act act, hipStream_t stream);
+
+// Fused dual RMSNorm sharing input x: out1[r] = norm(x[r], w1), out2[r] = norm(x[r], w2).
+void rmsnorm_dual(const void *x, const float *w1, const float *w2, void *out1, void *out2, int64_t rows, int64_t D,
+                  float eps, Act act, hipStream_t stream);
+
+// Fused in-place residual_add(x += y) + rmsnorm_standard(x, w, norm_out).
+void residual_add_rmsnorm_inplace(void *x, const void *y, const float *w, void *norm_out, int64_t rows, int64_t D,
+                                  float eps, Act act, hipStream_t stream);
+
+// Fused (a + b) + c -> rmsnorm_standard(w) -> out1 (and optional out2).
+void residual_add3_rmsnorm_dup(const void *a, const void *b, const void *c, const float *w, void *out1, void *out2,
+                               int64_t rows, int64_t D, float eps, Act act, hipStream_t stream);
+
+// Standard LayerNorm: out[t, d] = ((x[t, d] - mean) * rsqrt(var + eps)) * w[d] + b[d].
+void layernorm_f32(const void *x, const float *w, const float *b, void *out, int64_t T, int64_t D, float eps,
+                   Act act_in, Act act_out, hipStream_t stream);
+
 }  // namespace strix::kernels

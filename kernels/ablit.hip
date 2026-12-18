@@ -21,7 +21,8 @@ __device__ inline float warp_reduce_sum(float v) {
 }
 
 template <typename T>
-__global__ void __launch_bounds__(kThreads) ablit_project_kernel(T *y, const float *r, float w, int64_t D) {
+__global__ void __launch_bounds__(kThreads)
+ablit_project_kernel(T *y, const float *r, float w, int64_t D, bool positive_only) {
     __shared__ float warp_sums[kWarps];
     __shared__ float s_scale;
 
@@ -46,7 +47,7 @@ __global__ void __launch_bounds__(kThreads) ablit_project_kernel(T *y, const flo
     if (warp == 0) {
         float total = (lane < kWarps) ? warp_sums[lane] : 0.0f;
         total = warp_reduce_sum(total);
-        if (lane == 0) s_scale = w * total;
+        if (lane == 0) s_scale = (positive_only && total <= 0.0f) ? 0.0f : (w * total);
     }
     __syncthreads();
 
@@ -63,7 +64,8 @@ __global__ void __launch_bounds__(kThreads) ablit_project_kernel(T *y, const flo
 
 }  // namespace
 
-void ablit_project(void *y, const float *r, float w, int64_t T, int64_t D, Act act, hipStream_t stream) {
+void ablit_project(void *y, const float *r, float w, int64_t T, int64_t D, Act act, hipStream_t stream,
+                   bool positive_only) {
     if (w == 0.0f) return;
     STRIX_CHECK(y != nullptr && r != nullptr, "ablit_project: null pointer (y=", y, ", r=", (const void *)r, ")");
     STRIX_CHECK(std::isfinite(w), "ablit_project: non-finite w = ", w);
@@ -76,9 +78,9 @@ void ablit_project(void *y, const float *r, float w, int64_t T, int64_t D, Act a
 
     dim3 grid((unsigned)T), block(kThreads);
     if (act == Act::F32)
-        ablit_project_kernel<float><<<grid, block, 0, stream>>>(static_cast<float *>(y), r, w, D);
+        ablit_project_kernel<float><<<grid, block, 0, stream>>>(static_cast<float *>(y), r, w, D, positive_only);
     else
-        ablit_project_kernel<uint16_t><<<grid, block, 0, stream>>>(static_cast<uint16_t *>(y), r, w, D);
+        ablit_project_kernel<uint16_t><<<grid, block, 0, stream>>>(static_cast<uint16_t *>(y), r, w, D, positive_only);
     STRIX_HIP_CHECK_LAUNCH("ablit_project ", act_name(act), " T=", T, " D=", D);
 }
 

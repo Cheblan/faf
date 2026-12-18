@@ -27,6 +27,8 @@ std::string encode_utf8(const std::vector<uint32_t> &cps, size_t begin, size_t e
 
 constexpr uint8_t kLetter = 1, kMark = 2, kNumber = 4;
 uint8_t char_class(uint32_t cp);  // kLetter | kMark | kNumber bits (general category L*, M*, N*), 0 otherwise
+bool is_lower_letter(uint32_t cp);  // true iff General Category == Ll
+bool is_upper_or_title_letter(uint32_t cp);  // true iff General Category in {Lu, Lt}
 // Regex \s: the White_Space property (tab..CR, space, NEL, NBSP, U+1680, U+2000-200A, U+2028/9, U+202F, U+205F,
 // U+3000).
 bool is_white_space(uint32_t cp);

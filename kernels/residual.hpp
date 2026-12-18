@@ -16,4 +16,10 @@ namespace strix::kernels {
 // y == x, which doubles x).
 void residual_add(void *x, const void *y, int64_t n, Act act, hipStream_t stream);
 
+// Out-of-place elementwise residual add: out[i] = a[i] + b[i].
+void residual_add(const void *a, const void *b, void *out, int64_t N, Act act, hipStream_t stream);
+
+// Concatenate along last dim: out[t, 0..D-1] = a[t], out[t, D..2D-1] = b[t].
+void concat_last_dim(const void *a, const void *b, void *out, int64_t T, int64_t D, Act act, hipStream_t stream);
+
 }  // namespace strix::kernels

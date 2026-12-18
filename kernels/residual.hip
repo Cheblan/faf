@@ -43,4 +43,57 @@ void residual_add(void *x, const void *y, int64_t n, Act act, hipStream_t stream
     STRIX_HIP_CHECK_LAUNCH("residual_add ", act_name(act), " n=", n);
 }
 
+namespace {
+
+template <typename T>
+__launch_bounds__(256) __global__
+void residual_add_out_kernel(const T *__restrict__ a, const T *__restrict__ b, T *__restrict__ out, int64_t N) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < N) store(out, i, load(a, i) + load(b, i));
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void concat_last_dim_kernel(const T *__restrict__ a, const T *__restrict__ b, T *__restrict__ out, int64_t T_len,
+                            int64_t D) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = T_len * 2 * D;
+    if (idx >= total) return;
+    const int64_t t = idx / (2 * D);
+    const int64_t c = idx - t * (2 * D);
+    out[idx] = (c < D) ? a[t * D + c] : b[t * D + (c - D)];
+}
+
+}  // namespace
+
+void residual_add(const void *a, const void *b, void *out, int64_t N, Act act, hipStream_t stream) {
+    if (N <= 0) return;
+    const dim3 grid(static_cast<unsigned>((N + 255) / 256));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(residual_add_out_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(a), static_cast<const uint16_t *>(b),
+                           static_cast<uint16_t *>(out), N);
+    } else {
+        hipLaunchKernelGGL(residual_add_out_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<const float *>(a), static_cast<const float *>(b),
+                           static_cast<float *>(out), N);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "residual_add launch");
+}
+
+void concat_last_dim(const void *a, const void *b, void *out, int64_t T, int64_t D, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    const dim3 grid(static_cast<unsigned>((T * 2 * D + 255) / 256));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(concat_last_dim_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(a), static_cast<const uint16_t *>(b),
+                           static_cast<uint16_t *>(out), T, D);
+    } else {
+        hipLaunchKernelGGL(concat_last_dim_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<const float *>(a), static_cast<const float *>(b),
+                           static_cast<float *>(out), T, D);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "concat_last_dim launch");
+}
+
 }  // namespace strix::kernels

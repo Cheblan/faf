@@ -185,7 +185,9 @@ weights = /models/Thinking-Cap-Qwen-3.8-FN-faf/weights.faf
 # Dedicated n-gram streaming table on NVMe
 ngram = /models/Thinking-Cap-Qwen-3.8-FN-faf/ngram.table
 
-# Tokenizer and generation metadata
+# Tokenizer and default sampling parameters
 tokenizer = /models/Thinking-Cap-Qwen-3.8-FN-faf/tokenizer.json
-generation-config = /models/Thinking-Cap-Qwen-3.8-FN-faf/generation_config.json
+temperature = 0.6
+top-p = 0.95
+top-k = 20
 ```

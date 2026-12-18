@@ -4,6 +4,7 @@
 #include "kernels/device_info.hpp"
 #include "kernels/math_utils.hpp"
 
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -425,6 +426,163 @@ void linear_bf16w_moe_router(const uint16_t *x, const uint16_t *w, float *logits
         default: by_nv(std::integral_constant<int, 8>{}); break;
     }
     STRIX_HIP_CHECK_LAUNCH("linear_bf16w_moe_router M=", M, " E=", E, " K=", K);
+}
+
+namespace {
+
+__device__ __forceinline__ float sigmoid_f32(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+__launch_bounds__(32) __global__
+void sigmoid_bias_router_topk_wave32_kernel(const float *__restrict__ logits, const float *__restrict__ bias,
+                                            int32_t *__restrict__ topk_ids, float *__restrict__ topk_weights,
+                                            int64_t T_len, int64_t K, float routed_scale) {
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    const int lane = threadIdx.x;
+    const float *row = logits + t * 512;
+    float sc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int e = lane + i * 32;
+        sc[i] = sigmoid_f32(row[e]) + bias[e];
+    }
+
+    int32_t sel_id[16];
+    float sel_w[16];
+    float w_sum = 0.0f;
+    for (int64_t k = 0; k < K; ++k) {
+        float best_v = -FLT_MAX;
+        int32_t best_i = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float v = sc[i];
+            const int32_t e = lane + i * 32;
+            if (v > best_v || (v == best_v && e < best_i)) {
+                best_v = v;
+                best_i = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const int32_t oi = __shfl_xor(best_i, off, 32);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if ((best_i & 31) == lane) {
+            sc[best_i >> 5] = -FLT_MAX;
+        }
+        if (lane == 0) {
+            const float w = sigmoid_f32(row[best_i]);
+            sel_id[k] = best_i;
+            sel_w[k] = w;
+            w_sum += w;
+        }
+    }
+
+    if (lane == 0) {
+        const float inv = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            topk_ids[t * K + k] = sel_id[k];
+            topk_weights[t * K + k] = sel_w[k] * inv;
+        }
+    }
+}
+
+__launch_bounds__(256) __global__
+void sigmoid_bias_router_topk_kernel(const float *__restrict__ logits, const float *__restrict__ bias,
+                                     int32_t *__restrict__ topk_ids, float *__restrict__ topk_weights, int64_t T_len,
+                                     int64_t E, int64_t K, float routed_scale) {
+    __shared__ float s_scores[512];
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    const float *row = logits + t * E;
+    for (int64_t e = threadIdx.x; e < E; e += blockDim.x) {
+        s_scores[e] = sigmoid_f32(row[e]) + bias[e];
+    }
+    __syncthreads();
+
+    float w_sum = 0.0f;
+    for (int64_t k = 0; k < K; ++k) {
+        float best_v = -FLT_MAX;
+        int32_t best_i = 0x7fffffff;
+        for (int64_t e = threadIdx.x; e < E; e += blockDim.x) {
+            const float v = s_scores[e];
+            if (v > best_v || (v == best_v && static_cast<int32_t>(e) < best_i)) {
+                best_v = v;
+                best_i = static_cast<int32_t>(e);
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down(best_v, off, 32);
+            const int32_t oi = __shfl_down(best_i, off, 32);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        const int lane = threadIdx.x & 31;
+        const int wid = threadIdx.x >> 5;
+        if (lane == 0) {
+            s_val[wid] = best_v;
+            s_idx[wid] = best_i;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float bv = (lane < 8) ? s_val[lane] : -FLT_MAX;
+            int32_t bi = (lane < 8) ? s_idx[lane] : 0x7fffffff;
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_down(bv, off, 32);
+                const int32_t oi = __shfl_down(bi, off, 32);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_idx[0] = bi;
+                s_scores[bi] = -FLT_MAX;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const int32_t chosen = s_idx[0];
+            const float w = sigmoid_f32(row[chosen]);
+            topk_ids[t * K + k] = chosen;
+            topk_weights[t * K + k] = w;
+            w_sum += w;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const float inv = (w_sum > 0.0f) ? (routed_scale / w_sum) : 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            topk_weights[t * K + k] *= inv;
+        }
+    }
+}
+
+}  // namespace
+
+void sigmoid_bias_router_topk(const float *logits, const float *bias, int32_t *topk_ids, float *topk_weights,
+                              int64_t T, int64_t E, int64_t K, float routed_scale, hipStream_t stream) {
+    if (T <= 0) return;
+    STRIX_CHECK(E <= 512 && K >= 1 && K <= E, "sigmoid_bias_router_topk: unsupported E=", E, " K=", K);
+    if (E == 512 && K <= 16) {
+        hipLaunchKernelGGL(sigmoid_bias_router_topk_wave32_kernel, dim3((unsigned)T), dim3(32), 0, stream, logits, bias,
+                           topk_ids, topk_weights, T, K, routed_scale);
+    } else {
+        hipLaunchKernelGGL(sigmoid_bias_router_topk_kernel, dim3((unsigned)T), dim3(256), 0, stream, logits, bias,
+                           topk_ids, topk_weights, T, E, K, routed_scale);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "sigmoid_bias_router_topk launch");
 }
 
 }  // namespace strix::kernels

@@ -469,6 +469,9 @@ AblitSpec load_ablit_spec(const std::string &spec_path) {
     spec.hidden = need("hidden").as_int(spec_path + ".hidden");
     const int64_t n_layers = need("n_layers").as_int(spec_path + ".n_layers");
     STRIX_CHECK(spec.hidden > 0 && n_layers > 0, "load_ablit_spec: invalid hidden/n_layers in '", spec_path, "'");
+    if (const json::Value *po = root.find("positive_only"); po != nullptr && !po->is_null()) {
+        spec.positive_only = po->as_bool(spec_path + ".positive_only");
+    }
 
     const auto &aw = need("attn_w").as_array(spec_path + ".attn_w");
     const auto &mw = need("mlp_w").as_array(spec_path + ".mlp_w");
@@ -496,26 +499,37 @@ AblitSpec load_ablit_spec(const std::string &spec_path) {
 
     SafetensorsFile sf(r_path.string());
     const TensorInfo &t = sf.get("r");
-    STRIX_CHECK(t.shape.size() == 1 && t.shape[0] == spec.hidden, "load_ablit_spec: direction 'r' in '",
-                r_path.string(), "' has wrong shape (expected [", spec.hidden, "])");
+    const bool is_1d = (t.shape.size() == 1 && t.shape[0] == spec.hidden);
+    const bool is_2d = (t.shape.size() == 2 && t.shape[0] == n_layers && t.shape[1] == spec.hidden);
+    STRIX_CHECK(is_1d || is_2d, "load_ablit_spec: direction 'r' in '", r_path.string(),
+                "' has wrong shape (expected [", spec.hidden, "] or [", n_layers, ", ", spec.hidden, "])");
+    spec.per_layer = is_2d;
+    const int64_t rows = is_2d ? n_layers : 1;
 
     const void *raw = sf.data(t);
-    std::vector<double> r_d((size_t)spec.hidden);
-    double norm2 = 0.0;
-    for (int64_t d = 0; d < spec.hidden; ++d) {
-        double v = 0.0;
-        if (t.dtype == Dtype::F32) v = (double)static_cast<const float *>(raw)[d];
-        else if (t.dtype == Dtype::F64) v = static_cast<const double *>(raw)[d];
-        else if (t.dtype == Dtype::F16) v = (double)fp16_bits_to_f32(static_cast<const uint16_t *>(raw)[d]);
-        else if (t.dtype == Dtype::BF16) v = (double)bf16_bits_to_f32(static_cast<const uint16_t *>(raw)[d]);
-        else STRIX_FAIL("load_ablit_spec: unsupported direction dtype ", dtype_name(t.dtype));
-        r_d[(size_t)d] = v;
-        norm2 += v * v;
+    spec.r.assign((size_t)(rows * spec.hidden), 0.0f);
+    for (int64_t row = 0; row < rows; ++row) {
+        std::vector<double> r_d((size_t)spec.hidden);
+        double norm2 = 0.0;
+        const int64_t base = row * spec.hidden;
+        for (int64_t d = 0; d < spec.hidden; ++d) {
+            double v = 0.0;
+            const int64_t idx = base + d;
+            if (t.dtype == Dtype::F32) v = (double)static_cast<const float *>(raw)[idx];
+            else if (t.dtype == Dtype::F64) v = static_cast<const double *>(raw)[idx];
+            else if (t.dtype == Dtype::F16) v = (double)fp16_bits_to_f32(static_cast<const uint16_t *>(raw)[idx]);
+            else if (t.dtype == Dtype::BF16) v = (double)bf16_bits_to_f32(static_cast<const uint16_t *>(raw)[idx]);
+            else STRIX_FAIL("load_ablit_spec: unsupported direction dtype ", dtype_name(t.dtype));
+            r_d[(size_t)d] = v;
+            norm2 += v * v;
+        }
+        const bool active = !is_2d || spec.attn_w[(size_t)row] != 0.0f || spec.mlp_w[(size_t)row] != 0.0f;
+        if (norm2 == 0.0 && !active) continue;
+        STRIX_CHECK(std::isfinite(norm2) && norm2 > 0.0, "load_ablit_spec: zero or non-finite direction norm at row ",
+                    row);
+        const double inv = 1.0 / std::sqrt(norm2);
+        for (int64_t d = 0; d < spec.hidden; ++d) spec.r[(size_t)(base + d)] = (float)(r_d[(size_t)d] * inv);
     }
-    STRIX_CHECK(std::isfinite(norm2) && norm2 > 0.0, "load_ablit_spec: zero or non-finite direction norm");
-    const double inv = 1.0 / std::sqrt(norm2);
-    spec.r.resize((size_t)spec.hidden);
-    for (int64_t d = 0; d < spec.hidden; ++d) spec.r[(size_t)d] = (float)(r_d[(size_t)d] * inv);
     return spec;
 }
 

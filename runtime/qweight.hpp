@@ -15,6 +15,7 @@
 #include "kernels/linear_wmma.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/panel16.hpp"
+#include "runtime/mxfp4_device.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q5_device.hpp"
 #include "runtime/q6_device.hpp"
@@ -29,21 +30,27 @@
 namespace strix {
 
 struct QWeightView {
-    int bits = 0;  // 4, 5, 6, 8 or 10 (HT4); 0 = not loaded
+    int bits = 0;  // 4, 5, 6, 8, 10 (HT4), or 11 (MXFP4); 0 = not loaded
     Q4DeviceView q4;
     Q8DeviceView q8;
     Q6DeviceView q6;
     Q5DeviceView q5;
     kernels::Ht4DeviceView ht4;
-    int64_t N() const { return bits == 8 ? q8.N : bits == 6 ? q6.N : bits == 5 ? q5.N : bits == 10 ? ht4.N : q4.N; }
-    int64_t K() const { return bits == 8 ? q8.K : bits == 6 ? q6.K : bits == 5 ? q5.K : bits == 10 ? ht4.K : q4.K; }
+    Mxfp4DeviceView mxfp4;
+    int64_t N() const {
+        return bits == 8 ? q8.N : bits == 6 ? q6.N : bits == 5 ? q5.N : bits == 10 ? ht4.N : bits == 11 ? mxfp4.N : q4.N;
+    }
+    int64_t K() const {
+        return bits == 8 ? q8.K : bits == 6 ? q6.K : bits == 5 ? q5.K : bits == 10 ? ht4.K : bits == 11 ? mxfp4.K : q4.K;
+    }
 };
 
-inline QWeightView qweight(const Q4DeviceView &v) { return {4, v, {}, {}, {}, {}}; }
-inline QWeightView qweight(const Q8DeviceView &v) { return {8, {}, v, {}, {}, {}}; }
-inline QWeightView qweight(const Q6DeviceView &v) { return {6, {}, {}, v, {}, {}}; }
-inline QWeightView qweight(const Q5DeviceView &v) { return {5, {}, {}, {}, v, {}}; }
-inline QWeightView qweight(const kernels::Ht4DeviceView &v) { return {10, {}, {}, {}, {}, v}; }
+inline QWeightView qweight(const Q4DeviceView &v) { return {4, v, {}, {}, {}, {}, {}}; }
+inline QWeightView qweight(const Q8DeviceView &v) { return {8, {}, v, {}, {}, {}, {}}; }
+inline QWeightView qweight(const Q6DeviceView &v) { return {6, {}, {}, v, {}, {}, {}}; }
+inline QWeightView qweight(const Q5DeviceView &v) { return {5, {}, {}, {}, v, {}, {}}; }
+inline QWeightView qweight(const kernels::Ht4DeviceView &v) { return {10, {}, {}, {}, {}, v, {}}; }
+inline QWeightView qweight(const Mxfp4DeviceView &v) { return {11, {}, {}, {}, {}, {}, v}; }
 
 // Returns a non-owning zero-copy slice of w's rows [row0, row0 + num_rows).
 inline QWeightView slice_rows(const QWeightView &w, int64_t row0, int64_t num_rows) {

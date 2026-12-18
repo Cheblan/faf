@@ -292,8 +292,12 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "is a few hundred MB of transient host RAM): an image request past the limit is refused with a "
          "retryable 503, never queued into a memory spike"},
         {"tokenizer", K::Path, 0, 0, ckpt + "/tokenizer.json", "tokenizer.json"},
-        {"generation-config", K::Path, 0, 0, ckpt + "/generation_config.json",
-         "generation_config.json: the sampling defaults (temperature, top_k, top_p)"},
+        {"temperature", K::Number, 0.0, 2.0, "0.6",
+         "default sampling temperature when a request omits temperature (0 = greedy)"},
+        {"top-p", K::Number, 0.0001, 1.0, "0.95",
+         "default nucleus sampling top_p when a request omits top_p"},
+        {"top-k", K::Int, 0, 1000000, "20",
+         "default top_k when a request omits top_k (0 = off; 1..20 enables GPU candidate reduction and Leviathan MTP)"},
         {"host", K::Text, 0, 0, server.host, "address to listen on"},
         {"port", K::Int, 1, 65535, std::to_string(server.port), "port to listen on"},
         {"request-read-timeout-s", K::Int, 1, 3600, "30",
@@ -370,11 +374,6 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"mtp-lut-mode", K::Text, 0, 0, "auto", "MTP cost-gating acceptance model: auto (online LUT) or static (alpha/beta/bias)"},
         {"mtp-speculative", K::Text, 0, 0, "auto", "Leviathan speculative sampling at T > 0: auto (on when it applies), on, off"},
         {"mtp-calib", K::OnOff, 0, 0, "on", "MTP auto-calibration at server startup"},
-        {"mtp-calib-draft-samples", K::Int, 10, 5000, "300", "number of timing samples for draft head latency"},
-        {"mtp-calib-verify-samples", K::Int, 10, 500, "50", "number of timing samples for verify pass latency"},
-        {"mtp-calib-warmup", K::Int, 0, 100, "15", "number of initial warmup iterations discarded before timing"},
-        {"mtp-calib-tolerance-ms", K::Number, 0.001, 10.0, "0.08", "latency convergence tolerance in ms for early stopping"},
-        {"mtp-calib-triplets", K::Int, 50, 10000, "1000", "number of draft/verify triplets for logistic regression"},
         {"mtp-calib-cache", K::OnOff, 0, 0, "on", "enable disk caching of calibrated MTP profiles"},
         {"mtp-calib-cache-file", K::PathOrOff, 0, 0, "off", "path to MTP calibration cache JSON file (off = automatic)"},
         {"mtp-draft-ms", K::Number, 0.0, 100.0, "1.64", "MTP: empirical draft step latency in ms"},
@@ -447,12 +446,11 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = "
          "rendered without the think block unless the request asks"},
         {"chat-template", K::Text, 0, 0, "flash-next",
-         "the chat template requests render with: flash-next (Qwen3.8-Flash-Next's chat_template.jinja: effort xhigh / "
-         "medium / low, default xhigh, high = xhigh) or qwen4 (Qwen4-35B-A3B's chat_template.jinja: effort xhigh / high / "
-         "low, default high, tool results on the tool channel)"},
+         "the chat template requests render with: flash-next, qwen4, or mistral5"},
         {"uncensor", K::OnOff, 0, 0, "off",
          "runtime refusal-direction projection (no weight edits): loads uncensor_spec.json from the model directory "
-         "or presets/qwen-uncensor-think/ (Flash Next) / presets/qwen4-35b-a3b-uncensor/ (Qwen4-35B-A3B)"},
+         "or presets/qwen-uncensor-think/ (Flash Next) / presets/qwen4-35b-a3b-uncensor/ (Qwen4-35B-A3B) / "
+         "presets/mistral5-nano-uncensor/ (Mistral 5 Nano)"},
     };
 }
 

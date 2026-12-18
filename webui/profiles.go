@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net"
@@ -26,9 +28,12 @@ import (
 var (
 	nameRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	keyRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
-	fileKeys = []string{"weights", "ngram", "tokenizer", "generation-config"}
-	seeds    = map[string]string{"fastasfuck-server.qwen3.8-flash-next.conf": "qwen3.8-flash-next.conf",
-		"fastasfuck-server.qwen4-35b-a3b.conf": "qwen4-35b-a3b.conf"}
+	fileKeys = []string{"weights", "ngram", "tokenizer"}
+	seeds    = map[string]string{
+		"fastasfuck-server.qwen3.8-flash-next.conf": "qwen3.8-flash-next.conf",
+		"fastasfuck-server.qwen4-35b-a3b.conf":      "qwen4-35b-a3b.conf",
+		"fastasfuck-server.mistral5-nano.conf":      "mistral5-nano.conf",
+	}
 )
 
 type app struct {
@@ -66,6 +71,7 @@ type profileSummary struct {
 	Name         string   `json:"name"`
 	ModelID      *string  `json:"model_id"`
 	Weights      *string  `json:"weights"`
+	Arch         string   `json:"arch,omitempty"`
 	WeightsOK    bool     `json:"weights_ok"`
 	WeightsBytes *int64   `json:"weights_bytes"`
 	Missing      []string `json:"missing"`
@@ -196,14 +202,64 @@ func (a *app) checkerArgs(args ...string) []string {
 	return append([]string{"--models-dir", dir}, args...)
 }
 
+// readFafArch reads only the 128-byte .faf header and metadata table to return meta["arch"], or "".
+func readFafArch(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	var hdr [128]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return ""
+	}
+	magic := string(hdr[:8])
+	if magic != "FASTASFK" && magic != "STRIXWT\x00" {
+		return ""
+	}
+	indexBytes := binary.LittleEndian.Uint64(hdr[24:32])
+	if indexBytes < 4 || indexBytes > 16<<20 {
+		return ""
+	}
+	buf := make([]byte, indexBytes)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return ""
+	}
+	metaCount := binary.LittleEndian.Uint32(buf[0:4])
+	off := uint64(4)
+	for i := uint32(0); i < metaCount; i++ {
+		if off+2 > indexBytes {
+			return ""
+		}
+		klen := uint64(binary.LittleEndian.Uint16(buf[off : off+2]))
+		off += 2
+		if off+klen+4 > indexBytes {
+			return ""
+		}
+		key := string(buf[off : off+klen])
+		off += klen
+		vlen := uint64(binary.LittleEndian.Uint32(buf[off : off+4]))
+		off += 4
+		if off+vlen > indexBytes {
+			return ""
+		}
+		val := string(buf[off : off+vlen])
+		off += vlen
+		if key == "arch" {
+			return val
+		}
+	}
+	return ""
+}
+
 // paths discovers model weights, n-gram tables, tokenizers, configs, LoRA directories, and cache dirs across scanDirs.
-func (a *app) paths() map[string][]string {
+func (a *app) paths() map[string]any {
 	roots := a.scanDirs()
 	sets := map[string]map[string]bool{
 		"weights":              {},
 		"ngram":                {},
 		"tokenizer":            {},
-		"generation-config":    {},
 		"prompt-cache-dir":     {},
 		"lm-head-lora":         {},
 		"mtp-calib-cache-file": {},
@@ -250,10 +306,8 @@ func (a *app) paths() map[string][]string {
 				sets["weights"][p] = true
 			case strings.HasSuffix(name, ".table"):
 				sets["ngram"][p] = true
-			case name == "tokenizer.json":
+			case name == "tokenizer.json" || name == "tekken.json":
 				sets["tokenizer"][p] = true
-			case name == "generation_config.json":
-				sets["generation-config"][p] = true
 			case name == "adapter_config.json":
 				sets["lm-head-lora"][filepath.Dir(p)] = true
 			case strings.HasSuffix(name, ".json") && strings.Contains(strings.ToLower(name), "calib"):
@@ -263,7 +317,7 @@ func (a *app) paths() map[string][]string {
 		})
 	}
 
-	out := make(map[string][]string, len(sets))
+	out := make(map[string]any, len(sets)+1)
 	offFirst := map[string]bool{"lm-head-lora": true, "mtp-calib-cache-file": true, "capture-dir": true}
 	for k, m := range sets {
 		items := slices.Sorted(maps.Keys(m))
@@ -272,6 +326,13 @@ func (a *app) paths() map[string][]string {
 		}
 		out[k] = items
 	}
+	weightsArch := make(map[string]string, len(sets["weights"]))
+	for p := range sets["weights"] {
+		if arch := readFafArch(p); arch != "" {
+			weightsArch[p] = arch
+		}
+	}
+	out["weights_arch"] = weightsArch
 	return out
 }
 
@@ -449,12 +510,16 @@ func (a *app) summary(name string) (profileSummary, error) {
 	s := profileSummary{Name: name, ModelID: lookup(effective, "model-id"), Weights: lookup(effective, "weights"),
 		Missing: []string{}, Slots: lookup(own, "total-slots"), Capacity: lookup(own, "slot-capacity"), Port: port}
 	if s.Weights != nil {
+		s.Arch = readFafArch(*s.Weights)
 		if info, err := os.Stat(*s.Weights); err == nil && info.Mode().IsRegular() {
 			size := info.Size()
 			s.WeightsOK, s.WeightsBytes = true, &size
 		}
 	}
 	for _, key := range fileKeys {
+		if key == "ngram" && s.Arch == "mistral5" {
+			continue
+		}
 		if value, ok := effective[key]; ok && !isFile(value) {
 			s.Missing = append(s.Missing, key)
 		}

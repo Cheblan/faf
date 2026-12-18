@@ -726,7 +726,7 @@ void linear_ht4_raw_decode(const uint16_t *x_rot_f16, const Ht4DeviceView &w, fl
     ht4_check_no_overlap("linear_ht4_raw_decode", "y_rot", y_rot, M * w.N * 4, "x_rot_f16", x_rot_f16, M * w.K * 2);
 
     const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
-    if (w.N <= 2560 && (w.N % 32) == 0) {
+    if (w.N <= 3072 && (w.N % 32) == 0) {
         launch_raw_decode_rows<true>(x_rot_f16, q_u32, y_rot, M, w.N, w.K, stream);
     } else {
         launch_raw_decode_rows<false>(x_rot_f16, q_u32, y_rot, M, w.N, w.K, stream);

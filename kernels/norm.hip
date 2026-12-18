@@ -207,4 +207,463 @@ void rmsnorm_gated(const void *x, const void *z, const float *w, void *out, int6
     STRIX_HIP_CHECK_LAUNCH("rmsnorm_gated sigmoid ", act_name(act), " rows=", rows, " d=", d);
 }
 
+namespace {
+
+__device__ __forceinline__ float wave32_sum_norm(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+    return v;
+}
+
+__device__ __forceinline__ float block_sum_256_norm(float v, float *smem) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    v = wave32_sum_norm(v);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    float tot = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) tot = wave32_sum_norm(tot);
+    if (threadIdx.x == 0) smem[0] = tot;
+    __syncthreads();
+    return smem[0];
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void rmsnorm_standard_kernel(const T *__restrict__ x, const float *__restrict__ w, T *__restrict__ out, int64_t rows,
+                             int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    float sq_sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = load(x, r * D + d);
+        sq_sum += v * v;
+    }
+    const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        store(out, r * D + d, load(x, r * D + d) * inv * w[d]);
+    }
+}
+
+template <typename Tin, typename Tout>
+__launch_bounds__(256) __global__
+void layernorm_kernel(const Tin *__restrict__ x, const float *__restrict__ w, const float *__restrict__ b,
+                      Tout *__restrict__ out, int64_t T_len, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    float sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) sum += load(x, t * D + d);
+    const float mean = block_sum_256_norm(sum, smem) / static_cast<float>(D);
+
+    float var_sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float df = load(x, t * D + d) - mean;
+        var_sum += df * df;
+    }
+    const float inv = rsqrtf(block_sum_256_norm(var_sum, smem) / static_cast<float>(D) + eps);
+
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float norm = (load(x, t * D + d) - mean) * inv;
+        store(out, t * D + d, norm * w[d] + b[d]);
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void rmsnorm_pair_concat_kernel(const T *__restrict__ a, const float *__restrict__ wa, const T *__restrict__ b,
+                                const float *__restrict__ wb, T *__restrict__ out, int64_t rows, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.y);
+    if (r >= rows) return;
+    const T *src = (blockIdx.x == 0) ? (a + r * D) : (b + r * D);
+    const float *w = (blockIdx.x == 0) ? wa : wb;
+    T *dst = out + r * (2 * D) + ((blockIdx.x == 0) ? 0 : D);
+    float sq_sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = load(src, d);
+        sq_sum += v * v;
+    }
+    const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        store(dst, d, load(src, d) * inv * w[d]);
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void rmsnorm_dual_kernel(const T *__restrict__ x, const float *__restrict__ w1, const float *__restrict__ w2,
+                         T *__restrict__ out1, T *__restrict__ out2, int64_t rows, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    const T *xr = x + r * D;
+    T *o1 = out1 + r * D;
+    T *o2 = out2 + r * D;
+    if (D <= 4096) {
+        float v_buf[16];
+        float sq_sum = 0.0f;
+        int n = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float v = load(xr, d);
+            v_buf[n++] = v;
+            sq_sum += v * v;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        int idx = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float vn = v_buf[idx++] * inv;
+            store(o1, d, vn * w1[d]);
+            store(o2, d, vn * w2[d]);
+        }
+    } else {
+        float sq_sum = 0.0f;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float v = load(xr, d);
+            sq_sum += v * v;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float vn = load(xr, d) * inv;
+            store(o1, d, vn * w1[d]);
+            store(o2, d, vn * w2[d]);
+        }
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void residual_add_rmsnorm_inplace_kernel(T *__restrict__ x, const T *__restrict__ y, const float *__restrict__ w,
+                                         T *__restrict__ norm_out, int64_t rows, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    T *xr = x + r * D;
+    const T *yr = y + r * D;
+    T *nr = norm_out + r * D;
+    if (D <= 4096) {
+        float s_buf[16];
+        float sq_sum = 0.0f;
+        int n = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float s = as_stored<T>(load(xr, d) + load(yr, d));
+            store(xr, d, s);
+            s_buf[n++] = s;
+            sq_sum += s * s;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        int idx = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            store(nr, d, s_buf[idx++] * inv * w[d]);
+        }
+    } else {
+        float sq_sum = 0.0f;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float s = as_stored<T>(load(xr, d) + load(yr, d));
+            store(xr, d, s);
+            sq_sum += s * s;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            store(nr, d, load(xr, d) * inv * w[d]);
+        }
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void residual_add3_rmsnorm_dup_kernel(const T *__restrict__ a, const T *__restrict__ b, const T *__restrict__ c,
+                                      const float *__restrict__ w, T *__restrict__ out1, T *__restrict__ out2,
+                                      int64_t rows, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    const T *ar = a + r * D;
+    const T *br = b + r * D;
+    const T *cr = c + r * D;
+    T *o1 = out1 + r * D;
+    T *o2 = out2 ? (out2 + r * D) : nullptr;
+    if (D <= 4096) {
+        float s_buf[16];
+        float sq_sum = 0.0f;
+        int n = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float tmp = as_stored<T>(load(ar, d) + load(br, d));
+            const float sum = as_stored<T>(load(cr, d) + tmp);
+            s_buf[n++] = sum;
+            sq_sum += sum * sum;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        int idx = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float val = as_stored<T>(s_buf[idx++] * inv * w[d]);
+            store(o1, d, val);
+            if (o2 != nullptr) store(o2, d, val);
+        }
+    } else {
+        float sq_sum = 0.0f;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float tmp = as_stored<T>(load(ar, d) + load(br, d));
+            const float sum = as_stored<T>(load(cr, d) + tmp);
+            sq_sum += sum * sum;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float tmp = as_stored<T>(load(ar, d) + load(br, d));
+            const float sum = as_stored<T>(load(cr, d) + tmp);
+            const float val = as_stored<T>(sum * inv * w[d]);
+            store(o1, d, val);
+            if (o2 != nullptr) store(o2, d, val);
+        }
+    }
+}
+
+}  // namespace
+
+void rmsnorm_standard(const void *x, const float *w, void *out, int64_t rows, int64_t D, float eps, Act act,
+                      hipStream_t stream) {
+    if (rows <= 0) return;
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(rmsnorm_standard_kernel<uint16_t>, dim3((unsigned)rows), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(out), rows, D, eps);
+    } else {
+        hipLaunchKernelGGL(rmsnorm_standard_kernel<float>, dim3((unsigned)rows), dim3(256), 0, stream,
+                           static_cast<const float *>(x), w, static_cast<float *>(out), rows, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "rmsnorm_standard launch");
+}
+
+void rmsnorm_pair_concat(const void *a, const float *wa, const void *b, const float *wb, void *out, int64_t rows,
+                         int64_t D, float eps, Act act, hipStream_t stream) {
+    if (rows <= 0) return;
+    const dim3 grid(2, static_cast<unsigned>(rows));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(rmsnorm_pair_concat_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(a), wa, static_cast<const uint16_t *>(b), wb,
+                           static_cast<uint16_t *>(out), rows, D, eps);
+    } else {
+        hipLaunchKernelGGL(rmsnorm_pair_concat_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<const float *>(a), wa, static_cast<const float *>(b), wb,
+                           static_cast<float *>(out), rows, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "rmsnorm_pair_concat launch");
+}
+
+void rmsnorm_dual(const void *x, const float *w1, const float *w2, void *out1, void *out2, int64_t rows, int64_t D,
+                  float eps, Act act, hipStream_t stream) {
+    if (rows <= 0) return;
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(rmsnorm_dual_kernel<uint16_t>, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w1, w2, static_cast<uint16_t *>(out1),
+                           static_cast<uint16_t *>(out2), rows, D, eps);
+    } else {
+        hipLaunchKernelGGL(rmsnorm_dual_kernel<float>, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                           static_cast<const float *>(x), w1, w2, static_cast<float *>(out1),
+                           static_cast<float *>(out2), rows, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "rmsnorm_dual launch");
+}
+
+void residual_add_rmsnorm_inplace(void *x, const void *y, const float *w, void *norm_out, int64_t rows, int64_t D,
+                                  float eps, Act act, hipStream_t stream) {
+    if (rows <= 0) return;
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(residual_add_rmsnorm_inplace_kernel<uint16_t>, dim3(static_cast<unsigned>(rows)), dim3(256),
+                           0, stream, static_cast<uint16_t *>(x), static_cast<const uint16_t *>(y), w,
+                           static_cast<uint16_t *>(norm_out), rows, D, eps);
+    } else {
+        hipLaunchKernelGGL(residual_add_rmsnorm_inplace_kernel<float>, dim3(static_cast<unsigned>(rows)), dim3(256), 0,
+                           stream, static_cast<float *>(x), static_cast<const float *>(y), w,
+                           static_cast<float *>(norm_out), rows, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "residual_add_rmsnorm_inplace launch");
+}
+
+void residual_add3_rmsnorm_dup(const void *a, const void *b, const void *c, const float *w, void *out1, void *out2,
+                               int64_t rows, int64_t D, float eps, Act act, hipStream_t stream) {
+    if (rows <= 0) return;
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(residual_add3_rmsnorm_dup_kernel<uint16_t>, dim3(static_cast<unsigned>(rows)), dim3(256), 0,
+                           stream, static_cast<const uint16_t *>(a), static_cast<const uint16_t *>(b),
+                           static_cast<const uint16_t *>(c), w, static_cast<uint16_t *>(out1),
+                           static_cast<uint16_t *>(out2), rows, D, eps);
+    } else {
+        hipLaunchKernelGGL(residual_add3_rmsnorm_dup_kernel<float>, dim3(static_cast<unsigned>(rows)), dim3(256), 0,
+                           stream, static_cast<const float *>(a), static_cast<const float *>(b),
+                           static_cast<const float *>(c), w, static_cast<float *>(out1), static_cast<float *>(out2),
+                           rows, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "residual_add3_rmsnorm_dup launch");
+}
+
+void layernorm_f32(const void *x, const float *w, const float *b, void *out, int64_t T, int64_t D, float eps,
+                   Act act_in, Act act_out, hipStream_t stream) {
+    if (T <= 0) return;
+    if (act_in == Act::BF16 && act_out == Act::BF16) {
+        hipLaunchKernelGGL((layernorm_kernel<uint16_t, uint16_t>), dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w, b, static_cast<uint16_t *>(out), T, D, eps);
+    } else if (act_in == Act::BF16 && act_out == Act::F32) {
+        hipLaunchKernelGGL((layernorm_kernel<uint16_t, float>), dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w, b, static_cast<float *>(out), T, D, eps);
+    } else if (act_in == Act::F32 && act_out == Act::BF16) {
+        hipLaunchKernelGGL((layernorm_kernel<float, uint16_t>), dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const float *>(x), w, b, static_cast<uint16_t *>(out), T, D, eps);
+    } else {
+        hipLaunchKernelGGL((layernorm_kernel<float, float>), dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const float *>(x), w, b, static_cast<float *>(out), T, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "layernorm_f32 launch");
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void rmsnorm_pair_concat_kernel(const T *__restrict__ a, const float *__restrict__ wa, const T *__restrict__ b,
+                                const float *__restrict__ wb, T *__restrict__ out, int64_t rows, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.y);
+    if (r >= rows) return;
+    const T *src = (blockIdx.x == 0) ? (a + r * D) : (b + r * D);
+    const float *w = (blockIdx.x == 0) ? wa : wb;
+    T *dst = out + r * (2 * D) + ((blockIdx.x == 0) ? 0 : D);
+    float sq_sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = load(src, d);
+        sq_sum += v * v;
+    }
+    const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        store(dst, d, load(src, d) * inv * w[d]);
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void rmsnorm_dual_kernel(const T *__restrict__ x, const float *__restrict__ w1, const float *__restrict__ w2,
+                         T *__restrict__ out1, T *__restrict__ out2, int64_t rows, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    const T *xr = x + r * D;
+    T *o1 = out1 + r * D;
+    T *o2 = out2 + r * D;
+    if (D <= 4096) {
+        float v_buf[16];
+        float sq_sum = 0.0f;
+        int n = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float v = load(xr, d);
+            v_buf[n++] = v;
+            sq_sum += v * v;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        int idx = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float vn = v_buf[idx++] * inv;
+            store(o1, d, vn * w1[d]);
+            store(o2, d, vn * w2[d]);
+        }
+    } else {
+        float sq_sum = 0.0f;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float v = load(xr, d);
+            sq_sum += v * v;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float vn = load(xr, d) * inv;
+            store(o1, d, vn * w1[d]);
+            store(o2, d, vn * w2[d]);
+        }
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void residual_add_rmsnorm_inplace_kernel(T *__restrict__ x, const T *__restrict__ y, const float *__restrict__ w,
+                                         T *__restrict__ norm_out, int64_t rows, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    T *xr = x + r * D;
+    const T *yr = y + r * D;
+    T *nr = norm_out + r * D;
+    if (D <= 4096) {
+        float s_buf[16];
+        float sq_sum = 0.0f;
+        int n = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float s = as_stored<T>(load(xr, d) + load(yr, d));
+            store(xr, d, s);
+            s_buf[n++] = s;
+            sq_sum += s * s;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        int idx = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            store(nr, d, s_buf[idx++] * inv * w[d]);
+        }
+    } else {
+        float sq_sum = 0.0f;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float s = as_stored<T>(load(xr, d) + load(yr, d));
+            store(xr, d, s);
+            sq_sum += s * s;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            store(nr, d, load(xr, d) * inv * w[d]);
+        }
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void residual_add3_rmsnorm_dup_kernel(const T *__restrict__ a, const T *__restrict__ b, const T *__restrict__ c,
+                                      const float *__restrict__ w, T *__restrict__ out1, T *__restrict__ out2,
+                                      int64_t rows, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    const T *ar = a + r * D;
+    const T *br = b + r * D;
+    const T *cr = c + r * D;
+    T *o1 = out1 + r * D;
+    T *o2 = out2 ? (out2 + r * D) : nullptr;
+    if (D <= 4096) {
+        float s_buf[16];
+        float sq_sum = 0.0f;
+        int n = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float tmp = as_stored<T>(load(ar, d) + load(br, d));
+            const float sum = as_stored<T>(load(cr, d) + tmp);
+            s_buf[n++] = sum;
+            sq_sum += sum * sum;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        int idx = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float val = as_stored<T>(s_buf[idx++] * inv * w[d]);
+            store(o1, d, val);
+            if (o2 != nullptr) store(o2, d, val);
+        }
+    } else {
+        float sq_sum = 0.0f;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float tmp = as_stored<T>(load(ar, d) + load(br, d));
+            const float sum = as_stored<T>(load(cr, d) + tmp);
+            sq_sum += sum * sum;
+        }
+        const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            const float tmp = as_stored<T>(load(ar, d) + load(br, d));
+            const float sum = as_stored<T>(load(cr, d) + tmp);
+            const float val = as_stored<T>(sum * inv * w[d]);
+            store(o1, d, val);
+            if (o2 != nullptr) store(o2, d, val);
+        }
+    }
+}
+
 }  // namespace strix::kernels

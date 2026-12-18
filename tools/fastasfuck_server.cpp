@@ -13,6 +13,7 @@
 #include "runtime/device_buffer.hpp"
 #include "runtime/qwen4exp.hpp"
 #include "runtime/qwen4moe.hpp"
+#include "runtime/mistral5.hpp"
 #include "serve/engine.hpp"
 #include "serve/http_server.hpp"
 #include "serve/json.hpp"
@@ -22,6 +23,7 @@
 #include "serve/prompt_cache.hpp"
 #include "serve/qwen4exp_backend.hpp"
 #include "serve/qwen4moe_backend.hpp"
+#include "serve/mistral5_backend.hpp"
 #include "serve/server_config.hpp"
 #include "serve/tokenizer.hpp"
 #include "serve/vocab_filter.hpp"
@@ -52,22 +54,12 @@ std::string models_dir() {
     return std::string(home) + "/models/strix-infer";
 }
 
-// generation_config.json's sampling defaults (temperature, top_k, top_p); every one must be there.
-SamplingParams sampling_defaults(const std::string &path) {
-    std::ifstream f(path, std::ios::binary);
-    STRIX_CHECK(f.good(), "fastasfuck_server: can't open generation config '", path, "'");
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    const json::Value g = json::Value::parse(ss.str());
+// Sampling defaults from server configuration (--temperature, --top-p, --top-k).
+SamplingParams sampling_defaults(const ServerSettings &s) {
     SamplingParams p;
-    const auto need = [&](const char *k) -> const json::Value & {
-        const json::Value *v = g.find(k);
-        STRIX_CHECK(v != nullptr, "fastasfuck_server: '", path, "' has no '", k, "'");
-        return *v;
-    };
-    p.temperature = need("temperature").as_double(path + ".temperature");
-    p.top_k = need("top_k").as_int(path + ".top_k");
-    p.top_p = need("top_p").as_double(path + ".top_p");
+    p.temperature = s.number("temperature");
+    p.top_k = s.integer("top-k");
+    p.top_p = s.number("top-p");
     return p;
 }
 
@@ -135,9 +127,240 @@ void run_system_preflight_checks() {
     } catch (...) {}
 }
 
+struct MtpCalibResult {
+    MtpHardwareProfile hw;
+    float alpha = 0.85f;
+    float beta = -0.04f;
+    float bias = 0.0f;
+};
+
+MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
+                                     const Tokenizer &tok, const std::string &weights, int draft_head_bits,
+                                     int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
+                                     const std::string &gdn_precision, int grouped_min_tokens, int64_t total_slots,
+                                     bool use_mtp) {
+    MtpCalibResult out;
+    out.hw.draft_step_ms = (float)settings.number("mtp-draft-ms");
+    out.hw.verify_base_ms = (float)settings.number("mtp-verify-base-ms");
+    out.hw.verify_step_ms = (float)settings.number("mtp-verify-step-ms");
+    const std::string v_lat_cfg = settings.text("mtp-verify-latencies");
+    if (v_lat_cfg != "auto" && !v_lat_cfg.empty()) {
+        std::vector<float> grid = {0.0f};
+        std::stringstream ss(v_lat_cfg);
+        std::string token;
+        while (std::getline(ss, token, ',')) {
+            try {
+                grid.push_back(std::stof(token));
+            } catch (...) {}
+        }
+        if (grid.size() >= 2) out.hw.verify_latencies = grid;
+    }
+    out.alpha = (float)settings.number("mtp-alpha");
+    out.beta = (float)settings.number("mtp-beta");
+    out.bias = (float)settings.number("mtp-bias");
+
+    if (!use_mtp || !settings.on("mtp-calib")) return out;
+
+    uint64_t strix_h = 0, fsize = 0;
+    int64_t fmtime = 0;
+    const std::string fp = compute_weights_fingerprint(
+        weights, cfg.model_id, draft_head_bits, calib_vocab_key, gdn_precision, &strix_h, &fsize, &fmtime,
+        grouped_min_tokens);
+    std::string cache_path = settings.text("mtp-calib-cache-file");
+    if (cache_path.empty() || cache_path == "off") {
+        const size_t slash = weights.rfind('/');
+        cache_path = (slash != std::string::npos ? weights.substr(0, slash) : std::string(".")) +
+                     "/mtp_calib_cache.json";
+    }
+    std::optional<MtpCalibratedProfile> cached_prof;
+    if (settings.on("mtp-calib-cache")) cached_prof = load_cached_profile(cache_path, fp);
+    if (cached_prof) {
+        slog(LogLevel::Debug,
+             "startup: [MTP_CALIB] loaded cached profile %s (draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, "
+             "batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, alpha=%.2f, beta=%.3f, bias=%.2f)",
+             fp.substr(0, 12).c_str(), cached_prof->hw.draft_step_ms, cached_prof->hw.solo_verify_latencies[1],
+             cached_prof->hw.solo_verify_latencies[4], cached_prof->hw.verify_latencies[4],
+             cached_prof->hw.verify_latencies[16], cached_prof->acceptance.alpha, cached_prof->acceptance.beta,
+             cached_prof->acceptance.bias);
+        out.hw = cached_prof->hw;
+        out.alpha = cached_prof->acceptance.alpha;
+        out.beta = cached_prof->acceptance.beta;
+        out.bias = cached_prof->acceptance.bias;
+        return out;
+    }
+
+    slog(LogLevel::Info, "startup: MTP calibration profile %s not cached: calibrating on the hardware",
+         fp.substr(0, 12).c_str());
+    try {
+        backend.forward_rows({100}, 1, false, 0);
+
+        std::vector<float> draft_times;
+        for (int t = 0; t < 2; ++t) backend.forward_mtp_top2(100, 0);
+        for (int t = 0; t < 5; ++t) {
+            const auto t0 = std::chrono::steady_clock::now();
+            backend.forward_mtp_top2(100, 0);
+            draft_times.push_back(
+                (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        const float meas_draft_ms = compute_median(draft_times);
+        if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) out.hw.draft_step_ms = meas_draft_ms;
+
+        if (total_slots >= 2) {
+            std::vector<LmBackend::MtpDraftRun> batch_runs;
+            for (int s = 0; s < total_slots; ++s) batch_runs.push_back({s, 100 + s, 0});
+            std::vector<float> b_times;
+            for (int t = 0; t < 2; ++t) backend.forward_mtp_top2_batch(batch_runs);
+            for (int t = 0; t < 5; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                backend.forward_mtp_top2_batch(batch_runs);
+                b_times.push_back(
+                    (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            const float meas_b_draft_ms = compute_median(b_times);
+            if (meas_b_draft_ms > 0.1f && meas_b_draft_ms < 50.0f) out.hw.draft_batch_step_ms = meas_b_draft_ms;
+        } else {
+            out.hw.draft_batch_step_ms = out.hw.draft_step_ms;
+        }
+
+        const std::string calib_text =
+            "Write a robust, production-ready asynchronous task execution DAG in Python 3.12 using asyncio. "
+            "Tasks are nodes with dependencies; each task has an async execute() method and a timeout. "
+            "State and prove the Riemann-Lebesgue Lemma for functions in L1(R) using step functions. "
+            "Explain the exact mechanical walk of a 4-level x86_64 page table lookup from VA to PA. "
+            "Проанализируйте следующий фрагмент технического текста: The zero-copy Unified Memory "
+            "Architecture exposes concurrent lock contention across HSA queue ringbuffers. "
+            "Evaluate whether any tool call is warranted: execute_database_drop. "
+            "Deficit Round Robin fairness between prefill and decode passes on AMD Strix Halo.";
+        const std::vector<int32_t> calib_all = tok.encode(calib_text);
+        STRIX_CHECK(calib_all.size() >= 128, "Calibration corpus too short: ", calib_all.size());
+
+        if (total_slots >= 4) {
+            for (int s = 0; s < 4; ++s) {
+                std::vector<int32_t> ptok(calib_all.begin() + s * 16, calib_all.begin() + (s + 1) * 16 + 48);
+                backend.forward_rows(s, ptok, 1, false, 0);
+            }
+        } else {
+            std::vector<int32_t> ptok(calib_all.begin(), calib_all.begin() + 64);
+            backend.forward_rows(0, ptok, 1, false, 0);
+        }
+
+        const int64_t cal_valid = std::min<int64_t>((int64_t)tok.size(), vocab_size);
+        std::vector<float> solo_grid(17, 0.0f);
+        for (int k = 1; k <= 16; ++k) {
+            std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
+            std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};
+            backend.verify_batch(runs, cal_cands, cal_valid);
+            backend.drop_verify(0);
+            std::vector<float> k_times;
+            for (int t = 0; t < 5; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                backend.verify_batch(runs, cal_cands, cal_valid);
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                backend.drop_verify(0);
+                k_times.push_back((float)ms);
+            }
+            solo_grid[k] = compute_median(k_times);
+        }
+        for (size_t k = 2; k < solo_grid.size(); ++k) {
+            if (solo_grid[k] <= solo_grid[k - 1]) solo_grid[k] = solo_grid[k - 1] + 0.5f;
+        }
+        out.hw.solo_verify_latencies = solo_grid;
+        out.hw.verify_base_ms = solo_grid[1];
+
+        const std::vector<int> kNodes = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24};
+        std::map<int, float> node_latencies;
+        for (int k : kNodes) {
+            std::vector<LmBackend::VerifyRun> runs;
+            if (total_slots >= 4 && k >= 4) {
+                const int base_r = k / 4, rem = k % 4;
+                size_t offset = 0;
+                for (int s = 0; s < 4; ++s) {
+                    const int count = base_r + (s < rem ? 1 : 0);
+                    if (count > 0) {
+                        std::vector<int32_t> slot_ids(calib_all.begin() + offset, calib_all.begin() + offset + count);
+                        runs.push_back({s, slot_ids, nullptr});
+                        offset += count;
+                    }
+                }
+            } else if (total_slots >= 4) {
+                for (int s = 0; s < k; ++s) runs.push_back({s, {calib_all[s * 10]}, nullptr});
+            } else {
+                std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
+                runs.push_back({0, test_ids, nullptr});
+            }
+            backend.verify_batch(runs, cal_cands, cal_valid);
+            for (const auto &r : runs) backend.drop_verify(r.seq);
+            std::vector<float> k_times;
+            for (int t = 0; t < 5; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                backend.verify_batch(runs, cal_cands, cal_valid);
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                for (const auto &r : runs) backend.drop_verify(r.seq);
+                k_times.push_back((float)ms);
+            }
+            node_latencies[k] = compute_median(k_times);
+        }
+        backend.reset();
+
+        std::vector<float> verify_grid(25, 0.0f);
+        for (size_t i = 0; i < kNodes.size(); ++i) {
+            const int n_curr = kNodes[i];
+            float lat_curr = node_latencies[n_curr];
+            if (i == 0) {
+                verify_grid[n_curr] = lat_curr;
+            } else {
+                const int n_prev = kNodes[i - 1];
+                const float lat_prev = verify_grid[n_prev];
+                if (lat_curr <= lat_prev) lat_curr = lat_prev + 0.5f;
+                for (int j = n_prev + 1; j <= n_curr; ++j) {
+                    const float frac = (float)(j - n_prev) / (float)(n_curr - n_prev);
+                    verify_grid[j] = lat_prev + frac * (lat_curr - lat_prev);
+                }
+            }
+        }
+        if (verify_grid.size() >= 25 && verify_grid[1] > 1.0f) {
+            out.hw.verify_latencies = verify_grid;
+            out.hw.verify_step_ms = std::max(0.1f, (verify_grid[24] - verify_grid[4]) / 20.0f);
+        }
+        slog(LogLevel::Debug,
+             "startup: [MTP_CALIB] live calibration done: draft(1)=%.2f ms, draft(%d)=%.2f ms, solo_v[1]=%.2f ms, "
+             "solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, batch_v[24]=%.2f ms",
+             out.hw.draft_step_ms, (int)total_slots, out.hw.draft_batch_step_ms, out.hw.solo_verify_latencies[1],
+             out.hw.solo_verify_latencies[4], out.hw.verify_latencies[4], out.hw.verify_latencies[16],
+             out.hw.verify_latencies[24]);
+    } catch (const std::exception &ex) {
+        slog(LogLevel::Warning, "startup: [MTP_CALIB] live calibration failed (%s); using baseline", ex.what());
+        backend.reset();
+    }
+
+    if (settings.on("mtp-calib-cache")) {
+        MtpCalibratedProfile p_save;
+        p_save.fingerprint = fp;
+        p_save.model_id = cfg.model_id;
+        p_save.weights_path = weights;
+        p_save.weights_strix_hash = strix_h;
+        p_save.weights_size = fsize;
+        p_save.weights_mtime = fmtime;
+        p_save.draft_head_bits = draft_head_bits;
+        p_save.mtp_vocab_filter = calib_vocab_key;
+        p_save.gdn_precision = gdn_precision;
+        p_save.grouped_min_tokens = grouped_min_tokens;
+        p_save.hw = out.hw;
+        p_save.acceptance.alpha = out.alpha;
+        p_save.acceptance.beta = out.beta;
+        p_save.acceptance.bias = out.bias;
+        p_save.acceptance.sample_count = 0;
+        save_cached_profile(cache_path, p_save);
+        slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
+    }
+    return out;
+}
+
 template <typename ModelT, typename BackendT, int64_t GroupedMinTokens>
 int run_with_arch(const ServerSettings &settings, const std::string &weights, const std::string &ngram,
-                  const std::string &tokenizer, const std::string &gen_config) {
+                  const std::string &tokenizer) {
     ServerConfig cfg;
     cfg.host = settings.text("host");
     cfg.port = (int)settings.integer("port");
@@ -209,7 +432,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (cfg.thinking_cap > 0)
         slog(LogLevel::Debug, "startup: thinking capped at %lld tokens (then up to %lld more to a sentence end)",
              (long long)cfg.thinking_cap, (long long)cfg.thinking_cap_grace);
-    cfg.defaults = sampling_defaults(gen_config);
+    cfg.defaults = sampling_defaults(settings);
     const Tokenizer tok(tokenizer);
     slog(LogLevel::Debug, "startup: tokenizer %s (%d tokens)", tokenizer.c_str(), tok.size());
 
@@ -523,249 +746,12 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         lm_head_lora_key +
         "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
 
-    MtpHardwareProfile hw_prof;
-    hw_prof.draft_step_ms = (float)settings.number("mtp-draft-ms");
-    hw_prof.verify_base_ms = (float)settings.number("mtp-verify-base-ms");
-    hw_prof.verify_step_ms = (float)settings.number("mtp-verify-step-ms");
-    const std::string v_lat_cfg = settings.text("mtp-verify-latencies");
-    if (v_lat_cfg != "auto" && !v_lat_cfg.empty()) {
-        std::vector<float> grid = {0.0f};
-        std::stringstream ss(v_lat_cfg);
-        std::string token;
-        while (std::getline(ss, token, ',')) {
-            try {
-                grid.push_back(std::stof(token));
-            } catch (...) {}
-        }
-        if (grid.size() >= 2) hw_prof.verify_latencies = grid;
-    }
-    float eff_alpha = (float)settings.number("mtp-alpha");
-    float eff_beta = (float)settings.number("mtp-beta");
-    float eff_bias = (float)settings.number("mtp-bias");
-
-    if (use_mtp && settings.on("mtp-calib")) {
-        uint64_t strix_h = 0, fsize = 0;
-        int64_t fmtime = 0;
-        const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
-        const std::string fp = compute_weights_fingerprint(
-            weights, cfg.model_id, draft_head_bits,
-            calib_vocab_key, settings.text("gdn-precision"),
-            &strix_h, &fsize, &fmtime,
-            static_cast<int>(GroupedMinTokens)
-        );
-        std::string cache_path = settings.text("mtp-calib-cache-file");
-        if (cache_path.empty() || cache_path == "off") {
-            std::string dir = weights;
-            size_t slash = dir.rfind('/');
-            if (slash != std::string::npos) dir = dir.substr(0, slash);
-            cache_path = dir + "/mtp_calib_cache.json";
-        }
-        std::optional<MtpCalibratedProfile> cached_prof;
-        if (settings.on("mtp-calib-cache")) {
-            cached_prof = load_cached_profile(cache_path, fp);
-        }
-        if (cached_prof) {
-            slog(LogLevel::Debug, "startup: [MTP_CALIB] loaded cached profile %s (draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, alpha=%.2f, beta=%.3f, bias=%.2f)",
-                 fp.substr(0, 12).c_str(), cached_prof->hw.draft_step_ms,
-                 cached_prof->hw.solo_verify_latencies[1], cached_prof->hw.solo_verify_latencies[4],
-                 cached_prof->hw.verify_latencies[4], cached_prof->hw.verify_latencies[16],
-                 cached_prof->acceptance.alpha, cached_prof->acceptance.beta, cached_prof->acceptance.bias);
-            hw_prof = cached_prof->hw;
-            eff_alpha = cached_prof->acceptance.alpha;
-            eff_beta = cached_prof->acceptance.beta;
-            eff_bias = cached_prof->acceptance.bias;
-        } else {
-            slog(LogLevel::Info, "startup: MTP calibration profile %s not cached: calibrating on the hardware",
-                 fp.substr(0, 12).c_str());
-            try {
-                // 1. Warmup ping to ensure all kernels and allocators are initialized
-                backend.forward_rows({100}, 1, false, 0);
-
-                // 2. Calibrate draft_step_ms: measure forward_mtp_top2
-                std::vector<float> draft_times;
-                for (int t = 0; t < 2; ++t) backend.forward_mtp_top2(100, 0); // warmup
-                for (int t = 0; t < 5; ++t) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    backend.forward_mtp_top2(100, 0);
-                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    draft_times.push_back((float)ms);
-                }
-                const float meas_draft_ms = compute_median(draft_times);
-                if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) {
-                    hw_prof.draft_step_ms = meas_draft_ms;
-                }
-
-                // 2b. Calibrate batched draft_batch_step_ms for m = total_slots
-                if (total_slots >= 2) {
-                    std::vector<LmBackend::MtpDraftRun> batch_runs;
-                    for (int s = 0; s < total_slots; ++s) {
-                        batch_runs.push_back({s, 100 + s, 0});
-                    }
-                    std::vector<float> b_times;
-                    for (int t = 0; t < 2; ++t) backend.forward_mtp_top2_batch(batch_runs); // warmup
-                    for (int t = 0; t < 5; ++t) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        backend.forward_mtp_top2_batch(batch_runs);
-                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                        b_times.push_back((float)ms);
-                    }
-                    const float meas_b_draft_ms = compute_median(b_times);
-                    if (meas_b_draft_ms > 0.1f && meas_b_draft_ms < 50.0f) {
-                        hw_prof.draft_batch_step_ms = meas_b_draft_ms;
-                    }
-                } else {
-                    hw_prof.draft_batch_step_ms = hw_prof.draft_step_ms;
-                }
-
-                // 3. Calibrate verify latencies for T across nodes {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24}
-                // Pre-warm context to pos >= 64 across active slots with diverse tokens from code, math, Russian, systems
-                const std::string calib_text =
-                    "Write a robust, production-ready asynchronous task execution DAG in Python 3.12 using asyncio. "
-                    "Tasks are nodes with dependencies; each task has an async execute() method and a timeout. "
-                    "State and prove the Riemann-Lebesgue Lemma for functions in L1(R) using step functions. "
-                    "Explain the exact mechanical walk of a 4-level x86_64 page table lookup from VA to PA. "
-                    "Проанализируйте следующий фрагмент технического текста: The zero-copy Unified Memory "
-                    "Architecture exposes concurrent lock contention across HSA queue ringbuffers. "
-                    "Evaluate whether any tool call is warranted: execute_database_drop. "
-                    "Deficit Round Robin fairness between prefill and decode passes on AMD Strix Halo.";
-                const std::vector<int32_t> calib_all = tok.encode(calib_text);
-                STRIX_CHECK(calib_all.size() >= 128, "Calibration corpus too short: ", calib_all.size());
-
-                if (total_slots >= 4) {
-                    for (int s = 0; s < 4; ++s) {
-                        std::vector<int32_t> ptok(calib_all.begin() + s * 16, calib_all.begin() + (s + 1) * 16 + 48);
-                        backend.forward_rows(s, ptok, 1, false, 0);
-                    }
-                } else {
-                    std::vector<int32_t> ptok(calib_all.begin(), calib_all.begin() + 64);
-                    backend.forward_rows(0, ptok, 1, false, 0);
-                }
-
-                // 3a. Calibrate solo verify latencies for k in [1..12] (single slot 0, 1 sequence with k tokens): the
-                // MTP chain's rows and the suffix chain's (suffix-draft-max 10 -> 11 rows) are measured, not extrapolated
-                const bool cal_cands = model.has_lm_head_2s();
-                const int64_t cal_valid = std::min<int64_t>((int64_t)tok.size(), model.dims().vocab);
-                const std::vector<int> kSoloNodes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-                std::vector<float> solo_grid(17, 0.0f);
-                for (int k : kSoloNodes) {
-                    std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
-                    std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};
-                    backend.verify_batch(runs, cal_cands, cal_valid);
-                    backend.drop_verify(0);
-
-                    std::vector<float> k_times;
-                    for (int t = 0; t < 5; ++t) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        backend.verify_batch(runs, cal_cands, cal_valid);
-                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                        backend.drop_verify(0);
-                        k_times.push_back((float)ms);
-                    }
-                    solo_grid[k] = compute_median(k_times);
-                }
-                for (size_t k = 2; k < solo_grid.size(); ++k) {
-                    if (solo_grid[k] <= solo_grid[k - 1]) solo_grid[k] = solo_grid[k - 1] + 0.5f;
-                }
-                hw_prof.solo_verify_latencies = solo_grid;
-                hw_prof.verify_base_ms = solo_grid[1];
-
-                // 3b. Calibrate batched verify latencies for M in [1..24] across active slots
-                const std::vector<int> kNodes = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24};
-                std::map<int, float> node_latencies;
-                for (int k : kNodes) {
-                    std::vector<LmBackend::VerifyRun> runs;
-                    if (total_slots >= 4 && k >= 4) {
-                        const int base_r = k / 4;
-                        const int rem = k % 4;
-                        size_t offset = 0;
-                        for (int s = 0; s < 4; ++s) {
-                            int count = base_r + (s < rem ? 1 : 0);
-                            if (count > 0) {
-                                std::vector<int32_t> slot_ids(calib_all.begin() + offset, calib_all.begin() + offset + count);
-                                runs.push_back({s, slot_ids, nullptr});
-                                offset += count;
-                            }
-                        }
-                    } else if (total_slots >= 4) {
-                        for (int s = 0; s < k; ++s) {
-                            runs.push_back({s, {calib_all[s * 10]}, nullptr});
-                        }
-                    } else {
-                        std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
-                        runs.push_back({0, test_ids, nullptr});
-                    }
-
-                    // 1 untimed warmup
-                    backend.verify_batch(runs, cal_cands, cal_valid);
-                    for (const auto &r : runs) backend.drop_verify(r.seq);
-
-                    std::vector<float> k_times;
-                    for (int t = 0; t < 5; ++t) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        backend.verify_batch(runs, cal_cands, cal_valid);
-                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                        for (const auto &r : runs) backend.drop_verify(r.seq);
-                        k_times.push_back((float)ms);
-                    }
-                    node_latencies[k] = compute_median(k_times);
-                }
-                backend.reset();
-
-                // Piecewise linear interpolation to populate verify_grid[0..24]
-                std::vector<float> verify_grid(25, 0.0f);
-                verify_grid[0] = 0.0f;
-                for (size_t i = 0; i < kNodes.size(); ++i) {
-                    int n_curr = kNodes[i];
-                    float lat_curr = node_latencies[n_curr];
-                    if (i == 0) {
-                        verify_grid[n_curr] = lat_curr;
-                    } else {
-                        int n_prev = kNodes[i - 1];
-                        float lat_prev = node_latencies[n_prev];
-                        if (lat_curr <= lat_prev) lat_curr = lat_prev + 0.5f; // physical monotonicity constraint
-                        for (int j = n_prev + 1; j <= n_curr; ++j) {
-                            float frac = (float)(j - n_prev) / (float)(n_curr - n_prev);
-                            verify_grid[j] = lat_prev + frac * (lat_curr - lat_prev);
-                        }
-                    }
-                }
-
-                if (verify_grid.size() >= 25 && verify_grid[1] > 1.0f) {
-                    hw_prof.verify_latencies = verify_grid;
-                    hw_prof.verify_step_ms = std::max(0.1f, (verify_grid[24] - verify_grid[4]) / 20.0f);
-                }
-
-                slog(LogLevel::Debug, "startup: [MTP_CALIB] live calibration done: draft(1)=%.2f ms, draft(%d)=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, batch_v[24]=%.2f ms",
-                     hw_prof.draft_step_ms, (int)total_slots, hw_prof.draft_batch_step_ms,
-                     hw_prof.solo_verify_latencies[1], hw_prof.solo_verify_latencies[4],
-                     hw_prof.verify_latencies[4], hw_prof.verify_latencies[16], hw_prof.verify_latencies[24]);
-            } catch (const std::exception &ex) {
-                slog(LogLevel::Warning, "startup: [MTP_CALIB] live calibration failed (%s); using baseline", ex.what());
-                backend.reset();
-            }
-
-            if (settings.on("mtp-calib-cache")) {
-                MtpCalibratedProfile p_save;
-                p_save.fingerprint = fp;
-                p_save.model_id = cfg.model_id;
-                p_save.weights_path = weights;
-                p_save.weights_strix_hash = strix_h;
-                p_save.weights_size = fsize;
-                p_save.weights_mtime = fmtime;
-                p_save.draft_head_bits = draft_head_bits;
-                p_save.mtp_vocab_filter = calib_vocab_key;
-                p_save.gdn_precision = settings.text("gdn-precision");
-                p_save.grouped_min_tokens = static_cast<int>(GroupedMinTokens);
-                p_save.hw = hw_prof;
-                p_save.acceptance.alpha = eff_alpha;
-                p_save.acceptance.beta = eff_beta;
-                p_save.acceptance.bias = eff_bias;
-                p_save.acceptance.sample_count = (int)settings.integer("mtp-calib-triplets");
-                save_cached_profile(cache_path, p_save);
-                slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
-            }
-        }
-    }
+    const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
+    const MtpCalibResult calib = calibrate_mtp_profile(
+        settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab, model.has_lm_head_2s(),
+        calib_vocab_key, settings.text("gdn-precision"), static_cast<int>(GroupedMinTokens), total_slots, use_mtp);
+    const MtpHardwareProfile &hw_prof = calib.hw;
+    const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
 
     Engine::Options eng_opts;
     eng_opts.cache = cache.get();
@@ -799,6 +785,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.think_close_on_call = think_close_on_call;
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
+    eng_opts.cache = cache.get();
+    eng_opts.degraded = degraded;
     eng_opts.degraded = degraded;
     slog(LogLevel::Info, "startup: think-block / tool-call guard %s, text guard %s, literal tags %s%s, think close before a call %s",
          think_end_guard ? "on" : "off", text_end_guard ? "on" : "off", literal_tags ? "on" : "off",
@@ -887,6 +875,321 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     return 0;
 }
 
+int run_mistral5(const ServerSettings &settings, const std::string &weights, const std::string &tokenizer_in) {
+    ServerConfig cfg;
+    cfg.host = settings.text("host");
+    cfg.port = (int)settings.integer("port");
+    cfg.request_read_timeout_s = (int)settings.integer("request-read-timeout-s");
+    cfg.model_id = settings.setting("model-id").source == "default" ? "mistral-5-nano" : settings.text("model-id");
+    cfg.model_aliases = settings.text("model-aliases");
+    cfg.api_key = settings.text("api-key");
+    const int64_t slot_capacity = settings.integer("slot-capacity");
+    const int64_t total_capacity = settings.integer("total-capacity");
+    const int64_t chunk = settings.integer("chunk");
+    const int64_t chunk_shared = settings.integer("chunk-shared");
+    const int64_t total_slots = settings.integer("total-slots");
+    if (total_capacity > 0) {
+        STRIX_CHECK(slot_capacity <= total_capacity,
+                    "startup: slot-capacity (", slot_capacity, ") cannot exceed total-capacity (", total_capacity, ")");
+    }
+    const std::string cache_dir = settings.text("prompt-cache-dir");
+    const std::string prompt_cache_mode = settings.text("prompt-cache");
+    STRIX_CHECK(prompt_cache_mode == "on" || prompt_cache_mode == "ram" || prompt_cache_mode == "off",
+                "fastasfuck_server: --prompt-cache '", prompt_cache_mode, "', expected on, ram or off");
+    const bool prompt_cache_ram_only = (prompt_cache_mode == "ram");
+    const int64_t cache_gib = prompt_cache_mode == "on" ? settings.integer("prompt-cache-gib") : 0;
+    const bool use_prompt_cache = prompt_cache_ram_only || cache_gib > 0;
+    PromptCache::Options cache_opts;
+    cache_opts.disk = !prompt_cache_ram_only;
+    cache_opts.ram_margin = (uint64_t)settings.integer("prompt-cache-ram-margin-gib") << 30;
+    cache_opts.idle_seconds = settings.number("prompt-cache-idle-s");
+    cache_opts.write_gib_per_hour = settings.number("prompt-cache-write-gib-per-hour");
+    cache_opts.checkpoints_per_chain = (int)settings.integer("prompt-cache-checkpoints");
+    cache_opts.delta_max_tokens = settings.integer("prompt-cache-delta-max-tokens");
+    cache_opts.disk_free_margin = (uint64_t)settings.integer("prompt-cache-disk-free-gib") << 30;
+
+    std::string resolved_tok = tokenizer_in;
+    if (!std::filesystem::is_regular_file(resolved_tok)) {
+        const auto p_dir = std::filesystem::path(tokenizer_in).parent_path();
+        const auto w_dir = std::filesystem::path(weights).parent_path();
+        if (std::filesystem::is_regular_file(p_dir / "tekken.json")) resolved_tok = (p_dir / "tekken.json").string();
+        else if (std::filesystem::is_regular_file(w_dir / "tekken.json")) resolved_tok = (w_dir / "tekken.json").string();
+    }
+    const Tokenizer tok(resolved_tok);
+    slog(LogLevel::Debug, "startup: tokenizer %s (%d tokens, tekken=%s)", resolved_tok.c_str(), tok.size(),
+         tok.is_tekken() ? "yes" : "no");
+
+    if (settings.setting("chat-template").source == "default") {
+        cfg.chat_template = ChatTemplate::Mistral5;
+    } else {
+        cfg.chat_template = parse_chat_template(settings.text("chat-template"));
+    }
+
+    cfg.defaults = sampling_defaults(settings);
+
+    cfg.thinking_default = settings.on("thinking");
+    cfg.thinking_cap = settings.integer("thinking-cap");
+    cfg.thinking_cap_grace = settings.integer("thinking-cap-grace");
+
+    const WeightPlacement placement = parse_weight_placement(settings.text("placement"), "placement");
+    const bool want_vision = settings.on("vision");
+    std::string vision_weights;
+    if (want_vision) {
+        const auto w_dir = std::filesystem::path(weights).parent_path();
+        const std::string cand = (w_dir / "vision.faf").string();
+        if (std::filesystem::is_regular_file(cand)) {
+            vision_weights = cand;
+        } else if (settings.setting("vision").source != "default") {
+            STRIX_FAIL("fastasfuck_server: vision = on but ", cand, " is missing");
+        } else {
+            slog(LogLevel::Warning, "startup: %s not found; falling back to vision = off", cand.c_str());
+        }
+    }
+    std::optional<vision::ServedVision> served_vision;
+    if (!vision_weights.empty()) {
+        vision::ServedVision sv;
+        sv.cfg = vision::PreprocConfig::pixtral_default();
+        sv.vision_weights = vision_weights;
+        FafFile vf(vision_weights);
+        auto meta_i32 = [&](const char *k, int32_t def) -> int32_t {
+            auto it = vf.meta().find(k);
+            return it == vf.meta().end() ? def : std::stoi(it->second);
+        };
+        sv.image_token_id = meta_i32("image_token_id", 10);
+        sv.image_break_token_id = meta_i32("image_break_token_id", 12);
+        sv.image_end_token_id = meta_i32("image_end_token_id", 13);
+        served_vision = std::move(sv);
+    }
+    cfg.vision_preprocess_limit = settings.integer("vision-preprocess-limit");
+    cfg.vision = served_vision ? &*served_vision : nullptr;
+
+    const bool use_mtp = settings.on("mtp");
+    const bool draft_head_2stage = settings.on("draft-head-2stage");
+    const bool lm_head_2stage = settings.on("lm-head-2stage");
+    const int64_t mtp_draft = settings.integer("mtp-draft");
+    const std::string vocab_filter_spec_raw = settings.text("mtp-vocab-filter");
+    const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
+    const bool is_filtered = !vocab_filter::is_all(filter_spec);
+
+    Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, placement, vision_weights);
+
+    std::vector<int32_t> compact_ids;
+    int64_t eu_ascii_boundary = 0;
+    const bool want_draft_2s = use_mtp && model.has_mtp() && draft_head_2stage && model.lm_head().bits == 8;
+    const bool want_lm_2s = lm_head_2stage && model.lm_head().bits == 8;
+    if (use_mtp && model.has_mtp()) {
+        if (is_filtered) {
+            const int64_t max_v = std::min<int64_t>(tok.size(), model.dims().vocab);
+            compact_ids = vocab_filter::filter_vocabulary(tok, filter_spec, max_v, &eu_ascii_boundary);
+            if (!want_draft_2s) {
+                model.make_draft_head(compact_ids);
+                slog(LogLevel::Debug, "startup: MTP draft head: compact Q8 filter '%s' retained %zu / %lld tokens",
+                     filter_spec.canonical.c_str(), compact_ids.size(), (long long)model.dims().vocab);
+            }
+        }
+    }
+
+    const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
+    const bool kv_q8 = (kv_format == KvFormat::Q8);
+    const bool use_uncensor = settings.on("uncensor");
+    const std::string uncensor_spec_path =
+        use_uncensor ? resolve_ablit_spec_path(weights, "mistral5-nano-uncensor") : std::string();
+    const std::optional<AblitSpec> ablit_spec =
+        use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
+    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
+    backend.set_draft_vocab_filter(filter_spec.canonical);
+    if (ablit_spec) {
+        backend.set_ablit(*ablit_spec);
+        slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
+             (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
+    }
+    slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s, %s pool tokens, max %s/slot, %lld slots)",
+         kv_q8 ? "q8" : "bf16",
+         fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
+         fmt_n(slot_capacity).c_str(), (long long)total_slots);
+
+    std::string degraded;
+    {
+        int64_t gpu_total = 0;
+        for (const auto &c : GpuMemoryTally::snapshot()) gpu_total += c.second;
+        MemoryPlanInput mi;
+        mi.adapt = parse_low_memory(settings.text("low-memory"));
+        mi.mem_available = proc_mem_available();
+        mi.gpu_bytes = (uint64_t)gpu_total;
+        mi.prompt_cache = use_prompt_cache;
+        mi.ram_margin = cache_opts.ram_margin;
+        mi.capacity = slot_capacity;
+        mi.state_bytes = [&backend](int64_t n) { return backend.state_bytes_at(n); };
+        mi.slots = total_slots;
+        mi.slot_bytes = backend.state_bytes_at(slot_capacity);
+        const MemoryPlan plan = plan_memory(mi);
+        for (const std::string &l : plan.info) slog(LogLevel::Debug, "%s", l.c_str());
+        if (plan.refuse) {
+            slog(LogLevel::Error, "fatal: %s", plan.refusal.c_str());
+            std::fflush(nullptr);
+            return kExitLowMemory;
+        }
+        for (const std::string &l : plan.warnings) slog(LogLevel::Warning, "startup: %s", l.c_str());
+        if (plan.spares_off) cache_opts.max_spares = 0, cache_opts.prefault = false;
+        if (plan.ram_tier_off) cache_opts.ram_tier = false, cache_opts.ram_margin = kLowMemoryFloor;
+        cache_opts.status_note = plan.status;
+        degraded = plan.status;
+    }
+    std::unique_ptr<PromptCache> cache;
+    if (prompt_cache_ram_only) {
+        cache = std::make_unique<PromptCache>("", 0, backend.state_fingerprint(), cache_opts);
+        slog(LogLevel::Debug, "startup: prompt cache: RAM-only mode (zero disk I/O), margin %.0f GiB",
+             (double)cache_opts.ram_margin / (1ull << 30));
+    } else if (cache_gib > 0) {
+        cache = std::make_unique<PromptCache>(cache_dir, (uint64_t)cache_gib << 30, backend.state_fingerprint(), cache_opts);
+        const PromptCacheStats s = cache->stats();
+        slog(LogLevel::Debug, "startup: prompt cache %s: %lld entries, %.1f of %lld GiB (%lld invalid dropped)",
+             cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
+    }
+
+    if (want_draft_2s || want_lm_2s) {
+        constexpr int64_t kPcaRank = 512;
+        const auto t_2s0 = std::chrono::steady_clock::now();
+        const std::string cal_text = default_act_pca_calibration_text();
+        uint64_t cal_hash = 14695981039346656037ULL;
+        for (unsigned char c : cal_text) {
+            cal_hash ^= c;
+            cal_hash *= 1099511628211ULL;
+        }
+        char cal_tag[48];
+        std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r512_v2_%016llx", (unsigned long long)cal_hash);
+        uint64_t pca_h = 0, pca_fs = 0;
+        int64_t pca_mt = 0;
+        const std::string pca_fp = compute_weights_fingerprint(
+            weights, cfg.model_id, 8, cal_tag, "exact", &pca_h, &pca_fs, &pca_mt, 8);
+        const std::string pca_cache_path = weights + ".pca_r512.bin";
+        std::vector<uint16_t> e_bf16;
+        const bool pca_hit = load_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
+        if (!pca_hit) {
+            const std::vector<int32_t> cal_ids = tok.encode(cal_text);
+            const std::vector<uint16_t> u_cal =
+                backend.session().capture_calibration_hidden_states(cal_ids, use_mtp && model.has_mtp() ? 64 : 0);
+            const int64_t n_cal = static_cast<int64_t>(u_cal.size()) / model.dims().d;
+            e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kPcaRank);
+            save_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
+            slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld computed from %lld hidden states and cached to %s",
+                 (long long)kPcaRank, (long long)n_cal, pca_cache_path.c_str());
+        }
+        if (want_draft_2s) {
+            model.make_draft_head_2s(e_bf16, kPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
+            const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_2s0).count();
+            slog(LogLevel::Info,
+                 "startup: MTP draft head: two-stage Act-PCA (R=%lld, M=512, exact Q8 gather) filter '%s' "
+                 "retained %lld / %lld tokens (%.1f%%), %.1f MB, %s in %.2f s",
+                 (long long)kPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V,
+                 (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V / (double)model.dims().vocab,
+                 (double)model.draft_head_2s_bytes() / 1e6, pca_hit ? "cache-hit" : "calibrated", dur_s);
+        }
+        if (want_lm_2s) {
+            const auto t_lm0 = std::chrono::steady_clock::now();
+            model.make_lm_head_2s(e_bf16, kPcaRank, /*M_cand=*/1536, /*cap=*/2048, /*threads=*/16);
+            const double lm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lm0).count();
+            slog(LogLevel::Info,
+                 "startup: verify LM head: two-stage Act-PCA (R=%lld, M=1536, exact Q8 gather) %.1f MB, built in %.2f s",
+                 (long long)kPcaRank, (double)model.lm_head_2s_bytes() / 1e6, lm_s);
+        }
+    }
+
+    const std::string calib_vocab_key =
+        vocab_filter::cache_key(filter_spec, compact_ids) +
+        (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
+        (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
+        (kv_q8 ? "+kvq8" : "") +
+        "+mistral5_solo16";
+
+    const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
+    const MtpCalibResult calib = calibrate_mtp_profile(
+        settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab, model.has_lm_head_2s(),
+        calib_vocab_key, "exact", 8, total_slots, use_mtp && model.has_mtp());
+    const MtpHardwareProfile &hw_prof = calib.hw;
+    const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
+
+    const std::string capture_dir = settings.text("capture-dir");
+    ThinkWatch::Policy nudge_policy;
+    nudge_policy.rate = settings.number("think-nudge-rate");
+    nudge_policy.min_tokens = settings.integer("think-nudge-min-tokens");
+    const std::string nudge_wording = settings.text("think-nudge-wording");
+    think_nudge1_text(nudge_wording);
+
+    Engine::Options eng_opts;
+    eng_opts.mtp_hw_profile = hw_prof;
+    eng_opts.mtp_alpha = eff_alpha;
+    eng_opts.mtp_beta = eff_beta;
+    eng_opts.mtp_bias = eff_bias;
+    eng_opts.mtp_margin = (float)settings.number("mtp-margin");
+    eng_opts.mtp_draft = mtp_draft;
+    eng_opts.suffix_draft = settings.on("suffix-draft");
+    eng_opts.suffix_draft_max = settings.integer("suffix-draft-max");
+    eng_opts.suffix_min_match = (int)settings.integer("suffix-min-match");
+    eng_opts.mtp_escalating_margin = settings.on("mtp-escalating-margin");
+    eng_opts.mtp_margin_slope = (float)settings.number("mtp-margin-slope");
+    eng_opts.set_mtp_gate_rule(settings.text("mtp-gate-rule"));
+    eng_opts.set_sampled_gate(settings.text("sampled-gate"));
+    eng_opts.set_mtp_lut_mode(settings.text("mtp-lut-mode"));
+    eng_opts.set_mtp_speculative(settings.text("mtp-speculative"));
+    eng_opts.mtp_lut_step_penalty = (float)settings.number("mtp-lut-step-penalty");
+    eng_opts.mtp_ema_decay = (float)settings.number("mtp-ema-decay");
+    eng_opts.think_nudge = settings.on("think-nudge");
+    eng_opts.think_nudge_policy = nudge_policy;
+    eng_opts.think_nudge_wording = nudge_wording;
+    eng_opts.think_end_guard = settings.on("think-end-guard");
+    eng_opts.text_end_guard = settings.on("text-end-guard");
+    eng_opts.literal_tags = false;
+    eng_opts.think_close_on_call = false;  // Mistral 5 can rehearse [TOOL_CALLS] inside [THINK] before closing [/THINK]
+    eng_opts.shared_chunk = chunk_shared;
+    eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
+    eng_opts.cache = cache.get();
+    eng_opts.degraded = degraded;
+    if (!capture_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(capture_dir, ec);
+        STRIX_CHECK(!ec, "--capture-dir ", capture_dir, ": ", ec.message());
+        eng_opts.capture_dir = capture_dir;
+        slog(LogLevel::Info, "startup: capturing every request's tokens and MTP steps to %s", capture_dir.c_str());
+    }
+
+    std::atomic<bool> gpu_fatal{false};
+    HttpServer *server_ptr = nullptr;
+    eng_opts.on_fatal = [&](const std::string &) {
+        gpu_fatal = true;
+        if (server_ptr) server_ptr->stop();
+    };
+    Engine engine(backend, tok, eng_opts);
+    HttpServer server(engine, tok, cfg);
+    const int port = server.bind();
+    server_ptr = &server;
+    g_server = &server;
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+
+    const double gib = (double)(1ull << 30);
+    const auto &meta = model.weights().file().meta();
+    const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
+    slog(LogLevel::Info, "startup: model %s: mistral5 (%s), %lld blocks, %.1f GiB loaded in %.1f s (%s)",
+         cfg.model_id.c_str(), pack.c_str(), (long long)model.dims().n_blocks,
+         (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
+    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s, vision %s%s",
+         (use_mtp && model.has_mtp()) ? "on" : "off", model.has_draft_head_2s() ? "on" : "off",
+         model.has_lm_head_2s() ? "on" : "off", eng_opts.suffix_draft ? "on" : "off",
+         cfg.thinking_default ? "on" : "off", model.has_vision() ? "on" : "off",
+         ablit_spec ? ", uncensor on" : "");
+    slog(LogLevel::Info, "startup: serving %s on %s:%d", cfg.model_id.c_str(), cfg.host.c_str(), port);
+    server.serve();
+    g_server = nullptr;
+    if (gpu_fatal) {
+        cache.reset();
+        std::fflush(nullptr);
+        std::_Exit(kExitGpuFatal);
+    }
+    slog(LogLevel::Info, "stopped");
+    return 0;
+}
+
 int run(int argc, char **argv) {
     ServerSettings settings(fastasfuck_server_options(models_dir()));
     settings.load(std::vector<std::string>(argv + 1, argv + argc));
@@ -921,13 +1224,15 @@ int run(int argc, char **argv) {
                  masked ? "***" : s.value.c_str(), s.source.c_str());
     }
     const std::string weights = settings.text("weights"), ngram = settings.text("ngram");
-    const std::string tokenizer = settings.text("tokenizer"), gen_config = settings.text("generation-config");
+    const std::string tokenizer = settings.text("tokenizer");
     const std::string arch = FafFile(weights).meta("arch");
+    if (arch == "mistral5")
+        return run_mistral5(settings, weights, tokenizer);
     if (arch == "qwen4moe")
         return run_with_arch<Qwen4MoeModel, Qwen4MoeBackend, Qwen4MoeSession::kGroupedMinTokens>(
-            settings, weights, ngram, tokenizer, gen_config);
+            settings, weights, ngram, tokenizer);
     return run_with_arch<Qwen4ExpModel, Qwen4ExpBackend, Qwen4ExpSession::kGroupedMinTokens>(
-        settings, weights, ngram, tokenizer, gen_config);
+        settings, weights, ngram, tokenizer);
 }
 
 }  // namespace

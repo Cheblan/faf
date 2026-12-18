@@ -80,7 +80,10 @@ std::vector<int32_t> build_responses_prompt(
     bool &is_continuation,
     int64_t &prefix_len,
     int32_t image_pad_id = 0,
-    const std::vector<int64_t> &new_merged_counts = {}
+    const std::vector<int64_t> &new_merged_counts = {},
+    int32_t image_break_id = -1,
+    int32_t image_end_id = -1,
+    const std::vector<std::pair<int64_t, int64_t>> &new_hw_toks = {}
 );
 
 // Event formatters

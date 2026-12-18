@@ -46,6 +46,7 @@ public:
     // Pointer into the mapping at t.byte_offset; valid for this file's lifetime.
     // Throws if t doesn't lie inside this file (e.g. a TensorInfo from another file).
     const void *data(const TensorInfo &t) const;
+    void drop_pages(const TensorInfo &t) const;
     size_t file_size() const { return file_size_; }
     const std::string &path() const { return path_; }
 

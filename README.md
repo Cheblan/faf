@@ -30,16 +30,19 @@ Designed for heavy concurrent coding workloads (OpenCode 2, Codex CLI, Cursor) w
 
 ## Supported Models
 
-fastasfuck natively supports two production hybrid GDN/QSA MoE models on AMD Strix Halo:
+fastasfuck natively supports three production hybrid MoE models on AMD Strix Halo:
 
 | Model | Backend | Geometry | Weights (`weights.faf` + `ngram.table`) | Default Config | Key Notes |
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** | `qwen4moe` | 35B total / 3B active · 40 layers · 256 experts (top-8) | **24.0 GiB** (`P02_SweetSpot`: `exp/sh=Q5g64`, `gdn=Q6g64`, `attn=HT4`, `1207` MTP) + **19.4 GiB** | [`deploy/fastasfuck-server.qwen4-35b-a3b.conf`](deploy/fastasfuck-server.qwen4-35b-a3b.conf) | Fastest prefill (~3,280 tok/s) & agentic suffix drafting (~182.8 tok/s E1–E11); `literal-tags = auto` (off here); optional runtime `uncensor = on` |
 | **Qwen 3.8 Flash Next** | `qwen4exp` | 125B total / 6B active · 48 layers · 512 experts (top-10) | **65.5 GiB** (Hybrid Q6) + **48.3 GiB** | [`deploy/fastasfuck-server.qwen3.8-flash-next.conf`](deploy/fastasfuck-server.qwen3.8-flash-next.conf) | Multi-step chained MTP (~3.9–4.2 tok/verify on code/math); `literal-tags = auto` (on here) |
+| **Mistral 5 Nano** | `mistral5` | 95.2B total / 6.7B active · 40 blocks (32 GDP + 8 DSA) · 512 experts (top-10) | **50.3 GiB** (`weights_speedy_ht4.faf`) or **52.0 GiB** (`weights_near_native.faf`) *(no `ngram.table`)* | [`deploy/fastasfuck-server.mistral5-nano.conf`](deploy/fastasfuck-server.mistral5-nano.conf) | Lossless native `MXFP4` experts + `HT4` body (`0.01617` OOD KLD) or `Q8_G64` body (`0.00336` OOD KLD); 1M native context; Pixtral vision (`3.11 GiB`); optional runtime `uncensor = on` |
 
 ---
 
 ## Production Verification & Performance (1.8.0)
+
+> Full Mistral 5 Nano Strix Halo benchmark suites will be published with release `2.0.0`; weight KLD, `--kv-cache q8`, and `n = 100` uncensor verification are documented in [`docs/WEIGHTS_MISTRAL5_NANO.md`](docs/WEIGHTS_MISTRAL5_NANO.md).
 
 All 1.8.0 benchmarks were executed on bare metal running Arch Linux (Kernel 7.3-zen) on AMD Strix Halo (`gfx1151`, 128 GB LPDDR5X-8533) with `ttm.pages_limit=31457280 amdgpu.gttsize=122880 amd_iommu=off transparent_hugepage=madvise`, `--prompt-cache off`, `--prefill-yield 2`, `--draft-head-2stage on`, `--lm-head-2stage on`, `--mtp-vocab-filter en` (the new `1.8.0` default across `deploy/*.conf`), and `--suffix-draft on` (`Qwen4-35B-A3B` on `P02_SweetSpot` HT4 v5 + `1207` MTP weights).
 
@@ -128,16 +131,16 @@ Raw 1.8.0 JSON artifacts:
 
 On AMD Strix Halo, the Zen 5 CPU and RDNA 3.5 GPU share physical LPDDR5X-8533 unified memory (~273 GB/s peak). Memory allocations are statically planned and verified at engine startup:
 
-| Memory Component | Qwen4-35B-A3B (`35B`) | Qwen 3.8 Flash Next (`125B`) | Engineering Function |
-|---|---|---|---|
-| **Model Weights (`weights.faf` + `vision.faf`)** | **~24.9 GiB** (19.5%) | **~66.3 GiB** (51.8%) | Resident in GPU-accessible DRAM ([35B](docs/WEIGHTS_QWEN4_35B_A3B.md) / [125B](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md)) |
-| **Paged KV Cache Pool (`KvPagePool`, Q8, 4 slots)** | **~27.9 GiB** (21.8%) (`2M pool, 1M/slot`) | **~16.3 GiB** (12.7%) (`1M pool, 512k/slot`) | Pre-committed Q8 PagedAttention KV pool: 2,097,152 total / 1,048,576 per slot (35B) vs. 1,048,576 total / 524,288 per slot with YaRN 2x (125B) |
-| **Prompt Cache RAM Tier (Hot Snapshots)** | **~57.2 GiB** (44.7%) | **~27.5 GiB** (21.5%) | In-memory KV snapshot tier for instant multi-turn agent switching (`low-memory = adapt`) |
-| **Prompt Cache Checkpoints & Deltas** | ~2.2 GiB (1.7%) | ~2.2 GiB (1.7%) | Per-conversation turn checkpoints + delta snapshots in RAM/disk |
-| **PLE NVMe Streamer Row Cache** | ~2.5 GiB (1.9%) | ~3.0 GiB (2.3%) | 16,777,216 dynamic n-gram hot rows cached in RAM (`ngram-cache-rows = 16777216`) |
-| **Working Scratch, Staging & Per-Slot State** | ~5.3 GiB (4.1%) | ~4.7 GiB (3.7%) | KV8 prefill staging, QSA score buffers, per-slot GDN recurrent states, and `chunk = 8192` GEMM/WMMA workspaces |
-| **Kernel Headroom & Linux OS Safety Margin** | 8.0 GiB (6.3%) | 8.0 GiB (6.3%) | Protected headroom for Linux kernel slabs, TCP sockets, and direct reclaim safety (`prompt-cache-ram-margin-gib = 8`, `amdgpu.gttsize=122880`) |
-| **Total Physical DRAM** | **128.0 GiB** | **128.0 GiB** | **Guaranteed zero direct memory reclaim storms** |
+| Memory Component | Qwen4-35B-A3B (`35B`) | Qwen 3.8 Flash Next (`125B`) | Mistral 5 Nano (`95B`, `speedy_ht4`) | Engineering Function |
+|---|---|---|---|---|
+| **Model Weights (`weights.faf` + `vision.faf`)** | **~24.9 GiB** (19.5%) | **~66.3 GiB** (51.8%) | **~53.5 GiB** (41.8%) | Resident in GPU-accessible DRAM ([35B](docs/WEIGHTS_QWEN4_35B_A3B.md) / [125B](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md) / [Mistral 5](docs/WEIGHTS_MISTRAL5_NANO.md)) |
+| **Paged KV Cache Pool (`KvPagePool`, Q8, 4 slots)** | **~27.9 GiB** (21.8%) (`2M pool, 1M/slot`) | **~16.3 GiB** (12.7%) (`1M pool, 512k/slot`) | **~15.5 GiB** (12.1%) (`2M pool, 1M/slot`) | Pre-committed Q8 PagedAttention KV pool (`2M` total / `1M` per slot on 35B & Mistral 5; `1M` total / `512k` per slot on 125B) |
+| **Prompt Cache RAM Tier (Hot Snapshots)** | **~57.2 GiB** (44.7%) | **~27.5 GiB** (21.5%) | **~46.8 GiB** (36.6%) | In-memory KV snapshot tier for instant multi-turn agent switching (`low-memory = adapt`) |
+| **Prompt Cache Checkpoints & Deltas** | ~2.2 GiB (1.7%) | ~2.2 GiB (1.7%) | ~2.2 GiB (1.7%) | Per-conversation turn checkpoints + delta snapshots in RAM/disk |
+| **PLE NVMe Streamer Row Cache** | ~2.5 GiB (1.9%) | ~3.0 GiB (2.3%) | **0.0 GiB** (0.0%) | 16,777,216 dynamic n-gram hot rows cached in RAM (`ngram-cache-rows = 16777216`; Mistral 5 uses no n-gram table) |
+| **Working Scratch, Staging & Per-Slot State** | ~5.3 GiB (4.1%) | ~4.7 GiB (3.7%) | ~2.0 GiB (1.6%) | KV8 prefill staging, QSA/DSA score buffers, per-slot GDN/GDP recurrent states, and `chunk = 8192` GEMM/WMMA workspaces |
+| **Kernel Headroom & Linux OS Safety Margin** | 8.0 GiB (6.3%) | 8.0 GiB (6.3%) | 8.0 GiB (6.3%) | Protected headroom for Linux kernel slabs, TCP sockets, and direct reclaim safety (`prompt-cache-ram-margin-gib = 8`, `amdgpu.gttsize=122880`) |
+| **Total Physical DRAM** | **128.0 GiB** | **128.0 GiB** | **128.0 GiB** | **Guaranteed zero direct memory reclaim storms** |
 
 ---
 
@@ -189,7 +192,7 @@ curl -s localhost:5300/v1/chat/completions -H 'Content-Type: application/json' -
     {"type": "text", "text": "What is in this image?"}]}]}'
 ```
 
-- **On by default** — `vision = on`; the tower (`vision.faf`, 857 MB) loads from the weights directory and ships in the Hugging Face quantization repos. Without the file (or with `vision = off`), image parts return HTTP 400.
+- **On by default** — `vision = on`; the tower (`vision.faf`, 857 MB for Qwen / 3.11 GiB Pixtral BF16 for Mistral 5 Nano) loads from the weights directory and ships in the Hugging Face quantization repos. Without the file (or with `vision = off`), image parts return HTTP 400.
 - **`data:` URLs only** — the server decodes base64 payloads inline and never fetches remote URLs; `file` / `file_id` parts return HTTP 400.
 - **Responses API** — `input_image` parts work in user messages and in `function_call_output` output (a screenshot tool's result). A continuation through `previous_response_id` keeps the session's images: even after the slot is evicted, a cold prefill forwards real pixels over the stored image rows, and a repeat of the same image skips the decode (grid memo).
 - **Bounded RAM** — `vision-preprocess-limit` (default 2, max 16) caps concurrent image preprocessing (decode, resize, patch packing) across request threads; requests over the limit get a retryable HTTP 503.
@@ -310,6 +313,9 @@ hf download Cheblan/Qwen4-35B-A3B-faf --local-dir /models/Qwen4-35B-A3B-faf --ma
 
 # Option B: ThinkingCap Qwen 3.8 Flash Next 125B (~115 GiB total)
 hf download Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf --local-dir /models/Thinking-Cap-Qwen-3.8-FN-faf --max-workers 16
+
+# Option C: Mistral 5 Nano 95B-A7B (~54 GiB per pack; includes speedy_ht4, near_native, and Pixtral vision.faf)
+hf download Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf --local-dir /models/NemoChonk-Nano-95B-A7B-Preview-faf --max-workers 16
 ```
 
 ### 4. Run the Server
@@ -321,6 +327,9 @@ build/prod/fastasfuck_server --config deploy/fastasfuck-server.qwen4-35b-a3b.con
 
 # Qwen 3.8 Flash Next (125B):
 build/prod/fastasfuck_server --config deploy/fastasfuck-server.qwen3.8-flash-next.conf
+
+# Mistral 5 Nano (95B-A7B):
+build/prod/fastasfuck_server --config deploy/fastasfuck-server.mistral5-nano.conf
 ```
 
 You can layer a personal override file on top of either default config so `git pull` stays conflict-free:
@@ -386,6 +395,7 @@ Production `.faf` packages pair **FP64 ActOrder GPTQ (`static_groups=True` + Emp
 
 - **`Qwen4-35B-A3B` (`qwen4moe`, `P02_SweetSpot`):** `Q5_G64` (`exp_gu`, `exp_down`, `sh_gu`, `sh_down`) + `Q6_G64` (`gdn_in`, `gdn_out`) + Block-16 LDLQ `HT4` (`attn_qkv`, `attn_o`) + `Q8_G64` (`hc`, `ple_kv`, `lm_head`, `mtp_fc`), `24.03 GiB` (`25,800,142,848 B`, `.faf` v5), built via `convert_qwen4moe --prebuilt` ([docs/WEIGHTS_QWEN4_35B_A3B.md](docs/WEIGHTS_QWEN4_35B_A3B.md)).
 - **`Qwen 3.8 Flash Next` (`qwen4exp`):** Hybrid `Q4_G128` (`exp_gu`, `exp_down`, `gdn_in`) + `Q6_G64` (`attn`, `gdn_out`, `shared`) + `Q8_G64` (`hc`, `lm_head`), `65.51 GiB` (`70,337,409,024 B`), built via `convert_qwen4exp --prebuilt` (`-30.7%` lower held-out KLD vs. RTN: `0.031249 → 0.021643`, Top-1 vs. BF16 `94.80% → 95.85%`, [docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md)).
+- **`Mistral 5 Nano` (`mistral5`):** Preserves all `512` routed experts in lossless native `MXFP4` (`E2M1+E8M0`), paired with either Block-16 LDLQ `HT4` body (`weights_speedy_ht4.faf`, `50.34 GiB`, `0.01617` OOD KLD) or `Q8_G64` body (`weights_near_native.faf`, `52.01 GiB`, `0.00336` OOD KLD — beating native `MXFP8`), built via `convert_mistral5` ([docs/WEIGHTS_MISTRAL5_NANO.md](docs/WEIGHTS_MISTRAL5_NANO.md)).
 - **Quantize custom checkpoints or evaluate GPTQ vs. GPTAQ:** Run [`tools/quantize_qwen4moe_gptq.py`](tools/quantize_qwen4moe_gptq.py) (`Qwen4-35B-A3B`) or [`tools/quantize_qwen_gptq.py`](tools/quantize_qwen_gptq.py) (`Qwen 3.8 Flash Next`). See the model-specific weight guides above for the complete `.faf` precision schemas, ablation findings, and ROCm/Strix Halo quantization best practices.
 
 ---

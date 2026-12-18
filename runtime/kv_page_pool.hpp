@@ -30,6 +30,7 @@ struct KvPoolSpec {
     int64_t W = 0;            // Hk * D values per row
     bool has_qsa = false;
     int64_t qsa_d = 0;        // indexer head dim (multiple of 8)
+    int64_t qsa_keys_per_page = kKvPageQsaBlocks;  // 64 for 4-tok blocks (qwen4), 256 for per-token (mistral5)
     bool has_mtp = false;
     int64_t mtp_W = 0;        // Hk * D for MTP layer
     bool mtp_has_qsa = false;

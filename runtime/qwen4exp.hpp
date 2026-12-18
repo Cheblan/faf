@@ -40,6 +40,7 @@
 #include "runtime/qweight.hpp"
 #include "runtime/faf_loader.hpp"
 #include "runtime/lm_head_lora.hpp"
+#include "kernels/ablit.hpp"
 #include "runtime/vision_tower.hpp"
 
 #include <array>
@@ -360,11 +361,6 @@ private:
 // runs the tower over these rows and scatters its merged rows at the image_token_id positions of ids -
 // the caller expands the placeholders first and pairs the call with set_positions (the (t,h,w) triples
 // of the image rows: t = the block start, h/w its within-block indices, the walk's rule).
-struct ImageInput {
-    std::vector<float> pixel_values;  // host FP32, grid_t * grid_h * grid_w rows
-    int64_t grid_t = 0, grid_h = 0, grid_w = 0;
-};
-
 // The full-attention layers' K/V cache: in the activation dtype, or 8 bits (kernels/kv8.hpp). Q8 keeps ~56% of the
 // bytes; the rows of the newest incomplete 32-token group stay in a small tail in the activation dtype.
 // KvFormat; the attention layers' K/V cache format. The MTP head's own K/V stays in the activation dtype either way.
@@ -503,13 +499,6 @@ struct Qwen4ExpSeqState {
 };
 
 // Runtime directional ablation spec (uncensor): per-layer weights + unit direction vector r [D.d].
-struct AblitSpec {
-    int64_t hidden = 0;
-    std::vector<float> attn_w;
-    std::vector<float> mlp_w;
-    std::vector<float> r;
-};
-
 class Qwen4ExpSession {
 public:
     // One serving slot = one Qwen4ExpSeqState; n_slots >= 1 (today's server: n_slots 1, the forward API is

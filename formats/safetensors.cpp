@@ -463,4 +463,14 @@ const void *SafetensorsFile::data(const TensorInfo &t) const {
     return static_cast<const unsigned char *>(map_) + t.byte_offset;
 }
 
+void SafetensorsFile::drop_pages(const TensorInfo &t) const {
+    if (!map_ || t.byte_length < 8192) return;
+    constexpr size_t kPage = 4096;
+    const size_t start = (t.byte_offset + kPage - 1) & ~(kPage - 1);
+    const size_t end = (t.byte_offset + t.byte_length) & ~(kPage - 1);
+    if (end > start) {
+        (void)madvise(static_cast<unsigned char *>(map_) + start, end - start, MADV_DONTNEED);
+    }
+}
+
 }  // namespace strix

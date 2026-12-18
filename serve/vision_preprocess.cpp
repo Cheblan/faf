@@ -86,6 +86,26 @@ void PreprocConfig::validate() const {
                 max_patches, ") - no target would satisfy the rule");
 }
 
+PreprocConfig PreprocConfig::pixtral_default() {
+    PreprocConfig c;
+    c.patch_size = 14;
+    c.temporal_patch_size = 1;
+    c.spatial_merge_size = 2;
+    c.in_channels = 3;
+    c.mean[0] = 0.48145466f;
+    c.mean[1] = 0.4578275f;
+    c.mean[2] = 0.40821073f;
+    c.std[0] = 0.26862954f;
+    c.std[1] = 0.26130258f;
+    c.std[2] = 0.27577711f;
+    c.min_pixels = 1;
+    c.max_pixels = 1540LL * 1540LL;
+    c.max_patches = 12100;
+    c.pixtral = true;
+    c.max_image_size = 1540;
+    return c;
+}
+
 ResizeTarget smart_resize(int64_t height, int64_t width, const PreprocConfig &cfg) {
     cfg.validate();
     STRIX_CHECK(height > 0 && width > 0, "smart_resize: height ", height, ", width ", width,
@@ -97,6 +117,27 @@ ResizeTarget smart_resize(int64_t height, int64_t width, const PreprocConfig &cf
     const int64_t factor = cfg.factor();
     STRIX_CHECK(height <= cfg.max_side && width <= cfg.max_side, "smart_resize: ", height, "x", width,
                 " has a side past the config's max_side ", cfg.max_side);
+    if (cfg.pixtral) {
+        STRIX_CHECK(cfg.max_image_size >= 1, "smart_resize: max_image_size=", cfg.max_image_size);
+        const double ratio = std::max((double)height / (double)cfg.max_image_size,
+                                      (double)width / (double)cfg.max_image_size);
+        int64_t h = height, w = width;
+        if (ratio > 1.0) {
+            w = std::max<int64_t>((int64_t)std::llround((double)w / ratio), 1);
+            h = std::max<int64_t>((int64_t)std::llround((double)h / ratio), 1);
+        }
+        const int64_t h_tok = (h - 1) / factor + 1;
+        const int64_t w_tok = (w - 1) / factor + 1;
+        ResizeTarget out;
+        out.height = h_tok * factor;
+        out.width = w_tok * factor;
+        out.grid_h = out.height / cfg.patch_size;
+        out.grid_w = out.width / cfg.patch_size;
+        STRIX_CHECK(cfg.max_patches <= 0 || out.grid_h * out.grid_w <= cfg.max_patches,
+                    "smart_resize (pixtral) target ", out.height, "x", out.width, " gives ",
+                    out.grid_h * out.grid_w, " patches, past the cap of ", cfg.max_patches);
+        return out;
+    }
     // Python's round() = nearest, ties to even: nearbyint with the default rounding mode.
     int64_t h_bar = (int64_t)std::nearbyint((double)height / (double)factor) * factor;
     int64_t w_bar = (int64_t)std::nearbyint((double)width / (double)factor) * factor;
@@ -416,8 +457,15 @@ Preprocessed pack_normalized(const float *rgb_planar01, int64_t height, int64_t 
     out.pixel_values.assign((size_t)(patches * row_len), 0.0f);
     const int64_t m = cfg.spatial_merge_size, gw_blocks = grid_w / m;
     for (int64_t b = 0; b < patches; ++b) {
-        const int64_t blk = b / (m * m), sub = b % (m * m);
-        const int64_t hr = (blk / gw_blocks) * m + sub / m, hc = (blk % gw_blocks) * m + sub % m;
+        int64_t hr = 0, hc = 0;
+        if (cfg.pixtral) {
+            hr = b / grid_w;
+            hc = b % grid_w;
+        } else {
+            const int64_t blk = b / (m * m), sub = b % (m * m);
+            hr = (blk / gw_blocks) * m + sub / m;
+            hc = (blk % gw_blocks) * m + sub % m;
+        }
         float *dst = out.pixel_values.data() + (size_t)(b * row_len);
         for (int64_t c = 0; c < cfg.in_channels; ++c) {
             const float *plane_c = rgb_planar01 + c * plane;

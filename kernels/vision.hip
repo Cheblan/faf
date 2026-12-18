@@ -610,4 +610,212 @@ void vision_embedding_scatter(void *x, const int32_t *row_dev, int64_t rows, con
     STRIX_HIP_CHECK_LAUNCH(fn, " rows=", rows, " d=", d, " ", act_name(act));
 }
 
+namespace {
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    silu_mul_kernel(const T *gate, const T *up, T *out, int64_t n) {
+    const int64_t idx = (int64_t)blockIdx.x * kThreads + threadIdx.x;
+    if (idx >= n) return;
+    const float g = load_as_f32(gate + idx);
+    const float u = load_as_f32(up + idx);
+    const float s = g / (1.0f + expf(-g));
+    store_f32(out + idx, s * u);
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    pixtral_patch_embed_kernel(const T *pixels, const uint16_t *w, T *out, int64_t out_d, int64_t patch_in) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int64_t o = (int64_t)blockIdx.x * (kThreads / 32) + wid;
+    const int64_t p = blockIdx.y;
+    if (o >= out_d) return;
+    const T *px = pixels + p * patch_in;
+    const uint16_t *wr = w + o * patch_in;
+    float acc = 0.0f;
+    for (int64_t k = lane; k < patch_in; k += 32) {
+        acc += load_as_f32(px + k) * bf16_bits_to_f32(wr[k]);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(~0ull, acc, off);
+    if (lane == 0) store_f32(out + p * out_d + o, acc);
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    pixtral_rope_qk_kernel(T *q, T *k, int64_t n_patches, int64_t heads, int64_t hd, int64_t grid_w, float theta) {
+    const int64_t half = hd / 2;
+    const int64_t qtr = hd / 4;
+    const int64_t pairs_per_row = heads * half;
+    const int64_t gid = (int64_t)blockIdx.x * kThreads + threadIdx.x;
+    if (gid >= n_patches * pairs_per_row) return;
+    const int64_t p = gid / pairs_per_row;
+    const int64_t rem = gid % pairs_per_row;
+    const int64_t h_idx = rem / half;
+    const int64_t i = rem % half;
+    const int64_t gh = p / grid_w;
+    const int64_t gw = p % grid_w;
+    const float angle = (i < qtr) ? ((float)gh * powf(theta, -4.0f * (float)i / (float)hd))
+                                  : ((float)gw * powf(theta, -(4.0f * (float)(i - qtr) + 2.0f) / (float)hd));
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+    const int64_t base = (p * heads + h_idx) * hd + 2 * i;
+    auto rot = [&](T *buf) {
+        const float a = load_as_f32(buf + base);
+        const float b = load_as_f32(buf + base + 1);
+        store_f32(buf + base, a * c - b * s);
+        store_f32(buf + base + 1, a * s + b * c);
+    };
+    rot(q);
+    rot(k);
+}
+
+template <typename T>
+__global__ void __launch_bounds__(32)
+    pixtral_attn_hd128_kernel(const T *q, const T *k, const T *v, T *out, int64_t n, int64_t heads, float scale) {
+    const int lane = threadIdx.x & 31;
+    const int64_t row = blockIdx.x;
+    const int64_t h = blockIdx.y;
+    const int64_t stride = heads * 128;
+    const T *q_ptr = q + row * stride + h * 128 + lane * 4;
+    float q_reg[4], acc[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        q_reg[e] = load_as_f32(q_ptr + e);
+        acc[e] = 0.0f;
+    }
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    for (int64_t j = 0; j < n; ++j) {
+        const T *k_ptr = k + j * stride + h * 128 + lane * 4;
+        const T *v_ptr = v + j * stride + h * 128 + lane * 4;
+        float dot = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) dot += q_reg[e] * load_as_f32(k_ptr + e);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(~0ull, dot, off);
+        const float sc = dot * scale;
+        const float m_new = fmaxf(m_i, sc);
+        const float alpha = expf(m_i - m_new);
+        const float p = expf(sc - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[e] = acc[e] * alpha + p * load_as_f32(v_ptr + e);
+    }
+    const float inv_l = 1.0f / l_i;
+    T *out_ptr = out + row * stride + h * 128 + lane * 4;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) store_f32(out_ptr + e, acc[e] * inv_l);
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    pixtral_patch_merger_unfold_kernel(const T *in, T *out, int64_t grid_w, int64_t mh, int64_t mw, int64_t d,
+                                       int64_t merge) {
+    const int64_t m2 = merge * merge;
+    const int64_t out_d = d * m2;
+    const int64_t total = mh * mw * out_d;
+    const int64_t gid = (int64_t)blockIdx.x * kThreads + threadIdx.x;
+    if (gid >= total) return;
+    const int64_t u = gid / out_d;
+    const int64_t col = gid % out_d;
+    const int64_t bh = u / mw, bw = u % mw;
+    const int64_t c = col / m2;
+    const int64_t sub = col % m2;
+    const int64_t dh = sub / merge, dw = sub % merge;
+    const int64_t in_row = (bh * merge + dh) * grid_w + (bw * merge + dw);
+    out[gid] = in[in_row * d + c];
+}
+
+}  // namespace
+
+void vision_silu_mul(const void *gate, const void *up, void *out, int64_t n, Act act, hipStream_t stream) {
+    const char *fn = "vision_silu_mul";
+    STRIX_CHECK(n >= 1, fn, ": n = ", n);
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(gate, es, fn, "gate");
+    check_aligned(up, es, fn, "up");
+    check_aligned(out, es, fn, "out");
+    if (act == Act::F32)
+        silu_mul_kernel<float><<<grid_for(n), kThreads, 0, stream>>>((const float *)gate, (const float *)up,
+                                                                     (float *)out, n);
+    else
+        silu_mul_kernel<uint16_t><<<grid_for(n), kThreads, 0, stream>>>((const uint16_t *)gate, (const uint16_t *)up,
+                                                                        (uint16_t *)out, n);
+    STRIX_HIP_CHECK_LAUNCH(fn, " n=", n);
+}
+
+void pixtral_patch_embed(const void *pixels, const uint16_t *w, void *out, int64_t n_patches, int64_t out_d,
+                         int64_t patch_in, Act act, hipStream_t stream) {
+    const char *fn = "pixtral_patch_embed";
+    STRIX_CHECK(n_patches >= 1 && out_d >= 1 && patch_in >= 1, fn, ": bad dims");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(pixels, es, fn, "pixels");
+    check_aligned(w, 2, fn, "w");
+    check_aligned(out, es, fn, "out");
+    const dim3 grid((unsigned)((out_d + 7) / 8), (unsigned)n_patches);
+    if (act == Act::F32)
+        pixtral_patch_embed_kernel<float><<<grid, kThreads, 0, stream>>>((const float *)pixels, w, (float *)out,
+                                                                         out_d, patch_in);
+    else
+        pixtral_patch_embed_kernel<uint16_t><<<grid, kThreads, 0, stream>>>((const uint16_t *)pixels, w,
+                                                                            (uint16_t *)out, out_d, patch_in);
+    STRIX_HIP_CHECK_LAUNCH(fn, " n_patches=", n_patches);
+}
+
+void pixtral_rope_qk(void *q, void *k, int64_t n_patches, int64_t heads, int64_t hd, int64_t grid_h, int64_t grid_w,
+                     float theta, Act act, hipStream_t stream) {
+    const char *fn = "pixtral_rope_qk";
+    STRIX_CHECK(n_patches == grid_h * grid_w && hd % 4 == 0, fn, ": bad dims");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(q, es, fn, "q");
+    check_aligned(k, es, fn, "k");
+    const int64_t total = n_patches * heads * (hd / 2);
+    if (act == Act::F32)
+        pixtral_rope_qk_kernel<float><<<grid_for(total), kThreads, 0, stream>>>((float *)q, (float *)k, n_patches,
+                                                                                heads, hd, grid_w, theta);
+    else
+        pixtral_rope_qk_kernel<uint16_t><<<grid_for(total), kThreads, 0, stream>>>((uint16_t *)q, (uint16_t *)k,
+                                                                                   n_patches, heads, hd, grid_w, theta);
+    STRIX_HIP_CHECK_LAUNCH(fn, " n_patches=", n_patches);
+}
+
+void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out, int64_t n, int64_t heads, int64_t hd,
+                         Act act, hipStream_t stream) {
+    const char *fn = "pixtral_vision_attn";
+    STRIX_CHECK(n >= 1 && heads >= 1 && hd == 128, fn, ": expected hd=128, got ", hd);
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(q, es, fn, "q");
+    check_aligned(k, es, fn, "k");
+    check_aligned(v, es, fn, "v");
+    check_aligned(out, es, fn, "out");
+    const float scale = (float)(1.0 / std::sqrt((double)hd));
+    const dim3 grid((unsigned)n, (unsigned)heads);
+    if (act == Act::F32)
+        pixtral_attn_hd128_kernel<float><<<grid, dim3(32), 0, stream>>>((const float *)q, (const float *)k,
+                                                                        (const float *)v, (float *)out, n, heads, scale);
+    else
+        pixtral_attn_hd128_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
+            (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, heads, scale);
+    STRIX_HIP_CHECK_LAUNCH(fn, " n=", n);
+}
+
+void pixtral_patch_merger_unfold(const void *in, void *out, int64_t grid_h, int64_t grid_w, int64_t d, int64_t merge,
+                                 Act act, hipStream_t stream) {
+    const char *fn = "pixtral_patch_merger_unfold";
+    STRIX_CHECK(grid_h % merge == 0 && grid_w % merge == 0 && d >= 1, fn, ": bad grid");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(in, es, fn, "in");
+    check_aligned(out, es, fn, "out");
+    const int64_t mh = grid_h / merge, mw = grid_w / merge;
+    const int64_t total = mh * mw * d * merge * merge;
+    if (act == Act::F32)
+        pixtral_patch_merger_unfold_kernel<float><<<grid_for(total), kThreads, 0, stream>>>(
+            (const float *)in, (float *)out, grid_w, mh, mw, d, merge);
+    else
+        pixtral_patch_merger_unfold_kernel<uint16_t><<<grid_for(total), kThreads, 0, stream>>>(
+            (const uint16_t *)in, (uint16_t *)out, grid_w, mh, mw, d, merge);
+    STRIX_HIP_CHECK_LAUNCH(fn, " mh=", mh, " mw=", mw);
+}
+
 }  // namespace strix::kernels

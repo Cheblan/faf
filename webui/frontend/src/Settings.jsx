@@ -620,6 +620,20 @@ function Groups({ schema, group, changes, query, onPick }) {
   );
 }
 
+const HIDDEN_BY_ARCH = {
+  mistral5: new Set([
+    'ngram',
+    'ngram-cache-rows',
+    'gdn-precision',
+    'attention-precision',
+    'rope-yarn-factor',
+    'lm-head-lora',
+    'lm-head-lora-scale',
+    'literal-tags',
+    'think-close-on-call',
+  ]),
+};
+
 function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
   const [doc, setDoc] = useState(null);
   const [loadError, setLoadError] = useState(null);
@@ -722,13 +736,24 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
   }
 
   const needle = query.trim().toLowerCase();
-  const sections = !schema
+  const activeWeights = 'weights' in changes ? changes.weights : doc.values.weights;
+  const activeArch = (activeWeights && paths?.weights_arch?.[activeWeights]) || '';
+  const hiddenOpts = HIDDEN_BY_ARCH[activeArch];
+  const visibleGroups = !schema
+    ? []
+    : hiddenOpts
+      ? schema.groups
+          .map((g) => ({ ...g, options: g.options.filter((o) => !hiddenOpts.has(o.name)) }))
+          .filter((g) => g.options.length)
+      : schema.groups;
+  const visibleSchema = schema ? { ...schema, groups: visibleGroups } : schema;
+  const sections = !visibleSchema
     ? []
     : needle
-      ? schema.groups
+      ? visibleGroups
           .map((g) => ({ ...g, options: g.options.filter((o) => `${o.name} ${o.help}`.toLowerCase().includes(needle)) }))
           .filter((g) => g.options.length)
-      : [schema.groups[group] ?? schema.groups[0]];
+      : [visibleGroups[group] ?? visibleGroups[0]].filter(Boolean);
 
   return (
     <Box sx={{ display: visible ? 'flex' : 'none', flexDirection: 'column', flex: 1 }}>
@@ -792,7 +817,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
       ) : (
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', lg: '248px minmax(0, 1fr)' }, gap: 2 }}>
           <Groups
-            schema={schema}
+            schema={visibleSchema}
             group={group}
             changes={changes}
             query={needle}

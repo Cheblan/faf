@@ -59,7 +59,7 @@ var (
 		"literal-tags":        {"auto", "on", "off"},
 		"think-nudge-wording": {"commit", "decide"},
 		"placement":           {"device", "host-experts"},
-		"chat-template":       {"flash-next", "qwen4"},
+		"chat-template":       {"flash-next", "qwen4", "mistral5"},
 	}
 	sectionRE  = regexp.MustCompile(`^[\d.]+\s+`)
 	backtickRE = regexp.MustCompile("`([^`]+)`")
@@ -176,16 +176,11 @@ var advancedMtpOptions = map[string]bool{
 	"mtp-margin":                true,
 	"mtp-escalating-margin":     true,
 	"mtp-margin-slope":          true,
-	"mtp-calib":                 true,
-	"mtp-calib-cache":           true,
-	"mtp-calib-cache-file":      true,
-	"mtp-calib-draft-samples":   true,
-	"mtp-calib-verify-samples":  true,
-	"mtp-calib-warmup":          true,
-	"mtp-calib-tolerance-ms":    true,
-	"mtp-calib-triplets":        true,
-	"mtp-lut-step-penalty":      true,
-	"mtp-ema-decay":             true,
+	"mtp-calib":             true,
+	"mtp-calib-cache":       true,
+	"mtp-calib-cache-file":  true,
+	"mtp-lut-step-penalty":  true,
+	"mtp-ema-decay":         true,
 }
 
 // groupOptions groups by the "### 2.x Title" tables of docs/CONFIGURATION.md; unlisted keys go to "Other".

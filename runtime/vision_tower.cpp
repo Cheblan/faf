@@ -2,6 +2,7 @@
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"
+#include "kernels/linear_wmma.hpp"
 #include "kernels/residual.hpp"
 #include "kernels/vision.hpp"
 
@@ -312,6 +313,216 @@ void VisionScratchBuffers::ensure(const VisionTower &V, int64_t grid_h, int64_t 
     idx = DeviceBuffer<int32_t>((size_t)(n * 4), "vision tap indices");
     w = DeviceBuffer<float>((size_t)(n * 4), "vision tap weights");
     rows = DeviceBuffer<int32_t>((size_t)(n / (V.dims().merge * V.dims().merge)), "vision scatter row indices");
+    patches = n;
+}
+
+PixtralVisionTower::PixtralVisionTower(const std::string &path, kernels::Act act, int64_t expected_out_dim)
+    : path_(path), act_(act) {
+    const char *fn = "PixtralVisionTower";
+    STRIX_CHECK(act_ == kernels::Act::BF16, fn, ": PixtralVisionTower requires BF16 activations for WMMA");
+    w_ = std::make_unique<FafDevice>(path);
+    const FafFile &f = w_->file();
+    auto meta_get = [&](const char *key) -> const std::string * {
+        auto it = f.meta().find(key);
+        return it == f.meta().end() ? nullptr : &it->second;
+    };
+    auto meta_eq = [&](const char *key, const char *expected) {
+        const std::string *v = meta_get(key);
+        STRIX_CHECK(v != nullptr && *v == expected, fn, ": '", path, "' metadata ", key, "='",
+                    v ? *v : "<missing>", "', expected '", expected, "'");
+    };
+    meta_eq("kind", "vision");
+    meta_eq("arch", "mistral5");
+    meta_eq("layout", "bf16");
+    if (expected_out_dim > 0) {
+        if (const std::string *d = meta_get("dim")) {
+            STRIX_CHECK(std::stoll(*d) == expected_out_dim, fn, ": '", path, "' dim=", *d,
+                        ", expected ", expected_out_dim);
+        }
+    }
+
+    auto shape_of = [&](const std::string &name) -> const std::vector<int64_t> & {
+        const FafTensor *t = f.find(name);
+        STRIX_CHECK(t != nullptr, fn, ": '", path, "' has no tensor '", name, "'");
+        STRIX_CHECK(t->encoding == FafEncoding::BF16, fn, ": '", name, "' encoding ",
+                    faf_encoding_name(t->encoding), ", expected bf16");
+        return t->shape;
+    };
+
+    const std::vector<int64_t> &pe = shape_of("vision_encoder.patch_conv.weight");
+    STRIX_CHECK(pe.size() == 2 && pe[0] >= 1 && pe[1] >= 1, fn,
+                ": vision_encoder.patch_conv.weight must be rank-2 [hidden, patch_in]");
+    dims_.hidden = pe[0];
+    dims_.patch_in = pe[1];
+    dims_.heads = kVisionHeads;
+    STRIX_CHECK(dims_.hidden % dims_.heads == 0 && (dims_.hidden / dims_.heads) % 4 == 0, fn,
+                ": hidden ", dims_.hidden, " incompatible with ", dims_.heads, " heads");
+    if (const std::string *vh = meta_get("vision_heads")) {
+        STRIX_CHECK(std::stoll(*vh) == dims_.heads, fn, ": vision_heads=", *vh, ", expected ", dims_.heads);
+    }
+    if (const std::string *rt = meta_get("vision_rope_theta")) {
+        dims_.rope_theta = std::stof(*rt);
+    }
+
+    const std::vector<int64_t> &w1_0 = shape_of("vision_encoder.transformer.layers.0.feed_forward.w1.weight");
+    STRIX_CHECK(w1_0.size() == 2 && w1_0[1] == dims_.hidden && w1_0[0] >= 1, fn,
+                ": layer 0 feed_forward.w1.weight shape mismatch");
+    dims_.inter = w1_0[0];
+
+    const std::vector<int64_t> &mg = shape_of("patch_merger.merging_layer.weight");
+    STRIX_CHECK(mg.size() == 2 && mg[0] == dims_.hidden && mg[1] >= dims_.hidden && mg[1] % dims_.hidden == 0,
+                fn, ": patch_merger.merging_layer.weight shape mismatch");
+    dims_.merge = (int64_t)std::llround(std::sqrt((double)(mg[1] / dims_.hidden)));
+    STRIX_CHECK(dims_.merge >= 1 && dims_.merge * dims_.merge * dims_.hidden == mg[1], fn,
+                ": patch_merger input width ", mg[1], " is not m^2 * ", dims_.hidden);
+
+    const std::vector<int64_t> &a_out = shape_of("vision_language_adapter.w_out.weight");
+    STRIX_CHECK(a_out.size() == 2 && a_out[0] >= 1 && a_out[0] == a_out[1], fn,
+                ": vision_language_adapter.w_out.weight must be square [out_hidden, out_hidden]");
+    dims_.out_hidden = a_out[0];
+    if (expected_out_dim > 0) {
+        STRIX_CHECK(dims_.out_hidden == expected_out_dim, fn, ": adapter out_hidden=", dims_.out_hidden,
+                    ", expected ", expected_out_dim);
+    }
+
+    patch_w_ = w_->bf16("vision_encoder.patch_conv.weight", {dims_.hidden, dims_.patch_in});
+    ln_pre_g_ = upload_wide("vision_encoder.ln_pre.weight", dims_.hidden);
+
+    while (f.find("vision_encoder.transformer.layers." + std::to_string(dims_.depth) + ".attention_norm.weight") != nullptr) {
+        const std::string P = "vision_encoder.transformer.layers." + std::to_string(dims_.depth) + ".";
+        const int64_t hh = dims_.hidden;
+        PerBlock pb;
+        pb.norm1_g = upload_wide(P + "attention_norm.weight", hh);
+        pb.wq = w_->bf16(P + "attention.wq.weight", {hh, hh});
+        pb.wk = w_->bf16(P + "attention.wk.weight", {hh, hh});
+        pb.wv = w_->bf16(P + "attention.wv.weight", {hh, hh});
+        pb.wo = w_->bf16(P + "attention.wo.weight", {hh, hh});
+        pb.norm2_g = upload_wide(P + "ffn_norm.weight", hh);
+        pb.w1 = w_->bf16(P + "feed_forward.w1.weight", {dims_.inter, hh});
+        pb.w3 = w_->bf16(P + "feed_forward.w3.weight", {dims_.inter, hh});
+        pb.w2 = w_->bf16(P + "feed_forward.w2.weight", {hh, dims_.inter});
+        blocks_.push_back(pb);
+        ++dims_.depth;
+    }
+    STRIX_CHECK(dims_.depth >= 1, fn, ": '", path, "' has no vision_encoder.transformer.layers.* tensors");
+
+    const int64_t mw = dims_.merge * dims_.merge * dims_.hidden;
+    pre_mm_g_ = upload_wide("pre_mm_projector_norm.weight", dims_.hidden);
+    merger_w_ = w_->bf16("patch_merger.merging_layer.weight", {dims_.hidden, mw});
+    adapter_in_w_ = w_->bf16("vision_language_adapter.w_in.weight", {dims_.out_hidden, dims_.hidden});
+    adapter_out_w_ = w_->bf16("vision_language_adapter.w_out.weight", {dims_.out_hidden, dims_.out_hidden});
+
+    std::set<std::string> known = {
+        "vision_encoder.patch_conv.weight",
+        "vision_encoder.ln_pre.weight",
+        "pre_mm_projector_norm.weight",
+        "patch_merger.merging_layer.weight",
+        "vision_language_adapter.w_in.weight",
+        "vision_language_adapter.w_out.weight",
+    };
+    for (int64_t b = 0; b < dims_.depth; ++b) {
+        const std::string P = "vision_encoder.transformer.layers." + std::to_string(b) + ".";
+        for (const char *s : {"attention_norm.weight", "attention.wq.weight", "attention.wk.weight",
+                              "attention.wv.weight", "attention.wo.weight", "ffn_norm.weight",
+                              "feed_forward.w1.weight", "feed_forward.w3.weight", "feed_forward.w2.weight"}) {
+            known.insert(P + s);
+        }
+    }
+    for (const FafTensor &t : f.tensors()) {
+        STRIX_CHECK(known.count(t.name) != 0, fn, ": '", path, "' carries unaccounted tensor '", t.name, "'");
+    }
+}
+
+float *PixtralVisionTower::upload_wide(const std::string &name, int64_t n) {
+    const char *fn = "PixtralVisionTower::upload_wide";
+    const uint16_t *bits = w_->bf16(name, {n});
+    std::vector<uint16_t> host((size_t)n);
+    STRIX_HIP_CHECK(hipMemcpy(host.data(), bits, (size_t)n * 2, hipMemcpyDeviceToHost), fn,
+                    ": reading ", n, " BF16 values back to widen them");
+    std::vector<float> f32((size_t)n);
+    for (int64_t i = 0; i < n; ++i) f32[(size_t)i] = bf16_bits_to_f32(host[(size_t)i]);
+    DeviceBuffer<float> buf = DeviceBuffer<float>::from_host(f32, name);
+    float *p = buf.get();
+    widened_.push_back(std::move(buf));
+    return p;
+}
+
+PixtralTowerScratchBytes PixtralVisionTower::scratch_bytes(int64_t grid_h, int64_t grid_w) const {
+    const int64_t n = grid_h * grid_w, m2 = dims_.merge * dims_.merge;
+    PixtralTowerScratchBytes b;
+    b.patch_in = n * dims_.patch_in;
+    b.hidden = n * dims_.hidden;
+    b.mlp = n * dims_.inter;
+    b.merg = (n / m2) * m2 * dims_.hidden;
+    b.adapter_in = (n / m2) * dims_.hidden;
+    b.merged = (n / m2) * dims_.out_hidden;
+    return b;
+}
+
+void PixtralVisionTower::forward(int64_t grid_h, int64_t grid_w, const PixtralTowerScratch &s,
+                                   hipStream_t stream) const {
+    const char *fn = "PixtralVisionTower::forward";
+    const int64_t m = dims_.merge, h = dims_.hidden, m2 = m * m, n = grid_h * grid_w;
+    const int64_t out_h = dims_.out_hidden, n_merged = n / m2;
+    constexpr int64_t kMaxPixtralSeq = 12100;  // 1540 / 14 = 110 -> 110 * 110
+    STRIX_CHECK(grid_h >= m && grid_w >= m && grid_h % m == 0 && grid_w % m == 0, fn, ": grid ", grid_h, "x",
+                grid_w, ", expected positive multiples of merge=", m);
+    STRIX_CHECK(n <= kMaxPixtralSeq, fn, ": ", n, " patches exceeds cap ", kMaxPixtralSeq);
+    const void *bufs[] = {s.pixel_values, s.x, s.ln, s.q, s.k, s.v, s.attn_out,
+                          s.mlp1, s.mlp3, s.merg, s.adapter_in, s.adapter_mid, s.merged};
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); ++i)
+        STRIX_CHECK(bufs[i] != nullptr, fn, ": scratch buffer #", i, " is null");
+
+    constexpr float kPixtralNormEps = 1e-5f;
+    kernels::pixtral_patch_embed(s.pixel_values, patch_w_, s.x, n, h, dims_.patch_in, act_, stream);
+    kernels::rmsnorm_standard(s.x, ln_pre_g_, s.x, n, h, kPixtralNormEps, act_, stream);
+
+    for (const PerBlock &pb : blocks_) {
+        kernels::rmsnorm_standard(s.x, pb.norm1_g, s.ln, n, h, kPixtralNormEps, act_, stream);
+        kernels::linear_bf16w_wmma(s.ln, pb.wq, s.q, n, h, h, act_, act_, stream);
+        kernels::linear_bf16w_wmma(s.ln, pb.wk, s.k, n, h, h, act_, act_, stream);
+        kernels::linear_bf16w_wmma(s.ln, pb.wv, s.v, n, h, h, act_, act_, stream);
+        kernels::pixtral_rope_qk(s.q, s.k, n, dims_.heads, dims_.head_dim(), grid_h, grid_w,
+                                 dims_.rope_theta, act_, stream);
+        kernels::pixtral_vision_attn(s.q, s.k, s.v, s.attn_out, n, dims_.heads, dims_.head_dim(), act_, stream);
+        kernels::linear_bf16w_wmma(s.attn_out, pb.wo, s.ln, n, h, h, act_, act_, stream);
+        kernels::residual_add(s.x, s.ln, n * h, act_, stream);
+
+        kernels::rmsnorm_standard(s.x, pb.norm2_g, s.ln, n, h, kPixtralNormEps, act_, stream);
+        kernels::linear_bf16w_wmma(s.ln, pb.w1, s.mlp1, n, dims_.inter, h, act_, act_, stream);
+        kernels::linear_bf16w_wmma(s.ln, pb.w3, s.mlp3, n, dims_.inter, h, act_, act_, stream);
+        kernels::vision_silu_mul(s.mlp1, s.mlp3, s.mlp1, n * dims_.inter, act_, stream);
+        kernels::linear_bf16w_wmma(s.mlp1, pb.w2, s.ln, n, h, dims_.inter, act_, act_, stream);
+        kernels::residual_add(s.x, s.ln, n * h, act_, stream);
+    }
+
+    kernels::rmsnorm_standard(s.x, pre_mm_g_, s.ln, n, h, kPixtralNormEps, act_, stream);
+    kernels::pixtral_patch_merger_unfold(s.ln, s.merg, grid_h, grid_w, h, m, act_, stream);
+    kernels::linear_bf16w_wmma(s.merg, merger_w_, s.adapter_in, n_merged, h, m2 * h, act_, act_, stream);
+    kernels::linear_bf16w_wmma(s.adapter_in, adapter_in_w_, s.adapter_mid, n_merged, out_h, h, act_, act_, stream);
+    kernels::vision_gelu(s.adapter_mid, n_merged * out_h, kernels::VisionGelu::Tanh, act_, stream);
+    kernels::linear_bf16w_wmma(s.adapter_mid, adapter_out_w_, s.merged, n_merged, out_h, out_h, act_, act_, stream);
+}
+
+void PixtralVisionScratch::ensure(const PixtralVisionTower &V, int64_t grid_h, int64_t grid_w, kernels::Act act) {
+    const int64_t n = grid_h * grid_w;
+    if (n <= patches) return;
+    const PixtralTowerScratchBytes b = V.scratch_bytes(grid_h, grid_w);
+    const size_t e = act == kernels::Act::F32 ? 4 : 2;
+    pv = DeviceBuffer<uint8_t>((size_t)b.patch_in * e, "pixtral pv");
+    x = DeviceBuffer<uint8_t>((size_t)b.hidden * e, "pixtral x");
+    ln = DeviceBuffer<uint8_t>((size_t)b.hidden * e, "pixtral ln");
+    q = DeviceBuffer<uint8_t>((size_t)b.hidden * e, "pixtral q");
+    k = DeviceBuffer<uint8_t>((size_t)b.hidden * e, "pixtral k");
+    v = DeviceBuffer<uint8_t>((size_t)b.hidden * e, "pixtral v");
+    attn_out = DeviceBuffer<uint8_t>((size_t)b.hidden * e, "pixtral attn_out");
+    mlp1 = DeviceBuffer<uint8_t>((size_t)b.mlp * e, "pixtral mlp1");
+    mlp3 = DeviceBuffer<uint8_t>((size_t)b.mlp * e, "pixtral mlp3");
+    merg = DeviceBuffer<uint8_t>((size_t)b.merg * e, "pixtral merg");
+    adapter_in = DeviceBuffer<uint8_t>((size_t)b.adapter_in * e, "pixtral adapter_in");
+    adapter_mid = DeviceBuffer<uint8_t>((size_t)b.merged * e, "pixtral adapter_mid");
+    merged = DeviceBuffer<uint8_t>((size_t)b.merged * e, "pixtral merged");
+    rows = DeviceBuffer<int32_t>((size_t)(n / (V.dims().merge * V.dims().merge)), "pixtral scatter rows");
     patches = n;
 }
 

@@ -183,17 +183,19 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
       options_(options),
       cache_(options.cache),
       capacity_(backend.capacity()),
-      im_start_(tok.id_of("<|im_start|>")),
-      im_end_(tok.id_of("<|im_end|>")),
-      eot_(tok.id_of("<|endoftext|>")),
-      think_end_(tok.id_of("</think>")),
+      im_start_(tok.is_tekken() ? tok.id_of("[INST]") : tok.id_of("<|im_start|>")),
+      im_end_(tok.is_tekken() ? tok.id_of("</s>") : tok.id_of("<|im_end|>")),
+      eot_(tok.is_tekken() ? tok.id_of("</s>") : tok.id_of("<|endoftext|>")),
+      think_end_(tok.is_tekken() ? tok.id_of("[/THINK]") : tok.id_of("</think>")),
       masker_(tok, backend.logits_row()),
-      thinking_stop_(tok.encode(kThinkingStop)),
+      thinking_stop_(tok.is_tekken()
+                         ? tok.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n[/THINK]\n\n")
+                         : tok.encode(kThinkingStop)),
       nudge_{tok.encode(think_nudge1_text(options.think_nudge_wording)), tok.encode(kThinkNudge2)},
       nudge_nl_{tok.encode(std::string("\n\n") + think_nudge1_text(options.think_nudge_wording)),
                 tok.encode(std::string("\n\n") + kThinkNudge2)},
-      think_close_(tok.encode(kThinkCloseBeforeCall)),
-      call_begin_(tok.id_of("<tool_call>")) {
+      think_close_(tok.is_tekken() ? tok.encode("[/THINK]\n") : tok.encode(kThinkCloseBeforeCall)),
+      call_begin_(tok.is_tekken() ? tok.id_of("[TOOL_CALLS]") : tok.id_of("<tool_call>")) {
     STRIX_CHECK(backend.logits_row() >= tok.size(), "Engine: logits rows of ", backend.logits_row(),
                 " are shorter than the tokenizer's ", tok.size(), " tokens");
     STRIX_CHECK(options.shared_chunk >= 0, "Engine: shared_chunk ", options.shared_chunk, ", expected >= 0 (0 = off)");
@@ -201,13 +203,13 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
                 "Engine: prefill_yield_batches ", options.prefill_yield_batches, ", expected 1..16");
     STRIX_CHECK(backend.max_chunk() >= (int64_t)thinking_stop_.size() && backend.capacity() >= 2, "Engine: backend chunk ",
                 backend.max_chunk(), " (the thinking stop is ", thinking_stop_.size(), " tokens), capacity ", backend.capacity());
-    STRIX_CHECK(std::count(thinking_stop_.begin(), thinking_stop_.end(), tok.id_of("</think>")) == 1,
+    STRIX_CHECK(std::count(thinking_stop_.begin(), thinking_stop_.end(), think_end_) == 1,
                 "Engine: the thinking stop text doesn't tokenize to exactly one </think>");
     for (const auto *arr : {nudge_, nudge_nl_})
         for (int i = 0; i < 2; ++i) {
             const auto &n = arr[i];
             STRIX_CHECK(!n.empty() && (int64_t)n.size() <= backend.max_chunk() &&
-                            std::count(n.begin(), n.end(), tok.id_of("</think>")) == 0,
+                            std::count(n.begin(), n.end(), think_end_) == 0,
                         "Engine: a thinking nudge tokenizes to ", n.size(), " tokens (backend chunk ", backend.max_chunk(),
                         ") or contains </think> - it must leave the think block open");
         }
@@ -1541,7 +1543,8 @@ void Engine::run(Job &job, Slot &sl) {
         // Where the text stood at the last veto (-1: none yet): the guard spends another only on text written since.
         int64_t text_veto_at = -1;
         const auto guard = [&](LogitRows &rows, int64_t r) {
-            if (options_.think_end_guard && (parser.in_reasoning() || parser.in_call()) && ban_tokens(rows, r, end_ids))
+            if (options_.think_end_guard && (parser.in_reasoning() || (!tok_.is_tekken() && parser.in_call())) &&
+                ban_tokens(rows, r, end_ids))
                 ++res.think_end_blocked;
             // The same mistake in the channel the answer is written in: the turn ends because an end of turn was the
             // top token after `### 7`, and the client reads six missing sections as a finished answer. Never while a
@@ -1925,6 +1928,13 @@ void Engine::run(Job &job, Slot &sl) {
                 const float sv = use_arbiter_timing ? arbiter_->scale_verify() : 1.0f;
                 const float sd = use_arbiter_timing ? arbiter_->scale_draft() : 1.0f;
                 const float draft_step_ms = (mtp_cfg.hw_profile.draft_step_ms > 0.0f) ? mtp_cfg.hw_profile.draft_step_ms : (sl.be ? sl.be->mtp_draft_step_ms() : kDefaultMtpDraftStepMs);
+                const int64_t cur_pos = sl.be ? sl.be->pos() : 0;
+                const float pos_draft_extra = sl.be ? sl.be->mtp_draft_extra_ms(cur_pos) : 0.0f;
+                const float eff_draft_step_ms = draft_step_ms + pos_draft_extra;
+                const auto verify_cost_at = [&](int64_t rows, bool solo) {
+                    return mtp_cfg.hw_profile.get_verify_cost(rows, solo) +
+                           (sl.be ? sl.be->mtp_verify_extra_ms(cur_pos, rows) : 0.0f);
+                };
 
                 // Suffix draft (SuffixDecoding's hybrid, arXiv 2411.04975): the continuation of the context's longest
                 // earlier repeat. Verified instead of the head's chain when the head's first draft agrees with its first
@@ -1933,8 +1943,8 @@ void Engine::run(Job &job, Slot &sl) {
                 // The head's step-0 draft is the agreement check, so a suffix round costs one draft step and one verify.
                 if (suffix_on && !head_rate.started())
                     head_rate.start(0.85 * (double)(draft_max + 1),
-                                    (double)mtp_cfg.hw_profile.get_verify_cost(draft_max + 1, true) +
-                                        (double)draft_max * (double)draft_step_ms);
+                                    (double)verify_cost_at(draft_max + 1, true) +
+                                        (double)draft_max * (double)eff_draft_step_ms);
                 int64_t sfx_k = 0;  // suffix tokens to verify on agreement (0: no suffix draft this step)
                 int sfx_cls = 0;        // what proposed the chain (SuffixAcceptance's classes)
                 uint32_t sfx_lines = 0;  // bit i: chain position i starts a line
@@ -1968,7 +1978,7 @@ void Engine::run(Job &job, Slot &sl) {
                     sfx_k = SuffixAcceptance::best_len(
                         p, (int64_t)sfx.size(),
                         [&](int64_t rows) {
-                            return mtp_cfg.hw_profile.get_verify_cost(rows, true) + draft_step_ms;
+                            return verify_cost_at(rows, true) + eff_draft_step_ms;
                         },
                         &r_sfx);
                     sfx_worth = r_sfx > head_rate.rate();
@@ -2022,10 +2032,10 @@ void Engine::run(Job &job, Slot &sl) {
                     const int m = (n_dec > 1) ? arbiter_->active_drafting_count() : 1;
                     const int64_t pending_rows = (n_dec > 1) ? arbiter_->pending_verify_rows() : 0;
                     const int64_t M_curr = pending_rows + (int64_t)m * (k_curr + 1);
-                    const float v_curr = mtp_cfg.hw_profile.get_verify_cost(M_curr, is_solo);
-                    const float v_next = mtp_cfg.hw_profile.get_verify_cost(M_curr + m, is_solo);
+                    const float v_curr = verify_cost_at(M_curr, is_solo);
+                    const float v_next = verify_cost_at(M_curr + m, is_solo);
                     const float delta_verify = ((v_next - v_curr) / (float)m) * sv;
-                    const float c_draft = mtp_cfg.hw_profile.get_draft_cost(m, (int)slots_.size()) * sd;
+                    const float c_draft = (mtp_cfg.hw_profile.get_draft_cost(m, (int)slots_.size()) + pos_draft_extra) * sd;
                     const float delta_T = (c_draft / (float)m) + delta_verify;
 
                     // Stage 1: Pre-draft check (Cost mode only)
@@ -2320,7 +2330,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                         const float decay = mtp_cfg.ema_decay;
                         const float round_T =
-                            mtp_cfg.hw_profile.get_verify_cost(k + 1, true) + (float)k * draft_step_ms;
+                            verify_cost_at(k + 1, true) + (float)k * eff_draft_step_ms;
                         const float round_E = 1.0f + (float)acc;
                         ema_T = (1.0f - decay) * ema_T + decay * round_T;
                         ema_E = (1.0f - decay) * ema_E + decay * round_E;

@@ -333,7 +333,7 @@ HttpServer::HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg)
     STRIX_CHECK(cfg_.keepalive_s > 0, "HttpServer: keepalive_s ", cfg_.keepalive_s);
     STRIX_CHECK(cfg_.request_read_timeout_s >= 1 && cfg_.request_read_timeout_s <= 3600,
                 "HttpServer: request_read_timeout_s ", cfg_.request_read_timeout_s, ", expected 1..3600");
-    // The sampling defaults (generation_config.json) seed every request that doesn't set them: a bad one fails
+    // The sampling defaults (server config) seed every request that doesn't set them: a bad one fails
     // startup here, naming it, instead of every such request in the Sampler.
     try {
         Sampler probe(cfg_.defaults, 1);
@@ -473,18 +473,27 @@ std::vector<int32_t> HttpServer::responses_vision(GenerationRequest &gen, Respon
         throw ApiError(400, e.what(), "input");
     }
     std::vector<int64_t> counts;
+    std::vector<std::pair<int64_t, int64_t>> hw_toks;
     counts.reserve(served.size());
-    for (const vision::ServedImage &im : served) counts.push_back(im.merged_tokens);
+    hw_toks.reserve(served.size());
+    for (const vision::ServedImage &im : served) {
+        counts.push_back(im.merged_tokens);
+        const int64_t m = im.merge > 0 ? im.merge : cfg_.vision->cfg.spatial_merge_size;
+        hw_toks.emplace_back(im.prefill.grid_h / m, im.prefill.grid_w / m);
+    }
     const auto n_new = (int64_t)new_images.size();
     std::vector<int64_t> new_counts(counts.end() - n_new, counts.end());  // cold: prev is empty, so all of them
-    std::vector<int32_t> prompt = build_responses_prompt(rr, response_store_, tok_, is_continuation, prefix_len,
-                                                          cfg_.vision->image_token_id, new_counts);
+    std::vector<std::pair<int64_t, int64_t>> new_hw(hw_toks.end() - n_new, hw_toks.end());
+    std::vector<int32_t> prompt = build_responses_prompt(
+        rr, response_store_, tok_, is_continuation, prefix_len, cfg_.vision->image_token_id, new_counts,
+        cfg_.vision->image_break_token_id, cfg_.vision->image_end_token_id, new_hw);
     int64_t decoded = 0;
     for (const vision::ServedImage &im : served) decoded += !im.prefill.pixel_values.empty();
     vision::VisionPromptPlan plan;
     try {
-        plan = vision::plan_vision_prompt(prompt, served, cfg_.vision->cfg,
-                                          cfg_.vision->image_token_id, engine_.backend().max_positions());
+        plan = vision::plan_vision_prompt(prompt, served, cfg_.vision->cfg, cfg_.vision->image_token_id,
+                                          engine_.backend().max_positions(), cfg_.vision->image_break_token_id,
+                                          cfg_.vision->image_end_token_id);
     } catch (const std::exception &e) {
         throw ApiError(400, e.what(), "input");
     }
@@ -717,13 +726,26 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
             int64_t decoded = 0;
             for (const vision::ServedImage &im : images) decoded += !im.prefill.pixel_values.empty();
             std::vector<int64_t> counts;
+            std::vector<std::pair<int64_t, int64_t>> hw_toks;
             counts.reserve(images.size());
-            for (const vision::ServedImage &im : images) counts.push_back(im.merged_tokens);
+            hw_toks.reserve(images.size());
+            for (const vision::ServedImage &im : images) {
+                counts.push_back(im.merged_tokens);
+                const int64_t m = im.merge > 0 ? im.merge : cfg_.vision->cfg.spatial_merge_size;
+                hw_toks.emplace_back(im.prefill.grid_h / m, im.prefill.grid_w / m);
+            }
             const int64_t pre_tokens = (int64_t)gen.prompt.size();
-            gen.prompt = vision::expand_image_pads(gen.prompt, cfg_.vision->image_token_id, counts);
+            if (cfg_.vision->cfg.pixtral) {
+                gen.prompt = vision::expand_image_pads_pixtral(gen.prompt, cfg_.vision->image_token_id,
+                                                               cfg_.vision->image_break_token_id,
+                                                               cfg_.vision->image_end_token_id, hw_toks);
+            } else {
+                gen.prompt = vision::expand_image_pads(gen.prompt, cfg_.vision->image_token_id, counts);
+            }
             vision::VisionPromptPlan plan =
-                vision::plan_vision_prompt(gen.prompt, images, cfg_.vision->cfg,
-                                           cfg_.vision->image_token_id, engine_.backend().max_positions());
+                vision::plan_vision_prompt(gen.prompt, images, cfg_.vision->cfg, cfg_.vision->image_token_id,
+                                           engine_.backend().max_positions(), cfg_.vision->image_break_token_id,
+                                           cfg_.vision->image_end_token_id);
             attach_vision_plan(gen, images, plan, "messages");
             if (pre_tokens != (int64_t)gen.prompt.size())
                 vision_note = std::to_string((long long)images.size()) +

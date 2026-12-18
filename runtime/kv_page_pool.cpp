@@ -38,6 +38,8 @@ PoolLayout compute_layout(const KvPoolSpec &spec) {
     if (spec.has_qsa) {
         STRIX_CHECK(spec.qsa_d >= 8 && spec.qsa_d % 8 == 0, "KvPagePool: qsa_d = ", spec.qsa_d,
                     ", expected a multiple of 8");
+        STRIX_CHECK(spec.qsa_keys_per_page >= 1, "KvPagePool: qsa_keys_per_page = ", spec.qsa_keys_per_page,
+                    ", expected >= 1");
     }
     if (spec.has_mtp) {
         STRIX_CHECK(spec.mtp_W >= 1 && spec.mtp_W % kernels::kKv8Block == 0, "KvPagePool: mtp_W = ", spec.mtp_W,
@@ -45,6 +47,8 @@ PoolLayout compute_layout(const KvPoolSpec &spec) {
         if (spec.mtp_has_qsa) {
             STRIX_CHECK(spec.mtp_qsa_d >= 8 && spec.mtp_qsa_d % 8 == 0, "KvPagePool: mtp_qsa_d = ", spec.mtp_qsa_d,
                         ", expected a multiple of 8");
+            STRIX_CHECK(spec.qsa_keys_per_page >= 1, "KvPagePool: qsa_keys_per_page = ", spec.qsa_keys_per_page,
+                        ", expected >= 1");
         }
     }
 
@@ -76,7 +80,7 @@ PoolLayout compute_layout(const KvPoolSpec &spec) {
 
     if (spec.has_qsa) {
         L.attn_bk_off.resize((size_t)spec.n_attn_layers);
-        const size_t bk_sz = (size_t)kKvPageQsaBlocks * (size_t)spec.qsa_d * e;
+        const size_t bk_sz = (size_t)spec.qsa_keys_per_page * (size_t)spec.qsa_d * e;
         for (int i = 0; i < spec.n_attn_layers; ++i) {
             cur = align_up(cur);
             L.attn_bk_off[(size_t)i] = cur;
@@ -93,7 +97,7 @@ PoolLayout compute_layout(const KvPoolSpec &spec) {
         L.mtp_v_off = cur;
         cur += mtp_kv_sz;
         if (spec.mtp_has_qsa) {
-            const size_t mtp_bk_sz = (size_t)kKvPageQsaBlocks * (size_t)spec.mtp_qsa_d * e;
+            const size_t mtp_bk_sz = (size_t)spec.qsa_keys_per_page * (size_t)spec.mtp_qsa_d * e;
             cur = align_up(cur);
             L.mtp_bk_off = cur;
             cur += mtp_bk_sz;
