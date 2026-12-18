@@ -712,116 +712,174 @@ __global__ void __launch_bounds__(kWmmaThreads)
             wmma_stage_codes_f16<4>(qc, sc, mn, wsm + threadIdx.x * LD);
         }
     };
-    auto k_loop = [&](auto tma_c) {
-        constexpr int TMA = decltype(tma_c)::value;  // this wave's row tiles: wm, wm + 2, .., 2 (TMA - 1) + wm
-        wmma_f32x8 acc[TMA][4] = {};
-        fetch(0);
-        for (int64_t k0 = 0; k0 < K; k0 += KC) {
-            stage();
-            lds_barrier();
-            if (k0 + KC < K) fetch(k0 + KC);  // the next step's loads in flight during this one's math
+        // The K loop for TMA active 16-row tiles; when SPLITK2 (rows <= 16, nt == 1), wm = 0 computes kk = 0
+        // and wm = 1 computes kk = 16 inside KC = 32, then deterministically reduces acc_lo + acc_hi in FP32 via wsm.
+        auto k_loop = [&](auto tma_c, auto splitk2_c) {
+            constexpr int TMA = decltype(tma_c)::value;
+            constexpr bool SPLITK2 = decltype(splitk2_c)::value;
+            wmma_f32x8 acc[TMA][4] = {};
+            fetch(0);
+            for (int64_t k0 = 0; k0 < K; k0 += KC) {
+                stage();
+                lds_barrier();
+                if (k0 + KC < K) fetch(k0 + KC);  // the next step's loads in flight during this one's math
+                if constexpr (SPLITK2) {
+                    const int kk = wm * 16;
+                    wmma_f16x16 b[4];
 #pragma unroll
-            for (int kk = 0; kk < KC; kk += 16) {
-                wmma_f16x16 b[4];
+                    for (int j = 0; j < 4; ++j) b[j] = wmma_load_rows_a16_f16(wsm + (wn * 64 + 16 * j) * LD + kk, LD);
+                    const wmma_f16x16 a = wmma_load_rows_a16_f16(xs + kk, LD);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) b[j] = wmma_load_rows_a16_f16(wsm + (wn * 64 + 16 * j) * LD + kk, LD);
+                    for (int j = 0; j < 4; ++j) acc[0][j] = wmma_f16(a, b[j], acc[0][j]);
+                } else {
 #pragma unroll
-                for (int i = 0; i < TMA; ++i) {
-                    const wmma_f16x16 a = wmma_load_rows_a16_f16(xs + 16 * (2 * i + wm) * LD + kk, LD);
+                    for (int kk = 0; kk < KC; kk += 16) {
+                        wmma_f16x16 b[4];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) acc[i][j] = wmma_f16(a, b[j], acc[i][j]);
+                        for (int j = 0; j < 4; ++j) b[j] = wmma_load_rows_a16_f16(wsm + (wn * 64 + 16 * j) * LD + kk, LD);
+#pragma unroll
+                        for (int i = 0; i < TMA; ++i) {
+                            const wmma_f16x16 a = wmma_load_rows_a16_f16(xs + 16 * (2 * i + wm) * LD + kk, LD);
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) acc[i][j] = wmma_f16(a, b[j], acc[i][j]);
+                        }
+                    }
                 }
+                lds_barrier();  // the next step's loads stay in flight
             }
-            lds_barrier();  // the next step's loads stay in flight
-        }
-        if constexpr (SWI && sizeof(T) == 2) {
-            if (vec_out) {
-                // h through LDS (the weight tile's bytes, free after the loop's last barrier) in two 64-row halves,
-                // each value rounded as store() does, then written a 16-byte chunk (8 columns of one slot's row) a
-                // store, where 2-byte stores, a half-wave's 32 bytes each, were the epilogue.
-                constexpr int kOutLd = kCols + 8, kChunks = kCols / 8;
-                static_assert(TR / 2 * kOutLd <= BW * LD && kOutLd * 2 % 16 == 0, "SWI: half the h tile fits in LDS");
-                uint16_t *yb = reinterpret_cast<uint16_t *>(y);
+            if constexpr (SPLITK2) {
+                // wsm (20 KiB = 5120 floats) holds 16 * 256 = 4096 floats after the K loop finishes.
+                static_assert(16 * BW * sizeof(float) <= BW * LD * sizeof(uint16_t), "SPLITK2: reduction fits in wsm");
+                float *red = reinterpret_cast<float *>(wsm);
+                if (wm == 1) {
 #pragma unroll
-                for (int half = 0; half < 2; ++half) {
+                    for (int j = 0; j < 4; ++j) {
 #pragma unroll
-                    for (int i = 0; i < TMA; ++i) {
-                        if (i / 2 != half) continue;  // row tile 2 i + wm lies in rows [64 half, 64 half + 64)
+                        for (int v = 0; v < 8; ++v) {
+                            const int r = wmma_c_row(v);
+                            const int cf = wn * 64 + 16 * j + (int)threadIdx.x % 16;
+                            red[r * BW + cf] = acc[0][j][v];
+                        }
+                    }
+                }
+                __syncthreads();
+                if (wm == 0) {
 #pragma unroll
-                        for (int j = 0; j < 2; ++j)
+                    for (int j = 0; j < 4; ++j) {
 #pragma unroll
-                            for (int v = 0; v < 8; ++v) {
-                                const int r = 16 * (2 * i + wm) + wmma_c_row(v) - 64 * half;
-                                const int c = wn * 32 + 16 * j + (int)threadIdx.x % 16;
-                                wsm[r * kOutLd + c] = h_bits<XH>(silu_f32(acc[i][j][v]) * acc[i][j + 2][v]);
+                        for (int v = 0; v < 8; ++v) {
+                            const int r = wmma_c_row(v);
+                            const int cf = wn * 64 + 16 * j + (int)threadIdx.x % 16;
+                            acc[0][j][v] += red[r * BW + cf];
+                        }
+                    }
+                }
+                __syncthreads();  // red must be read before the epilogue reuses wsm
+            }
+            if constexpr (SWI && sizeof(T) == 2) {
+                if (vec_out) {
+                    // h through LDS (the weight tile's bytes, free after the loop's last barrier) in two 64-row halves,
+                    // each value rounded as store() does, then written a 16-byte chunk (8 columns of one slot's row) a
+                    // store, where 2-byte stores, a half-wave's 32 bytes each, were the epilogue.
+                    constexpr int kOutLd = kCols + 8, kChunks = kCols / 8;
+                    static_assert(TR / 2 * kOutLd <= BW * LD && kOutLd * 2 % 16 == 0, "SWI: half the h tile fits in LDS");
+                    uint16_t *yb = reinterpret_cast<uint16_t *>(y);
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        if constexpr (SPLITK2) {
+                            if (half > 0) break;
+                        }
+                        if (!SPLITK2 || wm == 0) {
+#pragma unroll
+                            for (int i = 0; i < TMA; ++i) {
+                                if (i / 2 != half) continue;  // row tile 2 i + wm lies in rows [64 half, 64 half + 64)
+#pragma unroll
+                                for (int j = 0; j < 2; ++j)
+#pragma unroll
+                                    for (int v = 0; v < 8; ++v) {
+                                        const int r = 16 * (2 * i + wm) + wmma_c_row(v) - 64 * half;
+                                        const int c = wn * 32 + 16 * j + (int)threadIdx.x % 16;
+                                        wsm[r * kOutLd + c] = h_bits<XH>(silu_f32(acc[i][j][v]) * acc[i][j + 2][v]);
+                                    }
                             }
+                        }
+                        __syncthreads();
+                        for (int e = (int)threadIdx.x; e < TR / 2 * kChunks; e += kWmmaThreads) {
+                            const int rl = e / kChunks, r = 64 * half + rl, c = e % kChunks * 8;
+                            if (r >= rows || c >= rows_w) continue;  // rows_w % 8 == 0: whole chunks only
+                            *reinterpret_cast<uint4 *>(yb + ooff[r] + n0 + c) =
+                                *reinterpret_cast<const uint4 *>(wsm + rl * kOutLd + c);
+                        }
+                        __syncthreads();  // the next half overwrites the staged rows
                     }
-                    __syncthreads();
-                    for (int e = (int)threadIdx.x; e < TR / 2 * kChunks; e += kWmmaThreads) {
-                        const int rl = e / kChunks, r = 64 * half + rl, c = e % kChunks * 8;
-                        if (r >= rows || c >= rows_w) continue;  // rows_w % 8 == 0: whole chunks only
-                        *reinterpret_cast<uint4 *>(yb + ooff[r] + n0 + c) =
-                            *reinterpret_cast<const uint4 *>(wsm + rl * kOutLd + c);
-                    }
-                    __syncthreads();  // the next half overwrites the staged rows
+                    return;
                 }
-                return;
-            }
-        } else if constexpr (COMBINE) {
-            if (pbf16 && vec_out) {
-                // BF16 partials through LDS (the weight tile's bytes wsm, free after the loop's last barrier) in four 32-row quarters,
-                // each value rounded as put_partial does (f32_to_bf16_bits), then written a 16-byte chunk (8 columns of one slot's row)
-                // a store.
-                constexpr int kOutLd = BW + 8, kChunks = BW / 8;
-                static_assert(32 * kOutLd <= BW * LD && kOutLd * 2 % 16 == 0, "COMBINE: quarter of the partial tile fits in LDS");
-                uint16_t *pb = reinterpret_cast<uint16_t *>(partial);
+            } else if constexpr (COMBINE) {
+                if (pbf16 && vec_out) {
+                    // BF16 partials through LDS (the weight tile's bytes wsm, free after the loop's last barrier) in four 32-row quarters,
+                    // each value rounded as put_partial does (f32_to_bf16_bits), then written a 16-byte chunk (8 columns of one slot's row)
+                    // a store.
+                    constexpr int kOutLd = BW + 8, kChunks = BW / 8;
+                    static_assert(32 * kOutLd <= BW * LD && kOutLd * 2 % 16 == 0, "COMBINE: quarter of the partial tile fits in LDS");
+                    uint16_t *pb = reinterpret_cast<uint16_t *>(partial);
 #pragma unroll
-                for (int qtr = 0; qtr < 4; ++qtr) {
+                    for (int qtr = 0; qtr < 4; ++qtr) {
+                        if constexpr (SPLITK2) {
+                            if (qtr > 0) break;
+                        }
+                        if (!SPLITK2 || wm == 0) {
 #pragma unroll
-                    for (int i = 0; i < TMA; ++i) {
-                        if (i != qtr) continue;  // row tile 2 i + wm lies in rows [32 qtr, 32 qtr + 32)
+                            for (int i = 0; i < TMA; ++i) {
+                                if (i != qtr) continue;  // row tile 2 i + wm lies in rows [32 qtr, 32 qtr + 32)
 #pragma unroll
-                        for (int j = 0; j < 4; ++j)
+                                for (int j = 0; j < 4; ++j)
 #pragma unroll
-                            for (int v = 0; v < 8; ++v) {
-                                const int rl = 16 * wm + wmma_c_row(v);
-                                const int c = wn * 64 + 16 * j + (int)threadIdx.x % 16;
-                                wsm[rl * kOutLd + c] = f32_to_bf16_bits(acc[i][j][v]);
+                                    for (int v = 0; v < 8; ++v) {
+                                        const int rl = 16 * wm + wmma_c_row(v);
+                                        const int c = wn * 64 + 16 * j + (int)threadIdx.x % 16;
+                                        wsm[rl * kOutLd + c] = f32_to_bf16_bits(acc[i][j][v]);
+                                    }
                             }
+                        }
+                        __syncthreads();
+                        for (int e = (int)threadIdx.x; e < 32 * kChunks; e += kWmmaThreads) {
+                            const int rl = e / kChunks, r = 32 * qtr + rl, c = e % kChunks * 8;
+                            if (r >= rows || c >= rows_w) continue;  // rows_w % 8 == 0: whole chunks only
+                            *reinterpret_cast<uint4 *>(pb + ooff[r] + n0 + c) =
+                                *reinterpret_cast<const uint4 *>(wsm + rl * kOutLd + c);
+                        }
+                        __syncthreads();  // the next quarter overwrites the staged rows
                     }
-                    __syncthreads();
-                    for (int e = (int)threadIdx.x; e < 32 * kChunks; e += kWmmaThreads) {
-                        const int rl = e / kChunks, r = 32 * qtr + rl, c = e % kChunks * 8;
-                        if (r >= rows || c >= rows_w) continue;  // rows_w % 8 == 0: whole chunks only
-                        *reinterpret_cast<uint4 *>(pb + ooff[r] + n0 + c) =
-                            *reinterpret_cast<const uint4 *>(wsm + rl * kOutLd + c);
-                    }
-                    __syncthreads();  // the next quarter overwrites the staged rows
+                    return;
                 }
-                return;
+            }
+            if (!SPLITK2 || wm == 0) {
+#pragma unroll
+                for (int i = 0; i < TMA; ++i)
+#pragma unroll
+                    for (int j = 0; j < (SWI ? 2 : 4); ++j)
+#pragma unroll
+                        for (int v = 0; v < 8; ++v) {
+                            const int r = 16 * (2 * i + wm) + wmma_c_row(v);
+                            const int c = wn * (SWI ? 32 : 64) + 16 * j + (int)threadIdx.x % 16;
+                            if (r < rows && c < rows_w) {
+                                if constexpr (SWI) store_h<XH>(y, ooff[r] + n0 + c, silu_f32(acc[i][j][v]) * acc[i][j + 2][v]);
+                                else if (COMBINE) put_partial(partial, ooff[r] + n0 + c, acc[i][j][v], pbf16);
+                                else store(y, ooff[r] + n0 + c, acc[i][j][v]);
+                            }
+                        }
+            }
+        };
+        if (nt == 1) {
+            k_loop(std::integral_constant<int, 1>{}, std::true_type{});
+        } else {
+            switch ((nt + 1) / 2) {  // uniform per block: the busier wave row's tiles
+                case 1: k_loop(std::integral_constant<int, 1>{}, std::false_type{}); break;
+                case 2: k_loop(std::integral_constant<int, 2>{}, std::false_type{}); break;
+                case 3: k_loop(std::integral_constant<int, 3>{}, std::false_type{}); break;
+                default: k_loop(std::integral_constant<int, 4>{}, std::false_type{}); break;
             }
         }
-#pragma unroll
-        for (int i = 0; i < TMA; ++i)
-#pragma unroll
-            for (int j = 0; j < (SWI ? 2 : 4); ++j)
-#pragma unroll
-                for (int v = 0; v < 8; ++v) {
-                    const int r = 16 * (2 * i + wm) + wmma_c_row(v);
-                    const int c = wn * (SWI ? 32 : 64) + 16 * j + (int)threadIdx.x % 16;
-                    if (r < rows && c < rows_w) {
-                        if constexpr (SWI) store_h<XH>(y, ooff[r] + n0 + c, silu_f32(acc[i][j][v]) * acc[i][j + 2][v]);
-                        else if (COMBINE) put_partial(partial, ooff[r] + n0 + c, acc[i][j][v], pbf16);
-                        else store(y, ooff[r] + n0 + c, acc[i][j][v]);
-                    }
-                }
-    };
-    switch ((nt + 1) / 2) {  // uniform per block: the busier wave row's tiles
-        case 1: k_loop(std::integral_constant<int, 1>{}); break;
-        case 2: k_loop(std::integral_constant<int, 2>{}); break;
-        case 3: k_loop(std::integral_constant<int, 3>{}); break;
-        default: k_loop(std::integral_constant<int, 4>{}); break;
-    }
 }
 
 // Split-K as linear_q4 (each wave ~2048 codes of a row): K = 2560 and 640 give 1.
@@ -899,8 +957,8 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
     if (math == MoeMath::WmmaF16Wide256) {
         STRIX_CHECK(w.K % 32 == 0, "moe grouped (WMMA F16 wide256): K = ", w.K, ", expected a multiple of 32 (its K step)");
         STRIX_CHECK(device_warp_size(kWmmaThreads) == 32, "moe grouped (WMMA F16 wide256): needs wave32 (gfx11 WMMA)");
-        static_assert(kWideMinMGather == kWideMinMCombine, "hybrid MoE requires matching thresholds");
-        const bool use_hybrid = E >= 512 && M >= kWideMinMGather;
+        // Single-pass monotonic eid-ordered launch over xtile: adjacent full (128) and tail (<128) tiles
+        // of the same expert reuse ~1.5 MiB weights directly from hot 32 MiB MALL without a second DRAM pass.
         const RouteLayout rl = route_layout(M, A, E);
         const int64_t tiles = rl.XTmax;
         STRIX_CHECK(tiles <= 65535, "moe grouped (WMMA F16 wide256): ", tiles, " tile slots exceed the grid");
@@ -910,19 +968,9 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
         auto go = [&](auto p16_c) {
             constexpr bool P16 = decltype(p16_c)::value;
             switch (w.G) {
-                case 32: grouped_wmma_f16_wide256_kernel<T, 32, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, use_hybrid); break;
-                case 64: grouped_wmma_f16_wide256_kernel<T, 64, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, use_hybrid); break;
-                default: grouped_wmma_f16_wide256_kernel<T, 128, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, use_hybrid); break;
-            }
-            if (use_hybrid) {
-                const int64_t per_block_w = SWI ? kWmmaBN / 2 : kWmmaBN;
-                const int64_t w_tiles_cap = rl.WTmax < (E + 1) ? rl.WTmax : (E + 1);
-                dim3 grid_w((unsigned)((cols + per_block_w - 1) / per_block_w), (unsigned)w_tiles_cap);
-                switch (w.G) {
-                    case 32: grouped_wmma_f16_kernel<T, 32, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, true); break;
-                    case 64: grouped_wmma_f16_kernel<T, 64, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, true); break;
-                    default: grouped_wmma_f16_kernel<T, 128, COMBINE, RW, SWI, XH, BITS, P16><<<grid_w, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, true); break;
-                }
+                case 32: grouped_wmma_f16_wide256_kernel<T, 32, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false); break;
+                case 64: grouped_wmma_f16_wide256_kernel<T, 64, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false); break;
+                default: grouped_wmma_f16_wide256_kernel<T, 128, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false); break;
             }
         };
         if (p16) go(std::true_type{});
