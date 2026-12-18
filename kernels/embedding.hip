@@ -227,46 +227,4 @@ void report_embedding_error(const EmbeddingError &e, int64_t vocab) {
                 ") - that row was zeroed (lowest bad position shown)");
 }
 
-template <typename T>
-__global__ void __launch_bounds__(kThreads)
-    embedding_scalar_kernel(int32_t id, const uint16_t *table, int64_t vocab, int64_t d, T *out, EmbeddingError *err) {
-    if (id < 0 || id >= vocab) {
-        if (threadIdx.x == 0) err->packed = static_cast<unsigned long long>(static_cast<uint32_t>(id));
-        for (int64_t j = threadIdx.x; j < d; j += blockDim.x) out[j] = T(0);
-        return;
-    }
-    if (threadIdx.x == 0) err->packed = kNoError;
-    const uint16_t *row = table + (int64_t)id * d;
-    for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
-        if constexpr (sizeof(T) == 2) out[j] = row[j];
-        else out[j] = bf16_bits_to_f32(row[j]);
-    }
-}
-
-template <typename T>
-__global__ void __launch_bounds__(kThreads)
-    embedding_q8_scalar_kernel(int32_t id, const uint8_t *table_q, const uint16_t *table_scale,
-                               const uint16_t *table_minv, int64_t vocab, int64_t d, int64_t G, T *out,
-                               EmbeddingError *err) {
-    if (id < 0 || id >= vocab) {
-        if (threadIdx.x == 0) err->packed = static_cast<unsigned long long>(static_cast<uint32_t>(id));
-        for (int64_t j = threadIdx.x; j < d; j += blockDim.x) out[j] = T(0);
-        return;
-    }
-    if (threadIdx.x == 0) err->packed = kNoError;
-    const int64_t gpr = d / G;
-    const uint8_t *q_row = table_q + (int64_t)id * d;
-    const uint16_t *scale_row = table_scale + (int64_t)id * gpr;
-    const uint16_t *min_row = table_minv + (int64_t)id * gpr;
-
-    for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
-        const int64_t g = j / G;
-        const float s = bf16_bits_to_f32(scale_row[g]);
-        const float m = bf16_bits_to_f32(min_row[g]);
-        const float v = (float)q_row[j] * s + m;
-        if constexpr (sizeof(T) == 2) out[j] = f32_to_bf16_bits(v);
-        else out[j] = v;
-    }
-}
-
 }  // namespace strix::kernels

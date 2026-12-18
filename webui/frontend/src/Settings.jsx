@@ -747,13 +747,14 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
           .filter((g) => g.options.length)
       : schema.groups;
   const visibleSchema = schema ? { ...schema, groups: visibleGroups } : schema;
+  const effGroup = group < visibleGroups.length ? group : 0;
   const sections = !visibleSchema
     ? []
     : needle
       ? visibleGroups
           .map((g) => ({ ...g, options: g.options.filter((o) => `${o.name} ${o.help}`.toLowerCase().includes(needle)) }))
           .filter((g) => g.options.length)
-      : [visibleGroups[group] ?? visibleGroups[0]].filter(Boolean);
+      : [visibleGroups[effGroup]].filter(Boolean);
 
   return (
     <Box sx={{ display: visible ? 'flex' : 'none', flexDirection: 'column', flex: 1 }}>
@@ -818,7 +819,7 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', lg: '248px minmax(0, 1fr)' }, gap: 2 }}>
           <Groups
             schema={visibleSchema}
-            group={group}
+            group={effGroup}
             changes={changes}
             query={needle}
             onPick={(i) => {

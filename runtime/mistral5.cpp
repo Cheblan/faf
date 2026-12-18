@@ -49,7 +49,7 @@ struct Mistral5StateHeader {
     uint32_t kv_q8 = 0;
 };
 
-constexpr int64_t kKv8StageMaxRows = 32768;
+constexpr int64_t kKv8StageMaxRows = 262144;
 
 void host_copy_m5(uint8_t *&cur, const void *dev, size_t bytes, bool to_host, hipStream_t stream, const char *what) {
     if (!bytes) return;
@@ -243,7 +243,7 @@ Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allo
     }
 
     // Repack Q8 body projections to Panel16 for faster decode.
-    // Keep lm_head_ RowMajor (for draft2s & Act-PCA build) and mtp_.block.attn_qkv RowMajor (for slice_rows KV catch-up).
+    // Keep lm_head_ RowMajor (for draft2s & Act-PCA build).
     std::vector<QWeightView *> p16_list;
     for (auto &b : blocks_) {
         p16_list.push_back(&b.gdp_in_proj);
@@ -260,6 +260,7 @@ Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allo
     }
     if (has_mtp_) {
         p16_list.push_back(&mtp_.mtp_linear);
+        p16_list.push_back(&mtp_.block.attn_qkv);
         p16_list.push_back(&mtp_.block.attn_wo);
         p16_list.push_back(&mtp_.block.idx_wq_b);
         p16_list.push_back(&mtp_.block.moe_down_proj);
@@ -411,7 +412,9 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
         for (int d = 0; d < dm.n_dsa; ++d) {
             verify_dsa_kv_.push_back(alloc_act(v_rows * 2 * dm.kv_dim(), "v_dsa_kv"));
         }
-        kv8_stage_ = alloc_act(2 * kKv8StageMaxRows * dm.kv_dim(), "kv8_stage");
+        if (model_.act() == Act::BF16) {
+            kv8_stage_ = alloc_act(2 * kKv8StageMaxRows * dm.kv_dim(), "kv8_stage");
+        }
         kv8_err_ = DeviceBuffer<uint32_t>(static_cast<size_t>(dm.n_dsa * 3), "kv8_err");
         STRIX_HIP_CHECK(hipMemsetAsync(kv8_err_.get(), 0, kv8_err_.size() * sizeof(uint32_t), stream_), "kv8_err zero");
     }
@@ -1027,7 +1030,8 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
         kv.block_table = bt;
         kv.page_stride = page_stride;
         const int64_t exact_rows = kv8_exact_from(pos0 + T - 1);
-        if (act == Act::BF16 && T >= 32 && exact_rows > 0 && exact_rows <= kKv8StageMaxRows) {
+        if (act == Act::BF16 && T >= 32 && exact_rows > 0 && exact_rows <= kKv8StageMaxRows &&
+            (exact_rows <= 32768 || exact_rows <= T * 512)) {
             auto *k_stage = reinterpret_cast<uint16_t *>(kv8_stage_.get());
             auto *v_stage = k_stage + static_cast<size_t>(kKv8StageMaxRows * kv_dim);
             kv8_dequant(kv.store, runtime::kKvPageSize, kv_dim, /*r0=*/0, /*r1=*/exact_rows, k_stage, v_stage, act,
@@ -1586,12 +1590,8 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                                                        hipMemcpyDeviceToDevice, stream_),
                                         "mtp catchup h_post");
                     }
-                    rmsnorm_standard(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_emb_batch_.get(), cn, dm.d, dm.norm_eps,
-                                     act, stream_);
-                    rmsnorm_standard(mtp_h_batch_.get(), mtp.mtp_norm_h, mtp_h_batch_.get(), cn, dm.d, dm.norm_eps, act,
-                                     stream_);
-                    concat_last_dim(mtp_emb_batch_.get(), mtp_h_batch_.get(), mtp_cat_batch_.get(), cn, dm.d, act,
-                                    stream_);
+                    rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_h_batch_.get(), mtp.mtp_norm_h,
+                                        mtp_cat_batch_.get(), cn, dm.d, dm.norm_eps, act, stream_);
                     run_linear(mtp_cat_batch_.get(), mtp.mtp_linear, mtp_h_batch_.get(), cn, act);
                     rmsnorm_standard(mtp_h_batch_.get(), mtp.block.attn_norm, mtp_h_batch_.get(), cn, dm.d, dm.norm_eps,
                                      act, stream_);

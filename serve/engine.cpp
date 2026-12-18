@@ -186,6 +186,7 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
       im_start_(tok.is_tekken() ? tok.id_of("[INST]") : tok.id_of("<|im_start|>")),
       im_end_(tok.is_tekken() ? tok.id_of("</s>") : tok.id_of("<|im_end|>")),
       eot_(tok.is_tekken() ? tok.id_of("</s>") : tok.id_of("<|endoftext|>")),
+      think_start_(tok.is_tekken() ? tok.id_of("[THINK]") : -1),
       think_end_(tok.is_tekken() ? tok.id_of("[/THINK]") : tok.id_of("</think>")),
       masker_(tok, backend.logits_row()),
       thinking_stop_(tok.is_tekken()
@@ -1330,16 +1331,32 @@ void Engine::run(Job &job, Slot &sl) {
         // before it), and - for the disk cache - the second <|im_start|> overall (the end of the system
         // prompt, shared by every conversation that has it), unless the disk already holds that prefix.
         int64_t cut = -1, ustart = -1, sys = -1;
-        for (int64_t k = P - 1; k > 0; --k)
-            if (prompt[(size_t)k] == im_start_) {
-                if (cut < 0) cut = k;
-                else if (ustart < 0) ustart = k;
-                sys = k;
-            }
-        // A prompt without <|im_start|> (a raw /v1/completions prompt): the turn point is the prompt's end, so a
-        // next request that extends it - a benchmark priming a context, then adding to it - resumes there instead of
-        // prefilling the primed part again. Chat prompts always have one; nothing changes for them.
-        if (cut < 0) cut = P;
+        if (tok_.is_tekken()) {
+            // Tekken v15 has no <|im_start|> before assistant replies (only [INST] on user turns and
+            // [TOOL_RESULTS] on tool turns). The reply starts at P - or P - 2 when non-thinking appended
+            // [THINK][/THINK], which render_chat_mistral5 omits in history when reasoning is empty.
+            cut = (P > 2 && prompt[(size_t)(P - 2)] == think_start_ && prompt[(size_t)(P - 1)] == think_end_)
+                      ? P - 2
+                      : P;
+            // First [INST] (k > 0) ends the shared system/tools/settings prefix; last [INST] starts the
+            // last user message (equal to sys on turn 1, so ust > sys holds from turn 2 on).
+            for (int64_t k = P - 1; k > 0; --k)
+                if (prompt[(size_t)k] == im_start_) {
+                    if (ustart < 0) ustart = k;
+                    sys = k;
+                }
+        } else {
+            for (int64_t k = P - 1; k > 0; --k)
+                if (prompt[(size_t)k] == im_start_) {
+                    if (cut < 0) cut = k;
+                    else if (ustart < 0) ustart = k;
+                    sys = k;
+                }
+            // A prompt without <|im_start|> (a raw /v1/completions prompt): the turn point is the prompt's end, so a
+            // next request that extends it - a benchmark priming a context, then adding to it - resumes there instead of
+            // prefilling the primed part again. Chat prompts always have one; nothing changes for them.
+            if (cut < 0) cut = P;
+        }
         const bool save_sys = cache_ && sys > start && sys < cut && !cache_->contains(prompt.data(), sys);
         // The user-turn checkpoint: only for user turns, only past the system prefix (the first user message's
         // start is the system entry) and not behind the resume point (then it was saved by an earlier request).
@@ -1409,6 +1426,8 @@ void Engine::run(Job &job, Slot &sl) {
         const double t_prefill = now_s();
         const auto progress = [&](int64_t pos) { sink.on_prefill({P, start, pos, (now_s() - t_prefill) * 1e3}); };
         progress(start);
+        if (start == cut)  // resumed exactly at the reply start (e.g. Tekken non-thinking P - 2): keep kTurnSlot pinned
+            sl.be->save_snapshot(LmBackend::kTurnSlot);
         if (start == ust)  // resumed exactly at the user turn: its start state is the live state right now
             sl.be->save_snapshot(LmBackend::kUserSlot);
         for (int64_t pos = start; pos < P;) {
