@@ -932,6 +932,37 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.thinking_cap_grace = settings.integer("thinking-cap-grace");
 
     const WeightPlacement placement = parse_weight_placement(settings.text("placement"), "placement");
+    const bool want_vision = settings.on("vision");
+    std::string vision_weights;
+    if (want_vision) {
+        const auto w_dir = std::filesystem::path(weights).parent_path();
+        const std::string cand = (w_dir / "vision.faf").string();
+        if (std::filesystem::is_regular_file(cand)) {
+            vision_weights = cand;
+        } else if (settings.setting("vision").source != "default") {
+            STRIX_FAIL("fastasfuck_server: vision = on but ", cand, " is missing");
+        } else {
+            slog(LogLevel::Warning, "startup: %s not found; falling back to vision = off", cand.c_str());
+        }
+    }
+    std::optional<vision::ServedVision> served_vision;
+    if (!vision_weights.empty()) {
+        vision::ServedVision sv;
+        sv.cfg = vision::PreprocConfig::pixtral_default();
+        sv.vision_weights = vision_weights;
+        FafFile vf(vision_weights);
+        auto meta_i32 = [&](const char *k, int32_t def) -> int32_t {
+            auto it = vf.meta().find(k);
+            return it == vf.meta().end() ? def : std::stoi(it->second);
+        };
+        sv.image_token_id = meta_i32("image_token_id", 10);
+        sv.image_break_token_id = meta_i32("image_break_token_id", 12);
+        sv.image_end_token_id = meta_i32("image_end_token_id", 13);
+        served_vision = std::move(sv);
+    }
+    cfg.vision_preprocess_limit = settings.integer("vision-preprocess-limit");
+    cfg.vision = served_vision ? &*served_vision : nullptr;
+
     const bool use_mtp = settings.on("mtp");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
     const bool lm_head_2stage = settings.on("lm-head-2stage");
@@ -940,7 +971,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
-    Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, placement);
+    Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, placement, vision_weights);
 
     std::vector<int32_t> compact_ids;
     int64_t eu_ascii_boundary = 0;
@@ -1132,10 +1163,10 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     slog(LogLevel::Info, "startup: model %s: mistral5 (%s), %lld blocks, %.1f GiB loaded in %.1f s (%s)",
          cfg.model_id.c_str(), pack.c_str(), (long long)model.dims().n_blocks,
          (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
-    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s",
+    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s, vision %s",
          (use_mtp && model.has_mtp()) ? "on" : "off", model.has_draft_head_2s() ? "on" : "off",
          model.has_lm_head_2s() ? "on" : "off", eng_opts.suffix_draft ? "on" : "off",
-         cfg.thinking_default ? "on" : "off");
+         cfg.thinking_default ? "on" : "off", model.has_vision() ? "on" : "off");
     slog(LogLevel::Info, "startup: serving %s on %s:%d", cfg.model_id.c_str(), cfg.host.c_str(), port);
     server.serve();
     g_server = nullptr;

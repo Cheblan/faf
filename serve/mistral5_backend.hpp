@@ -50,6 +50,17 @@ public:
     LogitRows forward_rows(int seq, const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
                            const LogitMasks *masks = nullptr) override;
 
+    bool has_vision() const override { return model_.has_vision(); }
+    LogitRows forward_image_prefill(const std::vector<int32_t> &ids, const PrefillImage &image,
+                                    const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
+                                    int64_t n_valid, const LogitMasks *masks = nullptr) override {
+        return forward_image_prefill(0, ids, image, pos3, n_logits, cands, n_valid, masks);
+    }
+    LogitRows forward_image_prefill(int seq, const std::vector<int32_t> &ids, const PrefillImage &image,
+                                    const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
+                                    int64_t n_valid, const LogitMasks *masks = nullptr) override;
+    BackendStats backend_stats() const override;
+
     bool has_mtp() const override { return mtp_; }
     float mtp_draft_step_ms() const override { return 1.0f; }
     float mtp_draft_extra_ms(int64_t pos) const override;

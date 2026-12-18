@@ -7,6 +7,8 @@
 #include "serve/mistral5_backend.hpp"
 #include "serve/output_parser.hpp"
 #include "serve/tokenizer.hpp"
+#include "serve/vision_preprocess.hpp"
+#include "serve/vision_request.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -238,6 +240,56 @@ int main(int argc, char **argv) {
             }
             STRIX_CHECK(stopped, "cfg_.stop did not trigger inside Phase::Call");
             std::printf("[PASS] OutputParser Tekken truncated finish + Phase::Call stop\n");
+        }
+
+        // 6. Pixtral vision template + expand_image_pads_pixtral + plan_vision_prompt
+        {
+            const int32_t img_id = tok.id_of("[IMG]");
+            const int32_t brk_id = tok.id_of("[IMG_BREAK]");
+            const int32_t end_id = tok.id_of("[IMG_END]");
+            STRIX_CHECK(img_id == 10 && brk_id == 12 && end_id == 13,
+                        "unexpected Tekken image IDs: ", img_id, "/", brk_id, "/", end_id);
+
+            json::Value msgs = json::Value::parse(
+                R"([{"role":"user","content":[{"type":"text","text":"Look: "},{"type":"image","image":""}]}])");
+            ChatTemplateOptions opt;
+            opt.variant = ChatTemplate::Mistral5;
+            opt.enable_thinking = true;
+            std::vector<std::pair<size_t, size_t>> spans;
+            const std::string rendered = render_chat(msgs, nullptr, opt, &spans, /*vision=*/true);
+            STRIX_CHECK(rendered.find("[IMG]") != std::string::npos, "render_chat_mistral5 must emit [IMG]");
+            STRIX_CHECK(rendered.find("<|image_pad|>") == std::string::npos,
+                        "render_chat_mistral5 must not emit Qwen <|image_pad|>");
+
+            const std::vector<int32_t> raw_ids = tok.encode(rendered, spans);
+            // 60x40 image under Pixtral: h_tok = (40-1)/28 + 1 = 2, w_tok = (60-1)/28 + 1 = 3 -> grid 4x6
+            const auto cfg = vision::PreprocConfig::pixtral_default();
+            const auto rt = vision::smart_resize(40, 60, cfg);
+            STRIX_CHECK(rt.grid_h == 4 && rt.grid_w == 6, "pixtral smart_resize 40x60 mismatch");
+
+            const auto exp_ids = vision::expand_image_pads_pixtral(raw_ids, img_id, brk_id, end_id, {{2, 3}});
+            // Verify exact sequence: [..., IMG, IMG, IMG, IMG_BREAK, IMG, IMG, IMG, IMG_END, ...]
+            size_t img_start = 0;
+            while (img_start < exp_ids.size() && exp_ids[img_start] != img_id) ++img_start;
+            STRIX_CHECK(img_start + 8 <= exp_ids.size(), "expanded [IMG] block missing");
+            const std::vector<int32_t> expected_block = {10, 10, 10, 12, 10, 10, 10, 13};
+            for (size_t i = 0; i < expected_block.size(); ++i) {
+                STRIX_CHECK(exp_ids[img_start + i] == expected_block[i], "Pixtral block token mismatch at ", i);
+            }
+
+            std::vector<vision::ServedImage> imgs(1);
+            imgs[0].prefill.grid_t = 1;
+            imgs[0].prefill.grid_h = 4;
+            imgs[0].prefill.grid_w = 6;
+            imgs[0].merged_tokens = 6;
+            imgs[0].merge = 2;
+            imgs[0].digest = 0x123456789abcdef0ull;
+            const auto plan = vision::plan_vision_prompt(exp_ids, imgs, cfg, img_id, 1048576, brk_id, end_id);
+            STRIX_CHECK(imgs[0].row_start == static_cast<int64_t>(img_start) && imgs[0].rows == 8,
+                        "plan_vision_prompt Pixtral span mismatch");
+            STRIX_CHECK(plan.pos3.size() == exp_ids.size() * 3, "plan.pos3 size mismatch");
+            STRIX_CHECK(plan.cache_prompt.size() == exp_ids.size(), "plan.cache_prompt size mismatch");
+            std::printf("[PASS] Pixtral Tekken template + expand_image_pads_pixtral + plan_vision_prompt\n");
         }
 
         std::printf("ALL MISTRAL 5 SERVE TESTS PASSED!\n");

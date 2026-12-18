@@ -27,6 +27,12 @@
 
 namespace strix {
 
+// One preprocessed image for a vision forward: host pixel_values + patch grid.
+struct ImageInput {
+    std::vector<float> pixel_values;  // host FP32, grid_t * grid_h * grid_w rows
+    int64_t grid_t = 0, grid_h = 0, grid_w = 0;
+};
+
 // Everything vision_config implies that the tower code needs, checked against the file's shapes.
 struct VisionTowerDims {
     int64_t depth = 0;      // ViT blocks
@@ -120,6 +126,77 @@ struct VisionScratchBuffers {
     TowerScratch scratch() const {
         return {pv.get(), x.get(), ln.get(), proj.get(), qkv.get(), mlp.get(), merg.get(),
                 idx.get(), w.get(), merged.get()};
+    }
+};
+
+struct PixtralTowerDims {
+    int64_t hidden = 0, inter = 0, heads = 0, depth = 0, patch_in = 0, merge = 2, out_hidden = 0;
+    float rope_theta = 10000.0f;
+    int64_t head_dim() const { return heads > 0 ? hidden / heads : 0; }
+};
+
+struct PixtralTowerScratchBytes {
+    int64_t patch_in = 0, hidden = 0, mlp = 0, merg = 0, adapter_in = 0, merged = 0;
+};
+
+struct PixtralTowerScratch {
+    void *pixel_values = nullptr;
+    void *x = nullptr;
+    void *ln = nullptr;
+    void *q = nullptr;
+    void *k = nullptr;
+    void *v = nullptr;
+    void *attn_out = nullptr;
+    void *mlp1 = nullptr;
+    void *mlp3 = nullptr;
+    void *merg = nullptr;
+    void *adapter_in = nullptr;
+    void *adapter_mid = nullptr;
+    void *merged = nullptr;
+};
+
+class PixtralVisionTower {
+public:
+    explicit PixtralVisionTower(const std::string &path, kernels::Act act = kernels::Act::BF16,
+                                int64_t expected_out_dim = 0);
+
+    const PixtralTowerDims &dims() const { return dims_; }
+    kernels::Act act() const { return act_; }
+    const std::string &path() const { return path_; }
+
+    PixtralTowerScratchBytes scratch_bytes(int64_t grid_h, int64_t grid_w) const;
+    void forward(int64_t grid_h, int64_t grid_w, const PixtralTowerScratch &scratch, hipStream_t stream) const;
+
+private:
+    struct PerBlock {
+        const uint16_t *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;
+        const uint16_t *w1 = nullptr, *w3 = nullptr, *w2 = nullptr;
+        const float *norm1_g = nullptr, *norm2_g = nullptr;
+    };
+    float *upload_wide(const std::string &name, int64_t n);
+
+    std::string path_;
+    std::unique_ptr<FafDevice> w_;
+    kernels::Act act_;
+    PixtralTowerDims dims_;
+    const uint16_t *patch_w_ = nullptr;
+    const float *ln_pre_g_ = nullptr;
+    std::vector<PerBlock> blocks_;
+    const float *pre_mm_g_ = nullptr;
+    const uint16_t *merger_w_ = nullptr;
+    const uint16_t *adapter_in_w_ = nullptr, *adapter_out_w_ = nullptr;
+    std::vector<DeviceBuffer<float>> widened_;
+};
+
+struct PixtralVisionScratch {
+    DeviceBuffer<uint8_t> pv, x, ln, q, k, v, attn_out, mlp1, mlp3, merg, adapter_in, adapter_mid, merged;
+    DeviceBuffer<int32_t> rows;
+    int64_t patches = 0;
+
+    void ensure(const PixtralVisionTower &V, int64_t grid_h, int64_t grid_w, kernels::Act act);
+    PixtralTowerScratch scratch() const {
+        return {pv.get(), x.get(), ln.get(), q.get(), k.get(), v.get(), attn_out.get(),
+                mlp1.get(), mlp3.get(), merg.get(), adapter_in.get(), adapter_mid.get(), merged.get()};
     }
 };
 

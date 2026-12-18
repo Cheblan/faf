@@ -43,6 +43,10 @@ struct PreprocConfig {
     int64_t max_side = 65536;           // decode refuse: stb takes int dimensions; guard at their range
     int64_t max_decode_bytes = 512LL << 20;  // decoded RGB byte cap (a refused image costs nothing)
     ResizeFilter resize = ResizeFilter::BicubicAntialias;  // the resize filter (see ResizeFilter)
+    bool pixtral = false;               // Pixtral resize + row-major patch packing
+    int64_t max_image_size = 1540;      // Pixtral max side before factor rounding
+
+    static PreprocConfig pixtral_default();
 
     // The multiple both resize sides round to (the processor's factor: patch x merge = 32).
     int64_t factor() const { return patch_size * spatial_merge_size; }

@@ -284,9 +284,90 @@ std::vector<int32_t> expand_image_pads(const std::vector<int32_t> &prompt, int32
     return out;
 }
 
+std::vector<int32_t> expand_image_pads_pixtral(const std::vector<int32_t> &prompt, int32_t image_pad_id,
+                                               int32_t image_break_id, int32_t image_end_id,
+                                               const std::vector<std::pair<int64_t, int64_t>> &hw_tok_per_image) {
+    STRIX_CHECK(image_break_id >= 0 && image_end_id >= 0, "expand_image_pads_pixtral: invalid break/end IDs");
+    int64_t pads = 0;
+    for (const int32_t id : prompt) pads += id == image_pad_id;
+    STRIX_CHECK(pads == (int64_t)hw_tok_per_image.size(),
+                "expand_image_pads_pixtral: prompt carries ", pads, " [IMG] (", image_pad_id,
+                ") placeholders, request sent ", hw_tok_per_image.size(), " image(s)");
+    std::vector<int32_t> out;
+    out.reserve(prompt.size() + 1024);
+    size_t next = 0;
+    for (const int32_t id : prompt) {
+        if (id != image_pad_id) {
+            out.push_back(id);
+            continue;
+        }
+        const auto [h_tok, w_tok] = hw_tok_per_image[next++];
+        STRIX_CHECK(h_tok >= 1 && w_tok >= 1, "expand_image_pads_pixtral: image ", next, " grid ", h_tok, "x",
+                    w_tok, " must be >= 1x1");
+        for (int64_t r = 0; r < h_tok; ++r) {
+            out.insert(out.end(), (size_t)w_tok, image_pad_id);
+            out.push_back(r + 1 < h_tok ? image_break_id : image_end_id);
+        }
+    }
+    return out;
+}
+
 VisionPromptPlan plan_vision_prompt(const std::vector<int32_t> &prompt, std::vector<ServedImage> &images,
-                                    const PreprocConfig &cfg, int32_t image_pad_id, int64_t max_positions) {
+                                    const PreprocConfig &cfg, int32_t image_pad_id, int64_t max_positions,
+                                    int32_t image_break_id, int32_t image_end_id) {
     VisionPromptPlan plan;
+    if (cfg.pixtral) {
+        STRIX_CHECK(image_break_id >= 0 && image_end_id >= 0,
+                    "plan_vision_prompt: Pixtral requires image_break_id and image_end_id");
+        size_t next_img = 0;
+        for (int64_t r = 0; r < (int64_t)prompt.size();) {
+            if (prompt[(size_t)r] != image_pad_id) {
+                plan.cache_prompt.push_back(prompt[(size_t)r]);
+                ++r;
+                continue;
+            }
+            STRIX_CHECK(next_img < images.size(), "plan_vision_prompt: prompt has [IMG] beyond ",
+                        images.size(), " image(s)");
+            ServedImage &img = images[next_img++];
+            const int64_t m = img.merge > 0 ? img.merge : cfg.spatial_merge_size;
+            const int64_t h_tok = img.prefill.grid_h / m;
+            const int64_t w_tok = img.prefill.grid_w / m;
+            const int64_t span_len = (w_tok + 1) * h_tok;
+            STRIX_CHECK(r + span_len <= (int64_t)prompt.size(),
+                        "plan_vision_prompt: Pixtral image ", next_img, " span ", span_len,
+                        " overflows prompt size ", prompt.size());
+            int64_t idx = r;
+            for (int64_t rh = 0; rh < h_tok; ++rh) {
+                for (int64_t cw = 0; cw < w_tok; ++cw) {
+                    STRIX_CHECK(prompt[(size_t)idx++] == image_pad_id,
+                                "plan_vision_prompt: expected [IMG] in Pixtral image ", next_img);
+                }
+                const int32_t expected_sep = (rh + 1 < h_tok) ? image_break_id : image_end_id;
+                STRIX_CHECK(prompt[(size_t)idx++] == expected_sep,
+                            "plan_vision_prompt: expected [IMG_BREAK]/[IMG_END] in Pixtral image ", next_img);
+            }
+            img.row_start = r;
+            img.rows = span_len;
+            const int32_t a = pseudo_id(img.digest), b = pseudo_id(img.digest ^ 0x9e3779b97f4a7c15ull);
+            const int64_t half = (span_len + 1) / 2;
+            plan.cache_prompt.insert(plan.cache_prompt.end(), (size_t)half, a);
+            plan.cache_prompt.insert(plan.cache_prompt.end(), (size_t)(span_len - half), b);
+            plan.merged_rows_total += img.merged_tokens;
+            r += span_len;
+        }
+        STRIX_CHECK(next_img == images.size(), "plan_vision_prompt: ", images.size(), " image(s) sent, ",
+                    next_img, " found in prompt");
+        plan.pos3.reserve(prompt.size() * 3);
+        for (int64_t r = 0; r < static_cast<int64_t>(prompt.size()); ++r) {
+            plan.pos3.insert(plan.pos3.end(), {r, r, r});
+        }
+        plan.rope_positions_reached = (int64_t)prompt.size();
+        STRIX_CHECK(max_positions <= 0 || plan.rope_positions_reached <= max_positions,
+                    "plan_vision_prompt: prompt length ", plan.rope_positions_reached,
+                    " exceeds max_positions ", max_positions);
+        return plan;
+    }
+
     int64_t cur = 0;  // the walk's position (the design note's current_pos)
     size_t next_img = 0;
     for (int64_t r = 0; r < (int64_t)prompt.size();) {

@@ -176,10 +176,90 @@ std::string json_num_str(const json::Value &obj, const char *key) {
 
 }  // namespace
 
+Mistral5ConvertResult convert_mistral5_vision(const Mistral5ConvertOptions &opt, const json::Value &params) {
+    const auto *ve = params.find("vision_encoder");
+    STRIX_CHECK(ve && ve->is_object(), "convert_mistral5 --vision: missing vision_encoder in params.json");
+    const int64_t text_dim = params.find("dim")->as_int("dim");
+    const int64_t v_dim = ve->find("hidden_size")->as_int("vision_encoder.hidden_size");
+    const int64_t v_layers = ve->find("num_hidden_layers")->as_int("vision_encoder.num_hidden_layers");
+    const int64_t v_heads = ve->find("num_attention_heads")->as_int("vision_encoder.num_attention_heads");
+    const int64_t v_inter = ve->find("intermediate_size")->as_int("vision_encoder.intermediate_size");
+    const int64_t patch_size = ve->find("patch_size")->as_int("vision_encoder.patch_size");
+    const int64_t channels = ve->find("num_channels")->as_int("vision_encoder.num_channels");
+    const int64_t max_img = ve->find("max_image_size")->as_int("vision_encoder.max_image_size");
+    const int64_t merge = ve->find("spatial_merge_size")->as_int("vision_encoder.spatial_merge_size");
+    const int64_t patch_in = channels * patch_size * patch_size;
+
+    std::map<std::string, std::string> meta;
+    meta["kind"] = "vision";
+    meta["arch"] = "mistral5";
+    meta["layout"] = "bf16";
+    meta["dim"] = std::to_string(text_dim);
+    meta["vision_hidden"] = std::to_string(v_dim);
+    meta["vision_layers"] = std::to_string(v_layers);
+    meta["vision_heads"] = std::to_string(v_heads);
+    meta["vision_inter"] = std::to_string(v_inter);
+    meta["vision_patch_size"] = std::to_string(patch_size);
+    meta["vision_channels"] = std::to_string(channels);
+    meta["vision_max_image_size"] = std::to_string(max_img);
+    meta["vision_spatial_merge_size"] = std::to_string(merge);
+    meta["vision_rope_theta"] = json_num_str(*ve, "rope_theta");
+    meta["image_token_id"] = json_num_str(*ve, "image_token_id");
+    meta["image_break_token_id"] = json_num_str(*ve, "image_break_token_id");
+    meta["image_end_token_id"] = json_num_str(*ve, "image_end_token_id");
+
+    std::vector<FafTensor> faf_tensors;
+    std::vector<std::string> src_names;
+    auto add_bf16 = [&](const std::string &src, std::vector<int64_t> shape) {
+        FafTensor ft;
+        ft.name = src;
+        ft.encoding = FafEncoding::BF16;
+        ft.shape = std::move(shape);
+        ft.parts.push_back({src, 0, ft.shape[0]});
+        faf_tensors.push_back(std::move(ft));
+        src_names.push_back(src);
+    };
+
+    add_bf16("vision_encoder.patch_conv.weight", {v_dim, patch_in});
+    add_bf16("vision_encoder.ln_pre.weight", {v_dim});
+    for (int64_t l = 0; l < v_layers; ++l) {
+        const std::string lp = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+        add_bf16(lp + "attention_norm.weight", {v_dim});
+        add_bf16(lp + "attention.wq.weight", {v_dim, v_dim});
+        add_bf16(lp + "attention.wk.weight", {v_dim, v_dim});
+        add_bf16(lp + "attention.wv.weight", {v_dim, v_dim});
+        add_bf16(lp + "attention.wo.weight", {v_dim, v_dim});
+        add_bf16(lp + "ffn_norm.weight", {v_dim});
+        add_bf16(lp + "feed_forward.w1.weight", {v_inter, v_dim});
+        add_bf16(lp + "feed_forward.w2.weight", {v_dim, v_inter});
+        add_bf16(lp + "feed_forward.w3.weight", {v_inter, v_dim});
+    }
+    add_bf16("pre_mm_projector_norm.weight", {v_dim});
+    add_bf16("patch_merger.merging_layer.weight", {v_dim, v_dim * merge * merge});
+    add_bf16("vision_language_adapter.w_in.weight", {text_dim, v_dim});
+    add_bf16("vision_language_adapter.w_out.weight", {text_dim, text_dim});
+
+    CheckpointReader reader(opt.checkpoint_dir);
+    FafWriter writer(opt.out_path, std::move(meta), std::move(faf_tensors));
+    for (size_t i = 0; i < src_names.size(); ++i) {
+        const auto &se = reader.get(src_names[i]);
+        STRIX_CHECK(se.info->dtype == Dtype::BF16, "vision tensor '", src_names[i], "' expected BF16");
+        const int64_t expected = writer.tensors()[i].numel();
+        STRIX_CHECK(se.info->numel() == expected, "vision tensor '", src_names[i], "' numel mismatch");
+        const size_t bytes = static_cast<size_t>(expected) * 2;
+        writer.write(i, FafRole::Data, se.file->data(*se.info), bytes);
+        se.file->drop_pages(*se.info);
+    }
+    const uint64_t total_bytes = writer.file_bytes();
+    writer.finish();
+    return Mistral5ConvertResult{total_bytes, src_names.size()};
+}
+
 Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
     STRIX_CHECK(!opt.checkpoint_dir.empty() && !opt.out_path.empty(), "convert_mistral5: empty paths");
     const std::string params_text = read_text_file(opt.checkpoint_dir + "/params.json");
     const auto params = json::Value::parse(params_text);
+    if (opt.vision) return convert_mistral5_vision(opt, params);
 
     const std::string pattern = params.find("hybrid_layer_pattern")->as_string("hybrid_layer_pattern");
     const int64_t dim = params.find("dim")->as_int("dim");

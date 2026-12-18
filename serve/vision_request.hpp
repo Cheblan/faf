@@ -29,6 +29,8 @@ struct ServedVision {
     PreprocConfig cfg;
     std::string vision_weights;  // vision.faf ("" only before configure - a served engine has one)
     int32_t image_token_id = 0;  // config.json image_token_id (the template's image_pad row id)
+    int32_t image_break_token_id = -1;  // Pixtral [IMG_BREAK] (12); -1 for Qwen
+    int32_t image_end_token_id = -1;    // Pixtral [IMG_END] (13); -1 for Qwen
 };
 
 // Read the preprocessor values from <checkpoint>/preprocessor_config.json and <checkpoint>/config.json's
@@ -109,13 +111,20 @@ private:
 std::vector<ServedImage> prepare_images(std::vector<ParsedImage> parsed, const ServedVision &vision,
                                         DecodeMemo *memo = nullptr);
 VisionPromptPlan plan_vision_prompt(const std::vector<int32_t> &prompt, std::vector<ServedImage> &images,
-                                    const PreprocConfig &cfg, int32_t image_pad_id, int64_t max_positions);
+                                    const PreprocConfig &cfg, int32_t image_pad_id, int64_t max_positions,
+                                    int32_t image_break_id = -1, int32_t image_end_id = -1);
 
 // Token-level expansion: every image_pad occurrence (stream order) replaced by that image's merged_tokens
 // copies - the processor's contract. `merged_per_image` must
 // have exactly one entry per pad occurrence (expected vs found names both counts).
 std::vector<int32_t> expand_image_pads(const std::vector<int32_t> &prompt, int32_t image_pad_id,
                                        const std::vector<int64_t> &merged_per_image);
+
+// Pixtral token-level expansion: each image_pad_id replaced by h_tok rows of ([IMG] * w_tok + [IMG_BREAK]),
+// with the final [IMG_BREAK] replaced by [IMG_END].
+std::vector<int32_t> expand_image_pads_pixtral(const std::vector<int32_t> &prompt, int32_t image_pad_id,
+                                               int32_t image_break_id, int32_t image_end_id,
+                                               const std::vector<std::pair<int64_t, int64_t>> &hw_tok_per_image);
 
 // How many image preprocesses (decode -> resize -> pack, all on the requesting HTTP thread) may run at once.
 // Each one's worst case is a few hundred MB of transient host RAM - the per-image decode cap

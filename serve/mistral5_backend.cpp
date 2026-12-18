@@ -83,6 +83,41 @@ LogitRows Mistral5Backend::forward_rows(int seq, const std::vector<int32_t> &ids
     return candidate_rows(n_logits);
 }
 
+LogitRows Mistral5Backend::forward_image_prefill(int seq, const std::vector<int32_t> &ids, const PrefillImage &image,
+                                                 const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
+                                                 int64_t n_valid, const LogitMasks *masks) {
+    (void)pos3;
+    check_seq(seq, "forward_image_prefill");
+    STRIX_CHECK(model_.has_vision(), "Mistral5Backend::forward_image_prefill: loaded without vision.faf");
+    if (masks != nullptr) masks->check(n_logits, logits_row(), "Mistral5Backend::forward_image_prefill");
+    STRIX_CHECK(!image.prefill.pixel_values.empty(),
+                "Mistral5Backend::forward_image_prefill: empty pixel_values at row ", image.row_start);
+    ImageInput in;
+    in.pixel_values = image.prefill.pixel_values;
+    in.grid_t = image.prefill.grid_t;
+    in.grid_h = image.prefill.grid_h;
+    in.grid_w = image.prefill.grid_w;
+    if (!cands || n_logits == 0) {
+        LogitRows l = LogitRows::from_full(session_->forward_image(ids, in, n_logits, seq), logits_row());
+        if (masks != nullptr) apply_masks(l, *masks);
+        return l;
+    }
+    prepare_candidates(n_valid, masks, n_logits);
+    session_->forward_image(ids, in, n_logits, seq);
+    return candidate_rows(n_logits);
+}
+
+BackendStats Mistral5Backend::backend_stats() const {
+    BackendStats s;
+    const auto vs = session_->vision_stats();
+    s.vision_images = vs.images;
+    s.vision_patches = vs.patches;
+    s.vision_merged_tokens = vs.merged;
+    s.vision_tower_seconds = static_cast<double>(vs.total_ns) * 1e-9;
+    s.vision_tower_max_seconds = static_cast<double>(vs.max_ns) * 1e-9;
+    return s;
+}
+
 Top2 Mistral5Backend::forward_mtp_top2(int seq, int32_t token_id, int64_t step, float inv_T) {
     check_seq(seq, "forward_mtp_top2");
     const auto t = session_->forward_mtp_top2(seq, token_id, step, inv_T);
@@ -202,10 +237,11 @@ std::string Mistral5Backend::state_fingerprint() const {
     const auto &meta = f.meta();
     const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
     char buf[192];
-    const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s", pack.c_str(),
+    const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s%s", pack.c_str(),
                                 static_cast<unsigned long long>(wh), kernels::act_name(model_.act()),
                                 session_->kv_q8() ? "kv-q8" : "kv-bf16",
-                                static_cast<long long>(model_.dims().n_blocks), mtp_ ? " mtp" : "");
+                                static_cast<long long>(model_.dims().n_blocks), mtp_ ? " mtp" : "",
+                                model_.has_vision() ? " vis" : "");
     STRIX_CHECK(n > 0 && n < static_cast<int>(sizeof buf), "Mistral5Backend::state_fingerprint overflow");
     return buf;
 }
@@ -219,6 +255,7 @@ std::string Mistral5Backend::describe() const {
     if (mtp_ && model_.has_draft_head_2s()) s += ", 2s-pca";
     if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
     if (model_.has_lm_head_2s()) s += ", lm_head_2s";
+    if (model_.has_vision()) s += ", vision";
     s += ")";
     return s;
 }

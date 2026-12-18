@@ -69,4 +69,24 @@ void vision_merge_regroup(const void *in, void *out, int64_t rows, int64_t d, in
 void vision_embedding_scatter(void *x, const int32_t *row_dev, int64_t rows, const void *merged, int64_t d,
                               int64_t total_rows, int64_t copies, int64_t out_ts, Act act, hipStream_t stream);
 
+// Elementwise SwiGLU product for separate gate/up buffers: out[i] = silu(gate[i]) * up[i].
+void vision_silu_mul(const void *gate, const void *up, void *out, int64_t n, Act act, hipStream_t stream);
+
+// Pixtral patch convolution (no bias, K = patch_in e.g. 588): out[p, o] = sum_k pixels[p, k] * w[o, k].
+void pixtral_patch_embed(const void *pixels, const uint16_t *w, void *out, int64_t n_patches, int64_t out_d,
+                         int64_t patch_in, Act act, hipStream_t stream);
+
+// Pixtral axial 2D RoPE in-place on separate q and k [n_patches, heads * hd] (row-major grid_h x grid_w).
+void pixtral_rope_qk(void *q, void *k, int64_t n_patches, int64_t heads, int64_t hd, int64_t grid_h, int64_t grid_w,
+                     float theta, Act act, hipStream_t stream);
+
+// Pixtral non-causal bidirectional attention (online softmax, hd=128, separate q/k/v [n, heads * hd]).
+void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out, int64_t n, int64_t heads, int64_t hd,
+                         Act act, hipStream_t stream);
+
+// Pixtral channel-major F.unfold spatial merger:
+// out[bh * (grid_w/merge) + bw, c * merge*merge + dh * merge + dw] = in[(bh*merge+dh)*grid_w + bw*merge+dw, c].
+void pixtral_patch_merger_unfold(const void *in, void *out, int64_t grid_h, int64_t grid_w, int64_t d, int64_t merge,
+                                 Act act, hipStream_t stream);
+
 }  // namespace strix::kernels

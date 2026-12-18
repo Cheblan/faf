@@ -1,5 +1,6 @@
 #include "runtime/mistral5.hpp"
 
+#include "common/bf16.hpp"
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "kernels/attention_mqa.hpp"
@@ -22,10 +23,12 @@
 #include "kernels/mtp_pick.hpp"
 #include "kernels/norm.hpp"
 #include "kernels/residual.hpp"
+#include "kernels/vision.hpp"
 #include "kernels/wide_residual.hpp"
 #include "runtime/head_build.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -80,7 +83,7 @@ float meta_f32(const FafFile &f, const char *key) {
 }  // namespace
 
 Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allow_truncated,
-                             WeightPlacement placement)
+                             WeightPlacement placement, const std::string &vision_path)
     : act_(act) {
     w_ = std::make_unique<FafDevice>(weights_path, 8, placement);
     const FafFile &f = w_->file();
@@ -120,6 +123,12 @@ Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allo
 
     dims_.num_res = meta_i64(f, "wide_residual_num_residuals");
     dims_.max_forget = meta_f32(f, "wide_residual_max_forget");
+    if (!vision_path.empty()) {
+        vision_ = std::make_unique<PixtralVisionTower>(vision_path, act_, dims_.d);
+        FafFile vf(vision_path);
+        auto it = vf.meta().find("image_token_id");
+        if (it != vf.meta().end()) image_token_id_ = std::stoi(it->second);
+    }
 
     const std::string &pat = dims_.hybrid_layer_pattern;
     for (size_t i = 0; i < pat.size() && static_cast<int64_t>(dims_.blocks.size()) < dims_.n_blocks;) {
@@ -1255,6 +1264,11 @@ std::vector<float> Mistral5Session::forward(const std::vector<int32_t> &ids, int
     return forward_impl(ids, n_logits, seq, /*save_verify=*/false);
 }
 
+std::vector<float> Mistral5Session::forward_image(const std::vector<int32_t> &ids, const ImageInput &image,
+                                                  int64_t n_logits, int seq) {
+    return forward_impl(ids, n_logits, seq, /*save_verify=*/false, &image);
+}
+
 std::vector<float> Mistral5Session::forward_verify(const std::vector<int32_t> &ids, int64_t n_logits, int seq) {
     SeqState &st = seqs_.at(static_cast<size_t>(seq));
     STRIX_CHECK(!st.verify_pending, "Mistral5Session::forward_verify: already pending on seq ", seq);
@@ -1364,7 +1378,7 @@ void Mistral5Session::drop_verify(int seq) {
 }
 
 std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq,
-                                                 bool save_verify) {
+                                                 bool save_verify, const ImageInput *image) {
     const int64_t T = static_cast<int64_t>(ids.size());
     SeqState &st = seqs_.at(static_cast<size_t>(seq));
     STRIX_CHECK(T > 0 && T <= max_chunk_, "Mistral5Session::forward: invalid T=", T);
@@ -1383,6 +1397,51 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                     "ids h2d");
     reset_embedding_error(emb_err_.get(), stream_);
     run_embedding_lookup(ids_dev_.get(), T, streams_.get(), dm.num_res, dm.num_res * dm.d);
+
+    std::vector<int32_t> img_rows;
+    if (image != nullptr) {
+        STRIX_CHECK(model_.has_vision(), "Mistral5Session::forward_image: model loaded without vision.faf");
+        const PixtralVisionTower &V = model_.vision();
+        const int64_t m = V.dims().merge;
+        const int64_t n_patches = image->grid_h * image->grid_w;
+        const int64_t expected_merged = (image->grid_h / m) * (image->grid_w / m);
+        const int32_t img_id = model_.image_token_id();
+        for (int64_t t = 0; t < T; ++t) {
+            if (ids[static_cast<size_t>(t)] == img_id) img_rows.push_back(static_cast<int32_t>(t));
+        }
+        STRIX_CHECK(static_cast<int64_t>(img_rows.size()) == expected_merged,
+                    "Mistral5Session::forward_image: expected ", expected_merged, " [IMG] tokens, found ",
+                    img_rows.size());
+        STRIX_CHECK(static_cast<int64_t>(image->pixel_values.size()) == n_patches * V.dims().patch_in,
+                    "Mistral5Session::forward_image: pixel_values size mismatch");
+
+        const auto t_start = std::chrono::steady_clock::now();
+        pixtral_scratch_.ensure(V, image->grid_h, image->grid_w, act);
+        std::vector<uint16_t> pv_bits(image->pixel_values.size());
+        for (size_t k = 0; k < image->pixel_values.size(); ++k) {
+            pv_bits[k] = f32_to_bf16_bits(image->pixel_values[k]);
+        }
+        STRIX_HIP_CHECK(hipMemcpyAsync(pixtral_scratch_.pv.get(), pv_bits.data(), pv_bits.size() * 2,
+                                       hipMemcpyHostToDevice, stream_),
+                        "pixtral pv h2d");
+        STRIX_HIP_CHECK(hipMemcpyAsync(pixtral_scratch_.rows.get(), img_rows.data(), img_rows.size() * 4,
+                                       hipMemcpyHostToDevice, stream_),
+                        "pixtral rows h2d");
+        V.forward(image->grid_h, image->grid_w, pixtral_scratch_.scratch(), stream_);
+        vision_embedding_scatter(streams_.get(), pixtral_scratch_.rows.get(),
+                                 static_cast<int64_t>(img_rows.size()), pixtral_scratch_.merged.get(), dm.d, T,
+                                 dm.num_res, dm.num_res * dm.d, act, stream_);
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "pixtral tower sync");
+        const int64_t elapsed_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_start).count();
+        ++vision_images_;
+        vision_patches_ += n_patches;
+        vision_merged_ += static_cast<int64_t>(img_rows.size());
+        vision_ns_ += elapsed_ns;
+        for (int64_t mx = vision_max_ns_.load();
+             elapsed_ns > mx && !vision_max_ns_.compare_exchange_weak(mx, elapsed_ns);) {
+        }
+    }
 
     for (int64_t i = 0; i < dm.n_blocks; ++i) {
         run_block(seq, i, T, pos0, save_verify);
@@ -1417,8 +1476,32 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                 const QWeightView kv_proj = slice_rows(mtp.block.attn_qkv, dm.q_dim(), 2 * dm.kv_dim());
                 for (int64_t off = 0; off < n_pairs; off += mc) {
                     const int64_t cn = std::min(mc, n_pairs - off);
-                    const int32_t *id_ptr = ids_dev_.get() + (pos0 == 0 ? 1 : 0) + off;
+                    const int64_t id_start = (pos0 == 0 ? 1 : 0) + off;
+                    const int32_t *id_ptr = ids_dev_.get() + id_start;
                     run_embedding_lookup(id_ptr, cn, mtp_emb_batch_.get());
+                    if (!img_rows.empty()) {
+                        size_t i = 0;
+                        while (i < img_rows.size()) {
+                            const int64_t row_t = img_rows[i];
+                            if (row_t < id_start || row_t >= id_start + cn) {
+                                ++i;
+                                continue;
+                            }
+                            size_t run = 1;
+                            while (i + run < img_rows.size() &&
+                                   img_rows[i + run] == row_t + static_cast<int64_t>(run) &&
+                                   row_t + static_cast<int64_t>(run) < id_start + cn) {
+                                ++run;
+                            }
+                            STRIX_HIP_CHECK(
+                                hipMemcpyAsync(
+                                    mtp_emb_batch_.get() + static_cast<size_t>((row_t - id_start) * dm.d) * elem_bytes_,
+                                    pixtral_scratch_.merged.get() + static_cast<size_t>(i * dm.d) * elem_bytes_,
+                                    run * static_cast<size_t>(dm.d) * elem_bytes_, hipMemcpyDeviceToDevice, stream_),
+                                "mtp catchup vision scatter");
+                            i += run;
+                        }
+                    }
                     if (pos0 > 0 && off == 0) {
                         STRIX_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get(), st.last_h.get(),
                                                        static_cast<size_t>(dm.d) * elem_bytes_,

@@ -17,6 +17,7 @@
 #include "kernels/moe_router.hpp"
 #include "kernels/norm.hpp"
 #include "kernels/residual.hpp"
+#include "kernels/vision.hpp"
 #include "kernels/wide_residual.hpp"
 #include "runtime/device_buffer.hpp"
 
@@ -1640,6 +1641,143 @@ int main() {
             STRIX_CHECK(op_un == op_st, "kv8 prefill staged != unstaged (expected 0-ULP exact)");
             std::printf("[PASS] dsa_mqa_attention_kv8 NoPE outliers (50..500): sc=%.6f sk=%.6f pf=%.6f (staged==unstaged 0-ULP)\n",
                         c_sc, c_sk, c_st);
+        }
+
+        // Pixtral vision kernels: patch_embed, interleaved 2D RoPE, hd=128 attention, silu_mul, patch_merger_unfold
+        {
+            std::mt19937 rng(4242);
+            std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+            const int64_t gh = 4, gw = 6, n = gh * gw, heads = 2, hd = 128, d = heads * hd;
+            const int64_t patch_in = 588, merge = 2;
+
+            // 1. pixtral_patch_embed
+            std::vector<float> px(n * patch_in);
+            std::vector<uint16_t> pw(d * patch_in);
+            for (auto &v : px) v = u(rng);
+            for (auto &v : pw) v = f32_to_bf16_bits(u(rng) * 0.25f);
+            auto d_px = DeviceBuffer<float>::from_host(px, "px");
+            auto d_pw = DeviceBuffer<uint16_t>::from_host(pw, "pw");
+            DeviceBuffer<float> d_pe(n * d, "pe");
+            pixtral_patch_embed(d_px.get(), d_pw.get(), d_pe.get(), n, d, patch_in, Act::F32, stream);
+
+            // 2. pixtral_rope_qk (interleaved (2*i, 2*i+1))
+            std::vector<float> q(n * d), k(n * d), v(n * d);
+            for (auto &x : q) x = u(rng);
+            for (auto &x : k) x = u(rng);
+            for (auto &x : v) x = u(rng);
+            auto d_q = DeviceBuffer<float>::from_host(q, "q");
+            auto d_k = DeviceBuffer<float>::from_host(k, "k");
+            auto d_v = DeviceBuffer<float>::from_host(v, "v");
+            pixtral_rope_qk(d_q.get(), d_k.get(), n, heads, hd, gh, gw, 10000.0f, Act::F32, stream);
+
+            // 3. pixtral_vision_attn
+            DeviceBuffer<float> d_aout(n * d, "aout");
+            pixtral_vision_attn(d_q.get(), d_k.get(), d_v.get(), d_aout.get(), n, heads, hd, Act::F32, stream);
+
+            // 4. vision_silu_mul
+            DeviceBuffer<float> d_sm(n * d, "sm");
+            vision_silu_mul(d_q.get(), d_v.get(), d_sm.get(), n * d, Act::F32, stream);
+
+            // 5. pixtral_patch_merger_unfold
+            DeviceBuffer<float> d_unfold(n * d, "unfold");
+            pixtral_patch_merger_unfold(d_v.get(), d_unfold.get(), gh, gw, d, merge, Act::F32, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "pixtral kernels sync");
+
+            auto pe_gpu = d_pe.to_host();
+            auto q_gpu = d_q.to_host();
+            auto k_gpu = d_k.to_host();
+            auto a_gpu = d_aout.to_host();
+            auto sm_gpu = d_sm.to_host();
+            auto uf_gpu = d_unfold.to_host();
+
+            float max_pe = 0.0f;
+            for (int64_t p = 0; p < n; ++p) {
+                for (int64_t o = 0; o < d; ++o) {
+                    float acc = 0.0f;
+                    for (int64_t kk = 0; kk < patch_in; ++kk) {
+                        acc += px[p * patch_in + kk] * bf16_bits_to_f32(pw[o * patch_in + kk]);
+                    }
+                    max_pe = std::max(max_pe, std::abs(acc - pe_gpu[p * d + o]));
+                }
+            }
+
+            std::vector<float> q_ref = q, k_ref = k;
+            const int64_t half = hd / 2, qtr = hd / 4;
+            for (int64_t p = 0; p < n; ++p) {
+                const int64_t r_h = p / gw, r_w = p % gw;
+                for (int64_t h_i = 0; h_i < heads; ++h_i) {
+                    for (int64_t i = 0; i < half; ++i) {
+                        const float ang = (i < qtr) ? ((float)r_h * std::pow(10000.0f, -4.0f * (float)i / (float)hd))
+                                                    : ((float)r_w * std::pow(10000.0f, -(4.0f * (float)(i - qtr) + 2.0f) / (float)hd));
+                        const float c = std::cos(ang), s = std::sin(ang);
+                        const int64_t base = (p * heads + h_i) * hd + 2 * i;
+                        const float qa = q_ref[base], qb = q_ref[base + 1];
+                        q_ref[base] = qa * c - qb * s;
+                        q_ref[base + 1] = qa * s + qb * c;
+                        const float ka = k_ref[base], kb = k_ref[base + 1];
+                        k_ref[base] = ka * c - kb * s;
+                        k_ref[base + 1] = ka * s + kb * c;
+                    }
+                }
+            }
+            float max_rope = 0.0f;
+            for (size_t i = 0; i < q_ref.size(); ++i) {
+                max_rope = std::max(max_rope, std::abs(q_ref[i] - q_gpu[i]));
+                max_rope = std::max(max_rope, std::abs(k_ref[i] - k_gpu[i]));
+            }
+
+            float max_attn = 0.0f;
+            const float sc = 1.0f / std::sqrt((float)hd);
+            for (int64_t r = 0; r < n; ++r) {
+                for (int64_t h_i = 0; h_i < heads; ++h_i) {
+                    std::vector<float> logits(n);
+                    float mx = -1e30f;
+                    for (int64_t j = 0; j < n; ++j) {
+                        float dot = 0.0f;
+                        for (int64_t c = 0; c < hd; ++c) dot += q_ref[r * d + h_i * hd + c] * k_ref[j * d + h_i * hd + c];
+                        logits[j] = dot * sc;
+                        mx = std::max(mx, logits[j]);
+                    }
+                    float sum = 0.0f;
+                    for (int64_t j = 0; j < n; ++j) {
+                        logits[j] = std::exp(logits[j] - mx);
+                        sum += logits[j];
+                    }
+                    for (int64_t c = 0; c < hd; ++c) {
+                        float out = 0.0f;
+                        for (int64_t j = 0; j < n; ++j) out += (logits[j] / sum) * v[j * d + h_i * hd + c];
+                        max_attn = std::max(max_attn, std::abs(out - a_gpu[r * d + h_i * hd + c]));
+                    }
+                }
+            }
+
+            float max_uf = 0.0f;
+            const int64_t mh = gh / merge, mw = gw / merge, m2 = merge * merge;
+            for (int64_t bh = 0; bh < mh; ++bh) {
+                for (int64_t bw = 0; bw < mw; ++bw) {
+                    const int64_t u_idx = bh * mw + bw;
+                    for (int64_t c = 0; c < d; ++c) {
+                        for (int64_t dh = 0; dh < merge; ++dh) {
+                            for (int64_t dw = 0; dw < merge; ++dw) {
+                                const float exp_v = v[((bh * merge + dh) * gw + (bw * merge + dw)) * d + c];
+                                max_uf = std::max(max_uf, std::abs(exp_v - uf_gpu[u_idx * (d * m2) + c * m2 + dh * merge + dw]));
+                            }
+                        }
+                    }
+                }
+            }
+
+            float max_sm = 0.0f;
+            for (int64_t i = 0; i < n * d; ++i) {
+                const float exp_sm = (q_gpu[i] / (1.0f + std::exp(-q_gpu[i]))) * v[i];
+                max_sm = std::max(max_sm, std::abs(exp_sm - sm_gpu[i]));
+            }
+
+            STRIX_CHECK(max_pe < 1e-4f && max_rope < 1e-5f && max_attn < 1e-5f && max_uf == 0.0f && max_sm < 1e-5f,
+                        "pixtral vision kernels mismatch: pe=", max_pe, " rope=", max_rope,
+                        " attn=", max_attn, " unfold=", max_uf, " silu_mul=", max_sm);
+            std::printf("[PASS] pixtral_vision_kernels: pe=%.2e rope=%.2e attn=%.2e unfold=%.1f silu=%.2e\n",
+                        max_pe, max_rope, max_attn, max_uf, max_sm);
         }
 
         STRIX_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");

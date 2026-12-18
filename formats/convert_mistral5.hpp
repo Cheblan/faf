@@ -15,6 +15,7 @@ struct Mistral5ConvertOptions {
     int threads = 16;
     int max_blocks = 0;  // 0 = all blocks + MTP; > 0 = first max_blocks only (truncated)
     bool q8_embeddings = false;
+    bool vision = false;  // convert vision_encoder + patch_merger + adapter only -> vision.faf (BF16)
 };
 
 struct Mistral5ConvertResult {

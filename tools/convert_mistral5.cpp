@@ -9,7 +9,7 @@ int main(int argc, char **argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "Usage: %s <checkpoint_dir> <out.faf> [--threads N] [--max-blocks N] [--prebuilt-ht4 <dir>] "
-                     "[--q8-embeddings]\n",
+                     "[--q8-embeddings] [--vision]\n",
                      argv[0]);
         return 2;
     }
@@ -26,6 +26,8 @@ int main(int argc, char **argv) {
             opt.prebuilt_ht4_dir = argv[++i];
         } else if (a == "--q8-embeddings") {
             opt.q8_embeddings = true;
+        } else if (a == "--vision") {
+            opt.vision = true;
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return 2;

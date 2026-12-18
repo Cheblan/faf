@@ -155,7 +155,7 @@ std::optional<json::Value> arguments_of(const json::Value &call, const std::stri
 // Appends request-supplied text, recording its span (render_chat's `plain`): the bytes at `images` are the vision
 // placeholder, each expanded to the template's vision triplet - server control tokens, outside the spans.
 void append_plain(std::string &out, std::vector<std::pair<size_t, size_t>> *spans, const std::string &raw,
-                  const std::vector<size_t> &images = {}) {
+                  const std::vector<size_t> &images = {}, const char *vision_marker = kVisionTokens) {
     size_t at = 0;
     for (size_t k = 0; k <= images.size(); ++k) {
         const size_t nxt = k < images.size() ? images[k] : raw.size();
@@ -167,7 +167,7 @@ void append_plain(std::string &out, std::vector<std::pair<size_t, size_t>> *span
             out.append(raw, at, nxt - at);
         }
         if (k == images.size()) break;
-        out += kVisionTokens;
+        out += vision_marker;
         at = nxt + 1;
     }
 }
@@ -491,7 +491,7 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
 
     std::string out = "<s>";
     const auto plain = [&](const std::string &raw, const std::vector<size_t> &images = {}) {
-        append_plain(out, plain_spans, raw, images);
+        append_plain(out, plain_spans, raw, images, "[IMG]");
     };
 
     size_t start_idx = 0;

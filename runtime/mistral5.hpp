@@ -20,6 +20,9 @@
 #include "runtime/q4_device.hpp"
 #include "runtime/q8_device.hpp"
 #include "runtime/qweight.hpp"
+#include "runtime/vision_tower.hpp"
+
+#include <atomic>
 
 #include <cstdint>
 #include <memory>
@@ -62,13 +65,19 @@ struct Mistral5Dims {
 class Mistral5Model {
 public:
     Mistral5Model(const std::string &weights_path, kernels::Act act, bool allow_truncated = false,
-                  WeightPlacement placement = WeightPlacement::Device);
+                  WeightPlacement placement = WeightPlacement::Device, const std::string &vision_path = "");
 
     const Mistral5Dims &dims() const { return dims_; }
     kernels::Act act() const { return act_; }
     const FafDevice &weights() const { return *w_; }
     bool truncated() const { return truncated_; }
     bool has_mtp() const { return has_mtp_; }
+    bool has_vision() const { return vision_ != nullptr; }
+    const PixtralVisionTower &vision() const {
+        STRIX_CHECK(vision_ != nullptr, "Mistral5Model::vision: no vision.faf loaded");
+        return *vision_;
+    }
+    int32_t image_token_id() const { return image_token_id_; }
 
     struct Block {
         const float *attn_read_logit = nullptr;
@@ -174,6 +183,8 @@ private:
     QWeightView draft_head_;
     std::vector<int32_t> compact_to_vocab_;
     Head2S draft_head_2s_, lm_head_2s_;
+    std::unique_ptr<PixtralVisionTower> vision_;
+    int32_t image_token_id_ = 10;
 };
 
 struct Mistral5Snapshot {
@@ -249,6 +260,16 @@ public:
     // Forward tokens for sequence `seq` at its current pos(), returning last `n_logits` rows [n_logits, vocab] F32
     // (or empty when `want_candidates` was called, populating `candidates()`).
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
+    std::vector<float> forward_image(const std::vector<int32_t> &ids, const ImageInput &image,
+                                     int64_t n_logits = 1, int seq = 0);
+
+    struct VisionStats {
+        int64_t images = 0, patches = 0, merged = 0, total_ns = 0, max_ns = 0;
+    };
+    VisionStats vision_stats() const {
+        return {vision_images_.load(), vision_patches_.load(), vision_merged_.load(), vision_ns_.load(),
+                vision_max_ns_.load()};
+    }
 
     // Fast GPU-side verify rollback: forward_verify saves GDP states to spare buffers + GDP projections for partial keep.
     std::vector<float> forward_verify(const std::vector<int32_t> &ids, int64_t n_logits, int seq = 0);
@@ -293,7 +314,8 @@ private:
 
     void ensure_rows_for_write(SeqState &st, int64_t write_start, int64_t write_end);
     void truncate_rows(SeqState &st, int64_t keep);
-    std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify);
+    std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify,
+                                    const ImageInput *image = nullptr);
     void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify);
     bool run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, SeqState &st, const void *x_in, void *out,
                        int64_t T, int64_t pos0, bool x_rot_ready = false, bool save_verify = false);
@@ -356,6 +378,8 @@ private:
     DeviceBuffer<kernels::MtpPick> mtp_pick_dev_;
     DeviceBuffer<float> inv_T_dev_;
     DeviceBuffer<uint32_t> zero_err_;
+    PixtralVisionScratch pixtral_scratch_;
+    std::atomic<int64_t> vision_images_{0}, vision_patches_{0}, vision_merged_{0}, vision_ns_{0}, vision_max_ns_{0};
 };
 
 }  // namespace strix
