@@ -183,7 +183,7 @@ OutputParser::OutputParser(const Tokenizer &tok, Config cfg)
       think_end_(is_mistral5_ ? tok.id_of("[/THINK]") : tok.id_of("</think>")),
       call_begin_(is_mistral5_ ? tok.id_of("[TOOL_CALLS]") : tok.id_of("<tool_call>")),
       call_end_(is_mistral5_ ? -1 : tok.id_of("</tool_call>")),
-      phase_(cfg_.thinking ? Phase::Reasoning : Phase::Content), rng_(cfg_.id_seed) {
+      phase_((cfg_.thinking && !is_mistral5_) ? Phase::Reasoning : Phase::Content), rng_(cfg_.id_seed) {
     for (const std::string &s : cfg_.stop) {
         STRIX_CHECK(!s.empty() && json::valid_utf8(s), "OutputParser: stop strings must be non-empty UTF-8");
         max_stop_ = std::max(max_stop_, s.size());

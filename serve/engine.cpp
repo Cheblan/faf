@@ -1543,7 +1543,8 @@ void Engine::run(Job &job, Slot &sl) {
         // Where the text stood at the last veto (-1: none yet): the guard spends another only on text written since.
         int64_t text_veto_at = -1;
         const auto guard = [&](LogitRows &rows, int64_t r) {
-            if (options_.think_end_guard && (parser.in_reasoning() || parser.in_call()) && ban_tokens(rows, r, end_ids))
+            if (options_.think_end_guard && (parser.in_reasoning() || (!tok_.is_tekken() && parser.in_call())) &&
+                ban_tokens(rows, r, end_ids))
                 ++res.think_end_blocked;
             // The same mistake in the channel the answer is written in: the turn ends because an end of turn was the
             // top token after `### 7`, and the client reads six missing sections as a finished answer. Never while a
