@@ -333,7 +333,7 @@ HttpServer::HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg)
     STRIX_CHECK(cfg_.keepalive_s > 0, "HttpServer: keepalive_s ", cfg_.keepalive_s);
     STRIX_CHECK(cfg_.request_read_timeout_s >= 1 && cfg_.request_read_timeout_s <= 3600,
                 "HttpServer: request_read_timeout_s ", cfg_.request_read_timeout_s, ", expected 1..3600");
-    // The sampling defaults (generation_config.json) seed every request that doesn't set them: a bad one fails
+    // The sampling defaults (server config) seed every request that doesn't set them: a bad one fails
     // startup here, naming it, instead of every such request in the Sampler.
     try {
         Sampler probe(cfg_.defaults, 1);

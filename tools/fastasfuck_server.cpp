@@ -54,22 +54,12 @@ std::string models_dir() {
     return std::string(home) + "/models/strix-infer";
 }
 
-// generation_config.json's sampling defaults (temperature, top_k, top_p); every one must be there.
-SamplingParams sampling_defaults(const std::string &path) {
-    std::ifstream f(path, std::ios::binary);
-    STRIX_CHECK(f.good(), "fastasfuck_server: can't open generation config '", path, "'");
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    const json::Value g = json::Value::parse(ss.str());
+// Sampling defaults from server configuration (--temperature, --top-p, --top-k).
+SamplingParams sampling_defaults(const ServerSettings &s) {
     SamplingParams p;
-    const auto need = [&](const char *k) -> const json::Value & {
-        const json::Value *v = g.find(k);
-        STRIX_CHECK(v != nullptr, "fastasfuck_server: '", path, "' has no '", k, "'");
-        return *v;
-    };
-    p.temperature = need("temperature").as_double(path + ".temperature");
-    p.top_k = need("top_k").as_int(path + ".top_k");
-    p.top_p = need("top_p").as_double(path + ".top_p");
+    p.temperature = s.number("temperature");
+    p.top_k = s.integer("top-k");
+    p.top_p = s.number("top-p");
     return p;
 }
 
@@ -139,7 +129,7 @@ void run_system_preflight_checks() {
 
 template <typename ModelT, typename BackendT, int64_t GroupedMinTokens>
 int run_with_arch(const ServerSettings &settings, const std::string &weights, const std::string &ngram,
-                  const std::string &tokenizer, const std::string &gen_config) {
+                  const std::string &tokenizer) {
     ServerConfig cfg;
     cfg.host = settings.text("host");
     cfg.port = (int)settings.integer("port");
@@ -211,7 +201,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (cfg.thinking_cap > 0)
         slog(LogLevel::Debug, "startup: thinking capped at %lld tokens (then up to %lld more to a sentence end)",
              (long long)cfg.thinking_cap, (long long)cfg.thinking_cap_grace);
-    cfg.defaults = sampling_defaults(gen_config);
+    cfg.defaults = sampling_defaults(settings);
     const Tokenizer tok(tokenizer);
     slog(LogLevel::Debug, "startup: tokenizer %s (%d tokens)", tokenizer.c_str(), tok.size());
 
@@ -891,8 +881,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     return 0;
 }
 
-int run_mistral5(const ServerSettings &settings, const std::string &weights, const std::string &tokenizer_in,
-                 const std::string &gen_config) {
+int run_mistral5(const ServerSettings &settings, const std::string &weights, const std::string &tokenizer_in) {
     ServerConfig cfg;
     cfg.host = settings.text("host");
     cfg.port = (int)settings.integer("port");
@@ -942,13 +931,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         cfg.chat_template = parse_chat_template(settings.text("chat-template"));
     }
 
-    if (std::filesystem::is_regular_file(gen_config)) {
-        cfg.defaults = sampling_defaults(gen_config);
-    } else {
-        cfg.defaults.temperature = 1.0f;
-        cfg.defaults.top_k = 20;
-        cfg.defaults.top_p = 0.95f;
-    }
+    cfg.defaults = sampling_defaults(settings);
 
     cfg.thinking_default = settings.on("thinking");
     cfg.thinking_cap = settings.integer("thinking-cap");
@@ -1298,15 +1281,15 @@ int run(int argc, char **argv) {
                  masked ? "***" : s.value.c_str(), s.source.c_str());
     }
     const std::string weights = settings.text("weights"), ngram = settings.text("ngram");
-    const std::string tokenizer = settings.text("tokenizer"), gen_config = settings.text("generation-config");
+    const std::string tokenizer = settings.text("tokenizer");
     const std::string arch = FafFile(weights).meta("arch");
     if (arch == "mistral5")
-        return run_mistral5(settings, weights, tokenizer, gen_config);
+        return run_mistral5(settings, weights, tokenizer);
     if (arch == "qwen4moe")
         return run_with_arch<Qwen4MoeModel, Qwen4MoeBackend, Qwen4MoeSession::kGroupedMinTokens>(
-            settings, weights, ngram, tokenizer, gen_config);
+            settings, weights, ngram, tokenizer);
     return run_with_arch<Qwen4ExpModel, Qwen4ExpBackend, Qwen4ExpSession::kGroupedMinTokens>(
-        settings, weights, ngram, tokenizer, gen_config);
+        settings, weights, ngram, tokenizer);
 }
 
 }  // namespace

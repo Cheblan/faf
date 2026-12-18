@@ -102,7 +102,7 @@ bool thinking_left_out(const ChatRequest &r, int64_t max_tokens);
 bool thinking_requested(const ChatRequest &r);
 constexpr int64_t kExplicitAnswerRoom = 64;
 
-// Validates body (already parsed JSON) against the contract. defaults: generation_config's sampling
+// Validates body (already parsed JSON) against the contract. defaults: server config sampling
 // values. vision_enabled (the server's tower): image_url / image parts are parsed into r.images instead of
 // the (unchanged) 400; remote URLs and other media types are 400s either way.
 // variant (config chat-template): which template the request's options are read for and rendered with.

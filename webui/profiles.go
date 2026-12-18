@@ -26,7 +26,7 @@ import (
 var (
 	nameRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	keyRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
-	fileKeys = []string{"weights", "ngram", "tokenizer", "generation-config"}
+	fileKeys = []string{"weights", "ngram", "tokenizer"}
 	seeds    = map[string]string{"fastasfuck-server.qwen3.8-flash-next.conf": "qwen3.8-flash-next.conf",
 		"fastasfuck-server.qwen4-35b-a3b.conf": "qwen4-35b-a3b.conf"}
 )
@@ -199,7 +199,6 @@ func (a *app) paths() map[string][]string {
 		"weights":              {},
 		"ngram":                {},
 		"tokenizer":            {},
-		"generation-config":    {},
 		"prompt-cache-dir":     {},
 		"lm-head-lora":         {},
 		"mtp-calib-cache-file": {},
@@ -245,10 +244,8 @@ func (a *app) paths() map[string][]string {
 			sets["weights"][p] = true
 		case strings.HasSuffix(name, ".table"):
 			sets["ngram"][p] = true
-		case name == "tokenizer.json":
+		case name == "tokenizer.json" || name == "tekken.json":
 			sets["tokenizer"][p] = true
-		case name == "generation_config.json":
-			sets["generation-config"][p] = true
 		case name == "adapter_config.json":
 			sets["lm-head-lora"][filepath.Dir(p)] = true
 		case strings.HasSuffix(name, ".json") && strings.Contains(strings.ToLower(name), "calib"):

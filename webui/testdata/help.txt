@@ -13,8 +13,12 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       how many images may decode / resize / pack at once (on the request threads; each one's worst case is a few hundred MB of transient host RAM): an image request past the limit is refused with a retryable 503, never queued into a memory spike
   --tokenizer PATH  (default /models/Qwen3.8-Flash-Next/tokenizer.json)
       tokenizer.json
-  --generation-config PATH  (default /models/Qwen3.8-Flash-Next/generation_config.json)
-      generation_config.json: the sampling defaults (temperature, top_k, top_p)
+  --temperature FLOAT [0, 2]  (default 0.6)
+      default sampling temperature when a request omits temperature (0 = greedy)
+  --top-p FLOAT [0.0001, 1]  (default 0.95)
+      default nucleus sampling top_p when a request omits top_p
+  --top-k N [0, 1000000]  (default 20)
+      default top_k when a request omits top_k (0 = off; 1..20 enables GPU candidate reduction and Leviathan MTP)
   --host TEXT  (default 0.0.0.0)
       address to listen on
   --port N [1, 65535]  (default 5300)

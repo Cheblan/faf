@@ -80,7 +80,9 @@ const profileText = `# NAME: test profile
 weights = MODELS/weights.faf
 ngram = NGRAM
 tokenizer = MODELS/tokenizer.json
-generation-config = MODELS/generation_config.json
+temperature = 0.6
+top-p = 0.95
+top-k = 20
 model-id = NAME-model
 host = 127.0.0.1
 port = PORT
@@ -133,7 +135,7 @@ func newEnv(t *testing.T, startup time.Duration) *env {
 	}
 	must(t, os.Symlink(dir+"/secret.txt", e.static+"/link.txt"))
 	must(t, os.Symlink("../secret.txt", e.static+"/relative.txt"))
-	for _, file := range []string{"weights.faf", "ngram.table", "tokenizer.json", "generation_config.json"} {
+	for _, file := range []string{"weights.faf", "ngram.table", "tokenizer.json"} {
 		must(t, os.WriteFile(e.models+"/"+file, make([]byte, 100), 0o644))
 	}
 	for name, ngram := range map[string]string{"alpha": e.models + "/ngram.table", "beta": e.models + "/absent"} {
@@ -820,7 +822,6 @@ func TestPathsDiscoversModelsAndLoras(t *testing.T) {
 		"m1/vision.faf",
 		"m1/ngram.table",
 		"m1/tokenizer.json",
-		"m1/generation_config.json",
 		"lora1/peft/adapter_config.json",
 		"prompt-cache/blob.bin",
 	} {
