@@ -273,16 +273,20 @@ inline void linear_qw_experts_gather_grouped(const void *x, const QWeightView &w
 }
 inline void linear_qw_experts_gather_grouped_swiglu(const void *x, const QWeightView &w, int64_t E, const void *ws,
                                                     size_t ws_bytes, int64_t M, int64_t A, void *h, Act act,
-                                                    MoeMath math, hipStream_t stream, bool h_f16 = false) {
+                                                    MoeMath math, hipStream_t stream, bool h_f16 = false,
+                                                    bool linear_h = false) {
     switch (w.bits) {
         case 4:
-            linear_q4_experts_gather_grouped_swiglu(x, w.q4, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16);
+            linear_q4_experts_gather_grouped_swiglu(x, w.q4, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16,
+                                                    linear_h);
             return;
         case 5:
-            linear_q5_experts_gather_grouped_swiglu(x, w.q5, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16);
+            linear_q5_experts_gather_grouped_swiglu(x, w.q5, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16,
+                                                    linear_h);
             return;
         case 8:
-            linear_q8_experts_gather_grouped_swiglu(x, w.q8, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16);
+            linear_q8_experts_gather_grouped_swiglu(x, w.q8, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16,
+                                                    linear_h);
             return;
         default:
             STRIX_FAIL("linear_qw_experts_gather_grouped_swiglu: experts have ", w.bits, " bits, expected 4, 5 or 8");
@@ -292,19 +296,19 @@ inline void linear_qw_experts_combine_grouped(const void *h, const QWeightView &
                                               const float *coef, const void *ws, size_t ws_bytes, float *partial,
                                               int64_t M, int64_t A, void *y, Act act, MoeMath math,
                                               hipStream_t stream, const MoeSharedAdd *shared = nullptr,
-                                              bool h_f16 = false) {
+                                              bool h_f16 = false, bool linear_h = false) {
     switch (w.bits) {
         case 4:
             linear_q4_experts_combine_grouped(h, w.q4, E, ids, coef, ws, ws_bytes, partial, M, A, y, act, math, stream,
-                                              shared, h_f16);
+                                              shared, h_f16, linear_h);
             return;
         case 5:
             linear_q5_experts_combine_grouped(h, w.q5, E, ids, coef, ws, ws_bytes, partial, M, A, y, act, math, stream,
-                                              shared, h_f16);
+                                              shared, h_f16, linear_h);
             return;
         case 8:
             linear_q8_experts_combine_grouped(h, w.q8, E, ids, coef, ws, ws_bytes, partial, M, A, y, act, math, stream,
-                                              shared, h_f16);
+                                              shared, h_f16, linear_h);
             return;
         default: STRIX_FAIL("linear_qw_experts_combine_grouped: experts have ", w.bits, " bits, expected 4, 5 or 8");
     }

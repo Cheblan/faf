@@ -67,7 +67,7 @@ void linear_q4_experts_gather_grouped(const void *x, const Q4DeviceView &w, int6
 // zero), for linear_q4_experts_combine_grouped with h_f16 - the down's x conversion done once, bit-identical.
 void linear_q4_experts_gather_grouped_swiglu(const void *x, const Q4DeviceView &w, int64_t E, const void *ws,
                                              size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, MoeMath math,
-                                             hipStream_t stream, bool h_f16 = false);
+                                             hipStream_t stream, bool h_f16 = false, bool linear_h = false);
 
 // The prefill MoE sublayer's last step folded into the combine's reduce: y[m, :] += sigmoid(gate_logit[m * gate_ld]) *
 // s[m, :] on the stored y, as kernels/moe_router.hpp moe_shared_add computes it - bit-identical to the combine then
@@ -95,7 +95,8 @@ struct MoeSharedAdd {
 void linear_q4_experts_combine_grouped(const void *h, const Q4DeviceView &w, int64_t E, const int32_t *ids,
                                        const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
                                        int64_t A, void *y, Act act, MoeMath math, hipStream_t stream,
-                                       const MoeSharedAdd *shared = nullptr, bool h_f16 = false);
+                                       const MoeSharedAdd *shared = nullptr, bool h_f16 = false,
+                                       bool linear_h = false);
 
 // The same with Q5 experts (formats/q5.hpp rows, K % 128 == 0) - one kernel template with the Q4 ones.
 void linear_q5_experts_gather_grouped(const void *x, const Q5DeviceView &w, int64_t E, const void *ws,
@@ -103,11 +104,12 @@ void linear_q5_experts_gather_grouped(const void *x, const Q5DeviceView &w, int6
                                       hipStream_t stream);
 void linear_q5_experts_gather_grouped_swiglu(const void *x, const Q5DeviceView &w, int64_t E, const void *ws,
                                              size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, MoeMath math,
-                                             hipStream_t stream, bool h_f16 = false);
+                                             hipStream_t stream, bool h_f16 = false, bool linear_h = false);
 void linear_q5_experts_combine_grouped(const void *h, const Q5DeviceView &w, int64_t E, const int32_t *ids,
                                        const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
                                        int64_t A, void *y, Act act, MoeMath math, hipStream_t stream,
-                                       const MoeSharedAdd *shared = nullptr, bool h_f16 = false);
+                                       const MoeSharedAdd *shared = nullptr, bool h_f16 = false,
+                                       bool linear_h = false);
 
 // The same with Q8 experts (formats/q8.hpp rows, K % G == 0; Panel16 requires N % 16 == 0 and K % 64 == 0).
 void linear_q8_experts_gather_grouped(const void *x, const Q8DeviceView &w, int64_t E, const void *ws,
@@ -115,11 +117,12 @@ void linear_q8_experts_gather_grouped(const void *x, const Q8DeviceView &w, int6
                                       hipStream_t stream);
 void linear_q8_experts_gather_grouped_swiglu(const void *x, const Q8DeviceView &w, int64_t E, const void *ws,
                                              size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, MoeMath math,
-                                             hipStream_t stream, bool h_f16 = false);
+                                             hipStream_t stream, bool h_f16 = false, bool linear_h = false);
 void linear_q8_experts_combine_grouped(const void *h, const Q8DeviceView &w, int64_t E, const int32_t *ids,
                                        const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
                                        int64_t A, void *y, Act act, MoeMath math, hipStream_t stream,
-                                       const MoeSharedAdd *shared = nullptr, bool h_f16 = false);
+                                       const MoeSharedAdd *shared = nullptr, bool h_f16 = false,
+                                       bool linear_h = false);
 
 // Repack Q5 row-major weights [N, K] into Panel16 layout ([N/16][K/32][256B lo | 64B hi], scales/mins [N/16][K/G][16]).
 void repack_q5_to_panel16(const uint8_t *src_q, const uint16_t *src_s, const uint16_t *src_m, uint8_t *dst_q,

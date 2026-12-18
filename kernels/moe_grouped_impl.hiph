@@ -316,7 +316,7 @@ template <typename T, int G, bool COMBINE, int TR, bool SWI = false, bool XH = f
 __global__ void __launch_bounds__(kWmmaThreads)
     grouped_wmma_f16_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                             const int32_t *ws, int64_t A, int64_t N, int64_t K, T *y, float *partial, bool pbf16,
-                            bool hybrid_tail = false) {
+                            bool hybrid_tail = false, bool linear_h = false) {
     static_assert(TR == RW || TR == 16, "WMMA tile rows: 64 or 16");
     static_assert(!(SWI && COMBINE), "SwiGLU fuses into the gather only");
     static_assert(!XH || ((COMBINE || SWI) && sizeof(T) == 2), "XH: the down's x / the SwiGLU gather's h, BF16 path");
@@ -421,9 +421,10 @@ __global__ void __launch_bounds__(kWmmaThreads)
         const int rows = min(TR, total_rows - r_base);
         const int tm = (rows + 15) / 16;
         if ((int)threadIdx.x < rows) {
-            const int64_t slot = slots[st + r_base + threadIdx.x];
-            xoff[threadIdx.x] = (COMBINE ? slot : slot / A) * K;
-            ooff[threadIdx.x] = slot * (SWI ? N / 2 : N);
+            const int64_t s_idx = st + r_base + threadIdx.x;
+            const int64_t slot = slots[s_idx];
+            xoff[threadIdx.x] = (COMBINE && linear_h) ? s_idx * K : (COMBINE ? slot : slot / A) * K;
+            ooff[threadIdx.x] = (SWI && linear_h) ? s_idx * (N / 2) : slot * (SWI ? N / 2 : N);
         }
         __syncthreads();
         if (bucket == E) {  // invalid ids: NaN outputs (err was set by moe_group_routes)
@@ -582,7 +583,7 @@ template <typename T, int G, bool COMBINE, bool SWI, bool XH = false, int BITS =
 __global__ void __launch_bounds__(kWmmaThreads)
     grouped_wmma_f16_wide256_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                     const int32_t *ws, int64_t A, int64_t N, int64_t K, T *y, float *partial,
-                                    bool pbf16, bool use_hybrid = false) {
+                                    bool pbf16, bool use_hybrid = false, bool linear_h = false) {
     static_assert(!(SWI && COMBINE), "SwiGLU fuses into the gather only");
     static_assert(!XH || ((COMBINE || SWI) && sizeof(T) == 2), "XH: the down's x / the SwiGLU gather's h, BF16 path");
     static_assert(BITS == 4 || BITS == 5 || BITS == 8, "grouped_wmma_f16_wide256_kernel: Q4/Q5/Q8");
@@ -607,9 +608,10 @@ __global__ void __launch_bounds__(kWmmaThreads)
     const int64_t n0 = (int64_t)blockIdx.x * kCols, Nh = SWI ? N / 2 : N;
     const int rows_w = (int)(Nh - n0 < kCols ? Nh - n0 : kCols);
     if ((int)threadIdx.x < rows) {
-        const int64_t slot = slots[st + threadIdx.x];
-        xoff[threadIdx.x] = (COMBINE ? slot : slot / A) * K;
-        ooff[threadIdx.x] = slot * (SWI ? N / 2 : N);
+        const int64_t s_idx = st + threadIdx.x;
+        const int64_t slot = slots[s_idx];
+        xoff[threadIdx.x] = (COMBINE && linear_h) ? s_idx * K : (COMBINE ? slot : slot / A) * K;
+        ooff[threadIdx.x] = (SWI && linear_h) ? s_idx * (N / 2) : slot * (SWI ? N / 2 : N);
     }
     __syncthreads();
     if (bucket == E) {  // invalid ids: NaN outputs (err was set by moe_group_routes)
@@ -942,7 +944,7 @@ constexpr int64_t kWideMinMGather = 4096, kWideMinMCombine = 4096;
 // XH: the F16 kernels' x (COMBINE) is F16 bits, or their SwiGLU h (SWI) is stored as F16 bits (h_bits).
 template <typename T, bool COMBINE, int BITS, bool SWI = false, bool XH = false>
 void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws, int64_t M, int64_t A, T *y,
-                    float *partial, MoeMath math, hipStream_t stream, bool p16 = false) {
+                    float *partial, MoeMath math, hipStream_t stream, bool p16 = false, bool linear_h = false) {
     static_assert(BITS == 4 || BITS == 5 || BITS == 8, "launch_grouped: Q4/Q5/Q8");
     const int64_t N = w.N / E;
     STRIX_CHECK(!p16 || (N % 16 == 0 && (BITS != 8 || w.K % 64 == 0)),
@@ -968,9 +970,9 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
         auto go = [&](auto p16_c) {
             constexpr bool P16 = decltype(p16_c)::value;
             switch (w.G) {
-                case 32: grouped_wmma_f16_wide256_kernel<T, 32, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false); break;
-                case 64: grouped_wmma_f16_wide256_kernel<T, 64, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false); break;
-                default: grouped_wmma_f16_wide256_kernel<T, 128, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false); break;
+                case 32: grouped_wmma_f16_wide256_kernel<T, 32, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false, linear_h); break;
+                case 64: grouped_wmma_f16_wide256_kernel<T, 64, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false, linear_h); break;
+                default: grouped_wmma_f16_wide256_kernel<T, 128, COMBINE, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false, linear_h); break;
             }
         };
         if (p16) go(std::true_type{});
@@ -988,9 +990,9 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
             constexpr int TR_V = decltype(tr_c)::value;
             constexpr bool P16 = decltype(p16_c)::value;
             switch (w.G) {
-                case 32: grouped_wmma_f16_kernel<T, 32, COMBINE, TR_V, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-                case 64: grouped_wmma_f16_kernel<T, 64, COMBINE, TR_V, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
-                default: grouped_wmma_f16_kernel<T, 128, COMBINE, TR_V, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE); break;
+                case 32: grouped_wmma_f16_kernel<T, 32, COMBINE, TR_V, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false, linear_h); break;
+                case 64: grouped_wmma_f16_kernel<T, 64, COMBINE, TR_V, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false, linear_h); break;
+                default: grouped_wmma_f16_kernel<T, 128, COMBINE, TR_V, SWI, XH, BITS, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, partial, COMBINE, false, linear_h); break;
             }
         };
         if (M <= 16 && BITS == 4) {
@@ -1059,7 +1061,7 @@ void experts_gather_grouped(const char *fn, const void *x, const Q4DeviceView &w
 template <int BITS>
 void experts_gather_grouped_swiglu(const char *fn, const void *x, const Q4DeviceView &w, int64_t E, const void *ws,
                                    size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, MoeMath math,
-                                   hipStream_t stream, bool h_f16, bool p16 = false) {
+                                   hipStream_t stream, bool h_f16, bool p16 = false, bool linear_h = false) {
     STRIX_CHECK(BITS != 5 || w.K % 128 == 0, fn, ": Q5 K = ", w.K, " is not a multiple of 128 (the layout's)");
     check_common(fn, x, w, E, M, A, ws, ws_bytes, h, act);
     STRIX_CHECK(is_f16(math), fn, ": the fused SwiGLU runs on MoeMath::WmmaF16 (or its Narrow / Wide) only, got ",
@@ -1070,13 +1072,14 @@ void experts_gather_grouped_swiglu(const char *fn, const void *x, const Q4Device
     STRIX_CHECK(!h_f16 || act == Act::BF16, fn, ": F16 h needs BF16 activations, got ", act_name(act));
     if (act == Act::F32)
         launch_grouped<float, false, BITS, true>(static_cast<const float *>(x), w, E, ws, M, A, static_cast<float *>(h),
-                                                 nullptr, math, stream, p16);
+                                                 nullptr, math, stream, p16, linear_h);
     else if (h_f16)
         launch_grouped<uint16_t, false, BITS, true, true>(static_cast<const uint16_t *>(x), w, E, ws, M, A,
-                                                          static_cast<uint16_t *>(h), nullptr, math, stream, p16);
+                                                          static_cast<uint16_t *>(h), nullptr, math, stream, p16,
+                                                          linear_h);
     else
         launch_grouped<uint16_t, false, BITS, true>(static_cast<const uint16_t *>(x), w, E, ws, M, A,
-                                                    static_cast<uint16_t *>(h), nullptr, math, stream, p16);
+                                                    static_cast<uint16_t *>(h), nullptr, math, stream, p16, linear_h);
     STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " wmma-f16", h_f16 ? " (F16 h)" : "", " M=", M, " A=", A, " E=", E,
                            " N=", N, " K=", w.K, " G=", w.G);
 }
@@ -1085,7 +1088,7 @@ template <int BITS>
 void experts_combine_grouped(const char *fn, const void *h, const Q4DeviceView &w, int64_t E, const int32_t *ids,
                              const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M, int64_t A,
                              void *y, Act act, MoeMath math, hipStream_t stream, const MoeSharedAdd *shared,
-                             bool h_f16, bool p16 = false) {
+                             bool h_f16, bool p16 = false, bool linear_h = false) {
     STRIX_CHECK(BITS != 5 || w.K % 128 == 0, fn, ": Q5 K = ", w.K, " is not a multiple of 128 (the layout's)");
     STRIX_CHECK(!h_f16 || (act == Act::BF16 && is_f16(math)), fn, ": F16 h needs BF16 ",
                 "activations and a MoeMath::WmmaF16 kind, got Q", BITS, " ", act_name(act), " math ", (int)math);
@@ -1108,13 +1111,13 @@ void experts_combine_grouped(const char *fn, const void *h, const Q4DeviceView &
     // 8 columns a thread when they are whole 16-byte runs (partial, y and s rows: N % 8 == 0, 16-byte aligned bases).
     if (act == Act::F32) {
         launch_grouped<float, true, BITS>(static_cast<const float *>(h), w, E, ws, M, A, nullptr, partial, math, stream,
-                                          p16);
+                                          p16, linear_h);
     } else if (h_f16) {
         launch_grouped<uint16_t, true, BITS, false, true>(static_cast<const uint16_t *>(h), w, E, ws, M, A, nullptr,
-                                                          partial, math, stream, p16);
+                                                          partial, math, stream, p16, linear_h);
     } else {
         launch_grouped<uint16_t, true, BITS>(static_cast<const uint16_t *>(h), w, E, ws, M, A, nullptr, partial,
-                                             math, stream, p16);
+                                             math, stream, p16, linear_h);
     }
     detail::moe_combine_reduce(partial, ids, coef, M, A, E, N, y, act, pbf16, shared, stream);
     STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), math_label(math), shared ? " +shared" : "", h_f16 ? " (F16 h)" : "",
