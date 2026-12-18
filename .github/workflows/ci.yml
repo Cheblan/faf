@@ -134,6 +134,7 @@ jobs:
             test_online_mtp_lut \
             test_leviathan_sampler \
             test_kv_eviction \
+            test_mistral5_serve \
             -j"$(nproc)"
       - name: Run standalone host tests
         run: |
@@ -152,7 +153,8 @@ jobs:
             test_suffix_draft \
             test_online_mtp_lut \
             test_leviathan_sampler \
-            test_kv_eviction; do
+            test_kv_eviction \
+            test_mistral5_serve; do
             echo "=== Running $t ==="
             "./build/prod/$t"
           done
