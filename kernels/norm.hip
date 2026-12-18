@@ -207,4 +207,102 @@ void rmsnorm_gated(const void *x, const void *z, const float *w, void *out, int6
     STRIX_HIP_CHECK_LAUNCH("rmsnorm_gated sigmoid ", act_name(act), " rows=", rows, " d=", d);
 }
 
+namespace {
+
+__device__ __forceinline__ float wave32_sum_norm(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+    return v;
+}
+
+__device__ __forceinline__ float block_sum_256_norm(float v, float *smem) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    v = wave32_sum_norm(v);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    float tot = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) tot = wave32_sum_norm(tot);
+    if (threadIdx.x == 0) smem[0] = tot;
+    __syncthreads();
+    return smem[0];
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void rmsnorm_standard_kernel(const T *__restrict__ x, const float *__restrict__ w, T *__restrict__ out, int64_t rows,
+                             int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= rows) return;
+    float sq_sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = load(x, r * D + d);
+        sq_sum += v * v;
+    }
+    const float inv = rsqrtf(block_sum_256_norm(sq_sum, smem) / static_cast<float>(D) + eps);
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        store(out, r * D + d, load(x, r * D + d) * inv * w[d]);
+    }
+}
+
+template <typename Tin, typename Tout>
+__launch_bounds__(256) __global__
+void layernorm_kernel(const Tin *__restrict__ x, const float *__restrict__ w, const float *__restrict__ b,
+                      Tout *__restrict__ out, int64_t T_len, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    float sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) sum += load(x, t * D + d);
+    const float mean = block_sum_256_norm(sum, smem) / static_cast<float>(D);
+
+    float var_sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float df = load(x, t * D + d) - mean;
+        var_sum += df * df;
+    }
+    const float inv = rsqrtf(block_sum_256_norm(var_sum, smem) / static_cast<float>(D) + eps);
+
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float norm = (load(x, t * D + d) - mean) * inv;
+        store(out, t * D + d, norm * w[d] + b[d]);
+    }
+}
+
+}  // namespace
+
+void rmsnorm_standard(const void *x, const float *w, void *out, int64_t rows, int64_t D, float eps, Act act,
+                      hipStream_t stream) {
+    if (rows <= 0) return;
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(rmsnorm_standard_kernel<uint16_t>, dim3((unsigned)rows), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(out), rows, D, eps);
+    } else {
+        hipLaunchKernelGGL(rmsnorm_standard_kernel<float>, dim3((unsigned)rows), dim3(256), 0, stream,
+                           static_cast<const float *>(x), w, static_cast<float *>(out), rows, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "rmsnorm_standard launch");
+}
+
+void layernorm_f32(const void *x, const float *w, const float *b, void *out, int64_t T, int64_t D, float eps,
+                   Act act_in, Act act_out, hipStream_t stream) {
+    if (T <= 0) return;
+    if (act_in == Act::BF16 && act_out == Act::BF16) {
+        hipLaunchKernelGGL((layernorm_kernel<uint16_t, uint16_t>), dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w, b, static_cast<uint16_t *>(out), T, D, eps);
+    } else if (act_in == Act::BF16 && act_out == Act::F32) {
+        hipLaunchKernelGGL((layernorm_kernel<uint16_t, float>), dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), w, b, static_cast<float *>(out), T, D, eps);
+    } else if (act_in == Act::F32 && act_out == Act::BF16) {
+        hipLaunchKernelGGL((layernorm_kernel<float, uint16_t>), dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const float *>(x), w, b, static_cast<uint16_t *>(out), T, D, eps);
+    } else {
+        hipLaunchKernelGGL((layernorm_kernel<float, float>), dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const float *>(x), w, b, static_cast<float *>(out), T, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "layernorm_f32 launch");
+}
+
 }  // namespace strix::kernels

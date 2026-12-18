@@ -45,4 +45,12 @@ enum class GateAct { Sigmoid };
 void rmsnorm_gated(const void *x, const void *z, const float *w, void *out, int64_t rows, int64_t d, float eps,
                    GateAct gate, Act act, hipStream_t stream, int64_t z_heads = 0, int64_t z_token_stride = 0);
 
+// Standard RMSNorm: out[r, d] = (x[r, d] * rsqrt(mean_d(x^2) + eps)) * w[d] (in-place allowed).
+void rmsnorm_standard(const void *x, const float *w, void *out, int64_t rows, int64_t D, float eps, Act act,
+                      hipStream_t stream);
+
+// Standard LayerNorm: out[t, d] = ((x[t, d] - mean) * rsqrt(var + eps)) * w[d] + b[d].
+void layernorm_f32(const void *x, const float *w, const float *b, void *out, int64_t T, int64_t D, float eps,
+                   Act act_in, Act act_out, hipStream_t stream);
+
 }  // namespace strix::kernels

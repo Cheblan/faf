@@ -1,0 +1,432 @@
+#include "kernels/wide_residual.hpp"
+
+#include "common/check.hpp"
+#include "common/hip_check.hpp"
+#include "kernels/fwht.hpp"
+#include "kernels/fwht_device.hpp"
+#include "kernels/math_utils.hpp"
+
+namespace strix::kernels {
+
+namespace {
+
+__device__ __forceinline__ float sigmoid_f32(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+__device__ __forceinline__ float wave32_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+    return v;
+}
+
+__device__ __forceinline__ float block_sum_256(float v, float *smem) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    v = wave32_sum(v);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    float tot = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) tot = wave32_sum(tot);
+    if (threadIdx.x == 0) smem[0] = tot;
+    __syncthreads();
+    return smem[0];
+}
+
+template <typename T>
+__launch_bounds__(256) STRIX_CUMODE __global__
+void wide_residual_read_rmsnorm_kernel(const T *__restrict__ streams, const float *__restrict__ read_logit,
+                                       const float *__restrict__ norm_w, T *__restrict__ out, int64_t T_len, int64_t S,
+                                       int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    if constexpr (sizeof(T) == 2) {
+        if (S <= 4 && D <= 4096 && (D % 8) == 0) {
+            __shared__ float s_f[4];
+            if (threadIdx.x < S) s_f[threadIdx.x] = as_stored<T>(sigmoid_f32(read_logit[threadIdx.x]));
+            __syncthreads();
+            float mr_buf[16];
+            float sq_sum = 0.0f;
+            int n_blk = 0;
+            for (int64_t d8 = threadIdx.x; d8 < (D / 8); d8 += blockDim.x) {
+                const int64_t d = d8 * 8;
+                float mix[8] = {};
+                for (int64_t s = 0; s < S; ++s) {
+                    const float fs = s_f[s];
+                    const uint4 u = *reinterpret_cast<const uint4 *>(streams + (t * S + s) * D + d);
+                    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        mix[i * 2 + 0] += fs * __uint_as_float(w[i] << 16);
+                        mix[i * 2 + 1] += fs * __uint_as_float(w[i] & 0xFFFF0000u);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float mr = as_stored<T>(mix[i]);
+                    mr_buf[n_blk * 8 + i] = mr;
+                    sq_sum += mr * mr;
+                }
+                ++n_blk;
+            }
+            const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
+            const float inv = rsqrtf(mean_sq + eps);
+
+            int idx_b = 0;
+            for (int64_t d8 = threadIdx.x; d8 < (D / 8); d8 += blockDim.x) {
+                const int64_t d = d8 * 8;
+                const float4 nw0 = *reinterpret_cast<const float4 *>(norm_w + d);
+                const float4 nw1 = *reinterpret_cast<const float4 *>(norm_w + d + 4);
+                const float nw[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+                uint32_t out_w[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t b0 = f32_to_bf16_bits(mr_buf[idx_b * 8 + i * 2 + 0] * inv * nw[i * 2 + 0]);
+                    const uint16_t b1 = f32_to_bf16_bits(mr_buf[idx_b * 8 + i * 2 + 1] * inv * nw[i * 2 + 1]);
+                    out_w[i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                }
+                *reinterpret_cast<uint4 *>(out + t * D + d) = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+                ++idx_b;
+            }
+            return;
+        }
+    }
+    if (S <= 4 && D <= 4096) {
+        float f[4];
+        for (int64_t s = 0; s < S; ++s) {
+            f[s] = as_stored<T>(sigmoid_f32(read_logit[s]));
+        }
+        float mr_buf[16];
+        float sq_sum = 0.0f;
+        int n_elem = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            float mix = 0.0f;
+            for (int64_t s = 0; s < S; ++s) {
+                mix += f[s] * load(streams, (t * S + s) * D + d);
+            }
+            const float mr = as_stored<T>(mix);
+            mr_buf[n_elem++] = mr;
+            sq_sum += mr * mr;
+        }
+        const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
+        const float inv = rsqrtf(mean_sq + eps);
+
+        int idx = 0;
+        for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+            store(out, t * D + d, mr_buf[idx++] * inv * norm_w[d]);
+        }
+        return;
+    }
+
+    float sq_sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        float mix = 0.0f;
+        for (int64_t s = 0; s < S; ++s) {
+            const float f = as_stored<T>(sigmoid_f32(read_logit[s]));
+            mix += f * load(streams, (t * S + s) * D + d);
+        }
+        const float mr = as_stored<T>(mix);
+        sq_sum += mr * mr;
+    }
+    const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
+    const float inv = rsqrtf(mean_sq + eps);
+
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+        float mix = 0.0f;
+        for (int64_t s = 0; s < S; ++s) {
+            const float f = as_stored<T>(sigmoid_f32(read_logit[s]));
+            mix += f * load(streams, (t * S + s) * D + d);
+        }
+        const float mr = as_stored<T>(mix);
+        store(out, t * D + d, mr * inv * norm_w[d]);
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void wide_residual_write_kernel(T *__restrict__ streams, const T *__restrict__ update,
+                                const T *__restrict__ extra_update, const float *__restrict__ write_logit,
+                                const float *__restrict__ retention_logit, float max_forget, int64_t T_len, int64_t S,
+                                int64_t D) {
+    __shared__ float s_w[8];
+    __shared__ float s_r[8];
+    if (threadIdx.x < S && threadIdx.x < 8) {
+        s_w[threadIdx.x] = as_stored<T>(2.0f * sigmoid_f32(write_logit[threadIdx.x]));
+        s_r[threadIdx.x] = as_stored<T>(1.0f - max_forget * sigmoid_f32(-retention_logit[threadIdx.x]));
+    }
+    __syncthreads();
+
+    if constexpr (sizeof(T) == 2) {
+        if ((D % 8) == 0 && S <= 8) {
+            const int64_t idx8 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const int64_t total8 = T_len * (D / 8);
+            if (idx8 >= total8) return;
+            const int64_t d8 = idx8 % (D / 8);
+            const int64_t t = idx8 / (D / 8);
+            const int64_t d = d8 * 8;
+
+            const uint4 u_in = *reinterpret_cast<const uint4 *>(update + idx8 * 8);
+            uint32_t uw[4] = {u_in.x, u_in.y, u_in.z, u_in.w};
+            float u[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                u[i * 2 + 0] = __uint_as_float(uw[i] << 16);
+                u[i * 2 + 1] = __uint_as_float(uw[i] & 0xFFFF0000u);
+            }
+            if (extra_update) {
+                const uint4 e_in = *reinterpret_cast<const uint4 *>(extra_update + idx8 * 8);
+                const uint32_t ew[4] = {e_in.x, e_in.y, e_in.z, e_in.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    u[i * 2 + 0] = as_stored<T>(u[i * 2 + 0] + __uint_as_float(ew[i] << 16));
+                    u[i * 2 + 1] = as_stored<T>(u[i * 2 + 1] + __uint_as_float(ew[i] & 0xFFFF0000u));
+                }
+            }
+            for (int64_t s = 0; s < S; ++s) {
+                const float w = s_w[s], r = s_r[s];
+                const int64_t pos = (t * S + s) * D + d;
+                const uint4 cur4 = *reinterpret_cast<const uint4 *>(streams + pos);
+                const uint32_t cw[4] = {cur4.x, cur4.y, cur4.z, cur4.w};
+                uint32_t ow[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float c0 = __uint_as_float(cw[i] << 16);
+                    const float c1 = __uint_as_float(cw[i] & 0xFFFF0000u);
+                    const uint16_t b0 = f32_to_bf16_bits(r * c0 + w * u[i * 2 + 0]);
+                    const uint16_t b1 = f32_to_bf16_bits(r * c1 + w * u[i * 2 + 1]);
+                    ow[i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                }
+                *reinterpret_cast<uint4 *>(streams + pos) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+            }
+            return;
+        }
+    }
+
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = T_len * D;
+    if (idx >= total) return;
+    const int64_t t = idx / D;
+    const int64_t d = idx - t * D;
+
+    float u = load(update, idx);
+    if (extra_update) u += load(extra_update, idx);
+    u = as_stored<T>(u);
+
+    for (int64_t s = 0; s < S; ++s) {
+        const float w = (s < 8) ? s_w[s] : as_stored<T>(2.0f * sigmoid_f32(write_logit[s]));
+        const float r = (s < 8) ? s_r[s] : as_stored<T>(1.0f - max_forget * sigmoid_f32(-retention_logit[s]));
+        const int64_t pos = (t * S + s) * D + d;
+        const float cur = load(streams, pos);
+        store(streams, pos, r * cur + w * u);
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) STRIX_CUMODE __global__
+void wide_residual_read_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ streams,
+                                                      const float *__restrict__ read_logit,
+                                                      const float *__restrict__ norm_w, const float *__restrict__ su,
+                                                      T *__restrict__ out_act, uint16_t *__restrict__ out_rot_f16,
+                                                      int64_t T_len, int64_t S, int64_t D, float eps) {
+    __shared__ float smem[8];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t n_blk = D >> 7;
+
+    float f[4];
+    for (int64_t s = 0; s < S; ++s) {
+        f[s] = as_stored<T>(sigmoid_f32(read_logit[s]));
+    }
+
+    float mr[4][4];
+    float sq_sum = 0.0f;
+    int k = 0;
+    for (int64_t b = wid; b < n_blk; b += 8) {
+        const int64_t d_base = (b << 7) + (lane << 2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float mix = 0.0f;
+            for (int64_t s = 0; s < S; ++s) {
+                mix += f[s] * load(streams, (t * S + s) * D + d_base + j);
+            }
+            const float mval = as_stored<T>(mix);
+            mr[k][j] = mval;
+            sq_sum += mval * mval;
+        }
+        ++k;
+    }
+
+    const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
+    const float inv = rsqrtf(mean_sq + eps);
+
+    k = 0;
+    for (int64_t b = wid; b < n_blk; b += 8) {
+        const int64_t d_base = (b << 7) + (lane << 2);
+        float v0 = mr[k][0] * inv * norm_w[d_base + 0];
+        float v1 = mr[k][1] * inv * norm_w[d_base + 1];
+        float v2 = mr[k][2] * inv * norm_w[d_base + 2];
+        float v3 = mr[k][3] * inv * norm_w[d_base + 3];
+        if (out_act != nullptr) {
+            store(out_act, t * D + d_base + 0, v0);
+            store(out_act, t * D + d_base + 1, v1);
+            store(out_act, t * D + d_base + 2, v2);
+            store(out_act, t * D + d_base + 3, v3);
+        }
+        v0 = as_stored<T>(v0);
+        v1 = as_stored<T>(v1);
+        v2 = as_stored<T>(v2);
+        v3 = as_stored<T>(v3);
+        if (su != nullptr) {
+            const float4 suf = *reinterpret_cast<const float4 *>(su + d_base);
+            v0 *= suf.x;
+            v1 *= suf.y;
+            v2 *= suf.z;
+            v3 *= suf.w;
+        }
+        fwht128_wave(v0, v1, v2, v3, lane);
+        const uint64_t packed =
+            static_cast<uint64_t>(fwht_f32_to_f16(v0 * kInvSqrt128)) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v1 * kInvSqrt128)) << 16) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v2 * kInvSqrt128)) << 32) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v3 * kInvSqrt128)) << 48);
+        *reinterpret_cast<uint64_t *>(out_rot_f16 + t * D + d_base) = packed;
+        ++k;
+    }
+}
+
+template <typename T>
+__launch_bounds__(32) STRIX_CUMODE __global__
+void fwht128_out_wide_residual_write_kernel(T *__restrict__ streams, const float *__restrict__ y_rot,
+                                            const float *__restrict__ sv, const T *__restrict__ extra_update,
+                                            const float *__restrict__ write_logit,
+                                            const float *__restrict__ retention_logit, float max_forget, int64_t T_len,
+                                            int64_t S, int64_t D) {
+    const int64_t b = static_cast<int64_t>(blockIdx.x);
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    if (t >= T_len) return;
+
+    const int lane = threadIdx.x & 31;
+    const int64_t d_base = (b << 7) + (lane << 2);
+    const int64_t off = t * D + d_base;
+
+    const float4 y4 = *reinterpret_cast<const float4 *>(y_rot + off);
+    float v0 = y4.x, v1 = y4.y, v2 = y4.z, v3 = y4.w;
+    fwht128_wave(v0, v1, v2, v3, lane);
+    v0 *= kInvSqrt128;
+    v1 *= kInvSqrt128;
+    v2 *= kInvSqrt128;
+    v3 *= kInvSqrt128;
+    if (sv != nullptr) {
+        const float4 sv4 = *reinterpret_cast<const float4 *>(sv + d_base);
+        v0 *= sv4.x;
+        v1 *= sv4.y;
+        v2 *= sv4.z;
+        v3 *= sv4.w;
+    }
+
+    float u0 = as_stored<T>(v0);
+    float u1 = as_stored<T>(v1);
+    float u2 = as_stored<T>(v2);
+    float u3 = as_stored<T>(v3);
+    if (extra_update != nullptr) {
+        u0 = as_stored<T>(u0 + load(extra_update, off + 0));
+        u1 = as_stored<T>(u1 + load(extra_update, off + 1));
+        u2 = as_stored<T>(u2 + load(extra_update, off + 2));
+        u3 = as_stored<T>(u3 + load(extra_update, off + 3));
+    }
+
+    for (int64_t s = 0; s < S; ++s) {
+        const float w = as_stored<T>(2.0f * sigmoid_f32(write_logit[s]));
+        const float r = as_stored<T>(1.0f - max_forget * sigmoid_f32(-retention_logit[s]));
+        const int64_t pos = (t * S + s) * D + d_base;
+        store(streams, pos + 0, r * load(streams, pos + 0) + w * u0);
+        store(streams, pos + 1, r * load(streams, pos + 1) + w * u1);
+        store(streams, pos + 2, r * load(streams, pos + 2) + w * u2);
+        store(streams, pos + 3, r * load(streams, pos + 3) + w * u3);
+    }
+}
+
+}  // namespace
+
+void wide_residual_read_rmsnorm(const void *streams, const float *read_logit, const float *norm_w, void *out,
+                                int64_t T, int64_t S, int64_t D, float eps, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    STRIX_CHECK(S >= 1 && D >= 1, "wide_residual_read_rmsnorm: invalid S/D");
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(wide_residual_read_rmsnorm_kernel<uint16_t>, dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(streams), read_logit, norm_w, static_cast<uint16_t *>(out),
+                           T, S, D, eps);
+    } else {
+        hipLaunchKernelGGL(wide_residual_read_rmsnorm_kernel<float>, dim3((unsigned)T), dim3(256), 0, stream,
+                           static_cast<const float *>(streams), read_logit, norm_w, static_cast<float *>(out),
+                           T, S, D, eps);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "wide_residual_read_rmsnorm launch");
+}
+
+void wide_residual_read_rmsnorm_fwht128_in_f16(const void *streams, const float *read_logit, const float *norm_w,
+                                               const float *su, void *out_act, uint16_t *out_rot_f16, int64_t T,
+                                               int64_t S, int64_t D, float eps, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    STRIX_CHECK(S >= 1 && D >= 1, "wide_residual_read_rmsnorm_fwht128_in_f16: invalid S/D");
+    if (S <= 4 && (D % 128) == 0 && D <= 4096) {
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL(wide_residual_read_rmsnorm_fwht128_in_f16_kernel<uint16_t>, dim3((unsigned)T), dim3(256),
+                               0, stream, static_cast<const uint16_t *>(streams), read_logit, norm_w, su,
+                               static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps);
+        } else {
+            hipLaunchKernelGGL(wide_residual_read_rmsnorm_fwht128_in_f16_kernel<float>, dim3((unsigned)T), dim3(256), 0,
+                               stream, static_cast<const float *>(streams), read_logit, norm_w, su,
+                               static_cast<float *>(out_act), out_rot_f16, T, S, D, eps);
+        }
+        STRIX_HIP_CHECK(hipGetLastError(), "wide_residual_read_rmsnorm_fwht128_in_f16 launch");
+    } else {
+        STRIX_CHECK(out_act != nullptr, "wide_residual_read_rmsnorm_fwht128_in_f16: fallback needs out_act");
+        wide_residual_read_rmsnorm(streams, read_logit, norm_w, out_act, T, S, D, eps, act, stream);
+        fwht128_in_f16(out_act, su, out_rot_f16, T, D, act, stream);
+    }
+}
+
+void wide_residual_write(void *streams, const void *update, const void *extra_update, const float *write_logit,
+                         const float *retention_logit, float max_forget, int64_t T, int64_t S, int64_t D, Act act,
+                         hipStream_t stream) {
+    if (T <= 0) return;
+    if (act == Act::BF16) {
+        const int64_t total = ((D % 8) == 0 && S <= 8) ? (T * (D / 8)) : (T * D);
+        const dim3 grid(static_cast<unsigned>((total + 255) / 256));
+        hipLaunchKernelGGL(wide_residual_write_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<uint16_t *>(streams), static_cast<const uint16_t *>(update),
+                           static_cast<const uint16_t *>(extra_update), write_logit, retention_logit, max_forget, T, S,
+                           D);
+    } else {
+        const int64_t total = T * D;
+        const dim3 grid(static_cast<unsigned>((total + 255) / 256));
+        hipLaunchKernelGGL(wide_residual_write_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<float *>(streams), static_cast<const float *>(update),
+                           static_cast<const float *>(extra_update), write_logit, retention_logit, max_forget, T, S, D);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "wide_residual_write launch");
+}
+
+void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const float *sv, const void *extra_update,
+                                     const float *write_logit, const float *retention_logit, float max_forget,
+                                     int64_t T, int64_t S, int64_t D, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    STRIX_CHECK((D % 128) == 0 && S >= 1, "fwht128_out_wide_residual_write: invalid S/D");
+    const dim3 grid(static_cast<unsigned>(D / 128), static_cast<unsigned>(T));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(fwht128_out_wide_residual_write_kernel<uint16_t>, grid, dim3(32), 0, stream,
+                           static_cast<uint16_t *>(streams), y_rot, sv, static_cast<const uint16_t *>(extra_update),
+                           write_logit, retention_logit, max_forget, T, S, D);
+    } else {
+        hipLaunchKernelGGL(fwht128_out_wide_residual_write_kernel<float>, grid, dim3(32), 0, stream,
+                           static_cast<float *>(streams), y_rot, sv, static_cast<const float *>(extra_update),
+                           write_logit, retention_logit, max_forget, T, S, D);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "fwht128_out_wide_residual_write launch");
+}
+
+}  // namespace strix::kernels

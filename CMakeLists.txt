@@ -207,7 +207,8 @@ strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/l
     kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
-    kernels/moe_mxfp4.hip kernels/mistral5_ops.hip kernels/gdp.hip)
+    kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
+    kernels/clamped_relu2.hip kernels/gdp.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_kernels PUBLIC strix_rocm strix_formats)
 

@@ -2,7 +2,10 @@
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/attention_mqa.hpp"
+#include "kernels/clamped_relu2.hpp"
 #include "kernels/draft2s.hpp"
+#include "kernels/dsa_indexer.hpp"
 #include "kernels/fwht.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/linear.hpp"
@@ -12,10 +15,13 @@
 #include "kernels/linear_wmma.hpp"
 #include "kernels/logits_bias.hpp"
 #include "kernels/logits_topk.hpp"
-#include "kernels/mistral5_ops.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_router.hpp"
 #include "kernels/mtp_pick.hpp"
+#include "kernels/norm.hpp"
+#include "kernels/residual.hpp"
+#include "kernels/wide_residual.hpp"
 #include "runtime/head_build.hpp"
 
 #include <algorithm>

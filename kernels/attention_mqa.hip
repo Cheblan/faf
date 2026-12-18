@@ -1,0 +1,521 @@
+#include "kernels/attention_mqa.hpp"
+
+#include "common/check.hpp"
+#include "common/hip_check.hpp"
+#include "kernels/math_utils.hpp"
+#include "kernels/wmma.hpp"
+
+#include <cfloat>
+
+namespace strix::kernels {
+
+namespace {
+
+constexpr int kDsaSplits = 8;
+
+__device__ __forceinline__ float wave32_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+    return v;
+}
+
+template <typename T>
+__launch_bounds__(32) __global__
+void dsa_mqa_attention_kernel(const T *__restrict__ q, const T *__restrict__ k_cache, const T *__restrict__ v_cache,
+                              const int32_t *__restrict__ topk_idx, T *__restrict__ out, int64_t T_len, int64_t pos0,
+                              int64_t Hq, int64_t D, int64_t topk, float scale) {
+    // 1 Wave32 per (t, h), D = 256 -> lane owns 8 contiguous dims [lane*8 .. lane*8+7] for coalesced uint4 loads!
+    const int lane = threadIdx.x & 31;
+    const int64_t h = static_cast<int64_t>(blockIdx.x);
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    if (h >= Hq || t >= T_len) return;
+
+    const T *q_ptr = q + (t * Hq + h) * D + lane * 8;
+    float q_reg[8];
+    float acc[8];
+    if constexpr (sizeof(T) == 2) {
+        const uint4 q4 = *reinterpret_cast<const uint4 *>(q_ptr);
+        const uint32_t w4[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            q_reg[j * 2 + 0] = __uint_as_float(w4[j] << 16);
+            q_reg[j * 2 + 1] = __uint_as_float(w4[j] & 0xFFFF0000u);
+        }
+    } else {
+        const float4 f0 = *reinterpret_cast<const float4 *>(q_ptr);
+        const float4 f1 = *reinterpret_cast<const float4 *>(q_ptr + 4);
+        q_reg[0] = f0.x; q_reg[1] = f0.y; q_reg[2] = f0.z; q_reg[3] = f0.w;
+        q_reg[4] = f1.x; q_reg[5] = f1.y; q_reg[6] = f1.z; q_reg[7] = f1.w;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+
+    const int64_t p = pos0 + t;
+    const bool sparse = (topk_idx != nullptr) && (p + 1 > topk);
+    const int64_t n_keys = sparse ? topk : (p + 1);
+    const int32_t *idx_row = sparse ? (topk_idx + t * topk) : nullptr;
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+
+    for (int64_t j = 0; j < n_keys; ++j) {
+        const int64_t s = sparse ? static_cast<int64_t>(idx_row[j]) : j;
+        if (s < 0 || s > p) continue;
+        const T *k_ptr = k_cache + s * D + lane * 8;
+        const T *v_ptr = v_cache + s * D + lane * 8;
+
+        float dot = 0.0f;
+        float v_reg[8];
+        if constexpr (sizeof(T) == 2) {
+            const uint4 k4 = *reinterpret_cast<const uint4 *>(k_ptr);
+            const uint4 v4 = *reinterpret_cast<const uint4 *>(v_ptr);
+            const uint32_t kw[4] = {k4.x, k4.y, k4.z, k4.w};
+            const uint32_t vw[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dot += q_reg[i * 2 + 0] * __uint_as_float(kw[i] << 16);
+                dot += q_reg[i * 2 + 1] * __uint_as_float(kw[i] & 0xFFFF0000u);
+                v_reg[i * 2 + 0] = __uint_as_float(vw[i] << 16);
+                v_reg[i * 2 + 1] = __uint_as_float(vw[i] & 0xFFFF0000u);
+            }
+        } else {
+            const float4 kf0 = *reinterpret_cast<const float4 *>(k_ptr);
+            const float4 kf1 = *reinterpret_cast<const float4 *>(k_ptr + 4);
+            const float4 vf0 = *reinterpret_cast<const float4 *>(v_ptr);
+            const float4 vf1 = *reinterpret_cast<const float4 *>(v_ptr + 4);
+            dot += q_reg[0] * kf0.x + q_reg[1] * kf0.y + q_reg[2] * kf0.z + q_reg[3] * kf0.w +
+                   q_reg[4] * kf1.x + q_reg[5] * kf1.y + q_reg[6] * kf1.z + q_reg[7] * kf1.w;
+            v_reg[0] = vf0.x; v_reg[1] = vf0.y; v_reg[2] = vf0.z; v_reg[3] = vf0.w;
+            v_reg[4] = vf1.x; v_reg[5] = vf1.y; v_reg[6] = vf1.z; v_reg[7] = vf1.w;
+        }
+        dot = __shfl(wave32_sum(dot) * scale, 0, 32);
+
+        const float m_new = fmaxf(m_i, dot);
+        const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
+        const float pv = expf(dot - m_new);
+        l_i = l_i * alpha + pv;
+        m_i = m_new;
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] = acc[i] * alpha + pv * v_reg[i];
+        }
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    T *out_ptr = out + (t * Hq + h) * D + lane * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        store(out_ptr, i, acc[i] * inv_l);
+    }
+}
+
+__launch_bounds__(64) __global__
+void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t *__restrict__ k_cache,
+                                 const uint16_t *__restrict__ v_cache, const int32_t *__restrict__ topk_idx,
+                                 uint16_t *__restrict__ out, int64_t T_len, int64_t pos0, int64_t topk,
+                                 float scale) {
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    constexpr int Bc = 32;
+    constexpr int Hq = 16;
+    constexpr int D = 256;
+
+    alignas(16) __shared__ uint16_t s_Q[Hq][D];
+    alignas(16) __shared__ union {
+        alignas(16) uint16_t K[Bc][264];
+        alignas(16) uint16_t Vt[D][32];
+    } u_kv;
+    alignas(16) __shared__ uint16_t s_P[Hq][32];
+    __shared__ int32_t s_key_idx[Bc];
+    __shared__ float s_m_wave[2][Hq];
+    __shared__ float s_l_wave[2][Hq];
+    __shared__ float s_m[Hq];
+    __shared__ float s_l[Hq];
+    __shared__ float s_rescale[Hq];
+
+    // Load Q[t, 0..15, 0..255] coalesced (512 uint4s / 64 threads = 8 uint4s per thread)
+    const uint4 *q_src = reinterpret_cast<const uint4 *>(q + t * (Hq * D));
+    uint4 *q_dst = reinterpret_cast<uint4 *>(&s_Q[0][0]);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q_dst[tid + i * 64] = q_src[tid + i * 64];
+    }
+    if (tid < Hq) {
+        s_m[tid] = -FLT_MAX;
+        s_l[tid] = 0.0f;
+        s_rescale[tid] = 1.0f;
+    }
+
+    wmma_f32x8 O_acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) O_acc[i][v] = 0.0f;
+    }
+
+    const int64_t pos = pos0 + t;
+    const bool dense = (topk_idx == nullptr) || (pos < topk);
+    const int64_t total_keys = dense ? (pos + 1) : topk;
+    const int32_t *t_topk = dense ? nullptr : (topk_idx + t * topk);
+    lds_barrier();
+
+    for (int64_t j0 = 0; j0 < total_keys; j0 += Bc) {
+        if (tid < Bc) {
+            const int64_t idx = j0 + tid;
+            int32_t k_pos = -1;
+            if (idx < total_keys) {
+                const int32_t raw = dense ? static_cast<int32_t>(idx) : t_topk[idx];
+                if (raw >= 0 && static_cast<int64_t>(raw) <= pos) k_pos = raw;
+            }
+            s_key_idx[tid] = k_pos;
+        }
+        lds_barrier();
+
+        // 1. Load K[32, 256] into u_kv.K[32][264] (each wave loads 16 keys)
+        for (int j_off = 0; j_off < 16; ++j_off) {
+            const int j = wid * 16 + j_off;
+            const int32_t k_pos = s_key_idx[j];
+            uint4 val = {0, 0, 0, 0};
+            if (k_pos >= 0) {
+                val = *reinterpret_cast<const uint4 *>(k_cache + static_cast<int64_t>(k_pos) * D + lane * 8);
+            }
+            *reinterpret_cast<uint4 *>(&u_kv.K[j][lane * 8]) = val;
+        }
+        lds_barrier();
+
+        // 2. S_tile = Q @ K^T via WMMA (wave `wid` handles key sub-tile `c = wid`, 16 keys)
+        wmma_f32x8 S_acc = {};
+#pragma unroll
+        for (int k = 0; k < D; k += 16) {
+            const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], D);
+            const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.K[wid * 16][k], 264);
+            S_acc = wmma_bf16(a, b, S_acc);
+        }
+
+        const int j_local = wid * 16 + (lane & 15);
+        const bool key_valid = (s_key_idx[j_local] >= 0);
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            float sc = key_valid ? (S_acc[v] * scale) : -FLT_MAX;
+            S_acc[v] = sc;
+            float mx = sc;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+            }
+            if ((lane & 15) == 0) {
+                s_m_wave[wid][2 * v + (lane >> 4)] = mx;
+            }
+        }
+        lds_barrier();
+
+        if (tid < Hq) {
+            const float m_old = s_m[tid];
+            const float m_new = fmaxf(m_old, fmaxf(s_m_wave[0][tid], s_m_wave[1][tid]));
+            s_rescale[tid] = (m_old > -1e30f && m_new > -1e30f) ? expf(m_old - m_new) : 0.0f;
+            s_m[tid] = m_new;
+        }
+        lds_barrier();
+
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int row = 2 * v + (lane >> 4);
+            const float m_new = s_m[row];
+            const float p = (key_valid && m_new > -1e30f) ? expf(S_acc[v] - m_new) : 0.0f;
+            s_P[row][j_local] = f32_to_bf16_bits(p);
+            float sm = p;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                sm += __shfl_xor(sm, off, 32);
+            }
+            if ((lane & 15) == 0) {
+                s_l_wave[wid][row] = sm;
+            }
+        }
+        lds_barrier();
+
+        if (tid < Hq) {
+            s_l[tid] = s_l[tid] * s_rescale[tid] + (s_l_wave[0][tid] + s_l_wave[1][tid]);
+        }
+
+        // 4. Load V[32, 256] transposed into u_kv.Vt[256][32]: 4 groups of 8 lanes load 4 keys at once
+        const int g = lane >> 3;   // 0..3
+        const int l8 = lane & 7;   // 0..7
+        for (int j4 = 0; j4 < 4; ++j4) {
+            const int j = wid * 16 + j4 * 4 + g;
+            const int32_t k_pos = s_key_idx[j];
+            for (int d_blk = 0; d_blk < 4; ++d_blk) {
+                const int d0 = d_blk * 64 + l8 * 8;
+                uint4 val = {0, 0, 0, 0};
+                if (k_pos >= 0) {
+                    val = *reinterpret_cast<const uint4 *>(v_cache + static_cast<int64_t>(k_pos) * D + d0);
+                }
+                const uint32_t w[4] = {val.x, val.y, val.z, val.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    u_kv.Vt[d0 + i * 2 + 0][j] = static_cast<uint16_t>(w[i] & 0xFFFFu);
+                    u_kv.Vt[d0 + i * 2 + 1][j] = static_cast<uint16_t>(w[i] >> 16);
+                }
+            }
+        }
+        lds_barrier();
+
+        // 5. O_acc = rescale * O_acc + P @ V via WMMA (each wave handles 8 D-tiles, ds_read_b128)
+#pragma unroll
+        for (int dt_i = 0; dt_i < 8; ++dt_i) {
+            const int d_tile = wid * 8 + dt_i;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                O_acc[dt_i][v] *= s_rescale[wmma_c_row(v)];
+            }
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], 32);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.Vt[d_tile * 16][c * 16], 32);
+                O_acc[dt_i] = wmma_bf16(a, b, O_acc[dt_i]);
+            }
+        }
+        lds_barrier();
+    }
+
+#pragma unroll
+    for (int dt_i = 0; dt_i < 8; ++dt_i) {
+        const int col = (wid * 8 + dt_i) * 16 + (lane & 15);
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int row = wmma_c_row(v);
+            const float denom = s_l[row];
+            const float val = (denom > 0.0f) ? (O_acc[dt_i][v] / denom) : 0.0f;
+            out[(t * Hq + row) * D + col] = f32_to_bf16_bits(val);
+        }
+    }
+}
+
+template <typename T>
+__launch_bounds__(32) __global__
+void dsa_mqa_split_kernel(const T *__restrict__ q, const T *__restrict__ k_cache, const T *__restrict__ v_cache,
+                          const int32_t *__restrict__ topk_idx, float *__restrict__ split_ws, int64_t T_len,
+                          int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale) {
+    const int lane = threadIdx.x & 31;
+    const int64_t h = static_cast<int64_t>(blockIdx.x);
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    const int64_t sp = static_cast<int64_t>(blockIdx.z);
+    if (h >= Hq || t >= T_len || sp >= kDsaSplits) return;
+
+    const T *q_ptr = q + (t * Hq + h) * D + lane * 8;
+    float q_reg[8];
+    float acc[8];
+    if constexpr (sizeof(T) == 2) {
+        const uint4 q4 = *reinterpret_cast<const uint4 *>(q_ptr);
+        const uint32_t w4[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            q_reg[j * 2 + 0] = __uint_as_float(w4[j] << 16);
+            q_reg[j * 2 + 1] = __uint_as_float(w4[j] & 0xFFFF0000u);
+        }
+    } else {
+        const float4 f0 = *reinterpret_cast<const float4 *>(q_ptr);
+        const float4 f1 = *reinterpret_cast<const float4 *>(q_ptr + 4);
+        q_reg[0] = f0.x; q_reg[1] = f0.y; q_reg[2] = f0.z; q_reg[3] = f0.w;
+        q_reg[4] = f1.x; q_reg[5] = f1.y; q_reg[6] = f1.z; q_reg[7] = f1.w;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+
+    const int64_t p = pos0 + t;
+    const bool sparse = (topk_idx != nullptr) && (p + 1 > topk);
+    const int64_t n_keys = sparse ? topk : (p + 1);
+    const int32_t *idx_row = sparse ? (topk_idx + t * topk) : nullptr;
+    const int64_t j0 = (n_keys * sp) / kDsaSplits;
+    const int64_t j1 = (n_keys * (sp + 1)) / kDsaSplits;
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+
+    for (int64_t j = j0; j < j1; ++j) {
+        const int64_t s = sparse ? static_cast<int64_t>(idx_row[j]) : j;
+        if (s < 0 || s > p) continue;
+        const T *k_ptr = k_cache + s * D + lane * 8;
+        const T *v_ptr = v_cache + s * D + lane * 8;
+
+        float dot = 0.0f;
+        float v_reg[8];
+        if constexpr (sizeof(T) == 2) {
+            const uint4 k4 = *reinterpret_cast<const uint4 *>(k_ptr);
+            const uint4 v4 = *reinterpret_cast<const uint4 *>(v_ptr);
+            const uint32_t kw[4] = {k4.x, k4.y, k4.z, k4.w};
+            const uint32_t vw[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dot += q_reg[i * 2 + 0] * __uint_as_float(kw[i] << 16);
+                dot += q_reg[i * 2 + 1] * __uint_as_float(kw[i] & 0xFFFF0000u);
+                v_reg[i * 2 + 0] = __uint_as_float(vw[i] << 16);
+                v_reg[i * 2 + 1] = __uint_as_float(vw[i] & 0xFFFF0000u);
+            }
+        } else {
+            const float4 kf0 = *reinterpret_cast<const float4 *>(k_ptr);
+            const float4 kf1 = *reinterpret_cast<const float4 *>(k_ptr + 4);
+            const float4 vf0 = *reinterpret_cast<const float4 *>(v_ptr);
+            const float4 vf1 = *reinterpret_cast<const float4 *>(v_ptr + 4);
+            dot += q_reg[0] * kf0.x + q_reg[1] * kf0.y + q_reg[2] * kf0.z + q_reg[3] * kf0.w +
+                   q_reg[4] * kf1.x + q_reg[5] * kf1.y + q_reg[6] * kf1.z + q_reg[7] * kf1.w;
+            v_reg[0] = vf0.x; v_reg[1] = vf0.y; v_reg[2] = vf0.z; v_reg[3] = vf0.w;
+            v_reg[4] = vf1.x; v_reg[5] = vf1.y; v_reg[6] = vf1.z; v_reg[7] = vf1.w;
+        }
+        dot = __shfl(wave32_sum(dot) * scale, 0, 32);
+
+        const float m_new = fmaxf(m_i, dot);
+        const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
+        const float pv = expf(dot - m_new);
+        l_i = l_i * alpha + pv;
+        m_i = m_new;
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] = acc[i] * alpha + pv * v_reg[i];
+        }
+    }
+
+    const int64_t slot = ((t * Hq + h) * kDsaSplits + sp) * (2 + D);
+    if (lane == 0) {
+        split_ws[slot + 0] = m_i;
+        split_ws[slot + 1] = l_i;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        split_ws[slot + 2 + lane * 8 + i] = acc[i];
+    }
+}
+
+template <typename T>
+__launch_bounds__(32) __global__
+void dsa_mqa_merge_kernel(const float *__restrict__ split_ws, T *__restrict__ out, int64_t T_len, int64_t Hq,
+                          int64_t D) {
+    const int lane = threadIdx.x & 31;
+    const int64_t h = static_cast<int64_t>(blockIdx.x);
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    if (h >= Hq || t >= T_len) return;
+
+    float m_max = -FLT_MAX;
+    const int64_t base = (t * Hq + h) * kDsaSplits * (2 + D);
+    for (int sp = 0; sp < kDsaSplits; ++sp) {
+        const float l_sp = split_ws[base + sp * (2 + D) + 1];
+        if (l_sp > 0.0f) {
+            m_max = fmaxf(m_max, split_ws[base + sp * (2 + D) + 0]);
+        }
+    }
+
+    float l_sum = 0.0f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int sp = 0; sp < kDsaSplits; ++sp) {
+        const int64_t slot = base + sp * (2 + D);
+        const float m_sp = split_ws[slot + 0];
+        const float l_sp = split_ws[slot + 1];
+        if (l_sp <= 0.0f) continue;
+        const float w = expf(m_sp - m_max);
+        l_sum += w * l_sp;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] += w * split_ws[slot + 2 + lane * 8 + i];
+        }
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    T *out_ptr = out + (t * Hq + h) * D + lane * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        store(out_ptr, i, acc[i] * inv_l);
+    }
+}
+
+template <typename T>
+__launch_bounds__(256) __global__
+void split_dsa_qkv_and_cache_kernel(const T *__restrict__ qkv, T *__restrict__ q_out, T *__restrict__ k_cache,
+                                    T *__restrict__ v_cache, int64_t T_len, int64_t pos0, int64_t q_dim,
+                                    int64_t kv_dim) {
+    const int64_t row_w = q_dim + 2 * kv_dim;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= T_len * row_w) return;
+    const int64_t t = idx / row_w;
+    const int64_t c = idx - t * row_w;
+    if (c < q_dim) {
+        q_out[t * q_dim + c] = qkv[idx];
+    } else if (c < q_dim + kv_dim) {
+        k_cache[(pos0 + t) * kv_dim + (c - q_dim)] = qkv[idx];
+    } else {
+        v_cache[(pos0 + t) * kv_dim + (c - q_dim - kv_dim)] = qkv[idx];
+    }
+}
+
+}  // namespace
+
+size_t dsa_mqa_split_workspace_bytes(int64_t max_T, int64_t Hq, int64_t D) {
+    return (max_T <= 0) ? 0 : static_cast<size_t>(max_T) * Hq * kDsaSplits * (2 + D) * sizeof(float);
+}
+
+void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, const int32_t *topk_idx, void *out,
+                       int64_t T, int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                       hipStream_t stream, float *split_ws) {
+    if (T <= 0) return;
+    STRIX_CHECK(D == 256, "dsa_mqa_attention: expected D=256, got ", D);
+    if (act == Act::BF16 && Hq == 16 && D == 256 && T >= 32) {
+        hipLaunchKernelGGL(dsa_mqa_prefill_wmma_kernel, dim3(static_cast<unsigned>(T)), dim3(64), 0, stream,
+                           static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
+                           static_cast<const uint16_t *>(v_cache), topk_idx, static_cast<uint16_t *>(out), T, pos0,
+                           topk, scale);
+    } else if (split_ws != nullptr && T <= 8 && (pos0 + 1) >= 32) {
+        const dim3 sgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T), static_cast<unsigned>(kDsaSplits));
+        const dim3 mgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T));
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL(dsa_mqa_split_kernel<uint16_t>, sgrid, dim3(32), 0, stream,
+                               static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
+                               static_cast<const uint16_t *>(v_cache), topk_idx, split_ws, T, pos0, Hq, D, topk, scale);
+            hipLaunchKernelGGL(dsa_mqa_merge_kernel<uint16_t>, mgrid, dim3(32), 0, stream, split_ws,
+                               static_cast<uint16_t *>(out), T, Hq, D);
+        } else {
+            hipLaunchKernelGGL(dsa_mqa_split_kernel<float>, sgrid, dim3(32), 0, stream, static_cast<const float *>(q),
+                               static_cast<const float *>(k_cache), static_cast<const float *>(v_cache), topk_idx,
+                               split_ws, T, pos0, Hq, D, topk, scale);
+            hipLaunchKernelGGL(dsa_mqa_merge_kernel<float>, mgrid, dim3(32), 0, stream, split_ws,
+                               static_cast<float *>(out), T, Hq, D);
+        }
+    } else {
+        const dim3 grid(static_cast<unsigned>(Hq), static_cast<unsigned>(T));
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL(dsa_mqa_attention_kernel<uint16_t>, grid, dim3(32), 0, stream,
+                               static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
+                               static_cast<const uint16_t *>(v_cache), topk_idx, static_cast<uint16_t *>(out), T, pos0,
+                               Hq, D, topk, scale);
+        } else {
+            hipLaunchKernelGGL(dsa_mqa_attention_kernel<float>, grid, dim3(32), 0, stream,
+                               static_cast<const float *>(q), static_cast<const float *>(k_cache),
+                               static_cast<const float *>(v_cache), topk_idx, static_cast<float *>(out), T, pos0, Hq, D,
+                               topk, scale);
+        }
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "dsa_mqa_attention launch");
+}
+
+void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,
+                             int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream) {
+    if (T <= 0) return;
+    const int64_t total = T * (q_dim + 2 * kv_dim);
+    const dim3 grid(static_cast<unsigned>((total + 255) / 256));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(split_dsa_qkv_and_cache_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(qkv), static_cast<uint16_t *>(q_out),
+                           static_cast<uint16_t *>(k_cache), static_cast<uint16_t *>(v_cache), T, pos0, q_dim, kv_dim);
+    } else {
+        hipLaunchKernelGGL(split_dsa_qkv_and_cache_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<const float *>(qkv), static_cast<float *>(q_out),
+                           static_cast<float *>(k_cache), static_cast<float *>(v_cache), T, pos0, q_dim, kv_dim);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "split_dsa_qkv_and_cache launch");
+}
+
+}  // namespace strix::kernels

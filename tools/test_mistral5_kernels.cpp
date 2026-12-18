@@ -2,13 +2,19 @@
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/attention_mqa.hpp"
+#include "kernels/clamped_relu2.hpp"
+#include "kernels/dsa_indexer.hpp"
 #include "kernels/fwht.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/linear_ht4.hpp"
 #include "kernels/linear_q4.hpp"
-#include "kernels/mistral5_ops.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_router.hpp"
+#include "kernels/norm.hpp"
+#include "kernels/residual.hpp"
+#include "kernels/wide_residual.hpp"
 #include "runtime/device_buffer.hpp"
 
 #include <algorithm>

@@ -68,4 +68,11 @@ void linear_bf16w_moe_router(const uint16_t *x, const uint16_t *w, float *logits
                              int64_t k, bool has_shared, int32_t shared_id, int32_t *ids, float *coef, uint32_t *err,
                              uint32_t *done_cnt, hipStream_t stream);
 
+// Fused sigmoid + load-balancing bias Top-K router:
+//   scores[t, e] = sigmoid(logits[t, e]) + bias[e]
+//   topk_ids[t, k] = arg-top-K(scores[t])
+//   w[t, k] = sigmoid(logits[t, topk_ids[t, k]]), normalized by sum(w[t]) * routed_scale
+void sigmoid_bias_router_topk(const float *logits, const float *bias, int32_t *topk_ids, float *topk_weights,
+                              int64_t T, int64_t E, int64_t K, float routed_scale, hipStream_t stream);
+
 }  // namespace strix::kernels
