@@ -43,6 +43,57 @@ void wide_residual_read_rmsnorm_kernel(const T *__restrict__ streams, const floa
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
 
+    if constexpr (sizeof(T) == 2) {
+        if (S <= 4 && D <= 4096 && (D % 8) == 0) {
+            __shared__ float s_f[4];
+            if (threadIdx.x < S) s_f[threadIdx.x] = as_stored<T>(sigmoid_f32(read_logit[threadIdx.x]));
+            __syncthreads();
+            float mr_buf[16];
+            float sq_sum = 0.0f;
+            int n_blk = 0;
+            for (int64_t d8 = threadIdx.x; d8 < (D / 8); d8 += blockDim.x) {
+                const int64_t d = d8 * 8;
+                float mix[8] = {};
+                for (int64_t s = 0; s < S; ++s) {
+                    const float fs = s_f[s];
+                    const uint4 u = *reinterpret_cast<const uint4 *>(streams + (t * S + s) * D + d);
+                    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        mix[i * 2 + 0] += fs * __uint_as_float(w[i] << 16);
+                        mix[i * 2 + 1] += fs * __uint_as_float(w[i] & 0xFFFF0000u);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float mr = as_stored<T>(mix[i]);
+                    mr_buf[n_blk * 8 + i] = mr;
+                    sq_sum += mr * mr;
+                }
+                ++n_blk;
+            }
+            const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
+            const float inv = rsqrtf(mean_sq + eps);
+
+            int idx_b = 0;
+            for (int64_t d8 = threadIdx.x; d8 < (D / 8); d8 += blockDim.x) {
+                const int64_t d = d8 * 8;
+                const float4 nw0 = *reinterpret_cast<const float4 *>(norm_w + d);
+                const float4 nw1 = *reinterpret_cast<const float4 *>(norm_w + d + 4);
+                const float nw[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+                uint32_t out_w[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t b0 = f32_to_bf16_bits(mr_buf[idx_b * 8 + i * 2 + 0] * inv * nw[i * 2 + 0]);
+                    const uint16_t b1 = f32_to_bf16_bits(mr_buf[idx_b * 8 + i * 2 + 1] * inv * nw[i * 2 + 1]);
+                    out_w[i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                }
+                *reinterpret_cast<uint4 *>(out + t * D + d) = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+                ++idx_b;
+            }
+            return;
+        }
+    }
     if (S <= 4 && D <= 4096) {
         float f[4];
         for (int64_t s = 0; s < S; ++s) {
@@ -100,6 +151,60 @@ void wide_residual_write_kernel(T *__restrict__ streams, const T *__restrict__ u
                                 const T *__restrict__ extra_update, const float *__restrict__ write_logit,
                                 const float *__restrict__ retention_logit, float max_forget, int64_t T_len, int64_t S,
                                 int64_t D) {
+    __shared__ float s_w[8];
+    __shared__ float s_r[8];
+    if (threadIdx.x < S && threadIdx.x < 8) {
+        s_w[threadIdx.x] = as_stored<T>(2.0f * sigmoid_f32(write_logit[threadIdx.x]));
+        s_r[threadIdx.x] = as_stored<T>(1.0f - max_forget * sigmoid_f32(-retention_logit[threadIdx.x]));
+    }
+    __syncthreads();
+
+    if constexpr (sizeof(T) == 2) {
+        if ((D % 8) == 0 && S <= 8) {
+            const int64_t idx8 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const int64_t total8 = T_len * (D / 8);
+            if (idx8 >= total8) return;
+            const int64_t d8 = idx8 % (D / 8);
+            const int64_t t = idx8 / (D / 8);
+            const int64_t d = d8 * 8;
+
+            const uint4 u_in = *reinterpret_cast<const uint4 *>(update + idx8 * 8);
+            uint32_t uw[4] = {u_in.x, u_in.y, u_in.z, u_in.w};
+            float u[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                u[i * 2 + 0] = __uint_as_float(uw[i] << 16);
+                u[i * 2 + 1] = __uint_as_float(uw[i] & 0xFFFF0000u);
+            }
+            if (extra_update) {
+                const uint4 e_in = *reinterpret_cast<const uint4 *>(extra_update + idx8 * 8);
+                const uint32_t ew[4] = {e_in.x, e_in.y, e_in.z, e_in.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    u[i * 2 + 0] = as_stored<T>(u[i * 2 + 0] + __uint_as_float(ew[i] << 16));
+                    u[i * 2 + 1] = as_stored<T>(u[i * 2 + 1] + __uint_as_float(ew[i] & 0xFFFF0000u));
+                }
+            }
+            for (int64_t s = 0; s < S; ++s) {
+                const float w = s_w[s], r = s_r[s];
+                const int64_t pos = (t * S + s) * D + d;
+                const uint4 cur4 = *reinterpret_cast<const uint4 *>(streams + pos);
+                const uint32_t cw[4] = {cur4.x, cur4.y, cur4.z, cur4.w};
+                uint32_t ow[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float c0 = __uint_as_float(cw[i] << 16);
+                    const float c1 = __uint_as_float(cw[i] & 0xFFFF0000u);
+                    const uint16_t b0 = f32_to_bf16_bits(r * c0 + w * u[i * 2 + 0]);
+                    const uint16_t b1 = f32_to_bf16_bits(r * c1 + w * u[i * 2 + 1]);
+                    ow[i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                }
+                *reinterpret_cast<uint4 *>(streams + pos) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+            }
+            return;
+        }
+    }
+
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t total = T_len * D;
     if (idx >= total) return;
@@ -111,8 +216,8 @@ void wide_residual_write_kernel(T *__restrict__ streams, const T *__restrict__ u
     u = as_stored<T>(u);
 
     for (int64_t s = 0; s < S; ++s) {
-        const float w = as_stored<T>(2.0f * sigmoid_f32(write_logit[s]));
-        const float r = as_stored<T>(1.0f - max_forget * sigmoid_f32(-retention_logit[s]));
+        const float w = (s < 8) ? s_w[s] : as_stored<T>(2.0f * sigmoid_f32(write_logit[s]));
+        const float r = (s < 8) ? s_r[s] : as_stored<T>(1.0f - max_forget * sigmoid_f32(-retention_logit[s]));
         const int64_t pos = (t * S + s) * D + d;
         const float cur = load(streams, pos);
         store(streams, pos, r * cur + w * u);
@@ -492,66 +597,140 @@ void copy_kv_mqa_kernel(const T *__restrict__ k_in, const T *__restrict__ v_in, 
 
 template <typename T>
 __launch_bounds__(256) __global__
-void dsa_indexer_scores_kernel(const T *__restrict__ q_idx, const T *__restrict__ k_cache,
-                               const float *__restrict__ w_idx, float *__restrict__ scores, int64_t scores_ld,
-                               int64_t T_len, int64_t pos0, int64_t H_idx, int64_t D_idx, int64_t topk,
-                               float weights_scale) {
-    __shared__ __align__(16) float s_q[8 * 128];  // up to H_idx=8, D_idx=128 (4 KiB)
-    __shared__ float s_w[8];
-    const int64_t t = static_cast<int64_t>(blockIdx.y);
-    if (t >= T_len) return;
-    const int64_t p = pos0 + t;
-    if (p + 1 <= topk) return;
+void dsa_indexer_scores_coalesced_kernel(const T *__restrict__ q_idx, const T *__restrict__ k_cache,
+                                         const float *__restrict__ w_idx, float *__restrict__ scores, int64_t scores_ld,
+                                         int64_t T_len, int64_t pos0, int64_t H_idx, int64_t D_idx, int64_t topk,
+                                         float weights_scale) {
+    constexpr int kQT = 8;
+    __shared__ __align__(16) float s_q[kQT * 8 * 128];  // up to 8 queries x 8 heads x 128 = 32 KiB
+    __shared__ float s_w[kQT * 8];
+    const int64_t q0 = static_cast<int64_t>(blockIdx.y) * kQT;
+    const int64_t n_qt = (T_len - q0 < kQT) ? (T_len - q0) : kQT;
+    if (n_qt <= 0) return;
 
     const int tid = threadIdx.x;
-    for (int idx = tid; idx < H_idx * D_idx; idx += blockDim.x) {
-        s_q[idx] = load(q_idx, t * H_idx * D_idx + idx);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int k_in_w = lane >> 4;   // 0 or 1 (2 keys per wave)
+    const int k_lane = lane & 15;   // 0..15 (8 dims per lane)
+    const int64_t s = static_cast<int64_t>(blockIdx.x) * 16 + wid * 2 + k_in_w;
+    const int64_t p_max = pos0 + q0 + n_qt - 1;
+
+    for (int idx = tid; idx < n_qt * H_idx * D_idx; idx += blockDim.x) {
+        s_q[idx] = load(q_idx, q0 * H_idx * D_idx + idx);
     }
-    if (tid < H_idx) {
-        s_w[tid] = w_idx[t * H_idx + tid] * weights_scale;
+    for (int idx = tid; idx < n_qt * H_idx; idx += blockDim.x) {
+        s_w[idx] = w_idx[q0 * H_idx + idx] * weights_scale;
     }
     __syncthreads();
 
-    const int64_t s = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid;
-    if (s > p) return;
+    if (s > p_max) return;
 
-    float k_reg[128];
-    const T *kp = k_cache + s * D_idx;
+    float k_reg[8];
+    const T *kp = k_cache + s * D_idx + k_lane * 8;
     if constexpr (sizeof(T) == 2) {
-        const uint4 *k4 = reinterpret_cast<const uint4 *>(kp);
+        const uint4 u = *reinterpret_cast<const uint4 *>(kp);
+        const uint32_t w4[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const uint4 u = k4[i];
-            const uint32_t w4[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                k_reg[i * 8 + j * 2 + 0] = __uint_as_float(w4[j] << 16);
-                k_reg[i * 8 + j * 2 + 1] = __uint_as_float(w4[j] & 0xFFFF0000u);
-            }
+        for (int j = 0; j < 4; ++j) {
+            k_reg[j * 2 + 0] = __uint_as_float(w4[j] << 16);
+            k_reg[j * 2 + 1] = __uint_as_float(w4[j] & 0xFFFF0000u);
         }
     } else {
-        const float4 *k4 = reinterpret_cast<const float4 *>(kp);
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            const float4 f = k4[i];
-            k_reg[i * 4 + 0] = f.x;
-            k_reg[i * 4 + 1] = f.y;
-            k_reg[i * 4 + 2] = f.z;
-            k_reg[i * 4 + 3] = f.w;
-        }
+        const float4 f0 = *reinterpret_cast<const float4 *>(kp);
+        const float4 f1 = *reinterpret_cast<const float4 *>(kp + 4);
+        k_reg[0] = f0.x; k_reg[1] = f0.y; k_reg[2] = f0.z; k_reg[3] = f0.w;
+        k_reg[4] = f1.x; k_reg[5] = f1.y; k_reg[6] = f1.z; k_reg[7] = f1.w;
     }
 
-    float sc = 0.0f;
-    for (int64_t h = 0; h < H_idx; ++h) {
-        const float *qp = s_q + h * D_idx;
-        float dot = 0.0f;
+    for (int64_t qt = 0; qt < n_qt; ++qt) {
+        const int64_t p = pos0 + q0 + qt;
+        if (p + 1 <= topk || s > p) continue;
+        float sc = 0.0f;
+        for (int64_t h = 0; h < H_idx; ++h) {
+            const float *qp = s_q + (qt * H_idx + h) * D_idx + k_lane * 8;
+            float dot = 0.0f;
 #pragma unroll
-        for (int d = 0; d < 128; ++d) {
-            dot += qp[d] * k_reg[d];
+            for (int i = 0; i < 8; ++i) dot += qp[i] * k_reg[i];
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+            sc += s_w[qt * H_idx + h] * fmaxf(0.0f, dot);
         }
-        sc += s_w[h] * fmaxf(0.0f, dot);
+        if (k_lane == 0) scores[(q0 + qt) * scores_ld + s] = sc;
     }
-    scores[t * scores_ld + s] = sc;
+}
+
+__launch_bounds__(128) __global__
+void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const uint16_t *__restrict__ k_cache,
+                                    const float *__restrict__ w_idx, float *__restrict__ scores, int64_t scores_ld,
+                                    int64_t T_len, int64_t pos0, int64_t H_idx, int64_t topk, float weights_scale) {
+    const int64_t k0 = static_cast<int64_t>(blockIdx.x) * 64;
+    const int64_t t0 = static_cast<int64_t>(blockIdx.y) * 16;
+    const int n_tok = static_cast<int>((T_len - t0 < 16) ? (T_len - t0) : 16);
+    if (n_tok <= 0) return;
+    const int64_t p_max = pos0 + t0 + n_tok - 1;
+    if (p_max + 1 <= topk || k0 > p_max) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    alignas(16) __shared__ uint16_t s_K[64][136];
+    alignas(16) __shared__ uint16_t s_Q[16][136];
+    __shared__ float s_w[16][8];
+
+    // Load K[64, 128] into s_K[64][136] (each wave loads 16 keys: 1 key per step, 16 lanes x 8 BF16s)
+    for (int k_off = 0; k_off < 16; ++k_off) {
+        const int kj = wid * 16 + k_off;
+        const int64_t s = k0 + kj;
+        uint4 val = {0, 0, 0, 0};
+        if (s <= p_max && lane < 16) {
+            val = *reinterpret_cast<const uint4 *>(k_cache + s * 128 + lane * 8);
+        }
+        if (lane < 16) *reinterpret_cast<uint4 *>(&s_K[kj][lane * 8]) = val;
+    }
+    for (int idx = tid; idx < n_tok * H_idx; idx += 128) {
+        const int qt = idx / H_idx;
+        const int h = idx - qt * H_idx;
+        s_w[qt][h] = w_idx[(t0 + qt) * H_idx + h] * weights_scale;
+    }
+
+    wmma_f32x8 acc_total = {};
+    for (int64_t h = 0; h < H_idx; ++h) {
+        for (int idx = tid; idx < 16 * 16; idx += 128) {
+            const int qt = idx >> 4;
+            const int d8 = (idx & 15) * 8;
+            uint4 val = {0, 0, 0, 0};
+            if (qt < n_tok) {
+                val = *reinterpret_cast<const uint4 *>(q_idx + ((t0 + qt) * H_idx + h) * 128 + d8);
+            }
+            *reinterpret_cast<uint4 *>(&s_Q[qt][d8]) = val;
+        }
+        lds_barrier();
+
+        wmma_f32x8 dot = {};
+#pragma unroll
+        for (int k = 0; k < 128; k += 16) {
+            dot = wmma_bf16(wmma_load_rows_a16(&s_Q[0][k], 136),
+                            wmma_load_rows_a16(&s_K[wid * 16][k], 136), dot);
+        }
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int qt = wmma_c_row(v);
+            if (qt < n_tok) acc_total[v] += s_w[qt][h] * fmaxf(0.0f, dot[v]);
+        }
+        lds_barrier();
+    }
+
+    const int64_t s = k0 + wid * 16 + (lane & 15);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const int qt = wmma_c_row(v);
+        if (qt < n_tok) {
+            const int64_t p = pos0 + t0 + qt;
+            if (p + 1 > topk && s <= p) scores[(t0 + qt) * scores_ld + s] = acc_total[v];
+        }
+    }
 }
 
 __device__ __forceinline__ uint16_t float_to_ordered_u16(float f) {
@@ -1028,7 +1207,7 @@ void dsa_mqa_attention_kernel(const T *__restrict__ q, const T *__restrict__ k_c
     }
 }
 
-__launch_bounds__(128) __global__
+__launch_bounds__(64) __global__
 void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t *__restrict__ k_cache,
                                  const uint16_t *__restrict__ v_cache, const int32_t *__restrict__ topk_idx,
                                  uint16_t *__restrict__ out, int64_t T_len, int64_t pos0, int64_t topk,
@@ -1039,26 +1218,29 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    constexpr int Bc = 64;
+    constexpr int Bc = 32;
     constexpr int Hq = 16;
     constexpr int D = 256;
 
     alignas(16) __shared__ uint16_t s_Q[Hq][D];
-    alignas(16) __shared__ uint16_t s_KV[Bc][264];
-    alignas(16) __shared__ uint16_t s_P[Hq][72];
+    alignas(16) __shared__ union {
+        alignas(16) uint16_t K[Bc][264];
+        alignas(16) uint16_t Vt[D][32];
+    } u_kv;
+    alignas(16) __shared__ uint16_t s_P[Hq][32];
     __shared__ int32_t s_key_idx[Bc];
-    __shared__ float s_m_wave[4][Hq];
-    __shared__ float s_l_wave[4][Hq];
+    __shared__ float s_m_wave[2][Hq];
+    __shared__ float s_l_wave[2][Hq];
     __shared__ float s_m[Hq];
     __shared__ float s_l[Hq];
     __shared__ float s_rescale[Hq];
 
-    // Load Q[t, 0..15, 0..255] coalesced (16 * 32 uint4 = 512 uint4s / 128 threads = 4 uint4s per thread)
+    // Load Q[t, 0..15, 0..255] coalesced (512 uint4s / 64 threads = 8 uint4s per thread)
     const uint4 *q_src = reinterpret_cast<const uint4 *>(q + t * (Hq * D));
     uint4 *q_dst = reinterpret_cast<uint4 *>(&s_Q[0][0]);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        q_dst[tid + i * 128] = q_src[tid + i * 128];
+    for (int i = 0; i < 8; ++i) {
+        q_dst[tid + i * 64] = q_src[tid + i * 64];
     }
     if (tid < Hq) {
         s_m[tid] = -FLT_MAX;
@@ -1066,9 +1248,9 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
         s_rescale[tid] = 1.0f;
     }
 
-    wmma_f32x8 O_acc[4];
+    wmma_f32x8 O_acc[8];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
 #pragma unroll
         for (int v = 0; v < 8; ++v) O_acc[i][v] = 0.0f;
     }
@@ -1091,7 +1273,7 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
         }
         lds_barrier();
 
-        // 1. Load K[Bc, 256] into s_KV[Bc][264] (each wave loads 16 keys, 1 key per step across 32 lanes)
+        // 1. Load K[32, 256] into u_kv.K[32][264] (each wave loads 16 keys)
         for (int j_off = 0; j_off < 16; ++j_off) {
             const int j = wid * 16 + j_off;
             const int32_t k_pos = s_key_idx[j];
@@ -1099,7 +1281,7 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
             if (k_pos >= 0) {
                 val = *reinterpret_cast<const uint4 *>(k_cache + static_cast<int64_t>(k_pos) * D + lane * 8);
             }
-            *reinterpret_cast<uint4 *>(&s_KV[j][lane * 8]) = val;
+            *reinterpret_cast<uint4 *>(&u_kv.K[j][lane * 8]) = val;
         }
         lds_barrier();
 
@@ -1108,11 +1290,10 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
 #pragma unroll
         for (int k = 0; k < D; k += 16) {
             const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], D);
-            const wmma_bf16x16 b = wmma_load_rows_a16(&s_KV[wid * 16][k], 264);
+            const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.K[wid * 16][k], 264);
             S_acc = wmma_bf16(a, b, S_acc);
         }
 
-        // 3. Wave-level row max across 16 columns (half-wave 16 lanes)
         const int j_local = wid * 16 + (lane & 15);
         const bool key_valid = (s_key_idx[j_local] >= 0);
 #pragma unroll
@@ -1132,15 +1313,12 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
 
         if (tid < Hq) {
             const float m_old = s_m[tid];
-            float m_new = m_old;
-#pragma unroll
-            for (int w = 0; w < 4; ++w) m_new = fmaxf(m_new, s_m_wave[w][tid]);
+            const float m_new = fmaxf(m_old, fmaxf(s_m_wave[0][tid], s_m_wave[1][tid]));
             s_rescale[tid] = (m_old > -1e30f && m_new > -1e30f) ? expf(m_old - m_new) : 0.0f;
             s_m[tid] = m_new;
         }
         lds_barrier();
 
-        // Compute P = exp(S - m_new) into s_P[16][72] and wave sum into s_l_wave
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int row = 2 * v + (lane >> 4);
@@ -1159,50 +1337,52 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
         lds_barrier();
 
         if (tid < Hq) {
-            float l_add = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 4; ++w) l_add += s_l_wave[w][tid];
-            s_l[tid] = s_l[tid] * s_rescale[tid] + l_add;
+            s_l[tid] = s_l[tid] * s_rescale[tid] + (s_l_wave[0][tid] + s_l_wave[1][tid]);
         }
 
-        // 4. Load V[Bc, 256] coalesced into s_KV[Bc][264]
-        for (int j_off = 0; j_off < 16; ++j_off) {
-            const int j = wid * 16 + j_off;
+        // 4. Load V[32, 256] transposed into u_kv.Vt[256][32]: 4 groups of 8 lanes load 4 keys at once
+        const int g = lane >> 3;   // 0..3
+        const int l8 = lane & 7;   // 0..7
+        for (int j4 = 0; j4 < 4; ++j4) {
+            const int j = wid * 16 + j4 * 4 + g;
             const int32_t k_pos = s_key_idx[j];
-            uint4 val = {0, 0, 0, 0};
-            if (k_pos >= 0) {
-                val = *reinterpret_cast<const uint4 *>(v_cache + static_cast<int64_t>(k_pos) * D + lane * 8);
+            for (int d_blk = 0; d_blk < 4; ++d_blk) {
+                const int d0 = d_blk * 64 + l8 * 8;
+                uint4 val = {0, 0, 0, 0};
+                if (k_pos >= 0) {
+                    val = *reinterpret_cast<const uint4 *>(v_cache + static_cast<int64_t>(k_pos) * D + d0);
+                }
+                const uint32_t w[4] = {val.x, val.y, val.z, val.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    u_kv.Vt[d0 + i * 2 + 0][j] = static_cast<uint16_t>(w[i] & 0xFFFFu);
+                    u_kv.Vt[d0 + i * 2 + 1][j] = static_cast<uint16_t>(w[i] >> 16);
+                }
             }
-            *reinterpret_cast<uint4 *>(&s_KV[j][lane * 8]) = val;
         }
         lds_barrier();
 
-        // 5. O_acc = rescale * O_acc + P @ V via WMMA (each wave handles 4 D-tiles of 16 cols)
+        // 5. O_acc = rescale * O_acc + P @ V via WMMA (each wave handles 8 D-tiles, ds_read_b128)
 #pragma unroll
-        for (int dt_i = 0; dt_i < 4; ++dt_i) {
-            const int d_col = (wid * 4 + dt_i) * 16 + (lane & 15);
+        for (int dt_i = 0; dt_i < 8; ++dt_i) {
+            const int d_tile = wid * 8 + dt_i;
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
                 O_acc[dt_i][v] *= s_rescale[wmma_c_row(v)];
             }
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], 72);
-                wmma_bf16x16 b;
-#pragma unroll
-                for (int k = 0; k < 16; ++k) {
-                    b[k] = __builtin_bit_cast(__bf16, s_KV[c * 16 + k][d_col]);
-                }
+            for (int c = 0; c < 2; ++c) {
+                const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], 32);
+                const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.Vt[d_tile * 16][c * 16], 32);
                 O_acc[dt_i] = wmma_bf16(a, b, O_acc[dt_i]);
             }
         }
         lds_barrier();
     }
 
-    // Store normalized output out[t, 0..15, 0..255]
 #pragma unroll
-    for (int dt_i = 0; dt_i < 4; ++dt_i) {
-        const int col = (wid * 4 + dt_i) * 16 + (lane & 15);
+    for (int dt_i = 0; dt_i < 8; ++dt_i) {
+        const int col = (wid * 8 + dt_i) * 16 + (lane & 15);
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int row = wmma_c_row(v);
@@ -1477,14 +1657,16 @@ void wide_residual_write(void *streams, const void *update, const void *extra_up
                          const float *retention_logit, float max_forget, int64_t T, int64_t S, int64_t D, Act act,
                          hipStream_t stream) {
     if (T <= 0) return;
-    const int64_t total = T * D;
-    const dim3 grid(static_cast<unsigned>((total + 255) / 256));
     if (act == Act::BF16) {
+        const int64_t total = ((D % 8) == 0 && S <= 8) ? (T * (D / 8)) : (T * D);
+        const dim3 grid(static_cast<unsigned>((total + 255) / 256));
         hipLaunchKernelGGL(wide_residual_write_kernel<uint16_t>, grid, dim3(256), 0, stream,
                            static_cast<uint16_t *>(streams), static_cast<const uint16_t *>(update),
                            static_cast<const uint16_t *>(extra_update), write_logit, retention_logit, max_forget, T, S,
                            D);
     } else {
+        const int64_t total = T * D;
+        const dim3 grid(static_cast<unsigned>((total + 255) / 256));
         hipLaunchKernelGGL(wide_residual_write_kernel<float>, grid, dim3(256), 0, stream,
                            static_cast<float *>(streams), static_cast<const float *>(update),
                            static_cast<const float *>(extra_update), write_logit, retention_logit, max_forget, T, S, D);
@@ -1602,15 +1784,22 @@ void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float
     if (pos0 + T > topk) {
         STRIX_CHECK(scores_ws != nullptr && scores_ld >= pos0 + T,
                     "dsa_indexer_scores_topk: scores_ws required when pos0 + T > topk");
-        const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 255) / 256), static_cast<unsigned>(T));
-        if (act == Act::BF16) {
-            hipLaunchKernelGGL(dsa_indexer_scores_kernel<uint16_t>, grid_sc, dim3(256), 0, stream,
+        if (act == Act::BF16 && T >= 16) {
+            const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 63) / 64), static_cast<unsigned>((T + 15) / 16));
+            hipLaunchKernelGGL(dsa_indexer_scores_wmma_kernel, grid_sc, dim3(128), 0, stream,
                                static_cast<const uint16_t *>(q_idx), static_cast<const uint16_t *>(k_cache), w_idx,
-                               scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale);
+                               scores_ws, scores_ld, T, pos0, H_idx, topk, weights_scale);
         } else {
-            hipLaunchKernelGGL(dsa_indexer_scores_kernel<float>, grid_sc, dim3(256), 0, stream,
-                               static_cast<const float *>(q_idx), static_cast<const float *>(k_cache), w_idx,
-                               scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale);
+            const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), static_cast<unsigned>((T + 7) / 8));
+            if (act == Act::BF16) {
+                hipLaunchKernelGGL(dsa_indexer_scores_coalesced_kernel<uint16_t>, grid_sc, dim3(256), 0, stream,
+                                   static_cast<const uint16_t *>(q_idx), static_cast<const uint16_t *>(k_cache), w_idx,
+                                   scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale);
+            } else {
+                hipLaunchKernelGGL(dsa_indexer_scores_coalesced_kernel<float>, grid_sc, dim3(256), 0, stream,
+                                   static_cast<const float *>(q_idx), static_cast<const float *>(k_cache), w_idx,
+                                   scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale);
+            }
         }
         STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops launch");
     }
@@ -1647,8 +1836,8 @@ void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, 
                        hipStream_t stream, float *split_ws) {
     if (T <= 0) return;
     STRIX_CHECK(D == 256, "dsa_mqa_attention: expected D=256, got ", D);
-    if (act == Act::BF16 && Hq == 16 && D == 256 && T >= 16) {
-        hipLaunchKernelGGL(dsa_mqa_prefill_wmma_kernel, dim3(static_cast<unsigned>(T)), dim3(128), 0, stream,
+    if (act == Act::BF16 && Hq == 16 && D == 256 && T >= 32) {
+        hipLaunchKernelGGL(dsa_mqa_prefill_wmma_kernel, dim3(static_cast<unsigned>(T)), dim3(64), 0, stream,
                            static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
                            static_cast<const uint16_t *>(v_cache), topk_idx, static_cast<uint16_t *>(out), T, pos0,
                            topk, scale);

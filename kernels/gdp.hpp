@@ -27,12 +27,15 @@ void gdp_front(const void *in_proj, const void *decay_beta, const GdpFrontShape 
 
 enum class GdpPath { Auto, PerToken, Chunked };
 
+// Workspace bytes for 2-phase WY prefill in gdp_delta_rule (returns 0 if max_T < 32).
+size_t gdp_wy_workspace_bytes(int64_t max_T, int64_t Hv, int64_t Dk, int64_t Dv);
+
 // Householder-3 Gated DeltaProduct recurrence:
 //   qkv [T, C] (q[Hk,Dk] | k[Hk,nh,Dk] | v[Hv,nh,Dv]), beta [T, Hv, nh] F32, g [T, Hv] F32
 //   state_in / state_out [Hv, Dk, Dv] F32 -> out [T, Hv, Dv]
 void gdp_delta_rule(const void *qkv, const float *beta, const float *g, int64_t T, int64_t Hk, int64_t Dk, int64_t Hv,
                     int64_t Dv, int64_t nh, const float *state_in, float *state_out, bool reset_state, void *out,
-                    Act act, hipStream_t stream, GdpPath path = GdpPath::Auto);
+                    Act act, hipStream_t stream, GdpPath path = GdpPath::Auto, void *wy_ws = nullptr);
 
 // RMSNormGated(norm_before_gate=False, group_size=Dv, activation="silu", eps=1e-5):
 //   z = out * silu(gate); y = (z * rsqrt(mean_d(z^2) + eps)) * o_norm_w

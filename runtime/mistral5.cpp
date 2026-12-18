@@ -327,6 +327,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     gdp_g_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.gdp_hv), "gdp_g");
     gdp_out_ = alloc_act(max_chunk_ * gdp_o, "gdp_out");
     gdp_normed_ = alloc_act(max_chunk_ * gdp_o, "gdp_normed");
+    gdp_wy_ws_ = DeviceBuffer<uint8_t>(
+        std::max<size_t>(64, gdp_wy_workspace_bytes(max_chunk_, dm.gdp_hv, dm.gdp_dk, dm.gdp_dv)), "gdp_wy_ws");
 
     const int64_t v_rows = std::min(max_chunk_, kMaxVerifyRows);
     verify_gdp_proj_.reserve(dm.n_gdp);
@@ -685,7 +687,8 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log,
                   b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
         gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), T, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
-                       dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_);
+                       dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_,
+                       GdpPath::Auto, gdp_wy_ws_.get());
         if (b.gdp_wo.bits == 10 && T <= 16 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
             ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
             ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
