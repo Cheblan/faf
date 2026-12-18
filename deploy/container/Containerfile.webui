@@ -1,4 +1,5 @@
 # fastasfuck-webui container image (talks to fastasfuck-supervisor over Unix socket; no podman.sock).
+# Fully offline build: static Go binary + static cfgcheck + built Vite assets on FROM scratch.
 ARG BUILDER_IMAGE=ghcr.io/cheblan/fastasfuck-ci-runner:builder
 
 FROM ${BUILDER_IMAGE} AS build
@@ -8,13 +9,17 @@ COPY . /src
 
 RUN (cd webui/frontend && npm ci --offline && npm run build) && \
     (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /out/fastasfuck-webui .) && \
-    g++ -O2 -std=c++20 -static-libstdc++ -static-libgcc -I. webui/cfgcheck.cpp serve/server_config.cpp -o /out/cfgcheck
+    g++ -O2 -std=c++20 -static -I. webui/cfgcheck.cpp serve/server_config.cpp -o /out/cfgcheck && \
+    mkdir -p /out/profiles /out/run /out/models
 
-FROM alpine:3.21 AS runtime
-RUN apk add --no-cache ca-certificates libstdc++ libgcc
+FROM scratch AS runtime
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/fastasfuck-webui /usr/bin/fastasfuck-webui
 COPY --from=build /out/cfgcheck /usr/libexec/fastasfuck/cfgcheck
 COPY --from=build /src/webui/frontend/dist /usr/share/fastasfuck-webui/static
+COPY --from=build /out/profiles /profiles
+COPY --from=build /out/run /run/fastasfuck
+COPY --from=build /out/models /models
 COPY docs/CONFIGURATION.md /usr/share/fastasfuck/CONFIGURATION.md
 COPY deploy/fastasfuck-server*.conf /etc/fastasfuck/
 
