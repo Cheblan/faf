@@ -121,9 +121,9 @@ jobs:
           WEBUI_IMG="ghcr.io/${OWNER}/fastasfuck-webui"
 
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            TAG="${{ needs.packages.outputs.tag }}"
-            TAGS_ENGINE=(-t "${ENGINE_IMG}:${TAG}" -t "${ENGINE_IMG}:latest")
-            TAGS_WEBUI=(-t "${WEBUI_IMG}:${TAG}" -t "${WEBUI_IMG}:latest")
+            VER="${{ needs.packages.outputs.version }}"
+            TAGS_ENGINE=(-t "${ENGINE_IMG}:${VER}" -t "${ENGINE_IMG}:latest")
+            TAGS_WEBUI=(-t "${WEBUI_IMG}:${VER}" -t "${WEBUI_IMG}:latest")
           else
             TAGS_ENGINE=(-t "${ENGINE_IMG}:main")
             TAGS_WEBUI=(-t "${WEBUI_IMG}:main")
