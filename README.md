@@ -134,11 +134,11 @@ On AMD Strix Halo, the Zen 5 CPU and RDNA 3.5 GPU share physical LPDDR5X-8533 un
 | Memory Component | Qwen4-35B-A3B (`35B`) | Qwen 3.8 Flash Next (`125B`) | Mistral 5 Nano (`95B`, `speedy_ht4`) | Engineering Function |
 |---|---|---|---|---|
 | **Model Weights (`weights.faf` + `vision.faf`)** | **~24.9 GiB** (19.5%) | **~66.3 GiB** (51.8%) | **~53.5 GiB** (41.8%) | Resident in GPU-accessible DRAM ([35B](docs/WEIGHTS_QWEN4_35B_A3B.md) / [125B](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md) / [Mistral 5](docs/WEIGHTS_MISTRAL5_NANO.md)) |
-| **Paged KV Cache Pool (`KvPagePool`, Q8, 4 slots)** | **~27.9 GiB** (21.8%) (`2M pool, 1M/slot`) | **~16.3 GiB** (12.7%) (`1M pool, 512k/slot`) | **~7.75 GiB** (6.1%) (`1M pool, 512k/slot`) | Pre-committed Q8 PagedAttention KV pool (`1M` total / `512k` per slot on 125B & Mistral 5; `2M` total / `1M` per slot on 35B) |
-| **Prompt Cache RAM Tier (Hot Snapshots)** | **~57.2 GiB** (44.7%) | **~27.5 GiB** (21.5%) | **~54.5 GiB** (42.6%) | In-memory KV snapshot tier for instant multi-turn agent switching (`low-memory = adapt`) |
+| **Paged KV Cache Pool (`KvPagePool`, Q8, 4 slots)** | **~27.9 GiB** (21.8%) (`2M pool, 1M/slot`) | **~16.3 GiB** (12.7%) (`1M pool, 512k/slot`) | **~15.5 GiB** (12.1%) (`2M pool, 1M/slot`) | Pre-committed Q8 PagedAttention KV pool (`2M` total / `1M` per slot on 35B & Mistral 5; `1M` total / `512k` per slot on 125B) |
+| **Prompt Cache RAM Tier (Hot Snapshots)** | **~57.2 GiB** (44.7%) | **~27.5 GiB** (21.5%) | **~46.8 GiB** (36.6%) | In-memory KV snapshot tier for instant multi-turn agent switching (`low-memory = adapt`) |
 | **Prompt Cache Checkpoints & Deltas** | ~2.2 GiB (1.7%) | ~2.2 GiB (1.7%) | ~2.2 GiB (1.7%) | Per-conversation turn checkpoints + delta snapshots in RAM/disk |
 | **PLE NVMe Streamer Row Cache** | ~2.5 GiB (1.9%) | ~3.0 GiB (2.3%) | **0.0 GiB** (0.0%) | 16,777,216 dynamic n-gram hot rows cached in RAM (`ngram-cache-rows = 16777216`; Mistral 5 uses no n-gram table) |
-| **Working Scratch, Staging & Per-Slot State** | ~5.3 GiB (4.1%) | ~4.7 GiB (3.7%) | ~2.1 GiB (1.6%) | KV8 prefill staging, QSA/DSA score buffers, per-slot GDN/GDP recurrent states, and `chunk = 8192` GEMM/WMMA workspaces |
+| **Working Scratch, Staging & Per-Slot State** | ~5.3 GiB (4.1%) | ~4.7 GiB (3.7%) | ~2.0 GiB (1.6%) | KV8 prefill staging, QSA/DSA score buffers, per-slot GDN/GDP recurrent states, and `chunk = 8192` GEMM/WMMA workspaces |
 | **Kernel Headroom & Linux OS Safety Margin** | 8.0 GiB (6.3%) | 8.0 GiB (6.3%) | 8.0 GiB (6.3%) | Protected headroom for Linux kernel slabs, TCP sockets, and direct reclaim safety (`prompt-cache-ram-margin-gib = 8`, `amdgpu.gttsize=122880`) |
 | **Total Physical DRAM** | **128.0 GiB** | **128.0 GiB** | **128.0 GiB** | **Guaranteed zero direct memory reclaim storms** |
 
