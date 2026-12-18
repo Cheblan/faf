@@ -492,7 +492,7 @@ void Tokenizer::bpe_tekken(std::string_view piece, std::vector<int32_t> &out) co
     struct Cand {
         int32_t id;
         int a, b;
-        size_t la;
+        size_t la, lb;
         bool operator>(const Cand &o) const { return id != o.id ? id > o.id : a > o.a; }
     };
     std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
@@ -502,7 +502,7 @@ void Tokenizer::bpe_tekken(std::string_view piece, std::vector<int32_t> &out) co
         const std::string_view merged = piece.substr(s[static_cast<size_t>(a)].off,
                                                      s[static_cast<size_t>(a)].len + s[static_cast<size_t>(b)].len);
         if (const auto it = by_bytes_.find(merged); it != by_bytes_.end()) {
-            pq.push({it->second, a, b, s[static_cast<size_t>(a)].len});
+            pq.push({it->second, a, b, s[static_cast<size_t>(a)].len, s[static_cast<size_t>(b)].len});
         }
     };
     for (int i = 0; i + 1 < n; ++i) push(i);
@@ -512,7 +512,7 @@ void Tokenizer::bpe_tekken(std::string_view piece, std::vector<int32_t> &out) co
         pq.pop();
         auto &sa = s[static_cast<size_t>(c.a)];
         auto &sb = s[static_cast<size_t>(c.b)];
-        if (!sa.alive || !sb.alive || sa.next != c.b || sa.len != c.la) continue;
+        if (!sa.alive || !sb.alive || sa.next != c.b || sa.len != c.la || sb.len != c.lb) continue;
         sa.len += sb.len;
         sa.id = c.id;
         sa.next = sb.next;

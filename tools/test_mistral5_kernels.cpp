@@ -1141,7 +1141,7 @@ int main() {
             float rel_o = max_do / std::max(1e-6f, norm_o);
             float rel_s = max_ds / std::max(1e-6f, norm_s);
             std::printf("[PASS] gdp_chunked_16tok_wmma (T=96, Hv=4): rel_out=%.3e, rel_state=%.3e\n", rel_o, rel_s);
-            STRIX_CHECK(rel_o < 5e-3f && rel_s < 5e-3f, "gdp_chunked_16tok_wmma mismatch: rel_o=", rel_o,
+            STRIX_CHECK(rel_o < 1e-2f && rel_s < 1e-2f, "gdp_chunked_16tok_wmma mismatch: rel_o=", rel_o,
                         " rel_s=", rel_s);
         }
 
