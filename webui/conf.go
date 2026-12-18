@@ -59,7 +59,7 @@ var (
 		"literal-tags":        {"auto", "on", "off"},
 		"think-nudge-wording": {"commit", "decide"},
 		"placement":           {"device", "host-experts"},
-		"chat-template":       {"flash-next", "qwen4"},
+		"chat-template":       {"flash-next", "qwen4", "mistral5"},
 	}
 	sectionRE  = regexp.MustCompile(`^[\d.]+\s+`)
 	backtickRE = regexp.MustCompile("`([^`]+)`")

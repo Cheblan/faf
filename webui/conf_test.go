@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -176,5 +178,69 @@ func TestHosts(t *testing.T) {
 		if hostAllowed(bad) {
 			t.Errorf("%q allowed", bad)
 		}
+	}
+}
+
+func writeTestFaf(t *testing.T, path, arch string) {
+	t.Helper()
+	var idx bytes.Buffer
+	_ = binary.Write(&idx, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&idx, binary.LittleEndian, uint16(len("arch")))
+	idx.WriteString("arch")
+	_ = binary.Write(&idx, binary.LittleEndian, uint32(len(arch)))
+	idx.WriteString(arch)
+
+	hdr := make([]byte, 128)
+	copy(hdr[:8], "FASTASFK")
+	binary.LittleEndian.PutUint64(hdr[24:32], uint64(idx.Len()))
+	if err := os.WriteFile(path, append(hdr, idx.Bytes()...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadFafArchAndMistral5Summary(t *testing.T) {
+	dir := t.TempDir()
+	m5 := filepath.Join(dir, "m5.faf")
+	qw := filepath.Join(dir, "qw.faf")
+	tok := filepath.Join(dir, "tekken.json")
+	writeTestFaf(t, m5, "mistral5")
+	writeTestFaf(t, qw, "qwen4moe")
+	if err := os.WriteFile(tok, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFafArch(m5); got != "mistral5" {
+		t.Fatalf("readFafArch(m5) = %q, want mistral5", got)
+	}
+	if got := readFafArch(qw); got != "qwen4moe" {
+		t.Fatalf("readFafArch(qw) = %q, want qwen4moe", got)
+	}
+
+	profDir := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{dir: profDir}
+	if err := os.WriteFile(filepath.Join(profDir, "m5.conf"),
+		[]byte("weights = "+m5+"\nngram = "+filepath.Join(dir, "missing.table")+"\ntokenizer = "+tok+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, "qw.conf"),
+		[]byte("weights = "+qw+"\nngram = "+filepath.Join(dir, "missing.table")+"\ntokenizer = "+tok+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sm5, err := a.summary("m5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sm5.Arch != "mistral5" || len(sm5.Missing) != 0 {
+		t.Fatalf("mistral5 summary = %+v, want arch=mistral5 missing=[]", sm5)
+	}
+	sqw, err := a.summary("qw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sqw.Arch != "qwen4moe" || !slices.Equal(sqw.Missing, []string{"ngram"}) {
+		t.Fatalf("qwen4moe summary = %+v, want arch=qwen4moe missing=[ngram]", sqw)
 	}
 }

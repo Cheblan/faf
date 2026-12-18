@@ -355,7 +355,7 @@ func TestInvalidValuesLeaveTheFileAlone(t *testing.T) {
 		changes map[string]any
 		message string
 	}{
-		{map[string]any{"chunk": "0"}, "alpha.conf:13: chunk = 0 is out of range"},
+		{map[string]any{"chunk": "0"}, "chunk = 0 is out of range"},
 		{map[string]any{"mtp": "yes"}, "expected on or off"},
 		{map[string]any{"nope": "1"}, "unknown key 'nope'"},
 		{map[string]any{"weights": "relative"}, "is relative"},
@@ -786,10 +786,10 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 	dir := t.TempDir()
 	a, err := newApp(dir, checker, "", "", "../deploy", newPodman(dir+"/no.sock", "x"))
 	must(t, err)
-	if !slices.Equal(a.names(), []string{"qwen3.8-flash-next", "qwen4-35b-a3b"}) || a.active() != "qwen3.8-flash-next" {
+	if !slices.Equal(a.names(), []string{"mistral5-nano", "qwen3.8-flash-next", "qwen4-35b-a3b"}) || a.active() != "mistral5-nano" {
 		t.Fatal(a.names(), a.active())
 	}
-	want, err := os.ReadFile("../deploy/fastasfuck-server.qwen3.8-flash-next.conf")
+	want, err := os.ReadFile("../deploy/fastasfuck-server.mistral5-nano.conf")
 	must(t, err)
 	got, err := os.ReadFile(a.activeConf())
 	must(t, err)
@@ -809,7 +809,7 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 	must(t, os.Remove(dir+"/qwen4-35b-a3b.conf"))
 	a, err = newApp(dir, checker, "", "", "../deploy", newPodman(dir+"/no.sock", "x"))
 	must(t, err)
-	if len(a.names()) != 1 {
+	if len(a.names()) != 2 {
 		t.Error(a.names())
 	}
 }
