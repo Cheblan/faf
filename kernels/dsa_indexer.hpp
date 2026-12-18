@@ -24,9 +24,11 @@ size_t dsa_topk_workspace_bytes(int64_t max_T);
 void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float *w_idx, int32_t *topk_out,
                              uint16_t *scores_ws, int64_t scores_ld, int64_t T, int64_t pos0, int64_t H_idx,
                              int64_t D_idx, int64_t topk, float weights_scale, Act act, hipStream_t stream,
-                             void *topk_ws = nullptr);
+                             void *topk_ws = nullptr, const int32_t *block_table = nullptr,
+                             int64_t page_stride_bytes = 0);
 
-// Copy indexer K [T, D] into [cap, D] at rows [pos0, pos0 + T).
-void copy_k_idx(const void *k_in, void *k_cache, int64_t T, int64_t pos0, int64_t D, Act act, hipStream_t stream);
+// Copy indexer K [T, D] into [cap, D] (or paged [page, 256, D]) at rows [pos0, pos0 + T).
+void copy_k_idx(const void *k_in, void *k_cache, int64_t T, int64_t pos0, int64_t D, Act act, hipStream_t stream,
+                const int32_t *block_table = nullptr, int64_t page_stride_bytes = 0);
 
 }  // namespace strix::kernels

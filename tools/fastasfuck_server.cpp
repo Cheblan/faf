@@ -801,6 +801,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.think_close_on_call = think_close_on_call;
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
+    eng_opts.cache = cache.get();
+    eng_opts.degraded = degraded;
     eng_opts.degraded = degraded;
     slog(LogLevel::Info, "startup: think-block / tool-call guard %s, text guard %s, literal tags %s%s, think close before a call %s",
          think_end_guard ? "on" : "off", text_end_guard ? "on" : "off", literal_tags ? "on" : "off",
@@ -895,18 +897,33 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.host = settings.text("host");
     cfg.port = (int)settings.integer("port");
     cfg.request_read_timeout_s = (int)settings.integer("request-read-timeout-s");
-    cfg.model_id = settings.text("model-id");
+    cfg.model_id = settings.setting("model-id").source == "default" ? "mistral-5-nano" : settings.text("model-id");
     cfg.model_aliases = settings.text("model-aliases");
     cfg.api_key = settings.text("api-key");
     const int64_t slot_capacity = settings.integer("slot-capacity");
+    const int64_t total_capacity = settings.integer("total-capacity");
     const int64_t chunk = settings.integer("chunk");
     const int64_t chunk_shared = settings.integer("chunk-shared");
     const int64_t total_slots = settings.integer("total-slots");
-    if (const std::string pc = settings.text("prompt-cache"); pc != "off") {
-        slog(LogLevel::Warning,
-             "startup: --prompt-cache %s is not yet wired for Mistral 5; requests will run without prefix cache",
-             pc.c_str());
+    if (total_capacity > 0) {
+        STRIX_CHECK(slot_capacity <= total_capacity,
+                    "startup: slot-capacity (", slot_capacity, ") cannot exceed total-capacity (", total_capacity, ")");
     }
+    const std::string cache_dir = settings.text("prompt-cache-dir");
+    const std::string prompt_cache_mode = settings.text("prompt-cache");
+    STRIX_CHECK(prompt_cache_mode == "on" || prompt_cache_mode == "ram" || prompt_cache_mode == "off",
+                "fastasfuck_server: --prompt-cache '", prompt_cache_mode, "', expected on, ram or off");
+    const bool prompt_cache_ram_only = (prompt_cache_mode == "ram");
+    const int64_t cache_gib = prompt_cache_mode == "on" ? settings.integer("prompt-cache-gib") : 0;
+    const bool use_prompt_cache = prompt_cache_ram_only || cache_gib > 0;
+    PromptCache::Options cache_opts;
+    cache_opts.disk = !prompt_cache_ram_only;
+    cache_opts.ram_margin = (uint64_t)settings.integer("prompt-cache-ram-margin-gib") << 30;
+    cache_opts.idle_seconds = settings.number("prompt-cache-idle-s");
+    cache_opts.write_gib_per_hour = settings.number("prompt-cache-write-gib-per-hour");
+    cache_opts.checkpoints_per_chain = (int)settings.integer("prompt-cache-checkpoints");
+    cache_opts.delta_max_tokens = settings.integer("prompt-cache-delta-max-tokens");
+    cache_opts.disk_free_margin = (uint64_t)settings.integer("prompt-cache-disk-free-gib") << 30;
 
     std::string resolved_tok = tokenizer_in;
     if (!std::filesystem::is_regular_file(resolved_tok)) {
@@ -964,8 +981,50 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         }
     }
 
-    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots);
+    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity);
     backend.set_draft_vocab_filter(filter_spec.canonical);
+    slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s pool tokens, max %s/slot, %lld slots)",
+         fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
+         fmt_n(slot_capacity).c_str(), (long long)total_slots);
+
+    std::string degraded;
+    {
+        int64_t gpu_total = 0;
+        for (const auto &c : GpuMemoryTally::snapshot()) gpu_total += c.second;
+        MemoryPlanInput mi;
+        mi.adapt = parse_low_memory(settings.text("low-memory"));
+        mi.mem_available = proc_mem_available();
+        mi.gpu_bytes = (uint64_t)gpu_total;
+        mi.prompt_cache = use_prompt_cache;
+        mi.ram_margin = cache_opts.ram_margin;
+        mi.capacity = slot_capacity;
+        mi.state_bytes = [&backend](int64_t n) { return backend.state_bytes_at(n); };
+        mi.slots = total_slots;
+        mi.slot_bytes = backend.state_bytes_at(slot_capacity);
+        const MemoryPlan plan = plan_memory(mi);
+        for (const std::string &l : plan.info) slog(LogLevel::Debug, "%s", l.c_str());
+        if (plan.refuse) {
+            slog(LogLevel::Error, "fatal: %s", plan.refusal.c_str());
+            std::fflush(nullptr);
+            return kExitLowMemory;
+        }
+        for (const std::string &l : plan.warnings) slog(LogLevel::Warning, "startup: %s", l.c_str());
+        if (plan.spares_off) cache_opts.max_spares = 0, cache_opts.prefault = false;
+        if (plan.ram_tier_off) cache_opts.ram_tier = false, cache_opts.ram_margin = kLowMemoryFloor;
+        cache_opts.status_note = plan.status;
+        degraded = plan.status;
+    }
+    std::unique_ptr<PromptCache> cache;
+    if (prompt_cache_ram_only) {
+        cache = std::make_unique<PromptCache>("", 0, backend.state_fingerprint(), cache_opts);
+        slog(LogLevel::Debug, "startup: prompt cache: RAM-only mode (zero disk I/O), margin %.0f GiB",
+             (double)cache_opts.ram_margin / (1ull << 30));
+    } else if (cache_gib > 0) {
+        cache = std::make_unique<PromptCache>(cache_dir, (uint64_t)cache_gib << 30, backend.state_fingerprint(), cache_opts);
+        const PromptCacheStats s = cache->stats();
+        slog(LogLevel::Debug, "startup: prompt cache %s: %lld entries, %.1f of %lld GiB (%lld invalid dropped)",
+             cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
+    }
 
     if (want_draft_2s || want_lm_2s) {
         constexpr int64_t kPcaRank = 512;
@@ -1162,6 +1221,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     eng_opts.think_close_on_call = settings.on("think-close-on-call");
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
+    eng_opts.cache = cache.get();
+    eng_opts.degraded = degraded;
 
     std::atomic<bool> gpu_fatal{false};
     HttpServer *server_ptr = nullptr;
@@ -1191,6 +1252,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     server.serve();
     g_server = nullptr;
     if (gpu_fatal) {
+        cache.reset();
         std::fflush(nullptr);
         std::_Exit(kExitGpuFatal);
     }

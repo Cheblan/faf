@@ -8,9 +8,9 @@
 namespace strix {
 
 Mistral5Backend::Mistral5Backend(const Mistral5Model &model, int64_t capacity, int64_t chunk, bool use_mtp,
-                                 int64_t n_seqs)
+                                 int64_t n_seqs, int64_t pool_capacity)
     : model_(model), n_seqs_(n_seqs), mtp_(use_mtp && model.has_mtp()) {
-    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_);
+    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_, pool_capacity);
     snapshots_.resize(static_cast<size_t>(n_seqs_));
     snap_valid_.resize(static_cast<size_t>(n_seqs_));
     for (int64_t s = 0; s < n_seqs_; ++s) {
@@ -152,7 +152,8 @@ int64_t Mistral5Backend::snapshot_pos(int seq, int slot) const {
 
 bool Mistral5Backend::can_restore_snapshot(int seq, int slot) const {
     check_seq(seq, "can_restore_snapshot");
-    return slot >= 0 && slot < 4 && snap_valid_[static_cast<size_t>(seq)][static_cast<size_t>(slot)];
+    return slot >= 0 && slot < 4 && snap_valid_[static_cast<size_t>(seq)][static_cast<size_t>(slot)] &&
+           session_->can_restore_snapshot(snapshots_[static_cast<size_t>(seq)][static_cast<size_t>(slot)], seq);
 }
 
 void Mistral5Backend::restore_snapshot(int seq, int slot) {
@@ -161,14 +162,51 @@ void Mistral5Backend::restore_snapshot(int seq, int slot) {
     session_->restore_snapshot(snapshots_[static_cast<size_t>(seq)][static_cast<size_t>(slot)], seq);
 }
 
-void Mistral5Backend::export_snapshot(int slot, HostBuffer &out, int64_t from) {
-    (void)slot, (void)out, (void)from;
-    STRIX_FAIL("Mistral5Backend: prompt cache export_snapshot not implemented yet");
+void Mistral5Backend::export_snapshot(int seq, int slot, HostBuffer &out, int64_t from) {
+    check_seq(seq, "export_snapshot");
+    STRIX_CHECK(can_restore_snapshot(seq, slot), "Mistral5Backend::export_snapshot: slot ", slot, " of seq ", seq,
+                " is not valid");
+    const auto &s = snapshots_[static_cast<size_t>(seq)][static_cast<size_t>(slot)];
+    out.resize(session_->state_bytes(s.pos, from));
+    session_->export_state(seq, s, out.data(), out.size(), from);
 }
 
-void Mistral5Backend::import_state(const HostBuffer &state, int64_t n, int64_t from) {
-    (void)state, (void)n, (void)from;
-    STRIX_FAIL("Mistral5Backend: prompt cache import_state not implemented yet");
+uint64_t Mistral5Backend::snapshot_bytes(int seq, int slot, int64_t from) const {
+    check_seq(seq, "snapshot_bytes");
+    STRIX_CHECK(can_restore_snapshot(seq, slot), "Mistral5Backend::snapshot_bytes: slot ", slot, " of seq ", seq,
+                " is not valid");
+    const auto &s = snapshots_[static_cast<size_t>(seq)][static_cast<size_t>(slot)];
+    return static_cast<uint64_t>(session_->state_bytes(s.pos, from));
+}
+
+void Mistral5Backend::import_state(int seq, const HostBuffer &state, int64_t n, int64_t from) {
+    check_seq(seq, "import_state");
+    session_->import_state(seq, state.data(), state.size(), n, from);
+    auto &sv = snap_valid_[static_cast<size_t>(seq)];
+    std::fill(sv.begin(), sv.end(), false);
+}
+
+std::string Mistral5Backend::state_fingerprint() const {
+    const FafFile &f = model_.weights().file();
+    std::string sig;
+    for (const auto &t : f.tensors()) {
+        sig += t.name;
+        sig.push_back(static_cast<char>(t.encoding));
+        for (const auto &c : t.components) {
+            sig.push_back(static_cast<char>(c.role));
+            sig.append(reinterpret_cast<const char *>(&c.bytes), sizeof(c.bytes));
+            sig.append(reinterpret_cast<const char *>(&c.hash), sizeof(c.hash));
+        }
+    }
+    const uint64_t wh = strix_hash64(sig.data(), sig.size());
+    const auto &meta = f.meta();
+    const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
+    char buf[192];
+    const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s B%lld%s", pack.c_str(),
+                                static_cast<unsigned long long>(wh), kernels::act_name(model_.act()),
+                                static_cast<long long>(model_.dims().n_blocks), mtp_ ? " mtp" : "");
+    STRIX_CHECK(n > 0 && n < static_cast<int>(sizeof buf), "Mistral5Backend::state_fingerprint overflow");
+    return buf;
 }
 
 std::string Mistral5Backend::describe() const {

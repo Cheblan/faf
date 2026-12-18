@@ -15,10 +15,11 @@ namespace strix {
 class Mistral5Backend : public LmBackend {
 public:
     Mistral5Backend(const Mistral5Model &model, int64_t capacity, int64_t chunk, bool use_mtp = true,
-                    int64_t n_seqs = 1);
+                    int64_t n_seqs = 1, int64_t pool_capacity = 0);
 
     Mistral5Session &session() { return *session_; }
     void set_draft_vocab_filter(std::string f) { draft_vocab_filter_ = std::move(f); }
+    uint64_t state_bytes_at(int64_t n) const { return static_cast<uint64_t>(session_->state_bytes(n, 0)); }
 
     int64_t capacity() const override { return session_->capacity(); }
     int64_t max_chunk() const override { return session_->max_tokens(); }
@@ -79,13 +80,43 @@ public:
     void restore_snapshot(int slot) override { restore_snapshot(0, slot); }
     void restore_snapshot(int seq, int slot) override;
 
-    void export_snapshot(int slot, HostBuffer &out, int64_t from = 0) override;
-    uint64_t snapshot_bytes(int slot, int64_t from = 0) const override {
-        (void)slot, (void)from;
-        return 0;
+    int64_t kv_pool_free_pages() const override { return session_ ? session_->kv_pool_free_pages() : 0; }
+    int64_t kv_pool_total_pages() const override { return session_ ? session_->kv_pool_total_pages() : 0; }
+    bool kv_tail_page_shared() const override { return kv_tail_page_shared(0); }
+    int64_t kv_private_pages() const override { return kv_private_pages(0); }
+    bool kv_tail_page_shared(int seq) const override {
+        check_seq(seq, "kv_tail_page_shared");
+        return session_ ? session_->kv_tail_page_shared(seq) : false;
     }
-    void import_state(const HostBuffer &state, int64_t n, int64_t from = 0) override;
-    std::string state_fingerprint() const override { return "mistral5-v2-gdp-hvd"; }
+    int64_t kv_private_pages(int seq) const override {
+        check_seq(seq, "kv_private_pages");
+        return session_ ? session_->kv_private_pages(seq) : 0;
+    }
+    int64_t probe_shared_prefix(const std::vector<int32_t> &tokens, int64_t max_tokens) const override {
+        return session_ ? session_->probe_shared_prefix(tokens, max_tokens) : 0;
+    }
+    bool publish_shared_prefix(const std::vector<int32_t> &tokens, int64_t pos) override {
+        return publish_shared_prefix(0, tokens, pos);
+    }
+    bool restore_shared_prefix(const std::vector<int32_t> &tokens, int64_t n_pages) override {
+        return restore_shared_prefix(0, tokens, n_pages);
+    }
+    bool publish_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t pos) override {
+        check_seq(seq, "publish_shared_prefix");
+        return session_ ? session_->publish_shared_prefix(seq, tokens, pos) : false;
+    }
+    bool restore_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t n_pages) override {
+        check_seq(seq, "restore_shared_prefix");
+        return session_ ? session_->restore_shared_prefix(seq, tokens, n_pages) : false;
+    }
+
+    void export_snapshot(int slot, HostBuffer &out, int64_t from = 0) override { export_snapshot(0, slot, out, from); }
+    void export_snapshot(int seq, int slot, HostBuffer &out, int64_t from = 0) override;
+    uint64_t snapshot_bytes(int slot, int64_t from = 0) const override { return snapshot_bytes(0, slot, from); }
+    uint64_t snapshot_bytes(int seq, int slot, int64_t from = 0) const override;
+    void import_state(const HostBuffer &state, int64_t n, int64_t from = 0) override { import_state(0, state, n, from); }
+    void import_state(int seq, const HostBuffer &state, int64_t n, int64_t from = 0) override;
+    std::string state_fingerprint() const override;
 
     std::string describe() const override;
 

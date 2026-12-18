@@ -41,7 +41,8 @@ __launch_bounds__(256) __global__
 void dsa_indexer_scores_coalesced_kernel(const T *__restrict__ q_idx, const T *__restrict__ k_cache,
                                          const float *__restrict__ w_idx, uint16_t *__restrict__ scores,
                                          int64_t scores_ld, int64_t T_len, int64_t pos0, int64_t H_idx, int64_t D_idx,
-                                         int64_t topk, float weights_scale) {
+                                         int64_t topk, float weights_scale,
+                                         const int32_t *__restrict__ block_table, int64_t page_stride_elems) {
     constexpr int kQT = 8;
     __shared__ __align__(16) float s_q[kQT * 8 * 128];  // up to 8 queries x 8 heads x 128 = 32 KiB
     __shared__ float s_w[kQT * 8];
@@ -68,7 +69,10 @@ void dsa_indexer_scores_coalesced_kernel(const T *__restrict__ q_idx, const T *_
     if (s > p_max) return;
 
     float k_reg[8];
-    const T *kp = k_cache + s * D_idx + k_lane * 8;
+    const int64_t k_off = block_table
+        ? (static_cast<int64_t>(block_table[s >> 8]) * page_stride_elems + (s & 255) * D_idx)
+        : (s * D_idx);
+    const T *kp = k_cache + k_off + k_lane * 8;
     if constexpr (sizeof(T) == 2) {
         const uint4 u = *reinterpret_cast<const uint4 *>(kp);
         const uint32_t w4[4] = {u.x, u.y, u.z, u.w};
@@ -104,7 +108,8 @@ void dsa_indexer_scores_coalesced_kernel(const T *__restrict__ q_idx, const T *_
 __launch_bounds__(128) __global__
 void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const uint16_t *__restrict__ k_cache,
                                     const float *__restrict__ w_idx, uint16_t *__restrict__ scores, int64_t scores_ld,
-                                    int64_t T_len, int64_t pos0, int64_t H_idx, int64_t topk, float weights_scale) {
+                                    int64_t T_len, int64_t pos0, int64_t H_idx, int64_t topk, float weights_scale,
+                                    const int32_t *__restrict__ block_table, int64_t page_stride_elems) {
     const int64_t k0 = static_cast<int64_t>(blockIdx.x) * 64;
     const int64_t t0 = static_cast<int64_t>(blockIdx.y) * 16;
     const int n_tok = static_cast<int>((T_len - t0 < 16) ? (T_len - t0) : 16);
@@ -120,13 +125,18 @@ void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const ui
     alignas(16) __shared__ uint16_t s_Q[16][136];
     __shared__ float s_w[16][8];
 
+    // k0 is a multiple of 64, which divides 256: all 64 keys in this block reside on one physical page.
+    const uint16_t *k_base = block_table
+        ? (k_cache + static_cast<int64_t>(block_table[k0 >> 8]) * page_stride_elems + (k0 & 255) * 128)
+        : (k_cache + k0 * 128);
+
     // Load K[64, 128] into s_K[64][136] (each wave loads 16 keys: 1 key per step, 16 lanes x 8 BF16s)
     for (int k_off = 0; k_off < 16; ++k_off) {
         const int kj = wid * 16 + k_off;
         const int64_t s = k0 + kj;
         uint4 val = {0, 0, 0, 0};
         if (s <= p_max && lane < 16) {
-            val = *reinterpret_cast<const uint4 *>(k_cache + s * 128 + lane * 8);
+            val = *reinterpret_cast<const uint4 *>(k_base + kj * 128 + lane * 8);
         }
         if (lane < 16) *reinterpret_cast<uint4 *>(&s_K[kj][lane * 8]) = val;
     }
@@ -567,12 +577,17 @@ void dsa_indexer_weights_proj_kernel(const T *__restrict__ x, const float *__res
 
 template <typename T>
 __launch_bounds__(256) __global__
-void copy_k_idx_kernel(const T *__restrict__ k_in, T *__restrict__ k_cache, int64_t T_len, int64_t pos0, int64_t D) {
+void copy_k_idx_kernel(const T *__restrict__ k_in, T *__restrict__ k_cache, int64_t T_len, int64_t pos0, int64_t D,
+                       const int32_t *__restrict__ block_table, int64_t page_stride_elems) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= T_len * D) return;
     const int64_t t = idx / D;
     const int64_t d = idx - t * D;
-    k_cache[(pos0 + t) * D + d] = k_in[idx];
+    const int64_t p = pos0 + t;
+    const int64_t dst = block_table
+        ? (static_cast<int64_t>(block_table[p >> 8]) * page_stride_elems + (p & 255) * D + d)
+        : (p * D + d);
+    k_cache[dst] = k_in[idx];
 }
 
 }  // namespace
@@ -584,9 +599,15 @@ size_t dsa_topk_workspace_bytes(int64_t max_T) {
 void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float *w_idx, int32_t *topk_out,
                              uint16_t *scores_ws, int64_t scores_ld, int64_t T, int64_t pos0, int64_t H_idx,
                              int64_t D_idx, int64_t topk, float weights_scale, Act act, hipStream_t stream,
-                             void *topk_ws) {
+                             void *topk_ws, const int32_t *block_table, int64_t page_stride_bytes) {
     if (T <= 0) return;
     STRIX_CHECK(H_idx <= 8 && D_idx == 128, "dsa_indexer_scores_topk: expected H_idx<=8, D_idx=128");
+    const int64_t elem_bytes = (act == Act::BF16) ? 2 : 4;
+    if (block_table != nullptr) {
+        STRIX_CHECK(page_stride_bytes > 0 && (page_stride_bytes % elem_bytes) == 0,
+                    "dsa_indexer_scores_topk: invalid page_stride_bytes=", page_stride_bytes);
+    }
+    const int64_t page_stride_elems = block_table ? (page_stride_bytes / elem_bytes) : 0;
     if (pos0 + T > topk && q_idx != nullptr) {
         STRIX_CHECK(scores_ws != nullptr && scores_ld >= pos0 + T,
                     "dsa_indexer_scores_topk: scores_ws required when pos0 + T > topk");
@@ -594,17 +615,20 @@ void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float
             const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 63) / 64), static_cast<unsigned>((T + 15) / 16));
             hipLaunchKernelGGL(dsa_indexer_scores_wmma_kernel, grid_sc, dim3(128), 0, stream,
                                static_cast<const uint16_t *>(q_idx), static_cast<const uint16_t *>(k_cache), w_idx,
-                               scores_ws, scores_ld, T, pos0, H_idx, topk, weights_scale);
+                               scores_ws, scores_ld, T, pos0, H_idx, topk, weights_scale, block_table,
+                               page_stride_elems);
         } else {
             const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), static_cast<unsigned>((T + 7) / 8));
             if (act == Act::BF16) {
                 hipLaunchKernelGGL(dsa_indexer_scores_coalesced_kernel<uint16_t>, grid_sc, dim3(256), 0, stream,
                                    static_cast<const uint16_t *>(q_idx), static_cast<const uint16_t *>(k_cache), w_idx,
-                                   scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale);
+                                   scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale, block_table,
+                                   page_stride_elems);
             } else {
                 hipLaunchKernelGGL(dsa_indexer_scores_coalesced_kernel<float>, grid_sc, dim3(256), 0, stream,
                                    static_cast<const float *>(q_idx), static_cast<const float *>(k_cache), w_idx,
-                                   scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale);
+                                   scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale, block_table,
+                                   page_stride_elems);
             }
         }
         STRIX_HIP_CHECK(hipGetLastError(), "dsa_indexer_scores launch");
@@ -647,15 +671,23 @@ void dsa_indexer_weights_proj(const void *x, const float *w_f32, float *out_f32,
     STRIX_HIP_CHECK(hipGetLastError(), "dsa_indexer_weights_proj launch");
 }
 
-void copy_k_idx(const void *k_in, void *k_cache, int64_t T, int64_t pos0, int64_t D, Act act, hipStream_t stream) {
+void copy_k_idx(const void *k_in, void *k_cache, int64_t T, int64_t pos0, int64_t D, Act act, hipStream_t stream,
+                const int32_t *block_table, int64_t page_stride_bytes) {
     if (T <= 0) return;
+    const int64_t elem_bytes = (act == Act::BF16) ? 2 : 4;
+    if (block_table != nullptr) {
+        STRIX_CHECK(page_stride_bytes > 0 && (page_stride_bytes % elem_bytes) == 0,
+                    "copy_k_idx: invalid page_stride_bytes=", page_stride_bytes);
+    }
+    const int64_t page_stride_elems = block_table ? (page_stride_bytes / elem_bytes) : 0;
     const dim3 grid(static_cast<unsigned>((T * D + 255) / 256));
     if (act == Act::BF16) {
         hipLaunchKernelGGL(copy_k_idx_kernel<uint16_t>, grid, dim3(256), 0, stream,
-                           static_cast<const uint16_t *>(k_in), static_cast<uint16_t *>(k_cache), T, pos0, D);
+                           static_cast<const uint16_t *>(k_in), static_cast<uint16_t *>(k_cache), T, pos0, D,
+                           block_table, page_stride_elems);
     } else {
         hipLaunchKernelGGL(copy_k_idx_kernel<float>, grid, dim3(256), 0, stream, static_cast<const float *>(k_in),
-                           static_cast<float *>(k_cache), T, pos0, D);
+                           static_cast<float *>(k_cache), T, pos0, D, block_table, page_stride_elems);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "copy_k_idx launch");
 }

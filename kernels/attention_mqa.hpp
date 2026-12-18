@@ -19,10 +19,12 @@ size_t dsa_mqa_split_workspace_bytes(int64_t max_T, int64_t Hq, int64_t D);
 // split_ws: optional scratch (dsa_mqa_split_workspace_bytes(T, Hq, D)) for Split-K decode parallelism.
 void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, const int32_t *topk_idx, void *out,
                        int64_t T, int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
-                       hipStream_t stream, float *split_ws = nullptr);
+                       hipStream_t stream, float *split_ws = nullptr, const int32_t *block_table = nullptr,
+                       int64_t page_stride_bytes = 0);
 
 // Split merged attn_qkv [T, q_dim + 2*kv_dim] -> q_out [T, q_dim], k_cache[pos0..], v_cache[pos0..].
 void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,
-                             int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream);
+                             int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream,
+                             const int32_t *block_table = nullptr, int64_t page_stride_bytes = 0);
 
 }  // namespace strix::kernels

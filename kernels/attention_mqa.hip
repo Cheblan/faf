@@ -23,7 +23,8 @@ template <typename T>
 __launch_bounds__(32) __global__
 void dsa_mqa_attention_kernel(const T *__restrict__ q, const T *__restrict__ k_cache, const T *__restrict__ v_cache,
                               const int32_t *__restrict__ topk_idx, T *__restrict__ out, int64_t T_len, int64_t pos0,
-                              int64_t Hq, int64_t D, int64_t topk, float scale) {
+                              int64_t Hq, int64_t D, int64_t topk, float scale,
+                              const int32_t *__restrict__ block_table, int64_t page_stride_elems) {
     // 1 Wave32 per (t, h), D = 256 -> lane owns 8 contiguous dims [lane*8 .. lane*8+7] for coalesced uint4 loads!
     const int lane = threadIdx.x & 31;
     const int64_t h = static_cast<int64_t>(blockIdx.x);
@@ -61,8 +62,11 @@ void dsa_mqa_attention_kernel(const T *__restrict__ q, const T *__restrict__ k_c
     for (int64_t j = 0; j < n_keys; ++j) {
         const int64_t s = sparse ? static_cast<int64_t>(idx_row[j]) : j;
         if (s < 0 || s > p) continue;
-        const T *k_ptr = k_cache + s * D + lane * 8;
-        const T *v_ptr = v_cache + s * D + lane * 8;
+        const int64_t row_off = block_table
+            ? (static_cast<int64_t>(block_table[s >> 8]) * page_stride_elems + (s & 255) * D)
+            : (s * D);
+        const T *k_ptr = k_cache + row_off + lane * 8;
+        const T *v_ptr = v_cache + row_off + lane * 8;
 
         float dot = 0.0f;
         float v_reg[8];
@@ -114,7 +118,7 @@ __launch_bounds__(64) __global__
 void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t *__restrict__ k_cache,
                                  const uint16_t *__restrict__ v_cache, const int32_t *__restrict__ topk_idx,
                                  uint16_t *__restrict__ out, int64_t T_len, int64_t pos0, int64_t topk,
-                                 float scale) {
+                                 float scale, const int32_t *__restrict__ block_table, int64_t page_stride_elems) {
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
     const int tid = threadIdx.x;
@@ -170,7 +174,9 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
             int32_t k_pos = -1;
             if (idx < total_keys) {
                 const int32_t raw = dense ? static_cast<int32_t>(idx) : t_topk[idx];
-                if (raw >= 0 && static_cast<int64_t>(raw) <= pos) k_pos = raw;
+                if (raw >= 0 && static_cast<int64_t>(raw) <= pos) {
+                    k_pos = block_table ? ((block_table[raw >> 8] << 8) | (raw & 255)) : raw;
+                }
             }
             s_key_idx[tid] = k_pos;
         }
@@ -182,7 +188,10 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
             const int32_t k_pos = s_key_idx[j];
             uint4 val = {0, 0, 0, 0};
             if (k_pos >= 0) {
-                val = *reinterpret_cast<const uint4 *>(k_cache + static_cast<int64_t>(k_pos) * D + lane * 8);
+                const int64_t row_off = block_table
+                    ? (static_cast<int64_t>(k_pos >> 8) * page_stride_elems + static_cast<int64_t>(k_pos & 255) * D)
+                    : (static_cast<int64_t>(k_pos) * D);
+                val = *reinterpret_cast<const uint4 *>(k_cache + row_off + lane * 8);
             }
             *reinterpret_cast<uint4 *>(&u_kv.K[j][lane * 8]) = val;
         }
@@ -253,7 +262,11 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
                 const int d0 = d_blk * 64 + l8 * 8;
                 uint4 val = {0, 0, 0, 0};
                 if (k_pos >= 0) {
-                    val = *reinterpret_cast<const uint4 *>(v_cache + static_cast<int64_t>(k_pos) * D + d0);
+                    const int64_t row_off = block_table
+                        ? (static_cast<int64_t>(k_pos >> 8) * page_stride_elems +
+                           static_cast<int64_t>(k_pos & 255) * D)
+                        : (static_cast<int64_t>(k_pos) * D);
+                    val = *reinterpret_cast<const uint4 *>(v_cache + row_off + d0);
                 }
                 const uint32_t w[4] = {val.x, val.y, val.z, val.w};
 #pragma unroll
@@ -300,7 +313,8 @@ template <typename T>
 __launch_bounds__(32) __global__
 void dsa_mqa_split_kernel(const T *__restrict__ q, const T *__restrict__ k_cache, const T *__restrict__ v_cache,
                           const int32_t *__restrict__ topk_idx, float *__restrict__ split_ws, int64_t T_len,
-                          int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale) {
+                          int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale,
+                          const int32_t *__restrict__ block_table, int64_t page_stride_elems) {
     const int lane = threadIdx.x & 31;
     const int64_t h = static_cast<int64_t>(blockIdx.x);
     const int64_t t = static_cast<int64_t>(blockIdx.y);
@@ -340,8 +354,11 @@ void dsa_mqa_split_kernel(const T *__restrict__ q, const T *__restrict__ k_cache
     for (int64_t j = j0; j < j1; ++j) {
         const int64_t s = sparse ? static_cast<int64_t>(idx_row[j]) : j;
         if (s < 0 || s > p) continue;
-        const T *k_ptr = k_cache + s * D + lane * 8;
-        const T *v_ptr = v_cache + s * D + lane * 8;
+        const int64_t row_off = block_table
+            ? (static_cast<int64_t>(block_table[s >> 8]) * page_stride_elems + (s & 255) * D)
+            : (s * D);
+        const T *k_ptr = k_cache + row_off + lane * 8;
+        const T *v_ptr = v_cache + row_off + lane * 8;
 
         float dot = 0.0f;
         float v_reg[8];
@@ -437,7 +454,8 @@ template <typename T>
 __launch_bounds__(256) __global__
 void split_dsa_qkv_and_cache_kernel(const T *__restrict__ qkv, T *__restrict__ q_out, T *__restrict__ k_cache,
                                     T *__restrict__ v_cache, int64_t T_len, int64_t pos0, int64_t q_dim,
-                                    int64_t kv_dim) {
+                                    int64_t kv_dim, const int32_t *__restrict__ block_table,
+                                    int64_t page_stride_elems) {
     const int64_t row_w = q_dim + 2 * kv_dim;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= T_len * row_w) return;
@@ -445,10 +463,16 @@ void split_dsa_qkv_and_cache_kernel(const T *__restrict__ qkv, T *__restrict__ q
     const int64_t c = idx - t * row_w;
     if (c < q_dim) {
         q_out[t * q_dim + c] = qkv[idx];
-    } else if (c < q_dim + kv_dim) {
-        k_cache[(pos0 + t) * kv_dim + (c - q_dim)] = qkv[idx];
     } else {
-        v_cache[(pos0 + t) * kv_dim + (c - q_dim - kv_dim)] = qkv[idx];
+        const int64_t p = pos0 + t;
+        const int64_t dst_row = block_table
+            ? (static_cast<int64_t>(block_table[p >> 8]) * page_stride_elems + (p & 255) * kv_dim)
+            : (p * kv_dim);
+        if (c < q_dim + kv_dim) {
+            k_cache[dst_row + (c - q_dim)] = qkv[idx];
+        } else {
+            v_cache[dst_row + (c - q_dim - kv_dim)] = qkv[idx];
+        }
     }
 }
 
@@ -460,27 +484,34 @@ size_t dsa_mqa_split_workspace_bytes(int64_t max_T, int64_t Hq, int64_t D) {
 
 void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, const int32_t *topk_idx, void *out,
                        int64_t T, int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
-                       hipStream_t stream, float *split_ws) {
+                       hipStream_t stream, float *split_ws, const int32_t *block_table, int64_t page_stride_bytes) {
     if (T <= 0) return;
     STRIX_CHECK(D == 256, "dsa_mqa_attention: expected D=256, got ", D);
+    const int64_t elem_bytes = (act == Act::BF16) ? 2 : 4;
+    if (block_table != nullptr) {
+        STRIX_CHECK(page_stride_bytes > 0 && (page_stride_bytes % elem_bytes) == 0,
+                    "dsa_mqa_attention: invalid page_stride_bytes=", page_stride_bytes);
+    }
+    const int64_t page_stride_elems = block_table ? (page_stride_bytes / elem_bytes) : 0;
     if (act == Act::BF16 && Hq == 16 && D == 256 && T >= 32) {
         hipLaunchKernelGGL(dsa_mqa_prefill_wmma_kernel, dim3(static_cast<unsigned>(T)), dim3(64), 0, stream,
                            static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
                            static_cast<const uint16_t *>(v_cache), topk_idx, static_cast<uint16_t *>(out), T, pos0,
-                           topk, scale);
+                           topk, scale, block_table, page_stride_elems);
     } else if (split_ws != nullptr && T <= 8 && (pos0 + 1) >= 32) {
         const dim3 sgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T), static_cast<unsigned>(kDsaSplits));
         const dim3 mgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T));
         if (act == Act::BF16) {
             hipLaunchKernelGGL(dsa_mqa_split_kernel<uint16_t>, sgrid, dim3(32), 0, stream,
                                static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
-                               static_cast<const uint16_t *>(v_cache), topk_idx, split_ws, T, pos0, Hq, D, topk, scale);
+                               static_cast<const uint16_t *>(v_cache), topk_idx, split_ws, T, pos0, Hq, D, topk, scale,
+                               block_table, page_stride_elems);
             hipLaunchKernelGGL(dsa_mqa_merge_kernel<uint16_t>, mgrid, dim3(32), 0, stream, split_ws,
                                static_cast<uint16_t *>(out), T, Hq, D);
         } else {
             hipLaunchKernelGGL(dsa_mqa_split_kernel<float>, sgrid, dim3(32), 0, stream, static_cast<const float *>(q),
                                static_cast<const float *>(k_cache), static_cast<const float *>(v_cache), topk_idx,
-                               split_ws, T, pos0, Hq, D, topk, scale);
+                               split_ws, T, pos0, Hq, D, topk, scale, block_table, page_stride_elems);
             hipLaunchKernelGGL(dsa_mqa_merge_kernel<float>, mgrid, dim3(32), 0, stream, split_ws,
                                static_cast<float *>(out), T, Hq, D);
         }
@@ -490,30 +521,39 @@ void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, 
             hipLaunchKernelGGL(dsa_mqa_attention_kernel<uint16_t>, grid, dim3(32), 0, stream,
                                static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
                                static_cast<const uint16_t *>(v_cache), topk_idx, static_cast<uint16_t *>(out), T, pos0,
-                               Hq, D, topk, scale);
+                               Hq, D, topk, scale, block_table, page_stride_elems);
         } else {
             hipLaunchKernelGGL(dsa_mqa_attention_kernel<float>, grid, dim3(32), 0, stream,
                                static_cast<const float *>(q), static_cast<const float *>(k_cache),
                                static_cast<const float *>(v_cache), topk_idx, static_cast<float *>(out), T, pos0, Hq, D,
-                               topk, scale);
+                               topk, scale, block_table, page_stride_elems);
         }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "dsa_mqa_attention launch");
 }
 
 void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,
-                             int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream) {
+                             int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream,
+                             const int32_t *block_table, int64_t page_stride_bytes) {
     if (T <= 0) return;
+    const int64_t elem_bytes = (act == Act::BF16) ? 2 : 4;
+    if (block_table != nullptr) {
+        STRIX_CHECK(page_stride_bytes > 0 && (page_stride_bytes % elem_bytes) == 0,
+                    "split_dsa_qkv_and_cache: invalid page_stride_bytes=", page_stride_bytes);
+    }
+    const int64_t page_stride_elems = block_table ? (page_stride_bytes / elem_bytes) : 0;
     const int64_t total = T * (q_dim + 2 * kv_dim);
     const dim3 grid(static_cast<unsigned>((total + 255) / 256));
     if (act == Act::BF16) {
         hipLaunchKernelGGL(split_dsa_qkv_and_cache_kernel<uint16_t>, grid, dim3(256), 0, stream,
                            static_cast<const uint16_t *>(qkv), static_cast<uint16_t *>(q_out),
-                           static_cast<uint16_t *>(k_cache), static_cast<uint16_t *>(v_cache), T, pos0, q_dim, kv_dim);
+                           static_cast<uint16_t *>(k_cache), static_cast<uint16_t *>(v_cache), T, pos0, q_dim, kv_dim,
+                           block_table, page_stride_elems);
     } else {
         hipLaunchKernelGGL(split_dsa_qkv_and_cache_kernel<float>, grid, dim3(256), 0, stream,
                            static_cast<const float *>(qkv), static_cast<float *>(q_out),
-                           static_cast<float *>(k_cache), static_cast<float *>(v_cache), T, pos0, q_dim, kv_dim);
+                           static_cast<float *>(k_cache), static_cast<float *>(v_cache), T, pos0, q_dim, kv_dim,
+                           block_table, page_stride_elems);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "split_dsa_qkv_and_cache launch");
 }

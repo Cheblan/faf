@@ -14,6 +14,8 @@
 #include "kernels/types.hpp"
 #include "runtime/device_buffer.hpp"
 #include "runtime/faf_loader.hpp"
+#include "runtime/gdn_branch_cache.hpp"
+#include "runtime/kv_page_pool.hpp"
 #include "runtime/mxfp4_device.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q8_device.hpp"
@@ -177,6 +179,7 @@ private:
 struct Mistral5Snapshot {
     int64_t pos = 0;
     int64_t mtp_pos = 0;
+    uint64_t reset_epoch = 0;
     std::vector<std::vector<uint8_t>> gdp_conv_states;
     std::vector<std::vector<float>> gdp_s_states;
     std::vector<uint8_t> last_h;
@@ -185,7 +188,7 @@ struct Mistral5Snapshot {
 class Mistral5Session {
 public:
     Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs = 1,
-                    bool use_mtp = true);
+                    bool use_mtp = true, int64_t pool_capacity = 0);
     ~Mistral5Session();
     Mistral5Session(const Mistral5Session &) = delete;
     Mistral5Session &operator=(const Mistral5Session &) = delete;
@@ -198,7 +201,20 @@ public:
 
     Mistral5Snapshot make_snapshot(int seq = 0) const;
     void save_snapshot(Mistral5Snapshot &snap, int seq = 0) const;
+    bool can_restore_snapshot(const Mistral5Snapshot &snap, int seq = 0) const;
     void restore_snapshot(const Mistral5Snapshot &snap, int seq = 0);
+
+    size_t state_bytes(int64_t n, int64_t from = 0) const;
+    void export_state(int seq, const Mistral5Snapshot &snap, uint8_t *out, size_t bytes, int64_t from = 0) const;
+    void import_state(int seq, const uint8_t *in, size_t bytes, int64_t n, int64_t from = 0);
+
+    int64_t kv_pool_free_pages() const { return kv_pool_ ? kv_pool_->free_pages() : 0; }
+    int64_t kv_pool_total_pages() const { return kv_pool_ ? kv_pool_->total_pages() : 0; }
+    bool kv_tail_page_shared(int seq = 0) const;
+    int64_t kv_private_pages(int seq = 0) const;
+    int64_t probe_shared_prefix(const std::vector<int32_t> &tokens, int64_t max_tokens) const;
+    bool publish_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t pos);
+    bool restore_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t n_pages);
 
     static constexpr int64_t kMaxVerifyRows = 16;
 
@@ -251,16 +267,18 @@ private:
         DeviceBuffer<uint8_t> conv;
         DeviceBuffer<float> s;
     };
-    struct DsaState {
-        DeviceBuffer<uint8_t> k_cache, v_cache, k_idx_cache;
-    };
     struct SeqState {
         int64_t pos = 0;
         int64_t mtp_pos = 0;
         std::vector<GdpState> gdp;
         std::vector<GdpState> gdp_spare;
-        std::vector<DsaState> dsa;
-        DsaState mtp_dsa;
+        std::vector<int32_t> block_table;
+        DeviceBuffer<int32_t> dev_block_table;
+        size_t synced_pages = 0;
+        int64_t ensured_rows = 0;
+        uint64_t reset_epoch = 1;
+        int64_t imported_at = -1;
+        hipStream_t copy_stream = nullptr;
         DeviceBuffer<uint8_t> last_h;
         DeviceBuffer<uint8_t> mtp_chain_h;
         DeviceBuffer<uint8_t> verify_prev_h;
@@ -269,10 +287,12 @@ private:
         int64_t verify_T = 0;
     };
 
+    void ensure_rows_for_write(SeqState &st, int64_t write_start, int64_t write_end);
+    void truncate_rows(SeqState &st, int64_t keep);
     std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify);
     void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify);
-    bool run_dsa_block(const Mistral5Model::Block &b, DsaState &st, const void *x_in, void *out, int64_t T,
-                       int64_t pos0, bool x_rot_ready = false);
+    bool run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, SeqState &st, const void *x_in, void *out,
+                       int64_t T, int64_t pos0, bool x_rot_ready = false);
     void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T,
                      bool shared_from_rot = false);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
@@ -286,6 +306,8 @@ private:
     bool use_mtp_ = false;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     hipStream_t stream_ = nullptr;
+    std::unique_ptr<runtime::KvPagePool> kv_pool_;
+    runtime::GdnBranchCache branch_cache_;
     std::vector<SeqState> seqs_;
 
     // Shared scratch buffers
