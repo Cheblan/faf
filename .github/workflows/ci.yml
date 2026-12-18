@@ -21,6 +21,7 @@ jobs:
       hip_build: ${{ steps.filter.outputs.hip_build }}
       webui_go: ${{ steps.filter.outputs.webui_go }}
       webui_frontend: ${{ steps.filter.outputs.webui_frontend }}
+      packaging_smoke: ${{ steps.filter.outputs.packaging_smoke }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +34,7 @@ jobs:
           hip_build=false
           webui_go=false
           webui_frontend=false
+          packaging_smoke=false
 
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             files=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...HEAD")
@@ -43,6 +45,7 @@ jobs:
               hip_build=true
               webui_go=true
               webui_frontend=true
+              packaging_smoke=true
               files=""
             else
               files=$(git diff --name-only "$before" "${{ github.sha }}")
@@ -57,6 +60,10 @@ jobs:
                 hip_build=true
                 webui_go=true
                 webui_frontend=true
+                packaging_smoke=true
+                ;;
+              .github/workflows/release.yml|packaging/*|deploy/container/*|compose.yaml|docs/DEPLOYMENT.md)
+                packaging_smoke=true
                 ;;
               CMakeLists.txt|CMakePresets.json)
                 host_tests=true
@@ -96,6 +103,7 @@ jobs:
             echo "hip_build=$hip_build"
             echo "webui_go=$webui_go"
             echo "webui_frontend=$webui_frontend"
+            echo "packaging_smoke=$packaging_smoke"
           } >> "$GITHUB_OUTPUT"
 
   host-tests:
@@ -230,8 +238,66 @@ jobs:
           npm ci --offline
           npm run build
 
+  packaging-smoke:
+    needs: [changes]
+    if: needs.changes.outputs.packaging_smoke == 'true'
+    runs-on: faf-pr
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint packaging scripts and run fastasfuck-allow tests
+        run: |
+          set -euo pipefail
+          for s in packaging/scripts/*.sh; do
+            sh -n "$s"
+          done
+          bash -n packaging/scripts/fastasfuck-allow
+          packaging/scripts/test_fastasfuck_allow.sh
+      - name: Validate nfpm configs and stub-build deb/rpm/archlinux
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          for cfg in ("packaging/nfpm.yaml", "packaging/nfpm-webui.yaml"):
+              with open(cfg) as f:
+                  text = f.read()
+              if not re.search(r'^name:\s*"?[^"\s]+', text, re.M):
+                  sys.exit(f"{cfg}: missing name")
+              srcs = re.findall(r'^\s*-\s*src:\s*"?([^"\n]+?)"?\s*$', text, re.M)
+              if not srcs:
+                  sys.exit(f"{cfg}: empty contents")
+              for src in srcs:
+                  if src.startswith("build/stage/") or src.startswith("webui/frontend/dist"):
+                      continue
+                  if not os.path.exists(src):
+                      sys.exit(f"{cfg}: missing non-staged source '{src}'")
+              for m in re.finditer(r'^\s*(postinstall|preremove|preinstall|postremove):\s*"?([^"\n]+?)"?\s*$', text, re.M):
+                  if not os.path.exists(m.group(2)):
+                      sys.exit(f"{cfg}: missing script {m.group(1)}='{m.group(2)}'")
+          print("nfpm source & script contract OK")
+          PY
+          if command -v nfpm >/dev/null 2>&1; then
+            mkdir -p build/stage/bin build/stage/libexec webui/frontend/dist /tmp/nfpm-smoke
+            for b in fastasfuck_server fastasfuck-supervisor fastasfuck-webui inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do
+              printf '#!/bin/sh\nexit 0\n' > "build/stage/bin/$b"
+              chmod 0755 "build/stage/bin/$b"
+            done
+            printf '#!/bin/sh\nexit 0\n' > build/stage/libexec/cfgcheck
+            chmod 0755 build/stage/libexec/cfgcheck
+            echo "ok" > webui/frontend/dist/index.html
+            VERSION=0.0.0-smoke
+            export VERSION
+            for cfg in packaging/nfpm.yaml packaging/nfpm-webui.yaml; do
+              for pkg in deb rpm archlinux; do
+                nfpm pkg --config "$cfg" --packager "$pkg" --target /tmp/nfpm-smoke/
+              done
+            done
+            ls -lh /tmp/nfpm-smoke/
+          else
+            echo "::notice::nfpm not installed in runner image; skipped stub archive generation (YAML contract passed)."
+          fi
+
   ci-gate:
-    needs: [changes, host-tests, hip-build-audit, webui-go, webui-frontend]
+    needs: [changes, host-tests, hip-build-audit, webui-go, webui-frontend, packaging-smoke]
     if: always()
     runs-on: faf-pr
     steps:
@@ -243,7 +309,8 @@ jobs:
             "${{ needs.host-tests.result }}" \
             "${{ needs.hip-build-audit.result }}" \
             "${{ needs.webui-go.result }}" \
-            "${{ needs.webui-frontend.result }}"; do
+            "${{ needs.webui-frontend.result }}" \
+            "${{ needs.packaging-smoke.result }}"; do
             if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
               echo "CI gate failed: upstream job result=$res"
               exit 1

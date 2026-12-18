@@ -1,0 +1,34 @@
+name: "fastasfuck-webui"
+arch: "amd64"
+platform: "linux"
+version: "${VERSION}"
+section: "web"
+priority: "optional"
+maintainer: "Cheblan <lminener@gmail.com>"
+description: "Web UI control panel for FastAsFuck inference engine"
+homepage: "https://github.com/Cheblan/fastasfuck"
+license: "MIT"
+
+depends:
+  - fastasfuck
+
+contents:
+  - src: build/stage/bin/fastasfuck-webui
+    dst: /usr/bin/fastasfuck-webui
+    file_info:
+      mode: 0755
+  - src: build/stage/libexec/cfgcheck
+    dst: /usr/libexec/fastasfuck/cfgcheck
+    file_info:
+      mode: 0755
+  - src: webui/frontend/dist
+    dst: /usr/share/fastasfuck-webui/static
+    type: tree
+  - src: packaging/systemd/fastasfuck-webui.service
+    dst: /usr/lib/systemd/system/fastasfuck-webui.service
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/scripts/postinstall-webui.sh
+  preremove: packaging/scripts/preremove-webui.sh
