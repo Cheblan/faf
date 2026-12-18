@@ -31,4 +31,9 @@ void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float
 void copy_k_idx(const void *k_in, void *k_cache, int64_t T, int64_t pos0, int64_t D, Act act, hipStream_t stream,
                 const int32_t *block_table = nullptr, int64_t page_stride_bytes = 0);
 
+// Fused layernorm_f32 (D = 128) + copy_k_idx into [cap, D] (or paged [page, 256, D]).
+void layernorm_f32_copy_k_idx(const void *k_in, const float *norm_w, const float *norm_b, void *k_cache, int64_t T,
+                              int64_t pos0, int64_t D, float eps, Act act, hipStream_t stream,
+                              const int32_t *block_table = nullptr, int64_t page_stride_bytes = 0);
+
 }  // namespace strix::kernels

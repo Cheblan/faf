@@ -476,6 +476,67 @@ void mxfp4_combine_reduce_kernel(const float *__restrict__ partial, const int32_
 }
 
 template <typename T>
+__launch_bounds__(256) __global__
+void mxfp4_combine_reduce_rmsnorm_kernel(const float *__restrict__ partial, const int32_t *__restrict__ ids,
+                                         const float *__restrict__ coef, int64_t E, int64_t M, int64_t A,
+                                         int64_t K_out, const float *__restrict__ norm_w, float eps,
+                                         T *__restrict__ y) {
+    __shared__ float s_red[8];
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    constexpr int kMaxPerThread = 8;
+    float vals[kMaxPerThread];
+    float ss = 0.0f;
+    int k = 0;
+    for (int64_t n = tid; n < K_out; n += 256, ++k) {
+        float acc = 0.0f;
+        for (int64_t a = 0; a < A; ++a) {
+            const int64_t ma = m * A + a;
+            const int32_t eid = ids[ma];
+            const float c = coef[ma];
+            if (eid >= 0 && eid < E && c != 0.0f) {
+                acc += c * partial[ma * K_out + n];
+            }
+        }
+        const float v = (sizeof(T) == 2) ? bf16_bits_to_f32(f32_to_bf16_bits(acc)) : acc;
+        vals[k] = v;
+        ss += v * v;
+    }
+    ss = wave32_sum(ss);
+    if (lane == 0) s_red[wave] = ss;
+    __syncthreads();
+    if (wave == 0) {
+        float s = (lane < 8) ? s_red[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_down(s, off, 32);
+        if (lane == 0) s_red[0] = rsqrtf(s / static_cast<float>(K_out) + eps);
+    }
+    __syncthreads();
+    const float inv = s_red[0];
+    k = 0;
+    for (int64_t n = tid; n < K_out; n += 256, ++k) {
+        store(y, m * K_out + n, vals[k] * inv * norm_w[n]);
+    }
+}
+
+template <typename T>
+inline void launch_mxfp4_combine_reduce_t(const float *partial, const int32_t *ids, const float *coef, int64_t E,
+                                          int64_t M, int64_t A, int64_t K_out, T *y, const float *norm_w,
+                                          float norm_eps, hipStream_t stream) {
+    if (norm_w != nullptr && K_out <= 2048) {
+        hipLaunchKernelGGL(mxfp4_combine_reduce_rmsnorm_kernel<T>, dim3(static_cast<unsigned>(M)), dim3(256), 0, stream,
+                           partial, ids, coef, E, M, A, K_out, norm_w, norm_eps, y);
+    } else {
+        const dim3 rgrid(static_cast<unsigned>((M * K_out + 255) / 256));
+        hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<T>, rgrid, dim3(256), 0, stream, partial, ids, coef, E, M, A,
+                           K_out, y);
+    }
+}
+
+template <typename T>
 __launch_bounds__(kDecodeThreads) __global__
 void mxfp4_combine_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w_q, const uint8_t *__restrict__ w_sc,
                           int64_t E, const int32_t *__restrict__ ids, const float *__restrict__ coef, int64_t M,
@@ -920,7 +981,7 @@ void linear_mxfp4_experts_gather_clamped_relu2_dedup(const void *x, const Mxfp4D
 
 void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
                                   const float *coef, int64_t M, int64_t A, void *y, Act act, hipStream_t stream,
-                                  float *partial) {
+                                  float *partial, const float *norm_w, float norm_eps) {
     if (M <= 0 || A <= 0) return;
     STRIX_CHECK(E >= 1 && w2.G == 32 && w2.K % 32 == 0 && w2.N % E == 0,
                 "linear_mxfp4_experts_combine: invalid w2 shape");
@@ -928,17 +989,16 @@ void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int6
     const int64_t I = w2.K;
     if (partial != nullptr) {
         const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
-        const dim3 rgrid(static_cast<unsigned>((M * K_out + 255) / 256));
         if (act == Act::BF16) {
             hipLaunchKernelGGL(mxfp4_combine_partial_kernel<uint16_t>, grid, dim3(kDedupThreads), 0, stream,
                                static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out, I, partial);
-            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef,
-                               E, M, A, K_out, static_cast<uint16_t *>(y));
+            launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y),
+                                                    norm_w, norm_eps, stream);
         } else {
             hipLaunchKernelGGL(mxfp4_combine_partial_kernel<float>, grid, dim3(kDedupThreads), 0, stream,
                                static_cast<const float *>(h), w2.q, w2.scale, E, ids, M, A, K_out, I, partial);
-            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E,
-                               M, A, K_out, static_cast<float *>(y));
+            launch_mxfp4_combine_reduce_t<float>(partial, ids, coef, E, M, A, K_out, static_cast<float *>(y), norm_w,
+                                                 norm_eps, stream);
         }
     } else {
         const dim3 grid(static_cast<unsigned>((K_out + kDecodeWaves - 1) / kDecodeWaves), static_cast<unsigned>(M));
@@ -957,7 +1017,8 @@ void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int6
 
 void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
                                         const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
-                                        int64_t A, void *y, Act act, hipStream_t stream) {
+                                        int64_t A, void *y, Act act, hipStream_t stream, const float *norm_w,
+                                        float norm_eps) {
     if (M <= 0 || A <= 0) return;
     STRIX_CHECK(E >= 1 && w2.G == 32 && w2.K % 32 == 0 && w2.N % E == 0,
                 "linear_mxfp4_experts_combine_dedup: invalid w2 shape");
@@ -966,19 +1027,18 @@ void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2
     const int64_t K_out = w2.N / E;
     const int64_t I = w2.K;
     const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
-    const dim3 rgrid(static_cast<unsigned>((M * K_out + 255) / 256));
     if (act == Act::BF16) {
         hipLaunchKernelGGL(mxfp4_combine_partial_dedup_kernel<uint16_t>, grid, dim3(kDedupThreads), 0, stream,
                            static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
                            A, K_out, I, partial);
-        hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef, E, M,
-                           A, K_out, static_cast<uint16_t *>(y));
+        launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y), norm_w,
+                                                norm_eps, stream);
     } else {
         hipLaunchKernelGGL(mxfp4_combine_partial_dedup_kernel<float>, grid, dim3(kDedupThreads), 0, stream,
                            static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M, A,
                            K_out, I, partial);
-        hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E, M, A,
-                           K_out, static_cast<float *>(y));
+        launch_mxfp4_combine_reduce_t<float>(partial, ids, coef, E, M, A, K_out, static_cast<float *>(y), norm_w,
+                                             norm_eps, stream);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 dedup combine launch");
 }
@@ -1068,7 +1128,8 @@ void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp
 
 void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
                                           const float *coef, const void *ws, size_t ws_bytes, float *partial,
-                                          int64_t M, int64_t A, void *y, Act act, hipStream_t stream) {
+                                          int64_t M, int64_t A, void *y, Act act, hipStream_t stream,
+                                          const float *norm_w, float norm_eps) {
     if (M <= 0 || A <= 0) return;
     STRIX_CHECK(E >= 1 && w2.G == 32 && w2.K % 64 == 0 && w2.N % E == 0,
                 "linear_mxfp4_experts_combine_grouped: invalid w2 shape");
@@ -1077,7 +1138,6 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
     const int64_t K_out = w2.N / E;
     const int64_t I = w2.K;
     const int64_t S = M * A;
-    const dim3 rgrid(static_cast<unsigned>((M * K_out + 255) / 256));
     if (S / E >= 32) {
         const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
         const dim3 grid(static_cast<unsigned>((K_out + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_xtiles));
@@ -1085,14 +1145,14 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
             hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false, 128, true>), grid, dim3(256), 0, stream,
                                static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
                                M, A, K_out, I, partial, 0.0f);
-            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef,
-                               E, M, A, K_out, static_cast<uint16_t *>(y));
+            launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y),
+                                                    norm_w, norm_eps, stream);
         } else {
             hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false, 128, true>), grid, dim3(256), 0, stream,
                                static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
                                A, K_out, I, partial, 0.0f);
-            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E,
-                               M, A, K_out, static_cast<float *>(y));
+            launch_mxfp4_combine_reduce_t<float>(partial, ids, coef, E, M, A, K_out, static_cast<float *>(y), norm_w,
+                                                 norm_eps, stream);
         }
     } else {
         const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
@@ -1101,14 +1161,14 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
             hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false, 64, true>), grid, dim3(128), 0, stream,
                                static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
                                M, A, K_out, I, partial, 0.0f);
-            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef,
-                               E, M, A, K_out, static_cast<uint16_t *>(y));
+            launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y),
+                                                    norm_w, norm_eps, stream);
         } else {
             hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false, 64, true>), grid, dim3(128), 0, stream,
                                static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
                                A, K_out, I, partial, 0.0f);
-            hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E,
-                               M, A, K_out, static_cast<float *>(y));
+            launch_mxfp4_combine_reduce_t<float>(partial, ids, coef, E, M, A, K_out, static_cast<float *>(y), norm_w,
+                                                 norm_eps, stream);
         }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 grouped combine launch");

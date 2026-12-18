@@ -252,11 +252,11 @@ __global__ void __launch_bounds__(256, 4) HT4_CUMODE
 // Path 3: Large-M WMMA kernel (BM=64 or 128, BN=128, BK=32).
 // ============================================================================
 
-template <int BM, int BK, bool FusedOut, typename OutT = float>
+template <int BM, int BK, bool FusedOut, typename OutT = float, bool FusedClampedRelu2Rot = false, bool Bf16Act = true>
 __global__ void __launch_bounds__(256, 2) HT4_CUMODE
     linear_ht4_wmma_large_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                  const float *__restrict__ sv, OutT *__restrict__ y_out, int64_t M, int64_t N,
-                                 int64_t K) {
+                                 int64_t K, const float *__restrict__ down_su = nullptr, float clamp_scale = 0.0f) {
     static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
     static_assert(BK == 32, "BK must be 32");
     constexpr int BN = 128;
@@ -400,6 +400,10 @@ __global__ void __launch_bounds__(256, 2) HT4_CUMODE
         const int64_t fw_col0 = bn_base + (int64_t)lane * 4;
         float4 sv4 = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         if (sv != nullptr) sv4 = *reinterpret_cast<const float4 *>(sv + fw_col0);
+        float4 dsu4 = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        if constexpr (FusedClampedRelu2Rot) {
+            if (down_su != nullptr) dsu4 = *reinterpret_cast<const float4 *>(down_su + fw_col0);
+        }
 
         constexpr int kStrips = BM / 16;  // 4 for BM=64, 8 for BM=128
 #pragma unroll
@@ -432,7 +436,27 @@ __global__ void __launch_bounds__(256, 2) HT4_CUMODE
                     v2 *= kInvSqrt128 * sv4.z;
                     v3 *= kInvSqrt128 * sv4.w;
                     OutT *yp = y_out + row * N + fw_col0;
-                    if constexpr (sizeof(OutT) == 2) {
+                    if constexpr (FusedClampedRelu2Rot) {
+                        auto act_fn = [&](float x) {
+                            x = ht4_as_stored<Bf16Act>(x);
+                            const float c = clamp_scale * tanhf(x / clamp_scale);
+                            const float r = fmaxf(0.0f, c);
+                            return ht4_as_stored<Bf16Act>(r * r);
+                        };
+                        v0 = act_fn(v0) * dsu4.x;
+                        v1 = act_fn(v1) * dsu4.y;
+                        v2 = act_fn(v2) * dsu4.z;
+                        v3 = act_fn(v3) * dsu4.w;
+                        fwht128_wave(v0, v1, v2, v3, lane);
+                        v0 *= kInvSqrt128;
+                        v1 *= kInvSqrt128;
+                        v2 *= kInvSqrt128;
+                        v3 *= kInvSqrt128;
+                        uint2 out;
+                        out.x = (uint32_t)fwht_f32_to_f16(v0) | ((uint32_t)fwht_f32_to_f16(v1) << 16);
+                        out.y = (uint32_t)fwht_f32_to_f16(v2) | ((uint32_t)fwht_f32_to_f16(v3) << 16);
+                        *reinterpret_cast<uint2 *>(yp) = out;
+                    } else if constexpr (sizeof(OutT) == 2) {
                         uint2 out;
                         out.x = (uint32_t)fwht_f32_to_bf16(v0) | ((uint32_t)fwht_f32_to_bf16(v1) << 16);
                         out.y = (uint32_t)fwht_f32_to_bf16(v2) | ((uint32_t)fwht_f32_to_bf16(v3) << 16);
@@ -909,6 +933,40 @@ void linear_ht4_swiglu(const void *x, const Ht4DeviceView &w_gate_up, void *h, u
     fwht128_in_f16(x, w_gate_up.su, scratch_x_f16, M, w_gate_up.K, act, stream);
     linear_ht4_swiglu_from_rot(scratch_x_f16, w_gate_up, h, scratch_y_f32, M, out_act, stream, down_su,
                                force_down_rot_f16);
+}
+
+void linear_ht4_clamped_relu2_rot_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, const float *down_su,
+                                           void *h_rot_f16, int64_t M, float clamp_scale, Act act, hipStream_t stream) {
+    check_ht4_view("linear_ht4_clamped_relu2_rot_from_rot", w);
+    STRIX_CHECK(act == Act::BF16 || act == Act::F32, "linear_ht4_clamped_relu2_rot_from_rot: unsupported act ",
+                (int)act);
+    STRIX_CHECK(M > 16, "linear_ht4_clamped_relu2_rot_from_rot: requires M > 16, got ", M);
+    ht4_check_aligned16("linear_ht4_clamped_relu2_rot_from_rot", "x_rot_f16", x_rot_f16);
+    ht4_check_aligned16("linear_ht4_clamped_relu2_rot_from_rot", "h_rot_f16", h_rot_f16);
+    if (down_su != nullptr) ht4_check_aligned16("linear_ht4_clamped_relu2_rot_from_rot", "down_su", down_su);
+    ht4_check_no_overlap("linear_ht4_clamped_relu2_rot_from_rot", "h_rot_f16", h_rot_f16, M * w.N * 2, "x_rot_f16",
+                         x_rot_f16, M * w.K * 2);
+
+    const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
+    auto launch = [&](auto bm_c) {
+        constexpr int BM = decltype(bm_c)::value;
+        const dim3 grid((unsigned int)(w.N / 128), (unsigned int)((M + BM - 1) / BM));
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL((linear_ht4_wmma_large_kernel<BM, 32, true, uint16_t, true, true>), grid, dim3(256), 0,
+                               stream, x_rot_f16, q_u32, w.sv, static_cast<uint16_t *>(h_rot_f16), M, w.N, w.K,
+                               down_su, clamp_scale);
+        } else {
+            hipLaunchKernelGGL((linear_ht4_wmma_large_kernel<BM, 32, true, uint16_t, true, false>), grid, dim3(256), 0,
+                               stream, x_rot_f16, q_u32, w.sv, static_cast<uint16_t *>(h_rot_f16), M, w.N, w.K,
+                               down_su, clamp_scale);
+        }
+    };
+    if (M <= 64) {
+        launch(std::integral_constant<int, 64>{});
+    } else {
+        launch(std::integral_constant<int, 128>{});
+    }
+    STRIX_HIP_CHECK_LAUNCH("linear_ht4_clamped_relu2_rot_from_rot M=", M, " N=", w.N, " K=", w.K);
 }
 
 }  // namespace strix::kernels
