@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -11,12 +13,17 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
   packages: write
 
 jobs:
   packages:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: faf-release
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -94,7 +101,7 @@ jobs:
 
   images:
     needs: [packages]
-    if: github.ref_type == 'tag'
+    if: always() && (github.ref_type == 'tag' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && needs.packages.result != 'failure' && needs.packages.result != 'cancelled'
     runs-on: faf-release
     steps:
       - uses: actions/checkout@v4
@@ -109,15 +116,27 @@ jobs:
       - name: Build and push engine and webui container images
         run: |
           set -euo pipefail
-          TAG="${{ needs.packages.outputs.tag }}"
           OWNER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
           ENGINE_IMG="ghcr.io/${OWNER}/fastasfuck"
           WEBUI_IMG="ghcr.io/${OWNER}/fastasfuck-webui"
 
-          docker build -f deploy/container/Containerfile -t "${ENGINE_IMG}:${TAG}" -t "${ENGINE_IMG}:latest" .
-          docker push "${ENGINE_IMG}:${TAG}"
-          docker push "${ENGINE_IMG}:latest"
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ needs.packages.outputs.tag }}"
+            TAGS_ENGINE=(-t "${ENGINE_IMG}:${TAG}" -t "${ENGINE_IMG}:latest")
+            TAGS_WEBUI=(-t "${WEBUI_IMG}:${TAG}" -t "${WEBUI_IMG}:latest")
+          else
+            TAGS_ENGINE=(-t "${ENGINE_IMG}:main")
+            TAGS_WEBUI=(-t "${WEBUI_IMG}:main")
+          fi
 
-          docker build -f deploy/container/Containerfile.webui -t "${WEBUI_IMG}:${TAG}" -t "${WEBUI_IMG}:latest" .
-          docker push "${WEBUI_IMG}:${TAG}"
-          docker push "${WEBUI_IMG}:latest"
+          docker build -f deploy/container/Containerfile "${TAGS_ENGINE[@]}" .
+          for t in "${TAGS_ENGINE[@]}"; do
+            [[ "$t" == "-t" ]] && continue
+            docker push "$t"
+          done
+
+          docker build -f deploy/container/Containerfile.webui "${TAGS_WEBUI[@]}" .
+          for t in "${TAGS_WEBUI[@]}"; do
+            [[ "$t" == "-t" ]] && continue
+            docker push "$t"
+          done
