@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# fastasfuck-allow: grant least-privilege ACLs and systemd drop-in access for
+# FastAsFuck model weights and optional disk prompt-cache.
+#
+# Usage:
+#   sudo fastasfuck-allow <models_path> [--cache-dir <cache_path> | --no-cache]
+
+ENGINE_USER="${FAF_ALLOW_ENGINE_USER:-fastasfuck}"
+WEBUI_USER="${FAF_ALLOW_WEBUI_USER:-fastasfuck-webui}"
+SYSTEMD_DIR="${FAF_ALLOW_SYSTEMD_DIR:-/etc/systemd/system}"
+TEST_MODE="${FAF_ALLOW_TEST_MODE:-0}"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  sudo fastasfuck-allow <models_path> [--cache-dir <cache_path> | --no-cache]
+
+Options:
+  --cache-dir <path>  Directory for disk prompt-cache (default: <models_dir>/prompt-cache)
+  --no-cache          Do not configure a disk prompt-cache directory
+  -h, --help          Show this help
+EOF
+}
+
+die() {
+    echo "fastasfuck-allow: error: $*" >&2
+    exit 1
+}
+
+check_no_control_chars() {
+    local val="$1"
+    local label="$2"
+    if [[ "$val" =~ [[:cntrl:]] ]]; then
+        die "$label contains control characters or newlines"
+    fi
+}
+
+is_forbidden_root() {
+    local p="$1"
+    case "$p" in
+        /|/etc|/usr|/bin|/sbin|/lib|/lib64|/boot|/proc|/sys|/dev|/run|/var|/home|/root)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_under_home() {
+    local p="$1"
+    [[ "$p" == /home/* || "$p" == /root/* ]]
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || $# -eq 0 ]]; then
+    usage
+    [[ $# -eq 0 ]] && exit 1 || exit 0
+fi
+
+if [[ "$TEST_MODE" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
+    die "must be run as root (try: sudo fastasfuck-allow $*)"
+fi
+
+MODELS_ARG=""
+CACHE_ARG=""
+NO_CACHE=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --cache-dir)
+            [[ $# -ge 2 ]] || die "--cache-dir requires a path"
+            CACHE_ARG="$2"
+            shift 2
+            ;;
+        --no-cache)
+            NO_CACHE=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            die "unknown option: $1"
+            ;;
+        *)
+            if [[ -z "$MODELS_ARG" ]]; then
+                MODELS_ARG="$1"
+                shift
+            else
+                die "unexpected argument: $1"
+            fi
+            ;;
+    esac
+done
+
+[[ -n "$MODELS_ARG" ]] || die "missing <models_path>"
+[[ "$NO_CACHE" -eq 0 || -z "$CACHE_ARG" ]] || die "cannot combine --cache-dir and --no-cache"
+
+check_no_control_chars "$MODELS_ARG" "models_path"
+[[ -z "$CACHE_ARG" ]] || check_no_control_chars "$CACHE_ARG" "cache_dir"
+
+MODELS_REAL="$(realpath -e -- "$MODELS_ARG")" || die "path does not exist: $MODELS_ARG"
+if is_forbidden_root "$MODELS_REAL"; then
+    die "refusing to modify forbidden system path: $MODELS_REAL"
+fi
+
+if [[ -f "$MODELS_REAL" ]]; then
+    MODELS_DIR="$(dirname -- "$MODELS_REAL")"
+else
+    MODELS_DIR="$MODELS_REAL"
+fi
+
+CACHE_REAL=""
+if [[ "$NO_CACHE" -eq 0 ]]; then
+    if [[ -z "$CACHE_ARG" ]]; then
+        CACHE_REAL="${MODELS_DIR}/prompt-cache"
+    else
+        CACHE_REAL="$(realpath -m -- "$CACHE_ARG")"
+    fi
+    if is_forbidden_root "$CACHE_REAL"; then
+        die "refusing to use forbidden system path for cache-dir: $CACHE_REAL"
+    fi
+fi
+
+# Track systemd drop-in changes so we only reload/try-restart when needed.
+CHANGED_SYSTEMD=0
+
+update_dropin() {
+    local service="$1"
+    local new_content="$2"
+    local dropin_dir="${SYSTEMD_DIR}/${service}.d"
+    local dropin_file="${dropin_dir}/fastasfuck-allow.conf"
+
+    if [[ -f "$dropin_file" ]] && [[ "$(cat -- "$dropin_file")" == "$new_content" ]]; then
+        return 0
+    fi
+    mkdir -p -- "$dropin_dir"
+    local tmp_file="${dropin_file}.tmp.$$"
+    printf '%s\n' "$new_content" > "$tmp_file"
+    chmod 0644 -- "$tmp_file"
+    mv -f -- "$tmp_file" "$dropin_file"
+    CHANGED_SYSTEMD=1
+    echo "Updated $dropin_file"
+}
+
+merge_server_dropin() {
+    local add_rw="$1"
+    local dropin_file="${SYSTEMD_DIR}/fastasfuck-server.service.d/fastasfuck-allow.conf"
+    local -a rw_paths=()
+
+    # Preserve previously configured ReadWritePaths from our drop-in.
+    if [[ -f "$dropin_file" ]]; then
+        while IFS= read -r line; do
+            if [[ "$line" == ReadWritePaths=* ]]; then
+                local val="${line#ReadWritePaths=}"
+                # Strip surrounding quotes if present.
+                val="${val#\"}"
+                val="${val%\"}"
+                [[ -n "$val" ]] && rw_paths+=("$val")
+            fi
+        done < "$dropin_file"
+    fi
+
+    if [[ -n "$add_rw" ]]; then
+        local found=0
+        for p in "${rw_paths[@]+"${rw_paths[@]}"}"; do
+            if [[ "$p" == "$add_rw" ]]; then
+                found=1
+                break
+            fi
+        done
+        if [[ "$found" -eq 0 ]]; then
+            rw_paths+=("$add_rw")
+        fi
+    fi
+
+    local content="[Service]
+ProtectHome=read-only"
+    for p in "${rw_paths[@]+"${rw_paths[@]}"}"; do
+        content+=$'\n'"ReadWritePaths=\"${p}\""
+    done
+    update_dropin "fastasfuck-server.service" "$content"
+}
+
+grant_traverse_ancestors() {
+    local target="$1"
+    local cur
+    cur="$(dirname -- "$target")"
+    while [[ "$cur" != "/" && "$cur" != "." && -n "$cur" ]]; do
+        if [[ -d "$cur" ]]; then
+            if ! setfacl -m "u:${ENGINE_USER}:x,u:${WEBUI_USER}:x" -- "$cur" 2>/dev/null; then
+                echo "fastasfuck-allow: warning: setfacl traverse failed on '$cur' (exFAT/NTFS? Check fstab uid/gid/umask mount options)" >&2
+            fi
+        fi
+        cur="$(dirname -- "$cur")"
+    done
+}
+
+# In TEST_MODE, skip real user/ACL mutations and only validate paths + drop-ins.
+if [[ "$TEST_MODE" != "1" ]]; then
+    id -u "$ENGINE_USER" >/dev/null 2>&1 || die "user '$ENGINE_USER' does not exist"
+    id -u "$WEBUI_USER" >/dev/null 2>&1 || die "user '$WEBUI_USER' does not exist"
+    if ! command -v setfacl >/dev/null 2>&1; then
+        die "setfacl not found (install the 'acl' package)"
+    fi
+
+    grant_traverse_ancestors "$MODELS_REAL"
+    if ! setfacl -R -m "u:${ENGINE_USER}:rX,u:${WEBUI_USER}:rX" -- "$MODELS_REAL"; then
+        die "setfacl failed on '$MODELS_REAL' (if this is exFAT/NTFS, mount it with uid/gid/fmask/dmask for $ENGINE_USER)"
+    fi
+    if [[ -d "$MODELS_REAL" ]]; then
+        setfacl -R -d -m "u:${ENGINE_USER}:rX,u:${WEBUI_USER}:rX" -- "$MODELS_REAL" || true
+    fi
+    echo "Granted read ACLs on $MODELS_REAL"
+
+    if [[ -n "$CACHE_REAL" ]]; then
+        CACHE_EXISTED=0
+        [[ -d "$CACHE_REAL" ]] && CACHE_EXISTED=1
+        mkdir -p -- "$CACHE_REAL"
+        grant_traverse_ancestors "$CACHE_REAL"
+        if [[ "$CACHE_EXISTED" -eq 0 ]]; then
+            chown "${ENGINE_USER}:${ENGINE_USER}" -- "$CACHE_REAL"
+        fi
+        if ! setfacl -R -m "u:${ENGINE_USER}:rwX" -- "$CACHE_REAL"; then
+            die "setfacl failed on cache dir '$CACHE_REAL' (if this is exFAT/NTFS, mount it with write access for $ENGINE_USER)"
+        fi
+        setfacl -R -d -m "u:${ENGINE_USER}:rwX" -- "$CACHE_REAL" || true
+        echo "Granted write ACLs on $CACHE_REAL"
+    fi
+fi
+
+# Auto-configure systemd ProtectHome=read-only (and ReadWritePaths for cache under /home).
+NEEDS_HOME_DROPIN=0
+ADD_RW_CACHE=""
+if is_under_home "$MODELS_REAL"; then
+    NEEDS_HOME_DROPIN=1
+fi
+if [[ -n "$CACHE_REAL" ]] && is_under_home "$CACHE_REAL"; then
+    NEEDS_HOME_DROPIN=1
+    ADD_RW_CACHE="$CACHE_REAL"
+fi
+
+if [[ "$NEEDS_HOME_DROPIN" -eq 1 ]]; then
+    update_dropin "fastasfuck-webui.service" $'[Service]\nProtectHome=read-only'
+    merge_server_dropin "$ADD_RW_CACHE"
+fi
+
+if [[ "$CHANGED_SYSTEMD" -eq 1 && "$TEST_MODE" != "1" ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        echo "Reloading systemd and restarting affected services..."
+        systemctl daemon-reload
+        systemctl try-restart fastasfuck-server.service fastasfuck-webui.service
+    fi
+fi
+
+echo "Done."

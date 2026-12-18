@@ -643,6 +643,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
   const [changes, setChanges] = useState({});
   const [text, setText] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [switchingRam, setSwitchingRam] = useState(false);
   const [failure, setFailure] = useState(null);
   const [savedSince, setSavedSince] = useState(undefined);
 
@@ -708,6 +709,30 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
       setFailure({ message: e.message, conflict: e.status === 409 });
     }
     setSaving(false);
+  }
+
+  async function switchPromptCacheToRam() {
+    if (!doc) return;
+    setSwitchingRam(true);
+    setFailure(null);
+    try {
+      const next = await api(profileUrl(name), {
+        method: 'PUT',
+        body: { version: doc.version, set: { 'prompt-cache': 'ram' } },
+      });
+      setDoc(next);
+      setChanges((cur) => {
+        const { 'prompt-cache': _, ...rest } = cur;
+        return rest;
+      });
+      if (text !== null) setText(next.text);
+      if (engine.profile === name && ['running', 'starting'].includes(engine.status)) setSavedSince(engine.since);
+      notify(`Switched ${name} prompt-cache to ram`);
+      refresh();
+    } catch (e) {
+      setFailure({ message: e.message, conflict: e.status === 409 });
+    }
+    setSwitchingRam(false);
   }
 
   const switchMode = (next) => {
@@ -777,6 +802,8 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
         promptCache={changes['prompt-cache'] ?? doc?.values?.['prompt-cache']}
         issues={pathIssues || []}
         onOpenHelp={onOpenPermissions}
+        onSwitchRamCache={switchPromptCacheToRam}
+        switchingRam={switchingRam}
       />
 
       {visible &&

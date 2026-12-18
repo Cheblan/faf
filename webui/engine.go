@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"time"
 )
 
@@ -159,6 +160,10 @@ func (a *app) state() any {
 		env.EngineUser = "fastasfuck"
 	} else if env.EngineUser == "" && env.DeployMode == "bare" {
 		env.EngineUser = env.WebuiUser
+	}
+	if env.DeployMode == "systemd" {
+		_, err := exec.LookPath("fastasfuck-allow")
+		env.HasAllowHelper = (err == nil)
 	}
 	profiles := []profileSummary{}
 	for _, name := range a.names() {

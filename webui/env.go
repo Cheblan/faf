@@ -11,9 +11,10 @@ import (
 )
 
 type runtimeEnvInfo struct {
-	DeployMode string `json:"deploy_mode"`
-	EngineUser string `json:"engine_user,omitempty"`
-	WebuiUser  string `json:"webui_user,omitempty"`
+	DeployMode     string `json:"deploy_mode"`
+	EngineUser     string `json:"engine_user,omitempty"`
+	WebuiUser      string `json:"webui_user,omitempty"`
+	HasAllowHelper bool   `json:"has_allow_helper,omitempty"`
 }
 
 type pathCheckRequest struct {

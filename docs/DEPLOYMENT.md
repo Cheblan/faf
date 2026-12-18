@@ -5,7 +5,19 @@ The systemd packaging runs two separate unprivileged accounts (`packaging/system
 - **`fastasfuck`** (group `fastasfuck`, supplementary groups `render`, `video`) — runs `fastasfuck-supervisor` and `fastasfuck_server`.
 - **`fastasfuck-webui`** (group `fastasfuck`) — runs `fastasfuck-webui`, reads model directories, writes profiles under `/var/lib/fastasfuck/profiles`, and talks to the supervisor over `/run/fastasfuck/control.sock`.
 
-## 1. Read-only model directories
+## 1. Quick setup (systemd / package installs)
+
+Use the bundled `fastasfuck-allow` helper to grant least-privilege ACLs (traverse-only `+x` on parents, `rX` on models, `rwX` on `prompt-cache`) and auto-configure `ProtectHome=read-only` + `ReadWritePaths` drop-ins when paths live under `/home/...`:
+
+```bash
+sudo fastasfuck-allow /path/to/models --cache-dir /path/to/models/prompt-cache
+# or without a disk prompt-cache:
+sudo fastasfuck-allow /path/to/models --no-cache
+```
+
+`daemon-reload` and `try-restart` only run when drop-in contents actually change.
+
+## 2. Manual read-only model directories
 
 Model weight directories only need read access for both services:
 
