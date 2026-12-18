@@ -946,8 +946,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         cfg.defaults = sampling_defaults(gen_config);
     } else {
         cfg.defaults.temperature = 1.0f;
-        cfg.defaults.top_k = 0;
-        cfg.defaults.top_p = 1.0f;
+        cfg.defaults.top_k = 20;
+        cfg.defaults.top_p = 0.95f;
     }
 
     cfg.thinking_default = settings.on("thinking");
