@@ -193,6 +193,14 @@ jobs:
     runs-on: faf-pr
     steps:
       - uses: actions/checkout@v4
+      - name: Build cfgcheck and verify config/help contract
+        run: |
+          set -euo pipefail
+          g++ -O2 -std=c++20 -I. webui/cfgcheck.cpp serve/server_config.cpp -o /tmp/cfgcheck
+          diff -u webui/testdata/help.txt <(/tmp/cfgcheck --help)
+          for f in deploy/fastasfuck-server*.conf; do
+            /tmp/cfgcheck --config "$f" --print-config >/dev/null
+          done
       - name: Go vet and race tests (offline)
         working-directory: webui
         env:

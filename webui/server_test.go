@@ -851,3 +851,92 @@ func TestPathsDiscoversModelsAndLoras(t *testing.T) {
 		t.Errorf("prompt-cache-dir: %v", toStrs("prompt-cache-dir"))
 	}
 }
+
+func TestWebuiConfigAndMultiRootPaths(t *testing.T) {
+	e := newEnv(t, time.Second)
+	e.app.modelsDir = e.models
+
+	// Initial GET /api/webui/config should return setup_done=false and default scan dir.
+	cfg := e.get("/api/webui/config")
+	if cfg["setup_done"] != false {
+		t.Fatalf("expected setup_done=false initially, got %v", cfg["setup_done"])
+	}
+	dirs := cfg["scan_dirs"].([]any)
+	if len(dirs) != 1 || dirs[0].(string) != e.models {
+		t.Fatalf("unexpected default scan_dirs: %v", dirs)
+	}
+
+	// Create a second models root with its own weights, tokenizer, and LoRA.
+	extra := t.TempDir()
+	for _, rel := range []string{
+		"m1/weights.faf",
+		"m1/tokenizer.json",
+	} {
+		p := filepath.Join(e.models, rel)
+		must(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		must(t, os.WriteFile(p, []byte("x"), 0o644))
+	}
+	for _, rel := range []string{
+		"m2/model.faf",
+		"m2/tokenizer.json",
+		"lora2/adapter_config.json",
+	} {
+		p := filepath.Join(extra, rel)
+		must(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		must(t, os.WriteFile(p, []byte("x"), 0o644))
+	}
+
+	// Invalid scan_dirs must return HTTP 400.
+	e.call("PUT", "/api/webui/config", map[string]any{"scan_dirs": []string{}}, http.StatusBadRequest)
+	e.call("PUT", "/api/webui/config", map[string]any{"scan_dirs": []string{"relative/path"}}, http.StatusBadRequest)
+
+	// Save both roots + setup_done=true.
+	updated := e.call("PUT", "/api/webui/config", map[string]any{
+		"setup_done": true,
+		"scan_dirs":  []string{e.models, extra, e.models + "/"}, // duplicate should be deduped
+	}, http.StatusOK)
+	if updated["setup_done"] != true {
+		t.Fatalf("expected setup_done=true, got %v", updated["setup_done"])
+	}
+	if len(updated["scan_dirs"].([]any)) != 2 {
+		t.Fatalf("expected 2 deduplicated scan_dirs, got %v", updated["scan_dirs"])
+	}
+	statuses := updated["scan_dir_status"].([]any)
+	if len(statuses) != 2 {
+		t.Fatalf("expected 2 scan_dir_status entries, got %v", statuses)
+	}
+	for _, item := range statuses {
+		s := item.(map[string]any)
+		if s["exists"] != true || s["readable"] != true || s["models"].(float64) < 1 {
+			t.Fatalf("unexpected scan_dir_status: %v", s)
+		}
+	}
+
+	// .webui.json must not leak into /api/state profiles.
+	state := e.get("/api/state")
+	for _, p := range state["profiles"].([]any) {
+		if strings.HasPrefix(p.(map[string]any)["name"].(string), ".webui") {
+			t.Fatalf(".webui.json leaked into profiles: %v", p)
+		}
+	}
+
+	// /api/paths must discover files from BOTH roots.
+	got := e.get("/api/paths")
+	toStrs := func(key string) []string {
+		raw := got[key].([]any)
+		out := make([]string, len(raw))
+		for i, v := range raw {
+			out[i] = v.(string)
+		}
+		return out
+	}
+	weights := toStrs("weights")
+	if !slices.Contains(weights, filepath.Join(e.models, "m1/weights.faf")) ||
+		!slices.Contains(weights, filepath.Join(extra, "m2/model.faf")) {
+		t.Fatalf("expected weights from both roots, got %v", weights)
+	}
+	loras := toStrs("lm-head-lora")
+	if !slices.Contains(loras, filepath.Join(extra, "lora2")) {
+		t.Fatalf("expected lora from second root, got %v", loras)
+	}
+}

@@ -42,6 +42,7 @@ type app struct {
 	history                               history // sampled metrics (history.go)
 
 	profileMu sync.Mutex // serializes profile writes
+	configMu  sync.Mutex // guards .webui.json
 
 	schemaMu      sync.Mutex // guards the cached --help of the checker
 	schemaOf      string
@@ -189,10 +190,16 @@ func (a *app) runChecker(args ...string) (stdout, stderr string, code int, err e
 }
 
 func (a *app) checkerArgs(args ...string) []string {
-	if a.modelsDir == "" {
+	dir := a.modelsDir
+	if dir == "" {
+		if dirs := a.scanDirs(); len(dirs) > 0 {
+			dir = dirs[0]
+		}
+	}
+	if dir == "" {
 		return args
 	}
-	return append([]string{"--models-dir", a.modelsDir}, args...)
+	return append([]string{"--models-dir", dir}, args...)
 }
 
 // readFafArch reads only the 128-byte .faf header and metadata table to return meta["arch"], or "".
@@ -246,12 +253,9 @@ func readFafArch(path string) string {
 	return ""
 }
 
-// paths discovers model weights, n-gram tables, tokenizers, configs, LoRA directories, and cache dirs under modelsDir.
+// paths discovers model weights, n-gram tables, tokenizers, configs, LoRA directories, and cache dirs across scanDirs.
 func (a *app) paths() map[string]any {
-	root := a.modelsDir
-	if root == "" {
-		root = "/models"
-	}
+	roots := a.scanDirs()
 	sets := map[string]map[string]bool{
 		"weights":              {},
 		"ngram":                {},
@@ -261,55 +265,57 @@ func (a *app) paths() map[string]any {
 		"mtp-calib-cache-file": {},
 		"capture-dir":          {},
 	}
-	visited := 0
 	const maxVisited = 4096
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if visited >= maxVisited {
-			return fs.SkipAll
-		}
-		visited++
-		rel, relErr := filepath.Rel(root, p)
-		if relErr != nil {
-			return nil
-		}
-		if rel == "." {
-			return nil
-		}
-		depth := strings.Count(rel, string(filepath.Separator)) + 1
-		name := d.Name()
-		if d.IsDir() {
-			if strings.HasPrefix(name, ".") {
-				return filepath.SkipDir
+	for _, root := range roots {
+		visited := 0
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
 			}
-			if depth == 1 {
-				sets["prompt-cache-dir"][p] = true
-				sets["capture-dir"][p] = true
-				if name == "prompt-cache" {
+			if visited >= maxVisited {
+				return fs.SkipAll
+			}
+			visited++
+			rel, relErr := filepath.Rel(root, p)
+			if relErr != nil {
+				return nil
+			}
+			if rel == "." {
+				return nil
+			}
+			depth := strings.Count(rel, string(filepath.Separator)) + 1
+			name := d.Name()
+			if d.IsDir() {
+				if strings.HasPrefix(name, ".") {
 					return filepath.SkipDir
 				}
+				if depth == 1 {
+					sets["prompt-cache-dir"][p] = true
+					sets["capture-dir"][p] = true
+					if name == "prompt-cache" {
+						return filepath.SkipDir
+					}
+				}
+				if depth >= 4 {
+					return filepath.SkipDir
+				}
+				return nil
 			}
-			if depth >= 4 {
-				return filepath.SkipDir
+			switch {
+			case strings.HasSuffix(name, ".faf") && name != "vision.faf":
+				sets["weights"][p] = true
+			case strings.HasSuffix(name, ".table"):
+				sets["ngram"][p] = true
+			case name == "tokenizer.json" || name == "tekken.json":
+				sets["tokenizer"][p] = true
+			case name == "adapter_config.json":
+				sets["lm-head-lora"][filepath.Dir(p)] = true
+			case strings.HasSuffix(name, ".json") && strings.Contains(strings.ToLower(name), "calib"):
+				sets["mtp-calib-cache-file"][p] = true
 			}
 			return nil
-		}
-		switch {
-		case strings.HasSuffix(name, ".faf") && name != "vision.faf":
-			sets["weights"][p] = true
-		case strings.HasSuffix(name, ".table"):
-			sets["ngram"][p] = true
-		case name == "tokenizer.json" || name == "tekken.json":
-			sets["tokenizer"][p] = true
-		case name == "adapter_config.json":
-			sets["lm-head-lora"][filepath.Dir(p)] = true
-		case strings.HasSuffix(name, ".json") && strings.Contains(strings.ToLower(name), "calib"):
-			sets["mtp-calib-cache-file"][p] = true
-		}
-		return nil
-	})
+		})
+	}
 
 	out := make(map[string]any, len(sets)+1)
 	offFirst := map[string]bool{"lm-head-lora": true, "mtp-calib-cache-file": true, "capture-dir": true}

@@ -7,6 +7,7 @@ import DarkModeRounded from '@mui/icons-material/DarkModeRounded';
 import LightModeRounded from '@mui/icons-material/LightModeRounded';
 import MonitorHeartOutlined from '@mui/icons-material/MonitorHeartOutlined';
 import MonitorHeartRounded from '@mui/icons-material/MonitorHeartRounded';
+import RestartAltRounded from '@mui/icons-material/RestartAltRounded';
 import TuneRounded from '@mui/icons-material/TuneRounded';
 import ViewInArOutlined from '@mui/icons-material/ViewInArOutlined';
 import ViewInArRounded from '@mui/icons-material/ViewInArRounded';
@@ -18,11 +19,12 @@ import Snackbar from '@mui/material/Snackbar';
 import { useColorScheme } from '@mui/material/styles';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import EngineSummary from './EngineSummary.jsx';
 import Logs from './Logs.jsx';
 import Models from './Models.jsx';
 import Settings from './Settings.jsx';
+import SetupWizard from './SetupWizard.jsx';
 import Status from './Status.jsx';
 import { ease } from './theme.jsx';
 import { ConfirmDialog, Empty } from './ui.jsx';
@@ -128,7 +130,36 @@ export default function App() {
   const [selected, setSelected] = useState(null);
   const [question, setQuestion] = useState(null);
   const [toast, setToast] = useState({ open: false, message: '' });
+  const [webuiConfig, setWebuiConfig] = useState(null);
+  const [wizardPaths, setWizardPaths] = useState({});
+  const [pathsVersion, setPathsVersion] = useState(0);
+  const [setupState, setSetupState] = useState({ open: false, step: 0 });
+  const autoOpenedSetup = useRef(false);
   const notify = (message) => setToast({ open: true, message });
+
+  useEffect(() => {
+    api('/api/webui/config').then(
+      (cfg) => {
+        setWebuiConfig(cfg);
+        if (!cfg.setup_done && !autoOpenedSetup.current) {
+          autoOpenedSetup.current = true;
+          setSetupState({ open: true, step: 0 });
+        }
+      },
+      () => {},
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!setupState.open) return;
+    api('/api/paths').then(setWizardPaths, () => {});
+  }, [setupState.open, pathsVersion]);
+
+  const openSetup = (step = 0) => setSetupState({ open: true, step });
+  const handleConfigSaved = (next) => {
+    setWebuiConfig(next);
+    setPathsVersion((v) => v + 1);
+  };
 
   useEffect(() => {
     const sync = () => {
@@ -241,6 +272,11 @@ export default function App() {
         <Box component="nav" aria-label="Main" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, width: '100%', mt: 3, mb: 'auto' }}>
           <Destinations page={page} />
         </Box>
+        <Tooltip title="Repeat setup">
+          <IconButton aria-label="Repeat setup" onClick={() => openSetup(0)} sx={{ color: 'md.onSurfaceVariant', mb: 0.5 }}>
+            <RestartAltRounded />
+          </IconButton>
+        </Tooltip>
         <ThemeToggle />
       </Box>
 
@@ -249,6 +285,11 @@ export default function App() {
         <Typography variant="h5" component="span" sx={{ mr: 'auto' }}>
           fastasfuck
         </Typography>
+        <Tooltip title="Repeat setup">
+          <IconButton aria-label="Repeat setup" onClick={() => openSetup(0)} sx={{ color: 'md.onSurfaceVariant' }}>
+            <RestartAltRounded />
+          </IconButton>
+        </Tooltip>
         <ThemeToggle />
       </Box>
 
@@ -297,6 +338,9 @@ export default function App() {
                 notify={notify}
                 refresh={refresh}
                 onAction={act}
+                scanDirsCount={webuiConfig?.scan_dirs?.length ?? 0}
+                pathsVersion={pathsVersion}
+                onOpenSetup={openSetup}
               />
               <Status active={page === 'status'} data={data} offline={Boolean(offline)} />
               {page === 'logs' && <Logs lines={logs} error={logError} />}
@@ -324,6 +368,17 @@ export default function App() {
       </Box>
 
       <ConfirmDialog request={question} onClose={() => setQuestion(null)} />
+      <SetupWizard
+        open={setupState.open}
+        initialStep={setupState.step}
+        config={webuiConfig}
+        paths={wizardPaths}
+        profiles={data?.profiles ?? []}
+        engine={data?.engine}
+        onClose={() => setSetupState((s) => ({ ...s, open: false }))}
+        onSaved={handleConfigSaved}
+        notify={notify}
+      />
       <Snackbar
         open={toast.open}
         message={toast.message}
