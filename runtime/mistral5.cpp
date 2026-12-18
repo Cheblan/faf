@@ -1235,19 +1235,20 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         if (mixer_y_rot_ready) mixer_sv = b.attn_wo.ht4.sv;
     }
 
+    const float *ablit_r = ablit_ ? (ablit_->r.get() + (ablit_->per_layer ? b_idx * dm.d : 0)) : nullptr;
+    const float ablit_attn_w = ablit_ ? ablit_->attn_w[static_cast<size_t>(b_idx)] : 0.0f;
+    const bool ablit_pos_only = ablit_ ? ablit_->positive_only : true;
+
     if (mixer_y_rot_ready) {
         fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, mixer_sv, nullptr, b.attn_write_logit,
-                                        b.attn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+                                        b.attn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
+                                        ablit_attn_w, ablit_pos_only);
     } else {
         wide_residual_write(streams_.get(), mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit,
-                            dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+                            dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_attn_w, ablit_pos_only);
     }
 
-    if (ablit_ && ablit_->attn_w[static_cast<size_t>(b_idx)] != 0.0f) {
-        const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? b_idx * dm.d : 0);
-        ablit_project(streams_.get(), r_ptr, ablit_->attn_w[static_cast<size_t>(b_idx)], T * dm.num_res, dm.d, act,
-                      stream_, ablit_->positive_only);
-    }
+    const float ablit_mlp_w = ablit_ ? ablit_->mlp_w[static_cast<size_t>(b_idx)] : 0.0f;
 
     // 2. FFN
     if (bi.ffn == '-') {
@@ -1265,14 +1266,15 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                 linear_ht4_raw(ht4_sc_.x_f16, b.ffn_w2.ht4, ht4_sc_.y_f32, T, stream_);
                 fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.ffn_w2.ht4.sv, nullptr,
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
-                                                dm.d, act, stream_);
+                                                dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only);
             } else {
                 linear_ht4_clamped_relu2_rot_from_rot(ht4_sc_.x_f16, b.ffn_w1.ht4, b.ffn_w2.ht4.su, ffn_mid_.get(), T,
                                                       dm.clamp_scale, act, stream_);
                 linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(ffn_mid_.get()), b.ffn_w2.ht4, ffn_out_.get(),
                                     nullptr, T, act, stream_);
                 wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
-                                    dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+                                    dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
+                                    ablit_pos_only);
             }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -1281,7 +1283,8 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
             clamped_relu2(ffn_mid_.get(), ffn_mid_.get(), T * dm.hidden_dim, dm.clamp_scale, act, stream_);
             run_linear(ffn_mid_.get(), b.ffn_w2, ffn_out_.get(), T, act);
             wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
-                                dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+                                dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
+                                ablit_pos_only);
         }
     } else if (bi.ffn == 'E') {
         const bool shared_rot = (b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
@@ -1296,24 +1299,20 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
             if (T <= 16) {
                 fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.shared_w2.ht4.sv, routed_out_.get(),
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
-                                                dm.d, act, stream_);
+                                                dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only);
             } else {
                 wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit,
-                                    b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+                                    b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
+                                    ablit_mlp_w, ablit_pos_only);
             }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
                                        dm.norm_eps, act, stream_);
             run_moe_ffn(b, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), T, /*shared_from_rot=*/false);
             wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit,
-                                b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+                                b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
+                                ablit_mlp_w, ablit_pos_only);
         }
-    }
-
-    if (ablit_ && ablit_->mlp_w[static_cast<size_t>(b_idx)] != 0.0f) {
-        const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? b_idx * dm.d : 0);
-        ablit_project(streams_.get(), r_ptr, ablit_->mlp_w[static_cast<size_t>(b_idx)], T * dm.num_res, dm.d, act,
-                      stream_, ablit_->positive_only);
     }
 }
 
@@ -1479,20 +1478,31 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     if (kv_q8_) write_start = std::min(write_start, (pos0 / kKv8Group) * kKv8Group);
     ensure_rows_for_write(st, write_start, pos0 + T);
 
-    const bool need_ids_dev = (T > 1) || (use_mtp_ && pos0 == 0 && T > 1);
+    const bool need_ids_dev = (T > 16);
     if (need_ids_dev) {
         STRIX_HIP_CHECK(hipMemcpyAsync(ids_dev_.get(), ids.data(), static_cast<size_t>(T) * 4, hipMemcpyHostToDevice,
                                        stream_),
                         "ids h2d");
         reset_embedding_error(emb_err_.get(), stream_);
         run_embedding_lookup(ids_dev_.get(), T, streams_.get(), dm.num_res, dm.num_res * dm.d);
-    } else {
+    } else if (T == 1) {
         if (model_.embed_is_q8()) {
             embedding_lookup_scalar(ids[0], model_.embed_q8(), streams_.get(), act, emb_err_.get(), stream_,
                                     dm.num_res);
         } else {
             embedding_lookup_scalar(ids[0], model_.embed(), dm.vocab, dm.d, streams_.get(), act, emb_err_.get(),
                                     stream_, dm.num_res);
+        }
+    } else {
+        EmbIds16 eids{};
+        for (int64_t t = 0; t < T; ++t) eids.v[t] = ids[static_cast<size_t>(t)];
+        reset_embedding_error(emb_err_.get(), stream_);
+        if (model_.embed_is_q8()) {
+            embedding_lookup_ids16(eids, T, model_.embed_q8(), streams_.get(), act, emb_err_.get(), stream_,
+                                   dm.num_res, dm.num_res * dm.d);
+        } else {
+            embedding_lookup_ids16(eids, T, model_.embed(), dm.vocab, dm.d, streams_.get(), act, emb_err_.get(),
+                                   stream_, dm.num_res, dm.num_res * dm.d);
         }
     }
 
@@ -1596,13 +1606,25 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                 for (int64_t off = 0; off < n_pairs; off += mc) {
                     const int64_t cn = std::min(mc, n_pairs - off);
                     const int64_t id_start = (pos0 == 0 ? 1 : 0) + off;
-                    if (cn == 1 && !need_ids_dev) {
-                        if (model_.embed_is_q8()) {
-                            embedding_lookup_scalar(ids[static_cast<size_t>(id_start)], model_.embed_q8(),
-                                                    mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+                    if (!need_ids_dev && cn <= 16) {
+                        if (cn == 1) {
+                            if (model_.embed_is_q8()) {
+                                embedding_lookup_scalar(ids[static_cast<size_t>(id_start)], model_.embed_q8(),
+                                                        mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+                            } else {
+                                embedding_lookup_scalar(ids[static_cast<size_t>(id_start)], model_.embed(), dm.vocab,
+                                                        dm.d, mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+                            }
                         } else {
-                            embedding_lookup_scalar(ids[static_cast<size_t>(id_start)], model_.embed(), dm.vocab, dm.d,
-                                                    mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+                            EmbIds16 eids{};
+                            for (int64_t t = 0; t < cn; ++t) eids.v[t] = ids[static_cast<size_t>(id_start + t)];
+                            if (model_.embed_is_q8()) {
+                                embedding_lookup_ids16(eids, cn, model_.embed_q8(), mtp_emb_batch_.get(), act,
+                                                       emb_err_.get(), stream_);
+                            } else {
+                                embedding_lookup_ids16(eids, cn, model_.embed(), dm.vocab, dm.d, mtp_emb_batch_.get(),
+                                                       act, emb_err_.get(), stream_);
+                            }
                         }
                     } else {
                         const int32_t *id_ptr = ids_dev_.get() + id_start;
