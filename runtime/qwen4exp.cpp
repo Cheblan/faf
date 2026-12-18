@@ -2757,10 +2757,10 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             const bool fused = em == kernels::MoeMath::WmmaF16 && f16_gu;
             // h as F16 bits between the fused gather and a Q4/Q5/Q8 down: the down's x conversion done once (bit-identical)
             h_f16 = fused && f16_dn && act == Act::BF16;
-            if (fused) {  // SwiGLU in the gather's epilogue
+            if (fused) {  // SwiGLU in the gather's epilogue; linear h_grouped between gate_up and down (0 B extra VRAM)
                 kernels::linear_qw_experts_gather_grouped_swiglu(u_.get(), l.gate_up, Estack, group_ws_.get(),
                                                                  group_ws_bytes_, T, A, hh_.get(), act, em, stream_,
-                                                                 h_f16);
+                                                                 h_f16, true);
             } else {
                 kernels::linear_qw_experts_gather_grouped(u_.get(), l.gate_up, Estack, group_ws_.get(), group_ws_bytes_,
                                                           T, A, gu_.get(), act, em, stream_);
@@ -2772,7 +2772,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             kernels::linear_qw_experts_combine_grouped(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(),
                                                        group_ws_.get(), group_ws_bytes_, group_partial_.get(), T, A,
                                                        y_.get(), act, em, stream_, fold_shared ? &shared_add : nullptr,
-                                                       h_f16);
+                                                       h_f16, fused);
         } else {
             const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&
                                     (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 256 &&

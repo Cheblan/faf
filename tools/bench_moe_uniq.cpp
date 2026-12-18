@@ -68,7 +68,11 @@ int unique_of(const std::vector<int32_t> &ids) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    bool prefill_mode = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--prefill") == 0) prefill_mode = true;
+
     std::printf("MoE expert path, q4 G128, E=%lld top_k=%lld d=%lld inter=%lld; cold MALL before every launch\n",
                 (long long)kE, (long long)kTopK, (long long)kD, (long long)kInter);
     hipStream_t stream = nullptr;
@@ -98,6 +102,54 @@ int main() {
         }
         return total / (float)iters;
     };
+
+    if (prefill_mode) {
+        std::printf("\n[PREFILL] uniform routing (E=%lld, A=%lld), cold MALL before every launch\n",
+                    (long long)kE, (long long)kTopK);
+        std::printf("%-6s %-10s %-10s %-10s %-10s\n", "M", "math", "gu_ms", "dn_ms", "tot_ms");
+        std::mt19937 rng(12345);
+        for (int64_t M : {(int64_t)512, (int64_t)1024, (int64_t)4096, (int64_t)8192}) {
+            std::vector<int32_t> ids((size_t)(M * kTopK));
+            std::uniform_int_distribution<int32_t> dist(0, (int32_t)kE - 1);
+            for (auto &id : ids) id = dist(rng);
+            const std::vector<float> coef((size_t)(M * kTopK), 1.0f / (float)kTopK);
+            auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "route_ids");
+            auto d_coef = DeviceBuffer<float>::from_host(coef, "route_coef");
+            DeviceBuffer<uint16_t> d_x((size_t)(M * kD), "x");
+            std::vector<uint16_t> x_host((size_t)(M * kD), 0x3c00);
+            STRIX_HIP_CHECK(hipMemcpyAsync(d_x.get(), x_host.data(), x_host.size() * 2, hipMemcpyHostToDevice, stream),
+                            "x");
+            DeviceBuffer<uint16_t> h_swi((size_t)(M * kTopK * kInter), "h_swi");
+            DeviceBuffer<float> partial((size_t)(M * kTopK * kD), "partial");
+            DeviceBuffer<uint16_t> y((size_t)(M * kD), "y");
+            DeviceBuffer<uint32_t> err(3, "err");
+            const size_t ws_bytes = kernels::moe_route_workspace_bytes(M, kTopK, kE);
+            DeviceBuffer<uint8_t> ws(ws_bytes, "group_ws");
+            kernels::moe_group_routes(d_ids.get(), M, kTopK, kE, ws.get(), ws_bytes, err.get(), stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "route");
+
+            const int iters = (M >= 4096) ? 10 : 15;
+            auto run_one = [&](const char *label, kernels::MoeMath m) {
+                const float ms_gu = time_fn([&] {
+                    kernels::linear_q4_experts_gather_grouped_swiglu(d_x.get(), w_gu.view(), kE, ws.get(), ws_bytes, M,
+                                                                     kTopK, h_swi.get(), kernels::Act::BF16, m, stream,
+                                                                     true, true);
+                }, iters);
+                const float ms_dn = time_fn([&] {
+                    kernels::linear_q4_experts_combine_grouped(h_swi.get(), w_dn.view(), kE, d_ids.get(), d_coef.get(),
+                                                               ws.get(), ws_bytes, partial.get(), M, kTopK, y.get(),
+                                                               kernels::Act::BF16, m, stream, nullptr, true, true);
+                }, iters);
+                std::printf("%-6lld %-10s %-10.3f %-10.3f %-10.3f\n", (long long)M, label, ms_gu, ms_dn, ms_gu + ms_dn);
+            };
+            run_one("auto", kernels::MoeMath::WmmaF16);
+            if (M >= 4096) run_one("narrow", kernels::MoeMath::WmmaF16Narrow);
+        }
+        STRIX_HIP_CHECK(hipEventDestroy(start), "destroy");
+        STRIX_HIP_CHECK(hipEventDestroy(stop), "destroy");
+        STRIX_HIP_CHECK(hipStreamDestroy(stream), "destroy");
+        return 0;
+    }
 
     std::printf("%-3s %-3s %-11s %-11s %-9s %s\n", "T", "U", "ungrouped", "grouped", "delta", "winner");
     std::mt19937 rng(4242);
