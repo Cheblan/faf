@@ -1154,7 +1154,11 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
             wide_residual_read_rmsnorm_fwht128_in_f16(streams_.get(), b.attn_read_logit, b.attn_norm,
                                                       b.gdp_in_proj.ht4.su, x_buf_.get(), ht4_sc_.x_f16, T, dm.num_res,
                                                       dm.d, dm.norm_eps, act, stream_, sc_read, sc_norm, sc_out);
-            linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_in_proj.ht4, proj_dst, ht4_sc_.y_f32, T, act, stream_);
+            if (T <= 16) {
+                linear_ht4_raw(ht4_sc_.x_f16, b.gdp_in_proj.ht4, ht4_sc_.y_f32, T, stream_);
+            } else {
+                linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_in_proj.ht4, proj_dst, ht4_sc_.y_f32, T, act, stream_);
+            }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.attn_read_logit, b.attn_norm, x_buf_.get(), T, dm.num_res, dm.d,
                                        dm.norm_eps, act, stream_, sc_read, sc_norm, sc_out);
@@ -1195,8 +1199,15 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                 run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
             }
         } else {
-            gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log,
-                      b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
+            if (b.gdp_in_proj.bits == 10 && T <= 16 && (fs.in_ts % 128) == 0) {
+                gdp_front_from_ht4(ht4_sc_.y_f32, b.gdp_in_proj.ht4.sv, proj_dst, db_dst, fs, b.gdp_conv1d,
+                                   gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log, b.gdp_dt_bias,
+                                   gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_,
+                                   save_verify && T > 1);
+            } else {
+                gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
+                          b.gdp_A_log, b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
+            }
             gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), T, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
                            dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_,
                            GdpPath::PerToken);

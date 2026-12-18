@@ -25,6 +25,12 @@ void gdp_front(const void *in_proj, const void *decay_beta, const GdpFrontShape 
                const void *conv_state_in, void *conv_state_out, bool reset_state, const float *A_log,
                const float *dt_bias, void *qkv_out, float *beta, float *g, Act act, hipStream_t stream);
 
+// Fused fwht128_out(y_rot, sv) + gdp_front for T <= 16: writes qkv_out[T, C] and z_out[T, in_ts] (cols C..in_ts).
+void gdp_front_from_ht4(const float *y_rot, const float *sv, void *z_out, const void *decay_beta,
+                        const GdpFrontShape &s, const float *conv_w, const void *conv_state_in, void *conv_state_out,
+                        bool reset_state, const float *A_log, const float *dt_bias, void *qkv_out, float *beta,
+                        float *g, Act act, hipStream_t stream, bool write_all_proj = false);
+
 enum class GdpPath { Auto, PerToken, Chunked };
 
 // Householder-3 Gated DeltaProduct recurrence:

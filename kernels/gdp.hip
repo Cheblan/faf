@@ -111,6 +111,100 @@ void gdp_front_fused_kernel(const T *__restrict__ in_proj, int64_t in_ts, const 
     }
 }
 
+template <typename T>
+__launch_bounds__(32) STRIX_CUMODE __global__
+void gdp_front_from_ht4_kernel(const float *__restrict__ y_rot, const float *__restrict__ sv, int64_t in_ts,
+                               T *__restrict__ z_out, const float *__restrict__ conv_w,
+                               const T *__restrict__ conv_state_in, T *__restrict__ conv_state_out, bool reset_state,
+                               T *__restrict__ qkv_out, int64_t T_len, int64_t C, int64_t total_fw_blocks,
+                               const T *__restrict__ decay_beta, int64_t db_ts, const float *__restrict__ A_log,
+                               const float *__restrict__ dt_bias, float *__restrict__ beta, float *__restrict__ g,
+                               int64_t Hv, int64_t nh, bool write_all_proj) {
+    const int64_t blk = static_cast<int64_t>(blockIdx.x);
+    if (blk >= total_fw_blocks) {
+        const int64_t total = T_len * Hv;
+        const int64_t idx = (blk - total_fw_blocks) * 32 + threadIdx.x;
+        if (idx < total) {
+            const int64_t t = idx / Hv;
+            const int64_t h = idx - t * Hv;
+            const float dec = load(decay_beta, t * db_ts + h);
+            g[idx] = -expf(A_log[h]) * softplus_f32(dec + dt_bias[h]);
+            for (int64_t hh = 0; hh < nh; ++hh) {
+                const float bl = load(decay_beta, t * db_ts + Hv + h * nh + hh);
+                beta[idx * nh + hh] = sigmoid_f32(bl);
+            }
+        }
+        return;
+    }
+
+    const int lane = threadIdx.x & 31;
+    const int64_t c0 = (blk << 7) + (lane << 2);
+    float4 sv4 = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (sv != nullptr) sv4 = *reinterpret_cast<const float4 *>(sv + c0);
+
+    if (c0 >= C) {
+        for (int64_t t = 0; t < T_len; ++t) {
+            const float4 y4 = *reinterpret_cast<const float4 *>(y_rot + t * in_ts + c0);
+            float v0 = y4.x, v1 = y4.y, v2 = y4.z, v3 = y4.w;
+            fwht128_wave(v0, v1, v2, v3, lane);
+            store(z_out, t * in_ts + c0 + 0, v0 * kInvSqrt128 * sv4.x);
+            store(z_out, t * in_ts + c0 + 1, v1 * kInvSqrt128 * sv4.y);
+            store(z_out, t * in_ts + c0 + 2, v2 * kInvSqrt128 * sv4.z);
+            store(z_out, t * in_ts + c0 + 3, v3 * kInvSqrt128 * sv4.w);
+        }
+        return;
+    }
+
+    float w[4][4];
+    float x[3][4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 cw = *reinterpret_cast<const float4 *>(conv_w + (c0 + j) * 4);
+        w[j][0] = cw.x;
+        w[j][1] = cw.y;
+        w[j][2] = cw.z;
+        w[j][3] = cw.w;
+    }
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            x[r][j] = (reset_state || conv_state_in == nullptr) ? 0.0f : load(conv_state_in, r * C + c0 + j);
+        }
+    }
+
+    for (int64_t t = 0; t < T_len; ++t) {
+        const float4 y4 = *reinterpret_cast<const float4 *>(y_rot + t * in_ts + c0);
+        float v0 = y4.x, v1 = y4.y, v2 = y4.z, v3 = y4.w;
+        fwht128_wave(v0, v1, v2, v3, lane);
+        const float cur[4] = {
+            as_stored<T>(v0 * kInvSqrt128 * sv4.x),
+            as_stored<T>(v1 * kInvSqrt128 * sv4.y),
+            as_stored<T>(v2 * kInvSqrt128 * sv4.z),
+            as_stored<T>(v3 * kInvSqrt128 * sv4.w),
+        };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (write_all_proj) store(z_out, t * in_ts + c0 + j, cur[j]);
+            const float out_v = silu(x[0][j] * w[j][0] + x[1][j] * w[j][1] + x[2][j] * w[j][2] + cur[j] * w[j][3]);
+            store(qkv_out, t * C + c0 + j, out_v);
+            x[0][j] = x[1][j];
+            x[1][j] = x[2][j];
+            x[2][j] = cur[j];
+        }
+    }
+
+    if (conv_state_out != nullptr) {
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                store(conv_state_out, r * C + c0 + j, x[r][j]);
+            }
+        }
+    }
+}
+
 // PerToken Householder-3 GDP recurrence:
 // Grid: (Hv, Dv / 2), Block: 32 (1 Wave32). Each lane holds 4 rows of Dk=128 across 2 columns of Dv.
 template <typename T>
@@ -758,6 +852,32 @@ void gdp_front(const void *in_proj, const void *decay_beta, const GdpFrontShape 
                            static_cast<const float *>(decay_beta), s.db_ts, A_log, dt_bias, beta, g, s.Hv, s.nh);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "gdp launch");
+}
+
+void gdp_front_from_ht4(const float *y_rot, const float *sv, void *z_out, const void *decay_beta,
+                        const GdpFrontShape &s, const float *conv_w, const void *conv_state_in, void *conv_state_out,
+                        bool reset_state, const float *A_log, const float *dt_bias, void *qkv_out, float *beta,
+                        float *g, Act act, hipStream_t stream, bool write_all_proj) {
+    if (s.T <= 0) return;
+    const int64_t C = s.channels();
+    STRIX_CHECK((C % 128) == 0 && (s.in_ts % 128) == 0, "gdp_front_from_ht4: C and in_ts must be multiples of 128");
+    const int64_t fw_blocks = s.in_ts / 128;
+    const int64_t gate_blocks = (s.T * s.Hv + 31) / 32;
+    const dim3 grid(static_cast<unsigned>(fw_blocks + gate_blocks));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(gdp_front_from_ht4_kernel<uint16_t>, grid, dim3(32), 0, stream, y_rot, sv, s.in_ts,
+                           static_cast<uint16_t *>(z_out), conv_w, static_cast<const uint16_t *>(conv_state_in),
+                           static_cast<uint16_t *>(conv_state_out), reset_state, static_cast<uint16_t *>(qkv_out),
+                           s.T, C, fw_blocks, static_cast<const uint16_t *>(decay_beta), s.db_ts, A_log, dt_bias, beta,
+                           g, s.Hv, s.nh, write_all_proj);
+    } else {
+        hipLaunchKernelGGL(gdp_front_from_ht4_kernel<float>, grid, dim3(32), 0, stream, y_rot, sv, s.in_ts,
+                           static_cast<float *>(z_out), conv_w, static_cast<const float *>(conv_state_in),
+                           static_cast<float *>(conv_state_out), reset_state, static_cast<float *>(qkv_out), s.T, C,
+                           fw_blocks, static_cast<const float *>(decay_beta), s.db_ts, A_log, dt_bias, beta, g, s.Hv,
+                           s.nh, write_all_proj);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "gdp_front_from_ht4 launch");
 }
 
 void gdp_delta_rule(const void *qkv, const float *beta, const float *g, int64_t T, int64_t Hk, int64_t Dk, int64_t Hv,
