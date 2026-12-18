@@ -527,7 +527,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, DsaState &st,
                             act, stream_);
 
     // 2. Always populate indexer k_idx_cache (needed if future tokens exceed dsa_topk!)
-    if (T >= 16 && (dm.d % 64) == 0) {
+    if (T >= 32 && (dm.d % 64) == 0) {
         linear_bf16w_wmma(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
     } else {
         linear_bf16w(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
@@ -583,7 +583,7 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
     const Act act = model_.act();
 
     // 1. Router
-    if (T >= 16) {
+    if (T >= 32) {
         linear_bf16w_wmma(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
     } else {
         linear_bf16w(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
@@ -665,7 +665,7 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                                        dm.norm_eps, act, stream_);
             run_linear(x_buf_.get(), b.gdp_in_proj, proj_dst, T, act);
         }
-        if (T >= 16 && (dm.d % 64) == 0) {
+        if (T >= 32 && (dm.d % 64) == 0) {
             linear_bf16w_wmma(x_buf_.get(), b.gdp_decay_beta, db_dst, T, dm.gdp_hv + dm.gdp_hv * dm.gdp_nh, dm.d, act,
                               act, stream_);
         } else {
