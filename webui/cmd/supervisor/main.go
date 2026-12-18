@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -28,12 +29,130 @@ import (
 var ansiRE = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])`)
 
 type statusPayload struct {
-	Status    string `json:"status"`
-	Running   bool   `json:"running"`
-	ExitCode  int    `json:"exit_code"`
-	OOMKilled bool   `json:"oom_killed"`
-	Error     string `json:"error,omitempty"`
-	StartedAt string `json:"started_at,omitempty"`
+	Status     string `json:"status"`
+	Running    bool   `json:"running"`
+	ExitCode   int    `json:"exit_code"`
+	OOMKilled  bool   `json:"oom_killed"`
+	Error      string `json:"error,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+	DeployMode string `json:"deploy_mode,omitempty"`
+	EngineUser string `json:"engine_user,omitempty"`
+}
+
+type pathCheckReq struct {
+	Key  string `json:"key"`
+	Path string `json:"path"`
+	Mode string `json:"mode"`
+}
+
+type pathCheckRes struct {
+	Key    string `json:"key"`
+	Path   string `json:"path"`
+	Mode   string `json:"mode"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+
+func detectSupervisorDeployMode() string {
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	if exists("/run/.containerenv") || exists("/.dockerenv") || strings.TrimSpace(os.Getenv("container")) != "" {
+		return "container"
+	}
+	if strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" || strings.TrimSpace(os.Getenv("JOURNAL_STREAM")) != "" {
+		return "systemd"
+	}
+	return "bare"
+}
+
+func currentEngineUser() string {
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		return u.Username
+	}
+	return strconv.Itoa(os.Geteuid())
+}
+
+func checkSupervisorPath(req pathCheckReq, deployMode string) pathCheckRes {
+	res := pathCheckRes{Key: req.Key, Path: req.Path, Mode: req.Mode, Status: "ok"}
+	p := strings.TrimSpace(req.Path)
+	if p == "" {
+		res.Status = "not_found"
+		return res
+	}
+	isHome := func(s string) bool {
+		clean := filepath.Clean(s)
+		return strings.HasPrefix(clean, "/home/") || clean == "/home" ||
+			strings.HasPrefix(clean, "/root/") || clean == "/root"
+	}
+	isPerm := func(err error) bool {
+		return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) ||
+			errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS)
+	}
+	permSt := func() string {
+		if deployMode == "systemd" && isHome(p) {
+			return "protect_home"
+		}
+		return "permission_denied"
+	}
+	if req.Mode == "write" {
+		dir := filepath.Clean(p)
+		for {
+			info, err := os.Stat(dir)
+			if err == nil {
+				if !info.IsDir() {
+					dir = filepath.Dir(dir)
+					continue
+				}
+				if aerr := syscall.Access(dir, 0x2|0x1); aerr != nil {
+					res.Status = permSt()
+					res.Detail = aerr.Error()
+				}
+				return res
+			}
+			if isPerm(err) {
+				res.Status = permSt()
+				res.Detail = err.Error()
+				return res
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				res.Status = "not_found"
+				res.Detail = err.Error()
+				return res
+			}
+			dir = parent
+		}
+	}
+	if _, err := os.Stat(p); err == nil {
+		if aerr := syscall.Access(p, 0x4); aerr != nil {
+			res.Status = permSt()
+			res.Detail = aerr.Error()
+		}
+		return res
+	} else if isPerm(err) {
+		res.Status = permSt()
+		res.Detail = err.Error()
+		return res
+	} else {
+		dir := filepath.Dir(filepath.Clean(p))
+		for {
+			if _, derr := os.Stat(dir); derr == nil {
+				res.Status = "not_found"
+				res.Detail = err.Error()
+				return res
+			} else if isPerm(derr) {
+				res.Status = permSt()
+				res.Detail = derr.Error()
+				return res
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				res.Status = "not_found"
+				res.Detail = err.Error()
+				return res
+			}
+			dir = parent
+		}
+	}
 }
 
 type logRing struct {
@@ -400,7 +519,25 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 func (s *supervisor) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.snapshot())
+		st := s.snapshot()
+		st.DeployMode = detectSupervisorDeployMode()
+		st.EngineUser = currentEngineUser()
+		writeJSON(w, http.StatusOK, st)
+	})
+	mux.HandleFunc("POST /v1/check-paths", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Checks []pathCheckReq `json:"checks"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid json"})
+			return
+		}
+		mode := detectSupervisorDeployMode()
+		results := make([]pathCheckRes, 0, len(body.Checks))
+		for _, req := range body.Checks {
+			results = append(results, checkSupervisorPath(req, mode))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deploy_mode": mode, "engine_user": currentEngineUser(), "results": results})
 	})
 	mux.HandleFunc("POST /v1/start", func(w http.ResponseWriter, r *http.Request) {
 		started, err := s.start()

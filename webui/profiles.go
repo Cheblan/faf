@@ -68,16 +68,17 @@ type profile struct {
 }
 
 type profileSummary struct {
-	Name         string   `json:"name"`
-	ModelID      *string  `json:"model_id"`
-	Weights      *string  `json:"weights"`
-	Arch         string   `json:"arch,omitempty"`
-	WeightsOK    bool     `json:"weights_ok"`
-	WeightsBytes *int64   `json:"weights_bytes"`
-	Missing      []string `json:"missing"`
-	Slots        *string  `json:"slots"`
-	Capacity     *string  `json:"capacity"`
-	Port         int      `json:"port"`
+	Name         string            `json:"name"`
+	ModelID      *string           `json:"model_id"`
+	Weights      *string           `json:"weights"`
+	Arch         string            `json:"arch,omitempty"`
+	WeightsOK    bool              `json:"weights_ok"`
+	WeightsBytes *int64            `json:"weights_bytes"`
+	Missing      []string          `json:"missing"`
+	PathIssues   []pathCheckResult `json:"path_issues,omitempty"`
+	Slots        *string           `json:"slots"`
+	Capacity     *string           `json:"capacity"`
+	Port         int               `json:"port"`
 }
 
 type update struct {
@@ -499,6 +500,17 @@ func (a *app) address(data []byte) (string, int) {
 }
 
 func (a *app) summary(name string) (profileSummary, error) {
+	rtKind := ""
+	if a.rt != nil {
+		rtKind = a.rt.kind()
+	}
+	return a.summaryWithEnv(name, runtimeEnvInfo{
+		DeployMode: detectDeployMode(rtKind, fileExists, os.Getenv),
+		WebuiUser:  currentProcessUser(),
+	})
+}
+
+func (a *app) summaryWithEnv(name string, env runtimeEnvInfo) (profileSummary, error) {
 	data, err := a.read(name)
 	if err != nil {
 		return profileSummary{}, err
@@ -520,12 +532,41 @@ func (a *app) summary(name string) (profileSummary, error) {
 			s.WeightsOK, s.WeightsBytes = true, &size
 		}
 	}
+	var checks []pathCheckRequest
 	for _, key := range fileKeys {
 		if key == "ngram" && s.Arch == "mistral5" {
 			continue
 		}
-		if value, ok := effective[key]; ok && !isFile(value) {
-			s.Missing = append(s.Missing, key)
+		if value, ok := effective[key]; ok {
+			checks = append(checks, pathCheckRequest{Key: key, Path: value, Mode: "read"})
+			if !isFile(value) {
+				s.Missing = append(s.Missing, key)
+			}
+		}
+	}
+	if pc := effective["prompt-cache"]; pc == "on" || pc == "disk" {
+		cacheDir := effective["prompt-cache-dir"]
+		if cacheDir == "" && s.Weights != nil && *s.Weights != "" {
+			cacheDir = filepath.Join(filepath.Dir(filepath.Dir(*s.Weights)), "prompt-cache")
+		}
+		if cacheDir != "" {
+			checks = append(checks, pathCheckRequest{Key: "prompt-cache-dir", Path: cacheDir, Mode: "write"})
+		}
+	}
+	var results []pathCheckResult
+	if sup, ok := a.rt.(*supervisorRuntime); ok && len(checks) > 0 {
+		if _, r, err := sup.checkPaths(checks); err == nil && len(r) == len(checks) {
+			results = r
+		}
+	}
+	if results == nil {
+		for _, c := range checks {
+			results = append(results, checkPathAccess(c, env.DeployMode))
+		}
+	}
+	for _, r := range results {
+		if r.Status != "ok" {
+			s.PathIssues = append(s.PathIssues, r)
 		}
 	}
 	return s, nil

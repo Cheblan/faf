@@ -141,13 +141,32 @@ func (a *app) snapshot() (engineState, json.RawMessage) {
 
 func (a *app) state() any {
 	engine, raw := a.snapshot()
+	env := runtimeEnvInfo{
+		DeployMode: detectDeployMode(a.rt.kind(), fileExists, os.Getenv),
+		WebuiUser:  currentProcessUser(),
+	}
+	if sup, ok := a.rt.(*supervisorRuntime); ok {
+		if st, err := sup.inspect(); err == nil && st != nil {
+			if st.DeployMode != "" {
+				env.DeployMode = st.DeployMode
+			}
+			if st.EngineUser != "" {
+				env.EngineUser = st.EngineUser
+			}
+		}
+	}
+	if env.EngineUser == "" && env.DeployMode == "systemd" {
+		env.EngineUser = "fastasfuck"
+	} else if env.EngineUser == "" && env.DeployMode == "bare" {
+		env.EngineUser = env.WebuiUser
+	}
 	profiles := []profileSummary{}
 	for _, name := range a.names() {
-		if summary, err := a.summary(name); err == nil { // else deleted or unreadable since the listing
+		if summary, err := a.summaryWithEnv(name, env); err == nil { // else deleted or unreadable since the listing
 			profiles = append(profiles, summary)
 		}
 	}
-	return map[string]any{"engine": engine, "profiles": profiles, "health": raw}
+	return map[string]any{"engine": engine, "profiles": profiles, "health": raw, "env": env}
 }
 
 func (a *app) logs(tail int) (any, error) {
