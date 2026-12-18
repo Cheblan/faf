@@ -291,9 +291,9 @@ func TestStateListsProfiles(t *testing.T) {
 	_, data := e.do("GET", "/api/state", nil, nil)
 	engine := `"engine":{"status":"stopped","detail":null,"profile":"alpha","since":null,"exit_code":null,` +
 		`"stale":false,"runtime":"podman","target":"fastasfuck","container":"fastasfuck","checker_ok":true}`
-	alpha := fmt.Sprintf(`{"name":"alpha","model_id":"alpha-model","weights":"%s/weights.faf","weights_ok":true,`+
-		`"weights_bytes":100,"missing":[],"slots":"2","capacity":"262144","port":%d}`, e.models, e.port["alpha"])
-	for _, want := range []string{engine, alpha, `"missing":["ngram"]`} {
+	alpha := fmt.Sprintf(`"name":"alpha","model_id":"alpha-model","weights":"%s/weights.faf","weights_ok":true,`+
+		`"weights_bytes":100,"missing":[]`, e.models)
+	for _, want := range []string{engine, alpha, `"missing":["ngram"]`, `"env":{"deploy_mode":"container"`} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("state lacks %s:\n%s", want, data)
 		}

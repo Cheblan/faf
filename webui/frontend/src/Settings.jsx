@@ -1,5 +1,6 @@
 import ArrowDropDownRounded from '@mui/icons-material/ArrowDropDownRounded';
 import FolderOutlined from '@mui/icons-material/FolderOutlined';
+import LockOutlined from '@mui/icons-material/LockOutlined';
 import RestartAltRounded from '@mui/icons-material/RestartAltRounded';
 import SearchOffRounded from '@mui/icons-material/SearchOffRounded';
 import TuneRounded from '@mui/icons-material/TuneRounded';
@@ -25,6 +26,7 @@ import Typography from '@mui/material/Typography';
 import { useEffect, useEffectEvent, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { mono } from './theme.jsx';
+import { PermissionsAlert, PermissionsDialog } from './PermissionsHelp.jsx';
 import { Empty, Info, SearchField, srOnly } from './ui.jsx';
 import { api, count, missingFiles, profileUrl } from './util.js';
 
@@ -634,13 +636,14 @@ const HIDDEN_BY_ARCH = {
   ]),
 };
 
-function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
+function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
   const [doc, setDoc] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [view, setView] = useState('form');
   const [changes, setChanges] = useState({});
   const [text, setText] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [switchingRam, setSwitchingRam] = useState(false);
   const [failure, setFailure] = useState(null);
   const [savedSince, setSavedSince] = useState(undefined);
 
@@ -708,6 +711,30 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
     setSaving(false);
   }
 
+  async function switchPromptCacheToRam() {
+    if (!doc) return;
+    setSwitchingRam(true);
+    setFailure(null);
+    try {
+      const next = await api(profileUrl(name), {
+        method: 'PUT',
+        body: { version: doc.version, set: { 'prompt-cache': 'ram' } },
+      });
+      setDoc(next);
+      setChanges((cur) => {
+        const { 'prompt-cache': _, ...rest } = cur;
+        return rest;
+      });
+      if (text !== null) setText(next.text);
+      if (engine.profile === name && ['running', 'starting'].includes(engine.status)) setSavedSince(engine.since);
+      notify(`Switched ${name} prompt-cache to ram`);
+      refresh();
+    } catch (e) {
+      setFailure({ message: e.message, conflict: e.status === 409 });
+    }
+    setSwitchingRam(false);
+  }
+
   const switchMode = (next) => {
     if (!next || next === mode) return;
     const go = () => {
@@ -768,6 +795,16 @@ function Editor({ name, visible, missing, toolbar, schema, schemaError, paths, g
           {loadError}
         </Alert>
       )}
+      <PermissionsAlert
+        env={env}
+        weightsPath={changes.weights ?? doc?.values?.weights}
+        cacheDir={changes['prompt-cache-dir'] ?? doc?.values?.['prompt-cache-dir']}
+        promptCache={changes['prompt-cache'] ?? doc?.values?.['prompt-cache']}
+        issues={pathIssues || []}
+        onOpenHelp={onOpenPermissions}
+        onSwitchRamCache={switchPromptCacheToRam}
+        switchingRam={switchingRam}
+      />
 
       {visible &&
         toolbar &&
@@ -953,6 +990,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
   const [visited, setVisited] = useState([]);
   const [dirty, setDirty] = useState({});
   const [toolbar, setToolbar] = useState(null);
+  const [permsOpen, setPermsOpen] = useState(false);
 
   const names = data?.profiles.map((p) => p.name) ?? [];
   const current = [selected, data?.engine.profile].find((n) => names.includes(n)) ?? names[0];
@@ -1011,28 +1049,39 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
           </TextField>
         )}
         <Box ref={setToolbar} sx={{ display: 'contents' }} />
-        {onOpenSetup && (
-          <Box sx={{ display: 'flex', gap: 1, ml: { md: 'auto' } }}>
-            <Button
-              size="small"
-              variant="outlined"
-              startIcon={<FolderOutlined />}
-              onClick={() => onOpenSetup(1)}
-              sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
-            >
-              Scan folders ({scanDirsCount || 1})
-            </Button>
-            <Button
-              size="small"
-              variant="text"
-              startIcon={<RestartAltRounded />}
-              onClick={() => onOpenSetup(0)}
-              sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
-            >
-              Repeat setup
-            </Button>
-          </Box>
-        )}
+        <Box sx={{ display: 'flex', gap: 1, ml: { md: 'auto' } }}>
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<LockOutlined />}
+            onClick={() => setPermsOpen(true)}
+            sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
+          >
+            Permissions help
+          </Button>
+          {onOpenSetup && (
+            <>
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={<FolderOutlined />}
+                onClick={() => onOpenSetup(1)}
+                sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
+              >
+                Scan folders ({scanDirsCount || 1})
+              </Button>
+              <Button
+                size="small"
+                variant="text"
+                startIcon={<RestartAltRounded />}
+                onClick={() => onOpenSetup(0)}
+                sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
+              >
+                Repeat setup
+              </Button>
+            </>
+          )}
+        </Box>
       </Box>
 
       {!data && <Skeleton variant="rounded" height={360} />}
@@ -1047,6 +1096,9 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             name={name}
             visible={active && name === current}
             missing={data.profiles.find((p) => p.name === name).missing}
+            pathIssues={data.profiles.find((p) => p.name === name).path_issues}
+            env={data.env}
+            onOpenPermissions={() => setPermsOpen(true)}
             toolbar={toolbar}
             schema={schema}
             schemaError={schemaError}
@@ -1060,6 +1112,13 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             onDirty={(n, value) => setDirty((d) => ({ ...d, [n]: value }))}
           />
         ))}
+      <PermissionsDialog
+        open={permsOpen}
+        onClose={() => setPermsOpen(false)}
+        env={data?.env}
+        weightsPath={data?.profiles.find((p) => p.name === current)?.weights}
+        issues={data?.profiles.find((p) => p.name === current)?.path_issues}
+      />
     </section>
   );
 }

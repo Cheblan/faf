@@ -2,12 +2,14 @@
 package main
 
 type runtimeState struct {
-	Status    string
-	Running   bool
-	ExitCode  int
-	OOMKilled bool
-	Error     string
-	StartedAt string
+	Status     string
+	Running    bool
+	ExitCode   int
+	OOMKilled  bool
+	Error      string
+	StartedAt  string
+	DeployMode string `json:"deploy_mode,omitempty"`
+	EngineUser string `json:"engine_user,omitempty"`
 }
 
 func (s *runtimeState) running() bool {
