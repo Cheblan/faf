@@ -105,6 +105,11 @@ void linear_ht4_swiglu_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &
                                 float *scratch_y_f32, int64_t M, Act out_act, hipStream_t stream,
                                 const float *down_su = nullptr, bool force_down_rot_f16 = false);
 
+// Fused prefill (M > 16) HT4 linear + clamped_relu2 + downstream FWHT-128 -> F16 rotation:
+//   h_rot_f16 [M, N] = f16(H_128(clamped_relu2(x @ w^T) * down_su)).
+void linear_ht4_clamped_relu2_rot_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, const float *down_su,
+                                           void *h_rot_f16, int64_t M, float clamp_scale, Act act, hipStream_t stream);
+
 // Verification helper: write all 65536 ht4_codebook_f16_bits values on device.
 void ht4_dump_codebook_f16(uint16_t *out65536, hipStream_t stream);
 
