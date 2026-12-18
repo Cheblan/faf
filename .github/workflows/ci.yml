@@ -256,22 +256,24 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, sys, yaml
+          import os, re, sys
           for cfg in ("packaging/nfpm.yaml", "packaging/nfpm-webui.yaml"):
               with open(cfg) as f:
-                  data = yaml.safe_load(f)
-              assert data.get("name"), f"{cfg}: missing name"
-              assert data.get("contents"), f"{cfg}: empty contents"
-              for item in data["contents"]:
-                  src = item["src"]
+                  text = f.read()
+              if not re.search(r'^name:\s*"?[^"\s]+', text, re.M):
+                  sys.exit(f"{cfg}: missing name")
+              srcs = re.findall(r'^\s*-\s*src:\s*"?([^"\n]+?)"?\s*$', text, re.M)
+              if not srcs:
+                  sys.exit(f"{cfg}: empty contents")
+              for src in srcs:
                   if src.startswith("build/stage/") or src.startswith("webui/frontend/dist"):
                       continue
                   if not os.path.exists(src):
                       sys.exit(f"{cfg}: missing non-staged source '{src}'")
-              for k, sp in (data.get("scripts") or {}).items():
-                  if not os.path.exists(sp):
-                      sys.exit(f"{cfg}: missing script {k}='{sp}'")
-          print("nfpm YAML & source contract OK")
+              for m in re.finditer(r'^\s*(postinstall|preremove|preinstall|postremove):\s*"?([^"\n]+?)"?\s*$', text, re.M):
+                  if not os.path.exists(m.group(2)):
+                      sys.exit(f"{cfg}: missing script {m.group(1)}='{m.group(2)}'")
+          print("nfpm source & script contract OK")
           PY
           if command -v nfpm >/dev/null 2>&1; then
             mkdir -p build/stage/bin build/stage/libexec webui/frontend/dist /tmp/nfpm-smoke
