@@ -1035,7 +1035,8 @@ private:
     PromptCache *cache_;
     const int64_t capacity_;
     const int32_t im_start_, im_end_, eot_;
-    const int32_t think_end_;  // </think>
+    const int32_t think_start_;  // [THINK] on Tekken (-1 otherwise)
+    const int32_t think_end_;    // </think>
     const TokenMasker masker_;  // structured output's token masks over the logits row (built once, ~35 ms)
     const std::vector<int32_t> thinking_stop_;  // kThinkingStop, tokenized
     const std::vector<int32_t> nudge_[2];       // kThinkNudge1 / 2, tokenized

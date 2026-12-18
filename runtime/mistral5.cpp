@@ -49,7 +49,7 @@ struct Mistral5StateHeader {
     uint32_t kv_q8 = 0;
 };
 
-constexpr int64_t kKv8StageMaxRows = 32768;
+constexpr int64_t kKv8StageMaxRows = 262144;
 
 void host_copy_m5(uint8_t *&cur, const void *dev, size_t bytes, bool to_host, hipStream_t stream, const char *what) {
     if (!bytes) return;
@@ -243,7 +243,7 @@ Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allo
     }
 
     // Repack Q8 body projections to Panel16 for faster decode.
-    // Keep lm_head_ RowMajor (for draft2s & Act-PCA build) and mtp_.block.attn_qkv RowMajor (for slice_rows KV catch-up).
+    // Keep lm_head_ RowMajor (for draft2s & Act-PCA build).
     std::vector<QWeightView *> p16_list;
     for (auto &b : blocks_) {
         p16_list.push_back(&b.gdp_in_proj);
@@ -260,6 +260,7 @@ Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allo
     }
     if (has_mtp_) {
         p16_list.push_back(&mtp_.mtp_linear);
+        p16_list.push_back(&mtp_.block.attn_qkv);
         p16_list.push_back(&mtp_.block.attn_wo);
         p16_list.push_back(&mtp_.block.idx_wq_b);
         p16_list.push_back(&mtp_.block.moe_down_proj);
@@ -388,15 +389,14 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     s_in_buf_ = alloc_act(max_chunk_ * dm.d, "s_in_buf");
 
     const int64_t gdp_c = dm.gdp_conv_c(), gdp_o = dm.gdp_o_dim();
+    const int64_t gdp_dec_rows = std::min<int64_t>(max_chunk_, 32);
     gdp_proj_ = alloc_act(max_chunk_ * (gdp_c + gdp_o), "gdp_proj");
-    gdp_qkv_ = alloc_act(max_chunk_ * gdp_c, "gdp_qkv");
+    gdp_qkv_ = alloc_act(gdp_dec_rows * gdp_c, "gdp_qkv");
     gdp_db_ = alloc_act(max_chunk_ * (dm.gdp_hv + dm.gdp_hv * dm.gdp_nh), "gdp_db");
-    gdp_beta_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.gdp_hv * dm.gdp_nh), "gdp_beta");
-    gdp_g_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.gdp_hv), "gdp_g");
-    gdp_out_ = alloc_act(max_chunk_ * gdp_o, "gdp_out");
+    gdp_beta_ = DeviceBuffer<float>(static_cast<size_t>(gdp_dec_rows * dm.gdp_hv * dm.gdp_nh), "gdp_beta");
+    gdp_g_ = DeviceBuffer<float>(static_cast<size_t>(gdp_dec_rows * dm.gdp_hv), "gdp_g");
+    gdp_out_ = alloc_act(gdp_dec_rows * gdp_o, "gdp_out");
     gdp_normed_ = alloc_act(max_chunk_ * gdp_o, "gdp_normed");
-    gdp_wy_ws_ = DeviceBuffer<uint8_t>(
-        std::max<size_t>(64, gdp_wy_workspace_bytes(max_chunk_, dm.gdp_hv, dm.gdp_dk, dm.gdp_dv)), "gdp_wy_ws");
 
     const int64_t v_rows = std::min(max_chunk_, kMaxVerifyRows);
     verify_gdp_proj_.reserve(dm.n_gdp);
@@ -411,7 +411,9 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
         for (int d = 0; d < dm.n_dsa; ++d) {
             verify_dsa_kv_.push_back(alloc_act(v_rows * 2 * dm.kv_dim(), "v_dsa_kv"));
         }
-        kv8_stage_ = alloc_act(2 * kKv8StageMaxRows * dm.kv_dim(), "kv8_stage");
+        if (model_.act() == Act::BF16) {
+            kv8_stage_ = alloc_act(2 * kKv8StageMaxRows * dm.kv_dim(), "kv8_stage");
+        }
         kv8_err_ = DeviceBuffer<uint32_t>(static_cast<size_t>(dm.n_dsa * 3), "kv8_err");
         STRIX_HIP_CHECK(hipMemsetAsync(kv8_err_.get(), 0, kv8_err_.size() * sizeof(uint32_t), stream_), "kv8_err zero");
     }
@@ -435,6 +437,7 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     moe_weights_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k), "moe_weights");
     moe_ids_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.top_k), "moe_ids");
     moe_lat_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_lat");
+    moe_x_grouped_ = alloc_act(max_chunk_ * dm.top_k * dm.exp_latent, "moe_x_grouped");
     moe_h_ = alloc_act(max_chunk_ * dm.top_k * dm.exp_hidden, "moe_h");
     moe_partial_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent), "moe_partial");
     moe_e_acc_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_e_acc");
@@ -1027,7 +1030,8 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
         kv.block_table = bt;
         kv.page_stride = page_stride;
         const int64_t exact_rows = kv8_exact_from(pos0 + T - 1);
-        if (act == Act::BF16 && T >= 32 && exact_rows > 0 && exact_rows <= kKv8StageMaxRows) {
+        if (act == Act::BF16 && T >= 32 && exact_rows > 0 && exact_rows <= kKv8StageMaxRows &&
+            (exact_rows <= 32768 || exact_rows <= T * 512)) {
             auto *k_stage = reinterpret_cast<uint16_t *>(kv8_stage_.get());
             auto *v_stage = k_stage + static_cast<size_t>(kKv8StageMaxRows * kv_dim);
             kv8_dequant(kv.store, runtime::kKvPageSize, kv_dim, /*r0=*/0, /*r1=*/exact_rows, k_stage, v_stage, act,
@@ -1081,7 +1085,7 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                          stream_);
         linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
                                                           moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
-                                                          act, stream_);
+                                                          act, stream_, moe_x_grouped_.get());
         linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(),
                                              moe_ws_.get(), moe_ws_.size(), moe_partial_.get(), T, dm.top_k,
                                              moe_e_acc_.get(), act, stream_);
@@ -1168,24 +1172,43 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         fs.nh = dm.gdp_nh;
         fs.in_ts = gdp_c + gdp_o;
         fs.db_ts = dm.gdp_hv + dm.gdp_hv * dm.gdp_nh;
-        gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log,
-                  b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
-        gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), T, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
-                       dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_,
-                       GdpPath::Auto, gdp_wy_ws_.get());
-        if (b.gdp_wo.bits == 10 && T <= 16 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
-            ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
-            ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
-            gdp_gated_rmsnorm_fwht128_in_f16(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
-                                             b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act,
-                                             stream_);
-            linear_ht4_raw(ht4_sc_.x_f16, b.gdp_wo.ht4, ht4_sc_.y_f32, T, stream_);
-            mixer_y_rot_ready = true;
-            mixer_sv = b.gdp_wo.ht4.sv;
+        if (T >= 32) {
+            if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+                gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
+                               b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), nullptr, gdp_normed_.get(),
+                               dm.norm_eps, act, stream_);
+                ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
+                ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
+                gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
+                                                 b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps,
+                                                 act, stream_);
+                linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_wo.ht4, mixer_out_.get(), ht4_sc_.y_f32, T, act, stream_);
+            } else {
+                gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
+                               b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), b.gdp_o_norm,
+                               gdp_normed_.get(), dm.norm_eps, act, stream_);
+                run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+            }
         } else {
-            gdp_gated_rmsnorm(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm, gdp_normed_.get(), T, dm.gdp_hv,
-                              dm.gdp_dv, dm.norm_eps, act, stream_);
-            run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+            gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log,
+                      b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
+            gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), T, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
+                           dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_,
+                           GdpPath::PerToken);
+            if (b.gdp_wo.bits == 10 && T <= 16 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+                ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
+                ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
+                gdp_gated_rmsnorm_fwht128_in_f16(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
+                                                 b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps,
+                                                 act, stream_);
+                linear_ht4_raw(ht4_sc_.x_f16, b.gdp_wo.ht4, ht4_sc_.y_f32, T, stream_);
+                mixer_y_rot_ready = true;
+                mixer_sv = b.gdp_wo.ht4.sv;
+            } else {
+                gdp_gated_rmsnorm(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm, gdp_normed_.get(), T,
+                                  dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act, stream_);
+                run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+            }
         }
     } else {
         const float *sc_read = (bi.ffn == 'E') ? b.moe_shortcut_read_logit : nullptr;
@@ -1586,12 +1609,8 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                                                        hipMemcpyDeviceToDevice, stream_),
                                         "mtp catchup h_post");
                     }
-                    rmsnorm_standard(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_emb_batch_.get(), cn, dm.d, dm.norm_eps,
-                                     act, stream_);
-                    rmsnorm_standard(mtp_h_batch_.get(), mtp.mtp_norm_h, mtp_h_batch_.get(), cn, dm.d, dm.norm_eps, act,
-                                     stream_);
-                    concat_last_dim(mtp_emb_batch_.get(), mtp_h_batch_.get(), mtp_cat_batch_.get(), cn, dm.d, act,
-                                    stream_);
+                    rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_h_batch_.get(), mtp.mtp_norm_h,
+                                        mtp_cat_batch_.get(), cn, dm.d, dm.norm_eps, act, stream_);
                     run_linear(mtp_cat_batch_.get(), mtp.mtp_linear, mtp_h_batch_.get(), cn, act);
                     rmsnorm_standard(mtp_h_batch_.get(), mtp.block.attn_norm, mtp_h_batch_.get(), cn, dm.d, dm.norm_eps,
                                      act, stream_);

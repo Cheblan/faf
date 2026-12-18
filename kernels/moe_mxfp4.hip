@@ -557,7 +557,99 @@ __device__ __forceinline__ void read_grouped_tile(const int32_t *ws, int64_t S, 
     rows_in_tile = rem < BM ? rem : BM;
 }
 
-template <typename T, bool IsGather, int BM>
+template <typename T>
+__launch_bounds__(256) __global__
+void mxfp4_pregather_x_kernel(const T *__restrict__ x, const int32_t *__restrict__ ws, int64_t E, int64_t A, int64_t K,
+                              T *__restrict__ x_grouped) {
+    const int32_t valid_s = ws[4 + E];
+    const int32_t *slots = ws + 4 + (E + 2);
+    constexpr int64_t kVecW = (sizeof(T) == 2) ? 8 : 4;
+    const int64_t vecs_per_row = K / kVecW;
+    const int64_t total_vecs = static_cast<int64_t>(valid_s) * vecs_per_row;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total_vecs;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t s_idx = idx / vecs_per_row;
+        const int64_t v_col = (idx - s_idx * vecs_per_row) * kVecW;
+        const int64_t tok = static_cast<int64_t>(slots[s_idx]) / A;
+        if constexpr (sizeof(T) == 2) {
+            *reinterpret_cast<uint4 *>(x_grouped + s_idx * K + v_col) =
+                *reinterpret_cast<const uint4 *>(x + tok * K + v_col);
+        } else {
+            *reinterpret_cast<float4 *>(x_grouped + s_idx * K + v_col) =
+                *reinterpret_cast<const float4 *>(x + tok * K + v_col);
+        }
+    }
+}
+
+struct Mxfp4Bf16Perm {
+    uint32_t lo0, lo1, hi0, hi1;
+
+    __device__ __forceinline__ explicit Mxfp4Bf16Perm(uint32_t s) {
+        uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u, m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;
+        if (s >= 2u && s < 254u) {
+            m1 = (s - 1u) << 7;
+            m2 = s << 7;
+            m3 = m2 | 0x40u;
+            m4 = (s + 1u) << 7;
+            m5 = m4 | 0x40u;
+            m6 = (s + 2u) << 7;
+            m7 = m6 | 0x40u;
+        } else if (s != 0u) {
+            const float sc = ue8m0_to_f32(static_cast<uint8_t>(s));
+            m1 = f32_to_bf16_bits(0.5f * sc);
+            m2 = f32_to_bf16_bits(1.0f * sc);
+            m3 = f32_to_bf16_bits(1.5f * sc);
+            m4 = f32_to_bf16_bits(2.0f * sc);
+            m5 = f32_to_bf16_bits(3.0f * sc);
+            m6 = f32_to_bf16_bits(4.0f * sc);
+            m7 = f32_to_bf16_bits(6.0f * sc);
+        }
+        lo0 = (m0 & 0xFFu) | ((m1 & 0xFFu) << 8) | ((m2 & 0xFFu) << 16) | ((m3 & 0xFFu) << 24);
+        lo1 = (m4 & 0xFFu) | ((m5 & 0xFFu) << 8) | ((m6 & 0xFFu) << 16) | ((m7 & 0xFFu) << 24);
+        hi0 = ((m0 >> 8) & 0xFFu) | (((m1 >> 8) & 0xFFu) << 8) | (((m2 >> 8) & 0xFFu) << 16) |
+              (((m3 >> 8) & 0xFFu) << 24);
+        hi1 = ((m4 >> 8) & 0xFFu) | (((m5 >> 8) & 0xFFu) << 8) | (((m6 >> 8) & 0xFFu) << 16) |
+              (((m7 >> 8) & 0xFFu) << 24);
+    }
+
+    __device__ __forceinline__ uint32_t decode_byte(uint32_t bv) const {
+        const uint32_t sel_lo = (bv & 7u) | (((bv >> 4) & 7u) << 16);
+        const uint32_t lo_b = __builtin_amdgcn_perm(lo1, lo0, sel_lo);
+        const uint32_t hi_b = __builtin_amdgcn_perm(hi1, hi0, sel_lo << 8);
+        const uint32_t sgn = ((bv & 0x08u) << 12) | ((bv & 0x80u) << 24);
+        return lo_b | hi_b | sgn;
+    }
+
+    __device__ __forceinline__ uint4 decode_word(uint32_t word) const {
+        return make_uint4(decode_byte(word & 0xFFu), decode_byte((word >> 8) & 0xFFu),
+                          decode_byte((word >> 16) & 0xFFu), decode_byte((word >> 24) & 0xFFu));
+    }
+};
+
+template <typename T, bool LinearInput>
+__device__ __forceinline__ uint4 load_grouped_a_vec(const T *__restrict__ x, const int32_t *__restrict__ slots,
+                                                      int64_t A, int64_t K, int32_t tile_s0, int32_t rows_in_tile,
+                                                      int64_t k0, int idx) {
+    const int r = idx >> 3;
+    const int c8 = (idx & 7) << 3;
+    if (r >= rows_in_tile || (k0 + c8) >= K) return make_uint4(0u, 0u, 0u, 0u);
+    const int64_t src_row =
+        LinearInput ? static_cast<int64_t>(tile_s0 + r) : (static_cast<int64_t>(slots[tile_s0 + r]) / A);
+    const T *src = x + src_row * K + k0 + c8;
+    if constexpr (sizeof(T) == 2) {
+        return *reinterpret_cast<const uint4 *>(src);
+    } else {
+        const float4 f0 = *reinterpret_cast<const float4 *>(src);
+        const float4 f1 = *reinterpret_cast<const float4 *>(src + 4);
+        return make_uint4(
+            static_cast<uint32_t>(f32_to_bf16_bits(f0.x)) | (static_cast<uint32_t>(f32_to_bf16_bits(f0.y)) << 16),
+            static_cast<uint32_t>(f32_to_bf16_bits(f0.z)) | (static_cast<uint32_t>(f32_to_bf16_bits(f0.w)) << 16),
+            static_cast<uint32_t>(f32_to_bf16_bits(f1.x)) | (static_cast<uint32_t>(f32_to_bf16_bits(f1.y)) << 16),
+            static_cast<uint32_t>(f32_to_bf16_bits(f1.z)) | (static_cast<uint32_t>(f32_to_bf16_bits(f1.w)) << 16));
+    }
+}
+
+template <typename T, bool IsGather, int BM, bool LinearInput>
 __launch_bounds__(BM == 128 ? 256 : 128) STRIX_CUMODE __global__
 void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restrict__ w_q,
                                const uint8_t *__restrict__ w_sc, int64_t E, const int32_t *__restrict__ ws, int64_t M,
@@ -591,89 +683,97 @@ void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restric
     const int64_t num_blk_k = K >> 5;
     const int64_t exp_row_base = static_cast<int64_t>(eid) * N + n0;
 
-    for (int64_t k0 = 0; k0 < K; k0 += kWmBK) {
-        // 1. Load A[BM, 64] into s_A as BF16
-        for (int idx = tid; idx < BM * (kWmBK / 8); idx += kWmThreads) {
-            const int r = idx >> 3;         // 0..BM-1
-            const int c8 = (idx & 7) << 3;  // 0, 8, .., 56
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (r < rows_in_tile && (k0 + c8) < K) {
-                const int32_t ma = slots[tile_s0 + r];
-                const int64_t src_row = IsGather ? (ma / A) : ma;
-                const T *src = x + src_row * K + k0 + c8;
-                if constexpr (sizeof(T) == 2) {
-                    v = *reinterpret_cast<const uint4 *>(src);
-                } else {
-                    const float4 f0 = *reinterpret_cast<const float4 *>(src);
-                    const float4 f1 = *reinterpret_cast<const float4 *>(src + 4);
-                    v.x = static_cast<uint32_t>(f32_to_bf16_bits(f0.x)) |
-                          (static_cast<uint32_t>(f32_to_bf16_bits(f0.y)) << 16);
-                    v.y = static_cast<uint32_t>(f32_to_bf16_bits(f0.z)) |
-                          (static_cast<uint32_t>(f32_to_bf16_bits(f0.w)) << 16);
-                    v.z = static_cast<uint32_t>(f32_to_bf16_bits(f1.x)) |
-                          (static_cast<uint32_t>(f32_to_bf16_bits(f1.y)) << 16);
-                    v.w = static_cast<uint32_t>(f32_to_bf16_bits(f1.z)) |
-                          (static_cast<uint32_t>(f32_to_bf16_bits(f1.w)) << 16);
-                }
-            }
-            *reinterpret_cast<uint4 *>(s_A + r * kWmLd + c8) = v;
+    const int b_r = (kWmThreads == 256) ? (tid >> 2) : (tid >> 1);
+    const int b_q_half = (kWmThreads == 256) ? (tid & 3) : ((tid & 1) * 2);
+    const int b_blk = b_q_half >> 1;
+    const bool b_row_live = (n0 + b_r) < N;
+    const int64_t b_wrow = exp_row_base + b_r;
+
+    if constexpr (BM == 128) {
+        // Software-pipelined K-loop for BM=128 (256 threads): hides DRAM latency behind 4x WMMA
+        const int idx0 = tid + 0 * kWmThreads;
+        const int idx1 = tid + 1 * kWmThreads;
+        const int idx2 = tid + 2 * kWmThreads;
+        const int idx3 = tid + 3 * kWmThreads;
+        uint4 a0 = load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, 0, idx0);
+        uint4 a1 = load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, 0, idx1);
+        uint4 a2 = load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, 0, idx2);
+        uint4 a3 = load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, 0, idx3);
+
+        uint2 b_q_reg = make_uint2(0u, 0u);
+        uint32_t b_s_reg = 0u;
+        if (b_row_live && (b_q_half * 16) < K) {
+            b_s_reg = w_sc[b_wrow * num_blk_k + b_blk];
+            b_q_reg = *reinterpret_cast<const uint2 *>(w_q + b_wrow * (K >> 1) + b_q_half * 8);
         }
 
-        // 2. Load & decode B[64, 64] MXFP4 -> BF16 into s_B
-        if constexpr (kWmThreads == 256) {
-            const int r = tid >> 2;             // 0..63
-            const int q_half = tid & 3;         // 0..3 (16 elems = 2 words each)
-            const int blk_in_tile = q_half >> 1;
-            const int64_t gk_blk = k0 + blk_in_tile * 32;
-            const int64_t gk = k0 + q_half * 16;
-            uint32_t *dst32 = reinterpret_cast<uint32_t *>(s_B + r * kWmLd + q_half * 16);
-            if ((n0 + r) < N && gk < K) {
-                const int64_t wrow = exp_row_base + r;
-                const uint32_t s = w_sc[wrow * num_blk_k + (gk_blk >> 5)];
-                const uint2 q2 = *reinterpret_cast<const uint2 *>(w_q + wrow * (K >> 1) + (gk >> 1));
-                const uint32_t words[2] = {q2.x, q2.y};
-                if (s >= 2u && s < 254u) {
-                    const uint32_t base = (s - 1u) << 7;
-#pragma unroll
-                    for (int w = 0; w < 2; ++w) {
-                        const uint32_t word = words[w];
-                        dst32[w * 4 + 0] = mxfp4_pair_bf16(word & 0xFFu, base, 0xFFFFFFFFu);
-                        dst32[w * 4 + 1] = mxfp4_pair_bf16((word >> 8) & 0xFFu, base, 0xFFFFFFFFu);
-                        dst32[w * 4 + 2] = mxfp4_pair_bf16((word >> 16) & 0xFFu, base, 0xFFFFFFFFu);
-                        dst32[w * 4 + 3] = mxfp4_pair_bf16((word >> 24) & 0xFFu, base, 0xFFFFFFFFu);
-                    }
-                } else if (s != 0u) {
-                    const float sc = ue8m0_to_f32(static_cast<uint8_t>(s));
-#pragma unroll
-                    for (int w = 0; w < 2; ++w) {
-                        const uint32_t word = words[w];
-#pragma unroll
-                        for (int b = 0; b < 4; ++b) {
-                            const uint32_t bv = (word >> (b * 8)) & 0xFFu;
-                            const uint16_t b0 = f32_to_bf16_bits(e2m1_decode_f32(bv) * sc);
-                            const uint16_t b1 = f32_to_bf16_bits(e2m1_decode_f32(bv >> 4) * sc);
-                            dst32[w * 4 + b] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
-                        }
-                    }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) dst32[i] = 0u;
-                }
+        for (int64_t k0 = 0; k0 < K; k0 += kWmBK) {
+            *reinterpret_cast<uint4 *>(s_A + (idx0 >> 3) * kWmLd + ((idx0 & 7) << 3)) = a0;
+            *reinterpret_cast<uint4 *>(s_A + (idx1 >> 3) * kWmLd + ((idx1 & 7) << 3)) = a1;
+            *reinterpret_cast<uint4 *>(s_A + (idx2 >> 3) * kWmLd + ((idx2 & 7) << 3)) = a2;
+            *reinterpret_cast<uint4 *>(s_A + (idx3 >> 3) * kWmLd + ((idx3 & 7) << 3)) = a3;
+
+            uint4 *b_dst4 = reinterpret_cast<uint4 *>(s_B + b_r * kWmLd + b_q_half * 16);
+            if (b_s_reg == 0u) {
+                b_dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                b_dst4[1] = make_uint4(0u, 0u, 0u, 0u);
             } else {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) dst32[i] = 0u;
+                const Mxfp4Bf16Perm perm(b_s_reg);
+                b_dst4[0] = perm.decode_word(b_q_reg.x);
+                b_dst4[1] = perm.decode_word(b_q_reg.y);
             }
-        } else {
-            const int r = tid >> 1;            // 0..63
-            const int blk_in_tile = tid & 1;   // 0..1 (32 elements each)
-            const int64_t gk = k0 + blk_in_tile * 32;
-            uint16_t *dst = s_B + r * kWmLd + blk_in_tile * 32;
-            if ((n0 + r) < N && gk < K) {
-                const int64_t wrow = exp_row_base + r;
-                const uint32_t s = w_sc[wrow * num_blk_k + (gk >> 5)];
-                const uint4 q4 = *reinterpret_cast<const uint4 *>(w_q + wrow * (K >> 1) + (gk >> 1));
+            lds_barrier();
+
+            const int64_t next_k0 = k0 + kWmBK;
+            if (next_k0 < K) {
+                a0 = load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, next_k0, idx0);
+                a1 = load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, next_k0, idx1);
+                a2 = load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, next_k0, idx2);
+                a3 = load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, next_k0, idx3);
+                if (b_row_live && (next_k0 + b_q_half * 16) < K) {
+                    b_s_reg = w_sc[b_wrow * num_blk_k + ((next_k0 >> 5) + b_blk)];
+                    b_q_reg = *reinterpret_cast<const uint2 *>(w_q + b_wrow * (K >> 1) + ((next_k0 + b_q_half * 16) >> 1));
+                } else {
+                    b_s_reg = 0u;
+                }
+            }
+
+            const bool live0 = (wm * 32 + 0) < rows_in_tile;
+            const bool live1 = (wm * 32 + 16) < rows_in_tile;
+#pragma unroll
+            for (int kk = 0; kk < kWmBK; kk += 16) {
+                if (live0 || live1) {
+                    const wmma_bf16x16 wm_b0 = wmma_load_rows_a16(s_B + (wn * 32 + 0) * kWmLd + kk, kWmLd);
+                    const wmma_bf16x16 wm_b1 = wmma_load_rows_a16(s_B + (wn * 32 + 16) * kWmLd + kk, kWmLd);
+                    if (live0) {
+                        const wmma_bf16x16 wm_a0 = wmma_load_rows_a16(s_A + (wm * 32 + 0) * kWmLd + kk, kWmLd);
+                        acc[0][0] = wmma_bf16(wm_a0, wm_b0, acc[0][0]);
+                        acc[0][1] = wmma_bf16(wm_a0, wm_b1, acc[0][1]);
+                    }
+                    if (live1) {
+                        const wmma_bf16x16 wm_a1 = wmma_load_rows_a16(s_A + (wm * 32 + 16) * kWmLd + kk, kWmLd);
+                        acc[1][0] = wmma_bf16(wm_a1, wm_b0, acc[1][0]);
+                        acc[1][1] = wmma_bf16(wm_a1, wm_b1, acc[1][1]);
+                    }
+                }
+            }
+            if (next_k0 < K) lds_barrier();
+        }
+    } else {
+        for (int64_t k0 = 0; k0 < K; k0 += kWmBK) {
+            for (int idx = tid; idx < BM * (kWmBK / 8); idx += kWmThreads) {
+                const int r = idx >> 3;
+                const int c8 = (idx & 7) << 3;
+                *reinterpret_cast<uint4 *>(s_A + r * kWmLd + c8) =
+                    load_grouped_a_vec<T, LinearInput>(x, slots, A, K, tile_s0, rows_in_tile, k0, idx);
+            }
+
+            uint32_t *dst32 = reinterpret_cast<uint32_t *>(s_B + b_r * kWmLd + b_q_half * 16);
+            if (b_row_live && (k0 + b_q_half * 16) < K) {
+                const uint32_t s = w_sc[b_wrow * num_blk_k + ((k0 >> 5) + b_blk)];
+                const uint4 q4 =
+                    *reinterpret_cast<const uint4 *>(w_q + b_wrow * (K >> 1) + ((k0 + b_q_half * 16) >> 1));
                 const uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
-                uint32_t *dst32 = reinterpret_cast<uint32_t *>(dst);
                 if (s >= 2u && s < 254u) {
                     const uint32_t base = (s - 1u) << 7;
 #pragma unroll
@@ -702,38 +802,36 @@ void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restric
                     for (int i = 0; i < 16; ++i) dst32[i] = 0u;
                 }
             } else {
-                uint32_t *dst32 = reinterpret_cast<uint32_t *>(dst);
 #pragma unroll
                 for (int i = 0; i < 16; ++i) dst32[i] = 0u;
             }
-        }
 
-        lds_barrier();
+            lds_barrier();
 
-        // 3. 4 x WMMA k-steps (16 each), skipping padded row tiles
-        const bool live0 = (wm * 32 + 0) < rows_in_tile;
-        const bool live1 = (wm * 32 + 16) < rows_in_tile;
+            const bool live0 = (wm * 32 + 0) < rows_in_tile;
+            const bool live1 = (wm * 32 + 16) < rows_in_tile;
 #pragma unroll
-        for (int kk = 0; kk < kWmBK; kk += 16) {
-            if (live0 || live1) {
-                const wmma_bf16x16 b0 = wmma_load_rows_a16(s_B + (wn * 32 + 0) * kWmLd + kk, kWmLd);
-                const wmma_bf16x16 b1 = wmma_load_rows_a16(s_B + (wn * 32 + 16) * kWmLd + kk, kWmLd);
-                if (live0) {
-                    const wmma_bf16x16 a0 = wmma_load_rows_a16(s_A + (wm * 32 + 0) * kWmLd + kk, kWmLd);
-                    acc[0][0] = wmma_bf16(a0, b0, acc[0][0]);
-                    acc[0][1] = wmma_bf16(a0, b1, acc[0][1]);
-                }
-                if (live1) {
-                    const wmma_bf16x16 a1 = wmma_load_rows_a16(s_A + (wm * 32 + 16) * kWmLd + kk, kWmLd);
-                    acc[1][0] = wmma_bf16(a1, b0, acc[1][0]);
-                    acc[1][1] = wmma_bf16(a1, b1, acc[1][1]);
+            for (int kk = 0; kk < kWmBK; kk += 16) {
+                if (live0 || live1) {
+                    const wmma_bf16x16 wm_b0 = wmma_load_rows_a16(s_B + (wn * 32 + 0) * kWmLd + kk, kWmLd);
+                    const wmma_bf16x16 wm_b1 = wmma_load_rows_a16(s_B + (wn * 32 + 16) * kWmLd + kk, kWmLd);
+                    if (live0) {
+                        const wmma_bf16x16 wm_a0 = wmma_load_rows_a16(s_A + (wm * 32 + 0) * kWmLd + kk, kWmLd);
+                        acc[0][0] = wmma_bf16(wm_a0, wm_b0, acc[0][0]);
+                        acc[0][1] = wmma_bf16(wm_a0, wm_b1, acc[0][1]);
+                    }
+                    if (live1) {
+                        const wmma_bf16x16 wm_a1 = wmma_load_rows_a16(s_A + (wm * 32 + 16) * kWmLd + kk, kWmLd);
+                        acc[1][0] = wmma_bf16(wm_a1, wm_b0, acc[1][0]);
+                        acc[1][1] = wmma_bf16(wm_a1, wm_b1, acc[1][1]);
+                    }
                 }
             }
+            lds_barrier();
         }
-        lds_barrier();
     }
 
-    // 4. Epilogue
+    // 4. Epilogue: w1 writes linearly in grouped slot order; w2 scatters to ma for combine_reduce
     const int col_in_tile = tid & 15;
 #pragma unroll
     for (int im = 0; im < 2; ++im) {
@@ -745,12 +843,12 @@ void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restric
             for (int v = 0; v < 8; ++v) {
                 const int rm = wm * 32 + im * 16 + wmma_c_row(v);
                 if (rm >= rows_in_tile) continue;
-                const int32_t ma = slots[tile_s0 + rm];
                 const float val = acc[im][jn][v];
                 if constexpr (IsGather) {
-                    store(static_cast<T *>(out), static_cast<int64_t>(ma) * N + gn,
+                    store(static_cast<T *>(out), static_cast<int64_t>(tile_s0 + rm) * N + gn,
                           clamped_relu2_f32(val, clamp_scale));
                 } else {
+                    const int32_t ma = slots[tile_s0 + rm];
                     static_cast<float *>(out)[static_cast<int64_t>(ma) * N + gn] = val;
                 }
             }
@@ -887,7 +985,8 @@ void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2
 
 void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp4DeviceView &w1, int64_t E,
                                                        const void *ws, size_t ws_bytes, int64_t M, int64_t A,
-                                                       void *h, float clamp_scale, Act act, hipStream_t stream) {
+                                                       void *h, float clamp_scale, Act act, hipStream_t stream,
+                                                       void *x_grouped) {
     if (M <= 0 || A <= 0) return;
     STRIX_CHECK(E >= 1 && w1.G == 32 && w1.K % 64 == 0 && w1.N % E == 0,
                 "linear_mxfp4_experts_gather_clamped_relu2_grouped: invalid w1 shape");
@@ -896,31 +995,72 @@ void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp
     const int64_t I = w1.N / E;
     const int64_t K = w1.K;
     const int64_t S = M * A;
+    const void *x_in = x;
+    const bool use_linear_x = (x_grouped != nullptr);
+    if (use_linear_x) {
+        const int64_t vec_w = (act == Act::BF16) ? 8 : 4;
+        const int64_t total_vecs = S * (K / vec_w);
+        const unsigned pgrid = static_cast<unsigned>(std::min<int64_t>((total_vecs + 255) / 256, 4096));
+        if (act == Act::BF16) {
+            hipLaunchKernelGGL(mxfp4_pregather_x_kernel<uint16_t>, dim3(pgrid), dim3(256), 0, stream,
+                               static_cast<const uint16_t *>(x), static_cast<const int32_t *>(ws), E, A, K,
+                               static_cast<uint16_t *>(x_grouped));
+        } else {
+            hipLaunchKernelGGL(mxfp4_pregather_x_kernel<float>, dim3(pgrid), dim3(256), 0, stream,
+                               static_cast<const float *>(x), static_cast<const int32_t *>(ws), E, A, K,
+                               static_cast<float *>(x_grouped));
+        }
+        x_in = x_grouped;
+    }
     if (S / E >= 32) {
         const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
         const dim3 grid(static_cast<unsigned>((I + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_xtiles));
         const dim3 block(256);
         if (act == Act::BF16) {
-            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 128>), grid, block, 0, stream,
-                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws),
-                               M, A, I, K, h, clamp_scale);
+            if (use_linear_x) {
+                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 128, true>), grid, block, 0, stream,
+                                   static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
+                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
+            } else {
+                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 128, false>), grid, block, 0, stream,
+                                   static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
+                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
+            }
         } else {
-            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 128>), grid, block, 0, stream,
-                               static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
-                               A, I, K, h, clamp_scale);
+            if (use_linear_x) {
+                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 128, true>), grid, block, 0, stream,
+                                   static_cast<const float *>(x_in), w1.q, w1.scale, E,
+                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
+            } else {
+                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 128, false>), grid, block, 0, stream,
+                                   static_cast<const float *>(x_in), w1.q, w1.scale, E,
+                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
+            }
         }
     } else {
         const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
         const dim3 grid(static_cast<unsigned>((I + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_wtiles));
         const dim3 block(128);
         if (act == Act::BF16) {
-            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 64>), grid, block, 0, stream,
-                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws),
-                               M, A, I, K, h, clamp_scale);
+            if (use_linear_x) {
+                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 64, true>), grid, block, 0, stream,
+                                   static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
+                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
+            } else {
+                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 64, false>), grid, block, 0, stream,
+                                   static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
+                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
+            }
         } else {
-            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 64>), grid, block, 0, stream,
-                               static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
-                               A, I, K, h, clamp_scale);
+            if (use_linear_x) {
+                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 64, true>), grid, block, 0, stream,
+                                   static_cast<const float *>(x_in), w1.q, w1.scale, E,
+                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
+            } else {
+                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 64, false>), grid, block, 0, stream,
+                                   static_cast<const float *>(x_in), w1.q, w1.scale, E,
+                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
+            }
         }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 grouped gather launch");
@@ -942,13 +1082,13 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
         const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
         const dim3 grid(static_cast<unsigned>((K_out + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_xtiles));
         if (act == Act::BF16) {
-            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false, 128>), grid, dim3(256), 0, stream,
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false, 128, true>), grid, dim3(256), 0, stream,
                                static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
                                M, A, K_out, I, partial, 0.0f);
             hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef,
                                E, M, A, K_out, static_cast<uint16_t *>(y));
         } else {
-            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false, 128>), grid, dim3(256), 0, stream,
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false, 128, true>), grid, dim3(256), 0, stream,
                                static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
                                A, K_out, I, partial, 0.0f);
             hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E,
@@ -958,13 +1098,13 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
         const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
         const dim3 grid(static_cast<unsigned>((K_out + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_wtiles));
         if (act == Act::BF16) {
-            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false, 64>), grid, dim3(128), 0, stream,
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, false, 64, true>), grid, dim3(128), 0, stream,
                                static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
                                M, A, K_out, I, partial, 0.0f);
             hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<uint16_t>, rgrid, dim3(256), 0, stream, partial, ids, coef,
                                E, M, A, K_out, static_cast<uint16_t *>(y));
         } else {
-            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false, 64>), grid, dim3(128), 0, stream,
+            hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, false, 64, true>), grid, dim3(128), 0, stream,
                                static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
                                A, K_out, I, partial, 0.0f);
             hipLaunchKernelGGL(mxfp4_combine_reduce_kernel<float>, rgrid, dim3(256), 0, stream, partial, ids, coef, E,

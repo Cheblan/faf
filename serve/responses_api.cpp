@@ -474,21 +474,7 @@ std::vector<int32_t> build_responses_prompt(
     // session's images sit); a text session's equals its cache-key stream, and an entry stored before
     // prompt_tokens existed falls back to it.
     std::string delta_str;
-    const int32_t im_end_id = tok.id_of("<|im_end|>");
-    const std::vector<int32_t> nl_tokens = tok.encode("\n");
     const std::vector<int32_t> &base = prev->prompt_tokens.empty() ? prev->tokens : prev->prompt_tokens;
-    const bool ends_with_im_end_nl =
-        nl_tokens.size() == 1 && base.size() >= 2 &&
-        base[base.size() - 2] == im_end_id && base.back() == nl_tokens[0];
-    if (!base.empty() && !ends_with_im_end_nl && base.back() != im_end_id) {
-        delta_str += "<|im_end|>\n";
-    }
-
-    // Handle tool results: group consecutive tool outputs inside one user turn
-    std::vector<const ResponsesInputItem *> tool_outputs;
-    for (const auto &item : req.input_items) {
-        if (item.kind == ResponsesInputItem::Kind::FunctionCallOutput) tool_outputs.push_back(&item);
-    }
 
     // Text runs go in as plain spans; an image part's vision triplet between them, outside the spans (server
     // control tokens, like the template's). No images: one span over the whole text, byte-identical to before.
@@ -506,51 +492,105 @@ std::vector<int32_t> build_responses_prompt(
         }
     };
 
-    if (!tool_outputs.empty()) {
-        if (req.template_options.variant == ChatTemplate::Qwen4) {
-            // Qwen4 renders each tool result as its own tool-channel block (no user-turn grouping).
-            for (const auto *item : tool_outputs) {
-                delta_str += "<|im_start|>tool\n";
-                append_with_pads(item->output, item->image_at);
-                delta_str += "\n<|im_end|>\n";
-            }
-        } else {
-            delta_str += "<|im_start|>user";
-            for (const auto *item : tool_outputs) {
-                delta_str += "\n<tool_response>\n";
-                append_with_pads(item->output, item->image_at);
-                delta_str += "\n</tool_response>";
-            }
-            delta_str += "<|im_end|>\n";
-        }
-    }
-
-    // Handle user/assistant messages in input
+    // Handle tool results: group consecutive tool outputs inside one user turn
+    std::vector<const ResponsesInputItem *> tool_outputs;
     for (const auto &item : req.input_items) {
-        if (item.kind == ResponsesInputItem::Kind::Message) {
-            std::string role = item.role;
-            if (role == "developer") role = "system";
-            delta_str += "<|im_start|>" + role + "\n";
-            // Qwen4's template always wraps a history assistant turn's text in the think pair
-            // (render_chat_qwen4 emits <think> reasoning </think> unconditionally); the
-            // continuation delta must match it byte-for-byte.
-            if (req.template_options.variant == ChatTemplate::Qwen4 && role == "assistant") delta_str += "<think></think>";
-            append_with_pads(item.content, item.image_at);
-            delta_str += "<|im_end|>\n";
-        }
+        if (item.kind == ResponsesInputItem::Kind::FunctionCallOutput) tool_outputs.push_back(&item);
     }
 
-    // Assistant generation prompt with thinking flag
-    if (req.generate) {
-        delta_str += "<|im_start|>assistant\n";
-        const bool thinking = req.template_options.enable_thinking.value_or(true);
-        if (req.template_options.variant == ChatTemplate::Qwen4) {
-            // Qwen4 opens the think block without a trailing newline and closes it inline when thinking is off.
-            delta_str += "<think>";
-            if (!thinking) delta_str += "</think>";
-        } else {
-            if (thinking) delta_str += "<think>\n";
-            else delta_str += "<think>\n\n</think>\n\n";
+    if (req.template_options.variant == ChatTemplate::Mistral5) {
+        const int32_t eos_id = tok.id_of("</s>");
+        if (!base.empty() && base.back() != eos_id) {
+            delta_str += "</s>";
+        }
+        for (const auto *item : tool_outputs) {
+            delta_str += "[TOOL_RESULTS]";
+            append_with_pads(item->output, item->image_at);
+            delta_str += "[/TOOL_RESULTS]";
+        }
+        for (const auto &item : req.input_items) {
+            if (item.kind == ResponsesInputItem::Kind::Message) {
+                std::string role = item.role;
+                if (role == "developer") role = "system";
+                if (role == "user") {
+                    delta_str += "[INST]";
+                    append_with_pads(item.content, item.image_at);
+                    delta_str += "[/INST]";
+                } else if (role == "assistant") {
+                    if (!item.content.empty()) append_with_pads(item.content, item.image_at);
+                    delta_str += "</s>";
+                } else if (role == "system") {
+                    if (!item.content.empty()) {
+                        delta_str += "[SYSTEM_PROMPT]";
+                        append_with_pads(item.content, item.image_at);
+                        delta_str += "[/SYSTEM_PROMPT]";
+                    }
+                }
+            }
+        }
+        if (req.generate) {
+            const std::string raw_level = req.template_options.reasoning_effort.value_or("");
+            const bool off_level = (raw_level == "off" || raw_level == "none");
+            const bool thinking =
+                !off_level && (!req.template_options.enable_thinking.has_value() || *req.template_options.enable_thinking);
+            if (!thinking) delta_str += "[THINK][/THINK]";
+        }
+    } else {
+        const int32_t im_end_id = tok.id_of("<|im_end|>");
+        const std::vector<int32_t> nl_tokens = tok.encode("\n");
+        const bool ends_with_im_end_nl =
+            nl_tokens.size() == 1 && base.size() >= 2 &&
+            base[base.size() - 2] == im_end_id && base.back() == nl_tokens[0];
+        if (!base.empty() && !ends_with_im_end_nl && base.back() != im_end_id) {
+            delta_str += "<|im_end|>\n";
+        }
+
+        if (!tool_outputs.empty()) {
+            if (req.template_options.variant == ChatTemplate::Qwen4) {
+                // Qwen4 renders each tool result as its own tool-channel block (no user-turn grouping).
+                for (const auto *item : tool_outputs) {
+                    delta_str += "<|im_start|>tool\n";
+                    append_with_pads(item->output, item->image_at);
+                    delta_str += "\n<|im_end|>\n";
+                }
+            } else {
+                delta_str += "<|im_start|>user";
+                for (const auto *item : tool_outputs) {
+                    delta_str += "\n<tool_response>\n";
+                    append_with_pads(item->output, item->image_at);
+                    delta_str += "\n</tool_response>";
+                }
+                delta_str += "<|im_end|>\n";
+            }
+        }
+
+        // Handle user/assistant messages in input
+        for (const auto &item : req.input_items) {
+            if (item.kind == ResponsesInputItem::Kind::Message) {
+                std::string role = item.role;
+                if (role == "developer") role = "system";
+                delta_str += "<|im_start|>" + role + "\n";
+                // Qwen4's template always wraps a history assistant turn's text in the think pair
+                // (render_chat_qwen4 emits <think> reasoning </think> unconditionally); the
+                // continuation delta must match it byte-for-byte.
+                if (req.template_options.variant == ChatTemplate::Qwen4 && role == "assistant") delta_str += "<think></think>";
+                append_with_pads(item.content, item.image_at);
+                delta_str += "<|im_end|>\n";
+            }
+        }
+
+        // Assistant generation prompt with thinking flag
+        if (req.generate) {
+            delta_str += "<|im_start|>assistant\n";
+            const bool thinking = req.template_options.enable_thinking.value_or(true);
+            if (req.template_options.variant == ChatTemplate::Qwen4) {
+                // Qwen4 opens the think block without a trailing newline and closes it inline when thinking is off.
+                delta_str += "<think>";
+                if (!thinking) delta_str += "</think>";
+            } else {
+                if (thinking) delta_str += "<think>\n";
+                else delta_str += "<think>\n\n</think>\n\n";
+            }
         }
     }
 

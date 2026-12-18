@@ -785,8 +785,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.think_close_on_call = think_close_on_call;
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
-    eng_opts.cache = cache.get();
-    eng_opts.degraded = degraded;
     eng_opts.degraded = degraded;
     slog(LogLevel::Info, "startup: think-block / tool-call guard %s, text guard %s, literal tags %s%s, think close before a call %s",
          think_end_guard ? "on" : "off", text_end_guard ? "on" : "off", literal_tags ? "on" : "off",
@@ -1100,6 +1098,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
         (kv_q8 ? "+kvq8" : "") +
+        (use_uncensor ? "+uncensor" : "") +
         "+mistral5_solo16";
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
