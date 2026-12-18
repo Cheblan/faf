@@ -8,9 +8,9 @@
 namespace strix {
 
 Mistral5Backend::Mistral5Backend(const Mistral5Model &model, int64_t capacity, int64_t chunk, bool use_mtp,
-                                 int64_t n_seqs, int64_t pool_capacity)
+                                 int64_t n_seqs, int64_t pool_capacity, bool kv_q8)
     : model_(model), n_seqs_(n_seqs), mtp_(use_mtp && model.has_mtp()) {
-    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_, pool_capacity);
+    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_, pool_capacity, kv_q8);
     snapshots_.resize(static_cast<size_t>(n_seqs_));
     snap_valid_.resize(static_cast<size_t>(n_seqs_));
     for (int64_t s = 0; s < n_seqs_; ++s) {
@@ -202,8 +202,9 @@ std::string Mistral5Backend::state_fingerprint() const {
     const auto &meta = f.meta();
     const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
     char buf[192];
-    const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s B%lld%s", pack.c_str(),
+    const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s", pack.c_str(),
                                 static_cast<unsigned long long>(wh), kernels::act_name(model_.act()),
+                                session_->kv_q8() ? "kv-q8" : "kv-bf16",
                                 static_cast<long long>(model_.dims().n_blocks), mtp_ ? " mtp" : "");
     STRIX_CHECK(n > 0 && n < static_cast<int>(sizeof buf), "Mistral5Backend::state_fingerprint overflow");
     return buf;
@@ -213,8 +214,8 @@ std::string Mistral5Backend::describe() const {
     const auto &meta = model_.weights().file().meta();
     const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
     std::string s = "Mistral5Backend (" + pack + ", " + std::to_string(model_.dims().n_blocks) + " blocks, " +
-                    std::to_string(n_seqs_) + " seqs, cap=" + std::to_string(capacity()) + ", mtp=" +
-                    (mtp_ ? "on" : "off");
+                    std::to_string(n_seqs_) + " seqs, cap=" + std::to_string(capacity()) + ", kv=" +
+                    (session_->kv_q8() ? "q8" : "bf16") + ", mtp=" + (mtp_ ? "on" : "off");
     if (mtp_ && model_.has_draft_head_2s()) s += ", 2s-pca";
     if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
     if (model_.has_lm_head_2s()) s += ", lm_head_2s";

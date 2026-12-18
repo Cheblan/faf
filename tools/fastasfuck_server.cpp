@@ -981,9 +981,12 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         }
     }
 
-    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity);
+    const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
+    const bool kv_q8 = (kv_format == KvFormat::Q8);
+    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
     backend.set_draft_vocab_filter(filter_spec.canonical);
-    slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s pool tokens, max %s/slot, %lld slots)",
+    slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s, %s pool tokens, max %s/slot, %lld slots)",
+         kv_q8 ? "q8" : "bf16",
          fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
          fmt_n(slot_capacity).c_str(), (long long)total_slots);
 
@@ -1078,6 +1081,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         vocab_filter::cache_key(filter_spec, compact_ids) +
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
+        (kv_q8 ? "+kvq8" : "") +
         "+mistral5_solo16";
 
     MtpHardwareProfile hw_prof;

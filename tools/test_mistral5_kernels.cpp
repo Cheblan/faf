@@ -1,5 +1,6 @@
 // GPU unit tests for Mistral 5 HIP kernels (moe_mxfp4, mistral5_ops, gdp) against CPU FP32 references.
 
+#include "common/bf16.hpp"
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "kernels/attention_mqa.hpp"
@@ -8,6 +9,7 @@
 #include "kernels/embedding.hpp"
 #include "kernels/fwht.hpp"
 #include "kernels/gdp.hpp"
+#include "kernels/kv8.hpp"
 #include "kernels/linear_ht4.hpp"
 #include "kernels/linear_q4.hpp"
 #include "kernels/moe_grouped.hpp"
@@ -1494,6 +1496,150 @@ int main() {
             STRIX_CHECK(eh[0].packed != ~0ull, "embedding_lookup_scalar should record bad id");
 
             std::printf("[PASS] dual wide_residual + MTP fused norms/residuals + scalar embedding: 0-ULP exact\n");
+        }
+
+        // NoPE-outlier (50..500) test for dsa_mqa_attention_kv8: scalar, Split-K, prefill_wmma (staged & unstaged)
+        {
+            const int64_t Hq = 16, D = 256, pos_total = 100;
+            const int64_t page_stride = kv8_bytes(256, D);
+            const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+            std::mt19937 rng(777);
+            std::uniform_real_distribution<float> dist_q(-1.5f, 1.5f);
+            std::uniform_real_distribution<float> dist_kv(-1.2f, 1.2f);
+
+            std::vector<uint16_t> h_k(pos_total * D), h_v(pos_total * D);
+            for (int64_t t = 0; t < pos_total; ++t) {
+                for (int64_t d = 0; d < D; ++d) {
+                    float kv = dist_kv(rng);
+                    float vv = dist_kv(rng);
+                    if ((d % 32) == 0) {
+                        kv = (d % 64 == 0 ? 1.0f : -1.0f) * (50.0f + 450.0f * static_cast<float>((t * 17 + d) % 11) / 10.0f);
+                        vv = (d % 64 == 0 ? -1.0f : 1.0f) * (50.0f + 300.0f * static_cast<float>((t * 13 + d) % 9) / 8.0f);
+                    }
+                    h_k[t * D + d] = f32_to_bf16_bits(kv);
+                    h_v[t * D + d] = f32_to_bf16_bits(vv);
+                }
+            }
+            auto d_k_ref = DeviceBuffer<uint16_t>::from_host(h_k, "k_ref");
+            auto d_v_ref = DeviceBuffer<uint16_t>::from_host(h_v, "v_ref");
+
+            std::vector<int32_t> h_bt = {0};
+            auto d_bt = DeviceBuffer<int32_t>::from_host(h_bt, "bt_kv8");
+            DeviceBuffer<uint8_t> d_pool(page_stride, "pool_kv8");
+            DeviceBuffer<uint8_t> d_tail_a(kv8_tail_bytes(D, Act::BF16), "tail_a");
+            DeviceBuffer<uint8_t> d_tail_b(kv8_tail_bytes(D, Act::BF16), "tail_b");
+            DeviceBuffer<uint32_t> d_err(3, "err_kv8");
+            STRIX_HIP_CHECK(hipMemsetAsync(d_pool.get(), 0, d_pool.size(), stream), "zero pool");
+            STRIX_HIP_CHECK(hipMemsetAsync(d_tail_a.get(), 0, d_tail_a.size(), stream), "zero tail_a");
+            STRIX_HIP_CHECK(hipMemsetAsync(d_tail_b.get(), 0, d_tail_b.size(), stream), "zero tail_b");
+            STRIX_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 12, stream), "zero err");
+
+            // Commit [0..68) first, then [68..99) so tail_a holds [64..99) before T=1 at pos0=99
+            kv8_commit(d_k_ref.get(), d_v_ref.get(), D, 68, 0, d_tail_a.get(), d_tail_b.get(), d_pool.get(), 256, D,
+                       Act::BF16, d_err.get(), stream, d_bt.get(), page_stride);
+            kv8_commit(d_k_ref.get() + 68 * D, d_v_ref.get() + 68 * D, D, 31, 68, d_tail_b.get(), d_tail_a.get(),
+                       d_pool.get(), 256, D, Act::BF16, d_err.get(), stream, d_bt.get(), page_stride);
+
+            // 1. Decode T=1 at pos0=99: scalar vs Split-K vs BF16 ref (tail_a has [64..99), new row at 99)
+            kv8_commit(d_k_ref.get() + 99 * D, d_v_ref.get() + 99 * D, D, 1, 99, d_tail_a.get(), d_tail_b.get(),
+                       d_pool.get(), 256, D, Act::BF16, d_err.get(), stream, d_bt.get(), page_stride);
+
+            std::vector<uint16_t> h_q1(Hq * D);
+            for (auto &v : h_q1) v = f32_to_bf16_bits(dist_q(rng));
+            auto d_q1 = DeviceBuffer<uint16_t>::from_host(h_q1, "q1_kv8");
+            DeviceBuffer<uint16_t> d_o_bf16(Hq * D, "o_bf16"), d_o_sc(Hq * D, "o_sc"), d_o_sk(Hq * D, "o_sk");
+            DeviceBuffer<float> d_sws(dsa_mqa_split_workspace_bytes(1, Hq, D) / sizeof(float), "sws_kv8");
+
+            dsa_mqa_attention(d_q1.get(), d_k_ref.get(), d_v_ref.get(), nullptr, d_o_bf16.get(), 1, pos_total - 1, Hq,
+                              D, 2048, scale, Act::BF16, stream);
+
+            Kv8View kv1{};
+            kv1.store = d_pool.get();
+            kv1.capacity = 256;
+            kv1.W = D;
+            kv1.tail_in = d_tail_a.get();
+            kv1.k_new = d_k_ref.get() + 99 * D;
+            kv1.v_new = d_v_ref.get() + 99 * D;
+            kv1.new_ts = D;
+            kv1.pos0 = 99;
+            kv1.block_table = d_bt.get();
+            kv1.page_stride = page_stride;
+            dsa_mqa_attention_kv8(d_q1.get(), kv1, nullptr, d_o_sc.get(), 1, pos_total - 1, Hq, D, 2048, scale,
+                                  Act::BF16, stream, nullptr);
+            dsa_mqa_attention_kv8(d_q1.get(), kv1, nullptr, d_o_sk.get(), 1, pos_total - 1, Hq, D, 2048, scale,
+                                  Act::BF16, stream, d_sws.get());
+
+            // 2. Prefill T=32 at pos0=68: staged vs unstaged vs BF16 ref (tail_b holds [64..68))
+            const int64_t Tp = 32, pos0_p = 68;
+            std::vector<uint16_t> h_qp(Tp * Hq * D);
+            for (auto &v : h_qp) v = f32_to_bf16_bits(dist_q(rng));
+            auto d_qp = DeviceBuffer<uint16_t>::from_host(h_qp, "qp_kv8");
+            DeviceBuffer<uint16_t> d_op_bf16(Tp * Hq * D, "op_bf16"), d_op_un(Tp * Hq * D, "op_un"),
+                d_op_st(Tp * Hq * D, "op_st");
+
+            dsa_mqa_attention(d_qp.get(), d_k_ref.get(), d_v_ref.get(), nullptr, d_op_bf16.get(), Tp, pos0_p, Hq, D,
+                              2048, scale, Act::BF16, stream);
+
+            // Re-commit [0..68) into d_tail_b as tail_in, then [68..100)
+            STRIX_HIP_CHECK(hipMemsetAsync(d_pool.get(), 0, d_pool.size(), stream), "zero pool2");
+            kv8_commit(d_k_ref.get(), d_v_ref.get(), D, 68, 0, d_tail_a.get(), d_tail_b.get(), d_pool.get(), 256, D,
+                       Act::BF16, d_err.get(), stream, d_bt.get(), page_stride);
+            kv8_commit(d_k_ref.get() + pos0_p * D, d_v_ref.get() + pos0_p * D, D, Tp, pos0_p, d_tail_b.get(),
+                       d_tail_a.get(), d_pool.get(), 256, D, Act::BF16, d_err.get(), stream, d_bt.get(), page_stride);
+
+            Kv8View kv_un{};
+            kv_un.store = d_pool.get();
+            kv_un.capacity = 256;
+            kv_un.W = D;
+            kv_un.tail_in = d_tail_b.get();
+            kv_un.k_new = d_k_ref.get() + pos0_p * D;
+            kv_un.v_new = d_v_ref.get() + pos0_p * D;
+            kv_un.new_ts = D;
+            kv_un.pos0 = pos0_p;
+            kv_un.block_table = d_bt.get();
+            kv_un.page_stride = page_stride;
+            dsa_mqa_attention_kv8(d_qp.get(), kv_un, nullptr, d_op_un.get(), Tp, pos0_p, Hq, D, 2048, scale, Act::BF16,
+                                  stream);
+
+            const int64_t exact_rows = kv8_exact_from(pos_total - 1);
+            DeviceBuffer<uint16_t> d_k_stage(exact_rows * D, "k_st"), d_v_stage(exact_rows * D, "v_st");
+            kv8_dequant(d_pool.get(), 256, D, 0, exact_rows, d_k_stage.get(), d_v_stage.get(), Act::BF16,
+                        /*k_f16=*/false, stream, d_bt.get(), page_stride);
+            Kv8View kv_st = kv_un;
+            kv_st.staged_k = d_k_stage.get();
+            kv_st.staged_v = d_v_stage.get();
+            kv_st.staged_rows = exact_rows;
+            dsa_mqa_attention_kv8(d_qp.get(), kv_st, nullptr, d_op_st.get(), Tp, pos0_p, Hq, D, 2048, scale, Act::BF16,
+                                  stream);
+
+            auto h_err = d_err.to_host();
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "kv8 sync");
+            report_kv8_error(h_err.data(), "test_mistral5_kernels kv8");
+
+            auto o_bf16 = d_o_bf16.to_host(), o_sc = d_o_sc.to_host(), o_sk = d_o_sk.to_host();
+            auto op_bf16 = d_op_bf16.to_host(), op_un = d_op_un.to_host(), op_st = d_op_st.to_host();
+
+            auto cos_bf16 = [](const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    double x = bf16_bits_to_f32(a[i]), y = bf16_bits_to_f32(b[i]);
+                    dot += x * y;
+                    na += x * x;
+                    nb += y * y;
+                }
+                return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
+            };
+            const double c_sc = cos_bf16(o_bf16, o_sc);
+            const double c_sk = cos_bf16(o_bf16, o_sk);
+            const double c_sc_sk = cos_bf16(o_sc, o_sk);
+            const double c_un = cos_bf16(op_bf16, op_un);
+            const double c_st = cos_bf16(op_bf16, op_st);
+            STRIX_CHECK(c_sc > 0.999 && c_sk > 0.999 && c_sc_sk > 0.99999,
+                        "kv8 decode NoPE outlier mismatch: sc=", c_sc, " sk=", c_sk);
+            STRIX_CHECK(c_un > 0.999 && c_st > 0.999, "kv8 prefill NoPE outlier mismatch: un=", c_un, " st=", c_st);
+            STRIX_CHECK(op_un == op_st, "kv8 prefill staged != unstaged (expected 0-ULP exact)");
+            std::printf("[PASS] dsa_mqa_attention_kv8 NoPE outliers (50..500): sc=%.6f sk=%.6f pf=%.6f (staged==unstaged 0-ULP)\n",
+                        c_sc, c_sk, c_st);
         }
 
         STRIX_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");

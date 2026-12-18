@@ -202,6 +202,15 @@ struct Kv8Reader {
         static_assert(kVec == 8, "Kv8Reader::k16_at: BF16 activations only");
         return k16_from(kcodes_at(x, col), x.p + (uint32_t)col);
     }
+    __device__ inline uint4 k_at(const Row &x, int64_t col) const {
+        uint32_t c[kVec];
+        codes(x.c + (uint32_t)col, c);
+        const uint32_t *p = x.p + (uint32_t)col;
+        float f[kVec];
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) f[i] = value(c[i], p[i]);
+        return pack<T>(f);
+    }
     __device__ inline uint4 v_at(const Row &x, int64_t col) const {
         uint32_t c[kVec];
         codes(x.c + (uint32_t)col, c);

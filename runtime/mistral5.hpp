@@ -182,19 +182,21 @@ struct Mistral5Snapshot {
     uint64_t reset_epoch = 0;
     std::vector<std::vector<uint8_t>> gdp_conv_states;
     std::vector<std::vector<float>> gdp_s_states;
+    std::vector<std::vector<uint8_t>> kv8_tails;
     std::vector<uint8_t> last_h;
 };
 
 class Mistral5Session {
 public:
     Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs = 1,
-                    bool use_mtp = true, int64_t pool_capacity = 0);
+                    bool use_mtp = true, int64_t pool_capacity = 0, bool kv_q8 = false);
     ~Mistral5Session();
     Mistral5Session(const Mistral5Session &) = delete;
     Mistral5Session &operator=(const Mistral5Session &) = delete;
 
     int64_t capacity() const { return cap_; }
     int64_t max_tokens() const { return max_chunk_; }
+    bool kv_q8() const { return kv_q8_; }
     int64_t pos(int seq = 0) const;
     void reset(int seq = 0);
     void reset_all();
@@ -272,6 +274,8 @@ private:
         int64_t mtp_pos = 0;
         std::vector<GdpState> gdp;
         std::vector<GdpState> gdp_spare;
+        std::vector<DeviceBuffer<uint8_t>> kv8_tail;
+        std::vector<DeviceBuffer<uint8_t>> kv8_tail_spare;
         std::vector<int32_t> block_table;
         DeviceBuffer<int32_t> dev_block_table;
         size_t synced_pages = 0;
@@ -292,7 +296,7 @@ private:
     std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify);
     void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify);
     bool run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, SeqState &st, const void *x_in, void *out,
-                       int64_t T, int64_t pos0, bool x_rot_ready = false);
+                       int64_t T, int64_t pos0, bool x_rot_ready = false, bool save_verify = false);
     void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T,
                      bool shared_from_rot = false);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
@@ -304,6 +308,7 @@ private:
     const Mistral5Model &model_;
     int64_t cap_ = 0, max_chunk_ = 0, n_seqs_ = 1, elem_bytes_ = 2;
     bool use_mtp_ = false;
+    bool kv_q8_ = false;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     hipStream_t stream_ = nullptr;
     std::unique_ptr<runtime::KvPagePool> kv_pool_;
@@ -315,8 +320,10 @@ private:
     DeviceBuffer<uint8_t> streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_;
     DeviceBuffer<uint8_t> gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_, gdp_normed_, gdp_wy_ws_;
     DeviceBuffer<float> gdp_beta_, gdp_g_;
-    std::vector<DeviceBuffer<uint8_t>> verify_gdp_proj_, verify_gdp_db_;
+    std::vector<DeviceBuffer<uint8_t>> verify_gdp_proj_, verify_gdp_db_, verify_dsa_kv_;
     DeviceBuffer<uint8_t> verify_h_post_;
+    DeviceBuffer<uint8_t> kv8_stage_;
+    DeviceBuffer<uint32_t> kv8_err_;
     DeviceBuffer<uint8_t> dsa_qkv_, dsa_q_, dsa_ao_;
     DeviceBuffer<uint8_t> idx_q_in_, idx_q_, idx_k_;
     DeviceBuffer<float> idx_w_;
