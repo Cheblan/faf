@@ -868,6 +868,47 @@ void copy_k_idx_kernel(const T *__restrict__ k_in, T *__restrict__ k_cache, int6
     k_cache[dst] = k_in[idx];
 }
 
+template <typename T>
+__launch_bounds__(128) __global__
+void layernorm_f32_copy_k_idx_kernel(const T *__restrict__ k_in, const float *__restrict__ norm_w,
+                                     const float *__restrict__ norm_b, T *__restrict__ k_cache, int64_t T_len,
+                                     int64_t pos0, float eps, const int32_t *__restrict__ block_table,
+                                     int64_t page_stride_elems) {
+    __shared__ float sm[4];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+    const int d = threadIdx.x;  // 0..127
+    const int wave = d >> 5;
+    const int lane = d & 31;
+
+    const uint16_t *k_bf16 = reinterpret_cast<const uint16_t *>(k_in);
+    const float *k_f32 = reinterpret_cast<const float *>(k_in);
+    float x = (sizeof(T) == 2) ? bf16_bits_to_f32(k_bf16[t * 128 + d]) : k_f32[t * 128 + d];
+    float s = x;
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down(s, off, 32);
+    if (lane == 0) sm[wave] = s;
+    __syncthreads();
+    const float mean = (sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f);
+
+    const float dx = x - mean;
+    float ss = dx * dx;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down(ss, off, 32);
+    if (lane == 0) sm[wave] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + eps);
+
+    const float y = dx * inv * norm_w[d] + norm_b[d];
+    const int64_t p = pos0 + t;
+    const int64_t dst = block_table
+        ? (static_cast<int64_t>(block_table[p >> 8]) * page_stride_elems + (p & 255) * 128 + d)
+        : (p * 128 + d);
+    if constexpr (sizeof(T) == 2) {
+        k_cache[dst] = f32_to_bf16_bits(y);
+    } else {
+        k_cache[dst] = y;
+    }
+}
+
 }  // namespace
 
 size_t dsa_topk_workspace_bytes(int64_t max_T) {
@@ -976,6 +1017,30 @@ void copy_k_idx(const void *k_in, void *k_cache, int64_t T, int64_t pos0, int64_
                            static_cast<float *>(k_cache), T, pos0, D, block_table, page_stride_elems);
     }
     STRIX_HIP_CHECK(hipGetLastError(), "copy_k_idx launch");
+}
+
+void layernorm_f32_copy_k_idx(const void *k_in, const float *norm_w, const float *norm_b, void *k_cache, int64_t T,
+                              int64_t pos0, int64_t D, float eps, Act act, hipStream_t stream,
+                              const int32_t *block_table, int64_t page_stride_bytes) {
+    if (T <= 0) return;
+    STRIX_CHECK(D == 128, "layernorm_f32_copy_k_idx: expected D=128, got ", D);
+    const int64_t elem_bytes = (act == Act::BF16) ? 2 : 4;
+    if (block_table != nullptr) {
+        STRIX_CHECK(page_stride_bytes > 0 && (page_stride_bytes % elem_bytes) == 0,
+                    "layernorm_f32_copy_k_idx: invalid page_stride_bytes=", page_stride_bytes);
+    }
+    const int64_t page_stride_elems = block_table ? (page_stride_bytes / elem_bytes) : 0;
+    const dim3 grid(static_cast<unsigned>(T));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(layernorm_f32_copy_k_idx_kernel<uint16_t>, grid, dim3(128), 0, stream,
+                           static_cast<const uint16_t *>(k_in), norm_w, norm_b, static_cast<uint16_t *>(k_cache), T,
+                           pos0, eps, block_table, page_stride_elems);
+    } else {
+        hipLaunchKernelGGL(layernorm_f32_copy_k_idx_kernel<float>, grid, dim3(128), 0, stream,
+                           static_cast<const float *>(k_in), norm_w, norm_b, static_cast<float *>(k_cache), T, pos0,
+                           eps, block_table, page_stride_elems);
+    }
+    STRIX_HIP_CHECK(hipGetLastError(), "layernorm_f32_copy_k_idx launch");
 }
 
 }  // namespace strix::kernels

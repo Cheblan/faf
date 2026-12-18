@@ -39,10 +39,10 @@ void embedding_lookup(const int32_t *ids, int64_t n_tokens, const Q8DeviceView &
 
 // Single-token scalar-by-value overloads (also writes err_dev without a separate reset_embedding_error).
 void embedding_lookup_scalar(int32_t token_id, const uint16_t *table, int64_t vocab, int64_t d, void *out, Act act,
-                             EmbeddingError *err_dev, hipStream_t stream);
+                             EmbeddingError *err_dev, hipStream_t stream, int64_t copies = 1);
 
 void embedding_lookup_scalar(int32_t token_id, const Q8DeviceView &table, void *out, Act act, EmbeddingError *err_dev,
-                             hipStream_t stream);
+                             hipStream_t stream, int64_t copies = 1);
 
 // Check an error slot already on the host (read back with the forward's one sync).
 void report_embedding_error(const EmbeddingError &e, int64_t vocab);

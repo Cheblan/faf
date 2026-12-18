@@ -979,9 +979,8 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     } else {
         linear_bf16w(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
     }
-    layernorm_f32(idx_k_.get(), b.idx_k_norm_w, b.idx_k_norm_b, idx_k_.get(), T, dm.idx_dim, dm.dsa_norm_eps, act, act,
-                  stream_);
-    copy_k_idx(idx_k_.get(), k_idx_cache, T, pos0, dm.idx_dim, act, stream_, bt, page_stride);
+    layernorm_f32_copy_k_idx(idx_k_.get(), b.idx_k_norm_w, b.idx_k_norm_b, k_idx_cache, T, pos0, dm.idx_dim,
+                             dm.dsa_norm_eps, act, stream_, bt, page_stride);
 
     const int32_t *topk_ptr = nullptr;
     if (pos0 + T > dm.dsa_topk) {
@@ -1088,7 +1087,7 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                                                           act, stream_, moe_x_grouped_.get());
         linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(),
                                              moe_ws_.get(), moe_ws_.size(), moe_partial_.get(), T, dm.top_k,
-                                             moe_e_acc_.get(), act, stream_);
+                                             moe_e_acc_.get(), act, stream_, b.moe_expert_norm, dm.norm_eps);
     } else if (T >= 2) {
         moe_dedup_small(moe_ids_.get(), T, dm.top_k, dm.experts, moe_ws_.get(), moe_ws_.size(), moe_err_.get(),
                         stream_);
@@ -1097,15 +1096,14 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                                                         stream_);
         linear_mxfp4_experts_combine_dedup(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(),
                                            moe_ws_.get(), moe_ws_.size(), moe_partial_.get(), T, dm.top_k,
-                                           moe_e_acc_.get(), act, stream_);
+                                           moe_e_acc_.get(), act, stream_, b.moe_expert_norm, dm.norm_eps);
     } else {
         linear_mxfp4_experts_gather_clamped_relu2(moe_lat_.get(), b.experts_w1, dm.experts, moe_ids_.get(), T,
                                                   dm.top_k, moe_h_.get(), dm.clamp_scale, act, stream_);
         linear_mxfp4_experts_combine(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(), T,
-                                     dm.top_k, moe_e_acc_.get(), act, stream_, moe_partial_.get());
+                                     dm.top_k, moe_e_acc_.get(), act, stream_, moe_partial_.get(), b.moe_expert_norm,
+                                     dm.norm_eps);
     }
-    rmsnorm_standard(moe_e_acc_.get(), b.moe_expert_norm, moe_e_acc_.get(), T, dm.exp_latent, dm.norm_eps, act,
-                     stream_);
     run_linear(moe_e_acc_.get(), b.moe_up_proj, routed_out_.get(), T, act);
 
     // 3. Shared expert (out = shared(f_in) or ht4_sc_.y_f32 when shared_from_rot && T <= 16)
@@ -1481,11 +1479,22 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     if (kv_q8_) write_start = std::min(write_start, (pos0 / kKv8Group) * kKv8Group);
     ensure_rows_for_write(st, write_start, pos0 + T);
 
-    STRIX_HIP_CHECK(hipMemcpyAsync(ids_dev_.get(), ids.data(), static_cast<size_t>(T) * 4, hipMemcpyHostToDevice,
-                                   stream_),
-                    "ids h2d");
-    reset_embedding_error(emb_err_.get(), stream_);
-    run_embedding_lookup(ids_dev_.get(), T, streams_.get(), dm.num_res, dm.num_res * dm.d);
+    const bool need_ids_dev = (T > 1) || (use_mtp_ && pos0 == 0 && T > 1);
+    if (need_ids_dev) {
+        STRIX_HIP_CHECK(hipMemcpyAsync(ids_dev_.get(), ids.data(), static_cast<size_t>(T) * 4, hipMemcpyHostToDevice,
+                                       stream_),
+                        "ids h2d");
+        reset_embedding_error(emb_err_.get(), stream_);
+        run_embedding_lookup(ids_dev_.get(), T, streams_.get(), dm.num_res, dm.num_res * dm.d);
+    } else {
+        if (model_.embed_is_q8()) {
+            embedding_lookup_scalar(ids[0], model_.embed_q8(), streams_.get(), act, emb_err_.get(), stream_,
+                                    dm.num_res);
+        } else {
+            embedding_lookup_scalar(ids[0], model_.embed(), dm.vocab, dm.d, streams_.get(), act, emb_err_.get(),
+                                    stream_, dm.num_res);
+        }
+    }
 
     std::vector<int32_t> img_rows;
     if (image != nullptr) {
@@ -1587,8 +1596,18 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                 for (int64_t off = 0; off < n_pairs; off += mc) {
                     const int64_t cn = std::min(mc, n_pairs - off);
                     const int64_t id_start = (pos0 == 0 ? 1 : 0) + off;
-                    const int32_t *id_ptr = ids_dev_.get() + id_start;
-                    run_embedding_lookup(id_ptr, cn, mtp_emb_batch_.get());
+                    if (cn == 1 && !need_ids_dev) {
+                        if (model_.embed_is_q8()) {
+                            embedding_lookup_scalar(ids[static_cast<size_t>(id_start)], model_.embed_q8(),
+                                                    mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+                        } else {
+                            embedding_lookup_scalar(ids[static_cast<size_t>(id_start)], model_.embed(), dm.vocab, dm.d,
+                                                    mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+                        }
+                    } else {
+                        const int32_t *id_ptr = ids_dev_.get() + id_start;
+                        run_embedding_lookup(id_ptr, cn, mtp_emb_batch_.get());
+                    }
                     if (!img_rows.empty()) {
                         size_t i = 0;
                         while (i < img_rows.size()) {
