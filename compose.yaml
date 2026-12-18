@@ -3,6 +3,8 @@
 #   FAF_MODELS_DIR=/models podman compose up -d
 #   FAF_MODELS_DIR=/models podman-compose up -d
 #
+# Mount your entire models directory (mixed .gguf / other files are ignored;
+# only .faf headers are read, with zero disk overhead).
 # On SELinux hosts (Fedora/RHEL), append :Z to bind mounts if needed.
 
 services:

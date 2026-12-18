@@ -65,3 +65,14 @@ sudo setfacl -m u:fastasfuck:x,u:fastasfuck-webui:x /home/<user>
 sudo systemctl daemon-reload
 sudo systemctl restart fastasfuck-server.service fastasfuck-webui.service
 ```
+
+## 4. Podman / Compose (`compose.yaml`)
+
+Point `FAF_MODELS_DIR` at your whole top-level models directory — you do not need to isolate `.faf` models into a separate folder or mount each model individually:
+
+```bash
+FAF_MODELS_DIR=/path/to/your/models podman compose up -d
+```
+
+The WebUI scanner ignores non-`.faf` files (including `.gguf`, safetensors, etc.) and only reads the small `.faf` header metadata block, so mounting a mixed directory adds no disk scan overhead. On SELinux hosts (Fedora/RHEL), append `:Z` to the bind mounts in `compose.yaml` if needed.
+
