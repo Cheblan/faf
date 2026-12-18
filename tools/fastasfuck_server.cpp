@@ -902,9 +902,10 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const int64_t chunk = settings.integer("chunk");
     const int64_t chunk_shared = settings.integer("chunk-shared");
     const int64_t total_slots = settings.integer("total-slots");
-    if (settings.on("prompt-cache")) {
+    if (const std::string pc = settings.text("prompt-cache"); pc != "off") {
         slog(LogLevel::Warning,
-             "startup: --prompt-cache on is not yet wired for Mistral 5; requests will run without prefix cache");
+             "startup: --prompt-cache %s is not yet wired for Mistral 5; requests will run without prefix cache",
+             pc.c_str());
     }
 
     std::string resolved_tok = tokenizer_in;
