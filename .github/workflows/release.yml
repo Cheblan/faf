@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 2.0.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  packages:
+    runs-on: faf-release
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ver
+        shell: bash
+        run: |
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            ver="${{ github.event.inputs.version }}"
+            tag="v${ver}"
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+            tag="${{ github.ref_name }}"
+            ver="${tag#v}"
+          else
+            ver="0.0.0-dev"
+            tag="v${ver}"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build engine, tools, cfgcheck, supervisor, webui, and frontend
+        run: |
+          set -euo pipefail
+          cmake --preset prod
+          cmake --build --preset prod
+          cmake --build --preset tools
+          python3 tools/audit_kernels.py build/prod/fastasfuck_server --max-spills 0
+
+          mkdir -p build/stage/bin build/stage/libexec
+          for b in fastasfuck_server inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do
+            cp "build/prod/$b" build/stage/bin/
+          done
+
+          g++ -O2 -std=c++20 -I. webui/cfgcheck.cpp serve/server_config.cpp -o build/stage/libexec/cfgcheck
+
+          (cd webui && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/fastasfuck-supervisor ./cmd/supervisor)
+          (cd webui && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/fastasfuck-webui .)
+          (cd webui/frontend && npm ci && npm run build)
+
+      - name: Build deb, rpm, and archlinux packages with nfpm
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! command -v nfpm >/dev/null 2>&1; then
+            NFPM_VER="2.41.3"
+            curl -sSfL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" | tar -xz -C /tmp nfpm
+            export PATH="/tmp:$PATH"
+          fi
+          mkdir -p dist
+          for cfg in packaging/nfpm.yaml packaging/nfpm-webui.yaml; do
+            for pkg in deb rpm archlinux; do
+              nfpm pkg --config "$cfg" --packager "$pkg" --target dist/
+            done
+          done
+          (cd dist && sha256sum * > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*
+
+  images:
+    needs: [packages]
+    if: github.ref_type == 'tag'
+    runs-on: faf-release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push engine and webui container images
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.packages.outputs.tag }}"
+          OWNER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          ENGINE_IMG="ghcr.io/${OWNER}/fastasfuck"
+          WEBUI_IMG="ghcr.io/${OWNER}/fastasfuck-webui"
+
+          docker build -f deploy/container/Containerfile -t "${ENGINE_IMG}:${TAG}" -t "${ENGINE_IMG}:latest" .
+          docker push "${ENGINE_IMG}:${TAG}"
+          docker push "${ENGINE_IMG}:latest"
+
+          docker build -f deploy/container/Containerfile.webui -t "${WEBUI_IMG}:${TAG}" -t "${WEBUI_IMG}:latest" .
+          docker push "${WEBUI_IMG}:${TAG}"
+          docker push "${WEBUI_IMG}:latest"
