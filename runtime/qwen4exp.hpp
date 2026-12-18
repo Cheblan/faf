@@ -40,6 +40,7 @@
 #include "runtime/qweight.hpp"
 #include "runtime/faf_loader.hpp"
 #include "runtime/lm_head_lora.hpp"
+#include "kernels/ablit.hpp"
 #include "runtime/vision_tower.hpp"
 
 #include <array>
@@ -498,13 +499,6 @@ struct Qwen4ExpSeqState {
 };
 
 // Runtime directional ablation spec (uncensor): per-layer weights + unit direction vector r [D.d].
-struct AblitSpec {
-    int64_t hidden = 0;
-    std::vector<float> attn_w;
-    std::vector<float> mlp_w;
-    std::vector<float> r;
-};
-
 class Qwen4ExpSession {
 public:
     // One serving slot = one Qwen4ExpSeqState; n_slots >= 1 (today's server: n_slots 1, the forward API is

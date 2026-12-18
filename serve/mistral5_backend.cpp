@@ -22,6 +22,16 @@ Mistral5Backend::Mistral5Backend(const Mistral5Model &model, int64_t capacity, i
     }
 }
 
+void Mistral5Backend::set_ablit(const AblitSpec &spec) {
+    ablit_ = spec;
+    session_->set_ablit(*ablit_);
+}
+
+void Mistral5Backend::clear_ablit() {
+    ablit_.reset();
+    session_->clear_ablit();
+}
+
 void Mistral5Backend::reset() {
     session_->reset_all();
     for (auto &sv : snap_valid_) std::fill(sv.begin(), sv.end(), false);
@@ -234,16 +244,29 @@ std::string Mistral5Backend::state_fingerprint() const {
         }
     }
     const uint64_t wh = strix_hash64(sig.data(), sig.size());
+    uint64_t uh = 0;
+    if (ablit_) {
+        uh = strix_hash64(ablit_->r.data(), ablit_->r.size() * sizeof(float));
+        uh ^= strix_hash64(ablit_->attn_w.data(), ablit_->attn_w.size() * sizeof(float));
+        uh ^= strix_hash64(ablit_->mlp_w.data(), ablit_->mlp_w.size() * sizeof(float));
+    }
     const auto &meta = f.meta();
     const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
-    char buf[192];
-    const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s%s", pack.c_str(),
+    char buf[224];
+    const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s%s%s", pack.c_str(),
                                 static_cast<unsigned long long>(wh), kernels::act_name(model_.act()),
                                 session_->kv_q8() ? "kv-q8" : "kv-bf16",
                                 static_cast<long long>(model_.dims().n_blocks), mtp_ ? " mtp" : "",
-                                model_.has_vision() ? " vis" : "");
+                                model_.has_vision() ? " vis" : "",
+                                ablit_ ? " uncensor" : "");
     STRIX_CHECK(n > 0 && n < static_cast<int>(sizeof buf), "Mistral5Backend::state_fingerprint overflow");
-    return buf;
+    std::string out(buf);
+    if (ablit_) {
+        char ubuf[32];
+        std::snprintf(ubuf, sizeof ubuf, "-%016llx", static_cast<unsigned long long>(uh));
+        out += ubuf;
+    }
+    return out;
 }
 
 std::string Mistral5Backend::describe() const {
@@ -256,6 +279,7 @@ std::string Mistral5Backend::describe() const {
     if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
     if (model_.has_lm_head_2s()) s += ", lm_head_2s";
     if (model_.has_vision()) s += ", vision";
+    if (ablit_) s += ", uncensor";
     s += ")";
     return s;
 }

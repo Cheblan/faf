@@ -991,8 +991,18 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
 
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
     const bool kv_q8 = (kv_format == KvFormat::Q8);
+    const bool use_uncensor = settings.on("uncensor");
+    const std::string uncensor_spec_path =
+        use_uncensor ? resolve_ablit_spec_path(weights, "mistral5-nano-uncensor") : std::string();
+    const std::optional<AblitSpec> ablit_spec =
+        use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
     Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
     backend.set_draft_vocab_filter(filter_spec.canonical);
+    if (ablit_spec) {
+        backend.set_ablit(*ablit_spec);
+        slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
+             (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
+    }
     slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s, %s pool tokens, max %s/slot, %lld slots)",
          kv_q8 ? "q8" : "bf16",
          fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
@@ -1163,10 +1173,11 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     slog(LogLevel::Info, "startup: model %s: mistral5 (%s), %lld blocks, %.1f GiB loaded in %.1f s (%s)",
          cfg.model_id.c_str(), pack.c_str(), (long long)model.dims().n_blocks,
          (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
-    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s, vision %s",
+    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s, vision %s%s",
          (use_mtp && model.has_mtp()) ? "on" : "off", model.has_draft_head_2s() ? "on" : "off",
          model.has_lm_head_2s() ? "on" : "off", eng_opts.suffix_draft ? "on" : "off",
-         cfg.thinking_default ? "on" : "off", model.has_vision() ? "on" : "off");
+         cfg.thinking_default ? "on" : "off", model.has_vision() ? "on" : "off",
+         ablit_spec ? ", uncensor on" : "");
     slog(LogLevel::Info, "startup: serving %s on %s:%d", cfg.model_id.c_str(), cfg.host.c_str(), port);
     server.serve();
     g_server = nullptr;

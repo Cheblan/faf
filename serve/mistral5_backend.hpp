@@ -19,6 +19,8 @@ public:
 
     Mistral5Session &session() { return *session_; }
     void set_draft_vocab_filter(std::string f) { draft_vocab_filter_ = std::move(f); }
+    void set_ablit(const AblitSpec &spec);
+    void clear_ablit();
     uint64_t state_bytes_at(int64_t n) const { return static_cast<uint64_t>(session_->state_bytes(n, 0)); }
 
     int64_t capacity() const override { return session_->capacity(); }
@@ -142,6 +144,7 @@ private:
     bool mtp_ = false;
     std::string draft_vocab_filter_;
     std::unique_ptr<Mistral5Session> session_;
+    std::optional<AblitSpec> ablit_;
     std::vector<std::vector<Mistral5Snapshot>> snapshots_;
     std::vector<std::vector<bool>> snap_valid_;
 };

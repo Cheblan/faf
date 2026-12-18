@@ -3,6 +3,7 @@
 #include "common/bf16.hpp"
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/ablit.hpp"
 #include "kernels/attention_mqa.hpp"
 #include "kernels/clamped_relu2.hpp"
 #include "kernels/draft2s.hpp"
@@ -1226,8 +1227,9 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
             fwht128_out_clamped_relu2_fwht128_in_f16(ht4_sc_.y_f32, b.ffn_w1.ht4.sv, b.ffn_w2.ht4.su, ht4_sc_.x_f16,
                                                      T, dm.hidden_dim, dm.clamp_scale, act, stream_);
             linear_ht4_raw(ht4_sc_.x_f16, b.ffn_w2.ht4, ht4_sc_.y_f32, T, stream_);
-            fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.ffn_w2.ht4.sv, nullptr, b.ffn_write_logit,
-                                            b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+            fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.ffn_w2.ht4.sv, nullptr,
+                                            b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
+                                            dm.d, act, stream_);
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
                                        dm.norm_eps, act, stream_);
@@ -1248,17 +1250,45 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                                                       stream_);
             run_moe_ffn(b, s_in_buf_.get(), nullptr, ffn_out_.get(), T, /*shared_from_rot=*/true);
             fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.shared_w2.ht4.sv, routed_out_.get(),
-                                            b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act,
-                                            stream_);
+                                            b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
+                                            dm.d, act, stream_);
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
                                        dm.norm_eps, act, stream_);
             run_moe_ffn(b, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), T, /*shared_from_rot=*/false);
-            wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit, b.ffn_ret_logit,
-                                dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+            wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit,
+                                b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_);
+        }
+    }
+
+    if (ablit_) {
+        const float w = std::max(ablit_->attn_w[static_cast<size_t>(b_idx)],
+                                 ablit_->mlp_w[static_cast<size_t>(b_idx)]);
+        if (w != 0.0f) {
+            ablit_project(streams_.get(), ablit_->r.get(), w, T * dm.num_res, dm.d, act, stream_);
         }
     }
 }
+
+void Mistral5Session::set_ablit(const AblitSpec &spec) {
+    const auto &dm = model_.dims();
+    STRIX_CHECK(spec.hidden == dm.d, "Mistral5Session::set_ablit: spec hidden ", spec.hidden, " != ", dm.d);
+    STRIX_CHECK(static_cast<int64_t>(spec.r.size()) == dm.d, "Mistral5Session::set_ablit: direction length ",
+                spec.r.size(), " != ", dm.d);
+    STRIX_CHECK(static_cast<int64_t>(spec.attn_w.size()) >= dm.n_blocks &&
+                    static_cast<int64_t>(spec.mlp_w.size()) >= dm.n_blocks,
+                "Mistral5Session::set_ablit: spec layer weights shorter than ", dm.n_blocks);
+    AblitState st_ablit;
+    st_ablit.attn_w.assign(spec.attn_w.begin(), spec.attn_w.begin() + static_cast<size_t>(dm.n_blocks));
+    st_ablit.mlp_w.assign(spec.mlp_w.begin(), spec.mlp_w.begin() + static_cast<size_t>(dm.n_blocks));
+    st_ablit.r = DeviceBuffer<float>(static_cast<size_t>(dm.d), "mistral5 ablit direction");
+    STRIX_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), static_cast<size_t>(dm.d) * sizeof(float),
+                              hipMemcpyHostToDevice),
+                    "Mistral5Session::set_ablit: upload direction");
+    ablit_ = std::move(st_ablit);
+}
+
+void Mistral5Session::clear_ablit() { ablit_.reset(); }
 
 std::vector<float> Mistral5Session::forward(const std::vector<int32_t> &ids, int64_t n_logits, int seq) {
     return forward_impl(ids, n_logits, seq, /*save_verify=*/false);
@@ -1267,6 +1297,12 @@ std::vector<float> Mistral5Session::forward(const std::vector<int32_t> &ids, int
 std::vector<float> Mistral5Session::forward_image(const std::vector<int32_t> &ids, const ImageInput &image,
                                                   int64_t n_logits, int seq) {
     return forward_impl(ids, n_logits, seq, /*save_verify=*/false, &image);
+}
+
+std::vector<std::vector<float>> Mistral5Session::forward_last_residuals(const std::vector<int32_t> &ids, int seq) {
+    std::vector<std::vector<float>> res;
+    forward_impl(ids, 0, seq, /*save_verify=*/false, nullptr, &res);
+    return res;
 }
 
 std::vector<float> Mistral5Session::forward_verify(const std::vector<int32_t> &ids, int64_t n_logits, int seq) {
@@ -1378,7 +1414,8 @@ void Mistral5Session::drop_verify(int seq) {
 }
 
 std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq,
-                                                 bool save_verify, const ImageInput *image) {
+                                                 bool save_verify, const ImageInput *image,
+                                                 std::vector<std::vector<float>> *out_block_residuals) {
     const int64_t T = static_cast<int64_t>(ids.size());
     SeqState &st = seqs_.at(static_cast<size_t>(seq));
     STRIX_CHECK(T > 0 && T <= max_chunk_, "Mistral5Session::forward: invalid T=", T);
@@ -1443,8 +1480,29 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
         }
     }
 
+    if (out_block_residuals) {
+        out_block_residuals->clear();
+        out_block_residuals->reserve(static_cast<size_t>(dm.n_blocks));
+    }
     for (int64_t i = 0; i < dm.n_blocks; ++i) {
         run_block(seq, i, T, pos0, save_verify);
+        if (out_block_residuals) {
+            std::vector<uint16_t> host_s(static_cast<size_t>(dm.num_res * dm.d));
+            const size_t last_off = static_cast<size_t>((T - 1) * dm.num_res * dm.d) * elem_bytes_;
+            STRIX_HIP_CHECK(hipMemcpyAsync(host_s.data(), streams_.get() + last_off,
+                                           static_cast<size_t>(dm.num_res * dm.d) * 2, hipMemcpyDeviceToHost, stream_),
+                            "copy last residual");
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "sync residual");
+            std::vector<float> mean_r(static_cast<size_t>(dm.d), 0.0f);
+            for (int64_t s_i = 0; s_i < dm.num_res; ++s_i) {
+                for (int64_t k = 0; k < dm.d; ++k) {
+                    mean_r[static_cast<size_t>(k)] += bf16_bits_to_f32(host_s[static_cast<size_t>(s_i * dm.d + k)]);
+                }
+            }
+            const float inv = 1.0f / static_cast<float>(dm.num_res);
+            for (float &v : mean_r) v *= inv;
+            out_block_residuals->push_back(std::move(mean_r));
+        }
     }
 
     st.pos += T;

@@ -6,6 +6,7 @@
 //   - 4 Dense FFNs (clamped_relu2) + 28 Latent-Shortcut MXFP4 MoE (512 experts, top-10) + 1 shared expert
 //   - Optional 1-layer MTP draft head
 
+#include "kernels/ablit.hpp"
 #include "kernels/embedding.hpp"
 #include "kernels/linear_ht4.hpp"
 #include "kernels/logits_bias.hpp"
@@ -23,9 +24,9 @@
 #include "runtime/vision_tower.hpp"
 
 #include <atomic>
-
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -260,8 +261,13 @@ public:
     // Forward tokens for sequence `seq` at its current pos(), returning last `n_logits` rows [n_logits, vocab] F32
     // (or empty when `want_candidates` was called, populating `candidates()`).
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
+    void set_ablit(const AblitSpec &spec);
+    void clear_ablit();
+
     std::vector<float> forward_image(const std::vector<int32_t> &ids, const ImageInput &image,
                                      int64_t n_logits = 1, int seq = 0);
+    // Extract last-token mean-3-stream residual after each block (40 vectors of [d] F32) for refusal extraction.
+    std::vector<std::vector<float>> forward_last_residuals(const std::vector<int32_t> &ids, int seq = 0);
 
     struct VisionStats {
         int64_t images = 0, patches = 0, merged = 0, total_ns = 0, max_ns = 0;
@@ -315,7 +321,8 @@ private:
     void ensure_rows_for_write(SeqState &st, int64_t write_start, int64_t write_end);
     void truncate_rows(SeqState &st, int64_t keep);
     std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify,
-                                    const ImageInput *image = nullptr);
+                                    const ImageInput *image = nullptr,
+                                    std::vector<std::vector<float>> *out_block_residuals = nullptr);
     void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify);
     bool run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, SeqState &st, const void *x_in, void *out,
                        int64_t T, int64_t pos0, bool x_rot_ready = false, bool save_verify = false);
@@ -380,6 +387,12 @@ private:
     DeviceBuffer<uint32_t> zero_err_;
     PixtralVisionScratch pixtral_scratch_;
     std::atomic<int64_t> vision_images_{0}, vision_patches_{0}, vision_merged_{0}, vision_ns_{0}, vision_max_ns_{0};
+    struct AblitState {
+        std::vector<float> attn_w;
+        std::vector<float> mlp_w;
+        DeviceBuffer<float> r;
+    };
+    std::optional<AblitState> ablit_;
 };
 
 }  // namespace strix
