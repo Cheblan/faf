@@ -15,6 +15,8 @@ namespace strix {
 
 struct AblitSpec {
     int64_t hidden = 0;
+    bool per_layer = false;
+    bool positive_only = false;
     std::vector<float> attn_w;
     std::vector<float> mlp_w;
     std::vector<float> r;
@@ -22,7 +24,8 @@ struct AblitSpec {
 
 namespace kernels {
 
-void ablit_project(void *y, const float *r, float w, int64_t T, int64_t D, Act act, hipStream_t stream);
+void ablit_project(void *y, const float *r, float w, int64_t T, int64_t D, Act act, hipStream_t stream,
+                   bool positive_only = false);
 
 }  // namespace kernels
 }  // namespace strix

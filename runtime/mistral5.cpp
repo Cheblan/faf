@@ -1215,6 +1215,12 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                             dm.max_forget, T, dm.num_res, dm.d, act, stream_);
     }
 
+    if (ablit_ && ablit_->attn_w[static_cast<size_t>(b_idx)] != 0.0f) {
+        const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? b_idx * dm.d : 0);
+        ablit_project(streams_.get(), r_ptr, ablit_->attn_w[static_cast<size_t>(b_idx)], T * dm.num_res, dm.d, act,
+                      stream_, ablit_->positive_only);
+    }
+
     // 2. FFN
     if (bi.ffn == '-') {
         if (b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10 && T <= 16) {
@@ -1261,28 +1267,29 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         }
     }
 
-    if (ablit_) {
-        const float w = std::max(ablit_->attn_w[static_cast<size_t>(b_idx)],
-                                 ablit_->mlp_w[static_cast<size_t>(b_idx)]);
-        if (w != 0.0f) {
-            ablit_project(streams_.get(), ablit_->r.get(), w, T * dm.num_res, dm.d, act, stream_);
-        }
+    if (ablit_ && ablit_->mlp_w[static_cast<size_t>(b_idx)] != 0.0f) {
+        const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? b_idx * dm.d : 0);
+        ablit_project(streams_.get(), r_ptr, ablit_->mlp_w[static_cast<size_t>(b_idx)], T * dm.num_res, dm.d, act,
+                      stream_, ablit_->positive_only);
     }
 }
 
 void Mistral5Session::set_ablit(const AblitSpec &spec) {
     const auto &dm = model_.dims();
     STRIX_CHECK(spec.hidden == dm.d, "Mistral5Session::set_ablit: spec hidden ", spec.hidden, " != ", dm.d);
-    STRIX_CHECK(static_cast<int64_t>(spec.r.size()) == dm.d, "Mistral5Session::set_ablit: direction length ",
-                spec.r.size(), " != ", dm.d);
+    const int64_t expected_r = spec.per_layer ? (dm.n_blocks * dm.d) : dm.d;
+    STRIX_CHECK(static_cast<int64_t>(spec.r.size()) == expected_r, "Mistral5Session::set_ablit: direction length ",
+                spec.r.size(), " != ", expected_r);
     STRIX_CHECK(static_cast<int64_t>(spec.attn_w.size()) >= dm.n_blocks &&
                     static_cast<int64_t>(spec.mlp_w.size()) >= dm.n_blocks,
                 "Mistral5Session::set_ablit: spec layer weights shorter than ", dm.n_blocks);
     AblitState st_ablit;
+    st_ablit.per_layer = spec.per_layer;
+    st_ablit.positive_only = spec.positive_only;
     st_ablit.attn_w.assign(spec.attn_w.begin(), spec.attn_w.begin() + static_cast<size_t>(dm.n_blocks));
     st_ablit.mlp_w.assign(spec.mlp_w.begin(), spec.mlp_w.begin() + static_cast<size_t>(dm.n_blocks));
-    st_ablit.r = DeviceBuffer<float>(static_cast<size_t>(dm.d), "mistral5 ablit direction");
-    STRIX_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), static_cast<size_t>(dm.d) * sizeof(float),
+    st_ablit.r = DeviceBuffer<float>(static_cast<size_t>(expected_r), "mistral5 ablit direction");
+    STRIX_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), static_cast<size_t>(expected_r) * sizeof(float),
                               hipMemcpyHostToDevice),
                     "Mistral5Session::set_ablit: upload direction");
     ablit_ = std::move(st_ablit);
