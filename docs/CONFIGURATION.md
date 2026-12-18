@@ -149,11 +149,6 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-calib` | `OnOff` | `on`, `off` | `on` | Executes automated hardware latency calibration on physical GPU silicon at server startup. |
 | `mtp-calib-cache` | `OnOff` | `on`, `off` | `on` | Persists calibrated profile to `mtp_calib_cache.json` alongside model weights for instant subsequent launches. |
 | `mtp-calib-cache-file` | `PathOrOff` | Valid file path, `off` | `off` | Explicit path to calibration JSON file (`off` = automatic based on model directory). |
-| `mtp-calib-draft-samples` | `Int` | `10` to `5000` | `300` | Number of timing samples for draft head latency calibration. |
-| `mtp-calib-verify-samples` | `Int` | `10` to `500` | `50` | Number of timing samples for verify pass latency calibration. |
-| `mtp-calib-warmup` | `Int` | `0` to `100` | `15` | Warmup iterations discarded before timing measurement. |
-| `mtp-calib-tolerance-ms` | `Number` | `0.001` to `10.0` | `0.08` | Latency convergence tolerance in ms for early stopping. |
-| `mtp-calib-triplets` | `Int` | `50` to `10000` | `1000` | Number of draft/verify triplets used for logistic regression. |
 | `mtp-lut-step-penalty` | `Number` | `0.0` to `1.0` | `0.015` | MTP cost-gating empirical LUT step penalty deduction. |
 | `mtp-ema-decay` | `Number` | `0.01` to `1.0` | `0.15` | MTP cost-gating Renewal-Reward exponential moving average (EMA) smoothing factor. |
 

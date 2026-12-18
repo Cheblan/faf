@@ -99,16 +99,6 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       Leviathan speculative sampling at T > 0: auto (on when it applies), on, off
   --mtp-calib on|off  (default on)
       MTP auto-calibration at server startup
-  --mtp-calib-draft-samples N [10, 5000]  (default 300)
-      number of timing samples for draft head latency
-  --mtp-calib-verify-samples N [10, 500]  (default 50)
-      number of timing samples for verify pass latency
-  --mtp-calib-warmup N [0, 100]  (default 15)
-      number of initial warmup iterations discarded before timing
-  --mtp-calib-tolerance-ms X [0.001, 10]  (default 0.08)
-      latency convergence tolerance in ms for early stopping
-  --mtp-calib-triplets N [50, 10000]  (default 1000)
-      number of draft/verify triplets for logistic regression
   --mtp-calib-cache on|off  (default on)
       enable disk caching of calibrated MTP profiles
   --mtp-calib-cache-file PATH|off  (default off)

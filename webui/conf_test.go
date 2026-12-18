@@ -62,7 +62,7 @@ func TestHelpFixtureParsesIntoDocumentedGroups(t *testing.T) {
 		slot.Help != "positions per slot/session (at most 262144 x rope-yarn-factor)" {
 		t.Errorf("slot-capacity %+v", slot)
 	}
-	if _, ok := byName["capacity"]; ok || *byName["mtp-calib-tolerance-ms"].Lo != 0.001 || len(kindsSeen) != 7 ||
+	if _, ok := byName["capacity"]; ok || *byName["think-nudge-rate"].Lo != 0.01 || len(kindsSeen) != 7 ||
 		byName["weights"].Lo != nil {
 		t.Errorf("aliases or ranges: %v", kindsSeen)
 	}

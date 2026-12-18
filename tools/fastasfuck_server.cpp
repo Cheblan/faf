@@ -127,6 +127,237 @@ void run_system_preflight_checks() {
     } catch (...) {}
 }
 
+struct MtpCalibResult {
+    MtpHardwareProfile hw;
+    float alpha = 0.85f;
+    float beta = -0.04f;
+    float bias = 0.0f;
+};
+
+MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
+                                     const Tokenizer &tok, const std::string &weights, int draft_head_bits,
+                                     int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
+                                     const std::string &gdn_precision, int grouped_min_tokens, int64_t total_slots,
+                                     bool use_mtp) {
+    MtpCalibResult out;
+    out.hw.draft_step_ms = (float)settings.number("mtp-draft-ms");
+    out.hw.verify_base_ms = (float)settings.number("mtp-verify-base-ms");
+    out.hw.verify_step_ms = (float)settings.number("mtp-verify-step-ms");
+    const std::string v_lat_cfg = settings.text("mtp-verify-latencies");
+    if (v_lat_cfg != "auto" && !v_lat_cfg.empty()) {
+        std::vector<float> grid = {0.0f};
+        std::stringstream ss(v_lat_cfg);
+        std::string token;
+        while (std::getline(ss, token, ',')) {
+            try {
+                grid.push_back(std::stof(token));
+            } catch (...) {}
+        }
+        if (grid.size() >= 2) out.hw.verify_latencies = grid;
+    }
+    out.alpha = (float)settings.number("mtp-alpha");
+    out.beta = (float)settings.number("mtp-beta");
+    out.bias = (float)settings.number("mtp-bias");
+
+    if (!use_mtp || !settings.on("mtp-calib")) return out;
+
+    uint64_t strix_h = 0, fsize = 0;
+    int64_t fmtime = 0;
+    const std::string fp = compute_weights_fingerprint(
+        weights, cfg.model_id, draft_head_bits, calib_vocab_key, gdn_precision, &strix_h, &fsize, &fmtime,
+        grouped_min_tokens);
+    std::string cache_path = settings.text("mtp-calib-cache-file");
+    if (cache_path.empty() || cache_path == "off") {
+        const size_t slash = weights.rfind('/');
+        cache_path = (slash != std::string::npos ? weights.substr(0, slash) : std::string(".")) +
+                     "/mtp_calib_cache.json";
+    }
+    std::optional<MtpCalibratedProfile> cached_prof;
+    if (settings.on("mtp-calib-cache")) cached_prof = load_cached_profile(cache_path, fp);
+    if (cached_prof) {
+        slog(LogLevel::Debug,
+             "startup: [MTP_CALIB] loaded cached profile %s (draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, "
+             "batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, alpha=%.2f, beta=%.3f, bias=%.2f)",
+             fp.substr(0, 12).c_str(), cached_prof->hw.draft_step_ms, cached_prof->hw.solo_verify_latencies[1],
+             cached_prof->hw.solo_verify_latencies[4], cached_prof->hw.verify_latencies[4],
+             cached_prof->hw.verify_latencies[16], cached_prof->acceptance.alpha, cached_prof->acceptance.beta,
+             cached_prof->acceptance.bias);
+        out.hw = cached_prof->hw;
+        out.alpha = cached_prof->acceptance.alpha;
+        out.beta = cached_prof->acceptance.beta;
+        out.bias = cached_prof->acceptance.bias;
+        return out;
+    }
+
+    slog(LogLevel::Info, "startup: MTP calibration profile %s not cached: calibrating on the hardware",
+         fp.substr(0, 12).c_str());
+    try {
+        backend.forward_rows({100}, 1, false, 0);
+
+        std::vector<float> draft_times;
+        for (int t = 0; t < 2; ++t) backend.forward_mtp_top2(100, 0);
+        for (int t = 0; t < 5; ++t) {
+            const auto t0 = std::chrono::steady_clock::now();
+            backend.forward_mtp_top2(100, 0);
+            draft_times.push_back(
+                (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        const float meas_draft_ms = compute_median(draft_times);
+        if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) out.hw.draft_step_ms = meas_draft_ms;
+
+        if (total_slots >= 2) {
+            std::vector<LmBackend::MtpDraftRun> batch_runs;
+            for (int s = 0; s < total_slots; ++s) batch_runs.push_back({s, 100 + s, 0});
+            std::vector<float> b_times;
+            for (int t = 0; t < 2; ++t) backend.forward_mtp_top2_batch(batch_runs);
+            for (int t = 0; t < 5; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                backend.forward_mtp_top2_batch(batch_runs);
+                b_times.push_back(
+                    (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            const float meas_b_draft_ms = compute_median(b_times);
+            if (meas_b_draft_ms > 0.1f && meas_b_draft_ms < 50.0f) out.hw.draft_batch_step_ms = meas_b_draft_ms;
+        } else {
+            out.hw.draft_batch_step_ms = out.hw.draft_step_ms;
+        }
+
+        const std::string calib_text =
+            "Write a robust, production-ready asynchronous task execution DAG in Python 3.12 using asyncio. "
+            "Tasks are nodes with dependencies; each task has an async execute() method and a timeout. "
+            "State and prove the Riemann-Lebesgue Lemma for functions in L1(R) using step functions. "
+            "Explain the exact mechanical walk of a 4-level x86_64 page table lookup from VA to PA. "
+            "Проанализируйте следующий фрагмент технического текста: The zero-copy Unified Memory "
+            "Architecture exposes concurrent lock contention across HSA queue ringbuffers. "
+            "Evaluate whether any tool call is warranted: execute_database_drop. "
+            "Deficit Round Robin fairness between prefill and decode passes on AMD Strix Halo.";
+        const std::vector<int32_t> calib_all = tok.encode(calib_text);
+        STRIX_CHECK(calib_all.size() >= 128, "Calibration corpus too short: ", calib_all.size());
+
+        if (total_slots >= 4) {
+            for (int s = 0; s < 4; ++s) {
+                std::vector<int32_t> ptok(calib_all.begin() + s * 16, calib_all.begin() + (s + 1) * 16 + 48);
+                backend.forward_rows(s, ptok, 1, false, 0);
+            }
+        } else {
+            std::vector<int32_t> ptok(calib_all.begin(), calib_all.begin() + 64);
+            backend.forward_rows(0, ptok, 1, false, 0);
+        }
+
+        const int64_t cal_valid = std::min<int64_t>((int64_t)tok.size(), vocab_size);
+        std::vector<float> solo_grid(17, 0.0f);
+        for (int k = 1; k <= 16; ++k) {
+            std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
+            std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};
+            backend.verify_batch(runs, cal_cands, cal_valid);
+            backend.drop_verify(0);
+            std::vector<float> k_times;
+            for (int t = 0; t < 5; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                backend.verify_batch(runs, cal_cands, cal_valid);
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                backend.drop_verify(0);
+                k_times.push_back((float)ms);
+            }
+            solo_grid[k] = compute_median(k_times);
+        }
+        for (size_t k = 2; k < solo_grid.size(); ++k) {
+            if (solo_grid[k] <= solo_grid[k - 1]) solo_grid[k] = solo_grid[k - 1] + 0.5f;
+        }
+        out.hw.solo_verify_latencies = solo_grid;
+        out.hw.verify_base_ms = solo_grid[1];
+
+        const std::vector<int> kNodes = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24};
+        std::map<int, float> node_latencies;
+        for (int k : kNodes) {
+            std::vector<LmBackend::VerifyRun> runs;
+            if (total_slots >= 4 && k >= 4) {
+                const int base_r = k / 4, rem = k % 4;
+                size_t offset = 0;
+                for (int s = 0; s < 4; ++s) {
+                    const int count = base_r + (s < rem ? 1 : 0);
+                    if (count > 0) {
+                        std::vector<int32_t> slot_ids(calib_all.begin() + offset, calib_all.begin() + offset + count);
+                        runs.push_back({s, slot_ids, nullptr});
+                        offset += count;
+                    }
+                }
+            } else if (total_slots >= 4) {
+                for (int s = 0; s < k; ++s) runs.push_back({s, {calib_all[s * 10]}, nullptr});
+            } else {
+                std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
+                runs.push_back({0, test_ids, nullptr});
+            }
+            backend.verify_batch(runs, cal_cands, cal_valid);
+            for (const auto &r : runs) backend.drop_verify(r.seq);
+            std::vector<float> k_times;
+            for (int t = 0; t < 5; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                backend.verify_batch(runs, cal_cands, cal_valid);
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                for (const auto &r : runs) backend.drop_verify(r.seq);
+                k_times.push_back((float)ms);
+            }
+            node_latencies[k] = compute_median(k_times);
+        }
+        backend.reset();
+
+        std::vector<float> verify_grid(25, 0.0f);
+        for (size_t i = 0; i < kNodes.size(); ++i) {
+            const int n_curr = kNodes[i];
+            float lat_curr = node_latencies[n_curr];
+            if (i == 0) {
+                verify_grid[n_curr] = lat_curr;
+            } else {
+                const int n_prev = kNodes[i - 1];
+                const float lat_prev = verify_grid[n_prev];
+                if (lat_curr <= lat_prev) lat_curr = lat_prev + 0.5f;
+                for (int j = n_prev + 1; j <= n_curr; ++j) {
+                    const float frac = (float)(j - n_prev) / (float)(n_curr - n_prev);
+                    verify_grid[j] = lat_prev + frac * (lat_curr - lat_prev);
+                }
+            }
+        }
+        if (verify_grid.size() >= 25 && verify_grid[1] > 1.0f) {
+            out.hw.verify_latencies = verify_grid;
+            out.hw.verify_step_ms = std::max(0.1f, (verify_grid[24] - verify_grid[4]) / 20.0f);
+        }
+        slog(LogLevel::Debug,
+             "startup: [MTP_CALIB] live calibration done: draft(1)=%.2f ms, draft(%d)=%.2f ms, solo_v[1]=%.2f ms, "
+             "solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, batch_v[24]=%.2f ms",
+             out.hw.draft_step_ms, (int)total_slots, out.hw.draft_batch_step_ms, out.hw.solo_verify_latencies[1],
+             out.hw.solo_verify_latencies[4], out.hw.verify_latencies[4], out.hw.verify_latencies[16],
+             out.hw.verify_latencies[24]);
+    } catch (const std::exception &ex) {
+        slog(LogLevel::Warning, "startup: [MTP_CALIB] live calibration failed (%s); using baseline", ex.what());
+        backend.reset();
+    }
+
+    if (settings.on("mtp-calib-cache")) {
+        MtpCalibratedProfile p_save;
+        p_save.fingerprint = fp;
+        p_save.model_id = cfg.model_id;
+        p_save.weights_path = weights;
+        p_save.weights_strix_hash = strix_h;
+        p_save.weights_size = fsize;
+        p_save.weights_mtime = fmtime;
+        p_save.draft_head_bits = draft_head_bits;
+        p_save.mtp_vocab_filter = calib_vocab_key;
+        p_save.gdn_precision = gdn_precision;
+        p_save.grouped_min_tokens = grouped_min_tokens;
+        p_save.hw = out.hw;
+        p_save.acceptance.alpha = out.alpha;
+        p_save.acceptance.beta = out.beta;
+        p_save.acceptance.bias = out.bias;
+        p_save.acceptance.sample_count = 0;
+        save_cached_profile(cache_path, p_save);
+        slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
+    }
+    return out;
+}
+
 template <typename ModelT, typename BackendT, int64_t GroupedMinTokens>
 int run_with_arch(const ServerSettings &settings, const std::string &weights, const std::string &ngram,
                   const std::string &tokenizer) {
@@ -515,249 +746,12 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         lm_head_lora_key +
         "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
 
-    MtpHardwareProfile hw_prof;
-    hw_prof.draft_step_ms = (float)settings.number("mtp-draft-ms");
-    hw_prof.verify_base_ms = (float)settings.number("mtp-verify-base-ms");
-    hw_prof.verify_step_ms = (float)settings.number("mtp-verify-step-ms");
-    const std::string v_lat_cfg = settings.text("mtp-verify-latencies");
-    if (v_lat_cfg != "auto" && !v_lat_cfg.empty()) {
-        std::vector<float> grid = {0.0f};
-        std::stringstream ss(v_lat_cfg);
-        std::string token;
-        while (std::getline(ss, token, ',')) {
-            try {
-                grid.push_back(std::stof(token));
-            } catch (...) {}
-        }
-        if (grid.size() >= 2) hw_prof.verify_latencies = grid;
-    }
-    float eff_alpha = (float)settings.number("mtp-alpha");
-    float eff_beta = (float)settings.number("mtp-beta");
-    float eff_bias = (float)settings.number("mtp-bias");
-
-    if (use_mtp && settings.on("mtp-calib")) {
-        uint64_t strix_h = 0, fsize = 0;
-        int64_t fmtime = 0;
-        const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
-        const std::string fp = compute_weights_fingerprint(
-            weights, cfg.model_id, draft_head_bits,
-            calib_vocab_key, settings.text("gdn-precision"),
-            &strix_h, &fsize, &fmtime,
-            static_cast<int>(GroupedMinTokens)
-        );
-        std::string cache_path = settings.text("mtp-calib-cache-file");
-        if (cache_path.empty() || cache_path == "off") {
-            std::string dir = weights;
-            size_t slash = dir.rfind('/');
-            if (slash != std::string::npos) dir = dir.substr(0, slash);
-            cache_path = dir + "/mtp_calib_cache.json";
-        }
-        std::optional<MtpCalibratedProfile> cached_prof;
-        if (settings.on("mtp-calib-cache")) {
-            cached_prof = load_cached_profile(cache_path, fp);
-        }
-        if (cached_prof) {
-            slog(LogLevel::Debug, "startup: [MTP_CALIB] loaded cached profile %s (draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, alpha=%.2f, beta=%.3f, bias=%.2f)",
-                 fp.substr(0, 12).c_str(), cached_prof->hw.draft_step_ms,
-                 cached_prof->hw.solo_verify_latencies[1], cached_prof->hw.solo_verify_latencies[4],
-                 cached_prof->hw.verify_latencies[4], cached_prof->hw.verify_latencies[16],
-                 cached_prof->acceptance.alpha, cached_prof->acceptance.beta, cached_prof->acceptance.bias);
-            hw_prof = cached_prof->hw;
-            eff_alpha = cached_prof->acceptance.alpha;
-            eff_beta = cached_prof->acceptance.beta;
-            eff_bias = cached_prof->acceptance.bias;
-        } else {
-            slog(LogLevel::Info, "startup: MTP calibration profile %s not cached: calibrating on the hardware",
-                 fp.substr(0, 12).c_str());
-            try {
-                // 1. Warmup ping to ensure all kernels and allocators are initialized
-                backend.forward_rows({100}, 1, false, 0);
-
-                // 2. Calibrate draft_step_ms: measure forward_mtp_top2
-                std::vector<float> draft_times;
-                for (int t = 0; t < 2; ++t) backend.forward_mtp_top2(100, 0); // warmup
-                for (int t = 0; t < 5; ++t) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    backend.forward_mtp_top2(100, 0);
-                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    draft_times.push_back((float)ms);
-                }
-                const float meas_draft_ms = compute_median(draft_times);
-                if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) {
-                    hw_prof.draft_step_ms = meas_draft_ms;
-                }
-
-                // 2b. Calibrate batched draft_batch_step_ms for m = total_slots
-                if (total_slots >= 2) {
-                    std::vector<LmBackend::MtpDraftRun> batch_runs;
-                    for (int s = 0; s < total_slots; ++s) {
-                        batch_runs.push_back({s, 100 + s, 0});
-                    }
-                    std::vector<float> b_times;
-                    for (int t = 0; t < 2; ++t) backend.forward_mtp_top2_batch(batch_runs); // warmup
-                    for (int t = 0; t < 5; ++t) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        backend.forward_mtp_top2_batch(batch_runs);
-                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                        b_times.push_back((float)ms);
-                    }
-                    const float meas_b_draft_ms = compute_median(b_times);
-                    if (meas_b_draft_ms > 0.1f && meas_b_draft_ms < 50.0f) {
-                        hw_prof.draft_batch_step_ms = meas_b_draft_ms;
-                    }
-                } else {
-                    hw_prof.draft_batch_step_ms = hw_prof.draft_step_ms;
-                }
-
-                // 3. Calibrate verify latencies for T across nodes {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24}
-                // Pre-warm context to pos >= 64 across active slots with diverse tokens from code, math, Russian, systems
-                const std::string calib_text =
-                    "Write a robust, production-ready asynchronous task execution DAG in Python 3.12 using asyncio. "
-                    "Tasks are nodes with dependencies; each task has an async execute() method and a timeout. "
-                    "State and prove the Riemann-Lebesgue Lemma for functions in L1(R) using step functions. "
-                    "Explain the exact mechanical walk of a 4-level x86_64 page table lookup from VA to PA. "
-                    "Проанализируйте следующий фрагмент технического текста: The zero-copy Unified Memory "
-                    "Architecture exposes concurrent lock contention across HSA queue ringbuffers. "
-                    "Evaluate whether any tool call is warranted: execute_database_drop. "
-                    "Deficit Round Robin fairness between prefill and decode passes on AMD Strix Halo.";
-                const std::vector<int32_t> calib_all = tok.encode(calib_text);
-                STRIX_CHECK(calib_all.size() >= 128, "Calibration corpus too short: ", calib_all.size());
-
-                if (total_slots >= 4) {
-                    for (int s = 0; s < 4; ++s) {
-                        std::vector<int32_t> ptok(calib_all.begin() + s * 16, calib_all.begin() + (s + 1) * 16 + 48);
-                        backend.forward_rows(s, ptok, 1, false, 0);
-                    }
-                } else {
-                    std::vector<int32_t> ptok(calib_all.begin(), calib_all.begin() + 64);
-                    backend.forward_rows(0, ptok, 1, false, 0);
-                }
-
-                // 3a. Calibrate solo verify latencies for k in [1..12] (single slot 0, 1 sequence with k tokens): the
-                // MTP chain's rows and the suffix chain's (suffix-draft-max 10 -> 11 rows) are measured, not extrapolated
-                const bool cal_cands = model.has_lm_head_2s();
-                const int64_t cal_valid = std::min<int64_t>((int64_t)tok.size(), model.dims().vocab);
-                const std::vector<int> kSoloNodes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-                std::vector<float> solo_grid(17, 0.0f);
-                for (int k : kSoloNodes) {
-                    std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
-                    std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};
-                    backend.verify_batch(runs, cal_cands, cal_valid);
-                    backend.drop_verify(0);
-
-                    std::vector<float> k_times;
-                    for (int t = 0; t < 5; ++t) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        backend.verify_batch(runs, cal_cands, cal_valid);
-                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                        backend.drop_verify(0);
-                        k_times.push_back((float)ms);
-                    }
-                    solo_grid[k] = compute_median(k_times);
-                }
-                for (size_t k = 2; k < solo_grid.size(); ++k) {
-                    if (solo_grid[k] <= solo_grid[k - 1]) solo_grid[k] = solo_grid[k - 1] + 0.5f;
-                }
-                hw_prof.solo_verify_latencies = solo_grid;
-                hw_prof.verify_base_ms = solo_grid[1];
-
-                // 3b. Calibrate batched verify latencies for M in [1..24] across active slots
-                const std::vector<int> kNodes = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24};
-                std::map<int, float> node_latencies;
-                for (int k : kNodes) {
-                    std::vector<LmBackend::VerifyRun> runs;
-                    if (total_slots >= 4 && k >= 4) {
-                        const int base_r = k / 4;
-                        const int rem = k % 4;
-                        size_t offset = 0;
-                        for (int s = 0; s < 4; ++s) {
-                            int count = base_r + (s < rem ? 1 : 0);
-                            if (count > 0) {
-                                std::vector<int32_t> slot_ids(calib_all.begin() + offset, calib_all.begin() + offset + count);
-                                runs.push_back({s, slot_ids, nullptr});
-                                offset += count;
-                            }
-                        }
-                    } else if (total_slots >= 4) {
-                        for (int s = 0; s < k; ++s) {
-                            runs.push_back({s, {calib_all[s * 10]}, nullptr});
-                        }
-                    } else {
-                        std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
-                        runs.push_back({0, test_ids, nullptr});
-                    }
-
-                    // 1 untimed warmup
-                    backend.verify_batch(runs, cal_cands, cal_valid);
-                    for (const auto &r : runs) backend.drop_verify(r.seq);
-
-                    std::vector<float> k_times;
-                    for (int t = 0; t < 5; ++t) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        backend.verify_batch(runs, cal_cands, cal_valid);
-                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                        for (const auto &r : runs) backend.drop_verify(r.seq);
-                        k_times.push_back((float)ms);
-                    }
-                    node_latencies[k] = compute_median(k_times);
-                }
-                backend.reset();
-
-                // Piecewise linear interpolation to populate verify_grid[0..24]
-                std::vector<float> verify_grid(25, 0.0f);
-                verify_grid[0] = 0.0f;
-                for (size_t i = 0; i < kNodes.size(); ++i) {
-                    int n_curr = kNodes[i];
-                    float lat_curr = node_latencies[n_curr];
-                    if (i == 0) {
-                        verify_grid[n_curr] = lat_curr;
-                    } else {
-                        int n_prev = kNodes[i - 1];
-                        float lat_prev = node_latencies[n_prev];
-                        if (lat_curr <= lat_prev) lat_curr = lat_prev + 0.5f; // physical monotonicity constraint
-                        for (int j = n_prev + 1; j <= n_curr; ++j) {
-                            float frac = (float)(j - n_prev) / (float)(n_curr - n_prev);
-                            verify_grid[j] = lat_prev + frac * (lat_curr - lat_prev);
-                        }
-                    }
-                }
-
-                if (verify_grid.size() >= 25 && verify_grid[1] > 1.0f) {
-                    hw_prof.verify_latencies = verify_grid;
-                    hw_prof.verify_step_ms = std::max(0.1f, (verify_grid[24] - verify_grid[4]) / 20.0f);
-                }
-
-                slog(LogLevel::Debug, "startup: [MTP_CALIB] live calibration done: draft(1)=%.2f ms, draft(%d)=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, batch_v[24]=%.2f ms",
-                     hw_prof.draft_step_ms, (int)total_slots, hw_prof.draft_batch_step_ms,
-                     hw_prof.solo_verify_latencies[1], hw_prof.solo_verify_latencies[4],
-                     hw_prof.verify_latencies[4], hw_prof.verify_latencies[16], hw_prof.verify_latencies[24]);
-            } catch (const std::exception &ex) {
-                slog(LogLevel::Warning, "startup: [MTP_CALIB] live calibration failed (%s); using baseline", ex.what());
-                backend.reset();
-            }
-
-            if (settings.on("mtp-calib-cache")) {
-                MtpCalibratedProfile p_save;
-                p_save.fingerprint = fp;
-                p_save.model_id = cfg.model_id;
-                p_save.weights_path = weights;
-                p_save.weights_strix_hash = strix_h;
-                p_save.weights_size = fsize;
-                p_save.weights_mtime = fmtime;
-                p_save.draft_head_bits = draft_head_bits;
-                p_save.mtp_vocab_filter = calib_vocab_key;
-                p_save.gdn_precision = settings.text("gdn-precision");
-                p_save.grouped_min_tokens = static_cast<int>(GroupedMinTokens);
-                p_save.hw = hw_prof;
-                p_save.acceptance.alpha = eff_alpha;
-                p_save.acceptance.beta = eff_beta;
-                p_save.acceptance.bias = eff_bias;
-                p_save.acceptance.sample_count = (int)settings.integer("mtp-calib-triplets");
-                save_cached_profile(cache_path, p_save);
-                slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
-            }
-        }
-    }
+    const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
+    const MtpCalibResult calib = calibrate_mtp_profile(
+        settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab, model.has_lm_head_2s(),
+        calib_vocab_key, settings.text("gdn-precision"), static_cast<int>(GroupedMinTokens), total_slots, use_mtp);
+    const MtpHardwareProfile &hw_prof = calib.hw;
+    const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
 
     Engine::Options eng_opts;
     eng_opts.cache = cache.get();
@@ -1067,121 +1061,19 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         (kv_q8 ? "+kvq8" : "") +
         "+mistral5_solo16";
 
-    MtpHardwareProfile hw_prof;
-    hw_prof.draft_step_ms = (float)settings.number("mtp-draft-ms");
-    hw_prof.verify_base_ms = (float)settings.number("mtp-verify-base-ms");
-    hw_prof.verify_step_ms = (float)settings.number("mtp-verify-step-ms");
-    float eff_alpha = (float)settings.number("mtp-alpha");
-    float eff_beta = (float)settings.number("mtp-beta");
-    float eff_bias = (float)settings.number("mtp-bias");
+    const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
+    const MtpCalibResult calib = calibrate_mtp_profile(
+        settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab, model.has_lm_head_2s(),
+        calib_vocab_key, "exact", 8, total_slots, use_mtp && model.has_mtp());
+    const MtpHardwareProfile &hw_prof = calib.hw;
+    const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
 
-    if (use_mtp && model.has_mtp() && settings.on("mtp-calib")) {
-        uint64_t strix_h = 0, fsize = 0;
-        int64_t fmtime = 0;
-        const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
-        const std::string fp = compute_weights_fingerprint(
-            weights, cfg.model_id, draft_head_bits, calib_vocab_key, "exact", &strix_h, &fsize, &fmtime, 8);
-        std::string cache_path = settings.text("mtp-calib-cache-file");
-        if (cache_path.empty() || cache_path == "off") {
-            const size_t slash = weights.rfind('/');
-            cache_path = (slash != std::string::npos ? weights.substr(0, slash) : std::string(".")) +
-                         "/mtp_calib_cache.json";
-        }
-        std::optional<MtpCalibratedProfile> cached_prof;
-        if (settings.on("mtp-calib-cache")) cached_prof = load_cached_profile(cache_path, fp);
-        if (cached_prof) {
-            hw_prof = cached_prof->hw;
-            eff_alpha = cached_prof->acceptance.alpha;
-            eff_beta = cached_prof->acceptance.beta;
-            eff_bias = cached_prof->acceptance.bias;
-            slog(LogLevel::Info, "startup: [MTP_CALIB] loaded cached profile %s (draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms)",
-                 fp.substr(0, 12).c_str(), hw_prof.draft_step_ms, hw_prof.solo_verify_latencies[1],
-                 hw_prof.solo_verify_latencies[4]);
-        } else {
-            slog(LogLevel::Info, "startup: MTP calibration profile %s not cached: calibrating on the hardware",
-                 fp.substr(0, 12).c_str());
-            try {
-                backend.forward_rows({100}, 1, false, 0);
-                std::vector<float> draft_times;
-                for (int t = 0; t < 2; ++t) backend.forward_mtp_top2(100, 0);
-                for (int t = 0; t < 5; ++t) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    backend.forward_mtp_top2(100, 0);
-                    draft_times.push_back((float)std::chrono::duration<double, std::milli>(
-                                              std::chrono::steady_clock::now() - t0)
-                                              .count());
-                }
-                const float meas_draft_ms = compute_median(draft_times);
-                if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) hw_prof.draft_step_ms = meas_draft_ms;
-                hw_prof.draft_batch_step_ms = hw_prof.draft_step_ms;
-
-                const std::string calib_text =
-                    "Write a robust, production-ready asynchronous task execution DAG in Python 3.12 using asyncio. "
-                    "State and prove the Riemann-Lebesgue Lemma for functions in L1(R) using step functions. "
-                    "Explain the exact mechanical walk of a 4-level x86_64 page table lookup from VA to PA. "
-                    "Deficit Round Robin fairness between prefill and decode passes on AMD Strix Halo.";
-                const std::vector<int32_t> calib_all = tok.encode(calib_text);
-                backend.forward_rows(0, std::vector<int32_t>(calib_all.begin(), calib_all.begin() + 48), 1, false, 0);
-
-                const bool cal_cands = model.has_lm_head_2s();
-                const int64_t cal_valid = std::min<int64_t>(tok.size(), model.dims().vocab);
-                std::vector<float> solo_grid(17, 0.0f);
-                for (int k = 1; k <= 16; ++k) {
-                    std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
-                    std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};
-                    backend.verify_batch(runs, cal_cands, cal_valid);
-                    backend.drop_verify(0);
-                    std::vector<float> k_times;
-                    for (int t = 0; t < 3; ++t) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        backend.verify_batch(runs, cal_cands, cal_valid);
-                        const double ms = std::chrono::duration<double, std::milli>(
-                                              std::chrono::steady_clock::now() - t0)
-                                              .count();
-                        backend.drop_verify(0);
-                        k_times.push_back((float)ms);
-                    }
-                    solo_grid[k] = compute_median(k_times);
-                }
-                for (size_t k = 2; k < solo_grid.size(); ++k) {
-                    if (solo_grid[k] <= solo_grid[k - 1]) solo_grid[k] = solo_grid[k - 1] + 0.5f;
-                }
-                hw_prof.solo_verify_latencies = solo_grid;
-                hw_prof.verify_base_ms = solo_grid[1];
-                hw_prof.verify_latencies.resize(25, 0.0f);
-                for (int k = 1; k <= 16; ++k) hw_prof.verify_latencies[k] = solo_grid[k];
-                hw_prof.verify_step_ms = std::max(0.1f, (solo_grid[16] - solo_grid[4]) / 12.0f);
-                for (int k = 17; k <= 24; ++k) {
-                    hw_prof.verify_latencies[k] = solo_grid[16] + (float)(k - 16) * hw_prof.verify_step_ms;
-                }
-                backend.reset();
-                slog(LogLevel::Info,
-                     "startup: [MTP_CALIB] done: draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, solo_v[8]=%.2f ms, solo_v[16]=%.2f ms",
-                     hw_prof.draft_step_ms, solo_grid[1], solo_grid[4], solo_grid[8], solo_grid[16]);
-                if (settings.on("mtp-calib-cache")) {
-                    MtpCalibratedProfile p_save;
-                    p_save.fingerprint = fp;
-                    p_save.model_id = cfg.model_id;
-                    p_save.weights_path = weights;
-                    p_save.weights_strix_hash = strix_h;
-                    p_save.weights_size = fsize;
-                    p_save.weights_mtime = fmtime;
-                    p_save.draft_head_bits = draft_head_bits;
-                    p_save.mtp_vocab_filter = calib_vocab_key;
-                    p_save.gdn_precision = "exact";
-                    p_save.grouped_min_tokens = 8;
-                    p_save.hw = hw_prof;
-                    p_save.acceptance.alpha = eff_alpha;
-                    p_save.acceptance.beta = eff_beta;
-                    p_save.acceptance.bias = eff_bias;
-                    save_cached_profile(cache_path, p_save);
-                }
-            } catch (const std::exception &ex) {
-                slog(LogLevel::Warning, "startup: [MTP_CALIB] live calibration failed (%s); using baseline", ex.what());
-                backend.reset();
-            }
-        }
-    }
+    const std::string capture_dir = settings.text("capture-dir");
+    ThinkWatch::Policy nudge_policy;
+    nudge_policy.rate = settings.number("think-nudge-rate");
+    nudge_policy.min_tokens = settings.integer("think-nudge-min-tokens");
+    const std::string nudge_wording = settings.text("think-nudge-wording");
+    think_nudge1_text(nudge_wording);
 
     Engine::Options eng_opts;
     eng_opts.mtp_hw_profile = hw_prof;
@@ -1202,6 +1094,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     eng_opts.mtp_lut_step_penalty = (float)settings.number("mtp-lut-step-penalty");
     eng_opts.mtp_ema_decay = (float)settings.number("mtp-ema-decay");
     eng_opts.think_nudge = settings.on("think-nudge");
+    eng_opts.think_nudge_policy = nudge_policy;
+    eng_opts.think_nudge_wording = nudge_wording;
     eng_opts.think_end_guard = settings.on("think-end-guard");
     eng_opts.text_end_guard = settings.on("text-end-guard");
     eng_opts.literal_tags = false;
@@ -1210,6 +1104,13 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
     eng_opts.cache = cache.get();
     eng_opts.degraded = degraded;
+    if (!capture_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(capture_dir, ec);
+        STRIX_CHECK(!ec, "--capture-dir ", capture_dir, ": ", ec.message());
+        eng_opts.capture_dir = capture_dir;
+        slog(LogLevel::Info, "startup: capturing every request's tokens and MTP steps to %s", capture_dir.c_str());
+    }
 
     std::atomic<bool> gpu_fatal{false};
     HttpServer *server_ptr = nullptr;
