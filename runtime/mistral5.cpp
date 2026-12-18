@@ -347,7 +347,7 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     idx_w_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.idx_heads), "idx_w");
     idx_scores_ = DeviceBuffer<float>(static_cast<size_t>(scores_batch_ * cap_), "idx_scores");
     idx_topk_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.dsa_topk), "idx_topk");
-    idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(16)), "idx_topk_ws");
+    idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(scores_batch_)), "idx_topk_ws");
     dsa_split_ws_ = DeviceBuffer<float>(
         std::max<size_t>(64, dsa_mqa_split_workspace_bytes(8, dm.n_heads, dm.head_dim) / sizeof(float)), "dsa_split");
 
@@ -552,7 +552,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, DsaState &st,
         for (int64_t q0 = 0; q0 < t_cnt; q0 += scores_batch_) {
             const int64_t qb = std::min<int64_t>(scores_batch_, t_cnt - q0);
             const size_t q_off = static_cast<size_t>(q0 * dm.idx_heads * dm.idx_dim) * elem_bytes_;
-            void *tws = (qb <= 16 && (pos0 + t_start + q0 + qb) > 8192) ? idx_topk_ws_.get() : nullptr;
+            void *tws = idx_topk_ws_.get();
             dsa_indexer_scores_topk(idx_q_.get() + q_off, st.k_idx_cache.get(), idx_w_.get() + q0 * dm.idx_heads,
                                     idx_topk_.get() + (t_start + q0) * dm.dsa_topk, idx_scores_.get(), cap_, qb,
                                     pos0 + t_start + q0, dm.idx_heads, dm.idx_dim, dm.dsa_topk, 1.0f, act, stream_,

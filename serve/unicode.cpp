@@ -20,6 +20,7 @@ struct Compose {
 };
 #include "serve/unicode_tables.inc"
 #include "serve/unicode_tekken_lower.inc"
+#include "serve/unicode_tekken_upper.inc"
 
 template <size_t N>
 uint8_t range_lookup(const CpRange (&table)[N], uint32_t cp) {
@@ -215,5 +216,6 @@ std::string python_strip(std::string_view s) {
 }
 
 bool is_lower_letter(uint32_t cp) { return range_lookup(kLowerRanges, cp) != 0; }
+bool is_upper_or_title_letter(uint32_t cp) { return range_lookup(kUpperRanges, cp) != 0; }
 
 }  // namespace strix::unicode

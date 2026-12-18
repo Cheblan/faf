@@ -371,28 +371,22 @@ void Tokenizer::bpe(std::string_view piece, std::vector<int32_t> &out) const {
 }
 
 std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize_tekken(const std::vector<uint32_t> &c) {
-    using unicode::char_class, unicode::is_lower_letter, unicode::is_white_space, unicode::kLetter, unicode::kMark,
-        unicode::kNumber;
+    using unicode::char_class, unicode::is_lower_letter, unicode::is_upper_or_title_letter, unicode::is_white_space,
+        unicode::kLetter, unicode::kMark, unicode::kNumber;
     const size_t n = c.size();
     const auto is_l = [&](size_t k) { return (char_class(c[k]) & kLetter) != 0; };
     const auto is_n = [&](size_t k) { return (char_class(c[k]) & kNumber) != 0; };
     const auto is_m = [&](size_t k) { return (char_class(c[k]) & kMark) != 0; };
     const auto is_upper_cls = [&](size_t k) { return (is_l(k) && !is_lower_letter(c[k])) || is_m(k); };
-    const auto is_lower_cls = [&](size_t k) {
-        if (is_lower_letter(c[k]) || is_m(k)) return true;
-        // Lm/Lo are also in lower_cls in Tekken's regex; non-Ll non-Lu/Lt letters are rare, keep exact Ll|M + non-Lu?
-        // In Unicode, L = {Lu, Lt, Lm, Lo, Ll}; is_upper_cls covers Lu|Lt|Lm|Lo|M, is_lower_cls covers Ll|Lm|Lo|M.
-        // Wait: for Latin/Cyrillic/Greek, Lu/Lt are uppercase and Ll is lowercase, so disjoint!
-        return false;
-    };
+    const auto is_lower_cls = [&](size_t k) { return (is_l(k) && !is_upper_or_title_letter(c[k])) || is_m(k); };
     const auto nl = [&](size_t k) { return c[k] == '\r' || c[k] == '\n'; };
     const auto punct = [&](size_t k) { return !is_white_space(c[k]) && !is_l(k) && !is_n(k); };
 
     std::vector<std::pair<size_t, size_t>> out;
     for (size_t i = 0; i < n;) {
         size_t end = i;
-        // 1 & 2: [^\r\n\p{L}\p{N}]? upper_cls* lower_cls+ | upper_cls+ lower_cls*
-        for (int use_prefix = 1; use_prefix >= 0; --use_prefix) {
+        // 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+        for (int use_prefix = 1; use_prefix >= 0 && end == i; --use_prefix) {
             size_t p = i;
             if (use_prefix) {
                 if (p >= n || nl(p) || is_l(p) || is_n(p)) continue;
@@ -403,7 +397,31 @@ std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize_tekken(const std::
             while (q < n && is_upper_cls(q)) ++q;
             size_t r = q;
             while (r < n && is_lower_cls(r)) ++r;
-            if (r > p) {
+            if (r > q) {
+                end = r;
+                break;
+            }
+            // Backtrack greedy upper_cls* to the rightmost lower_cls character in [p, q).
+            for (size_t k = q; k > p; --k) {
+                if (is_lower_cls(k - 1)) {
+                    end = k;
+                    break;
+                }
+            }
+        }
+        // 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+        for (int use_prefix = 1; use_prefix >= 0 && end == i; --use_prefix) {
+            size_t p = i;
+            if (use_prefix) {
+                if (p >= n || nl(p) || is_l(p) || is_n(p)) continue;
+                ++p;
+            }
+            if (p >= n) continue;
+            size_t q = p;
+            while (q < n && is_upper_cls(q)) ++q;
+            if (q > p) {
+                size_t r = q;
+                while (r < n && is_lower_cls(r)) ++r;
                 end = r;
                 break;
             }
@@ -454,36 +472,57 @@ void Tokenizer::bpe_tekken(std::string_view piece, std::vector<int32_t> &out) co
         out.push_back(byte_id_[static_cast<unsigned char>(piece[0])]);
         return;
     }
-    const auto it_whole = by_bytes_.find(std::string(piece));
-    if (it_whole != by_bytes_.end()) {
+    if (const auto it_whole = by_bytes_.find(piece); it_whole != by_bytes_.end()) {
         out.push_back(it_whole->second);
         return;
     }
-    std::vector<std::string> parts;
-    parts.reserve(piece.size());
-    for (char ch : piece) parts.emplace_back(1, ch);
-
-    while (parts.size() >= 2) {
-        int32_t best_id = INT32_MAX;
-        size_t best_idx = SIZE_MAX;
-        std::string best_merged;
-        for (size_t i = 0; i + 1 < parts.size(); ++i) {
-            std::string cand = parts[i] + parts[i + 1];
-            const auto it = by_bytes_.find(cand);
-            if (it != by_bytes_.end() && it->second < best_id) {
-                best_id = it->second;
-                best_idx = i;
-                best_merged = std::move(cand);
-            }
-        }
-        if (best_idx == SIZE_MAX) break;
-        parts[best_idx] = std::move(best_merged);
-        parts.erase(parts.begin() + static_cast<ptrdiff_t>(best_idx + 1));
+    struct Sym {
+        size_t off, len;
+        int32_t id;
+        int prev, next;
+        bool alive;
+    };
+    const int n = static_cast<int>(piece.size());
+    std::vector<Sym> s(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        s[static_cast<size_t>(i)] = {
+            static_cast<size_t>(i), 1, byte_id_[static_cast<unsigned char>(piece[static_cast<size_t>(i)])],
+            i - 1, (i + 1 < n) ? (i + 1) : -1, true};
     }
-    for (const auto &p : parts) {
-        const auto it = by_bytes_.find(p);
-        STRIX_CHECK(it != by_bytes_.end(), "Tekken BPE: missing piece");
-        out.push_back(it->second);
+    struct Cand {
+        int32_t id;
+        int a, b;
+        size_t la;
+        bool operator>(const Cand &o) const { return id != o.id ? id > o.id : a > o.a; }
+    };
+    std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+    auto push = [&](int a) {
+        const int b = s[static_cast<size_t>(a)].next;
+        if (b < 0) return;
+        const std::string_view merged = piece.substr(s[static_cast<size_t>(a)].off,
+                                                     s[static_cast<size_t>(a)].len + s[static_cast<size_t>(b)].len);
+        if (const auto it = by_bytes_.find(merged); it != by_bytes_.end()) {
+            pq.push({it->second, a, b, s[static_cast<size_t>(a)].len});
+        }
+    };
+    for (int i = 0; i + 1 < n; ++i) push(i);
+
+    while (!pq.empty()) {
+        const Cand c = pq.top();
+        pq.pop();
+        auto &sa = s[static_cast<size_t>(c.a)];
+        auto &sb = s[static_cast<size_t>(c.b)];
+        if (!sa.alive || !sb.alive || sa.next != c.b || sa.len != c.la) continue;
+        sa.len += sb.len;
+        sa.id = c.id;
+        sa.next = sb.next;
+        if (sb.next >= 0) s[static_cast<size_t>(sb.next)].prev = c.a;
+        sb.alive = false;
+        if (sa.prev >= 0) push(sa.prev);
+        push(c.a);
+    }
+    for (int k = 0; k >= 0; k = s[static_cast<size_t>(k)].next) {
+        out.push_back(s[static_cast<size_t>(k)].id);
     }
 }
 

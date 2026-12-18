@@ -389,7 +389,7 @@ int OutputParser::heading_levels_above() const {
     return above;
 }
 
-bool OutputParser::flush_mistral5_call(std::vector<OutputEvent> &out) {
+bool OutputParser::flush_mistral5_call(std::vector<OutputEvent> &out, bool at_finish) {
     if (ToolCallOut call; json::valid_utf8(call_body_) && parse_mistral5_tool_call(call_body_, call)) {
         if (call.id.empty()) call.id = new_call_id();
         release(content_, out, true);
@@ -397,7 +397,11 @@ bool OutputParser::flush_mistral5_call(std::vector<OutputEvent> &out) {
         ++tool_calls_;
         return true;
     }
-    add(content_, "[TOOL_CALLS]" + call_body_, out, &stopped_);
+    if (at_finish) {
+        dropped_call_ = true;
+    } else {
+        add(content_, "[TOOL_CALLS]" + call_body_, out, &stopped_);
+    }
     return false;
 }
 
@@ -445,6 +449,20 @@ bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
                 return stopped_;
             }
             call_body_ += bytes;
+            size_t earliest = std::string::npos;
+            for (const auto &s : cfg_.stop) {
+                if (s.empty()) continue;
+                const size_t pos = call_body_.find(s);
+                if (pos < earliest) earliest = pos;
+            }
+            if (earliest != std::string::npos) {
+                call_body_.resize(earliest);
+                flush_mistral5_call(out, true);
+                call_body_.clear();
+                phase_ = Phase::Content;
+                stopped_ = true;
+                return true;
+            }
             return false;
         }
         if (id != call_end_ || !structure) {
@@ -718,7 +736,7 @@ void OutputParser::advance_call(std::vector<OutputEvent> &out) {
 void OutputParser::finish(std::vector<OutputEvent> &out) {
     if (phase_ == Phase::Call) {
         if (is_mistral5_) {
-            flush_mistral5_call(out);
+            flush_mistral5_call(out, true);
             phase_ = Phase::Content;
         } else {
             dropped_call_ = true;

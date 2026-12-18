@@ -46,11 +46,17 @@ public:
     static std::vector<std::pair<size_t, size_t>> pretokenize_tekken(const std::vector<uint32_t> &cps);
 
 private:
+    struct StringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+        size_t operator()(const std::string &s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+
     bool is_tekken_ = false;
     int32_t n_vocab_ = 0;
     int32_t n_special_ = 0;
     std::vector<std::string> bytes_;                    // id -> raw bytes
-    std::unordered_map<std::string, int32_t> by_bytes_;  // raw bytes -> vocab id (not added tokens)
+    std::unordered_map<std::string, int32_t, StringHash, std::equal_to<>> by_bytes_;  // raw bytes -> vocab id
     std::unordered_map<std::string, int32_t> by_text_;   // byte-level text / added content -> id
     std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> merges_;  // (left << 32 | right) -> (rank, merged id)
     std::vector<std::pair<std::string, int32_t>> added_;  // content, id; longest first

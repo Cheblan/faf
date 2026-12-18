@@ -474,18 +474,22 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
         out += "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + effort + "\"}[/MODEL_SETTINGS]";
     }
 
+    std::string sys_text;
     size_t start_idx = 0;
-    if (!msgs.empty()) {
-        std::string r0 = role_of(msgs[0], "messages[0]");
-        if (r0 == "developer" || r0 == "system") {
-            const Content c = content_of(msgs[0], "messages[0].content", true, vision);
-            if (!c.text.empty()) {
-                out += "[SYSTEM_PROMPT]";
-                plain(c.text);
-                out += "[/SYSTEM_PROMPT]";
-            }
-            start_idx = 1;
+    while (start_idx < msgs.size()) {
+        std::string r = role_of(msgs[start_idx], "messages[" + std::to_string(start_idx) + "]");
+        if (r != "developer" && r != "system") break;
+        const Content c = content_of(msgs[start_idx], "messages[" + std::to_string(start_idx) + "].content", true, vision);
+        if (!c.text.empty()) {
+            if (!sys_text.empty()) sys_text += "\n\n";
+            sys_text += c.text;
         }
+        ++start_idx;
+    }
+    if (!sys_text.empty()) {
+        out += "[SYSTEM_PROMPT]";
+        plain(sys_text);
+        out += "[/SYSTEM_PROMPT]";
     }
 
     if (tools && tools->is_array() && !tools->as_array("tools").empty()) {
@@ -513,9 +517,11 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
                 (preserve_think && rc && rc->is_string()) ? unicode::python_strip(rc->as_string(mp + ".reasoning_content"))
                                                           : std::string();
             if (!reasoning.empty()) {
-                out += "[THINK]" + reasoning + "[/THINK]";
+                out += "[THINK]";
+                plain(reasoning);
+                out += "[/THINK]";
             }
-            if (!c.text.empty()) out += c.text;
+            if (!c.text.empty()) plain(c.text);
             const json::Value *tcs = msgs[k].find("tool_calls");
             if (tcs && tcs->is_array()) {
                 for (size_t ti = 0; ti < tcs->as_array(mp + ".tool_calls").size(); ++ti) {
@@ -530,9 +536,14 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
                     std::string args_str = "{}";
                     if (argv && argv->is_string()) args_str = argv->as_string(tp + ".arguments");
                     else if (argv && argv->is_object()) args_str = argv->dump();
-                    out += "[TOOL_CALLS]" + name;
-                    if (!id_str.empty()) out += "[CALL_ID]" + id_str;
-                    out += "[ARGS]" + args_str;
+                    out += "[TOOL_CALLS]";
+                    plain(name);
+                    if (!id_str.empty()) {
+                        out += "[CALL_ID]";
+                        plain(id_str);
+                    }
+                    out += "[ARGS]";
+                    plain(args_str);
                 }
             }
             out += "</s>";
@@ -540,7 +551,9 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
             const Content c = content_of(msgs[k], mp + ".content", false, vision);
             const json::Value *cid = msgs[k].find("tool_call_id");
             const std::string call_id = (cid && cid->is_string()) ? cid->as_string(mp + ".tool_call_id") : std::string();
-            out += "[TOOL_RESULTS]" + call_id + "[TOOL_CONTENT]";
+            out += "[TOOL_RESULTS]";
+            plain(call_id);
+            out += "[TOOL_CONTENT]";
             plain(c.text, c.images);
             out += "[/TOOL_RESULTS]";
         } else {

@@ -568,7 +568,11 @@ void dsa_topk_select_kernel(const float *__restrict__ scores, int64_t scores_ld,
     __shared__ uint32_t s_hi_bucket;
     __shared__ int32_t s_rem;
     __shared__ uint32_t s_cutoff;
-    __shared__ uint32_t s_write_cnt;
+    __shared__ int32_t s_total_hi;
+    __shared__ int32_t s_wsum_hi[8];
+    __shared__ int32_t s_woff_hi[8];
+    __shared__ int32_t s_wsum_tie[8];
+    __shared__ int32_t s_woff_tie[8];
 
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
@@ -633,25 +637,47 @@ void dsa_topk_select_kernel(const float *__restrict__ scores, int64_t scores_ld,
             rem -= c;
         }
         s_cutoff = (hb << 8) | lb;
-        s_write_cnt = 0u;
+        s_total_hi = 0;
     }
     __syncthreads();
 
     const uint32_t cutoff = s_cutoff;
-    for (int64_t s = threadIdx.x; s < P; s += blockDim.x) {
-        if (float_to_ordered_u16(sc_row[s]) > cutoff) {
-            const uint32_t slot = atomicAdd(&s_write_cnt, 1u);
-            if (slot < static_cast<uint32_t>(topk)) out_row[slot] = static_cast<int32_t>(s);
-        }
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int64_t rb = (P * tid) / 256;
+    const int64_t re = (P * (tid + 1)) / 256;
+
+    int32_t c_hi = 0, c_tie = 0;
+    for (int64_t s = rb; s < re; ++s) {
+        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        if (key > cutoff) ++c_hi;
+        else if (key == cutoff) ++c_tie;
     }
+
+    const int32_t off_hi = topk_block_excl_scan(c_hi, lane, warp, s_wsum_hi, s_woff_hi);
+    const int32_t off_tie = topk_block_excl_scan(c_tie, lane, warp, s_wsum_tie, s_woff_tie);
+    if (tid == 255) s_total_hi = off_hi + c_hi;
     __syncthreads();
 
-    for (int64_t s = threadIdx.x; s < P; s += blockDim.x) {
-        if (s_write_cnt >= static_cast<uint32_t>(topk)) break;
-        if (float_to_ordered_u16(sc_row[s]) == cutoff) {
-            const uint32_t slot = atomicAdd(&s_write_cnt, 1u);
-            if (slot < static_cast<uint32_t>(topk)) out_row[slot] = static_cast<int32_t>(s);
+    const int32_t total_hi = s_total_hi;
+    const int32_t ties_needed = static_cast<int32_t>(topk) - total_hi;
+    int32_t pos_hi = off_hi;
+    int32_t pos_tie = off_tie;
+    for (int64_t s = rb; s < re; ++s) {
+        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        if (key > cutoff) {
+            if (pos_hi < static_cast<int32_t>(topk)) out_row[pos_hi] = static_cast<int32_t>(s);
+            ++pos_hi;
+        } else if (key == cutoff) {
+            if (pos_tie < ties_needed && (total_hi + pos_tie) < static_cast<int32_t>(topk)) {
+                out_row[total_hi + pos_tie] = static_cast<int32_t>(s);
+            }
+            ++pos_tie;
         }
+    }
+    for (int64_t j = total_hi + ((ties_needed > 0) ? ties_needed : 0) + tid; j < topk; j += blockDim.x) {
+        out_row[j] = -1;
     }
 }
 
@@ -710,6 +736,7 @@ void dsa_topk_par_hi_kernel(const float *__restrict__ scores, int64_t scores_ld,
     const int64_t t = static_cast<int64_t>(blockIdx.y);
     if (t >= T_len) return;
     const int64_t P = pos0 + t + 1;
+    if (P <= topk) return;
     const int blk = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x;
     int32_t *w = ws + t * kTopkWsRow;
@@ -750,6 +777,7 @@ void dsa_topk_par_lo_kernel(const float *__restrict__ scores, int64_t scores_ld,
     const int64_t t = static_cast<int64_t>(blockIdx.y);
     if (t >= T_len) return;
     const int64_t P = pos0 + t + 1;
+    if (P <= topk) return;
     const int blk = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x;
     int32_t *w = ws + t * kTopkWsRow;
@@ -794,6 +822,7 @@ void dsa_topk_par_count_kernel(const float *__restrict__ scores, int64_t scores_
     const int64_t t = static_cast<int64_t>(blockIdx.y);
     if (t >= T_len) return;
     const int64_t P = pos0 + t + 1;
+    if (P <= topk) return;
     const int blk = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x;
     int32_t *w = ws + t * kTopkWsRow;
@@ -852,6 +881,15 @@ void dsa_topk_par_write_kernel(const float *__restrict__ scores, int64_t scores_
     const int64_t t = static_cast<int64_t>(blockIdx.y);
     if (t >= T_len) return;
     const int64_t P = pos0 + t + 1;
+    if (P <= topk) {
+        if (static_cast<int>(blockIdx.x) == 0) {
+            int32_t *out_row = topk_out + t * topk;
+            for (int64_t j = threadIdx.x; j < topk; j += 256) {
+                out_row[j] = (j < P) ? static_cast<int32_t>(j) : -1;
+            }
+        }
+        return;
+    }
     const int blk = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1577,7 +1615,7 @@ void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float
         STRIX_HIP_CHECK(hipGetLastError(), "mistral5_ops launch");
     }
 
-    if (topk_ws != nullptr && T <= 16 && (pos0 + T) > 8192 && (pos0 + 1) > topk) {
+    if (topk_ws != nullptr && (pos0 + T) > topk) {
         const int64_t P_max = pos0 + T;
         int nb = static_cast<int>((P_max + 4095) / 4096);
         if (nb > kTopkParNbMax) nb = kTopkParNbMax;

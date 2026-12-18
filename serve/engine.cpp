@@ -183,7 +183,7 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
       options_(options),
       cache_(options.cache),
       capacity_(backend.capacity()),
-      im_start_(tok.is_tekken() ? tok.id_of("[/INST]") : tok.id_of("<|im_start|>")),
+      im_start_(tok.is_tekken() ? tok.id_of("[INST]") : tok.id_of("<|im_start|>")),
       im_end_(tok.is_tekken() ? tok.id_of("</s>") : tok.id_of("<|im_end|>")),
       eot_(tok.is_tekken() ? tok.id_of("</s>") : tok.id_of("<|endoftext|>")),
       think_end_(tok.is_tekken() ? tok.id_of("[/THINK]") : tok.id_of("</think>")),

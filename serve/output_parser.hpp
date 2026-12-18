@@ -172,7 +172,7 @@ private:
     // A streamed value's closing text (up to the </parameter> at v_end, JSON-closed): see advance_call.
     bool close_value_text(std::string &into, size_t v_end);
     std::string new_call_id();
-    bool flush_mistral5_call(std::vector<OutputEvent> &out);
+    bool flush_mistral5_call(std::vector<OutputEvent> &out, bool at_finish = false);
 
     const Tokenizer &tok_;
     Config cfg_;
