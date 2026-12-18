@@ -85,8 +85,9 @@ contents:
       mode: 0644
 
   # Presets and docs
-  - src: presets/
-    dst: /usr/share/fastasfuck/presets/
+  - src: presets
+    dst: /usr/share/fastasfuck/presets
+    type: tree
   - src: docs/CONFIGURATION.md
     dst: /usr/share/fastasfuck/CONFIGURATION.md
     file_info:

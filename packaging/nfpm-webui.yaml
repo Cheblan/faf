@@ -21,8 +21,9 @@ contents:
     dst: /usr/libexec/fastasfuck/cfgcheck
     file_info:
       mode: 0755
-  - src: webui/frontend/dist/
-    dst: /usr/share/fastasfuck-webui/static/
+  - src: webui/frontend/dist
+    dst: /usr/share/fastasfuck-webui/static
+    type: tree
   - src: packaging/systemd/fastasfuck-webui.service
     dst: /usr/lib/systemd/system/fastasfuck-webui.service
     file_info:
