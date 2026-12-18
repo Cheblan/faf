@@ -1,24 +1,23 @@
 # fastasfuck-webui container image (talks to fastasfuck-supervisor over Unix socket; no podman.sock).
-FROM node:22-alpine AS frontend
-WORKDIR /src/webui/frontend
-COPY webui/frontend/package.json webui/frontend/package-lock.json ./
-RUN npm ci
-COPY webui/frontend/ ./
-RUN npm run build
+ARG BUILDER_IMAGE=ghcr.io/cheblan/fastasfuck-ci-runner:builder
 
-FROM golang:1.24-alpine AS backend
+FROM ${BUILDER_IMAGE} AS build
+USER root
 WORKDIR /src
-COPY webui/go.mod webui/go.sum* ./webui/
-COPY webui/ ./webui/
-RUN cd webui && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/fastasfuck-webui .
+COPY . /src
+
+RUN (cd webui/frontend && npm ci --offline && npm run build) && \
+    (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /out/fastasfuck-webui .) && \
+    g++ -O2 -std=c++20 -static-libstdc++ -static-libgcc -I. webui/cfgcheck.cpp serve/server_config.cpp -o /out/cfgcheck
 
 FROM alpine:3.21 AS runtime
 RUN apk add --no-cache ca-certificates libstdc++ libgcc
-COPY --from=backend /out/fastasfuck-webui /usr/bin/fastasfuck-webui
-COPY --from=frontend /src/webui/frontend/dist /usr/share/fastasfuck-webui/static
+COPY --from=build /out/fastasfuck-webui /usr/bin/fastasfuck-webui
+COPY --from=build /out/cfgcheck /usr/libexec/fastasfuck/cfgcheck
+COPY --from=build /src/webui/frontend/dist /usr/share/fastasfuck-webui/static
 COPY docs/CONFIGURATION.md /usr/share/fastasfuck/CONFIGURATION.md
 COPY deploy/fastasfuck-server*.conf /etc/fastasfuck/
 
 EXPOSE 5380
 ENTRYPOINT ["/usr/bin/fastasfuck-webui"]
-CMD ["--host=0.0.0.0", "--port=5380", "--runtime=supervisor", "--socket=/run/fastasfuck/control.sock", "--profiles=/profiles", "--models-dir=/models", "--static=/usr/share/fastasfuck-webui/static", "--docs=/usr/share/fastasfuck/CONFIGURATION.md", "--seed=/etc/fastasfuck"]
+CMD ["--host=0.0.0.0", "--port=5380", "--runtime=supervisor", "--socket=/run/fastasfuck/control.sock", "--checker=/usr/libexec/fastasfuck/cfgcheck", "--profiles=/profiles", "--models-dir=/models", "--static=/usr/share/fastasfuck-webui/static", "--docs=/usr/share/fastasfuck/CONFIGURATION.md", "--seed=/etc/fastasfuck"]
