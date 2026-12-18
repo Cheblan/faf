@@ -222,4 +222,25 @@ std::string Mistral5Backend::describe() const {
     return s;
 }
 
+float Mistral5Backend::mtp_draft_extra_ms(int64_t pos) const {
+    const auto &dm = model_.dims();
+    if (pos <= dm.dsa_topk) return 0.0f;
+    const float elem_b = (model_.act() == kernels::Act::BF16) ? 2.0f : 4.0f;
+    const float kidx_bytes = static_cast<float>(pos) * static_cast<float>(dm.idx_dim) * elem_b;
+    constexpr float kIdxBwBytesPerMs = 180.0e6f;
+    return 0.04f + (kidx_bytes + static_cast<float>(pos) * 4.5f) / kIdxBwBytesPerMs;
+}
+
+float Mistral5Backend::mtp_verify_extra_ms(int64_t pos, int64_t rows) const {
+    const auto &dm = model_.dims();
+    if (pos <= dm.dsa_topk || rows <= 0) return 0.0f;
+    const float elem_b = (model_.act() == kernels::Act::BF16) ? 2.0f : 4.0f;
+    const float kidx_bytes = static_cast<float>(pos) * static_cast<float>(dm.idx_dim) * elem_b;
+    constexpr float kIdxBwBytesPerMs = 180.0e6f;
+    const float n_layers = static_cast<float>(dm.n_dsa + (mtp_ ? 1 : 0));
+    const float n_passes = static_cast<float>((rows + 15) / 16);
+    return n_layers * (n_passes * (kidx_bytes / kIdxBwBytesPerMs) +
+                       static_cast<float>(rows) * (0.015f + (static_cast<float>(pos) * 5.0f) / kIdxBwBytesPerMs));
+}
+
 }  // namespace strix

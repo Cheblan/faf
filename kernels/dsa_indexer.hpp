@@ -15,7 +15,7 @@ namespace strix::kernels {
 void dsa_indexer_weights_proj(const void *x, const float *w_f32, float *out_f32, int64_t T, int64_t H_idx, int64_t D,
                               float scale, Act act, hipStream_t stream);
 
-// Workspace bytes for parallel multi-block DSA Top-K selection.
+// Workspace bytes for parallel multi-block DSA Top-K selection (0 for P_max <= 32768).
 size_t dsa_topk_workspace_bytes(int64_t max_T);
 
 // DSA Indexer scores + top-K selection (H_idx=4, D_idx=128).

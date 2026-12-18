@@ -69,6 +69,48 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    embedding_scalar_kernel(int32_t id, const uint16_t *table, int64_t vocab, int64_t d, T *out, EmbeddingError *err) {
+    if (id < 0 || id >= vocab) {
+        if (threadIdx.x == 0) err->packed = static_cast<unsigned long long>(static_cast<uint32_t>(id));
+        for (int64_t j = threadIdx.x; j < d; j += blockDim.x) out[j] = T(0);
+        return;
+    }
+    if (threadIdx.x == 0) err->packed = kNoError;
+    const uint16_t *row = table + (int64_t)id * d;
+    for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
+        if constexpr (sizeof(T) == 2) out[j] = row[j];
+        else out[j] = bf16_bits_to_f32(row[j]);
+    }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    embedding_q8_scalar_kernel(int32_t id, const uint8_t *table_q, const uint16_t *table_scale,
+                               const uint16_t *table_minv, int64_t vocab, int64_t d, int64_t G, T *out,
+                               EmbeddingError *err) {
+    if (id < 0 || id >= vocab) {
+        if (threadIdx.x == 0) err->packed = static_cast<unsigned long long>(static_cast<uint32_t>(id));
+        for (int64_t j = threadIdx.x; j < d; j += blockDim.x) out[j] = T(0);
+        return;
+    }
+    if (threadIdx.x == 0) err->packed = kNoError;
+    const int64_t gpr = d / G;
+    const uint8_t *q_row = table_q + (int64_t)id * d;
+    const uint16_t *scale_row = table_scale + (int64_t)id * gpr;
+    const uint16_t *min_row = table_minv + (int64_t)id * gpr;
+
+    for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
+        const int64_t g = j / G;
+        const float s = bf16_bits_to_f32(scale_row[g]);
+        const float m = bf16_bits_to_f32(min_row[g]);
+        const float v = (float)q_row[j] * s + m;
+        if constexpr (sizeof(T) == 2) out[j] = f32_to_bf16_bits(v);
+        else out[j] = v;
+    }
+}
+
 }  // namespace
 
 void reset_embedding_error(EmbeddingError *err_dev, hipStream_t stream) {
@@ -140,10 +182,91 @@ void embedding_lookup(const int32_t *ids, int64_t n_tokens, const Q8DeviceView &
     STRIX_HIP_CHECK_LAUNCH("embedding_lookup_q8 ", act_name(act), " n_tokens=", n_tokens, " vocab=", table.N, " d=", table.K);
 }
 
+void embedding_lookup_scalar(int32_t token_id, const uint16_t *table, int64_t vocab, int64_t d, void *out, Act act,
+                             EmbeddingError *err_dev, hipStream_t stream) {
+    STRIX_CHECK(table != nullptr && out != nullptr && err_dev != nullptr, "embedding_lookup_scalar: null pointer");
+    STRIX_CHECK(vocab >= 1 && vocab <= 0x7fffffff, "embedding_lookup_scalar: invalid vocab");
+    STRIX_CHECK(d >= 1 && d <= kMaxRowLen, "embedding_lookup_scalar: invalid d");
+    if (act == Act::BF16) {
+        embedding_scalar_kernel<uint16_t><<<dim3(1), dim3(kThreads), 0, stream>>>(
+            token_id, table, vocab, d, static_cast<uint16_t *>(out), err_dev);
+    } else if (act == Act::F32) {
+        embedding_scalar_kernel<float><<<dim3(1), dim3(kThreads), 0, stream>>>(
+            token_id, table, vocab, d, static_cast<float *>(out), err_dev);
+    } else {
+        STRIX_FAIL("embedding_lookup_scalar: unsupported activation dtype ", (int)act);
+    }
+    STRIX_HIP_CHECK_LAUNCH("embedding_lookup_scalar ", act_name(act));
+}
+
+void embedding_lookup_scalar(int32_t token_id, const Q8DeviceView &table, void *out, Act act, EmbeddingError *err_dev,
+                             hipStream_t stream) {
+    STRIX_CHECK(table.q != nullptr && table.scale != nullptr && table.minv != nullptr && out != nullptr &&
+                    err_dev != nullptr,
+                "embedding_lookup_scalar (q8): null pointer");
+    STRIX_CHECK(table.N >= 1 && table.N <= 0x7fffffff, "embedding_lookup_scalar: invalid vocab");
+    STRIX_CHECK(table.K >= 1 && table.K <= kMaxRowLen, "embedding_lookup_scalar: invalid d");
+    STRIX_CHECK(table.G == 32 || table.G == 64 || table.G == 128, "embedding_lookup_scalar: invalid G");
+    STRIX_CHECK(table.K % table.G == 0, "embedding_lookup_scalar: d not divisible by G");
+    if (act == Act::BF16) {
+        embedding_q8_scalar_kernel<uint16_t><<<dim3(1), dim3(kThreads), 0, stream>>>(
+            token_id, table.q, table.scale, table.minv, table.N, table.K, table.G, static_cast<uint16_t *>(out),
+            err_dev);
+    } else if (act == Act::F32) {
+        embedding_q8_scalar_kernel<float><<<dim3(1), dim3(kThreads), 0, stream>>>(
+            token_id, table.q, table.scale, table.minv, table.N, table.K, table.G, static_cast<float *>(out), err_dev);
+    } else {
+        STRIX_FAIL("embedding_lookup_scalar: unsupported activation dtype ", (int)act);
+    }
+    STRIX_HIP_CHECK_LAUNCH("embedding_lookup_q8_scalar ", act_name(act));
+}
+
 void report_embedding_error(const EmbeddingError &e, int64_t vocab) {
     STRIX_CHECK(e.packed == kNoError, "embedding_lookup: token id ", (int32_t)(uint32_t)(e.packed & 0xffffffffull),
                 " at position ", e.packed >> 32, " is outside [0, ", vocab,
                 ") - that row was zeroed (lowest bad position shown)");
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    embedding_scalar_kernel(int32_t id, const uint16_t *table, int64_t vocab, int64_t d, T *out, EmbeddingError *err) {
+    if (id < 0 || id >= vocab) {
+        if (threadIdx.x == 0) err->packed = static_cast<unsigned long long>(static_cast<uint32_t>(id));
+        for (int64_t j = threadIdx.x; j < d; j += blockDim.x) out[j] = T(0);
+        return;
+    }
+    if (threadIdx.x == 0) err->packed = kNoError;
+    const uint16_t *row = table + (int64_t)id * d;
+    for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
+        if constexpr (sizeof(T) == 2) out[j] = row[j];
+        else out[j] = bf16_bits_to_f32(row[j]);
+    }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    embedding_q8_scalar_kernel(int32_t id, const uint8_t *table_q, const uint16_t *table_scale,
+                               const uint16_t *table_minv, int64_t vocab, int64_t d, int64_t G, T *out,
+                               EmbeddingError *err) {
+    if (id < 0 || id >= vocab) {
+        if (threadIdx.x == 0) err->packed = static_cast<unsigned long long>(static_cast<uint32_t>(id));
+        for (int64_t j = threadIdx.x; j < d; j += blockDim.x) out[j] = T(0);
+        return;
+    }
+    if (threadIdx.x == 0) err->packed = kNoError;
+    const int64_t gpr = d / G;
+    const uint8_t *q_row = table_q + (int64_t)id * d;
+    const uint16_t *scale_row = table_scale + (int64_t)id * gpr;
+    const uint16_t *min_row = table_minv + (int64_t)id * gpr;
+
+    for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
+        const int64_t g = j / G;
+        const float s = bf16_bits_to_f32(scale_row[g]);
+        const float m = bf16_bits_to_f32(min_row[g]);
+        const float v = (float)q_row[j] * s + m;
+        if constexpr (sizeof(T) == 2) out[j] = f32_to_bf16_bits(v);
+        else out[j] = v;
+    }
 }
 
 }  // namespace strix::kernels

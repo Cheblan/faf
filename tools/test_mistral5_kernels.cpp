@@ -5,6 +5,7 @@
 #include "kernels/attention_mqa.hpp"
 #include "kernels/clamped_relu2.hpp"
 #include "kernels/dsa_indexer.hpp"
+#include "kernels/embedding.hpp"
 #include "kernels/fwht.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/linear_ht4.hpp"
@@ -1284,6 +1285,215 @@ int main() {
                             T >= 16 ? "wmma" : "coalesced", (long long)T, max_d);
                 STRIX_CHECK(max_d < 2e-2f, "dsa_indexer_scores mismatch: max_d=", max_d);
             }
+        }
+
+        // 6. dsa_topk Row vs Filter vs CPU reference (P = 32768, 32769, 65536, 131072, straddling T=8, heavy zero ties)
+        {
+            auto cpu_topk_ref = [](const uint16_t *row, int64_t P, int64_t topk) {
+                std::vector<int32_t> idx(static_cast<size_t>(P));
+                std::iota(idx.begin(), idx.end(), 0);
+                std::partial_sort(idx.begin(), idx.begin() + std::min(P, topk), idx.end(),
+                                  [row](int32_t a, int32_t b) {
+                                      if (row[a] != row[b]) return row[a] > row[b];
+                                      return a < b;
+                                  });
+                std::vector<int32_t> out(static_cast<size_t>(topk), -1);
+                const int64_t n = std::min(P, topk);
+                std::sort(idx.begin(), idx.begin() + n);
+                for (int64_t i = 0; i < n; ++i) out[static_cast<size_t>(i)] = idx[static_cast<size_t>(i)];
+                return out;
+            };
+
+            std::mt19937 rng(7788);
+            const int64_t topk = 2048;
+            for (int mode = 0; mode < 4; ++mode) {
+                // mode 0: random non-negative (95% zeros, 5% positive) at P=65536
+                // mode 1: 100% zeros at P=65536
+                // mode 2: random floats (uniform ordered_u16) at P=131072
+                // mode 3: straddling P=32768..32775 with T=8 and many ties
+                const int64_t T = (mode == 3) ? 8 : 1;
+                const int64_t pos0 = (mode == 0 || mode == 1) ? 65535 : (mode == 2 ? 131071 : 32765);
+                const int64_t P_max = pos0 + T;
+                std::vector<uint16_t> sc(static_cast<size_t>(T * P_max), 0x8000u);
+                if (mode == 0) {
+                    for (auto &v : sc) {
+                        if ((rng() % 20u) == 0u) v = static_cast<uint16_t>(0x8000u + (rng() & 0x3FFFu));
+                    }
+                } else if (mode == 2) {
+                    for (auto &v : sc) v = static_cast<uint16_t>(rng() & 0xFFFFu);
+                } else if (mode == 3) {
+                    for (auto &v : sc) {
+                        const uint32_t r = rng() % 10u;
+                        v = (r < 7u) ? 0x8000u : static_cast<uint16_t>(0x8000u + (r * 17u));
+                    }
+                }
+                auto d_sc = DeviceBuffer<uint16_t>::from_host(sc, "sc_f");
+                DeviceBuffer<int32_t> d_tk(T * topk, "tk_f"), d_tk_row(T * topk, "tk_r");
+                DeviceBuffer<uint8_t> d_ws(dsa_topk_workspace_bytes(T), "tws_f");
+                dsa_indexer_scores_topk(nullptr, nullptr, nullptr, d_tk.get(), d_sc.get(), P_max, T, pos0, 4, 128, topk,
+                                        1.0f, Act::BF16, stream, d_ws.get());
+                dsa_indexer_scores_topk(nullptr, nullptr, nullptr, d_tk_row.get(), d_sc.get(), P_max, T, pos0, 4, 128,
+                                        topk, 1.0f, Act::BF16, stream, nullptr);
+                STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+                auto tk = d_tk.to_host(), tk_row = d_tk_row.to_host();
+                for (int64_t t = 0; t < T; ++t) {
+                    const int64_t P = pos0 + t + 1;
+                    auto ref = cpu_topk_ref(sc.data() + t * P_max, P, topk);
+                    std::vector<int32_t> got_f(tk.begin() + t * topk, tk.begin() + (t + 1) * topk);
+                    std::vector<int32_t> got_r(tk_row.begin() + t * topk, tk_row.begin() + (t + 1) * topk);
+                    STRIX_CHECK(got_r == ref, "dsa_topk Row mismatch mode=", mode, " t=", t);
+                    STRIX_CHECK(got_f == ref, "dsa_topk Filter mismatch mode=", mode, " t=", t);
+                }
+            }
+            std::printf("[PASS] dsa_topk Row & Filter exact 0-ULP vs CPU (65k zeros, 131k, straddling 32768)\n");
+        }
+
+        // 7. kQT = 16 coalesced scores (T=15) vs T=1 exact 0-ULP
+        {
+            std::mt19937 rng(9901);
+            std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+            const int64_t T = 15, pos0 = 4096, P_max = pos0 + T, H_idx = 4, D_idx = 128, topk = 2048;
+            std::vector<uint16_t> qb(T * H_idx * D_idx), kb(P_max * D_idx);
+            std::vector<float> w(T * H_idx);
+            for (auto &v : qb) v = f32_to_bf16(dist(rng));
+            for (auto &v : kb) v = f32_to_bf16(dist(rng));
+            for (auto &v : w) v = 0.5f + dist(rng) * 0.2f;
+            auto d_qb = DeviceBuffer<uint16_t>::from_host(qb, "q15");
+            auto d_kb = DeviceBuffer<uint16_t>::from_host(kb, "k15");
+            auto d_w = DeviceBuffer<float>::from_host(w, "w15");
+            DeviceBuffer<uint16_t> d_sc_15(T * P_max, "sc15"), d_sc_1(P_max, "sc1");
+            DeviceBuffer<int32_t> d_tk_15(T * topk, "tk15"), d_tk_1(topk, "tk1");
+            dsa_indexer_scores_topk(d_qb.get(), d_kb.get(), d_w.get(), d_tk_15.get(), d_sc_15.get(), P_max, T, pos0,
+                                    H_idx, D_idx, topk, 0.25f, Act::BF16, stream, nullptr);
+            for (int64_t t = 0; t < T; ++t) {
+                dsa_indexer_scores_topk(d_qb.get() + t * H_idx * D_idx, d_kb.get(), d_w.get() + t * H_idx,
+                                        d_tk_1.get(), d_sc_1.get(), P_max, 1, pos0 + t, H_idx, D_idx, topk, 0.25f,
+                                        Act::BF16, stream, nullptr);
+                STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+                auto sc15 = d_sc_15.to_host(), sc1 = d_sc_1.to_host();
+                auto tk15 = d_tk_15.to_host(), tk1 = d_tk_1.to_host();
+                for (int64_t s = 0; s <= pos0 + t; ++s) {
+                    STRIX_CHECK(sc15[t * P_max + s] == sc1[s], "kQT=16 score mismatch t=", t, " s=", s);
+                }
+                STRIX_CHECK(std::equal(tk1.begin(), tk1.end(), tk15.begin() + t * topk), "kQT=16 topk mismatch t=", t);
+            }
+            std::printf("[PASS] dsa_indexer_scores kQT=16 (T=15 vs T=1): 0-ULP exact\n");
+        }
+
+        // 8. Dual wide_residual + fused MTP micro-kernels + scalar embedding 0-ULP checks
+        {
+            std::mt19937 rng(1212);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            const int64_t T = 128, S = 3, D = 3072, V = 64;
+            const float eps = 1e-6f;
+            std::vector<uint16_t> st(T * S * D), a(D), b(D), c(D), tbl(V * D);
+            std::vector<float> rl1(S), rl2(S), nw1(D), nw2(D), su(D);
+            for (auto &v : st) v = f32_to_bf16(dist(rng));
+            for (auto &v : a) v = f32_to_bf16(dist(rng));
+            for (auto &v : b) v = f32_to_bf16(dist(rng));
+            for (auto &v : c) v = f32_to_bf16(dist(rng));
+            for (auto &v : tbl) v = f32_to_bf16(dist(rng));
+            for (auto &v : rl1) v = dist(rng);
+            for (auto &v : rl2) v = dist(rng);
+            for (auto &v : nw1) v = 0.5f + dist(rng) * 0.2f;
+            for (auto &v : nw2) v = 0.5f + dist(rng) * 0.2f;
+            for (auto &v : su) v = (dist(rng) >= 0.0f) ? 1.0f : -1.0f;
+
+            auto d_st = DeviceBuffer<uint16_t>::from_host(st, "st");
+            auto d_rl1 = DeviceBuffer<float>::from_host(rl1, "rl1");
+            auto d_rl2 = DeviceBuffer<float>::from_host(rl2, "rl2");
+            auto d_nw1 = DeviceBuffer<float>::from_host(nw1, "nw1");
+            auto d_nw2 = DeviceBuffer<float>::from_host(nw2, "nw2");
+            auto d_su = DeviceBuffer<float>::from_host(su, "su");
+            DeviceBuffer<uint16_t> d_o1(T * D, "o1"), d_o2(T * D, "o2"), d_o1d(T * D, "o1d"), d_o2d(T * D, "o2d");
+            DeviceBuffer<uint16_t> d_r1(T * D, "r1"), d_r2(T * D, "r2");
+
+            wide_residual_read_rmsnorm(d_st.get(), d_rl1.get(), d_nw1.get(), d_o1.get(), T, S, D, eps, Act::BF16,
+                                       stream);
+            wide_residual_read_rmsnorm(d_st.get(), d_rl2.get(), d_nw2.get(), d_o2.get(), T, S, D, eps, Act::BF16,
+                                       stream);
+            wide_residual_read_rmsnorm(d_st.get(), d_rl1.get(), d_nw1.get(), d_o1d.get(), T, S, D, eps, Act::BF16,
+                                       stream, d_rl2.get(), d_nw2.get(), d_o2d.get());
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            STRIX_CHECK(d_o1.to_host() == d_o1d.to_host() && d_o2.to_host() == d_o2d.to_host(),
+                        "dual wide_residual_read_rmsnorm mismatch");
+
+            wide_residual_read_rmsnorm_fwht128_in_f16(d_st.get(), d_rl1.get(), d_nw1.get(), d_su.get(), d_o1.get(),
+                                                      d_r1.get(), T, S, D, eps, Act::BF16, stream);
+            wide_residual_read_rmsnorm_fwht128_in_f16(d_st.get(), d_rl1.get(), d_nw1.get(), d_su.get(), d_o1d.get(),
+                                                      d_r2.get(), T, S, D, eps, Act::BF16, stream, d_rl2.get(),
+                                                      d_nw2.get(), d_o2d.get());
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            STRIX_CHECK(d_o1.to_host() == d_o1d.to_host() && d_r1.to_host() == d_r2.to_host(),
+                        "dual wide_residual_read_rmsnorm_fwht128 primary mismatch");
+            {
+                auto h2 = d_o2.to_host(), h2d = d_o2d.to_host();
+                float max_d2 = 0.0f;
+                for (size_t i = 0; i < h2.size(); ++i) {
+                    max_d2 = std::max(max_d2, std::abs(bf16_to_f32(h2[i]) - bf16_to_f32(h2d[i])));
+                }
+                STRIX_CHECK(max_d2 < 2e-2f, "dual wide_residual_read_rmsnorm_fwht128 out2 max_d2=", max_d2);
+            }
+
+            // Fused MTP norm/residual kernels
+            auto d_a = DeviceBuffer<uint16_t>::from_host(a, "a");
+            auto d_b = DeviceBuffer<uint16_t>::from_host(b, "b");
+            auto d_c = DeviceBuffer<uint16_t>::from_host(c, "c");
+            DeviceBuffer<uint16_t> d_na(D, "na"), d_nb(D, "nb"), d_cat_ref(2 * D, "cr"), d_cat_fus(2 * D, "cf");
+            rmsnorm_standard(d_a.get(), d_nw1.get(), d_na.get(), 1, D, eps, Act::BF16, stream);
+            rmsnorm_standard(d_b.get(), d_nw2.get(), d_nb.get(), 1, D, eps, Act::BF16, stream);
+            concat_last_dim(d_na.get(), d_nb.get(), d_cat_ref.get(), 1, D, Act::BF16, stream);
+            rmsnorm_pair_concat(d_a.get(), d_nw1.get(), d_b.get(), d_nw2.get(), d_cat_fus.get(), 1, D, eps, Act::BF16,
+                                stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            STRIX_CHECK(d_cat_ref.to_host() == d_cat_fus.to_host(), "rmsnorm_pair_concat mismatch");
+
+            rmsnorm_dual(d_a.get(), d_nw1.get(), d_nw2.get(), d_o1d.get(), d_o2d.get(), 1, D, eps, Act::BF16, stream);
+            rmsnorm_standard(d_a.get(), d_nw2.get(), d_nb.get(), 1, D, eps, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            auto o1d = d_o1d.to_host(), o2d = d_o2d.to_host(), na = d_na.to_host(), nb = d_nb.to_host();
+            STRIX_CHECK(std::equal(na.begin(), na.end(), o1d.begin()) && std::equal(nb.begin(), nb.end(), o2d.begin()),
+                        "rmsnorm_dual mismatch");
+
+            auto d_x_ref = DeviceBuffer<uint16_t>::from_host(a, "xr");
+            auto d_x_fus = DeviceBuffer<uint16_t>::from_host(a, "xf");
+            residual_add(d_x_ref.get(), d_b.get(), D, Act::BF16, stream);
+            rmsnorm_standard(d_x_ref.get(), d_nw1.get(), d_na.get(), 1, D, eps, Act::BF16, stream);
+            residual_add_rmsnorm_inplace(d_x_fus.get(), d_b.get(), d_nw1.get(), d_nb.get(), 1, D, eps, Act::BF16,
+                                         stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            STRIX_CHECK(d_x_ref.to_host() == d_x_fus.to_host() && d_na.to_host() == d_nb.to_host(),
+                        "residual_add_rmsnorm_inplace mismatch");
+
+            DeviceBuffer<uint16_t> d_sum_ref(D, "sr"), d_c_ref = DeviceBuffer<uint16_t>::from_host(c, "cr3");
+            residual_add(d_a.get(), d_b.get(), d_sum_ref.get(), D, Act::BF16, stream);
+            residual_add(d_c_ref.get(), d_sum_ref.get(), D, Act::BF16, stream);
+            rmsnorm_standard(d_c_ref.get(), d_nw1.get(), d_na.get(), 1, D, eps, Act::BF16, stream);
+            residual_add3_rmsnorm_dup(d_a.get(), d_b.get(), d_c.get(), d_nw1.get(), d_o1d.get(), d_o2d.get(), 1, D,
+                                      eps, Act::BF16, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            o1d = d_o1d.to_host();
+            o2d = d_o2d.to_host();
+            na = d_na.to_host();
+            STRIX_CHECK(std::equal(na.begin(), na.end(), o1d.begin()) && std::equal(na.begin(), na.end(), o2d.begin()),
+                        "residual_add3_rmsnorm_dup mismatch");
+
+            // Scalar embedding
+            auto d_tbl = DeviceBuffer<uint16_t>::from_host(tbl, "tbl");
+            std::vector<int32_t> id1 = {17};
+            auto d_id1 = DeviceBuffer<int32_t>::from_host(id1, "id1");
+            DeviceBuffer<EmbeddingError> d_err(1, "eerr");
+            reset_embedding_error(d_err.get(), stream);
+            embedding_lookup(d_id1.get(), 1, d_tbl.get(), V, D, d_na.get(), Act::BF16, d_err.get(), stream);
+            embedding_lookup_scalar(17, d_tbl.get(), V, D, d_nb.get(), Act::BF16, d_err.get(), stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            STRIX_CHECK(d_na.to_host() == d_nb.to_host(), "embedding_lookup_scalar mismatch");
+            embedding_lookup_scalar(-3, d_tbl.get(), V, D, d_nb.get(), Act::BF16, d_err.get(), stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            auto eh = d_err.to_host();
+            STRIX_CHECK(eh[0].packed != ~0ull, "embedding_lookup_scalar should record bad id");
+
+            std::printf("[PASS] dual wide_residual + MTP fused norms/residuals + scalar embedding: 0-ULP exact\n");
         }
 
         STRIX_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");

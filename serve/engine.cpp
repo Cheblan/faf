@@ -1927,6 +1927,13 @@ void Engine::run(Job &job, Slot &sl) {
                 const float sv = use_arbiter_timing ? arbiter_->scale_verify() : 1.0f;
                 const float sd = use_arbiter_timing ? arbiter_->scale_draft() : 1.0f;
                 const float draft_step_ms = (mtp_cfg.hw_profile.draft_step_ms > 0.0f) ? mtp_cfg.hw_profile.draft_step_ms : (sl.be ? sl.be->mtp_draft_step_ms() : kDefaultMtpDraftStepMs);
+                const int64_t cur_pos = sl.be ? sl.be->pos() : 0;
+                const float pos_draft_extra = sl.be ? sl.be->mtp_draft_extra_ms(cur_pos) : 0.0f;
+                const float eff_draft_step_ms = draft_step_ms + pos_draft_extra;
+                const auto verify_cost_at = [&](int64_t rows, bool solo) {
+                    return mtp_cfg.hw_profile.get_verify_cost(rows, solo) +
+                           (sl.be ? sl.be->mtp_verify_extra_ms(cur_pos, rows) : 0.0f);
+                };
 
                 // Suffix draft (SuffixDecoding's hybrid, arXiv 2411.04975): the continuation of the context's longest
                 // earlier repeat. Verified instead of the head's chain when the head's first draft agrees with its first
@@ -1935,8 +1942,8 @@ void Engine::run(Job &job, Slot &sl) {
                 // The head's step-0 draft is the agreement check, so a suffix round costs one draft step and one verify.
                 if (suffix_on && !head_rate.started())
                     head_rate.start(0.85 * (double)(draft_max + 1),
-                                    (double)mtp_cfg.hw_profile.get_verify_cost(draft_max + 1, true) +
-                                        (double)draft_max * (double)draft_step_ms);
+                                    (double)verify_cost_at(draft_max + 1, true) +
+                                        (double)draft_max * (double)eff_draft_step_ms);
                 int64_t sfx_k = 0;  // suffix tokens to verify on agreement (0: no suffix draft this step)
                 int sfx_cls = 0;        // what proposed the chain (SuffixAcceptance's classes)
                 uint32_t sfx_lines = 0;  // bit i: chain position i starts a line
@@ -1970,7 +1977,7 @@ void Engine::run(Job &job, Slot &sl) {
                     sfx_k = SuffixAcceptance::best_len(
                         p, (int64_t)sfx.size(),
                         [&](int64_t rows) {
-                            return mtp_cfg.hw_profile.get_verify_cost(rows, true) + draft_step_ms;
+                            return verify_cost_at(rows, true) + eff_draft_step_ms;
                         },
                         &r_sfx);
                     sfx_worth = r_sfx > head_rate.rate();
@@ -2024,10 +2031,10 @@ void Engine::run(Job &job, Slot &sl) {
                     const int m = (n_dec > 1) ? arbiter_->active_drafting_count() : 1;
                     const int64_t pending_rows = (n_dec > 1) ? arbiter_->pending_verify_rows() : 0;
                     const int64_t M_curr = pending_rows + (int64_t)m * (k_curr + 1);
-                    const float v_curr = mtp_cfg.hw_profile.get_verify_cost(M_curr, is_solo);
-                    const float v_next = mtp_cfg.hw_profile.get_verify_cost(M_curr + m, is_solo);
+                    const float v_curr = verify_cost_at(M_curr, is_solo);
+                    const float v_next = verify_cost_at(M_curr + m, is_solo);
                     const float delta_verify = ((v_next - v_curr) / (float)m) * sv;
-                    const float c_draft = mtp_cfg.hw_profile.get_draft_cost(m, (int)slots_.size()) * sd;
+                    const float c_draft = (mtp_cfg.hw_profile.get_draft_cost(m, (int)slots_.size()) + pos_draft_extra) * sd;
                     const float delta_T = (c_draft / (float)m) + delta_verify;
 
                     // Stage 1: Pre-draft check (Cost mode only)
@@ -2322,7 +2329,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                         const float decay = mtp_cfg.ema_decay;
                         const float round_T =
-                            mtp_cfg.hw_profile.get_verify_cost(k + 1, true) + (float)k * draft_step_ms;
+                            verify_cost_at(k + 1, true) + (float)k * eff_draft_step_ms;
                         const float round_E = 1.0f + (float)acc;
                         ema_T = (1.0f - decay) * ema_T + decay * round_T;
                         ema_E = (1.0f - decay) * ema_E + decay * round_E;

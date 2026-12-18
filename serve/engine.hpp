@@ -126,6 +126,10 @@ public:
     virtual bool has_mtp() const { return false; }
     // Latency of one MTP draft step in milliseconds (used by Cost-gate)
     virtual float mtp_draft_step_ms() const { return 2.16f; }
+    // Extra latency (ms) of one MTP draft step at sequence position `pos` (e.g. DSA indexer at pos > dsa_topk).
+    virtual float mtp_draft_extra_ms(int64_t pos) const { (void)pos; return 0.0f; }
+    // Extra latency (ms) of a verify pass of `rows` tokens at sequence position `pos`.
+    virtual float mtp_verify_extra_ms(int64_t pos, int64_t rows) const { (void)pos; (void)rows; return 0.0f; }
     // The MTP head's logits for the token after token_id (step 0: token_id is the last sampled token; step > 0:
     // chained, token_id is step - 1's draft - Qwen4ExpSession::forward_mtp).
     virtual std::vector<float> forward_mtp(int32_t token_id, int64_t step) {

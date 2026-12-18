@@ -28,37 +28,55 @@ __device__ __forceinline__ float block_sum_256(float v, float *smem) {
     if (wid == 0) tot = wave32_sum(tot);
     if (threadIdx.x == 0) smem[0] = tot;
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
-template <typename T>
+template <typename T, bool kDual>
 __launch_bounds__(256) STRIX_CUMODE __global__
 void wide_residual_read_rmsnorm_kernel(const T *__restrict__ streams, const float *__restrict__ read_logit,
                                        const float *__restrict__ norm_w, T *__restrict__ out, int64_t T_len, int64_t S,
-                                       int64_t D, float eps) {
+                                       int64_t D, float eps, const float *__restrict__ read_logit2,
+                                       const float *__restrict__ norm_w2, T *__restrict__ out2) {
     __shared__ float smem[8];
+    __shared__ float smem2[8];
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
 
     if constexpr (sizeof(T) == 2) {
         if (S <= 4 && D <= 4096 && (D % 8) == 0) {
             __shared__ float s_f[4];
-            if (threadIdx.x < S) s_f[threadIdx.x] = as_stored<T>(sigmoid_f32(read_logit[threadIdx.x]));
+            __shared__ float s_f2[4];
+            if (threadIdx.x < S) {
+                s_f[threadIdx.x] = as_stored<T>(sigmoid_f32(read_logit[threadIdx.x]));
+                if constexpr (kDual) s_f2[threadIdx.x] = as_stored<T>(sigmoid_f32(read_logit2[threadIdx.x]));
+            }
             __syncthreads();
             float mr_buf[16];
+            float mr_buf2[kDual ? 16 : 1];
             float sq_sum = 0.0f;
+            float sq_sum2 = 0.0f;
             int n_blk = 0;
             for (int64_t d8 = threadIdx.x; d8 < (D / 8); d8 += blockDim.x) {
                 const int64_t d = d8 * 8;
                 float mix[8] = {};
+                float mix2[kDual ? 8 : 1] = {};
                 for (int64_t s = 0; s < S; ++s) {
                     const float fs = s_f[s];
+                    const float fs2 = kDual ? s_f2[s] : 0.0f;
                     const uint4 u = *reinterpret_cast<const uint4 *>(streams + (t * S + s) * D + d);
                     const uint32_t w[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        mix[i * 2 + 0] += fs * __uint_as_float(w[i] << 16);
-                        mix[i * 2 + 1] += fs * __uint_as_float(w[i] & 0xFFFF0000u);
+                        const float v0 = __uint_as_float(w[i] << 16);
+                        const float v1 = __uint_as_float(w[i] & 0xFFFF0000u);
+                        mix[i * 2 + 0] += fs * v0;
+                        mix[i * 2 + 1] += fs * v1;
+                        if constexpr (kDual) {
+                            mix2[i * 2 + 0] += fs2 * v0;
+                            mix2[i * 2 + 1] += fs2 * v1;
+                        }
                     }
                 }
 #pragma unroll
@@ -66,11 +84,17 @@ void wide_residual_read_rmsnorm_kernel(const T *__restrict__ streams, const floa
                     const float mr = as_stored<T>(mix[i]);
                     mr_buf[n_blk * 8 + i] = mr;
                     sq_sum += mr * mr;
+                    if constexpr (kDual) {
+                        const float mr2 = as_stored<T>(mix2[i]);
+                        mr_buf2[n_blk * 8 + i] = mr2;
+                        sq_sum2 += mr2 * mr2;
+                    }
                 }
                 ++n_blk;
             }
             const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
             const float inv = rsqrtf(mean_sq + eps);
+            const float inv2 = kDual ? rsqrtf(block_sum_256(sq_sum2, smem2) / static_cast<float>(D) + eps) : 0.0f;
 
             int idx_b = 0;
             for (int64_t d8 = threadIdx.x; d8 < (D / 8); d8 += blockDim.x) {
@@ -86,6 +110,20 @@ void wide_residual_read_rmsnorm_kernel(const T *__restrict__ streams, const floa
                     out_w[i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
                 }
                 *reinterpret_cast<uint4 *>(out + t * D + d) = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+                if constexpr (kDual) {
+                    const float4 nw2_0 = *reinterpret_cast<const float4 *>(norm_w2 + d);
+                    const float4 nw2_1 = *reinterpret_cast<const float4 *>(norm_w2 + d + 4);
+                    const float nw2[8] = {nw2_0.x, nw2_0.y, nw2_0.z, nw2_0.w, nw2_1.x, nw2_1.y, nw2_1.z, nw2_1.w};
+                    uint32_t out_w2[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint16_t b0 = f32_to_bf16_bits(mr_buf2[idx_b * 8 + i * 2 + 0] * inv2 * nw2[i * 2 + 0]);
+                        const uint16_t b1 = f32_to_bf16_bits(mr_buf2[idx_b * 8 + i * 2 + 1] * inv2 * nw2[i * 2 + 1]);
+                        out_w2[i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                    }
+                    *reinterpret_cast<uint4 *>(out2 + t * D + d) =
+                        make_uint4(out_w2[0], out_w2[1], out_w2[2], out_w2[3]);
+                }
                 ++idx_b;
             }
             return;
@@ -93,52 +131,90 @@ void wide_residual_read_rmsnorm_kernel(const T *__restrict__ streams, const floa
     }
     if (S <= 4 && D <= 4096) {
         float f[4];
+        float f2[kDual ? 4 : 1];
         for (int64_t s = 0; s < S; ++s) {
             f[s] = as_stored<T>(sigmoid_f32(read_logit[s]));
+            if constexpr (kDual) f2[s] = as_stored<T>(sigmoid_f32(read_logit2[s]));
         }
         float mr_buf[16];
+        float mr_buf2[kDual ? 16 : 1];
         float sq_sum = 0.0f;
+        float sq_sum2 = 0.0f;
         int n_elem = 0;
         for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
             float mix = 0.0f;
+            float mix2 = 0.0f;
             for (int64_t s = 0; s < S; ++s) {
-                mix += f[s] * load(streams, (t * S + s) * D + d);
+                const float sv = load(streams, (t * S + s) * D + d);
+                mix += f[s] * sv;
+                if constexpr (kDual) mix2 += f2[s] * sv;
             }
             const float mr = as_stored<T>(mix);
-            mr_buf[n_elem++] = mr;
+            mr_buf[n_elem] = mr;
             sq_sum += mr * mr;
+            if constexpr (kDual) {
+                const float mr2 = as_stored<T>(mix2);
+                mr_buf2[n_elem] = mr2;
+                sq_sum2 += mr2 * mr2;
+            }
+            ++n_elem;
         }
         const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
         const float inv = rsqrtf(mean_sq + eps);
+        const float inv2 = kDual ? rsqrtf(block_sum_256(sq_sum2, smem2) / static_cast<float>(D) + eps) : 0.0f;
 
         int idx = 0;
         for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
-            store(out, t * D + d, mr_buf[idx++] * inv * norm_w[d]);
+            store(out, t * D + d, mr_buf[idx] * inv * norm_w[d]);
+            if constexpr (kDual) store(out2, t * D + d, mr_buf2[idx] * inv2 * norm_w2[d]);
+            ++idx;
         }
         return;
     }
 
     float sq_sum = 0.0f;
+    float sq_sum2 = 0.0f;
     for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
         float mix = 0.0f;
+        float mix2 = 0.0f;
         for (int64_t s = 0; s < S; ++s) {
+            const float sv = load(streams, (t * S + s) * D + d);
             const float f = as_stored<T>(sigmoid_f32(read_logit[s]));
-            mix += f * load(streams, (t * S + s) * D + d);
+            mix += f * sv;
+            if constexpr (kDual) {
+                const float f2 = as_stored<T>(sigmoid_f32(read_logit2[s]));
+                mix2 += f2 * sv;
+            }
         }
         const float mr = as_stored<T>(mix);
         sq_sum += mr * mr;
+        if constexpr (kDual) {
+            const float mr2 = as_stored<T>(mix2);
+            sq_sum2 += mr2 * mr2;
+        }
     }
     const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
     const float inv = rsqrtf(mean_sq + eps);
+    const float inv2 = kDual ? rsqrtf(block_sum_256(sq_sum2, smem2) / static_cast<float>(D) + eps) : 0.0f;
 
     for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
         float mix = 0.0f;
+        float mix2 = 0.0f;
         for (int64_t s = 0; s < S; ++s) {
+            const float sv = load(streams, (t * S + s) * D + d);
             const float f = as_stored<T>(sigmoid_f32(read_logit[s]));
-            mix += f * load(streams, (t * S + s) * D + d);
+            mix += f * sv;
+            if constexpr (kDual) {
+                const float f2 = as_stored<T>(sigmoid_f32(read_logit2[s]));
+                mix2 += f2 * sv;
+            }
         }
         const float mr = as_stored<T>(mix);
         store(out, t * D + d, mr * inv * norm_w[d]);
+        if constexpr (kDual) {
+            const float mr2 = as_stored<T>(mix2);
+            store(out2, t * D + d, mr2 * inv2 * norm_w2[d]);
+        }
     }
 }
 
@@ -221,14 +297,17 @@ void wide_residual_write_kernel(T *__restrict__ streams, const T *__restrict__ u
     }
 }
 
-template <typename T>
+template <typename T, bool kDual>
 __launch_bounds__(256) STRIX_CUMODE __global__
 void wide_residual_read_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ streams,
                                                       const float *__restrict__ read_logit,
                                                       const float *__restrict__ norm_w, const float *__restrict__ su,
                                                       T *__restrict__ out_act, uint16_t *__restrict__ out_rot_f16,
-                                                      int64_t T_len, int64_t S, int64_t D, float eps) {
+                                                      int64_t T_len, int64_t S, int64_t D, float eps,
+                                                      const float *__restrict__ read_logit2,
+                                                      const float *__restrict__ norm_w2, T *__restrict__ out_act2) {
     __shared__ float smem[8];
+    __shared__ float smem2[8];
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
 
@@ -237,30 +316,43 @@ void wide_residual_read_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ stre
     const int64_t n_blk = D >> 7;
 
     float f[4];
+    float f2[kDual ? 4 : 1];
     for (int64_t s = 0; s < S; ++s) {
         f[s] = as_stored<T>(sigmoid_f32(read_logit[s]));
+        if constexpr (kDual) f2[s] = as_stored<T>(sigmoid_f32(read_logit2[s]));
     }
 
     float mr[4][4];
+    float mr2[kDual ? 4 : 1][kDual ? 4 : 1];
     float sq_sum = 0.0f;
+    float sq_sum2 = 0.0f;
     int k = 0;
     for (int64_t b = wid; b < n_blk; b += 8) {
         const int64_t d_base = (b << 7) + (lane << 2);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float mix = 0.0f;
+            float mix2 = 0.0f;
             for (int64_t s = 0; s < S; ++s) {
-                mix += f[s] * load(streams, (t * S + s) * D + d_base + j);
+                const float sv = load(streams, (t * S + s) * D + d_base + j);
+                mix += f[s] * sv;
+                if constexpr (kDual) mix2 += f2[s] * sv;
             }
             const float mval = as_stored<T>(mix);
             mr[k][j] = mval;
             sq_sum += mval * mval;
+            if constexpr (kDual) {
+                const float mval2 = as_stored<T>(mix2);
+                mr2[k][j] = mval2;
+                sq_sum2 += mval2 * mval2;
+            }
         }
         ++k;
     }
 
     const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
     const float inv = rsqrtf(mean_sq + eps);
+    const float inv2 = kDual ? rsqrtf(block_sum_256(sq_sum2, smem2) / static_cast<float>(D) + eps) : 0.0f;
 
     k = 0;
     for (int64_t b = wid; b < n_blk; b += 8) {
@@ -274,6 +366,12 @@ void wide_residual_read_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ stre
             store(out_act, t * D + d_base + 1, v1);
             store(out_act, t * D + d_base + 2, v2);
             store(out_act, t * D + d_base + 3, v3);
+        }
+        if constexpr (kDual) {
+            store(out_act2, t * D + d_base + 0, mr2[k][0] * inv2 * norm_w2[d_base + 0]);
+            store(out_act2, t * D + d_base + 1, mr2[k][1] * inv2 * norm_w2[d_base + 1]);
+            store(out_act2, t * D + d_base + 2, mr2[k][2] * inv2 * norm_w2[d_base + 2]);
+            store(out_act2, t * D + d_base + 3, mr2[k][3] * inv2 * norm_w2[d_base + 3]);
         }
         v0 = as_stored<T>(v0);
         v1 = as_stored<T>(v1);
@@ -352,40 +450,79 @@ void fwht128_out_wide_residual_write_kernel(T *__restrict__ streams, const float
 }  // namespace
 
 void wide_residual_read_rmsnorm(const void *streams, const float *read_logit, const float *norm_w, void *out,
-                                int64_t T, int64_t S, int64_t D, float eps, Act act, hipStream_t stream) {
+                                int64_t T, int64_t S, int64_t D, float eps, Act act, hipStream_t stream,
+                                const float *read_logit2, const float *norm_w2, void *out2) {
     if (T <= 0) return;
     STRIX_CHECK(S >= 1 && D >= 1, "wide_residual_read_rmsnorm: invalid S/D");
+    const bool dual = (out2 != nullptr);
+    if (dual) STRIX_CHECK(read_logit2 != nullptr && norm_w2 != nullptr, "wide_residual_read_rmsnorm: dual null ptr");
     if (act == Act::BF16) {
-        hipLaunchKernelGGL(wide_residual_read_rmsnorm_kernel<uint16_t>, dim3((unsigned)T), dim3(256), 0, stream,
-                           static_cast<const uint16_t *>(streams), read_logit, norm_w, static_cast<uint16_t *>(out),
-                           T, S, D, eps);
+        if (dual) {
+            hipLaunchKernelGGL((wide_residual_read_rmsnorm_kernel<uint16_t, true>), dim3((unsigned)T), dim3(256), 0,
+                               stream, static_cast<const uint16_t *>(streams), read_logit, norm_w,
+                               static_cast<uint16_t *>(out), T, S, D, eps, read_logit2, norm_w2,
+                               static_cast<uint16_t *>(out2));
+        } else {
+            hipLaunchKernelGGL((wide_residual_read_rmsnorm_kernel<uint16_t, false>), dim3((unsigned)T), dim3(256), 0,
+                               stream, static_cast<const uint16_t *>(streams), read_logit, norm_w,
+                               static_cast<uint16_t *>(out), T, S, D, eps, nullptr, nullptr, nullptr);
+        }
     } else {
-        hipLaunchKernelGGL(wide_residual_read_rmsnorm_kernel<float>, dim3((unsigned)T), dim3(256), 0, stream,
-                           static_cast<const float *>(streams), read_logit, norm_w, static_cast<float *>(out),
-                           T, S, D, eps);
+        if (dual) {
+            hipLaunchKernelGGL((wide_residual_read_rmsnorm_kernel<float, true>), dim3((unsigned)T), dim3(256), 0,
+                               stream, static_cast<const float *>(streams), read_logit, norm_w,
+                               static_cast<float *>(out), T, S, D, eps, read_logit2, norm_w2,
+                               static_cast<float *>(out2));
+        } else {
+            hipLaunchKernelGGL((wide_residual_read_rmsnorm_kernel<float, false>), dim3((unsigned)T), dim3(256), 0,
+                               stream, static_cast<const float *>(streams), read_logit, norm_w,
+                               static_cast<float *>(out), T, S, D, eps, nullptr, nullptr, nullptr);
+        }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "wide_residual_read_rmsnorm launch");
 }
 
 void wide_residual_read_rmsnorm_fwht128_in_f16(const void *streams, const float *read_logit, const float *norm_w,
                                                const float *su, void *out_act, uint16_t *out_rot_f16, int64_t T,
-                                               int64_t S, int64_t D, float eps, Act act, hipStream_t stream) {
+                                               int64_t S, int64_t D, float eps, Act act, hipStream_t stream,
+                                               const float *read_logit2, const float *norm_w2, void *out_act2) {
     if (T <= 0) return;
     STRIX_CHECK(S >= 1 && D >= 1, "wide_residual_read_rmsnorm_fwht128_in_f16: invalid S/D");
+    const bool dual = (out_act2 != nullptr);
+    if (dual) {
+        STRIX_CHECK(read_logit2 != nullptr && norm_w2 != nullptr,
+                    "wide_residual_read_rmsnorm_fwht128_in_f16: dual null ptr");
+    }
     if (S <= 4 && (D % 128) == 0 && D <= 4096) {
         if (act == Act::BF16) {
-            hipLaunchKernelGGL(wide_residual_read_rmsnorm_fwht128_in_f16_kernel<uint16_t>, dim3((unsigned)T), dim3(256),
-                               0, stream, static_cast<const uint16_t *>(streams), read_logit, norm_w, su,
-                               static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps);
+            if (dual) {
+                hipLaunchKernelGGL((wide_residual_read_rmsnorm_fwht128_in_f16_kernel<uint16_t, true>), dim3((unsigned)T),
+                                   dim3(256), 0, stream, static_cast<const uint16_t *>(streams), read_logit, norm_w,
+                                   su, static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, read_logit2,
+                                   norm_w2, static_cast<uint16_t *>(out_act2));
+            } else {
+                hipLaunchKernelGGL((wide_residual_read_rmsnorm_fwht128_in_f16_kernel<uint16_t, false>),
+                                   dim3((unsigned)T), dim3(256), 0, stream, static_cast<const uint16_t *>(streams),
+                                   read_logit, norm_w, su, static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps,
+                                   nullptr, nullptr, nullptr);
+            }
         } else {
-            hipLaunchKernelGGL(wide_residual_read_rmsnorm_fwht128_in_f16_kernel<float>, dim3((unsigned)T), dim3(256), 0,
-                               stream, static_cast<const float *>(streams), read_logit, norm_w, su,
-                               static_cast<float *>(out_act), out_rot_f16, T, S, D, eps);
+            if (dual) {
+                hipLaunchKernelGGL((wide_residual_read_rmsnorm_fwht128_in_f16_kernel<float, true>), dim3((unsigned)T),
+                                   dim3(256), 0, stream, static_cast<const float *>(streams), read_logit, norm_w, su,
+                                   static_cast<float *>(out_act), out_rot_f16, T, S, D, eps, read_logit2, norm_w2,
+                                   static_cast<float *>(out_act2));
+            } else {
+                hipLaunchKernelGGL((wide_residual_read_rmsnorm_fwht128_in_f16_kernel<float, false>), dim3((unsigned)T),
+                                   dim3(256), 0, stream, static_cast<const float *>(streams), read_logit, norm_w, su,
+                                   static_cast<float *>(out_act), out_rot_f16, T, S, D, eps, nullptr, nullptr, nullptr);
+            }
         }
         STRIX_HIP_CHECK(hipGetLastError(), "wide_residual_read_rmsnorm_fwht128_in_f16 launch");
     } else {
         STRIX_CHECK(out_act != nullptr, "wide_residual_read_rmsnorm_fwht128_in_f16: fallback needs out_act");
-        wide_residual_read_rmsnorm(streams, read_logit, norm_w, out_act, T, S, D, eps, act, stream);
+        wide_residual_read_rmsnorm(streams, read_logit, norm_w, out_act, T, S, D, eps, act, stream, read_logit2,
+                                   norm_w2, out_act2);
         fwht128_in_f16(out_act, su, out_rot_f16, T, D, act, stream);
     }
 }
