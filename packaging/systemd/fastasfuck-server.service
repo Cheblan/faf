@@ -10,6 +10,8 @@ SupplementaryGroups=render video
 RuntimeDirectory=fastasfuck
 RuntimeDirectoryMode=0750
 StateDirectory=fastasfuck
+CacheDirectory=fastasfuck
+ProtectSystem=full
 LimitMEMLOCK=infinity
 LimitNOFILE=1048576
 Environment=HSA_DISABLE_COREDUMP_ON_EXCEPTION=1

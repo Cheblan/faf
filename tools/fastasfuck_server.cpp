@@ -41,6 +41,7 @@
 #include <memory>
 #include <sstream>
 #include <type_traits>
+#include <unistd.h>
 
 using namespace strix;
 
@@ -52,6 +53,51 @@ std::string models_dir() {
     const char *home = std::getenv("HOME");
     STRIX_CHECK(home && *home, "fastasfuck_server: neither STRIX_MODELS_DIR nor HOME is set");
     return std::string(home) + "/models/strix-infer";
+}
+
+std::string fallback_cache_dir() {
+    if (const char *cd = std::getenv("CACHE_DIRECTORY"); cd && *cd) {
+        // systemd may pass colon-separated directories; use the first.
+        std::string s(cd);
+        const size_t colon = s.find(':');
+        return colon != std::string::npos ? s.substr(0, colon) : s;
+    }
+    if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+        return std::string(xdg) + "/fastasfuck";
+    }
+    return {};
+}
+
+// Small per-model sidecar caches (.pca_r512.bin, mtp_calib_cache.json): read from next to weights.faf if present,
+// otherwise fall back to $CACHE_DIRECTORY (or $XDG_CACHE_HOME/fastasfuck) when the weights directory is read-only.
+std::string resolve_sidecar_cache_path(const std::string &weights, const std::string &primary_path,
+                                       const std::string &filename_suffix) {
+    if (access(primary_path.c_str(), R_OK) == 0) return primary_path;
+    const size_t slash = primary_path.rfind('/');
+    const std::string dir = (slash != std::string::npos) ? primary_path.substr(0, slash) : std::string(".");
+    if (access(dir.c_str(), W_OK | X_OK) == 0) return primary_path;
+    const std::string fb_dir = fallback_cache_dir();
+    if (fb_dir.empty()) {
+        slog(LogLevel::Warning,
+             "startup: cache dir '%s' is read-only and CACHE_DIRECTORY/XDG_CACHE_HOME is unset; %s will not persist",
+             dir.c_str(), filename_suffix.c_str());
+        return primary_path;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : weights) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char tag[32];
+    std::snprintf(tag, sizeof(tag), "%016llx", (unsigned long long)h);
+    std::error_code ec;
+    std::filesystem::create_directories(fb_dir, ec);
+    if (ec) {
+        slog(LogLevel::Warning, "startup: cannot create fallback cache dir '%s': %s", fb_dir.c_str(),
+             ec.message().c_str());
+        return primary_path;
+    }
+    return fb_dir + "/" + tag + "_" + filename_suffix;
 }
 
 // Sampling defaults from server configuration (--temperature, --top-p, --top-k).
@@ -169,8 +215,9 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
     std::string cache_path = settings.text("mtp-calib-cache-file");
     if (cache_path.empty() || cache_path == "off") {
         const size_t slash = weights.rfind('/');
-        cache_path = (slash != std::string::npos ? weights.substr(0, slash) : std::string(".")) +
-                     "/mtp_calib_cache.json";
+        const std::string primary = (slash != std::string::npos ? weights.substr(0, slash) : std::string(".")) +
+                                    "/mtp_calib_cache.json";
+        cache_path = resolve_sidecar_cache_path(weights, primary, "mtp_calib_cache.json");
     }
     std::optional<MtpCalibratedProfile> cached_prof;
     if (settings.on("mtp-calib-cache")) cached_prof = load_cached_profile(cache_path, fp);
@@ -670,9 +717,10 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
             static_cast<int>(GroupedMinTokens));
         std::string pca_dir = weights;
         const size_t pca_slash = pca_dir.rfind('/');
-        const std::string pca_cache_path =
+        const std::string pca_primary =
             (pca_slash != std::string::npos ? pca_dir.substr(0, pca_slash) : std::string(".")) +
             "/draft2s_pca_r512.bin";
+        const std::string pca_cache_path = resolve_sidecar_cache_path(weights, pca_primary, "draft2s_pca_r512.bin");
         std::vector<uint16_t> e_bf16;
         const bool pca_hit = load_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
         if (!pca_hit) {
@@ -1060,7 +1108,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         int64_t pca_mt = 0;
         const std::string pca_fp = compute_weights_fingerprint(
             weights, cfg.model_id, 8, cal_tag, "exact", &pca_h, &pca_fs, &pca_mt, 8);
-        const std::string pca_cache_path = weights + ".pca_r512.bin";
+        const std::string pca_cache_path =
+            resolve_sidecar_cache_path(weights, weights + ".pca_r512.bin", "pca_r512.bin");
         std::vector<uint16_t> e_bf16;
         const bool pca_hit = load_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
         if (!pca_hit) {
