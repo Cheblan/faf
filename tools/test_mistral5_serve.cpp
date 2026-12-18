@@ -5,6 +5,7 @@
 #include "serve/engine.hpp"
 #include "serve/json.hpp"
 #include "serve/mistral5_backend.hpp"
+#include "serve/openai.hpp"
 #include "serve/output_parser.hpp"
 #include "serve/tokenizer.hpp"
 #include "serve/vision_preprocess.hpp"
@@ -290,6 +291,71 @@ int main(int argc, char **argv) {
             STRIX_CHECK(plan.pos3.size() == exp_ids.size() * 3, "plan.pos3 size mismatch");
             STRIX_CHECK(plan.cache_prompt.size() == exp_ids.size(), "plan.cache_prompt size mismatch");
             std::printf("[PASS] Pixtral Tekken template + expand_image_pads_pixtral + plan_vision_prompt\n");
+        }
+
+        // 7. Mistral5 reasoning_effort mapping + [TOOL_CALLS] rehearsal inside [THINK] + stray [/THINK]
+        {
+            struct EffortCase {
+                const char *in;
+                const char *want_effort;
+                bool want_think_off;
+            };
+            const EffortCase cases[] = {
+                {"low", "low", false},     {"minimal", "low", false}, {"medium", "high", false},
+                {"high", "high", false},   {"xhigh", "max", false},   {"max", "max", false},
+                {"off", "", true},         {"none", "", true},
+            };
+            for (const auto &c : cases) {
+                const json::Value body = json::Value::parse(
+                    std::string(R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":")") + c.in +
+                    "\"}");
+                const ChatRequest cr = parse_chat_request(body, SamplingParams{}, false, ChatTemplate::Mistral5);
+                if (c.want_think_off) {
+                    STRIX_CHECK(cr.template_options.enable_thinking.has_value() &&
+                                    !*cr.template_options.enable_thinking,
+                                "expected enable_thinking=false for ", c.in);
+                } else {
+                    STRIX_CHECK(cr.template_options.reasoning_effort.has_value() &&
+                                    *cr.template_options.reasoning_effort == c.want_effort,
+                                "reasoning_effort(", c.in, ") mismatch");
+                }
+            }
+
+            OutputParser::Config cfg;
+            cfg.thinking = false;
+            cfg.literal_tags = false;
+            OutputParser parser(tok, cfg);
+            std::vector<OutputEvent> evs;
+            for (int32_t id : tok.encode("[THINK]plan\n[TOOL_CALLS]read[ARGS]{\"p\":1} no, fix[/THINK][TOOL_CALLS]read[ARGS]{\"p\":2}")) {
+                parser.feed(id, evs);
+            }
+            parser.finish(evs);
+            {
+                OutputParser p_stray(tok, cfg);
+                std::vector<OutputEvent> ev_stray;
+                for (int32_t id : tok.encode("[THINK]ok[/THINK][/THINK]")) p_stray.feed(id, ev_stray);
+                p_stray.finish(ev_stray);
+                for (const auto &e : ev_stray) {
+                    STRIX_CHECK(e.kind != OutputEvent::Kind::Content || e.text.empty(),
+                                "stray [/THINK] leaked into content: ", e.text);
+                }
+            }
+            std::string reason, content;
+            int calls = 0;
+            for (const auto &e : evs) {
+                if (e.kind == OutputEvent::Kind::Reasoning) reason += e.text;
+                if (e.kind == OutputEvent::Kind::Content) content += e.text;
+                if (e.kind == OutputEvent::Kind::ToolCall) {
+                    ++calls;
+                    STRIX_CHECK(e.call.name == "read" && e.call.arguments.dump() == "{\"p\":2}",
+                                "unexpected tool call: ", e.call.name, " ", e.call.arguments.dump());
+                }
+            }
+            STRIX_CHECK(content.empty(), "leaked content from [THINK]/stray [/THINK]: ", content);
+            STRIX_CHECK(reason.find("[TOOL_CALLS]") != std::string::npos,
+                        "rehearsed [TOOL_CALLS] should stay in reasoning");
+            STRIX_CHECK(calls == 1, "expected 1 tool call, got ", calls);
+            std::printf("[PASS] Mistral5 reasoning_effort mapping + [TOOL_CALLS]/[/THINK] leak guard\n");
         }
 
         std::printf("ALL MISTRAL 5 SERVE TESTS PASSED!\n");

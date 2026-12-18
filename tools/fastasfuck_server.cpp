@@ -1140,7 +1140,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     eng_opts.think_end_guard = settings.on("think-end-guard");
     eng_opts.text_end_guard = settings.on("text-end-guard");
     eng_opts.literal_tags = false;
-    eng_opts.think_close_on_call = settings.on("think-close-on-call");
+    eng_opts.think_close_on_call = false;  // Mistral 5 can rehearse [TOOL_CALLS] inside [THINK] before closing [/THINK]
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
     eng_opts.cache = cache.get();

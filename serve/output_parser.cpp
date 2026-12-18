@@ -432,6 +432,7 @@ bool OutputParser::feed(int32_t id, std::vector<OutputEvent> &out) {
             phase_ = Phase::Reasoning;
             return false;
         }
+        if (is_mistral5_ && id == think_end_) return false;
         if (id == call_begin_ && structure && !prose) {  // held content stays held
             phase_ = Phase::Call;
             call_body_.clear();

@@ -28,6 +28,12 @@ std::string effort_of(const std::string &e, const char *param, ChatTemplate vari
         if (e == "xhigh" || e == "high" || e == "low") return e;
         bad(param, "'" + std::string(param) + "' is '" + e + "'; supported: xhigh, high, medium (= high), low, off (thinking off), none (thinking off)");
     }
+    if (variant == ChatTemplate::Mistral5) {
+        if (e == "max" || e == "xhigh") return "max";
+        if (e == "high" || e == "medium") return "high";
+        if (e == "low" || e == "minimal") return "low";
+        bad(param, "'" + std::string(param) + "' is '" + e + "'; supported: max, xhigh (= max), high, medium (= high), low, minimal (= low), off (thinking off), none (thinking off)");
+    }
     if (e == "xhigh" || e == "high") return "xhigh";
     if (e == "medium") return "medium";
     if (e == "low" || e == "minimal") return "low";
@@ -316,7 +322,8 @@ ChatRequest parse_chat_request(const json::Value &body, const SamplingParams &de
     // Reasoning effort: a level, or "none" = thinking off.
     const auto effort = [&](const json::Value &v, const char *param) {
         const std::string e = get_string(v, param);
-        if (e == "none" || (variant == ChatTemplate::Qwen4 && e == "off")) on_off.emplace_back(param, false);
+        if (e == "none" || ((variant == ChatTemplate::Qwen4 || variant == ChatTemplate::Mistral5) && e == "off"))
+            on_off.emplace_back(param, false);
         else r.template_options.reasoning_effort = effort_of(e, param, variant);
     };
     if (const json::Value *v = field(body, "reasoning_effort")) effort(*v, "reasoning_effort");

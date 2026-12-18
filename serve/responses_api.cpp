@@ -125,28 +125,32 @@ ResponsesRequest parse_responses_request(const json::Value &body, const Sampling
     // Flash-Next has no "high" of its own, where high is its xhigh.
     const auto map_effort = [variant](const std::string &e) -> std::string {
         if (variant == ChatTemplate::Qwen4) return e == "medium" ? "high" : e;
+        if (variant == ChatTemplate::Mistral5) {
+            if (e == "max" || e == "xhigh") return "max";
+            if (e == "high" || e == "medium") return "high";
+            if (e == "low" || e == "minimal") return "low";
+        }
         return e == "high" ? "xhigh" : e;
+    };
+    const auto apply_effort = [&](const std::string &effort_str) {
+        if (effort_str == "none" ||
+            ((variant == ChatTemplate::Qwen4 || variant == ChatTemplate::Mistral5) && effort_str == "off")) {
+            r.template_options.enable_thinking = false;
+        } else if (effort_str == "minimal" || effort_str == "low" || effort_str == "medium" ||
+                   effort_str == "high" || effort_str == "xhigh" || effort_str == "max") {
+            r.template_options.enable_thinking = true;
+            r.template_options.reasoning_effort = map_effort(effort_str);
+        }
     };
     if (const json::Value *re = find_field(body, "reasoning")) {
         if (re->is_object()) {
             if (const json::Value *eff = find_field(*re, "effort"); eff && eff->is_string()) {
-                const std::string effort_str = eff->as_string("reasoning.effort");
-                if (effort_str == "none") {
-                    r.template_options.enable_thinking = false;
-                } else if (effort_str == "low" || effort_str == "medium" || effort_str == "high" || effort_str == "xhigh") {
-                    r.template_options.enable_thinking = true;
-                    r.template_options.reasoning_effort = map_effort(effort_str);
-                }
+                apply_effort(eff->as_string("reasoning.effort"));
             }
         }
     }
     if (const json::Value *reff = find_field(body, "reasoning_effort"); reff && reff->is_string()) {
-        const std::string effort_str = reff->as_string("reasoning_effort");
-        if (effort_str == "none") r.template_options.enable_thinking = false;
-        else if (effort_str == "low" || effort_str == "medium" || effort_str == "high" || effort_str == "xhigh") {
-            r.template_options.enable_thinking = true;
-            r.template_options.reasoning_effort = map_effort(effort_str);
-        }
+        apply_effort(reff->as_string("reasoning_effort"));
     }
 
     // Tools (flat or nested)

@@ -505,6 +505,7 @@ const HIDDEN_BY_ARCH = {
     'lm-head-lora',
     'lm-head-lora-scale',
     'literal-tags',
+    'think-close-on-call',
   ]),
 };
 
