@@ -905,6 +905,27 @@ void bench_mistral5(hipStream_t stream) {
     std::printf("[BENCH] moe_mxfp4_dec(M=1)=%.3f ms | moe_mxfp4_pf(M=512)=%.3f ms | moe_mxfp4_pf(M=4096)=%.3f ms | "
                 "gdp_pf(T=512)=%.3f ms | dsa_dec(P=32768)=%.3f ms\n",
                 moe_dec_ms, moe_pf_ms, moe_pf4k_ms, gdp_pf_ms, dsa_dec_ms);
+
+    // 4. moe_mxfp4_dedup M=2,4,8 (E=512, K=768, I=4096)
+    for (int64_t Md : {2, 4, 8}) {
+        std::vector<int32_t> h_ids(Md * A);
+        for (int64_t i = 0; i < Md * A; ++i) h_ids[i] = static_cast<int32_t>((i * 19 + (i / A) * 3) % E);
+        auto d_id = DeviceBuffer<int32_t>::from_host(h_ids, "did");
+        DeviceBuffer<float> d_cf(Md * A, "dcf");
+        STRIX_HIP_CHECK(hipMemsetAsync(d_cf.get(), 0, d_cf.size() * 4, stream), "z");
+        size_t dws_b = moe_dedup_small_bytes(Md, A);
+        DeviceBuffer<uint8_t> d_dws(dws_b, "dws");
+        double ms = time_ms(
+            [&]() {
+                moe_dedup_small(d_id.get(), Md, A, E, d_dws.get(), dws_b, d_err.get(), stream);
+                linear_mxfp4_experts_gather_clamped_relu2_dedup(d_x.get(), v1, E, d_dws.get(), dws_b, Md, A,
+                                                                d_h.get(), 16.0f, Act::BF16, stream);
+                linear_mxfp4_experts_combine_dedup(d_h.get(), v2, E, d_id.get(), d_cf.get(), d_dws.get(), dws_b,
+                                                   d_p.get(), Md, A, d_y.get(), Act::BF16, stream);
+            },
+            10);
+        std::printf("[BENCH] moe_mxfp4_dedup(M=%lld)=%.3f ms\n", (long long)Md, ms);
+    }
 }
 
 }  // namespace

@@ -64,6 +64,7 @@ public:
     BackendStats backend_stats() const override;
 
     bool has_mtp() const override { return mtp_; }
+    bool batchable(int) const override { return false; }
     float mtp_draft_step_ms() const override { return 1.0f; }
     float mtp_draft_extra_ms(int64_t pos) const override;
     float mtp_verify_extra_ms(int64_t pos, int64_t rows) const override;

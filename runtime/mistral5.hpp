@@ -316,6 +316,9 @@ private:
         bool verify_pending = false;
         int64_t verify_pos0 = 0;
         int64_t verify_T = 0;
+        std::vector<int32_t> verify_ids;
+        int64_t mtp_step0_pos = -1;
+        int32_t mtp_step0_tok = -1;
     };
 
     void ensure_rows_for_write(SeqState &st, int64_t write_start, int64_t write_end);

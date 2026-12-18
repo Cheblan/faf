@@ -937,13 +937,47 @@ void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float
                                scores_ws, scores_ld, T, pos0, H_idx, topk, weights_scale, block_table,
                                page_stride_elems);
         } else if (H_idx <= 4) {
-            const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), static_cast<unsigned>((T + 15) / 16));
             if (act == Act::BF16) {
-                hipLaunchKernelGGL((dsa_indexer_scores_coalesced_kernel<uint16_t, 16, 4>), grid_sc, dim3(256), 0,
-                                   stream, static_cast<const uint16_t *>(q_idx),
-                                   static_cast<const uint16_t *>(k_cache), w_idx, scores_ws, scores_ld, T, pos0,
-                                   H_idx, D_idx, topk, weights_scale, block_table, page_stride_elems);
+                if (T == 1) {
+                    const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), 1u);
+                    hipLaunchKernelGGL((dsa_indexer_scores_coalesced_kernel<uint16_t, 1, 4>), grid_sc, dim3(256), 0,
+                                       stream, static_cast<const uint16_t *>(q_idx),
+                                       static_cast<const uint16_t *>(k_cache), w_idx, scores_ws, scores_ld, T, pos0,
+                                       H_idx, D_idx, topk, weights_scale, block_table, page_stride_elems);
+                } else if (T == 2) {
+                    const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), 1u);
+                    hipLaunchKernelGGL((dsa_indexer_scores_coalesced_kernel<uint16_t, 2, 4>), grid_sc, dim3(256), 0,
+                                       stream, static_cast<const uint16_t *>(q_idx),
+                                       static_cast<const uint16_t *>(k_cache), w_idx, scores_ws, scores_ld, T, pos0,
+                                       H_idx, D_idx, topk, weights_scale, block_table, page_stride_elems);
+                } else if (T <= 4) {
+                    const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), 1u);
+                    hipLaunchKernelGGL((dsa_indexer_scores_coalesced_kernel<uint16_t, 4, 4>), grid_sc, dim3(256), 0,
+                                       stream, static_cast<const uint16_t *>(q_idx),
+                                       static_cast<const uint16_t *>(k_cache), w_idx, scores_ws, scores_ld, T, pos0,
+                                       H_idx, D_idx, topk, weights_scale, block_table, page_stride_elems);
+                } else if (T <= 8) {
+                    const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), 1u);
+                    hipLaunchKernelGGL((dsa_indexer_scores_coalesced_kernel<uint16_t, 8, 4>), grid_sc, dim3(256), 0,
+                                       stream, static_cast<const uint16_t *>(q_idx),
+                                       static_cast<const uint16_t *>(k_cache), w_idx, scores_ws, scores_ld, T, pos0,
+                                       H_idx, D_idx, topk, weights_scale, block_table, page_stride_elems);
+                } else if (T <= 15) {
+                    const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), 1u);
+                    hipLaunchKernelGGL((dsa_indexer_scores_coalesced_kernel<uint16_t, 15, 4>), grid_sc, dim3(256), 0,
+                                       stream, static_cast<const uint16_t *>(q_idx),
+                                       static_cast<const uint16_t *>(k_cache), w_idx, scores_ws, scores_ld, T, pos0,
+                                       H_idx, D_idx, topk, weights_scale, block_table, page_stride_elems);
+                } else {
+                    const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16),
+                                       static_cast<unsigned>((T + 15) / 16));
+                    hipLaunchKernelGGL((dsa_indexer_scores_coalesced_kernel<uint16_t, 16, 4>), grid_sc, dim3(256), 0,
+                                       stream, static_cast<const uint16_t *>(q_idx),
+                                       static_cast<const uint16_t *>(k_cache), w_idx, scores_ws, scores_ld, T, pos0,
+                                       H_idx, D_idx, topk, weights_scale, block_table, page_stride_elems);
+                }
             } else {
+                const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 15) / 16), static_cast<unsigned>((T + 15) / 16));
                 hipLaunchKernelGGL((dsa_indexer_scores_coalesced_kernel<float, 16, 4>), grid_sc, dim3(256), 0, stream,
                                    static_cast<const float *>(q_idx), static_cast<const float *>(k_cache), w_idx,
                                    scores_ws, scores_ld, T, pos0, H_idx, D_idx, topk, weights_scale, block_table,

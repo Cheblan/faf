@@ -52,7 +52,6 @@ constexpr int kDecodeChunk = 1024;
 constexpr int kDecodeWaves = 8;
 constexpr int kDecodeThreads = kDecodeWaves * 32;  // 256
 constexpr int kDedupThreads = 128;                // 4 waves = 16 rows/block (w1 8-lane) or 4 rows/block (w2 32-lane)
-constexpr int kDedupSlotBatch = 8;
 
 __device__ __forceinline__ void init_e2m1_lut_lds(uint32_t *__restrict__ s_lut, int tid, int nthreads) {
     constexpr uint32_t c_lo0 = 0xC0800000u;
@@ -203,7 +202,7 @@ void mxfp4_gather_clamped_relu2_8lane_kernel(const T *__restrict__ x, const uint
 }
 
 // Small-T deduplicated gather + clamped_relu2 (uses moe_dedup_small workspace, bit-identical to 8-lane M=1).
-template <typename T>
+template <typename T, int SlotBatch = 4, int Chunk = 768>
 __launch_bounds__(kDedupThreads) STRIX_CUMODE __global__
 void mxfp4_gather_clamped_relu2_dedup_kernel(const T *__restrict__ x, const uint8_t *__restrict__ w_q,
                                              const uint8_t *__restrict__ w_sc, int64_t E,
@@ -236,23 +235,23 @@ void mxfp4_gather_clamped_relu2_dedup_kernel(const T *__restrict__ x, const uint
         return;
     }
 
-    __shared__ __align__(16) uint16_t s_x[kDedupSlotBatch * (sizeof(T) == 2 ? kDecodeChunk : kDecodeChunk * 2)];
+    __shared__ __align__(16) uint16_t s_x[SlotBatch * (sizeof(T) == 2 ? Chunk : Chunk * 2)];
     __shared__ uint32_t s_lut[256];
     init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
 
     const int64_t row = static_cast<int64_t>(eid) * I + n;
     const uint8_t *q_row = w_q + row * (K >> 1);
     const uint8_t *sc_row = w_sc + row * (K >> 5);
-    constexpr int64_t kLdsStride = (sizeof(T) == 2) ? kDecodeChunk : (kDecodeChunk * 2);
+    constexpr int64_t kLdsStride = (sizeof(T) == 2) ? Chunk : (Chunk * 2);
 
-    for (int r0 = 0; r0 < cnt; r0 += kDedupSlotBatch) {
-        const int batch = (cnt - r0 < kDedupSlotBatch) ? (cnt - r0) : kDedupSlotBatch;
-        float acc[kDedupSlotBatch];
+    for (int r0 = 0; r0 < cnt; r0 += SlotBatch) {
+        const int batch = (cnt - r0 < SlotBatch) ? (cnt - r0) : SlotBatch;
+        float acc[SlotBatch];
 #pragma unroll
-        for (int r = 0; r < kDedupSlotBatch; ++r) acc[r] = 0.0f;
+        for (int r = 0; r < SlotBatch; ++r) acc[r] = 0.0f;
 
-        for (int64_t k0 = 0; k0 < K; k0 += kDecodeChunk) {
-            const int64_t kc = (K - k0 < kDecodeChunk) ? (K - k0) : kDecodeChunk;
+        for (int64_t k0 = 0; k0 < K; k0 += Chunk) {
+            const int64_t kc = (K - k0 < Chunk) ? (K - k0) : Chunk;
             for (int r = 0; r < batch; ++r) {
                 const int64_t m = slots[r0 + r] / A;
                 stage_vec_lds<T, kDedupThreads>(x + m * K + k0, s_x + r * kLdsStride, kc, tid);
@@ -271,7 +270,7 @@ void mxfp4_gather_clamped_relu2_dedup_kernel(const T *__restrict__ x, const uint
                     }
                 }
             }
-            __syncthreads();
+            if (k0 + Chunk < K || r0 + SlotBatch < cnt) __syncthreads();
         }
         if (live) {
             for (int r = 0; r < batch; ++r) {
@@ -374,7 +373,7 @@ void mxfp4_combine_partial_kernel(const T *__restrict__ h, const uint8_t *__rest
     }
 }
 
-template <typename T>
+template <typename T, int SlotBatch = 3, int Chunk = kDecodeChunk>
 __launch_bounds__(kDedupThreads) STRIX_CUMODE __global__
 void mxfp4_combine_partial_dedup_kernel(const T *__restrict__ h, const uint8_t *__restrict__ w_q,
                                         const uint8_t *__restrict__ w_sc, int64_t E,
@@ -406,23 +405,23 @@ void mxfp4_combine_partial_dedup_kernel(const T *__restrict__ h, const uint8_t *
         return;
     }
 
-    __shared__ __align__(16) uint16_t s_h[kDedupSlotBatch * (sizeof(T) == 2 ? kDecodeChunk : kDecodeChunk * 2)];
+    __shared__ __align__(16) uint16_t s_h[SlotBatch * (sizeof(T) == 2 ? Chunk : Chunk * 2)];
     __shared__ uint32_t s_lut[256];
     init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
 
     const int64_t row = static_cast<int64_t>(eid) * K_out + n;
     const uint8_t *q_row = w_q + row * (I >> 1);
     const uint8_t *sc_row = w_sc + row * (I >> 5);
-    constexpr int64_t kLdsStride = (sizeof(T) == 2) ? kDecodeChunk : (kDecodeChunk * 2);
+    constexpr int64_t kLdsStride = (sizeof(T) == 2) ? Chunk : (Chunk * 2);
 
-    for (int r0 = 0; r0 < cnt; r0 += kDedupSlotBatch) {
-        const int batch = (cnt - r0 < kDedupSlotBatch) ? (cnt - r0) : kDedupSlotBatch;
-        float acc[kDedupSlotBatch];
+    for (int r0 = 0; r0 < cnt; r0 += SlotBatch) {
+        const int batch = (cnt - r0 < SlotBatch) ? (cnt - r0) : SlotBatch;
+        float acc[SlotBatch];
 #pragma unroll
-        for (int r = 0; r < kDedupSlotBatch; ++r) acc[r] = 0.0f;
+        for (int r = 0; r < SlotBatch; ++r) acc[r] = 0.0f;
 
-        for (int64_t k0 = 0; k0 < I; k0 += kDecodeChunk) {
-            const int64_t kc = (I - k0 < kDecodeChunk) ? (I - k0) : kDecodeChunk;
+        for (int64_t k0 = 0; k0 < I; k0 += Chunk) {
+            const int64_t kc = (I - k0 < Chunk) ? (I - k0) : Chunk;
             for (int r = 0; r < batch; ++r) {
                 stage_vec_lds<T, kDedupThreads>(h + static_cast<int64_t>(slots[r0 + r]) * I + k0,
                                                 s_h + r * kLdsStride, kc, tid);
@@ -441,7 +440,7 @@ void mxfp4_combine_partial_dedup_kernel(const T *__restrict__ h, const uint8_t *
                     }
                 }
             }
-            __syncthreads();
+            if (k0 + Chunk < I || r0 + SlotBatch < cnt) __syncthreads();
         }
         if (live) {
             for (int r = 0; r < batch; ++r) {
@@ -968,13 +967,25 @@ void linear_mxfp4_experts_gather_clamped_relu2_dedup(const void *x, const Mxfp4D
     const dim3 grid(static_cast<unsigned>((I + 15) / 16), static_cast<unsigned>(M * A));
     const dim3 block(kDedupThreads);
     if (act == Act::BF16) {
-        hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_dedup_kernel<uint16_t>, grid, block, 0, stream,
-                           static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
-                           A, I, K, static_cast<uint16_t *>(h), clamp_scale);
+        if (M <= 2) {
+            hipLaunchKernelGGL((mxfp4_gather_clamped_relu2_dedup_kernel<uint16_t, 2, 768>), grid, block, 0, stream,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, I, K, static_cast<uint16_t *>(h), clamp_scale);
+        } else {
+            hipLaunchKernelGGL((mxfp4_gather_clamped_relu2_dedup_kernel<uint16_t, 4, 768>), grid, block, 0, stream,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, I, K, static_cast<uint16_t *>(h), clamp_scale);
+        }
     } else {
-        hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_dedup_kernel<float>, grid, block, 0, stream,
-                           static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M, A,
-                           I, K, static_cast<float *>(h), clamp_scale);
+        if (M <= 2) {
+            hipLaunchKernelGGL((mxfp4_gather_clamped_relu2_dedup_kernel<float, 2, 768>), grid, block, 0, stream,
+                               static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
+                               A, I, K, static_cast<float *>(h), clamp_scale);
+        } else {
+            hipLaunchKernelGGL((mxfp4_gather_clamped_relu2_dedup_kernel<float, 4, 768>), grid, block, 0, stream,
+                               static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M,
+                               A, I, K, static_cast<float *>(h), clamp_scale);
+        }
     }
     STRIX_HIP_CHECK(hipGetLastError(), "moe_mxfp4 dedup gather launch");
 }
@@ -1028,15 +1039,27 @@ void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2
     const int64_t I = w2.K;
     const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
     if (act == Act::BF16) {
-        hipLaunchKernelGGL(mxfp4_combine_partial_dedup_kernel<uint16_t>, grid, dim3(kDedupThreads), 0, stream,
-                           static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M,
-                           A, K_out, I, partial);
+        if (M <= 2) {
+            hipLaunchKernelGGL((mxfp4_combine_partial_dedup_kernel<uint16_t, 2, kDecodeChunk>), grid,
+                               dim3(kDedupThreads), 0, stream, static_cast<const uint16_t *>(h), w2.q, w2.scale, E,
+                               static_cast<const int32_t *>(ws), M, A, K_out, I, partial);
+        } else {
+            hipLaunchKernelGGL((mxfp4_combine_partial_dedup_kernel<uint16_t, 3, kDecodeChunk>), grid,
+                               dim3(kDedupThreads), 0, stream, static_cast<const uint16_t *>(h), w2.q, w2.scale, E,
+                               static_cast<const int32_t *>(ws), M, A, K_out, I, partial);
+        }
         launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y), norm_w,
                                                 norm_eps, stream);
     } else {
-        hipLaunchKernelGGL(mxfp4_combine_partial_dedup_kernel<float>, grid, dim3(kDedupThreads), 0, stream,
-                           static_cast<const float *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws), M, A,
-                           K_out, I, partial);
+        if (M <= 2) {
+            hipLaunchKernelGGL((mxfp4_combine_partial_dedup_kernel<float, 2, kDecodeChunk>), grid,
+                               dim3(kDedupThreads), 0, stream, static_cast<const float *>(h), w2.q, w2.scale, E,
+                               static_cast<const int32_t *>(ws), M, A, K_out, I, partial);
+        } else {
+            hipLaunchKernelGGL((mxfp4_combine_partial_dedup_kernel<float, 3, kDecodeChunk>), grid,
+                               dim3(kDedupThreads), 0, stream, static_cast<const float *>(h), w2.q, w2.scale, E,
+                               static_cast<const int32_t *>(ws), M, A, K_out, I, partial);
+        }
         launch_mxfp4_combine_reduce_t<float>(partial, ids, coef, E, M, A, K_out, static_cast<float *>(y), norm_w,
                                              norm_eps, stream);
     }
