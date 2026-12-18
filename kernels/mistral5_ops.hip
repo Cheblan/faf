@@ -595,12 +595,18 @@ void copy_kv_mqa_kernel(const T *__restrict__ k_in, const T *__restrict__ v_in, 
     v_cache[(pos0 + t) * D + d] = v_in[idx];
 }
 
+__device__ __forceinline__ uint16_t float_to_ordered_u16(float f) {
+    const uint32_t b = __float_as_uint(f);
+    const uint32_t ord = (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+    return static_cast<uint16_t>(ord >> 16);
+}
+
 template <typename T>
 __launch_bounds__(256) __global__
 void dsa_indexer_scores_coalesced_kernel(const T *__restrict__ q_idx, const T *__restrict__ k_cache,
-                                         const float *__restrict__ w_idx, float *__restrict__ scores, int64_t scores_ld,
-                                         int64_t T_len, int64_t pos0, int64_t H_idx, int64_t D_idx, int64_t topk,
-                                         float weights_scale) {
+                                         const float *__restrict__ w_idx, uint16_t *__restrict__ scores,
+                                         int64_t scores_ld, int64_t T_len, int64_t pos0, int64_t H_idx, int64_t D_idx,
+                                         int64_t topk, float weights_scale) {
     constexpr int kQT = 8;
     __shared__ __align__(16) float s_q[kQT * 8 * 128];  // up to 8 queries x 8 heads x 128 = 32 KiB
     __shared__ float s_w[kQT * 8];
@@ -656,13 +662,13 @@ void dsa_indexer_scores_coalesced_kernel(const T *__restrict__ q_idx, const T *_
             for (int off = 8; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
             sc += s_w[qt * H_idx + h] * fmaxf(0.0f, dot);
         }
-        if (k_lane == 0) scores[(q0 + qt) * scores_ld + s] = sc;
+        if (k_lane == 0) scores[(q0 + qt) * scores_ld + s] = float_to_ordered_u16(sc);
     }
 }
 
 __launch_bounds__(128) __global__
 void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const uint16_t *__restrict__ k_cache,
-                                    const float *__restrict__ w_idx, float *__restrict__ scores, int64_t scores_ld,
+                                    const float *__restrict__ w_idx, uint16_t *__restrict__ scores, int64_t scores_ld,
                                     int64_t T_len, int64_t pos0, int64_t H_idx, int64_t topk, float weights_scale) {
     const int64_t k0 = static_cast<int64_t>(blockIdx.x) * 64;
     const int64_t t0 = static_cast<int64_t>(blockIdx.y) * 16;
@@ -728,20 +734,38 @@ void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const ui
         const int qt = wmma_c_row(v);
         if (qt < n_tok) {
             const int64_t p = pos0 + t0 + qt;
-            if (p + 1 > topk && s <= p) scores[(t0 + qt) * scores_ld + s] = acc_total[v];
+            if (p + 1 > topk && s <= p) scores[(t0 + qt) * scores_ld + s] = float_to_ordered_u16(acc_total[v]);
         }
     }
 }
 
-__device__ __forceinline__ uint16_t float_to_ordered_u16(float f) {
-    const uint32_t b = __float_as_uint(f);
-    const uint32_t ord = (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
-    return static_cast<uint16_t>(ord >> 16);
+__device__ __forceinline__ int32_t topk_block_excl_scan(int32_t v, int lane, int warp, int32_t *warp_sums,
+                                                        int32_t *warp_offs) {
+    int32_t incl = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int32_t add = __shfl_up(incl, off, 32);
+        if (lane >= off) incl += add;
+    }
+    if (lane == 31) warp_sums[warp] = incl;
+    __syncthreads();
+    if (warp == 0) {
+        int32_t wv = (lane < 8) ? warp_sums[lane] : 0;
+        const int32_t orig = wv;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int32_t add = __shfl_up(wv, off, 32);
+            if (lane >= off) wv += add;
+        }
+        if (lane < 8) warp_offs[lane] = wv - orig;
+    }
+    __syncthreads();
+    return warp_offs[warp] + incl - v;
 }
 
 // Single-block 2-pass 8-bit radix select (256 bins, 4x fewer passes than 4-bit).
 __launch_bounds__(256) __global__
-void dsa_topk_select_kernel(const float *__restrict__ scores, int64_t scores_ld, int32_t *__restrict__ topk_out,
+void dsa_topk_select_kernel(const uint16_t *__restrict__ scores, int64_t scores_ld, int32_t *__restrict__ topk_out,
                             int64_t T_len, int64_t pos0, int64_t topk) {
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_hi_bucket;
@@ -766,12 +790,12 @@ void dsa_topk_select_kernel(const float *__restrict__ scores, int64_t scores_ld,
         return;
     }
 
-    const float *sc_row = scores + t * scores_ld;
+    const uint16_t *sc_row = scores + t * scores_ld;
     // Pass 1: high byte (bits 8..15)
     s_hist[threadIdx.x] = 0u;
     __syncthreads();
     for (int64_t s = threadIdx.x; s < P; s += blockDim.x) {
-        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        const uint16_t key = sc_row[s];
         atomicAdd(&s_hist[key >> 8], 1u);
     }
     __syncthreads();
@@ -797,7 +821,7 @@ void dsa_topk_select_kernel(const float *__restrict__ scores, int64_t scores_ld,
     s_hist[threadIdx.x] = 0u;
     __syncthreads();
     for (int64_t s = threadIdx.x; s < P; s += blockDim.x) {
-        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        const uint16_t key = sc_row[s];
         if ((key >> 8) == hb) {
             atomicAdd(&s_hist[key & 0xFFu], 1u);
         }
@@ -829,7 +853,7 @@ void dsa_topk_select_kernel(const float *__restrict__ scores, int64_t scores_ld,
 
     int32_t c_hi = 0, c_tie = 0;
     for (int64_t s = rb; s < re; ++s) {
-        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        const uint16_t key = sc_row[s];
         if (key > cutoff) ++c_hi;
         else if (key == cutoff) ++c_tie;
     }
@@ -844,7 +868,7 @@ void dsa_topk_select_kernel(const float *__restrict__ scores, int64_t scores_ld,
     int32_t pos_hi = off_hi;
     int32_t pos_tie = off_tie;
     for (int64_t s = rb; s < re; ++s) {
-        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        const uint16_t key = sc_row[s];
         if (key > cutoff) {
             if (pos_hi < static_cast<int32_t>(topk)) out_row[pos_hi] = static_cast<int32_t>(s);
             ++pos_hi;
@@ -884,32 +908,8 @@ __device__ __forceinline__ bool topk_take_ticket(int32_t *ticket, int nb) {
     return true;
 }
 
-__device__ __forceinline__ int32_t topk_block_excl_scan(int32_t v, int lane, int warp, int32_t *warp_sums,
-                                                        int32_t *warp_offs) {
-    int32_t incl = v;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const int32_t add = __shfl_up(incl, off, 32);
-        if (lane >= off) incl += add;
-    }
-    if (lane == 31) warp_sums[warp] = incl;
-    __syncthreads();
-    if (warp == 0) {
-        int32_t wv = (lane < 8) ? warp_sums[lane] : 0;
-        const int32_t orig = wv;
-#pragma unroll
-        for (int off = 1; off < 8; off <<= 1) {
-            const int32_t add = __shfl_up(wv, off, 32);
-            if (lane >= off) wv += add;
-        }
-        if (lane < 8) warp_offs[lane] = wv - orig;
-    }
-    __syncthreads();
-    return warp_offs[warp] + incl - v;
-}
-
 __launch_bounds__(256) __global__
-void dsa_topk_par_hi_kernel(const float *__restrict__ scores, int64_t scores_ld, int32_t *__restrict__ ws,
+void dsa_topk_par_hi_kernel(const uint16_t *__restrict__ scores, int64_t scores_ld, int32_t *__restrict__ ws,
                             int64_t T_len, int64_t pos0, int64_t topk, int nb) {
     __shared__ int32_t s_hist[256];
     const int64_t t = static_cast<int64_t>(blockIdx.y);
@@ -925,9 +925,9 @@ void dsa_topk_par_hi_kernel(const float *__restrict__ scores, int64_t scores_ld,
 
     const int64_t lo = (P * blk) / nb;
     const int64_t hi = (P * (blk + 1)) / nb;
-    const float *sc_row = scores + t * scores_ld;
+    const uint16_t *sc_row = scores + t * scores_ld;
     for (int64_t s = lo + tid; s < hi; s += 256) {
-        atomicAdd(&s_hist[float_to_ordered_u16(sc_row[s]) >> 8], 1);
+        atomicAdd(&s_hist[sc_row[s] >> 8], 1);
     }
     __syncthreads();
 
@@ -950,7 +950,7 @@ void dsa_topk_par_hi_kernel(const float *__restrict__ scores, int64_t scores_ld,
 }
 
 __launch_bounds__(256) __global__
-void dsa_topk_par_lo_kernel(const float *__restrict__ scores, int64_t scores_ld, int32_t *__restrict__ ws,
+void dsa_topk_par_lo_kernel(const uint16_t *__restrict__ scores, int64_t scores_ld, int32_t *__restrict__ ws,
                             int64_t T_len, int64_t pos0, int64_t topk, int nb) {
     __shared__ int32_t s_hist[256];
     const int64_t t = static_cast<int64_t>(blockIdx.y);
@@ -967,9 +967,9 @@ void dsa_topk_par_lo_kernel(const float *__restrict__ scores, int64_t scores_ld,
 
     const int64_t lo = (P * blk) / nb;
     const int64_t hi = (P * (blk + 1)) / nb;
-    const float *sc_row = scores + t * scores_ld;
+    const uint16_t *sc_row = scores + t * scores_ld;
     for (int64_t s = lo + tid; s < hi; s += 256) {
-        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        const uint16_t key = sc_row[s];
         if ((key >> 8) == hb) atomicAdd(&s_hist[key & 0xFFu], 1);
     }
     __syncthreads();
@@ -994,7 +994,7 @@ void dsa_topk_par_lo_kernel(const float *__restrict__ scores, int64_t scores_ld,
 }
 
 __launch_bounds__(256) __global__
-void dsa_topk_par_count_kernel(const float *__restrict__ scores, int64_t scores_ld, int32_t *__restrict__ ws,
+void dsa_topk_par_count_kernel(const uint16_t *__restrict__ scores, int64_t scores_ld, int32_t *__restrict__ ws,
                                int32_t *__restrict__ topk_out, int64_t T_len, int64_t pos0, int64_t topk, int nb) {
     __shared__ int32_t s_hi_cnt;
     __shared__ int32_t s_tie_cnt;
@@ -1015,10 +1015,10 @@ void dsa_topk_par_count_kernel(const float *__restrict__ scores, int64_t scores_
 
     const int64_t lo = (P * blk) / nb;
     const int64_t hi = (P * (blk + 1)) / nb;
-    const float *sc_row = scores + t * scores_ld;
+    const uint16_t *sc_row = scores + t * scores_ld;
     int32_t c_hi = 0, c_tie = 0;
     for (int64_t s = lo + tid; s < hi; s += 256) {
-        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        const uint16_t key = sc_row[s];
         if (key > cutoff) ++c_hi;
         else if (key == cutoff) ++c_tie;
     }
@@ -1051,7 +1051,7 @@ void dsa_topk_par_count_kernel(const float *__restrict__ scores, int64_t scores_
 }
 
 __launch_bounds__(256) __global__
-void dsa_topk_par_write_kernel(const float *__restrict__ scores, int64_t scores_ld, const int32_t *__restrict__ ws,
+void dsa_topk_par_write_kernel(const uint16_t *__restrict__ scores, int64_t scores_ld, const int32_t *__restrict__ ws,
                                int32_t *__restrict__ topk_out, int64_t T_len, int64_t pos0, int64_t topk, int nb) {
     __shared__ int32_t s_wsum_hi[8];
     __shared__ int32_t s_woff_hi[8];
@@ -1086,10 +1086,10 @@ void dsa_topk_par_write_kernel(const float *__restrict__ scores, int64_t scores_
     const int64_t rb = lo + (span * tid) / 256;
     const int64_t re = lo + (span * (tid + 1)) / 256;
 
-    const float *sc_row = scores + t * scores_ld;
+    const uint16_t *sc_row = scores + t * scores_ld;
     int32_t c_hi = 0, c_tie = 0;
     for (int64_t s = rb; s < re; ++s) {
-        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        const uint16_t key = sc_row[s];
         if (key > cutoff) ++c_hi;
         else if (key == cutoff) ++c_tie;
     }
@@ -1102,7 +1102,7 @@ void dsa_topk_par_write_kernel(const float *__restrict__ scores, int64_t scores_
     int32_t pos_tie = off_tie;
     const int32_t total_hi_in_blk = w[kTopkOffCntHi + blk];
     for (int64_t s = rb; s < re; ++s) {
-        const uint16_t key = float_to_ordered_u16(sc_row[s]);
+        const uint16_t key = sc_row[s];
         if (key > cutoff) {
             out_row[sel_base + pos_hi++] = static_cast<int32_t>(s);
         } else if (key == cutoff) {
@@ -1776,12 +1776,12 @@ size_t dsa_topk_workspace_bytes(int64_t max_T) {
 }
 
 void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float *w_idx, int32_t *topk_out,
-                             float *scores_ws, int64_t scores_ld, int64_t T, int64_t pos0, int64_t H_idx,
+                             uint16_t *scores_ws, int64_t scores_ld, int64_t T, int64_t pos0, int64_t H_idx,
                              int64_t D_idx, int64_t topk, float weights_scale, Act act, hipStream_t stream,
                              void *topk_ws) {
     if (T <= 0) return;
     STRIX_CHECK(H_idx <= 8 && D_idx == 128, "dsa_indexer_scores_topk: expected H_idx<=8, D_idx=128");
-    if (pos0 + T > topk) {
+    if (pos0 + T > topk && q_idx != nullptr) {
         STRIX_CHECK(scores_ws != nullptr && scores_ld >= pos0 + T,
                     "dsa_indexer_scores_topk: scores_ws required when pos0 + T > topk");
         if (act == Act::BF16 && T >= 16) {

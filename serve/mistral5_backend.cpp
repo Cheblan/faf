@@ -13,7 +13,6 @@ Mistral5Backend::Mistral5Backend(const Mistral5Model &model, int64_t capacity, i
     session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_);
     snapshots_.resize(static_cast<size_t>(n_seqs_));
     snap_valid_.resize(static_cast<size_t>(n_seqs_));
-    verify_ids_per_seq_.resize(static_cast<size_t>(n_seqs_));
     for (int64_t s = 0; s < n_seqs_; ++s) {
         snapshots_[static_cast<size_t>(s)].reserve(4);
         snap_valid_[static_cast<size_t>(s)].assign(4, false);
@@ -26,7 +25,6 @@ Mistral5Backend::Mistral5Backend(const Mistral5Model &model, int64_t capacity, i
 void Mistral5Backend::reset() {
     session_->reset_all();
     for (auto &sv : snap_valid_) std::fill(sv.begin(), sv.end(), false);
-    for (auto &vi : verify_ids_per_seq_) vi.clear();
 }
 
 void Mistral5Backend::reset(int seq) {
@@ -34,7 +32,6 @@ void Mistral5Backend::reset(int seq) {
     session_->reset(seq);
     auto &sv = snap_valid_[static_cast<size_t>(seq)];
     std::fill(sv.begin(), sv.end(), false);
-    verify_ids_per_seq_[static_cast<size_t>(seq)].clear();
 }
 
 void Mistral5Backend::prepare_candidates(int64_t n_valid, const LogitMasks *masks, int64_t n_logits) {
@@ -116,7 +113,6 @@ std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun
         check_seq(r.seq, "verify_batch");
         const int64_t n_logits = static_cast<int64_t>(r.ids.size());
         if (r.masks != nullptr) r.masks->check(n_logits, logits_row(), "Mistral5Backend::verify_batch");
-        verify_ids_per_seq_[static_cast<size_t>(r.seq)] = r.ids;
         if (!cands || n_logits == 0) {
             LogitRows l = LogitRows::from_full(session_->forward_verify(r.ids, n_logits, r.seq), logits_row());
             if (r.masks != nullptr) apply_masks(l, *r.masks);
@@ -134,13 +130,11 @@ void Mistral5Backend::keep_verify(int seq, int64_t rows, int32_t carry) {
     check_seq(seq, "keep_verify");
     (void)carry;
     session_->keep_verify(seq, rows);
-    verify_ids_per_seq_[static_cast<size_t>(seq)].clear();
 }
 
 void Mistral5Backend::drop_verify(int seq) {
     check_seq(seq, "drop_verify");
     session_->drop_verify(seq);
-    verify_ids_per_seq_[static_cast<size_t>(seq)].clear();
 }
 
 void Mistral5Backend::save_snapshot(int seq, int slot) {

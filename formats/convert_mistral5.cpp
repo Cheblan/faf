@@ -274,7 +274,8 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
 
     constexpr int64_t kG8 = 64;
     // Globals
-    add_task("tok_embeddings.weight", FafEncoding::BF16, {vocab_size, dim}, 0, 0, {"tok_embeddings.weight"});
+    add_task("tok_embeddings.weight", opt.q8_embeddings ? FafEncoding::Q8RowMajor : FafEncoding::BF16,
+             {vocab_size, dim}, opt.q8_embeddings ? kG8 : 0, 0, {"tok_embeddings.weight"});
     add_task("wide_residual_readout.read_logit", FafEncoding::F32, {num_res}, 0, 0, {"wide_residual_readout.read_logit"});
     add_task("norm.weight", FafEncoding::F32, {dim}, 0, 0, {"norm.weight"});
     add_task("lm_head.weight", FafEncoding::Q8RowMajor, {vocab_size, dim}, kG8, 0, {"output.weight"});

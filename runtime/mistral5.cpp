@@ -104,7 +104,15 @@ Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allo
     }
     STRIX_CHECK(static_cast<int64_t>(dims_.blocks.size()) == dims_.n_blocks, "mistral5: block count mismatch");
 
-    embed_ = w_->bf16("tok_embeddings.weight", {dims_.vocab, dims_.d});
+    const auto *emb_t = w_->file().find("tok_embeddings.weight");
+    STRIX_CHECK(emb_t != nullptr, "mistral5: missing tok_embeddings.weight");
+    if (emb_t->encoding == FafEncoding::Q8RowMajor) {
+        embed_q8_ = w_->q8("tok_embeddings.weight", {dims_.vocab, dims_.d});
+        embed_is_q8_ = true;
+    } else {
+        embed_ = w_->bf16("tok_embeddings.weight", {dims_.vocab, dims_.d});
+        embed_is_q8_ = false;
+    }
     readout_logit_ = w_->f32("wide_residual_readout.read_logit", {dims_.num_res});
     final_norm_ = w_->f32("norm.weight", {dims_.d});
     lm_head_ = w_->qw("lm_head.weight", {dims_.vocab, dims_.d});
@@ -347,7 +355,7 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     idx_q_ = alloc_act(max_chunk_ * dm.idx_heads * dm.idx_dim, "idx_q");
     idx_k_ = alloc_act(max_chunk_ * dm.idx_dim, "idx_k");
     idx_w_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.idx_heads), "idx_w");
-    idx_scores_ = DeviceBuffer<float>(static_cast<size_t>(scores_batch_ * cap_), "idx_scores");
+    idx_scores_ = DeviceBuffer<uint16_t>(static_cast<size_t>(scores_batch_ * cap_), "idx_scores");
     idx_topk_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.dsa_topk), "idx_topk");
     idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(scores_batch_)), "idx_topk_ws");
     dsa_split_ws_ = DeviceBuffer<float>(
@@ -551,14 +559,19 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, DsaState &st,
         dsa_indexer_weights_proj(x_slice, b.idx_weights_proj, idx_w_.get(), t_cnt, dm.idx_heads, dm.d, w_scale, act,
                                  stream_);
 
-        for (int64_t q0 = 0; q0 < t_cnt; q0 += scores_batch_) {
-            const int64_t qb = std::min<int64_t>(scores_batch_, t_cnt - q0);
+        for (int64_t q0 = 0; q0 < t_cnt;) {
+            const int64_t P_cur = pos0 + t_start + q0 + 1;
+            int64_t mall_qb = (16LL * 1024 * 1024) / std::max<int64_t>(1, P_cur * 2);
+            if (mall_qb >= 16) mall_qb = (mall_qb / 16) * 16;
+            else mall_qb = std::max<int64_t>(1, mall_qb);
+            const int64_t qb = std::min({scores_batch_, mall_qb, t_cnt - q0});
             const size_t q_off = static_cast<size_t>(q0 * dm.idx_heads * dm.idx_dim) * elem_bytes_;
             void *tws = idx_topk_ws_.get();
             dsa_indexer_scores_topk(idx_q_.get() + q_off, st.k_idx_cache.get(), idx_w_.get() + q0 * dm.idx_heads,
                                     idx_topk_.get() + (t_start + q0) * dm.dsa_topk, idx_scores_.get(), cap_, qb,
                                     pos0 + t_start + q0, dm.idx_heads, dm.idx_dim, dm.dsa_topk, 1.0f, act, stream_,
                                     tws);
+            q0 += qb;
         }
         topk_ptr = idx_topk_.get();
     }
@@ -881,8 +894,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                                    stream_),
                     "ids h2d");
     reset_embedding_error(emb_err_.get(), stream_);
-    embedding_lookup(ids_dev_.get(), T, model_.embed(), dm.vocab, dm.d, streams_.get(), act, emb_err_.get(), stream_,
-                     dm.num_res, dm.num_res * dm.d);
+    run_embedding_lookup(ids_dev_.get(), T, streams_.get(), dm.num_res, dm.num_res * dm.d);
 
     for (int64_t i = 0; i < dm.n_blocks; ++i) {
         run_block(seq, i, T, pos0, save_verify);
@@ -918,8 +930,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                 for (int64_t off = 0; off < n_pairs; off += mc) {
                     const int64_t cn = std::min(mc, n_pairs - off);
                     const int32_t *id_ptr = ids_dev_.get() + (pos0 == 0 ? 1 : 0) + off;
-                    embedding_lookup(id_ptr, cn, model_.embed(), dm.vocab, dm.d, mtp_emb_batch_.get(), act,
-                                     emb_err_.get(), stream_);
+                    run_embedding_lookup(id_ptr, cn, mtp_emb_batch_.get());
                     if (pos0 > 0 && off == 0) {
                         STRIX_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get(), st.last_h.get(),
                                                        static_cast<size_t>(dm.d) * elem_bytes_,
@@ -1046,6 +1057,17 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     return out_logits;
 }
 
+void Mistral5Session::run_embedding_lookup(const int32_t *ids, int64_t n, void *out, int64_t copies,
+                                           int64_t out_ts) {
+    const auto &dm = model_.dims();
+    const Act act = model_.act();
+    if (model_.embed_is_q8()) {
+        embedding_lookup(ids, n, model_.embed_q8(), out, act, emb_err_.get(), stream_, copies, out_ts);
+    } else {
+        embedding_lookup(ids, n, model_.embed(), dm.vocab, dm.d, out, act, emb_err_.get(), stream_, copies, out_ts);
+    }
+}
+
 void Mistral5Session::run_mtp_body(int seq, int32_t token_id, int64_t step) {
     STRIX_CHECK(use_mtp_, "Mistral5Session::run_mtp_body: MTP is disabled or model has no MTP head");
     const auto &dm = model_.dims();
@@ -1058,7 +1080,7 @@ void Mistral5Session::run_mtp_body(int seq, int32_t token_id, int64_t step) {
     const void *h_src = (step == 0) ? st.last_h.get() : st.mtp_chain_h.get();
     STRIX_HIP_CHECK(hipMemcpyAsync(ids_dev_.get(), &token_id, 4, hipMemcpyHostToDevice, stream_), "mtp id h2d");
     reset_embedding_error(emb_err_.get(), stream_);
-    embedding_lookup(ids_dev_.get(), 1, model_.embed(), dm.vocab, dm.d, mtp_emb_.get(), act, emb_err_.get(), stream_);
+    run_embedding_lookup(ids_dev_.get(), 1, mtp_emb_.get());
 
     rmsnorm_standard(mtp_emb_.get(), mtp.mtp_norm_e, mtp_emb_.get(), 1, dm.d, dm.norm_eps, act, stream_);
     rmsnorm_standard(h_src, mtp.mtp_norm_h, mtp_h_.get(), 1, dm.d, dm.norm_eps, act, stream_);

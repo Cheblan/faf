@@ -409,7 +409,8 @@ void test_mistral5_ops(hipStream_t stream) {
     for (auto &v : k_mqa_c) v = u(rng) * 0.2f;
     for (auto &v : v_mqa_c) v = u(rng) * 0.2f;
 
-    DeviceBuffer<float> d_qi(q_idx.size(), "qi"), d_kic(k_idx_c.size(), "kic"), d_wi(w_idx.size(), "wi"), d_sws(T_att * cap, "sws");
+    DeviceBuffer<float> d_qi(q_idx.size(), "qi"), d_kic(k_idx_c.size(), "kic"), d_wi(w_idx.size(), "wi");
+    DeviceBuffer<uint16_t> d_sws(T_att * cap, "sws");
     DeviceBuffer<int32_t> d_topk(T_att * topk, "topk");
     DeviceBuffer<float> d_qm(q_mqa.size(), "qm"), d_kmc(k_mqa_c.size(), "kmc"), d_vmc(v_mqa_c.size(), "vmc"), d_om(q_mqa.size(), "om");
     STRIX_HIP_CHECK(hipMemcpyAsync(d_qi.get(), q_idx.data(), q_idx.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
@@ -730,7 +731,8 @@ void test_dsa_parallel_and_splitk(hipStream_t stream) {
     auto d_q = DeviceBuffer<float>::from_host(q, "q"), d_kc = DeviceBuffer<float>::from_host(kc, "kc"),
          d_vc = DeviceBuffer<float>::from_host(vc, "vc"), d_qi = DeviceBuffer<float>::from_host(qi, "qi"),
          d_ki = DeviceBuffer<float>::from_host(ki, "ki"), d_wi = DeviceBuffer<float>::from_host(wi, "wi");
-    DeviceBuffer<float> d_sc(T * P_max, "sc"), d_out(T * Hq * D, "out"), d_out_ref(T * Hq * D, "out_ref");
+    DeviceBuffer<uint16_t> d_sc(T * P_max, "sc");
+    DeviceBuffer<float> d_out(T * Hq * D, "out"), d_out_ref(T * Hq * D, "out_ref");
     DeviceBuffer<int32_t> d_tk(T * topk, "tk"), d_tk_ref(T * topk, "tk_ref");
     DeviceBuffer<uint8_t> d_tws(dsa_topk_workspace_bytes(T), "tws");
     DeviceBuffer<float> d_sws(dsa_mqa_split_workspace_bytes(T, Hq, D) / sizeof(float), "sws");
@@ -822,6 +824,7 @@ void bench_mistral5(hipStream_t stream) {
     const int64_t Hv = 24, Dk = 128, Dv = 64, nh = 3, C = Hv * Dk + Hv * nh * Dk + Hv * nh * Dv;
     DeviceBuffer<uint16_t> d_qkv(M_pf * C, "qkv"), d_gout(M_pf * Hv * Dv, "gout");
     DeviceBuffer<float> d_b(M_pf * Hv * nh, "b"), d_g(M_pf * Hv, "g"), d_st(Hv * Dk * Dv, "st");
+    DeviceBuffer<uint8_t> d_wy(std::max<size_t>(64, gdp_wy_workspace_bytes(M_pf, Hv, Dk, Dv)), "wy");
     STRIX_HIP_CHECK(hipMemsetAsync(d_qkv.get(), 0, d_qkv.size() * 2, stream), "z");
     STRIX_HIP_CHECK(hipMemsetAsync(d_b.get(), 0, d_b.size() * 4, stream), "z");
     STRIX_HIP_CHECK(hipMemsetAsync(d_g.get(), 0, d_g.size() * 4, stream), "z");
@@ -829,14 +832,15 @@ void bench_mistral5(hipStream_t stream) {
     double gdp_pf_ms = time_ms(
         [&]() {
             gdp_delta_rule(d_qkv.get(), d_b.get(), d_g.get(), M_pf, Hv, Dk, Hv, Dv, nh, d_st.get(), d_st.get(),
-                           false, d_gout.get(), Act::BF16, stream, GdpPath::Chunked);
+                           false, d_gout.get(), Act::BF16, stream, GdpPath::Chunked, d_wy.get());
         },
         3);
 
     // 3. DSA P=32768 T=1
     const int64_t P = 32768, topk = 2048;
     DeviceBuffer<uint16_t> d_qi(4 * 128, "qi"), d_ki(P * 128, "ki");
-    DeviceBuffer<float> d_wi(4, "wi"), d_sc(P, "sc");
+    DeviceBuffer<float> d_wi(4, "wi");
+    DeviceBuffer<uint16_t> d_sc(P, "sc");
     DeviceBuffer<int32_t> d_tk(topk, "tk");
     DeviceBuffer<uint8_t> d_tws(dsa_topk_workspace_bytes(1), "tws");
     DeviceBuffer<uint16_t> d_dq(16 * 256, "dq"), d_kc(P * 256, "kc"), d_vc(P * 256, "vc"), d_dout(16 * 256, "dout");
@@ -1114,10 +1118,12 @@ int main() {
             DeviceBuffer<float> d_st_pt(Hv * Dv * Dk, "gdp_st_pt"), d_st_ch(Hv * Dv * Dk, "gdp_st_ch");
             DeviceBuffer<uint16_t> d_o_pt(T * Hv * Dv, "gdp_o_pt"), d_o_ch(T * Hv * Dv, "gdp_o_ch");
 
+            DeviceBuffer<uint8_t> d_wy(std::max<size_t>(64, gdp_wy_workspace_bytes(T, Hv, Dk, Dv)), "gdp_wy");
+
             gdp_delta_rule(d_qkv.get(), d_beta.get(), d_g.get(), T, Hk, Dk, Hv, Dv, nh, d_st_in.get(), d_st_pt.get(),
                            false, d_o_pt.get(), Act::BF16, stream, GdpPath::PerToken);
             gdp_delta_rule(d_qkv.get(), d_beta.get(), d_g.get(), T, Hk, Dk, Hv, Dv, nh, d_st_in.get(), d_st_ch.get(),
-                           false, d_o_ch.get(), Act::BF16, stream, GdpPath::Chunked);
+                           false, d_o_ch.get(), Act::BF16, stream, GdpPath::Chunked, d_wy.get());
             STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
 
             auto o_pt = d_o_pt.to_host(), o_ch = d_o_ch.to_host();
@@ -1194,6 +1200,83 @@ int main() {
                 std::printf("[PASS] dsa_mqa_prefill_wmma (%s pos0=%lld T=%lld): max_diff=%.3e\n",
                             mode == 0 ? "dense" : "sparse", (long long)pos0, (long long)T, max_d);
                 STRIX_CHECK(max_d < 5e-3f, "dsa_mqa_prefill_wmma mismatch: max_d=", max_d);
+            }
+        }
+
+        // 4. dsa_topk zero-tie determinism (topk_ws != nullptr vs topk_ws == nullptr)
+        {
+            const int64_t P = 4096, topk = 2048;
+            std::vector<uint16_t> scores(P, 0x8000u);  // 0.0f in ordered_u16
+            for (int64_t i = 0; i < 1096; ++i) scores[(i * 37) % P] = static_cast<uint16_t>(0xBFC0u + (i & 0x3FFu));
+            auto d_sc = DeviceBuffer<uint16_t>::from_host(scores, "tk_sc");
+            DeviceBuffer<int32_t> d_tk(topk, "tk_out");
+            DeviceBuffer<uint8_t> d_ws(dsa_topk_workspace_bytes(1), "tk_ws");
+
+            std::vector<int32_t> ref;
+            for (int pass = 0; pass < 10; ++pass) {
+                void *ws_ptr = (pass < 5) ? d_ws.get() : nullptr;
+                dsa_indexer_scores_topk(nullptr, nullptr, nullptr, d_tk.get(), d_sc.get(), P, 1, P - 1, 4, 128, topk,
+                                        1.0f, Act::BF16, stream, ws_ptr);
+                STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+                auto cur = d_tk.to_host();
+                if (pass == 0) ref = cur;
+                else STRIX_CHECK(cur == ref, "dsa_topk zero-tie non-determinism at pass=", pass);
+            }
+            std::printf("[PASS] dsa_topk zero-tie determinism (P=4096, topk=2048, 3000 zeros, 10/10 bit-identical)\n");
+        }
+
+        // 5. dsa_indexer_scores BF16 coalesced (T=4) & WMMA (T=48) vs F32 scalar reference
+        {
+            auto ordered_u16_to_f32 = [](uint16_t k) -> float {
+                const uint32_t ord = static_cast<uint32_t>(k) << 16;
+                const uint32_t bits = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
+                float f = 0.0f;
+                std::memcpy(&f, &bits, 4);
+                return f;
+            };
+            std::mt19937 rng(4545);
+            std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+            const int64_t pos0 = 3000, H_idx = 4, D_idx = 128, topk = 2048;
+            for (int64_t T : {int64_t(4), int64_t(48)}) {
+                const int64_t P_max = pos0 + T;
+                std::vector<uint16_t> qb(T * H_idx * D_idx), kb(P_max * D_idx);
+                std::vector<float> qf(T * H_idx * D_idx), kf(P_max * D_idx), w(T * H_idx);
+                for (size_t i = 0; i < qb.size(); ++i) {
+                    qb[i] = f32_to_bf16(dist(rng));
+                    qf[i] = bf16_to_f32(qb[i]);
+                }
+                for (size_t i = 0; i < kb.size(); ++i) {
+                    kb[i] = f32_to_bf16(dist(rng));
+                    kf[i] = bf16_to_f32(kb[i]);
+                }
+                for (auto &v : w) v = dist(rng) + 0.5f;
+
+                auto d_qb = DeviceBuffer<uint16_t>::from_host(qb, "idx_qb");
+                auto d_kb = DeviceBuffer<uint16_t>::from_host(kb, "idx_kb");
+                auto d_qf = DeviceBuffer<float>::from_host(qf, "idx_qf");
+                auto d_kf = DeviceBuffer<float>::from_host(kf, "idx_kf");
+                auto d_w = DeviceBuffer<float>::from_host(w, "idx_w");
+                DeviceBuffer<uint16_t> d_sc_b(T * P_max, "sc_b"), d_sc_f(T * P_max, "sc_f");
+                DeviceBuffer<int32_t> d_tk_b(T * topk, "tk_b"), d_tk_f(T * topk, "tk_f");
+                DeviceBuffer<uint8_t> d_ws(dsa_topk_workspace_bytes(T), "idx_ws");
+
+                dsa_indexer_scores_topk(d_qb.get(), d_kb.get(), d_w.get(), d_tk_b.get(), d_sc_b.get(), P_max, T, pos0,
+                                        H_idx, D_idx, topk, 0.25f, Act::BF16, stream, d_ws.get());
+                dsa_indexer_scores_topk(d_qf.get(), d_kf.get(), d_w.get(), d_tk_f.get(), d_sc_f.get(), P_max, T, pos0,
+                                        H_idx, D_idx, topk, 0.25f, Act::F32, stream, d_ws.get());
+                STRIX_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+
+                auto sc_b = d_sc_b.to_host(), sc_f = d_sc_f.to_host();
+                float max_d = 0.0f;
+                for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t s = 0; s <= pos0 + t; ++s) {
+                        max_d = std::max(max_d, std::abs(ordered_u16_to_f32(sc_b[t * P_max + s]) -
+                                                         ordered_u16_to_f32(sc_f[t * P_max + s])));
+                    }
+                }
+                std::printf("[PASS] dsa_indexer_scores (%s T=%lld): max_diff=%.3e\n",
+                            T >= 16 ? "wmma" : "coalesced", (long long)T, max_d);
+                STRIX_CHECK(max_d < 2e-2f, "dsa_indexer_scores mismatch: max_d=", max_d);
             }
         }
 

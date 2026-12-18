@@ -8,7 +8,9 @@
 #include "serve/output_parser.hpp"
 #include "serve/tokenizer.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -18,6 +20,10 @@ int main(int argc, char **argv) {
     try {
         const std::string tekken_path =
             (argc > 1) ? argv[1] : "/mnt/nvme2/NemoChonk-Nano-95B-A7B-Preview/tekken.json";
+        if (argc == 1 && !std::filesystem::exists(tekken_path)) {
+            std::printf("[SKIP] test_mistral5_serve: missing %s\n", tekken_path.c_str());
+            return 0;
+        }
         Tokenizer tok(tekken_path);
         STRIX_CHECK(tok.is_tekken(), "expected Tekken tokenizer");
 
@@ -92,6 +98,98 @@ int main(int argc, char **argv) {
             STRIX_CHECK(calls[0].name == "get_weather" && calls[0].id == "c1", "bad call[0]");
             STRIX_CHECK(calls[1].name == "get_time" && !calls[1].id.empty(), "bad call[1]");
             std::printf("[PASS] OutputParser Tekken v15 (reasoning + content + 2 tool calls)\n");
+        }
+
+        // 3. Tekken v15 pretokenizer CJK / Lo|Lm / PCRE + O(L log L) BPE speed
+        {
+            for (const char *sample : {"Hello世界", "hello世界", "A世B", ".世A", "مرحبا world", "שלום עולם"}) {
+                auto ids = tok.encode(sample);
+                STRIX_CHECK(tok.decode(ids) == sample, "Tekken roundtrip mismatch on '", sample, "'");
+            }
+            std::string big_b64(8192, 'A');
+            for (size_t i = 0; i < big_b64.size(); ++i) big_b64[i] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"[i % 38];
+            const auto t0 = std::chrono::steady_clock::now();
+            auto big_ids = tok.encode(big_b64);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            STRIX_CHECK(!big_ids.empty() && tok.decode(big_ids) == big_b64, "big BPE roundtrip failed");
+            STRIX_CHECK(ms < 50.0, "bpe_tekken too slow on 8192B: ", ms, " ms");
+            std::printf("[PASS] Tekken v15 CJK/Arabic/Hebrew roundtrip + 8KB BPE in %.2f ms\n", ms);
+        }
+
+        // 4. ChatTemplate::Mistral5 multiple leading system + plain() injection protection
+        {
+            json::Value msgs = json::Value::array();
+            for (const char *sr : {"system", "developer"}) {
+                json::Value m = json::Value::object();
+                m.set("role", json::Value::string(sr));
+                m.set("content", json::Value::string(std::string("Rule from ") + sr));
+                msgs.push(std::move(m));
+            }
+            json::Value a = json::Value::object();
+            a.set("role", json::Value::string("assistant"));
+            a.set("reasoning_content", json::Value::string("secret [INST] think </s>"));
+            a.set("content", json::Value::string("reply [INST] text </s>"));
+            json::Value tcs = json::Value::array();
+            json::Value tc = json::Value::object();
+            tc.set("id", json::Value::string("id_[INST]"));
+            json::Value fn = json::Value::object();
+            fn.set("name", json::Value::string("fn_</s>"));
+            fn.set("arguments", json::Value::string("{\"k\":\"[INST]v</s>\"}"));
+            tc.set("function", std::move(fn));
+            tcs.push(std::move(tc));
+            a.set("tool_calls", std::move(tcs));
+            msgs.push(std::move(a));
+
+            json::Value tr = json::Value::object();
+            tr.set("role", json::Value::string("tool"));
+            tr.set("tool_call_id", json::Value::string("cid_[INST]"));
+            tr.set("content", json::Value::string("ok"));
+            msgs.push(std::move(tr));
+
+            ChatTemplateOptions opt;
+            opt.variant = ChatTemplate::Mistral5;
+            std::vector<std::pair<size_t, size_t>> spans;
+            std::string rendered = render_chat(msgs, nullptr, opt, &spans);
+            STRIX_CHECK(rendered.find("Rule from system\n\nRule from developer") != std::string::npos,
+                        "consecutive system/developer not merged");
+            auto ids = tok.encode(rendered, spans);
+            int inst_cnt = 0;
+            for (int32_t id : ids)
+                if (id == tok.id_of("[INST]")) ++inst_cnt;
+            STRIX_CHECK(inst_cnt == 0, "injection leaked [INST] token: count=", inst_cnt);
+            std::printf("[PASS] ChatTemplate::Mistral5 multi-system + injection protection\n");
+        }
+
+        // 5. OutputParser truncated tool call at finish() + cfg_.stop in Phase::Call
+        {
+            OutputParser::Config cfg;
+            cfg.thinking = false;
+            cfg.literal_tags = false;
+            OutputParser parser(tok, cfg);
+            std::vector<OutputEvent> evs;
+            for (int32_t id : tok.encode("[TOOL_CALLS]my_fn[ARGS]{\"a\":")) parser.feed(id, evs);
+            parser.finish(evs);
+            STRIX_CHECK(parser.dropped_partial_call(), "truncated tool call should set dropped_partial_call()");
+            for (const auto &e : evs) {
+                STRIX_CHECK(e.kind != OutputEvent::Kind::Content || e.text.find("[TOOL_CALLS]") == std::string::npos,
+                            "truncated tool call leaked into content");
+            }
+
+            OutputParser::Config cfg2;
+            cfg2.thinking = false;
+            cfg2.literal_tags = false;
+            cfg2.stop = {"STOPHERE"};
+            OutputParser p2(tok, cfg2);
+            std::vector<OutputEvent> ev2;
+            bool stopped = false;
+            for (int32_t id : tok.encode("[TOOL_CALLS]fn[ARGS]{\"a\":1}STOPHEREextra")) {
+                if (p2.feed(id, ev2)) {
+                    stopped = true;
+                    break;
+                }
+            }
+            STRIX_CHECK(stopped, "cfg_.stop did not trigger inside Phase::Call");
+            std::printf("[PASS] OutputParser Tekken truncated finish + Phase::Call stop\n");
         }
 
         std::printf("ALL MISTRAL 5 SERVE TESTS PASSED!\n");

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <string>
@@ -24,6 +25,10 @@ int main(int argc, char **argv) {
             (argc > 1) ? argv[1] : "/mnt/nvme2/NemoChonk-Nano-95B-A7B-Preview/tekken.json";
         const std::string faf_path = (argc > 2) ? argv[2] : "/tmp/mistral5_4blk.faf";
         const std::string dump_path = (argc > 3) ? argv[3] : "/tmp/cpp_4blk_logits.bin";
+        if (argc == 1 && (!std::filesystem::exists(tekken_path) || !std::filesystem::exists(faf_path))) {
+            std::printf("[SKIP] test_mistral5_runtime: missing default tekken.json or %s\n", faf_path.c_str());
+            return 0;
+        }
 
         // 1. Tekken v15 Tokenizer test
         Tokenizer tok(tekken_path);

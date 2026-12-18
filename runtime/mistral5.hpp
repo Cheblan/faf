@@ -131,6 +131,8 @@ public:
 
     const Block &block(int64_t i) const { return blocks_.at(static_cast<size_t>(i)); }
     const uint16_t *embed() const { return embed_; }
+    bool embed_is_q8() const { return embed_is_q8_; }
+    const Q8DeviceView &embed_q8() const { return embed_q8_; }
     const float *readout_logit() const { return readout_logit_; }
     const float *final_norm() const { return final_norm_; }
     const QWeightView &lm_head() const { return lm_head_; }
@@ -158,7 +160,9 @@ private:
     bool has_mtp_ = false;
     std::unique_ptr<FafDevice> w_;
     std::vector<Block> blocks_;
+    bool embed_is_q8_ = false;
     const uint16_t *embed_ = nullptr;
+    Q8DeviceView embed_q8_{};
     const float *readout_logit_ = nullptr;
     const float *final_norm_ = nullptr;
     QWeightView lm_head_;
@@ -272,6 +276,7 @@ private:
     void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T,
                      bool shared_from_rot = false);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
+    void run_embedding_lookup(const int32_t *ids, int64_t n, void *out, int64_t copies = 1, int64_t out_ts = 0);
     void run_mtp_body(int seq, int32_t token_id, int64_t step);
     void ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t max_R, int32_t max_cap);
     void ensure_cand_ws(int64_t rows, int64_t n_valid);
@@ -292,7 +297,8 @@ private:
     DeviceBuffer<uint8_t> verify_h_post_;
     DeviceBuffer<uint8_t> dsa_qkv_, dsa_q_, dsa_ao_;
     DeviceBuffer<uint8_t> idx_q_in_, idx_q_, idx_k_;
-    DeviceBuffer<float> idx_w_, idx_scores_;
+    DeviceBuffer<float> idx_w_;
+    DeviceBuffer<uint16_t> idx_scores_;
     DeviceBuffer<int32_t> idx_topk_;
     DeviceBuffer<uint8_t> idx_topk_ws_;
     DeviceBuffer<float> dsa_split_ws_;

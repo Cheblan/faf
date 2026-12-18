@@ -50,7 +50,7 @@ public:
                            const LogitMasks *masks = nullptr) override;
 
     bool has_mtp() const override { return mtp_; }
-    float mtp_draft_step_ms() const override { return 2.5f; }
+    float mtp_draft_step_ms() const override { return 1.0f; }
     std::vector<float> forward_mtp(int32_t token_id, int64_t step) override {
         return session_->forward_mtp(token_id, step, 0);
     }
@@ -100,7 +100,6 @@ private:
     std::unique_ptr<Mistral5Session> session_;
     std::vector<std::vector<Mistral5Snapshot>> snapshots_;
     std::vector<std::vector<bool>> snap_valid_;
-    std::vector<std::vector<int32_t>> verify_ids_per_seq_;
 };
 
 }  // namespace strix
