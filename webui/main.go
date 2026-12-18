@@ -49,10 +49,17 @@ func resolveRuntime(rtFlag, socketFlag, container, unit string) (engineRuntime, 
 	switch strings.ToLower(strings.TrimSpace(rtFlag)) {
 	case "", "auto":
 		if socketFlag != "" {
-			if strings.Contains(strings.ToLower(socketFlag), "docker") {
+			lower := strings.ToLower(socketFlag)
+			if strings.Contains(lower, "control.sock") || strings.Contains(lower, "supervisor") {
+				return newSupervisor(socketFlag), nil
+			}
+			if strings.Contains(lower, "docker") {
 				return newDocker(socketFlag, container), nil
 			}
 			return newPodman(socketFlag, container), nil
+		}
+		if socketExists("/run/fastasfuck/control.sock") {
+			return newSupervisor("/run/fastasfuck/control.sock"), nil
 		}
 		for _, c := range []struct {
 			kind, path string
@@ -71,6 +78,8 @@ func resolveRuntime(rtFlag, socketFlag, container, unit string) (engineRuntime, 
 			return newSystemdRuntime(true, unit), nil
 		}
 		return newPodman("/run/podman.sock", container), nil
+	case "supervisor":
+		return newSupervisor(pickSocket(socketFlag, "/run/fastasfuck/control.sock")), nil
 	case "podman":
 		return newPodman(pickSocket(socketFlag, "/run/podman.sock", podmanUserSock), container), nil
 	case "docker":
@@ -80,15 +89,16 @@ func resolveRuntime(rtFlag, socketFlag, container, unit string) (engineRuntime, 
 	case "systemd-user":
 		return newSystemdRuntime(true, unit), nil
 	default:
-		return nil, errors.New("--runtime must be one of: auto, podman, docker, systemd, systemd-user")
+		return nil, errors.New("--runtime must be one of: auto, supervisor, podman, docker, systemd, systemd-user")
 	}
 }
 
 func main() {
-	runtimeFlag := flag.String("runtime", "auto", "engine runtime: auto, podman, docker, systemd, systemd-user")
-	socket := flag.String("socket", "", "Podman/Docker API unix socket")
+	runtimeFlag := flag.String("runtime", "auto", "engine runtime: auto, supervisor, podman, docker, systemd, systemd-user")
+	socket := flag.String("socket", "", "supervisor or Podman/Docker API unix socket")
 	container := flag.String("engine-container", "fastasfuck", "name of the engine container (podman/docker)")
 	unit := flag.String("engine-unit", "fastasfuck-server.service", "systemd unit name (systemd/systemd-user)")
+	engineHost := flag.String("engine-host", "", "optional engine hostname override for health/metrics polling (e.g. fastasfuck)")
 	profiles := flag.String("profiles", "/profiles", "directory of engine .conf files")
 	checker := flag.String("checker", "/app/cfgcheck", "binary built from cfgcheck.cpp")
 	modelsDir := flag.String("models-dir", "", "optional models directory override for cfgcheck")
@@ -112,6 +122,7 @@ func main() {
 		log.Fatal(err)
 	}
 	a.modelsDir = *modelsDir
+	a.engineHost = strings.TrimSpace(*engineHost)
 	address := net.JoinHostPort(*host, strconv.Itoa(*port))
 	listener, err := net.Listen("tcp", address)
 	if err != nil {

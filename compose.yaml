@@ -1,0 +1,55 @@
+# Podman Compose stack for fastasfuck + fastasfuck-webui (no podman.sock required).
+# Usage:
+#   FAF_MODELS_DIR=/models podman compose up -d
+#   FAF_MODELS_DIR=/models podman-compose up -d
+#
+# On SELinux hosts (Fedora/RHEL), append :Z to bind mounts if needed.
+
+services:
+  fastasfuck:
+    image: ghcr.io/cheblan/fastasfuck:latest
+    container_name: fastasfuck
+    restart: unless-stopped
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    security_opt:
+      - seccomp=unconfined
+    entrypoint: ["/opt/fastasfuck/bin/fastasfuck-supervisor"]
+    command:
+      - --server=/opt/fastasfuck/bin/fastasfuck_server
+      - --config=/profiles/.active.conf
+      - --fallback-config=/opt/fastasfuck/fastasfuck-server.conf
+      - --socket=/run/fastasfuck/control.sock
+      - --socket-mode=0666
+    ports:
+      - "5300:5300"
+    volumes:
+      - ${FAF_MODELS_DIR:-/models}:/models:rw
+      - faf-profiles:/profiles
+      - faf-run:/run/fastasfuck
+
+  fastasfuck-webui:
+    image: ghcr.io/cheblan/fastasfuck-webui:latest
+    container_name: fastasfuck-webui
+    restart: unless-stopped
+    depends_on:
+      - fastasfuck
+    command:
+      - --host=0.0.0.0
+      - --port=5380
+      - --runtime=supervisor
+      - --socket=/run/fastasfuck/control.sock
+      - --engine-host=fastasfuck
+      - --profiles=/profiles
+      - --models-dir=/models
+    ports:
+      - "127.0.0.1:5380:5380"
+    volumes:
+      - ${FAF_MODELS_DIR:-/models}:/models:ro
+      - faf-profiles:/profiles
+      - faf-run:/run/fastasfuck
+
+volumes:
+  faf-profiles:
+  faf-run:

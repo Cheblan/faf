@@ -37,8 +37,8 @@ var (
 )
 
 type app struct {
-	dir, checker, docs, static, modelsDir string
-	rt                                    engineRuntime
+	dir, checker, docs, static, modelsDir, engineHost string
+	rt                                                engineRuntime
 	history                               history // sampled metrics (history.go)
 
 	profileMu sync.Mutex // serializes profile writes
@@ -463,7 +463,7 @@ func (a *app) defaultProfile() string {
 }
 
 func (a *app) activate(name string, data []byte) error {
-	if err := atomicWrite(a.activeConf(), data, 0o600); err != nil {
+	if err := atomicWrite(a.activeConf(), data, 0o640); err != nil {
 		return err
 	}
 	return atomicWrite(filepath.Join(a.dir, ".active"), []byte(name), 0o600)
@@ -481,11 +481,15 @@ func (a *app) values(data []byte) (effective, own map[string]string) {
 func (a *app) address(data []byte) (string, int) {
 	effective, _ := a.values(data)
 	host := effective["host"]
-	switch host {
-	case "", "0.0.0.0":
-		host = "127.0.0.1"
-	case "::":
-		host = "::1"
+	if a.engineHost != "" {
+		host = a.engineHost
+	} else {
+		switch host {
+		case "", "0.0.0.0":
+			host = "127.0.0.1"
+		case "::":
+			host = "::1"
+		}
 	}
 	port, err := strconv.Atoi(effective["port"])
 	if err != nil {
