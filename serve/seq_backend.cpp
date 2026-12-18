@@ -289,6 +289,10 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
         runs.push_back(p.run), members.push_back(s), rows += r;
         if (!p.batchable) break;
     }
+    float verify_extra_ms = 0.0f;
+    for (const auto &r : runs) {
+        verify_extra_ms += be_.mtp_verify_extra_ms(be_.pos(r.seq), static_cast<int64_t>(r.ids.size()));
+    }
     busy_ = true;
     lock.unlock();
     std::vector<LogitRows> out;
@@ -320,7 +324,7 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
                            kOutlierWarmupRounds, kEmaDecay);
         if (hw_prof_) {
             const bool is_solo = (members.size() == 1);
-            const float expected_v_ms = hw_prof_->get_verify_cost(rows, is_solo);
+            const float expected_v_ms = hw_prof_->get_verify_cost(rows, is_solo) + verify_extra_ms;
             if (expected_v_ms > 1.0f) {
                 const float verify_eff = std::max(0.1f, round_gpu_ms - std::min(round_gpu_ms - 0.1f, (float)batch_draft_ms));
                 const float ratio = std::clamp(verify_eff / expected_v_ms, 0.5f, 3.0f);
@@ -386,6 +390,10 @@ void GpuArbiter::run_draft_batch(std::unique_lock<std::mutex> &lock) {
         }
     }
     if (runs.empty()) return;
+    float draft_extra_ms = 0.0f;
+    for (const auto &r : runs) {
+        draft_extra_ms += be_.mtp_draft_extra_ms(be_.pos(r.seq));
+    }
     busy_ = true;
     lock.unlock();
 
@@ -428,7 +436,8 @@ void GpuArbiter::run_draft_batch(std::unique_lock<std::mutex> &lock) {
         update_clamped_ema(step_ms, bk.draft_rounds, bk.draft_outliers, bk.ema_draft_step_ms,
                            kOutlierWarmupRounds, kEmaDecay);
         if (hw_prof_) {
-            const float expected_d_ms = hw_prof_->get_draft_cost((int)members.size(), (int)epoch_.size());
+            const float expected_d_ms =
+                hw_prof_->get_draft_cost((int)members.size(), (int)epoch_.size()) + draft_extra_ms;
             if (expected_d_ms > 0.1f) {
                 const float ratio = std::clamp((float)actual_draft_ms / expected_d_ms, 0.5f, 3.0f);
                 bk.s_draft = (bk.draft_rounds == 0) ? ratio : ((1.0f - kEmaDecay) * bk.s_draft + kEmaDecay * ratio);
