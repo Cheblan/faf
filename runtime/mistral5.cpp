@@ -389,15 +389,14 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     s_in_buf_ = alloc_act(max_chunk_ * dm.d, "s_in_buf");
 
     const int64_t gdp_c = dm.gdp_conv_c(), gdp_o = dm.gdp_o_dim();
+    const int64_t gdp_dec_rows = std::min<int64_t>(max_chunk_, 32);
     gdp_proj_ = alloc_act(max_chunk_ * (gdp_c + gdp_o), "gdp_proj");
-    gdp_qkv_ = alloc_act(max_chunk_ * gdp_c, "gdp_qkv");
+    gdp_qkv_ = alloc_act(gdp_dec_rows * gdp_c, "gdp_qkv");
     gdp_db_ = alloc_act(max_chunk_ * (dm.gdp_hv + dm.gdp_hv * dm.gdp_nh), "gdp_db");
-    gdp_beta_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.gdp_hv * dm.gdp_nh), "gdp_beta");
-    gdp_g_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.gdp_hv), "gdp_g");
-    gdp_out_ = alloc_act(max_chunk_ * gdp_o, "gdp_out");
+    gdp_beta_ = DeviceBuffer<float>(static_cast<size_t>(gdp_dec_rows * dm.gdp_hv * dm.gdp_nh), "gdp_beta");
+    gdp_g_ = DeviceBuffer<float>(static_cast<size_t>(gdp_dec_rows * dm.gdp_hv), "gdp_g");
+    gdp_out_ = alloc_act(gdp_dec_rows * gdp_o, "gdp_out");
     gdp_normed_ = alloc_act(max_chunk_ * gdp_o, "gdp_normed");
-    gdp_wy_ws_ = DeviceBuffer<uint8_t>(
-        std::max<size_t>(64, gdp_wy_workspace_bytes(max_chunk_, dm.gdp_hv, dm.gdp_dk, dm.gdp_dv)), "gdp_wy_ws");
 
     const int64_t v_rows = std::min(max_chunk_, kMaxVerifyRows);
     verify_gdp_proj_.reserve(dm.n_gdp);
@@ -1172,24 +1171,31 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         fs.nh = dm.gdp_nh;
         fs.in_ts = gdp_c + gdp_o;
         fs.db_ts = dm.gdp_hv + dm.gdp_hv * dm.gdp_nh;
-        gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log,
-                  b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
-        gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), T, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
-                       dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_,
-                       GdpPath::Auto, gdp_wy_ws_.get());
-        if (b.gdp_wo.bits == 10 && T <= 16 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
-            ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
-            ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
-            gdp_gated_rmsnorm_fwht128_in_f16(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
-                                             b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act,
-                                             stream_);
-            linear_ht4_raw(ht4_sc_.x_f16, b.gdp_wo.ht4, ht4_sc_.y_f32, T, stream_);
-            mixer_y_rot_ready = true;
-            mixer_sv = b.gdp_wo.ht4.sv;
-        } else {
-            gdp_gated_rmsnorm(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm, gdp_normed_.get(), T, dm.gdp_hv,
-                              dm.gdp_dv, dm.norm_eps, act, stream_);
+        if (T >= 32) {
+            gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
+                           b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), b.gdp_o_norm, gdp_normed_.get(),
+                           dm.norm_eps, act, stream_);
             run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+        } else {
+            gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log,
+                      b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
+            gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), T, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
+                           dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_,
+                           GdpPath::PerToken);
+            if (b.gdp_wo.bits == 10 && T <= 16 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+                ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
+                ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
+                gdp_gated_rmsnorm_fwht128_in_f16(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
+                                                 b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps,
+                                                 act, stream_);
+                linear_ht4_raw(ht4_sc_.x_f16, b.gdp_wo.ht4, ht4_sc_.y_f32, T, stream_);
+                mixer_y_rot_ready = true;
+                mixer_sv = b.gdp_wo.ht4.sv;
+            } else {
+                gdp_gated_rmsnorm(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm, gdp_normed_.get(), T,
+                                  dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act, stream_);
+                run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
+            }
         }
     } else {
         const float *sc_read = (bi.ffn == 'E') ? b.moe_shortcut_read_logit : nullptr;
