@@ -113,6 +113,22 @@ __global__ void dup_up3d_temporal_kernel(const uint16_t *x, uint16_t *out, int64
     }
 }
 
+// Unpatchify: out[t, h*p+p2, w*p+p1, c] = x[t, h, w, c*p*p + p1*p + p2].
+__global__ void unpatchify_kernel(const uint16_t *x, uint16_t *out, int64_t T, int64_t H, int64_t W, int64_t c,
+                                  int64_t p) {
+    const int64_t Ho = H * p, Wo = W * p;
+    const int64_t total = T * Ho * Wo * c;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t ci = idx % c;
+        const int64_t pos = idx / c;
+        const int64_t wo = pos % Wo, ho = (pos / Wo) % Ho, t = pos / (Ho * Wo);
+        const int64_t h = ho / p, p2 = ho % p, w = wo / p, p1 = wo % p;
+        const int64_t ch = ci * p * p + p1 * p + p2;
+        out[idx] = x[((t * H + h) * W + w) * c * p * p + ch];
+    }
+}
+
 }  // namespace
 
 void im2col_causal(const void *x, const void *cache, void *out, int64_t T, int64_t H, int64_t W, int64_t C,
@@ -164,6 +180,17 @@ void dup_up3d_temporal(const void *x, void *out, int64_t T, int64_t H, int64_t W
     const int64_t out_T = T * ft - trim;
     dup_up3d_temporal_kernel<<<wan_grid(out_T * H * fs * W * fs * out_c), kWanBlock, 0, stream>>>(
         (const uint16_t *)x, (uint16_t *)out, T, H, W, in_c, out_c, ft, fs, repeats, out_T, trim);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void unpatchify(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t c, int64_t p,
+                hipStream_t stream) {
+    const char *fn = "unpatchify";
+    STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(T >= 1 && H >= 1 && W >= 1 && c >= 1 && p >= 1, fn, ": T=", T, " H=", H, " W=", W, " c=", c,
+                " p=", p);
+    unpatchify_kernel<<<wan_grid(T * H * p * W * p * c), kWanBlock, 0, stream>>>((const uint16_t *)x,
+                                                                                 (uint16_t *)out, T, H, W, c, p);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 

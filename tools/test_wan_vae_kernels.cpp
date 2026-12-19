@@ -207,6 +207,37 @@ void test_dup_up3d_temporal(int64_t T, int64_t H, int64_t W, int64_t in_c, int64
     report(nm, (size_t)out_T * H * fs * W * fs * out_c, mism);
 }
 
+void cpu_unpatchify(const std::vector<uint16_t> &x, std::vector<uint16_t> &out, int64_t T, int64_t H, int64_t W,
+                    int64_t c, int64_t p) {
+    const int64_t Ho = H * p, Wo = W * p;
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t h = 0; h < H; ++h)
+            for (int64_t w = 0; w < W; ++w)
+                for (int64_t ci = 0; ci < c; ++ci)
+                    for (int64_t p1 = 0; p1 < p; ++p1)
+                        for (int64_t p2 = 0; p2 < p; ++p2) {
+                            const uint16_t v =
+                                x[(t * H + h) * W * c * p * p + w * c * p * p + ci * p * p + p1 * p + p2];
+                            out[(t * Ho + h * p + p2) * Wo * c + (w * p + p1) * c + ci] = v;
+                        }
+}
+
+void test_unpatchify(int64_t T, int64_t H, int64_t W, int64_t c, int64_t p, std::mt19937 &rng) {
+    const int64_t nx = T * H * W * c * p * p;
+    auto x = rand_bits((size_t)nx, rng);
+    strix::DeviceBuffer<uint16_t> xd((size_t)nx, "t_x"), od((size_t)T * H * p * W * p * c, "t_out");
+    xd.upload(x);
+    strix::kernels::unpatchify(xd.get(), od.get(), T, H, W, c, p, nullptr);
+    auto got = od.to_host();
+    std::vector<uint16_t> ref((size_t)T * H * p * W * p * c);
+    cpu_unpatchify(x, ref, T, H, W, c, p);
+    size_t mism = 0;
+    for (size_t i = 0; i < ref.size(); ++i) mism += (got[i] != ref[i]);
+    char nm[64];
+    std::snprintf(nm, sizeof(nm), "unpatchify T%lld p%lld", (long long)T, (long long)p);
+    report(nm, (size_t)T * H * p * W * p * c, mism);
+}
+
 }  // namespace
 
 int main() {
@@ -226,6 +257,8 @@ int main() {
     test_dup_up3d_temporal(1, 3, 3, 8, 8, 2, 2, true, rng);
     test_dup_up3d_temporal(2, 3, 3, 8, 8, 2, 2, false, rng);
     test_dup_up3d_temporal(2, 2, 2, 8, 4, 1, 2, false, rng);
+    test_unpatchify(1, 3, 3, 3, 2, rng);
+    test_unpatchify(2, 2, 4, 3, 2, rng);
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

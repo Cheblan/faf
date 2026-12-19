@@ -24,6 +24,8 @@
 //   - dup_up3d_temporal:   the WanResidualUpBlock avg-shortcut (DupUp3D): channel repeat + temporal
 //                     (ft) and spatial (fs) duplication with channel-to-space mapping, optional
 //                     first_chunk trim of ft-1 leading frames.
+//   - unpatchify:       [T, H, W, c*p*p] -> [T, H*p, W*p, c]; out[t, h*p+p2, w*p+p1, c] =
+//                     x[t, h, w, c*p*p + p1*p + p2] (the decoder's final patch un-fold).
 //
 // All run on the activation dtype (BF16) with the engine's FP32-math / one-rounding convention.
 
@@ -58,5 +60,9 @@ void temporal_interleave(const void *x, void *out, int64_t T, int64_t H, int64_t
 // ic = (oc*ft*fs*fs + ft_i*fs*fs + fs1*fs + fs2) / repeats.
 void dup_up3d_temporal(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t in_c, int64_t out_c,
                        int64_t ft, int64_t fs, bool first_chunk, hipStream_t stream);
+
+// Unpatchify: x [T, H, W, c*p*p] -> out [T, H*p, W*p, c];
+// out[t, h*p+p2, w*p+p1, c] = x[t, h, w, c*p*p + p1*p + p2].
+void unpatchify(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t c, int64_t p, hipStream_t stream);
 
 }  // namespace strix::kernels
