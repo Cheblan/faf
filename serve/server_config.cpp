@@ -381,8 +381,9 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"sampled-gate", K::Text, 0, 0, "cost", "MTP gate rule for sampling (T > 0): cost or margin"},
         {"mtp-lut-mode", K::Text, 0, 0, "auto", "MTP cost-gating acceptance model: auto (online LUT) or static (alpha/beta/bias)"},
         {"mtp-speculative", K::Text, 0, 0, "auto",
-         "Leviathan speculative sampling at T > 0: auto (on when T > 0 and backend exposes draft candidates; works with "
-         "any top_k/top_p/min_p), on (same as auto), off (argmax drafts only)"},
+         "Leviathan lossless speculative sampling at T > 0 (exact target distribution; never runs at T = 0, "
+         "bit-identity untouched): auto (on when T > 0 and backend exposes draft candidates; works with any "
+         "top_k/top_p/min_p), on (same as auto), off (argmax drafts only; slower at T > 0, keep auto/on)"},
         {"mtp-calib", K::OnOff, 0, 0, "on", "MTP auto-calibration at server startup"},
         {"mtp-calib-cache", K::OnOff, 0, 0, "on", "enable disk caching of calibrated MTP profiles"},
         {"mtp-calib-cache-file", K::PathOrOff, 0, 0, "off", "path to MTP calibration cache JSON file (off = automatic)"},
