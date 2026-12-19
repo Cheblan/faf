@@ -48,8 +48,17 @@ void init_noise_bf16(std::vector<uint16_t> &x, uint64_t seed) {
 }  // namespace
 
 std::vector<uint16_t> QwenImageGenerator::generate(const std::vector<int32_t> &ids, int64_t drop_idx,
-                                                   const QwenImageGenOptions &opt, hipStream_t stream) const {
+                                                   const QwenImageGenOptions &opt, hipStream_t stream,
+                                                   const GenSubmit *submit) const {
     const char *fn = "QwenImageGenerator::generate";
+    // Each GPU quantum (text-encode / denoise step / VAE decode) goes through `submit` when the caller supplied one
+    // (the arbiter interleave), so LLM decode can run between quanta; null => run inline as before.
+    const auto runq = [&](const std::function<void()> &f) {
+        if (submit && *submit)
+            (*submit)(f);
+        else
+            f();
+    };
     const QwenImageTxtDims &TD = txt_.dims();
     const QwenImageDims &DD = dit_.dims();
     const QwenImageVaeDims &VD = vae_.dims();
@@ -81,7 +90,10 @@ std::vector<uint16_t> QwenImageGenerator::generate(const std::vector<int32_t> &i
     QwenImageTxtScratchBuffers txt_sb;
     txt_sb.ensure(txt_, full_len);
     DeviceBuffer<uint16_t> emb_dev((size_t)full_len * TD.hidden, "gen emb");
-    txt_.forward(ids_dev.get(), full_len, emb_dev.get(), txt_sb.scratch(), stream);
+    runq([&] {
+        txt_.forward(ids_dev.get(), full_len, emb_dev.get(), txt_sb.scratch(), stream);
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream), fn, ": text-encode sync");
+    });
     const uint16_t *txt_emb = emb_dev.get() + (size_t)drop_idx * TD.hidden;
 
     // Initial noise + the per-step buffers.
@@ -105,8 +117,10 @@ std::vector<uint16_t> QwenImageGenerator::generate(const std::vector<int32_t> &i
         st.txt_len = i == 0 ? txt_len : 0;
         st.timestep = sched.sigmas[(size_t)i];  // t in [0,1]: the pipeline's timestep/1000 == sigma
         st.noise_pred = np_dev.get();
-        dit_.forward(st, grid_h, grid_w, i == 0, cache, sb.scratch(), stream);
-        STRIX_HIP_CHECK(hipStreamSynchronize(stream), fn, ": forward sync at step ", i);
+        runq([&] {
+            dit_.forward(st, grid_h, grid_w, i == 0, cache, sb.scratch(), stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), fn, ": forward sync at step ", i);
+        });
         STRIX_HIP_CHECK(hipMemcpy(np_host.data(), np_dev.get(), np_host.size() * sizeof(uint16_t),
                                   hipMemcpyDeviceToHost),
                         fn, ": noise_pred readback at step ", i);
@@ -122,8 +136,10 @@ std::vector<uint16_t> QwenImageGenerator::generate(const std::vector<int32_t> &i
 
     const int64_t H_img = H_lat * VD.spatial_scale, W_img = W_lat * VD.spatial_scale;
     DeviceBuffer<uint16_t> img_dev((size_t)H_img * W_img * 4, "gen image");
-    vae_.decode(denorm_dev.get(), H_lat, W_lat, img_dev.get(), stream);
-    STRIX_HIP_CHECK(hipStreamSynchronize(stream), fn, ": decode sync");
+    runq([&] {
+        vae_.decode(denorm_dev.get(), H_lat, W_lat, img_dev.get(), stream);
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream), fn, ": decode sync");
+    });
     return img_dev.to_host();
 }
 

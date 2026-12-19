@@ -15,6 +15,7 @@
 #include "runtime/qwen4moe.hpp"
 #include "runtime/mistral5.hpp"
 #include "serve/engine.hpp"
+#include "serve/seq_backend.hpp"
 #include "serve/http_server.hpp"
 #include "serve/json.hpp"
 #include "serve/lm_head_lora.hpp"
@@ -877,6 +878,15 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         if (server_ptr) server_ptr->stop();
     };
     Engine engine(backend, tok, eng_opts);
+    // Wire the image backend's GPU quanta to the arbiter so a render interleaves with LLM decode (gate 2).
+    // The arbiter exists once the Engine is built; with no gen backend the render path is untouched.
+    if (gen_backend)
+        gen_backend->set_gen_submit([&engine](const std::function<void()> &f) {
+            if (GpuArbiter *arb = engine.arbiter())
+                arb->run_gen(f);
+            else
+                f();
+        });
     HttpServer server(engine, tok, cfg);
     const int port = server.bind();
     server_ptr = &server;

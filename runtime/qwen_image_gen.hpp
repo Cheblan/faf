@@ -29,9 +29,14 @@
 #include "runtime/qwen_image_vae.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace strix {
+
+// Optional arbiter hook: wraps one GPU quantum (a text-encode / denoise step / VAE decode) so the caller can
+// submit it to a GPU scheduler (GpuArbiter::run_gen) that interleaves it with LLM decode. Null => run inline.
+using GenSubmit = std::function<void(const std::function<void()> &)>;
 
 struct QwenImageGenOptions {
     int num_steps = 28;              // flow-match denoise steps
@@ -60,7 +65,8 @@ public:
     // last, row = h*W + w). Allocates its scratch/cache/buffers per call; the stream is the caller's
     // and is synchronized before returning.
     std::vector<uint16_t> generate(const std::vector<int32_t> &ids, int64_t drop_idx,
-                                   const QwenImageGenOptions &opt, hipStream_t stream) const;
+                                   const QwenImageGenOptions &opt, hipStream_t stream,
+                                   const GenSubmit *submit = nullptr) const;
 
 private:
     const QwenImageTxt &txt_;

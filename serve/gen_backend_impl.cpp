@@ -51,9 +51,10 @@ void png_sink(void *context, void *data, int size) {
 
 class QwenImageGenBackend : public ImageGen {
 public:
-    QwenImageGenBackend(std::string tok_path, std::string txt_path, std::string dit_path, std::string vae_path)
+    QwenImageGenBackend(std::string tok_path, std::string txt_path, std::string dit_path, std::string vae_path,
+                        GenQuotaSubmit submit)
         : tok_(tok_path), txt_(txt_path, kernels::Act::BF16), dit_(dit_path, kernels::Act::BF16),
-          vae_(vae_path, kernels::Act::BF16) {
+          vae_(vae_path, kernels::Act::BF16), submit_(std::move(submit)) {
         STRIX_HIP_CHECK(hipStreamCreate(&stream_));
     }
 
@@ -63,6 +64,8 @@ public:
            << ", vae scale=" << vae_.dims().spatial_scale << ")";
         return os.str();
     }
+
+    void set_gen_submit(const GenQuotaSubmit &submit) override { submit_ = submit; }
 
     std::vector<uint8_t> generate_png(const ImageGenRequest &req) const override {
         std::lock_guard<std::mutex> guard(mu_);
@@ -84,7 +87,11 @@ public:
         opt.seed = req.seed;
 
         const QwenImageGenerator gen(txt_, dit_, vae_);
-        const std::vector<uint16_t> img = gen.generate(qp.ids, qp.drop_idx, opt, stream_);
+        // Route each GPU quantum through the arbiter when a submit hook is present (Phase 1 interleave);
+        // otherwise run inline. The lambda only adapts the stored hook to the runtime's GenSubmit signature.
+        const GenQuotaSubmit hook = submit_ ? submit_ : GenQuotaSubmit{};
+        const std::vector<uint16_t> img =
+            gen.generate(qp.ids, qp.drop_idx, opt, stream_, hook ? &hook : nullptr);
 
         const int64_t n_px = (int64_t)req.height * req.width;
         STRIX_CHECK(img.size() == (size_t)n_px * 4, "image gen: decode size ", img.size(), " != ", n_px * 4);
@@ -116,11 +123,13 @@ private:
     QwenImageDiT dit_;
     QwenImageVae vae_;
     hipStream_t stream_ = nullptr;
+    GenQuotaSubmit submit_;
 };
 
 std::unique_ptr<ImageGen> make_qwen_image_gen_backend(const std::string &tokenizer_path, const std::string &txt_faf,
-                                                      const std::string &dit_faf, const std::string &vae_faf) {
-    return std::make_unique<QwenImageGenBackend>(tokenizer_path, txt_faf, dit_faf, vae_faf);
+                                                      const std::string &dit_faf, const std::string &vae_faf,
+                                                      const GenQuotaSubmit &submit) {
+    return std::make_unique<QwenImageGenBackend>(tokenizer_path, txt_faf, dit_faf, vae_faf, submit);
 }
 
 }  // namespace strix

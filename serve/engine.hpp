@@ -868,6 +868,9 @@ public:
 
     void submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink);
     EngineStats stats() const;
+    // The GPU scheduler shared by every slot (serve/seq_backend.hpp). The image-generation backend submits its
+    // quanta through it (run_gen) so LLM decode interleaves with a render; null before the Engine is built.
+    GpuArbiter *arbiter() const { return arbiter_.get(); }
     BackendStats backend_stats() const { return be_.backend_stats(); }  // thread-safe per the backend's contract
     int64_t capacity() const { return capacity_; }
     const LmBackend &backend() const { return be_; }
