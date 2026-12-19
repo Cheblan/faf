@@ -117,7 +117,8 @@ bool ban_tokens(LogitRows &rows, int64_t r, const std::vector<int32_t> &ids);
 // candidate path relies on, at 64. Counted from the 4th-best token, so the engine's guards banning up to three of the
 // best ids (ban_tokens: the two end ids and a call opener) cannot lower the cut below what was checked. Requires T > 0 and no penalties.
 constexpr int64_t kShortlistSupport = 64;
-bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid);
+bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
+                      float preview_cutoff = -1e30f, float preview_margin = 2.0f);
 
 class Sampler {
 public:

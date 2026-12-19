@@ -277,7 +277,8 @@ bool Sampler::shortlist_may_cover() const {
     return p_.min_p > 0.0 || (p_.top_k >= 1 && p_.top_k <= kShortlistSupport);
 }
 
-bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid) {
+bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
+                      float preview_cutoff, float preview_margin) {
     if (p.temperature <= 0 || p.has_penalties() || m < 1) return false;
     if (p.min_p <= 0.0) return p.top_k >= 1 && p.top_k <= kShortlistSupport;
     // The best four finite logits (the 4th is the reference: up to three of the best may get banned).
@@ -295,6 +296,9 @@ bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id
     if (!std::isfinite(ref)) return false;
     // Every token at or above ref + T ln(min_p) (with the candidate path's margin) can be drawn; count them.
     const double cut = (double)ref + p.temperature * (std::log(p.min_p) - 1e-3);
+    // Reject if the Q4 preview cutoff sits too close to the min_p boundary (prevents preview tail misses).
+    if (std::isfinite(preview_cutoff) && preview_cutoff > -1e29f && (double)preview_cutoff + preview_margin >= cut)
+        return false;
     int64_t support = 0;
     for (int64_t i = 0; i < m; ++i)
         if (id[i] >= 0 && id[i] < n_valid && (double)v[i] >= cut) ++support;

@@ -63,6 +63,7 @@ struct Draft2SShortlist {
     const float *vals = nullptr;     // [T, cap]
     const int32_t *ids = nullptr;    // [T, cap]
     const int32_t *cnt = nullptr;    // [T]
+    const int32_t *thr24 = nullptr;  // [T] upper 24 bits of order_key(preview cutoff)
     const uint32_t *nan = nullptr;   // [T] row had a NaN
 };
 Draft2SShortlist draft2s_shortlist(const void *ws, int64_t T, int64_t V, int64_t R, int32_t cap);

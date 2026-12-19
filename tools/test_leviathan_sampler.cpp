@@ -698,6 +698,11 @@ int main() {
         std::vector<float> fv(kCap, -std::numeric_limits<float>::infinity());
         for (int64_t i = 0; i < 300; ++i) fid[(size_t)i] = (int32_t)i, fv[(size_t)i] = flat[(size_t)i];
         STRIX_CHECK(!strix::shortlist_covers(sp, fv.data(), fid.data(), kCap, kNV), "flat row must not be covered");
+        // Preview cutoff close to the min_p boundary must reject (falls back to full row).
+        STRIX_CHECK(!strix::shortlist_covers(sp, sl.cand_v.data(), sl.cand_id.data(), kCap, kNV, /*preview_cutoff=*/6.0f),
+                    "close preview cutoff must reject");
+        STRIX_CHECK(strix::shortlist_covers(sp, sl.cand_v.data(), sl.cand_id.data(), kCap, kNV, /*preview_cutoff=*/-5.0f),
+                    "low preview cutoff must accept");
         SamplingParams sp_k = sp;
         sp_k.min_p = 0.0, sp_k.top_k = 40;
         STRIX_CHECK(strix::shortlist_covers(sp_k, fv.data(), fid.data(), kCap, kNV), "top_k 40 is covered");

@@ -1916,6 +1916,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                         cands_.sl_v.resize(cells);
                         cands_.sl_id.resize(cells);
                         cands_.sl_cnt.resize(static_cast<size_t>(n_logits));
+                        cands_.sl_thr24.resize(static_cast<size_t>(n_logits));
                         STRIX_HIP_CHECK(hipMemcpyAsync(cands_.sl_v.data(), sl.vals, cells * sizeof(float),
                                                        hipMemcpyDeviceToHost, stream_),
                                         "shortlist vals d2h");
@@ -1925,6 +1926,10 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                         STRIX_HIP_CHECK(hipMemcpyAsync(cands_.sl_cnt.data(), sl.cnt, cands_.sl_cnt.size() * sizeof(int32_t),
                                                        hipMemcpyDeviceToHost, stream_),
                                         "shortlist cnt d2h");
+                        STRIX_HIP_CHECK(hipMemcpyAsync(cands_.sl_thr24.data(), sl.thr24,
+                                                       cands_.sl_thr24.size() * sizeof(int32_t),
+                                                       hipMemcpyDeviceToHost, stream_),
+                                        "shortlist thr24 d2h");
                     }
                 } else {
                     if (n_logits > max_logits_rows_) {
