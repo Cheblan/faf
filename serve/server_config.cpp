@@ -337,7 +337,7 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "prompt cache mode: on (RAM + disk), ram (RAM only, zero disk I/O), or off (disabled without purging disk files)"},
         {"prompt-cache-dir", K::Path, 0, 0, models_dir + "/prompt-cache", "the disk prompt cache's directory"},
         {"prompt-cache-gib", K::Int, 0, 1 << 16, "128", "the disk prompt cache's cap in GiB; 0 = no prompt cache"},
-        {"prompt-cache-ram-margin-gib", K::Int, 0, 1 << 12, "4",
+        {"prompt-cache-ram-margin-gib", K::Int, 0, 1 << 12, "8",
          "RAM tier: keep MemAvailable above this many GiB"},
         {"low-memory", K::Text, 0, 0, "adapt",
          "startup memory check: adapt (start with RAM caches turned down, each step logged) or fail (refuse to start "
