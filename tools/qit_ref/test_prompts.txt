@@ -1,0 +1,22 @@
+a red cube on a table
+The quick brown fox jumps over the lazy dog
+A 12-sided die showing 7 next to a sharpened pencil, studio lighting
+你好世界，这是一个测试。
+Qwen-Image generates images from text prompts.
+emoji test: 🎨✨🚀 a cat wearing a hat
+Café naïve résumé — accents and em-dashes
+Numbers and units: 3.14159, 42 kg, 100 km/h, x=7
+Mixed 中文 and English in one prompt 测试test
+Punctuation-heavy: "Hello," she said; it's a "test"! (really?)
+Combining marks: café (e + acute U+0301) and ａｆｕｌｌｗｉｄｔｈ
+A serene mountain landscape at golden hour, reflections on a still lake
+tab	inside	line
+consecutive   spaces   and   trailing   
+Leading and trailing whitespace matter 
+Special chars: <tag> | pipe | ~tilde~ | @at | #hash | $dollar | %pct | ^caret | &amp | *star* | (paren) | [bracket] | {brace} | <angle> | _under_ | +plus | =equals
+The rain in Spain falls mainly on the plain.
+ÿÿÿ y-with-diaeresis and ß sharp-s and Æ Æ ligature
+日本語のテキストと日本語のテキスト。
+한국어 텍스트 тест
+עברית RTL text
+🇬🇧 flag emoji and 👨‍👩‍👧‍👦 family ZWJ sequence
