@@ -14,7 +14,7 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --tokenizer PATH  (default /models/Qwen3.8-Flash-Next/tokenizer.json)
       tokenizer.json
   --temperature X [0, 2]  (default 0.6)
-      default sampling temperature when a request omits temperature (0 = greedy; unset: the model's own - 0.6 Qwen, 1.0 Mistral 5)
+      default sampling temperature when a request omits temperature (0 = greedy)
   --top-p X [0.0001, 1]  (default 0.95)
       default nucleus sampling top_p when a request omits top_p (unset: the model's own - 0.95 Qwen, 1.0 Mistral 5)
   --top-k N [0, 1000000]  (default 20)

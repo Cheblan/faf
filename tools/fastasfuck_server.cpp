@@ -108,8 +108,8 @@ struct ModelSampling {
 };
 // Qwen 3.x / Qwen4 thinking mode: temperature 0.6, top_p 0.95, top_k 20, min_p 0.
 constexpr ModelSampling kQwenSampling{0.6, 0.95, 20, 0.0};
-// Mistral 5 Nano: temperature 1.0, top_p 1.0, min_p 0.005, no top_k.
-constexpr ModelSampling kMistral5Sampling{1.0, 1.0, 0, 0.005};
+// Mistral 5 Nano: temperature 0.6 (coding/agent default), top_p 1.0, min_p 0.005, no top_k.
+constexpr ModelSampling kMistral5Sampling{0.6, 1.0, 0, 0.005};
 
 // Sampling defaults (what a request that omits a field gets): the configuration's --temperature / --top-p / --top-k /
 // --min-p where set (a file or a flag), the model's own recommendation where left at the built-in default.

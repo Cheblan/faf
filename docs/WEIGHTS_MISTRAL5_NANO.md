@@ -73,7 +73,7 @@ The bundled preset (`Rank-3` piecewise `L16+L24+L32`, `L10..L36`, `attn_w = 1.2`
 ```ini
 weights = /models/NemoChonk-Nano-95B-A7B-Preview-faf/weights_speedy_ht4.faf
 tokenizer = /models/NemoChonk-Nano-95B-A7B-Preview-faf/tekken.json
-temperature = 1.0
+temperature = 0.6
 top-p = 1.0
 top-k = 0
 min-p = 0.005

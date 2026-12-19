@@ -218,7 +218,7 @@ Used when a request omits `temperature`, `top_p`, or `top_k`. Explicit request f
 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
-| `temperature` | `Number` | `0.0` to `2.0` | model's own | Default sampling temperature (`0` = greedy). Unset: `0.6` for Qwen, `1.0` for Mistral 5 (each model card's value). |
+| `temperature` | `Number` | `0.0` to `2.0` | `0.6` | Default sampling temperature (`0` = greedy) when a request omits `temperature`. |
 | `top-p` | `Number` | `0.0001` to `1.0` | model's own | Default nucleus sampling `top_p`. Unset: `0.95` for Qwen, `1.0` for Mistral 5. |
 | `top-k` | `Int` | `0` to `1000000` | model's own | Default `top_k` (`0` = off). Unset: `20` for Qwen, `0` for Mistral 5. `1..20` lets the GPU hand back only each row's top candidates (with `lm-head-2stage`); other values verify on full logits rows. Leviathan speculative MTP works with any value. |
 | `min-p` | `Number` | `0.0` to `1.0` | model's own | Default `min_p` (`0` = off): tokens below `min_p` x the top token's probability are cut. Unset: `0` for Qwen, `0.005` for Mistral 5. |
