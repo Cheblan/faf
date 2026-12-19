@@ -801,7 +801,12 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
   };
 
   // Offer a restart only while the engine process that predates the save is still the one running.
-  const offerRestart = !dirty && savedSince !== undefined && savedSince === engine.since && engine.profile === name;
+  const offerRestart =
+    !dirty &&
+    savedSince !== undefined &&
+    savedSince === engine.since &&
+    engine.profile === name &&
+    !['starting', 'stopping'].includes(engine.status);
 
   if (!doc || (!schema && !schemaError)) {
     return (
@@ -1009,7 +1014,15 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
                   <Button variant="text" onClick={() => setSavedSince(undefined)}>
                     Later
                   </Button>
-                  <Button variant="contained" startIcon={<RestartAltRounded />} disabled={offline || missing.length > 0} onClick={() => onAction('restart')}>
+                  <Button
+                    variant="contained"
+                    startIcon={<RestartAltRounded />}
+                    disabled={offline || missing.length > 0}
+                    onClick={() => {
+                      setSavedSince(undefined);
+                      onAction('restart');
+                    }}
+                  >
                     Restart engine
                   </Button>
                 </>
