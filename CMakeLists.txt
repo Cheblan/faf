@@ -220,7 +220,7 @@ strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/l
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
-    kernels/clamped_relu2.hip kernels/gdp.hip kernels/txt_attn.hip kernels/vae.hip)
+    kernels/clamped_relu2.hip kernels/gdp.hip kernels/txt_attn.hip kernels/vae.hip kernels/wan_vae.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_kernels PUBLIC strix_rocm strix_formats)
 
@@ -356,6 +356,7 @@ strix_add_exe(eval_ppl_kld strix_serve_model)
 strix_add_exe(eval_href_faf strix_serve_model)
 strix_add_exe(test_linear_q6 strix_kernels strix_formats)
 strix_add_exe(test_mistral5_kernels strix_kernels strix_formats)
+strix_add_exe(test_wan_vae_kernels strix_kernels)
 strix_add_exe(test_mistral5_paged_kv strix_serve_model)
 strix_add_exe(test_mistral5_runtime strix_serve_model)
 strix_add_exe(test_mistral5_serve strix_serve_model)
