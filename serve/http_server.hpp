@@ -9,6 +9,7 @@
 
 #include "serve/chat_template.hpp"
 #include "serve/engine.hpp"
+#include "serve/gen_backend.hpp"
 #include "serve/response_store.hpp"
 #include "serve/grammar_cache.hpp"
 #include "serve/tokenizer.hpp"
@@ -55,6 +56,10 @@ struct ServerConfig {
     int64_t vision_preprocess_limit = 2;
     // chat-template: the template requests render with (default FlashNext; the Qwen4 pack takes Qwen4).
     ChatTemplate chat_template = ChatTemplate::FlashNext;
+    // Image generation (the "image.txt2img" role backend). Null when no generation weights are
+    // configured: /v1/images/generations then answers 400 and /health reports it disabled (zero
+    // behavior change). Set by the server from the image-gen* config when it loads the Qwen-Image stack.
+    const ImageGen *gen = nullptr;
 };
 
 class HttpServer {

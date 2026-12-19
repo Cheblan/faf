@@ -820,6 +820,28 @@ void HttpServer::fill_chat_generation(const httplib::Request &req, int64_t id, C
     }
 }
 
+// Standard base64 (RFC 4648, padded) for the images/generations b64_json field.
+static std::string base64_encode(const uint8_t *data, size_t n) {
+    static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((n + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= n) {
+        const uint32_t v = (uint32_t)data[i] << 16 | (uint32_t)data[i + 1] << 8 | (uint32_t)data[i + 2];
+        out += tbl[(v >> 18) & 63], out += tbl[(v >> 12) & 63], out += tbl[(v >> 6) & 63], out += tbl[v & 63];
+        i += 3;
+    }
+    const size_t rem = n - i;
+    if (rem == 1) {
+        const uint32_t v = (uint32_t)data[i] << 16;
+        out += tbl[(v >> 18) & 63], out += tbl[(v >> 12) & 63], out += "==";
+    } else if (rem == 2) {
+        const uint32_t v = (uint32_t)data[i] << 16 | (uint32_t)data[i + 1] << 8;
+        out += tbl[(v >> 18) & 63], out += tbl[(v >> 12) & 63], out += tbl[(v >> 6) & 63], out += '=';
+    }
+    return out;
+}
+
 void HttpServer::routes() {
     svr_->Post("/v1/chat/completions", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
@@ -1942,6 +1964,55 @@ void HttpServer::routes() {
         res.set_content(m.dump(), "application/json");
     });
 
+    // POST /v1/images/generations: txt2img (OpenAI shape + steps/seed/size). 400 when the server has no
+    // generation weights configured (cfg_.gen null) - zero behavior change for text-only servers. The render
+    // runs on the backend's own stream; Phase 1 serializes renders (no LLM interleave yet).
+    svr_->Post("/v1/images/generations", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.gen)
+            return send_error(res, 400, "image generation is not configured on this server", "invalid_request_error");
+        json::Value body;
+        try {
+            body = json::Value::parse(req.body);
+        } catch (const std::exception &e) {
+            return send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+        }
+        ImageGenRequest r;
+        const json::Value *pv = body.find("prompt");
+        if (!pv || !pv->is_string() || pv->as_string("prompt").empty())
+            return send_error(res, 400, "'prompt' is required", "invalid_request_error", "prompt");
+        r.prompt = pv->as_string("prompt");
+        if (const json::Value *v = body.find("steps"))
+            r.steps = (int)v->as_int("steps");
+        if (const json::Value *v = body.find("seed"))
+            r.seed = (uint64_t)v->as_int("seed");
+        if (const json::Value *v = body.find("size"); v && v->is_string()) {
+            const std::string s = v->as_string("size");
+            const size_t x = s.find('x');
+            if (x == std::string::npos)
+                return send_error(res, 400, "'size' must be WxH, e.g. 1024x1024", "invalid_request_error", "size");
+            r.width = std::atoi(s.substr(0, x).c_str());
+            r.height = std::atoi(s.substr(x + 1).c_str());
+        } else {
+            if (const json::Value *v = body.find("width"))
+                r.width = (int)v->as_int("width");
+            if (const json::Value *v = body.find("height"))
+                r.height = (int)v->as_int("height");
+        }
+        try {
+            const std::vector<uint8_t> png = cfg_.gen->generate_png(r);
+            json::Value item = json::Value::object();
+            item.set("b64_json", json::Value::string(base64_encode(png.data(), png.size())));
+            json::Value data = json::Value::array();
+            data.push(std::move(item));
+            json::Value out = json::Value::object();
+            out.set("created", json::Value::integer(started_));
+            out.set("data", std::move(data));
+            res.set_content(out.dump(), "application/json");
+        } catch (const std::exception &e) {
+            return send_error(res, 500, e.what(), "server_error");
+        }
+    });
+
     svr_->Get("/health", [this](const httplib::Request &, httplib::Response &res) {
         const EngineStats s = engine_.stats();
         const std::string fatal = engine_.fatal_error();
@@ -1958,6 +2029,11 @@ void HttpServer::routes() {
         json::Value vis = json::Value::object();
         vis.set("enabled", json::Value::boolean(engine_.backend().has_vision()));
         b.set("vision", std::move(vis));
+        // Image generation capability (the "image.txt2img" role backend), if configured.
+        json::Value gen = json::Value::object();
+        gen.set("enabled", json::Value::boolean(cfg_.gen != nullptr));
+        if (cfg_.gen) gen.set("backend", json::Value::string(cfg_.gen->describe()));
+        b.set("image_gen", std::move(gen));
         b.set("context_length", json::Value::integer(engine_.capacity()));
         b.set("busy", json::Value::boolean(s.busy != 0));
         b.set("queued", json::Value::integer(s.queued));

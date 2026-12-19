@@ -291,6 +291,13 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "how many images may decode / resize / pack at once (on the request threads; each one's worst case "
          "is a few hundred MB of transient host RAM): an image request past the limit is refused with a "
          "retryable 503, never queued into a memory spike"},
+        {"image-gen", K::OnOff, 0, 0, "off",
+         "image generation (txt2img): load the Qwen-Image-2.1 text-encoder / DiT / VAE and serve "
+         "POST /v1/images/generations; off (the default) loads nothing and the route answers 400"},
+        {"image-gen-dir", K::Path, 0, 0, models_dir + "/Qwen-Image-2.1-faf",
+         "directory holding qwen_image_txt.faf / qwen_image_dit.faf / qwen_image_vae.faf"},
+        {"image-tokenizer", K::Path, 0, 0, models_dir + "/Qwen-Image-2.1/processor/tokenizer.json",
+         "the Qwen BPE tokenizer.json for image prompts"},
         {"tokenizer", K::Path, 0, 0, ckpt + "/tokenizer.json", "tokenizer.json"},
         {"temperature", K::Number, 0.0, 2.0, "0.6",
          "default sampling temperature when a request omits temperature (0 = greedy)"},

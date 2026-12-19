@@ -585,6 +585,25 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
              served_vision->cfg.std[0], served_vision->cfg.std[1], served_vision->cfg.std[2],
              (long long)cfg.vision_preprocess_limit);
     }
+
+    // Image generation (the "image.txt2img" role backend): off by default -> cfg.gen stays null and
+    // /v1/images/generations answers 400 (zero behavior change). On: load the Qwen-Image-2.1 stack.
+    std::unique_ptr<ImageGen> gen_backend;
+    if (settings.on("image-gen")) {
+        const std::string gen_dir = settings.text("image-gen-dir");
+        const std::string gen_tok = settings.text("image-tokenizer");
+        const std::string gen_txt = gen_dir + "/qwen_image_txt.faf";
+        const std::string gen_dit = gen_dir + "/qwen_image_dit.faf";
+        const std::string gen_vae = gen_dir + "/qwen_image_vae.faf";
+        for (const std::string &need : {gen_tok, gen_txt, gen_dit, gen_vae})
+            STRIX_CHECK(std::filesystem::is_regular_file(need), "fastasfuck_server: image-gen = on but ", need,
+                        " is missing - set image-gen = off or provide the Qwen-Image-2.1 .faf files");
+        gen_backend = make_qwen_image_gen_backend(gen_tok, gen_txt, gen_dit, gen_vae);
+        cfg.gen = gen_backend.get();
+        slog(LogLevel::Debug, "startup: image-gen on - %s (tokenizer %s)", gen_backend->describe().c_str(),
+             gen_tok.c_str());
+    }
+
     const bool use_uncensor = settings.on("uncensor");
     const std::string uncensor_preset =
         std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
