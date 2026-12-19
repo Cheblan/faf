@@ -1897,6 +1897,65 @@ int main() {
                         " attn=", max_attn, " unfold=", max_uf, " silu_mul=", max_sm);
             std::printf("[PASS] pixtral_vision_kernels: pe=%.2e rope=%.2e attn=%.2e unfold=%.1f silu=%.2e\n",
                         max_pe, max_rope, max_attn, max_uf, max_sm);
+
+            // BF16 WMMA pixtral_vision_attn accuracy (n=75, tail-masked non-multiple of 32) vs F32 scalar reference
+            {
+                const int64_t nb = 75, hb = 4, hdb = 128, db = hb * hdb;
+                std::vector<float> qb(nb * db), kb(nb * db), vb(nb * db);
+                std::vector<uint16_t> qb16(nb * db), kb16(nb * db), vb16(nb * db);
+                for (int64_t i = 0; i < nb * db; ++i) {
+                    qb16[i] = f32_to_bf16_bits(u(rng));
+                    kb16[i] = f32_to_bf16_bits(u(rng));
+                    vb16[i] = f32_to_bf16_bits(u(rng));
+                    qb[i] = bf16_bits_to_f32(qb16[i]);
+                    kb[i] = bf16_bits_to_f32(kb16[i]);
+                    vb[i] = bf16_bits_to_f32(vb16[i]);
+                }
+                auto d_qb = DeviceBuffer<uint16_t>::from_host(qb16, "qb16");
+                auto d_kb = DeviceBuffer<uint16_t>::from_host(kb16, "kb16");
+                auto d_vb = DeviceBuffer<uint16_t>::from_host(vb16, "vb16");
+                DeviceBuffer<uint16_t> d_ob16(nb * db, "ob16");
+                auto d_qf = DeviceBuffer<float>::from_host(qb, "qf");
+                auto d_kf = DeviceBuffer<float>::from_host(kb, "kf");
+                auto d_vf = DeviceBuffer<float>::from_host(vb, "vf");
+                DeviceBuffer<float> d_of(nb * db, "of");
+                pixtral_vision_attn(d_qb.get(), d_kb.get(), d_vb.get(), d_ob16.get(), nb, hb, hdb, Act::BF16, stream);
+                pixtral_vision_attn(d_qf.get(), d_kf.get(), d_vf.get(), d_of.get(), nb, hb, hdb, Act::F32, stream);
+                STRIX_HIP_CHECK(hipStreamSynchronize(stream), "pixtral wmma sync");
+                auto ob16 = d_ob16.to_host();
+                auto of32 = d_of.to_host();
+                float max_bf = 0.0f;
+                for (int64_t i = 0; i < nb * db; ++i) {
+                    max_bf = std::max(max_bf, std::abs(bf16_bits_to_f32(ob16[i]) - of32[i]));
+                }
+                STRIX_CHECK(max_bf < 2e-2f, "pixtral_vision_attn BF16 WMMA mismatch: max_diff=", max_bf);
+                // Benchmark n=4096, heads=16, hd=128 (typical high-res screenshot)
+                const int64_t nt = 4096, ht = 16, dt = ht * 128;
+                DeviceBuffer<uint16_t> d_qt(nt * dt, "qt"), d_kt(nt * dt, "kt"), d_vt(nt * dt, "vt"),
+                    d_ot(nt * dt, "ot");
+                STRIX_HIP_CHECK(hipMemsetAsync(d_qt.get(), 0x3C, nt * dt * 2, stream), "z");
+                STRIX_HIP_CHECK(hipMemsetAsync(d_kt.get(), 0x3C, nt * dt * 2, stream), "z");
+                STRIX_HIP_CHECK(hipMemsetAsync(d_vt.get(), 0x3C, nt * dt * 2, stream), "z");
+                pixtral_vision_attn(d_qt.get(), d_kt.get(), d_vt.get(), d_ot.get(), nt, ht, 128, Act::BF16, stream);
+                STRIX_HIP_CHECK(hipStreamSynchronize(stream), "warmup");
+                hipEvent_t ev0, ev1;
+                STRIX_HIP_CHECK(hipEventCreate(&ev0), "ev0");
+                STRIX_HIP_CHECK(hipEventCreate(&ev1), "ev1");
+                STRIX_HIP_CHECK(hipEventRecord(ev0, stream), "rec0");
+                for (int rep = 0; rep < 5; ++rep) {
+                    pixtral_vision_attn(d_qt.get(), d_kt.get(), d_vt.get(), d_ot.get(), nt, ht, 128, Act::BF16,
+                                        stream);
+                }
+                STRIX_HIP_CHECK(hipEventRecord(ev1, stream), "rec1");
+                STRIX_HIP_CHECK(hipEventSynchronize(ev1), "sync");
+                float tot_ms = 0.0f;
+                STRIX_HIP_CHECK(hipEventElapsedTime(&tot_ms, ev0, ev1), "elapsed");
+                STRIX_HIP_CHECK(hipEventDestroy(ev0), "d0");
+                STRIX_HIP_CHECK(hipEventDestroy(ev1), "d1");
+                double ms_4k = tot_ms / 5.0;
+                std::printf("[PASS] pixtral_vision_attn_wmma BF16 (n=75 tail): max_diff=%.3e | n=4096 h=16: %.3f ms/layer (%.1f ms/24L)\n",
+                            max_bf, ms_4k, ms_4k * 24.0);
+            }
         }
 
         STRIX_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
