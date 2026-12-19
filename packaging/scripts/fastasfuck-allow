@@ -191,7 +191,10 @@ grant_traverse_ancestors() {
     cur="$(dirname -- "$target")"
     while [[ "$cur" != "/" && "$cur" != "." && -n "$cur" ]]; do
         if [[ -d "$cur" ]]; then
-            if ! setfacl -m "u:${ENGINE_USER}:x,u:${WEBUI_USER}:x" -- "$cur" 2>/dev/null; then
+            # rX, not x: setfacl -m replaces the entry, and downgrading an existing
+            # r-x to --x on a shared ancestor (e.g. the models root when the cache
+            # lives inside it) silently breaks the webui's directory scan.
+            if ! setfacl -m "u:${ENGINE_USER}:rX,u:${WEBUI_USER}:rX" -- "$cur" 2>/dev/null; then
                 echo "fastasfuck-allow: warning: setfacl traverse failed on '$cur' (exFAT/NTFS? Check fstab uid/gid/umask mount options)" >&2
             fi
         fi
