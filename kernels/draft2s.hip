@@ -611,6 +611,7 @@ Draft2SShortlist draft2s_shortlist(const void *ws, int64_t T, int64_t V, int64_t
     s.vals = reinterpret_cast<const float *>(base + l.off_exact_vals);
     s.ids = reinterpret_cast<const int32_t *>(base + l.off_exact_ids);
     s.cnt = reinterpret_cast<const int32_t *>(base + l.off_cand_cnt);
+    s.thr24 = reinterpret_cast<const int32_t *>(base + l.off_thr24);
     s.nan = reinterpret_cast<const uint32_t *>(base + l.off_row_nan);
     return s;
 }

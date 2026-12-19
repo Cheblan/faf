@@ -244,6 +244,7 @@ public:
         std::vector<float> sl_v;
         std::vector<int32_t> sl_id;
         std::vector<int32_t> sl_cnt;
+        std::vector<int32_t> sl_thr24;
     };
 
     struct MtpTop2 {

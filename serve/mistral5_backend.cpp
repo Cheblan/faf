@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <limits>
 
@@ -84,7 +85,15 @@ bool Mistral5Backend::shortlist_rows(const SamplingParams &p, int64_t at, int64_
         const int64_t n = std::min<int64_t>(c.sl_cnt[static_cast<size_t>(src)], cap);
         std::copy_n(c.sl_v.begin() + src * cap, n, out.cand_v.begin() + r * cap);
         std::copy_n(c.sl_id.begin() + src * cap, n, out.cand_id.begin() + r * cap);
-        if (!shortlist_covers(p, out.cand_v.data() + r * cap, out.cand_id.data() + r * cap, cap, n_valid)) return false;
+        float preview_cutoff = -1e30f;
+        if (static_cast<size_t>(src) < c.sl_thr24.size()) {
+            const uint32_t k = (static_cast<uint32_t>(c.sl_thr24[static_cast<size_t>(src)]) << 8) | 0xFFu;
+            const uint32_t u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
+            std::memcpy(&preview_cutoff, &u, sizeof(preview_cutoff));
+        }
+        if (!shortlist_covers(p, out.cand_v.data() + r * cap, out.cand_id.data() + r * cap, cap, n_valid,
+                              preview_cutoff))
+            return false;
     }
     return true;
 }
