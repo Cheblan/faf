@@ -359,6 +359,8 @@ strix_add_exe(bench_linear_m strix_kernels strix_formats strix_runtime)
 strix_add_exe(smoke_qwen_image strix_model)
 strix_add_exe(smoke_qwen_image_txt strix_model)
 strix_add_exe(smoke_qwen_image_vae strix_model)
+# Host-only flow-match schedule dumper (no GPU); cross-checked by ref_qwen_image_scheduler.py.
+strix_add_exe(dump_qwen_scheduler strix_formats)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_ngram_cache strix_model strix_formats strix_runtime)
