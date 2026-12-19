@@ -248,6 +248,14 @@ __global__ void __launch_bounds__(kThreads) embedding_scatter_kernel(T *x, const
 constexpr int kAttnRows = 128, kAttnKeys = 64, kAttnD = 80, kAttnLd = kAttnD + 8, kAttnKLd = kAttnKeys + 8;
 constexpr int kAttnThreads = 256;  // 8 waves x 16 rows
 
+// DiT image attention: hd=128, SEPARATE strided q/k/v (not a packed qkv), asymmetric n_q/n_kv, optional causal
+// mask. Query tile 128 rows (8 waves x 16), key tile 32; head dim staged at 128 (8 WMMA K steps). LDS: qs
+// 128*136 + ks 32*136 + vt 128*40 = ~52.5 KiB (< 64 KiB); P reuses the Q staging rows. n_kv above
+// kDitAttnMinWmma takes this matrix-core path; smaller n_kv stays on the scalar kernel (cheap, verified).
+constexpr int kDitRows = 128, kDitKeys = 32, kDitD = 128, kDitLd = 136, kDitKLd = 40;
+constexpr int kDitThreads = 256;
+constexpr int64_t kDitAttnMinWmma = 1024;
+
 __global__ void __launch_bounds__(kAttnThreads) attn_wmma_kernel(const uint16_t *qkv, uint16_t *out, int64_t n,
                                                                  int64_t heads, int64_t hd, float scale) {
     __shared__ __attribute__((aligned(16))) uint16_t qs[kAttnRows * kAttnLd];
@@ -351,6 +359,113 @@ __global__ void __launch_bounds__(kAttnThreads) attn_wmma_kernel(const uint16_t 
         for (int v = 0; v < 8; ++v) {
             const int64_t row = q0 + wave * 16 + wmma_c_row(v);
             if (row < n) out[row * heads * hd + hh * hd + col] = f32_to_bf16_bits(o[d][v] / lrow[v]);
+        }
+    }
+}
+
+// BF16 WMMA flash-attention for the DiT's split/strided/causal attention at hd=128. Same tiling + online-softmax
+// scheme as attn_wmma_kernel (log2-domain exp2, P rounded to BF16 via LDS for the P V matrix-core step) but with
+// independent q/k/v pointers + row strides, asymmetric n_q/n_kv, and a causal mask (query row r sees keys
+// j <= r + causal_off; causal_off < 0 = every query sees all keys). Keys past n_kv and rows past n_q are masked.
+__global__ void __launch_bounds__(kDitThreads)
+    dit_attn_split_wmma_kernel(const uint16_t *q, const uint16_t *k, const uint16_t *v, uint16_t *out, int64_t n_q,
+                               int64_t n_kv, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts, float scale,
+                               int64_t causal_off) {
+    __shared__ __attribute__((aligned(16))) uint16_t qs[kDitRows * kDitLd];
+    __shared__ __attribute__((aligned(16))) uint16_t ks[kDitKeys * kDitLd];
+    __shared__ __attribute__((aligned(16))) uint16_t vt[kDitD * kDitKLd];
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int64_t q0 = (int64_t)blockIdx.x * kDitRows, hh = blockIdx.y;
+    const float scale_log2e = scale * 1.4426950408889634f;
+    for (int i = tid; i < kDitRows * (kDitD / 8); i += kDitThreads) {
+        const int r = i / (kDitD / 8), c = i % (kDitD / 8);
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (q0 + r < n_q) val = *reinterpret_cast<const uint4 *>(q + (q0 + r) * q_ts + hh * kDitD + c * 8);
+        *reinterpret_cast<uint4 *>(qs + r * kDitLd + c * 8) = val;
+    }
+    __syncthreads();
+    wmma_bf16x16 qa[kDitD / 16];
+#pragma unroll
+    for (int d = 0; d < kDitD / 16; ++d) qa[d] = wmma_load_rows_a16(qs + wave * 16 * kDitLd + d * 16, kDitLd);
+    wmma_f32x8 o[kDitD / 16] = {};
+    float mrow[8], lrow[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) mrow[t] = -INFINITY, lrow[t] = 0.f;
+    static_assert(kDitThreads / 32 * 16 * kDitKLd <= kDitRows * kDitLd, "P must fit in the Q staging area");
+    uint16_t *pw = qs + wave * 16 * kDitKLd;
+    for (int64_t k0 = 0; k0 < n_kv; k0 += kDitKeys) {
+        __syncthreads();
+        for (int i = tid; i < kDitKeys * (kDitD / 8); i += kDitThreads) {
+            const int r = i / (kDitD / 8), c = i % (kDitD / 8);
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (k0 + r < n_kv) {
+                kv = *reinterpret_cast<const uint4 *>(k + (k0 + r) * k_ts + hh * kDitD + c * 8);
+                vv = *reinterpret_cast<const uint4 *>(v + (k0 + r) * v_ts + hh * kDitD + c * 8);
+            }
+            *reinterpret_cast<uint4 *>(ks + r * kDitLd + c * 8) = kv;
+            const uint16_t *ve = reinterpret_cast<const uint16_t *>(&vv);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) vt[(c * 8 + e) * kDitKLd + r] = ve[e];
+        }
+        __syncthreads();
+        wmma_f32x8 sc[kDitKeys / 16];
+#pragma unroll
+        for (int t = 0; t < kDitKeys / 16; ++t) {
+            sc[t] = wmma_f32x8{};
+#pragma unroll
+            for (int d = 0; d < kDitD / 16; ++d)
+                sc[t] = wmma_bf16(qa[d], wmma_load_rows_a16(ks + t * 16 * kDitLd + d * 16, kDitLd), sc[t]);
+            const int64_t col_g = k0 + t * 16 + (lane % 16);
+#pragma unroll
+            for (int rv = 0; rv < 8; ++rv) {
+                const int64_t row_g = q0 + wave * 16 + wmma_c_row(rv);
+                const bool bad = col_g >= n_kv || row_g >= n_q || (causal_off >= 0 && col_g > row_g + causal_off);
+                sc[t][rv] = bad ? -INFINITY : sc[t][rv] * scale_log2e;
+            }
+        }
+        float alpha[8];
+#pragma unroll
+        for (int rv = 0; rv < 8; ++rv) {
+            float mx = fmaxf(sc[0][rv], sc[1][rv]);
+#pragma unroll
+            for (int o2 = 1; o2 < 16; o2 <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o2, 32));
+            const float mnew = fmaxf(mrow[rv], mx);
+            alpha[rv] = exp2f(mrow[rv] - mnew);
+            float sum = 0.f;
+#pragma unroll
+            for (int t = 0; t < kDitKeys / 16; ++t) {
+                const float pv = exp2f(sc[t][rv] - mnew);
+                sum += pv;
+                pw[wmma_c_row(rv) * kDitKLd + t * 16 + (lane % 16)] = f32_to_bf16_bits(pv);
+            }
+#pragma unroll
+            for (int o2 = 1; o2 < 16; o2 <<= 1) sum += __shfl_xor(sum, o2, 32);
+            lrow[rv] = lrow[rv] * alpha[rv] + sum;
+            mrow[rv] = mnew;
+        }
+#pragma unroll
+        for (int d = 0; d < kDitD / 16; ++d)
+#pragma unroll
+            for (int rv = 0; rv < 8; ++rv) o[d][rv] *= alpha[rv];
+        __syncthreads();
+        wmma_f32x8 op[kDitD / 16] = {};
+#pragma unroll
+        for (int t = 0; t < kDitKeys / 16; ++t) {
+            const wmma_bf16x16 pa = wmma_load_rows_a16(pw + t * 16, kDitKLd);
+#pragma unroll
+            for (int d = 0; d < kDitD / 16; ++d)
+                op[d] = wmma_bf16(pa, wmma_load_rows_a16(vt + d * 16 * kDitKLd + t * 16, kDitKLd), op[d]);
+        }
+#pragma unroll
+        for (int d = 0; d < kDitD / 16; ++d) o[d] += op[d];
+    }
+#pragma unroll
+    for (int d = 0; d < kDitD / 16; ++d) {
+        const int64_t col = d * 16 + (lane % 16);
+#pragma unroll
+        for (int rv = 0; rv < 8; ++rv) {
+            const int64_t row = q0 + wave * 16 + wmma_c_row(rv);
+            if (row < n_q) out[row * o_ts + hh * kDitD + col] = f32_to_bf16_bits(o[d][rv] / lrow[rv]);
         }
     }
 }
@@ -839,6 +954,11 @@ void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void
                                                                         (const float *)v, (float *)out, n_q, n_kv,
                                                                         heads, q_ts, k_ts, v_ts, o_ts, scale,
                                                                         causal_off);
+    else if (n_kv > kDitAttnMinWmma)
+        dit_attn_split_wmma_kernel<<<dim3((unsigned)((n_q + kDitRows - 1) / kDitRows), (unsigned)heads), kDitThreads,
+                                     0, stream>>>((const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v,
+                                                   (uint16_t *)out, n_q, n_kv, q_ts, k_ts, v_ts, o_ts, scale,
+                                                   causal_off);
     else
         pixtral_attn_hd128_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
             (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n_q, n_kv, heads, q_ts,
