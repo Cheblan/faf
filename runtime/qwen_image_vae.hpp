@@ -59,6 +59,12 @@ public:
     // (channels-last, clamped [-1, 1]). The stream is synced by the caller.
     void decode(const void *z, int64_t H_lat, int64_t W_lat, void *out, hipStream_t stream) const;
 
+    // The denormalization statistics for the sampling loop: z_denorm[c] = z[c] * std[c] + mean[c]
+    // per latent channel. Parsed from the file meta (convert_qwen_image stores vae/config.json's
+    // latents_mean / latents_std as comma-separated %.6g); decode() itself takes denormalized input.
+    const std::vector<double> &latents_mean() const { return latents_mean_; }
+    const std::vector<double> &latents_std() const { return latents_std_; }
+
 private:
     // --- stage helpers (all channels-last; x/in/out are activation-dtype device pointers) ---
     void conv3x3(const void *x, int64_t H, int64_t W, int64_t Cin, int64_t Cout, const std::string &wname,
@@ -88,6 +94,7 @@ private:
     std::unordered_map<std::string, const uint16_t *> weights_;  // conv/linear weights + biases (BF16)
     std::unordered_map<std::string, const float *> gammas_;      // widened FP32 norm gammas
     std::vector<DeviceBuffer<float>> widened_;                   // keeps the FP32 gammas alive
+    std::vector<double> latents_mean_, latents_std_;             // denormalization stats (z_dim each)
 };
 
 }  // namespace strix

@@ -9,6 +9,7 @@
 #include "kernels/vision.hpp"     // vision_linear_bias
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -68,6 +69,27 @@ QwenImageVae::QwenImageVae(const std::string &path, kernels::Act act) : path_(pa
     const std::string ss = f.meta("scale_factor_spatial");
     dims_.spatial_scale = ss.empty() ? kSpatialScale : std::stoll(ss);
     STRIX_CHECK(dims_.spatial_scale == kSpatialScale, fn, ": spatial_scale=", dims_.spatial_scale, " != ", kSpatialScale);
+
+    // Denormalization statistics (the sampling loop applies z * std + mean before decode). The
+    // converter stores vae/config.json's latents_mean / latents_std as comma-separated %.6g meta.
+    auto parse_meta_doubles = [&](const char *key) {
+        std::vector<double> out;
+        const std::string s = f.meta(key);  // throws, naming the file, if absent
+        const char *p = s.c_str();
+        while (*p) {
+            char *end = nullptr;
+            const double v = std::strtod(p, &end);
+            if (end == p) break;
+            out.push_back(v);
+            p = end;
+            if (*p == ',') ++p;
+        }
+        STRIX_CHECK((int64_t)out.size() == dims_.z_dim, fn, ": meta ", key, " has ", out.size(), " values, expected ",
+                    dims_.z_dim);
+        return out;
+    };
+    latents_mean_ = parse_meta_doubles("latents_mean");
+    latents_std_ = parse_meta_doubles("latents_std");
 }
 
 float *QwenImageVae::upload_wide(const uint16_t *dev_bits, int64_t n, const std::string &name) {
