@@ -163,7 +163,22 @@ function parseHelpChoices(help, choices) {
 
 function OptionHelp({ option }) {
   const parsed = parseHelpChoices(option.help, option.choices);
-  if (!parsed) return option.help;
+  if (!parsed) {
+    const text = option.help || '';
+    const blocks = text
+      .split(/\n+/)
+      .flatMap((line) => (line.length > 140 ? line.split(/(?<=\.)\s+(?=[A-Z])/) : [line]))
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (blocks.length <= 1) return text;
+    return (
+      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75, lineHeight: 1.45 }}>
+        {blocks.map((block, i) => (
+          <Box key={i}>{block}</Box>
+        ))}
+      </Box>
+    );
+  }
   return (
     <>
       <Box>{parsed.intro}:</Box>
@@ -289,11 +304,13 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
           pr: 0.75,
           borderRadius: '8px',
           border: changed ? 2 : 1,
-          borderColor: changed ? 'md.primary' : 'md.outlineVariant',
+          borderColor: changed ? 'md.primary' : 'md.outline',
+          '&:hover': { borderColor: changed ? 'md.primary' : 'md.onSurface' },
         }}
       >
         <Typography
           component="span"
+          variant="body2"
           id={`${id}-label`}
           noWrap
           title={option.name}

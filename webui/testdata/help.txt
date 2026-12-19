@@ -98,7 +98,7 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --mtp-lut-mode TEXT  (default auto)
       MTP cost-gating acceptance model: auto (online LUT) or static (alpha/beta/bias)
   --mtp-speculative TEXT  (default auto)
-      Leviathan speculative sampling at T > 0: auto (on when it applies), on, off
+      Leviathan lossless speculative sampling at T > 0 (exact target distribution; never runs at T = 0, bit-identity untouched): auto (on when T > 0 and backend exposes draft candidates; works with any top_k/top_p/min_p), on (same as auto), off (argmax drafts only; slower at T > 0, keep auto/on)
   --mtp-calib on|off  (default on)
       MTP auto-calibration at server startup
   --mtp-calib-cache on|off  (default on)
@@ -120,9 +120,9 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --mtp-vocab-filter TEXT  (default en)
       MTP draft vocabulary filter: 'en' (default, mandatory core + English/code, lossless), '+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), or 'all' (full vocab, slower drafting)
   --draft-head-2stage on|off  (default on)
-      Two-stage Act-PCA MTP draft head (R=512, M=512, exact Q8 gather; lossless, saves ~126 MB VRAM vs Q4; off falls back to dense Q4/Q8)
+      Two-stage Act-PCA MTP draft head (R=512, M=512): Q4 preview only shortlists candidates, Stage 2 scores them with original Q8 weights (drafting never alters final verified output; saves ~126 MB VRAM vs Q4). Keep on — off falls back to dense Q4/Q8 and slows drafting ~2x (~10-15% lower decode tok/s)
   --lm-head-2stage on|off  (default on)
-      Two-stage Act-PCA verify LM head (R=512, M=1536, exact Q8 gather; auto-fallback on top_k=0/>20, grammars, logit_bias, FP32; off forces full Q8)
+      Two-stage Act-PCA verify LM head (R=512, M=1536): Q4 preview only shortlists candidates, Stage 2 scores them with original Q8 weights; supports top_k 1..20 and min_p>0 shortlist, auto-falls back to full Q8 whenever full-row normalization or coverage is needed (top_k=0 with min_p=0, top_k>20 without min_p, penalties, grammars, logit_bias, FP32). Keep on — off forces full Q8 on every row (~8-10% lower decode tok/s)
   --lm-head-lora PATH|off  (default off)
       LM-head LoRA: a PEFT adapter directory (adapter_config.json + adapter_model.safetensors, target_modules ["lm_head"]) whose low-rank delta is added to every logits row at run time - the quantized head is not touched, verify / decode / prefill rows and the two-stage verify head all get it, the MTP drafts don't (the verify decides every token). off = none: outputs and cost exactly as without the option
   --lm-head-lora-scale X [0.01, 8]  (default 1)
