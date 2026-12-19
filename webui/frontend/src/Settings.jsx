@@ -240,9 +240,10 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
   const label = mark ? `${option.name} · ${mark}` : option.name;
   const limits = isNumber(option) && range(option);
 
+  const showReset = (!unset && !isDefault) || (cleared && !option.secret && !wide && def != null && def !== '');
   const tools = (
     <>
-      {!unset && !isDefault && (
+      {showReset && (
         <IconButton
           size="small"
           aria-label={`Reset ${option.name} to default`}
