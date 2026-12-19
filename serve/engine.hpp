@@ -766,7 +766,7 @@ public:
             Static
         };
         enum class MtpSpec {
-            Auto,  // Leviathan speculative sampling whenever it applies (T > 0, top_k 1..20, backend has cands)
+            Auto,  // Leviathan speculative sampling whenever it applies (T > 0, backend has draft cands; any top_k/top_p/min_p)
             On,    // same as auto (kept for A/B: off vs on)
             Off    // argmax draft + exact-match verify (the pre-Leviathan path)
         };

@@ -1705,8 +1705,10 @@ void Engine::run(Job &job, Slot &sl) {
         // pick is rejected ~60% of the time, a q-drawn one accepts at 1 - TVD(p, q)), and the verify accepts each
         // draft with probability min(1, p/q), resampling from norm(max(0, p - q)) on a reject - exact to the
         // request's sampler for any q (serve/sampler.hpp verify_leviathan). Greedy (T = 0) never enters it: the
-        // bit-identity path is untouched. Needs candidate rows (top_k 1..20) and a backend that returns them.
-        const bool leviathan = !is_greedy && cands && sl.be->supports_draft_cands() &&
+        // bit-identity path is untouched. Any sampling params: top_k 1..20 (no penalties) verifies on candidate rows,
+        // everything else (top_k off or larger, top_p / min_p alone, penalties, logprobs) on full rows - p is exact
+        // either way; the draft side only needs the head's candidates.
+        const bool leviathan = !is_greedy && sl.be->supports_draft_cands() &&
                                mtp_cfg.speculative != Options::MtpSpec::Off;
         OnlineMtpLut &active_lut = leviathan ? mtp_lut_leviathan_ : mtp_lut_;
         // Draft temperature per step: tuned online from counterfactual TVD overlap sum(min(p, q_scale)) over
