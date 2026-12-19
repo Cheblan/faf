@@ -230,8 +230,7 @@ function matchesDefault(option, value, def) {
 function Option({ id, option, value, changed, paths, arch, onChange }) {
   const [reveal, setReveal] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState('');
+  const [cleared, setCleared] = useState(false);
   const def = effectiveDefault(option, arch);
   const unset = value == null;
   const isDefault = matchesDefault(option, value, def);
@@ -248,7 +247,10 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
           size="small"
           aria-label={`Reset ${option.name} to default`}
           title="Reset to default"
-          onClick={() => onChange(null)}
+          onClick={() => {
+            setCleared(false);
+            onChange(null);
+          }}
           sx={{ width: 28, height: 28 }}
         >
           <UndoRounded sx={{ fontSize: 18 }} />
@@ -542,7 +544,7 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
   }
 
   const editableDefault = !option.secret && !wide && def != null && def !== '';
-  const displayedValue = editing ? draft : (value ?? (editableDefault ? def : ''));
+  const displayedValue = cleared && value == null ? '' : (value ?? (editableDefault ? def : ''));
   return (
     <TextField
       id={id}
@@ -550,14 +552,9 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
       label={label}
       type={option.secret && !reveal ? 'password' : 'text'}
       value={displayedValue}
-      placeholder={editableDefault ? def : def}
-      onFocus={() => {
-        setDraft(value ?? (editableDefault ? def : ''));
-        setEditing(true);
-      }}
-      onBlur={() => setEditing(false)}
+      placeholder={editableDefault ? undefined : def}
       onChange={(e) => {
-        setDraft(e.target.value);
+        setCleared(e.target.value === '');
         onChange(e.target.value);
       }}
       error={Boolean(error)}
