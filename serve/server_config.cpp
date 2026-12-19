@@ -292,12 +292,20 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "is a few hundred MB of transient host RAM): an image request past the limit is refused with a "
          "retryable 503, never queued into a memory spike"},
         {"tokenizer", K::Path, 0, 0, ckpt + "/tokenizer.json", "tokenizer.json"},
+        // Sampling defaults: when the option is left unset, each model gets its own values instead (tools/
+        // fastasfuck_server.cpp sampling_defaults): Qwen T 0.6 / top_p 0.95 / top_k 20 / min_p 0, Mistral 5 Nano
+        // T 0.6 / top_p 1.0 / top_k 0 / min_p 0.005. The table's defaults are Qwen's.
         {"temperature", K::Number, 0.0, 2.0, "0.6",
          "default sampling temperature when a request omits temperature (0 = greedy)"},
         {"top-p", K::Number, 0.0001, 1.0, "0.95",
-         "default nucleus sampling top_p when a request omits top_p"},
+         "default nucleus sampling top_p when a request omits top_p (unset: the model's own - 0.95 Qwen, 1.0 "
+         "Mistral 5)"},
         {"top-k", K::Int, 0, 1000000, "20",
-         "default top_k when a request omits top_k (0 = off; 1..20 enables GPU candidate reduction and Leviathan MTP)"},
+         "default top_k when a request omits top_k (0 = off; unset: the model's own - 20 Qwen, 0 Mistral 5; 1..20 "
+         "lets the GPU hand back only each row's top candidates)"},
+        {"min-p", K::Number, 0.0, 1.0, "0",
+         "default min_p when a request omits min_p (0 = off; tokens below min_p x the top token's probability are "
+         "cut; unset: the model's own - 0 Qwen, 0.005 Mistral 5)"},
         {"host", K::Text, 0, 0, server.host, "address to listen on"},
         {"port", K::Int, 1, 65535, std::to_string(server.port), "port to listen on"},
         {"request-read-timeout-s", K::Int, 1, 3600, "30",

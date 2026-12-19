@@ -271,6 +271,9 @@ public:
         float v[kCands];
     };
     virtual bool supports_draft_cands() const { return false; }
+    // Whether forwards honor LogitMasks::shortlist (the 2-stage head's exact shortlist rows, full rows where it does
+    // not cover a request's params) - so non-top-k truncations (min_p) keep the cheap head.
+    virtual bool supports_shortlist() const { return false; }
     virtual MtpDraftCands forward_mtp_cands(int32_t token_id, int64_t step, float inv_T = 1.0f, int64_t n_valid = 0) {
         (void)token_id, (void)step, (void)inv_T, (void)n_valid;
         STRIX_CHECK(false, "LmBackend::forward_mtp_cands: this backend does not return draft candidate rows");
@@ -766,7 +769,7 @@ public:
             Static
         };
         enum class MtpSpec {
-            Auto,  // Leviathan speculative sampling whenever it applies (T > 0, top_k 1..20, backend has cands)
+            Auto,  // Leviathan speculative sampling whenever it applies (T > 0, backend has draft cands; any top_k/top_p/min_p)
             On,    // same as auto (kept for A/B: off vs on)
             Off    // argmax draft + exact-match verify (the pre-Leviathan path)
         };

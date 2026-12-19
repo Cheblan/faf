@@ -16,9 +16,11 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
   --temperature X [0, 2]  (default 0.6)
       default sampling temperature when a request omits temperature (0 = greedy)
   --top-p X [0.0001, 1]  (default 0.95)
-      default nucleus sampling top_p when a request omits top_p
+      default nucleus sampling top_p when a request omits top_p (unset: the model's own - 0.95 Qwen, 1.0 Mistral 5)
   --top-k N [0, 1000000]  (default 20)
-      default top_k when a request omits top_k (0 = off; 1..20 enables GPU candidate reduction and Leviathan MTP)
+      default top_k when a request omits top_k (0 = off; unset: the model's own - 20 Qwen, 0 Mistral 5; 1..20 lets the GPU hand back only each row's top candidates)
+  --min-p X [0, 1]  (default 0)
+      default min_p when a request omits min_p (0 = off; tokens below min_p x the top token's probability are cut; unset: the model's own - 0 Qwen, 0.005 Mistral 5)
   --host TEXT  (default 0.0.0.0)
       address to listen on
   --port N [1, 65535]  (default 5300)
