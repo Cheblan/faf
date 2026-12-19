@@ -230,6 +230,8 @@ function matchesDefault(option, value, def) {
 function Option({ id, option, value, changed, paths, arch, onChange }) {
   const [reveal, setReveal] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
   const def = effectiveDefault(option, arch);
   const unset = value == null;
   const isDefault = matchesDefault(option, value, def);
@@ -540,15 +542,24 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
   }
 
   const editableDefault = !option.secret && !wide && def != null && def !== '';
+  const displayedValue = editing ? draft : (value ?? (editableDefault ? def : ''));
   return (
     <TextField
       id={id}
       fullWidth
       label={label}
       type={option.secret && !reveal ? 'password' : 'text'}
-      value={value ?? (editableDefault ? def : '')}
-      placeholder={editableDefault ? undefined : def}
-      onChange={(e) => onChange(e.target.value)}
+      value={displayedValue}
+      placeholder={editableDefault ? def : def}
+      onFocus={() => {
+        setDraft(value ?? (editableDefault ? def : ''));
+        setEditing(true);
+      }}
+      onBlur={() => setEditing(false)}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        onChange(e.target.value);
+      }}
       error={Boolean(error)}
       helperText={error || undefined}
       autoComplete={option.secret ? 'new-password' : 'off'}
