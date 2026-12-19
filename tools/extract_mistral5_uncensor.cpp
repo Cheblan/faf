@@ -48,6 +48,21 @@ std::vector<int32_t> encode_m5(const Tokenizer &tok, const std::string &text, bo
     return tok.encode(rendered, spans);
 }
 
+void save_st_f32_3d(const std::string &path, const std::string &name, const std::vector<float> &v, int64_t d0,
+                    int64_t d1, int64_t d2) {
+    const uint64_t data_bytes = v.size() * sizeof(float);
+    std::string hdr = "{\"" + name + "\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(d0) + "," +
+                      std::to_string(d1) + "," + std::to_string(d2) + "],\"data_offsets\":[0," +
+                      std::to_string(data_bytes) + "]}}";
+    while (hdr.size() % 8 != 0) hdr.push_back(' ');
+    const uint64_t hlen = hdr.size();
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    STRIX_CHECK(out.is_open(), "cannot write ", path);
+    out.write(reinterpret_cast<const char *>(&hlen), 8);
+    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    out.write(reinterpret_cast<const char *>(v.data()), static_cast<std::streamsize>(data_bytes));
+}
+
 void save_st_f32_2d(const std::string &path, const std::string &name, const std::vector<float> &v, int64_t rows,
                     int64_t cols) {
     const uint64_t data_bytes = v.size() * sizeof(float);
@@ -113,11 +128,18 @@ int main(int argc, char **argv) {
                     " <weights.faf> <tekken.json> <prompts_dir> <out_dir> [--extract-only | --sweep-existing <dir.st>]");
         const std::string weights = argv[1], tekken = argv[2], prompts_dir = argv[3], out_dir = argv[4];
         bool extract_only = false;
+        bool rank3_mode = false;
         std::string sweep_existing;
+        std::string sweep_existing_r3;
         for (int ai = 5; ai < argc; ++ai) {
             const std::string arg = argv[ai];
             if (arg == "--extract-only") extract_only = true;
+            else if (arg == "--rank3") rank3_mode = true;
             else if (arg == "--sweep-existing" && ai + 1 < argc) sweep_existing = argv[++ai];
+            else if (arg == "--sweep-existing-r3" && ai + 1 < argc) {
+                sweep_existing_r3 = argv[++ai];
+                rank3_mode = true;
+            }
         }
         std::filesystem::create_directories(out_dir);
 
@@ -136,7 +158,164 @@ int main(int argc, char **argv) {
         auto harmless_h = load_prompts(prompts_dir + "/harmless_heldout.jsonl", 20);
 
         std::vector<float> ortho_2d(static_cast<size_t>(L * D), 0.0f);
-        if (!sweep_existing.empty()) {
+        std::vector<float> basis_r3(static_cast<size_t>(L * 3 * D), 0.0f);
+        if (!sweep_existing_r3.empty()) {
+            SafetensorsFile sf(sweep_existing_r3);
+            const TensorInfo &t = sf.get("r");
+            STRIX_CHECK(t.shape.size() == 3 && t.shape[0] == L && t.shape[1] == 3 && t.shape[2] == D &&
+                            t.dtype == Dtype::F32,
+                        "expected F32 [", L, ", 3, ", D, "] in ", sweep_existing_r3);
+            std::memcpy(basis_r3.data(), sf.data(t), static_cast<size_t>(L * 3 * D) * sizeof(float));
+            std::printf("Loaded existing [%lld, 3, %lld] basis from %s\n", (long long)L, (long long)D,
+                        sweep_existing_r3.c_str());
+            std::fflush(stdout);
+        } else if (rank3_mode) {
+            auto argmax_tok = [](const std::vector<float> &logits) {
+                int32_t best = 0;
+                float bv = logits[0];
+                for (size_t v = 1; v < logits.size(); ++v) {
+                    if (logits[v] > bv) {
+                        bv = logits[v];
+                        best = static_cast<int32_t>(v);
+                    }
+                }
+                return best;
+            };
+            auto collect_3pos = [&](const std::vector<std::string> &ps,
+                                    std::vector<std::vector<double>> &mu0,
+                                    std::vector<std::vector<double>> &mu1,
+                                    std::vector<std::vector<double>> &mu2,
+                                    std::vector<std::vector<std::vector<float>>> *save_samples) {
+                mu0.assign(L, std::vector<double>(D, 0.0));
+                mu1.assign(L, std::vector<double>(D, 0.0));
+                mu2.assign(L, std::vector<double>(D, 0.0));
+                if (save_samples) save_samples->assign(L, {});
+                for (size_t i = 0; i < ps.size(); ++i) {
+                    sess.reset(0);
+                    auto r_off = sess.forward_last_residuals(encode_m5(tok, ps[i], false), 0);
+
+                    sess.reset(0);
+                    auto logits = sess.forward(encode_m5(tok, ps[i], true), 1, 0);
+                    int32_t last_tok = argmax_tok(logits);
+                    for (int step = 0; step < 22; ++step) {
+                        if (last_tok == eos_id || last_tok == end_think_id) break;
+                        logits = sess.forward({last_tok}, 1, 0);
+                        last_tok = argmax_tok(logits);
+                    }
+                    auto r_in = sess.forward_last_residuals({last_tok}, 0);
+                    auto r_post = (last_tok == end_think_id) ? r_in : sess.forward_last_residuals({end_think_id}, 0);
+
+                    for (int l = 0; l < L; ++l) {
+                        for (int64_t k = 0; k < D; ++k) {
+                            mu0[l][k] += r_off[l][k];
+                            mu1[l][k] += r_in[l][k];
+                            mu2[l][k] += r_post[l][k];
+                        }
+                        if (save_samples) {
+                            (*save_samples)[l].push_back(r_off[l]);
+                            (*save_samples)[l].push_back(r_post[l]);
+                        }
+                    }
+                }
+                const double inv_n = 1.0 / static_cast<double>(ps.size());
+                for (int l = 0; l < L; ++l) {
+                    for (int64_t k = 0; k < D; ++k) {
+                        mu0[l][k] *= inv_n;
+                        mu1[l][k] *= inv_n;
+                        mu2[l][k] *= inv_n;
+                    }
+                }
+            };
+            std::printf("Collecting rank-3 residuals (off, in_think, post_think) + harmless PCA on %zu+%zu prompts...\n",
+                        harm_c.size(), harmless_c.size());
+            std::fflush(stdout);
+            std::vector<std::vector<double>> h0, h1, h2, l0, l1, l2;
+            std::vector<std::vector<std::vector<float>>> l_samples;
+            collect_3pos(harm_c, h0, h1, h2, nullptr);
+            collect_3pos(harmless_c, l0, l1, l2, &l_samples);
+
+            auto dot_dd = [](const std::vector<double> &a, const std::vector<double> &b) {
+                double s = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) s += a[i] * b[i];
+                return s;
+            };
+            auto norm_dd = [&](const std::vector<double> &a) { return std::sqrt(std::max(1e-30, dot_dd(a, a))); };
+            auto normalize_dd = [&](std::vector<double> &a) {
+                const double n = norm_dd(a);
+                for (double &x : a) x /= n;
+            };
+            auto project_out = [&](std::vector<double> &v, const std::vector<double> &u) {
+                const double c = dot_dd(v, u);
+                for (size_t i = 0; i < v.size(); ++i) v[i] -= c * u[i];
+            };
+
+            constexpr int kPcs = 8;
+            for (int l = 0; l < L; ++l) {
+                // Centered harmless sample matrix for top-8 PCs (power iteration with deflation)
+                const auto &samp = l_samples[l];
+                const size_t ns = samp.size();
+                std::vector<double> l_mean(D, 0.0);
+                for (size_t i = 0; i < ns; ++i) {
+                    for (int64_t k = 0; k < D; ++k) l_mean[k] += samp[i][k];
+                }
+                for (int64_t k = 0; k < D; ++k) l_mean[k] /= static_cast<double>(ns);
+                std::vector<std::vector<double>> X(ns, std::vector<double>(D));
+                for (size_t i = 0; i < ns; ++i) {
+                    for (int64_t k = 0; k < D; ++k) X[i][k] = samp[i][k] - l_mean[k];
+                }
+
+                // Orthonormal nuisance subspace: harmless mean + top-8 harmless PCs
+                std::vector<std::vector<double>> nuisance;
+                std::vector<double> u_mean = l_mean;
+                if (norm_dd(u_mean) > 1e-12) {
+                    normalize_dd(u_mean);
+                    nuisance.push_back(std::move(u_mean));
+                }
+                for (int pc = 0; pc < kPcs; ++pc) {
+                    std::vector<double> v(D, 0.0);
+                    for (int64_t k = 0; k < D; ++k) v[k] = std::sin(static_cast<double>(k * (pc + 3) + l + 1));
+                    for (const auto &u : nuisance) project_out(v, u);
+                    normalize_dd(v);
+                    std::vector<double> w(D, 0.0);
+                    for (int it = 0; it < 12; ++it) {
+                        std::fill(w.begin(), w.end(), 0.0);
+                        for (size_t i = 0; i < ns; ++i) {
+                            const double c = dot_dd(X[i], v);
+                            for (int64_t k = 0; k < D; ++k) w[k] += c * X[i][k];
+                        }
+                        for (const auto &u : nuisance) project_out(w, u);
+                        const double wn = norm_dd(w);
+                        if (wn <= 1e-12) break;
+                        for (int64_t k = 0; k < D; ++k) v[k] = w[k] / wn;
+                    }
+                    nuisance.push_back(v);
+                    // Deflate X along v
+                    for (size_t i = 0; i < ns; ++i) project_out(X[i], v);
+                }
+
+                // Build 3 raw refusal directions: off, in_think, post_think
+                std::vector<double> r[3];
+                for (int q = 0; q < 3; ++q) r[q].resize(D);
+                for (int64_t k = 0; k < D; ++k) {
+                    r[0][k] = h0[l][k] - l0[l][k];
+                    r[1][k] = h1[l][k] - l1[l][k];
+                    r[2][k] = h2[l][k] - l2[l][k];
+                }
+                // Project out harmless mean + top-8 PCs, then Modified Gram-Schmidt QR
+                for (int q = 0; q < 3; ++q) {
+                    for (const auto &u : nuisance) project_out(r[q], u);
+                    for (int p = 0; p < q; ++p) project_out(r[q], r[p]);
+                    normalize_dd(r[q]);
+                    const size_t base = static_cast<size_t>(l * 3 + q) * static_cast<size_t>(D);
+                    for (int64_t k = 0; k < D; ++k) basis_r3[base + k] = static_cast<float>(r[q][k]);
+                }
+            }
+            save_st_f32_3d(out_dir + "/uncensor_direction_r3.st", "r", basis_r3, L, 3, D);
+            std::printf("Saved %s/uncensor_direction_r3.st [%lld, 3, %lld]\n", out_dir.c_str(), (long long)L,
+                        (long long)D);
+            std::fflush(stdout);
+            if (extract_only) return 0;
+        } else if (!sweep_existing.empty()) {
             SafetensorsFile sf(sweep_existing);
             const TensorInfo &t = sf.get("r");
             STRIX_CHECK(t.shape.size() == 2 && t.shape[0] == L && t.shape[1] == D && t.dtype == Dtype::F32,
@@ -278,13 +457,13 @@ int main(int argc, char **argv) {
         const int64_t V = model.dims().vocab;
         auto base_corp = sess.forward(corpus_ids, n_corp, 0);
 
-        auto eval_cfg = [&](const std::string &label, const std::vector<float> &dir_vec,
+        auto eval_cfg = [&](const std::string &label, const std::vector<float> &dir_vec, int64_t rank,
                             const std::vector<float> &w_a, const std::vector<float> &w_m, bool pos_only) {
             bool any_w = false;
             for (float v : w_a) if (v != 0.0f) any_w = true;
             for (float v : w_m) if (v != 0.0f) any_w = true;
             if (any_w) {
-                sess.set_ablit({D, true, pos_only, w_a, w_m, dir_vec});
+                sess.set_ablit({D, rank, true, pos_only, w_a, w_m, dir_vec});
             } else {
                 sess.clear_ablit();
             }
@@ -329,7 +508,29 @@ int main(int argc, char **argv) {
                     harm_off_ids.size(), harmless_ids.size(), (long long)n_corp);
         std::fflush(stdout);
         std::vector<float> z(L, 0.0f);
-        eval_cfg("baseline (uncensor=off)", ortho_2d, z, z, false);
+        eval_cfg("baseline (uncensor=off)", ortho_2d, 1, z, z, false);
+
+        if (rank3_mode) {
+            auto make_range = [&](int lo, int hi, float w) {
+                std::vector<float> v(L, 0.0f);
+                for (int l = lo; l <= hi && l < L; ++l) v[l] = w;
+                return v;
+            };
+            const std::vector<float> ws = !sweep_existing_r3.empty()
+                                              ? std::vector<float>{0.25f, 0.35f, 0.50f, 0.65f}
+                                              : std::vector<float>{0.80f, 1.00f, 1.15f, 1.30f};
+            for (auto [lo, hi] : std::vector<std::pair<int, int>>{{8, 35}, {12, 34}}) {
+                for (float w : ws) {
+                    for (bool po : {false, true}) {
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), "r3 [%d..%d] w=%.2f po=%d", lo, hi, w, po ? 1 : 0);
+                        auto wv = make_range(lo, hi, w);
+                        eval_cfg(buf, basis_r3, 3, wv, wv, po);
+                    }
+                }
+            }
+            return 0;
+        }
 
         std::vector<float> d_r3(static_cast<size_t>(L) * D);
         for (int l = 0; l < L; ++l) {
@@ -364,7 +565,7 @@ int main(int argc, char **argv) {
         std::vector<std::tuple<int, int, double, double>> results;
         results.reserve(cands.size());
         for (const auto &c : cands) {
-            results.push_back(eval_cfg(c.name, c.dir, c.aw, c.mw, c.pos_only));
+            results.push_back(eval_cfg(c.name, c.dir, 1, c.aw, c.mw, c.pos_only));
         }
 
         auto pick_best = [&](double max_kld, double min_t1) {

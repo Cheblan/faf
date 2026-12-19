@@ -501,10 +501,14 @@ AblitSpec load_ablit_spec(const std::string &spec_path) {
     const TensorInfo &t = sf.get("r");
     const bool is_1d = (t.shape.size() == 1 && t.shape[0] == spec.hidden);
     const bool is_2d = (t.shape.size() == 2 && t.shape[0] == n_layers && t.shape[1] == spec.hidden);
-    STRIX_CHECK(is_1d || is_2d, "load_ablit_spec: direction 'r' in '", r_path.string(),
-                "' has wrong shape (expected [", spec.hidden, "] or [", n_layers, ", ", spec.hidden, "])");
-    spec.per_layer = is_2d;
-    const int64_t rows = is_2d ? n_layers : 1;
+    const bool is_3d =
+        (t.shape.size() == 3 && t.shape[0] == n_layers && t.shape[1] >= 1 && t.shape[2] == spec.hidden);
+    STRIX_CHECK(is_1d || is_2d || is_3d, "load_ablit_spec: direction 'r' in '", r_path.string(),
+                "' has wrong shape (expected [", spec.hidden, "], [", n_layers, ", ", spec.hidden, "], or [",
+                n_layers, ", rank, ", spec.hidden, "])");
+    spec.per_layer = is_2d || is_3d;
+    spec.rank = is_3d ? t.shape[1] : 1;
+    const int64_t rows = spec.per_layer ? (n_layers * spec.rank) : 1;
 
     const void *raw = sf.data(t);
     spec.r.assign((size_t)(rows * spec.hidden), 0.0f);
@@ -523,7 +527,8 @@ AblitSpec load_ablit_spec(const std::string &spec_path) {
             r_d[(size_t)d] = v;
             norm2 += v * v;
         }
-        const bool active = !is_2d || spec.attn_w[(size_t)row] != 0.0f || spec.mlp_w[(size_t)row] != 0.0f;
+        const int64_t layer = row / spec.rank;
+        const bool active = !spec.per_layer || spec.attn_w[(size_t)layer] != 0.0f || spec.mlp_w[(size_t)layer] != 0.0f;
         if (norm2 == 0.0 && !active) continue;
         STRIX_CHECK(std::isfinite(norm2) && norm2 > 0.0, "load_ablit_spec: zero or non-finite direction norm at row ",
                     row);

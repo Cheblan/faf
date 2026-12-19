@@ -15,6 +15,7 @@ namespace strix {
 
 struct AblitSpec {
     int64_t hidden = 0;
+    int64_t rank = 1;
     bool per_layer = false;
     bool positive_only = false;
     std::vector<float> attn_w;

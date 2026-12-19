@@ -34,13 +34,13 @@ void wide_residual_read_rmsnorm_fwht128_in_f16(const void *streams, const float 
 void wide_residual_write(void *streams, const void *update, const void *extra_update, const float *write_logit,
                          const float *retention_logit, float max_forget, int64_t T, int64_t S, int64_t D, Act act,
                          hipStream_t stream, const float *ablit_r = nullptr, float ablit_w = 0.0f,
-                         bool ablit_pos_only = true);
+                         bool ablit_pos_only = true, int ablit_rank = 1);
 
 // Fused fwht128_out(y_rot, sv) + wide_residual_write (+ optional extra_update + optional ablit_project).
 void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const float *sv, const void *extra_update,
                                      const float *write_logit, const float *retention_logit, float max_forget,
                                      int64_t T, int64_t S, int64_t D, Act act, hipStream_t stream,
                                      const float *ablit_r = nullptr, float ablit_w = 0.0f,
-                                     bool ablit_pos_only = true);
+                                     bool ablit_pos_only = true, int ablit_rank = 1);
 
 }  // namespace strix::kernels
