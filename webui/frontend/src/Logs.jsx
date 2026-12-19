@@ -40,6 +40,7 @@ export default function Logs({ lines, error }) {
   // Number of leading lines hidden after clicking Clear (new lines keep streaming in).
   const [clearedCount, setClearedCount] = useState(0);
   const [pendingScroll, setPendingScroll] = useState(null);
+  const [selectedStart, setSelectedStart] = useState(null);
   const box = useRef(null);
   const lastTop = useRef(0);
   const follow = paused === null;
@@ -48,6 +49,7 @@ export default function Logs({ lines, error }) {
   const effectiveOffset = baseSource ? Math.min(clearedCount, baseSource.length) : 0;
   const visibleSource = baseSource ? baseSource.slice(effectiveOffset) : baseSource;
   const startups = useMemo(() => findStartups(visibleSource), [visibleSource]);
+  const startupSet = useMemo(() => new Set(startups.map((s) => s.index)), [startups]);
   const needle = filter.trim().toLowerCase();
   const shown = useMemo(() => {
     if (!visibleSource) return visibleSource;
@@ -93,11 +95,13 @@ export default function Logs({ lines, error }) {
     if (!Number.isInteger(idx)) return;
     if (follow) setPaused(lines ?? []);
     if (filter) setFilter('');
+    setSelectedStart(idx);
     setPendingScroll(idx);
   }
 
   function clearView() {
     const current = paused ?? lines ?? [];
+    setSelectedStart(null);
     setClearedCount(current.length);
   }
 
@@ -193,15 +197,35 @@ export default function Logs({ lines, error }) {
           '&:focus-visible': { outline: 2, outlineStyle: 'solid', outlineColor: 'md.primary' },
         }}
       >
-        {shown?.map(({ index, line }) => (
-          <Box
-            key={index}
-            data-line-idx={index}
-            sx={{ px: 2, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', pl: '4em', textIndent: '-2em', ...EMPHASIS[logLevel(line)] }}
-          >
-            {line}
-          </Box>
-        ))}
+        {shown?.map(({ index, line }) => {
+          const isStart = startupSet.has(index);
+          const isSelected = selectedStart === index;
+          return (
+            <Box
+              key={index}
+              data-line-idx={index}
+              sx={{
+                px: 2,
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                pl: '4em',
+                textIndent: '-2em',
+                ...(isStart && index > 0 && { mt: 0.75, pt: 0.5, borderTop: 1, borderColor: 'md.outlineVariant' }),
+                ...EMPHASIS[logLevel(line)],
+                ...(isSelected && {
+                  bgcolor: 'md.primaryContainer',
+                  color: 'md.onPrimaryContainer',
+                  fontWeight: 700,
+                  borderLeft: 3,
+                  borderLeftStyle: 'solid',
+                  borderLeftColor: 'md.primary',
+                }),
+              }}
+            >
+              {line}
+            </Box>
+          );
+        })}
         {!shown?.length && (
           <Typography sx={{ px: 2, color: 'md.onSurfaceVariant' }}>
             {!visibleSource ? 'Loading…' : clearedCount > 0 && !needle ? 'Logs cleared' : needle ? 'No matching lines' : 'No output'}
