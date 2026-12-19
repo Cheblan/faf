@@ -100,12 +100,28 @@ std::string resolve_sidecar_cache_path(const std::string &weights, const std::st
     return fb_dir + "/" + tag + "_" + filename_suffix;
 }
 
-// Sampling defaults from server configuration (--temperature, --top-p, --top-k).
-SamplingParams sampling_defaults(const ServerSettings &s) {
+// A model's recommended sampling (its model card), used for every sampling option the configuration leaves unset.
+struct ModelSampling {
+    double temperature, top_p;
+    int64_t top_k;
+    double min_p;
+};
+// Qwen 3.x / Qwen4 thinking mode: temperature 0.6, top_p 0.95, top_k 20, min_p 0.
+constexpr ModelSampling kQwenSampling{0.6, 0.95, 20, 0.0};
+// Mistral 5 Nano: temperature 1.0, top_p 1.0, min_p 0.005, no top_k.
+constexpr ModelSampling kMistral5Sampling{1.0, 1.0, 0, 0.005};
+
+// Sampling defaults (what a request that omits a field gets): the configuration's --temperature / --top-p / --top-k /
+// --min-p where set (a file or a flag), the model's own recommendation where left at the built-in default.
+SamplingParams sampling_defaults(const ServerSettings &s, const ModelSampling &m) {
+    const auto given = [&](const char *k) { return s.setting(k).source != "default"; };
     SamplingParams p;
-    p.temperature = s.number("temperature");
-    p.top_k = s.integer("top-k");
-    p.top_p = s.number("top-p");
+    p.temperature = given("temperature") ? s.number("temperature") : m.temperature;
+    p.top_k = given("top-k") ? s.integer("top-k") : m.top_k;
+    p.top_p = given("top-p") ? s.number("top-p") : m.top_p;
+    p.min_p = given("min-p") ? s.number("min-p") : m.min_p;
+    slog(LogLevel::Info, "startup: sampling defaults temperature=%g top_p=%g top_k=%lld min_p=%g", p.temperature,
+         p.top_p, (long long)p.top_k, p.min_p);
     return p;
 }
 
@@ -485,7 +501,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (cfg.thinking_cap > 0)
         slog(LogLevel::Debug, "startup: thinking capped at %lld tokens (then up to %lld more to a sentence end)",
              (long long)cfg.thinking_cap, (long long)cfg.thinking_cap_grace);
-    cfg.defaults = sampling_defaults(settings);
+    cfg.defaults = sampling_defaults(settings, kQwenSampling);
     const Tokenizer tok(tokenizer);
     slog(LogLevel::Debug, "startup: tokenizer %s (%d tokens)", tokenizer.c_str(), tok.size());
 
@@ -977,7 +993,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         cfg.chat_template = parse_chat_template(settings.text("chat-template"));
     }
 
-    cfg.defaults = sampling_defaults(settings);
+    cfg.defaults = sampling_defaults(settings, kMistral5Sampling);
 
     cfg.thinking_default = settings.on("thinking");
     cfg.thinking_cap = settings.integer("thinking-cap");

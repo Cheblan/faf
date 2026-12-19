@@ -190,4 +190,5 @@ tokenizer = /models/Thinking-Cap-Qwen-3.8-FN-faf/tokenizer.json
 temperature = 0.6
 top-p = 0.95
 top-k = 20
+min-p = 0
 ```
