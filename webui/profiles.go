@@ -37,10 +37,10 @@ var (
 )
 
 type app struct {
-	dir, checker, docs, static, modelsDir, engineHost string
-	listenHost                                        string
-	listenPort                                        int
-	rt                                                engineRuntime
+	dir, checker, docs, static, seed, modelsDir, engineHost string
+	listenHost                                              string
+	listenPort                                              int
+	rt                                                      engineRuntime
 	history                               history // sampled metrics (history.go)
 
 	profileMu sync.Mutex // serializes profile writes
@@ -99,7 +99,7 @@ func newApp(dir, checker, docs, static, seed string, rt engineRuntime) (*app, er
 	if checker, err = filepath.Abs(checker); err != nil {
 		return nil, err
 	}
-	a := &app{dir: dir, checker: checker, docs: docs, static: static, rt: rt}
+	a := &app{dir: dir, checker: checker, docs: docs, static: static, seed: seed, rt: rt}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -660,6 +660,38 @@ func (a *app) save(name string, u update) (*profile, error) {
 		return nil, err
 	}
 	return a.profile(name)
+}
+
+func (a *app) templates() []string {
+	if a.seed == "" {
+		return []string{}
+	}
+	var out []string
+	for source, target := range seeds {
+		if _, err := os.Stat(filepath.Join(a.seed, source)); err == nil {
+			out = append(out, strings.TrimSuffix(target, ".conf"))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (a *app) createFromTemplate(name, tmpl string) (*profile, error) {
+	tmpl = strings.TrimSuffix(tmpl, ".conf")
+	for source, target := range seeds {
+		if strings.TrimSuffix(target, ".conf") != tmpl {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(a.seed, source))
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, fail(http.StatusNotFound, "template %s not found", tmpl)
+			}
+			return nil, err
+		}
+		return a.create(name, string(data))
+	}
+	return nil, fail(http.StatusNotFound, "unknown template %s", tmpl)
 }
 
 func (a *app) create(name, text string) (*profile, error) {

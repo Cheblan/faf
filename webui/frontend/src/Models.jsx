@@ -15,12 +15,13 @@ import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
 import IconButton from '@mui/material/IconButton';
+import ListSubheader from '@mui/material/ListSubheader';
 import MenuItem from '@mui/material/MenuItem';
 import Skeleton from '@mui/material/Skeleton';
 import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { mono } from './theme.jsx';
 import { Empty, segmented } from './ui.jsx';
 import { api, count, gib, missingFiles, profileUrl } from './util.js';
@@ -229,9 +230,22 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
 
 function NewProfileDialog({ profiles, onClose, onDone }) {
   const [name, setName] = useState('');
-  const [from, setFrom] = useState('');
+  const [source, setSource] = useState('blank');
+  const [templates, setTemplates] = useState([]);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    api('/api/templates')
+      .then((list) => {
+        if (alive && Array.isArray(list)) setTemplates(list);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const taken = profiles.some((p) => p.name === name);
   const problem = !name
@@ -245,7 +259,9 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
     if (problem) return;
     setBusy(true);
     try {
-      const body = from ? { name, from } : { name, blank: true };
+      let body = { name, blank: true };
+      if (source.startsWith('template:')) body = { name, template: source.slice('template:'.length) };
+      else if (source.startsWith('profile:')) body = { name, from: source.slice('profile:'.length) };
       await api('/api/profiles', { method: 'POST', body });
       await onDone(name);
       onClose();
@@ -277,12 +293,19 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
           select
           fullWidth
           label="Start from"
-          value={from}
-          onChange={(e) => setFrom(e.target.value)}
+          value={source}
+          onChange={(e) => setSource(e.target.value)}
         >
-          <MenuItem value="">Blank profile</MenuItem>
+          <MenuItem value="blank">Blank profile</MenuItem>
+          {templates.length > 0 && <ListSubheader>Default templates</ListSubheader>}
+          {templates.map((t) => (
+            <MenuItem key={`template:${t}`} value={`template:${t}`}>
+              Default: {t}
+            </MenuItem>
+          ))}
+          {profiles.length > 0 && <ListSubheader>Existing profiles</ListSubheader>}
           {profiles.map((p) => (
-            <MenuItem key={p.name} value={p.name}>
+            <MenuItem key={`profile:${p.name}`} value={`profile:${p.name}`}>
               Copy of {p.name}
             </MenuItem>
           ))}

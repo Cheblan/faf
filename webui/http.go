@@ -153,6 +153,8 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, map[string]any{"groups": groups}, err
 	case get && path == "/api/paths":
 		return http.StatusOK, a.paths(), nil
+	case get && path == "/api/templates":
+		return http.StatusOK, a.templates(), nil
 	case get && path == "/api/webui/config":
 		return http.StatusOK, a.webuiConfigResponse(), nil
 	case r.Method == http.MethodPut && path == "/api/webui/config":
@@ -211,10 +213,11 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusAccepted, done, a.action(body.Action, name)
 	case r.Method == http.MethodPost && path == "/api/profiles":
 		var body struct {
-			Name  string `json:"name"`
-			From  string `json:"from"`
-			Blank bool   `json:"blank"`
-			Text  string `json:"text"`
+			Name     string `json:"name"`
+			From     string `json:"from"`
+			Template string `json:"template"`
+			Blank    bool   `json:"blank"`
+			Text     string `json:"text"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			return 0, nil, err
@@ -226,10 +229,12 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		switch {
 		case body.From != "":
 			p, err = a.duplicate(body.Name, body.From)
+		case body.Template != "":
+			p, err = a.createFromTemplate(body.Name, body.Template)
 		case body.Blank || body.Text != "":
 			p, err = a.create(body.Name, body.Text)
 		default:
-			return 0, nil, fail(http.StatusBadRequest, "specify 'from' to duplicate or 'blank: true' to create a new profile")
+			return 0, nil, fail(http.StatusBadRequest, "specify 'from', 'template', or 'blank: true'")
 		}
 		return http.StatusCreated, p, err
 	case strings.HasPrefix(path, "/api/profiles/"):
