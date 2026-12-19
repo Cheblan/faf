@@ -105,12 +105,6 @@ usage: fastasfuck_server [--config PATH]... [--print-config] [--help] [--name VA
       enable disk caching of calibrated MTP profiles
   --mtp-calib-cache-file PATH|off  (default off)
       path to MTP calibration cache JSON file (off = automatic)
-  --mtp-draft-ms X [0, 100]  (default 1.64)
-      MTP: empirical draft step latency in ms
-  --mtp-verify-base-ms X [0, 1000]  (default 26.84)
-      MTP: base verify latency for T=1 in ms
-  --mtp-verify-step-ms X [0, 100]  (default 4.30)
-      MTP: marginal latency per additional draft token in ms
   --mtp-verify-latencies TEXT  (default auto)
       comma-separated list of verify latencies for T=1..8 in ms
   --mtp-alpha X [0.01, 10]  (default 0.85)
