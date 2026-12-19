@@ -200,10 +200,39 @@ function problem(option, value) {
   return null;
 }
 
-function Option({ id, option, value, changed, paths, onChange }) {
+const MODEL_DEFAULTS = {
+  mistral5: {
+    temperature: '0.6',
+    'top-p': '1',
+    'top-k': '0',
+    'min-p': '0.005',
+  },
+};
+
+function effectiveDefault(option, arch) {
+  const overrides = arch && MODEL_DEFAULTS[arch];
+  if (overrides && Object.hasOwn(overrides, option.name)) return overrides[option.name];
+  return option.default;
+}
+
+function matchesDefault(option, value, def) {
+  if (value == null) return true;
+  if (def == null || def === '') return false;
+  if (value === def) return true;
+  if (isNumber(option)) {
+    const a = Number(value);
+    const b = Number(def);
+    if (Number.isFinite(a) && Number.isFinite(b) && String(value).trim() !== '') return a === b;
+  }
+  return false;
+}
+
+function Option({ id, option, value, changed, paths, arch, onChange }) {
   const [reveal, setReveal] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
+  const def = effectiveDefault(option, arch);
   const unset = value == null;
+  const isDefault = matchesDefault(option, value, def);
   const wide = option.kind === 'path' || option.kind === 'path_or_off';
   const error = problem(option, value);
   const mark = changed && (unset ? 'resets to default' : 'changed');
@@ -212,7 +241,7 @@ function Option({ id, option, value, changed, paths, onChange }) {
 
   const tools = (
     <>
-      {!unset && (
+      {!unset && !isDefault && (
         <IconButton
           size="small"
           aria-label={`Reset ${option.name} to default`}
@@ -226,7 +255,7 @@ function Option({ id, option, value, changed, paths, onChange }) {
       <Info label={`About ${option.name}`}>
         <OptionHelp option={option} />
         <Box sx={{ mt: 1, fontWeight: 600, overflowWrap: 'anywhere' }}>
-          Default {option.default || 'empty'}
+          Default {def || 'empty'}
           {limits && `, range ${limits}`}
         </Box>
       </Info>
@@ -510,14 +539,15 @@ function Option({ id, option, value, changed, paths, onChange }) {
     );
   }
 
+  const editableDefault = !option.secret && !wide && def != null && def !== '';
   return (
     <TextField
       id={id}
       fullWidth
       label={label}
       type={option.secret && !reveal ? 'password' : 'text'}
-      value={value ?? ''}
-      placeholder={option.default}
+      value={value ?? (editableDefault ? def : '')}
+      placeholder={editableDefault ? undefined : def}
       onChange={(e) => onChange(e.target.value)}
       error={Boolean(error)}
       helperText={error || undefined}
@@ -896,6 +926,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
                         option={option}
                         changed={changed}
                         paths={paths}
+                        arch={activeArch}
                         value={changed ? changes[option.name] : doc.values[option.name]}
                         onChange={(value) => edit(option, value)}
                       />
