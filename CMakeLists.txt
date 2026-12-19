@@ -154,7 +154,8 @@ add_library(strix_formats STATIC
     formats/convert_qwen4exp.cpp
     formats/convert_qwen4moe.cpp
     formats/convert_mistral5.cpp
-    formats/convert_qwen_image.cpp)
+    formats/convert_qwen_image.cpp
+    formats/convert_wan.cpp)
 target_include_directories(strix_formats PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_formats PUBLIC Threads::Threads)
 
@@ -173,6 +174,9 @@ target_link_libraries(convert_mistral5 PRIVATE strix_formats)
 add_executable(convert_qwen_image tools/convert_qwen_image.cpp)
 target_sources(convert_qwen_image PRIVATE serve/json.cpp)  # config.json parsing (dit/text/vae)
 target_link_libraries(convert_qwen_image PRIVATE strix_formats)
+add_executable(convert_wan tools/convert_wan.cpp)
+target_sources(convert_wan PRIVATE serve/json.cpp)  # config.json parsing (dit/vae)
+target_link_libraries(convert_wan PRIVATE strix_formats)
 
 add_executable(verify_qwen_image tools/verify_qwen_image.cpp)
 target_link_libraries(verify_qwen_image PRIVATE strix_formats)
@@ -377,6 +381,7 @@ strix_add_exe(test_moe_hybrid strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_moe_small_t strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_ht4 strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_dit_gemm strix_kernels strix_formats strix_runtime)
+strix_add_exe(bench_dit_quant strix_kernels strix_formats strix_runtime)
 
 add_custom_target(tools DEPENDS
     convert_qwen4exp
