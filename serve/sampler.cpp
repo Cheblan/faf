@@ -126,7 +126,7 @@ void apply_masks(LogitRows &l, const LogitMasks &masks) {
 LogitRows LogitRows::row_of(int64_t r) const {
     STRIX_CHECK(r >= 0 && r < rows, "LogitRows::row_of: row ", r, " of ", rows);
     LogitRows o;
-    o.rows = 1, o.row = row, o.cands = cands;
+    o.rows = 1, o.row = row, o.cands = cands, o.shortlist = shortlist;
     if (cands == 0) {
         STRIX_CHECK(full.size() == (size_t)(rows * row), "LogitRows::row_of: ", full.size(), " floats for ", rows,
                     " rows of ", row);
@@ -272,6 +272,36 @@ bool Sampler::takes_candidates() const {
     return p_.temperature == 0 || (p_.top_k >= 1 && p_.top_k <= kCandidates);
 }
 
+bool Sampler::shortlist_may_cover() const {
+    if (p_.temperature <= 0 || p_.has_penalties()) return false;
+    return p_.min_p > 0.0 || (p_.top_k >= 1 && p_.top_k <= kShortlistSupport);
+}
+
+bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid) {
+    if (p.temperature <= 0 || p.has_penalties() || m < 1) return false;
+    if (p.min_p <= 0.0) return p.top_k >= 1 && p.top_k <= kShortlistSupport;
+    // The best four finite logits (the 4th is the reference: up to three of the best may get banned).
+    constexpr int kRef = 4;
+    float best[kRef];
+    std::fill(best, best + kRef, -std::numeric_limits<float>::infinity());
+    for (int64_t i = 0; i < m; ++i) {
+        if (id[i] < 0 || id[i] >= n_valid || !(v[i] > -std::numeric_limits<float>::infinity())) continue;
+        if (v[i] != v[i]) return false;  // NaN: let the full row report it
+        float x = v[i];
+        for (int k = 0; k < kRef; ++k)
+            if (x > best[k]) std::swap(x, best[k]);
+    }
+    const float ref = std::isfinite(best[kRef - 1]) ? best[kRef - 1] : best[0];
+    if (!std::isfinite(ref)) return false;
+    // Every token at or above ref + T ln(min_p) (with the candidate path's margin) can be drawn; count them.
+    const double cut = (double)ref + p.temperature * (std::log(p.min_p) - 1e-3);
+    int64_t support = 0;
+    for (int64_t i = 0; i < m; ++i)
+        if (id[i] >= 0 && id[i] < n_valid && (double)v[i] >= cut) ++support;
+    if (p.top_k > 0) support = std::min<int64_t>(support, p.top_k);
+    return support <= kShortlistSupport;
+}
+
 int32_t Sampler::sample(const LogitRows &l, int64_t r, float *out_margin) {
     STRIX_CHECK(r >= 0 && r < l.rows, "Sampler::sample: row ", r, " of ", l.rows);
     if (l.cands == 0) {
@@ -283,6 +313,23 @@ int32_t Sampler::sample(const LogitRows &l, int64_t r, float *out_margin) {
                     l.nan.size() == (size_t)l.rows,
                 "Sampler::sample: candidate arrays ", l.cand_v.size(), " / ", l.cand_id.size(), " / ", l.nan.size(),
                 " for ", l.rows, " rows of ", l.cands);
+    if (l.shortlist) {  // an exact shortlist covering these params (checked by the backend): its truncated softmax
+        STRIX_CHECK(p_.temperature > 0 && !p_.has_penalties(), "Sampler::sample: shortlist rows for temperature ",
+                    p_.temperature, (p_.has_penalties() ? " with penalties" : ""));
+        STRIX_CHECK(!l.nan[(size_t)r], "Sampler::sample: NaN logit(s) in the row of ", n_valid_);
+        const float *v = l.cand_v.data() + r * l.cands;
+        const int32_t *id = l.cand_id.data() + r * l.cands;
+        if (out_margin) {
+            float a = -std::numeric_limits<float>::infinity(), b = a;
+            for (int64_t i = 0; i < l.cands; ++i)
+                if (id[i] >= 0 && id[i] < n_valid_) {
+                    if (v[i] > a) b = a, a = v[i];
+                    else if (v[i] > b) b = v[i];
+                }
+            *out_margin = a - b;
+        }
+        return draw_from(trunc_dist_from_cands(v, id, l.cands, p_.temperature));
+    }
     return sample_candidates(l.cand_v.data() + r * l.cands, l.cand_id.data() + r * l.cands, l.cands, l.nan[(size_t)r] != 0,
                              out_margin);
 }
@@ -511,7 +558,7 @@ int32_t Sampler::verify_leviathan(const LogitRows &l, int64_t r, int32_t d, cons
     } else {
         // Candidate rows hold all of p only when the params cut it to them (top_k 1..20, no penalties); every other
         // request verifies on full rows (Engine asks for them whenever takes_candidates() is false).
-        STRIX_CHECK(takes_candidates(), "Sampler::verify_leviathan: candidate rows for top_k ", p_.top_k,
+        STRIX_CHECK(takes_candidates() || l.shortlist, "Sampler::verify_leviathan: candidate rows for top_k ", p_.top_k,
                     " (penalties ", p_.has_penalties() ? "on" : "off", ") - those params need full rows");
         STRIX_CHECK(l.cand_v.size() == (size_t)(l.rows * l.cands) && l.cand_id.size() == l.cand_v.size() &&
                         l.nan.size() == (size_t)l.rows,

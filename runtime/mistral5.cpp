@@ -933,8 +933,9 @@ void Mistral5Session::ensure_cand_ws(int64_t rows, int64_t n_valid) {
 }
 
 void Mistral5Session::want_candidates(int64_t n_valid, const uint32_t *mask_bits, int64_t mask_rows,
-                                      int64_t mask_words, const LogitBiasEntry *bias, int64_t bias_n) {
+                                      int64_t mask_words, const LogitBiasEntry *bias, int64_t bias_n, bool shortlist) {
     want_cands_ = true;
+    want_shortlist_ = shortlist;
     cand_n_valid_ = n_valid;
     mask_bits_host_ = mask_bits;
     mask_rows_ = mask_rows;
@@ -944,6 +945,24 @@ void Mistral5Session::want_candidates(int64_t n_valid, const uint32_t *mask_bits
     } else {
         bias_host_.clear();
     }
+}
+
+std::vector<float> Mistral5Session::last_full_logits() {
+    const auto &dm = model_.dims();
+    STRIX_CHECK(last_n_logits_ > 0 && last_T_ >= last_n_logits_, "Mistral5Session::last_full_logits: the last forward "
+                "had ", last_n_logits_, " logits rows of ", last_T_);
+    if (last_n_logits_ > max_logits_rows_) {
+        max_logits_rows_ = last_n_logits_;
+        logits_buf_ = DeviceBuffer<float>(static_cast<size_t>(max_logits_rows_ * dm.vocab), "logits_buf");
+    }
+    const void *lm_in = x_buf_.get() + static_cast<size_t>(last_T_ - last_n_logits_) * dm.d * elem_bytes_;
+    run_linear(lm_in, model_.lm_head(), logits_buf_.get(), last_n_logits_, Act::F32);
+    std::vector<float> out(static_cast<size_t>(last_n_logits_ * dm.vocab));
+    STRIX_HIP_CHECK(hipMemcpyAsync(out.data(), logits_buf_.get(), out.size() * sizeof(float), hipMemcpyDeviceToHost,
+                                   stream_),
+                    "last_full_logits d2h");
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "last_full_logits sync");
+    return out;
 }
 
 bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, Segments runs, const void *x_in,
@@ -1743,11 +1762,15 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     for (const auto &r : runs) seqs_[r.seq].pos += r.rows;
     std::vector<float> out_logits;
     const bool do_cands = want_cands_ && n_logits > 0;
+    const bool do_shortlist = do_cands && want_shortlist_;
     const int64_t cands_n_valid = cand_n_valid_;
     const uint32_t *cands_mask_bits = mask_bits_host_;
     const int64_t cands_mask_rows = mask_rows_;
     const int64_t cands_mask_words = mask_words_;
     want_cands_ = false;
+    want_shortlist_ = false;
+    last_T_ = T, last_n_logits_ = n_logits;
+    cands_.sl_cap = 0;
 
     if (n_logits > 0 || use_mtp_) {
         wide_residual_read_rmsnorm(streams_.get(), model_.readout_logit(), model_.final_norm(), x_buf_.get(), T,
@@ -1886,6 +1909,23 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                     draft2s_forward(lm_in, params, n_logits, std::min(cands_n_valid, h.V), nullptr, nullptr, nullptr,
                                     nullptr, nullptr, cd, nan_ptr, nullptr, draft2s_ws_.get(), draft2s_ws_bytes_,
                                     stream_);
+                    if (do_shortlist) {  // the exact gathered logits behind the top candidates, for wider truncations
+                        const Draft2SShortlist sl = draft2s_shortlist(draft2s_ws_.get(), n_logits, h.V, h.R, h.cap);
+                        const size_t cells = static_cast<size_t>(n_logits * h.cap);
+                        cands_.sl_cap = h.cap;
+                        cands_.sl_v.resize(cells);
+                        cands_.sl_id.resize(cells);
+                        cands_.sl_cnt.resize(static_cast<size_t>(n_logits));
+                        STRIX_HIP_CHECK(hipMemcpyAsync(cands_.sl_v.data(), sl.vals, cells * sizeof(float),
+                                                       hipMemcpyDeviceToHost, stream_),
+                                        "shortlist vals d2h");
+                        STRIX_HIP_CHECK(hipMemcpyAsync(cands_.sl_id.data(), sl.ids, cells * sizeof(int32_t),
+                                                       hipMemcpyDeviceToHost, stream_),
+                                        "shortlist ids d2h");
+                        STRIX_HIP_CHECK(hipMemcpyAsync(cands_.sl_cnt.data(), sl.cnt, cands_.sl_cnt.size() * sizeof(int32_t),
+                                                       hipMemcpyDeviceToHost, stream_),
+                                        "shortlist cnt d2h");
+                    }
                 } else {
                     if (n_logits > max_logits_rows_) {
                         max_logits_rows_ = n_logits;

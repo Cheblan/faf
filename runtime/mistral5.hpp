@@ -237,6 +237,13 @@ public:
         int64_t rows = 0;
         std::vector<kernels::LogitCand> cand;
         std::vector<uint32_t> nan;
+        // The 2-stage head's exact shortlist (want_candidates(..., shortlist = true) and the head ran): per row
+        // sl_cap slots, sl_cnt[r] of them real - unsorted exact logits of the gathered ids. sl_cap == 0: none (the
+        // forward took the full-row head: masks, logit bias, FP32, or lm-head-2stage off).
+        int64_t sl_cap = 0;
+        std::vector<float> sl_v;
+        std::vector<int32_t> sl_id;
+        std::vector<int32_t> sl_cnt;
     };
 
     struct MtpTop2 {
@@ -256,8 +263,13 @@ public:
     };
 
     void want_candidates(int64_t n_valid, const uint32_t *mask_bits = nullptr, int64_t mask_rows = 0,
-                         int64_t mask_words = 0, const kernels::LogitBiasEntry *bias = nullptr, int64_t bias_n = 0);
+                         int64_t mask_words = 0, const kernels::LogitBiasEntry *bias = nullptr, int64_t bias_n = 0,
+                         bool shortlist = false);
     const Candidates &candidates() const { return cands_; }
+    // The full logits rows [n_logits, vocab] of the last forward's logits rows, from the final hidden states it left
+    // (nothing else may run on the session in between): the exact fallback for a candidate forward whose rows turn
+    // out not to hold everything a request can draw. Unmasked, unbiased (the caller applies those, as for full rows).
+    std::vector<float> last_full_logits();
 
     // Forward tokens for sequence `seq` at its current pos(), returning last `n_logits` rows [n_logits, vocab] F32
     // (or empty when `want_candidates` was called, populating `candidates()`).
@@ -412,6 +424,8 @@ private:
 
     // GPU candidate & MTP pick reduction buffers
     bool want_cands_ = false;
+    bool want_shortlist_ = false;
+    int64_t last_T_ = 0, last_n_logits_ = 0;  // the last forward's rows (last_full_logits)
     int64_t cand_n_valid_ = 0;
     const uint32_t *mask_bits_host_ = nullptr;
     int64_t mask_rows_ = 0, mask_words_ = 0;

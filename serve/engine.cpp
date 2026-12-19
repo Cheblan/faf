@@ -1364,7 +1364,14 @@ void Engine::run(Job &job, Slot &sl) {
         // Logits rows as the sampler takes them: for greedy / top_k 1..20 (the served defaults) each row's top 20
         // candidates, reduced where the logits are (kernels/logits_topk on the real model) - ~160 bytes a row to the
         // host instead of ~1 MB and a full-row scan; same tokens either way.
-        const bool cands = Sampler(req.sampling, tok_.size()).takes_candidates() && !req.logprobs;
+        // Other truncations (top_k off with min_p - Mistral 5's card) keep the 2-stage head too where the backend can
+        // hand back its exact shortlist: shortlist rows where they cover the params, full rows where they do not.
+        const Sampler probe_sampler(req.sampling, tok_.size());
+        const bool top_cands = probe_sampler.takes_candidates() && !req.logprobs;
+        const bool shortlist = !top_cands && !req.logprobs && sl.be->supports_shortlist() &&
+                               probe_sampler.shortlist_may_cover();
+        const bool cands = top_cands || shortlist;
+        const auto shortlist_spec = shortlist ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
         const int64_t n_valid = tok_.size();
         LogitRows logits;
         // Structured output (response_format / tool_choice): every logits row from the prompt's last one on is masked
@@ -1377,9 +1384,10 @@ void Engine::run(Job &job, Slot &sl) {
         // The request's logit bias rides along on every sampled forward (LogitMasks::bias), with or without masks.
         const bool biased = req.logit_bias != nullptr && !req.logit_bias->empty();
         const auto masks_for = [&](const std::vector<int32_t> &pending) -> const LogitMasks * {
-            if (!so && !biased) return nullptr;
+            if (!so && !biased && !shortlist) return nullptr;
             row_masks = so ? so->masks_for(pending) : LogitMasks{};
             if (biased) row_masks.bias = req.logit_bias;
+            row_masks.shortlist = shortlist_spec;
             return &row_masks;
         };
         // A chunk ends at the backend's max chunk, and at the turn / user-start / system snapshot points.

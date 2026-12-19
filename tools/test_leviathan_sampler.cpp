@@ -638,6 +638,73 @@ int main() {
             run_full_scenario({"full: masked top-3", x, dv, di, 1.0, 0.8, 0, 0.95, 0.0, {}});
         }
     }
+    // 16c. Shortlist rows (the 2-stage head's exact gathered logits, unsorted + padded): where shortlist_covers says
+    // they hold the params' support, Leviathan and sample() on them must match the FULL row's oracle - also after
+    // the guards ban up to three of the best ids.
+    {
+        constexpr int64_t kNV = 4096, kCap = 512;
+        auto x = lm_row(kNV, 21, 12.0, 1.5);
+        std::vector<float> dv;
+        std::vector<int32_t> di;
+        head_cands(x, 31, &dv, &di);
+        // The shortlist: the best kCap ids of the row (what a perfect preview gathers), shuffled, then padding.
+        std::vector<int32_t> order(kNV);
+        for (int64_t i = 0; i < kNV; ++i) order[(size_t)i] = (int32_t)i;
+        std::partial_sort(order.begin(), order.begin() + 400, order.end(),
+                          [&](int32_t a, int32_t b) { return x[(size_t)a] > x[(size_t)b]; });
+        order.resize(400);
+        std::shuffle(order.begin(), order.end(), std::mt19937_64(5));
+        const auto make_sl = [&](const std::vector<float> &row) {
+            LogitRows l;
+            l.rows = 1, l.row = kNV, l.cands = kCap, l.shortlist = true, l.nan = {0};
+            l.cand_v.assign(kCap, -std::numeric_limits<float>::infinity());
+            l.cand_id.assign(kCap, INT32_MAX);
+            for (size_t i = 0; i < order.size(); ++i) l.cand_v[i] = row[(size_t)order[i]], l.cand_id[i] = order[i];
+            return l;
+        };
+        SamplingParams sp{1.0, 0, 1.0, 77};
+        sp.min_p = 0.005;
+        LogitRows sl = make_sl(x);
+        STRIX_CHECK(strix::shortlist_covers(sp, sl.cand_v.data(), sl.cand_id.data(), kCap, kNV),
+                    "shortlist must cover min_p 0.005 on a peaked row");
+        // The guard bans the three best ids on both the shortlist row and the full row.
+        std::vector<int32_t> best3(order.begin(), order.end());
+        std::partial_sort(best3.begin(), best3.begin() + 3, best3.end(),
+                          [&](int32_t a, int32_t b) { return x[(size_t)a] > x[(size_t)b]; });
+        best3.resize(3);
+        for (int banned = 0; banned <= 1; ++banned) {
+            LogitRows row = make_sl(x);
+            std::vector<float> fx = x;
+            if (banned) {
+                strix::ban_tokens(row, 0, best3);
+                for (int32_t b : best3) fx[(size_t)b] = -std::numeric_limits<float>::infinity();
+            }
+            Sampler s(sp, kNV), b(sp, kNV);
+            std::vector<double> lev(kNV, 0), smp(kNV, 0);
+            for (int64_t i = 0; i < kN; ++i) {
+                Sampler::TruncDist q;
+                const int32_t d = s.sample_draft_cands(dv.data(), di.data(), (int64_t)dv.size(), false, 0.8, &q);
+                lev[(size_t)s.verify_leviathan(row, 0, d, q)] += 1;
+                smp[(size_t)b.sample(row, 0)] += 1;
+            }
+            const Dist p = oracle_full(fx, 1.0, 0, 1.0, 0.005);
+            check_against(banned ? "shortlist lev (3 banned)" : "shortlist lev", lev, kN, p);
+            check_against(banned ? "shortlist sample (3 banned)" : "shortlist sample", smp, kN, p);
+        }
+        // A flat row: more than kShortlistSupport tokens within -ln(min_p) of the top - not covered (full rows then).
+        std::vector<float> flat(kNV, 0.0f);
+        for (int64_t i = 0; i < 200; ++i) flat[(size_t)i] = 5.0f - 0.01f * (float)i;
+        std::vector<int32_t> fid(kCap, INT32_MAX);
+        std::vector<float> fv(kCap, -std::numeric_limits<float>::infinity());
+        for (int64_t i = 0; i < 300; ++i) fid[(size_t)i] = (int32_t)i, fv[(size_t)i] = flat[(size_t)i];
+        STRIX_CHECK(!strix::shortlist_covers(sp, fv.data(), fid.data(), kCap, kNV), "flat row must not be covered");
+        SamplingParams sp_k = sp;
+        sp_k.min_p = 0.0, sp_k.top_k = 40;
+        STRIX_CHECK(strix::shortlist_covers(sp_k, fv.data(), fid.data(), kCap, kNV), "top_k 40 is covered");
+        sp_k.top_k = 0, sp_k.top_p = 0.9;
+        STRIX_CHECK(!strix::shortlist_covers(sp_k, fv.data(), fid.data(), kCap, kNV), "top_p alone is never covered");
+        std::printf("%-28s ok\n", "shortlist_covers rules");
+    }
     // 17. Sampler::compute_logprob exactness + penalties interaction.
     {
         SamplingParams sp;

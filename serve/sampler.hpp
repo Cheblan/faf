@@ -58,6 +58,9 @@ struct LogitRows {
     std::vector<float> cand_v;        // [rows, cands]
     std::vector<int32_t> cand_id;     // [rows, cands]
     std::vector<uint8_t> nan;         // [rows]
+    // Candidate rows that are a 2-stage head's exact shortlist (unsorted, padded with (-inf, INT32_MAX)) a backend
+    // checked against the request's params (shortlist_covers): they hold every token those params can draw.
+    bool shortlist = false;
     bool empty() const { return rows == 0; }
     static LogitRows from_full(std::vector<float> logits, int64_t row);  // logits.size() a multiple of row
     LogitRows row_of(int64_t r) const;                                  // one row, either kind
@@ -87,6 +90,10 @@ struct LogitMasks {
     int64_t rows = 0, words = 0;  // words per row: >= ceil(logits row / 32)
     std::vector<uint32_t> bits;   // [rows, words]
     std::shared_ptr<const LogitBias> bias;  // null or empty: none
+    // Not a mask: the request's sampling params when it asks for shortlist rows (Engine, for a backend whose
+    // supports_shortlist()): the backend returns the 2-stage head's exact shortlist where it covers them
+    // (shortlist_covers), full rows otherwise. Null: plain candidates / full rows as `cands` says.
+    std::shared_ptr<const SamplingParams> shortlist;
     bool has_bits() const { return rows > 0; }
     bool has_bias() const { return bias != nullptr && !bias->empty(); }
     bool empty() const { return !has_bits() && !has_bias(); }
@@ -104,6 +111,14 @@ void apply_masks(LogitRows &rows, const LogitMasks &masks);
 // cut anyway). Returns whether one of ids was the row's top token (it would most likely have been sampled).
 bool ban_tokens(LogitRows &rows, int64_t r, const std::vector<int32_t> &ids);
 
+// Shortlist rows (LogitRows::shortlist): the 2-stage LM head gathers exact logits for ~1.5-2K ids its preview ranks
+// highest. They hold everything `p` can draw when the truncation is narrow: min_p > 0 (every token within
+// -T ln(min_p) nats of the top) or a top_k, with at most kShortlistSupport such tokens - the same recall the 20-token
+// candidate path relies on, at 64. Counted from the 4th-best token, so the engine's guards banning up to three of the
+// best ids (ban_tokens: the two end ids and a call opener) cannot lower the cut below what was checked. Requires T > 0 and no penalties.
+constexpr int64_t kShortlistSupport = 64;
+bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid);
+
 class Sampler {
 public:
     static constexpr int64_t kCandidates = 20;  // what sample_candidates needs a row (kernels::kLogitCands)
@@ -118,6 +133,9 @@ public:
     // Whether a row's top kCandidates hold everything these params can draw: greedy, or top_k in 1..kCandidates (no
     // penalties). Anything else - top_k off or above kCandidates, penalties - takes full rows.
     bool takes_candidates() const;
+    // Whether shortlist rows can serve these params (they may still fall back to full rows, per row): T > 0, no
+    // penalties, and min_p > 0 or top_k in 1..kShortlistSupport.
+    bool shortlist_may_cover() const;
     // sample() from a row's top candidates (v / id, m of them, sorted as in LogitRows; m >= kCandidates or every
     // valid id) and whether the row had a NaN: the same result, margin, errors and random draws as sample() on the
     // whole row. Requires takes_candidates(). A masked row (structured output) may end in padding entries
