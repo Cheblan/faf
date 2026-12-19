@@ -22,7 +22,48 @@ permissions:
   packages: write
 
 jobs:
+  build-packages-stage:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: faf-pr
+    env:
+      CCACHE_DIR: /tmp/ccache
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build engine, tools, cfgcheck, supervisor, webui, and frontend
+        run: |
+          set -euo pipefail
+          if [[ -n "${FAF_CCACHE_URL:-}" ]]; then
+            export CCACHE_REMOTE_STORAGE="${FAF_CCACHE_URL}|read-only"
+          fi
+          cmake --preset prod \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/prod --target fastasfuck_server tools -j"$(nproc)"
+          python3 tools/audit_kernels.py build/prod/fastasfuck_server --max-spills 0
+
+          mkdir -p build/stage/bin build/stage/libexec
+          for b in fastasfuck_server inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do
+            cp "build/prod/$b" build/stage/bin/
+          done
+
+          g++ -O2 -std=c++20 -static-libstdc++ -static-libgcc -I. webui/cfgcheck.cpp serve/server_config.cpp -o build/stage/libexec/cfgcheck
+
+          (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/fastasfuck-supervisor ./cmd/supervisor)
+          (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/fastasfuck-webui .)
+          (cd webui/frontend && npm ci --offline && npm run build)
+
+      - name: Upload staged package files
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-stage
+          path: |
+            build/stage/
+            webui/frontend/dist/
+          if-no-files-found: error
+
   packages:
+    needs: [build-packages-stage]
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: faf-release
     outputs:
@@ -47,30 +88,18 @@ jobs:
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Build engine, tools, cfgcheck, supervisor, webui, and frontend
-        run: |
-          set -euo pipefail
-          cmake --preset prod
-          cmake --build --preset prod
-          cmake --build --preset tools
-          python3 tools/audit_kernels.py build/prod/fastasfuck_server --max-spills 0
-
-          mkdir -p build/stage/bin build/stage/libexec
-          for b in fastasfuck_server inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do
-            cp "build/prod/$b" build/stage/bin/
-          done
-
-          g++ -O2 -std=c++20 -I. webui/cfgcheck.cpp serve/server_config.cpp -o build/stage/libexec/cfgcheck
-
-          (cd webui && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/fastasfuck-supervisor ./cmd/supervisor)
-          (cd webui && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/fastasfuck-webui .)
-          (cd webui/frontend && npm ci && npm run build)
+      - name: Download staged package files
+        uses: actions/download-artifact@v4
+        with:
+          name: package-stage
+          path: .
 
       - name: Build deb, rpm, and archlinux packages with nfpm
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
+          chmod +x build/stage/bin/* build/stage/libexec/*
           if ! command -v nfpm >/dev/null 2>&1; then
             NFPM_VER="2.41.3"
             curl -sSfL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" | tar -xz -C /tmp nfpm
