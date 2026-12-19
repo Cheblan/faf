@@ -206,6 +206,16 @@ const MODEL_DEFAULTS = {
     'top-p': '1',
     'top-k': '0',
     'min-p': '0.005',
+    'chat-template': 'mistral5',
+    'model-id': 'mistral-5-nano',
+  },
+  qwen4exp: {
+    'chat-template': 'qwen4',
+    'model-id': 'qwen4-35b-a3b',
+  },
+  qwen4moe: {
+    'chat-template': 'flash-next',
+    'model-id': 'qwen3.8-flash-next',
   },
 };
 
@@ -399,7 +409,7 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
         id={id}
         fullWidth
         label={label}
-        value={value ?? option.default}
+        value={value ?? def}
         onChange={(e) => onChange(e.target.value)}
         sx={{
           '& .MuiSelect-select': {
@@ -453,7 +463,7 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
         {choices.map((c) => (
           <MenuItem key={c} value={c}>
             {c}
-            {c === option.default ? ' (default)' : ''}
+            {c === def ? ' (default)' : ''}
           </MenuItem>
         ))}
       </TextField>
