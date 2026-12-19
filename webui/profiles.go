@@ -38,6 +38,8 @@ var (
 
 type app struct {
 	dir, checker, docs, static, modelsDir, engineHost string
+	listenHost                                        string
+	listenPort                                        int
 	rt                                                engineRuntime
 	history                               history // sampled metrics (history.go)
 
@@ -656,6 +658,43 @@ func (a *app) save(name string, u update) (*profile, error) {
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return nil, err
+	}
+	return a.profile(name)
+}
+
+func (a *app) create(name, text string) (*profile, error) {
+	target, err := a.path(name)
+	if err != nil {
+		return nil, err
+	}
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
+	if _, err := os.Lstat(target); err == nil {
+		return nil, fail(http.StatusConflict, "a profile named %s already exists", name)
+	}
+	if text == "" {
+		text = "host = 0.0.0.0\nport = 5300\n"
+	}
+	data := []byte(text)
+	if len(data) == 0 || data[len(data)-1] != '\n' {
+		data = append(data, '\n')
+	}
+	if a.checkerOK() {
+		tmp, err := writeTemp(a.dir, data, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(tmp)
+		if err := a.check(tmp, name+".conf"); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(tmp, target); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := atomicWrite(target, data, 0o600); err != nil {
+			return nil, err
+		}
 	}
 	return a.profile(name)
 }
