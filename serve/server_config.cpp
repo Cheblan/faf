@@ -317,10 +317,10 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "YaRN context extension: positions as trained (262144) x this; 1 = off (RoPE as trained). A change makes "
          "the prompt cache's entries from the other setting unusable (dropped at startup)"},
         {"chunk", K::Int, 1, 16384, "8192", "prefill chunk in tokens; progress and cancellation are checked per chunk"},
-        {"chunk-shared", K::Int, 0, 16384, "1024",
+        {"chunk-shared", K::Int, 0, 16384, "512",
          "prefill chunk in tokens while another slot is decoding (several slots): a slot's chunk holds the GPU, so the "
          "other slots' decode steps run only between chunks; 0 = always the full chunk"},
-        {"prefill-yield", K::Int, 1, 16, "2",
+        {"prefill-yield", K::Int, 1, 16, "4",
          "number of decode verify batches between exclusive prefill chunks while other slots are decoding"},
         {"model-id", K::Text, 0, 0, server.model_id, "the model name the API reports"},
         {"model-aliases", K::TextOrOff, 0, 0, "off", "comma-separated model aliases for /v1/models (off = none)"},

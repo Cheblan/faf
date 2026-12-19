@@ -111,8 +111,8 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `chunk` | `Int` | `1` to `16384` | `8192` | Solo prefill quantum in tokens. Matches the RDNA 3.5 compute saturation knee (40 CUs / 20 WGPs), maximizing GEMM bandwidth. |
-| `chunk-shared` | `Int` | `0` to `16384` | `1024` | Prefill quantum used when another slot is actively decoding. Prevents inter-token latency (ITL) freezes on active agent turns while maintaining high MoE expert saturation. `0` = always full chunk. |
-| `prefill-yield` | `Int` | `1` to `16` | `2` | Number of decode verify batches executed between exclusive `chunk-shared` prefill chunks while other slots are actively decoding (`1` = yield after every decode batch, `2` = higher prefill throughput with bounded ITL). |
+| `chunk-shared` | `Int` | `0` to `16384` | `512` | Prefill quantum used when another slot is actively decoding. Prevents inter-token latency (ITL) freezes on active agent turns while maintaining high MoE expert saturation. `0` = always full chunk. |
+| `prefill-yield` | `Int` | `1` to `16` | `4` | Number of decode verify batches executed between exclusive `chunk-shared` prefill chunks while other slots are actively decoding (`1` = yield after every decode batch, `4` = balanced decode responsiveness and prefill throughput). |
 
 Among waiting prefills, the one with the fewest rows prefilled so far for its request goes first. At most four chunks of other prompts run past a waiting one (a bound that holds while at most five prefills wait). A chunk that starts while a long prompt is between its own chunks does not count against that bound, so a stream of short prompts can slow a long one to one chunk in six when no slot is decoding (one in five when one is). After a chunk the GPU may wait up to 2 ms for the slot that just ran it, so that its next chunk can still go first.
 
@@ -258,8 +258,8 @@ rope-yarn-factor = 1
 
 # --- Prefill Scheduling (Pareto Saturation Knee) ---
 chunk = 8192
-chunk-shared = 1024
-prefill-yield = 2
+chunk-shared = 512
+prefill-yield = 4
 
 # --- Compute Precision ---
 gdn-precision = half-u
@@ -348,8 +348,8 @@ rope-yarn-factor = 2
 
 # --- Prefill Scheduling (Pareto Saturation Knee) ---
 chunk = 8192
-chunk-shared = 1024
-prefill-yield = 2
+chunk-shared = 512
+prefill-yield = 4
 
 # --- Compute Precision ---
 gdn-precision = half-u
