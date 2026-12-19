@@ -220,7 +220,8 @@ strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/l
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
-    kernels/clamped_relu2.hip kernels/gdp.hip kernels/txt_attn.hip kernels/vae.hip kernels/wan_vae.hip)
+    kernels/clamped_relu2.hip kernels/gdp.hip kernels/txt_attn.hip kernels/vae.hip kernels/wan_vae.hip
+    kernels/wan_dit.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_kernels PUBLIC strix_rocm strix_formats)
 
@@ -246,6 +247,7 @@ target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
     runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/qwen_image_vae.cpp runtime/qwen_image_gen.cpp
     runtime/wan_vae.cpp
+    runtime/wan_dit.cpp
     runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
@@ -367,6 +369,7 @@ strix_add_exe(smoke_qwen_image strix_model)
 strix_add_exe(smoke_qwen_image_txt strix_model)
 strix_add_exe(smoke_qwen_image_vae strix_model)
 strix_add_exe(smoke_wan_vae strix_model)
+strix_add_exe(smoke_wan_dit strix_model)
 # Host-only flow-match schedule dumper (no GPU); cross-checked by ref_qwen_image_scheduler.py.
 strix_add_exe(dump_qwen_scheduler strix_formats)
 # End-to-end txt2img: tokenizer -> text encoder -> DiT denoise loop -> VAE decode -> PNG.
