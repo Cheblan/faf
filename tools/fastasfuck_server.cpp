@@ -202,9 +202,7 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
                                      const std::string &gdn_precision, int grouped_min_tokens, int64_t total_slots,
                                      bool use_mtp) {
     MtpCalibResult out;
-    out.hw.draft_step_ms = (float)settings.number("mtp-draft-ms");
-    out.hw.verify_base_ms = (float)settings.number("mtp-verify-base-ms");
-    out.hw.verify_step_ms = (float)settings.number("mtp-verify-step-ms");
+    // Hardware latency profile comes from startup calibration / mtp_calib_cache.json (struct defaults as fallback).
     const std::string v_lat_cfg = settings.text("mtp-verify-latencies");
     if (v_lat_cfg != "auto" && !v_lat_cfg.empty()) {
         std::vector<float> grid = {0.0f};
