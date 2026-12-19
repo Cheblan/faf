@@ -103,7 +103,11 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
 
   const facts = [
     profile.name !== title && profile.name,
-    profile.slots && `${profile.slots} × ${profile.capacity ? count(profile.capacity) : 'default'} tokens`,
+    profile.slots &&
+      `${profile.slots} × ${profile.capacity ? count(profile.capacity) : 'default'} tokens${
+        profile.total_capacity ? ` (${count(profile.total_capacity)} pool)` : ''
+      }`,
+    !profile.slots && profile.total_capacity && `${count(profile.total_capacity)} pool`,
     `port ${profile.port}`,
   ].filter(Boolean);
 

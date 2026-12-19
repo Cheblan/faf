@@ -76,9 +76,10 @@ type profileSummary struct {
 	WeightsBytes *int64            `json:"weights_bytes"`
 	Missing      []string          `json:"missing"`
 	PathIssues   []pathCheckResult `json:"path_issues,omitempty"`
-	Slots        *string           `json:"slots"`
-	Capacity     *string           `json:"capacity"`
-	Port         int               `json:"port"`
+	Slots         *string           `json:"slots"`
+	Capacity      *string           `json:"capacity"`
+	TotalCapacity *string           `json:"total_capacity,omitempty"`
+	Port          int               `json:"port"`
 }
 
 type update struct {
@@ -524,7 +525,8 @@ func (a *app) summaryWithEnv(name string, env runtimeEnvInfo) (profileSummary, e
 	}
 	_, port := a.address(data)
 	s := profileSummary{Name: name, ModelID: lookup(effective, "model-id"), Weights: lookup(effective, "weights"),
-		Missing: []string{}, Slots: lookup(own, "total-slots"), Capacity: lookup(own, "slot-capacity"), Port: port}
+		Missing: []string{}, Slots: lookup(own, "total-slots"), Capacity: lookup(own, "slot-capacity"),
+		TotalCapacity: lookup(own, "total-capacity"), Port: port}
 	if s.Weights != nil {
 		s.Arch = readFafArch(*s.Weights)
 		if info, err := os.Stat(*s.Weights); err == nil && info.Mode().IsRegular() {
