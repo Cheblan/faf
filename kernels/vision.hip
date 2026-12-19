@@ -670,6 +670,122 @@ __global__ void __launch_bounds__(kThreads)
     rot(k);
 }
 
+// Fast WMMA FlashAttention for Pixtral vision (hd = 128, separate q/k/v BF16 [n, heads * 128]).
+// 27,648 B LDS (fits in 32 KiB CU-mode): 32 query rows x 32 keys per tile, 2 waves x 16 rows.
+constexpr int kPxRows = 32, kPxKeys = 32, kPxD = 128, kPxLd = kPxD + 8, kPxKLd = kPxKeys + 8;
+constexpr int kPxThreads = 64;  // 2 waves x 16 rows
+
+__global__ void __launch_bounds__(kPxThreads)
+    pixtral_attn_hd128_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t *__restrict__ k,
+                                   const uint16_t *__restrict__ v, uint16_t *__restrict__ out, int64_t n,
+                                   int64_t heads, float scale) {
+    __shared__ __attribute__((aligned(16))) uint16_t qs[kPxRows * kPxLd];
+    __shared__ __attribute__((aligned(16))) uint16_t ks[kPxKeys * kPxLd];
+    __shared__ __attribute__((aligned(16))) uint16_t vt[kPxD * kPxKLd];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int64_t q0 = (int64_t)blockIdx.x * kPxRows, hh = blockIdx.y;
+    const int64_t stride = heads * kPxD;
+    const float scale_log2e = scale * 1.4426950408889634f;
+
+    // Load Q rows [32, 128] (zero past n).
+    for (int i = tid; i < kPxRows * (kPxD / 8); i += kPxThreads) {
+        const int r = i / (kPxD / 8), c = i % (kPxD / 8);
+        uint4 qv = make_uint4(0, 0, 0, 0);
+        if (q0 + r < n) qv = *reinterpret_cast<const uint4 *>(q + (q0 + r) * stride + hh * kPxD + c * 8);
+        *reinterpret_cast<uint4 *>(qs + r * kPxLd + c * 8) = qv;
+    }
+    __syncthreads();
+
+    wmma_bf16x16 qa[kPxD / 16];
+#pragma unroll
+    for (int d = 0; d < kPxD / 16; ++d) qa[d] = wmma_load_rows_a16(qs + wave * 16 * kPxLd + d * 16, kPxLd);
+
+    wmma_f32x8 o[kPxD / 16] = {};
+    float mrow[8], lrow[8];
+#pragma unroll
+    for (int idx = 0; idx < 8; ++idx) mrow[idx] = -INFINITY, lrow[idx] = 0.f;
+
+    static_assert((kPxThreads / 32) * 16 * kPxKLd <= kPxRows * kPxLd, "P must fit in Q staging area");
+    uint16_t *pw = qs + wave * 16 * kPxKLd;
+
+    for (int64_t k0 = 0; k0 < n; k0 += kPxKeys) {
+        __syncthreads();
+        for (int i = tid; i < kPxKeys * (kPxD / 8); i += kPxThreads) {
+            const int r = i / (kPxD / 8), c = i % (kPxD / 8);
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (k0 + r < n) {
+                const int64_t off = (k0 + r) * stride + hh * kPxD + c * 8;
+                kv = *reinterpret_cast<const uint4 *>(k + off);
+                vv = *reinterpret_cast<const uint4 *>(v + off);
+            }
+            *reinterpret_cast<uint4 *>(ks + r * kPxLd + c * 8) = kv;
+            const uint16_t *ve = reinterpret_cast<const uint16_t *>(&vv);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) vt[(c * 8 + e) * kPxKLd + r] = ve[e];
+        }
+        __syncthreads();
+
+        // S for this wave's 16 rows x 32 keys: 2 tiles of 16 keys.
+        wmma_f32x8 sc[kPxKeys / 16];
+#pragma unroll
+        for (int t = 0; t < kPxKeys / 16; ++t) {
+            sc[t] = wmma_f32x8{};
+#pragma unroll
+            for (int d = 0; d < kPxD / 16; ++d)
+                sc[t] = wmma_bf16(qa[d], wmma_load_rows_a16(ks + t * 16 * kPxLd + d * 16, kPxLd), sc[t]);
+            const bool masked = k0 + t * 16 + (lane & 15) >= n;
+#pragma unroll
+            for (int idx = 0; idx < 8; ++idx) sc[t][idx] = masked ? -INFINITY : sc[t][idx] * scale_log2e;
+        }
+
+        // Online softmax per row over the half-wave's 16 lanes.
+        float alpha[8];
+#pragma unroll
+        for (int idx = 0; idx < 8; ++idx) {
+            float mx = fmaxf(sc[0][idx], sc[1][idx]);
+#pragma unroll
+            for (int o2 = 1; o2 < 16; o2 <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o2, 32));
+            const float mnew = fmaxf(mrow[idx], mx);
+            alpha[idx] = exp2f(mrow[idx] - mnew);
+            float sum = 0.f;
+#pragma unroll
+            for (int t = 0; t < kPxKeys / 16; ++t) {
+                const float pv = exp2f(sc[t][idx] - mnew);
+                sum += pv;
+                pw[wmma_c_row(idx) * kPxKLd + t * 16 + (lane & 15)] = f32_to_bf16_bits(pv);
+            }
+#pragma unroll
+            for (int o2 = 1; o2 < 16; o2 <<= 1) sum += __shfl_xor(sum, o2, 32);
+            lrow[idx] = lrow[idx] * alpha[idx] + sum;
+            mrow[idx] = mnew;
+        }
+#pragma unroll
+        for (int d = 0; d < kPxD / 16; ++d)
+#pragma unroll
+            for (int idx = 0; idx < 8; ++idx) o[d][idx] *= alpha[idx];
+        __syncthreads();
+
+        // P V for this tile accumulated straight into FP32 o[d] (zero extra op[] VGPRs -> 0 spills).
+#pragma unroll
+        for (int t = 0; t < kPxKeys / 16; ++t) {
+            const wmma_bf16x16 pa = wmma_load_rows_a16(pw + t * 16, kPxKLd);
+#pragma unroll
+            for (int d = 0; d < kPxD / 16; ++d)
+                o[d] = wmma_bf16(pa, wmma_load_rows_a16(vt + d * 16 * kPxKLd + t * 16, kPxKLd), o[d]);
+        }
+    }
+
+#pragma unroll
+    for (int d = 0; d < kPxD / 16; ++d) {
+        const int64_t col = d * 16 + (lane & 15);
+#pragma unroll
+        for (int idx = 0; idx < 8; ++idx) {
+            const int64_t row = q0 + wave * 16 + wmma_c_row(idx);
+            if (row < n) out[row * stride + hh * kPxD + col] = f32_to_bf16_bits(o[d][idx] / lrow[idx]);
+        }
+    }
+}
+
 template <typename T>
 __global__ void __launch_bounds__(32)
     pixtral_attn_hd128_kernel(const T *q, const T *k, const T *v, T *out, int64_t n, int64_t heads, float scale) {
@@ -790,13 +906,20 @@ void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out,
     check_aligned(v, es, fn, "v");
     check_aligned(out, es, fn, "out");
     const float scale = (float)(1.0 / std::sqrt((double)hd));
-    const dim3 grid((unsigned)n, (unsigned)heads);
-    if (act == Act::F32)
+    if (act == Act::BF16 && n >= 32 && ((uintptr_t)q % 16 == 0) && ((uintptr_t)k % 16 == 0) &&
+        ((uintptr_t)v % 16 == 0)) {
+        const dim3 grid((unsigned)((n + kPxRows - 1) / kPxRows), (unsigned)heads);
+        pixtral_attn_hd128_wmma_kernel<<<grid, dim3(kPxThreads), 0, stream>>>(
+            (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, heads, scale);
+    } else if (act == Act::F32) {
+        const dim3 grid((unsigned)n, (unsigned)heads);
         pixtral_attn_hd128_kernel<float><<<grid, dim3(32), 0, stream>>>((const float *)q, (const float *)k,
                                                                         (const float *)v, (float *)out, n, heads, scale);
-    else
+    } else {
+        const dim3 grid((unsigned)n, (unsigned)heads);
         pixtral_attn_hd128_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
             (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, heads, scale);
+    }
     STRIX_HIP_CHECK_LAUNCH(fn, " n=", n);
 }
 
