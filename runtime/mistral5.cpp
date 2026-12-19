@@ -1254,17 +1254,19 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         if (mixer_y_rot_ready) mixer_sv = b.attn_wo.ht4.sv;
     }
 
-    const float *ablit_r = ablit_ ? (ablit_->r.get() + (ablit_->per_layer ? b_idx * dm.d : 0)) : nullptr;
+    const int ablit_rank = ablit_ ? static_cast<int>(ablit_->rank) : 1;
+    const float *ablit_r = ablit_ ? (ablit_->r.get() + (ablit_->per_layer ? b_idx * ablit_->rank * dm.d : 0)) : nullptr;
     const float ablit_attn_w = ablit_ ? ablit_->attn_w[static_cast<size_t>(b_idx)] : 0.0f;
     const bool ablit_pos_only = ablit_ ? ablit_->positive_only : true;
 
     if (mixer_y_rot_ready) {
         fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, mixer_sv, nullptr, b.attn_write_logit,
                                         b.attn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
-                                        ablit_attn_w, ablit_pos_only);
+                                        ablit_attn_w, ablit_pos_only, ablit_rank);
     } else {
         wide_residual_write(streams_.get(), mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit,
-                            dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_attn_w, ablit_pos_only);
+                            dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_attn_w, ablit_pos_only,
+                            ablit_rank);
     }
 
     const float ablit_mlp_w = ablit_ ? ablit_->mlp_w[static_cast<size_t>(b_idx)] : 0.0f;
@@ -1285,7 +1287,7 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                 linear_ht4_raw(ht4_sc_.x_f16, b.ffn_w2.ht4, ht4_sc_.y_f32, T, stream_);
                 fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.ffn_w2.ht4.sv, nullptr,
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
-                                                dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only);
+                                                dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only, ablit_rank);
             } else {
                 linear_ht4_clamped_relu2_rot_from_rot(ht4_sc_.x_f16, b.ffn_w1.ht4, b.ffn_w2.ht4.su, ffn_mid_.get(), T,
                                                       dm.clamp_scale, act, stream_);
@@ -1293,7 +1295,7 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                                     nullptr, T, act, stream_);
                 wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
                                     dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
-                                    ablit_pos_only);
+                                    ablit_pos_only, ablit_rank);
             }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -1303,7 +1305,7 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
             run_linear(ffn_mid_.get(), b.ffn_w2, ffn_out_.get(), T, act);
             wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
                                 dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
-                                ablit_pos_only);
+                                ablit_pos_only, ablit_rank);
         }
     } else if (bi.ffn == 'E') {
         const bool shared_rot = (b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
@@ -1318,11 +1320,11 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
             if (T <= 16) {
                 fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.shared_w2.ht4.sv, routed_out_.get(),
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
-                                                dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only);
+                                                dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only, ablit_rank);
             } else {
                 wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit,
                                     b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
-                                    ablit_mlp_w, ablit_pos_only);
+                                    ablit_mlp_w, ablit_pos_only, ablit_rank);
             }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -1330,7 +1332,7 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
             run_moe_ffn(b, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), T, /*shared_from_rot=*/false);
             wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit,
                                 b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
-                                ablit_mlp_w, ablit_pos_only);
+                                ablit_mlp_w, ablit_pos_only, ablit_rank);
         }
     }
 }
@@ -1338,13 +1340,16 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
 void Mistral5Session::set_ablit(const AblitSpec &spec) {
     const auto &dm = model_.dims();
     STRIX_CHECK(spec.hidden == dm.d, "Mistral5Session::set_ablit: spec hidden ", spec.hidden, " != ", dm.d);
-    const int64_t expected_r = spec.per_layer ? (dm.n_blocks * dm.d) : dm.d;
+    STRIX_CHECK(spec.rank == 1 || spec.rank == 3, "Mistral5Session::set_ablit: unsupported rank ", spec.rank,
+                " (expected 1 or 3)");
+    const int64_t expected_r = (spec.per_layer ? dm.n_blocks : 1) * spec.rank * dm.d;
     STRIX_CHECK(static_cast<int64_t>(spec.r.size()) == expected_r, "Mistral5Session::set_ablit: direction length ",
                 spec.r.size(), " != ", expected_r);
     STRIX_CHECK(static_cast<int64_t>(spec.attn_w.size()) >= dm.n_blocks &&
                     static_cast<int64_t>(spec.mlp_w.size()) >= dm.n_blocks,
                 "Mistral5Session::set_ablit: spec layer weights shorter than ", dm.n_blocks);
     AblitState st_ablit;
+    st_ablit.rank = spec.rank;
     st_ablit.per_layer = spec.per_layer;
     st_ablit.positive_only = spec.positive_only;
     st_ablit.attn_w.assign(spec.attn_w.begin(), spec.attn_w.begin() + static_cast<size_t>(dm.n_blocks));

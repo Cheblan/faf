@@ -391,6 +391,7 @@ private:
     PixtralVisionScratch pixtral_scratch_;
     std::atomic<int64_t> vision_images_{0}, vision_patches_{0}, vision_merged_{0}, vision_ns_{0}, vision_max_ns_{0};
     struct AblitState {
+        int64_t rank = 1;
         bool per_layer = false;
         bool positive_only = false;
         std::vector<float> attn_w;
