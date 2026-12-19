@@ -395,11 +395,14 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "'+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), "
          "or 'all' (full vocab, slower drafting)"},
         {"draft-head-2stage", K::OnOff, 0, 0, "on",
-         "Two-stage Act-PCA MTP draft head (R=512, M=512, exact Q8 gather; lossless, saves ~126 MB VRAM vs Q4; "
-         "off falls back to dense Q4/Q8)"},
+         "Two-stage Act-PCA MTP draft head (R=512, M=512): Q4 preview only shortlists candidates, Stage 2 scores them "
+         "with original Q8 weights (drafting never alters final verified output; saves ~126 MB VRAM vs Q4; off falls "
+         "back to dense Q4/Q8)"},
         {"lm-head-2stage", K::OnOff, 0, 0, "on",
-         "Two-stage Act-PCA verify LM head (R=512, M=1536, exact Q8 gather; auto-fallback on top_k=0/>20, grammars, "
-         "logit_bias, FP32; off forces full Q8)"},
+         "Two-stage Act-PCA verify LM head (R=512, M=1536): Q4 preview only shortlists candidates, Stage 2 scores them "
+         "with original Q8 weights; supports top_k 1..20 and min_p>0 shortlist, auto-falls back to full Q8 whenever "
+         "full-row normalization or coverage is needed (top_k=0 with min_p=0, top_k>20 without min_p, penalties, "
+         "grammars, logit_bias, FP32; off forces full Q8)"},
         {"lm-head-lora", K::PathOrOff, 0, 0, "off",
          "LM-head LoRA: a PEFT adapter directory (adapter_config.json + adapter_model.safetensors, target_modules "
          "[\"lm_head\"]) whose low-rank delta is added to every logits row at run time - the quantized head is not "
