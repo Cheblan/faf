@@ -5,7 +5,7 @@ on:
     branches:
       - main
     tags:
-      - "v*"
+      - "[0-9]*"
   workflow_dispatch:
     inputs:
       version:
@@ -36,13 +36,13 @@ jobs:
         run: |
           if [[ -n "${{ github.event.inputs.version }}" ]]; then
             ver="${{ github.event.inputs.version }}"
-            tag="v${ver}"
+            tag="${ver}"
           elif [[ "${{ github.ref_type }}" == "tag" ]]; then
             tag="${{ github.ref_name }}"
             ver="${tag#v}"
           else
             ver="0.0.0-dev"
-            tag="v${ver}"
+            tag="${ver}"
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -96,7 +96,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          generate_release_notes: true
+          generate_release_notes: false
           files: dist/*
 
   images:
