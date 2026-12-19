@@ -672,12 +672,13 @@ __global__ void __launch_bounds__(kThreads)
 
 template <typename T>
 __global__ void __launch_bounds__(32)
-    pixtral_attn_hd128_kernel(const T *q, const T *k, const T *v, T *out, int64_t n, int64_t heads, float scale) {
+    pixtral_attn_hd128_kernel(const T *q, const T *k, const T *v, T *out, int64_t n_q, int64_t n_kv, int64_t heads,
+                              int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts, float scale,
+                              int64_t causal_off) {
     const int lane = threadIdx.x & 31;
     const int64_t row = blockIdx.x;
     const int64_t h = blockIdx.y;
-    const int64_t stride = heads * 128;
-    const T *q_ptr = q + row * stride + h * 128 + lane * 4;
+    const T *q_ptr = q + row * q_ts + h * 128 + lane * 4;
     float q_reg[4], acc[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -686,9 +687,13 @@ __global__ void __launch_bounds__(32)
     }
     float m_i = -1e30f;
     float l_i = 0.0f;
-    for (int64_t j = 0; j < n; ++j) {
-        const T *k_ptr = k + j * stride + h * 128 + lane * 4;
-        const T *v_ptr = v + j * stride + h * 128 + lane * 4;
+    // causal_off < 0: every query sees all keys. Otherwise query row r sees keys j <= r + causal_off
+    // (the DiT's causal text-prefix pass; every row keeps at least itself).
+    const int64_t kv_limit =
+        causal_off < 0 ? n_kv : (row + causal_off + 1 < n_kv ? row + causal_off + 1 : n_kv);
+    for (int64_t j = 0; j < kv_limit; ++j) {
+        const T *k_ptr = k + j * k_ts + h * 128 + lane * 4;
+        const T *v_ptr = v + j * v_ts + h * 128 + lane * 4;
         float dot = 0.0f;
 #pragma unroll
         for (int e = 0; e < 4; ++e) dot += q_reg[e] * load_as_f32(k_ptr + e);
@@ -703,7 +708,7 @@ __global__ void __launch_bounds__(32)
         for (int e = 0; e < 4; ++e) acc[e] = acc[e] * alpha + p * load_as_f32(v_ptr + e);
     }
     const float inv_l = 1.0f / l_i;
-    T *out_ptr = out + row * stride + h * 128 + lane * 4;
+    T *out_ptr = out + row * o_ts + h * 128 + lane * 4;
 #pragma unroll
     for (int e = 0; e < 4; ++e) store_f32(out_ptr + e, acc[e] * inv_l);
 }
@@ -790,14 +795,55 @@ void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out,
     check_aligned(v, es, fn, "v");
     check_aligned(out, es, fn, "out");
     const float scale = (float)(1.0 / std::sqrt((double)hd));
+    const int64_t ts = heads * 128;
     const dim3 grid((unsigned)n, (unsigned)heads);
     if (act == Act::F32)
         pixtral_attn_hd128_kernel<float><<<grid, dim3(32), 0, stream>>>((const float *)q, (const float *)k,
-                                                                        (const float *)v, (float *)out, n, heads, scale);
+                                                                        (const float *)v, (float *)out, n, n, heads,
+                                                                        ts, ts, ts, ts, scale, -1);
     else
         pixtral_attn_hd128_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
-            (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, heads, scale);
+            (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, n, heads, ts, ts,
+            ts, ts, scale, -1);
     STRIX_HIP_CHECK_LAUNCH(fn, " n=", n);
+}
+
+// The DiT's attention with an asymmetric query/key count and strided q/k/v/out: step 0 reads
+// q/k/v slices of one fused qkv buffer (row stride 3 * heads * hd) and runs the text pass
+// (n_q = n_kv = prefix, causal when `causal`) and the image pass (n_q = L_img, n_kv = prefix +
+// L_img, full); later steps read k/v from the prefix cache (row stride heads * hd) with q from the
+// block's qkv buffer. Strides are in elements of the activation dtype.
+void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,
+                               int64_t heads, int64_t hd, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts,
+                               bool causal, Act act, hipStream_t stream) {
+    const char *fn = "pixtral_vision_attn_split";
+    STRIX_CHECK(n_q >= 1 && n_kv >= 1 && n_kv <= kMaxVisionSeq, fn, ": n_q=", n_q, " n_kv=", n_kv);
+    STRIX_CHECK(heads >= 1 && hd == 128, fn, ": expected hd=128, got ", hd);
+    const int64_t row_w = heads * 128;
+    STRIX_CHECK(q_ts >= row_w && k_ts >= row_w && v_ts >= row_w && o_ts >= row_w, fn, ": strides ", q_ts, "/", k_ts,
+                "/", v_ts, "/", o_ts, " smaller than a row (", row_w, ")");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(q, es, fn, "q");
+    check_aligned(k, es, fn, "k");
+    check_aligned(v, es, fn, "v");
+    check_aligned(out, es, fn, "out");
+    const size_t o_bytes = ((size_t)(n_q - 1) * o_ts + row_w) * es, k_bytes = ((size_t)(n_kv - 1) * k_ts + row_w) * es,
+                 v_bytes = k_bytes;
+    STRIX_CHECK(!buffers_overlap(out, o_bytes, k, k_bytes), fn, ": out overlaps k (keys are read across outputs)");
+    STRIX_CHECK(!buffers_overlap(out, o_bytes, v, v_bytes), fn, ": out overlaps v");
+    const float scale = (float)(1.0 / std::sqrt((double)hd));
+    const int64_t causal_off = causal ? 0 : -1;
+    const dim3 grid((unsigned)n_q, (unsigned)heads);
+    if (act == Act::F32)
+        pixtral_attn_hd128_kernel<float><<<grid, dim3(32), 0, stream>>>((const float *)q, (const float *)k,
+                                                                        (const float *)v, (float *)out, n_q, n_kv,
+                                                                        heads, q_ts, k_ts, v_ts, o_ts, scale,
+                                                                        causal_off);
+    else
+        pixtral_attn_hd128_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
+            (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n_q, n_kv, heads, q_ts,
+            k_ts, v_ts, o_ts, scale, causal_off);
+    STRIX_HIP_CHECK_LAUNCH(fn, " n_q=", n_q, " n_kv=", n_kv);
 }
 
 void pixtral_patch_merger_unfold(const void *in, void *out, int64_t grid_h, int64_t grid_w, int64_t d, int64_t merge,

@@ -153,7 +153,8 @@ add_library(strix_formats STATIC
     formats/convert_common.cpp
     formats/convert_qwen4exp.cpp
     formats/convert_qwen4moe.cpp
-    formats/convert_mistral5.cpp)
+    formats/convert_mistral5.cpp
+    formats/convert_qwen_image.cpp)
 target_include_directories(strix_formats PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_formats PUBLIC Threads::Threads)
 
@@ -168,6 +169,13 @@ target_link_libraries(convert_qwen4moe PRIVATE strix_formats)
 add_executable(convert_mistral5 tools/convert_mistral5.cpp)
 target_sources(convert_mistral5 PRIVATE serve/json.cpp)
 target_link_libraries(convert_mistral5 PRIVATE strix_formats)
+
+add_executable(convert_qwen_image tools/convert_qwen_image.cpp)
+target_sources(convert_qwen_image PRIVATE serve/json.cpp)  # config.json parsing (dit/text/vae)
+target_link_libraries(convert_qwen_image PRIVATE strix_formats)
+
+add_executable(verify_qwen_image tools/verify_qwen_image.cpp)
+target_link_libraries(verify_qwen_image PRIVATE strix_formats)
 
 add_executable(convert_ngram_table tools/convert_ngram_table.cpp)
 target_link_libraries(convert_ngram_table PRIVATE strix_formats)
@@ -193,7 +201,7 @@ target_link_libraries(transcode_ngram_table PRIVATE strix_model)
 
 add_library(strix_kernels STATIC)
 strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/linear.hip kernels/linear_q4.hip kernels/linear_q5.hip kernels/linear_q6.hip kernels/linear_q8.hip
-    kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip
+    kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip kernels/dit_adaln.hip kernels/dit_rope.hip
     kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip
     kernels/moe_grouped.hip
     kernels/moe_grouped_q4_gather.hip kernels/moe_grouped_q4_swiglu.hip kernels/moe_grouped_q4_combine.hip
@@ -232,6 +240,7 @@ target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
 add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
+    runtime/qwen_image.cpp
     runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
@@ -346,6 +355,7 @@ strix_add_exe(test_mistral5_runtime strix_serve_model)
 strix_add_exe(test_mistral5_serve strix_serve_model)
 strix_add_exe(extract_mistral5_uncensor strix_serve_model)
 strix_add_exe(bench_linear_m strix_kernels strix_formats strix_runtime)
+strix_add_exe(smoke_qwen_image strix_model)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_ngram_cache strix_model strix_formats strix_runtime)
@@ -357,6 +367,7 @@ strix_add_exe(test_kv_eviction strix_serve)
 strix_add_exe(test_moe_hybrid strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_moe_small_t strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_ht4 strix_kernels strix_formats strix_runtime)
+strix_add_exe(bench_dit_gemm strix_kernels strix_formats strix_runtime)
 
 add_custom_target(tools DEPENDS
     convert_qwen4exp

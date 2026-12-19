@@ -84,6 +84,14 @@ void pixtral_rope_qk(void *q, void *k, int64_t n_patches, int64_t heads, int64_t
 void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out, int64_t n, int64_t heads, int64_t hd,
                          Act act, hipStream_t stream);
 
+// The same attention with an asymmetric query/key count and per-tensor row strides (elements of
+// the activation dtype), for the Qwen-Image DiT: q/k/v slices of one fused qkv buffer and a
+// prefix KV cache (see kernels/vision.hip). out == q is allowed (each row writes only its own);
+// out must not overlap k or v (keys are read across all output rows).
+void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,
+                               int64_t heads, int64_t hd, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts,
+                               bool causal, Act act, hipStream_t stream);
+
 // Pixtral channel-major F.unfold spatial merger:
 // out[bh * (grid_w/merge) + bw, c * merge*merge + dh * merge + dw] = in[(bh*merge+dh)*grid_w + bw*merge+dw, c].
 void pixtral_patch_merger_unfold(const void *in, void *out, int64_t grid_h, int64_t grid_w, int64_t d, int64_t merge,
