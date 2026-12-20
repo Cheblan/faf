@@ -12,7 +12,21 @@
 namespace strix {
 
 struct PrefillProfiler {
-    enum Cat { kPleH2D = 0, kDenseLin = 1, kMoeGrouped = 2, kAttnGdnKv = 3, kOther = 4, kNumCats = 5 };
+    enum Cat {
+        kPleH2D = 0,
+        kDenseLin = 1,
+        kMoeGrouped = 2,
+        kGdn = 3,
+        kFlashAttn = 4,
+        kKvWrite = 5,
+        kHcMix = 6,
+        kRouter = 7,
+        kPleOps = 8,
+        kIdxTopk = 9,
+        kKvDequant = 10,
+        kOther = 11,
+        kNumCats = 12
+    };
     bool enabled = false;
     const char *arch = "";
     int64_t T = 0;
@@ -86,19 +100,30 @@ struct PrefillProfiler {
             STRIX_HIP_CHECK(hipEventElapsedTime(&dt, sp.ev_start, sp.ev_stop), "prefill_profile span");
             cat_ms[sp.cat] += (double)dt;
         }
-        const double accounted = cat_ms[kPleH2D] + cat_ms[kDenseLin] + cat_ms[kMoeGrouped] + cat_ms[kAttnGdnKv];
+        double accounted = 0.0;
+        for (int c = 0; c < kOther; ++c) accounted += cat_ms[c];
         cat_ms[kOther] = std::max(0.0, (double)total_gpu_ms - accounted);
         const double wall_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
         const double denom = total_gpu_ms > 0.0f ? (double)total_gpu_ms : 1.0;
+        const double pct = 100.0 / denom;
         std::fprintf(stderr,
                      "[PREFILL_PROFILE] arch=%s T=%lld wall=%.2fms gpu=%.2fms | ple_wait=%.2fms ple_h2d=%.2fms | "
-                     "dense_lin=%.2fms (%.1f%%) moe_grouped=%.2fms (%.1f%%) attn_gdn_kv=%.2fms (%.1f%%) other=%.2fms (%.1f%%)\n",
+                     "dense_lin=%.2fms (%.1f%%) moe_grouped=%.2fms (%.1f%%) "
+                     "gdn=%.2fms (%.1f%%) flash_attn=%.2fms (%.1f%%) idx_topk=%.2fms (%.1f%%) kv_dq=%.2fms (%.1f%%) kv_write=%.2fms (%.1f%%) | "
+                     "hc_mix=%.2fms (%.1f%%) router=%.2fms (%.1f%%) ple_ops=%.2fms (%.1f%%) other=%.2fms (%.1f%%)\n",
                      arch, (long long)T, wall_ms, (double)total_gpu_ms, ple_wait_ms, cat_ms[kPleH2D],
-                     cat_ms[kDenseLin], 100.0 * cat_ms[kDenseLin] / denom,
-                     cat_ms[kMoeGrouped], 100.0 * cat_ms[kMoeGrouped] / denom,
-                     cat_ms[kAttnGdnKv], 100.0 * cat_ms[kAttnGdnKv] / denom,
-                     cat_ms[kOther], 100.0 * cat_ms[kOther] / denom);
+                     cat_ms[kDenseLin], cat_ms[kDenseLin] * pct,
+                     cat_ms[kMoeGrouped], cat_ms[kMoeGrouped] * pct,
+                     cat_ms[kGdn], cat_ms[kGdn] * pct,
+                     cat_ms[kFlashAttn], cat_ms[kFlashAttn] * pct,
+                     cat_ms[kIdxTopk], cat_ms[kIdxTopk] * pct,
+                     cat_ms[kKvDequant], cat_ms[kKvDequant] * pct,
+                     cat_ms[kKvWrite], cat_ms[kKvWrite] * pct,
+                     cat_ms[kHcMix], cat_ms[kHcMix] * pct,
+                     cat_ms[kRouter], cat_ms[kRouter] * pct,
+                     cat_ms[kPleOps], cat_ms[kPleOps] * pct,
+                     cat_ms[kOther], cat_ms[kOther] * pct);
         std::fflush(stderr);
         for (hipEvent_t ev : pool) (void)hipEventDestroy(ev);
         pool.clear();

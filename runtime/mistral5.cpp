@@ -432,9 +432,13 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     idx_q_ = alloc_act(max_chunk_ * dm.idx_heads * dm.idx_dim, "idx_q");
     idx_k_ = alloc_act(max_chunk_ * dm.idx_dim, "idx_k");
     idx_w_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.idx_heads), "idx_w");
-    idx_scores_ = DeviceBuffer<uint16_t>(static_cast<size_t>(scores_batch_ * cap_), "idx_scores");
+    // Static allocation: never bloat beyond 64 * cap_ on 1M-ctx prod configs, while guaranteeing
+    // at least 16 MiB so dynamic qb up to 256 fits in MALL (32 MiB) alongside 8 MiB k_cache at P <= 32K.
+    const size_t idx_scores_elems = std::max<size_t>(8ULL << 20, static_cast<size_t>(scores_batch_ * cap_));
+    idx_scores_ = DeviceBuffer<uint16_t>(idx_scores_elems, "idx_scores");
     idx_topk_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.dsa_topk), "idx_topk");
-    idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(scores_batch_)), "idx_topk_ws");
+    const int64_t topk_ws_batch = std::min<int64_t>(max_chunk_, 128);
+    idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(topk_ws_batch)), "idx_topk_ws");
     dsa_split_ws_ = DeviceBuffer<float>(
         std::max<size_t>(64, dsa_mqa_split_workspace_bytes(8, dm.n_heads, dm.head_dim) / sizeof(float)), "dsa_split");
 
@@ -1039,7 +1043,7 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
 
     if (use_kv8) {
-        PrefillSpanGuard pg(prof_, PrefillProfiler::kAttnGdnKv);
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
         void *v_kv_out = (save_verify && T > 1) ? verify_dsa_kv_[dsa_layer_idx].get() + off * 2 * kv_dim
                                               : nullptr;
         split_dsa_q_kv8(qkv, q, v_kv_out, T, q_dim, kv_dim, act, stream_);
@@ -1051,33 +1055,46 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
                    kv_pool_->attn_kv_base(dsa_layer_idx), runtime::kKvPageSize, kv_dim, act,
                    kv8_err_.get() + static_cast<size_t>(dsa_layer_idx) * 3, stream_, bt, page_stride);
     } else {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
         uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
         split_dsa_qkv_and_cache(qkv, q, k_cache, v_cache, T, pos0, q_dim, kv_dim, act, stream_,
                                 bt, page_stride);
     }
 
-    layernorm_f32_copy_k_idx(idx_k_.get() + off * dm.idx_dim, b.idx_k_norm_w, b.idx_k_norm_b, k_idx_cache, T, pos0, dm.idx_dim,
-                             dm.dsa_norm_eps, act, stream_, bt, page_stride);
+    {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
+        layernorm_f32_copy_k_idx(idx_k_.get() + off * dm.idx_dim, b.idx_k_norm_w, b.idx_k_norm_b, k_idx_cache, T, pos0, dm.idx_dim,
+                                 dm.dsa_norm_eps, act, stream_, bt, page_stride);
+    }
 
     const int32_t *topk_ptr = nullptr;
     if (pos0 + T > dm.dsa_topk) {
-        PrefillSpanGuard pg(prof_, PrefillProfiler::kAttnGdnKv);
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kIdxTopk);
         const int64_t t_start = std::max<int64_t>(0, dm.dsa_topk - pos0);
         const int64_t t_cnt = T - t_start;
+        const int64_t idx_scores_bytes = static_cast<int64_t>(idx_scores_.size()) * 2;
+        const int64_t mall_budget_bytes = std::min<int64_t>(16LL << 20, idx_scores_bytes);
+        const int64_t max_ws_qb = std::min<int64_t>(max_chunk_, 128);
         for (int64_t q0 = 0; q0 < t_cnt;) {
-            const int64_t P_cur = pos0 + t_start + q0 + 1;
-            int64_t mall_qb = (16LL * 1024 * 1024) / std::max<int64_t>(1, P_cur * 2);
-            if (mall_qb >= 16) mall_qb = (mall_qb / 16) * 16;
-            else mall_qb = std::max<int64_t>(1, mall_qb);
-            const int64_t qb = std::min({scores_batch_, mall_qb, t_cnt - q0});
-            const int64_t scores_ld = pos0 + t_start + q0 + qb;
+            const int64_t p_base = pos0 + t_start + q0;
+            const int64_t rem = t_cnt - q0;
+            int64_t dyn_qb = 64;
+            for (int64_t cand : {256LL, 192LL, 128LL}) {
+                const int64_t ld_c = p_base + std::min<int64_t>(cand, rem);
+                if (cand * ld_c * 2 <= mall_budget_bytes && (ld_c <= 32768 || cand <= max_ws_qb)) {
+                    dyn_qb = cand;
+                    break;
+                }
+            }
+            const int64_t qb = std::min<int64_t>(dyn_qb, rem);
+            const int64_t scores_ld = p_base + qb;
             const int64_t query = run.first + t_start + q0 - query0;
             const size_t q_off = static_cast<size_t>(query * dm.idx_heads * dm.idx_dim) * elem_bytes_;
             void *tws = idx_topk_ws_.get();
             dsa_indexer_scores_topk(idx_q_.get() + q_off, k_idx_cache, idx_w_.get() + query * dm.idx_heads,
                                     idx_topk_.get() + (t_start + q0) * dm.dsa_topk, idx_scores_.get(), scores_ld, qb,
-                                    pos0 + t_start + q0, dm.idx_heads, dm.idx_dim, dm.dsa_topk, 1.0f, act, stream_,
+                                    p_base, dm.idx_heads, dm.idx_dim, dm.dsa_topk, 1.0f, act, stream_,
                                     tws, bt, page_stride);
             q0 += qb;
         }
@@ -1088,7 +1105,6 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(dm.head_dim));
     float *sws = (T <= 8 && (pos0 + 1) >= 32) ? dsa_split_ws_.get() : nullptr;
     if (use_kv8) {
-        PrefillSpanGuard pg(prof_, PrefillProfiler::kAttnGdnKv);
         Kv8View kv{};
         kv.store = kv_pool_->attn_kv_base(dsa_layer_idx);
         kv.capacity = runtime::kKvPageSize;
@@ -1103,6 +1119,7 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         const int64_t exact_rows = kv8_exact_from(pos0 + T - 1);
         if (act == Act::BF16 && T >= 32 && exact_rows > 0 && exact_rows <= kKv8StageMaxRows &&
             (exact_rows <= 32768 || exact_rows <= T * 512)) {
+            PrefillSpanGuard pg(prof_, PrefillProfiler::kKvDequant);
             auto *k_stage = reinterpret_cast<uint16_t *>(kv8_stage_.get());
             auto *v_stage = k_stage + static_cast<size_t>(kKv8StageMaxRows * kv_dim);
             kv8_dequant(kv.store, runtime::kKvPageSize, kv_dim, /*r0=*/0, /*r1=*/exact_rows, k_stage, v_stage, act,
@@ -1111,8 +1128,11 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
             kv.staged_v = v_stage;
             kv.staged_rows = exact_rows;
         }
-        dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
-                              attn_scale, act, stream_, sws);
+        {
+            PrefillSpanGuard pg(prof_, PrefillProfiler::kFlashAttn);
+            dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
+                                  attn_scale, act, stream_, sws);
+        }
         if (!save_verify) {
             std::swap(st.kv8_tail[static_cast<size_t>(dsa_layer_idx)],
                       st.kv8_tail_spare[static_cast<size_t>(dsa_layer_idx)]);
@@ -1136,8 +1156,12 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
     } else {
         linear_bf16w(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
     }
-    sigmoid_bias_router_topk(moe_logits_.get(), b.moe_router_bias, moe_ids_.get(), moe_weights_.get(), T, dm.experts,
-                             dm.top_k, dm.routed_scale, stream_);
+    // 1. Router (BF16 GEMM + sigmoid bias top-k)
+    {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kRouter);
+        sigmoid_bias_router_topk(moe_logits_.get(), b.moe_router_bias, moe_ids_.get(), moe_weights_.get(), T, dm.experts,
+                                 dm.top_k, dm.routed_scale, stream_);
+    }
 
     // 2. Latent down proj -> MXFP4 routed experts -> expert_norm -> latent up proj
     run_linear(s_in, b.moe_down_proj, moe_lat_.get(), T, act);
@@ -1252,7 +1276,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             GdpState &gs_out = st.gdp[g];
             if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
                 {
-                    PrefillSpanGuard pg(prof_, PrefillProfiler::kAttnGdnKv);
+                    PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
                     gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
                                    b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), nullptr, gdp_normed_.get(),
                                    dm.norm_eps, act, stream_);
@@ -1268,7 +1292,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 }
             } else {
                 {
-                    PrefillSpanGuard pg(prof_, PrefillProfiler::kAttnGdnKv);
+                    PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
                     gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
                                    b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), b.gdp_o_norm,
                                    gdp_normed_.get(), dm.norm_eps, act, stream_);
@@ -1370,11 +1394,13 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
                                                 dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only, ablit_rank);
             } else {
-                PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-                linear_ht4_clamped_relu2_rot_from_rot(ht4_sc_.x_f16, b.ffn_w1.ht4, b.ffn_w2.ht4.su, ffn_mid_.get(), T,
-                                                      dm.clamp_scale, act, stream_);
-                linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(ffn_mid_.get()), b.ffn_w2.ht4, ffn_out_.get(),
-                                    nullptr, T, act, stream_);
+                {
+                    PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
+                    linear_ht4_clamped_relu2_rot_from_rot(ht4_sc_.x_f16, b.ffn_w1.ht4, b.ffn_w2.ht4.su, ffn_mid_.get(), T,
+                                                          dm.clamp_scale, act, stream_);
+                    linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(ffn_mid_.get()), b.ffn_w2.ht4, ffn_out_.get(),
+                                        nullptr, T, act, stream_);
+                }
                 wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
                                     dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
                                     ablit_pos_only, ablit_rank);

@@ -2246,6 +2246,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     // inv_ready: inv_ already holds X's inverse RMS (the preceding injection was hc_inject_inv). xb: the streams
     // to mix, x_ unless given (the MTP layer's mtp_x_).
     auto hc_mix = [&](const Qwen4MoeModel::Hc &hc, bool inject, bool inv_ready = false, uint8_t *xb = nullptr) {
+        PrefillSpanGuard pg(prof, PrefillProfiler::kHcMix);
         float *w_in = inject ? w_in_.get() : nullptr;
         uint8_t *X = xb ? xb : x_.get();
         STRIX_CHECK((hc.down.bits == 4 || hc.down.bits == 8) && (hc.up.bits == 4 || hc.up.bits == 8),
@@ -2421,18 +2422,21 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             // The gate + conv per run: its rows out of the shared projection, its own conv state, and its own
             // history window slice [S state rows][its rows] of ple_hist_buf_ (the gate kernel writes the state
             // rows itself; windows are laid end to end - S + run 0's rows, then S + run 1's, ...).
-            const int64_t ple_S = (D.ple_taps - 1) * D.ple_dil;
-            int64_t wbase = 0;
-            for (Run &r : runs) {
-                const kernels::PleShape sh{r.Tr, D.H, D.d, D.ple_taps, D.ple_dil, D.ple_ld};
-                uint8_t *hist_w = ple_hist_buf_.get() + (size_t)(wbase * n4) * e;
-                kernels::ple_gate(ple_kv_.get() + (size_t)(r.base * D.ple_ld) * e, x_.get() + (size_t)(r.base * n4) * e,
-                                  l.ple_norm_key, l.ple_norm_query, l.ple_norm_conv, r.sq->ple_state.get(), sh, D.eps,
-                                  hist_w, ple_sigma_.get() + (size_t)(r.base * D.H), act, stream_);
-                kernels::ple_conv(hist_w, ple_sigma_.get() + (size_t)(r.base * D.H),
-                                  ple_kv_.get() + (size_t)(r.base * D.ple_ld) * e, l.ple_conv, sh,
-                                  x_.get() + (size_t)(r.base * n4) * e, r.sq->ple_state.get(), act, stream_);
-                wbase += ple_S + r.Tr;
+            {
+                PrefillSpanGuard pg(prof, PrefillProfiler::kPleOps);
+                const int64_t ple_S = (D.ple_taps - 1) * D.ple_dil;
+                int64_t wbase = 0;
+                for (Run &r : runs) {
+                    const kernels::PleShape sh{r.Tr, D.H, D.d, D.ple_taps, D.ple_dil, D.ple_ld};
+                    uint8_t *hist_w = ple_hist_buf_.get() + (size_t)(wbase * n4) * e;
+                    kernels::ple_gate(ple_kv_.get() + (size_t)(r.base * D.ple_ld) * e, x_.get() + (size_t)(r.base * n4) * e,
+                                      l.ple_norm_key, l.ple_norm_query, l.ple_norm_conv, r.sq->ple_state.get(), sh, D.eps,
+                                      hist_w, ple_sigma_.get() + (size_t)(r.base * D.H), act, stream_);
+                    kernels::ple_conv(hist_w, ple_sigma_.get() + (size_t)(r.base * D.H),
+                                      ple_kv_.get() + (size_t)(r.base * D.ple_ld) * e, l.ple_conv, sh,
+                                      x_.get() + (size_t)(r.base * n4) * e, r.sq->ple_state.get(), act, stream_);
+                    wbase += ple_S + r.Tr;
+                }
             }
             show(L + "ple_out", x_.get(), n4, pt);
         }
@@ -2533,7 +2537,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                     }
                 }
             } else {
-                PrefillSpanGuard pg(prof, PrefillProfiler::kAttnGdnKv);
+                PrefillSpanGuard pg(prof, PrefillProfiler::kGdn);
                 bool all_fused_wmma = (act == Act::BF16 && wmma);
                 for (const Run &r : runs)
                     if (r.Tr < kWmmaMinTokens) all_fused_wmma = false;
@@ -2587,7 +2591,6 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
             lin(u_.get(), l.qkv, proj_.get(), T, act);
             {
-                PrefillSpanGuard pg(prof, PrefillProfiler::kAttnGdnKv);
                 for (const Run &r : runs) {
                 Qwen4MoeSeqState &sq = *r.sq;
                 const int32_t *bt = sq.d_block_table.get();
@@ -2603,49 +2606,53 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 const int32_t *out_bt = q8 ? nullptr : bt;
                 const int64_t out_ps = q8 ? 0 : page_stride;
                 const bool qsa_layer = r.p + r.Tr > D.dense_key_limit();
-                kernels::NormRopeJob nr[5] = {
-                    {at(proj_, r.base * D.astride), D.astride, 2 * hd, at(proj_, r.base * D.astride), D.astride,
-                     2 * hd, D.hq, hd, l.q_norm},
-                    {at(proj_, r.base * D.astride + D.hq * 2 * hd), D.astride, hd, k_out, kv_ts, hd, D.hkv, hd,
-                     l.k_norm, out_bt, out_ps, r.p},
-                    {at(proj_, r.base * D.astride + D.hq * 2 * hd + D.hkv * hd), D.astride, hd, v_out, kv_ts, hd,
-                     D.hkv, hd, nullptr, out_bt, out_ps, r.p},
-                    {at(proj_, r.base * D.astride + D.idx_col), D.astride, D.idx_d,
-                     at(proj_, r.base * D.astride + D.idx_col), D.astride, D.idx_d, D.idx_h, D.idx_d,
-                     l.idx_q_norm}};
-                int njobs = 3;
-                if (qsa_layer) ++njobs;
-                else nr[3] = {};
-                if (sq.gdn_to_spare && r.Tr > 1)
-                    nr[njobs++] = {at(proj_, r.base * D.astride + D.idx_col + D.idx_h * D.idx_d), D.astride, D.idx_d,
-                                   sq.verify_in[(size_t)i].get(), D.idx_d, D.idx_d, 1, D.idx_d, nullptr};
-                kernels::qk_norm_rope_jobs(nr, njobs, r.Tr, D.eps, D.rot, r.rope0, m_.inv_freq(), act, stream_,
-                                           m_.rope_scale(), mk_jobs_);
+                kernels::Kv8View kv8;
                 uint8_t *bk_base = kv_pool_->attn_bk_base(ai);
-                kernels::qsa_block_keys(at(proj_, r.base * D.astride + D.idx_col + D.idx_h * D.idx_d), D.astride,
-                                        r.Tr, r.p, r.p % kernels::kQsaBlock ? sq.tail[sq.tail_cur][(size_t)i].get() : nullptr,
-                                        sq.tail[1 - sq.tail_cur][(size_t)i].get(), D.idx_d, l.idx_k_norm, D.eps,
-                                        m_.inv_freq(), D.rot, bk_base, kKvPageQsaBlocks, act, stream_,
-                                        m_.rope_scale(), mk_block_, sq.rope_delta, bt, page_stride);
+                {
+                    PrefillSpanGuard pg(prof, PrefillProfiler::kKvWrite);
+                    kernels::NormRopeJob nr[5] = {
+                        {at(proj_, r.base * D.astride), D.astride, 2 * hd, at(proj_, r.base * D.astride), D.astride,
+                         2 * hd, D.hq, hd, l.q_norm},
+                        {at(proj_, r.base * D.astride + D.hq * 2 * hd), D.astride, hd, k_out, kv_ts, hd, D.hkv, hd,
+                         l.k_norm, out_bt, out_ps, r.p},
+                        {at(proj_, r.base * D.astride + D.hq * 2 * hd + D.hkv * hd), D.astride, hd, v_out, kv_ts, hd,
+                         D.hkv, hd, nullptr, out_bt, out_ps, r.p},
+                        {at(proj_, r.base * D.astride + D.idx_col), D.astride, D.idx_d,
+                         at(proj_, r.base * D.astride + D.idx_col), D.astride, D.idx_d, D.idx_h, D.idx_d,
+                         l.idx_q_norm}};
+                    int njobs = 3;
+                    if (qsa_layer) ++njobs;
+                    else nr[3] = {};
+                    if (sq.gdn_to_spare && r.Tr > 1)
+                        nr[njobs++] = {at(proj_, r.base * D.astride + D.idx_col + D.idx_h * D.idx_d), D.astride, D.idx_d,
+                                       sq.verify_in[(size_t)i].get(), D.idx_d, D.idx_d, 1, D.idx_d, nullptr};
+                    kernels::qk_norm_rope_jobs(nr, njobs, r.Tr, D.eps, D.rot, r.rope0, m_.inv_freq(), act, stream_,
+                                               m_.rope_scale(), mk_jobs_);
+                    kernels::qsa_block_keys(at(proj_, r.base * D.astride + D.idx_col + D.idx_h * D.idx_d), D.astride,
+                                            r.Tr, r.p, r.p % kernels::kQsaBlock ? sq.tail[sq.tail_cur][(size_t)i].get() : nullptr,
+                                            sq.tail[1 - sq.tail_cur][(size_t)i].get(), D.idx_d, l.idx_k_norm, D.eps,
+                                            m_.inv_freq(), D.rot, bk_base, kKvPageQsaBlocks, act, stream_,
+                                            m_.rope_scale(), mk_block_, sq.rope_delta, bt, page_stride);
+                    if (q8) {
+                        const size_t li = (size_t)i;
+                        uint8_t *kv_base = kv_pool_->attn_kv_base(ai);
+                        kernels::kv8_commit(k_out, v_out, kv_ts, r.Tr, r.p,
+                                            r.p % kernels::kKv8Group ? sq.kv8_tail[sq.tail_cur][li].get() : nullptr,
+                                            sq.kv8_tail[1 - sq.tail_cur][li].get(), kv_base, kKvPageSize, W, act,
+                                            kv8_err_.get() + li * 3, stream_, bt, page_stride);
+                        kv8 = {kv_base, kKvPageSize, W,
+                               r.p % kernels::kKv8Group ? sq.kv8_tail[sq.tail_cur][li].get() : nullptr, k_out, v_out, kv_ts,
+                               r.p, nullptr, nullptr, 0, bt, page_stride};
+                    }
+                }
                 const kernels::AttentionShape as{r.Tr, r.p, D.hq, D.hkv, hd, D.astride, 2 * hd};
                 const float scale = 1.0f / std::sqrt((float)hd);
-                kernels::Kv8View kv8;
-                if (q8) {
-                    const size_t li = (size_t)i;
-                    uint8_t *kv_base = kv_pool_->attn_kv_base(ai);
-                    kernels::kv8_commit(k_out, v_out, kv_ts, r.Tr, r.p,
-                                        r.p % kernels::kKv8Group ? sq.kv8_tail[sq.tail_cur][li].get() : nullptr,
-                                        sq.kv8_tail[1 - sq.tail_cur][li].get(), kv_base, kKvPageSize, W, act,
-                                        kv8_err_.get() + li * 3, stream_, bt, page_stride);
-                    kv8 = {kv_base, kKvPageSize, W,
-                           r.p % kernels::kKv8Group ? sq.kv8_tail[sq.tail_cur][li].get() : nullptr, k_out, v_out, kv_ts,
-                           r.p, nullptr, nullptr, 0, bt, page_stride};
-                }
                 uint8_t *q_r = at(proj_, r.base * D.astride), *core_r = core_.get() + (size_t)(r.base * D.hq * hd) * e;
                 const bool wmma_attn = wmma && act == Act::BF16 && r.Tr >= kWmmaAttnMinTokens;
                 const auto stage_kv8 = [&](int64_t keys_per_query) {
                     const int64_t rows = kernels::kv8_exact_from(r.p + r.Tr - 1);
                     if (!(wmma_attn && q8 && rows > 0 && kv8_stage_pays(r.Tr, keys_per_query, rows))) return;
+                    PrefillSpanGuard pg(prof, PrefillProfiler::kKvDequant);
                     STRIX_CHECK(kv8_stage_.size() >= (size_t)(2 * kv8_cap_ * W) * 2, "Qwen4MoeSession::forward: ",
                                 "8-bit staging buffer of ", kv8_stage_.size(), " bytes for a ", r.Tr, "-token forward");
                     uint8_t *sk = kv8_stage_.get(), *sv = sk + (size_t)(kv8_cap_ * W) * 2;
@@ -2655,6 +2662,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 };
                 if (!qsa_layer) {
                     stage_kv8(r.p + r.Tr);  // a dense query reads every row up to its own
+                    PrefillSpanGuard pg(prof, PrefillProfiler::kFlashAttn);
                     if (wmma_attn && q8)
                         kernels::attention_wmma(q_r, q_r + (size_t)hd * e, kv8, as, scale, core_r, attn_ws_.get(),
                                                 attn_ws_bytes_, act, stream_, precision_.attention);
@@ -2671,20 +2679,24 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 } else {
                     const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
                     const int64_t qsa_tile = std::min<int64_t>(max_tokens_, 1024);
-                    for (int64_t off = 0; off < r.Tr; off += qsa_tile) {
-                        const int64_t tile_t = std::min<int64_t>(r.Tr - off, qsa_tile);
-                        const int64_t tile_ld = std::min<int64_t>(cap_blocks_, std::max<int64_t>(16, ((r.p + off + tile_t) / kernels::kQsaBlock + 15) & ~15));
-                        void *tile_q = at(proj_, (r.base + off) * D.astride + D.idx_col);
-                        kernels::qsa_scores(tile_q, D.astride, D.idx_d, tile_t, r.p + off, D.idx_h, D.idx_d,
-                                            bk_base, kKvPageQsaBlocks, qsa_scores_.get(), tile_ld, act, stream_,
-                                            kernels::ScoresPath::Auto, bt, page_stride);
-                        kernels::qsa_topk(qsa_scores_.get(), tile_ld, tile_t, r.p + off, qsa_k,
-                                          qsa_sel_.get() + (size_t)((r.base + off) * qsa_k),
-                                          qsa_nsel_.get() + r.base + off,
-                                          qsa_topk_ws_.get(), qsa_topk_ws_bytes_, stream_);
+                    {
+                        PrefillSpanGuard pg(prof, PrefillProfiler::kIdxTopk);
+                        for (int64_t off = 0; off < r.Tr; off += qsa_tile) {
+                            const int64_t tile_t = std::min<int64_t>(r.Tr - off, qsa_tile);
+                            const int64_t tile_ld = std::min<int64_t>(cap_blocks_, std::max<int64_t>(16, ((r.p + off + tile_t) / kernels::kQsaBlock + 15) & ~15));
+                            void *tile_q = at(proj_, (r.base + off) * D.astride + D.idx_col);
+                            kernels::qsa_scores(tile_q, D.astride, D.idx_d, tile_t, r.p + off, D.idx_h, D.idx_d,
+                                                bk_base, kKvPageQsaBlocks, qsa_scores_.get(), tile_ld, act, stream_,
+                                                kernels::ScoresPath::Auto, bt, page_stride);
+                            kernels::qsa_topk(qsa_scores_.get(), tile_ld, tile_t, r.p + off, qsa_k,
+                                              qsa_sel_.get() + (size_t)((r.base + off) * qsa_k),
+                                              qsa_nsel_.get() + r.base + off,
+                                              qsa_topk_ws_.get(), qsa_topk_ws_bytes_, stream_);
+                        }
                     }
                     show(L + "qsa_sel", qsa_sel_.get() + (size_t)(r.base * qsa_k), qsa_k, ProbeType::I32);
                     show(L + "qsa_nsel", qsa_nsel_.get() + r.base, 1, ProbeType::I32);
+                    PrefillSpanGuard pg(prof, PrefillProfiler::kFlashAttn);
                     stage_kv8(std::min<int64_t>(D.qsa_budget, r.p + r.Tr));
                     uint32_t *const l_attn_err = attn_err_.get() + (size_t)i * 3;
                     if (wmma_attn && q8)
@@ -2751,6 +2763,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 D.top_k, !sep, (int32_t)D.experts, route_ids_.get(), route_coef_.get(), l_router_err,
                 router_done_.get(), stream_);
         } else {
+            PrefillSpanGuard pg(prof, PrefillProfiler::kRouter);
             if (wmma && T >= kWmmaMinTokens)
                 kernels::linear_bf16w_wmma(u_.get(), l.router, router_logits_.get(), T, D.experts + 1, D.d, act,
                                            Act::F32, stream_);
