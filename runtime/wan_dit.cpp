@@ -214,6 +214,14 @@ void WanDiT::forward(const WanDiTStep &step, hipStream_t stream) const {
                                 b("condition_embedder.time_embedder.linear_2.bias"), temb2.get(), 1, H, H, act_,
                                 stream);
 
+    // --- head modulation rows: sst_model row + temb2 (broadcast over the single row).
+    //     Source head adds RAW temb (not act_fn(temb)), so this must run BEFORE the silu below.
+    kernels::wan_add(weight("scale_shift_table"), temb2.get(), head_shift.get(), H, act_, stream);
+    kernels::wan_add(weight("scale_shift_table") + H, temb2.get(), head_scale.get(), H, act_, stream);
+
+    // --- source: timestep_proj = time_proj(act_fn(temb)) with act_fn=SiLU -> silu(temb2) first
+    kernels::act_silu(temb2.get(), H, act_, stream);
+
     // --- timestep projection [6*hidden] (shared by every block's modulation table)
     kernels::vision_linear_bias(temb2.get(), w("condition_embedder.time_proj.weight"),
                                 b("condition_embedder.time_proj.bias"), tproj.get(), 1, 6 * H, H, act_, stream);
@@ -226,10 +234,6 @@ void WanDiT::forward(const WanDiTStep &step, hipStream_t stream) const {
     kernels::vision_linear_bias(enc.get(), w("condition_embedder.text_embedder.linear_2.weight"),
                                 b("condition_embedder.text_embedder.linear_2.bias"), enc2.get(), step.text_len, H, H,
                                 act_, stream);
-
-    // --- head modulation rows: sst_model row + temb2 (broadcast over the single row)
-    kernels::wan_add(weight("scale_shift_table"), temb2.get(), head_shift.get(), H, act_, stream);
-    kernels::wan_add(weight("scale_shift_table") + H, temb2.get(), head_scale.get(), H, act_, stream);
 
     // --- 30 blocks
     const int64_t ts = H;  // row stride for q/k/v/attn/proj (contiguous [., H])
