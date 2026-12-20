@@ -2,7 +2,7 @@
 
 This document specifies the quantization geometry, `.faf` v6 binary layout, two-pack distribution (`weights_speedy_ht4.faf` and `weights_near_native.faf`), Pixtral `vision.faf` tower, `--kv-cache q8` evaluation, and runtime `--uncensor` preset for **`Mistral 5 Nano (95B-A7B)`** (`mistral5`) on AMD Strix Halo silicon (Ryzen AI Max+ 395, `gfx1151`, 128 GB Unified LPDDR5X-8533).
 
-> Full Strix Halo multi-slot/mixed/prefill benchmark suites for Mistral 5 Nano will be published with release `2.0.0`.
+> Strix Halo benchmark suites for Mistral 5 Nano live in [`docs/benchmarks/2.1.0/`](benchmarks/2.1.0/) (`speedy-ht4` and `near-native`) and [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/).
 
 ---
 

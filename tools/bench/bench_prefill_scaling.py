@@ -66,13 +66,31 @@ def slice_corpus_prompt(corpus: str, target_tokens: int, offset_idx: int, nonce:
     footer = "\n\n// Summarize the architecture and design patterns in this codebase in under 20 words."
     return header + chunk + footer
 
-def run_prefill_scaling(base_url: str, repo_dir: str = "/home/cheblan/faf-main", output_json: str = None) -> Dict[str, Any]:
+def reset_vm_cache() -> None:
+    """Best-effort drop page cache and compact memory so ttm_pool can allocate 2 MiB (order 9) pages."""
+    import subprocess
+    cmd = "sync && echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory"
+    if os.geteuid() == 0:
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+    else:
+        res = subprocess.run(["sudo", "-n", "sh", "-c", cmd], capture_output=True, text=True)
+    if res.returncode == 0:
+        print("[VM] Dropped page cache and compacted memory (2 MiB order-9 headroom restored).")
+    else:
+        print("[VM] Warning: could not drop caches/compact memory (needs root or passwordless sudo); continuing.")
+
+
+def run_prefill_scaling(base_url: str, repo_dir: str = "/home/cheblan/faf-main", output_json: str = None,
+                        reset_cache: bool = False) -> Dict[str, Any]:
     print("=" * 85)
     print("FAF PREFILL CONTEXT SCALING BENCHMARK (1 Slot)")
     print(f"Target Server : {base_url}")
     print("Corpus Source : Non-repeating C++ source code from serve/*.cpp & serve/*.hpp")
     print("Contexts      : 4k, 16k, 32k (n=5 trials), 64k, 128k (n=3 trials)")
     print("=" * 85)
+
+    if reset_cache:
+        reset_vm_cache()
 
     print("\n[WARMUP] Dispatching untimed hardware warmup ping...")
     if not warmup_server(base_url):
@@ -181,6 +199,8 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:5300", help="Base URL of faf-server")
     parser.add_argument("--repo", default="/home/cheblan/faf-main", help="Path to repo root for corpus")
     parser.add_argument("--output", default="benchmark_prefill_scaling.json", help="Path to save JSON report")
+    parser.add_argument("--reset-cache", action="store_true",
+                        help="Run drop_caches + compact_memory before starting (requires root or passwordless sudo)")
     args = parser.parse_args()
 
-    run_prefill_scaling(base_url=args.url, repo_dir=args.repo, output_json=args.output)
+    run_prefill_scaling(base_url=args.url, repo_dir=args.repo, output_json=args.output, reset_cache=args.reset_cache)

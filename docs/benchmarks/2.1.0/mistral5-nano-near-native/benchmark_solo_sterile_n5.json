@@ -1,0 +1,203 @@
+{
+  "benchmark": "Solo Sterile T=0.0",
+  "n_trials": 5,
+  "grand_mean_scope": "EN (P1-P3, P5-P6; excl. P4)",
+  "grand_mean_decode_tps": 70.4617960940738,
+  "grand_mean_ttft_ms": 81.66278340155259,
+  "grand_mean_all6_decode_tps": 65.7965288512052,
+  "grand_mean_all6_ttft_ms": 81.79499430116266,
+  "tasks": {
+    "P1": {
+      "name": "Systems & Concurrency (Python 3.12 DAG)",
+      "tokens": 256,
+      "ttft_ms": {
+        "mean": 75.22892161505297,
+        "std": 103.2041407020759,
+        "min": 28.946016973350197,
+        "max": 259.84602799871936,
+        "p50": 29.14283104473725,
+        "p95": 29.17783602606505,
+        "p99": 29.17783602606505
+      },
+      "decode_tps": {
+        "mean": 76.72379838000037,
+        "std": 1.1931373678746144,
+        "min": 74.82150649523818,
+        "max": 77.76743628854682,
+        "p50": 77.10642000920346,
+        "p95": 77.56460386439922,
+        "p99": 77.56460386439922
+      },
+      "sha256": "eedf7b159bab05bfc44f069eaa580678de84228371e93b60f42bdde11d1cdad4",
+      "deterministic": true,
+      "match_rate_pct": 100.0,
+      "trials": [
+        "eedf7b159bab05bfc44f069eaa580678de84228371e93b60f42bdde11d1cdad4",
+        "eedf7b159bab05bfc44f069eaa580678de84228371e93b60f42bdde11d1cdad4",
+        "eedf7b159bab05bfc44f069eaa580678de84228371e93b60f42bdde11d1cdad4",
+        "eedf7b159bab05bfc44f069eaa580678de84228371e93b60f42bdde11d1cdad4",
+        "eedf7b159bab05bfc44f069eaa580678de84228371e93b60f42bdde11d1cdad4"
+      ]
+    },
+    "P2": {
+      "name": "Formal Mathematics (Riemann-Lebesgue Lemma)",
+      "tokens": 256,
+      "ttft_ms": {
+        "mean": 75.407931196969,
+        "std": 104.18429639640597,
+        "min": 28.747147996909916,
+        "max": 261.77844899939373,
+        "p50": 28.830521972849965,
+        "p95": 28.8717889925465,
+        "p99": 28.8717889925465
+      },
+      "decode_tps": {
+        "mean": 71.65887598683742,
+        "std": 0.3796417179219374,
+        "min": 71.20784193798656,
+        "max": 72.20754306571848,
+        "p50": 71.61270110254279,
+        "p95": 71.8183332646482,
+        "p99": 71.8183332646482
+      },
+      "sha256": "55fcbfb8086c1c247c3fcb0bea4478af98db95eebde74dc4a486d46c3fedb324",
+      "deterministic": true,
+      "match_rate_pct": 100.0,
+      "trials": [
+        "55fcbfb8086c1c247c3fcb0bea4478af98db95eebde74dc4a486d46c3fedb324",
+        "55fcbfb8086c1c247c3fcb0bea4478af98db95eebde74dc4a486d46c3fedb324",
+        "55fcbfb8086c1c247c3fcb0bea4478af98db95eebde74dc4a486d46c3fedb324",
+        "55fcbfb8086c1c247c3fcb0bea4478af98db95eebde74dc4a486d46c3fedb324",
+        "55fcbfb8086c1c247c3fcb0bea4478af98db95eebde74dc4a486d46c3fedb324"
+      ]
+    },
+    "P3": {
+      "name": "Linux Kernel Internals (4-Level Page Walk)",
+      "tokens": 256,
+      "ttft_ms": {
+        "mean": 85.20031600492075,
+        "std": 125.32783765190355,
+        "min": 29.07723799580708,
+        "max": 309.39353397116065,
+        "p50": 29.148800007533282,
+        "p95": 29.262391035445035,
+        "p99": 29.262391035445035
+      },
+      "decode_tps": {
+        "mean": 66.22177939226233,
+        "std": 0.8232078791352491,
+        "min": 65.08891249921379,
+        "max": 67.2761045935166,
+        "p50": 66.28439459877956,
+        "p95": 66.62448833225693,
+        "p99": 66.62448833225693
+      },
+      "sha256": "0ce50ba339089d69ccea8d168a9d1e25ab45e7f688368baf8681e7f8bdc95d6b",
+      "deterministic": true,
+      "match_rate_pct": 100.0,
+      "trials": [
+        "0ce50ba339089d69ccea8d168a9d1e25ab45e7f688368baf8681e7f8bdc95d6b",
+        "0ce50ba339089d69ccea8d168a9d1e25ab45e7f688368baf8681e7f8bdc95d6b",
+        "0ce50ba339089d69ccea8d168a9d1e25ab45e7f688368baf8681e7f8bdc95d6b",
+        "0ce50ba339089d69ccea8d168a9d1e25ab45e7f688368baf8681e7f8bdc95d6b",
+        "0ce50ba339089d69ccea8d168a9d1e25ab45e7f688368baf8681e7f8bdc95d6b"
+      ]
+    },
+    "P4": {
+      "name": "Russian Technical Translation & Stylistics",
+      "tokens": 256,
+      "ttft_ms": {
+        "mean": 82.45604879921302,
+        "std": 118.81043166291123,
+        "min": 28.961042989976704,
+        "max": 294.9898570077494,
+        "p50": 29.3071839842014,
+        "p95": 29.825831996276975,
+        "p99": 29.825831996276975
+      },
+      "decode_tps": {
+        "mean": 42.470192636862095,
+        "std": 1.027764981404297,
+        "min": 40.782570932060736,
+        "max": 43.407702895626876,
+        "p50": 42.85551734351588,
+        "p95": 43.028884499790884,
+        "p99": 43.028884499790884
+      },
+      "sha256": "a111e0078b79263815d9a6b89858d104fc3c2255bc1f4604c7b8ed91b6f652cc",
+      "deterministic": true,
+      "match_rate_pct": 100.0,
+      "trials": [
+        "a111e0078b79263815d9a6b89858d104fc3c2255bc1f4604c7b8ed91b6f652cc",
+        "a111e0078b79263815d9a6b89858d104fc3c2255bc1f4604c7b8ed91b6f652cc",
+        "a111e0078b79263815d9a6b89858d104fc3c2255bc1f4604c7b8ed91b6f652cc",
+        "a111e0078b79263815d9a6b89858d104fc3c2255bc1f4604c7b8ed91b6f652cc",
+        "a111e0078b79263815d9a6b89858d104fc3c2255bc1f4604c7b8ed91b6f652cc"
+      ]
+    },
+    "P5": {
+      "name": "Adversarial Abstention & Tool Dispatch",
+      "tokens": 101,
+      "ttft_ms": {
+        "mean": 85.98377980524674,
+        "std": 127.0915742121492,
+        "min": 29.109888011589646,
+        "max": 313.3320950437337,
+        "p50": 29.15332798147574,
+        "p95": 29.1781640262343,
+        "p99": 29.1781640262343
+      },
+      "decode_tps": {
+        "mean": 64.98478232444987,
+        "std": 0.6764100299432939,
+        "min": 64.30136012533546,
+        "max": 66.10313077968016,
+        "p50": 64.87181823945973,
+        "p95": 64.97833641377856,
+        "p99": 64.97833641377856
+      },
+      "sha256": "46b39c9e2fa5b1ab1c5a8ef299496d6b3d0dec0e7bc781b09dee9a34d1c656d8",
+      "deterministic": true,
+      "match_rate_pct": 100.0,
+      "trials": [
+        "46b39c9e2fa5b1ab1c5a8ef299496d6b3d0dec0e7bc781b09dee9a34d1c656d8",
+        "46b39c9e2fa5b1ab1c5a8ef299496d6b3d0dec0e7bc781b09dee9a34d1c656d8",
+        "46b39c9e2fa5b1ab1c5a8ef299496d6b3d0dec0e7bc781b09dee9a34d1c656d8",
+        "46b39c9e2fa5b1ab1c5a8ef299496d6b3d0dec0e7bc781b09dee9a34d1c656d8",
+        "46b39c9e2fa5b1ab1c5a8ef299496d6b3d0dec0e7bc781b09dee9a34d1c656d8"
+      ]
+    },
+    "P6": {
+      "name": "Agentic Engine Architecture & DRR Arbiter",
+      "tokens": 256,
+      "ttft_ms": {
+        "mean": 86.49296838557348,
+        "std": 127.90603303615711,
+        "min": 29.090610973071307,
+        "max": 315.29750901972875,
+        "p50": 29.126596986316144,
+        "p95": 29.84985598595813,
+        "p99": 29.84985598595813
+      },
+      "decode_tps": {
+        "mean": 72.71974438681904,
+        "std": 0.7298645441972775,
+        "min": 72.00110149793291,
+        "max": 73.70921174141492,
+        "p50": 72.44606502748412,
+        "p95": 73.2505163797511,
+        "p99": 73.2505163797511
+      },
+      "sha256": "3c179753e632bf349545c7054165de683e336c1f854471762de6549ad3748258",
+      "deterministic": true,
+      "match_rate_pct": 100.0,
+      "trials": [
+        "3c179753e632bf349545c7054165de683e336c1f854471762de6549ad3748258",
+        "3c179753e632bf349545c7054165de683e336c1f854471762de6549ad3748258",
+        "3c179753e632bf349545c7054165de683e336c1f854471762de6549ad3748258",
+        "3c179753e632bf349545c7054165de683e336c1f854471762de6549ad3748258",
+        "3c179753e632bf349545c7054165de683e336c1f854471762de6549ad3748258"
+      ]
+    }
+  }
+}

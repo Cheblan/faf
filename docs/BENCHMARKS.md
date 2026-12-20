@@ -17,8 +17,23 @@ All benchmark results documented herein were gathered on bare-metal hardware und
 | **Serving Configuration** | `chunk = 4096`, `chunk-shared = 1024`, `prefill-yield = 2` (DRR GpuArbiter production default), `prompt-cache = off` for sterile runs |
 
 Raw JSON artifacts:
-- **1.8.0 (Current):** [`docs/benchmarks/1.8.0/qwen4-35b-a3b/`](benchmarks/1.8.0/qwen4-35b-a3b/) · [`docs/benchmarks/1.8.0/qwen3.8-flash-next/`](benchmarks/1.8.0/qwen3.8-flash-next/)
-- **Historical baselines:** [`docs/benchmarks/1.7.1/`](benchmarks/1.7.1/) · [`docs/benchmarks/1.7.0/`](benchmarks/1.7.0/) · [`docs/benchmarks/1.5.0/`](benchmarks/1.5.0/) · [`docs/benchmarks/1.0.0/`](benchmarks/1.0.0/)
+- **2.1.0 (Current):** [`docs/benchmarks/2.1.0/`](benchmarks/2.1.0/) (`qwen4-35b-a3b-ram`, `qwen4-35b-a3b-ssd`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native`)
+- **2.0.0:** [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/) (`qwen4-35b-a3b`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native`)
+- **Historical baselines:** [`docs/benchmarks/1.8.0/`](benchmarks/1.8.0/) · [`docs/benchmarks/1.7.1/`](benchmarks/1.7.1/) · [`docs/benchmarks/1.7.0/`](benchmarks/1.7.0/) · [`docs/benchmarks/1.5.0/`](benchmarks/1.5.0/) · [`docs/benchmarks/1.0.0/`](benchmarks/1.0.0/)
+
+### Latest `2.1.0` Solo & Prefill Summary (`chunk = 8192`, `prompt-cache = off`)
+
+*Measured on bare-metal AMD Strix Halo (`gfx1151`, 128 GB LPDDR5X-8533) using `tools/bench/bench_solo_sterile.py` (`T = 0.0`, `n = 5`) and `tools/bench/bench_prefill_scaling.py` (non-repeating `serve/*.cpp + serve/*.hpp` corpus; `n = 5` for `4k–32k`, `n = 3` for `64k–128k`). Every model passed `100.000%` SHA-256 determinism across all 5 trials.*
+
+| Config | Solo EN / All-6 (`tok/s`) | `4k` warm *(cold)* | `16k` warm *(cold)* | `32k` warm | `64k` warm | `128k` warm |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-35b-a3b-ram`** (`ngram-in-ram = on`) | **132.77 / 122.01** | **3,359.0** *(3,649.2)* | **3,652.8** *(3,658.8)* | **3,600.1** | **3,515.5** | **3,397.2** |
+| **`qwen4-35b-a3b-ssd`** (`ngram-in-ram = off`) | 132.01 / 121.28 | 3,155.8 *(2,493.9)* | 3,636.2 *(3,013.6)* | 3,591.2 | 3,515.1 | 3,398.8 |
+| **`thinking-cap-qwen3.8-fn`** (`ngram-in-ram = off`) | **89.06 / 81.74** | **1,805.7** *(1,882.7)* | **1,938.4** *(1,937.2)* | **1,921.9** | **1,894.7** | **1,856.8** |
+| **`mistral5-nano-speedy-ht4`** (`weights_speedy_ht4.faf`) | **84.66 / 78.66** | **2,093.9** *(2,114.0)* | **2,136.6** *(2,138.0)* | **2,089.3** | **2,022.5** | **1,940.2** |
+| **`mistral5-nano-near-native`** (`weights_near_native.faf`) | 70.46 / 65.80 | 1,894.3 *(1,780.4)* | 2,004.9 *(2,005.1)* | 2,035.2 | 1,992.4 | 1,915.2 |
+
+*(Note: `thinking-cap-qwen3.8-fn` numbers reflect the `runtime/qweight.hpp` fix restricting `packed_rm` to `Q5/Q6 G=32, N >= 4096` — disabling `Q4` `packed_rm` recovered `+60..75 tok/s` across `16k–128k` and eliminated a `+186 ms` non-aligned `M` penalty in `dense_lin`, matching `2.0.0` `6/6` SHA-256 bit-identically. `qwen4-35b-a3b-ram` and `qwen4-35b-a3b-ssd` also match `6/6` SHA-256 bit-identically under `chat-template = qwen4`.)*
 
 ---
 
@@ -190,7 +205,9 @@ python3 tools/bench/bench_solo_sterile.py --trials 5 --output $OUT/benchmark_sol
 python3 tools/bench_agentic_tools.py --model $MODEL --suite B --trials 5 --out $OUT/benchmark_agentic_e1_e11.json
 
 # 3. Prefill Context Scaling Benchmark on C++ codebase (4k-128k)
-python3 tools/bench/bench_prefill_scaling.py --repo . --output $OUT/benchmark_prefill_scaling.json
+# Between model runs, drop page cache & compact memory so ttm_pool allocates 2 MiB (order 9) pages:
+sudo sh -c 'sync && echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory'
+python3 tools/bench/bench_prefill_scaling.py --repo . --reset-cache --output $OUT/benchmark_prefill_scaling.json
 
 # 4. Multi-Slot Concurrency Benchmark (1, 2, 4 slots, T=0.6, n=3)
 python3 tools/bench/bench_multislot_scaling.py --trials 3 --output $OUT/benchmark_multislot_scaling.json
