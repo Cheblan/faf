@@ -6,6 +6,9 @@
 #include "runtime/device_buffer.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strix {
@@ -111,6 +114,19 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
         STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: DiT forward step ", step);
         std::vector<uint16_t> v_out = o_dev.to_host();
         unpatchify(v_out, vel, C, T, H, W, ppf, pph, ppw);
+        if (step == 0 && std::getenv("WAN_VIDEO_DEBUG")) {
+            double vmin = 1e30, vmax = -1e30, vsum = 0, vsum2 = 0;
+            for (double v : vel) {
+                vmin = std::fmin(vmin, v);
+                vmax = std::fmax(vmax, v);
+                vsum += v;
+                vsum2 += v * v;
+            }
+            const double vmean = vsum / (double)vel.size();
+            const double vstd = std::sqrt(vsum2 / (double)vel.size() - vmean * vmean);
+            std::fprintf(stderr, "DEBUG step0 velocity: min=%.4f max=%.4f mean=%.4f std=%.4f\n", vmin, vmax, vmean,
+                         vstd);
+        }
 
         // flow_prediction -> x0, then the corrector (before the predictor) + predictor.
         std::vector<double> x0((size_t)n);
@@ -135,6 +151,18 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
         if (lower_order_nums < SO) ++lower_order_nums;
     }
     x_final_ = x;
+    if (std::getenv("WAN_VIDEO_DEBUG")) {
+        double lmin = 1e30, lmax = -1e30, lsum = 0, lsum2 = 0;
+        for (double v : x_final_) {
+            lmin = std::fmin(lmin, v);
+            lmax = std::fmax(lmax, v);
+            lsum += v;
+            lsum2 += v * v;
+        }
+        const double lmean = lsum / (double)x_final_.size();
+        const double lstd = std::sqrt(lsum2 / (double)x_final_.size() - lmean * lmean);
+        std::fprintf(stderr, "DEBUG final latent: min=%.4f max=%.4f mean=%.4f std=%.4f\n", lmin, lmax, lmean, lstd);
+    }
 
     // Denormalize (z*std + mean) and hand the VAE its channels-last [T*H*W, C] bf16 input.
     const std::vector<double> &mean = vae_->latents_mean();
