@@ -403,6 +403,7 @@ HttpServer::HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg)
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
+    if (cfg_.video) video_jobs_ = std::make_unique<VideoJobStore>(cfg_.video);
     routes();
 }
 
@@ -2013,6 +2014,80 @@ void HttpServer::routes() {
         }
     });
 
+    // POST /v1/videos: create an async txt2vid job (Wan2.2-TI2V-5B). Returns {id, status:"queued"}
+    // immediately; the render runs on a background worker (one at a time). 400 when video generation is
+    // not configured (cfg_.video null) - zero behavior change for servers without video weights.
+    svr_->Post("/v1/videos", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        json::Value body;
+        try {
+            body = json::Value::parse(req.body);
+        } catch (const std::exception &e) {
+            return send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+        }
+        VideoGenRequest r;
+        const json::Value *pv = body.find("prompt");
+        if (!pv || !pv->is_string() || pv->as_string("prompt").empty())
+            return send_error(res, 400, "'prompt' is required", "invalid_request_error", "prompt");
+        r.prompt = pv->as_string("prompt");
+        if (const json::Value *v = body.find("width")) r.width = (int)v->as_int("width");
+        if (const json::Value *v = body.find("height")) r.height = (int)v->as_int("height");
+        if (const json::Value *v = body.find("num_frames")) r.num_frames = (int)v->as_int("num_frames");
+        if (const json::Value *v = body.find("steps")) r.steps = (int)v->as_int("steps");
+        if (const json::Value *v = body.find("seed")) r.seed = (uint64_t)v->as_int("seed");
+        if (const json::Value *v = body.find("fps")) r.fps = (int)v->as_int("fps");
+        try {
+            const std::string id = video_jobs_->submit(r);
+            json::Value out = json::Value::object();
+            out.set("id", json::Value::string(id));
+            out.set("object", json::Value::string("video"));
+            out.set("status", json::Value::string("queued"));
+            out.set("created", json::Value::integer(started_));
+            res.set_content(out.dump(), "application/json");
+        } catch (const std::exception &e) {
+            return send_error(res, 500, e.what(), "server_error");
+        }
+    });
+
+    // GET /v1/videos/{id}/content: the finished GIF bytes (image/gif). 409 if the job isn't done yet.
+    svr_->Get(R"(/v1/videos/([^/]+)/content)", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+        VideoJobInfo info;
+        if (!video_jobs_->get(id, info))
+            return send_error(res, 404, "unknown video job id '" + id + "'", "invalid_request_error", "id");
+        if (info.status != "completed" || info.gif.empty())
+            return send_error(res, 409, "video job '" + id + "' is not completed (status: " + info.status + ")",
+                              "invalid_request_error", "status");
+        res.set_content((const char *)info.gif.data(), info.gif.size(), "image/gif");
+    });
+
+    // GET /v1/videos/{id}: poll a job. Returns its status; when completed, video_url points at the content route.
+    svr_->Get(R"(/v1/videos/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+        VideoJobInfo info;
+        if (!video_jobs_->get(id, info))
+            return send_error(res, 404, "unknown video job id '" + id + "'", "invalid_request_error", "id");
+        json::Value out = json::Value::object();
+        out.set("id", json::Value::string(info.id));
+        out.set("object", json::Value::string("video"));
+        out.set("status", json::Value::string(info.status));
+        out.set("created", json::Value::integer(info.created));
+        if (info.status == "completed") {
+            out.set("width", json::Value::integer(info.width));
+            out.set("height", json::Value::integer(info.height));
+            out.set("num_frames", json::Value::integer(info.num_frames));
+            out.set("video_url", json::Value::string("/v1/videos/" + info.id + "/content"));
+        } else if (info.status == "failed") {
+            out.set("error", json::Value::string(info.error));
+        }
+        res.set_content(out.dump(), "application/json");
+    });
+
     svr_->Get("/health", [this](const httplib::Request &, httplib::Response &res) {
         const EngineStats s = engine_.stats();
         const std::string fatal = engine_.fatal_error();
@@ -2034,6 +2109,11 @@ void HttpServer::routes() {
         gen.set("enabled", json::Value::boolean(cfg_.gen != nullptr));
         if (cfg_.gen) gen.set("backend", json::Value::string(cfg_.gen->describe()));
         b.set("image_gen", std::move(gen));
+        // Video generation capability (the "video.txt2vid" role backend), if configured.
+        json::Value vid = json::Value::object();
+        vid.set("enabled", json::Value::boolean(cfg_.video != nullptr));
+        if (cfg_.video) vid.set("backend", json::Value::string(cfg_.video->describe()));
+        b.set("video_gen", std::move(vid));
         b.set("context_length", json::Value::integer(engine_.capacity()));
         b.set("busy", json::Value::boolean(s.busy != 0));
         b.set("queued", json::Value::integer(s.queued));

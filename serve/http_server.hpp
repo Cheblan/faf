@@ -10,6 +10,7 @@
 #include "serve/chat_template.hpp"
 #include "serve/engine.hpp"
 #include "serve/gen_backend.hpp"
+#include "serve/video_backend.hpp"
 #include "serve/response_store.hpp"
 #include "serve/grammar_cache.hpp"
 #include "serve/tokenizer.hpp"
@@ -60,6 +61,10 @@ struct ServerConfig {
     // configured: /v1/images/generations then answers 400 and /health reports it disabled (zero
     // behavior change). Set by the server from the image-gen* config when it loads the Qwen-Image stack.
     const ImageGen *gen = nullptr;
+    // Video generation (the "video.txt2vid" role backend). Null when no video weights are configured:
+    // /v1/videos then answers 400 and /health reports it disabled (zero behavior change). Set by the server
+    // from the video-gen* config when it loads the Wan2.2 stack; the async job store (video_jobs_) drains it.
+    const VideoGen *video = nullptr;
 };
 
 class HttpServer {
@@ -81,6 +86,7 @@ private:
     vision::PreprocessGate vision_gate_;  // image preprocesses in flight (cfg_.vision_preprocess_limit)
     vision::DecodeMemo vision_memo_;      // grids of the images already decoded (their repeats skip the decode)
     ResponseStore response_store_{256, 256ull << 20};
+    std::unique_ptr<VideoJobStore> video_jobs_;  // async /v1/videos jobs (null when video generation is off)
     std::atomic<int> active_ws_conns_{0};
     static constexpr int kMaxActiveWsConns = 16;
     std::unique_ptr<httplib::Server> svr_;

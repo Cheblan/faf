@@ -17,6 +17,7 @@
 #include "serve/engine.hpp"
 #include "serve/seq_backend.hpp"
 #include "serve/http_server.hpp"
+#include "serve/video_backend.hpp"  // VideoGen + make_wan_video_gen_backend (the video.txt2vid role)
 #include "serve/json.hpp"
 #include "serve/lm_head_lora.hpp"
 #include "serve/log.hpp"
@@ -603,6 +604,26 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         cfg.gen = gen_backend.get();
         slog(LogLevel::Debug, "startup: image-gen on - %s (tokenizer %s)", gen_backend->describe().c_str(),
              gen_tok.c_str());
+    }
+
+    // Video generation (the "video.txt2vid" role backend): off by default -> cfg.video stays null and
+    // /v1/videos answers 400 (zero behavior change). On: load the Wan2.2-TI2V-5B stack (sentencepiece
+    // tokenizer + UMT5 + DiT + VAE). The render runs inline on the job-store worker; per-quantum arbiter
+    // interleave is a later slice (the VideoGen::set_gen_submit hook is accepted but unused for now).
+    std::unique_ptr<VideoGen> video_backend;
+    if (settings.on("video-gen")) {
+        const std::string vid_dir = settings.text("video-gen-dir");
+        const std::string vid_tok = settings.text("video-tokenizer");
+        const std::string vid_txt = vid_dir + "/wan_txt.faf";
+        const std::string vid_dit = vid_dir + "/wan_dit.faf";
+        const std::string vid_vae = vid_dir + "/wan_vae.faf";
+        for (const std::string &need : {vid_tok, vid_txt, vid_dit, vid_vae})
+            STRIX_CHECK(std::filesystem::is_regular_file(need), "fastasfuck_server: video-gen = on but ", need,
+                        " is missing - set video-gen = off or provide the Wan2.2-TI2V-5B .faf files");
+        video_backend = make_wan_video_gen_backend(vid_tok, vid_txt, vid_dit, vid_vae);
+        cfg.video = video_backend.get();
+        slog(LogLevel::Debug, "startup: video-gen on - %s (tokenizer %s)", video_backend->describe().c_str(),
+             vid_tok.c_str());
     }
 
     const bool use_uncensor = settings.on("uncensor");

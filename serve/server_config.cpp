@@ -298,6 +298,13 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "directory holding qwen_image_txt.faf / qwen_image_dit.faf / qwen_image_vae.faf"},
         {"image-tokenizer", K::Path, 0, 0, models_dir + "/Qwen-Image-2.1/processor/tokenizer.json",
          "the Qwen BPE tokenizer.json for image prompts"},
+        {"video-gen", K::OnOff, 0, 0, "off",
+         "video generation (txt2vid): load the Wan2.2-TI2V-5B sentencepiece tokenizer / UMT5 / DiT / VAE and serve "
+         "POST /v1/videos (async job + GIF output); off (the default) loads nothing and the route answers 400"},
+        {"video-gen-dir", K::Path, 0, 0, models_dir + "/Wan2.2-TI2V-5B-faf",
+         "directory holding wan_txt.faf / wan_dit.faf / wan_vae.faf"},
+        {"video-tokenizer", K::Path, 0, 0, models_dir + "/Wan2.2-TI2V-5B-Diffusers/tokenizer/tokenizer.json",
+         "the Wan UMT5 sentencepiece tokenizer.json for video prompts"},
         {"tokenizer", K::Path, 0, 0, ckpt + "/tokenizer.json", "tokenizer.json"},
         {"temperature", K::Number, 0.0, 2.0, "0.6",
          "default sampling temperature when a request omits temperature (0 = greedy)"},

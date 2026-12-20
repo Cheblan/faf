@@ -274,6 +274,7 @@ add_library(strix_serve STATIC
     serve/tokenizer.cpp
     serve/gif_encoder.cpp
     serve/wan_tokenizer.cpp
+    serve/video_backend.cpp
     serve/chat_template.cpp
     serve/sampler.cpp
     serve/output_parser.cpp
@@ -319,7 +320,7 @@ target_compile_options(strix_webp PRIVATE -O2 -w)  # third-party code kept unmod
 
 # The server on the real model (HIP runtime via strix_model).
 add_library(strix_serve_model STATIC serve/qwen_session_backend.cpp serve/mistral5_backend.cpp
-                 serve/gen_backend_impl.cpp)
+                 serve/gen_backend_impl.cpp serve/video_backend_impl.cpp)
 target_link_libraries(strix_serve_model PUBLIC strix_serve strix_model)
 
 
@@ -378,12 +379,14 @@ strix_add_exe(smoke_wan_vae strix_model)
 strix_add_exe(smoke_wan_dit strix_model)
 strix_add_exe(smoke_wan_txt strix_model)
 strix_add_exe(gen_wan_video strix_model)
+strix_add_exe(frames_to_gif strix_serve)
 # Host-only flow-match schedule dumper (no GPU); cross-checked by ref_qwen_image_scheduler.py.
 strix_add_exe(dump_qwen_scheduler strix_formats)
 strix_add_exe(dump_wan_unipc strix_formats)
 # End-to-end txt2img: tokenizer -> text encoder -> DiT denoise loop -> VAE decode -> PNG.
 strix_add_exe(gen_qwen_image strix_serve strix_model)
 strix_add_exe(test_gen_backend strix_serve_model)
+strix_add_exe(test_wan_video_backend strix_serve_model)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_ngram_cache strix_model strix_formats strix_runtime)
