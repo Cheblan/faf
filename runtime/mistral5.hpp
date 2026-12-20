@@ -18,6 +18,7 @@
 #include "runtime/gdn_branch_cache.hpp"
 #include "runtime/kv_page_pool.hpp"
 #include "runtime/mxfp4_device.hpp"
+#include "runtime/prefill_profile.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q8_device.hpp"
 #include "runtime/qweight.hpp"
@@ -419,6 +420,7 @@ private:
     DeviceBuffer<uint8_t> moe_lat_, moe_x_grouped_, moe_h_, moe_e_acc_, moe_ws_;
     DeviceBuffer<uint32_t> moe_err_;
     DeviceBuffer<uint8_t> mtp_emb_batch_, mtp_h_batch_, mtp_cat_batch_;
+    DeviceBuffer<uint16_t> x_packed_;
     DeviceBuffer<float> logits_buf_;
     DeviceBuffer<int32_t> ids_dev_;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
@@ -450,6 +452,7 @@ private:
         DeviceBuffer<float> r;
     };
     std::optional<AblitState> ablit_;
+    PrefillProfiler prof_;
 };
 
 }  // namespace strix

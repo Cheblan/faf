@@ -4,6 +4,7 @@
 #include "runtime/kv_session_helpers.hpp"
 #include "runtime/mtp_inputs.hpp"
 #include "runtime/ngram_table.hpp"
+#include "runtime/prefill_profile.hpp"
 
 #include "common/bf16.hpp"
 #include "common/hip_check.hpp"
@@ -744,6 +745,9 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
     if (prefill_math_ == PrefillMath::WmmaBf16 && M >= kWmmaMinTokens) {
         hc_ws_bytes_ = kernels::hc_wmma_workspace_bytes(M, D.H, D.r + D.H);
         hc_ws_ = DeviceBuffer<float>(hc_ws_bytes_ / 4, "hc mix partials");
+        const int64_t r_pad = (M + 15) & ~int64_t(15);
+        const int64_t max_k = std::max({D.d, D.ple_e, D.gz, D.hq * D.hd, D.inter});
+        x_packed_ = DeviceBuffer<uint16_t>((size_t)(r_pad * max_k), "packed activations");
     }
     if (const char *gm = std::getenv("FAF_GROUPED_MIN_T")) {
         grouped_min_t_ = std::max<int64_t>(2, std::atoi(gm));
@@ -2067,10 +2071,16 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     const bool sep = m_.shared_separate();
     const bool wmma = prefill_math_ == PrefillMath::WmmaBf16;
     // Dense Q4 / Q8 projection: on the matrix units for large enough forwards when switched on.
+    PrefillProfiler prof;
     auto lin_s = [&](const void *x, const QWeightView &w, void *y, int64_t M, Act out_act, hipStream_t st) {
+        const bool prof_lin = prof.enabled && st == stream_;
+        const size_t sp = prof_lin ? prof.push(PrefillProfiler::kDenseLin) : 0;
         if (w.bits == 10) kernels::linear_qw(x, w, y, ht4_sc_, M, act, out_act, st);
+        else if (wmma && M >= kWmmaMinTokens && st == stream_ && x_packed_.size())
+            kernels::linear_qw_wmma_packed(x, x_packed_.get(), w, y, M, act, out_act, st);
         else if (wmma && M >= kWmmaMinTokens) kernels::linear_qw_wmma(x, w, y, M, act, out_act, st);
         else kernels::linear_qw(x, w, y, M, act, out_act, st);
+        if (prof_lin) prof.pop(sp);
     };
     auto lin = [&](const void *x, const QWeightView &w, void *y, int64_t M, Act out_act) {
         lin_s(x, w, y, M, out_act, stream_);
@@ -2341,6 +2351,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     };
     bool inv_ready = false;  // X changed since inv_ was computed (the embedding)
 
+    prof.begin("qwen4moe", T, stream_);
     // Embedding, written straight into all 4 streams (one launch over every run's rows). all_ids is pageable, not
     // pinned: a pinned buffer here would need an event gate before its next write (the gfx1151 pinned-reuse hazard).
     STRIX_HIP_CHECK(hipMemcpyAsync(ids_.get(), all_ids.data(), (size_t)T * 4, hipMemcpyHostToDevice, stream_),
@@ -2370,6 +2381,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 const int64_t ns =
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
                 ++ple_waits_, ple_wait_ns_ += ns;
+                prof.ple_wait_ms += (double)ns * 1e-6;
                 for (int64_t m = ple_wait_max_ns_.load(); ns > m && !ple_wait_max_ns_.compare_exchange_weak(m, ns);) {
                 }
                 for (Run &r : runs) {
@@ -2382,9 +2394,12 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 (void)rows_at, (void)stage;
             };
             join_wait(ple_ready, T, nullptr);
-            STRIX_HIP_CHECK(hipMemcpyAsync(ple_e_.get(), ple_host_[ple_buf].get(), (size_t)(T * D.ple_e) * e,
-                                           hipMemcpyHostToDevice, stream_),
-                            "uploading PLE rows");
+            {
+                PrefillSpanGuard pg(prof, PrefillProfiler::kPleH2D);
+                STRIX_HIP_CHECK(hipMemcpyAsync(ple_e_.get(), ple_host_[ple_buf].get(), (size_t)(T * D.ple_e) * e,
+                                               hipMemcpyHostToDevice, stream_),
+                                "uploading PLE rows");
+            }
             // The next forward's rows (set_lookahead) into the other buffer, during this forward's GPU work: that
             // buffer's last upload was in an earlier forward, which ended with a stream sync. The
             // look-ahead is the single-sequence serving path (the engine's); a multi-run batch drops the hint.
@@ -2518,6 +2533,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                     }
                 }
             } else {
+                PrefillSpanGuard pg(prof, PrefillProfiler::kAttnGdnKv);
                 bool all_fused_wmma = (act == Act::BF16 && wmma);
                 for (const Run &r : runs)
                     if (r.Tr < kWmmaMinTokens) all_fused_wmma = false;
@@ -2570,7 +2586,9 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             const int ai = attn_idx_[(size_t)i];
             const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
             lin(u_.get(), l.qkv, proj_.get(), T, act);
-            for (const Run &r : runs) {
+            {
+                PrefillSpanGuard pg(prof, PrefillProfiler::kAttnGdnKv);
+                for (const Run &r : runs) {
                 Qwen4MoeSeqState &sq = *r.sq;
                 const int32_t *bt = sq.d_block_table.get();
                 uint8_t *kc = !q8 ? kv_pool_->attn_k_base(ai) : nullptr,
@@ -2692,6 +2710,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                                                     act, stream_, bt, page_stride);
                 }
             }
+            }
             show(L + "attn_core", core_.get(), D.hq * D.hd, pt);
             lin(core_.get(), l.o_proj, y_.get(), T, act);
         }
@@ -2775,6 +2794,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         };
         bool h_f16 = false;
         if (T >= grouped_min_t_) {
+            PrefillSpanGuard pg(prof, PrefillProfiler::kMoeGrouped);
             // Q4, Q5 and Q8 experts on the matrix units take F16 (with fused SwiGLU and h_f16).
             kernels::moe_group_routes(route_ids_.get(), T, A, Estack, group_ws_.get(), group_ws_bytes_,
                                       l_expert_err, stream_);
@@ -2956,6 +2976,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                             "MTP previous streams");
         }
     }
+    prof.end_and_report();
     std::vector<float> logits = cands ? read_back(0, "", n_logits) : read_back((size_t)(n_logits * D.vocab), "");
     for (Run &r : runs) r.sq->pos += r.Tr, r.sq->verify_carry = 0;  // the run's rows consumed its carried token
     for (Run &r : runs) r.sq->mtp_chain_step = -1;
