@@ -37,6 +37,14 @@
 
 namespace strix {
 
+// One causal-conv temporal-cache site (the decoder's feat_cache entry): up to CACHE_T=2 frames stored
+// channels-last as [2*H*W, C], plus the number of valid frames currently held (0, 1, or 2). Allocated
+// per conv site at decode() time (shapes follow H_lat/W_lat and the channel structure).
+struct WanVaeCacheSite {
+    DeviceBuffer<uint16_t> buf;
+    int64_t count = 0;
+};
+
 struct WanVaeDims {
     int64_t z_dim = 48;                                  // latent channels (post_quant_conv in/out)
     int64_t conv_in_c = 1024;                            // conv_in out == mid width == up0/up1 in/out
@@ -86,10 +94,16 @@ private:
                     const std::string &wname, const std::string &bname, void *out, hipStream_t stream) const;
     void rms(const void *x, const std::string &gname, void *out, int64_t rows, int64_t D, hipStream_t stream) const;
     void silu(void *x, int64_t n, hipStream_t stream) const;
+    // Update a cache site from a conv input x [T,H,W,C]: store the last min(2,T) frames, prepending the
+    // site's current last frame when T == 1 and the site already holds >= 1 frame (mirrors cc3d_cached's
+    // cache_x = cat([fc[idx][:, -1:], x])). front_pad/cache_T for the next chunk follow from count.
+    void cache_update(WanVaeCacheSite &site, const void *x, int64_t T, int64_t H, int64_t W, int64_t C,
+                      hipStream_t stream) const;
     // One WanResidualBlock (shortcut + norm1/silu/conv1 + norm2/silu/conv2 + residual). Causal 3x3x3.
-    void resnet(const void *x, const void *cache1, const void *cache2, int64_t T, int64_t H, int64_t W, int64_t Cin,
-                int64_t Cout, const std::string &prefix, int64_t front_pad, int64_t cache_T, void *out,
-                hipStream_t stream) const;
+    // cs1/cs2 are the conv1/conv2 temporal-cache sites: read as the conv prefix, then updated from the
+    // conv input (count == 0 -> front_pad = kt-1, no cache). T is the chunk's frame count at this site.
+    void resnet(const void *x, WanVaeCacheSite &cs1, WanVaeCacheSite &cs2, int64_t T, int64_t H, int64_t W,
+                int64_t Cin, int64_t Cout, const std::string &prefix, void *out, hipStream_t stream) const;
     // Mid-block single-head spatial attention over H*W (per frame), residual.
     void attention(const void *x, int64_t T, int64_t H, int64_t W, int64_t C, const std::string &prefix, void *out,
                    hipStream_t stream) const;
