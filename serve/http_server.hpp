@@ -69,7 +69,9 @@ struct ServerConfig {
 
 class HttpServer {
 public:
-    HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg);
+    // Engine and tokenizer are OPTIONAL: the image/video role binaries construct the server with
+    // (nullptr, nullptr, cfg) and serve only their role's routes (chat routes answer 400 when unconfigured).
+    HttpServer(Engine *engine, const Tokenizer *tok, ServerConfig cfg);
     ~HttpServer();
     // Binds (port 0 = any free port; returns the port) - then serve() blocks until stop().
     int bind();
@@ -77,8 +79,8 @@ public:
     void stop();
 
 private:
-    Engine &engine_;
-    const Tokenizer &tok_;
+    Engine *engine_ = nullptr;
+    const Tokenizer *tok_ = nullptr;
     ServerConfig cfg_;
     int64_t started_;
     std::atomic<int64_t> next_id_{0};  // request ids for the log ("req <id> ...")

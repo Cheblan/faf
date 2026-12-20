@@ -244,21 +244,27 @@ add_library(ht_trellis_cpu SHARED EXCLUDE_FROM_ALL tools/ht_trellis/ht_trellis.c
 target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
-add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
-    runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/qwen_image_vae.cpp runtime/qwen_image_gen.cpp
-    runtime/wan_vae.cpp
-    runtime/wan_dit.cpp
-    runtime/wan_txt.cpp
-    runtime/wan_gen.cpp
+add_library(strix_model_base STATIC runtime/faf_loader.cpp runtime/act_pca.cpp)
+target_link_libraries(strix_model_base PUBLIC strix_kernels strix_formats strix_runtime)
+add_library(strix_model_llm STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
     runtime/head_build.cpp
-    runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
-target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
+    runtime/ngram_rows.cpp runtime/ngram_table.cpp)
+target_link_libraries(strix_model_llm PUBLIC strix_model_base)
+add_library(strix_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/qwen_image_vae.cpp
+    runtime/qwen_image_gen.cpp)
+target_link_libraries(strix_model_image PUBLIC strix_model_base)
+add_library(strix_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp)
+target_link_libraries(strix_model_video PUBLIC strix_model_base)
+# Aggregate for tools/tests that want everything (the role binaries link the split libs directly so the
+# linker drops the unused roles' kernels).
+add_library(strix_model INTERFACE)
+target_link_libraries(strix_model INTERFACE strix_model_llm strix_model_image strix_model_video)
 # ROCTX ranges (common/trace.hpp) for profiler timelines - off in every shipping build.
 option(STRIX_ROCTX "Compile in ROCTX ranges (forward / layer / sublayer) for rocprofv3 --marker-trace" OFF)
 if(STRIX_ROCTX)
     find_package(rocprofiler-sdk-roctx REQUIRED PATHS "${STRIX_ROCM_ROOT}/lib/cmake" NO_DEFAULT_PATH)
-    target_link_libraries(strix_model PUBLIC rocprofiler-sdk-roctx::rocprofiler-sdk-roctx)
-    target_compile_definitions(strix_model PUBLIC STRIX_ROCTX=1)
+    target_link_libraries(strix_model_base PUBLIC rocprofiler-sdk-roctx::rocprofiler-sdk-roctx)
+    target_compile_definitions(strix_model_base PUBLIC STRIX_ROCTX=1)
 endif()
 
 
@@ -318,10 +324,18 @@ target_include_directories(strix_webp SYSTEM PUBLIC "${CMAKE_SOURCE_DIR}/third_p
 set_target_properties(strix_webp PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 target_compile_options(strix_webp PRIVATE -O2 -w)  # third-party code kept unmodified, warnings included
 
-# The server on the real model (HIP runtime via strix_model).
-add_library(strix_serve_model STATIC serve/qwen_session_backend.cpp serve/mistral5_backend.cpp
-                 serve/gen_backend_impl.cpp serve/video_backend_impl.cpp)
-target_link_libraries(strix_serve_model PUBLIC strix_serve strix_model)
+# The server roles, split so each binary links only its own backends (and their kernels):
+#   faf_server  = chat/LLM   -> strix_serve_model_llm  + strix_model_llm
+#   faf_image   = txt2img    -> strix_serve_image      + strix_model_image
+#   faf_video   = txt2vid    -> strix_serve_video      + strix_model_video
+add_library(strix_serve_model_llm STATIC serve/qwen_session_backend.cpp serve/mistral5_backend.cpp)
+target_link_libraries(strix_serve_model_llm PUBLIC strix_serve strix_model_llm)
+add_library(strix_serve_image STATIC serve/gen_backend_impl.cpp)
+target_link_libraries(strix_serve_image PUBLIC strix_serve strix_model_image)
+add_library(strix_serve_video STATIC serve/video_backend_impl.cpp)
+target_link_libraries(strix_serve_video PUBLIC strix_serve strix_model_video)
+add_library(strix_serve_model INTERFACE)
+target_link_libraries(strix_serve_model INTERFACE strix_serve_model_llm strix_serve_image strix_serve_video)
 
 
 # Streamed tool calls against the buffered parser, host only (no model, no GPU; the model's tokenizer.json):
@@ -359,7 +373,9 @@ strix_add_exe(test_responses_api strix_serve)
 target_include_directories(test_responses_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
 strix_add_exe(test_messages_api strix_serve)
 target_include_directories(test_messages_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
-strix_add_exe(fastasfuck_server strix_serve_model)
+strix_add_exe(faf_server strix_serve_model_llm)
+strix_add_exe(faf_image strix_serve_image)
+strix_add_exe(faf_video strix_serve_video)
 strix_add_exe(test_split_invariance strix_serve_model)
 strix_add_exe(test_vision_batchable_edge_cases strix_serve_model)
 strix_add_exe(eval_ppl_kld strix_serve_model)
@@ -386,7 +402,7 @@ strix_add_exe(dump_wan_unipc strix_formats)
 # End-to-end txt2img: tokenizer -> text encoder -> DiT denoise loop -> VAE decode -> PNG.
 strix_add_exe(gen_qwen_image strix_serve strix_model)
 strix_add_exe(test_gen_backend strix_serve_model)
-strix_add_exe(test_wan_video_backend strix_serve_model)
+strix_add_exe(test_wan_video_backend strix_serve_video)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_ngram_cache strix_model strix_formats strix_runtime)

@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -327,7 +328,7 @@ struct HttpServer::ResponsesPrep {
     std::shared_ptr<json::Value> tools = std::make_shared<json::Value>();
 };
 
-HttpServer::HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg)
+HttpServer::HttpServer(Engine *engine, const Tokenizer *tok, ServerConfig cfg)
     : engine_(engine), tok_(tok), cfg_(std::move(cfg)), started_(unix_now()), svr_(std::make_unique<httplib::Server>()) {
     STRIX_CHECK(cfg_.port >= 0 && cfg_.port <= 65535, "HttpServer: port ", cfg_.port);
     STRIX_CHECK(cfg_.keepalive_s > 0, "HttpServer: keepalive_s ", cfg_.keepalive_s);
@@ -450,7 +451,7 @@ std::vector<int32_t> HttpServer::responses_vision(GenerationRequest &gen, Respon
         collect(ResponsesInputItem::Kind::Message);
     }
     if (prev_images.empty() && new_images.empty())
-        return build_responses_prompt(rr, response_store_, tok_, is_continuation, prefix_len);
+        return build_responses_prompt(rr, response_store_, *tok_, is_continuation, prefix_len);
     if (cfg_.vision == nullptr)
         throw ApiError(400, "image parts need the server's vision tower (config vision)", "input");
     // What the store keeps for the next turn: every image's bytes, the stored ones first (stream order),
@@ -486,14 +487,14 @@ std::vector<int32_t> HttpServer::responses_vision(GenerationRequest &gen, Respon
     std::vector<int64_t> new_counts(counts.end() - n_new, counts.end());  // cold: prev is empty, so all of them
     std::vector<std::pair<int64_t, int64_t>> new_hw(hw_toks.end() - n_new, hw_toks.end());
     std::vector<int32_t> prompt = build_responses_prompt(
-        rr, response_store_, tok_, is_continuation, prefix_len, cfg_.vision->image_token_id, new_counts,
+        rr, response_store_, *tok_, is_continuation, prefix_len, cfg_.vision->image_token_id, new_counts,
         cfg_.vision->image_break_token_id, cfg_.vision->image_end_token_id, new_hw);
     int64_t decoded = 0;
     for (const vision::ServedImage &im : served) decoded += !im.prefill.pixel_values.empty();
     vision::VisionPromptPlan plan;
     try {
         plan = vision::plan_vision_prompt(prompt, served, cfg_.vision->cfg, cfg_.vision->image_token_id,
-                                          engine_.backend().max_positions(), cfg_.vision->image_break_token_id,
+                                          engine_->backend().max_positions(), cfg_.vision->image_break_token_id,
                                           cfg_.vision->image_end_token_id);
     } catch (const std::exception &e) {
         throw ApiError(400, e.what(), "input");
@@ -513,7 +514,7 @@ void HttpServer::attach_vision_plan(GenerationRequest &gen, std::vector<vision::
     gen.prefill_images.clear();
     for (vision::ServedImage &im : served)
         gen.prefill_images.push_back(PrefillImage{std::move(im.prefill), im.row_start, im.rows});
-    const int64_t max_block = engine_.backend().max_chunk();
+    const int64_t max_block = engine_->backend().max_chunk();
     for (const PrefillImage &im : gen.prefill_images)
         if (im.rows > max_block)
             throw ApiError(400,
@@ -531,7 +532,7 @@ void HttpServer::prepare_responses(const json::Value &body, const char *method, 
     rr = parse_responses_request(body, cfg_.defaults, cfg_.vision != nullptr, cfg_.chat_template);
     if (!cfg_.thinking_default && !rr.template_options.enable_thinking.has_value())
         rr.template_options.enable_thinking = false;
-    gen.logit_bias = checked_logit_bias(rr.logit_bias, tok_.size());
+    gen.logit_bias = checked_logit_bias(rr.logit_bias, tok_->size());
     gen.prompt = responses_vision(gen, rr, p.is_continuation, p.prefix_len, p.session_images);
     p.prompt_ids = gen.prompt;
     const bool has_tools = rr.tools.is_array() && !rr.tools.as_array("tools").empty();
@@ -553,7 +554,7 @@ void HttpServer::prepare_responses(const json::Value &body, const char *method, 
                     throw ApiError(400, "named tool '" + rr.tool_choice_name + "' was not found in 'tools'",
                                    "tool_choice");
             }
-            gen.force_tool_prefix = encode_force_tool_prefix(tok_, rr.tool_choice_name);
+            gen.force_tool_prefix = encode_force_tool_prefix(*tok_, rr.tool_choice_name);
         }
         if (rr.text_format != ResponsesRequest::TextFormat::Text)
             gen.grammar = compile_format_grammar(grammars_, rr.text_format == ResponsesRequest::TextFormat::JsonObject,
@@ -565,17 +566,17 @@ void HttpServer::prepare_responses(const json::Value &body, const char *method, 
     gen.id = id;
     gen.parallel_tool_calls = rr.parallel_tool_calls;
     if (!rr.generate) {
-        if ((int64_t)gen.prompt.size() > engine_.capacity()) {
+        if ((int64_t)gen.prompt.size() > engine_->capacity()) {
             throw ApiError(400, "prompt length (" + std::to_string(gen.prompt.size()) +
                                     " tokens) exceeds model context capacity (" +
-                                    std::to_string(engine_.capacity()) + ")",
+                                    std::to_string(engine_->capacity()) + ")",
                            "input");
         }
         gen.prefill_only = true;
         gen.max_tokens = 0;
     } else {
         bool clamped = false;
-        gen.max_tokens = clamp_max_tokens(rr.max_output_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
+        gen.max_tokens = clamp_max_tokens(rr.max_output_tokens, (int64_t)gen.prompt.size(), engine_->capacity(), clamped);
     }
 
     const bool thinking = !(rr.template_options.enable_thinking.has_value() && !*rr.template_options.enable_thinking);
@@ -648,7 +649,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
     bool &thinking_skipped = p.thinking_skipped, &thinking_defaulted_off = p.thinking_defaulted_off, &clamped = p.clamped;
     std::string &format_row = p.format_row, &vision_note = p.vision_note;
     cr = parse_chat_request(body, cfg_.defaults, /*vision_enabled=*/cfg_.vision != nullptr, cfg_.chat_template);
-    gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_.size());
+    gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_->size());
     // The server's thinking default (config `thinking`) for a request that doesn't say either way.
     if (!cfg_.thinking_default && !cr.template_options.enable_thinking.has_value() && !thinking_requested(cr)) {
         cr.template_options.enable_thinking = false;
@@ -676,8 +677,8 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
     } catch (const Error &e) {
         throw ApiError(400, e.what(), "messages");
     }
-    gen.prompt = tok_.encode(prompt, plain_spans);
-    gen.suffix_lookup_tokens = collect_suffix_lookup_tokens(cr.messages, tok_);
+    gen.prompt = tok_->encode(prompt, plain_spans);
+    gen.suffix_lookup_tokens = collect_suffix_lookup_tokens(cr.messages, *tok_);
     // A user message last (not a tool result): the disk cache keeps this turn as a checkpoint.
     if (cr.messages.is_array() && !cr.messages.as_array("messages").empty()) {
         const json::Value &last = cr.messages.as_array("messages").back();
@@ -689,7 +690,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
         gen.one_shot = cr.messages.as_array("messages").size() == 1 &&
                        (cr.tools.is_null() || (cr.tools.is_array() && cr.tools.as_array("tools").empty()));
     }
-    gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
+    gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_->capacity(), clamped);
     // No room to think (max_tokens <= the answer room, no budget asked): render without the think block.
     if (thinking_left_out(cr, gen.max_tokens)) {
         cr.template_options.enable_thinking = false;
@@ -700,9 +701,9 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
         } catch (const Error &e) {
             throw ApiError(400, e.what(), "messages");
         }
-        gen.prompt = tok_.encode(prompt, plain_spans);
-        gen.suffix_lookup_tokens = collect_suffix_lookup_tokens(cr.messages, tok_);
-        gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
+        gen.prompt = tok_->encode(prompt, plain_spans);
+        gen.suffix_lookup_tokens = collect_suffix_lookup_tokens(cr.messages, *tok_);
+        gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_->capacity(), clamped);
     }
     if (vision) {
         // The image pipeline: decode + resize + pack on this thread for every image the server hasn't
@@ -745,7 +746,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
             }
             vision::VisionPromptPlan plan =
                 vision::plan_vision_prompt(gen.prompt, images, cfg_.vision->cfg, cfg_.vision->image_token_id,
-                                           engine_.backend().max_positions(), cfg_.vision->image_break_token_id,
+                                           engine_->backend().max_positions(), cfg_.vision->image_break_token_id,
                                            cfg_.vision->image_end_token_id);
             attach_vision_plan(gen, images, plan, "messages");
             if (pre_tokens != (int64_t)gen.prompt.size())
@@ -757,7 +758,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
                               std::to_string((long long)pre_tokens) + " -> " +
                               std::to_string((long long)gen.prompt.size()) + " tokens, rope positions to " +
                               std::to_string((long long)plan.rope_positions_reached) + ")";
-            gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(),
+            gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_->capacity(),
                                               clamped);
         } catch (const Error &e) {
             throw ApiError(400, e.what(), "messages");
@@ -801,7 +802,7 @@ void HttpServer::fill_chat_generation(const httplib::Request &req, int64_t id, C
     gen.top_logprobs = cr.top_logprobs;
     gen.parallel_tool_calls = cr.parallel_tool_calls;
     if (cr.tool_choice_required)
-        gen.force_tool_prefix = encode_force_tool_prefix(tok_, cr.tool_choice_name);
+        gen.force_tool_prefix = encode_force_tool_prefix(*tok_, cr.tool_choice_name);
     gen.sampling = cr.sampling;
     p.tools = std::make_shared<json::Value>(cr.tools);  // outlives the request inside the engine
     gen.parser.thinking = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
@@ -844,7 +845,7 @@ static std::string base64_encode(const uint8_t *data, size_t n) {
 }
 
 void HttpServer::routes() {
-    svr_->Post("/v1/chat/completions", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/chat/completions", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         ChatPrep p;
         try {
@@ -866,14 +867,14 @@ void HttpServer::routes() {
         const bool thinking_on = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
         const ResponseMeta meta{random_id("chatcmpl-"), cfg_.model_id, unix_now(),
                                 thinking_skipped ? "skipped" : thinking_on ? "on" : "off",
-                                fingerprint_of(engine_.backend().state_fingerprint())};
+                                fingerprint_of(engine_->backend().state_fingerprint())};
         try {
             for (int ci = 0; ci < cr.n; ++ci) {
                 GenerationRequest g = gen;
                 g.sampling.seed = cr.seeded ? (cr.sampling.seed + (uint64_t)ci) : std::random_device{}();
                 g.parser.id_seed = std::random_device{}();
                 set_job_fields(g, (size_t)ci, (size_t)cr.n);
-                engine_.submit(std::move(g), sinks[(size_t)ci]);
+                engine_->submit(std::move(g), sinks[(size_t)ci]);
             }
         } catch (const std::exception &e) {
             for (auto &s : sinks) s->cancel();
@@ -905,7 +906,7 @@ void HttpServer::routes() {
                     agg.decode_ms += done.decode_ms;
                 }
             }
-            res.set_content(completion_body_multi(meta, choices, agg, clamped, cr.logprobs, &tok_), "application/json");
+            res.set_content(completion_body_multi(meta, choices, agg, clamped, cr.logprobs, tok_), "application/json");
             return;
         }
 
@@ -969,7 +970,7 @@ void HttpServer::routes() {
                             else if (e.kind == OutputEvent::Kind::Content) {
                                 d.set("content", json::Value::string(e.text));
                                 if (has_lp && !e.logprobs.empty()) {
-                                    lp_json = chat_logprobs_json(e.logprobs, tok_);
+                                    lp_json = chat_logprobs_json(e.logprobs, *tok_);
                                     attach_lp = true;
                                 }
                             } else {
@@ -1032,7 +1033,7 @@ void HttpServer::routes() {
     // (serve/anthropic_api.hpp) and prepared as the chat route's, the engine's events translated back - one message,
     // or the event stream: headers and message_start right away, a ping on every keep-alive tick and prefill step,
     // message_delta + message_stop at the end (an error event when the engine fails).
-    svr_->Post("/v1/messages", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/messages", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         ChatPrep p;
         try {
@@ -1049,7 +1050,7 @@ void HttpServer::routes() {
         const auto prompt_tokens = (int64_t)p.gen.prompt.size();
         auto sink = std::make_shared<QueueSink>();
         try {
-            engine_.submit(std::move(p.gen), sink);
+            engine_->submit(std::move(p.gen), sink);
         } catch (const std::exception &e) {  // the engine stopping or its GPU failed: nothing runs until a restart
             sink->cancel();
             log_error(id, req, 500, e.what());
@@ -1111,7 +1112,7 @@ void HttpServer::routes() {
 
     // The prompt's size for an Anthropic body: /v1/messages' preparation, nothing sent to the engine. A prompt past
     // the context is still counted (the count is what was asked; /v1/messages refuses it).
-    svr_->Post("/v1/messages/count_tokens", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/messages/count_tokens", [this](const httplib::Request &req, httplib::Response &res) {
         ChatPrep p;
         try {
             json::Value body;
@@ -1136,7 +1137,7 @@ void HttpServer::routes() {
     });
 
     // OpenAI Responses API: stateful / incremental responses route
-    svr_->Post("/v1/responses", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/responses", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         const std::string resp_id = "resp_" + random_id("");
         const int64_t created_at = unix_now();
@@ -1196,7 +1197,7 @@ void HttpServer::routes() {
 
         auto sink = std::make_shared<QueueSink>();
         try {
-            engine_.submit(std::move(gen), sink);
+            engine_->submit(std::move(gen), sink);
         } catch (const Error &e) {
             log_error(id, req, 503, e.what());
             return send_error(res, 503, e.what(), "server_error");
@@ -1305,7 +1306,7 @@ void HttpServer::routes() {
         });
     });
 
-    svr_->Get(R"(/v1/responses/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Get(R"(/v1/responses/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         const std::string rid = req.matches[1];
         auto sr = response_store_.get(rid);
         if (!sr || sr->response_json.empty()) {
@@ -1315,7 +1316,7 @@ void HttpServer::routes() {
         res.set_content(sr->response_json, "application/json");
     });
 
-    svr_->Delete(R"(/v1/responses/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Delete(R"(/v1/responses/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         const std::string rid = req.matches[1];
         if (!response_store_.erase(rid)) {
             return send_error(res, 404, "Response '" + rid + "' not found", "invalid_request_error", "response_id",
@@ -1482,7 +1483,7 @@ void HttpServer::routes() {
             }
 
             try {
-                engine_.submit(std::move(gen), sink);
+                engine_->submit(std::move(gen), sink);
             } catch (const Error &e) {
                 {
                     std::lock_guard<std::mutex> lk(state->mu);
@@ -1559,7 +1560,7 @@ void HttpServer::routes() {
         state->stop_worker();
     });
 
-    svr_->Post("/tokenize", [this](const httplib::Request &req, httplib::Response &res) {
+    if (tok_) svr_->Post("/tokenize", [this](const httplib::Request &req, httplib::Response &res) {
         try {
             json::Value body = json::Value::parse(req.body);
             if (!body.is_object()) throw ApiError(400, "request body must be a JSON object");
@@ -1576,8 +1577,8 @@ void HttpServer::routes() {
             }
             const std::string &s = c->as_string("content");
             std::vector<int32_t> ids;
-            if (parse_special) ids = tok_.encode(s);
-            else ids = tok_.encode(s, {{0, s.size()}});
+            if (parse_special) ids = tok_->encode(s);
+            else ids = tok_->encode(s, {{0, s.size()}});
             json::Value arr = json::Value::array();
             for (int32_t tid : ids) arr.push(json::Value::integer(tid));
             json::Value out = json::Value::object();
@@ -1596,7 +1597,7 @@ void HttpServer::routes() {
         }
     });
 
-    svr_->Post("/detokenize", [this](const httplib::Request &req, httplib::Response &res) {
+    if (tok_) svr_->Post("/detokenize", [this](const httplib::Request &req, httplib::Response &res) {
         try {
             json::Value body = json::Value::parse(req.body);
             if (!body.is_object()) throw ApiError(400, "request body must be a JSON object");
@@ -1607,12 +1608,12 @@ void HttpServer::routes() {
             for (const json::Value &el : t->as_array("tokens")) {
                 if (!el.is_int()) throw ApiError(400, "'tokens' elements must be integers", "tokens");
                 const int64_t id = el.as_int("tokens");
-                if (id < 0 || id >= tok_.size())
+                if (id < 0 || id >= tok_->size())
                     throw ApiError(400, "token id " + std::to_string(id) + " out of range", "tokens");
                 ids.push_back((int32_t)id);
             }
             json::Value out = json::Value::object();
-            out.set("content", json::Value::string(unicode::replace_invalid_utf8(tok_.decode(ids))));
+            out.set("content", json::Value::string(unicode::replace_invalid_utf8(tok_->decode(ids))));
             res.set_content(out.dump(), "application/json");
         } catch (const ApiError &e) {
             log_error(0, req, e.status, e.what());
@@ -1628,7 +1629,7 @@ void HttpServer::routes() {
 
     // Legacy completions: the raw prompt as is - no chat template, no
     // thinking or tool parsing; the same engine, queue, prefix reuse and prompt cache as chat.
-    svr_->Post("/v1/completions", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/completions", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         CompletionRequest cr;
         GenerationRequest base_gen;
@@ -1638,16 +1639,16 @@ void HttpServer::routes() {
         std::vector<std::string> echo_texts;
         try {
             cr = parse_completion_request(parse_json_body(req.body), cfg_.defaults);
-            base_gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_.size());
+            base_gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_->size());
             encoded_prompts.reserve(cr.prompts.size());
             max_tokens_per_prompt.reserve(cr.prompts.size());
             echo_texts.reserve(cr.prompts.size());
             int32_t fim_pre = -1, fim_suf = -1, fim_mid = -1;
             if (!cr.suffix.empty()) {
                 try {
-                    fim_pre = tok_.id_of("<|fim_prefix|>");
-                    fim_suf = tok_.id_of("<|fim_suffix|>");
-                    fim_mid = tok_.id_of("<|fim_middle|>");
+                    fim_pre = tok_->id_of("<|fim_prefix|>");
+                    fim_suf = tok_->id_of("<|fim_suffix|>");
+                    fim_mid = tok_->id_of("<|fim_middle|>");
                 } catch (const Error &) {
                     throw ApiError(400, "'suffix' (fill-in-the-middle) is not supported by this model's tokenizer",
                                    "suffix");
@@ -1657,14 +1658,14 @@ void HttpServer::routes() {
                 std::vector<int32_t> pids;
                 if (cp.is_tokens) {
                     for (int32_t tid : cp.tokens)
-                        if (tid < 0 || tid >= tok_.size())
+                        if (tid < 0 || tid >= tok_->size())
                             throw ApiError(400, "token id " + std::to_string(tid) + " out of range", "prompt");
                     pids = cp.tokens;
-                    echo_texts.push_back(cr.echo ? unicode::replace_invalid_utf8(tok_.decode(pids)) : std::string());
+                    echo_texts.push_back(cr.echo ? unicode::replace_invalid_utf8(tok_->decode(pids)) : std::string());
                 } else if (!cr.suffix.empty()) {
                     try {
-                        std::vector<int32_t> p_toks = tok_.encode(cp.text);
-                        std::vector<int32_t> s_toks = tok_.encode(cr.suffix);
+                        std::vector<int32_t> p_toks = tok_->encode(cp.text);
+                        std::vector<int32_t> s_toks = tok_->encode(cr.suffix);
                         pids.push_back(fim_pre);
                         pids.insert(pids.end(), p_toks.begin(), p_toks.end());
                         pids.push_back(fim_suf);
@@ -1676,7 +1677,7 @@ void HttpServer::routes() {
                     echo_texts.push_back(cr.echo ? cp.text : std::string());
                 } else {
                     try {
-                        pids = tok_.encode(cp.text);
+                        pids = tok_->encode(cp.text);
                     } catch (const Error &e) {
                         throw ApiError(400, e.what(), "prompt");
                     }
@@ -1684,7 +1685,7 @@ void HttpServer::routes() {
                 }
                 bool pc = false;
                 max_tokens_per_prompt.push_back(
-                    clamp_max_tokens(cr.max_tokens, (int64_t)pids.size(), engine_.capacity(), pc));
+                    clamp_max_tokens(cr.max_tokens, (int64_t)pids.size(), engine_->capacity(), pc));
                 clamped = clamped || pc;
                 encoded_prompts.push_back(std::move(pids));
             }
@@ -1727,7 +1728,7 @@ void HttpServer::routes() {
         std::vector<std::shared_ptr<QueueSink>> sinks(total_jobs);
         for (size_t ji = 0; ji < total_jobs; ++ji) sinks[ji] = std::make_shared<QueueSink>();
         const ResponseMeta meta{random_id("cmpl-"), cfg_.model_id, unix_now(), "",
-                                fingerprint_of(engine_.backend().state_fingerprint())};
+                                fingerprint_of(engine_->backend().state_fingerprint())};
         try {
             for (size_t pi = 0; pi < encoded_prompts.size(); ++pi) {
                 for (int ci = 0; ci < k_per; ++ci) {
@@ -1739,7 +1740,7 @@ void HttpServer::routes() {
                     g.parser.id_seed = std::random_device{}();
                     set_start_fields(g, req.method.c_str(), req.path, cr.stream, g.max_tokens, cr.sampling.temperature);
                     set_job_fields(g, pi * (size_t)k_per + (size_t)ci, total_jobs);
-                    engine_.submit(std::move(g), sinks[pi * (size_t)k_per + (size_t)ci]);
+                    engine_->submit(std::move(g), sinks[pi * (size_t)k_per + (size_t)ci]);
                 }
             }
         } catch (const std::exception &e) {
@@ -1820,7 +1821,7 @@ void HttpServer::routes() {
                     final_choices.push_back(std::move(cands[(size_t)ci].res));
                 }
             }
-            res.set_content(text_completion_body_multi(meta, final_choices, agg, clamped, cr.logprobs.has_value(), &tok_),
+            res.set_content(text_completion_body_multi(meta, final_choices, agg, clamped, cr.logprobs.has_value(), tok_),
                             "application/json");
             return;
         }
@@ -1870,7 +1871,7 @@ void HttpServer::routes() {
                                 json::Value lp_json;
                                 bool attach_lp = false;
                                 if (has_lp && !e.logprobs.empty()) {
-                                    lp_json = text_logprobs_json(e.logprobs, tok_, text_offset);
+                                    lp_json = text_logprobs_json(e.logprobs, *tok_, text_offset);
                                     attach_lp = true;
                                 }
                                 if (!frame("data: " +
@@ -1922,7 +1923,7 @@ void HttpServer::routes() {
         });
     });
 
-    svr_->Get("/v1/models", [this](const httplib::Request &, httplib::Response &res) {
+    if (engine_) svr_->Get("/v1/models", [this](const httplib::Request &, httplib::Response &res) {
         json::Value data = json::Value::array();
         auto add_model = [&](const std::string &id) {
             json::Value m = json::Value::object();
@@ -1930,7 +1931,7 @@ void HttpServer::routes() {
             m.set("object", json::Value::string("model"));
             m.set("created", json::Value::integer(started_));
             m.set("owned_by", json::Value::string("fastasfuck"));
-            m.set("context_length", json::Value::integer(engine_.capacity()));
+            m.set("context_length", json::Value::integer(engine_->capacity()));
             data.push(std::move(m));
         };
         add_model(cfg_.model_id);
@@ -1954,14 +1955,14 @@ void HttpServer::routes() {
         res.set_content(b.dump(), "application/json");
     });
 
-    svr_->Get(R"(/v1/models/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Get(R"(/v1/models/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         const std::string model_id = req.matches[1];
         json::Value m = json::Value::object();
         m.set("id", json::Value::string(model_id));
         m.set("object", json::Value::string("model"));
         m.set("created", json::Value::integer(started_));
         m.set("owned_by", json::Value::string("fastasfuck"));
-        m.set("context_length", json::Value::integer(engine_.capacity()));
+        m.set("context_length", json::Value::integer(engine_->capacity()));
         res.set_content(m.dump(), "application/json");
     });
 
@@ -2033,6 +2034,9 @@ void HttpServer::routes() {
         r.prompt = pv->as_string("prompt");
         if (const json::Value *v = body.find("negative_prompt")) r.negative_prompt = v->as_string("negative_prompt");
         if (const json::Value *v = body.find("guidance_scale")) r.guidance_scale = v->as_double("guidance_scale");
+        if (!std::isfinite(r.guidance_scale) || r.guidance_scale < 1.0)
+            return send_error(res, 400, "'guidance_scale' must be finite and >= 1", "invalid_request_error",
+                              "guidance_scale");
         if (const json::Value *v = body.find("width")) r.width = (int)v->as_int("width");
         if (const json::Value *v = body.find("height")) r.height = (int)v->as_int("height");
         if (const json::Value *v = body.find("num_frames")) r.num_frames = (int)v->as_int("num_frames");
@@ -2091,32 +2095,25 @@ void HttpServer::routes() {
     });
 
     svr_->Get("/health", [this](const httplib::Request &, httplib::Response &res) {
-        const EngineStats s = engine_.stats();
-        const std::string fatal = engine_.fatal_error();
         json::Value b = json::Value::object();
+        b.set("status", json::Value::string("ok"));
+        b.set("model", json::Value::string(cfg_.model_id));
+        if (engine_) {
+        const EngineStats s = engine_->stats();
+        const std::string fatal = engine_->fatal_error();
         // After a GpuFatalError: 503 and the error, until the process exits (fastasfuck_server) or forever (no on_fatal).
         if (!fatal.empty()) res.status = 503;
         // Health status ("ok" or "error" on fatal GPU failure) and "degraded" if startup adapted low-memory settings.
         b.set("status", json::Value::string(!fatal.empty() ? "error" : "ok"));
         if (!fatal.empty()) b.set("error", json::Value::string(fatal));
-        if (!engine_.degraded().empty()) b.set("degraded", json::Value::string(engine_.degraded()));
+        if (!engine_->degraded().empty()) b.set("degraded", json::Value::string(engine_->degraded()));
         b.set("model", json::Value::string(cfg_.model_id));
-        b.set("backend", json::Value::string(engine_.backend().describe()));
+        b.set("backend", json::Value::string(engine_->backend().describe()));
         // Vision capability reported by the loaded engine.
         json::Value vis = json::Value::object();
-        vis.set("enabled", json::Value::boolean(engine_.backend().has_vision()));
+        vis.set("enabled", json::Value::boolean(engine_->backend().has_vision()));
         b.set("vision", std::move(vis));
-        // Image generation capability (the "image.txt2img" role backend), if configured.
-        json::Value gen = json::Value::object();
-        gen.set("enabled", json::Value::boolean(cfg_.gen != nullptr));
-        if (cfg_.gen) gen.set("backend", json::Value::string(cfg_.gen->describe()));
-        b.set("image_gen", std::move(gen));
-        // Video generation capability (the "video.txt2vid" role backend), if configured.
-        json::Value vid = json::Value::object();
-        vid.set("enabled", json::Value::boolean(cfg_.video != nullptr));
-        if (cfg_.video) vid.set("backend", json::Value::string(cfg_.video->describe()));
-        b.set("video_gen", std::move(vid));
-        b.set("context_length", json::Value::integer(engine_.capacity()));
+        b.set("context_length", json::Value::integer(engine_->capacity()));
         b.set("busy", json::Value::boolean(s.busy != 0));
         b.set("queued", json::Value::integer(s.queued));
         b.set("idle_seconds", json::Value::number(s.idle_seconds));
@@ -2133,11 +2130,21 @@ void HttpServer::routes() {
             per.push(std::move(o));
         }
         b.set("slot_states", std::move(per));
+        }
+        // Role capabilities (present even with no chat engine: the image/video role servers).
+        json::Value gen = json::Value::object();
+        gen.set("enabled", json::Value::boolean(cfg_.gen != nullptr));
+        if (cfg_.gen) gen.set("backend", json::Value::string(cfg_.gen->describe()));
+        b.set("image_gen", std::move(gen));
+        json::Value vid = json::Value::object();
+        vid.set("enabled", json::Value::boolean(cfg_.video != nullptr));
+        if (cfg_.video) vid.set("backend", json::Value::string(cfg_.video->describe()));
+        b.set("video_gen", std::move(vid));
         res.set_content(b.dump(), "application/json");
     });
 
-    svr_->Get("/cache", [this](const httplib::Request &, httplib::Response &res) {
-        const EngineStats s = engine_.stats();
+    if (engine_) svr_->Get("/cache", [this](const httplib::Request &, httplib::Response &res) {
+        const EngineStats s = engine_->stats();
         json::Value b = json::Value::object();
         int64_t resume_hits = 0;  // everything but a cold prefill
         for (int i = 0; i < kResumeCold; ++i) resume_hits += s.resume_by[i];
@@ -2150,7 +2157,7 @@ void HttpServer::routes() {
         b.set("snapshot_pos", std::move(snaps));
         b.set("ram_hits", json::Value::integer(s.resume_by[kResumeRam]));
         b.set("disk_hits", json::Value::integer(s.resume_by[kResumeDisk]));
-        if (const PromptCache *pc = engine_.prompt_cache()) {
+        if (const PromptCache *pc = engine_->prompt_cache()) {
             const PromptCacheStats d = pc->stats();
             json::Value disk = json::Value::object();
             disk.set("dir", json::Value::string(pc->dir()));
@@ -2187,46 +2194,46 @@ void HttpServer::routes() {
     });
 
     auto handle_set_mtp = [this](const httplib::Request &req, httplib::Response &res) {
-        if (req.has_param("margin")) engine_.set_mtp_margin(std::stof(req.get_param_value("margin")));
+        if (req.has_param("margin")) engine_->set_mtp_margin(std::stof(req.get_param_value("margin")));
         if (req.has_param("draft")) {
             // Clamp to the platform's 1..kMaxK (matching the config's own 1..15): the LUT indexes steps up to
             // kMaxK - 1, and a larger value would alias every deeper step onto the last cell.
             const long long d = std::stoll(req.get_param_value("draft"));
-            engine_.set_mtp_draft(std::clamp<long long>(d, 1, OnlineMtpLut::kMaxK));
+            engine_->set_mtp_draft(std::clamp<long long>(d, 1, OnlineMtpLut::kMaxK));
         }
         if (req.has_param("escalating_margin")) {
             const std::string v = req.get_param_value("escalating_margin");
-            engine_.set_mtp_escalating_margin(v == "1" || v == "on" || v == "true");
+            engine_->set_mtp_escalating_margin(v == "1" || v == "on" || v == "true");
         }
-        if (req.has_param("margin_slope")) engine_.set_mtp_margin_slope(std::stof(req.get_param_value("margin_slope")));
-        if (req.has_param("gate_rule")) engine_.set_mtp_gate_rule(req.get_param_value("gate_rule"));
-        if (req.has_param("sampled_gate")) engine_.set_sampled_gate(req.get_param_value("sampled_gate"));
-        if (req.has_param("lut_mode")) engine_.set_mtp_lut_mode(req.get_param_value("lut_mode"));
-        if (req.has_param("speculative")) engine_.set_mtp_speculative(req.get_param_value("speculative"));
-        if (req.has_param("lut_step_penalty")) engine_.set_mtp_lut_step_penalty(std::stof(req.get_param_value("lut_step_penalty")));
-        if (req.has_param("ema_decay")) engine_.set_mtp_ema_decay(std::stof(req.get_param_value("ema_decay")));
+        if (req.has_param("margin_slope")) engine_->set_mtp_margin_slope(std::stof(req.get_param_value("margin_slope")));
+        if (req.has_param("gate_rule")) engine_->set_mtp_gate_rule(req.get_param_value("gate_rule"));
+        if (req.has_param("sampled_gate")) engine_->set_sampled_gate(req.get_param_value("sampled_gate"));
+        if (req.has_param("lut_mode")) engine_->set_mtp_lut_mode(req.get_param_value("lut_mode"));
+        if (req.has_param("speculative")) engine_->set_mtp_speculative(req.get_param_value("speculative"));
+        if (req.has_param("lut_step_penalty")) engine_->set_mtp_lut_step_penalty(std::stof(req.get_param_value("lut_step_penalty")));
+        if (req.has_param("ema_decay")) engine_->set_mtp_ema_decay(std::stof(req.get_param_value("ema_decay")));
         json::Value b = json::Value::object();
         b.set("status", json::Value::string("ok"));
-        b.set("mtp_margin", json::Value::number(engine_.mtp_margin()));
-        b.set("mtp_draft", json::Value::integer(engine_.mtp_draft()));
-        b.set("mtp_escalating_margin", json::Value::boolean(engine_.mtp_escalating_margin()));
-        b.set("mtp_margin_slope", json::Value::number(engine_.mtp_margin_slope()));
-        b.set("mtp_gate_rule", json::Value::string(engine_.mtp_gate_rule_str()));
-        b.set("sampled_gate", json::Value::string(engine_.sampled_gate_str()));
-        b.set("mtp_lut_mode", json::Value::string(engine_.mtp_lut_mode_str()));
-        b.set("mtp_speculative", json::Value::string(engine_.mtp_speculative_str()));
-        b.set("mtp_lut_step_penalty", json::Value::number(engine_.mtp_lut_step_penalty()));
-        b.set("mtp_ema_decay", json::Value::number(engine_.mtp_ema_decay()));
+        b.set("mtp_margin", json::Value::number(engine_->mtp_margin()));
+        b.set("mtp_draft", json::Value::integer(engine_->mtp_draft()));
+        b.set("mtp_escalating_margin", json::Value::boolean(engine_->mtp_escalating_margin()));
+        b.set("mtp_margin_slope", json::Value::number(engine_->mtp_margin_slope()));
+        b.set("mtp_gate_rule", json::Value::string(engine_->mtp_gate_rule_str()));
+        b.set("sampled_gate", json::Value::string(engine_->sampled_gate_str()));
+        b.set("mtp_lut_mode", json::Value::string(engine_->mtp_lut_mode_str()));
+        b.set("mtp_speculative", json::Value::string(engine_->mtp_speculative_str()));
+        b.set("mtp_lut_step_penalty", json::Value::number(engine_->mtp_lut_step_penalty()));
+        b.set("mtp_ema_decay", json::Value::number(engine_->mtp_ema_decay()));
         res.set_content(b.dump(), "application/json");
     };
-    svr_->Get("/set_mtp", handle_set_mtp);
-    svr_->Post("/set_mtp", handle_set_mtp);
+    if (engine_) svr_->Get("/set_mtp", handle_set_mtp);
+    if (engine_) svr_->Post("/set_mtp", handle_set_mtp);
 
-    svr_->Get("/hw_stats", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Get("/hw_stats", [this](const httplib::Request &req, httplib::Response &res) {
         if (req.has_param("reset")) {
-            engine_.reset_hw_latency_stats();
+            engine_->reset_hw_latency_stats();
         }
-        const Engine::HwLatencyReport rep = engine_.hw_latency_report();
+        const Engine::HwLatencyReport rep = engine_->hw_latency_report();
         json::Value b = json::Value::object();
         b.set("draft_ms", json::Value::number(rep.draft_ms));
         b.set("draft_count", json::Value::integer((int64_t)rep.draft_count));
@@ -2241,8 +2248,8 @@ void HttpServer::routes() {
         res.set_content(b.dump(), "application/json");
     });
 
-    svr_->Get("/metrics", [this](const httplib::Request &, httplib::Response &res) {
-        const EngineStats s = engine_.stats();
+    if (engine_) svr_->Get("/metrics", [this](const httplib::Request &, httplib::Response &res) {
+        const EngineStats s = engine_->stats();
         std::string m;
         const auto metric = [&](const char *name, const char *type, const char *help, double v, const char *labels = "") {
             char buf[512];
@@ -2273,7 +2280,7 @@ void HttpServer::routes() {
         };
         std::vector<BackendStats> slot_bs;
         slot_bs.reserve(s.slot_stats.size());
-        for (size_t k = 0; k < s.slot_stats.size(); ++k) slot_bs.push_back(engine_.backend().backend_stats((int)k));
+        for (size_t k = 0; k < s.slot_stats.size(); ++k) slot_bs.push_back(engine_->backend().backend_stats((int)k));
 
         const auto emit_slots = [&](const char *name, const char *type, const char *help, const auto &fn) {
             if (s.slot_stats.empty()) return;
@@ -2313,7 +2320,7 @@ void HttpServer::routes() {
 
         // --- agg: the whole server as one view (every rate a ratio of sums: idle slots carry zero weight, so
         // wall_tps = agg_tps * wall_concurrency holds exactly) ---
-        const BackendStats bs = engine_.backend_stats();
+        const BackendStats bs = engine_->backend_stats();
         metric("strix_agg_requests_total", "counter", "Chat completion requests by outcome.", (double)s.requests_ok,
                "{outcome=\"ok\"}");
         sample("strix_agg_requests_total", "{outcome=\"error\"}", (double)s.requests_error);
@@ -2431,7 +2438,7 @@ void HttpServer::routes() {
         metric("strix_agg_populated_slots", "gauge", "Slots holding live state (live_tokens > 0).", (double)populated);
         metric("strix_agg_slots_total", "gauge", "Conversations served at once (total-slots).", (double)s.slots);
         metric("strix_agg_slot_capacity_tokens", "gauge", "Positions one slot's session holds.",
-               (double)engine_.capacity());
+               (double)engine_->capacity());
         metric("strix_agg_queue_depth", "gauge", "Requests waiting.", (double)s.queued);
         metric("strix_agg_idle_seconds", "gauge",
                "Seconds since the last request finished; 0 while one runs or waits. Batch clients: wait for a gap here.",
@@ -2544,7 +2551,7 @@ void HttpServer::routes() {
                ratio(s.cached_tokens, s.prompt_tokens));
         metric("strix_prompt_cache_export_seconds_total", "counter",
                "Post-turn state export time (after finish(), outside the turn).", s.export_seconds);
-        if (const PromptCache *pc = engine_.prompt_cache()) {
+        if (const PromptCache *pc = engine_->prompt_cache()) {
             const PromptCacheStats d = pc->stats();
             metric("strix_prompt_cache_ram_entries", "gauge", "Entries in RAM.", (double)d.ram_entries);
             metric("strix_prompt_cache_ram_bytes", "gauge", "Host memory held by RAM entries.", (double)d.ram_bytes);
