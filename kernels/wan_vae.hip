@@ -15,7 +15,10 @@ constexpr int64_t kWanBlock = 256;
 
 unsigned wan_grid(int64_t total) {
     const int64_t need = (total + kWanBlock - 1) / kWanBlock;
-    return (unsigned)(need < 1 ? 1 : (need > 2147483647LL ? 2147483647LL : need));
+    // Cap at 2^22 blocks: grid.x * blockDim.x must stay under 2^32 or the runtime rejects the
+    // launch (hipErrorInvalidConfiguration - hit at 704x1280 VAE scale, 24.3M blocks x 256).
+    // The grid-stride loops below cover any remainder.
+    return (unsigned)(need < 1 ? 1 : (need > (1LL << 22) ? (1LL << 22) : need));
 }
 
 // Causal unfold. E = [front_pad zeros][cache cache_T][x T]; out[t,h,w , c*kt*kh*kw + dt*kh*kw + dh*kw

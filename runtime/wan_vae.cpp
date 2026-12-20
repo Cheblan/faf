@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "runtime/wan_vae.hpp"
 
 #include "common/check.hpp"
