@@ -123,7 +123,8 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `gdn-precision` | `Text` | `half-u`, `half`, `fast`, `exact` | `half-u` | Precision for GDN linear attention recurrent gates: `half-u` (FP16 inputs with FP32 accumulator via WMMA, U-path products as F16 hi + lo), `half` (one F16 product), `fast` (one BF16 product), or `exact` (BF16 hi + lo products). |
-| `attention-precision` | `Text` | `fast`, `exact` | `fast` | Precision for QSA windowed attention softmax and dot-product kernels: `fast` (P as one BF16 term, faster execution) or `exact` (P as BF16 hi + lo products). |
+| `gdp-precision` | `Text` | `half-u`, `half`, `exact` | `half-u` | Precision for Mistral 5 prefill GDP (Householder-3) layers: `half-u` (strip-MALL chunked WY/UT WMMA with F16 hi + lo on `U`/`PU`/`K~^T U`, ~1.62x faster than `exact`), `half` (single F16 WMMA, ~1.83x faster), or `exact` (sequential FP32 scan). |
+| `attention-precision` | `Text` | `fast`, `exact` | `fast` | Precision for QSA windowed attention and Mistral 5 DSA sparse attention prefill kernels: `fast` (QSA: P as one BF16 term; DSA: `Bc=128` register-K WMMA v2) or `exact` (QSA: P as BF16 hi + lo products; DSA: v1 kernel). |
 
 ---
 
@@ -159,6 +160,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `ngram-cache-rows` | `Int` | `0` to `67108864` | `16777216` | Capacity of hot n-gram table LRU row cache in host RAM (16,777,216 rows, ~2.5 GiB on 35B / ~3.0 GiB on 125B for Q8 tables). Enables instant RAM-tier lookahead without NVMe disk latency. `0` disables row caching. |
+| `ngram-in-ram` | `OnOff` | `on`, `off` | `off` | Load the full PLE n-gram table into anonymous THP host RAM (`MAP_ANONYMOUS` + `MADV_HUGEPAGE` + best-effort `mlock`), protected from file page-cache eviction. Forces `ngram-cache-rows = 0` and fails startup fast if the table does not fit in available RAM. |
 
 ---
 

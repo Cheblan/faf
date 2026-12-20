@@ -7,7 +7,9 @@
 //   - Optional 1-layer MTP draft head
 
 #include "kernels/ablit.hpp"
+#include "kernels/attention_gqa.hpp"
 #include "kernels/embedding.hpp"
+#include "kernels/gdp.hpp"
 #include "kernels/linear_ht4.hpp"
 #include "kernels/logits_bias.hpp"
 #include "kernels/logits_topk.hpp"
@@ -18,6 +20,7 @@
 #include "runtime/gdn_branch_cache.hpp"
 #include "runtime/kv_page_pool.hpp"
 #include "runtime/mxfp4_device.hpp"
+#include "runtime/prefill_profile.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q8_device.hpp"
 #include "runtime/qweight.hpp"
@@ -38,6 +41,8 @@ struct Mistral5BlockInfo {
     char ffn = 0;      // '-' = Dense, 'E' = MoE, 0 = none
     int state_idx = 0; // index into GDP states (if 'M') or DSA KV caches (if '*')
 };
+
+kernels::GdpPrecision parse_gdp_precision(const std::string &v);
 
 struct Mistral5Dims {
     int64_t d = 3072, n_blocks = 40, head_dim = 256, n_heads = 16, n_kv_heads = 1;
@@ -277,6 +282,9 @@ public:
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
+    void set_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp);
+    kernels::AttnPrecision attention_precision() const { return attn_precision_; }
+    kernels::GdpPrecision gdp_precision() const { return gdp_precision_; }
 
     std::vector<float> forward_image(const std::vector<int32_t> &ids, const ImageInput &image,
                                      int64_t n_logits = 1, int seq = 0);
@@ -391,6 +399,8 @@ private:
     int64_t cap_ = 0, max_chunk_ = 0, n_seqs_ = 1, elem_bytes_ = 2;
     bool use_mtp_ = false;
     bool kv_q8_ = false;
+    kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Fast;
+    kernels::GdpPrecision gdp_precision_ = kernels::GdpPrecision::HalfU;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     hipStream_t stream_ = nullptr;
     std::unique_ptr<runtime::KvPagePool> kv_pool_;
@@ -419,6 +429,7 @@ private:
     DeviceBuffer<uint8_t> moe_lat_, moe_x_grouped_, moe_h_, moe_e_acc_, moe_ws_;
     DeviceBuffer<uint32_t> moe_err_;
     DeviceBuffer<uint8_t> mtp_emb_batch_, mtp_h_batch_, mtp_cat_batch_;
+    DeviceBuffer<uint16_t> x_packed_;
     DeviceBuffer<float> logits_buf_;
     DeviceBuffer<int32_t> ids_dev_;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
@@ -450,6 +461,7 @@ private:
         DeviceBuffer<float> r;
     };
     std::optional<AblitState> ablit_;
+    PrefillProfiler prof_;
 };
 
 }  // namespace strix

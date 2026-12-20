@@ -358,6 +358,9 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "prefill delta rule products: half-u (F16, the state-carrying products as F16 hi + lo pairs, Q / K staged "
          "exactly; ~3% faster prefill at 120k than exact, state error ~9e-6), exact (BF16 hi + lo, near FP32), half (one "
          "F16 product, operands power-of-two scaled; state error ~4e-4) or fast (one BF16 product, state error ~3e-3)"},
+        {"gdp-precision", K::Text, 0, 0, "half-u",
+         "Mistral 5 prefill GDP (Householder-3) products: half-u (chunked WY/UT WMMA with F16 hi + lo on U/PU/K~^T U; "
+         "~1.62x faster than exact), half (single F16 WMMA; ~1.83x faster) or exact (sequential FP32 scan)"},
         {"attention-precision", K::Text, 0, 0, "fast",
          "prefill attention's P * V: exact (P as BF16 hi + lo) or fast (P as one BF16 term, as flash attention does)"},
         {"kv-cache", K::Text, 0, 0, "q8",
@@ -414,7 +417,10 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"lm-head-lora-scale", K::Number, 0.01, 8, "1",
          "LM-head LoRA strength: multiplies the adapter's lora_alpha / r; ignored while lm-head-lora = off"},
         {"ngram-cache-rows", K::Int, 0, 1 << 26, std::to_string(kServedNgramCacheRows),
-         "the n-gram table's LRU row cache in rows (320 B each, plus index); 0 = none"},
+         "the n-gram table's LRU row cache in rows (Q8 raw row + ~29 B index: ~191 B on 125B / ~159 B on 35B; BF16 tables are larger); 0 = none"},
+        {"ngram-in-ram", K::OnOff, 0, 0, "off",
+         "load the full PLE n-gram table into anonymous THP host RAM (MAP_ANONYMOUS + MADV_HUGEPAGE + best-effort mlock); "
+         "forces ngram-cache-rows = 0 and fails startup if the table does not fit in available RAM"},
         {"log-level", K::Text, 0, 0, "info",
          "the least severe log lines printed: error, warn, info (the startup summary, a start and a done line per "
          "request) or debug (+ every setting, the memory breakdown, each request's routing / resume / sampling / MTP / "

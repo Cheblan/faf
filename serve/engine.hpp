@@ -74,6 +74,8 @@ inline double slot_evict_effective_idle(double idle_s, int64_t tokens, double he
 struct BackendStats {
     int64_t ngram_rows_requested = 0, ngram_rows_unique = 0, ngram_rows_cached = 0, ngram_rows_read = 0;
     int64_t ngram_rows_prefetched = 0, ngram_rows_deduped = 0;
+    int64_t ngram_in_ram = 0;
+    uint64_t ngram_resident_bytes = 0;
     int64_t ple_gathers = 0, ple_waits = 0, ple_prefetches = 0, ple_prefetch_skipped = 0;
     double ple_gather_seconds = 0, ple_wait_seconds = 0, ple_wait_max_seconds = 0, ple_prefetch_seconds = 0;
     // Vision tower (Qwen4ExpSession::vision_stats): images = tower forwards (one per image), the patch / merged-token
