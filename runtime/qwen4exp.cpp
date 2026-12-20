@@ -2258,6 +2258,47 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             kernels::hc_mix_up(h_.get(), hc.up.q4, X, hc.norm, inv_.get(), T, D.H, D.d, u_.get(), act, stream_);
     };
 
+    // Back-to-back hc_inject_inv + hc_mix (+ optional router) in balanced ~1280-token strips so each x_strip
+    // written by hc_inject_inv stays resident in the 32 MiB MALL across hc_down and hc_up, and u_strip
+    // (5-6.25 MiB) stays hot in MALL across linear_bf16w_wmma(router) + moe_router (0-ULP).
+    auto hc_inject_and_mix = [&](const Qwen4ExpModel::Hc &hc, bool inject, const uint16_t *router_w = nullptr,
+                                 bool router_sep = false, uint32_t *l_router_err = nullptr) {
+        PrefillSpanGuard pg(prof, PrefillProfiler::kHcMix);
+        float *w_in = inject ? w_in_.get() : nullptr;
+        uint8_t *X = x_.get();
+        float *ws = hc_ws_.get();
+        const int64_t n_strips = (T + 1279) / 1280;
+        const int64_t strip_t = (((T + n_strips - 1) / n_strips) + 63) & ~63LL;
+        for (int64_t t0 = 0; t0 < T; t0 += strip_t) {
+            const int64_t tn = std::min(strip_t, T - t0);
+            uint8_t *xs = X + (size_t)(t0 * n4) * e;
+            uint8_t *ys = y_.get() + (size_t)(t0 * D.d) * e;
+            uint8_t *us = u_.get() + (size_t)(t0 * D.d) * e;
+            float *hs = h_.get() + (size_t)(t0 * D.r);
+            float *ws_in = w_in ? (w_in + (size_t)(t0 * D.H)) : nullptr;
+            float *invs = inv_.get() + (size_t)(t0 * D.H);
+            kernels::hc_inject_inv(xs, w_in_.get() + (size_t)(t0 * D.H), ys, tn, D.H, D.d, D.eps, invs, act, stream_);
+            if (hc.down.bits == 8)
+                kernels::hc_mix_down_wmma(xs, hc.down.q8, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
+                                          invs, ws, hc_ws_bytes_, act, stream_, true);
+            else
+                kernels::hc_mix_down_wmma(xs, hc.down.q4, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
+                                          invs, ws, hc_ws_bytes_, act, stream_, true);
+            if (hc.up.bits == 8)
+                kernels::hc_mix_up_wmma(hs, hc.up.q8, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
+            else
+                kernels::hc_mix_up_wmma(hs, hc.up.q4, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
+            if (router_w != nullptr) {
+                float *rl = router_logits_.get() + (size_t)(t0 * (D.experts + 1));
+                kernels::linear_bf16w_wmma(us, router_w, rl, tn, D.experts + 1, D.d, act, Act::F32, stream_);
+                kernels::moe_router(rl, D.experts + 1, tn, D.experts, D.top_k,
+                                    router_sep ? nullptr : rl + D.experts, D.experts + 1, (int32_t)D.experts,
+                                    route_ids_.get() + (size_t)(t0 * D.top_k),
+                                    route_coef_.get() + (size_t)(t0 * D.top_k), Act::F32, l_router_err, stream_);
+            }
+        }
+    };
+
     // PLE rows for this forward: the ids advance each run's own n-gram history now; the rows come from
     // set_lookahead's gather when it was for exactly these ids and history (single-run serving), else a gather
     // starts now on a worker - overlapping the embedding and the layers before the PLE layer. Joined there (a
@@ -2707,10 +2748,18 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         if (ablit_ && ablit_->attn_w[(size_t)i] != 0.0f)
             kernels::ablit_project(y_.get(), ablit_->r.get(), ablit_->attn_w[(size_t)i], T, D.d, act, stream_);
         show(L + "mixer", y_.get(), D.d, pt);
-        inv_ready = inject_y();
-
-        STRIX_TRACE_SET(stage, "L" + std::to_string(i) + " moe");
-        hc_mix(l.hc_mlp, true, inv_ready);
+        uint32_t *const l_router_err = router_err_.get() + (size_t)i * 3;
+        uint32_t *const l_expert_err = expert_err_.get() + (size_t)i * 3;
+        const bool fused_strip_router = fuse_inv && wmma && T >= 2048;
+        if (fused_strip_router) {
+            STRIX_TRACE_SET(stage, "L" + std::to_string(i) + " moe");
+            hc_inject_and_mix(l.hc_mlp, true, l.router, sep, l_router_err);
+            inv_ready = true;
+        } else {
+            inv_ready = inject_y();
+            STRIX_TRACE_SET(stage, "L" + std::to_string(i) + " moe");
+            hc_mix(l.hc_mlp, true, inv_ready);
+        }
         show(L + "mlp_in", u_.get(), D.d, pt);
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
         const float mlp_w = ablit_ ? ablit_->mlp_w[(size_t)i] : 0.0f;
@@ -2732,9 +2781,9 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         }
         // Router: logits FP32, 512 routed + the shared gate in one [T, 513] output; prefill-sized
         // forwards on the matrix units (exact BF16 products, FP32 sums - only the summation order differs).
-        uint32_t *const l_router_err = router_err_.get() + (size_t)i * 3;
-        uint32_t *const l_expert_err = expert_err_.get() + (size_t)i * 3;
-        if ((!wmma || T < kWmmaMinTokens) && !probe && act == Act::BF16 && T <= 8 && D.d % 8 == 0 &&
+        if (fused_strip_router) {
+            show(L + "router_logits", router_logits_.get(), D.experts + 1, ProbeType::F32);
+        } else if ((!wmma || T < kWmmaMinTokens) && !probe && act == Act::BF16 && T <= 8 && D.d % 8 == 0 &&
             D.experts <= 512) {
             kernels::linear_bf16w_moe_router(
                 reinterpret_cast<const uint16_t *>(u_.get()), l.router, router_logits_.get(), T, D.experts, D.d,
