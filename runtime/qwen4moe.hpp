@@ -113,7 +113,7 @@ public:
     Qwen4MoeModel(const std::string &weights, const std::string &ngram, kernels::Act act,
                   bool allow_truncated = false, int64_t ngram_cache_rows = NgramTableRows::kDefaultCacheRows,
                   float yarn_factor = 1.0f, WeightPlacement placement = WeightPlacement::Device,
-                  const std::string &vision = "");
+                  const std::string &vision = "", bool ngram_in_ram = false);
     const Qwen4MoeDims &dims() const { return dims_; }
     kernels::Act act() const { return act_; }
     const FafDevice &weights() const { return *w_; }

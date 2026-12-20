@@ -159,6 +159,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `ngram-cache-rows` | `Int` | `0` to `67108864` | `16777216` | Capacity of hot n-gram table LRU row cache in host RAM (16,777,216 rows, ~2.5 GiB on 35B / ~3.0 GiB on 125B for Q8 tables). Enables instant RAM-tier lookahead without NVMe disk latency. `0` disables row caching. |
+| `ngram-in-ram` | `OnOff` | `on`, `off` | `off` | Load the full PLE n-gram table into anonymous THP host RAM (`MAP_ANONYMOUS` + `MADV_HUGEPAGE` + best-effort `mlock`), protected from file page-cache eviction. Forces `ngram-cache-rows = 0` and fails startup fast if the table does not fit in available RAM. |
 
 ---
 

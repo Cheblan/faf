@@ -80,7 +80,7 @@ void check_f16_attn_bound(const float *w_dev, int64_t D, float cos_sin_scale, co
 
 Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngram, Act act,
                              bool allow_truncated, int64_t ngram_cache_rows, float yarn_factor,
-                             WeightPlacement placement, const std::string &vision)
+                             WeightPlacement placement, const std::string &vision, bool ngram_in_ram)
     : act_(act) {
     STRIX_CHECK(act == Act::F32 || act == Act::BF16, "Qwen4ExpModel: unsupported activation dtype ", (int)act);
     STRIX_CHECK(std::isfinite(yarn_factor) && yarn_factor >= 1.0f && yarn_factor <= 8.0f, "Qwen4ExpModel: yarn_factor = ",
@@ -176,7 +176,7 @@ Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngra
             l.ple_norm_query = w_->f32(P + "norm_query.weight", {n4});
             l.ple_norm_conv = w_->f32(P + "norm_conv.weight", {n4});
             if (std::filesystem::is_regular_file(ngram)) {
-                auto table = std::make_unique<NgramTableRows>(ngram, ngram_cache_rows);
+                auto table = std::make_unique<NgramTableRows>(ngram, ngram_in_ram ? 0 : ngram_cache_rows, ngram_in_ram);
                 const std::string &want = f.meta("source_fingerprint"), &got = table->file().info().source_fingerprint;
                 STRIX_CHECK(got == want, "Qwen4ExpModel: n-gram table '", ngram, "' was converted from checkpoint ", got,
                             ", the weights '", weights, "' from ", want, " - convert both from the same checkpoint");
@@ -184,6 +184,8 @@ Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngra
             } else {
                 STRIX_CHECK(std::filesystem::is_directory(ngram), "Qwen4ExpModel: n-gram source '", ngram,
                             "' is neither an ngram.table file nor the HF checkpoint directory");
+                STRIX_CHECK(!ngram_in_ram, "Qwen4ExpModel: ngram-in-ram = on with the checkpoint directory '", ngram,
+                            "' as the n-gram source - only a table file supports resident RAM loading");
                 STRIX_CHECK(ngram_cache_rows == NgramTableRows::kDefaultCacheRows, "Qwen4ExpModel: ngram_cache_rows = ",
                             ngram_cache_rows, " with the checkpoint directory '", ngram,
                             "' as the n-gram source - only a table file has a row cache");

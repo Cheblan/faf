@@ -349,6 +349,7 @@ strix_add_exe(bench_linear_m strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_ngram_cache strix_model strix_formats strix_runtime)
+strix_add_exe(test_ngram_in_ram strix_serve strix_model strix_formats strix_runtime)
 strix_add_exe(test_draft2s strix_model strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_logits_lora strix_model strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_ablit strix_serve_model)
@@ -392,6 +393,7 @@ add_custom_target(tests DEPENDS
     test_mistral5_kernels
     test_q8_experts
     test_ngram_cache
+    test_ngram_in_ram
     test_draft2s
     test_lm_head_lora
     test_logits_lora

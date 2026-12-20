@@ -174,17 +174,28 @@ void run_system_preflight_checks() {
     } catch (...) {}
 
     try {
+        uint64_t swap_total_kb = 0;
         std::ifstream fmem("/proc/meminfo");
         if (fmem.is_open()) {
             std::string key;
-            uint64_t val;
+            uint64_t val = 0;
             std::string unit;
             while (fmem >> key >> val >> unit) {
-                if (key == "SwapTotal:" && val > 0) {
-                    slog(LogLevel::Warning, "preflight: NOTICE: Swap is active (%llu MiB). On AMD Strix Halo unified memory architecture, direct page reclaim to swap starves GPU memory controllers. Recommended: 'sudo swapoff -a'", (unsigned long long)(val / 1024));
+                if (key == "SwapTotal:") {
+                    swap_total_kb = val;
                     break;
                 }
             }
+        }
+        int swappiness = -1;
+        std::ifstream fsw("/proc/sys/vm/swappiness");
+        if (fsw.is_open()) fsw >> swappiness;
+        if (swap_total_kb > 0 && swappiness > 10) {
+            slog(LogLevel::Warning,
+                 "preflight: NOTICE: Swap is active (%llu MiB, vm.swappiness=%d). On AMD Strix Halo unified memory "
+                 "architecture, direct page reclaim to swap starves GPU memory controllers. Recommended: "
+                 "'sudo sysctl -w vm.swappiness=1' or 'sudo swapoff -a'",
+                 (unsigned long long)(swap_total_kb / 1024), swappiness);
         }
     } catch (...) {}
 }
@@ -480,7 +491,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                 "fastasfuck_server: --mtp-speculative '", mtp_speculative, "', expected auto, on or off");
     const float mtp_lut_step_penalty = (float)settings.number("mtp-lut-step-penalty");
     const float mtp_ema_decay = (float)settings.number("mtp-ema-decay");
-    const int64_t ngram_cache_rows = settings.integer("ngram-cache-rows");
+    const bool ngram_in_ram = settings.on("ngram-in-ram");
+    const int64_t ngram_cache_rows = ngram_in_ram ? 0 : settings.integer("ngram-cache-rows");
     const std::string capture_dir = settings.text("capture-dir");  // empty: no capture
     const bool think_nudge = settings.on("think-nudge");
     const bool think_end_guard = settings.on("think-end-guard");
@@ -540,8 +552,38 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                         " is missing - download it from the weights repo (re-running the download fetches only the new "
                         "files), or set vision = off");
     }
+    // Early fail-fast before weight/table loading if ngram-in-ram = on cannot possibly fit in available RAM.
+    if (ngram_in_ram && std::filesystem::is_regular_file(ngram)) {
+        const NgramTableFile hdr(ngram);
+        const uint64_t table_bytes = (uint64_t)hdr.info().rows * (uint64_t)hdr.info().row_bytes();
+        const uint64_t aligned_bytes = NgramTableRows::align_table_bytes(table_bytes);
+        const uint64_t avail = proc_mem_available();
+        const uint64_t need = aligned_bytes + kLowMemoryFloor;
+        if (avail < need) {
+            slog(LogLevel::Error,
+                 "fatal: ngram-in-ram = on requires %.2f GiB (table) + %.1f GiB (floor) = %.2f GiB, "
+                 "but only %.2f GiB MemAvailable before loading weights. Set ngram-in-ram = off or free memory.",
+                 (double)aligned_bytes / (double)(1ull << 30), (double)kLowMemoryFloor / (double)(1ull << 30),
+                 (double)need / (double)(1ull << 30), (double)avail / (double)(1ull << 30));
+            std::fflush(nullptr);
+            return kExitLowMemory;
+        }
+    }
     ModelT model(weights, ngram, kernels::Act::BF16, /*allow_truncated=*/false, ngram_cache_rows, yarn_factor,
-                 placement, vision_weights);
+                 placement, vision_weights, ngram_in_ram);
+    if (model.has_ngram_rows()) {
+        if (const NgramTableRows *nt = dynamic_cast<const NgramTableRows *>(&model.ngram_rows()); nt && nt->in_ram()) {
+            slog(LogLevel::Info,
+                 "startup: PLE table resident: %.2f GiB loaded in %.2f s (ngram-in-ram = on, thp = madvise, mlock = %s)",
+                 (double)nt->resident_bytes() / (double)(1ull << 30), nt->load_seconds(),
+                 nt->mlock_ok() ? "ok" : "warn");
+            if (!nt->mlock_ok()) {
+                slog(LogLevel::Warning,
+                     "startup: mlock() for resident PLE table returned errno %d (%s); continuing unlocked",
+                     nt->mlock_errno(), std::strerror(nt->mlock_errno()));
+            }
+        }
+    }
     if (placement != WeightPlacement::Device)
         slog(LogLevel::Info, "startup: placement %s (test machines only)", weight_placement_name(placement));
     if (yarn_factor > 1.0f)
@@ -665,6 +707,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         mi.row_cache_rows = table ? table->cache_rows() : 0;
         mi.row_cache_row_bytes = table ? table->cache_bytes_per_row() : 0;
         mi.row_cache_min_rows = std::min<int64_t>(mi.row_cache_rows, NgramTableRows::kDefaultCacheRows);
+        mi.ngram_in_ram = table && table->in_ram();
+        mi.ngram_table_bytes = (table && table->in_ram()) ? table->resident_bytes() : 0;
+        mi.ngram_table_preallocated = mi.ngram_in_ram;
         mi.slots = total_slots;
         mi.slot_bytes = backend.state_bytes_at(slot_capacity);
         const MemoryPlan plan = plan_memory(mi);

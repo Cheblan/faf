@@ -415,6 +415,9 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "LM-head LoRA strength: multiplies the adapter's lora_alpha / r; ignored while lm-head-lora = off"},
         {"ngram-cache-rows", K::Int, 0, 1 << 26, std::to_string(kServedNgramCacheRows),
          "the n-gram table's LRU row cache in rows (320 B each, plus index); 0 = none"},
+        {"ngram-in-ram", K::OnOff, 0, 0, "off",
+         "load the full PLE n-gram table into anonymous THP host RAM (MAP_ANONYMOUS + MADV_HUGEPAGE + best-effort mlock); "
+         "forces ngram-cache-rows = 0 and fails startup if the table does not fit in available RAM"},
         {"log-level", K::Text, 0, 0, "info",
          "the least severe log lines printed: error, warn, info (the startup summary, a start and a done line per "
          "request) or debug (+ every setting, the memory breakdown, each request's routing / resume / sampling / MTP / "

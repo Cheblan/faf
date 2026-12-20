@@ -692,6 +692,7 @@ const HIDDEN_BY_ARCH = {
   mistral5: new Set([
     'ngram',
     'ngram-cache-rows',
+    'ngram-in-ram',
     'gdn-precision',
     'attention-precision',
     'rope-yarn-factor',
