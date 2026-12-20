@@ -30,6 +30,16 @@
 
 namespace strix {
 
+// Classifier-free guidance options for generate(). With guidance_scale > 1 and a non-empty negative
+// embedding, every UniPC step runs a SECOND DiT forward on the negative text and combines
+// vel = uncond + guidance_scale * (cond - uncond) (diffusers pipeline_wan CFG); the negative text is
+// zero-padded to 512 positions like the positive one. guidance_scale == 1.0 disables CFG entirely.
+struct WanGenOptions {
+    double guidance_scale = 1.0;
+    const float *neg_text = nullptr;  // [neg_text_len, text_dim] fp32 (bf16-rounded UMT5 embeds)
+    int64_t neg_text_len = 0;
+};
+
 class WanVideoGenerator {
 public:
     // dit_path / vae_path: wan_dit.faf + wan_vae.faf from convert_wan's BF16 pass. Both are loaded to the
@@ -47,8 +57,10 @@ public:
     // z_init: [C*T*H*W] fp32 channels-first normalized initial latent. T/H/W are the LATENT dims (the
     // VAE's spatial/temporal scale and the DiT's [1,2,2] patch are applied internally). num_steps UniPC
     // steps. Writes clamped [-1,1] frames [T_out*H_out*W_out, 3] bf16 channels-last to out_frames.
+    // opts carries the CFG settings (guidance_scale + negative embedding); default = no CFG.
     void generate(const float *text, int64_t text_len, const std::vector<float> &z_init, int64_t T, int64_t H,
-                  int64_t W, int64_t num_steps, std::vector<uint16_t> &out_frames, hipStream_t stream);
+                  int64_t W, int64_t num_steps, std::vector<uint16_t> &out_frames, hipStream_t stream,
+                  const WanGenOptions &opts = {});
 
 private:
     std::unique_ptr<WanDiT> dit_;

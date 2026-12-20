@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 namespace strix {
 
@@ -69,7 +70,7 @@ WanVideoGenerator::WanVideoGenerator(const std::string &dit_path, const std::str
 
 void WanVideoGenerator::generate(const float *text, int64_t text_len, const std::vector<float> &z_init, int64_t T,
                                  int64_t H, int64_t W, int64_t num_steps, std::vector<uint16_t> &out_frames,
-                                 hipStream_t stream) {
+                                 hipStream_t stream, const WanGenOptions &opts) {
     const auto &D = dit_->dims();
     const int64_t C = D.in_ch;         // 48
     const int64_t text_dim = D.text_dim;  // 4096
@@ -107,6 +108,20 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
     DeviceBuffer<uint16_t> z_dev((size_t)tokens * D.patch_in, "wan_gen z");
     DeviceBuffer<uint16_t> o_dev((size_t)tokens * D.patch_in, "wan_gen out");
 
+    // Classifier-free guidance: with guidance_scale > 1 and a negative embedding, upload the negative
+    // text (zero-padded to 512 like the positive one) and run a second DiT forward per step.
+    std::optional<DeviceBuffer<uint16_t>> neg_dev;
+    const uint16_t *neg_ptr = nullptr;
+    if (opts.guidance_scale > 1.0 && opts.neg_text != nullptr && opts.neg_text_len > 0) {
+        const int64_t neg_rows = std::min(opts.neg_text_len, kTextMaxLen);
+        std::vector<uint16_t> text_bf_neg((size_t)kTextMaxLen * text_dim, 0);
+        for (int64_t i = 0; i < neg_rows * text_dim; ++i)
+            text_bf_neg[(size_t)i] = f32_to_bf16_bits(opts.neg_text[i]);
+        neg_dev.emplace((size_t)kTextMaxLen * text_dim, "wan_gen neg text");
+        neg_dev->upload(text_bf_neg);
+        neg_ptr = neg_dev->get();
+    }
+
     std::vector<double> vel((size_t)n);
     for (int step = 0; step < num_steps; ++step) {
         const double sigma_t = sched.sigmas[(size_t)step];
@@ -121,6 +136,21 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
         STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: DiT forward step ", step);
         std::vector<uint16_t> v_out = o_dev.to_host();
         unpatchify(v_out, vel, C, T, H, W, ppf, pph, ppw);
+        if (neg_ptr) {
+            // Second forward on the negative text; diffusers CFG: uncond + gs*(cond-uncond). The
+            // combined velocity is rounded to bf16 before the scheduler sees it (oracle to_bf16).
+            WanDiTStep sn{z_dev.get(), neg_ptr, kTextMaxLen, timestep, ppf, pph, ppw, o_dev.get()};
+            dit_->forward(sn, stream);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: DiT forward step ", step, " (uncond)");
+            std::vector<uint16_t> v_uncond = o_dev.to_host();
+            std::vector<double> vel_uncond((size_t)n);
+            unpatchify(v_uncond, vel_uncond, C, T, H, W, ppf, pph, ppw);
+            for (int64_t e = 0; e < n; ++e) {
+                const double v =
+                    vel_uncond[(size_t)e] + opts.guidance_scale * (vel[(size_t)e] - vel_uncond[(size_t)e]);
+                vel[(size_t)e] = bf16_bits_to_f32(f32_to_bf16_bits((float)v));
+            }
+        }
         if (step == 0 && std::getenv("WAN_VIDEO_DEBUG")) {
             double vmin = 1e30, vmax = -1e30, vsum = 0, vsum2 = 0;
             for (double v : vel) {

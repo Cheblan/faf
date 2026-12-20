@@ -36,6 +36,8 @@ namespace strix {
 // frame rate (the encoder stores a per-frame delay in centiseconds).
 struct VideoGenRequest {
     std::string prompt;
+    std::string negative_prompt;  // CFG negative prompt ("" = the pipeline default: UMT5("") embed)
+    double guidance_scale = 1.0;  // >1 enables classifier-free guidance
     int width = 512;
     int height = 512;
     int num_frames = 17;

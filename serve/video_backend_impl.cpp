@@ -74,6 +74,8 @@ public:
         STRIX_CHECK(req.steps >= 1, "video: 'steps' must be >= 1, got ", req.steps);
         STRIX_CHECK(req.fps >= 1 && req.fps <= 60, "video: 'fps' must be in [1,60], got ", req.fps);
         STRIX_CHECK(req.width > 0 && req.height > 0, "video: width/height must be positive");
+        STRIX_CHECK(std::isfinite(req.guidance_scale) && req.guidance_scale >= 1.0,
+                    "video: 'guidance_scale' must be finite and >= 1, got ", req.guidance_scale);
 
         // Latent dims from the desired output, validated against the VAE scales + the DiT [1,2,2] patch.
         const int64_t ss = spatial_scale_, ts = temporal_scale_;
@@ -116,6 +118,23 @@ public:
                          tsum / (float)text.size());
         }
 
+        // CFG: encode the negative prompt ("" -> UMT5([eos]), matching the pipeline default) and hand
+        // the pair to the generator; guidance_scale == 1 skips the negative encode entirely.
+        std::vector<float> neg_text;
+        int64_t neg_seq = 0;
+        if (req.guidance_scale > 1.0) {
+            const std::vector<int32_t> neg_ids = tokenizer_->encode(req.negative_prompt);
+            STRIX_CHECK(!neg_ids.empty(), "video: negative prompt tokenized to an empty sequence");
+            neg_seq = (int64_t)neg_ids.size();
+            std::vector<int32_t> neg_mask((size_t)neg_seq, 1);
+            DeviceBuffer<uint16_t> neg_dev((size_t)neg_seq * (size_t)d_model_, "video neg text emb");
+            txt_->encode(neg_ids.data(), neg_mask.data(), neg_seq, neg_dev.get(), stream_);
+            STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "video: UMT5 encode sync (negative)");
+            const std::vector<uint16_t> neg_bits = neg_dev.to_host();
+            neg_text.resize(neg_bits.size());
+            for (size_t i = 0; i < neg_bits.size(); ++i) neg_text[i] = bf16_bits_to_f32_local(neg_bits[i]);
+        }
+
         // Seeded N(0,1) initial latent, channels-first [z_dim, T_lat, H_lat, W_lat] (the pipeline's
         // randn_tensor with no scaling).
         std::vector<float> z_init((size_t)z_dim_ * (size_t)T_lat * (size_t)H_lat * (size_t)W_lat);
@@ -125,8 +144,13 @@ public:
             for (float &v : z_init) v = dist(rng);
         }
 
+        WanGenOptions opts;
+        opts.guidance_scale = req.guidance_scale;
+        opts.neg_text = neg_text.data();
+        opts.neg_text_len = neg_seq;
+
         std::vector<uint16_t> frames;
-        gen_->generate(text.data(), seq, z_init, T_lat, H_lat, W_lat, req.steps, frames, stream_);
+        gen_->generate(text.data(), seq, z_init, T_lat, H_lat, W_lat, req.steps, frames, stream_, opts);
         STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "video: generate sync");
         if (std::getenv("WAN_VIDEO_DEBUG")) {
             float fmin = 1e30f, fmax = -1e30f, fsum = 0;

@@ -3,8 +3,10 @@
 // runs the full UniPC + DiT + denorm + VAE pipeline, and dumps the frames (out.f32) and final normalized
 // latent (z_final.f32) for ref_wan_e2e.py compare. Checks the Phase 1 properties: finite + in-range.
 //
-// Usage: gen_wan_video <dit.faf> <vae.faf> <golden_dir> <T> <H> <W> <L> <num_steps> [out_dir]
+// Usage: gen_wan_video <dit.faf> <vae.faf> <golden_dir> <T> <H> <W> <L> <num_steps> [out_dir] [gs] [neg_text.f32]
 //   golden_dir must contain z.f32 ([1,48,T,H,W] fp32) and text.f32 ([1,L,4096] fp32).
+//   gs (>1) enables classifier-free guidance against neg_text.f32 ([1,Lneg,4096] fp32, e.g. the
+//   UMT5 embedding of the negative prompt zero-padded to 512), matching the oracle CFG script.
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
@@ -49,15 +51,21 @@ bool bf16_finite(uint16_t b) { return (b & 0x7F80u) != 0x7F80u; }
 
 int main(int argc, char **argv) {
     if (argc < 10) {
-        std::fprintf(stderr, "usage: gen_wan_video <dit.faf> <vae.faf> <golden_dir> <T> <H> <W> <L> <num_steps> [out_dir]\n");
+        std::fprintf(stderr,
+                     "usage: gen_wan_video <dit.faf> <vae.faf> <golden_dir> <T> <H> <W> <L> <num_steps> "
+                     "[out_dir] [gs] [neg_text.f32]\n");
         return 2;
     }
     const std::string dit_path = argv[1], vae_path = argv[2], gdir = argv[3];
     const int64_t T = std::atoll(argv[4]), H = std::atoll(argv[5]), W = std::atoll(argv[6]);
     const int64_t L = std::atoll(argv[7]), num_steps = std::atoll(argv[8]);
     const char *out_dir = argc > 9 ? argv[9] : nullptr;
+    const double gs = argc > 10 ? std::atof(argv[10]) : 1.0;
+    const char *neg_path = argc > 11 ? argv[11] : nullptr;
     STRIX_CHECK(T >= 1 && H >= 2 && W >= 2 && H % 2 == 0 && W % 2 == 0 && L >= 1 && num_steps >= 1,
                 "gen_wan_video: bad dims");
+    STRIX_CHECK(gs >= 1.0, "gen_wan_video: guidance_scale must be >= 1, got ", gs);
+    STRIX_CHECK(gs <= 1.0 || neg_path != nullptr, "gen_wan_video: gs > 1 requires a neg_text.f32 path");
 
     hipDeviceProp_t prop {};
     STRIX_HIP_CHECK(hipGetDeviceProperties(&prop, 0));
@@ -67,7 +75,20 @@ int main(int argc, char **argv) {
     // Golden inputs.
     const std::vector<float> z = read_f32(gdir + "/z.f32", (size_t)48 * T * H * W);      // [1,48,T,H,W]
     const std::vector<float> text = read_f32(gdir + "/text.f32", (size_t)L * 4096);      // [1,L,4096]
-    std::printf("loaded golden: z=%zu text=%zu\n", z.size(), text.size());
+    // Negative text: whole file, length inferred (the oracle dumps it [1,512,4096] padded).
+    std::vector<float> neg;
+    int64_t neg_len = 0;
+    if (neg_path) {
+        FILE *f = std::fopen(neg_path, "rb");
+        STRIX_CHECK(f != nullptr, "gen_wan_video: cannot open", neg_path);
+        std::fseek(f, 0, SEEK_END);
+        const long bytes = std::ftell(f);
+        std::fclose(f);
+        STRIX_CHECK(bytes > 0 && bytes % 4 == 0 && (bytes / 4) % 4096 == 0, "gen_wan_video: bad neg_text size", bytes);
+        neg = read_f32(neg_path, (size_t)bytes / 4);
+        neg_len = (int64_t)neg.size() / 4096;
+    }
+    std::printf("loaded golden: z=%zu text=%zu neg=%lld\n", z.size(), text.size(), (long long)neg_len);
 
     strix::WanVideoGenerator gen(dit_path, vae_path);
     std::printf("dit: hidden=%lld layers=%lld in_ch=%lld patch_in=%lld text_dim=%lld\n",
@@ -78,9 +99,14 @@ int main(int argc, char **argv) {
     hipStream_t stream;
     STRIX_HIP_CHECK(hipStreamCreate(&stream));
 
+    strix::WanGenOptions opts;
+    opts.guidance_scale = gs;
+    opts.neg_text = neg.data();
+    opts.neg_text_len = neg_len;
+
     std::vector<uint16_t> frames;
     const auto t0 = std::chrono::steady_clock::now();
-    gen.generate(text.data(), L, z, T, H, W, num_steps, frames, stream);
+    gen.generate(text.data(), L, z, T, H, W, num_steps, frames, stream, opts);
     const auto t1 = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(t1 - t0).count();
 

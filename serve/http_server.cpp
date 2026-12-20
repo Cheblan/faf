@@ -2031,6 +2031,8 @@ void HttpServer::routes() {
         if (!pv || !pv->is_string() || pv->as_string("prompt").empty())
             return send_error(res, 400, "'prompt' is required", "invalid_request_error", "prompt");
         r.prompt = pv->as_string("prompt");
+        if (const json::Value *v = body.find("negative_prompt")) r.negative_prompt = v->as_string("negative_prompt");
+        if (const json::Value *v = body.find("guidance_scale")) r.guidance_scale = v->as_double("guidance_scale");
         if (const json::Value *v = body.find("width")) r.width = (int)v->as_int("width");
         if (const json::Value *v = body.find("height")) r.height = (int)v->as_int("height");
         if (const json::Value *v = body.find("num_frames")) r.num_frames = (int)v->as_int("num_frames");
