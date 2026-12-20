@@ -372,6 +372,7 @@ strix_add_exe(smoke_wan_vae strix_model)
 strix_add_exe(smoke_wan_dit strix_model)
 # Host-only flow-match schedule dumper (no GPU); cross-checked by ref_qwen_image_scheduler.py.
 strix_add_exe(dump_qwen_scheduler strix_formats)
+strix_add_exe(dump_wan_unipc strix_formats)
 # End-to-end txt2img: tokenizer -> text encoder -> DiT denoise loop -> VAE decode -> PNG.
 strix_add_exe(gen_qwen_image strix_serve strix_model)
 strix_add_exe(test_gen_backend strix_serve_model)
