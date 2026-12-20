@@ -23,15 +23,51 @@ unsigned wan_grid(int64_t total) {
 
 // Causal unfold. E = [front_pad zeros][cache cache_T][x T]; out[t,h,w , c*kt*kh*kw + dt*kh*kw + dh*kw
 // + dw] = E[t+dt, h+dh-pad_h, w+dw-pad_w, c] (0 when the spatial tap is out of bounds).
-__global__ void im2col_causal_kernel(const uint16_t *x, const uint16_t *cache, uint16_t *out, int64_t T, int64_t H,
-                                     int64_t W, int64_t C, int64_t kt, int64_t kh, int64_t kw, int64_t pad_h,
-                                     int64_t pad_w, int64_t front_pad, int64_t cache_T) {
+// Block per output row, constexpr tap counts: the per-element (c, dt, dh, dw) decode uses constant
+// divisions (shifts/multiplies), and (t, h, w) is divided once per row instead of once per element.
+// The old grid-stride-over-elements form paid five int64 divisions per element - measured 25 GB/s
+// effective on the 352x640 conv (ALU-bound, not bandwidth-bound).
+template <int KT, int KH, int KW>
+__global__ void im2col_causal_tk(const uint16_t *x, const uint16_t *cache, uint16_t *out, int64_t T, int64_t H,
+                                 int64_t W, int64_t C, int64_t pad_h, int64_t pad_w, int64_t front_pad,
+                                 int64_t cache_T, int64_t row0, int64_t row_n) {
+    const int64_t K = C * KT * KH * KW;
+    const int64_t nrows = row_n < 0 ? T * H * W : row_n;
+    for (int64_t row = row0 + blockIdx.x; row < row0 + nrows; row += gridDim.x) {
+        const int64_t t = row / (H * W), h = (row / W) % H, w = row % W;
+        uint16_t *orow = out + row * K;
+        for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
+            const int64_t dw = k % KW, dh = (k / KW) % KH, dt = (k / (KW * KH)) % KT, c = k / (KW * KH * KT);
+            const int64_t jt = t + dt;  // index into the effective temporal buffer E
+            uint16_t v = 0;
+            if (jt >= front_pad) {
+                const int64_t jh = h + dh - pad_h, jw = w + dw - pad_w;
+                if (jh >= 0 && jh < H && jw >= 0 && jw < W) {
+                    if (jt < front_pad + cache_T) {
+                        const int64_t ct = jt - front_pad;  // cache frame
+                        v = cache[((ct * H + jh) * W + jw) * C + c];
+                    } else {
+                        const int64_t xt = jt - front_pad - cache_T;  // x frame
+                        v = x[((xt * H + jh) * W + jw) * C + c];
+                    }
+                }
+            }
+            orow[k] = v;
+        }
+    }
+}
+
+// Fallback for tap shapes outside the dispatch table: the original grid-stride form.
+__global__ void im2col_causal_generic(const uint16_t *x, const uint16_t *cache, uint16_t *out, int64_t T, int64_t H,
+                                      int64_t W, int64_t C, int64_t kt, int64_t kh, int64_t kw, int64_t pad_h,
+                                      int64_t pad_w, int64_t front_pad, int64_t cache_T, int64_t row0, int64_t row_n) {
     const int64_t K = C * kt * kh * kw;
-    const int64_t total = T * H * W * K;
+    const int64_t nrows = row_n < 0 ? T * H * W : row_n;
+    const int64_t total = nrows * K;
     for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
          idx += (int64_t)gridDim.x * blockDim.x) {
         const int64_t k = idx % K;
-        const int64_t pos = idx / K;
+        const int64_t pos = row0 + idx / K;
         const int64_t w = pos % W, h = (pos / W) % H, t = pos / (H * W);
         const int64_t dw = k % kw, dh = (k / kw) % kh, dt = (k / (kw * kh)) % kt, c = k / (kw * kh * kt);
         const int64_t jt = t + dt;  // index into the effective temporal buffer E
@@ -48,24 +84,25 @@ __global__ void im2col_causal_kernel(const uint16_t *x, const uint16_t *cache, u
                 }
             }
         }
-        out[idx] = v;
+        out[(int64_t)(pos - row0) * K + k] = v;
     }
 }
 
 // Per-frame 3x3 unfold: out[(t*H+h)*W+w, c*9 + kh*3 + kw] = x[t, h+kh-1, w+kw-1, c] (0 OOB).
-__global__ void im2col_2d_3x3_kernel(const uint16_t *x, uint16_t *out, int64_t T, int64_t H, int64_t W, int64_t C) {
+__global__ void im2col_2d_3x3_kernel(const uint16_t *x, uint16_t *out, int64_t T, int64_t H, int64_t W, int64_t C,
+                                     int64_t row0, int64_t row_n) {
     const int64_t K = C * 9;
-    const int64_t total = T * H * W * K;
-    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
-         idx += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t k = idx % K;
-        const int64_t pos = idx / K;
-        const int64_t w = pos % W, h = (pos / W) % H, t = pos / (H * W);
-        const int64_t kw_ = k % 3, kh_ = (k / 3) % 3, c = k / 9;
-        const int64_t jh = h + kh_ - 1, jw = w + kw_ - 1;
-        uint16_t v = 0;
-        if (jh >= 0 && jh < H && jw >= 0 && jw < W) v = x[((t * H + jh) * W + jw) * C + c];
-        out[idx] = v;
+    const int64_t nrows = row_n < 0 ? T * H * W : row_n;
+    for (int64_t row = row0 + blockIdx.x; row < row0 + nrows; row += gridDim.x) {
+        const int64_t t = row / (H * W), h = (row / W) % H, w = row % W;
+        uint16_t *orow = out + row * K;
+        for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
+            const int64_t kw_ = k % 3, kh_ = (k / 3) % 3, c = k / 9;
+            const int64_t jh = h + kh_ - 1, jw = w + kw_ - 1;
+            uint16_t v = 0;
+            if (jh >= 0 && jh < H && jw >= 0 && jw < W) v = x[((t * H + jh) * W + jw) * C + c];
+            orow[k] = v;
+        }
     }
 }
 
@@ -136,24 +173,39 @@ __global__ void unpatchify_kernel(const uint16_t *x, uint16_t *out, int64_t T, i
 
 void im2col_causal(const void *x, const void *cache, void *out, int64_t T, int64_t H, int64_t W, int64_t C,
                    int64_t kt, int64_t kh, int64_t kw, int64_t pad_h, int64_t pad_w, int64_t front_pad,
-                   int64_t cache_T, hipStream_t stream) {
+                   int64_t cache_T, hipStream_t stream, int64_t row0, int64_t row_n) {
     const char *fn = "im2col_causal";
     STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
     STRIX_CHECK(cache == nullptr || cache_T > 0, fn, ": cache_T must be > 0 when cache is set");
     STRIX_CHECK(T >= 1 && H >= 1 && W >= 1 && C >= 1, fn, ": T=", T, " H=", H, " W=", W, " C=", C);
     STRIX_CHECK(front_pad + cache_T == kt - 1, fn, ": front_pad+cache_T must equal kt-1 (", front_pad, "+", cache_T,
                 " vs kt-1=", kt - 1, ")");
-    im2col_causal_kernel<<<wan_grid(T * H * W * C * kt * kh * kw), kWanBlock, 0, stream>>>(
-        (const uint16_t *)x, cache ? (const uint16_t *)cache : nullptr, (uint16_t *)out, T, H, W, C, kt, kh, kw,
-        pad_h, pad_w, front_pad, cache_T);
+    const int64_t nrows = row_n < 0 ? T * H * W : row_n;
+    const uint16_t *xp = (const uint16_t *)x;
+    const uint16_t *cp = cache ? (const uint16_t *)cache : nullptr;
+    uint16_t *op = (uint16_t *)out;
+    const int64_t taps = kt * 10000 + kh * 100 + kw;
+    if (taps == 30303)
+        im2col_causal_tk<3, 3, 3><<<wan_grid(nrows), kWanBlock, 0, stream>>>(xp, cp, op, T, H, W, C, pad_h, pad_w,
+                                                                             front_pad, cache_T, row0, row_n);
+    else if (taps == 30101)
+        im2col_causal_tk<3, 1, 1><<<wan_grid(nrows), kWanBlock, 0, stream>>>(xp, cp, op, T, H, W, C, pad_h, pad_w,
+                                                                             front_pad, cache_T, row0, row_n);
+    else if (taps == 10101)
+        im2col_causal_tk<1, 1, 1><<<wan_grid(nrows), kWanBlock, 0, stream>>>(xp, cp, op, T, H, W, C, pad_h, pad_w,
+                                                                             front_pad, cache_T, row0, row_n);
+    else
+        im2col_causal_generic<<<wan_grid(nrows * C * kt * kh * kw), kWanBlock, 0, stream>>>(
+            xp, cp, op, T, H, W, C, kt, kh, kw, pad_h, pad_w, front_pad, cache_T, row0, row_n);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 
-void im2col_2d_3x3(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream) {
+void im2col_2d_3x3(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream,
+                   int64_t row0, int64_t row_n) {
     const char *fn = "im2col_2d_3x3";
     STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
-    im2col_2d_3x3_kernel<<<wan_grid(T * H * W * C * 9), kWanBlock, 0, stream>>>((const uint16_t *)x, (uint16_t *)out,
-                                                                                 T, H, W, C);
+    im2col_2d_3x3_kernel<<<wan_grid(row_n < 0 ? T * H * W : row_n), kWanBlock, 0, stream>>>(
+        (const uint16_t *)x, (uint16_t *)out, T, H, W, C, row0, row_n);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 

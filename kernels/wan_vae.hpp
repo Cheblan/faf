@@ -42,11 +42,12 @@ namespace strix::kernels {
 // bounds. K order = (C, dt, dh, dw). front_pad = kt-1-cache_T for a fully-cached chunk.
 void im2col_causal(const void *x, const void *cache, void *out, int64_t T, int64_t H, int64_t W, int64_t C,
                    int64_t kt, int64_t kh, int64_t kw, int64_t pad_h, int64_t pad_w, int64_t front_pad,
-                   int64_t cache_T, hipStream_t stream);
+                   int64_t cache_T, hipStream_t stream, int64_t row0 = 0, int64_t row_n = -1);
 
 // Per-frame 3x3 zero-padded unfold (resample conv2d): x [T, H, W, C] -> out [T*H*W, C*9],
 // out[(t*H+h)*W+w, c*9 + kh*3 + kw] = x[t, h+kh-1, w+kw-1, c] (0 out of bounds). No temporal mixing.
-void im2col_2d_3x3(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream);
+void im2col_2d_3x3(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream,
+                   int64_t row0 = 0, int64_t row_n = -1);
 
 // Per-frame nearest 2x: x [T, H, W, C] -> out [T, 2H, 2W, C]; out[t, 2h+a, 2w+b, c] = x[t, h, w, c].
 void nearest2x(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream);

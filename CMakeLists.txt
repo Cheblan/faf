@@ -417,6 +417,9 @@ strix_add_exe(bench_ht4 strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_dit_gemm strix_kernels strix_formats strix_runtime)
 strix_add_exe(bench_dit_attn strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_attn_kernel strix_kernels)
+add_executable(bench_vae_im2col tools/bench_vae_im2col.hip)
+strix_hip_sources(bench_vae_im2col tools/bench_vae_im2col.hip)
+target_link_libraries(bench_vae_im2col PRIVATE strix_kernels)
 strix_add_exe(bench_dit_quant strix_kernels strix_formats strix_runtime)
 
 add_custom_target(tools DEPENDS

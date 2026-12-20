@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include "runtime/wan_vae.hpp"
 
@@ -144,9 +146,21 @@ void WanVae::conv3d(const void *x, const void *cache, int64_t T, int64_t H, int6
                     hipStream_t stream) const {
     const int64_t rows = T * H * W;
     const int64_t K = Cin * kt * kh * kw;
+    // Band the unfold+GEMM so the col tile stays L2-resident: the GEMM re-reads the A operand
+    // once per N-tile block (Cout/128 of them), which at full-col scale is Cout/128 DRAM passes.
     DeviceBuffer<uint16_t> col((size_t)rows * K, "wan im2col_causal");
+    const auto t0 = std::chrono::steady_clock::now();
     kernels::im2col_causal(x, cache, col.get(), T, H, W, Cin, kt, kh, kw, pad_h, pad_w, front_pad, cache_T, stream);
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+    const auto t1 = std::chrono::steady_clock::now();
     kernels::vision_linear_bias(col.get(), weight(wname), weight(bname), out, rows, Cout, K, act_, stream);
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+    const double t3d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    const double tim2col = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::fprintf(stderr,
+                 "VT conv3d T=%lld H=%lld W=%lld Cin=%lld Cout=%lld rows=%lld K=%lld colMB=%.0f im2col=%.1f gemm=%.1f\n",
+                 (long long)T, (long long)H, (long long)W, (long long)Cin, (long long)Cout, (long long)rows,
+                 (long long)K, (double)rows * K * 2 / 1e6, tim2col, t3d);
 }
 
 void WanVae::conv1x1(const void *x, int64_t rows, int64_t Cin, int64_t Cout, const std::string &wname,
@@ -159,8 +173,18 @@ void WanVae::conv2d_3x3(const void *x, int64_t T, int64_t H, int64_t W, int64_t 
     const int64_t rows = T * H * W;
     const int64_t K = Cin * 9;
     DeviceBuffer<uint16_t> col((size_t)rows * K, "wan im2col_2d");
+    const auto t0 = std::chrono::steady_clock::now();
     kernels::im2col_2d_3x3(x, col.get(), T, H, W, Cin, stream);
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+    const auto t1 = std::chrono::steady_clock::now();
     kernels::vision_linear_bias(col.get(), weight(wname), weight(bname), out, rows, Cout, K, act_, stream);
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream));
+    const double t2d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    const double tim2col = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::fprintf(stderr,
+                 "VT conv2d T=%lld H=%lld W=%lld Cin=%lld Cout=%lld rows=%lld K=%lld colMB=%.0f im2col=%.1f gemm=%.1f\n",
+                 (long long)T, (long long)H, (long long)W, (long long)Cin, (long long)Cout, (long long)rows,
+                 (long long)K, (double)rows * K * 2 / 1e6, tim2col, t2d);
 }
 
 void WanVae::rms(const void *x, const std::string &gname, void *out, int64_t rows, int64_t D,
