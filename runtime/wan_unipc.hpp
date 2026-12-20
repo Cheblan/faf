@@ -109,7 +109,6 @@ inline double uni_pc_predict(double m0, double x, const std::vector<double> &sig
 
     const double hh = cfg.predict_x0 ? -h : h;
     const double h_phi_1 = std::expm1(hh);
-    const double factorial_1 = 1.0;
     const double B_h = cfg.solver_bh1 ? hh : std::expm1(hh);
 
     // rhos_p: order==2 uses the closed form [0.5]; higher orders solve R*rhos = b (unused here since
@@ -169,6 +168,94 @@ inline double uni_pc_predict(double m0, double x, const std::vector<double> &sig
     const double x_t_ = (sigma_t / sigma_s0) * x - alpha_t * h_phi_1 * m0;
     const double x_t = x_t_ - alpha_t * B_h * pred_res;
     return x_t;
+}
+
+// Solve A * rhos = b (n x n) by Gaussian elimination with partial pivoting, mirroring numpy's
+// linalg.solve (LAPACK gesv). Only ever called at n == solver_order (2) for the shipped config.
+inline std::vector<double> uni_pc_solve(std::vector<std::vector<double>> A, std::vector<double> b) {
+    const int n = (int)b.size();
+    for (int c = 0; c < n; ++c) {
+        int piv = c;
+        for (int r = c + 1; r < n; ++r)
+            if (std::fabs(A[(size_t)r][(size_t)c]) > std::fabs(A[(size_t)piv][(size_t)c])) piv = r;
+        if (piv != c) {
+            std::swap(A[(size_t)c], A[(size_t)piv]);
+            std::swap(b[(size_t)c], b[(size_t)piv]);
+        }
+        const double d = A[(size_t)c][(size_t)c];
+        if (std::fabs(d) < 1e-300) continue;
+        for (int r = c + 1; r < n; ++r) {
+            const double f = A[(size_t)r][(size_t)c] / d;
+            for (int k = c; k < n; ++k) A[(size_t)r][(size_t)k] -= f * A[(size_t)c][(size_t)k];
+            b[(size_t)r] -= f * b[(size_t)c];
+        }
+    }
+    std::vector<double> rhos((size_t)n, 0.0);
+    for (int r = n - 1; r >= 0; --r) {
+        double s = b[(size_t)r];
+        for (int k = r + 1; k < n; ++k) s -= A[(size_t)r][(size_t)k] * rhos[(size_t)k];
+        rhos[(size_t)r] = (std::fabs(A[(size_t)r][(size_t)r]) < 1e-300) ? 0.0 : s / A[(size_t)r][(size_t)r];
+    }
+    return rhos;
+}
+
+// One UniC B(h) corrector step. m0 is the current x0 (model_outputs[-1]); last_sample is the
+// pre-predictor sample and this_sample the current one; model_t is the current x0 prediction. The
+// corrector runs BEFORE the predictor and uses sigma_t = sigmas[step_index], sigma_s0 =
+// sigmas[step_index-1]; the D1 taps step_index-(i+1) (one step behind the predictor). Order 1 uses
+// rhos_c = [0.5]; order >= 2 solves the full order x order R*rhos = b. Returns the corrected sample.
+inline double uni_pc_correct(double m0, double last_sample, double this_sample, double model_t,
+                             const std::vector<double> &sigmas, int step_index, int order,
+                             const std::vector<double> &model_outputs, const WanUniPCConfig &cfg) {
+    const double sigma_t = sigmas[(size_t)step_index];
+    const double sigma_s0 = sigmas[(size_t)(step_index - 1)];
+    const double alpha_t = 1.0 - sigma_t, st = sigma_t;
+    const double alpha_s0 = 1.0 - sigma_s0, ss0 = sigma_s0;
+    const double lambda_t = std::log(alpha_t) - std::log(st);
+    const double lambda_s0 = std::log(alpha_s0) - std::log(ss0);
+    const double h = lambda_t - lambda_s0;
+
+    std::vector<double> rks, D1s;
+    for (int i = 1; i < order; ++i) {
+        const double si = sigmas[(size_t)(step_index - (i + 1))];
+        const double mi = model_outputs[model_outputs.size() - (size_t)(i + 1)];
+        const double a_si = 1.0 - si, s_si = si;
+        const double lambda_si = std::log(a_si) - std::log(s_si);
+        const double rk = (lambda_si - lambda_s0) / h;
+        rks.push_back(rk);
+        D1s.push_back((mi - m0) / rk);
+    }
+    rks.push_back(1.0);
+
+    const double hh = cfg.predict_x0 ? -h : h;
+    const double h_phi_1 = std::expm1(hh);
+    const double B_h = cfg.solver_bh1 ? hh : std::expm1(hh);
+
+    std::vector<double> rhos_c;
+    if (order == 1) {
+        rhos_c.push_back(0.5);
+    } else {
+        const int m = order;
+        std::vector<std::vector<double>> R((size_t)m, std::vector<double>((size_t)m, 0.0));
+        std::vector<double> b((size_t)m, 0.0);
+        double h_phi_k = h_phi_1 / hh - 1.0;
+        double factorial_i = 1.0;
+        for (int i = 1; i <= order; ++i) {
+            for (int j = 0; j < m; ++j) R[(size_t)(i - 1)][(size_t)j] = std::pow(rks[(size_t)j], (double)(i - 1));
+            b[(size_t)(i - 1)] = h_phi_k * factorial_i / B_h;
+            factorial_i *= (double)(i + 1);
+            h_phi_k = h_phi_k / hh - 1.0 / factorial_i;
+        }
+        rhos_c = uni_pc_solve(R, b);
+    }
+
+    double corr_res = 0.0;
+    // rhos_c[:-1] (order-1 entries) contracts D1s (order-1 entries); rhos_c.back() multiplies D1_t below.
+    for (size_t k = 0; k < D1s.size(); ++k) corr_res += rhos_c[(size_t)k] * D1s[(size_t)k];
+    const double D1_t = model_t - m0;
+    const double x_t_ = (sigma_t / sigma_s0) * last_sample - alpha_t * h_phi_1 * m0;
+    (void)this_sample;
+    return x_t_ - alpha_t * B_h * (corr_res + rhos_c.back() * D1_t);
 }
 
 }  // namespace strix
