@@ -1,0 +1,166 @@
+#include "runtime/wan_gen.hpp"
+
+#include "common/bf16.hpp"
+#include "common/check.hpp"
+#include "common/hip_check.hpp"
+#include "runtime/device_buffer.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace strix {
+
+namespace {
+
+// Patchify the normalized latent x [C, T, H, W] (channels-first, flat) into the DiT's [tokens, patch_in]
+// bf16 patch grid. Token = (t, hb, wb) row-major; within a patch the 192 values are (c, p1, p2)
+// row-major: d = c*(ph*pw) + p1*pw + p2. Matches ref_wan_dit.forward_dit's reshape/transpose and
+// tools/smoke_wan_dit.cpp. ph = pw = 2, pt = 1.
+void patchify(const std::vector<double> &x, std::vector<uint16_t> &z_p, int64_t C, int64_t T, int64_t H, int64_t W,
+              int64_t ppf, int64_t pph, int64_t ppw) {
+    const int64_t ph = 2, pw = 2;
+    const int64_t pin = C * ph * pw;  // 192
+    z_p.assign((size_t)ppf * pph * ppw * pin, 0);
+    for (int64_t t = 0; t < ppf; ++t)
+        for (int64_t hb = 0; hb < pph; ++hb)
+            for (int64_t wb = 0; wb < ppw; ++wb) {
+                const int64_t token = t * (pph * ppw) + hb * ppw + wb;
+                for (int64_t c = 0; c < C; ++c)
+                    for (int64_t p1 = 0; p1 < ph; ++p1)
+                        for (int64_t p2 = 0; p2 < pw; ++p2) {
+                            const int64_t h = hb * ph + p1, w = wb * pw + p2;
+                            z_p[(size_t)(token * pin + c * ph * pw + p1 * pw + p2)] =
+                                f32_to_bf16_bits((float)x[c * T * H * W + t * H * W + h * W + w]);
+                        }
+            }
+}
+
+// Unpatchify the DiT velocity [tokens, patch_in] bf16 back to [C, T, H, W] fp32 (channels-first flat).
+// Within a patch the 192 values are (p1, p2, oc) row-major: d = p1*(pw*oc) + p2*oc + oc. This is the
+// INVERSE pack of patchify (the output head uses a different patch layout than the input patchify).
+void unpatchify(const std::vector<uint16_t> &v_p, std::vector<double> &vel, int64_t C, int64_t T, int64_t H,
+                int64_t W, int64_t ppf, int64_t pph, int64_t ppw) {
+    const int64_t ph = 2, pw = 2;
+    const int64_t pin = C * ph * pw;  // 192
+    const int64_t oc = C;             // 48
+    vel.assign((size_t)C * T * H * W, 0.0);
+    for (int64_t t = 0; t < ppf; ++t)
+        for (int64_t hb = 0; hb < pph; ++hb)
+            for (int64_t wb = 0; wb < ppw; ++wb) {
+                const int64_t token = t * (pph * ppw) + hb * ppw + wb;
+                for (int64_t o = 0; o < oc; ++o)
+                    for (int64_t p1 = 0; p1 < ph; ++p1)
+                        for (int64_t p2 = 0; p2 < pw; ++p2) {
+                            const int64_t h = hb * ph + p1, w = wb * pw + p2;
+                            vel[o * T * H * W + t * H * W + h * W + w] =
+                                bf16_bits_to_f32(v_p[(size_t)(token * pin + p1 * (pw * oc) + p2 * oc + o)]);
+                        }
+            }
+}
+
+}  // namespace
+
+WanVideoGenerator::WanVideoGenerator(const std::string &dit_path, const std::string &vae_path)
+    : dit_(std::make_unique<WanDiT>(dit_path, kernels::Act::BF16)),
+      vae_(std::make_unique<WanVae>(vae_path, kernels::Act::BF16)) {}
+
+void WanVideoGenerator::generate(const float *text, int64_t text_len, const std::vector<float> &z_init, int64_t T,
+                                 int64_t H, int64_t W, int64_t num_steps, std::vector<uint16_t> &out_frames,
+                                 hipStream_t stream) {
+    const auto &D = dit_->dims();
+    const int64_t C = D.in_ch;         // 48
+    const int64_t text_dim = D.text_dim;  // 4096
+    const int64_t pt = 1, ph = 2, pw = 2;
+    STRIX_CHECK(T % pt == 0 && H % ph == 0 && W % pw == 0, "wan_gen: latent dims must be divisible by the [1,2,2] "
+                                                             "patch (T,H,W)=", T, H, W);
+    const int64_t ppf = T / pt, pph = H / ph, ppw = W / pw;
+    const int64_t tokens = ppf * pph * ppw;
+    const int64_t n = C * T * H * W;  // latent elements
+
+    // Initial normalized latent (channels-first flat).
+    std::vector<double> x((size_t)n);
+    STRIX_CHECK((int64_t)z_init.size() == n, "wan_gen: z_init has ", z_init.size(), " elements, expected ", n);
+    for (int64_t e = 0; e < n; ++e) x[(size_t)e] = z_init[(size_t)e];
+
+    // UniPC schedule + the diffusers step() bookkeeping.
+    const auto sched = compute_uni_pc_schedule((int)num_steps, unipc_);
+    const int SO = unipc_.solver_order;
+    std::vector<std::vector<double>> hist((size_t)n);  // per-element x0 ring (newest last)
+    std::vector<double> last_sample((size_t)n, 0.0);
+    bool has_last = false;
+    int lower_order_nums = 0, this_order = 1;
+
+    // Device buffers: text uploaded once; z/o reused across steps.
+    std::vector<uint16_t> text_bf((size_t)text_len * text_dim);
+    for (int64_t i = 0; i < text_len * text_dim; ++i) text_bf[(size_t)i] = f32_to_bf16_bits(text[i]);
+    DeviceBuffer<uint16_t> text_dev = DeviceBuffer<uint16_t>::from_host(text_bf, "wan_gen text");
+    DeviceBuffer<uint16_t> z_dev((size_t)tokens * D.patch_in, "wan_gen z");
+    DeviceBuffer<uint16_t> o_dev((size_t)tokens * D.patch_in, "wan_gen out");
+
+    std::vector<double> vel((size_t)n);
+    for (int step = 0; step < num_steps; ++step) {
+        const double sigma_t = sched.sigmas[(size_t)step];
+        // Patchify the current latent and run one DiT step. The timestep is the scheduler's int64 value
+        // (diffusers casts self.timesteps to int64), matching ref_wan_e2e.py's float(timesteps[step]).
+        std::vector<uint16_t> z_p;
+        patchify(x, z_p, C, T, H, W, ppf, pph, ppw);
+        z_dev.upload(z_p);
+        const float timestep = (float)(int64_t)sched.timesteps[(size_t)step];
+        WanDiTStep s{z_dev.get(), text_dev.get(), text_len, timestep, ppf, pph, ppw, o_dev.get()};
+        dit_->forward(s, stream);
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: DiT forward step ", step);
+        std::vector<uint16_t> v_out = o_dev.to_host();
+        unpatchify(v_out, vel, C, T, H, W, ppf, pph, ppw);
+
+        // flow_prediction -> x0, then the corrector (before the predictor) + predictor.
+        std::vector<double> x0((size_t)n);
+        for (int64_t e = 0; e < n; ++e) x0[(size_t)e] = uni_pc_convert_model_output(vel[(size_t)e], x[(size_t)e], sigma_t);
+        if (step > 0 && has_last) {
+            for (int64_t e = 0; e < n; ++e)
+                x[(size_t)e] = uni_pc_correct(hist[(size_t)e].back(), last_sample[(size_t)e], x[(size_t)e],
+                                              x0[(size_t)e], sched.sigmas, step, this_order, hist[(size_t)e], unipc_);
+        }
+        for (int64_t e = 0; e < n; ++e) {
+            hist[(size_t)e].push_back(x0[(size_t)e]);
+            if ((int)hist[(size_t)e].size() > SO) hist[(size_t)e].erase(hist[(size_t)e].begin());
+        }
+        this_order = unipc_.lower_order_final ? std::min((int)unipc_.solver_order, (int)(num_steps - step))
+                                              : (int)unipc_.solver_order;
+        this_order = std::min(this_order, lower_order_nums + 1);
+        last_sample = x;
+        has_last = true;
+        for (int64_t e = 0; e < n; ++e)
+            x[(size_t)e] = uni_pc_predict(x0[(size_t)e], x[(size_t)e], sched.sigmas, step, this_order,
+                                          hist[(size_t)e], unipc_);
+        if (lower_order_nums < SO) ++lower_order_nums;
+    }
+    x_final_ = x;
+
+    // Denormalize (z*std + mean) and hand the VAE its channels-last [T*H*W, C] bf16 input.
+    const std::vector<double> &mean = vae_->latents_mean();
+    const std::vector<double> &stdv = vae_->latents_std();
+    STRIX_CHECK((int64_t)mean.size() == C && (int64_t)stdv.size() == C, "wan_gen: denorm stats must have C=", C,
+                " channels (got ", mean.size(), "/", stdv.size(), ")");
+    std::vector<uint16_t> z_cl((size_t)(T * H * W) * C);
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t h = 0; h < H; ++h)
+            for (int64_t w = 0; w < W; ++w)
+                for (int64_t c = 0; c < C; ++c) {
+                    const double v = x[c * T * H * W + t * H * W + h * W + w] * stdv[(size_t)c] + mean[(size_t)c];
+                    z_cl[(size_t)((t * H * W + h * W + w) * C + c)] = f32_to_bf16_bits((float)v);
+                }
+
+    const auto &VD = vae_->dims();
+    const int64_t T_out = 1 + VD.temporal_scale * (T - 1);
+    const int64_t H_out = H * VD.spatial_scale;
+    const int64_t W_out = W * VD.spatial_scale;
+    // decode() reads z and writes out as DEVICE pointers (it feeds them to device kernels), so stage the
+    // denormalized latent up and the frames back down.
+    DeviceBuffer<uint16_t> z_vae_dev = DeviceBuffer<uint16_t>::from_host(z_cl, "wan_gen vae z");
+    DeviceBuffer<uint16_t> out_vae_dev((size_t)T_out * H_out * W_out * 3, "wan_gen vae out");
+    vae_->decode(z_vae_dev.get(), T, H, W, out_vae_dev.get(), stream);
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: VAE decode");
+    out_frames = out_vae_dev.to_host();
+}
+
+}  // namespace strix

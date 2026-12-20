@@ -248,6 +248,7 @@ add_library(strix_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime
     runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/qwen_image_vae.cpp runtime/qwen_image_gen.cpp
     runtime/wan_vae.cpp
     runtime/wan_dit.cpp
+    runtime/wan_gen.cpp
     runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
@@ -370,6 +371,7 @@ strix_add_exe(smoke_qwen_image_txt strix_model)
 strix_add_exe(smoke_qwen_image_vae strix_model)
 strix_add_exe(smoke_wan_vae strix_model)
 strix_add_exe(smoke_wan_dit strix_model)
+strix_add_exe(gen_wan_video strix_model)
 # Host-only flow-match schedule dumper (no GPU); cross-checked by ref_qwen_image_scheduler.py.
 strix_add_exe(dump_qwen_scheduler strix_formats)
 strix_add_exe(dump_wan_unipc strix_formats)
