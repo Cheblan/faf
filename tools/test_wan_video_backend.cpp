@@ -37,8 +37,14 @@ int main(int argc, char **argv) {
         bad.width = 100;  // not a multiple of 16
         backend->generate_gif(bad);
     } catch (const std::exception &) { ++rejected; }
-    std::printf("rejections (expect 2): %d\n", rejected);
-    if (rejected != 2) return 1;
+    try {
+        strix::VideoGenRequest bad;
+        bad.prompt = "x";
+        bad.guidance_scale = 0.5;  // CFG scale must be >= 1
+        backend->generate_gif(bad);
+    } catch (const std::exception &) { ++rejected; }
+    std::printf("rejections (expect 3): %d\n", rejected);
+    if (rejected != 3) return 1;
 
     strix::VideoGenRequest req;
     req.prompt = "A red fox running through a snowy forest at dawn";
@@ -57,6 +63,19 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::printf("generated GIF %zu bytes, magic ok\n", gif.size());
+
+    // CFG path: guidance_scale > 1 encodes the negative prompt through UMT5 and runs a second DiT
+    // forward per step; the serve stack must produce a valid GIF through that path too.
+    strix::VideoGenRequest cfgreq = req;
+    cfgreq.guidance_scale = 5.0;
+    cfgreq.negative_prompt = "";  // the pipeline's default negative prompt
+    const std::vector<uint8_t> gif_cfg = backend->generate_gif(cfgreq);
+    if (gif_cfg.size() < 6 || std::memcmp(gif_cfg.data(), magic, 6) != 0) {
+        std::fprintf(stderr, "test_wan_video_backend: bad CFG GIF (size %zu)\n", gif_cfg.size());
+        return 1;
+    }
+    std::printf("generated CFG GIF %zu bytes, magic ok\n", gif_cfg.size());
+
     if (argc > 5) {
         std::FILE *f = std::fopen(argv[5], "wb");
         if (f) {
