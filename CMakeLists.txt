@@ -272,6 +272,7 @@ add_library(strix_serve STATIC
     serve/grammar_cache.cpp
     serve/unicode.cpp
     serve/tokenizer.cpp
+    serve/gif_encoder.cpp
     serve/wan_tokenizer.cpp
     serve/chat_template.cpp
     serve/sampler.cpp
@@ -334,6 +335,7 @@ strix_add_exe(test_token_mask strix_serve)
 strix_add_exe(bench_token_mask strix_serve)
 strix_add_exe(check_qwen_tokenizer strix_serve)
 strix_add_exe(check_wan_tokenizer strix_serve)
+strix_add_exe(test_gif_encoder strix_serve)
 strix_add_exe(test_online_mtp_lut strix_serve)
 strix_add_exe(test_leviathan_sampler strix_serve)
 strix_add_exe(bench_logprob strix_serve)
