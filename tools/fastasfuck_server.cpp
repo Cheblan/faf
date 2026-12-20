@@ -1102,12 +1102,15 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
 
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
     const bool kv_q8 = (kv_format == KvFormat::Q8);
+    const kernels::AttnPrecision attn_prec = parse_attention_precision(settings.text("attention-precision"));
+    const kernels::DrPrecision gdn_prec = parse_gdn_precision(settings.text("gdn-precision"));
     const bool use_uncensor = settings.on("uncensor");
     const std::string uncensor_spec_path =
         use_uncensor ? resolve_ablit_spec_path(weights, "mistral5-nano-uncensor") : std::string();
     const std::optional<AblitSpec> ablit_spec =
         use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
     Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
+    backend.set_precision(attn_prec, gdn_prec);
     backend.set_draft_vocab_filter(filter_spec.canonical);
     if (ablit_spec) {
         backend.set_ablit(*ablit_spec);

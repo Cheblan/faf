@@ -1131,7 +1131,7 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kFlashAttn);
             dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
-                                  attn_scale, act, stream_, sws);
+                                  attn_scale, act, stream_, sws, attn_precision_);
         }
         if (!save_verify) {
             std::swap(st.kv8_tail[static_cast<size_t>(dsa_layer_idx)],
@@ -1443,6 +1443,11 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                 ablit_mlp_w, ablit_pos_only, ablit_rank);
         }
     }
+}
+
+void Mistral5Session::set_precision(kernels::AttnPrecision attn, kernels::DrPrecision gdn) {
+    attn_precision_ = attn;
+    gdn_precision_ = gdn;
 }
 
 void Mistral5Session::set_ablit(const AblitSpec &spec) {
