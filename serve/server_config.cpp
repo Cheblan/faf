@@ -358,6 +358,9 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "prefill delta rule products: half-u (F16, the state-carrying products as F16 hi + lo pairs, Q / K staged "
          "exactly; ~3% faster prefill at 120k than exact, state error ~9e-6), exact (BF16 hi + lo, near FP32), half (one "
          "F16 product, operands power-of-two scaled; state error ~4e-4) or fast (one BF16 product, state error ~3e-3)"},
+        {"gdp-precision", K::Text, 0, 0, "half-u",
+         "Mistral 5 prefill GDP (Householder-3) products: half-u (chunked WY/UT WMMA with F16 hi + lo on U/PU/K~^T U; "
+         "~1.62x faster than exact), half (single F16 WMMA; ~1.83x faster) or exact (sequential FP32 scan)"},
         {"attention-precision", K::Text, 0, 0, "fast",
          "prefill attention's P * V: exact (P as BF16 hi + lo) or fast (P as one BF16 term, as flash attention does)"},
         {"kv-cache", K::Text, 0, 0, "q8",

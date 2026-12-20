@@ -22,7 +22,7 @@ public:
     void set_draft_vocab_filter(std::string f) { draft_vocab_filter_ = std::move(f); }
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
-    void set_precision(kernels::AttnPrecision attn, kernels::DrPrecision gdn) { session_->set_precision(attn, gdn); }
+    void set_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp) { session_->set_precision(attn, gdp); }
     uint64_t state_bytes_at(int64_t n) const { return static_cast<uint64_t>(session_->state_bytes(n, 0)); }
 
     int64_t capacity() const override { return session_->capacity(); }

@@ -9,7 +9,7 @@
 #include "kernels/ablit.hpp"
 #include "kernels/attention_gqa.hpp"
 #include "kernels/embedding.hpp"
-#include "kernels/gdn.hpp"
+#include "kernels/gdp.hpp"
 #include "kernels/linear_ht4.hpp"
 #include "kernels/logits_bias.hpp"
 #include "kernels/logits_topk.hpp"
@@ -41,6 +41,8 @@ struct Mistral5BlockInfo {
     char ffn = 0;      // '-' = Dense, 'E' = MoE, 0 = none
     int state_idx = 0; // index into GDP states (if 'M') or DSA KV caches (if '*')
 };
+
+kernels::GdpPrecision parse_gdp_precision(const std::string &v);
 
 struct Mistral5Dims {
     int64_t d = 3072, n_blocks = 40, head_dim = 256, n_heads = 16, n_kv_heads = 1;
@@ -280,9 +282,9 @@ public:
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
-    void set_precision(kernels::AttnPrecision attn, kernels::DrPrecision gdn);
+    void set_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp);
     kernels::AttnPrecision attention_precision() const { return attn_precision_; }
-    kernels::DrPrecision gdn_precision() const { return gdn_precision_; }
+    kernels::GdpPrecision gdp_precision() const { return gdp_precision_; }
 
     std::vector<float> forward_image(const std::vector<int32_t> &ids, const ImageInput &image,
                                      int64_t n_logits = 1, int seq = 0);
@@ -398,7 +400,7 @@ private:
     bool use_mtp_ = false;
     bool kv_q8_ = false;
     kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Fast;
-    kernels::DrPrecision gdn_precision_ = kernels::DrPrecision::HalfU;
+    kernels::GdpPrecision gdp_precision_ = kernels::GdpPrecision::HalfU;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     hipStream_t stream_ = nullptr;
     std::unique_ptr<runtime::KvPagePool> kv_pool_;
