@@ -123,7 +123,8 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `gdn-precision` | `Text` | `half-u`, `half`, `fast`, `exact` | `half-u` | Precision for GDN linear attention recurrent gates: `half-u` (FP16 inputs with FP32 accumulator via WMMA, U-path products as F16 hi + lo), `half` (one F16 product), `fast` (one BF16 product), or `exact` (BF16 hi + lo products). |
-| `attention-precision` | `Text` | `fast`, `exact` | `fast` | Precision for QSA windowed attention softmax and dot-product kernels: `fast` (P as one BF16 term, faster execution) or `exact` (P as BF16 hi + lo products). |
+| `gdp-precision` | `Text` | `half-u`, `half`, `exact` | `half-u` | Precision for Mistral 5 prefill GDP (Householder-3) layers: `half-u` (strip-MALL chunked WY/UT WMMA with F16 hi + lo on `U`/`PU`/`K~^T U`, ~1.62x faster than `exact`), `half` (single F16 WMMA, ~1.83x faster), or `exact` (sequential FP32 scan). |
+| `attention-precision` | `Text` | `fast`, `exact` | `fast` | Precision for QSA windowed attention and Mistral 5 DSA sparse attention prefill kernels: `fast` (QSA: P as one BF16 term; DSA: `Bc=128` register-K WMMA v2) or `exact` (QSA: P as BF16 hi + lo products; DSA: v1 kernel). |
 
 ---
 
