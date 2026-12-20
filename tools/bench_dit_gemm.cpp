@@ -16,6 +16,7 @@
 #include "common/hip_check.hpp"
 #include "common/hip_runtime.hpp"
 #include "kernels/linear_wmma.hpp"
+#include "kernels/vision.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +32,9 @@ using namespace strix;
 using namespace strix::kernels;
 
 namespace {
+
+// bench() closes over the stream for the gemm lambda; declared at namespace scope to keep bench() tidy.
+static hipStream_t stream_ = nullptr;
 
 template <typename T>
 struct GpuBuf {
@@ -58,6 +62,7 @@ struct Shape {
     const char *name;
     int64_t M, N, K;
     bool calibration = false;
+    bool wan = false;  // Wan2.2-TI2V-5B DiT shape: bench vision_linear_bias AND linear_bf16w_wmma
 };
 
 struct Result {
@@ -66,7 +71,7 @@ struct Result {
     double gb_s = 0;  // weight bytes moved per second
 };
 
-Result bench(const Shape &s, Act out_act, int trials) {
+Result bench(const Shape &s, Act out_act, int trials, bool use_vlb = false) {
     const int64_t M = s.M, N = s.N, K = s.K;
     std::vector<uint16_t> hx((size_t)M * K), hw((size_t)N * K);
     {
@@ -76,16 +81,27 @@ Result bench(const Shape &s, Act out_act, int trials) {
         for (auto &v : hw) v = f32_to_bf16(ud(rng));
     }
     GpuBuf<uint16_t> dx((size_t)M * K), dw((size_t)N * K);
+    // vision_linear_bias takes the bias in the activation dtype (bf16 here); zeros so the add is cheap.
+    GpuBuf<uint16_t> db((size_t)N);
     const size_t y_bytes = (out_act == Act::F32) ? (size_t)M * N * 4 : (size_t)M * N * 2;
     GpuBuf<uint8_t> dy(y_bytes);
     STRIX_HIP_CHECK(hipMemcpy(dx.ptr, hx.data(), hx.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
     STRIX_HIP_CHECK(hipMemcpy(dw.ptr, hw.data(), hw.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    if (use_vlb) STRIX_HIP_CHECK(hipMemset(db.ptr, 0, (size_t)N * sizeof(uint16_t)));
+
+    auto gemm = [&](void *y) {
+        if (use_vlb)
+            kernels::vision_linear_bias(dx.ptr, dw.ptr, db.ptr, y, M, N, K, Act::BF16, stream_);
+        else
+            kernels::linear_bf16w_wmma(dx.ptr, dw.ptr, y, M, N, K, Act::BF16, out_act, stream_);
+    };
 
     hipStream_t stream = nullptr;
+    stream_ = stream;
     STRIX_HIP_CHECK(hipStreamCreate(&stream));
     // 8 untimed warmups so the SMU clocks settle (bench_ht4's protocol).
     for (int i = 0; i < 8; ++i)
-        kernels::linear_bf16w_wmma(dx.ptr, dw.ptr, dy.ptr, M, N, K, Act::BF16, out_act, stream);
+        gemm(dy.ptr);
     STRIX_HIP_CHECK(hipStreamSynchronize(stream));
 
     std::vector<double> samples;
@@ -94,7 +110,7 @@ Result bench(const Shape &s, Act out_act, int trials) {
     STRIX_HIP_CHECK(hipEventCreate(&ev1));
     for (int i = 0; i < trials; ++i) {
         STRIX_HIP_CHECK(hipEventRecord(ev0, stream));
-        kernels::linear_bf16w_wmma(dx.ptr, dw.ptr, dy.ptr, M, N, K, Act::BF16, out_act, stream);
+        gemm(dy.ptr);
         STRIX_HIP_CHECK(hipEventRecord(ev1, stream));
         STRIX_HIP_CHECK(hipEventSynchronize(ev1));
         float ms = 0;
@@ -122,7 +138,8 @@ int main(int argc, char **argv) {
     STRIX_HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     std::printf("device: %s  CUs=%d  mem=%.1f GB  clock=%.0f MHz\n", prop.name, prop.multiProcessorCount,
                 prop.totalGlobalMem / (1024.0 * 1024 * 1024), prop.clockRate / 1000.0);
-    std::printf("trials=%d (median), 8 warmups each, linear_bf16w_wmma, out=BF16 unless noted\n\n", trials);
+    std::printf("trials=%d (median), 8 warmups each; wan rows bench BOTH kernels (vlb vs wmma), out=BF16 unless noted\n\n",
+                trials);
 
     // Qwen-Image-2.1 MMDiT per-stream projections: hidden 4096, FFN 12288.
     // M = sequence tokens: 4096 = 1024^2 with 2x2 patchify, 16384 = 1024^2 with patch 1,
@@ -142,19 +159,44 @@ int main(int argc, char **argv) {
         {"dit ffn_dn  M=8192 (CFG2)", 8192, 4096, 12288},
         {"dit qkv     M=32", 32, 12288, 4096},
         {"dit qkv     M=1", 1, 12288, 4096},
+        // Wan2.2-TI2V-5B DiT: hidden 3072 (24 heads x 128), ffn 14336, 30 layers.
+        // M=2304 = 512px short-test tokens; M=27280 = 704x1280 ref-scale tokens (GEMM-only rows,
+        // hang-safe: the size-dependent hang lives in the attention/workspace path, not here).
+        {"wan qkv/o   M=2304", 2304, 3072, 3072, false, true},
+        {"wan ffn_up  M=2304", 2304, 14336, 3072, false, true},
+        {"wan ffn_dn  M=2304", 2304, 3072, 14336, false, true},
+        {"wan qkv/o   M=27280", 27280, 3072, 3072, false, true},
+        {"wan ffn_up  M=27280", 27280, 14336, 3072, false, true},
+        {"wan ffn_dn  M=27280", 27280, 3072, 14336, false, true},
     };
 
     double calib_peak = 0;
     for (const Shape &s : shapes)
         if (s.calibration) calib_peak = std::max(calib_peak, bench(s, Act::BF16, trials).tflops);
 
-    std::printf("%-28s %6s %6s %6s %10s %9s %9s %7s\n", "shape", "M", "N", "K", "ms", "TFLOPS", "GB/s(w)", "%peak");
+    std::printf("%-34s %6s %6s %6s %10s %9s %9s %7s\n", "shape", "M", "N", "K", "ms", "TFLOPS", "GB/s(w)", "%peak");
     double dit_min_ratio = 1e30;
     bool dit_seen = false;
     for (const Shape &s : shapes) {
+        if (s.wan) {
+            // The two candidate GEMM kernels side by side: the dev-stage vision_linear_bias the
+            // video path uses today vs the tuned linear_bf16w_wmma family the bench calibrates on.
+            const Result rv = bench(s, Act::BF16, trials, true);
+            const Result rw = bench(s, Act::BF16, trials, false);
+            const char *names[2] = {"  vlb vision_linear_bias", "  wmma linear_bf16w_wmma"};
+            const Result *rs[2] = {&rv, &rw};
+            for (int k = 0; k < 2; ++k) {
+                const Result &r = *rs[k];
+                const double ratio = 100.0 * r.tflops / calib_peak;
+                std::printf("%-34s %6lld %6lld %6lld %10.3f %9.1f %9.1f %6.1f%%\n", names[k],
+                            (long long)s.M, (long long)s.N, (long long)s.K, r.ms, r.tflops, r.gb_s, ratio);
+            }
+            std::printf("%-34s -> wmma/vlb = %.2fx\n", "", rw.tflops / (rv.tflops > 0 ? rv.tflops : 1.0));
+            continue;
+        }
         const Result r = bench(s, Act::BF16, trials);
         const double ratio = 100.0 * r.tflops / calib_peak;
-        std::printf("%-28s %6lld %6lld %6lld %10.3f %9.1f %9.1f %6.1f%%%s\n", s.name, (long long)s.M, (long long)s.N,
+        std::printf("%-34s %6lld %6lld %6lld %10.3f %9.1f %9.1f %6.1f%%%s\n", s.name, (long long)s.M, (long long)s.N,
                     (long long)s.K, r.ms, r.tflops, r.gb_s, ratio, s.calibration ? "  (calib)" : "");
         if (!s.calibration && s.M >= 4096) {
             dit_min_ratio = std::min(dit_min_ratio, ratio);
