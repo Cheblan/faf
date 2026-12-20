@@ -94,8 +94,15 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
     int lower_order_nums = 0, this_order = 1;
 
     // Device buffers: text uploaded once; z/o reused across steps.
-    std::vector<uint16_t> text_bf((size_t)text_len * text_dim);
-    for (int64_t i = 0; i < text_len * text_dim; ++i) text_bf[(size_t)i] = f32_to_bf16_bits(text[i]);
+    // diffusers' _get_t5_prompt_embeds zero-pads/truncates text embeds to max_sequence_length=512 and
+    // the DiT cross-attention has NO text mask (attn2(..., None, None)), so the model expects exactly
+    // 512 text positions: real embeds first, zeros after (padded positions become a constant vector
+    // after text_embedder). Feeding fewer positions inflates the cross-attention output (~39x for a
+    // 13-token prompt) -> out-of-distribution text signal.
+    constexpr int64_t kTextMaxLen = 512;
+    const int64_t text_rows = std::min(text_len, kTextMaxLen);
+    std::vector<uint16_t> text_bf((size_t)kTextMaxLen * text_dim, 0);
+    for (int64_t i = 0; i < text_rows * text_dim; ++i) text_bf[(size_t)i] = f32_to_bf16_bits(text[i]);
     DeviceBuffer<uint16_t> text_dev = DeviceBuffer<uint16_t>::from_host(text_bf, "wan_gen text");
     DeviceBuffer<uint16_t> z_dev((size_t)tokens * D.patch_in, "wan_gen z");
     DeviceBuffer<uint16_t> o_dev((size_t)tokens * D.patch_in, "wan_gen out");
@@ -109,7 +116,7 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
         patchify(x, z_p, C, T, H, W, ppf, pph, ppw);
         z_dev.upload(z_p);
         const float timestep = (float)(int64_t)sched.timesteps[(size_t)step];
-        WanDiTStep s{z_dev.get(), text_dev.get(), text_len, timestep, ppf, pph, ppw, o_dev.get()};
+        WanDiTStep s{z_dev.get(), text_dev.get(), kTextMaxLen, timestep, ppf, pph, ppw, o_dev.get()};
         dit_->forward(s, stream);
         STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: DiT forward step ", step);
         std::vector<uint16_t> v_out = o_dev.to_host();
