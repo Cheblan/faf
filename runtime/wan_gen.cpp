@@ -6,6 +6,7 @@
 #include "runtime/device_buffer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -123,22 +124,34 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
     }
 
     std::vector<double> vel((size_t)n);
+    double dit_ms_total = 0, dit_ms_min = 1e30, dit_ms_max = 0;
+    double patch_ms = 0, post_ms = 0, unipc_ms = 0, neg_ms = 0;
     for (int step = 0; step < num_steps; ++step) {
         const double sigma_t = sched.sigmas[(size_t)step];
         // Patchify the current latent and run one DiT step. The timestep is the scheduler's int64 value
         // (diffusers casts self.timesteps to int64), matching ref_wan_e2e.py's float(timesteps[step]).
+        const auto t_patch0 = std::chrono::steady_clock::now();
         std::vector<uint16_t> z_p;
         patchify(x, z_p, C, T, H, W, ppf, pph, ppw);
         z_dev.upload(z_p);
+        patch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_patch0).count();
         const float timestep = (float)(int64_t)sched.timesteps[(size_t)step];
         WanDiTStep s{z_dev.get(), text_dev.get(), kTextMaxLen, timestep, ppf, pph, ppw, o_dev.get()};
+        const auto t_dit0 = std::chrono::steady_clock::now();
         dit_->forward(s, stream);
         STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: DiT forward step ", step);
+        const double dit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dit0).count();
+        dit_ms_total += dit_ms;
+        dit_ms_min = std::fmin(dit_ms_min, dit_ms);
+        dit_ms_max = std::fmax(dit_ms_max, dit_ms);
+        const auto t_post0 = std::chrono::steady_clock::now();
         std::vector<uint16_t> v_out = o_dev.to_host();
         unpatchify(v_out, vel, C, T, H, W, ppf, pph, ppw);
+        post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_post0).count();
         if (neg_ptr) {
             // Second forward on the negative text; diffusers CFG: uncond + gs*(cond-uncond). The
             // combined velocity is rounded to bf16 before the scheduler sees it (oracle to_bf16).
+            const auto t_neg0 = std::chrono::steady_clock::now();
             WanDiTStep sn{z_dev.get(), neg_ptr, kTextMaxLen, timestep, ppf, pph, ppw, o_dev.get()};
             dit_->forward(sn, stream);
             STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: DiT forward step ", step, " (uncond)");
@@ -150,6 +163,7 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
                     vel_uncond[(size_t)e] + opts.guidance_scale * (vel[(size_t)e] - vel_uncond[(size_t)e]);
                 vel[(size_t)e] = bf16_bits_to_f32(f32_to_bf16_bits((float)v));
             }
+            neg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_neg0).count();
         }
         if (step == 0 && std::getenv("WAN_VIDEO_DEBUG")) {
             double vmin = 1e30, vmax = -1e30, vsum = 0, vsum2 = 0;
@@ -166,6 +180,7 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
         }
 
         // flow_prediction -> x0, then the corrector (before the predictor) + predictor.
+        const auto t_unipc0 = std::chrono::steady_clock::now();
         std::vector<double> x0((size_t)n);
         for (int64_t e = 0; e < n; ++e) x0[(size_t)e] = uni_pc_convert_model_output(vel[(size_t)e], x[(size_t)e], sigma_t);
         if (step > 0 && has_last) {
@@ -186,8 +201,14 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
             x[(size_t)e] = uni_pc_predict(x0[(size_t)e], x[(size_t)e], sched.sigmas, step, this_order,
                                           hist[(size_t)e], unipc_);
         if (lower_order_nums < SO) ++lower_order_nums;
+        unipc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_unipc0).count();
     }
     x_final_ = x;
+    std::fprintf(stderr,
+                 "wan_gen: %lld steps, DiT %.1f ms/step avg (min %.1f max %.1f), total %.1f s | "
+                 "patch+upload %.2f s, to_host+unpatch %.2f s, neg %.2f s, unipc %.2f s | ",
+                 (long long)num_steps, dit_ms_total / (double)num_steps, dit_ms_min, dit_ms_max,
+                 dit_ms_total / 1000.0, patch_ms / 1000.0, post_ms / 1000.0, neg_ms / 1000.0, unipc_ms / 1000.0);
     if (std::getenv("WAN_VIDEO_DEBUG")) {
         double lmin = 1e30, lmax = -1e30, lsum = 0, lsum2 = 0;
         for (double v : x_final_) {
@@ -223,8 +244,11 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
     // denormalized latent up and the frames back down.
     DeviceBuffer<uint16_t> z_vae_dev = DeviceBuffer<uint16_t>::from_host(z_cl, "wan_gen vae z");
     DeviceBuffer<uint16_t> out_vae_dev((size_t)T_out * H_out * W_out * 3, "wan_gen vae out");
+    const auto t_vae0 = std::chrono::steady_clock::now();
     vae_->decode(z_vae_dev.get(), T, H, W, out_vae_dev.get(), stream);
     STRIX_HIP_CHECK(hipStreamSynchronize(stream), "wan_gen: VAE decode");
+    std::fprintf(stderr, "wan_gen: VAE decode %.1f s\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_vae0).count());
     out_frames = out_vae_dev.to_host();
 }
 
