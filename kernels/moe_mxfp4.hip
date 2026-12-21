@@ -7,8 +7,6 @@
 #include "kernels/moe_grouped.hpp"
 #include "kernels/wmma.hpp"
 
-#include <cstdlib>
-
 namespace faf::kernels {
 
 namespace {
@@ -579,11 +577,7 @@ inline void launch_mxfp4_combine_reduce_t(const float *partial, const int32_t *i
                                           float norm_eps, hipStream_t stream) {
     if (norm_w != nullptr && K_out <= 2048) {
         if constexpr (sizeof(T) == 2) {
-            static const bool decode = [] {
-                const char *e = std::getenv("FAF_MXFP4_REDUCE3");
-                return e && e[0] == '1' && !e[1];
-            }();
-            if (decode && M <= 16 && A == 10 && K_out == 768) {
+            if (M <= 16 && A == 10 && K_out == 768) {
                 hipLaunchKernelGGL((mxfp4_combine_reduce_rmsnorm_kernel<T, true>), dim3(static_cast<unsigned>(M)),
                                    dim3(256), 0, stream, partial, ids, coef, E, M, A, K_out, norm_w, norm_eps, y);
                 return;

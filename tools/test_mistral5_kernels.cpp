@@ -26,7 +26,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -238,8 +237,8 @@ void test_moe_mxfp4_dedup_bit_identity(hipStream_t stream) {
         return static_cast<uint16_t>(u >> 16);
     };
 
-    // With FAF_MXFP4_REDUCE3=1 the first 16 widths use the decode reduction. The same
-    // ungrouped API at M=17 always uses the generic kernel. Compare the common rows.
+    // Compare the specialized reduction at M=1..16 with the same rows from the
+    // generic kernel selected by the ungrouped API at M=17.
     {
         constexpr int64_t rows = 17;
         std::vector<uint16_t> h(rows * A * I), ref(rows * K), got(rows * K);
@@ -275,9 +274,7 @@ void test_moe_mxfp4_dedup_bit_identity(hipStream_t stream) {
             run(m, got.data());
             FAF_CHECK(std::memcmp(ref.data(), got.data(), m * K * 2) == 0, "MXFP4 combine+norm mismatch M=", m);
         }
-        const char *flag = std::getenv("FAF_MXFP4_REDUCE3");
-        std::printf("[PASS] moe_mxfp4: BF16 combine+norm M=1..16 matches M=17 (FAF_MXFP4_REDUCE3=%s)\n",
-                    flag ? flag : "unset");
+        std::printf("[PASS] moe_mxfp4: BF16 combine+norm M=1..16 matches M=17\n");
     }
 
     for (int64_t M : {2, 4, 8, 16}) {
