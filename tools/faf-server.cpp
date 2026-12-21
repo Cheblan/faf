@@ -207,6 +207,33 @@ struct MtpCalibResult {
     float bias = 0.0f;
 };
 
+std::vector<float> parse_mtp_verify_latencies(const std::string &v_lat_cfg) {
+    if (v_lat_cfg == "auto" || v_lat_cfg.empty()) return {};
+    std::vector<float> grid = {0.0f};
+    std::stringstream ss(v_lat_cfg);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+        size_t start = token.find_first_not_of(" \t");
+        size_t end = token.find_last_not_of(" \t");
+        FAF_CHECK(start != std::string::npos,
+                  "faf-server: --mtp-verify-latencies '", v_lat_cfg, "' has an empty entry");
+        const std::string trimmed = token.substr(start, end - start + 1);
+        size_t pos = 0;
+        float val = 0.0f;
+        try {
+            val = std::stof(trimmed, &pos);
+        } catch (const std::exception &) {
+            FAF_FAIL("faf-server: --mtp-verify-latencies has invalid number '", trimmed, "'");
+        }
+        FAF_CHECK(pos == trimmed.size() && std::isfinite(val) && val > 0.0f,
+                  "faf-server: --mtp-verify-latencies entry '", trimmed, "' must be a finite number > 0");
+        grid.push_back(val);
+    }
+    FAF_CHECK(grid.size() >= 2,
+              "faf-server: --mtp-verify-latencies '", v_lat_cfg, "' must contain at least one value");
+    return grid;
+}
+
 MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
                                      const Tokenizer &tok, const std::string &weights, int draft_head_bits,
                                      int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
@@ -214,18 +241,8 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
                                      bool use_mtp) {
     MtpCalibResult out;
     // Hardware latency profile comes from startup calibration / mtp_calib_cache.json (struct defaults as fallback).
-    const std::string v_lat_cfg = settings.text("mtp-verify-latencies");
-    if (v_lat_cfg != "auto" && !v_lat_cfg.empty()) {
-        std::vector<float> grid = {0.0f};
-        std::stringstream ss(v_lat_cfg);
-        std::string token;
-        while (std::getline(ss, token, ',')) {
-            try {
-                grid.push_back(std::stof(token));
-            } catch (...) {}
-        }
-        if (grid.size() >= 2) out.hw.verify_latencies = grid;
-    }
+    if (auto grid = parse_mtp_verify_latencies(settings.text("mtp-verify-latencies")); !grid.empty())
+        out.hw.verify_latencies = std::move(grid);
     out.alpha = (float)settings.number("mtp-alpha");
     out.beta = (float)settings.number("mtp-beta");
     out.bias = (float)settings.number("mtp-bias");
@@ -263,6 +280,7 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
 
     slog(LogLevel::Info, "startup: MTP calibration profile %s not cached: calibrating on the hardware",
          fp.substr(0, 12).c_str());
+    bool calib_ok = false;
     try {
         backend.forward_rows({100}, 1, false, 0);
 
@@ -408,12 +426,15 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
              "solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[%d]=%.2f ms",
              out.hw.draft_step_ms, (int)total_slots, out.hw.draft_batch_step_ms, out.hw.solo_verify_latencies[1],
              out.hw.solo_verify_latencies[4], out.hw.verify_latencies[4], last, out.hw.verify_latencies[last]);
+        calib_ok = true;
     } catch (const std::exception &ex) {
-        slog(LogLevel::Warning, "startup: [MTP_CALIB] live calibration failed (%s); using baseline", ex.what());
+        slog(LogLevel::Warning,
+             "startup: [MTP_CALIB] live calibration failed (%s); using baseline for this run without caching it",
+             ex.what());
         backend.reset();
     }
 
-    if (settings.on("mtp-calib-cache")) {
+    if (calib_ok && settings.on("mtp-calib-cache")) {
         MtpCalibratedProfile p_save;
         p_save.fingerprint = fp;
         p_save.model_id = cfg.model_id;
@@ -430,8 +451,8 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         p_save.acceptance.beta = out.beta;
         p_save.acceptance.bias = out.bias;
         p_save.acceptance.sample_count = 0;
-        save_cached_profile(cache_path, p_save);
-        slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
+        if (save_cached_profile(cache_path, p_save))
+            slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
     }
     return out;
 }
@@ -519,6 +540,24 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::string vocab_filter_spec_raw = settings.text("mtp-vocab-filter");
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
+
+    // Uncensor spec (uncensor = on): resolve and validate before the weight load so a missing/corrupt spec fails fast.
+    const bool use_uncensor = settings.on("uncensor");
+    const std::string uncensor_preset =
+        std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
+    const std::string uncensor_spec_path =
+        use_uncensor ? resolve_ablit_spec_path(weights, uncensor_preset) : std::string();
+    const std::optional<AblitSpec> ablit_spec =
+        use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
+    if (ablit_spec) {
+        FAF_CHECK(!ablit_spec->per_layer && ablit_spec->rank == 1,
+                  "faf-server: uncensor = on on qwen only supports rank-1 shared direction (got per_layer=",
+                  ablit_spec->per_layer ? "true" : "false", ", rank=", ablit_spec->rank, ") in '",
+                  uncensor_spec_path, "'");
+        FAF_CHECK(!ablit_spec->positive_only,
+                  "faf-server: uncensor = on with positive_only=true is not supported on qwen (in '",
+                  uncensor_spec_path, "')");
+    }
 
     // LM-head LoRA (lm-head-lora; off = none): read and checked before the weight load too - a wrong path or an
     // adapter that isn't an lm_head LoRA fails here, its d / vocab against the model right after the load.
@@ -644,14 +683,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
              served_vision->cfg.std[0], served_vision->cfg.std[1], served_vision->cfg.std[2],
              (long long)cfg.vision_preprocess_limit);
     }
-    const bool use_uncensor = settings.on("uncensor");
-    const std::string uncensor_preset =
-        std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
-    const std::string uncensor_spec_path =
-        use_uncensor ? resolve_ablit_spec_path(weights, uncensor_preset) : std::string();
-    const std::optional<AblitSpec> ablit_spec =
-        use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
-
     BackendT backend(model, slot_capacity, chunk, use_mtp, /*mtp_vocab=*/0, precision, kv_format, total_slots,
                      total_capacity);
     backend.set_draft_vocab_filter(filter_spec.canonical);
@@ -791,9 +822,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                 backend.session().capture_calibration_hidden_states(cal_ids, use_mtp && model.has_mtp() ? 64 : 0);
             const int64_t n_cal = (int64_t)u_cal.size() / model.dims().d;
             e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kPcaRank);
-            save_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
-            slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld computed from %lld hidden states and cached to %s",
-                 (long long)kPcaRank, (long long)n_cal, pca_cache_path.c_str());
+            if (save_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16))
+                slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld computed from %lld hidden states and cached to %s",
+                     (long long)kPcaRank, (long long)n_cal, pca_cache_path.c_str());
         }
         if (want_draft_2s) {
             model.make_draft_head_2s(e_bf16, kPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
@@ -853,6 +884,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         vocab_filter::cache_key(filter_spec, compact_ids) +
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
+        (use_uncensor ? "+uncensor" : "") +
         lm_head_lora_key +
         "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
 
@@ -1077,6 +1109,12 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
+    const bool use_uncensor = settings.on("uncensor");
+    const std::string uncensor_spec_path =
+        use_uncensor ? resolve_ablit_spec_path(weights, "mistral5-nano-uncensor") : std::string();
+    const std::optional<AblitSpec> ablit_spec =
+        use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
+
     Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, vision_weights);
 
     std::vector<int32_t> compact_ids;
@@ -1099,11 +1137,6 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const bool kv_q8 = (kv_format == KvFormat::Q8);
     const kernels::AttnPrecision attn_prec = parse_attention_precision(settings.text("attention-precision"));
     const kernels::GdpPrecision gdp_prec = parse_gdp_precision(settings.text("gdp-precision"));
-    const bool use_uncensor = settings.on("uncensor");
-    const std::string uncensor_spec_path =
-        use_uncensor ? resolve_ablit_spec_path(weights, "mistral5-nano-uncensor") : std::string();
-    const std::optional<AblitSpec> ablit_spec =
-        use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
     Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
     backend.set_precision(attn_prec, gdp_prec);
     backend.set_draft_vocab_filter(filter_spec.canonical);
@@ -1181,9 +1214,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
                 backend.session().capture_calibration_hidden_states(cal_ids, use_mtp && model.has_mtp() ? 64 : 0);
             const int64_t n_cal = static_cast<int64_t>(u_cal.size()) / model.dims().d;
             e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kPcaRank);
-            save_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
-            slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld computed from %lld hidden states and cached to %s",
-                 (long long)kPcaRank, (long long)n_cal, pca_cache_path.c_str());
+            if (save_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16))
+                slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld computed from %lld hidden states and cached to %s",
+                     (long long)kPcaRank, (long long)n_cal, pca_cache_path.c_str());
         }
         if (want_draft_2s) {
             model.make_draft_head_2s(e_bf16, kPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
@@ -1335,6 +1368,7 @@ int run(int argc, char **argv) {
             slog(overridden ? LogLevel::Info : LogLevel::Debug, "startup: config %s = %s (%s)", o.name.c_str(),
                  masked ? "***" : s.value.c_str(), s.source.c_str());
     }
+    (void)parse_mtp_verify_latencies(settings.text("mtp-verify-latencies"));
     const std::string weights = settings.text("weights"), ngram = settings.text("ngram");
     const std::string tokenizer = settings.text("tokenizer");
     const std::string arch = FafFile(weights).meta("arch");
@@ -1343,6 +1377,8 @@ int run(int argc, char **argv) {
     if (arch == "qwen4moe")
         return run_with_arch<Qwen4MoeModel, Qwen4MoeBackend, Qwen4MoeSession::kGroupedMinTokens>(
             settings, weights, ngram, tokenizer);
+    FAF_CHECK(arch == "qwen4exp", "faf-server: '", weights, "' has unsupported arch '", arch,
+              "' (expected qwen4exp, qwen4moe, or mistral5)");
     return run_with_arch<Qwen4ExpModel, Qwen4ExpBackend, Qwen4ExpSession::kGroupedMinTokens>(
         settings, weights, ngram, tokenizer);
 }

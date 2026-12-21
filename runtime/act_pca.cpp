@@ -2,8 +2,10 @@
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"
+#include "common/log.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -262,9 +264,15 @@ std::vector<uint16_t> compute_act_pca_basis_bf16(const uint16_t *u_bf16, int64_t
 bool load_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,
                         std::vector<uint16_t> &out_bf16) {
     FILE *fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return false;
+    if (!fp) {
+        if (errno != ENOENT)
+            slog(LogLevel::Warning, "startup: Act-PCA cache '%s' could not be opened: %s", path.c_str(),
+                 std::strerror(errno));
+        return false;
+    }
     CacheHeader h{};
     if (std::fread(&h, sizeof(h), 1, fp) != 1) {
+        slog(LogLevel::Warning, "startup: Act-PCA cache '%s' is truncated (header); recalibrating", path.c_str());
         std::fclose(fp);
         return false;
     }
@@ -275,6 +283,7 @@ bool load_act_pca_cache(const std::string &path, const std::string &fingerprint,
     }
     std::string fbuf(h.fp_len, '\0');
     if (h.fp_len > 0 && std::fread(fbuf.data(), 1, h.fp_len, fp) != h.fp_len) {
+        slog(LogLevel::Warning, "startup: Act-PCA cache '%s' is truncated (fingerprint); recalibrating", path.c_str());
         std::fclose(fp);
         return false;
     }
@@ -284,6 +293,7 @@ bool load_act_pca_cache(const std::string &path, const std::string &fingerprint,
     }
     std::vector<uint16_t> tmp((size_t)(R * K));
     if (std::fread(tmp.data(), sizeof(uint16_t), tmp.size(), fp) != tmp.size()) {
+        slog(LogLevel::Warning, "startup: Act-PCA cache '%s' is truncated (basis data); recalibrating", path.c_str());
         std::fclose(fp);
         return false;
     }
@@ -292,12 +302,16 @@ bool load_act_pca_cache(const std::string &path, const std::string &fingerprint,
     return true;
 }
 
-void save_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,
+bool save_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,
                         const std::vector<uint16_t> &e_bf16) {
     FAF_CHECK((int64_t)e_bf16.size() == R * K, "save_act_pca_cache: size mismatch");
     const std::string tmp_path = path + ".tmp";
     FILE *fp = std::fopen(tmp_path.c_str(), "wb");
-    if (!fp) return;
+    if (!fp) {
+        slog(LogLevel::Warning, "startup: failed to open Act-PCA cache '%s' for writing: %s", tmp_path.c_str(),
+             std::strerror(errno));
+        return false;
+    }
     CacheHeader h{};
     std::memcpy(h.magic, "SPCA", 4);
     h.version = 2;
@@ -307,9 +321,23 @@ void save_act_pca_cache(const std::string &path, const std::string &fingerprint,
     bool ok = (std::fwrite(&h, sizeof(h), 1, fp) == 1);
     if (ok && h.fp_len > 0) ok = (std::fwrite(fingerprint.data(), 1, h.fp_len, fp) == h.fp_len);
     if (ok) ok = (std::fwrite(e_bf16.data(), sizeof(uint16_t), e_bf16.size(), fp) == e_bf16.size());
-    std::fclose(fp);
-    if (ok) std::rename(tmp_path.c_str(), path.c_str());
-    else std::remove(tmp_path.c_str());
+    if (ok) ok = (std::fflush(fp) == 0);
+    const int close_rc = std::fclose(fp);
+    if (ok && close_rc != 0) ok = false;
+    if (!ok) {
+        const int err = errno;
+        std::remove(tmp_path.c_str());
+        slog(LogLevel::Warning, "startup: failed to write Act-PCA cache '%s': %s", tmp_path.c_str(),
+             std::strerror(err));
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        const int err = errno;
+        std::remove(tmp_path.c_str());
+        slog(LogLevel::Warning, "startup: failed to commit Act-PCA cache '%s': %s", path.c_str(), std::strerror(err));
+        return false;
+    }
+    return true;
 }
 
 std::string default_act_pca_calibration_text() {

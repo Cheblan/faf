@@ -2,6 +2,7 @@
 #include "formats/faf.hpp"
 #include "serve/log.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -85,12 +86,20 @@ std::optional<MtpCalibratedProfile> load_cached_profile(
     const std::string& fingerprint
 ) {
     std::ifstream f(cache_file);
-    if (!f.is_open()) return std::nullopt;
+    if (!f.is_open()) {
+        if (errno != ENOENT)
+            slog(LogLevel::Warning, "startup: [MTP_CALIB] failed to open '%s': %s", cache_file.c_str(),
+                 std::strerror(errno));
+        return std::nullopt;
+    }
 
     std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     try {
         json::Value root = json::Value::parse(content);
-        if (!root.is_object()) return std::nullopt;
+        if (!root.is_object()) {
+            slog(LogLevel::Warning, "startup: [MTP_CALIB] '%s' root is not a JSON object; ignoring", cache_file.c_str());
+            return std::nullopt;
+        }
 
         const json::Value *profiles = root.find("profiles");
         if (!profiles || !profiles->is_object()) return std::nullopt;
@@ -171,7 +180,12 @@ std::optional<MtpCalibratedProfile> load_cached_profile(
         }
 
         return res;
+    } catch (const std::exception &ex) {
+        slog(LogLevel::Warning, "startup: [MTP_CALIB] corrupt cache '%s' (%s); recalibrating", cache_file.c_str(),
+             ex.what());
+        return std::nullopt;
     } catch (...) {
+        slog(LogLevel::Warning, "startup: [MTP_CALIB] corrupt cache '%s'; recalibrating", cache_file.c_str());
         return std::nullopt;
     }
 }
@@ -186,13 +200,26 @@ bool save_cached_profile(
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         try {
             root = json::Value::parse(text);
+        } catch (const std::exception &ex) {
+            slog(LogLevel::Warning,
+                 "startup: [MTP_CALIB] refusing to overwrite corrupt cache '%s' (%s)", cache_file.c_str(), ex.what());
+            return false;
         } catch (...) {
-            root = json::Value::object();
+            slog(LogLevel::Warning, "startup: [MTP_CALIB] refusing to overwrite corrupt cache '%s'", cache_file.c_str());
+            return false;
         }
         in.close();
+    } else if (errno != ENOENT) {
+        slog(LogLevel::Warning, "startup: [MTP_CALIB] cannot read existing cache '%s': %s", cache_file.c_str(),
+             std::strerror(errno));
+        return false;
     }
 
-    if (!root.is_object()) root = json::Value::object();
+    if (!root.is_object()) {
+        slog(LogLevel::Warning, "startup: [MTP_CALIB] refusing to overwrite '%s': root is not a JSON object",
+             cache_file.c_str());
+        return false;
+    }
     const json::Value *existing_profiles = root.find("profiles");
     json::Value profiles = (existing_profiles && existing_profiles->is_object()) ? *existing_profiles : json::Value::object();
 
@@ -239,8 +266,18 @@ bool save_cached_profile(
     root.set("version", json::Value::integer(2));
 
     std::ofstream out(cache_file);
-    if (!out.is_open()) return false;
+    if (!out.is_open()) {
+        slog(LogLevel::Warning, "startup: [MTP_CALIB] failed to open '%s' for writing: %s", cache_file.c_str(),
+             std::strerror(errno));
+        return false;
+    }
     out << root.dump();
+    out.flush();
+    if (!out.good()) {
+        slog(LogLevel::Warning, "startup: [MTP_CALIB] failed to write '%s': %s", cache_file.c_str(),
+             std::strerror(errno));
+        return false;
+    }
     return true;
 }
 
