@@ -219,7 +219,7 @@ public:
     // under a line prefix (serve/engine.cpp).
     static constexpr int kPrefix = 6, kClasses = 7;
     static constexpr int kRegimes = 2;      // greedy, sampled
-    static constexpr int kMaxLen = 23;      // the longest chain (config suffix-draft-max)
+    static constexpr int kMaxLen = 15;      // 1 + 15 = 16 rows: stays on the 0-ULP decode path (M <= 16)
     static constexpr double kDecay = 0.97;  // per observed round, in the cells it touched
 
     static int match_class(int64_t match_len) {

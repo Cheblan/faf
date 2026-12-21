@@ -97,6 +97,10 @@ When evaluating multi-slot performance (2, 4, or 6 slots):
 > 
 > There is NO ACCEPTABLE DEGREE of numerical drift, "almost identical" outputs, or stochastic tolerance during greedy decoding.
 
+**Unified Decode / WMMA Row Boundary (`M <= 16` vs `M >= 17`):**
+- **Solo (`M <= 16`):** All three backends (`mistral5` HT4 `M <= 16`, `qwen4exp`/`qwen4moe` `kGroupedMinTokens = 17` and `kWmmaMinTokens = 17`) run forwards of `1..16` rows on the decode / `small_dedup` path. With `suffix-draft-max` in `1..15` (`1 + 15 = 16` rows), greedy solo `AR == MTP-7 == suffix-draft` is bit-identical.
+- **Multi-slot batches (`M >= 17`):** Combined verify/decode batches with `17+` rows use grouped MoE / WMMA kernels. Multi-slot batches at `M >= 17` must remain **run-identical** (100% deterministic across repeated runs/restarts), though individual slots are not required to match solo `M <= 16` outputs bit-for-bit.
+
 ### 4.4 Sterile Determinism and Bit-Identity Testing Protocol
 To ensure 100.000% reproducible and sterile bit-identity and benchmark measurements without contamination from previous sessions or persistent state:
 1. **Disable Prompt Cache (`prompt-cache = off`):** All determinism and verification runs must be executed with `prompt-cache = off`. This ensures every test prompt undergoes a clean, full cold prefill from raw tokens in native precision (BF16/FP16), preventing persistent on-disk entries or RAM-tier cache hits from substituting cold prefill with quantized Q8 snapshot states. Never use `--prompt-cache-gib 0` (which can purge on-disk cache files); strictly use `prompt-cache = off`.
