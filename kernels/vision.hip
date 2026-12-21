@@ -255,6 +255,10 @@ constexpr int kAttnThreads = 256;  // 8 waves x 16 rows
 constexpr int kDitRows = 128, kDitKeys = 32, kDitD = 128, kDitLd = 136, kDitKLd = 40;
 constexpr int kDitThreads = 256;
 constexpr int64_t kDitAttnMinWmma = 1024;
+// Cross-attention has few keys (text length) but many queries (image tokens); the scalar kernel
+// pays warp-per-query-row over every key, so a large n_q dominates even at small n_kv. Measured
+// (bench_dit_attn): the matrix core wins by >10x once n_q passes ~2k, while n_kv stays 512.
+constexpr int64_t kDitAttnCrossWmmaMin = 2048;
 
 __global__ void __launch_bounds__(kAttnThreads) attn_wmma_kernel(const uint16_t *qkv, uint16_t *out, int64_t n,
                                                                  int64_t heads, int64_t hd, float scale) {
@@ -939,7 +943,7 @@ void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out,
 // block's qkv buffer. Strides are in elements of the activation dtype.
 void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,
                                int64_t heads, int64_t hd, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts,
-                               bool causal, Act act, hipStream_t stream) {
+                               bool causal, Act act, hipStream_t stream, int force_attn) {
     const char *fn = "pixtral_vision_attn_split";
     STRIX_CHECK(n_q >= 1 && n_kv >= 1 && n_kv <= kMaxVisionSeq, fn, ": n_q=", n_q, " n_kv=", n_kv);
     STRIX_CHECK(heads >= 1 && hd == 128, fn, ": expected hd=128, got ", hd);
@@ -963,7 +967,7 @@ void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void
                                                                         (const float *)v, (float *)out, n_q, n_kv,
                                                                         heads, q_ts, k_ts, v_ts, o_ts, scale,
                                                                         causal_off);
-    else if (n_kv > kDitAttnMinWmma)
+    else if (force_attn == 1 || (force_attn == 0 && (n_kv > kDitAttnMinWmma || n_q >= kDitAttnCrossWmmaMin)))
         dit_attn_split_wmma_kernel<<<dim3((unsigned)((n_q + kDitRows - 1) / kDitRows), (unsigned)heads), kDitThreads,
                                      0, stream>>>((const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v,
                                                    (uint16_t *)out, n_q, n_kv, q_ts, k_ts, v_ts, o_ts, scale,

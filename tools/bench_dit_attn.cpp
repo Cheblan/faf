@@ -103,7 +103,7 @@ Result bench_attn(int64_t n, int64_t heads, int64_t hd, int trials) {
 
 // Times one attention call shape via the tiled WMMA kernel (pixtral_vision_attn_split with
 // uniform strides = self-attn shape, or asymmetric = cross-attn). Returns median over trials.
-Result bench_attn_wmma(int64_t n_q, int64_t n_kv, int64_t heads, int64_t hd, int trials) {
+Result bench_attn_wmma(int64_t n_q, int64_t n_kv, int64_t heads, int64_t hd, int trials, int force = 0) {
     const size_t row = (size_t)heads * hd;
     std::vector<uint16_t> hq((size_t)n_q * row), hk((size_t)n_kv * row), hv((size_t)n_kv * row);
     {
@@ -122,7 +122,7 @@ Result bench_attn_wmma(int64_t n_q, int64_t n_kv, int64_t heads, int64_t hd, int
     STRIX_HIP_CHECK(hipStreamCreate(&stream));
     auto call = [&]() {
         pixtral_vision_attn_split(q.ptr, k.ptr, v.ptr, out.ptr, n_q, n_kv, heads, hd, row, row, row, row, false,
-                                  Act::BF16, stream);
+                                  Act::BF16, stream, force);
     };
     for (int i = 0; i < 8; ++i) call();
     STRIX_HIP_CHECK(hipStreamSynchronize(stream));
@@ -173,11 +173,18 @@ int main(int argc, char **argv) {
     const Result w512 = bench_attn_wmma(2304, 2304, heads, hd, trials);
     std::printf("%-22s %8s %10.3f %9.2f   speedup %.0fx\n", "self-attn 512px wmma", "2304", w512.ms, w512.tflops,
                 w512.tflops / r512.tflops);
-    const Result wx = bench_attn_wmma(2304, 512, heads, hd, trials);
-    std::printf("%-22s %8s %10.3f %9.2f   (cross-attn shape)\n", "cross-attn 512px wmma", "2304/512", wx.ms,
-                wx.tflops);
-    // Scalar ref-scale row dropped: 45x slower than WMMA at 512px and a hang risk at 27280.
-    const Result wref = bench_attn_wmma(27280, 27280, heads, hd, trials);
+    const Result xs = bench_attn_wmma(2304, 512, heads, hd, trials, -1);
+    std::printf("%-22s %8s %10.3f %9.2f   (cross-attn shape)\n", "cross-attn 512px scalar", "2304/512", xs.ms,
+                xs.tflops);
+    const Result wx = bench_attn_wmma(2304, 512, heads, hd, trials, 1);
+    std::printf("%-22s %8s %10.3f %9.2f   speedup %.1fx\n", "cross-attn 512px wmma", "2304/512", wx.ms, wx.tflops,
+                xs.ms / wx.ms);
+    const Result wxc = bench_attn_wmma(27280, 512, heads, hd, trials, 1);
+    std::printf("%-22s %8s %10.3f %9.2f   (ref-scale cross)\n", "cross-attn ref wmma", "27280/512", wxc.ms,
+                wxc.tflops);
+    // Ref-scale self-attn through the production (non-split) entry; the split entry caps n_kv at
+    // kMaxVisionSeq (8192), so split(27280, 27280) is not a legal call.
+    const Result wref = bench_attn(27280, heads, hd, trials);
     std::printf("%-22s %8s %10.3f %9.2f\n", "self-attn ref wmma", "27280", wref.ms, wref.tflops);
 
     std::printf("\nengine end-to-end reference: ~2.3 TFLOPS (512px, 24 steps, CFG) - compare the 512px rows above.\n");

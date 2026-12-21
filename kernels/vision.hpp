@@ -88,9 +88,12 @@ void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out,
 // the activation dtype), for the Qwen-Image DiT: q/k/v slices of one fused qkv buffer and a
 // prefix KV cache (see kernels/vision.hip). out == q is allowed (each row writes only its own);
 // out must not overlap k or v (keys are read across all output rows).
+// force_attn: 0 = auto dispatch (matrix core when n_kv > kDitAttnMinWmma or the query count is
+// large enough that the scalar warp-per-row kernel would dominate), 1 = force matrix core,
+// -1 = force scalar. The bench uses the overrides to A/B the two paths at one shape.
 void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,
                                int64_t heads, int64_t hd, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts,
-                               bool causal, Act act, hipStream_t stream);
+                               bool causal, Act act, hipStream_t stream, int force_attn = 0);
 
 // Pixtral channel-major F.unfold spatial merger:
 // out[bh * (grid_w/merge) + bw, c * merge*merge + dh * merge + dw] = in[(bh*merge+dh)*grid_w + bw*merge+dw, c].
