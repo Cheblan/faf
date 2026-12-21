@@ -494,7 +494,8 @@ public:
         auto &c = ctx_[(size_t)seq];
         c.insert(c.end(), ids.begin(), ids.end());
         if ((int64_t)ids.size() > 1 && ids[0] == b_prompt_tok_) {
-            if (++b_prefill_calls >= 2) b_prefill_cv.notify_all();
+            ++b_prefill_calls;
+            b_prefill_cv.notify_all();
         }
         std::vector<float> out((size_t)(n_logits * vocab_), 0.0f);
         for (int64_t r = 0; r < n_logits; ++r) out[(size_t)(r * vocab_ + emit_tok_)] = 10.0f;
@@ -782,7 +783,9 @@ void test_ar_multislot_batching_and_drr() {
     auto sink_a = std::make_shared<TestSink>();
     sink_a->on_first_token = [&] {
         a_decoding.set_value();
-        be.wait_b_prefill(2);
+        // Wait only for req_b's first prefill chunk: with shared_chunk=256 (Kind::Prefill), DRR holds chunk 2
+        // until req_a completes its next decode step, so blocking here for 2 chunks deadlocks for the 5s timeout.
+        be.wait_b_prefill(1);
     };
     auto fut_a = sink_a->done.get_future();
 

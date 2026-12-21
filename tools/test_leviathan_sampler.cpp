@@ -17,7 +17,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <vector>
@@ -196,9 +199,22 @@ Dist oracle_full(const std::vector<float> &x, double temp, int64_t top_k, double
     return d;
 }
 
-// Output histogram vs the oracle: TVD and a chi-square with cells of expected count < 5 pooled (a full-row support can
-// hold hundreds of tiny cells).
-void check_against(const char *name, const std::vector<double> &count, int64_t n_draws, const Dist &p) {
+// Leviathan on full rows: target = a full logits row (top_k off / > 20, top_p alone, min_p, penalties), draft = the
+// head's 20 candidates at a cooler temperature. Output must be the oracle's distribution; the bonus path (sample() on
+// the same full row) too.
+struct FullScenario {
+    const char *name;
+    std::vector<float> row;  // n_valid logits
+    std::vector<float> draft_v;
+    std::vector<int32_t> draft_id;
+    double temp, t_draft;
+    int64_t top_k;
+    double top_p, min_p;
+    std::vector<int32_t> observed;  // tokens fed to observe() before (penalties)
+    double presence = 0.0;
+};
+
+std::string format_check_against(const char *name, const std::vector<double> &count, int64_t n_draws, const Dist &p) {
     double tvd = 0, chi2 = 0, inside = 0, pool_e = 0, pool_o = 0;
     int64_t cells = 0;
     for (size_t i = 0; i < p.id.size(); ++i) {
@@ -219,52 +235,84 @@ void check_against(const char *name, const std::vector<double> &count, int64_t n
     const double tvd_max = std::max(0.02, 3.0 * std::sqrt((double)p.id.size() / (4.0 * (double)n_draws)));
     FAF_CHECK(tvd < tvd_max, name, ": TVD ", tvd, ", expected < ", tvd_max);
     FAF_CHECK(chi2 < chi2_max, name, ": chi-square ", chi2, ", expected < ", chi2_max);
-    std::printf("%-28s TVD %.5f  chi2 %6.1f (max %.1f)  support %zu\n", name, tvd, chi2, chi2_max, p.id.size());
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "%-28s TVD %.5f  chi2 %6.1f (max %.1f)  support %zu\n", name, tvd, chi2, chi2_max,
+                  p.id.size());
+    return std::string(buf);
 }
 
-// Leviathan on full rows: target = a full logits row (top_k off / > 20, top_p alone, min_p, penalties), draft = the
-// head's 20 candidates at a cooler temperature. Output must be the oracle's distribution; the bonus path (sample() on
-// the same full row) too.
-struct FullScenario {
-    const char *name;
-    std::vector<float> row;  // n_valid logits
-    std::vector<float> draft_v;
-    std::vector<int32_t> draft_id;
-    double temp, t_draft;
-    int64_t top_k;
-    double top_p, min_p;
-    std::vector<int32_t> observed;  // tokens fed to observe() before (penalties)
-    double presence = 0.0;
+void run_tasks_parallel(const std::vector<std::function<void()>> &tasks) {
+    if (tasks.empty()) return;
+    const size_t n_threads = std::min<size_t>(tasks.size(), std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+    if (n_threads <= 1) {
+        for (const auto &fn : tasks) fn();
+        return;
+    }
+    std::atomic<size_t> next{0};
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+    for (size_t t = 0; t < n_threads; ++t) {
+        pool.emplace_back([&] {
+            for (;;) {
+                const size_t idx = next.fetch_add(1);
+                if (idx >= tasks.size()) break;
+                try {
+                    tasks[idx]();
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                }
+            }
+        });
+    }
+    for (auto &th : pool) th.join();
+    if (first_err) std::rethrow_exception(first_err);
+}
+
+struct FullScenarioResult {
+    std::string lev_line;
+    std::string smp_line;
+    double accept = 0.0;
 };
 
-void run_full_scenario(const FullScenario &s) {
-    const int64_t n = (int64_t)s.row.size();
-    SamplingParams sp{s.temp, s.top_k, s.top_p, 4321};
-    sp.min_p = s.min_p;
-    sp.presence_penalty = s.presence;
-    Sampler sampler(sp, n), bonus(sp, n);
-    for (int32_t t : s.observed) sampler.observe(t), bonus.observe(t);
-    const LogitRows tgt = LogitRows::from_full(s.row, n);
-    std::vector<double> lev((size_t)n, 0), smp((size_t)n, 0);
-    double accepted = 0;
-    for (int64_t i = 0; i < kN; ++i) {
-        Sampler::TruncDist q;
-        const int32_t d = sampler.sample_draft_cands(s.draft_v.data(), s.draft_id.data(), (int64_t)s.draft_v.size(),
-                                                      false, s.t_draft, &q);
-        const int32_t out = sampler.verify_leviathan(tgt, 0, d, q);
-        FAF_CHECK(out >= 0 && out < n, s.name, ": output token ", out);
-        accepted += (out == d);
-        lev[(size_t)out] += 1;
-        smp[(size_t)bonus.sample(tgt, 0)] += 1;
-    }
-    std::vector<float> pen = s.row;  // the oracle's row: the presence penalty on observed ids
-    for (int32_t t : s.observed)
-        if (std::isfinite(pen[(size_t)t])) pen[(size_t)t] = (float)((double)s.row[(size_t)t] - s.presence);
-    const Dist p = oracle_full(pen, s.temp, s.top_k, s.top_p, s.min_p);
-    check_against(s.name, lev, kN, p);
-    const std::string sname = std::string(s.name) + " (sample)";
-    check_against(sname.c_str(), smp, kN, p);
-    std::printf("%-28s accept %.3f\n", "", accepted / (double)kN);
+void enqueue_full_scenario(std::vector<std::function<void()>> &tasks, FullScenario s, FullScenarioResult &res) {
+    auto shared = std::make_shared<FullScenario>(std::move(s));
+    const int64_t n = (int64_t)shared->row.size();
+    SamplingParams sp{shared->temp, shared->top_k, shared->top_p, 4321};
+    sp.min_p = shared->min_p;
+    sp.presence_penalty = shared->presence;
+    std::vector<float> pen = shared->row;  // the oracle's row: the presence penalty on observed ids
+    for (int32_t t : shared->observed)
+        if (std::isfinite(pen[(size_t)t])) pen[(size_t)t] = (float)((double)shared->row[(size_t)t] - shared->presence);
+    auto oracle = std::make_shared<Dist>(oracle_full(pen, shared->temp, shared->top_k, shared->top_p, shared->min_p));
+    auto tgt = std::make_shared<LogitRows>(LogitRows::from_full(shared->row, n));
+    tasks.push_back([shared, sp, n, oracle, tgt, &res] {
+        Sampler sampler(sp, n);
+        for (int32_t t : shared->observed) sampler.observe(t);
+        std::vector<double> lev((size_t)n, 0);
+        double accepted = 0;
+        for (int64_t i = 0; i < kN; ++i) {
+            Sampler::TruncDist q;
+            const int32_t d = sampler.sample_draft_cands(shared->draft_v.data(), shared->draft_id.data(),
+                                                         (int64_t)shared->draft_v.size(), false, shared->t_draft, &q);
+            const int32_t out = sampler.verify_leviathan(*tgt, 0, d, q);
+            FAF_CHECK(out >= 0 && out < n, shared->name, ": output token ", out);
+            accepted += (out == d);
+            lev[(size_t)out] += 1;
+        }
+        res.lev_line = format_check_against(shared->name, lev, kN, *oracle);
+        res.accept = accepted / (double)kN;
+    });
+    tasks.push_back([shared, sp, n, oracle, tgt, &res] {
+        Sampler bonus(sp, n);
+        for (int32_t t : shared->observed) bonus.observe(t);
+        std::vector<double> smp((size_t)n, 0);
+        for (int64_t i = 0; i < kN; ++i) smp[(size_t)bonus.sample(*tgt, 0)] += 1;
+        const std::string sname = std::string(shared->name) + " (sample)";
+        res.smp_line = format_check_against(sname.c_str(), smp, kN, *oracle);
+    });
 }
 
 // A deterministic full row of n logits: a peaked head over a long noisy tail (an LM's shape).
@@ -662,38 +710,48 @@ int main() {
     }
     // 16b. Leviathan on FULL rows: no top_k binding - top_k off / > 20, top_p alone, min_p, penalties, masked ids.
     {
+        std::vector<std::function<void()>> tasks;
+        std::vector<FullScenarioResult> results(6);
         std::vector<float> dv;
         std::vector<int32_t> di;
         {
             const auto x = lm_row(4096, 1, 9.0, 1.5);
             head_cands(x, 11, &dv, &di);
-            run_full_scenario({"full: T1 min_p 0.005", x, dv, di, 1.0, 0.8, 0, 1.0, 0.005, {}});
+            enqueue_full_scenario(tasks, {"full: T1 min_p 0.005", x, dv, di, 1.0, 0.8, 0, 1.0, 0.005, {}}, results[0]);
         }
         {
             const auto x = lm_row(4096, 2, 10.0, 1.5);
             head_cands(x, 12, &dv, &di);
-            run_full_scenario({"full: top_p 0.9 only", x, dv, di, 0.8, 0.6, 0, 0.9, 0.0, {}});
+            enqueue_full_scenario(tasks, {"full: top_p 0.9 only", x, dv, di, 0.8, 0.6, 0, 0.9, 0.0, {}}, results[1]);
         }
         {
             const auto x = lm_row(4096, 3, 8.0, 1.2);
             head_cands(x, 13, &dv, &di);
-            run_full_scenario({"full: top_k 50", x, dv, di, 0.7, 0.6, 50, 0.95, 0.0, {}});
+            enqueue_full_scenario(tasks, {"full: top_k 50", x, dv, di, 0.7, 0.6, 50, 0.95, 0.0, {}}, results[2]);
         }
         {
             const auto x = lm_row(2048, 4, 8.0, 1.0);
             head_cands(x, 14, &dv, &di);
-            run_full_scenario({"full: all off", x, dv, di, 1.0, 0.8, 0, 1.0, 0.0, {}});
+            enqueue_full_scenario(tasks, {"full: all off", x, dv, di, 1.0, 0.8, 0, 1.0, 0.0, {}}, results[3]);
         }
         {
             const auto x = lm_row(4096, 5, 9.0, 1.5);
             head_cands(x, 15, &dv, &di);
-            run_full_scenario({"full: presence penalty", x, dv, di, 1.0, 0.8, 0, 1.0, 0.01, {di[0], di[1], di[0]}, 1.5});
+            enqueue_full_scenario(
+                tasks, {"full: presence penalty", x, dv, di, 1.0, 0.8, 0, 1.0, 0.01, {di[0], di[1], di[0]}, 1.5},
+                results[4]);
         }
         {
             auto x = lm_row(4096, 6, 9.0, 1.5);
             head_cands(x, 16, &dv, &di);  // drafts from the unmasked row: it proposes ids the target masked out
             for (int k = 0; k < 3; ++k) x[(size_t)di[(size_t)k]] = -std::numeric_limits<float>::infinity();
-            run_full_scenario({"full: masked top-3", x, dv, di, 1.0, 0.8, 0, 0.95, 0.0, {}});
+            enqueue_full_scenario(tasks, {"full: masked top-3", x, dv, di, 1.0, 0.8, 0, 0.95, 0.0, {}}, results[5]);
+        }
+        run_tasks_parallel(tasks);
+        for (const auto &r : results) {
+            std::fputs(r.lev_line.c_str(), stdout);
+            std::fputs(r.smp_line.c_str(), stdout);
+            std::printf("%-28s accept %.3f\n", "", r.accept);
         }
     }
     // 16c. Shortlist rows (the 2-stage head's exact gathered logits, unsorted + padded): where shortlist_covers says
@@ -730,25 +788,38 @@ int main() {
         std::partial_sort(best3.begin(), best3.begin() + 3, best3.end(),
                           [&](int32_t a, int32_t b) { return x[(size_t)a] > x[(size_t)b]; });
         best3.resize(3);
+        std::vector<std::function<void()>> sl_tasks;
+        std::vector<std::string> sl_lines(4);
         for (int banned = 0; banned <= 1; ++banned) {
-            LogitRows row = make_sl(x);
+            auto row = std::make_shared<LogitRows>(make_sl(x));
             std::vector<float> fx = x;
             if (banned) {
-                faf::ban_tokens(row, 0, best3);
+                faf::ban_tokens(*row, 0, best3);
                 for (int32_t b : best3) fx[(size_t)b] = -std::numeric_limits<float>::infinity();
             }
-            Sampler s(sp, kNV), b(sp, kNV);
-            std::vector<double> lev(kNV, 0), smp(kNV, 0);
-            for (int64_t i = 0; i < kN; ++i) {
-                Sampler::TruncDist q;
-                const int32_t d = s.sample_draft_cands(dv.data(), di.data(), (int64_t)dv.size(), false, 0.8, &q);
-                lev[(size_t)s.verify_leviathan(row, 0, d, q)] += 1;
-                smp[(size_t)b.sample(row, 0)] += 1;
-            }
-            const Dist p = oracle_full(fx, 1.0, 0, 1.0, 0.005);
-            check_against(banned ? "shortlist lev (3 banned)" : "shortlist lev", lev, kN, p);
-            check_against(banned ? "shortlist sample (3 banned)" : "shortlist sample", smp, kN, p);
+            auto oracle = std::make_shared<Dist>(oracle_full(fx, 1.0, 0, 1.0, 0.005));
+            const int idx_base = banned * 2;
+            sl_tasks.push_back([row, sp, dv, di, oracle, banned, idx_base, &sl_lines] {
+                Sampler s(sp, kNV);
+                std::vector<double> lev(kNV, 0);
+                for (int64_t i = 0; i < kN; ++i) {
+                    Sampler::TruncDist q;
+                    const int32_t d = s.sample_draft_cands(dv.data(), di.data(), (int64_t)dv.size(), false, 0.8, &q);
+                    lev[(size_t)s.verify_leviathan(*row, 0, d, q)] += 1;
+                }
+                sl_lines[idx_base] =
+                    format_check_against(banned ? "shortlist lev (3 banned)" : "shortlist lev", lev, kN, *oracle);
+            });
+            sl_tasks.push_back([row, sp, oracle, banned, idx_base, &sl_lines] {
+                Sampler b(sp, kNV);
+                std::vector<double> smp(kNV, 0);
+                for (int64_t i = 0; i < kN; ++i) smp[(size_t)b.sample(*row, 0)] += 1;
+                sl_lines[idx_base + 1] =
+                    format_check_against(banned ? "shortlist sample (3 banned)" : "shortlist sample", smp, kN, *oracle);
+            });
         }
+        run_tasks_parallel(sl_tasks);
+        for (const auto &ln : sl_lines) std::fputs(ln.c_str(), stdout);
         // A flat row: more than kShortlistSupport tokens within -ln(min_p) of the top - not covered (full rows then).
         std::vector<float> flat(kNV, 0.0f);
         for (int64_t i = 0; i < 200; ++i) flat[(size_t)i] = 5.0f - 0.01f * (float)i;
