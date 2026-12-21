@@ -2,7 +2,7 @@
 
 Runtime refusal-direction projection for `Qwen3.8-Flash-Next` (`qwen4exp`) with zero weight edits and zero extra matmul overhead.
 
-Use it with `uncensor = on` in the server config or `--uncensor on`: the loader resolves `uncensor_spec.json` next to `weights.faf` first, and otherwise falls back to `presets/qwen-uncensor-think/uncensor_spec.json` (`uncensor_direction.st` must sit next to `uncensor_spec.json`).
+Use it with `uncensor = on` in the server config or `--uncensor on`: with the default `uncensor-spec = builtin`, `faf-server` loads this preset directly from the binary (no filesystem lookup). Pass `uncensor-spec = /path/to/uncensor_spec.json` to override with a custom spec.
 
 ## Source & Attribution
 

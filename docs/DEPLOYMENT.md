@@ -33,7 +33,7 @@ sudo setfacl -R -m u:faf:rX,u:faf-webui:rX /path/to/models
 
 Small per-model sidecar caches (`draft2s_pca_r512.bin` / `<weights>.pca_r512.bin`, ~3 MiB, and `mtp_calib_cache.json`) are read from next to `weights.faf` if present. When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only.
 
-## 2. Disk `prompt-cache` options
+## 3. Disk `prompt-cache` options
 
 Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`), it is **not** moved into `/var/lib/faf` (which may sit on a small system SSD). `faf-server.service` uses `ProtectSystem=full`, so standard `chown`/`setfacl` works on `/models` and `/mnt/...` without extra `ReadWritePaths=`. Pick one of:
 
@@ -59,7 +59,7 @@ Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`),
    prompt-cache = ram   # or off
    ```
 
-## 3. Models stored under `/home/<user>`
+## 4. Models stored under `/home/<user>`
 
 `faf-webui.service` enables `ProtectHome=yes`. If your models live inside `/home/<user>`, add a drop-in override with `ProtectHome=read-only` to **both** services (`faf-server.service` and `faf-webui.service`) and grant traverse (`+x`) on the home directory:
 
@@ -78,7 +78,7 @@ sudo systemctl daemon-reload
 sudo systemctl restart faf-server.service faf-webui.service
 ```
 
-## 4. Podman / Compose (`compose.yaml`)
+## 5. Podman / Compose (`compose.yaml`)
 
 Point `FAF_MODELS_DIR` at your whole top-level models directory — you do not need to isolate `.faf` models into a separate folder or mount each model individually:
 

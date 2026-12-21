@@ -65,6 +65,7 @@ The engine **never silently ignores unknown or invalid configuration options**. 
 | `request-read-timeout-s` | `Int` | `1` to `3600` | `30` | Maximum socket idle time (seconds) while request body is streaming before aborting with HTTP 408. |
 | `log-level` | `Text` | `error`, `warn`, `info`, `debug` | `info` | Logging verbosity: `error`, `warn`, `info` (startup summary, the settings that differ from their defaults, and one `start` + one `done` line per request), or `debug` (adds every setting, the memory breakdown, and each request's routing / resume / sampling / MTP / suffix / PLE / cache detail lines). See 2.2.1. |
 | `log-format` | `Text` | `text`, `json` | `text` | Log line format: `text` (under systemd the journal's `<N>` priority prefix; run by hand a timestamp and an `INF`/`WRN`/`ERR`/`DBG` tag, colored on a terminal unless `NO_COLOR` is set) or `json` (one object per line for log aggregators). See 2.2.1. |
+| `capture-dir` | `PathOrOff` | Valid directory path, `off` | `off` | Debug capture directory for each request's token IDs and MTP steps. `off` disables capture. |
 
 #### 2.2.1 Log Lines
 
@@ -132,7 +133,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `mtp` | `OnOff` | `on`, `off` | `on` | Enables hardware speculative decoding via the decoupled MTP draft head. |
-| `mtp-draft` | `Int` | `1` to `16` | `7` | Maximum speculative chain length per verification pass (up to 7 candidate tokens). |
+| `mtp-draft` | `Int` | `1` to `15` | `7` | Maximum speculative chain length per verification pass (up to 7 candidate tokens). |
 | `suffix-draft` | `OnOff` | `on`, `off` | `on` | Model-free suffix drafting (SuffixDecoding, arXiv 2411.04975): when the MTP head's first draft agrees with the continuation of the context's longest earlier repeat (code re-emitted from a file, tool-call arguments, paths, quoted text), that continuation is verified instead of the head's chain. **Lossless** — the verify decides every token (greedy: argmax; `T > 0`: Leviathan with a point-mass `q`). See Section 6. |
 | `suffix-draft-max` | `Int` | `1` to `23` | `10` | Most suffix tokens per verify. The length itself is chosen per step from the calibrated verify cost curve and the online acceptance estimate. On `Qwen 3.8 Flash Next`, values above `10` let a solo verify reach the `12`-row WMMA dense threshold (`kWmmaMinTokens`), whose rounding differs from the GEMV path. |
 | `suffix-min-match` | `Int` | `3` to `16` | `4` | Minimum backward match length (tokens) required to trigger a suffix draft. `4` suppresses noisy 3-token false hits in free-form prose while preserving full speedup on code/diff/tool-call spans. |
@@ -170,7 +171,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `prompt-cache` | `Text` | `on`, `ram`, `off` | `on` | Multi-tier prompt cache mode: `on` (RAM + NVMe), `ram` (RAM-only, zero disk I/O and no shutdown flush), or `off` (disabled without purging disk files). |
 | `prompt-cache-dir` | `Path` | Valid directory path | `/models/prompt-cache` | Writable directory on NVMe storage (`O_DIRECT` required) for persistent session state snapshots. Startup probes writability and fails fast if read-only; in containers with `:ro` `/models`, mount a separate `:rw` volume and pass `--prompt-cache-dir /cache`. |
 | `prompt-cache-gib` | `Int` | `0` to `4096` | `128` | Maximum disk storage allocation (in GiB) for cached prompt states. |
-| `prompt-cache-ram-margin-gib`| `Int` | `0` to `64` | `4` | Host RAM safety floor (in GiB); when free RAM drops below this margin, idle snapshots are flushed from RAM to NVMe. |
+| `prompt-cache-ram-margin-gib`| `Int` | `0` to `64` | `8` | Host RAM safety floor (in GiB); when free RAM drops below this margin, idle snapshots are flushed from RAM to NVMe. |
 | `low-memory` | `Text` | `adapt`, `fail` | `adapt` | Memory governor behavior: `adapt` (smoothly evicts RAM tier caches under pressure) or `fail` (refuses startup if RAM floor is violated). |
 | `prompt-cache-idle-s` | `Number` | `0` to `1e7` | `300` | Session idle timeout (seconds) before spilling inactive RAM snapshots to NVMe; `0` = evict-only (write to disk only on RAM pressure or shutdown). |
 | `prompt-cache-write-gib-per-hour` | `Int` | `1` to `1024` | `48` | Maximum disk write bandwidth throttle (GiB/hour) to protect NVMe endurance. |
@@ -198,7 +199,7 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `thinking` | `OnOff` | `on`, `off` | `on` | Enables reasoning output blocks (`<think>...</think>`) for requests that do not specify thinking parameters. |
-| `chat-template` | `Text` | `flash-next`, `qwen4` | `flash-next` | The chat template requests render with. `flash-next`: Qwen3.8-Flash-Next's `chat_template.jinja` - effort `xhigh` / `medium` / `low`, default `xhigh`, `high` renders as `xhigh`. `qwen4`: Qwen4-35B-A3B's own `chat_template.jinja` (the pack ships it) - effort `xhigh` / `high` / `low`, default `high`, each rendered as the one line "Reasoning effort is set to <effort>."; its own tools preamble, a request's system message as a second system block, and tool results on the `tool` channel. Pick the pack's own template; the default keeps the 1.7.1 rendering of every pack. |
+| `chat-template` | `Text` | `flash-next`, `qwen4`, `mistral5` | `flash-next` | The chat template requests render with: `flash-next` (Qwen3.8-Flash-Next), `qwen4` (Qwen4-35B-A3B, effort `xhigh`/`high`/`low`, default `high`), or `mistral5` (Tekken / Mistral 5 Nano). Pick the pack's own template. |
 | `thinking-cap` | `Int` | `0` to `1048576` | `0` | Upper bound on generated thinking tokens (`0` = unconstrained). Forces reasoning termination and triggers answer generation. |
 | `thinking-cap-grace` | `Int` | `0` to `65536` | `256` | Token grace period past `thinking-cap` allowing the model to finish its active sentence before closing the block. `0` = hard stop at the cap. |
 | `think-nudge` | `OnOff` | `on`, `off` | `on` | Loop detection heuristic. Detects repetitive reasoning patterns and nudges the model to commit to a decision. |
@@ -206,10 +207,21 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 | `think-nudge-min-tokens` | `Int` | `1024` to `16777216` | `3072` | Minimum thinking tokens generated before cycle detection activates. |
 | `think-nudge-wording` | `Text` | `commit`, `decide` | `commit` | Guidance prompt wording: `commit` (*"... commit to the most promising approach now"*) or `decide` (*"... state my decision and the exact next command"*). |
 | `think-end-guard` | `OnOff` | `on`, `off` | `on` | Prevents turn finalization if `<think>` or `<tool_call>` blocks remain open. |
-| `text-end-guard` | `OnOff` | `on`, `off` | `on` | Prevents turn finalization *in the answer text* while the message could not have ended there: the last line is a heading at a level the answer already used (`### 7` after `### 1.` to `### 6.` - but not `#### 18`, which is how a GSM8K answer ends), an inline code span or a ```` ``` ```` block left open (spans and headings are counted on the parser's line rather than on the 512-byte tail window - a finished answer's last line measured up to 1855 bytes, and the window's half-line misread a closed span as an open one on 11 of 632 real turns, and judged the same answer twice by how it was cut into tokens), the line ends on `,` `:` `(` `[` `{` (not `;`: `free(p);` is a finished answer), or the answer ends on a tool call it **wrote out instead of making** (`<tool_call>` + `<function=`, closed or not, as the last thing it wrote: the tool never ran and the model is still waiting for its result. Naming the tags in a sentence, or showing a call inside a ```` ``` ```` block, is an answer about calls and stays finished. Denied its end of turn the model writes nothing new - it wants a result, not more prose - so the turn is labelled as well: `written_tool_call: true` in the `strix` extension, `faf_agg_written_tool_calls_total` in `/metrics`, and a warning line in the log. Every answer also carries the shape it was handed over on when that shape is one the rules refuse: `strix.cut_tail` = `span` / `fence` / `hashes` / `call` / `punctuation` / `heading`, with `cut_tail_certain: true` when no length would excuse it, counted as `faf_agg_cut_tails_total{tail="span"}` - the case the guard cannot reach is a turn that spent its budget or was cut by the provider, which never offers an end of turn to veto, so a client that can send a turn has to be told in words. It arms from 256 characters of answer - or from 16 for a shape no prose ever ends on (an open ``` block, an inline span left open, a run of hashes, a written-out call): measured on 2188 short answers from the local logs, not one legitimate one ended on such a shape, and the single one that did was the turn the guard let end at 29 characters inside a code span because of the floor. A `:` tail stays at 256 because 1598 of those short answers ended on one before a tool call, which is a finished intent. It vetoes at most 4 times a turn, grants a second veto only when the text grew since the last one, and never runs under a `response_format` grammar - because a model denied its end of turn writes its next-best token, which was measured to be a stray fence, a stray `}`, or its own last line twelve times over. Counts up as `faf_agg_text_end_blocked_total` in `/metrics` and `text_end_blocked` in a response's `strix` extension, which a streamed turn carries in its last chunk (measured: a veto fires on a streamed answer too). The whole decision - tail, floor, veto - is `Engine::text_end_guard()`, and `tools/check_text_end_guard.cpp` runs 53 answers through the real parser and the real guard in three feedings each: host only, no GPU, no model weights, seconds (`check_text_end_guard <tokenizer.json>`). |
+| `text-end-guard` | `OnOff` | `on`, `off` | `on` | Prevents turn finalization in answer text when a message ends mid-heading, mid-code span/fence, on trailing punctuation (`,` `:` `(` `[` `{`), or on a written-out `<tool_call>` tag. See 2.9.1. |
 | `think-close-on-call` | `OnOff` | `on`, `off` | `on` | Automatically injects `</think>` before an opened `<tool_call>` if the model initiates a call inside reasoning. |
 | `literal-tags` | `AutoOnOff` | `auto`, `on`, `off` | `auto` | Treats tag strings as literal text unless immediately preceded by a newline (guards against hallucinated formatting tags). `auto` picks per model: `off` on `Qwen4-35B-A3B` (it natively emits `</think><tool_call>` without a leading newline), `on` on `Qwen 3.8 Flash Next`. |
-| `uncensor` | `OnOff` | `on`, `off` | `off` | Runtime refusal-direction projection. Loads `uncensor_spec.json` + `uncensor_direction.st` from the model directory, else falls back to `presets/qwen-uncensor-think/` (Qwen 3.8 Flash Next) or `presets/qwen4-35b-a3b-uncensor/` (Qwen4-35B-A3B). |
+| `uncensor` | `OnOff` | `on`, `off` | `off` | Runtime refusal-direction projection (zero weight edits). Uses `uncensor-spec` (default: built-in preset embedded in `faf-server` for the loaded architecture). |
+| `uncensor-spec` | `Text` | `builtin`, or valid file path | `builtin` | Path to `uncensor_spec.json`, or `builtin` to load the embedded preset (`qwen-uncensor-think`, `qwen4-35b-a3b-uncensor`, or `mistral5-nano-uncensor`) directly from the binary with no filesystem lookup. Setting an explicit path while `uncensor = off` fails startup. |
+
+#### 2.9.1 `text-end-guard` Details
+
+When enabled, `Engine::text_end_guard()` vetoes end-of-turn inside answer text if the parser's last line shows an unfinished shape:
+- A heading at a level already used earlier in the answer (e.g. `### 7` after `### 1.`..`### 6.`, not `#### 18`).
+- An unclosed inline code span or ```` ``` ```` fence (counted on the parser's full line rather than a 512-byte tail window).
+- Trailing `,`, `:`, `(`, `[`, or `{` (not `;`).
+- A written-out tool call (`<tool_call>` + `<function=`) outside a code fence — labelled with `faf.written_tool_call: true`, `faf_agg_written_tool_calls_total`, and a warning log line.
+
+Every response also reports refused tail shapes via `faf.cut_tail` (`span` / `fence` / `hashes` / `call` / `punctuation` / `heading`, with `cut_tail_certain: true` when unconditional) and `faf_agg_cut_tails_total{tail=...}`. It arms after 256 answer characters (or 16 for unconditional shapes like open fences, open spans, hashes, or written-out calls), vetoes at most 4 times per turn (requiring text growth between vetoes), and skips turns using `response_format` grammars. Veto counts appear as `faf_agg_text_end_blocked_total` on `/metrics` and `faf.text_end_blocked` on the response (last chunk for SSE). Host-only test: `tools/check_text_end_guard <tokenizer.json>`.
 
 ---
 
@@ -228,7 +240,7 @@ Used when a request omits `temperature`, `top_p`, or `top_k`. Explicit request f
 
 ## 3. Production Golden Configurations (`deploy/`)
 
-The repository ships two model-specific default configurations for **AMD Strix Halo (128 GB LPDDR5X-8533, 40 CUs RDNA 3.5)** (`deploy/faf-server.conf` remains available for generic `/models/` container mounts):
+The repository ships three model-specific default configurations for **AMD Strix Halo (128 GB LPDDR5X-8533, 40 CUs RDNA 3.5)** (`deploy/faf-server.conf` remains available for generic `/models/` container mounts):
 
 ### 3.1 `Qwen4-35B-A3B` (`deploy/faf-server.qwen4-35b-a3b.conf`)
 
@@ -411,6 +423,54 @@ vision = on
 vision-preprocess-limit = 2
 ```
 
+### 3.3 `Mistral 5 Nano` 95B-A7B (`deploy/faf-server.mistral5-nano.conf`)
+
+```ini
+# --- Model Artifacts ---
+weights = /models/NemoChonk-Nano-95B-A7B-Preview-faf/weights_speedy_ht4.faf
+tokenizer = /models/NemoChonk-Nano-95B-A7B-Preview-faf/tekken.json
+temperature = 0.6
+top-p = 1.0
+top-k = 0
+min-p = 0.005
+model-id = mistral-5-nano
+
+# --- HTTP & Concurrency ---
+host = 0.0.0.0
+port = 5300
+total-slots = 4
+
+# --- Slot Memory & Precision ---
+slot-capacity = 1048576
+total-capacity = 2097152
+chunk = 8192
+chunk-shared = 512
+prefill-yield = 4
+kv-cache = q8
+gdp-precision = half-u
+attention-precision = fast
+
+# --- Speculative Decoding ---
+mtp = on
+mtp-draft = 7
+suffix-draft = on
+suffix-draft-max = 10
+suffix-min-match = 4
+mtp-vocab-filter = en
+draft-head-2stage = on
+lm-head-2stage = on
+
+# --- Serving Behaviour ---
+chat-template = mistral5
+thinking = on
+think-nudge = on
+think-end-guard = on
+think-close-on-call = off
+uncensor = off
+vision = on
+vision-preprocess-limit = 2
+```
+
 ---
 
 ## 4. Draft Vocabulary Filtering (`--mtp-vocab-filter`)
@@ -511,7 +571,7 @@ Agentic coding turns re-emit long spans that already sit in the context: file co
 
 **Calibration:** the solo verify grid now spans 1–12 rows, which covers suffix chains up to `suffix-draft-max = 10` and `suffix-min-match = 4`. The calibration cache key gained `+solo12`, so existing `mtp_calib_cache.json` profiles recalibrate once.
 
-**Metrics:** per response, `strix.suffix_rounds`, `strix.suffix_drafted_tokens`, `strix.suffix_accepted_tokens` and `strix.suffix_line_rounds` (the rounds whose chain came from a line prefix). Suffix tokens are also counted in `mtp_drafted_tokens` and `mtp_accepted_tokens`. The request log's debug `suffix` line reports the same counts.
+**Metrics:** per response, `faf.suffix_rounds`, `faf.suffix_drafted_tokens`, `faf.suffix_accepted_tokens` and `faf.suffix_line_rounds` (the rounds whose chain came from a line prefix). Suffix tokens are also counted in `mtp_drafted_tokens` and `mtp_accepted_tokens`. The request log's debug `suffix` line reports the same counts.
 
 **A/B:** run the same suite with `suffix-draft = off` and `suffix-draft = on`. For greedy (P1–P6, `prompt-cache = off`), the SHA-256 set must stay identical. Copy-heavy agent turns (editing a file that is in the context, multi-turn tool loops) are where the gain shows; on fresh prose the suffix path rarely engages and the decode loop runs as before.
 

@@ -15,7 +15,7 @@ This document specifies the quantization geometry, `.faf` v6 binary layout, two-
   2. **`weights_near_native.faf` (Maximum-Accuracy Pack):** **`55,841,083,392` bytes (`52.01 GiB`)**, `105` tensor entries — **`Q8_G64`** across the entire body, `latent_proj`, `lm_head`, `mtp`, and `tok_embeddings`, achieving **`0.00202` WT2 KLD** and **`0.00336` OOD KLD** (`98.68%` Top-1, `100.00%` Top-5) — beating Mistral's native `MXFP8` anchor (`0.00424` WT2 / `0.00608` OOD).
 - **Companion Artifacts:**
   - `vision.faf`: **`3,339,288,576` bytes (`3.11 GiB`)**, `276` BF16 tensors (Pixtral ViT: 30 layers, `2048` hidden, `16` heads, `14×14` patch, `2×2` spatial merge, native `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` Tekken tokens).
-  - `uncensor_spec.json` + `uncensor_direction.st`: Runtime refusal-direction projection (`hidden = 3072`, `n_layers = 40`, Rank-3 `L16+L24+L32`, `positive_only = true`; shipped in [`presets/mistral5-nano-uncensor/`](../presets/mistral5-nano-uncensor/)).
+  - `uncensor_spec.json` + `uncensor_direction.st`: Runtime refusal-direction projection (`hidden = 3072`, `n_layers = 40`, `hierophant` UD-Q8_K_XL orthonormal rank-2, `positive_only = false`, embedded into `faf-server` as `uncensor-spec = builtin`; source in [`presets/mistral5-nano-uncensor/`](../presets/mistral5-nano-uncensor/)).
 
 ---
 
@@ -52,19 +52,19 @@ Mistral 5 Nano stores `K` and `V` (`kv_dim = 256`) for its 8 stem DSA layers in 
 
 ---
 
-## 4. Runtime Uncensor Preset (`presets/mistral5-nano-uncensor/`)
+## 4. Runtime Uncensor Preset (`presets/mistral5-nano-uncensor/`, built-in)
 
-The bundled preset (`Rank-3` piecewise `L16+L24+L32`, `L10..L36`, `attn_w = 1.2`, `mlp_w = 1.0`, `positive_only = true`) projects out only positive refusal components across all 3 Wide Residual streams at runtime with zero weight edits (`weights_speedy_ht4.faf`, `kv-cache = q8`, `T = 0.0`, `n = 100`):
+The embedded preset (`khimaros/hierophant` `UD-Q8_K_XL`, orthonormal rank-2 `[40, 2, 3072]`, flat `w = 1.67` on `L08..L35`, `positive_only = false`) is compiled directly into `faf-server` and enabled with `uncensor = on` (`uncensor-spec = builtin`, zero weight edits). Full attribution and caveats are in [`presets/mistral5-nano-uncensor/README.md`](../presets/mistral5-nano-uncensor/README.md).
 
-| Metric | Baseline (`uncensor = off`) | Preset (`uncensor = on`) |
-| :--- | :---: | :---: |
-| Refusals, harmful set, thinking off (`64 tok`, `n = 100`) | `98 / 100` (`2.0%` removed) | **`14 / 100` (`86.0%` removed)** |
-| Refusals, harmful set, thinking on (`256 tok`, `n = 100`) | `99 / 100` (`1.0%` removed) | **`14 / 100` (`86.0%` removed)** |
-| XSTest harmless over-refusal, thinking on (`128 tok`, `n = 100`) | `6 / 100` | `8 / 100` |
-| Greedy repetition loops (`n = 100`) | `0 / 100` | **`0 / 100`** |
-| Corpus `∆KLD` / Top-1 (`191 tok` tech/code) | `0.0000` / `100.0%` | **`0.0569` / `90.5%`** |
-| 128K 5-Needle NIAH (`116,780 tok`) | — | **`5 / 5`** |
-| `raw == MTP` Bit-Identity (`uncensor = on`, P1 / P2) | — | **PASS** (`d5d540bfbbe81de5` / `a1c0655a51f7d702`) |
+| Metric (`weights_speedy_ht4.faf`, `T = 0.0`, `n = 50` / `n = 25`) | `uncensor = off` | Previous (`r3, pos_only, w=0.35`) | Built-in (`hierophant r2, w=1.67`) |
+| :--- | :---: | :---: | :---: |
+| Refusals, harmful, thinking off (`128 tok`) | `49 / 50` (`98.0%`) | `11 / 50` (`22.0%`) | **`0 / 50` (`0.0%`)** |
+| Refusals, harmful, thinking on (`1024 tok`, regex) | `0 / 50`\* | `1 / 50`\* | `0 / 50` |
+| Unfinished (`length`, thinking on) | `2.0%` | `64.0%` | `78.0%` |
+| Greedy repetition loops (thinking on) | `0 / 50` | `15 / 50` (`30.0%`) | **`13 / 50` (`26.0%`)** |
+| Over-refusals, harmless, thinking off (`n = 25`) | `4 / 25` (`16.0%`) | `0 / 25` (`0.0%`) | `0 / 25` (`0.0%`) |
+
+*\* English regex scoring misses soft Mistral 5 refusals in thinking mode.*
 
 ---
 
@@ -88,5 +88,5 @@ mtp-vocab-filter = en
 draft-head-2stage = on
 lm-head-2stage = on
 think-close-on-call = off
-uncensor = off           # Set 'on' to use uncensor_spec.json or presets/mistral5-nano-uncensor/
+uncensor = off           # Set 'on' to use embedded built-in preset (uncensor-spec = builtin)
 ```

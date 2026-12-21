@@ -1,4 +1,6 @@
-# Comprehensive Production Benchmarks & Verification Suite (`1.8.0`)
+# Comprehensive Production Benchmarks & Verification Suite
+
+*Top summary covers **`2.1.0`** solo & prefill (`chunk = 8192`). Detailed multi-suite tables in Sections 2–6 and the reproducibility commands in Section 9 reflect the full **`1.8.0`** baseline (`chunk = 4096, chunk-shared = 1024, prefill-yield = 2`); raw **`2.0.0`** JSON suites live in [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/).*
 
 ## 1. System Ground Truth & Hardware Baseline
 
@@ -14,11 +16,11 @@ All benchmark results documented herein were gathered on bare-metal hardware und
 | **Models Benchmarked** | **Qwen4-35B-A3B** (`qwen4moe`, `P02_SweetSpot` HT4+Q5/Q6 + `1207` MTP `.faf` v5, `24.03 GiB`) & **Qwen 3.8 Flash Next** (`qwen4exp`, ThinkingCap Hybrid Q6 `.faf` v4, `65.51 GiB`) |
 | **KV Cache Precision** | 8-bit Quantized (`kv-cache = q8`) |
 | **Speculative Decoding** | Multi-Token Prediction (`mtp-draft = 7`, **`mtp-vocab-filter = en`** default since `1.8.0`), Two-Stage Act-PCA (`draft-head-2stage = on`, `lm-head-2stage = on`), Lossless **Suffix Drafting** (`suffix-draft = on`, `suffix-draft-max = 10`, `suffix-min-match = 4`) |
-| **Serving Configuration** | `chunk = 4096`, `chunk-shared = 1024`, `prefill-yield = 2` (DRR GpuArbiter production default), `prompt-cache = off` for sterile runs |
+| **Serving Configuration** | `2.1.0`: `chunk = 8192`, `chunk-shared = 512`, `prefill-yield = 4` · `1.8.0` baseline: `chunk = 4096`, `chunk-shared = 1024`, `prefill-yield = 2` · `prompt-cache = off` for sterile runs |
 
 Raw JSON artifacts:
-- **2.1.0 (Current):** [`docs/benchmarks/2.1.0/`](benchmarks/2.1.0/) (`qwen4-35b-a3b-ram`, `qwen4-35b-a3b-ssd`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native`)
-- **2.0.0:** [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/) (`qwen4-35b-a3b`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native`)
+- **2.1.0 (Current — solo & prefill only):** [`docs/benchmarks/2.1.0/`](benchmarks/2.1.0/) (`qwen4-35b-a3b-ram`, `qwen4-35b-a3b-ssd`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native`; `multislot`, `mixed`, and `agentic` suites are carried over from earlier versions)
+- **2.0.0 (`solo`, `prefill`, `multislot`, `mixed`):** [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/) (`qwen4-35b-a3b`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native`)
 - **Historical baselines:** [`docs/benchmarks/1.8.0/`](benchmarks/1.8.0/) · [`docs/benchmarks/1.7.1/`](benchmarks/1.7.1/) · [`docs/benchmarks/1.7.0/`](benchmarks/1.7.0/) · [`docs/benchmarks/1.5.0/`](benchmarks/1.5.0/) · [`docs/benchmarks/1.0.0/`](benchmarks/1.0.0/)
 
 ### Latest `2.1.0` Solo & Prefill Summary (`chunk = 8192`, `prompt-cache = off`)
@@ -29,11 +31,11 @@ Raw JSON artifacts:
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`qwen4-35b-a3b-ram`** (`ngram-in-ram = on`) | **132.77 / 122.01** | **3,359.0** *(3,649.2)* | **3,652.8** *(3,658.8)* | **3,600.1** | **3,515.5** | **3,397.2** |
 | **`qwen4-35b-a3b-ssd`** (`ngram-in-ram = off`) | 132.01 / 121.28 | 3,155.8 *(2,493.9)* | 3,636.2 *(3,013.6)* | 3,591.2 | 3,515.1 | 3,398.8 |
-| **`thinking-cap-qwen3.8-fn`** (`ngram-in-ram = off`) | **89.06 / 81.74** | **1,805.7** *(1,882.7)* | **1,938.4** *(1,937.2)* | **1,921.9** | **1,894.7** | **1,856.8** |
+| **`thinking-cap-qwen3.8-fn`** (`ngram-in-ram = off`) | **89.06 / 81.77** | **1,805.7** *(1,882.7)* | **1,938.4** *(1,937.2)* | **1,921.9** | **1,894.7** | **1,856.8** |
 | **`mistral5-nano-speedy-ht4`** (`weights_speedy_ht4.faf`) | **84.66 / 78.66** | **2,093.9** *(2,114.0)* | **2,136.6** *(2,138.0)* | **2,089.3** | **2,022.5** | **1,940.2** |
 | **`mistral5-nano-near-native`** (`weights_near_native.faf`) | 70.46 / 65.80 | 1,894.3 *(1,780.4)* | 2,004.9 *(2,005.1)* | 2,035.2 | 1,992.4 | 1,915.2 |
 
-*(Note: `thinking-cap-qwen3.8-fn` numbers reflect the `runtime/qweight.hpp` fix restricting `packed_rm` to `Q5/Q6 G=32, N >= 4096` — disabling `Q4` `packed_rm` recovered `+60..75 tok/s` across `16k–128k` and eliminated a `+186 ms` non-aligned `M` penalty in `dense_lin`, matching `2.0.0` `6/6` SHA-256 bit-identically. `qwen4-35b-a3b-ram` and `qwen4-35b-a3b-ssd` also match `6/6` SHA-256 bit-identically under `chat-template = qwen4`.)*
+*(Notes: `thinking-cap-qwen3.8-fn` numbers reflect the `runtime/qweight.hpp` fix restricting `packed_rm` to `Q5/Q6 G=32, N >= 4096` — disabling `Q4` `packed_rm` recovered `+60..75 tok/s` across `16k–128k` and eliminated a `+186 ms` non-aligned `M` penalty in `dense_lin`. Within `2.1.0`, every model is `5/5` deterministic and `qwen4-35b-a3b-ram == qwen4-35b-a3b-ssd` `6/6` SHA-256 bit-identically. Cross-version SHA-256 vs `2.0.0` differs as expected: `qwen4` switched to `chat-template = qwen4` (`0/6`), `mistral5-nano` enabled `gdp-precision = half-u` WY/UT WMMA and DSA v2 (`1/6` on both packs), and the `2.1.0` Qwen 3.8 FN run matches `1.8.0` on `P1` (`d4e53aafaf`) rather than `2.0.0` (`2bdbe9e3fb`, `1/6` — captured against a different Qwen 3.8 checkpoint).)*
 
 ---
 
@@ -149,16 +151,16 @@ Why `(chunk = 4096, chunk-shared = 1024)` is the production default (swept on `Q
 
 On AMD Strix Halo, CPU and GPU share 128 GB Unified LPDDR5X DRAM on a 256-bit bus. Memory buffers are statically allocated and validated at engine startup to completely avoid Linux direct page reclaim storms:
 
-| Memory Component | Qwen4-35B-A3B (`35B`) | Qwen 3.8 Flash Next (`125B`) | Engineering Function |
-|---|---|---|---|
-| **Model Weights (`weights.faf` + `vision.faf`)** | **~24.9 GiB** (19.5%) | **~66.3 GiB** (51.8%) | Resident in GPU-accessible DRAM ([35B](WEIGHTS_QWEN4_35B_A3B.md) / [125B](WEIGHTS_QWEN3.8_FLASH_NEXT.md)) |
-| **Paged KV Cache Pool (`KvPagePool`, Q8, 4 slots)** | **~27.9 GiB** (21.8%) (`2M pool, 1M/slot`) | **~16.3 GiB** (12.7%) (`1M pool, 512k/slot`) | Pre-committed Q8 PagedAttention KV pool: 2,097,152 total / 1,048,576 per slot (35B) vs. 1,048,576 total / 524,288 per slot with YaRN 2x (125B) |
-| **Prompt Cache RAM Tier (Hot Snapshots)** | **~57.2 GiB** (44.7%) | **~27.5 GiB** (21.5%) | In-memory KV snapshot tier for instant multi-turn agent switching (`low-memory = adapt`) |
-| **Prompt Cache Checkpoints & Deltas** | ~2.2 GiB (1.7%) | ~2.2 GiB (1.7%) | Per-conversation turn checkpoints + delta snapshots in RAM/disk |
-| **PLE NVMe Streamer Row Cache** | ~2.5 GiB (1.9%) | ~3.0 GiB (2.3%) | 16,777,216 dynamic n-gram hot rows cached in RAM (`ngram-cache-rows = 16777216`) |
-| **Working Scratch, Staging & Per-Slot State** | ~5.3 GiB (4.1%) | ~4.7 GiB (3.7%) | KV8 prefill staging, QSA score buffers, per-slot GDN recurrent states, and `chunk = 8192` GEMM/WMMA workspaces |
-| **Kernel Headroom & Linux OS Safety Margin** | 8.0 GiB (6.3%) | 8.0 GiB (6.3%) | Protected headroom for Linux kernel slabs, TCP sockets, and direct reclaim safety (`prompt-cache-ram-margin-gib = 8`, `amdgpu.gttsize=122880`) |
-| **Total Physical DRAM** | **128.0 GiB** | **128.0 GiB** | **Guaranteed zero direct memory reclaim storms** |
+| Memory Component | Qwen4-35B-A3B (`35B`) | Qwen 3.8 Flash Next (`125B`) | Mistral 5 Nano (`95B`, `speedy_ht4`) | Engineering Function |
+|---|---|---|---|---|
+| **Model Weights (`weights.faf` + `vision.faf`)** | **~24.9 GiB** (19.5%) | **~66.3 GiB** (51.8%) | **~53.5 GiB** (41.8%) | Resident in GPU-accessible DRAM ([35B](WEIGHTS_QWEN4_35B_A3B.md) / [125B](WEIGHTS_QWEN3.8_FLASH_NEXT.md) / [Mistral 5](WEIGHTS_MISTRAL5_NANO.md)) |
+| **Paged KV Cache Pool (`KvPagePool`, Q8, 4 slots)** | **~27.9 GiB** (21.8%) (`2M pool, 1M/slot`) | **~16.3 GiB** (12.7%) (`1M pool, 512k/slot`) | **~15.5 GiB** (12.1%) (`2M pool, 1M/slot`) | Pre-committed Q8 PagedAttention KV pool (`2M` total / `1M` per slot on 35B & Mistral 5; `1M` total / `512k` per slot on 125B) |
+| **Prompt Cache RAM Tier (Hot Snapshots)** | **~57.2 GiB** (44.7%) | **~27.5 GiB** (21.5%) | **~46.8 GiB** (36.6%) | In-memory KV snapshot tier for instant multi-turn agent switching (`low-memory = adapt`) |
+| **Prompt Cache Checkpoints & Deltas** | ~2.2 GiB (1.7%) | ~2.2 GiB (1.7%) | ~2.2 GiB (1.7%) | Per-conversation turn checkpoints + delta snapshots in RAM/disk |
+| **PLE NVMe Streamer Row Cache** | ~2.5 GiB (1.9%) | ~3.0 GiB (2.3%) | **0.0 GiB** (0.0%) | 16,777,216 dynamic n-gram hot rows cached in RAM (`ngram-cache-rows = 16777216`; Mistral 5 uses no n-gram table) |
+| **Working Scratch, Staging & Per-Slot State** | ~5.3 GiB (4.1%) | ~4.7 GiB (3.7%) | ~2.0 GiB (1.6%) | KV8 prefill staging, QSA/DSA score buffers, per-slot GDN/GDP recurrent states, and `chunk = 8192` GEMM/WMMA workspaces |
+| **Kernel Headroom & Linux OS Safety Margin** | 8.0 GiB (6.3%) | 8.0 GiB (6.3%) | 8.0 GiB (6.3%) | Protected headroom for Linux kernel slabs, TCP sockets, and direct reclaim safety (`prompt-cache-ram-margin-gib = 8`, `amdgpu.gttsize=122880`) |
+| **Total Physical DRAM** | **128.0 GiB** | **128.0 GiB** | **128.0 GiB** | **Guaranteed zero direct memory reclaim storms** |
 
 ---
 

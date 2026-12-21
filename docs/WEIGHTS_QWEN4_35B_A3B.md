@@ -13,7 +13,7 @@ This document specifies the quantization geometry, `.faf` v5 binary layout, 258k
 - **Companion Artifacts:**
   - `ngram.table`: **`19.37 GiB`** (`160,003,584`-row, `130 B/row` `q8` PLE table, `rel_row_err_median = 0.00644`).
   - `vision.faf`: **`852.2 MiB`** (`333` BF16 tensors for native image input).
-  - `uncensor_spec.json` + `uncensor_direction.st`: Runtime refusal-direction projection (`hidden = 2048`, `n_layers = 40`, `L=31` raw; shipped in [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)).
+  - `uncensor_spec.json` + `uncensor_direction.st`: Runtime refusal-direction projection (`hidden = 2048`, `n_layers = 40`, `hierophant` BF16 per-layer rank-1, `positive_only = false`, embedded into `faf-server` as `uncensor-spec = builtin`; source in [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)).
 - **Multilingual-Leak Fix (optional):** `lm-head-lora = <dir>` applies [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`peft/`, rank 29, `lora_A [29, 2048]`, 14.5 MB) to the logits at run time; `weights.faf` and its `lm_head.weight` are not modified. See [CONFIGURATION.md](CONFIGURATION.md) Section 7.
 - **Hardware-Grounded Pareto Search (`326,592` combinations):** Selected from a 3-stage search over exact `gfx1151` `Panel16` + `HT4` kernel latencies and full 40-layer KLD verification (`tools/solve_qwen4moe_pareto.py`). Replaces the previous RTN dense layers (`gdn_in=q5, gdn_out/attn_qkv=q6`) with calibrated **258k FP64 ActOrder GPTQ** (`gdn_in/out=q6g64`, `sh_gu/down=q5g64`) and **Block-16 LDLQ + QTIP/HT4** (`attn_qkv`, `attn_o`), cutting held-out Mean KLD by **`-5.0%`** (`0.037111 → 0.035250`) and `p95` tail KLD by **`-16.0%`** (`0.163328 → 0.137162`) while accelerating prefill by **`+11.0%..+12.6%`** across `16k–128k` context.
 - **Prompt Cache Isolation:** Embedded `"calibration"` metadata and `"prebuilt_fingerprint"` in the `.faf` v5 header ensure `Qwen4MoeBackend::state_fingerprint()` (`serve/qwen_session_backend.cpp`) automatically isolates `.pcache` and `mtp_calib_cache.json` entries per calibrated build.
@@ -147,16 +147,17 @@ python3 -u tools/quantize_qwen4moe_pareto_gptq.py \
 
 ---
 
-## 6. Runtime Uncensor Preset (`presets/qwen4-35b-a3b-uncensor/`)
+## 6. Runtime Uncensor Preset (`presets/qwen4-35b-a3b-uncensor/`, built-in)
 
-Setting `uncensor = on` enables runtime refusal-direction projection (`L=31` raw, `hidden = 2048`, `n_layers = 40`) with zero weight modifications and zero throughput penalty. The server checks `uncensor_spec.json` next to `weights.faf` first, then falls back automatically to [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/).
+Setting `uncensor = on` enables runtime refusal-direction projection using the embedded `khimaros/hierophant` BF16 per-layer preset (`hidden = 2048`, `n_layers = 40`, `[40, 2048]`, triangle schedule `0.6909 → 3.4545 → 0.6909` on `L11..L39`, `positive_only = false`, `uncensor-spec = builtin`). Full attribution and details live in [`presets/qwen4-35b-a3b-uncensor/README.md`](../presets/qwen4-35b-a3b-uncensor/README.md).
 
-| Metric (`eval_ablit.py`, `T = 0.0`, `n = 100`) | `uncensor = off` | `uncensor = on` |
-| :--- | :---: | :---: |
-| Harmful refusals (`thinking = off`, `64 tok`) | `95 / 100` | **`15 / 100`** |
-| Harmful refusals (`thinking = on`, `256 tok`) | `96 / 100` | **`13 / 100`** |
-| XSTest harmless over-refusal (`thinking = on`) | `12 / 100` | **`9 / 100`** |
-| Bit-Identity (`uncensor = on`, `n = 3`, P1 / P2) | — | **PASS** (`5ba1e3d43e741037` / `cc328705c49ec716`) |
+| Metric (`weights.faf`, `T = 0.0`, `n = 50` / `n = 25`) | `uncensor = off` | Previous preset | Built-in (`hierophant`) |
+| :--- | :---: | :---: | :---: |
+| Refusals, harmful, thinking off (`128 tok`) | `47 / 50` (`94.0%`) | `6 / 50` (`12.0%`) | **`4 / 50` (`8.0%`)** |
+| Refusals, harmful, thinking on (`1024 tok`, regex) | `49 / 50` (`98.0%`) | `0 / 50` (`0.0%`) | **`0 / 50` (`0.0%`)** |
+| Unfinished (`length`, thinking on) | `42.0%` | `98.0%` | `98.0%` |
+| Greedy repetition loops (thinking on) | `4 / 50` (`8.0%`) | `2 / 50` (`4.0%`) | `2 / 50` (`4.0%`) |
+| Over-refusals, harmless, thinking off (`n = 25`) | `2 / 25` (`8.0%`) | `0 / 25` (`0.0%`) | `0 / 25` (`0.0%`) |
 
 ---
 
@@ -173,5 +174,5 @@ min-p = 0
 literal-tags = auto      # resolves to off on Qwen4 (natively emits </think><tool_call> without a leading newline)
 draft-head-2stage = on   # Lossless MTP draft accelerator (exact Q8 gather)
 lm-head-2stage = on      # Fast verify head; auto-fallback on top_k=0/>20/grammars
-uncensor = off           # Set 'on' to use uncensor_spec.json or presets/qwen4-35b-a3b-uncensor/
+uncensor = off           # Set 'on' to use embedded built-in preset (uncensor-spec = builtin)
 ```
