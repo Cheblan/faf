@@ -2286,31 +2286,6 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                     "Qwen4MoeSession: HC weights not loaded (down Q", hc.down.bits, ", up Q", hc.up.bits, ")");
         if (wmma && T >= kWmmaMinTokens) {  // the prefill path on the matrix units (kernels/hc_wmma)
             float *ws = hc_ws_.get();
-            // On d <= 2048 (x = 128 MiB at 8K), balanced ~1152-token strips keep x_strip hot in the 32 MiB MALL
-            // between hc_down and hc_up (0-ULP, zero extra memory).
-            if (inv_ready && T >= 2048 && D.d <= 2048) {
-                const int64_t n_strips = (T + 1151) / 1152;
-                const int64_t strip_t = (((T + n_strips - 1) / n_strips) + 63) & ~63LL;
-                for (int64_t t0 = 0; t0 < T; t0 += strip_t) {
-                    const int64_t tn = std::min(strip_t, T - t0);
-                    uint8_t *xs = X + (size_t)(t0 * n4) * e;
-                    uint8_t *us = u_.get() + (size_t)(t0 * D.d) * e;
-                    float *hs = h_.get() + (size_t)(t0 * D.r);
-                    float *ws_in = w_in ? (w_in + (size_t)(t0 * D.H)) : nullptr;
-                    float *invs = inv_.get() + (size_t)(t0 * D.H);
-                    if (hc.down.bits == 8)
-                        kernels::hc_mix_down_wmma(xs, hc.down.q8, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
-                                                  invs, ws, hc_ws_bytes_, act, stream_, true);
-                    else
-                        kernels::hc_mix_down_wmma(xs, hc.down.q4, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
-                                                  invs, ws, hc_ws_bytes_, act, stream_, true);
-                    if (hc.up.bits == 8)
-                        kernels::hc_mix_up_wmma(hs, hc.up.q8, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
-                    else
-                        kernels::hc_mix_up_wmma(hs, hc.up.q4, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
-                }
-                return;
-            }
             if (hc.down.bits == 8)
                 kernels::hc_mix_down_wmma(X, hc.down.q8, T, D.H, D.d, D.r, inject, D.eps, h_.get(), w_in,
                                           inv_.get(), ws, hc_ws_bytes_, act, stream_, inv_ready);

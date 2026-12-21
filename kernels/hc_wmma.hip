@@ -55,42 +55,42 @@ __global__ void __launch_bounds__(kInvThreads)
     __shared__ float red[kH][kInvThreads];
     if constexpr (sizeof(T) == 2) {
         if ((d & 7) == 0 && reinterpret_cast<uintptr_t>(y) % 16 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0) {
-            __shared__ __attribute__((aligned(16))) uint16_t smem[kH][2048];
+            constexpr int kSmemCap = 2560;  // 4 * 2560 * 2 B = 20 KiB -> 1 pass on d=2048 and d=2560 (0-ULP)
+            __shared__ __attribute__((aligned(16))) uint16_t smem[kH][kSmemCap];
             const int tid = (int)threadIdx.x;
-            for (int64_t j0 = 0; j0 < d; j0 += 2048) {
-                const int valid = (int)((d - j0) < 2048 ? (d - j0) : 2048);
-                const int64_t jv = j0 + (int64_t)tid * 8;
-                if (jv < d) {
-                    const uint4 yu = *reinterpret_cast<const uint4 *>(y + t * d + jv);
-                    const uint16_t *yp = reinterpret_cast<const uint16_t *>(&yu);
-#pragma unroll
-                    for (int s = 0; s < kH; ++s) {
-                        uint16_t *xs = reinterpret_cast<uint16_t *>(x) + (t * kH + s) * d + jv;
-                        const uint4 xu = *reinterpret_cast<const uint4 *>(xs);
-                        const uint16_t *xp = reinterpret_cast<const uint16_t *>(&xu);
-                        uint4 out_u;
-                        uint16_t *op = reinterpret_cast<uint16_t *>(&out_u);
-#pragma unroll
-                        for (int e = 0; e < 8; ++e) {
-                            op[e] = wmma_f32_to_bf16(fmaf(w[s], to_f32(yp[e]), to_f32(xp[e])));
-                        }
-                        *reinterpret_cast<uint4 *>(xs) = out_u;
-                        *reinterpret_cast<uint4 *>(&smem[s][tid * 8]) = out_u;
-                    }
-                }
-                __syncthreads();
-#pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const int idx = tid + k * kInvThreads;
-                    if (idx < valid) {
+            for (int64_t j0 = 0; j0 < d; j0 += kSmemCap) {
+                const int valid = (int)((d - j0) < kSmemCap ? (d - j0) : kSmemCap);
+                for (int off = 0; off < valid; off += kInvThreads * 8) {
+                    const int lc = off + tid * 8;
+                    if (lc < valid) {
+                        const int64_t jv = j0 + lc;
+                        const uint4 yu = *reinterpret_cast<const uint4 *>(y + t * d + jv);
+                        const uint16_t *yp = reinterpret_cast<const uint16_t *>(&yu);
 #pragma unroll
                         for (int s = 0; s < kH; ++s) {
-                            const float v = to_f32(smem[s][idx]);
-                            ss[s] = fmaf(v, v, ss[s]);
+                            uint16_t *xs = reinterpret_cast<uint16_t *>(x) + (t * kH + s) * d + jv;
+                            const uint4 xu = *reinterpret_cast<const uint4 *>(xs);
+                            const uint16_t *xp = reinterpret_cast<const uint16_t *>(&xu);
+                            uint4 out_u;
+                            uint16_t *op = reinterpret_cast<uint16_t *>(&out_u);
+#pragma unroll
+                            for (int e = 0; e < 8; ++e) {
+                                op[e] = wmma_f32_to_bf16(fmaf(w[s], to_f32(yp[e]), to_f32(xp[e])));
+                            }
+                            *reinterpret_cast<uint4 *>(xs) = out_u;
+                            *reinterpret_cast<uint4 *>(&smem[s][lc]) = out_u;
                         }
                     }
                 }
                 __syncthreads();
+                for (int idx = tid; idx < valid; idx += kInvThreads) {
+#pragma unroll
+                    for (int s = 0; s < kH; ++s) {
+                        const float v = to_f32(smem[s][idx]);
+                        ss[s] = fmaf(v, v, ss[s]);
+                    }
+                }
+                if (j0 + kSmemCap < d) __syncthreads();
             }
         } else {
             for (int64_t j = threadIdx.x; j < d; j += kInvThreads) {
