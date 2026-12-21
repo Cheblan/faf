@@ -206,6 +206,30 @@ void test_tool_result_fallback() {
     FAF_CHECK(unknown < paris, "an unresolved id must keep the run in arrival order");
 }
 
+void test_flash_next_mid_conversation_developer() {
+    auto role_msg = [](const char *role, const char *content) {
+        json::Value m = json::Value::object();
+        m.set("role", json::Value::string(role));
+        m.set("content", json::Value::string(content));
+        return m;
+    };
+    json::Value msgs = json::Value::array();
+    msgs.push(role_msg("system", "leading sys"));
+    msgs.push(user_msg("hi"));
+    msgs.push(role_msg("developer", "mid dev"));
+    msgs.push(role_msg("system", "mid sys"));
+
+    ChatTemplateOptions opt;
+    opt.variant = ChatTemplate::FlashNext;
+    opt.add_generation_prompt = false;
+    const std::string out = render(msgs, nullptr, opt);
+    FAF_CHECK(out.find("<|im_start|>system\n") == 0, "leading system missing");
+    FAF_CHECK(out.find("<|im_start|>user\nmid dev<|im_end|>\n") != std::string::npos,
+                "mid-conversation developer must render as user turn: ", out);
+    FAF_CHECK(out.find("<|im_start|>user\nmid sys<|im_end|>\n") != std::string::npos,
+                "mid-conversation system must render as user turn: ", out);
+}
+
 }  // namespace
 
 int main() {
@@ -215,6 +239,7 @@ int main() {
     test_reasoning_trimming();
     test_tool_result_ordering();
     test_tool_result_fallback();
-    std::printf("test_chat_template: Qwen4 renderer unit tests passed\n");
+    test_flash_next_mid_conversation_developer();
+    std::printf("test_chat_template: Qwen4 + FlashNext renderer unit tests passed\n");
     return 0;
 }
