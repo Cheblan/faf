@@ -1,3 +1,4 @@
+#define FAF_HC_WMMA_Q8_UP 1
 #include "kernels/hc_wmma_impl.hiph"
 
 namespace faf::kernels {
