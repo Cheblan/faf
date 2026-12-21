@@ -3957,11 +3957,25 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
                         route_ids_.get(), route_coef_.get(), Act::F32, router_err_.get(), stream_);
 
     const int64_t Estack = D.experts + (sep ? 0 : 1);
-    // Ungrouped MoE: linear_qw_experts_gather_swiglu and linear_qw_experts_combine
-    kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(), act,
-                                             expert_err_.get(), stream_);
-    kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(), T, A, y_.get(),
-                                       act, expert_err_.get(), stream_);
+    const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&
+                            (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 256 &&
+                            small_dedup_ws_bytes_ > 0;
+    if (used_dedup) {
+        kernels::moe_dedup_small(route_ids_.get(), T, A, Estack, small_dedup_ws_.get(), small_dedup_ws_bytes_,
+                                 expert_err_.get(), stream_);
+        kernels::linear_qw_experts_gather_swiglu_dedup(u_.get(), l.gate_up, Estack, small_dedup_ws_.get(),
+                                                       small_dedup_ws_bytes_, T, A, hh_.get(), act, expert_err_.get(),
+                                                       stream_);
+    } else {
+        kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(), act,
+                                                 expert_err_.get(), stream_);
+    }
+    const bool wave = l.down.bits == 4 &&
+        kernels::try_q4_combine_wave(hh_.get(), l.down.q4, Estack, route_ids_.get(), route_coef_.get(), T, A, y_.get(),
+                                     act, expert_err_.get(), stream_);
+    if (!wave)
+        kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(), T, A,
+                                           y_.get(), act, expert_err_.get(), stream_);
     if (sep) {
         if (overlap_shared) {
             FAF_HIP_CHECK(hipStreamWaitEvent(stream_, sh_done_ev_, 0), "mtp stream wait sh_done");

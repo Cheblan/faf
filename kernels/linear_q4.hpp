@@ -52,7 +52,11 @@ void linear_q4_experts_gather_swiglu(const void *x, const Q4DeviceView &w, int64
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream);
 void linear_q5_experts_gather_swiglu(const void *x, const Q5DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream);
-// Small-T (M <= 8) deduplicated gather_swiglu: reads each unique active expert once across rows (0-ULP bit-identical).
+// Small-T deduplicated gather_swiglu: reads each unique active expert once across rows (0-ULP bit-identical).
+// Shared layout constants for callers reading the moe_dedup_small workspace directly (e.g. moe_mxfp4.hip).
+inline constexpr int kSmallDedupMaxE = 1024;
+inline constexpr int kSmallDedupMaxM = 24;
+inline constexpr int kSmallDedupMaxS = 256;
 size_t moe_dedup_small_bytes(int64_t M, int64_t A);
 void moe_dedup_small(const int32_t *ids, int64_t M, int64_t A, int64_t E, void *ws, size_t ws_bytes, uint32_t *err,
                      hipStream_t stream);
@@ -65,6 +69,11 @@ void linear_q5_experts_gather_swiglu_dedup(const void *x, const Q5DeviceView &w,
 // Wave32 Q4 short down. Returns false without launching for other shapes or layouts.
 bool try_q4_combine_wave(const void *h, const Q4DeviceView &w, int64_t E, const int32_t *ids, const float *coef,
                          int64_t M, int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream);
+// Q5 G=64 Panel16 K=512 deduplicated down (M = 17..24): half-wave 16 lanes/row (1 exact Panel16 tile per block)
+// with deterministic partial reduction into `partial` ([M * A * N] floats). Returns false without launching otherwise.
+bool try_q5_p16_combine_dedup_k512(const void *h, const Q5DeviceView &w, int64_t E, const float *coef,
+                                   const void *ws, size_t ws_bytes, float *partial, int64_t M, int64_t A, void *y,
+                                   Act act, hipStream_t stream);
 void check_expert_error(const uint32_t *err, const char *what);
 // The same check on the 3 words already on the host (read back with the forward's one sync).
 void report_expert_error(const uint32_t e[3], const char *what);

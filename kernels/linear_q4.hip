@@ -136,10 +136,6 @@ __global__ void __launch_bounds__(kThreads) FAF_CUMODE
     }
 }
 
-constexpr int kSmallDedupMaxE = 1024;
-constexpr int kSmallDedupMaxM = 16;
-constexpr int kSmallDedupMaxS = 256;
-
 __global__ void __launch_bounds__(256)
     moe_dedup_small_kernel(const int32_t *ids, int64_t S, int64_t E, int32_t *ws, uint32_t *err) {
     __shared__ int32_t s_uidx[kSmallDedupMaxE];
@@ -194,15 +190,15 @@ __global__ void __launch_bounds__(kThreads) FAF_CUMODE
     if (u_idx >= n_unique) return;
 
     __shared__ float part_g[kThreads / 32], part_u[kThreads / 32];
-    __shared__ int32_t s_m[MAX_R];
-    __shared__ int32_t s_slot[MAX_R];
+    __shared__ int32_t s_m[kSmallDedupMaxM];
+    __shared__ int32_t s_slot[kSmallDedupMaxM];
     const int32_t *u_expert = ws + 1;
     const int32_t *u_count = u_expert + S;
     const int32_t *u_slots = u_count + S;
 
     const int32_t id = u_expert[u_idx];
-    const int rows = min(MAX_R, (int)u_count[u_idx]);
-    if ((int)threadIdx.x < rows) {
+    const int total_rows = min(kSmallDedupMaxM, (int)u_count[u_idx]);
+    if ((int)threadIdx.x < total_rows) {
         const int32_t slot = u_slots[u_idx * kSmallDedupMaxM + threadIdx.x];
         s_slot[threadIdx.x] = slot;
         s_m[threadIdx.x] = slot / (int32_t)A;
@@ -212,80 +208,85 @@ __global__ void __launch_bounds__(kThreads) FAF_CUMODE
     const int lane = threadIdx.x % warpSize, wave = faf_uniform_i32(threadIdx.x / warpSize), ks = wave % KS;
     const int64_t I = N / 2, j = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
     const bool ok = id >= 0 && id < E;
-    float vg[MAX_R], vu[MAX_R];
-#pragma unroll
-    for (int r = 0; r < MAX_R; ++r) vg[r] = 0.f, vu[r] = 0.f;
+    const int64_t chunks = K / kChunk, groups = K / G;
 
-    if (ok && j < I) {
-        const int64_t rg = (int64_t)id * N + j, ru = rg + I;
-        const int64_t chunks = K / kChunk, groups = K / G;
-        for (int64_t c = (int64_t)ks * warpSize + lane; c < chunks; c += (int64_t)KS * warpSize) {
-            uint32_t wg[4], wu[4];
-            QHigh32<HB> hbg, hbu;
-            float sg, mng, su, mnu;
-            load_q4_chunk<G, HB, P16>(q, scale, minv, K, chunks, groups, rg, c, wg, hbg, sg, mng);
-            load_q4_chunk<G, HB, P16>(q, scale, minv, K, chunks, groups, ru, c, wu, hbu, su, mnu);
-            if constexpr (std::is_same_v<T, uint16_t>) {
-                uint32_t cpg[16], cpu[16];
+    for (int r0 = 0; r0 < total_rows; r0 += MAX_R) {
+        const int rows = min(MAX_R, total_rows - r0);
+        float vg[MAX_R], vu[MAX_R];
 #pragma unroll
-                for (int g8 = 0; g8 < 4; ++g8) {
-                    const uint32_t wgi = wg[g8], wui = wu[g8];
-#pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        cpg[g8 * 4 + p] = code_pair_q45<HB>(wgi, hbg.w, g8, p);
-                        cpu[g8 * 4 + p] = code_pair_q45<HB>(wui, hbu.w, g8, p);
-                    }
-                }
-                for (int r = 0; r < rows; ++r) {
-                    const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)s_m[r] * K + c * kChunk);
-                    float dot_g = 0.f, dot_u = 0.f, xsum = 0.f;
+        for (int r = 0; r < MAX_R; ++r) vg[r] = 0.f, vu[r] = 0.f;
+
+        if (ok && j < I) {
+            const int64_t rg = (int64_t)id * N + j, ru = rg + I;
+            for (int64_t c = (int64_t)ks * warpSize + lane; c < chunks; c += (int64_t)KS * warpSize) {
+                uint32_t wg[4], wu[4];
+                QHigh32<HB> hbg, hbu;
+                float sg, mng, su, mnu;
+                load_q4_chunk<G, HB, P16>(q, scale, minv, K, chunks, groups, rg, c, wg, hbg, sg, mng);
+                load_q4_chunk<G, HB, P16>(q, scale, minv, K, chunks, groups, ru, c, wu, hbu, su, mnu);
+                if constexpr (std::is_same_v<T, uint16_t>) {
+                    uint32_t cpg[16], cpu[16];
 #pragma unroll
                     for (int g8 = 0; g8 < 4; ++g8) {
-                        const uint4 xu = xp[g8];
-                        const uint32_t xw[4] = {xu.x, xu.y, xu.z, xu.w};
-#pragma unroll
-                        for (int p = 0; p < 4; ++p) {
-                            dot_g = dot2(xw[p], cpg[g8 * 4 + p], dot_g);
-                            dot_u = dot2(xw[p], cpu[g8 * 4 + p], dot_u);
-                            xsum = dot2(xw[p], kOnePair, xsum);
-                        }
-                    }
-                    vg[r] = fmaf(sg, dot_g, fmaf(mng, xsum, vg[r]));
-                    vu[r] = fmaf(su, dot_u, fmaf(mnu, xsum, vu[r]));
-                }
-            } else {
-                for (int r = 0; r < rows; ++r) {
-                    const T *xr = x + (int64_t)s_m[r] * K;
-                    float dot_g = 0.f, dot_u = 0.f, xsum = 0.f;
-#pragma unroll
-                    for (int g8 = 0; g8 < 4; ++g8) {
-                        float xv[8];
-                        load_x8(xr, c * kChunk + g8 * 8, xv);
                         const uint32_t wgi = wg[g8], wui = wu[g8];
 #pragma unroll
-                        for (int k = 0; k < 8; ++k) {
-                            const float xval = xv[k];
-                            dot_g = fmaf(xval, (float)(((wgi >> (4 * k)) & 0xFu) | hbg.at(g8 * 8 + k)), dot_g);
-                            dot_u = fmaf(xval, (float)(((wui >> (4 * k)) & 0xFu) | hbu.at(g8 * 8 + k)), dot_u);
-                            xsum += xval;
+                        for (int p = 0; p < 4; ++p) {
+                            cpg[g8 * 4 + p] = code_pair_q45<HB>(wgi, hbg.w, g8, p);
+                            cpu[g8 * 4 + p] = code_pair_q45<HB>(wui, hbu.w, g8, p);
                         }
                     }
-                    vg[r] = fmaf(sg, dot_g, fmaf(mng, xsum, vg[r]));
-                    vu[r] = fmaf(su, dot_u, fmaf(mnu, xsum, vu[r]));
+                    for (int r = 0; r < rows; ++r) {
+                        const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)s_m[r0 + r] * K + c * kChunk);
+                        float dot_g = 0.f, dot_u = 0.f, xsum = 0.f;
+#pragma unroll
+                        for (int g8 = 0; g8 < 4; ++g8) {
+                            const uint4 xu = xp[g8];
+                            const uint32_t xw[4] = {xu.x, xu.y, xu.z, xu.w};
+#pragma unroll
+                            for (int p = 0; p < 4; ++p) {
+                                dot_g = dot2(xw[p], cpg[g8 * 4 + p], dot_g);
+                                dot_u = dot2(xw[p], cpu[g8 * 4 + p], dot_u);
+                                xsum = dot2(xw[p], kOnePair, xsum);
+                            }
+                        }
+                        vg[r] = fmaf(sg, dot_g, fmaf(mng, xsum, vg[r]));
+                        vu[r] = fmaf(su, dot_u, fmaf(mnu, xsum, vu[r]));
+                    }
+                } else {
+                    for (int r = 0; r < rows; ++r) {
+                        const T *xr = x + (int64_t)s_m[r0 + r] * K;
+                        float dot_g = 0.f, dot_u = 0.f, xsum = 0.f;
+#pragma unroll
+                        for (int g8 = 0; g8 < 4; ++g8) {
+                            float xv[8];
+                            load_x8(xr, c * kChunk + g8 * 8, xv);
+                            const uint32_t wgi = wg[g8], wui = wu[g8];
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) {
+                                const float xval = xv[k];
+                                dot_g = fmaf(xval, (float)(((wgi >> (4 * k)) & 0xFu) | hbg.at(g8 * 8 + k)), dot_g);
+                                dot_u = fmaf(xval, (float)(((wui >> (4 * k)) & 0xFu) | hbu.at(g8 * 8 + k)), dot_u);
+                                xsum += xval;
+                            }
+                        }
+                        vg[r] = fmaf(sg, dot_g, fmaf(mng, xsum, vg[r]));
+                        vu[r] = fmaf(su, dot_u, fmaf(mnu, xsum, vu[r]));
+                    }
                 }
             }
         }
-    }
-    for (int r = 0; r < rows; ++r) {
-        const float rg_v = reduce_row(vg[r], part_g, wave, ks, KS);
-        const float ru_v = reduce_row(vu[r], part_u, wave, ks, KS);
-        if (lane == 0 && ks == 0 && j < I) {
-            using OutT = std::remove_pointer_t<decltype(y)>;
-            const float g = as_stored<OutT>(rg_v), u = as_stored<OutT>(ru_v);
-            const float hv = as_stored<OutT>(silu(g)) * u;
-            store(y, (int64_t)s_slot[r] * I + j, ok ? hv : __int_as_float(0x7fc00000));
+        for (int r = 0; r < rows; ++r) {
+            const float rg_v = reduce_row(vg[r], part_g, wave, ks, KS);
+            const float ru_v = reduce_row(vu[r], part_u, wave, ks, KS);
+            if (lane == 0 && ks == 0 && j < I) {
+                using OutT = std::remove_pointer_t<decltype(y)>;
+                const float g = as_stored<OutT>(rg_v), u = as_stored<OutT>(ru_v);
+                const float hv = as_stored<OutT>(silu(g)) * u;
+                store(y, (int64_t)s_slot[r0 + r] * I + j, ok ? hv : __int_as_float(0x7fc00000));
+            }
+            if (KS > 1 && r + 1 < rows) __syncthreads();
         }
-        if (KS > 1 && r + 1 < rows) __syncthreads();
+        if (KS > 1 && r0 + MAX_R < total_rows) __syncthreads();
     }
 }
 
@@ -630,7 +631,7 @@ void launch_experts_dedup(const T *x, const Q4DeviceView &w, int64_t E, const in
             linear_q4_experts_gather_swiglu_dedup_kernel<T, G, HB, P16, 12><<<grid, block, 0, stream>>>(
                 x, w.q, w.scale, w.minv, ws, S, E, A, y, N, w.K, KS);
         } else {
-            linear_q4_experts_gather_swiglu_dedup_kernel<T, G, HB, P16, kSmallDedupMaxM><<<grid, block, 0, stream>>>(
+            linear_q4_experts_gather_swiglu_dedup_kernel<T, G, HB, P16, 16><<<grid, block, 0, stream>>>(
                 x, w.q, w.scale, w.minv, ws, S, E, A, y, N, w.K, KS);
         }
     };
@@ -681,6 +682,108 @@ void linear_q5_experts_gather_swiglu_dedup(const void *x, const Q5DeviceView &w,
         else
             launch_experts_dedup<float, 1, false>(static_cast<const float *>(x), qv, E, wsi, M, A, static_cast<float *>(h), stream);
     }
+}
+
+// Q5 G=64 Panel16 K=512 deduplicated down (M = 17..24): 16 lanes per output row, 16 rows per block (= 1 Panel16 tile).
+// Deterministic partial reduction into `partial` ([M * A * N] floats).
+__global__ void __launch_bounds__(kThreads) FAF_CUMODE
+    q5_p16_combine_dedup_k512_kernel(const uint16_t *h, const uint8_t *q, const uint16_t *scale,
+                                     const uint16_t *minv, const int32_t *ws, const float *coef, int64_t E,
+                                     int64_t S, float *partial, int64_t N) {
+    constexpr int64_t K = 512, chunks = 16, groups = 8;
+    const int32_t n_unique = ws[0];
+    const int32_t u_idx = (int32_t)blockIdx.y;
+    if (u_idx >= n_unique) return;
+    const int32_t *u_expert = ws + 1;
+    const int32_t *u_count = u_expert + S;
+    const int32_t *u_slots = u_count + S;
+    const int32_t id = u_expert[u_idx];
+    const int rows = min(kSmallDedupMaxM, (int)u_count[u_idx]);
+    __shared__ int32_t s_slot[kSmallDedupMaxM];
+    __shared__ float s_coef[kSmallDedupMaxM];
+    if ((int)threadIdx.x < rows) {
+        const int32_t sl = u_slots[u_idx * kSmallDedupMaxM + threadIdx.x];
+        s_slot[threadIdx.x] = sl;
+        s_coef[threadIdx.x] = coef[sl];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31;
+    const int c = lane & 15;
+    const int rr = (int)(threadIdx.x >> 4);
+    const int64_t n = (int64_t)blockIdx.x * 16 + rr;
+    if (n >= N) return;
+    if (id < 0 || id >= E) {
+        if (c == 0) {
+            const float qnan = __int_as_float(0x7fc00000);
+            for (int r = 0; r < rows; ++r) partial[(int64_t)s_slot[r] * N + n] = qnan;
+        }
+        return;
+    }
+    const int64_t p = ((int64_t)id * N + n) >> 4;
+    const uint8_t *tp = q + (p * chunks + c) * 320;
+    const uint4 lo = reinterpret_cast<const uint4 *>(tp)[rr];
+    const uint32_t hbw = *reinterpret_cast<const uint32_t *>(tp + 256 + rr * 4);
+    const float s = bf16_bits_to_f32(scale[(p * groups + (c >> 1)) * 16 + rr]);
+    const float mn = bf16_bits_to_f32(minv[(p * groups + (c >> 1)) * 16 + rr]);
+    const uint32_t wd[4] = {lo.x, lo.y, lo.z, lo.w};
+    uint32_t cp[16];
+#pragma unroll
+    for (int g8 = 0; g8 < 4; ++g8)
+#pragma unroll
+        for (int p2 = 0; p2 < 4; ++p2) cp[g8 * 4 + p2] = code_pair_q45<1>(wd[g8], hbw, g8, p2);
+
+    for (int r = 0; r < rows; ++r) {
+        const uint4 *hp = reinterpret_cast<const uint4 *>(h + (int64_t)s_slot[r] * K + c * 32);
+        float dot = 0.f, xsum = 0.f;
+#pragma unroll
+        for (int g8 = 0; g8 < 4; ++g8) {
+            const uint4 xu = hp[g8];
+            const uint32_t xw[4] = {xu.x, xu.y, xu.z, xu.w};
+#pragma unroll
+            for (int p2 = 0; p2 < 4; ++p2) {
+                dot = dot2(xw[p2], cp[g8 * 4 + p2], dot);
+                xsum = dot2(xw[p2], kOnePair, xsum);
+            }
+        }
+        float val = fmaf(s, dot, mn * xsum);
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) val += __shfl_xor(val, off, 16);
+        if (c == 0) partial[(int64_t)s_slot[r] * N + n] = __fmul_rn(s_coef[r], val);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+    moe_combine_dedup_reduce_kernel(const float *partial, uint16_t *y, int64_t M, int64_t A, int64_t N) {
+    const int64_t n = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    const int64_t m = blockIdx.y;
+    if (m >= M || n >= N) return;
+    float acc = 0.f;
+    const int64_t base = m * A * N + n;
+    for (int64_t a = 0; a < A; ++a) acc = __fadd_rn(acc, partial[base + a * N]);
+    store(y, m * N + n, acc);
+}
+
+bool try_q5_p16_combine_dedup_k512(const void *h, const Q5DeviceView &w, int64_t E, const float *coef,
+                                   const void *ws, size_t ws_bytes, float *partial, int64_t M, int64_t A, void *y,
+                                   Act act, hipStream_t stream) {
+    if (M < 17 || M > kSmallDedupMaxM || M * A > kSmallDedupMaxS || E < 1 || E > kSmallDedupMaxE || A < 1 || A > 64 ||
+        w.K != 512 || w.G != 64 || w.layout != Q5Layout::Panel16 || w.N % E != 0 || ((w.N / E) % 16) != 0 ||
+        act != Act::BF16 || ws == nullptr || partial == nullptr || ws_bytes < moe_dedup_small_bytes(M, A) ||
+        device_warp_size() != 32)
+        return false;
+    const int64_t N = w.N / E;
+    const int64_t S = M * A;
+    FAF_CHECK(h && coef && y && (uintptr_t)h % 16 == 0, "try_q5_p16_combine_dedup_k512: bad pointer/align");
+    check_no_overlap("try_q5_p16_combine_dedup_k512", h, S * w.K * 2, y, M * N * 2);
+    q5_p16_combine_dedup_k512_kernel<<<dim3((unsigned)(N / 16), (unsigned)(S < E ? S : E)), kThreads, 0, stream>>>(
+        static_cast<const uint16_t *>(h), w.q, w.scale, w.minv, static_cast<const int32_t *>(ws), coef, E, S,
+        partial, N);
+    FAF_HIP_CHECK_LAUNCH("q5_p16_combine_dedup_k512 M=", M, " A=", A);
+    moe_combine_dedup_reduce_kernel<<<dim3((unsigned)((N + 255) / 256), (unsigned)M), 256, 0, stream>>>(
+        partial, static_cast<uint16_t *>(y), M, A, N);
+    FAF_HIP_CHECK_LAUNCH("moe_combine_dedup_reduce M=", M, " A=", A);
+    return true;
 }
 
 }  // namespace faf::kernels

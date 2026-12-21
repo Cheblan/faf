@@ -759,7 +759,7 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
         small_dedup_min_t_ = (v <= 0) ? 0 : v;
     }
     if (M >= 2) {
-        const int64_t dedup_max_t = std::min<int64_t>(M, 16);
+        const int64_t dedup_max_t = std::min<int64_t>(M, 24);
         small_dedup_ws_bytes_ = kernels::moe_dedup_small_bytes(dedup_max_t, A);
         small_dedup_ws_ = DeviceBuffer<uint8_t>(small_dedup_ws_bytes_, "small-T expert dedup");
     }
@@ -2824,12 +2824,19 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         show(L + "mlp_in", u_.get(), D.d, pt);
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
         const float mlp_w = ablit_ ? ablit_->mlp_w[(size_t)i] : 0.0f;
-        const bool fold_shared = sep && fuse_inv && T >= grouped_min_t_;
+        const int64_t Estack_p = D.experts + (sep ? 0 : 1);
+        const bool dedup_p16_q5 = small_dedup_min_t_ > 0 && T >= 17 && T <= 24 && l.gate_up.bits == 5 &&
+                                  l.gate_up.q5.layout == Q5Layout::Panel16 && l.down.bits == 5 &&
+                                  l.down.q5.layout == Q5Layout::Panel16 && D.inter == 512 && D.d % 16 == 0 &&
+                                  Estack_p <= 1024 && T * A <= 256 && small_dedup_ws_bytes_ > 0 &&
+                                  group_partial_.size() > 0;
+        const bool use_small_moe = T < grouped_min_t_ || dedup_p16_q5;
+        const bool fold_shared = sep && fuse_inv && !use_small_moe;
         const bool f16_gu = l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8;
         const bool f16_dn = l.down.bits == 4 || l.down.bits == 5 || l.down.bits == 8;
         const kernels::MoeMath em =
             moe_math == kernels::MoeMath::WmmaBf16 && f16_gu && f16_dn ? kernels::MoeMath::WmmaF16 : moe_math;
-        const bool fused_gather = (T < grouped_min_t_) || (em == kernels::MoeMath::WmmaF16 && f16_gu);
+        const bool fused_gather = use_small_moe || (em == kernels::MoeMath::WmmaF16 && f16_gu);
         const bool overlap_shared = sep && !probe && fused_gather && T <= 64 && sh_stream_ != nullptr &&
                                     l.shared_gate_up.bits != 10 && l.shared_down.bits != 10;
         if (overlap_shared) {
@@ -2895,7 +2902,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             can_fuse_inject ? (int)D.H : 0
         };
         bool h_f16 = false;
-        if (T >= grouped_min_t_) {
+        if (!use_small_moe) {
             PrefillSpanGuard pg(prof, PrefillProfiler::kMoeGrouped);
             // Q4, Q5 and Q8 experts on the matrix units take F16 (with fused SwiGLU and h_f16).
             kernels::moe_group_routes(route_ids_.get(), T, A, Estack, group_ws_.get(), group_ws_bytes_,
@@ -2920,7 +2927,8 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                                                        y_.get(), act, em, stream_, fold_shared ? &shared_add : nullptr,
                                                        h_f16, fused);
         } else {
-            const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&
+            const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ &&
+                                    (T <= 16 || dedup_p16_q5) &&
                                     (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 256 &&
                                     small_dedup_ws_bytes_ > 0;
             if (used_dedup) {
@@ -2939,8 +2947,13 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             }
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kMoeDn);
-                kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(), T, A,
-                                                   y_.get(), act, l_expert_err, stream_);
+                const bool p16_dn = dedup_p16_q5 && used_dedup && l.down.bits == 5 &&
+                    kernels::try_q5_p16_combine_dedup_k512(hh_.get(), l.down.q5, Estack, route_coef_.get(),
+                                                           small_dedup_ws_.get(), small_dedup_ws_bytes_,
+                                                           group_partial_.get(), T, A, y_.get(), act, stream_);
+                if (!p16_dn)
+                    kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(),
+                                                       T, A, y_.get(), act, l_expert_err, stream_);
             }
         }
         show(L + "experts_h", hh_.get(), A * D.inter, h_f16 ? ProbeType::F16 : pt);  // the routed experts' down input, T rows of A slots
@@ -3979,9 +3992,19 @@ const float *Qwen4MoeSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
                         route_ids_.get(), route_coef_.get(), Act::F32, router_err_.get(), stream_);
 
     const int64_t Estack = D.experts + (sep ? 0 : 1);
-    // Ungrouped MoE: linear_qw_experts_gather_swiglu and linear_qw_experts_combine
-    kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(), act,
-                                             expert_err_.get(), stream_);
+    const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&
+                            (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 256 &&
+                            small_dedup_ws_bytes_ > 0;
+    if (used_dedup) {
+        kernels::moe_dedup_small(route_ids_.get(), T, A, Estack, small_dedup_ws_.get(), small_dedup_ws_bytes_,
+                                 expert_err_.get(), stream_);
+        kernels::linear_qw_experts_gather_swiglu_dedup(u_.get(), l.gate_up, Estack, small_dedup_ws_.get(),
+                                                       small_dedup_ws_bytes_, T, A, hh_.get(), act, expert_err_.get(),
+                                                       stream_);
+    } else {
+        kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), T, A, hh_.get(), act,
+                                                 expert_err_.get(), stream_);
+    }
     kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(), T, A, y_.get(),
                                        act, expert_err_.get(), stream_);
     if (sep) {

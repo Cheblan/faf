@@ -220,7 +220,7 @@ void mxfp4_gather_clamped_relu2_dedup_kernel(const T *__restrict__ x, const uint
 
     const int32_t eid = faf_uniform_i32(u_expert[u]);
     const int cnt = faf_uniform_i32(u_count[u]);
-    const int32_t *slots = u_slots + u * 16;
+    const int32_t *slots = u_slots + u * kSmallDedupMaxM;
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -434,7 +434,7 @@ void mxfp4_combine_partial_dedup_nolds_kernel(const T *__restrict__ h, const uin
 
     const int32_t eid = faf_uniform_i32(u_expert[u]);
     const int cnt = faf_uniform_i32(u_count[u]);
-    const int32_t *slots = u_slots + u * 16;
+    const int32_t *slots = u_slots + u * kSmallDedupMaxM;
 
     const int tid = threadIdx.x;
     const int wave_id = tid >> 5;
