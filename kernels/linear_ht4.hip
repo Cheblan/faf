@@ -155,109 +155,108 @@ __global__ void __launch_bounds__(KS * 32, (KS <= 8 ? 4 : 2)) HT4_CUMODE
     }
 }
 
-// Single-pass decode kernel for M = 9..16 (grid.y = 1): stages current K-group x_rot_f16[M, KS*16] in 4 KiB LDS
-// (shared union with the KS reduction buffer) so weights are read ONCE instead of twice. 0-ULP identical to M = 1.
-template <int KS, bool DualTile = false>
-__global__ void __launch_bounds__(KS * 32, 2) HT4_CUMODE
-    linear_ht4_decode_lds_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
-                                 float *__restrict__ y_rot, int64_t M, int64_t N, int64_t K) {
-    constexpr int kMaxM = 16;
-    constexpr int kTileK = KS * 16;  // 128 for KS=8
-    const int64_t n_tile = (int64_t)blockIdx.x;
+// No-LDS-x, DPP, software-pipelined 2-N-tile (or DualTile) decode kernel for M = 9..16 (and M = 8 N-tile-batched).
+// Preserves the exact KS-wave ht4_fdot2_u32 accumulation order -> 0-ULP bit-identical to M = 1.
+template <int MR, int KS, int XB, bool DualTile>
+__global__ void __launch_bounds__(KS * 32, (KS <= 8 ? 4 : 2)) HT4_CUMODE
+    linear_ht4_decode_m9_16_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
+                                   float *__restrict__ y_rot, int64_t M, int64_t N, int64_t K) {
+    (void)M;
+    constexpr int kT = 2;
+    const int64_t nt0 = DualTile ? (int64_t)blockIdx.x : ((int64_t)blockIdx.x * 2);
     const int wave_id = ht4_uniform_i32((int)(threadIdx.x >> 5));
     const int lane = (int)(threadIdx.x & 31);
-    const int tid = (int)threadIdx.x;
     const int64_t k_tiles = K >> 4;
     const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
-    const int x_half = (lane >= 16) ? 8 : 0;
+    const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
 
-    __shared__ union {
-        __attribute__((aligned(16))) uint16_t s_x[kMaxM][kTileK];               // 4096 B
-        float red[DualTile ? 2 : 1][KS][kMaxM][16];                             // 4096 B / 8192 B
-    } smem;
-
-    float acc_g[kMaxM];
-    float acc_u[DualTile ? kMaxM : 1];
+    float acc0[MR], acc1[MR];
 #pragma unroll
-    for (int m = 0; m < kMaxM; ++m) {
-        acc_g[m] = 0.0f;
-        if constexpr (DualTile) acc_u[m] = 0.0f;
+    for (int m = 0; m < MR; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
     }
 
-    const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (n_tile * k_tiles + wave_id) * 32);
-    const uint32_t *w_u_ptr = DualTile ? ht4_uniform_ptr(w_g_ptr + (N >> 5) * k_tiles * 32) : nullptr;
-    const int m_cnt = (M < kMaxM) ? (int)M : kMaxM;
+    const uint32_t *w0 = ht4_uniform_ptr(q_u32 + (nt0 * k_tiles + wave_id) * 32);
+    const uint32_t *w1 = DualTile ? ht4_uniform_ptr(w0 + (N >> 5) * k_tiles * 32)
+                                  : ht4_uniform_ptr(q_u32 + ((nt0 + 1) * k_tiles + wave_id) * 32);
+    const uint16_t *x_base = ht4_uniform_ptr(x_rot_f16 + ((int64_t)wave_id << 4));
 
-    for (int64_t kt0 = 0; kt0 < k_tiles; kt0 += KS) {
-        const int64_t k0 = kt0 << 4;
-        const int64_t rem_k = K - k0;
-        const int load_k = (rem_k < kTileK) ? (int)rem_k : kTileK;
-        const int vecs = load_k >> 3;  // uint4 = 8 x f16
-        const int total_vecs = m_cnt * vecs;
-        for (int vi = tid; vi < total_vecs; vi += KS * 32) {
-            const int mr = vi / vecs;
-            const int vk = vi - mr * vecs;
-            *reinterpret_cast<uint4 *>(&smem.s_x[mr][vk * 8]) =
-                *reinterpret_cast<const uint4 *>(x_rot_f16 + (int64_t)mr * K + k0 + vk * 8);
-        }
-        __syncthreads();
-
-        const int64_t kt = kt0 + wave_id;
-        if (kt < k_tiles) {
-            const uint32_t cg = ht4_load_u32_saddr(w_g_ptr, w_lane_off);
-            const uint32_t pg = __shfl(cg, (lane - 1) & 31, 32);
-            uint32_t g01, g23, g45, g67;
-            ht4_decode_u32_to_f16x2_4<true>(pg, cg, g01, g23, g45, g67);
-            uint32_t u01 = 0u, u23 = 0u, u45 = 0u, u67 = 0u;
-            if constexpr (DualTile) {
-                const uint32_t cu = ht4_load_u32_saddr(w_u_ptr, w_lane_off);
-                const uint32_t pu = __shfl(cu, (lane - 1) & 31, 32);
-                ht4_decode_u32_to_f16x2_4<true>(pu, cu, u01, u23, u45, u67);
-            }
-            const int sx_col = (wave_id << 4) + x_half;
-            for (int m = 0; m < m_cnt; ++m) {
-                const uint4 xv = *reinterpret_cast<const uint4 *>(&smem.s_x[m][sx_col]);
-                acc_g[m] = ht4_fdot2_u32(g01, xv.x, acc_g[m]);
-                acc_g[m] = ht4_fdot2_u32(g23, xv.y, acc_g[m]);
-                acc_g[m] = ht4_fdot2_u32(g45, xv.z, acc_g[m]);
-                acc_g[m] = ht4_fdot2_u32(g67, xv.w, acc_g[m]);
-                if constexpr (DualTile) {
-                    acc_u[m] = ht4_fdot2_u32(u01, xv.x, acc_u[m]);
-                    acc_u[m] = ht4_fdot2_u32(u23, xv.y, acc_u[m]);
-                    acc_u[m] = ht4_fdot2_u32(u45, xv.z, acc_u[m]);
-                    acc_u[m] = ht4_fdot2_u32(u67, xv.w, acc_u[m]);
+    auto step = [&](uint32_t c0, uint32_t c1) {
+        const uint32_t p0 = ht4_prev_lane_dpp(c0, lane);
+        uint32_t a01, a23, a45, a67;
+        ht4_decode_u32_to_f16x2_4<true>(p0, c0, a01, a23, a45, a67);
+        const uint32_t p1 = ht4_prev_lane_dpp(c1, lane);
+        uint32_t b01, b23, b45, b67;
+        ht4_decode_u32_to_f16x2_4<true>(p1, c1, b01, b23, b45, b67);
+#pragma unroll
+        for (int mb = 0; mb < MR; mb += XB) {
+            uint4 xvs[XB];
+#pragma unroll
+            for (int i = 0; i < XB; ++i) {
+                if (mb + i < MR) {
+                    xvs[i] = ht4_load_u4_saddr(x_base + (int64_t)(mb + i) * K, x_lane_off);
                 }
             }
-            w_g_ptr += KS * 32;
-            if constexpr (DualTile) w_u_ptr += KS * 32;
+#pragma unroll
+            for (int i = 0; i < XB; ++i) {
+                if (mb + i < MR) {
+                    acc0[mb + i] = ht4_fdot2_u32(a01, xvs[i].x, acc0[mb + i]);
+                    acc0[mb + i] = ht4_fdot2_u32(a23, xvs[i].y, acc0[mb + i]);
+                    acc0[mb + i] = ht4_fdot2_u32(a45, xvs[i].z, acc0[mb + i]);
+                    acc0[mb + i] = ht4_fdot2_u32(a67, xvs[i].w, acc0[mb + i]);
+                    acc1[mb + i] = ht4_fdot2_u32(b01, xvs[i].x, acc1[mb + i]);
+                    acc1[mb + i] = ht4_fdot2_u32(b23, xvs[i].y, acc1[mb + i]);
+                    acc1[mb + i] = ht4_fdot2_u32(b45, xvs[i].z, acc1[mb + i]);
+                    acc1[mb + i] = ht4_fdot2_u32(b67, xvs[i].w, acc1[mb + i]);
+                }
+            }
         }
-        __syncthreads();
+    };
+
+    int64_t kt = wave_id;
+    if (kt < k_tiles) {
+        uint32_t c0 = ht4_load_u32_saddr(w0, w_lane_off);
+        uint32_t c1 = ht4_load_u32_saddr(w1, w_lane_off);
+        for (; kt + KS < k_tiles; kt += KS) {
+            w0 += KS * 32;
+            w1 += KS * 32;
+            const uint32_t n0 = ht4_load_u32_saddr(w0, w_lane_off);
+            const uint32_t n1 = ht4_load_u32_saddr(w1, w_lane_off);
+            step(c0, c1);
+            c0 = n0;
+            c1 = n1;
+            x_base += KS * 16;
+        }
+        step(c0, c1);
     }
 
-    for (int m = 0; m < m_cnt; ++m) {
-        acc_g[m] += __shfl_xor(acc_g[m], 16, 32);
-        if constexpr (DualTile) acc_u[m] += __shfl_xor(acc_u[m], 16, 32);
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        acc0[m] += ht4_xor16_f32(acc0[m]);
+        acc1[m] += ht4_xor16_f32(acc1[m]);
     }
+    __shared__ float lds[kT][KS][MR][16];
     if (lane < 16) {
-        for (int m = 0; m < m_cnt; ++m) {
-            smem.red[0][wave_id][m][lane] = acc_g[m];
-            if constexpr (DualTile) smem.red[1][wave_id][m][lane] = acc_u[m];
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            lds[0][wave_id][m][lane] = acc0[m];
+            lds[1][wave_id][m][lane] = acc1[m];
         }
     }
     __syncthreads();
     if (wave_id == 0 && lane < 16) {
-        const int64_t n = n_tile * 16 + lane;
-        for (int m = 0; m < m_cnt; ++m) {
-            float sg = 0.0f;
+        const int64_t n = nt0 * 16 + lane;
 #pragma unroll
-            for (int w = 0; w < KS; ++w) sg += smem.red[0][w][m][lane];
-            y_rot[(int64_t)m * N + n] = sg;
-            if constexpr (DualTile) {
-                float su = 0.0f;
+        for (int m = 0; m < MR; ++m) {
+            float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
-                for (int w = 0; w < KS; ++w) su += smem.red[1][w][m][lane];
-                y_rot[(int64_t)m * N + (N >> 1) + n] = su;
+            for (int w = 0; w < KS; ++w) {
+                s0 += lds[0][w][m][lane];
+                s1 += lds[1][w][m][lane];
             }
+            y_rot[(int64_t)m * N + n] = s0;
+            y_rot[(int64_t)m * N + (DualTile ? (N >> 1) : 16) + n] = s1;
         }
     }
 }
@@ -834,11 +833,18 @@ void launch_raw_decode_rows(const uint16_t *x_rot_f16, const uint32_t *q_u32, fl
     else if (M == 7) launch_decode_mr<7, KS, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 8) launch_decode_mr<8, KS, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M >= 9 && M <= 16) {
-        constexpr int kKS = KS;
-        const int64_t n_tiles = DualTile ? (N / 32) : (N / 16);
-        hipLaunchKernelGGL((linear_ht4_decode_lds_kernel<kKS, DualTile>), dim3((unsigned int)n_tiles, 1),
-                           dim3(kKS * 32), 0, stream, x_rot_f16, q_u32, y_rot, M, N, K);
-        FAF_HIP_CHECK_LAUNCH("linear_ht4_decode_lds M=", M, " N=", N, " K=", K);
+        const dim3 grid((unsigned int)(N / 32), 1), block(KS * 32);
+        switch (M) {
+            case 9: hipLaunchKernelGGL((linear_ht4_decode_m9_16_kernel<9, KS, 3, DualTile>), grid, block, 0, stream, x_rot_f16, q_u32, y_rot, M, N, K); break;
+            case 10: hipLaunchKernelGGL((linear_ht4_decode_m9_16_kernel<10, KS, 4, DualTile>), grid, block, 0, stream, x_rot_f16, q_u32, y_rot, M, N, K); break;
+            case 11: hipLaunchKernelGGL((linear_ht4_decode_m9_16_kernel<11, KS, 4, DualTile>), grid, block, 0, stream, x_rot_f16, q_u32, y_rot, M, N, K); break;
+            case 12: hipLaunchKernelGGL((linear_ht4_decode_m9_16_kernel<12, KS, 4, DualTile>), grid, block, 0, stream, x_rot_f16, q_u32, y_rot, M, N, K); break;
+            case 13: hipLaunchKernelGGL((linear_ht4_decode_m9_16_kernel<13, KS, 4, DualTile>), grid, block, 0, stream, x_rot_f16, q_u32, y_rot, M, N, K); break;
+            case 14: hipLaunchKernelGGL((linear_ht4_decode_m9_16_kernel<14, KS, 4, DualTile>), grid, block, 0, stream, x_rot_f16, q_u32, y_rot, M, N, K); break;
+            case 15: hipLaunchKernelGGL((linear_ht4_decode_m9_16_kernel<15, KS, 4, DualTile>), grid, block, 0, stream, x_rot_f16, q_u32, y_rot, M, N, K); break;
+            default: hipLaunchKernelGGL((linear_ht4_decode_m9_16_kernel<16, KS, 4, DualTile>), grid, block, 0, stream, x_rot_f16, q_u32, y_rot, M, N, K); break;
+        }
+        FAF_HIP_CHECK_LAUNCH("linear_ht4_decode_m9_16 M=", M, " N=", N, " K=", K);
     } else if ((M % 8) == 0) launch_decode_mr<8, KS, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else launch_decode_mr<8, KS, false, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
 }
