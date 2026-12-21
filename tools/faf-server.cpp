@@ -528,7 +528,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         lm_head_lora_path.empty() ? std::nullopt
                                   : std::optional<LmHeadLora>(load_lm_head_lora(lm_head_lora_path, lm_head_lora_strength));
 
-    const WeightPlacement placement = parse_weight_placement(settings.text("placement"), "placement");
     // Vision: the tower file is a sibling of the served weights; the preprocessor values come
     // from the checkpoint's own files next to the tokenizer (the producer is JSON-free, this is where
     // the JSON lives). vision = off (the served default): no tower loaded, image parts stay a 400.
@@ -570,7 +569,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         }
     }
     ModelT model(weights, ngram, kernels::Act::BF16, /*allow_truncated=*/false, ngram_cache_rows, yarn_factor,
-                 placement, vision_weights, ngram_in_ram);
+                 vision_weights, ngram_in_ram);
     if (model.has_ngram_rows()) {
         if (const NgramTableRows *nt = dynamic_cast<const NgramTableRows *>(&model.ngram_rows()); nt && nt->in_ram()) {
             slog(LogLevel::Info,
@@ -584,8 +583,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
             }
         }
     }
-    if (placement != WeightPlacement::Device)
-        slog(LogLevel::Info, "startup: placement %s (test machines only)", weight_placement_name(placement));
     if (yarn_factor > 1.0f)
         slog(LogLevel::Debug, "startup: YaRN factor %g: %lld positions (%lld trained), cos/sin factor %.4f",
              (double)yarn_factor, (long long)model.dims().max_positions(), (long long)model.dims().trained_positions,
@@ -1042,7 +1039,6 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.thinking_cap = settings.integer("thinking-cap");
     cfg.thinking_cap_grace = settings.integer("thinking-cap-grace");
 
-    const WeightPlacement placement = parse_weight_placement(settings.text("placement"), "placement");
     const bool want_vision = settings.on("vision");
     std::string vision_weights;
     if (want_vision) {
@@ -1082,7 +1078,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
-    Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, placement, vision_weights);
+    Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, vision_weights);
 
     std::vector<int32_t> compact_ids;
     int64_t eu_ascii_boundary = 0;

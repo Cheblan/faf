@@ -155,8 +155,6 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
       thinking nudge: no rate trigger before this many thinking tokens
   --think-nudge-wording TEXT  (default commit)
       thinking nudge 1's text: commit ("... commit to the most promising approach now") or decide ("... state my decision and the exact next command")
-  --placement TEXT  (default device)
-      where the weights live: device, or host-experts (the expert stacks in pinned host RAM - for GPUs too small for the model; slow, test machines only)
   --thinking-cap N [0, 1048576]  (default 0)
       a cap on thinking tokens for requests that set no budget of their own (0 = off); the thinking budget's stop closes the block and the model answers
   --thinking-cap-grace N [0, 65536]  (default 256)

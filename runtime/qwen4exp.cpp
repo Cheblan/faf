@@ -83,12 +83,12 @@ void check_f16_attn_bound(const float *w_dev, int64_t D, float cos_sin_scale, co
 
 Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngram, Act act,
                              bool allow_truncated, int64_t ngram_cache_rows, float yarn_factor,
-                             WeightPlacement placement, const std::string &vision, bool ngram_in_ram)
+                             const std::string &vision, bool ngram_in_ram)
     : act_(act) {
     FAF_CHECK(act == Act::F32 || act == Act::BF16, "Qwen4ExpModel: unsupported activation dtype ", (int)act);
     FAF_CHECK(std::isfinite(yarn_factor) && yarn_factor >= 1.0f && yarn_factor <= 8.0f, "Qwen4ExpModel: yarn_factor = ",
                 yarn_factor, ", expected 1 (RoPE as trained) .. 8");
-    w_ = std::make_unique<FafDevice>(weights, 8, placement);
+    w_ = std::make_unique<FafDevice>(weights, 8);
     const FafFile &f = w_->file();
     dims_ = qwen4exp_dims_from_file(f);  // the layer count and kind pattern, read off the index
     Qwen4ExpDims &D = dims_;
