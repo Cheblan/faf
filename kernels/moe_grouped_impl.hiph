@@ -872,15 +872,15 @@ __global__ void __launch_bounds__(kWmmaThreads)
                         }
             }
         };
-        if (nt == 1) {
-            k_loop(std::integral_constant<int, 1>{}, std::true_type{});
-        } else {
-            switch ((nt + 1) / 2) {  // uniform per block: the busier wave row's tiles
-                case 1: k_loop(std::integral_constant<int, 1>{}, std::false_type{}); break;
-                case 2: k_loop(std::integral_constant<int, 2>{}, std::false_type{}); break;
-                case 3: k_loop(std::integral_constant<int, 3>{}, std::false_type{}); break;
-                default: k_loop(std::integral_constant<int, 4>{}, std::false_type{}); break;
-            }
+        // Every tile (including nt == 1 tails, rows <= 16) uses the same sequential kk = 0, 16, 32, ...
+        // accumulation order. Enabling SPLITK2 only for nt == 1 caused a 1-ULP shift vs rows > 16; combined
+        // with moe_route_kernel's atomicAdd slot placement, different tokens randomly fell into the nt == 1
+        // tail across runs/restarts, breaking greedy T=0 determinism on M >= 4096.
+        switch ((nt + 1) / 2) {  // uniform per block: the busier wave row's tiles
+            case 1: k_loop(std::integral_constant<int, 1>{}, std::false_type{}); break;
+            case 2: k_loop(std::integral_constant<int, 2>{}, std::false_type{}); break;
+            case 3: k_loop(std::integral_constant<int, 3>{}, std::false_type{}); break;
+            default: k_loop(std::integral_constant<int, 4>{}, std::false_type{}); break;
         }
 }
 
