@@ -550,13 +550,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::optional<AblitSpec> ablit_spec =
         use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
     if (ablit_spec) {
-        FAF_CHECK(!ablit_spec->per_layer && ablit_spec->rank == 1,
-                  "faf-server: uncensor = on on qwen only supports rank-1 shared direction (got per_layer=",
-                  ablit_spec->per_layer ? "true" : "false", ", rank=", ablit_spec->rank, ") in '",
-                  uncensor_spec_path, "'");
-        FAF_CHECK(!ablit_spec->positive_only,
-                  "faf-server: uncensor = on with positive_only=true is not supported on qwen (in '",
-                  uncensor_spec_path, "')");
+        FAF_CHECK(ablit_spec->rank == 1,
+                  "faf-server: uncensor = on on qwen only supports rank-1 direction (got rank=", ablit_spec->rank,
+                  ") in '", uncensor_spec_path, "'");
     }
 
     // LM-head LoRA (lm-head-lora; off = none): read and checked before the weight load too - a wrong path or an

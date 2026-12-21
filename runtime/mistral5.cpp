@@ -1511,8 +1511,8 @@ void Mistral5Session::set_precision(kernels::AttnPrecision attn, kernels::GdpPre
 void Mistral5Session::set_ablit(const AblitSpec &spec) {
     const auto &dm = model_.dims();
     FAF_CHECK(spec.hidden == dm.d, "Mistral5Session::set_ablit: spec hidden ", spec.hidden, " != ", dm.d);
-    FAF_CHECK(spec.rank == 1 || spec.rank == 3, "Mistral5Session::set_ablit: unsupported rank ", spec.rank,
-                " (expected 1 or 3)");
+    FAF_CHECK(spec.rank == 1 || spec.rank == 2 || spec.rank == 3,
+              "Mistral5Session::set_ablit: unsupported rank ", spec.rank, " (expected 1, 2, or 3)");
     const int64_t expected_r = (spec.per_layer ? dm.n_blocks : 1) * spec.rank * dm.d;
     FAF_CHECK(static_cast<int64_t>(spec.r.size()) == expected_r, "Mistral5Session::set_ablit: direction length ",
                 spec.r.size(), " != ", expected_r);
@@ -1520,16 +1520,32 @@ void Mistral5Session::set_ablit(const AblitSpec &spec) {
                     static_cast<int64_t>(spec.mlp_w.size()) == dm.n_blocks,
                 "Mistral5Session::set_ablit: spec layer weights (", spec.attn_w.size(), "/", spec.mlp_w.size(),
                 ") must equal ", dm.n_blocks);
+    // The fused wide-residual kernel implements rank-1 and rank-3; represent rank-2 exactly by zero-padding slot 2.
+    const int64_t dev_rank = (spec.rank == 2) ? 3 : spec.rank;
+    const int64_t dev_elems = (spec.per_layer ? dm.n_blocks : 1) * dev_rank * dm.d;
     AblitState st_ablit;
-    st_ablit.rank = spec.rank;
+    st_ablit.rank = dev_rank;
     st_ablit.per_layer = spec.per_layer;
     st_ablit.positive_only = spec.positive_only;
     st_ablit.attn_w = spec.attn_w;
     st_ablit.mlp_w = spec.mlp_w;
-    st_ablit.r = DeviceBuffer<float>(static_cast<size_t>(expected_r), "mistral5 ablit direction");
-    FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), static_cast<size_t>(expected_r) * sizeof(float),
-                              hipMemcpyHostToDevice),
-                    "Mistral5Session::set_ablit: upload direction");
+    st_ablit.r = DeviceBuffer<float>(static_cast<size_t>(dev_elems), "mistral5 ablit direction");
+    if (spec.rank == 2) {
+        std::vector<float> padded(static_cast<size_t>(dev_elems), 0.0f);
+        const int64_t n_groups = spec.per_layer ? dm.n_blocks : 1;
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const float *src = spec.r.data() + static_cast<size_t>(g * 2 * dm.d);
+            float *dst = padded.data() + static_cast<size_t>(g * 3 * dm.d);
+            std::copy(src, src + static_cast<size_t>(2 * dm.d), dst);
+        }
+        FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), padded.data(), static_cast<size_t>(dev_elems) * sizeof(float),
+                                  hipMemcpyHostToDevice),
+                      "Mistral5Session::set_ablit: upload padded rank-2 direction");
+    } else {
+        FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), static_cast<size_t>(expected_r) * sizeof(float),
+                                  hipMemcpyHostToDevice),
+                      "Mistral5Session::set_ablit: upload direction");
+    }
     ablit_ = std::move(st_ablit);
 }
 
