@@ -38,11 +38,12 @@ faf natively supports three production hybrid MoE models on AMD Strix Halo:
 | **Prefill Warm RAM (`16k / 32k / 128k`, `2.1.0`)** | **3,652.8 / 3,600.1 / 3,397.2 tok/s** | **1,938.4 / 1,921.9 / 1,856.8 tok/s** | **2,136.6 / 2,089.3 / 1,940.2 tok/s** |
 | **Prefill Cold `4k` (`2.1.0`)** | **3,649.2 tok/s** *(vs `2,493.9` SSD)* | **1,882.7 tok/s** | **2,114.0 tok/s** |
 | **Mixed Concurrency (`3D + 1P`, `1024/2`, `2.0.0`)** | **15.48 tok/s**/slot · **2,217.1 tok/s** prefill | **9.29 tok/s**/slot · **1,180.9 tok/s** prefill | **5.62 tok/s**/slot · **1,242.9 tok/s** prefill |
-| **Bit-Identity (`T = 0.0`, `2.1.0`)** | **100.000% SHA-256** (`6/6`, `ram == ssd`) | **100.000% SHA-256** (`6/6`, `2.0.0 == 2.1.0`) | **100.000% SHA-256** (`6/6`) |
+| **Bit-Identity (`T = 0.0`, `2.1.0`)** | **100.000% SHA-256** (`5/5` per run; `ram == ssd` `6/6`) | **100.000% SHA-256** (`5/5` per run) | **100.000% SHA-256** (`5/5` per run) |
 
 *Notes:*
-- *`qwen4-35b-a3b` `2.1.0` uses `chat-template = qwen4` (`P5 = 181 tok` vs `191` under `flash-next` in `2.0.0`). With `ngram-in-ram = off` ([`qwen4-35b-a3b-ssd/`](docs/benchmarks/2.1.0/qwen4-35b-a3b-ssd/)): `132.01 tok/s` solo, `3,155.8 / 3,636.2 / 3,591.2 / 3,398.8 tok/s` warm (`4k / 16k / 32k / 128k`).*
-- *On Mistral 5 Nano, `weights_near_native.faf` is benchmarked in [`docs/benchmarks/2.1.0/mistral5-nano-near-native/`](docs/benchmarks/2.1.0/mistral5-nano-near-native/) (`70.46 tok/s` solo / `2,004.9 / 2,035.2 / 1,915.2 tok/s` prefill at `16k / 32k / 128k` — slower than `speedy-ht4`, intended only for near-native weight fidelity). Newer configs default to `chunk-shared = 512, prefill-yield = 4`, raising Mistral 5 `3D + 1P` decode from `5.61 → 14.31 tok/s/slot` (`p95` `785.5 → 485.4 ms`).*
+- *Within every version, all 6 prompts are 100.000% deterministic across all 5 greedy trials (`T = 0.0`). Cross-version SHA-256 sets intentionally differ between `2.0.0` and `2.1.0`: `qwen4-35b-a3b` switched to `chat-template = qwen4` (`0/6`, `P5 = 181 tok` vs `191`), `mistral5-nano` switched default prefill kernels to `gdp-precision = half-u` WY/UT WMMA and `attention-precision = fast` DSA v2 (`1/6` on both packs), and the `2.1.0` Qwen 3.8 FN run matches `1.8.0` on `P1` (`d4e53aafaf`) rather than `2.0.0` (`2bdbe9e3fb`, `1/6` — recorded against a different Qwen 3.8 checkpoint).*
+- *With `ngram-in-ram = off` ([`qwen4-35b-a3b-ssd/`](docs/benchmarks/2.1.0/qwen4-35b-a3b-ssd/)): `132.01 tok/s` solo, `3,155.8 / 3,636.2 / 3,591.2 / 3,398.8 tok/s` warm (`4k / 16k / 32k / 128k`).*
+- *On Mistral 5 Nano, `weights_near_native.faf` is benchmarked in [`docs/benchmarks/2.1.0/mistral5-nano-near-native/`](docs/benchmarks/2.1.0/mistral5-nano-near-native/) (`70.46 tok/s` solo / `2,004.9 / 2,035.2 / 1,915.2 tok/s` prefill at `16k / 32k / 128k` — slower than `speedy-ht4`, intended only for near-native weight fidelity). Newer configs default to `chunk-shared = 512, prefill-yield = 4`, raising Mistral 5 `3D + 1P` decode from `5.62 → 14.31 tok/s/slot` (`p95` `785.5 → 485.4 ms`).*
 
 ---
 
@@ -90,7 +91,7 @@ On Strix Halo (32 MiB MALL, 273 GB/s LPDDR5X), dense 248k-vocab projections (`67
   * `--draft-head-2stage` is **mathematically lossless** (`KLD = 0.0000`; the verifier rejects and resamples any draft miss cleanly) and raises draft Top-1 agreement vs. Q8 from 96.5% to 100%.
   * `--lm-head-2stage` is **bit-identical at `T = 0.0`** (6/6 SHA-256 parity vs. full Q8) and virtually exact on live decode (`0/936` misses at `T = 0.6`, `KLD ~ 3e-13`; `0/128` on `<think>` at `T = 1.0`, `KLD ~ 1.4e-13`).
   * **Why `KLD ~ 3e-13` is physical zero (not a math/WMMA error):** Stage 3 computes the exact same asymmetric Q8 `dot2` arithmetic against `lm_head.weight` as full Q8 — **not** WMMA (which would cause `~1e-3` TVD / `~1e-6` KLD). Because FP32 FMA reduction order differs slightly between the gather kernel and full-matrix kernel, logits shift by at most ~1 ULP in FP32 (`~1.19e-7`, giving `TVD ~ 1e-7`), and quadratic KL expansion near `q = p` yields `KLD ~ (1e-7)^2 ~ 1e-14..3e-13` (scaling by `(1/T)^2` between `T = 1.0` and `T = 0.6`).
-  * **Automatic fallback:** any request using `top_p`-only (no `min_p` or `top_k`), `top_k > 64`, JSON schema/grammar masks, `logit_bias`, penalties, or FP32 automatically bypasses `lm_head_2s` and runs the full Q8 `lm_head`. (On Mistral 5, `top_k = 0` with `min_p > 0` uses exact shortlist rows and falls back to full Q8 if uncovered.)
+  * **Automatic fallback:** any request using `top_p`-only (no `min_p` or `top_k`), `top_k > 20`, JSON schema/grammar masks, `logit_bias`, penalties, or FP32 automatically bypasses `lm_head_2s` and runs the full Q8 `lm_head`. (On Mistral 5, `top_k = 0` with `min_p > 0` uses exact shortlist rows and falls back to full Q8 if uncovered.)
 
 **When to turn them off:**
 * **`--lm-head-2stage off`**: disable if you run high-temperature (`T >= 1.0`) creative writing in CJK or rare scripts with `top_k <= 20` and want zero tail pruning, if you run strict reference perplexity/KLD evals against full Q8, or if all your traffic hits the auto-fallback path (`top_k = 0` / grammars) and you want to reclaim 74 MB of VRAM.
@@ -124,7 +125,7 @@ curl -s localhost:5300/v1/chat/completions -H 'Content-Type: application/json' -
 faf natively supports the OpenAI Responses API (`/v1/responses`) over both HTTP (JSON/SSE) and WebSocket for low-latency coding agents like **Codex CLI** and **OpenCode 2**:
 
 - **Incremental state with `previous_response_id`**: upload history only once. Subsequent turns send only new deltas (~10–30 tokens), reusing 100% of the live session KV cache on the GPU without redundant tokenization or prefill:
-  - **Cold Turn (Turn 1):** Ingests 15,000 tokens of file contents (~9.6s prefill).
+  - **Cold Turn (Turn 1):** Ingests 15,000 tokens of file contents (~4.1s on 35B, ~7.0s on Mistral 5, ~7.7s on 125B).
   - **Subsequent Turns (Turns 2..N):** Server matches live GPU session and prefills **only the 20–50 token delta in < 25 ms** (TTFT reduced by 99.8%).
 - **WebSocket Route (`ws://localhost:5300/v1/responses`)**: maintains an active multi-turn connection, streaming granular token events (`response.output_text.delta`, `response.reasoning_text.delta`, `response.function_call_arguments.delta`) and handling non-blocking cancellation (`response.cancel`).
 - **Reasoning Control**: control think blocks dynamically with `reasoning: {"effort": "none" | "low" | "medium" | "high"}`.
@@ -204,7 +205,7 @@ ttm.pages_limit=31457280 amdgpu.gttsize=122880 amd_iommu=off transparent_hugepag
 faf builds natively on Arch Linux using official ROCm packages for `gfx1151` (tested with ROCm 10.1 / HIP 7.16):
 
 > [!IMPORTANT]
-> **Do not build from `main` for production use — always check out the latest release tag** (e.g. `2.0.0`).
+> **Do not build from `main` for production use — always check out the latest release tag** (e.g. `2.1.0`).
 > `main` is our rolling integration branch where new features land and subtle regressions can still surface before a release is cut. Release tags are fully verified production snapshots with no expected surprises — and if you ever hit a bug on a release tag, please open a GitHub Issue so we can fix it right away.
 
 ```sh

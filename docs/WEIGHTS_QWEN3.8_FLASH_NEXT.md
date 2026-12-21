@@ -13,7 +13,7 @@ This document specifies the exact quantization geometry, `.faf` binary layout, c
 - **Zero-Overhead Calibration (`static_groups=True`):** Calibrating the three `q4g128` modules (`gdn_in`, `exp_gu`, `exp_down` — **63.54 GiB**, holding >95% of quantization variance) via **FP64 ActOrder GPTQ + Empirical Bayes Shrinkage** cuts held-out KLD vs. BF16 by **`-30.7%`** (`0.031249 → 0.021643`, and `0.021547` in full-FP64 cross-check) with **exact byte parity, zero `g_idx` gather overhead, and identical HIP WMMA kernel throughput**.
 - **Prompt Cache Isolation:** Calibrated weights embed `"calibration"` JSON metadata and `"prebuilt_fingerprint"` in the `.faf` v4 header. `Qwen4ExpBackend::state_fingerprint()` (`serve/qwen_session_backend.cpp`) appends `cal-<prebuilt_fingerprint>` to `.pcache` and `mtp_calib_cache.json` keys so calibrated and uncalibrated weights never collide.
 - **Multilingual-Leak Fix (optional):** `lm-head-lora = <dir>` applies [LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA) (`peft/`, rank 29, `lora_A [29, 2560]`, 14.5 MB) to the logits at run time; `weights.faf` and its Q8 `lm_head.weight` are not modified. See [CONFIGURATION.md](CONFIGURATION.md) Section 7.
-- **Runtime Uncensor Preset:** Set `uncensor = on` to apply runtime refusal-direction projection without modifying weights (`presets/qwen-uncensor-think/`).
+- **Runtime Uncensor Preset:** Set `uncensor = on` to apply runtime refusal-direction projection without modifying weights using the embedded `khimaros/hierophant` `UD-Q6_K_XL` preset (`uncensor-spec = builtin`, see [`presets/qwen-uncensor-think/README.md`](../presets/qwen-uncensor-think/README.md)).
 
 ---
 

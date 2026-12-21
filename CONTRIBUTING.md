@@ -62,7 +62,7 @@ Clear, well-crafted documentation is just as essential as fast kernels. High-qua
 
 1. **Fork & Branch:** Fork the repository on GitHub and create a dedicated branch (e.g., `feat/opt-swiglu` or `docs/update-weights-spec`).
 2. **Build & Test:**
-   - For code: Ensure a clean compilation with CMake (`cmake --preset strix && cmake --build --preset strix`) and run verification tests.
+   - For code: Ensure a clean compilation with CMake (`cmake --preset prod && cmake --build --preset prod`) and run verification tests.
    - For docs: Preview markdown rendering to verify formatting, tables, and link integrity.
 3. **Open a PR:** Target `main` with a clear description of your changes:
    - For performance PRs: Include before/after benchmark results or JSON output from `tools/bench/`.

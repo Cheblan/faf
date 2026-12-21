@@ -2,7 +2,7 @@
 
 Runtime refusal-direction projection for `Mistral-5-Nano-95B-A7B` (`mistral5`) with zero weight edits and zero extra matmul overhead.
 
-Use it with `uncensor = on` in [`deploy/faf-server.mistral5-nano.conf`](../../deploy/faf-server.mistral5-nano.conf) or `--uncensor on`: the loader resolves `uncensor_spec.json` next to `weights*.faf` first, and otherwise falls back to `presets/mistral5-nano-uncensor/uncensor_spec.json` (`uncensor_direction.st` must sit next to `uncensor_spec.json`).
+Use it with `uncensor = on` in [`deploy/faf-server.mistral5-nano.conf`](../../deploy/faf-server.mistral5-nano.conf) or `--uncensor on`: with the default `uncensor-spec = builtin`, `faf-server` loads this preset directly from the binary (no filesystem lookup). Pass `uncensor-spec = /path/to/uncensor_spec.json` to override with a custom spec.
 
 ## Source & Attribution
 
