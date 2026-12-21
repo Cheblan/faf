@@ -3622,15 +3622,21 @@ void Qwen4MoeSession::keep_verify_prefix_seq(Qwen4MoeSeqState &sq, int64_t rows)
 
 void Qwen4MoeSession::set_ablit(const AblitSpec &spec) {
     const Qwen4MoeDims &D = m_.dims();
+    FAF_CHECK(!spec.per_layer && spec.rank == 1,
+              "Qwen4MoeSession::set_ablit: only rank-1 shared direction is supported (got per_layer=",
+              spec.per_layer ? "true" : "false", ", rank=", spec.rank, ")");
+    FAF_CHECK(!spec.positive_only,
+              "Qwen4MoeSession::set_ablit: positive_only=true is not supported on qwen4moe");
     FAF_CHECK(spec.hidden == D.d, "Qwen4MoeSession::set_ablit: spec hidden ", spec.hidden,
                 " != model hidden ", D.d);
     FAF_CHECK((int64_t)spec.r.size() == D.d, "Qwen4MoeSession::set_ablit: direction length ", spec.r.size(),
                 " != model hidden ", D.d);
-    FAF_CHECK((int64_t)spec.attn_w.size() >= D.layers && (int64_t)spec.mlp_w.size() >= D.layers,
-                "Qwen4MoeSession::set_ablit: spec layer weights shorter than model layers (", D.layers, ")");
+    FAF_CHECK((int64_t)spec.attn_w.size() == D.layers && (int64_t)spec.mlp_w.size() == D.layers,
+                "Qwen4MoeSession::set_ablit: spec layer weights (", spec.attn_w.size(), "/", spec.mlp_w.size(),
+                ") must equal model layers (", D.layers, ")");
     AblitState st_ablit;
-    st_ablit.attn_w.assign(spec.attn_w.begin(), spec.attn_w.begin() + (size_t)D.layers);
-    st_ablit.mlp_w.assign(spec.mlp_w.begin(), spec.mlp_w.begin() + (size_t)D.layers);
+    st_ablit.attn_w = spec.attn_w;
+    st_ablit.mlp_w = spec.mlp_w;
     st_ablit.r = DeviceBuffer<float>((size_t)D.d, "ablit refusal direction");
     FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), (size_t)D.d * sizeof(float), hipMemcpyHostToDevice),
                     "Qwen4MoeSession::set_ablit: upload direction");

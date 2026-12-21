@@ -1516,15 +1516,16 @@ void Mistral5Session::set_ablit(const AblitSpec &spec) {
     const int64_t expected_r = (spec.per_layer ? dm.n_blocks : 1) * spec.rank * dm.d;
     FAF_CHECK(static_cast<int64_t>(spec.r.size()) == expected_r, "Mistral5Session::set_ablit: direction length ",
                 spec.r.size(), " != ", expected_r);
-    FAF_CHECK(static_cast<int64_t>(spec.attn_w.size()) >= dm.n_blocks &&
-                    static_cast<int64_t>(spec.mlp_w.size()) >= dm.n_blocks,
-                "Mistral5Session::set_ablit: spec layer weights shorter than ", dm.n_blocks);
+    FAF_CHECK(static_cast<int64_t>(spec.attn_w.size()) == dm.n_blocks &&
+                    static_cast<int64_t>(spec.mlp_w.size()) == dm.n_blocks,
+                "Mistral5Session::set_ablit: spec layer weights (", spec.attn_w.size(), "/", spec.mlp_w.size(),
+                ") must equal ", dm.n_blocks);
     AblitState st_ablit;
     st_ablit.rank = spec.rank;
     st_ablit.per_layer = spec.per_layer;
     st_ablit.positive_only = spec.positive_only;
-    st_ablit.attn_w.assign(spec.attn_w.begin(), spec.attn_w.begin() + static_cast<size_t>(dm.n_blocks));
-    st_ablit.mlp_w.assign(spec.mlp_w.begin(), spec.mlp_w.begin() + static_cast<size_t>(dm.n_blocks));
+    st_ablit.attn_w = spec.attn_w;
+    st_ablit.mlp_w = spec.mlp_w;
     st_ablit.r = DeviceBuffer<float>(static_cast<size_t>(expected_r), "mistral5 ablit direction");
     FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), static_cast<size_t>(expected_r) * sizeof(float),
                               hipMemcpyHostToDevice),

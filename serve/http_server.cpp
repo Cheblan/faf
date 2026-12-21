@@ -2028,24 +2028,56 @@ void HttpServer::routes() {
     });
 
     auto handle_set_mtp = [this](const httplib::Request &req, httplib::Response &res) {
-        if (req.has_param("margin")) engine_.set_mtp_margin(std::stof(req.get_param_value("margin")));
-        if (req.has_param("draft")) {
-            // Clamp to the platform's 1..kMaxK (matching the config's own 1..15): the LUT indexes steps up to
-            // kMaxK - 1, and a larger value would alias every deeper step onto the last cell.
-            const long long d = std::stoll(req.get_param_value("draft"));
-            engine_.set_mtp_draft(std::clamp<long long>(d, 1, OnlineMtpLut::kMaxK));
+        const auto parse_float = [](const std::string &raw, const char *name) -> float {
+            size_t pos = 0;
+            float v = 0.0f;
+            try {
+                v = std::stof(raw, &pos);
+            } catch (const std::exception &) {
+                throw ApiError(400, std::string("invalid float for '") + name + "': '" + raw + "'", name);
+            }
+            if (pos != raw.size() || !std::isfinite(v))
+                throw ApiError(400, std::string("invalid float for '") + name + "': '" + raw + "'", name);
+            return v;
+        };
+        try {
+            if (req.has_param("margin")) engine_.set_mtp_margin(parse_float(req.get_param_value("margin"), "margin"));
+            if (req.has_param("draft")) {
+                const std::string raw = req.get_param_value("draft");
+                size_t pos = 0;
+                long long d = 0;
+                try {
+                    d = std::stoll(raw, &pos);
+                } catch (const std::exception &) {
+                    throw ApiError(400, "invalid integer for 'draft': '" + raw + "'", "draft");
+                }
+                if (pos != raw.size() || d < 1 || d > OnlineMtpLut::kMaxK)
+                    throw ApiError(400, "'draft' must be in 1.." + std::to_string(OnlineMtpLut::kMaxK) + ", got '" + raw + "'", "draft");
+                engine_.set_mtp_draft(d);
+            }
+            if (req.has_param("escalating_margin")) {
+                const std::string v = req.get_param_value("escalating_margin");
+                if (v == "1" || v == "on" || v == "true") engine_.set_mtp_escalating_margin(true);
+                else if (v == "0" || v == "off" || v == "false") engine_.set_mtp_escalating_margin(false);
+                else throw ApiError(400, "invalid boolean for 'escalating_margin': '" + v + "' (expected on/off, true/false, 1/0)", "escalating_margin");
+            }
+            if (req.has_param("margin_slope"))
+                engine_.set_mtp_margin_slope(parse_float(req.get_param_value("margin_slope"), "margin_slope"));
+            if (req.has_param("gate_rule")) engine_.set_mtp_gate_rule(req.get_param_value("gate_rule"));
+            if (req.has_param("sampled_gate")) engine_.set_sampled_gate(req.get_param_value("sampled_gate"));
+            if (req.has_param("lut_mode")) engine_.set_mtp_lut_mode(req.get_param_value("lut_mode"));
+            if (req.has_param("speculative")) engine_.set_mtp_speculative(req.get_param_value("speculative"));
+            if (req.has_param("lut_step_penalty"))
+                engine_.set_mtp_lut_step_penalty(parse_float(req.get_param_value("lut_step_penalty"), "lut_step_penalty"));
+            if (req.has_param("ema_decay"))
+                engine_.set_mtp_ema_decay(parse_float(req.get_param_value("ema_decay"), "ema_decay"));
+        } catch (const ApiError &e) {
+            send_error(res, e.status, e.what(), "invalid_request_error", e.param);
+            return;
+        } catch (const std::exception &e) {
+            send_error(res, 400, e.what(), "invalid_request_error");
+            return;
         }
-        if (req.has_param("escalating_margin")) {
-            const std::string v = req.get_param_value("escalating_margin");
-            engine_.set_mtp_escalating_margin(v == "1" || v == "on" || v == "true");
-        }
-        if (req.has_param("margin_slope")) engine_.set_mtp_margin_slope(std::stof(req.get_param_value("margin_slope")));
-        if (req.has_param("gate_rule")) engine_.set_mtp_gate_rule(req.get_param_value("gate_rule"));
-        if (req.has_param("sampled_gate")) engine_.set_sampled_gate(req.get_param_value("sampled_gate"));
-        if (req.has_param("lut_mode")) engine_.set_mtp_lut_mode(req.get_param_value("lut_mode"));
-        if (req.has_param("speculative")) engine_.set_mtp_speculative(req.get_param_value("speculative"));
-        if (req.has_param("lut_step_penalty")) engine_.set_mtp_lut_step_penalty(std::stof(req.get_param_value("lut_step_penalty")));
-        if (req.has_param("ema_decay")) engine_.set_mtp_ema_decay(std::stof(req.get_param_value("ema_decay")));
         json::Value b = json::Value::object();
         b.set("status", json::Value::string("ok"));
         b.set("mtp_margin", json::Value::number(engine_.mtp_margin()));

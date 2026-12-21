@@ -5,6 +5,7 @@
 // --lm-head-lora DIR [--lm-head-lora-scale S]: phase 2 runs the SAME weights with the LM-head LoRA attached
 // (the server's lm-head-lora), so KLD / PPL measure the adapter's own shift on the corpus.
 
+#include "formats/faf.hpp"
 #include "runtime/qwen4exp.hpp"
 #include "serve/lm_head_lora.hpp"
 #include "serve/qwen4exp_backend.hpp"
@@ -129,7 +130,14 @@ int main(int argc, char **argv) {
     }
     if (uncensor) {
         weights_q6 = weights_q8;  // same weights: the candidate differs only by the runtime projection
-        if (uncensor_spec.empty()) uncensor_spec = resolve_ablit_spec_path(weights_q8);
+        if (uncensor_spec.empty()) {
+            const std::string arch = FafFile(weights_q8).meta("arch");
+            const std::string preset = arch == "qwen4moe" ? "qwen4-35b-a3b-uncensor"
+                                     : arch == "qwen4exp" ? "qwen-uncensor-think"
+                                                          : std::string();
+            FAF_CHECK(!preset.empty(), "eval_ppl_kld: --uncensor requires --uncensor-spec for arch '", arch, "'");
+            uncensor_spec = resolve_ablit_spec_path(weights_q8, preset);
+        }
     }
 
     if (!lm_head_lora_dir.empty()) weights_q6 = weights_q8;  // same weights: the candidate differs only by the adapter

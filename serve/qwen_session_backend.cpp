@@ -148,7 +148,6 @@ std::string QwenSessionBackend<Traits>::state_fingerprint() const {
     const FafFile &f = model_.weights().file();
     // The layout string is long; its hash keeps the fingerprint short (the header holds < 192 chars).
     const std::string &layout = f.meta("layout");
-    char buf[192];
     // v2: the MTP head's state follows the trunk's when MTP is on ("mtp" - a state from a session without it lacks it).
     // YaRN: the K caches and indexer block keys hold keys rotated with the factor's table, so a state is only valid
     // under the same factor (" yarn<f>"; nothing without YaRN, so the plain entries stay valid).
@@ -162,13 +161,23 @@ std::string QwenSessionBackend<Traits>::state_fingerprint() const {
     std::string cal;
     if (auto it = f.meta().find("prebuilt_fingerprint"); it != f.meta().end() && !it->second.empty() && it->second != "none")
         cal = " cal-" + it->second;
+    std::string unc;
+    if (ablit_) {
+        uint64_t uh = faf_hash64(ablit_->r.data(), ablit_->r.size() * sizeof(float));
+        uh ^= faf_hash64(ablit_->attn_w.data(), ablit_->attn_w.size() * sizeof(float));
+        uh ^= faf_hash64(ablit_->mlp_w.data(), ablit_->mlp_w.size() * sizeof(float));
+        char ubuf[32];
+        std::snprintf(ubuf, sizeof ubuf, " uncensor-%016llx", (unsigned long long)uh);
+        unc = ubuf;
+    }
     // 8-bit K/V (" kv8"): another state layout - a BF16 entry is dropped at load, never misread (nothing for the
     // activation dtype's K/V, so those entries stay valid).
-    const int n = std::snprintf(buf, sizeof buf, "%s-state-v2 %s layout-%016llx %s L%lld%s%s%s%s%s",
+    char buf[224];
+    const int n = std::snprintf(buf, sizeof buf, "%s-state-v2 %s layout-%016llx %s L%lld%s%s%s%s%s%s",
                                 Traits::kArchName, f.meta("source_fingerprint").c_str(), (unsigned long long)faf_hash64(layout.data(), layout.size()),
                                 kernels::act_name(model_.act()), (long long)model_.dims().layers,
                                 session_->has_mtp() ? " mtp" : "", yarn, prec.c_str(),
-                                session_->kv_format() == KvFormat::Q8 ? " kv8" : "", cal.c_str());
+                                session_->kv_format() == KvFormat::Q8 ? " kv8" : "", cal.c_str(), unc.c_str());
     FAF_CHECK(n > 0 && n < (int)sizeof buf, Traits::kClassName, "::state_fingerprint: ", n, " characters, expected < ", sizeof buf);
     return buf;
 }
@@ -622,13 +631,22 @@ std::string resolve_ablit_spec_path(const std::string &weights_path, const std::
         const std::filesystem::path p(ed);
         candidates.push_back(p / rel);
         candidates.push_back(p.parent_path() / rel);
+        candidates.push_back(p.parent_path() / "share" / "faf" / rel);
         candidates.push_back(p.parent_path().parent_path() / rel);
     }
     candidates.push_back(rel);
 
     for (const auto &c : candidates) {
+        if (c.empty()) continue;
         std::error_code ec;
-        if (!c.empty() && std::filesystem::is_regular_file(c, ec)) return c.string();
+        const auto st = std::filesystem::status(c, ec);
+        if (ec) {
+            if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) continue;
+            FAF_FAIL("uncensor = on: cannot stat '", c.string(), "': ", ec.message());
+        }
+        FAF_CHECK(std::filesystem::is_regular_file(st), "uncensor = on: '", c.string(),
+                  "' exists but is not a regular file");
+        return c.string();
     }
     std::string tried;
     for (size_t i = 0; i < candidates.size(); ++i) {
@@ -657,27 +675,34 @@ AblitSpec load_ablit_spec(const std::string &spec_path) {
 
     const auto &aw = need("attn_w").as_array(spec_path + ".attn_w");
     const auto &mw = need("mlp_w").as_array(spec_path + ".mlp_w");
-    FAF_CHECK((int64_t)aw.size() >= n_layers && (int64_t)mw.size() >= n_layers,
-                "load_ablit_spec: attn_w/mlp_w shorter than n_layers=", n_layers);
+    FAF_CHECK((int64_t)aw.size() == n_layers && (int64_t)mw.size() == n_layers,
+              "load_ablit_spec: attn_w (", aw.size(), ") and mlp_w (", mw.size(),
+              ") must both have exact length n_layers=", n_layers, " in '", spec_path, "'");
     spec.attn_w.reserve((size_t)n_layers);
     spec.mlp_w.reserve((size_t)n_layers);
     for (int64_t i = 0; i < n_layers; ++i) {
-        spec.attn_w.push_back((float)aw[(size_t)i].as_double(spec_path + ".attn_w"));
-        spec.mlp_w.push_back((float)mw[(size_t)i].as_double(spec_path + ".mlp_w"));
+        const double a = aw[(size_t)i].as_double(spec_path + ".attn_w");
+        const double m = mw[(size_t)i].as_double(spec_path + ".mlp_w");
+        FAF_CHECK(std::isfinite(a) && std::isfinite(m),
+                  "load_ablit_spec: non-finite attn_w/mlp_w at layer ", i, " in '", spec_path, "'");
+        spec.attn_w.push_back((float)a);
+        spec.mlp_w.push_back((float)m);
     }
 
     const std::filesystem::path dir = std::filesystem::absolute(spec_path).parent_path();
     std::filesystem::path r_path;
     if (const json::Value *rf = root.find("r_file"); rf != nullptr && !rf->is_null()) {
         const std::filesystem::path rp(rf->as_string(spec_path + ".r_file"));
+        FAF_CHECK(!rp.empty(), "load_ablit_spec: '", spec_path, "' has empty 'r_file'");
         r_path = rp.is_absolute() ? rp : (dir / rp);
     } else {
-        const std::filesystem::path st_sib = std::filesystem::path(spec_path).replace_extension(".safetensors");
-        const std::filesystem::path bundled = dir / "uncensor_direction.st";
-        r_path = std::filesystem::is_regular_file(bundled) ? bundled : st_sib;
+        r_path = dir / "uncensor_direction.st";
     }
-    FAF_CHECK(std::filesystem::is_regular_file(r_path), "load_ablit_spec: direction file not found: '",
-                r_path.string(), "'");
+    std::error_code r_ec;
+    const auto r_st = std::filesystem::status(r_path, r_ec);
+    FAF_CHECK(!r_ec, "load_ablit_spec: cannot stat direction file '", r_path.string(), "': ", r_ec.message());
+    FAF_CHECK(std::filesystem::is_regular_file(r_st), "load_ablit_spec: direction file is not a regular file: '",
+              r_path.string(), "'");
 
     SafetensorsFile sf(r_path.string());
     const TensorInfo &t = sf.get("r");

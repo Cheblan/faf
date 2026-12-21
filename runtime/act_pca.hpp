@@ -17,7 +17,7 @@ std::vector<uint16_t> compute_act_pca_basis_bf16(const uint16_t *u_bf16, int64_t
 // Atomic cache persistence keyed by weights fingerprint, rank R, and hidden dimension K.
 bool load_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,
                         std::vector<uint16_t> &out_bf16);
-void save_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,
+bool save_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,
                         const std::vector<uint16_t> &e_bf16);
 
 // Rich multi-domain calibration text (~1024 tokens: chat template, Python async, LaTeX math, Linux internals,
