@@ -204,6 +204,9 @@ add_executable(transcode_ngram_table tools/transcode_ngram_table.cpp)
 target_link_libraries(transcode_ngram_table PRIVATE strix_model)
 
 add_library(strix_kernels STATIC)
+# DIAT_ABL: timing-only ablation switch for the self-attn kernel ablations (0 = shipped build).
+set(DIAT_ABL "0" CACHE STRING "self-attn ablation mode (0=shipped)")
+target_compile_definitions(strix_kernels PRIVATE DIAT_ABL=${DIAT_ABL})
 strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/linear.hip kernels/linear_q4.hip kernels/linear_q5.hip kernels/linear_q6.hip kernels/linear_q8.hip
     kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip kernels/dit_adaln.hip kernels/dit_rope.hip
     kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip
