@@ -2,6 +2,8 @@
 
 *Top summary covers **`2.1.0`** solo & prefill (`chunk = 8192`). Detailed multi-suite tables in Sections 2–6 and the reproducibility commands in Section 9 reflect the full **`1.8.0`** baseline (`chunk = 4096, chunk-shared = 1024, prefill-yield = 2`); raw **`2.0.0`** JSON suites live in [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/).*
 
+> **Benchmark cadence (`X.Y.Z`):** Full benchmark suites are re-measured on **major (`X`) and minor (`Y`)** releases only. Patch releases (`Z`, e.g. `2.1.1`) may ship targeted optimizations that make them faster than the preceding `X.Y.0` baseline without re-running the entire suite.
+
 ## 1. System Ground Truth & Hardware Baseline
 
 All benchmark results documented herein were gathered on bare-metal hardware under production operating system conditions:
