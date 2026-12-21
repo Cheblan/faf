@@ -371,7 +371,7 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
         if (use_mtp_) {
             st.last_h = alloc_act(dm.d, "mtp_last_h");
             st.mtp_chain_h = alloc_act(dm.d, "mtp_chain_h");
-            st.verify_prev_h = alloc_act(dm.d, "mtp_verify_prev_h");
+            st.verify_next_h = alloc_act(dm.d, "mtp_verify_next_h");
         }
         if (kv_q8_) {
             const size_t t_bytes = kv8_tail_bytes(dm.kv_dim(), model_.act());
@@ -968,13 +968,13 @@ std::vector<float> Mistral5Session::last_full_logits() {
 
 std::vector<float> Mistral5Session::last_full_logits_slice(int64_t at, int64_t rows) {
     const auto &dm = model_.dims();
-    FAF_CHECK(last_n_logits_ > 0 && last_T_ >= last_n_logits_ && at >= 0 && rows >= 1 && at + rows <= last_n_logits_,
+    FAF_CHECK(last_lm_in_ && at >= 0 && rows >= 1 && at + rows <= last_n_logits_,
               "Mistral5Session::last_full_logits_slice: invalid slice ", at, "..", at + rows, " of ", last_n_logits_);
     if (rows > max_logits_rows_) {
         max_logits_rows_ = rows;
         logits_buf_ = DeviceBuffer<float>(static_cast<size_t>(max_logits_rows_ * dm.vocab), "logits_buf");
     }
-    const void *lm_in = x_buf_.get() + static_cast<size_t>(last_T_ - last_n_logits_ + at) * dm.d * elem_bytes_;
+    const void *lm_in = last_lm_in_ + static_cast<size_t>(at) * dm.d * elem_bytes_;
     run_linear(lm_in, model_.lm_head(), logits_buf_.get(), rows, Act::F32);
     std::vector<float> out(static_cast<size_t>(rows * dm.vocab));
     FAF_HIP_CHECK(hipMemcpyAsync(out.data(), logits_buf_.get(), out.size() * sizeof(float), hipMemcpyDeviceToHost,
@@ -1633,7 +1633,7 @@ void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
     truncate_rows(st, st.pos);
     if (use_mtp_) {
         const size_t stride = st.last_h.size();
-        FAF_HIP_CHECK(hipMemcpyAsync(st.last_h.get(), verify_h_post_.get() + (st.verify_row + rows - 1) * stride,
+        FAF_HIP_CHECK(hipMemcpyAsync(st.verify_next_h.get(), verify_h_post_.get() + (st.verify_row + rows - 1) * stride,
                                        stride, hipMemcpyDeviceToDevice, stream_), "keep_verify last_h");
         st.mtp_pos = st.pos - 1;
     }
@@ -1654,6 +1654,8 @@ void Mistral5Session::keep_verify_batch(std::span<const KeepRun> runs) {
     if (use_mtp_) catch_up_mtp(runs);
     for (const auto &r : runs) {
         auto &st = seqs_[r.seq];
+        // Keep the predecessor in place through catch-up. Dropped runs never touched last_h.
+        if (use_mtp_ && !r.drop) std::swap(st.last_h, st.verify_next_h);
         st.mtp_step0_pos = -1;
         st.mtp_step0_tok = -1;
         st.verify_ids.clear();
@@ -1667,6 +1669,7 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
     const Act act = model_.act();
     const size_t stride = dm.d * elem_bytes_;
     std::array<Segment, kMaxVerifyRows> pairs;
+    const auto *h_src = mtp_h_batch_.get();
     int64_t n = 0, count = 0;
     EmbIds16 ids{};
     for (const auto &r : runs) {
@@ -1680,14 +1683,20 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
         const int64_t rows = r.rows - first;
         if (!rows) continue;
         pairs[count++] = {r.seq, n, rows, st.verify_pos0 + first - 1};
-        if (!skip) {
-            FAF_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get() + n * stride, st.verify_prev_h.get(), stride,
-                                           hipMemcpyDeviceToDevice, stream_), "keep_verify previous hidden state");
-        }
-        if (r.rows > 1) {
-            FAF_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get() + (n + 1 - first) * stride,
-                                           verify_h_post_.get() + st.verify_row * stride, (r.rows - 1) * stride,
-                                           hipMemcpyDeviceToDevice, stream_), "keep_verify accepted hidden states");
+        const auto *accepted = verify_h_post_.get() + st.verify_row * stride;
+        if (runs.size() == 1 && (skip || r.rows == 1)) {
+            // A single contiguous source can feed the pair norm directly.
+            h_src = skip ? accepted : st.last_h.get();
+        } else {
+            if (!skip) {
+                FAF_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get() + n * stride, st.last_h.get(), stride,
+                                               hipMemcpyDeviceToDevice, stream_), "keep_verify previous hidden state");
+            }
+            if (r.rows > 1) {
+                FAF_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get() + (n + 1 - first) * stride, accepted,
+                                               (r.rows - 1) * stride, hipMemcpyDeviceToDevice, stream_),
+                                "keep_verify accepted hidden states");
+            }
         }
         for (int64_t j = first; j < r.rows; ++j) ids.v[n++] = st.verify_ids[j];
     }
@@ -1696,7 +1705,7 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
         embedding_lookup_ids16(ids, n, model_.embed_q8(), mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
     else
         embedding_lookup_ids16(ids, n, model_.embed(), dm.vocab, dm.d, mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
-    rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_h_batch_.get(), mtp.mtp_norm_h,
+    rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, h_src, mtp.mtp_norm_h,
                         mtp_cat_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
     run_linear(mtp_cat_batch_.get(), mtp.mtp_linear, mtp_h_batch_.get(), n, act);
     rmsnorm_standard(mtp_h_batch_.get(), mtp.block.attn_norm, mtp_h_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
@@ -1721,9 +1730,6 @@ void Mistral5Session::drop_verify(int seq) {
     SeqState &st = seqs_.at(static_cast<size_t>(seq));
     FAF_CHECK(st.verify_pending, "Mistral5Session::drop_verify: no verify pending on seq ", seq);
     if (use_mtp_) {
-        FAF_HIP_CHECK(hipMemcpyAsync(st.last_h.get(), st.verify_prev_h.get(), st.last_h.size(),
-                                       hipMemcpyDeviceToDevice, stream_),
-                        "drop_verify restore last_h");
         st.mtp_pos = std::max<int64_t>(0, st.verify_pos0 - 1);
         FAF_HIP_CHECK(hipStreamSynchronize(stream_), "drop_verify sync");
     }
@@ -1762,10 +1768,6 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     if (save_verify) {
         for (const auto &r : runs) {
             auto &state = seqs_[r.seq];
-            if (use_mtp_) {
-                FAF_HIP_CHECK(hipMemcpyAsync(state.verify_prev_h.get(), state.last_h.get(), state.last_h.size(),
-                                               hipMemcpyDeviceToDevice, stream_), "verify save last_h");
-            }
             state.verify_pos0 = r.pos;
             state.verify_T = r.rows;
             state.verify_row = r.first;
@@ -1885,18 +1887,15 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     const int64_t cands_mask_words = mask_words_;
     want_cands_ = false;
     want_shortlist_ = false;
-    last_T_ = T, last_n_logits_ = n_logits;
+    last_n_logits_ = n_logits;
+    last_lm_in_ = nullptr;
     cands_.sl_cap = 0;
 
     if (n_logits > 0 || use_mtp_) {
-        wide_residual_read_rmsnorm(streams_.get(), model_.readout_logit(), model_.final_norm(), x_buf_.get(), T,
+        // Keep verified rows live for both the LM head and subsequent MTP resolution.
+        auto *h_post = save_verify && use_mtp_ ? verify_h_post_.get() : x_buf_.get();
+        wide_residual_read_rmsnorm(streams_.get(), model_.readout_logit(), model_.final_norm(), h_post, T,
                                    dm.num_res, dm.d, dm.norm_eps, act, stream_);
-        if (save_verify && use_mtp_) {
-            FAF_HIP_CHECK(hipMemcpyAsync(verify_h_post_.get(), x_buf_.get(),
-                                           static_cast<size_t>(T * dm.d) * elem_bytes_, hipMemcpyDeviceToDevice,
-                                           stream_),
-                            "save verify h_post");
-        }
 
         if (use_mtp_ && !save_verify) {
             // Populate st.mtp_dsa KV + indexer caches for all newly completed (h_post[t], emb[t+1]) pairs.
@@ -2010,7 +2009,8 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
         }
 
         if (n_logits > 0) {
-            const void *lm_in = x_buf_.get() + static_cast<size_t>(T - n_logits) * dm.d * elem_bytes_;
+            last_lm_in_ = h_post + static_cast<size_t>(T - n_logits) * dm.d * elem_bytes_;
+            const void *lm_in = last_lm_in_;
             if (do_cands) {
                 ensure_cand_ws(n_logits, cands_n_valid);
                 auto *cd = reinterpret_cast<LogitCand *>(cand_dev_.get());

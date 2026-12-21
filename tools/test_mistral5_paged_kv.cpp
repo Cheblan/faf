@@ -459,15 +459,22 @@ void test_with_weights(const std::string &weights_path) {
         for (int i = 0; i < 254; ++i) p254[i] = 200 + i;
         sess.forward(p254, 1, 0);
         FAF_CHECK(sess.kv_pool_free_pages() == init_free - 1, "expected 1 page at pos=254");
+        const auto previous_h = sess.make_snapshot().last_h;
 
         // Verify 5 tokens across 256 -> allocates page 1, then drop_verify must return page 1!
+        sess.want_candidates(model.dims().vocab);
         sess.forward_verify({10, 11, 12, 13, 14}, 5, 0);
+        const auto fallback = sess.last_full_logits_slice(3, 2);
         FAF_CHECK(sess.kv_pool_free_pages() == init_free - 2, "expected 2 pages during verify across 256");
         sess.drop_verify(0);
         FAF_CHECK(sess.kv_pool_free_pages() == init_free - 1, "drop_verify leaked page 1!");
+        FAF_CHECK(sess.make_snapshot().last_h == previous_h, "drop_verify changed MTP predecessor");
 
         // Verify 5 tokens again, keep_verify(rows=1) -> pos=255 -> still 1 page!
-        sess.forward_verify({10, 11, 12, 13, 14}, 5, 0);
+        const auto dense = sess.forward_verify({10, 11, 12, 13, 14}, 2, 0);
+        FAF_CHECK(dense.size() == fallback.size() &&
+                      std::memcmp(dense.data(), fallback.data(), dense.size() * sizeof(float)) == 0,
+                    "verify candidate fallback changed LM head input");
         sess.keep_verify(0, 1);
         FAF_CHECK(sess.pos(0) == 255 && sess.kv_pool_free_pages() == init_free - 1, "keep_verify(1) leaked page!");
 
