@@ -19,7 +19,9 @@ All contributors and AI agents must adhere strictly to the following branch life
 | :--- | :--- | :--- |
 | `feat/*` | **Working development branches.** Theories, isolated experiments, prototypes, kernel exploration, and parameter sweeps. Fast iteration. | Can be rough or experimental. Must prove concept via micro-benchmark and Bit-Identity before merging into `main`. |
 | `main` | **Rolling integration / pre-release production.** Functionally production-ready, but still where subtle regressions or edge-case bugs may surface under live workloads before a release is cut. | Only verified `feat/*` PRs (100% Bit-Identity, `0` spills, `CMakePresets.json` release build). Do not recommend `main` to end users for unattended production. |
-| **Release tags (`1.x.y`, e.g. `1.6.0`)** | **Full production releases.** Stable, battle-tested, verified under real multi-agent concurrency with zero expected surprises. | Immutable release snapshots. If any bug or surprise ever surfaces on a release tag, file a GitHub Issue immediately and we will fix it. |
+| **Release tags (`X.Y.Z`, e.g. `2.1.0`)** | **Full production releases.** Stable, battle-tested, verified under real multi-agent concurrency with zero expected surprises. | Immutable release snapshots. If any bug or surprise ever surfaces on a release tag, file a GitHub Issue immediately and we will fix it. |
+
+**Benchmark Cadence (`X.Y.Z`):** Full standardized benchmark suites (`docs/benchmarks/<X.Y.0>/`) are re-run on **major (`X`) and minor (`Y`) releases only**. Patch releases (`Z`, e.g. `2.1.1`) may include incremental optimizations alongside fixes and documentation updates without re-running the full suite; individual PRs still prove their claims with targeted micro-benchmarks and 100% Bit-Identity.
 
 ---
 
