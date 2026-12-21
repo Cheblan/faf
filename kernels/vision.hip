@@ -301,7 +301,17 @@ constexpr int kAttnThreads = 256;  // 8 waves x 16 rows
 // mask. Query tile 128 rows (8 waves x 16), key tile 32; head dim staged at 128 (8 WMMA K steps). LDS: qs
 // 128*136 + ks 32*136 + vt 128*40 = ~52.5 KiB (< 64 KiB); P reuses the Q staging rows. n_kv above
 // kDitAttnMinWmma takes this matrix-core path; smaller n_kv stays on the scalar kernel (cheap, verified).
-constexpr int kDitRows = 128, kDitKeys = 32, kDitD = 128, kDitLd = 136, kDitKLd = 40;
+// DIAT_ABL: timing-only ablation switch for the self-attn kernel (0 = shipped; 1 = staging+barriers
+// only; 2 = no online softmax; 3 = no V transpose scatter). Never enabled in production builds.
+#ifndef DIAT_ABL
+#define DIAT_ABL 0
+#endif
+
+// LDS strides: 132/36 elements = 66/18 words = 2 mod 4, so a 16-row fragment's lanes 0..15 hit 16
+// distinct banks (ld%8==0, i.e. 4 mod 4 == 0, forces the 2-way l/l+8 conflict; 4B-aligned rows with
+// the 8x32-bit loader wmma_load_rows avoid both). Verified by the DIAT_ABL budget: fragment LDS
+// reads were ~59% of the kernel and the V-transpose scatter another ~16% (16-way bank conflict).
+constexpr int kDitRows = 128, kDitKeys = 32, kDitD = 128, kDitLd = 132, kDitKLd = 36;
 constexpr int kDitThreads = 256;
 constexpr int64_t kDitAttnMinWmma = 1024;
 // Cross-attention has few keys (text length) but many queries (image tokens); the scalar kernel
@@ -439,7 +449,7 @@ __global__ void __launch_bounds__(kDitThreads)
     __syncthreads();
     wmma_bf16x16 qa[kDitD / 16];
 #pragma unroll
-    for (int d = 0; d < kDitD / 16; ++d) qa[d] = wmma_load_rows_a16(qs + wave * 16 * kDitLd + d * 16, kDitLd);
+    for (int d = 0; d < kDitD / 16; ++d) qa[d] = wmma_load_rows(qs + wave * 16 * kDitLd + d * 16, kDitLd);
     wmma_f32x8 o[kDitD / 16] = {};
     float mrow[8], lrow[8];
 #pragma unroll
@@ -448,26 +458,38 @@ __global__ void __launch_bounds__(kDitThreads)
     uint16_t *pw = qs + wave * 16 * kDitKLd;
     for (int64_t k0 = 0; k0 < n_kv; k0 += kDitKeys) {
         __syncthreads();
+        // r fastest within a warp: the V transpose scatter (vt[(c*8+e)*ld + r]) then writes 32
+        // consecutive banks per lane instead of a 16-way conflict; K staging drops 4-way -> 2-way.
+        // Global K/V loads lose row coalescing (32 rows x 16B), but staging is ~0.6% of the kernel.
         for (int i = tid; i < kDitKeys * (kDitD / 8); i += kDitThreads) {
-            const int r = i / (kDitD / 8), c = i % (kDitD / 8);
+            const int r = i % kDitKeys, c = i / kDitKeys;
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             if (k0 + r < n_kv) {
                 kv = *reinterpret_cast<const uint4 *>(k + (k0 + r) * k_ts + hh * kDitD + c * 8);
                 vv = *reinterpret_cast<const uint4 *>(v + (k0 + r) * v_ts + hh * kDitD + c * 8);
             }
             *reinterpret_cast<uint4 *>(ks + r * kDitLd + c * 8) = kv;
+#if DIAT_ABL == 3
+            // timing-only: no V transpose scatter (layout wrong for PV on purpose)
+            *reinterpret_cast<uint4 *>(vt + r * kDitKLd + c * 8) = vv;
+#else
             const uint16_t *ve = reinterpret_cast<const uint16_t *>(&vv);
 #pragma unroll
             for (int e = 0; e < 8; ++e) vt[(c * 8 + e) * kDitKLd + r] = ve[e];
+#endif
         }
         __syncthreads();
+#if DIAT_ABL == 1
+        // timing-only: staging + barriers only, no compute
+        continue;
+#endif
         wmma_f32x8 sc[kDitKeys / 16];
 #pragma unroll
         for (int t = 0; t < kDitKeys / 16; ++t) {
             sc[t] = wmma_f32x8{};
 #pragma unroll
             for (int d = 0; d < kDitD / 16; ++d)
-                sc[t] = wmma_bf16(qa[d], wmma_load_rows_a16(ks + t * 16 * kDitLd + d * 16, kDitLd), sc[t]);
+                sc[t] = wmma_bf16(qa[d], wmma_load_rows(ks + t * 16 * kDitLd + d * 16, kDitLd), sc[t]);
             const int64_t col_g = k0 + t * 16 + (lane % 16);
 #pragma unroll
             for (int rv = 0; rv < 8; ++rv) {
@@ -476,6 +498,28 @@ __global__ void __launch_bounds__(kDitThreads)
                 sc[t][rv] = bad ? -INFINITY : sc[t][rv] * scale_log2e;
             }
         }
+#if DIAT_ABL == 2
+        // timing-only: no online softmax; P = raw scores rounded to bf16
+        {
+#pragma unroll
+            for (int t = 0; t < kDitKeys / 16; ++t)
+#pragma unroll
+                for (int rv = 0; rv < 8; ++rv)
+                    pw[wmma_c_row(rv) * kDitKLd + t * 16 + (lane % 16)] = f32_to_bf16_bits(sc[t][rv]);
+        }
+        __syncthreads();
+        wmma_f32x8 op[kDitD / 16] = {};
+#pragma unroll
+        for (int t = 0; t < kDitKeys / 16; ++t) {
+            const wmma_bf16x16 pa = wmma_load_rows(pw + t * 16, kDitKLd);
+#pragma unroll
+            for (int d = 0; d < kDitD / 16; ++d)
+                op[d] = wmma_bf16(pa, wmma_load_rows(vt + d * 16 * kDitKLd + t * 16, kDitKLd), op[d]);
+        }
+#pragma unroll
+        for (int d = 0; d < kDitD / 16; ++d) o[d] += op[d];
+        continue;
+#endif
         float alpha[8];
 #pragma unroll
         for (int rv = 0; rv < 8; ++rv) {
@@ -500,17 +544,19 @@ __global__ void __launch_bounds__(kDitThreads)
         for (int d = 0; d < kDitD / 16; ++d)
 #pragma unroll
             for (int rv = 0; rv < 8; ++rv) o[d][rv] *= alpha[rv];
+#if DIAT_ABL != 2
         __syncthreads();
         wmma_f32x8 op[kDitD / 16] = {};
 #pragma unroll
         for (int t = 0; t < kDitKeys / 16; ++t) {
-            const wmma_bf16x16 pa = wmma_load_rows_a16(pw + t * 16, kDitKLd);
+            const wmma_bf16x16 pa = wmma_load_rows(pw + t * 16, kDitKLd);
 #pragma unroll
             for (int d = 0; d < kDitD / 16; ++d)
-                op[d] = wmma_bf16(pa, wmma_load_rows_a16(vt + d * 16 * kDitKLd + t * 16, kDitKLd), op[d]);
+                op[d] = wmma_bf16(pa, wmma_load_rows(vt + d * 16 * kDitKLd + t * 16, kDitKLd), op[d]);
         }
 #pragma unroll
         for (int d = 0; d < kDitD / 16; ++d) o[d] += op[d];
+#endif
     }
 #pragma unroll
     for (int d = 0; d < kDitD / 16; ++d) {
