@@ -171,7 +171,7 @@ int main(int argc, char **argv) {
     auto t0 = std::chrono::steady_clock::now();
     {
         Qwen4ExpModel model_q8(weights_q8, ngram_path, kernels::Act::BF16, false,
-                               8388608, 1.0f, WeightPlacement::Device);
+                               8388608, 1.0f);
         V = model_q8.dims().vocab;
         std::cout << "      Vocabulary size: " << V << " classes" << std::endl;
 
@@ -230,7 +230,7 @@ int main(int argc, char **argv) {
 
     {
         Qwen4ExpModel model_q6(weights_q6, ngram_path, kernels::Act::BF16, false,
-                               8388608, 1.0f, WeightPlacement::Device);
+                               8388608, 1.0f);
         Qwen4ExpSession session_q6(model_q6, num_eval_tokens + 128, num_eval_tokens + 128,
                                    PrefillMath::WmmaBf16, false, KvFormat::Q8, 1);
         PrecisionOptions prec;

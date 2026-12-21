@@ -71,7 +71,7 @@ func TestHelpFixtureParsesIntoDocumentedGroups(t *testing.T) {
 	for _, name := range []string{
 		"prompt-cache", "low-memory", "gdn-precision", "gdp-precision", "attention-precision", "kv-cache",
 		"mtp-gate-rule", "sampled-gate", "mtp-lut-mode", "mtp-speculative", "log-level",
-		"log-format", "literal-tags", "think-nudge-wording", "placement", "chat-template",
+		"log-format", "literal-tags", "think-nudge-wording", "chat-template",
 	} {
 		o := byName[name]
 		if len(o.Choices) == 0 || !slices.Contains(o.Choices, o.Default) {

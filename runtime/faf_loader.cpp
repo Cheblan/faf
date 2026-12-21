@@ -10,11 +10,8 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -48,97 +45,17 @@ void pread_parallel(int fd, void *dst, size_t n, uint64_t off, int threads, cons
         FAF_CHECK(e.empty(), "FafDevice: reading '", path, "' at ", off, " (", n, " bytes) failed: ", e);
 }
 
-double mem_available_gib() {
-    std::ifstream f("/proc/meminfo");
-    FAF_CHECK(f.good(), "FafDevice: can't open /proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) != 0) continue;
-        long long kb = -1;
-        std::istringstream(line.substr(13)) >> kb;
-        FAF_CHECK(kb >= 0, "FafDevice: unparsable /proc/meminfo line '", line, "'");
-        return (double)kb / (1024.0 * 1024.0);
-    }
-    FAF_FAIL("FafDevice: no MemAvailable line in /proc/meminfo");
-}
-
 }  // namespace
 
-const char *weight_placement_name(WeightPlacement p) {
-    switch (p) {
-        case WeightPlacement::Device: return "device";
-        case WeightPlacement::HostExperts: return "host-experts";
-    }
-    return "?";
-}
-
-WeightPlacement parse_weight_placement(const std::string &v, const char *what) {
-    if (v == "device") return WeightPlacement::Device;
-    if (v == "host-experts") return WeightPlacement::HostExperts;
-    FAF_FAIL(what, " is '", v, "', expected device or host-experts");
-}
-
-bool is_host_expert_tensor(const std::string &name) {
-    return name.find("mlp.experts_gate_up") != std::string::npos || name.find("mlp.experts_down") != std::string::npos ||
-           name.find(".experts.w1") != std::string::npos || name.find(".experts.w2") != std::string::npos;
-}
-
-FafDevice::FafDevice(const std::string &path, int read_threads, WeightPlacement placement,
-                           double host_margin_gib)
-    : placement_(placement) {
+FafDevice::FafDevice(const std::string &path, int read_threads) {
     FAF_CHECK(read_threads >= 1 && read_threads <= 64, "FafDevice: read_threads = ", read_threads);
-    FAF_CHECK(placement == WeightPlacement::Device || placement == WeightPlacement::HostExperts,
-                "FafDevice: unknown placement ", (int)placement);
-    FAF_CHECK(std::isfinite(host_margin_gib) && host_margin_gib >= 0, "FafDevice: host_margin_gib = ",
-                host_margin_gib, ", expected a finite value >= 0");
     const auto t0 = std::chrono::steady_clock::now();
     file_ = std::make_unique<FafFile>(path);
     const uint64_t off = file_->data_offset(), n = file_->file_bytes() - off;
     FAF_CHECK(n > 0, "FafDevice: '", path, "' has an empty data region");
-
-    // Runs of consecutive tensors with one placement; a run owns the bytes up to the next run (padding included).
-    std::vector<std::pair<uint64_t, bool>> starts;  // tensor start, host
-    for (const FafTensor &t : file_->tensors()) {
-        FAF_CHECK(!t.components.empty(), "FafDevice: '", t.name, "' in '", path, "' has no components");
-        uint64_t s = UINT64_MAX;
-        for (const FafComponent &c : t.components) s = std::min(s, c.offset);
-        FAF_CHECK(s >= off && s < off + n, "FafDevice: '", t.name, "' starts at ", s, ", outside the data region [",
-                    off, ", ", off + n, ")");
-        starts.emplace_back(s, placement == WeightPlacement::HostExperts && is_host_expert_tensor(t.name));
-    }
-    std::sort(starts.begin(), starts.end());
-    for (const auto &[s, host] : starts) {
-        if (runs_.empty()) runs_.push_back({off, 0, 0, host});
-        else if (runs_.back().host != host) runs_.back().end = s, runs_.push_back({s, 0, 0, host});
-    }
-    if (runs_.empty()) runs_.push_back({off, 0, 0, false});
-    runs_.back().end = off + n;
-    // Each run at its region's next offset with the same remainder mod 4096 as its file offset.
-    constexpr uint64_t kA = 4096;
-    for (Run &r : runs_) {
-        FAF_CHECK(r.end > r.start, "FafDevice: empty run [", r.start, ", ", r.end, ") in '", path, "'");
-        uint64_t &cursor = r.host ? host_bytes_ : device_bytes_;
-        r.at = (cursor + kA - 1) / kA * kA + r.start % kA;
-        cursor = r.at + (r.end - r.start);
-    }
-    FAF_CHECK(placement == WeightPlacement::Device || host_bytes_ > 0, "FafDevice: host-experts placement, but '",
-                path, "' has no mlp.experts_gate_up / mlp.experts_down tensors");
-
-    if (device_bytes_ > 0) data_ = DeviceBuffer<uint8_t>((size_t)device_bytes_, "faf data region of '" + path + "'");
-    if (host_bytes_ > 0) {
-        const double need = (double)host_bytes_ / 1073741824.0, avail = mem_available_gib();
-        FAF_CHECK(avail - need >= host_margin_gib, "FafDevice: host-experts placement of '", path, "' needs ",
-                    need, " GiB pinned; MemAvailable is ", avail, " GiB, which would leave ", avail - need,
-                    " GiB, below the ", host_margin_gib, " GiB margin");
-        void *h = nullptr;
-        FAF_HIP_CHECK(hipHostMalloc(&h, (size_t)host_bytes_, hipHostMallocMapped | hipHostMallocNonCoherent),
-                        "FafDevice: pinned host region for the experts of '", path, "', ", host_bytes_, " bytes");
-        host_.reset(h);
-        void *d = nullptr;
-        FAF_HIP_CHECK(hipHostGetDevicePointer(&d, host_.get(), 0), "FafDevice: device pointer of the host region");
-        FAF_CHECK(d != nullptr, "FafDevice: hipHostGetDevicePointer returned null for the host region");
-        host_dev_ = static_cast<const uint8_t *>(d);
-    }
+    data_offset_ = off;
+    device_bytes_ = n;
+    data_ = DeviceBuffer<uint8_t>((size_t)device_bytes_, "faf data region of '" + path + "'");
 
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     FAF_CHECK(fd >= 0, "FafDevice: open '", path, "' failed: ", std::strerror(errno));
@@ -153,23 +70,15 @@ FafDevice::FafDevice(const std::string &path, int read_threads, WeightPlacement 
         }
         bool pending[2] = {false, false};
         int cur = 0;
-        for (const Run &r : runs_) {
-            const uint64_t len_run = r.end - r.start;
-            if (r.host) {
-                // Straight into the pinned region; no kernel reads it before the constructor returns.
-                pread_parallel(fd, static_cast<uint8_t *>(host_.get()) + r.at, (size_t)len_run, r.start, read_threads, path);
-                continue;
-            }
-            for (uint64_t at = 0; at < len_run; at += kStageBytes, cur ^= 1) {
-                const size_t len = (size_t)std::min<uint64_t>(kStageBytes, len_run - at);
-                // Gate: this staging buffer's previous copy must be complete before it's overwritten.
-                if (pending[cur]) FAF_HIP_CHECK(hipEventSynchronize(done[cur]), "FafDevice: staging gate");
-                pread_parallel(fd, stage[cur], len, r.start + at, read_threads, path);
-                FAF_HIP_CHECK(hipMemcpyAsync(data_.get() + r.at + at, stage[cur], len, hipMemcpyHostToDevice, stream),
-                                "FafDevice: copy at ", r.start + at, " (", len, " bytes)");
-                FAF_HIP_CHECK(hipEventRecord(done[cur], stream), "FafDevice: event record");
-                pending[cur] = true;
-            }
+        for (uint64_t at = 0; at < n; at += kStageBytes, cur ^= 1) {
+            const size_t len = (size_t)std::min<uint64_t>(kStageBytes, n - at);
+            // Gate: this staging buffer's previous copy must be complete before it's overwritten.
+            if (pending[cur]) FAF_HIP_CHECK(hipEventSynchronize(done[cur]), "FafDevice: staging gate");
+            pread_parallel(fd, stage[cur], len, off + at, read_threads, path);
+            FAF_HIP_CHECK(hipMemcpyAsync(data_.get() + at, stage[cur], len, hipMemcpyHostToDevice, stream),
+                            "FafDevice: copy at ", off + at, " (", len, " bytes)");
+            FAF_HIP_CHECK(hipEventRecord(done[cur], stream), "FafDevice: event record");
+            pending[cur] = true;
         }
         FAF_HIP_CHECK(hipStreamSynchronize(stream), "FafDevice: final sync");
     } catch (...) {
@@ -183,13 +92,9 @@ FafDevice::FafDevice(const std::string &path, int read_threads, WeightPlacement 
     }
     for (int i = 0; i < 2; ++i) (void)hipEventDestroy(done[i]), (void)hipHostFree(stage[i]);
     (void)hipStreamDestroy(stream);
-    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // the device / pinned copy is the one kept
+    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // the device copy is the one kept
     ::close(fd);
     load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-}
-
-void FafDevice::HostFree::operator()(void *p) const {
-    if (p) (void)hipHostFree(p);
 }
 
 const FafTensor &FafDevice::tensor(const std::string &name, FafEncoding enc,
@@ -204,15 +109,12 @@ const FafTensor &FafDevice::tensor(const std::string &name, FafEncoding enc,
 const void *FafDevice::ptr(const FafTensor &t, FafRole role) const {
     for (const FafComponent &c : t.components)
         if (c.role == role) {
-            // The run holding the component: the last one starting at or before it.
-            auto it = std::upper_bound(runs_.begin(), runs_.end(), c.offset,
-                                       [](uint64_t o, const Run &r) { return o < r.start; });
-            FAF_CHECK(it != runs_.begin(), "FafDevice: '", t.name, "' ", faf_role_name(role), " at ",
-                        c.offset, " is before the data region (", file_->data_offset(), ")");
-            const Run &r = *(it - 1);
-            FAF_CHECK(c.offset + c.bytes <= r.end, "FafDevice: '", t.name, "' ", faf_role_name(role), " [",
-                        c.offset, ", ", c.offset + c.bytes, ") crosses its run's end ", r.end);
-            return (r.host ? host_dev_ : data_.get()) + r.at + (c.offset - r.start);
+            FAF_CHECK(c.offset >= data_offset_, "FafDevice: '", t.name, "' ", faf_role_name(role), " at ",
+                        c.offset, " is before the data region (", data_offset_, ")");
+            FAF_CHECK(c.offset + c.bytes <= data_offset_ + device_bytes_, "FafDevice: '", t.name, "' ",
+                        faf_role_name(role), " [", c.offset, ", ", c.offset + c.bytes, ") crosses the data region end ",
+                        data_offset_ + device_bytes_);
+            return data_.get() + (c.offset - data_offset_);
         }
     FAF_CHECK(false, "FafDevice: '", t.name, "' has no ", faf_role_name(role), " component");
     return nullptr;

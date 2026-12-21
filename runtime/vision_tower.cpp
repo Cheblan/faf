@@ -53,7 +53,7 @@ VisionTower::VisionTower(const std::string &path, const FafFile &text_weights, k
     // Always the plain Device placement, whatever the text model asked for: HostExperts is a loader
     // contract about the expert stacks (it refuses a file that has none), and the tower has no experts -
     // 856 MiB of BF16 is a device region on every machine.
-    w_ = std::make_unique<FafDevice>(path, 8, WeightPlacement::Device);
+    w_ = std::make_unique<FafDevice>(path, 8);
     const FafFile &f = w_->file();
 
     // Dimensions from the tensor shapes: hidden and the pixel width from the patch embed, the MLP width

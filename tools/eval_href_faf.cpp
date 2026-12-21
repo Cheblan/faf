@@ -107,7 +107,7 @@ int main(int argc, char **argv) {
               << " ref_pos=" << positions << " seq=" << seq_len << " chunk=" << chunk_size
               << " kv=" << kv_str << " prec=" << prec_str << std::endl;
 
-    Qwen4ExpModel model(weights_path, ngram_path, kernels::Act::BF16, false, 8388608, 1.0f, WeightPlacement::Device);
+    Qwen4ExpModel model(weights_path, ngram_path, kernels::Act::BF16, false, 8388608, 1.0f);
     const int64_t V = model.dims().vocab;
     FAF_CHECK((int64_t)hdr.vocab == V, "Vocab mismatch: ref=", hdr.vocab, " model=", V);
 

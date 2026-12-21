@@ -102,7 +102,6 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 | `total-capacity` | `Int` | `0` to `16777216` | `1048576` | Global physical capacity ceiling across all slots (4 slots x 262,144 = 1,048,576 tokens). `0` = unconstrained by a global ceiling. |
 | `kv-cache` | `Text` | `q8`, `bf16` | `q8` | KV cache quantization format: `q8` (saves 50% DRAM vs BF16 with negligible perplexity difference) or `bf16`. |
 | `rope-yarn-factor` | `Number` | `1.0` to `8.0` | `1` | Context extension multiplier using YaRN: positions = 262,144 x factor. `1` uses trained RoPE without scaling. |
-| `placement` | `Text` | `device`, `host-experts` | `device` | Weight physical residency: `device` (unified GPU DRAM) or `host-experts` (MoE stacks pinned in host RAM for undersized GPUs; slow, development only). |
 
 ---
 

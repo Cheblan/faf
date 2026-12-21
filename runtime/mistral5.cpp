@@ -87,9 +87,9 @@ float meta_f32(const FafFile &f, const char *key) {
 }  // namespace
 
 Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allow_truncated,
-                             WeightPlacement placement, const std::string &vision_path)
+                             const std::string &vision_path)
     : act_(act) {
-    w_ = std::make_unique<FafDevice>(weights_path, 8, placement);
+    w_ = std::make_unique<FafDevice>(weights_path, 8);
     const FafFile &f = w_->file();
     FAF_CHECK(f.meta().count("arch") && f.meta("arch") == "mistral5", "Mistral5Model: expected arch='mistral5'");
     truncated_ = f.meta().count("truncated") && f.meta("truncated") == "1";

@@ -450,9 +450,6 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"think-nudge-wording", K::Text, 0, 0, "commit",
          "thinking nudge 1's text: commit (\"... commit to the most promising approach now\") or decide (\"... state my "
          "decision and the exact next command\")"},
-        {"placement", K::Text, 0, 0, "device",
-         "where the weights live: device, or host-experts (the expert stacks in pinned host RAM - for GPUs too small "
-         "for the model; slow, test machines only)"},
         {"thinking-cap", K::Int, 0, 1 << 20, "0",
          "a cap on thinking tokens for requests that set no budget of their own (0 = off); the thinking budget's stop "
          "closes the block and the model answers"},

@@ -72,7 +72,7 @@ struct Mistral5Dims {
 class Mistral5Model {
 public:
     Mistral5Model(const std::string &weights_path, kernels::Act act, bool allow_truncated = false,
-                  WeightPlacement placement = WeightPlacement::Device, const std::string &vision_path = "");
+                  const std::string &vision_path = "");
 
     const Mistral5Dims &dims() const { return dims_; }
     kernels::Act act() const { return act_; }

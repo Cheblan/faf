@@ -104,16 +104,14 @@ public:
     // ngram_cache_rows: the table's row cache (NgramTableRows; only a table file has one - another value with the
     // checkpoint directory is refused). yarn_factor: 1 = RoPE as trained (262,144 positions); > 1 = YaRN over
     // 262,144 * yarn_factor positions (kernels/rope.hpp rope_yarn) - every RoPE user (attention q/k, the QSA indexer,
-    // MTP) then rotates with the YaRN table, so caches made under another factor don't match. placement: where the
-    // weights live (runtime/faf_loader.hpp; HostExperts is for test / bench tools, never the server).
+    // MTP) then rotates with the YaRN table, so caches made under another factor don't match.
     // vision: a vision.faf (the tower file the converter's --vision pass writes) to load the image tower
     // behind, empty (the default, the served config) = no tower - nothing loaded, Qwen4MoeSession::forward's
     // image overload refuses. Its source_fingerprint must match the text weights' (the same side-file rule the
     // n-gram table follows), so both come from the same checkpoint.
     Qwen4MoeModel(const std::string &weights, const std::string &ngram, kernels::Act act,
                   bool allow_truncated = false, int64_t ngram_cache_rows = NgramTableRows::kDefaultCacheRows,
-                  float yarn_factor = 1.0f, WeightPlacement placement = WeightPlacement::Device,
-                  const std::string &vision = "", bool ngram_in_ram = false);
+                  float yarn_factor = 1.0f, const std::string &vision = "", bool ngram_in_ram = false);
     const Qwen4MoeDims &dims() const { return dims_; }
     kernels::Act act() const { return act_; }
     const FafDevice &weights() const { return *w_; }
