@@ -360,16 +360,16 @@ struct WmmaWCodes {
 
 // BF16 weight tile (a BF16 weight matrix [N, K], e.g. the router), fetch / stage as WmmaWCodes: BN rows (row_base +
 // i, i < rows_valid; the rest zero) x kWmmaKC from k0 into LDS [BN][kWmmaLd] unchanged.
-template <int BN>
+template <int BN, int NT = kWmmaThreads>
 struct WmmaWBf16 {
-    static constexpr int kSegs = kWmmaKC / 8, kLoads = BN * kSegs / kWmmaThreads;
-    static_assert(BN * kSegs % kWmmaThreads == 0, "whole loads per thread");
+    static constexpr int kSegs = kWmmaKC / 8, kLoads = BN * kSegs / NT;
+    static_assert(BN * kSegs % NT == 0, "whole loads per thread");
     uint4 v[kLoads];
 
     __device__ void fetch(const uint16_t *w, int64_t row_base, int rows_valid, int64_t K, int64_t k0) {
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
-            const int l = (int)threadIdx.x + i * kWmmaThreads, r = l / kSegs;
+            const int l = (int)threadIdx.x + i * NT, r = l / kSegs;
             v[i] = r < rows_valid ? *reinterpret_cast<const uint4 *>(w + (row_base + r) * K + k0 + (l % kSegs) * 8)
                                   : make_uint4(0, 0, 0, 0);
         }
@@ -377,7 +377,7 @@ struct WmmaWBf16 {
     __device__ void stage(uint16_t *lds) const {
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
-            const int l = (int)threadIdx.x + i * kWmmaThreads;
+            const int l = (int)threadIdx.x + i * NT;
             *reinterpret_cast<uint4 *>(lds + (l / kSegs) * kWmmaLd + (l % kSegs) * 8) = v[i];
         }
     }

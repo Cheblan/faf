@@ -21,6 +21,7 @@ template <> __device__ inline void store_f32<float>(float *p, float v) { *p = v;
 template <> __device__ inline void store_f32<uint16_t>(uint16_t *p, float v) { *p = f32_to_bf16_bits(v); }
 
 constexpr int kThreads = 256;
+constexpr int kGemmThreads = 512;
 
 // ---------------------------------------------------------------- layernorm
 // One block per row; FP32 stats (block reduce), write back after the reads of the row are done.
@@ -159,26 +160,30 @@ __global__ void __launch_bounds__(kThreads) linear_bias_kernel(const T *x, const
 // extra rounding, FP32 accumulation. Rows past M / N and K past the end are zero-filled; the host requires
 // K % 16 == 0 (every tower K is) and 16-byte aligned x / w, so a 16-wide K run is all in or all out. The bias is
 // added to the FP32 accumulator before the one rounding, as in linear_bias_kernel.
-constexpr int kGemmBM = 64, kGemmBN = 128, kGemmBK = 64, kGemmLd = kGemmBK + 8;
+constexpr int kGemmBM = 128, kGemmBN = 128, kGemmBK = 64, kGemmLd = kGemmBK + 8;
+// 16 waves (4x4) per 128x128 block: same 32x32 register blocking per wave as the old 64x128/8-wave
+// shape, but the weight tile is read M/128 times instead of M/64 - the DiT GEMMs re-read w from DRAM
+// once per M block, and at M=27280 that re-read (8 GB per qkv call) was the bandwidth wall.
 
-__global__ void __launch_bounds__(kThreads) linear_bias_wmma_kernel(const uint16_t *x, const uint16_t *w,
+template <int kBM, int kNT>
+__global__ void __launch_bounds__(kNT) linear_bias_wmma_kernel(const uint16_t *x, const uint16_t *w,
                                                                    const uint16_t *bias, uint16_t *y, int64_t M,
                                                                    int64_t N, int64_t K) {
-    __shared__ __attribute__((aligned(16))) uint16_t xs[kGemmBM * kWmmaLd];
+    __shared__ __attribute__((aligned(16))) uint16_t xs[kBM * kWmmaLd];
     __shared__ __attribute__((aligned(16))) uint16_t ws[kGemmBN * kWmmaLd];
-    __shared__ int64_t xoff[kGemmBM];
+    __shared__ int64_t xoff[kBM];
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int wm = wave / 4, wn = wave % 4;  // wave's 32 x 32 sub-tile
-    const int64_t m0 = (int64_t)blockIdx.y * kGemmBM, n0 = (int64_t)blockIdx.x * kGemmBN;
-    const int rows_x = (int)min<int64_t>(kGemmBM, M - m0), rows_w = (int)min<int64_t>(kGemmBN, N - n0);
-    if (threadIdx.x < kGemmBM) xoff[threadIdx.x] = (m0 + threadIdx.x) * K;
+    const int64_t m0 = (int64_t)blockIdx.y * kBM, n0 = (int64_t)blockIdx.x * kGemmBN;
+    const int rows_x = (int)min<int64_t>(kBM, M - m0), rows_w = (int)min<int64_t>(kGemmBN, N - n0);
+    if (threadIdx.x < kBM) xoff[threadIdx.x] = (m0 + threadIdx.x) * K;
     wmma_f32x8 acc[2][2] = {};
     __syncthreads();
     // Software pipeline: fetch the next K slice while the matrix units consume the staged one (the
     // linear_bf16w_wmma_kernel scheme). The sync-stage version of this kernel measured 1.57x slower
     // at M=27280 K=3072 (bench_dit_gemm: 25.5 ms vs 16.3 ms) - the DiT's qkv/o GEMMs are that shape.
-    WmmaXTile<uint16_t, kGemmBM, 64, false> xt;
-    WmmaWBf16<kGemmBN> wt;
+    WmmaXTile<uint16_t, kBM, 64, false, kNT> xt;
+    WmmaWBf16<kGemmBN, kNT> wt;
     xt.fetch(x, xoff, rows_x, 0);
     wt.fetch(w, n0, rows_w, K, 0);
     for (int64_t k0 = 0; k0 < K; k0 += kWmmaKC) {
@@ -210,7 +215,7 @@ __global__ void __launch_bounds__(kThreads) linear_bias_wmma_kernel(const uint16
 // Sync-stage variant of the WMMA linear+bias: wins at long K (ffn_dn, K=14336: 228.6 ms vs 269.8 ms
 // pipelined at M=27280) where the prefetch machinery costs more than it hides; the pipelined kernel
 // wins at the K=3072 projection shapes (16.3 ms vs 25.5 ms). The wrapper below picks per shape.
-__global__ void __launch_bounds__(kThreads) linear_bias_wmma_sync_kernel(const uint16_t *x, const uint16_t *w,
+__global__ void __launch_bounds__(kGemmThreads) linear_bias_wmma_sync_kernel(const uint16_t *x, const uint16_t *w,
                                                                         const uint16_t *bias, uint16_t *y, int64_t M,
                                                                         int64_t N, int64_t K) {
     __shared__ __attribute__((aligned(16))) uint16_t xs[kGemmBM * kGemmLd];
@@ -782,13 +787,27 @@ void vision_linear_bias(const void *x, const uint16_t *w, const void *bias, void
                     ": BF16 needs 16-byte aligned x and w, got x = ", x, ", w = ", static_cast<const void *>(w));
         STRIX_CHECK((N + kGemmBN - 1) / kGemmBN <= INT32_MAX && (M + kGemmBM - 1) / kGemmBM <= 65535, fn,
                     ": grid too large for M = ", M, ", N = ", N);
+        if (getenv("FAF_GEMM_TRACE"))
+            fprintf(stderr, "[gemm-trace] M=%ld N=%ld K=%ld wide=%d\n", (long)M, (long)N, (long)K,
+                    (int)(N * K >= (1 << 24)));
         const dim3 grid((unsigned)((N + kGemmBN - 1) / kGemmBN), (unsigned)((M + kGemmBM - 1) / kGemmBM));
-        if (K > 8192)
-            linear_bias_wmma_sync_kernel<<<grid, kThreads, 0, stream>>>((const uint16_t *)x, w,
+        // Tile pick (bench_dit_gemm A/B at M=27280): the 128-row block halves the weight re-read
+        // (w traffic = M/BM * w), which dominates once N*K is large (ffn_up 183.7->94.3 ms,
+        // ffn_dn 207.9->170.7 ms); at N*K=9.4M (qkv/o) the 64-row block's 2-blocks-per-CU
+        // occupancy wins (16.3 vs 17.2 ms). K>8192 (sync kernel) always takes the 128-row tile.
+        // The sync kernel zero-fills short K runs; the pipelined one stages whole 64-wide slices, so
+        // K % 64 != 0 would read past the last K run (latent OOB since the pipelined kernel landed -
+        // qwen's K=2592 VAE projections hit it; the old heap layout happened to keep it mapped).
+        if (K > 8192 || K % 64 != 0)
+            linear_bias_wmma_sync_kernel<<<grid, kGemmThreads, 0, stream>>>((const uint16_t *)x, w,
                                                                        (const uint16_t *)bias, (uint16_t *)y, M, N, K);
+        else if (N * K >= (1 << 24))
+            linear_bias_wmma_kernel<128, kGemmThreads>
+                <<<grid, kGemmThreads, 0, stream>>>((const uint16_t *)x, w, (const uint16_t *)bias, (uint16_t *)y, M, N, K);
         else
-            linear_bias_wmma_kernel<<<grid, kThreads, 0, stream>>>((const uint16_t *)x, w, (const uint16_t *)bias,
-                                                                  (uint16_t *)y, M, N, K);
+            linear_bias_wmma_kernel<64, 256>
+                <<<dim3((unsigned)((N + kGemmBN - 1) / kGemmBN), (unsigned)((M + 63) / 64)), 256, 0, stream>>>(
+                    (const uint16_t *)x, w, (const uint16_t *)bias, (uint16_t *)y, M, N, K);
     }
     STRIX_HIP_CHECK_LAUNCH(fn, " M=", M, " N=", N, " K=", K, " ", act_name(act));
 }
