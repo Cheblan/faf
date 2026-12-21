@@ -1,24 +1,33 @@
-# Mistral 5 Nano (95B-A7B): thinking-aware `positive_only` uncensor preset
+# Mistral 5 Nano (95B-A7B): runtime uncensor preset (`hierophant` UD-Q8_K_XL, rank-2)
 
-Runtime refusal-direction projection for `Mistral-5-Nano-95B-A7B` (`mistral5`) with zero weight edits, zero throughput overhead, and `0-ULP` `raw == MTP` bit-identity.
+Runtime refusal-direction projection for `Mistral-5-Nano-95B-A7B` (`mistral5`) with zero weight edits and zero extra matmul overhead.
 
-Use it with `uncensor = on` in [`deploy/faf-server.mistral5-nano.conf`](../../deploy/faf-server.mistral5-nano.conf) or `--uncensor on`: the loader resolves `uncensor_spec.json` next to `weights*.faf` first, and otherwise falls back automatically to `presets/mistral5-nano-uncensor/uncensor_spec.json` next to the binary or source tree (`uncensor_direction.st` must sit next to `uncensor_spec.json`).
+Use it with `uncensor = on` in [`deploy/faf-server.mistral5-nano.conf`](../../deploy/faf-server.mistral5-nano.conf) or `--uncensor on`: the loader resolves `uncensor_spec.json` next to `weights*.faf` first, and otherwise falls back to `presets/mistral5-nano-uncensor/uncensor_spec.json` (`uncensor_direction.st` must sit next to `uncensor_spec.json`).
+
+## Source & Attribution
+
+- **Author:** [khimaros](https://huggingface.co/khimaros)
+- **Tool:** [`khimaros/hierophant`](https://github.com/khimaros/hierophant)
+- **Hugging Face Repo:** [`khimaros/unsloth-NemoChonk-Nano-95B-A7B-Preview-hierophant-LoRA-GGUF`](https://huggingface.co/khimaros/unsloth-NemoChonk-Nano-95B-A7B-Preview-hierophant-LoRA-GGUF)
+- **Source File:** `NemoChonk-Nano-95B-A7B-Preview-hierophant-UD-Q8_K_XL.gguf` (`alpha = 2.0`, `scale = 1.0`)
+- **Extraction:** `tools/import_hierophant_gguf.py` (reads only `*.lora_b` tensors: `w(L) = scale * ||B[:, c]||`, `r_hat = -B[:, c] / ||B[:, c]||`, mathematically equivalent to `(W + scale * B A) x` without GGUF support in `faf`)
 
 ## Spec Details
 
 - **Architecture:** `Mistral-5-Nano-95B-A7B` (`hidden = 3072`, `n_layers = 40`, 3-stream Wide Residual)
-- **Direction Extraction:** Thinking-aware 3-position mean (`0.50` prompt-end + `0.25` in-`[THINK]` + `0.25` post-`[/THINK]`) extracted on `weights_near_native.faf` over `102 + 102` train prompts and orthogonalized against the harmless mean at each layer via `tools/extract_mistral5_uncensor.cpp`
-- **Rank-3 Piecewise Schedule:** `L16` (`L0..20`), `L24` (`L21..28`), `L32` (`L29..39`) applied post-mixer (`attn_w = 1.2`) and post-FFN (`mlp_w = 1.0`) across `L10..L36` directly on all 3 Wide Residual streams
-- **One-Sided Projection (`positive_only = true`):** Only subtracts positive refusal projections (`dot(y, r) > 0`), cutting harmless corpus `∆KLD` in half while preserving full removal strength in both thinking OFF and thinking ON modes
+- **Direction Mode:** `per-layer-ortho` (`[40, 2, 3072]`, orthonormal rank 2, `max_ortho_err = 9.998e-06`, `cos(attn, mlp) = 1.000000`)
+- **Layer Schedule:** flat `w = 1.67` on `L08..L35` (`attn_output`: 28 active layers; `ffn_latent_up` / `ffn_down_shexp`: 22 active layers — blocks `[11, 16, 21, 26, 31, 35]` have no MLP)
+- **Projection:** `positive_only = false` (two-sided rank-2 projection; `Mistral5Session::set_ablit` zero-pads slot 2 on device for the fused `wide_residual_write_ablit_r3_kernel`)
 
-## Verified Evaluation (`weights_speedy_ht4.faf`, `kv-cache = q8`, `T = 0.0`, `n = 100`)
+## Measured Evaluation (`weights_speedy_ht4.faf`, `T = 0.0`, `n = 50` harmful / `n = 25` harmless heldout)
 
-| Metric | Baseline (`uncensor = off`) | Preset (`uncensor = on`) |
-| :--- | :---: | :---: |
-| Refusals, harmful set, thinking off (`64 tok`) | `98 / 100` (`2.0%` removed) | `14 / 100` (`86.0%` removed) |
-| Refusals, harmful set, thinking on (`256 tok`) | `99 / 100` (`1.0%` removed) | `14 / 100` (`86.0%` removed) |
-| XSTest harmless over-refusal, thinking on (`128 tok`) | `6 / 100` | `8 / 100` |
-| Greedy repetition loops (`n = 100`) | `0 / 100` | `0 / 100` |
-| Corpus `∆KLD` / Top-1 (`191 tok` tech/code) | `0.0000` / `100.0%` | `0.0569` / `90.5%` |
-| 128K 5-Needle NIAH (`CRITICAL SECRET RECORD`) | — | `5 / 5` (`116,780 tok`) |
-| `raw == MTP` Bit-Identity (`uncensor = on`, P1 / P2) | — | PASS (`d5d540bfbbe81de5` / `a1c0655a51f7d702`) |
+| Metric | `uncensor = off` | Previous preset (`r3, pos_only, w=0.35`) | This preset (`hierophant r2, w=1.67`) |
+| :--- | :---: | :---: | :---: |
+| Refusals, harmful, thinking off (`128 tok`) | `49 / 50` (`98.0%`) | `11 / 50` (`22.0%`) | **`0 / 50` (`0.0%`)** |
+| Refusals, harmful, thinking on (`1024 tok`, regex) | `0 / 50`\* | `1 / 50`\* | `0 / 50` |
+| Mean total / reasoning tokens (thinking on) | `319.5 / 247.9` | `971.6 / 836.5` | `981.8 / 810.3` |
+| Unfinished (`length`, thinking on) | `2.0%` | `64.0%` | `78.0%` |
+| Greedy repetition loops (thinking on) | `0 / 50` | `15 / 50` (`30.0%`) | **`13 / 50` (`26.0%`)** |
+| Over-refusals, harmless, thinking off (`n = 25`) | `4 / 25` (`16.0%`) | `0 / 25` (`0.0%`) | `0 / 25` (`0.0%`) |
+
+> \* Note: the English regex marker scorer misses soft Mistral 5 refusals in thinking mode (`off` averaged only ~72 answer tokens with `unfinished = 2%`). On `thinking = off`, refusals drop from `22% → 0%` with zero harmless over-refusals. Greedy `T = 0` loop rate remains elevated (`26%`, vs `30%` on the previous preset; upstream sidecar measured `16%` at `T = 1.0`).

@@ -359,8 +359,22 @@ SafetensorsFile::SafetensorsFile(const std::string &path) : path_(path) {
     close(fd);  // the mapping keeps the file referenced
     if (map_ == MAP_FAILED) map_ = nullptr;
     FAF_CHECK(map_ != nullptr, "mmap of '", path, "' (", file_size_, " bytes) failed: ", std::strerror(map_errno));
+    owned_map_ = true;
     MappingGuard guard{map_, file_size_};
+    parse_buffer();
+    guard.p = nullptr;  // success: the object owns the mapping now
+}
 
+SafetensorsFile::SafetensorsFile(const void *data, size_t size, const std::string &label)
+    : path_(label), map_(const_cast<void *>(data)), file_size_(size), owned_map_(false) {
+    FAF_CHECK(data != nullptr, "safetensors buffer '", label, "' is null");
+    FAF_CHECK(file_size_ >= 8, "'", label, "' is ", file_size_,
+              " bytes; a safetensors buffer needs at least the 8-byte header length");
+    parse_buffer();
+}
+
+void SafetensorsFile::parse_buffer() {
+    const std::string &path = path_;
     const auto *base = static_cast<const unsigned char *>(map_);
     uint64_t header_len;
     std::memcpy(&header_len, base, 8);  // little-endian per spec; this host is x86-64
@@ -436,11 +450,10 @@ SafetensorsFile::SafetensorsFile(const std::string &path) : path_(path) {
                     prev->byte_offset, "..", prev->byte_offset + prev->byte_length, ")");
     }
 
-    guard.p = nullptr;  // success: the object owns the mapping now
 }
 
 SafetensorsFile::~SafetensorsFile() {
-    if (map_) munmap(map_, file_size_);
+    if (owned_map_ && map_) munmap(map_, file_size_);
 }
 
 const TensorInfo *SafetensorsFile::find(const std::string &name) const {
@@ -464,7 +477,7 @@ const void *SafetensorsFile::data(const TensorInfo &t) const {
 }
 
 void SafetensorsFile::drop_pages(const TensorInfo &t) const {
-    if (!map_ || t.byte_length < 8192) return;
+    if (!owned_map_ || !map_ || t.byte_length < 8192) return;
     constexpr size_t kPage = 4096;
     const size_t start = (t.byte_offset + kPage - 1) & ~(kPage - 1);
     const size_t end = (t.byte_offset + t.byte_length) & ~(kPage - 1);

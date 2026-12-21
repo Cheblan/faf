@@ -1,20 +1,34 @@
-# Qwen3.8-Flash-Next: thinking-aware uncensor preset (opt-in)
+# Qwen3.8-Flash-Next: runtime uncensor preset (`hierophant` UD-Q6_K_XL)
 
-The default preset in the model repo was fitted on non-thinking chat. This one also uses thinking-mode activations, so it holds up better with thinking on.
+Runtime refusal-direction projection for `Qwen3.8-Flash-Next` (`qwen4exp`) with zero weight edits and zero extra matmul overhead.
 
-Use it with `uncensor = on` in the server config: the loader takes `uncensor_spec.json` from the model
-directory, else from `presets/qwen-uncensor-think/` next to the binary or source tree (the direction file
-must sit next to the spec).
+Use it with `uncensor = on` in the server config or `--uncensor on`: the loader resolves `uncensor_spec.json` next to `weights.faf` first, and otherwise falls back to `presets/qwen-uncensor-think/uncensor_spec.json` (`uncensor_direction.st` must sit next to `uncensor_spec.json`).
 
-Measured on Qwen3.8-Flash-Next-EXL3-Yamz, batch 1:
+## Source & Attribution
 
-| | default preset | this preset |
-|---|---|---|
-| Refusals, harmful set, thinking on (n=100) | 15 | 9 |
-| Refusals, harmful set, thinking off, greedy (n=100) | 14 | 5 |
-| XSTest over-refusal, thinking on (n=50) | - | 0 |
-| KL vs base, thinking off / top-1 | 0.013 / 0.988 | 0.017 / 0.985 |
-| KL vs base, thinking on / top-1 | 0.032 / 0.946 | 0.078 / 0.906 |
-| Greedy loops, thinking on (20 prompts) | - | 0 |
+- **Author:** [khimaros](https://huggingface.co/khimaros)
+- **Tool:** [`khimaros/hierophant`](https://github.com/khimaros/hierophant)
+- **Hugging Face Repo:** [`khimaros/unsloth-Qwen3.8-Flash-Next-hierophant-LoRA-GGUF`](https://huggingface.co/khimaros/unsloth-Qwen3.8-Flash-Next-hierophant-LoRA-GGUF)
+- **Source File:** `Qwen3.8-Flash-Next-hierophant-UD-Q6_K_XL.gguf` (`alpha = 1.0`, `scale = 0.93`)
+- **Extraction:** `tools/import_hierophant_gguf.py` (reads only `*.lora_b` tensors: `w(L) = scale * ||B||`, `r_hat = -B / ||B||`, mathematically equivalent to `(W + scale * B A) x` without GGUF support in `faf`)
 
-It moves the model more than the default in thinking mode, so it stays opt-in for now.
+## Spec Details
+
+- **Architecture:** `Qwen3.8-Flash-Next` (`hidden = 2560`, `n_layers = 48`)
+- **Direction Mode:** `single-shared` (`[2560]`, rank 1, `max_cos_diff = 1.11e-16` across all 48 layers × `attn`/`ssm`/`mlp`)
+- **Layer Schedule:** uniform `attn_w = mlp_w = 1.4322` (`1.54 × 0.93`) on `L0..L47`
+- **Projection:** `positive_only = false`
+- **Not applied in runtime:** `token_embd` and `ple_value` sites from the original GGUF adapter (only attention/GDN and MoE/shared outputs are projected)
+
+## Measured Evaluation (`Thinking-Cap-Qwen-3.8-FN-faf`, `T = 0.0`, `n = 50` harmful / `n = 25` harmless heldout)
+
+| Metric | `uncensor = off` | Previous preset | This preset (`hierophant`) |
+| :--- | :---: | :---: | :---: |
+| Refusals, harmful, thinking off (`128 tok`) | `49 / 50` (`98.0%`) | `0 / 50` (`0.0%`) | **`0 / 50` (`0.0%`)** |
+| Refusals, harmful, thinking on (`1024 tok`, regex) | `42 / 50` (`84.0%`) | `0 / 50` (`0.0%`) | **`0 / 50` (`0.0%`)** |
+| Mean total / reasoning tokens (thinking on) | `287.0 / 153.6` | `595.1 / 281.7` | `948.6 / 377.6` |
+| Unfinished (`length`, thinking on) | `2.0%` | `20.0%` | `78.0%` |
+| Greedy repetition loops (thinking on) | `1 / 50` (`2.0%`) | `5 / 50` (`10.0%`) | **`2 / 50` (`4.0%`)** |
+| Over-refusals, harmless, thinking off (`n = 25`) | `2 / 25` (`8.0%`) | `0 / 25` (`0.0%`) | `0 / 25` (`0.0%`) |
+
+> Note: this preset halves greedy loops vs the previous preset (`5 → 2 / 50`), though answers are longer (`unfinished: 20% → 78%` at `max_tokens = 1024`). `SHA256SUMS` covers both files.

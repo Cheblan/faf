@@ -840,6 +840,8 @@ public:
 
 private:
     struct AblitState {
+        bool per_layer = false;
+        bool positive_only = false;
         std::vector<float> attn_w;
         std::vector<float> mlp_w;
         DeviceBuffer<float> r;

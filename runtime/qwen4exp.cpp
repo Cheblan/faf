@@ -2782,8 +2782,11 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             show(L + "attn_core", core_.get(), D.hq * D.hd, pt);
             lin(core_.get(), l.o_proj, y_.get(), T, act);
         }
-        if (ablit_ && ablit_->attn_w[(size_t)i] != 0.0f)
-            kernels::ablit_project(y_.get(), ablit_->r.get(), ablit_->attn_w[(size_t)i], T, D.d, act, stream_);
+        if (ablit_ && ablit_->attn_w[(size_t)i] != 0.0f) {
+            const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? i * D.d : 0);
+            kernels::ablit_project(y_.get(), r_ptr, ablit_->attn_w[(size_t)i], T, D.d, act, stream_,
+                                   ablit_->positive_only);
+        }
         show(L + "mixer", y_.get(), D.d, pt);
         uint32_t *const l_router_err = router_err_.get() + (size_t)i * 3;
         uint32_t *const l_expert_err = expert_err_.get() + (size_t)i * 3;
@@ -2939,8 +2942,10 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             if (sep && !fold_shared)
                 kernels::moe_shared_add(y_.get(), sh_y_.get(), router_logits_.get() + D.experts, D.experts + 1, T,
                                         D.d, (uint32_t)D.experts, act, l_router_err, stream_);
-            if (mlp_w != 0.0f)
-                kernels::ablit_project(y_.get(), ablit_->r.get(), mlp_w, T, D.d, act, stream_);
+            if (mlp_w != 0.0f) {
+                const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? i * D.d : 0);
+                kernels::ablit_project(y_.get(), r_ptr, mlp_w, T, D.d, act, stream_, ablit_->positive_only);
+            }
             show(L + "moe", y_.get(), D.d, pt);
             inv_ready = inject_y();
         }
@@ -3600,23 +3605,23 @@ void Qwen4ExpSession::keep_verify_prefix_seq(Qwen4ExpSeqState &sq, int64_t rows)
 
 void Qwen4ExpSession::set_ablit(const AblitSpec &spec) {
     const Qwen4ExpDims &D = m_.dims();
-    FAF_CHECK(!spec.per_layer && spec.rank == 1,
-              "Qwen4ExpSession::set_ablit: only rank-1 shared direction is supported (got per_layer=",
-              spec.per_layer ? "true" : "false", ", rank=", spec.rank, ")");
-    FAF_CHECK(!spec.positive_only,
-              "Qwen4ExpSession::set_ablit: positive_only=true is not supported on qwen4exp");
+    FAF_CHECK(spec.rank == 1, "Qwen4ExpSession::set_ablit: only rank-1 direction is supported (got rank=", spec.rank,
+              ")");
     FAF_CHECK(spec.hidden == D.d, "Qwen4ExpSession::set_ablit: spec hidden ", spec.hidden,
                 " != model hidden ", D.d);
-    FAF_CHECK((int64_t)spec.r.size() == D.d, "Qwen4ExpSession::set_ablit: direction length ", spec.r.size(),
-                " != model hidden ", D.d);
+    const int64_t expected_r = (spec.per_layer ? D.layers : 1) * D.d;
+    FAF_CHECK((int64_t)spec.r.size() == expected_r, "Qwen4ExpSession::set_ablit: direction length ", spec.r.size(),
+                " != expected ", expected_r);
     FAF_CHECK((int64_t)spec.attn_w.size() == D.layers && (int64_t)spec.mlp_w.size() == D.layers,
                 "Qwen4ExpSession::set_ablit: spec layer weights (", spec.attn_w.size(), "/", spec.mlp_w.size(),
                 ") must equal model layers (", D.layers, ")");
     AblitState st_ablit;
+    st_ablit.per_layer = spec.per_layer;
+    st_ablit.positive_only = spec.positive_only;
     st_ablit.attn_w = spec.attn_w;
     st_ablit.mlp_w = spec.mlp_w;
-    st_ablit.r = DeviceBuffer<float>((size_t)D.d, "ablit refusal direction");
-    FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), (size_t)D.d * sizeof(float), hipMemcpyHostToDevice),
+    st_ablit.r = DeviceBuffer<float>((size_t)expected_r, "ablit refusal direction");
+    FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), (size_t)expected_r * sizeof(float), hipMemcpyHostToDevice),
                     "Qwen4ExpSession::set_ablit: upload direction");
     ablit_ = std::move(st_ablit);
 }

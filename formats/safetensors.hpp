@@ -36,6 +36,8 @@ struct TensorInfo {
 class SafetensorsFile {
 public:
     explicit SafetensorsFile(const std::string &path);
+    // Read from an existing in-memory buffer (caller must keep it alive for this object's lifetime).
+    SafetensorsFile(const void *data, size_t size, const std::string &label);
     ~SafetensorsFile();
     SafetensorsFile(const SafetensorsFile &) = delete;
     SafetensorsFile &operator=(const SafetensorsFile &) = delete;
@@ -51,10 +53,12 @@ public:
     const std::string &path() const { return path_; }
 
 private:
+    void parse_buffer();
     std::string path_;
     void *map_ = nullptr;
     size_t file_size_ = 0;
     size_t data_start_ = 0;  // first byte after the header
+    bool owned_map_ = false;
     std::vector<TensorInfo> tensors_;
 };
 

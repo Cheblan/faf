@@ -297,8 +297,38 @@ target_include_directories(faf_webp SYSTEM PUBLIC "${CMAKE_SOURCE_DIR}/third_par
 set_target_properties(faf_webp PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 target_compile_options(faf_webp PRIVATE -O2 -w)  # third-party code kept unmodified, warnings included
 
+# Embedded uncensor presets (single source of truth stays in presets/).
+set(FAF_BUILTIN_ABLIT_PRESETS
+    qwen-uncensor-think
+    qwen4-35b-a3b-uncensor
+    mistral5-nano-uncensor
+)
+set(FAF_BUILTIN_ABLIT_DEPS "${CMAKE_SOURCE_DIR}/tools/embed_presets.py")
+foreach(_p ${FAF_BUILTIN_ABLIT_PRESETS})
+    list(APPEND FAF_BUILTIN_ABLIT_DEPS
+        "${CMAKE_SOURCE_DIR}/presets/${_p}/uncensor_spec.json"
+        "${CMAKE_SOURCE_DIR}/presets/${_p}/uncensor_direction.st"
+    )
+endforeach()
+set(FAF_BUILTIN_ABLIT_CPP "${CMAKE_BINARY_DIR}/generated/builtin_ablit_presets.cpp")
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_custom_command(
+    OUTPUT "${FAF_BUILTIN_ABLIT_CPP}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/embed_presets.py"
+            --presets-dir "${CMAKE_SOURCE_DIR}/presets"
+            --out "${FAF_BUILTIN_ABLIT_CPP}"
+            ${FAF_BUILTIN_ABLIT_PRESETS}
+    DEPENDS ${FAF_BUILTIN_ABLIT_DEPS}
+    COMMENT "Embedding built-in uncensor presets"
+    VERBATIM
+)
+
 # The server on the real model (HIP runtime via faf_model).
-add_library(faf_serve_model STATIC serve/qwen_session_backend.cpp serve/mistral5_backend.cpp)
+add_library(faf_serve_model STATIC
+    serve/qwen_session_backend.cpp
+    serve/mistral5_backend.cpp
+    "${FAF_BUILTIN_ABLIT_CPP}"
+)
 target_link_libraries(faf_serve_model PUBLIC faf_serve faf_model)
 
 

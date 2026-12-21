@@ -457,6 +457,24 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
     return out;
 }
 
+std::optional<AblitSpec> load_startup_ablit_spec(const ServerSettings &settings, const std::string &preset_name,
+                                                  std::string &out_label) {
+    const bool use_uncensor = settings.on("uncensor");
+    const std::string spec_opt = settings.text("uncensor-spec");
+    if (!use_uncensor) {
+        FAF_CHECK(spec_opt == "builtin",
+                  "faf-server: uncensor = off, but uncensor-spec = '", spec_opt,
+                  "' (set uncensor = on or leave uncensor-spec = builtin)");
+        return std::nullopt;
+    }
+    if (spec_opt == "builtin") {
+        out_label = "builtin:" + preset_name;
+        return load_builtin_ablit_spec(preset_name);
+    }
+    out_label = spec_opt;
+    return load_ablit_spec(spec_opt);
+}
+
 template <typename ModelT, typename BackendT, int64_t GroupedMinTokens>
 int run_with_arch(const ServerSettings &settings, const std::string &weights, const std::string &ngram,
                   const std::string &tokenizer) {
@@ -541,22 +559,17 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
-    // Uncensor spec (uncensor = on): resolve and validate before the weight load so a missing/corrupt spec fails fast.
+    // Uncensor spec (uncensor = on): load built-in embedded preset or explicit file before loading weights.
     const bool use_uncensor = settings.on("uncensor");
     const std::string uncensor_preset =
         std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
-    const std::string uncensor_spec_path =
-        use_uncensor ? resolve_ablit_spec_path(weights, uncensor_preset) : std::string();
+    std::string uncensor_spec_path;
     const std::optional<AblitSpec> ablit_spec =
-        use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
+        load_startup_ablit_spec(settings, uncensor_preset, uncensor_spec_path);
     if (ablit_spec) {
-        FAF_CHECK(!ablit_spec->per_layer && ablit_spec->rank == 1,
-                  "faf-server: uncensor = on on qwen only supports rank-1 shared direction (got per_layer=",
-                  ablit_spec->per_layer ? "true" : "false", ", rank=", ablit_spec->rank, ") in '",
-                  uncensor_spec_path, "'");
-        FAF_CHECK(!ablit_spec->positive_only,
-                  "faf-server: uncensor = on with positive_only=true is not supported on qwen (in '",
-                  uncensor_spec_path, "')");
+        FAF_CHECK(ablit_spec->rank == 1,
+                  "faf-server: uncensor = on on qwen only supports rank-1 direction (got rank=", ablit_spec->rank,
+                  ") in '", uncensor_spec_path, "'");
     }
 
     // LM-head LoRA (lm-head-lora; off = none): read and checked before the weight load too - a wrong path or an
@@ -1110,10 +1123,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
     const bool use_uncensor = settings.on("uncensor");
-    const std::string uncensor_spec_path =
-        use_uncensor ? resolve_ablit_spec_path(weights, "mistral5-nano-uncensor") : std::string();
+    std::string uncensor_spec_path;
     const std::optional<AblitSpec> ablit_spec =
-        use_uncensor ? std::optional<AblitSpec>(load_ablit_spec(uncensor_spec_path)) : std::nullopt;
+        load_startup_ablit_spec(settings, "mistral5-nano-uncensor", uncensor_spec_path);
 
     Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, vision_weights);
 

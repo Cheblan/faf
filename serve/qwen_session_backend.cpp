@@ -1,3 +1,4 @@
+#include "serve/builtin_ablit_presets.hpp"
 #include "serve/qwen_session_backend.hpp"
 #include "serve/qwen4exp_backend.hpp"
 #include "serve/qwen4moe_backend.hpp"
@@ -656,61 +657,49 @@ std::string resolve_ablit_spec_path(const std::string &weights_path, const std::
     FAF_FAIL("uncensor = on, but uncensor_spec.json was not found (checked: ", tried, ")");
 }
 
-AblitSpec load_ablit_spec(const std::string &spec_path) {
-    const std::string text = read_text_file(spec_path, "load_ablit_spec");
-    const json::Value root = json::Value::parse(text);
+namespace {
+
+AblitSpec parse_ablit_spec(const json::Value &root, const std::string &spec_label, int64_t &out_n_layers) {
     const auto need = [&](const char *k) -> const json::Value & {
         const json::Value *v = root.find(k);
-        FAF_CHECK(v != nullptr, "load_ablit_spec: '", spec_path, "' missing field '", k, "'");
+        FAF_CHECK(v != nullptr, "load_ablit_spec: '", spec_label, "' missing field '", k, "'");
         return *v;
     };
 
     AblitSpec spec;
-    spec.hidden = need("hidden").as_int(spec_path + ".hidden");
-    const int64_t n_layers = need("n_layers").as_int(spec_path + ".n_layers");
-    FAF_CHECK(spec.hidden > 0 && n_layers > 0, "load_ablit_spec: invalid hidden/n_layers in '", spec_path, "'");
+    spec.hidden = need("hidden").as_int(spec_label + ".hidden");
+    const int64_t n_layers = need("n_layers").as_int(spec_label + ".n_layers");
+    FAF_CHECK(spec.hidden > 0 && n_layers > 0, "load_ablit_spec: invalid hidden/n_layers in '", spec_label, "'");
     if (const json::Value *po = root.find("positive_only"); po != nullptr && !po->is_null()) {
-        spec.positive_only = po->as_bool(spec_path + ".positive_only");
+        spec.positive_only = po->as_bool(spec_label + ".positive_only");
     }
 
-    const auto &aw = need("attn_w").as_array(spec_path + ".attn_w");
-    const auto &mw = need("mlp_w").as_array(spec_path + ".mlp_w");
+    const auto &aw = need("attn_w").as_array(spec_label + ".attn_w");
+    const auto &mw = need("mlp_w").as_array(spec_label + ".mlp_w");
     FAF_CHECK((int64_t)aw.size() == n_layers && (int64_t)mw.size() == n_layers,
               "load_ablit_spec: attn_w (", aw.size(), ") and mlp_w (", mw.size(),
-              ") must both have exact length n_layers=", n_layers, " in '", spec_path, "'");
+              ") must both have exact length n_layers=", n_layers, " in '", spec_label, "'");
     spec.attn_w.reserve((size_t)n_layers);
     spec.mlp_w.reserve((size_t)n_layers);
     for (int64_t i = 0; i < n_layers; ++i) {
-        const double a = aw[(size_t)i].as_double(spec_path + ".attn_w");
-        const double m = mw[(size_t)i].as_double(spec_path + ".mlp_w");
+        const double a = aw[(size_t)i].as_double(spec_label + ".attn_w");
+        const double m = mw[(size_t)i].as_double(spec_label + ".mlp_w");
         FAF_CHECK(std::isfinite(a) && std::isfinite(m),
-                  "load_ablit_spec: non-finite attn_w/mlp_w at layer ", i, " in '", spec_path, "'");
+                  "load_ablit_spec: non-finite attn_w/mlp_w at layer ", i, " in '", spec_label, "'");
         spec.attn_w.push_back((float)a);
         spec.mlp_w.push_back((float)m);
     }
+    out_n_layers = n_layers;
+    return spec;
+}
 
-    const std::filesystem::path dir = std::filesystem::absolute(spec_path).parent_path();
-    std::filesystem::path r_path;
-    if (const json::Value *rf = root.find("r_file"); rf != nullptr && !rf->is_null()) {
-        const std::filesystem::path rp(rf->as_string(spec_path + ".r_file"));
-        FAF_CHECK(!rp.empty(), "load_ablit_spec: '", spec_path, "' has empty 'r_file'");
-        r_path = rp.is_absolute() ? rp : (dir / rp);
-    } else {
-        r_path = dir / "uncensor_direction.st";
-    }
-    std::error_code r_ec;
-    const auto r_st = std::filesystem::status(r_path, r_ec);
-    FAF_CHECK(!r_ec, "load_ablit_spec: cannot stat direction file '", r_path.string(), "': ", r_ec.message());
-    FAF_CHECK(std::filesystem::is_regular_file(r_st), "load_ablit_spec: direction file is not a regular file: '",
-              r_path.string(), "'");
-
-    SafetensorsFile sf(r_path.string());
+void fill_ablit_direction(AblitSpec &spec, int64_t n_layers, const SafetensorsFile &sf, const std::string &r_label) {
     const TensorInfo &t = sf.get("r");
     const bool is_1d = (t.shape.size() == 1 && t.shape[0] == spec.hidden);
     const bool is_2d = (t.shape.size() == 2 && t.shape[0] == n_layers && t.shape[1] == spec.hidden);
     const bool is_3d =
         (t.shape.size() == 3 && t.shape[0] == n_layers && t.shape[1] >= 1 && t.shape[2] == spec.hidden);
-    FAF_CHECK(is_1d || is_2d || is_3d, "load_ablit_spec: direction 'r' in '", r_path.string(),
+    FAF_CHECK(is_1d || is_2d || is_3d, "load_ablit_spec: direction 'r' in '", r_label,
                 "' has wrong shape (expected [", spec.hidden, "], [", n_layers, ", ", spec.hidden, "], or [",
                 n_layers, ", rank, ", spec.hidden, "])");
     spec.per_layer = is_2d || is_3d;
@@ -742,6 +731,46 @@ AblitSpec load_ablit_spec(const std::string &spec_path) {
         const double inv = 1.0 / std::sqrt(norm2);
         for (int64_t d = 0; d < spec.hidden; ++d) spec.r[(size_t)(base + d)] = (float)(r_d[(size_t)d] * inv);
     }
+}
+
+}  // namespace
+
+AblitSpec load_ablit_spec(const std::string &spec_path) {
+    const std::string text = read_text_file(spec_path, "load_ablit_spec");
+    const json::Value root = json::Value::parse(text);
+    int64_t n_layers = 0;
+    AblitSpec spec = parse_ablit_spec(root, spec_path, n_layers);
+
+    const std::filesystem::path dir = std::filesystem::absolute(spec_path).parent_path();
+    std::filesystem::path r_path;
+    if (const json::Value *rf = root.find("r_file"); rf != nullptr && !rf->is_null()) {
+        const std::filesystem::path rp(rf->as_string(spec_path + ".r_file"));
+        FAF_CHECK(!rp.empty(), "load_ablit_spec: '", spec_path, "' has empty 'r_file'");
+        r_path = rp.is_absolute() ? rp : (dir / rp);
+    } else {
+        r_path = dir / "uncensor_direction.st";
+    }
+    std::error_code r_ec;
+    const auto r_st = std::filesystem::status(r_path, r_ec);
+    FAF_CHECK(!r_ec, "load_ablit_spec: cannot stat direction file '", r_path.string(), "': ", r_ec.message());
+    FAF_CHECK(std::filesystem::is_regular_file(r_st), "load_ablit_spec: direction file is not a regular file: '",
+              r_path.string(), "'");
+
+    SafetensorsFile sf(r_path.string());
+    fill_ablit_direction(spec, n_layers, sf, r_path.string());
+    return spec;
+}
+
+AblitSpec load_builtin_ablit_spec(const std::string &preset_name) {
+    const BuiltinAblitPreset *p = find_builtin_ablit_preset(preset_name);
+    FAF_CHECK(p != nullptr, "load_builtin_ablit_spec: unknown built-in preset '", preset_name, "'");
+    const std::string spec_label = "builtin:" + preset_name + "/uncensor_spec.json";
+    const std::string r_label = "builtin:" + preset_name + "/uncensor_direction.st";
+    const json::Value root = json::Value::parse(std::string(p->spec_json, p->spec_size));
+    int64_t n_layers = 0;
+    AblitSpec spec = parse_ablit_spec(root, spec_label, n_layers);
+    SafetensorsFile sf(p->dir_data, p->dir_size, r_label);
+    fill_ablit_direction(spec, n_layers, sf, r_label);
     return spec;
 }
 

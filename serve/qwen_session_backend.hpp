@@ -261,6 +261,8 @@ private:
 
 // Loads an uncensor_spec.json + direction safetensors/.st file (normalizes r to unit norm).
 AblitSpec load_ablit_spec(const std::string &spec_path);
+// Loads a compiled-in preset directly from the binary (no filesystem access).
+AblitSpec load_builtin_ablit_spec(const std::string &preset_name);
 #ifndef FAF_RESOLVE_ABLIT_SPEC_PATH_DECLARED
 #define FAF_RESOLVE_ABLIT_SPEC_PATH_DECLARED
 // Resolves uncensor_spec.json next to the model weights or in presets/<preset_name>/.

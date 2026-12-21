@@ -84,10 +84,7 @@ contents:
     file_info:
       mode: 0644
 
-  # Presets and docs
-  - src: presets
-    dst: /usr/share/faf/presets
-    type: tree
+  # Docs (uncensor presets are embedded directly into faf-server at build time)
   - src: docs/CONFIGURATION.md
     dst: /usr/share/faf/CONFIGURATION.md
     file_info:
