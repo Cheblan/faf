@@ -462,9 +462,10 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"chat-template", K::Text, 0, 0, "flash-next",
          "the chat template requests render with: flash-next, qwen4, or mistral5"},
         {"uncensor", K::OnOff, 0, 0, "off",
-         "runtime refusal-direction projection (no weight edits): loads uncensor_spec.json from the model directory "
-         "or presets/qwen-uncensor-think/ (Flash Next) / presets/qwen4-35b-a3b-uncensor/ (Qwen4-35B-A3B) / "
-         "presets/mistral5-nano-uncensor/ (Mistral 5 Nano)"},
+         "runtime refusal-direction projection (no weight edits); uses uncensor-spec (default: built-in preset embedded in the binary)"},
+        {"uncensor-spec", K::Text, 0, 0, "builtin",
+         "path to uncensor_spec.json, or 'builtin' to use the embedded preset for the loaded model arch (no filesystem lookup); "
+         "setting an explicit path while uncensor = off fails startup"},
     };
 }
 

@@ -130,14 +130,6 @@ int main(int argc, char **argv) {
     }
     if (uncensor) {
         weights_q6 = weights_q8;  // same weights: the candidate differs only by the runtime projection
-        if (uncensor_spec.empty()) {
-            const std::string arch = FafFile(weights_q8).meta("arch");
-            const std::string preset = arch == "qwen4moe" ? "qwen4-35b-a3b-uncensor"
-                                     : arch == "qwen4exp" ? "qwen-uncensor-think"
-                                                          : std::string();
-            FAF_CHECK(!preset.empty(), "eval_ppl_kld: --uncensor requires --uncensor-spec for arch '", arch, "'");
-            uncensor_spec = resolve_ablit_spec_path(weights_q8, preset);
-        }
     }
 
     if (!lm_head_lora_dir.empty()) weights_q6 = weights_q8;  // same weights: the candidate differs only by the adapter
@@ -150,7 +142,7 @@ int main(int argc, char **argv) {
     std::cout << "=================================================================" << std::endl;
     std::cout << "Q8 Baseline Weights : " << weights_q8 << std::endl;
     std::cout << "Hybrid Q6 Weights   : " << weights_q6 << (uncensor ? "  (+ uncensor projection)" : "") << std::endl;
-    if (uncensor) std::cout << "Uncensor spec       : " << uncensor_spec << std::endl;
+    if (uncensor) std::cout << "Uncensor spec       : " << (uncensor_spec.empty() ? "builtin" : uncensor_spec) << std::endl;
     if (!lm_head_lora_dir.empty())
         std::cout << "LM-head LoRA        : " << lm_head_lora_dir << " (strength " << lm_head_lora_scale << ")" << std::endl;
     std::cout << "Evaluation Corpus   : " << text_path << std::endl;
@@ -245,7 +237,18 @@ int main(int argc, char **argv) {
         prec.gdn = kernels::DrPrecision::HalfU;
         prec.attention = kernels::AttnPrecision::Fast;
         session_q6.set_precision(prec);
-        if (uncensor) session_q6.set_ablit(load_ablit_spec(uncensor_spec));
+        if (uncensor) {
+            if (uncensor_spec.empty()) {
+                const std::string arch = model_q6.weights().file().meta("arch");
+                const std::string preset = arch == "qwen4moe" ? "qwen4-35b-a3b-uncensor"
+                                         : arch == "qwen4exp" ? "qwen-uncensor-think"
+                                                              : std::string();
+                FAF_CHECK(!preset.empty(), "eval_ppl_kld: --uncensor requires --uncensor-spec for arch '", arch, "'");
+                session_q6.set_ablit(load_builtin_ablit_spec(preset));
+            } else {
+                session_q6.set_ablit(load_ablit_spec(uncensor_spec));
+            }
+        }
         if (!lm_head_lora_dir.empty()) model_q6.set_lm_head_lora(load_lm_head_lora(lm_head_lora_dir, lm_head_lora_scale));
 
         std::vector<float> q8_chunk_buf(chunk_size * V);
