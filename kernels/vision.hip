@@ -546,16 +546,15 @@ __global__ void __launch_bounds__(kDitThreads)
             for (int rv = 0; rv < 8; ++rv) o[d][rv] *= alpha[rv];
 #if DIAT_ABL != 2
         __syncthreads();
-        wmma_f32x8 op[kDitD / 16] = {};
+        // PV accumulates straight into o (the old separate op[8] accumulator held 64 extra live
+        // VGPRs through the matrix-core step - the VGPR diet that the occupancy analysis calls for).
 #pragma unroll
         for (int t = 0; t < kDitKeys / 16; ++t) {
             const wmma_bf16x16 pa = wmma_load_rows(pw + t * 16, kDitKLd);
 #pragma unroll
             for (int d = 0; d < kDitD / 16; ++d)
-                op[d] = wmma_bf16(pa, wmma_load_rows(vt + d * 16 * kDitKLd + t * 16, kDitKLd), op[d]);
+                o[d] = wmma_bf16(pa, wmma_load_rows(vt + d * 16 * kDitKLd + t * 16, kDitKLd), o[d]);
         }
-#pragma unroll
-        for (int d = 0; d < kDitD / 16; ++d) o[d] += op[d];
 #endif
     }
 #pragma unroll
