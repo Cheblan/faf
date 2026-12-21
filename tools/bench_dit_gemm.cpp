@@ -168,6 +168,11 @@ int main(int argc, char **argv) {
         {"wan qkv/o   M=27280", 27280, 3072, 3072, false, true},
         {"wan ffn_up  M=27280", 27280, 14336, 3072, false, true},
         {"wan ffn_dn  M=27280", 27280, 3072, 14336, false, true},
+        // Wan2.2 VAE decode VT conv3d shapes (anchor7 log): the long-K GEMMs behind im2col.
+        {"vae vt0 3520x1024x27648", 3520, 1024, 27648, false, true},
+        {"vae vt1 14080x1024x27648", 14080, 1024, 27648, false, true},
+        {"vae vt2 56320x512x27648", 56320, 512, 27648, false, true},
+        {"vae vt3 56320x512x13824", 56320, 512, 13824, false, true},
     };
 
     double calib_peak = 0;
