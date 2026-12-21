@@ -834,7 +834,7 @@ void launch_raw_decode_rows(const uint16_t *x_rot_f16, const uint32_t *q_u32, fl
     else if (M == 7) launch_decode_mr<7, KS, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M == 8) launch_decode_mr<8, KS, true, DualTile>(x_rot_f16, q_u32, y_rot, M, N, K, stream);
     else if (M >= 9 && M <= 16) {
-        constexpr int kKS = 8;
+        constexpr int kKS = KS;
         const int64_t n_tiles = DualTile ? (N / 32) : (N / 16);
         hipLaunchKernelGGL((linear_ht4_decode_lds_kernel<kKS, DualTile>), dim3((unsigned int)n_tiles, 1),
                            dim3(kKS * 32), 0, stream, x_rot_f16, q_u32, y_rot, M, N, K);
@@ -903,7 +903,7 @@ void linear_ht4_raw_wmma(const uint16_t *x_rot_f16, const Ht4DeviceView &w, floa
 }
 
 void linear_ht4_raw(const uint16_t *x_rot_f16, const Ht4DeviceView &w, float *y_rot, int64_t M, hipStream_t stream) {
-    if (M <= 8) {
+    if (M <= 16) {
         linear_ht4_raw_decode(x_rot_f16, w, y_rot, M, stream);
     } else {
         linear_ht4_raw_wmma(x_rot_f16, w, y_rot, M, stream);

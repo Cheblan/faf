@@ -234,8 +234,8 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
             ends_line_[(size_t)t] = !b.empty() && b.back() == '\n';
         }
     }
-    FAF_CHECK(options_.suffix_draft_max >= 1 && options_.suffix_draft_max <= 23, "Engine: suffix_draft_max ",
-                options_.suffix_draft_max, ", expected 1..23");
+    FAF_CHECK(options_.suffix_draft_max >= 1 && options_.suffix_draft_max <= 15, "Engine: suffix_draft_max ",
+                options_.suffix_draft_max, ", expected 1..15");
     FAF_CHECK(options_.suffix_min_match >= SuffixIndex::kMinMatch && options_.suffix_min_match <= 16,
                 "Engine: suffix_min_match ", options_.suffix_min_match, ", expected 3..16");
     FAF_CHECK(options_.capture_dir.empty() || std::filesystem::is_directory(options_.capture_dir),

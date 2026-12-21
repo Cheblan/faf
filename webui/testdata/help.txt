@@ -83,8 +83,8 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
       MTP: most drafts per verify (the head chained)
   --suffix-draft on|off  (default on)
       suffix drafting: verify the continuation of the context's longest earlier repeat when the MTP head's first draft agrees with it (lossless: the verify decides every token)
-  --suffix-draft-max N [1, 23]  (default 10)
-      suffix drafting: most suffix tokens per verify (the length itself follows the verify cost curve)
+  --suffix-draft-max N [1, 15]  (default 10)
+      suffix drafting: most suffix tokens per verify (1..15 so 1+N <= 16 stays on the 0-ULP decode path)
   --suffix-min-match N [3, 16]  (default 4)
       suffix drafting: minimum backward match length (tokens) to trigger a suffix draft
   --mtp-escalating-margin on|off  (default on)

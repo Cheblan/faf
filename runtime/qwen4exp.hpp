@@ -619,16 +619,12 @@ public:
     // Forwards of at least this many tokens run the MoE experts grouped by expert (each expert's weights read
     // once per tile, kernels/moe_grouped); shorter ones (decode, MTP verify) the per-slot kernels (grouped measured
     // slower there: +5 ms a 2-token verify). Swept on the served layout (prefill): T = 16 124 vs 99 t/s, 32 136 vs 131, 64 142 vs 154, 128 141 vs 166
-    // - break-even ~38 tokens, so 48. Re-swept after the F16 prefill GEMMs (one forward from position 0, ms): T = 6 58.8 per-slot vs 57.0 grouped, 8 72.0 vs 65.9, 12 100.0 vs 84.8, 20 152.6
-    // vs 118.4, 40 203.1 vs 109.8 - so 6. Keep T < 16 on the 0-ULP small_dedup + combine path so greedy AR == MTP
-    // bit-identity holds across single-slot cost + suffix and verify batches up to 15 tokens.
-    static constexpr int64_t kGroupedMinTokens = 16;
-    // With PrefillMath::WmmaBf16, forwards of at least this many tokens run the dense Q4 / Q8 linears and the HC
-    // mixes on the matrix units (a 64-row tile). Swept on the served layout (prefill t/s FP32 vs WMMA): T = 16 124 vs 107,
-    // 24 131 vs 129, 32 136 vs 144, 48 145 vs 226 - break-even ~24-26, so 32. Re-swept with the experts grouped
-    // (ms): T = 8 65.9 FP32 vs 76.8 WMMA, 10 78.8 vs 80.2, 12 84.7 vs 82.8, 16 101.0 vs 88.6, 24
-    // 131.3 vs 97.4 - so 12.
-    static constexpr int64_t kWmmaMinTokens = 32;
+    // Unified decode/WMMA boundary: keep M <= 16 on the 0-ULP decode / small_dedup path so solo AR == MTP-7 ==
+    // suffix-draft (up to suffix-draft-max = 15) stays bit-identical; multi-slot batches >= 17 take grouped WMMA.
+    static constexpr int64_t kGroupedMinTokens = 17;
+    // Unified decode/WMMA boundary: M <= 16 stays on the 0-ULP vector/dot2 path, M >= 17 takes WMMA (dense, HC, GDN,
+    // router). Multi-slot batches >= 17 are run-identical (deterministic across restarts), not required to match solo.
+    static constexpr int64_t kWmmaMinTokens = 17;
     // With PrefillMath::WmmaBf16 and BF16 activations, the trunk's full-attention layers run on the matrix units
     // (kernels/attention_gqa.hpp attention_wmma: a token's query heads as one 16-row tile) from this many rows - every
     // forward, decode and MTP verify included. Per row the vector kernel's 12 waves each re-read the K / V tile from
