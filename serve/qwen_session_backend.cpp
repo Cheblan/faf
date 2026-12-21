@@ -176,7 +176,7 @@ std::string QwenSessionBackend<Traits>::state_fingerprint() const {
 template <typename Traits>
 std::string QwenSessionBackend<Traits>::describe() const {
     const FafFile &f = model_.weights().file();
-    return std::string(Traits::kArchName) + ", " + std::to_string(model_.dims().layers) + " layers, layout " + f.meta("layout") + ", " +
+    return std::string(Traits::kArchName) + ", " + std::to_string(model_.dims().layers) + " layers, layout " + f.summarize_layout() + ", " +
            kernels::act_name(model_.act()) + ", capacity " + std::to_string(capacity()) + ", chunk " +
            std::to_string(max_chunk()) + ", precision " + session_->precision().describe() + ", kv " +
            kv_format_name(session_->kv_format()) +

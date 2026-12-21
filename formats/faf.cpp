@@ -123,6 +123,136 @@ const char *faf_role_name(FafRole r) {
     return "unknown";
 }
 
+std::string faf_layout_token(const FafTensor &t) {
+    const auto with_g = [&](const char *base) {
+        return t.group_size > 0 ? std::string(base) + "g" + std::to_string(t.group_size) : std::string(base);
+    };
+    switch (t.encoding) {
+    case FafEncoding::Q4RowMajor:
+    case FafEncoding::Q4ChunkMajor: return with_g("q4");
+    case FafEncoding::Q5RowMajor: return with_g("q5");
+    case FafEncoding::Q6RowMajor: return with_g("q6");
+    case FafEncoding::Q8RowMajor:
+    case FafEncoding::Q8ChunkMajor: return with_g("q8");
+    case FafEncoding::HT4: return "ht4";
+    case FafEncoding::MXFP4: return "mxfp4";
+    case FafEncoding::BF16: return "bf16";
+    case FafEncoding::F32: return "f32";
+    case FafEncoding::I64: return "i64";
+    }
+    return "unknown";
+}
+
+namespace {
+
+bool ends_with(const std::string &s, const char *suffix) {
+    const size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool starts_with(const std::string &s, const char *prefix) {
+    const size_t n = std::strlen(prefix);
+    return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+
+const char *classify_layout_role(const std::string &name, int &order) {
+    // Exclude MTP transformer layers so their always-Q8 projections do not mix with trunk roles.
+    if (starts_with(name, "mtp.layers.")) return nullptr;
+    if (starts_with(name, "mtp.") && name.size() > 4 && name[4] >= '0' && name[4] <= '9') return nullptr;
+    if (starts_with(name, "mtp.hyper_connection_mixer.")) return nullptr;
+
+    // Qwen4 / Q3.8-FN trunk roles
+    if (ends_with(name, ".mlp.experts_gate_up")) { order = 1; return "exp_gu"; }
+    if (ends_with(name, ".mlp.experts_down")) { order = 2; return "exp_down"; }
+    if (ends_with(name, ".mlp.shared_expert.gate_up")) { order = 3; return "sh_gu"; }
+    if (ends_with(name, ".mlp.shared_expert.down_proj.weight")) { order = 4; return "sh_down"; }
+    if (ends_with(name, ".linear_attn.in_proj")) { order = 5; return "gdn_in"; }
+    if (ends_with(name, ".linear_attn.out_proj.weight")) { order = 6; return "gdn_out"; }
+    if (ends_with(name, ".self_attn.qkv")) { order = 7; return "attn_qkv"; }
+    if (ends_with(name, ".self_attn.o_proj.weight")) { order = 8; return "attn_o"; }
+    if (ends_with(name, ".mix_down")) { order = 9; return "hc_down"; }
+    if (ends_with(name, ".mix_up")) { order = 10; return "hc_up"; }
+    if (ends_with(name, ".ple.kv_proj")) { order = 11; return "ple_kv"; }
+
+    // Mistral5 trunk roles
+    if (ends_with(name, ".experts.w1")) { order = 1; return "exp_w1"; }
+    if (ends_with(name, ".experts.w2")) { order = 2; return "exp_w2"; }
+    if (ends_with(name, ".shared_w1")) { order = 3; return "sh_w1"; }
+    if (ends_with(name, ".shared_w2")) { order = 4; return "sh_w2"; }
+    if (ends_with(name, ".ffn_w1")) { order = 5; return "ffn_w1"; }
+    if (ends_with(name, ".ffn_w2")) { order = 6; return "ffn_w2"; }
+    if (ends_with(name, ".gdp_in_proj")) { order = 7; return "gdp_in"; }
+    if (ends_with(name, ".gdp_wo")) { order = 8; return "gdp_out"; }
+    if (ends_with(name, ".attn_qkv")) { order = 9; return "attn_qkv"; }
+    if (ends_with(name, ".attn_wo")) { order = 10; return "attn_o"; }
+    if (ends_with(name, ".moe_down_proj") || ends_with(name, ".moe_up_proj")) { order = 11; return "moe_proj"; }
+    if (ends_with(name, ".idx_wq_b")) { order = 12; return "idx_q"; }
+
+    // Shared head / MTP projection / embedding roles
+    if (name == "lm_head.weight") { order = 20; return "lm_head"; }
+    if (name == "mtp.fc_embedding.weight" || name == "mtp.fc_hidden.weight") { order = 21; return "mtp_fc"; }
+    if (name == "mtp.linear") { order = 21; return "mtp_lin"; }
+    if (name == "model.language_model.embed_tokens.weight" || name == "tok_embeddings.weight") {
+        order = 22;
+        return "embed";
+    }
+    return nullptr;
+}
+
+std::string join_tokens_by_bytes(const std::map<std::string, uint64_t> &by_tok) {
+    std::vector<std::pair<std::string, uint64_t>> items(by_tok.begin(), by_tok.end());
+    std::sort(items.begin(), items.end(), [](const auto &a, const auto &b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) out += '+';
+        out += items[i].first;
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string faf_summarize_layout(const std::vector<FafTensor> &tensors) {
+    if (tensors.empty()) return "?";
+    struct RoleAgg {
+        int order = 0;
+        std::map<std::string, uint64_t> by_tok;
+    };
+    std::map<std::string, RoleAgg> roles;
+    std::map<std::string, uint64_t> fallback;
+    for (const FafTensor &t : tensors) {
+        if (t.encoding == FafEncoding::F32 || t.encoding == FafEncoding::I64) continue;
+        const std::string tok = faf_layout_token(t);
+        const uint64_t bytes = t.bytes();
+        fallback[tok] += bytes;
+        int order = 0;
+        if (const char *role = classify_layout_role(t.name, order)) {
+            RoleAgg &agg = roles[role];
+            agg.order = order;
+            agg.by_tok[tok] += bytes;
+        }
+    }
+    if (roles.empty()) return fallback.empty() ? "?" : join_tokens_by_bytes(fallback);
+    std::vector<std::pair<std::string, const RoleAgg *>> ordered;
+    ordered.reserve(roles.size());
+    for (const auto &[role, agg] : roles) ordered.emplace_back(role, &agg);
+    std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) {
+        if (a.second->order != b.second->order) return a.second->order < b.second->order;
+        return a.first < b.first;
+    });
+    std::string out;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (i) out += ',';
+        out += ordered[i].first;
+        out += '=';
+        out += join_tokens_by_bytes(ordered[i].second->by_tok);
+    }
+    return out;
+}
+
 int64_t FafTensor::numel() const {
     int64_t n = 1;
     for (int64_t d : shape) {

@@ -47,6 +47,11 @@ struct FafTensor {
     uint64_t bytes() const;  // sum of component bytes
 };
 
+// Compact format token for a tensor, e.g. "q4g128", "q8g64", "ht4", "mxfp4", "bf16".
+std::string faf_layout_token(const FafTensor &t);
+// Summarizes a pack's actual trunk tensor encodings as "role=fmt,..." (computed from the in-memory index, no I/O).
+std::string faf_summarize_layout(const std::vector<FafTensor> &tensors);
+
 // The components an encoding has, with their exact byte sizes for t's shape / group size (offset and hash
 // zero). Throws if the shape doesn't suit the encoding (e.g. Q4 needs [N, K] with K % G == 0).
 std::vector<FafComponent> faf_components(const FafTensor &t);
@@ -114,6 +119,7 @@ public:
     const std::map<std::string, std::string> &meta() const { return meta_; }
     const std::string &meta(const std::string &key) const;  // throws, naming the file, if absent
     const std::vector<FafTensor> &tensors() const { return tensors_; }
+    std::string summarize_layout() const { return faf_summarize_layout(tensors_); }
     const FafTensor *find(const std::string &name) const;
     const FafTensor &get(const std::string &name) const;  // throws if absent
     const void *data(const FafTensor &t, FafRole role) const;  // throws if t has no such component

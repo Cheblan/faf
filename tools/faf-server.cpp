@@ -932,8 +932,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     // A log line never stops the server: a field that throws (a missing key, /proc unreadable) leaves a warning.
     if (log_enabled(LogLevel::Info)) try {
         const double gib = (double)(1ull << 30);
-        const auto &meta = model.weights().file().meta();
-        const std::string layout = meta.count("layout") ? meta.at("layout") : "?";
+        const std::string layout = model.weights().file().summarize_layout();
         int64_t gpu_total = 0;
         for (const auto &c : GpuMemoryTally::snapshot()) gpu_total += c.second;
         slog(LogLevel::Info, "startup: model %s: %s, %lld layers, layout %s, %.1f GiB of weights loaded in %.1f s (%s)",
@@ -1282,8 +1281,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const double gib = (double)(1ull << 30);
     const auto &meta = model.weights().file().meta();
     const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
-    slog(LogLevel::Info, "startup: model %s: mistral5 (%s), %lld blocks, %.1f GiB loaded in %.1f s (%s)",
-         cfg.model_id.c_str(), pack.c_str(), (long long)model.dims().n_blocks,
+    const std::string layout = model.weights().file().summarize_layout();
+    slog(LogLevel::Info, "startup: model %s: mistral5 (%s), %lld blocks, layout %s, %.1f GiB loaded in %.1f s (%s)",
+         cfg.model_id.c_str(), pack.c_str(), (long long)model.dims().n_blocks, layout.c_str(),
          (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
     slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s, vision %s%s",
          (use_mtp && model.has_mtp()) ? "on" : "off", model.has_draft_head_2s() ? "on" : "off",
