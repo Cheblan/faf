@@ -106,6 +106,106 @@ __global__ void im2col_2d_3x3_kernel(const uint16_t *x, uint16_t *out, int64_t T
     }
 }
 
+// LDS-tiled im2col. A block owns TW consecutive rows (same t,h; w-tile) x CC channels and stages
+// the tap window - 3 temporal x 3 spatial x (TW+2) w-positions x CC channels, one-element w halo -
+// into LDS once, so an x element is read from DRAM ~once per touching tile instead of once per
+// output element. The per-row kernels are gather-READ bound (writes alone run 233 GB/s; bench_vae_
+// im2col: full 489 ms vs writezero 107 ms, tiled 326 ms at the 352x640 top-conv shape = 1.5x).
+// LDS row stride is CC+1 to spread banks. K order stays (C, dt, dh, dw) / (C, dh, dw).
+template <int TW>
+__global__ void im2col_causal_tiled(const uint16_t *x, const uint16_t *cache, uint16_t *out, int64_t T, int64_t H,
+                                    int64_t W, int64_t C, int64_t pad_h, int64_t pad_w, int64_t front_pad,
+                                    int64_t cache_T, int64_t cc, int64_t row0, int64_t row_n) {
+    extern __shared__ uint16_t sm[];
+    const int64_t K = C * 27;
+    const int64_t ccp = cc + 1;
+    const int64_t tpr = (W + TW - 1) / TW;
+    const int64_t nth = T * H;
+    for (int64_t tid = blockIdx.x; tid < nth * tpr; tid += gridDim.x) {
+        const int64_t c0 = (int64_t)blockIdx.y * cc;
+        const int64_t ncc = min(cc, C - c0);
+        const int64_t wtile = tid % tpr, th = tid / tpr;
+        const int64_t t = th / H, h = th % H, w0 = wtile * TW;
+        const int64_t nr = min((int64_t)TW, W - w0);
+        for (int64_t i = threadIdx.x; i < 9 * (TW + 2) * ncc; i += blockDim.x) {
+            int64_t d1 = i;
+            const int64_t dt = d1 / (3 * (TW + 2) * ncc);
+            d1 %= 3 * (TW + 2) * ncc;
+            const int64_t dh = d1 / ((TW + 2) * ncc);
+            d1 %= (TW + 2) * ncc;
+            const int64_t jw = d1 / ncc, cl = d1 % ncc;
+            uint16_t v = 0;
+            const int64_t jt = t + dt;
+            if (jt >= front_pad) {
+                const int64_t jh = h + dh - pad_h, jwg = w0 - pad_w + jw;
+                if (jh >= 0 && jh < H && jwg >= 0 && jwg < W) {
+                    if (jt < front_pad + cache_T)
+                        v = cache[((jt - front_pad) * H + jh) * W * C + jwg * C + c0 + cl];
+                    else {
+                        const int64_t xt = jt - front_pad - cache_T;
+                        v = x[((xt * H + jh) * W + jwg) * C + c0 + cl];
+                    }
+                }
+            }
+            sm[((dt * 3 + dh) * (TW + 2) + jw) * ccp + cl] = v;
+        }
+        __syncthreads();
+        const int64_t rowbase = (t * H + h) * W + w0;
+        const int64_t r_lo = max((int64_t)0, row0 - rowbase);
+        const int64_t r_hi = row_n < 0 ? nr : min(nr, row0 + row_n - rowbase);
+        for (int64_t r = r_lo; r < r_hi; ++r) {
+            uint16_t *orow = out + (rowbase + r) * K;
+            for (int64_t k = threadIdx.x; k < 27 * ncc; k += blockDim.x) {
+                const int64_t cl = k / 27, tap = k % 27;
+                const int64_t dt = tap / 9, dh = (tap / 3) % 3, dw = tap % 3;
+                orow[(c0 + cl) * 27 + tap] = sm[((dt * 3 + dh) * (TW + 2) + (r + dw)) * ccp + cl];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Same tiling for the per-frame 3x3 unfold (no temporal mixing, no cache).
+template <int TW>
+__global__ void im2col_2d_3x3_tiled(const uint16_t *x, uint16_t *out, int64_t T, int64_t H, int64_t W, int64_t C,
+                                    int64_t cc, int64_t row0, int64_t row_n) {
+    extern __shared__ uint16_t sm[];
+    const int64_t K = C * 9;
+    const int64_t ccp = cc + 1;
+    const int64_t tpr = (W + TW - 1) / TW;
+    const int64_t nth = T * H;
+    for (int64_t tid = blockIdx.x; tid < nth * tpr; tid += gridDim.x) {
+        const int64_t c0 = (int64_t)blockIdx.y * cc;
+        const int64_t ncc = min(cc, C - c0);
+        const int64_t wtile = tid % tpr, th = tid / tpr;
+        const int64_t t = th / H, h = th % H, w0 = wtile * TW;
+        const int64_t nr = min((int64_t)TW, W - w0);
+        for (int64_t i = threadIdx.x; i < 3 * (TW + 2) * ncc; i += blockDim.x) {
+            int64_t d1 = i;
+            const int64_t dh = d1 / ((TW + 2) * ncc);
+            d1 %= (TW + 2) * ncc;
+            const int64_t jw = d1 / ncc, cl = d1 % ncc;
+            uint16_t v = 0;
+            const int64_t jh = h + dh - 1, jwg = w0 - 1 + jw;
+            if (jh >= 0 && jh < H && jwg >= 0 && jwg < W) v = x[((t * H + jh) * W + jwg) * C + c0 + cl];
+            sm[(dh * (TW + 2) + jw) * ccp + cl] = v;
+        }
+        __syncthreads();
+        const int64_t rowbase = (t * H + h) * W + w0;
+        const int64_t r_lo = max((int64_t)0, row0 - rowbase);
+        const int64_t r_hi = row_n < 0 ? nr : min(nr, row0 + row_n - rowbase);
+        for (int64_t r = r_lo; r < r_hi; ++r) {
+            uint16_t *orow = out + (rowbase + r) * K;
+            for (int64_t k = threadIdx.x; k < 9 * ncc; k += blockDim.x) {
+                const int64_t cl = k / 9, tap = k % 9;
+                const int64_t dh = tap / 3, dw = tap % 3;
+                orow[(c0 + cl) * 9 + tap] = sm[(dh * (TW + 2) + (r + dw)) * ccp + cl];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Per-frame nearest 2x: out[t, 2h+a, 2w+b, c] = x[t, h, w, c].
 __global__ void nearest2x_kernel(const uint16_t *x, uint16_t *out, int64_t T, int64_t H, int64_t W, int64_t C) {
     const int64_t Wo = 2 * W, Ho = 2 * H;
@@ -185,9 +285,12 @@ void im2col_causal(const void *x, const void *cache, void *out, int64_t T, int64
     const uint16_t *cp = cache ? (const uint16_t *)cache : nullptr;
     uint16_t *op = (uint16_t *)out;
     const int64_t taps = kt * 10000 + kh * 100 + kw;
+    const int64_t t_tiles = (W + 31) / 32;
+    const unsigned gx = (unsigned)std::min<int64_t>(T * H * t_tiles, 1ll << 22);
+    const unsigned gy = (unsigned)((C + 31) / 32);
     if (taps == 30303)
-        im2col_causal_tk<3, 3, 3><<<wan_grid(nrows), kWanBlock, 0, stream>>>(xp, cp, op, T, H, W, C, pad_h, pad_w,
-                                                                             front_pad, cache_T, row0, row_n);
+        im2col_causal_tiled<32><<<dim3(gx, gy), 256, (size_t)9 * 34 * 33 * 2, stream>>>(
+            xp, cp, op, T, H, W, C, pad_h, pad_w, front_pad, cache_T, 32, row0, row_n);
     else if (taps == 30101)
         im2col_causal_tk<3, 1, 1><<<wan_grid(nrows), kWanBlock, 0, stream>>>(xp, cp, op, T, H, W, C, pad_h, pad_w,
                                                                              front_pad, cache_T, row0, row_n);
@@ -204,8 +307,10 @@ void im2col_2d_3x3(const void *x, void *out, int64_t T, int64_t H, int64_t W, in
                    int64_t row0, int64_t row_n) {
     const char *fn = "im2col_2d_3x3";
     STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
-    im2col_2d_3x3_kernel<<<wan_grid(row_n < 0 ? T * H * W : row_n), kWanBlock, 0, stream>>>(
-        (const uint16_t *)x, (uint16_t *)out, T, H, W, C, row0, row_n);
+    const unsigned gx2 = (unsigned)std::min<int64_t>(T * H * ((W + 31) / 32), 1ll << 22);
+    const unsigned gy2 = (unsigned)((C + 31) / 32);
+    im2col_2d_3x3_tiled<32><<<dim3(gx2, gy2), 256, (size_t)3 * 34 * 33 * 2, stream>>>(
+        (const uint16_t *)x, (uint16_t *)out, T, H, W, C, 32, row0, row_n);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 
