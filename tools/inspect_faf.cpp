@@ -30,6 +30,7 @@ int run(int argc, char **argv) {
     const FafFile f(argv[1]);
     std::printf("%s: faf v%u, %llu bytes, data at %llu\n", f.path().c_str(), kFafVersion,
                 (unsigned long long)f.file_bytes(), (unsigned long long)f.data_offset());
+    std::printf("  %-20s %s\n", "layout_summary", f.summarize_layout().c_str());
     for (const auto &[k, v] : f.meta()) std::printf("  %-20s %s\n", k.c_str(), v.c_str());
     std::map<std::string, std::pair<int, uint64_t>> by_enc;
     for (const FafTensor &t : f.tensors()) {

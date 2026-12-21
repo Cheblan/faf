@@ -498,9 +498,11 @@ std::string Mistral5Backend::state_fingerprint() const {
 }
 
 std::string Mistral5Backend::describe() const {
-    const auto &meta = model_.weights().file().meta();
+    const FafFile &f = model_.weights().file();
+    const auto &meta = f.meta();
     const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
-    std::string s = "Mistral5Backend (" + pack + ", " + std::to_string(model_.dims().n_blocks) + " blocks, " +
+    std::string s = "Mistral5Backend (" + pack + ", " + std::to_string(model_.dims().n_blocks) + " blocks, layout " +
+                    f.summarize_layout() + ", " +
                     std::to_string(n_seqs_) + " seqs, cap=" + std::to_string(capacity()) + ", kv=" +
                     (session_->kv_q8() ? "q8" : "bf16") + ", mtp=" + (mtp_ ? "on" : "off");
     if (mtp_ && model_.has_draft_head_2s()) s += ", 2s-pca";
