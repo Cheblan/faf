@@ -1689,6 +1689,29 @@ int main() {
             dsa_mqa_attention_kv8(d_q1.get(), kv1, nullptr, d_o_sk.get(), 1, pos_total - 1, Hq, D, 2048, scale,
                                   Act::BF16, stream, d_sws.get());
 
+            // A singleton segment at a nonzero row can read Q directly from packed QKV.
+            const int64_t row = (Hq + 2) * D;
+            std::vector<uint16_t> h_packed(2 * row);
+            std::copy(h_q1.begin(), h_q1.end(), h_packed.begin() + row);
+            std::copy(h_k.end() - D, h_k.end(), h_packed.end() - 2 * D);
+            std::copy(h_v.end() - D, h_v.end(), h_packed.end() - D);
+            auto d_packed = DeviceBuffer<uint16_t>::from_host(h_packed, "packed_qkv");
+            const auto *packed = d_packed.get() + row;
+            Kv8View direct = kv1;
+            direct.k_new = packed + Hq * D;
+            direct.v_new = packed + (Hq + 1) * D;
+            direct.new_ts = row;
+            DeviceBuffer<uint16_t> d_plain(Hq * D, "plain"), d_sc(Hq * D, "scalar"), d_sk(Hq * D, "split");
+            dsa_mqa_attention_kv8(packed, direct, nullptr, d_sc.get(), 1, 99, Hq, D, 2048, scale, Act::BF16, stream);
+            dsa_mqa_attention_kv8(packed, direct, nullptr, d_sk.get(), 1, 99, Hq, D, 2048, scale, Act::BF16, stream,
+                                  d_sws.get());
+            FAF_HIP_CHECK(hipMemsetAsync(d_k_ref.get() + 99 * D, 0, D * sizeof(uint16_t), stream), "clear K");
+            FAF_HIP_CHECK(hipMemsetAsync(d_v_ref.get() + 99 * D, 0, D * sizeof(uint16_t), stream), "clear V");
+            split_dsa_qkv_and_cache(packed + Hq * D, nullptr, d_k_ref.get(), d_v_ref.get(), 1, 99, 0, D,
+                                    Act::BF16, stream, d_bt.get(), 256 * D * sizeof(uint16_t));
+            dsa_mqa_attention(packed, d_k_ref.get(), d_v_ref.get(), nullptr, d_plain.get(), 1, 99, Hq, D, 2048,
+                              scale, Act::BF16, stream);
+
             // 2. Prefill T=32 at pos0=68: staged vs unstaged vs BF16 ref (tail_b holds [64..68))
             const int64_t Tp = 32, pos0_p = 68;
             std::vector<uint16_t> h_qp(Tp * Hq * D);
@@ -1737,6 +1760,9 @@ int main() {
             report_kv8_error(h_err.data(), "test_mistral5_kernels kv8");
 
             auto o_bf16 = d_o_bf16.to_host(), o_sc = d_o_sc.to_host(), o_sk = d_o_sk.to_host();
+            FAF_CHECK(d_sc.to_host() == o_sc && d_sk.to_host() == o_sk && d_plain.to_host() == o_bf16,
+                      "packed DSA decode output bit mismatch");
+            FAF_CHECK(d_k_ref.to_host() == h_k && d_v_ref.to_host() == h_v, "packed DSA cache bit mismatch");
             auto op_bf16 = d_op_bf16.to_host(), op_un = d_op_un.to_host(), op_st = d_op_st.to_host();
 
             auto cos_bf16 = [](const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
