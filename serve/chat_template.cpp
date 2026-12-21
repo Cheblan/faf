@@ -525,8 +525,7 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
     for (size_t k = start_idx; k < msgs.size(); ++k) {
         const std::string mp = "messages[" + std::to_string(k) + "]";
         std::string role = role_of(msgs[k], mp);
-        if (role == "developer") role = "system";
-        FAF_CHECK(role != "system", "chat template: ", mp, ": System message must be first.");
+        if (role == "developer" || role == "system") role = "user";
 
         if (role == "user") {
             emit_tools_and_settings();
@@ -536,9 +535,8 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
             out += "[/INST]";
         } else if (role == "assistant") {
             const Content c = content_of(msgs[k], mp + ".content", false, vision);
-            const json::Value *rc = msgs[k].find("reasoning_content");
             const std::string reasoning =
-                (preserve_think && rc && rc->is_string()) ? rc->as_string(mp + ".reasoning_content") : std::string();
+                preserve_think ? q4_reasoning_of(msgs[k], mp + ".reasoning_content") : std::string();
             if (!reasoning.empty()) {
                 out += "[THINK]";
                 plain(reasoning);
@@ -557,13 +555,9 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
                     std::string args_str = "{}";
                     if (argv && argv->is_string()) {
                         const std::string &raw_args = argv->as_string(tp + ".arguments");
-                        try {
-                            args_str = json::Value::parse(raw_args).dump_python();
-                        } catch (...) {
-                            args_str = raw_args;
-                        }
+                        args_str = raw_args.empty() ? "{}" : raw_args;
                     } else if (argv && argv->is_object()) {
-                        args_str = argv->dump_python();
+                        args_str = argv->dump();
                     }
                     out += "[TOOL_CALLS]";
                     plain(name);
@@ -661,13 +655,14 @@ std::string render_chat(const json::Value &messages, const json::Value *tools, c
         if (role == "assistant")
             FAF_CHECK(parsed.images.empty(), "chat template: '", path,
                         ".content': assistant messages cannot contain image parts");
-        if (role == "system") {
-            FAF_CHECK(k == 0, "chat template: '", path, "': System message must be at the beginning.");
-        } else if (role == "user") {
+        if (role == "system" && k == 0) {
+            // Already emitted in the leading system block above.
+        } else if (role == "user" || role == "system") {
             out += "<|im_start|>user\n";
             // Tool results a client wrapped in a user message (the template's own test above): the wrapper stays markup.
             const std::string open = "<tool_response>", close = "</tool_response>";
-            if (content.size() >= open.size() + close.size() && starts_with(content, open.c_str()) && ends_with(content, close)) {
+            if (role == "user" && content.size() >= open.size() + close.size() && starts_with(content, open.c_str()) &&
+                ends_with(content, close)) {
                 out += open;
                 std::vector<size_t> inner = parsed.images;  // none sit in the wrapper: it is text at both ends
                 for (size_t &at : inner) at -= open.size();

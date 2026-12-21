@@ -511,7 +511,7 @@ std::vector<int32_t> build_responses_prompt(
         for (const auto &item : req.input_items) {
             if (item.kind == ResponsesInputItem::Kind::Message) {
                 std::string role = item.role;
-                if (role == "developer") role = "system";
+                if (role == "developer" || role == "system") role = "user";
                 if (role == "user") {
                     delta_str += "[INST]";
                     append_with_pads(item.content, item.image_at);
@@ -519,12 +519,6 @@ std::vector<int32_t> build_responses_prompt(
                 } else if (role == "assistant") {
                     if (!item.content.empty()) append_with_pads(item.content, item.image_at);
                     delta_str += "</s>";
-                } else if (role == "system") {
-                    if (!item.content.empty()) {
-                        delta_str += "[SYSTEM_PROMPT]";
-                        append_with_pads(item.content, item.image_at);
-                        delta_str += "[/SYSTEM_PROMPT]";
-                    }
                 }
             }
         }
@@ -569,6 +563,7 @@ std::vector<int32_t> build_responses_prompt(
             if (item.kind == ResponsesInputItem::Kind::Message) {
                 std::string role = item.role;
                 if (role == "developer") role = "system";
+                if (req.template_options.variant != ChatTemplate::Qwen4 && role == "system") role = "user";
                 delta_str += "<|im_start|>" + role + "\n";
                 // Qwen4's template always wraps a history assistant turn's text in the think pair
                 // (render_chat_qwen4 emits <think> reasoning </think> unconditionally); the

@@ -711,6 +711,92 @@ int main(int argc, char **argv) {
             std::printf("[PASS] Mistral5 reasoning_effort mapping + [TOOL_CALLS]/[/THINK] leak guard\n");
         }
 
+        // 8. Issue #131 & #132 regressions: mid-conversation developer/system, raw_args preservation, reasoning fallback.
+        {
+            json::Value msgs = json::Value::array();
+            {
+                json::Value s = json::Value::object();
+                s.set("role", json::Value::string("system"));
+                s.set("content", json::Value::string("leading rule"));
+                msgs.push(std::move(s));
+            }
+            {
+                json::Value u = json::Value::object();
+                u.set("role", json::Value::string("user"));
+                u.set("content", json::Value::string("hello"));
+                msgs.push(std::move(u));
+            }
+            {
+                json::Value d = json::Value::object();
+                d.set("role", json::Value::string("developer"));
+                d.set("content", json::Value::string("<command_sessions>running</command_sessions>"));
+                msgs.push(std::move(d));
+            }
+            {
+                json::Value a = json::Value::object();
+                a.set("role", json::Value::string("assistant"));
+                a.set("reasoning", json::Value::string("alt reasoning field"));
+                a.set("content", json::Value::string(""));
+                json::Value tcs = json::Value::array();
+                // Compact string arguments preserved verbatim (no dump_python() re-spacing)
+                {
+                    json::Value tc = json::Value::object();
+                    json::Value fn = json::Value::object();
+                    fn.set("name", json::Value::string("compact_fn"));
+                    fn.set("arguments", json::Value::string("{\"a\":1,\"b\":\"x\"}"));
+                    tc.set("function", std::move(fn));
+                    tcs.push(std::move(tc));
+                }
+                // Spaced string arguments also preserved verbatim
+                {
+                    json::Value tc = json::Value::object();
+                    json::Value fn = json::Value::object();
+                    fn.set("name", json::Value::string("spaced_fn"));
+                    fn.set("arguments", json::Value::string("{\"c\": 2}"));
+                    tc.set("function", std::move(fn));
+                    tcs.push(std::move(tc));
+                }
+                // Object arguments serialized compactly (matching openai.cpp / responses_api.cpp dump())
+                {
+                    json::Value tc = json::Value::object();
+                    json::Value fn = json::Value::object();
+                    fn.set("name", json::Value::string("obj_fn"));
+                    json::Value obj = json::Value::object();
+                    obj.set("k", json::Value::integer(3));
+                    fn.set("arguments", std::move(obj));
+                    tc.set("function", std::move(fn));
+                    tcs.push(std::move(tc));
+                }
+                a.set("tool_calls", std::move(tcs));
+                msgs.push(std::move(a));
+            }
+            {
+                json::Value ms = json::Value::object();
+                ms.set("role", json::Value::string("system"));
+                ms.set("content", json::Value::string("mid system"));
+                msgs.push(std::move(ms));
+            }
+            ChatTemplateOptions opt;
+            opt.variant = ChatTemplate::Mistral5;
+            opt.add_generation_prompt = false;
+            const std::string rendered = render_chat(msgs, nullptr, opt);
+            FAF_CHECK(rendered.find("[SYSTEM_PROMPT]leading rule[/SYSTEM_PROMPT]") != std::string::npos,
+                        "leading system must stay [SYSTEM_PROMPT]: ", rendered);
+            FAF_CHECK(rendered.find("[INST]<command_sessions>running</command_sessions>[/INST]") != std::string::npos,
+                        "mid-conversation developer must map to [INST]...[/INST]: ", rendered);
+            FAF_CHECK(rendered.find("[INST]mid system[/INST]") != std::string::npos,
+                        "mid-conversation system must map to [INST]...[/INST]: ", rendered);
+            FAF_CHECK(rendered.find("[THINK]alt reasoning field[/THINK]") != std::string::npos,
+                        "reasoning fallback missing: ", rendered);
+            FAF_CHECK(rendered.find("[TOOL_CALLS]compact_fn[ARGS]{\"a\":1,\"b\":\"x\"}") != std::string::npos,
+                        "compact raw_args not preserved: ", rendered);
+            FAF_CHECK(rendered.find("[TOOL_CALLS]spaced_fn[ARGS]{\"c\": 2}") != std::string::npos,
+                        "spaced raw_args not preserved: ", rendered);
+            FAF_CHECK(rendered.find("[TOOL_CALLS]obj_fn[ARGS]{\"k\":3}") != std::string::npos,
+                        "object args must dump compactly: ", rendered);
+            std::printf("[PASS] Issues #131 & #132 (mid-conv developer/system, raw_args, reasoning fallback)\n");
+        }
+
         std::printf("ALL MISTRAL 5 SERVE TESTS PASSED!\n");
         return 0;
     } catch (const std::exception &e) {
