@@ -458,6 +458,12 @@ __global__ void __launch_bounds__(kDitThreads)
     uint16_t *pw = qs + wave * 16 * kDitKLd;
     for (int64_t k0 = 0; k0 < n_kv; k0 += kDitKeys) {
         __syncthreads();
+#if DIAT_ABL == 4
+        // timing/correctness probe: reload Q fragments from LDS each tile to free the 64 VGPRs
+        // they occupy across the whole loop (occupancy experiment, not shipped).
+#pragma unroll
+        for (int d = 0; d < kDitD / 16; ++d) qa[d] = wmma_load_rows(qs + wave * 16 * kDitLd + d * 16, kDitLd);
+#endif
         // r fastest within a warp: the V transpose scatter (vt[(c*8+e)*ld + r]) then writes 32
         // consecutive banks per lane instead of a 16-way conflict; K staging drops 4-way -> 2-way.
         // Global K/V loads lose row coalescing (32 rows x 16B), but staging is ~0.6% of the kernel.
