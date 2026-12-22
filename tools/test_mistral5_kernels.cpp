@@ -237,6 +237,46 @@ void test_moe_mxfp4_dedup_bit_identity(hipStream_t stream) {
         return static_cast<uint16_t>(u >> 16);
     };
 
+    // Compare the specialized reduction at M=1..16 with the same rows from the
+    // generic kernel selected by the ungrouped API at M=17.
+    {
+        constexpr int64_t rows = 17;
+        std::vector<uint16_t> h(rows * A * I), ref(rows * K), got(rows * K);
+        std::vector<int32_t> ids(rows * A);
+        std::vector<float> coef(rows * A), norm(K);
+        auto seed = rng;
+        for (auto &v : h) v = to_bf16(u_x(seed));
+        for (auto &v : norm) v = u_x(seed);
+        for (int64_t i = 0; i < rows * A; ++i) {
+            ids[i] = static_cast<int32_t>(i % E);
+            coef[i] = (i % 17 == 0) ? 0.0f : u_x(seed);
+            if (i % 13 == 0) {
+                ids[i] = (i & 1) ? -1 : E;
+                coef[i] = NAN;  // Invalid routes must be skipped even with a non-finite weight.
+            }
+        }
+        DeviceBuffer<uint16_t> dh(h.size(), "h"), dy(got.size(), "y");
+        DeviceBuffer<int32_t> di(ids.size(), "ids");
+        DeviceBuffer<float> dc(coef.size(), "coef"), dn(K, "norm"), dp(rows * A * K, "partial");
+        FAF_HIP_CHECK(hipMemcpyAsync(dh.get(), h.data(), h.size() * 2, hipMemcpyHostToDevice, stream), "h2d");
+        FAF_HIP_CHECK(hipMemcpyAsync(di.get(), ids.data(), ids.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+        FAF_HIP_CHECK(hipMemcpyAsync(dc.get(), coef.data(), coef.size() * 4, hipMemcpyHostToDevice, stream), "h2d");
+        FAF_HIP_CHECK(hipMemcpyAsync(dn.get(), norm.data(), K * 4, hipMemcpyHostToDevice, stream), "h2d");
+        auto run = [&](int64_t m, uint16_t *out) {
+            FAF_HIP_CHECK(hipMemsetAsync(dy.get(), m == rows ? 0xff : 0x55, m * K * 2, stream), "poison output");
+            linear_mxfp4_experts_combine(dh.get(), v2, E, di.get(), dc.get(), m, A, dy.get(), Act::BF16, stream,
+                                         dp.get(), dn.get(), 1e-5f);
+            FAF_HIP_CHECK(hipMemcpyAsync(out, dy.get(), m * K * 2, hipMemcpyDeviceToHost, stream), "d2h");
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+        };
+        run(rows, ref.data());
+        for (int64_t m = 1; m < rows; ++m) {
+            run(m, got.data());
+            FAF_CHECK(std::memcmp(ref.data(), got.data(), m * K * 2) == 0, "MXFP4 combine+norm mismatch M=", m);
+        }
+        std::printf("[PASS] moe_mxfp4: BF16 combine+norm M=1..16 matches M=17\n");
+    }
+
     for (int64_t M : {2, 4, 8, 16}) {
         std::vector<float> x_f(M * K), coef_h(M * A);
         std::vector<uint16_t> x_bf(M * K);

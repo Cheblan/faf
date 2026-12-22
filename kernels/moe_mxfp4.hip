@@ -502,7 +502,7 @@ void mxfp4_combine_reduce_kernel(const float *__restrict__ partial, const int32_
     store(y, idx, acc);
 }
 
-template <typename T>
+template <typename T, bool Decode = false>
 __launch_bounds__(256) __global__
 void mxfp4_combine_reduce_rmsnorm_kernel(const float *__restrict__ partial, const int32_t *__restrict__ ids,
                                          const float *__restrict__ coef, int64_t E, int64_t M, int64_t A,
@@ -515,23 +515,44 @@ void mxfp4_combine_reduce_rmsnorm_kernel(const float *__restrict__ partial, cons
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    constexpr int kMaxPerThread = 8;
+    constexpr int kMaxPerThread = Decode ? 3 : 8;
     float vals[kMaxPerThread];
     float ss = 0.0f;
     int k = 0;
-    for (int64_t n = tid; n < K_out; n += 256, ++k) {
-        float acc = 0.0f;
-        for (int64_t a = 0; a < A; ++a) {
-            const int64_t ma = m * A + a;
+    if constexpr (Decode) {
+        // The 768-wide decode row has exactly three elements per lane. Visit each
+        // route once, preserving both the expert order and the sum of squares.
+        float acc[3] = {};
+        for (int64_t a = 0; a < 10; ++a) {
+            const int64_t ma = m * 10 + a;
             const int32_t eid = ids[ma];
             const float c = coef[ma];
             if (eid >= 0 && eid < E && c != 0.0f) {
-                acc += c * partial[ma * K_out + n];
+#pragma unroll
+                for (int j = 0; j < 3; ++j) acc[j] += c * partial[ma * 768 + tid + 256 * j];
             }
         }
-        const float v = (sizeof(T) == 2) ? bf16_bits_to_f32(f32_to_bf16_bits(acc)) : acc;
-        vals[k] = v;
-        ss += v * v;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const float v = as_stored<T>(acc[j]);
+            vals[j] = v;
+            ss += v * v;
+        }
+    } else {
+        for (int64_t n = tid; n < K_out; n += 256, ++k) {
+            float acc = 0.0f;
+            for (int64_t a = 0; a < A; ++a) {
+                const int64_t ma = m * A + a;
+                const int32_t eid = ids[ma];
+                const float c = coef[ma];
+                if (eid >= 0 && eid < E && c != 0.0f) {
+                    acc += c * partial[ma * K_out + n];
+                }
+            }
+            const float v = (sizeof(T) == 2) ? bf16_bits_to_f32(f32_to_bf16_bits(acc)) : acc;
+            vals[k] = v;
+            ss += v * v;
+        }
     }
     ss = wave32_sum(ss);
     if (lane == 0) s_red[wave] = ss;
@@ -543,9 +564,10 @@ void mxfp4_combine_reduce_rmsnorm_kernel(const float *__restrict__ partial, cons
     }
     __syncthreads();
     const float inv = s_red[0];
+    const int64_t width = Decode ? 768 : K_out;
     k = 0;
-    for (int64_t n = tid; n < K_out; n += 256, ++k) {
-        store(y, m * K_out + n, vals[k] * inv * norm_w[n]);
+    for (int64_t n = tid; n < width; n += 256, ++k) {
+        store(y, m * width + n, vals[k] * inv * norm_w[n]);
     }
 }
 
@@ -554,6 +576,13 @@ inline void launch_mxfp4_combine_reduce_t(const float *partial, const int32_t *i
                                           int64_t M, int64_t A, int64_t K_out, T *y, const float *norm_w,
                                           float norm_eps, hipStream_t stream) {
     if (norm_w != nullptr && K_out <= 2048) {
+        if constexpr (sizeof(T) == 2) {
+            if (M <= 16 && A == 10 && K_out == 768) {
+                hipLaunchKernelGGL((mxfp4_combine_reduce_rmsnorm_kernel<T, true>), dim3(static_cast<unsigned>(M)),
+                                   dim3(256), 0, stream, partial, ids, coef, E, M, A, K_out, norm_w, norm_eps, y);
+                return;
+            }
+        }
         hipLaunchKernelGGL(mxfp4_combine_reduce_rmsnorm_kernel<T>, dim3(static_cast<unsigned>(M)), dim3(256), 0, stream,
                            partial, ids, coef, E, M, A, K_out, norm_w, norm_eps, y);
     } else {
