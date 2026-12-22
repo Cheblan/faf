@@ -24,6 +24,7 @@
 #include "serve/structured_output.hpp"
 #include "serve/suffix_draft.hpp"
 #include "serve/think_nudge.hpp"
+#include "serve/tool_loop_guard.hpp"
 #include "serve/token_mask.hpp"
 #include "serve/tokenizer.hpp"
 
@@ -659,6 +660,7 @@ struct GenerationResult {
     BackendStats backend;  // this request's share (wait_max: the longest wait of the session so far)
     bool thinking_budget_hit = false;  // the engine closed the think block (kThinkingStop was fed)
     int64_t think_nudges = 0;          // thinking nudges fed (serve/think_nudge.hpp)
+    int64_t tool_loop_aborts = 0;      // open tool calls aborted on exact periodic dead loop (serve/tool_loop_guard.hpp)
     int64_t think_end_blocked = 0;     // rows where the guard took out an end of turn that was the top token
     int64_t text_end_blocked = 0;      // the same, in the text channel, where the message could not have ended yet
     int64_t think_closed_for_call = 0;  // think blocks closed ahead of a tool call begun inside them (think_close_on_call)
@@ -704,6 +706,7 @@ struct EngineStats {
     int64_t mtp_drafted_tokens = 0, mtp_accepted_tokens = 0, mtp_verify_steps = 0;
     int64_t arbiter_verify_batches = 0, arbiter_verify_runs = 0;
     int64_t think_nudges = 0;  // thinking nudges fed
+    int64_t tool_loop_aborts = 0;  // GenerationResult::tool_loop_aborts, summed
     int64_t think_end_blocked = 0;  // GenerationResult::think_end_blocked, summed
     int64_t text_end_blocked = 0;   // GenerationResult::text_end_blocked, summed
     int64_t written_tool_calls = 0;  // GenerationResult::ends_on_written_call, summed
@@ -830,6 +833,9 @@ public:
         bool think_nudge = true;
         ThinkWatch::Policy think_nudge_policy;  // when it fires (config think-nudge-rate / -min-tokens)
         std::string think_nudge_wording = "commit";  // nudge 1's text (config think-nudge-wording; think_nudge1_text)
+        // Exact periodic dead-loop guard inside open tool calls (serve/tool_loop_guard.hpp).
+        bool tool_loop_guard = true;
+        ToolLoopGuard::Policy tool_loop_policy;
         // The think-block guard (config think-end-guard): <|im_end|> / <|endoftext|> are never sampled while the think
         // block or a tool call is open (ban_tokens). Off only for like-for-like comparisons with engines that don't have it.
         bool think_end_guard = true;

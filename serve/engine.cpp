@@ -241,6 +241,7 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     FAF_CHECK(options_.capture_dir.empty() || std::filesystem::is_directory(options_.capture_dir),
                 "Engine: capture_dir '", options_.capture_dir, "' is not a directory");
     (void)ThinkWatch{options_.think_nudge_policy};  // a bad nudge policy fails here, at startup, not on a request
+    (void)ToolLoopGuard{options_.tool_loop_policy};
     be_.reset();
     idle_since_ = now_s();
     const int n = be_.n_seqs();
@@ -1222,6 +1223,7 @@ void Engine::run(Job &job, Slot &sl) {
             stats_.mtp_drafted_tokens += res.mtp_drafted_tokens;
             sl.mtp_drafted += res.mtp_drafted_tokens;
             stats_.think_nudges += res.think_nudges;
+            stats_.tool_loop_aborts += res.tool_loop_aborts;
             stats_.think_end_blocked += res.think_end_blocked;
             stats_.text_end_blocked += res.text_end_blocked;
             stats_.written_tool_calls += res.ends_on_written_call ? 1 : 0;
@@ -1575,6 +1577,9 @@ void Engine::run(Job &job, Slot &sl) {
         parser_cfg.literal_tags = options_.literal_tags && !so;
         OutputParser parser(tok_, parser_cfg);
         ThinkWatch watch{options_.think_nudge_policy};
+        ToolLoopGuard tool_guard{options_.tool_loop_policy};
+        int64_t tool_loop_seen_calls = 0;
+        bool tool_loop_hit = false;
         // The think-block guard: no end of turn while the think block or a tool call is open - the model reaches for
         // <|im_end|> when it means to name a tag in inline code (`</tool_call>`) or in code it writes into a call
         // (`id_of("<|im_end|>")`), ending the turn mid thought or mid call.
@@ -1616,6 +1621,26 @@ void Engine::run(Job &job, Slot &sl) {
         bool tool_prefix_fed = req.force_tool_prefix.empty();
         const auto watch_tok = [&](int32_t t) {
             sampler.observe(t);
+            const int64_t calls_seen = parser.tool_calls() + parser.malformed_calls();
+            if (!parser.in_call()) {
+                tool_loop_seen_calls = calls_seen;
+                tool_guard.reset();
+            } else {
+                if (calls_seen != tool_loop_seen_calls) {
+                    tool_loop_seen_calls = calls_seen;
+                    tool_guard.reset();
+                }
+                if (options_.tool_loop_guard && !tool_loop_hit && tool_guard.observe(t)) {
+                    tool_loop_hit = true;
+                    ++res.tool_loop_aborts;
+                    LogEvent(LogLevel::Warning, "tool_loop")
+                        .num("at", (long long)tool_guard.tokens())
+                        .num("period", (long long)tool_guard.period())
+                        .num("run", (long long)tool_guard.run())
+                        .word("action", "abort")
+                        .emit();
+                }
+            }
             if (!parser.in_reasoning()) return;
             const std::string piece = tok_.decode({t});
             if (options_.think_nudge) watch.observe(t, piece);
@@ -1927,7 +1952,7 @@ void Engine::run(Job &job, Slot &sl) {
                     reason = "stop";
                     break;
                 }
-                if (res.completion_tokens >= req.max_tokens) {
+                if (tool_loop_hit || res.completion_tokens >= req.max_tokens) {
                     reason = "length";
                     break;
                 }
@@ -2365,7 +2390,7 @@ void Engine::run(Job &job, Slot &sl) {
                         if (so) so->feed(v);
                         const bool st = feed_with_logprob(v, ml, j);
                         if (!events.empty()) sink.on_events(events), events.clear();
-                        if (st || res.completion_tokens >= req.max_tokens) {
+                        if (st || tool_loop_hit || res.completion_tokens >= req.max_tokens) {
                             reason = st ? "stop" : "length";
                             ended = true;
                             ++j;
@@ -2521,7 +2546,7 @@ void Engine::run(Job &job, Slot &sl) {
                     const bool st = feed_with_logprob(v, ml, j);
                     if (!events.empty()) sink.on_events(events), events.clear();
                     step(k, j, j + 1);  // v is emitted by the next step
-                    if (st || res.completion_tokens >= req.max_tokens) {
+                    if (st || tool_loop_hit || res.completion_tokens >= req.max_tokens) {
                         reason = st ? "stop" : "length";
                         break;
                     }

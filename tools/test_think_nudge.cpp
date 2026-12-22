@@ -3,6 +3,7 @@
 
 #include "common/check.hpp"
 #include "serve/think_nudge.hpp"
+#include "serve/tool_loop_guard.hpp"
 #include "serve/tokenizer.hpp"
 
 #include <cstdio>
@@ -175,6 +176,58 @@ void test_bpe_roundtrip(const std::string &tok_path) {
 
 }  // namespace
 
+void test_tool_loop_guard() {
+    // Detects exact periods L = 1, 7, 40, 256, 512 past min_tokens.
+    for (int64_t L : {1, 7, 40, 256, 512}) {
+        ToolLoopGuard g;
+        bool fired = false;
+        // Prefix of non-periodic noise so we test detection mid-call too.
+        for (int64_t i = 0; i < 300; ++i) {
+            FAF_CHECK(!g.observe((int32_t)(100000 + i)), "noise triggered tool loop guard for L=", L);
+        }
+        const int64_t need = std::max<int64_t>(1024, 4 * L);
+        for (int64_t i = 0; i < 300 + need + 128; ++i) {
+            const int32_t tok = (int32_t)(10 + (i % L));
+            if (g.observe(tok)) {
+                fired = true;
+                FAF_CHECK(g.period() == L || L % g.period() == 0, "unexpected period ", g.period(), " for L=", L);
+                FAF_CHECK(g.tokens() >= 1536, "fired before min_tokens for L=", L);
+                break;
+            }
+        }
+        FAF_CHECK(fired, "ToolLoopGuard failed to detect exact loop for L=", L);
+    }
+
+    // Near-periodic boilerplate (e.g. repeated unit tests / JSON objects with 1 varying token per block) must NOT fire.
+    {
+        ToolLoopGuard g;
+        for (int64_t block = 0; block < 200; ++block) {
+            for (int64_t j = 0; j < 39; ++j) {
+                FAF_CHECK(!g.observe((int32_t)(500 + j)), "boilerplate false positive on constant token");
+            }
+            FAF_CHECK(!g.observe((int32_t)(90000 + block)), "boilerplate false positive on varying token");
+        }
+    }
+
+    // reset() clears state cleanly between consecutive tool calls.
+    {
+        ToolLoopGuard g;
+        for (int64_t i = 0; i < 1400; ++i) FAF_CHECK(!g.observe(42), "must not fire before min_tokens");
+        g.reset();
+        for (int64_t i = 0; i < 1400; ++i) FAF_CHECK(!g.observe(42), "reset must restart min_tokens counter");
+        bool fired = false;
+        for (int64_t i = 0; i < 300; ++i) {
+            if (g.observe(42)) {
+                fired = true;
+                break;
+            }
+        }
+        FAF_CHECK(fired, "must fire once post-reset call reaches min_tokens with periodic tail");
+    }
+
+    std::printf("test_think_nudge: ToolLoopGuard unit tests passed\n");
+}
+
 int main(int argc, char **argv) {
     test_paragraph_break_immediate();
     test_boundary_wait_non_ws();
@@ -182,6 +235,7 @@ int main(int argc, char **argv) {
     test_defer_horizontal_ws();
     test_defer_mid_utf8();
     test_nudge2_progression();
+    test_tool_loop_guard();
     std::printf("test_think_nudge: ThinkWatch unit tests passed\n");
     if (argc > 1) test_bpe_roundtrip(argv[1]);
     return 0;
