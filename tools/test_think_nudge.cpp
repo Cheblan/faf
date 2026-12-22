@@ -2,11 +2,15 @@
 // Usage: test_think_nudge [tokenizer.json]
 
 #include "common/check.hpp"
+#include "serve/engine.hpp"
 #include "serve/think_nudge.hpp"
 #include "serve/tool_loop_guard.hpp"
 #include "serve/tokenizer.hpp"
+#include "tools/test_support.hpp"
 
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -228,6 +232,124 @@ void test_tool_loop_guard() {
     std::printf("test_think_nudge: ToolLoopGuard unit tests passed\n");
 }
 
+void test_engine_loop_aborts() {
+    test_support::TempDir tmp("think_nudge", "e2e");
+    const std::string tok_path = test_support::write_synthetic_tokenizer("think_nudge_e2e");
+    const Tokenizer tok(tok_path);
+    const int32_t ok_id = tok.encode("ok")[0];
+    const int32_t a_id = tok.encode("a")[0];
+    const int32_t b_id = tok.encode("b")[0];
+    const int32_t think_end = tok.id_of("</think>");
+    const int32_t call_begin = tok.id_of("<tool_call>");
+    FAF_CHECK(ok_id >= 0 && a_id >= 0 && b_id >= 0 && think_end >= 0 && call_begin >= 0,
+              "synthetic tokenizer missing required tokens");
+
+    struct LoopSink final : GenerationSink {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        int tool_calls = 0;
+        GenerationResult res;
+        void on_start() override {}
+        void on_events(std::vector<OutputEvent> &e) override {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto &ev : e)
+                if (ev.kind == OutputEvent::Kind::ToolCall || ev.kind == OutputEvent::Kind::ToolCallStart ||
+                    ev.kind == OutputEvent::Kind::ToolCallArgs)
+                    ++tool_calls;
+        }
+        void on_done(const GenerationResult &r) override {
+            std::lock_guard<std::mutex> lk(mu);
+            res = r;
+            done = true;
+            cv.notify_all();
+        }
+        bool cancelled() override { return false; }
+    };
+
+    class ScriptedBackend final : public test_support::StubLmBackend {
+    public:
+        ScriptedBackend(int32_t vocab, std::vector<int32_t> prefix, std::vector<int32_t> cycle)
+            : vocab_(vocab), prefix_(std::move(prefix)), cycle_(std::move(cycle)) {}
+        int64_t capacity() const override { return 8192; }
+        int64_t logits_row() const override { return vocab_; }
+        std::vector<float> forward(const std::vector<int32_t> &, bool) override {
+            std::vector<float> l((size_t)vocab_, -10.0f);
+            int32_t pick = (step_ < (int64_t)prefix_.size())
+                               ? prefix_[(size_t)step_]
+                               : cycle_[(size_t)((step_ - (int64_t)prefix_.size()) % (int64_t)cycle_.size())];
+            ++step_;
+            l[(size_t)pick] = 5.0f;
+            return l;
+        }
+    private:
+        int32_t vocab_;
+        std::vector<int32_t> prefix_, cycle_;
+        int64_t step_ = 0;
+    };
+
+    // 1. Periodic <think> loop: fires nudge 1 + nudge 2, then aborts via think-loop-abort well before max_tokens.
+    {
+        ScriptedBackend be(tok.size(), {}, {a_id, b_id});
+        Engine::Options opts;
+        opts.think_nudge = true;
+        opts.think_nudge_policy.min_tokens = 128;
+        opts.think_nudge_policy.window = 64;
+        opts.think_nudge_policy.min_gap = 128;
+        opts.think_nudge_policy.boundary_wait = 16;
+        opts.think_loop_abort = true;
+        opts.think_loop_policy = {256, 256, 64, 4, 32};
+        Engine eng(be, tok, opts);
+        GenerationRequest req;
+        req.prompt = {ok_id};
+        req.max_tokens = 5000;
+        req.sampling.temperature = 0.0;
+        req.parser.thinking = true;
+        auto sink = std::make_shared<LoopSink>();
+        eng.submit(std::move(req), sink);
+        std::unique_lock<std::mutex> lk(sink->mu);
+        FAF_CHECK(sink->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sink->done; }),
+                  "think loop E2E timed out");
+        FAF_CHECK(sink->res.finish_reason == "length" && sink->res.think_nudges == 2 &&
+                      sink->res.think_loop_aborts == 1 && sink->res.tool_loop_aborts == 0 &&
+                      sink->res.completion_tokens < 2000,
+                  "think loop abort mismatch: finish=", sink->res.finish_reason,
+                  " nudges=", sink->res.think_nudges,
+                  " think_aborts=", sink->res.think_loop_aborts,
+                  " tool_aborts=", sink->res.tool_loop_aborts,
+                  " comp=", sink->res.completion_tokens);
+    }
+
+    // 2. Periodic open <tool_call> loop: aborts via tool-loop-guard and emits 0 broken tool calls.
+    {
+        ScriptedBackend be(tok.size(), {think_end, call_begin}, {a_id, b_id});
+        Engine::Options opts;
+        opts.think_nudge = false;
+        opts.tool_loop_guard = true;
+        opts.tool_loop_policy = {256, 256, 64, 4, 32};
+        Engine eng(be, tok, opts);
+        GenerationRequest req;
+        req.prompt = {ok_id};
+        req.max_tokens = 5000;
+        req.sampling.temperature = 0.0;
+        req.parser.thinking = true;
+        auto sink = std::make_shared<LoopSink>();
+        eng.submit(std::move(req), sink);
+        std::unique_lock<std::mutex> lk(sink->mu);
+        FAF_CHECK(sink->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sink->done; }),
+                  "tool loop E2E timed out");
+        FAF_CHECK(sink->res.finish_reason == "length" && sink->res.tool_loop_aborts == 1 &&
+                      sink->res.think_loop_aborts == 0 && sink->tool_calls == 0 &&
+                      sink->res.completion_tokens < 1000,
+                  "tool loop abort mismatch: finish=", sink->res.finish_reason,
+                  " tool_aborts=", sink->res.tool_loop_aborts,
+                  " calls=", sink->tool_calls,
+                  " comp=", sink->res.completion_tokens);
+    }
+
+    std::printf("test_think_nudge: Engine E2E loop-abort tests passed\n");
+}
+
 int main(int argc, char **argv) {
     test_paragraph_break_immediate();
     test_boundary_wait_non_ws();
@@ -236,6 +358,7 @@ int main(int argc, char **argv) {
     test_defer_mid_utf8();
     test_nudge2_progression();
     test_tool_loop_guard();
+    test_engine_loop_aborts();
     std::printf("test_think_nudge: ThinkWatch unit tests passed\n");
     if (argc > 1) test_bpe_roundtrip(argv[1]);
     return 0;

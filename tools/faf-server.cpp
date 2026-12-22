@@ -548,6 +548,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::string capture_dir = settings.text("capture-dir");  // empty: no capture
     const bool think_nudge = settings.on("think-nudge");
     const bool tool_loop_guard = settings.on("tool-loop-guard");
+    const bool think_loop_abort = settings.on("think-loop-abort");
     const bool think_end_guard = settings.on("think-end-guard");
     const bool text_end_guard = settings.on("text-end-guard");
     const bool literal_tags =
@@ -947,6 +948,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     slog(LogLevel::Debug, "startup: MTP speculative sampling (T > 0): %s", eng_opts.mtp_speculative_str().c_str());
     eng_opts.think_nudge = think_nudge;
     eng_opts.tool_loop_guard = tool_loop_guard;
+    eng_opts.think_loop_abort = think_loop_abort;
     eng_opts.think_nudge_policy = nudge_policy;
     eng_opts.think_nudge_wording = nudge_wording;
     eng_opts.think_end_guard = think_end_guard;
@@ -1307,6 +1309,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     eng_opts.mtp_ema_decay = (float)settings.number("mtp-ema-decay");
     eng_opts.think_nudge = settings.on("think-nudge");
     eng_opts.tool_loop_guard = settings.on("tool-loop-guard");
+    eng_opts.think_loop_abort = settings.on("think-loop-abort");
     eng_opts.think_nudge_policy = nudge_policy;
     eng_opts.think_nudge_wording = nudge_wording;
     eng_opts.think_end_guard = settings.on("think-end-guard");
