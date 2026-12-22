@@ -31,6 +31,10 @@ void linear_q6_wmma_packed(const uint16_t *x_packed, const Q6DeviceView &w, void
                            hipStream_t stream);
 void linear_q8_wmma_packed(const uint16_t *x_packed, const Q8DeviceView &w, void *y, int64_t M, Act out_act,
                            hipStream_t stream);
+// Fused Q8 Panel16 G64 packed-activation WMMA -> BF16 clamped_relu2 -> F16 x_packed [N/16][R_pad][16].
+// Eliminates separate clamped_relu2 and linear_pack_x_f16 passes between dense/shared w1 and w2.
+void linear_q8_wmma_packed_relu2_pack_f16(const uint16_t *x_packed_in, const Q8DeviceView &w, uint16_t *x_packed_out,
+                                          int64_t M, float clamp_scale, hipStream_t stream);
 
 // x 16-byte aligned; y must not overlap x. out_act == act, or BF16 x -> F32 y.
 void linear_q4_wmma(const void *x, const Q4DeviceView &w, void *y, int64_t M, Act act, Act out_act, hipStream_t stream);
