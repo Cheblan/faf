@@ -5,7 +5,8 @@ text, validated by the engine's own option table), start / stop / restart, and s
 It does not download weights.
 
 Supported engine runtimes (`--runtime`):
-- `auto` (default): detects Podman socket, Docker socket, or user `systemd`.
+- `auto` (default): detects supervisor socket (`/run/faf/control.sock`), Podman socket, Docker socket, or user `systemd`.
+- `supervisor`: controls `faf-server` directly through `faf-supervisor` over a local Unix socket (no Docker or systemd required).
 - `podman`: controls the engine container through the Podman API unix socket.
 - `docker`: controls the engine container through the Docker API unix socket.
 - `systemd-user` / `systemd`: controls a bare-metal `faf-server.service` unit via `systemctl` and `journalctl`.
@@ -26,6 +27,43 @@ webui/up.sh --runtime docker    # MODELS_DIR=/models  PROFILES_DIR=~/.config/faf
 
 In Docker mode, `up.sh` passes the host `video`/`render` GIDs to the engine container and runs `faf-webui`
 under your UID plus the Docker socket's GID so profile files stay owned by your user.
+
+## Run standalone with `faf-supervisor` (no Docker, no systemd)
+
+If you run `faf-server` straight from a `git pull` checkout without containers or systemd, `faf-supervisor` wraps the server behind a local Unix socket (5 endpoints: status, start, stop, restart, logs).
+
+Build the checker, both Go binaries, and the frontend (re-run `cfgcheck` and `npm run build` after pulling updates so the WebUI option schema stays in sync with `faf-server`):
+
+```sh
+c++ -std=c++20 -O2 -I. webui/cfgcheck.cpp serve/server_config.cpp -o webui/bin/cfgcheck
+(cd webui && go build -o bin/faf-webui . && go build -o bin/faf-supervisor ./cmd/supervisor)
+(cd webui/frontend && npm ci && npm run build)
+```
+
+Start both processes (e.g. in tmux or two terminals):
+
+```sh
+mkdir -p ~/.config/faf/profiles /tmp/faf-run
+
+./webui/bin/faf-supervisor \
+  --server ./build/prod/faf-server \
+  --config ~/.config/faf/profiles/.active.conf \
+  --socket /tmp/faf-run/control.sock
+```
+
+```sh
+./webui/bin/faf-webui \
+  --runtime supervisor \
+  --socket /tmp/faf-run/control.sock \
+  --profiles ~/.config/faf/profiles \
+  --checker ./webui/bin/cfgcheck \
+  --static ./webui/frontend/dist \
+  --docs ./docs/CONFIGURATION.md \
+  --seed ./deploy \
+  --host 127.0.0.1 --port 5380
+```
+
+Open `http://127.0.0.1:5380/` (tunnel over SSH, or pass `--host 0.0.0.0` only on a trusted LAN since there is no auth). Pass `--autostart=false` to `faf-supervisor` if you do not want it launching `faf-server` immediately on startup.
 
 ## Run natively with systemd (no containers)
 
