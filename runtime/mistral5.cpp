@@ -1046,7 +1046,10 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     const int64_t q_dim = dm.q_dim(), kv_dim = dm.kv_dim();
     const size_t off = static_cast<size_t>(run.first) * elem_bytes_;
     auto *qkv = dsa_qkv_.get() + off * (q_dim + 2 * kv_dim);
-    auto *q = dsa_q_.get() + off * q_dim;
+    // A single-row segment already has contiguous Q, even inside a packed batch.
+    // The attention read precedes reuse of dsa_qkv_ on the same stream.
+    const bool direct_q = T == 1;
+    auto *q = direct_q ? qkv : dsa_q_.get() + off * q_dim;
     auto *ao = dsa_ao_.get() + off * q_dim;
     const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
     uint8_t *k_idx_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_bk_base(dsa_layer_idx) : kv_pool_->mtp_bk_base();
@@ -1055,9 +1058,10 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
 
     if (use_kv8) {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
-        void *v_kv_out = (save_verify && T > 1) ? verify_dsa_kv_[dsa_layer_idx].get() + off * 2 * kv_dim
-                                              : nullptr;
-        split_dsa_q_kv8(qkv, q, v_kv_out, T, q_dim, kv_dim, act, stream_);
+        if (!direct_q) {
+            void *v_kv_out = save_verify ? verify_dsa_kv_[dsa_layer_idx].get() + off * 2 * kv_dim : nullptr;
+            split_dsa_q_kv8(qkv, q, v_kv_out, T, q_dim, kv_dim, act, stream_);
+        }
         const void *k_new = qkv + static_cast<size_t>(q_dim) * elem_bytes_;
         const void *v_new = qkv + static_cast<size_t>(q_dim + kv_dim) * elem_bytes_;
         kv8_commit(k_new, v_new, q_dim + 2 * kv_dim, T, pos0,
@@ -1069,8 +1073,12 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
         uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
-        split_dsa_qkv_and_cache(qkv, q, k_cache, v_cache, T, pos0, q_dim, kv_dim, act, stream_,
-                                bt, page_stride);
+        if (direct_q)
+            split_dsa_qkv_and_cache(qkv + q_dim * elem_bytes_, nullptr, k_cache, v_cache, T, pos0,
+                                    0, kv_dim, act, stream_, bt, page_stride);
+        else
+            split_dsa_qkv_and_cache(qkv, q, k_cache, v_cache, T, pos0, q_dim, kv_dim, act, stream_,
+                                    bt, page_stride);
     }
 
     {
