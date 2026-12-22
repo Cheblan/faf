@@ -216,7 +216,8 @@ __device__ __forceinline__ __amdgpu_buffer_rsrc_t d2s_make_rsrc(const void *p, u
 
 __device__ __forceinline__ uint4 d2s_load_u4_slc(const void *base_uniform, uint32_t byte_off) {
     auto rs = d2s_make_rsrc(base_uniform, 0x7fffffffu);
-    auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, byte_off, 0u, 6 /* SLC|DLC */);
+    // SLC (4) bypasses the 32 MiB MALL without dropping L2 reuse of scale/minv groups (faster than SLC|DLC=6).
+    auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, byte_off, 0u, 4 /* SLC */);
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
@@ -260,7 +261,8 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-template <int64_t K, int MR, bool FUSE_HIST1, bool P16, bool PIN_MALL>
+// MALL_MODE: 0 = cached, 1 = unconditional SLC stream (branch-free, pin_bytes == 0), 2 = pin first pin_bytes + stream tail
+template <int64_t K, int MR, bool FUSE_HIST1, bool P16, int MALL_MODE>
 __global__ void __launch_bounds__(kThreads)
     draft2s_preview_q4_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ q,
                               const uint16_t *__restrict__ scale, const uint16_t *__restrict__ minv,
@@ -306,7 +308,9 @@ __global__ void __launch_bounds__(kThreads)
             const int64_t c = k / 32;
             if constexpr (P16) {
                 const size_t tile_off = (size_t)(p * kChunks + c) * 256 + (size_t)rr * 16;
-                if constexpr (PIN_MALL) {
+                if constexpr (MALL_MODE == 1) {
+                    lo = d2s_load_u4_slc(q, (uint32_t)tile_off);
+                } else if constexpr (MALL_MODE == 2) {
                     lo = (tile_off >= pin_bytes) ? d2s_load_u4_slc(q, (uint32_t)tile_off)
                                                  : *reinterpret_cast<const uint4 *>(q + tile_off);
                 } else {
@@ -316,7 +320,9 @@ __global__ void __launch_bounds__(kThreads)
                 mn = bf16_bits_to_f32(minv[(p * kGroups + k / G) * 16 + rr]);
             } else {
                 const size_t tile_off = (size_t)n * (K / 2) + (size_t)c * 16;
-                if constexpr (PIN_MALL) {
+                if constexpr (MALL_MODE == 1) {
+                    lo = d2s_load_u4_slc(q, (uint32_t)tile_off);
+                } else if constexpr (MALL_MODE == 2) {
                     lo = (tile_off >= pin_bytes) ? d2s_load_u4_slc(q, (uint32_t)tile_off)
                                                  : *reinterpret_cast<const uint4 *>(q + tile_off);
                 } else {
@@ -748,30 +754,38 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
     if (fast_q4) {
         const dim3 qgrid((unsigned)((p.V + 15) / 16), 1);
         const bool p16 = (p.P_q4.layout == WeightLayout::Panel16);
-        // Pin draft_head_2s (reused every draft step) up to 28 MiB in 32 MiB MALL; stream the tail and
-        // stream all of lm_head_2s (one-shot ~157 MiB scan at R=1024) with SLC|DLC so it never evicts the prefix.
+        // Pin draft_head_2s (reused every draft step) up to 28 MiB in 32 MiB MALL; stream the tail.
+        // For lm_head_2s (pin_bytes == 0, one-shot ~150 MiB scan), use the branch-free StreamAll instantiation:
+        // avoids the tile_off >= pin_bytes branch that regressed M=8 by ~426 us on gfx1151.
         const size_t q_bytes = (size_t)p.V * (size_t)(p.R / 2);
         const size_t pin_bytes = (p.row_map != nullptr) ? kDraft2SMallPinBytes : 0u;
-        const bool pin_mall = (q_bytes > pin_bytes);
+        const int mall_mode = (q_bytes <= pin_bytes) ? 0 : (pin_bytes == 0u ? 1 : 2);
         auto launch_chunk = [&](auto k_c, auto mr_c, int64_t t0, int64_t ct) {
             constexpr int64_t RK = decltype(k_c)::value;
             constexpr int MR = decltype(mr_c)::value;
             const uint16_t *x_c = xr + t0 * p.R;
             float *y_c = preview + t0 * p.V;
             uint32_t *rn_c = row_nan + t0;
-            if (pin_mall) {
+            if (mall_mode == 1) {
                 if (p16)
-                    draft2s_preview_q4_kernel<RK, MR, false, true, true><<<qgrid, kThreads, 0, stream>>>(
+                    draft2s_preview_q4_kernel<RK, MR, false, true, 1><<<qgrid, kThreads, 0, stream>>>(
+                        x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, 0u);
+                else
+                    draft2s_preview_q4_kernel<RK, MR, false, false, 1><<<qgrid, kThreads, 0, stream>>>(
+                        x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, 0u);
+            } else if (mall_mode == 2) {
+                if (p16)
+                    draft2s_preview_q4_kernel<RK, MR, false, true, 2><<<qgrid, kThreads, 0, stream>>>(
                         x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, pin_bytes);
                 else
-                    draft2s_preview_q4_kernel<RK, MR, false, false, true><<<qgrid, kThreads, 0, stream>>>(
+                    draft2s_preview_q4_kernel<RK, MR, false, false, 2><<<qgrid, kThreads, 0, stream>>>(
                         x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, pin_bytes);
             } else {
                 if (p16)
-                    draft2s_preview_q4_kernel<RK, MR, false, true, false><<<qgrid, kThreads, 0, stream>>>(
+                    draft2s_preview_q4_kernel<RK, MR, false, true, 0><<<qgrid, kThreads, 0, stream>>>(
                         x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, 0u);
                 else
-                    draft2s_preview_q4_kernel<RK, MR, false, false, false><<<qgrid, kThreads, 0, stream>>>(
+                    draft2s_preview_q4_kernel<RK, MR, false, false, 0><<<qgrid, kThreads, 0, stream>>>(
                         x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, 0u);
             }
         };
