@@ -12,8 +12,34 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <thread>
 
 namespace strix {
+namespace {
+// Element-loop splitter for the host-side solver math: chunks are disjoint, so per-element state
+// (the hist ring, the x0 vector) stays single-owner and the fp64 math per element is unchanged -
+// the result is bit-identical to the serial loop, just spread over cores (unipc was ~0.8 s/step).
+template <class F> void par_for(int64_t n, F &&f) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int nt = (int)std::max(1u, std::min(hw, 16u));
+    if (n < (1 << 16) || nt == 1) {
+        for (int64_t e = 0; e < n; ++e) f(e);
+        return;
+    }
+    const int64_t chunk = (n + nt - 1) / nt;
+    std::vector<std::thread> th;
+    th.reserve((size_t)nt);
+    for (int t = 0; t < nt; ++t) {
+        const int64_t b = (int64_t)t * chunk, e1 = std::min<int64_t>(n, b + chunk);
+        if (b >= e1) break;
+        th.emplace_back([&, b, e1] {
+            for (int64_t e = b; e < e1; ++e) f(e);
+        });
+    }
+    for (auto &t : th) t.join();
+}
+} // namespace
+
 
 namespace {
 
@@ -166,11 +192,11 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
             std::vector<uint16_t> v_uncond = o_dev.to_host();
             std::vector<double> vel_uncond((size_t)n);
             unpatchify(v_uncond, vel_uncond, C, T, H, W, ppf, pph, ppw);
-            for (int64_t e = 0; e < n; ++e) {
+            par_for(n, [&](int64_t e) {
                 const double v =
                     vel_uncond[(size_t)e] + opts.guidance_scale * (vel[(size_t)e] - vel_uncond[(size_t)e]);
                 vel[(size_t)e] = bf16_bits_to_f32(f32_to_bf16_bits((float)v));
-            }
+            });
             neg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_neg0).count();
         }
         if (step == 0 && std::getenv("WAN_VIDEO_DEBUG")) {
@@ -192,24 +218,26 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
             std::fprintf(stderr, "DBG step %d: unipc\n", step), fflush(stderr);
         const auto t_unipc0 = std::chrono::steady_clock::now();
         std::vector<double> x0((size_t)n);
-        for (int64_t e = 0; e < n; ++e) x0[(size_t)e] = uni_pc_convert_model_output(vel[(size_t)e], x[(size_t)e], sigma_t);
+        par_for(n, [&](int64_t e) { x0[(size_t)e] = uni_pc_convert_model_output(vel[(size_t)e], x[(size_t)e], sigma_t); });
         if (step > 0 && has_last) {
-            for (int64_t e = 0; e < n; ++e)
+            par_for(n, [&](int64_t e) {
                 x[(size_t)e] = uni_pc_correct(hist[(size_t)e].back(), last_sample[(size_t)e], x[(size_t)e],
                                               x0[(size_t)e], sched.sigmas, step, this_order, hist[(size_t)e], unipc_);
+            });
         }
-        for (int64_t e = 0; e < n; ++e) {
+        par_for(n, [&](int64_t e) {
             hist[(size_t)e].push_back(x0[(size_t)e]);
             if ((int)hist[(size_t)e].size() > SO) hist[(size_t)e].erase(hist[(size_t)e].begin());
-        }
+        });
         this_order = unipc_.lower_order_final ? std::min((int)unipc_.solver_order, (int)(num_steps - step))
                                               : (int)unipc_.solver_order;
         this_order = std::min(this_order, lower_order_nums + 1);
         last_sample = x;
         has_last = true;
-        for (int64_t e = 0; e < n; ++e)
+        par_for(n, [&](int64_t e) {
             x[(size_t)e] = uni_pc_predict(x0[(size_t)e], x[(size_t)e], sched.sigmas, step, this_order,
                                           hist[(size_t)e], unipc_);
+        });
         if (lower_order_nums < SO) ++lower_order_nums;
         unipc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_unipc0).count();
     }
