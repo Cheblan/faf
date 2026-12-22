@@ -2436,6 +2436,8 @@ void Engine::run(Job &job, Slot &sl) {
                     int64_t j = 0;
                     int32_t v = -1;
                     bool ended = false, cut = false;
+                    LogitRows rej_full;
+                    bool rej_has_full = false;
                     for (; j < k; ++j) {
                         LogitRows full_row_j;
                         LogitRows *row_ptr = &ml;
@@ -2461,10 +2463,16 @@ void Engine::run(Job &job, Slot &sl) {
                             }
                             draft_temp_tuner_.update(mtp_regime, j, overlaps);
                         }
-                        if (v != ids[(size_t)j + 1]) break;
+                        if (v != ids[(size_t)j + 1]) {
+                            if (row_ptr == &full_row_j) {
+                                rej_full = std::move(full_row_j);
+                                rej_has_full = true;
+                            }
+                            break;
+                        }
                         ++res.mtp_accepted_tokens, ++res.completion_tokens;
                         if (so) so->feed(v);
-                        const bool st = feed_with_logprob(v, ml, j);
+                        const bool st = feed_with_logprob(v, *row_ptr, row_idx);
                         if (!events.empty()) sink.on_events(events), events.clear();
                         if (st || tool_loop_hit || think_loop_hit || res.completion_tokens >= req.max_tokens) {
                             reason = st ? "stop" : "length";
@@ -2568,11 +2576,12 @@ void Engine::run(Job &job, Slot &sl) {
                     }
 
                     if (cut) {  // at the budget's stop (above): id and j accepted drafts kept
+                        // Extract row j before resolving the verify so any lazy fallback_row runs while resolving_.
+                        logits = ml.row_of(j);
                         sl.be->keep_verify_prefix(ids, j + 1);
                         prev_round_rollback = true;
                         sl.seq.insert(sl.seq.end(), ids.begin(), ids.begin() + j + 1);
                         step(k, j, j + 1);
-                        logits = ml.row_of(j);
                         continue;
                     }
                     if (ended) {  // keep id + the j accepted drafts in the session, drop the rest
@@ -2583,11 +2592,12 @@ void Engine::run(Job &job, Slot &sl) {
                         break;
                     }
                     if (j == k) {  // all accepted: the last row is the next token's logits
+                        // Extract row k before resolving the verify so any lazy fallback_row runs while resolving_.
+                        logits = ml.row_of(k);
                         sl.be->keep_verify();
                         prev_round_rollback = false;
                         sl.seq.insert(sl.seq.end(), ids.begin(), ids.end());
                         step(k, k, k + 1);
-                        logits = ml.row_of(k);
                         continue;
                     }
                     // Draft j rejected; v is this position's sampled token. Keep id and the j accepted drafts from the
@@ -2603,9 +2613,11 @@ void Engine::run(Job &job, Slot &sl) {
                     sl.be->keep_verify_prefix(ids, j + 1);
                     prev_round_rollback = true;
                     sl.seq.insert(sl.seq.end(), ids.begin(), ids.begin() + j + 1);
+                    const LogitRows &rej_rows = rej_has_full ? rej_full : ml;
+                    const int64_t rej_idx = rej_has_full ? 0 : j;
                     if (v == im_end_ || v == eot_) {
                         if (req.raw_completion && req.logprobs)
-                            pending_lps.push_back(sampler.compute_logprob(ml, j, v, req.top_logprobs));
+                            pending_lps.push_back(sampler.compute_logprob(rej_rows, rej_idx, v, req.top_logprobs));
                         step(k, j, j + 1);
                         reason = "stop";
                         break;
@@ -2619,7 +2631,7 @@ void Engine::run(Job &job, Slot &sl) {
                         continue;
                     }
                     if (so) so->feed(v);
-                    const bool st = feed_with_logprob(v, ml, j);
+                    const bool st = feed_with_logprob(v, rej_rows, rej_idx);
                     if (!events.empty()) sink.on_events(events), events.clear();
                     step(k, j, j + 1);  // v is emitted by the next step
                     if (st || tool_loop_hit || think_loop_hit || res.completion_tokens >= req.max_tokens) {
@@ -2646,8 +2658,8 @@ void Engine::run(Job &job, Slot &sl) {
                 prev_round_rollback = false;
             }
             FAF_CHECK(ml.rows == 1, "Engine: verify of 1 token (no draft) returned ", ml.rows, " logits rows");
-            sl.be->keep_verify();
             logits = ml.row_of(0);
+            sl.be->keep_verify();
             sl.seq.push_back(id);
             step(0, 0, 1);
             const float decay = mtp_cfg.ema_decay;

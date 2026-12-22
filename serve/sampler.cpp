@@ -91,6 +91,18 @@ const uint32_t *LogitMasks::row(int64_t r) const {
     return bits.data() + r * words;
 }
 
+LogitMasks LogitMasks::slice_row(int64_t r) const {
+    LogitMasks out;
+    out.bias = bias;
+    if (has_bits()) {
+        const uint32_t *src = row(r);
+        out.rows = 1;
+        out.words = words;
+        out.bits.assign(src, src + words);
+    }
+    return out;
+}
+
 void LogitBias::check(int64_t n_valid, const char *where) const {
     FAF_CHECK(v.size() == id.size(), where, ": logit bias of ", id.size(), " ids and ", v.size(), " values");
     for (size_t i = 0; i < id.size(); ++i) {
