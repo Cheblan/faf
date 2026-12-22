@@ -303,7 +303,7 @@ void Mistral5Model::make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int6
     draft_head_2s_.cap = cap;
     runtime::build_head_2s_impl(fn, lm_head_.q8, dims_.vocab, e_bf16, R, selected_rows, M_cand, cap, threads,
                                 "lm_head.draft_2s", draft_head_2s_.E_bf16, draft_head_2s_.P_q4,
-                                draft_head_2s_.row_map, draft_head_2s_.bytes);
+                                draft_head_2s_.row_map, draft_head_2s_.bytes, &draft_head_2s_.guard);
     compact_to_vocab_ = selected_rows;
 }
 
@@ -317,7 +317,8 @@ void Mistral5Model::make_lm_head_2s(const std::vector<uint16_t> &e_bf16, int64_t
     lm_head_2s_.M_cand = M_cand;
     lm_head_2s_.cap = cap;
     runtime::build_head_2s_impl(fn, lm_head_.q8, dims_.vocab, e_bf16, R, {}, M_cand, cap, threads, "lm_head.full_2s",
-                                lm_head_2s_.E_bf16, lm_head_2s_.P_q4, lm_head_2s_.row_map, lm_head_2s_.bytes);
+                                lm_head_2s_.E_bf16, lm_head_2s_.P_q4, lm_head_2s_.row_map, lm_head_2s_.bytes,
+                                &lm_head_2s_.guard);
 }
 
 Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs,
@@ -1945,6 +1946,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     last_n_logits_ = n_logits;
     last_lm_in_ = nullptr;
     cands_.sl_cap = 0;
+    cands_.sl_has_guard = false;
 
     if (n_logits > 0 || use_mtp_) {
         // Keep verified rows live for both the LM head and subsequent MTP resolution.
@@ -2083,14 +2085,27 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                                         nullptr, nullptr, cd, nan_ptr, nullptr, draft2s_ws_.get(), draft2s_ws_bytes_,
                                         stream_);
                     }
+                    const Draft2SShortlist sl = draft2s_shortlist(draft2s_ws_.get(), n_logits, h.V, h.R, h.cap);
+                    // Always copy thr24 + ||x_perp||_2 (8 B/row) so top_cands (T=0, top_k=1..20) never bypass the guard.
+                    cands_.sl_thr24.resize(static_cast<size_t>(n_logits));
+                    cands_.sl_x_perp.resize(static_cast<size_t>(n_logits));
+                    cands_.sl_guard_m0 = h.guard.m0;
+                    cands_.sl_guard_kappa = h.guard.kappa;
+                    cands_.sl_has_guard = true;
+                    FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_thr24.data(), sl.thr24,
+                                                   cands_.sl_thr24.size() * sizeof(int32_t),
+                                                   hipMemcpyDeviceToHost, stream_),
+                                    "shortlist thr24 d2h");
+                    FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_x_perp.data(), sl.x_perp,
+                                                   cands_.sl_x_perp.size() * sizeof(float),
+                                                   hipMemcpyDeviceToHost, stream_),
+                                    "shortlist x_perp d2h");
                     if (do_shortlist) {  // the exact gathered logits behind the top candidates, for wider truncations
-                        const Draft2SShortlist sl = draft2s_shortlist(draft2s_ws_.get(), n_logits, h.V, h.R, h.cap);
                         const size_t cells = static_cast<size_t>(n_logits * h.cap);
                         cands_.sl_cap = h.cap;
                         cands_.sl_v.resize(cells);
                         cands_.sl_id.resize(cells);
                         cands_.sl_cnt.resize(static_cast<size_t>(n_logits));
-                        cands_.sl_thr24.resize(static_cast<size_t>(n_logits));
                         FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_v.data(), sl.vals, cells * sizeof(float),
                                                        hipMemcpyDeviceToHost, stream_),
                                         "shortlist vals d2h");
@@ -2100,10 +2115,6 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                         FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_cnt.data(), sl.cnt, cands_.sl_cnt.size() * sizeof(int32_t),
                                                        hipMemcpyDeviceToHost, stream_),
                                         "shortlist cnt d2h");
-                        FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_thr24.data(), sl.thr24,
-                                                       cands_.sl_thr24.size() * sizeof(int32_t),
-                                                       hipMemcpyDeviceToHost, stream_),
-                                        "shortlist thr24 d2h");
                     }
                 } else {
                     VerifySpanGuard vg(vprof, VerifyProfiler::kHead);

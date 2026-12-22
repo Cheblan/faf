@@ -6,8 +6,10 @@
 // `n_valid` can come out: the LM head is padded past the tokenizer's vocabulary (248320 rows, 248077 tokens), and a
 // padding row must never be sampled.
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <random>
 #include <unordered_map>
@@ -63,6 +65,10 @@ struct LogitRows {
     // Candidate rows that are a 2-stage head's exact shortlist (unsorted, padded with (-inf, INT32_MAX)) a backend
     // checked against the request's params (shortlist_covers): they hold every token those params can draw.
     bool shortlist = false;
+    // Lazy per-row fallback for speculative verify batches: row_uncovered[r] == 1 means row r failed the 2-stage
+    // preview margin check and must be resolved via fallback_row(r) (full Q8) only if verification actually reaches r.
+    std::vector<uint8_t> row_uncovered;
+    std::function<LogitRows(int64_t)> fallback_row;
     bool empty() const { return rows == 0; }
     static LogitRows from_full(std::vector<float> logits, int64_t row);  // logits.size() a multiple of row
     LogitRows row_of(int64_t r) const;                                  // one row, either kind
@@ -97,6 +103,9 @@ struct LogitMasks {
     // (shortlist_covers), full rows otherwise. Null: plain candidates / full rows as `cands` says.
     std::shared_ptr<const SamplingParams> shortlist;
     const class Sampler *shortlist_sampler = nullptr;  // live Sampler (holds gen_counts_) valid during synchronous call
+    // For top_cands (T == 0 or top_k in 1..20): the request's sampling params so the backend still enforces the
+    // 2-stage preview margin check (thr24 + ||x_perp||_2) instead of bypassing shortlist_covers().
+    std::shared_ptr<const SamplingParams> cand_guard;
     bool has_bits() const { return rows > 0; }
     bool has_bias() const { return bias != nullptr && !bias->empty(); }
     bool empty() const { return !has_bits() && !has_bias(); }
@@ -120,8 +129,21 @@ bool ban_tokens(LogitRows &rows, int64_t r, const std::vector<int32_t> &ids);
 // candidate path relies on, at 64. Counted from the 4th-best token, so the engine's guards banning up to three of the
 // best ids (ban_tokens: the two end ids and a call opener) cannot lower the cut below what was checked. Requires T > 0 and no penalties.
 constexpr int64_t kShortlistSupport = 64;
+float decode_thr24(int32_t thr24);
 bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
                       float preview_cutoff = -1e30f, float preview_margin = 2.0f);
+// Coverage guard for top_cands (T == 0 or top_k in 1..20) when lm-head-2stage ran: checks z_floor - thr > margin,
+// where z_floor = cands[0] for T == 0, or max(cands[k-1], min_p > 0 ? cands[0] + T*ln(min_p) : -inf) for top_k = k.
+bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
+                        float preview_cutoff, float preview_margin);
+
+// Process-wide counters for lm-head-2stage adaptive guard fallback telemetry.
+struct Lm2SGuardStats {
+    std::atomic<uint64_t> rows_checked{0};
+    std::atomic<uint64_t> rows_uncovered{0};
+    std::atomic<uint64_t> rows_fallback{0};
+};
+Lm2SGuardStats &lm2s_guard_stats();
 
 class Sampler {
 public:

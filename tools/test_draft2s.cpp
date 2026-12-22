@@ -21,7 +21,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <limits>
 #include <random>
 #include <vector>
@@ -113,6 +117,65 @@ void test_act_pca() {
                 "cache roundtrip failed");
     FAF_CHECK(!faf::load_act_pca_cache(cpath, "wrong_fp", R, K, loaded), "cache fingerprint mismatch failed");
     std::remove(cpath.c_str());
+
+    // Portable SPCA v3 fingerprint + <weights_dir>/calibration/ layout + fail-fast write-probe tests
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / ("faf_calib_test_" + std::to_string((long long)::getpid()));
+    fs::remove_all(base);
+    const fs::path dir_a = base / "a", dir_b = base / "b", ro_dir = base / "ro", fb_dir = base / "fb";
+    fs::create_directories(dir_a);
+    fs::create_directories(dir_b);
+    fs::create_directories(ro_dir / "calibration");
+    fs::create_directories(fb_dir);
+    auto write_fake_faf = [](const fs::path &p, uint64_t hdr_hash, uint8_t pad_byte) {
+        std::vector<uint8_t> buf(256, pad_byte);
+        std::memcpy(buf.data(), "FASTASFK", 8);
+        std::memcpy(buf.data() + 48, &hdr_hash, 8);
+        std::ofstream os(p, std::ios::binary);
+        os.write(reinterpret_cast<const char *>(buf.data()), (std::streamsize)buf.size());
+    };
+    const fs::path wa = dir_a / "weights.faf", wb = dir_b / "other_name.faf", wc = dir_b / "diff.faf";
+    write_fake_faf(wa, 0x123456789ABCDEF0ULL, 0xAA);
+    write_fake_faf(wb, 0x123456789ABCDEF0ULL, 0xAA);
+    write_fake_faf(wc, 0x0FEDCBA987654321ULL, 0xAA);
+    const std::string fp_a = faf::compute_act_pca_fingerprint(wa.string(), "m", "tag_v3");
+    const std::string fp_b = faf::compute_act_pca_fingerprint(wb.string(), "m", "tag_v3");
+    const std::string fp_c = faf::compute_act_pca_fingerprint(wc.string(), "m", "tag_v3");
+    const std::string fp_tag = faf::compute_act_pca_fingerprint(wa.string(), "m", "tag_v4");
+    FAF_CHECK(fp_a == fp_b, "portable PCA fingerprint must ignore path/filename");
+    FAF_CHECK(fp_a != fp_c && fp_a != fp_tag, "portable PCA fingerprint must reflect hash and tag");
+
+    const std::string p_prim = faf::calibration_primary_path(wa.string(), "draft2s_pca_r1024.bin");
+    FAF_CHECK(p_prim == (dir_a / "calibration" / "draft2s_pca_r1024.bin").string(), "primary calibration path");
+    FAF_CHECK(faf::select_writable_calibration_path(p_prim, "", "test") == p_prim, "creates calibration/ dir");
+    FAF_CHECK(fs::is_directory(dir_a / "calibration"), "calibration/ dir must exist after probe");
+    for (const auto &ent : fs::directory_iterator(dir_a / "calibration")) {
+        FAF_CHECK(ent.path().string().find(".write_probe.") == std::string::npos, "write probe file leaked");
+    }
+
+    // Read-only dir with stale cache must fall back to writable fallback dir, and fail fast without one.
+    if (::geteuid() != 0) {
+        const fs::path ro_cal = ro_dir / "calibration" / "draft2s_pca_r1024.bin";
+        FAF_CHECK(faf::save_act_pca_cache(ro_cal.string(), "stale_fp", R, K, E_bf16), "seed ro cache");
+        ::chmod((ro_dir / "calibration").c_str(), 0555);
+        std::vector<uint16_t> ro_hit;
+        FAF_CHECK(faf::load_act_pca_cache(ro_cal.string(), "stale_fp", R, K, ro_hit), "ro valid hit readable");
+        FAF_CHECK(!faf::load_act_pca_cache(ro_cal.string(), fp_a, R, K, ro_hit), "ro stale file rejected");
+        const std::string fb_path =
+            faf::calibration_fallback_path((ro_dir / "weights.faf").string(), "draft2s_pca_r1024.bin", fb_dir.string());
+        FAF_CHECK(faf::select_writable_calibration_path(ro_cal.string(), fb_path, "test") == fb_path,
+                  "stale ro primary must fall back to writable fallback");
+        bool threw = false;
+        try {
+            (void)faf::select_writable_calibration_path(ro_cal.string(), "", "test");
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        FAF_CHECK(threw, "ro primary with no fallback must fail fast");
+        ::chmod((ro_dir / "calibration").c_str(), 0755);
+    }
+    fs::remove_all(base);
+
     std::cout << "  PASS (max_ortho_err=" << max_err << ", captured_var=" << frac << ")\n";
 }
 

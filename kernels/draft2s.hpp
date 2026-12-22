@@ -30,7 +30,7 @@
 
 namespace faf::kernels {
 
-constexpr int32_t kDraft2SMaxCap = 2048;
+constexpr int32_t kDraft2SMaxCap = 4096;
 
 struct Draft2SParams {
     const uint16_t *E_bf16 = nullptr;  // [R, K] BF16 on device
@@ -64,6 +64,7 @@ struct Draft2SShortlist {
     const int32_t *ids = nullptr;    // [T, cap]
     const int32_t *cnt = nullptr;    // [T]
     const int32_t *thr24 = nullptr;  // [T] upper 24 bits of order_key(preview cutoff)
+    const float *x_perp = nullptr;   // [T] ||x_perp||_2 = sqrt(max(0, ||x||^2 - ||xr||^2))
     const uint32_t *nan = nullptr;   // [T] row had a NaN
 };
 Draft2SShortlist draft2s_shortlist(const void *ws, int64_t T, int64_t V, int64_t R, int32_t cap);

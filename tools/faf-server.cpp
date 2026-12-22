@@ -68,36 +68,13 @@ std::string fallback_cache_dir() {
     return {};
 }
 
-// Small per-model sidecar caches (.pca_r512.bin, mtp_calib_cache.json): read from next to weights.faf if present,
-// otherwise fall back to $CACHE_DIRECTORY (or $XDG_CACHE_HOME/faf) when the weights directory is read-only.
-std::string resolve_sidecar_cache_path(const std::string &weights, const std::string &primary_path,
-                                       const std::string &filename_suffix) {
-    if (access(primary_path.c_str(), R_OK) == 0) return primary_path;
-    const size_t slash = primary_path.rfind('/');
-    const std::string dir = (slash != std::string::npos) ? primary_path.substr(0, slash) : std::string(".");
-    if (access(dir.c_str(), W_OK | X_OK) == 0) return primary_path;
-    const std::string fb_dir = fallback_cache_dir();
-    if (fb_dir.empty()) {
-        slog(LogLevel::Warning,
-             "startup: cache dir '%s' is read-only and CACHE_DIRECTORY/XDG_CACHE_HOME is unset; %s will not persist",
-             dir.c_str(), filename_suffix.c_str());
-        return primary_path;
-    }
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : weights) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    char tag[32];
-    std::snprintf(tag, sizeof(tag), "%016llx", (unsigned long long)h);
-    std::error_code ec;
-    std::filesystem::create_directories(fb_dir, ec);
-    if (ec) {
-        slog(LogLevel::Warning, "startup: cannot create fallback cache dir '%s': %s", fb_dir.c_str(),
-             ec.message().c_str());
-        return primary_path;
-    }
-    return fb_dir + "/" + tag + "_" + filename_suffix;
+// Small per-model calibration caches live under <weights_dir>/calibration/ (with optional $CACHE_DIRECTORY /
+// $XDG_CACHE_HOME/faf fallback when explicitly configured). Reads check both locations so a valid pre-calibrated
+// cache works on a strictly read-only mount; a cache miss/stale file probes writability and fails fast BEFORE
+// starting GPU calibration.
+std::string weights_basename(const std::string &weights) {
+    const size_t slash = weights.rfind('/');
+    return (slash != std::string::npos) ? weights.substr(slash + 1) : weights;
 }
 
 // A model's recommended sampling (its model card), used for every sampling option the configuration leaves unset.
@@ -268,14 +245,20 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         weights, cfg.model_id, draft_head_bits, calib_vocab_key, gdn_precision, &faf_h, &fsize, &fmtime,
         grouped_min_tokens);
     std::string cache_path = settings.text("mtp-calib-cache-file");
-    if (cache_path.empty() || cache_path == "off") {
-        const size_t slash = weights.rfind('/');
-        const std::string primary = (slash != std::string::npos ? weights.substr(0, slash) : std::string(".")) +
-                                    "/mtp_calib_cache.json";
-        cache_path = resolve_sidecar_cache_path(weights, primary, "mtp_calib_cache.json");
+    const bool explicit_cache_file = (!cache_path.empty() && cache_path != "off");
+    std::string primary_cache_path, fallback_cache_path;
+    if (explicit_cache_file) {
+        primary_cache_path = cache_path;
+    } else {
+        primary_cache_path = calibration_primary_path(weights, "mtp_calib_cache.json");
+        fallback_cache_path = calibration_fallback_path(weights, "mtp_calib_cache.json", fallback_cache_dir());
     }
     std::optional<MtpCalibratedProfile> cached_prof;
-    if (settings.on("mtp-calib-cache")) cached_prof = load_cached_profile(cache_path, fp);
+    if (settings.on("mtp-calib-cache")) {
+        cached_prof = load_cached_profile(primary_cache_path, fp);
+        if (!cached_prof && !fallback_cache_path.empty())
+            cached_prof = load_cached_profile(fallback_cache_path, fp);
+    }
     if (cached_prof) {
         slog(LogLevel::Debug,
              "startup: [MTP_CALIB] loaded cached profile %s (draft=%.2f ms, solo_v[1]=%.2f ms, solo_v[4]=%.2f ms, "
@@ -289,6 +272,10 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         out.beta = cached_prof->acceptance.beta;
         out.bias = cached_prof->acceptance.bias;
         return out;
+    }
+    // Fail fast BEFORE spending time on GPU calibration if cache persistence is enabled and unwritable.
+    if (settings.on("mtp-calib-cache")) {
+        cache_path = select_writable_calibration_path(primary_cache_path, fallback_cache_path, "MTP calibration");
     }
 
     slog(LogLevel::Info, "startup: MTP calibration profile %s not cached: calibrating on the hardware",
@@ -464,8 +451,10 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         p_save.acceptance.beta = out.beta;
         p_save.acceptance.bias = out.bias;
         p_save.acceptance.sample_count = 0;
-        if (save_cached_profile(cache_path, p_save))
-            slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
+        FAF_CHECK(save_cached_profile(cache_path, p_save),
+                  "startup: [MTP_CALIB] failed to save calibrated profile to '", cache_path,
+                  "'. Check disk space and write permissions (or pass --mtp-calib-cache off).");
+        slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
     }
     return out;
 }
@@ -821,56 +810,71 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                  free <= margin ? "; below the free margin: no entry is written" : "");
     }
     if (want_draft_2s || want_lm_2s) {
-        constexpr int64_t kPcaRank = 512;
+        constexpr int64_t kDraftPcaRank = 512;
+        constexpr int64_t kLmPcaRank = 1024;
+        const bool is_q4 = (cfg.chat_template == ChatTemplate::Qwen4);
+        const ActPcaTemplate pca_tmpl = is_q4 ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
+        const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(pca_tmpl);
         const auto t_2s0 = std::chrono::steady_clock::now();
-        const std::string cal_text = default_act_pca_calibration_text();
         uint64_t cal_hash = 14695981039346656037ULL;
-        for (unsigned char c : cal_text) {
-            cal_hash ^= c;
+        for (const auto &d : cal_docs) {
+            for (unsigned char c : d) {
+                cal_hash ^= c;
+                cal_hash *= 1099511628211ULL;
+            }
+            cal_hash ^= 0xFFu;
             cal_hash *= 1099511628211ULL;
         }
-        char cal_tag[48];
-        std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r512_v2_%016llx", (unsigned long long)cal_hash);
-        uint64_t pca_h = 0, pca_fs = 0;
-        int64_t pca_mt = 0;
-        const std::string pca_fp = compute_weights_fingerprint(
-            weights, cfg.model_id, 8, cal_tag, settings.text("gdn-precision"), &pca_h, &pca_fs, &pca_mt,
-            static_cast<int>(GroupedMinTokens));
-        std::string pca_dir = weights;
-        const size_t pca_slash = pca_dir.rfind('/');
-        const std::string pca_primary =
-            (pca_slash != std::string::npos ? pca_dir.substr(0, pca_slash) : std::string(".")) +
-            "/draft2s_pca_r512.bin";
-        const std::string pca_cache_path = resolve_sidecar_cache_path(weights, pca_primary, "draft2s_pca_r512.bin");
+        char cal_tag[64];
+        std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r1024_v3_%s_%016llx",
+                      is_q4 ? "qwen4" : "qwen38", (unsigned long long)cal_hash);
+        const std::string pca_fp = compute_act_pca_fingerprint(weights, cfg.model_id, cal_tag);
+        const std::string pca_primary = calibration_primary_path(weights, "draft2s_pca_r1024.bin");
+        const std::string pca_fallback =
+            calibration_fallback_path(weights, "draft2s_pca_r1024.bin", fallback_cache_dir());
         std::vector<uint16_t> e_bf16;
-        const bool pca_hit = load_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
+        bool pca_hit = load_act_pca_cache(pca_primary, pca_fp, kLmPcaRank, model.dims().d, e_bf16);
+        if (!pca_hit && !pca_fallback.empty())
+            pca_hit = load_act_pca_cache(pca_fallback, pca_fp, kLmPcaRank, model.dims().d, e_bf16);
         if (!pca_hit) {
-            const std::vector<int32_t> cal_ids = tok.encode(cal_text);
-            const std::vector<uint16_t> u_cal =
-                backend.session().capture_calibration_hidden_states(cal_ids, use_mtp && model.has_mtp() ? 64 : 0);
+            const std::string pca_save_path =
+                select_writable_calibration_path(pca_primary, pca_fallback, "Act-PCA (SPCA v3)");
+            std::vector<uint16_t> u_cal;
+            for (size_t di = 0; di < cal_docs.size(); ++di) {
+                const std::vector<int32_t> cal_ids = tok.encode(cal_docs[di]);
+                const int mtp_steps = (di == 0 && use_mtp && model.has_mtp()) ? 64 : 0;
+                const std::vector<uint16_t> ud = backend.session().capture_calibration_hidden_states(cal_ids, mtp_steps);
+                u_cal.insert(u_cal.end(), ud.begin(), ud.end());
+            }
             const int64_t n_cal = (int64_t)u_cal.size() / model.dims().d;
-            e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kPcaRank);
-            if (save_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16))
-                slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld computed from %lld hidden states and cached to %s",
-                     (long long)kPcaRank, (long long)n_cal, pca_cache_path.c_str());
+            e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kLmPcaRank);
+            FAF_CHECK(save_act_pca_cache(pca_save_path, pca_fp, kLmPcaRank, model.dims().d, e_bf16),
+                      "startup: failed to save Act-PCA cache (SPCA v3) to '", pca_save_path,
+                      "'. Check disk space and write permissions.");
+            slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld (SPCA v3) computed from %lld hidden states and cached to %s",
+                 (long long)kLmPcaRank, (long long)n_cal, pca_save_path.c_str());
         }
         if (want_draft_2s) {
-            model.make_draft_head_2s(e_bf16, kPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
+            std::vector<uint16_t> e_draft(e_bf16.begin(), e_bf16.begin() + (ptrdiff_t)(kDraftPcaRank * model.dims().d));
+            model.make_draft_head_2s(e_draft, kDraftPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
             const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_2s0).count();
             slog(LogLevel::Debug,
                  "startup: MTP draft head: two-stage Act-PCA (R=%lld, M=512, exact Q8 gather) filter '%s' "
                  "retained %lld / %lld tokens (%.1f%%), %.1f MB, %s in %.2f s",
-                 (long long)kPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V,
+                 (long long)kDraftPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V,
                  (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V / (double)model.dims().vocab,
                  (double)model.draft_head_2s_bytes() / 1e6, pca_hit ? "cache-hit" : "calibrated", dur_s);
         }
         if (want_lm_2s) {
             const auto t_lm0 = std::chrono::steady_clock::now();
-            model.make_lm_head_2s(e_bf16, kPcaRank, /*M_cand=*/1536, /*cap=*/2048, /*threads=*/16);
+            model.make_lm_head_2s(e_bf16, kLmPcaRank, /*M_cand=*/3072, /*cap=*/4096, /*threads=*/16);
             const double lm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lm0).count();
-            slog(LogLevel::Debug,
-                 "startup: verify LM head: two-stage Act-PCA (R=%lld, M=1536, exact Q8 gather) %.1f MB, built in %.2f s",
-                 (long long)kPcaRank, (double)model.lm_head_2s_bytes() / 1e6, lm_s);
+            const auto &g = model.lm_head_2s().guard;
+            slog(LogLevel::Info,
+                 "startup: verify LM head: two-stage Act-PCA (R=%lld, M=3072, cap=4096, exact Q8 gather) %.1f MB, "
+                 "guard m0=%.3f kappa=%.4f (w_perp_scale=%.5f q4_rms=%.4f), built in %.2f s",
+                 (long long)kLmPcaRank, (double)model.lm_head_2s_bytes() / 1e6,
+                 g.m0, g.kappa, g.w_perp_scale, g.q4_row_rms, lm_s);
         }
     }
     // The LM-head LoRA goes on here: after the Act-PCA calibration above (its forwards see the model without the
@@ -911,7 +915,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::string calib_vocab_key =
         vocab_filter::cache_key(filter_spec, compact_ids) +
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
-        (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
+        (model.has_lm_head_2s() ? "+lm2s_r1024_m3072" : "") +
         (use_uncensor ? "+uncensor" : "") +
         lm_head_lora_key +
         "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
@@ -1039,6 +1043,17 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         cache.reset();
         std::fflush(nullptr);
         std::_Exit(kExitGpuFatal);
+    }
+    {
+        const auto &gs = lm2s_guard_stats();
+        const uint64_t chk = gs.rows_checked.load(std::memory_order_relaxed);
+        if (chk > 0) {
+            const uint64_t unc = gs.rows_uncovered.load(std::memory_order_relaxed);
+            const uint64_t fb = gs.rows_fallback.load(std::memory_order_relaxed);
+            slog(LogLevel::Info, "shutdown: lm2s guard checked=%llu uncovered=%llu fallback=%llu (%.2f%%)",
+                 (unsigned long long)chk, (unsigned long long)unc, (unsigned long long)fb,
+                 100.0 * (double)fb / (double)chk);
+        }
     }
     slog(LogLevel::Info, "stopped");
     return 0;
@@ -1219,58 +1234,78 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     }
 
     if (want_draft_2s || want_lm_2s) {
-        constexpr int64_t kPcaRank = 512;
+        constexpr int64_t kDraftPcaRank = 512;
+        constexpr int64_t kLmPcaRank = 1024;
         const auto t_2s0 = std::chrono::steady_clock::now();
-        const std::string cal_text = default_act_pca_calibration_text();
+        const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(ActPcaTemplate::Mistral5);
         uint64_t cal_hash = 14695981039346656037ULL;
-        for (unsigned char c : cal_text) {
-            cal_hash ^= c;
+        for (const auto &d : cal_docs) {
+            for (unsigned char c : d) {
+                cal_hash ^= c;
+                cal_hash *= 1099511628211ULL;
+            }
+            cal_hash ^= 0xFFu;
             cal_hash *= 1099511628211ULL;
         }
-        char cal_tag[48];
-        std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r512_v2_%016llx", (unsigned long long)cal_hash);
-        uint64_t pca_h = 0, pca_fs = 0;
-        int64_t pca_mt = 0;
-        const std::string pca_fp = compute_weights_fingerprint(
-            weights, cfg.model_id, 8, cal_tag, "exact", &pca_h, &pca_fs, &pca_mt, 8);
-        const std::string pca_cache_path =
-            resolve_sidecar_cache_path(weights, weights + ".pca_r512.bin", "pca_r512.bin");
+        char cal_tag[64];
+        std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r1024_v3_mistral5_%016llx", (unsigned long long)cal_hash);
+        const std::string pca_fp = compute_act_pca_fingerprint(weights, cfg.model_id, cal_tag);
+        const std::string pca_fname = weights_basename(weights) + ".pca_r1024.bin";
+        const std::string pca_primary = calibration_primary_path(weights, pca_fname);
+        const std::string pca_fallback = calibration_fallback_path(weights, pca_fname, fallback_cache_dir());
         std::vector<uint16_t> e_bf16;
-        const bool pca_hit = load_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16);
+        bool pca_hit = load_act_pca_cache(pca_primary, pca_fp, kLmPcaRank, model.dims().d, e_bf16);
+        if (!pca_hit && !pca_fallback.empty())
+            pca_hit = load_act_pca_cache(pca_fallback, pca_fp, kLmPcaRank, model.dims().d, e_bf16);
         if (!pca_hit) {
-            const std::vector<int32_t> cal_ids = tok.encode(cal_text);
-            const std::vector<uint16_t> u_cal =
-                backend.session().capture_calibration_hidden_states(cal_ids, use_mtp && model.has_mtp() ? 64 : 0);
+            const std::string pca_save_path =
+                select_writable_calibration_path(pca_primary, pca_fallback, "Act-PCA (SPCA v3)");
+            std::vector<uint16_t> u_cal;
+            for (size_t di = 0; di < cal_docs.size(); ++di) {
+                std::vector<int32_t> cal_ids;
+                if (tok.is_tekken()) cal_ids.push_back(1);  // BOS
+                const auto enc = tok.encode(cal_docs[di]);
+                cal_ids.insert(cal_ids.end(), enc.begin(), enc.end());
+                const int mtp_steps = (di == 0 && use_mtp && model.has_mtp()) ? 64 : 0;
+                const std::vector<uint16_t> ud = backend.session().capture_calibration_hidden_states(cal_ids, mtp_steps);
+                u_cal.insert(u_cal.end(), ud.begin(), ud.end());
+            }
             const int64_t n_cal = static_cast<int64_t>(u_cal.size()) / model.dims().d;
-            e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kPcaRank);
-            if (save_act_pca_cache(pca_cache_path, pca_fp, kPcaRank, model.dims().d, e_bf16))
-                slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld computed from %lld hidden states and cached to %s",
-                     (long long)kPcaRank, (long long)n_cal, pca_cache_path.c_str());
+            e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kLmPcaRank);
+            FAF_CHECK(save_act_pca_cache(pca_save_path, pca_fp, kLmPcaRank, model.dims().d, e_bf16),
+                      "startup: failed to save Act-PCA cache (SPCA v3) to '", pca_save_path,
+                      "'. Check disk space and write permissions.");
+            slog(LogLevel::Info, "startup: Act-PCA basis R=%lld (SPCA v3) computed from %lld hidden states and cached to %s",
+                 (long long)kLmPcaRank, (long long)n_cal, pca_save_path.c_str());
         }
         if (want_draft_2s) {
-            model.make_draft_head_2s(e_bf16, kPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
+            std::vector<uint16_t> e_draft(e_bf16.begin(), e_bf16.begin() + (ptrdiff_t)(kDraftPcaRank * model.dims().d));
+            model.make_draft_head_2s(e_draft, kDraftPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
             const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_2s0).count();
             slog(LogLevel::Info,
                  "startup: MTP draft head: two-stage Act-PCA (R=%lld, M=512, exact Q8 gather) filter '%s' "
                  "retained %lld / %lld tokens (%.1f%%), %.1f MB, %s in %.2f s",
-                 (long long)kPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V,
+                 (long long)kDraftPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V,
                  (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V / (double)model.dims().vocab,
                  (double)model.draft_head_2s_bytes() / 1e6, pca_hit ? "cache-hit" : "calibrated", dur_s);
         }
         if (want_lm_2s) {
             const auto t_lm0 = std::chrono::steady_clock::now();
-            model.make_lm_head_2s(e_bf16, kPcaRank, /*M_cand=*/1536, /*cap=*/2048, /*threads=*/16);
+            model.make_lm_head_2s(e_bf16, kLmPcaRank, /*M_cand=*/3072, /*cap=*/4096, /*threads=*/16);
             const double lm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lm0).count();
+            const auto &g = model.lm_head_2s().guard;
             slog(LogLevel::Info,
-                 "startup: verify LM head: two-stage Act-PCA (R=%lld, M=1536, exact Q8 gather) %.1f MB, built in %.2f s",
-                 (long long)kPcaRank, (double)model.lm_head_2s_bytes() / 1e6, lm_s);
+                 "startup: verify LM head: two-stage Act-PCA (R=%lld, M=3072, cap=4096, exact Q8 gather) %.1f MB, "
+                 "guard m0=%.3f kappa=%.4f (w_perp_scale=%.5f q4_rms=%.4f), built in %.2f s",
+                 (long long)kLmPcaRank, (double)model.lm_head_2s_bytes() / 1e6,
+                 g.m0, g.kappa, g.w_perp_scale, g.q4_row_rms, lm_s);
         }
     }
 
     const std::string calib_vocab_key =
         vocab_filter::cache_key(filter_spec, compact_ids) +
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
-        (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
+        (model.has_lm_head_2s() ? "+lm2s_r1024_m3072" : "") +
         (kv_q8 ? "+kvq8" : "") +
         (use_uncensor ? "+uncensor" : "") +
         "+mistral5_solo16_batch16";
@@ -1361,6 +1396,17 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         cache.reset();
         std::fflush(nullptr);
         std::_Exit(kExitGpuFatal);
+    }
+    {
+        const auto &gs = lm2s_guard_stats();
+        const uint64_t chk = gs.rows_checked.load(std::memory_order_relaxed);
+        if (chk > 0) {
+            const uint64_t unc = gs.rows_uncovered.load(std::memory_order_relaxed);
+            const uint64_t fb = gs.rows_fallback.load(std::memory_order_relaxed);
+            slog(LogLevel::Info, "shutdown: lm2s guard checked=%llu uncovered=%llu fallback=%llu (%.2f%%)",
+                 (unsigned long long)chk, (unsigned long long)unc, (unsigned long long)fb,
+                 100.0 * (double)fb / (double)chk);
+        }
     }
     slog(LogLevel::Info, "stopped");
     return 0;

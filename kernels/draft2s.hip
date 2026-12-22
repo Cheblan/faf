@@ -220,16 +220,57 @@ __device__ __forceinline__ uint4 d2s_load_u4_slc(const void *base_uniform, uint3
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
-template <int MR, bool FUSE_HIST1, bool P16, bool PIN_MALL>
+__global__ void __launch_bounds__(kThreads)
+    row_x_perp_kernel(const uint16_t *__restrict__ x, const uint16_t *__restrict__ xr, float *__restrict__ x_perp,
+                      int64_t K, int64_t R) {
+    __shared__ float wave_x[kThreads / 32];
+    __shared__ float wave_r[kThreads / 32];
+    const int64_t t = blockIdx.x;
+    const uint16_t *xp = x + t * K;
+    const uint16_t *xrp = xr + t * R;
+    float sx = 0.0f, sr = 0.0f;
+    for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
+        const float v = bf16_bits_to_f32(xp[k]);
+        sx = fmaf(v, v, sx);
+    }
+    for (int64_t r = threadIdx.x; r < R; r += blockDim.x) {
+        const float v = bf16_bits_to_f32(xrp[r]);
+        sr = fmaf(v, v, sr);
+    }
+    const int lane = threadIdx.x % warpSize;
+    const int wave = threadIdx.x / warpSize;
+    for (int off = warpSize / 2; off > 0; off >>= 1) {
+        sx += __shfl_xor(sx, off);
+        sr += __shfl_xor(sr, off);
+    }
+    if (lane == 0) {
+        wave_x[wave] = sx;
+        wave_r[wave] = sr;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot_x = 0.0f, tot_r = 0.0f;
+        const int nw = blockDim.x / warpSize;
+        for (int w = 0; w < nw; ++w) {
+            tot_x += wave_x[w];
+            tot_r += wave_r[w];
+        }
+        const float diff = tot_x - tot_r;
+        x_perp[t] = (isfinite(diff) && diff > 0.0f) ? sqrtf(diff) : 0.0f;
+    }
+}
+
+template <int64_t K, int MR, bool FUSE_HIST1, bool P16, bool PIN_MALL>
 __global__ void __launch_bounds__(kThreads)
     draft2s_preview_q4_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ q,
                               const uint16_t *__restrict__ scale, const uint16_t *__restrict__ minv,
                               float *__restrict__ y, uint32_t *__restrict__ hist1, uint32_t *__restrict__ row_nan,
                               int64_t M, int64_t N, size_t pin_bytes) {
-    constexpr int64_t K = 512;
+    static_assert(K % 512 == 0 && K >= 512, "K must be a multiple of 512");
     constexpr int G = 64;
     constexpr int64_t kChunks = K / 32;
     constexpr int64_t kGroups = K / G;
+    constexpr int kHalves = (int)(K / 512);
     __shared__ uint32_t lhist[FUSE_HIST1 ? kBins : 1];
     if constexpr (FUSE_HIST1) {
         for (int i = threadIdx.x; i < kBins; i += kThreads) lhist[i] = 0u;
@@ -242,65 +283,68 @@ __global__ void __launch_bounds__(kThreads)
     const int64_t n = (int64_t)blockIdx.x * 16 + wave * 2 + hw;
     const int64_t m0 = (int64_t)blockIdx.y * MR;
     const int rows = (int)((M - m0) < MR ? (M - m0) : MR);
-    const int64_t k = (int64_t)h * 32;
 
     float acc[MR] = {};
     if (n < N) {
-        uint4 u0[MR], u1[MR], u2[MR], u3[MR];
+        const int64_t p = n / 16, rr = n & 15;
 #pragma unroll
-        for (int r = 0; r < MR; ++r) {
-            if (r < rows) {
-                const uint4 *xp = reinterpret_cast<const uint4 *>(x + (m0 + r) * K + k);
-                u0[r] = xp[0];
-                u1[r] = xp[1];
-                u2[r] = xp[2];
-                u3[r] = xp[3];
-            }
-        }
-        uint4 lo;
-        float s, mn;
-        const int64_t c = k / 32;
-        if constexpr (P16) {
-            const int64_t p = n / 16, rr = n & 15;
-            const size_t tile_off = (size_t)(p * kChunks + c) * 256 + (size_t)rr * 16;
-            if constexpr (PIN_MALL) {
-                lo = (tile_off >= pin_bytes) ? d2s_load_u4_slc(q, (uint32_t)tile_off)
-                                             : *reinterpret_cast<const uint4 *>(q + tile_off);
-            } else {
-                lo = *reinterpret_cast<const uint4 *>(q + tile_off);
-            }
-            s = bf16_bits_to_f32(scale[(p * kGroups + k / G) * 16 + rr]);
-            mn = bf16_bits_to_f32(minv[(p * kGroups + k / G) * 16 + rr]);
-        } else {
-            const size_t tile_off = (size_t)n * (K / 2) + (size_t)c * 16;
-            if constexpr (PIN_MALL) {
-                lo = (tile_off >= pin_bytes) ? d2s_load_u4_slc(q, (uint32_t)tile_off)
-                                             : *reinterpret_cast<const uint4 *>(q + tile_off);
-            } else {
-                lo = *reinterpret_cast<const uint4 *>(q + tile_off);
-            }
-            s = bf16_bits_to_f32(scale[n * kGroups + k / G]);
-            mn = bf16_bits_to_f32(minv[n * kGroups + k / G]);
-        }
-        const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
-        uint32_t cp[16];
+        for (int half = 0; half < kHalves; ++half) {
+            const int64_t k = (int64_t)half * 512 + (int64_t)h * 32;
+            uint4 u0[MR], u1[MR], u2[MR], u3[MR];
 #pragma unroll
-        for (int p = 0; p < 16; ++p) {
-            const uint32_t b = (words[p / 4] >> (8 * (p % 4))) & 0xFFu;
-            cp[p] = pack_bf16_pair_exact((float)(b & 0xFu), (float)(b >> 4));
-        }
-#pragma unroll
-        for (int r = 0; r < MR; ++r) {
-            if (r < rows) {
-                float dot = 0.f, xsum = 0.f;
-                const uint32_t xw[16] = {u0[r].x, u0[r].y, u0[r].z, u0[r].w, u1[r].x, u1[r].y, u1[r].z, u1[r].w,
-                                         u2[r].x, u2[r].y, u2[r].z, u2[r].w, u3[r].x, u3[r].y, u3[r].z, u3[r].w};
-#pragma unroll
-                for (int p = 0; p < 16; ++p) {
-                    dot = dot2(xw[p], cp[p], dot);
-                    xsum = dot2(xw[p], kOnePair, xsum);
+            for (int r = 0; r < MR; ++r) {
+                if (r < rows) {
+                    const uint4 *xp = reinterpret_cast<const uint4 *>(x + (m0 + r) * K + k);
+                    u0[r] = xp[0];
+                    u1[r] = xp[1];
+                    u2[r] = xp[2];
+                    u3[r] = xp[3];
                 }
-                acc[r] = fmaf(s, dot, fmaf(mn, xsum, 0.f));
+            }
+            uint4 lo;
+            float s, mn;
+            const int64_t c = k / 32;
+            if constexpr (P16) {
+                const size_t tile_off = (size_t)(p * kChunks + c) * 256 + (size_t)rr * 16;
+                if constexpr (PIN_MALL) {
+                    lo = (tile_off >= pin_bytes) ? d2s_load_u4_slc(q, (uint32_t)tile_off)
+                                                 : *reinterpret_cast<const uint4 *>(q + tile_off);
+                } else {
+                    lo = *reinterpret_cast<const uint4 *>(q + tile_off);
+                }
+                s = bf16_bits_to_f32(scale[(p * kGroups + k / G) * 16 + rr]);
+                mn = bf16_bits_to_f32(minv[(p * kGroups + k / G) * 16 + rr]);
+            } else {
+                const size_t tile_off = (size_t)n * (K / 2) + (size_t)c * 16;
+                if constexpr (PIN_MALL) {
+                    lo = (tile_off >= pin_bytes) ? d2s_load_u4_slc(q, (uint32_t)tile_off)
+                                                 : *reinterpret_cast<const uint4 *>(q + tile_off);
+                } else {
+                    lo = *reinterpret_cast<const uint4 *>(q + tile_off);
+                }
+                s = bf16_bits_to_f32(scale[n * kGroups + k / G]);
+                mn = bf16_bits_to_f32(minv[n * kGroups + k / G]);
+            }
+            const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
+            uint32_t cp[16];
+#pragma unroll
+            for (int pr = 0; pr < 16; ++pr) {
+                const uint32_t b = (words[pr / 4] >> (8 * (pr % 4))) & 0xFFu;
+                cp[pr] = pack_bf16_pair_exact((float)(b & 0xFu), (float)(b >> 4));
+            }
+#pragma unroll
+            for (int r = 0; r < MR; ++r) {
+                if (r < rows) {
+                    float dot = 0.f, xsum = 0.f;
+                    const uint32_t xw[16] = {u0[r].x, u0[r].y, u0[r].z, u0[r].w, u1[r].x, u1[r].y, u1[r].z, u1[r].w,
+                                             u2[r].x, u2[r].y, u2[r].z, u2[r].w, u3[r].x, u3[r].y, u3[r].z, u3[r].w};
+#pragma unroll
+                    for (int pr = 0; pr < 16; ++pr) {
+                        dot = dot2(xw[pr], cp[pr], dot);
+                        xsum = dot2(xw[pr], kOnePair, xsum);
+                    }
+                    acc[r] += fmaf(s, dot, fmaf(mn, xsum, 0.f));
+                }
             }
         }
     }
@@ -578,6 +622,7 @@ struct WsLayout {
     size_t off_need2 = 0;
     size_t off_gt1 = 0;
     size_t off_thr24 = 0;
+    size_t off_x_perp = 0;
     size_t off_gt_tot = 0;
     size_t off_cand_cnt = 0;
     size_t off_cnt_gt = 0;
@@ -605,6 +650,7 @@ WsLayout compute_ws_layout(int64_t T, int64_t V, int64_t R, int32_t cap) {
     l.off_need2 = alloc((size_t)T * sizeof(int32_t));
     l.off_gt1 = alloc((size_t)T * sizeof(int32_t));
     l.off_thr24 = alloc((size_t)T * sizeof(int32_t));
+    l.off_x_perp = alloc((size_t)T * sizeof(float));
     l.off_gt_tot = alloc((size_t)T * sizeof(int32_t));
     l.off_cand_cnt = alloc((size_t)T * sizeof(int32_t));
     l.off_cnt_gt = alloc((size_t)T * sizeof(int32_t));
@@ -635,6 +681,7 @@ Draft2SShortlist draft2s_shortlist(const void *ws, int64_t T, int64_t V, int64_t
     s.ids = reinterpret_cast<const int32_t *>(base + l.off_exact_ids);
     s.cnt = reinterpret_cast<const int32_t *>(base + l.off_cand_cnt);
     s.thr24 = reinterpret_cast<const int32_t *>(base + l.off_thr24);
+    s.x_perp = reinterpret_cast<const float *>(base + l.off_x_perp);
     s.nan = reinterpret_cast<const uint32_t *>(base + l.off_row_nan);
     return s;
 }
@@ -676,6 +723,7 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
     auto *need2 = static_cast<int32_t *>(ptr(l.off_need2));
     auto *gt1 = static_cast<int32_t *>(ptr(l.off_gt1));
     auto *thr24 = static_cast<int32_t *>(ptr(l.off_thr24));
+    auto *x_perp = static_cast<float *>(ptr(l.off_x_perp));
     auto *gt_tot = static_cast<int32_t *>(ptr(l.off_gt_tot));
     auto *cand_cnt = static_cast<int32_t *>(ptr(l.off_cand_cnt));
     auto *cnt_gt = static_cast<int32_t *>(ptr(l.off_cnt_gt));
@@ -685,68 +733,65 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
     auto *exact_vals = static_cast<float *>(ptr(l.off_exact_vals));
     auto *exact_ids = static_cast<int32_t *>(ptr(l.off_exact_ids));
 
-    // Stage 1: low-rank Act-PCA projection xr = x @ E^T
+    // Stage 1: low-rank Act-PCA projection xr = x @ E^T + residual norm ||x_perp||_2 per row
     linear_bf16w(x_bf16, p.E_bf16, xr, T, p.R, p.W_q8.K, Act::BF16, Act::BF16, stream);
+    row_x_perp_kernel<<<(unsigned)T, kThreads, 0, stream>>>(
+        static_cast<const uint16_t *>(x_bf16), xr, x_perp, p.W_q8.K, p.R);
 
     // Stage 2: Q4 preview scores + exact zero-overflow 24-bit radix selection
     const unsigned zg = (unsigned)std::min<int64_t>(256, std::max<int64_t>(1, (T * kBins + kThreads - 1) / kThreads));
     preview_zero_kernel<<<zg, kThreads, 0, stream>>>(hist1, hist2, cnt_gt, cnt_eq, row_nan, T);
 
-    const bool fast_q4 = (p.R == 512 && p.P_q4.G == 64 && T <= 8 && p.P_q4.N == p.V);
+    const bool fast_q4 = ((p.R == 512 || p.R == 1024) && p.P_q4.G == 64 && p.P_q4.N == p.V);
     // Separated preview_hist1_kernel (256 blocks) beats fused hist1 on T=1 (-16..-52 us) and is required
     // for T>1 because the fused kernel only holds a single-row lhist[kBins] and writes row 0's hist1.
-    const bool fuse_h1 = false;
     if (fast_q4) {
         const dim3 qgrid((unsigned)((p.V + 15) / 16), 1);
         const bool p16 = (p.P_q4.layout == WeightLayout::Panel16);
         // Pin draft_head_2s (reused every draft step) up to 28 MiB in 32 MiB MALL; stream the tail and
-        // stream all of lm_head_2s (one-shot ~68-72 MiB scan) with SLC|DLC so they never evict the prefix.
+        // stream all of lm_head_2s (one-shot ~157 MiB scan at R=1024) with SLC|DLC so it never evicts the prefix.
         const size_t q_bytes = (size_t)p.V * (size_t)(p.R / 2);
         const size_t pin_bytes = (p.row_map != nullptr) ? kDraft2SMallPinBytes : 0u;
         const bool pin_mall = (q_bytes > pin_bytes);
-        auto launch_q4 = [&](auto mr_c) {
+        auto launch_chunk = [&](auto k_c, auto mr_c, int64_t t0, int64_t ct) {
+            constexpr int64_t RK = decltype(k_c)::value;
             constexpr int MR = decltype(mr_c)::value;
-            if (fuse_h1) {
-                if (pin_mall) {
-                    if (p16)
-                        draft2s_preview_q4_kernel<MR, true, true, true><<<qgrid, kThreads, 0, stream>>>(
-                            xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V, pin_bytes);
-                    else
-                        draft2s_preview_q4_kernel<MR, true, false, true><<<qgrid, kThreads, 0, stream>>>(
-                            xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V, pin_bytes);
-                } else {
-                    if (p16)
-                        draft2s_preview_q4_kernel<MR, true, true, false><<<qgrid, kThreads, 0, stream>>>(
-                            xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V, 0u);
-                    else
-                        draft2s_preview_q4_kernel<MR, true, false, false><<<qgrid, kThreads, 0, stream>>>(
-                            xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V, 0u);
-                }
-            } else if (pin_mall) {
+            const uint16_t *x_c = xr + t0 * p.R;
+            float *y_c = preview + t0 * p.V;
+            uint32_t *rn_c = row_nan + t0;
+            if (pin_mall) {
                 if (p16)
-                    draft2s_preview_q4_kernel<MR, false, true, true><<<qgrid, kThreads, 0, stream>>>(
-                        xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V, pin_bytes);
+                    draft2s_preview_q4_kernel<RK, MR, false, true, true><<<qgrid, kThreads, 0, stream>>>(
+                        x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, pin_bytes);
                 else
-                    draft2s_preview_q4_kernel<MR, false, false, true><<<qgrid, kThreads, 0, stream>>>(
-                        xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V, pin_bytes);
+                    draft2s_preview_q4_kernel<RK, MR, false, false, true><<<qgrid, kThreads, 0, stream>>>(
+                        x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, pin_bytes);
             } else {
                 if (p16)
-                    draft2s_preview_q4_kernel<MR, false, true, false><<<qgrid, kThreads, 0, stream>>>(
-                        xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V, 0u);
+                    draft2s_preview_q4_kernel<RK, MR, false, true, false><<<qgrid, kThreads, 0, stream>>>(
+                        x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, 0u);
                 else
-                    draft2s_preview_q4_kernel<MR, false, false, false><<<qgrid, kThreads, 0, stream>>>(
-                        xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, hist1, row_nan, T, p.V, 0u);
+                    draft2s_preview_q4_kernel<RK, MR, false, false, false><<<qgrid, kThreads, 0, stream>>>(
+                        x_c, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, y_c, hist1, rn_c, ct, p.V, 0u);
             }
         };
-        switch (T) {
-            case 1: launch_q4(std::integral_constant<int, 1>{}); break;
-            case 2: launch_q4(std::integral_constant<int, 2>{}); break;
-            case 3: launch_q4(std::integral_constant<int, 3>{}); break;
-            case 4: launch_q4(std::integral_constant<int, 4>{}); break;
-            case 5: launch_q4(std::integral_constant<int, 5>{}); break;
-            case 6: launch_q4(std::integral_constant<int, 6>{}); break;
-            case 7: launch_q4(std::integral_constant<int, 7>{}); break;
-            default: launch_q4(std::integral_constant<int, 8>{}); break;
+        auto dispatch_mr = [&](auto k_c, int64_t t0, int64_t ct) {
+            switch (ct) {
+                case 1: launch_chunk(k_c, std::integral_constant<int, 1>{}, t0, ct); break;
+                case 2: launch_chunk(k_c, std::integral_constant<int, 2>{}, t0, ct); break;
+                case 3: launch_chunk(k_c, std::integral_constant<int, 3>{}, t0, ct); break;
+                case 4: launch_chunk(k_c, std::integral_constant<int, 4>{}, t0, ct); break;
+                case 5: launch_chunk(k_c, std::integral_constant<int, 5>{}, t0, ct); break;
+                case 6: launch_chunk(k_c, std::integral_constant<int, 6>{}, t0, ct); break;
+                case 7: launch_chunk(k_c, std::integral_constant<int, 7>{}, t0, ct); break;
+                default: launch_chunk(k_c, std::integral_constant<int, 8>{}, t0, ct); break;
+            }
+        };
+        // Chunk T > 8 (e.g. T=9..16 from suffix-draft-max=10 verify batches) into <=8-row fast_q4 launches.
+        for (int64_t t0 = 0; t0 < T; t0 += 8) {
+            const int64_t ct = std::min<int64_t>(8, T - t0);
+            if (p.R == 512) dispatch_mr(std::integral_constant<int64_t, 512>{}, t0, ct);
+            else dispatch_mr(std::integral_constant<int64_t, 1024>{}, t0, ct);
         }
     } else {
         linear_q4(xr, p.P_q4, preview, T, Act::BF16, Act::F32, stream);
@@ -755,7 +800,7 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
 
     const dim3 hgrid((unsigned)std::min<int64_t>(256, std::max<int64_t>(1, (n_valid + 1023) / 1024)), (unsigned)T);
     const int32_t eff_M = (int32_t)std::min<int64_t>(p.M_cand, n_valid);
-    if (!fuse_h1) preview_hist1_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, hist1, row_nan);
+    preview_hist1_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, hist1, row_nan);
     preview_thresh1_kernel<<<(unsigned)T, kThreads, 0, stream>>>(hist1, eff_M, thr1, need2, gt1);
     preview_hist2_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, thr1, hist2);
     preview_thresh2_kernel<<<(unsigned)T, kThreads, 0, stream>>>(hist2, thr1, need2, gt1, p.cap, thr24, gt_tot, cand_cnt);

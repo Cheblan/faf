@@ -1412,6 +1412,7 @@ void Engine::run(Job &job, Slot &sl) {
                                probe_sampler.shortlist_may_cover();
         const bool cands = top_cands || shortlist;
         const auto shortlist_spec = shortlist ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
+        const auto cand_guard_spec = top_cands ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
         const int64_t n_valid = tok_.size();
         LogitRows logits;
         // Structured output (response_format / tool_choice): every logits row from the prompt's last one on is masked
@@ -1425,11 +1426,12 @@ void Engine::run(Job &job, Slot &sl) {
         const bool biased = req.logit_bias != nullptr && !req.logit_bias->empty();
         const Sampler *live_sampler = &probe_sampler;
         const auto masks_for = [&](const std::vector<int32_t> &pending) -> const LogitMasks * {
-            if (!so && !biased && !shortlist) return nullptr;
+            if (!so && !biased && !shortlist && !cand_guard_spec) return nullptr;
             row_masks = so ? so->masks_for(pending) : LogitMasks{};
             if (biased) row_masks.bias = req.logit_bias;
             row_masks.shortlist = shortlist_spec;
             row_masks.shortlist_sampler = shortlist ? live_sampler : nullptr;
+            row_masks.cand_guard = cand_guard_spec;
             return &row_masks;
         };
         // A chunk ends at the backend's max chunk, and at the turn / user-start / system snapshot points.
@@ -2435,10 +2437,19 @@ void Engine::run(Job &job, Slot &sl) {
                     int32_t v = -1;
                     bool ended = false, cut = false;
                     for (; j < k; ++j) {
-                        guard(ml, j);
+                        LogitRows full_row_j;
+                        LogitRows *row_ptr = &ml;
+                        int64_t row_idx = j;
+                        if (ml.row_uncovered.size() == (size_t)ml.rows && ml.row_uncovered[(size_t)j] && ml.fallback_row) {
+                            full_row_j = ml.fallback_row(j);
+                            row_ptr = &full_row_j;
+                            row_idx = 0;
+                        }
+                        guard(*row_ptr, row_idx);
                         Sampler::TruncDist p_row;
-                        v = leviathan ? sampler.verify_leviathan(ml, j, ids[(size_t)j + 1], q_store[(size_t)j], &p_row)
-                                      : sampler.sample(ml, j);
+                        v = leviathan ? sampler.verify_leviathan(*row_ptr, row_idx, ids[(size_t)j + 1],
+                                                                 q_store[(size_t)j], &p_row)
+                                      : sampler.sample(*row_ptr, row_idx);
                         if (leviathan && !draft_cands_store[(size_t)j].nan) {
                             float overlaps[OnlineDraftTempTuner::kScales];
                             for (int s = 0; s < OnlineDraftTempTuner::kScales; ++s) {

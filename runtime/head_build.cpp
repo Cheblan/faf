@@ -1,5 +1,6 @@
 #include "runtime/head_build.hpp"
 
+#include "common/bf16.hpp"
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "formats/q4.hpp"
@@ -7,6 +8,7 @@
 #include "kernels/linear_q8.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <thread>
 
@@ -61,7 +63,7 @@ void build_head_2s_impl(const char *fn, const Q8DeviceView &w_q8, int64_t vocab,
                         const std::vector<uint16_t> &e_bf16, int64_t R,
                         const std::vector<int32_t> &selected_rows, int32_t M_cand, int32_t cap, int threads,
                         const char *tag, DeviceBuffer<uint16_t> &out_E, Q4Device &out_P,
-                        DeviceBuffer<int32_t> &out_map, size_t &out_bytes) {
+                        DeviceBuffer<int32_t> &out_map, size_t &out_bytes, Head2SGuard *out_guard) {
     const int64_t N_full = w_q8.N, K = w_q8.K;
     FAF_CHECK(N_full == vocab, fn, ": LM head rows ", N_full, " != vocab ", vocab);
     FAF_CHECK(R >= 64 && R <= K && R % 64 == 0, fn, ": invalid rank R=", R, " (expected multiple of 64 <= ", K, ")");
@@ -137,6 +139,99 @@ void build_head_2s_impl(const char *fn, const Q8DeviceView &w_q8, int64_t vocab,
             });
         }
         for (auto &w : workers) w.join();
+    }
+
+    if (out_guard != nullptr) {
+        Head2SGuard g;
+        // Measure Q4_G64 row residual RMS directly from P_host vs P_q4.
+        double sum_row_sq = 0.0;
+        const int64_t gpr = R / kQ4G;
+        std::vector<double> t_sq((size_t)std::min<int>(threads, (int)V), 0.0);
+        {
+            const int n_t = (int)t_sq.size();
+            std::vector<std::thread> workers;
+            for (int t = 0; t < n_t; ++t) {
+                workers.emplace_back([&, t]() {
+                    const int64_t v0 = (V * t) / n_t;
+                    const int64_t v1 = (V * (t + 1)) / n_t;
+                    double acc = 0.0;
+                    for (int64_t v = v0; v < v1; ++v) {
+                        const float *pr = P_host.data() + v * R;
+                        const uint8_t *qr = P_q4.q.data() + v * (R / 2);
+                        const uint16_t *sr = P_q4.scale.data() + v * gpr;
+                        const uint16_t *mr = P_q4.minv.data() + v * gpr;
+                        double rsq = 0.0;
+                        for (int64_t gi = 0; gi < gpr; ++gi) {
+                            const float sc = bf16_bits_to_f32(sr[gi]);
+                            const float mn = bf16_bits_to_f32(mr[gi]);
+                            for (int64_t i = 0; i < kQ4G; ++i) {
+                                const int64_t k = gi * kQ4G + i;
+                                const uint8_t b = qr[k / 2];
+                                const int code = (k & 1) ? (b >> 4) : (b & 0xFu);
+                                const double err = (double)pr[k] - ((double)code * sc + mn);
+                                rsq += err * err;
+                            }
+                        }
+                        acc += rsq;
+                    }
+                    t_sq[(size_t)t] = acc;
+                });
+            }
+            for (auto &w : workers) w.join();
+        }
+        for (double x : t_sq) sum_row_sq += x;
+        g.q4_row_rms = (float)std::sqrt(sum_row_sq / (double)V);
+        g.m0 = std::clamp(8.0f * g.q4_row_rms, 0.25f, 1.50f);
+
+        // Weight-scale invariant residual factor: s_W = p95_i(||w_{i,perp}||_2) / sqrt(K - R), kappa = c_sigma * s_W.
+        // Dimensionless c_sigma = 6.2 yields kappa ~= 0.12 on Mistral 5 (R=1024, K=3072) and transfers across Qwen.
+        if (selected_rows.empty() && R < K && w_q8.G >= 1 && K % w_q8.G == 0) {
+            const int64_t w_gpr = K / w_q8.G;
+            std::vector<uint8_t> wq((size_t)(N_full * K));
+            std::vector<uint16_t> ws((size_t)(N_full * w_gpr)), wm((size_t)(N_full * w_gpr));
+            FAF_HIP_CHECK(hipMemcpy(wq.data(), w_q8.q, wq.size(), hipMemcpyDeviceToHost), fn, ": read W_q8 q");
+            FAF_HIP_CHECK(hipMemcpy(ws.data(), w_q8.scale, ws.size() * 2, hipMemcpyDeviceToHost), fn, ": read W_q8 scale");
+            FAF_HIP_CHECK(hipMemcpy(wm.data(), w_q8.minv, wm.size() * 2, hipMemcpyDeviceToHost), fn, ": read W_q8 minv");
+            std::vector<float> w_perp((size_t)V, 0.0f);
+            {
+                const int n_t = std::min<int>(threads, (int)V);
+                std::vector<std::thread> workers;
+                for (int t = 0; t < n_t; ++t) {
+                    workers.emplace_back([&, t]() {
+                        const int64_t v0 = (V * t) / n_t;
+                        const int64_t v1 = (V * (t + 1)) / n_t;
+                        for (int64_t v = v0; v < v1; ++v) {
+                            const uint8_t *qr = wq.data() + v * K;
+                            const uint16_t *sr = ws.data() + v * w_gpr;
+                            const uint16_t *mr = wm.data() + v * w_gpr;
+                            double wn2 = 0.0;
+                            for (int64_t gi = 0; gi < w_gpr; ++gi) {
+                                const float sc = bf16_bits_to_f32(sr[gi]);
+                                const float mn = bf16_bits_to_f32(mr[gi]);
+                                const int64_t k0 = gi * w_q8.G;
+                                for (int64_t i = 0; i < w_q8.G; ++i) {
+                                    const float wf = (float)qr[k0 + i] * sc + mn;
+                                    wn2 += (double)wf * (double)wf;
+                                }
+                            }
+                            const float *pr = P_host.data() + v * R;
+                            double pn2 = 0.0;
+                            for (int64_t r = 0; r < R; ++r) pn2 += (double)pr[r] * (double)pr[r];
+                            const double rem = wn2 - pn2;
+                            w_perp[(size_t)v] = (rem > 0.0) ? (float)std::sqrt(rem) : 0.0f;
+                        }
+                    });
+                }
+                for (auto &w : workers) w.join();
+            }
+            // p98 closes rare non-Latin tail misses (e.g. blind th_ood) while adding <1% fallback on Mistral 5 English.
+            const size_t p98_idx = std::min<size_t>(w_perp.size() - 1, (w_perp.size() * 98) / 100);
+            std::nth_element(w_perp.begin(), w_perp.begin() + (ptrdiff_t)p98_idx, w_perp.end());
+            constexpr float kGuardCSigma = 6.2f;
+            g.w_perp_scale = w_perp[p98_idx] / std::sqrt((float)(K - R));
+            g.kappa = kGuardCSigma * g.w_perp_scale;
+        }
+        *out_guard = g;
     }
 
     out_P = Q4Device::upload(P_q4, std::string(tag) + ".P_q4");
