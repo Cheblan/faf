@@ -1963,7 +1963,7 @@ void Engine::run(Job &job, Slot &sl) {
                         draft_max = std::min<int64_t>(draft_max, 3);
                     } else if (mtp_backoff_tier == 2) {
                         draft_max = std::min<int64_t>(draft_max, 1);
-                    } else if (mtp_backoff_tier == 3) {
+                    } else if (mtp_backoff_tier == 3 || (n >= 6 && mtp_step0_ema < 0.40f)) {
                         if (mtp_backoff_off_tokens >= mtp_backoff_probe_interval) {
                             draft_max = 1;
                             mtp_backoff_off_tokens = 0;
