@@ -200,6 +200,13 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
                 tok.encode(std::string("\n\n") + kThinkNudge2)},
       think_close_(tok.is_tekken() ? tok.encode("[/THINK]\n") : tok.encode(kThinkCloseBeforeCall)),
       call_begin_(tok.is_tekken() ? tok.id_of("[TOOL_CALLS]") : tok.id_of("<tool_call>")) {
+    if (tok_.is_tekken()) {
+        const int32_t limit = std::min<int32_t>(64, tok_.size());
+        for (int32_t id = 0; id < limit; ++id) {
+            if (tok_.is_added(id) && id != im_end_ && id != eot_ && id != think_end_)
+                tekken_think_ban_ids_.push_back(id);
+        }
+    }
     FAF_CHECK(backend.logits_row() >= tok.size(), "Engine: logits rows of ", backend.logits_row(),
                 " are shorter than the tokenizer's ", tok.size(), " tokens");
     FAF_CHECK(options.shared_chunk >= 0, "Engine: shared_chunk ", options.shared_chunk, ", expected >= 0 (0 = off)");
@@ -297,6 +304,7 @@ void Engine::submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink)
     for (int32_t id : req.prompt)
         FAF_CHECK(id >= 0 && id < tok_.size(), "Engine::submit: prompt token ", id, " outside [0, ", tok_.size(), ")");
     if (req.logit_bias) req.logit_bias->check(tok_.size(), "Engine::submit");
+    std::vector<Job> cancelled_jobs;
     {
         std::lock_guard<std::mutex> lock(mu_);
         FAF_CHECK(!stop_, "Engine::submit: shutting down");
@@ -312,16 +320,34 @@ void Engine::submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink)
                 .str("running", running.empty() ? "-" : running)
                 .emit();
         }
-        queue_.push_back({std::move(req), std::move(sink), now_s(), "", false, ""});
+        queue_.push_back({std::move(req), std::move(sink), now_s(), "", false, "", false});
         ++stats_.queued;
-        dispatch_locked();
+        dispatch_locked(&cancelled_jobs);
     }
+    deliver_cancelled(cancelled_jobs);
     cv_.notify_all();
 }
 
-void Engine::dispatch_locked() {
-    while (!queue_.empty() && fatal_.empty()) {
-        const GenerationRequest &req = queue_.front().req;
+void Engine::deliver_cancelled(std::vector<Job> &jobs) {
+    for (Job &j : jobs) {
+        GenerationResult r;
+        r.total_ms = (now_s() - j.enqueued) * 1e3;
+        r.finish_reason = "cancelled";
+        deliver(j, r);
+    }
+}
+
+void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
+    for (size_t qi = 0; qi < queue_.size() && fatal_.empty();) {
+        if (queue_[qi].sink && queue_[qi].sink->cancelled()) {
+            Job dropped = std::move(queue_[qi]);
+            queue_.erase(queue_.begin() + (std::ptrdiff_t)qi);
+            --stats_.queued;
+            ++stats_.requests_cancelled;
+            if (cancelled_out) cancelled_out->push_back(std::move(dropped));
+            continue;
+        }
+        const GenerationRequest &req = queue_[qi].req;
         const std::vector<int32_t> &key = req.image_pos3.empty() ? req.prompt : req.cache_key;
         // The slot, among the idle ones: the one whose
         // state the prompt continues (its tokens a prefix of the prompt - the same conversation, longest first), else
@@ -330,7 +356,7 @@ void Engine::dispatch_locked() {
         // would evict another live conversation while a slot sits empty.
         // A prompt that continues a busy slot's running request (its whole prompt a prefix: the client's next turn,
         // sent as soon as the reply streamed while the slot still saves its cache) waits for that slot - on another
-        // slot it would re-prefill from the prompt cache at best.
+        // slot it would re-prefill from the prompt cache at best. Unrelated requests behind it are NOT blocked.
         // A rewrite of an old message: re-attach to the busy slot still holding/exporting its user_pos snapshot.
         if (slots_.size() > 1) {
             const Slot *mine = nullptr;
@@ -348,7 +374,8 @@ void Engine::dispatch_locked() {
                     if (c >= sl->user_pos && c < (int64_t)rk.size()) { mine = sl.get(), mine_user = true; break; }
                 }
             if (mine != nullptr) {
-                if (held_logged_ != req.id) {
+                if (!queue_[qi].wait_logged) {
+                    queue_[qi].wait_logged = true;
                     held_logged_ = req.id;
                     LogEvent(LogLevel::Info, "wait", req.id, -1)
                         .num("for_slot", (long long)mine->index)
@@ -357,7 +384,8 @@ void Engine::dispatch_locked() {
                         .num("at", mine_user ? mine->user_pos : (long long)mine->running_key.size())
                         .emit();
                 }
-                return;  // FIFO: the requests behind it wait too
+                ++qi;
+                continue;  // skip pinned continuation; do not head-of-line block unrelated requests
             }
         }
         const double now = now_s();
@@ -387,7 +415,7 @@ void Engine::dispatch_locked() {
             }
         }
         Slot *best = cont ? cont : empty ? empty : lru;
-        if (best == nullptr) return;  // FIFO: the oldest request waits for a slot, the ones behind it too
+        if (best == nullptr) return;  // no idle slot at all
         std::string why;  // the debug "slot" line's text: built only when it prints
         if (slots_.size() > 1 && log_enabled(LogLevel::Debug)) {
             std::string idle;  // the other idle slots and what they hold
@@ -406,8 +434,8 @@ void Engine::dispatch_locked() {
             why += idle.empty() ? "; no other slot idle" : "; idle too: " + idle + " tokens";
         }
         best->running_key = key;  // before the move: key refers into the queued request
-        best->job = std::make_unique<Job>(std::move(queue_.front()));
-        queue_.pop_front();
+        best->job = std::make_unique<Job>(std::move(queue_[qi]));
+        queue_.erase(queue_.begin() + (std::ptrdiff_t)qi);
         best->job->slot_why = std::move(why);
         if (best == cont)
             best->heat = std::min(kSlotLruHeatCap, slot_heat_decay(best->heat, std::max(0.0, now - best->last_used)) + 1.0);
@@ -538,6 +566,7 @@ void Engine::worker(Slot &sl) {
             sl.be->reset();
             sl.seq.clear();
             sl.suffix_acc.reset();
+            std::vector<Job> cancelled_jobs;
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 sl.turn_pos = -1;
@@ -546,8 +575,9 @@ void Engine::worker(Slot &sl) {
                 stats_.slot_live_tokens[(size_t)sl.index] = 0;
                 stats_.live_tokens = 0;
                 for (int64_t v : stats_.slot_live_tokens) stats_.live_tokens += v;
-                dispatch_locked();
+                dispatch_locked(&cancelled_jobs);
             }
+            deliver_cancelled(cancelled_jobs);
             cv_.notify_all();
             continue;
         }
@@ -557,23 +587,27 @@ void Engine::worker(Slot &sl) {
         const auto release_slot = [&](int64_t snap, int64_t user_snap, bool reset_heat) {
             if (released) return;
             released = true;
-            std::lock_guard<std::mutex> lock(mu_);
-            sl.busy = false, sl.running_id = 0, sl.running_key.clear(), --stats_.busy;
-            const double t_idle = now_s();
-            sl.last_used = t_idle;
-            idle_since_ = t_idle;
-            if (reset_heat) sl.heat = 0.0;
-            sl.turn_pos = snap;
-            // The dispatcher may keep routing by the user-turn snapshot only while a fresh kUserSlot snapshot
-            // still sits at that position (user_snap was checked outside the lock, like snap).
-            if (sl.user_pos <= 0 || user_snap != sl.user_pos) sl.user_pos = -1;
-            sl.exporting = false;
-            stats_.slot_request[(size_t)sl.index] = 0,
-                stats_.slot_live_tokens[(size_t)sl.index] = (int64_t)sl.seq.size();
-            stats_.slot_snapshot_pos[(size_t)sl.index] = snap;
-            stats_.live_tokens = 0;
-            for (int64_t v : stats_.slot_live_tokens) stats_.live_tokens += v;
-            dispatch_locked();
+            std::vector<Job> cancelled_jobs;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                sl.busy = false, sl.running_id = 0, sl.running_key.clear(), --stats_.busy;
+                const double t_idle = now_s();
+                sl.last_used = t_idle;
+                idle_since_ = t_idle;
+                if (reset_heat) sl.heat = 0.0;
+                sl.turn_pos = snap;
+                // The dispatcher may keep routing by the user-turn snapshot only while a fresh kUserSlot snapshot
+                // still sits at that position (user_snap was checked outside the lock, like snap).
+                if (sl.user_pos <= 0 || user_snap != sl.user_pos) sl.user_pos = -1;
+                sl.exporting = false;
+                stats_.slot_request[(size_t)sl.index] = 0,
+                    stats_.slot_live_tokens[(size_t)sl.index] = (int64_t)sl.seq.size();
+                stats_.slot_snapshot_pos[(size_t)sl.index] = snap;
+                stats_.live_tokens = 0;
+                for (int64_t v : stats_.slot_live_tokens) stats_.live_tokens += v;
+                dispatch_locked(&cancelled_jobs);
+            }
+            deliver_cancelled(cancelled_jobs);
         };
         // The last line: an exception must never escape a slot's worker. The
         // production abort: one slot's by-design K/V growth refusal poisoned the arbiter, and another slot's
@@ -1378,6 +1412,7 @@ void Engine::run(Job &job, Slot &sl) {
                                probe_sampler.shortlist_may_cover();
         const bool cands = top_cands || shortlist;
         const auto shortlist_spec = shortlist ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
+        const auto cand_guard_spec = top_cands ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
         const int64_t n_valid = tok_.size();
         LogitRows logits;
         // Structured output (response_format / tool_choice): every logits row from the prompt's last one on is masked
@@ -1391,11 +1426,12 @@ void Engine::run(Job &job, Slot &sl) {
         const bool biased = req.logit_bias != nullptr && !req.logit_bias->empty();
         const Sampler *live_sampler = &probe_sampler;
         const auto masks_for = [&](const std::vector<int32_t> &pending) -> const LogitMasks * {
-            if (!so && !biased && !shortlist) return nullptr;
+            if (!so && !biased && !shortlist && !cand_guard_spec) return nullptr;
             row_masks = so ? so->masks_for(pending) : LogitMasks{};
             if (biased) row_masks.bias = req.logit_bias;
             row_masks.shortlist = shortlist_spec;
             row_masks.shortlist_sampler = shortlist ? live_sampler : nullptr;
+            row_masks.cand_guard = cand_guard_spec;
             return &row_masks;
         };
         // A chunk ends at the backend's max chunk, and at the turn / user-start / system snapshot points.
@@ -1594,6 +1630,8 @@ void Engine::run(Job &job, Slot &sl) {
             if (options_.think_end_guard && (parser.in_reasoning() || (!tok_.is_tekken() && parser.in_call())) &&
                 ban_tokens(rows, r, end_ids))
                 ++res.think_end_blocked;
+            if (tok_.is_tekken() && parser.in_reasoning() && !tekken_think_ban_ids_.empty())
+                ban_tokens(rows, r, tekken_think_ban_ids_);
             // The same mistake in the channel the answer is written in: the turn ends because an end of turn was the
             // top token after `### 7`, and the client reads six missing sections as a finished answer. Never while a
             // call is open (the guard above owns that), never once one went out (a turn that called something is
@@ -2399,10 +2437,19 @@ void Engine::run(Job &job, Slot &sl) {
                     int32_t v = -1;
                     bool ended = false, cut = false;
                     for (; j < k; ++j) {
-                        guard(ml, j);
+                        LogitRows full_row_j;
+                        LogitRows *row_ptr = &ml;
+                        int64_t row_idx = j;
+                        if (ml.row_uncovered.size() == (size_t)ml.rows && ml.row_uncovered[(size_t)j] && ml.fallback_row) {
+                            full_row_j = ml.fallback_row(j);
+                            row_ptr = &full_row_j;
+                            row_idx = 0;
+                        }
+                        guard(*row_ptr, row_idx);
                         Sampler::TruncDist p_row;
-                        v = leviathan ? sampler.verify_leviathan(ml, j, ids[(size_t)j + 1], q_store[(size_t)j], &p_row)
-                                      : sampler.sample(ml, j);
+                        v = leviathan ? sampler.verify_leviathan(*row_ptr, row_idx, ids[(size_t)j + 1],
+                                                                 q_store[(size_t)j], &p_row)
+                                      : sampler.sample(*row_ptr, row_idx);
                         if (leviathan && !draft_cands_store[(size_t)j].nan) {
                             float overlaps[OnlineDraftTempTuner::kScales];
                             for (int s = 0; s < OnlineDraftTempTuner::kScales; ++s) {

@@ -474,23 +474,20 @@ std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize_tekken(const std::
             while (j < n && (c[j] == '\r' || c[j] == '\n' || c[j] == '/')) ++j;
             end = j;
         }
-        // 5, 6, 7: whitespace
+        // 5, 6, 7: \s*[\r\n]+|\s+(?!\S)|\s+
         if (end == i && is_white_space(c[i])) {
             size_t j = i;
-            bool hit_nl = false;
+            size_t last_nl_end = i;
             while (j < n && is_white_space(c[j])) {
-                if (nl(j)) {
-                    ++j;
-                    while (j < n && nl(j)) ++j;
-                    end = j;
-                    hit_nl = true;
-                    break;
-                }
+                if (nl(j)) last_nl_end = j + 1;
                 ++j;
             }
-            if (!hit_nl) {
-                if (j < n && j - i > 1) end = j - 1;
-                else end = j;
+            if (last_nl_end > i) {
+                end = last_nl_end;
+            } else if (j < n && j - i > 1) {
+                end = j - 1;
+            } else {
+                end = j;
             }
         }
         FAF_CHECK(end > i, "Tokenizer::pretokenize_tekken: no alternative matched U+", std::hex, c[i], std::dec, " at ", i);

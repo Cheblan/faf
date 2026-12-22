@@ -321,7 +321,7 @@ void Qwen4MoeModel::build_head_2s(const char *fn, Head2S &out, const std::vector
     out.M_cand = M_cand;
     out.cap = cap;
     runtime::build_head_2s_impl(fn, lm_head_.q8, dims_.vocab, e_bf16, R, selected_rows, M_cand, cap, threads, tag,
-                                out.E_bf16, out.P_q4, out.row_map, out.bytes);
+                                out.E_bf16, out.P_q4, out.row_map, out.bytes, &out.guard);
 }
 
 void Qwen4MoeModel::make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R,
@@ -2161,6 +2161,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     const int64_t bias_n = bias_n_, bias_rows_end = bias_rows_end_;
     cand_n_valid_ = 0, want_shortlist_ = false, mask_rows_ = 0, mask_words_ = 0, bias_n_ = 0, bias_rows_end_ = 0;
     cand_host_.sl_cap = 0;
+    cand_host_.sl_has_guard = false;
     FAF_CHECK(mask_rows == 0 || (cand_n_valid > 0 && mask_rows == nL_total), "Qwen4MoeSession::forward: ",
                 mask_rows, " structured-output mask rows for a forward of ", nL_total, " logits rows");
     FAF_CHECK(bias_n == 0 || (cand_n_valid > 0 && bias_rows_end <= nL_total), "Qwen4MoeSession::forward: ",
@@ -3013,7 +3014,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     last_n_logits_ = n_logits;
     const bool cands = cand_n_valid > 0 && n_logits > 0;
     const bool use_lm_2s = cands && m_.has_lm_head_2s() && act == Act::BF16 && mask_rows == 0 && bias_n == 0;
-    if (use_lm_2s && do_shortlist) {
+    if (use_lm_2s) {
         const size_t src_bytes = (size_t)(n_logits * D.d) * e;
         if (last_logits_src_buf_.size() < src_bytes)
             last_logits_src_buf_ = DeviceBuffer<uint8_t>(src_bytes, "shortlist fallback src");
@@ -3038,22 +3039,28 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                                      nullptr, nullptr, cd, nan_ptr, nullptr, draft2s_ws_.get(), draft2s_ws_bytes_, stream_,
                                      lora ? &lora_rows : nullptr);
         }
+        const kernels::Draft2SShortlist sl = kernels::draft2s_shortlist(draft2s_ws_.get(), n_logits, h.V, h.R, h.cap);
+        cand_host_.sl_thr24.resize((size_t)n_logits);
+        cand_host_.sl_x_perp.resize((size_t)n_logits);
+        cand_host_.sl_guard_m0 = h.guard.m0;
+        cand_host_.sl_guard_kappa = h.guard.kappa;
+        cand_host_.sl_has_guard = true;
+        FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_thr24.data(), sl.thr24, (size_t)n_logits * sizeof(int32_t), hipMemcpyDeviceToHost, stream_),
+                        "Qwen4MoeSession: shortlist thr24 d2h");
+        FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_x_perp.data(), sl.x_perp, (size_t)n_logits * sizeof(float), hipMemcpyDeviceToHost, stream_),
+                        "Qwen4MoeSession: shortlist x_perp d2h");
         if (do_shortlist) {
-            const kernels::Draft2SShortlist sl = kernels::draft2s_shortlist(draft2s_ws_.get(), n_logits, h.V, h.R, h.cap);
             const size_t cells = (size_t)(n_logits * h.cap);
             cand_host_.sl_cap = h.cap;
             cand_host_.sl_v.resize(cells);
             cand_host_.sl_id.resize(cells);
             cand_host_.sl_cnt.resize((size_t)n_logits);
-            cand_host_.sl_thr24.resize((size_t)n_logits);
             FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_v.data(), sl.vals, cells * sizeof(float), hipMemcpyDeviceToHost, stream_),
                             "Qwen4MoeSession: shortlist vals d2h");
             FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_id.data(), sl.ids, cells * sizeof(int32_t), hipMemcpyDeviceToHost, stream_),
                             "Qwen4MoeSession: shortlist ids d2h");
             FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_cnt.data(), sl.cnt, (size_t)n_logits * sizeof(int32_t), hipMemcpyDeviceToHost, stream_),
                             "Qwen4MoeSession: shortlist cnt d2h");
-            FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_thr24.data(), sl.thr24, (size_t)n_logits * sizeof(int32_t), hipMemcpyDeviceToHost, stream_),
-                            "Qwen4MoeSession: shortlist thr24 d2h");
         }
     } else {
         if (n_logits > 0) {

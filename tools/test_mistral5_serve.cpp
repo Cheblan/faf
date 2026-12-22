@@ -9,6 +9,7 @@
 #include "serve/prompt_cache.hpp"
 #include "serve/responses_api.hpp"
 #include "serve/tokenizer.hpp"
+#include "serve/unicode.hpp"
 #include "serve/vision_preprocess.hpp"
 #include "serve/vision_request.hpp"
 #include "tools/test_support.hpp"
@@ -782,19 +783,296 @@ int main(int argc, char **argv) {
             const std::string rendered = render_chat(msgs, nullptr, opt);
             FAF_CHECK(rendered.find("[SYSTEM_PROMPT]leading rule[/SYSTEM_PROMPT]") != std::string::npos,
                         "leading system must stay [SYSTEM_PROMPT]: ", rendered);
-            FAF_CHECK(rendered.find("[INST]<command_sessions>running</command_sessions>[/INST]") != std::string::npos,
-                        "mid-conversation developer must map to [INST]...[/INST]: ", rendered);
-            FAF_CHECK(rendered.find("[INST]mid system[/INST]") != std::string::npos,
-                        "mid-conversation system must map to [INST]...[/INST]: ", rendered);
+            FAF_CHECK(rendered.find("[SYSTEM_PROMPT]<command_sessions>running</command_sessions>[/SYSTEM_PROMPT]") !=
+                          std::string::npos,
+                      "mid-conversation developer must stay [SYSTEM_PROMPT]: ", rendered);
+            FAF_CHECK(rendered.find("[SYSTEM_PROMPT]mid system[/SYSTEM_PROMPT]") != std::string::npos,
+                        "mid-conversation system must stay [SYSTEM_PROMPT]: ", rendered);
             FAF_CHECK(rendered.find("[THINK]alt reasoning field[/THINK]") != std::string::npos,
                         "reasoning fallback missing: ", rendered);
-            FAF_CHECK(rendered.find("[TOOL_CALLS]compact_fn[ARGS]{\"a\":1,\"b\":\"x\"}") != std::string::npos,
-                        "compact raw_args not preserved: ", rendered);
+            FAF_CHECK(rendered.find("[TOOL_CALLS]compact_fn[ARGS]{\"a\": 1, \"b\": \"x\"}") != std::string::npos,
+                        "compact raw_args must normalize to pyjson spacing: ", rendered);
             FAF_CHECK(rendered.find("[TOOL_CALLS]spaced_fn[ARGS]{\"c\": 2}") != std::string::npos,
                         "spaced raw_args not preserved: ", rendered);
-            FAF_CHECK(rendered.find("[TOOL_CALLS]obj_fn[ARGS]{\"k\":3}") != std::string::npos,
-                        "object args must dump compactly: ", rendered);
-            std::printf("[PASS] Issues #131 & #132 (mid-conv developer/system, raw_args, reasoning fallback)\n");
+            FAF_CHECK(rendered.find("[TOOL_CALLS]obj_fn[ARGS]{\"k\": 3}") != std::string::npos,
+                        "object args must dump with pyjson spacing: ", rendered);
+            std::printf("[PASS] Mistral5 v15 mid-conv [SYSTEM_PROMPT], pyjson args, reasoning fallback\n");
+        }
+
+        // 9. Consecutive user merge + out-of-order [TOOL_RESULTS] sorting + pretokenize_tekken greedy \s*[\r\n]+.
+        {
+            json::Value msgs = json::Value::array();
+            {
+                json::Value u1 = json::Value::object();
+                u1.set("role", json::Value::string("user"));
+                u1.set("content", json::Value::string("first"));
+                msgs.push(std::move(u1));
+            }
+            {
+                json::Value u2 = json::Value::object();
+                u2.set("role", json::Value::string("user"));
+                u2.set("content", json::Value::string("second"));
+                msgs.push(std::move(u2));
+            }
+            {
+                json::Value a = json::Value::object();
+                a.set("role", json::Value::string("assistant"));
+                a.set("content", json::Value::string(""));
+                json::Value tcs = json::Value::array();
+                for (const char *id : {"call_1", "call_2"}) {
+                    json::Value tc = json::Value::object();
+                    tc.set("id", json::Value::string(id));
+                    json::Value fn = json::Value::object();
+                    fn.set("name", json::Value::string("echo"));
+                    fn.set("arguments", json::Value::string("{\"id\":\"" + std::string(id) + "\"}"));
+                    tc.set("function", std::move(fn));
+                    tcs.push(std::move(tc));
+                }
+                a.set("tool_calls", std::move(tcs));
+                msgs.push(std::move(a));
+            }
+            // Intentionally reversed tool result order.
+            for (const auto &[cid, text] : std::vector<std::pair<const char *, const char *>>{
+                     {"call_2", "RES_TWO"}, {"call_1", "RES_ONE"}}) {
+                json::Value t = json::Value::object();
+                t.set("role", json::Value::string("tool"));
+                t.set("tool_call_id", json::Value::string(cid));
+                t.set("content", json::Value::string(text));
+                msgs.push(std::move(t));
+            }
+            ChatTemplateOptions opt;
+            opt.variant = ChatTemplate::Mistral5;
+            opt.add_generation_prompt = false;
+            const std::string rendered = render_chat(msgs, nullptr, opt);
+            FAF_CHECK(rendered.find("[INST]first\n\nsecond[/INST]") != std::string::npos,
+                        "consecutive user messages must merge with \\n\\n: ", rendered);
+            FAF_CHECK(rendered.find("[TOOL_RESULTS]RES_ONE[/TOOL_RESULTS][TOOL_RESULTS]RES_TWO[/TOOL_RESULTS]") !=
+                          std::string::npos,
+                      "out-of-order tool results must sort by pending tool_call_id order: ", rendered);
+
+            // Greedy \s*[\r\n]+ check on blank indented lines.
+            const std::string ws_sample = "  \n   \n  x";
+            const auto cps = unicode::decode_utf8(ws_sample, "test");
+            const auto spans = Tokenizer::pretokenize_tekken(cps);
+            FAF_CHECK(spans.size() == 3, "expected 3 spans for '  \\n   \\n  x', got ", spans.size());
+            FAF_CHECK(unicode::encode_utf8(cps, spans[0].first, spans[0].second) == "  \n   \n",
+                        "expected greedy \\s*[\\r\\n]+ span '  \\n   \\n'");
+            FAF_CHECK(unicode::encode_utf8(cps, spans[1].first, spans[1].second) == " ",
+                        "expected trailing space span ' '");
+            FAF_CHECK(unicode::encode_utf8(cps, spans[2].first, spans[2].second) == " x",
+                        "expected prefixed word span ' x'");
+            std::printf("[PASS] Mistral5 consecutive user merge + tool_results sort + tekken \\s*[\\r\\n]+\n");
+        }
+
+        // 10. Tekken control-token mask inside [THINK] blocks [TOOL_CALLS]/[ARGS]/[INST] without blocking [/THINK].
+        {
+            const std::string tk_path = write_synthetic_tekken_json();
+            const Tokenizer tk(tk_path);
+            const int32_t think_b = tk.id_of("[THINK]");
+            const int32_t think_e = tk.id_of("[/THINK]");
+            const int32_t tc_b = tk.id_of("[TOOL_CALLS]");
+            const int32_t args_id = tk.id_of("[ARGS]");
+            const int32_t eos_id = tk.id_of("</s>");
+            const int32_t ok_id = tk.byte_token('x');
+
+            class ControlProbeBackend final : public test_support::StubLmBackend {
+            public:
+                ControlProbeBackend(int32_t vocab, int32_t tb, int32_t tcb, int32_t args, int32_t te, int32_t ok,
+                                    int32_t eos)
+                    : vocab_(vocab), ok_(ok), seq_{tb, tcb, args, te, ok, eos} {}
+                int64_t logits_row() const override { return vocab_; }
+                std::vector<float> forward(const std::vector<int32_t> &, bool) override {
+                    return forward({}, (int64_t)1);
+                }
+                std::vector<float> forward(const std::vector<int32_t> &, int64_t n_logits) override {
+                    if (n_logits == 0) return {};
+                    std::vector<float> out((size_t)(n_logits * vocab_), -10.0f);
+                    const int32_t pick = step_ < seq_.size() ? seq_[step_++] : ok_;
+                    for (int64_t r = 0; r < n_logits; ++r) {
+                        out[(size_t)(r * vocab_ + ok_)] = 2.0f;   // fallback safe text token
+                        out[(size_t)(r * vocab_ + pick)] = 10.0f;  // preferred token
+                    }
+                    return out;
+                }
+            private:
+                int32_t vocab_, ok_;
+                std::vector<int32_t> seq_;
+                size_t step_ = 0;
+            };
+
+            ControlProbeBackend be(tk.size(), think_b, tc_b, args_id, think_e, ok_id, eos_id);
+            Engine::Options opts;
+            opts.think_end_guard = true;
+            opts.think_nudge = false;
+            Engine eng(be, tk, opts);
+            struct Sink final : GenerationSink {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool done = false;
+                std::string reasoning, content;
+                GenerationResult res;
+                void on_start() override {}
+                void on_events(std::vector<OutputEvent> &e) override {
+                    for (const auto &ev : e) {
+                        if (ev.kind == OutputEvent::Kind::Reasoning) reasoning += ev.text;
+                        if (ev.kind == OutputEvent::Kind::Content) content += ev.text;
+                    }
+                }
+                void on_done(const GenerationResult &r) override {
+                    std::lock_guard<std::mutex> lk(mu);
+                    res = r;
+                    done = true;
+                    cv.notify_all();
+                }
+                bool cancelled() override { return false; }
+            };
+            GenerationRequest req;
+            req.prompt = {tk.id_of("[INST]"), ok_id, tk.id_of("[/INST]")};
+            req.max_tokens = 32;
+            req.sampling.temperature = 0.0;
+            req.parser.thinking = true;
+            auto sink = std::make_shared<Sink>();
+            eng.submit(std::move(req), sink);
+            std::unique_lock<std::mutex> lk(sink->mu);
+            FAF_CHECK(sink->cv.wait_for(lk, std::chrono::seconds(5), [&] { return sink->done; }),
+                      "control mask E2E timed out");
+            FAF_CHECK(sink->reasoning.find("[TOOL_CALLS]") == std::string::npos &&
+                          sink->reasoning.find("[ARGS]") == std::string::npos,
+                      "control tokens leaked into [THINK]: ", sink->reasoning);
+            FAF_CHECK(sink->content == "x" && sink->res.finish_reason == "stop",
+                      "expected clean [/THINK] -> 'x' stop, got content='", sink->content,
+                      "' finish=", sink->res.finish_reason);
+            std::filesystem::remove(tk_path);
+            std::printf("[PASS] Tekken control-token mask inside [THINK]\n");
+        }
+
+        // 11. Multi-slot dispatch_locked: pinned continuation must not head-of-line block unrelated request,
+        // and cancelled queued requests are pruned before occupying a slot.
+        {
+            const std::string tk_path = write_synthetic_tekken_json();
+            const Tokenizer tk(tk_path);
+            const int32_t tok_a = tk.byte_token('a');
+            const int32_t tok_b = tk.byte_token('b');
+            const int32_t tok_c = tk.byte_token('c');
+            const int32_t eos_id = tk.id_of("</s>");
+
+            class TwoSlotHoldBackend final : public test_support::StubLmBackend {
+            public:
+                explicit TwoSlotHoldBackend(int32_t vocab, int32_t eos) : vocab_(vocab), eos_(eos) {}
+                int n_seqs() const override { return 2; }
+                int64_t logits_row() const override { return vocab_; }
+                int64_t pos() const override { return 0; }
+                int64_t pos(int s) const override { return (int64_t)ctx_[s].size(); }
+                void reset() override {
+                    ctx_[0].clear();
+                    ctx_[1].clear();
+                }
+                void reset(int s) override { ctx_[s].clear(); }
+                std::vector<float> forward(const std::vector<int32_t> &, bool) override { return {}; }
+                LogitRows forward_rows(int s, const std::vector<int32_t> &ids, int64_t n_logits, bool, int64_t,
+                                       const LogitMasks *) override {
+                    ctx_[s].insert(ctx_[s].end(), ids.begin(), ids.end());
+                    LogitRows lr;
+                    lr.rows = n_logits;
+                    lr.row = vocab_;
+                    lr.full.assign((size_t)(n_logits * vocab_), -10.0f);
+                    for (int64_t r = 0; r < n_logits; ++r) lr.full[(size_t)(r * vocab_ + eos_)] = 10.0f;
+                    return lr;
+                }
+                int32_t tok_a_ = -1;
+            private:
+                int32_t vocab_, eos_;
+                std::vector<int32_t> ctx_[2];
+            };
+
+            TwoSlotHoldBackend be(tk.size(), eos_id);
+            be.tok_a_ = tok_a;
+            Engine::Options opts;
+            opts.think_nudge = false;
+            Engine eng(be, tk, opts);
+
+            struct DoneSink final : GenerationSink {
+                std::mutex mu;
+                std::condition_variable cv, cv_entered, cv_release;
+                std::atomic<bool> is_cancelled{false};
+                bool hold_on_poll = false, entered = false, release = false;
+                bool started = false, done = false;
+                GenerationResult res;
+                void on_start() override {
+                    started = true;
+                    if (hold_on_poll) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        entered = true;
+                        cv_entered.notify_all();
+                        cv_release.wait(lk, [&] { return release; });
+                    }
+                }
+                void on_events(std::vector<OutputEvent> &) override {}
+                void on_done(const GenerationResult &r) override {
+                    std::lock_guard<std::mutex> lk(mu);
+                    res = r;
+                    done = true;
+                    cv.notify_all();
+                }
+                bool cancelled() override { return is_cancelled.load(); }
+            };
+
+            // R1 occupies slot 0 with prompt [a, a] and pauses in cancelled() (outside GpuArbiter's lock!).
+            GenerationRequest r1;
+            r1.prompt = {tok_a, tok_a};
+            r1.max_tokens = 4;
+            r1.sampling.temperature = 0.0;
+            auto s1 = std::make_shared<DoneSink>();
+            s1->hold_on_poll = true;
+            eng.submit(std::move(r1), s1);
+            {
+                std::unique_lock<std::mutex> lk(s1->mu);
+                FAF_CHECK(s1->cv_entered.wait_for(lk, std::chrono::seconds(5), [&] { return s1->entered; }),
+                          "R1 did not enter cancelled() pause");
+            }
+
+            // R2 continues R1's prompt [a, a, b] -> pinned to busy slot 0.
+            GenerationRequest r2;
+            r2.prompt = {tok_a, tok_a, tok_b};
+            r2.max_tokens = 4;
+            r2.sampling.temperature = 0.0;
+            auto s2 = std::make_shared<DoneSink>();
+            eng.submit(std::move(r2), s2);
+
+            // R3 is unrelated [c, c] -> MUST NOT be blocked by R2; must complete while R1 is still held!
+            GenerationRequest r3;
+            r3.prompt = {tok_c, tok_c};
+            r3.max_tokens = 4;
+            r3.sampling.temperature = 0.0;
+            auto s3 = std::make_shared<DoneSink>();
+            eng.submit(std::move(r3), s3);
+            {
+                std::unique_lock<std::mutex> lk(s3->mu);
+                FAF_CHECK(s3->cv.wait_for(lk, std::chrono::seconds(5), [&] { return s3->done; }),
+                          "unrelated R3 was head-of-line blocked by pinned continuation R2!");
+                FAF_CHECK(s3->res.finish_reason == "stop", "R3 unexpected finish: ", s3->res.finish_reason);
+            }
+
+            // Cancel R2 while it is still queued behind busy slot 0, then release R1.
+            s2->is_cancelled.store(true);
+            {
+                std::lock_guard<std::mutex> lk(s1->mu);
+                s1->release = true;
+                s1->cv_release.notify_all();
+            }
+            {
+                std::unique_lock<std::mutex> lk(s1->mu);
+                FAF_CHECK(s1->cv.wait_for(lk, std::chrono::seconds(5), [&] { return s1->done; }), "R1 timed out");
+            }
+            {
+                std::unique_lock<std::mutex> lk(s2->mu);
+                FAF_CHECK(s2->cv.wait_for(lk, std::chrono::seconds(5), [&] { return s2->done; }), "R2 timed out");
+                FAF_CHECK(s2->res.finish_reason == "cancelled" && !s2->started,
+                          "cancelled queued R2 should be pruned without running, got finish=",
+                          s2->res.finish_reason, " started=", s2->started);
+            }
+            std::filesystem::remove(tk_path);
+            std::printf("[PASS] Multi-slot dispatch_locked FIFO unblocking + cancel pruning\n");
         }
 
         std::printf("ALL MISTRAL 5 SERVE TESTS PASSED!\n");

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace faf {
@@ -150,6 +151,9 @@ void apply_masks(LogitRows &l, const LogitMasks &masks) {
 
 LogitRows LogitRows::row_of(int64_t r) const {
     FAF_CHECK(r >= 0 && r < rows, "LogitRows::row_of: row ", r, " of ", rows);
+    if (row_uncovered.size() == (size_t)rows && row_uncovered[(size_t)r] && fallback_row) {
+        return fallback_row(r);
+    }
     LogitRows o;
     o.rows = 1, o.row = row, o.cands = cands, o.shortlist = shortlist;
     if (cands == 0) {
@@ -360,6 +364,38 @@ bool Sampler::shortlist_covers(const float *v, const int32_t *id, int64_t m, flo
     }
     if (p_.top_k > 0) support = std::min<int64_t>(support, p_.top_k);
     return support <= kShortlistSupport;
+}
+
+float decode_thr24(int32_t thr24) {
+    const uint32_t k = (static_cast<uint32_t>(thr24) << 8) | 0xFFu;
+    const uint32_t u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
+    float out = -1e30f;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
+                        float preview_cutoff, float preview_margin) {
+    if (m < 1 || !v || !id) return false;
+    if (!std::isfinite(preview_cutoff) || preview_cutoff <= -1e29f) return true;
+    const float top0 = v[0];
+    if (id[0] < 0 || id[0] >= n_valid || !std::isfinite(top0)) return false;
+    double z_floor = (double)top0;
+    if (p.temperature > 0.0 && p.top_k >= 1) {
+        const int64_t idx = std::min<int64_t>(p.top_k, m) - 1;
+        if (id[idx] < 0 || id[idx] >= n_valid || !std::isfinite(v[idx])) return false;
+        z_floor = (double)v[idx];
+        if (p.min_p > 0.0) {
+            const double cut = (double)top0 + p.temperature * std::log(p.min_p);
+            if (cut > z_floor) z_floor = cut;
+        }
+    }
+    return (z_floor - (double)preview_cutoff) > (double)preview_margin;
+}
+
+Lm2SGuardStats &lm2s_guard_stats() {
+    static Lm2SGuardStats s;
+    return s;
 }
 
 bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,

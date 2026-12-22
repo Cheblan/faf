@@ -3,14 +3,22 @@
 #include "common/bf16.hpp"
 #include "common/check.hpp"
 #include "common/log.hpp"
+#include "runtime/act_pca_corpus.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <iomanip>
 #include <numeric>
+#include <sstream>
+#include <string_view>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace faf {
@@ -18,6 +26,7 @@ namespace faf {
 namespace {
 
 // Classic EISPACK Householder tridiagonalization (0-based n x n symmetric matrix z, outputs d[n], e[n], eigenvectors z).
+// On exit, z is transposed into row-major eigenvectors (row i holds eigenvector i) so tql2 sweeps contiguously.
 void tred2(int n, std::vector<double> &z, std::vector<double> &d, std::vector<double> &e) {
     auto at = [&](int r, int c) -> double & { return z[(size_t)r * (size_t)n + (size_t)c]; };
     for (int i = n - 1; i > 0; --i) {
@@ -29,31 +38,38 @@ void tred2(int n, std::vector<double> &z, std::vector<double> &d, std::vector<do
             if (scale == 0.0) {
                 e[(size_t)i] = at(i, l);
             } else {
+                const double inv_scale = 1.0 / scale;
                 for (int k = 0; k <= l; ++k) {
-                    at(i, k) /= scale;
-                    h += at(i, k) * at(i, k);
+                    const double v = at(i, k) * inv_scale;
+                    at(i, k) = v;
+                    h += v * v;
                 }
                 const double f = at(i, l);
                 double g = (f >= 0.0) ? -std::sqrt(h) : std::sqrt(h);
                 e[(size_t)i] = scale * g;
                 h -= f * g;
                 at(i, l) = f - g;
+                const double inv_h = 1.0 / h;
                 double ff = 0.0;
                 for (int j = 0; j <= l; ++j) {
-                    at(j, i) = at(i, j) / h;
+                    at(j, i) = at(i, j) * inv_h;
                     double g2 = 0.0;
-                    for (int k = 0; k <= j; ++k) g2 += at(j, k) * at(i, k);
-                    for (int k = j + 1; k <= l; ++k) g2 += at(k, j) * at(i, k);
-                    e[(size_t)j] = g2 / h;
-                    ff += e[(size_t)j] * at(i, j);
+                    const double *zj = z.data() + (size_t)j * (size_t)n;
+                    const double *zi = z.data() + (size_t)i * (size_t)n;
+                    for (int k = 0; k <= j; ++k) g2 += zj[k] * zi[k];
+                    for (int k = j + 1; k <= l; ++k) g2 += z[(size_t)k * (size_t)n + (size_t)j] * zi[k];
+                    e[(size_t)j] = g2 * inv_h;
+                    ff += e[(size_t)j] * zi[j];
                 }
                 const double hh = ff / (h + h);
+                const double *zi = z.data() + (size_t)i * (size_t)n;
                 for (int j = 0; j <= l; ++j) {
-                    const double f2 = at(i, j);
+                    const double f2 = zi[j];
                     const double g2 = e[(size_t)j] - hh * f2;
                     e[(size_t)j] = g2;
+                    double *zj = z.data() + (size_t)j * (size_t)n;
                     for (int k = 0; k <= j; ++k) {
-                        at(j, k) -= (f2 * e[(size_t)k] + g2 * at(i, k));
+                        zj[k] -= (f2 * e[(size_t)k] + g2 * zi[k]);
                     }
                 }
             }
@@ -79,11 +95,16 @@ void tred2(int n, std::vector<double> &z, std::vector<double> &d, std::vector<do
             at(i, j) = 0.0;
         }
     }
+    // Transpose in place so row r holds eigenvector r (contiguous inner loop in tql2).
+    for (int r = 0; r < n; ++r) {
+        for (int c = r + 1; c < n; ++c) {
+            std::swap(at(r, c), at(c, r));
+        }
+    }
 }
 
-// Implicit QL eigensolver on tridiagonal (d, e) from tred2; accumulates orthogonal eigenvectors in column-indexed z.
+// Implicit QL eigensolver on tridiagonal (d, e) from tred2; accumulates orthogonal eigenvectors stored row-wise in z.
 void tql2(int n, std::vector<double> &d, std::vector<double> &e, std::vector<double> &z) {
-    auto at = [&](int r, int c) -> double & { return z[(size_t)r * (size_t)n + (size_t)c]; };
     for (int i = 1; i < n; ++i) e[(size_t)(i - 1)] = e[(size_t)i];
     e[(size_t)(n - 1)] = 0.0;
     for (int l = 0; l < n; ++l) {
@@ -118,10 +139,12 @@ void tql2(int n, std::vector<double> &d, std::vector<double> &e, std::vector<dou
                 p = s * r;
                 d[(size_t)(i + 1)] = g + p;
                 g = c * r - b;
+                double *zi = z.data() + (size_t)i * (size_t)n;
+                double *zi1 = z.data() + (size_t)(i + 1) * (size_t)n;
                 for (int k = 0; k < n; ++k) {
-                    const double t = at(k, i + 1);
-                    at(k, i + 1) = s * at(k, i) + c * t;
-                    at(k, i) = c * at(k, i) - s * t;
+                    const double t = zi1[k];
+                    zi1[k] = s * zi[k] + c * t;
+                    zi[k] = c * zi[k] - s * t;
                 }
             }
             if (r == 0.0 && i >= l) continue;
@@ -141,38 +164,42 @@ struct CacheHeader {
     uint32_t reserved;
 };
 
+void replace_all(std::string &s, std::string_view from, std::string_view to) {
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
 }  // namespace
 
 std::vector<uint16_t> compute_act_pca_basis_bf16(const uint16_t *u_bf16, int64_t N, int64_t K, int64_t R) {
     FAF_CHECK(u_bf16 != nullptr && N >= 1 && K >= 1 && R >= 1 && R <= K,
                 "compute_act_pca_basis_bf16: invalid args N=", N, ", K=", K, ", R=", R);
 
-    constexpr int64_t kMaxSamples = 1024;
-    const int64_t n_use = std::min(N, kMaxSamples);
-    std::vector<double> U((size_t)(n_use * K));
-    for (int64_t i = 0; i < n_use; ++i) {
-        const int64_t src_i = (n_use == N) ? i : (i * N) / n_use;
-        const uint16_t *sp = u_bf16 + src_i * K;
-        double *dp = U.data() + i * K;
-        for (int64_t k = 0; k < K; ++k) dp[k] = (double)bf16_bits_to_f32(sp[k]);
-    }
-
-    // Dual Gram matrix G = U * U^T [n_use, n_use] in FP64
-    const int n = (int)n_use;
-    std::vector<double> G((size_t)n * (size_t)n, 0.0);
+    // Full-rank uncentered, unit-normalized second moment M_x = (1 / N) * sum_t (x_t * x_t^T) / ||x_t||_2^2 in FP64.
+    // Per-token normalization prevents BOS/attention-sink norm spikes from hijacking the top eigenvectors, and
+    // keeping alpha = 0 (no M_W shrinkage) preserves smooth eigenvalue ordering across Q4_G64 groups.
+    std::vector<float> Un((size_t)(N * K), 0.0f);
+    std::vector<uint8_t> valid((size_t)N, 0);
     const unsigned hw = std::max(1u, std::min<unsigned>(16u, std::thread::hardware_concurrency()));
     {
         std::vector<std::thread> workers;
         for (unsigned t = 0; t < hw; ++t) {
             workers.emplace_back([&, t]() {
-                for (int i = (int)t; i < n; i += (int)hw) {
-                    const double *ui = U.data() + (size_t)i * (size_t)K;
-                    for (int j = 0; j <= i; ++j) {
-                        const double *uj = U.data() + (size_t)j * (size_t)K;
-                        double s = 0.0;
-                        for (int64_t k = 0; k < K; ++k) s += ui[k] * uj[k];
-                        G[(size_t)i * (size_t)n + (size_t)j] = s;
-                        G[(size_t)j * (size_t)n + (size_t)i] = s;
+                for (int64_t i = (int64_t)t; i < N; i += (int64_t)hw) {
+                    const uint16_t *sp = u_bf16 + i * K;
+                    float *dp = Un.data() + i * K;
+                    double n2 = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const float v = bf16_bits_to_f32(sp[k]);
+                        n2 += (double)v * (double)v;
+                    }
+                    if (n2 > 1e-24 && std::isfinite(n2)) {
+                        const double inv = 1.0 / std::sqrt(n2);
+                        for (int64_t k = 0; k < K; ++k) dp[k] = (float)((double)bf16_bits_to_f32(sp[k]) * inv);
+                        valid[(size_t)i] = 1;
                     }
                 }
             });
@@ -180,42 +207,187 @@ std::vector<uint16_t> compute_act_pca_basis_bf16(const uint16_t *u_bf16, int64_t
         for (auto &w : workers) w.join();
     }
 
-    std::vector<double> evals((size_t)n, 0.0), e_off((size_t)n, 0.0);
-    tred2(n, G, evals, e_off);
-    tql2(n, evals, e_off, G);
+    int64_t n_valid = 0;
+    for (uint8_t v : valid) n_valid += v;
+    FAF_CHECK(n_valid >= 1, "compute_act_pca_basis_bf16: no finite nonzero hidden states");
 
-    std::vector<int> order((size_t)n);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return evals[(size_t)a] > evals[(size_t)b]; });
-
-    const double max_ev = std::max(0.0, evals[(size_t)order[0]]);
-    const double ev_floor = std::max(1e-24, max_ev * 1e-12);
-    int n_pos = 0;
-    while (n_pos < n && n_pos < (int)R && evals[(size_t)order[(size_t)n_pos]] > ev_floor) ++n_pos;
-
-    // Recover right singular vectors v_r = U^T * eigvec_r in FP64 (parallel)
-    std::vector<double> E_f64((size_t)(R * K), 0.0);
+    // Accumulate symmetric upper/lower triangle M_x [K, K] in FP64 using row-blocked outer products in chunks.
+    const int n = (int)K;
+    std::vector<double> M((size_t)n * (size_t)n, 0.0);
+    const double inv_n = 1.0 / (double)n_valid;
     {
         std::vector<std::thread> workers;
+        constexpr int kTile = 64;
+        const int n_tiles = (n + kTile - 1) / kTile;
         for (unsigned t = 0; t < hw; ++t) {
             workers.emplace_back([&, t]() {
-                for (int r = (int)t; r < n_pos; r += (int)hw) {
-                    const int col = order[(size_t)r];
-                    double *vp = E_f64.data() + (size_t)r * (size_t)K;
-                    for (int i = 0; i < n; ++i) {
-                        const double w = G[(size_t)i * (size_t)n + (size_t)col];
-                        const double *ui = U.data() + (size_t)i * (size_t)K;
-                        for (int64_t k = 0; k < K; ++k) vp[k] += w * ui[k];
+                for (int ti = (int)t; ti < n_tiles; ti += (int)hw) {
+                    const int i0 = ti * kTile;
+                    const int i1 = std::min(n, i0 + kTile);
+                    for (int64_t s = 0; s < N; ++s) {
+                        if (!valid[(size_t)s]) continue;
+                        const float *us = Un.data() + s * K;
+                        for (int i = i0; i < i1; ++i) {
+                            const double ui = (double)us[i];
+                            double *mrow = M.data() + (size_t)i * (size_t)n;
+                            for (int j = 0; j <= i; ++j) mrow[j] += ui * (double)us[j];
+                        }
+                    }
+                    for (int i = i0; i < i1; ++i) {
+                        double *mrow = M.data() + (size_t)i * (size_t)n;
+                        for (int j = 0; j <= i; ++j) mrow[j] *= inv_n;
                     }
                 }
             });
         }
         for (auto &w : workers) w.join();
     }
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) M[(size_t)i * (size_t)n + (size_t)j] = M[(size_t)j * (size_t)n + (size_t)i];
+    }
 
-    // Normalize recovered eigenvectors + Modified Gram-Schmidt re-orthogonalization + rank-deficiency padding
+    // When K is large and we only need the top R << K eigenvectors (e.g. R=1024, K=3072), use deterministic
+    // multi-threaded subspace iteration (Halko-Martinsson-Tropp, q=4) to project M_x into an L x L symmetric matrix
+    // (L = R + 64) before calling tred2/tql2. This cuts eigensolver cost by ~20x with zero external dependencies.
+    const int64_t L_sub = std::min<int64_t>(K, R + 64);
+    const bool use_subspace = (K > 1280 && L_sub < K);
+
+    std::vector<double> E_f64((size_t)(R * K), 0.0);
+    if (use_subspace) {
+        const int L = (int)L_sub;
+        auto orthonorm_rows = [&](std::vector<double> &Q) {
+            // Two-pass Modified Gram-Schmidt with thread-parallel projection of remaining rows.
+            for (int i = 0; i < L; ++i) {
+                double *qi = Q.data() + (size_t)i * (size_t)n;
+                double n2 = 0.0;
+                for (int k = 0; k < n; ++k) n2 += qi[k] * qi[k];
+                const double inv = (n2 > 1e-24) ? (1.0 / std::sqrt(n2)) : 0.0;
+                for (int k = 0; k < n; ++k) qi[k] *= inv;
+                if (i + 1 >= L) continue;
+                const int rem = L - (i + 1);
+                const unsigned nt = std::min<unsigned>(hw, (unsigned)std::max(1, rem / 8));
+                std::vector<std::thread> ws;
+                ws.reserve(nt);
+                for (unsigned t = 0; t < nt; ++t) {
+                    ws.emplace_back([&, t]() {
+                        for (int j = i + 1 + (int)t; j < L; j += (int)nt) {
+                            double *qj = Q.data() + (size_t)j * (size_t)n;
+                            double d = 0.0;
+                            for (int k = 0; k < n; ++k) d += qj[k] * qi[k];
+                            for (int k = 0; k < n; ++k) qj[k] -= d * qi[k];
+                        }
+                    });
+                }
+                for (auto &w : ws) w.join();
+            }
+        };
+
+        auto mul_QM = [&](const std::vector<double> &Q, std::vector<double> &Y) {
+            // Y [L, n] = Q [L, n] * M [n, n] (M is symmetric, so reading rows of M is contiguous).
+            std::vector<std::thread> ws;
+            ws.reserve(hw);
+            for (unsigned t = 0; t < hw; ++t) {
+                ws.emplace_back([&, t]() {
+                    for (int i = (int)t; i < L; i += (int)hw) {
+                        const double *qi = Q.data() + (size_t)i * (size_t)n;
+                        double *yi = Y.data() + (size_t)i * (size_t)n;
+                        std::fill(yi, yi + n, 0.0);
+                        for (int p = 0; p < n; ++p) {
+                            const double qip = qi[p];
+                            const double *mp = M.data() + (size_t)p * (size_t)n;
+                            for (int k = 0; k < n; ++k) yi[k] += qip * mp[k];
+                        }
+                    }
+                });
+            }
+            for (auto &w : ws) w.join();
+        };
+
+        // Deterministic Rademacher initialization (SplitMix64).
+        std::vector<double> Q((size_t)L * (size_t)n, 0.0);
+        std::vector<double> Y((size_t)L * (size_t)n, 0.0);
+        uint64_t seed = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)K << 32) ^ (uint64_t)R;
+        auto next_u64 = [&]() {
+            seed += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = seed;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (size_t i = 0; i < Q.size(); ++i) Q[i] = (next_u64() & 1u) ? 1.0 : -1.0;
+        orthonorm_rows(Q);
+
+        constexpr int kPowerIters = 4;
+        for (int it = 0; it < kPowerIters; ++it) {
+            mul_QM(Q, Y);
+            Q.swap(Y);
+            orthonorm_rows(Q);
+        }
+        // Final projection B [L, L] = Q * (Q * M)^T
+        mul_QM(Q, Y);
+        std::vector<double> B((size_t)L * (size_t)L, 0.0);
+        {
+            std::vector<std::thread> ws;
+            ws.reserve(hw);
+            for (unsigned t = 0; t < hw; ++t) {
+                ws.emplace_back([&, t]() {
+                    for (int i = (int)t; i < L; i += (int)hw) {
+                        const double *yi = Y.data() + (size_t)i * (size_t)n;
+                        for (int j = 0; j <= i; ++j) {
+                            const double *qj = Q.data() + (size_t)j * (size_t)n;
+                            double s = 0.0;
+                            for (int k = 0; k < n; ++k) s += yi[k] * qj[k];
+                            B[(size_t)i * (size_t)L + (size_t)j] = s;
+                            B[(size_t)j * (size_t)L + (size_t)i] = s;
+                        }
+                    }
+                });
+            }
+            for (auto &w : ws) w.join();
+        }
+        std::vector<double> evals((size_t)L, 0.0), e_off((size_t)L, 0.0);
+        tred2(L, B, evals, e_off);
+        tql2(L, evals, e_off, B);
+        std::vector<int> order((size_t)L);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return evals[(size_t)a] > evals[(size_t)b]; });
+
+        // Lift top-R eigenvectors E_f64 [R, n] = B_top [R, L] * Q [L, n] in parallel.
+        {
+            std::vector<std::thread> ws;
+            ws.reserve(hw);
+            for (unsigned t = 0; t < hw; ++t) {
+                ws.emplace_back([&, t]() {
+                    for (int r = (int)t; r < (int)R; r += (int)hw) {
+                        const double *br = B.data() + (size_t)order[(size_t)r] * (size_t)L;
+                        double *ep = E_f64.data() + (size_t)r * (size_t)n;
+                        std::fill(ep, ep + n, 0.0);
+                        for (int j = 0; j < L; ++j) {
+                            const double w = br[j];
+                            const double *qj = Q.data() + (size_t)j * (size_t)n;
+                            for (int k = 0; k < n; ++k) ep[k] += w * qj[k];
+                        }
+                    }
+                });
+            }
+            for (auto &w : ws) w.join();
+        }
+    } else {
+        std::vector<double> evals((size_t)n, 0.0), e_off((size_t)n, 0.0);
+        tred2(n, M, evals, e_off);
+        tql2(n, evals, e_off, M);
+        std::vector<int> order((size_t)n);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return evals[(size_t)a] > evals[(size_t)b]; });
+        for (int r = 0; r < (int)R && r < n; ++r) {
+            std::memcpy(E_f64.data() + (size_t)r * (size_t)n, M.data() + (size_t)order[(size_t)r] * (size_t)n,
+                        (size_t)n * sizeof(double));
+        }
+    }
+
+    // Final Modified Gram-Schmidt cleanup + rank-deficiency padding.
     int valid_rows = 0;
-    for (int r = 0; r < n_pos; ++r) {
+    for (int r = 0; r < (int)R; ++r) {
         double *vp = E_f64.data() + (size_t)valid_rows * (size_t)K;
         if (valid_rows != r) std::memcpy(vp, E_f64.data() + (size_t)r * (size_t)K, (size_t)K * sizeof(double));
         for (int p = 0; p < valid_rows; ++p) {
@@ -276,7 +448,7 @@ bool load_act_pca_cache(const std::string &path, const std::string &fingerprint,
         std::fclose(fp);
         return false;
     }
-    if (std::memcmp(h.magic, "SPCA", 4) != 0 || h.version != 2 || h.R != R || h.K != K ||
+    if (std::memcmp(h.magic, "SPCA", 4) != 0 || h.version != 3 || h.R != R || h.K != K ||
         h.fp_len != (uint32_t)fingerprint.size()) {
         std::fclose(fp);
         return false;
@@ -314,7 +486,7 @@ bool save_act_pca_cache(const std::string &path, const std::string &fingerprint,
     }
     CacheHeader h{};
     std::memcpy(h.magic, "SPCA", 4);
-    h.version = 2;
+    h.version = 3;
     h.R = R;
     h.K = K;
     h.fp_len = (uint32_t)fingerprint.size();
@@ -340,65 +512,158 @@ bool save_act_pca_cache(const std::string &path, const std::string &fingerprint,
     return true;
 }
 
-std::string default_act_pca_calibration_text() {
-    return
-        "<|im_start|>user\n"
-        "Write an asynchronous Python 3.12 task DAG using asyncio with cycle detection and semaphore bounds.\n"
-        "<|im_end|>\n"
-        "<|im_start|>assistant\n"
-        "<think>\n"
-        "We sort nodes topologically via Kahn's algorithm, guard concurrency with asyncio.Semaphore, "
-        "and cancel downstream dependents on exception while independent branches finish normally.\n"
-        "</think>\n"
-        "```python\n"
-        "from __future__ import annotations\n"
-        "import asyncio\n"
-        "from dataclasses import dataclass\n"
-        "@dataclass\n"
-        "class DagNode:\n"
-        "    name: str\n"
-        "    deps: tuple[str, ...] = ()\n"
-        "    async def execute(self, res: dict[str, object]) -> object:\n"
-        "        await asyncio.sleep(0.01)\n"
-        "        return {d: res[d] for d in self.deps}\n"
-        "```\n"
-        "<|im_end|>\n"
-        "<|im_start|>user\n"
-        "Prove the Riemann-Lebesgue Lemma for f in L1(R) and outline x86_64 4-level page table translation.\n"
-        "<|im_end|>\n"
-        "<|im_start|>assistant\n"
-        "<think>\n"
-        "For \\(\\hat{f}(\\xi)=\\int f(x)e^{-i\\xi x}dx\\), step functions \\(g=\\sum c_k\\mathbf{1}_{[a_k,b_k]}\\) are dense in L1(R): "
-        "\\(|\\hat{f}(\\xi)|\\le\\|f-g\\|_1+\\sum|c_k|\\cdot 2/|\\xi|\\to 0\\). On x86_64, 48-bit VAs index PGD[47:39], PUD[38:30], PMD[29:21], PTE[20:12], "
-        "offset[11:0] starting at CR3; TLB shootdowns use SMP IPIs and faults enter do_page_fault -> handle_mm_fault (COW/anon).\n"
-        "</think>\n"
-        "<|im_end|>\n"
-        "<|im_start|>user\n"
-        "Переведи на научный русский язык и верни JSON-вызов для метеоархива и мультиязычной сводки.\n"
-        "<|im_end|>\n"
-        "<|im_start|>assistant\n"
-        "<think>\n"
-        "В распределённых базах данных и астрофизическом моделировании проекция активаций в ортонормированный базис сохраняет точное ранжирование топ-кандидатов. Подготовим вызов инструмента.\n"
-        "</think>\n"
-        "<tool_call>\n"
-        "{\"name\": \"fetch_weather_bulletin\", \"arguments\": {\"station\": \"NO-OSL-42\", \"iso_date\": \"2025-09-14\", \"fields\": [\"pressure_hpa\", \"wind_kt\"], \"strict\": true}}\n"
-        "</tool_call>\n"
-        "{\"status\": 200, \"ledger_id\": \"acc_78412\", \"checksum\": \"a94a8fe5ccb19ba61c4c\", \"token_b64\": \"QWxhZGRpbjpvcGVuIHNlc2FtZQ==\"}\n"
-        "天文学家利用高精度光谱仪观测遥远星系的红移效应，并通过分布式关系型数据库的B+树索引加速海量星表检索与气象雷达回波分析。"
-        "編譯器在進行暫存器配置時會建構干擾圖並透過著色演算法減少記憶體溢出。"
-        "人工衛星の軌道計算では大気抵抗と重力摂動を数値積分で解き、コンパイラの静的単一代入形式と組み合わせて高速化する。"
-        "기상 예보 시스템은 수치 모델과 다중 버전 동시성 제어 데이터베이스를 결합하여 관측 자료를 실시간으로 처리한다.\n"
-        "في قواعد البيانات العلائقية، يضمن فهرس الشجرة المتوازنة سرعة الاستعلام وتكامل المعاملات. "
-        "Στη θεωρία πληροφορίας ισχύει ∀x∈ℝⁿ, ∃λ>0 : ∥Ax−b∥₂ ≤ ∂f/∂t ⊕ ∑ᵢ αᵢ⊗βᵢ. "
-        "במערכות קבצים מבוזרות, שכפול הנתונים שומר על עקביות. "
-        "खगोलीय वेधशालाओं में तारों के स्पेक्ट्रम का सटीक विश्लेषण किया जाता है। "
-        "การพยากรณ์อากาศอาศัยข้อมูลดาวเทียมและการคำนวณเชิงตัวเลขอย่างต่อเนื่อง\n"
-        "┌──────┬────────┐\n"
-        "│ Node │ Status │\n"
-        "├──────┼────────┤\n"
-        "│ DB01 │ OK ✓ ☀ │\n"
-        "└──────┴────────┘ α≠β ⇒ ∞ ⊥ ∈ ℂ\n"
-        "<|im_end|>\n";
+static uint64_t fnv1a_64(const void *data, size_t len) {
+    const auto *p = static_cast<const unsigned char *>(data);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string compute_act_pca_fingerprint(const std::string &weights_path, const std::string &model_id,
+                                        const std::string &cal_tag) {
+    uint64_t file_size = 0;
+    uint64_t header_index_hash = 0;
+    struct stat st {};
+    if (::stat(weights_path.c_str(), &st) == 0) file_size = static_cast<uint64_t>(st.st_size);
+    const int fd = ::open(weights_path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        uint8_t hdr[128]{};
+        const ssize_t rd = ::read(fd, hdr, sizeof(hdr));
+        if (rd == 128 && (std::memcmp(hdr, "FASTASFK", 8) == 0 || std::memcmp(hdr, "STRIXWT\0", 8) == 0)) {
+            std::memcpy(&header_index_hash, hdr + 48, sizeof(uint64_t));
+        }
+        ::close(fd);
+    }
+    std::ostringstream ss;
+    ss << "SPCA3|" << model_id << "|0x" << std::hex << header_index_hash << "|" << std::dec << file_size << "|"
+       << cal_tag;
+    const std::string desc = ss.str();
+    std::string rev = desc;
+    std::reverse(rev.begin(), rev.end());
+    std::ostringstream out;
+    out << std::hex << std::setfill('0') << std::setw(16) << fnv1a_64(desc.data(), desc.size()) << std::setw(16)
+        << fnv1a_64(rev.data(), rev.size());
+    return out.str();
+}
+
+std::string calibration_primary_path(const std::string &weights_path, const std::string &filename) {
+    const size_t slash = weights_path.rfind('/');
+    const std::string dir = (slash != std::string::npos) ? weights_path.substr(0, slash) : std::string(".");
+    return dir + "/calibration/" + filename;
+}
+
+std::string calibration_fallback_path(const std::string &weights_path, const std::string &filename,
+                                      const std::string &fallback_dir) {
+    if (fallback_dir.empty()) return {};
+    char tag[32];
+    std::snprintf(tag, sizeof(tag), "%016llx", (unsigned long long)fnv1a_64(weights_path.data(), weights_path.size()));
+    return fallback_dir + "/" + tag + "_" + filename;
+}
+
+bool probe_calibration_file_writable(const std::string &path, std::string &err_out) {
+    err_out.clear();
+    const size_t slash = path.rfind('/');
+    const std::string dir = (slash != std::string::npos) ? (slash == 0 ? "/" : path.substr(0, slash)) : ".";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        err_out = "mkdir '" + dir + "': " + ec.message();
+        return false;
+    }
+    const std::string probe = path + ".write_probe." + std::to_string((long long)::getpid());
+    const int fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        err_out = "create '" + probe + "': " + std::strerror(errno);
+        return false;
+    }
+    const char byte = 1;
+    const ssize_t wr = ::write(fd, &byte, 1);
+    const int wr_err = errno;
+    const int cl_rc = ::close(fd);
+    const int cl_err = errno;
+    ::unlink(probe.c_str());
+    if (wr != 1) {
+        err_out = "write '" + probe + "': " + std::strerror(wr_err);
+        return false;
+    }
+    if (cl_rc != 0) {
+        err_out = "close '" + probe + "': " + std::strerror(cl_err);
+        return false;
+    }
+    return true;
+}
+
+std::string select_writable_calibration_path(const std::string &primary_path, const std::string &fallback_path,
+                                             const char *label) {
+    std::string primary_err;
+    if (probe_calibration_file_writable(primary_path, primary_err)) return primary_path;
+    if (!fallback_path.empty()) {
+        std::string fb_err;
+        if (probe_calibration_file_writable(fallback_path, fb_err)) {
+            slog(LogLevel::Warning,
+                 "startup: %s dir is not writable (%s); persisting calibration cache to fallback '%s'",
+                 label, primary_err.c_str(), fallback_path.c_str());
+            return fallback_path;
+        }
+        FAF_CHECK(false, "startup: ", label, " cache is missing or stale and no writable cache location is available. ",
+                  "Checked primary '", primary_path, "' (", primary_err, ") and fallback '", fallback_path, "' (",
+                  fb_err, "). Fix: make '<weights_dir>/calibration' writable, pre-populate the cache file, or point ",
+                  "CACHE_DIRECTORY / XDG_CACHE_HOME to a writable directory.");
+    }
+    FAF_CHECK(false, "startup: ", label, " cache is missing or stale and primary location '", primary_path,
+              "' is not writable (", primary_err, "). Fix: make '<weights_dir>/calibration' writable, pre-populate ",
+              "the cache file, or set CACHE_DIRECTORY / XDG_CACHE_HOME to a writable directory.");
+    return {};
+}
+
+std::vector<std::string> default_act_pca_calibration_docs(ActPcaTemplate tmpl) {
+    const bool m5 = (tmpl == ActPcaTemplate::Mistral5);
+    const std::string_view sys_o = m5 ? "[SYSTEM_PROMPT]" : "<|im_start|>system\n";
+    const std::string_view sys_c = m5 ? "[/SYSTEM_PROMPT]" : "<|im_end|>\n";
+    const std::string_view usr_o = m5 ? "[INST]" : "<|im_start|>user\n";
+    const std::string_view usr_c = m5 ? "[/INST]" : "<|im_end|>\n";
+    const std::string_view ast_o = m5 ? "" : "<|im_start|>assistant\n";
+    const std::string_view thk_o = m5 ? "[THINK]" : "<think>\n";
+    const std::string_view thk_c = m5 ? "[/THINK]" : "\n</think>\n";
+    const std::string_view tc_o = m5 ? "[TOOL_CALLS]" : "<tool_call>\n{\"name\": \"";
+    const std::string_view tc_args = m5 ? "[ARGS]" : "\", \"arguments\": ";
+    const std::string_view tc_c = m5 ? "" : "}\n</tool_call>\n";
+    const std::string_view tr_o = m5 ? "[TOOL_RESULTS]" : "<|im_start|>user\n<tool_response>\n";
+    const std::string_view tr_c = m5 ? "[/TOOL_RESULTS]" : "\n</tool_response>\n<|im_end|>\n";
+    const std::string_view end = m5 ? "</s>" : "<|im_end|>\n";
+
+    std::vector<std::string> docs;
+    docs.reserve(act_pca_corpus::kCalibrationDocCount);
+    for (size_t i = 0; i < act_pca_corpus::kCalibrationDocCount; ++i) {
+        std::string s(act_pca_corpus::kCalibrationDocs[i]);
+        replace_all(s, "{{SYS_O}}", sys_o);
+        replace_all(s, "{{SYS_C}}", sys_c);
+        replace_all(s, "{{USR_O}}", usr_o);
+        replace_all(s, "{{USR_C}}", usr_c);
+        replace_all(s, "{{AST_O}}", ast_o);
+        replace_all(s, "{{THK_O}}", thk_o);
+        replace_all(s, "{{THK_C}}", thk_c);
+        replace_all(s, "{{TC_O}}", tc_o);
+        replace_all(s, "{{TC_ARGS}}", tc_args);
+        replace_all(s, "{{TC_C}}", tc_c);
+        replace_all(s, "{{TR_O}}", tr_o);
+        replace_all(s, "{{TR_C}}", tr_c);
+        replace_all(s, "{{END}}", end);
+        docs.push_back(std::move(s));
+    }
+    return docs;
+}
+
+std::string default_act_pca_calibration_text(ActPcaTemplate tmpl) {
+    std::string out;
+    for (const auto &d : default_act_pca_calibration_docs(tmpl)) {
+        out += d;
+        out += '\n';
+    }
+    return out;
 }
 
 }  // namespace faf

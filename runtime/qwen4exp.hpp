@@ -29,6 +29,7 @@
 #include "kernels/attention_gqa.hpp"  // AttnPrecision
 #include "kernels/gdn.hpp"        // DrPrecision
 #include "runtime/gdn_branch_cache.hpp"
+#include "runtime/head_build.hpp"
 #include "kernels/norm.hpp"  // Act
 #include "kernels/mtp_pick.hpp"
 #include "runtime/device_buffer.hpp"
@@ -201,6 +202,7 @@ public:
         DeviceBuffer<uint16_t> E_bf16;
         Q4Device P_q4;
         DeviceBuffer<int32_t> row_map;
+        runtime::Head2SGuard guard{};
         size_t bytes = 0;
     };
     void make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, const std::vector<int32_t> &selected_rows,
@@ -674,6 +676,10 @@ public:
         std::vector<int32_t> sl_id;
         std::vector<int32_t> sl_cnt;
         std::vector<int32_t> sl_thr24;
+        std::vector<float> sl_x_perp;
+        float sl_guard_m0 = 0.5f;
+        float sl_guard_kappa = 0.12f;
+        bool sl_has_guard = false;
     };
     const Candidates &candidates() const { return cand_host_; }  // from the last forward that wanted them
     std::vector<float> last_full_logits();  // recompute full rows from last_logits_src_ on shortlist fallback/audit

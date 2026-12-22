@@ -18,6 +18,7 @@
 #include "runtime/device_buffer.hpp"
 #include "runtime/faf_loader.hpp"
 #include "runtime/gdn_branch_cache.hpp"
+#include "runtime/head_build.hpp"
 #include "runtime/kv_page_pool.hpp"
 #include "runtime/mxfp4_device.hpp"
 #include "runtime/prefill_profile.hpp"
@@ -144,6 +145,7 @@ public:
         DeviceBuffer<int32_t> row_map;
         int64_t R = 0, V = 0;
         int32_t M_cand = 0, cap = 0;
+        runtime::Head2SGuard guard{};
         size_t bytes = 0;
     };
 
@@ -250,6 +252,10 @@ public:
         std::vector<int32_t> sl_id;
         std::vector<int32_t> sl_cnt;
         std::vector<int32_t> sl_thr24;
+        std::vector<float> sl_x_perp;
+        float sl_guard_m0 = 0.5f;
+        float sl_guard_kappa = 0.12f;
+        bool sl_has_guard = false;
     };
 
     struct MtpTop2 {

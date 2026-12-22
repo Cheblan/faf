@@ -225,7 +225,8 @@ public:
     void clear_ablit();
 
 private:
-    LogitRows candidate_rows(int64_t rows) const;  // session_->candidates() of the last forward, checked
+    LogitRows candidate_rows(int64_t rows, int64_t at = 0, int64_t n_valid = 0,
+                             const LogitMasks *masks = nullptr);  // session_->candidates() of the last forward, checked
     static MtpDraftCands to_draft_cands(const typename Session::MtpCands &c);  // session's cands -> LmBackend's
     // A batch's per-run masks as one [rows, words] set for want_candidates (runs without masks: every id allowed),
     // no bits when no run has any; and every run's logit bias as kernel entries over its rows (bias_out).
