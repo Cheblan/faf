@@ -134,7 +134,7 @@ __global__ void __launch_bounds__(kThreads) FAF_CUMODE
     float S[kDrRows];
     const int64_t sbase = h * D * D + (int64_t)ks * kDrRows * D + v0 + vl;
 #pragma unroll
-    for (int r = 0; r < kDrRows; ++r) S[r] = p.reset ? 0.0f : state_in[sbase + r * D];
+    for (int r = 0; r < kDrRows; ++r) S[r] = p.reset ? 0.0f : faf_load_f32_nt(state_in + sbase + r * D);
 
     const float q_scale = rsqrtf((float)D);
     // This thread's inputs for token t: its q or k element (threads 0..127 / 128..255), and for
@@ -386,7 +386,7 @@ __global__ void __launch_bounds__(kWgWaves * 32)
     for (int rt = 0; rt < D / 16; ++rt)
 #pragma unroll
         for (int v = 0; v < 8; ++v)
-            S[rt][v] = p.reset ? 0.0f : state_in[(h * D + 16 * rt + 2 * v + half) * D + v_w + col];
+            S[rt][v] = p.reset ? 0.0f : faf_load_f32_nt(state_in + (h * D + 16 * rt + 2 * v + half) * D + v_w + col);
 
     const float q_scale = rsqrtf((float)D);
     uint4 pq0, pq1, pk0, pk1, pv0, pv1;
@@ -1002,7 +1002,7 @@ __device__ inline void gdn_decode_fused_body(const uint16_t *in_proj, const floa
     const int64_t sbase = h * D * D + (int64_t)ks4 * kFusedRows * D + col;
 #pragma unroll
     for (int r = 0; r < kFusedRows; ++r) {
-        S[r] = reset_rec ? 0.0f : rec_state_in[sbase + r * D];
+        S[r] = reset_rec ? 0.0f : faf_load_f32_nt(rec_state_in + sbase + r * D);
     }
 
     // Conv4 setup for threads 0..383 (0..127 = q, 128..255 = k, 256..383 = v).

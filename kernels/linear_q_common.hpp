@@ -572,7 +572,7 @@ template <int Bits> inline int linear_q_split_k(int64_t K) {
         while (ks < 8 && K / (1024 * (ks * 2)) >= 1) ks *= 2;
         return ks;
     } else if constexpr (Bits == 6) {
-        if (K <= 4096) return 1;
+        if (K <= 6144) return 1;
         int ks = 1;
         while (ks < 8 && K / (2048 * (ks * 2)) >= 1) ks *= 2;
         return ks;
@@ -608,7 +608,8 @@ template <int Bits, typename TX, typename TY, typename DeviceView>
 void linear_q_launch_dense(const char *fn, const TX *x, const DeviceView &w, TY *y, int64_t M, hipStream_t stream) {
     const int KS = linear_q_split_k<Bits>(w.K);
     if constexpr (std::is_same_v<TX, uint16_t> && (Bits == 4 || Bits == 6)) {
-        if (M == 8 && KS == 1 && w.N >= 8192 && device_warp_size(kDenseQThreads) == 32) {
+        const int64_t min_rw2_n = (Bits == 6) ? 1024 : 8192;
+        if (M == 8 && KS == 1 && w.N >= min_rw2_n && device_warp_size(kDenseQThreads) == 32) {
             const dim3 grid((unsigned)((w.N + 15) / 16), 1), block(kDenseQThreads);
             auto go = [&](auto p16_c) {
                 constexpr bool P16 = decltype(p16_c)::value;

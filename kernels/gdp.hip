@@ -228,13 +228,13 @@ void gdp_per_token_kernel(const T *__restrict__ qkv, int64_t C, const float *__r
     float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (!reset_state && state_in != nullptr) {
-        const float4 f0 = *reinterpret_cast<const float4 *>(state_in + s_base + v0 * Dk + d0);
+        const float4 f0 = faf_load_f4_nt(state_in + s_base + v0 * Dk + d0);
         s0[0] = f0.x;
         s0[1] = f0.y;
         s0[2] = f0.z;
         s0[3] = f0.w;
         if (v1 < Dv) {
-            const float4 f1 = *reinterpret_cast<const float4 *>(state_in + s_base + v1 * Dk + d0);
+            const float4 f1 = faf_load_f4_nt(state_in + s_base + v1 * Dk + d0);
             s1[0] = f1.x;
             s1[1] = f1.y;
             s1[2] = f1.z;
@@ -354,7 +354,7 @@ void gdp_chunked_8tok_kernel(const T *__restrict__ qkv, int64_t C, const float *
     if (!reset_state && state_in != nullptr) {
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            S_reg[i] = state_in[s_base + v_col * Dk + (r_grp + i * 8)];
+            S_reg[i] = faf_load_f32_nt(state_in + s_base + v_col * Dk + (r_grp + i * 8));
         }
     } else {
 #pragma unroll
@@ -600,10 +600,10 @@ void gdp_fused_scan_tile16_kernel(const T *__restrict__ in_proj, int64_t in_ts, 
     float4 s2 = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 s3 = make_float4(0.f, 0.f, 0.f, 0.f);
     if (!reset_state && state_in != nullptr) {
-        s0 = *reinterpret_cast<const float4 *>(state_in + s_base + (v_base + 0) * kDk + d0);
-        s1 = *reinterpret_cast<const float4 *>(state_in + s_base + (v_base + 1) * kDk + d0);
-        s2 = *reinterpret_cast<const float4 *>(state_in + s_base + (v_base + 2) * kDk + d0);
-        s3 = *reinterpret_cast<const float4 *>(state_in + s_base + (v_base + 3) * kDk + d0);
+        s0 = faf_load_f4_nt(state_in + s_base + (v_base + 0) * kDk + d0);
+        s1 = faf_load_f4_nt(state_in + s_base + (v_base + 1) * kDk + d0);
+        s2 = faf_load_f4_nt(state_in + s_base + (v_base + 2) * kDk + d0);
+        s3 = faf_load_f4_nt(state_in + s_base + (v_base + 3) * kDk + d0);
     }
 
     // Q + K[0..2] conv1d history & weights (all 128 threads active, 1 channel/kind each)
@@ -948,7 +948,7 @@ void gdp_wy_wmma_kernel(const uint16_t *__restrict__ qkv, int64_t qkv_ts, const 
         for (int v = 0; v < 8; ++v) {
             S[rt][v] = (reset_state || state_in == nullptr)
                            ? 0.0f
-                           : state_in[s_base + (dv_w + col) * kDk + dk_w + rt * 16 + 2 * v + half];
+                           : faf_load_f32_nt(state_in + s_base + (dv_w + col) * kDk + dk_w + rt * 16 + 2 * v + half);
         }
     }
 
