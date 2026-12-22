@@ -40,6 +40,7 @@ public:
         Call,     // a plain call (a snapshot, an import, a reset); ends the seq's draft chain
         Prefill,  // a heavy prefill forward chunk (forward_rows / forward_image_prefill); yields under DRR
         Draft,    // a draft step: step 0 starts the seq's chain, the GPU stays the seq's until it verifies / forwards
+        Fallback, // lazy per-row full-logits recompute while seq's verify awaits resolution (keeps seq in resolving_)
         Resolve,  // keep / drop of the seq's run of the batched verify awaiting resolution
         Hint,     // prefetch / lookahead / reads: never blocked by a chain or a pending batch
     };

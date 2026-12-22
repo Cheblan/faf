@@ -110,6 +110,7 @@ struct LogitMasks {
     bool has_bias() const { return bias != nullptr && !bias->empty(); }
     bool empty() const { return !has_bits() && !has_bias(); }
     const uint32_t *row(int64_t r) const;  // checked
+    LogitMasks slice_row(int64_t r) const;  // single row copy (preserves bias)
     // Masks (when has_bits()): rows and width fit the forward (want_rows logits rows of logits_row ids); the bias
     // (already checked whole at submit): its ids inside the row.
     void check(int64_t want_rows, int64_t logits_row, const char *where) const;

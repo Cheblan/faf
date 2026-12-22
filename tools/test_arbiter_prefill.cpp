@@ -724,6 +724,137 @@ void test_staggered_verifies_coalesce() {
     std::printf("  [PASS] test_staggered_verifies_coalesce (batches=%zu)\n", be.batch_sizes.size());
 }
 
+void test_fallback_row_serialized() {
+    struct GuardBackend : public test_support::StubLmBackend {
+        std::atomic<int> active{0};
+        std::atomic<int> max_active{0};
+        std::atomic<int> fallback_calls{0};
+        std::atomic<int> resolve_calls{0};
+        std::atomic<bool> broken{false};
+        void enter() {
+            const int n = active.fetch_add(1) + 1;
+            int prev = max_active.load();
+            while (n > prev && !max_active.compare_exchange_weak(prev, n)) {
+            }
+        }
+        void leave() { active.fetch_sub(1); }
+        int n_seqs() const override { return 4; }
+        int64_t capacity() const override { return 4096; }
+        int64_t max_chunk() const override { return 512; }
+        int64_t logits_row() const override { return 8; }
+        void reset() override { broken = false; }
+        void reset(int) override {}
+        std::string state_fingerprint() const override { return "guard"; }
+        std::string describe() const override { return "guard"; }
+        Top2 forward_mtp_top2(int, int32_t, int64_t, float) override { return {}; }
+        std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool, int64_t) override {
+            enter();
+            std::vector<LogitRows> out;
+            out.reserve(runs.size());
+            for (size_t i = 0; i < runs.size(); ++i) {
+                LogitRows lr;
+                lr.rows = (int64_t)runs[i].ids.size();
+                lr.row = 8;
+                lr.cands = 2;
+                lr.shortlist = true;
+                lr.cand_v.assign((size_t)(lr.rows * 2), 0.0f);
+                lr.cand_id.assign((size_t)(lr.rows * 2), 0);
+                lr.nan.assign((size_t)lr.rows, 0);
+                lr.row_uncovered.assign((size_t)lr.rows, 1);
+                lr.fallback_row = [this](int64_t) {
+                    enter();
+                    fallback_calls.fetch_add(1);
+                    // Exceed GpuArbiter::kResolveWaitMaxSeconds (0.5 ms) so impatient slots fire solo keep_verify.
+                    std::this_thread::sleep_for(3ms);
+                    LogitRows f;
+                    f.rows = 1;
+                    f.row = 8;
+                    f.full.assign(8, 1.0f);
+                    leave();
+                    return f;
+                };
+                out.push_back(std::move(lr));
+            }
+            leave();
+            return out;
+        }
+        void keep_verify(int, int64_t, int32_t) override {
+            enter();
+            resolve_calls.fetch_add(1);
+            std::this_thread::sleep_for(1ms);
+            leave();
+        }
+        void keep_verify_batch(const std::vector<VerifyResolve> &runs) override {
+            enter();
+            resolve_calls.fetch_add((int)runs.size());
+            std::this_thread::sleep_for(1ms);
+            leave();
+        }
+        void drop_verify(int) override {
+            enter();
+            resolve_calls.fetch_add(1);
+            std::this_thread::sleep_for(1ms);
+            leave();
+        }
+        bool failed() const override { return broken; }
+    };
+
+    GuardBackend be;
+    GpuArbiter arb(be);
+    within("fallback_row_serialized", 15s, [&] {
+        std::vector<std::thread> ths;
+        for (int s = 0; s < 4; ++s) {
+            ths.emplace_back([&, s] {
+                SeqBackend sb(arb, s);
+                sb.set_decoding(true);
+                for (int rd = 0; rd < 8; ++rd) {
+                    std::vector<int32_t> ids = {1, 2, 3, 4};
+                    LogitRows lr = sb.forward_verify_rows(ids, 4, true, 8, nullptr);
+                    if ((s + rd) % 2 == 0) {
+                        LogitRows f = lr.row_of(0);
+                        FAF_CHECK(f.rows == 1 && f.cands == 0 && f.full.size() == 8, "fallback row shape");
+                        if (rd % 3 == 0) {
+                            LogitRows f2 = lr.row_of(2);
+                            FAF_CHECK(f2.rows == 1 && f2.cands == 0 && f2.full.size() == 8, "second fallback row shape");
+                        }
+                    }
+                    if (rd % 4 == 3) sb.drop_verify();
+                    else sb.keep_verify();
+                }
+                sb.set_decoding(false);
+            });
+        }
+        for (auto &t : ths) t.join();
+    });
+    FAF_CHECK(be.fallback_calls.load() > 0 && be.resolve_calls.load() == 32,
+              "expected fallback and resolve calls to execute");
+    FAF_CHECK(be.max_active.load() == 1, "fallback_row overlapped with another GPU call (max_active=",
+              be.max_active.load(), ")");
+    std::printf("  [PASS] test_fallback_row_serialized (fallbacks=%d resolves=%d max_active=%d)\n",
+                be.fallback_calls.load(), be.resolve_calls.load(), be.max_active.load());
+}
+
+void test_logit_masks_slice_row() {
+    LogitMasks m;
+    m.rows = 3;
+    m.words = 1;
+    m.bits = {0b0001u, 0b0010u, 0b0100u};
+    auto bias = std::make_shared<LogitBias>();
+    bias->id = {1};
+    bias->v = {2.5f};
+    m.bias = bias;
+
+    LogitMasks s1 = m.slice_row(1);
+    s1.check(1, 4, "slice_row");
+    LogitRows lr = LogitRows::from_full({10.0f, 10.0f, 10.0f, 10.0f}, 4);
+    apply_masks(lr, s1);
+    FAF_CHECK(lr.full[0] == -std::numeric_limits<float>::infinity() && lr.full[1] == 12.5f &&
+                  lr.full[2] == -std::numeric_limits<float>::infinity() &&
+                  lr.full[3] == -std::numeric_limits<float>::infinity(),
+              "slice_row(1) did not mask/bias row 1 accurately");
+    std::printf("  [PASS] test_logit_masks_slice_row\n");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -750,6 +881,8 @@ int main(int argc, char **argv) {
         {"batched_resolve_wakes_a_prefill", test_batched_resolve_wakes_a_prefill},
         {"stress", test_stress},
         {"staggered_verifies_coalesce", test_staggered_verifies_coalesce},
+        {"fallback_row_serialized", test_fallback_row_serialized},
+        {"logit_masks_slice_row", test_logit_masks_slice_row},
     };
     for (const auto &[name, test] : tests) {
         if (argc > 1 && name != argv[1]) continue;

@@ -191,7 +191,7 @@ LogitRows Mistral5Backend::shortlist_or_full(const LogitMasks &masks, int64_t at
                 LogitRows f;
                 f.rows = 1, f.row = row_w;
                 f.full = session_->last_full_logits_slice(at + r, 1);
-                apply_masks(f, masks_copy);
+                apply_masks(f, masks_copy.slice_row(r));
                 return f;
             };
             return l;
@@ -267,7 +267,7 @@ LogitRows Mistral5Backend::candidate_rows(int64_t rows, int64_t at, int64_t n_va
                 LogitRows f;
                 f.rows = 1, f.row = row_w;
                 f.full = session_->last_full_logits_slice(at + r, 1);
-                apply_masks(f, masks_copy);
+                apply_masks(f, masks_copy.slice_row(r));
                 return f;
             };
         }

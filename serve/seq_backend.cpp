@@ -91,7 +91,7 @@ bool GpuArbiter::prefill_due_locked(double now) const {
 bool GpuArbiter::can_run_locked(int seq, Kind kind, double now) const {
     if (busy_) return false;
     if (kind == Kind::Hint) return true;
-    if (kind == Kind::Resolve) return resolving_.count(seq) > 0;
+    if (kind == Kind::Resolve || kind == Kind::Fallback) return resolving_.count(seq) > 0;
     if (!resolving_.empty()) return false;  // the batch's resolutions first (its shared workspaces)
 
     if (kind == Kind::Prefill && has_pending_verifies_locked() && !prefill_due_locked(now)) return false;
@@ -148,6 +148,8 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
     // down (the production abort: a post-request snapshot_pos Hint threw after another slot's clean failure).
     if (kind == Kind::Hint && poisoned_locked(seq)) return false;
     check_ok_locked(seq);
+    FAF_CHECK((kind != Kind::Resolve && kind != Kind::Fallback) || resolving_.count(seq), "GpuArbiter: seq ", seq,
+                " called Resolve/Fallback with no pending verify");
     const bool call = kind == Kind::Call;
     const bool prefill = kind == Kind::Prefill;
     // What is left of the hold when its holder queues a plain call of its own: given back once that has run.
@@ -183,7 +185,7 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
     }
     if (kind == Kind::Hint && poisoned_locked(seq)) return false;  // poisoned while waiting: same skip
     check_ok_locked(seq);
-    FAF_CHECK(kind != Kind::Resolve || resolving_.count(seq), "GpuArbiter: seq ", seq,
+    FAF_CHECK((kind != Kind::Resolve && kind != Kind::Fallback) || resolving_.count(seq), "GpuArbiter: seq ", seq,
                 " resolves a verify it has no pending run of");
     busy_ = true;
     lock.unlock();
@@ -901,6 +903,16 @@ LogitRows SeqBackend::forward_verify_rows(const std::vector<int32_t> &ids, int64
     FAF_CHECK(n_logits == (int64_t)ids.size(), "SeqBackend::forward_verify_rows: ", n_logits, " logits rows for ",
                 ids.size(), " ids - a batched verify returns every row");
     LogitRows l = arb_.verify(seq_, {seq_, ids, masks}, cands, n_valid);
+    if (l.fallback_row) {
+        // Serialize lazy full-logits recompute through GpuArbiter so it cannot race with another slot's fallback_row
+        // or keep_verify/drop_verify on the shared session stream and scratch buffers.
+        auto inner = std::move(l.fallback_row);
+        l.fallback_row = [this, inner = std::move(inner)](int64_t r) {
+            LogitRows out;
+            arb_.run(seq_, GpuArbiter::Kind::Fallback, [&] { out = inner(r); });
+            return out;
+        };
+    }
     verify_rows_ = (int64_t)ids.size();
     return l;
 }

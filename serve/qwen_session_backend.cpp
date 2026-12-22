@@ -392,7 +392,7 @@ LogitRows QwenSessionBackend<Traits>::shortlist_or_full(const LogitMasks &masks,
                 LogitRows f;
                 f.rows = 1, f.row = row_w;
                 f.full = session_->last_full_logits_slice(at + r, 1);
-                apply_masks(f, masks_copy);
+                apply_masks(f, masks_copy.slice_row(r));
                 return f;
             };
             return l;
@@ -528,7 +528,7 @@ LogitRows QwenSessionBackend<Traits>::candidate_rows(int64_t rows, int64_t at, i
                 LogitRows f;
                 f.rows = 1, f.row = row_w;
                 f.full = session_->last_full_logits_slice(at + r, 1);
-                apply_masks(f, masks_copy);
+                apply_masks(f, masks_copy.slice_row(r));
                 return f;
             };
         }
