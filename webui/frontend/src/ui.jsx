@@ -146,7 +146,7 @@ export function Empty({ icon: Icon, title, children }) {
 
 // M3 Expressive wavy indicator, indeterminate: the engine does not report load progress.
 const wave =
-  "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='12'%3E%3Cpath d='M0 6Q10 0 20 6T40 6' fill='none' stroke='black' stroke-width='4'/%3E%3C/svg%3E\")";
+  "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='12' viewBox='0 0 40 12'%3E%3Cpath d='M-20 6Q-10 12 0 6T20 6T40 6T60 6' fill='none' stroke='black' stroke-width='4'/%3E%3C/svg%3E\")";
 
 export function WavyProgress({ label }) {
   return (
