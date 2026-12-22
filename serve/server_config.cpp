@@ -446,6 +446,13 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "write each request's token ids and MTP steps here; off = no capture"},
         {"think-nudge", K::OnOff, 0, 0, "on",
          "nudge a thinking block that starts going in circles; off for like-for-like comparisons"},
+        {"tool-loop-guard", K::OnOff, 0, 0, "on",
+         "abort an open tool call stuck in an exact periodic token loop (at >=1536 call tokens, period <=512, "
+         ">=max(4*period, 1024) exact tokens) and drop the incomplete call; off for like-for-like comparisons"},
+        {"think-loop-abort", K::OnOff, 0, 0, "on",
+         "after think-nudge exhausts its nudges, abort a think block stuck in an exact periodic loop (>=1024 "
+         "post-nudge tokens, period <=512, >=max(4*period, 1024) exact tokens) or a full fresh window at >=95% "
+         "self-copy 8-grams with finish_reason=length; off for like-for-like comparisons"},
         {"think-end-guard", K::OnOff, 0, 0, "on",
          "prevent end of turn while a think block or tool call is still open; off for like-for-like comparisons"},
         {"text-end-guard", K::OnOff, 0, 0, "on",
