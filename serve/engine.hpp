@@ -970,6 +970,7 @@ private:
         // delivers the error result only when no delivery has happened, so a request gets it exactly once.
         bool result_sent = false;
         std::string finish_reason;  // set by deliver() so release_slot knows whether to reset heat
+        bool wait_logged = false;   // under mu_: INF wait emitted for busy-slot continuation
     };
     // One conversation slot: its backend view (the backend itself with one slot, else a SeqBackend), the tokens its
     // state holds, its worker and the request it was given.
@@ -1031,7 +1032,8 @@ private:
     // Marks the job's result sent and delivers it, logging (never propagating) a throwing sink (GenerationSink's
     // no-throw contract). The one path to on_done outside run()'s finish.
     static void deliver(Job &job, const GenerationResult &r);
-    void dispatch_locked();  // queued requests to idle slots (FIFO; continued conversation, else empty, else LRU)
+    void dispatch_locked(std::vector<Job> *cancelled_out = nullptr);  // queued requests to idle slots (FIFO, skipping busy-slot continuations)
+    void deliver_cancelled(std::vector<Job> &jobs);
     // Sets the backend up to prefill from the returned position: the longest reusable prefix among the live state,
     // the two snapshot slots and the prompt cache (restoring / importing / resetting as needed). src: where the
     // state came from (ResumeSource) - the live session, a VRAM snapshot, a prompt cache tier, or nothing.
@@ -1055,6 +1057,7 @@ private:
     const int32_t im_start_, im_end_, eot_;
     const int32_t think_start_;  // [THINK] on Tekken (-1 otherwise)
     const int32_t think_end_;    // </think>
+    std::vector<int32_t> tekken_think_ban_ids_;  // Tekken control tokens 0..63 excluding </s> and [/THINK]
     const TokenMasker masker_;  // structured output's token masks over the logits row (built once, ~35 ms)
     const std::vector<int32_t> thinking_stop_;  // kThinkingStop, tokenized
     const std::vector<int32_t> nudge_[2];       // kThinkNudge1 / 2, tokenized

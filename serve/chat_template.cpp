@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_map>
 
 namespace faf {
 
@@ -522,16 +523,36 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
     };
 
     const bool preserve_think = opt.preserve_thinking.value_or(true);
+    std::vector<std::string> pending_call_ids;
     for (size_t k = start_idx; k < msgs.size(); ++k) {
         const std::string mp = "messages[" + std::to_string(k) + "]";
-        std::string role = role_of(msgs[k], mp);
-        if (role == "developer" || role == "system") role = "user";
+        const std::string role = role_of(msgs[k], mp);
 
-        if (role == "user") {
+        if (role == "developer" || role == "system") {
+            pending_call_ids.clear();
+            const Content c = content_of(msgs[k], mp + ".content", true, vision);
+            if (!c.text.empty()) {
+                out += "[SYSTEM_PROMPT]";
+                plain(c.text);
+                out += "[/SYSTEM_PROMPT]";
+            }
+        } else if (role == "user") {
+            pending_call_ids.clear();
             emit_tools_and_settings();
-            const Content c = content_of(msgs[k], mp + ".content", false, vision);
             out += "[INST]";
-            plain(c.text, c.images);
+            bool need_sep = false;
+            while (k < msgs.size()) {
+                const std::string ump = "messages[" + std::to_string(k) + "]";
+                if (role_of(msgs[k], ump) != "user") break;
+                const Content c = content_of(msgs[k], ump + ".content", false, vision);
+                if (!c.text.empty()) {
+                    if (need_sep) out += "\n\n";
+                    plain(c.text, c.images);
+                    need_sep = true;
+                }
+                ++k;
+            }
+            --k;
             out += "[/INST]";
         } else if (role == "assistant") {
             const Content c = content_of(msgs[k], mp + ".content", false, vision);
@@ -548,6 +569,11 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
                 for (size_t ti = 0; ti < tcs->as_array(mp + ".tool_calls").size(); ++ti) {
                     const json::Value &tc = tcs->as_array(mp + ".tool_calls")[ti];
                     const std::string tp = mp + ".tool_calls[" + std::to_string(ti) + "]";
+                    if (const json::Value *idv = tc.find("id"); idv && idv->is_string()) {
+                        pending_call_ids.push_back(idv->as_string(tp + ".id"));
+                    } else {
+                        pending_call_ids.emplace_back();
+                    }
                     const json::Value *fn = tc.find("function");
                     FAF_CHECK(fn && fn->is_object(), "chat template: ", tp, " missing function");
                     const std::string &name = fn->find("name")->as_string(tp + ".function.name");
@@ -555,9 +581,16 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
                     std::string args_str = "{}";
                     if (argv && argv->is_string()) {
                         const std::string &raw_args = argv->as_string(tp + ".arguments");
-                        args_str = raw_args.empty() ? "{}" : raw_args;
+                        if (!raw_args.empty()) {
+                            try {
+                                const json::Value parsed = json::Value::parse(raw_args);
+                                args_str = parsed.is_object() ? parsed.dump_python() : raw_args;
+                            } catch (...) {
+                                args_str = raw_args;
+                            }
+                        }
                     } else if (argv && argv->is_object()) {
-                        args_str = argv->dump();
+                        args_str = argv->dump_python();
                     }
                     out += "[TOOL_CALLS]";
                     plain(name);
@@ -567,10 +600,55 @@ std::string render_chat_mistral5(const json::Value &messages, const json::Value 
             }
             out += "</s>";
         } else if (role == "tool") {
-            const Content c = content_of(msgs[k], mp + ".content", false, vision);
-            out += "[TOOL_RESULTS]";
-            plain(c.text, c.images);
-            out += "[/TOOL_RESULTS]";
+            // In Tekken v15 neither calls nor results carry IDs; sort contiguous tool results by tool_call_id
+            // to match the pending tool_calls order when every ID pairs cleanly.
+            size_t run_end = k;
+            while (run_end < msgs.size() &&
+                   role_of(msgs[run_end], "messages[" + std::to_string(run_end) + "]") == "tool") {
+                ++run_end;
+            }
+            const size_t run_len = run_end - k;
+            std::vector<size_t> emit_order;
+            if (!pending_call_ids.empty() && run_len == pending_call_ids.size()) {
+                std::unordered_map<std::string, size_t> by_id;
+                bool all_unique = true;
+                for (size_t idx = k; idx < run_end; ++idx) {
+                    const std::string tmp = "messages[" + std::to_string(idx) + "]";
+                    const json::Value *cid = msgs[idx].find("tool_call_id");
+                    if (!cid || !cid->is_string() || cid->as_string(tmp + ".tool_call_id").empty()) {
+                        all_unique = false;
+                        break;
+                    }
+                    if (!by_id.emplace(cid->as_string(tmp + ".tool_call_id"), idx).second) {
+                        all_unique = false;
+                        break;
+                    }
+                }
+                if (all_unique) {
+                    emit_order.reserve(run_len);
+                    for (const std::string &pid : pending_call_ids) {
+                        const auto it = by_id.find(pid);
+                        if (it == by_id.end()) {
+                            emit_order.clear();
+                            break;
+                        }
+                        emit_order.push_back(it->second);
+                    }
+                }
+            }
+            if (emit_order.empty()) {
+                emit_order.reserve(run_len);
+                for (size_t idx = k; idx < run_end; ++idx) emit_order.push_back(idx);
+            }
+            pending_call_ids.clear();
+            for (const size_t idx : emit_order) {
+                const std::string tmp = "messages[" + std::to_string(idx) + "]";
+                const Content c = content_of(msgs[idx], tmp + ".content", false, vision);
+                out += "[TOOL_RESULTS]";
+                plain(c.text, c.images);
+                out += "[/TOOL_RESULTS]";
+            }
+            k = run_end - 1;
         } else {
             FAF_FAIL("chat template: ", mp, ": unexpected role '", role, "'");
         }
