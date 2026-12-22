@@ -801,10 +801,14 @@ void vision_linear_bias(const void *x, const uint16_t *w, const void *bias, void
         const char *frc = getenv("FAF_GEMM_FORCE");
         const bool force_pipe = frc && frc[0] == 'p' && K % 64 == 0;
         const bool force_sync = frc && frc[0] == 's';
-        if (!force_pipe && (K > 8192 || K % 64 != 0 || force_sync))
+        // The sync kernel now exists only for K % 64 != 0 (the pipelined one stages whole 64-wide
+        // slices). "Sync wins at long K" was a 64-row-tile-era artifact: the 128-row pipelined kernel
+        // beats sync on every long-K shape measured (ffn_dn 27280x3072x14336: 140.6 vs 171.3 ms;
+        // VAE vt convs 24.2 vs 53.8; K=13824: 23.2 vs 44.2).
+        if (!force_pipe && (K % 64 != 0 || force_sync))
             linear_bias_wmma_sync_kernel<<<grid, kGemmThreads, 0, stream>>>((const uint16_t *)x, w,
                                                                        (const uint16_t *)bias, (uint16_t *)y, M, N, K);
-        else if (force_pipe || N * K >= (1 << 24))
+        else if (force_pipe || K > 8192 || N * K >= (1 << 24))
             linear_bias_wmma_kernel<128, kGemmThreads>
                 <<<grid, kGemmThreads, 0, stream>>>((const uint16_t *)x, w, (const uint16_t *)bias, (uint16_t *)y, M, N, K);
         else
