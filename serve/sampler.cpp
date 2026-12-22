@@ -20,16 +20,31 @@ Sampler::Sampler(const SamplingParams &p, int64_t n_valid) : p_(p), n_valid_(n_v
                 "Sampler: frequency_penalty ", p.frequency_penalty, ", expected [-2, 2]");
     FAF_CHECK(std::isfinite(p.repetition_penalty) && p.repetition_penalty > 0.0 && p.repetition_penalty <= 2.0,
                 "Sampler: repetition_penalty ", p.repetition_penalty, ", expected (0, 2]");
+    FAF_CHECK(p.penalty_last_n >= 0 && p.penalty_last_n <= (1 << 20),
+                "Sampler: penalty_last_n ", p.penalty_last_n, ", expected [0, 1048576]");
     FAF_CHECK(std::isfinite(p.min_p) && p.min_p >= 0.0 && p.min_p <= 1.0,
                 "Sampler: min_p ", p.min_p, ", expected [0, 1]");
     FAF_CHECK(n_valid >= 1, "Sampler: n_valid ", n_valid, ", expected >= 1");
 }
 
 void Sampler::observe(int32_t token_id) {
-    if (p_.has_penalties() && token_id >= 0 && token_id < n_valid_) ++gen_counts_[token_id];
+    if (!p_.has_penalties() || token_id < 0 || token_id >= n_valid_) return;
+    ++gen_counts_[token_id];
+    if (p_.penalty_last_n > 0) {
+        pen_window_.push_back(token_id);
+        while ((int64_t)pen_window_.size() > p_.penalty_last_n) {
+            const int32_t old = pen_window_.front();
+            pen_window_.pop_front();
+            const auto it = gen_counts_.find(old);
+            if (it != gen_counts_.end() && --it->second <= 0) gen_counts_.erase(it);
+        }
+    }
 }
 
-void Sampler::reset_history() { gen_counts_.clear(); }
+void Sampler::reset_history() {
+    gen_counts_.clear();
+    pen_window_.clear();
+}
 
 float Sampler::penalize(int32_t id, float logit) const {
     const auto it = gen_counts_.find(id);

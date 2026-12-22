@@ -306,6 +306,17 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"min-p", K::Number, 0.0, 1.0, "0",
          "default min_p when a request omits min_p (0 = off; tokens below min_p x the top token's probability are "
          "cut; unset: the model's own - 0 Qwen, 0.005 Mistral 5)"},
+        {"presence-penalty", K::Number, -2.0, 2.0, "0",
+         "default presence_penalty when a request omits presence_penalty (0 = off; applied to generated tokens only; "
+         "non-negative values keep lm-head-2stage shortlist active at T > 0)"},
+        {"frequency-penalty", K::Number, -2.0, 2.0, "0",
+         "default frequency_penalty when a request omits frequency_penalty (0 = off; applied to generated tokens "
+         "only; non-negative values keep lm-head-2stage shortlist active at T > 0)"},
+        {"repetition-penalty", K::Number, 0.01, 2.0, "1",
+         "default repetition_penalty when a request omits repetition_penalty (1 = off; applied to generated tokens "
+         "only; values >= 1 keep lm-head-2stage shortlist active at T > 0)"},
+        {"penalty-last-n", K::Int, 0, 1 << 20, "0",
+         "sliding window of recent generated tokens tracked for penalties (0 = entire generated response)"},
         {"host", K::Text, 0, 0, server.host, "address to listen on"},
         {"port", K::Int, 1, 65535, std::to_string(server.port), "port to listen on"},
         {"request-read-timeout-s", K::Int, 1, 3600, "30",
@@ -406,9 +417,11 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "off falls back to dense Q4/Q8 and slows drafting ~2x (~10-15% lower decode tok/s)"},
         {"lm-head-2stage", K::OnOff, 0, 0, "on",
          "Two-stage Act-PCA verify LM head (R=512, M=1536): Q4 preview only shortlists candidates, Stage 2 scores them "
-         "with original Q8 weights; supports top_k 1..20 and min_p>0 shortlist, auto-falls back to full Q8 whenever "
-         "full-row normalization or coverage is needed (top_k=0 with min_p=0, top_k>20 without min_p, penalties, "
-         "grammars, logit_bias, FP32). Keep on — off forces full Q8 on every row (~8-10% lower decode tok/s)"},
+         "with original Q8 weights; supports top_k 1..20 and min_p>0 shortlist (including non-encouraging penalties: "
+         "presence>=0, frequency>=0, repetition>=1 at T>0), auto-falls back to full Q8 whenever full-row normalization "
+         "or coverage is needed (top_k=0 with min_p=0, top_k>20 without min_p, encouraging penalties, T=0 with "
+         "penalties, grammars, logit_bias, FP32). Keep on — off forces full Q8 on every row (~8-10% lower decode "
+         "tok/s)"},
         {"lm-head-lora", K::PathOrOff, 0, 0, "off",
          "LM-head LoRA: a PEFT adapter directory (adapter_config.json + adapter_model.safetensors, target_modules "
          "[\"lm_head\"]) whose low-rank delta is added to every logits row at run time - the quantized head is not "
