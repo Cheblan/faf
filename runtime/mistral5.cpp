@@ -445,13 +445,15 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     dsa_split_ws_ = DeviceBuffer<float>(
         std::max<size_t>(64, dsa_mqa_split_workspace_bytes(8, dm.n_heads, dm.head_dim) / sizeof(float)), "dsa_split");
 
-    ffn_mid_ = alloc_act(max_chunk_ * dm.hidden_dim, "ffn_mid");
+    const int64_t r_pad_max = (max_chunk_ + 15) & ~int64_t(15);
+    ffn_mid_ = alloc_act(r_pad_max * dm.hidden_dim, "ffn_mid");
     moe_logits_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.experts), "moe_logits");
     moe_weights_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k), "moe_weights");
     moe_ids_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.top_k), "moe_ids");
     moe_lat_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_lat");
     moe_x_grouped_ = alloc_act(max_chunk_ * dm.top_k * dm.exp_latent, "moe_x_grouped");
-    moe_h_ = alloc_act(max_chunk_ * dm.top_k * dm.exp_hidden, "moe_h");
+    const int64_t exp_h_ld = (dm.exp_hidden % 2048 == 0) ? (dm.exp_hidden + 64) : dm.exp_hidden;
+    moe_h_ = alloc_act(max_chunk_ * dm.top_k * exp_h_ld, "moe_h");
     moe_partial_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent), "moe_partial");
     moe_e_acc_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_e_acc");
     const size_t moe_ws_bytes = std::max<size_t>(
@@ -1188,14 +1190,17 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
     constexpr int64_t kMxfp4GroupedMinM = 17;
     if (T >= kMxfp4GroupedMinM) {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kMoeGrouped);
+        const int64_t h_ld = (act == Act::BF16 && (dm.exp_hidden % 2048) == 0 && (dm.exp_latent % 64) == 0)
+                                 ? (dm.exp_hidden + 64)
+                                 : dm.exp_hidden;
         moe_group_routes(moe_ids_.get(), T, dm.top_k, dm.experts, moe_ws_.get(), moe_ws_.size(), moe_err_.get(),
                          stream_);
         linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
                                                           moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
-                                                          act, stream_, moe_x_grouped_.get());
+                                                          act, stream_, moe_x_grouped_.get(), h_ld);
         linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(),
                                              moe_ws_.get(), moe_ws_.size(), moe_partial_.get(), T, dm.top_k,
-                                             moe_e_acc_.get(), act, stream_, b.moe_expert_norm, dm.norm_eps);
+                                             moe_e_acc_.get(), act, stream_, b.moe_expert_norm, dm.norm_eps, h_ld);
     } else if (T >= 2) {
         {
             VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kMoeGu);
@@ -1240,6 +1245,14 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
             linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.ht4, out, nullptr, T, act,
                                 stream_);
         }
+    } else if (T > kMaxVerifyRows && act == Act::BF16 && b.shared_w1.bits == 8 && b.shared_w2.bits == 8 &&
+               b.shared_w1.q8.G == 64 && b.shared_w1.q8.layout == WeightLayout::Panel16 &&
+               (b.shared_w1.q8.N % 64) == 0 && (b.shared_w1.q8.K % 64) == 0 && (b.shared_w2.q8.K % 64) == 0) {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
+        linear_pack_x_f16(f_in, x_packed_.get(), T, b.shared_w1.q8.K, act, stream_);
+        linear_q8_wmma_packed_relu2_pack_f16(x_packed_.get(), b.shared_w1.q8,
+                                             reinterpret_cast<uint16_t *>(moe_h_.get()), T, dm.clamp_scale, stream_);
+        linear_q8_wmma_packed(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.q8, out, T, act, stream_);
     } else {
         run_linear(f_in, b.shared_w1, moe_h_.get(), T, act);
         clamped_relu2(moe_h_.get(), moe_h_.get(), T * dm.exp_hidden, dm.clamp_scale, act, stream_);
@@ -1464,6 +1477,23 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                     dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
                                     ablit_pos_only, ablit_rank);
             }
+        } else if (T > kMaxVerifyRows && act == Act::BF16 && b.ffn_w1.bits == 8 && b.ffn_w2.bits == 8 &&
+                   b.ffn_w1.q8.G == 64 && b.ffn_w1.q8.layout == WeightLayout::Panel16 &&
+                   (b.ffn_w1.q8.N % 64) == 0 && (b.ffn_w1.q8.K % 64) == 0 && (b.ffn_w2.q8.K % 64) == 0) {
+            wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
+                                       dm.norm_eps, act, stream_);
+            {
+                PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
+                linear_pack_x_f16(x_buf_.get(), x_packed_.get(), T, b.ffn_w1.q8.K, act, stream_);
+                linear_q8_wmma_packed_relu2_pack_f16(x_packed_.get(), b.ffn_w1.q8,
+                                                     reinterpret_cast<uint16_t *>(ffn_mid_.get()), T, dm.clamp_scale,
+                                                     stream_);
+                linear_q8_wmma_packed(reinterpret_cast<const uint16_t *>(ffn_mid_.get()), b.ffn_w2.q8, ffn_out_.get(),
+                                      T, act, stream_);
+            }
+            wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
+                                dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
+                                ablit_pos_only, ablit_rank);
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
                                        dm.norm_eps, act, stream_);

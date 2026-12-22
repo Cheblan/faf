@@ -12,4 +12,11 @@ void linear_q8_wmma_packed(const uint16_t *x_packed, const Q8DeviceView &w, void
                           out_act, stream);
 }
 
+void linear_q8_wmma_packed_relu2_pack_f16(const uint16_t *x_packed_in, const Q8DeviceView &w, uint16_t *x_packed_out,
+                                          int64_t M, float clamp_scale, hipStream_t stream) {
+    linear_wmma_packed_relu2_pack<8>("linear_q8_wmma_packed_relu2_pack_f16", x_packed_in,
+                                     {w.q, w.scale, w.minv, w.N, w.K, w.G, w.layout}, x_packed_out, M, clamp_scale,
+                                     stream);
+}
+
 }  // namespace faf::kernels

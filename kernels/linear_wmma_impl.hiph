@@ -349,16 +349,44 @@ __device__ inline wmma_f16x16 dequant_wreg_sub(const PackedWReg<BITS> &w) {
     return __builtin_bit_cast(wmma_f16x16, v);
 }
 
-template <typename TY, int BITS, int G, int RM, bool P16, int TN = 1, int WM_WAVES = 1, bool FullM = true>
+__device__ __forceinline__ uint32_t wmma_bf16_pair_to_f16x2(uint32_t bf16_pair) {
+    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float(bf16_pair << 16),
+                                                                   __uint_as_float(bf16_pair & 0xffff0000u)));
+}
+
+__device__ __forceinline__ uint16_t wmma_relu2_bf16(float acc, float clamp_scale) {
+    const float v = __uint_as_float(static_cast<uint32_t>(wmma_f32_to_bf16(acc)) << 16);
+    const float c = clamp_scale * tanhf(v / clamp_scale);
+    const float r = fmaxf(0.0f, c);
+    return wmma_f32_to_bf16(r * r);
+}
+
+template <typename TY, int BITS, int G, int RM, bool P16, int TN = 1, int WM_WAVES = 1, bool FullM = true,
+          int SW_COLS = 0, bool Relu2Pack = false>
 __global__ void __launch_bounds__(128 * WM_WAVES, 2)
     linear_wmma_packed_rm_kernel(const uint16_t *__restrict__ x_packed, const uint8_t *__restrict__ q,
                                  const uint16_t *__restrict__ scale, const uint16_t *__restrict__ minv,
-                                 TY *__restrict__ y, int64_t M, int64_t R_pad, int64_t N, int64_t K) {
+                                 TY *__restrict__ y, int64_t M, int64_t R_pad, int64_t N, int64_t K,
+                                 float clamp_scale = 0.0f) {
     static_assert(BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8, "F16 packed path: Q4/Q5/Q6/Q8");
     static_assert(WM_WAVES == 1 || WM_WAVES == 2, "WM_WAVES must be 1 (128 thr) or 2 (256 thr)");
     constexpr int kPackBN = 64 * TN, kBM = WM_WAVES * RM * 16;
-    const int64_t m0_blk = (int64_t)blockIdx.y * kBM;
-    const int64_t n0 = (int64_t)blockIdx.x * kPackBN;
+    int64_t bx = (int64_t)blockIdx.x;
+    int64_t by = (int64_t)blockIdx.y;
+    if constexpr (SW_COLS > 0) {
+        const int64_t gx = (int64_t)gridDim.x;
+        const int64_t gy = (int64_t)gridDim.y;
+        const int64_t pid = by * gx + bx;
+        const int64_t group_sz = gy * SW_COLS;
+        const int64_t gid = pid / group_sz;
+        const int64_t first_col = gid * SW_COLS;
+        const int64_t col_w = (gx - first_col < SW_COLS) ? (gx - first_col) : SW_COLS;
+        const int64_t rem = pid - gid * group_sz;
+        by = rem / col_w;
+        bx = first_col + (rem - by * col_w);
+    }
+    const int64_t m0_blk = by * kBM;
+    const int64_t n0 = bx * kPackBN;
     const int wave = (int)(threadIdx.x >> 5);
     const int wm = (WM_WAVES == 2) ? (wave >> 2) : 0;
     const int wn = (WM_WAVES == 2) ? (wave & 3) : wave;
@@ -382,45 +410,157 @@ __global__ void __launch_bounds__(128 * WM_WAVES, 2)
 #pragma unroll
     for (int t = 0; t < TN; ++t) load_packed_wreg<BITS, G, P16>(q, scale, minv, n_row[t], K, 0, cur[t]);
 
-    for (int64_t c = 0; c < K32; ++c) {
-        if (c + 1 < K32) {
+    if constexpr (FullM) {
+        for (int64_t c = 0; c < K32; ++c) {
+            if (c + 1 < K32) {
 #pragma unroll
-            for (int t = 0; t < TN; ++t) load_packed_wreg<BITS, G, P16>(q, scale, minv, n_row[t], K, c + 1, nxt[t]);
-        }
-        {
-            wmma_f16x16 b0[TN];
+                for (int t = 0; t < TN; ++t) load_packed_wreg<BITS, G, P16>(q, scale, minv, n_row[t], K, c + 1, nxt[t]);
+            }
+            {
+                wmma_f16x16 b0[TN];
 #pragma unroll
-            for (int t = 0; t < TN; ++t) b0[t] = dequant_wreg_sub<BITS, 0>(cur[t]);
-            const uint16_t *x_kb = x_packed + ((c << 1) * R_pad + m0) * 16;
-            wmma_f16x16 a_frag[2];
-            a_frag[0] = wmma_load_rows_a16_f16(x_kb, 16);
+                for (int t = 0; t < TN; ++t) b0[t] = dequant_wreg_sub<BITS, 0>(cur[t]);
+                const uint16_t *x_kb = x_packed + ((c << 1) * R_pad + m0) * 16;
+                wmma_f16x16 a_frag[2];
+                a_frag[0] = wmma_load_rows_a16_f16(x_kb, 16);
 #pragma unroll
-            for (int r = 0; r < RM; ++r) {
-                if (r >= live_rm) break;
-                if (r + 1 < live_rm) a_frag[(r + 1) & 1] = wmma_load_rows_a16_f16(x_kb + (r + 1) * 256, 16);
+                for (int r = 0; r < RM; ++r) {
+                    if (r + 1 < RM) a_frag[(r + 1) & 1] = wmma_load_rows_a16_f16(x_kb + (r + 1) * 256, 16);
 #pragma unroll
-                for (int t = 0; t < TN; ++t) acc[r][t] = wmma_f16(a_frag[r & 1], b0[t], acc[r][t]);
+                    for (int t = 0; t < TN; ++t) acc[r][t] = wmma_f16(a_frag[r & 1], b0[t], acc[r][t]);
+                }
+            }
+            {
+                wmma_f16x16 b1[TN];
+#pragma unroll
+                for (int t = 0; t < TN; ++t) b1[t] = dequant_wreg_sub<BITS, 1>(cur[t]);
+                const uint16_t *x_kb = x_packed + (((c << 1) + 1) * R_pad + m0) * 16;
+                wmma_f16x16 a_frag[2];
+                a_frag[0] = wmma_load_rows_a16_f16(x_kb, 16);
+#pragma unroll
+                for (int r = 0; r < RM; ++r) {
+                    if (r + 1 < RM) a_frag[(r + 1) & 1] = wmma_load_rows_a16_f16(x_kb + (r + 1) * 256, 16);
+#pragma unroll
+                    for (int t = 0; t < TN; ++t) acc[r][t] = wmma_f16(a_frag[r & 1], b1[t], acc[r][t]);
+                }
+            }
+            if (c + 1 < K32) {
+#pragma unroll
+                for (int t = 0; t < TN; ++t) cur[t] = nxt[t];
             }
         }
-        {
-            wmma_f16x16 b1[TN];
+    } else if (m0 + RM * 16 <= M) {
+        // Block-uniform fast path: all RM row-tiles are live even when M is not a multiple of kBM.
+        for (int64_t c = 0; c < K32; ++c) {
+            if (c + 1 < K32) {
 #pragma unroll
-            for (int t = 0; t < TN; ++t) b1[t] = dequant_wreg_sub<BITS, 1>(cur[t]);
-            const uint16_t *x_kb = x_packed + (((c << 1) + 1) * R_pad + m0) * 16;
-            wmma_f16x16 a_frag[2];
-            a_frag[0] = wmma_load_rows_a16_f16(x_kb, 16);
+                for (int t = 0; t < TN; ++t) load_packed_wreg<BITS, G, P16>(q, scale, minv, n_row[t], K, c + 1, nxt[t]);
+            }
+            {
+                wmma_f16x16 b0[TN];
 #pragma unroll
-            for (int r = 0; r < RM; ++r) {
-                if (r >= live_rm) break;
-                if (r + 1 < live_rm) a_frag[(r + 1) & 1] = wmma_load_rows_a16_f16(x_kb + (r + 1) * 256, 16);
+                for (int t = 0; t < TN; ++t) b0[t] = dequant_wreg_sub<BITS, 0>(cur[t]);
+                const uint16_t *x_kb = x_packed + ((c << 1) * R_pad + m0) * 16;
+                wmma_f16x16 a_frag[2];
+                a_frag[0] = wmma_load_rows_a16_f16(x_kb, 16);
 #pragma unroll
-                for (int t = 0; t < TN; ++t) acc[r][t] = wmma_f16(a_frag[r & 1], b1[t], acc[r][t]);
+                for (int r = 0; r < RM; ++r) {
+                    if (r + 1 < RM) a_frag[(r + 1) & 1] = wmma_load_rows_a16_f16(x_kb + (r + 1) * 256, 16);
+#pragma unroll
+                    for (int t = 0; t < TN; ++t) acc[r][t] = wmma_f16(a_frag[r & 1], b0[t], acc[r][t]);
+                }
+            }
+            {
+                wmma_f16x16 b1[TN];
+#pragma unroll
+                for (int t = 0; t < TN; ++t) b1[t] = dequant_wreg_sub<BITS, 1>(cur[t]);
+                const uint16_t *x_kb = x_packed + (((c << 1) + 1) * R_pad + m0) * 16;
+                wmma_f16x16 a_frag[2];
+                a_frag[0] = wmma_load_rows_a16_f16(x_kb, 16);
+#pragma unroll
+                for (int r = 0; r < RM; ++r) {
+                    if (r + 1 < RM) a_frag[(r + 1) & 1] = wmma_load_rows_a16_f16(x_kb + (r + 1) * 256, 16);
+#pragma unroll
+                    for (int t = 0; t < TN; ++t) acc[r][t] = wmma_f16(a_frag[r & 1], b1[t], acc[r][t]);
+                }
+            }
+            if (c + 1 < K32) {
+#pragma unroll
+                for (int t = 0; t < TN; ++t) cur[t] = nxt[t];
             }
         }
-        if (c + 1 < K32) {
+    } else {
+        for (int64_t c = 0; c < K32; ++c) {
+            if (c + 1 < K32) {
 #pragma unroll
-            for (int t = 0; t < TN; ++t) cur[t] = nxt[t];
+                for (int t = 0; t < TN; ++t) load_packed_wreg<BITS, G, P16>(q, scale, minv, n_row[t], K, c + 1, nxt[t]);
+            }
+            {
+                wmma_f16x16 b0[TN];
+#pragma unroll
+                for (int t = 0; t < TN; ++t) b0[t] = dequant_wreg_sub<BITS, 0>(cur[t]);
+                const uint16_t *x_kb = x_packed + ((c << 1) * R_pad + m0) * 16;
+                wmma_f16x16 a_frag[2];
+                a_frag[0] = wmma_load_rows_a16_f16(x_kb, 16);
+#pragma unroll
+                for (int r = 0; r < RM; ++r) {
+                    if (r >= live_rm) break;
+                    if (r + 1 < live_rm) a_frag[(r + 1) & 1] = wmma_load_rows_a16_f16(x_kb + (r + 1) * 256, 16);
+#pragma unroll
+                    for (int t = 0; t < TN; ++t) acc[r][t] = wmma_f16(a_frag[r & 1], b0[t], acc[r][t]);
+                }
+            }
+            {
+                wmma_f16x16 b1[TN];
+#pragma unroll
+                for (int t = 0; t < TN; ++t) b1[t] = dequant_wreg_sub<BITS, 1>(cur[t]);
+                const uint16_t *x_kb = x_packed + (((c << 1) + 1) * R_pad + m0) * 16;
+                wmma_f16x16 a_frag[2];
+                a_frag[0] = wmma_load_rows_a16_f16(x_kb, 16);
+#pragma unroll
+                for (int r = 0; r < RM; ++r) {
+                    if (r >= live_rm) break;
+                    if (r + 1 < live_rm) a_frag[(r + 1) & 1] = wmma_load_rows_a16_f16(x_kb + (r + 1) * 256, 16);
+#pragma unroll
+                    for (int t = 0; t < TN; ++t) acc[r][t] = wmma_f16(a_frag[r & 1], b1[t], acc[r][t]);
+                }
+            }
+            if (c + 1 < K32) {
+#pragma unroll
+                for (int t = 0; t < TN; ++t) cur[t] = nxt[t];
+            }
         }
+    }
+
+    if constexpr (Relu2Pack) {
+        static_assert(std::is_same_v<TY, uint16_t> && TN == 1, "Relu2Pack requires uint16_t and TN==1");
+        __shared__ __attribute__((aligned(16))) uint16_t out_lds[4 * WM_WAVES][16][24];
+        uint16_t *xp_out = reinterpret_cast<uint16_t *>(y);
+        const int col_c = lane & 15;
+        const int out_r = lane >> 1;
+        const int out_c = (lane & 1) * 8;
+        const int64_t out_kb = n_wave0 >> 4;
+#pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            if (r >= live_rm) break;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                out_lds[wave][wmma_c_row(v)][col_c] = wmma_relu2_bf16(acc[r][0][v], clamp_scale);
+            }
+            const int64_t gm = m0 + r * 16 + out_r;
+            if (gm < R_pad) {
+                uint4 u_out;
+                if (gm < M) {
+                    const uint4 u = *reinterpret_cast<const uint4 *>(&out_lds[wave][out_r][out_c]);
+                    u_out = make_uint4(wmma_bf16_pair_to_f16x2(u.x), wmma_bf16_pair_to_f16x2(u.y),
+                                       wmma_bf16_pair_to_f16x2(u.z), wmma_bf16_pair_to_f16x2(u.w));
+                } else {
+                    u_out = make_uint4(0u, 0u, 0u, 0u);
+                }
+                *reinterpret_cast<uint4 *>(xp_out + (out_kb * R_pad + gm) * 16 + out_c) = u_out;
+            }
+        }
+        return;
     }
 
     if constexpr (std::is_same_v<TY, uint16_t>) {
@@ -470,38 +610,102 @@ __global__ void __launch_bounds__(128 * WM_WAVES, 2)
 
 template <typename TY, int BITS>
 void launch_packed(const uint16_t *x_packed, const View &w, TY *y, int64_t M, hipStream_t stream) {
-    auto go = [&](auto rm_c, auto p16_c) {
+    auto go_cfg = [&](auto rm_c, auto p16_c, auto tn_c, auto sw_c) {
         constexpr int RM = decltype(rm_c)::value;
         constexpr bool P16 = decltype(p16_c)::value;
-        constexpr int kPackBN = 64, kBM = RM * 16;
+        constexpr int TN = decltype(tn_c)::value;
+        constexpr int SW = decltype(sw_c)::value;
+        constexpr int kPackBN = 64 * TN, kBM = RM * 16;
         const int64_t R_pad = (M + 15) & ~int64_t(15);
         const int64_t col_blocks = (w.N + kPackBN - 1) / kPackBN;
         const bool full_m = (M % kBM == 0);
         const dim3 grid((unsigned)col_blocks, (unsigned)((M + kBM - 1) / kBM)), block(128);
-        if (full_m) {
-            switch (w.G) {
-                case 32: linear_wmma_packed_rm_kernel<TY, BITS, 32, RM, P16, 1, 1, true><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
-                case 64: linear_wmma_packed_rm_kernel<TY, BITS, 64, RM, P16, 1, 1, true><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
-                default: linear_wmma_packed_rm_kernel<TY, BITS, 128, RM, P16, 1, 1, true><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
+        if constexpr (TN == 1 && SW == 0) {
+            if (full_m) {
+                switch (w.G) {
+                    case 32: linear_wmma_packed_rm_kernel<TY, BITS, 32, RM, P16, 1, 1, true, 0><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
+                    case 64: linear_wmma_packed_rm_kernel<TY, BITS, 64, RM, P16, 1, 1, true, 0><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
+                    default: linear_wmma_packed_rm_kernel<TY, BITS, 128, RM, P16, 1, 1, true, 0><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
+                }
+            } else {
+                switch (w.G) {
+                    case 32: linear_wmma_packed_rm_kernel<TY, BITS, 32, RM, P16, 1, 1, false, 0><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
+                    case 64: linear_wmma_packed_rm_kernel<TY, BITS, 64, RM, P16, 1, 1, false, 0><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
+                    default: linear_wmma_packed_rm_kernel<TY, BITS, 128, RM, P16, 1, 1, false, 0><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
+                }
             }
         } else {
-            switch (w.G) {
-                case 32: linear_wmma_packed_rm_kernel<TY, BITS, 32, RM, P16, 1, 1, false><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
-                case 64: linear_wmma_packed_rm_kernel<TY, BITS, 64, RM, P16, 1, 1, false><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
-                default: linear_wmma_packed_rm_kernel<TY, BITS, 128, RM, P16, 1, 1, false><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K); break;
+            if (full_m) {
+                linear_wmma_packed_rm_kernel<TY, BITS, 64, RM, P16, TN, 1, true, SW><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K);
+            } else {
+                linear_wmma_packed_rm_kernel<TY, BITS, 64, RM, P16, TN, 1, false, SW><<<grid, block, 0, stream>>>(x_packed, w.q, w.scale, w.minv, y, M, R_pad, w.N, w.K);
             }
         }
     };
-    auto go_rm = [&](auto rm_c) {
-        if (w.layout == WeightLayout::Panel16) go(rm_c, std::true_type{});
-        else go(rm_c, std::false_type{});
-    };
     const int64_t col_blocks = (w.N + 63) / 64;
+    if constexpr (BITS == 8) {
+        if (w.layout == WeightLayout::Panel16 && w.G == 64 && M >= 1024) {
+            if (w.N <= 4096 && w.K >= 12288 && (w.N % 128) == 0) {
+                // Tall-K narrow-N (e.g. dense FFN W2: 8192x3072x18432): 64x128 tile beats 128x64 by ~9%.
+                go_cfg(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 2>{},
+                       std::integral_constant<int, 0>{});
+                return;
+            }
+            if (w.N >= 12288 && col_blocks >= 192) {
+                // Wide-N (e.g. QKV 12288, dense FFN W1 18432): 2D MALL panel swizzle beats linear by ~6-7%.
+                go_cfg(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{},
+                       std::integral_constant<int, 16>{});
+                return;
+            }
+        }
+    }
+    auto go_rm = [&](auto rm_c) {
+        if (w.layout == WeightLayout::Panel16)
+            go_cfg(rm_c, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
+        else
+            go_cfg(rm_c, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
+    };
     if (M <= 64 || col_blocks * ((M + 127) / 128) < 8 * (int64_t)device_mps()) {
         go_rm(std::integral_constant<int, 4>{});
     } else {
         go_rm(std::integral_constant<int, 8>{});
     }
+}
+
+template <int BITS>
+void linear_wmma_packed_relu2_pack(const char *fn, const uint16_t *x_packed_in, const View &w, uint16_t *x_packed_out,
+                                   int64_t M, float clamp_scale, hipStream_t stream) {
+    static_assert(BITS == 8, "Relu2Pack currently instantiated for Q8 Panel16 G64");
+    FAF_CHECK(x_packed_in != nullptr && x_packed_out != nullptr && w.q != nullptr && w.scale != nullptr &&
+                  w.minv != nullptr,
+              fn, ": null pointer");
+    FAF_CHECK(w.G == 64 && w.layout == WeightLayout::Panel16, fn, ": requires Panel16 G64");
+    FAF_CHECK(M >= 1 && M <= kMaxM && w.N >= 64 && (w.N % 64) == 0 && w.K >= kWmmaKC && (w.K % kWmmaKC) == 0, fn,
+              ": invalid shape");
+    FAF_CHECK(reinterpret_cast<uintptr_t>(w.q) % 16 == 0 && reinterpret_cast<uintptr_t>(x_packed_in) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(x_packed_out) % 16 == 0,
+              fn, ": pointers must be 16-byte aligned");
+    const int64_t R_pad = (M + 15) & ~int64_t(15);
+    const int64_t col_blocks = w.N / 64;
+    const dim3 grid((unsigned)col_blocks, (unsigned)((M + 127) / 128)), block(128);
+    const bool full_m = (M % 128 == 0);
+    const bool use_swz = (M >= 1024 && w.N >= 12288 && col_blocks >= 192);
+    if (use_swz) {
+        if (full_m)
+            linear_wmma_packed_rm_kernel<uint16_t, 8, 64, 8, true, 1, 1, true, 16, true><<<grid, block, 0, stream>>>(
+                x_packed_in, w.q, w.scale, w.minv, x_packed_out, M, R_pad, w.N, w.K, clamp_scale);
+        else
+            linear_wmma_packed_rm_kernel<uint16_t, 8, 64, 8, true, 1, 1, false, 16, true><<<grid, block, 0, stream>>>(
+                x_packed_in, w.q, w.scale, w.minv, x_packed_out, M, R_pad, w.N, w.K, clamp_scale);
+    } else {
+        if (full_m)
+            linear_wmma_packed_rm_kernel<uint16_t, 8, 64, 8, true, 1, 1, true, 0, true><<<grid, block, 0, stream>>>(
+                x_packed_in, w.q, w.scale, w.minv, x_packed_out, M, R_pad, w.N, w.K, clamp_scale);
+        else
+            linear_wmma_packed_rm_kernel<uint16_t, 8, 64, 8, true, 1, 1, false, 0, true><<<grid, block, 0, stream>>>(
+                x_packed_in, w.q, w.scale, w.minv, x_packed_out, M, R_pad, w.N, w.K, clamp_scale);
+    }
+    FAF_HIP_CHECK_LAUNCH(fn, " M=", M, " N=", w.N, " K=", w.K);
 }
 
 template <int BITS>

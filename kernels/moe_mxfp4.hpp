@@ -43,13 +43,13 @@ void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2
 void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp4DeviceView &w1, int64_t E,
                                                        const void *ws, size_t ws_bytes, int64_t M, int64_t A,
                                                        void *h, float clamp_scale, Act act, hipStream_t stream,
-                                                       void *x_grouped = nullptr);
+                                                       void *x_grouped = nullptr, int64_t h_ld = 0);
 
 // Prefill / multi-token grouped WMMA second projection & combine (partial must hold at least M * A * K_out floats).
 // Reads h in grouped slot order written by gather_clamped_relu2_grouped.
 void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
                                           const float *coef, const void *ws, size_t ws_bytes, float *partial,
                                           int64_t M, int64_t A, void *y, Act act, hipStream_t stream,
-                                          const float *norm_w = nullptr, float norm_eps = 1e-6f);
+                                          const float *norm_w = nullptr, float norm_eps = 1e-6f, int64_t h_ld = 0);
 
 }  // namespace faf::kernels
