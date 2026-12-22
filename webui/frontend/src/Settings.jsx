@@ -637,8 +637,8 @@ function Groups({ schema, group, changes, query, onPick }) {
         onChange={(e) => onPick(e.target.value)}
         sx={{ display: { xs: query ? 'none' : 'flex', lg: 'none' } }}
       >
-        {schema.groups.map((g, i) => (
-          <MenuItem key={g.title} value={i} sx={{ whiteSpace: 'normal' }}>
+        {schema.groups.map((g) => (
+          <MenuItem key={g.title} value={g.title} sx={{ whiteSpace: 'normal' }}>
             {shortTitle(g.title)}
             {changedIn(g) > 0 && ` (${changedIn(g)} changed)`}
           </MenuItem>
@@ -650,13 +650,13 @@ function Groups({ schema, group, changes, query, onPick }) {
         aria-label="Option groups"
         sx={{ display: { xs: 'none', lg: 'flex' }, flexDirection: 'column', gap: '2px', position: 'sticky', top: 16, alignSelf: 'start' }}
       >
-        {schema.groups.map((g, i) => {
-          const selected = !query && i === group;
+        {schema.groups.map((g) => {
+          const selected = !query && g.title === group;
           return (
             <ButtonBase
               key={g.title}
               aria-current={selected ? 'true' : undefined}
-              onClick={() => onPick(i)}
+              onClick={() => onPick(g.title)}
               sx={{
                 justifyContent: 'space-between',
                 gap: 1,
@@ -847,14 +847,15 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
           .filter((g) => g.options.length)
       : schema.groups;
   const visibleSchema = schema ? { ...schema, groups: visibleGroups } : schema;
-  const effGroup = group < visibleGroups.length ? group : 0;
+  const activeGroup = visibleGroups.find((g) => g.title === group) || visibleGroups[0];
+  const effGroup = activeGroup ? activeGroup.title : '';
   const sections = !visibleSchema
     ? []
     : needle
       ? visibleGroups
           .map((g) => ({ ...g, options: g.options.filter((o) => `${o.name} ${o.help}`.toLowerCase().includes(needle)) }))
           .filter((g) => g.options.length)
-      : [visibleGroups[effGroup]].filter(Boolean);
+      : [activeGroup].filter(Boolean);
 
   return (
     <Box sx={{ display: visible ? 'flex' : 'none', flexDirection: 'column', flex: 1 }}>
@@ -932,9 +933,9 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
             group={effGroup}
             changes={changes}
             query={needle}
-            onPick={(i) => {
+            onPick={(title) => {
               setQuery('');
-              setGroup(i);
+              setGroup(title);
             }}
           />
           <Box sx={{ minWidth: 0 }}>
@@ -1067,7 +1068,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
   const [schema, setSchema] = useState(null);
   const [schemaError, setSchemaError] = useState(null);
   const [paths, setPaths] = useState({});
-  const [group, setGroup] = useState(0);
+  const [group, setGroup] = useState('');
   const [query, setQuery] = useState('');
   const [visited, setVisited] = useState([]);
   const [dirty, setDirty] = useState({});
