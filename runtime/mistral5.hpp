@@ -317,7 +317,8 @@ public:
         int64_t n_valid;
     };
 
-    // Runs occupy contiguous rows in request order. Resolve every member before starting the next verify.
+    // Runs occupy contiguous rows in request order. Resolve each sequence before reusing it
+    // for an ordinary forward, and every member before starting the next verify.
     std::vector<float> forward_batch_verify(std::span<const BatchRun> runs);
     void keep_verify_batch(std::span<const KeepRun> runs);
     std::vector<MtpTop2> forward_mtp_top2_batch(std::span<const MtpDraftRun> runs);
@@ -358,7 +359,7 @@ private:
         hipStream_t copy_stream = nullptr;
         DeviceBuffer<uint8_t> last_h;
         DeviceBuffer<uint8_t> mtp_chain_h;
-        DeviceBuffer<uint8_t> verify_prev_h;
+        DeviceBuffer<uint8_t> verify_next_h;
         bool verify_pending = false;
         int64_t verify_pos0 = 0;
         int64_t verify_row = 0;  // Base in the packed GDP, KV8 and hidden-state rollback buffers.
@@ -438,7 +439,8 @@ private:
     // GPU candidate & MTP pick reduction buffers
     bool want_cands_ = false;
     bool want_shortlist_ = false;
-    int64_t last_T_ = 0, last_n_logits_ = 0;  // the last forward's rows (last_full_logits)
+    const uint8_t *last_lm_in_ = nullptr;  // First projected row in x_buf_ or verify_h_post_ for exact fallback.
+    int64_t last_n_logits_ = 0;
     int64_t cand_n_valid_ = 0;
     const uint32_t *mask_bits_host_ = nullptr;
     int64_t mask_rows_ = 0, mask_words_ = 0;
