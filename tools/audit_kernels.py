@@ -1,27 +1,36 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import subprocess
 import os
 import sys
 import re
 import tempfile
 
-def audit_binary(bin_path, max_spills=None):
-    if not os.path.exists(bin_path):
-        print(f"ERROR: binary not found: {bin_path}")
-        sys.exit(1)
+def read_fatbin(bin_path):
+    # Without an explicit output file llvm-objcopy rewrites the input executable.
+    with tempfile.TemporaryDirectory() as scratch:
+        fatbin_path = os.path.join(scratch, "fatbin.bin")
+        cmd = ["llvm-objcopy", f"--dump-section=.hip_fatbin={fatbin_path}", bin_path,
+               os.path.join(scratch, "copy")]
+        subprocess.run(cmd, check=True)
+        with open(fatbin_path, "rb") as f:
+            return f.read()
 
+
+def audit_binary(bin_path, max_spills=None, same_fatbin_as=None):
     print(f"Auditing kernels in: {bin_path}")
     with tempfile.TemporaryDirectory() as tmpdir:
-        fatbin_path = os.path.join(tmpdir, "fatbin.bin")
-        cmd_objcopy = ["llvm-objcopy", f"--dump-section=.hip_fatbin={fatbin_path}", bin_path]
-        res = subprocess.run(cmd_objcopy, capture_output=True)
-        if res.returncode != 0 or not os.path.exists(fatbin_path):
-            print(f"Failed to dump .hip_fatbin: {res.stderr.decode('utf-8', errors='ignore')}")
-            sys.exit(1)
-
-        with open(fatbin_path, "rb") as f:
-            data = f.read()
+        data = read_fatbin(bin_path)
+        if same_fatbin_as is not None:
+            if os.path.samefile(bin_path, same_fatbin_as):
+                sys.exit("FAIL: candidate and baseline refer to the same file")
+            reference = read_fatbin(same_fatbin_as)
+            print(f".hip_fatbin SHA-256: {hashlib.sha256(data).hexdigest()}")
+            if data != reference:
+                sys.exit(f"FAIL: .hip_fatbin differs from {same_fatbin_as} "
+                         f"({hashlib.sha256(reference).hexdigest()})")
+            print(f"Identical .hip_fatbin ({len(data)} bytes) to {same_fatbin_as}")
 
         magic = b"__CLANG_OFFLOAD_BUNDLE__"
         offsets = []
@@ -32,6 +41,8 @@ def audit_binary(bin_path, max_spills=None):
                 break
             offsets.append(pos)
             idx = pos + len(magic)
+        if not offsets:
+            sys.exit("FAIL: no Clang offload bundles in .hip_fatbin")
         offsets.append(len(data))
 
         all_kernels = {}
@@ -49,32 +60,28 @@ def audit_binary(bin_path, max_spills=None):
                 "clang-offload-bundler",
                 "--type=o",
                 "--unbundle",
-                f"--inputs={b_path}",
+                f"--input={b_path}",
                 "--targets=hip-amdgcn-amd-amdhsa--gfx1151",
-                f"--outputs={dev_path}"
+                f"--output={dev_path}"
             ]
-            res = subprocess.run(cmd_unbundle, capture_output=True)
-            if res.returncode != 0 or not os.path.exists(dev_path):
-                continue
+            subprocess.run(cmd_unbundle, check=True)
 
             cmd_readelf = ["llvm-readelf", "--notes", dev_path]
-            try:
-                out = subprocess.check_output(cmd_readelf).decode("utf-8", errors="ignore")
-            except Exception as e:
-                continue
-
-            kernels = out.split("  - .args:")
+            out = subprocess.check_output(cmd_readelf, text=True)
+            kernels = re.split(r"^  - (?=\.)", out, flags=re.MULTILINE)[1:]
+            if not kernels:
+                sys.exit(f"FAIL: no gfx1151 kernel metadata in bundle {i}")
             for k in kernels:
-                m_name = re.search(r"\.name:\s+([^\n]+)", k)
-                if not m_name:
-                    continue
-                name = m_name.group(1).strip()
+                m_name = re.search(r"^(?:    )?\.name:[ \t]+([^\n]+)", k, flags=re.MULTILINE)
                 vgpr = re.search(r"\.vgpr_count:\s+(\d+)", k)
                 spill = re.search(r"\.vgpr_spill_count:\s+(\d+)", k)
                 priv = re.search(r"\.private_segment_fixed_size:\s+(\d+)", k)
-                v = int(vgpr.group(1)) if vgpr else 0
-                s = int(spill.group(1)) if spill else 0
-                p = int(priv.group(1)) if priv else 0
+                if not (m_name and vgpr and priv):
+                    sys.exit(f"FAIL: incomplete gfx1151 kernel metadata in bundle {i}")
+                name = m_name.group(1).strip()
+                v = int(vgpr.group(1))
+                s = int(spill.group(1)) if spill else "n/a"
+                p = int(priv.group(1))
                 total_kernels += 1
 
                 cat = "other"
@@ -125,5 +132,11 @@ if __name__ == "__main__":
                         help="Path to ELF binary containing .hip_fatbin")
     parser.add_argument("--max-spills", type=int, default=None,
                         help="Fail with exit code 1 if spilled kernel count exceeds this threshold")
+    parser.add_argument("--same-fatbin-as", metavar="BASELINE",
+                        help="Require identical .hip_fatbin bytes for host-only changes. "
+                             "This does not verify kernel inputs, launches or outputs.")
     args = parser.parse_args()
-    audit_binary(args.binary, max_spills=args.max_spills)
+    try:
+        audit_binary(args.binary, max_spills=args.max_spills, same_fatbin_as=args.same_fatbin_as)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"FAIL: {exc}")
