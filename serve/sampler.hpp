@@ -7,6 +7,7 @@
 // padding row must never be sampled.
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <random>
 #include <unordered_map>
@@ -22,6 +23,7 @@ struct SamplingParams {
     double presence_penalty = 0.0;    // [-2, 2]
     double frequency_penalty = 0.0;   // [-2, 2]
     double repetition_penalty = 1.0;  // (0, 2], 1.0 = off
+    int64_t penalty_last_n = 0;       // [0, 1048576], 0 = all generated tokens
     double min_p = 0.0;               // [0, 1], 0.0 = off
     bool has_penalties() const {
         return presence_penalty != 0.0 || frequency_penalty != 0.0 || repetition_penalty != 1.0;
@@ -193,6 +195,7 @@ private:
     std::vector<std::pair<float, int32_t>> cand_;
     std::vector<float> pen_buf_;
     std::unordered_map<int32_t, int32_t> gen_counts_;
+    std::deque<int32_t> pen_window_;
     TokenLogprob compute_logprob_impl(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k,
                                      std::vector<float> &scratch) const;
     const float *penalized_row(const float *logits, std::vector<float> &scratch) const;

@@ -176,6 +176,7 @@ void add_sampling(std::vector<LogField> &d, const SamplingParams &s, bool seeded
     if (s.presence_penalty != 0.0) d.push_back(log_num("presence_penalty", s.presence_penalty, -1));
     if (s.frequency_penalty != 0.0) d.push_back(log_num("frequency_penalty", s.frequency_penalty, -1));
     if (s.repetition_penalty != 1.0) d.push_back(log_num("repetition_penalty", s.repetition_penalty, -1));
+    if (s.has_penalties() && s.penalty_last_n > 0) d.push_back(log_int("penalty_last_n", (long long)s.penalty_last_n));
     if (seeded) d.push_back(log_uint("seed", (unsigned long long)s.seed));
     std::string names;
     for (const std::string &a : asked) names += (names.empty() ? "" : ",") + a;

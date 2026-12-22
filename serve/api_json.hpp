@@ -144,6 +144,12 @@ inline void parse_sampling_params(const json::Value &body, SamplingParams &s, bo
         if (!(std::isfinite(s.repetition_penalty) && s.repetition_penalty > 0.0 && s.repetition_penalty <= 2.0))
             bad_req("repetition_penalty", "'repetition_penalty' must be in (0, 2]");
     }
+    if (const json::Value *v = find_field(body, "penalty_last_n")) {
+        const int64_t n = get_int(*v, "penalty_last_n");
+        if (n < 0 || n > (1 << 20)) bad_req("penalty_last_n", "'penalty_last_n' must be in [0, 1048576]");
+        s.penalty_last_n = n;
+        asked("penalty_last_n");
+    }
 }
 
 inline vision::ParsedImage extract_image_data_url(const json::Value &part, const std::string &path,

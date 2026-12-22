@@ -647,7 +647,51 @@ int main() {
         s_tiny.observe(5);
         const int32_t tok_tiny = s_tiny.sample(full);
         FAF_CHECK(tok_tiny >= 0 && tok_tiny < 32, "tiny repetition_penalty must not crash or produce NaN");
-        std::printf("%-28s ok\n", "penalties (full + clamp)");
+
+        // Sliding window penalty_last_n: eviction, frequency decrement, invalid-id ignore, and reset_history().
+        {
+            SamplingParams sw;
+            sw.temperature = 0.0;
+            sw.presence_penalty = 1.0;
+            sw.penalty_last_n = 2;
+            Sampler sw_s(sw, 16);
+            std::vector<float> l(16, -10.0f);
+            l[1] = 5.0f;
+            l[2] = 4.5f;
+            l[3] = 4.5f;
+            sw_s.observe(1);   // window: [1] -> l[1]=4.0 < 4.5
+            sw_s.observe(-1);  // out-of-vocab ignored
+            sw_s.observe(16);  // out-of-vocab ignored
+            FAF_CHECK(sw_s.sample(l) == 2, "window [1]: token 1 must be penalized below 2");
+            sw_s.observe(2);   // window: [1, 2] -> l[1]=4.0, l[2]=3.5, l[3]=4.5
+            FAF_CHECK(sw_s.sample(l) == 3, "window [1, 2]: token 3 must win");
+            sw_s.observe(3);   // window: [2, 3] -> token 1 evicted (l[1]=5.0 again)
+            FAF_CHECK(sw_s.sample(l) == 1, "window [2, 3]: evicted token 1 must be unpenalized");
+
+            // Frequency count decrements accurately instead of erasing on partial eviction.
+            SamplingParams sf;
+            sf.temperature = 0.0;
+            sf.frequency_penalty = 1.0;
+            sf.penalty_last_n = 3;
+            Sampler sf_s(sf, 16);
+            std::vector<float> lf(16, -10.0f);
+            lf[1] = 5.0f;
+            lf[2] = 4.5f;
+            sf_s.observe(1);
+            sf_s.observe(1);
+            sf_s.observe(3);   // window: [1, 1, 3] -> count(1)=2 => 5-2=3 < 4.5
+            FAF_CHECK(sf_s.sample(lf) == 2, "freq window [1,1,3]: count(1)=2 demotes 1 below 2");
+            sf_s.observe(4);   // window: [1, 3, 4] -> count(1)=1 => 5-1=4 < 4.5
+            FAF_CHECK(sf_s.sample(lf) == 2, "freq window [1,3,4]: count(1)=1 still demotes 1 below 2");
+            sf_s.observe(5);   // window: [3, 4, 5] -> count(1)=0 => 5 > 4.5
+            FAF_CHECK(sf_s.sample(lf) == 1, "freq window [3,4,5]: count(1)=0 restores 1");
+
+            sf_s.reset_history();
+            FAF_CHECK(sf_s.sample(lf) == 1, "reset_history must clear counts and window");
+            sf_s.observe(1);
+            FAF_CHECK(sf_s.sample(lf) == 2, "after reset_history, window starts empty");
+        }
+        std::printf("%-28s ok\n", "penalties (full + clamp + win)");
     }
     // 16. min_p filtering on top_k > 0, top_k == 0 (sample_all), and verify_leviathan.
     {
@@ -837,6 +881,34 @@ int main() {
         FAF_CHECK(faf::shortlist_covers(sp_k, fv.data(), fid.data(), kCap, kNV), "top_k 40 is covered");
         sp_k.top_k = 0, sp_k.top_p = 0.9;
         FAF_CHECK(!faf::shortlist_covers(sp_k, fv.data(), fid.data(), kCap, kNV), "top_p alone is never covered");
+
+        // Non-encouraging penalties keep shortlist active at T > 0; encouraging penalties and T == 0 fall back.
+        {
+            SamplingParams sp_pen = sp;
+            sp_pen.presence_penalty = 0.5;
+            sp_pen.frequency_penalty = 0.25;
+            sp_pen.repetition_penalty = 1.1;
+            sp_pen.penalty_last_n = 256;
+            Sampler s_pen(sp_pen, kNV);
+            FAF_CHECK(s_pen.shortlist_may_cover(), "non-encouraging penalties at T>0 keep shortlist active");
+            FAF_CHECK(s_pen.shortlist_covers(sl.cand_v.data(), sl.cand_id.data(), kCap),
+                      "non-encouraging penalties shortlist_covers must accept peaked row");
+            s_pen.observe(best3[0]);
+            FAF_CHECK(s_pen.shortlist_covers(sl.cand_v.data(), sl.cand_id.data(), kCap),
+                      "post-penalty shortlist_covers must accept peaked row");
+
+            for (void (*mut)(SamplingParams &) : {
+                     +[](SamplingParams &p) { p.presence_penalty = -0.1; },
+                     +[](SamplingParams &p) { p.frequency_penalty = -0.1; },
+                     +[](SamplingParams &p) { p.repetition_penalty = 0.9; },
+                     +[](SamplingParams &p) { p.temperature = 0.0; },
+                 }) {
+                SamplingParams bad = sp_pen;
+                mut(bad);
+                Sampler s_bad(bad, kNV);
+                FAF_CHECK(!s_bad.shortlist_may_cover(), "encouraging penalty or T==0 must disable shortlist");
+            }
+        }
         std::printf("%-28s ok\n", "shortlist_covers rules");
     }
     // 17. Sampler::compute_logprob exactness + penalties interaction.
@@ -943,12 +1015,13 @@ int main() {
                     "completions logprobs=0 must stay enabled");
 
         const auto resp_body = faf::json::Value::parse(
-            R"({"input":"hi","min_p":0.1,"presence_penalty":0.5,"frequency_penalty":0.25,"repetition_penalty":1.1})");
+            R"({"input":"hi","min_p":0.1,"presence_penalty":0.5,"frequency_penalty":0.25,"repetition_penalty":1.1,"penalty_last_n":256})");
         const faf::ResponsesRequest rr = faf::parse_responses_request(resp_body, def);
         FAF_CHECK(std::abs(rr.sampling.min_p - 0.1) < 1e-9 &&
                         std::abs(rr.sampling.presence_penalty - 0.5) < 1e-9 &&
                         std::abs(rr.sampling.frequency_penalty - 0.25) < 1e-9 &&
-                        std::abs(rr.sampling.repetition_penalty - 1.1) < 1e-9,
+                        std::abs(rr.sampling.repetition_penalty - 1.1) < 1e-9 &&
+                        rr.sampling.penalty_last_n == 256,
                     "parse_responses_request sampling parity");
 
         const auto expect_400 = [&](const char *js) {
@@ -963,7 +1036,21 @@ int main() {
         expect_400(R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":5})");
         expect_400(R"({"messages":[{"role":"user","content":"hi"}],"n":17})");
         expect_400(R"({"messages":[{"role":"user","content":"hi"}],"min_p":1.5})");
+        expect_400(R"({"messages":[{"role":"user","content":"hi"}],"penalty_last_n":-1})");
+        expect_400(R"({"messages":[{"role":"user","content":"hi"}],"penalty_last_n":1048577})");
         expect_400(R"({"messages":[{"role":"user","content":"hi"}],"tool_choice":"required"})");
+
+        const auto chat_pen = faf::parse_chat_request(
+            faf::json::Value::parse(R"({"messages":[{"role":"user","content":"hi"}],"penalty_last_n":512})"), def);
+        FAF_CHECK(chat_pen.sampling.penalty_last_n == 512, "parse_chat_request penalty_last_n");
+        bool resp_bad_pln = false;
+        try {
+            (void)faf::parse_responses_request(
+                faf::json::Value::parse(R"({"input":"hi","penalty_last_n":-1})"), def);
+        } catch (const faf::ApiError &e) {
+            resp_bad_pln = (e.status == 400);
+        }
+        FAF_CHECK(resp_bad_pln, "responses negative penalty_last_n must throw 400");
 
         // tool_choice required / named / parallel_tool_calls + "none" tool name sentinel collision
         const auto tc_req = faf::parse_chat_request(

@@ -299,6 +299,56 @@ void test_literal_tags_auto() {
     std::printf("  [PASS] test_literal_tags_auto\n");
 }
 
+void test_penalty_options() {
+    TempDir dir("pen");
+    ServerSettings def(faf_server_options("/tmp/models"));
+    def.load({});
+    FAF_CHECK(def.number("presence-penalty") == 0.0, "presence-penalty must default to 0");
+    FAF_CHECK(def.number("frequency-penalty") == 0.0, "frequency-penalty must default to 0");
+    FAF_CHECK(def.number("repetition-penalty") == 1.0, "repetition-penalty must default to 1");
+    FAF_CHECK(def.integer("penalty-last-n") == 0, "penalty-last-n must default to 0");
+
+    const std::string conf = dir.path + "/pen.conf";
+    write_file_str(conf,
+                   "presence-penalty = 0.5\n"
+                   "frequency-penalty = 0.25\n"
+                   "repetition-penalty = 1.1\n"
+                   "penalty-last-n = 512\n");
+    ServerSettings s(faf_server_options("/tmp/models"));
+    s.load({"--config", conf});
+    FAF_CHECK(s.number("presence-penalty") == 0.5, "presence-penalty from file");
+    FAF_CHECK(s.number("frequency-penalty") == 0.25, "frequency-penalty from file");
+    FAF_CHECK(s.number("repetition-penalty") == 1.1, "repetition-penalty from file");
+    FAF_CHECK(s.integer("penalty-last-n") == 512, "penalty-last-n from file");
+
+    ServerSettings cli(faf_server_options("/tmp/models"));
+    cli.load({"--config", conf, "--penalty-last-n", "0", "--repetition-penalty", "1"});
+    FAF_CHECK(cli.integer("penalty-last-n") == 0 && cli.number("repetition-penalty") == 1.0,
+              "CLI flags must override penalty config values");
+
+    const auto refused = [&](const std::string &body) {
+        write_file_str(conf, body);
+        ServerSettings bad(faf_server_options("/tmp/models"));
+        try {
+            bad.load({"--config", conf});
+            (void)bad.number("presence-penalty");
+            (void)bad.number("frequency-penalty");
+            (void)bad.number("repetition-penalty");
+            (void)bad.integer("penalty-last-n");
+        } catch (const std::exception &) {
+            return true;
+        }
+        return false;
+    };
+    FAF_CHECK(refused("presence-penalty = 3\n"), "presence-penalty = 3 must be refused");
+    FAF_CHECK(refused("frequency-penalty = -2.5\n"), "frequency-penalty = -2.5 must be refused");
+    FAF_CHECK(refused("repetition-penalty = 0\n"), "repetition-penalty = 0 must be refused");
+    FAF_CHECK(refused("repetition-penalty = 2.5\n"), "repetition-penalty = 2.5 must be refused");
+    FAF_CHECK(refused("penalty-last-n = -1\n"), "penalty-last-n = -1 must be refused");
+    FAF_CHECK(refused("penalty-last-n = 2000000\n"), "penalty-last-n = 2000000 must be refused");
+    std::printf("  [PASS] test_penalty_options\n");
+}
+
 int main() {
     std::printf("Running server config tests...\n");
     test_multi_config_merge_and_precedence();
@@ -308,6 +358,7 @@ int main() {
     test_secret_options();
     test_tilde_path_expansion();
     test_literal_tags_auto();
+    test_penalty_options();
     std::printf("All server config tests passed!\n");
     return 0;
 }

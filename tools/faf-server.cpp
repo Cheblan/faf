@@ -112,7 +112,8 @@ constexpr ModelSampling kQwenSampling{0.6, 0.95, 20, 0.0};
 constexpr ModelSampling kMistral5Sampling{0.6, 1.0, 0, 0.005};
 
 // Sampling defaults (what a request that omits a field gets): the configuration's --temperature / --top-p / --top-k /
-// --min-p where set (a file or a flag), the model's own recommendation where left at the built-in default.
+// --min-p where set (a file or a flag), the model's own recommendation where left at the built-in default; penalties
+// default to off (0 / 0 / 1) and whole-response window (0).
 SamplingParams sampling_defaults(const ServerSettings &s, const ModelSampling &m) {
     const auto given = [&](const char *k) { return s.setting(k).source != "default"; };
     SamplingParams p;
@@ -120,8 +121,20 @@ SamplingParams sampling_defaults(const ServerSettings &s, const ModelSampling &m
     p.top_k = given("top-k") ? s.integer("top-k") : m.top_k;
     p.top_p = given("top-p") ? s.number("top-p") : m.top_p;
     p.min_p = given("min-p") ? s.number("min-p") : m.min_p;
-    slog(LogLevel::Info, "startup: sampling defaults temperature=%g top_p=%g top_k=%lld min_p=%g", p.temperature,
-         p.top_p, (long long)p.top_k, p.min_p);
+    p.presence_penalty = s.number("presence-penalty");
+    p.frequency_penalty = s.number("frequency-penalty");
+    p.repetition_penalty = s.number("repetition-penalty");
+    p.penalty_last_n = s.integer("penalty-last-n");
+    if (p.has_penalties()) {
+        slog(LogLevel::Info,
+             "startup: sampling defaults temperature=%g top_p=%g top_k=%lld min_p=%g presence_penalty=%g "
+             "frequency_penalty=%g repetition_penalty=%g penalty_last_n=%lld",
+             p.temperature, p.top_p, (long long)p.top_k, p.min_p, p.presence_penalty, p.frequency_penalty,
+             p.repetition_penalty, (long long)p.penalty_last_n);
+    } else {
+        slog(LogLevel::Info, "startup: sampling defaults temperature=%g top_p=%g top_k=%lld min_p=%g", p.temperature,
+             p.top_p, (long long)p.top_k, p.min_p);
+    }
     return p;
 }
 
