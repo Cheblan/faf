@@ -24,6 +24,24 @@ __device__ __forceinline__ int faf_uniform_i32(int v) {
 #endif
 }
 
+__device__ __forceinline__ float faf_load_f32_nt(const float *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ float4 faf_load_f4_nt(const float *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    typedef float faf_f32x4 __attribute__((ext_vector_type(4)));
+    const faf_f32x4 vec = __builtin_nontemporal_load(reinterpret_cast<const faf_f32x4 *>(p));
+    return make_float4(vec[0], vec[1], vec[2], vec[3]);
+#else
+    return *reinterpret_cast<const float4 *>(p);
+#endif
+}
+
 __device__ __forceinline__ void faf_store_f32_nt(float *p, float v) {
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_nontemporal_store(v, p);
