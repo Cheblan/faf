@@ -161,20 +161,55 @@ template <> struct QuantTraits<8> {
 
     struct HighBits {};
 
-    template <int G, bool P16>
+    static constexpr int kStreamBufW3 = 0x31004000;
+
+    __device__ static inline uint4 load_b128_slc(const uint8_t *base, uint64_t byte_off) {
+        const uint8_t *p = base + (byte_off & ~0x7fffffffULL);
+        auto rs = __builtin_amdgcn_make_buffer_rsrc(const_cast<void *>(static_cast<const void *>(p)), short(0),
+                                                    int(0x7fffffffu), kStreamBufW3);
+        auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, static_cast<uint32_t>(byte_off & 0x7fffffffULL), 0u,
+                                                       4 /* SLC */);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    }
+
+    __device__ static inline uint16_t load_u16_slc(const uint16_t *base, uint64_t idx) {
+        const uint64_t bo = idx * 2;
+        const uint8_t *p = reinterpret_cast<const uint8_t *>(base) + (bo & ~0x7fffffffULL);
+        auto rs = __builtin_amdgcn_make_buffer_rsrc(const_cast<void *>(static_cast<const void *>(p)), short(0),
+                                                    int(0x7fffffffu), kStreamBufW3);
+        return __builtin_amdgcn_raw_buffer_load_b16(rs, static_cast<uint32_t>(bo & 0x7fffffffULL), 0u, 4 /* SLC */);
+    }
+
+    template <int G, bool P16, bool StreamMall = false>
     __device__ static inline void load_w(const uint8_t *q, const uint16_t *scale, const uint16_t *minv, int64_t n,
                                          int64_t K, int64_t k, uint4 &lo, HighBits &, float &s, float &mn) {
         const int64_t c = k / kChunk, groups = K / G;
         if constexpr (P16) {
             const int64_t p = n / 16, rr = n & 15, chunks = K / kChunk;
-            const uint8_t *tp = q + (p * chunks + c) * 256;
-            lo = reinterpret_cast<const uint4 *>(tp)[rr];
-            s = bf16_bits_to_f32(scale[(p * groups + k / G) * 16 + rr]);
-            mn = bf16_bits_to_f32(minv[(p * groups + k / G) * 16 + rr]);
+            const uint64_t qoff = static_cast<uint64_t>(p * chunks + c) * 256 + static_cast<uint64_t>(rr) * 16;
+            const uint64_t soff = static_cast<uint64_t>(p * groups + k / G) * 16 + static_cast<uint64_t>(rr);
+            if constexpr (StreamMall) {
+                lo = load_b128_slc(q, qoff);
+                s = bf16_bits_to_f32(load_u16_slc(scale, soff));
+                mn = bf16_bits_to_f32(load_u16_slc(minv, soff));
+            } else {
+                const uint8_t *tp = q + (p * chunks + c) * 256;
+                lo = reinterpret_cast<const uint4 *>(tp)[rr];
+                s = bf16_bits_to_f32(scale[soff]);
+                mn = bf16_bits_to_f32(minv[soff]);
+            }
         } else {
-            lo = reinterpret_cast<const uint4 *>(q + n * K)[c];
-            s = bf16_bits_to_f32(scale[n * groups + k / G]);
-            mn = bf16_bits_to_f32(minv[n * groups + k / G]);
+            const uint64_t qoff = static_cast<uint64_t>(n) * static_cast<uint64_t>(K) + static_cast<uint64_t>(c) * 16;
+            const uint64_t soff = static_cast<uint64_t>(n) * static_cast<uint64_t>(groups) + static_cast<uint64_t>(k / G);
+            if constexpr (StreamMall) {
+                lo = load_b128_slc(q, qoff);
+                s = bf16_bits_to_f32(load_u16_slc(scale, soff));
+                mn = bf16_bits_to_f32(load_u16_slc(minv, soff));
+            } else {
+                lo = reinterpret_cast<const uint4 *>(q + n * K)[c];
+                s = bf16_bits_to_f32(scale[soff]);
+                mn = bf16_bits_to_f32(minv[soff]);
+            }
         }
     }
 
@@ -189,7 +224,7 @@ template <> struct QuantTraits<8> {
     }
 };
 
-template <int Bits, typename TX, typename TY, int G, int MR, bool P16 = false>
+template <int Bits, typename TX, typename TY, int G, int MR, bool P16 = false, bool StreamMall = false>
 __global__ void __launch_bounds__(kDenseQThreads)
     linear_q_dense_kernel(const TX *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, TY *y, int64_t M,
                           int64_t N, int64_t K, int KS) {
@@ -335,7 +370,11 @@ __global__ void __launch_bounds__(kDenseQThreads)
                         uint4 lo;
                         typename Traits::HighBits hb;
                         float s, mn;
-                        Traits::template load_w<G, P16>(q, scale, minv, n, K, k, lo, hb, s, mn);
+                        if constexpr (Bits == 8 && StreamMall) {
+                            Traits::template load_w<G, P16, true>(q, scale, minv, n, K, k, lo, hb, s, mn);
+                        } else {
+                            Traits::template load_w<G, P16>(q, scale, minv, n, K, k, lo, hb, s, mn);
+                        }
                         const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
                         uint32_t cp[kChunk / 2];
 #pragma unroll
@@ -369,7 +408,11 @@ __global__ void __launch_bounds__(kDenseQThreads)
                         uint4 lo;
                         typename Traits::HighBits hb;
                         float s, mn;
-                        Traits::template load_w<G, P16>(q, scale, minv, n, K, k, lo, hb, s, mn);
+                        if constexpr (Bits == 8 && StreamMall) {
+                            Traits::template load_w<G, P16, true>(q, scale, minv, n, K, k, lo, hb, s, mn);
+                        } else {
+                            Traits::template load_w<G, P16>(q, scale, minv, n, K, k, lo, hb, s, mn);
+                        }
                         const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
                         uint32_t cp[kChunk / 2];
 #pragma unroll
@@ -591,17 +634,30 @@ void linear_q_launch_mr(const char *fn, const TX *x, const DeviceView &w, TY *y,
     const int64_t rows_per_block = waves / KS;
     const dim3 grid((unsigned)((w.N + rows_per_block - 1) / rows_per_block), (unsigned)((M + MR - 1) / MR)),
         block(kDenseQThreads);
-    auto go = [&](auto p16_c) {
+    // Stream single-pass Q8 matrices strictly larger than the 32 MiB MALL (e.g. lm_head) with SLC (4) so they never
+    // evict hot activations/KV while preserving L2 reuse of scale/minv groups (0-ULP bit-identical).
+    const bool stream_mall = (Bits == 8) && std::is_same_v<TX, uint16_t> &&
+                             (static_cast<size_t>(w.N) * static_cast<size_t>(w.K) > (32ull << 20));
+    auto go = [&](auto p16_c, auto stream_c) {
         constexpr bool P16 = decltype(p16_c)::value;
+        constexpr bool SM = decltype(stream_c)::value;
         switch (w.G) {
-            case 32: linear_q_dense_kernel<Bits, TX, TY, 32, MR, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
-            case 64: linear_q_dense_kernel<Bits, TX, TY, 64, MR, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
-            case 128: linear_q_dense_kernel<Bits, TX, TY, 128, MR, P16><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
+            case 32: linear_q_dense_kernel<Bits, TX, TY, 32, MR, P16, SM><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
+            case 64: linear_q_dense_kernel<Bits, TX, TY, 64, MR, P16, SM><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
+            case 128: linear_q_dense_kernel<Bits, TX, TY, 128, MR, P16, SM><<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS); break;
             default: FAF_FAIL(fn, ": group size ", w.G, " unsupported (32, 64 or 128)");
         }
     };
-    if (w.layout == WeightLayout::Panel16) go(std::true_type{});
-    else go(std::false_type{});
+    auto go_p16 = [&](auto p16_c) {
+        if constexpr (Bits == 8 && std::is_same_v<TX, uint16_t>) {
+            if (stream_mall) go(p16_c, std::true_type{});
+            else go(p16_c, std::false_type{});
+        } else {
+            go(p16_c, std::false_type{});
+        }
+    };
+    if (w.layout == WeightLayout::Panel16) go_p16(std::true_type{});
+    else go_p16(std::false_type{});
 }
 
 template <int Bits, typename TX, typename TY, typename DeviceView>

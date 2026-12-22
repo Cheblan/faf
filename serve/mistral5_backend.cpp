@@ -442,8 +442,11 @@ std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun
         }
         std::vector<LogitRows> out;
         out.reserve(runs.size());
+        std::vector<int64_t> run_at;
+        run_at.reserve(runs.size());
         int64_t at = 0;
         for (const auto &r : runs) {
+            run_at.push_back(at);
             auto &l = out.emplace_back();
             l.rows = static_cast<int64_t>(r.ids.size());
             l.row = logits_row();
@@ -456,6 +459,40 @@ std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun
                 if (r.masks) apply_masks(l, *r.masks);
             }
             at += l.rows;
+        }
+        // Coalesce guaranteed-reached row 0 fallbacks across slots into a single full Q8 lm_head pass (weight-bandwidth
+        // bound: M=4 costs ~0.4% more than M=1, vs k * 3.6 ms). Tail rows j > 0 stay lazy.
+        if (cands && full.empty()) {
+            std::vector<size_t> bad0;
+            for (size_t i = 0; i < out.size(); ++i) {
+                if (out[i].cands > 0 && !out[i].row_uncovered.empty() && out[i].row_uncovered[0] != 0 &&
+                    out[i].fallback_row) {
+                    bad0.push_back(i);
+                }
+            }
+            if (bad0.size() >= 2) {
+                int64_t lo = run_at[bad0.front()], hi = lo;
+                for (size_t i : bad0) {
+                    lo = std::min(lo, run_at[i]);
+                    hi = std::max(hi, run_at[i]);
+                }
+                const int64_t row_w = logits_row();
+                const std::vector<float> slice = session_->last_full_logits_slice(lo, hi - lo + 1);
+                for (size_t i : bad0) {
+                    auto pre = std::make_shared<LogitRows>();
+                    pre->rows = 1;
+                    pre->row = row_w;
+                    const int64_t off = (run_at[i] - lo) * row_w;
+                    pre->full.assign(slice.begin() + off, slice.begin() + off + row_w);
+                    if (runs[i].masks) apply_masks(*pre, runs[i].masks->slice_row(0));
+                    lm2s_guard_stats().rows_fallback.fetch_add(1, std::memory_order_relaxed);
+                    auto inner = std::move(out[i].fallback_row);
+                    out[i].fallback_row = [pre, inner = std::move(inner)](int64_t r) {
+                        if (r == 0) return *pre;
+                        return inner(r);
+                    };
+                }
+            }
         }
         return out;
     } catch (...) {
