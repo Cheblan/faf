@@ -1650,17 +1650,25 @@ void Engine::run(Job &job, Slot &sl) {
                 return;
             }
             if (options_.think_loop_abort && options_.think_nudge && !think_loop_hit &&
-                watch.nudges() >= options_.think_nudge_policy.max_nudges && think_guard.observe(t)) {
-                think_loop_hit = true;
-                ++res.think_loop_aborts;
-                LogEvent(LogLevel::Warning, "think_loop")
-                    .num("at", (long long)watch.thinking_tokens())
-                    .num("post_nudge", (long long)think_guard.tokens())
-                    .num("period", (long long)think_guard.period())
-                    .num("run", (long long)think_guard.run())
-                    .num("nudges", (long long)watch.nudges())
-                    .word("action", "abort")
-                    .emit();
+                watch.nudges() >= options_.think_nudge_policy.max_nudges) {
+                const bool exact_hit = think_guard.observe(t);
+                const bool rate_hit = !exact_hit &&
+                                      think_guard.tokens() > options_.think_nudge_policy.window &&
+                                      watch.window_rate() >= 0.95;
+                if (exact_hit || rate_hit) {
+                    think_loop_hit = true;
+                    ++res.think_loop_aborts;
+                    LogEvent(LogLevel::Warning, "think_loop")
+                        .num("at", (long long)watch.thinking_tokens())
+                        .num("post_nudge", (long long)think_guard.tokens())
+                        .word("reason", exact_hit ? "exact" : "rate")
+                        .num("period", (long long)(exact_hit ? think_guard.period() : 0))
+                        .num("run", (long long)(exact_hit ? think_guard.run() : 0))
+                        .num("repeat", 100.0 * watch.window_rate(), 0, "%")
+                        .num("nudges", (long long)watch.nudges())
+                        .word("action", "abort")
+                        .emit();
+                }
             }
             const std::string piece = tok_.decode({t});
             if (options_.think_nudge) watch.observe(t, piece);

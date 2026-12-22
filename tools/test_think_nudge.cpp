@@ -293,9 +293,9 @@ void test_engine_loop_aborts() {
         ScriptedBackend be(tok.size(), {}, {a_id, b_id});
         Engine::Options opts;
         opts.think_nudge = true;
-        opts.think_nudge_policy.min_tokens = 128;
-        opts.think_nudge_policy.window = 64;
-        opts.think_nudge_policy.min_gap = 128;
+        opts.think_nudge_policy.min_tokens = 256;
+        opts.think_nudge_policy.window = 256;
+        opts.think_nudge_policy.min_gap = 256;
         opts.think_nudge_policy.boundary_wait = 16;
         opts.think_loop_abort = true;
         opts.think_loop_policy = {256, 256, 64, 4, 32};
@@ -345,6 +345,97 @@ void test_engine_loop_aborts() {
                   " tool_aborts=", sink->res.tool_loop_aborts,
                   " calls=", sink->tool_calls,
                   " comp=", sink->res.completion_tokens);
+    }
+
+    // 3. Non-periodic jittered <think> loop (ToolLoopGuard misses it, >=95% post-nudge window_rate catches it).
+    {
+        std::vector<int32_t> jittered;
+        const std::vector<int32_t> base = {a_id, b_id, a_id, b_id, a_id, b_id, a_id, b_id, a_id, b_id,
+                                           a_id, b_id, a_id, b_id, a_id, b_id};
+        for (int blk = 0; blk < 120; ++blk) {
+            jittered.insert(jittered.end(), base.begin(), base.end());
+            jittered.push_back(blk % 2 == 0 ? a_id : ok_id);
+        }
+        // Extra distinct jitter so exact periodicity is broken across the whole sequence.
+        for (size_t i = 0; i < jittered.size(); i += 170) jittered[i] = (i / 170 % 2 == 0) ? ok_id : b_id;
+        ScriptedBackend be(tok.size(), jittered, {a_id, b_id});
+        Engine::Options opts;
+        opts.think_nudge = true;
+        opts.think_nudge_policy.min_tokens = 128;
+        opts.think_nudge_policy.window = 64;
+        opts.think_nudge_policy.min_gap = 128;
+        opts.think_nudge_policy.boundary_wait = 16;
+        opts.think_loop_abort = true;
+        // Set exact min_tokens very high so ONLY the >=95% post-nudge window_rate path can fire!
+        opts.think_loop_policy = {4000, 1024, 64, 4, 32};
+        Engine eng(be, tok, opts);
+        GenerationRequest req;
+        req.prompt = {ok_id};
+        req.max_tokens = 5000;
+        req.sampling.temperature = 0.0;
+        req.parser.thinking = true;
+        auto sink = std::make_shared<LoopSink>();
+        eng.submit(std::move(req), sink);
+        std::unique_lock<std::mutex> lk(sink->mu);
+        FAF_CHECK(sink->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sink->done; }),
+                  "rate think loop E2E timed out");
+        FAF_CHECK(sink->res.finish_reason == "length" && sink->res.think_nudges == 2 &&
+                      sink->res.think_loop_aborts == 1 && sink->res.completion_tokens < 1500,
+                  "rate think loop mismatch: finish=", sink->res.finish_reason,
+                  " nudges=", sink->res.think_nudges,
+                  " think_aborts=", sink->res.think_loop_aborts,
+                  " comp=", sink->res.completion_tokens);
+    }
+
+    // 4. Recovery after nudge 2: model switches to fresh unique tokens and ends cleanly with NO abort.
+    {
+        std::vector<int32_t> seq;
+        for (int i = 0; i < 340; ++i) seq.push_back((i % 2 == 0) ? a_id : b_id);
+        // After nudge 2, emit diverse 8-grams by cycling printable ASCII vocab tokens, then close </think> on a newline.
+        std::vector<int32_t> vocab_toks;
+        for (int32_t t = 0; t < tok.size(); ++t) {
+            if (t == think_end || t == call_begin || t == tok.id_of("<|im_end|>") || t == tok.id_of("<|endoftext|>"))
+                continue;
+            const std::string s = tok.decode({t});
+            if (!s.empty() && s.find('<') == std::string::npos && (unsigned char)s[0] >= 32 &&
+                (unsigned char)s[0] < 127)
+                vocab_toks.push_back(t);
+        }
+        FAF_CHECK(vocab_toks.size() >= 16, "need enough normal ASCII vocab tokens for recovery test");
+        for (int i = 0; i < 160; ++i) {
+            const int v = (i * 7 + (i / 11) * 3 + (i / 31)) % (int)vocab_toks.size();
+            seq.push_back(vocab_toks[(size_t)v]);
+        }
+        const auto nl_ids = tok.encode("\n");
+        seq.insert(seq.end(), nl_ids.begin(), nl_ids.end());
+        seq.push_back(think_end);
+        seq.push_back(ok_id);
+        seq.push_back(tok.id_of("<|im_end|>"));
+        ScriptedBackend be(tok.size(), seq, {ok_id});
+        Engine::Options opts;
+        opts.think_nudge = true;
+        opts.think_nudge_policy.min_tokens = 128;
+        opts.think_nudge_policy.window = 64;
+        opts.think_nudge_policy.min_gap = 128;
+        opts.think_nudge_policy.boundary_wait = 16;
+        opts.think_loop_abort = true;
+        opts.think_loop_policy = {256, 256, 64, 4, 32};
+        Engine eng(be, tok, opts);
+        GenerationRequest req;
+        req.prompt = {ok_id};
+        req.max_tokens = 2000;
+        req.sampling.temperature = 0.0;
+        req.parser.thinking = true;
+        auto sink = std::make_shared<LoopSink>();
+        eng.submit(std::move(req), sink);
+        std::unique_lock<std::mutex> lk(sink->mu);
+        FAF_CHECK(sink->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sink->done; }),
+                  "recovery E2E timed out");
+        FAF_CHECK(sink->res.finish_reason == "stop" && sink->res.think_nudges == 2 &&
+                      sink->res.think_loop_aborts == 0,
+                  "recovery test falsely aborted: finish=", sink->res.finish_reason,
+                  " nudges=", sink->res.think_nudges,
+                  " think_aborts=", sink->res.think_loop_aborts);
     }
 
     std::printf("test_think_nudge: Engine E2E loop-abort tests passed\n");
