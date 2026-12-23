@@ -134,6 +134,9 @@ void QwenImageVae::conv3x3(const void *x, int64_t H, int64_t W, int64_t Cin, int
                            const std::string &bname, void *out, hipStream_t stream) const {
     const int64_t rows = H * W;
     const int64_t K = Cin * 9;
+    if (std::getenv("WAN_VAE_DEBUG"))
+        std::fprintf(stderr, "DEBUG conv3x3 H=%ld W=%ld Cin=%ld rows=%ld K=%ld\n", (long)H, (long)W, (long)Cin,
+                     (long)rows, (long)K), fflush(stderr);
     DeviceBuffer<uint16_t> col((size_t)rows * K, "vae im2col");
     kernels::im2col_3x3(x, col.get(), H, W, Cin, stream);
     kernels::vision_linear_bias(col.get(), weight(wname), weight(bname), out, rows, Cout, K, act_, stream);

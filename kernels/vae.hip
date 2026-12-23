@@ -15,7 +15,10 @@ constexpr int64_t kVaeBlock = 256;
 
 unsigned vae_grid(int64_t total) {
     const int64_t need = (total + kVaeBlock - 1) / kVaeBlock;
-    return (unsigned)(need < 1 ? 1 : (need > 2147483647LL ? 2147483647LL : need));
+    // The kernel is grid-stride; cap below the device's max gridDim.x (observed working 10.7M blocks,
+    // failing 17.9M) so huge im2col launches at 1328px stay launchable.
+    const int64_t cap = 8388607LL;  // 2^23-1
+    return (unsigned)(need < 1 ? 1 : (need > cap ? cap : need));
 }
 
 // 3x3 zero-padded unfold: out[(h*W+w), c*9 + kh*3 + kw] = x[h+kh-1, w+kw-1, c] (0 out of bounds).
