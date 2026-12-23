@@ -149,17 +149,16 @@ __global__ void __launch_bounds__(256)
     int32_t *u_count = u_expert + S;
     int32_t *u_slots = u_count + S;
 
-    int my_u = -1;
-    if (tid < S) {
-        const int32_t id = ids[tid];
+    for (int s = tid; s < (int)S; s += 256) {
+        const int32_t id = ids[s];
         if (id < 0 || id >= E) {
-            expert_id_ok(id, E, err, tid);
-            my_u = atomicAdd(&s_n, 1);
+            expert_id_ok(id, E, err, s);
+            const int my_u = atomicAdd(&s_n, 1);
             u_expert[my_u] = -1;
             u_count[my_u] = 1;
-            u_slots[my_u * kSmallDedupMaxM] = tid;
+            u_slots[my_u * kSmallDedupMaxM] = s;
         } else {
-            if (atomicCAS(&s_uidx[id], -1, tid) == -1) {
+            if (atomicCAS(&s_uidx[id], -1, s) == -1) {
                 const int u = atomicAdd(&s_n, 1);
                 s_uidx[id] = u;
                 u_expert[u] = id;
@@ -168,12 +167,12 @@ __global__ void __launch_bounds__(256)
         }
     }
     __syncthreads();
-    if (tid < S) {
-        const int32_t id = ids[tid];
+    for (int s = tid; s < (int)S; s += 256) {
+        const int32_t id = ids[s];
         if (id >= 0 && id < E) {
             const int u = s_uidx[id];
             const int pos = atomicAdd(&u_count[u], 1);
-            if (pos < kSmallDedupMaxM) u_slots[u * kSmallDedupMaxM + pos] = tid;
+            if (pos < kSmallDedupMaxM) u_slots[u * kSmallDedupMaxM + pos] = s;
         }
     }
     __syncthreads();
@@ -767,7 +766,7 @@ __global__ void __launch_bounds__(256)
 bool try_q5_p16_combine_dedup_k512(const void *h, const Q5DeviceView &w, int64_t E, const float *coef,
                                    const void *ws, size_t ws_bytes, float *partial, int64_t M, int64_t A, void *y,
                                    Act act, hipStream_t stream) {
-    if (M < 17 || M > kSmallDedupMaxM || M * A > kSmallDedupMaxS || E < 1 || E > kSmallDedupMaxE || A < 1 || A > 64 ||
+    if (M < 17 || M > 24 || M * A > 256 || E < 1 || E > kSmallDedupMaxE || A < 1 || A > 64 ||
         w.K != 512 || w.G != 64 || w.layout != Q5Layout::Panel16 || w.N % E != 0 || ((w.N / E) % 16) != 0 ||
         act != Act::BF16 || ws == nullptr || partial == nullptr || ws_bytes < moe_dedup_small_bytes(M, A) ||
         device_warp_size() != 32)

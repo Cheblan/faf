@@ -262,13 +262,15 @@ __global__ void __launch_bounds__(KS * 32, (KS <= 8 ? 4 : 2)) HT4_CUMODE
 }
 
 // ============================================================================
-// Path 2: Small-M WMMA kernel (M = 9..16): BM=16, BN=32, BK=64, 8 waves = 2 N-cols x 4 K-split waves.
+// Path 2: Small-M WMMA kernel (M <= 32): BM=16 or 32, BN=32, BK=64, 8 waves = 2 N-cols x 4 K-split waves.
 // ============================================================================
 
+template <int BM>
 __global__ void __launch_bounds__(256, 4) HT4_CUMODE
     linear_ht4_smallm_wmma_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                   float *__restrict__ y_rot, int64_t M, int64_t N, int64_t K) {
-    constexpr int BM = 16;
+    static_assert(BM == 16 || BM == 32, "BM must be 16 or 32");
+    constexpr int TM = BM / 16;
     constexpr int BN = 32;
     constexpr int BK = 64;
     constexpr int kLd = BK + 8;  // 72
@@ -290,9 +292,11 @@ __global__ void __launch_bounds__(256, 4) HT4_CUMODE
     const int64_t k_tiles = K >> 4;
     const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
 
-    wmma_f32x8 acc = wmma_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+    wmma_f32x8 acc[TM];
+#pragma unroll
+    for (int tm = 0; tm < TM; ++tm) acc[tm] = wmma_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
 
-    constexpr int kXVecs = BM * (BK / 8);  // 128 vecs, 256 threads
+    constexpr int kXVecs = BM * (BK / 8);  // 128 for BM=16, 256 for BM=32
     uint4 x_pf{0, 0, 0, 0};
     if (tid < kXVecs) {
         const int r = tid >> 3;
@@ -324,8 +328,6 @@ __global__ void __launch_bounds__(256, 4) HT4_CUMODE
             }
         }
 
-        const wmma_f16x16 a = wmma_load_rows_a16_f16(smem.xs_pp[buf] + w_ks * 16, kLd);
-
         const uint32_t prev = ht4_prev_lane_dpp(cur, lane);
         uint32_t p01, p23, p45, p67;
         ht4_decode_u32_to_f16x2_4<true>(prev, cur, p01, p23, p45, p67);
@@ -341,28 +343,39 @@ __global__ void __launch_bounds__(256, 4) HT4_CUMODE
             lo_half ? q01 : p01, lo_half ? q23 : p23, lo_half ? q45 : p45, lo_half ? q67 : p67,
         };
         const wmma_f16x16 b = __builtin_bit_cast(wmma_f16x16, bv);
-        acc = wmma_f16(a, b, acc);
+
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm) {
+            const wmma_f16x16 a = wmma_load_rows_a16_f16(smem.xs_pp[buf] + tm * 16 * kLd + w_ks * 16, kLd);
+            acc[tm] = wmma_f16(a, b, acc[tm]);
+        }
 
         cur = cur_next;
         buf ^= 1;
     }
 
-    lds_barrier();
     const int col = lane & 15;
 #pragma unroll
-    for (int v = 0; v < 8; ++v) {
-        const int r = wmma_c_row(v);
-        smem.red[w_ks][w_col][r][col] = acc[v];
-    }
-    lds_barrier();
+    for (int tm = 0; tm < TM; ++tm) {
+        const int m_base = tm * 16;
+        if (m_base >= (int)M) break;
+        const int m_rem = ((int)M - m_base < 16) ? ((int)M - m_base) : 16;
+        lds_barrier();
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int r = wmma_c_row(v);
+            smem.red[w_ks][w_col][r][col] = acc[tm][v];
+        }
+        lds_barrier();
 
-    for (int idx = tid; idx < (int)M * BN; idx += 256) {
-        const int r = idx >> 5;
-        const int c = idx & 31;
-        const int ct = c >> 4;
-        const int cl = c & 15;
-        float sum = smem.red[0][ct][r][cl] + smem.red[1][ct][r][cl] + smem.red[2][ct][r][cl] + smem.red[3][ct][r][cl];
-        y_rot[(int64_t)r * N + bn_base + c] = sum;
+        for (int idx = tid; idx < m_rem * BN; idx += 256) {
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            const int ct = c >> 4;
+            const int cl = c & 15;
+            float sum = smem.red[0][ct][r][cl] + smem.red[1][ct][r][cl] + smem.red[2][ct][r][cl] + smem.red[3][ct][r][cl];
+            y_rot[(int64_t)(m_base + r) * N + bn_base + c] = sum;
+        }
     }
 }
 
@@ -894,7 +907,11 @@ void linear_ht4_raw_wmma(const uint16_t *x_rot_f16, const Ht4DeviceView &w, floa
     const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
     if (M <= 16) {
         const dim3 grid((unsigned int)(w.N / 32), 1);
-        hipLaunchKernelGGL(linear_ht4_smallm_wmma_kernel, grid, dim3(256), 0, stream, x_rot_f16, q_u32, y_rot, M,
+        hipLaunchKernelGGL((linear_ht4_smallm_wmma_kernel<16>), grid, dim3(256), 0, stream, x_rot_f16, q_u32, y_rot, M,
+                           w.N, w.K);
+    } else if (M <= 32) {
+        const dim3 grid((unsigned int)(w.N / 32), 1);
+        hipLaunchKernelGGL((linear_ht4_smallm_wmma_kernel<32>), grid, dim3(256), 0, stream, x_rot_f16, q_u32, y_rot, M,
                            w.N, w.K);
     } else if (M <= 64) {
         const dim3 grid((unsigned int)(w.N / 128), (unsigned int)((M + 63) / 64));
@@ -932,6 +949,14 @@ void linear_ht4_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, void
         ht4_check_no_overlap("linear_ht4_from_rot", "scratch_y_f32", scratch_y_f32, M * w.N * 4, "y", y,
                              M * w.N * es_out);
         linear_ht4_raw(x_rot_f16, w, scratch_y_f32, M, stream);
+        fwht128_out(scratch_y_f32, w.sv, y, M, w.N, out_act, stream);
+        return;
+    }
+    if (M <= 32 && scratch_y_f32 != nullptr) {
+        ht4_check_aligned16("linear_ht4_from_rot", "scratch_y_f32", scratch_y_f32);
+        ht4_check_no_overlap("linear_ht4_from_rot", "scratch_y_f32", scratch_y_f32, M * w.N * 4, "y", y,
+                             M * w.N * es_out);
+        linear_ht4_raw_wmma(x_rot_f16, w, scratch_y_f32, M, stream);
         fwht128_out(scratch_y_f32, w.sv, y, M, w.N, out_act, stream);
         return;
     }

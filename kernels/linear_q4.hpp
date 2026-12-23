@@ -55,8 +55,8 @@ void linear_q5_experts_gather_swiglu(const void *x, const Q5DeviceView &w, int64
 // Small-T deduplicated gather_swiglu: reads each unique active expert once across rows (0-ULP bit-identical).
 // Shared layout constants for callers reading the moe_dedup_small workspace directly (e.g. moe_mxfp4.hip).
 inline constexpr int kSmallDedupMaxE = 1024;
-inline constexpr int kSmallDedupMaxM = 24;
-inline constexpr int kSmallDedupMaxS = 256;
+inline constexpr int kSmallDedupMaxM = 32;
+inline constexpr int kSmallDedupMaxS = 320;
 size_t moe_dedup_small_bytes(int64_t M, int64_t A);
 void moe_dedup_small(const int32_t *ids, int64_t M, int64_t A, int64_t E, void *ws, size_t ws_bytes, uint32_t *err,
                      hipStream_t stream);
