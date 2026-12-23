@@ -126,7 +126,7 @@ void gdn_decode_fused(const void *in_proj, const GdnFrontShape &s, int64_t z_col
                       const float *dt_bias, const float *rec_state_in, float *rec_state_out, bool reset_rec,
                       const float *gdn_norm, float eps, void *gnorm_out, Act act, hipStream_t stream);
 
-constexpr int kMaxFusedGdnBatch = 8;
+constexpr int kMaxFusedGdnBatch = 16;
 
 struct FusedGdnRun {
     const void *in_proj = nullptr;

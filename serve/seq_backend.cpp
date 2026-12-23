@@ -33,7 +33,8 @@ GpuArbiter::GpuArbiter(LmBackend &be)
       prefill_passed_((size_t)be.n_seqs(), 0),
       concurrent_((size_t)be.n_seqs(), 0),
       slot_draft_ms_((size_t)be.n_seqs(), 0.0),
-      last_verify_bucket_((size_t)be.n_seqs(), 1) {
+      last_verify_bucket_((size_t)be.n_seqs(), 1),
+      last_draft_len_((size_t)be.n_seqs(), -1) {
     FAF_CHECK(be.n_seqs() >= 1, "GpuArbiter: the backend holds ", be.n_seqs(), " conversations, expected >= 1");
     for (int b = 1; b <= kMaxBuckets; ++b) {
         buckets_[(size_t)b].ema_round_gpu_ms = 25.0f + 20.0f * (float)b;
@@ -326,6 +327,9 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
         const int b = std::clamp((int)members.size(), 1, kMaxBuckets);
         last_active_bucket_ = b;
         double batch_draft_ms = 0.0;
+        for (const auto &r : runs) {
+            last_draft_len_[(size_t)r.seq] = std::max<int64_t>(0, (int64_t)r.ids.size() - 1);
+        }
         for (int s : members) {
             batch_draft_ms += slot_draft_ms_[(size_t)s];
             slot_draft_ms_[(size_t)s] = 0.0;
@@ -501,7 +505,17 @@ GpuArbiter::PendingDraft GpuArbiter::draft_wait_locked(std::unique_lock<std::mut
         if (decoding_.size() <= 1) {
             cv_.wait(lock, [&] { return me.done || (!busy_ && draft_ready_locked(now_s())); });
         } else {
-            cv_.wait_for(lock, std::chrono::duration<double>(kDraftWaitMaxSeconds / 2));
+            const double now = now_s();
+            if (!busy_ && resolving_.empty() && calls_waiting_.empty() && !prefill_due_locked(now)) {
+                double first = me.since;
+                for (const auto &[s, d] : pending_drafts_) {
+                    if (!d.done && d.since < first) first = d.since;
+                }
+                const double remain = std::max(first, gpu_free_since_) + kDraftWaitMaxSeconds - now;
+                if (remain > 0.0) cv_.wait_for(lock, std::chrono::duration<double>(remain));
+            } else {
+                cv_.wait(lock);
+            }
         }
     }
     PendingDraft done = std::move(me);
@@ -542,7 +556,17 @@ LogitRows GpuArbiter::verify(int seq, const LmBackend::VerifyRun &run, bool cand
             run_batch(lock);
             continue;
         }
-        cv_.wait_for(lock, std::chrono::duration<double>(kBatchWaitMinSeconds / 2));
+        const double now = now_s();
+        if (!busy_ && resolving_.empty() && calls_waiting_.empty() && !prefill_due_locked(now)) {
+            double first = me.since;
+            for (const auto &[s, p] : pending_) {
+                if (!p.done && p.since < first) first = p.since;
+            }
+            const double remain = std::max(first, gpu_free_since_) + batch_wait_locked() - now;
+            if (remain > 0.0) cv_.wait_for(lock, std::chrono::duration<double>(remain));
+        } else {
+            cv_.wait(lock);
+        }
     }
     Pending done = std::move(me);
     pending_.erase(seq);
@@ -584,6 +608,7 @@ void GpuArbiter::reset(int seq) {
         pending_resolves_.erase(seq);
         slot_draft_ms_[(size_t)seq] = 0.0;
         last_verify_bucket_[(size_t)seq] = 1;
+        last_draft_len_[(size_t)seq] = -1;
     } else if (be_.failed()) {
         fail_locked();
     }
@@ -667,7 +692,12 @@ void GpuArbiter::resolve_verify(int seq, int64_t rows, int32_t carry, bool drop)
             cv_.notify_all();
             break;
         }
-        cv_.wait_until(lock, std::chrono::steady_clock::now() + std::chrono::microseconds(150));
+        if (!busy_) {
+            const double remain = first + kResolveWaitMaxSeconds - now;
+            if (remain > 0.0) cv_.wait_for(lock, std::chrono::duration<double>(remain));
+        } else {
+            cv_.wait(lock);
+        }
     }
     const std::exception_ptr err = pending_resolves_[seq].error;
     pending_resolves_.erase(seq);
@@ -680,6 +710,7 @@ void GpuArbiter::begin_request(int seq) {
         FAF_CHECK(seq >= 0 && seq < (int)epoch_.size(), "GpuArbiter::begin_request: seq ", seq, ", expected 0..",
                     epoch_.size() - 1);
         prefill_rows_[(size_t)seq] = 0;  // seq isn't waiting, nobody compares against it: only a hold for it can end
+        last_draft_len_[(size_t)seq] = -1;
         if (hold_seq_ == seq) hold_seq_ = -1;
     }
     cv_.notify_all();
@@ -709,6 +740,24 @@ bool GpuArbiter::stale(int seq) const {
 int GpuArbiter::decoding_count() const {
     std::lock_guard<std::mutex> lock(mu_);
     return (int)decoding_.size();
+}
+
+int64_t GpuArbiter::suggested_draft_max(int seq, int64_t max_draft, int64_t max_rows) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const int64_t n = std::max<int64_t>(1, (int64_t)decoding_.size());
+    if (n <= 1) return max_draft;
+    const int64_t equal = std::max<int64_t>(1, max_rows / n - 1);
+    int64_t spare = 0;
+    int64_t hungry = 1;
+    for (int s : decoding_) {
+        if (s == seq) continue;
+        const int64_t ld = last_draft_len_[(size_t)s];
+        if (ld >= 0 && ld < equal) spare += (equal - ld);
+        else ++hungry;
+    }
+    // Keep C>=6 at the guaranteed non-overflowing equal share only when the backend caps batches at 24 rows.
+    const int64_t bonus = (n >= 6 && max_rows <= 24) ? 0 : (spare / hungry);
+    return std::clamp<int64_t>(equal + bonus, 1, max_draft);
 }
 
 int GpuArbiter::pending_verifies_count() const {

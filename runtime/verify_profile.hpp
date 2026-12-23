@@ -34,7 +34,7 @@ struct VerifyProfiler {
         kNumTimedCats = 6,
     };
 
-    static constexpr int kMaxM = 16;
+    static constexpr int kMaxM = 64;
 
     struct Span {
         hipEvent_t ev_start = nullptr;

@@ -82,6 +82,9 @@ public:
     bool others_decoding(int seq) const;
     // How many seqs are running a request's decode (the engine sizes its draft chains so their verifies fit one batch).
     int decoding_count() const;
+    // Dynamic Gufo-style draft budget: redistributes unused rows from backed-off peers to healthy slots
+    // while guaranteeing sum(1 + budget[s]) <= max_rows.
+    int64_t suggested_draft_max(int seq, int64_t max_draft, int64_t max_rows) const;
 
     // Cluster / solo-unified MTP metrics and hardware scaling (bucketed by active concurrency n_dec)
     int pending_verifies_count() const;
@@ -218,6 +221,7 @@ private:
     const MtpHardwareProfile *hw_prof_ = nullptr;
     std::vector<double> slot_draft_ms_;
     std::vector<int> last_verify_bucket_;
+    std::vector<int64_t> last_draft_len_;
     std::array<MtpBucket, kMaxBuckets + 1> buckets_{};
     int last_active_bucket_ = 1;
     static constexpr float kEmaDecay = 0.05f;

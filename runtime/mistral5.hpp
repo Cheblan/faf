@@ -238,7 +238,7 @@ public:
     bool publish_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t pos);
     bool restore_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t n_pages);
 
-    static constexpr int64_t kMaxVerifyRows = 16;
+    static constexpr int64_t kMaxVerifyRows = 24;
 
     struct Candidates {
         int64_t rows = 0;
@@ -410,6 +410,7 @@ private:
     kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Fast;
     kernels::GdpPrecision gdp_precision_ = kernels::GdpPrecision::HalfU;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
+    std::vector<int64_t> gdp_state_to_block_;
     hipStream_t stream_ = nullptr;
     std::unique_ptr<runtime::KvPagePool> kv_pool_;
     runtime::GdnBranchCache branch_cache_;

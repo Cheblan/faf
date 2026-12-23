@@ -617,7 +617,7 @@ public:
 
     // Runs ids at positions pos()..pos()+T-1, advances pos(), returns the last n_logits tokens' logits
     // [n_logits, vocab] FP32. If it throws, the session refuses further calls until reset().
-    static constexpr int64_t kMaxLogits = 24;
+    static constexpr int64_t kMaxLogits = 64;
     // Forwards of at least this many tokens run the MoE experts grouped by expert (each expert's weights read
     // once per tile, kernels/moe_grouped); shorter ones (decode, MTP verify) the per-slot kernels (grouped measured
     // slower there: +5 ms a 2-token verify). Swept on the served layout (prefill): T = 16 124 vs 99 t/s, 32 136 vs 131, 64 142 vs 154, 128 141 vs 166
@@ -958,6 +958,7 @@ private:
     DeviceBuffer<float> group_partial_;
     size_t group_ws_bytes_ = 0;
     DeviceBuffer<uint8_t> small_dedup_ws_;
+    std::vector<DeviceBuffer<uint8_t>> verify_gdn_in_;  // shared [kMaxLogits, gstride] per GDN layer (zero D2D copy)
     size_t small_dedup_ws_bytes_ = 0;
     int small_dedup_min_t_ = 2;
     int64_t grouped_min_t_ = kGroupedMinTokens;

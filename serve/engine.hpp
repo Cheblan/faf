@@ -946,9 +946,9 @@ public:
     void set_mtp_ema_decay(float d) { std::lock_guard<std::mutex> lk(mtp_mu_); options_.mtp_ema_decay = d; }
 
     struct HwLatencyReport {
-        // Verify rows seen: T = k + 1 for k drafts, and a full mtp-draft=15 chain verifies 16 rows. 25 matches the
-        // backend's max_verify_rows (kMaxLogits = 24) so the histogram never drops a real run.
-        static constexpr int kRows = 25;
+        // Verify rows seen: T = k + 1 for k drafts, and a full mtp-draft=15 chain verifies 16 rows. 65 matches the
+        // backend's max_verify_rows (kMaxLogits = 64) so the histogram never drops a real run.
+        static constexpr int kRows = 65;
         double verify_ms[kRows]{};
         uint64_t verify_counts[kRows]{};
         double draft_ms = 0.0;

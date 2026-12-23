@@ -1392,6 +1392,271 @@ void gdp_front_from_ht4(const float *y_rot, const float *sv, void *z_out, const 
     FAF_HIP_CHECK(hipGetLastError(), "gdp_front_from_ht4 launch");
 }
 
+struct GdpFrontHt4BatchArgs {
+    GdpFrontHt4Run runs[kMaxGdpBatch];
+};
+
+template <typename T>
+__launch_bounds__(32) FAF_CUMODE __global__
+void gdp_front_from_ht4_batch_kernel(GdpFrontHt4BatchArgs batch, const float *__restrict__ sv, int64_t in_ts,
+                                     const float *__restrict__ conv_w, int64_t C, int64_t total_fw_blocks,
+                                     int64_t db_ts, const float *__restrict__ A_log, const float *__restrict__ dt_bias,
+                                     int64_t Hv, int64_t nh) {
+    const GdpFrontHt4Run &r = batch.runs[blockIdx.y];
+    const float *y_rot = r.y_rot;
+    T *z_out = static_cast<T *>(r.z_out);
+    const T *conv_state_in = static_cast<const T *>(r.conv_state_in);
+    T *conv_state_out = static_cast<T *>(r.conv_state_out);
+    T *qkv_out = static_cast<T *>(r.qkv_out);
+    const T *decay_beta = static_cast<const T *>(r.decay_beta);
+    float *beta = r.beta;
+    float *g = r.g;
+    const int64_t T_len = r.T;
+    const bool reset_state = r.reset_state;
+    const bool write_all_proj = r.write_all_proj;
+
+    const int64_t blk = static_cast<int64_t>(blockIdx.x);
+    if (blk >= total_fw_blocks) {
+        const int64_t total = T_len * Hv;
+        const int64_t idx = (blk - total_fw_blocks) * 32 + threadIdx.x;
+        if (idx < total) {
+            const int64_t t = idx / Hv;
+            const int64_t h = idx - t * Hv;
+            const float dec = load(decay_beta, t * db_ts + h);
+            g[idx] = -expf(A_log[h]) * softplus_f32(dec + dt_bias[h]);
+            for (int64_t hh = 0; hh < nh; ++hh) {
+                const float bl = load(decay_beta, t * db_ts + Hv + h * nh + hh);
+                beta[idx * nh + hh] = sigmoid_f32(bl);
+            }
+        }
+        return;
+    }
+
+    const int lane = threadIdx.x & 31;
+    const int64_t c0 = (blk << 7) + (lane << 2);
+    float4 sv4 = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (sv != nullptr) sv4 = *reinterpret_cast<const float4 *>(sv + c0);
+
+    if (c0 >= C) {
+        for (int64_t t = 0; t < T_len; ++t) {
+            const float4 y4 = *reinterpret_cast<const float4 *>(y_rot + t * in_ts + c0);
+            float v0 = y4.x, v1 = y4.y, v2 = y4.z, v3 = y4.w;
+            fwht128_wave(v0, v1, v2, v3, lane);
+            store(z_out, t * in_ts + c0 + 0, v0 * kInvSqrt128 * sv4.x);
+            store(z_out, t * in_ts + c0 + 1, v1 * kInvSqrt128 * sv4.y);
+            store(z_out, t * in_ts + c0 + 2, v2 * kInvSqrt128 * sv4.z);
+            store(z_out, t * in_ts + c0 + 3, v3 * kInvSqrt128 * sv4.w);
+        }
+        return;
+    }
+
+    float w[4][4];
+    float x[3][4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 cw = *reinterpret_cast<const float4 *>(conv_w + (c0 + j) * 4);
+        w[j][0] = cw.x;
+        w[j][1] = cw.y;
+        w[j][2] = cw.z;
+        w[j][3] = cw.w;
+    }
+#pragma unroll
+    for (int r_i = 0; r_i < 3; ++r_i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            x[r_i][j] = (reset_state || conv_state_in == nullptr) ? 0.0f : load(conv_state_in, r_i * C + c0 + j);
+        }
+    }
+
+    for (int64_t t = 0; t < T_len; ++t) {
+        const float4 y4 = *reinterpret_cast<const float4 *>(y_rot + t * in_ts + c0);
+        float v0 = y4.x, v1 = y4.y, v2 = y4.z, v3 = y4.w;
+        fwht128_wave(v0, v1, v2, v3, lane);
+        const float cur[4] = {
+            as_stored<T>(v0 * kInvSqrt128 * sv4.x),
+            as_stored<T>(v1 * kInvSqrt128 * sv4.y),
+            as_stored<T>(v2 * kInvSqrt128 * sv4.z),
+            as_stored<T>(v3 * kInvSqrt128 * sv4.w),
+        };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (write_all_proj) store(z_out, t * in_ts + c0 + j, cur[j]);
+            const float out_v = silu(x[0][j] * w[j][0] + x[1][j] * w[j][1] + x[2][j] * w[j][2] + cur[j] * w[j][3]);
+            store(qkv_out, t * C + c0 + j, out_v);
+            x[0][j] = x[1][j];
+            x[1][j] = x[2][j];
+            x[2][j] = cur[j];
+        }
+    }
+
+    if (conv_state_out != nullptr) {
+#pragma unroll
+        for (int r_i = 0; r_i < 3; ++r_i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                store(conv_state_out, r_i * C + c0 + j, x[r_i][j]);
+            }
+        }
+    }
+}
+
+struct GdpDeltaBatchArgs {
+    GdpDeltaRun runs[kMaxGdpBatch];
+};
+
+template <typename T>
+__launch_bounds__(32) FAF_CUMODE __global__
+void gdp_per_token_batch_kernel(GdpDeltaBatchArgs batch, int64_t C, int64_t Hk, int64_t Dk, int64_t Hv, int64_t Dv,
+                                int64_t nh) {
+    const GdpDeltaRun &r = batch.runs[blockIdx.z];
+    const T *qkv = static_cast<const T *>(r.qkv);
+    const float *beta = r.beta;
+    const float *g = r.g;
+    const int64_t T_len = r.T;
+    const float *state_in = r.state_in;
+    float *state_out = r.state_out;
+    const bool reset_state = r.reset_state;
+    T *out = static_cast<T *>(r.out);
+
+    const int lane = threadIdx.x & 31;
+    const int64_t h = static_cast<int64_t>(blockIdx.x);
+    const int64_t v0 = static_cast<int64_t>(blockIdx.y) * 2;
+    const int64_t v1 = v0 + 1;
+    if (h >= Hv || v0 >= Dv) return;
+
+    const int64_t d0 = lane * 4;
+    const int64_t q_off = 0;
+    const int64_t k_off = Hk * Dk;
+    const int64_t v_off = k_off + Hk * nh * Dk;
+
+    const int64_t s_base = h * Dv * Dk;
+    float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (!reset_state && state_in != nullptr) {
+        const float4 f0 = faf_load_f4_nt(state_in + s_base + v0 * Dk + d0);
+        s0[0] = f0.x; s0[1] = f0.y; s0[2] = f0.z; s0[3] = f0.w;
+        if (v1 < Dv) {
+            const float4 f1 = faf_load_f4_nt(state_in + s_base + v1 * Dk + d0);
+            s1[0] = f1.x; s1[1] = f1.y; s1[2] = f1.z; s1[3] = f1.w;
+        }
+    }
+
+    const float q_scale = rsqrtf(static_cast<float>(Dk));
+
+    for (int64_t t = 0; t < T_len; ++t) {
+        const float decay = expf(g[t * Hv + h]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s0[i] *= decay;
+            s1[i] *= decay;
+        }
+        const T *tok = qkv + t * C;
+        for (int64_t hh = 0; hh < nh; ++hh) {
+            const int64_t kb = k_off + (h * nh + hh) * Dk + d0;
+            float kv[4];
+            float ksq = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kv[i] = load(tok, kb + i);
+                ksq += kv[i] * kv[i];
+            }
+            const float kinv = __shfl(rsqrtf(wave32_sum(ksq) + 1e-6f), 0, 32);
+            float vh0 = 0.0f, vh1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kv[i] *= kinv;
+                vh0 += s0[i] * kv[i];
+                vh1 += s1[i] * kv[i];
+            }
+            vh0 = __shfl(wave32_sum(vh0), 0, 32);
+            vh1 = __shfl(wave32_sum(vh1), 0, 32);
+
+            const float bt = beta[(t * Hv + h) * nh + hh];
+            const int64_t vb = v_off + (h * nh + hh) * Dv;
+            const float vv0 = load(tok, vb + v0);
+            const float vv1 = (v1 < Dv) ? load(tok, vb + v1) : 0.0f;
+            const float del0 = bt * (vv0 - vh0);
+            const float del1 = bt * (vv1 - vh1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s0[i] += kv[i] * del0;
+                s1[i] += kv[i] * del1;
+            }
+        }
+        const int64_t qb = q_off + h * Dk + d0;
+        float qv[4];
+        float qsq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            qv[i] = load(tok, qb + i);
+            qsq += qv[i] * qv[i];
+        }
+        const float qinv = __shfl(rsqrtf(wave32_sum(qsq) + 1e-6f), 0, 32) * q_scale;
+        float o0 = 0.0f, o1 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            qv[i] *= qinv;
+            o0 += s0[i] * qv[i];
+            o1 += s1[i] * qv[i];
+        }
+        o0 = wave32_sum(o0);
+        o1 = wave32_sum(o1);
+        if (lane == 0) {
+            store(out, (t * Hv + h) * Dv + v0, o0);
+            if (v1 < Dv) store(out, (t * Hv + h) * Dv + v1, o1);
+        }
+    }
+
+    if (state_out != nullptr) {
+        faf_store_f4_nt(state_out + s_base + v0 * Dk + d0, make_float4(s0[0], s0[1], s0[2], s0[3]));
+        if (v1 < Dv) {
+            faf_store_f4_nt(state_out + s_base + v1 * Dk + d0, make_float4(s1[0], s1[1], s1[2], s1[3]));
+        }
+    }
+}
+
+void gdp_front_from_ht4_batch(const GdpFrontHt4Run *runs, int n_runs, const float *sv, const GdpFrontShape &s,
+                              const float *conv_w, const float *A_log, const float *dt_bias, Act act,
+                              hipStream_t stream) {
+    FAF_CHECK(n_runs >= 1 && n_runs <= kMaxGdpBatch, "gdp_front_from_ht4_batch: bad n_runs=", n_runs);
+    const int64_t C = s.channels();
+    FAF_CHECK((C % 128) == 0 && (s.in_ts % 128) == 0, "gdp_front_from_ht4_batch: C and in_ts must be multiples of 128");
+    const int64_t fw_blocks = s.in_ts / 128;
+    int64_t max_gate_blocks = 0;
+    GdpFrontHt4BatchArgs args{};
+    for (int i = 0; i < n_runs; ++i) {
+        args.runs[i] = runs[i];
+        max_gate_blocks = std::max(max_gate_blocks, (runs[i].T * s.Hv + 31) / 32);
+    }
+    const dim3 grid(static_cast<unsigned>(fw_blocks + max_gate_blocks), static_cast<unsigned>(n_runs));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(gdp_front_from_ht4_batch_kernel<uint16_t>, grid, dim3(32), 0, stream, args, sv, s.in_ts,
+                           conv_w, C, fw_blocks, s.db_ts, A_log, dt_bias, s.Hv, s.nh);
+    } else {
+        hipLaunchKernelGGL(gdp_front_from_ht4_batch_kernel<float>, grid, dim3(32), 0, stream, args, sv, s.in_ts,
+                           conv_w, C, fw_blocks, s.db_ts, A_log, dt_bias, s.Hv, s.nh);
+    }
+    FAF_HIP_CHECK(hipGetLastError(), "gdp_front_from_ht4_batch launch");
+}
+
+void gdp_delta_rule_batch(const GdpDeltaRun *runs, int n_runs, int64_t Hk, int64_t Dk, int64_t Hv, int64_t Dv,
+                          int64_t nh, Act act, hipStream_t stream) {
+    FAF_CHECK(n_runs >= 1 && n_runs <= kMaxGdpBatch, "gdp_delta_rule_batch: bad n_runs=", n_runs);
+    FAF_CHECK(Hk == Hv && Dk == 128 && Dv == 64 && nh == 3,
+                "gdp_delta_rule_batch: expected Hk=Hv, Dk=128, Dv=64, nh=3");
+    const int64_t C = Hk * Dk + Hk * nh * Dk + Hv * nh * Dv;
+    GdpDeltaBatchArgs args{};
+    for (int i = 0; i < n_runs; ++i) args.runs[i] = runs[i];
+    const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>((Dv + 1) / 2), static_cast<unsigned>(n_runs));
+    if (act == Act::BF16) {
+        hipLaunchKernelGGL(gdp_per_token_batch_kernel<uint16_t>, grid, dim3(32), 0, stream, args, C, Hk, Dk, Hv, Dv,
+                           nh);
+    } else {
+        hipLaunchKernelGGL(gdp_per_token_batch_kernel<float>, grid, dim3(32), 0, stream, args, C, Hk, Dk, Hv, Dv, nh);
+    }
+    FAF_HIP_CHECK(hipGetLastError(), "gdp_delta_rule_batch launch");
+}
+
 void gdp_delta_rule(const void *qkv, const float *beta, const float *g, int64_t T, int64_t Hk, int64_t Dk, int64_t Hv,
                     int64_t Dv, int64_t nh, const float *state_in, float *state_out, bool reset_state, void *out,
                     Act act, hipStream_t stream, GdpPath path) {

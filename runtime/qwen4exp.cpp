@@ -2504,18 +2504,13 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             // A verify writes its in_proj rows straight into the layer's verify_in buffer (keep_verify_prefix may
             // replay them) instead of proj_ and a copy - single-run as today; a batch projects all N rows to
             // proj_ and copies each verifying run's slice (the same bytes the direct write would have stored).
-            const bool direct_verify_rows = runs.size() == 1 && runs[0].sq->gdn_to_spare;
-            uint8_t *gp = direct_verify_rows ? runs[0].sq->verify_in[(size_t)i].get() : proj_.get();
+            bool any_verify_gdn = false;
+            for (const Run &r : runs) any_verify_gdn |= (r.sq->gdn_to_spare && r.Tr > 1);
+            const bool direct_verify_rows = any_verify_gdn && T <= kMaxLogits && !verify_gdn_in_.empty();
+            uint8_t *gp = direct_verify_rows ? verify_gdn_in_[(size_t)i].get() : proj_.get();
             lin(u_.get(), l.in_proj, gp, T, act);
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kGdnAttn);
-            if (!direct_verify_rows)
-                for (Run &r : runs)
-                    if (r.sq->gdn_to_spare && r.Tr > 1)
-                        FAF_HIP_CHECK(hipMemcpyAsync(r.sq->verify_in[(size_t)i].get(),
-                                                       gp + (size_t)(r.base * D.gstride) * e,
-                                                       (size_t)(r.Tr * D.gstride) * e, hipMemcpyDeviceToDevice, stream_),
-                                        "Qwen4ExpSession::forward: the batched verify's in_proj rows");
             bool can_fuse_gdn = !probe && act == Act::BF16 && runs.size() <= (size_t)kernels::kMaxFusedGdnBatch;
             if (can_fuse_gdn) {
                 for (const Run &r : runs) {
@@ -2824,7 +2819,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         // forwards on the matrix units (exact BF16 products, FP32 sums - only the summation order differs).
         if (fused_strip_router) {
             show(L + "router_logits", router_logits_.get(), D.experts + 1, ProbeType::F32);
-        } else if ((!wmma || T < kWmmaMinTokens) && !probe && act == Act::BF16 && T <= 8 && D.d % 8 == 0 &&
+        } else if ((!wmma || T < kWmmaMinTokens) && !probe && act == Act::BF16 && T <= 16 && D.d % 8 == 0 &&
             D.experts <= 512) {
             kernels::linear_bf16w_moe_router(
                 reinterpret_cast<const uint16_t *>(u_.get()), l.router, router_logits_.get(), T, D.experts, D.d,
@@ -3070,7 +3065,32 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         // rows) into the head workspaces' row slices, then the head's own mix / qkv projection once over all
         // N rows (stateless - the catch-up shares the batch's weight reads too). mtp_input can only mix rows
         // of one state: run_mtp swaps mtp_x_ against that state's chain buffer mid-draft.
-        for (Run &r : runs) mtp_input(r.base, r.Tr, r.sq->mtp_prev.get());
+        if (runs.size() == 1) {
+            mtp_input(runs[0].base, runs[0].Tr, runs[0].sq->mtp_prev.get());
+        } else {
+            const Qwen4ExpModel::MtpHead &mtp = m_.mtp();
+            if (m_.is_embed_q8())
+                kernels::embedding_lookup(ids_.get(), T, m_.embed_q8(), mtp_emb_.get(), act, emb_err_.get(), stream_);
+            else
+                kernels::embedding_lookup(ids_.get(), T, m_.embed(), D.vocab, D.d, mtp_emb_.get(), act, emb_err_.get(),
+                                          stream_);
+            kernels::rmsnorm_zc(mtp_emb_.get(), mtp.pre_fc_norm_embedding, mtp_norm_emb_.get(), T, D.d, D.eps, act,
+                                stream_);
+            for (const Run &r : runs) {
+                const size_t hde = (size_t)(r.base * n4) * e;
+                FAF_CHECK(r.sq->mtp_prev.get() != nullptr, "Qwen4ExpSession::mtp_input batch: null previous streams");
+                kernels::group_rmsnorm_zc(r.sq->mtp_prev.get(), mtp.pre_fc_norm_hidden, mtp_norm_hid_.get() + hde, 1,
+                                          D.H, D.d, D.eps, act, stream_);
+                if (r.Tr > 1)
+                    kernels::group_rmsnorm_zc(x_.get() + hde, mtp.pre_fc_norm_hidden,
+                                              mtp_norm_hid_.get() + hde + (size_t)n4 * e, r.Tr - 1, D.H, D.d, D.eps,
+                                              act, stream_);
+            }
+            lin(mtp_norm_emb_.get(), mtp.fc_embedding, mtp_proj_emb_.get(), T, act);
+            lin(mtp_norm_hid_.get(), mtp.fc_hidden, mtp_x_.get(), T * D.H, act);
+            kernels::hc_inject(mtp_x_.get(), mtp_ones_.get(), mtp_proj_emb_.get(), T, D.H, D.d, act, stream_);
+            ++mtp_x_version_;
+        }
         hc_mix(ml.hc_attn, true, false, mtp_x_.get());
         const int64_t mtp_row0 = D.hq * 2 * hd;
         const int64_t mtp_qkv_stride = D.astride - mtp_row0;
@@ -3175,16 +3195,30 @@ void Qwen4ExpSession::verify_prep(Qwen4ExpSeqState &sq) {
                                                      : DeviceBuffer<float>());
         }
     }
+    if (verify_gdn_in_.empty()) {
+        const Qwen4ExpDims &D = m_.dims();
+        const size_t e = es(m_.act());
+        verify_gdn_in_.reserve((size_t)D.layers);
+        for (size_t l = 0; l < (size_t)D.layers; ++l) {
+            if (!D.is_attention[l])
+                verify_gdn_in_.emplace_back((size_t)(kMaxLogits * D.gstride) * e,
+                                            "shared verify GDN rows, layer " + std::to_string(l));
+            else
+                verify_gdn_in_.emplace_back();
+        }
+    }
     if (sq.verify_in.empty()) {
         if (sq.ple_state.size()) sq.ple_state_kept = DeviceBuffer<uint8_t>(sq.ple_state.size(), "kept PLE conv state");
         if (mtp_) sq.mtp_prev_kept = DeviceBuffer<uint8_t>(sq.mtp_prev.size(), "kept MTP previous streams");
         const Qwen4ExpDims &D = m_.dims();
         const size_t e = es(m_.act());
         for (size_t l = 0; l < sq.conv_state.size(); ++l)
-            sq.verify_in.emplace_back(
-                (size_t)(kMaxLogits * (D.is_attention[l] ? D.idx_d + (kv_format_ == KvFormat::Q8 ? 2 * D.hkv * D.hd : 0)
-                                                         : D.gstride)) * e,
-                "verify rows, layer " + std::to_string(l));
+            if (D.is_attention[l])
+                sq.verify_in.emplace_back(
+                    (size_t)(kMaxLogits * (D.idx_d + (kv_format_ == KvFormat::Q8 ? 2 * D.hkv * D.hd : 0))) * e,
+                    "verify rows, layer " + std::to_string(l));
+            else
+                sq.verify_in.emplace_back();
     }
     // What the forward changes in place (small): kept for drop_verify. The GDN states go to the spare set.
     copy_state(sq.ple_state, sq.ple_state_kept, stream_, "PLE conv state");
@@ -3407,7 +3441,8 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                     for (int k = 0; k < cnt; ++k) {
                         const KeepRun &r = prefix_batch[off + (size_t)k];
                         Qwen4ExpSeqState &sq = *seqs_[(size_t)r.seq];
-                        gbatch[k] = {sq.verify_in[li].get(), sq.conv_state[li].get(), sq.conv_spare[li].get(),
+                        gbatch[k] = {verify_gdn_in_[li].get() + (size_t)(sq.verify_row_base * D.gstride) * e,
+                                     sq.conv_state[li].get(), sq.conv_spare[li].get(),
                                      sq.rec_state[li].get(), sq.rec_spare[li].get(), nullptr, r.rows, false, false};
                     }
                     kernels::gdn_decode_fused_batch(
@@ -3530,16 +3565,17 @@ void Qwen4ExpSession::keep_verify_prefix_seq(Qwen4ExpSeqState &sq, int64_t rows)
             // GDN: the verify wrote its states to the spare set, so sq.conv_state / sq.rec_state are still the ones
             // before it - replay rows [0, rows) on them with the verify's own path and precision, so
             // the state is exactly the verify's after that row (split invariance).
+            uint8_t *gdn_rows = verify_gdn_in_[li].get() + (size_t)(sq.verify_row_base * D.gstride) * e;
             if (act == Act::BF16 && rows <= 16 && (!wmma || rows < kWmmaMinTokens)) {
                 kernels::gdn_decode_fused(
-                    sq.verify_in[li].get(),
+                    gdn_rows,
                     {rows, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
                     D.conv_c, l.conv_w, sq.conv_state[li].get(), sq.conv_spare[li].get(), false, l.A_log, l.dt_bias,
                     sq.rec_state[li].get(), sq.rec_spare[li].get(), false, l.gdn_norm, D.eps, nullptr, act, stream_);
                 std::swap(sq.conv_state[li], sq.conv_spare[li]);
                 std::swap(sq.rec_state[li], sq.rec_spare[li]);
             } else {
-                kernels::gdn_front(sq.verify_in[li].get(),
+                kernels::gdn_front(gdn_rows,
                                    {rows, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
                                    l.conv_w, sq.conv_state[li].get(), sq.conv_state[li].get(), false, l.A_log, l.dt_bias,
                                    qkv_.get(), beta_.get(), g_.get(), act, stream_);
@@ -3958,10 +3994,17 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
         kernels::linear_qw(sh_hh_.get(), l.shared_down, sh_y_.get(), ht4_sc_, T, act, act, sh_stream_);
         FAF_HIP_CHECK(hipEventRecord(sh_done_ev_, sh_stream_), "mtp sh_done_ev record");
     }
-    kernels::linear_bf16w(u_.get(), l.router, router_logits_.get(), T, D.experts + 1, D.d, act, Act::F32, stream_);
-    kernels::moe_router(router_logits_.get(), D.experts + 1, T, D.experts, D.top_k,
-                        sep ? nullptr : router_logits_.get() + D.experts, D.experts + 1, (int32_t)D.experts,
-                        route_ids_.get(), route_coef_.get(), Act::F32, router_err_.get(), stream_);
+    if (act == Act::BF16 && T <= 16 && D.d % 8 == 0 && D.experts <= 512) {
+        kernels::linear_bf16w_moe_router(
+            reinterpret_cast<const uint16_t *>(u_.get()), l.router, router_logits_.get(), T, D.experts, D.d,
+            D.top_k, !sep, (int32_t)D.experts, route_ids_.get(), route_coef_.get(), router_err_.get(),
+            router_done_.get(), stream_);
+    } else {
+        kernels::linear_bf16w(u_.get(), l.router, router_logits_.get(), T, D.experts + 1, D.d, act, Act::F32, stream_);
+        kernels::moe_router(router_logits_.get(), D.experts + 1, T, D.experts, D.top_k,
+                            sep ? nullptr : router_logits_.get() + D.experts, D.experts + 1, (int32_t)D.experts,
+                            route_ids_.get(), route_coef_.get(), Act::F32, router_err_.get(), stream_);
+    }
 
     const int64_t Estack = D.experts + (sep ? 0 : 1);
     const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&

@@ -253,7 +253,7 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     be_.reset();
     idle_since_ = now_s();
     const int n = be_.n_seqs();
-    FAF_CHECK(n >= 1 && n <= 8, "Engine: the backend holds ", n, " conversations, expected 1..8");
+    FAF_CHECK(n >= 1 && n <= 16, "Engine: the backend holds ", n, " conversations, expected 1..16");
     arbiter_ = std::make_unique<GpuArbiter>(be_);
     arbiter_->set_hw_profile(&options_.mtp_hw_profile);
     arbiter_->set_prefill_yield_batches(options_.prefill_yield_batches);
@@ -2048,8 +2048,9 @@ void Engine::run(Job &job, Slot &sl) {
                 // forward (max_verify_rows / decoding slots - 1: 2 slots 7, 3 slots 4, 4 slots 3). Past the budget the
                 // arbiter splits the batch in two forwards, and each slot's longer chain runs alone on the GPU.
                 const int64_t n = std::max<int64_t>(1, arbiter_->decoding_count());
+                (void)n;
                 int64_t draft_max =
-                    std::min(mtp_cfg.draft, std::max<int64_t>(1, arbiter_->backend().max_verify_rows() / n - 1));
+                    arbiter_->suggested_draft_max(sl.index, mtp_cfg.draft, arbiter_->backend().max_verify_rows());
                 if (active_gate == Options::MtpGateRule::Cost && mtp_backoff_obs_rounds >= 3) {
                     if (mtp_backoff_tier == 1) {
                         draft_max = std::min<int64_t>(draft_max, 3);
@@ -2112,8 +2113,8 @@ void Engine::run(Job &job, Slot &sl) {
                 sfx.clear();
                 int64_t sfx_cap = suffix_on ? std::min<int64_t>(options_.suffix_draft_max, room) : 0;
                 if (suffix_on)
-                    sfx_cap = std::min(sfx_cap, std::max<int64_t>(1, arbiter_->backend().max_verify_rows() /
-                                                                             std::max(1, n_dec) - 1));
+                    sfx_cap = std::min(sfx_cap, arbiter_->suggested_draft_max(sl.index, options_.suffix_draft_max,
+                                                                              arbiter_->backend().max_verify_rows()));
                 // sfx holds a proposed chain: cut it at what a draft never carries, choose its length.
                 const auto sfx_choose = [&](int cls) {
                     // Ids outside the vocabulary (image keys), the end of turn, a <tool_call> inside the think block

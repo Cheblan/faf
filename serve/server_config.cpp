@@ -328,7 +328,7 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "alias for slot-capacity (backward compatibility)", "slot-capacity"},
         {"total-capacity", K::Int, 0, 1 << 24, "1048576",
          "global physical capacity ceiling across all slots in tokens; 0 = unconstrained by a global ceiling"},
-        {"total-slots", K::Int, 1, 8, "4",
+        {"total-slots", K::Int, 1, 16, "4",
          "conversations served at once, each its own state at the full capacity (one slot's state is ~8 GiB at 512k "
          "with 8-bit K/V); requests past them wait in arrival order. Startup refuses a count the memory doesn't hold, "
          "naming the one that fits"},

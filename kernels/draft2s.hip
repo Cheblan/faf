@@ -4,6 +4,7 @@
 #include "common/hip_check.hpp"
 #include "kernels/linear.hpp"
 #include "kernels/linear_q4.hpp"
+#include "kernels/linear_wmma.hpp"
 #include "kernels/logits_lora_math.hpp"
 #include "kernels/math_utils.hpp"
 #include "kernels/types.hpp"
@@ -372,6 +373,77 @@ __global__ void __launch_bounds__(kThreads)
             const uint32_t c = lhist[i];
             if (c) atomicAdd(&hist1[i], c);
         }
+    }
+}
+
+// Single-pass streaming-x Q4 preview kernel for T = 9..24 (MALL_MODE == 1, lm_head_2s):
+// Streams 1 row of x at a time from L1/L2 (0 LDS, ~79-87 VGPRs vs 185 VGPRs in base MR=8),
+// reading the ~150 MiB P_q4 matrix ONCE instead of 2x-3x. Exact same K-loop -> 0-ULP bit-identical.
+template <int64_t K, int MR, bool P16>
+__global__ void __launch_bounds__(kThreads)
+    draft2s_preview_q4_streamx_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ q,
+                                      const uint16_t *__restrict__ scale, const uint16_t *__restrict__ minv,
+                                      float *__restrict__ y, int64_t M, int64_t N) {
+    static_assert(K % 512 == 0 && K >= 512, "K must be a multiple of 512");
+    constexpr int G = 64;
+    constexpr int64_t kChunks = K / 32;
+    constexpr int64_t kGroups = K / G;
+    constexpr int kHalves = (int)(K / 512);
+    const int lane = threadIdx.x % warpSize;
+    const int wave = threadIdx.x / warpSize;
+    const int hw = lane >> 4;
+    const int h = lane & 15;
+    const int64_t n = (int64_t)blockIdx.x * 16 + wave * 2 + hw;
+
+    float acc[MR] = {};
+    if (n < N) {
+        const int64_t p = n / 16, rr = n & 15;
+#pragma unroll
+        for (int half = 0; half < kHalves; ++half) {
+            const int64_t k = (int64_t)half * 512 + (int64_t)h * 32;
+            uint4 lo;
+            float s, mn;
+            const int64_t c = k / 32;
+            if constexpr (P16) {
+                const size_t tile_off = (size_t)(p * kChunks + c) * 256 + (size_t)rr * 16;
+                lo = d2s_load_u4_slc(q, (uint32_t)tile_off);
+                s = bf16_bits_to_f32(scale[(p * kGroups + k / G) * 16 + rr]);
+                mn = bf16_bits_to_f32(minv[(p * kGroups + k / G) * 16 + rr]);
+            } else {
+                const size_t tile_off = (size_t)n * (K / 2) + (size_t)c * 16;
+                lo = d2s_load_u4_slc(q, (uint32_t)tile_off);
+                s = bf16_bits_to_f32(scale[n * kGroups + k / G]);
+                mn = bf16_bits_to_f32(minv[n * kGroups + k / G]);
+            }
+            const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
+            uint32_t cp[16];
+#pragma unroll
+            for (int pr = 0; pr < 16; ++pr) {
+                const uint32_t b = (words[pr / 4] >> (8 * (pr % 4))) & 0xFFu;
+                cp[pr] = pack_bf16_pair_exact((float)(b & 0xFu), (float)(b >> 4));
+            }
+#pragma unroll
+            for (int r = 0; r < MR; ++r) {
+                if (r < M) {
+                    const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)r * K + k);
+                    const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
+                    const uint32_t xw[16] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w,
+                                             u2.x, u2.y, u2.z, u2.w, u3.x, u3.y, u3.z, u3.w};
+                    float dot = 0.f, xsum = 0.f;
+#pragma unroll
+                    for (int pr = 0; pr < 16; ++pr) {
+                        dot = dot2(xw[pr], cp[pr], dot);
+                        xsum = dot2(xw[pr], kOnePair, xsum);
+                    }
+                    acc[r] += fmaf(s, dot, fmaf(mn, xsum, 0.f));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        for (int off = 8; off >= 1; off >>= 1) acc[r] += __shfl_xor(acc[r], off);
+        if (n < N && r < M && h == 0) y[(int64_t)r * N + n] = acc[r];
     }
 }
 
@@ -801,11 +873,37 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
                 default: launch_chunk(k_c, std::integral_constant<int, 8>{}, t0, ct); break;
             }
         };
-        // Chunk T > 8 (e.g. T=9..16 from suffix-draft-max=10 verify batches) into <=8-row fast_q4 launches.
-        for (int64_t t0 = 0; t0 < T; t0 += 8) {
-            const int64_t ct = std::min<int64_t>(8, T - t0);
-            if (p.R == 512) dispatch_mr(std::integral_constant<int64_t, 512>{}, t0, ct);
-            else dispatch_mr(std::integral_constant<int64_t, 1024>{}, t0, ct);
+        // Multi-slot batches (T >= 17, lm_head_2s): hardware WMMA Q4 preview runs at ~808-831 us (4.5x faster than
+        // dot2 streamx<24> at 3775 us). Stage 3 exact Q8 gather and adaptive guard stay unchanged; solo/M<=16 stays
+        // on the 0-ULP dot2 path. Deterministic across repeated runs (AGENTS.md 4.3).
+        if (mall_mode == 1 && T >= 17 && (p.V % 128) == 0 && (p.R % 64) == 0 &&
+            reinterpret_cast<uintptr_t>(xr) % 16 == 0 && reinterpret_cast<uintptr_t>(preview) % 16 == 0) {
+            linear_q4_wmma(xr, p.P_q4, preview, T, Act::BF16, Act::F32, stream);
+        } else if (mall_mode == 1 && T > 8 && T <= 24) {
+            auto launch_streamx = [&](auto k_c, auto mr_c) {
+                constexpr int64_t RK = decltype(k_c)::value;
+                constexpr int MR = decltype(mr_c)::value;
+                if (p16)
+                    draft2s_preview_q4_streamx_kernel<RK, MR, true><<<qgrid, kThreads, 0, stream>>>(
+                        xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, T, p.V);
+                else
+                    draft2s_preview_q4_streamx_kernel<RK, MR, false><<<qgrid, kThreads, 0, stream>>>(
+                        xr, p.P_q4.q, p.P_q4.scale, p.P_q4.minv, preview, T, p.V);
+            };
+            if (T <= 16) {
+                if (p.R == 512) launch_streamx(std::integral_constant<int64_t, 512>{}, std::integral_constant<int, 16>{});
+                else launch_streamx(std::integral_constant<int64_t, 1024>{}, std::integral_constant<int, 16>{});
+            } else {
+                if (p.R == 512) launch_streamx(std::integral_constant<int64_t, 512>{}, std::integral_constant<int, 24>{});
+                else launch_streamx(std::integral_constant<int64_t, 1024>{}, std::integral_constant<int, 24>{});
+            }
+        } else {
+            // Chunk T > 8 (non-stream-all or T > 24) into <=8-row fast_q4 launches.
+            for (int64_t t0 = 0; t0 < T; t0 += 8) {
+                const int64_t ct = std::min<int64_t>(8, T - t0);
+                if (p.R == 512) dispatch_mr(std::integral_constant<int64_t, 512>{}, t0, ct);
+                else dispatch_mr(std::integral_constant<int64_t, 1024>{}, t0, ct);
+            }
         }
     } else {
         linear_q4(xr, p.P_q4, preview, T, Act::BF16, Act::F32, stream);
