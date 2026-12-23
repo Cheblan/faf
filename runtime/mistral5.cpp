@@ -1399,6 +1399,8 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         const float *sc_norm = (bi.ffn == 'E') ? b.moe_shortcut_pre_norm : nullptr;
         void *sc_out = (bi.ffn == 'E') ? s_in_buf_.get() : nullptr;
 
+        // Large chunks are single-sequence prefill: their GDP path below reads proj_dst, not the raw ht4_sc_.y_f32.
+        const bool large_prefill = T >= 32 && !(save_verify && T <= kMaxVerifyRows) && runs.size() == 1;
         if (b.gdp_in_proj.bits == 10) {
             ht4_sc_.ensure_x(T * b.gdp_in_proj.ht4.K);
             if (T <= 32) ht4_sc_.ensure_y(T * b.gdp_in_proj.ht4.N);
@@ -1412,7 +1414,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             if (T <= 16) {
                 ht4_x_packed_ = false;
                 linear_ht4_raw(ht4_sc_.x_f16, b.gdp_in_proj.ht4, ht4_sc_.y_f32, T, stream_);
-            } else if (T <= 32) {
+            } else if (T <= 32 && !large_prefill) {
                 ht4_x_packed_ = false;
                 linear_ht4_raw_wmma(ht4_sc_.x_f16, b.gdp_in_proj.ht4, ht4_sc_.y_f32, T, stream_);
             } else if (ht4_x_packed_) {
@@ -1423,7 +1425,8 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 FAF_CHECK(ok, "mistral5: linear_ht4_from_packed_rot declined gdp_in_proj");
             } else {
                 PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-                linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_in_proj.ht4, proj_dst, T <= 32 ? ht4_sc_.y_f32 : nullptr, T, act, stream_, &ht4_sc_);
+                linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_in_proj.ht4, proj_dst,
+                                    (T <= 32 && !large_prefill) ? ht4_sc_.y_f32 : nullptr, T, act, stream_, &ht4_sc_);
             }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.attn_read_logit, b.attn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -1447,8 +1450,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         fs.nh = dm.gdp_nh;
         fs.in_ts = gdp_c + gdp_o;
         fs.db_ts = dm.gdp_hv + dm.gdp_hv * dm.gdp_nh;
-        if (T >= 32 && !(save_verify && T <= kMaxVerifyRows) && runs.size() == 1) {
-            // Large chunks are single-sequence prefill.
+        if (large_prefill) {
             SeqState &st = seqs_[runs.front().seq];
             const int64_t pos0 = runs.front().pos;
             const GdpState &gs_in = st.gdp[g];
@@ -1525,7 +1527,8 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                         FAF_CHECK(ok, "mistral5: linear_ht4_from_packed_rot declined gdp_wo after pack_out");
                     } else {
                         linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_wo.ht4, mixer_out_.get(),
-                                            T <= 32 ? ht4_sc_.y_f32 : nullptr, T, act, stream_, &ht4_sc_);
+                                            (T <= 32 && !large_prefill) ? ht4_sc_.y_f32 : nullptr, T, act, stream_,
+                                            &ht4_sc_);
                     }
                 }
             } else {
