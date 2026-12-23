@@ -199,7 +199,7 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
             });
             neg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_neg0).count();
         }
-        if (step == 0 && std::getenv("WAN_VIDEO_DEBUG")) {
+        if (std::getenv("WAN_VIDEO_DEBUG")) {
             double vmin = 1e30, vmax = -1e30, vsum = 0, vsum2 = 0;
             for (double v : vel) {
                 vmin = std::fmin(vmin, v);
@@ -209,11 +209,23 @@ void WanVideoGenerator::generate(const float *text, int64_t text_len, const std:
             }
             const double vmean = vsum / (double)vel.size();
             const double vstd = std::sqrt(vsum2 / (double)vel.size() - vmean * vmean);
-            std::fprintf(stderr, "DEBUG step0 velocity: min=%.4f max=%.4f mean=%.4f std=%.4f\n", vmin, vmax, vmean,
-                         vstd);
+            std::fprintf(stderr, "DEBUG step%d velocity: min=%.4f max=%.4f mean=%.4f std=%.4f\n", step, vmin, vmax,
+                         vmean, vstd);
         }
 
         // flow_prediction -> x0, then the corrector (before the predictor) + predictor.
+        if (std::getenv("WAN_VIDEO_DEBUG")) {
+            double xmin = 1e30, xmax = -1e30, xs = 0, xs2 = 0;
+            for (double v : x) {
+                xmin = std::fmin(xmin, v);
+                xmax = std::fmax(xmax, v);
+                xs += v;
+                xs2 += v * v;
+            }
+            const double xm = xs / (double)x.size();
+            std::fprintf(stderr, "DEBUG step%d pre-update x: min=%.4f max=%.4f mean=%.4f std=%.4f\n", step, xmin, xmax,
+                         xm, std::sqrt(xs2 / (double)x.size() - xm * xm));
+        }
         if (std::getenv("WAN_VIDEO_DEBUG"))
             std::fprintf(stderr, "DBG step %d: unipc\n", step), fflush(stderr);
         const auto t_unipc0 = std::chrono::steady_clock::now();

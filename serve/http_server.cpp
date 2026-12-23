@@ -2043,6 +2043,13 @@ void HttpServer::routes() {
         if (const json::Value *v = body.find("steps")) r.steps = (int)v->as_int("steps");
         if (const json::Value *v = body.find("seed")) r.seed = (uint64_t)v->as_int("seed");
         if (const json::Value *v = body.find("fps")) r.fps = (int)v->as_int("fps");
+        // Wan2.2-TI2V-5B is documented for 720P only (1280x704 / 704x1280). Other sizes are
+        // out-of-distribution: the official stack renders flat mush and ours saturates to garbage,
+        // so refuse loudly instead of silently returning nonsense.
+        if ((r.width != 1280 || r.height != 704) && (r.width != 704 || r.height != 1280))
+            return send_error(res, 400,
+                              "unsupported resolution: Wan2.2-TI2V-5B supports 1280x704 and 704x1280 only",
+                              "invalid_request_error", "width");
         try {
             const std::string id = video_jobs_->submit(r);
             json::Value out = json::Value::object();

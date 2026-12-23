@@ -112,6 +112,14 @@ int main(int argc, char **argv) {
 
     // Final normalized latent (for loop-level golden comparison).
     const auto &zl = gen.final_latent();
+    if (std::getenv("WAN_DUMP_LATENT")) {
+        std::FILE *lf = std::fopen((std::string(out_dir) + "/latent.f32").c_str(), "wb");
+        if (lf) {
+            for (float v : zl) std::fwrite(&v, 4, 1, lf);
+            std::fclose(lf);
+            std::printf("dumped latent %zu elems\n", zl.size());
+        }
+    }
     long bad_lat = 0;
     for (double v : zl)
         if (!std::isfinite(v)) ++bad_lat;

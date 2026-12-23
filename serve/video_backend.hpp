@@ -38,8 +38,8 @@ struct VideoGenRequest {
     std::string prompt;
     std::string negative_prompt;  // CFG negative prompt ("" = the pipeline default: UMT5("") embed)
     double guidance_scale = 1.0;  // >1 enables classifier-free guidance
-    int width = 512;
-    int height = 512;
+    int width = 1280;
+    int height = 704;
     int num_frames = 17;
     int steps = 20;
     uint64_t seed = 1234;
