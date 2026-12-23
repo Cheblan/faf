@@ -347,9 +347,9 @@ __global__ void __launch_bounds__(kFusedLinThreads)
     if (!is_last) return;
     if (threadIdx.x == 0) *done_cnt = 0u;
 
-    // One wave32 per token m = 0..MR-1 (MR <= 8 <= 8 waves/block).
-    if (wave >= MR) return;
-    const int64_t m = wave;
+    // One wave32 per token m = 0..MR-1; loop stride 8 waves/block for MR > 8.
+    constexpr int kWaves = kFusedLinThreads / 32;
+    for (int64_t m = wave; m < MR; m += kWaves) {
     const float *row = logits + m * N;
 
     float v[NV];
@@ -378,9 +378,10 @@ __global__ void __launch_bounds__(kFusedLinThreads)
             id_row[a] = -1;
             coef_row[a] = __builtin_nanf("");
         }
-        return;
+        continue;
     }
     router_topk_wave<NV>(v, k, lane, id_row, coef_row, has_shared, shared_id, sl);
+    }
 }
 
 }  // namespace
@@ -388,7 +389,7 @@ __global__ void __launch_bounds__(kFusedLinThreads)
 void linear_bf16w_moe_router(const uint16_t *x, const uint16_t *w, float *logits, int64_t M, int64_t E, int64_t K,
                              int64_t k, bool has_shared, int32_t shared_id, int32_t *ids, float *coef, uint32_t *err,
                              uint32_t *done_cnt, hipStream_t stream) {
-    FAF_CHECK(M >= 1 && M <= 8, "linear_bf16w_moe_router: M = ", M, ", expected 1..8");
+    FAF_CHECK(M >= 1 && M <= 16, "linear_bf16w_moe_router: M = ", M, ", expected 1..16");
     FAF_CHECK(E >= 1 && E <= 512, "linear_bf16w_moe_router: E = ", E, ", expected 1..512");
     FAF_CHECK(K % kW8 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 &&
                     reinterpret_cast<uintptr_t>(w) % 16 == 0,
@@ -423,7 +424,15 @@ void linear_bf16w_moe_router(const uint16_t *x, const uint16_t *w, float *logits
         case 5: by_nv(std::integral_constant<int, 5>{}); break;
         case 6: by_nv(std::integral_constant<int, 6>{}); break;
         case 7: by_nv(std::integral_constant<int, 7>{}); break;
-        default: by_nv(std::integral_constant<int, 8>{}); break;
+        case 8: by_nv(std::integral_constant<int, 8>{}); break;
+        case 9: by_nv(std::integral_constant<int, 9>{}); break;
+        case 10: by_nv(std::integral_constant<int, 10>{}); break;
+        case 11: by_nv(std::integral_constant<int, 11>{}); break;
+        case 12: by_nv(std::integral_constant<int, 12>{}); break;
+        case 13: by_nv(std::integral_constant<int, 13>{}); break;
+        case 14: by_nv(std::integral_constant<int, 14>{}); break;
+        case 15: by_nv(std::integral_constant<int, 15>{}); break;
+        default: by_nv(std::integral_constant<int, 16>{}); break;
     }
     FAF_HIP_CHECK_LAUNCH("linear_bf16w_moe_router M=", M, " E=", E, " K=", K);
 }

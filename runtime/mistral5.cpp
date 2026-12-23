@@ -409,6 +409,13 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     gdp_normed_ = alloc_act(max_chunk_ * gdp_o, "gdp_normed");
 
     const int64_t v_rows = std::min(max_chunk_, kMaxVerifyRows);
+    gdp_state_to_block_.assign(static_cast<size_t>(dm.n_gdp), -1);
+    for (int64_t b = 0; b < dm.n_blocks; ++b) {
+        const auto &bi = dm.blocks[static_cast<size_t>(b)];
+        if (bi.mixer == 'M' && bi.state_idx >= 0 && bi.state_idx < dm.n_gdp) {
+            gdp_state_to_block_[static_cast<size_t>(bi.state_idx)] = b;
+        }
+    }
     verify_gdp_proj_.reserve(dm.n_gdp);
     verify_gdp_db_.reserve(dm.n_gdp);
     for (int g = 0; g < dm.n_gdp; ++g) {
@@ -922,8 +929,8 @@ void Mistral5Session::run_linear(const void *x, const QWeightView &w, void *y, i
         return;
     }
     FAF_CHECK(w.bits == 8, "Mistral5Session: unsupported QWeightView bits=", w.bits);
-    // Keep the entire verify range on the same reduction as a solo decode, including a full 16-row batch.
-    if (M > kMaxVerifyRows && (w.q8.K % 64) == 0) {
+    // Keep the entire solo/decode range (M <= 16) on the same reduction as a solo decode; M >= 17 uses WMMA.
+    if (M > 16 && (w.q8.K % 64) == 0) {
         linear_pack_x_f16(x, x_packed_.get(), M, w.q8.K, act, stream_);
         linear_q8_wmma_packed(x_packed_.get(), w.q8, y, M, out_act, stream_);
     } else {
@@ -1246,7 +1253,7 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
             linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.ht4, out, nullptr, T, act,
                                 stream_);
         }
-    } else if (T > kMaxVerifyRows && act == Act::BF16 && b.shared_w1.bits == 8 && b.shared_w2.bits == 8 &&
+    } else if (T > 16 && act == Act::BF16 && b.shared_w1.bits == 8 && b.shared_w2.bits == 8 &&
                b.shared_w1.q8.G == 64 && b.shared_w1.q8.layout == WeightLayout::Panel16 &&
                (b.shared_w1.q8.N % 64) == 0 && (b.shared_w1.q8.K % 64) == 0 && (b.shared_w2.q8.K % 64) == 0) {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
@@ -1373,6 +1380,40 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             }
         } else {
             // Only recurrence is sequence-local. The packed input, gate and output projections stay shared.
+            if (runs.size() > 1 && runs.size() <= static_cast<size_t>(kMaxGdpBatch)) {
+                VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kGdnAttn);
+                GdpFrontHt4Run fr[kMaxGdpBatch];
+                GdpDeltaRun dr[kMaxGdpBatch];
+                const bool use_ht4_front = (b.gdp_in_proj.bits == 10 && T <= 16 && (fs.in_ts % 128) == 0);
+                for (size_t ri = 0; ri < runs.size(); ++ri) {
+                    const auto &r = runs[ri];
+                    SeqState &st = seqs_[r.seq];
+                    const GdpState &gs_in = st.gdp[g];
+                    GdpState &gs_out = save_verify ? st.gdp_spare[g] : st.gdp[g];
+                    const size_t off = static_cast<size_t>(r.first) * elem_bytes_;
+                    auto *proj = static_cast<uint8_t *>(proj_dst) + off * fs.in_ts;
+                    const auto *db = static_cast<const uint8_t *>(db_dst) + off * fs.db_ts;
+                    auto *qkv = gdp_qkv_.get() + off * gdp_c;
+                    auto *beta = gdp_beta_.get() + r.first * dm.gdp_hv * dm.gdp_nh;
+                    auto *gate = gdp_g_.get() + r.first * dm.gdp_hv;
+                    if (use_ht4_front) {
+                        fr[ri] = {ht4_sc_.y_f32 + r.first * fs.in_ts, proj, db, gs_in.conv.get(), gs_out.conv.get(), qkv,
+                                  beta, gate, r.rows, r.pos == 0, save_verify && r.rows > 1};
+                    } else {
+                        fs.T = r.rows;
+                        gdp_front(proj, db, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), r.pos == 0,
+                                  b.gdp_A_log, b.gdp_dt_bias, qkv, beta, gate, act, stream_);
+                    }
+                    dr[ri] = {qkv, beta, gate, gs_in.s.get(), gs_out.s.get(), gdp_out_.get() + off * gdp_o, r.rows,
+                              r.pos == 0};
+                }
+                if (use_ht4_front) {
+                    gdp_front_from_ht4_batch(fr, static_cast<int>(runs.size()), b.gdp_in_proj.ht4.sv, fs, b.gdp_conv1d,
+                                             b.gdp_A_log, b.gdp_dt_bias, act, stream_);
+                }
+                gdp_delta_rule_batch(dr, static_cast<int>(runs.size()), dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
+                                     dm.gdp_nh, act, stream_);
+            } else {
             for (const auto &r : runs) {
                 VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kGdnAttn);
                 SeqState &st = seqs_[r.seq];
@@ -1396,6 +1437,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 gdp_delta_rule(qkv, beta, gate, r.rows, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv, dm.gdp_nh,
                                gs_in.s.get(), gs_out.s.get(), r.pos == 0, gdp_out_.get() + off * gdp_o, act, stream_,
                                GdpPath::PerToken);
+            }
             }
             if (b.gdp_wo.bits == 10 && T <= 16 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
                 ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
@@ -1478,7 +1520,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                     dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
                                     ablit_pos_only, ablit_rank);
             }
-        } else if (T > kMaxVerifyRows && act == Act::BF16 && b.ffn_w1.bits == 8 && b.ffn_w2.bits == 8 &&
+        } else if (T > 16 && act == Act::BF16 && b.ffn_w1.bits == 8 && b.ffn_w2.bits == 8 &&
                    b.ffn_w1.q8.G == 64 && b.ffn_w1.q8.layout == WeightLayout::Panel16 &&
                    (b.ffn_w1.q8.N % 64) == 0 && (b.ffn_w1.q8.K % 64) == 0 && (b.ffn_w2.q8.K % 64) == 0) {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -1652,14 +1694,7 @@ void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
             fs.nh = dm.gdp_nh;
             fs.in_ts = in_ts;
             fs.db_ts = db_ts;
-            int64_t blk_i = -1;
-            for (int64_t b = 0; b < dm.n_blocks; ++b) {
-                if (dm.blocks[static_cast<size_t>(b)].mixer == 'M' &&
-                    dm.blocks[static_cast<size_t>(b)].state_idx == static_cast<int>(g)) {
-                    blk_i = b;
-                    break;
-                }
-            }
+            const int64_t blk_i = gdp_state_to_block_[g];
             const Mistral5Model::Block &b = model_.block(blk_i);
             const auto off = static_cast<size_t>(st.verify_row) * elem_bytes_;
             gdp_front(verify_gdp_proj_[g].get() + off * in_ts, verify_gdp_db_[g].get() + off * db_ts,
@@ -1727,7 +1762,7 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
     std::array<Segment, kMaxVerifyRows> pairs;
     const auto *h_src = mtp_h_batch_.get();
     int64_t n = 0, count = 0;
-    EmbIds16 ids{};
+    std::array<int32_t, kMaxVerifyRows> ids{};
     for (const auto &r : runs) {
         if (r.drop) continue;
         const auto &st = seqs_[r.seq];
@@ -1754,13 +1789,19 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
                                 "keep_verify accepted hidden states");
             }
         }
-        for (int64_t j = first; j < r.rows; ++j) ids.v[n++] = st.verify_ids[j];
+        for (int64_t j = first; j < r.rows; ++j) ids[n++] = st.verify_ids[j];
     }
     if (!n) return;
-    if (model_.embed_is_q8())
-        embedding_lookup_ids16(ids, n, model_.embed_q8(), mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
-    else
-        embedding_lookup_ids16(ids, n, model_.embed(), dm.vocab, dm.d, mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+    for (int64_t off = 0; off < n; off += 16) {
+        const int64_t cn = std::min<int64_t>(16, n - off);
+        EmbIds16 chunk{};
+        for (int64_t t = 0; t < cn; ++t) chunk.v[t] = ids[off + t];
+        auto *dst = mtp_emb_batch_.get() + static_cast<size_t>(off) * stride;
+        if (model_.embed_is_q8())
+            embedding_lookup_ids16(chunk, cn, model_.embed_q8(), dst, act, emb_err_.get(), stream_);
+        else
+            embedding_lookup_ids16(chunk, cn, model_.embed(), dm.vocab, dm.d, dst, act, emb_err_.get(), stream_);
+    }
     rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, h_src, mtp.mtp_norm_h,
                         mtp_cat_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
     run_linear(mtp_cat_batch_.get(), mtp.mtp_linear, mtp_h_batch_.get(), n, act);

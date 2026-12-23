@@ -60,7 +60,7 @@ MemoryPlan plan_memory(const MemoryPlanInput &in) {
                 " rows, minimum ", in.row_cache_min_rows, " - expected >= 0");
     FAF_CHECK(in.row_cache_rows == 0 || in.row_cache_row_bytes > 0, "plan_memory: ", in.row_cache_rows,
                 " cached rows of 0 bytes each");
-    FAF_CHECK(in.slots >= 1 && in.slots <= 8, "plan_memory: ", in.slots, " slots, expected 1..8");
+    FAF_CHECK(in.slots >= 1 && in.slots <= 16, "plan_memory: ", in.slots, " slots, expected 1..16");
     FAF_CHECK(in.slots == 1 || in.slot_bytes > 0, "plan_memory: ", in.slots, " slots of 0 bytes each");
 
     MemoryPlan p;

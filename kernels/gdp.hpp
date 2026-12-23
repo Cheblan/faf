@@ -55,6 +55,40 @@ void gdp_delta_rule(const void *qkv, const float *beta, const float *g, int64_t 
                     int64_t Dv, int64_t nh, const float *state_in, float *state_out, bool reset_state, void *out,
                     Act act, hipStream_t stream, GdpPath path = GdpPath::Auto);
 
+constexpr int kMaxGdpBatch = 16;
+
+struct GdpFrontHt4Run {
+    const float *y_rot = nullptr;
+    void *z_out = nullptr;
+    const void *decay_beta = nullptr;
+    const void *conv_state_in = nullptr;
+    void *conv_state_out = nullptr;
+    void *qkv_out = nullptr;
+    float *beta = nullptr;
+    float *g = nullptr;
+    int64_t T = 0;
+    bool reset_state = false;
+    bool write_all_proj = false;
+};
+
+void gdp_front_from_ht4_batch(const GdpFrontHt4Run *runs, int n_runs, const float *sv, const GdpFrontShape &shape,
+                              const float *conv_w, const float *A_log, const float *dt_bias, Act act,
+                              hipStream_t stream);
+
+struct GdpDeltaRun {
+    const void *qkv = nullptr;
+    const float *beta = nullptr;
+    const float *g = nullptr;
+    const float *state_in = nullptr;
+    float *state_out = nullptr;
+    void *out = nullptr;
+    int64_t T = 0;
+    bool reset_state = false;
+};
+
+void gdp_delta_rule_batch(const GdpDeltaRun *runs, int n_runs, int64_t Hk, int64_t Dk, int64_t Hv, int64_t Dv,
+                          int64_t nh, Act act, hipStream_t stream);
+
 // Single-launch register-resident prefill GDP: conv1d+silu + decay/beta + L2-norm + Householder-3 scan + gated RMSNorm.
 // Supports in-place conv_state_in == conv_state_out and state_in == state_out; state layout is [Hv, Dv, Dk].
 void gdp_fused_scan(const void *in_proj, const void *decay_beta, const GdpFrontShape &s, const float *conv_w,
