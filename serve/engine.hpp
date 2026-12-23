@@ -513,6 +513,10 @@ struct GenerationRequest {
 constexpr const char *kThinkingStop =
     "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly "
     "now.\n</think>\n\n";
+// Qwen4's native template writes </think> with no newlines around it (</think><tool_call>, </think>answer).
+constexpr const char *kThinkingStopQwen4 =
+    "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly "
+    "now.</think>";
 
 // The reasoning text so far (its tail - the last few hundred bytes are enough) ends a sentence: it ends in a newline,
 // or in . ! ? (closing quotes / brackets / * after it allowed) right after a letter, `)` or a closing quote, outside
@@ -572,6 +576,7 @@ TailDecision text_end_guard(const OutputParser &parser, int64_t chars, int64_t v
 // What the engine feeds ahead of a tool call begun inside the think block (Engine::Options::think_close_on_call):
 // the template's think close; the newline before it is the model's own.
 constexpr const char *kThinkCloseBeforeCall = "</think>\n\n";
+constexpr const char *kThinkCloseBeforeCallQwen4 = "</think>";
 
 constexpr int64_t kMtpMaxDraft = 4;  // rejection-point buckets: j = 0, 1, 2 and 3 or more accepted drafts
 
@@ -872,6 +877,8 @@ public:
         // Read per chunk, so a prefill alone runs full chunks again as soon as the others finish.
         int64_t shared_chunk = 2048;
         int64_t prefill_yield_batches = 2;
+        // Use Qwen4's newline-free </think> close tokens (kThinkingStopQwen4 / kThinkCloseBeforeCallQwen4).
+        bool qwen4_think_close = false;
     };
 
     Engine(LmBackend &backend, const Tokenizer &tok, const Options &options);

@@ -511,7 +511,7 @@ void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, 
                            static_cast<const uint16_t *>(q), static_cast<const uint16_t *>(k_cache),
                            static_cast<const uint16_t *>(v_cache), topk_idx, static_cast<uint16_t *>(out), T, pos0,
                            topk, scale, block_table, page_stride_elems);
-    } else if (split_ws != nullptr && T <= 8 && (pos0 + 1) >= 32) {
+    } else if (split_ws != nullptr && T <= 16 && (pos0 + 1) >= 32) {
         const dim3 sgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T), static_cast<unsigned>(kDsaSplits));
         const dim3 mgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T));
         if (act == Act::BF16) {
@@ -1274,7 +1274,7 @@ void dsa_mqa_attention_kv8(const void *q, const Kv8View &kv, const int32_t *topk
                                stream, static_cast<const uint16_t *>(q), kv, topk_idx, static_cast<uint16_t *>(out),
                                T, pos0, topk, scale);
         }
-    } else if (split_ws != nullptr && T <= 8 && (pos0 + 1) >= 32) {
+    } else if (split_ws != nullptr && T <= 16 && (pos0 + 1) >= 32) {
         const dim3 sgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T), static_cast<unsigned>(kDsaSplits));
         const dim3 mgrid(static_cast<unsigned>(Hq), static_cast<unsigned>(T));
         if (act == Act::BF16) {

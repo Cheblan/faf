@@ -194,11 +194,12 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
       masker_(tok, backend.logits_row()),
       thinking_stop_(tok.is_tekken()
                          ? tok.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n[/THINK]\n\n")
-                         : tok.encode(kThinkingStop)),
+                         : tok.encode(options.qwen4_think_close ? kThinkingStopQwen4 : kThinkingStop)),
       nudge_{tok.encode(think_nudge1_text(options.think_nudge_wording)), tok.encode(kThinkNudge2)},
       nudge_nl_{tok.encode(std::string("\n\n") + think_nudge1_text(options.think_nudge_wording)),
                 tok.encode(std::string("\n\n") + kThinkNudge2)},
-      think_close_(tok.is_tekken() ? tok.encode("[/THINK]\n") : tok.encode(kThinkCloseBeforeCall)),
+      think_close_(tok.is_tekken() ? tok.encode("[/THINK]\n")
+                                   : tok.encode(options.qwen4_think_close ? kThinkCloseBeforeCallQwen4 : kThinkCloseBeforeCall)),
       call_begin_(tok.is_tekken() ? tok.id_of("[TOOL_CALLS]") : tok.id_of("<tool_call>")) {
     if (tok_.is_tekken()) {
         const int32_t limit = std::min<int32_t>(64, tok_.size());

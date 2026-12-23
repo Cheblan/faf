@@ -730,9 +730,10 @@ void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, 
     FAF_CHECK(std::isfinite(eps) && eps > 0.f, fn, ": eps must be finite and > 0, got ", eps);
     const int waves = kThreads / device_warp_size(kThreads);
     if (ks_override <= 0 && T >= 1 && device_warp_size(kThreads) == 32) {
-        if (T <= 8) {
-            // T<=2 fuses inv (CINV=true, 1 launch); T=3..8 runs KS-matched hc_inv_exact_kernel + CINV=false (95 VGPR).
-            // Same KS and reduction order across T=1..8 guarantees 0-ULP bit-identity between AR (M=1) and verify (M=2..8).
+        if (T <= 16) {
+            // T<=2 fuses inv (CINV=true, 1 launch); T=3..16 runs KS-matched hc_inv_exact_kernel + CINV=false (95 VGPR).
+            // Same KS and reduction order across T=1..16 guarantees 0-ULP bit-identity between AR (M=1), MTP-7 (M=2..8),
+            // and suffix-draft (M=9..16).
 #define FAF_HC_DOWN_MTKS_CALL(TT, G, MTV, KSV, P16V, CINV) \
     hc_down_mt_ks_kernel<TT, G, BITS, MTV, KSV, P16V, CINV><<<dim3((unsigned)((R + (8 / KSV) - 1) / (8 / KSV)), (unsigned)((T + (MTV) - 1) / (MTV))), dim3(kThreads), 0, stream>>>( \
         static_cast<const TT *>(x), w.q, w.scale, w.minv, R, w.K, d, (int)r, eps, T, h, w_in, inv)

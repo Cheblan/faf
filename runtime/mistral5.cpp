@@ -451,7 +451,7 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     const int64_t topk_ws_batch = std::min<int64_t>(max_chunk_, 128);
     idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(topk_ws_batch)), "idx_topk_ws");
     dsa_split_ws_ = DeviceBuffer<float>(
-        std::max<size_t>(64, dsa_mqa_split_workspace_bytes(8, dm.n_heads, dm.head_dim) / sizeof(float)), "dsa_split");
+        std::max<size_t>(64, dsa_mqa_split_workspace_bytes(16, dm.n_heads, dm.head_dim) / sizeof(float)), "dsa_split");
 
     const int64_t r_pad_max = (max_chunk_ + 15) & ~int64_t(15);
     ffn_mid_ = alloc_act(r_pad_max * dm.hidden_dim, "ffn_mid");
@@ -1138,7 +1138,7 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
 
     // The top-k table and split workspace are reused in stream order.
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(dm.head_dim));
-    float *sws = (T <= 8 && (pos0 + 1) >= 32) ? dsa_split_ws_.get() : nullptr;
+    float *sws = (T <= 16 && (pos0 + 1) >= 32) ? dsa_split_ws_.get() : nullptr;
     if (use_kv8) {
         Kv8View kv{};
         kv.store = kv_pool_->attn_kv_base(dsa_layer_idx);

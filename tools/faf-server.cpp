@@ -959,6 +959,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.text_end_guard = text_end_guard;
     eng_opts.literal_tags = literal_tags;
     eng_opts.think_close_on_call = think_close_on_call;
+    eng_opts.qwen4_think_close = (cfg.chat_template == ChatTemplate::Qwen4);
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
     eng_opts.degraded = degraded;
