@@ -55,8 +55,8 @@ inline uint16_t ht4_codebook_f16_bits_host(uint32_t state16) {
     return bits;
 }
 
-// Caller-owned staging for linear_ht4: the rotated x plane (>= M*K uint16) and the decode-path FP32
-// accumulator (>= M*N float, only read for M <= 16). Grow-only; ensure_* reallocates when it outgrows.
+// Caller-owned staging for linear_ht4: the rotated x plane (>= M*K uint16) and the small-M FP32
+// accumulator (>= M*N float, read for M <= 32). Grow-only; ensure_* reallocates when it outgrows.
 struct Ht4Scratch {
     uint16_t *x_f16 = nullptr;
     float *y_f32 = nullptr;
@@ -82,7 +82,7 @@ void linear_ht4_raw_wmma(const uint16_t *x_rot_f16, const Ht4DeviceView &w, floa
 
 // Full end-to-end HT4 linear:
 //   x [M, K] (16-byte aligned) -> y [M, N] (16-byte aligned), not overlapping x or scratches.
-//   scratch_x_f16 >= M * K uint16_t; scratch_y_f32 >= M * N float (unused for M > 16; may be nullptr if M > 16).
+//   scratch_x_f16 >= M * K uint16_t; scratch_y_f32 >= M * N float (unused for M > 32; may be nullptr if M > 16).
 void linear_ht4(const void *x, const Ht4DeviceView &w, void *y, uint16_t *scratch_x_f16, float *scratch_y_f32,
                 int64_t M, Act act, hipStream_t stream);
 void linear_ht4(const void *x, const Ht4DeviceView &w, void *y, uint16_t *scratch_x_f16, float *scratch_y_f32,

@@ -2821,7 +2821,8 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
         const float mlp_w = ablit_ ? ablit_->mlp_w[(size_t)i] : 0.0f;
         const int64_t Estack_p = D.experts + (sep ? 0 : 1);
-        const bool dedup_p16_q5 = small_dedup_min_t_ > 0 && T >= 17 && T <= 24 && l.gate_up.bits == 5 &&
+        const int64_t dedup_p16_max_t = 21;
+        const bool dedup_p16_q5 = small_dedup_min_t_ > 0 && T >= 17 && T <= dedup_p16_max_t && l.gate_up.bits == 5 &&
                                   l.gate_up.q5.layout == Q5Layout::Panel16 && l.down.bits == 5 &&
                                   l.down.q5.layout == Q5Layout::Panel16 && D.inter == 512 && D.d % 16 == 0 &&
                                   Estack_p <= 1024 && T * A <= 256 && small_dedup_ws_bytes_ > 0 &&
