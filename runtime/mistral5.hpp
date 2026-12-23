@@ -238,7 +238,7 @@ public:
     bool publish_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t pos);
     bool restore_shared_prefix(int seq, const std::vector<int32_t> &tokens, int64_t n_pages);
 
-    static constexpr int64_t kMaxVerifyRows = 24;
+    static constexpr int64_t kMaxVerifyRows = 32;
 
     struct Candidates {
         int64_t rows = 0;

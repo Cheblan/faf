@@ -375,6 +375,12 @@ __device__ __forceinline__ float dot_mxfp4_q4_global(const uint32_t *__restrict_
     return fmaf(bsum, sc, acc);
 }
 
+__device__ __forceinline__ uint4 mxfp4_load_nt_u4(const uint4 *p) {
+    using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
 // 32-lane per row (4 rows/block), NO s_h LDS staging and NO inner-loop __syncthreads().
 // Reads h directly from L0/L1 cache via uint4 loads; exact 0-ULP order vs mxfp4_combine_partial_kernel.
 template <typename T>
@@ -407,12 +413,232 @@ void mxfp4_combine_partial_nolds_kernel(const T *__restrict__ h, const uint8_t *
 
     float acc = 0.0f;
     for (int64_t blk = lane; blk < num_blk; blk += 32) {
-        const float sc = ue8m0_to_f32(sc_row[blk]);
-        const uint4 q4 = *reinterpret_cast<const uint4 *>(q_row + (blk << 4));
+        const float sc = ue8m0_to_f32(__builtin_nontemporal_load(sc_row + blk));
+        const uint4 q4 = mxfp4_load_nt_u4(reinterpret_cast<const uint4 *>(q_row + (blk << 4)));
         acc = dot_mxfp4_q4_global<T>(s_lut, q4, sc, h_row, blk << 5, acc);
     }
     acc = wave32_sum(acc);
     if (lane == 0) partial[ma * K_out + n] = acc;
+}
+
+// Fast BF16 K=768 dedup gather: non-temporal streaming loads for w1_q/w1_sc keep x (<=48 KiB at M=32) pinned
+// in L1/L2 without s_x LDS staging or barriers. All 3 blocks/lane are unpacked once across all routed tokens
+// per unique expert. Exact 0-ULP order vs mxfp4_gather_clamped_relu2_dedup_kernel.
+__launch_bounds__(kDedupThreads) FAF_CUMODE __global__
+void mxfp4_gather_clamped_relu2_dedup_k768_nt_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ w_q,
+                                                     const uint8_t *__restrict__ w_sc, int64_t E,
+                                                     const int32_t *__restrict__ ws, int64_t M, int64_t A, int64_t I,
+                                                     uint16_t *__restrict__ h, float clamp_scale) {
+    constexpr int64_t K = 768;
+    const int32_t n_unique = faf_uniform_i32(ws[0]);
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= n_unique) return;
+
+    const int64_t S = M * A;
+    const int32_t *u_expert = ws + 1;
+    const int32_t *u_count = u_expert + S;
+    const int32_t *u_slots = u_count + S;
+
+    const int32_t eid = faf_uniform_i32(u_expert[u]);
+    const int cnt = faf_uniform_i32(u_count[u]);
+    const int32_t *slots = u_slots + u * kSmallDedupMaxM;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int sub_row = lane >> 3;
+    const int sub_lane = lane & 7;
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * 16 + (tid >> 5) * 4 + sub_row;
+    if (n >= I) return;
+
+    if (eid < 0 || eid >= E) {
+        if (sub_lane == 0) {
+            for (int r = 0; r < cnt; ++r) store(h, static_cast<int64_t>(slots[r]) * I + n, 0.0f);
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_lut[256];
+    init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
+    __syncthreads();
+
+    const int64_t row = static_cast<int64_t>(eid) * I + n;
+    const uint4 *qb = reinterpret_cast<const uint4 *>(w_q + row * (K >> 1));
+    const uint8_t *sc_row = w_sc + row * (K >> 5);
+
+    uint4 q4s[3];
+    float scs[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int blk = sub_lane + k * 8;
+        q4s[k] = mxfp4_load_nt_u4(qb + blk);
+        scs[k] = ue8m0_to_f32(__builtin_nontemporal_load(sc_row + blk));
+    }
+    uint32_t p[3][16];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) unpack_mxfp4_q4(s_lut, q4s[k], p[k]);
+
+    for (int r = 0; r < cnt; ++r) {
+        const int32_t sl = slots[r];
+        const uint16_t *xp = x + static_cast<int64_t>(sl / A) * K;
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int blk = sub_lane + k * 8;
+            const uint4 *xv = reinterpret_cast<const uint4 *>(xp + (blk << 5));
+            float bs = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint4 x4 = xv[i];
+                bs = dot2(p[k][i * 4 + 0], x4.x, bs);
+                bs = dot2(p[k][i * 4 + 1], x4.y, bs);
+                bs = dot2(p[k][i * 4 + 2], x4.z, bs);
+                bs = dot2(p[k][i * 4 + 3], x4.w, bs);
+            }
+            acc = fmaf(bs, scs[k], acc);
+        }
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) acc += __shfl_down(acc, off, 32);
+        if (sub_lane == 0) {
+            store(h, static_cast<int64_t>(sl) * I + n, clamped_relu2_f32(acc, clamp_scale));
+        }
+    }
+}
+
+// Fast BF16 I=4096 non-dedup combine partial (M=1 decode): 4 blocks/lane issued upfront with NT loads.
+__launch_bounds__(kDedupThreads) FAF_CUMODE __global__
+void mxfp4_combine_partial_i4096_nt_kernel(const uint16_t *__restrict__ h, const uint8_t *__restrict__ w_q,
+                                             const uint8_t *__restrict__ w_sc, int64_t E,
+                                             const int32_t *__restrict__ ids, int64_t M, int64_t A, int64_t K_out,
+                                             float *__restrict__ partial) {
+    constexpr int64_t I = 4096;
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * 4 + wave_id;
+    const int64_t ma = static_cast<int64_t>(blockIdx.y);
+    if (ma >= M * A || n >= K_out) return;
+
+    const int32_t eid = faf_uniform_i32(ids[ma]);
+    if (eid < 0 || eid >= E) {
+        if (lane == 0) partial[ma * K_out + n] = 0.0f;
+        return;
+    }
+
+    __shared__ uint32_t s_lut[256];
+    init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
+    __syncthreads();
+
+    const int64_t row = static_cast<int64_t>(eid) * K_out + n;
+    const uint4 *qb = reinterpret_cast<const uint4 *>(w_q + row * (I >> 1));
+    const uint8_t *sc_row = w_sc + row * (I >> 5);
+    const uint16_t *hp = h + ma * I;
+
+    uint4 q4s[4];
+    float scs[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int blk = lane + k * 32;
+        q4s[k] = mxfp4_load_nt_u4(qb + blk);
+        scs[k] = ue8m0_to_f32(__builtin_nontemporal_load(sc_row + blk));
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        uint32_t p[16];
+        unpack_mxfp4_q4(s_lut, q4s[k], p);
+        const int blk = lane + k * 32;
+        const uint4 *xv = reinterpret_cast<const uint4 *>(hp + (blk << 5));
+        float bs = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint4 x4 = xv[i];
+            bs = dot2(p[i * 4 + 0], x4.x, bs);
+            bs = dot2(p[i * 4 + 1], x4.y, bs);
+            bs = dot2(p[i * 4 + 2], x4.z, bs);
+            bs = dot2(p[i * 4 + 3], x4.w, bs);
+        }
+        acc = fmaf(bs, scs[k], acc);
+    }
+    acc = wave32_sum(acc);
+    if (lane == 0) partial[ma * K_out + n] = acc;
+}
+
+// Fast BF16 I=4096 dedup combine partial: non-temporal streaming loads for w2_q/w2_sc keep h pinned in
+// L2/MALL, all 4 blocks/lane issued upfront and unpacked once across all routed tokens for each expert.
+// Exact 0-ULP order vs mxfp4_combine_partial_nolds_kernel.
+__launch_bounds__(kDedupThreads) FAF_CUMODE __global__
+void mxfp4_combine_partial_dedup_i4096_nt_kernel(const uint16_t *__restrict__ h, const uint8_t *__restrict__ w_q,
+                                                   const uint8_t *__restrict__ w_sc, int64_t E,
+                                                   const int32_t *__restrict__ ws, int64_t M, int64_t A,
+                                                   int64_t K_out, float *__restrict__ partial) {
+    constexpr int64_t I = 4096;
+    const int32_t n_unique = faf_uniform_i32(ws[0]);
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= n_unique) return;
+
+    const int64_t S = M * A;
+    const int32_t *u_expert = ws + 1;
+    const int32_t *u_count = u_expert + S;
+    const int32_t *u_slots = u_count + S;
+
+    const int32_t eid = faf_uniform_i32(u_expert[u]);
+    const int cnt = faf_uniform_i32(u_count[u]);
+    const int32_t *slots = u_slots + u * kSmallDedupMaxM;
+
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t n = static_cast<int64_t>(blockIdx.x) * 4 + wave_id;
+    if (n >= K_out) return;
+
+    if (eid < 0 || eid >= E) {
+        if (lane == 0) {
+            for (int r = 0; r < cnt; ++r) partial[static_cast<int64_t>(slots[r]) * K_out + n] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_lut[256];
+    init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
+    __syncthreads();
+
+    const int64_t row = static_cast<int64_t>(eid) * K_out + n;
+    const uint4 *qb = reinterpret_cast<const uint4 *>(w_q + row * (I >> 1));
+    const uint8_t *sc_row = w_sc + row * (I >> 5);
+
+    uint4 q4s[4];
+    float scs[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int blk = lane + k * 32;
+        q4s[k] = mxfp4_load_nt_u4(qb + blk);
+        scs[k] = ue8m0_to_f32(__builtin_nontemporal_load(sc_row + blk));
+    }
+    uint32_t p[4][16];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) unpack_mxfp4_q4(s_lut, q4s[k], p[k]);
+
+    for (int r = 0; r < cnt; ++r) {
+        const uint16_t *hp = h + static_cast<int64_t>(slots[r]) * I;
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int blk = lane + k * 32;
+            const uint4 *xv = reinterpret_cast<const uint4 *>(hp + (blk << 5));
+            float bs = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint4 x4 = xv[i];
+                bs = dot2(p[k][i * 4 + 0], x4.x, bs);
+                bs = dot2(p[k][i * 4 + 1], x4.y, bs);
+                bs = dot2(p[k][i * 4 + 2], x4.z, bs);
+                bs = dot2(p[k][i * 4 + 3], x4.w, bs);
+            }
+            acc = fmaf(bs, scs[k], acc);
+        }
+        const float v = wave32_sum(acc);
+        if (lane == 0) partial[static_cast<int64_t>(slots[r]) * K_out + n] = v;
+    }
 }
 
 // 32-lane per row (4 rows/block) dedup combine partial, NO s_h LDS staging and NO inner-loop __syncthreads().
@@ -577,7 +803,7 @@ inline void launch_mxfp4_combine_reduce_t(const float *partial, const int32_t *i
                                           float norm_eps, hipStream_t stream) {
     if (norm_w != nullptr && K_out <= 2048) {
         if constexpr (sizeof(T) == 2) {
-            if (M <= 16 && A == 10 && K_out == 768) {
+            if (M <= 64 && A == 10 && K_out == 768) {
                 hipLaunchKernelGGL((mxfp4_combine_reduce_rmsnorm_kernel<T, true>), dim3(static_cast<unsigned>(M)),
                                    dim3(256), 0, stream, partial, ids, coef, E, M, A, K_out, norm_w, norm_eps, y);
                 return;
@@ -1613,7 +1839,11 @@ void linear_mxfp4_experts_gather_clamped_relu2_dedup(const void *x, const Mxfp4D
     const dim3 grid(static_cast<unsigned>((I + 15) / 16), static_cast<unsigned>(M * A));
     const dim3 block(kDedupThreads);
     if (act == Act::BF16) {
-        if (M <= 2) {
+        if (K == 768) {
+            hipLaunchKernelGGL(mxfp4_gather_clamped_relu2_dedup_k768_nt_kernel, grid, block, 0, stream,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, I, static_cast<uint16_t *>(h), clamp_scale);
+        } else if (M <= 2) {
             hipLaunchKernelGGL((mxfp4_gather_clamped_relu2_dedup_kernel<uint16_t, 2, 768>), grid, block, 0, stream,
                                static_cast<const uint16_t *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws),
                                M, A, I, K, static_cast<uint16_t *>(h), clamp_scale);
@@ -1647,8 +1877,13 @@ void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int6
     if (partial != nullptr) {
         const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
         if (act == Act::BF16) {
-            hipLaunchKernelGGL(mxfp4_combine_partial_nolds_kernel<uint16_t>, grid, dim3(kDedupThreads), 0, stream,
-                               static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out, I, partial);
+            if (I == 4096) {
+                hipLaunchKernelGGL(mxfp4_combine_partial_i4096_nt_kernel, grid, dim3(kDedupThreads), 0, stream,
+                                   static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out, partial);
+            } else {
+                hipLaunchKernelGGL(mxfp4_combine_partial_nolds_kernel<uint16_t>, grid, dim3(kDedupThreads), 0, stream,
+                                   static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out, I, partial);
+            }
             launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y),
                                                     norm_w, norm_eps, stream);
         } else {
@@ -1685,9 +1920,15 @@ void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2
     const int64_t I = w2.K;
     const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
     if (act == Act::BF16) {
-        hipLaunchKernelGGL((mxfp4_combine_partial_dedup_nolds_kernel<uint16_t, 2>), grid, dim3(kDedupThreads), 0,
-                           stream, static_cast<const uint16_t *>(h), w2.q, w2.scale, E,
-                           static_cast<const int32_t *>(ws), M, A, K_out, I, partial);
+        if (I == 4096) {
+            hipLaunchKernelGGL(mxfp4_combine_partial_dedup_i4096_nt_kernel, grid, dim3(kDedupThreads), 0, stream,
+                               static_cast<const uint16_t *>(h), w2.q, w2.scale, E,
+                               static_cast<const int32_t *>(ws), M, A, K_out, partial);
+        } else {
+            hipLaunchKernelGGL((mxfp4_combine_partial_dedup_nolds_kernel<uint16_t, 2>), grid, dim3(kDedupThreads), 0,
+                               stream, static_cast<const uint16_t *>(h), w2.q, w2.scale, E,
+                               static_cast<const int32_t *>(ws), M, A, K_out, I, partial);
+        }
         launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y), norm_w,
                                                 norm_eps, stream);
     } else {
