@@ -184,6 +184,13 @@ target_link_libraries(convert_wan PRIVATE strix_formats)
 
 add_executable(verify_qwen_image tools/verify_qwen_image.cpp)
 target_link_libraries(verify_qwen_image PRIVATE strix_formats)
+# CPU parity harness for the FLUX.2 VAE (runtime/flux2_vae): host-only mirror of the engine forward over
+# the same flux2_vae.faf weights, FP32 + OpenMP (the golden diffusers side runs CPU-only too; see
+# tools/ref_flux2_vae.py). No kernels, no HIP - just formats (FafFile) + the mirror.
+add_executable(parity_flux2_vae tools/parity_flux2_vae.cpp)
+target_link_libraries(parity_flux2_vae PRIVATE strix_formats)
+target_compile_options(parity_flux2_vae PRIVATE -fopenmp)
+target_link_options(parity_flux2_vae PRIVATE -fopenmp)
 
 add_executable(convert_ngram_table tools/convert_ngram_table.cpp)
 target_link_libraries(convert_ngram_table PRIVATE strix_formats)
@@ -258,7 +265,7 @@ add_library(strix_model_llm STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp run
     runtime/ngram_rows.cpp runtime/ngram_table.cpp)
 target_link_libraries(strix_model_llm PUBLIC strix_model_base)
 add_library(strix_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/qwen_image_vae.cpp
-    runtime/qwen_image_gen.cpp)
+    runtime/flux2_vae.cpp runtime/qwen_image_gen.cpp)
 target_link_libraries(strix_model_image PUBLIC strix_model_base)
 add_library(strix_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp)
 target_link_libraries(strix_model_video PUBLIC strix_model_base)
