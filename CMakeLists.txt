@@ -257,8 +257,8 @@ add_library(strix_model_llm STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp run
     runtime/head_build.cpp
     runtime/ngram_rows.cpp runtime/ngram_table.cpp)
 target_link_libraries(strix_model_llm PUBLIC strix_model_base)
-add_library(strix_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/qwen_image_vae.cpp
-    runtime/qwen_image_gen.cpp)
+add_library(strix_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/flux2_txt.cpp
+    runtime/qwen_image_vae.cpp runtime/qwen_image_gen.cpp)
 target_link_libraries(strix_model_image PUBLIC strix_model_base)
 add_library(strix_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp)
 target_link_libraries(strix_model_video PUBLIC strix_model_base)
@@ -397,6 +397,7 @@ strix_add_exe(extract_mistral5_uncensor strix_serve_model)
 strix_add_exe(bench_linear_m strix_kernels strix_formats strix_runtime)
 strix_add_exe(smoke_qwen_image strix_model)
 strix_add_exe(smoke_qwen_image_txt strix_model)
+strix_add_exe(smoke_flux2_txt strix_serve strix_model)
 strix_add_exe(smoke_qwen_image_vae strix_model)
 strix_add_exe(smoke_wan_vae strix_model)
 strix_add_exe(smoke_wan_dit strix_model)
