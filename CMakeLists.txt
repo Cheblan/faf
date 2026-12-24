@@ -209,6 +209,9 @@ faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linea
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
     kernels/clamped_relu2.hip kernels/gdp.hip)
+# Launches pass through kernels/launch_lanes.cpp, which hands them on to hipLaunchKernel unless lanes are in use.
+target_sources(faf_kernels PRIVATE kernels/launch_lanes.cpp)
+target_link_options(faf_kernels INTERFACE "-Wl,--wrap=hipLaunchKernel")
 target_include_directories(faf_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(faf_kernels PUBLIC faf_rocm faf_formats)
 
@@ -379,6 +382,7 @@ faf_add_exe(bench_dsa_attn faf_kernels faf_formats)
 faf_add_exe(bench_hc faf_kernels faf_formats)
 faf_add_exe(test_mistral5_kernels faf_kernels faf_formats)
 faf_add_exe(test_mistral5_paged_kv faf_serve_model)
+faf_add_exe(test_mistral5_overlap faf_model)
 faf_add_exe(test_mistral5_runtime faf_serve_model)
 faf_add_exe(test_mistral5_serve faf_serve_model)
 faf_add_exe(extract_mistral5_uncensor faf_serve_model)
