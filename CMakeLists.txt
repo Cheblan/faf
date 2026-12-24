@@ -242,7 +242,7 @@ strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/l
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
     kernels/clamped_relu2.hip kernels/gdp.hip kernels/txt_attn.hip kernels/vae.hip kernels/wan_vae.hip
-    kernels/wan_dit.hip kernels/wan_txt.hip)
+    kernels/wan_dit.hip kernels/wan_txt.hip kernels/ltx2_dit.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_kernels PUBLIC strix_rocm strix_formats)
 
@@ -274,7 +274,8 @@ target_link_libraries(strix_model_llm PUBLIC strix_model_base)
 add_library(strix_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/flux2_txt.cpp
     runtime/qwen_image_vae.cpp runtime/flux2_vae.cpp runtime/qwen_image_gen.cpp runtime/flux2_gen.cpp)
 target_link_libraries(strix_model_image PUBLIC strix_model_base)
-add_library(strix_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp)
+add_library(strix_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp
+    runtime/ltx2_gen.cpp)
 target_link_libraries(strix_model_video PUBLIC strix_model_base)
 # Aggregate for tools/tests that want everything (the role binaries link the split libs directly so the
 # linker drops the unused roles' kernels).
@@ -415,6 +416,7 @@ strix_add_exe(smoke_flux2_txt strix_serve strix_model)
 # FLUX.2 DiT parity / dump tool: Flux2Txt conditioning (or an injected golden emb bin) -> the
 # distilled 4-step denoise -> packed-latent dumps for tools/gold_flux2_gen.py's comparison.
 strix_add_exe(parity_flux2_gen strix_serve strix_model)
+strix_add_exe(parity_ltx2_gen strix_serve strix_model)
 strix_add_exe(smoke_qwen_image_vae strix_model)
 strix_add_exe(smoke_wan_vae strix_model)
 strix_add_exe(smoke_wan_dit strix_model)

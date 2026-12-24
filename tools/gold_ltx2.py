@@ -55,6 +55,7 @@ def main():
     # --- per-block stage dumps: block input (video latents, audio latents) + outputs. The blocks
     # may be called with kwargs, so monkey-patch forward instead of register_forward_hook.
     patched = []
+    sched = []
     if dump:
         def patch(blk, i):
             orig = blk.forward
@@ -68,19 +69,33 @@ def main():
                     ai.float().numpy().tofile(os.path.join(dump, f"blk{i:02d}_in_a.bin"))
                 out = orig(*a, **kw)
                 names = ["video_hidden", "audio_hidden"]
-                o = out[0] if isinstance(out, (tuple, list)) else out
-                if isinstance(o, (tuple, list)):
-                    for k, t in enumerate(o):
+                if isinstance(out, (tuple, list)):
+                    for k, t in enumerate(out):
                         if torch.is_tensor(t):
                             t.float().numpy().tofile(os.path.join(dump, f"blk{i:02d}_{names[k]}.bin"))
-                elif torch.is_tensor(o):
-                    o.float().numpy().tofile(os.path.join(dump, f"blk{i:02d}_{names[0]}.bin"))
+                elif torch.is_tensor(out):
+                    out.float().numpy().tofile(os.path.join(dump, f"blk{i:02d}_{names[0]}.bin"))
                 return out
 
             blk.forward = fwd
             patched.append((blk, orig))
         for i, blk in enumerate(pipe.transformer.transformer_blocks):
             patch(blk, i)
+
+        # record the per-step sampling kwargs the transformer is called with (timestep/sigma/fps/...)
+        orig_tf = pipe.transformer.forward
+
+        def tf_fwd(*a, **kw):
+            rec = {}
+            for k, v in kw.items():
+                if torch.is_tensor(v) and v.is_floating_point():
+                    rec[k] = v.float().flatten().tolist()
+                elif isinstance(v, (int, float, bool, str)):
+                    rec[k] = v
+            sched.append(rec)
+            return orig_tf(*a, **kw)
+
+        pipe.transformer.forward = tf_fwd
 
     # --- the distilled denoise loop, unguided; final latents out.
     with torch.no_grad():
@@ -91,6 +106,9 @@ def main():
                    output_type="latent", return_dict=False)
     for blk, orig in patched:
         blk.forward = orig
+    if dump:
+        pipe.transformer.forward = orig_tf
+        json.dump(sched, open(os.path.join(dump, "scheduler.json"), "w"), indent=1)
     video_lat = res[0]
     video_lat.float().numpy().tofile(os.path.join(args.out, "final_video_latents.bin"))
     if len(res) > 1 and torch.is_tensor(res[1]):
