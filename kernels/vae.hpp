@@ -28,8 +28,10 @@
 // FLUX.2 VAE (AutoencoderKLFlux2) additions - the same conv-as-im2col+GEMM scheme, plus the pieces
 // this VAE has and the Qwen one did not (GroupNorm instead of RMSNorm, a stride-2 downsample, a
 // K%16 != 0 conv_in, and the DiT's patchified latent layout):
-//   - vae_groupnorm:     channels-last GroupNorm, affine, FP32 weight/bias; one thread per (row, group),
-//                        the group's C/groups <= 16 channels read fully before any write (in-place ok);
+//   - vae_groupnorm:     true channels-last GroupNorm (nn.GroupNorm semantics: per group, the stats span
+//                        the group's channels AND all spatial rows - NOT per-position), affine, FP32
+//                        weight/bias; two-pass (mean, then centered var) so it is deterministic and
+//                        numerically stable; in-place ok (the stats passes only read);
 //   - im2col_3x3_ks:     im2col_3x3 with a K stride - columns [C*9, k_stride) zero-filled, for convs whose
 //                        Cin*9 is not a multiple of 16 (the encoder's conv_in, K = 3*9 = 27 -> 32);
 //   - im2col_3x3_s2:     the encoder Downsample2D's unfold: stride 2, pad (0, 1, 0, 1) (bottom/right only),
@@ -66,11 +68,14 @@ void clamp_range(void *x, int64_t n, float lo, float hi, hipStream_t stream);
 
 // ---------------------------------------------------------------- FLUX.2 additions
 
-// Channels-last GroupNorm: x [rows, C], out [rows, C]; w/b FP32 [C]; G groups of C/G channels (C % G == 0).
-// Per row and group: mean/var (biased) over the group's channels in FP32, out = (x - mean) * rsqrt(var + eps)
-// * w[c] + b[c]. One thread per (row, group); in-place is allowed (each group's reads finish before its writes).
-void vae_groupnorm(const void *x, const float *w, const float *b, void *out, int64_t rows, int64_t C, int64_t G,
-                   float eps, hipStream_t stream);
+// Channels-last GroupNorm (nn.GroupNorm semantics): x [rows, C], out [rows, C]; w/b FP32 [C]; G groups of
+// cg = C/G channels (C % G == 0). Per group g: mean/var (biased) over the group's cg channels x ALL rows
+// (two-pass FP32: mean first, then centered sum of squares), out[r, c] = (x[r, c] - mean[g]) * rstd[g] *
+// w[c] + b[c] with rstd = rsqrt(var + eps). stats is a caller-owned FP32 scratch of 2*G floats
+// ([0, G) mean | [G, 2G) rstd), overwritten by every call - the kernel layer allocates nothing. In-place
+// (out == x) is allowed: the two stats passes only read, and the apply pass reads x[i] before writing it.
+void vae_groupnorm(const void *x, const float *w, const float *b, void *out, float *stats, int64_t rows, int64_t C,
+                   int64_t G, float eps, hipStream_t stream);
 
 // im2col_3x3 with a K stride: out [H*W, k_stride], out[pos, c*9 + kh*3 + kw] = x[h+kh-1, w+kw-1, c] (0 out of
 // bounds) as im2col_3x3, and out[pos, k] = 0 for k in [C*9, k_stride). k_stride >= C*9, rounded to 16 for the

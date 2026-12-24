@@ -136,31 +136,69 @@ __global__ void clamp_range_kernel(uint16_t *x, int64_t n, float lo, float hi) {
 
 // ---------------------------------------------------------------- FLUX.2 additions
 
-// Channels-last GroupNorm: one thread per (row, group); the group's cg = C/G channels (<= 16 for this VAE)
-// are read fully (mean, then centered var) before any write, so out == x is safe. Biased variance, FP32 math.
-__global__ void vae_groupnorm_kernel(const uint16_t *x, const float *w, const float *b, uint16_t *out, int64_t rows,
-                                     int64_t C, int64_t G, float eps) {
-    const int64_t total = rows * G;
-    const int64_t cg = C / G;
+// True GroupNorm (nn.GroupNorm semantics): per group, the stats span the group's cg = C/G channels AND all
+// `rows` spatial positions - NOT per-position (a per-row norm is a different function and diverges from
+// the golden by O(1)). Block = one group (grid.x == G); threads stride the rows accumulating their rows'
+// cg values in registers; the block reduction is a warp shuffle + a fixed-order cross-warp sum, so the
+// result is deterministic (no atomics). Two-pass (mean, then centered var) like the CPU mirror: stable
+// against large means, no E[x^2] - E[x]^2 cancellation. stats = caller-owned FP32 [2*G]: mean | rstd.
+// NOTE: the stats passes read only strided cg-wide slices (cg*2 B per row per thread), so sector
+// efficiency is partial for small cg; the apply pass is fully coalesced. GN is a small fraction of the
+// VAE's cost (the convs dominate) - not worth the extra machinery to vectorize the stats reads.
+__global__ void vae_gn_mean_kernel(const uint16_t *x, float *mean, int64_t rows, int64_t C, int64_t cg) {
+    const int64_t g = blockIdx.x;
+    const uint16_t *xb = x + g * cg;
+    float acc = 0.f;
+    for (int64_t r = threadIdx.x; r < rows; r += blockDim.x) {
+        const uint16_t *xr = xb + r * C;
+        for (int64_t j = 0; j < cg; ++j) acc += bf16_bits_to_f32(xr[j]);
+    }
+    for (int o = 16; o; o >>= 1) acc += __shfl_down_sync(~0ull, acc, o);
+    __shared__ float sred[kVaeBlock / 32];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nwarp = kVaeBlock / 32;
+    if (lane == 0) sred[wid] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.f;
+        for (int i = 0; i < nwarp; ++i) s += sred[i];  // fixed order -> deterministic
+        mean[g] = (float)((double)s / (double)(rows * cg));
+    }
+}
+
+__global__ void vae_gn_var_kernel(const uint16_t *x, const float *mean, float *rstd, int64_t rows, int64_t C,
+                                  int64_t cg, float eps) {
+    const int64_t g = blockIdx.x;
+    const float m = mean[g];
+    const uint16_t *xb = x + g * cg;
+    float acc = 0.f;
+    for (int64_t r = threadIdx.x; r < rows; r += blockDim.x) {
+        const uint16_t *xr = xb + r * C;
+        for (int64_t j = 0; j < cg; ++j) {
+            const float d = bf16_bits_to_f32(xr[j]) - m;
+            acc += d * d;
+        }
+    }
+    for (int o = 16; o; o >>= 1) acc += __shfl_down_sync(~0ull, acc, o);
+    __shared__ float sred[kVaeBlock / 32];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nwarp = kVaeBlock / 32;
+    if (lane == 0) sred[wid] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.f;
+        for (int i = 0; i < nwarp; ++i) s += sred[i];
+        rstd[g] = rsqrtf((float)((double)s / (double)(rows * cg)) + eps);
+    }
+}
+
+__global__ void vae_gn_apply_kernel(const uint16_t *x, const float *mean, const float *rstd, const float *w,
+                                    const float *b, uint16_t *out, int64_t rows, int64_t C, int64_t cg) {
+    const int64_t total = rows * C;
     for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
          idx += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t r = idx / G, g = idx % G;
-        const int64_t c0 = g * cg;
-        const uint16_t *xr = x + r * C + c0;
-        float sum = 0.f;
-        for (int64_t j = 0; j < cg; ++j) sum += bf16_bits_to_f32(xr[j]);
-        const float mean = sum / (float)cg;
-        float var = 0.f;
-        for (int64_t j = 0; j < cg; ++j) {
-            const float d = bf16_bits_to_f32(xr[j]) - mean;
-            var += d * d;
-        }
-        const float rstd = rsqrtf(var / (float)cg + eps);
-        uint16_t *orow = out + r * C + c0;
-        for (int64_t j = 0; j < cg; ++j) {
-            const float v = (bf16_bits_to_f32(xr[j]) - mean) * rstd * w[c0 + j] + b[c0 + j];
-            orow[j] = f32_to_bf16_bits(v);
-        }
+        const int64_t c = idx % C;
+        const int64_t g = c / cg;
+        const float v = bf16_bits_to_f32(x[idx]);
+        out[idx] = f32_to_bf16_bits((v - mean[g]) * rstd[g] * w[c] + b[c]);
     }
 }
 
@@ -297,17 +335,26 @@ void clamp_range(void *x, int64_t n, float lo, float hi, hipStream_t stream) {
 
 // ---------------------------------------------------------------- FLUX.2 additions
 
-void vae_groupnorm(const void *x, const float *w, const float *b, void *out, int64_t rows, int64_t C, int64_t G,
-                   float eps, hipStream_t stream) {
+void vae_groupnorm(const void *x, const float *w, const float *b, void *out, float *stats, int64_t rows, int64_t C,
+                   int64_t G, float eps, hipStream_t stream) {
     const char *fn = "vae_groupnorm";
-    STRIX_CHECK(x != nullptr && w != nullptr && b != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(x != nullptr && w != nullptr && b != nullptr && out != nullptr && stats != nullptr, fn,
+                ": null pointer");
     STRIX_CHECK(rows >= 1 && C >= 1 && G >= 1, fn, ": rows=", rows, " C=", C, " G=", G);
     STRIX_CHECK(C % G == 0, fn, ": C=", C, " must be divisible by G=", G);
-    STRIX_CHECK(C / G <= 16, fn, ": C/G=", C / G, " > 16 (one thread per group holds the whole group)");
-    vae_groupnorm_kernel<<<vae_grid(rows * G), kVaeBlock, 0, stream>>>((const uint16_t *)x, (const float *)w,
-                                                                      (const float *)b, (uint16_t *)out, rows, C, G,
-                                                                      eps);
-    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+    STRIX_CHECK(G <= 65535, fn, ": G=", G, " too many group blocks");
+    const int64_t cg = C / G;
+    // mean pass, then centered-var pass (reads the mean), then the affine apply. Same stream -> ordered;
+    // stats is caller-owned scratch [2*G], fully overwritten before it is read (no zeroing needed, no
+    // cross-call state, no allocation here - the runtime owns the buffer, one per encode/decode call).
+    vae_gn_mean_kernel<<<(unsigned)G, kVaeBlock, 0, stream>>>((const uint16_t *)x, stats, rows, C, cg);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": mean launch");
+    vae_gn_var_kernel<<<(unsigned)G, kVaeBlock, 0, stream>>>((const uint16_t *)x, stats, stats + G, rows, C, cg, eps);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": var launch");
+    vae_gn_apply_kernel<<<vae_grid(rows * C), kVaeBlock, 0, stream>>>((const uint16_t *)x, stats, stats + G,
+                                                                     (const float *)w, (const float *)b,
+                                                                     (uint16_t *)out, rows, C, cg);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": apply launch");
 }
 
 void im2col_3x3_ks(const void *x, void *out, int64_t H, int64_t W, int64_t C, int64_t k_stride, hipStream_t stream) {

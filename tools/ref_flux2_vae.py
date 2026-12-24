@@ -70,6 +70,105 @@ def max_diff(a, b):
     return (a - b).abs().max().item()
 
 
+# ---- per-stage comparison (tool dump bins vs diffusers forward hooks) ----
+
+def _stage_hook_map():
+    """diffusers module path -> parity_flux2_vae dump stage name."""
+    m = {"encoder.conv_in": "e_conv_in",
+         "encoder.mid_block.resnets.0": "e_mid_r0",
+         "encoder.mid_block.attentions.0": "e_mid_attn",
+         "encoder.mid_block.resnets.1": "e_mid_r1",
+         "encoder.conv_norm_out": "e_norm_out",
+         "encoder.conv_out": "e_conv_out",
+         "quant_conv": "e_quant",
+         "post_quant_conv": "d_pqc",
+         "decoder.conv_in": "d_conv_in",
+         "decoder.mid_block.resnets.0": "d_mid_r0",
+         "decoder.mid_block.attentions.0": "d_mid_attn",
+         "decoder.mid_block.resnets.1": "d_mid_r1",
+         "decoder.conv_norm_out": "d_norm_out",
+         "decoder.conv_out": "d_conv_out"}
+    for i in range(4):
+        for j in range(2):
+            m[f"encoder.down_blocks.{i}.resnets.{j}"] = f"e_db{i}_r{j}"
+        if i < 3:
+            m[f"encoder.down_blocks.{i}.downsamplers.0"] = f"e_db{i}_ds"
+        for j in range(3):
+            m[f"decoder.up_blocks.{i}.resnets.{j}"] = f"d_ub{i}_r{j}"
+        if i < 3:
+            m[f"decoder.up_blocks.{i}.upsamplers.0"] = f"d_ub{i}_rs"  # module output = post resample-conv
+    return m
+
+
+def _stage_order():
+    enc = ["e_conv_in"]
+    for i in range(4):
+        enc += [f"e_db{i}_r0", f"e_db{i}_r1"] + ([f"e_db{i}_ds"] if i < 3 else [])
+    enc += ["e_mid_r0", "e_mid_attn", "e_mid_r1", "e_norm_out", "e_conv_out", "e_quant", "e_mode"]
+    dec = ["d_pqc", "d_conv_in", "d_mid_r0", "d_mid_attn", "d_mid_r1"]
+    for i in range(4):
+        dec += [f"d_ub{i}_r0", f"d_ub{i}_r1", f"d_ub{i}_r2"]
+        if i < 3:
+            dec += [f"d_ub{i}_rs"]  # d_ub{i}_up (nearest-2x alone) has no diffusers hook counterpart
+    dec += ["d_norm_out", "d_conv_out"]
+    return enc, dec
+
+
+def stage_report(args, vae, img, z, p_img, p_z):
+    """Run the SAME forward on both sides stage-by-stage and print the first diverging stage.
+
+    Ours: parity_flux2_vae dump <dir> encode|decode (channels-last fp32 bins, one per stage).
+    Golden: forward hooks on the diffusers modules named in _stage_hook_map(), re-running
+    vae.encode(img) / vae.decode(z) on the same fixed-seed inputs. A stage whose max|diff| exceeds
+    --stage-tol localizes the structural bug to that block/op.
+    """
+    to_cf = lambda x, C, H, W: x.reshape(H, W, C).permute(2, 0, 1).unsqueeze(0)
+    enc_dir = os.path.join(args.workdir, "stages_enc")
+    dec_dir = os.path.join(args.workdir, "stages_dec")
+    d = {}
+    run_tool(args.tool, args.faf, ["dump", enc_dir, "encode", p_img, str(args.img), str(args.img)], d)
+    run_tool(args.tool, args.faf, ["dump", dec_dir, "decode", p_z, str(args.lat), str(args.lat)], d)
+
+    smap = _stage_hook_map()
+    captured, handles = {}, []
+    for path, stage in smap.items():
+        def mk(s):
+            return lambda _m, _i, o: captured.__setitem__(s, o.detach())
+        handles.append(vae.get_submodule(path).register_forward_hook(mk(stage)))
+    golden_lat2 = vae.encode(img).latent_dist.mode()
+    captured["e_mode"] = golden_lat2
+    vae.decode(z)
+    for h in handles:
+        h.remove()
+
+    enc_order, dec_order = _stage_order()
+    print(f"\nstage comparison (ours = tool dump bins, golden = diffusers hooks; tol {args.stage_tol:.0e}):")
+    print(f"  {'stage':14s} {'shape':22s} {'max|diff|':>10s}  verdict")
+    first_bad = None
+    for side, order, sdir in (("encode", enc_order, enc_dir), ("decode", dec_order, dec_dir)):
+        for stage in order:
+            g = captured.get(stage)
+            if g is None:
+                print(f"  {stage:14s} {'-':22s} {'-':>10s}  NO GOLDEN HOOK")
+                continue
+            C, H, W = g.shape[1], g.shape[2], g.shape[3]
+            p = os.path.join(sdir, stage + ".bin")
+            if not os.path.exists(p):
+                print(f"  {stage:14s} {str(tuple(g.shape)):22s} {'-':>10s}  MISSING TOOL DUMP")
+                first_bad = first_bad or (stage, float("inf"))
+                continue
+            ours = to_cf(read_bin(p, H * W, C), C, H, W)
+            md = max_diff(ours, g)
+            bad = md >= args.stage_tol
+            if bad and first_bad is None:
+                first_bad = (stage, md)
+            print(f"  {stage:14s} {str(tuple(g.shape)):22s} {md:10.3e}  {'DIVERGES' if bad else 'ok'}")
+    if first_bad is None:
+        print(f"  all stages within {args.stage_tol:.0e}")
+    else:
+        print(f"  FIRST DIVERGING STAGE: {first_bad[0]} (max|diff| = {first_bad[1]:.3e})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--vae-dir", default="/home/bert/models/FLUX.2-klein-9B/vae")
@@ -80,6 +179,11 @@ def main():
     ap.add_argument("--img", type=int, default=512, help="image side (multiple of 16)")
     ap.add_argument("--lat", type=int, default=64, help="latent side for the decode check")
     ap.add_argument("--tol", type=float, default=2e-3)
+    ap.add_argument("--stages", action="store_true",
+                    help="also dump the tool's per-stage activations (parity_flux2_vae dump) and compare them "
+                         "stage-for-stage against diffusers forward hooks; prints the first stage whose "
+                         "max|diff| exceeds --stage-tol (localizes a structural bug to one block/op)")
+    ap.add_argument("--stage-tol", type=float, default=1e-2)
     args = ap.parse_args()
 
     os.makedirs(args.workdir, exist_ok=True)
@@ -124,8 +228,14 @@ def main():
     p_tok = os.path.join(args.workdir, "tok.bin")
     write_bin(p_tok, golden_tok.contiguous())
     t0 = time.time()
+    # The pipeline's decode tail (pipeline_flux2_klein.py:895-935) denorms the NORMALIZED tokens the DiT
+    # emits: latents * bn_std + bn_mean -> _unpatchify_latents -> vae.decode. tok_n is exactly that
+    # normalized form ((tok4d - mean) / sd), so tok_n * sd + mean == tok4d and this golden is
+    # decode(unpatchify(golden_lat)). Denorming tok4d itself would apply the transform twice - the old
+    # line did that and made (d2) FAIL against a correct decode_dit. _unpatchify_latents takes the 4D
+    # packed form [B,128,H2,W2] (broadcasting [1,N,128] with the [1,128,1,1] stats yields [1,128,N,128]).
     golden_dit_dec = vae.decode(
-        Flux2KleinPipeline._unpatchify_latents(golden_tok.unsqueeze(0) * bn_sd + bn_mean)
+        Flux2KleinPipeline._unpatchify_latents(tok_n * bn_sd + bn_mean)
     ).sample
     print(f"golden DiT layout + decode tail in {time.time() - t0:.1f}s")
 
@@ -156,6 +266,8 @@ def main():
                          3, args.img, args.img)
     ours_rt_z = to_cf(read_bin(os.path.join(args.workdir, "out_rt_z.bin"), S * S, 32), 32, S, S)
 
+    print("shapes: golden_dec", tuple(golden_dec.shape), "golden_dit_dec", tuple(golden_dit_dec.shape),
+          "ours_dit_dec", tuple(ours_dit_dec.shape))
     checks = [
         ("(a) decode  latents->pixels", max_diff(ours_dec, golden_dec), args.tol),
         ("(b) encode  image->latents", max_diff(ours_enc, golden_lat), args.tol),
@@ -171,6 +283,8 @@ def main():
         ok = ok and md < tol
         print(f"  {verdict}  {name:42s} max|diff| = {md:.3e}  (tol {tol:.0e})")
     print(f"\nparity: {'PASS' if ok else 'FAIL'}  (golden fp32 diffusers 0.43.0 vs BF16 .faf CPU mirror)")
+    if args.stages:
+        stage_report(args, vae, img, z, p_img, p_z)
     return 0 if ok else 1
 
 
