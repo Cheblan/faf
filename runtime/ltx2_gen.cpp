@@ -497,7 +497,7 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
 
     // ---- (the static cross-attn KV modulation is per-block: each block has its own prompt table)
 
-    const int64_t vstride = V, astride = A;
+    const int64_t vstride = V;
     for (int64_t i = 0; i < d_.layers; ++i) {
         const BlockW &b = blocks_[(size_t)i];
         // prompt-adaLN text modulation: shift/scale rows = table + temb_prompt halves

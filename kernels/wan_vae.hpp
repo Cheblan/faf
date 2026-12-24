@@ -44,6 +44,12 @@ void im2col_causal(const void *x, const void *cache, void *out, int64_t T, int64
                    int64_t kt, int64_t kh, int64_t kw, int64_t pad_h, int64_t pad_w, int64_t front_pad,
                    int64_t cache_T, hipStream_t stream, int64_t row0 = 0, int64_t row_n = -1);
 
+// Valid 3x3x3 conv unfold over a PRE-PADDED tensor (x holds T+2 temporal frames; no temporal
+// padding, spatial zero pad via pad_h/pad_w). out[t, c*27+dt*9+dh*3+dw] = x[t+dt, h+dh-pad_h,
+// w+dw-pad_w, c]. row_n limits emitted rows (pass T*H*W for a full valid conv).
+void im2col_valid3d(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, int64_t pad_h,
+                    int64_t pad_w, hipStream_t stream, int64_t row0 = 0, int64_t row_n = -1);
+
 // Per-frame 3x3 zero-padded unfold (resample conv2d): x [T, H, W, C] -> out [T*H*W, C*9],
 // out[(t*H+h)*W+w, c*9 + kh*3 + kw] = x[t, h+kh-1, w+kw-1, c] (0 out of bounds). No temporal mixing.
 void im2col_2d_3x3(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream,

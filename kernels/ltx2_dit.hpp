@@ -70,4 +70,9 @@ void ltx2_head_gate(const void *x, const void *gate, void *out, int64_t rows, in
 void ltx2_rope_split(const void *q, const float *cos, const float *sin, void *out, int64_t rows,
                      int64_t heads, int64_t hd, Act act, hipStream_t stream);
 
+// Upsampler pixel shuffle (channel-to-space + temporal crop), channels-last:
+// x [T, H, W, Cp*st*sh*sw] -> out [T*st-(st-1), H*sh, W*sw, Cp].
+void ltx2_up_shuffle(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t Cp, int64_t st, int64_t sh,
+                     int64_t sw, Act act, hipStream_t stream);
+
 }  // namespace strix::kernels

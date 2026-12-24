@@ -303,6 +303,23 @@ void im2col_causal(const void *x, const void *cache, void *out, int64_t T, int64
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 
+// Valid 3x3x3 conv unfold over a PRE-PADDED tensor (no temporal padding; spatial zero pad via
+// pad_h/pad_w). out[t, c*27 + dt*9 + dh*3 + dw] = x[t+dt, h+dh-pad_h, w+dw-pad_w, c] (0 when the
+// spatial tap is OOB). x must hold T + kt - 1 temporal frames so the staging reads for t in [0, T)
+// stay in bounds; row_n limits the emitted rows to T*H*W. Used by the LTX-2.5 VAE decoder, whose
+// causal=false conv edge-replicates the temporal axis into xpad before this call.
+void im2col_valid3d(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, int64_t pad_h,
+                    int64_t pad_w, hipStream_t stream, int64_t row0, int64_t row_n) {
+    const char *fn = "im2col_valid3d";
+    STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(T >= 1 && H >= 1 && W >= 1 && C >= 1, fn, ": T=", T, " H=", H, " W=", W, " C=", C);
+    const unsigned gx = (unsigned)std::min<int64_t>(T * H * ((W + 31) / 32), 1ll << 22);
+    const unsigned gy = (unsigned)((C + 31) / 32);
+    im2col_causal_tiled<32><<<dim3(gx, gy), 256, (size_t)9 * 34 * 33 * 2, stream>>>(
+        (const uint16_t *)x, nullptr, (uint16_t *)out, T, H, W, C, pad_h, pad_w, 0, 0, 32, row0, row_n);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
 void im2col_2d_3x3(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream,
                    int64_t row0, int64_t row_n) {
     const char *fn = "im2col_2d_3x3";

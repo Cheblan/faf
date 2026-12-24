@@ -214,6 +214,30 @@ __global__ void __launch_bounds__(kThreads) k_rope_split(const uint16_t *q, cons
     }
 }
 
+// Upsampler pixel shuffle (channel-to-space + temporal crop), channels-last. x [T, H, W, Cp*st*sh*sw]
+// -> out [T*st-(st-1), H*sh, W*sw, Cp]:
+//   out[f, h*sh+ih, w*sw+iw, c'] = x[t, h, w, c'*(st*sh*sw) + it*(sh*sw) + ih*sw + iw]
+// with f = t*st + it - (st-1)  (t = (f+st-1)/st, it = (f+st-1)%st). Mirrors LTX2VideoUpsampler3d's
+// reshape/permute/flatten + [:, :, st-1:] crop.
+__global__ void __launch_bounds__(kThreads) k_up_shuffle(const uint16_t *x, uint16_t *out, int64_t T, int64_t H,
+                                                         int64_t W, int64_t Cp, int64_t st, int64_t sh, int64_t sw) {
+    const int64_t S = st * sh * sw;
+    const int64_t Tout = T * st - (st - 1), Hout = H * sh, Wout = W * sw;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < Tout * Hout * Wout * Cp;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t cp = i % Cp;
+        const int64_t ww = (i / Cp) % Wout;
+        const int64_t hh = (i / (Cp * Wout)) % Hout;
+        const int64_t f = i / (Cp * Wout * Hout);
+        const int64_t fs = f + st - 1;
+        const int64_t t = fs / st, it = fs % st;
+        const int64_t h = hh / sh, ih = hh % sh;
+        const int64_t w = ww / sw, iw = ww % sw;
+        const int64_t oc = cp * S + it * (sh * sw) + ih * sw + iw;
+        out[i] = x[((t * H + h) * W + w) * (Cp * S) + oc];
+    }
+}
+
 }  // namespace
 
 void ltx2_mod_ss(const void *x, const void *scale, const void *shift, void *out, int64_t n, Act act,
@@ -375,6 +399,18 @@ void ltx2_rope_split(const void *q, const float *cos, const float *sin, void *ou
     const int64_t blocks = grid_for(n);
     k_rope_split<<<blocks, kThreads, 0, stream>>>((const uint16_t *)q, cos, sin, (uint16_t *)out, rows, heads, hd);
     STRIX_HIP_CHECK_LAUNCH("ltx2_rope_split", act_name(act), " rows=", rows, " heads=", heads, " hd=", hd);
+}
+
+void ltx2_up_shuffle(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t Cp, int64_t st, int64_t sh,
+                     int64_t sw, Act act, hipStream_t stream) {
+    STRIX_CHECK(x != nullptr && out != nullptr, "ltx2_up_shuffle: null pointer");
+    STRIX_CHECK(T >= 1 && H >= 1 && W >= 1 && Cp >= 1 && st >= 1 && sh >= 1 && sw >= 1,
+                "ltx2_up_shuffle: T=", T, " H=", H, " W=", W, " Cp=", Cp, " st=", st, " sh=", sh, " sw=", sw);
+    STRIX_CHECK(act == Act::BF16, "ltx2_up_shuffle: activation dtype must be BF16, got ", (int)act);
+    const int64_t n = (T * st - (st - 1)) * (H * sh) * (W * sw) * Cp;
+    const int64_t blocks = grid_for(n);
+    k_up_shuffle<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, (uint16_t *)out, T, H, W, Cp, st, sh, sw);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_up_shuffle", act_name(act), " T=", T, " H=", H, " W=", W);
 }
 
 }  // namespace strix::kernels
