@@ -38,4 +38,23 @@ void dit_copy_rows(const void *src, void *dst, int64_t rows, int64_t row_w, int6
 // In-place SiLU over n elements: x[i] = cast( f32(x[i]) * sigmoid(f32(x[i])) ).
 void act_silu(void *x, int64_t n, Act act, hipStream_t stream);
 
+// ---- FLUX.2 DiT modulation variants (no tanh on the gates, and the modulate leg carries a shift).
+//
+// FLUX.2's adaLN is out = (1 + scale) * x + shift with plain gates x + gate * delta (the qwen-image
+// kernels above zero-centre the scale and tanh the gates). The img / txt streams keep SEPARATE
+// modulation tables (double_stream_modulation_img / _txt), selected by the same row split: rows <
+// rows_p read the t (text) table, the rest the i (image) table; rows_p = 0 selects the i table for
+// every row (the single-stream blocks and norm_out, one table for the whole joint sequence).
+// Scale/gate/shift vectors are BF16 raw bits, one [d] vector per stream; math FP32, one rounding
+// where the output stores. In-place (out == x, or out == delta) is allowed.
+
+// out[r, j] = cast( f32(x[r, j]) * (1 + f32(scale[sel(r)][j])) + f32(shift[sel(r)][j]) ).
+void flux2_modulate(const void *x, const uint16_t *shift_t, const uint16_t *scale_t, const uint16_t *shift_i,
+                    const uint16_t *scale_i, void *out, int64_t rows_p, int64_t rows, int64_t d, Act act,
+                    hipStream_t stream);
+
+// out[r, j] = cast( f32(x[r, j]) + f32(gate[sel(r)][j]) * f32(delta[r, j]) ) - no tanh.
+void flux2_gate_residual(const void *x, const void *delta, const uint16_t *gate_t, const uint16_t *gate_i, void *out,
+                         int64_t rows_p, int64_t rows, int64_t d, Act act, hipStream_t stream);
+
 }  // namespace strix::kernels
