@@ -320,11 +320,36 @@ bool Sampler::shortlist_may_cover() const {
 }
 
 bool Sampler::shortlist_covers(const float *v, const int32_t *id, int64_t m, float preview_cutoff,
-                               float preview_margin) const {
+                               float preview_margin, const std::vector<int32_t> *may_ban) const {
     if (!shortlist_may_cover() || m < 1) return false;
     const bool pen = p_.has_penalties() && !gen_counts_.empty();
     const bool has_u = std::isfinite(preview_cutoff) && preview_cutoff > -1e29f;
     const double u_out = has_u ? ((double)preview_cutoff + (double)preview_margin) : -1e30;
+
+    // Fast path for top_k == 0 with exact may_ban list (Mistral 5 default: top_k=0, min_p=0.005):
+    // single linear pass for best unbanned logit (zero heap alloc, zero nth_element/sort on 4096 floats).
+    if (may_ban != nullptr && p_.top_k == 0 && p_.min_p > 0.0) {
+        float ref = -std::numeric_limits<float>::infinity();
+        for (int64_t i = 0; i < m; ++i) {
+            if (id[i] < 0 || id[i] >= n_valid_) continue;
+            if (v[i] != v[i]) return false;  // NaN: let the full row report it
+            if (!(v[i] > -std::numeric_limits<float>::infinity())) continue;
+            const float x = pen ? penalize(id[i], v[i]) : v[i];
+            if (x > ref && (may_ban->empty() || !std::binary_search(may_ban->begin(), may_ban->end(), id[i]))) {
+                ref = x;
+            }
+        }
+        if (!std::isfinite(ref)) return false;
+        const double cut = (double)ref + p_.temperature * (std::log(p_.min_p) - 1e-3);
+        if (has_u && !(cut > u_out)) return false;
+        int64_t support = 0;
+        for (int64_t i = 0; i < m; ++i) {
+            if (id[i] < 0 || id[i] >= n_valid_ || !(v[i] > -std::numeric_limits<float>::infinity())) continue;
+            const float x = pen ? penalize(id[i], v[i]) : v[i];
+            if ((double)x >= cut) ++support;
+        }
+        return support <= kShortlistSupport;
+    }
 
     // Collect valid post-penalty logits. Non-encouraging penalties (rep>=1, pres>=0, freq>=0) can only lower
     // logits (apply_penalty(v) <= v for all finite v), so any token outside the shortlist still has L'_j <= L_j <= u_out.
@@ -332,26 +357,35 @@ bool Sampler::shortlist_covers(const float *v, const int32_t *id, int64_t m, flo
     constexpr int64_t kBanGuard = 3;
     std::vector<float> vals;
     vals.reserve((size_t)m);
+    float best_unbanned = -std::numeric_limits<float>::infinity();
     for (int64_t i = 0; i < m; ++i) {
-        if (id[i] < 0 || id[i] >= n_valid_ || !(v[i] > -std::numeric_limits<float>::infinity())) continue;
+        if (id[i] < 0 || id[i] >= n_valid_) continue;
         if (v[i] != v[i]) return false;  // NaN: let the full row report it
-        vals.push_back(pen ? penalize(id[i], v[i]) : v[i]);
+        if (!(v[i] > -std::numeric_limits<float>::infinity())) continue;
+        const float x = pen ? penalize(id[i], v[i]) : v[i];
+        vals.push_back(x);
+        if (may_ban != nullptr && x > best_unbanned &&
+            (may_ban->empty() || !std::binary_search(may_ban->begin(), may_ban->end(), id[i]))) {
+            best_unbanned = x;
+        }
     }
     if (vals.empty()) return false;
 
-    const int64_t need_ref = std::min<int64_t>((int64_t)vals.size(), kBanGuard + 1);
+    const int64_t need_ref = (may_ban != nullptr) ? 0 : std::min<int64_t>((int64_t)vals.size(), kBanGuard + 1);
     const int64_t need_k = (p_.top_k > 0) ? (p_.top_k + kBanGuard) : 0;
     if (need_k > (int64_t)vals.size()) return false;  // fewer unbanned candidates possible than top_k
 
     const int64_t part = std::max<int64_t>(need_ref, need_k);
-    if (part < (int64_t)vals.size()) {
-        std::nth_element(vals.begin(), vals.begin() + part - 1, vals.end(), std::greater<float>());
-        std::sort(vals.begin(), vals.begin() + part, std::greater<float>());
-    } else {
-        std::sort(vals.begin(), vals.end(), std::greater<float>());
+    if (part > 0) {
+        if (part < (int64_t)vals.size()) {
+            std::nth_element(vals.begin(), vals.begin() + part - 1, vals.end(), std::greater<float>());
+            std::sort(vals.begin(), vals.begin() + part, std::greater<float>());
+        } else {
+            std::sort(vals.begin(), vals.end(), std::greater<float>());
+        }
     }
 
-    const float ref = vals[(size_t)(need_ref - 1)];  // 4th-best post-penalty (or last if <4)
+    const float ref = (may_ban != nullptr) ? best_unbanned : vals[(size_t)(need_ref - 1)];
     if (!std::isfinite(ref)) return false;
 
     const bool has_minp = p_.min_p > 0.0;
@@ -394,9 +428,37 @@ bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *
     if (id[0] < 0 || id[0] >= n_valid || !std::isfinite(top0)) return false;
     double z_floor = (double)top0;
     if (p.temperature > 0.0 && p.top_k >= 1) {
-        const int64_t idx = std::min<int64_t>(p.top_k, m) - 1;
+        const int64_t k_end = std::min<int64_t>(p.top_k, m);
+        const int64_t idx = k_end - 1;
         if (id[idx] < 0 || id[idx] >= n_valid || !std::isfinite(v[idx])) return false;
         z_floor = (double)v[idx];
+        // Under nucleus sampling (top_p < 1.0), tokens below the cumulative probability cutoff have
+        // zero sampling probability. Checking the full top_k tail (e.g. v[19] at 10^-10 mass) causes
+        // massive false fallbacks on confident rows. Use a conservative p_guard = min(1, top_p + 0.03)
+        // so minor ungathered tail mass cannot push a missed token into the true nucleus.
+        if (k_end > 1 && p.top_p > 0.0 && p.top_p < 1.0) {
+            const double inv_t = 1.0 / p.temperature;
+            const double p_guard = std::min(1.0, p.top_p + 0.03);
+            double sum_w = 0.0;
+            bool finite = true;
+            for (int64_t i = 0; i < k_end; ++i) {
+                if (id[i] < 0 || id[i] >= n_valid || !std::isfinite(v[i])) {
+                    finite = false;
+                    break;
+                }
+                sum_w += std::exp(((double)v[i] - (double)top0) * inv_t);
+            }
+            if (!finite || !(sum_w > 0.0)) return false;
+            const double target = p_guard * sum_w;
+            double cum = 0.0;
+            for (int64_t i = 0; i < k_end; ++i) {
+                cum += std::exp(((double)v[i] - (double)top0) * inv_t);
+                if (cum >= target) {
+                    z_floor = (double)v[i];
+                    break;
+                }
+            }
+        }
         if (p.min_p > 0.0) {
             const double cut = (double)top0 + p.temperature * std::log(p.min_p);
             if (cut > z_floor) z_floor = cut;
@@ -411,21 +473,33 @@ Lm2SGuardStats &lm2s_guard_stats() {
 }
 
 bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
-                      float preview_cutoff, float preview_margin) {
+                      float preview_cutoff, float preview_margin, const std::vector<int32_t> *may_ban) {
     if (p.temperature <= 0 || p.has_penalties() || m < 1) return false;
     if (p.min_p <= 0.0) return p.top_k >= 1 && p.top_k <= kShortlistSupport;
-    // The best four finite logits (the 4th is the reference: up to three of the best may get banned).
-    constexpr int kRef = 4;
-    float best[kRef];
-    std::fill(best, best + kRef, -std::numeric_limits<float>::infinity());
-    for (int64_t i = 0; i < m; ++i) {
-        if (id[i] < 0 || id[i] >= n_valid || !(v[i] > -std::numeric_limits<float>::infinity())) continue;
-        if (v[i] != v[i]) return false;  // NaN: let the full row report it
-        float x = v[i];
-        for (int k = 0; k < kRef; ++k)
-            if (x > best[k]) std::swap(x, best[k]);
+    float ref = -std::numeric_limits<float>::infinity();
+    if (may_ban != nullptr) {
+        for (int64_t i = 0; i < m; ++i) {
+            if (id[i] < 0 || id[i] >= n_valid) continue;
+            if (v[i] != v[i]) return false;  // NaN: let the full row report it
+            if (!(v[i] > -std::numeric_limits<float>::infinity())) continue;
+            if (v[i] > ref && (may_ban->empty() || !std::binary_search(may_ban->begin(), may_ban->end(), id[i])))
+                ref = v[i];
+        }
+    } else {
+        // The best four finite logits (the 4th is the reference: up to three of the best may get banned).
+        constexpr int kRef = 4;
+        float best[kRef];
+        std::fill(best, best + kRef, -std::numeric_limits<float>::infinity());
+        for (int64_t i = 0; i < m; ++i) {
+            if (id[i] < 0 || id[i] >= n_valid) continue;
+            if (v[i] != v[i]) return false;  // NaN: let the full row report it
+            if (!(v[i] > -std::numeric_limits<float>::infinity())) continue;
+            float x = v[i];
+            for (int k = 0; k < kRef; ++k)
+                if (x > best[k]) std::swap(x, best[k]);
+        }
+        ref = std::isfinite(best[kRef - 1]) ? best[kRef - 1] : best[0];
     }
-    const float ref = std::isfinite(best[kRef - 1]) ? best[kRef - 1] : best[0];
     if (!std::isfinite(ref)) return false;
     // Every token at or above ref + T ln(min_p) (with the candidate path's margin) can be drawn; count them.
     const double cut = (double)ref + p.temperature * (std::log(p.min_p) - 1e-3);

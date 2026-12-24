@@ -237,7 +237,7 @@ private:
     // The same for a one-run forward of n_logits rows: masks' bias (if any) over all of them.
     void want_candidates(int64_t n_valid, const LogitMasks *masks, int64_t n_logits, bool shortlist = false);
     bool shortlist_rows(const SamplingParams &p, int64_t at, int64_t rows, int64_t n_valid, LogitRows &out,
-                        const Sampler *sampler = nullptr) const;
+                        const Sampler *sampler = nullptr, const std::vector<int32_t> *may_ban = nullptr) const;
     LogitRows shortlist_or_full(const LogitMasks &masks, int64_t at, int64_t rows, int64_t n_valid,
                                 std::vector<float> &full);
     LogitRows rows_of(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,

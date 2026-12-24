@@ -1413,6 +1413,20 @@ void Engine::run(Job &job, Slot &sl) {
                                probe_sampler.shortlist_may_cover();
         const bool cands = top_cands || shortlist;
         const auto shortlist_spec = shortlist ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
+        const std::shared_ptr<const std::vector<int32_t>> shortlist_may_ban =
+            [&]() -> std::shared_ptr<const std::vector<int32_t>> {
+            if (!shortlist) return nullptr;
+            auto v = std::make_shared<std::vector<int32_t>>();
+            if (options_.think_end_guard || options_.text_end_guard) {
+                if (im_end_ >= 0) v->push_back(im_end_);
+                if (eot_ >= 0) v->push_back(eot_);
+            }
+            if (tok_.is_tekken()) v->insert(v->end(), tekken_think_ban_ids_.begin(), tekken_think_ban_ids_.end());
+            if (!req.parallel_tool_calls && call_begin_ >= 0) v->push_back(call_begin_);
+            std::sort(v->begin(), v->end());
+            v->erase(std::unique(v->begin(), v->end()), v->end());
+            return v;
+        }();
         const auto cand_guard_spec = top_cands ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
         const int64_t n_valid = tok_.size();
         LogitRows logits;
@@ -1432,6 +1446,7 @@ void Engine::run(Job &job, Slot &sl) {
             if (biased) row_masks.bias = req.logit_bias;
             row_masks.shortlist = shortlist_spec;
             row_masks.shortlist_sampler = shortlist ? live_sampler : nullptr;
+            row_masks.shortlist_may_ban = shortlist_may_ban;
             row_masks.cand_guard = cand_guard_spec;
             return &row_masks;
         };

@@ -103,6 +103,9 @@ struct LogitMasks {
     // (shortlist_covers), full rows otherwise. Null: plain candidates / full rows as `cands` says.
     std::shared_ptr<const SamplingParams> shortlist;
     const class Sampler *shortlist_sampler = nullptr;  // live Sampler (holds gen_counts_) valid during synchronous call
+    // Sorted unique token IDs that Engine::guard() may ban on this request (empty = none); lets shortlist_covers
+    // pick the true best unbanned logit instead of pessimistically falling back to the 4th-best (kBanGuard = 3).
+    std::shared_ptr<const std::vector<int32_t>> shortlist_may_ban;
     // For top_cands (T == 0 or top_k in 1..20): the request's sampling params so the backend still enforces the
     // 2-stage preview margin check (thr24 + ||x_perp||_2) instead of bypassing shortlist_covers().
     std::shared_ptr<const SamplingParams> cand_guard;
@@ -132,7 +135,8 @@ bool ban_tokens(LogitRows &rows, int64_t r, const std::vector<int32_t> &ids);
 constexpr int64_t kShortlistSupport = 64;
 float decode_thr24(int32_t thr24);
 bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
-                      float preview_cutoff = -1e30f, float preview_margin = 2.0f);
+                      float preview_cutoff = -1e30f, float preview_margin = 2.0f,
+                      const std::vector<int32_t> *may_ban = nullptr);
 // Coverage guard for top_cands (T == 0 or top_k in 1..20) when lm-head-2stage ran: checks z_floor - thr > margin,
 // where z_floor = cands[0] for T == 0, or max(cands[k-1], min_p > 0 ? cands[0] + T*ln(min_p) : -inf) for top_k = k.
 bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
@@ -163,9 +167,10 @@ public:
     // Whether shortlist rows can serve these params (they may still fall back to full rows, per row): T > 0,
     // non-encouraging penalties (rep >= 1, pres >= 0, freq >= 0), and min_p > 0 or top_k in 1..kShortlistSupport.
     bool shortlist_may_cover() const;
-    // Exact post-penalty coverage check over gathered shortlist rows (with ban_tokens margin of 3 top tokens).
+    // Exact post-penalty coverage check over gathered shortlist rows. When may_ban (sorted unique IDs) is supplied,
+    // computes the min_p reference from the best unbanned token instead of pessimistically assuming the top 3 are banned.
     bool shortlist_covers(const float *v, const int32_t *id, int64_t m, float preview_cutoff = -1e30f,
-                          float preview_margin = 2.0f) const;
+                          float preview_margin = 2.0f, const std::vector<int32_t> *may_ban = nullptr) const;
     bool has_penalties() const { return p_.has_penalties(); }
     float penalize_logit(int32_t id, float logit) const { return penalize(id, logit); }
     // sample() from a row's top candidates (v / id, m of them, sorted as in LogitRows; m >= kCandidates or every
