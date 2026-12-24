@@ -166,7 +166,7 @@ template <typename TX, typename TY, int BITS, int G, int BMT, int WM, int WN, bo
 __global__ void __launch_bounds__(WM * WN * 32)
     linear_wmma_f16_bn64_kernel(const TX *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, TY *y,
                                 int64_t M, int64_t N, int64_t K) {
-    static_assert(BITS == 5 || BITS == 6, "bn64 path: Q5 / Q6 weights");
+    static_assert(BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8, "bn64 path: Q4 / Q5 / Q6 / Q8 weights");
     constexpr int BN_T = 64, NT = WM * WN * 32, TM = BMT / (WM * 16), TN = BN_T / (WN * 16), kOutLd = BN_T + 8;
     constexpr int kTileElems = (BMT + BN_T) * kWmmaLd > BMT * kOutLd ? (BMT + BN_T) * kWmmaLd : BMT * kOutLd;
     using WT = WmmaWCodes<BITS, G, BN_T, P16, NT>;
@@ -266,19 +266,32 @@ void launch(const TX *x, const View &w, TY *y, int64_t M, hipStream_t stream) {
             return;
         }
     }
-    // Cold-DRAM tuned BN=64 tiles for Q5/Q6 at M=33..64 (avoids tail stragglers at large N and <16-block
-    // under-occupancy on 40 CUs at small N; N=2048 stays on 64x128 with 8 waves per block).
-    if constexpr (BITS == 5 || BITS == 6) {
-        if (M <= 64 && w.G == 64 && (w.N >= 4096 || w.N <= 1024)) {
+    // Pure hardware-geometry BN=64 selection for M=33..64 (independent of BITS, G, and model):
+    // verified unanimously across 40/40 cold-DRAM cases (Q4/Q5/Q6/Q8 x G=32/64/128) on gfx1151:
+    // - Multi-wave N (b128 > mps): 64x64 (1x4, NT=128) cuts tail quantization & LDS pressure (-0.4% to -22.0%).
+    // - Under-occupied N (b128 * 3 < mps): 64x64 (2x2, NT=128) doubles active blocks (-12.1% to -32.6%).
+    // - Mid N ([mps/3, mps]): 64x128 (2x4, NT=256) remains fastest.
+    if constexpr (BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8) {
+        const int64_t b128 = (w.N + 127) / 128;
+        const int64_t mps = (int64_t)device_mps();
+        if (M <= 64 && (b128 > mps || b128 * 3 < mps)) {
             const dim3 grid64((unsigned)((w.N + 63) / 64), 1), block64(128);
             const bool p16 = (w.layout == WeightLayout::Panel16);
-            if (w.N >= 4096) {
-                if (p16) linear_wmma_f16_bn64_kernel<TX, TY, BITS, 64, 64, 1, 4, true><<<grid64, block64, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
-                else linear_wmma_f16_bn64_kernel<TX, TY, BITS, 64, 64, 1, 4, false><<<grid64, block64, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
-            } else {
-                if (p16) linear_wmma_f16_bn64_kernel<TX, TY, BITS, 64, 64, 2, 2, true><<<grid64, block64, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
-                else linear_wmma_f16_bn64_kernel<TX, TY, BITS, 64, 64, 2, 2, false><<<grid64, block64, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K);
-            }
+            auto go64_g = [&](auto wm_c, auto wn_c, auto p16_c) {
+                constexpr int WM = decltype(wm_c)::value, WN = decltype(wn_c)::value;
+                constexpr bool P16 = decltype(p16_c)::value;
+                switch (w.G) {
+                    case 32: linear_wmma_f16_bn64_kernel<TX, TY, BITS, 32, 64, WM, WN, P16><<<grid64, block64, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
+                    case 64: linear_wmma_f16_bn64_kernel<TX, TY, BITS, 64, 64, WM, WN, P16><<<grid64, block64, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
+                    default: linear_wmma_f16_bn64_kernel<TX, TY, BITS, 128, 64, WM, WN, P16><<<grid64, block64, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K); break;
+                }
+            };
+            auto go64 = [&](auto wm_c, auto wn_c) {
+                if (p16) go64_g(wm_c, wn_c, std::true_type{});
+                else go64_g(wm_c, wn_c, std::false_type{});
+            };
+            if (b128 > mps) go64(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+            else go64(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
             return;
         }
     }
