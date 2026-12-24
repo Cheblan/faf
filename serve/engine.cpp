@@ -148,6 +148,9 @@ constexpr int64_t kTextEndMinChars = 256;
 // control token in it: the shape was known, the length was not enough to spend a veto on it.
 constexpr int64_t kTextEndCertainChars = 16;
 
+// Fewer common tokens than this are computed again rather than waited for (Engine::await_prefill).
+constexpr int64_t kMinSharedPrefill = 1024;
+
 TailDecision text_end_guard(const OutputParser &parser, int64_t chars, int64_t veto_at, int64_t vetoes) {
     TailDecision d;
     d.tail = ends_where(parser.content_tail(), tail_context_of(parser));
@@ -591,7 +594,7 @@ void Engine::worker(Slot &sl) {
             std::vector<Job> cancelled_jobs;
             {
                 std::lock_guard<std::mutex> lock(mu_);
-                sl.busy = false, sl.running_id = 0, sl.running_key.clear(), --stats_.busy;
+                sl.busy = false, sl.running_id = 0, sl.running_key.clear(), sl.share_end = -1, --stats_.busy;
                 const double t_idle = now_s();
                 sl.last_used = t_idle;
                 idle_since_ = t_idle;
@@ -744,7 +747,8 @@ bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_s
     return true;
 }
 
-int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t lcp, int &src, bool allow_shared) {
+int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t lcp, int &src, bool allow_shared,
+                             bool look_only) {
     src = kResumeCold;
     const int64_t P = (int64_t)prompt.size();
     // In memory: the live state if the prompt extends it, else the better of the snapshots.
@@ -756,6 +760,7 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
     }
     const int64_t dn_shared = (allow_shared && options_.prefix_index) ? sl.be->probe_shared_prefix(prompt, P - 1) : 0;
     const int64_t dn_cache = cache_ ? cache_->best(prompt, P - 1) : 0;
+    if (look_only) return std::max({best, dn_shared, dn_cache});
     if (dn_shared > best && dn_shared >= dn_cache) {
         if (sl.be->restore_shared_prefix(prompt, dn_shared / runtime::kKvPageSize)) {
             if (log_enabled(LogLevel::Debug)) {
@@ -830,6 +835,57 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
     sl.suffix_acc.reset();
     none();
     return 0;
+}
+
+// share_running_prefill: waits while another slot runs a prefill chunk that ends inside the part its prompt has in
+// common with this one, past what this slot could resume from. The GPU runs one prefill chunk at a time, so this slot
+// couldn't compute those tokens before that chunk's end anyway. It gives up once the chunk is late by more than the
+// rest of the common part takes to compute. After that everything goes on as for a request that arrives now.
+// Returns with this slot marked as the one that computes, in the same step in which it found nobody to wait for: of
+// several requests with the same start one goes first, also after the one they waited for was cancelled or failed.
+// (Nobody waits for a slot that waits, so there is no circle.) False: the request was cancelled.
+bool Engine::await_prefill(Slot &sl, const std::vector<int32_t> &prompt, GenerationSink &sink) {
+    const double t0 = now_s();
+    int64_t least = 0;  // a shorter common part isn't worth waiting for
+    bool waited = false;
+    for (;; waited = true) {
+        if (waited && sl.proxy->stale()) sl.be->reset(), sl.seq.clear();  // the other slot failed: all states are lost
+        const int64_t mine = common_token_prefix(sl.seq, prompt);
+        int src = kResumeCold;
+        const int64_t have = resume_point(sl, prompt, mine, src, /*allow_shared=*/true, /*look_only=*/true);
+        if (!waited) least = have + kMinSharedPrefill;
+        if (waited && !sl.seq.empty() && (have == 0 || mine < have)) {
+            // Of no use to this prompt: its pages go now, not after the wait. The other slot may need them.
+            sl.be->reset();
+            sl.seq.clear();
+            sl.suffix_acc.reset();
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        double until = 0;
+        for (const auto &s : slots_) {
+            if (s->share_end < 0) continue;
+            const int64_t common = std::min((int64_t)prompt.size() - 1, common_token_prefix(s->running_key, prompt));
+            // share_end == have: that chunk is done and the next one not yet announced.
+            const bool more = s->share_end == 0 ? s->share_from < common && common - have >= kMinSharedPrefill
+                                                : have <= s->share_end && s->share_end <= common && common >= least;
+            if (!more) continue;
+            const int64_t rest = common - std::max(have, s->share_from);
+            until = std::max(until, s->share_by + (double)rest * prefill_s_per_tok_);
+        }
+        const double left = until - now_s();
+        if (left <= 0 || stop_) {
+            sl.share_from = have, sl.share_end = 0, sl.share_by = now_s();
+            break;
+        }
+        if (!waited) ++stats_.prefill_waits;
+        cv_.wait_for(lock, std::chrono::duration<double>(std::min(left, 0.05)));  // a cancellation has no signal
+        lock.unlock();
+        if (sink.cancelled()) return false;
+    }
+    if (waited && log_enabled(LogLevel::Debug))
+        slog_event(LogLevel::Debug, "resume", "waited %s ms for another slot's prefill of the same tokens",
+                   fmt_rate((now_s() - t0) * 1e3, 0).c_str());
+    return true;
 }
 
 void Engine::capture(Slot &sl, const GenerationRequest &req, const std::vector<CaptureStep> &steps, const std::string &reason) {
@@ -1347,8 +1403,14 @@ void Engine::run(Job &job, Slot &sl) {
         const int64_t live_common = common_token_prefix(sl.seq, prompt);  // before resume_point moves the live session
         const int64_t live_n = (int64_t)sl.seq.size();
         const double t_resume0 = now_s();
-        int64_t start = resume_point(sl, prompt, live_common, resume_src, !has_images && options_.prefix_index);
-        cache_load_s = now_s() - t_resume0;  // the state-restore phase (lookup + load; nothing for a live resume)
+        const bool share = options_.share_running_prefill && !has_images && slots_.size() > 1;
+        if (share && !await_prefill(sl, prompt, sink)) {
+            res.prompt_ms = (now_s() - t_start) * 1e3;
+            return finish("cancelled");
+        }
+        const int64_t still = std::min(live_common, (int64_t)sl.seq.size());  // await_prefill may have emptied the slot
+        int64_t start = resume_point(sl, prompt, still, resume_src, !has_images && options_.prefix_index);
+        cache_load_s = now_s() - t_resume0;  // the state-restore phase (wait, lookup, load; nothing for a live resume)
         if (has_images && start > 0) {  // a state saved mid-image (or a key collision): the image rows would
             bool mid_image = false;     // not be in it - prefill the whole prompt instead
             for (const PrefillImage &im : req.prefill_images)
@@ -1491,6 +1553,15 @@ void Engine::run(Job &job, Slot &sl) {
             if (was_clamped) *was_clamped = clamped && end < P && end == pos + step;
             return end;
         };
+        // Tells waiting slots (await_prefill) about the chunk from `pos` to `end`. They can take its state at a page
+        // border (publish_shared_prefix) and at the system prompt's end (the RAM tier).
+        const auto announce = [&](int64_t pos, int64_t end) {
+            if (!share) return;
+            std::lock_guard<std::mutex> lock(mu_);
+            sl.share_from = pos, sl.share_by = now_s() + (double)(end - pos) * prefill_s_per_tok_;
+            sl.share_end = pos < end && ((end & runtime::kKvPageMask) == 0 || (save_sys && end == sys)) ? end : -1;
+            cv_.notify_all();
+        };
         const double t_prefill = now_s();
         const auto progress = [&](int64_t pos) { sink.on_prefill({P, start, pos, (now_s() - t_prefill) * 1e3}); };
         progress(start);
@@ -1502,6 +1573,8 @@ void Engine::run(Job &job, Slot &sl) {
             bool chunk_shared = false;
             const int64_t end = chunk_end(pos, &chunk_shared);
             if (chunk_shared) ++res.shared_prefill_chunks;
+            const double t_chunk = now_s();
+            announce(pos, end);
             if (end < P)  // the real ids: the lookahead feeds ple_ngram_ids, and the negative cache-key ids
                 sl.be->set_lookahead(std::vector<int32_t>(req.prompt.begin() + end,  // are matchers, never model
                                   req.prompt.begin() + chunk_end(end)));          // inputs (vision)
@@ -1548,6 +1621,9 @@ void Engine::run(Job &job, Slot &sl) {
                 std::lock_guard<std::mutex> lock(mu_);
                 stats_.prefill_tokens += end - pos;
                 sl.prefill_tokens += end - pos;
+                if (share && end - pos >= 512)  // a chunk that got stuck doubles it at most
+                    prefill_s_per_tok_ = std::clamp((now_s() - t_chunk) / (double)(end - pos), kFastPrefillSPerTok,
+                                                    2 * prefill_s_per_tok_);
             }
             pos = end;
             if (options_.prefix_index && !has_images && pos >= runtime::kKvPageSize && (pos & runtime::kKvPageMask) == 0)
@@ -1572,6 +1648,7 @@ void Engine::run(Job &job, Slot &sl) {
                 }
             }
         }
+        announce(P, P);
         const double t_first = now_s();
         res.prompt_ms = (t_first - t_start) * 1e3;
         res.first_token_ms = (t_first - job.enqueued) * 1e3;

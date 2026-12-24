@@ -2422,6 +2422,9 @@ void HttpServer::routes() {
                ratio(s.cached_tokens, s.prompt_tokens));
         metric("faf_prompt_cache_export_seconds_total", "counter",
                "Post-turn state export time (after finish(), outside the turn).", s.export_seconds);
+        metric("faf_prefill_waits_total", "counter",
+               "Requests that waited for another slot's prefill of the same tokens (share-running-prefill).",
+               (double)s.prefill_waits);
         if (const PromptCache *pc = engine_.prompt_cache()) {
             const PromptCacheStats d = pc->stats();
             metric("faf_prompt_cache_ram_entries", "gauge", "Entries in RAM.", (double)d.ram_entries);

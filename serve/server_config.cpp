@@ -341,6 +341,9 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "other slots' decode steps run only between chunks; 0 = always the full chunk"},
         {"prefill-yield", K::Int, 1, 16, "4",
          "number of decode verify batches between exclusive prefill chunks while other slots are decoding"},
+        {"share-running-prefill", K::OnOff, 0, 0, "off",
+         "a text prompt whose first 1,024 tokens or more another slot is prefilling right now waits for that state "
+         "instead of computing them again; it gives up when that is late by more than they would take (several slots)"},
         {"model-id", K::Text, 0, 0, server.model_id, "the model name the API reports"},
         {"model-aliases", K::TextOrOff, 0, 0, "off", "comma-separated model aliases for /v1/models (off = none)"},
         {"api-key", K::TextOrOff, 0, 0, "off", "optional bearer API key for authorization (off = open without auth)"},

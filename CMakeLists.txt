@@ -392,6 +392,7 @@ faf_add_exe(test_logits_lora faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_ablit faf_serve_model)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_eviction faf_serve)
+faf_add_exe(test_share_prefill faf_serve)
 faf_add_exe(test_moe_hybrid faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_moe_small_t faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_ht4 faf_kernels faf_formats faf_runtime)
@@ -438,6 +439,7 @@ add_custom_target(tests DEPENDS
     test_ablit
     test_kv_page_pool
     test_kv_eviction
+    test_share_prefill
     test_moe_hybrid
 )
 
