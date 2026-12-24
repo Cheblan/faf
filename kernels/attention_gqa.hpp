@@ -50,6 +50,28 @@ constexpr int kMaxNormRopeJobs = 5;
 void qk_norm_rope_jobs(const NormRopeJob *jobs, int n, int64_t T, float eps, int64_t rot_dim, int64_t pos0,
                        const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale = 1.0f,
                        const MropePos &pos3 = {});
+// Batched qk_norm_rope across up to kMaxAttnBatch scalar-position BF16 runs (Q in-place, K/V -> k_out/v_out,
+// optional idx_q in-place for QSA layers, optional raw idx_k copy for verify).
+constexpr int kMaxAttnBatch = 16;
+constexpr int kMaxAttnBatchRows = 64;
+struct NormRopeBatchRun {
+    void *proj = nullptr;
+    void *k_out = nullptr;
+    void *v_out = nullptr;
+    void *verify_idx_k = nullptr;
+    int32_t T = 0;
+    int32_t pos0 = 0;
+    int32_t rope0 = 0;
+    int32_t kv_ts = 0;
+    uint8_t qsa_layer = 0;
+};
+struct NormRopeBatchShape {
+    int64_t astride = 0, hq = 0, hkv = 0, hd = 0, idx_col = 0, idx_h = 0, idx_d = 0, rot_dim = 0;
+    float eps = 1e-6f, cos_sin_scale = 1.0f;
+    const float *q_norm = nullptr, *k_norm = nullptr, *idx_q_norm = nullptr, *inv_freq = nullptr;
+};
+void qk_norm_rope_batch(const NormRopeBatchRun *runs, int n_runs, const NormRopeBatchShape &s, Act act,
+                        hipStream_t stream);
 
 struct AttentionShape {
     int64_t T = 0;       // query tokens this step (1 for decode)
@@ -89,6 +111,26 @@ void attention_gathered(const void *q, const void *gate, const void *k_cache, co
 void attention_gathered(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
                         const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                         float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream);
+// Batched non-WMMA Kv8 attention (dense or gathered) across up to kMaxAttnBatch BF16 runs sharing store/cap/W/page_stride.
+// Returns false if workspace is too small for the batch (caller falls back to per-run loop).
+struct AttentionKv8BatchRun {
+    const void *q = nullptr;
+    const void *gate = nullptr;
+    const void *tail_in = nullptr;
+    const void *k_new = nullptr;
+    const void *v_new = nullptr;
+    const int32_t *block_table = nullptr;
+    void *out = nullptr;
+    const int32_t *sel = nullptr;
+    const int32_t *nsel = nullptr;
+    int32_t T = 0;
+    int32_t pos0 = 0;
+    int32_t kv_ts = 0;
+};
+bool try_attention_kv8_batch(const AttentionKv8BatchRun *runs, int n_runs, const uint8_t *store, int64_t capacity,
+                             int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
+                             bool gather, int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes,
+                             uint32_t *err, Act act, hipStream_t stream);
 // The same check on the 3 words already on the host (read back with the forward's one sync).
 void report_attention_error(const uint32_t e[3], const char *what);
 
@@ -118,5 +160,9 @@ void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv,
                              const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                              float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
                              AttnPrecision precision = AttnPrecision::Exact);
+bool try_attention_kv8_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, const uint8_t *store, int64_t capacity,
+                                  int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
+                                  bool gather, int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes,
+                                  uint32_t *err, Act act, hipStream_t stream, AttnPrecision precision);
 
 }  // namespace faf::kernels

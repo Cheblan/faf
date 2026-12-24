@@ -370,10 +370,12 @@ __global__ void __launch_bounds__(kWmmaThreads)
         }
     };
     const int64_t row0 = (int64_t)bucket * N, n_groups = K / G, KT = K / ((BITS == 8) ? 16 : 32);
+    const uint8_t *q_exp = q + (P16 ? ((row0 / 16) * KT * kTileBytes) : 0);
     static_assert(kWmmaBN * 2 == kWmmaThreads, "one thread half per row");
     constexpr int kWinLoads = kWmmaBN * kWin / kWmmaThreads;
     const int crow = (int)threadIdx.x / 2, chalf = (int)threadIdx.x % 2;
-    const int64_t grow_c = row0 + wrow(crow);
+    const int64_t grow_rel = wrow(crow);
+    const int64_t grow_c = row0 + grow_rel;
     const int64_t row_bytes = (BITS == 8) ? K : (K / 2 + K * kHB / 8);
     const uint8_t *cptr_lo = q + grow_c * row_bytes + chalf * ((BITS == 8) ? 32 : 16);
     const uint8_t *cptr_hi = q + grow_c * row_bytes + K / 2 + chalf * 4;
@@ -383,10 +385,19 @@ __global__ void __launch_bounds__(kWmmaThreads)
     auto wfetch = [&](int64_t k0) {
         if constexpr (P16) {
             const int64_t c = (BITS == 8) ? (k0 / 16 + 2 * chalf) : (k0 / 32 + chalf);
-            const int64_t p = grow_c / 16, rr = grow_c & 15;
-            const uint8_t *tp = q + (p * KT + c) * kTileBytes;
-            cq = reinterpret_cast<const uint4 *>(tp)[rr];
-            if constexpr (BITS == 8) cq1 = reinterpret_cast<const uint4 *>(tp + kTileBytes)[rr];
+            const int64_t p_rel = grow_rel / 16, rr = grow_rel & 15;
+            const uint32_t tile_off = (uint32_t)((p_rel * KT + c) * kTileBytes);
+            const uint8_t *tp = q_exp + tile_off;
+            // SLC (4) bypasses the 32 MiB MALL for one-shot expert weights while keeping x/h/scales hot in L2/MALL.
+            auto rs = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t *>(q_exp), short(0), int(0x7fffffffu),
+                                                        0x31004000);
+            auto v0 = __builtin_amdgcn_raw_buffer_load_b128(rs, tile_off + (uint32_t)rr * 16u, 0u, 4 /* SLC */);
+            cq = make_uint4(v0[0], v0[1], v0[2], v0[3]);
+            if constexpr (BITS == 8) {
+                auto v1 = __builtin_amdgcn_raw_buffer_load_b128(
+                    rs, tile_off + (uint32_t)kTileBytes + (uint32_t)rr * 16u, 0u, 4 /* SLC */);
+                cq1 = make_uint4(v1[0], v1[1], v1[2], v1[3]);
+            }
             if constexpr (BITS == 5) ch = *reinterpret_cast<const uint32_t *>(tp + 256 + rr * 4);
         } else {
             if constexpr (BITS == 8) {

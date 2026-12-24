@@ -45,6 +45,20 @@ void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, co
                     void *block_keys, int64_t cap_blocks, Act act, hipStream_t stream, float cos_sin_scale = 1.0f,
                     const MropePos &pos3 = {}, int64_t rope_delta = 0, const int32_t *block_table = nullptr,
                     int64_t page_stride = 0);
+// Batched qsa_block_keys across up to kMaxQsaBatch scalar-position paged BF16 runs.
+constexpr int kMaxQsaBatch = 16;
+struct QsaBlockKeysRun {
+    const void *raw = nullptr;
+    const void *tail_in = nullptr;
+    void *tail_out = nullptr;
+    const int32_t *block_table = nullptr;
+    int32_t T = 0;
+    int32_t pos0 = 0;
+    int32_t rope_delta = 0;
+};
+void qsa_block_keys_batch(const QsaBlockKeysRun *runs, int n_runs, int64_t raw_ts, int64_t D, const float *k_norm,
+                          float eps, const float *inv_freq, int64_t rot_dim, void *block_keys, int64_t cap_blocks,
+                          Act act, hipStream_t stream, float cos_sin_scale, int64_t page_stride);
 
 // q: normed + roped indexer queries, (t, h, d) at q[t*q_ts + h*q_hs + d], H heads (<= 8) x D (% 8 == 0,
 // <= 256). scores [T, ld] F32: row t has its (pos0 + t + 1) / 4 complete blocks' scores; the rest of the

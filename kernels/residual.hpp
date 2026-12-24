@@ -22,4 +22,15 @@ void residual_add(const void *a, const void *b, void *out, int64_t N, Act act, h
 // Concatenate along last dim: out[t, 0..D-1] = a[t], out[t, D..2D-1] = b[t].
 void concat_last_dim(const void *a, const void *b, void *out, int64_t T, int64_t D, Act act, hipStream_t stream);
 
+// Batched contiguous row gather (replaces per-run hipMemcpyAsync D2D loops).
+// Copies runs[i].n_rows contiguous rows of length D (uint16_t elements, D % 8 == 0) from src + src_row * D to dst + dst_row * D.
+constexpr int kMaxGatherRowRuns = 16;
+struct GatherRowRun {
+    int64_t src_row;
+    int64_t dst_row;
+    int64_t n_rows;
+};
+void gather_rows_u16_batch(const uint16_t *src, uint16_t *dst, const GatherRowRun *runs, int n_runs, int64_t D,
+                           hipStream_t stream);
+
 }  // namespace faf::kernels

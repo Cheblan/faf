@@ -720,9 +720,12 @@ __global__ void __launch_bounds__(kThreads) FAF_CUMODE
         return;
     }
     const int64_t p = ((int64_t)id * N + n) >> 4;
-    const uint8_t *tp = q + (p * chunks + c) * 320;
-    const uint4 lo = reinterpret_cast<const uint4 *>(tp)[rr];
-    const uint32_t hbw = *reinterpret_cast<const uint32_t *>(tp + 256 + rr * 4);
+    const uint8_t *tp_base = q + (p * chunks + c) * 320;
+    auto rs_q = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t *>(tp_base), short(0), int(0x7fffffffu),
+                                                  0x31004000);
+    const auto lo_v = __builtin_amdgcn_raw_buffer_load_b128(rs_q, (uint32_t)rr * 16u, 0u, 4 /* SLC */);
+    const uint4 lo = make_uint4(lo_v[0], lo_v[1], lo_v[2], lo_v[3]);
+    const uint32_t hbw = *reinterpret_cast<const uint32_t *>(tp_base + 256 + rr * 4);
     const float s = bf16_bits_to_f32(scale[(p * groups + (c >> 1)) * 16 + rr]);
     const float mn = bf16_bits_to_f32(minv[(p * groups + (c >> 1)) * 16 + rr]);
     const uint32_t wd[4] = {lo.x, lo.y, lo.z, lo.w};
