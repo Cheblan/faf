@@ -69,6 +69,9 @@ __global__ void dup_up3d_kernel(const uint16_t *in, uint16_t *out, int64_t H, in
 // Single-head non-causal full spatial attention over n positions, head_dim = hd. qkv fused [n, 3*hd]
 // (q | k | v), out [n, hd]. One block per query row; q staged in shared, scores in shared [n]; FP32
 // online softmax; scale = 1/sqrt(hd). Mirrors the reference's F.scaled_dot_product_attention.
+// When scores[n] does not fit the 64 KiB LDS budget (n > ~15872 at hd = 512 - the 1024x1024 decode's
+// mid-block attention at 128x128 = 16384), vae_attn() dispatches the tiled flash-style kernel below
+// instead: same math, running max/sum rescale over key tiles, [tile] scores + q + acc in shared.
 __global__ void __launch_bounds__(kVaeBlock) vae_attn_kernel(const uint16_t *qkv, uint16_t *out, int64_t n, int64_t hd,
                                                              float scale) {
     const int64_t row = blockIdx.x;
@@ -124,6 +127,88 @@ __global__ void __launch_bounds__(kVaeBlock) vae_attn_kernel(const uint16_t *qkv
         for (int64_t j = 0; j < n; ++j) acc += scores[j] * inv * bf16_bits_to_f32(vbase[j * stride + d]);
         out[row * hd + d] = f32_to_bf16_bits(acc);
     }
+}
+
+// The tiled fallback for n whose scores[n] staging exceeds the 64 KiB LDS: one block per query row,
+// key tiles of `tile` positions with the flash-attention recurrence (running max m and sum l; every
+// new tile rescales acc and l by exp(m_old - m_new)). Shared holds [tile] scores + q [hd] + the
+// output accumulator [hd]. Same FP32 math as vae_attn_kernel; the summation order differs
+// (tile-wise rescale), which sits below the BF16 floor against the SDPA golden.
+__global__ void __launch_bounds__(kVaeBlock)
+    vae_attn_kernel_tiled(const uint16_t *qkv, uint16_t *out, int64_t n, int64_t hd, float scale, int64_t tile) {
+    const int64_t row = blockIdx.x;
+    extern __shared__ float smem[];  // [tile] scores, then [hd] q, then [hd] acc
+    float *scores = smem;
+    float *qs = smem + tile;
+    float *acc = smem + tile + hd;
+    __shared__ float sm_m, sm_l, sm_f;
+    __shared__ float sred[kVaeBlock / 32];
+    const int64_t stride = 3 * hd;
+    const uint16_t *qrow = qkv + row * stride;
+    const uint16_t *kbase = qkv + hd;
+    const uint16_t *vbase = qkv + 2 * hd;
+    for (int64_t d = threadIdx.x; d < hd; d += kVaeBlock) {
+        qs[d] = bf16_bits_to_f32(qrow[d]);
+        acc[d] = 0.f;
+    }
+    if (threadIdx.x == 0) {
+        sm_m = -INFINITY;
+        sm_l = 0.f;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nwarp = kVaeBlock / 32;
+    for (int64_t j0 = 0; j0 < n; j0 += tile) {
+        const int64_t jend = j0 + tile < n ? j0 + tile : n;
+        // raw scores for this thread's j subset + the tile max
+        float tmax = -INFINITY;
+        for (int64_t j = j0 + threadIdx.x; j < jend; j += kVaeBlock) {
+            const uint16_t *kj = kbase + j * stride;
+            float dot = 0.f;
+            for (int64_t d = 0; d < hd; ++d) dot += qs[d] * bf16_bits_to_f32(kj[d]);
+            const float s = dot * scale;
+            scores[j - j0] = s;
+            tmax = fmaxf(tmax, s);
+        }
+        for (int o = 16; o; o >>= 1) tmax = fmaxf(tmax, __shfl_down_sync(~0ull, tmax, o));
+        if (lane == 0) sred[wid] = tmax;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float m = -INFINITY;
+            for (int i = 0; i < nwarp; ++i) m = fmaxf(m, sred[i]);
+            const float m_old = sm_m;
+            const float m_new = fmaxf(m_old, m);
+            sm_m = m_new;
+            sm_f = expf(m_old - m_new);  // first tile: m_old = -inf -> exp 0, sm_l stays 0
+        }
+        __syncthreads();
+        const float f = sm_f, m_new = sm_m;
+        for (int64_t d = threadIdx.x; d < hd; d += kVaeBlock) acc[d] *= f;
+        // exp of this thread's scores + the tile's p sum
+        float psum = 0.f;
+        for (int64_t j = j0 + threadIdx.x; j < jend; j += kVaeBlock) {
+            const float p = expf(scores[j - j0] - m_new);
+            scores[j - j0] = p;
+            psum += p;
+        }
+        for (int o = 16; o; o >>= 1) psum += __shfl_down_sync(~0ull, psum, o);
+        if (lane == 0) sred[wid] = psum;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float s = 0.f;
+            for (int i = 0; i < nwarp; ++i) s += sred[i];
+            sm_l += s;
+        }
+        __syncthreads();
+        // output accumulation: each thread owns its d subset, loops over the tile's j
+        for (int64_t d = threadIdx.x; d < hd; d += kVaeBlock) {
+            float a = acc[d];
+            for (int64_t j = j0; j < jend; ++j) a += scores[j - j0] * bf16_bits_to_f32(vbase[j * stride + d]);
+            acc[d] = a;
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / sm_l;
+    for (int64_t d = threadIdx.x; d < hd; d += kVaeBlock) out[row * hd + d] = f32_to_bf16_bits(acc[d] * inv);
 }
 
 __global__ void clamp_range_kernel(uint16_t *x, int64_t n, float lo, float hi) {
@@ -280,11 +365,22 @@ void vae_attn(const void *qkv, void *out, int64_t n, int64_t hd, hipStream_t str
     const char *fn = "vae_attn";
     STRIX_CHECK(qkv != nullptr && out != nullptr, fn, ": null pointer");
     STRIX_CHECK(n >= 1 && hd >= 1, fn, ": n=", n, " hd=", hd);
-    const size_t smem = ((size_t)n + (size_t)hd) * sizeof(float);
-    STRIX_CHECK(smem <= 65536, fn, ": shared ", smem, " B > 64 KiB (n=", n, " hd=", hd, "; tile the decode)");
     const float scale = 1.0f / std::sqrt((float)hd);
-    vae_attn_kernel<<<(unsigned)n, kVaeBlock, smem, stream>>>((const uint16_t *)qkv, (uint16_t *)out, n, hd, scale);
-    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+    const size_t smem = ((size_t)n + (size_t)hd) * sizeof(float);
+    if (smem <= 65536) {
+        vae_attn_kernel<<<(unsigned)n, kVaeBlock, smem, stream>>>((const uint16_t *)qkv, (uint16_t *)out, n, hd, scale);
+        STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+        return;
+    }
+    // The tiled fallback (n > ~15872 at hd = 512): [tile] scores + q [hd] + acc [hd] must fit 64 KiB.
+    int64_t tile = (int64_t)(65536 / sizeof(float)) - 2 * hd;
+    tile = tile < 8192 ? tile : 8192;
+    tile &= ~(int64_t)(kVaeBlock - 1);
+    STRIX_CHECK(tile >= kVaeBlock, fn, ": hd=", hd, " leaves no tile room for n=", n);
+    const size_t tsmem = ((size_t)tile + 2 * (size_t)hd) * sizeof(float);
+    vae_attn_kernel_tiled<<<(unsigned)n, kVaeBlock, tsmem, stream>>>((const uint16_t *)qkv, (uint16_t *)out, n, hd,
+                                                                     scale, tile);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch (tiled)");
 }
 
 void clamp_range(void *x, int64_t n, float lo, float hi, hipStream_t stream) {
