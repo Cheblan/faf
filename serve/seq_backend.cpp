@@ -1,6 +1,7 @@
 #include "serve/seq_backend.hpp"
 
 #include "common/check.hpp"
+#include "common/kv_pool_error.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -22,6 +23,16 @@ void update_clamped_ema(float &sample, int64_t rounds, uint32_t &outliers, float
         }
     }
     ema = (rounds == 0) ? sample : ((1.0f - decay) * ema + decay * sample);
+}
+bool is_recoverable_error(const std::exception_ptr &err) {
+    if (!err) return false;
+    try {
+        std::rethrow_exception(err);
+    } catch (const runtime::KvPoolExhaustedError &) {
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 }  // namespace
 
@@ -192,6 +203,13 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
     lock.unlock();
     try {
         f();
+    } catch (const runtime::KvPoolExhaustedError &) {
+        lock.lock();
+        busy_ = false;
+        mark_gpu_free_locked();
+        lock.unlock();
+        cv_.notify_all();
+        throw;
     } catch (...) {
         lock.lock();
         busy_ = false;
@@ -236,6 +254,13 @@ bool GpuArbiter::run_concurrent(int seq, bool advisory, const std::function<void
     };
     try {
         f();
+    } catch (const runtime::KvPoolExhaustedError &) {
+        lock.lock();
+        const bool zero_seq = --concurrent_[(size_t)seq] == 0;
+        const bool zero_all = --concurrent_total_ == 0;
+        lock.unlock();
+        if (zero_seq || zero_all) cv_.notify_all();
+        throw;
     } catch (...) {
         finish(true);
         throw;
@@ -350,7 +375,7 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
         }
         ++bk.verify_rounds;
     }
-    if (err && be_.failed()) {
+    if (err && be_.failed() && !is_recoverable_error(err)) {
         for (int m : members) pending_[m].done = true, pending_[m].error = err;  // the batch's own error
         fail_locked();  // the rest: abandoned
     } else {
@@ -462,7 +487,7 @@ void GpuArbiter::run_draft_batch(std::unique_lock<std::mutex> &lock) {
         }
         ++bk.draft_rounds;
     }
-    if (err && be_.failed()) {
+    if (err && be_.failed() && !is_recoverable_error(err)) {
         for (int m : members) {
             pending_drafts_[m].done = true;
             pending_drafts_[m].error = err;
@@ -609,7 +634,7 @@ void GpuArbiter::reset(int seq) {
         slot_draft_ms_[(size_t)seq] = 0.0;
         last_verify_bucket_[(size_t)seq] = 1;
         last_draft_len_[(size_t)seq] = -1;
-    } else if (be_.failed()) {
+    } else if (be_.failed() && !is_recoverable_error(err)) {
         fail_locked();
     }
     mark_gpu_free_locked();
@@ -634,7 +659,7 @@ void GpuArbiter::resolve_verify(int seq, int64_t rows, int32_t carry, bool drop)
         }
         lock.lock();
         busy_ = false;
-        if (err && be_.failed()) fail_locked();
+        if (err && be_.failed() && !is_recoverable_error(err)) fail_locked();
         else if (!err) resolving_.erase(seq);
         mark_gpu_free_locked();
         lock.unlock();
@@ -681,7 +706,7 @@ void GpuArbiter::resolve_verify(int seq, int64_t rows, int32_t carry, bool drop)
             }
             lock.lock();
             busy_ = false;
-            const bool fatal = err && be_.failed();
+            const bool fatal = err && be_.failed() && !is_recoverable_error(err);
             for (int m : members) {
                 pending_resolves_[m].done = true;
                 pending_resolves_[m].error = err;
