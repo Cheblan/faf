@@ -245,3 +245,25 @@ Alongside the 6 standardized prose/coding prompts (`P1..P6`), all speculative de
   - Solo gate + agentic suite (`n=5` trials): `python3 tools/bench_agentic_tools.py --url <test_server_url> --suite AB --trials 5 --out <res_ab.json>`
   - 4-slot concurrency (`E1 + E2 + E6 + P1`, `n=3` trials): `python3 tools/bench_agentic_tools.py --url <test_server_url> --suite C --out <res_c.json>`
 - Report per-case `mean ± std tok/s`, `tool_chunks/s`, cross-pass SHA-256 determinism (`deterministic == true` on all `n` trials), `suffix_accepted / completion_tokens`, and 4-slot `ITL p50 / p95 / p99`.
+
+---
+
+## 8. Long-Context Agentic Sanity Check (`NodeBB`)
+
+Short greedy probes (`P1..P6`, `E1..E11`) do not always expose long-context degradation, tag leaks, or script-collapse bugs that only emerge after dozens of tool-calling turns at 100K–260K context under sampled decoding.
+
+### When Mandatory
+Run the `NodeBB` long-context agentic sanity check (SWE-bench Pro `data-hard51`, `slice 0:1`) **before merging** any change to:
+- Critical compute/memory kernels (`moe_*`, `attn`/`qsa`/`gdn`/`gdp`, `hc*`, `linear_wmma*`, `draft2s`).
+- `lm-head-2stage`, `cand_guard_covered`, `shortlist_covers`, `may_ban`, or `SPCA` calibration/guard logic.
+- Sampling guards or `think_end_guard` / `ban_tokens` paths affecting multi-turn reasoning or tool calling.
+
+### Execution Protocol
+1. Follow §6 first: confirm the test host, server port, and `--slot-capacity` headroom (NodeBB runs past 200K tokens; size KV capacity accordingly).
+2. Route `mini-extra swebench` (`reasoning_effort=max`, model's recommended sampling defaults) through a **realtime JSONL/Markdown logging proxy** that flushes every turn verbatim (`reasoning_content`, `content`, `tool_calls`) immediately on completion — do not rely solely on `minisweagent`'s end-of-run `.traj.json`, which is lost if a run is stopped early.
+3. Inspect and verify in the PR description:
+   - Clean consecutive `tool_calls` across long context (no malformed tool loops or premature aborts).
+   - Full `ord > 127` character scan across `reasoning`, `content`, and `tool_calls` — zero unexpected non-Latin script collapse (e.g. Persian/Arabic/Thai/Burmese/Tibetan unless explicitly required by the task context).
+   - Zero tag leaks (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `</s>`, `[INST]`, `[/INST]`, `<|im_end|>`).
+   - Healthy `shutdown: lm2s guard` telemetry (`fallback%` must not regress into double digits on sampled defaults).
+4. Stop the temporary server and proxy and remove any leftover `minisweagent` podman/docker containers and scratch directories after the run.
