@@ -1270,6 +1270,42 @@ int main() {
                     "', lps=", s_lps.size(), ")");
         std::printf("%-28s ok\n", "EOS completion logprobs");
     }
+    // cand_guard_covered: top_p nucleus floor skips negligible tails without weakening flat/top_p=1.0 rows.
+    {
+        SamplingParams p_nuc{0.6, 20, 0.95, 0};
+        SamplingParams p_full{0.6, 20, 1.0, 0};
+        SamplingParams p_greedy{0.0, 1, 1.0, 0};
+        std::vector<int32_t> id20 = ids_from(kCands, 10);
+        // Confident peak: v[0]=28, v[1]=18, v[19]=11, preview cutoff=4, margin=8 -> v[19]-4=7 <= 8 (would fail without top_p).
+        std::vector<float> v_peak(kCands, 11.0f);
+        v_peak[0] = 28.0f;
+        v_peak[1] = 18.0f;
+        FAF_CHECK(cand_guard_covered(p_nuc, v_peak.data(), id20.data(), kCands, 1000, 4.0f, 8.0f),
+                  "top_p=0.95 confident peak should be covered");
+        FAF_CHECK(!cand_guard_covered(p_full, v_peak.data(), id20.data(), kCands, 1000, 4.0f, 8.0f),
+                  "top_p=1.0 must remain strict against v[19]");
+        FAF_CHECK(cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000, 4.0f, 8.0f),
+                  "greedy should use top0");
+        // Flat distribution: all 20 tokens equal -> nucleus reaches v[19], so must still fall back.
+        std::vector<float> v_flat(kCands, 11.0f);
+        FAF_CHECK(!cand_guard_covered(p_nuc, v_flat.data(), id20.data(), kCands, 1000, 4.0f, 8.0f),
+                  "flat distribution must still trigger fallback under top_p=0.95");
+        // Invalid/NaN candidate inside top_k rejected.
+        std::vector<float> v_nan = v_peak;
+        v_nan[1] = std::numeric_limits<float>::quiet_NaN();
+        FAF_CHECK(!cand_guard_covered(p_nuc, v_nan.data(), id20.data(), kCands, 1000, 4.0f, 8.0f),
+                  "NaN logit must fail guard");
+        // p_guard = top_p + 0.03 (= 0.98) keeps a 2-token borderline peak covered by v[1], not v[0].
+        // v[0]=10, v[1]=8.0 (exp(-2/0.6)=0.0357 -> p0=0.9655 < 0.98, p0+p1=1.0 >= 0.98) -> floor is v[1]=8.0.
+        std::vector<float> v_border(kCands, -30.0f);
+        v_border[0] = 10.0f;
+        v_border[1] = 8.0f;
+        FAF_CHECK(!cand_guard_covered(p_nuc, v_border.data(), id20.data(), kCands, 1000, 1.0f, 7.5f),
+                  "borderline p0=0.9655 < p_guard=0.98 must use v[1] as floor");
+        FAF_CHECK(cand_guard_covered(p_nuc, v_border.data(), id20.data(), kCands, 1000, 1.0f, 6.5f),
+                  "borderline p0=0.9655 covered when v[1]-cutoff > margin");
+        std::printf("%-28s ok\n", "cand_guard_covered top_p");
+    }
     std::printf("test_leviathan_sampler: all pass\n");
     return 0;
 }

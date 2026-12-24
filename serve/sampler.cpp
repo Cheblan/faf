@@ -394,9 +394,37 @@ bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *
     if (id[0] < 0 || id[0] >= n_valid || !std::isfinite(top0)) return false;
     double z_floor = (double)top0;
     if (p.temperature > 0.0 && p.top_k >= 1) {
-        const int64_t idx = std::min<int64_t>(p.top_k, m) - 1;
+        const int64_t k_end = std::min<int64_t>(p.top_k, m);
+        const int64_t idx = k_end - 1;
         if (id[idx] < 0 || id[idx] >= n_valid || !std::isfinite(v[idx])) return false;
         z_floor = (double)v[idx];
+        // Under nucleus sampling (top_p < 1.0), tokens below the cumulative probability cutoff have
+        // zero sampling probability. Checking the full top_k tail (e.g. v[19] at 10^-10 mass) causes
+        // massive false fallbacks on confident rows. Use a conservative p_guard = min(1, top_p + 0.03)
+        // so minor ungathered tail mass cannot push a missed token into the true nucleus.
+        if (k_end > 1 && p.top_p > 0.0 && p.top_p < 1.0) {
+            const double inv_t = 1.0 / p.temperature;
+            const double p_guard = std::min(1.0, p.top_p + 0.03);
+            double sum_w = 0.0;
+            bool finite = true;
+            for (int64_t i = 0; i < k_end; ++i) {
+                if (id[i] < 0 || id[i] >= n_valid || !std::isfinite(v[i])) {
+                    finite = false;
+                    break;
+                }
+                sum_w += std::exp(((double)v[i] - (double)top0) * inv_t);
+            }
+            if (!finite || !(sum_w > 0.0)) return false;
+            const double target = p_guard * sum_w;
+            double cum = 0.0;
+            for (int64_t i = 0; i < k_end; ++i) {
+                cum += std::exp(((double)v[i] - (double)top0) * inv_t);
+                if (cum >= target) {
+                    z_floor = (double)v[i];
+                    break;
+                }
+            }
+        }
         if (p.min_p > 0.0) {
             const double cut = (double)top0 + p.temperature * std::log(p.min_p);
             if (cut > z_floor) z_floor = cut;
