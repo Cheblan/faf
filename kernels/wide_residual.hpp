@@ -43,4 +43,12 @@ void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const fl
                                      const float *ablit_r = nullptr, float ablit_w = 0.0f,
                                      bool ablit_pos_only = true, int ablit_rank = 1);
 
+// Fused wide_residual_write + next sublayer's wide_residual_read_rmsnorm_fwht128_in_f16 (1 pass over streams, 0-ULP).
+// Falls back to the unfused pair if dtype/shape isn't covered by the fast BF16 kernel.
+void wide_residual_write_read_rmsnorm_fwht128_in_f16(
+    void *streams, const void *update, const void *extra_update, const float *write_logit,
+    const float *retention_logit, float max_forget, const float *read_logit, const float *norm_w, const float *su,
+    void *out_act, uint16_t *out_rot_f16, int64_t T, int64_t S, int64_t D, float eps, Act act, hipStream_t stream,
+    const float *read_logit2 = nullptr, const float *norm_w2 = nullptr, void *out_act2 = nullptr);
+
 }  // namespace faf::kernels

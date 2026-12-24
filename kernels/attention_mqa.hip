@@ -130,12 +130,15 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
     constexpr int Hq = 16;
     constexpr int D = 256;
 
-    alignas(16) __shared__ uint16_t s_Q[Hq][D];
+    constexpr int kQLd = D + 8;
+    constexpr int kPLd = 32 + 8;
+
+    alignas(16) __shared__ uint16_t s_Q[Hq][kQLd];
     alignas(16) __shared__ union {
         alignas(16) uint16_t K[Bc][264];
         alignas(16) uint16_t Vt[D][40];
     } u_kv;
-    alignas(16) __shared__ uint16_t s_P[Hq][32];
+    alignas(16) __shared__ uint16_t s_P[Hq][kPLd];
     __shared__ int32_t s_key_idx[Bc];
     __shared__ float s_m_wave[2][Hq];
     __shared__ float s_l_wave[2][Hq];
@@ -144,11 +147,12 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
     __shared__ float s_rescale[Hq];
 
     // Load Q[t, 0..15, 0..255] coalesced (512 uint4s / 64 threads = 8 uint4s per thread)
-    const uint4 *q_src = reinterpret_cast<const uint4 *>(q + t * (Hq * D));
-    uint4 *q_dst = reinterpret_cast<uint4 *>(&s_Q[0][0]);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        q_dst[tid + i * 64] = q_src[tid + i * 64];
+        const int idx = tid + i * 64;
+        const int r = idx >> 5;
+        const int c = (idx & 31) << 3;
+        *reinterpret_cast<uint4 *>(&s_Q[r][c]) = *reinterpret_cast<const uint4 *>(q + (t * Hq + r) * D + c);
     }
     if (tid < Hq) {
         s_m[tid] = -FLT_MAX;
@@ -202,7 +206,7 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
         wmma_f32x8 S_acc = {};
 #pragma unroll
         for (int k = 0; k < D; k += 16) {
-            const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], D);
+            const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], kQLd);
             const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.K[wid * 16][k], 264);
             S_acc = wmma_bf16(a, b, S_acc);
         }
@@ -301,7 +305,7 @@ void dsa_mqa_prefill_wmma_kernel(const uint16_t *__restrict__ q, const uint16_t 
             }
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
-                const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], 32);
+                const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], kPLd);
                 const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.Vt[d_tile * 16][c * 16], 40);
                 O_acc[dt_i] = wmma_bf16(a, b, O_acc[dt_i]);
             }
@@ -782,12 +786,15 @@ void dsa_mqa_prefill_wmma_kv8_kernel(const uint16_t *__restrict__ q, Kv8View kv,
     constexpr int Hq = 16;
     constexpr int D = 256;
 
-    alignas(16) __shared__ uint16_t s_Q[Hq][D];
+    constexpr int kQLd = D + 8;
+    constexpr int kPLd = 32 + 8;
+
+    alignas(16) __shared__ uint16_t s_Q[Hq][kQLd];
     alignas(16) __shared__ union {
         alignas(16) uint16_t K[Bc][264];
         alignas(16) uint16_t Vt[D][40];
     } u_kv;
-    alignas(16) __shared__ uint16_t s_P[Hq][32];
+    alignas(16) __shared__ uint16_t s_P[Hq][kPLd];
     __shared__ int32_t s_key_idx[Bc];
     __shared__ float s_m_wave[2][Hq];
     __shared__ float s_l_wave[2][Hq];
@@ -795,11 +802,12 @@ void dsa_mqa_prefill_wmma_kv8_kernel(const uint16_t *__restrict__ q, Kv8View kv,
     __shared__ float s_l[Hq];
     __shared__ float s_rescale[Hq];
 
-    const uint4 *q_src = reinterpret_cast<const uint4 *>(q + t * (Hq * D));
-    uint4 *q_dst = reinterpret_cast<uint4 *>(&s_Q[0][0]);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        q_dst[tid + i * 64] = q_src[tid + i * 64];
+        const int idx = tid + i * 64;
+        const int r = idx >> 5;
+        const int c = (idx & 31) << 3;
+        *reinterpret_cast<uint4 *>(&s_Q[r][c]) = *reinterpret_cast<const uint4 *>(q + (t * Hq + r) * D + c);
     }
     if (tid < Hq) {
         s_m[tid] = -FLT_MAX;
@@ -859,7 +867,7 @@ void dsa_mqa_prefill_wmma_kv8_kernel(const uint16_t *__restrict__ q, Kv8View kv,
         wmma_f32x8 S_acc = {};
 #pragma unroll
         for (int k = 0; k < D; k += 16) {
-            const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], D);
+            const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], kQLd);
             const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.K[wid * 16][k], 264);
             S_acc = wmma_bf16(a, b, S_acc);
         }
@@ -954,7 +962,7 @@ void dsa_mqa_prefill_wmma_kv8_kernel(const uint16_t *__restrict__ q, Kv8View kv,
             for (int v = 0; v < 8; ++v) O_acc[dt_i][v] *= s_rescale[wmma_c_row(v)];
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
-                const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], 32);
+                const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][c * 16], kPLd);
                 const wmma_bf16x16 b = wmma_load_rows_a16(&u_kv.Vt[d_tile * 16][c * 16], 40);
                 O_acc[dt_i] = wmma_bf16(a, b, O_acc[dt_i]);
             }
@@ -996,10 +1004,13 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
     constexpr int Hq = 16;
     constexpr int D = 256;
     constexpr int kSubJ = 32;
+    // +8 BF16 (+16 B, 4 LDS banks) eliminates the 16-way bank conflict on row-strided WMMA loads (0-ULP).
+    constexpr int kQLd = D + 8;
+    constexpr int kPLd = Bc + 8;
 
-    alignas(16) __shared__ uint16_t s_Q[Hq][D];          // 8192 B
-    alignas(16) __shared__ uint16_t s_P[Hq][Bc];         // 4096 B
-    alignas(16) __shared__ uint16_t s_Vt[128][kSubJ + 8];// 10240 B (<= 24 KiB total -> 2 WG/CU)
+    alignas(16) __shared__ uint16_t s_Q[Hq][kQLd];       // 8448 B
+    alignas(16) __shared__ uint16_t s_P[Hq][kPLd];       // 4352 B
+    alignas(16) __shared__ uint16_t s_Vt[128][kSubJ + 8];// 10240 B (<= 25 KiB total -> 2 WG/CU)
     __shared__ int32_t s_key_idx[Bc];                    // 512 B
     __shared__ float s_m_wave[8][Hq];                    // 512 B
     __shared__ float s_l_wave[8][Hq];                    // 512 B
@@ -1007,11 +1018,14 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
     __shared__ float s_l[Hq];
     __shared__ float s_rescale[Hq];
 
-    // Load Q[16, 256] once (256 threads x 2 uint4 = 8192 B)
-    const uint4 *q_src = reinterpret_cast<const uint4 *>(q + t * (Hq * D));
-    uint4 *q_dst = reinterpret_cast<uint4 *>(&s_Q[0][0]);
-    q_dst[tid] = q_src[tid];
-    q_dst[tid + 256] = q_src[tid + 256];
+    // Load Q[16, 256] once (256 threads x 2 uint4 = 8192 B, stride kQLd in LDS)
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = tid + i * 256;
+        const int r = idx >> 5;
+        const int c = (idx & 31) << 3;
+        *reinterpret_cast<uint4 *>(&s_Q[r][c]) = *reinterpret_cast<const uint4 *>(q + (t * Hq + r) * D + c);
+    }
     if (tid < Hq) {
         s_m[tid] = -FLT_MAX;
         s_l[tid] = 0.0f;
@@ -1094,7 +1108,7 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
             for (int k = 0; k < D; k += 16) {
                 uint4 k_next = make_uint4(0u, 0u, 0u, 0u);
                 if (k + 32 < D) k_next = load_k8(k + 32);
-                const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], D);
+                const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[0][k], kQLd);
                 const wmma_bf16x16 b = pack_k16(k0);
                 S_acc = wmma_bf16(a, b, S_acc);
                 k0 = k1;
@@ -1203,7 +1217,7 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
                     const int vt_row = wid * 16;
 #pragma unroll
                     for (int c = 0; c < 2; ++c) {
-                        const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][j_sub + c * 16], Bc);
+                        const wmma_bf16x16 a = wmma_load_rows_a16(&s_P[0][j_sub + c * 16], kPLd);
                         const wmma_bf16x16 b = wmma_load_rows_a16(&s_Vt[vt_row][c * 16], kSubJ + 8);
                         O_acc[d_half] = wmma_bf16(a, b, O_acc[d_half]);
                     }

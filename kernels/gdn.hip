@@ -868,6 +868,97 @@ void gdn_front(const void *in_proj, const GdnFrontShape &s, const float *conv_w,
     FAF_HIP_CHECK_LAUNCH("gdn_front ", act_name(act), " T=", s.T, " C=", C, " Hv=", s.Hv);
 }
 
+namespace {
+__device__ __forceinline__ float gdn_halo_bf_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
+__device__ __forceinline__ uint16_t gdn_halo_f32_to_bf(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+__global__ void __launch_bounds__(kThreads)
+    gdn_front_halo_kernel(const uint16_t *__restrict__ halo, const uint16_t *__restrict__ gp_in,
+                          const float *__restrict__ conv_w, const uint16_t *__restrict__ state_in,
+                          uint16_t *__restrict__ state_out, bool reset,
+                          const float *__restrict__ A_log, const float *__restrict__ dt_bias,
+                          uint16_t *__restrict__ qkv_out, float *__restrict__ beta, float *__restrict__ g,
+                          int64_t T, int64_t conv_c, int64_t Hv, int64_t in_ts, int64_t b_col, int64_t a_col,
+                          int64_t n_tiles, int64_t conv_blocks) {
+    if ((int64_t)blockIdx.x < conv_blocks) {
+        const int64_t cblocks = (conv_c + kThreads - 1) / kThreads;
+        const int64_t c = (int64_t)(blockIdx.x % cblocks) * kThreads + threadIdx.x;
+        const int64_t tile = (int64_t)(blockIdx.x / cblocks);
+        if (c >= conv_c) return;
+        const float4 cw = *reinterpret_cast<const float4 *>(conv_w + c * 4);
+        const int64_t m0 = tile * 128;
+        const int rows_x = (int)((T - m0 < 128) ? (T - m0) : 128);
+        float x0, x1, x2;
+        if (tile == 0) {
+            x0 = reset ? 0.f : gdn_halo_bf_to_f32(state_in[0 * conv_c + c]);
+            x1 = reset ? 0.f : gdn_halo_bf_to_f32(state_in[1 * conv_c + c]);
+            x2 = reset ? 0.f : gdn_halo_bf_to_f32(state_in[2 * conv_c + c]);
+        } else {
+            x0 = gdn_halo_bf_to_f32(halo[((tile - 1) * 6 + 3) * conv_c + c]);
+            x1 = gdn_halo_bf_to_f32(halo[((tile - 1) * 6 + 4) * conv_c + c]);
+            x2 = gdn_halo_bf_to_f32(halo[((tile - 1) * 6 + 5) * conv_c + c]);
+        }
+        const int lim = rows_x < 3 ? rows_x : 3;
+        for (int r = 0; r < lim; ++r) {
+            const float x3 = gdn_halo_bf_to_f32(halo[(tile * 6 + r) * conv_c + c]);
+            float yv = fmaf(cw.x, x0, 0.f);
+            yv = fmaf(cw.y, x1, yv);
+            yv = fmaf(cw.z, x2, yv);
+            yv = fmaf(cw.w, x3, yv);
+            qkv_out[(m0 + r) * conv_c + c] = gdn_halo_f32_to_bf(yv / (1.0f + expf(-yv)));
+            x0 = x1; x1 = x2; x2 = x3;
+        }
+        if (tile == n_tiles - 1) {
+            if (rows_x >= 3) {
+                state_out[0 * conv_c + c] = halo[(tile * 6 + 3) * conv_c + c];
+                state_out[1 * conv_c + c] = halo[(tile * 6 + 4) * conv_c + c];
+                state_out[2 * conv_c + c] = halo[(tile * 6 + 5) * conv_c + c];
+            } else {
+                // T >= 128 guarantees tile >= 1 here: pull remaining (3 - rows_x) rows from tile - 1's last3.
+                for (int r = 0; r < 3; ++r) {
+                    const int64_t idx = T - 3 + r;
+                    const uint16_t v = (idx >= m0) ? halo[(tile * 6 + (idx - m0)) * conv_c + c]
+                                                   : halo[((tile - 1) * 6 + 3 + (idx - (m0 - 3))) * conv_c + c];
+                    state_out[r * conv_c + c] = v;
+                }
+            }
+        }
+        return;
+    }
+    const int64_t i = (int64_t)(blockIdx.x - conv_blocks) * kThreads + threadIdx.x;
+    if (i >= T * Hv) return;
+    const int64_t t = i / Hv, h = i % Hv;
+    const float bv = gdn_halo_bf_to_f32(gp_in[t * in_ts + b_col + h]);
+    const float av = gdn_halo_bf_to_f32(gp_in[t * in_ts + a_col + h]);
+    beta[i] = 1.0f / (1.0f + expf(-bv));
+    const float x = av + dt_bias[h];
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
+    g[i] = -expf(A_log[h]) * sp;
+}
+}  // namespace
+
+void gdn_front_halo(const uint16_t *halo, const uint16_t *gp_in, const GdnFrontShape &s, const float *conv_w,
+                    const uint16_t *conv_state_in, uint16_t *conv_state_out, bool reset_state, const float *A_log,
+                    const float *dt_bias, uint16_t *qkv_out, float *beta, float *g, hipStream_t stream) {
+    const int64_t C = s.channels();
+    FAF_CHECK(halo && gp_in && conv_w && conv_state_out && A_log && dt_bias && qkv_out && beta && g,
+              "gdn_front_halo: null pointer");
+    FAF_CHECK(reset_state || conv_state_in != nullptr, "gdn_front_halo: null conv_state_in");
+    FAF_CHECK(s.T >= 128, "gdn_front_halo: requires T >= 128, got ", s.T);
+    const int64_t n_tiles = (s.T + 127) / 128;
+    const int64_t conv_blocks = n_tiles * ((C + kThreads - 1) / kThreads);
+    const int64_t gate_blocks = (s.T * s.Hv + kThreads - 1) / kThreads;
+    gdn_front_halo_kernel<<<(unsigned)(conv_blocks + gate_blocks), kThreads, 0, stream>>>(
+        halo, gp_in, conv_w, conv_state_in, conv_state_out, reset_state, A_log, dt_bias, qkv_out, beta, g, s.T, C,
+        s.Hv, s.in_ts, s.b_col, s.a_col, n_tiles, conv_blocks);
+    FAF_HIP_CHECK_LAUNCH("gdn_front_halo T=", s.T, " C=", C, " Hv=", s.Hv);
+}
+
 void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaRuleShape &s, const float *state_in,
                 float *state_out, bool reset_state, void *out, Act act, hipStream_t stream, DeltaRulePath path,
                 DrPrecision precision, DeltaRuleNorm norm) {

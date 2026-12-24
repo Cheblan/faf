@@ -754,7 +754,7 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
         const int64_t sp = sl.be->snapshot_pos(slot);
         if (sp > best && sp <= lcp && sp < P && sl.be->can_restore_snapshot(slot)) best = sp, how = slot;
     }
-    const int64_t dn_shared = allow_shared ? sl.be->probe_shared_prefix(prompt, P - 1) : 0;
+    const int64_t dn_shared = (allow_shared && options_.prefix_index) ? sl.be->probe_shared_prefix(prompt, P - 1) : 0;
     const int64_t dn_cache = cache_ ? cache_->best(prompt, P - 1) : 0;
     if (dn_shared > best && dn_shared >= dn_cache) {
         if (sl.be->restore_shared_prefix(prompt, dn_shared / runtime::kKvPageSize)) {
@@ -1347,7 +1347,7 @@ void Engine::run(Job &job, Slot &sl) {
         const int64_t live_common = common_token_prefix(sl.seq, prompt);  // before resume_point moves the live session
         const int64_t live_n = (int64_t)sl.seq.size();
         const double t_resume0 = now_s();
-        int64_t start = resume_point(sl, prompt, live_common, resume_src, !has_images);
+        int64_t start = resume_point(sl, prompt, live_common, resume_src, !has_images && options_.prefix_index);
         cache_load_s = now_s() - t_resume0;  // the state-restore phase (lookup + load; nothing for a live resume)
         if (has_images && start > 0) {  // a state saved mid-image (or a key collision): the image rows would
             bool mid_image = false;     // not be in it - prefill the whole prompt instead
@@ -1550,7 +1550,7 @@ void Engine::run(Job &job, Slot &sl) {
                 sl.prefill_tokens += end - pos;
             }
             pos = end;
-            if (!has_images && pos >= runtime::kKvPageSize && (pos & runtime::kKvPageMask) == 0)
+            if (options_.prefix_index && !has_images && pos >= runtime::kKvPageSize && (pos & runtime::kKvPageMask) == 0)
                 sl.be->publish_shared_prefix(prompt, pos);
             if (pos == cut) sl.be->save_snapshot(LmBackend::kTurnSlot);
             if (pos == ust) sl.be->save_snapshot(LmBackend::kUserSlot);

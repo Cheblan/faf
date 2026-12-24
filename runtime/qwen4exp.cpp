@@ -646,6 +646,7 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
     if (m_.shared_separate()) sh_y_ = act_buf(D.d, "shared expert output");
     proj_ = act_buf(std::max(D.gstride, D.astride), "projection");
     qkv_ = act_buf(D.conv_c, "gdn q|k|v");
+    gdn_halo_ = DeviceBuffer<uint8_t>((size_t)(((M + 127) / 128) * 6 * D.conv_c) * e, "gdn prep halo");
     FAF_CHECK(D.gz == D.gv * kHD, "Qwen4ExpSession: GDN z width ", D.gz, " != ", D.gv, " value heads x ", kHD,
                 " (rmsnorm_gated reads z in place as gv heads of kHD a token)");
     core_ = act_buf(std::max(D.gz, D.hq * D.hd), "mixer core");
@@ -2511,7 +2512,21 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             for (const Run &r : runs) any_verify_gdn |= (r.sq->gdn_to_spare && r.Tr > 1);
             const bool direct_verify_rows = any_verify_gdn && T <= kMaxLogits && !verify_gdn_in_.empty();
             uint8_t *gp = direct_verify_rows ? verify_gdn_in_[(size_t)i].get() : proj_.get();
-            lin(u_.get(), l.in_proj, gp, T, act);
+            bool did_gdn_prep = false;
+            if (wmma && act == Act::BF16 && !probe && !direct_verify_rows && runs.size() == 1 && runs[0].Tr >= 128 &&
+                (D.conv_c % 128 == 0) && (D.gstride % 8 == 0) && gdn_halo_.size() > 0) {
+                PrefillSpanGuard pg(prof, PrefillProfiler::kDenseLin);
+                const kernels::GdnPrepEpi epi{l.conv_w, reinterpret_cast<uint16_t *>(qkv_.get()),
+                                              reinterpret_cast<uint16_t *>(gdn_halo_.get()), D.conv_c};
+                switch (l.in_proj.bits) {
+                    case 4: did_gdn_prep = kernels::try_linear_q4_wmma_gdn_prep(u_.get(), l.in_proj.q4, gp, T, epi, stream_); break;
+                    case 5: did_gdn_prep = kernels::try_linear_q5_wmma_gdn_prep(u_.get(), l.in_proj.q5, gp, T, epi, stream_); break;
+                    case 6: did_gdn_prep = kernels::try_linear_q6_wmma_gdn_prep(u_.get(), l.in_proj.q6, gp, T, epi, stream_); break;
+                    case 8: did_gdn_prep = kernels::try_linear_q8_wmma_gdn_prep(u_.get(), l.in_proj.q8, gp, T, epi, stream_); break;
+                    default: break;
+                }
+            }
+            if (!did_gdn_prep) lin(u_.get(), l.in_proj, gp, T, act);
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kGdnAttn);
             bool can_fuse_gdn = !probe && act == Act::BF16 && runs.size() <= (size_t)kernels::kMaxFusedGdnBatch;
@@ -2598,12 +2613,24 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 for (Run &r : runs) {
                     Qwen4ExpSeqState &sq = *r.sq;
                     const int64_t qkv_off = (size_t)(r.base * D.conv_c) * e;
-                    kernels::gdn_front(gp + (size_t)(r.base * D.gstride) * e,
-                                       {r.Tr, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
-                                       l.conv_w, sq.conv_state[(size_t)i].get(),
-                                       (sq.gdn_to_spare ? sq.conv_spare : sq.conv_state)[(size_t)i].get(), r.fresh, l.A_log,
-                                       l.dt_bias, qkv_.get() + qkv_off, beta_.get() + (size_t)(r.base * D.gv),
-                                       g_.get() + (size_t)(r.base * D.gv), act, stream_);
+                    if (did_gdn_prep) {
+                        kernels::gdn_front_halo(
+                            reinterpret_cast<const uint16_t *>(gdn_halo_.get()),
+                            reinterpret_cast<const uint16_t *>(gp + (size_t)(r.base * D.gstride) * e),
+                            {r.Tr, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
+                            l.conv_w, reinterpret_cast<const uint16_t *>(sq.conv_state[(size_t)i].get()),
+                            reinterpret_cast<uint16_t *>((sq.gdn_to_spare ? sq.conv_spare : sq.conv_state)[(size_t)i].get()),
+                            r.fresh, l.A_log, l.dt_bias,
+                            reinterpret_cast<uint16_t *>(qkv_.get() + qkv_off),
+                            beta_.get() + (size_t)(r.base * D.gv), g_.get() + (size_t)(r.base * D.gv), stream_);
+                    } else {
+                        kernels::gdn_front(gp + (size_t)(r.base * D.gstride) * e,
+                                           {r.Tr, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
+                                           l.conv_w, sq.conv_state[(size_t)i].get(),
+                                           (sq.gdn_to_spare ? sq.conv_spare : sq.conv_state)[(size_t)i].get(), r.fresh, l.A_log,
+                                           l.dt_bias, qkv_.get() + qkv_off, beta_.get() + (size_t)(r.base * D.gv),
+                                           g_.get() + (size_t)(r.base * D.gv), act, stream_);
+                    }
                     // Prefill-sized WMMA forwards: the chunked delta rule on the matrix units; decode / MTP verify per token.
                     if (all_fused_wmma) {
                         kernels::delta_rule(qkv_.get() + qkv_off, beta_.get() + (size_t)(r.base * D.gv),
@@ -2745,25 +2772,44 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                         const int64_t qsa_tile = std::min<int64_t>(max_tokens_, 1024);
                         {
                             PrefillSpanGuard pg(prof, PrefillProfiler::kIdxTopk);
+                            kernels::QsaScoresTopkRun st_runs[kernels::kMaxQsaBatch]{};
+                            bool can_qsa_batch = (runs.size() > 1 && runs.size() <= (size_t)kernels::kMaxQsaBatch);
                             for (size_t ri = 0; ri < runs.size(); ++ri) {
                                 const Run &r = runs[ri];
-                                const int32_t *bt = r.sq->d_block_table.get();
-                                for (int64_t off = 0; off < r.Tr; off += qsa_tile) {
-                                    const int64_t tile_t = std::min<int64_t>(r.Tr - off, qsa_tile);
-                                    const int64_t tile_ld = std::min<int64_t>(
-                                        cap_blocks_,
-                                        std::max<int64_t>(16, ((r.p + off + tile_t) / kernels::kQsaBlock + 15) & ~15));
-                                    void *tile_q = at(proj_, (r.base + off) * D.astride + D.idx_col);
-                                    kernels::qsa_scores(tile_q, D.astride, D.idx_d, tile_t, r.p + off, D.idx_h, D.idx_d,
-                                                        bk_base, kKvPageQsaBlocks, qsa_scores_.get(), tile_ld, act,
-                                                        stream_, kernels::ScoresPath::Auto, bt, page_stride);
-                                    kernels::qsa_topk(qsa_scores_.get(), tile_ld, tile_t, r.p + off, qsa_k,
-                                                      qsa_sel_.get() + (size_t)((r.base + off) * qsa_k),
-                                                      qsa_nsel_.get() + r.base + off, qsa_topk_ws_.get(),
-                                                      qsa_topk_ws_bytes_, stream_);
+                                if (can_qsa_batch) {
+                                    st_runs[ri] = {at(proj_, r.base * D.astride + D.idx_col),
+                                                   r.sq->d_block_table.get(),
+                                                   qsa_sel_.get() + (size_t)(r.base * qsa_k),
+                                                   qsa_nsel_.get() + r.base,
+                                                   (int32_t)r.Tr,
+                                                   (int32_t)r.p};
                                 }
                                 at_runs[ri].sel = qsa_sel_.get() + (size_t)(r.base * qsa_k);
                                 at_runs[ri].nsel = qsa_nsel_.get() + r.base;
+                            }
+                            if (!can_qsa_batch ||
+                                !kernels::try_qsa_scores_topk_batch(st_runs, (int)runs.size(), D.astride, D.idx_d,
+                                                                    D.idx_h, D.idx_d, bk_base, kKvPageQsaBlocks,
+                                                                    qsa_scores_.get(), qsa_scores_.size(), qsa_k, act,
+                                                                    stream_, page_stride)) {
+                                for (size_t ri = 0; ri < runs.size(); ++ri) {
+                                    const Run &r = runs[ri];
+                                    const int32_t *bt = r.sq->d_block_table.get();
+                                    for (int64_t off = 0; off < r.Tr; off += qsa_tile) {
+                                        const int64_t tile_t = std::min<int64_t>(r.Tr - off, qsa_tile);
+                                        const int64_t tile_ld = std::min<int64_t>(
+                                            cap_blocks_,
+                                            std::max<int64_t>(16, ((r.p + off + tile_t) / kernels::kQsaBlock + 15) & ~15));
+                                        void *tile_q = at(proj_, (r.base + off) * D.astride + D.idx_col);
+                                        kernels::qsa_scores(tile_q, D.astride, D.idx_d, tile_t, r.p + off, D.idx_h, D.idx_d,
+                                                            bk_base, kKvPageQsaBlocks, qsa_scores_.get(), tile_ld, act,
+                                                            stream_, kernels::ScoresPath::Auto, bt, page_stride);
+                                        kernels::qsa_topk(qsa_scores_.get(), tile_ld, tile_t, r.p + off, qsa_k,
+                                                          qsa_sel_.get() + (size_t)((r.base + off) * qsa_k),
+                                                          qsa_nsel_.get() + r.base + off, qsa_topk_ws_.get(),
+                                                          qsa_topk_ws_bytes_, stream_);
+                                    }
+                                }
                             }
                         }
                         PrefillSpanGuard pg(prof, PrefillProfiler::kFlashAttn);

@@ -907,4 +907,163 @@ void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const fl
     FAF_HIP_CHECK(hipGetLastError(), "fwht128_out_wide_residual_write launch");
 }
 
+template <bool kDual, int kMaxK>
+__launch_bounds__(256) FAF_CUMODE __global__
+void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
+    uint16_t *__restrict__ streams, const uint16_t *__restrict__ update, const uint16_t *__restrict__ extra_update,
+    const float *__restrict__ write_logit, const float *__restrict__ retention_logit, float max_forget,
+    const float *__restrict__ read_logit, const float *__restrict__ norm_w, const float *__restrict__ su,
+    uint16_t *__restrict__ out_act, uint16_t *__restrict__ out_rot_f16, int64_t T_len, int64_t S, int64_t D,
+    float eps, const float *__restrict__ read_logit2, const float *__restrict__ norm_w2,
+    uint16_t *__restrict__ out_act2) {
+    __shared__ float smem[8];
+    __shared__ float smem2[8];
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T_len) return;
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t n_blk = D >> 7;
+
+    float w_s[4], r_s[4], f_s[4];
+    float f2_s[kDual ? 4 : 1];
+    for (int64_t s = 0; s < S; ++s) {
+        w_s[s] = as_stored<uint16_t>(2.0f * sigmoid_f32(write_logit[s]));
+        r_s[s] = as_stored<uint16_t>(1.0f - max_forget * sigmoid_f32(-retention_logit[s]));
+        f_s[s] = as_stored<uint16_t>(sigmoid_f32(read_logit[s]));
+        if constexpr (kDual) f2_s[s] = as_stored<uint16_t>(sigmoid_f32(read_logit2[s]));
+    }
+
+    float mr[kMaxK][4];
+    float mr2[kDual ? kMaxK : 1][kDual ? 4 : 1];
+    float sq_sum = 0.0f;
+    float sq_sum2 = 0.0f;
+    int k = 0;
+    for (int64_t b = wid; b < n_blk; b += 8) {
+        const int64_t d_base = (b << 7) + (lane << 2);
+        const int64_t u_off = t * D + d_base;
+        const uint2 u_in = *reinterpret_cast<const uint2 *>(update + u_off);
+        float u0 = bf16_bits_to_f32((uint16_t)u_in.x);
+        float u1 = bf16_bits_to_f32((uint16_t)(u_in.x >> 16));
+        float u2 = bf16_bits_to_f32((uint16_t)u_in.y);
+        float u3 = bf16_bits_to_f32((uint16_t)(u_in.y >> 16));
+        if (extra_update != nullptr) {
+            const uint2 ex = *reinterpret_cast<const uint2 *>(extra_update + u_off);
+            u0 = as_stored<uint16_t>(u0 + bf16_bits_to_f32((uint16_t)ex.x));
+            u1 = as_stored<uint16_t>(u1 + bf16_bits_to_f32((uint16_t)(ex.x >> 16)));
+            u2 = as_stored<uint16_t>(u2 + bf16_bits_to_f32((uint16_t)ex.y));
+            u3 = as_stored<uint16_t>(u3 + bf16_bits_to_f32((uint16_t)(ex.y >> 16)));
+        }
+
+        float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+        float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f, n3 = 0.0f;
+        for (int64_t s = 0; s < S; ++s) {
+            uint2 *sp = reinterpret_cast<uint2 *>(streams + (t * S + s) * D + d_base);
+            const uint2 sv = *sp;
+            const uint16_t b0 = f32_to_bf16_bits(r_s[s] * bf16_bits_to_f32((uint16_t)sv.x) + w_s[s] * u0);
+            const uint16_t b1 = f32_to_bf16_bits(r_s[s] * bf16_bits_to_f32((uint16_t)(sv.x >> 16)) + w_s[s] * u1);
+            const uint16_t b2 = f32_to_bf16_bits(r_s[s] * bf16_bits_to_f32((uint16_t)sv.y) + w_s[s] * u2);
+            const uint16_t b3 = f32_to_bf16_bits(r_s[s] * bf16_bits_to_f32((uint16_t)(sv.y >> 16)) + w_s[s] * u3);
+            *sp = {(uint32_t)b0 | ((uint32_t)b1 << 16), (uint32_t)b2 | ((uint32_t)b3 << 16)};
+            const float s0 = bf16_bits_to_f32(b0);
+            const float s1 = bf16_bits_to_f32(b1);
+            const float s2 = bf16_bits_to_f32(b2);
+            const float s3 = bf16_bits_to_f32(b3);
+            m0 += f_s[s] * s0; m1 += f_s[s] * s1; m2 += f_s[s] * s2; m3 += f_s[s] * s3;
+            if constexpr (kDual) {
+                n0 += f2_s[s] * s0; n1 += f2_s[s] * s1; n2 += f2_s[s] * s2; n3 += f2_s[s] * s3;
+            }
+        }
+        m0 = as_stored<uint16_t>(m0); m1 = as_stored<uint16_t>(m1);
+        m2 = as_stored<uint16_t>(m2); m3 = as_stored<uint16_t>(m3);
+        mr[k][0] = m0; mr[k][1] = m1; mr[k][2] = m2; mr[k][3] = m3;
+        sq_sum = (((sq_sum + m0 * m0) + m1 * m1) + m2 * m2) + m3 * m3;
+        if constexpr (kDual) {
+            n0 = as_stored<uint16_t>(n0); n1 = as_stored<uint16_t>(n1);
+            n2 = as_stored<uint16_t>(n2); n3 = as_stored<uint16_t>(n3);
+            mr2[k][0] = n0; mr2[k][1] = n1; mr2[k][2] = n2; mr2[k][3] = n3;
+            sq_sum2 = (((sq_sum2 + n0 * n0) + n1 * n1) + n2 * n2) + n3 * n3;
+        }
+        ++k;
+    }
+
+    const float mean_sq = block_sum_256(sq_sum, smem) / static_cast<float>(D);
+    const float inv = rsqrtf(mean_sq + eps);
+    const float inv2 = kDual ? rsqrtf(block_sum_256(sq_sum2, smem2) / static_cast<float>(D) + eps) : 0.0f;
+
+    k = 0;
+    for (int64_t b = wid; b < n_blk; b += 8) {
+        const int64_t d_base = (b << 7) + (lane << 2);
+        const float4 nw4 = *reinterpret_cast<const float4 *>(norm_w + d_base);
+        const uint16_t b0 = f32_to_bf16_bits(mr[k][0] * inv * nw4.x);
+        const uint16_t b1 = f32_to_bf16_bits(mr[k][1] * inv * nw4.y);
+        const uint16_t b2 = f32_to_bf16_bits(mr[k][2] * inv * nw4.z);
+        const uint16_t b3 = f32_to_bf16_bits(mr[k][3] * inv * nw4.w);
+        if (out_act != nullptr) {
+            *reinterpret_cast<uint2 *>(out_act + t * D + d_base) = {
+                (uint32_t)b0 | ((uint32_t)b1 << 16), (uint32_t)b2 | ((uint32_t)b3 << 16)};
+        }
+        float v0 = bf16_bits_to_f32(b0);
+        float v1 = bf16_bits_to_f32(b1);
+        float v2 = bf16_bits_to_f32(b2);
+        float v3 = bf16_bits_to_f32(b3);
+        if constexpr (kDual) {
+            const float4 nw2_4 = *reinterpret_cast<const float4 *>(norm_w2 + d_base);
+            *reinterpret_cast<uint2 *>(out_act2 + t * D + d_base) = {
+                (uint32_t)f32_to_bf16_bits(mr2[k][0] * inv2 * nw2_4.x) |
+                    ((uint32_t)f32_to_bf16_bits(mr2[k][1] * inv2 * nw2_4.y) << 16),
+                (uint32_t)f32_to_bf16_bits(mr2[k][2] * inv2 * nw2_4.z) |
+                    ((uint32_t)f32_to_bf16_bits(mr2[k][3] * inv2 * nw2_4.w) << 16)};
+        }
+        if (su != nullptr) {
+            const float4 suf = *reinterpret_cast<const float4 *>(su + d_base);
+            v0 *= suf.x; v1 *= suf.y; v2 *= suf.z; v3 *= suf.w;
+        }
+        fwht128_wave(v0, v1, v2, v3, lane);
+        const uint64_t packed =
+            static_cast<uint64_t>(fwht_f32_to_f16(v0 * kInvSqrt128)) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v1 * kInvSqrt128)) << 16) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v2 * kInvSqrt128)) << 32) |
+            (static_cast<uint64_t>(fwht_f32_to_f16(v3 * kInvSqrt128)) << 48);
+        *reinterpret_cast<uint64_t *>(out_rot_f16 + t * D + d_base) = packed;
+        ++k;
+    }
+}
+
+void wide_residual_write_read_rmsnorm_fwht128_in_f16(
+    void *streams, const void *update, const void *extra_update, const float *write_logit,
+    const float *retention_logit, float max_forget, const float *read_logit, const float *norm_w, const float *su,
+    void *out_act, uint16_t *out_rot_f16, int64_t T, int64_t S, int64_t D, float eps, Act act, hipStream_t stream,
+    const float *read_logit2, const float *norm_w2, void *out_act2) {
+    if (T <= 0) return;
+    const bool dual = (read_logit2 != nullptr && norm_w2 != nullptr && out_act2 != nullptr);
+    if (act == Act::BF16 && S >= 1 && S <= 4 && (D % 128) == 0 && D <= 4096) {
+        auto launch = [&](auto kmax_c) {
+            constexpr int kMaxK = decltype(kmax_c)::value;
+            if (dual) {
+                hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<true, kMaxK>),
+                                   dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams),
+                                   static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
+                                   write_logit, retention_logit, max_forget, read_logit, norm_w, su,
+                                   static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, read_logit2, norm_w2,
+                                   static_cast<uint16_t *>(out_act2));
+            } else {
+                hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, kMaxK>),
+                                   dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams),
+                                   static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
+                                   write_logit, retention_logit, max_forget, read_logit, norm_w, su,
+                                   static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, nullptr, nullptr,
+                                   nullptr);
+            }
+        };
+        if (D <= 3072) launch(std::integral_constant<int, 3>{});
+        else launch(std::integral_constant<int, 4>{});
+        FAF_HIP_CHECK(hipGetLastError(), "wide_residual_write_read_rmsnorm_fwht128_in_f16 launch");
+        return;
+    }
+    wide_residual_write(streams, update, extra_update, write_logit, retention_logit, max_forget, T, S, D, act, stream);
+    wide_residual_read_rmsnorm_fwht128_in_f16(streams, read_logit, norm_w, su, out_act, out_rot_f16, T, S, D, eps, act,
+                                              stream, read_logit2, norm_w2, out_act2);
+}
+
 }  // namespace faf::kernels

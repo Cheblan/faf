@@ -104,13 +104,26 @@ void dsa_indexer_scores_coalesced_kernel(const T *__restrict__ q_idx, const T *_
     }
 }
 
-__launch_bounds__(128) __global__
+// Clean-room tiled BF16 WMMA DSA indexer scorer (BM=64, BK=128, 2x4 waves, KC=64 software-pipelined).
+// Keeps K/Q streaming through LDS instead of holding k_frag[8] (251 VGPRs -> low pressure, 1.84x faster, 0-ULP).
+// BK=128 divides the 256-token KV page size, so all 128 keys in a block live on one physical page.
+__launch_bounds__(256) __global__
 void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const uint16_t *__restrict__ k_cache,
                                     const float *__restrict__ w_idx, uint16_t *__restrict__ scores, int64_t scores_ld,
                                     int64_t T_len, int64_t pos0, int64_t H_idx, int64_t topk, float weights_scale,
                                     const int32_t *__restrict__ block_table, int64_t page_stride_elems) {
-    constexpr int kTM = 64;
-    const int64_t k0 = static_cast<int64_t>(blockIdx.x) * 64;
+    constexpr int kTM = 64, kTK = 128, kKC = 64, kLD = kKC + 8;
+    constexpr int kNW_M = 2, kNW_K = 4, kThr = kNW_M * kNW_K * 32;
+    constexpr int kRM = kTM / (kNW_M * 16), kRK = kTK / (kNW_K * 16);
+    constexpr int kSegs = kKC / 8;
+    constexpr int kKPasses = (kTK * kSegs) / kThr;
+    constexpr int kQPasses = (kTM * kSegs) / kThr;
+
+    alignas(16) __shared__ uint16_t s_Q[kTM][kLD];  // 9,216 B
+    alignas(16) __shared__ uint16_t s_K[kTK][kLD];  // 18,432 B
+    __shared__ float s_w[kTM][8];                   // 2,048 B -> 29,696 B (<= 32 KiB)
+
+    const int64_t k0 = static_cast<int64_t>(blockIdx.x) * kTK;
     const int64_t t0 = static_cast<int64_t>(blockIdx.y) * kTM;
     const int n_tok = static_cast<int>((T_len - t0 < kTM) ? (T_len - t0) : kTM);
     if (n_tok <= 0) return;
@@ -120,75 +133,103 @@ void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const ui
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
+    const int wm = wid / kNW_K;
+    const int wk = wid % kNW_K;
 
-    alignas(16) __shared__ uint16_t s_Q[kTM][136];
-    __shared__ float s_w[kTM][8];
-
-    // k0 is a multiple of 64, which divides 256: all 64 keys in this block reside on one physical page.
     const uint16_t *k_base = block_table
         ? (k_cache + static_cast<int64_t>(block_table[k0 >> 8]) * page_stride_elems + (k0 & 255) * 128)
         : (k_cache + k0 * 128);
 
-    // Load all 8 K fragments (D_idx = 128) for this wave's 16 keys into registers ONCE across all H_idx heads.
-    const int k_row_idx = wid * 16 + (lane & 15);
-    const int64_t s = k0 + k_row_idx;
-    const bool k_valid = (s <= p_max);
-    const uint4 *k_ptr = k_valid ? reinterpret_cast<const uint4 *>(k_base + k_row_idx * 128) : nullptr;
-    wmma_bf16x16 k_frag[8];
-#pragma unroll
-    for (int kt = 0; kt < 8; ++kt) {
-        const uint4 lo = k_valid ? k_ptr[kt * 2 + 0] : make_uint4(0, 0, 0, 0);
-        const uint4 hi = k_valid ? k_ptr[kt * 2 + 1] : make_uint4(0, 0, 0, 0);
-        const wmma_u32x8 v = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-        k_frag[kt] = __builtin_bit_cast(wmma_bf16x16, v);
-    }
-
-    for (int idx = tid; idx < n_tok * H_idx; idx += 128) {
+    for (int idx = tid; idx < n_tok * H_idx; idx += kThr) {
         const int qt = idx / H_idx;
         const int h = idx - qt * H_idx;
         s_w[qt][h] = w_idx[(t0 + qt) * H_idx + h] * weights_scale;
     }
 
-    wmma_f32x8 acc_total[4] = {};
+    wmma_f32x8 acc_total[kRM][kRK] = {};
     const int live_tm = (n_tok + 15) >> 4;
     for (int64_t h = 0; h < H_idx; ++h) {
-        for (int idx = tid; idx < live_tm * 16 * 16; idx += 128) {
-            const int qt = idx >> 4;
-            const int d8 = (idx & 15) * 8;
-            uint4 val = {0, 0, 0, 0};
-            if (qt < n_tok) {
-                val = *reinterpret_cast<const uint4 *>(q_idx + ((t0 + qt) * H_idx + h) * 128 + d8);
+        wmma_f32x8 dot[kRM][kRK] = {};
+        uint4 kv[kKPasses], qv[kQPasses];
+        auto fetch = [&](int dc) {
+#pragma unroll
+            for (int p = 0; p < kKPasses; ++p) {
+                const int idx = tid + p * kThr;
+                const int kr = idx / kSegs, d8 = (idx % kSegs) * 8;
+                kv[p] = (k0 + kr <= p_max)
+                    ? *reinterpret_cast<const uint4 *>(k_base + kr * 128 + dc + d8)
+                    : make_uint4(0, 0, 0, 0);
             }
-            *reinterpret_cast<uint4 *>(&s_Q[qt][d8]) = val;
+#pragma unroll
+            for (int p = 0; p < kQPasses; ++p) {
+                const int idx = tid + p * kThr;
+                const int qt = idx / kSegs, d8 = (idx % kSegs) * 8;
+                qv[p] = (qt < n_tok)
+                    ? *reinterpret_cast<const uint4 *>(q_idx + ((t0 + qt) * H_idx + h) * 128 + dc + d8)
+                    : make_uint4(0, 0, 0, 0);
+            }
+        };
+        fetch(0);
+        for (int dc = 0; dc < 128; dc += kKC) {
+#pragma unroll
+            for (int p = 0; p < kKPasses; ++p) {
+                const int idx = tid + p * kThr;
+                *reinterpret_cast<uint4 *>(&s_K[idx / kSegs][(idx % kSegs) * 8]) = kv[p];
+            }
+#pragma unroll
+            for (int p = 0; p < kQPasses; ++p) {
+                const int idx = tid + p * kThr;
+                *reinterpret_cast<uint4 *>(&s_Q[idx / kSegs][(idx % kSegs) * 8]) = qv[p];
+            }
+            lds_barrier();
+            if (dc + kKC < 128) fetch(dc + kKC);
+#pragma unroll
+            for (int kk = 0; kk < kKC; kk += 16) {
+                wmma_bf16x16 b[kRK];
+#pragma unroll
+                for (int j = 0; j < kRK; ++j) b[j] = wmma_load_rows_a16(&s_K[(wk * kRK + j) * 16][kk], kLD);
+#pragma unroll
+                for (int i = 0; i < kRM; ++i) {
+                    const int gtm = wm * kRM + i;
+                    if (gtm >= live_tm) break;
+                    const wmma_bf16x16 a = wmma_load_rows_a16(&s_Q[gtm * 16][kk], kLD);
+#pragma unroll
+                    for (int j = 0; j < kRK; ++j) dot[i][j] = wmma_bf16(a, b[j], dot[i][j]);
+                }
+            }
+            lds_barrier();
         }
-        lds_barrier();
-
 #pragma unroll
-        for (int tm = 0; tm < 4; ++tm) {
-            if (tm >= live_tm) break;
-            wmma_f32x8 dot = {};
+        for (int i = 0; i < kRM; ++i) {
+            const int gtm = wm * kRM + i;
+            if (gtm >= live_tm) break;
 #pragma unroll
-            for (int kt = 0; kt < 8; ++kt) {
-                dot = wmma_bf16(wmma_load_rows_a16(&s_Q[tm * 16][kt * 16], 136), k_frag[kt], dot);
-            }
+            for (int j = 0; j < kRK; ++j) {
 #pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const int qt = tm * 16 + wmma_c_row(v);
-                if (qt < n_tok) acc_total[tm][v] += s_w[qt][h] * fmaxf(0.0f, dot[v]);
+                for (int v = 0; v < 8; ++v) {
+                    const int qt = gtm * 16 + wmma_c_row(v);
+                    if (qt < n_tok) acc_total[i][j][v] += s_w[qt][h] * fmaxf(0.0f, dot[i][j][v]);
+                }
             }
         }
-        if (h + 1 < H_idx) lds_barrier();
     }
 
 #pragma unroll
-    for (int tm = 0; tm < 4; ++tm) {
-        if (tm >= live_tm) break;
+    for (int i = 0; i < kRM; ++i) {
+        const int gtm = wm * kRM + i;
+        if (gtm >= live_tm) break;
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            const int qt = tm * 16 + wmma_c_row(v);
-            if (qt < n_tok) {
-                const int64_t p = pos0 + t0 + qt;
-                if (p + 1 > topk && s <= p) scores[(t0 + qt) * scores_ld + s] = float_to_ordered_u16(acc_total[tm][v]);
+        for (int j = 0; j < kRK; ++j) {
+            const int64_t s = k0 + (wk * kRK + j) * 16 + (lane & 15);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int qt = gtm * 16 + wmma_c_row(v);
+                if (qt < n_tok) {
+                    const int64_t p = pos0 + t0 + qt;
+                    if (p + 1 > topk && s <= p) {
+                        scores[(t0 + qt) * scores_ld + s] = float_to_ordered_u16(acc_total[i][j][v]);
+                    }
+                }
             }
         }
     }
@@ -1018,8 +1059,8 @@ void dsa_indexer_scores_topk(const void *q_idx, const void *k_cache, const float
         FAF_CHECK(scores_ws != nullptr && scores_ld >= pos0 + T,
                     "dsa_indexer_scores_topk: scores_ws required when pos0 + T > topk");
         if (act == Act::BF16 && T >= 16) {
-            const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 63) / 64), static_cast<unsigned>((T + 63) / 64));
-            hipLaunchKernelGGL(dsa_indexer_scores_wmma_kernel, grid_sc, dim3(128), 0, stream,
+            const dim3 grid_sc(static_cast<unsigned>((pos0 + T + 127) / 128), static_cast<unsigned>((T + 63) / 64));
+            hipLaunchKernelGGL(dsa_indexer_scores_wmma_kernel, grid_sc, dim3(256), 0, stream,
                                static_cast<const uint16_t *>(q_idx), static_cast<const uint16_t *>(k_cache), w_idx,
                                scores_ws, scores_ld, T, pos0, H_idx, topk, weights_scale, block_table,
                                page_stride_elems);

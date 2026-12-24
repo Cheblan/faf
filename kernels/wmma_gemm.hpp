@@ -175,11 +175,9 @@ __device__ inline void wmma_stage_q6_f16(const uint4 &lo, const uint32_t (&hi)[2
 }
 
 // Spread 4 high bits (even or odd codes: bits 0, 2, 4, 6 of h) into bit 4 of bytes 0..3 of a 32-bit word.
+// Exact for all 256 byte values (no carry across bit positions 4, 12, 20, 28): 3 VALU ops instead of 11.
 __device__ inline uint32_t q5_hi_spread(uint32_t h) {
-    return ((h & 0x01u) << 4) |
-           ((h & 0x04u) << 10) |
-           ((h & 0x10u) << 16) |
-           ((h & 0x40u) << 22);
+    return ((h & 0x55u) * 0x00410410u) & 0x10101010u;
 }
 
 // The 8 Q5 codes of one word (low nibbles in w, high bits in h: bit i for code i) as 4 F16 pairs into out[0..3].

@@ -100,4 +100,18 @@ size_t qsa_topk_workspace_bytes(int64_t T);
 void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t k, int32_t *sel, int32_t *nsel,
               void *workspace, size_t workspace_bytes, hipStream_t stream, TopkPath path = TopkPath::Auto);
 
+// Batched QSA scores + row-topk for multi-slot verify batches (up to kMaxQsaBatch runs, BF16, H==4, nb <= kQsaTopkRowSmallMaxBlocks).
+// Eliminates 2 * n_runs kernel launches per QSA layer with 0-ULP bit-identity to per-run scalar scores + Row topk.
+struct QsaScoresTopkRun {
+    const void *q = nullptr;
+    const int32_t *block_table = nullptr;
+    int32_t *sel = nullptr;
+    int32_t *nsel = nullptr;
+    int32_t T = 0;
+    int32_t pos0 = 0;
+};
+bool try_qsa_scores_topk_batch(const QsaScoresTopkRun *runs, int n_runs, int64_t q_ts, int64_t q_hs, int64_t H,
+                               int64_t D, const void *block_keys, int64_t cap_blocks, float *scores,
+                               size_t scores_cap_floats, int64_t k, Act act, hipStream_t stream, int64_t page_stride);
+
 }  // namespace faf::kernels
