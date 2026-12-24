@@ -189,8 +189,8 @@ target_link_libraries(verify_qwen_image PRIVATE strix_formats)
 # tools/ref_flux2_vae.py). No kernels, no HIP - just formats (FafFile) + the mirror.
 add_executable(parity_flux2_vae tools/parity_flux2_vae.cpp)
 target_link_libraries(parity_flux2_vae PRIVATE strix_formats)
-target_compile_options(parity_flux2_vae PRIVATE -fopenmp)
-target_link_options(parity_flux2_vae PRIVATE -fopenmp)
+# NOTE: no -fopenmp here - the ci-runner image has no libomp; the OpenMP pragmas in the mirror are
+# ignored without the flag (parity runs single-threaded, which is fine at the parity sizes).
 
 add_executable(convert_ngram_table tools/convert_ngram_table.cpp)
 target_link_libraries(convert_ngram_table PRIVATE strix_formats)
