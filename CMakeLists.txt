@@ -208,6 +208,7 @@ faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linea
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
+    kernels/attention_mqa_tiled.hip
     kernels/clamped_relu2.hip kernels/gdp.hip)
 # Launches pass through kernels/launch_lanes.cpp, which hands them on to hipLaunchKernel unless lanes are in use.
 target_sources(faf_kernels PRIVATE kernels/launch_lanes.cpp)
@@ -382,6 +383,7 @@ faf_add_exe(bench_wmma_packed faf_kernels faf_formats)
 faf_add_exe(bench_ht4_prefill faf_kernels faf_formats)
 faf_add_exe(bench_dsa_idx faf_kernels faf_formats)
 faf_add_exe(bench_dsa_attn faf_kernels faf_formats)
+faf_add_exe(bench_dsa_tiled faf_kernels faf_formats)
 faf_add_exe(bench_hc faf_kernels faf_formats)
 faf_add_exe(test_mistral5_kernels faf_kernels faf_formats)
 faf_add_exe(test_mistral5_paged_kv faf_serve_model)

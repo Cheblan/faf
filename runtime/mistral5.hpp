@@ -436,6 +436,7 @@ private:
     DeviceBuffer<int32_t> idx_topk_;
     DeviceBuffer<uint8_t> idx_topk_ws_;
     DeviceBuffer<float> dsa_split_ws_;
+    bool dsa_tiled_ = false;  // FAF_DSA_TILED=1
     DeviceBuffer<uint8_t> ffn_mid_;
     DeviceBuffer<float> moe_logits_, moe_weights_, moe_partial_;
     DeviceBuffer<int32_t> moe_ids_;

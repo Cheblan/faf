@@ -3,8 +3,10 @@
 #include "common/bf16.hpp"
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "common/log.hpp"
 #include "kernels/ablit.hpp"
 #include "kernels/attention_mqa.hpp"
+#include "kernels/attention_mqa_tiled.hpp"
 #include "kernels/clamped_relu2.hpp"
 #include "kernels/draft2s.hpp"
 #include "kernels/dsa_indexer.hpp"
@@ -513,6 +515,9 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(topk_ws_batch)), "idx_topk_ws");
     dsa_split_ws_ = DeviceBuffer<float>(
         std::max<size_t>(64, dsa_mqa_split_workspace_bytes(16, dm.n_heads, dm.head_dim) / sizeof(float)), "dsa_split");
+    const char *tiled_env = std::getenv("FAF_DSA_TILED");  // = 1: attention_mqa_tiled.hpp for up to 16 rows
+    dsa_tiled_ = tiled_env != nullptr && std::strcmp(tiled_env, "1") == 0;
+    if (dsa_tiled_) slog(LogLevel::Info, "startup: [mistral5] tiled sparse attention for 1-16 rows (FAF_DSA_TILED=1)");
 
     const int64_t r_pad_max = (max_chunk_ + 15) & ~int64_t(15);
     ffn_mid_ = alloc_act(r_pad_max * dm.hidden_dim, "ffn_mid");
@@ -1236,8 +1241,11 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         }
         {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kFlashAttn);
-            dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
-                                  attn_scale, act, stream_, sws, attn_precision_);
+            if (!dsa_tiled_ || !dsa_mqa_attention_kv8_tiled(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
+                                                            dm.dsa_topk, attn_scale, act, stream_, sws)) {
+                dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
+                                      attn_scale, act, stream_, sws, attn_precision_);
+            }
         }
         if (!save_verify) {
             std::swap(st.kv8_tail[static_cast<size_t>(dsa_layer_idx)],
@@ -1246,8 +1254,11 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     } else {
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
         uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
-        dsa_mqa_attention(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
-                          dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride);
+        if (!dsa_tiled_ || !dsa_mqa_attention_tiled(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
+                                                    dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride)) {
+            dsa_mqa_attention(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
+                              dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride);
+        }
     }
 }
 
