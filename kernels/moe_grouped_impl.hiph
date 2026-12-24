@@ -582,6 +582,222 @@ __global__ void __launch_bounds__(kWmmaThreads)
     }
 }
 
+// Panel-coalesced split-K SwiGLU kernel for Panel16 weights when a 16-row panel's byte stride
+// is a multiple of 4 KiB (where reading 8 panels simultaneously in grouped_wmma_f16_kernel hits
+// severe DRAM/MALL page-stride aliasing, e.g. 20,480 B on both Q4G128 K=2560 and Q5G64 K=2048).
+// Each block handles one 16-row h-panel (16 gate + 16 up rows). All 8 waves read 16 contiguous
+// tiles inside a single panel per K step (4 KiB Q4/Q8, 5 KiB Q5), ping-ponging gate and up
+// while reusing the loaded activation tile across both projections. Waves accumulate into LDS
+// and reduce in fixed ascending order (0..7) for deterministic output.
+template <typename T, int G, bool XH, int BITS>
+__global__ void __launch_bounds__(kWmmaThreads)
+    grouped_wmma_f16_swi_panel_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
+                                      const int32_t *ws, int64_t A, int64_t N, int64_t K, T *y, bool linear_h) {
+    static_assert(BITS == 4 || BITS == 5 || BITS == 8, "grouped_wmma_f16_swi_panel_kernel: Q4/Q5/Q8");
+    static_assert(sizeof(T) == 2, "BF16 activations only");
+    static_assert(G == 32 || G == 64 || G == 128, "group size 32, 64 or 128");
+    constexpr int kTileK = (BITS == 8) ? 16 : 32;
+    constexpr int64_t kTB = (BITS == 5) ? 320 : 256;
+    __shared__ float sm[2][8 * 256];
+    __shared__ int64_t xoff[RW], ooff[RW];
+
+    const int32_t S = ws[1], E = ws[2];
+    const RouteLayout L = route_layout(S, E);
+    const int64_t tile = blockIdx.y;
+    if (tile >= ws[3]) return;
+    const int32_t *offsets = ws + 4, *slots = offsets + E + 2;
+    const int32_t bucket = ws[L.wtile_bucket() + tile];
+    const int32_t st = ws[L.wtile_start() + tile];
+    const int total_rows = min(RW, offsets[bucket + 1] - st);
+
+    const int64_t Nh = N / 2;
+    const int64_t n0 = (int64_t)blockIdx.x * 16;
+    if (n0 >= Nh) return;
+    const int rw = (int)(Nh - n0 < 16 ? Nh - n0 : 16);
+    const int64_t KT = K / kTileK;
+    const int64_t n_groups = K / G;
+    const int64_t panels_per_exp = N / 16;
+    const int64_t half_panels = Nh / 16;
+
+    const int wave = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int rr = lane & 15;
+    const int ch = lane >> 4;
+
+    if ((int)threadIdx.x < total_rows) {
+        const int64_t s_idx = st + threadIdx.x;
+        const int64_t slot = slots[s_idx];
+        xoff[threadIdx.x] = (slot / A) * K;
+        ooff[threadIdx.x] = linear_h ? s_idx * Nh : slot * Nh;
+    }
+    __syncthreads();
+    if (bucket == E) {  // invalid ids: NaN outputs (err was set by moe_group_routes)
+        for (int i = threadIdx.x; i < total_rows * rw; i += kWmmaThreads)
+            store_h<XH>(y, ooff[i / rw] + n0 + (i % rw), __int_as_float(0x7fc00000));
+        return;
+    }
+
+    const int64_t pg = (int64_t)bucket * panels_per_exp + blockIdx.x;
+    const int64_t pu = pg + half_panels;
+    const uint8_t *qg = q + pg * KT * kTB, *qu = q + pu * KT * kTB;
+    const uint16_t *sg = scale + pg * n_groups * 16, *mg = minv + pg * n_groups * 16;
+    const uint16_t *su = scale + pu * n_groups * 16, *mu = minv + pu * n_groups * 16;
+    // SLC (4) bypasses the 32 MiB MALL for one-shot single-pass buckets (<= 16 rows);
+    // hot multi-pass buckets (> 16 rows) keep weights & scales cached in L2/MALL across r_base passes.
+    const bool cache_hot = (total_rows > 16);
+    auto rsg = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t *>(qg), short(0), int(0x7fffffffu), 0x31004000);
+    auto rsu = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t *>(qu), short(0), int(0x7fffffffu), 0x31004000);
+    auto rssg = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t *>(sg), short(0), int(0x7fffffffu), 0x31004000);
+    auto rsmg = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t *>(mg), short(0), int(0x7fffffffu), 0x31004000);
+    auto rssu = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t *>(su), short(0), int(0x7fffffffu), 0x31004000);
+    auto rsmu = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t *>(mu), short(0), int(0x7fffffffu), 0x31004000);
+
+    auto load_q = [&](auto rs, int64_t c, uint4 &cq, uint32_t &qhi) {
+        if (c < KT) {
+            const uint32_t off = (uint32_t)(c * kTB + rr * 16);
+            auto v0 = cache_hot ? __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0u, 0)
+                                : __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0u, 4);
+            cq = make_uint4(v0[0], v0[1], v0[2], v0[3]);
+            if constexpr (BITS == 5)
+                qhi = cache_hot ? __builtin_amdgcn_raw_buffer_load_b32(rs, (uint32_t)(c * kTB + 256 + rr * 4), 0u, 0)
+                                : __builtin_amdgcn_raw_buffer_load_b32(rs, (uint32_t)(c * kTB + 256 + rr * 4), 0u, 4);
+        } else {
+            cq = make_uint4(0, 0, 0, 0);
+            qhi = 0;
+        }
+    };
+    auto load_sm = [&](auto rss, auto rsm, int64_t c, uint16_t &sb, uint16_t &mb) {
+        if (c < KT) {
+            const uint32_t off = (uint32_t)((((c * kTileK) / G) * 16 + rr) * 2);
+            sb = cache_hot ? __builtin_amdgcn_raw_buffer_load_b16(rss, off, 0u, 0)
+                           : __builtin_amdgcn_raw_buffer_load_b16(rss, off, 0u, 4);
+            mb = cache_hot ? __builtin_amdgcn_raw_buffer_load_b16(rsm, off, 0u, 0)
+                           : __builtin_amdgcn_raw_buffer_load_b16(rsm, off, 0u, 4);
+        } else {
+            sb = 0;
+            mb = 0;
+        }
+    };
+    auto load_a = [&](int r_base, int rows, int64_t k_off) -> wmma_f16x16 {
+        wmma_u32x8 v = {};
+        if (rr < rows && k_off < K) {
+            const uint4 *xp = reinterpret_cast<const uint4 *>(x + xoff[r_base + rr] + k_off);
+            const uint4 a0 = xp[0], a1 = xp[1];
+            v = {bf16x2_to_f16x2(a0.x), bf16x2_to_f16x2(a0.y), bf16x2_to_f16x2(a0.z), bf16x2_to_f16x2(a0.w),
+                 bf16x2_to_f16x2(a1.x), bf16x2_to_f16x2(a1.y), bf16x2_to_f16x2(a1.z), bf16x2_to_f16x2(a1.w)};
+        }
+        return __builtin_bit_cast(wmma_f16x16, v);
+    };
+    auto dq_q8 = [&](const uint32_t w[4], f16x2 s, f16x2 m) -> wmma_f16x16 {
+        uint32_t b[8];
+        wmma_q8_word_to_f16(w[0], s, m, b);
+        wmma_q8_word_to_f16(w[1], s, m, b + 2);
+        wmma_q8_word_to_f16(w[2], s, m, b + 4);
+        wmma_q8_word_to_f16(w[3], s, m, b + 6);
+        return __builtin_bit_cast(wmma_f16x16, wmma_u32x8{b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]});
+    };
+    auto dq_half = [&](uint32_t w0, uint32_t w1, uint32_t h16, f16x2 s, f16x2 m) -> wmma_f16x16 {
+        uint32_t b[8];
+        if constexpr (BITS == 5) {
+            wmma_q5_word_to_f16(w0, h16 & 0xffu, s, m, b);
+            wmma_q5_word_to_f16(w1, (h16 >> 8) & 0xffu, s, m, b + 4);
+        } else {
+            q4_word_to_f16(w0, s, m, b);
+            q4_word_to_f16(w1, s, m, b + 4);
+        }
+        return __builtin_bit_cast(wmma_f16x16, wmma_u32x8{b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]});
+    };
+
+    for (int r_base = 0; r_base < total_rows; r_base += 16) {
+        const int rows = min(16, total_rows - r_base);
+        wmma_f32x8 acc_g = {}, acc_u = {};
+        uint4 cq_g, cq_u;
+        uint32_t qh_g = 0, qh_u = 0;
+        uint16_t s_g, m_g, s_u, m_u;
+        const int64_t cw = wave * 2 + ch;
+        load_q(rsg, cw, cq_g, qh_g);
+        load_sm(rssg, rsmg, cw, s_g, m_g);
+        for (int64_t c0 = 0; c0 < KT; c0 += 16) {
+            const int64_t cc = c0 + cw, cn = cc + 16;
+            load_q(rsu, cc, cq_u, qh_u);
+            load_sm(rssu, rsmu, cc, s_u, m_u);
+            const int64_t k_w = (c0 + wave * 2) * kTileK;
+            if constexpr (BITS == 8) {
+                const wmma_f16x16 a0 = load_a(r_base, rows, k_w);
+                const wmma_f16x16 a1 = load_a(r_base, rows, k_w + 16);
+                auto mma_q8 = [&](wmma_f32x8 &acc, const uint4 &cq, uint16_t sb, uint16_t mb) {
+                    const int se_l = rr, so_l = rr + 16;
+                    uint32_t we[4] = {__shfl(cq.x, se_l), __shfl(cq.y, se_l), __shfl(cq.z, se_l), __shfl(cq.w, se_l)};
+                    const f16x2 sfe = bf16_bits_to_f16x2((uint16_t)__shfl((int)sb, se_l));
+                    const f16x2 mfe = bf16_bits_to_f16x2((uint16_t)__shfl((int)mb, se_l));
+                    acc = wmma_f16(a0, dq_q8(we, sfe, mfe), acc);
+                    uint32_t wo[4] = {__shfl(cq.x, so_l), __shfl(cq.y, so_l), __shfl(cq.z, so_l), __shfl(cq.w, so_l)};
+                    acc = wmma_f16(a1, dq_q8(wo, sfe, mfe), acc);
+                };
+                mma_q8(acc_g, cq_g, s_g, m_g);
+                if (c0 + 16 < KT) {
+                    load_q(rsg, cn, cq_g, qh_g);
+                    load_sm(rssg, rsmg, cn, s_g, m_g);
+                }
+                mma_q8(acc_u, cq_u, s_u, m_u);
+            } else {
+                const wmma_f16x16 a0 = load_a(r_base, rows, k_w);
+                const wmma_f16x16 a1 = load_a(r_base, rows, k_w + 16);
+                const wmma_f16x16 a2 = load_a(r_base, rows, k_w + 32);
+                const wmma_f16x16 a3 = load_a(r_base, rows, k_w + 48);
+                auto mma_pair = [&](wmma_f32x8 &acc, const uint4 &cq, uint32_t qhi, uint16_t sb, uint16_t mb) {
+                    const int s_even = rr, s_odd = rr + 16;
+                    uint32_t w0 = __shfl(cq.x, s_even), w1 = __shfl(cq.y, s_even);
+                    uint32_t w2 = __shfl(cq.z, s_even), w3 = __shfl(cq.w, s_even);
+                    uint32_t he = (BITS == 5) ? __shfl(qhi, s_even) : 0u;
+                    const f16x2 sfe = bf16_bits_to_f16x2((uint16_t)__shfl((int)sb, s_even));
+                    const f16x2 mfe = bf16_bits_to_f16x2((uint16_t)__shfl((int)mb, s_even));
+                    acc = wmma_f16(a0, dq_half(w0, w1, he & 0xffffu, sfe, mfe), acc);
+                    acc = wmma_f16(a1, dq_half(w2, w3, he >> 16, sfe, mfe), acc);
+                    w0 = __shfl(cq.x, s_odd);
+                    w1 = __shfl(cq.y, s_odd);
+                    w2 = __shfl(cq.z, s_odd);
+                    w3 = __shfl(cq.w, s_odd);
+                    uint32_t ho = (BITS == 5) ? __shfl(qhi, s_odd) : 0u;
+                    f16x2 sfo = sfe, mfo = mfe;
+                    if constexpr (G == 32) {
+                        sfo = bf16_bits_to_f16x2((uint16_t)__shfl((int)sb, s_odd));
+                        mfo = bf16_bits_to_f16x2((uint16_t)__shfl((int)mb, s_odd));
+                    }
+                    acc = wmma_f16(a2, dq_half(w0, w1, ho & 0xffffu, sfo, mfo), acc);
+                    acc = wmma_f16(a3, dq_half(w2, w3, ho >> 16, sfo, mfo), acc);
+                };
+                mma_pair(acc_g, cq_g, qh_g, s_g, m_g);
+                if (c0 + 16 < KT) {
+                    load_q(rsg, cn, cq_g, qh_g);
+                    load_sm(rssg, rsmg, cn, s_g, m_g);
+                }
+                mma_pair(acc_u, cq_u, qh_u, s_u, m_u);
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int r = wmma_c_row(v);
+            sm[0][wave * 256 + r * 16 + rr] = acc_g[v];
+            sm[1][wave * 256 + r * 16 + rr] = acc_u[v];
+        }
+        __syncthreads();
+        if (threadIdx.x < (unsigned)(rows * 16)) {
+            const int r = (int)threadIdx.x >> 4, c = (int)threadIdx.x & 15;
+            if (c < rw) {
+                float g = 0.0f, u = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    g += sm[0][w * 256 + threadIdx.x];
+                    u += sm[1][w * 256 + threadIdx.x];
+                }
+                store_h<XH>(y, ooff[r_base + r] + n0 + c, silu_f32(g) * u);
+            }
+        }
+        if (r_base + 16 < total_rows) __syncthreads();
+    }
+}
+
 // MoeMath::WmmaF16Wide256: the wide kernel's math on 128-slot x 256-weight-row blocks, K steps of 32, each wave 4 x 4
 // output tiles where the 128 x 128 form held 4 x 2. Per WMMA that halves the fragment loads from LDS and the x tile's
 // conversion and loads. Thread t stages weight row t: its 32 codes a step (one 16-byte load, one group) and that
@@ -995,6 +1211,22 @@ void launch_grouped(const T *x, const Q4DeviceView &w, int64_t E, const void *ws
         FAF_CHECK(device_warp_size(kWmmaThreads) == 32, "moe grouped (WMMA F16): needs wave32 (gfx11 WMMA)");
         const int64_t tiles = route_layout(M, A, E).WTmax;
         FAF_CHECK(tiles <= 65535, "moe grouped (WMMA F16): ", tiles, " tile slots exceed the grid");
+        // When Panel16's per-panel byte stride is a multiple of 4 KiB, reading 8 panels in parallel
+        // causes severe DRAM/MALL page-stride aliasing; use the panel-coalesced split-K kernel.
+        if constexpr (SWI && !COMBINE && sizeof(T) == 2) {
+            constexpr int kTileK = (BITS == 8) ? 16 : 32;
+            constexpr int64_t kTB = (BITS == 5) ? 320 : 256;
+            const int64_t pbytes = (w.K / kTileK) * kTB;
+            if (p16 && M >= 17 && M <= 256 && (N % 32 == 0) && (pbytes % 4096 == 0)) {
+                dim3 pgrid((unsigned)((N / 2 + 15) / 16), (unsigned)tiles), pblock(kWmmaThreads);
+                switch (w.G) {
+                    case 32: grouped_wmma_f16_swi_panel_kernel<T, 32, XH, BITS><<<pgrid, pblock, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, linear_h); break;
+                    case 64: grouped_wmma_f16_swi_panel_kernel<T, 64, XH, BITS><<<pgrid, pblock, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, linear_h); break;
+                    default: grouped_wmma_f16_swi_panel_kernel<T, 128, XH, BITS><<<pgrid, pblock, 0, stream>>>(x, w.q, w.scale, w.minv, wsi, A, N, w.K, y, linear_h); break;
+                }
+                return;
+            }
+        }
         const int64_t cols = SWI ? N / 2 : N, per_block = SWI ? kWmmaBN / 2 : kWmmaBN;  // SWI: h columns
         dim3 grid((unsigned)((cols + per_block - 1) / per_block), (unsigned)tiles), block(kWmmaThreads);
         auto go = [&](auto tr_c, auto p16_c) {
