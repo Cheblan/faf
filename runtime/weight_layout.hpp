@@ -4,6 +4,6 @@
 
 namespace faf {
 
-enum class WeightLayout : uint8_t { RowMajor = 0, Panel16 = 1 };
+enum class WeightLayout : uint8_t { RowMajor = 0, Panel16 = 1, ColMajor = 2 };
 
 }  // namespace faf

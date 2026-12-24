@@ -36,6 +36,12 @@ Performance claims must be substantiated with reproducible, multi-trial measurem
 - Clean kernel design: explicit thread-block tiling, Wave32 execution alignment, and shared-memory bank conflict avoidance.
 - Small, focused pull requests targeting a single optimization or bug fix are preferred.
 
+### E. Clean-Room Policy & Third-Party Engine Code
+- **No vendored or adapted inference-engine code:** Do not copy, port, or adapt kernel, runtime, scheduler, or serving code from other LLM inference engines (regardless of license — including Apache-2.0, MIT, or BSD). **faf** must remain an original AGPL-3.0 implementation without external engine code or license bundles.
+- **What is welcome:** Ideas, algorithms from public papers/blog posts, hardware ISA documentation, and independent measurements or benchmarks are always welcome — provided every line of submitted code is written from scratch.
+- **General-purpose libraries:** Standard non-engine third-party libraries already bundled in `third_party/` (e.g., `cpp-httplib`, `stb`, `libwebp`) are listed in `THIRD_PARTY.md`. Adding any new external dependency requires explicit maintainer approval before opening a PR.
+- **Disclosure:** If a PR is inspired by an external design or benchmark, credit the idea/reference in the PR description — and confirm that the implementation itself was written independently from scratch.
+
 ---
 
 ## 2. Documentation & Guide Contributions
