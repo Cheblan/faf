@@ -5,6 +5,7 @@
 #include "serve/chat_template.hpp"
 #include "serve/engine.hpp"
 #include "serve/json.hpp"
+#include "serve/mistral5_backend.hpp"
 #include "serve/openai.hpp"
 #include "serve/output_parser.hpp"
 #include "serve/prompt_cache.hpp"
@@ -95,7 +96,7 @@ public:
     int64_t pos() const override { return (int64_t)ctx_.size(); }
     void reset() override {
         ctx_.clear();
-        snaps_.clear();
+        valid_.assign(4, false);
     }
 
     std::vector<float> forward(const std::vector<int32_t> &ids, bool want_logits) override {
@@ -118,20 +119,22 @@ public:
         return out;
     }
 
-    void save_snapshot(int slot) override { snaps_[slot] = ctx_; }
-    int64_t snapshot_pos(int slot) const override {
-        auto it = snaps_.find(slot);
-        return it == snaps_.end() ? -1 : (int64_t)it->second.size();
+    // As Mistral5Backend and its session decide: a flag per slot, the position, and what a restore ends.
+    void save_snapshot(int slot) override { snaps_.at(slot) = {pos(), ctx_}, valid_.at(slot) = true; }
+    int64_t snapshot_pos(int slot) const override { return valid_.at(slot) ? snaps_.at(slot).pos : -1; }
+    bool can_restore_snapshot(int slot) const override { return valid_.at(slot) && snaps_.at(slot).pos <= pos(); }
+    void restore_snapshot(int slot) override {
+        ctx_ = snaps_.at(slot).ctx;
+        Mistral5Backend::drop_snapshots_past(pos(), snaps_, valid_);
     }
-    bool can_restore_snapshot(int slot) const override { return snaps_.count(slot) != 0; }
-    void restore_snapshot(int slot) override { ctx_ = snaps_.at(slot); }
+    const std::vector<int32_t> &context() const { return ctx_; }
 
     uint64_t snapshot_bytes(int slot, int64_t) const override {
-        const auto &v = snaps_.at(slot);
+        const auto &v = snaps_.at(slot).ctx;
         return std::max<uint64_t>(1, v.size() * sizeof(int32_t));
     }
     void export_snapshot(int slot, HostBuffer &out, int64_t from) override {
-        const auto &v = snaps_.at(slot);
+        const auto &v = snaps_.at(slot).ctx;
         const size_t start = (size_t)std::max<int64_t>(0, from);
         const size_t n = v.size() - start;
         out.resize(std::max<size_t>(1, n * sizeof(int32_t)));
@@ -146,17 +149,22 @@ public:
             const auto *p = reinterpret_cast<const int32_t *>(in.data());
             ctx_.insert(ctx_.end(), p, p + delta);
         }
-        snaps_.clear();
+        valid_.assign(4, false);
     }
     std::string state_fingerprint() const override { return "tekken-fake"; }
     std::string describe() const override { return "tekken fake backend"; }
 
 private:
+    struct Snapshot {
+        int64_t pos = 0;
+        std::vector<int32_t> ctx;
+    };
     int64_t vocab_;
     int32_t eos_id_;
     mutable std::mutex mu_;
     std::vector<int32_t> ctx_, script_;
-    std::map<int, std::vector<int32_t>> snaps_;
+    std::vector<Snapshot> snaps_ = std::vector<Snapshot>(4);
+    std::vector<bool> valid_ = std::vector<bool>(4);
     size_t script_pos_ = 0;
 };
 
@@ -380,6 +388,40 @@ int main(int argc, char **argv) {
                         "Turn 5 expected resume at P4-2=", p4.size() - 2, ", got ", r5.cached_tokens);
 
             std::printf("[PASS] Tekken v15 turn/user/system snapshot checkpoints (including non-thinking P-2)\n");
+
+            // 0a. A conversation leaves its user-turn checkpoint. The next one goes back to the system prompt's end and
+            // grows past it with other tokens: from then on nothing may resume from that checkpoint.
+            {
+                TekkenFakeBackend be2(syn_tok);
+                PromptCache cache2("", 64ull << 20, be2.state_fingerprint(), copt);
+                Engine::Options eopt2 = eopt;
+                eopt2.cache = &cache2;
+                Engine eng2(be2, syn_tok, eopt2);
+                const auto ask = [&](int64_t id, const std::string &user, bool two_turns, int64_t resume_at) {
+                    const std::string start = two_turns ? R"({"role":"user","content":"hi"},{"role":"assistant",)"
+                                                          R"("reasoning_content":"t","content":"yes"},)" : "";
+                    const std::vector<int32_t> prompt = encode_v15((R"([{"role":"system","content":"sys"},)" + start +
+                                                                    R"({"role":"user","content":")" + user + "\"}]").c_str());
+                    be2.set_script(syn_tok.encode("[THINK]t[/THINK]ok</s>"));
+                    const int64_t cached = run_req(eng2, id, prompt, true).cached_tokens;
+                    FAF_CHECK(cached == resume_at, "request ", id, " resumed at ", cached, ", expected ", resume_at);
+                    FAF_CHECK(be2.context().size() > prompt.size() &&
+                                  std::equal(prompt.begin(), prompt.end(), be2.context().begin()),
+                              "request ", id, ": the model's context isn't the prompt");
+                };
+                const std::string text(100, 'x');
+                ask(6, "one", true, 0);
+                const int64_t checkpoint = be2.snapshot_pos(LmBackend::kUserSlot);
+                ask(7, "two", true, checkpoint);           // its own conversation still resumes there
+                ask(8, text + "one", false, first_inst);   // back to an earlier snapshot, and past the checkpoint
+                ask(9, text + "one", false, first_inst);   // the same message again
+                ask(10, text + "two", false, first_inst);  // the message with another end
+                const EngineStats st = eng2.stats();
+                FAF_CHECK(checkpoint > first_inst && checkpoint < first_inst + 100, "the checkpoint is at ", checkpoint);
+                FAF_CHECK(st.resume_by[kResumeVramUser] == 1 && st.resume_by[kResumeVramSys] == 3,
+                          "not from the snapshots: ", st.resume_by[kResumeVramUser], " ", st.resume_by[kResumeVramSys]);
+                std::printf("[PASS] no resume from a checkpoint of a conversation the slot has left\n");
+            }
 
             // 0b. /v1/responses continuation (previous_response_id) for ChatTemplate::Mistral5
             {

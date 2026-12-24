@@ -754,6 +754,25 @@ void test_with_weights(const std::string &weights_path) {
         FAF_CHECK(max_abs_diff(f_ref, f_d100) == 0.0f, "kv_q8 delta(100) snapshot forward mismatch");
         std::printf("[PASS] kv_q8 export_import_full_and_delta (from=256 and from=100, 0-ULP exact)\n");
     }
+
+    // 6. A restore ends the snapshots past it, also once the sequence has grown past them again with other tokens
+    for (const bool kv_q8 : {false, true}) {
+        Mistral5Backend be(model, cap, 512, true, 2, pool_cap, kv_q8);
+        const auto run = [&](int seq, int64_t n, int32_t id) {
+            return be.forward_rows(seq, std::vector<int32_t>(static_cast<size_t>(n), id), 1, false, 0).full;
+        };
+        run(0, 100, 10);
+        be.save_snapshot(0, LmBackend::kSystemSlot);
+        run(0, 200, 20);
+        be.save_snapshot(0, LmBackend::kUserSlot);
+        be.restore_snapshot(0, LmBackend::kSystemSlot);
+        run(0, 300, 30);
+        FAF_CHECK(!be.can_restore_snapshot(0, LmBackend::kUserSlot), "a snapshot of overwritten rows is still offered");
+        be.restore_snapshot(0, LmBackend::kSystemSlot);
+        run(1, 100, 10);
+        FAF_CHECK(max_abs_diff(run(0, 50, 40), run(1, 50, 40)) == 0.0f, "the earlier snapshot has another state");
+        std::printf("[PASS] restore_ends_later_snapshots kv_q8=%d\n", kv_q8);
+    }
 }
 
 void eval_kv8_kld(const std::string &weights_path, const std::string &tok_path, const std::string &text_path,

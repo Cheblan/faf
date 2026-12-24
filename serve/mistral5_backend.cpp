@@ -549,7 +549,9 @@ bool Mistral5Backend::can_restore_snapshot(int seq, int slot) const {
 void Mistral5Backend::restore_snapshot(int seq, int slot) {
     check_seq(seq, "restore_snapshot");
     FAF_CHECK(can_restore_snapshot(seq, slot), "Mistral5Backend: cannot restore slot ", slot);
-    session_->restore_snapshot(snapshots_[static_cast<size_t>(seq)][static_cast<size_t>(slot)], seq);
+    const auto &snaps = snapshots_[static_cast<size_t>(seq)];
+    session_->restore_snapshot(snaps[static_cast<size_t>(slot)], seq);
+    drop_snapshots_past(session_->pos(seq), snaps, snap_valid_[static_cast<size_t>(seq)]);
 }
 
 void Mistral5Backend::export_snapshot(int seq, int slot, HostBuffer &out, int64_t from) {
