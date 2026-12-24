@@ -134,6 +134,123 @@ __global__ void clamp_range_kernel(uint16_t *x, int64_t n, float lo, float hi) {
     }
 }
 
+// ---------------------------------------------------------------- FLUX.2 additions
+
+// Channels-last GroupNorm: one thread per (row, group); the group's cg = C/G channels (<= 16 for this VAE)
+// are read fully (mean, then centered var) before any write, so out == x is safe. Biased variance, FP32 math.
+__global__ void vae_groupnorm_kernel(const uint16_t *x, const float *w, const float *b, uint16_t *out, int64_t rows,
+                                     int64_t C, int64_t G, float eps) {
+    const int64_t total = rows * G;
+    const int64_t cg = C / G;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx / G, g = idx % G;
+        const int64_t c0 = g * cg;
+        const uint16_t *xr = x + r * C + c0;
+        float sum = 0.f;
+        for (int64_t j = 0; j < cg; ++j) sum += bf16_bits_to_f32(xr[j]);
+        const float mean = sum / (float)cg;
+        float var = 0.f;
+        for (int64_t j = 0; j < cg; ++j) {
+            const float d = bf16_bits_to_f32(xr[j]) - mean;
+            var += d * d;
+        }
+        const float rstd = rsqrtf(var / (float)cg + eps);
+        uint16_t *orow = out + r * C + c0;
+        for (int64_t j = 0; j < cg; ++j) {
+            const float v = (bf16_bits_to_f32(xr[j]) - mean) * rstd * w[c0 + j] + b[c0 + j];
+            orow[j] = f32_to_bf16_bits(v);
+        }
+    }
+}
+
+// im2col_3x3 with a K stride: columns [C*9, k_stride) are zero-filled (the WMMA GEMM reads whole 16-wide K
+// runs; the encoder's conv_in has K = 3*9 = 27 -> k_stride 32 with 5 zero columns).
+__global__ void im2col_3x3_ks_kernel(const uint16_t *x, uint16_t *out, int64_t H, int64_t W, int64_t C,
+                                     int64_t k_stride) {
+    const int64_t K = C * 9;
+    const int64_t total = H * W * k_stride;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t k = idx % k_stride;
+        const int64_t pos = idx / k_stride;
+        uint16_t v = 0;
+        if (k < K) {
+            const int64_t h = pos / W, w = pos % W;
+            const int64_t c = k / 9;
+            const int64_t rem = k % 9;
+            const int64_t kh = rem / 3, kw = rem % 3;
+            const int64_t hh = h + kh - 1, ww = w + kw - 1;
+            if (hh >= 0 && hh < H && ww >= 0 && ww < W) v = x[(hh * W + ww) * C + c];
+        }
+        out[idx] = v;
+    }
+}
+
+// The encoder Downsample2D's unfold: stride 2, pad (0, 1, 0, 1) - no top/left pad, so the tap is
+// (oh*2+kh, ow*2+kw) and only the bottom/right bounds can be hit (zero there). Ho = (H-2)/2+1, Wo = (W-2)/2+1.
+__global__ void im2col_3x3_s2_kernel(const uint16_t *x, uint16_t *out, int64_t H, int64_t W, int64_t C) {
+    const int64_t K = C * 9;
+    const int64_t Ho = (H - 2) / 2 + 1, Wo = (W - 2) / 2 + 1;
+    const int64_t total = Ho * Wo * K;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t k = idx % K;
+        const int64_t pos = idx / K;
+        const int64_t oh = pos / Wo, ow = pos % Wo;
+        const int64_t c = k / 9;
+        const int64_t rem = k % 9;
+        const int64_t kh = rem / 3, kw = rem % 3;
+        const int64_t hh = oh * 2 + kh, ww = ow * 2 + kw;
+        uint16_t v = 0;
+        if (hh < H && ww < W) v = x[(hh * W + ww) * C + c];
+        out[idx] = v;
+    }
+}
+
+// DiT patchify (encode) fused with the BatchNorm running-stats normalize: token channel ci = c*4 + ph*2 + pw.
+__global__ void vae_patchify_bn_kernel(const uint16_t *x, uint16_t *out, int64_t H, int64_t W, int64_t C,
+                                       const float *mean, const float *sd) {
+    const int64_t H2 = H / 2, W2 = W / 2, CO = 4 * C;
+    const int64_t total = H2 * W2 * CO;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t ci = idx % CO;
+        const int64_t pos = idx / CO;
+        const int64_t h2 = pos / W2, w2 = pos % W2;
+        const int64_t c = ci / 4, ph = (ci / 2) & 1, pw = ci & 1;
+        const float v = bf16_bits_to_f32(x[(2 * h2 + ph) * W * C + (2 * w2 + pw) * C + c]);
+        out[idx] = f32_to_bf16_bits((v - mean[ci]) / sd[ci]);
+    }
+}
+
+// DiT un-patchify (decode) fused with the denormalize (x * sd + mean).
+__global__ void vae_unpatchify_denorm_kernel(const uint16_t *x, uint16_t *out, int64_t H2, int64_t W2, int64_t C,
+                                             const float *mean, const float *sd) {
+    const int64_t W = 2 * W2, CO = 4 * C;
+    const int64_t total = 2 * H2 * W * C;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t c = idx % C;
+        const int64_t pos = idx / C;
+        const int64_t h = pos / W, w = pos % W;
+        const int64_t h2 = h / 2, ph = h & 1, w2 = w / 2, pw = w & 1;
+        const int64_t ci = c * 4 + ph * 2 + pw;
+        const float v = bf16_bits_to_f32(x[(h2 * W2 + w2) * CO + ci]);
+        out[idx] = f32_to_bf16_bits(v * sd[ci] + mean[ci]);
+    }
+}
+
+__global__ void vae_slice_cols_kernel(const uint16_t *x, uint16_t *out, int64_t rows, int64_t C_in, int64_t C_out) {
+    const int64_t total = rows * C_out;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t c = idx % C_out;
+        const int64_t r = idx / C_out;
+        out[idx] = x[r * C_in + c];
+    }
+}
+
 }  // namespace
 
 void im2col_3x3(const void *x, void *out, int64_t H, int64_t W, int64_t C, hipStream_t stream) {
@@ -175,6 +292,72 @@ void clamp_range(void *x, int64_t n, float lo, float hi, hipStream_t stream) {
     STRIX_CHECK(x != nullptr, fn, ": null pointer");
     STRIX_CHECK(n >= 1, fn, ": n=", n);
     clamp_range_kernel<<<vae_grid(n), kVaeBlock, 0, stream>>>((uint16_t *)x, n, lo, hi);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+// ---------------------------------------------------------------- FLUX.2 additions
+
+void vae_groupnorm(const void *x, const float *w, const float *b, void *out, int64_t rows, int64_t C, int64_t G,
+                   float eps, hipStream_t stream) {
+    const char *fn = "vae_groupnorm";
+    STRIX_CHECK(x != nullptr && w != nullptr && b != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(rows >= 1 && C >= 1 && G >= 1, fn, ": rows=", rows, " C=", C, " G=", G);
+    STRIX_CHECK(C % G == 0, fn, ": C=", C, " must be divisible by G=", G);
+    STRIX_CHECK(C / G <= 16, fn, ": C/G=", C / G, " > 16 (one thread per group holds the whole group)");
+    vae_groupnorm_kernel<<<vae_grid(rows * G), kVaeBlock, 0, stream>>>((const uint16_t *)x, (const float *)w,
+                                                                      (const float *)b, (uint16_t *)out, rows, C, G,
+                                                                      eps);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void im2col_3x3_ks(const void *x, void *out, int64_t H, int64_t W, int64_t C, int64_t k_stride, hipStream_t stream) {
+    const char *fn = "im2col_3x3_ks";
+    STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(H >= 1 && W >= 1 && C >= 1, fn, ": H=", H, " W=", W, " C=", C);
+    STRIX_CHECK(k_stride >= C * 9 && k_stride % 16 == 0, fn, ": k_stride=", k_stride, " must be >= C*9=", C * 9,
+                " and a multiple of 16");
+    im2col_3x3_ks_kernel<<<vae_grid(H * W * k_stride), kVaeBlock, 0, stream>>>((const uint16_t *)x, (uint16_t *)out,
+                                                                              H, W, C, k_stride);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void im2col_3x3_s2(const void *x, void *out, int64_t H, int64_t W, int64_t C, hipStream_t stream) {
+    const char *fn = "im2col_3x3_s2";
+    STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(H >= 2 && W >= 2 && C >= 1, fn, ": H=", H, " W=", W, " C=", C, " (need >= 2 for the s2 unfold)");
+    const int64_t Ho = (H - 2) / 2 + 1, Wo = (W - 2) / 2 + 1;
+    im2col_3x3_s2_kernel<<<vae_grid(Ho * Wo * C * 9), kVaeBlock, 0, stream>>>((const uint16_t *)x, (uint16_t *)out,
+                                                                             H, W, C);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void vae_patchify_bn(const void *x, void *out, int64_t H, int64_t W, int64_t C, const float *mean, const float *sd,
+                     hipStream_t stream) {
+    const char *fn = "vae_patchify_bn";
+    STRIX_CHECK(x != nullptr && out != nullptr && mean != nullptr && sd != nullptr, fn, ": null pointer");
+    STRIX_CHECK(H >= 2 && W >= 2 && H % 2 == 0 && W % 2 == 0 && C >= 1, fn, ": H=", H, " W=", W, " C=", C);
+    vae_patchify_bn_kernel<<<vae_grid((H / 2) * (W / 2) * 4 * C), kVaeBlock, 0, stream>>>(
+        (const uint16_t *)x, (uint16_t *)out, H, W, C, (const float *)mean, (const float *)sd);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void vae_unpatchify_denorm(const void *x, void *out, int64_t H2, int64_t W2, int64_t C, const float *mean,
+                           const float *sd, hipStream_t stream) {
+    const char *fn = "vae_unpatchify_denorm";
+    STRIX_CHECK(x != nullptr && out != nullptr && mean != nullptr && sd != nullptr, fn, ": null pointer");
+    STRIX_CHECK(H2 >= 1 && W2 >= 1 && C >= 1, fn, ": H2=", H2, " W2=", W2, " C=", C);
+    vae_unpatchify_denorm_kernel<<<vae_grid(2 * H2 * 2 * W2 * C), kVaeBlock, 0, stream>>>(
+        (const uint16_t *)x, (uint16_t *)out, H2, W2, C, (const float *)mean, (const float *)sd);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void vae_slice_cols(const void *x, void *out, int64_t rows, int64_t C_in, int64_t C_out, hipStream_t stream) {
+    const char *fn = "vae_slice_cols";
+    STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(rows >= 1 && C_in >= 1 && C_out >= 1 && C_out <= C_in, fn, ": rows=", rows, " C_in=", C_in,
+                " C_out=", C_out);
+    vae_slice_cols_kernel<<<vae_grid(rows * C_out), kVaeBlock, 0, stream>>>((const uint16_t *)x, (uint16_t *)out,
+                                                                           rows, C_in, C_out);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 
