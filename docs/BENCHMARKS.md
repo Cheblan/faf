@@ -1,6 +1,6 @@
 # Comprehensive Production Benchmarks & Verification Suite
 
-*Top summary covers **`2.1.0`** solo & prefill (`chunk = 8192`). Detailed multi-suite tables in Sections 2–6 and the reproducibility commands in Section 9 reflect the full **`1.8.0`** baseline (`chunk = 4096, chunk-shared = 1024, prefill-yield = 2`); raw **`2.0.0`** JSON suites live in [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/).*
+*Top summary covers the complete **`2.2.0`** suite (**35/35** raw JSONs across all 5 configs: solo, agentic `E1..E11` `suffix=on/off`, Suite C, prefill `4k–128k`, multi-slot `1/2/4/6/8/12/16`, and mixed `3D+1P / 2D+2P / 1D+3P` at `chunk = 8192, chunk-shared = 512, prefill-yield = 4`). Detailed historical tables in Sections 2–6 and Section 9 reflect the **`1.8.0`** baseline; raw **`2.0.0`** / **`2.1.0`** suites remain in their respective folders.*
 
 > **Benchmark cadence (`X.Y.Z`):** Full benchmark suites are re-measured on **major (`X`) and minor (`Y`)** releases only. Patch releases (`Z`, e.g. `2.1.1`) may ship targeted optimizations that make them faster than the preceding `X.Y.0` baseline without re-running the entire suite.
 
@@ -21,11 +21,55 @@ All benchmark results documented herein were gathered on bare-metal hardware und
 | **Serving Configuration** | `2.1.0`: `chunk = 8192`, `chunk-shared = 512`, `prefill-yield = 4` · `1.8.0` baseline: `chunk = 4096`, `chunk-shared = 1024`, `prefill-yield = 2` · `prompt-cache = off` for sterile runs |
 
 Raw JSON artifacts:
-- **2.1.0 (Current — solo & prefill only):** [`docs/benchmarks/2.1.0/`](benchmarks/2.1.0/) (`qwen4-35b-a3b-ram`, `qwen4-35b-a3b-ssd`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native`; `multislot`, `mixed`, and `agentic` suites are carried over from earlier versions)
-- **2.0.0 (`solo`, `prefill`, `multislot`, `mixed`):** [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/) (`qwen4-35b-a3b`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native`)
+- **2.2.0 (Current — FULL 35/35 suite):** [`docs/benchmarks/2.2.0/`](benchmarks/2.2.0/) (`qwen4-35b-a3b-ram`, `qwen4-35b-a3b-ssd`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native` × all 7 JSON suites)
+- **2.1.0 (solo & prefill only):** [`docs/benchmarks/2.1.0/`](benchmarks/2.1.0/)
+- **2.0.0 (`solo`, `prefill`, `multislot`, `mixed`):** [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/)
 - **Historical baselines:** [`docs/benchmarks/1.8.0/`](benchmarks/1.8.0/) · [`docs/benchmarks/1.7.1/`](benchmarks/1.7.1/) · [`docs/benchmarks/1.7.0/`](benchmarks/1.7.0/) · [`docs/benchmarks/1.5.0/`](benchmarks/1.5.0/) · [`docs/benchmarks/1.0.0/`](benchmarks/1.0.0/)
 
-### Latest `2.1.0` Solo & Prefill Summary (`chunk = 8192`, `prompt-cache = off`)
+### Latest `2.2.0` Complete Suite Summary (`139d698`, `chunk = 8192, chunk-shared = 512, prefill-yield = 4, prompt-cache = off`)
+
+#### A. Solo (`T = 0.0`, `n = 5`), Agentic `E1..E11` (`srv_tok_s`, `n = 5`), Suite C (`n = 3`), & Prefill (`4k–32k n = 5`, `64k–128k n = 3`)
+
+| Config | Solo EN / All-6 (`tok/s`) | Agentic `off → on` (`srv_tok_s`) | `sfx` acc / tok | Suite C (`4`-slot) | `4k` warm *(cold)* | `16k` warm *(cold)* | `32k` warm | `64k` warm | `128k` warm |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-35b-a3b-ram`** | **136.33 / 125.22** | 177.96 → **182.21** (+2.39%) | 960 / 3,483 | **205.03 ± 1.19** | 3,309.1 *(3,573.2)* | **3,653.8** *(3,651.6)* | **3,614.1** | **3,529.6** | **3,426.0** |
+| **`qwen4-35b-a3b-ssd`** | 133.90 / 122.42 | 178.23 → 181.84 (+2.03%) | 967 / 3,483 | 198.73 ± 4.46 | 3,168.2 *(2,615.1)* | 3,644.7 *(3,187.9)* | 3,607.0 | 3,529.6 | 3,425.9 |
+| **`thinking-cap-qwen3.8-fn`** | **89.82 / 82.58** | 116.22 → **117.70** (+1.28%) | 958 / 2,497 | **127.13 ± 4.36** | 1,760.2 *(1,391.7)* | **1,941.3** *(1,696.7)* | **1,928.5** | **1,900.4** | **1,870.5** |
+| **`mistral5-nano-speedy-ht4`** | **94.03 / 87.63** | 107.06 → **116.60** (+8.91%) | 1,329 / 3,843 | **131.06 ± 3.88** | **2,083.4** *(2,127.7)* | **2,136.2** *(2,145.0)* | **2,104.9** | **2,036.4** | **1,948.0** |
+| **`mistral5-nano-near-native`** | 74.78 / 69.26 | 91.32 → 99.80 (+9.29%) | 1,621 / 4,469 | 113.11 ± 6.89 | 2,048.2 *(2,103.1)* | 2,129.3 *(2,130.4)* | 2,105.1 | 2,043.8 | 1,953.4 |
+
+*(Parity: `30/30` solo greedy `5/5` SHA-256 deterministic; `55/55` agentic `E1..E11` `suffix=off == suffix=on` exact bit-identical; `68/68` `bare (AR) == MTP-7 == suffix-draft` across all 4 weights. Note: Mistral 5 emits complete tool calls in one SSE chunk, so `srv_tok_s` is reported instead of client chunk-rate.)*
+
+#### B. Multi-Slot Concurrency Scaling (`1, 2, 4, 6, 8, 12, 16` Slots, `T = 0.6`, `n = 3`, `max_tokens = 256`, EN Pool)
+
+*Format: **`Agg Wall` (`total_tokens / wall_sec`)** / `(Sum Per-Slot decode_tps)` `[ITL p50 / p95 / p99 ms]`. Qwen uses `top_p=0.95, top_k=20, min_p=0`; Mistral 5 uses `top_p=1.0, top_k=0, min_p=0.005`.*
+
+| Slots | `qwen4-35b-a3b-ram` | `qwen4-35b-a3b-ssd` | `thinking-cap-qwen3.8-fn` | `mistral5-nano-speedy-ht4` | `mistral5-nano-near-native` |
+| ---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | 114.70 ± 6.82 *(120.05)* | 111.44 ± 6.28 *(116.48)* | 87.09 ± 10.85 *(91.86)* | 85.82 ± 4.65 *(90.23)* | 67.70 ± 9.99 *(70.98)* |
+| **2** | 143.70 ± 15.98 *(156.71)* | 142.82 ± 13.27 *(150.81)* | 91.39 ± 8.66 *(103.19)* | 111.38 ± 14.81 *(126.25)* | 90.28 ± 16.50 *(104.32)* |
+| **4** | 166.67 ± 8.95 *(187.93)* | 168.89 ± 8.58 *(191.74)* | 111.29 ± 4.22 *(130.00)* | 130.28 ± 12.59 *(174.97)* | 113.15 ± 4.73 *(142.01)* |
+| **6** | 186.40 ± 1.44 *(214.77)* | 188.34 ± 4.75 *(219.82)* | 130.45 ± 1.65 *(158.48)* | 151.73 ± 6.31 *(190.63)* | 124.02 ± 6.57 *(157.54)* |
+| **8** | 202.87 ± 9.06 *(229.29)* | 200.76 ± 6.23 *(231.54)* | 138.48 ± 8.61 *(164.50)* | 165.12 ± 10.70 *(206.65)* | 130.59 ± 4.08 *(162.76)* |
+| **12** | 239.79 ± 2.63 *(281.60)* | 236.31 ± 1.17 *(284.93)* | 173.05 ± 3.98 *(221.01)* | 197.61 ± 5.60 *(247.13)* | 150.77 ± 5.46 *(184.20)* |
+| **16** | **257.01 ± 4.56** *(307.25)* `[9.9/169/254]` | **263.56 ± 3.33** *(304.01)* `[10.5/174/241]` | **191.57 ± 3.30** *(234.99)* `[5.2/229/252]` | **212.59 ± 9.03** *(268.99)* `[90.5/108/159]` | **161.08 ± 2.88** *(197.92)* `[127/146/252]` |
+
+#### C. Mixed Concurrency Isolation (`chunk = 8192, chunk-shared = 512, prefill-yield = 4`, `16k` prefill, `n = 3`)
+
+| Config | `3D + 1P` (dec/slot · pref agg · p50/p95/max ms) | `2D + 2P` | `1D + 3P` |
+| :--- | :---: | :---: | :---: |
+| **`qwen4-35b-a3b-ram`** | **28.11 ± 0.69** · 1,170.3 · 37.1 / 277.5 / 396.9 | **31.97 ± 0.12** · 1,306.2 · 27.7 / 269.6 / 400.3 | **35.93 ± 5.20** · 1,874.9 · 21.3 / 257.5 / 375.0 |
+| **`qwen4-35b-a3b-ssd`** | **30.04 ± 0.59** · 1,170.5 · 35.6 / 272.5 / 400.2 | **32.21 ± 0.77** · 1,332.7 · 28.1 / 263.9 / 406.2 | **35.58 ± 5.41** · 1,929.8 · 21.1 / 254.9 / 373.1 |
+| **`thinking-cap-qwen3.8-fn`** | **17.54 ± 0.02** · 676.8 · 60.6 / 513.9 / 726.7 | **20.54 ± 0.17** · 733.5 · 46.4 / 505.8 / 701.7 | **27.87 ± 2.07** · 895.0 · 44.3 / 487.3 / 682.0 |
+| **`mistral5-nano-speedy-ht4`** | **16.31 ± 0.22** · 947.6 · 42.1 / 406.8 / 459.5 | **18.38 ± 0.26** · 1,001.9 · 36.8 / 402.0 / 527.7 | **19.38 ± 4.62** · 1,221.9 · 27.1 / 387.3 / 470.9 |
+| **`mistral5-nano-near-native`** | **15.51 ± 0.30** · 874.4 · 52.6 / 414.2 / 481.8 | **18.51 ± 0.04** · 916.1 · 46.8 / 412.3 / 582.5 | **19.76 ± 0.52** · 1,134.9 · 36.2 / 396.5 / 605.3 |
+
+#### D. `lm-head-2stage` v3 Adaptive Guard Telemetry (`kGuardCSigma = 6.2`)
+
+- **Greedy (`T = 0.0`, `sfxoff` runs):** **`0.00%`** fallback on all 5 configs (`0 / 103,942` checked rows).
+- **Mixed + Multi-Slot (`T = 0.6`, `sfxon` runs):** `qwen4-ram: 22.87%` (`26,176 / 114,442`), `qwen4-ssd (resume window): 30.13%` (`7,428 / 24,655`), `qwen3.8: 12.88%` (`14,127 / 109,685`), `mistral5-speedy-ht4: 4.90%` (`5,258 / 107,293`), `mistral5-near-native: 4.67%` (`5,388 / 115,318`). Replacing hardcoded `kGuardCSigma = 6.2` with held-out calibrated `(m0, kappa)` + bounded per-slot EMA boost is planned for `2.2.1`.
+
+### Previous `2.1.0` Solo & Prefill Summary (`chunk = 8192`, `prompt-cache = off`)
 
 *Measured on bare-metal AMD Strix Halo (`gfx1151`, 128 GB LPDDR5X-8533) using `tools/bench/bench_solo_sterile.py` (`T = 0.0`, `n = 5`) and `tools/bench/bench_prefill_scaling.py` (non-repeating `serve/*.cpp + serve/*.hpp` corpus; `n = 5` for `4k–32k`, `n = 3` for `64k–128k`). Every model passed `100.000%` SHA-256 determinism across all 5 trials.*
 
