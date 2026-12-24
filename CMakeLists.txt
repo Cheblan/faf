@@ -154,6 +154,7 @@ add_library(strix_formats STATIC
     formats/convert_qwen4exp.cpp
     formats/convert_qwen4moe.cpp
     formats/convert_mistral5.cpp
+    formats/convert_flux2.cpp
     formats/convert_qwen_image.cpp
     formats/convert_wan.cpp)
 target_include_directories(strix_formats PUBLIC "${CMAKE_SOURCE_DIR}")
@@ -174,6 +175,9 @@ target_link_libraries(convert_mistral5 PRIVATE strix_formats)
 add_executable(convert_qwen_image tools/convert_qwen_image.cpp)
 target_sources(convert_qwen_image PRIVATE serve/json.cpp)  # config.json parsing (dit/text/vae)
 target_link_libraries(convert_qwen_image PRIVATE strix_formats)
+add_executable(convert_flux2 tools/convert_flux2.cpp)
+target_sources(convert_flux2 PRIVATE serve/json.cpp)  # config.json parsing (dit/text/vae)
+target_link_libraries(convert_flux2 PRIVATE strix_formats)
 add_executable(convert_wan tools/convert_wan.cpp)
 target_sources(convert_wan PRIVATE serve/json.cpp)  # config.json parsing (dit/vae)
 target_link_libraries(convert_wan PRIVATE strix_formats)
