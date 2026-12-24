@@ -159,10 +159,19 @@ void Flux2Txt::forward(const int32_t *ids, int64_t n, void *emb_out, const Flux2
         // Tapped layer: hidden_states[kTapIndices[slot]] IS this layer's post-residual stream, so
         // write the identical x + proj into the output's feature slice too (out-of-place add -
         // same values, second destination - before the in-place add moves the stream on).
+        // The output is ROW-MAJOR [n, 3*hidden]: row t's feature slice `slot` lives at element
+        // (t*3 + slot)*hidden, so the tap is written per row (one out-of-place add each); a
+        // single contiguous n*hidden write at emb_out + slot*hidden would overlap the other
+        // slots' blocks for n > 1 (only row 0 would survive).
         int64_t slot = 0;
-        if (is_tap(L, &slot))
-            kernels::residual_add(s.x, s.proj, static_cast<uint8_t *>(emb_out) + (size_t)slot * H * es, n * H, act_,
-                                  stream);
+        if (is_tap(L, &slot)) {
+            const uint8_t *xs = static_cast<const uint8_t *>(s.x);
+            const uint8_t *ps = static_cast<const uint8_t *>(s.proj);
+            uint8_t *dst = static_cast<uint8_t *>(emb_out) + (size_t)slot * H * es;
+            for (int64_t t = 0; t < n; ++t)
+                kernels::residual_add(xs + (size_t)t * H * es, ps + (size_t)t * H * es,
+                                      dst + (size_t)t * 3 * H * es, H, act_, stream);
+        }
         kernels::residual_add(s.x, s.proj, n * H, act_, stream);
     }
 }

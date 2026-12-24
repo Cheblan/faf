@@ -120,8 +120,9 @@ public:
     const std::string &path() const { return path_; }
 
     // Encode token ids [n] (device int32, 1 <= n <= kFlux2TxtMaxSeq) to the conditioning embedding
-    // [n, 3*hidden] (activation dtype): feature slice i holds hidden_states[kFlux2TxtTapIndices[i]]
-    // = the residual stream after decoder layer kFlux2TxtTapLayers[i]. Resets and checks the
+    // [n, 3*hidden] ROW-MAJOR (activation dtype): row t = [tap0_t | tap1_t | tap2_t], i.e. feature
+    // slice i of row t holds hidden_states[kFlux2TxtTapIndices[i]][t] = the residual stream after
+    // decoder layer kFlux2TxtTapLayers[i] - the pipeline's stack+permute+reshape layout. Resets and checks the
     // embedding error slot (an out-of-range id throws). The stream is synced by the caller.
     void forward(const int32_t *ids, int64_t n, void *emb_out, const Flux2TxtScratch &scratch,
                  hipStream_t stream) const;
