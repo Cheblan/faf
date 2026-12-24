@@ -1011,6 +1011,7 @@ private:
     int64_t cand_n_valid_ = 0;  // want_candidates() for the next forward; 0 = full rows
     bool want_shortlist_ = false;
     DeviceBuffer<uint8_t> last_logits_src_buf_;
+    bool last_logits_src_is_lg_src_ = false;
     int64_t last_n_logits_ = 0;
     // Structured-output masks for the next forward (want_candidates): mask_rows_ rows of mask_words_ in mask_host_
     // (pinned), uploaded into mask_dev_ by that forward. The pinned buffer is written again only after the event of

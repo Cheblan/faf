@@ -1875,12 +1875,13 @@ std::vector<float> Qwen4ExpSession::last_full_logits() {
 }
 
 std::vector<float> Qwen4ExpSession::last_full_logits_slice(int64_t at, int64_t rows) {
-    FAF_CHECK(last_n_logits_ > 0 && last_logits_src_buf_.size() > 0 && at >= 0 && rows >= 1 &&
+    uint8_t *base = last_logits_src_is_lg_src_ ? lg_src_.get() : last_logits_src_buf_.get();
+    FAF_CHECK(last_n_logits_ > 0 && base != nullptr && at >= 0 && rows >= 1 &&
                   at + rows <= last_n_logits_,
               "Qwen4ExpSession::last_full_logits_slice: invalid slice ", at, "..", at + rows, " of ", last_n_logits_);
     const auto &D = m_.dims();
     const size_t e = m_.act() == Act::F32 ? sizeof(float) : sizeof(uint16_t);
-    uint8_t *src = last_logits_src_buf_.get() + (size_t)(at * D.d) * e;
+    uint8_t *src = base + (size_t)(at * D.d) * e;
     const bool lora = m_.has_lm_head_lora();
     const kernels::LogitsLora lora_rows = lora ? lm_head_lora_rows(src, rows) : kernels::LogitsLora{};
     kernels::linear_qw(src, m_.lm_head(), logits_.get(), rows, m_.act(), Act::F32, stream_);
@@ -2645,7 +2646,210 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kGdnAttn);
+                bool can_batch_prep = !probe && q8 && act == Act::BF16 && runs.size() > 1 &&
+                                      runs.size() <= (size_t)kernels::kMaxAttnBatch && T <= kernels::kMaxAttnBatchRows &&
+                                      mk_jobs_.pos3 == nullptr && mk_block_.pos3 == nullptr &&
+                                      hd == 256 && kKvPageSize == 256 && kKvPageQsaBlocks == 64;
+                bool all_wmma_attn = wmma && act == Act::BF16;
+                bool any_wmma_attn = false;
                 for (const Run &r : runs) {
+                    const bool wa = wmma && act == Act::BF16 && r.Tr >= kWmmaAttnMinTokens;
+                    all_wmma_attn &= wa;
+                    any_wmma_attn |= wa;
+                }
+                bool batched_done = false;
+                if (can_batch_prep) {
+                    const size_t li = (size_t)i;
+                    uint8_t *bk_base = kv_pool_->attn_bk_base(ai);
+                    uint8_t *kv_base = kv_pool_->attn_kv_base(ai);
+                    kernels::NormRopeBatchRun nr_runs[kernels::kMaxAttnBatch]{};
+                    kernels::QsaBlockKeysRun bk_runs[kernels::kMaxQsaBatch]{};
+                    kernels::Kv8CommitRun kv_runs[kernels::kMaxKv8Batch]{};
+                    kernels::AttentionKv8BatchRun at_runs[kernels::kMaxAttnBatch]{};
+                    bool any_qsa = false, all_qsa = true;
+                    for (size_t ri = 0; ri < runs.size(); ++ri) {
+                        const Run &r = runs[ri];
+                        Qwen4ExpSeqState &sq = *r.sq;
+                        const int32_t *bt = sq.d_block_table.get();
+                        uint8_t *kv_rows = sq.gdn_to_spare
+                                               ? sq.verify_in[li].get() + (size_t)(kMaxLogits * D.idx_d) * e
+                                               : kv_new_.get() + (size_t)(r.base * 2 * W) * e;
+                        uint8_t *k_out = kv_rows, *v_out = kv_rows + (size_t)W * e;
+                        const bool qsa_layer = r.p + r.Tr > D.dense_key_limit();
+                        any_qsa |= qsa_layer;
+                        all_qsa &= qsa_layer;
+                        const void *kv_tail_in = r.p % kernels::kKv8Group ? sq.kv8_tail[sq.tail_cur][li].get() : nullptr;
+                        nr_runs[ri] = {at(proj_, r.base * D.astride),
+                                       k_out,
+                                       v_out,
+                                       (sq.gdn_to_spare && r.Tr > 1) ? sq.verify_in[li].get() : nullptr,
+                                       (int32_t)r.Tr,
+                                       (int32_t)r.p,
+                                       (int32_t)r.rope0,
+                                       (int32_t)(2 * W),
+                                       (uint8_t)(qsa_layer ? 1 : 0)};
+                        bk_runs[ri] = {at(proj_, r.base * D.astride + D.idx_col + D.idx_h * D.idx_d),
+                                       r.p % kernels::kQsaBlock ? sq.tail[sq.tail_cur][li].get() : nullptr,
+                                       sq.tail[1 - sq.tail_cur][li].get(),
+                                       bt,
+                                       (int32_t)r.Tr,
+                                       (int32_t)r.p,
+                                       (int32_t)sq.rope_delta};
+                        kv_runs[ri] = {k_out,
+                                       v_out,
+                                       kv_tail_in,
+                                       sq.kv8_tail[1 - sq.tail_cur][li].get(),
+                                       bt,
+                                       (int32_t)r.Tr,
+                                       (int32_t)r.p};
+                        at_runs[ri] = {at(proj_, r.base * D.astride),
+                                       at(proj_, r.base * D.astride) + (size_t)hd * e,
+                                       kv_tail_in,
+                                       k_out,
+                                       v_out,
+                                       bt,
+                                       core_.get() + (size_t)(r.base * D.hq * hd) * e,
+                                       nullptr,
+                                       nullptr,
+                                       (int32_t)r.Tr,
+                                       (int32_t)r.p,
+                                       (int32_t)(2 * W)};
+                    }
+                    const kernels::NormRopeBatchShape nrs{D.astride, D.hq,       D.hkv,      hd,
+                                                          D.idx_col, D.idx_h,    D.idx_d,    D.rot,
+                                                          D.eps,     m_.rope_scale(),
+                                                          l.q_norm,  l.k_norm,   l.idx_q_norm, m_.inv_freq()};
+                    {
+                        PrefillSpanGuard pg(prof, PrefillProfiler::kKvWrite);
+                        kernels::qk_norm_rope_batch(nr_runs, (int)runs.size(), nrs, act, stream_);
+                        kernels::qsa_block_keys_batch(bk_runs, (int)runs.size(), D.astride, D.idx_d, l.idx_k_norm,
+                                                      D.eps, m_.inv_freq(), D.rot, bk_base, kKvPageQsaBlocks, act,
+                                                      stream_, m_.rope_scale(), page_stride);
+                        kernels::kv8_commit_batch(kv_runs, (int)runs.size(), 2 * W, kv_base, kKvPageSize, W, act,
+                                                  kv8_err_.get() + li * 3, stream_, page_stride);
+                    }
+                    const float scale = 1.0f / std::sqrt((float)hd);
+                    if (!any_qsa) {
+                        PrefillSpanGuard pg(prof, PrefillProfiler::kFlashAttn);
+                        if (all_wmma_attn)
+                            batched_done = kernels::try_attention_kv8_wmma_batch(
+                                at_runs, (int)runs.size(), kv_base, kKvPageSize, page_stride, D.hq, D.hkv, hd, D.astride,
+                                2 * hd, false, 0, scale, attn_ws_.get(), attn_ws_bytes_, nullptr, act, stream_,
+                                precision_.attention);
+                        else if (!any_wmma_attn)
+                            batched_done = kernels::try_attention_kv8_batch(
+                                at_runs, (int)runs.size(), kv_base, kKvPageSize, page_stride, D.hq, D.hkv, hd, D.astride,
+                                2 * hd, false, 0, scale, attn_ws_.get(), attn_ws_bytes_, nullptr, act, stream_);
+                    } else if (all_qsa) {
+                        const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
+                        const int64_t qsa_tile = std::min<int64_t>(max_tokens_, 1024);
+                        {
+                            PrefillSpanGuard pg(prof, PrefillProfiler::kIdxTopk);
+                            for (size_t ri = 0; ri < runs.size(); ++ri) {
+                                const Run &r = runs[ri];
+                                const int32_t *bt = r.sq->d_block_table.get();
+                                for (int64_t off = 0; off < r.Tr; off += qsa_tile) {
+                                    const int64_t tile_t = std::min<int64_t>(r.Tr - off, qsa_tile);
+                                    const int64_t tile_ld = std::min<int64_t>(
+                                        cap_blocks_,
+                                        std::max<int64_t>(16, ((r.p + off + tile_t) / kernels::kQsaBlock + 15) & ~15));
+                                    void *tile_q = at(proj_, (r.base + off) * D.astride + D.idx_col);
+                                    kernels::qsa_scores(tile_q, D.astride, D.idx_d, tile_t, r.p + off, D.idx_h, D.idx_d,
+                                                        bk_base, kKvPageQsaBlocks, qsa_scores_.get(), tile_ld, act,
+                                                        stream_, kernels::ScoresPath::Auto, bt, page_stride);
+                                    kernels::qsa_topk(qsa_scores_.get(), tile_ld, tile_t, r.p + off, qsa_k,
+                                                      qsa_sel_.get() + (size_t)((r.base + off) * qsa_k),
+                                                      qsa_nsel_.get() + r.base + off, qsa_topk_ws_.get(),
+                                                      qsa_topk_ws_bytes_, stream_);
+                                }
+                                at_runs[ri].sel = qsa_sel_.get() + (size_t)(r.base * qsa_k);
+                                at_runs[ri].nsel = qsa_nsel_.get() + r.base;
+                            }
+                        }
+                        PrefillSpanGuard pg(prof, PrefillProfiler::kFlashAttn);
+                        if (all_wmma_attn)
+                            batched_done = kernels::try_attention_kv8_wmma_batch(
+                                at_runs, (int)runs.size(), kv_base, kKvPageSize, page_stride, D.hq, D.hkv, hd, D.astride,
+                                2 * hd, true, qsa_k, scale, attn_ws_.get(), attn_ws_bytes_, attn_err_.get() + li * 3,
+                                act, stream_, precision_.attention);
+                        else if (!any_wmma_attn)
+                            batched_done = kernels::try_attention_kv8_batch(
+                                at_runs, (int)runs.size(), kv_base, kKvPageSize, page_stride, D.hq, D.hkv, hd, D.astride,
+                                2 * hd, true, qsa_k, scale, attn_ws_.get(), attn_ws_bytes_, attn_err_.get() + li * 3,
+                                act, stream_);
+                    }
+                    if (!batched_done) {
+                        for (const Run &r : runs) {
+                            Qwen4ExpSeqState &sq = *r.sq;
+                            const int32_t *bt = sq.d_block_table.get();
+                            uint8_t *kv_rows = sq.gdn_to_spare
+                                                   ? sq.verify_in[li].get() + (size_t)(kMaxLogits * D.idx_d) * e
+                                                   : kv_new_.get() + (size_t)(r.base * 2 * W) * e;
+                            uint8_t *k_out = kv_rows, *v_out = kv_rows + (size_t)W * e;
+                            kernels::Kv8View kv8{kv_base,
+                                                 kKvPageSize,
+                                                 W,
+                                                 r.p % kernels::kKv8Group ? sq.kv8_tail[sq.tail_cur][li].get() : nullptr,
+                                                 k_out,
+                                                 v_out,
+                                                 2 * W,
+                                                 r.p,
+                                                 nullptr,
+                                                 nullptr,
+                                                 0,
+                                                 bt,
+                                                 page_stride};
+                            const kernels::AttentionShape as{r.Tr, r.p, D.hq, D.hkv, hd, D.astride, 2 * hd};
+                            uint8_t *q_r = at(proj_, r.base * D.astride),
+                                    *core_r = core_.get() + (size_t)(r.base * D.hq * hd) * e;
+                            if (!(r.p + r.Tr > D.dense_key_limit())) {
+                                if (wmma && r.Tr >= kWmmaAttnMinTokens)
+                                    kernels::attention_wmma(q_r, q_r + (size_t)hd * e, kv8, as, scale, core_r,
+                                                            attn_ws_.get(), attn_ws_bytes_, act, stream_,
+                                                            precision_.attention);
+                                else
+                                    kernels::attention(q_r, q_r + (size_t)hd * e, kv8, as, scale, core_r, attn_ws_.get(),
+                                                       attn_ws_bytes_, act, stream_);
+                            } else {
+                                const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
+                                const int64_t qsa_tile = std::min<int64_t>(max_tokens_, 1024);
+                                {
+                                    PrefillSpanGuard pg(prof, PrefillProfiler::kIdxTopk);
+                                    for (int64_t off = 0; off < r.Tr; off += qsa_tile) {
+                                        const int64_t tile_t = std::min<int64_t>(r.Tr - off, qsa_tile);
+                                        const int64_t tile_ld = std::min<int64_t>(
+                                            cap_blocks_,
+                                            std::max<int64_t>(16, ((r.p + off + tile_t) / kernels::kQsaBlock + 15) & ~15));
+                                        void *tile_q = at(proj_, (r.base + off) * D.astride + D.idx_col);
+                                        kernels::qsa_scores(tile_q, D.astride, D.idx_d, tile_t, r.p + off, D.idx_h,
+                                                            D.idx_d, bk_base, kKvPageQsaBlocks, qsa_scores_.get(),
+                                                            tile_ld, act, stream_, kernels::ScoresPath::Auto, bt,
+                                                            page_stride);
+                                        kernels::qsa_topk(qsa_scores_.get(), tile_ld, tile_t, r.p + off, qsa_k,
+                                                          qsa_sel_.get() + (size_t)((r.base + off) * qsa_k),
+                                                          qsa_nsel_.get() + r.base + off, qsa_topk_ws_.get(),
+                                                          qsa_topk_ws_bytes_, stream_);
+                                    }
+                                }
+                                if (wmma && r.Tr >= kWmmaAttnMinTokens)
+                                    kernels::attention_gathered_wmma(q_r, q_r + (size_t)hd * e, kv8, as,
+                                                                     qsa_sel_.get() + (size_t)(r.base * qsa_k),
+                                                                     qsa_nsel_.get() + r.base, qsa_k, scale, core_r,
+                                                                     attn_ws_.get(), attn_ws_bytes_,
+                                                                     attn_err_.get() + li * 3, act, stream_,
+                                                                     precision_.attention);
+                                else
+                                    kernels::attention_gathered(q_r, q_r + (size_t)hd * e, kv8, as,
+                                                                qsa_sel_.get() + (size_t)(r.base * qsa_k),
+                                                                qsa_nsel_.get() + r.base, qsa_k, scale, core_r,
+                                                                attn_ws_.get(), attn_ws_bytes_,
+                                                                attn_err_.get() + li * 3, act, stream_);
+                            }
+                        }
+                    }
+                    batched_done = true;
+                }
+                if (!batched_done) for (const Run &r : runs) {
                 Qwen4ExpSeqState &sq = *r.sq;
                 const int32_t *bt = sq.d_block_table.get();
                 uint8_t *kc = !q8 ? kv_pool_->attn_k_base(ai) : nullptr,
@@ -2965,13 +3169,25 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         if (runs[0].nL > 0) logits_src = at(u_, (T - runs[0].nL) * D.d);
         lrow = runs[0].nL;
     } else if (nL_total > 0) {
-        for (const Run &r : runs) {
-            if (r.nL == 0) continue;
-            FAF_HIP_CHECK(hipMemcpyAsync(lg_src_.get() + (size_t)(lrow * D.d) * e,
-                                           at(u_, (r.base + r.Tr - r.nL) * D.d), (size_t)(r.nL * D.d) * e,
-                                           hipMemcpyDeviceToDevice, stream_),
-                            "Qwen4ExpSession::forward: logits-row compaction");
-            lrow += r.nL;
+        if (act == Act::BF16 && (D.d & 7) == 0 && (int)runs.size() <= kernels::kMaxGatherRowRuns) {
+            kernels::GatherRowRun gr[kernels::kMaxGatherRowRuns];
+            int ng = 0;
+            for (const Run &r : runs) {
+                if (r.nL == 0) continue;
+                gr[ng++] = {r.base + r.Tr - r.nL, lrow, r.nL};
+                lrow += r.nL;
+            }
+            kernels::gather_rows_u16_batch(reinterpret_cast<const uint16_t *>(u_.get()),
+                                           reinterpret_cast<uint16_t *>(lg_src_.get()), gr, ng, D.d, stream_);
+        } else {
+            for (const Run &r : runs) {
+                if (r.nL == 0) continue;
+                FAF_HIP_CHECK(hipMemcpyAsync(lg_src_.get() + (size_t)(lrow * D.d) * e,
+                                               at(u_, (r.base + r.Tr - r.nL) * D.d), (size_t)(r.nL * D.d) * e,
+                                               hipMemcpyDeviceToDevice, stream_),
+                                "Qwen4ExpSession::forward: logits-row compaction");
+                lrow += r.nL;
+            }
         }
         logits_src = lg_src_.get();
     }
@@ -2979,7 +3195,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     last_n_logits_ = n_logits;
     const bool cands = cand_n_valid > 0 && n_logits > 0;
     const bool use_lm_2s = cands && m_.has_lm_head_2s() && act == Act::BF16 && mask_rows == 0 && bias_n == 0;
-    if (use_lm_2s) {
+    last_logits_src_is_lg_src_ = (runs.size() > 1 && logits_src == lg_src_.get());
+    if (use_lm_2s && !last_logits_src_is_lg_src_) {
         const size_t src_bytes = (size_t)(n_logits * D.d) * e;
         if (last_logits_src_buf_.size() < src_bytes)
             last_logits_src_buf_ = DeviceBuffer<uint8_t>(src_bytes, "shortlist fallback src");
