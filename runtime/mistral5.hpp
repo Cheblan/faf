@@ -386,7 +386,8 @@ private:
     std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify,
                                     const ImageInput *image = nullptr,
                                     std::vector<std::vector<float>> *out_block_residuals = nullptr, Segments runs = {});
-    void run_block(Segments runs, int64_t b_idx, int64_t T, bool save_verify);
+    void run_block(Segments runs, int64_t b_idx, int64_t T, bool save_verify, bool mixer_x_ready = false,
+                   const Mistral5Model::Block *next_block = nullptr, const Mistral5BlockInfo *next_info = nullptr);
     bool run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, Segments runs, const void *x_in, void *out,
                        int64_t T, bool x_rot_ready = false, bool save_verify = false);
     void run_dsa_attention(const Mistral5Model::Block &b, int dsa_layer_idx, const Segment &run, int64_t query0,

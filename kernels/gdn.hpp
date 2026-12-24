@@ -58,6 +58,13 @@ void gdn_front(const void *in_proj, const GdnFrontShape &s, const float *conv_w,
                void *conv_state_out, bool reset_state, const float *A_log, const float *dt_bias, void *qkv_out,
                float *beta, float *g, Act act, hipStream_t stream);
 
+// Companion to try_linear_q*_wmma_gdn_prep (BF16 only, T >= 128):
+// finishes rows [0..2] of each 128-token tile using halo[tile * 6 + slot] (first-3 / last-3 raw rows),
+// updates conv_state_out [3, C], and computes beta/g [T, Hv] from gp_in.
+void gdn_front_halo(const uint16_t *halo, const uint16_t *gp_in, const GdnFrontShape &s, const float *conv_w,
+                    const uint16_t *conv_state_in, uint16_t *conv_state_out, bool reset_state, const float *A_log,
+                    const float *dt_bias, uint16_t *qkv_out, float *beta, float *g, hipStream_t stream);
+
 // Gated delta rule (GDN steps 5-6). From gdn_front's outputs:
 // qkv [T, qkv_ts] (q [Hk, 128] | k [Hk, 128] | v [Hv, 128] from column 0),
 // beta, g [T, Hv] FP32. Per value head h (key head h / (Hv/Hk)) and token t:

@@ -825,6 +825,161 @@ void linear_wmma_packed(const char *fn, const uint16_t *x_packed, const View &w,
     FAF_HIP_CHECK_LAUNCH(fn, " ->", act_name(out_act), " M=", M, " N=", w.N, " K=", w.K, " G=", w.G);
 }
 
+__device__ __forceinline__ float gdn_prep_bf_to_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
+__device__ __forceinline__ float gdn_prep_silu(float x) { return x / (1.0f + expf(-x)); }
+
+template <int BITS, int G, bool P16>
+__global__ void __launch_bounds__(kWmmaThreads)
+    linear_wmma_f16_gdn_prep_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ q,
+                                    const uint16_t *__restrict__ scale, const uint16_t *__restrict__ minv,
+                                    const float *__restrict__ conv_w,
+                                    uint16_t *__restrict__ qkv_out, uint16_t *__restrict__ gp_out,
+                                    uint16_t *__restrict__ halo,
+                                    int64_t M, int64_t N, int64_t K, int64_t conv_c) {
+    static_assert(BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8, "F16 GdnPrep path: Q4/Q5/Q6/Q8");
+    constexpr int BMT = 128, TM = BMT / 32, kOutLd = BN + 8;
+    constexpr int kTileElems = (BMT + BN) * kWmmaLd > BMT * kOutLd ? (BMT + BN) * kWmmaLd : BMT * kOutLd;
+    using WT = WmmaWCodes<BITS, G, BN, P16>;
+    __shared__ __attribute__((aligned(16))) uint16_t tiles_lds[kTileElems];
+    uint16_t *xs = tiles_lds, *ws = tiles_lds + BMT * kWmmaLd;
+    __shared__ uint16_t sw[BN * WT::kWin], mw[BN * WT::kWin];
+    const int64_t m0 = (int64_t)blockIdx.y * BMT, n0 = (int64_t)blockIdx.x * BN;
+    const int64_t tile = (int64_t)blockIdx.y;
+    const int rows_x = (int)(M - m0 < BMT ? M - m0 : BMT), rows_w = (int)(N - n0 < BN ? N - n0 : BN);
+    const int tid = (int)threadIdx.x;
+    const int wave = tid / 32, wm = wave / 4, wn = wave % 4;
+    wmma_f32x8 acc[TM][2] = {};
+    WmmaXTile<uint16_t, BMT, G, false> xt;
+    WT wt;
+    xt.fetch_dense(x, m0, K, rows_x, 0);
+    wt.fetch(q, scale, minv, n0, rows_w, K, 0);
+    for (int64_t k0 = 0; k0 < K; k0 += kWmmaKC) {
+        if (wt.win) {
+            wt.stage_window(sw, mw);
+            lds_barrier();
+        }
+        xt.stage_f16(xs);
+        wt.stage_f16(ws, sw, mw, k0);
+        lds_barrier();
+        if (k0 + kWmmaKC < K) {
+            xt.fetch_dense(x, m0, K, rows_x, k0 + kWmmaKC);
+            wt.fetch(q, scale, minv, n0, rows_w, K, k0 + kWmmaKC);
+        }
+        wmma_step_f16<TM, 2>(xs, ws, wm * (BMT / 2), wn * 32, acc);
+        lds_barrier();
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int r = wm * (BMT / 2) + i * 16 + wmma_c_row(v);
+                const int c = wn * 32 + j * 16 + (tid % 16);
+                tiles_lds[r * kOutLd + c] = wmma_f32_to_bf16(acc[i][j][v]);
+            }
+    lds_barrier();
+    constexpr int kChunks = BN / 8;
+    if (n0 >= conv_c) {
+        for (int e = tid; e < rows_x * kChunks; e += kWmmaThreads) {
+            const int r = e / kChunks, c = (e % kChunks) * 8;
+            if (c >= rows_w) continue;
+            *reinterpret_cast<uint4 *>(gp_out + (m0 + r) * N + n0 + c) =
+                *reinterpret_cast<const uint4 *>(tiles_lds + r * kOutLd + c);
+        }
+        return;
+    }
+    for (int e = tid; e < 3 * kChunks; e += kWmmaThreads) {
+        const int r = e / kChunks, c = (e % kChunks) * 8;
+        if (r < rows_x && c < rows_w)
+            *reinterpret_cast<uint4 *>(halo + (tile * 6 + r) * conv_c + n0 + c) =
+                *reinterpret_cast<const uint4 *>(tiles_lds + r * kOutLd + c);
+        const int rl = rows_x - 3 + r;
+        if (rl >= 0 && rl < rows_x && c < rows_w)
+            *reinterpret_cast<uint4 *>(halo + (tile * 6 + 3 + r) * conv_c + n0 + c) =
+                *reinterpret_cast<const uint4 *>(tiles_lds + rl * kOutLd + c);
+    }
+    const int c8 = (tid & 15) * 8;
+    const int rb = tid >> 4;
+    const int r_lo = (rb == 0) ? 3 : (rb * 8);
+    const int r_hi = ((rb + 1) * 8 < rows_x) ? ((rb + 1) * 8) : rows_x;
+    if (c8 < rows_w && r_lo < r_hi) {
+        float4 cw_lo[4], cw_hi[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            cw_lo[e] = *reinterpret_cast<const float4 *>(conv_w + (n0 + c8 + e) * 4);
+            cw_hi[e] = *reinterpret_cast<const float4 *>(conv_w + (n0 + c8 + 4 + e) * 4);
+        }
+        uint4 x0 = *reinterpret_cast<const uint4 *>(tiles_lds + (r_lo - 3) * kOutLd + c8);
+        uint4 x1 = *reinterpret_cast<const uint4 *>(tiles_lds + (r_lo - 2) * kOutLd + c8);
+        uint4 x2 = *reinterpret_cast<const uint4 *>(tiles_lds + (r_lo - 1) * kOutLd + c8);
+        for (int r = r_lo; r < r_hi; ++r) {
+            const uint4 x3 = *reinterpret_cast<const uint4 *>(tiles_lds + r * kOutLd + c8);
+            const uint16_t *p0 = reinterpret_cast<const uint16_t *>(&x0);
+            const uint16_t *p1 = reinterpret_cast<const uint16_t *>(&x1);
+            const uint16_t *p2 = reinterpret_cast<const uint16_t *>(&x2);
+            const uint16_t *p3 = reinterpret_cast<const uint16_t *>(&x3);
+            uint4 out;
+            uint16_t *po = reinterpret_cast<uint16_t *>(&out);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float y0 = fmaf(cw_lo[e].x, gdn_prep_bf_to_f32(p0[e]), 0.f);
+                y0 = fmaf(cw_lo[e].y, gdn_prep_bf_to_f32(p1[e]), y0);
+                y0 = fmaf(cw_lo[e].z, gdn_prep_bf_to_f32(p2[e]), y0);
+                y0 = fmaf(cw_lo[e].w, gdn_prep_bf_to_f32(p3[e]), y0);
+                po[e] = wmma_f32_to_bf16(gdn_prep_silu(y0));
+                float y1 = fmaf(cw_hi[e].x, gdn_prep_bf_to_f32(p0[e + 4]), 0.f);
+                y1 = fmaf(cw_hi[e].y, gdn_prep_bf_to_f32(p1[e + 4]), y1);
+                y1 = fmaf(cw_hi[e].z, gdn_prep_bf_to_f32(p2[e + 4]), y1);
+                y1 = fmaf(cw_hi[e].w, gdn_prep_bf_to_f32(p3[e + 4]), y1);
+                po[e + 4] = wmma_f32_to_bf16(gdn_prep_silu(y1));
+            }
+            *reinterpret_cast<uint4 *>(qkv_out + (m0 + r) * conv_c + n0 + c8) = out;
+            x0 = x1; x1 = x2; x2 = x3;
+        }
+    }
+}
+
+template <int BITS>
+bool try_linear_wmma_gdn_prep(const char *fn, const void *x, const View &w, void *gp_out, int64_t M,
+                              const GdnPrepEpi &epi, hipStream_t stream) {
+    if (M < 128 || epi.conv_c <= 0 || (epi.conv_c & 127) != 0 || (w.N & 7) != 0 || w.N <= epi.conv_c) return false;
+    if ((BITS == 5 || BITS == 6) && w.G == 32) return false;  // BMT=128 spills on Q5/Q6 G32
+    if (w.K < kWmmaKC || (w.K % kWmmaKC) != 0 || (w.K % w.G) != 0) return false;
+    if (!x || !gp_out || !epi.conv_w || !epi.qkv_out || !epi.halo) return false;
+    if ((reinterpret_cast<uintptr_t>(x) & 15) != 0 || (reinterpret_cast<uintptr_t>(w.q) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(gp_out) & 15) != 0 || (reinterpret_cast<uintptr_t>(epi.qkv_out) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(epi.halo) & 15) != 0 || (reinterpret_cast<uintptr_t>(epi.conv_w) & 15) != 0)
+        return false;
+    const int64_t col_blocks = (w.N + BN - 1) / BN;
+    const dim3 grid((unsigned)col_blocks, (unsigned)((M + 127) / 128)), block(kWmmaThreads);
+    const auto *xp = static_cast<const uint16_t *>(x);
+    auto *gp = static_cast<uint16_t *>(gp_out);
+    auto go = [&](auto p16_c) {
+        constexpr bool P16 = decltype(p16_c)::value;
+        switch (w.G) {
+            case 32:
+                if constexpr (!(BITS == 5 || BITS == 6)) {
+                    linear_wmma_f16_gdn_prep_kernel<BITS, 32, P16><<<grid, block, 0, stream>>>(
+                        xp, w.q, w.scale, w.minv, epi.conv_w, epi.qkv_out, gp, epi.halo, M, w.N, w.K, epi.conv_c);
+                }
+                break;
+            case 64:
+                linear_wmma_f16_gdn_prep_kernel<BITS, 64, P16><<<grid, block, 0, stream>>>(
+                    xp, w.q, w.scale, w.minv, epi.conv_w, epi.qkv_out, gp, epi.halo, M, w.N, w.K, epi.conv_c);
+                break;
+            default:
+                linear_wmma_f16_gdn_prep_kernel<BITS, 128, P16><<<grid, block, 0, stream>>>(
+                    xp, w.q, w.scale, w.minv, epi.conv_w, epi.qkv_out, gp, epi.halo, M, w.N, w.K, epi.conv_c);
+                break;
+        }
+    };
+    if (w.layout == WeightLayout::Panel16) go(std::true_type{});
+    else go(std::false_type{});
+    FAF_HIP_CHECK_LAUNCH(fn, " M=", M, " N=", w.N, " K=", w.K, " G=", w.G);
+    return true;
+}
+
 }  // namespace
 
 

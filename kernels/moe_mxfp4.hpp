@@ -50,7 +50,8 @@ void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp
 void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &w2, int64_t E, const int32_t *ids,
                                           const float *coef, const void *ws, size_t ws_bytes, float *partial,
                                           int64_t M, int64_t A, void *y, Act act, hipStream_t stream,
-                                          const float *norm_w = nullptr, float norm_eps = 1e-6f, int64_t h_ld = 0);
+                                          const float *norm_w = nullptr, float norm_eps = 1e-6f, int64_t h_ld = 0,
+                                          bool bf16_partial = false);
 
 // Transpose row-major MXFP4 expert tensor [E, K_out, I] into column-major layout by single input neuron k:
 //   q_out[(eid * I + k) * (K_out/2) + j]  (low nibble = 2*j, high nibble = 2*j+1)

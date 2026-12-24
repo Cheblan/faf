@@ -19,4 +19,10 @@ void linear_q8_wmma_packed_relu2_pack_f16(const uint16_t *x_packed_in, const Q8D
                                      stream);
 }
 
+bool try_linear_q8_wmma_gdn_prep(const void *x, const Q8DeviceView &w, void *gp_out, int64_t M, const GdnPrepEpi &epi,
+                                 hipStream_t stream) {
+    return try_linear_wmma_gdn_prep<8>("try_linear_q8_wmma_gdn_prep", x, {w.q, w.scale, w.minv, w.N, w.K, w.G, w.layout},
+                                       gp_out, M, epi, stream);
+}
+
 }  // namespace faf::kernels

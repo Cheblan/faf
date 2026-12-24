@@ -1051,6 +1051,288 @@ void report_attention_error(const uint32_t e[3], const char *what) {
 
 
 namespace {
+// Clean-room 2-token cooperative Union Attention for G = Hq/Hk == 8 (Qwen 4 prefill, staged KV8, Fast/One).
+// Packs token t0 (heads 0..7) into WMMA rows 0..7 and token t1 (heads 0..7) into rows 8..15, eliminating the 50%
+// zero-padded rows of 1-token G=8 WMMA. Uses an exact ascending 2-pointer merge over qsa_topk block IDs.
+__global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_eu(4, 6)))
+attention_gathered_wmma_2tok_g8_kernel(const uint16_t *__restrict__ q, const uint16_t *__restrict__ gate,
+                                       int64_t q_ts, int64_t q_hs, kv8_math::StagedReader<uint16_t> kv,
+                                       int64_t Hq, int64_t Hk, int64_t T, int64_t pos0, float scale,
+                                       const int32_t *__restrict__ sel, const int32_t *__restrict__ nsel,
+                                       int64_t sel_ld, uint32_t *__restrict__ err, uint16_t *__restrict__ out) {
+    __shared__ __attribute__((aligned(16))) float sp[kWWaves][8][32];
+    __shared__ __attribute__((aligned(16))) uint16_t vt[kWWaves][kDW * kTLd];
+    __shared__ __attribute__((aligned(16))) uint16_t ps[1][16 * kTLd];
+    __shared__ float s_alpha[16];
+    __shared__ int32_t kpos[kKeyChunk];
+    __shared__ uint8_t kmask[kKeyChunk];  // bit 0 = t0, bit 1 = t1
+    __shared__ int32_t s_chunk_n, s_i0, s_i1, s_tail_done;
+
+    const int64_t kh = blockIdx.y;
+    const int64_t t0 = static_cast<int64_t>(blockIdx.z) * 2;
+    const int64_t t1 = t0 + 1;
+    const bool has_t1 = (t1 < T);
+    const int lane = (int)threadIdx.x & 31, w = (int)threadIdx.x >> 5, col = lane & 15, half = lane >> 4,
+              d_w = w * kDW;
+
+    const int tk_row = col >> 3;  // 0 for t0, 1 for t1
+    const int h_in_tk = col & 7;  // 0..7
+    const int64_t t_row = t0 + tk_row;
+    const bool row_live = (tk_row == 0) || has_t1;
+
+    wmma_f16x16 qf[kDW / 16];
+#pragma unroll
+    for (int i = 0; i < kDW / 16; ++i) {
+        uint4 a0 = make_uint4(0, 0, 0, 0), a1 = a0;
+        if (row_live) {
+            const uint16_t *qr = q + t_row * q_ts + (kh * 8 + h_in_tk) * q_hs + d_w + 16 * i;
+            a0 = *reinterpret_cast<const uint4 *>(qr);
+            a1 = *reinterpret_cast<const uint4 *>(qr + 8);
+        }
+        a0 = kv8_math::bf16_to_f16x8(a0);
+        a1 = kv8_math::bf16_to_f16x8(a1);
+        const wmma_u32x8 u = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        qf[i] = __builtin_bit_cast(wmma_f16x16, u);
+    }
+
+    auto flag = [&](int64_t tok, int64_t value) {
+        if (atomicCAS(err, 0u, 1u) == 0u) err[1] = (uint32_t)tok, err[2] = (uint32_t)value;
+    };
+    const int64_t pos_0 = pos0 + t0, pos_1 = pos0 + (has_t1 ? t1 : t0);
+    const int64_t tail_n0 = (pos_0 + 1) % kQsaTokens, tail0_0 = pos_0 + 1 - tail_n0, comp0 = (pos_0 + 1) / kQsaTokens;
+    const int64_t tail_n1 = has_t1 ? ((pos_1 + 1) % kQsaTokens) : 0, tail0_1 = pos_1 + 1 - tail_n1;
+    const int64_t comp1 = has_t1 ? ((pos_1 + 1) / kQsaTokens) : 0;
+    int64_t ns0 = nsel[t0];
+    if (ns0 < 0 || ns0 > sel_ld || ns0 > comp0) {
+        if (threadIdx.x == 0 && kh == 0) flag(t0, ns0);
+        ns0 = ns0 < 0 ? 0 : min(ns0, min(sel_ld, comp0));
+    }
+    int64_t ns1 = has_t1 ? nsel[t1] : 0;
+    if (has_t1 && (ns1 < 0 || ns1 > sel_ld || ns1 > comp1)) {
+        if (threadIdx.x == 0 && kh == 0) flag(t1, ns1);
+        ns1 = ns1 < 0 ? 0 : min(ns1, min(sel_ld, comp1));
+    }
+    const int32_t *sel0 = sel + t0 * sel_ld;
+    const int32_t *sel1 = has_t1 ? (sel + t1 * sel_ld) : nullptr;
+    const int32_t g032 = (int32_t)kv8_math::exact_from(pos_1);
+    const int32_t pos32 = (int32_t)pos_1;
+    const int64_t c0 = kh * kD + d_w;
+
+    float m[kEPW], l[kEPW];
+    wmma_f32x8 o[kDW / 16];
+#pragma unroll
+    for (int e = 0; e < kEPW; ++e) m[e] = -INFINITY, l[e] = 0.f;
+#pragma unroll
+    for (int j = 0; j < kDW / 16; ++j) o[j] = wmma_f32x8{};
+    uint16_t *vtw = vt[w], *ph = ps[0];
+
+    if (threadIdx.x == 0) {
+        s_i0 = 0;
+        s_i1 = 0;
+        s_tail_done = 0;
+    }
+    lds_barrier();
+
+    auto fill_merge = [&]() -> int {
+        if (threadIdx.x == 0) {
+            int i0 = s_i0, i1 = s_i1, cnt = 0;
+            while (cnt + 4 <= kKeyChunk && (i0 < (int)ns0 || i1 < (int)ns1)) {
+                int32_t b0 = (i0 < (int)ns0) ? sel0[i0] : 0x7fffffff;
+                int32_t b1 = (i1 < (int)ns1) ? sel1[i1] : 0x7fffffff;
+                int32_t b;
+                uint8_t msk;
+                if (b0 == b1) {
+                    b = b0;
+                    msk = 3u;
+                    ++i0;
+                    ++i1;
+                } else if (b0 < b1) {
+                    b = b0;
+                    msk = 1u;
+                    ++i0;
+                } else {
+                    b = b1;
+                    msk = 2u;
+                    ++i1;
+                }
+                if (b < 0 || ((msk & 1u) && b >= (int32_t)comp0) || ((msk & 2u) && b >= (int32_t)comp1)) {
+                    if (kh == 0) flag((msk & 1u) ? t0 : t1, b);
+                    b = (int32_t)(pos_0 / kQsaTokens);
+                }
+                const int32_t base = b * (int32_t)kQsaTokens;
+                kpos[cnt + 0] = base + 0;
+                kmask[cnt + 0] = msk;
+                kpos[cnt + 1] = base + 1;
+                kmask[cnt + 1] = msk;
+                kpos[cnt + 2] = base + 2;
+                kmask[cnt + 2] = msk;
+                kpos[cnt + 3] = base + 3;
+                kmask[cnt + 3] = msk;
+                cnt += 4;
+            }
+            if (i0 >= (int)ns0 && i1 >= (int)ns1 && !s_tail_done && cnt + 8 <= kKeyChunk) {
+                const int32_t t_min = (int32_t)(tail_n0 ? tail0_0 : tail0_1);
+                const int32_t t_max = (int32_t)(has_t1 ? pos_1 : pos_0);
+                for (int32_t p = t_min; p <= t_max && cnt < kKeyChunk; ++p) {
+                    uint8_t msk = 0u;
+                    if (tail_n0 && p >= (int32_t)tail0_0 && p <= (int32_t)pos_0) msk |= 1u;
+                    if (has_t1 && tail_n1 && p >= (int32_t)tail0_1 && p <= (int32_t)pos_1) msk |= 2u;
+                    if (msk) {
+                        kpos[cnt] = p;
+                        kmask[cnt] = msk;
+                        ++cnt;
+                    }
+                }
+                s_tail_done = 1;
+            }
+            s_i0 = i0;
+            s_i1 = i1;
+            s_chunk_n = cnt;
+        }
+        lds_barrier();
+        return s_chunk_n;
+    };
+
+    const int kp2 = lane % 8, grp = lane / 8;
+    constexpr int kKLoads = kDW / 8, kVLoads = kDW / 32;
+    uint4 kr[kKLoads], va_r[kVLoads], vb_r[kVLoads];
+
+    auto load_tile = [&](int32_t t0k, int32_t cn) {
+        const int32_t krow = (t0k + col < cn) ? kpos[t0k + col] : pos32;
+        const int32_t ka = t0k + 2 * kp2, kb2 = ka + 1;
+        if (__builtin_amdgcn_ballot_w32(t0k + col >= cn || krow >= g032) == 0u) {
+            const uint32_t rb = kv.row_bytes(), cb = (uint32_t)c0 * 2u;
+            const uint32_t ko = (uint32_t)krow * rb + cb;
+#pragma unroll
+            for (int i = 0; i < kKLoads; ++i) kr[i] = kv.ks_at(ko + 16u * (uint32_t)i);
+            const uint32_t vao = (uint32_t)kpos[ka < cn ? ka : (cn - 1)] * rb + cb + (uint32_t)grp * 16u;
+            const uint32_t vbo = (uint32_t)kpos[kb2 < cn ? kb2 : (cn - 1)] * rb + cb + (uint32_t)grp * 16u;
+#pragma unroll
+            for (int i = 0; i < kVLoads; ++i) {
+                va_r[i] = kv.vs_at(vao + 64u * (uint32_t)i);
+                vb_r[i] = kv.vs_at(vbo + 64u * (uint32_t)i);
+            }
+            return;
+        }
+#pragma unroll
+        for (int i = 0; i < kKLoads; ++i) kr[i] = kv.k16(krow, c0 + 8 * i, g032);
+        const int32_t ra = ka < cn ? kpos[ka] : -1, rb2 = kb2 < cn ? kpos[kb2] : -1;
+#pragma unroll
+        for (int i = 0; i < kVLoads; ++i) {
+            const int c = grp * 8 + 32 * i;
+            va_r[i] = ra >= 0 ? kv.v(ra, c0 + c, g032) : make_uint4(0, 0, 0, 0);
+            vb_r[i] = rb2 >= 0 ? kv.v(rb2, c0 + c, g032) : make_uint4(0, 0, 0, 0);
+        }
+    };
+
+    int cn = fill_merge();
+    while (cn > 0) {
+        load_tile(0, cn);
+        int next_cn = 0;
+        for (int32_t k0 = 0; k0 < cn; k0 += 16) {
+            const bool in_c = (k0 + col < cn);
+            const uint8_t m_key = in_c ? kmask[k0 + col] : 0u;
+            wmma_f32x8 s0 = {}, s1 = {};
+#pragma unroll
+            for (int d0 = 0; d0 < kDW; d0 += 32) {
+                const int i0 = d0 / 8;
+                const wmma_u32x8 bu0 = {kr[i0].x,     kr[i0].y,     kr[i0].z,     kr[i0].w,
+                                        kr[i0 + 1].x, kr[i0 + 1].y, kr[i0 + 1].z, kr[i0 + 1].w};
+                const wmma_u32x8 bu1 = {kr[i0 + 2].x, kr[i0 + 2].y, kr[i0 + 2].z, kr[i0 + 2].w,
+                                        kr[i0 + 3].x, kr[i0 + 3].y, kr[i0 + 3].z, kr[i0 + 3].w};
+                s0 = wmma_f16(qf[d0 / 16], __builtin_bit_cast(wmma_f16x16, bu0), s0);
+                s1 = wmma_f16(qf[d0 / 16 + 1], __builtin_bit_cast(wmma_f16x16, bu1), s1);
+            }
+#pragma unroll
+            for (int v = 0; v < 8; ++v) sp[w][v][lane] = s0[v] + s1[v];
+            {
+                uint32_t *vt32 = reinterpret_cast<uint32_t *>(vtw);
+#pragma unroll
+                for (int ci = 0; ci < kVLoads; ++ci) {
+                    const int c = grp * 8 + 32 * ci;
+                    const uint32_t aw[4] = {va_r[ci].x, va_r[ci].y, va_r[ci].z, va_r[ci].w};
+                    const uint32_t bw[4] = {vb_r[ci].x, vb_r[ci].y, vb_r[ci].z, vb_r[ci].w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        vt32[((c + 2 * i) * kTLd + 2 * kp2) / 2] = __builtin_amdgcn_perm(bw[i], aw[i], 0x05040100u);
+                        vt32[((c + 2 * i + 1) * kTLd + 2 * kp2) / 2] = __builtin_amdgcn_perm(bw[i], aw[i], 0x07060302u);
+                    }
+                }
+            }
+            const int32_t k1 = k0 + 16;
+            const bool last_in_chunk = (k1 >= cn);
+            if (!last_in_chunk) load_tile(k1, cn);
+            lds_barrier();
+#pragma unroll
+            for (int e = 0; e < kEPW; ++e) {
+                const int v = kEPW * w + e, r = 2 * v + half;
+                const bool valid = (r < 8) ? ((m_key & 1u) != 0u) : ((m_key & 2u) != 0u);
+                float sfull = sp[0][v][lane];
+#pragma unroll
+                for (int u = 1; u < kWWaves; ++u) sfull += sp[u][v][lane];
+                const float sv = valid ? sfull * scale : -INFINITY;
+                float mx = sv;
+                mx = fmaxf(mx, row_xor<1>(mx)), mx = fmaxf(mx, row_xor<2>(mx)), mx = fmaxf(mx, row_xor<4>(mx)),
+                mx = fmaxf(mx, row_xor<8>(mx));
+                const float m_new = fmaxf(m[e], mx);
+                float alpha = 1.f;
+                if (m_new != m[e]) alpha = (m[e] == -INFINITY) ? 0.f : expf(m[e] - m_new);
+                const float p = valid ? expf(sv - m_new) : 0.f;
+                float sum = p;
+                sum += row_xor<1>(sum), sum += row_xor<2>(sum), sum += row_xor<4>(sum), sum += row_xor<8>(sum);
+                l[e] = l[e] * alpha + sum;
+                m[e] = m_new;
+                const uint32_t hb = __float_as_uint(p);
+                ph[r * kTLd + col] = (uint16_t)((hb + 0x7fffu + ((hb >> 16) & 1u)) >> 16);
+                if (col == 0) s_alpha[r] = alpha;
+            }
+            lds_barrier();
+            float alpha[8];
+            bool moved = false;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) alpha[v] = s_alpha[2 * v + half], moved |= alpha[v] != 1.f;
+            if (__builtin_amdgcn_ballot_w32(moved) != 0u) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v)
+#pragma unroll
+                    for (int j = 0; j < kDW / 16; ++j) o[j][v] *= alpha[v];
+            }
+            const wmma_bf16x16 a_hi = wmma_load_rows(ph, kTLd);
+#pragma unroll
+            for (int j = 0; j < kDW / 16; ++j) {
+                const wmma_bf16x16 b = wmma_load_rows(vtw + j * 16 * kTLd, kTLd);
+                o[j] = wmma_bf16(a_hi, b, o[j]);
+            }
+            lds_barrier();
+            if (last_in_chunk) next_cn = fill_merge();
+        }
+        cn = next_cn;
+    }
+
+    lds_barrier();
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const int r = 2 * v + half;
+        if (v / kEPW == w && col == 0) s_alpha[r] = l[v % kEPW];
+    }
+    lds_barrier();
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const int r = 2 * v + half;
+        const int tk = r >> 3, hh = r & 7;
+        if (tk == 1 && !has_t1) continue;
+        const int64_t tr = t0 + tk;
+        const float L = s_alpha[r];
+#pragma unroll
+        for (int j = 0; j < kDW / 16; ++j) {
+            const int d = d_w + j * 16 + col;
+            const float g = bf16_bits_to_f32(gate[tr * q_ts + (kh * 8 + hh) * q_hs + d]);
+            const float val = (o[j][v] / L) * (1.0f / (1.0f + expf(-g)));
+            out[tr * Hq * kD + (kh * 8 + hh) * kD + d] = f32_to_bf16_bits(val);
+        }
+    }
+}
+
 void wmma_attention_launch(bool gather, const void *q, const void *gate, const KvArg &kv, const AttentionShape &s,
                            int64_t n, const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                            float *workspace, uint32_t *err, hipStream_t stream, AttnPrecision precision) {
@@ -1065,6 +1347,14 @@ void wmma_attention_launch(bool gather, const void *q, const void *gate, const K
     const bool defer = s.T <= kDeferKMaxTokens;
     with_reader<uint16_t, true>(kv, s.Hk * kD, [&](auto rd) {
         using R = decltype(rd);
+        if constexpr (R::kStaged) {
+            if (gather && splits == 1 && precision == AttnPrecision::Fast && s.T >= 32 && (s.Hq / s.Hk) == 8) {
+                const dim3 g2(1u, (unsigned)s.Hk, (unsigned)((s.T + 1) / 2));
+                attention_gathered_wmma_2tok_g8_kernel<<<g2, block, 0, stream>>>(
+                    qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, sel, nsel, sel_ld, err, ob);
+                return;
+            }
+        }
         auto partial = [&](auto one, auto def) {
             constexpr bool One = decltype(one)::value, Defer = decltype(def)::value;
             if (splits == 1) {

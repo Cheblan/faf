@@ -1187,4 +1187,121 @@ void qsa_topk(const float *scores, int64_t ld, int64_t T, int64_t pos0, int64_t 
     }
 }
 
+struct QsaScoresTopkBatchArg {
+    QsaScoresTopkRun r[kMaxQsaBatch];
+    int32_t row_off[kMaxQsaBatch];
+    int32_t qg_run[kMaxQsaBatch * 2];  // supports up to 2 q-groups (T <= 16) per run
+    int32_t qg_t0[kMaxQsaBatch * 2];
+};
+
+__global__ void __launch_bounds__(kThreads)
+    scores_batch_kernel(QsaScoresTopkBatchArg arg, int64_t q_ts, int64_t q_hs, int D, const uint16_t *__restrict__ bk,
+                        int64_t cap, float *__restrict__ scores, int64_t ld, int64_t page_stride) {
+    constexpr int QN = kScQ, kH = 4;
+    extern __shared__ float qs[];  // [QN][4][D]
+    const int ri = arg.qg_run[blockIdx.y];
+    const int64_t t0 = arg.qg_t0[blockIdx.y];
+    const QsaScoresTopkRun &run = arg.r[ri];
+    const int nq = (int)(run.T - t0 < QN ? run.T - t0 : QN);
+    const uint16_t *q = static_cast<const uint16_t *>(run.q);
+    for (int i = threadIdx.x; i < nq * kH * D; i += blockDim.x) {
+        const int tq = i / (kH * D), rr = i % (kH * D);
+        qs[i] = rm::bf16_bits_to_f32(q[(t0 + tq) * q_ts + (rr / D) * q_hs + rr % D]);
+    }
+    __syncthreads();
+    const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= ((int64_t)run.pos0 + t0 + nq) / kQsaBlock) return;
+    float acc[QN][kH];
+#pragma unroll
+    for (int tq = 0; tq < QN; ++tq)
+#pragma unroll
+        for (int h = 0; h < kH; ++h) acc[tq][h] = 0.f;
+    const int64_t bp = run.block_table ? (b & 63) : b;
+    const uint16_t *bk_p = run.block_table
+                               ? uniform_ptr_wave(reinterpret_cast<const uint16_t *>(
+                                     reinterpret_cast<const uint8_t *>(bk) +
+                                     (int64_t)run.block_table[b >> 6] * page_stride))
+                               : bk;
+    for (int c = 0; c < D / 8; ++c) {
+        float v[8];
+        load8(bk_p, ((int64_t)c * cap + bp) * 8, v);
+#pragma unroll
+        for (int tq = 0; tq < QN; ++tq)
+            if (tq < nq)
+#pragma unroll
+                for (int h = 0; h < kH; ++h)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[tq][h] = fmaf(qs[(tq * kH + h) * D + c * 8 + e], v[e], acc[tq][h]);
+    }
+    const float sqrt_d = sqrtf((float)D);
+    const int64_t rbase = arg.row_off[ri];
+#pragma unroll
+    for (int tq = 0; tq < QN; ++tq) {
+        if (tq >= nq || b >= ((int64_t)run.pos0 + t0 + tq + 1) / kQsaBlock) continue;
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < kH; ++h) s += fmaxf(acc[tq][h], 0.f);
+        scores[(rbase + t0 + tq) * ld + b] = s / sqrt_d;
+    }
+}
+
+__global__ void __launch_bounds__(kRowThreads)
+    topk_row_batch_kernel(QsaScoresTopkBatchArg arg, int n_runs, const float *scores, int64_t ld, int k) {
+    __shared__ uint32_t hist[kBins];
+    __shared__ int scan[kRowThreads];
+    __shared__ int s_wave[kRowWaves];
+    __shared__ uint32_t s_digit, s_above;
+    const int64_t gr = (int64_t)blockIdx.x;
+    int ri = 0;
+    while (ri + 1 < n_runs && gr >= arg.row_off[ri + 1]) ++ri;
+    const QsaScoresTopkRun &run = arg.r[ri];
+    const int64_t t = gr - arg.row_off[ri];
+    const int64_t n = ((int64_t)run.pos0 + t + 1) / kQsaBlock;
+    int32_t *out = run.sel + t * k;
+    if (n <= k) {
+        for (int64_t i = threadIdx.x; i < n; i += kRowThreads) out[i] = (int32_t)i;
+        if (threadIdx.x == 0) run.nsel[t] = (int32_t)n;
+        return;
+    }
+    row_select(RowSrc{scores + gr * ld}, n, k, out, run.nsel + t, hist, scan, s_wave, s_digit, s_above);
+}
+
+bool try_qsa_scores_topk_batch(const QsaScoresTopkRun *runs, int n_runs, int64_t q_ts, int64_t q_hs, int64_t H,
+                               int64_t D, const void *block_keys, int64_t cap_blocks, float *scores,
+                               size_t scores_cap_floats, int64_t k, Act act, hipStream_t stream, int64_t page_stride) {
+    if (n_runs <= 1 || n_runs > kMaxQsaBatch || act != Act::BF16 || H != 4 || D <= 0 || D > kMaxD || D % 8 != 0)
+        return false;
+    if (k < 1 || k > kMaxK || kMaxK >= (1 << (32 - kRowEqBits)) || !scores || !block_keys) return false;
+    QsaScoresTopkBatchArg arg{};
+    int64_t total_rows = 0, max_nb = 0;
+    int n_qg = 0;
+    for (int i = 0; i < n_runs; ++i) {
+        const QsaScoresTopkRun &r = runs[i];
+        if (!r.q || !r.sel || !r.nsel || r.T < 1 || r.T > 2 * kScQ || r.pos0 < 0) return false;
+        const int64_t nb = ((int64_t)r.pos0 + r.T) / kQsaBlock;
+        if (nb > kQsaTopkRowSmallMaxBlocks || nb >= (int64_t)kRowEqMask) return false;
+        if (n_qg + (r.T + kScQ - 1) / kScQ > kMaxQsaBatch * 2) return false;
+        arg.r[i] = r;
+        arg.row_off[i] = (int32_t)total_rows;
+        for (int t0 = 0; t0 < r.T; t0 += kScQ) {
+            arg.qg_run[n_qg] = i;
+            arg.qg_t0[n_qg] = t0;
+            ++n_qg;
+        }
+        total_rows += r.T;
+        if (nb > max_nb) max_nb = nb;
+    }
+    const int64_t ld = std::max<int64_t>(16, (max_nb + 15) & ~15LL);
+    if (max_nb == 0 || (size_t)total_rows * (size_t)ld > scores_cap_floats) return false;
+    const size_t lds = (size_t)kScQ * 4u * (size_t)D * sizeof(float);
+    if (lds > 64 * 1024) return false;
+    const dim3 grid_sc((unsigned)((max_nb + kThreads - 1) / kThreads), (unsigned)n_qg);
+    scores_batch_kernel<<<grid_sc, kThreads, lds, stream>>>(
+        arg, q_ts, q_hs, (int)D, static_cast<const uint16_t *>(block_keys), cap_blocks, scores, ld, page_stride);
+    FAF_HIP_CHECK_LAUNCH("qsa_scores_batch n=", n_runs, " rows=", total_rows, " nb=", max_nb);
+    topk_row_batch_kernel<<<(unsigned)total_rows, kRowThreads, 0, stream>>>(arg, n_runs, scores, ld, (int)k);
+    FAF_HIP_CHECK_LAUNCH("qsa_topk_row_batch n=", n_runs, " rows=", total_rows, " nb=", max_nb);
+    return true;
+}
+
 }  // namespace faf::kernels

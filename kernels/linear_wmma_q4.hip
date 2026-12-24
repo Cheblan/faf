@@ -12,4 +12,10 @@ void linear_q4_wmma_packed(const uint16_t *x_packed, const Q4DeviceView &w, void
                           out_act, stream);
 }
 
+bool try_linear_q4_wmma_gdn_prep(const void *x, const Q4DeviceView &w, void *gp_out, int64_t M, const GdnPrepEpi &epi,
+                                 hipStream_t stream) {
+    return try_linear_wmma_gdn_prep<4>("try_linear_q4_wmma_gdn_prep", x, {w.q, w.scale, w.minv, w.N, w.K, w.G, w.layout},
+                                       gp_out, M, epi, stream);
+}
+
 }  // namespace faf::kernels

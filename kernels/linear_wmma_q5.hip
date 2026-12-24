@@ -14,4 +14,11 @@ void linear_q5_wmma_packed(const uint16_t *x_packed, const Q5DeviceView &w, void
                           out_act, stream);
 }
 
+bool try_linear_q5_wmma_gdn_prep(const void *x, const Q5DeviceView &w, void *gp_out, int64_t M, const GdnPrepEpi &epi,
+                                 hipStream_t stream) {
+    if (w.K % 64 != 0) return false;
+    return try_linear_wmma_gdn_prep<5>("try_linear_q5_wmma_gdn_prep", x, {w.q, w.scale, w.minv, w.N, w.K, w.G, w.layout},
+                                       gp_out, M, epi, stream);
+}
+
 }  // namespace faf::kernels
