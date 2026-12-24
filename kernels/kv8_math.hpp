@@ -195,6 +195,20 @@ struct Kv8Reader {
         const uint32_t r = (uint32_t)row;
         return {vc + r * w, vp + r * nb};
     }
+    // The first value of an exact row (exact() reads one chunk of it).
+    __device__ inline const T *exact_row(const T *tail, const T *fresh, int64_t row) const {
+        return row < pos0 ? tail + (row - t0) * W : fresh + (row - pos0) * new_ts;
+    }
+    // krow / vrow of row r in the page (or flat store) that starts at ps, for a caller that has looked the page up.
+    __device__ inline Row krow_in(const uint8_t *ps, uint32_t r) const {
+        const uint32_t w = (uint32_t)W;
+        return {ps + r * w, reinterpret_cast<const uint32_t *>(ps + (uint32_t)cap * w) + r / (uint32_t)kKv8Group * w};
+    }
+    __device__ inline Row vrow_in(const uint8_t *ps, uint32_t r) const {
+        const uint32_t w = (uint32_t)W, c_u = (uint32_t)cap;
+        const uint8_t *vc_p = ps + c_u * w + (c_u / (uint32_t)kKv8Group) * w * 4;
+        return {vc_p + r * w, reinterpret_cast<const uint32_t *>(vc_p + c_u * w) + r * (w / (uint32_t)kKv8Block)};
+    }
     __device__ inline uint2 kcodes_at(const Row &x, int64_t col) const {
         return *reinterpret_cast<const uint2 *>(x.c + (uint32_t)col);
     }
