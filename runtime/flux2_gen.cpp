@@ -13,6 +13,8 @@
 #include "runtime/flux2_txt.hpp"  // kFlux2TxtMaxSeq (the conditioning-length cap)
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <sstream>
@@ -43,6 +45,21 @@ void init_noise_bf16(std::vector<uint16_t> &x, uint64_t seed) {
     std::mt19937_64 rng(seed);
     std::normal_distribution<float> dist(0.0f, 1.0f);
     for (auto &v : x) v = f32_to_bf16_bits(dist(rng));
+}
+
+// Parity debugging: STRIX_FLUX2_DBG=<dir> dumps intermediate device tensors (BF16 raw bits, one
+// file per tensor) for stage-by-stage comparison against the diffusers golden (the golden side's
+// hooks live in tools/gold_flux2_gen.py --dump-int; tools/cmp_flux2_dbg.py compares the two).
+// The dumps are blocking hipMemcpys on the caller's stream, so they see the forward's state.
+void flux2_dbg_dump(const std::string &dir, const std::string &name, const void *dev, size_t bytes,
+                    hipStream_t stream) {
+    std::vector<uint8_t> host(bytes);
+    STRIX_HIP_CHECK(hipMemcpy(host.data(), dev, bytes, hipMemcpyDeviceToHost), "flux2 dbg: readback", name.c_str());
+    const std::string path = dir + "/" + name;
+    FILE *f = std::fopen(path.c_str(), "wb");
+    STRIX_CHECK(f != nullptr, "flux2 dbg: cannot open", path.c_str());
+    std::fwrite(host.data(), 1, bytes, f);
+    std::fclose(f);
 }
 
 }  // namespace
@@ -129,18 +146,23 @@ Flux2Gen::Flux2Gen(const std::string &path, kernels::Act act) : path_(path), act
         l.norm_k = upload_wide(P + "attn.norm_k", dims_.head_dim);
     }
 
-    // The 4-axis rope frequencies, reordered for dit_norm_rope's 3 position inputs: the T axis sits
-    // at position 0 for every token (its 16 pairs are the identity), so it is dropped and its 16
-    // inv_freq entries zeroed; kernel axis 0/1/2 then carry the H/W/L axes (16 pairs each).
+    // The 4-axis rope frequencies in the reference's pair order [T | H | W | L]: Flux2PosEmbed
+    // cats the per-axis cos/sin in ids-column order (T, H, W, L; axes_dims_rope 32/32/32/32 -> 16
+    // pairs each), so the head's pair p rotates elements (2p, 2p+1) with the T freq for p < 16,
+    // H for 16 <= p < 32, W for 32 <= p < 48, L for p >= 48. The T axis sits at position 0 for
+    // every token, so its pairs are the identity - zero frequencies (pos-agnostic). dit_norm_rope
+    // takes 3 position axes over contiguous pair segments: axis0 = pairs [0, T+H) carries the
+    // T-identity pairs and the H pairs together, sharing pos3[0] = the H position (the identity
+    // pairs ignore it); axis1 = W, axis2 = L.
     std::vector<float> inv_freq(dims_.head_dim / 2, 0.0f);
     {
-        int64_t j = 0;
+        int64_t j = dims_.axes[0] / 2;  // the T axis: zero frequencies (identity rotation)
         for (int a = 1; a < 4; ++a) {
             const int64_t half = axes[a] / 2;
             for (int64_t i = 0; i < half; ++i)
                 inv_freq[j++] = std::pow(dims_.rope_theta, -2.0f * (float)i / (float)axes[a]);
         }
-        STRIX_CHECK(j == 3 * dims_.head_dim / 8, fn, ": inv_freq fill ", j, " of ", dims_.head_dim / 2);
+        STRIX_CHECK(j == dims_.head_dim / 2, fn, ": inv_freq fill ", j, " of ", dims_.head_dim / 2);
     }
     inv_freq_ = DeviceBuffer<float>::from_host(inv_freq, "flux2 dit inv_freq");
 
@@ -209,6 +231,8 @@ void Flux2Gen::forward(const Flux2GenStep &step, int64_t grid_h, int64_t grid_w,
                 ": null latents/noise_pred/txt_emb");
     STRIX_CHECK(P >= 1 && P <= kFlux2TxtMaxSeq, fn, ": txt_len ", P);
     STRIX_CHECK(grid_h >= 1 && grid_w >= 1, fn, ": grid ", grid_h, "x", grid_w);
+    const char *dbg_dir = std::getenv("STRIX_FLUX2_DBG");
+    const bool dbg = dbg_dir != nullptr && dbg_dir[0] != '\0';
 
     // ---- timestep: sigma -> the reference's bf16(t)/1000/*1000 chain -> the 256-wide sinusoid
     // (cos|sin, max_period 10000, downscale_freq_shift 0) -> the two bias-free linears -> temb;
@@ -237,10 +261,19 @@ void Flux2Gen::forward(const Flux2GenStep &step, int64_t grid_h, int64_t grid_w,
         kernels::linear_bf16w_wmma(scratch.temb2, mod_txt_w_, scratch.mod_txt, 1, 6 * H, H, act_, act_, stream);
         kernels::linear_bf16w_wmma(scratch.temb2, mod_single_w_, scratch.mod_single, 1, 3 * H, H, act_, act_, stream);
         kernels::linear_bf16w_wmma(scratch.temb2, no_w_, scratch.no_scale, 1, 2 * H, H, act_, act_, stream);
+        if (dbg) {
+            flux2_dbg_dump(dbg_dir, "sin_emb.bin", scratch.sin_emb, (size_t)dims_.t_dim * es, stream);
+            flux2_dbg_dump(dbg_dir, "temb.bin", scratch.temb2, (size_t)H * es, stream);  // silu(temb)
+            flux2_dbg_dump(dbg_dir, "mod_img.bin", scratch.mod_img, (size_t)6 * H * es, stream);
+            flux2_dbg_dump(dbg_dir, "mod_txt.bin", scratch.mod_txt, (size_t)6 * H * es, stream);
+            flux2_dbg_dump(dbg_dir, "mod_single.bin", scratch.mod_single, (size_t)3 * H * es, stream);
+            flux2_dbg_dump(dbg_dir, "no_scale.bin", scratch.no_scale, (size_t)2 * H * es, stream);
+        }
     }
 
     // ---- rope positions (host-built, uploaded): text rows (0, 0, l); image rows (h, w, 0).
-    // dit_norm_rope's kernel axes carry H/W/L (the T axis is dropped - see the constructor).
+    // dit_norm_rope's axes: pos3[0] drives the T-identity + H pairs (the constructor's inv_freq
+    // layout), pos3[1] the W pairs, pos3[2] the L pairs.
     {
         std::vector<int64_t> pos3((size_t)rows * 3);
         for (int64_t p = 0; p < P; ++p) pos3[p * 3 + 2] = p;
@@ -258,11 +291,16 @@ void Flux2Gen::forward(const Flux2GenStep &step, int64_t grid_h, int64_t grid_w,
     kernels::linear_bf16w_wmma(step.txt_emb, ctx_w_, scratch.x, P, H, dims_.joint_dim, act_, act_, stream);
     kernels::linear_bf16w_wmma(step.latents, x_in_w_, (uint8_t *)scratch.x + (size_t)P * H * es, l_img, H, dims_.in_ch,
                                act_, act_, stream);
+    if (dbg) flux2_dbg_dump(dbg_dir, "x_emb.bin", scratch.x, (size_t)rows * H * es, stream);
 
     const uint8_t *mod_img = (const uint8_t *)scratch.mod_img;
     const uint8_t *mod_txt = (const uint8_t *)scratch.mod_txt;
     const uint8_t *mod_single = (const uint8_t *)scratch.mod_single;
     const uint8_t *no_scale = (const uint8_t *)scratch.no_scale;
+    // dit_norm_rope segment boundaries over the 64 pairs: axis0 = T-identity + H, axis1 = W,
+    // axis2 = L (the constructor's inv_freq layout; the T pairs are pos-agnostic at zero freq).
+    const int64_t rope_a0 = (dims_.axes[0] + dims_.axes[1]) / 2;
+    const int64_t rope_a1 = dims_.axes[2] / 2;
 
     // ---- the double blocks: per-stream LN + adaLN (shift_msa/scale_msa), per-stream qkv
     // (add_qkv for txt), per-stream QK-norm + rope, FULL joint attention, to_add_out (txt) /
@@ -276,33 +314,40 @@ void Flux2Gen::forward(const Flux2GenStep &step, int64_t grid_h, int64_t grid_w,
                                stream);
         kernels::flux2_modulate(scratch.ln, (const uint16_t *)mod_txt, (const uint16_t *)(mod_txt + H * es),
                                 (const uint16_t *)mod_img, (const uint16_t *)(mod_img + H * es), scratch.ln, P, rows, H, act_, stream);
+        if (dbg && b == 0) flux2_dbg_dump(dbg_dir, "b0_ln_msa.bin", scratch.ln, (size_t)rows * H * es, stream);
         kernels::linear_bf16w_wmma(scratch.ln, l.add_qkv, scratch.qkv, P, 3 * H, H, act_, act_, stream);
         kernels::linear_bf16w_wmma((const uint8_t *)scratch.ln + (size_t)P * H * es, l.qkv,
                                    (uint8_t *)scratch.qkv + (size_t)P * 3 * H * es, l_img, 3 * H, H, act_, act_,
                                    stream);
+        if (dbg && b == 0) flux2_dbg_dump(dbg_dir, "b0_qkv_pre.bin", scratch.qkv, (size_t)rows * 3 * H * es, stream);
         kernels::dit_norm_rope(scratch.qkv, l.norm_added_q, scratch.qkv, P, heads, hd, dims_.eps, scratch.pos3,
-                               inv_freq_.get(), 16, 16, 3 * H, 3 * H, act_, stream);
+                               inv_freq_.get(), rope_a0, rope_a1, 3 * H, 3 * H, act_, stream);
         kernels::dit_norm_rope((const uint8_t *)scratch.qkv + (size_t)P * 3 * H * es, l.norm_q,
                                (uint8_t *)scratch.qkv + (size_t)P * 3 * H * es, l_img, heads, hd, dims_.eps,
-                               scratch.pos3, inv_freq_.get(), 16, 16, 3 * H, 3 * H, act_, stream);
+                               scratch.pos3 + P * 3, inv_freq_.get(), rope_a0, rope_a1, 3 * H, 3 * H, act_, stream);
         kernels::dit_norm_rope(qkv + H * es, l.norm_added_k, (uint8_t *)qkv + H * es, P, heads, hd, dims_.eps,
-                               scratch.pos3, inv_freq_.get(), 16, 16, 3 * H, 3 * H, act_, stream);
+                               scratch.pos3, inv_freq_.get(), rope_a0, rope_a1, 3 * H, 3 * H, act_, stream);
         kernels::dit_norm_rope(qkv + (size_t)P * 3 * H * es + H * es, l.norm_k,
                                (uint8_t *)qkv + (size_t)P * 3 * H * es + H * es, l_img, heads, hd, dims_.eps,
-                               scratch.pos3, inv_freq_.get(), 16, 16, 3 * H, 3 * H, act_, stream);
+                               scratch.pos3 + P * 3, inv_freq_.get(), rope_a0, rope_a1, 3 * H, 3 * H, act_, stream);
+        if (dbg && b == 0) flux2_dbg_dump(dbg_dir, "b0_qkv_rope.bin", scratch.qkv, (size_t)rows * 3 * H * es, stream);
 
         kernels::pixtral_vision_attn_split(scratch.qkv, qkv + H * es, qkv + 2 * H * es, scratch.attn, rows, rows,
                                            heads, hd, 3 * H, 3 * H, 3 * H, H, false, act_, stream);
+        if (dbg && b == 0) flux2_dbg_dump(dbg_dir, "b0_attn.bin", scratch.attn, (size_t)rows * H * es, stream);
         kernels::linear_bf16w_wmma(scratch.attn, l.to_add_out, scratch.proj, P, H, H, act_, act_, stream);
         kernels::linear_bf16w_wmma((const uint8_t *)scratch.attn + (size_t)P * H * es, l.to_out,
                                    (uint8_t *)scratch.proj + (size_t)P * H * es, l_img, H, H, act_, act_, stream);
+        if (dbg && b == 0) flux2_dbg_dump(dbg_dir, "b0_proj_msa.bin", scratch.proj, (size_t)rows * H * es, stream);
         kernels::flux2_gate_residual(scratch.x, scratch.proj, (const uint16_t *)(mod_txt + 2 * H * es), (const uint16_t *)(mod_img + 2 * H * es), scratch.x, P, rows, H, act_, stream);
+        if (dbg && b == 0) flux2_dbg_dump(dbg_dir, "b0_x_msa.bin", scratch.x, (size_t)rows * H * es, stream);
 
         kernels::layernorm_f32(scratch.x, ln_ones_.get(), ln_zeros_.get(), scratch.ln, rows, H, dims_.eps, act_, act_,
                                stream);
         kernels::flux2_modulate(scratch.ln, (const uint16_t *)(mod_txt + 3 * H * es),
                                 (const uint16_t *)(mod_txt + 4 * H * es), (const uint16_t *)(mod_img + 3 * H * es),
                                 (const uint16_t *)(mod_img + 4 * H * es), scratch.ln, P, rows, H, act_, stream);
+        if (dbg && b == 0) flux2_dbg_dump(dbg_dir, "b0_ln_mlp.bin", scratch.ln, (size_t)rows * H * es, stream);
         kernels::linear_bf16w_wmma(scratch.ln, l.ffc_in, scratch.gu, P, 2 * inter, H, act_, act_, stream);
         kernels::linear_bf16w_wmma((const uint8_t *)scratch.ln + (size_t)P * H * es, l.ff_in,
                                    (uint8_t *)scratch.gu + (size_t)P * 2 * inter * es, l_img, 2 * inter, H, act_,
@@ -313,7 +358,10 @@ void Flux2Gen::forward(const Flux2GenStep &step, int64_t grid_h, int64_t grid_w,
         kernels::linear_bf16w_wmma(scratch.h, l.ffc_out, scratch.proj, P, H, inter, act_, act_, stream);
         kernels::linear_bf16w_wmma((const uint8_t *)scratch.h + (size_t)P * inter * es, l.ff_out,
                                    (uint8_t *)scratch.proj + (size_t)P * H * es, l_img, H, inter, act_, act_, stream);
+        if (dbg && b == 0) flux2_dbg_dump(dbg_dir, "b0_proj_ff.bin", scratch.proj, (size_t)rows * H * es, stream);
         kernels::flux2_gate_residual(scratch.x, scratch.proj, (const uint16_t *)(mod_txt + 5 * H * es), (const uint16_t *)(mod_img + 5 * H * es), scratch.x, P, rows, H, act_, stream);
+        if (dbg)
+            flux2_dbg_dump(dbg_dir, "x_dbl" + std::to_string(b) + ".bin", scratch.x, (size_t)rows * H * es, stream);
     }
 
     // ---- the single blocks: one shared LN + adaLN over the joint stream, the fused qkv+mlp
@@ -330,9 +378,9 @@ void Flux2Gen::forward(const Flux2GenStep &step, int64_t grid_h, int64_t grid_w,
                                 (const uint16_t *)mod_single, (const uint16_t *)(mod_single + H * es), scratch.ln, 0, rows, H, act_, stream);
         kernels::linear_bf16w_wmma(scratch.ln, l.qkv_mlp, scratch.qkvm, rows, qts, H, act_, act_, stream);
         kernels::dit_norm_rope(scratch.qkvm, l.norm_q, scratch.qkvm, rows, heads, hd, dims_.eps, scratch.pos3,
-                               inv_freq_.get(), 16, 16, qts, qts, act_, stream);
+                               inv_freq_.get(), rope_a0, rope_a1, qts, qts, act_, stream);
         kernels::dit_norm_rope(qkvm + H * es, l.norm_k, (uint8_t *)qkvm + H * es, rows, heads, hd, dims_.eps,
-                               scratch.pos3, inv_freq_.get(), 16, 16, qts, qts, act_, stream);
+                               scratch.pos3, inv_freq_.get(), rope_a0, rope_a1, qts, qts, act_, stream);
         kernels::pixtral_vision_attn_split(scratch.qkvm, qkvm + H * es, qkvm + 2 * H * es, scratch.cat, rows, rows,
                                            heads, hd, qts, qts, qts, H + inter, false, act_, stream);
         kernels::swiglu_strided(qkvm + 3 * H * es, qts, (uint8_t *)scratch.cat + (size_t)H * es, H + inter, rows, inter,
@@ -340,6 +388,8 @@ void Flux2Gen::forward(const Flux2GenStep &step, int64_t grid_h, int64_t grid_w,
         kernels::linear_bf16w_wmma(scratch.cat, l.to_out, scratch.proj, rows, H, H + inter, act_, act_, stream);
         kernels::flux2_gate_residual(scratch.x, scratch.proj, (const uint16_t *)(mod_single + 2 * H * es),
                                      (const uint16_t *)(mod_single + 2 * H * es), scratch.x, 0, rows, H, act_, stream);
+        if (dbg)
+            flux2_dbg_dump(dbg_dir, "x_sgl" + std::to_string(b) + ".bin", scratch.x, (size_t)rows * H * es, stream);
     }
 
     // ---- out: norm_out (LN -> (1+scale)*x + shift, scale first per AdaLayerNormContinuous's
@@ -349,6 +399,7 @@ void Flux2Gen::forward(const Flux2GenStep &step, int64_t grid_h, int64_t grid_w,
     kernels::flux2_modulate(scratch.ln, (const uint16_t *)(no_scale + H * es), (const uint16_t *)no_scale,
                             (const uint16_t *)(no_scale + H * es), (const uint16_t *)no_scale, scratch.ln, 0, l_img,
                             H, act_, stream);
+    if (dbg) flux2_dbg_dump(dbg_dir, "ln_out.bin", scratch.ln, (size_t)l_img * H * es, stream);
     kernels::linear_bf16w_wmma(scratch.ln, po_w_, step.noise_pred, l_img, dims_.in_ch, H, act_, act_, stream);
 }
 

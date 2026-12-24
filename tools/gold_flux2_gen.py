@@ -101,6 +101,29 @@ def load_bn_stats(model_dir):
     return mean, torch.sqrt(var + 1e-4)
 
 
+def register_int_hooks(model, store):
+    """Capture the engine-comparable intermediates (same names/shapes as the engine's
+    STRIX_FLUX2_DBG dumps in runtime/flux2_gen.cpp) for tools/cmp_flux2_dbg.py."""
+
+    def mk(name, transform=None):
+        def hook(mod, inp, out):
+            store[name] = transform(out) if transform else out
+        return hook
+
+    model.time_guidance_embed.register_forward_hook(mk("temb"))  # raw temb; engine dumps silu(temb)
+    for nm in ("double_stream_modulation_img", "double_stream_modulation_txt", "single_stream_modulation",
+               "norm_out"):
+        getattr(model, nm).register_forward_hook(mk(nm))
+    model.context_embedder.register_forward_hook(mk("ctx_emb"))
+    model.x_embedder.register_forward_hook(mk("x_emb_raw"))
+
+    for i, blk in enumerate(model.transformer_blocks):
+        # the block returns (encoder_hidden_states, hidden_states) -> joint [txt | img] rows
+        blk.register_forward_hook(mk(f"x_dbl{i}", lambda o: torch.cat([o[0], o[1]], dim=1)))
+    for i, blk in enumerate(model.single_transformer_blocks):
+        blk.register_forward_hook(mk(f"x_sgl{i}"))
+
+
 # ---------------- dit mode: the transformer-only golden ----------------
 
 def run_dit(args):
@@ -139,6 +162,9 @@ def run_dit(args):
     txt_ids = torch.cartesian_prod(t0, t0, t0, torch.arange(txt_len)).unsqueeze(0)
 
     latents = packed0  # (1, N, 128)
+    store = {}
+    if args.dump_int:
+        register_int_hooks(model, store)
     with torch.no_grad():
         for i, t in enumerate(sched.timesteps):
             timestep = t.expand(latents.shape[0]).to(latents.dtype)
@@ -166,6 +192,25 @@ def run_dit(args):
                                   std.view(1, -1, 1, 1).numpy())
     write_f32(os.path.join(args.out, "lat_final_dn.f32"), dn)
     print(f"dumped lat_final(.bin/.f32) + lat_final_dn.f32 {dn.shape} -> {args.out}")
+
+    if args.dump_int:
+        os.makedirs(args.dump_int, exist_ok=True)
+        # x_emb: the engine's joint stream right after the embedders = [ctx_emb | x_emb] rows.
+        write_bf16(os.path.join(args.dump_int, "x_emb.bin"),
+                   torch.cat([store["ctx_emb"], store["x_emb_raw"]], dim=1)[0].float().numpy())
+        write_bf16(os.path.join(args.dump_int, "temb.bin"), store["temb"][0].float().numpy())
+        write_bf16(os.path.join(args.dump_int, "mod_img.bin"),
+                   store["double_stream_modulation_img"][0].float().numpy())
+        write_bf16(os.path.join(args.dump_int, "mod_txt.bin"),
+                   store["double_stream_modulation_txt"][0].float().numpy())
+        write_bf16(os.path.join(args.dump_int, "mod_single.bin"),
+                   store["single_stream_modulation"][0].float().numpy())
+        write_bf16(os.path.join(args.dump_int, "ln_out.bin"), store["norm_out"][0].float().numpy())
+        for i in range(len(model.transformer_blocks)):
+            write_bf16(os.path.join(args.dump_int, f"x_dbl{i}.bin"), store[f"x_dbl{i}"][0].float().numpy())
+        for i in range(len(model.single_transformer_blocks)):
+            write_bf16(os.path.join(args.dump_int, f"x_sgl{i}.bin"), store[f"x_sgl{i}"][0].float().numpy())
+        print(f"intermediates dumped -> {args.dump_int} ({len(os.listdir(args.dump_int))} files)")
 
 
 # ---------------- compare mode ----------------
@@ -237,6 +282,7 @@ def main():
     d.add_argument("--height", type=int, default=256)
     d.add_argument("--width", type=int, default=256)
     d.add_argument("--steps", type=int, default=4)
+    d.add_argument("--dump-int", default="", help="dir for the engine-comparable intermediate dumps")
     c = sub.add_parser("compare")
     c.add_argument("--golden", required=True)
     c.add_argument("--engine", required=True)

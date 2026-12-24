@@ -10,9 +10,11 @@
 //     conditioning (the [n, 3*4096] row-major embedding), x_embedder [128 -> 4096] on the packed
 //     noisy latents (row = h2*W2 + w2, bn-normalized - the VAE's patchified layout);
 //   - 4-axis RoPE (32,32,32,32, theta 2000) over ids (T, H, W, L): text tokens (0,0,0,l), image
-//     tokens (0,h,w,0). The T axis sits at 0 for every token, so its 16 frequency pairs are the
-//     identity rotation - the engine drops them and feeds dit_norm_rope a0=a1=16 with
-//     inv_freq = [H freqs | W freqs | L freqs | 0], pos3 = (H, W, L) per row;
+//     tokens (0,h,w,0). The pair order is the reference's [T | H | W | L] (Flux2PosEmbed cats the
+//     axes in ids order); the T axis sits at 0 for every token, so its 16 pairs are the identity
+//     (zero frequencies). The engine feeds dit_norm_rope a0 = T+H pairs, a1 = W pairs with
+//     inv_freq = [0 x16 (T) | H | W | L] - axis0 carries the identity + H pairs sharing
+//     pos3[0] = the H position; axis1 = W, axis2 = L; pos3 = (H, W, L) per row;
 //   - the timestep enters as t/1000 (sigma); the model re-multiplies by 1000 through two bf16
 //     roundings (emulated bit-for-bit), then the 256-wide sinusoid (cos|sin, max_period 10000,
 //     downscale_freq_shift 0) -> two bias-free linears -> temb; silu(temb) feeds every modulation
