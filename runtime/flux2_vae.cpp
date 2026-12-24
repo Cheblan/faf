@@ -264,15 +264,15 @@ void Flux2Vae::conv1x1(const void *x, int64_t rows, int64_t Cin, int64_t Cout, c
     kernels::vision_linear_bias(x, weight(wname), weight(bname), out, rows, Cout, Cin, act_, stream);
 }
 
-void Flux2Vae::gn(const void *x, const std::string &wname, const std::string &bname, void *out, int64_t rows,
-                  int64_t C, hipStream_t stream) const {
-    kernels::vae_groupnorm(x, norm_p(wname), norm_p(bname), out, rows, C, kNormGroups, kGroupNormEps, stream);
+void Flux2Vae::gn(const void *x, const std::string &wname, const std::string &bname, void *out, float *stats,
+                  int64_t rows, int64_t C, hipStream_t stream) const {
+    kernels::vae_groupnorm(x, norm_p(wname), norm_p(bname), out, stats, rows, C, kNormGroups, kGroupNormEps, stream);
 }
 
 void Flux2Vae::silu(void *x, int64_t n, hipStream_t stream) const { kernels::act_silu(x, n, act_, stream); }
 
 void Flux2Vae::resnet(const void *x, int64_t H, int64_t W, int64_t Cin, int64_t Cout, const std::string &prefix,
-                      void *out, hipStream_t stream) const {
+                      void *out, float *stats, hipStream_t stream) const {
     const int64_t rows = H * W;
     // Shortcut: a 1x1 conv only when the block changes width (conv_shortcut exists iff in != out).
     DeviceBuffer<uint16_t> hbuf;
@@ -285,12 +285,12 @@ void Flux2Vae::resnet(const void *x, int64_t H, int64_t W, int64_t Cin, int64_t 
     }
     // norm1 -> silu -> conv1
     DeviceBuffer<uint16_t> t1((size_t)rows * Cin, "flux2 vae t1");
-    gn(x, prefix + "norm1.weight", prefix + "norm1.bias", t1.get(), rows, Cin, stream);
+    gn(x, prefix + "norm1.weight", prefix + "norm1.bias", t1.get(), stats, rows, Cin, stream);
     silu(t1.get(), rows * Cin, stream);
     DeviceBuffer<uint16_t> c1((size_t)rows * Cout, "flux2 vae c1");
     conv3x3(t1.get(), H, W, Cin, Cout, prefix + "conv1.weight", prefix + "conv1.bias", c1.get(), stream);
-    // norm2 -> silu -> conv2 (in-place on c1)
-    gn(c1.get(), prefix + "norm2.weight", prefix + "norm2.bias", c1.get(), rows, Cout, stream);
+    // norm2 -> silu -> conv2 (in-place on c1: the GN stats passes only read, the apply pass is elementwise)
+    gn(c1.get(), prefix + "norm2.weight", prefix + "norm2.bias", c1.get(), stats, rows, Cout, stream);
     silu(c1.get(), rows * Cout, stream);
     DeviceBuffer<uint16_t> c2((size_t)rows * Cout, "flux2 vae c2");
     conv3x3(c1.get(), H, W, Cout, Cout, prefix + "conv2.weight", prefix + "conv2.bias", c2.get(), stream);
@@ -298,10 +298,10 @@ void Flux2Vae::resnet(const void *x, int64_t H, int64_t W, int64_t Cin, int64_t 
 }
 
 void Flux2Vae::attention(const void *x, int64_t H, int64_t W, int64_t C, const std::string &prefix, void *out,
-                         hipStream_t stream) const {
+                         float *stats, hipStream_t stream) const {
     const int64_t rows = H * W;
     DeviceBuffer<uint16_t> t((size_t)rows * C, "flux2 vae attn gn");
-    gn(x, prefix + "group_norm.weight", prefix + "group_norm.bias", t.get(), rows, C, stream);
+    gn(x, prefix + "group_norm.weight", prefix + "group_norm.bias", t.get(), stats, rows, C, stream);
     DeviceBuffer<uint16_t> qkv((size_t)rows * 3 * C, "flux2 vae qkv");
     conv1x1(t.get(), rows, C, 3 * C, prefix + "to_qkv.weight", prefix + "to_qkv.bias", qkv.get(), stream);
     DeviceBuffer<uint16_t> attn((size_t)rows * C, "flux2 vae attn out");
@@ -317,6 +317,8 @@ void Flux2Vae::encode(const void *img, int64_t H, int64_t W, void *out_z, hipStr
     const char *fn = "Flux2Vae::encode";
     STRIX_CHECK(img != nullptr && out_z != nullptr, fn, ": null pointer");
     STRIX_CHECK(H >= 8 && W >= 8 && H % 8 == 0 && W % 8 == 0, fn, ": H=", H, " W=", W, " (multiples of 8)");
+    // GroupNorm scratch (mean | rstd, 2*kNormGroups FP32), one per forward call; the kernel layer owns nothing.
+    DeviceBuffer<float> gn_stats((size_t)2 * kNormGroups, "flux2 vae gn stats");
 
     // conv_in (3x3, 3 -> 128; K = 27 -> the padded unfold).
     DeviceBuffer<uint16_t> x((size_t)H * W * dims_.down_c[0], "flux2 vae enc x");
@@ -329,9 +331,9 @@ void Flux2Vae::encode(const void *img, int64_t H, int64_t W, void *out_z, hipStr
         const std::string p = "encoder.down_blocks." + std::to_string(i) + ".";
         DeviceBuffer<uint16_t> y((size_t)Hc * Wc * dims_.down_c[i], "flux2 vae enc r0");
         resnet(x.get(), Hc, Wc, i == 0 ? dims_.down_c[0] : dims_.down_c[i - 1], dims_.down_c[i], p + "resnets.0.",
-               y.get(), stream);
+               y.get(), gn_stats.get(), stream);
         DeviceBuffer<uint16_t> z((size_t)Hc * Wc * dims_.down_c[i], "flux2 vae enc r1");
-        resnet(y.get(), Hc, Wc, dims_.down_c[i], dims_.down_c[i], p + "resnets.1.", z.get(), stream);
+        resnet(y.get(), Hc, Wc, dims_.down_c[i], dims_.down_c[i], p + "resnets.1.", z.get(), gn_stats.get(), stream);
         if (i < 3) {
             DeviceBuffer<uint16_t> d((size_t)((Hc - 2) / 2 + 1) * ((Wc - 2) / 2 + 1) * dims_.down_c[i],
                                      "flux2 vae enc ds");
@@ -348,17 +350,19 @@ void Flux2Vae::encode(const void *img, int64_t H, int64_t W, void *out_z, hipStr
     // mid_block: resnet0 -> attention -> resnet1 (base channels).
     {
         DeviceBuffer<uint16_t> y((size_t)Hc * Wc * dims_.base, "flux2 vae enc mid0");
-        resnet(x.get(), Hc, Wc, dims_.base, dims_.base, "encoder.mid_block.resnets.0.", y.get(), stream);
+        resnet(x.get(), Hc, Wc, dims_.base, dims_.base, "encoder.mid_block.resnets.0.", y.get(), gn_stats.get(),
+               stream);
         x = std::move(y);
     }
     {
         DeviceBuffer<uint16_t> y((size_t)Hc * Wc * dims_.base, "flux2 vae enc midattn");
-        attention(x.get(), Hc, Wc, dims_.base, "encoder.mid_block.attentions.0.", y.get(), stream);
+        attention(x.get(), Hc, Wc, dims_.base, "encoder.mid_block.attentions.0.", y.get(), gn_stats.get(), stream);
         x = std::move(y);
     }
     {
         DeviceBuffer<uint16_t> y((size_t)Hc * Wc * dims_.base, "flux2 vae enc mid1");
-        resnet(x.get(), Hc, Wc, dims_.base, dims_.base, "encoder.mid_block.resnets.1.", y.get(), stream);
+        resnet(x.get(), Hc, Wc, dims_.base, dims_.base, "encoder.mid_block.resnets.1.", y.get(), gn_stats.get(),
+               stream);
         x = std::move(y);
     }
 
@@ -366,8 +370,8 @@ void Flux2Vae::encode(const void *img, int64_t H, int64_t W, void *out_z, hipStr
     const int64_t rows_lat = Hc * Wc;
     {
         DeviceBuffer<uint16_t> y((size_t)rows_lat * dims_.base, "flux2 vae enc normout");
-        gn(x.get(), "encoder.conv_norm_out.weight", "encoder.conv_norm_out.bias", y.get(), rows_lat, dims_.base,
-           stream);
+        gn(x.get(), "encoder.conv_norm_out.weight", "encoder.conv_norm_out.bias", y.get(), gn_stats.get(), rows_lat,
+           dims_.base, stream);
         x = std::move(y);
     }
     silu(x.get(), rows_lat * dims_.base, stream);
@@ -390,6 +394,8 @@ void Flux2Vae::decode(const void *z, int64_t H_lat, int64_t W_lat, void *out, hi
     STRIX_CHECK(z != nullptr && out != nullptr, fn, ": null pointer");
     STRIX_CHECK(H_lat >= 1 && W_lat >= 1, fn, ": H_lat=", H_lat, " W_lat=", W_lat);
     const int64_t rows0 = H_lat * W_lat;
+    // GroupNorm scratch (mean | rstd), one per forward call (see encode).
+    DeviceBuffer<float> gn_stats((size_t)2 * kNormGroups, "flux2 vae gn stats");
 
     // post_quant_conv (1x1, z_dim -> z_dim).
     DeviceBuffer<uint16_t> x((size_t)rows0 * dims_.z_dim, "flux2 vae dec x");
@@ -404,17 +410,19 @@ void Flux2Vae::decode(const void *z, int64_t H_lat, int64_t W_lat, void *out, hi
     // mid_block: resnet0 -> attention -> resnet1.
     {
         DeviceBuffer<uint16_t> y((size_t)rows0 * dims_.base, "flux2 vae dec mid0");
-        resnet(x.get(), H, W, dims_.base, dims_.base, "decoder.mid_block.resnets.0.", y.get(), stream);
+        resnet(x.get(), H, W, dims_.base, dims_.base, "decoder.mid_block.resnets.0.", y.get(), gn_stats.get(),
+               stream);
         x = std::move(y);
     }
     {
         DeviceBuffer<uint16_t> y((size_t)rows0 * dims_.base, "flux2 vae dec midattn");
-        attention(x.get(), H, W, dims_.base, "decoder.mid_block.attentions.0.", y.get(), stream);
+        attention(x.get(), H, W, dims_.base, "decoder.mid_block.attentions.0.", y.get(), gn_stats.get(), stream);
         x = std::move(y);
     }
     {
         DeviceBuffer<uint16_t> y((size_t)rows0 * dims_.base, "flux2 vae dec mid1");
-        resnet(x.get(), H, W, dims_.base, dims_.base, "decoder.mid_block.resnets.1.", y.get(), stream);
+        resnet(x.get(), H, W, dims_.base, dims_.base, "decoder.mid_block.resnets.1.", y.get(), gn_stats.get(),
+               stream);
         x = std::move(y);
     }
 
@@ -424,11 +432,11 @@ void Flux2Vae::decode(const void *z, int64_t H_lat, int64_t W_lat, void *out, hi
         const int64_t rows = H * W;
         const int64_t in_c = (i == 0) ? dims_.base : dims_.up_c[i - 1];
         DeviceBuffer<uint16_t> y1((size_t)rows * dims_.up_c[i], "flux2 vae dec u0");
-        resnet(x.get(), H, W, in_c, dims_.up_c[i], p + "resnets.0.", y1.get(), stream);
+        resnet(x.get(), H, W, in_c, dims_.up_c[i], p + "resnets.0.", y1.get(), gn_stats.get(), stream);
         DeviceBuffer<uint16_t> y2((size_t)rows * dims_.up_c[i], "flux2 vae dec u1");
-        resnet(y1.get(), H, W, dims_.up_c[i], dims_.up_c[i], p + "resnets.1.", y2.get(), stream);
+        resnet(y1.get(), H, W, dims_.up_c[i], dims_.up_c[i], p + "resnets.1.", y2.get(), gn_stats.get(), stream);
         DeviceBuffer<uint16_t> y3((size_t)rows * dims_.up_c[i], "flux2 vae dec u2");
-        resnet(y2.get(), H, W, dims_.up_c[i], dims_.up_c[i], p + "resnets.2.", y3.get(), stream);
+        resnet(y2.get(), H, W, dims_.up_c[i], dims_.up_c[i], p + "resnets.2.", y3.get(), gn_stats.get(), stream);
         if (i < 3) {
             // Upsample2D: nearest 2x (dup_up3d mode 0) then the 3x3 resample conv.
             DeviceBuffer<uint16_t> up((size_t)(4 * rows) * dims_.up_c[i], "flux2 vae dec up");
@@ -449,8 +457,8 @@ void Flux2Vae::decode(const void *z, int64_t H_lat, int64_t W_lat, void *out, hi
     const int64_t rows = H * W;
     {
         DeviceBuffer<uint16_t> y((size_t)rows * dims_.up_c[3], "flux2 vae dec normout");
-        gn(x.get(), "decoder.conv_norm_out.weight", "decoder.conv_norm_out.bias", y.get(), rows, dims_.up_c[3],
-           stream);
+        gn(x.get(), "decoder.conv_norm_out.weight", "decoder.conv_norm_out.bias", y.get(), gn_stats.get(), rows,
+           dims_.up_c[3], stream);
         x = std::move(y);
     }
     silu(x.get(), rows * dims_.up_c[3], stream);

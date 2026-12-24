@@ -41,7 +41,9 @@
 //
 // Feature maps are channels-last: a [H, W, C] map is the row-major matrix [H*W, C] (row = h*W + w), so a
 // conv is im2col -> vision_linear_bias (WMMA GEMM, bias on the FP32 accumulator) exactly as in
-// runtime/qwen_image_vae.cpp; the GroupNorm replaces that VAE's RMSNorm (kernels/vae: vae_groupnorm).
+// runtime/qwen_image_vae.cpp. The norm is a TRUE GroupNorm (diffusers nn.GroupNorm: per group, stats span
+// the group's channels AND all spatial rows - kernels/vae: vae_groupnorm), NOT the Qwen VAE's per-position
+// channel RMSNorm; a per-row GroupNorm is a different function and diverges from the golden by O(1).
 // The encoder's conv_in has K = 3*9 = 27 (not a multiple of 16): im2col_3x3_ks zero-pads the unfold to
 // K = 32 against a load-time zero-padded copy of the weight.
 //
@@ -133,13 +135,15 @@ private:
                     const std::string &bname, void *out, hipStream_t stream) const;     // Downsample2D
     void conv1x1(const void *x, int64_t rows, int64_t Cin, int64_t Cout, const std::string &wname,
                  const std::string &bname, void *out, hipStream_t stream) const;
-    void gn(const void *x, const std::string &wname, const std::string &bname, void *out, int64_t rows, int64_t C,
-            hipStream_t stream) const;
+    // gn/resnet/attention take `stats`: a caller-owned FP32 scratch [2*kNormGroups] (mean | rstd) for the
+    // GroupNorm kernel - one per encode/decode call (the kernel layer allocates nothing).
+    void gn(const void *x, const std::string &wname, const std::string &bname, void *out, float *stats, int64_t rows,
+            int64_t C, hipStream_t stream) const;
     void silu(void *x, int64_t n, hipStream_t stream) const;
     void resnet(const void *x, int64_t H, int64_t W, int64_t Cin, int64_t Cout, const std::string &prefix, void *out,
-                hipStream_t stream) const;
+                float *stats, hipStream_t stream) const;
     void attention(const void *x, int64_t H, int64_t W, int64_t C, const std::string &prefix, void *out,
-                   hipStream_t stream) const;
+                   float *stats, hipStream_t stream) const;
 
     // --- load helpers ---
     float *upload_wide(const uint16_t *dev_bits, int64_t n, const std::string &name);

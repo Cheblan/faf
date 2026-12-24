@@ -22,6 +22,17 @@
 //   parity_flux2_vae <vae.faf> dit_encode  <img.bin> <H> <W> <out.bin>
 //   parity_flux2_vae <vae.faf> dit_decode  <tok.bin> <H_tok> <W_tok> <out.bin>
 //   parity_flux2_vae <vae.faf> roundtrip   <img.bin> <H> <W> <z.bin> <out.bin>
+//   parity_flux2_vae <vae.faf> dump <dir> encode <img.bin> <H> <W>
+//   parity_flux2_vae <vae.faf> dump <dir> decode <z.bin> <H_lat> <W_lat>
+//
+// 'dump <dir> ...' records every intermediate activation of the forward (channels-last fp32 bins,
+// <dir>/<stage>.bin) at each major stage - conv_in, each down/up-block resnet + sampler, the mid
+// resnets/attention, both conv_norm_outs, conv_out, quant_conv, mode - so tools/ref_flux2_vae.py
+// --stages can compare them stage-for-stage against diffusers forward hooks and print the first
+// stage whose max|diff| exceeds the threshold. Stage names: e_conv_in, e_db{i}_r{0,1}, e_db{i}_ds,
+// e_mid_r0, e_mid_attn, e_mid_r1, e_norm_out, e_conv_out, e_quant, e_mode (encode); d_pqc,
+// d_conv_in, d_mid_r0, d_mid_attn, d_mid_r1, d_ub{i}_r{0,1,2}, d_ub{i}_up, d_ub{i}_rs, d_norm_out,
+// d_conv_out (decode; d_ub{i}_up = the nearest-2x step alone, d_ub{i}_rs = after the resample conv).
 
 #include "common/check.hpp"
 #include "formats/faf.hpp"
@@ -35,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -98,7 +110,14 @@ public:
     const std::vector<double> &bn_mean() const { return bn_mean_; }
     const std::vector<double> &bn_sd() const { return bn_sd_; }
 
+    // --- stage dump (debug): record every intermediate activation the forward computes ---
+    void set_dump(bool on) { dump_on_ = on; }
+    const std::map<std::string, std::vector<float>> &dumps() const { return dumps_; }
+
 private:
+    void rec(const std::string &name, const std::vector<float> &v) const {
+        if (dump_on_) dumps_[name] = v;
+    }
     // --- stages (mirror runtime/flux2_vae.cpp; fp32, channels-last) ---
     void conv3x3(const std::vector<float> &x, int64_t H, int64_t W, int64_t Cin, int64_t Cout,
                  const std::string &wn, const std::string &bn, std::vector<float> &out) const;
@@ -120,6 +139,8 @@ private:
     std::vector<double> bn_mean_, bn_sd_;
     int64_t z_dim_ = 32, enc_z_ = 64, base_ = 512;
     std::array<int64_t, 4> down_c_ = {128, 256, 512, 512}, up_c_ = {512, 512, 256, 128};
+    mutable bool dump_on_ = false;
+    mutable std::map<std::string, std::vector<float>> dumps_;
     static constexpr int64_t kGroups = 32;
     static constexpr double kGnEps = 1e-6;
     static constexpr double kBnEps = 1e-4;  // batch_norm_eps (vae/config.json)
@@ -281,26 +302,40 @@ void CpuVae::conv3x3_s2(const std::vector<float> &x, int64_t H, int64_t W, int64
     }
 }
 
+// True GroupNorm (diffusers nn.GroupNorm): per group, the mean/var (biased) span the group's cg = C/G
+// channels AND all `rows` spatial positions - NOT per position. Two-pass stats (mean, then centered sum
+// of squares) in fp64; the golden's fp32 Welford agrees to ~1e-7. The old per-(row, group) reduction
+// was the structural bug: a per-position GN is a different function and diverged from the golden by
+// O(1) at every stage while staying internally self-consistent. out may alias x (the stats are read
+// from x only, before any write).
 void CpuVae::groupnorm(const std::vector<float> &x, const std::string &wn, const std::string &bn,
                        std::vector<float> &out, int64_t rows, int64_t C) const {
-    out.assign(x.begin(), x.end());  // in-place semantics like the runtime kernel
     const int64_t G = kGroups, cg = C / G;
     STRIX_CHECK(C % G == 0, "parity: C=", C, " groups=", G);
     const std::vector<float> &gw = t(wn), &gb = t(bn);
+    std::vector<double> mean((size_t)G), rstd((size_t)G);
     #pragma omp parallel for schedule(static)
-    for (int64_t r = 0; r < rows; ++r)
-        for (int64_t g = 0; g < G; ++g) {
-            float *row = out.data() + (size_t)r * C + g * cg;
-            float mean = 0.f;
-            for (int64_t j = 0; j < cg; ++j) mean += row[j];
-            mean /= (float)cg;
-            float var = 0.f;
+    for (int64_t g = 0; g < G; ++g) {
+        double sum = 0.0;
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t j = 0; j < cg; ++j) sum += x[(size_t)r * C + g * cg + j];
+        const double m = sum / (double)(rows * cg);
+        mean[(size_t)g] = m;
+        double var = 0.0;
+        for (int64_t r = 0; r < rows; ++r)
             for (int64_t j = 0; j < cg; ++j) {
-                const float d = row[j] - mean;
+                const double d = (double)x[(size_t)r * C + g * cg + j] - m;
                 var += d * d;
             }
-            const float rstd = 1.0f / std::sqrt(var / (float)cg + kGnEps);
-            for (int64_t j = 0; j < cg; ++j) row[j] = (row[j] - mean) * rstd * gw[g * cg + j] + gb[g * cg + j];
+        rstd[(size_t)g] = 1.0 / std::sqrt(var / (double)(rows * cg) + kGnEps);
+    }
+    out.assign((size_t)rows * C, 0.f);
+    #pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t c = 0; c < C; ++c) {
+            const int64_t g = c / cg;
+            out[(size_t)r * C + c] = (float)(((double)x[(size_t)r * C + c] - mean[(size_t)g]) * rstd[(size_t)g] *
+                                             (double)gw[(size_t)c] + (double)gb[(size_t)c]);
         }
 }
 
@@ -324,10 +359,11 @@ void CpuVae::resnet(const std::vector<float> &x, int64_t H, int64_t W, int64_t C
     silu(t1);
     std::vector<float> c1;
     conv3x3(t1, H, W, Cin, Cout, prefix + "conv1.weight", prefix + "conv1.bias", c1);
-    groupnorm(c1, prefix + "norm2.weight", prefix + "norm2.bias", c1, rows, Cout);
-    silu(c1);
+    std::vector<float> t2;
+    groupnorm(c1, prefix + "norm2.weight", prefix + "norm2.bias", t2, rows, Cout);
+    silu(t2);
     std::vector<float> c2;
-    conv3x3(c1, H, W, Cout, Cout, prefix + "conv2.weight", prefix + "conv2.bias", c2);
+    conv3x3(t2, H, W, Cout, Cout, prefix + "conv2.weight", prefix + "conv2.bias", c2);
     out.assign((size_t)rows * Cout, 0.f);
     #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < out.size(); ++i) out[i] = c2[i] + (*hp)[i];
@@ -385,16 +421,20 @@ void CpuVae::encode(const std::vector<float> &img, int64_t H, int64_t W, std::ve
     const int64_t Z = z_dim_, EZ = enc_z_;
     std::vector<float> x;
     conv3x3(img, H, W, 3, down_c_[0], "encoder.conv_in.weight", "encoder.conv_in.bias", x);
+    rec("e_conv_in", x);
     int64_t Hc = H, Wc = W;
     for (int64_t i = 0; i < 4; ++i) {
         const std::string p = "encoder.down_blocks." + std::to_string(i) + ".";
         std::vector<float> y;
         resnet(x, Hc, Wc, i == 0 ? down_c_[0] : down_c_[i - 1], down_c_[i], p + "resnets.0.", y);
+        rec("e_db" + std::to_string(i) + "_r0", y);
         std::vector<float> z;
         resnet(y, Hc, Wc, down_c_[i], down_c_[i], p + "resnets.1.", z);
+        rec("e_db" + std::to_string(i) + "_r1", z);
         if (i < 3) {
             conv3x3_s2(z, Hc, Wc, down_c_[i], down_c_[i], p + "downsamplers.0.conv.weight",
                        p + "downsamplers.0.conv.bias", x);
+            rec("e_db" + std::to_string(i) + "_ds", x);
             Hc = (Hc - 2) / 2 + 1;
             Wc = (Wc - 2) / 2 + 1;
         } else {
@@ -403,46 +443,61 @@ void CpuVae::encode(const std::vector<float> &img, int64_t H, int64_t W, std::ve
     }
     std::vector<float> y;
     resnet(x, Hc, Wc, base_, base_, "encoder.mid_block.resnets.0.", y);
+    rec("e_mid_r0", y);
     x = std::move(y);
     attention(x, Hc, Wc, base_, "encoder.mid_block.attentions.0.", y);
+    rec("e_mid_attn", y);
     x = std::move(y);
     resnet(x, Hc, Wc, base_, base_, "encoder.mid_block.resnets.1.", y);
+    rec("e_mid_r1", y);
     x = std::move(y);
     const int64_t rows_lat = Hc * Wc;
     groupnorm(x, "encoder.conv_norm_out.weight", "encoder.conv_norm_out.bias", y, rows_lat, base_);
     x = std::move(y);
+    rec("e_norm_out", x);  // the GN output, before SiLU (conv_act is a separate diffusers module)
     silu(x);
     conv3x3(x, Hc, Wc, base_, EZ, "encoder.conv_out.weight", "encoder.conv_out.bias", y);
     x = std::move(y);
+    rec("e_conv_out", x);
     conv1x1(x, rows_lat, EZ, EZ, "quant_conv.weight", "quant_conv.bias", y);
+    rec("e_quant", y);
     // mode() = the mean = the first Z of the 2*Z quant_conv channels.
     out_z.assign((size_t)rows_lat * Z, 0.f);
     for (int64_t r = 0; r < rows_lat; ++r)
         for (int64_t c = 0; c < Z; ++c) out_z[r * Z + c] = y[r * EZ + c];
+    rec("e_mode", out_z);
 }
 
 void CpuVae::decode(const std::vector<float> &z, int64_t H_lat, int64_t W_lat, std::vector<float> &out) const {
     const int64_t rows0 = H_lat * W_lat;
     std::vector<float> x, y;
     conv1x1(z, rows0, z_dim_, z_dim_, "post_quant_conv.weight", "post_quant_conv.bias", x);
+    rec("d_pqc", x);
     conv3x3(x, H_lat, W_lat, z_dim_, base_, "decoder.conv_in.weight", "decoder.conv_in.bias", y);
     int64_t H = H_lat, W = W_lat;
     x = std::move(y);
+    rec("d_conv_in", x);
     resnet(x, H, W, base_, base_, "decoder.mid_block.resnets.0.", y);
+    rec("d_mid_r0", y);
     x = std::move(y);
     attention(x, H, W, base_, "decoder.mid_block.attentions.0.", y);
+    rec("d_mid_attn", y);
     x = std::move(y);
     resnet(x, H, W, base_, base_, "decoder.mid_block.resnets.1.", y);
+    rec("d_mid_r1", y);
     x = std::move(y);
     for (int64_t i = 0; i < 4; ++i) {
         const std::string p = "decoder.up_blocks." + std::to_string(i) + ".";
         const int64_t rows = H * W;
         const int64_t in_c = (i == 0) ? base_ : up_c_[i - 1];
         resnet(x, H, W, in_c, up_c_[i], p + "resnets.0.", y);
+        rec("d_ub" + std::to_string(i) + "_r0", y);
         std::vector<float> y2;
         resnet(y, H, W, up_c_[i], up_c_[i], p + "resnets.1.", y2);
+        rec("d_ub" + std::to_string(i) + "_r1", y2);
         std::vector<float> y3;
         resnet(y2, H, W, up_c_[i], up_c_[i], p + "resnets.2.", y3);
+        rec("d_ub" + std::to_string(i) + "_r2", y3);
         if (i < 3) {
             // Upsample2D: nearest 2x then the 3x3 resample conv.
             std::vector<float> up((size_t)4 * rows * up_c_[i]);
@@ -453,8 +508,10 @@ void CpuVae::decode(const std::vector<float> &z, int64_t H_lat, int64_t W_lat, s
                             for (int64_t c = 0; c < up_c_[i]; ++c)
                                 up[((2 * h + a) * 2 * W + (2 * w + b)) * up_c_[i] + c] =
                                     y3[(h * W + w) * up_c_[i] + c];
+            rec("d_ub" + std::to_string(i) + "_up", up);  // the nearest-2x step alone (no diffusers hook)
             conv3x3(up, 2 * H, 2 * W, up_c_[i], up_c_[i], p + "upsamplers.0.conv.weight",
                     p + "upsamplers.0.conv.bias", x);
+            rec("d_ub" + std::to_string(i) + "_rs", x);
             H *= 2;
             W *= 2;
         } else {
@@ -464,8 +521,10 @@ void CpuVae::decode(const std::vector<float> &z, int64_t H_lat, int64_t W_lat, s
     const int64_t rows = H * W;
     groupnorm(x, "decoder.conv_norm_out.weight", "decoder.conv_norm_out.bias", y, rows, up_c_[3]);
     x = std::move(y);
+    rec("d_norm_out", x);  // the GN output, before SiLU
     silu(x);
     conv3x3(x, H, W, up_c_[3], 3, "decoder.conv_out.weight", "decoder.conv_out.bias", out);
+    rec("d_conv_out", out);
 }
 
 void CpuVae::encode_dit(const std::vector<float> &img, int64_t H, int64_t W, std::vector<float> &out_tok) const {
@@ -509,9 +568,11 @@ void CpuVae::decode_dit(const std::vector<float> &tok, int64_t H_tok, int64_t W_
 int main(int argc, char **argv) {
     try {
         STRIX_CHECK(argc >= 3,
-                    "usage: parity_flux2_vae <vae.faf> <info|decode|encode|dit_encode|dit_decode|roundtrip> ...",
+                    "usage: parity_flux2_vae <vae.faf> "
+                    "<info|decode|encode|dit_encode|dit_decode|roundtrip|dump> ...",
                     "(decode <z.bin> <H_lat> <W_lat> <out.bin>; encode/dit_encode/dit_decode <in.bin> <H> <W> "
-                    "<out.bin>; roundtrip <img.bin> <H> <W> <z.bin> <out.bin>)");
+                    "<out.bin>; roundtrip <img.bin> <H> <W> <z.bin> <out.bin>; dump <dir> <encode|decode> "
+                    "<in.bin> <H> <W>)");
         const std::string faf = argv[1];
         const std::string mode = argv[2];
         CpuVae vae;
@@ -522,6 +583,41 @@ int main(int argc, char **argv) {
                         vae.bn_mean()[3]);
             std::printf("bn_sd[0..3]:   %.6g %.6g %.6g %.6g\n", vae.bn_sd()[0], vae.bn_sd()[1], vae.bn_sd()[2],
                         vae.bn_sd()[3]);
+            return 0;
+        }
+        if (mode == "dump") {
+            // dump <dir> <encode|decode> <in.bin> <H> <W>: run the forward with stage recording on and
+            // write every intermediate activation to <dir>/<stage>.bin (channels-last fp32).
+            STRIX_CHECK(argc == 8, "dump: expected <dir> <encode|decode> <in.bin> <H> <W>");
+            const std::string dir = argv[3];
+            const std::string side = argv[4];
+            std::filesystem::create_directories(dir);
+            vae.set_dump(true);
+            const auto t_dump = std::chrono::steady_clock::now();
+            if (side == "encode") {
+                const int64_t H = std::atoll(argv[6]), W = std::atoll(argv[7]);
+                const std::vector<float> img = read_bin(argv[5]);
+                STRIX_CHECK((int64_t)img.size() == H * W * 3, "dump encode: img.bin has ", img.size(),
+                            " floats, expected ", H * W * 3);
+                std::vector<float> z;
+                vae.encode(img, H, W, z);
+            } else if (side == "decode") {
+                const int64_t H = std::atoll(argv[6]), W = std::atoll(argv[7]);
+                const std::vector<float> z = read_bin(argv[5]);
+                STRIX_CHECK((int64_t)z.size() == H * W * Z, "dump decode: z.bin has ", z.size(), " floats, expected ",
+                            H * W * Z);
+                std::vector<float> out;
+                vae.decode(z, H, W, out);
+            } else {
+                STRIX_CHECK(false, "dump: side must be encode|decode, got '", side, "'");
+            }
+            for (const auto &kv : vae.dumps()) {
+                const std::string p = dir + "/" + kv.first + ".bin";
+                write_bin(p, kv.second);
+                std::printf("dump: %s (%zu floats)\n", p.c_str(), kv.second.size());
+            }
+            std::printf("dump %s: %zu stages in %.1f s\n", side.c_str(), vae.dumps().size(),
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dump).count());
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
