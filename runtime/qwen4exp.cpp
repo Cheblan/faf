@@ -2201,6 +2201,9 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     // After broken_ = true: a mismatching span (rows != T) takes the session down cleanly instead of leaving
     // a half-consumed history.
     try {
+    // Pre-allocate paged K/V before mutating mRoPE history or launching kernels so a
+    // recoverable KvPoolExhaustedError leaves the session and sibling slots intact.
+    for (Run &r : runs) ensure_rows(*r.sq, r.p + r.Tr);
     for (Run &r : runs) {
         Qwen4ExpSeqState &sq = *r.sq;
         if (!sq.pending3.empty()) {
@@ -2229,8 +2232,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             if (next.kind == ContKind::kUniform || next.kind == ContKind::kEndOrImage)  // its rows are all scalar
                 sq.rope_delta = next.exact[0] - (sq.pos + r.Tr);
         }
-        // Paged K/V for this run's rows (a multi-run forward skips prepare_positions below).
-        ensure_rows(sq, r.p + r.Tr);
+        // Paged K/V rows were ensured above before mutating mRoPE history.
         sync_block_table(sq, stream_);
         // The batch's last prepared span is what the kernels get (mk_block_ / mk_jobs_): a single run is today's
         // call; a multi-run forward is scalar-only (checked above) and needs no uploads at all.
@@ -3130,6 +3132,9 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     for (Run &r : runs) r.sq->pos += r.Tr, r.sq->verify_carry = 0;  // the run's rows consumed its carried token
     for (Run &r : runs) r.sq->mtp_chain_step = -1;
     return logits;
+    } catch (const runtime::KvPoolExhaustedError &) {
+        vprof.cancel();
+        throw;
     } catch (...) {
         vprof.cancel();
         broken_ = true;

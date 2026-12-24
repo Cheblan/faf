@@ -3,6 +3,7 @@
 // and no waiter left asleep.
 
 #include "common/check.hpp"
+#include "common/kv_pool_error.hpp"
 #include "serve/seq_backend.hpp"
 #include "tools/test_support.hpp"
 
@@ -855,6 +856,82 @@ void test_logit_masks_slice_row() {
     std::printf("  [PASS] test_logit_masks_slice_row\n");
 }
 
+void test_kv_pool_exhausted_does_not_poison_siblings() {
+    struct ExhaustBackend : FakeBackend {
+        bool throw_kv_on_verify = false;
+        std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool, int64_t) override {
+            if (throw_kv_on_verify) {
+                broken = true;
+                throw runtime::KvPoolExhaustedError("KV pool exhausted in verify_batch");
+            }
+            return std::vector<LogitRows>(runs.size());
+        }
+    };
+
+    ExhaustBackend be;
+    GpuArbiter arb(be);
+    SeqBackend s0(arb, 0), s1(arb, 1), s2(arb, 2);
+
+    // 1. Recoverable KvPoolExhaustedError in run() must NOT poison sibling slots even if backend reports failed().
+    bool caught = false;
+    try {
+        arb.run(0, GpuArbiter::Kind::Prefill, [&] {
+            be.broken = true;
+            throw runtime::KvPoolExhaustedError("KV pool exhausted in prefill");
+        }, 256);
+    } catch (const runtime::KvPoolExhaustedError &) {
+        caught = true;
+    }
+    FAF_CHECK(caught, "expected KvPoolExhaustedError from run()");
+    FAF_CHECK(!arb.stale(0) && !arb.stale(1) && !arb.stale(2),
+              "KvPoolExhaustedError in run() poisoned slots");
+    bool s1_ran = false;
+    arb.run(1, GpuArbiter::Kind::Call, [&] { s1_ran = true; });
+    FAF_CHECK(s1_ran, "sibling slot 1 did not run after slot 0 KvPoolExhaustedError");
+
+    // 2. Recoverable KvPoolExhaustedError in run_concurrent() must NOT poison sibling slots.
+    be.broken = false;
+    caught = false;
+    try {
+        arb.run_concurrent(0, false, [&] {
+            be.broken = true;
+            throw runtime::KvPoolExhaustedError("KV pool exhausted in run_concurrent");
+        });
+    } catch (const runtime::KvPoolExhaustedError &) {
+        caught = true;
+    }
+    FAF_CHECK(caught, "expected KvPoolExhaustedError from run_concurrent()");
+    FAF_CHECK(!arb.stale(1) && !arb.stale(2), "KvPoolExhaustedError in run_concurrent() poisoned sibling slots");
+
+    // 3. Recoverable KvPoolExhaustedError in verify_batch() must propagate to the member without poisoning siblings.
+    be.broken = false;
+    be.throw_kv_on_verify = true;
+    caught = false;
+    try {
+        (void)s0.forward_verify_rows({1, 2}, 2, false, 0, nullptr);
+    } catch (const runtime::KvPoolExhaustedError &) {
+        caught = true;
+    }
+    FAF_CHECK(caught, "expected KvPoolExhaustedError from verify_batch()");
+    FAF_CHECK(!arb.stale(1) && !arb.stale(2), "KvPoolExhaustedError in verify_batch() poisoned sibling slots");
+
+    // 4. A real fatal error with backend failed() MUST still poison sibling slots.
+    be.throw_kv_on_verify = false;
+    be.broken = false;
+    caught = false;
+    try {
+        arb.run(0, GpuArbiter::Kind::Call, [&] {
+            be.broken = true;
+            throw std::runtime_error("fatal GPU fault");
+        });
+    } catch (const std::runtime_error &) {
+        caught = true;
+    }
+    FAF_CHECK(caught, "expected runtime_error from fatal run()");
+    FAF_CHECK(arb.stale(1) && arb.stale(2), "fatal error failed to poison sibling slots");
+    std::printf("  [PASS] test_kv_pool_exhausted_does_not_poison_siblings\n");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -883,6 +960,7 @@ int main(int argc, char **argv) {
         {"staggered_verifies_coalesce", test_staggered_verifies_coalesce},
         {"fallback_row_serialized", test_fallback_row_serialized},
         {"logit_masks_slice_row", test_logit_masks_slice_row},
+        {"kv_pool_exhausted_does_not_poison_siblings", test_kv_pool_exhausted_does_not_poison_siblings},
     };
     for (const auto &[name, test] : tests) {
         if (argc > 1 && name != argv[1]) continue;
