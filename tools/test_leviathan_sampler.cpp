@@ -1306,6 +1306,44 @@ int main() {
                   "borderline p0=0.9655 covered when v[1]-cutoff > margin");
         std::printf("%-28s ok\n", "cand_guard_covered top_p");
     }
+    // shortlist_covers with exact may_ban list (Mistral 5 top_k=0, min_p=0.005 fast path).
+    {
+        SamplingParams sp{0.6, 0, 1.0, 0};
+        sp.min_p = 0.005;
+        Sampler s(sp, 1000);
+        constexpr int64_t kCap = 128;
+        std::vector<float> v(kCap, 0.0f);
+        std::vector<int32_t> id(kCap);
+        for (int64_t i = 0; i < kCap; ++i) id[(size_t)i] = (int32_t)(10 + i);
+        // Confident peak: v[0]=28, v[1]=20, v[2]=17, v[3]=13 -> cut(v0)=24.82, cut(v3)=9.82.
+        // With preview_cutoff=10, margin=2 (u_out=12): v[3] fails (9.82 <= 12), v[0] passes (24.82 > 12).
+        v[0] = 28.0f; v[1] = 20.0f; v[2] = 17.0f; v[3] = 13.0f;
+        const std::vector<int32_t> ban_none{};
+        const std::vector<int32_t> ban_other{500};
+        const std::vector<int32_t> ban_top0{10};
+        const std::vector<int32_t> ban_top3{10, 11, 12};
+        FAF_CHECK(!s.shortlist_covers(v.data(), id.data(), kCap, 10.0f, 2.0f),
+                  "legacy shortlist_covers (nullptr may_ban) must keep kBanGuard=3");
+        FAF_CHECK(s.shortlist_covers(v.data(), id.data(), kCap, 10.0f, 2.0f, &ban_none),
+                  "may_ban empty should use v[0]=28");
+        FAF_CHECK(s.shortlist_covers(v.data(), id.data(), kCap, 10.0f, 2.0f, &ban_other),
+                  "may_ban excluding top token should use v[0]=28");
+        FAF_CHECK(s.shortlist_covers(v.data(), id.data(), kCap, 10.0f, 2.0f, &ban_top0),
+                  "may_ban containing v[0] should fall back to v[1]=20 (cut=16.82 > 12)");
+        FAF_CHECK(!s.shortlist_covers(v.data(), id.data(), kCap, 10.0f, 2.0f, &ban_top3),
+                  "may_ban containing top-3 must use v[3]=13 (cut=9.82 <= 12)");
+        // Free shortlist_covers matches Sampler::shortlist_covers.
+        FAF_CHECK(faf::shortlist_covers(sp, v.data(), id.data(), kCap, 1000, 10.0f, 2.0f, &ban_other),
+                  "free shortlist_covers may_ban should pass");
+        FAF_CHECK(!faf::shortlist_covers(sp, v.data(), id.data(), kCap, 1000, 10.0f, 2.0f, &ban_top3),
+                  "free shortlist_covers may_ban top-3 should fail");
+        // NaN inside shortlist still rejected.
+        std::vector<float> v_nan = v;
+        v_nan[5] = std::numeric_limits<float>::quiet_NaN();
+        FAF_CHECK(!s.shortlist_covers(v_nan.data(), id.data(), kCap, 10.0f, 2.0f, &ban_none),
+                  "may_ban fast path must reject NaN");
+        std::printf("%-28s ok\n", "shortlist_covers may_ban");
+    }
     std::printf("test_leviathan_sampler: all pass\n");
     return 0;
 }

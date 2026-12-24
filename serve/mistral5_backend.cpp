@@ -67,7 +67,8 @@ void Mistral5Backend::prepare_candidates(int64_t n_valid, const LogitMasks *mask
 }
 
 bool Mistral5Backend::shortlist_rows(const SamplingParams &p, int64_t at, int64_t rows, int64_t n_valid,
-                                     LogitRows &out, const Sampler *sampler) const {
+                                     LogitRows &out, const Sampler *sampler,
+                                     const std::vector<int32_t> *may_ban) const {
     const auto &c = session_->candidates();
     if (c.sl_cap == 0) return false;  // the forward took the full-row head (masks, bias, FP32)
     const int64_t cap = c.sl_cap;
@@ -98,9 +99,9 @@ bool Mistral5Backend::shortlist_rows(const SamplingParams &p, int64_t at, int64_
         const bool ok =
             (c.nan[static_cast<size_t>(src)] == 0) &&
             (sampler ? sampler->shortlist_covers(out.cand_v.data() + r * cap, out.cand_id.data() + r * cap, cap,
-                                                 preview_cutoff, preview_margin)
+                                                 preview_cutoff, preview_margin, may_ban)
                      : shortlist_covers(p, out.cand_v.data() + r * cap, out.cand_id.data() + r * cap, cap, n_valid,
-                                        preview_cutoff, preview_margin));
+                                        preview_cutoff, preview_margin, may_ban));
         if (!ok) {
             gs.rows_uncovered.fetch_add(1, std::memory_order_relaxed);
             out.row_uncovered[static_cast<size_t>(r)] = 1;
@@ -173,7 +174,8 @@ LogitRows Mistral5Backend::shortlist_or_full(const LogitMasks &masks, int64_t at
                                              std::vector<float> &full) {
     const SamplingParams &p = *masks.shortlist;
     LogitRows l;
-    const bool all_ok = shortlist_rows(p, at, rows, n_valid, l, masks.shortlist_sampler);
+    const bool all_ok =
+        shortlist_rows(p, at, rows, n_valid, l, masks.shortlist_sampler, masks.shortlist_may_ban.get());
     if (l.cands > 0) {
         if (all_ok) {
             if (shortlist_audit_on()) {
