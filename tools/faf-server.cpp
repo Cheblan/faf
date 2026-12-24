@@ -962,6 +962,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.qwen4_think_close = (cfg.chat_template == ChatTemplate::Qwen4);
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
+    eng_opts.prefix_index = settings.on("prefix-index");
     eng_opts.degraded = degraded;
     slog(LogLevel::Info, "startup: think-block / tool-call guard %s, text guard %s, literal tags %s%s, think close before a call %s",
          think_end_guard ? "on" : "off", text_end_guard ? "on" : "off", literal_tags ? "on" : "off",
@@ -1354,6 +1355,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     eng_opts.think_close_on_call = false;  // Mistral 5 can rehearse [TOOL_CALLS] inside [THINK] before closing [/THINK]
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
+    eng_opts.prefix_index = settings.on("prefix-index");
     eng_opts.cache = cache.get();
     eng_opts.degraded = degraded;
     if (!capture_dir.empty()) {

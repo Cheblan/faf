@@ -879,6 +879,8 @@ public:
         int64_t prefill_yield_batches = 2;
         // Use Qwen4's newline-free </think> close tokens (kThinkingStopQwen4 / kThinkCloseBeforeCallQwen4).
         bool qwen4_think_close = false;
+        // GPU paged KV prefix index (config prefix-index; off = never probe or publish shared page-aligned prefixes).
+        bool prefix_index = true;
     };
 
     Engine(LmBackend &backend, const Tokenizer &tok, const Options &options);
