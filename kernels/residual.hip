@@ -96,4 +96,50 @@ void concat_last_dim(const void *a, const void *b, void *out, int64_t T, int64_t
     FAF_HIP_CHECK(hipGetLastError(), "concat_last_dim launch");
 }
 
+namespace {
+
+struct GatherRowArgs {
+    GatherRowRun runs[kMaxGatherRowRuns];
+    int n_runs;
+};
+
+__global__ void __launch_bounds__(256)
+    gather_rows_u16_batch_kernel(const uint4 *__restrict__ src, uint4 *__restrict__ dst, GatherRowArgs args,
+                                 int64_t d_vec) {
+    const int64_t out_row = (int64_t)blockIdx.x;
+    int64_t in_row = -1;
+    for (int i = 0; i < args.n_runs; ++i) {
+        const GatherRowRun &r = args.runs[i];
+        if (out_row >= r.dst_row && out_row < r.dst_row + r.n_rows) {
+            in_row = r.src_row + (out_row - r.dst_row);
+            break;
+        }
+    }
+    if (in_row < 0) return;
+    const uint4 *sp = src + in_row * d_vec;
+    uint4 *dp = dst + out_row * d_vec;
+    for (int64_t c = (int64_t)threadIdx.x; c < d_vec; c += 256) dp[c] = sp[c];
+}
+
+}  // namespace
+
+void gather_rows_u16_batch(const uint16_t *src, uint16_t *dst, const GatherRowRun *runs, int n_runs, int64_t D,
+                           hipStream_t stream) {
+    if (n_runs <= 0) return;
+    FAF_CHECK(n_runs <= kMaxGatherRowRuns, "gather_rows_u16_batch: n_runs = ", n_runs);
+    FAF_CHECK((D & 7) == 0 && reinterpret_cast<uintptr_t>(src) % 16 == 0 && reinterpret_cast<uintptr_t>(dst) % 16 == 0,
+              "gather_rows_u16_batch: D and pointers must be 16B aligned");
+    GatherRowArgs args{};
+    args.n_runs = n_runs;
+    int64_t max_dst = 0;
+    for (int i = 0; i < n_runs; ++i) {
+        args.runs[i] = runs[i];
+        if (runs[i].dst_row + runs[i].n_rows > max_dst) max_dst = runs[i].dst_row + runs[i].n_rows;
+    }
+    if (max_dst <= 0) return;
+    gather_rows_u16_batch_kernel<<<dim3((unsigned)max_dst), dim3(256), 0, stream>>>(
+        reinterpret_cast<const uint4 *>(src), reinterpret_cast<uint4 *>(dst), args, D >> 3);
+    FAF_HIP_CHECK_LAUNCH("gather_rows_u16_batch rows=", max_dst, " D=", D);
+}
+
 }  // namespace faf::kernels

@@ -213,8 +213,8 @@ inline void linear_qw(const void *x, const QWeightView &w, void *y, kernels::Ht4
                       Act out_act, hipStream_t stream) {
     if (w.bits != 10) return linear_qw(x, w, y, M, act, out_act, stream);
     sc.ensure_x(M * w.ht4.K);
-    if (M <= 32) sc.ensure_y(M * w.ht4.N);
-    kernels::linear_ht4(x, w.ht4, y, sc.x_f16, M <= 32 ? sc.y_f32 : nullptr, M, act, out_act, stream);
+    if (M <= 64) sc.ensure_y(M * w.ht4.N);
+    kernels::linear_ht4(x, w.ht4, y, sc.x_f16, M <= 64 ? sc.y_f32 : nullptr, M, act, out_act, stream);
 }
 // The same on the matrix units (kernels/linear_wmma: BF16 inputs, a lower-precision path behind a switch).
 inline void linear_qw_wmma(const void *x, const QWeightView &w, void *y, int64_t M, Act act, Act out_act,

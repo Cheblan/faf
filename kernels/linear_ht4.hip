@@ -896,6 +896,103 @@ void linear_ht4_raw_decode(const uint16_t *x_rot_f16, const Ht4DeviceView &w, fl
     }
 }
 
+// BN=64 variant for M=33..64 (doubles grid on 40 CUs: attn_o 16->32 blocks -36.9%, attn_qkv 77->154 -10.0%).
+template <int BM_T>
+__global__ void __launch_bounds__(256, 2) HT4_CUMODE
+    linear_ht4_wmma_bn64_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
+                                float *__restrict__ y_out, int64_t M, int64_t N, int64_t K) {
+    static_assert(BM_T == 64, "BM_T must be 64");
+    constexpr int BK = 32, BN = 64, kLd = BK + 8, WN = 2, TM = 1, TN = 2, kNTiles = BN / 16;
+    __shared__ struct {
+        __attribute__((aligned(16))) uint16_t xs[BM_T * kLd];
+        __attribute__((aligned(16))) uint16_t ws[BN * kLd];
+    } smem;
+    const int tid = (int)threadIdx.x;
+    const int wave = ht4_uniform_i32(tid >> 5);
+    const int lane = tid & 31;
+    const int w_row = wave / WN;
+    const int w_col = wave % WN;
+    const int64_t bm_base = (int64_t)blockIdx.y * BM_T;
+    const int64_t bn_base = (int64_t)blockIdx.x * BN;
+    const int wr0 = w_row * (TM * 16);
+    const int wc0 = w_col * (TN * 16);
+    wmma_f32x8 acc[TM][TN];
+    for (int j = 0; j < TN; ++j) acc[0][j] = wmma_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+
+    constexpr int kXVecsPerRow = BK / 8;
+    const int64_t k_tiles = K >> 4;
+    const bool loads_w = (wave < kNTiles);
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
+    const uint32_t *w_tile_ptr = ht4_uniform_ptr(q_u32 + ((bn_base >> 4) + (loads_w ? wave : 0)) * k_tiles * 32);
+
+    auto load_x_pf = [&](int64_t k_off) -> uint4 {
+        const int r = tid / kXVecsPerRow;
+        const int c8 = (tid % kXVecsPerRow) * 8;
+        return (bm_base + r < M) ? *reinterpret_cast<const uint4 *>(x_rot_f16 + (bm_base + r) * K + k_off + c8)
+                                 : make_uint4(0, 0, 0, 0);
+    };
+    uint32_t q_cur[2];
+    if (loads_w) {
+        q_cur[0] = ht4_load_u32_saddr(w_tile_ptr, w_lane_off);
+        q_cur[1] = ht4_load_u32_saddr(w_tile_ptr + 32, w_lane_off);
+    }
+    uint4 x_pf = load_x_pf(0);
+    const int w_row_in_tile = lane & 15;
+    const int w_k_half = (lane >= 16) ? 8 : 0;
+    auto decode_w_pf = [&](const uint32_t (&qc)[2], uint4 (&wp)[2]) {
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const uint32_t cur = qc[ks];
+            const uint32_t prev = __shfl(cur, (lane - 1) & 31, 32);
+            uint32_t a0, a1, a2, a3;
+            ht4_decode_u32_to_f16x2_4<true>(prev, cur, a0, a1, a2, a3);
+            wp[ks] = make_uint4(a0, a1, a2, a3);
+        }
+    };
+    uint4 w_pf[2];
+    if (loads_w) decode_w_pf(q_cur, w_pf);
+    const int ws_row = wave * 16 + w_row_in_tile;
+    const int xr = tid / kXVecsPerRow, xc8 = (tid % kXVecsPerRow) * 8;
+    for (int64_t k0 = 0; k0 < K; k0 += BK) {
+        *reinterpret_cast<uint4 *>(smem.xs + xr * kLd + xc8) = x_pf;
+        if (loads_w) {
+            *reinterpret_cast<uint4 *>(smem.ws + ws_row * kLd + w_k_half) = w_pf[0];
+            *reinterpret_cast<uint4 *>(smem.ws + ws_row * kLd + 16 + w_k_half) = w_pf[1];
+        }
+        lds_barrier();
+        const bool has_next = (k0 + BK < K);
+        if (has_next) {
+            if (loads_w) {
+                w_tile_ptr += 64;
+                q_cur[0] = ht4_load_u32_saddr(w_tile_ptr, w_lane_off);
+                q_cur[1] = ht4_load_u32_saddr(w_tile_ptr + 32, w_lane_off);
+            }
+            x_pf = load_x_pf(k0 + BK);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            wmma_f16x16 b[TN];
+#pragma unroll
+            for (int j = 0; j < TN; ++j) b[j] = wmma_load_rows_a16_f16(smem.ws + (wc0 + 16 * j) * kLd + kk * 16, kLd);
+            const wmma_f16x16 a = wmma_load_rows_a16_f16(smem.xs + wr0 * kLd + kk * 16, kLd);
+#pragma unroll
+            for (int j = 0; j < TN; ++j) acc[0][j] = wmma_f16(a, b[j], acc[0][j]);
+            if (kk == 0 && has_next && loads_w) decode_w_pf(q_cur, w_pf);
+        }
+        lds_barrier();
+    }
+    const int col_in_tile = lane & 15;
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+        const int64_t col = bn_base + wc0 + 16 * j + col_in_tile;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int64_t row = bm_base + wr0 + wmma_c_row(v);
+            if (row < M && col < N) y_out[row * N + col] = acc[0][j][v];
+        }
+    }
+}
+
 void linear_ht4_raw_wmma(const uint16_t *x_rot_f16, const Ht4DeviceView &w, float *y_rot, int64_t M,
                          hipStream_t stream) {
     check_ht4_view("linear_ht4_raw_wmma", w);
@@ -914,9 +1011,15 @@ void linear_ht4_raw_wmma(const uint16_t *x_rot_f16, const Ht4DeviceView &w, floa
         hipLaunchKernelGGL((linear_ht4_smallm_wmma_kernel<32>), grid, dim3(256), 0, stream, x_rot_f16, q_u32, y_rot, M,
                            w.N, w.K);
     } else if (M <= 64) {
-        const dim3 grid((unsigned int)(w.N / 128), (unsigned int)((M + 63) / 64));
-        hipLaunchKernelGGL((linear_ht4_wmma_large_kernel<64, 32, false, float>), grid, dim3(256), 0, stream,
-                           x_rot_f16, q_u32, nullptr, y_rot, M, w.N, w.K);
+        if ((w.N & 63) == 0) {
+            const dim3 grid((unsigned int)(w.N / 64), 1);
+            hipLaunchKernelGGL((linear_ht4_wmma_bn64_kernel<64>), grid, dim3(256), 0, stream,
+                               x_rot_f16, q_u32, y_rot, M, w.N, w.K);
+        } else {
+            const dim3 grid((unsigned int)(w.N / 128), (unsigned int)((M + 63) / 64));
+            hipLaunchKernelGGL((linear_ht4_wmma_large_kernel<64, 32, false, float>), grid, dim3(256), 0, stream,
+                               x_rot_f16, q_u32, nullptr, y_rot, M, w.N, w.K);
+        }
     } else {
         const dim3 grid((unsigned int)(w.N / 128), (unsigned int)((M + 127) / 128));
         hipLaunchKernelGGL((linear_ht4_wmma_large_kernel<128, 32, false, float>), grid, dim3(256), 0, stream,
@@ -952,7 +1055,7 @@ void linear_ht4_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, void
         fwht128_out(scratch_y_f32, w.sv, y, M, w.N, out_act, stream);
         return;
     }
-    if (M <= 32 && scratch_y_f32 != nullptr) {
+    if (M <= 64 && scratch_y_f32 != nullptr) {
         ht4_check_aligned16("linear_ht4_from_rot", "scratch_y_f32", scratch_y_f32);
         ht4_check_no_overlap("linear_ht4_from_rot", "scratch_y_f32", scratch_y_f32, M * w.N * 4, "y", y,
                              M * w.N * es_out);

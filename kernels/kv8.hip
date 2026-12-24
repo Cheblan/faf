@@ -104,6 +104,82 @@ __global__ void kv8_dequant_kernel(const uint8_t *store, int64_t capacity, const
     else dk[i] = k, dv[i] = v;
 }
 
+struct Kv8CommitBatchArg {
+    Kv8CommitRun r[kMaxKv8Batch];
+};
+
+// Same exact arithmetic as kv8_groups_kernel, one workgroup per (group, run).
+template <typename T>
+__global__ void kv8_groups_batch_kernel(Kv8CommitBatchArg arg, int64_t new_ts, uint8_t *store, int64_t capacity,
+                                        int64_t page_stride, int64_t W, uint32_t *err) {
+    const Kv8CommitRun &run = arg.r[blockIdx.y];
+    const int64_t pos0 = (int64_t)run.pos0, T_ = (int64_t)run.T;
+    const int64_t ga = pos0 / kKv8Group, gb = (pos0 + T_) / kKv8Group;
+    if ((int64_t)blockIdx.x >= gb - ga) return;
+    const T *k_new = static_cast<const T *>(run.k_new);
+    const T *v_new = static_cast<const T *>(run.v_new);
+    const T *tail_in = static_cast<const T *>(run.tail_in);
+    const int32_t *block_table = run.block_table;
+    const int64_t c = threadIdx.x, g = ga + blockIdx.x, r0 = g * kKv8Group, t0 = (pos0 / kKv8Group) * kKv8Group;
+    const int64_t rp0 = block_table ? (r0 & 255) : r0;
+    const int64_t gp = block_table ? (rp0 / kKv8Group) : g;
+    uint8_t *ps = block_table ? (store + (int64_t)block_table[r0 >> 8] * page_stride) : store;
+    uint8_t *kc = ps;
+    uint32_t *kp = reinterpret_cast<uint32_t *>(ps + capacity * W);
+    uint8_t *vc = ps + capacity * W + (capacity / kKv8Group) * W * 4;
+    uint32_t *vp = reinterpret_cast<uint32_t *>(vc + capacity * W);
+    auto src = [&](bool is_k, int64_t r, int64_t ch) -> float {
+        if (r < pos0) return ld(tail_in, (is_k ? 0 : kKv8Group * W) + (r - t0) * W + ch);
+        return ld(is_k ? k_new : v_new, (r - pos0) * new_ts + ch);
+    };
+    {
+        float x[kKv8Group], lo, hi;
+#pragma unroll
+        for (int i = 0; i < kKv8Group; ++i) x[i] = src(true, r0 + i, c);
+        lo = hi = x[0];
+#pragma unroll
+        for (int i = 1; i < kKv8Group; ++i) lo = fminf(lo, x[i]), hi = fmaxf(hi, x[i]);
+        bool ok = true;
+        const uint32_t p = kv8_math::params(lo, hi, ok);
+        if (!ok) flag(err, r0, c);
+        kp[gp * W + c] = p;
+#pragma unroll
+        for (int i = 0; i < kKv8Group; ++i) kc[(rp0 + i) * W + c] = kv8_math::code(x[i], p);
+    }
+    {
+        const int64_t nb = W / kKv8Block, r = r0 + c / nb, rp = rp0 + c / nb, b0 = (c % nb) * kKv8Block;
+        float x[kKv8Block], lo, hi;
+#pragma unroll
+        for (int i = 0; i < kKv8Block; ++i) x[i] = src(false, r, b0 + i);
+        lo = hi = x[0];
+#pragma unroll
+        for (int i = 1; i < kKv8Block; ++i) lo = fminf(lo, x[i]), hi = fmaxf(hi, x[i]);
+        bool ok = true;
+        const uint32_t p = kv8_math::params(lo, hi, ok);
+        if (!ok) flag(err, r, b0);
+        vp[rp * nb + c % nb] = p;
+#pragma unroll
+        for (int i = 0; i < kKv8Block; ++i) vc[rp * W + b0 + i] = kv8_math::code(x[i], p);
+    }
+}
+
+template <typename T>
+__global__ void kv8_tail_batch_kernel(Kv8CommitBatchArg arg, int64_t new_ts, int64_t W) {
+    const Kv8CommitRun &run = arg.r[blockIdx.y];
+    const int64_t pos0 = (int64_t)run.pos0, T_ = (int64_t)run.T;
+    const int64_t gb = (pos0 + T_) / kKv8Group, g1 = gb * kKv8Group, n = pos0 + T_ - g1;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * n * W) return;
+    const T *k_new = static_cast<const T *>(run.k_new);
+    const T *v_new = static_cast<const T *>(run.v_new);
+    const T *tail_in = static_cast<const T *>(run.tail_in);
+    T *tail_out = static_cast<T *>(run.tail_out);
+    const int64_t half = i / (n * W), rr = (i / W) % n, ch = i % W, r = g1 + rr;
+    const int64_t at = half * kKv8Group * W + rr * W + ch, t0 = (pos0 / kKv8Group) * kKv8Group;
+    tail_out[at] = r < pos0 ? tail_in[half * kKv8Group * W + (r - t0) * W + ch]
+                            : (half ? v_new : k_new)[(r - pos0) * new_ts + ch];
+}
+
 void check_layout(const char *fn, int64_t capacity, int64_t W) {
     FAF_CHECK(W >= kKv8Block && W <= kMaxW && W % kKv8Block == 0, fn, ": W = ", W, ", expected a multiple of ",
                 kKv8Block, " up to ", kMaxW);
@@ -168,6 +244,38 @@ void kv8_commit(const void *k_new, const void *v_new, int64_t new_ts, int64_t T,
                                kn, vn, new_ts, pos0, ti, static_cast<float *>(tail_out), g1, n, W);
     }
     FAF_HIP_CHECK(hipGetLastError(), fn, ": launch (T = ", T, ", pos0 = ", pos0, ", W = ", W, ")");
+}
+
+void kv8_commit_batch(const Kv8CommitRun *runs, int n_runs, int64_t new_ts, uint8_t *store, int64_t capacity,
+                      int64_t W, Act act, uint32_t *err, hipStream_t stream, int64_t page_stride) {
+    const char *fn = "kv8_commit_batch";
+    FAF_CHECK(runs && n_runs >= 1 && n_runs <= kMaxKv8Batch && store && err && capacity == 256 && page_stride > 0, fn,
+                ": invalid batch args (n_runs=", n_runs, ", capacity=", capacity, ", page_stride=", page_stride, ")");
+    FAF_CHECK(act == Act::BF16, fn, ": requires BF16");
+    check_layout(fn, capacity, W);
+    FAF_CHECK(new_ts >= W, fn, ": new-row stride ", new_ts, " < W = ", W);
+    Kv8CommitBatchArg arg{};
+    int64_t max_g = 0, max_n = 0;
+    for (int i = 0; i < n_runs; ++i) {
+        const Kv8CommitRun &r = runs[i];
+        FAF_CHECK(r.k_new && r.v_new && r.tail_out && r.block_table && (r.tail_in || r.pos0 % kKv8Group == 0) &&
+                      r.T >= 1 && r.pos0 >= 0,
+                  fn, ": invalid run ", i);
+        arg.r[i] = r;
+        const int64_t pos0 = (int64_t)r.pos0, T_ = (int64_t)r.T;
+        const int64_t ga = pos0 / kKv8Group, gb = (pos0 + T_) / kKv8Group;
+        if (gb - ga > max_g) max_g = gb - ga;
+        const int64_t n = pos0 + T_ - gb * kKv8Group;
+        if (n > max_n) max_n = n;
+    }
+    if (max_g > 0)
+        hipLaunchKernelGGL(kv8_groups_batch_kernel<uint16_t>, dim3((unsigned)max_g, (unsigned)n_runs), dim3((unsigned)W),
+                           0, stream, arg, new_ts, store, capacity, page_stride, W, err);
+    if (max_n > 0)
+        hipLaunchKernelGGL(kv8_tail_batch_kernel<uint16_t>,
+                           dim3((unsigned)((2 * max_n * W + 255) / 256), (unsigned)n_runs), dim3(256), 0, stream, arg,
+                           new_ts, W);
+    FAF_HIP_CHECK(hipGetLastError(), fn, ": launch (n_runs=", n_runs, ", W=", W, ")");
 }
 
 void report_kv8_error(const uint32_t e[3], const char *what) {

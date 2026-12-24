@@ -1061,7 +1061,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     if (x_rot_ready && b.attn_qkv.bits == 10) {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
         if (T <= 32) ht4_sc_.ensure_y(T * b.attn_qkv.ht4.N);
-        linear_ht4_from_rot(ht4_sc_.x_f16, b.attn_qkv.ht4, dsa_qkv_.get(), ht4_sc_.y_f32, T, act, stream_);
+        linear_ht4_from_rot(ht4_sc_.x_f16, b.attn_qkv.ht4, dsa_qkv_.get(), T <= 32 ? ht4_sc_.y_f32 : nullptr, T, act, stream_);
     } else {
         run_linear(x_in, b.attn_qkv, dsa_qkv_.get(), T, act);
     }
@@ -1367,7 +1367,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 linear_ht4_raw_wmma(ht4_sc_.x_f16, b.gdp_in_proj.ht4, ht4_sc_.y_f32, T, stream_);
             } else {
                 PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-                linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_in_proj.ht4, proj_dst, ht4_sc_.y_f32, T, act, stream_);
+                linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_in_proj.ht4, proj_dst, T <= 32 ? ht4_sc_.y_f32 : nullptr, T, act, stream_);
             }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.attn_read_logit, b.attn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -1439,7 +1439,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 }
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-                    linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_wo.ht4, mixer_out_.get(), ht4_sc_.y_f32, T, act, stream_);
+                    linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_wo.ht4, mixer_out_.get(), T <= 32 ? ht4_sc_.y_f32 : nullptr, T, act, stream_);
                 }
             } else {
                 {

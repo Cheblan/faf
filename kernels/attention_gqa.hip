@@ -338,10 +338,11 @@ __device__ __forceinline__ float row_xor(float x) {
 // One (attention-precision fast): P as one BF16 term - no lo half written, loaded or multiplied. Defer: kDeferK below
 // (wmma_attention_launch picks it by the call's size).
 template <bool GATHER, bool One, bool Defer, bool SingleSplit, typename R>
-__global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_eu(4, 6))) 
-    attention_partial_wmma_kernel(const uint16_t *q, int64_t q_ts, int64_t q_hs, R kv, int64_t Hq, int64_t Hk, int64_t pos0, int64_t kps, float scale,
-                                  float *ws, int64_t splits, const int32_t *sel, const int32_t *nsel, int64_t sel_ld,
-                                  uint32_t *err, const uint16_t *gate = nullptr, uint16_t *out = nullptr) {
+__device__ __forceinline__ void
+    attention_partial_wmma_body(const uint16_t *q, int64_t q_ts, int64_t q_hs, R kv, int64_t Hq, int64_t Hk,
+                                int64_t pos0, int64_t kps, float scale, float *ws, int64_t splits,
+                                const int32_t *sel, const int32_t *nsel, int64_t sel_ld, uint32_t *err,
+                                const uint16_t *gate, uint16_t *out, int64_t sp_i, int64_t kh, int64_t t) {
     __shared__ __attribute__((aligned(16))) float sp[kWWaves][8][32];  // S partials, [wave][element v][lane]
     __shared__ __attribute__((aligned(16))) uint16_t vt[kWWaves][kDW * kTLd];
     __shared__ __attribute__((aligned(16))) uint16_t ps[One ? 1 : 2][16 * kTLd];  // P hi, lo [row][key] (shared)
@@ -358,7 +359,7 @@ __global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_
     static_assert(sizeof(sp[0]) == 4 * kDW * sizeof(uint32_t), "kDeferK: the params' slot is one wave's sp row");
     const int G = (int)(Hq / Hk), lane = (int)threadIdx.x % 32, w = (int)threadIdx.x / 32, col = lane % 16,
               half = lane / 16, d_w = w * kDW;
-    const int64_t sp_i = blockIdx.x, kh = blockIdx.y, t = blockIdx.z, pos = pos0 + t;
+    const int64_t pos = pos0 + t;
     const int64_t tail_n = (pos + 1) % kQsaTokens, tail0 = pos + 1 - tail_n, complete = (pos + 1) / kQsaTokens;
     const int64_t g0q = kv8_math::exact_from(pos);  // 8-bit K/V: the rows this query sees exact (kernels/kv8.hpp)
     auto flag = [&](int64_t value) {
@@ -667,6 +668,17 @@ __global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_
     }
 }
 
+template <bool GATHER, bool One, bool Defer, bool SingleSplit, typename R>
+__global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_eu(4, 6)))
+    attention_partial_wmma_kernel(const uint16_t *q, int64_t q_ts, int64_t q_hs, R kv, int64_t Hq, int64_t Hk,
+                                  int64_t pos0, int64_t kps, float scale, float *ws, int64_t splits,
+                                  const int32_t *sel, const int32_t *nsel, int64_t sel_ld, uint32_t *err,
+                                  const uint16_t *gate = nullptr, uint16_t *out = nullptr) {
+    attention_partial_wmma_body<GATHER, One, Defer, SingleSplit, R>(q, q_ts, q_hs, kv, Hq, Hk, pos0, kps, scale, ws,
+                                                                    splits, sel, nsel, sel_ld, err, gate, out,
+                                                                    blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
 // Keys per split. Measured on gfx1151: 80 blocks - 2 per
 // CU of its 40 - is best; fewer, longer contiguous key ranges beat more splits (0.8B at 32K context: 92%
 // of read peak at 80 blocks, 65% at 160, 52% at 320, 78% at 40); at least 2 tiles per split.
@@ -700,6 +712,50 @@ void check_shape(const AttentionShape &s) {
 }
 
 }  // namespace
+
+struct NormRopeBatchArg {
+    NormRopeBatchRun r[kMaxAttnBatch];
+    uint8_t row_run[kMaxAttnBatchRows];
+    uint8_t row_t[kMaxAttnBatchRows];
+};
+
+__global__ void __launch_bounds__(kNormThreads)
+    qk_norm_rope_batch_kernel(NormRopeBatchArg a, NormRopeBatchShape s, int64_t max_d, int64_t half) {
+    extern __shared__ float row[];
+    const int64_t g_t = (int64_t)blockIdx.y;
+    const NormRopeBatchRun &rn = a.r[a.row_run[g_t]];
+    const int64_t t = (int64_t)a.row_t[g_t];
+    const int64_t bh = (int64_t)blockIdx.x;
+    const uint16_t *proj_t = static_cast<const uint16_t *>(rn.proj) + t * s.astride;
+    uint16_t *proj_to = static_cast<uint16_t *>(rn.proj) + t * s.astride;
+    if (bh < s.hq) {
+        uint16_t *qp = proj_to + bh * 2 * s.hd;
+        norm_rope_head<uint16_t>(qp, qp, s.hd, s.q_norm, s.eps, half, (int64_t)rn.rope0 + t, nullptr, s.inv_freq,
+                                 s.cos_sin_scale, row, row + max_d);
+    } else if (bh < s.hq + s.hkv) {
+        const int64_t h = bh - s.hq;
+        const uint16_t *kp = proj_t + s.hq * 2 * s.hd + h * s.hd;
+        uint16_t *ko = static_cast<uint16_t *>(rn.k_out) + t * rn.kv_ts + h * s.hd;
+        norm_rope_head<uint16_t>(kp, ko, s.hd, s.k_norm, s.eps, half, (int64_t)rn.rope0 + t, nullptr, s.inv_freq,
+                                 s.cos_sin_scale, row, row + max_d);
+    } else if (bh < s.hq + 2 * s.hkv) {
+        const int64_t h = bh - s.hq - s.hkv;
+        const uint16_t *vp = proj_t + s.hq * 2 * s.hd + s.hkv * s.hd + h * s.hd;
+        uint16_t *vo = static_cast<uint16_t *>(rn.v_out) + t * rn.kv_ts + h * s.hd;
+        for (int64_t j = threadIdx.x; j < s.hd; j += blockDim.x) vo[j] = vp[j];
+    } else if (bh < s.hq + 2 * s.hkv + s.idx_h) {
+        if (!rn.qsa_layer) return;
+        const int64_t h = bh - s.hq - 2 * s.hkv;
+        uint16_t *iq = proj_to + s.idx_col + h * s.idx_d;
+        norm_rope_head<uint16_t>(iq, iq, s.idx_d, s.idx_q_norm, s.eps, half, (int64_t)rn.rope0 + t, nullptr,
+                                 s.inv_freq, s.cos_sin_scale, row, row + max_d);
+    } else {
+        if (rn.verify_idx_k == nullptr) return;
+        const uint16_t *ik = proj_t + s.idx_col + s.idx_h * s.idx_d;
+        uint16_t *iko = static_cast<uint16_t *>(rn.verify_idx_k) + t * s.idx_d;
+        for (int64_t j = threadIdx.x; j < s.idx_d; j += blockDim.x) iko[j] = ik[j];
+    }
+}
 
 void qk_norm_rope_jobs(const NormRopeJob *jobs, int n, int64_t T, float eps, int64_t rot_dim, int64_t pos0,
                        const float *inv_freq, Act act, hipStream_t stream, float cos_sin_scale, const MropePos &pos3) {
@@ -774,6 +830,35 @@ void qk_norm_rope_jobs(const NormRopeJob *jobs, int n, int64_t T, float eps, int
         qk_norm_rope_jobs_kernel<uint16_t><<<(unsigned)blocks, kNormThreads, lds, stream>>>(a, T, eps, rot_dim / 2,
                                                                                              pos0, inv_freq, cos_sin_scale);
     FAF_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " T=", T, " jobs=", n);
+}
+
+void qk_norm_rope_batch(const NormRopeBatchRun *runs, int n_runs, const NormRopeBatchShape &s, Act act,
+                        hipStream_t stream) {
+    const char *fn = "qk_norm_rope_batch";
+    FAF_CHECK(runs && n_runs >= 1 && n_runs <= kMaxAttnBatch && act == Act::BF16 && s.q_norm && s.k_norm && s.inv_freq,
+              fn, ": invalid batch args");
+    NormRopeBatchArg arg{};
+    int64_t total_t = 0;
+    bool any_qsa = false, any_ver = false;
+    for (int i = 0; i < n_runs; ++i) {
+        const NormRopeBatchRun &rn = runs[i];
+        FAF_CHECK(rn.proj && rn.k_out && rn.v_out && rn.T >= 1 && total_t + rn.T <= kMaxAttnBatchRows, fn,
+                  ": invalid run ", i);
+        arg.r[i] = rn;
+        any_qsa |= (rn.qsa_layer != 0);
+        any_ver |= (rn.verify_idx_k != nullptr);
+        for (int32_t t = 0; t < rn.T; ++t) {
+            arg.row_run[total_t] = (uint8_t)i;
+            arg.row_t[total_t] = (uint8_t)t;
+            ++total_t;
+        }
+    }
+    const int64_t max_d = std::max(s.hd, any_qsa ? s.idx_d : int64_t(0));
+    const int64_t heads_per_tok = s.hq + 2 * s.hkv + (any_qsa || any_ver ? s.idx_h : 0) + (any_ver ? 1 : 0);
+    const size_t lds = (size_t)(max_d + kNormThreads) * 4;
+    qk_norm_rope_batch_kernel<<<dim3((unsigned)heads_per_tok, (unsigned)total_t), kNormThreads, lds, stream>>>(
+        arg, s, max_d, s.rot_dim / 2);
+    FAF_HIP_CHECK_LAUNCH(fn, " bf16 n_runs=", n_runs, " T=", total_t);
 }
 
 size_t attention_workspace_bytes(const AttentionShape &s) {
@@ -1076,6 +1161,312 @@ size_t attention_gathered_wmma_workspace_bytes(const AttentionShape &s, int64_t 
     FAF_CHECK(sel_ld >= 1 && sel_ld <= 65536, "attention_gathered_wmma_workspace_bytes: sel_ld = ", sel_ld,
                 ", expected 1..65536");
     return wmma_workspace(s, gathered_max_keys(s, sel_ld));
+}
+
+struct AttnKv8BatchItem {
+    const void *q;
+    const void *gate;
+    const void *tail_in;
+    const void *k_new;
+    const void *v_new;
+    const int32_t *block_table;
+    void *out;
+    const int32_t *sel;
+    const int32_t *nsel;
+    int32_t pos0;
+    int32_t kv_ts;
+    int32_t kps;
+    int32_t splits;
+    int32_t ws_off;
+};
+
+struct AttnKv8BatchArg {
+    AttnKv8BatchItem r[kMaxAttnBatch];
+    uint8_t row_run[kMaxAttnBatchRows];
+    uint8_t row_t[kMaxAttnBatchRows];
+};
+
+template <bool GATHER>
+__global__ void
+#if defined(__HIP_DEVICE_COMPILE__)
+    __attribute__((target("cumode")))
+#endif
+    attention_kv8_partial_batch_kernel(AttnKv8BatchArg arg, const uint8_t *store, int64_t cap, int64_t page_stride,
+                                       int64_t Hq, int64_t Hk, int64_t q_ts, int64_t q_hs, float scale, float *ws,
+                                       int64_t sel_ld, uint32_t *err) {
+    const int64_t sp = blockIdx.x, kh = blockIdx.y, g_t = blockIdx.z;
+    const AttnKv8BatchItem &rn = arg.r[arg.row_run[g_t]];
+    if (sp >= (int64_t)rn.splits) return;
+    const int64_t t = (int64_t)arg.row_t[g_t];
+    const int64_t W = Hk * kD;
+    Kv8View view{store, cap, W, rn.tail_in, rn.k_new, rn.v_new, (int64_t)rn.kv_ts, (int64_t)rn.pos0, nullptr, nullptr,
+                 0, rn.block_table, page_stride};
+    kv8_math::Kv8Reader<uint16_t> kv(view);
+    const uint16_t *q = static_cast<const uint16_t *>(rn.q);
+    constexpr int kVec = 8;
+    constexpr int kChunks = kD / kVec;
+    __shared__ uint4 ks[kTile][kChunks], vs[kTile][kChunks];
+    extern __shared__ float qs_flat[];
+    float(*qs)[kD] = reinterpret_cast<float(*)[kD]>(qs_flat);
+    const int G = (int)(Hq / Hk);
+    const int lane = threadIdx.x % warpSize;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int wv = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / warpSize));
+#else
+    const int wv = (int)(threadIdx.x / warpSize);
+#endif
+    const int64_t h = kh * G + wv;
+    const int64_t pos = (int64_t)rn.pos0 + t;
+    const int64_t tail_n = (pos + 1) % kQsaTokens, tail0 = pos + 1 - tail_n;
+    const int64_t g0q = kv8_math::exact_from(pos);
+    const int64_t complete = (pos + 1) / kQsaTokens;
+    auto flag = [&](int64_t value) {
+        if (atomicCAS(err, 0u, 1u) == 0u) err[1] = (uint32_t)t, err[2] = (uint32_t)value;
+    };
+    int64_t ns = GATHER ? rn.nsel[t] : 0;
+    if (GATHER && (ns < 0 || ns > sel_ld || ns > complete)) {
+        if (threadIdx.x == 0 && sp == 0 && kh == 0) flag(ns);
+        ns = ns < 0 ? 0 : min(ns, min(sel_ld, complete));
+    }
+    const int64_t n_sel_keys = ns * kQsaTokens;
+    const int64_t n_keys = GATHER ? n_sel_keys + tail_n : pos + 1;
+    const int32_t *sel_row = GATHER ? rn.sel + t * sel_ld : nullptr;
+    auto key_pos = [&](int64_t j) -> int64_t {
+        if (!GATHER) return j;
+        if (j >= n_sel_keys) return tail0 + (j - n_sel_keys);
+        const int64_t b = sel_row[j / kQsaTokens];
+        if (b < 0 || b >= complete) {
+            flag(b);
+            return pos;
+        }
+        return b * kQsaTokens + j % kQsaTokens;
+    };
+    const int64_t kps = (int64_t)rn.kps;
+    const int64_t k_begin = sp * kps, k_end = min(n_keys, k_begin + kps);
+    constexpr int kPerLane = kD / 32;
+    constexpr int kLaneChunks = kPerLane / kVec;
+    for (int i = threadIdx.x; i < G * kD; i += blockDim.x)
+        qs[i / kD][i % kD] = bf16_bits_to_f32(q[t * q_ts + (kh * G + i / kD) * q_hs + i % kD]);
+    float m = -INFINITY, l = 0.f, acc[kPerLane];
+#pragma unroll
+    for (int e = 0; e < kPerLane; ++e) acc[e] = 0.f;
+    const int key_lane = lane % kTile, half_sel = lane / kTile;
+    for (int64_t k0 = k_begin; k0 < k_end; k0 += kTile) {
+        __syncthreads();
+        const int64_t nk = min((int64_t)kTile, k_end - k0);
+        for (int i = threadIdx.x; i < kTile * kChunks; i += blockDim.x) {
+            const int j = i / kChunks, c = i % kChunks;
+            uint4 kv4 = {0, 0, 0, 0}, vv4 = {0, 0, 0, 0};
+            if (j < nk) {
+                const int64_t row = key_pos(k0 + j), col = kh * kD + (int64_t)c * kVec;
+                kv4 = kv.k(row, col, g0q);
+                vv4 = kv.v(row, col, g0q);
+            }
+            ks[j][c ^ (j % 16)] = kv4;
+            vs[j][c ^ (j % 16)] = vv4;
+        }
+        __syncthreads();
+        float dot = 0.f;
+#pragma unroll 4
+        for (int c = half_sel * (kChunks / 2); c < (half_sel + 1) * (kChunks / 2); ++c) {
+            float kf[kVec];
+            unpack<uint16_t>(ks[key_lane][c ^ (key_lane % 16)], kf);
+            const float *qr = &qs[wv][c * kVec];
+#pragma unroll
+            for (int e = 0; e < kVec; ++e) dot = fmaf(qr[e], kf[e], dot);
+        }
+        for (int off = kTile; off < warpSize; off <<= 1) dot += __shfl_xor(dot, off);
+        const float s = key_lane < nk ? dot * scale : -INFINITY;
+        float tile_max = s;
+        for (int off = warpSize / 2; off > 0; off >>= 1) tile_max = fmaxf(tile_max, __shfl_xor(tile_max, off));
+        const float m_new = fmaxf(m, tile_max);
+        const float alpha = expf(m - m_new);
+        const float p = key_lane < nk ? expf(s - m_new) : 0.f;
+        float psum = lane < kTile ? p : 0.f;
+        for (int off = warpSize / 2; off > 0; off >>= 1) psum += __shfl_xor(psum, off);
+        l = l * alpha + psum;
+#pragma unroll
+        for (int e = 0; e < kPerLane; ++e) acc[e] *= alpha;
+        for (int j = 0; j < nk; ++j) {
+            const float pj = __shfl(p, j);
+#pragma unroll
+            for (int cc = 0; cc < kLaneChunks; ++cc) {
+                float vf[kVec];
+                unpack<uint16_t>(vs[j][(lane * kLaneChunks + cc) ^ (j % 16)], vf);
+#pragma unroll
+                for (int e = 0; e < kVec; ++e) acc[cc * kVec + e] = fmaf(pj, vf[e], acc[cc * kVec + e]);
+            }
+        }
+        m = m_new;
+    }
+    float *o = ws + (int64_t)rn.ws_off + ((t * Hq + h) * rn.splits + sp) * (kD + 2);
+    if (lane == 0) o[0] = m, o[1] = l;
+#pragma unroll
+    for (int e = 0; e < kPerLane; ++e) o[2 + lane * kPerLane + e] = acc[e];
+}
+
+__global__ void __launch_bounds__(kD)
+    attention_kv8_combine_batch_kernel(AttnKv8BatchArg arg, const float *ws, int64_t q_ts, int64_t q_hs, int64_t Hq) {
+    __shared__ float wgt[kMaxSplits], red[kD];
+    const int64_t h = blockIdx.x, g_t = blockIdx.y;
+    const AttnKv8BatchItem &rn = arg.r[arg.row_run[g_t]];
+    const int64_t t = (int64_t)arg.row_t[g_t];
+    const int64_t splits = (int64_t)rn.splits;
+    const float *p = ws + (int64_t)rn.ws_off + (t * Hq + h) * splits * (kD + 2);
+    const int d = threadIdx.x;
+    float mx = -INFINITY;
+    for (int64_t i = d; i < splits; i += kD) mx = fmaxf(mx, p[i * (kD + 2)]);
+    red[d] = mx;
+    __syncthreads();
+    for (int s = kD / 2; s > 0; s >>= 1) {
+        if (d < s) red[d] = fmaxf(red[d], red[d + s]);
+        __syncthreads();
+    }
+    const float M = red[0];
+    __syncthreads();
+    float lsum = 0.f;
+    for (int64_t i = d; i < splits; i += kD) {
+        const float mi = p[i * (kD + 2)];
+        const float f = mi == -INFINITY ? 0.f : expf(mi - M);
+        wgt[i] = f;
+        lsum = fmaf(p[i * (kD + 2) + 1], f, lsum);
+    }
+    red[d] = lsum;
+    __syncthreads();
+    for (int s = kD / 2; s > 0; s >>= 1) {
+        if (d < s) red[d] += red[d + s];
+        __syncthreads();
+    }
+    const float L = red[0];
+    float a = 0.f;
+#pragma unroll 8
+    for (int64_t i = 0; i < splits; ++i) {
+        const float wi = wgt[i];
+        if (wi != 0.f) a = fmaf(p[i * (kD + 2) + 2 + d], wi, a);
+    }
+    const uint16_t *gate = static_cast<const uint16_t *>(rn.gate);
+    uint16_t *out = static_cast<uint16_t *>(rn.out);
+    const float g = bf16_bits_to_f32(gate[t * q_ts + h * q_hs + d]);
+    out[t * Hq * kD + h * kD + d] = f32_to_bf16_bits((a / L) * (1.0f / (1.0f + expf(-g))));
+}
+
+bool try_attention_kv8_batch(const AttentionKv8BatchRun *runs, int n_runs, const uint8_t *store, int64_t capacity,
+                             int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
+                             bool gather, int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes,
+                             uint32_t *err, Act act, hipStream_t stream) {
+    const char *fn = "try_attention_kv8_batch";
+    if (!runs || n_runs < 1 || n_runs > kMaxAttnBatch || act != Act::BF16 || D != kD || capacity != 256 ||
+        page_stride <= 0 || !store || !workspace)
+        return false;
+    const int warp = wave_size(fn);
+    AttnKv8BatchArg arg{};
+    int64_t total_t = 0, max_splits = 0, ws_off = 0;
+    for (int i = 0; i < n_runs; ++i) {
+        const AttentionKv8BatchRun &rn = runs[i];
+        if (rn.T < 1 || total_t + rn.T > kMaxAttnBatchRows) return false;
+        const AttentionShape s{rn.T, rn.pos0, Hq, Hk, D, q_ts, q_hs};
+        const int64_t n = gather ? gathered_max_keys(s, sel_ld) : (s.pos0 + s.T);
+        const int64_t kps = keys_per_split(s, n);
+        const int64_t splits = (n + kps - 1) / kps;
+        const int64_t need_floats = s.T * Hq * splits * (kD + 2);
+        if ((size_t)(ws_off + need_floats) * 4 > workspace_bytes) return false;
+        if (splits > max_splits) max_splits = splits;
+        arg.r[i] = {rn.q, rn.gate, rn.tail_in, rn.k_new, rn.v_new, rn.block_table, rn.out, rn.sel, rn.nsel,
+                    rn.pos0, rn.kv_ts, (int32_t)kps, (int32_t)splits, (int32_t)ws_off};
+        for (int32_t t = 0; t < rn.T; ++t) {
+            arg.row_run[total_t] = (uint8_t)i;
+            arg.row_t[total_t] = (uint8_t)t;
+            ++total_t;
+        }
+        ws_off += need_floats;
+    }
+    const dim3 grid((unsigned)max_splits, (unsigned)Hk, (unsigned)total_t);
+    const dim3 block((unsigned)(warp * (Hq / Hk)));
+    const dim3 cgrid((unsigned)Hq, (unsigned)total_t);
+    const size_t q_lds = (size_t)(Hq / Hk) * kD * 4;
+    if (gather)
+        attention_kv8_partial_batch_kernel<true><<<grid, block, q_lds, stream>>>(
+            arg, store, capacity, page_stride, Hq, Hk, q_ts, q_hs, scale, workspace, sel_ld, err);
+    else
+        attention_kv8_partial_batch_kernel<false><<<grid, block, q_lds, stream>>>(
+            arg, store, capacity, page_stride, Hq, Hk, q_ts, q_hs, scale, workspace, sel_ld, err);
+    attention_kv8_combine_batch_kernel<<<cgrid, kD, 0, stream>>>(arg, workspace, q_ts, q_hs, Hq);
+    FAF_HIP_CHECK_LAUNCH(fn, gather ? " gather" : " dense", " n_runs=", n_runs, " T=", total_t,
+                         " max_splits=", max_splits);
+    return true;
+}
+
+template <bool GATHER, bool One, bool Defer>
+__global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_eu(4, 6)))
+    attention_kv8_partial_wmma_batch_kernel(AttnKv8BatchArg arg, const uint8_t *store, int64_t cap,
+                                            int64_t page_stride, int64_t Hq, int64_t Hk, int64_t q_ts, int64_t q_hs,
+                                            float scale, float *ws, int64_t sel_ld, uint32_t *err) {
+    const int64_t sp = blockIdx.x, kh = blockIdx.y, g_t = blockIdx.z;
+    const AttnKv8BatchItem &rn = arg.r[arg.row_run[g_t]];
+    if (sp >= (int64_t)rn.splits) return;
+    const int64_t t = (int64_t)arg.row_t[g_t];
+    Kv8View view{store, cap, Hk * kD, rn.tail_in, rn.k_new, rn.v_new, (int64_t)rn.kv_ts, (int64_t)rn.pos0, nullptr,
+                 nullptr, 0, rn.block_table, page_stride};
+    kv8_math::Kv8Reader<uint16_t> kv(view);
+    attention_partial_wmma_body<GATHER, One, Defer, false, kv8_math::Kv8Reader<uint16_t>>(
+        static_cast<const uint16_t *>(rn.q), q_ts, q_hs, kv, Hq, Hk, (int64_t)rn.pos0, (int64_t)rn.kps, scale,
+        ws + (int64_t)rn.ws_off, (int64_t)rn.splits, rn.sel, rn.nsel, sel_ld, err, nullptr, nullptr, sp, kh, t);
+}
+
+bool try_attention_kv8_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, const uint8_t *store, int64_t capacity,
+                                  int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
+                                  bool gather, int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes,
+                                  uint32_t *err, Act act, hipStream_t stream, AttnPrecision precision) {
+    const char *fn = "try_attention_kv8_wmma_batch";
+    if (!runs || n_runs < 1 || n_runs > kMaxAttnBatch || act != Act::BF16 || D != kD || capacity != 256 ||
+        page_stride <= 0 || !store || !workspace)
+        return false;
+    (void)wave_size(fn);
+    AttnKv8BatchArg arg{};
+    int64_t total_t = 0, max_splits = 0, ws_off = 0;
+    bool all_defer = true;
+    for (int i = 0; i < n_runs; ++i) {
+        const AttentionKv8BatchRun &rn = runs[i];
+        if (rn.T < 1 || total_t + rn.T > kMaxAttnBatchRows) return false;
+        const AttentionShape s{rn.T, rn.pos0, Hq, Hk, D, q_ts, q_hs};
+        const int64_t n = gather ? gathered_max_keys(s, sel_ld) : (s.pos0 + s.T);
+        const int64_t kps = keys_per_split(s, n);
+        const int64_t splits = (n + kps - 1) / kps;
+        const int64_t need_floats = s.T * Hq * splits * (kD + 2);
+        if ((size_t)(ws_off + need_floats) * 4 > workspace_bytes) return false;
+        if (splits > max_splits) max_splits = splits;
+        all_defer &= (rn.T <= kDeferKMaxTokens);
+        arg.r[i] = {rn.q, rn.gate, rn.tail_in, rn.k_new, rn.v_new, rn.block_table, rn.out, rn.sel, rn.nsel,
+                    rn.pos0, rn.kv_ts, (int32_t)kps, (int32_t)splits, (int32_t)ws_off};
+        for (int32_t t = 0; t < rn.T; ++t) {
+            arg.row_run[total_t] = (uint8_t)i;
+            arg.row_t[total_t] = (uint8_t)t;
+            ++total_t;
+        }
+        ws_off += need_floats;
+    }
+    const dim3 grid((unsigned)max_splits, (unsigned)Hk, (unsigned)total_t);
+    const dim3 block(kWWaves * 32);
+    const dim3 cgrid((unsigned)Hq, (unsigned)total_t);
+    auto launch = [&](auto g_c, auto o_c, auto d_c) {
+        constexpr bool G = decltype(g_c)::value, O = decltype(o_c)::value, DF = decltype(d_c)::value;
+        attention_kv8_partial_wmma_batch_kernel<G, O, DF><<<grid, block, 0, stream>>>(
+            arg, store, capacity, page_stride, Hq, Hk, q_ts, q_hs, scale, workspace, sel_ld, err);
+    };
+    auto with_d = [&](auto g_c, auto o_c) {
+        if (all_defer) launch(g_c, o_c, std::true_type{});
+        else launch(g_c, o_c, std::false_type{});
+    };
+    auto with_o = [&](auto g_c) {
+        if (precision == AttnPrecision::Fast) with_d(g_c, std::true_type{});
+        else with_d(g_c, std::false_type{});
+    };
+    if (gather) with_o(std::true_type{});
+    else with_o(std::false_type{});
+    attention_kv8_combine_batch_kernel<<<cgrid, kD, 0, stream>>>(arg, workspace, q_ts, q_hs, Hq);
+    FAF_HIP_CHECK_LAUNCH(fn, gather ? " gather" : " dense", " n_runs=", n_runs, " T=", total_t,
+                         " max_splits=", max_splits);
+    return true;
 }
 
 void attention_gathered_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache,

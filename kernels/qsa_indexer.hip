@@ -98,6 +98,81 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+struct QsaBlockKeysBatchArg {
+    QsaBlockKeysRun r[kMaxQsaBatch];
+};
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads)
+    block_keys_batch_kernel(QsaBlockKeysBatchArg arg, int64_t raw_ts, int D, const float *w, float eps,
+                            const float *inv_freq, float cos_sin_scale, int rot, T *bk, int64_t cap,
+                            int64_t page_stride) {
+    const QsaBlockKeysRun &run = arg.r[blockIdx.y];
+    const int64_t T_ = (int64_t)run.T, pos0 = (int64_t)run.pos0;
+    const int64_t b0 = pos0 / kQsaBlock, b1 = (pos0 + T_) / kQsaBlock, nblocks = b1 > b0 ? b1 - b0 : 0;
+    if ((int64_t)blockIdx.x > nblocks) return;
+    __shared__ float xs[kMaxD];
+    __shared__ float red[kThreads];
+    const T *raw = static_cast<const T *>(run.raw);
+    const T *tail_in = static_cast<const T *>(run.tail_in);
+    T *tail_out = static_cast<T *>(run.tail_out);
+    const int32_t *block_table = run.block_table;
+    const int64_t rope_delta = (int64_t)run.rope_delta;
+    const int64_t tail0 = (pos0 / kQsaBlock) * kQsaBlock;
+    auto raw_at = [&](int64_t p, int d) {
+        return p >= pos0 ? load(raw, (p - pos0) * raw_ts + d) : load(tail_in, (p - tail0) * D + d);
+    };
+    if ((int64_t)blockIdx.x == nblocks) {
+        const int64_t start = ((pos0 + T_) / kQsaBlock) * kQsaBlock;
+        for (int64_t i = threadIdx.x; i < (pos0 + T_ - start) * D; i += blockDim.x) {
+            const int64_t p = start + i / D;
+            const int d = (int)(i % D);
+            store(tail_out, (p - start) * D + d, raw_at(p, d));
+        }
+        return;
+    }
+    const int64_t b = b0 + blockIdx.x;
+    float ss = 0.f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float s = 0.f;
+        for (int r = 0; r < kQsaBlock; ++r) s += raw_at(b * kQsaBlock + r, d);
+        const float m = round_act<T>(s / (float)kQsaBlock);
+        xs[d] = m;
+        ss = fmaf(m, m, ss);
+    }
+    red[threadIdx.x] = ss;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if ((int)threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o];
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(red[0] / (float)D + eps);
+    float nv[kMaxD / kThreads + 1];
+    int cnt = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) nv[cnt++] = round_act<T>((xs[d] * inv) * (1.0f + w[d]));
+    __syncthreads();
+    cnt = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) xs[d] = nv[cnt++];
+    __syncthreads();
+    const int half = rot / 2;
+    constexpr bool kBF16 = sizeof(T) == 2;
+    const int64_t bp = block_table ? (b & 63) : b;
+    T *bk_p = block_table ? reinterpret_cast<T *>(reinterpret_cast<uint8_t *>(bk) +
+                                                  (int64_t)block_table[b >> 6] * page_stride)
+                          : bk;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float y = xs[d];
+        if (d < rot) {
+            const int i = d < half ? d : d - half;
+            float c, s, y0, y1;
+            rm::cos_sin<kBF16>(b * kQsaBlock + rope_delta, inv_freq[i], cos_sin_scale, c, s);
+            rm::rotate<kBF16>(xs[i], xs[i + half], c, s, y0, y1);
+            y = d < half ? y0 : y1;
+        }
+        store(bk_p, ((int64_t)(d / 8) * cap + bp) * 8 + d % 8, y);
+    }
+}
+
 __device__ inline void load8(const float *p, int64_t i, float (&v)[8]) {
     const float4 a = reinterpret_cast<const float4 *>(p + i)[0], b = reinterpret_cast<const float4 *>(p + i)[1];
     v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
@@ -948,6 +1023,32 @@ void qsa_block_keys(const void *raw, int64_t raw_ts, int64_t T, int64_t pos0, co
             static_cast<uint16_t *>(block_keys), cap_blocks, b0, nblocks, pos3.pos3, pos3.base, rope_delta,
             block_table, page_stride);
     FAF_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " T=", T, " pos0=", pos0, " blocks=", nblocks);
+}
+
+void qsa_block_keys_batch(const QsaBlockKeysRun *runs, int n_runs, int64_t raw_ts, int64_t D, const float *k_norm,
+                          float eps, const float *inv_freq, int64_t rot_dim, void *block_keys, int64_t cap_blocks,
+                          Act act, hipStream_t stream, float cos_sin_scale, int64_t page_stride) {
+    const char *fn = "qsa_block_keys_batch";
+    FAF_CHECK(runs && n_runs >= 1 && n_runs <= kMaxQsaBatch && k_norm && inv_freq && block_keys && cap_blocks == 64 &&
+                  page_stride > 0 && act == Act::BF16,
+              fn, ": invalid batch args");
+    FAF_CHECK(D >= 8 && D <= kMaxD && D % 8 == 0 && raw_ts >= D && rot_dim >= 2 && rot_dim % 2 == 0 && rot_dim <= D,
+              fn, ": invalid shape");
+    QsaBlockKeysBatchArg arg{};
+    int64_t max_nb = 0;
+    for (int i = 0; i < n_runs; ++i) {
+        const QsaBlockKeysRun &r = runs[i];
+        FAF_CHECK(r.raw && r.tail_out && r.block_table && (r.tail_in || r.pos0 % kQsaBlock == 0) && r.T >= 1 &&
+                      r.pos0 >= 0 && r.pos0 + r.T <= kMaxPos,
+                  fn, ": invalid run ", i);
+        arg.r[i] = r;
+        const int64_t b0 = (int64_t)r.pos0 / kQsaBlock, b1 = ((int64_t)r.pos0 + r.T) / kQsaBlock;
+        if (b1 - b0 > max_nb) max_nb = b1 - b0;
+    }
+    block_keys_batch_kernel<uint16_t><<<dim3((unsigned)(max_nb + 1), (unsigned)n_runs), kThreads, 0, stream>>>(
+        arg, raw_ts, (int)D, k_norm, eps, inv_freq, cos_sin_scale, (int)rot_dim, static_cast<uint16_t *>(block_keys),
+        cap_blocks, page_stride);
+    FAF_HIP_CHECK_LAUNCH(fn, " bf16 n_runs=", n_runs, " max_nb=", max_nb);
 }
 
 void qsa_scores(const void *q, int64_t q_ts, int64_t q_hs, int64_t T, int64_t pos0, int64_t H, int64_t D,

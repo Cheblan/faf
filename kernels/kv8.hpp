@@ -77,6 +77,19 @@ struct Kv8View {
 void kv8_commit(const void *k_new, const void *v_new, int64_t new_ts, int64_t T, int64_t pos0, const void *tail_in,
                 void *tail_out, uint8_t *store, int64_t capacity, int64_t W, Act act, uint32_t *err,
                 hipStream_t stream, const int32_t *block_table = nullptr, int64_t page_stride = 0);
+// Batched kv8_commit across up to kMaxKv8Batch runs sharing store / capacity / W / new_ts / page_stride (BF16).
+constexpr int kMaxKv8Batch = 16;
+struct Kv8CommitRun {
+    const void *k_new = nullptr;
+    const void *v_new = nullptr;
+    const void *tail_in = nullptr;
+    void *tail_out = nullptr;
+    const int32_t *block_table = nullptr;
+    int32_t T = 0;
+    int32_t pos0 = 0;
+};
+void kv8_commit_batch(const Kv8CommitRun *runs, int n_runs, int64_t new_ts, uint8_t *store, int64_t capacity,
+                      int64_t W, Act act, uint32_t *err, hipStream_t stream, int64_t page_stride);
 // err's 3 words already on the host.
 void report_kv8_error(const uint32_t e[3], const char *what);
 
