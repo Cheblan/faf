@@ -59,9 +59,11 @@ Flux2Vae::Flux2Vae(const std::string &path, kernels::Act act) : path_(path), act
     STRIX_CHECK(dims_.down_c[3] == dims_.base, fn, ": down_c[3]=", dims_.down_c[3], " != base=", dims_.base);
     STRIX_CHECK(dims_.up_c[0] == dims_.base, fn, ": up_c[0]=", dims_.up_c[0], " != base=", dims_.base);
     STRIX_CHECK(dim0("decoder.conv_norm_out.weight") == dims_.up_c[3], fn, ": decoder.conv_norm_out != up_c[3]");
-    STRIX_CHECK(dim0("decoder.conv_out.weight") == dims_.up_c[3], fn, ": decoder.conv_out in != up_c[3]");
-    STRIX_CHECK(dim0("encoder.conv_out.weight") == dims_.enc_z, fn, ": encoder.conv_out out != enc_z");
-    STRIX_CHECK(dim0("encoder.conv_in.weight") == 3, fn, ": encoder.conv_in in != 3");
+    // conv_out.weight is [out=3, in=up_c[3], k, k]: the INPUT channels (dim 1) meet the last up block.
+    STRIX_CHECK(shape_of["decoder.conv_out.weight"][1] == dims_.up_c[3], fn, ": decoder.conv_out in != up_c[3]");
+    STRIX_CHECK(shape_of["encoder.conv_out.weight"][0] == dims_.enc_z, fn, ": encoder.conv_out out != enc_z");
+    // conv_in.weight is [out=128, in=3, k, k]: the RGB input is dim 1.
+    STRIX_CHECK(shape_of["encoder.conv_in.weight"][1] == 3, fn, ": encoder.conv_in in != 3");
     // The down/up sampler structure: blocks 0..2 downsample/upsample, the final block does not.
     for (int64_t i = 0; i < 4; ++i) {
         const bool ds = has("encoder.down_blocks." + std::to_string(i) + ".downsamplers.0.conv.weight");

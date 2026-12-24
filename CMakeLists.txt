@@ -347,7 +347,7 @@ target_compile_options(strix_webp PRIVATE -O2 -w)  # third-party code kept unmod
 #   faf_video   = txt2vid    -> strix_serve_video      + strix_model_video
 add_library(strix_serve_model_llm STATIC serve/qwen_session_backend.cpp serve/mistral5_backend.cpp)
 target_link_libraries(strix_serve_model_llm PUBLIC strix_serve strix_model_llm)
-add_library(strix_serve_image STATIC serve/gen_backend_impl.cpp)
+add_library(strix_serve_image STATIC serve/gen_backend_impl.cpp serve/gen_backend_flux2.cpp)
 target_link_libraries(strix_serve_image PUBLIC strix_serve strix_model_image)
 add_library(strix_serve_video STATIC serve/video_backend_impl.cpp)
 target_link_libraries(strix_serve_video PUBLIC strix_serve strix_model_video)

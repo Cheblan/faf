@@ -53,4 +53,9 @@ std::unique_ptr<ImageGen> make_qwen_image_gen_backend(const std::string &tokeniz
                                                       const std::string &vae_faf,
                                                       const GenQuotaSubmit &submit = {});
 
+// The FLUX.2-klein-9B backend: same shape over runtime/flux2_{txt,gen,vae}. Defined in
+// serve/gen_backend_flux2.cpp.
+std::unique_ptr<ImageGen> make_flux2_gen_backend(const std::string &tokenizer_path, const std::string &txt_faf,
+                                                 const std::string &dit_faf, const std::string &vae_faf);
+
 }  // namespace strix
