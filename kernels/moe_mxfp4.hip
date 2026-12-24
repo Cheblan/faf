@@ -516,17 +516,18 @@ void mxfp4_combine_partial_i4096_nt_kernel(const uint16_t *__restrict__ h, const
     const int lane = tid & 31;
     const int64_t n = static_cast<int64_t>(blockIdx.x) * 4 + wave_id;
     const int64_t ma = static_cast<int64_t>(blockIdx.y);
-    if (ma >= M * A || n >= K_out) return;
+    if (ma >= M * A) return;
 
     const int32_t eid = faf_uniform_i32(ids[ma]);
     if (eid < 0 || eid >= E) {
-        if (lane == 0) partial[ma * K_out + n] = 0.0f;
+        if (n < K_out && lane == 0) partial[ma * K_out + n] = 0.0f;
         return;
     }
 
     __shared__ uint32_t s_lut[256];
     init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
     __syncthreads();
+    if (n >= K_out) return;
 
     const int64_t row = static_cast<int64_t>(eid) * K_out + n;
     const uint4 *qb = reinterpret_cast<const uint4 *>(w_q + row * (I >> 1));
@@ -589,10 +590,9 @@ void mxfp4_combine_partial_dedup_i4096_nt_kernel(const uint16_t *__restrict__ h,
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
     const int64_t n = static_cast<int64_t>(blockIdx.x) * 4 + wave_id;
-    if (n >= K_out) return;
 
     if (eid < 0 || eid >= E) {
-        if (lane == 0) {
+        if (n < K_out && lane == 0) {
             for (int r = 0; r < cnt; ++r) partial[static_cast<int64_t>(slots[r]) * K_out + n] = 0.0f;
         }
         return;
@@ -601,6 +601,7 @@ void mxfp4_combine_partial_dedup_i4096_nt_kernel(const uint16_t *__restrict__ h,
     __shared__ uint32_t s_lut[256];
     init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
     __syncthreads();
+    if (n >= K_out) return;
 
     const int64_t row = static_cast<int64_t>(eid) * K_out + n;
     const uint4 *qb = reinterpret_cast<const uint4 *>(w_q + row * (I >> 1));
@@ -666,10 +667,9 @@ void mxfp4_combine_partial_dedup_nolds_kernel(const T *__restrict__ h, const uin
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
     const int64_t n = static_cast<int64_t>(blockIdx.x) * 4 + wave_id;
-    if (n >= K_out) return;
 
     if (eid < 0 || eid >= E) {
-        if (lane == 0) {
+        if (n < K_out && lane == 0) {
             for (int r = 0; r < cnt; ++r) partial[static_cast<int64_t>(slots[r]) * K_out + n] = 0.0f;
         }
         return;
@@ -678,6 +678,7 @@ void mxfp4_combine_partial_dedup_nolds_kernel(const T *__restrict__ h, const uin
     __shared__ uint32_t s_lut[256];
     init_e2m1_lut_lds(s_lut, tid, kDedupThreads);
     __syncthreads();
+    if (n >= K_out) return;
 
     const int64_t row = static_cast<int64_t>(eid) * K_out + n;
     const uint8_t *q_row = w_q + row * (I >> 1);
@@ -1788,13 +1789,644 @@ void mxfp4_swz_128x128_bk64_kernel(const uint16_t *__restrict__ x, const uint8_t
     }
 }
 
+// ---- Clean-room column-major MXFP4 W2 layout & single-zero scalar FP32 kernels --------------
+//
+// Row-major W2 stores [E, K_out, I/2] bytes (low nibble = even k, high nibble = odd k) and
+// [E, K_out, I/32] UE8M0 scales. Because Mistral 5's experts apply clamped squared-ReLU before
+// W2, every exact zero activation h[k] == 0.0 contributes zero to all K_out output channels.
+//
+// Column-major layout transposes each expert (same exact byte footprint, zero extra VRAM) to:
+//   q_col[(eid * I + k) * (K_out/2) + j]    (low nibble = n=2j, high nibble = n=2j+1)
+//   sc_col[(eid * B + b) * K_out + n]       (B = I / 32)
+// For K_out = 768, each active neuron k is 384 contiguous bytes (3 exact 128B cache lines).
+// Both M=1 and M=2..32 run the exact same split-8 scalar IEEE-754 FP32/FMA schedule and
+// s_red[0..7] reduction order -> exact 0-ULP bare (M=1) == MTP (M=2..8) == suffix (M=9..16).
+
+__launch_bounds__(256) __global__
+void mxfp4_transpose_bytes_3d_kernel(const uint8_t *__restrict__ src, uint8_t *__restrict__ dst,
+                                     int64_t E, int64_t rows, int64_t cols) {
+    __shared__ uint8_t tile[32][33];
+    const int64_t eid = static_cast<int64_t>(blockIdx.z);
+    if (eid >= E) return;
+    const int64_t r0 = static_cast<int64_t>(blockIdx.y) * 32;
+    const int64_t c0 = static_cast<int64_t>(blockIdx.x) * 32;
+    const int tx = threadIdx.x;  // 0..31
+    const int ty = threadIdx.y;  // 0..7
+    const int64_t mat_off = eid * rows * cols;
+    const uint8_t *s_mat = src + mat_off;
+    uint8_t *d_mat = dst + mat_off;
+
+    const int64_t gc = c0 + tx;
+    if (gc < cols) {
+#pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            const int64_t gr = r0 + ty + j;
+            if (gr < rows) {
+                tile[ty + j][tx] = s_mat[gr * cols + gc];
+            }
+        }
+    }
+    __syncthreads();
+
+    const int64_t dr = r0 + tx;
+    if (dr < rows) {
+#pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            const int64_t dc = c0 + ty + j;
+            if (dc < cols) {
+                d_mat[dc * rows + dr] = tile[tx][ty + j];
+            }
+        }
+    }
+}
+
+// Transposes 2x2 packed E2M1 nibbles: src [E, K_out, I/2] -> dst [E, I, K_out/2].
+// Tile covers 32 output-pairs (64 channels) x 32 input-pairs (64 k values).
+__launch_bounds__(256) __global__
+void mxfp4_repack_col_q_kernel(const uint8_t *__restrict__ src, uint8_t *__restrict__ dst,
+                               int64_t E, int64_t K_out, int64_t I) {
+    __shared__ uint8_t t_even[32][33];  // k = 2*p
+    __shared__ uint8_t t_odd[32][33];   // k = 2*p + 1
+    const int64_t eid = static_cast<int64_t>(blockIdx.z);
+    if (eid >= E) return;
+    const int64_t P = I >> 1;
+    const int64_t halfK = K_out >> 1;
+    const int64_t j0 = static_cast<int64_t>(blockIdx.y) * 32;
+    const int64_t p0 = static_cast<int64_t>(blockIdx.x) * 32;
+    const int tx = threadIdx.x;  // 0..31
+    const int ty = threadIdx.y;  // 0..7
+    const uint8_t *s_mat = src + eid * K_out * P;
+    uint8_t *d_mat = dst + eid * I * halfK;
+
+    const int64_t gp = p0 + tx;
+    if (gp < P) {
+#pragma unroll
+        for (int s = 0; s < 32; s += 8) {
+            const int64_t gj = j0 + ty + s;
+            if (gj < halfK) {
+                const uint8_t b0 = s_mat[(gj * 2) * P + gp];
+                const uint8_t b1 = s_mat[(gj * 2 + 1) * P + gp];
+                t_even[ty + s][tx] = static_cast<uint8_t>((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4));
+                t_odd[ty + s][tx] = static_cast<uint8_t>((b0 >> 4) | (b1 & 0xF0u));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int64_t dj = j0 + tx;
+    if (dj < halfK) {
+#pragma unroll
+        for (int s = 0; s < 32; s += 8) {
+            const int64_t dp = p0 + ty + s;
+            if (dp < P) {
+                d_mat[(dp * 2) * halfK + dj] = t_even[tx][ty + s];
+                d_mat[(dp * 2 + 1) * halfK + dj] = t_odd[tx][ty + s];
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void init_e2m1_f32_lds(float *__restrict__ s_lut, int tid) {
+    if (tid < 16) {
+        static constexpr float kLut[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+        };
+        s_lut[tid] = kLut[tid];
+    }
+}
+
+constexpr int kColSplit = 8;
+constexpr int kColThreads = kColSplit * 32;  // 256
+constexpr int kColChPerLane = 8;             // 4 bytes (uint32_t) = 8 packed E2M1 channels
+constexpr int kColBlockN = 32 * kColChPerLane;  // 256 output channels (128B full cache line per wave)
+constexpr int kColSlotBatch = 4;
+
+template <int R>
+__device__ __forceinline__ void mxfp4_col_wave_i4096_u32(const float *__restrict__ s_lut,
+                                                         const uint16_t *const (&hp)[R],
+                                                         const uint8_t *__restrict__ qb,
+                                                         const uint8_t *__restrict__ sb, int64_t K_out,
+                                                         int b_start, int lane, float (&a)[R][kColChPerLane]) {
+    constexpr int kBlocksPerWave = 128 / kColSplit;  // 16
+    const int64_t halfK = K_out >> 1;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int c = 0; c < kColChPerLane; ++c) a[r][c] = 0.0f;
+    }
+
+    for (int b = b_start; b < b_start + kBlocksPerWave; ++b) {
+        const int k_base = b << 5;
+        uint32_t mask = 0u;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint16_t hv = hp[r][k_base + lane];
+            mask |= __ballot((hv & 0x7FFFu) != 0u);
+        }
+        if (mask == 0u) continue;
+
+        const uint2 sc8 = *reinterpret_cast<const uint2 *>(sb + static_cast<int64_t>(b) * K_out);
+        float ba[R][kColChPerLane] = {};
+        while (mask != 0u) {
+            int o[8];
+            uint32_t w[8];
+            bool hs[8];
+            hs[0] = true;
+            o[0] = __ffs(mask) - 1;
+            mask &= mask - 1u;
+#pragma unroll
+            for (int i = 1; i < 8; ++i) {
+                hs[i] = (mask != 0u);
+                o[i] = hs[i] ? (__ffs(mask) - 1) : 0;
+                if (hs[i]) mask &= mask - 1u;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                w[i] = hs[i] ? *reinterpret_cast<const uint32_t *>(qb + static_cast<int64_t>(k_base + o[i]) * halfK)
+                             : 0u;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (!hs[i]) break;
+                float wf[kColChPerLane];
+#pragma unroll
+                for (int c = 0; c < kColChPerLane; ++c) wf[c] = s_lut[(w[i] >> (4 * c)) & 0xFu];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float hk = bf16_bits_to_f32(hp[r][k_base + o[i]]);
+                    if (hk != 0.0f) {
+#pragma unroll
+                        for (int c = 0; c < kColChPerLane; ++c) ba[r][c] = fmaf(wf[c], hk, ba[r][c]);
+                    }
+                }
+            }
+        }
+        float fs[kColChPerLane];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) fs[c] = ue8m0_to_f32(static_cast<uint8_t>((sc8.x >> (8 * c)) & 0xFFu));
+#pragma unroll
+        for (int c = 0; c < 4; ++c) fs[4 + c] = ue8m0_to_f32(static_cast<uint8_t>((sc8.y >> (8 * c)) & 0xFFu));
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int c = 0; c < kColChPerLane; ++c) a[r][c] = fmaf(ba[r][c], fs[c], a[r][c]);
+        }
+    }
+}
+
+template <int R>
+__device__ __forceinline__ void mxfp4_col_wave_i4096_tail(const float *__restrict__ s_lut,
+                                                          const uint16_t *const (&hp)[R],
+                                                          const uint8_t *__restrict__ q_exp,
+                                                          const uint8_t *__restrict__ sc_exp, int64_t K_out,
+                                                          int64_t n0, int b_start, int lane,
+                                                          float (&a)[R][kColChPerLane]) {
+    constexpr int kBlocksPerWave = 128 / kColSplit;
+    const int64_t halfK = K_out >> 1;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int c = 0; c < kColChPerLane; ++c) a[r][c] = 0.0f;
+    }
+
+    for (int b = b_start; b < b_start + kBlocksPerWave; ++b) {
+        const int k_base = b << 5;
+        uint32_t mask = 0u;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint16_t hv = hp[r][k_base + lane];
+            mask |= __ballot((hv & 0x7FFFu) != 0u);
+        }
+        if (mask == 0u || n0 >= K_out) continue;
+
+        float fs[kColChPerLane] = {};
+#pragma unroll
+        for (int c = 0; c < kColChPerLane; ++c) {
+            if (n0 + c < K_out) fs[c] = ue8m0_to_f32(sc_exp[static_cast<int64_t>(b) * K_out + n0 + c]);
+        }
+        float ba[R][kColChPerLane] = {};
+        while (mask != 0u) {
+            const int o = __ffs(mask) - 1;
+            mask &= mask - 1u;
+            const int64_t row_q = static_cast<int64_t>(k_base + o) * halfK;
+            float wf[kColChPerLane] = {};
+#pragma unroll
+            for (int c = 0; c < kColChPerLane; ++c) {
+                if (n0 + c < K_out) {
+                    const uint8_t qbyte = q_exp[row_q + ((n0 + c) >> 1)];
+                    const uint32_t nib = ((n0 + c) & 1) ? (qbyte >> 4) : (qbyte & 0x0Fu);
+                    wf[c] = s_lut[nib];
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float hk = bf16_bits_to_f32(hp[r][k_base + o]);
+                if (hk != 0.0f) {
+#pragma unroll
+                    for (int c = 0; c < kColChPerLane; ++c) ba[r][c] = fmaf(wf[c], hk, ba[r][c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int c = 0; c < kColChPerLane; ++c) a[r][c] = fmaf(ba[r][c], fs[c], a[r][c]);
+        }
+    }
+}
+
+__launch_bounds__(kColThreads) FAF_CUMODE __global__
+void mxfp4_combine_partial_col_i4096_kernel(const uint16_t *__restrict__ h, const uint8_t *__restrict__ w_q,
+                                            const uint8_t *__restrict__ w_sc, int64_t E,
+                                            const int32_t *__restrict__ ids, int64_t M, int64_t A, int64_t K_out,
+                                            float *__restrict__ partial) {
+    constexpr int64_t I = 4096;
+    constexpr int64_t B = I >> 5;
+    const int64_t halfK = K_out >> 1;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t n0 = (static_cast<int64_t>(blockIdx.x) * 32 + lane) * kColChPerLane;
+    const int64_t ma = static_cast<int64_t>(blockIdx.y);
+    if (ma >= M * A) return;
+
+    const int32_t eid = faf_uniform_i32(ids[ma]);
+    if (eid < 0 || eid >= E) {
+        if (wid == 0) {
+#pragma unroll
+            for (int c = 0; c < kColChPerLane; ++c) {
+                if (n0 + c < K_out) partial[ma * K_out + n0 + c] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_lut[16];
+    __shared__ float s_red[kColSplit][32][kColChPerLane];  // 8 KiB LDS
+    init_e2m1_f32_lds(s_lut, tid);
+    __syncthreads();
+
+    const uint8_t *q_exp = w_q + static_cast<int64_t>(eid) * I * halfK;
+    const uint8_t *sc_exp = w_sc + static_cast<int64_t>(eid) * B * K_out;
+    const uint16_t *hp[1] = {h + ma * I};
+    const int b_start = wid * (128 / kColSplit);
+    const bool aligned8 = ((K_out & 7) == 0) && ((static_cast<int64_t>(blockIdx.x) + 1) * kColBlockN <= K_out);
+
+    float a[1][kColChPerLane] = {};
+    if (aligned8) {
+        mxfp4_col_wave_i4096_u32<1>(s_lut, hp, q_exp + (n0 >> 1), sc_exp + n0, K_out, b_start, lane, a);
+    } else {
+        mxfp4_col_wave_i4096_tail<1>(s_lut, hp, q_exp, sc_exp, K_out, n0, b_start, lane, a);
+    }
+#pragma unroll
+    for (int c = 0; c < kColChPerLane; ++c) s_red[wid][lane][c] = a[0][c];
+    __syncthreads();
+
+    if (wid == 0 && n0 < K_out) {
+        float *dst = partial + ma * K_out + n0;
+        if (aligned8) {
+            float4 o0, o1;
+            o0.x = o0.y = o0.z = o0.w = 0.0f;
+            o1.x = o1.y = o1.z = o1.w = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kColSplit; ++w) {
+                o0.x += s_red[w][lane][0];
+                o0.y += s_red[w][lane][1];
+                o0.z += s_red[w][lane][2];
+                o0.w += s_red[w][lane][3];
+                o1.x += s_red[w][lane][4];
+                o1.y += s_red[w][lane][5];
+                o1.z += s_red[w][lane][6];
+                o1.w += s_red[w][lane][7];
+            }
+            *reinterpret_cast<float4 *>(dst) = o0;
+            *reinterpret_cast<float4 *>(dst + 4) = o1;
+        } else {
+#pragma unroll
+            for (int c = 0; c < kColChPerLane; ++c) {
+                if (n0 + c < K_out) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < kColSplit; ++w) s += s_red[w][lane][c];
+                    dst[c] = s;
+                }
+            }
+        }
+    }
+}
+
+template <int SlotBatch = kColSlotBatch>
+__launch_bounds__(kColThreads) FAF_CUMODE __global__
+void mxfp4_combine_partial_dedup_col_i4096_kernel(const uint16_t *__restrict__ h, const uint8_t *__restrict__ w_q,
+                                                  const uint8_t *__restrict__ w_sc, int64_t E,
+                                                  const int32_t *__restrict__ ws, int64_t M, int64_t A,
+                                                  int64_t K_out, float *__restrict__ partial) {
+    constexpr int64_t I = 4096;
+    constexpr int64_t B = I >> 5;
+    const int64_t halfK = K_out >> 1;
+
+    const int32_t n_unique = faf_uniform_i32(ws[0]);
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= n_unique) return;
+
+    const int64_t S = M * A;
+    const int32_t *u_expert = ws + 1;
+    const int32_t *u_count = u_expert + S;
+    const int32_t *u_slots = u_count + S;
+
+    const int32_t eid = faf_uniform_i32(u_expert[u]);
+    const int raw_cnt = faf_uniform_i32(u_count[u]);
+    const int cnt = (raw_cnt < kSmallDedupMaxM) ? raw_cnt : kSmallDedupMaxM;
+    const int32_t *slots = u_slots + u * kSmallDedupMaxM;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t n0 = (static_cast<int64_t>(blockIdx.x) * 32 + lane) * kColChPerLane;
+
+    if (eid < 0 || eid >= E) {
+        if (wid == 0) {
+            for (int r = 0; r < cnt; ++r) {
+                const int64_t row = static_cast<int64_t>(slots[r]) * K_out;
+#pragma unroll
+                for (int c = 0; c < kColChPerLane; ++c) {
+                    if (n0 + c < K_out) partial[row + n0 + c] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_lut[16];
+    // Reuse a single 8 KiB reduction slice across rows in the batch -> keeps LDS tiny for high CU occupancy.
+    __shared__ float s_red[kColSplit][32][kColChPerLane];
+    init_e2m1_f32_lds(s_lut, tid);
+    __syncthreads();
+
+    const uint8_t *q_exp = w_q + static_cast<int64_t>(eid) * I * halfK;
+    const uint8_t *sc_exp = w_sc + static_cast<int64_t>(eid) * B * K_out;
+    const int b_start = wid * (128 / kColSplit);
+    const bool aligned8 = ((K_out & 7) == 0) && ((static_cast<int64_t>(blockIdx.x) + 1) * kColBlockN <= K_out);
+
+    for (int r0 = 0; r0 < cnt; r0 += SlotBatch) {
+        const int batch = (cnt - r0 < SlotBatch) ? (cnt - r0) : SlotBatch;
+        float out_a[SlotBatch][kColChPerLane] = {};
+
+        {
+            auto run_batch = [&](auto tag) {
+                constexpr int R = decltype(tag)::value;
+                const uint16_t *hp[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) hp[r] = h + static_cast<int64_t>(slots[r0 + r]) * I;
+                float a[R][kColChPerLane];
+                if (aligned8) {
+                    mxfp4_col_wave_i4096_u32<R>(s_lut, hp, q_exp + (n0 >> 1), sc_exp + n0, K_out, b_start, lane, a);
+                } else {
+                    mxfp4_col_wave_i4096_tail<R>(s_lut, hp, q_exp, sc_exp, K_out, n0, b_start, lane, a);
+                }
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int c = 0; c < kColChPerLane; ++c) out_a[r][c] = a[r][c];
+                }
+            };
+            if (batch == 1) run_batch(std::integral_constant<int, 1>{});
+            else if (batch == 2) run_batch(std::integral_constant<int, 2>{});
+            else if (batch == 3) run_batch(std::integral_constant<int, 3>{});
+            else run_batch(std::integral_constant<int, 4>{});
+        }
+
+        for (int r = 0; r < batch; ++r) {
+#pragma unroll
+            for (int c = 0; c < kColChPerLane; ++c) s_red[wid][lane][c] = out_a[r][c];
+            __syncthreads();
+            if (wid == 0 && n0 < K_out) {
+                float *dst = partial + static_cast<int64_t>(slots[r0 + r]) * K_out + n0;
+                if (aligned8) {
+                    float4 o0, o1;
+                    o0.x = o0.y = o0.z = o0.w = 0.0f;
+                    o1.x = o1.y = o1.z = o1.w = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < kColSplit; ++w) {
+                        o0.x += s_red[w][lane][0];
+                        o0.y += s_red[w][lane][1];
+                        o0.z += s_red[w][lane][2];
+                        o0.w += s_red[w][lane][3];
+                        o1.x += s_red[w][lane][4];
+                        o1.y += s_red[w][lane][5];
+                        o1.z += s_red[w][lane][6];
+                        o1.w += s_red[w][lane][7];
+                    }
+                    *reinterpret_cast<float4 *>(dst) = o0;
+                    *reinterpret_cast<float4 *>(dst + 4) = o1;
+                } else {
+#pragma unroll
+                    for (int c = 0; c < kColChPerLane; ++c) {
+                        if (n0 + c < K_out) {
+                            float s = 0.0f;
+#pragma unroll
+                            for (int w = 0; w < kColSplit; ++w) s += s_red[w][lane][c];
+                            dst[c] = s;
+                        }
+                    }
+                }
+            }
+            if (r + 1 < batch || r0 + SlotBatch < cnt) __syncthreads();
+        }
+    }
+}
+
+// Grouped WMMA prefill reading column-major W2 [E, I, K_out/2] with coalesced loads.
+// Populates the exact same XOR-swizzled s_b[8][BN] layout and WMMA loop as mxfp4_swz_* -> 0-ULP.
+template <int BN, typename OutT>
+__launch_bounds__(256) FAF_CUMODE __global__
+void mxfp4_swz_col_128xBN_bk64_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ w_q,
+                                      const uint8_t *__restrict__ w_sc, int64_t E, const int32_t *__restrict__ ws,
+                                      int64_t M, int64_t A, int64_t N, int64_t K, int64_t x_ld,
+                                      void *__restrict__ out) {
+    static_assert(BN == 64 || BN == 128, "BN must be 64 or 128");
+    const int64_t S = M * A;
+    const int64_t wt = static_cast<int64_t>(blockIdx.y);
+    int32_t n_tiles = 0, eid = 0, tile_s0 = 0, rows = 0;
+    read_grouped_tile<128>(ws, S, E, wt, n_tiles, eid, tile_s0, rows);
+    if (wt >= n_tiles || eid < 0 || eid >= E || rows <= 0) return;
+    const int64_t n0 = static_cast<int64_t>(blockIdx.x) * BN;
+    if (n0 >= N) return;
+    const int32_t *slots = ws + 4 + (E + 2);
+
+    __shared__ __align__(16) uint4 s_a[8][128];
+    __shared__ __align__(16) uint4 s_b[8][BN];
+
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int col = lane & 15;
+    const int64_t halfN = N >> 1;
+    const int64_t B = K >> 5;
+    const uint8_t *q_exp = w_q + static_cast<int64_t>(eid) * K * halfN;
+    const uint8_t *sc_exp = w_sc + static_cast<int64_t>(eid) * B * N;
+
+    const int a_p = tid & 7, a_r = tid >> 3;
+    auto load_a = [&](int64_t k0, int r) -> uint4 {
+        if (r >= rows) return make_uint4(0u, 0u, 0u, 0u);
+        return *reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(tile_s0 + r) * x_ld + k0 + a_p * 8);
+    };
+
+    // 256 threads = 8 planes (bp=0..7, 8 consecutive k values per plane) x 32 channel lanes.
+    constexpr int kChPerLane = BN / 32;  // 2 for BN=64 (1 byte/lane), 4 for BN=128 (2 bytes/lane)
+    const int bp = tid >> 5;
+    const int c0 = lane * kChPerLane;
+    const bool aligned_vec = ((N % kChPerLane) == 0) && ((n0 + c0 + kChPerLane) <= N);
+
+    auto load_b_plane = [&](int64_t k0, uint32_t &sc_pack, uint16_t (&qk)[8]) {
+        const int64_t k_base = k0 + bp * 8;
+        const int64_t sc_blk = (k0 >> 5) + (bp >> 2);
+        const int64_t gn = n0 + c0;
+        if (aligned_vec) {
+            if constexpr (kChPerLane == 4) {
+                sc_pack = *reinterpret_cast<const uint32_t *>(sc_exp + sc_blk * N + gn);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    qk[i] = *reinterpret_cast<const uint16_t *>(q_exp + (k_base + i) * halfN + (gn >> 1));
+                }
+            } else {
+                sc_pack = *reinterpret_cast<const uint16_t *>(sc_exp + sc_blk * N + gn);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    qk[i] = q_exp[(k_base + i) * halfN + (gn >> 1)];
+                }
+            }
+        } else {
+            sc_pack = 0u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qk[i] = 0u;
+#pragma unroll
+            for (int c = 0; c < kChPerLane; ++c) {
+                if (gn + c < N) {
+                    sc_pack |= static_cast<uint32_t>(sc_exp[sc_blk * N + gn + c]) << (8 * c);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const uint8_t qb = q_exp[(k_base + i) * halfN + ((gn + c) >> 1)];
+                        const uint16_t nib = ((gn + c) & 1) ? (qb >> 4) : (qb & 0x0Fu);
+                        qk[i] |= static_cast<uint16_t>(nib << (4 * c));
+                    }
+                }
+            }
+        }
+    };
+
+    uint4 a0 = load_a(0, a_r), a1 = load_a(0, a_r + 32), a2 = load_a(0, a_r + 64), a3 = load_a(0, a_r + 96);
+    uint32_t sc_pack = 0u;
+    uint16_t qk[8] = {};
+    load_b_plane(0, sc_pack, qk);
+
+    constexpr int kWmDiv = (BN == 128) ? 2 : 1;
+    constexpr int kWnMask = (BN == 128) ? 3 : 1;
+    constexpr int kRmTiles = (BN == 128) ? 4 : 2;
+    const int wm = wid >> kWmDiv;
+    const int wn = wid & kWnMask;
+    wmma_f32x8 acc[kRmTiles][2] = {};
+    const int lrm = min(kRmTiles, max(0, (rows - wm * (kRmTiles * 16) + 15) >> 4));
+
+    for (int64_t k0 = 0; k0 < K; k0 += 64) {
+        if (k0) lds_barrier();
+        s_a[a_p][a_r ^ a_p] = a0;
+        s_a[a_p][(a_r + 32) ^ a_p] = a1;
+        s_a[a_p][(a_r + 64) ^ a_p] = a2;
+        s_a[a_p][(a_r + 96) ^ a_p] = a3;
+#pragma unroll
+        for (int c = 0; c < kChPerLane; ++c) {
+            const uint32_t sc_c = (sc_pack >> (8 * c)) & 0xFFu;
+            if (sc_c == 0u) {
+                s_b[bp][(c0 + c) ^ bp] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const uint32_t sh = 4u * static_cast<uint32_t>(c);
+                const uint32_t word = (((qk[0] >> sh) & 0xFu) << 0) | (((qk[1] >> sh) & 0xFu) << 4) |
+                                      (((qk[2] >> sh) & 0xFu) << 8) | (((qk[3] >> sh) & 0xFu) << 12) |
+                                      (((qk[4] >> sh) & 0xFu) << 16) | (((qk[5] >> sh) & 0xFu) << 20) |
+                                      (((qk[6] >> sh) & 0xFu) << 24) | (((qk[7] >> sh) & 0xFu) << 28);
+                const Mxfp4Bf16Perm perm(sc_c);
+                s_b[bp][(c0 + c) ^ bp] = perm.decode_word(word);
+            }
+        }
+        const int64_t nk0 = k0 + 64;
+        if (nk0 < K) {
+            a0 = load_a(nk0, a_r);
+            a1 = load_a(nk0, a_r + 32);
+            a2 = load_a(nk0, a_r + 64);
+            a3 = load_a(nk0, a_r + 96);
+            load_b_plane(nk0, sc_pack, qk);
+        }
+        lds_barrier();
+        if (lrm > 0) {
+#pragma unroll
+            for (int p = 0; p < 8; p += 2) {
+                const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
+                const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
+                const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
+                const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
+#pragma unroll
+                for (int r = 0; r < kRmTiles; ++r) {
+                    if (r < lrm) {
+                        const uint4 ua[2] = {s_a[p][(wm * (kRmTiles * 16) + r * 16 + col) ^ p],
+                                             s_a[p + 1][(wm * (kRmTiles * 16) + r * 16 + col) ^ (p + 1)]};
+                        const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
+                        acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
+                        acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int im = 0; im < kRmTiles; ++im) {
+        if (im >= lrm) break;
+#pragma unroll
+        for (int jn = 0; jn < 2; ++jn) {
+            const int64_t gn = n0 + wn * 32 + jn * 16 + col;
+            if (gn >= N) continue;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int rm = wm * (kRmTiles * 16) + im * 16 + wmma_c_row(v);
+                if (rm >= rows) continue;
+                mxfp4_swz_store_val<false, OutT>(out, slots, tile_s0 + rm, N, gn, acc[im][jn][v], 0.0f);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+void repack_mxfp4_to_col_major(const uint8_t *q_in, const uint8_t *sc_in, uint8_t *q_out, uint8_t *sc_out,
+                               int64_t E, int64_t K_out, int64_t I, hipStream_t stream) {
+    FAF_CHECK(q_in != nullptr && sc_in != nullptr && q_out != nullptr && sc_out != nullptr,
+              "repack_mxfp4_to_col_major: null pointer");
+    FAF_CHECK(q_in != q_out && sc_in != sc_out, "repack_mxfp4_to_col_major: input and output must not alias");
+    FAF_CHECK(E >= 1 && K_out >= 2 && (K_out & 1) == 0 && I >= 32 && (I % 32) == 0,
+              "repack_mxfp4_to_col_major: invalid shape");
+    const dim3 block(32, 8);
+    {
+        const int64_t P = I >> 1;
+        const int64_t halfK = K_out >> 1;
+        const dim3 grid(static_cast<unsigned>((P + 31) / 32), static_cast<unsigned>((halfK + 31) / 32),
+                        static_cast<unsigned>(E));
+        hipLaunchKernelGGL(mxfp4_repack_col_q_kernel, grid, block, 0, stream, q_in, q_out, E, K_out, I);
+    }
+    {
+        const int64_t B = I >> 5;
+        const dim3 grid(static_cast<unsigned>((B + 31) / 32), static_cast<unsigned>((K_out + 31) / 32),
+                        static_cast<unsigned>(E));
+        hipLaunchKernelGGL(mxfp4_transpose_bytes_3d_kernel, grid, block, 0, stream, sc_in, sc_out, E, K_out, B);
+    }
+    FAF_HIP_CHECK(hipGetLastError(), "repack_mxfp4_to_col_major launch");
+}
 
 void linear_mxfp4_experts_gather_clamped_relu2(const void *x, const Mxfp4DeviceView &w1, int64_t E,
                                                const int32_t *ids, int64_t M, int64_t A, void *h,
                                                float clamp_scale, Act act, hipStream_t stream) {
     if (M <= 0 || A <= 0) return;
-    FAF_CHECK(E >= 1 && w1.G == 32 && w1.K % 32 == 0 && w1.N % E == 0,
+    FAF_CHECK(E >= 1 && w1.G == 32 && w1.K % 32 == 0 && w1.N % E == 0 && w1.layout == WeightLayout::RowMajor,
                 "linear_mxfp4_experts_gather_clamped_relu2: invalid w1 shape");
     const int64_t I = w1.N / E;
     const int64_t K = w1.K;
@@ -1830,7 +2462,7 @@ void linear_mxfp4_experts_gather_clamped_relu2_dedup(const void *x, const Mxfp4D
                                                      const void *ws, size_t ws_bytes, int64_t M, int64_t A, void *h,
                                                      float clamp_scale, Act act, hipStream_t stream) {
     if (M <= 0 || A <= 0) return;
-    FAF_CHECK(E >= 1 && w1.G == 32 && w1.K % 256 == 0 && w1.N % E == 0,
+    FAF_CHECK(E >= 1 && w1.G == 32 && w1.K % 256 == 0 && w1.N % E == 0 && w1.layout == WeightLayout::RowMajor,
                 "linear_mxfp4_experts_gather_clamped_relu2_dedup: invalid w1 shape");
     FAF_CHECK(ws != nullptr && ws_bytes >= moe_dedup_small_bytes(M, A),
                 "linear_mxfp4_experts_gather_clamped_relu2_dedup: invalid workspace");
@@ -1875,24 +2507,38 @@ void linear_mxfp4_experts_combine(const void *h, const Mxfp4DeviceView &w2, int6
     const int64_t K_out = w2.N / E;
     const int64_t I = w2.K;
     if (partial != nullptr) {
-        const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
         if (act == Act::BF16) {
-            if (I == 4096) {
-                hipLaunchKernelGGL(mxfp4_combine_partial_i4096_nt_kernel, grid, dim3(kDedupThreads), 0, stream,
+            if (w2.layout == WeightLayout::ColMajor) {
+                FAF_CHECK(I == 4096 && (K_out & 1) == 0,
+                          "linear_mxfp4_experts_combine: ColMajor requires I=4096 and even K_out");
+                const dim3 cgrid(static_cast<unsigned>((K_out + kColBlockN - 1) / kColBlockN),
+                                 static_cast<unsigned>(M * A));
+                hipLaunchKernelGGL(mxfp4_combine_partial_col_i4096_kernel, cgrid, dim3(kColThreads), 0, stream,
                                    static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out, partial);
             } else {
-                hipLaunchKernelGGL(mxfp4_combine_partial_nolds_kernel<uint16_t>, grid, dim3(kDedupThreads), 0, stream,
-                                   static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out, I, partial);
+                const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
+                if (I == 4096) {
+                    hipLaunchKernelGGL(mxfp4_combine_partial_i4096_nt_kernel, grid, dim3(kDedupThreads), 0, stream,
+                                       static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out,
+                                       partial);
+                } else {
+                    hipLaunchKernelGGL(mxfp4_combine_partial_nolds_kernel<uint16_t>, grid, dim3(kDedupThreads), 0,
+                                       stream, static_cast<const uint16_t *>(h), w2.q, w2.scale, E, ids, M, A, K_out,
+                                       I, partial);
+                }
             }
             launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y),
                                                     norm_w, norm_eps, stream);
         } else {
+            FAF_CHECK(w2.layout == WeightLayout::RowMajor, "linear_mxfp4_experts_combine: ColMajor requires BF16");
+            const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
             hipLaunchKernelGGL(mxfp4_combine_partial_nolds_kernel<float>, grid, dim3(kDedupThreads), 0, stream,
                                static_cast<const float *>(h), w2.q, w2.scale, E, ids, M, A, K_out, I, partial);
             launch_mxfp4_combine_reduce_t<float>(partial, ids, coef, E, M, A, K_out, static_cast<float *>(y), norm_w,
                                                  norm_eps, stream);
         }
     } else {
+        FAF_CHECK(w2.layout == WeightLayout::RowMajor, "linear_mxfp4_experts_combine: ColMajor requires partial");
         const dim3 grid(static_cast<unsigned>((K_out + kDecodeWaves - 1) / kDecodeWaves), static_cast<unsigned>(M));
         if (act == Act::BF16) {
             hipLaunchKernelGGL(mxfp4_combine_kernel<uint16_t>, grid, dim3(kDecodeThreads), 0, stream,
@@ -1920,7 +2566,15 @@ void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2
     const int64_t I = w2.K;
     const dim3 grid(static_cast<unsigned>((K_out + 3) / 4), static_cast<unsigned>(M * A));
     if (act == Act::BF16) {
-        if (I == 4096) {
+        if (w2.layout == WeightLayout::ColMajor) {
+            FAF_CHECK(I == 4096 && (K_out & 1) == 0,
+                      "linear_mxfp4_experts_combine_dedup: ColMajor requires I=4096 and even K_out");
+            const dim3 cgrid(static_cast<unsigned>((K_out + kColBlockN - 1) / kColBlockN),
+                             static_cast<unsigned>(M * A));
+            hipLaunchKernelGGL((mxfp4_combine_partial_dedup_col_i4096_kernel<kColSlotBatch>), cgrid,
+                               dim3(kColThreads), 0, stream, static_cast<const uint16_t *>(h), w2.q, w2.scale, E,
+                               static_cast<const int32_t *>(ws), M, A, K_out, partial);
+        } else if (I == 4096) {
             hipLaunchKernelGGL(mxfp4_combine_partial_dedup_i4096_nt_kernel, grid, dim3(kDedupThreads), 0, stream,
                                static_cast<const uint16_t *>(h), w2.q, w2.scale, E,
                                static_cast<const int32_t *>(ws), M, A, K_out, partial);
@@ -1932,6 +2586,7 @@ void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2
         launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y), norm_w,
                                                 norm_eps, stream);
     } else {
+        FAF_CHECK(w2.layout == WeightLayout::RowMajor, "linear_mxfp4_experts_combine_dedup: ColMajor requires BF16");
         hipLaunchKernelGGL((mxfp4_combine_partial_dedup_nolds_kernel<float, 2>), grid, dim3(kDedupThreads), 0,
                            stream, static_cast<const float *>(h), w2.q, w2.scale, E,
                            static_cast<const int32_t *>(ws), M, A, K_out, I, partial);
@@ -1946,7 +2601,7 @@ void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp
                                                        void *h, float clamp_scale, Act act, hipStream_t stream,
                                                        void *x_grouped, int64_t h_ld) {
     if (M <= 0 || A <= 0) return;
-    FAF_CHECK(E >= 1 && w1.G == 32 && w1.K % 64 == 0 && w1.N % E == 0,
+    FAF_CHECK(E >= 1 && w1.G == 32 && w1.K % 64 == 0 && w1.N % E == 0 && w1.layout == WeightLayout::RowMajor,
                 "linear_mxfp4_experts_gather_clamped_relu2_grouped: invalid w1 shape");
     FAF_CHECK(ws != nullptr && ws_bytes >= moe_route_workspace_bytes(M, A, E),
                 "linear_mxfp4_experts_gather_clamped_relu2_grouped: invalid workspace");
@@ -2059,6 +2714,26 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
     const int64_t x_ld = (h_ld > 0) ? h_ld : I;
     FAF_CHECK(x_ld >= I && (x_ld == I || (act == Act::BF16 && (I % 64) == 0 && (x_ld % 8) == 0)),
               "linear_mxfp4_experts_combine_grouped: invalid h_ld=", x_ld);
+    if (w2.layout == WeightLayout::ColMajor) {
+        FAF_CHECK(act == Act::BF16 && (I % 64) == 0 && (K_out & 1) == 0,
+                  "linear_mxfp4_experts_combine_grouped: ColMajor requires BF16, I % 64 == 0, even K_out");
+        const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
+        if (S / E >= 128) {
+            const dim3 grid(static_cast<unsigned>((K_out + 127) / 128), static_cast<unsigned>(max_xtiles));
+            hipLaunchKernelGGL((mxfp4_swz_col_128xBN_bk64_kernel<128, float>), grid, dim3(256), 0, stream,
+                               static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, K_out, I, x_ld, partial);
+        } else {
+            const dim3 grid(static_cast<unsigned>((K_out + 63) / 64), static_cast<unsigned>(max_xtiles));
+            hipLaunchKernelGGL((mxfp4_swz_col_128xBN_bk64_kernel<64, float>), grid, dim3(256), 0, stream,
+                               static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
+                               M, A, K_out, I, x_ld, partial);
+        }
+        launch_mxfp4_combine_reduce_t<uint16_t>(partial, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y),
+                                                norm_w, norm_eps, stream);
+        FAF_HIP_CHECK(hipGetLastError(), "moe_mxfp4 grouped combine col launch");
+        return;
+    }
     if (act == Act::BF16 && (I % 64) == 0) {
         if (S / E >= 128) {
             const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);

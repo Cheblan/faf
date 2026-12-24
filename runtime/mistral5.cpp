@@ -34,6 +34,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -272,6 +273,61 @@ Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allo
         p16_list.push_back(&mtp_.block.shared_w2);
     }
     repack_to_panel16(p16_list, "mistral5");
+
+    // Clean-room column-major MXFP4 W2 repack for single-zero scalar FP32 ReLU^2 skipping.
+    // Enabled by default; set FAF_MXFP4_W2_SPARSE=0 (or off) to keep row-major dot2.
+    const char *w2_sparse_env = std::getenv("FAF_MXFP4_W2_SPARSE");
+    const bool w2_sparse_on =
+        (w2_sparse_env == nullptr) ||
+        (std::strcmp(w2_sparse_env, "0") != 0 && std::strcmp(w2_sparse_env, "off") != 0);
+    if (w2_sparse_on) {
+        std::vector<Mxfp4DeviceView *> w2_list;
+        for (auto &b : blocks_) {
+            if (b.experts_w2.q != nullptr) w2_list.push_back(&b.experts_w2);
+        }
+        if (has_mtp_ && mtp_.block.experts_w2.q != nullptr) {
+            w2_list.push_back(&mtp_.block.experts_w2);
+        }
+        if (!w2_list.empty()) {
+            const int64_t E = dims_.experts;
+            size_t max_q = 0, max_sc = 0;
+            for (const Mxfp4DeviceView *w : w2_list) {
+                if (w->G != 32 || w->K != 4096 || (w->N % E) != 0) continue;
+                if (((w->N / E) & 1) != 0) continue;
+                max_q = std::max(max_q, static_cast<size_t>(w->N) * static_cast<size_t>(w->K / 2));
+                max_sc = std::max(max_sc, static_cast<size_t>(w->N) * static_cast<size_t>(w->K / 32));
+            }
+            if (max_q > 0 && max_sc > 0) {
+                const auto t0 = std::chrono::steady_clock::now();
+                DeviceBuffer<uint8_t> tmp_q(max_q, "mxfp4_col_tmp_q");
+                DeviceBuffer<uint8_t> tmp_sc(max_sc, "mxfp4_col_tmp_sc");
+                size_t total_bytes = 0;
+                for (Mxfp4DeviceView *w : w2_list) {
+                    if (w->G != 32 || w->K != 4096 || (w->N % E) != 0) continue;
+                    const int64_t K_out = w->N / E;
+                    if ((K_out & 1) != 0) continue;
+                    const int64_t I = w->K;
+                    const size_t qb = static_cast<size_t>(w->N) * static_cast<size_t>(I / 2);
+                    const size_t sb = static_cast<size_t>(w->N) * static_cast<size_t>(I / 32);
+                    repack_mxfp4_to_col_major(w->q, w->scale, tmp_q.get(), tmp_sc.get(), E, K_out, I, nullptr);
+                    FAF_HIP_CHECK(
+                        hipMemcpyAsync(const_cast<uint8_t *>(w->q), tmp_q.get(), qb, hipMemcpyDeviceToDevice, nullptr),
+                        "mxfp4 col repack q copy");
+                    FAF_HIP_CHECK(hipMemcpyAsync(const_cast<uint8_t *>(w->scale), tmp_sc.get(), sb,
+                                                 hipMemcpyDeviceToDevice, nullptr),
+                                  "mxfp4 col repack scale copy");
+                    w->layout = WeightLayout::ColMajor;
+                    total_bytes += qb + sb;
+                }
+                FAF_HIP_CHECK(hipStreamSynchronize(nullptr), "mxfp4 col repack sync");
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                slog(LogLevel::Info,
+                     "startup: [mistral5] repacked %zu MXFP4 W2 tensors (%zu MiB) to ColMajor (scalar FP32 single-zero) in %.1f ms",
+                     w2_list.size(), total_bytes / (1024 * 1024), ms);
+            }
+        }
+    }
 }
 
 void Mistral5Model::make_draft_head(const std::vector<int32_t> &selected_rows) {

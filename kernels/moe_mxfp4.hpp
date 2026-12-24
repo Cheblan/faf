@@ -52,4 +52,11 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
                                           int64_t M, int64_t A, void *y, Act act, hipStream_t stream,
                                           const float *norm_w = nullptr, float norm_eps = 1e-6f, int64_t h_ld = 0);
 
+// Transpose row-major MXFP4 expert tensor [E, K_out, I] into column-major layout by single input neuron k:
+//   q_out[(eid * I + k) * (K_out/2) + j]  (low nibble = 2*j, high nibble = 2*j+1)
+//   sc_out[(eid * (I/32) + b) * K_out + n] = sc_in[(eid * K_out + n) * (I/32) + b]
+// Requires K_out % 2 == 0 and I % 32 == 0. Buffers q_out/sc_out must not alias q_in/sc_in.
+void repack_mxfp4_to_col_major(const uint8_t *q_in, const uint8_t *sc_in, uint8_t *q_out, uint8_t *sc_out,
+                               int64_t E, int64_t K_out, int64_t I, hipStream_t stream);
+
 }  // namespace faf::kernels

@@ -22,6 +22,7 @@
 #include "runtime/device_buffer.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -968,6 +969,217 @@ void bench_mistral5(hipStream_t stream) {
     }
 }
 
+void test_moe_mxfp4_col_major(hipStream_t stream) {
+    std::mt19937 rng(20261224);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> prob(0.0f, 1.0f);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> sc_dist(118, 134);
+
+    constexpr int64_t I = 4096;
+    constexpr int64_t P = I / 2;
+    constexpr int64_t B = I / 32;
+
+    auto run_shape = [&](int64_t E, int64_t K_out, const char *label) {
+        std::vector<uint8_t> w_q(E * K_out * P), w_sc(E * K_out * B);
+        for (auto &v : w_q) v = static_cast<uint8_t>(byte_dist(rng));
+        for (auto &v : w_sc) v = static_cast<uint8_t>(sc_dist(rng));
+        // Exercise boundary UE8M0 scales (0, 1, 2, 127, 253, 254).
+        if (w_sc.size() >= 6) {
+            const uint8_t edges[6] = {0, 1, 2, 127, 253, 254};
+            for (int i = 0; i < 6; ++i) w_sc[i * (w_sc.size() / 6)] = edges[i];
+        }
+
+        DeviceBuffer<uint8_t> d_q(w_q.size(), "cm_q"), d_sc(w_sc.size(), "cm_sc");
+        DeviceBuffer<uint8_t> d_cq(w_q.size(), "cm_cq"), d_csc(w_sc.size(), "cm_csc");
+        FAF_HIP_CHECK(hipMemcpyAsync(d_q.get(), w_q.data(), w_q.size(), hipMemcpyHostToDevice, stream), "h2d q");
+        FAF_HIP_CHECK(hipMemcpyAsync(d_sc.get(), w_sc.data(), w_sc.size(), hipMemcpyHostToDevice, stream), "h2d sc");
+        repack_mxfp4_to_col_major(d_q.get(), d_sc.get(), d_cq.get(), d_csc.get(), E, K_out, I, stream);
+
+        std::vector<uint8_t> h_cq(w_q.size()), h_csc(w_sc.size());
+        FAF_HIP_CHECK(hipMemcpyAsync(h_cq.data(), d_cq.get(), h_cq.size(), hipMemcpyDeviceToHost, stream), "d2h cq");
+        FAF_HIP_CHECK(hipMemcpyAsync(h_csc.data(), d_csc.get(), h_csc.size(), hipMemcpyDeviceToHost, stream), "d2h csc");
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync repack");
+        const int64_t halfK = K_out / 2;
+        for (int64_t e = 0; e < E; ++e) {
+            for (int64_t n = 0; n < K_out; ++n) {
+                for (int64_t k = 0; k < I; ++k) {
+                    const uint8_t qb_in = w_q[(e * K_out + n) * P + (k >> 1)];
+                    const uint8_t nib_in = (k & 1) ? (qb_in >> 4) : (qb_in & 0x0Fu);
+                    const uint8_t qb_out = h_cq[(e * I + k) * halfK + (n >> 1)];
+                    const uint8_t nib_out = (n & 1) ? (qb_out >> 4) : (qb_out & 0x0Fu);
+                    FAF_CHECK(nib_in == nib_out, "col repack nibble mismatch e=", e, " n=", n, " k=", k);
+                }
+                for (int64_t b = 0; b < B; ++b) {
+                    FAF_CHECK(h_csc[(e * B + b) * K_out + n] == w_sc[(e * K_out + n) * B + b],
+                              "col repack sc mismatch");
+                }
+            }
+        }
+
+        Mxfp4DeviceView v_rm{d_q.get(), d_sc.get(), E * K_out, I, 32, WeightLayout::RowMajor};
+        Mxfp4DeviceView v_pm{d_cq.get(), d_csc.get(), E * K_out, I, 32, WeightLayout::ColMajor};
+
+        auto check_decode = [&](int64_t M, int64_t A, double nz_prob, bool force_collisions, bool edge_inputs) {
+            const int64_t S = M * A;
+            std::vector<uint16_t> h(S * I, 0);
+            std::vector<int32_t> ids(S);
+            std::vector<float> coef(S);
+            std::vector<float> norm_w(K_out);
+            for (auto &v : norm_w) v = 0.5f + 0.5f * prob(rng);
+            for (int64_t s = 0; s < S; ++s) {
+                if (force_collisions) {
+                    // Force expert 0 to take 10 slots across multiple SlotBatch=4 passes;
+                    // distribute remaining slots across other experts (respecting unique-per-token top-k <= kSmallDedupMaxM).
+                    ids[s] = (s < 10) ? 0 : static_cast<int32_t>(1 + (s % (E - 1)));
+                } else {
+                    ids[s] = static_cast<int32_t>(s % E);
+                }
+                coef[s] = 0.1f + 0.9f * prob(rng);
+                if (edge_inputs && s == 0) {
+                    // All zeros.
+                } else if (edge_inputs && s == 1) {
+                    // Single non-zero in even lane of pair 3 and odd lane of pair 517, plus -0.0 pairs.
+                    h[s * I + 6] = f32_to_bf16(1.25f);
+                    h[s * I + 517 * 2 + 1] = f32_to_bf16(0.75f);
+                    h[s * I + 100 * 2] = 0x8000u;
+                    h[s * I + 100 * 2 + 1] = 0x8000u;
+                } else {
+                    for (int64_t i = 0; i < I; ++i) {
+                        h[s * I + i] = (prob(rng) < nz_prob) ? f32_to_bf16(std::abs(dist(rng))) : 0u;
+                    }
+                }
+            }
+            if (edge_inputs && S >= 3) ids[2] = -1;
+            if (edge_inputs && S >= 4) ids[3] = static_cast<int32_t>(E);
+
+            DeviceBuffer<uint16_t> d_h(S * I, "pm_h"), d_y1(M * K_out, "pm_y1"), d_y2(M * K_out, "pm_y2");
+            DeviceBuffer<int32_t> d_ids(S, "pm_ids");
+            DeviceBuffer<float> d_coef(S, "pm_coef"), d_nw(K_out, "pm_nw");
+            DeviceBuffer<float> d_p1(S * K_out, "pm_p1"), d_p2(S * K_out, "pm_p2");
+            DeviceBuffer<uint8_t> d_ws(moe_dedup_small_bytes(std::max<int64_t>(M, 2), A), "pm_ws");
+            DeviceBuffer<uint32_t> d_err(1, "pm_err");
+
+            FAF_HIP_CHECK(hipMemcpyAsync(d_h.get(), h.data(), h.size() * 2, hipMemcpyHostToDevice, stream), "h");
+            FAF_HIP_CHECK(hipMemcpyAsync(d_ids.get(), ids.data(), ids.size() * 4, hipMemcpyHostToDevice, stream), "ids");
+            FAF_HIP_CHECK(hipMemcpyAsync(d_coef.get(), coef.data(), coef.size() * 4, hipMemcpyHostToDevice, stream), "cf");
+            FAF_HIP_CHECK(hipMemcpyAsync(d_nw.get(), norm_w.data(), norm_w.size() * 4, hipMemcpyHostToDevice, stream), "nw");
+
+            if (M == 1) {
+                linear_mxfp4_experts_combine(d_h.get(), v_rm, E, d_ids.get(), d_coef.get(), M, A, d_y1.get(),
+                                             Act::BF16, stream, d_p1.get(), d_nw.get(), 1e-6f);
+                linear_mxfp4_experts_combine(d_h.get(), v_pm, E, d_ids.get(), d_coef.get(), M, A, d_y2.get(),
+                                             Act::BF16, stream, d_p2.get(), d_nw.get(), 1e-6f);
+            } else {
+                // Reference is PairMajor M=1 row-by-row: verifies exact 0-ULP bare (M=1) == dedup (M=2..32).
+                for (int64_t m = 0; m < M; ++m) {
+                    linear_mxfp4_experts_combine(d_h.get() + m * A * I, v_pm, E, d_ids.get() + m * A,
+                                                 d_coef.get() + m * A, 1, A, d_y1.get() + m * K_out, Act::BF16, stream,
+                                                 d_p1.get() + m * A * K_out, d_nw.get(), 1e-6f);
+                }
+                moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), d_ws.size(), d_err.get(), stream);
+                linear_mxfp4_experts_combine_dedup(d_h.get(), v_pm, E, d_ids.get(), d_coef.get(), d_ws.get(),
+                                                   d_ws.size(), d_p2.get(), M, A, d_y2.get(), Act::BF16, stream,
+                                                   d_nw.get(), 1e-6f);
+            }
+
+            std::vector<uint32_t> p1(S * K_out), p2(S * K_out);
+            std::vector<uint16_t> y1(M * K_out), y2(M * K_out);
+            FAF_HIP_CHECK(hipMemcpyAsync(p1.data(), d_p1.get(), p1.size() * 4, hipMemcpyDeviceToHost, stream), "d2h p1");
+            FAF_HIP_CHECK(hipMemcpyAsync(p2.data(), d_p2.get(), p2.size() * 4, hipMemcpyDeviceToHost, stream), "d2h p2");
+            FAF_HIP_CHECK(hipMemcpyAsync(y1.data(), d_y1.get(), y1.size() * 2, hipMemcpyDeviceToHost, stream), "d2h y1");
+            FAF_HIP_CHECK(hipMemcpyAsync(y2.data(), d_y2.get(), y2.size() * 2, hipMemcpyDeviceToHost, stream), "d2h y2");
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+
+            if (M == 1) {
+                // PairMajor M=1 vs RowMajor M=1: FP32 split-8 reorder only (check against RMS/max scale).
+                double max_abs = 0.0, max_ref = 0.0;
+                for (size_t i = 0; i < p1.size(); ++i) {
+                    const double f1 = std::bit_cast<float>(p1[i]), f2 = std::bit_cast<float>(p2[i]);
+                    if (!std::isfinite(f1) || !std::isfinite(f2)) continue;
+                    max_abs = std::max(max_abs, std::abs(f1 - f2));
+                    max_ref = std::max(max_ref, std::abs(f1));
+                    if (f1 == 0.0) FAF_CHECK(f2 == 0.0, "PairMajor non-zero where RowMajor is zero");
+                }
+                const double rel_max = max_abs / std::max(1.0, max_ref);
+                FAF_CHECK(rel_max < 1e-5, "PairMajor vs RowMajor M=1 drift (", label, " nz=", nz_prob,
+                          "): rel_max=", rel_max, " max_abs=", max_abs, " max_ref=", max_ref);
+            } else {
+                size_t diff_p = 0, diff_y = 0;
+                for (size_t i = 0; i < p1.size(); ++i) {
+                    if (p1[i] != p2[i]) ++diff_p;
+                }
+                for (size_t i = 0; i < y1.size(); ++i) {
+                    if (y1[i] != y2[i]) ++diff_y;
+                }
+                FAF_CHECK(diff_p == 0 && diff_y == 0, "PairMajor M=1 vs dedup mismatch (", label, " M=", M,
+                          " nz=", nz_prob, " coll=", force_collisions, " edge=", edge_inputs,
+                          "): diff_p=", diff_p, " diff_y=", diff_y);
+            }
+        };
+
+        check_decode(1, 10, 0.25, false, false);
+        check_decode(1, 10, 0.50, false, false);
+        check_decode(1, 10, 1.00, false, false);
+        check_decode(1, 10, 0.00, false, true);
+        check_decode(2, 10, 0.35, false, true);
+        check_decode(4, 10, 0.35, false, false);
+        check_decode(8, 10, 0.30, true, false);
+        check_decode(16, 10, 0.30, true, true);
+        if (E >= 11) check_decode(32, 10, 0.25, true, false);
+
+        // Grouped WMMA prefill 0-ULP check (both BN=64 and BN=128 paths).
+        for (int64_t M : {int64_t(33), int64_t(64)}) {
+            const int64_t A = 10;
+            const int64_t S = M * A;
+            const int64_t h_ld = I + 64;
+            std::vector<uint16_t> h(S * h_ld, 0);
+            std::vector<int32_t> ids(S);
+            std::vector<float> coef(S);
+            for (int64_t s = 0; s < S; ++s) {
+                ids[s] = static_cast<int32_t>((s * 3) % E);
+                coef[s] = 0.2f + 0.5f * prob(rng);
+                for (int64_t i = 0; i < I; ++i) {
+                    h[s * h_ld + i] = (prob(rng) < 0.35) ? f32_to_bf16(std::abs(dist(rng))) : 0u;
+                }
+            }
+            DeviceBuffer<uint16_t> d_h(h.size(), "pg_h"), d_y1(M * K_out, "pg_y1"), d_y2(M * K_out, "pg_y2");
+            DeviceBuffer<int32_t> d_ids(S, "pg_ids");
+            DeviceBuffer<uint32_t> d_err(1, "pg_err");
+            DeviceBuffer<float> d_coef(S, "pg_cf"), d_p1(S * K_out, "pg_p1"), d_p2(S * K_out, "pg_p2");
+            DeviceBuffer<uint8_t> d_ws(moe_route_workspace_bytes(M, A, E), "pg_ws");
+            FAF_HIP_CHECK(hipMemcpyAsync(d_h.get(), h.data(), h.size() * 2, hipMemcpyHostToDevice, stream), "h");
+            FAF_HIP_CHECK(hipMemcpyAsync(d_ids.get(), ids.data(), ids.size() * 4, hipMemcpyHostToDevice, stream), "ids");
+            FAF_HIP_CHECK(hipMemcpyAsync(d_coef.get(), coef.data(), coef.size() * 4, hipMemcpyHostToDevice, stream), "cf");
+            moe_group_routes(d_ids.get(), M, A, E, d_ws.get(), d_ws.size(), d_err.get(), stream);
+            linear_mxfp4_experts_combine_grouped(d_h.get(), v_rm, E, d_ids.get(), d_coef.get(), d_ws.get(),
+                                                 d_ws.size(), d_p1.get(), M, A, d_y1.get(), Act::BF16, stream,
+                                                 nullptr, 1e-6f, h_ld);
+            linear_mxfp4_experts_combine_grouped(d_h.get(), v_pm, E, d_ids.get(), d_coef.get(), d_ws.get(),
+                                                 d_ws.size(), d_p2.get(), M, A, d_y2.get(), Act::BF16, stream,
+                                                 nullptr, 1e-6f, h_ld);
+            std::vector<uint32_t> p1(S * K_out), p2(S * K_out);
+            std::vector<uint16_t> y1(M * K_out), y2(M * K_out);
+            FAF_HIP_CHECK(hipMemcpyAsync(p1.data(), d_p1.get(), p1.size() * 4, hipMemcpyDeviceToHost, stream), "p1");
+            FAF_HIP_CHECK(hipMemcpyAsync(p2.data(), d_p2.get(), p2.size() * 4, hipMemcpyDeviceToHost, stream), "p2");
+            FAF_HIP_CHECK(hipMemcpyAsync(y1.data(), d_y1.get(), y1.size() * 2, hipMemcpyDeviceToHost, stream), "y1");
+            FAF_HIP_CHECK(hipMemcpyAsync(y2.data(), d_y2.get(), y2.size() * 2, hipMemcpyDeviceToHost, stream), "y2");
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            size_t diff_p = 0, diff_y = 0;
+            for (size_t i = 0; i < p1.size(); ++i)
+                if (p1[i] != p2[i]) ++diff_p;
+            for (size_t i = 0; i < y1.size(); ++i)
+                if (y1[i] != y2[i]) ++diff_y;
+            FAF_CHECK(diff_p == 0 && diff_y == 0, "PairMajor grouped mismatch (", label, " M=", M,
+                      "): diff_p=", diff_p, " diff_y=", diff_y);
+        }
+    };
+
+    run_shape(12, 768, "E12_K768");
+    run_shape(6, 70, "E6_K70_tail");
+    std::printf("[PASS] moe_mxfp4_col_major (repack + M=1/2/4/8/16/32 scalar FP32 0-ULP + M=33/64 grouped 0-ULP, K=768 & K=70 tail)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -979,6 +1191,7 @@ int main() {
         test_moe_mxfp4(stream);
         test_moe_mxfp4_dedup_bit_identity(stream);
         test_moe_mxfp4_grouped_and_2stage(stream);
+        test_moe_mxfp4_col_major(stream);
         test_mistral5_ops(stream);
         test_dsa_parallel_and_splitk(stream);
         test_gdp(stream);
