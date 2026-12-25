@@ -397,8 +397,9 @@ private:
     void catch_up_mtp(std::span<const KeepRun> runs);
     void run_mtp_batch(std::span<const MtpDraftRun> runs);
     void pick_mtp_batch(std::span<const MtpDraftRun> runs, std::span<MtpTop2> picks, std::span<MtpCands> cands);
+    bool moe_routed_step(const Mistral5Model::Block &b, const void *s_in, int64_t T, int step);
     void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T,
-                     bool shared_from_rot = false);
+                     bool shared_from_rot = false, bool routed_beside = false);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
     void run_embedding_lookup(const int32_t *ids, int64_t n, void *out, int64_t copies = 1, int64_t out_ts = 0);
     void run_mtp_body(int seq, int32_t token_id, int64_t step);
@@ -410,6 +411,7 @@ private:
     bool use_mtp_ = false;
     bool kv_q8_ = false;
     kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Fast;
+    bool overlap_launches_ = false;  // FAF_M5_OVERLAP=1
     kernels::GdpPrecision gdp_precision_ = kernels::GdpPrecision::HalfU;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     std::vector<int64_t> gdp_state_to_block_;
@@ -435,6 +437,7 @@ private:
     DeviceBuffer<int32_t> idx_topk_;
     DeviceBuffer<uint8_t> idx_topk_ws_;
     DeviceBuffer<float> dsa_split_ws_;
+    bool dsa_tiled_ = false;  // FAF_DSA_TILED=1
     DeviceBuffer<uint8_t> ffn_mid_;
     DeviceBuffer<float> moe_logits_, moe_weights_, moe_partial_;
     DeviceBuffer<int32_t> moe_ids_;

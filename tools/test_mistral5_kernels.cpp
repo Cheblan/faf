@@ -4,6 +4,7 @@
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "kernels/attention_mqa.hpp"
+#include "kernels/attention_mqa_tiled.hpp"
 #include "kernels/clamped_relu2.hpp"
 #include "kernels/dsa_indexer.hpp"
 #include "kernels/embedding.hpp"
@@ -820,6 +821,116 @@ void test_dsa_parallel_and_splitk(hipStream_t stream) {
     FAF_CHECK(max_diff < 1e-5f, "split-K MQA mismatch");
 }
 
+// The tiled sparse attention (FAF_DSA_TILED=1) against the shipped one: 1 to 16 rows, both caches, pages in shuffled
+// order, dense rows up to a page's edge and past it, picks with invalid ones among them. The FP32 partials of the
+// splits are compared too: rounded to BF16, the output hides a sum added up in another order almost everywhere.
+void test_dsa_tiled_bit_identity(hipStream_t stream) {
+    constexpr int64_t H = 16, D = 256, P = 256, kRows = 1024;
+    const float scale = 1.0f / 16.0f;
+    std::mt19937 rng(1624);
+    std::uniform_real_distribution<float> u(-1.2f, 1.2f);
+    std::vector<uint16_t> h_k(kRows * D), h_v(kRows * D), h_q(16 * H * D);
+    for (int64_t i = 0; i < kRows * D; ++i) {
+        const int64_t d = i % D;
+        h_k[i] = f32_to_bf16(u(rng) * (d % 32 == 0 ? 60.0f : 1.0f) + static_cast<float>(d % 7) * 0.2f);
+        h_v[i] = f32_to_bf16(d / 32 == 5 ? 0.75f : u(rng) * (d / 32 == i / D % 8 ? 9.0f : 1.0f));  // block 5: scale 0
+    }
+    for (auto &q : h_q) q = rng() % 20 == 0 ? 0x8000 : f32_to_bf16(1.5f * u(rng));
+    auto d_k = DeviceBuffer<uint16_t>::from_host(h_k, "k"), d_v = DeviceBuffer<uint16_t>::from_host(h_v, "v");
+    auto d_q = DeviceBuffer<uint16_t>::from_host(h_q, "q");
+
+    const std::vector<int32_t> pages = {5, 2, 7, 0};
+    auto d_bt = DeviceBuffer<int32_t>::from_host(pages, "bt");
+    const int64_t stride8 = static_cast<int64_t>(kv8_bytes(P, D)) + 4096, stride16 = 2 * P * D * 2 + 4096;
+    std::vector<uint16_t> h16(8 * stride16 / 2);
+    for (int64_t r = 0; r < kRows; ++r) {
+        uint16_t *row = &h16[pages[r / P] * stride16 / 2 + r % P * D];
+        std::copy_n(&h_k[r * D], D, row);
+        std::copy_n(&h_v[r * D], D, row + P * D);
+    }
+    auto d16 = DeviceBuffer<uint16_t>::from_host(h16, "pool16");
+    DeviceBuffer<uint8_t> d8(8 * stride8, "pool8"), tail_a(kv8_tail_bytes(D, Act::BF16), "ta"),
+        tail_b(kv8_tail_bytes(D, Act::BF16), "tb");
+    DeviceBuffer<uint32_t> d_err(3, "err");
+    FAF_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 12, stream), "z");
+
+    int64_t values = 0;
+    const auto check = [&](int64_t T, int64_t pos0, int64_t topk) {
+        std::vector<int32_t> h_tk(T * topk, -1);
+        for (int64_t t = 0; t < T; ++t) {
+            const int32_t p = static_cast<int32_t>(pos0 + t);
+            if (p + 1 <= topk) continue;
+            std::vector<int32_t> all(p + 1);
+            for (int32_t i = 0; i <= p; ++i) all[i] = i;
+            std::shuffle(all.begin(), all.end(), rng);
+            std::sort(all.begin() + 1, all.begin() + topk);
+            all[0] = p;
+            if (t % 3 == 1) {  // no such key: the first ones, a run of 20, a last one
+                for (int64_t i : {int64_t(0), int64_t(1), topk - 1}) all[i] = i % 2 ? p + 1 : -1;
+                for (int64_t i = 60; i < 80; ++i) all[i] = -1;
+            }
+            std::copy_n(all.begin(), topk, &h_tk[t * topk]);
+        }
+        auto d_tk = DeviceBuffer<int32_t>::from_host(h_tk, "tk");
+        kv8_commit(d_k.get(), d_v.get(), D, pos0, 0, tail_b.get(), tail_a.get(), d8.get(), P, D, Act::BF16, d_err.get(),
+                   stream, d_bt.get(), stride8);
+        const uint16_t *k_new = d_k.get() + pos0 * D, *v_new = d_v.get() + pos0 * D;
+        kv8_commit(k_new, v_new, D, T, pos0, tail_a.get(), tail_b.get(), d8.get(), P, D, Act::BF16, d_err.get(), stream,
+                   d_bt.get(), stride8);
+        Kv8View kv{};
+        kv.store = d8.get(), kv.capacity = P, kv.W = D, kv.tail_in = tail_a.get(), kv.k_new = k_new, kv.v_new = v_new;
+        kv.new_ts = D, kv.pos0 = pos0, kv.block_table = d_bt.get(), kv.page_stride = stride8;
+
+        const size_t n_ws = dsa_mqa_split_workspace_bytes(T, H, D) / sizeof(float);
+        for (const bool kv8 : {true, false}) {
+            DeviceBuffer<uint16_t> out_a(T * H * D, "oa"), out_b(T * H * D, "ob");
+            DeviceBuffer<float> ws_a(n_ws, "wa"), ws_b(n_ws, "wb");
+            FAF_HIP_CHECK(hipMemsetAsync(ws_b.get(), 0x7f, n_ws * 4, stream), "fill");
+            bool launched = false;
+            if (kv8) {
+                dsa_mqa_attention_kv8(d_q.get(), kv, d_tk.get(), out_a.get(), T, pos0, H, D, topk, scale, Act::BF16,
+                                      stream, ws_a.get());
+                launched = dsa_mqa_attention_kv8_tiled(d_q.get(), kv, d_tk.get(), out_b.get(), T, pos0, H, D, topk,
+                                                       scale, Act::BF16, stream, ws_b.get());
+            } else {
+                const uint16_t *k = d16.get(), *v = k + P * D;
+                dsa_mqa_attention(d_q.get(), k, v, d_tk.get(), out_a.get(), T, pos0, H, D, topk, scale, Act::BF16,
+                                  stream, ws_a.get(), d_bt.get(), stride16);
+                launched = dsa_mqa_attention_tiled(d_q.get(), k, v, d_tk.get(), out_b.get(), T, pos0, H, D, topk, scale,
+                                                   Act::BF16, stream, ws_b.get(), d_bt.get(), stride16);
+            }
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            const char *cache = kv8 ? "kv8" : "bf16";
+            FAF_CHECK(launched, "tiled attention: ", cache, " T=", T, " pos0=", pos0, " not covered");
+            const auto a = ws_a.to_host(), b = ws_b.to_host();
+            FAF_CHECK(std::memcmp(a.data(), b.data(), n_ws * sizeof(float)) == 0, "tiled attention: ", cache, " T=", T,
+                      " pos0=", pos0, " topk=", topk, ": split partials differ");
+            FAF_CHECK(out_a.to_host() == out_b.to_host(), "tiled attention: ", cache, " T=", T, " pos0=", pos0,
+                      " topk=", topk, ": outputs differ");
+            values += static_cast<int64_t>(n_ws);
+        }
+    };
+    for (int64_t T = 1; T <= 16; ++T) check(T, 300 + 37 * T, 200);  // 25 keys a split: a full tile and a part of one
+    for (int64_t pos0 : {31, 32, 63, 255, 256, 700}) check(1, pos0, 2048);
+    check(16, 248, 2048);
+    check(16, 190, 200);  // dense and sparse rows in one call
+    check(2, 900, 512);
+    const auto err = d_err.to_host();
+    report_kv8_error(err.data(), "test_dsa_tiled_bit_identity");
+
+    // Left to the shipped kernels: 2049 keys, 31 keys, 17 rows, FP32 activations, no workspace.
+    const auto takes = [&](int64_t T, int64_t pos0, Act act, float *ws) {
+        return dsa_mqa_attention_tiled(d_q.get(), d_k.get(), d_v.get(), nullptr, d_q.get(), T, pos0, H, D, 2048, scale,
+                                       act, stream, ws);
+    };
+    float *ws = reinterpret_cast<float *>(d16.get());
+    FAF_CHECK(!takes(1, 2048, Act::BF16, ws) && !takes(1, 30, Act::BF16, ws) && !takes(17, 100, Act::BF16, ws) &&
+                  !takes(1, 100, Act::F32, ws) && !takes(1, 100, Act::BF16, nullptr),
+              "tiled attention took a call it does not cover");
+    std::printf("[PASS] tiled sparse attention, T=1..16, kv8 and bf16: %lld FP32 partials bit-identical\n",
+                static_cast<long long>(values));
+}
+
 void bench_mistral5(hipStream_t stream) {
     auto time_ms = [&](auto &&fn, int trials) {
         fn();  // untimed warmup
@@ -920,7 +1031,8 @@ void bench_mistral5(hipStream_t stream) {
         },
         3);
 
-    // 3. DSA P=32768 T=1
+    // 3. DSA P=32768 T=1: indexer and attention over zeros in the BF16 cache, all of it in the GPU's caches. For the
+    // attention on the KV8 cache with scattered picks see bench_dsa_tiled.
     const int64_t P = 32768, topk = 2048;
     DeviceBuffer<uint16_t> d_qi(4 * 128, "qi"), d_ki(P * 128, "ki");
     DeviceBuffer<float> d_wi(4, "wi");
@@ -1195,6 +1307,7 @@ int main() {
         test_moe_mxfp4_col_major(stream);
         test_mistral5_ops(stream);
         test_dsa_parallel_and_splitk(stream);
+        test_dsa_tiled_bit_identity(stream);
         test_gdp(stream);
         bench_mistral5(stream);
 

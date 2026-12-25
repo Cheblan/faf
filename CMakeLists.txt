@@ -208,7 +208,11 @@ faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linea
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
+    kernels/attention_mqa_tiled.hip
     kernels/clamped_relu2.hip kernels/gdp.hip)
+# Launches pass through kernels/launch_lanes.cpp, which hands them on to hipLaunchKernel unless lanes are in use.
+target_sources(faf_kernels PRIVATE kernels/launch_lanes.cpp)
+target_link_options(faf_kernels INTERFACE "-Wl,--wrap=hipLaunchKernel")
 target_include_directories(faf_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(faf_kernels PUBLIC faf_rocm faf_formats)
 
@@ -374,13 +378,18 @@ faf_add_exe(eval_ppl_kld faf_serve_model)
 faf_add_exe(eval_href_faf faf_serve_model)
 faf_add_exe(test_linear_q6 faf_kernels faf_formats)
 faf_add_exe(test_linear_wmma_packed faf_kernels faf_formats)
+add_executable(test_wmma_decode_order)  # has its own device kernels
+faf_hip_sources(test_wmma_decode_order tools/test_wmma_decode_order.hip)
+target_link_libraries(test_wmma_decode_order PRIVATE faf_kernels faf_formats)
 faf_add_exe(bench_wmma_packed faf_kernels faf_formats)
 faf_add_exe(bench_ht4_prefill faf_kernels faf_formats)
 faf_add_exe(bench_dsa_idx faf_kernels faf_formats)
 faf_add_exe(bench_dsa_attn faf_kernels faf_formats)
+faf_add_exe(bench_dsa_tiled faf_kernels faf_formats)
 faf_add_exe(bench_hc faf_kernels faf_formats)
 faf_add_exe(test_mistral5_kernels faf_kernels faf_formats)
 faf_add_exe(test_mistral5_paged_kv faf_serve_model)
+faf_add_exe(test_mistral5_overlap faf_model)
 faf_add_exe(test_mistral5_runtime faf_serve_model)
 faf_add_exe(test_mistral5_serve faf_serve_model)
 faf_add_exe(extract_mistral5_uncensor faf_serve_model)
@@ -431,6 +440,7 @@ add_custom_target(tests DEPENDS
     test_split_invariance
     test_vision_batchable_edge_cases
     test_linear_q6
+    test_wmma_decode_order
     test_mistral5_kernels
     test_q8_experts
     test_ngram_cache

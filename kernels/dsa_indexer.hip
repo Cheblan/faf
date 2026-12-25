@@ -140,10 +140,12 @@ void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const ui
         ? (k_cache + static_cast<int64_t>(block_table[k0 >> 8]) * page_stride_elems + (k0 & 255) * 128)
         : (k_cache + k0 * 128);
 
-    for (int idx = tid; idx < n_tok * H_idx; idx += kThr) {
+    // Rows past n_tok weigh 0, so that the accumulation below needs no test per row: with one, the compiler copied
+    // accumulator registers after every row.
+    for (int idx = tid; idx < kTM * H_idx; idx += kThr) {
         const int qt = idx / H_idx;
         const int h = idx - qt * H_idx;
-        s_w[qt][h] = w_idx[(t0 + qt) * H_idx + h] * weights_scale;
+        s_w[qt][h] = (qt < n_tok) ? w_idx[(t0 + qt) * H_idx + h] * weights_scale : 0.0f;
     }
 
     wmma_f32x8 acc_total[kRM][kRK] = {};
@@ -208,7 +210,7 @@ void dsa_indexer_scores_wmma_kernel(const uint16_t *__restrict__ q_idx, const ui
 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     const int qt = gtm * 16 + wmma_c_row(v);
-                    if (qt < n_tok) acc_total[i][j][v] += s_w[qt][h] * fmaxf(0.0f, dot[i][j][v]);
+                    acc_total[i][j][v] += s_w[qt][h] * fmaxf(0.0f, dot[i][j][v]);
                 }
             }
         }
