@@ -961,16 +961,89 @@ __global__ void __launch_bounds__(kWmmaThreads)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) acc[0][j] = wmma_f16(a, b[j], acc[0][j]);
                 } else {
+#if defined(__gfx1151__)
+                    if constexpr (TMA == 4 && sizeof(T) == 2) {
+                        // 3-bank VGPR operand layout with C pinned LOW + A0/A1 ping-pong + partial lgkmcnt(2) (0-ULP):
+                        // C in v[4:131] (bank 0), B[0..3] in v[134:165] (bank 2), A0/A1 in v[169:184] (bank 1).
+                        const int col = (int)(threadIdx.x % 16);
+                        const uint32_t oa = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+                            (const __attribute__((address_space(3))) void *)(xs + (16 * wm + col) * LD)));
+                        const uint32_t ob = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+                            (const __attribute__((address_space(3))) void *)(wsm + (wn * 64 + col) * LD)));
+#define FAF_W256_PP(S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, SA, SB, SC, SD, SE, SF) \
+    "ds_load_b128 v[134:137], %17 offset:" #S0 "\n" \
+    "ds_load_b128 v[138:141], %17 offset:" #S1 "\n" \
+    "ds_load_b128 v[142:145], %17 offset:" #S2 "\n" \
+    "ds_load_b128 v[146:149], %17 offset:" #S3 "\n" \
+    "ds_load_b128 v[150:153], %17 offset:" #S4 "\n" \
+    "ds_load_b128 v[154:157], %17 offset:" #S5 "\n" \
+    "ds_load_b128 v[158:161], %17 offset:" #S6 "\n" \
+    "ds_load_b128 v[162:165], %17 offset:" #S7 "\n" \
+    "ds_load_b128 v[169:172], %16 offset:" #S8 "\n" \
+    "ds_load_b128 v[173:176], %16 offset:" #S9 "\n" \
+    "ds_load_b128 v[177:180], %16 offset:" #SA "\n" \
+    "ds_load_b128 v[181:184], %16 offset:" #SB "\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_f16 v[4:11],    v[169:176], v[134:141], v[4:11]\n" \
+    "v_wmma_f32_16x16x16_f16 v[12:19],   v[169:176], v[142:149], v[12:19]\n" \
+    "v_wmma_f32_16x16x16_f16 v[20:27],   v[169:176], v[150:157], v[20:27]\n" \
+    "v_wmma_f32_16x16x16_f16 v[28:35],   v[169:176], v[158:165], v[28:35]\n" \
+    "ds_load_b128 v[169:172], %16 offset:" #SC "\n" \
+    "ds_load_b128 v[173:176], %16 offset:" #SD "\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_f16 v[36:43],   v[177:184], v[134:141], v[36:43]\n" \
+    "v_wmma_f32_16x16x16_f16 v[44:51],   v[177:184], v[142:149], v[44:51]\n" \
+    "v_wmma_f32_16x16x16_f16 v[52:59],   v[177:184], v[150:157], v[52:59]\n" \
+    "v_wmma_f32_16x16x16_f16 v[60:67],   v[177:184], v[158:165], v[60:67]\n" \
+    "ds_load_b128 v[177:180], %16 offset:" #SE "\n" \
+    "ds_load_b128 v[181:184], %16 offset:" #SF "\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_f16 v[68:75],   v[169:176], v[134:141], v[68:75]\n" \
+    "v_wmma_f32_16x16x16_f16 v[76:83],   v[169:176], v[142:149], v[76:83]\n" \
+    "v_wmma_f32_16x16x16_f16 v[84:91],   v[169:176], v[150:157], v[84:91]\n" \
+    "v_wmma_f32_16x16x16_f16 v[92:99],   v[169:176], v[158:165], v[92:99]\n" \
+    "s_waitcnt lgkmcnt(0)\n" \
+    "v_wmma_f32_16x16x16_f16 v[100:107], v[177:184], v[134:141], v[100:107]\n" \
+    "v_wmma_f32_16x16x16_f16 v[108:115], v[177:184], v[142:149], v[108:115]\n" \
+    "v_wmma_f32_16x16x16_f16 v[116:123], v[177:184], v[150:157], v[116:123]\n" \
+    "v_wmma_f32_16x16x16_f16 v[124:131], v[177:184], v[158:165], v[124:131]\n"
+                        asm volatile(
+                            FAF_W256_PP(0, 16, 1280, 1296, 2560, 2576, 3840, 3856,
+                                        0, 16, 2560, 2576, 5120, 5136, 7680, 7696)
+                            FAF_W256_PP(32, 48, 1312, 1328, 2592, 2608, 3872, 3888,
+                                        32, 48, 2592, 2608, 5152, 5168, 7712, 7728)
+                            : "+{v[4:11]}"(acc[0][0]),    "+{v[12:19]}"(acc[0][1]),
+                              "+{v[20:27]}"(acc[0][2]),   "+{v[28:35]}"(acc[0][3]),
+                              "+{v[36:43]}"(acc[1][0]),   "+{v[44:51]}"(acc[1][1]),
+                              "+{v[52:59]}"(acc[1][2]),   "+{v[60:67]}"(acc[1][3]),
+                              "+{v[68:75]}"(acc[2][0]),   "+{v[76:83]}"(acc[2][1]),
+                              "+{v[84:91]}"(acc[2][2]),   "+{v[92:99]}"(acc[2][3]),
+                              "+{v[100:107]}"(acc[3][0]), "+{v[108:115]}"(acc[3][1]),
+                              "+{v[116:123]}"(acc[3][2]), "+{v[124:131]}"(acc[3][3])
+                            : "v"(oa), "v"(ob)
+                            : "memory",
+                              "v134","v135","v136","v137","v138","v139","v140","v141",
+                              "v142","v143","v144","v145","v146","v147","v148","v149",
+                              "v150","v151","v152","v153","v154","v155","v156","v157",
+                              "v158","v159","v160","v161","v162","v163","v164","v165",
+                              "v169","v170","v171","v172","v173","v174","v175","v176",
+                              "v177","v178","v179","v180","v181","v182","v183","v184"
+                        );
+#undef FAF_W256_PP
+                    } else
+#endif
+                    {
 #pragma unroll
-                    for (int kk = 0; kk < KC; kk += 16) {
-                        wmma_f16x16 b[4];
+                        for (int kk = 0; kk < KC; kk += 16) {
+                            wmma_f16x16 b[4];
 #pragma unroll
-                        for (int j = 0; j < 4; ++j) b[j] = wmma_load_rows_a16_f16(wsm + (wn * 64 + 16 * j) * LD + kk, LD);
+                            for (int j = 0; j < 4; ++j) b[j] = wmma_load_rows_a16_f16(wsm + (wn * 64 + 16 * j) * LD + kk, LD);
 #pragma unroll
-                        for (int i = 0; i < TMA; ++i) {
-                            const wmma_f16x16 a = wmma_load_rows_a16_f16(xs + 16 * (2 * i + wm) * LD + kk, LD);
+                            for (int i = 0; i < TMA; ++i) {
+                                const wmma_f16x16 a = wmma_load_rows_a16_f16(xs + 16 * (2 * i + wm) * LD + kk, LD);
 #pragma unroll
-                            for (int j = 0; j < 4; ++j) acc[i][j] = wmma_f16(a, b[j], acc[i][j]);
+                                for (int j = 0; j < 4; ++j) acc[i][j] = wmma_f16(a, b[j], acc[i][j]);
+                            }
                         }
                     }
                 }
