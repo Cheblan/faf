@@ -270,6 +270,30 @@ __global__ void unpatchify_kernel(const uint16_t *x, uint16_t *out, int64_t T, i
     }
 }
 
+// 2D causal conv unfold for the LTX-2.5 audio VAE (LTX2AudioCausalConv2d, causality_axis="height"):
+// x [H, W, C] -> out [H*W rows at ld stride], C*9 taps per row. The conv zero-pads H at the FRONT by 2
+// (causal) and W symmetrically by 1, so output row (h, w) tap (kh, kw) reads x[h + kh - 2, w + kw - 1, ci]
+// (0 when OOB). Tap order (ci, kh, kw) flattened to ci*9 + kh*3 + kw matches a Conv2d weight
+// [Cout, Cin, 3, 3] reshaped row-major to [Cout, Cin*9]. `ld` is the output row stride (>= C*9); the
+// conv_in (Cin=8 -> K=72) pads to ld=80 so the BF16 GEMM's K%16==0 holds (weight K 72..79 are 0).
+__global__ void im2col_2d_causal_h_kernel(const uint16_t *x, uint16_t *out, int64_t H, int64_t W, int64_t C,
+                                          int64_t ld) {
+    const int64_t K = C * 9;
+    const int64_t total = H * W * K;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t k = idx % K;
+        const int64_t row = idx / K;
+        const int64_t w = row % W, h = row / W;
+        const int64_t ci = k / 9, tap = k % 9;
+        const int64_t kh = tap / 3, kw = tap % 3;
+        const int64_t jh = h + kh - 2, jw = w + kw - 1;
+        uint16_t v = 0;
+        if (jh >= 0 && jh < H && jw >= 0 && jw < W) v = x[((jh * W + jw) * C) + ci];
+        out[row * ld + k] = v;
+    }
+}
+
 }  // namespace
 
 void im2col_causal(const void *x, const void *cache, void *out, int64_t T, int64_t H, int64_t W, int64_t C,
@@ -369,6 +393,16 @@ void unpatchify(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64
                 " p=", p);
     unpatchify_kernel<<<wan_grid(T * H * p * W * p * c), kWanBlock, 0, stream>>>((const uint16_t *)x,
                                                                                  (uint16_t *)out, T, H, W, c, p);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void im2col_2d_causal_h(const void *x, void *out, int64_t H, int64_t W, int64_t C, int64_t ld, hipStream_t stream) {
+    const char *fn = "im2col_2d_causal_h";
+    STRIX_CHECK(x != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(H >= 1 && W >= 1 && C >= 1, fn, ": H=", H, " W=", W, " C=", C);
+    STRIX_CHECK(ld >= C * 9, fn, ": ld ", ld, " < C*9 ", C * 9);
+    im2col_2d_causal_h_kernel<<<wan_grid(H * W * C * 9), kWanBlock, 0, stream>>>(
+        (const uint16_t *)x, (uint16_t *)out, H, W, C, ld);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 

@@ -55,6 +55,13 @@ void im2col_valid3d(const void *x, void *out, int64_t T, int64_t H, int64_t W, i
 void im2col_2d_3x3(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream,
                    int64_t row0 = 0, int64_t row_n = -1);
 
+// 2D causal conv unfold (LTX-2.5 audio VAE, LTX2AudioCausalConv2d causality_axis="height"):
+// x [H, W, C] -> out [H*W rows at ld stride]; out[(h*W+w)*ld + ci*9 + kh*3 + kw] = x[h+kh-2, w+kw-1, ci]
+// (0 OOB). H is zero-padded at the FRONT by 2 (causal), W symmetrically by 1. Tap order matches a
+// Conv2d weight [Cout, Cin, 3, 3] reshaped row-major to [Cout, Cin*9]. ld >= C*9 is the output row
+// stride (the audio conv_in pads Cin=8 -> K=72 up to ld=80 for the BF16 GEMM's K%16==0).
+void im2col_2d_causal_h(const void *x, void *out, int64_t H, int64_t W, int64_t C, int64_t ld, hipStream_t stream);
+
 // Per-frame nearest 2x: x [T, H, W, C] -> out [T, 2H, 2W, C]; out[t, 2h+a, 2w+b, c] = x[t, h, w, c].
 void nearest2x(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, hipStream_t stream);
 
