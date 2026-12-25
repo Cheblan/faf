@@ -43,6 +43,7 @@ type app struct {
 	rt                                                      engineRuntime
 	history                               history // sampled metrics (history.go)
 
+	downloads downloadManager
 	profileMu sync.Mutex // serializes profile writes
 	configMu  sync.Mutex // guards .webui.json
 
@@ -91,7 +92,7 @@ type update struct {
 }
 
 // newApp seeds an empty profiles directory and makes sure there is an .active.conf.
-func newApp(dir, checker, docs, static, seed string, rt engineRuntime) (*app, error) {
+func newApp(dir, checker, docs, static, seed, modelsDir string, rt engineRuntime) (*app, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -99,13 +100,24 @@ func newApp(dir, checker, docs, static, seed string, rt engineRuntime) (*app, er
 	if checker, err = filepath.Abs(checker); err != nil {
 		return nil, err
 	}
-	a := &app{dir: dir, checker: checker, docs: docs, static: static, seed: seed, rt: rt}
+	if modelsDir != "" {
+		if strings.ContainsAny(modelsDir, "#\r\n") || modelsDir != strings.TrimSpace(modelsDir) {
+			return nil, errors.New("--models-dir cannot contain #, newlines or surrounding whitespace in profiles")
+		}
+		if modelsDir, err = filepath.Abs(modelsDir); err != nil {
+			return nil, err
+		}
+	}
+	a := &app{dir: dir, checker: checker, docs: docs, static: static, seed: seed, modelsDir: modelsDir, rt: rt}
+	if err := a.downloads.init(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	if len(a.names()) == 0 {
 		for source, target := range seeds {
-			data, err := os.ReadFile(filepath.Join(seed, source))
+			data, err := a.templateData(source)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -662,6 +674,24 @@ func (a *app) save(name string, u update) (*profile, error) {
 	return a.profile(name)
 }
 
+// Apply --models-dir only to newly created profiles and only to stock paths.
+func (a *app) templateData(source string) ([]byte, error) {
+	data, err := os.ReadFile(filepath.Join(a.seed, source))
+	root := a.defaultScanDirs()[0]
+	if err != nil || root == "/models" {
+		return data, err
+	}
+	values := parseConf(string(data), nil)
+	changes := map[string]*string{}
+	for _, key := range []string{"weights", "ngram", "tokenizer", "prompt-cache-dir"} {
+		if rel, ok := strings.CutPrefix(values[key], "/models/"); ok {
+			path := filepath.Join(root, rel)
+			changes[key] = &path
+		}
+	}
+	return []byte(editConf(string(data), changes, nil)), nil
+}
+
 func (a *app) templates() []string {
 	if a.seed == "" {
 		return []string{}
@@ -682,7 +712,7 @@ func (a *app) createFromTemplate(name, tmpl string) (*profile, error) {
 		if strings.TrimSuffix(target, ".conf") != tmpl {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(a.seed, source))
+		data, err := a.templateData(source)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil, fail(http.StatusNotFound, "template %s not found", tmpl)

@@ -145,7 +145,7 @@ func newEnv(t *testing.T, startup time.Duration) *env {
 	e.fake, err = startFakePodman(dir+"/podman.sock", e.profiles+"/.active.conf", startup)
 	must(t, err)
 	t.Cleanup(e.fake.close)
-	e.app, err = newApp(e.profiles, checker, "../docs/CONFIGURATION.md", e.static, "../deploy",
+	e.app, err = newApp(e.profiles, checker, "../docs/CONFIGURATION.md", e.static, "../deploy", "",
 		newPodman(dir+"/podman.sock", "faf"))
 	must(t, err)
 	server := httptest.NewServer(e.app)
@@ -789,7 +789,7 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 		t.Skip("no C++ compiler and no FAF_CFGCHECK")
 	}
 	dir := t.TempDir()
-	a, err := newApp(dir, checker, "", "", "../deploy", newPodman(dir+"/no.sock", "x"))
+	a, err := newApp(dir, checker, "", "", "../deploy", "", newPodman(dir+"/no.sock", "x"))
 	must(t, err)
 	if !slices.Equal(a.names(), []string{"mistral5-nano", "qwen3.8-flash-next", "qwen4-35b-a3b"}) || a.active() != "mistral5-nano" {
 		t.Fatal(a.names(), a.active())
@@ -812,7 +812,7 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 	}
 	// an existing directory is not reseeded
 	must(t, os.Remove(dir+"/qwen4-35b-a3b.conf"))
-	a, err = newApp(dir, checker, "", "", "../deploy", newPodman(dir+"/no.sock", "x"))
+	a, err = newApp(dir, checker, "", "", "../deploy", "", newPodman(dir+"/no.sock", "x"))
 	must(t, err)
 	if len(a.names()) != 2 {
 		t.Error(a.names())

@@ -272,7 +272,9 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
               </Typography>
             </Box>
             <Typography variant="body2" color="md.onSurfaceVariant">
-              You can reopen this setup anytime using the Repeat setup button in the sidebar or in Settings.
+              {weightsCount === 0
+                ? 'After setup, choose Download weights on the Models page to get your first model.'
+                : 'You can reopen this setup anytime using the Repeat setup button in the sidebar or in Settings.'}
             </Typography>
           </Box>
         )}

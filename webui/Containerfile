@@ -22,12 +22,13 @@ RUN g++ -std=c++20 -O2 -static -s -I. webui/cfgcheck.cpp serve/server_config.cpp
 
 FROM docker.io/library/golang:1.27 AS server
 WORKDIR /src
-COPY webui/go.mod webui/*.go ./
+COPY webui/go.mod webui/models.json webui/*.go ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /webui .
 
 # Two static binaries and files. Runs as the container's root: under rootless Podman that is the user who owns the
 # Podman socket and the profiles.
 FROM scratch
+COPY --from=server /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=server /webui /app/webui
 COPY --from=checker /cfgcheck /app/cfgcheck
 COPY --from=ui /ui/dist /app/static

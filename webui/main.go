@@ -101,7 +101,7 @@ func main() {
 	engineHost := flag.String("engine-host", "", "optional engine hostname override for health/metrics polling (e.g. faf)")
 	profiles := flag.String("profiles", "/profiles", "directory of engine .conf files")
 	checker := flag.String("checker", "/app/cfgcheck", "binary built from cfgcheck.cpp")
-	modelsDir := flag.String("models-dir", "", "optional models directory override for cfgcheck")
+	modelsDir := flag.String("models-dir", "", "model download directory and default scan root (default /models)")
 	static := flag.String("static", "/app/static", "the built frontend")
 	docs := flag.String("docs", "/app/CONFIGURATION.md", "option groups come from its section 2")
 	seed := flag.String("seed", "/app/deploy", "configs copied into an empty profiles directory")
@@ -117,11 +117,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	a, err := newApp(*profiles, *checker, *docs, *static, *seed, rt)
+	a, err := newApp(*profiles, *checker, *docs, *static, *seed, *modelsDir, rt)
 	if err != nil {
 		log.Fatal(err)
 	}
-	a.modelsDir = *modelsDir
 	a.engineHost = strings.TrimSpace(*engineHost)
 	bindHost := *host
 	bindPort := *port
@@ -161,5 +160,10 @@ func main() {
 	timeout, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	server.Shutdown(timeout)
+	a.downloads.mu.Lock()
+	if a.downloads.cancel != nil {
+		a.downloads.cancel()
+	}
+	a.downloads.mu.Unlock()
 	a.actions.Wait() // finish a switch in flight, if we are given the time
 }

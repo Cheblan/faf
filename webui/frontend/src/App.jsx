@@ -317,6 +317,7 @@ export default function App() {
               {page === 'models' && (
                 <Models
                   data={data}
+                  scanDirs={webuiConfig?.scan_dirs}
                   offline={Boolean(offline)}
                   pending={pending}
                   ask={setQuestion}

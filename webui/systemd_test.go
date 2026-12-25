@@ -184,7 +184,7 @@ func TestDockerRuntimeAndStateMetadata(t *testing.T) {
 	if rt.kind() != "docker" || !strings.Contains(rt.unavailableHint(), "docker") {
 		t.Fatalf("unexpected docker metadata: kind=%q hint=%q", rt.kind(), rt.unavailableHint())
 	}
-	a, err := newApp(profDir, checker, "../docs/CONFIGURATION.md", "", "", rt)
+	a, err := newApp(profDir, checker, "../docs/CONFIGURATION.md", "", "", "", rt)
 	must(t, err)
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5380/api/state", nil)

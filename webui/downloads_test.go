@@ -1,0 +1,227 @@
+package main
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDownloadCatalogMatchesProfiles(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "my models")
+	dir := t.TempDir()
+	a, err := newApp(dir, checker, "", "", "../deploy", root, newPodman("unused", "faf"))
+	must(t, err)
+	if len(a.downloads.models) != len(seeds) {
+		t.Fatal("expected a bundle per seeded profile")
+	}
+	for _, m := range a.downloads.models {
+		p, err := a.read(m.ID)
+		must(t, err)
+		v := parseConf(string(p), nil)
+		if v["prompt-cache-dir"] != filepath.Join(root, "prompt-cache") || v["vision"] != "on" {
+			t.Fatal(m.ID, v["prompt-cache-dir"], v["vision"])
+		}
+		if len(m.Revision) != 40 || !strings.HasPrefix(m.Repo, "Cheblan/") || filepath.Base(m.Dir) != m.Dir {
+			t.Fatal(m)
+		}
+		want := []string{v["weights"], v["tokenizer"], filepath.Join(root, m.Dir, "vision.faf")}
+		if v["ngram"] != "" {
+			want = append(want, v["ngram"])
+		}
+		for _, f := range m.Files {
+			hash, err := hex.DecodeString(f.SHA256)
+			must(t, err)
+			if len(hash) != 32 || f.Size <= 0 || !slices.Contains(want, filepath.Join(root, m.Dir, f.Name)) {
+				t.Fatal(m.ID, f)
+			}
+		}
+		if len(m.Files) != len(want) || filepath.Base(v["weights"]) != m.Files[len(m.Files)-1].Name {
+			t.Fatal(m.ID, want)
+		}
+		if checker != "" {
+			clone, err := a.createFromTemplate("copy-"+m.ID, m.ID)
+			must(t, err)
+			if clone.Text != string(p) {
+				t.Errorf("%s: template and seed differ", m.ID)
+			}
+		}
+	}
+}
+
+type testTransport func(*http.Request) (*http.Response, error)
+
+func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func downloadApp(t *testing.T, transport testTransport) (*app, string) {
+	t.Helper()
+	root := t.TempDir()
+	a := &app{modelsDir: root, dir: t.TempDir(), rt: newPodman("unused", "faf")}
+	f := modelFile{Name: "weights.faf", Size: 6, SHA256: digest([]byte("abcdef"))}
+	a.downloads.models = []modelBundle{{ID: "test", Repo: "owner/test", Revision: "abc", Dir: "test", Files: []modelFile{f}, Size: f.Size}}
+	a.downloads.client.Transport = transport
+	must(t, os.Mkdir(filepath.Join(root, "test"), 0o755))
+	t.Cleanup(a.actions.Wait)
+	return a, filepath.Join(root, "test", f.partial())
+}
+
+func downloadRequest(t *testing.T, a *app, path, body string, want int) *downloadJob {
+	t.Helper()
+	method := "GET"
+	if body != "" {
+		method = "POST"
+	}
+	r := httptest.NewRequest(method, "http://localhost/api/downloads"+path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	if w.Code != want {
+		t.Fatalf("%d, expected %d: %s", w.Code, want, w.Body)
+	}
+	var result struct{ Job *downloadJob }
+	must(t, json.Unmarshal(w.Body.Bytes(), &result))
+	return result.Job
+}
+
+const testDownload = `{"id":"test"}`
+
+func TestDownloadResumeAndPublish(t *testing.T) {
+	a, part := downloadApp(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://huggingface.co/owner/test/resolve/abc/weights.faf" || r.Header.Get("Range") != "bytes=3-" {
+			t.Errorf("unexpected request %v", r)
+		}
+		return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {"bytes 3-5/6"}},
+			ContentLength: 3, Body: io.NopCloser(strings.NewReader("def"))}, nil
+	})
+	other := []string{t.TempDir()}
+	_, err := a.saveWebuiConfig(nil, &other, nil, nil)
+	must(t, err)
+	must(t, os.WriteFile(part, []byte("abc"), 0o644))
+	downloadRequest(t, a, "", `{"id":"../test"}`, 400)
+	downloadRequest(t, a, "", `{"id":"test","url":"http://localhost","path":"/tmp"}`, 202)
+	a.actions.Wait()
+	job := downloadRequest(t, a, "", "", 200)
+	if job.State != "complete" || job.Bytes != 6 || job.Total != 6 || !a.downloadStatus()["models"].([]modelBundle)[0].Installed {
+		t.Fatal(job)
+	}
+	if _, err := os.Stat(part); !os.IsNotExist(err) {
+		t.Fatal("partial left behind")
+	}
+	path := filepath.Join(a.modelsDir, "test", "weights.faf")
+	if len(a.paths()["weights"].([]string)) != 0 {
+		t.Fatal("download followed editable scan roots")
+	}
+	roots := a.defaultScanDirs()
+	_, err = a.saveWebuiConfig(nil, &roots, nil, nil)
+	must(t, err)
+	if !slices.Equal(a.paths()["weights"].([]string), []string{path}) {
+		t.Fatal("download not discovered")
+	}
+	data, err := os.ReadFile(path)
+	must(t, err)
+	if string(data) != "abcdef" {
+		t.Fatal(string(data))
+	}
+}
+
+func TestDownloadRangeIgnored(t *testing.T) {
+	a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, ContentLength: 6, Body: io.NopCloser(strings.NewReader("abcdef"))}, nil
+	})
+	must(t, os.WriteFile(part, []byte("old"), 0o644))
+	downloadRequest(t, a, "", testDownload, 202)
+	a.actions.Wait()
+	if job := downloadRequest(t, a, "", "", 200); job.State != "complete" || job.Bytes != 6 {
+		t.Fatal(job)
+	}
+}
+
+func TestDownloadCancelAndConflict(t *testing.T) {
+	entered := make(chan struct{})
+	a, part := downloadApp(t, func(r *http.Request) (*http.Response, error) {
+		close(entered)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	must(t, os.WriteFile(part, []byte("abc"), 0o644))
+	downloadRequest(t, a, "", testDownload, 202)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not start")
+	}
+	downloadRequest(t, a, "", testDownload, 409)
+	downloadRequest(t, a, "/cancel", `{"id":"other"}`, 409)
+	downloadRequest(t, a, "/cancel", testDownload, 202)
+	a.actions.Wait()
+	if job := downloadRequest(t, a, "", "", 200); job.State != "cancelled" || job.Bytes != 3 {
+		t.Fatal(job)
+	}
+	data, err := os.ReadFile(part)
+	must(t, err)
+	if string(data) != "abc" {
+		t.Fatal(string(data))
+	}
+}
+
+func TestDownloadRejectsUnsafeTargets(t *testing.T) {
+	for _, kind := range []string{"directory symlink", "partial symlink", "partial hardlink", "existing file", "destination symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
+				t.Error("unexpected HTTP request")
+				return nil, errors.New("unexpected request")
+			})
+			outside := filepath.Join(t.TempDir(), "keep")
+			must(t, os.WriteFile(outside, []byte("secret"), 0o644))
+			dest := filepath.Join(a.modelsDir, "test", "weights.faf")
+			switch kind {
+			case "directory symlink":
+				must(t, os.Remove(filepath.Dir(dest)))
+				must(t, os.Symlink(filepath.Dir(outside), filepath.Dir(dest)))
+			case "partial symlink":
+				must(t, os.Symlink(outside, part))
+			case "partial hardlink":
+				must(t, os.Link(outside, part))
+			case "existing file":
+				must(t, os.Link(outside, dest))
+			case "destination symlink":
+				must(t, os.Symlink(outside, dest))
+			}
+			downloadRequest(t, a, "", testDownload, 202)
+			a.actions.Wait()
+			if job := downloadRequest(t, a, "", "", 200); job.State != "failed" {
+				t.Fatal(job)
+			}
+			data, err := os.ReadFile(outside)
+			must(t, err)
+			if string(data) != "secret" {
+				t.Fatal("changed existing file")
+			}
+		})
+	}
+}
+
+func TestDownloadRejectsCorruptResponse(t *testing.T) {
+	for _, code := range []int{200, 206, 403} {
+		a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: code, ContentLength: 6, Body: io.NopCloser(strings.NewReader("abcde!"))}, nil
+		})
+		downloadRequest(t, a, "", testDownload, 202)
+		a.actions.Wait()
+		job := downloadRequest(t, a, "", "", 200)
+		if job.State != "failed" || job.Error == "" || len(a.paths()["weights"].([]string)) != 0 {
+			t.Fatal(job)
+		}
+		if _, err := os.Stat(part); code == 200 && !os.IsNotExist(err) {
+			t.Fatal("checksum failure left a bad partial")
+		}
+	}
+}

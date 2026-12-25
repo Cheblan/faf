@@ -2,7 +2,42 @@
 
 Configure the engine and switch models from a browser: edit profiles (one engine `.conf` each, as a form or raw
 text, validated by the engine's own option table), start / stop / restart, and see health, metric charts and logs.
-It does not download weights.
+
+## Download weights
+
+In **Models → Download weights**, choose a model and review its source, files, size and destination.
+Press **Download** to start. You can hide the dialog or close the browser. **Cancel download** keeps
+partial files for the next attempt. After completion, open the matching profile or create one from
+the suggested template. Starting the engine is a separate action.
+
+Each [bundle](models.json) pins a Hugging Face revision and SHA-256 for every file, including the
+tokenizer, vision tower and any n-gram table. The server downloads one bundle at a time, checks free
+space and verifies each file before making it visible. Existing files are never replaced. Move a
+conflicting file aside before retrying. The target filesystem must support hard links.
+
+The destination is the server's `--models-dir` (default `/models`). **Settings → Scan folders**
+controls discovery only. New profiles use this directory for their stock model and cache paths.
+Older profiles keep their original paths.
+
+- **Standalone** — create the directory first. The web UI needs write access and the engine needs
+  read access. Pass the same absolute path to `--models-dir`.
+- **Compose or up.sh** — the host model directory is mounted read-write at `/models`.
+  Set `FAF_WEBUI_MODELS_MODE=ro` before creating the containers for a read-only Web UI mount.
+- **Native packages** — the installer prepares the catalog folders when you include the Web UI.
+  For a manual package install, create a dedicated `/models`, allow the Web UI to create folders there,
+  and allow that path through the service sandbox. Keep the control panel on a trusted network.
+
+```bash
+sudo mkdir -p /models
+sudo setfacl -m u:faf:rx,u:faf-webui:rwx /models
+sudo mkdir -p /etc/systemd/system/faf-webui.service.d
+printf '[Service]\nReadWritePaths=/models\n' | sudo tee /etc/systemd/system/faf-webui.service.d/downloads.conf
+sudo systemctl daemon-reload
+sudo systemctl restart faf-webui.service
+```
+
+If a catalog folder already exists, grant the Web UI write access to that specific folder too.
+See [deployment](../docs/DEPLOYMENT.md) for engine and prompt-cache permissions.
 
 Supported engine runtimes (`--runtime`):
 - `auto` (default): detects supervisor socket (`/run/faf/control.sock`), Podman socket, Docker socket, or user `systemd`.
@@ -100,7 +135,7 @@ Then open `http://127.0.0.1:5380/` (native systemd binds `127.0.0.1` by default;
 
 ## Security
 
-**There is no password.** Anyone who can reach port 5380 can read and change the profiles (including `api-key`),
+**There is no password.** Anyone who can reach port 5380 can initiate large downloads, read and change the profiles (including `api-key`),
 read the engine's logs, and start or stop the engine. In container mode the web UI holds the Podman/Docker API socket,
 which is equivalent to host shell access for that user. Keep port 5380 on a trusted LAN and firewall it from
 everything else (native runs default to `--host 127.0.0.1` for SSH tunneling; container runs via `Containerfile` / `up.sh` pass `--host 0.0.0.0`).

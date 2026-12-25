@@ -22,6 +22,7 @@ import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useEffect, useState } from 'react';
+import Downloads from './Downloads.jsx';
 import { mono } from './theme.jsx';
 import { Empty, segmented } from './ui.jsx';
 import { api, count, gib, missingFiles, profileUrl } from './util.js';
@@ -228,10 +229,10 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
   );
 }
 
-function NewProfileDialog({ profiles, onClose, onDone }) {
-  const [name, setName] = useState('');
+function NewProfileDialog({ profiles, template, onClose, onDone }) {
+  const [name, setName] = useState(profiles.some((p) => p.name === template) ? `${template}-copy` : template);
   const [source, setSource] = useState('blank');
-  const [templates, setTemplates] = useState([]);
+  const [templates, setTemplates] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
 
@@ -239,15 +240,18 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
     let alive = true;
     api('/api/templates')
       .then((list) => {
-        if (alive && Array.isArray(list)) setTemplates(list);
+        if (!alive) return;
+        setTemplates(list ?? []);
+        if (template && list?.includes(template)) setSource(`template:${template}`);
       })
-      .catch(() => {});
+      .catch(() => { if (alive) setTemplates([]); });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [template]);
 
   const taken = profiles.some((p) => p.name === name);
+  const loadingTemplate = Boolean(template && !templates);
   const problem = !name
     ? 'Enter a profile name.'
     : taken
@@ -256,7 +260,7 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
 
   async function submit(event) {
     event.preventDefault();
-    if (problem) return;
+    if (problem || loadingTemplate) return;
     setBusy(true);
     try {
       let body = { name, blank: true };
@@ -293,12 +297,14 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
           select
           fullWidth
           label="Start from"
+          disabled={loadingTemplate}
+          helperText={template && templates && !templates.includes(template) ? 'Template unavailable. Select the downloaded files in Settings.' : undefined}
           value={source}
           onChange={(e) => setSource(e.target.value)}
         >
           <MenuItem value="blank">Blank profile</MenuItem>
-          {templates.length > 0 && <ListSubheader>Default templates</ListSubheader>}
-          {templates.map((t) => (
+          {templates?.length > 0 && <ListSubheader>Default templates</ListSubheader>}
+          {templates?.map((t) => (
             <MenuItem key={`template:${t}`} value={`template:${t}`}>
               Default: {t}
             </MenuItem>
@@ -315,7 +321,7 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
         <Button variant="text" onClick={onClose}>
           Cancel
         </Button>
-        <Button type="submit" variant="contained" loading={busy} disabled={Boolean(problem)}>
+        <Button type="submit" variant="contained" loading={busy || loadingTemplate} disabled={Boolean(problem)}>
           Create
         </Button>
       </DialogActions>
@@ -323,9 +329,9 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
   );
 }
 
-export default function Models({ data, offline, pending, ask, notify, refresh, onAction, onEdit }) {
+export default function Models({ data, scanDirs, offline, pending, ask, notify, refresh, onAction, onEdit }) {
   const [source, setSource] = useState(null);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(null);
 
   const remove = (name) =>
     ask({
@@ -346,16 +352,25 @@ export default function Models({ data, offline, pending, ask, notify, refresh, o
 
   return (
     <section aria-labelledby="profiles-heading">
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1, px: 0.5 }}>
-        <Typography id="profiles-heading" variant="h6" component="h2" sx={{ mr: 'auto' }}>
+      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1, mb: 1, px: 0.5, '& > button': { px: { xs: 1, sm: 1.75 } } }}>
+        <Typography id="profiles-heading" variant="h6" component="h2" sx={{ mr: 'auto', flexBasis: { xs: '100%', sm: 'auto' } }}>
           Profiles
         </Typography>
+        <Downloads
+          profiles={data?.profiles ?? []}
+          scanDirs={scanDirs}
+          disabled={offline || !data}
+          refresh={refresh}
+          notify={notify}
+          onEdit={onEdit}
+          onCreate={setCreating}
+        />
         <Button
           size="small"
           variant="tonal"
           startIcon={<AddRounded />}
           disabled={offline || !data}
-          onClick={() => setCreating(true)}
+          onClick={() => setCreating('')}
         >
           New profile
         </Button>
@@ -369,7 +384,7 @@ export default function Models({ data, offline, pending, ask, notify, refresh, o
             <Typography variant="body2" color="text.secondary">
               Create a profile or add a .conf file to the profiles folder.
             </Typography>
-            <Button variant="contained" startIcon={<AddRounded />} disabled={offline} onClick={() => setCreating(true)}>
+            <Button variant="contained" startIcon={<AddRounded />} disabled={offline} onClick={() => setCreating('')}>
               New profile
             </Button>
           </Box>
@@ -394,10 +409,11 @@ export default function Models({ data, offline, pending, ask, notify, refresh, o
         </Box>
       )}
 
-      {creating && (
+      {creating !== null && (
         <NewProfileDialog
+          template={creating}
           profiles={data?.profiles ?? []}
-          onClose={() => setCreating(false)}
+          onClose={() => setCreating(null)}
           onDone={async (name) => {
             await refresh();
             notify(`Created ${name}`);

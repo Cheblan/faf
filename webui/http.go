@@ -153,6 +153,19 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, map[string]any{"groups": groups}, err
 	case get && path == "/api/paths":
 		return http.StatusOK, a.paths(), nil
+	case get && path == "/api/downloads":
+		return http.StatusOK, a.downloadStatus(), nil
+	case r.Method == http.MethodPost && (path == "/api/downloads" || path == "/api/downloads/cancel"):
+		var body struct {
+			ID string `json:"id"`
+		}
+		if err := readJSON(r, &body); err != nil {
+			return 0, nil, err
+		}
+		if err := a.changeDownload(body.ID, path == "/api/downloads/cancel"); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusAccepted, a.downloadStatus(), nil
 	case get && path == "/api/templates":
 		return http.StatusOK, a.templates(), nil
 	case get && path == "/api/webui/config":
