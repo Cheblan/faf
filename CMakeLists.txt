@@ -275,7 +275,7 @@ add_library(strix_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_t
     runtime/qwen_image_vae.cpp runtime/flux2_vae.cpp runtime/qwen_image_gen.cpp runtime/flux2_gen.cpp)
 target_link_libraries(strix_model_image PUBLIC strix_model_base)
 add_library(strix_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp
-    runtime/ltx2_gen.cpp runtime/ltx2_vae.cpp runtime/ltx2_avae.cpp)
+    runtime/ltx2_gen.cpp runtime/ltx2_vae.cpp runtime/ltx2_avae.cpp runtime/ltx2_voc.cpp)
 target_link_libraries(strix_model_video PUBLIC strix_model_base)
 # Aggregate for tools/tests that want everything (the role binaries link the split libs directly so the
 # linker drops the unused roles' kernels).
