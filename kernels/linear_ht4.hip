@@ -1416,8 +1416,8 @@ void linear_ht4(const void *x, const Ht4DeviceView &w, void *y, uint16_t *scratc
 }
 
 void Ht4Scratch::ensure_x(int64_t n) {
-    if (n <= x_cap) return;
-    free_all();  // the y plane is sized per call too; freeing both keeps the caps honest
+    if (n <= x_cap && x_f16) return;
+    if (x_f16) { (void)hipFree(x_f16); x_f16 = nullptr; x_cap = 0; }
     FAF_HIP_CHECK(hipMalloc(&x_f16, (size_t)n * 2), "Ht4Scratch: hipMalloc ", n, " uint16");
     x_cap = n;
 }
@@ -1428,12 +1428,12 @@ void Ht4Scratch::ensure_y(int64_t n) {
     y_cap = n;
 }
 void Ht4Scratch::ensure_prefill_ws(int64_t x_packed_elems, int64_t w_exp_elems) {
-    if (x_packed_elems > x_packed_cap || !x_packed_f16) {
+    if (x_packed_elems > 0 && (x_packed_elems > x_packed_cap || !x_packed_f16)) {
         if (x_packed_f16) { (void)hipFree(x_packed_f16); x_packed_f16 = nullptr; x_packed_cap = 0; }
         FAF_HIP_CHECK(hipMalloc(&x_packed_f16, (size_t)x_packed_elems * 2), "Ht4Scratch: hipMalloc x_packed_f16");
         x_packed_cap = x_packed_elems;
     }
-    if (w_exp_elems > w_exp_cap || !w_exp_f16) {
+    if (w_exp_elems > 0 && (w_exp_elems > w_exp_cap || !w_exp_f16)) {
         if (w_exp_f16) { (void)hipFree(w_exp_f16); w_exp_f16 = nullptr; w_exp_cap = 0; }
         FAF_HIP_CHECK(hipMalloc(&w_exp_f16, (size_t)w_exp_elems * 2), "Ht4Scratch: hipMalloc w_exp_f16");
         w_exp_cap = w_exp_elems;
@@ -1574,6 +1574,29 @@ bool linear_ht4_clamped_relu2_rot_from_rot(const uint16_t *x_rot_f16, const Ht4D
         launch(std::integral_constant<int, 128>{});
     }
     FAF_HIP_CHECK_LAUNCH("linear_ht4_clamped_relu2_rot_from_rot M=", M, " N=", w.N, " K=", w.K);
+    return false;
+}
+
+bool linear_ht4_clamped_relu2_rot_from_packed_rot(const uint16_t *x_packed_f16, const Ht4DeviceView &w,
+                                                  const float *down_su, void *h_rot_f16, int64_t M, float clamp_scale,
+                                                  Act act, hipStream_t stream, Ht4Scratch *sc, bool pack_out) {
+    check_ht4_view("linear_ht4_clamped_relu2_rot_from_packed_rot", w);
+    FAF_CHECK(act == Act::BF16, "linear_ht4_clamped_relu2_rot_from_packed_rot: BF16 only");
+    ht4_check_aligned16("linear_ht4_clamped_relu2_rot_from_packed_rot", "x_packed_f16", x_packed_f16);
+    ht4_check_aligned16("linear_ht4_clamped_relu2_rot_from_packed_rot", "h_rot_f16", h_rot_f16);
+    if (pack_out) {
+        const bool ok = try_launch_ht4_strip_expand_4x4<uint16_t, true, true, true>(
+            x_packed_f16, w, static_cast<uint16_t *>(h_rot_f16), M, sc, stream, down_su, clamp_scale,
+            /*skip_pack=*/true);
+        FAF_CHECK(ok, "linear_ht4_clamped_relu2_rot_from_packed_rot: declined pack_out");
+        FAF_HIP_CHECK_LAUNCH("linear_ht4_clamped_relu2_rot_from_packed_rot pack M=", M, " N=", w.N, " K=", w.K);
+        return true;
+    }
+    const bool ok = try_launch_ht4_strip_expand_4x4<uint16_t, true, true, false>(
+        x_packed_f16, w, static_cast<uint16_t *>(h_rot_f16), M, sc, stream, down_su, clamp_scale,
+        /*skip_pack=*/true);
+    FAF_CHECK(ok, "linear_ht4_clamped_relu2_rot_from_packed_rot: declined");
+    FAF_HIP_CHECK_LAUNCH("linear_ht4_clamped_relu2_rot_from_packed_rot M=", M, " N=", w.N, " K=", w.K);
     return false;
 }
 

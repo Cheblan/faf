@@ -121,6 +121,13 @@ bool linear_ht4_clamped_relu2_rot_from_rot(const uint16_t *x_rot_f16, const Ht4D
                                            void *h_rot_f16, int64_t M, float clamp_scale, Act act, hipStream_t stream,
                                            Ht4Scratch *sc = nullptr, bool pack_out = false);
 
+// Variant consuming pre-packed [K/16, M, 16] F16 input (skips ht4_pack_f16_kernel).
+// Returns true iff h_rot_f16 was written packed (when pack_out is true).
+bool linear_ht4_clamped_relu2_rot_from_packed_rot(const uint16_t *x_packed_f16, const Ht4DeviceView &w,
+                                                  const float *down_su, void *h_rot_f16, int64_t M, float clamp_scale,
+                                                  Act act, hipStream_t stream, Ht4Scratch *sc = nullptr,
+                                                  bool pack_out = false);
+
 // Verification helper: write all 65536 ht4_codebook_f16_bits values on device.
 void ht4_dump_codebook_f16(uint16_t *out65536, hipStream_t stream);
 

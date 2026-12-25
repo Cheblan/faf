@@ -419,6 +419,7 @@ private:
 
     // Shared scratch buffers
     kernels::Ht4Scratch ht4_sc_;
+    bool ht4_x_packed_ = false;
     DeviceBuffer<uint8_t> streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_;
     DeviceBuffer<uint8_t> gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_, gdp_normed_;
     DeviceBuffer<float> gdp_beta_, gdp_g_;

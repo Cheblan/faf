@@ -907,7 +907,7 @@ void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const fl
     FAF_HIP_CHECK(hipGetLastError(), "fwht128_out_wide_residual_write launch");
 }
 
-template <bool kDual, int kMaxK>
+template <bool kDual, int kMaxK, bool PackOut = false>
 __launch_bounds__(256) FAF_CUMODE __global__
 void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
     uint16_t *__restrict__ streams, const uint16_t *__restrict__ update, const uint16_t *__restrict__ extra_update,
@@ -1025,7 +1025,12 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
             (static_cast<uint64_t>(fwht_f32_to_f16(v1 * kInvSqrt128)) << 16) |
             (static_cast<uint64_t>(fwht_f32_to_f16(v2 * kInvSqrt128)) << 32) |
             (static_cast<uint64_t>(fwht_f32_to_f16(v3 * kInvSqrt128)) << 48);
-        *reinterpret_cast<uint64_t *>(out_rot_f16 + t * D + d_base) = packed;
+        if constexpr (PackOut) {
+            const int64_t kb = d_base >> 4;
+            *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * T_len + t) * 16 + (d_base & 15)) = packed;
+        } else {
+            *reinterpret_cast<uint64_t *>(out_rot_f16 + t * D + d_base) = packed;
+        }
         ++k;
     }
 }
@@ -1034,21 +1039,24 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16(
     void *streams, const void *update, const void *extra_update, const float *write_logit,
     const float *retention_logit, float max_forget, const float *read_logit, const float *norm_w, const float *su,
     void *out_act, uint16_t *out_rot_f16, int64_t T, int64_t S, int64_t D, float eps, Act act, hipStream_t stream,
-    const float *read_logit2, const float *norm_w2, void *out_act2) {
+    const float *read_logit2, const float *norm_w2, void *out_act2, bool pack_out) {
     if (T <= 0) return;
     const bool dual = (read_logit2 != nullptr && norm_w2 != nullptr && out_act2 != nullptr);
-    if (act == Act::BF16 && S >= 1 && S <= 4 && (D % 128) == 0 && D <= 4096) {
-        auto launch = [&](auto kmax_c) {
+    const bool fast_ok = (act == Act::BF16 && S >= 1 && S <= 4 && (D % 128) == 0 && D <= 4096);
+    if (fast_ok) {
+        const bool do_pack = pack_out && ((T & 15) == 0);
+        auto launch = [&](auto kmax_c, auto pack_c) {
             constexpr int kMaxK = decltype(kmax_c)::value;
+            constexpr bool kPack = decltype(pack_c)::value;
             if (dual) {
-                hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<true, kMaxK>),
+                hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<true, kMaxK, kPack>),
                                    dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams),
                                    static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
                                    write_logit, retention_logit, max_forget, read_logit, norm_w, su,
                                    static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, read_logit2, norm_w2,
                                    static_cast<uint16_t *>(out_act2));
             } else {
-                hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, kMaxK>),
+                hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, kMaxK, kPack>),
                                    dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams),
                                    static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
                                    write_logit, retention_logit, max_forget, read_logit, norm_w, su,
@@ -1056,11 +1064,17 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16(
                                    nullptr);
             }
         };
-        if (D <= 3072) launch(std::integral_constant<int, 3>{});
-        else launch(std::integral_constant<int, 4>{});
+        if (D <= 3072) {
+            if (do_pack) launch(std::integral_constant<int, 3>{}, std::true_type{});
+            else launch(std::integral_constant<int, 3>{}, std::false_type{});
+        } else {
+            if (do_pack) launch(std::integral_constant<int, 4>{}, std::true_type{});
+            else launch(std::integral_constant<int, 4>{}, std::false_type{});
+        }
         FAF_HIP_CHECK(hipGetLastError(), "wide_residual_write_read_rmsnorm_fwht128_in_f16 launch");
         return;
     }
+    FAF_CHECK(!pack_out, "wide_residual_write_read_rmsnorm_fwht128_in_f16: pack_out requires fast BF16 kernel");
     wide_residual_write(streams, update, extra_update, write_logit, retention_logit, max_forget, T, S, D, act, stream);
     wide_residual_read_rmsnorm_fwht128_in_f16(streams, read_logit, norm_w, su, out_act, out_rot_f16, T, S, D, eps, act,
                                               stream, read_logit2, norm_w2, out_act2);
