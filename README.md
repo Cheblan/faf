@@ -39,7 +39,9 @@
 curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/main/install.sh | bash
 ```
 
-Choose a model directory and whether to install the **[Web UI](webui/README.md)**. Select **1** for Qwen4-35B-A3B, the smallest download, or press Enter to skip weights. The installer verifies the release checksums before invoking apt, dnf or pacman.
+Choose a model directory and whether to install the **[Web UI](webui/README.md)**. For a first run, select **1** to download Qwen4-35B-A3B. The installer checks disk space and verifies release packages before invoking apt, dnf or pacman.
+
+Press Enter at the model prompt to skip the download. [Add a model and select its profile](docs/INSTALL.md#add-a-model-later) before sending a request.
 
 ### 2. Start the services
 
@@ -53,7 +55,13 @@ Open the [control panel](http://127.0.0.1:5380/) locally. It has no password. Us
 
 ### 3. Send a request
 
-Wait for the model to load, then query the local API.
+Wait for `/health` to report `"status": "ok"` and the expected model. If the port stays closed, run `sudo journalctl -u faf-server -n 80` to check for [startup errors](docs/INSTALL.md#troubleshooting).
+
+```bash
+curl -fsS http://127.0.0.1:5300/health
+```
+
+Send a short prompt.
 
 ```bash
 curl -fsS http://127.0.0.1:5300/v1/chat/completions \
@@ -65,7 +73,7 @@ curl -fsS http://127.0.0.1:5300/v1/chat/completions \
 
 ## Supported models
 
-Download [weights from Hugging Face](https://huggingface.co/collections/Cheblan/faf-quantizations) via **Models → Download weights**, then start the matching profile. On 2.3.0, use the installer or [download manually](docs/INSTALL.md#manual-downloads).
+With **2.3.0**, get [Hugging Face weights](https://huggingface.co/collections/Cheblan/faf-quantizations) through the installer or [download manually](docs/INSTALL.md#manual-downloads). In newer Web UI builds, use **Models → Download weights** and start the matching profile.
 
 | Model | Disk | Context per slot |
 |---|---:|---:|

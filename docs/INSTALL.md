@@ -6,13 +6,16 @@
 
 - **Hardware.** AMD Strix Halo (`gfx1151`). The [benchmark host](BENCHMARKS.md) is a Ryzen AI Max+ 395 with 128 GB of unified LPDDR5X-8533.
 - **Linux.** x86-64 with a working AMD GPU driver and compatible ROCm HIP runtime. The native packages use systemd and the host's shared libraries. Arch Linux with ROCm in `/opt/rocm` is the reference environment.
-- **Installer.** Bash, curl, GNU coreutils including `sha256sum`, `runuser` and `flock` from util-linux, and root access via `sudo` or a root shell. Model downloads need a filesystem with POSIX ACLs and hard links.
+- **Installer.** Bash, curl, GNU coreutils including `sha256sum`, `runuser` and `flock` from util-linux, and root access via `sudo` or a root shell. The installer uses the system package manager to install `acl`.
 - **Storage.** A dedicated models directory on fast NVMe with POSIX ACL and hard link support. Set aside about **45 GiB** for Qwen4, **54 GiB** for Mistral 5 Nano Speedy HT4 or **115 GiB** for Qwen 3.8. Budget separately for the [disk prompt cache](DEPLOYMENT.md), capped at 128 GiB in the shipped profiles. Set `prompt-cache = ram` to keep snapshots in memory only.
 
-Check the GPU device nodes and kernel parameters before starting the engine.
+The **2.3.0** Debian package ships an engine binary that requires `libamdhip64.so.7`, glibc 2.43 or newer and libstdc++ with `GLIBCXX_3.4.32`. On older distributions, use the [container](#containers) or [build from source](#build-from-source).
+
+Check the GPU device nodes, glibc version and kernel parameters before installing.
 
 ```bash
 ls -l /dev/kfd /dev/dri/renderD*
+getconf GNU_LIBC_VERSION
 cat /proc/cmdline
 ```
 
@@ -41,7 +44,11 @@ curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/main/install.sh | bash
 2. Choose whether to install **faf-webui**. It lets you manage profiles, switch models and inspect service logs in the browser.
 3. Select a model to download, or skip the download. For a first install, **Qwen4-35B-A3B** uses the least disk space.
 
-The installer fetches the latest stable [GitHub release](https://github.com/Cheblan/faf/releases/latest), verifies the packages against its `SHA256SUMS` and delegates installation to the system package manager. Debian packages use `apt install`, RPMs use `dnf install`, and Arch packages use `pacman -U`. The installer checks model files against SHA-256 digests pinned to a Hugging Face revision. Rerun with the same model and directory to resume an interrupted download. It leaves service startup to you.
+Before installing, review the space available and the remaining download size. The installer verifies packages against `SHA256SUMS` from the latest stable [GitHub release](https://github.com/Cheblan/faf/releases/latest). Debian packages use `apt install`, RPMs use `dnf install`, and Arch packages use `pacman -U`.
+
+After package installation, the script checks the engine's shared libraries with `ldd` when available. If a library is missing or incompatible, press Enter to skip the model download. With `--yes --model ID`, the installer still fetches the requested files so you can prepare storage before fixing the runtime.
+
+Each model file has a pinned Hugging Face revision and SHA-256 digest. Rerun with the same model and directory to resume an interrupted download. The installer leaves service startup to you.
 
 ### Installer options
 
@@ -68,18 +75,25 @@ bash install.sh --yes --version 2.3.0 --webui \
 | `--webui` / `--no-webui` | Include or skip the separate control panel package. The interactive default is yes. |
 | `--model ID` | Download `qwen4-35b-a3b`, `mistral5-nano` or `qwen3.8-flash-next`. Use `none` to skip. |
 | `--yes` | Skip installer prompts. With no other options, install only the engine package and skip weights. |
-| `--dry-run` | Show the plan without installing packages or model files. |
+| `--dry-run` | Preview the plan and check for GPU device nodes. With `--model`, check free space and estimate the remaining transfer. No downloads, sudo or file changes. |
 
 ### Paths and profiles
 
 With a custom path, the installer mounts the chosen directory at `/models` inside the systemd services. Keep `/models` in the service profiles. For example, a host file at `/mnt/nvme/faf/Qwen4-35B-A3B-faf/weights.faf` appears as `/models/Qwen4-35B-A3B-faf/weights.faf` to the engine. A server launched directly from a shell sees the host paths.
 
-On a fresh setup the installer creates three profiles with loopback listeners and selects the one matching the download. If you skip weights, the initial profile is `qwen3.8-flash-next`. Existing profiles and saved listen addresses take precedence on subsequent installs. The supervisor reads `/var/lib/faf/profiles/.active.conf` and falls back to `/etc/faf/faf-server.conf`. Adding the Web UI to an existing engine with no profiles imports that fallback as the active profile.
+On a fresh setup the installer creates three profiles with loopback listeners and selects the one matching the download. If you skip weights, the initial profile is `qwen3.8-flash-next`. On repeat installs, `--model` downloads the requested files and leaves the active profile and saved listen addresses unchanged.
+
+The supervisor reads `/var/lib/faf/profiles/.active.conf` and falls back to `/etc/faf/faf-server.conf`. Adding the Web UI to an existing engine with no profiles imports that fallback as the active profile.
+
+### Add a model later
+
+- **Web UI 2.3.0 or engine only.** Rerun the installer, choose the same models directory and Web UI option, then select a model. Alternatively, [copy the files manually](#manual-downloads). In the Web UI, start the matching profile under **Models**. For a headless server, use the steps below.
+- **Newer Web UI with downloads.** [Start both services](#first-request) to reach the control panel. Select **Choose a model** in the setup wizard or **Models → Download weights**. Review the destination and size, then download. **Resume** continues a partial transfer. **Verify files** checks existing files against the pinned SHA-256 digests without modifying them. **Start** appears after verification when the engine is stopped and exactly one matching profile is ready.
 
 <details>
 <summary>Switch profiles without the Web UI</summary>
 
-If you skipped weights and later downloaded another model, select its profile before starting the service. This example selects Qwen4 on an installer-managed host. Save any custom edits to the active copy first. Restarting the supervisor interrupts active requests.
+This example selects Qwen4 on an installer-managed host. Save any custom edits to the active copy first. Restarting the supervisor interrupts active requests.
 
 ```bash
 sudo -u faf-webui -g faf sh -eu -c '
@@ -103,16 +117,18 @@ sudo systemctl start faf-server
 sudo systemctl start faf-webui  # only if installed
 ```
 
-Open the [control panel](http://127.0.0.1:5380/) to follow startup, or check `sudo journalctl -u faf-server -f`. If you skipped the download, supply model files before making a request.
+Follow startup in the [control panel](http://127.0.0.1:5380/) or with `sudo journalctl -u faf-server -f`. A running supervisor can have no model loaded. If you skipped the download, [add a model](#add-a-model-later) first.
 
-- **Web UI with downloads.** Open **Models → Download weights**, review the model size and destination, then confirm. Select the matching profile and click **Start** or **Switch**.
-- **Web UI 2.3.0 or engine only.** Use the installer's `--model` option or [copy files manually](#manual-downloads). If the active profile already matches, restart `faf-server` once the files are in place.
-
-The first start includes model loading and calibration. When the API is listening, check the model ID and send a short prompt.
+After loading and calibration, `/health` should report `"status": "ok"` and the expected `model`. Check the [startup diagnostics](#troubleshooting) if the API remains unavailable.
 
 ```bash
 curl -fsS http://127.0.0.1:5300/health
 curl -fsS http://127.0.0.1:5300/v1/models
+```
+
+Send a short prompt.
+
+```bash
 curl -fsS http://127.0.0.1:5300/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is 6 times 7?"}]}'
@@ -131,7 +147,7 @@ ssh -N -L 5300:127.0.0.1:5300 -L 5380:127.0.0.1:5380 user@strix
 
 ## Manual downloads
 
-The installer can fetch a model even with the **2.3.0** packages, which predate downloads in the Web UI. For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory.
+For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory.
 
 ```bash
 models=/models
@@ -224,7 +240,9 @@ Rerun the installer to fetch the latest stable packages. Use the same directory 
 | Symptom | Check |
 |---|---|
 | Service starts but port 5300 stays closed | `sudo journalctl -u faf-server -n 80` shows model loading and startup errors. The supervisor can stay up while the engine is stopped. |
-| Missing library or incompatible runtime | Run `ldd /usr/bin/faf-server` and check the host ROCm and system libraries. The [container](#containers) includes its own user-space runtime. |
+| Missing library or incompatible runtime | Run `ldd /usr/bin/faf-server` and look for `not found`. Check the [runtime requirements](#host-requirements) or use the [container](#containers). |
+| GPU devices missing or inaccessible | Check `/dev/kfd`, the render nodes under `/dev/dri` and membership in `render` and `video` with `id faf`. |
+| Wrong model after a second install | Check `model` on `/health` and [switch the active profile](#add-a-model-later). |
 | No models found | Confirm the selected profile, the host mount and the [service permissions](DEPLOYMENT.md). A Qwen pack needs its n-gram table alongside the weights. |
 | Read-only cache or unsupported direct I/O | Use a writable NVMe directory supporting `O_DIRECT` or set `prompt-cache = ram`. |
 | Control panel unreachable | Check `systemctl status faf-webui`, port 5380 and your SSH tunnel. For API calls use port 5300. |
