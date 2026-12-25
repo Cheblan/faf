@@ -1075,7 +1075,7 @@ void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void
                                int64_t heads, int64_t hd, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts,
                                bool causal, Act act, hipStream_t stream, int force_attn) {
     const char *fn = "pixtral_vision_attn_split";
-    STRIX_CHECK(n_q >= 1 && n_kv >= 1 && n_kv <= kMaxVisionSeq, fn, ": n_q=", n_q, " n_kv=", n_kv);
+    STRIX_CHECK(n_q >= 1 && n_kv >= 1 && n_kv <= kMaxDitAttnSeq, fn, ": n_q=", n_q, " n_kv=", n_kv);
     STRIX_CHECK(heads >= 1 && hd == 128, fn, ": expected hd=128, got ", hd);
     const int64_t row_w = heads * 128;
     STRIX_CHECK(q_ts >= row_w && k_ts >= row_w && v_ts >= row_w && o_ts >= row_w, fn, ": strides ", q_ts, "/", k_ts,

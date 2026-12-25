@@ -418,6 +418,8 @@ strix_add_exe(smoke_flux2_txt strix_serve strix_model)
 strix_add_exe(parity_flux2_gen strix_serve strix_model)
 strix_add_exe(parity_ltx2_gen strix_serve strix_model)
 strix_add_exe(parity_ltx2_vae strix_serve strix_model)
+# LTX-2.5 wall-time tool: 8-step DiT denoise + video VAE decode at a given resolution (synthetic latents).
+strix_add_exe(time_ltx2_gen strix_serve strix_model)
 strix_add_exe(smoke_qwen_image_vae strix_model)
 strix_add_exe(smoke_wan_vae strix_model)
 strix_add_exe(smoke_wan_dit strix_model)

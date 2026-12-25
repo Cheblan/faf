@@ -437,9 +437,12 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
         RopeSet rv, rcv;
         build_rope(Tv, 3, vmids.data(), vmp, vsteps, 2, d_.vheads, d_.theta, rv.cos, rv.sin);
         build_rope(Tv, 1, vcmids.data(), vmp, A / 2, 0, d_.aheads, d_.theta, rcv.cos, rcv.sin);
-        STRIX_HIP_CHECK(hipMemcpy(cos_v, rv.cos.data(), (size_t)Tv * V * 4, hipMemcpyHostToDevice),
+        // the rope kernel reads rows*heads*(hd/2) = Tv*V/2 floats (k_rope_split cbase < rows*heads*r);
+        // build_rope emits exactly that (Tv*vheads*per, per==hd/2). Uploading Tv*V floats over-read the
+        // host vector by 2x -- harmless at toy sizes (heap slack) but a segfault once rv.cos is mmap'd.
+        STRIX_HIP_CHECK(hipMemcpy(cos_v, rv.cos.data(), rv.cos.size() * 4, hipMemcpyHostToDevice),
                         "ltx2: upload cos v");
-        STRIX_HIP_CHECK(hipMemcpy(sin_v, rv.sin.data(), (size_t)Tv * V * 4, hipMemcpyHostToDevice),
+        STRIX_HIP_CHECK(hipMemcpy(sin_v, rv.sin.data(), rv.sin.size() * 4, hipMemcpyHostToDevice),
                         "ltx2: upload sin v");
         STRIX_HIP_CHECK(hipMemcpy(cos_cv, rcv.cos.data(), (size_t)Tv * (A / 2) * 4, hipMemcpyHostToDevice),
                         "ltx2: upload cos cv");

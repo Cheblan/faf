@@ -43,6 +43,12 @@ void vision_rope_qk(void *qkv, int64_t n, int64_t heads, int64_t hd, int64_t gri
 // per-block shared scores array is n FP32 = 32 KiB at the cap; a 1080p screenshot is 8160). out must not
 // overlap qkv (every row of qkv is still read while earlier rows' outputs are written).
 constexpr int64_t kMaxVisionSeq = 8192;
+// The DiT attention cap (pixtral_vision_attn_split). Above kDitAttnMinWmma the split kernel takes the
+// tiled matrix-core path (dit_attn_split_wmma_kernel: fixed 128-row x 32-key LDS tiles, online softmax
+// over key tiles), whose shared memory is independent of n_kv - so the 8192 scalar-kernel cap (an
+// n-sized FP32 score array) does not apply. LTX-2.5 720p video self-attention is n_kv = 16*22*40 =
+// 14080; 16384 leaves headroom. flux2/qwen stay bounded by their own kMaxVisionSeq checks.
+constexpr int64_t kMaxDitAttnSeq = 16384;
 // BF16 runs a one-pass WMMA kernel (online softmax, 64-row x 64-key tiles) and needs head_dim % 8 == 0, <= 80 and
 // a 16-byte aligned qkv; F32 stays the per-row form above.
 void vision_attn(const void *qkv, void *out, int64_t n, int64_t heads, int64_t hd, Act act, hipStream_t stream);
