@@ -14,7 +14,7 @@ Usage: bash install.sh [options]
   --model ID           Download a complete model bundle (default none)
                        qwen4-35b-a3b | qwen3.8-flash-next | mistral5-nano
   -y, --yes            Skip prompts (engine only unless --webui is set)
-  --dry-run            Show the plan without downloads, sudo or changes
+  --dry-run            Check GPU devices and model space without downloads or sudo
   -h, --help           Show this help
 HELP
 }
@@ -50,6 +50,43 @@ weights_speedy_ht4.faf 54056374272 5309fb2e1f7cef1c9e0531144c4dd41253a9e7d5bb66a
 ask() {
     printf '%s ' "$1" >&2
     IFS= read -r answer </dev/tty || die "no terminal available, use --yes for unattended installs"
+}
+
+# Estimate from file sizes only. The unprivileged downloader verifies every
+# digest and rechecks available space on the actual destination before writing.
+plan_model() {
+    local target=$models/$dir parent file size hash partial have free total=0
+    [[ ! -L $target && ( ! -e $target || -d $target ) ]] || die "expected a directory at $target"
+    parent=$target
+    while [[ ! -d $parent ]]; do parent=${parent%/*}; parent=${parent:-/}; done
+    if [[ ! -x $parent ]]; then
+        echo "Cannot inspect $parent yet. Space will be checked as the download user." >&2
+        return
+    fi
+    needed=0
+    while read -r file size hash; do
+        total=$((total + size))
+        partial=$target/.$file.${hash:0:12}.part
+        have=0
+        if [[ -e $target/$file || -L $target/$file ]]; then
+            [[ -f $target/$file && ! -L $target/$file && $(stat -c %s -- "$target/$file") == "$size" ]] ||
+                die "unexpected file at $target/$file. Move it aside before retrying"
+            have=$size
+        elif [[ -e $partial || -L $partial ]]; then
+            [[ -f $partial && ! -L $partial && $(stat -c %h -- "$partial") == 1 ]] ||
+                die "unsafe partial file at $partial"
+            have=$(stat -c %s -- "$partial")
+            (( have <= size )) || die "oversized partial file at $partial"
+        fi
+        needed=$((needed + size - have))
+    done <<< "$files"
+    free=$(df -B1 --output=avail -- "$parent" | awk 'NR == 2 {print $1}')
+    [[ $free =~ ^[0-9]+$ ]] || die "could not determine free space on $parent"
+    awk -v total="$total" -v need="$needed" -v free="$free" 'BEGIN {
+        printf "Model: %.2f GiB total, %.2f GiB to download, %.2f GiB free (allow extra for the prompt cache)\n",
+            total/2^30, need/2^30, free/2^30
+    }'
+    (( needed <= free )) || die "not enough space for $model. Choose another --models-dir or a smaller model"
 }
 
 version=latest
@@ -144,9 +181,13 @@ esac
 upgrade=no
 if [[ -f /etc/faf/faf-server.conf ]]; then upgrade=yes; fi
 printf '\nfaf %s (%s)  •  Web UI: %s\nModels: %s  •  Download: %s\n' "$version" "$manager" "$webui" "$models" "$model"
+needed=0
+if [[ $model != none ]]; then plan_model; fi
+if [[ ! -e /dev/kfd ]] || ! compgen -G '/dev/dri/renderD*' >/dev/null; then
+    echo 'Warning: missing /dev/kfd or a render device. Check the AMD driver before starting faf.' >&2
+fi
 echo 'Configure systemd and file permissions. Services will not be started or restarted.'
 if (( dry )); then exit 0; fi
-if [[ ! -e /dev/kfd ]]; then echo "Warning: /dev/kfd missing. Check the AMD GPU driver before starting faf." >&2; fi
 if (( !yes )); then
     ask 'Proceed? [y/N]'
     case "$answer" in [Yy]|[Yy][Ee][Ss]) ;; *) echo 'Cancelled.'; exit 0 ;; esac
@@ -193,6 +234,33 @@ case "$manager" in
     pacman) root pacman -U --noconfirm "${packages[@]}" ;;
 esac
 
+# Seed before filesystem setup. An ACL failure must not turn a fresh install
+# into a manual fallback import on retry.
+# Never create or replace files as root inside the service-writable state tree.
+active=$model
+if [[ $active == none ]]; then active=qwen3.8-flash-next; fi
+root runuser -u faf-webui -g faf -- bash -seu -- "$active" "$upgrade" "$webui" <<'PROFILES'
+cd /var/lib/faf/profiles
+umask 027
+set -C
+if [[ ! -e .webui.json ]]; then
+    echo '{"listen_host":"127.0.0.1","scan_dirs":["/models"]}' > .webui.json
+fi
+if [[ ! -e .active && ! -e .active.conf ]] && ! compgen -G '*.conf' >/dev/null; then
+    if [[ $2 == yes ]]; then
+        # A manually installed engine may still be using its fallback config.
+        if [[ $3 == no ]]; then exit 0; fi
+        cat /etc/faf/faf-server.conf > imported.conf
+        set -- imported
+    fi
+    for file in /etc/faf/faf-server.*.conf; do
+        sed -E 's/^host = 0\.0\.0\.0$/host = 127.0.0.1/' "$file" > "${file##*/faf-server.}"
+    done
+    cat "$1.conf" > .active.conf
+    echo "$1" > .active
+fi
+PROFILES
+
 # Packages create both service accounts, including on engine-only machines.
 # Keep host paths out of profiles. Only the service mount namespace sees /models.
 [[ $(root realpath -m -- "$models") == "$models" && ! -L /models ]] || die "model directory changed during install"
@@ -227,30 +295,22 @@ for id in "${ids[@]}" prompt-cache; do
     root setfacl -P -m "$acl" -- "$target"
 done
 
-# Never create or replace files as root inside the service-writable state tree.
-active=$model
-if [[ $active == none ]]; then active=qwen3.8-flash-next; fi
-root runuser -u faf-webui -g faf -- bash -seu -- "$active" "$upgrade" "$webui" <<'PROFILES'
-cd /var/lib/faf/profiles
-umask 027
-set -C
-if [[ ! -e .webui.json ]]; then
-    echo '{"listen_host":"127.0.0.1","scan_dirs":["/models"]}' > .webui.json
-fi
-if [[ ! -e .active && ! -e .active.conf ]] && ! compgen -G '*.conf' >/dev/null; then
-    if [[ $2 == yes ]]; then
-        # A manually installed engine may still be using its fallback config.
-        if [[ $3 == no ]]; then exit 0; fi
-        cat /etc/faf/faf-server.conf > imported.conf
-        set -- imported
+# Package managers cannot check all of the release binary's ROCm and libc
+# requirements. Query the loader as the engine user without launching faf.
+runtime_ok=yes
+if command -v ldd >/dev/null; then
+    if ! libraries=$(root runuser -u faf -- env LC_ALL=C ldd /usr/bin/faf-server 2>&1) ||
+            [[ $libraries == *"not found"* ]]; then
+        runtime_ok=no
+        echo "Warning: the engine's shared libraries are missing or incompatible." >&2
+        printf '%s\n' "$libraries" >&2
+        echo "Check the host ROCm runtime and glibc, or use the container or a local build." >&2
+        if (( !yes && needed > 0 )); then
+            ask 'Download the model anyway? [y/N]'
+            case "$answer" in [Yy]|[Yy][Ee][Ss]) ;; *) model=none ;; esac
+        fi
     fi
-    for file in /etc/faf/faf-server.*.conf; do
-        sed -E 's/^host = 0\.0\.0\.0$/host = 127.0.0.1/' "$file" > "${file##*/faf-server.}"
-    done
-    cat "$1.conf" > .active.conf
-    echo "$1" > .active
 fi
-PROFILES
 
 if [[ $model != none ]]; then
     bundle "$model"
@@ -303,13 +363,26 @@ DOWNLOAD
 fi
 
 echo "Installed faf $version. Services see $models at /models."
-if [[ $webui == yes ]]; then
-    echo 'Start the supervisor and Web UI:'
-    echo '  sudo systemctl enable --now faf-server.service faf-webui.service'
-    echo 'Open http://127.0.0.1:5380/ on a fresh install. There is no password.'
-else
-    echo 'After the active profile has its weights, start the engine:'
-    echo '  sudo systemctl enable --now faf-server.service'
+guide=https://github.com/Cheblan/faf/blob/main/docs/INSTALL.md
+if [[ $model == none ]]; then
+    echo 'No model downloaded. If you need weights, rerun with --model qwen4-35b-a3b.'
+    echo "$guide#add-a-model-later"
+elif ! root runuser -u faf-webui -g faf -- grep -Fxsq -- "$model" /var/lib/faf/profiles/.active; then
+    echo "Downloaded $model. Select its profile before starting the engine."
+    echo "$guide#add-a-model-later"
 fi
-echo 'Existing profiles and listen addresses are preserved. Running services pick up changes on restart.'
+if [[ $runtime_ok == no ]]; then
+    echo "Resolve the library warnings before starting faf. See $guide#troubleshooting"
+else
+    echo 'Once the active profile has its weights, start the engine:'
+    echo '  sudo systemctl start faf-server.service'
+    if [[ $webui == yes ]]; then
+        echo '  sudo systemctl start faf-webui.service'
+        echo 'Open http://127.0.0.1:5380/ on a fresh install. There is no password.'
+    fi
+    echo 'Check readiness: curl -fsS http://127.0.0.1:5300/health'
+fi
+if [[ $upgrade == yes ]]; then
+    echo 'Existing profiles and listen addresses are preserved. Running services pick up changes on restart.'
+fi
 }

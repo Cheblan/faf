@@ -21,6 +21,7 @@ SUFFIX = {
 STUB = r"""
 case "${0##*/}" in
     uname) if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi ;;
+    df) echo Avail; echo "$FREE_BYTES" ;;
     mktemp) echo "$TMPDIR" ;;
     rm) : ;; # TemporaryDirectory owns cleanup.
     curl)
@@ -51,7 +52,7 @@ class InstallTest(unittest.TestCase):
         self.stub = self.bin / "stub"
         self.stub.write_text("#!/bin/sh\nset -eu\n" + STUB)
         self.stub.chmod(0o755)
-        for name in ("uname", "mktemp", "rm", "curl", "sudo", "systemctl"):
+        for name in ("uname", "df", "mktemp", "rm", "curl", "sudo", "systemctl"):
             (self.bin / name).symlink_to(self.stub)
         realpath = self.bin / "realpath"
         realpath.write_text(f"#!{sys.executable}\nimport os, sys\nprint(os.path.normpath(sys.argv[-1]))\n")
@@ -66,11 +67,12 @@ class InstallTest(unittest.TestCase):
                     (self.release / name).write_bytes(name.encode())
                     print(hashlib.sha256(name.encode()).hexdigest(), name, sep="  ", file=sums)
 
-    def install(self, *args, manager="apt", expected=1):
+    def install(self, *args, manager="apt", expected=1, free=128 << 30):
         (self.bin / manager).symlink_to(self.stub)
         result = subprocess.run(
             [shutil.which("bash"), "-s", "--", *args], input=INSTALLER.read_text(),
-            cwd=self.root, env={"PATH": str(self.bin), "TMPDIR": str(self.root)},
+            cwd=self.root, env={"PATH": str(self.bin), "TMPDIR": str(self.root), "FREE_BYTES": str(free),
+                                "LC_ALL": "C"},
             text=True, capture_output=True, start_new_session=True, timeout=10,
         )
         (self.bin / manager).unlink()
@@ -133,9 +135,17 @@ class InstallTest(unittest.TestCase):
     def test_dry_run(self):
         result = self.install("--dry-run", "--models-dir", "/mnt/fast disk/models",
                               "--webui", "--model", "mistral5-nano", expected=0)
-        for value in ("/mnt/fast disk/models", "Web UI: yes", "mistral5-nano"):
+        for value in ("/mnt/fast disk/models", "Web UI: yes", "mistral5-nano",
+                      "53.49 GiB to download", "128.00 GiB free"):
             self.assertIn(value, result.stdout)
         self.assertFalse((self.root / "urls").exists())
+
+    def test_space_before_any_download(self):
+        for flag in ("--dry-run", "--yes"):
+            result = self.install(flag, "--model", "qwen4-35b-a3b", free=40 << 30)
+            self.assertIn("not enough space", result.stderr)
+            self.assertIn("40.00 GiB free", result.stdout)
+            self.assertFalse((self.root / "urls").exists())
 
     def test_no_terminal(self):
         self.assertIn("--yes", self.install().stderr)
