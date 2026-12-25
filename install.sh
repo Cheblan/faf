@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# Keep execution inside one complete command when piped to bash.
+{
+set -euo pipefail
+die() { printf 'faf: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat <<'HELP'
+Install the latest stable faf release for x86-64 Linux (AMD Strix Halo).
+Usage: bash install.sh [options]
+  --version X.Y.Z      Pin a release
+  --models-dir PATH    Dedicated model directory (default /models)
+  --webui              Include the browser control panel
+  --no-webui           Install only the engine
+  --model ID           Download a complete model bundle (default none)
+                       qwen4-35b-a3b | qwen3.8-flash-next | mistral5-nano
+  -y, --yes            Skip prompts (engine only unless --webui is set)
+  --dry-run            Show the plan without downloads, sudo or changes
+  -h, --help           Show this help
+HELP
+}
+
+# Pinned Hugging Face snapshots. Each row gives file, bytes and SHA-256.
+ids=(qwen4-35b-a3b qwen3.8-flash-next mistral5-nano)
+bundle() {
+    case "$1" in
+        qwen4-35b-a3b)
+            dir=Qwen4-35B-A3B-faf
+            source=https://huggingface.co/Cheblan/Qwen4-35B-A3B-faf/resolve/6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286
+            files='tokenizer.json 9833554 64ce3b95e018b1e8ee87580a4f8ac3c37cecc71d05923582b94a80ce0e1821eb
+vision.faf 893612032 e2aecf287b7abfe2cc6525b1acef25536dffe02182396b5535845814a28df2b6
+ngram.table 20800470016 6e854b21ef0c8b8fa2a8fb34e0a78380a80b7998593d54303d8bd04eb0da72c6
+weights.faf 25800142848 4244a09d68f5556fe970ddedf2dc5cb124d8c58db4f1ce358152ac6d781732f1' ;;
+        qwen3.8-flash-next)
+            dir=Thinking-Cap-Qwen-3.8-FN-faf
+            source=https://huggingface.co/Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf/resolve/2b4698e3f2087d0b46e7f3e495645e67999c7466
+            files='tokenizer.json 12809320 0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3
+vision.faf 898331648 1e1b285ba95a7c5b1a69d439e5ce74aa04620969df567b0ad1440caca6586f71
+ngram.table 51840252928 8546d677134e00c9fe93066ab1a317a28e05c1462aad66e9e17e6a279c7c7e07
+weights.faf 70337409024 1c10b373ccc24a20384e374ab08743ba2f45036a1f43319ca67bc76528dbf286' ;;
+        mistral5-nano)
+            dir=NemoChonk-Nano-95B-A7B-Preview-faf
+            source=https://huggingface.co/Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf/resolve/8e3d5511c14459b3220b456970f7813567ef5123
+            files='tekken.json 33528416 27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c
+vision.faf 3339288576 e9b9429fa0fe3e106be7a73e5f3b17bcb81320fb51dc3de09d7de0d0b6fdc470
+weights_speedy_ht4.faf 54056374272 5309fb2e1f7cef1c9e0531144c4dd41253a9e7d5bb66a13328ae79f65953bd9d' ;;
+        *) die "unknown model $1 (see --help)" ;;
+    esac
+}
+
+ask() {
+    printf '%s ' "$1" >&2
+    IFS= read -r answer </dev/tty || die "no terminal available, use --yes for unattended installs"
+}
+
+version=latest
+models=
+installed=/etc/systemd/system/faf-server.service.d/50-faf-install.conf
+previous=/models
+if [[ -f $installed ]]; then
+    path=$(sed -n 's/^BindPaths="\(.*\):\/models"$/\1/p' "$installed")
+    previous=${path:-/models}
+fi
+webui=
+model=
+yes=0
+dry=0
+while (($#)); do
+    case "$1" in
+        --version|--models-dir|--model)
+            [[ -n ${2:-} && $2 != -* ]] || die "$1 needs a value"
+            case "$1" in
+                --version) version=$2 ;;
+                --models-dir) models=$2 ;;
+                --model) model=$2 ;;
+            esac
+            shift ;;
+        --webui) webui=yes ;;
+        --no-webui) webui=no ;;
+        --yes|-y) yes=1 ;;
+        --dry-run) dry=1 ;;
+        --help|-h) usage; exit 0 ;;
+        *) die "unknown option $1 (see --help)" ;;
+    esac
+    shift
+done
+[[ $version == latest || $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected a release such as 2.3.0"
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die "requires x86-64 Linux and AMD Strix Halo (gfx1151)"
+if command -v pacman >/dev/null; then
+    manager=pacman
+elif command -v dnf >/dev/null; then
+    manager=dnf
+elif command -v apt >/dev/null; then
+    manager=apt
+else
+    die "supported package managers are apt, dnf and pacman"
+fi
+
+if (( !yes && !dry )); then
+    printf '\nfaf  •  %s release via %s\n\n' "$version" "$manager"
+    if [[ -z $models ]]; then
+        ask "Where should models and the prompt cache live? [$previous]"
+        models=$answer
+    fi
+    if [[ -z $webui ]]; then
+        ask 'Install the Web UI to manage profiles, start models and watch metrics? [Y/n]'
+        case "$answer" in
+            ''|[Yy]|[Yy][Ee][Ss]) webui=yes ;;
+            [Nn]|[Nn][Oo]) webui=no ;;
+            *) die "expected yes or no" ;;
+        esac
+    fi
+    if [[ -z $model ]]; then
+        printf '\n  1  Qwen4 35B A3B         44.3 GiB\n  2  Qwen 3.8 Flash Next  114.7 GiB\n  3  Mistral 5 Nano HT4    53.5 GiB\n'
+        ask 'Download weights, tokenizer and sidecars now? [1/2/3, Enter to skip]'
+        case "$answer" in
+            1) model=qwen4-35b-a3b ;;
+            2) model=qwen3.8-flash-next ;;
+            3) model=mistral5-nano ;;
+            '') model=none ;;
+            *) die "expected 1, 2, 3 or Enter" ;;
+        esac
+    fi
+fi
+models=${models:-$previous}
+webui=${webui:-no}
+model=${model:-none}
+if [[ $model != none ]]; then bundle "$model"; fi
+
+# The canonical path becomes a systemd bind mount. Reject directives, specifiers
+# and broad system directories before creating anything or asking for sudo.
+[[ $models == /* && ! $models =~ [[:cntrl:]] ]] || die "choose an absolute model directory"
+models=$(realpath -m -- "$models")
+if [[ -f $installed && $models != "$previous" ]]; then
+    die "already configured for $previous. Move your data and update the service mounts manually before changing paths"
+fi
+[[ $models =~ ^/[a-zA-Z0-9_./+\ -]+$ && $models != *' ' ]] || die "unsupported characters in model directory"
+case "$models/" in
+    //|/etc/*|/bin/*|/sbin/*|/usr/*|/lib*/*|/root/*|/boot/*|/proc/*|/sys/*|/dev/*|/run/*|/tmp/*|/var/|/var/lib/|/var/lib/faf/*|/home/|/mnt/|/srv/|/opt/)
+        die "select a dedicated model directory, e.g. /mnt/ssd/models" ;;
+esac
+[[ ! $models =~ ^/home/[^/]+$ ]] || die "choose a subdirectory of your home directory"
+[[ ! -e $models || -d $models ]] || die "$models is not a directory"
+[[ ! -L /models ]] || die "/models is a symlink. Use a real mount point for systemd"
+upgrade=no
+if [[ -f /etc/faf/faf-server.conf ]]; then upgrade=yes; fi
+printf '\nfaf %s (%s)  •  Web UI: %s\nModels: %s  •  Download: %s\n' "$version" "$manager" "$webui" "$models" "$model"
+echo 'Configure systemd and file permissions. Services will not be started or restarted.'
+if (( dry )); then exit 0; fi
+if [[ ! -e /dev/kfd ]]; then echo "Warning: /dev/kfd missing. Check the AMD GPU driver before starting faf." >&2; fi
+if (( !yes )); then
+    ask 'Proceed? [y/N]'
+    case "$answer" in [Yy]|[Yy][Ee][Ss]) ;; *) echo 'Cancelled.'; exit 0 ;; esac
+fi
+for tool in curl sha256sum systemctl; do
+    command -v "$tool" >/dev/null || die "$tool is required"
+done
+root() {
+    if (( EUID == 0 )); then "$@"; else sudo -- "$@"; fi
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+releases=https://github.com/Cheblan/faf/releases
+fetch() {
+    curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$2" "$1"
+}
+if [[ $version == latest ]]; then
+    fetch "$releases/latest/download/SHA256SUMS" "$tmp/SHA256SUMS"
+    # Resolve once. A release published mid-install cannot mix package versions.
+    version=$(sed -nE 's/^[[:xdigit:]]{64} +faf_([0-9]+\.[0-9]+\.[0-9]+)_amd64\.deb$/\1/p' "$tmp/SHA256SUMS")
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "cannot resolve latest release from SHA256SUMS"
+else
+    fetch "$releases/download/$version/SHA256SUMS" "$tmp/SHA256SUMS"
+fi
+
+packages=()
+for name in faf faf-webui; do
+    if [[ $name == faf-webui && $webui == no ]]; then break; fi
+    case "$manager" in
+        apt) file="${name}_${version}_amd64.deb" ;;
+        dnf) file="$name-$version-1.x86_64.rpm" ;;
+        pacman) file="$name-$version-1-x86_64.pkg.tar.zst" ;;
+    esac
+    sum=$(awk -v f="$file" '$2 == f {print $1}' "$tmp/SHA256SUMS")
+    [[ $sum =~ ^[[:xdigit:]]{64}$ ]] || die "missing or ambiguous checksum for $file"
+    echo "Fetching $file"
+    fetch "$releases/download/$version/$file" "$tmp/$file"
+    (cd "$tmp" && printf '%s  %s\n' "$sum" "$file" | sha256sum -c -)
+    packages+=("$tmp/$file")
+done
+case "$manager" in
+    apt|dnf) root "$manager" install -y acl "${packages[@]}" ;;
+    pacman) root pacman -U --noconfirm "${packages[@]}" ;;
+esac
+
+# Packages create both service accounts, including on engine-only machines.
+# Keep host paths out of profiles. Only the service mount namespace sees /models.
+[[ $(root realpath -m -- "$models") == "$models" && ! -L /models ]] || die "model directory changed during install"
+root mkdir -p -- "$models" /models
+for unit in faf-server faf-webui; do
+    if [[ $unit == faf-webui && $webui == no ]]; then break; fi
+    dropin="/etc/systemd/system/$unit.service.d"
+    {
+        echo '[Service]'
+        if [[ $models == /home/* ]]; then echo 'ProtectHome=read-only'; fi
+        if [[ $models != /models ]]; then printf 'BindPaths="%s:/models"\n' "$models"; fi
+        if [[ $unit == faf-webui ]]; then echo 'ReadWritePaths=/models'; fi
+    } > "$tmp/mount"
+    root install -D -m 0644 "$tmp/mount" "$dropin/50-faf-install.conf"
+done
+root systemctl daemon-reload
+
+# Grant access to the catalog directories only. Leave other trees alone.
+root setfacl -P -m u:faf:rx,u:faf-webui:rx -- "$models"
+for id in "${ids[@]}" prompt-cache; do
+    if [[ $id == prompt-cache ]]; then
+        dir=prompt-cache
+        acl=u:faf:rwx
+    else
+        bundle "$id"
+        acl=u:faf:rx
+        if [[ $webui == yes || $id == "$model" ]]; then acl=u:faf:rx,u:faf-webui:rwx; fi
+    fi
+    target=$models/$dir
+    if root test -L "$target"; then die "refusing a symlink at $target"; fi
+    root mkdir -p -- "$target"
+    root setfacl -P -m "$acl" -- "$target"
+done
+
+# Never create or replace files as root inside the service-writable state tree.
+active=$model
+if [[ $active == none ]]; then active=qwen3.8-flash-next; fi
+root runuser -u faf-webui -g faf -- bash -seu -- "$active" "$upgrade" "$webui" <<'PROFILES'
+cd /var/lib/faf/profiles
+umask 027
+set -C
+if [[ ! -e .webui.json ]]; then
+    echo '{"listen_host":"127.0.0.1","scan_dirs":["/models"]}' > .webui.json
+fi
+if [[ ! -e .active && ! -e .active.conf ]] && ! compgen -G '*.conf' >/dev/null; then
+    if [[ $2 == yes ]]; then
+        # A manually installed engine may still be using its fallback config.
+        if [[ $3 == no ]]; then exit 0; fi
+        cat /etc/faf/faf-server.conf > imported.conf
+        set -- imported
+    fi
+    for file in /etc/faf/faf-server.*.conf; do
+        sed -E 's/^host = 0\.0\.0\.0$/host = 127.0.0.1/' "$file" > "${file##*/faf-server.}"
+    done
+    cat "$1.conf" > .active.conf
+    echo "$1" > .active
+fi
+PROFILES
+
+if [[ $model != none ]]; then
+    bundle "$model"
+    echo "Downloading $model into $models/$dir"
+    # Change directory before dropping privileges so a private parent stays private.
+    # shellcheck disable=SC2016
+    root bash -ec 'cd -- "$1"; exec runuser -u faf-webui -g faf -- bash -seu -- "$2" "$3"' \
+        bash "$models/$dir" "$source" "$files" <<'DOWNLOAD'
+umask 022
+needed=0
+while read -r file size hash; do
+    partial=".$file.${hash:0:12}.part"
+    for path in "$file" "$partial"; do
+        if [[ -L $path || ( -e $path && ! -f $path ) ]]; then echo "Unsafe path: $path" >&2; exit 1; fi
+    done
+    if [[ -f $file ]]; then
+        printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
+        continue
+    fi
+    have=0
+    if [[ -f $partial ]]; then
+        [[ $(stat -c %h "$partial") == 1 ]] || { echo "Refusing hard link: $partial" >&2; exit 1; }
+        have=$(stat -c %s "$partial")
+    fi
+    (( have <= size )) || { echo "Oversized partial file: $partial" >&2; exit 1; }
+    needed=$((needed + size - have))
+done <<< "$2"
+available=$(df -B1 --output=avail . | tail -1)
+(( needed <= available )) || { echo "Not enough disk space. Need $needed bytes, have $available." >&2; exit 1; }
+while read -r file size hash; do
+    if [[ -f $file ]]; then continue; fi
+    partial=".$file.${hash:0:12}.part"
+    # Share the Web UI's partial-file lock, including across a resumed transfer.
+    exec 9>>"$partial"
+    flock -n 9 || { echo "Download already running: $file" >&2; exit 1; }
+    [[ $partial -ef /proc/self/fd/9 && ! -L $partial && ! -e $file && $(stat -c %h "$partial") == 1 ]] ||
+        { echo "Download target changed: $file" >&2; exit 1; }
+    if [[ $(stat -c %s "$partial") != "$size" ]]; then
+        curl -q --proto '=https' --proto-redir '=https' -fL --retry 3 -C - -o "$partial" "$1/$file"
+    fi
+    if ! printf '%s  %s\n' "$hash" "$partial" | sha256sum -c -; then
+        echo "Check $partial and remove it before retrying." >&2
+        exit 1
+    fi
+    ln -T -- "$partial" "$file"
+    unlink "$partial"
+    exec 9>&-
+done <<< "$2"
+DOWNLOAD
+fi
+
+echo "Installed faf $version. Services see $models at /models."
+if [[ $webui == yes ]]; then
+    echo 'Start the supervisor and Web UI:'
+    echo '  sudo systemctl enable --now faf-server.service faf-webui.service'
+    echo 'Open http://127.0.0.1:5380/ on a fresh install. There is no password.'
+else
+    echo 'After the active profile has its weights, start the engine:'
+    echo '  sudo systemctl enable --now faf-server.service'
+fi
+echo 'Existing profiles and listen addresses are preserved. Running services pick up changes on restart.'
+}
