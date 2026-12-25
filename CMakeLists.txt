@@ -420,6 +420,9 @@ strix_add_exe(parity_flux2_gen strix_serve strix_model)
 strix_add_exe(parity_ltx2_gen strix_serve strix_model)
 strix_add_exe(parity_ltx2_vae strix_serve strix_model)
 strix_add_exe(parity_ltx2_avae strix_serve strix_model)
+# LTX-2.5 vocoder parity: golden mel_out.bin -> runtime/ltx2_voc's LTX2VocoderWithBWE forward -> wav vs
+# golden wav_out.bin (l2_rel + cos; house gate l2_rel < 1e-2, cos > 0.999).
+strix_add_exe(parity_ltx2_voc strix_serve strix_model)
 # LTX-2.5 wall-time tool: 8-step DiT denoise + video VAE decode at a given resolution (synthetic latents).
 strix_add_exe(time_ltx2_gen strix_serve strix_model)
 strix_add_exe(smoke_qwen_image_vae strix_model)

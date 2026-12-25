@@ -3,6 +3,7 @@
 // with a small absolute tolerance (the GPU's transcendental rounding vs the CPU reference).
 
 #include "kernels/ltx2_voc.hpp"
+#include "kernels/vision.hpp"
 #include "runtime/device_buffer.hpp"
 
 #include <common/bf16.hpp>
@@ -60,15 +61,38 @@ void cpu_im2col_1d(const std::vector<uint16_t> &x, std::vector<uint16_t> &out, i
         }
 }
 
+// Conv1d cross-correlation, padding="same" (p=(k-1)*d/2), weight [Cout, Cin, k] reshaped [Cout, Cin*k].
+void cpu_conv1d(const std::vector<uint16_t> &x, const std::vector<uint16_t> &w, const std::vector<uint16_t> &bias,
+                std::vector<uint16_t> &y, int64_t L, int64_t Cin, int64_t Cout, int64_t k, int64_t d) {
+    const int64_t p = (k - 1) * d / 2;
+    for (int64_t l = 0; l < L; ++l)
+        for (int64_t co = 0; co < Cout; ++co) {
+            float acc = strix::bf16_bits_to_f32(bias[co]);
+            for (int64_t ci = 0; ci < Cin; ++ci)
+                for (int64_t tap = 0; tap < k; ++tap) {
+                    const int64_t j = l + tap * d - p;
+                    if (j >= 0 && j < L)
+                        acc += strix::bf16_bits_to_f32(x[j * Cin + ci]) *
+                               strix::bf16_bits_to_f32(w[co * Cin * k + ci * k + tap]);
+                }
+            y[l * Cout + co] = strix::f32_to_bf16_bits(acc);
+        }
+}
+
 void cpu_snakebeta(const std::vector<uint16_t> &x, const std::vector<uint16_t> &alpha,
                    const std::vector<uint16_t> &beta, std::vector<uint16_t> &out, int64_t n, int64_t C, float eps) {
+    // Mirror the kernel's BF16-rounding semantics (diffusers SnakeBeta rounds each intermediate).
+    const auto rbf = [](float v) { return strix::bf16_bits_to_f32(strix::f32_to_bf16_bits(v)); };
     for (int64_t i = 0; i < n; ++i) {
         const int64_t c = i % C;
         const float xv = strix::bf16_bits_to_f32(x[i]);
-        const float a = expf(strix::bf16_bits_to_f32(alpha[c]));
-        const float b = expf(strix::bf16_bits_to_f32(beta[c]));
-        const float s = sinf(xv * a);
-        out[i] = strix::f32_to_bf16_bits(xv + (s * s) / (b + eps));
+        const float a = rbf(expf(strix::bf16_bits_to_f32(alpha[c])));
+        const float b = rbf(expf(strix::bf16_bits_to_f32(beta[c])));
+        const float xa = rbf(xv * a);
+        const float s = rbf(sinf(xa));
+        const float s2 = rbf(s * s);
+        const float inv = rbf(1.0f / (b + eps));
+        out[i] = strix::f32_to_bf16_bits(xv + rbf(inv * s2));
     }
 }
 
@@ -275,6 +299,49 @@ int main() {
         std::printf("        worst abs diff %.3e\n", rz.second);
     }
 
+    // ---- conv1d with ld padding (K%16 != 0): im2col + zero-padded weight + vision_linear_bias vs CPU.
+    // Exercises the 24-channel resnet/conv_out path (K=72 -> ld=80) where the col pad columns are
+    // uninitialized and must be neutralized by the zero-padded weight.
+    {
+        const int64_t L = 64, Cin = 24, Cout = 24, k = 3, d = 1;  // K=72, ld=80
+        const int64_t K = Cin * k;
+        const int64_t ld = ((K + 15) / 16) * 16;
+        auto x = rand_bf16((size_t)(L * Cin), rng, -1.f, 1.f);
+        auto w = rand_bf16((size_t)(Cout * Cin * k), rng, -0.5f, 0.5f);  // [Cout, Cin, k]
+        auto bias = rand_bf16((size_t)Cout, rng, -0.5f, 0.5f);
+        std::vector<uint16_t> y_ref((size_t)(L * Cout));
+        cpu_conv1d(x, w, bias, y_ref, L, Cin, Cout, k, d);
+        std::vector<uint16_t> wp((size_t)(Cout * ld), 0);  // zero-pad [Cout, K] -> [Cout, ld]
+        for (int64_t co = 0; co < Cout; ++co)
+            for (int64_t kk = 0; kk < K; ++kk) wp[(size_t)(co * ld + kk)] = w[(size_t)(co * K + kk)];
+        std::vector<uint16_t> y_gpu((size_t)(L * Cout));
+        void *d_x, *d_col, *d_w, *d_b, *d_y;
+        hipMalloc(&d_x, x.size() * 2);
+        hipMalloc(&d_col, (size_t)L * ld * 2);
+        hipMalloc(&d_w, wp.size() * 2);
+        hipMalloc(&d_b, bias.size() * 2);
+        hipMalloc(&d_y, y_gpu.size() * 2);
+        hipMemcpy(d_x, x.data(), x.size() * 2, hipMemcpyHostToDevice);
+        hipMemcpy(d_w, wp.data(), wp.size() * 2, hipMemcpyHostToDevice);
+        hipMemcpy(d_b, bias.data(), bias.size() * 2, hipMemcpyHostToDevice);
+        // Fill the col pad columns with finite garbage (simulating reused arena memory) to prove the
+        // zero-padded weight neutralizes them (finite * 0 == 0).
+        auto garbage = rand_bf16((size_t)L * ld, rng, -4.f, 4.f);
+        hipMemcpy(d_col, garbage.data(), garbage.size() * 2, hipMemcpyHostToDevice);
+        strix::kernels::im2col_1d(d_x, d_col, L, Cin, k, d, (k - 1) * d / 2, ld, 0);
+        strix::kernels::vision_linear_bias(d_col, (const uint16_t *)d_w, d_b, d_y, L, Cout, ld,
+                                           strix::kernels::Act::BF16, 0);
+        hipMemcpy(y_gpu.data(), d_y, y_gpu.size() * 2, hipMemcpyDeviceToHost);
+        hipFree(d_x);
+        hipFree(d_col);
+        hipFree(d_w);
+        hipFree(d_b);
+        hipFree(d_y);
+        const auto rz = cmp_tol(y_gpu, y_ref, 0.03f);
+        report("conv1d ld-pad K72 (finite pad cols)", y_gpu.size(), rz.first);
+        std::printf("        worst abs diff %.3e\n", rz.second);
+    }
+
     // ---- antialias_up (tolerance) ----
     {
         const int64_t L = 33, C = 8, r = 2, k = 12, pad_in = 5, pad_left = 15;
@@ -331,7 +398,7 @@ int main() {
         hipMalloc(&d_x, x.size() * 2);
         hipMalloc(&d_out, gpu.size() * 2);
         hipMemcpy(d_x, x.data(), x.size() * 2, hipMemcpyHostToDevice);
-        strix::kernels::stft_im2col(d_x, d_out, N, frames, k, hop, left_pad, ld, 0);
+        strix::kernels::stft_im2col(d_x, d_out, N, frames, k, hop, left_pad, ld, 1, 0, 0);
         hipMemcpy(gpu.data(), d_out, gpu.size() * 2, hipMemcpyDeviceToHost);
         hipFree(d_x);
         hipFree(d_out);

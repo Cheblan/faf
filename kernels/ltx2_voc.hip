@@ -9,6 +9,7 @@
 //                 reshaped row-major to [Cout, Cin*k], so vision_linear_bias consumes it verbatim.
 //   - zero_stuff_1d / antialias_up / antialias_down / stft_im2col / stft_mel_log: the ConvTranspose1d
 //     upsampler scatter, the Kaiser-sinc antialias up/down-sample, and the causal MelSTFT (see hpp).
+//   - mean3 / transpose_last2: the resnet-branch mean and the mel channels-last reorder.
 
 #include "kernels/ltx2_voc.hpp"
 
@@ -34,13 +35,19 @@ unsigned voc_grid(int64_t total) {
 // stored in logscale (the kernel exponentiates them). out = x + sin(x*exp(alpha))^2 / (exp(beta)+eps).
 __global__ void snakebeta_kernel(const uint16_t *x, const uint16_t *alpha, const uint16_t *beta, uint16_t *out,
                                  int64_t n, int64_t C, float eps) {
+    // Match diffusers SnakeBeta BF16 semantics: torch.exp/sin/mul/div/add on BF16 round each intermediate
+    // back to BF16, so we round every step (logscale alpha/beta are BF16 params; exp result is BF16).
+    const auto rbf = [](float v) { return bf16_bits_to_f32(f32_to_bf16_bits(v)); };
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
         const int64_t c = i % C;
         const float xv = bf16_bits_to_f32(x[i]);
-        const float a = expf(bf16_bits_to_f32(alpha[c]));
-        const float b = expf(bf16_bits_to_f32(beta[c]));
-        const float s = sinf(xv * a);
-        out[i] = f32_to_bf16_bits(xv + (s * s) / (b + eps));
+        const float a = rbf(expf(bf16_bits_to_f32(alpha[c])));
+        const float b = rbf(expf(bf16_bits_to_f32(beta[c])));
+        const float xa = rbf(xv * a);            // hidden_states * alpha
+        const float s = rbf(sinf(xa));           // torch.sin(...)
+        const float s2 = rbf(s * s);             // .pow(2)
+        const float inv = rbf(1.0f / (b + eps)); // 1.0 / (amplitude + eps)
+        out[i] = f32_to_bf16_bits(xv + rbf(inv * s2));
     }
 }
 
@@ -124,15 +131,17 @@ __global__ void antialias_down_kernel(const uint16_t *x, uint16_t *out, const ui
     }
 }
 
-// Causal-STFT unfold (in_channels=1): col [frames, k], col[f, t] = x[f*hop + t - left_pad] (0 OOB).
+// Causal-STFT unfold (in_channels=1): col [frames, k], col[f, t] = x[(f*hop + t - left_pad)*stride + ch]
+// (0 when OOB; x has N samples per channel). stride/ch select one channel of an interleaved [N, C] buffer
+// (stride=1, ch=0 for a contiguous single-channel signal).
 __global__ void stft_im2col_kernel(const uint16_t *x, uint16_t *col, int64_t N, int64_t frames, int64_t k,
-                                   int64_t hop, int64_t left_pad, int64_t ld) {
+                                   int64_t hop, int64_t left_pad, int64_t ld, int64_t stride, int64_t ch) {
     const int64_t total = frames * k;
     for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
          idx += (int64_t)gridDim.x * blockDim.x) {
         const int64_t f = idx / k, t = idx % k;
         const int64_t src = f * hop + t - left_pad;
-        col[f * ld + t] = (src >= 0 && src < N) ? x[src] : (uint16_t)0;
+        col[f * ld + t] = (src >= 0 && src < N) ? x[src * stride + ch] : (uint16_t)0;
     }
 }
 
@@ -153,6 +162,28 @@ __global__ void stft_mel_log_kernel(const uint16_t *spec, const uint16_t *mel_ba
             acc += bf16_bits_to_f32(mel_basis[m * n_freqs + fr]) * mag;
         }
         log_mel[idx] = f32_to_bf16_bits(logf(fmaxf(acc, 1e-5f)));
+    }
+}
+
+// out = (a + b + c) / 3 in FP32, one rounding at the store (the resnet-branch mean; matches torch.mean's
+// FP32 accumulation better than three chained bf16 adds).
+__global__ void mean3_kernel(const uint16_t *a, const uint16_t *b, const uint16_t *c, uint16_t *out, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        const float v = (bf16_bits_to_f32(a[i]) + bf16_bits_to_f32(b[i]) + bf16_bits_to_f32(c[i])) * (1.0f / 3.0f);
+        out[i] = f32_to_bf16_bits(v);
+    }
+}
+
+// Mel channels-last reorder: out [T, 2*M] with out[t, c*M + m] = in[t, m, c] (the vocoder's
+// flatten(1,2) of [B, 2, M, T] after transpose(2,3); in is the audio-VAE mel [T, M, 2]).
+__global__ void transpose_last2_kernel(const uint16_t *in, uint16_t *out, int64_t T, int64_t M) {
+    const int64_t total = T * 2 * M;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t m = idx % M;
+        const int64_t c = (idx / M) % 2;
+        const int64_t t = idx / (2 * M);
+        out[t * 2 * M + c * M + m] = in[t * 2 * M + m * 2 + c];
     }
 }
 
@@ -212,12 +243,13 @@ void antialias_down(const void *x, void *out, int64_t L, int64_t C, const void *
 }
 
 void stft_im2col(const void *x, void *col, int64_t N, int64_t frames, int64_t k, int64_t hop, int64_t left_pad,
-                 int64_t ld, hipStream_t stream) {
+                 int64_t ld, int64_t stride, int64_t ch, hipStream_t stream) {
     const char *fn = "stft_im2col";
     STRIX_CHECK(x != nullptr && col != nullptr, fn, ": null pointer");
-    STRIX_CHECK(N >= 1 && frames >= 1 && k >= 1 && hop >= 1 && ld >= k, fn, ": N=", N, " frames=", frames, " k=", k);
+    STRIX_CHECK(N >= 1 && frames >= 1 && k >= 1 && hop >= 1 && ld >= k && stride >= 1, fn, ": N=", N, " frames=", frames,
+                " k=", k);
     stft_im2col_kernel<<<voc_grid(frames * k), kVocBlock, 0, stream>>>(
-        (const uint16_t *)x, (uint16_t *)col, N, frames, k, hop, left_pad, ld);
+        (const uint16_t *)x, (uint16_t *)col, N, frames, k, hop, left_pad, ld, stride, ch);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 
@@ -228,6 +260,23 @@ void stft_mel_log(const void *spec, const void *mel_basis, void *log_mel, int64_
     STRIX_CHECK(frames >= 1 && n_freqs >= 1 && mel_bins >= 1, fn, ": frames=", frames);
     stft_mel_log_kernel<<<voc_grid(frames * mel_bins), kVocBlock, 0, stream>>>(
         (const uint16_t *)spec, (const uint16_t *)mel_basis, (uint16_t *)log_mel, frames, n_freqs, mel_bins);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void mean3(const void *a, const void *b, const void *c, void *out, int64_t n, hipStream_t stream) {
+    const char *fn = "mean3";
+    STRIX_CHECK(a != nullptr && b != nullptr && c != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(n >= 1, fn, ": n=", n);
+    mean3_kernel<<<voc_grid(n), kVocBlock, 0, stream>>>((const uint16_t *)a, (const uint16_t *)b, (const uint16_t *)c,
+                                                        (uint16_t *)out, n);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void transpose_last2(const void *in, void *out, int64_t T, int64_t M, hipStream_t stream) {
+    const char *fn = "transpose_last2";
+    STRIX_CHECK(in != nullptr && out != nullptr, fn, ": null pointer");
+    STRIX_CHECK(T >= 1 && M >= 1, fn, ": T=", T, " M=", M);
+    transpose_last2_kernel<<<voc_grid(T * 2 * M), kVocBlock, 0, stream>>>((const uint16_t *)in, (uint16_t *)out, T, M);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 
