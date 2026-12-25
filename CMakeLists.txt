@@ -394,6 +394,7 @@ faf_add_exe(test_mistral5_kernels faf_kernels faf_formats)
 faf_add_exe(test_mistral5_paged_kv faf_serve_model)
 faf_add_exe(test_mistral5_overlap faf_model)
 faf_add_exe(test_mistral5_runtime faf_serve_model)
+faf_add_exe(test_mistral5_prefill_overlap faf_serve_model)
 faf_add_exe(test_mistral5_serve faf_serve_model)
 faf_add_exe(extract_mistral5_uncensor faf_serve_model)
 faf_add_exe(bench_linear_m faf_kernels faf_formats faf_runtime)
@@ -446,6 +447,7 @@ add_custom_target(tests DEPENDS
     test_linear_q6
     test_wmma_decode_order
     test_mistral5_kernels
+    test_mistral5_prefill_overlap
     test_q8_experts
     test_ngram_cache
     test_ngram_in_ram

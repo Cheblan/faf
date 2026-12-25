@@ -397,9 +397,11 @@ private:
     void catch_up_mtp(std::span<const KeepRun> runs);
     void run_mtp_batch(std::span<const MtpDraftRun> runs);
     void pick_mtp_batch(std::span<const MtpDraftRun> runs, std::span<MtpTop2> picks, std::span<MtpCands> cands);
+    class RoutedFork;
     bool moe_routed_step(const Mistral5Model::Block &b, const void *s_in, int64_t T, int step);
+    void run_moe_routed(const Mistral5Model::Block &b, const void *s_in, int64_t T);
     void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T,
-                     bool shared_from_rot = false, bool routed_beside = false);
+                     bool shared_from_rot = false, bool routed_already_run = false);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
     void run_embedding_lookup(const int32_t *ids, int64_t n, void *out, int64_t copies = 1, int64_t out_ts = 0);
     void run_mtp_body(int seq, int32_t token_id, int64_t step);
@@ -416,6 +418,8 @@ private:
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     std::vector<int64_t> gdp_state_to_block_;
     hipStream_t stream_ = nullptr;
+    hipStream_t routed_stream_ = nullptr;  // only with FAF_M5_PREFILL_OVERLAP=1, see RoutedFork
+    hipEvent_t routed_start_ev_ = nullptr, routed_done_ev_ = nullptr;
     std::unique_ptr<runtime::KvPagePool> kv_pool_;
     runtime::GdnBranchCache branch_cache_;
     std::vector<SeqState> seqs_;

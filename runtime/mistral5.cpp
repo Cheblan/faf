@@ -390,6 +390,12 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
     const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // = 0 disables; see run_block
     overlap_launches_ = (overlap_env == nullptr || std::strcmp(overlap_env, "0") != 0);
+    const char *prefill_overlap_env = std::getenv("FAF_M5_PREFILL_OVERLAP");  // see RoutedFork
+    if (prefill_overlap_env != nullptr && std::strcmp(prefill_overlap_env, "1") == 0) {
+        FAF_HIP_CHECK(hipStreamCreateWithFlags(&routed_stream_, hipStreamNonBlocking), "Mistral5Session routed_stream");
+        FAF_HIP_CHECK(hipEventCreateWithFlags(&routed_start_ev_, hipEventDisableTiming), "Mistral5Session routed_start");
+        FAF_HIP_CHECK(hipEventCreateWithFlags(&routed_done_ev_, hipEventDisableTiming), "Mistral5Session routed_done");
+    }
 
     const auto &dm = model_.dims();
     scores_batch_ = std::min<int64_t>(max_chunk_, 64);
@@ -560,6 +566,12 @@ Mistral5Session::~Mistral5Session() {
     for (auto &st : seqs_) {
         if (st.copy_stream) (void)hipStreamDestroy(st.copy_stream);
     }
+    if (routed_stream_) {
+        (void)hipStreamSynchronize(routed_stream_);
+        (void)hipStreamDestroy(routed_stream_);
+    }
+    if (routed_start_ev_) (void)hipEventDestroy(routed_start_ev_);
+    if (routed_done_ev_) (void)hipEventDestroy(routed_done_ev_);
     if (stream_) (void)hipStreamDestroy(stream_);
 }
 
@@ -1272,6 +1284,48 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     }
 }
 
+// Runs the routed experts of a block on routed_stream_ while stream_ goes on with the GDP mixer. They read s_in_buf_ and
+// write moe_*, x_packed_ and routed_out_. Until join() nothing on stream_ may write the first or touch the others.
+// If something throws before join(), the destructor waits for the routed launches, so none is left behind that could
+// write into the next forward.
+class Mistral5Session::RoutedFork {
+public:
+    explicit RoutedFork(Mistral5Session &s) : s_(s) {}
+    RoutedFork(const RoutedFork &) = delete;
+    ~RoutedFork() {
+        if (open_) (void)hipStreamSynchronize(s_.routed_stream_);
+    }
+    void fork(const Mistral5Model::Block &b, int64_t T) {
+        FAF_HIP_CHECK(hipEventRecord(s_.routed_start_ev_, s_.stream_), "routed_start record");
+        open_ = true;
+        FAF_HIP_CHECK(hipStreamWaitEvent(s_.routed_stream_, s_.routed_start_ev_, 0), "routed_stream wait start");
+        {
+            const Redirect to_routed(s_);
+            s_.run_moe_routed(b, s_.s_in_buf_.get(), T);
+        }
+        FAF_HIP_CHECK(hipEventRecord(s_.routed_done_ev_, s_.routed_stream_), "routed_done record");
+    }
+    bool open() const { return open_; }
+    void join() {
+        FAF_HIP_CHECK(hipStreamWaitEvent(s_.stream_, s_.routed_done_ev_, 0), "stream wait routed_done");
+        open_ = false;
+    }
+
+private:
+    // Swaps the streams, so that no launch or profiler span of the routed experts can miss the redirection.
+    struct Redirect {
+        Mistral5Session &s;
+        explicit Redirect(Mistral5Session &session) : s(session) { flip(); }
+        ~Redirect() { flip(); }
+        void flip() {
+            std::swap(s.stream_, s.routed_stream_);
+            s.prof_.stream = s.stream_;
+        }
+    };
+    Mistral5Session &s_;
+    bool open_ = false;
+};
+
 // The routed experts, from the router to routed_out_. Each step needs the one before it.
 bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void *s_in, int64_t T, int step) {
     const auto &dm = model_.dims();
@@ -1363,16 +1417,16 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
     return false;
 }
 
+void Mistral5Session::run_moe_routed(const Mistral5Model::Block &b, const void *s_in, int64_t T) {
+    for (int step = 0; moe_routed_step(b, s_in, T, step); ++step) {
+    }
+}
+
 void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out,
-                                  int64_t T, bool shared_from_rot, bool routed_beside) {
+                                  int64_t T, bool shared_from_rot, bool routed_already_run) {
     const auto &dm = model_.dims();
     const Act act = model_.act();
-
-    // Router, routed experts and latent projections; with routed_beside run_block already issues them as a second lane.
-    if (!routed_beside) {
-        for (int step = 0; moe_routed_step(b, s_in, T, step); ++step) {
-        }
-    }
+    if (!routed_already_run) run_moe_routed(b, s_in, T);
 
     // 3. Shared expert (out = shared(f_in) or ht4_sc_.y_f32 when shared_from_rot && T <= 16)
     if (shared_from_rot) {
@@ -1431,12 +1485,13 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const Act act = model_.act();
     const Mistral5BlockInfo &bi = dm.blocks[static_cast<size_t>(b_idx)];
     const Mistral5Model::Block &b = model_.block(b_idx);
-
-    // FAF_M5_OVERLAP=1: overlap independent launches of a decode or verify forward (kernels/launch_lanes.hpp). The
-    // routed experts read only s_in_buf_, which the first launch below writes, so they run beside the mixer and the
-    // shared expert. The HT4 shared expert keeps to ht4_sc_; the Q8 one would share moe_h_ with them.
+    // Overlap independent launches of a decode or verify forward (kernels/launch_lanes.hpp), or run routed experts on
+    // routed_stream_ beside the GDP mixer in prefill (RoutedFork). The routed experts read only s_in_buf_, which the
+    // first launch below writes. The HT4 shared expert keeps to ht4_sc_ on decode (T <= 16) and reuses moe_h_ on prefill
+    // (T > 32), so RoutedFork joins before run_moe_ffn while LaunchLanes joins after.
     const bool shared_rot = bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
                             b.shared_w1.bits == 10 && b.shared_w2.bits == 10;
+    RoutedFork routed(*this);
     // A prefill chunk keeps one launch after another, whatever its size.
     const bool decode = (save_verify || T == 1) && T <= kMaxOverlapRows;
     LaunchLanes lanes(stream_, overlap_launches_ && decode && !VerifyProfiler::instance().active);
@@ -1498,6 +1553,12 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 linear_bf16w(x_buf_.get(), b.gdp_decay_beta, db_dst, T, dm.gdp_hv + dm.gdp_hv * dm.gdp_nh, dm.d, act,
                              act, stream_);
             });
+        }
+        // With HT4 projections the mixer only uses the scratch of ht4_sc_, the routed experts x_packed_ and expand_ws_.
+        // in_proj stays in front of the fork: it keeps all matrix units busy and its weight strips fill the MALL.
+        if (routed_stream_ != nullptr && T > 32 && runs.size() == 1 && !save_verify && shared_rot &&
+            b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active) {
+            routed.fork(b, T);
         }
 
         GdpFrontShape fs;
@@ -1869,8 +1930,11 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                                           b.shared_w1.ht4.su, nullptr, ht4_sc_.x_f16, T, dm.num_res,
                                                           dm.d, dm.norm_eps, act, stream_);
             }
-            run_moe_ffn(b, s_in_buf_.get(), nullptr, ffn_out_.get(), T, /*shared_from_rot=*/true, routed_beside);
-            if (routed_beside) lanes.join();  // routed_out_ is read next
+            const bool routed_done = routed.open();
+            if (routed_done) routed.join();  // at T > 32 the shared expert reuses moe_h_
+            run_moe_ffn(b, s_in_buf_.get(), nullptr, ffn_out_.get(), T, /*shared_from_rot=*/true,
+                        routed_beside || routed_done);
+            if (routed_beside) lanes.join();  // at T <= 16 routed_out_ is read next
             if (T <= 32) {
                 fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.shared_w2.ht4.sv, routed_out_.get(),
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
