@@ -1734,20 +1734,90 @@ void mxfp4_swz_128x128_bk64_kernel(const uint16_t *__restrict__ x, const uint8_t
         }
         lds_barrier();
         if (lrm > 0) {
+#if defined(__gfx1151__)
+            if (lrm == 4) {
+                // 3-bank VGPR operand layout with A0/A1 ping-pong and partial lgkmcnt(2) (0-ULP):
+                // C in v[80..143] (bank 0), A0/A1 in v[145..160] (bank 1), B0/B1 in v[162..177] (bank 2).
+                auto lds_off = [](const __attribute__((address_space(3))) void *ptr) -> uint32_t {
+                    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+                };
+                const uint32_t oa0 = lds_off((const __attribute__((address_space(3))) void *)&s_a[0][(wm * 64 + col) ^ 0]);
+                const uint32_t oa1 = lds_off((const __attribute__((address_space(3))) void *)&s_a[1][(wm * 64 + col) ^ 1]);
+                const uint32_t oa2 = lds_off((const __attribute__((address_space(3))) void *)&s_a[2][(wm * 64 + col) ^ 2]);
+                const uint32_t oa3 = lds_off((const __attribute__((address_space(3))) void *)&s_a[3][(wm * 64 + col) ^ 3]);
+                const uint32_t oa4 = lds_off((const __attribute__((address_space(3))) void *)&s_a[4][(wm * 64 + col) ^ 4]);
+                const uint32_t oa5 = lds_off((const __attribute__((address_space(3))) void *)&s_a[5][(wm * 64 + col) ^ 5]);
+                const uint32_t oa6 = lds_off((const __attribute__((address_space(3))) void *)&s_a[6][(wm * 64 + col) ^ 6]);
+                const uint32_t oa7 = lds_off((const __attribute__((address_space(3))) void *)&s_a[7][(wm * 64 + col) ^ 7]);
+                const uint32_t ob0 = lds_off((const __attribute__((address_space(3))) void *)&s_b[0][(wn * 32 + col) ^ 0]);
+                const uint32_t ob1 = lds_off((const __attribute__((address_space(3))) void *)&s_b[1][(wn * 32 + col) ^ 1]);
+                const uint32_t ob2 = lds_off((const __attribute__((address_space(3))) void *)&s_b[2][(wn * 32 + col) ^ 2]);
+                const uint32_t ob3 = lds_off((const __attribute__((address_space(3))) void *)&s_b[3][(wn * 32 + col) ^ 3]);
+                const uint32_t ob4 = lds_off((const __attribute__((address_space(3))) void *)&s_b[4][(wn * 32 + col) ^ 4]);
+                const uint32_t ob5 = lds_off((const __attribute__((address_space(3))) void *)&s_b[5][(wn * 32 + col) ^ 5]);
+                const uint32_t ob6 = lds_off((const __attribute__((address_space(3))) void *)&s_b[6][(wn * 32 + col) ^ 6]);
+                const uint32_t ob7 = lds_off((const __attribute__((address_space(3))) void *)&s_b[7][(wn * 32 + col) ^ 7]);
+#define FAF_W1_PP(OA0, OA1, OB0, OB1) \
+    "ds_load_b128 v[162:165], %" #OB0 " offset:0\n" \
+    "ds_load_b128 v[166:169], %" #OB1 " offset:0\n" \
+    "ds_load_b128 v[170:173], %" #OB0 " offset:256\n" \
+    "ds_load_b128 v[174:177], %" #OB1 " offset:256\n" \
+    "ds_load_b128 v[145:148], %" #OA0 " offset:0\n" \
+    "ds_load_b128 v[149:152], %" #OA1 " offset:0\n" \
+    "ds_load_b128 v[153:156], %" #OA0 " offset:256\n" \
+    "ds_load_b128 v[157:160], %" #OA1 " offset:256\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[80:87],   v[145:152], v[162:169], v[80:87]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[88:95],   v[145:152], v[170:177], v[88:95]\n" \
+    "ds_load_b128 v[145:148], %" #OA0 " offset:512\n" \
+    "ds_load_b128 v[149:152], %" #OA1 " offset:512\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[96:103],  v[153:160], v[162:169], v[96:103]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[104:111], v[153:160], v[170:177], v[104:111]\n" \
+    "ds_load_b128 v[153:156], %" #OA0 " offset:768\n" \
+    "ds_load_b128 v[157:160], %" #OA1 " offset:768\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[112:119], v[145:152], v[162:169], v[112:119]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[120:127], v[145:152], v[170:177], v[120:127]\n" \
+    "s_waitcnt lgkmcnt(0)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[128:135], v[153:160], v[162:169], v[128:135]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[136:143], v[153:160], v[170:177], v[136:143]\n"
+                asm volatile(
+                    FAF_W1_PP(8, 9, 16, 17)
+                    FAF_W1_PP(10, 11, 18, 19)
+                    FAF_W1_PP(12, 13, 20, 21)
+                    FAF_W1_PP(14, 15, 22, 23)
+                    : "+{v[80:87]}"(acc[0][0]),   "+{v[88:95]}"(acc[0][1]),
+                      "+{v[96:103]}"(acc[1][0]),  "+{v[104:111]}"(acc[1][1]),
+                      "+{v[112:119]}"(acc[2][0]), "+{v[120:127]}"(acc[2][1]),
+                      "+{v[128:135]}"(acc[3][0]), "+{v[136:143]}"(acc[3][1])
+                    : "v"(oa0), "v"(oa1), "v"(oa2), "v"(oa3), "v"(oa4), "v"(oa5), "v"(oa6), "v"(oa7),
+                      "v"(ob0), "v"(ob1), "v"(ob2), "v"(ob3), "v"(ob4), "v"(ob5), "v"(ob6), "v"(ob7)
+                    : "memory",
+                      "v145","v146","v147","v148","v149","v150","v151","v152",
+                      "v153","v154","v155","v156","v157","v158","v159","v160",
+                      "v162","v163","v164","v165","v166","v167","v168","v169",
+                      "v170","v171","v172","v173","v174","v175","v176","v177"
+                );
+#undef FAF_W1_PP
+            } else
+#endif
+            {
 #pragma unroll
-            for (int p = 0; p < 8; p += 2) {
-                const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
-                const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
-                const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
-                const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
+                for (int p = 0; p < 8; p += 2) {
+                    const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
+                    const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
+                    const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
+                    const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    if (r < lrm) {
-                        const uint4 ua[2] = {s_a[p][(wm * 64 + r * 16 + col) ^ p],
-                                             s_a[p + 1][(wm * 64 + r * 16 + col) ^ (p + 1)]};
-                        const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
-                        acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
-                        acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
+                    for (int r = 0; r < 4; ++r) {
+                        if (r < lrm) {
+                            const uint4 ua[2] = {s_a[p][(wm * 64 + r * 16 + col) ^ p],
+                                                 s_a[p + 1][(wm * 64 + r * 16 + col) ^ (p + 1)]};
+                            const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
+                            acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
+                            acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
+                        }
                     }
                 }
             }
