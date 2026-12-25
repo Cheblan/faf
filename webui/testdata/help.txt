@@ -59,6 +59,8 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
       optional bearer API key for authorization (off = open without auth)
   --prompt-cache TEXT  (default on)
       prompt cache mode: on (RAM + disk), ram (RAM only, zero disk I/O), or off (disabled without purging disk files)
+  --prefix-index on|off  (default on)
+      GPU paged KV prefix index: share page-aligned prefixes across requests (off = disable probe and publish so --prompt-cache off stays strictly cached=0 at aligned chunk sizes)
   --prompt-cache-dir PATH  (default /models/prompt-cache)
       the disk prompt cache's directory
   --prompt-cache-gib N [0, 65536]  (default 128)
@@ -150,7 +152,7 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
   --think-nudge on|off  (default on)
       nudge a thinking block that starts going in circles; off for like-for-like comparisons
   --tool-loop-guard on|off  (default on)
-      abort an open tool call stuck in an exact periodic token loop (at >=1536 call tokens, period <=512, >=max(4*period, 1024) exact tokens) and drop the incomplete call; off for like-for-like comparisons
+      abort an open tool call stuck in an exact periodic token loop (period <=512, >=8192 exact tokens) and drop the incomplete call; off for like-for-like comparisons
   --think-loop-abort on|off  (default on)
       after think-nudge exhausts its nudges, abort a think block stuck in an exact periodic loop (>=1024 post-nudge tokens, period <=512, >=max(4*period, 1024) exact tokens) or a full fresh window at >=95% self-copy 8-grams with finish_reason=length; off for like-for-like comparisons
   --think-end-guard on|off  (default on)
