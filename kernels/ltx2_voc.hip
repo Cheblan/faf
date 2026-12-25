@@ -7,6 +7,8 @@
 //   - im2col_1d:  dilated "same"-pad unfold for Conv1d. out[l, c*k + tap] = x[l + tap*d - p, c]
 //                 (0 when OOB), tap order (c, tap) c-outer matching a Conv1d weight [Cout, Cin, k]
 //                 reshaped row-major to [Cout, Cin*k], so vision_linear_bias consumes it verbatim.
+//   - zero_stuff_1d / antialias_up / antialias_down / stft_im2col / stft_mel_log: the ConvTranspose1d
+//     upsampler scatter, the Kaiser-sinc antialias up/down-sample, and the causal MelSTFT (see hpp).
 
 #include "kernels/ltx2_voc.hpp"
 
@@ -61,6 +63,99 @@ __global__ void im2col_1d_kernel(const uint16_t *x, uint16_t *out, int64_t L, in
     }
 }
 
+// Stride-s zero-stuff: z [L*s, C], z[m, c] = (m % s == 0) ? x[(m/s)*C + c] : 0. The ConvTranspose1d
+// upsampler is then a stride-1 cross-correlation of z with the tap-flipped weight (im2col_1d + GEMM).
+__global__ void zero_stuff_1d_kernel(const uint16_t *x, uint16_t *z, int64_t L, int64_t C, int64_t s) {
+    const int64_t total = L * s * C;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t c = idx % C;
+        const int64_t m = idx / C;  // zero-stuffed row
+        z[idx] = (m % s == 0) ? x[(m / s) * C + c] : (uint16_t)0;
+    }
+}
+
+// Depthwise up-sample (UpSample1d). out [L*r, C]: out[j,c] = scale * sum over taps t (t % r ==
+// (j+pad_left) % r) of x_pad[(j+pad_left-t)/r, c] * f[t], x_pad = replicate_pad(x, pad_in) (edge
+// clamp). This is crop(pad_left, -pad_right) of scale * conv_transpose1d(replicate_pad(x, pad_in),
+// depthwise f, stride r, pad 0); the output length is exactly L*r for the vocoder's (r,k,pad) tuples.
+// f is the shared [k] bf16 filter (same for every channel).
+__global__ void antialias_up_kernel(const uint16_t *x, uint16_t *out, const uint16_t *f, int64_t k, int64_t L, int64_t C,
+                                    int64_t r, int64_t pad_in, int64_t pad_left, float scale) {
+    const int64_t total = L * r * C;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t c = idx % C;
+        const int64_t j = (idx / C) % (L * r);
+        const int64_t jj = j + pad_left;  // index into the conv_transpose output
+        float acc = 0.f;
+        for (int64_t t = jj % r; t < k; t += r) {
+            const int64_t num = jj - t;
+            if (num < 0) break;
+            const int64_t i = num / r;
+            if (i >= L + 2 * pad_in) break;
+            const int64_t xi = i - pad_in;
+            const int64_t xc = (xi < 0) ? 0 : (xi >= L ? L - 1 : xi);  // replicate clamp
+            acc += bf16_bits_to_f32(x[xc * C + c]) * bf16_bits_to_f32(f[t]);
+        }
+        out[idx] = f32_to_bf16_bits(scale * acc);
+    }
+}
+
+// Depthwise down-sample (DownSample1d). out [L_out, C], L_out = (L + pad_left + pad_right - k)/r + 1:
+// out[j,c] = sum_t x_pad[j*r + t, c] * f[t], x_pad = replicate_pad(x, pad_left, pad_right) (edge clamp).
+// f is the shared [k] bf16 filter.
+__global__ void antialias_down_kernel(const uint16_t *x, uint16_t *out, const uint16_t *f, int64_t k, int64_t L, int64_t C,
+                                      int64_t r, int64_t pad_left, int64_t pad_right) {
+    const int64_t L_out = (L + pad_left + pad_right - k) / r + 1;
+    const int64_t total = L_out * C;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t c = idx % C;
+        const int64_t j = idx / C;
+        float acc = 0.f;
+        for (int64_t t = 0; t < k; ++t) {
+            const int64_t m = j * r + t;
+            const int64_t xs = m - pad_left;
+            const int64_t xc = (xs < 0) ? 0 : (xs >= L ? L - 1 : xs);  // replicate clamp
+            acc += bf16_bits_to_f32(x[xc * C + c]) * bf16_bits_to_f32(f[t]);
+        }
+        out[idx] = f32_to_bf16_bits(acc);
+    }
+}
+
+// Causal-STFT unfold (in_channels=1): col [frames, k], col[f, t] = x[f*hop + t - left_pad] (0 OOB).
+__global__ void stft_im2col_kernel(const uint16_t *x, uint16_t *col, int64_t N, int64_t frames, int64_t k,
+                                   int64_t hop, int64_t left_pad, int64_t ld) {
+    const int64_t total = frames * k;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t f = idx / k, t = idx % k;
+        const int64_t src = f * hop + t - left_pad;
+        col[f * ld + t] = (src >= 0 && src < N) ? x[src] : (uint16_t)0;
+    }
+}
+
+// Fused STFT head: log_mel [frames, mel_bins] from spec [frames, 2*n_freqs] (real|imag halves) and
+// mel_basis [mel_bins, n_freqs]: log(max(sum_f mel_basis[m,f]*sqrt(re^2+im^2), 1e-5)). FP32 math.
+__global__ void stft_mel_log_kernel(const uint16_t *spec, const uint16_t *mel_basis, uint16_t *log_mel, int64_t frames,
+                                    int64_t n_freqs, int64_t mel_bins) {
+    const int64_t total = frames * mel_bins;
+    const int64_t spec_w = 2 * n_freqs;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t f = idx / mel_bins, m = idx % mel_bins;
+        float acc = 0.f;
+        for (int64_t fr = 0; fr < n_freqs; ++fr) {
+            const float re = bf16_bits_to_f32(spec[f * spec_w + fr]);
+            const float im = bf16_bits_to_f32(spec[f * spec_w + n_freqs + fr]);
+            const float mag = sqrtf(re * re + im * im);
+            acc += bf16_bits_to_f32(mel_basis[m * n_freqs + fr]) * mag;
+        }
+        log_mel[idx] = f32_to_bf16_bits(logf(fmaxf(acc, 1e-5f)));
+    }
+}
+
 }  // namespace
 
 void snakebeta(const void *x, const void *alpha, const void *beta, void *out, int64_t n, int64_t C, float eps,
@@ -81,6 +176,58 @@ void im2col_1d(const void *x, void *out, int64_t L, int64_t C, int64_t k, int64_
     STRIX_CHECK(ld >= C * k, fn, ": ld ", ld, " < C*k ", C * k);
     im2col_1d_kernel<<<voc_grid(L * C * k), kVocBlock, 0, stream>>>((const uint16_t *)x, (uint16_t *)out, L, C, k, d,
                                                                     p, ld);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void zero_stuff_1d(const void *x, void *z, int64_t L, int64_t C, int64_t s, hipStream_t stream) {
+    const char *fn = "zero_stuff_1d";
+    STRIX_CHECK(x != nullptr && z != nullptr, fn, ": null pointer");
+    STRIX_CHECK(L >= 1 && C >= 1 && s >= 1, fn, ": L=", L, " C=", C, " s=", s);
+    zero_stuff_1d_kernel<<<voc_grid(L * s * C), kVocBlock, 0, stream>>>((const uint16_t *)x, (uint16_t *)z, L, C, s);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void antialias_up(const void *x, void *out, int64_t L, int64_t C, const void *f, int64_t k, int64_t r, int64_t pad_in,
+                  int64_t pad_left, float scale, hipStream_t stream) {
+    const char *fn = "antialias_up";
+    STRIX_CHECK(x != nullptr && out != nullptr && f != nullptr, fn, ": null pointer");
+    STRIX_CHECK(L >= 1 && C >= 1 && k >= 1 && r >= 1 && pad_in >= 0 && pad_left >= 0, fn, ": L=", L, " C=", C, " k=", k,
+                " r=", r);
+    antialias_up_kernel<<<voc_grid(L * r * C), kVocBlock, 0, stream>>>(
+        (const uint16_t *)x, (uint16_t *)out, (const uint16_t *)f, k, L, C, r, pad_in, pad_left, scale);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void antialias_down(const void *x, void *out, int64_t L, int64_t C, const void *f, int64_t k, int64_t r,
+                    int64_t pad_left, int64_t pad_right, hipStream_t stream) {
+    const char *fn = "antialias_down";
+    STRIX_CHECK(x != nullptr && out != nullptr && f != nullptr, fn, ": null pointer");
+    STRIX_CHECK(L >= 1 && C >= 1 && k >= 1 && r >= 1 && pad_left >= 0 && pad_right >= 0, fn, ": L=", L, " C=", C, " k=", k,
+                " r=", r);
+    const int64_t L_out = (L + pad_left + pad_right - k) / r + 1;
+    STRIX_CHECK(L_out >= 1, fn, ": L_out=", L_out, " (L=", L, " k=", k, " r=", r, ")");
+    antialias_down_kernel<<<voc_grid(L_out * C), kVocBlock, 0, stream>>>(
+        (const uint16_t *)x, (uint16_t *)out, (const uint16_t *)f, k, L, C, r, pad_left, pad_right);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void stft_im2col(const void *x, void *col, int64_t N, int64_t frames, int64_t k, int64_t hop, int64_t left_pad,
+                 int64_t ld, hipStream_t stream) {
+    const char *fn = "stft_im2col";
+    STRIX_CHECK(x != nullptr && col != nullptr, fn, ": null pointer");
+    STRIX_CHECK(N >= 1 && frames >= 1 && k >= 1 && hop >= 1 && ld >= k, fn, ": N=", N, " frames=", frames, " k=", k);
+    stft_im2col_kernel<<<voc_grid(frames * k), kVocBlock, 0, stream>>>(
+        (const uint16_t *)x, (uint16_t *)col, N, frames, k, hop, left_pad, ld);
+    STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
+}
+
+void stft_mel_log(const void *spec, const void *mel_basis, void *log_mel, int64_t frames, int64_t n_freqs,
+                  int64_t mel_bins, hipStream_t stream) {
+    const char *fn = "stft_mel_log";
+    STRIX_CHECK(spec != nullptr && mel_basis != nullptr && log_mel != nullptr, fn, ": null pointer");
+    STRIX_CHECK(frames >= 1 && n_freqs >= 1 && mel_bins >= 1, fn, ": frames=", frames);
+    stft_mel_log_kernel<<<voc_grid(frames * mel_bins), kVocBlock, 0, stream>>>(
+        (const uint16_t *)spec, (const uint16_t *)mel_basis, (uint16_t *)log_mel, frames, n_freqs, mel_bins);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch");
 }
 

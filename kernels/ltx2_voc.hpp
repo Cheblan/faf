@@ -8,6 +8,9 @@
 // Kernels:
 //   - snakebeta:  x + sin(x*exp(alpha))^2 / (exp(beta)+eps), per-channel alpha/beta (logscale).
 //   - im2col_1d:  dilated "same"-pad unfold for Conv1d.
+//   - zero_stuff_1d: stride-s zero-stuff for the ConvTranspose1d upsamplers.
+//   - antialias_up / antialias_down: depthwise Kaiser-sinc up/down-sample (AntiAliasAct1d, resampler).
+//   - stft_im2col / stft_mel_log: causal STFT (MelSTFT) unfold + fused magnitude/mel/log.
 
 #include "kernels/types.hpp"
 #include "common/hip_runtime.hpp"
@@ -29,5 +32,36 @@ void snakebeta(const void *x, const void *alpha, const void *beta, void *out, in
 // stride (padded up for the BF16 GEMM's K%16==0 requirement when C*k is not a multiple of 16).
 void im2col_1d(const void *x, void *out, int64_t L, int64_t C, int64_t k, int64_t d, int64_t p, int64_t ld,
                hipStream_t stream);
+
+// Stride-s zero-stuff for the ConvTranspose1d upsamplers: z [L*s, C] with z[i*s, c] = x[i, c] and every
+// other row 0. The transpose is then a stride-1 cross-correlation of z with the tap-flipped weight (the
+// runtime builds that weight host-side at load), so the upsampler is zero_stuff + im2col_1d + GEMM.
+void zero_stuff_1d(const void *x, void *z, int64_t L, int64_t C, int64_t s, hipStream_t stream);
+
+// Depthwise up-sample (UpSample1d): out [L*r, C] = crop(pad_left, pad_right) of
+//   scale * conv_transpose1d(replicate_pad(x, pad_in, pad_in), depthwise filter f [k], stride r, pad 0).
+// Every channel shares the single filter f [k] (depthwise, same across channels). The replicate pad
+// clamps to the edge (x[clamp(i - pad_in, 0, L-1)]). out length is exactly L*r for the (r, k, pad_in,
+// pad_left, pad_right) tuples the vocoder uses (antialias r2 k12; resampler r3 k43).
+void antialias_up(const void *x, void *out, int64_t L, int64_t C, const void *f, int64_t k, int64_t r, int64_t pad_in,
+                  int64_t pad_left, float scale, hipStream_t stream);
+
+// Depthwise down-sample (DownSample1d): out [L_out, C] = conv1d(replicate_pad(x, pad_left, pad_right),
+// depthwise filter f [k], stride r, pad 0), L_out = (L + pad_left + pad_right - k) / r + 1 (floor).
+// Every channel shares the single filter f [k].
+void antialias_down(const void *x, void *out, int64_t L, int64_t C, const void *f, int64_t k, int64_t r,
+                    int64_t pad_left, int64_t pad_right, hipStream_t stream);
+
+// Causal-STFT unfold (MelSTFT, in_channels=1): col [frames, k] with col[f, t] = x[f*hop + t - left_pad]
+// (0 when OOB, x has length N). ld >= k is the output row stride. left_pad is the causal left-pad
+// (window - hop).
+void stft_im2col(const void *x, void *col, int64_t N, int64_t frames, int64_t k, int64_t hop, int64_t left_pad,
+                 int64_t ld, hipStream_t stream);
+
+// Fused STFT head: from spec [frames, 2*n_freqs] (real | imag halves) and mel_basis [mel_bins, n_freqs]
+// produce log_mel [frames, mel_bins] = log(max(sum_f mel_basis[m,f] * sqrt(re^2+im^2), 1e-5)). FP32 math,
+// one rounding at the store. n_freqs = spec row width / 2.
+void stft_mel_log(const void *spec, const void *mel_basis, void *log_mel, int64_t frames, int64_t n_freqs,
+                  int64_t mel_bins, hipStream_t stream);
 
 }  // namespace strix::kernels

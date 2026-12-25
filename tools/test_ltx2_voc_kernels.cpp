@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -33,6 +34,14 @@ std::vector<uint16_t> rand_bits(size_t n, std::mt19937 &rng) {
     std::vector<uint16_t> v(n);
     std::uniform_int_distribution<unsigned> d(0, 0xFFFF);
     for (auto &x : v) x = (uint16_t)d(rng);
+    return v;
+}
+
+// bf16 bits of uniform floats in [lo, hi] (keeps arithmetic tests in a sane magnitude range).
+std::vector<uint16_t> rand_bf16(size_t n, std::mt19937 &rng, float lo, float hi) {
+    std::vector<uint16_t> v(n);
+    std::uniform_real_distribution<float> d(lo, hi);
+    for (auto &x : v) x = strix::f32_to_bf16_bits(d(rng));
     return v;
 }
 
@@ -61,6 +70,104 @@ void cpu_snakebeta(const std::vector<uint16_t> &x, const std::vector<uint16_t> &
         const float s = sinf(xv * a);
         out[i] = strix::f32_to_bf16_bits(xv + (s * s) / (b + eps));
     }
+}
+
+void cpu_zero_stuff(const std::vector<uint16_t> &x, std::vector<uint16_t> &z, int64_t L, int64_t C, int64_t s) {
+    for (int64_t m = 0; m < L * s; ++m)
+        for (int64_t c = 0; c < C; ++c) z[m * C + c] = (m % s == 0) ? x[(m / s) * C + c] : (uint16_t)0;
+}
+
+// ConvTranspose1d scatter reference: y [L_out, Cout], L_out = (L-1)*s - 2p + k.
+// y[j,co] = bias[co] + sum_{ci,t: i*s+t-p==j} x[i,ci]*w[ci,co,t].
+void cpu_conv_transpose(const std::vector<uint16_t> &x, const std::vector<uint16_t> &w,
+                        const std::vector<uint16_t> &bias, std::vector<uint16_t> &y, int64_t L, int64_t Cin,
+                        int64_t Cout, int64_t k, int64_t s, int64_t p) {
+    const int64_t L_out = (L - 1) * s - 2 * p + k;
+    for (int64_t j = 0; j < L_out; ++j)
+        for (int64_t co = 0; co < Cout; ++co) {
+            float acc = strix::bf16_bits_to_f32(bias[co]);
+            for (int64_t ci = 0; ci < Cin; ++ci)
+                for (int64_t t = 0; t < k; ++t) {
+                    const int64_t num = j - t + p;  // i*s == num
+                    if (num % s != 0) continue;
+                    const int64_t i = num / s;
+                    if (i < 0 || i >= L) continue;
+                    acc += strix::bf16_bits_to_f32(x[i * Cin + ci]) *
+                           strix::bf16_bits_to_f32(w[ci * Cout * k + co * k + t]);
+                }
+            y[j * Cout + co] = strix::f32_to_bf16_bits(acc);
+        }
+}
+
+void cpu_antialias_up(const std::vector<uint16_t> &x, std::vector<uint16_t> &out, const std::vector<uint16_t> &f,
+                      int64_t k, int64_t L, int64_t C, int64_t r, int64_t pad_in, int64_t pad_left, float scale) {
+    for (int64_t j = 0; j < L * r; ++j)
+        for (int64_t c = 0; c < C; ++c) {
+            float acc = 0.f;
+            const int64_t jj = j + pad_left;
+            for (int64_t t = jj % r; t < k; t += r) {
+                const int64_t num = jj - t;
+                if (num < 0) break;
+                const int64_t i = num / r;
+                if (i >= L + 2 * pad_in) break;
+                const int64_t xi = i - pad_in;
+                const int64_t xc = (xi < 0) ? 0 : (xi >= L ? L - 1 : xi);
+                acc += strix::bf16_bits_to_f32(x[xc * C + c]) * strix::bf16_bits_to_f32(f[t]);
+            }
+            out[j * C + c] = strix::f32_to_bf16_bits(scale * acc);
+        }
+}
+
+void cpu_antialias_down(const std::vector<uint16_t> &x, std::vector<uint16_t> &out, const std::vector<uint16_t> &f,
+                        int64_t k, int64_t L, int64_t C, int64_t r, int64_t pad_left, int64_t pad_right) {
+    const int64_t L_out = (L + pad_left + pad_right - k) / r + 1;
+    for (int64_t j = 0; j < L_out; ++j)
+        for (int64_t c = 0; c < C; ++c) {
+            float acc = 0.f;
+            for (int64_t t = 0; t < k; ++t) {
+                const int64_t m = j * r + t, xs = m - pad_left;
+                const int64_t xc = (xs < 0) ? 0 : (xs >= L ? L - 1 : xs);
+                acc += strix::bf16_bits_to_f32(x[xc * C + c]) * strix::bf16_bits_to_f32(f[t]);
+            }
+            out[j * C + c] = strix::f32_to_bf16_bits(acc);
+        }
+}
+
+void cpu_stft_im2col(const std::vector<uint16_t> &x, std::vector<uint16_t> &col, int64_t N, int64_t frames, int64_t k,
+                     int64_t hop, int64_t left_pad, int64_t ld) {
+    for (int64_t f = 0; f < frames; ++f)
+        for (int64_t t = 0; t < k; ++t) {
+            const int64_t src = f * hop + t - left_pad;
+            col[f * ld + t] = (src >= 0 && src < N) ? x[src] : (uint16_t)0;
+        }
+}
+
+void cpu_stft_mel_log(const std::vector<uint16_t> &spec, const std::vector<uint16_t> &mel_basis,
+                      std::vector<uint16_t> &log_mel, int64_t frames, int64_t n_freqs, int64_t mel_bins) {
+    const int64_t spec_w = 2 * n_freqs;
+    for (int64_t f = 0; f < frames; ++f)
+        for (int64_t m = 0; m < mel_bins; ++m) {
+            float acc = 0.f;
+            for (int64_t fr = 0; fr < n_freqs; ++fr) {
+                const float re = strix::bf16_bits_to_f32(spec[f * spec_w + fr]);
+                const float im = strix::bf16_bits_to_f32(spec[f * spec_w + n_freqs + fr]);
+                const float mag = sqrtf(re * re + im * im);
+                acc += strix::bf16_bits_to_f32(mel_basis[m * n_freqs + fr]) * mag;
+            }
+            log_mel[f * mel_bins + m] = strix::f32_to_bf16_bits(logf(fmaxf(acc, 1e-5f)));
+        }
+}
+
+// Tolerance compare of two bf16 buffers (returns mismatches where |a-b| > tol, and the worst diff).
+std::pair<size_t, double> cmp_tol(const std::vector<uint16_t> &a, const std::vector<uint16_t> &b, float tol) {
+    size_t mism = 0;
+    double worst = 0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        const double e = std::fabs((double)strix::bf16_bits_to_f32(a[i]) - (double)strix::bf16_bits_to_f32(b[i]));
+        worst = std::max(worst, e);
+        if (e > tol) ++mism;
+    }
+    return {mism, worst};
 }
 
 }  // namespace
@@ -121,6 +228,141 @@ int main() {
         }
         report("snakebeta (tol 1e-2)", (size_t)n, mism);
         std::printf("        worst abs diff %.3e\n", worst);
+    }
+
+    // ---- zero_stuff_1d (bit-exact) + the ConvTranspose1d recipe vs a CPU scatter reference ----
+    {
+        const int64_t L = 5, Cin = 4, Cout = 6, k = 4, s = 2, p = (k - s) / 2;  // p=1; k-s even -> L_out = L*s
+        const int64_t L_out = (L - 1) * s - 2 * p + k;  // = 10 = L*s
+        auto x = rand_bits((size_t)(L * Cin), rng);
+        auto w = rand_bf16((size_t)(Cin * Cout * k), rng, -1.f, 1.f);  // [Cin, Cout, k]
+        auto bias = rand_bf16((size_t)Cout, rng, -1.f, 1.f);
+        const int64_t pad_c = k - 1 - p;  // = 2
+        std::vector<uint16_t> z((size_t)(L * s * Cin), 0), col((size_t)(L * s * Cin * k), 0);
+        void *d_x, *d_z, *d_col;
+        hipMalloc(&d_x, x.size() * 2);
+        hipMalloc(&d_z, z.size() * 2);
+        hipMalloc(&d_col, col.size() * 2);
+        hipMemcpy(d_x, x.data(), x.size() * 2, hipMemcpyHostToDevice);
+        strix::kernels::zero_stuff_1d(d_x, d_z, L, Cin, s, 0);
+        strix::kernels::im2col_1d(d_z, d_col, L * s, Cin, k, 1, pad_c, Cin * k, 0);
+        hipMemcpy(z.data(), d_z, z.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(col.data(), d_col, col.size() * 2, hipMemcpyDeviceToHost);
+        hipFree(d_x);
+        hipFree(d_z);
+        hipFree(d_col);
+        std::vector<uint16_t> z_cpu((size_t)(L * s * Cin), 0);
+        cpu_zero_stuff(x, z_cpu, L, Cin, s);
+        size_t mism_z = 0;
+        for (size_t i = 0; i < z.size(); ++i) mism_z += z[i] != z_cpu[i];
+        report("zero_stuff_1d", z.size(), mism_z);
+        // recipe: y[j,co] = bias + sum_{ci,tap} col[j, ci*k+tap] * w[ci,co,k-1-tap]
+        std::vector<uint16_t> y_recipe((size_t)(L_out * Cout), 0);
+        for (int64_t j = 0; j < L_out; ++j)
+            for (int64_t co = 0; co < Cout; ++co) {
+                float acc = strix::bf16_bits_to_f32(bias[co]);
+                for (int64_t ci = 0; ci < Cin; ++ci)
+                    for (int64_t tap = 0; tap < k; ++tap) {
+                        const float wv = strix::bf16_bits_to_f32(w[ci * Cout * k + co * k + (k - 1 - tap)]);
+                        acc += strix::bf16_bits_to_f32(col[j * Cin * k + ci * k + tap]) * wv;
+                    }
+                y_recipe[j * Cout + co] = strix::f32_to_bf16_bits(acc);
+            }
+        std::vector<uint16_t> y_ref((size_t)(L_out * Cout), 0);
+        cpu_conv_transpose(x, w, bias, y_ref, L, Cin, Cout, k, s, p);
+        const auto rz = cmp_tol(y_recipe, y_ref, 0.03f);
+        report("conv_transpose recipe", y_recipe.size(), rz.first);
+        std::printf("        worst abs diff %.3e\n", rz.second);
+    }
+
+    // ---- antialias_up (tolerance) ----
+    {
+        const int64_t L = 33, C = 8, r = 2, k = 12, pad_in = 5, pad_left = 15;
+        auto x = rand_bf16((size_t)(L * C), rng, -1.f, 1.f);
+        auto f = rand_bf16((size_t)k, rng, -0.5f, 0.5f);
+        std::vector<uint16_t> gpu((size_t)(L * r * C)), cpu((size_t)(L * r * C));
+        void *d_x, *d_f, *d_out;
+        hipMalloc(&d_x, x.size() * 2);
+        hipMalloc(&d_f, f.size() * 2);
+        hipMalloc(&d_out, gpu.size() * 2);
+        hipMemcpy(d_x, x.data(), x.size() * 2, hipMemcpyHostToDevice);
+        hipMemcpy(d_f, f.data(), f.size() * 2, hipMemcpyHostToDevice);
+        strix::kernels::antialias_up(d_x, d_out, L, C, d_f, k, r, pad_in, pad_left, 2.0f, 0);
+        hipMemcpy(gpu.data(), d_out, gpu.size() * 2, hipMemcpyDeviceToHost);
+        hipFree(d_x);
+        hipFree(d_f);
+        hipFree(d_out);
+        cpu_antialias_up(x, cpu, f, k, L, C, r, pad_in, pad_left, 2.0f);
+        const auto rz = cmp_tol(gpu, cpu, 0.03f);
+        report("antialias_up r2 k12", gpu.size(), rz.first);
+        std::printf("        worst abs diff %.3e\n", rz.second);
+    }
+
+    // ---- antialias_down (tolerance) ----
+    {
+        const int64_t L = 64, C = 8, r = 2, k = 12, pad_left = 5, pad_right = 6;
+        auto x = rand_bf16((size_t)(L * C), rng, -1.f, 1.f);
+        auto f = rand_bf16((size_t)k, rng, -0.5f, 0.5f);
+        const int64_t L_out = (L + pad_left + pad_right - k) / r + 1;  // = L/2
+        std::vector<uint16_t> gpu((size_t)(L_out * C)), cpu((size_t)(L_out * C));
+        void *d_x, *d_f, *d_out;
+        hipMalloc(&d_x, x.size() * 2);
+        hipMalloc(&d_f, f.size() * 2);
+        hipMalloc(&d_out, gpu.size() * 2);
+        hipMemcpy(d_x, x.data(), x.size() * 2, hipMemcpyHostToDevice);
+        hipMemcpy(d_f, f.data(), f.size() * 2, hipMemcpyHostToDevice);
+        strix::kernels::antialias_down(d_x, d_out, L, C, d_f, k, r, pad_left, pad_right, 0);
+        hipMemcpy(gpu.data(), d_out, gpu.size() * 2, hipMemcpyDeviceToHost);
+        hipFree(d_x);
+        hipFree(d_f);
+        hipFree(d_out);
+        cpu_antialias_down(x, cpu, f, k, L, C, r, pad_left, pad_right);
+        const auto rz = cmp_tol(gpu, cpu, 0.03f);
+        report("antialias_down r2 k12", gpu.size(), rz.first);
+        std::printf("        worst abs diff %.3e\n", rz.second);
+    }
+
+    // ---- stft_im2col (bit-exact) ----
+    {
+        const int64_t N = 1000, frames = 12, k = 512, hop = 80, left_pad = 432, ld = k;
+        auto x = rand_bits((size_t)N, rng);
+        std::vector<uint16_t> gpu((size_t)(frames * ld), 0), cpu((size_t)(frames * ld), 0);
+        void *d_x, *d_out;
+        hipMalloc(&d_x, x.size() * 2);
+        hipMalloc(&d_out, gpu.size() * 2);
+        hipMemcpy(d_x, x.data(), x.size() * 2, hipMemcpyHostToDevice);
+        strix::kernels::stft_im2col(d_x, d_out, N, frames, k, hop, left_pad, ld, 0);
+        hipMemcpy(gpu.data(), d_out, gpu.size() * 2, hipMemcpyDeviceToHost);
+        hipFree(d_x);
+        hipFree(d_out);
+        cpu_stft_im2col(x, cpu, N, frames, k, hop, left_pad, ld);
+        size_t mism = 0;
+        for (size_t i = 0; i < gpu.size(); ++i) mism += gpu[i] != cpu[i];
+        report("stft_im2col", gpu.size(), mism);
+    }
+
+    // ---- stft_mel_log (tolerance) ----
+    {
+        const int64_t frames = 16, n_freqs = 257, mel_bins = 64;
+        const int64_t spec_w = 2 * n_freqs;
+        auto spec = rand_bf16((size_t)(frames * spec_w), rng, -1.f, 1.f);
+        auto mel_basis = rand_bf16((size_t)(mel_bins * n_freqs), rng, -0.5f, 0.5f);
+        std::vector<uint16_t> gpu((size_t)(frames * mel_bins)), cpu((size_t)(frames * mel_bins));
+        void *d_s, *d_m, *d_out;
+        hipMalloc(&d_s, spec.size() * 2);
+        hipMalloc(&d_m, mel_basis.size() * 2);
+        hipMalloc(&d_out, gpu.size() * 2);
+        hipMemcpy(d_s, spec.data(), spec.size() * 2, hipMemcpyHostToDevice);
+        hipMemcpy(d_m, mel_basis.data(), mel_basis.size() * 2, hipMemcpyHostToDevice);
+        strix::kernels::stft_mel_log(d_s, d_m, d_out, frames, n_freqs, mel_bins, 0);
+        hipMemcpy(gpu.data(), d_out, gpu.size() * 2, hipMemcpyDeviceToHost);
+        hipFree(d_s);
+        hipFree(d_m);
+        hipFree(d_out);
+        cpu_stft_mel_log(spec, mel_basis, cpu, frames, n_freqs, mel_bins);
+        const auto rz = cmp_tol(gpu, cpu, 0.15f);
+        report("stft_mel_log", gpu.size(), rz.first);
+        std::printf("        worst abs diff %.3e\n", rz.second);
     }
 
     std::printf("test_ltx2_voc_kernels: %d pass, %d fail\n", g_pass, g_fail);
