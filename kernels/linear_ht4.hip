@@ -5,6 +5,7 @@
 #include "kernels/fwht.hpp"
 #include "kernels/fwht_device.hpp"
 #include "kernels/ht4_device.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/wmma.hpp"
 #include "kernels/wmma_gemm.hpp"
 
@@ -731,6 +732,7 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
         // Load sv4/dsu4 once after the K loop (not live across WMMA), unroll cm so acc[cm&3] stays in VGPRs (0 Private).
         const float4 sv4 = sv ? *reinterpret_cast<const float4 *>(sv + fw_col0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         const float4 dsu4 = down_su ? *reinterpret_cast<const float4 *>(down_su + fw_col0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const float inv_cs = 1.0f / clamp_scale;
 #pragma unroll
         for (int cm = 0; cm < 8; ++cm) {
             if (bm_base + cm * 16 >= M) break;
@@ -758,6 +760,11 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
                     auto act_fn = [&](float x) {
                         x = ht4_as_stored<Bf16Act>(x);
                         if (x <= 0.0f) return 0.0f;
+                        if constexpr (Bf16Act) {
+                            bool ne = false;
+                            const uint16_t bv = clamped_relu2_bf16_fast_ex(x, clamp_scale, inv_cs, ne);
+                            if (__builtin_expect(!ne, 1)) return bf16_bits_to_f32(bv);
+                        }
                         const float c = clamp_scale * tanhf(x / clamp_scale);
                         const float r = fmaxf(0.0f, c);
                         return ht4_as_stored<Bf16Act>(r * r);
