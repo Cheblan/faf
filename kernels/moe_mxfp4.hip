@@ -3070,15 +3070,61 @@ __device__ __forceinline__ uint32_t mxfp4_nib_to_bf16_fast(uint32_t n, uint32_t 
     return sgn | ((exp | mant) & nz);
 }
 
-__device__ __forceinline__ uint32_t mxfp4_nib_to_bf16_exact(uint32_t n, uint32_t s) {
-    if (__builtin_expect(s >= 2u && s < 254u, 1)) {
-        return mxfp4_nib_to_bf16_fast(n, s);
+__device__ __forceinline__ uint32_t mxfp4_swar_has_rare_exp(uint32_t x) {
+    // Returns nonzero if ANY byte of x is == 1 or >= 254 (0xFE, 0xFF).
+    const uint32_t z1 = x ^ 0x01010101u;
+    const uint32_t eq1 = (z1 - 0x01010101u) & ~z1 & 0x80808080u;
+    const uint32_t nx = (~x) & 0xFEFEFEFEu;
+    const uint32_t ge254 = (nx - 0x01010101u) & ~nx & 0x80808080u;
+    return eq1 | ge254;
+}
+
+__device__ __forceinline__ void mxfp4_decode_b_wave_any(const uint8_t *__restrict__ q_exp,
+                                                        const uint8_t *__restrict__ sc_exp, int64_t halfN, int64_t N,
+                                                        int64_t q_col_off, int64_t sc_col_off, int32_t k_idx,
+                                                        int b_c_grp, int b_p, int b_k, const uint4 &qv,
+                                                        const uint4 &sv0, const uint4 &sv1, uint4 (&s_b)[8][128]) {
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    const uint32_t sw[8] = {sv0.x, sv0.y, sv0.z, sv0.w, sv1.x, sv1.y, sv1.z, sv1.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t word = qw[w];
+        const uint32_t sl = sw[w * 2 + 0], sh = sw[w * 2 + 1];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const uint32_t byte = (word >> (8 * b)) & 0xffu;
+            const uint32_t sp = (b < 2) ? (sl >> (16 * b)) : (sh >> (16 * (b - 2)));
+            const int gc0 = b_c_grp * 32 + w * 8 + 2 * b;
+            reinterpret_cast<uint16_t *>(&s_b[b_p][gc0 ^ b_p])[b_k] =
+                static_cast<uint16_t>(mxfp4_nib_to_bf16_fast(byte & 15u, sp & 0xffu));
+            reinterpret_cast<uint16_t *>(&s_b[b_p][(gc0 + 1) ^ b_p])[b_k] =
+                static_cast<uint16_t>(mxfp4_nib_to_bf16_fast(byte >> 4, (sp >> 8) & 0xffu));
+        }
     }
-    const uint32_t mag = n & 7u;
-    const uint32_t sgn = (n & 8u) << 12;
-    if (s == 0u || mag == 0u) return sgn;
-    static const float e2m1[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    return sgn | f32_to_bf16_bits(e2m1[mag] * ue8m0_to_f32(static_cast<uint8_t>(s)));
+    const uint32_t rare = mxfp4_swar_has_rare_exp(sv0.x) | mxfp4_swar_has_rare_exp(sv0.y) |
+                          mxfp4_swar_has_rare_exp(sv0.z) | mxfp4_swar_has_rare_exp(sv0.w) |
+                          mxfp4_swar_has_rare_exp(sv1.x) | mxfp4_swar_has_rare_exp(sv1.y) |
+                          mxfp4_swar_has_rare_exp(sv1.z) | mxfp4_swar_has_rare_exp(sv1.w);
+    if (__builtin_expect(__any(rare != 0u), 0)) {
+        if (rare != 0u) {
+            const uint8_t *qp = q_exp + static_cast<int64_t>(k_idx) * halfN + q_col_off;
+            const uint8_t *sp = sc_exp + static_cast<int64_t>(k_idx >> 5) * N + sc_col_off;
+            static const float e2m1[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+#pragma unroll 1
+            for (int c = 0; c < 32; ++c) {
+                const uint32_t s = sp[c];
+                if (s == 1u || s >= 254u) {
+                    const uint32_t bv = qp[c >> 1];
+                    const uint32_t nib = (c & 1) ? (bv >> 4) : (bv & 15u);
+                    const uint32_t mag = nib & 7u, sgn = (nib & 8u) << 12;
+                    const uint16_t v =
+                        (mag == 0u) ? static_cast<uint16_t>(sgn)
+                                    : static_cast<uint16_t>(sgn | f32_to_bf16_bits(e2m1[mag] * ue8m0_to_f32(static_cast<uint8_t>(s))));
+                    reinterpret_cast<uint16_t *>(&s_b[b_p][(b_c_grp * 32 + c) ^ b_p])[b_k] = v;
+                }
+            }
+        }
+    }
 }
 
 __launch_bounds__(256) FAF_CUMODE __global__
@@ -3409,19 +3455,56 @@ void mxfp4_swz_col_128x128_sparse_tc_kernel(const uint16_t *__restrict__ h_tc, c
     const int64_t sc_col_off = n0 + b_c_grp * 32;
 
     wmma_f32x8 acc[4][2] = {};
+    auto wmma_p = [&](int p) {
+        if (lrm > 0) {
+            const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
+            const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
+            const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
+            const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r < lrm) {
+                    const uint4 ua[2] = {s_a[p][(wm * 64 + r * 16 + col) ^ p],
+                                         s_a[p + 1][(wm * 64 + r * 16 + col) ^ (p + 1)]};
+                    const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
+                    acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
+                    acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
+                }
+            }
+        }
+    };
+
+    // 2-stage live_k_next -> prefetch B(q+sc) inside WMMA (branchless fast path + wave-uniform rare fixup).
+    const int32_t idx_b0 = b_p * 8 + b_k;
+    int32_t kb = (idx_b0 < k_end) ? (use_dense ? idx_b0 : static_cast<int32_t>(lk_list[idx_b0])) : -1;
+    uint4 qv = make_uint4(0u, 0u, 0u, 0u), sv0 = make_uint4(0u, 0u, 0u, 0u), sv1 = make_uint4(0u, 0u, 0u, 0u);
+    if (kb >= 0) {
+        qv = *reinterpret_cast<const uint4 *>(q_exp + static_cast<int64_t>(kb) * halfN + q_col_off);
+        const uint8_t *sc_p = sc_exp + static_cast<int64_t>(kb >> 5) * N + sc_col_off;
+        sv0 = *reinterpret_cast<const uint4 *>(sc_p);
+        sv1 = *reinterpret_cast<const uint4 *>(sc_p + 16);
+    }
+
     for (int32_t k0 = 0; k0 < k_end; k0 += 64) {
         if (k0) lds_barrier();
-        {
-            const int32_t kp = k0 + a_p * 8;
-            uint4 av[4];
+        uint4 av[4];
 #pragma unroll
-            for (int ki = 0; ki < 4; ++ki) {
-                const int32_t idx = kp + ki * 2 + a_k_sub;
-                const int32_t k_idx = (idx < k_end) ? (use_dense ? idx : static_cast<int32_t>(lk_list[idx])) : -1;
-                av[ki] = (k_idx >= 0 && a_r_live)
-                             ? *reinterpret_cast<const uint4 *>(ht + static_cast<int64_t>(k_idx) * 128 + a_r_grp * 8)
-                             : make_uint4(0u, 0u, 0u, 0u);
-            }
+        for (int ki = 0; ki < 4; ++ki) {
+            const int32_t idx = k0 + a_p * 8 + ki * 2 + a_k_sub;
+            const int32_t k_idx = (idx < k_end) ? (use_dense ? idx : static_cast<int32_t>(lk_list[idx])) : -1;
+            av[ki] = (k_idx >= 0 && a_r_live)
+                         ? *reinterpret_cast<const uint4 *>(ht + static_cast<int64_t>(k_idx) * 128 + a_r_grp * 8)
+                         : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (kb >= 0) {
+            mxfp4_decode_b_wave_any(q_exp, sc_exp, halfN, N, q_col_off, sc_col_off, kb, b_c_grp, b_p, b_k, qv, sv0,
+                                    sv1, s_b);
+        } else {
+#pragma unroll
+            for (int cl = 0; cl < 32; ++cl)
+                reinterpret_cast<uint16_t *>(&s_b[b_p][(b_c_grp * 32 + cl) ^ b_p])[b_k] = 0u;
+        }
+        {
             const uint32_t p0[4] = {av[0].x, av[0].y, av[0].z, av[0].w};
             const uint32_t p1[4] = {av[1].x, av[1].y, av[1].z, av[1].w};
             const uint32_t p2[4] = {av[2].x, av[2].y, av[2].z, av[2].w};
@@ -3444,57 +3527,24 @@ void mxfp4_swz_col_128x128_sparse_tc_kernel(const uint16_t *__restrict__ h_tc, c
                     ((a3 >> sh) & 0xffffu) | (((b3 >> sh) & 0xffffu) << 16));
             }
         }
-        {
-            const int32_t idx = k0 + b_p * 8 + b_k;
-            const int32_t k_idx = (idx < k_end) ? (use_dense ? idx : static_cast<int32_t>(lk_list[idx])) : -1;
-            if (k_idx >= 0) {
-                const uint4 qv = *reinterpret_cast<const uint4 *>(q_exp + static_cast<int64_t>(k_idx) * halfN + q_col_off);
-                const uint8_t *sc_p = sc_exp + static_cast<int64_t>(k_idx >> 5) * N + sc_col_off;
-                const uint4 sv0 = *reinterpret_cast<const uint4 *>(sc_p);
-                const uint4 sv1 = *reinterpret_cast<const uint4 *>(sc_p + 16);
-                const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
-                const uint32_t sw[8] = {sv0.x, sv0.y, sv0.z, sv0.w, sv1.x, sv1.y, sv1.z, sv1.w};
-#pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    const uint32_t word = qw[w];
-                    const uint32_t sl = sw[w * 2 + 0], sh = sw[w * 2 + 1];
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        const uint32_t byte = (word >> (8 * b)) & 0xffu;
-                        const uint32_t sp = (b < 2) ? (sl >> (16 * b)) : (sh >> (16 * (b - 2)));
-                        const int gc0 = b_c_grp * 32 + w * 8 + 2 * b;
-                        reinterpret_cast<uint16_t *>(&s_b[b_p][gc0 ^ b_p])[b_k] =
-                            static_cast<uint16_t>(mxfp4_nib_to_bf16_exact(byte & 15u, sp & 0xffu));
-                        reinterpret_cast<uint16_t *>(&s_b[b_p][(gc0 + 1) ^ b_p])[b_k] =
-                            static_cast<uint16_t>(mxfp4_nib_to_bf16_exact(byte >> 4, (sp >> 8) & 0xffu));
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int cl = 0; cl < 32; ++cl)
-                    reinterpret_cast<uint16_t *>(&s_b[b_p][(b_c_grp * 32 + cl) ^ b_p])[b_k] = 0u;
-            }
-        }
         lds_barrier();
-        if (lrm > 0) {
-#pragma unroll
-            for (int p = 0; p < 8; p += 2) {
-                const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
-                const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
-                const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
-                const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    if (r < lrm) {
-                        const uint4 ua[2] = {s_a[p][(wm * 64 + r * 16 + col) ^ p],
-                                             s_a[p + 1][(wm * 64 + r * 16 + col) ^ (p + 1)]};
-                        const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
-                        acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
-                        acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
-                    }
-                }
-            }
+        const int32_t nk0 = k0 + 64;
+        int32_t nkb = -1;
+        if (nk0 < k_end) {
+            const int32_t nidx = nk0 + b_p * 8 + b_k;
+            nkb = (nidx < k_end) ? (use_dense ? nidx : static_cast<int32_t>(lk_list[nidx])) : -1;
         }
+        wmma_p(0);
+        if (nk0 < k_end && nkb >= 0) {
+            qv = *reinterpret_cast<const uint4 *>(q_exp + static_cast<int64_t>(nkb) * halfN + q_col_off);
+            const uint8_t *sc_p = sc_exp + static_cast<int64_t>(nkb >> 5) * N + sc_col_off;
+            sv0 = *reinterpret_cast<const uint4 *>(sc_p);
+            sv1 = *reinterpret_cast<const uint4 *>(sc_p + 16);
+        }
+        kb = nkb;
+        wmma_p(2);
+        wmma_p(4);
+        wmma_p(6);
     }
 
     lds_barrier();
