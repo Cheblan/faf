@@ -103,6 +103,14 @@ public:
     bool can_restore_snapshot(int seq, int slot) const override;
     void restore_snapshot(int slot) override { restore_snapshot(0, slot); }
     void restore_snapshot(int seq, int slot) override;
+    // Ends the snapshots past `pos`, where a restore has just taken their sequence. Their rows get overwritten, and the
+    // session only compares positions: it would accept them again once the sequence has grown past them with other
+    // tokens. Public for the host test.
+    template <class Snapshot>
+    static void drop_snapshots_past(int64_t pos, const std::vector<Snapshot> &snaps, std::vector<bool> &valid) {
+        for (size_t i = 0; i < snaps.size(); ++i)
+            if (snaps[i].pos > pos) valid[i] = false;
+    }
 
     int64_t kv_pool_free_pages() const override { return session_ ? session_->kv_pool_free_pages() : 0; }
     int64_t kv_pool_total_pages() const override { return session_ ? session_->kv_pool_total_pages() : 0; }
