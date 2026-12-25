@@ -1,43 +1,59 @@
-<h1 align="center"><img src="docs/faf.svg" alt="faf" width="880"></h1>
-
 <p align="center">
-  <strong>Local inference for AMD Strix Halo</strong><br>
-  Run concurrent coding agents with Qwen or Mistral on a single 128 GB APU.
+  <a href="#performance-summary"><img src="docs/faf.svg" alt="faf" width="100%"></a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/Cheblan/faf/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Cheblan/faf?color=6750a4"></a>
-  <a href="https://huggingface.co/collections/Cheblan/faf-quantizations"><img alt="Model weights on Hugging Face" src="https://img.shields.io/badge/weights-Hugging%20Face-f5bf48"></a>
-  <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-006a6a"></a>
-</p>
+**faf** runs Qwen or Mistral on **AMD Strix Halo** (`gfx1151`). The C++ and HIP engine shares one model across concurrent coding sessions on a single 128 GB APU.
 
-<p align="center">
-  <a href="#quick-start">Install</a> ·
-  <a href="#supported-models">Models</a> ·
-  <a href="webui/README.md">Web UI</a> ·
-  <a href="docs/CLIENTS.md">Clients</a> ·
-  <a href="#performance-summary">Benchmarks</a> ·
-  <a href="docs/README.md">Docs</a>
-</p>
+<table>
+  <tr>
+    <th align="left" width="400">Install</th>
+    <th align="left" width="400">Run</th>
+    <th align="left" width="400">Explore</th>
+  </tr>
+  <tr>
+    <td valign="top">
+      <a href="docs/INSTALL.md">Guide</a><br>
+      <a href="https://github.com/Cheblan/faf/releases/latest">Releases</a><br>
+      <a href="docs/INSTALL.md#build-from-source">Source</a>
+    </td>
+    <td valign="top">
+      <a href="#supported-models">Models</a><br>
+      <a href="webui/README.md">Web UI</a><br>
+      <a href="docs/CLIENTS.md">Clients</a>
+    </td>
+    <td valign="top">
+      <a href="docs/README.md">Docs</a><br>
+      <a href="docs/CONFIGURATION.md">Config</a><br>
+      <a href="#performance-summary">Results</a>
+    </td>
+  </tr>
+</table>
 
 ## Quick start
 
-**[Requirements](docs/INSTALL.md#host-requirements)** · Linux x86-64, systemd, ROCm for `gfx1151` and at least 45 GiB on NVMe plus space for the prompt cache.
+### 1. Install the packages
+
+[Check your host](docs/INSTALL.md#host-requirements) for Linux x86-64, systemd and ROCm. Reserve at least 45 GiB on NVMe for weights, plus space for the prompt cache.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/main/install.sh | bash
 ```
 
-Choose a model directory and whether to install the **[Web UI](webui/README.md)** for switching models, live metrics and logs. Select **1** for Qwen4-35B-A3B, the smallest download, or press Enter to skip weights.
+Choose a model directory and whether to install the **[Web UI](webui/README.md)**. Select **1** for Qwen4-35B-A3B, the smallest download, or press Enter to skip weights. The installer verifies the release checksums before invoking apt, dnf or pacman.
 
-The installer verifies the latest release against `SHA256SUMS` and runs `apt install`, `dnf install` or `pacman -U`. Start the services when ready.
+### 2. Start the services
 
 ```bash
 sudo systemctl start faf-server
-sudo systemctl start faf-webui  # only if installed
+# Optional control panel
+sudo systemctl start faf-webui
 ```
 
-Open [127.0.0.1:5380](http://127.0.0.1:5380/) for the control panel. It has no password, so use an [SSH tunnel](docs/INSTALL.md#first-request) for remote access. Once a model is running, send a request to the **API on port 5300**.
+Open the [control panel](http://127.0.0.1:5380/) locally. It has no password. Use an [SSH tunnel](docs/INSTALL.md#first-request) for remote access.
+
+### 3. Send a request
+
+Wait for the model to load, then query the local API.
 
 ```bash
 curl -fsS http://127.0.0.1:5300/v1/chat/completions \
@@ -45,11 +61,11 @@ curl -fsS http://127.0.0.1:5300/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"How do I print the current Git branch?"}]}'
 ```
 
-[Installer options](docs/INSTALL.md#installer-options) · [Manual downloads](docs/INSTALL.md#manual-downloads) · [Podman or Docker](docs/INSTALL.md#containers) · [Build from source](docs/INSTALL.md#build-from-source)
+[Unattended install](docs/INSTALL.md#installer-options) · [Podman or Docker](docs/INSTALL.md#containers) · [Troubleshooting](docs/INSTALL.md#troubleshooting)
 
 ## Supported models
 
-In the Web UI, choose **Models → Download weights**, then start the matching profile. On 2.3.0, use the [installer or manual downloads](docs/INSTALL.md#manual-downloads) to get weights.
+Download [weights from Hugging Face](https://huggingface.co/collections/Cheblan/faf-quantizations) via **Models → Download weights**, then start the matching profile. On 2.3.0, use the installer or [download manually](docs/INSTALL.md#manual-downloads).
 
 | Model | Disk | Context per slot |
 |---|---:|---:|
