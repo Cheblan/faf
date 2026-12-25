@@ -48,7 +48,21 @@ GPU run adds: --device /dev/kfd --device /dev/dri. rsync per-file to /home/bert/
 
 ## Steps
 1. [x] ConvTranspose1d: zero_stuff_1d kernel + runtime conv_transpose1d + load-time weight flip + unit test.
-2. [ ] Antialias up/down depthwise kernels + unit test.
-3. [ ] MelSTFT (stft_im2col + GEMM + fused magnitude/mel/log) + resampler (host hann).
-4. [ ] Full Ltx2Voc::forward + parity_ltx2_voc tool vs wav_out.bin. Build + run on bert, iterate to gate.
+2. [x] Antialias up/down depthwise kernels + unit test.
+3. [x] MelSTFT (stft_im2col + GEMM + fused magnitude/mel/log) + resampler (host hann).
+4. [~] Full Ltx2Voc::forward + parity_ltx2_voc tool vs wav_out.bin. Build + run on bert, iterate to gate.
 5. [ ] Serve wiring (faf_video role).
+
+## Parity status (commit 7308b9e)
+- parity_ltx2_voc: l2_rel=0.018338, cos=0.999834. Gate l2<1e-2 FAILS, cos>0.999 PASSES.
+- SnakeBeta BF16-rounding fix (round exp/sin/mul/div intermediates to BF16 to match diffusers)
+  improved l2_rel 0.0259 -> 0.0183. Kept.
+- Error is CUMULATIVE BF16 accumulation noise across the 6 upsample stages, NOT a structural bug:
+  stage0 0.39% -> stage4 0.81% -> up5 0.62% -> stage5 resnet0 act1 0.63%->1.07% (branch accum)
+  -> wav16 1.71% -> out 1.83%. cos stays >=0.9999 throughout (noise, not signal corruption).
+- Golden runs on CPU (gold_ltx2_audio.py has no .cuda()); engine uses GPU WMMA. Conv/antialias
+  accumulation-order difference is the residual gap. Golden itself is 0.025 from FP32-truth
+  (BF16 activation-rounding floor); engine is a faithful BF16 replica (post-fix engine-vs-truth 0.023).
+- Pointwise ops verified faithful: snakebeta (fixed), mean3, ltx2_add all FP32-accum single-round.
+  antialias_up/down rounding change was neutral (reverted). ld-pad WMMA path verified correct.
+- Stage5 (24-ch) has highest kurtosis (mean|.|=0.128 vs rms=0.262) -> largest BF16 rounding error.
