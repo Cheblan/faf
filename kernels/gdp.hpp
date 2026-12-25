@@ -39,8 +39,8 @@ enum class GdpPath { Auto, PerToken, Chunked };
 //   Half  - same WY/UT WMMA with single F16 products (faster, ~1.83x vs sequential scan).
 enum class GdpPrecision { Exact, HalfU, Half };
 
-// Strip length (multiple of BT=10) so gdp_front -> gdp_wy_wmma_prefill stays resident in 32 MiB MALL (~16.4 MiB).
-constexpr int64_t kGdpWyStripTokens = 510;
+// Strip length (multiple of BT=10 and 16) so gdp_front -> gdp_wy_wmma_prefill -> norm_rot stays resident in 32 MiB MALL.
+constexpr int64_t kGdpWyStripTokens = 480;
 
 // Householder-3 Gated DeltaProduct chunked WY/UT WMMA prefill (BF16 qkv [T, C], beta [T, Hv, 3] F32, g [T, Hv] F32).
 // Outputs pre-norm y_out [T, Hv, Dv] BF16 and updates state_in/state_out [Hv, Dv, Dk] F32 (in-place supported).
@@ -102,10 +102,10 @@ void gdp_gated_rmsnorm(const void *out_in, const void *gate, int64_t gate_ts, in
                        void *y_out, int64_t T, int64_t Hv, int64_t Dv, float eps, Act act, hipStream_t stream);
 
 // Fused gdp_gated_rmsnorm + fwht128_in_f16 (requires Dv == 64, Hv % 2 == 0).
-// When pack_out is true (requires T % 16 == 0), emits [Hv*64/16, T, 16] FP16 directly for packed HT4 WMMA.
+// When pack_out is true (requires T, t_off, T_total multiples of 16), emits [Hv*64/16, T_total, 16] FP16 at row t_off.
 void gdp_gated_rmsnorm_fwht128_in_f16(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col,
                                       const float *o_norm_w, const float *wo_su, uint16_t *out_rot_f16, int64_t T,
                                       int64_t Hv, int64_t Dv, float eps, Act act, hipStream_t stream,
-                                      bool pack_out = false);
+                                      bool pack_out = false, int64_t t_off = 0, int64_t T_total = 0);
 
 }  // namespace faf::kernels

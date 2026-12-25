@@ -2405,6 +2405,64 @@ int main() {
             std::printf("[PASS] combine_reduce_rmsnorm y_packed_f16 0-ULP (T=128,133)\n");
         }
 
+        // Step 4 test: multi-strip GDP (T=1024: 480 + 480 + 64) 0-ULP vs single-call reference (half-u, pack_out true & false).
+        {
+            std::mt19937 rng(4040);
+            std::uniform_real_distribution<float> uf(-0.25f, 0.25f);
+            const int64_t T = 1024, Hk = 4, Hv = 4, Dk = 128, Dv = 64, nh = 3;
+            const int64_t C = Hk * Dk + Hk * nh * Dk + Hv * nh * Dv;
+            const int64_t O = Hv * Dv;
+            const int64_t gate_ts = C + O;
+            std::vector<uint16_t> h_qkv(T * C), h_gate(T * gate_ts);
+            std::vector<float> h_beta(T * Hv * nh), h_g(T * Hv), h_onw(O), h_su(O);
+            for (auto &v : h_qkv) v = f32_to_bf16_bits(uf(rng));
+            for (auto &v : h_gate) v = f32_to_bf16_bits(uf(rng));
+            for (auto &v : h_beta) v = 0.05f + 0.1f * std::fabs(uf(rng));
+            for (auto &v : h_g) v = -0.05f - 0.1f * std::fabs(uf(rng));
+            for (auto &v : h_onw) v = 0.5f + uf(rng);
+            for (auto &v : h_su) v = (uf(rng) >= 0.0f) ? 1.0f : -1.0f;
+
+            auto d_qkv = DeviceBuffer<uint16_t>::from_host(h_qkv, "gs_qkv");
+            auto d_gate = DeviceBuffer<uint16_t>::from_host(h_gate, "gs_gate");
+            auto d_beta = DeviceBuffer<float>::from_host(h_beta, "gs_beta");
+            auto d_g = DeviceBuffer<float>::from_host(h_g, "gs_g");
+            auto d_onw = DeviceBuffer<float>::from_host(h_onw, "gs_onw");
+            auto d_su = DeviceBuffer<float>::from_host(h_su, "gs_su");
+            DeviceBuffer<float> d_s_ref(Hv * Dv * Dk, "gs_sr"), d_s_str(Hv * Dv * Dk, "gs_ss");
+            DeviceBuffer<uint16_t> d_out_ref(T * O, "gs_or"), d_out_str(kGdpWyStripTokens * O, "gs_os");
+            DeviceBuffer<uint16_t> d_rot_ref_u(T * O, "gs_rru"), d_rot_str_u(T * O, "gs_rsu");
+            DeviceBuffer<uint16_t> d_rot_ref_p(T * O, "gs_rrp"), d_rot_str_p(T * O, "gs_rsp");
+
+            gdp_wy_wmma_prefill(d_qkv.get(), C, d_beta.get(), d_g.get(), nullptr, d_s_ref.get(), d_out_ref.get(), T, Hk,
+                                Hv, /*reset_state=*/true, /*half_u=*/true, stream);
+            gdp_gated_rmsnorm_fwht128_in_f16(d_out_ref.get(), d_gate.get(), gate_ts, C, d_onw.get(), d_su.get(),
+                                             d_rot_ref_u.get(), T, Hv, Dv, 1e-5f, Act::BF16, stream, false, 0, T);
+            gdp_gated_rmsnorm_fwht128_in_f16(d_out_ref.get(), d_gate.get(), gate_ts, C, d_onw.get(), d_su.get(),
+                                             d_rot_ref_p.get(), T, Hv, Dv, 1e-5f, Act::BF16, stream, true, 0, T);
+
+            for (int rep = 0; rep < 5; ++rep) {
+                for (int64_t t0 = 0; t0 < T; t0 += kGdpWyStripTokens) {
+                    const int64_t nt = std::min<int64_t>(kGdpWyStripTokens, T - t0);
+                    const bool first = (t0 == 0);
+                    gdp_wy_wmma_prefill(d_qkv.get() + t0 * C, C, d_beta.get() + t0 * Hv * nh, d_g.get() + t0 * Hv,
+                                        first ? nullptr : d_s_str.get(), d_s_str.get(), d_out_str.get(), nt, Hk, Hv,
+                                        first, /*half_u=*/true, stream);
+                    gdp_gated_rmsnorm_fwht128_in_f16(d_out_str.get(), d_gate.get() + t0 * gate_ts, gate_ts, C,
+                                                     d_onw.get(), d_su.get(), d_rot_str_u.get(), nt, Hv, Dv, 1e-5f,
+                                                     Act::BF16, stream, false, t0, T);
+                    gdp_gated_rmsnorm_fwht128_in_f16(d_out_str.get(), d_gate.get() + t0 * gate_ts, gate_ts, C,
+                                                     d_onw.get(), d_su.get(), d_rot_str_p.get(), nt, Hv, Dv, 1e-5f,
+                                                     Act::BF16, stream, true, t0, T);
+                }
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "gs sync");
+                FAF_CHECK(d_s_ref.to_host() == d_s_str.to_host(), "gdp strip-fuse state mismatch rep=", rep);
+                FAF_CHECK(d_rot_ref_u.to_host() == d_rot_str_u.to_host(), "gdp strip-fuse unpacked mismatch rep=", rep);
+                FAF_CHECK(d_rot_ref_p.to_host() == d_rot_str_p.to_host(), "gdp strip-fuse packed mismatch rep=", rep);
+            }
+            std::printf("[PASS] gdp_wy strip-fuse (kGdpWyStripTokens=%lld, T=1024, 5x, half-u, pack=0/1): 0-ULP exact\n",
+                        static_cast<long long>(kGdpWyStripTokens));
+        }
+
         FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
         std::printf("ALL MISTRAL 5 KERNEL TESTS PASSED!\n");
         return 0;
