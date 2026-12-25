@@ -42,7 +42,85 @@ __global__ void __launch_bounds__(kWmmaThreads)
             xt.fetch(x, xoff, rows_x, k0 + kWmmaKC);
             wt.fetch(w, n0, rows_w, K, k0 + kWmmaKC);
         }
-        wmma_step<2, 2>(xs, ws, wm * 32, wn * 32, acc);
+#if defined(__gfx1151__)
+        if constexpr (sizeof(TX) == 2) {
+            const int col = static_cast<int>(threadIdx.x & 15);
+            const uint32_t oa = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+                (const __attribute__((address_space(3))) void *)(xs + (wm * 32 + col) * kWmmaLd)));
+            const uint32_t ob = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+                (const __attribute__((address_space(3))) void *)(ws + (wn * 32 + col) * kWmmaLd)));
+            // 3-bank A0/A1 ping-pong for BF16 WMMA 2x2 (kWmmaKC=64, kWmmaLd=72, row tile stride=2304 B):
+            // C=v[4:35] (bank 0), B0/B1=v[38:53] (bank 2), A0/A1=v[57:72] (bank 1), exact kk=0,16,32,48 order (0-ULP).
+            asm volatile(
+                "ds_load_b128 v[57:60], %4 offset:0\n"
+                "ds_load_b128 v[61:64], %4 offset:16\n"
+                "ds_load_b128 v[38:41], %5 offset:0\n"
+                "ds_load_b128 v[42:45], %5 offset:16\n"
+                "ds_load_b128 v[46:49], %5 offset:2304\n"
+                "ds_load_b128 v[50:53], %5 offset:2320\n"
+                "ds_load_b128 v[65:68], %4 offset:2304\n"
+                "ds_load_b128 v[69:72], %4 offset:2320\n"
+                "s_waitcnt lgkmcnt(2)\n"
+                "v_wmma_f32_16x16x16_bf16 v[4:11],  v[57:64], v[38:45], v[4:11]\n"
+                "v_wmma_f32_16x16x16_bf16 v[12:19], v[57:64], v[46:53], v[12:19]\n"
+                "s_waitcnt lgkmcnt(0)\n"
+                "ds_load_b128 v[57:60], %4 offset:32\n"
+                "ds_load_b128 v[61:64], %4 offset:48\n"
+                "v_wmma_f32_16x16x16_bf16 v[20:27], v[65:72], v[38:45], v[20:27]\n"
+                "v_wmma_f32_16x16x16_bf16 v[28:35], v[65:72], v[46:53], v[28:35]\n"
+                "ds_load_b128 v[38:41], %5 offset:32\n"
+                "ds_load_b128 v[42:45], %5 offset:48\n"
+                "ds_load_b128 v[46:49], %5 offset:2336\n"
+                "ds_load_b128 v[50:53], %5 offset:2352\n"
+                "ds_load_b128 v[65:68], %4 offset:2336\n"
+                "ds_load_b128 v[69:72], %4 offset:2352\n"
+                "s_waitcnt lgkmcnt(2)\n"
+                "v_wmma_f32_16x16x16_bf16 v[4:11],  v[57:64], v[38:45], v[4:11]\n"
+                "v_wmma_f32_16x16x16_bf16 v[12:19], v[57:64], v[46:53], v[12:19]\n"
+                "s_waitcnt lgkmcnt(0)\n"
+                "ds_load_b128 v[57:60], %4 offset:64\n"
+                "ds_load_b128 v[61:64], %4 offset:80\n"
+                "v_wmma_f32_16x16x16_bf16 v[20:27], v[65:72], v[38:45], v[20:27]\n"
+                "v_wmma_f32_16x16x16_bf16 v[28:35], v[65:72], v[46:53], v[28:35]\n"
+                "ds_load_b128 v[38:41], %5 offset:64\n"
+                "ds_load_b128 v[42:45], %5 offset:80\n"
+                "ds_load_b128 v[46:49], %5 offset:2368\n"
+                "ds_load_b128 v[50:53], %5 offset:2384\n"
+                "ds_load_b128 v[65:68], %4 offset:2368\n"
+                "ds_load_b128 v[69:72], %4 offset:2384\n"
+                "s_waitcnt lgkmcnt(2)\n"
+                "v_wmma_f32_16x16x16_bf16 v[4:11],  v[57:64], v[38:45], v[4:11]\n"
+                "v_wmma_f32_16x16x16_bf16 v[12:19], v[57:64], v[46:53], v[12:19]\n"
+                "s_waitcnt lgkmcnt(0)\n"
+                "ds_load_b128 v[57:60], %4 offset:96\n"
+                "ds_load_b128 v[61:64], %4 offset:112\n"
+                "v_wmma_f32_16x16x16_bf16 v[20:27], v[65:72], v[38:45], v[20:27]\n"
+                "v_wmma_f32_16x16x16_bf16 v[28:35], v[65:72], v[46:53], v[28:35]\n"
+                "ds_load_b128 v[38:41], %5 offset:96\n"
+                "ds_load_b128 v[42:45], %5 offset:112\n"
+                "ds_load_b128 v[46:49], %5 offset:2400\n"
+                "ds_load_b128 v[50:53], %5 offset:2416\n"
+                "ds_load_b128 v[65:68], %4 offset:2400\n"
+                "ds_load_b128 v[69:72], %4 offset:2416\n"
+                "s_waitcnt lgkmcnt(2)\n"
+                "v_wmma_f32_16x16x16_bf16 v[4:11],  v[57:64], v[38:45], v[4:11]\n"
+                "v_wmma_f32_16x16x16_bf16 v[12:19], v[57:64], v[46:53], v[12:19]\n"
+                "s_waitcnt lgkmcnt(0)\n"
+                "v_wmma_f32_16x16x16_bf16 v[20:27], v[65:72], v[38:45], v[20:27]\n"
+                "v_wmma_f32_16x16x16_bf16 v[28:35], v[65:72], v[46:53], v[28:35]\n"
+                : "+{v[4:11]}"(acc[0][0]), "+{v[12:19]}"(acc[0][1]),
+                  "+{v[20:27]}"(acc[1][0]), "+{v[28:35]}"(acc[1][1])
+                : "v"(oa), "v"(ob)
+                : "memory",
+                  "v38","v39","v40","v41","v42","v43","v44","v45",
+                  "v46","v47","v48","v49","v50","v51","v52","v53",
+                  "v57","v58","v59","v60","v61","v62","v63","v64",
+                  "v65","v66","v67","v68","v69","v70","v71","v72");
+        } else
+#endif
+        {
+            wmma_step<2, 2>(xs, ws, wm * 32, wn * 32, acc);
+        }
         lds_barrier();
     }
 #pragma unroll

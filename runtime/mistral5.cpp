@@ -1260,15 +1260,14 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
     const auto &dm = model_.dims();
     const Act act = model_.act();
 
-    // 1. Router
-    if (T >= 32) {
-        linear_bf16w_wmma(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
-    } else {
-        linear_bf16w(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
-    }
     // 1. Router (BF16 GEMM + sigmoid bias top-k)
     {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kRouter);
+        if (T >= 32) {
+            linear_bf16w_wmma(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
+        } else {
+            linear_bf16w(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
+        }
         sigmoid_bias_router_topk(moe_logits_.get(), b.moe_router_bias, moe_ids_.get(), moe_weights_.get(), T, dm.experts,
                                  dm.top_k, dm.routed_scale, stream_);
         runtime::debug_count_uniq_experts("mistral5", moe_ids_.get(), T, dm.top_k, dm.experts, stream_);
@@ -1277,6 +1276,12 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
     // 2. Latent down proj -> MXFP4 routed experts -> expert_norm -> latent up proj
     run_linear(s_in, b.moe_down_proj, moe_lat_.get(), T, act);
     constexpr int64_t kMxfp4GroupedMinM = 33;
+    const bool pack_moe_up = (T >= kMxfp4GroupedMinM && act == Act::BF16 && b.moe_expert_norm != nullptr &&
+                              dm.exp_latent <= 2048 && (dm.exp_latent % 64) == 0 && b.moe_up_proj.bits == 8 &&
+                              (b.moe_up_proj.q8.K % 64) == 0 &&
+                              (b.moe_up_proj.q8.N >= b.moe_up_proj.q8.K || T >= 29));
+    uint16_t *moe_up_packed = pack_moe_up ? x_packed_.get() : nullptr;
+    void *moe_acc_dst = pack_moe_up ? nullptr : static_cast<void *>(moe_e_acc_.get());
     if (T >= kMxfp4GroupedMinM) {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kMoeGrouped);
         const int64_t h_ld = (act == Act::BF16 && (dm.exp_hidden % 2048) == 0 && (dm.exp_latent % 64) == 0)
@@ -1306,16 +1311,17 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                                                                         moe_x_grouped_.get());
             linear_mxfp4_experts_combine_grouped_sparse_tc(tc, b.experts_w2, dm.experts, moe_ids_.get(),
                                                            moe_weights_.get(), moe_ws_.get(), moe_ws_.size(),
-                                                           moe_partial_.get(), T, dm.top_k, moe_e_acc_.get(), act,
-                                                           stream_, b.moe_expert_norm, dm.norm_eps);
+                                                           moe_partial_.get(), T, dm.top_k, moe_acc_dst, act,
+                                                           stream_, b.moe_expert_norm, dm.norm_eps, moe_up_packed);
         } else {
             linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
                                                               moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
                                                               act, stream_, moe_x_grouped_.get(), h_ld);
             linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
                                                  moe_weights_.get(), moe_ws_.get(), moe_ws_.size(), moe_partial_.get(),
-                                                 T, dm.top_k, moe_e_acc_.get(), act, stream_, b.moe_expert_norm,
-                                                 dm.norm_eps, h_ld, /*bf16_partial=*/(act == Act::BF16));
+                                                 T, dm.top_k, moe_acc_dst, act, stream_, b.moe_expert_norm,
+                                                 dm.norm_eps, h_ld, /*bf16_partial=*/(act == Act::BF16),
+                                                 moe_up_packed);
         }
     } else if (T >= 2) {
         {
@@ -1345,7 +1351,14 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                                          dm.norm_eps);
         }
     }
-    run_linear(moe_e_acc_.get(), b.moe_up_proj, routed_out_.get(), T, act);
+    if (pack_moe_up) {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
+        VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kDenseLin);
+        linear_q8_wmma_packed(x_packed_.get(), b.moe_up_proj.q8, routed_out_.get(), T, act, stream_,
+                              expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+    } else {
+        run_linear(moe_e_acc_.get(), b.moe_up_proj, routed_out_.get(), T, act);
+    }
 
     // 3. Shared expert (out = shared(f_in) or ht4_sc_.y_f32 when shared_from_rot && T <= 16)
     if (shared_from_rot) {
