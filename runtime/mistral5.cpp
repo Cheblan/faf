@@ -1319,10 +1319,21 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
             run_ht4(b.shared_w2.ht4);
         } else {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-            linear_ht4_clamped_relu2_rot_from_rot(ht4_sc_.x_f16, b.shared_w1.ht4, b.shared_w2.ht4.su, moe_h_.get(), T,
-                                                  dm.clamp_scale, act, stream_, &ht4_sc_);
-            linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.ht4, out, nullptr, T, act,
-                                stream_, &ht4_sc_);
+            const int64_t w2_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.shared_w2.ht4.K * 2)) & ~int64_t(127);
+            const bool can_pack = (T >= 512 && (T & 15) == 0 && (b.shared_w2.ht4.N & 127) == 0 &&
+                                   (b.shared_w2.ht4.K & 127) == 0 && w2_max_ns >= 512 &&
+                                   (std::min(w2_max_ns, b.shared_w2.ht4.N) / 128) * ((T + 127) / 128) >= 120);
+            const bool packed = linear_ht4_clamped_relu2_rot_from_rot(
+                ht4_sc_.x_f16, b.shared_w1.ht4, b.shared_w2.ht4.su, moe_h_.get(), T, dm.clamp_scale, act, stream_,
+                &ht4_sc_, /*pack_out=*/can_pack);
+            if (packed) {
+                const bool ok = linear_ht4_from_packed_rot(reinterpret_cast<const uint16_t *>(moe_h_.get()),
+                                                           b.shared_w2.ht4, out, T, act, stream_, &ht4_sc_);
+                FAF_CHECK(ok, "mistral5: linear_ht4_from_packed_rot declined shared_w2 after pack_out");
+            } else {
+                linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.ht4, out, nullptr, T,
+                                    act, stream_, &ht4_sc_);
+            }
         }
     } else if (T > 16 && act == Act::BF16 && b.shared_w1.bits == 8 && b.shared_w2.bits == 8 &&
                b.shared_w1.q8.G == 64 && b.shared_w1.q8.layout == WeightLayout::Panel16 &&
@@ -1437,18 +1448,36 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 }
             };
             if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+                const int64_t wo_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.gdp_wo.ht4.K * 2)) & ~int64_t(127);
+                const bool use_packed_wo = (T >= 512 && (T & 15) == 0 && (b.gdp_wo.ht4.N & 127) == 0 &&
+                                            (b.gdp_wo.ht4.K & 127) == 0 && wo_max_ns >= 512 &&
+                                            (std::min(wo_max_ns, b.gdp_wo.ht4.N) / 128) * ((T + 127) / 128) >= 120);
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
                     run_gdp_prefill(nullptr);
-                    ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
-                    if (T <= 16) ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
-                    gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
-                                                     b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps,
-                                                     act, stream_);
+                    if (use_packed_wo) {
+                        ht4_sc_.ensure_prefill_ws(T * b.gdp_wo.ht4.K, 12LL * 1024 * 1024);
+                        gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
+                                                         b.gdp_wo.ht4.su, ht4_sc_.x_packed_f16, T, dm.gdp_hv, dm.gdp_dv,
+                                                         dm.norm_eps, act, stream_, /*pack_out=*/true);
+                    } else {
+                        ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
+                        if (T <= 16) ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
+                        gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
+                                                         b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv,
+                                                         dm.norm_eps, act, stream_);
+                    }
                 }
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-                    linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_wo.ht4, mixer_out_.get(), T <= 32 ? ht4_sc_.y_f32 : nullptr, T, act, stream_, &ht4_sc_);
+                    if (use_packed_wo) {
+                        const bool ok = linear_ht4_from_packed_rot(ht4_sc_.x_packed_f16, b.gdp_wo.ht4,
+                                                                   mixer_out_.get(), T, act, stream_, &ht4_sc_);
+                        FAF_CHECK(ok, "mistral5: linear_ht4_from_packed_rot declined gdp_wo after pack_out");
+                    } else {
+                        linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_wo.ht4, mixer_out_.get(),
+                                            T <= 32 ? ht4_sc_.y_f32 : nullptr, T, act, stream_, &ht4_sc_);
+                    }
                 }
             } else {
                 {
@@ -1639,10 +1668,22 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             } else {
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-                    linear_ht4_clamped_relu2_rot_from_rot(ht4_sc_.x_f16, b.ffn_w1.ht4, b.ffn_w2.ht4.su, ffn_mid_.get(), T,
-                                                          dm.clamp_scale, act, stream_, &ht4_sc_);
-                    linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(ffn_mid_.get()), b.ffn_w2.ht4, ffn_out_.get(),
-                                        nullptr, T, act, stream_, &ht4_sc_);
+                    const int64_t w2_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.ffn_w2.ht4.K * 2)) & ~int64_t(127);
+                    const bool can_pack = (T >= 512 && (T & 15) == 0 && (b.ffn_w2.ht4.N & 127) == 0 &&
+                                           (b.ffn_w2.ht4.K & 127) == 0 && w2_max_ns >= 512 &&
+                                           (std::min(w2_max_ns, b.ffn_w2.ht4.N) / 128) * ((T + 127) / 128) >= 120);
+                    const bool packed = linear_ht4_clamped_relu2_rot_from_rot(
+                        ht4_sc_.x_f16, b.ffn_w1.ht4, b.ffn_w2.ht4.su, ffn_mid_.get(), T, dm.clamp_scale, act, stream_,
+                        &ht4_sc_, /*pack_out=*/can_pack);
+                    if (packed) {
+                        const bool ok = linear_ht4_from_packed_rot(reinterpret_cast<const uint16_t *>(ffn_mid_.get()),
+                                                                   b.ffn_w2.ht4, ffn_out_.get(), T, act, stream_,
+                                                                   &ht4_sc_);
+                        FAF_CHECK(ok, "mistral5: linear_ht4_from_packed_rot declined ffn_w2 after pack_out");
+                    } else {
+                        linear_ht4_from_rot(reinterpret_cast<const uint16_t *>(ffn_mid_.get()), b.ffn_w2.ht4,
+                                            ffn_out_.get(), nullptr, T, act, stream_, &ht4_sc_);
+                    }
                 }
                 finish_ffn_write(nullptr);
             }

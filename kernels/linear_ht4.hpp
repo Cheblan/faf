@@ -96,6 +96,11 @@ void linear_ht4(const void *x, const Ht4DeviceView &w, void *y, uint16_t *scratc
 void linear_ht4_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, void *y, float *scratch_y_f32, int64_t M,
                          Act out_act, hipStream_t stream, Ht4Scratch *sc = nullptr);
 
+// Pre-rotated, pre-packed input linear: consumes `x_packed_f16` in [K/16, R_pad, 16] FP16 layout (M >= 512, M % 16 == 0).
+// Skips ht4_pack_f16_kernel and removes the K <= 6144 strip-expand gate.
+bool linear_ht4_from_packed_rot(const uint16_t *x_packed_f16, const Ht4DeviceView &w, void *y, int64_t M,
+                                Act out_act, hipStream_t stream, Ht4Scratch *sc = nullptr);
+
 // Fused gate_up + SwiGLU (+ optional input FWHT-128 for the downstream down projection):
 //   w.N = 2 * I (gate rows [0, I) then up rows [I, 2I)), I % 128 == 0.
 //   h [M, I] = silu(gate) * up (when down_su == nullptr && !force_down_rot_f16), or
@@ -110,9 +115,11 @@ void linear_ht4_swiglu_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &
 
 // Fused prefill (M > 16) HT4 linear + clamped_relu2 + downstream FWHT-128 -> F16 rotation:
 //   h_rot_f16 [M, N] = f16(H_128(clamped_relu2(x @ w^T) * down_su)).
-void linear_ht4_clamped_relu2_rot_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, const float *down_su,
+// When pack_out is true (and M >= 512, M % 16 == 0), attempts to emit [N/16, M, 16] directly for
+// linear_ht4_from_packed_rot; returns true iff the output was actually written packed.
+bool linear_ht4_clamped_relu2_rot_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, const float *down_su,
                                            void *h_rot_f16, int64_t M, float clamp_scale, Act act, hipStream_t stream,
-                                           Ht4Scratch *sc = nullptr);
+                                           Ht4Scratch *sc = nullptr, bool pack_out = false);
 
 // Verification helper: write all 65536 ht4_codebook_f16_bits values on device.
 void ht4_dump_codebook_f16(uint16_t *out65536, hipStream_t stream);
