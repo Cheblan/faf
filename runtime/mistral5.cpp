@@ -1260,15 +1260,14 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
     const auto &dm = model_.dims();
     const Act act = model_.act();
 
-    // 1. Router
-    if (T >= 32) {
-        linear_bf16w_wmma(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
-    } else {
-        linear_bf16w(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
-    }
     // 1. Router (BF16 GEMM + sigmoid bias top-k)
     {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kRouter);
+        if (T >= 32) {
+            linear_bf16w_wmma(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
+        } else {
+            linear_bf16w(s_in, b.moe_gate, moe_logits_.get(), T, dm.experts, dm.d, act, Act::F32, stream_);
+        }
         sigmoid_bias_router_topk(moe_logits_.get(), b.moe_router_bias, moe_ids_.get(), moe_weights_.get(), T, dm.experts,
                                  dm.top_k, dm.routed_scale, stream_);
         runtime::debug_count_uniq_experts("mistral5", moe_ids_.get(), T, dm.top_k, dm.experts, stream_);
@@ -1277,6 +1276,12 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
     // 2. Latent down proj -> MXFP4 routed experts -> expert_norm -> latent up proj
     run_linear(s_in, b.moe_down_proj, moe_lat_.get(), T, act);
     constexpr int64_t kMxfp4GroupedMinM = 33;
+    const bool pack_moe_up = (T >= kMxfp4GroupedMinM && act == Act::BF16 && b.moe_expert_norm != nullptr &&
+                              dm.exp_latent <= 2048 && (dm.exp_latent % 64) == 0 && b.moe_up_proj.bits == 8 &&
+                              (b.moe_up_proj.q8.K % 64) == 0 &&
+                              (b.moe_up_proj.q8.N >= b.moe_up_proj.q8.K || T >= 29));
+    uint16_t *moe_up_packed = pack_moe_up ? x_packed_.get() : nullptr;
+    void *moe_acc_dst = pack_moe_up ? nullptr : static_cast<void *>(moe_e_acc_.get());
     if (T >= kMxfp4GroupedMinM) {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kMoeGrouped);
         const int64_t h_ld = (act == Act::BF16 && (dm.exp_hidden % 2048) == 0 && (dm.exp_latent % 64) == 0)
@@ -1306,16 +1311,17 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                                                                         moe_x_grouped_.get());
             linear_mxfp4_experts_combine_grouped_sparse_tc(tc, b.experts_w2, dm.experts, moe_ids_.get(),
                                                            moe_weights_.get(), moe_ws_.get(), moe_ws_.size(),
-                                                           moe_partial_.get(), T, dm.top_k, moe_e_acc_.get(), act,
-                                                           stream_, b.moe_expert_norm, dm.norm_eps);
+                                                           moe_partial_.get(), T, dm.top_k, moe_acc_dst, act,
+                                                           stream_, b.moe_expert_norm, dm.norm_eps, moe_up_packed);
         } else {
             linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
                                                               moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
                                                               act, stream_, moe_x_grouped_.get(), h_ld);
             linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
                                                  moe_weights_.get(), moe_ws_.get(), moe_ws_.size(), moe_partial_.get(),
-                                                 T, dm.top_k, moe_e_acc_.get(), act, stream_, b.moe_expert_norm,
-                                                 dm.norm_eps, h_ld, /*bf16_partial=*/(act == Act::BF16));
+                                                 T, dm.top_k, moe_acc_dst, act, stream_, b.moe_expert_norm,
+                                                 dm.norm_eps, h_ld, /*bf16_partial=*/(act == Act::BF16),
+                                                 moe_up_packed);
         }
     } else if (T >= 2) {
         {
@@ -1345,7 +1351,14 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                                          dm.norm_eps);
         }
     }
-    run_linear(moe_e_acc_.get(), b.moe_up_proj, routed_out_.get(), T, act);
+    if (pack_moe_up) {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
+        VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kDenseLin);
+        linear_q8_wmma_packed(x_packed_.get(), b.moe_up_proj.q8, routed_out_.get(), T, act, stream_,
+                              expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+    } else {
+        run_linear(moe_e_acc_.get(), b.moe_up_proj, routed_out_.get(), T, act);
+    }
 
     // 3. Shared expert (out = shared(f_in) or ht4_sc_.y_f32 when shared_from_rot && T <= 16)
     if (shared_from_rot) {
@@ -1474,7 +1487,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             const int64_t pos0 = runs.front().pos;
             const GdpState &gs_in = st.gdp[g];
             GdpState &gs_out = st.gdp[g];
-            auto run_gdp_prefill = [&](const float *o_norm_w) {
+            auto run_gdp_prefill = [&](const float *o_norm_w, uint16_t *rot_dst = nullptr, bool pack_rot = false) {
                 if (act == Act::BF16 && gdp_precision_ != GdpPrecision::Exact && dm.gdp_hk == dm.gdp_hv &&
                     dm.gdp_dk == 128 && dm.gdp_dv == 64 && dm.gdp_nh == 3) {
                     const bool half_u = (gdp_precision_ == GdpPrecision::HalfU);
@@ -1486,22 +1499,33 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                         const void *cs_in = first ? gs_in.conv.get() : gs_out.conv.get();
                         const auto *proj_p = static_cast<const uint8_t *>(proj_dst) + static_cast<size_t>(t0) * fs.in_ts * elem_bytes_;
                         const auto *db_p = static_cast<const uint8_t *>(db_dst) + static_cast<size_t>(t0) * fs.db_ts * elem_bytes_;
-                        auto *out_p = static_cast<uint8_t *>(gdp_normed_.get()) + static_cast<size_t>(t0) * gdp_o * elem_bytes_;
+                        auto *out_p = (rot_dst != nullptr)
+                                          ? static_cast<uint8_t *>(gdp_normed_.get())
+                                          : (static_cast<uint8_t *>(gdp_normed_.get()) + static_cast<size_t>(t0) * gdp_o * elem_bytes_);
                         gdp_front(proj_p, db_p, sf, b.gdp_conv1d, cs_in, gs_out.conv.get(), pos0 == 0 && first,
                                   b.gdp_A_log, b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act,
                                   stream_);
                         gdp_wy_wmma_prefill(gdp_qkv_.get(), gdp_c, gdp_beta_.get(), gdp_g_.get(),
                                             first ? gs_in.s.get() : gs_out.s.get(), gs_out.s.get(), out_p, nt,
                                             dm.gdp_hk, dm.gdp_hv, pos0 == 0 && first, half_u, stream_);
+                        if (rot_dst != nullptr) {
+                            // Keep the 480-row strip (1.47 MB) hot in the 32 MiB MALL across WY -> gated RMSNorm+FWHT128.
+                            gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_p, fs.in_ts, gdp_c, b.gdp_o_norm,
+                                                             b.gdp_wo.ht4.su, rot_dst, nt, dm.gdp_hv, dm.gdp_dv,
+                                                             dm.norm_eps, act, stream_, /*pack_out=*/pack_rot,
+                                                             /*t_off=*/t0, /*T_total=*/T);
+                        }
                     }
-                    if (o_norm_w != nullptr) {
+                    if (rot_dst == nullptr && o_norm_w != nullptr) {
                         gdp_gated_rmsnorm(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, o_norm_w, gdp_normed_.get(),
                                           T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act, stream_);
                     }
+                    return rot_dst != nullptr;
                 } else {
                     gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
                                    b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), o_norm_w,
                                    gdp_normed_.get(), dm.norm_eps, act, stream_);
+                    return false;
                 }
             };
             if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
@@ -1511,18 +1535,20 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                             (std::min(wo_max_ns, b.gdp_wo.ht4.N) / 128) * ((T + 127) / 128) >= 120);
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
-                    run_gdp_prefill(nullptr);
+                    uint16_t *rot_dst = nullptr;
                     if (use_packed_wo) {
                         ht4_sc_.ensure_prefill_ws(T * b.gdp_wo.ht4.K, 12LL * 1024 * 1024);
-                        gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
-                                                         b.gdp_wo.ht4.su, ht4_sc_.x_packed_f16, T, dm.gdp_hv, dm.gdp_dv,
-                                                         dm.norm_eps, act, stream_, /*pack_out=*/true);
+                        rot_dst = ht4_sc_.x_packed_f16;
                     } else {
                         ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
                         if (T <= 16) ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
+                        rot_dst = ht4_sc_.x_f16;
+                    }
+                    const bool fused_strip_norm = run_gdp_prefill(nullptr, rot_dst, use_packed_wo);
+                    if (!fused_strip_norm) {
                         gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
-                                                         b.gdp_wo.ht4.su, ht4_sc_.x_f16, T, dm.gdp_hv, dm.gdp_dv,
-                                                         dm.norm_eps, act, stream_);
+                                                         b.gdp_wo.ht4.su, rot_dst, T, dm.gdp_hv, dm.gdp_dv,
+                                                         dm.norm_eps, act, stream_, /*pack_out=*/use_packed_wo);
                     }
                 }
                 {

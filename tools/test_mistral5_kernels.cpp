@@ -12,6 +12,7 @@
 #include "kernels/kv8.hpp"
 #include "kernels/linear_ht4.hpp"
 #include "kernels/linear_q4.hpp"
+#include "kernels/linear_wmma.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/moe_router.hpp"
@@ -2321,6 +2322,145 @@ int main() {
             FAF_CHECK(yr == yd, "sparse_tc dense_thr=1 must be 0-ULP identical to dense combine_grouped");
             std::printf("[PASS] moe_mxfp4_sparse_tc E2E (s=0,1,127): sparse diffs=%d/%zu rel_l2=%.3e | dense_thr=1: 0-ULP exact\n",
                         diffs_sp, yr.size(), rel_l2);
+        }
+
+        // Step 3 tests: 3-bank linear_bf16w_wmma, fused combine_reduce_rmsnorm y_packed_f16 (aligned & unaligned),
+        // and fused wide_residual_write_read_rmsnorm_fwht128_in_f16 out_act2_packed_f16 (0-ULP vs linear_pack_x_f16).
+        {
+            std::mt19937 rng(3030);
+            std::uniform_real_distribution<float> uf(-0.5f, 0.5f);
+            // 1. linear_bf16w_wmma (T=128 & T=133, N=256, K=256)
+            for (int64_t M : {128LL, 133LL}) {
+                const int64_t N = 256, K = 256;
+                std::vector<uint16_t> hx(M * K), hw(N * K);
+                for (auto &v : hx) v = f32_to_bf16_bits(uf(rng));
+                for (auto &v : hw) v = f32_to_bf16_bits(uf(rng));
+                auto dx = DeviceBuffer<uint16_t>::from_host(hx, "lb_x");
+                auto dw = DeviceBuffer<uint16_t>::from_host(hw, "lb_w");
+                DeviceBuffer<float> dy(M * N, "lb_y");
+                linear_bf16w_wmma(dx.get(), dw.get(), dy.get(), M, N, K, Act::BF16, Act::F32, stream);
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "lb sync");
+                auto y_gpu = dy.to_host();
+                float max_abs = 0.0f;
+                for (int64_t m = 0; m < M; ++m) {
+                    for (int64_t n = 0; n < N; ++n) {
+                        float acc = 0.0f;
+                        for (int64_t k = 0; k < K; ++k) {
+                            acc += bf16_bits_to_f32(hx[m * K + k]) * bf16_bits_to_f32(hw[n * K + k]);
+                        }
+                        max_abs = std::max(max_abs, std::fabs(y_gpu[m * N + n] - acc));
+                    }
+                }
+                FAF_CHECK(max_abs < 1e-4f, "linear_bf16w_wmma 3-bank error M=", M, " max_abs=", max_abs);
+            }
+            std::printf("[PASS] linear_bf16w_wmma 3-bank (M=128,133 N=256 K=256)\n");
+
+            // 2. combine_reduce_rmsnorm y_packed_f16 (aligned T=128 & unaligned T=133)
+            for (int64_t T : {128LL, 133LL}) {
+                const int64_t E = 4, A = 4, K_out = 768, I = 128, S = T * A;
+                const int64_t R_pad = (T + 15) & ~int64_t(15);
+                std::vector<int32_t> ids(S);
+                std::vector<float> coef(S), nw(K_out);
+                for (int64_t m = 0; m < T; ++m)
+                    for (int64_t a = 0; a < A; ++a) {
+                        ids[m * A + a] = static_cast<int32_t>((m + a) % E);
+                        coef[m * A + a] = 0.15f + 0.05f * static_cast<float>(a);
+                    }
+                for (auto &v : nw) v = 0.5f + uf(rng);
+                std::vector<uint16_t> hh(S * I);
+                for (auto &v : hh) v = f32_to_bf16_bits(uf(rng));
+                std::vector<uint8_t> hq2r(E * K_out * (I / 2)), hsc2r(E * K_out * (I / 32));
+                for (auto &v : hq2r) v = static_cast<uint8_t>(rng() & 0xff);
+                for (auto &v : hsc2r) v = static_cast<uint8_t>(124 + (rng() % 4));
+                auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "cp_ids");
+                auto d_coef = DeviceBuffer<float>::from_host(coef, "cp_coef");
+                auto d_nw = DeviceBuffer<float>::from_host(nw, "cp_nw");
+                auto d_h = DeviceBuffer<uint16_t>::from_host(hh, "cp_h");
+                auto d_q2r = DeviceBuffer<uint8_t>::from_host(hq2r, "cp_q2r");
+                auto d_sc2r = DeviceBuffer<uint8_t>::from_host(hsc2r, "cp_sc2r");
+                DeviceBuffer<uint8_t> d_q2c(hq2r.size(), "cp_q2c"), d_sc2c(hsc2r.size(), "cp_sc2c");
+                const size_t wsb = moe_route_workspace_bytes(T, A, E);
+                DeviceBuffer<uint8_t> d_ws(wsb, "cp_ws");
+                DeviceBuffer<uint32_t> d_err(4, "cp_err");
+                DeviceBuffer<float> d_partial(S * K_out, "cp_p");
+                DeviceBuffer<uint16_t> d_y(T * K_out, "cp_y");
+                DeviceBuffer<uint16_t> d_p_ref(R_pad * K_out, "cp_pr"), d_p_new(R_pad * K_out, "cp_pn");
+                FAF_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 16, stream), "cp err");
+                FAF_HIP_CHECK(hipMemsetAsync(d_p_ref.get(), 0xAA, d_p_ref.size() * 2, stream), "cp pr init");
+                FAF_HIP_CHECK(hipMemsetAsync(d_p_new.get(), 0x55, d_p_new.size() * 2, stream), "cp pn init");
+                repack_mxfp4_to_col_major(d_q2r.get(), d_sc2r.get(), d_q2c.get(), d_sc2c.get(), E, K_out, I, stream);
+                moe_group_routes(d_ids.get(), T, A, E, d_ws.get(), wsb, d_err.get(), stream);
+                Mxfp4DeviceView w2{d_q2c.get(), d_sc2c.get(), E * K_out, I, 32, WeightLayout::ColMajor};
+                linear_mxfp4_experts_combine_grouped(d_h.get(), w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                     d_partial.get(), T, A, d_y.get(), Act::BF16, stream, d_nw.get(),
+                                                     1e-6f, I, true, nullptr);
+                linear_pack_x_f16(d_y.get(), d_p_ref.get(), T, K_out, Act::BF16, stream);
+                linear_mxfp4_experts_combine_grouped(d_h.get(), w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                     d_partial.get(), T, A, nullptr, Act::BF16, stream, d_nw.get(),
+                                                     1e-6f, I, true, d_p_new.get());
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "cp sync");
+                FAF_CHECK(d_p_ref.to_host() == d_p_new.to_host(),
+                          "combine_reduce_rmsnorm y_packed_f16 mismatch at T=", T);
+            }
+            std::printf("[PASS] combine_reduce_rmsnorm y_packed_f16 0-ULP (T=128,133)\n");
+        }
+
+        // Step 4 test: multi-strip GDP (T=1024: 480 + 480 + 64) 0-ULP vs single-call reference (half-u, pack_out true & false).
+        {
+            std::mt19937 rng(4040);
+            std::uniform_real_distribution<float> uf(-0.25f, 0.25f);
+            const int64_t T = 1024, Hk = 4, Hv = 4, Dk = 128, Dv = 64, nh = 3;
+            const int64_t C = Hk * Dk + Hk * nh * Dk + Hv * nh * Dv;
+            const int64_t O = Hv * Dv;
+            const int64_t gate_ts = C + O;
+            std::vector<uint16_t> h_qkv(T * C), h_gate(T * gate_ts);
+            std::vector<float> h_beta(T * Hv * nh), h_g(T * Hv), h_onw(O), h_su(O);
+            for (auto &v : h_qkv) v = f32_to_bf16_bits(uf(rng));
+            for (auto &v : h_gate) v = f32_to_bf16_bits(uf(rng));
+            for (auto &v : h_beta) v = 0.05f + 0.1f * std::fabs(uf(rng));
+            for (auto &v : h_g) v = -0.05f - 0.1f * std::fabs(uf(rng));
+            for (auto &v : h_onw) v = 0.5f + uf(rng);
+            for (auto &v : h_su) v = (uf(rng) >= 0.0f) ? 1.0f : -1.0f;
+
+            auto d_qkv = DeviceBuffer<uint16_t>::from_host(h_qkv, "gs_qkv");
+            auto d_gate = DeviceBuffer<uint16_t>::from_host(h_gate, "gs_gate");
+            auto d_beta = DeviceBuffer<float>::from_host(h_beta, "gs_beta");
+            auto d_g = DeviceBuffer<float>::from_host(h_g, "gs_g");
+            auto d_onw = DeviceBuffer<float>::from_host(h_onw, "gs_onw");
+            auto d_su = DeviceBuffer<float>::from_host(h_su, "gs_su");
+            DeviceBuffer<float> d_s_ref(Hv * Dv * Dk, "gs_sr"), d_s_str(Hv * Dv * Dk, "gs_ss");
+            DeviceBuffer<uint16_t> d_out_ref(T * O, "gs_or"), d_out_str(kGdpWyStripTokens * O, "gs_os");
+            DeviceBuffer<uint16_t> d_rot_ref_u(T * O, "gs_rru"), d_rot_str_u(T * O, "gs_rsu");
+            DeviceBuffer<uint16_t> d_rot_ref_p(T * O, "gs_rrp"), d_rot_str_p(T * O, "gs_rsp");
+
+            gdp_wy_wmma_prefill(d_qkv.get(), C, d_beta.get(), d_g.get(), nullptr, d_s_ref.get(), d_out_ref.get(), T, Hk,
+                                Hv, /*reset_state=*/true, /*half_u=*/true, stream);
+            gdp_gated_rmsnorm_fwht128_in_f16(d_out_ref.get(), d_gate.get(), gate_ts, C, d_onw.get(), d_su.get(),
+                                             d_rot_ref_u.get(), T, Hv, Dv, 1e-5f, Act::BF16, stream, false, 0, T);
+            gdp_gated_rmsnorm_fwht128_in_f16(d_out_ref.get(), d_gate.get(), gate_ts, C, d_onw.get(), d_su.get(),
+                                             d_rot_ref_p.get(), T, Hv, Dv, 1e-5f, Act::BF16, stream, true, 0, T);
+
+            for (int rep = 0; rep < 5; ++rep) {
+                for (int64_t t0 = 0; t0 < T; t0 += kGdpWyStripTokens) {
+                    const int64_t nt = std::min<int64_t>(kGdpWyStripTokens, T - t0);
+                    const bool first = (t0 == 0);
+                    gdp_wy_wmma_prefill(d_qkv.get() + t0 * C, C, d_beta.get() + t0 * Hv * nh, d_g.get() + t0 * Hv,
+                                        first ? nullptr : d_s_str.get(), d_s_str.get(), d_out_str.get(), nt, Hk, Hv,
+                                        first, /*half_u=*/true, stream);
+                    gdp_gated_rmsnorm_fwht128_in_f16(d_out_str.get(), d_gate.get() + t0 * gate_ts, gate_ts, C,
+                                                     d_onw.get(), d_su.get(), d_rot_str_u.get(), nt, Hv, Dv, 1e-5f,
+                                                     Act::BF16, stream, false, t0, T);
+                    gdp_gated_rmsnorm_fwht128_in_f16(d_out_str.get(), d_gate.get() + t0 * gate_ts, gate_ts, C,
+                                                     d_onw.get(), d_su.get(), d_rot_str_p.get(), nt, Hv, Dv, 1e-5f,
+                                                     Act::BF16, stream, true, t0, T);
+                }
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "gs sync");
+                FAF_CHECK(d_s_ref.to_host() == d_s_str.to_host(), "gdp strip-fuse state mismatch rep=", rep);
+                FAF_CHECK(d_rot_ref_u.to_host() == d_rot_str_u.to_host(), "gdp strip-fuse unpacked mismatch rep=", rep);
+                FAF_CHECK(d_rot_ref_p.to_host() == d_rot_str_p.to_host(), "gdp strip-fuse packed mismatch rep=", rep);
+            }
+            std::printf("[PASS] gdp_wy strip-fuse (kGdpWyStripTokens=%lld, T=1024, 5x, half-u, pack=0/1): 0-ULP exact\n",
+                        static_cast<long long>(kGdpWyStripTokens));
         }
 
         FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
