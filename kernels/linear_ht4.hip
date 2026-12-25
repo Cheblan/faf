@@ -646,7 +646,7 @@ ht4_pack_f16_kernel(const uint16_t *__restrict__ x, uint16_t *__restrict__ xp,
 
 template <typename OutT, bool FusedClampedRelu2Rot, bool Bf16Act, int SW_MODE, int SW_COLS, bool FullM,
           bool PackOut = false>
-__global__ void __launch_bounds__(128, 1)
+__global__ void __launch_bounds__(128, 2)
 linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__restrict__ wb,
                            const float *__restrict__ sv, OutT *__restrict__ y_out,
                            int64_t M, int64_t R_pad, int64_t N_full, int64_t n0_strip, int64_t Ns, int64_t K,
