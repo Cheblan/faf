@@ -1855,6 +1855,7 @@ void mxfp4_swz_128x128_bk64_kernel(const uint16_t *__restrict__ x, const uint8_t
             uint16_t *ob = static_cast<uint16_t *>(out);
             const int out_r = lane >> 1;
             const int out_c = (lane & 1) * 8;
+            const float inv_cs = 1.0f / clamp_scale;
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 if (r >= lrm) break;
@@ -1862,9 +1863,22 @@ void mxfp4_swz_128x128_bk64_kernel(const uint16_t *__restrict__ x, const uint8_t
                 for (int j = 0; j < 2; ++j) {
                     const int64_t gn = n0 + wn * 32 + j * 16 + out_c;
                     if (gn >= N) continue;
+                    uint32_t bad_mask = 0u;
 #pragma unroll
                     for (int v = 0; v < 8; ++v) {
-                        out_lds[wid][wmma_c_row(v)][col] = f32_to_bf16_bits(clamped_relu2_f32(acc[r][j][v], clamp_scale));
+                        bool ne = false;
+                        const uint16_t bv = clamped_relu2_bf16_fast_ex(acc[r][j][v], clamp_scale, inv_cs, ne);
+                        out_lds[wid][wmma_c_row(v)][col] = bv;
+                        if (ne) bad_mask |= (1u << v);
+                    }
+                    if (__builtin_expect(__any(bad_mask != 0u), 0)) {
+#pragma unroll 1
+                        for (int v = 0; v < 8; ++v) {
+                            if ((bad_mask >> v) & 1u) {
+                                out_lds[wid][wmma_c_row(v)][col] =
+                                    f32_to_bf16_bits(clamped_relu2_f32(acc[r][j][v], clamp_scale));
+                            }
+                        }
                     }
                     const int rm = wm * 64 + r * 16 + out_r;
                     if (rm < rows) {
