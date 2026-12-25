@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 132" width="880" height="132" role="img" aria-labelledby="title">
+  <title id="title">faf</title>
+  <defs>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="10" r="1" fill="#393448"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="#1D1B24" stop-opacity=".8"/>
+      <stop offset=".3" stop-color="#1D1B24" stop-opacity="0"/>
+      <stop offset=".7" stop-color="#1D1B24" stop-opacity="0"/>
+      <stop offset="1" stop-color="#1D1B24" stop-opacity=".8"/>
+    </linearGradient>
+    <g id="tracks" fill="none" stroke-width="3" stroke-linecap="round">
+      <path stroke="#D0BCFF" d="M0 26H162C202 26 198 58 238 58H330"/>
+      <path stroke="#4FD8D8" d="M0 66H330"/>
+      <path stroke="#FFBC70" d="M0 106H162C202 106 198 74 238 74H330"/>
+    </g>
+  </defs>
+  <rect width="880" height="132" rx="14" fill="#1D1B24"/>
+  <rect width="880" height="132" rx="14" fill="url(#dots)"/>
+  <use href="#tracks"/>
+  <use href="#tracks" transform="translate(880 132) rotate(180)"/>
+  <g fill="none" stroke-width="9" stroke-linecap="round">
+    <path stroke="#D0BCFF" d="M24 26h16m22 0h40m22 0h10M758 106h32m22 0h10m22 0h26"/>
+    <path stroke="#4FD8D8" d="M8 66h40m22 0h12m22 0h8m22 0h30M714 66h24m22 0h12m22 0h30m22 0h12"/>
+    <path stroke="#FFBC70" d="M12 106h12m22 0h26m22 0h44M744 26h12m22 0h44m22 0h12"/>
+  </g>
+  <rect width="880" height="132" rx="14" fill="url(#fade)"/>
+  <g fill="none" stroke="#FEF7FF" stroke-width="13" stroke-linecap="round">
+    <path d="M382 101V51Q382 29 404 29M370 58H399"/>
+    <circle cx="437" cy="80" r="22"/>
+    <path d="M459 58V101M489 101V51Q489 29 511 29M477 58H506"/>
+  </g>
+</svg>

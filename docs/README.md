@@ -1,0 +1,49 @@
+# faf documentation
+
+[Project overview](../README.md) · [Releases](https://github.com/Cheblan/faf/releases) · [Prebuilt weights](https://huggingface.co/collections/Cheblan/faf-quantizations)
+
+## Run a server
+
+| Task | Start here |
+|---|---|
+| Prepare a Strix Halo host | [GPU memory and ROCm](INSTALL.md#host-requirements) |
+| Install a release | [Interactive setup](INSTALL.md#install-a-release) · [Unattended install](INSTALL.md#installer-options) · [Updates](INSTALL.md#updates) |
+| Use another deployment method | [Containers](INSTALL.md#containers) · [Source build](INSTALL.md#build-from-source) |
+| Supply your own model files | [Download one pack](INSTALL.md#manual-downloads) · [Permissions and disk cache](DEPLOYMENT.md) |
+| Switch models and monitor requests | [Web UI](../webui/README.md) · [Logs](CONFIGURATION.md#221-log-lines) · [Troubleshooting](INSTALL.md#troubleshooting) |
+| Connect an agent | [OpenAI-compatible clients](CLIENTS.md#responses) · [Claude Code](CLIENTS.md#claude-code) · [opencode](CLIENTS.md#opencode) · [Vision](CLIENTS.md#vision-input) |
+
+## Choose a model
+
+Each link covers the model's tensor layout, quantization recipe and quality measurements. The [server profiles](../deploy/) use prebuilt `.faf` packs. The loader also accepts legacy `.strixw` packs.
+
+| Weights guide | Backend | Total / active | Layers | Routed experts | Pack |
+|---|---|---:|---:|---:|---|
+| [Qwen4-35B-A3B](WEIGHTS_QWEN4_35B_A3B.md) | `qwen4moe` | 35B / 3B | 40 | 256, top 8 | HT4 attention, Q5 experts, Q6 GDN |
+| [Mistral 5 Nano](WEIGHTS_MISTRAL5_NANO.md) | `mistral5` | 95.2B / 6.7B | 32 GDP + 8 DSA | 512, top 10 | Native MXFP4 experts, HT4 or Q8 body |
+| [Qwen 3.8 Flash Next](WEIGHTS_QWEN3.8_FLASH_NEXT.md) | `qwen4exp` | 125B / 6B | 48 | 512, top 10 | Q4 experts, Q6 attention, Q8 LM head |
+
+For custom Qwen checkpoints, see the FP64 ActOrder GPTQ scripts for [35B](../tools/quantize_qwen4moe_gptq.py) and [125B](../tools/quantize_qwen_gptq.py). The [tools build](INSTALL.md#build-from-source) provides `convert_qwen4moe`, `convert_qwen4exp`, `convert_mistral5` and `inspect_faf`.
+
+## Memory budget
+
+The Zen 5 CPU and RDNA 3.5 GPU share the same physical memory. With **four slots**, **Q8 KV** and **n-gram tables on NVMe**, the following budget estimates how much space remains for hot prompt snapshots. Values are in GiB. Run with `--log-level debug` to see the actual allocation on your host.
+
+| Allocation | Qwen4 35B | Mistral 5 Nano HT4 | Qwen 3.8 125B |
+|---|---:|---:|---:|
+| Weights and vision encoder | 24.9 | 53.5 | 66.3 |
+| Paged KV pool | 27.9 | 15.5 | 16.3 |
+| Prompt snapshots in RAM | 57.2 | 46.8 | 27.5 |
+| Checkpoints and deltas | 2.2 | 2.2 | 2.2 |
+| N-gram row cache | 2.5 | 0 | 3.0 |
+| Scratch and per-slot state | 5.3 | 2.0 | 4.7 |
+| OS headroom | 8.0 | 8.0 | 8.0 |
+| **Total** | **128** | **128** | **128** |
+
+`capacity` limits each slot. `total-capacity` limits the shared pool. For instance, the Qwen4 profile allows one slot to use 1,048,576 tokens from a 2,097,152-token pool. Raising `total-slots` from the default 4 up to 16 keeps the pool the same size. See [slot memory](CONFIGURATION.md#23-slot-memory--unified-memory-architecture-uma) and [prompt caching](CONFIGURATION.md#28-persistent-multi-tier-prompt-cache).
+
+## Tune and verify
+
+- [Configuration reference](CONFIGURATION.md) covers file precedence, scheduling, MTP, two-stage vocabulary heads, suffix drafting, sampling and LM-head LoRA.
+- [Benchmarks](BENCHMARKS.md) report solo decoding, concurrent slots, tool calls and mixed prefill/decode latency. [Raw data](benchmarks/) is grouped by release and profile.
+- [Contribution guidelines](../CONTRIBUTING.md) cover reproducibility, bit identity and hardware validation.
