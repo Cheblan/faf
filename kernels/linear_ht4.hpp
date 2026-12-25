@@ -60,9 +60,12 @@ inline uint16_t ht4_codebook_f16_bits_host(uint32_t state16) {
 struct Ht4Scratch {
     uint16_t *x_f16 = nullptr;
     float *y_f32 = nullptr;
-    int64_t x_cap = 0, y_cap = 0;
+    uint16_t *x_packed_f16 = nullptr;
+    uint16_t *w_exp_f16 = nullptr;
+    int64_t x_cap = 0, y_cap = 0, x_packed_cap = 0, w_exp_cap = 0;
     void ensure_x(int64_t n);  // hipMalloc a bigger plane when n > x_cap (the old one is freed)
     void ensure_y(int64_t n);
+    void ensure_prefill_ws(int64_t x_packed_elems, int64_t w_exp_elems);
     Ht4Scratch() = default;
     Ht4Scratch(const Ht4Scratch &) = delete;
     Ht4Scratch &operator=(const Ht4Scratch &) = delete;
@@ -86,12 +89,17 @@ void linear_ht4_raw_wmma(const uint16_t *x_rot_f16, const Ht4DeviceView &w, floa
 void linear_ht4(const void *x, const Ht4DeviceView &w, void *y, uint16_t *scratch_x_f16, float *scratch_y_f32,
                 int64_t M, Act act, hipStream_t stream);
 void linear_ht4(const void *x, const Ht4DeviceView &w, void *y, uint16_t *scratch_x_f16, float *scratch_y_f32,
-                int64_t M, Act act, Act out_act, hipStream_t stream);
+                int64_t M, Act act, Act out_act, hipStream_t stream, Ht4Scratch *sc = nullptr);
 
 // Pre-rotated input linear: consumes `x_rot_f16` (already H_128(x * su) in FP16) directly without running
 // fwht128_in_f16 again - lets multiple projections on the same rotated input (or fused SwiGLU outputs) share 1 FWHT.
 void linear_ht4_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, void *y, float *scratch_y_f32, int64_t M,
-                         Act out_act, hipStream_t stream);
+                         Act out_act, hipStream_t stream, Ht4Scratch *sc = nullptr);
+
+// Pre-rotated, pre-packed input linear: consumes `x_packed_f16` in [K/16, R_pad, 16] FP16 layout (M >= 512, M % 16 == 0).
+// Skips ht4_pack_f16_kernel and removes the K <= 6144 strip-expand gate.
+bool linear_ht4_from_packed_rot(const uint16_t *x_packed_f16, const Ht4DeviceView &w, void *y, int64_t M,
+                                Act out_act, hipStream_t stream, Ht4Scratch *sc = nullptr);
 
 // Fused gate_up + SwiGLU (+ optional input FWHT-128 for the downstream down projection):
 //   w.N = 2 * I (gate rows [0, I) then up rows [I, 2I)), I % 128 == 0.
@@ -107,8 +115,18 @@ void linear_ht4_swiglu_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &
 
 // Fused prefill (M > 16) HT4 linear + clamped_relu2 + downstream FWHT-128 -> F16 rotation:
 //   h_rot_f16 [M, N] = f16(H_128(clamped_relu2(x @ w^T) * down_su)).
-void linear_ht4_clamped_relu2_rot_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, const float *down_su,
-                                           void *h_rot_f16, int64_t M, float clamp_scale, Act act, hipStream_t stream);
+// When pack_out is true (and M >= 512, M % 16 == 0), attempts to emit [N/16, M, 16] directly for
+// linear_ht4_from_packed_rot; returns true iff the output was actually written packed.
+bool linear_ht4_clamped_relu2_rot_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, const float *down_su,
+                                           void *h_rot_f16, int64_t M, float clamp_scale, Act act, hipStream_t stream,
+                                           Ht4Scratch *sc = nullptr, bool pack_out = false);
+
+// Variant consuming pre-packed [K/16, M, 16] F16 input (skips ht4_pack_f16_kernel).
+// Returns true iff h_rot_f16 was written packed (when pack_out is true).
+bool linear_ht4_clamped_relu2_rot_from_packed_rot(const uint16_t *x_packed_f16, const Ht4DeviceView &w,
+                                                  const float *down_su, void *h_rot_f16, int64_t M, float clamp_scale,
+                                                  Act act, hipStream_t stream, Ht4Scratch *sc = nullptr,
+                                                  bool pack_out = false);
 
 // Verification helper: write all 65536 ht4_codebook_f16_bits values on device.
 void ht4_dump_codebook_f16(uint16_t *out65536, hipStream_t stream);

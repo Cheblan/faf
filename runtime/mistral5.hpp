@@ -419,6 +419,7 @@ private:
 
     // Shared scratch buffers
     kernels::Ht4Scratch ht4_sc_;
+    bool ht4_x_packed_ = false;
     DeviceBuffer<uint8_t> streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_;
     DeviceBuffer<uint8_t> gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_, gdp_normed_;
     DeviceBuffer<float> gdp_beta_, gdp_g_;
@@ -440,6 +441,7 @@ private:
     DeviceBuffer<uint32_t> moe_err_;
     DeviceBuffer<uint8_t> mtp_emb_batch_, mtp_h_batch_, mtp_cat_batch_;
     DeviceBuffer<uint16_t> x_packed_;
+    DeviceBuffer<uint16_t> expand_ws_;
     DeviceBuffer<float> logits_buf_;
     DeviceBuffer<int32_t> ids_dev_;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;

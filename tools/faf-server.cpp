@@ -484,7 +484,10 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     cfg.host = settings.text("host");
     cfg.port = (int)settings.integer("port");
     cfg.request_read_timeout_s = (int)settings.integer("request-read-timeout-s");
-    cfg.model_id = settings.text("model-id");
+    constexpr bool is_qwen4_moe = std::is_same_v<ModelT, Qwen4MoeModel>;
+    cfg.model_id = settings.setting("model-id").source == "default"
+                       ? (is_qwen4_moe ? "qwen4-35b-a3b" : "qwen3.8-flash-next")
+                       : settings.text("model-id");
     cfg.model_aliases = settings.text("model-aliases");
     cfg.api_key = settings.text("api-key");
     const int64_t slot_capacity = settings.integer("slot-capacity");
@@ -516,7 +519,11 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     precision.gdn = parse_gdn_precision(settings.text("gdn-precision"));  // an unknown value fails startup
     precision.attention = parse_attention_precision(settings.text("attention-precision"));
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));  // an unknown value fails startup
-    cfg.chat_template = parse_chat_template(settings.text("chat-template"));
+    if (settings.setting("chat-template").source == "default") {
+        cfg.chat_template = is_qwen4_moe ? ChatTemplate::Qwen4 : ChatTemplate::FlashNext;
+    } else {
+        cfg.chat_template = parse_chat_template(settings.text("chat-template"));
+    }
     const bool use_mtp = settings.on("mtp");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
     const bool lm_head_2stage = settings.on("lm-head-2stage");

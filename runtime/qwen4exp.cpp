@@ -729,6 +729,7 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
         const int64_t r_pad = (M + 15) & ~int64_t(15);
         const int64_t max_k = std::max({D.d, D.ple_e, D.gz, D.hq * D.hd, D.inter});
         x_packed_ = DeviceBuffer<uint16_t>((size_t)(r_pad * max_k), "packed activations");
+        if (M >= 512) expand_ws_ = DeviceBuffer<uint16_t>(12u * 1024u * 1024u, "expand weight strip");
     }
     if (const char *gm = std::getenv("FAF_GROUPED_MIN_T")) {
         grouped_min_t_ = std::max<int64_t>(2, std::atoi(gm));
@@ -2086,7 +2087,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         const size_t vsp = vprof_lin ? vprof.push(VerifyProfiler::kDenseLin) : 0;
         if (w.bits == 10) kernels::linear_qw(x, w, y, ht4_sc_, M, act, out_act, st);
         else if (wmma && M >= kWmmaMinTokens && st == stream_ && x_packed_.size())
-            kernels::linear_qw_wmma_packed(x, x_packed_.get(), w, y, M, act, out_act, st);
+            kernels::linear_qw_wmma_packed(x, x_packed_.get(), w, y, M, act, out_act, st,
+                                           expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
         else if (wmma && M >= kWmmaMinTokens) kernels::linear_qw_wmma(x, w, y, M, act, out_act, st);
         else kernels::linear_qw(x, w, y, M, act, out_act, st);
         if (vprof_lin) vprof.pop(vsp);
@@ -2517,7 +2519,9 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 (D.conv_c % 128 == 0) && (D.gstride % 8 == 0) && gdn_halo_.size() > 0) {
                 PrefillSpanGuard pg(prof, PrefillProfiler::kDenseLin);
                 const kernels::GdnPrepEpi epi{l.conv_w, reinterpret_cast<uint16_t *>(qkv_.get()),
-                                              reinterpret_cast<uint16_t *>(gdn_halo_.get()), D.conv_c};
+                                              reinterpret_cast<uint16_t *>(gdn_halo_.get()), D.conv_c,
+                                              x_packed_.get(), expand_ws_.get(),
+                                              expand_ws_.size() * sizeof(uint16_t)};
                 switch (l.in_proj.bits) {
                     case 4: did_gdn_prep = kernels::try_linear_q4_wmma_gdn_prep(u_.get(), l.in_proj.q4, gp, T, epi, stream_); break;
                     case 5: did_gdn_prep = kernels::try_linear_q5_wmma_gdn_prep(u_.get(), l.in_proj.q5, gp, T, epi, stream_); break;

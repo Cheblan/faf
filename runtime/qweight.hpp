@@ -214,7 +214,7 @@ inline void linear_qw(const void *x, const QWeightView &w, void *y, kernels::Ht4
     if (w.bits != 10) return linear_qw(x, w, y, M, act, out_act, stream);
     sc.ensure_x(M * w.ht4.K);
     if (M <= 64) sc.ensure_y(M * w.ht4.N);
-    kernels::linear_ht4(x, w.ht4, y, sc.x_f16, M <= 64 ? sc.y_f32 : nullptr, M, act, out_act, stream);
+    kernels::linear_ht4(x, w.ht4, y, sc.x_f16, M <= 64 ? sc.y_f32 : nullptr, M, act, out_act, stream, &sc);
 }
 // The same on the matrix units (kernels/linear_wmma: BF16 inputs, a lower-precision path behind a switch).
 inline void linear_qw_wmma(const void *x, const QWeightView &w, void *y, int64_t M, Act act, Act out_act,
@@ -228,25 +228,28 @@ inline void linear_qw_wmma(const void *x, const QWeightView &w, void *y, int64_t
     }
 }
 inline void linear_qw_wmma_packed(const void *x, uint16_t *x_packed, const QWeightView &w, void *y, int64_t M, Act act,
-                                  Act out_act, hipStream_t stream) {
+                                  Act out_act, hipStream_t stream,
+                                  uint16_t *expand_ws = nullptr, size_t expand_ws_bytes = 0) {
     const int64_t N = w.N();
     const int64_t K = w.K();
     const int64_t G = (w.bits == 4) ? w.q4.G : (w.bits == 5 ? w.q5.G : (w.bits == 6 ? w.q6.G : w.q8.G));
-    // pack_x costs O(M*K) while packed_rm GEMM gain scales as O(M*N*K).
-    // Only dispatch packed_rm for Q5/Q6 G=32 where old falls back to BMT=64 and N >= 4096 amortizes pack_x.
-    // Q4 (including wide gdn_in N=16480 on qwen4exp) is faster on linear_qw_wmma (especially on non-aligned M tails).
-    const bool prefer_packed = x_packed != nullptr && M >= 128 &&
-                               (w.bits == 5 || w.bits == 6) && G == 32 && N >= 4096;
-    if (!prefer_packed) {
+    // With expand_ws (MALL-resident strip-expand-to-FP16 + 4x4 reg WMMA), all Q4/Q5/Q6/Q8 shapes at M >= 512
+    // hit ~42-45 TF/s (vs ~32-37 TF/s on packed_rm / LDS linear_qw_wmma). Without it, keep the legacy gate.
+    const bool use_expand = expand_ws != nullptr && expand_ws_bytes >= (size_t)(128 * K) * 2 &&
+                            M >= 512 && N >= 128 && K >= 128 && (K % 64) == 0 &&
+                            (out_act == Act::BF16 || out_act == Act::F32);
+    const bool prefer_packed = use_expand || (x_packed != nullptr && M >= 128 &&
+                                              (w.bits == 5 || w.bits == 6) && G == 32 && N >= 4096);
+    if (!prefer_packed || x_packed == nullptr) {
         linear_qw_wmma(x, w, y, M, act, out_act, stream);
         return;
     }
     kernels::linear_pack_x_f16(x, x_packed, M, K, act, stream);
     switch (w.bits) {
-        case 4: linear_q4_wmma_packed(x_packed, w.q4, y, M, out_act, stream); return;
-        case 5: linear_q5_wmma_packed(x_packed, w.q5, y, M, out_act, stream); return;
-        case 6: linear_q6_wmma_packed(x_packed, w.q6, y, M, out_act, stream); return;
-        case 8: linear_q8_wmma_packed(x_packed, w.q8, y, M, out_act, stream); return;
+        case 4: linear_q4_wmma_packed(x_packed, w.q4, y, M, out_act, stream, expand_ws, expand_ws_bytes); return;
+        case 5: linear_q5_wmma_packed(x_packed, w.q5, y, M, out_act, stream, expand_ws, expand_ws_bytes); return;
+        case 6: linear_q6_wmma_packed(x_packed, w.q6, y, M, out_act, stream, expand_ws, expand_ws_bytes); return;
+        case 8: linear_q8_wmma_packed(x_packed, w.q8, y, M, out_act, stream, expand_ws, expand_ws_bytes); return;
         default: FAF_FAIL("linear_qw_wmma_packed: weight has ", w.bits, " bits, expected 4, 5, 6 or 8");
     }
 }

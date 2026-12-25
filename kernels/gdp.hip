@@ -774,7 +774,7 @@ void gdp_gated_rmsnorm_kernel(const T *__restrict__ out_in, const T *__restrict_
     store(y_out, o_base + d1, z1 * inv * o_norm_w[h * Dv + d1]);
 }
 
-template <typename T>
+template <typename T, bool PackOut = false>
 __launch_bounds__(32) FAF_CUMODE __global__
 void gdp_gated_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ out_in, const T *__restrict__ gate, int64_t gate_ts,
                                              int64_t gate_col, const float *__restrict__ o_norm_w,
@@ -823,7 +823,12 @@ void gdp_gated_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ out_in, const
         (static_cast<uint64_t>(fwht_f32_to_f16(v[1] * kInvSqrt128)) << 16) |
         (static_cast<uint64_t>(fwht_f32_to_f16(v[2] * kInvSqrt128)) << 32) |
         (static_cast<uint64_t>(fwht_f32_to_f16(v[3] * kInvSqrt128)) << 48);
-    *reinterpret_cast<uint64_t *>(out_rot_f16 + t * (Hv * 64) + d_full) = packed;
+    if constexpr (PackOut) {
+        const int64_t kb = d_full >> 4;
+        *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * T_len + t) * 16 + (d_full & 15)) = packed;
+    } else {
+        *reinterpret_cast<uint64_t *>(out_rot_f16 + t * (Hv * 64) + d_full) = packed;
+    }
 }
 
 __device__ __forceinline__ float gdp_xor16(float x) {
@@ -1755,18 +1760,32 @@ void gdp_gated_rmsnorm(const void *out_in, const void *gate, int64_t gate_ts, in
 
 void gdp_gated_rmsnorm_fwht128_in_f16(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col,
                                       const float *o_norm_w, const float *wo_su, uint16_t *out_rot_f16, int64_t T,
-                                      int64_t Hv, int64_t Dv, float eps, Act act, hipStream_t stream) {
+                                      int64_t Hv, int64_t Dv, float eps, Act act, hipStream_t stream,
+                                      bool pack_out) {
     if (T <= 0) return;
     FAF_CHECK(Dv == 64 && (Hv % 2) == 0, "gdp_gated_rmsnorm_fwht128_in_f16: expected Dv=64, even Hv");
+    const bool do_pack = pack_out && ((T & 15) == 0);
     const dim3 grid(static_cast<unsigned>(Hv / 2), static_cast<unsigned>(T));
     if (act == Act::BF16) {
-        hipLaunchKernelGGL(gdp_gated_rmsnorm_fwht128_in_f16_kernel<uint16_t>, grid, dim3(32), 0, stream,
-                           static_cast<const uint16_t *>(out_in), static_cast<const uint16_t *>(gate), gate_ts,
-                           gate_col, o_norm_w, wo_su, out_rot_f16, T, Hv, eps);
+        if (do_pack) {
+            hipLaunchKernelGGL((gdp_gated_rmsnorm_fwht128_in_f16_kernel<uint16_t, true>), grid, dim3(32), 0, stream,
+                               static_cast<const uint16_t *>(out_in), static_cast<const uint16_t *>(gate), gate_ts,
+                               gate_col, o_norm_w, wo_su, out_rot_f16, T, Hv, eps);
+        } else {
+            hipLaunchKernelGGL((gdp_gated_rmsnorm_fwht128_in_f16_kernel<uint16_t, false>), grid, dim3(32), 0, stream,
+                               static_cast<const uint16_t *>(out_in), static_cast<const uint16_t *>(gate), gate_ts,
+                               gate_col, o_norm_w, wo_su, out_rot_f16, T, Hv, eps);
+        }
     } else {
-        hipLaunchKernelGGL(gdp_gated_rmsnorm_fwht128_in_f16_kernel<float>, grid, dim3(32), 0, stream,
-                           static_cast<const float *>(out_in), static_cast<const float *>(gate), gate_ts, gate_col,
-                           o_norm_w, wo_su, out_rot_f16, T, Hv, eps);
+        if (do_pack) {
+            hipLaunchKernelGGL((gdp_gated_rmsnorm_fwht128_in_f16_kernel<float, true>), grid, dim3(32), 0, stream,
+                               static_cast<const float *>(out_in), static_cast<const float *>(gate), gate_ts, gate_col,
+                               o_norm_w, wo_su, out_rot_f16, T, Hv, eps);
+        } else {
+            hipLaunchKernelGGL((gdp_gated_rmsnorm_fwht128_in_f16_kernel<float, false>), grid, dim3(32), 0, stream,
+                               static_cast<const float *>(out_in), static_cast<const float *>(gate), gate_ts, gate_col,
+                               o_norm_w, wo_su, out_rot_f16, T, Hv, eps);
+        }
     }
     FAF_HIP_CHECK(hipGetLastError(), "gdp fused norm_rot launch");
 }
