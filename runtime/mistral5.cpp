@@ -390,8 +390,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
     const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // = 0 disables; see run_block
     overlap_launches_ = (overlap_env == nullptr || std::strcmp(overlap_env, "0") != 0);
-    const char *prefill_overlap_env = std::getenv("FAF_M5_PREFILL_OVERLAP");  // see RoutedFork
-    if (prefill_overlap_env != nullptr && std::strcmp(prefill_overlap_env, "1") == 0) {
+    const char *prefill_overlap_env = std::getenv("FAF_M5_PREFILL_OVERLAP");  // = 0 disables; see RoutedFork
+    if (prefill_overlap_env == nullptr || std::strcmp(prefill_overlap_env, "0") != 0) {
         FAF_HIP_CHECK(hipStreamCreateWithFlags(&routed_stream_, hipStreamNonBlocking), "Mistral5Session routed_stream");
         FAF_HIP_CHECK(hipEventCreateWithFlags(&routed_start_ev_, hipEventDisableTiming), "Mistral5Session routed_start");
         FAF_HIP_CHECK(hipEventCreateWithFlags(&routed_done_ev_, hipEventDisableTiming), "Mistral5Session routed_done");
