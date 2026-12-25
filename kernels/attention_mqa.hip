@@ -993,7 +993,7 @@ template <bool kStaged>
 __launch_bounds__(256) __global__
 void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View kv,
                                         const int32_t *__restrict__ topk_idx, uint16_t *__restrict__ out,
-                                        int64_t T_len, int64_t pos0, int64_t topk, float scale) {
+                                        int64_t T_len, int64_t pos0, int64_t topk, float scale, int64_t q_ts) {
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
     const int tid = threadIdx.x;   // 0..255
@@ -1024,7 +1024,7 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
         const int idx = tid + i * 256;
         const int r = idx >> 5;
         const int c = (idx & 31) << 3;
-        *reinterpret_cast<uint4 *>(&s_Q[r][c]) = *reinterpret_cast<const uint4 *>(q + (t * Hq + r) * D + c);
+        *reinterpret_cast<uint4 *>(&s_Q[r][c]) = *reinterpret_cast<const uint4 *>(q + t * q_ts + r * D + c);
     }
     if (tid < Hq) {
         s_m[tid] = -FLT_MAX;
@@ -1262,22 +1262,26 @@ void split_dsa_q_kv8_kernel(const T *__restrict__ qkv, T *__restrict__ q_out, T 
 
 void dsa_mqa_attention_kv8(const void *q, const Kv8View &kv, const int32_t *topk_idx, void *out, int64_t T,
                            int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
-                           hipStream_t stream, float *split_ws, AttnPrecision precision) {
+                           hipStream_t stream, float *split_ws, AttnPrecision precision, int64_t q_ts) {
     if (T <= 0) return;
+    if (q_ts == 0) q_ts = Hq * D;
     FAF_CHECK(D == 256, "dsa_mqa_attention_kv8: expected D=256, got ", D);
     FAF_CHECK(kv.W == D, "dsa_mqa_attention_kv8: expected kv.W=", D, ", got ", kv.W);
-    if (act == Act::BF16 && Hq == 16 && D == 256 && T >= 32) {
+    const bool wmma = (act == Act::BF16 && Hq == 16 && D == 256 && T >= 32);
+    FAF_CHECK(q_ts == Hq * D || (wmma && precision == AttnPrecision::Fast),
+                "dsa_mqa_attention_kv8: row stride of q needs the Fast prefill kernel");
+    if (wmma) {
         const bool staged = (kv.staged_k != nullptr && kv.staged_v != nullptr &&
                              kv.staged_rows >= kv8_exact_from(pos0 + T - 1));
         if (precision == AttnPrecision::Fast) {
             if (staged) {
                 hipLaunchKernelGGL(dsa_mqa_prefill_wmma_kv8_v2_kernel<true>, dim3(static_cast<unsigned>(T)), dim3(256), 0,
                                    stream, static_cast<const uint16_t *>(q), kv, topk_idx, static_cast<uint16_t *>(out),
-                                   T, pos0, topk, scale);
+                                   T, pos0, topk, scale, q_ts);
             } else {
                 hipLaunchKernelGGL(dsa_mqa_prefill_wmma_kv8_v2_kernel<false>, dim3(static_cast<unsigned>(T)), dim3(256), 0,
                                    stream, static_cast<const uint16_t *>(q), kv, topk_idx, static_cast<uint16_t *>(out),
-                                   T, pos0, topk, scale);
+                                   T, pos0, topk, scale, q_ts);
             }
         } else if (staged) {
             hipLaunchKernelGGL(dsa_mqa_prefill_wmma_kv8_kernel<true>, dim3(static_cast<unsigned>(T)), dim3(64), 0,

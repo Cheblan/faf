@@ -1139,11 +1139,14 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     const size_t off = static_cast<size_t>(run.first) * elem_bytes_;
     auto *qkv = dsa_qkv_.get() + off * (q_dim + 2 * kv_dim);
     // A single-row segment already has contiguous Q, even inside a packed batch.
+    // The Fast KV8 prefill kernel takes the row stride of the merged projection.
     // The attention read precedes reuse of dsa_qkv_ on the same stream.
-    const bool direct_q = T == 1;
+    const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
+    const bool strided_q = use_kv8 && T > 32 && act == Act::BF16 && attn_precision_ == AttnPrecision::Fast &&
+                           dm.n_heads == 16 && dm.head_dim == 256;
+    const bool direct_q = T == 1 || strided_q;
     auto *q = direct_q ? qkv : dsa_q_.get() + off * q_dim;
     auto *ao = dsa_ao_.get() + off * q_dim;
-    const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
     uint8_t *k_idx_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_bk_base(dsa_layer_idx) : kv_pool_->mtp_bk_base();
     const int32_t *bt = st.dev_block_table.get();
     const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
@@ -1241,10 +1244,11 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         }
         {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kFlashAttn);
-            if (!dsa_tiled_ || !dsa_mqa_attention_kv8_tiled(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
-                                                            dm.dsa_topk, attn_scale, act, stream_, sws)) {
-                dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
-                                      attn_scale, act, stream_, sws, attn_precision_);
+            if (!dsa_tiled_ || strided_q ||
+                !dsa_mqa_attention_kv8_tiled(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
+                                             attn_scale, act, stream_, sws)) {
+                dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk, attn_scale,
+                                      act, stream_, sws, attn_precision_, strided_q ? q_dim + 2 * kv_dim : 0);
             }
         }
         if (!save_verify) {
