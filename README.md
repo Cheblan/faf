@@ -28,26 +28,26 @@ faf natively supports three production hybrid MoE models on AMD Strix Halo:
 
 ## Performance Summary
 
-*Bare-metal Arch Linux / AMD Strix Halo (`gfx1151`, 128 GB LPDDR5X-8533) with `prompt-cache = off`, `kv-cache = q8`, `chunk = 8192`, `chunk-shared = 512`, `prefill-yield = 4`, `suffix-draft = on`, `draft-head-2stage = on`, `lm-head-2stage = on` (v3 `R = 1024` + adaptive guard), and `mtp-vocab-filter = en`. All rows are freshly measured **`2.2.0`** raw JSONs in [`docs/benchmarks/2.2.0/`](docs/benchmarks/2.2.0/) (**35/35** files across all 5 configs). Historical tables and methodology are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/WEIGHTS_MISTRAL5_NANO.md](docs/WEIGHTS_MISTRAL5_NANO.md).*
+*Bare-metal Arch Linux / AMD Strix Halo (`gfx1151`, 128 GB LPDDR5X-8533) at `0439c0d` with `prompt-cache = off`, `kv-cache = q8`, `chunk = 8192`, `chunk-shared = 512`, `prefill-yield = 4`, `suffix-draft = on`, `draft-head-2stage = on`, `lm-head-2stage = on` (SPCA v3 `R = 1024` + recalibrated adaptive guard), and `mtp-vocab-filter = en`. All rows are freshly measured **`2.3.0`** raw JSONs in [`docs/benchmarks/2.3.0/`](docs/benchmarks/2.3.0/) (**35/35** files across all 5 configs). Historical tables and methodology are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/WEIGHTS_MISTRAL5_NANO.md](docs/WEIGHTS_MISTRAL5_NANO.md).*
 
 | Metric | Qwen4-35B-A3B (`ngram-in-ram = on`) | Thinking-Cap Qwen 3.8 FN (`ngram-in-ram = off`) | Mistral 5 Nano `speedy-ht4` |
 |---|---|---|---|
-| **Multi-Agent Decode (16 slots, `T = 0.6`)** | **257.01 tok/s** agg (**307.25** sum) | **191.57 tok/s** agg (**234.99** sum) | **212.59 tok/s** agg (**268.99** sum) |
-| **Multi-Agent Decode (8 slots, `T = 0.6`)** | **202.87 tok/s** agg (**229.29** sum) | **138.48 tok/s** agg (**164.50** sum) | **165.12 tok/s** agg (**206.65** sum) |
-| **Multi-Agent Decode (4 slots, `T = 0.6`)** | **166.67 tok/s** agg (**187.93** sum) | **111.29 tok/s** agg (**130.00** sum) | **130.28 tok/s** agg (**174.97** sum) |
-| **Multi-Agent Decode (2 slots, `T = 0.6`)** | **143.70 tok/s** agg (**156.71** sum) | **91.39 tok/s** agg (**103.19** sum) | **111.38 tok/s** agg (**126.25** sum) |
-| **Solo Decode (`T = 0.0`, EN Mean)** | **136.33 tok/s** (up to **154.5** on P2) | **89.82 tok/s** (up to **110.0** on P2) | **94.03 tok/s** (up to **106.4** on P1) |
-| **Agentic `E1..E11` (`srv_tok_s`, `suffix = on`)** | **182.21 tok/s** (+2.4% vs `off`) | **117.70 tok/s** (+1.3% vs `off`) | **116.60 tok/s** (+8.9% vs `off`) |
-| **Prefill Warm RAM (`16k / 32k / 128k`)** | **3,653.8 / 3,614.1 / 3,426.0 tok/s** | **1,941.3 / 1,928.5 / 1,870.5 tok/s** | **2,136.2 / 2,104.9 / 1,948.0 tok/s** |
-| **Prefill Cold `4k`** | **3,573.2 tok/s** *(vs `2,615.1` SSD)* | **1,391.7 tok/s** *(warm `1,760.2`)* | **2,127.7 tok/s** |
-| **Mixed Concurrency (`3D + 1P`, `512/4`)** | **28.11 tok/s**/slot · **1,170.3 tok/s** prefill | **17.54 tok/s**/slot · **676.8 tok/s** prefill | **16.31 tok/s**/slot · **947.6 tok/s** prefill |
+| **Multi-Agent Decode (16 slots, `T = 0.6`)** | **396.60 tok/s** agg (**482.28** sum) | **225.35 tok/s** agg (**286.73** sum) | **282.09 tok/s** agg (**358.07** sum) |
+| **Multi-Agent Decode (8 slots, `T = 0.6`)** | **266.84 tok/s** agg (**321.83** sum) | **155.34 tok/s** agg (**191.78** sum) | **203.63 tok/s** agg (**270.04** sum) |
+| **Multi-Agent Decode (4 slots, `T = 0.6`)** | **207.82 tok/s** agg (**238.85** sum) | **122.95 tok/s** agg (**148.59** sum) | **181.70 tok/s** agg (**222.55** sum) |
+| **Multi-Agent Decode (2 slots, `T = 0.6`)** | **160.03 tok/s** agg (**215.44** sum) | **106.22 tok/s** agg (**117.74** sum) | **138.94 tok/s** agg (**157.39** sum) |
+| **Solo Decode (`T = 0.0`, EN Mean)** | **134.57 tok/s** (up to **160.2** on P2) | **90.11 tok/s** (up to **110.0** on P2) | **107.20 tok/s** (up to **119.8** on P1) |
+| **Agentic `E1..E11` (`srv_tok_s`, `suffix = on`)** | **184.09 tok/s** (+1.9% vs `off`) | **118.75 tok/s** (+2.0% vs `off`) | **139.64 tok/s** (+9.2% vs `off`) |
+| **Prefill Warm RAM (`16k / 32k / 128k`)** | **3,948.7 / 3,894.5 / 3,691.7 tok/s** | **2,032.9 / 2,023.5 / 1,970.0 tok/s** | **2,632.0 / 2,618.1 / 2,465.5 tok/s** |
+| **Prefill Cold `4k`** | **3,998.6 tok/s** *(vs `2,818.4` SSD)* | **1,634.0 tok/s** *(warm `1,837.2`)* | **2,598.3 tok/s** |
+| **Mixed Concurrency (`3D + 1P`, `512/4`)** | **34.88 tok/s**/slot · **1,410.7 tok/s** prefill | **20.17 tok/s**/slot · **746.7 tok/s** prefill | **19.25 tok/s**/slot · **1,119.1 tok/s** prefill |
 | **Solo Bit-Identity & Parity (`T = 0.0`)** | **6/6** solo · **11/11** `suffix off == on` | **6/6** solo · **11/11** `suffix off == on` | **6/6** solo · **11/11** `suffix off == on` |
 
 *Notes:*
 - *Every single config (5/5) passed **100.000% dynamic SHA-256 determinism** across all 5 greedy solo trials (`30/30`), **100.000% `suffix-draft = off == on`** across all 11 agentic cases (`55/55`), and **68/68** `bare (AR) == MTP-7 == suffix-draft` verified across all 4 distinct weights.*
-- *With `ngram-in-ram = off` ([`qwen4-35b-a3b-ssd/`](docs/benchmarks/2.2.0/qwen4-35b-a3b-ssd/)): `133.90 tok/s` solo, `181.84 tok/s` agentic, `3,168.2 / 3,644.7 / 3,607.0 / 3,425.9 tok/s` warm (`4k / 16k / 32k / 128k`), `263.56` agg (`304.01` sum) at `C = 16`, `30.04 tok/s/slot` on `3D + 1P`.*
-- *On Mistral 5 Nano, `weights_near_native.faf` is fully benchmarked in [`docs/benchmarks/2.2.0/mistral5-nano-near-native/`](docs/benchmarks/2.2.0/mistral5-nano-near-native/) (`74.78 tok/s` solo / `99.80 tok/s` agentic / `2,129.3 / 2,105.1 / 1,953.4 tok/s` warm prefill at `16k / 32k / 128k` / `161.08` agg (`197.92` sum) at `C = 16` / `15.51 tok/s/slot` on `3D + 1P`).*
-- *Sampling `lm-head-2stage` v3 guard telemetry (`T = 0.0` is `0.00%` everywhere; under `T = 0.6`): Qwen 4 `top_k = 20` fires `22.9%` (`ram`) / `30.1%` (`ssd` partial window) fallback, Qwen 3.8 `top_k = 20` fires `12.9%`, and Mistral 5 `top_k = 0, min_p = 0.005` fires `4.7–4.9%`. That conservative `kGuardCSigma = 6.2` accounts for the `T = 0.6` Qwen 4 `C = 1..4` delta vs `2.0.0` (before `top_k = 20` coverage checks existed) and is targeted for dynamic held-out `(m0, kappa)` calibration in `2.2.1`.*
+- *With `ngram-in-ram = off` ([`qwen4-35b-a3b-ssd/`](docs/benchmarks/2.3.0/qwen4-35b-a3b-ssd/)): `134.64 tok/s` solo, `184.21 tok/s` agentic, `3,575.5 / 3,940.7 / 3,885.1 / 3,689.3 tok/s` warm (`4k / 16k / 32k / 128k`), `395.48` agg (`473.88` sum) at `C = 16`, `33.24 tok/s/slot` · `1,399.8 tok/s` prefill on `3D + 1P`.*
+- *On Mistral 5 Nano, `weights_near_native.faf` is fully benchmarked in [`docs/benchmarks/2.3.0/mistral5-nano-near-native/`](docs/benchmarks/2.3.0/mistral5-nano-near-native/) (`79.52 tok/s` solo / `110.32 tok/s` agentic / `2,599.6 / 2,579.3 / 2,424.3 tok/s` warm prefill at `16k / 32k / 128k` / `198.19` agg (`245.37` sum) at `C = 16` / `17.15 tok/s/slot` on `3D + 1P`).*
+- *Sampling `lm-head-2stage` v3 guard telemetry (after recalibration in `#22`): greedy `T = 0.0` (`sfxoff + bare`) fires **`0.00%`** (`2 / 127,886` rows); sampled `T = 0.6` (`sfxon`) dropped from `22.9%` / `12.9%` / `4.9%` in `2.2.0` down to **`0.01%`** (`10 / 115,931`) on Qwen 4 `ram`, **`0.01%`** (`14 / 115,169`) on Qwen 4 `ssd`, **`0.00%`** (`3 / 115,421`) on Qwen 3.8, **`0.03%`** (`27 / 104,314`) on Mistral 5 `speedy-ht4`, and **`0.02%`** (`23 / 111,112`) on Mistral 5 `near-native`.*
 
 ---
 
