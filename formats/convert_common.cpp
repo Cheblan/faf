@@ -418,22 +418,36 @@ std::map<std::string, QFmt> parse_layout(const std::string &spec, bool ht4_allow
             FAF_CHECK(q4_group_size_supported(q.G), "convert --layout: group size ", q.G, " in '", part,
                         "' unsupported (32, 64 or 128)");
         }
+        if (cls == "default") {
+            FAF_CHECK(!q.ht4, "convert --layout: default=ht4 unsupported - HT4 kernels cover the dense projections "
+                      "(gdn_in gdn_out attn_qkv attn_o sh_gu sh_down)",
+                      ht4_allows_experts ? " and the routed experts (exp_gu exp_down)" : "");
+            def = q;
+            continue;
+        }
+        std::string base_cls = cls;
+        if (cls.size() >= 3 && cls[0] == 'L' && cls[1] >= '0' && cls[1] <= '9') {
+            const size_t dot = cls.find('.');
+            FAF_CHECK(dot != std::string::npos && dot > 1, "convert --layout: invalid layer override '", cls,
+                      "' (expected L<idx>.<class>)");
+            for (size_t k = 1; k < dot; ++k)
+                FAF_CHECK(cls[k] >= '0' && cls[k] <= '9', "convert --layout: invalid layer index in '", cls, "'");
+            base_cls = cls.substr(dot + 1);
+            FAF_CHECK(base_cls != "embed" && base_cls != "lm_head" && base_cls != "mtp_fc",
+                      "convert --layout: layer override '", cls, "' only applies to decoder layers");
+        }
+        FAF_CHECK(std::find_if(std::begin(kLayoutClasses), std::end(kLayoutClasses),
+                                 [&](const char *c) { return base_cls == c; }) != std::end(kLayoutClasses),
+                    "convert --layout: unknown class '", cls, "' (router stays BF16; classes: exp_gu exp_down sh_gu ",
+                    "sh_down gdn_in gdn_out attn_qkv attn_o hc_down hc_up ple_kv lm_head mtp_fc embed; optional L<idx>.<class>)");
         if (q.ht4) {
-            const bool ok_cls = cls == "gdn_in" || cls == "gdn_out" || cls == "attn_qkv" || cls == "attn_o" ||
-                                cls == "sh_gu" || cls == "sh_down" ||
-                                (ht4_allows_experts && (cls == "exp_gu" || cls == "exp_down"));
+            const bool ok_cls = base_cls == "gdn_in" || base_cls == "gdn_out" || base_cls == "attn_qkv" ||
+                                base_cls == "attn_o" || base_cls == "sh_gu" || base_cls == "sh_down" ||
+                                (ht4_allows_experts && (base_cls == "exp_gu" || base_cls == "exp_down"));
             FAF_CHECK(ok_cls, "convert --layout: ", cls, "=ht4 unsupported - HT4 kernels cover the dense projections "
                         "(gdn_in gdn_out attn_qkv attn_o sh_gu sh_down)",
                         ht4_allows_experts ? " and the routed experts (exp_gu exp_down)" : "");
         }
-        if (cls == "default") {
-            def = q;
-            continue;
-        }
-        FAF_CHECK(std::find_if(std::begin(kLayoutClasses), std::end(kLayoutClasses),
-                                 [&](const char *c) { return cls == c; }) != std::end(kLayoutClasses),
-                    "convert --layout: unknown class '", cls, "' (router stays BF16; classes: exp_gu exp_down sh_gu ",
-                    "sh_down gdn_in gdn_out attn_qkv attn_o hc_down hc_up ple_kv lm_head mtp_fc embed)");
         FAF_CHECK(by.emplace(cls, q).second, "convert --layout: class '", cls, "' given twice");
     }
     FAF_CHECK(def.has_value(), "convert --layout '", spec, "' has no default=");
@@ -444,23 +458,33 @@ std::map<std::string, QFmt> parse_layout(const std::string &spec, bool ht4_allow
             by.emplace(c, *def);
         }
     }
-    for (const char *c : {"exp_gu", "exp_down"})
-        FAF_CHECK(by[c].bits == 4 || (by[c].bits == 5 && by[c].G >= 32) || by[c].bits == 8, "convert --layout: ",
-                    c, "=", by[c].str(),
-                    " - the experts gather/combine kernels take Q4, Q5 or Q8; Q6 is available for the dense classes ",
-                    "(and Q8 also for the HC mixes)");
-    for (const char *c : {"hc_down", "hc_up"})
-        FAF_CHECK(by[c].bits != 6 && by[c].bits != 5, "convert --layout: ", c, "=", by[c].str(),
-                    " - no Q5 / Q6 kernel for the HC mixes yet (Q5 / Q6 are available for the dense projections: ",
-                    "gdn_in gdn_out attn_qkv attn_o sh_gu sh_down ple_kv lm_head mtp_fc)");
-    FAF_CHECK(by["embed"].bits == 16 || by["embed"].bits == 8,
-                "convert --layout: embed=", by["embed"].str(), " unsupported (expected bf16 or q8g<32|64|128>)");
+    auto check_fmt = [](const std::string &key, const std::string &base_cls, const QFmt &q) {
+        if (base_cls == "exp_gu" || base_cls == "exp_down")
+            FAF_CHECK(q.bits == 4 || (q.bits == 5 && q.G >= 32) || q.bits == 8, "convert --layout: ", key, "=",
+                      q.str(), " - the experts gather/combine kernels take Q4, Q5 or Q8; Q6 is available for the dense "
+                      "classes (and Q8 also for the HC mixes)");
+        if (base_cls == "hc_down" || base_cls == "hc_up")
+            FAF_CHECK(q.bits != 6 && q.bits != 5, "convert --layout: ", key, "=", q.str(),
+                      " - no Q5 / Q6 kernel for the HC mixes yet (Q5 / Q6 are available for the dense projections: ",
+                      "gdn_in gdn_out attn_qkv attn_o sh_gu sh_down ple_kv lm_head mtp_fc)");
+        if (base_cls == "embed")
+            FAF_CHECK(q.bits == 16 || q.bits == 8, "convert --layout: ", key, "=", q.str(),
+                      " unsupported (expected bf16 or q8g<32|64|128>)");
+    };
+    for (const auto &[k, q] : by) {
+        const size_t dot = k.find('.');
+        const std::string base_cls = (k.size() >= 3 && k[0] == 'L' && dot != std::string::npos) ? k.substr(dot + 1) : k;
+        check_fmt(k, base_cls, q);
+    }
     return by;
 }
 
 std::string layout_str(const std::map<std::string, QFmt> &by) {
     std::string r;
     for (const char *c : kLayoutClasses) r += (r.empty() ? "" : ",") + std::string(c) + "=" + by.at(c).str();
+    for (const auto &[k, q] : by) {
+        if (k.size() >= 3 && k[0] == 'L' && k.find('.') != std::string::npos) r += "," + k + "=" + q.str();
+    }
     return r;
 }
 
@@ -469,7 +493,7 @@ std::string layout_str(const std::map<std::string, QFmt> &by) {
 class Planner {
 public:
     Planner(const Source &src, std::map<std::string, QFmt> layout, Arch arch, const PrebuiltStore *prebuilt = nullptr)
-        : prebuilt_(prebuilt), src_(src), layout_(std::move(layout)), arch_(arch) {}
+        : prebuilt_(prebuilt), arch_(arch), src_(src), layout_(std::move(layout)) {}
     ConvertPlan plan;
     std::set<std::string> used;
     const PrebuiltStore *prebuilt_ = nullptr;
@@ -488,8 +512,16 @@ public:
 
     bool shared_split = false;  // the shared expert written separately (its format differs from the experts')
 
+    const QFmt &fmt_for(const std::string &cls, int64_t unit) const {
+        if (unit >= 0) {
+            const auto it = layout_.find("L" + std::to_string(unit) + "." + cls);
+            if (it != layout_.end()) return it->second;
+        }
+        return layout_.at(cls);
+    }
+
     void set_q(ConvertStep &s, const std::string &cls, int64_t unit = 0) {
-        const QFmt &f = layout_.at(cls);
+        const QFmt &f = fmt_for(cls, unit);
         if (f.ht4 && unit == -2 && (!prebuilt_ || !prebuilt_->has(s.out.name))) {
             s.out.encoding = FafEncoding::Q8RowMajor;
             s.out.group_size = 64;
@@ -525,7 +557,7 @@ public:
         ConvertStep s;
         s.out.name = name, s.out.shape = {ti.shape[0] * ti.shape[1], ti.shape[2]}, s.out.experts = ti.shape[0];
         s.out.parts.push_back({part, 0, ti.shape[0] * ti.shape[1]});
-        set_q(s, cls);
+        set_q(s, cls, unit);
         s.op = ConvertOp::Q4Merge, s.sources = {part};
         set_ht4_op(s);
         add(std::move(s), unit);
@@ -628,7 +660,7 @@ public:
                 const bool gu = g.name == M + "experts_gate_up";
                 const std::string ecls = gu ? "exp_gu" : "exp_down", scls = gu ? "sh_gu" : "sh_down";
                 const bool prebuilt_split = prebuilt_ && (prebuilt_->has(g.name) || prebuilt_->has(M + "shared_expert.gate_up"));
-                if (layout_.at(ecls) == layout_.at(scls) && !prebuilt_split) {
+                if (fmt_for(ecls, unit) == fmt_for(scls, unit) && !prebuilt_split) {
                     merge(g, false, unit, ecls);
                 } else {
                     shared_split = true;
