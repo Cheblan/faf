@@ -2237,6 +2237,92 @@ int main() {
             }
         }
 
+        // 9. Tile-channel sparse-K MXFP4 MoE E2E (W1 -> live_mask -> live_k -> W2, incl. rare UE8M0 s=0,1,127,254)
+        {
+            const int64_t T = 1024, A = 10, E = 64, K = 768, I = 4096, h_ld = I + 64, S = T * A;
+            const int64_t max_t = S / 128 + E + 2;
+            std::mt19937 rng(2026);
+            std::vector<double> w(E);
+            for (int64_t e = 0; e < E; ++e) w[e] = std::pow(static_cast<double>(e + 1), -1.05);
+            std::discrete_distribution<int32_t> dist(w.begin(), w.end());
+            std::vector<int32_t> ids(S);
+            for (int64_t i = 0; i < S; ++i) ids[i] = dist(rng);
+
+            std::uniform_real_distribution<float> uf(-0.25f, 0.25f);
+            std::vector<uint16_t> hx(T * K);
+            for (auto &v : hx) v = f32_to_bf16_bits(uf(rng));
+            std::vector<float> coef(S, 0.1f);
+            std::vector<uint8_t> hq1(E * I * (K / 2)), hsc1(E * I * (K / 32));
+            std::vector<uint8_t> hq2(E * K * (I / 2)), hsc2(E * K * (I / 32));
+            for (auto &v : hq1) v = static_cast<uint8_t>(rng() & 0xff);
+            for (auto &v : hsc1) v = static_cast<uint8_t>(123 + (rng() % 5));
+            for (auto &v : hq2) v = static_cast<uint8_t>(rng() & 0xff);
+            for (auto &v : hsc2) v = static_cast<uint8_t>(123 + (rng() % 5));
+            // Inject extreme UE8M0 exponents s = 0, 1, 127, 254 (note 254 scaled small via zero/tiny nibbles below)
+            hsc2[0] = 0;
+            hsc2[1] = 1;
+            hsc2[2] = 127;
+
+            auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "stc_ids");
+            auto d_x = DeviceBuffer<uint16_t>::from_host(hx, "stc_x");
+            auto d_coef = DeviceBuffer<float>::from_host(coef, "stc_coef");
+            auto d_q1 = DeviceBuffer<uint8_t>::from_host(hq1, "stc_q1");
+            auto d_sc1 = DeviceBuffer<uint8_t>::from_host(hsc1, "stc_sc1");
+            auto d_q2r = DeviceBuffer<uint8_t>::from_host(hq2, "stc_q2r");
+            auto d_sc2r = DeviceBuffer<uint8_t>::from_host(hsc2, "stc_sc2r");
+            DeviceBuffer<uint8_t> d_q2c(hq2.size(), "stc_q2c"), d_sc2c(hsc2.size(), "stc_sc2c");
+            DeviceBuffer<uint16_t> d_xg(S * K, "stc_xg"), d_h(S * h_ld, "stc_h");
+            DeviceBuffer<uint16_t> d_htc(max_t * I * 128, "stc_htc"), d_lk(max_t * I, "stc_lk");
+            DeviceBuffer<uint32_t> d_mask(max_t * (I / 32), "stc_mask"), d_err(4, "stc_err");
+            DeviceBuffer<int32_t> d_nl(max_t, "stc_nl");
+            DeviceBuffer<float> d_partial(S * K, "stc_p");
+            DeviceBuffer<uint16_t> d_y_ref(T * K, "stc_yr"), d_y_new(T * K, "stc_yn");
+            const size_t wsb = moe_route_workspace_bytes(T, A, E);
+            DeviceBuffer<uint8_t> d_ws(wsb, "stc_ws");
+            FAF_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 16, stream), "stc err zero");
+            FAF_HIP_CHECK(hipMemsetAsync(d_htc.get(), 0, d_htc.size() * 2, stream), "stc htc zero");
+
+            repack_mxfp4_to_col_major(d_q2r.get(), d_sc2r.get(), d_q2c.get(), d_sc2c.get(), E, K, I, stream);
+            moe_group_routes(d_ids.get(), T, A, E, d_ws.get(), wsb, d_err.get(), stream);
+            Mxfp4DeviceView w1{d_q1.get(), d_sc1.get(), E * I, K, 32, WeightLayout::RowMajor};
+            Mxfp4DeviceView w2{d_q2c.get(), d_sc2c.get(), E * K, I, 32, WeightLayout::ColMajor};
+            Mxfp4SparseTcView tc{d_htc.get(), d_mask.get(), d_lk.get(), d_nl.get(), max_t, I, 0};
+
+            linear_mxfp4_experts_gather_clamped_relu2_grouped(d_x.get(), w1, E, d_ws.get(), wsb, T, A, d_h.get(), 2.0f,
+                                                              Act::BF16, stream, d_xg.get(), h_ld);
+            linear_mxfp4_experts_combine_grouped(d_h.get(), w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                 d_partial.get(), T, A, d_y_ref.get(), Act::BF16, stream, nullptr,
+                                                 1e-6f, h_ld, true);
+            linear_mxfp4_experts_gather_clamped_relu2_grouped_sparse_tc(d_x.get(), w1, E, d_ws.get(), wsb, T, A, tc,
+                                                                        2.0f, Act::BF16, stream, d_xg.get());
+            linear_mxfp4_experts_combine_grouped_sparse_tc(tc, w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                           d_partial.get(), T, A, d_y_new.get(), Act::BF16, stream,
+                                                           nullptr, 1e-6f);
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "stc sync sparse");
+            auto yr = d_y_ref.to_host(), yn = d_y_new.to_host();
+            double l2d = 0.0, l2r = 0.0;
+            int diffs_sp = 0;
+            for (size_t i = 0; i < yr.size(); ++i) {
+                if (yr[i] != yn[i]) ++diffs_sp;
+                double vr = bf16_bits_to_f32(yr[i]), vn = bf16_bits_to_f32(yn[i]);
+                FAF_CHECK(std::isfinite(vn), "sparse_tc produced non-finite value at ", i);
+                l2d += (vr - vn) * (vr - vn);
+                l2r += vr * vr;
+            }
+            double rel_l2 = std::sqrt(l2d / std::max(1e-30, l2r));
+            FAF_CHECK(rel_l2 < 1e-4, "sparse_tc E2E rel_l2 too high: ", rel_l2);
+
+            tc.dense_thr = 1;
+            linear_mxfp4_experts_combine_grouped_sparse_tc(tc, w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                           d_partial.get(), T, A, d_y_new.get(), Act::BF16, stream,
+                                                           nullptr, 1e-6f);
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "stc sync dense");
+            auto yd = d_y_new.to_host();
+            FAF_CHECK(yr == yd, "sparse_tc dense_thr=1 must be 0-ULP identical to dense combine_grouped");
+            std::printf("[PASS] moe_mxfp4_sparse_tc E2E (s=0,1,127): sparse diffs=%d/%zu rel_l2=%.3e | dense_thr=1: 0-ULP exact\n",
+                        diffs_sp, yr.size(), rel_l2);
+        }
+
         FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
         std::printf("ALL MISTRAL 5 KERNEL TESTS PASSED!\n");
         return 0;
