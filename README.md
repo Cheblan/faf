@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="#performance-summary"><img src="docs/faf.svg" alt="faf" width="100%"></a>
+  <a href="#performance-summary"><img src="docs/faf-scaling.svg" alt="faf" width="100%"></a>
 </p>
 
 **faf** runs Qwen or Mistral on **AMD Strix Halo** (`gfx1151`). The C++ and HIP engine shares one model across concurrent coding sessions on a single 128 GB APU.
