@@ -16,6 +16,7 @@ The engine serves concurrent multi-agent production workloads under strict laten
 - Greedy decoding (`temperature = 0.0`, `top_p = 1.0`, `top_k = 1`) is mathematically deterministic.
 - Any change to compute kernels (WMMA GEMM, GDN linear attention, QSA windowed attention, MoE routing, MTP draft heads), memory layout, or numerical precision must produce **100.000% bit-identical token output** matching the reference baseline.
 - Even a single token discrepancy or numerical drift at T=0 renders a PR invalid.
+- **Threshold-Matched Path Coverage:** Short standardized prompts (`< 6K` tokens) and sampled long-context runs (`T > 0`) are not sufficient if your change touches a length-, batch-, split-, or chunk-gated code path (e.g., `M ≥ 512`, `T ≥ 6,554`, `pos > 2,048`, `P > 32,768`, `T > chunk`). Every touched execution branch must be verified with `n ≥ 3` sterile `T = 0.0` passes (`prompt-cache = off`) at prompt/context lengths **strictly above** its activation threshold, proving exact cross-pass SHA-256 determinism.
 
 ### B. Tiered Verification & Benchmarking Standard (n=5 / n=3)
 Performance claims must be substantiated with reproducible, multi-trial measurements on bare-metal AMD Strix Halo silicon:
@@ -23,6 +24,7 @@ Performance claims must be substantiated with reproducible, multi-trial measurem
 2. **Solo & Short Prefill (n=5 Trials):** For single-slot decode (standardized prompts P1–P6) and short prefill sweeps (4k–32k), execute 5 consecutive identical trials with `prompt-cache = off`. Report `mean ± standard deviation`.
 3. **Multi-Slot & Mixed Concurrency (n=3 Trials):** For multi-slot suites (4 slots) and mixed concurrency profiles (3D + 1P, 2D + 2P), execute 3 full measurement trials after warmup.
 4. **Real Workload Rule:** When testing multi-slot concurrency, every active slot must execute real, concurrent generation passes under genuine load (synthetic empty loops or sleep calls are prohibited).
+5. **Path-Length & Corpus Coverage:** Benchmarks and `T = 0.0` determinism checks must exercise the exact prompt/context length regime of every modified code path (not just short prompts). Data-dependent optimizations (such as activation sparsity or dynamic top-k filtering) must be evaluated across both natural-language prose and dense heterogeneous source code above their activation thresholds.
 
 ### C. GpuArbiter & UMA Memory Safety
 - On Unified Memory Architecture (UMA), CPU memory pressure or aggressive page allocation directly starves GPU memory controllers.
