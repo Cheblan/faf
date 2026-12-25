@@ -440,6 +440,7 @@ private:
     DeviceBuffer<uint32_t> moe_err_;
     DeviceBuffer<uint8_t> mtp_emb_batch_, mtp_h_batch_, mtp_cat_batch_;
     DeviceBuffer<uint16_t> x_packed_;
+    DeviceBuffer<uint16_t> expand_ws_;
     DeviceBuffer<float> logits_buf_;
     DeviceBuffer<int32_t> ids_dev_;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;

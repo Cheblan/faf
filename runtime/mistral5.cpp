@@ -447,6 +447,7 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
         const int64_t r_pad = (max_chunk_ + 15) & ~int64_t(15);
         const int64_t max_k = std::max({dm.d, dm.hidden_dim, dm.exp_hidden, dm.gdp_o_dim(), dm.q_dim(), dm.exp_latent});
         x_packed_ = DeviceBuffer<uint16_t>(static_cast<size_t>(r_pad * max_k), "packed activations");
+        if (max_chunk_ >= 512) expand_ws_ = DeviceBuffer<uint16_t>(12u * 1024u * 1024u, "expand weight strip");
     }
     mixer_out_ = alloc_act(max_chunk_ * dm.d, "mixer_out");
     routed_out_ = alloc_act(max_chunk_ * dm.d, "routed_out");
@@ -991,7 +992,8 @@ void Mistral5Session::run_linear(const void *x, const QWeightView &w, void *y, i
     // square/tall Q8 (e.g. moe_up_proj 3072x768) is 2.4-2.8x faster on WMMA packed.
     if (M > 16 && (w.q8.K % 64) == 0 && (w.q8.N >= w.q8.K || M >= 29)) {
         linear_pack_x_f16(x, x_packed_.get(), M, w.q8.K, act, stream_);
-        linear_q8_wmma_packed(x_packed_.get(), w.q8, y, M, out_act, stream_);
+        linear_q8_wmma_packed(x_packed_.get(), w.q8, y, M, out_act, stream_,
+                              expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
     } else {
         linear_q8(x, w.q8, y, M, act, out_act, stream_);
     }
@@ -1328,8 +1330,10 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
         PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
         linear_pack_x_f16(f_in, x_packed_.get(), T, b.shared_w1.q8.K, act, stream_);
         linear_q8_wmma_packed_relu2_pack_f16(x_packed_.get(), b.shared_w1.q8,
-                                             reinterpret_cast<uint16_t *>(moe_h_.get()), T, dm.clamp_scale, stream_);
-        linear_q8_wmma_packed(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.q8, out, T, act, stream_);
+                                             reinterpret_cast<uint16_t *>(moe_h_.get()), T, dm.clamp_scale, stream_,
+                                             expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+        linear_q8_wmma_packed(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.q8, out, T, act, stream_,
+                              expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
     } else {
         run_linear(f_in, b.shared_w1, moe_h_.get(), T, act);
         clamped_relu2(moe_h_.get(), moe_h_.get(), T * dm.exp_hidden, dm.clamp_scale, act, stream_);
@@ -1652,9 +1656,9 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 linear_pack_x_f16(x_buf_.get(), x_packed_.get(), T, b.ffn_w1.q8.K, act, stream_);
                 linear_q8_wmma_packed_relu2_pack_f16(x_packed_.get(), b.ffn_w1.q8,
                                                      reinterpret_cast<uint16_t *>(ffn_mid_.get()), T, dm.clamp_scale,
-                                                     stream_);
+                                                     stream_, expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
                 linear_q8_wmma_packed(reinterpret_cast<const uint16_t *>(ffn_mid_.get()), b.ffn_w2.q8, ffn_out_.get(),
-                                      T, act, stream_);
+                                      T, act, stream_, expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
             }
             wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
                                 dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,

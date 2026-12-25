@@ -7,9 +7,9 @@ void linear_q4_wmma(const void *x, const Q4DeviceView &w, void *y, int64_t M, Ac
 }
 
 void linear_q4_wmma_packed(const uint16_t *x_packed, const Q4DeviceView &w, void *y, int64_t M, Act out_act,
-                           hipStream_t stream) {
+                           hipStream_t stream, uint16_t *expand_ws, size_t expand_ws_bytes) {
     linear_wmma_packed<4>("linear_q4_wmma_packed", x_packed, {w.q, w.scale, w.minv, w.N, w.K, w.G, w.layout}, y, M,
-                          out_act, stream);
+                          out_act, stream, expand_ws, expand_ws_bytes);
 }
 
 bool try_linear_q4_wmma_gdn_prep(const void *x, const Q4DeviceView &w, void *gp_out, int64_t M, const GdnPrepEpi &epi,

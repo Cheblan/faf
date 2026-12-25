@@ -23,18 +23,20 @@ namespace faf::kernels {
 void linear_pack_x_f16(const void *x, uint16_t *x_packed, int64_t M, int64_t K, Act act, hipStream_t stream);
 
 // Packed-activation WMMA linear (reads x_packed produced by linear_pack_x_f16).
+// Optional expand_ws (e.g. 24 MiB MALL-resident scratch) enables strip-expand-to-FP16 + 4x4 reg WMMA for M >= 512.
 void linear_q4_wmma_packed(const uint16_t *x_packed, const Q4DeviceView &w, void *y, int64_t M, Act out_act,
-                           hipStream_t stream);
+                           hipStream_t stream, uint16_t *expand_ws = nullptr, size_t expand_ws_bytes = 0);
 void linear_q5_wmma_packed(const uint16_t *x_packed, const Q5DeviceView &w, void *y, int64_t M, Act out_act,
-                           hipStream_t stream);
+                           hipStream_t stream, uint16_t *expand_ws = nullptr, size_t expand_ws_bytes = 0);
 void linear_q6_wmma_packed(const uint16_t *x_packed, const Q6DeviceView &w, void *y, int64_t M, Act out_act,
-                           hipStream_t stream);
+                           hipStream_t stream, uint16_t *expand_ws = nullptr, size_t expand_ws_bytes = 0);
 void linear_q8_wmma_packed(const uint16_t *x_packed, const Q8DeviceView &w, void *y, int64_t M, Act out_act,
-                           hipStream_t stream);
+                           hipStream_t stream, uint16_t *expand_ws = nullptr, size_t expand_ws_bytes = 0);
 // Fused Q8 Panel16 G64 packed-activation WMMA -> BF16 clamped_relu2 -> F16 x_packed [N/16][R_pad][16].
 // Eliminates separate clamped_relu2 and linear_pack_x_f16 passes between dense/shared w1 and w2.
 void linear_q8_wmma_packed_relu2_pack_f16(const uint16_t *x_packed_in, const Q8DeviceView &w, uint16_t *x_packed_out,
-                                          int64_t M, float clamp_scale, hipStream_t stream);
+                                          int64_t M, float clamp_scale, hipStream_t stream,
+                                          uint16_t *expand_ws = nullptr, size_t expand_ws_bytes = 0);
 
 // x 16-byte aligned; y must not overlap x. out_act == act, or BF16 x -> F32 y.
 void linear_q4_wmma(const void *x, const Q4DeviceView &w, void *y, int64_t M, Act act, Act out_act, hipStream_t stream);
@@ -53,6 +55,9 @@ struct GdnPrepEpi {
     uint16_t *qkv_out = nullptr;     // [M, conv_c] BF16
     uint16_t *halo = nullptr;        // [ceil(M/128) * 6, conv_c] BF16
     int64_t conv_c = 0;              // multiple of 128
+    uint16_t *x_packed = nullptr;    // optional [K/16][R_pad][16] F16 scratch for strip-expand fast path
+    uint16_t *expand_ws = nullptr;   // optional MALL-resident F16 weight strip scratch
+    size_t expand_ws_bytes = 0;
 };
 bool try_linear_q4_wmma_gdn_prep(const void *x, const Q4DeviceView &w, void *gp_out, int64_t M, const GdnPrepEpi &epi, hipStream_t stream);
 bool try_linear_q5_wmma_gdn_prep(const void *x, const Q5DeviceView &w, void *gp_out, int64_t M, const GdnPrepEpi &epi, hipStream_t stream);
