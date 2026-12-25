@@ -936,30 +936,6 @@ __device__ __forceinline__ void read_grouped_tile(const int32_t *ws, int64_t S, 
     rows_in_tile = rem < BM ? rem : BM;
 }
 
-template <typename T>
-__launch_bounds__(256) __global__
-void mxfp4_pregather_x_kernel(const T *__restrict__ x, const int32_t *__restrict__ ws, int64_t E, int64_t A, int64_t K,
-                              T *__restrict__ x_grouped) {
-    const int32_t valid_s = ws[4 + E];
-    const int32_t *slots = ws + 4 + (E + 2);
-    constexpr int64_t kVecW = (sizeof(T) == 2) ? 8 : 4;
-    const int64_t vecs_per_row = K / kVecW;
-    const int64_t total_vecs = static_cast<int64_t>(valid_s) * vecs_per_row;
-    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total_vecs;
-         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        const int64_t s_idx = idx / vecs_per_row;
-        const int64_t v_col = (idx - s_idx * vecs_per_row) * kVecW;
-        const int64_t tok = static_cast<int64_t>(slots[s_idx]) / A;
-        if constexpr (sizeof(T) == 2) {
-            *reinterpret_cast<uint4 *>(x_grouped + s_idx * K + v_col) =
-                *reinterpret_cast<const uint4 *>(x + tok * K + v_col);
-        } else {
-            *reinterpret_cast<float4 *>(x_grouped + s_idx * K + v_col) =
-                *reinterpret_cast<const float4 *>(x + tok * K + v_col);
-        }
-    }
-}
-
 struct Mxfp4Bf16Perm {
     uint32_t lo0, lo1, hi0, hi1;
 
@@ -1284,15 +1260,27 @@ void mxfp4_swz_64x64_2x2_kernel(const uint16_t *__restrict__ x, const uint8_t *_
     const int64_t exp_base = static_cast<int64_t>(eid) * N + n0;
 
     const int a_p = tid & 7, a_r = tid >> 3;
-    auto load_a = [&](int64_t k0, int r) -> uint4 {
+    // W1 reads the token rows of x through the slot list (one index load per tile row, before the K loop); W2 reads h
+    // in slot order.
+    uint32_t a_tok[4] = {};
+    if constexpr (IsGather) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            a_tok[i] = static_cast<uint32_t>(slots[tile_s0 + min(a_r + i * 16, rows - 1)]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a_tok[i] /= static_cast<uint32_t>(A);
+    }
+    auto load_a = [&](int64_t k0, int i) -> uint4 {
+        const int r = a_r + i * 16;
         if (r >= rows) return make_uint4(0u, 0u, 0u, 0u);
-        return *reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(tile_s0 + r) * x_ld + k0 + a_p * 8);
+        const int64_t src_row = IsGather ? static_cast<int64_t>(a_tok[i]) : static_cast<int64_t>(tile_s0 + r);
+        return *reinterpret_cast<const uint4 *>(x + src_row * x_ld + k0 + a_p * 8);
     };
     const int b_r = tid >> 1, b_blk = tid & 1;
     const bool b_live = (n0 + b_r) < N;
     const int64_t b_wrow = exp_base + b_r;
 
-    uint4 a0 = load_a(0, a_r), a1 = load_a(0, a_r + 16), a2 = load_a(0, a_r + 32), a3 = load_a(0, a_r + 48);
+    uint4 a0 = load_a(0, 0), a1 = load_a(0, 1), a2 = load_a(0, 2), a3 = load_a(0, 3);
     uint32_t bs = b_live ? w_sc[b_wrow * nbk + b_blk] : 0u;
     uint4 bq4 = b_live ? *reinterpret_cast<const uint4 *>(w_q + b_wrow * (K >> 1) + b_blk * 16) : make_uint4(0, 0, 0, 0);
 
@@ -1318,10 +1306,10 @@ void mxfp4_swz_64x64_2x2_kernel(const uint16_t *__restrict__ x, const uint8_t *_
         }
         const int64_t nk0 = k0 + 64;
         if (nk0 < K) {
-            a0 = load_a(nk0, a_r);
-            a1 = load_a(nk0, a_r + 16);
-            a2 = load_a(nk0, a_r + 32);
-            a3 = load_a(nk0, a_r + 48);
+            a0 = load_a(nk0, 0);
+            a1 = load_a(nk0, 1);
+            a2 = load_a(nk0, 2);
+            a3 = load_a(nk0, 3);
             if (b_live) {
                 bs = w_sc[b_wrow * nbk + ((nk0 >> 5) + b_blk)];
                 bq4 = *reinterpret_cast<const uint4 *>(w_q + b_wrow * (K >> 1) + (nk0 >> 1) + b_blk * 16);
@@ -1714,15 +1702,27 @@ void mxfp4_swz_128x128_bk64_kernel(const uint16_t *__restrict__ x, const uint8_t
     const int64_t exp_base = static_cast<int64_t>(eid) * N + n0;
 
     const int a_p = tid & 7, a_r0 = tid >> 3;
-    auto load_a = [&](int64_t k0, int r) -> uint4 {
+    // W1 reads the token rows of x through the slot list (one index load per tile row, before the K loop); W2 reads h
+    // in slot order.
+    uint32_t a_tok[4] = {};
+    if constexpr (IsGather) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            a_tok[i] = static_cast<uint32_t>(slots[tile_s0 + min(a_r0 + i * 32, rows - 1)]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a_tok[i] /= static_cast<uint32_t>(A);
+    }
+    auto load_a = [&](int64_t k0, int i) -> uint4 {
+        const int r = a_r0 + i * 32;
         if (r >= rows) return make_uint4(0u, 0u, 0u, 0u);
-        return *reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(tile_s0 + r) * x_ld + k0 + a_p * 8);
+        const int64_t src_row = IsGather ? static_cast<int64_t>(a_tok[i]) : static_cast<int64_t>(tile_s0 + r);
+        return *reinterpret_cast<const uint4 *>(x + src_row * x_ld + k0 + a_p * 8);
     };
     const int b_r = tid >> 1, b_blk = tid & 1;
     const bool b_live = (n0 + b_r) < N;
     const int64_t b_wrow = exp_base + b_r;
 
-    uint4 a0 = load_a(0, a_r0), a1 = load_a(0, a_r0 + 32), a2 = load_a(0, a_r0 + 64), a3 = load_a(0, a_r0 + 96);
+    uint4 a0 = load_a(0, 0), a1 = load_a(0, 1), a2 = load_a(0, 2), a3 = load_a(0, 3);
     uint32_t bs = b_live ? w_sc[b_wrow * nbk + b_blk] : 0u;
     uint4 bq4 = b_live ? *reinterpret_cast<const uint4 *>(w_q + b_wrow * (K >> 1) + b_blk * 16) : make_uint4(0, 0, 0, 0);
 
@@ -1748,10 +1748,10 @@ void mxfp4_swz_128x128_bk64_kernel(const uint16_t *__restrict__ x, const uint8_t
         }
         const int64_t nk0 = k0 + 64;
         if (nk0 < K) {
-            a0 = load_a(nk0, a_r0);
-            a1 = load_a(nk0, a_r0 + 32);
-            a2 = load_a(nk0, a_r0 + 64);
-            a3 = load_a(nk0, a_r0 + 96);
+            a0 = load_a(nk0, 0);
+            a1 = load_a(nk0, 1);
+            a2 = load_a(nk0, 2);
+            a3 = load_a(nk0, 3);
             if (b_live) {
                 bs = w_sc[b_wrow * nbk + ((nk0 >> 5) + b_blk)];
                 bq4 = *reinterpret_cast<const uint4 *>(w_q + b_wrow * (K >> 1) + (nk0 >> 1) + b_blk * 16);
@@ -3105,7 +3105,7 @@ void linear_mxfp4_experts_combine_dedup(const void *h, const Mxfp4DeviceView &w2
 void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp4DeviceView &w1, int64_t E,
                                                        const void *ws, size_t ws_bytes, int64_t M, int64_t A,
                                                        void *h, float clamp_scale, Act act, hipStream_t stream,
-                                                       void *x_grouped, int64_t h_ld) {
+                                                       int64_t h_ld) {
     if (M <= 0 || A <= 0) return;
     FAF_CHECK(E >= 1 && w1.G == 32 && w1.K % 64 == 0 && w1.N % E == 0 && w1.layout == WeightLayout::RowMajor,
                 "linear_mxfp4_experts_gather_clamped_relu2_grouped: invalid w1 shape");
@@ -3115,37 +3115,20 @@ void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp
     const int64_t K = w1.K;
     const int64_t S = M * A;
     const int64_t o_ld = (h_ld > 0) ? h_ld : I;
-    FAF_CHECK(o_ld >= I && (o_ld == I || (act == Act::BF16 && x_grouped != nullptr && (o_ld % 8) == 0)),
+    FAF_CHECK(o_ld >= I && (o_ld == I || (act == Act::BF16 && (o_ld % 8) == 0)),
               "linear_mxfp4_experts_gather_clamped_relu2_grouped: invalid h_ld=", o_ld);
-    const void *x_in = x;
-    const bool use_linear_x = (x_grouped != nullptr);
-    if (use_linear_x) {
-        const int64_t vec_w = (act == Act::BF16) ? 8 : 4;
-        const int64_t total_vecs = S * (K / vec_w);
-        const unsigned pgrid = static_cast<unsigned>(std::min<int64_t>((total_vecs + 255) / 256, 4096));
-        if (act == Act::BF16) {
-            hipLaunchKernelGGL(mxfp4_pregather_x_kernel<uint16_t>, dim3(pgrid), dim3(256), 0, stream,
-                               static_cast<const uint16_t *>(x), static_cast<const int32_t *>(ws), E, A, K,
-                               static_cast<uint16_t *>(x_grouped));
-        } else {
-            hipLaunchKernelGGL(mxfp4_pregather_x_kernel<float>, dim3(pgrid), dim3(256), 0, stream,
-                               static_cast<const float *>(x), static_cast<const int32_t *>(ws), E, A, K,
-                               static_cast<float *>(x_grouped));
-        }
-        x_in = x_grouped;
-    }
-    if (act == Act::BF16 && use_linear_x && (K % 64) == 0) {
+    if (act == Act::BF16) {
         if (S / E >= 64) {
             const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
             const dim3 grid(static_cast<unsigned>((I + 127) / 128), static_cast<unsigned>(max_xtiles));
             hipLaunchKernelGGL((mxfp4_swz_128x128_bk64_kernel<true, float, true>), grid, dim3(256), 0, stream,
-                               static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E,
                                static_cast<const int32_t *>(ws), M, A, I, K, K, o_ld, h, clamp_scale);
         } else {
             const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
             const dim3 grid(static_cast<unsigned>((I + 63) / 64), static_cast<unsigned>(max_wtiles));
             hipLaunchKernelGGL((mxfp4_swz_64x64_2x2_kernel<true, float>), grid, dim3(128), 0, stream,
-                               static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
+                               static_cast<const uint16_t *>(x), w1.q, w1.scale, E,
                                static_cast<const int32_t *>(ws), M, A, I, K, K, o_ld, h, clamp_scale);
         }
         FAF_HIP_CHECK(hipGetLastError(), "moe_mxfp4 grouped gather launch");
@@ -3154,53 +3137,15 @@ void linear_mxfp4_experts_gather_clamped_relu2_grouped(const void *x, const Mxfp
     if (S / E >= 32) {
         const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
         const dim3 grid(static_cast<unsigned>((I + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_xtiles));
-        const dim3 block(256);
-        if (act == Act::BF16) {
-            if (use_linear_x) {
-                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 128, true>), grid, block, 0, stream,
-                                   static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
-                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
-            } else {
-                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 128, false>), grid, block, 0, stream,
-                                   static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
-                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
-            }
-        } else {
-            if (use_linear_x) {
-                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 128, true>), grid, block, 0, stream,
-                                   static_cast<const float *>(x_in), w1.q, w1.scale, E,
-                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
-            } else {
-                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 128, false>), grid, block, 0, stream,
-                                   static_cast<const float *>(x_in), w1.q, w1.scale, E,
-                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
-            }
-        }
+        hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 128, false>), grid, dim3(256), 0, stream,
+                           static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M, A, I,
+                           K, h, clamp_scale);
     } else {
         const int64_t max_wtiles = (S < (S / kMoeWmmaTileRows + E + 2)) ? S : (S / kMoeWmmaTileRows + E + 2);
         const dim3 grid(static_cast<unsigned>((I + kWmBN - 1) / kWmBN), static_cast<unsigned>(max_wtiles));
-        const dim3 block(128);
-        if (act == Act::BF16) {
-            if (use_linear_x) {
-                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 64, true>), grid, block, 0, stream,
-                                   static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
-                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
-            } else {
-                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<uint16_t, true, 64, false>), grid, block, 0, stream,
-                                   static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E,
-                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
-            }
-        } else {
-            if (use_linear_x) {
-                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 64, true>), grid, block, 0, stream,
-                                   static_cast<const float *>(x_in), w1.q, w1.scale, E,
-                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
-            } else {
-                hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 64, false>), grid, block, 0, stream,
-                                   static_cast<const float *>(x_in), w1.q, w1.scale, E,
-                                   static_cast<const int32_t *>(ws), M, A, I, K, h, clamp_scale);
-            }
-        }
+        hipLaunchKernelGGL((mxfp4_wmma_grouped_kernel<float, true, 64, false>), grid, dim3(128), 0, stream,
+                           static_cast<const float *>(x), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M, A, I,
+                           K, h, clamp_scale);
     }
     FAF_HIP_CHECK(hipGetLastError(), "moe_mxfp4 grouped gather launch");
 }

@@ -41,6 +41,8 @@ enum class GdpPrecision { Exact, HalfU, Half };
 
 // Strip length (multiple of BT=10 and 16) so gdp_front -> gdp_wy_wmma_prefill -> norm_rot stays resident in 32 MiB MALL.
 constexpr int64_t kGdpWyStripTokens = 480;
+// A remainder of up to this many tokens joins the strip before it. The 10-token blocks keep their borders.
+constexpr int64_t kGdpWyStripTail = 32;
 
 // Householder-3 Gated DeltaProduct chunked WY/UT WMMA prefill (BF16 qkv [T, C], beta [T, Hv, 3] F32, g [T, Hv] F32).
 // Outputs pre-norm y_out [T, Hv, Dv] BF16 and updates state_in/state_out [Hv, Dv, Dk] F32 (in-place supported).

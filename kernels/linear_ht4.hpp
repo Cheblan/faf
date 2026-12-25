@@ -17,6 +17,7 @@
 
 #include "common/hip_runtime.hpp"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace faf::kernels {
@@ -95,6 +96,22 @@ void linear_ht4(const void *x, const Ht4DeviceView &w, void *y, uint16_t *scratc
 // fwht128_in_f16 again - lets multiple projections on the same rotated input (or fused SwiGLU outputs) share 1 FWHT.
 void linear_ht4_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, void *y, float *scratch_y_f32, int64_t M,
                          Act out_act, hipStream_t stream, Ht4Scratch *sc = nullptr);
+
+// N-rows per strip of the strip-expand path for M input rows, 0 = it declines them. The launcher and every caller that
+// packs ahead of it ask here: packed input cannot fall back to another kernel.
+constexpr int64_t kHt4StripElems = 12LL * 1024 * 1024;  // 24 MiB MALL-resident F16 strip
+inline int64_t ht4_strip_rows(const Ht4DeviceView &w, int64_t M, bool packed_in) {
+    if (M < 512 || (w.N & 127) != 0 || (w.K & 127) != 0) return 0;
+    if (packed_in ? (M & 15) != 0 : w.K > 6144) return 0;
+    const int64_t max_ns = (kHt4StripElems / w.K) & ~int64_t(127);
+    const int64_t min_ns = packed_in ? 512 : 1536;
+    if (max_ns < min_ns) return 0;
+    const int64_t n_strips = (w.N + max_ns - 1) / max_ns;
+    const int64_t strip_n = std::min(max_ns, (((w.N + n_strips - 1) / n_strips) + 127) & ~int64_t(127));
+    return strip_n >= min_ns && (strip_n / 128) * ((M + 127) / 128) >= 120 ? strip_n : 0;
+}
+// True iff linear_ht4_from_packed_rot and linear_ht4_clamped_relu2_rot_from_packed_rot take M packed rows.
+inline bool ht4_takes_packed(const Ht4DeviceView &w, int64_t M) { return ht4_strip_rows(w, M, true) > 0; }
 
 // Pre-rotated, pre-packed input linear: consumes `x_packed_f16` in [K/16, R_pad, 16] FP16 layout (M >= 512, M % 16 == 0).
 // Skips ht4_pack_f16_kernel and removes the K <= 6144 strip-expand gate.

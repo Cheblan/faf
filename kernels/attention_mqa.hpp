@@ -26,10 +26,11 @@ void dsa_mqa_attention(const void *q, const void *k_cache, const void *v_cache, 
 
 // NoPE Sparse/Dense MQA Attention over 8-bit quantized KV cache (Kv8View, strictly BF16/F32 — never FP16 K).
 // AttnPrecision::Fast dispatches the high-occupancy Bc=128 register-K WMMA kernel on prefill (BF16, T >= 32).
+// q_ts: elements between two rows of q (0 = Hq * D). Only the Fast prefill kernel accepts another stride.
 void dsa_mqa_attention_kv8(const void *q, const Kv8View &kv, const int32_t *topk_idx, void *out, int64_t T,
                            int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
                            hipStream_t stream, float *split_ws = nullptr,
-                           AttnPrecision precision = AttnPrecision::Fast);
+                           AttnPrecision precision = AttnPrecision::Fast, int64_t q_ts = 0);
 
 // Split merged attn_qkv [T, q_dim + 2*kv_dim] -> q_out [T, q_dim], k_cache[pos0..], v_cache[pos0..].
 void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,

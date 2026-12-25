@@ -831,28 +831,19 @@ bool try_launch_ht4_strip_expand_4x4(const uint16_t *x_rot_f16, const Ht4DeviceV
                                      Ht4Scratch *sc, hipStream_t stream,
                                      const float *down_su = nullptr, float clamp_scale = 0.0f,
                                      bool skip_pack = false) {
-    if (!sc || M < 512 || (w.N & 127) != 0 || (w.K & 127) != 0) return false;
     if constexpr (PackOut) {
         if ((M & 15) != 0) return false;
     }
-    if (!skip_pack && w.K > 6144) return false;
-    if (skip_pack && (M & 15) != 0) return false;
+    const int64_t strip_n = ht4_strip_rows(w, M, skip_pack);
+    if (!sc || strip_n == 0) return false;
     const int64_t R_pad = (M + 15) & ~int64_t(15);
-    constexpr int64_t kExpElems = 12LL * 1024 * 1024;  // 24 MiB MALL-resident F16 strip
-    const int64_t max_ns = ((kExpElems * 2) / ((size_t)w.K * 2)) & ~int64_t(127);
-    const int64_t min_ns = skip_pack ? 512 : 1536;
-    if (max_ns < min_ns) return false;
-    const int64_t n_strips = (w.N + max_ns - 1) / max_ns;
-    int64_t strip_n = (((w.N + n_strips - 1) / n_strips) + 127) & ~int64_t(127);
-    if (strip_n > max_ns) strip_n = max_ns;
     const int64_t m_blks = (M + 127) / 128;
-    if (strip_n < min_ns || (strip_n / 128) * m_blks < 120) return false;
 
     const uint16_t *xp_use = x_rot_f16;
     if (skip_pack) {
-        sc->ensure_prefill_ws(0, kExpElems);
+        sc->ensure_prefill_ws(0, kHt4StripElems);
     } else {
-        sc->ensure_prefill_ws(R_pad * w.K, kExpElems);
+        sc->ensure_prefill_ws(R_pad * w.K, kHt4StripElems);
         ht4_pack_f16_kernel<<<(unsigned)((R_pad * (w.K >> 3) + 255) / 256), 256, 0, stream>>>(
             x_rot_f16, sc->x_packed_f16, M, R_pad, w.K);
         xp_use = sc->x_packed_f16;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 
 namespace faf {
@@ -95,13 +96,20 @@ struct PrefillProfiler {
         float total_gpu_ms = 0.0f;
         FAF_HIP_CHECK(hipEventElapsedTime(&total_gpu_ms, ev_fwd_start, ev_fwd_stop), "prefill_profile total");
         double cat_ms[kNumCats] = {};
+        std::vector<std::pair<double, double>> busy;  // spans of two streams may overlap: "other" is outside all of them
         for (const auto &sp : spans) {
-            float dt = 0.0f;
+            float t0 = 0.0f, dt = 0.0f;
+            FAF_HIP_CHECK(hipEventElapsedTime(&t0, ev_fwd_start, sp.ev_start), "prefill_profile span start");
             FAF_HIP_CHECK(hipEventElapsedTime(&dt, sp.ev_start, sp.ev_stop), "prefill_profile span");
             cat_ms[sp.cat] += (double)dt;
+            busy.emplace_back(t0, (double)t0 + dt);
         }
-        double accounted = 0.0;
-        for (int c = 0; c < kOther; ++c) accounted += cat_ms[c];
+        std::sort(busy.begin(), busy.end());
+        double accounted = 0.0, end = 0.0;
+        for (const auto &[a, b] : busy) {
+            accounted += std::max(0.0, b - std::max(a, end));
+            end = std::max(end, b);
+        }
         cat_ms[kOther] = std::max(0.0, (double)total_gpu_ms - accounted);
         const double wall_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();

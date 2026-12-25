@@ -30,6 +30,7 @@
 #include "kernels/vision.hpp"
 #include "kernels/wide_residual.hpp"
 #include "runtime/head_build.hpp"
+#include "runtime/prefill_slices.hpp"
 #include "runtime/uniq_experts_debug.hpp"
 #include "runtime/verify_profile.hpp"
 
@@ -389,6 +390,12 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
     const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // = 0 disables; see run_block
     overlap_launches_ = (overlap_env == nullptr || std::strcmp(overlap_env, "0") != 0);
+    const char *prefill_overlap_env = std::getenv("FAF_M5_PREFILL_OVERLAP");  // = 0 disables; see RoutedFork
+    if (prefill_overlap_env == nullptr || std::strcmp(prefill_overlap_env, "0") != 0) {
+        FAF_HIP_CHECK(hipStreamCreateWithFlags(&routed_stream_, hipStreamNonBlocking), "Mistral5Session routed_stream");
+        FAF_HIP_CHECK(hipEventCreateWithFlags(&routed_start_ev_, hipEventDisableTiming), "Mistral5Session routed_start");
+        FAF_HIP_CHECK(hipEventCreateWithFlags(&routed_done_ev_, hipEventDisableTiming), "Mistral5Session routed_done");
+    }
 
     const auto &dm = model_.dims();
     scores_batch_ = std::min<int64_t>(max_chunk_, 64);
@@ -461,7 +468,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     s_in_buf_ = alloc_act(max_chunk_ * dm.d, "s_in_buf");
 
     const int64_t gdp_c = dm.gdp_conv_c(), gdp_o = dm.gdp_o_dim();
-    const int64_t gdp_strip_rows = std::min<int64_t>(max_chunk_, kernels::kGdpWyStripTokens);
+    const int64_t gdp_strip_rows =
+        std::min<int64_t>(max_chunk_, kernels::kGdpWyStripTokens + kernels::kGdpWyStripTail);
     const int64_t gdp_dec_rows = std::min<int64_t>(max_chunk_, 32);
     gdp_proj_ = alloc_act(max_chunk_ * (gdp_c + gdp_o), "gdp_proj");
     gdp_qkv_ = alloc_act(gdp_strip_rows * gdp_c, "gdp_qkv");
@@ -510,7 +518,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     // at least 16 MiB so dynamic qb up to 256 fits in MALL (32 MiB) alongside 8 MiB k_cache at P <= 32K.
     const size_t idx_scores_elems = std::max<size_t>(8ULL << 20, static_cast<size_t>(scores_batch_ * cap_));
     idx_scores_ = DeviceBuffer<uint16_t>(idx_scores_elems, "idx_scores");
-    idx_topk_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.dsa_topk), "idx_topk");
+    idx_topk_ = DeviceBuffer<int32_t>(
+        static_cast<size_t>(std::min(max_chunk_, runtime::kPrefillPassRows) * dm.dsa_topk), "idx_topk");
     const int64_t topk_ws_batch = std::min<int64_t>(max_chunk_, 128);
     idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(topk_ws_batch)), "idx_topk_ws");
     dsa_split_ws_ = DeviceBuffer<float>(
@@ -525,7 +534,6 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     moe_weights_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k), "moe_weights");
     moe_ids_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.top_k), "moe_ids");
     moe_lat_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_lat");
-    moe_x_grouped_ = alloc_act(max_chunk_ * dm.top_k * dm.exp_latent, "moe_x_grouped");
     const int64_t exp_h_ld = (dm.exp_hidden % 2048 == 0) ? (dm.exp_hidden + 64) : dm.exp_hidden;
     moe_h_ = alloc_act(max_chunk_ * dm.top_k * exp_h_ld, "moe_h");
     moe_partial_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent), "moe_partial");
@@ -558,6 +566,12 @@ Mistral5Session::~Mistral5Session() {
     for (auto &st : seqs_) {
         if (st.copy_stream) (void)hipStreamDestroy(st.copy_stream);
     }
+    if (routed_stream_) {
+        (void)hipStreamSynchronize(routed_stream_);
+        (void)hipStreamDestroy(routed_stream_);
+    }
+    if (routed_start_ev_) (void)hipEventDestroy(routed_start_ev_);
+    if (routed_done_ev_) (void)hipEventDestroy(routed_done_ev_);
     if (stream_) (void)hipStreamDestroy(stream_);
 }
 
@@ -1113,7 +1127,10 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     }
     for (const auto &r : runs) {
         VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kGdnAttn);
-        run_dsa_attention(b, dsa_layer_idx, r, query0, save_verify);
+        for (int64_t off = 0, n = 0; off < r.rows; off += n) {
+            n = runtime::prefill_slice(off, r.rows, r.rows);
+            run_dsa_attention(b, dsa_layer_idx, {r.seq, r.first + off, n, r.pos + off}, query0, save_verify);
+        }
     }
 
     if (b.attn_wo.bits == 10 && T <= 32) {
@@ -1140,11 +1157,14 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     const size_t off = static_cast<size_t>(run.first) * elem_bytes_;
     auto *qkv = dsa_qkv_.get() + off * (q_dim + 2 * kv_dim);
     // A single-row segment already has contiguous Q, even inside a packed batch.
+    // The Fast KV8 prefill kernel takes the row stride of the merged projection.
     // The attention read precedes reuse of dsa_qkv_ on the same stream.
-    const bool direct_q = T == 1;
+    const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
+    const bool strided_q = use_kv8 && T > 32 && act == Act::BF16 && attn_precision_ == AttnPrecision::Fast &&
+                           dm.n_heads == 16 && dm.head_dim == 256;
+    const bool direct_q = T == 1 || strided_q;
     auto *q = direct_q ? qkv : dsa_q_.get() + off * q_dim;
     auto *ao = dsa_ao_.get() + off * q_dim;
-    const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
     uint8_t *k_idx_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_bk_base(dsa_layer_idx) : kv_pool_->mtp_bk_base();
     const int32_t *bt = st.dev_block_table.get();
     const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
@@ -1242,10 +1262,11 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         }
         {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kFlashAttn);
-            if (!dsa_tiled_ || !dsa_mqa_attention_kv8_tiled(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
-                                                            dm.dsa_topk, attn_scale, act, stream_, sws)) {
-                dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
-                                      attn_scale, act, stream_, sws, attn_precision_);
+            if (!dsa_tiled_ || strided_q ||
+                !dsa_mqa_attention_kv8_tiled(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
+                                             attn_scale, act, stream_, sws)) {
+                dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk, attn_scale,
+                                      act, stream_, sws, attn_precision_, strided_q ? q_dim + 2 * kv_dim : 0);
             }
         }
         if (!save_verify) {
@@ -1262,6 +1283,48 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         }
     }
 }
+
+// Runs the routed experts of a block on routed_stream_ while stream_ goes on with the GDP mixer. They read s_in_buf_ and
+// write moe_*, x_packed_ and routed_out_. Until join() nothing on stream_ may write the first or touch the others.
+// If something throws before join(), the destructor waits for the routed launches, so none is left behind that could
+// write into the next forward.
+class Mistral5Session::RoutedFork {
+public:
+    explicit RoutedFork(Mistral5Session &s) : s_(s) {}
+    RoutedFork(const RoutedFork &) = delete;
+    ~RoutedFork() {
+        if (open_) (void)hipStreamSynchronize(s_.routed_stream_);
+    }
+    void fork(const Mistral5Model::Block &b, int64_t T) {
+        FAF_HIP_CHECK(hipEventRecord(s_.routed_start_ev_, s_.stream_), "routed_start record");
+        open_ = true;
+        FAF_HIP_CHECK(hipStreamWaitEvent(s_.routed_stream_, s_.routed_start_ev_, 0), "routed_stream wait start");
+        {
+            const Redirect to_routed(s_);
+            s_.run_moe_routed(b, s_.s_in_buf_.get(), T);
+        }
+        FAF_HIP_CHECK(hipEventRecord(s_.routed_done_ev_, s_.routed_stream_), "routed_done record");
+    }
+    bool open() const { return open_; }
+    void join() {
+        FAF_HIP_CHECK(hipStreamWaitEvent(s_.stream_, s_.routed_done_ev_, 0), "stream wait routed_done");
+        open_ = false;
+    }
+
+private:
+    // Swaps the streams, so that no launch or profiler span of the routed experts can miss the redirection.
+    struct Redirect {
+        Mistral5Session &s;
+        explicit Redirect(Mistral5Session &session) : s(session) { flip(); }
+        ~Redirect() { flip(); }
+        void flip() {
+            std::swap(s.stream_, s.routed_stream_);
+            s.prof_.stream = s.stream_;
+        }
+    };
+    Mistral5Session &s_;
+    bool open_ = false;
+};
 
 // The routed experts, from the router to routed_out_. Each step needs the one before it.
 bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void *s_in, int64_t T, int step) {
@@ -1305,7 +1368,7 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
                              stream_);
             linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
                                                               moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
-                                                              act, stream_, moe_x_grouped_.get(), h_ld);
+                                                              act, stream_, h_ld);
             linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
                                                  moe_weights_.get(), moe_ws_.get(), moe_ws_.size(), moe_partial_.get(),
                                                  T, dm.top_k, moe_acc_dst, act, stream_, b.moe_expert_norm,
@@ -1354,16 +1417,16 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
     return false;
 }
 
+void Mistral5Session::run_moe_routed(const Mistral5Model::Block &b, const void *s_in, int64_t T) {
+    for (int step = 0; moe_routed_step(b, s_in, T, step); ++step) {
+    }
+}
+
 void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out,
-                                  int64_t T, bool shared_from_rot, bool routed_beside) {
+                                  int64_t T, bool shared_from_rot, bool routed_already_run) {
     const auto &dm = model_.dims();
     const Act act = model_.act();
-
-    // Router, routed experts and latent projections; with routed_beside run_block already issues them as a second lane.
-    if (!routed_beside) {
-        for (int step = 0; moe_routed_step(b, s_in, T, step); ++step) {
-        }
-    }
+    if (!routed_already_run) run_moe_routed(b, s_in, T);
 
     // 3. Shared expert (out = shared(f_in) or ht4_sc_.y_f32 when shared_from_rot && T <= 16)
     if (shared_from_rot) {
@@ -1380,10 +1443,7 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
             run_ht4(b.shared_w2.ht4);
         } else {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-            const int64_t w2_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.shared_w2.ht4.K * 2)) & ~int64_t(127);
-            const bool can_pack = (T >= 512 && (T & 15) == 0 && (b.shared_w2.ht4.N & 127) == 0 &&
-                                   (b.shared_w2.ht4.K & 127) == 0 && w2_max_ns >= 512 &&
-                                   (std::min(w2_max_ns, b.shared_w2.ht4.N) / 128) * ((T + 127) / 128) >= 120);
+            const bool can_pack = ht4_takes_packed(b.shared_w2.ht4, T);
             const bool packed = ht4_x_packed_
                 ? (ht4_x_packed_ = false,
                    linear_ht4_clamped_relu2_rot_from_packed_rot(
@@ -1425,12 +1485,13 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const Act act = model_.act();
     const Mistral5BlockInfo &bi = dm.blocks[static_cast<size_t>(b_idx)];
     const Mistral5Model::Block &b = model_.block(b_idx);
-
-    // FAF_M5_OVERLAP=1: overlap independent launches of a decode or verify forward (kernels/launch_lanes.hpp). The
-    // routed experts read only s_in_buf_, which the first launch below writes, so they run beside the mixer and the
-    // shared expert. The HT4 shared expert keeps to ht4_sc_; the Q8 one would share moe_h_ with them.
+    // Overlap independent launches of a decode or verify forward (kernels/launch_lanes.hpp), or run routed experts on
+    // routed_stream_ beside the GDP mixer in prefill (RoutedFork). The routed experts read only s_in_buf_, which the
+    // first launch below writes. The HT4 shared expert keeps to ht4_sc_ on decode (T <= 16) and reuses moe_h_ on prefill
+    // (T > 32), so RoutedFork joins before run_moe_ffn while LaunchLanes joins after.
     const bool shared_rot = bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
                             b.shared_w1.bits == 10 && b.shared_w2.bits == 10;
+    RoutedFork routed(*this);
     // A prefill chunk keeps one launch after another, whatever its size.
     const bool decode = (save_verify || T == 1) && T <= kMaxOverlapRows;
     LaunchLanes lanes(stream_, overlap_launches_ && decode && !VerifyProfiler::instance().active);
@@ -1493,6 +1554,12 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                              act, stream_);
             });
         }
+        // With HT4 projections the mixer only uses the scratch of ht4_sc_, the routed experts x_packed_ and expand_ws_.
+        // in_proj stays in front of the fork: it keeps all matrix units busy and its weight strips fill the MALL.
+        if (routed_stream_ != nullptr && T > 32 && runs.size() == 1 && !save_verify && shared_rot &&
+            b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active) {
+            routed.fork(b, T);
+        }
 
         GdpFrontShape fs;
         fs.T = T;
@@ -1512,8 +1579,9 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 if (act == Act::BF16 && gdp_precision_ != GdpPrecision::Exact && dm.gdp_hk == dm.gdp_hv &&
                     dm.gdp_dk == 128 && dm.gdp_dv == 64 && dm.gdp_nh == 3) {
                     const bool half_u = (gdp_precision_ == GdpPrecision::HalfU);
-                    for (int64_t t0 = 0; t0 < T; t0 += kGdpWyStripTokens) {
-                        const int64_t nt = std::min<int64_t>(kGdpWyStripTokens, T - t0);
+                    for (int64_t t0 = 0, nt = 0; t0 < T; t0 += nt) {
+                        const int64_t left = runtime::prefill_slice(t0, T, runtime::kPrefillPassRows);
+                        nt = left <= kGdpWyStripTokens + kGdpWyStripTail ? left : kGdpWyStripTokens;
                         GdpFrontShape sf = fs;
                         sf.T = nt;
                         const bool first = (t0 == 0);
@@ -1550,10 +1618,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 }
             };
             if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
-                const int64_t wo_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.gdp_wo.ht4.K * 2)) & ~int64_t(127);
-                const bool use_packed_wo = (T >= 512 && (T & 15) == 0 && (b.gdp_wo.ht4.N & 127) == 0 &&
-                                            (b.gdp_wo.ht4.K & 127) == 0 && wo_max_ns >= 512 &&
-                                            (std::min(wo_max_ns, b.gdp_wo.ht4.N) / 128) * ((T + 127) / 128) >= 120);
+                const bool use_packed_wo = ht4_takes_packed(b.gdp_wo.ht4, T);
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
                     uint16_t *rot_dst = nullptr;
@@ -1705,13 +1770,11 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const bool shared_w1_ht4 = (bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
                                 b.shared_w1.bits == 10 && b.shared_w2.bits == 10);
     const bool fused_mixer_to_ffn = fuse_wr_prefill && !mixer_y_rot_ready && (ffn_w1_ht4 || shared_w1_ht4);
+    const bool fused_mixer_to_next = fuse_wr_prefill && !mixer_y_rot_ready && bi.ffn == 0 && next_block != nullptr;
 
     auto can_wr_pack = [&](const Ht4DeviceView &w) {
-        if (act != Act::BF16 || T < 512 || (T & 15) != 0 || dm.num_res < 1 || dm.num_res > 4 ||
-            (dm.d % 128) != 0 || dm.d > 4096 || (w.N & 127) != 0 || (w.K & 127) != 0)
-            return false;
-        const int64_t max_ns = ((24LL * 1024 * 1024) / ((size_t)w.K * 2)) & ~int64_t(127);
-        return max_ns >= 512 && (std::min(max_ns, w.N) / 128) * ((T + 127) / 128) >= 120;
+        return act == Act::BF16 && dm.num_res >= 1 && dm.num_res <= 4 && (dm.d % 128) == 0 && dm.d <= 4096 &&
+               ht4_takes_packed(w, T);
     };
 
     if (fused_mixer_to_ffn) {
@@ -1737,13 +1800,13 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, mixer_sv, nullptr, b.attn_write_logit,
                                         b.attn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
                                         ablit_attn_w, ablit_pos_only, ablit_rank);
-    } else {
+    } else if (!fused_mixer_to_next) {
         wide_residual_write(streams_.get(), mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit,
                             dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_attn_w, ablit_pos_only,
                             ablit_rank);
     }
 
-    auto finish_ffn_write = [&](const void *extra_upd) {
+    auto finish_write = [&](const void *upd, const void *extra_upd, const float *write_logit, const float *ret_logit) {
         const Ht4DeviceView *nxt_w = nullptr;
         if (fuse_wr_prefill && next_block != nullptr && next_info != nullptr) {
             if (next_info->mixer == 'M' && next_block->gdp_in_proj.bits == 10) nxt_w = &next_block->gdp_in_proj.ht4;
@@ -1757,28 +1820,29 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             if (pack_nxt) {
                 ht4_sc_.ensure_prefill_ws(T * dm.d, 12LL * 1024 * 1024);
                 wide_residual_write_read_rmsnorm_fwht128_in_f16(
-                    streams_.get(), ffn_out_.get(), extra_upd, b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget,
+                    streams_.get(), upd, extra_upd, write_logit, ret_logit, dm.max_forget,
                     next_block->attn_read_logit, next_block->attn_norm, nxt_w->su, x_buf_.get(), ht4_sc_.x_packed_f16,
                     T, dm.num_res, dm.d, dm.norm_eps, act, stream_, nsc_read, nsc_norm, nsc_out, /*pack_out=*/true);
                 ht4_x_packed_ = true;
             } else {
                 ht4_sc_.ensure_x(T * dm.d);
                 wide_residual_write_read_rmsnorm_fwht128_in_f16(
-                    streams_.get(), ffn_out_.get(), extra_upd, b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget,
+                    streams_.get(), upd, extra_upd, write_logit, ret_logit, dm.max_forget,
                     next_block->attn_read_logit, next_block->attn_norm, nxt_w->su, x_buf_.get(), ht4_sc_.x_f16, T,
                     dm.num_res, dm.d, dm.norm_eps, act, stream_, nsc_read, nsc_norm, nsc_out);
                 ht4_x_packed_ = false;
             }
         } else {
             ht4_x_packed_ = false;
-            wide_residual_write(streams_.get(), ffn_out_.get(), extra_upd, b.ffn_write_logit, b.ffn_ret_logit,
-                                dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only,
-                                ablit_rank);
+            wide_residual_write(streams_.get(), upd, extra_upd, write_logit, ret_logit, dm.max_forget, T, dm.num_res,
+                                dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only, ablit_rank);
         }
     };
 
     // 2. FFN
-    if (bi.ffn == '-') {
+    if (fused_mixer_to_next) {
+        finish_write(mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit);
+    } else if (bi.ffn == '-') {
         if (b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10) {
             ht4_sc_.ensure_x(T * std::max(b.ffn_w1.ht4.K, b.ffn_w2.ht4.K));
             if (!fused_mixer_to_ffn) {
@@ -1806,10 +1870,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             } else {
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-                    const int64_t w2_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.ffn_w2.ht4.K * 2)) & ~int64_t(127);
-                    const bool can_pack = (T >= 512 && (T & 15) == 0 && (b.ffn_w2.ht4.N & 127) == 0 &&
-                                           (b.ffn_w2.ht4.K & 127) == 0 && w2_max_ns >= 512 &&
-                                           (std::min(w2_max_ns, b.ffn_w2.ht4.N) / 128) * ((T + 127) / 128) >= 120);
+                    const bool can_pack = ht4_takes_packed(b.ffn_w2.ht4, T);
                     const bool packed = ht4_x_packed_
                         ? (ht4_x_packed_ = false,
                            linear_ht4_clamped_relu2_rot_from_packed_rot(
@@ -1828,7 +1889,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                             ffn_out_.get(), nullptr, T, act, stream_, &ht4_sc_);
                     }
                 }
-                finish_ffn_write(nullptr);
+                finish_write(ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit);
             }
         } else if (T > 16 && act == Act::BF16 && b.ffn_w1.bits == 8 && b.ffn_w2.bits == 8 &&
                    b.ffn_w1.q8.G == 64 && b.ffn_w1.q8.layout == WeightLayout::Panel16 &&
@@ -1869,14 +1930,17 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                                           b.shared_w1.ht4.su, nullptr, ht4_sc_.x_f16, T, dm.num_res,
                                                           dm.d, dm.norm_eps, act, stream_);
             }
-            run_moe_ffn(b, s_in_buf_.get(), nullptr, ffn_out_.get(), T, /*shared_from_rot=*/true, routed_beside);
-            if (routed_beside) lanes.join();  // routed_out_ is read next
+            const bool routed_done = routed.open();
+            if (routed_done) routed.join();  // at T > 32 the shared expert reuses moe_h_
+            run_moe_ffn(b, s_in_buf_.get(), nullptr, ffn_out_.get(), T, /*shared_from_rot=*/true,
+                        routed_beside || routed_done);
+            if (routed_beside) lanes.join();  // at T <= 16 routed_out_ is read next
             if (T <= 32) {
                 fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.shared_w2.ht4.sv, routed_out_.get(),
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
                                                 dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only, ablit_rank);
             } else {
-                finish_ffn_write(routed_out_.get());
+                finish_write(ffn_out_.get(), routed_out_.get(), b.ffn_write_logit, b.ffn_ret_logit);
             }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -1950,6 +2014,14 @@ void Mistral5Session::set_ablit(const AblitSpec &spec) {
 void Mistral5Session::clear_ablit() { ablit_.reset(); }
 
 std::vector<float> Mistral5Session::forward(const std::vector<int32_t> &ids, int64_t n_logits, int seq) {
+    const int64_t tail = runtime::prefill_small_tail(static_cast<int64_t>(ids.size()));
+    if (tail > 0 && n_logits <= tail) {
+        // The candidate request belongs to the forward with the logits rows.
+        const bool cands = want_cands_, shortlist = want_shortlist_;
+        forward_impl(std::vector<int32_t>(ids.begin(), ids.end() - tail), 0, seq, /*save_verify=*/false);
+        want_cands_ = cands, want_shortlist_ = shortlist;
+        return forward_impl(std::vector<int32_t>(ids.end() - tail, ids.end()), n_logits, seq, /*save_verify=*/false);
+    }
     return forward_impl(ids, n_logits, seq, /*save_verify=*/false);
 }
 
@@ -2274,14 +2346,16 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     const bool allow_cross_fuse = (T > 32 && act == Act::BF16 && !out_block_residuals);
     for (int64_t i = 0; i < dm.n_blocks; ++i) {
         const bool no_ablit_pair =
-            !ablit_ || (ablit_->mlp_w[static_cast<size_t>(i)] == 0.0f &&
+            !ablit_ || (ablit_->attn_w[static_cast<size_t>(i)] == 0.0f &&
+                        ablit_->mlp_w[static_cast<size_t>(i)] == 0.0f &&
                         (i + 1 >= dm.n_blocks || ablit_->attn_w[static_cast<size_t>(i + 1)] == 0.0f));
         const bool can_fuse_next = allow_cross_fuse && no_ablit_pair && (i + 1 < dm.n_blocks);
         const Mistral5Model::Block *nb = can_fuse_next ? &model_.block(i + 1) : nullptr;
         const Mistral5BlockInfo *ni = can_fuse_next ? &dm.blocks[static_cast<size_t>(i + 1)] : nullptr;
         const bool will_fuse_next =
             can_fuse_next &&
-            ((dm.blocks[static_cast<size_t>(i)].ffn == '-' && model_.block(i).ffn_w1.bits == 10 &&
+            (dm.blocks[static_cast<size_t>(i)].ffn == 0 ||
+             (dm.blocks[static_cast<size_t>(i)].ffn == '-' && model_.block(i).ffn_w1.bits == 10 &&
               model_.block(i).ffn_w2.bits == 10) ||
              (dm.blocks[static_cast<size_t>(i)].ffn == 'E' && model_.block(i).moe_down_proj.bits != 10 &&
               model_.block(i).moe_up_proj.bits != 10 && model_.block(i).shared_w1.bits == 10 &&
@@ -2338,9 +2412,9 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                 const auto &mtp = model_.mtp();
                 const int64_t mc = std::min<int64_t>(max_chunk_, 512);
                 const QWeightView kv_proj = slice_rows(mtp.block.attn_qkv, dm.q_dim(), 2 * dm.kv_dim());
-                for (int64_t off = 0; off < n_pairs; off += mc) {
-                    const int64_t cn = std::min(mc, n_pairs - off);
+                for (int64_t off = 0, cn = 0; off < n_pairs; off += cn) {
                     const int64_t id_start = (pos0 == 0 ? 1 : 0) + off;
+                    cn = runtime::prefill_slice(id_start, T, mc);
                     if (!need_ids_dev && cn <= 16) {
                         if (cn == 1) {
                             if (model_.embed_is_q8()) {

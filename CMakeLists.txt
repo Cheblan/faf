@@ -365,6 +365,7 @@ faf_add_exe(test_think_nudge faf_serve)
 faf_add_exe(test_chat_template faf_serve)
 faf_add_exe(test_anthropic_api faf_serve)
 faf_add_exe(test_suffix_draft faf_serve)
+faf_add_exe(test_prefill_slices faf_serve)
 faf_add_exe(test_suffix_engine faf_serve)
 faf_add_exe(bench_suffix_replay faf_serve)
 faf_add_exe(test_responses_api faf_serve)
@@ -383,6 +384,8 @@ faf_hip_sources(test_wmma_decode_order tools/test_wmma_decode_order.hip)
 target_link_libraries(test_wmma_decode_order PRIVATE faf_kernels faf_formats)
 faf_add_exe(bench_wmma_packed faf_kernels faf_formats)
 faf_add_exe(bench_ht4_prefill faf_kernels faf_formats)
+faf_add_exe(bench_prefill_ideas faf_kernels faf_formats)
+faf_hip_sources(bench_prefill_ideas tools/prefill_ideas_ring.hip)
 faf_add_exe(bench_dsa_idx faf_kernels faf_formats)
 faf_add_exe(bench_dsa_attn faf_kernels faf_formats)
 faf_add_exe(bench_dsa_tiled faf_kernels faf_formats)
@@ -391,6 +394,7 @@ faf_add_exe(test_mistral5_kernels faf_kernels faf_formats)
 faf_add_exe(test_mistral5_paged_kv faf_serve_model)
 faf_add_exe(test_mistral5_overlap faf_model)
 faf_add_exe(test_mistral5_runtime faf_serve_model)
+faf_add_exe(test_mistral5_prefill_overlap faf_serve_model)
 faf_add_exe(test_mistral5_serve faf_serve_model)
 faf_add_exe(extract_mistral5_uncensor faf_serve_model)
 faf_add_exe(bench_linear_m faf_kernels faf_formats faf_runtime)
@@ -433,6 +437,7 @@ add_custom_target(tests DEPENDS
     test_server_config
     test_think_nudge
     test_suffix_draft
+    test_prefill_slices
     test_suffix_engine
     test_responses_api
     test_anthropic_api
@@ -442,6 +447,7 @@ add_custom_target(tests DEPENDS
     test_linear_q6
     test_wmma_decode_order
     test_mistral5_kernels
+    test_mistral5_prefill_overlap
     test_q8_experts
     test_ngram_cache
     test_ngram_in_ram
