@@ -519,15 +519,6 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     moe_x_grouped_ = alloc_act(max_chunk_ * dm.top_k * dm.exp_latent, "moe_x_grouped");
     const int64_t exp_h_ld = (dm.exp_hidden % 2048 == 0) ? (dm.exp_hidden + 64) : dm.exp_hidden;
     moe_h_ = alloc_act(max_chunk_ * dm.top_k * exp_h_ld, "moe_h");
-    if ((max_chunk_ * dm.top_k) / dm.experts >= 128 && (dm.exp_hidden % 128) == 0 && (dm.exp_latent % 128) == 0) {
-        const int64_t max_S = max_chunk_ * dm.top_k;
-        moe_max_tiles_ = max_S / 128 + dm.experts + 2;
-        moe_h_tc_ = DeviceBuffer<uint16_t>(static_cast<size_t>(moe_max_tiles_ * dm.exp_hidden * 128), "moe_h_tc");
-        moe_live_mask_ =
-            DeviceBuffer<uint32_t>(static_cast<size_t>(moe_max_tiles_ * (dm.exp_hidden >> 5)), "moe_live_mask");
-        moe_live_k_ = DeviceBuffer<uint16_t>(static_cast<size_t>(moe_max_tiles_ * dm.exp_hidden), "moe_live_k");
-        moe_n_live_ = DeviceBuffer<int32_t>(static_cast<size_t>(moe_max_tiles_), "moe_n_live");
-    }
     moe_partial_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent), "moe_partial");
     moe_e_acc_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_e_acc");
     const size_t moe_ws_bytes = std::max<size_t>(
@@ -1002,7 +993,7 @@ void Mistral5Session::run_linear(const void *x, const QWeightView &w, void *y, i
     if (M > 16 && (w.q8.K % 64) == 0 && (w.q8.N >= w.q8.K || M >= 29)) {
         linear_pack_x_f16(x, x_packed_.get(), M, w.q8.K, act, stream_);
         linear_q8_wmma_packed(x_packed_.get(), w.q8, y, M, out_act, stream_,
-                              expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                              expand_ws_.size() ? expand_ws_.get() : nullptr, expand_ws_.size() * sizeof(uint16_t));
     } else {
         linear_q8(x, w.q8, y, M, act, out_act, stream_);
     }
@@ -1289,40 +1280,14 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                                  : dm.exp_hidden;
         moe_group_routes(moe_ids_.get(), T, dm.top_k, dm.experts, moe_ws_.get(), moe_ws_.size(), moe_err_.get(),
                          stream_);
-        static const bool sparse_tc_enabled = []() {
-            const char *e = std::getenv("FAF_M5_SPARSE");
-            return e == nullptr || std::atoi(e) != 0;
-        }();
-        static const int32_t sparse_tc_thr = []() {
-            const char *e = std::getenv("FAF_M5_SPARSE_THR");
-            return e ? static_cast<int32_t>(std::atoi(e)) : 0;
-        }();
-        const int64_t S_cur = T * dm.top_k;
-        const bool use_sparse_tc = sparse_tc_enabled && act == Act::BF16 && moe_max_tiles_ > 0 &&
-                                   (S_cur / dm.experts) >= 128 && b.experts_w1.layout == WeightLayout::RowMajor &&
-                                   b.experts_w2.layout == WeightLayout::ColMajor && (dm.exp_hidden % 128) == 0 &&
-                                   (dm.exp_latent % 128) == 0;
-        if (use_sparse_tc) {
-            Mxfp4SparseTcView tc{moe_h_tc_.get(), moe_live_mask_.get(), moe_live_k_.get(), moe_n_live_.get(),
-                                 moe_max_tiles_,  dm.exp_hidden,        sparse_tc_thr};
-            linear_mxfp4_experts_gather_clamped_relu2_grouped_sparse_tc(moe_lat_.get(), b.experts_w1, dm.experts,
-                                                                        moe_ws_.get(), moe_ws_.size(), T, dm.top_k, tc,
-                                                                        dm.clamp_scale, act, stream_,
-                                                                        moe_x_grouped_.get());
-            linear_mxfp4_experts_combine_grouped_sparse_tc(tc, b.experts_w2, dm.experts, moe_ids_.get(),
-                                                           moe_weights_.get(), moe_ws_.get(), moe_ws_.size(),
-                                                           moe_partial_.get(), T, dm.top_k, moe_acc_dst, act,
-                                                           stream_, b.moe_expert_norm, dm.norm_eps, moe_up_packed);
-        } else {
-            linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
-                                                              moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
-                                                              act, stream_, moe_x_grouped_.get(), h_ld);
-            linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
-                                                 moe_weights_.get(), moe_ws_.get(), moe_ws_.size(), moe_partial_.get(),
-                                                 T, dm.top_k, moe_acc_dst, act, stream_, b.moe_expert_norm,
-                                                 dm.norm_eps, h_ld, /*bf16_partial=*/(act == Act::BF16),
-                                                 moe_up_packed);
-        }
+        linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
+                                                          moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
+                                                          act, stream_, moe_x_grouped_.get(), h_ld);
+        linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
+                                             moe_weights_.get(), moe_ws_.get(), moe_ws_.size(), moe_partial_.get(),
+                                             T, dm.top_k, moe_acc_dst, act, stream_, b.moe_expert_norm,
+                                             dm.norm_eps, h_ld, /*bf16_partial=*/(act == Act::BF16),
+                                             moe_up_packed);
     } else if (T >= 2) {
         {
             VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kMoeGu);
@@ -1355,7 +1320,7 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
         PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
         VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kDenseLin);
         linear_q8_wmma_packed(x_packed_.get(), b.moe_up_proj.q8, routed_out_.get(), T, act, stream_,
-                              expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                              expand_ws_.size() ? expand_ws_.get() : nullptr, expand_ws_.size() * sizeof(uint16_t));
     } else {
         run_linear(moe_e_acc_.get(), b.moe_up_proj, routed_out_.get(), T, act);
     }
@@ -1403,9 +1368,10 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
         linear_pack_x_f16(f_in, x_packed_.get(), T, b.shared_w1.q8.K, act, stream_);
         linear_q8_wmma_packed_relu2_pack_f16(x_packed_.get(), b.shared_w1.q8,
                                              reinterpret_cast<uint16_t *>(moe_h_.get()), T, dm.clamp_scale, stream_,
-                                             expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                                             expand_ws_.size() ? expand_ws_.get() : nullptr,
+                                             expand_ws_.size() * sizeof(uint16_t));
         linear_q8_wmma_packed(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.q8, out, T, act, stream_,
-                              expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                              expand_ws_.size() ? expand_ws_.get() : nullptr, expand_ws_.size() * sizeof(uint16_t));
     } else {
         run_linear(f_in, b.shared_w1, moe_h_.get(), T, act);
         clamped_relu2(moe_h_.get(), moe_h_.get(), T * dm.exp_hidden, dm.clamp_scale, act, stream_);
@@ -1818,9 +1784,11 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 linear_pack_x_f16(x_buf_.get(), x_packed_.get(), T, b.ffn_w1.q8.K, act, stream_);
                 linear_q8_wmma_packed_relu2_pack_f16(x_packed_.get(), b.ffn_w1.q8,
                                                      reinterpret_cast<uint16_t *>(ffn_mid_.get()), T, dm.clamp_scale,
-                                                     stream_, expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                                                     stream_, expand_ws_.size() ? expand_ws_.get() : nullptr,
+                                                     expand_ws_.size() * sizeof(uint16_t));
                 linear_q8_wmma_packed(reinterpret_cast<const uint16_t *>(ffn_mid_.get()), b.ffn_w2.q8, ffn_out_.get(),
-                                      T, act, stream_, expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                                      T, act, stream_, expand_ws_.size() ? expand_ws_.get() : nullptr,
+                                      expand_ws_.size() * sizeof(uint16_t));
             }
             wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
                                 dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
