@@ -2303,7 +2303,6 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     // (5-6.25 MiB) stays hot in MALL across linear_bf16w_wmma(router) + moe_router (0-ULP).
     auto hc_inject_and_mix = [&](const Qwen4ExpModel::Hc &hc, bool inject, const uint16_t *router_w = nullptr,
                                  bool router_sep = false, uint32_t *l_router_err = nullptr) {
-        PrefillSpanGuard pg(prof, PrefillProfiler::kHcMix);
         float *w_in = inject ? w_in_.get() : nullptr;
         uint8_t *X = x_.get();
         float *ws = hc_ws_.get();
@@ -2317,18 +2316,22 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             float *hs = h_.get() + (size_t)(t0 * D.r);
             float *ws_in = w_in ? (w_in + (size_t)(t0 * D.H)) : nullptr;
             float *invs = inv_.get() + (size_t)(t0 * D.H);
-            kernels::hc_inject_inv(xs, w_in_.get() + (size_t)(t0 * D.H), ys, tn, D.H, D.d, D.eps, invs, act, stream_);
-            if (hc.down.bits == 8)
-                kernels::hc_mix_down_wmma(xs, hc.down.q8, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
-                                          invs, ws, hc_ws_bytes_, act, stream_, true);
-            else
-                kernels::hc_mix_down_wmma(xs, hc.down.q4, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
-                                          invs, ws, hc_ws_bytes_, act, stream_, true);
-            if (hc.up.bits == 8)
-                kernels::hc_mix_up_wmma(hs, hc.up.q8, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
-            else
-                kernels::hc_mix_up_wmma(hs, hc.up.q4, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
+            {
+                PrefillSpanGuard pg(prof, PrefillProfiler::kHcMix);
+                kernels::hc_inject_inv(xs, w_in_.get() + (size_t)(t0 * D.H), ys, tn, D.H, D.d, D.eps, invs, act, stream_);
+                if (hc.down.bits == 8)
+                    kernels::hc_mix_down_wmma(xs, hc.down.q8, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
+                                              invs, ws, hc_ws_bytes_, act, stream_, true);
+                else
+                    kernels::hc_mix_down_wmma(xs, hc.down.q4, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
+                                              invs, ws, hc_ws_bytes_, act, stream_, true);
+                if (hc.up.bits == 8)
+                    kernels::hc_mix_up_wmma(hs, hc.up.q8, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
+                else
+                    kernels::hc_mix_up_wmma(hs, hc.up.q4, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
+            }
             if (router_w != nullptr) {
+                PrefillSpanGuard pg(prof, PrefillProfiler::kRouter);
                 float *rl = router_logits_.get() + (size_t)(t0 * (D.experts + 1));
                 kernels::linear_bf16w_wmma(us, router_w, rl, tn, D.experts + 1, D.d, act, Act::F32, stream_);
                 kernels::moe_router(rl, D.experts + 1, tn, D.experts, D.top_k,

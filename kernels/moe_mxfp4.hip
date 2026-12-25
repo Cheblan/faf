@@ -1734,20 +1734,90 @@ void mxfp4_swz_128x128_bk64_kernel(const uint16_t *__restrict__ x, const uint8_t
         }
         lds_barrier();
         if (lrm > 0) {
+#if defined(__gfx1151__)
+            if (lrm == 4) {
+                // 3-bank VGPR operand layout with A0/A1 ping-pong and partial lgkmcnt(2) (0-ULP):
+                // C in v[80..143] (bank 0), A0/A1 in v[145..160] (bank 1), B0/B1 in v[162..177] (bank 2).
+                auto lds_off = [](const __attribute__((address_space(3))) void *ptr) -> uint32_t {
+                    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+                };
+                const uint32_t oa0 = lds_off((const __attribute__((address_space(3))) void *)&s_a[0][(wm * 64 + col) ^ 0]);
+                const uint32_t oa1 = lds_off((const __attribute__((address_space(3))) void *)&s_a[1][(wm * 64 + col) ^ 1]);
+                const uint32_t oa2 = lds_off((const __attribute__((address_space(3))) void *)&s_a[2][(wm * 64 + col) ^ 2]);
+                const uint32_t oa3 = lds_off((const __attribute__((address_space(3))) void *)&s_a[3][(wm * 64 + col) ^ 3]);
+                const uint32_t oa4 = lds_off((const __attribute__((address_space(3))) void *)&s_a[4][(wm * 64 + col) ^ 4]);
+                const uint32_t oa5 = lds_off((const __attribute__((address_space(3))) void *)&s_a[5][(wm * 64 + col) ^ 5]);
+                const uint32_t oa6 = lds_off((const __attribute__((address_space(3))) void *)&s_a[6][(wm * 64 + col) ^ 6]);
+                const uint32_t oa7 = lds_off((const __attribute__((address_space(3))) void *)&s_a[7][(wm * 64 + col) ^ 7]);
+                const uint32_t ob0 = lds_off((const __attribute__((address_space(3))) void *)&s_b[0][(wn * 32 + col) ^ 0]);
+                const uint32_t ob1 = lds_off((const __attribute__((address_space(3))) void *)&s_b[1][(wn * 32 + col) ^ 1]);
+                const uint32_t ob2 = lds_off((const __attribute__((address_space(3))) void *)&s_b[2][(wn * 32 + col) ^ 2]);
+                const uint32_t ob3 = lds_off((const __attribute__((address_space(3))) void *)&s_b[3][(wn * 32 + col) ^ 3]);
+                const uint32_t ob4 = lds_off((const __attribute__((address_space(3))) void *)&s_b[4][(wn * 32 + col) ^ 4]);
+                const uint32_t ob5 = lds_off((const __attribute__((address_space(3))) void *)&s_b[5][(wn * 32 + col) ^ 5]);
+                const uint32_t ob6 = lds_off((const __attribute__((address_space(3))) void *)&s_b[6][(wn * 32 + col) ^ 6]);
+                const uint32_t ob7 = lds_off((const __attribute__((address_space(3))) void *)&s_b[7][(wn * 32 + col) ^ 7]);
+#define FAF_W1_PP(OA0, OA1, OB0, OB1) \
+    "ds_load_b128 v[162:165], %" #OB0 " offset:0\n" \
+    "ds_load_b128 v[166:169], %" #OB1 " offset:0\n" \
+    "ds_load_b128 v[170:173], %" #OB0 " offset:256\n" \
+    "ds_load_b128 v[174:177], %" #OB1 " offset:256\n" \
+    "ds_load_b128 v[145:148], %" #OA0 " offset:0\n" \
+    "ds_load_b128 v[149:152], %" #OA1 " offset:0\n" \
+    "ds_load_b128 v[153:156], %" #OA0 " offset:256\n" \
+    "ds_load_b128 v[157:160], %" #OA1 " offset:256\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[80:87],   v[145:152], v[162:169], v[80:87]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[88:95],   v[145:152], v[170:177], v[88:95]\n" \
+    "ds_load_b128 v[145:148], %" #OA0 " offset:512\n" \
+    "ds_load_b128 v[149:152], %" #OA1 " offset:512\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[96:103],  v[153:160], v[162:169], v[96:103]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[104:111], v[153:160], v[170:177], v[104:111]\n" \
+    "ds_load_b128 v[153:156], %" #OA0 " offset:768\n" \
+    "ds_load_b128 v[157:160], %" #OA1 " offset:768\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[112:119], v[145:152], v[162:169], v[112:119]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[120:127], v[145:152], v[170:177], v[120:127]\n" \
+    "s_waitcnt lgkmcnt(0)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[128:135], v[153:160], v[162:169], v[128:135]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[136:143], v[153:160], v[170:177], v[136:143]\n"
+                asm volatile(
+                    FAF_W1_PP(8, 9, 16, 17)
+                    FAF_W1_PP(10, 11, 18, 19)
+                    FAF_W1_PP(12, 13, 20, 21)
+                    FAF_W1_PP(14, 15, 22, 23)
+                    : "+{v[80:87]}"(acc[0][0]),   "+{v[88:95]}"(acc[0][1]),
+                      "+{v[96:103]}"(acc[1][0]),  "+{v[104:111]}"(acc[1][1]),
+                      "+{v[112:119]}"(acc[2][0]), "+{v[120:127]}"(acc[2][1]),
+                      "+{v[128:135]}"(acc[3][0]), "+{v[136:143]}"(acc[3][1])
+                    : "v"(oa0), "v"(oa1), "v"(oa2), "v"(oa3), "v"(oa4), "v"(oa5), "v"(oa6), "v"(oa7),
+                      "v"(ob0), "v"(ob1), "v"(ob2), "v"(ob3), "v"(ob4), "v"(ob5), "v"(ob6), "v"(ob7)
+                    : "memory",
+                      "v145","v146","v147","v148","v149","v150","v151","v152",
+                      "v153","v154","v155","v156","v157","v158","v159","v160",
+                      "v162","v163","v164","v165","v166","v167","v168","v169",
+                      "v170","v171","v172","v173","v174","v175","v176","v177"
+                );
+#undef FAF_W1_PP
+            } else
+#endif
+            {
 #pragma unroll
-            for (int p = 0; p < 8; p += 2) {
-                const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
-                const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
-                const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
-                const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
+                for (int p = 0; p < 8; p += 2) {
+                    const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
+                    const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
+                    const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
+                    const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    if (r < lrm) {
-                        const uint4 ua[2] = {s_a[p][(wm * 64 + r * 16 + col) ^ p],
-                                             s_a[p + 1][(wm * 64 + r * 16 + col) ^ (p + 1)]};
-                        const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
-                        acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
-                        acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
+                    for (int r = 0; r < 4; ++r) {
+                        if (r < lrm) {
+                            const uint4 ua[2] = {s_a[p][(wm * 64 + r * 16 + col) ^ p],
+                                                 s_a[p + 1][(wm * 64 + r * 16 + col) ^ (p + 1)]};
+                            const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
+                            acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
+                            acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
+                        }
                     }
                 }
             }
@@ -2979,6 +3049,581 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
         }
     }
     FAF_HIP_CHECK(hipGetLastError(), "moe_mxfp4 grouped combine launch");
+}
+
+// ---------------------------------------------------------------------------
+// Tile-channel sparse-K prefill path for BF16 MXFP4 MoE (ColMajor W2):
+//   W1 epilogue emits [wt, I, 128] skipping dead channels + 16 B/tile128 bitmask in MALL.
+//   k_build_live_k_from_mask compacts the bitmask into strictly ascending live_k (~0.05-0.14 ms/L).
+//   W2 reads coalesced 256 B uint4 from h_tc + direct L1-cached q_exp/sc_exp (167 VGPR, 0 spills).
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t mxfp4_nib_to_bf16_fast(uint32_t n, uint32_t s) {
+    const uint32_t mag = n & 7u;
+    const uint32_t sgn = (n & 8u) << 12;
+    // d_exp+1 packed 2b/entry for mag=0..7: [0,0,1,1,2,2,3,3] -> 0xFA50u (0.5, 1, 1.5, 2, 3, 4, 6)
+    const uint32_t de_p1 = (0xFA50u >> (mag * 2)) & 3u;
+    // mantissa bit 6 (0x40) for mag in {3,5,7} -> 0xA8u = 1010_1000b
+    const uint32_t mant = ((0xA8u >> mag) & 1u) << 6;
+    const uint32_t exp = (s + de_p1 - 1u) << 7;
+    const uint32_t nz = (mag != 0u && s != 0u) ? 0x7FFFu : 0u;
+    return sgn | ((exp | mant) & nz);
+}
+
+__device__ __forceinline__ uint32_t mxfp4_swar_has_rare_exp(uint32_t x) {
+    // Returns nonzero if ANY byte of x is == 1 or >= 254 (0xFE, 0xFF).
+    const uint32_t z1 = x ^ 0x01010101u;
+    const uint32_t eq1 = (z1 - 0x01010101u) & ~z1 & 0x80808080u;
+    const uint32_t nx = (~x) & 0xFEFEFEFEu;
+    const uint32_t ge254 = (nx - 0x01010101u) & ~nx & 0x80808080u;
+    return eq1 | ge254;
+}
+
+__device__ __forceinline__ void mxfp4_decode_b_wave_any(const uint8_t *__restrict__ q_exp,
+                                                        const uint8_t *__restrict__ sc_exp, int64_t halfN, int64_t N,
+                                                        int64_t q_col_off, int64_t sc_col_off, int32_t k_idx,
+                                                        int b_c_grp, int b_p, int b_k, const uint4 &qv,
+                                                        const uint4 &sv0, const uint4 &sv1, uint4 (&s_b)[8][128]) {
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    const uint32_t sw[8] = {sv0.x, sv0.y, sv0.z, sv0.w, sv1.x, sv1.y, sv1.z, sv1.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t word = qw[w];
+        const uint32_t sl = sw[w * 2 + 0], sh = sw[w * 2 + 1];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const uint32_t byte = (word >> (8 * b)) & 0xffu;
+            const uint32_t sp = (b < 2) ? (sl >> (16 * b)) : (sh >> (16 * (b - 2)));
+            const int gc0 = b_c_grp * 32 + w * 8 + 2 * b;
+            reinterpret_cast<uint16_t *>(&s_b[b_p][gc0 ^ b_p])[b_k] =
+                static_cast<uint16_t>(mxfp4_nib_to_bf16_fast(byte & 15u, sp & 0xffu));
+            reinterpret_cast<uint16_t *>(&s_b[b_p][(gc0 + 1) ^ b_p])[b_k] =
+                static_cast<uint16_t>(mxfp4_nib_to_bf16_fast(byte >> 4, (sp >> 8) & 0xffu));
+        }
+    }
+    const uint32_t rare = mxfp4_swar_has_rare_exp(sv0.x) | mxfp4_swar_has_rare_exp(sv0.y) |
+                          mxfp4_swar_has_rare_exp(sv0.z) | mxfp4_swar_has_rare_exp(sv0.w) |
+                          mxfp4_swar_has_rare_exp(sv1.x) | mxfp4_swar_has_rare_exp(sv1.y) |
+                          mxfp4_swar_has_rare_exp(sv1.z) | mxfp4_swar_has_rare_exp(sv1.w);
+    if (__builtin_expect(__any(rare != 0u), 0)) {
+        if (rare != 0u) {
+            const uint8_t *qp = q_exp + static_cast<int64_t>(k_idx) * halfN + q_col_off;
+            const uint8_t *sp = sc_exp + static_cast<int64_t>(k_idx >> 5) * N + sc_col_off;
+            static const float e2m1[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+#pragma unroll 1
+            for (int c = 0; c < 32; ++c) {
+                const uint32_t s = sp[c];
+                if (s == 1u || s >= 254u) {
+                    const uint32_t bv = qp[c >> 1];
+                    const uint32_t nib = (c & 1) ? (bv >> 4) : (bv & 15u);
+                    const uint32_t mag = nib & 7u, sgn = (nib & 8u) << 12;
+                    const uint16_t v =
+                        (mag == 0u) ? static_cast<uint16_t>(sgn)
+                                    : static_cast<uint16_t>(sgn | f32_to_bf16_bits(e2m1[mag] * ue8m0_to_f32(static_cast<uint8_t>(s))));
+                    reinterpret_cast<uint16_t *>(&s_b[b_p][(b_c_grp * 32 + c) ^ b_p])[b_k] = v;
+                }
+            }
+        }
+    }
+}
+
+__launch_bounds__(256) FAF_CUMODE __global__
+void mxfp4_swz_128x128_bk64_sparse_tc_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ w_q,
+                                             const uint8_t *__restrict__ w_sc, int64_t E,
+                                             const int32_t *__restrict__ ws, int64_t M, int64_t A, int64_t N,
+                                             int64_t K, int64_t x_ld, float clamp_scale,
+                                             uint16_t *__restrict__ h_tc, uint32_t *__restrict__ live_mask) {
+    const int64_t S = M * A;
+    const int64_t wt = static_cast<int64_t>(blockIdx.y);
+    int32_t n_tiles = 0, eid = 0, tile_s0 = 0, rows = 0;
+    read_grouped_tile<128>(ws, S, E, wt, n_tiles, eid, tile_s0, rows);
+    if (wt >= n_tiles || eid < 0 || eid >= E || rows <= 0) return;
+    const int64_t n0 = static_cast<int64_t>(blockIdx.x) * 128;
+    if (n0 >= N) return;
+
+    __shared__ __align__(16) union {
+        struct {
+            uint4 a[8][128];
+            uint4 b[8][128];
+        } ab;
+        uint16_t tile[128][128];  // [k_local][row], exact 32,768 B
+    } smem;
+
+    auto &s_a = smem.ab.a;
+    auto &s_b = smem.ab.b;
+
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int wm = wid >> 2, wn = wid & 3, col = lane & 15;
+    wmma_f32x8 acc[4][2] = {};
+    const int64_t nbk = K >> 5;
+    const int64_t exp_base = static_cast<int64_t>(eid) * N + n0;
+
+    const int a_p = tid & 7, a_r0 = tid >> 3;
+    auto load_a = [&](int64_t k0, int r) -> uint4 {
+        if (r >= rows) return make_uint4(0u, 0u, 0u, 0u);
+        return *reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(tile_s0 + r) * x_ld + k0 + a_p * 8);
+    };
+    const int b_r = tid >> 1, b_blk = tid & 1;
+    const bool b_live = (n0 + b_r) < N;
+    const int64_t b_wrow = exp_base + b_r;
+
+    uint4 a0 = load_a(0, a_r0), a1 = load_a(0, a_r0 + 32), a2 = load_a(0, a_r0 + 64), a3 = load_a(0, a_r0 + 96);
+    uint32_t bs = b_live ? w_sc[b_wrow * nbk + b_blk] : 0u;
+    uint4 bq4 = b_live ? *reinterpret_cast<const uint4 *>(w_q + b_wrow * (K >> 1) + b_blk * 16) : make_uint4(0, 0, 0, 0);
+
+    const int lrm = min(4, max(0, (rows - wm * 64 + 15) >> 4));
+    for (int64_t k0 = 0; k0 < K; k0 += 64) {
+        if (k0) lds_barrier();
+        s_a[a_p][a_r0 ^ a_p] = a0;
+        s_a[a_p][(a_r0 + 32) ^ a_p] = a1;
+        s_a[a_p][(a_r0 + 64) ^ a_p] = a2;
+        s_a[a_p][(a_r0 + 96) ^ a_p] = a3;
+        const int bp0 = b_blk * 4;
+        if (bs == 0u) {
+            s_b[bp0][b_r ^ bp0] = make_uint4(0u, 0u, 0u, 0u);
+            s_b[bp0 + 1][b_r ^ (bp0 + 1)] = make_uint4(0u, 0u, 0u, 0u);
+            s_b[bp0 + 2][b_r ^ (bp0 + 2)] = make_uint4(0u, 0u, 0u, 0u);
+            s_b[bp0 + 3][b_r ^ (bp0 + 3)] = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            const Mxfp4Bf16Perm perm(bs);
+            s_b[bp0][b_r ^ bp0] = perm.decode_word(bq4.x);
+            s_b[bp0 + 1][b_r ^ (bp0 + 1)] = perm.decode_word(bq4.y);
+            s_b[bp0 + 2][b_r ^ (bp0 + 2)] = perm.decode_word(bq4.z);
+            s_b[bp0 + 3][b_r ^ (bp0 + 3)] = perm.decode_word(bq4.w);
+        }
+        const int64_t nk0 = k0 + 64;
+        if (nk0 < K) {
+            a0 = load_a(nk0, a_r0);
+            a1 = load_a(nk0, a_r0 + 32);
+            a2 = load_a(nk0, a_r0 + 64);
+            a3 = load_a(nk0, a_r0 + 96);
+            if (b_live) {
+                bs = w_sc[b_wrow * nbk + ((nk0 >> 5) + b_blk)];
+                bq4 = *reinterpret_cast<const uint4 *>(w_q + b_wrow * (K >> 1) + (nk0 >> 1) + b_blk * 16);
+            }
+        }
+        lds_barrier();
+        if (lrm > 0) {
+#if defined(__gfx1151__)
+            if (lrm == 4) {
+                auto lds_off = [](const __attribute__((address_space(3))) void *ptr) -> uint32_t {
+                    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+                };
+                const uint32_t oa0 = lds_off((const __attribute__((address_space(3))) void *)&s_a[0][(wm * 64 + col) ^ 0]);
+                const uint32_t oa1 = lds_off((const __attribute__((address_space(3))) void *)&s_a[1][(wm * 64 + col) ^ 1]);
+                const uint32_t oa2 = lds_off((const __attribute__((address_space(3))) void *)&s_a[2][(wm * 64 + col) ^ 2]);
+                const uint32_t oa3 = lds_off((const __attribute__((address_space(3))) void *)&s_a[3][(wm * 64 + col) ^ 3]);
+                const uint32_t oa4 = lds_off((const __attribute__((address_space(3))) void *)&s_a[4][(wm * 64 + col) ^ 4]);
+                const uint32_t oa5 = lds_off((const __attribute__((address_space(3))) void *)&s_a[5][(wm * 64 + col) ^ 5]);
+                const uint32_t oa6 = lds_off((const __attribute__((address_space(3))) void *)&s_a[6][(wm * 64 + col) ^ 6]);
+                const uint32_t oa7 = lds_off((const __attribute__((address_space(3))) void *)&s_a[7][(wm * 64 + col) ^ 7]);
+                const uint32_t ob0 = lds_off((const __attribute__((address_space(3))) void *)&s_b[0][(wn * 32 + col) ^ 0]);
+                const uint32_t ob1 = lds_off((const __attribute__((address_space(3))) void *)&s_b[1][(wn * 32 + col) ^ 1]);
+                const uint32_t ob2 = lds_off((const __attribute__((address_space(3))) void *)&s_b[2][(wn * 32 + col) ^ 2]);
+                const uint32_t ob3 = lds_off((const __attribute__((address_space(3))) void *)&s_b[3][(wn * 32 + col) ^ 3]);
+                const uint32_t ob4 = lds_off((const __attribute__((address_space(3))) void *)&s_b[4][(wn * 32 + col) ^ 4]);
+                const uint32_t ob5 = lds_off((const __attribute__((address_space(3))) void *)&s_b[5][(wn * 32 + col) ^ 5]);
+                const uint32_t ob6 = lds_off((const __attribute__((address_space(3))) void *)&s_b[6][(wn * 32 + col) ^ 6]);
+                const uint32_t ob7 = lds_off((const __attribute__((address_space(3))) void *)&s_b[7][(wn * 32 + col) ^ 7]);
+#define FAF_W1_PP_STC(OA0, OA1, OB0, OB1) \
+    "ds_load_b128 v[162:165], %" #OB0 " offset:0\n" \
+    "ds_load_b128 v[166:169], %" #OB1 " offset:0\n" \
+    "ds_load_b128 v[170:173], %" #OB0 " offset:256\n" \
+    "ds_load_b128 v[174:177], %" #OB1 " offset:256\n" \
+    "ds_load_b128 v[145:148], %" #OA0 " offset:0\n" \
+    "ds_load_b128 v[149:152], %" #OA1 " offset:0\n" \
+    "ds_load_b128 v[153:156], %" #OA0 " offset:256\n" \
+    "ds_load_b128 v[157:160], %" #OA1 " offset:256\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[80:87],   v[145:152], v[162:169], v[80:87]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[88:95],   v[145:152], v[170:177], v[88:95]\n" \
+    "ds_load_b128 v[145:148], %" #OA0 " offset:512\n" \
+    "ds_load_b128 v[149:152], %" #OA1 " offset:512\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[96:103],  v[153:160], v[162:169], v[96:103]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[104:111], v[153:160], v[170:177], v[104:111]\n" \
+    "ds_load_b128 v[153:156], %" #OA0 " offset:768\n" \
+    "ds_load_b128 v[157:160], %" #OA1 " offset:768\n" \
+    "s_waitcnt lgkmcnt(2)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[112:119], v[145:152], v[162:169], v[112:119]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[120:127], v[145:152], v[170:177], v[120:127]\n" \
+    "s_waitcnt lgkmcnt(0)\n" \
+    "v_wmma_f32_16x16x16_bf16 v[128:135], v[153:160], v[162:169], v[128:135]\n" \
+    "v_wmma_f32_16x16x16_bf16 v[136:143], v[153:160], v[170:177], v[136:143]\n"
+                asm volatile(
+                    FAF_W1_PP_STC(8, 9, 16, 17)
+                    FAF_W1_PP_STC(10, 11, 18, 19)
+                    FAF_W1_PP_STC(12, 13, 20, 21)
+                    FAF_W1_PP_STC(14, 15, 22, 23)
+                    : "+{v[80:87]}"(acc[0][0]),   "+{v[88:95]}"(acc[0][1]),
+                      "+{v[96:103]}"(acc[1][0]),  "+{v[104:111]}"(acc[1][1]),
+                      "+{v[112:119]}"(acc[2][0]), "+{v[120:127]}"(acc[2][1]),
+                      "+{v[128:135]}"(acc[3][0]), "+{v[136:143]}"(acc[3][1])
+                    : "v"(oa0), "v"(oa1), "v"(oa2), "v"(oa3), "v"(oa4), "v"(oa5), "v"(oa6), "v"(oa7),
+                      "v"(ob0), "v"(ob1), "v"(ob2), "v"(ob3), "v"(ob4), "v"(ob5), "v"(ob6), "v"(ob7)
+                    : "memory",
+                      "v145","v146","v147","v148","v149","v150","v151","v152",
+                      "v153","v154","v155","v156","v157","v158","v159","v160",
+                      "v162","v163","v164","v165","v166","v167","v168","v169",
+                      "v170","v171","v172","v173","v174","v175","v176","v177"
+                );
+#undef FAF_W1_PP_STC
+            } else
+#endif
+            {
+#pragma unroll
+                for (int p = 0; p < 8; p += 2) {
+                    const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
+                    const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
+                    const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
+                    const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        if (r < lrm) {
+                            const uint4 ua[2] = {s_a[p][(wm * 64 + r * 16 + col) ^ p],
+                                                 s_a[p + 1][(wm * 64 + r * 16 + col) ^ (p + 1)]};
+                            const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
+                            acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
+                            acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fused tile-channel epilogue: stage [k_local][row] BF16 into reused 32 KiB smem.tile,
+    // check channel liveness after BF16 rounding over valid rows [0..rows-1],
+    // emit 16 B bitmask to live_mask (MALL), and SKIP all DRAM writes for dead channels!
+    lds_barrier();
+    const int r_pad = (rows + 7) & ~7;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (r >= lrm) break;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int kl = wn * 32 + j * 16 + col;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int rm = wm * 64 + r * 16 + wmma_c_row(v);
+                if (rm < r_pad) {
+                    const uint16_t bits =
+                        (rm < rows) ? f32_to_bf16_bits(clamped_relu2_f32(acc[r][j][v], clamp_scale)) : 0u;
+                    smem.tile[kl][rm] = bits;
+                }
+            }
+        }
+    }
+    lds_barrier();
+
+    // 256 threads = 128 channels x 2 halves (each thread checks 64 rows = 8 uint4s, combines via shfl_xor(128)!).
+    // Map tid = half * 128 + kl so all 32 lanes in a warp hold 32 consecutive channels (kl & 31 = lane)
+    // and __ballot emits 1 exact uint32_t mask word per warp with ZERO atomics!
+    const int kl = tid & 127;
+    const int half = tid >> 7;
+    const int r_begin = half * 64;
+    uint32_t nz = 0u;
+    uint4 rv[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = r_begin + i * 8;
+        if (r < r_pad) {
+            const uint4 v = *reinterpret_cast<const uint4 *>(&smem.tile[kl][r]);
+            rv[i] = v;
+            nz |= ((v.x | v.y | v.z | v.w) & 0x7fff7fffu);
+        } else {
+            rv[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    // Write ballot into reused smem.tile (after all threads have loaded rv[0..7] into regs) -> EXACT 32,768 B LDS!
+    const uint32_t wmask = static_cast<uint32_t>(__ballot(nz != 0u));
+    lds_barrier();
+    uint32_t *s_ballot = reinterpret_cast<uint32_t *>(&smem.tile[0][0]);
+    if (lane == 0) s_ballot[half * 4 + (kl >> 5)] = wmask;
+    lds_barrier();
+    const uint32_t ch_mask = s_ballot[kl >> 5] | s_ballot[4 + (kl >> 5)];
+    if (half == 0 && lane == 0) {
+        live_mask[wt * (N >> 5) + ((n0 + kl) >> 5)] = ch_mask;
+    }
+    if ((ch_mask & (1u << lane)) != 0u) {
+        uint16_t *dst = h_tc + (wt * N + n0 + kl) * 128 + r_begin;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (r_begin + i * 8 < r_pad) {
+                *reinterpret_cast<uint4 *>(dst + i * 8) = rv[i];
+            }
+        }
+    }
+}
+
+// Compact live_mask [n_tiles, I/32] (~450 KiB in MALL) into strictly ascending live_k [n_tiles, I] + n_live [n_tiles].
+// Zero atomics, zero sorting, 100% deterministic ascending order.
+__launch_bounds__(128) __global__
+void mxfp4_build_live_k_from_mask_kernel(const uint32_t *__restrict__ live_mask, int64_t E,
+                                         const int32_t *__restrict__ ws, int64_t S, int64_t I,
+                                         uint16_t *__restrict__ live_k_buf, int32_t *__restrict__ n_live_arr) {
+    const int64_t wt = static_cast<int64_t>(blockIdx.x);
+    int32_t n_tiles = 0, eid = 0, tile_s0 = 0, rows = 0;
+    read_grouped_tile<128>(ws, S, E, wt, n_tiles, eid, tile_s0, rows);
+    if (wt >= n_tiles) return;
+    const int n_words = static_cast<int>(I >> 5);
+    const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31;
+    const uint32_t *m_row = live_mask + wt * n_words;
+    __shared__ uint32_t s_warp_tot[4];
+
+    const uint32_t w_max = (n_words + 127) >> 7;
+    uint32_t block_base = 0u;
+    for (uint32_t chunk = 0; chunk < w_max; ++chunk) {
+        const int wi = static_cast<int>(chunk * 128 + tid);
+        const uint32_t w = (wi < n_words) ? m_row[wi] : 0u;
+        const uint32_t cnt = static_cast<uint32_t>(__popc(w));
+        uint32_t incl = cnt;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            uint32_t n = __shfl_up(incl, d, 32);
+            if (lane >= d) incl += n;
+        }
+        if (lane == 31) s_warp_tot[wid] = incl;
+        lds_barrier();
+        uint32_t warp_base = 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            if (i < wid) warp_base += s_warp_tot[i];
+        const uint32_t total_chunk = s_warp_tot[0] + s_warp_tot[1] + s_warp_tot[2] + s_warp_tot[3];
+        uint16_t *dst = live_k_buf + wt * I + block_base + warp_base + incl - cnt;
+        uint32_t bits = w, idx = 0u;
+        const uint32_t k_base = static_cast<uint32_t>(wi) * 32u;
+        while (bits) {
+            const int b = __ffs(bits) - 1;
+            bits &= bits - 1;
+            dst[idx++] = static_cast<uint16_t>(k_base + static_cast<uint32_t>(b));
+        }
+        block_base += total_chunk;
+        if (chunk + 1 < w_max) lds_barrier();
+    }
+    if (tid == 0) n_live_arr[wt] = static_cast<int32_t>(block_base);
+}
+
+// Sparse-K ColMajor W2 WMMA kernel reading tile-channel h_tc[wt, I, 128] (V2a b16 no-pref, <=168 VGPR, 0 spills).
+// Uses coalesced 256 B global_load_b128 on A (h_tc) and direct L1-cached q_exp/sc_exp reads (zero s_qb barriers).
+__launch_bounds__(256) FAF_CUMODE __global__
+void mxfp4_swz_col_128x128_sparse_tc_kernel(const uint16_t *__restrict__ h_tc, const uint8_t *__restrict__ w_q,
+                                            const uint8_t *__restrict__ w_sc, int64_t E,
+                                            const int32_t *__restrict__ ws, const uint16_t *__restrict__ live_k_buf,
+                                            const int32_t *__restrict__ n_live_arr, int64_t M, int64_t A, int64_t N,
+                                            int64_t K, int32_t dense_thr, uint16_t *__restrict__ out_bf16) {
+    const int64_t S = M * A, wt = static_cast<int64_t>(blockIdx.y);
+    int32_t n_tiles = 0, eid = 0, tile_s0 = 0, rows = 0;
+    read_grouped_tile<128>(ws, S, E, wt, n_tiles, eid, tile_s0, rows);
+    if (wt >= n_tiles || eid < 0 || eid >= E || rows <= 0) return;
+    const int64_t n0 = static_cast<int64_t>(blockIdx.x) * 128;
+    if (n0 >= N) return;
+    const int32_t *slots = ws + 4 + (E + 2);
+    const int32_t n_live = faf_uniform_i32(n_live_arr[wt]);
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, col = lane & 15;
+    if (n_live == 0) {
+        for (int r = tid >> 4; r < rows; r += 16) {
+            const int32_t ma = slots[tile_s0 + r];
+            *reinterpret_cast<uint4 *>(out_bf16 + static_cast<int64_t>(ma) * N + n0 + (tid & 15) * 8) =
+                make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+
+    __shared__ __align__(16) uint4 s_a[8][128];
+    __shared__ __align__(16) uint4 s_b[8][128];
+
+    const int64_t halfN = N >> 1, B = K >> 5;
+    const int wm = wid >> 2, wn = wid & 3;
+    const int lrm = min(4, max(0, (rows - wm * 64 + 15) >> 4));
+    const uint8_t *q_exp = w_q + static_cast<int64_t>(eid) * K * halfN;
+    const uint8_t *sc_exp = w_sc + static_cast<int64_t>(eid) * B * N;
+    const uint16_t *lk_list = live_k_buf + wt * K;
+    const uint16_t *ht = h_tc + wt * K * 128;
+
+    const bool use_dense = (dense_thr > 0 && n_live >= dense_thr);
+    const int32_t k_end = use_dense ? static_cast<int32_t>(K) : n_live;
+    const int r_pad = (rows + 7) & ~7;
+
+    // A: wid = p (0..7), lane&15 = r_grp (16 lanes x 8 rows = 128 rows = 256 B coalesced!), lane>>4 = k_sub (0..1)
+    const int a_r_grp = lane & 15, a_k_sub = lane >> 4, a_p = wid;
+    const bool a_r_live = (a_r_grp * 8 < r_pad);
+
+    // B: wid = p (0..7), lane&3 = b_c_grp (0..3 -> 32 cols = 16 B uint4), lane>>2 = b_k (0..7)
+    const int b_c_grp = lane & 3, b_k = lane >> 2, b_p = wid;
+    const int64_t q_col_off = (n0 >> 1) + b_c_grp * 16;
+    const int64_t sc_col_off = n0 + b_c_grp * 32;
+
+    wmma_f32x8 acc[4][2] = {};
+    auto wmma_p = [&](int p) {
+        if (lrm > 0) {
+            const uint4 ub0[2] = {s_b[p][(wn * 32 + col) ^ p], s_b[p + 1][(wn * 32 + col) ^ (p + 1)]};
+            const uint4 ub1[2] = {s_b[p][(wn * 32 + 16 + col) ^ p], s_b[p + 1][(wn * 32 + 16 + col) ^ (p + 1)]};
+            const wmma_bf16x16 wb0 = __builtin_bit_cast(wmma_bf16x16, ub0);
+            const wmma_bf16x16 wb1 = __builtin_bit_cast(wmma_bf16x16, ub1);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r < lrm) {
+                    const uint4 ua[2] = {s_a[p][(wm * 64 + r * 16 + col) ^ p],
+                                         s_a[p + 1][(wm * 64 + r * 16 + col) ^ (p + 1)]};
+                    const wmma_bf16x16 wa = __builtin_bit_cast(wmma_bf16x16, ua);
+                    acc[r][0] = wmma_bf16(wa, wb0, acc[r][0]);
+                    acc[r][1] = wmma_bf16(wa, wb1, acc[r][1]);
+                }
+            }
+        }
+    };
+
+    // 2-stage live_k_next -> prefetch B(q+sc) inside WMMA (branchless fast path + wave-uniform rare fixup).
+    const int32_t idx_b0 = b_p * 8 + b_k;
+    int32_t kb = (idx_b0 < k_end) ? (use_dense ? idx_b0 : static_cast<int32_t>(lk_list[idx_b0])) : -1;
+    uint4 qv = make_uint4(0u, 0u, 0u, 0u), sv0 = make_uint4(0u, 0u, 0u, 0u), sv1 = make_uint4(0u, 0u, 0u, 0u);
+    if (kb >= 0) {
+        qv = *reinterpret_cast<const uint4 *>(q_exp + static_cast<int64_t>(kb) * halfN + q_col_off);
+        const uint8_t *sc_p = sc_exp + static_cast<int64_t>(kb >> 5) * N + sc_col_off;
+        sv0 = *reinterpret_cast<const uint4 *>(sc_p);
+        sv1 = *reinterpret_cast<const uint4 *>(sc_p + 16);
+    }
+
+    for (int32_t k0 = 0; k0 < k_end; k0 += 64) {
+        if (k0) lds_barrier();
+        uint4 av[4];
+#pragma unroll
+        for (int ki = 0; ki < 4; ++ki) {
+            const int32_t idx = k0 + a_p * 8 + ki * 2 + a_k_sub;
+            const int32_t k_idx = (idx < k_end) ? (use_dense ? idx : static_cast<int32_t>(lk_list[idx])) : -1;
+            av[ki] = (k_idx >= 0 && a_r_live)
+                         ? *reinterpret_cast<const uint4 *>(ht + static_cast<int64_t>(k_idx) * 128 + a_r_grp * 8)
+                         : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (kb >= 0) {
+            mxfp4_decode_b_wave_any(q_exp, sc_exp, halfN, N, q_col_off, sc_col_off, kb, b_c_grp, b_p, b_k, qv, sv0,
+                                    sv1, s_b);
+        } else {
+#pragma unroll
+            for (int cl = 0; cl < 32; ++cl)
+                reinterpret_cast<uint16_t *>(&s_b[b_p][(b_c_grp * 32 + cl) ^ b_p])[b_k] = 0u;
+        }
+        {
+            const uint32_t p0[4] = {av[0].x, av[0].y, av[0].z, av[0].w};
+            const uint32_t p1[4] = {av[1].x, av[1].y, av[1].z, av[1].w};
+            const uint32_t p2[4] = {av[2].x, av[2].y, av[2].z, av[2].w};
+            const uint32_t p3[4] = {av[3].x, av[3].y, av[3].z, av[3].w};
+            const int partner = lane ^ 16;
+            const bool is_hi = (a_k_sub != 0);
+            const uint32_t sh = is_hi ? 16u : 0u;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t o0 = __shfl(p0[w], partner, 32), o1 = __shfl(p1[w], partner, 32);
+                const uint32_t o2 = __shfl(p2[w], partner, 32), o3 = __shfl(p3[w], partner, 32);
+                const uint32_t a0 = is_hi ? o0 : p0[w], b0 = is_hi ? p0[w] : o0;
+                const uint32_t a1 = is_hi ? o1 : p1[w], b1 = is_hi ? p1[w] : o1;
+                const uint32_t a2 = is_hi ? o2 : p2[w], b2 = is_hi ? p2[w] : o2;
+                const uint32_t a3 = is_hi ? o3 : p3[w], b3 = is_hi ? p3[w] : o3;
+                s_a[a_p][(a_r_grp * 8 + w * 2 + (is_hi ? 1 : 0)) ^ a_p] = make_uint4(
+                    ((a0 >> sh) & 0xffffu) | (((b0 >> sh) & 0xffffu) << 16),
+                    ((a1 >> sh) & 0xffffu) | (((b1 >> sh) & 0xffffu) << 16),
+                    ((a2 >> sh) & 0xffffu) | (((b2 >> sh) & 0xffffu) << 16),
+                    ((a3 >> sh) & 0xffffu) | (((b3 >> sh) & 0xffffu) << 16));
+            }
+        }
+        lds_barrier();
+        const int32_t nk0 = k0 + 64;
+        int32_t nkb = -1;
+        if (nk0 < k_end) {
+            const int32_t nidx = nk0 + b_p * 8 + b_k;
+            nkb = (nidx < k_end) ? (use_dense ? nidx : static_cast<int32_t>(lk_list[nidx])) : -1;
+        }
+        wmma_p(0);
+        if (nk0 < k_end && nkb >= 0) {
+            qv = *reinterpret_cast<const uint4 *>(q_exp + static_cast<int64_t>(nkb) * halfN + q_col_off);
+            const uint8_t *sc_p = sc_exp + static_cast<int64_t>(nkb >> 5) * N + sc_col_off;
+            sv0 = *reinterpret_cast<const uint4 *>(sc_p);
+            sv1 = *reinterpret_cast<const uint4 *>(sc_p + 16);
+        }
+        kb = nkb;
+        wmma_p(2);
+        wmma_p(4);
+        wmma_p(6);
+    }
+
+    lds_barrier();
+    uint16_t (*out_lds)[16][24] = reinterpret_cast<uint16_t (*)[16][24]>(s_a);
+    const int out_r = lane >> 1, out_c = (lane & 1) * 8;
+#pragma unroll
+    for (int im = 0; im < 4; ++im) {
+        if (im >= lrm) break;
+        const int rm = wm * 64 + im * 16 + out_r;
+        const int32_t ma = (rm < rows) ? slots[tile_s0 + rm] : -1;
+#pragma unroll
+        for (int jn = 0; jn < 2; ++jn) {
+            const int64_t gn = n0 + wn * 32 + jn * 16 + out_c;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) out_lds[wid][wmma_c_row(v)][col] = f32_to_bf16_bits(acc[im][jn][v]);
+            if (ma >= 0) {
+                *reinterpret_cast<uint4 *>(out_bf16 + static_cast<int64_t>(ma) * N + gn) =
+                    *reinterpret_cast<const uint4 *>(&out_lds[wid][out_r][out_c]);
+            }
+        }
+    }
+}
+
+void linear_mxfp4_experts_gather_clamped_relu2_grouped_sparse_tc(const void *x, const Mxfp4DeviceView &w1, int64_t E,
+                                                                 const void *ws, size_t ws_bytes, int64_t M, int64_t A,
+                                                                 const Mxfp4SparseTcView &tc, float clamp_scale,
+                                                                 Act act, hipStream_t stream, void *x_grouped) {
+    if (M <= 0 || A <= 0) return;
+    FAF_CHECK(act == Act::BF16 && w1.layout == WeightLayout::RowMajor && w1.G == 32 && w1.K % 64 == 0 && w1.N % E == 0,
+              "sparse_tc gather: invalid w1 shape");
+    const int64_t I = w1.N / E;
+    const int64_t K = w1.K;
+    const int64_t S = M * A;
+    const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
+    FAF_CHECK(I % 128 == 0 && tc.h_tc != nullptr && tc.live_mask != nullptr && tc.I == I && tc.max_tiles >= max_xtiles,
+              "sparse_tc gather: invalid tc view");
+    FAF_CHECK(ws != nullptr && ws_bytes >= moe_route_workspace_bytes(M, A, E),
+              "sparse_tc gather: invalid workspace");
+    const void *x_in = x;
+    if (x_grouped != nullptr) {
+        const int64_t pgrid = std::max<int64_t>(1, (S + 3) / 4);
+        hipLaunchKernelGGL(mxfp4_pregather_x_kernel<uint16_t>, dim3(pgrid), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(x), static_cast<const int32_t *>(ws), E, A, K,
+                           static_cast<uint16_t *>(x_grouped));
+        x_in = x_grouped;
+    }
+    const dim3 grid(static_cast<unsigned>(I / 128), static_cast<unsigned>(max_xtiles));
+    hipLaunchKernelGGL(mxfp4_swz_128x128_bk64_sparse_tc_kernel, grid, dim3(256), 0, stream,
+                       static_cast<const uint16_t *>(x_in), w1.q, w1.scale, E, static_cast<const int32_t *>(ws), M, A,
+                       I, K, K, clamp_scale, tc.h_tc, tc.live_mask);
+    FAF_HIP_CHECK(hipGetLastError(), "moe_mxfp4 sparse_tc gather launch");
+}
+
+void linear_mxfp4_experts_combine_grouped_sparse_tc(const Mxfp4SparseTcView &tc, const Mxfp4DeviceView &w2, int64_t E,
+                                                    const int32_t *ids, const float *coef, const void *ws,
+                                                    size_t ws_bytes, float *partial, int64_t M, int64_t A, void *y,
+                                                    Act act, hipStream_t stream, const float *norm_w, float norm_eps) {
+    if (M <= 0 || A <= 0) return;
+    FAF_CHECK(act == Act::BF16 && w2.layout == WeightLayout::ColMajor && w2.G == 32 && w2.K % 64 == 0 && w2.N % E == 0,
+              "sparse_tc combine: invalid w2 shape");
+    const int64_t K_out = w2.N / E;
+    const int64_t I = w2.K;
+    const int64_t S = M * A;
+    const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
+    FAF_CHECK(K_out % 128 == 0 && I % 128 == 0 && tc.h_tc != nullptr && tc.live_mask != nullptr &&
+                  tc.live_k != nullptr && tc.n_live != nullptr && tc.I == I && tc.max_tiles >= max_xtiles,
+              "sparse_tc combine: invalid tc view");
+    FAF_CHECK(ws != nullptr && ws_bytes >= moe_route_workspace_bytes(M, A, E) && partial != nullptr,
+              "sparse_tc combine: invalid workspace/partial");
+    hipLaunchKernelGGL(mxfp4_build_live_k_from_mask_kernel, dim3(static_cast<unsigned>(max_xtiles)), dim3(128), 0,
+                       stream, tc.live_mask, E, static_cast<const int32_t *>(ws), S, I, tc.live_k, tc.n_live);
+    uint16_t *p16 = reinterpret_cast<uint16_t *>(partial);
+    const dim3 grid(static_cast<unsigned>(K_out / 128), static_cast<unsigned>(max_xtiles));
+    hipLaunchKernelGGL(mxfp4_swz_col_128x128_sparse_tc_kernel, grid, dim3(256), 0, stream,
+                       tc.h_tc, w2.q, w2.scale, E, static_cast<const int32_t *>(ws), tc.live_k, tc.n_live, M, A,
+                       K_out, I, tc.dense_thr, p16);
+    launch_mxfp4_combine_reduce_t<uint16_t, uint16_t>(p16, ids, coef, E, M, A, K_out, static_cast<uint16_t *>(y),
+                                                      norm_w, norm_eps, stream);
+    FAF_HIP_CHECK(hipGetLastError(), "moe_mxfp4 sparse_tc combine launch");
 }
 
 }  // namespace faf::kernels

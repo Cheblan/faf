@@ -53,6 +53,29 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
                                           const float *norm_w = nullptr, float norm_eps = 1e-6f, int64_t h_ld = 0,
                                           bool bf16_partial = false);
 
+// Tile-channel sparse-K workspace for prefill BF16 MXFP4 MoE (S / E >= 128, I % 128 == 0, N % 128 == 0).
+struct Mxfp4SparseTcView {
+    uint16_t *h_tc = nullptr;      // [max_tiles, I, 128] BF16 (only live channels written by W1)
+    uint32_t *live_mask = nullptr; // [max_tiles, I / 32] bitmask emitted by W1 epilogue (MALL-resident)
+    uint16_t *live_k = nullptr;    // [max_tiles, I] strictly ascending live channel indices
+    int32_t *n_live = nullptr;     // [max_tiles] live channel count per tile
+    int64_t max_tiles = 0;         // S / 128 + E + 2
+    int64_t I = 0;
+    int32_t dense_thr = 0;         // 0 = always sparse; >0 = use dense k index when n_live >= dense_thr
+};
+
+void linear_mxfp4_experts_gather_clamped_relu2_grouped_sparse_tc(const void *x, const Mxfp4DeviceView &w1, int64_t E,
+                                                                 const void *ws, size_t ws_bytes, int64_t M, int64_t A,
+                                                                 const Mxfp4SparseTcView &tc, float clamp_scale,
+                                                                 Act act, hipStream_t stream,
+                                                                 void *x_grouped = nullptr);
+
+void linear_mxfp4_experts_combine_grouped_sparse_tc(const Mxfp4SparseTcView &tc, const Mxfp4DeviceView &w2, int64_t E,
+                                                    const int32_t *ids, const float *coef, const void *ws,
+                                                    size_t ws_bytes, float *partial, int64_t M, int64_t A, void *y,
+                                                    Act act, hipStream_t stream, const float *norm_w = nullptr,
+                                                    float norm_eps = 1e-6f);
+
 // Transpose row-major MXFP4 expert tensor [E, K_out, I] into column-major layout by single input neuron k:
 //   q_out[(eid * I + k) * (K_out/2) + j]  (low nibble = 2*j, high nibble = 2*j+1)
 //   sc_out[(eid * (I/32) + b) * K_out + n] = sc_in[(eid * K_out + n) * (I/32) + b]
