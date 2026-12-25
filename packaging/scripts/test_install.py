@@ -45,6 +45,9 @@ class InstallTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.dropin = self.root / "50-faf-install.conf"
+        self.script = INSTALLER.read_text().replace(
+            "/etc/systemd/system/faf-server.service.d/50-faf-install.conf", str(self.dropin))
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for name in ("awk", "cat", "sed", "sha256sum"):
@@ -70,7 +73,7 @@ class InstallTest(unittest.TestCase):
     def install(self, *args, manager="apt", expected=1, free=128 << 30):
         (self.bin / manager).symlink_to(self.stub)
         result = subprocess.run(
-            [shutil.which("bash"), "-s", "--", *args], input=INSTALLER.read_text(),
+            [shutil.which("bash"), "-s", "--", *args], input=self.script,
             cwd=self.root, env={"PATH": str(self.bin), "TMPDIR": str(self.root), "FREE_BYTES": str(free),
                                 "LC_ALL": "C"},
             text=True, capture_output=True, start_new_session=True, timeout=10,
@@ -146,6 +149,15 @@ class InstallTest(unittest.TestCase):
             self.assertIn("not enough space", result.stderr)
             self.assertIn("40.00 GiB free", result.stdout)
             self.assertFalse((self.root / "urls").exists())
+
+    def test_reuse_model_mount(self):
+        for mapping in ('"/srv/fast disk/faf":/models', '"/srv/fast disk/faf:/models"'):
+            with self.subTest(mapping=mapping):
+                self.dropin.write_text(f"[Service]\nBindPaths={mapping}\n")
+                result = self.install("--dry-run", expected=0)
+                self.assertIn("Models: /srv/fast disk/faf", result.stdout)
+                result = self.install("--dry-run", "--models-dir", "/srv/other")
+                self.assertIn("already configured", result.stderr)
 
     def test_no_terminal(self):
         self.assertIn("--yes", self.install().stderr)

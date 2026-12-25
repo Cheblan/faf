@@ -94,7 +94,8 @@ models=
 installed=/etc/systemd/system/faf-server.service.d/50-faf-install.conf
 previous=/models
 if [[ -f $installed ]]; then
-    path=$(sed -n 's/^BindPaths="\(.*\):\/models"$/\1/p' "$installed")
+    # Also recognize the old drop-in that quoted the entire mapping.
+    path=$(sed -nE 's#^BindPaths="([^"]+)(:/models"|":/models)$#\1#p' "$installed")
     previous=${path:-/models}
 fi
 webui=
@@ -271,7 +272,8 @@ for unit in faf-server faf-webui; do
     {
         echo '[Service]'
         if [[ $models == /home/* ]]; then echo 'ProtectHome=read-only'; fi
-        if [[ $models != /models ]]; then printf 'BindPaths="%s:/models"\n' "$models"; fi
+        # The colon must be outside the quotes so systemd sees the destination.
+        if [[ $models != /models ]]; then printf 'BindPaths="%s":/models\n' "$models"; fi
         if [[ $unit == faf-webui ]]; then echo 'ReadWritePaths=/models'; fi
     } > "$tmp/mount"
     root install -D -m 0644 "$tmp/mount" "$dropin/50-faf-install.conf"
@@ -374,7 +376,7 @@ fi
 if [[ $runtime_ok == no ]]; then
     echo "Resolve the library warnings before starting faf. See $guide#troubleshooting"
 else
-    echo 'Once the active profile has its weights, start the engine:'
+    echo 'Start the supervisor. The engine needs weights for the active profile.'
     echo '  sudo systemctl start faf-server.service'
     if [[ $webui == yes ]]; then
         echo '  sudo systemctl start faf-webui.service'
