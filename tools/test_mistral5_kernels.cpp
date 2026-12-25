@@ -718,7 +718,7 @@ void test_moe_mxfp4_grouped_and_2stage(hipStream_t stream) {
     auto d_w2s = DeviceBuffer<uint8_t>::from_host(w2_sc, "w2s");
     auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "ids");
     auto d_coef = DeviceBuffer<float>::from_host(coef, "coef");
-    DeviceBuffer<uint16_t> d_xg(M * A * K, "xg"), d_h(M * A * I, "h"), d_y(M * K, "y");
+    DeviceBuffer<uint16_t> d_h(M * A * I, "h"), d_y(M * K, "y");
     DeviceBuffer<float> d_partial(M * A * K, "partial");
     size_t ws_bytes = moe_route_workspace_bytes(M, A, E);
     DeviceBuffer<uint8_t> d_ws(ws_bytes, "ws");
@@ -728,10 +728,10 @@ void test_moe_mxfp4_grouped_and_2stage(hipStream_t stream) {
     Mxfp4DeviceView v1{d_w1q.get(), d_w1s.get(), E * I, K, 32};
     Mxfp4DeviceView v2{d_w2q.get(), d_w2s.get(), E * K, I, 32};
 
-    // 1. Grouped WMMA path (with x_grouped pre-gather)
+    // 1. Grouped WMMA path (rows of x read through the slot list)
     moe_group_routes(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
     linear_mxfp4_experts_gather_clamped_relu2_grouped(d_x.get(), v1, E, d_ws.get(), ws_bytes, M, A, d_h.get(),
-                                                      clamp_scale, Act::BF16, stream, d_xg.get());
+                                                      clamp_scale, Act::BF16, stream);
     linear_mxfp4_experts_combine_grouped(d_h.get(), v2, E, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
                                          d_partial.get(), M, A, d_y.get(), Act::BF16, stream);
     FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
@@ -973,12 +973,11 @@ void bench_mistral5(hipStream_t stream) {
                                          stream, d_p.get());
         },
         5);
-    DeviceBuffer<uint16_t> d_xg(M_pf * A * K, "mxg");
     double moe_pf_ms = time_ms(
         [&]() {
             moe_group_routes(d_ids.get(), M_pf, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
             linear_mxfp4_experts_gather_clamped_relu2_grouped(d_x.get(), v1, E, d_ws.get(), ws_bytes, M_pf, A,
-                                                              d_h.get(), 16.0f, Act::BF16, stream, d_xg.get());
+                                                              d_h.get(), 16.0f, Act::BF16, stream);
             linear_mxfp4_experts_combine_grouped(d_h.get(), v2, E, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
                                                  d_p.get(), M_pf, A, d_y.get(), Act::BF16, stream);
         },
@@ -986,7 +985,7 @@ void bench_mistral5(hipStream_t stream) {
     double moe_pf4k_ms = 0.0;
     {
         const int64_t M_pf2 = 4096;
-        DeviceBuffer<uint16_t> d_x2(M_pf2 * K, "x2"), d_xg2(M_pf2 * A * K, "xg2"), d_h2(M_pf2 * A * I, "h2"),
+        DeviceBuffer<uint16_t> d_x2(M_pf2 * K, "x2"), d_h2(M_pf2 * A * I, "h2"),
             d_y2(M_pf2 * K, "y2");
         DeviceBuffer<float> d_p2(M_pf2 * A * K, "p2");
         FAF_HIP_CHECK(hipMemsetAsync(d_x2.get(), 0x3C, d_x2.size() * 2, stream), "z");
@@ -1001,7 +1000,7 @@ void bench_mistral5(hipStream_t stream) {
             [&]() {
                 moe_group_routes(d_ids2.get(), M_pf2, A, E, d_ws2.get(), ws2_bytes, d_err.get(), stream);
                 linear_mxfp4_experts_gather_clamped_relu2_grouped(d_x2.get(), v1, E, d_ws2.get(), ws2_bytes, M_pf2, A,
-                                                                  d_h2.get(), 16.0f, Act::BF16, stream, d_xg2.get());
+                                                                  d_h2.get(), 16.0f, Act::BF16, stream);
                 linear_mxfp4_experts_combine_grouped(d_h2.get(), v2, E, d_ids2.get(), d_coef2.get(), d_ws2.get(),
                                                      ws2_bytes, d_p2.get(), M_pf2, A, d_y2.get(), Act::BF16, stream);
             },
@@ -1527,7 +1526,7 @@ int main() {
             auto d_w2s = DeviceBuffer<uint8_t>::from_host(w2_sc, "bm128_w2s");
             auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "bm128_ids");
             auto d_coef = DeviceBuffer<float>::from_host(coef, "bm128_coef");
-            DeviceBuffer<uint16_t> d_xg(M * A * K, "bm128_xg"), d_h(M * A * I, "bm128_h"),
+            DeviceBuffer<uint16_t> d_h(M * A * I, "bm128_h"),
                 d_y_grp(M * K, "bm128_yg"), d_y_2s(M * K, "bm128_y2");
             DeviceBuffer<float> d_partial(M * A * K, "bm128_part");
             size_t ws_bytes = moe_route_workspace_bytes(M, A, E);
@@ -1539,7 +1538,7 @@ int main() {
 
             moe_group_routes(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
             linear_mxfp4_experts_gather_clamped_relu2_grouped(d_x.get(), v1, E, d_ws.get(), ws_bytes, M, A, d_h.get(),
-                                                              clamp_scale, Act::BF16, stream, d_xg.get());
+                                                              clamp_scale, Act::BF16, stream);
             linear_mxfp4_experts_combine_grouped(d_h.get(), v2, E, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
                                                  d_partial.get(), M, A, d_y_grp.get(), Act::BF16, stream);
 

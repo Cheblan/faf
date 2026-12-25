@@ -525,7 +525,6 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     moe_weights_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k), "moe_weights");
     moe_ids_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.top_k), "moe_ids");
     moe_lat_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_lat");
-    moe_x_grouped_ = alloc_act(max_chunk_ * dm.top_k * dm.exp_latent, "moe_x_grouped");
     const int64_t exp_h_ld = (dm.exp_hidden % 2048 == 0) ? (dm.exp_hidden + 64) : dm.exp_hidden;
     moe_h_ = alloc_act(max_chunk_ * dm.top_k * exp_h_ld, "moe_h");
     moe_partial_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent), "moe_partial");
@@ -1305,7 +1304,7 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
                              stream_);
             linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
                                                               moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
-                                                              act, stream_, moe_x_grouped_.get(), h_ld);
+                                                              act, stream_, h_ld);
             linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
                                                  moe_weights_.get(), moe_ws_.get(), moe_ws_.size(), moe_partial_.get(),
                                                  T, dm.top_k, moe_acc_dst, act, stream_, b.moe_expert_norm,

@@ -441,7 +441,7 @@ private:
     DeviceBuffer<uint8_t> ffn_mid_;
     DeviceBuffer<float> moe_logits_, moe_weights_, moe_partial_;
     DeviceBuffer<int32_t> moe_ids_;
-    DeviceBuffer<uint8_t> moe_lat_, moe_x_grouped_, moe_h_, moe_e_acc_, moe_ws_;
+    DeviceBuffer<uint8_t> moe_lat_, moe_h_, moe_e_acc_, moe_ws_;
     DeviceBuffer<uint32_t> moe_err_;
     DeviceBuffer<uint8_t> mtp_emb_batch_, mtp_h_batch_, mtp_cat_batch_;
     DeviceBuffer<uint16_t> x_packed_;
