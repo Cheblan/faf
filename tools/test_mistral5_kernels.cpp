@@ -2377,6 +2377,118 @@ int main() {
                         static_cast<long long>(kGdpWyStripTokens));
         }
 
+        // 0-ULP pair-dot2 prefill W2 test (M=2048, finite UE8M0 0..252 strict 0-ULP + overflow 253..254, perm-inv)
+        {
+            std::mt19937 rng(5050);
+            std::uniform_real_distribution<float> uf(0.05f, 1.25f);
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            const int64_t T = 2048, A = 4, E = 16, K_out = 768, I = 128, h_ld = I + 64, S = T * A;
+            std::vector<int32_t> ids(S);
+            std::vector<float> coef(S, 0.25f), nw(K_out, 1.0f);
+            for (int64_t m = 0; m < T; ++m)
+                for (int64_t a = 0; a < A; ++a) ids[m * A + a] = static_cast<int32_t>((m + a * 3) % E);
+            std::vector<uint16_t> hh(S * h_ld, 0);
+            for (int64_t r = 0; r < S; ++r) {
+                for (int64_t k = 0; k < I; ++k) {
+                    if (u01(rng) < 0.20) hh[r * h_ld + k] = f32_to_bf16_bits(uf(rng));
+                    else hh[r * h_ld + k] = (rng() & 7u) == 0u ? 0x8000u : 0x0000u;
+                }
+            }
+            std::vector<uint8_t> hq2r(E * K_out * (I / 2)), hsc2r(E * K_out * (I / 32));
+            for (auto &v : hq2r) v = static_cast<uint8_t>(rng() & 0xff);
+            for (auto &v : hsc2r) v = static_cast<uint8_t>(119 + (rng() & 3));
+            // Pass A: all rare finite UE8M0 scales (0, 1, 2, 90, 118, 123, 127, 252)
+            static constexpr uint8_t kFiniteRare[8] = {0, 1, 2, 90, 118, 123, 127, 252};
+            for (size_t i = 0; i < 64; ++i) hsc2r[i * 197] = kFiniteRare[i % 8];
+
+            auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "pd_ids");
+            auto d_coef = DeviceBuffer<float>::from_host(coef, "pd_coef");
+            auto d_nw = DeviceBuffer<float>::from_host(nw, "pd_nw");
+            auto d_h = DeviceBuffer<uint16_t>::from_host(hh, "pd_h");
+            auto d_q2r = DeviceBuffer<uint8_t>::from_host(hq2r, "pd_q2r");
+            auto d_sc2r = DeviceBuffer<uint8_t>::from_host(hsc2r, "pd_sc2r");
+            DeviceBuffer<uint8_t> d_q2c(hq2r.size(), "pd_q2c"), d_sc2c(hsc2r.size(), "pd_sc2c");
+            const size_t wsb = moe_route_workspace_bytes(T, A, E);
+            DeviceBuffer<uint8_t> d_ws(wsb, "pd_ws");
+            DeviceBuffer<uint32_t> d_err(4, "pd_err");
+            DeviceBuffer<float> d_pf(S * K_out, "pd_pf");
+            DeviceBuffer<uint16_t> d_pb(S * K_out, "pd_pb"), d_y_ref(T * K_out, "pd_yr"), d_y_new(T * K_out, "pd_yn");
+            FAF_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 16, stream), "pd err");
+            repack_mxfp4_to_col_major(d_q2r.get(), d_sc2r.get(), d_q2c.get(), d_sc2c.get(), E, K_out, I, stream);
+            moe_group_routes(d_ids.get(), T, A, E, d_ws.get(), wsb, d_err.get(), stream);
+            Mxfp4DeviceView w2{d_q2c.get(), d_sc2c.get(), E * K_out, I, 32, WeightLayout::ColMajor};
+
+            // Prepare intra-expert slot permutation buffers (shared across Pass A & Pass B)
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "pd route sync");
+            auto ws_h = d_ws.to_host();
+            int32_t *off_h = reinterpret_cast<int32_t *>(ws_h.data()) + 4;
+            int32_t *slots_h = off_h + (E + 2);
+            std::vector<int32_t> orig_slots(slots_h, slots_h + S);
+            std::vector<int32_t> s2g(S);
+            for (int64_t g = 0; g < S; ++g) s2g[orig_slots[g]] = static_cast<int32_t>(g);
+            std::mt19937 prng(909);
+            for (int64_t e = 0; e < E; ++e) std::shuffle(slots_h + off_h[e], slots_h + off_h[e + 1], prng);
+            std::vector<uint16_t> hh_p(S * h_ld, 0);
+            for (int64_t g = 0; g < S; ++g) {
+                std::copy_n(hh.data() + static_cast<int64_t>(s2g[slots_h[g]]) * h_ld, h_ld,
+                            hh_p.data() + g * h_ld);
+            }
+            auto d_ws_p = DeviceBuffer<uint8_t>::from_host(ws_h, "pd_wsp");
+            auto d_h_p = DeviceBuffer<uint16_t>::from_host(hh_p, "pd_hp");
+            DeviceBuffer<uint16_t> d_pb_p(S * K_out, "pd_pbp");
+
+            // bf16_partial=false executes dense u4<float>; bf16_partial=true executes pair_dot2<uint16_t>
+            linear_mxfp4_experts_combine_grouped(d_h.get(), w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                 d_pf.get(), T, A, d_y_ref.get(), Act::BF16, stream, d_nw.get(), 1e-6f,
+                                                 h_ld, false);
+            linear_mxfp4_experts_combine_grouped(d_h.get(), w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                 reinterpret_cast<float *>(d_pb.get()), T, A, d_y_new.get(), Act::BF16,
+                                                 stream, d_nw.get(), 1e-6f, h_ld, true);
+            linear_mxfp4_experts_combine_grouped(d_h_p.get(), w2, E, d_ids.get(), d_coef.get(), d_ws_p.get(), wsb,
+                                                 reinterpret_cast<float *>(d_pb_p.get()), T, A, d_y_new.get(),
+                                                 Act::BF16, stream, d_nw.get(), 1e-6f, h_ld, true);
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "pd finite sync");
+            auto h_pf = d_pf.to_host();
+            auto h_pb = d_pb.to_host();
+            for (size_t i = 0; i < h_pb.size(); ++i) {
+                const uint16_t ref_b = f32_to_bf16_bits(h_pf[i]);
+                FAF_CHECK(ref_b == h_pb[i], "pair_dot2 finite partial mismatch at ", i, " ref=", ref_b, " got=", h_pb[i]);
+            }
+            FAF_CHECK(d_pb_p.to_host() == h_pb, "pair_dot2 finite slot-permutation invariance violated");
+
+            // Pass B: overflow UE8M0 scales (253, 254) produce BF16 +-Inf; zero-skipping avoids 0 * +-Inf -> NaN.
+            // Require bit-exact match on every finite output and unconditional bit-exact slot-permutation invariance.
+            auto hsc2r_ov = hsc2r;
+            static constexpr uint8_t kOv[2] = {253, 254};
+            for (size_t i = 0; i < 48; ++i) hsc2r_ov[i * 197] = kOv[i % 2];
+            auto d_sc2r_ov = DeviceBuffer<uint8_t>::from_host(hsc2r_ov, "pd_sc2r_ov");
+            repack_mxfp4_to_col_major(d_q2r.get(), d_sc2r_ov.get(), d_q2c.get(), d_sc2c.get(), E, K_out, I, stream);
+            linear_mxfp4_experts_combine_grouped(d_h.get(), w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                 d_pf.get(), T, A, d_y_ref.get(), Act::BF16, stream, d_nw.get(), 1e-6f,
+                                                 h_ld, false);
+            linear_mxfp4_experts_combine_grouped(d_h.get(), w2, E, d_ids.get(), d_coef.get(), d_ws.get(), wsb,
+                                                 reinterpret_cast<float *>(d_pb.get()), T, A, d_y_new.get(), Act::BF16,
+                                                 stream, d_nw.get(), 1e-6f, h_ld, true);
+            linear_mxfp4_experts_combine_grouped(d_h_p.get(), w2, E, d_ids.get(), d_coef.get(), d_ws_p.get(), wsb,
+                                                 reinterpret_cast<float *>(d_pb_p.get()), T, A, d_y_new.get(),
+                                                 Act::BF16, stream, d_nw.get(), 1e-6f, h_ld, true);
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "pd overflow sync");
+            auto h_pf_ov = d_pf.to_host();
+            auto h_pb_ov = d_pb.to_host();
+            auto h_pb_ov_p = d_pb_p.to_host();
+            for (size_t i = 0; i < h_pb_ov.size(); ++i) {
+                const uint16_t ref_b = f32_to_bf16_bits(h_pf_ov[i]);
+                const uint16_t got_b = h_pb_ov[i];
+                if ((ref_b & 0x7F80u) != 0x7F80u && (got_b & 0x7F80u) != 0x7F80u) {
+                    FAF_CHECK(ref_b == got_b, "pair_dot2 overflow finite mismatch at ", i, " ref=", ref_b,
+                              " got=", got_b);
+                }
+                FAF_CHECK(got_b == h_pb_ov_p[i], "pair_dot2 overflow slot-permutation mismatch at ", i,
+                          " got=", got_b, " perm=", h_pb_ov_p[i]);
+            }
+            std::printf("[PASS] moe_mxfp4_col_pair_dot2 (M=2048, K=768, I=128, finite s=0,1,2,90,118,123,127,252 + ov 253,254, perm-inv): 0-ULP exact\n");
+        }
+
         FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
         std::printf("ALL MISTRAL 5 KERNEL TESTS PASSED!\n");
         return 0;
