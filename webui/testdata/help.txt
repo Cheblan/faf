@@ -61,6 +61,8 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
       optional bearer API key for authorization (off = open without auth)
   --prompt-cache TEXT  (default on)
       prompt cache mode: on (RAM + disk), ram (RAM only, zero disk I/O), or off (disabled without purging disk files)
+  --prefix-index on|off  (default on)
+      GPU paged KV prefix index: share page-aligned prefixes across requests (off = disable probe and publish so --prompt-cache off stays strictly cached=0 at aligned chunk sizes)
   --prompt-cache-dir PATH  (default /models/prompt-cache)
       the disk prompt cache's directory
   --prompt-cache-gib N [0, 65536]  (default 128)
