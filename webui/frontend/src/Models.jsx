@@ -329,7 +329,7 @@ function NewProfileDialog({ profiles, template, onClose, onDone }) {
   );
 }
 
-export default function Models({ data, scanDirs, offline, pending, ask, notify, refresh, onAction, onEdit }) {
+export default function Models({ data, scanDirs, offline, pending, ask, notify, refresh, onAction, onEdit, downloadsOpen, setDownloadsOpen }) {
   const [source, setSource] = useState(null);
   const [creating, setCreating] = useState(null);
 
@@ -357,6 +357,11 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
           Profiles
         </Typography>
         <Downloads
+          open={downloadsOpen}
+          setOpen={setDownloadsOpen}
+          engine={data?.engine}
+          pending={pending}
+          onStart={(name) => onAction('start', name)}
           profiles={data?.profiles ?? []}
           scanDirs={scanDirs}
           disabled={offline || !data}

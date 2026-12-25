@@ -17,8 +17,7 @@ import { api, gib, usePoll } from './util.js';
 
 const size = (bytes) => bytes >= 2 ** 30 ? gib(bytes) : `${(bytes / 2 ** 20).toFixed(1)}\u00a0MiB`;
 
-export default function Downloads({ profiles, scanDirs, disabled, refresh, notify, onEdit, onCreate }) {
-  const [open, setOpen] = useState(false);
+export default function Downloads({ open, setOpen, profiles, scanDirs, engine, pending, disabled, refresh, notify, onEdit, onCreate, onStart }) {
   const [catalog, setCatalog] = useState(null);
   const [selected, setSelected] = useState('');
   const [busy, setBusy] = useState(false);
@@ -28,14 +27,22 @@ export default function Downloads({ profiles, scanDirs, disabled, refresh, notif
 
   const job = catalog?.job;
   const running = job?.state === 'downloading';
+  const phase = job?.phase === 'checking' ? 'Checking' : 'Downloading';
   const percent = running ? Math.floor(100 * job.bytes / job.total) : 0;
   const id = running ? job.id : selected || job?.id;
   const models = catalog?.models ?? [];
   const model = models.find((m) => m.id === id) ?? models[0];
   const target = model && `${catalog.root.replace(/\/$/, '')}/${model.dir}`;
   const weights = model?.files.find((f) => f.name.endsWith('.faf') && f.name !== 'vision.faf');
-  const profile = model?.installed && profiles.find((p) => p.weights === `${target}/${weights?.name}`);
+  const matches = profiles.filter((p) => p.weights === `${target}/${weights?.name}`);
+  const profile = matches.find((p) => p.name === model?.id) ?? matches[0];
   const last = job?.id === model?.id ? job : null;
+  const problem = error || last?.error || model?.blocked;
+  const verified = model?.verified && !running && !problem && !loadError;
+  const stopped = engine?.status === 'stopped' || (engine?.status === 'failed' && engine.exit_code != null);
+  const canStart = verified && stopped && engine.checker_ok !== false && !pending && !busy && !disabled && matches.length === 1 &&
+    !profile.missing.length && !profile.path_issues?.length;
+  const partial = model?.remaining_bytes < model?.size;
 
   usePoll(async () => {
     const current = revision.current;
@@ -46,7 +53,7 @@ export default function Downloads({ profiles, scanDirs, disabled, refresh, notif
       setLoadError('');
       if (running && next.job?.state !== 'downloading') {
         refresh();
-        if (!open) notify(next.job?.error || `${model.name} download ${next.job?.state || 'stopped'}`);
+        if (!open) notify(next.job?.error || `${model.name} ${job.verify_only ? 'verification' : 'download'} ${next.job?.state || 'stopped'}`);
       }
     } catch (e) {
       if (current === revision.current) setLoadError(e.message);
@@ -60,9 +67,11 @@ export default function Downloads({ profiles, scanDirs, disabled, refresh, notif
     setError('');
     setSelected(model.id);
     try {
-      setCatalog(await api(running ? '/api/downloads/cancel' : '/api/downloads', {
-        method: 'POST', body: { id: model.id },
-      }));
+      const body = { id: model.id };
+      if (model.installed && !running) body.verify_only = true;
+      const next = await api(running ? '/api/downloads/cancel' : '/api/downloads', { method: 'POST', body });
+      setCatalog(next);
+      if (next.job?.state === 'complete') refresh();
     } catch (e) {
       setError(e.message);
     } finally {
@@ -73,7 +82,7 @@ export default function Downloads({ profiles, scanDirs, disabled, refresh, notif
   return (
     <>
       <Button size="small" variant="tonal" startIcon={<DownloadRounded />} disabled={disabled} onClick={() => setOpen(true)}>
-        {running ? `Downloading ${percent}%` : 'Download weights'}
+        {running ? `${phase} ${percent}%` : 'Download weights'}
       </Button>
       <Dialog
         open={open}
@@ -107,17 +116,32 @@ export default function Downloads({ profiles, scanDirs, disabled, refresh, notif
               </TextField>
               {running && (
                 <Box>
-                  <Typography variant="body2">{job.file || 'Preparing'} · {gib(job.bytes)} of {gib(job.total)} ({percent}%)</Typography>
-                  <LinearProgress aria-label="Download progress" variant="determinate" value={percent} sx={{ my: 1 }} />
-                  <Typography variant="body2">Hide to download in the background. Cancel to pause and resume later.</Typography>
+                  <Typography variant="body2">{job.file ? `${phase} ${job.file}` : 'Preparing…'}</Typography>
+                  <LinearProgress aria-label={phase} variant="determinate" value={percent} sx={{ my: 1 }} />
+                  <Typography variant="body2">{gib(job.bytes)} of {gib(job.total)} · {percent}%</Typography>
+                  <Typography variant="caption">
+                    {job.verify_only ? 'Checking local files against SHA-256. No files will change.'
+                      : 'You can close this window. Cancel keeps partial files for your next download.'}
+                  </Typography>
                 </Box>
               )}
-              {error || last?.error ? (
-                <Alert severity="error">{error || last.error}</Alert>
-              ) : model.installed ? (
-                <Alert severity="success">{profile ? `Installed for ${profile.name}.` : 'Installed. Create a profile to use these files.'}</Alert>
-              ) : last?.state === 'cancelled' && (
-                <Alert severity="info">Download cancelled. You can resume it later.</Alert>
+              {problem && (!running || error) && <Alert severity="error">{problem}</Alert>}
+              {!running && model.installed && !problem && (
+                <Alert severity={verified ? 'success' : 'info'}>
+                  {verified ? 'SHA-256 verified.' : 'Files found. Verify SHA-256 locally before starting here.'}
+                  {verified && (profile ? ` Profile: ${profile.name}.` : ' Create a profile to use these files.')}
+                </Alert>
+              )}
+              {!running && !model.installed && !model.blocked && (
+                <Box>
+                  <Typography variant="subtitle2" color="text.primary">
+                    {size(model.remaining_bytes)} needed
+                    {model.available_bytes != null && ` · ${size(model.available_bytes)} available`}
+                  </Typography>
+                  {partial && (
+                    <Typography variant="body2">Resume checks existing files and continues interrupted downloads.</Typography>
+                  )}
+                </Box>
               )}
               <Box>
                 <Typography variant="subtitle2" color="text.primary">Source on Hugging Face</Typography>
@@ -134,6 +158,9 @@ export default function Downloads({ profiles, scanDirs, disabled, refresh, notif
                     <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>{size(f.size)}</Typography>
                   </Box>
                 ))}
+                {verified && (
+                  <Button size="small" disabled={disabled || busy} onClick={submit}>Verify files again</Button>
+                )}
               </Box>
               {scanDirs && !scanDirs.includes(catalog.root) && (
                 <Alert severity="warning">Add {catalog.root} to Scan folders in Settings to see these files in the editor.</Alert>
@@ -141,21 +168,40 @@ export default function Downloads({ profiles, scanDirs, disabled, refresh, notif
             </Box>
           )}
         </DialogContent>
-        <DialogActions sx={{ flexWrap: 'wrap' }}>
+        <DialogActions sx={{ flexWrap: 'wrap', '& > button': { px: { xs: 1, sm: 2 } } }}>
           <Button onClick={() => setOpen(false)}>{running ? 'Hide' : 'Close'}</Button>
-          {model && (model.installed && !running ? (
-            <Button variant="contained" disabled={disabled} onClick={() => {
+          {model?.installed && !running && !problem && (
+            <Button variant={verified && !canStart ? 'contained' : 'text'} disabled={disabled || busy} onClick={() => {
               setOpen(false);
               if (profile) onEdit(profile.name);
               else onCreate(model.id);
             }}>
               {profile ? 'Open profile' : 'New profile'}
             </Button>
-          ) : (
-            <Button variant="contained" color={running ? 'error' : 'primary'} loading={busy} disabled={disabled} onClick={submit}>
-              {running ? 'Cancel download' : last?.state === 'cancelled' ? 'Resume' : last?.state === 'failed' ? 'Retry' : `Download ${gib(model.size)}`}
+          )}
+          {canStart && (
+            <Button variant="contained" onClick={() => {
+              setOpen(false);
+              onStart(profile.name);
+            }}>
+              Start
             </Button>
-          ))}
+          )}
+          {model && !verified && (
+            <Button
+              variant="contained"
+              color={running ? 'error' : 'primary'}
+              loading={busy}
+              disabled={disabled || (!running && !model.installed && Boolean(model.blocked))}
+              onClick={submit}
+            >
+              {running ? (job.verify_only ? 'Cancel check' : 'Cancel download')
+                : model.installed ? 'Verify files'
+                : partial ? 'Resume'
+                : last?.state === 'failed' ? 'Retry'
+                : `Download ${gib(model.size)}`}
+            </Button>
+          )}
         </DialogActions>
       </Dialog>
     </>

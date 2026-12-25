@@ -5,10 +5,17 @@ text, validated by the engine's own option table), start / stop / restart, and s
 
 ## Download weights
 
-In **Models → Download weights**, choose a model and review its source, files, size and destination.
-Press **Download** to start. You can hide the dialog or close the browser. **Cancel download** keeps
-partial files for the next attempt. After completion, open the matching profile or create one from
-the suggested template. Starting the engine is a separate action.
+Select **Choose a model** during setup or **Models → Download weights**. Check the source, destination,
+remaining download and available space. The dialog flags permission and space problems before transfer.
+Press **Download** to begin. You can hide the dialog or close the browser. **Cancel download** keeps
+partial files for **Resume**, even across Web UI restarts.
+
+Use **Verify files** to check a complete local bundle without network requests or file changes.
+The server remembers successful checks until it restarts or detects a change in file identity,
+size or modification time. **Verify files again** rereads the contents.
+After a successful download or check, **Start** is available if the engine is stopped and exactly one
+matching profile is ready. You can also open the profile or create one from a template. Downloads
+never start or switch the engine automatically.
 
 Each [bundle](models.json) pins a Hugging Face revision and SHA-256 for every file, including the
 tokenizer, vision tower and any n-gram table. The server downloads one bundle at a time, checks free

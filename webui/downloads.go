@@ -25,9 +25,10 @@ import (
 var catalogJSON []byte
 
 type modelFile struct {
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
+	Name    string      `json:"name"`
+	Size    int64       `json:"size"`
+	SHA256  string      `json:"sha256"`
+	checked fs.FileInfo // identity and mtime of the file hashed by the last successful job
 }
 
 type modelBundle struct {
@@ -39,15 +40,21 @@ type modelBundle struct {
 	Files     []modelFile `json:"files"`
 	Size      int64       `json:"size"`
 	Installed bool        `json:"installed"`
+	Verified  bool        `json:"verified"`
+	Remaining int64       `json:"remaining_bytes"`
+	Available *int64      `json:"available_bytes"`
+	Blocked   string      `json:"blocked"`
 }
 
 type downloadJob struct {
-	ID    string `json:"id"`
-	State string `json:"state"`
-	File  string `json:"file"`
-	Bytes int64  `json:"bytes"`
-	Total int64  `json:"total"`
-	Error string `json:"error"`
+	ID         string `json:"id"`
+	State      string `json:"state"`
+	VerifyOnly bool   `json:"verify_only"`
+	Phase      string `json:"phase"`
+	File       string `json:"file"`
+	Bytes      int64  `json:"bytes"`
+	Total      int64  `json:"total"`
+	Error      string `json:"error"`
 }
 
 type downloadManager struct {
@@ -80,21 +87,21 @@ func (a *app) downloadStatus() map[string]any {
 	d := &a.downloads
 	d.mu.Lock()
 	job := d.job
+	models := slices.Clone(d.models)
 	d.mu.Unlock()
 	root := a.defaultScanDirs()[0]
-	models := slices.Clone(d.models)
-	for i, m := range models {
-		dir := filepath.Join(root, m.Dir)
-		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-			continue
-		}
-		// Polling must not rehash tens of GiB. Verify on download/resume.
-		models[i].Installed = true
-		for _, f := range m.Files {
-			if info, err := os.Lstat(filepath.Join(dir, f.Name)); err != nil || !info.Mode().IsRegular() || info.Size() != f.Size {
-				models[i].Installed = false
-				break
-			}
+	base, err := openModelRoot(root)
+	if err == nil {
+		defer base.Close()
+	}
+	for i := range models {
+		m := &models[i]
+		if err != nil {
+			m.Remaining, m.Blocked = m.Size, err.Error()
+		} else if err := m.inspect(base); err != nil {
+			m.Blocked = err.Error()
+		} else if !m.Installed {
+			m.Blocked = ""
 		}
 	}
 	res := map[string]any{"root": root, "models": models, "job": nil}
@@ -104,7 +111,7 @@ func (a *app) downloadStatus() map[string]any {
 	return res
 }
 
-func (a *app) changeDownload(id string, stop bool) error {
+func (a *app) changeDownload(id string, stop, verifyOnly bool) error {
 	d := &a.downloads
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -123,22 +130,29 @@ func (a *app) changeDownload(id string, stop bool) error {
 		return fail(409, "another download is in progress")
 	}
 	m := d.models[i]
+	m.Files = slices.Clone(m.Files) // publish snapshots together only after the entire bundle passes
 	ctx, cancel := context.WithCancel(context.Background())
 	d.cancel = cancel
-	d.job = downloadJob{ID: id, State: "downloading", Total: m.Size}
+	d.job = downloadJob{ID: id, State: "downloading", VerifyOnly: verifyOnly, Phase: "checking", Total: m.Size}
 	a.actions.Go(func() {
 		defer cancel()
-		err := d.fetch(ctx, a.defaultScanDirs()[0], m)
+		err := d.fetch(ctx, a.defaultScanDirs()[0], m, verifyOnly)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.cancel = nil
 		switch {
 		case err == nil:
 			d.job.State = "complete"
+			d.models[i].Files = m.Files
+			d.models[i].Blocked = ""
 		case ctx.Err() != nil:
 			d.job.State = "cancelled"
 		default:
 			d.job.State, d.job.Error = "failed", err.Error()
+			// Keep a known mismatch visible even after checking another model.
+			if errors.Is(err, errExistingChecksum) {
+				d.models[i].Blocked = err.Error()
+			}
 		}
 	})
 	return nil
@@ -146,16 +160,117 @@ func (a *app) changeDownload(id string, stop bool) error {
 
 func (f modelFile) partial() string { return "." + f.Name + "." + f.SHA256[:12] + ".part" }
 
-func (d *downloadManager) fetch(ctx context.Context, root string, m modelBundle) error {
+var errExistingChecksum = errors.New("existing file has a different SHA-256. Move it aside and retry, or replace it and verify again")
+
+func (f modelFile) safe(info fs.FileInfo, partial bool) bool {
+	if !info.Mode().IsRegular() || info.Size() > f.Size {
+		return false
+	}
+	if !partial {
+		return info.Size() == f.Size
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	return stat.Nlink == 1 && int(stat.Uid) == os.Geteuid()
+}
+
+func openModelRoot(root string) (*os.Root, error) {
+	if info, err := os.Lstat(root); err == nil && !info.IsDir() {
+		return nil, fmt.Errorf("expected a directory, not a link: %s", root)
+	}
 	base, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("Cannot open model directory: %w. Check --models-dir and permissions.", err)
+	}
+	return base, nil
+}
+
+// Polling only inspects metadata. A complete .part still needs verification
+// and publication, even when no network bytes remain.
+func (m *modelBundle) inspect(base *os.Root) error {
+	m.Remaining = m.Size
+	root := base.Name()
+	target := root
+	if info, err := base.Lstat(m.Dir); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("expected a directory, not a link: %s", m.Dir)
+		}
+		target = filepath.Join(root, m.Dir)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	var disk syscall.Statfs_t
+	if syscall.Statfs(target, &disk) == nil {
+		available := int64(disk.Bavail) * int64(disk.Bsize)
+		m.Available = &available
+	}
+	finals, matches := 0, 0
+	for _, f := range m.Files {
+		path := filepath.Join(m.Dir, f.Name)
+		info, err := base.Lstat(path)
+		partial := errors.Is(err, fs.ErrNotExist)
+		if partial {
+			path = filepath.Join(m.Dir, f.partial())
+			info, err = base.Lstat(path)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if !f.safe(info, partial) {
+			return fmt.Errorf("refusing to overwrite %s, move it aside and retry", path)
+		}
+		access := uint32(0x4) // R_OK
+		if partial {
+			access |= 0x2 // W_OK
+		} else {
+			finals++
+			if f.checked != nil && os.SameFile(info, f.checked) && info.ModTime().Equal(f.checked.ModTime()) {
+				matches++
+			}
+		}
+		if err := syscall.Access(filepath.Join(root, path), access); err != nil {
+			return fmt.Errorf("check Web UI permissions for %s: %w", path, err)
+		}
+		m.Remaining -= info.Size()
+	}
+	m.Installed = finals == len(m.Files)
+	m.Verified = m.Installed && m.Blocked == "" && matches == finals
+	if m.Installed {
+		return nil
+	}
+	// Packaged installations grant write access to individual model folders,
+	// while their parent can remain read-only.
+	if err := syscall.Access(target, 0x2|0x1); err != nil {
+		return fmt.Errorf("Cannot write to %s. Check the Web UI permissions and read-only mounts.", target)
+	}
+	if m.Available != nil && m.Remaining > *m.Available {
+		return fmt.Errorf("Not enough free space. Need %.2f GiB, have %.2f GiB.", float64(m.Remaining)/(1<<30), float64(*m.Available)/(1<<30))
+	}
+	return nil
+}
+
+func (d *downloadManager) fetch(ctx context.Context, root string, m modelBundle, verifyOnly bool) error {
+	base, err := openModelRoot(root)
 	if err != nil {
 		return err
 	}
 	defer base.Close()
-	if err := base.Mkdir(m.Dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := m.inspect(base); err != nil {
 		return err
 	}
-	if info, err := base.Lstat(m.Dir); err != nil || !info.IsDir() {
+	if verifyOnly && !m.Installed {
+		return errors.New("the bundle is incomplete. Download missing files before verifying")
+	}
+	info, err := base.Lstat(m.Dir)
+	if !verifyOnly && errors.Is(err, fs.ErrNotExist) {
+		if err := base.Mkdir(m.Dir, 0o755); err != nil {
+			return err
+		}
+		info, err = base.Lstat(m.Dir)
+	}
+	if err != nil || !info.IsDir() {
 		return fmt.Errorf("expected a directory, not a link: %s", m.Dir)
 	}
 	dir, err := base.OpenRoot(m.Dir)
@@ -163,33 +278,13 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m modelBundle)
 		return err
 	}
 	defer dir.Close()
-	needed := m.Size
-	for _, f := range m.Files {
-		for _, path := range []string{f.Name, f.partial()} {
-			info, err := dir.Lstat(path)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() || info.Size() > f.Size || (path == f.Name && info.Size() != f.Size) {
-				return fmt.Errorf("refusing to overwrite %s, move it aside and retry", path)
-			}
-			needed -= info.Size()
-			break
-		}
-	}
-	var disk syscall.Statfs_t
-	if syscall.Statfs(dir.Name(), &disk) == nil && uint64(needed) > disk.Bavail*uint64(disk.Bsize) {
-		return fmt.Errorf("not enough free space in %s, need %.2f GiB", root, float64(needed)/(1<<30))
-	}
 	prefix := "https://huggingface.co/" + m.Repo + "/resolve/" + m.Revision + "/"
-	for _, f := range m.Files {
+	for i := range m.Files {
+		f := &m.Files[i]
 		d.mu.Lock()
-		d.job.File = f.Name
+		d.job.File, d.job.Phase = f.Name, "checking"
 		d.mu.Unlock()
-		if err := d.fetchFile(ctx, dir, prefix+f.Name, f); err != nil {
+		if err := d.fetchFile(ctx, dir, prefix+f.Name, f, verifyOnly); err != nil {
 			return fmt.Errorf("%s: %w", f.Name, err)
 		}
 	}
@@ -198,11 +293,11 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m modelBundle)
 
 // Keep incomplete files out of the scanner. Rehash any previous bytes before
 // resuming, and publish with link(2) so a concurrently created file always wins.
-func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, url string, f modelFile) error {
+func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, url string, f *modelFile, verifyOnly bool) error {
 	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	file, err := dir.OpenFile(f.Name, os.O_RDONLY|flags, 0)
 	existing := err == nil
-	if errors.Is(err, fs.ErrNotExist) {
+	if !verifyOnly && errors.Is(err, fs.ErrNotExist) {
 		file, err = dir.OpenFile(f.partial(), os.O_CREATE|os.O_RDWR|flags, 0o644)
 	}
 	if err != nil {
@@ -213,8 +308,7 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, url strin
 	if err != nil {
 		return err
 	}
-	stat := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || info.Size() > f.Size || (!existing && (stat.Nlink != 1 || int(stat.Uid) != os.Geteuid())) {
+	if !f.safe(info, !existing) {
 		return errors.New("unsafe partial or destination file")
 	}
 	if !existing {
@@ -254,6 +348,9 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, url strin
 		return err
 	}
 	if !existing && offset < f.Size {
+		d.mu.Lock()
+		d.job.Phase = "downloading"
+		d.mu.Unlock()
 		resp, err := d.request(ctx, url, offset, f.Size)
 		if err != nil {
 			return err
@@ -273,7 +370,7 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, url strin
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != f.SHA256 {
 		if existing {
-			return errors.New("existing file has a different SHA256, move it aside and retry")
+			return errExistingChecksum
 		}
 		if err := dir.Remove(f.partial()); err != nil {
 			return err
@@ -281,12 +378,17 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, url strin
 		return errors.New("SHA256 mismatch, retry to download again")
 	}
 	if existing {
+		f.checked = info
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := file.Sync(); err != nil {
+		return err
+	}
+	f.checked, err = file.Stat()
+	if err != nil {
 		return err
 	}
 	if err := dir.Link(f.partial(), f.Name); err != nil {

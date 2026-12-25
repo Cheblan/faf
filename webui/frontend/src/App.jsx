@@ -134,6 +134,7 @@ export default function App() {
   const [wizardPaths, setWizardPaths] = useState({});
   const [pathsVersion, setPathsVersion] = useState(0);
   const [setupState, setSetupState] = useState({ open: false, step: 0 });
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
   const autoOpenedSetup = useRef(false);
   const notify = (message) => setToast({ open: true, message });
 
@@ -317,6 +318,8 @@ export default function App() {
               {page === 'models' && (
                 <Models
                   data={data}
+                  downloadsOpen={downloadsOpen}
+                  setDownloadsOpen={setDownloadsOpen}
                   scanDirs={webuiConfig?.scan_dirs}
                   offline={Boolean(offline)}
                   pending={pending}
@@ -378,6 +381,10 @@ export default function App() {
         profiles={data?.profiles ?? []}
         engine={data?.engine}
         onClose={() => setSetupState((s) => ({ ...s, open: false }))}
+        onChooseModel={() => {
+          go('models');
+          setDownloadsOpen(true);
+        }}
         onSaved={handleConfigSaved}
         notify={notify}
       />

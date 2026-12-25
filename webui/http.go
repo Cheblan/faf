@@ -157,12 +157,13 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, a.downloadStatus(), nil
 	case r.Method == http.MethodPost && (path == "/api/downloads" || path == "/api/downloads/cancel"):
 		var body struct {
-			ID string `json:"id"`
+			ID         string `json:"id"`
+			VerifyOnly bool   `json:"verify_only"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			return 0, nil, err
 		}
-		if err := a.changeDownload(body.ID, path == "/api/downloads/cancel"); err != nil {
+		if err := a.changeDownload(body.ID, path == "/api/downloads/cancel", body.VerifyOnly); err != nil {
 			return 0, nil, err
 		}
 		return http.StatusAccepted, a.downloadStatus(), nil

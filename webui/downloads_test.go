@@ -225,3 +225,145 @@ func TestDownloadRejectsCorruptResponse(t *testing.T) {
 		}
 	}
 }
+
+const verifyTestModel = `{"id":"test","verify_only":true}`
+
+func TestDownloadPreflight(t *testing.T) {
+	a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
+		t.Error("unexpected HTTP request")
+		return nil, errors.New("unexpected request")
+	})
+	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
+	dir := filepath.Dir(part)
+	must(t, os.Remove(dir))
+	if m := status(); m.Installed || m.Available == nil || m.Remaining != 6 || m.Blocked != "" {
+		t.Fatal(m)
+	}
+	downloadRequest(t, a, "", verifyTestModel, 202)
+	a.actions.Wait()
+	if job := downloadRequest(t, a, "", "", 200); job.State != "failed" || !job.VerifyOnly {
+		t.Fatal(job)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("inspection or verification created the model folder")
+	}
+
+	// A native installation can grant access to a bundle but not its parent.
+	must(t, os.Mkdir(dir, 0o755))
+	must(t, os.Chmod(a.modelsDir, 0o555))
+	t.Cleanup(func() { must(t, os.Chmod(a.modelsDir, 0o755)) })
+	must(t, os.WriteFile(part, []byte("abc"), 0o644))
+	if m := status(); m.Remaining != 3 || m.Blocked != "" || m.Installed {
+		t.Fatal(m)
+	}
+	must(t, os.WriteFile(part, []byte("abcdef"), 0o644))
+	if m := status(); m.Remaining != 0 || m.Installed || m.Blocked != "" {
+		t.Fatal(m)
+	}
+	downloadRequest(t, a, "", verifyTestModel, 202)
+	a.actions.Wait()
+	if _, err := os.Stat(part); err != nil {
+		t.Fatal("verification published or removed a partial")
+	}
+	downloadRequest(t, a, "", testDownload, 202)
+	a.actions.Wait()
+	if m := status(); !m.Installed || !m.Verified || m.Blocked != "" {
+		t.Fatal(m)
+	}
+}
+
+func TestDownloadBlocked(t *testing.T) {
+	a, part := downloadApp(t, nil)
+	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
+	a.downloads.models[0].Size = 1 << 62
+	if m := status(); !strings.Contains(m.Blocked, "free space") || m.Available == nil {
+		t.Fatal(m)
+	}
+	a.downloads.models[0].Size = 6
+	must(t, os.Chmod(filepath.Dir(part), 0o555))
+	if m := status(); os.Geteuid() != 0 && !strings.Contains(m.Blocked, "Cannot write") {
+		t.Fatal(m)
+	}
+	root := a.modelsDir
+	a.modelsDir = filepath.Join(t.TempDir(), "absent")
+	if m := status(); m.Blocked == "" || m.Available != nil || m.Remaining != 6 {
+		t.Fatal(m)
+	}
+	must(t, os.Symlink(root, a.modelsDir))
+	if m := status(); m.Blocked == "" {
+		t.Fatal("unexpected symlink access")
+	}
+}
+
+func TestDownloadVerifyOnly(t *testing.T) {
+	a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
+		t.Error("verification used the network")
+		return nil, errors.New("unexpected request")
+	})
+	dir := filepath.Dir(part)
+	file := filepath.Join(dir, "weights.faf")
+	must(t, os.WriteFile(file, []byte("broken"), 0o444))
+	must(t, os.Chmod(dir, 0o555))
+	t.Cleanup(func() { must(t, os.Chmod(dir, 0o755)) })
+	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
+	if m := status(); !m.Installed || m.Verified || m.Blocked != "" {
+		t.Fatal("size check should not hash data", m)
+	}
+	downloadRequest(t, a, "", verifyTestModel, 202)
+	a.actions.Wait()
+	if job := downloadRequest(t, a, "", "", 200); job.State != "failed" || !job.VerifyOnly || !strings.Contains(job.Error, "SHA-256") {
+		t.Fatal(job)
+	}
+	data, err := os.ReadFile(file)
+	must(t, err)
+	if string(data) != "broken" {
+		t.Fatal("verification changed the file")
+	}
+	other := a.downloads.models[0]
+	other.ID, other.Dir, other.Blocked = "other", "other", ""
+	a.downloads.models = append(a.downloads.models, other)
+	downloadRequest(t, a, "", `{"id":"other","verify_only":true}`, 202)
+	a.actions.Wait()
+	if m := status(); !m.Installed || !strings.Contains(m.Blocked, "SHA-256") {
+		t.Fatal(m)
+	}
+	must(t, os.Chmod(file, 0o644))
+	must(t, os.WriteFile(file, []byte("abcdef"), 0o644))
+	downloadRequest(t, a, "", verifyTestModel, 202)
+	a.actions.Wait()
+	if job := downloadRequest(t, a, "", "", 200); job.State != "complete" || !job.VerifyOnly || job.Phase != "checking" || job.Bytes != 6 || status().Blocked != "" {
+		t.Fatal(job)
+	}
+}
+
+func TestDownloadVerificationSnapshot(t *testing.T) {
+	a, part := downloadApp(t, nil)
+	file := filepath.Join(filepath.Dir(part), "weights.faf")
+	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
+	for _, change := range []string{"edit", "replace", "remove"} {
+		must(t, os.WriteFile(file, []byte("abcdef"), 0o644))
+		stamp := time.Unix(1700000000, 0)
+		must(t, os.Chtimes(file, stamp, stamp))
+		downloadRequest(t, a, "", verifyTestModel, 202)
+		a.actions.Wait()
+		if !status().Verified {
+			t.Fatal("verification failed before", change)
+		}
+		switch change {
+		case "edit":
+			must(t, os.WriteFile(file, []byte("edited"), 0o644))
+		case "replace":
+			must(t, os.WriteFile(part, []byte("edited"), 0o644))
+			must(t, os.Chtimes(part, stamp, stamp)) // same size and mtime, different inode
+			must(t, os.Rename(part, file))
+		case "remove":
+			must(t, os.Remove(file))
+		}
+		if m := status(); m.Verified || m.Installed != (change != "remove") {
+			t.Fatal(change, m)
+		}
+		if job := downloadRequest(t, a, "", "", 200); job.State != "complete" {
+			t.Fatal("poll changed the last job", job)
+		}
+	}
+}

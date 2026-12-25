@@ -2,6 +2,7 @@ import AddRounded from '@mui/icons-material/AddRounded';
 import CheckCircleOutlineRounded from '@mui/icons-material/CheckCircleOutlineRounded';
 import CloseRounded from '@mui/icons-material/CloseRounded';
 import DeleteOutlineRounded from '@mui/icons-material/DeleteOutlineRounded';
+import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import FolderOutlined from '@mui/icons-material/FolderOutlined';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
@@ -21,7 +22,7 @@ import { useEffect, useState } from 'react';
 import { mono } from './theme.jsx';
 import { api } from './util.js';
 
-const STEPS = ['Environment', 'Model folders', 'Ready'];
+const STEPS = ['System', 'Model folders', 'Summary'];
 
 function statusChip(entry) {
   if (!entry.exists) return { label: 'Not found', color: 'error' };
@@ -30,7 +31,7 @@ function statusChip(entry) {
   return { label: 'Empty', color: 'default' };
 }
 
-export default function SetupWizard({ open, initialStep = 0, config, paths, profiles = [], engine, onClose, onSaved, notify }) {
+export default function SetupWizard({ open, initialStep = 0, config, paths, profiles = [], engine, onClose, onSaved, onChooseModel, notify }) {
   const [step, setStep] = useState(initialStep);
   const [newDir, setNewDir] = useState('');
   const [listenHost, setListenHost] = useState('');
@@ -43,10 +44,15 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
       setStep(initialStep);
       setError(null);
       setNewDir('');
+    }
+  }, [open, initialStep]);
+
+  useEffect(() => {
+    if (open) {
       setListenHost(config?.listen_host || config?.active_listen_host || '');
       setListenPort(String(config?.listen_port || config?.active_listen_port || 5380));
     }
-  }, [open, initialStep, config]);
+  }, [open, config]);
 
   const scanDirs = config?.scan_dirs ?? [];
   const statuses = config?.scan_dir_status ?? scanDirs.map((path) => ({ path, exists: false, readable: false, models: 0 }));
@@ -102,8 +108,9 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
     saveConfig({ scan_dirs: scanDirs.filter((d) => d !== target) });
   }
 
-  const readyProfiles = profiles.filter((p) => !p.missing?.length);
+  const readyProfiles = profiles.filter((p) => p.weights_ok && !p.missing?.length && !p.path_issues?.length);
   const weightsCount = paths?.weights?.length ?? 0;
+  const needsModel = step === 2 && !weightsCount && !readyProfiles.length;
   const ngramCount = paths?.ngram?.length ?? 0;
   const tokenizerCount = paths?.tokenizer?.length ?? 0;
   const loraCount = Math.max(0, (paths?.['lm-head-lora']?.length ?? 1) - 1);
@@ -114,7 +121,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
       onClose={busy ? undefined : onClose}
       fullWidth
       maxWidth="sm"
-      slotProps={{ paper: { sx: { borderRadius: '16px', bgcolor: 'md.surfaceContainerHigh' } } }}
+      slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%', borderRadius: '16px', bgcolor: 'md.surfaceContainerHigh' } } }}
     >
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, pb: 1 }}>
         <Typography variant="h6" component="span" sx={{ mr: 'auto' }}>
@@ -125,7 +132,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
         </IconButton>
       </DialogTitle>
 
-      <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1 }}>
+      <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1, px: { xs: 2, sm: 3 } }}>
         <Stepper activeStep={step} alternativeLabel>
           {STEPS.map((label) => (
             <Step key={label}>
@@ -142,7 +149,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
               Configure which directories the Web UI scans for model weights, tokenizers, n-gram tables, and LoRA adapters.
               CLI users can continue editing <Box component="span" sx={{ fontFamily: mono }}>.conf</Box> files directly at any time.
             </Typography>
-            <Box sx={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
+            <Box sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
               <Typography variant="body2" color="md.onSurfaceVariant">Runtime</Typography>
               <Typography variant="body2" sx={{ fontFamily: mono }}>{config?.runtime || 'auto'}</Typography>
               <Typography variant="body2" color="md.onSurfaceVariant">Target</Typography>
@@ -212,7 +219,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                 disabled={busy}
                 sx={{ '& .MuiOutlinedInput-root': { borderRadius: '10px', fontFamily: mono } }}
               />
-              <Button variant="contained" startIcon={<AddRounded />} disabled={busy || !newDir.trim()} onClick={addDir} sx={{ flexShrink: 0 }}>
+              <Button variant="contained" startIcon={<AddRounded />} disabled={busy || !newDir.trim()} onClick={addDir} sx={{ flexShrink: 0, px: { xs: 1, sm: 2 } }}>
                 Add
               </Button>
             </Box>
@@ -260,8 +267,8 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
         {step === 2 && (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-              <CheckCircleOutlineRounded color="success" />
-              <Typography variant="subtitle1">Ready to go</Typography>
+              {needsModel ? <DownloadRounded color="primary" /> : <CheckCircleOutlineRounded color="success" />}
+              <Typography variant="subtitle1">{needsModel ? 'Get your first model' : 'Setup summary'}</Typography>
             </Box>
             <Box sx={{ p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer', display: 'flex', flexDirection: 'column', gap: 0.75 }}>
               <Typography variant="body2">
@@ -272,18 +279,18 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
               </Typography>
             </Box>
             <Typography variant="body2" color="md.onSurfaceVariant">
-              {weightsCount === 0
-                ? 'After setup, choose Download weights on the Models page to get your first model.'
+              {needsModel
+                ? 'Choose a model to review its files and disk space before downloading. You can also do this later in Models.'
                 : 'You can reopen this setup anytime using the Repeat setup button in the sidebar or in Settings.'}
             </Typography>
           </Box>
         )}
       </DialogContent>
 
-      <DialogActions sx={{ px: 3, pb: 2.5 }}>
-        {firstRun ? (
+      <DialogActions sx={{ px: { xs: 2, sm: 3 }, pb: 2.5, flexWrap: 'wrap', '& > button': { px: { xs: 1, sm: 2 } } }}>
+        {needsModel || firstRun ? (
           <Button disabled={busy} onClick={() => saveConfig({ setup_done: true }, true)} sx={{ mr: 'auto' }}>
-            Skip
+            {needsModel ? 'Finish' : 'Skip'}
           </Button>
         ) : (
           <Button disabled={busy} onClick={onClose} sx={{ mr: 'auto' }}>
@@ -298,6 +305,15 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
         {step < STEPS.length - 1 ? (
           <Button variant="contained" disabled={busy} onClick={() => setStep((s) => s + 1)}>
             Next
+          </Button>
+        ) : needsModel ? (
+          <Button variant="contained" loading={busy} onClick={async () => {
+            if (await saveConfig({ setup_done: true })) {
+              onClose();
+              onChooseModel();
+            }
+          }}>
+            Choose a model
           </Button>
         ) : (
           <Button variant="contained" loading={busy} onClick={() => saveConfig({ setup_done: true, scan_dirs: scanDirs }, true)}>
