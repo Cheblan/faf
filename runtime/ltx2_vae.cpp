@@ -29,6 +29,11 @@
 
 namespace strix {
 
+// Cap on the conv3d_k3 im2col scratch. The full im2col for a 720p conv_out is ~47 GB ([6.8M rows,
+// 128*27]) which OOMs the decoder; conv3d_k3 tiles im2col+GEMM over rows so col stays within this
+// budget (chunk = kColBudget / (K*2) rows per launch).
+constexpr size_t kColBudget = (size_t)8 << 30;  // 8 GiB
+
 // ---------------------------------------------------------------- load
 
 const uint16_t *Ltx2Vae::tensor(const std::string &name, std::vector<int64_t> shape) const {
@@ -117,8 +122,18 @@ void Ltx2Vae::conv3d_k3(const void *x, int64_t T, int64_t H, int64_t W, int64_t 
         "ltx2 vae xpad last");
     // Valid conv over the padded tensor: rows 0..T-1, spatial zero pad 1. The kernel stages
     // t in [0, T) reading xpad[t+dt] <= xpad[T+1], in bounds for the T+2-frame xpad.
-    kernels::im2col_valid3d(xpad, col, T, H, W, Cin, 1, 1, stream, 0, rows);
-    kernels::vision_linear_bias(col, weights_.at(wname), weights_.at(bname), out, rows, Cout, K, act_, stream);
+    // Tile im2col+GEMM over rows so col stays within kColBudget (the full im2col for a 720p conv_out
+    // is ~47 GB). im2col_valid3d writes out[(rowbase+r)*K] (absolute row); offsetting the out pointer
+    // by -row0*K*2 lands chunk c's rows at col[0..nrows*K), and vision_linear_bias reads col[0..nrows*K)
+    // writing out[row0*Cout ..]. r_lo/r_hi in the kernel keep every write inside that window.
+    const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(rows, (int64_t)(kColBudget / ((size_t)K * 2))));
+    for (int64_t row0 = 0; row0 < rows; row0 += chunk) {
+        const int64_t nrows = std::min(chunk, rows - row0);
+        kernels::im2col_valid3d(xpad, (uint8_t *)col - row0 * (size_t)K * 2, T, H, W, Cin, 1, 1, stream, row0,
+                                nrows);
+        kernels::vision_linear_bias(col, weights_.at(wname), weights_.at(bname),
+                                    (uint8_t *)out + row0 * (size_t)Cout * 2, nrows, Cout, K, act_, stream);
+    }
 }
 
 void Ltx2Vae::resnet(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, const std::string &pre,
@@ -184,6 +199,7 @@ void Ltx2Vae::decode(const void *latents_cl, int64_t Tp, int64_t Hp, int64_t Wp,
         peak_col = std::max(peak_col, col_bytes(c.T * c.H * c.W, c.Cin * 27));
         peak_xpad = std::max(peak_xpad, xpad_bytes(c.T, c.H, c.W, c.Cin));
     }
+    peak_col = std::min(peak_col, kColBudget);  // conv3d_k3 tiles over rows to fit this
     peak_act = std::max(peak_act, act_bytes(Tp, Hp, Wp, 1024));
     peak_act = std::max(peak_act, act_bytes(Tp, Hp, Wp, 4096));
     peak_act = std::max(peak_act, act_bytes(T1, 2 * Hp, 2 * Wp, 4096));

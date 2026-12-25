@@ -127,6 +127,10 @@ __global__ void im2col_causal_tiled(const uint16_t *x, const uint16_t *cache, ui
         const int64_t wtile = tid % tpr, th = tid / tpr;
         const int64_t t = th / H, h = th % H, w0 = wtile * TW;
         const int64_t nr = min((int64_t)TW, W - w0);
+        const int64_t rowbase = (t * H + h) * W + w0;
+        const int64_t r_lo = max((int64_t)0, row0 - rowbase);
+        const int64_t r_hi = row_n < 0 ? nr : min(nr, row0 + row_n - rowbase);
+        if (r_lo >= r_hi) continue;  // chunked im2col: no rows of this tile fall in [row0, row0+row_n)
         for (int64_t i = threadIdx.x; i < 9 * (TW + 2) * ncc; i += blockDim.x) {
             int64_t d1 = i;
             const int64_t dt = d1 / (3 * (TW + 2) * ncc);
@@ -150,9 +154,6 @@ __global__ void im2col_causal_tiled(const uint16_t *x, const uint16_t *cache, ui
             sm[((dt * 3 + dh) * (TW + 2) + jw) * ccp + cl] = v;
         }
         __syncthreads();
-        const int64_t rowbase = (t * H + h) * W + w0;
-        const int64_t r_lo = max((int64_t)0, row0 - rowbase);
-        const int64_t r_hi = row_n < 0 ? nr : min(nr, row0 + row_n - rowbase);
         for (int64_t r = r_lo; r < r_hi; ++r) {
             uint16_t *orow = out + (rowbase + r) * K;
             for (int64_t k = threadIdx.x; k < 27 * ncc; k += blockDim.x) {
