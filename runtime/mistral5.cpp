@@ -387,8 +387,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
       elem_bytes_(model.act() == Act::BF16 ? 2 : 4), use_mtp_(use_mtp && model.has_mtp()), kv_q8_(kv_q8) {
     FAF_CHECK(cap_ > 0 && max_chunk_ > 0 && n_seqs_ >= 1, "Mistral5Session: invalid dims");
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
-    const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // see run_block
-    overlap_launches_ = overlap_env != nullptr && std::strcmp(overlap_env, "1") == 0;
+    const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // = 0 disables; see run_block
+    overlap_launches_ = (overlap_env == nullptr || std::strcmp(overlap_env, "0") != 0);
 
     const auto &dm = model_.dims();
     scores_batch_ = std::min<int64_t>(max_chunk_, 64);
@@ -515,8 +515,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(topk_ws_batch)), "idx_topk_ws");
     dsa_split_ws_ = DeviceBuffer<float>(
         std::max<size_t>(64, dsa_mqa_split_workspace_bytes(16, dm.n_heads, dm.head_dim) / sizeof(float)), "dsa_split");
-    const char *tiled_env = std::getenv("FAF_DSA_TILED");  // = 1: attention_mqa_tiled.hpp for up to 16 rows
-    dsa_tiled_ = tiled_env != nullptr && std::strcmp(tiled_env, "1") == 0;
+    const char *tiled_env = std::getenv("FAF_DSA_TILED");  // = 0 disables attention_mqa_tiled.hpp for up to 16 rows
+    dsa_tiled_ = (tiled_env == nullptr || std::strcmp(tiled_env, "0") != 0);
     if (dsa_tiled_) slog(LogLevel::Info, "startup: [mistral5] tiled sparse attention for 1-16 rows (FAF_DSA_TILED=1)");
 
     const int64_t r_pad_max = (max_chunk_ + 15) & ~int64_t(15);
