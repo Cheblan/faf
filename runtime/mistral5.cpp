@@ -1698,6 +1698,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const bool shared_w1_ht4 = (bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
                                 b.shared_w1.bits == 10 && b.shared_w2.bits == 10);
     const bool fused_mixer_to_ffn = fuse_wr_prefill && !mixer_y_rot_ready && (ffn_w1_ht4 || shared_w1_ht4);
+    const bool fused_mixer_to_next = fuse_wr_prefill && !mixer_y_rot_ready && bi.ffn == 0 && next_block != nullptr;
 
     auto can_wr_pack = [&](const Ht4DeviceView &w) {
         return act == Act::BF16 && dm.num_res >= 1 && dm.num_res <= 4 && (dm.d % 128) == 0 && dm.d <= 4096 &&
@@ -1727,13 +1728,13 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, mixer_sv, nullptr, b.attn_write_logit,
                                         b.attn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
                                         ablit_attn_w, ablit_pos_only, ablit_rank);
-    } else {
+    } else if (!fused_mixer_to_next) {
         wide_residual_write(streams_.get(), mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit,
                             dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_attn_w, ablit_pos_only,
                             ablit_rank);
     }
 
-    auto finish_ffn_write = [&](const void *extra_upd) {
+    auto finish_write = [&](const void *upd, const void *extra_upd, const float *write_logit, const float *ret_logit) {
         const Ht4DeviceView *nxt_w = nullptr;
         if (fuse_wr_prefill && next_block != nullptr && next_info != nullptr) {
             if (next_info->mixer == 'M' && next_block->gdp_in_proj.bits == 10) nxt_w = &next_block->gdp_in_proj.ht4;
@@ -1747,28 +1748,29 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             if (pack_nxt) {
                 ht4_sc_.ensure_prefill_ws(T * dm.d, 12LL * 1024 * 1024);
                 wide_residual_write_read_rmsnorm_fwht128_in_f16(
-                    streams_.get(), ffn_out_.get(), extra_upd, b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget,
+                    streams_.get(), upd, extra_upd, write_logit, ret_logit, dm.max_forget,
                     next_block->attn_read_logit, next_block->attn_norm, nxt_w->su, x_buf_.get(), ht4_sc_.x_packed_f16,
                     T, dm.num_res, dm.d, dm.norm_eps, act, stream_, nsc_read, nsc_norm, nsc_out, /*pack_out=*/true);
                 ht4_x_packed_ = true;
             } else {
                 ht4_sc_.ensure_x(T * dm.d);
                 wide_residual_write_read_rmsnorm_fwht128_in_f16(
-                    streams_.get(), ffn_out_.get(), extra_upd, b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget,
+                    streams_.get(), upd, extra_upd, write_logit, ret_logit, dm.max_forget,
                     next_block->attn_read_logit, next_block->attn_norm, nxt_w->su, x_buf_.get(), ht4_sc_.x_f16, T,
                     dm.num_res, dm.d, dm.norm_eps, act, stream_, nsc_read, nsc_norm, nsc_out);
                 ht4_x_packed_ = false;
             }
         } else {
             ht4_x_packed_ = false;
-            wide_residual_write(streams_.get(), ffn_out_.get(), extra_upd, b.ffn_write_logit, b.ffn_ret_logit,
-                                dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only,
-                                ablit_rank);
+            wide_residual_write(streams_.get(), upd, extra_upd, write_logit, ret_logit, dm.max_forget, T, dm.num_res,
+                                dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only, ablit_rank);
         }
     };
 
     // 2. FFN
-    if (bi.ffn == '-') {
+    if (fused_mixer_to_next) {
+        finish_write(mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit);
+    } else if (bi.ffn == '-') {
         if (b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10) {
             ht4_sc_.ensure_x(T * std::max(b.ffn_w1.ht4.K, b.ffn_w2.ht4.K));
             if (!fused_mixer_to_ffn) {
@@ -1815,7 +1817,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                             ffn_out_.get(), nullptr, T, act, stream_, &ht4_sc_);
                     }
                 }
-                finish_ffn_write(nullptr);
+                finish_write(ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit);
             }
         } else if (T > 16 && act == Act::BF16 && b.ffn_w1.bits == 8 && b.ffn_w2.bits == 8 &&
                    b.ffn_w1.q8.G == 64 && b.ffn_w1.q8.layout == WeightLayout::Panel16 &&
@@ -1863,7 +1865,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
                                                 dm.d, act, stream_, ablit_r, ablit_mlp_w, ablit_pos_only, ablit_rank);
             } else {
-                finish_ffn_write(routed_out_.get());
+                finish_write(ffn_out_.get(), routed_out_.get(), b.ffn_write_logit, b.ffn_ret_logit);
             }
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -2261,14 +2263,16 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     const bool allow_cross_fuse = (T > 32 && act == Act::BF16 && !out_block_residuals);
     for (int64_t i = 0; i < dm.n_blocks; ++i) {
         const bool no_ablit_pair =
-            !ablit_ || (ablit_->mlp_w[static_cast<size_t>(i)] == 0.0f &&
+            !ablit_ || (ablit_->attn_w[static_cast<size_t>(i)] == 0.0f &&
+                        ablit_->mlp_w[static_cast<size_t>(i)] == 0.0f &&
                         (i + 1 >= dm.n_blocks || ablit_->attn_w[static_cast<size_t>(i + 1)] == 0.0f));
         const bool can_fuse_next = allow_cross_fuse && no_ablit_pair && (i + 1 < dm.n_blocks);
         const Mistral5Model::Block *nb = can_fuse_next ? &model_.block(i + 1) : nullptr;
         const Mistral5BlockInfo *ni = can_fuse_next ? &dm.blocks[static_cast<size_t>(i + 1)] : nullptr;
         const bool will_fuse_next =
             can_fuse_next &&
-            ((dm.blocks[static_cast<size_t>(i)].ffn == '-' && model_.block(i).ffn_w1.bits == 10 &&
+            (dm.blocks[static_cast<size_t>(i)].ffn == 0 ||
+             (dm.blocks[static_cast<size_t>(i)].ffn == '-' && model_.block(i).ffn_w1.bits == 10 &&
               model_.block(i).ffn_w2.bits == 10) ||
              (dm.blocks[static_cast<size_t>(i)].ffn == 'E' && model_.block(i).moe_down_proj.bits != 10 &&
               model_.block(i).moe_up_proj.bits != 10 && model_.block(i).shared_w1.bits == 10 &&
