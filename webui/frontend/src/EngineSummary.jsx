@@ -33,6 +33,7 @@ const STATES = {
 const RUNTIME_LABEL = {
   podman: 'Podman',
   docker: 'Docker',
+  supervisor: 'Supervisor',
   systemd: 'systemd',
   'systemd-user': 'systemd',
 };

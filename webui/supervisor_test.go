@@ -9,6 +9,19 @@ import (
 	"testing"
 )
 
+func TestSupervisorUnavailableHint(t *testing.T) {
+	for _, runtime := range []string{"docker", "podman"} {
+		t.Setenv("container", runtime)
+		if got := newSupervisor("/run/faf/control.sock").unavailableHint(); got != runtime+" compose up -d faf" {
+			t.Fatalf("unexpected Compose hint: %s", got)
+		}
+	}
+	custom := newSupervisor("/tmp/faf-dev.sock")
+	if got := custom.unavailableHint(); got != custom.missingHint() {
+		t.Fatalf("unexpected custom socket hint: %s", got)
+	}
+}
+
 func TestSupervisorRuntimeAndAutoResolve(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "control.sock")
