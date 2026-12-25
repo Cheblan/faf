@@ -51,6 +51,8 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
       prefill chunk in tokens while another slot is decoding (several slots): a slot's chunk holds the GPU, so the other slots' decode steps run only between chunks; 0 = always the full chunk
   --prefill-yield N [1, 16]  (default 4)
       number of decode verify batches between exclusive prefill chunks while other slots are decoding
+  --share-running-prefill on|off  (default off)
+      a text prompt whose first 1,024 tokens or more another slot is prefilling right now waits for that state instead of computing them again; it gives up when that is late by more than they would take (several slots)
   --model-id TEXT  (default qwen3.8-flash-next)
       the model name the API reports
   --model-aliases TEXT|off  (default off)

@@ -766,6 +766,7 @@ struct EngineStats {
     double idle_seconds = 0;
     int64_t live_tokens = 0;  // the sum of slot_live_tokens: every slot's state, not the last one to finish
     double export_seconds = 0;  // post-turn cache export: outside the turn (it runs after finish())
+    int64_t prefill_waits = 0;  // requests that waited for another slot's prefill (share_running_prefill)
 };
 
 class GpuArbiter;  // serve/seq_backend.hpp (it builds on LmBackend above)
@@ -881,6 +882,9 @@ public:
         bool qwen4_think_close = false;
         // GPU paged KV prefix index (config prefix-index; off = never probe or publish shared page-aligned prefixes).
         bool prefix_index = true;
+        // A text prompt whose start another slot is prefilling right now waits for that state instead of computing the
+        // same tokens again (config share-running-prefill; several slots only): Engine::await_prefill.
+        bool share_running_prefill = false;
     };
 
     Engine(LmBackend &backend, const Tokenizer &tok, const Options &options);
@@ -1003,6 +1007,11 @@ private:
         bool needs_reset = false;     // the worker's guard saw an error escape the request path: reset before the
                                       // next job (the slot's thread only) - an unclean state must not carry over
         bool evict_requested = false; // another slot needs KV pages from the pool; under mu_
+        // share_running_prefill, under mu_: the running prefill chunk takes this slot's prompt from share_from to
+        // share_end, where it leaves a state other slots can take, and should be done by share_by. share_end 0: a
+        // prefill is about to start, from about share_from; -1: nothing to wait for.
+        int64_t share_from = 0, share_end = -1;
+        double share_by = 0;
         bool in_turn = false;         // currently executing a turn (post-queue prefill + decode); under mu_
         bool in_prefill = false;      // currently in prefill phase (begin_turn -> begin_decode/end_turn); under mu_
         bool in_decode = false;       // currently inside decode loop; under mu_
@@ -1046,7 +1055,10 @@ private:
     // Sets the backend up to prefill from the returned position: the longest reusable prefix among the live state,
     // the two snapshot slots and the prompt cache (restoring / importing / resetting as needed). src: where the
     // state came from (ResumeSource) - the live session, a VRAM snapshot, a prompt cache tier, or nothing.
-    int64_t resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t lcp, int &src, bool allow_shared = true);
+    // look_only: only says how many tokens that would be; nothing moves.
+    int64_t resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t lcp, int &src, bool allow_shared = true,
+                         bool look_only = false);
+    bool await_prefill(Slot &sl, const std::vector<int32_t> &prompt, GenerationSink &sink);
     bool ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot = false);
     // Logs where the prompt left the state it shared the most with (the live session before resume_point, or a
     // prompt cache entry) when that cost >= kResumeLossReportTokens of prefill (serve/resume_loss.hpp).
@@ -1077,6 +1089,10 @@ private:
     std::unique_ptr<GpuArbiter> arbiter_;  // several slots only
     std::vector<std::unique_ptr<Slot>> slots_;
     mutable std::mutex mu_;
+    // What a prompt token takes, by the last prefill chunk (share_running_prefill); under mu_. At least about what the
+    // fastest model takes, which is also the guess before the first chunk.
+    static constexpr double kFastPrefillSPerTok = 0.3e-3;
+    double prefill_s_per_tok_ = kFastPrefillSPerTok;
     mutable std::mutex mtp_mu_;
     OnlineMtpLut mtp_lut_;
     OnlineMtpLut mtp_lut_leviathan_{OnlineMtpLut::PriorMode::Leviathan};

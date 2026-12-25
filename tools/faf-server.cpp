@@ -970,6 +970,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
     eng_opts.prefix_index = settings.on("prefix-index");
+    eng_opts.share_running_prefill = settings.on("share-running-prefill");
     eng_opts.degraded = degraded;
     slog(LogLevel::Info, "startup: think-block / tool-call guard %s, text guard %s, literal tags %s%s, think close before a call %s",
          think_end_guard ? "on" : "off", text_end_guard ? "on" : "off", literal_tags ? "on" : "off",
@@ -1363,6 +1364,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.prefill_yield_batches = settings.integer("prefill-yield");
     eng_opts.prefix_index = settings.on("prefix-index");
+    eng_opts.share_running_prefill = settings.on("share-running-prefill");
     eng_opts.cache = cache.get();
     eng_opts.degraded = degraded;
     if (!capture_dir.empty()) {

@@ -194,7 +194,7 @@ target_link_libraries(transcode_ngram_table PRIVATE faf_model)
 add_library(faf_kernels STATIC)
 faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linear.hip kernels/linear_q4.hip kernels/linear_q5.hip kernels/linear_q6.hip kernels/linear_q8.hip
     kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip
-    kernels/residual.hip kernels/ablit.hip kernels/moe_router.hip
+    kernels/residual.hip kernels/copy_pieces.hip kernels/ablit.hip kernels/moe_router.hip
     kernels/moe_grouped.hip
     kernels/moe_grouped_q4_gather.hip kernels/moe_grouped_q4_swiglu.hip kernels/moe_grouped_q4_combine.hip
     kernels/moe_grouped_q5_gather.hip kernels/moe_grouped_q5_swiglu.hip kernels/moe_grouped_q5_combine.hip
@@ -394,6 +394,7 @@ faf_add_exe(test_logits_lora faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_ablit faf_serve_model)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_eviction faf_serve)
+faf_add_exe(test_share_prefill faf_serve)
 faf_add_exe(test_moe_hybrid faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_moe_small_t faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_ht4 faf_kernels faf_formats faf_runtime)
@@ -440,6 +441,7 @@ add_custom_target(tests DEPENDS
     test_ablit
     test_kv_page_pool
     test_kv_eviction
+    test_share_prefill
     test_moe_hybrid
 )
 
