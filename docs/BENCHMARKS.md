@@ -1,6 +1,6 @@
 # Comprehensive Production Benchmarks & Verification Suite
 
-*Top summary covers the complete **`2.2.0`** suite (**35/35** raw JSONs across all 5 configs: solo, agentic `E1..E11` `suffix=on/off`, Suite C, prefill `4k–128k`, multi-slot `1/2/4/6/8/12/16`, and mixed `3D+1P / 2D+2P / 1D+3P` at `chunk = 8192, chunk-shared = 512, prefill-yield = 4`). Detailed historical tables in Sections 2–6 and Section 9 reflect the **`1.8.0`** baseline; raw **`2.0.0`** / **`2.1.0`** suites remain in their respective folders.*
+*Top summary covers the complete **`2.3.0`** suite (**35/35** raw JSONs across all 5 configs: solo, agentic `E1..E11` `suffix=on/off`, Suite C, prefill `4k–128k`, multi-slot `1/2/4/6/8/12/16`, and mixed `3D+1P / 2D+2P / 1D+3P` at `chunk = 8192, chunk-shared = 512, prefill-yield = 4`). Detailed historical tables in Sections 2–6 and Section 9 reflect the **`1.8.0`** baseline; raw **`2.2.0`** / **`2.1.0`** / **`2.0.0`** suites remain in their respective folders.*
 
 > **Benchmark cadence (`X.Y.Z`):** Full benchmark suites are re-measured on **major (`X`) and minor (`Y`)** releases only. Patch releases (`Z`, e.g. `2.1.1`) may ship targeted optimizations that make them faster than the preceding `X.Y.0` baseline without re-running the entire suite.
 
@@ -21,12 +21,56 @@ All benchmark results documented herein were gathered on bare-metal hardware und
 | **Serving Configuration** | `2.1.0`: `chunk = 8192`, `chunk-shared = 512`, `prefill-yield = 4` · `1.8.0` baseline: `chunk = 4096`, `chunk-shared = 1024`, `prefill-yield = 2` · `prompt-cache = off` for sterile runs |
 
 Raw JSON artifacts:
-- **2.2.0 (Current — FULL 35/35 suite):** [`docs/benchmarks/2.2.0/`](benchmarks/2.2.0/) (`qwen4-35b-a3b-ram`, `qwen4-35b-a3b-ssd`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native` × all 7 JSON suites)
+- **2.3.0 (Current — FULL 35/35 suite):** [`docs/benchmarks/2.3.0/`](benchmarks/2.3.0/) (`qwen4-35b-a3b-ram`, `qwen4-35b-a3b-ssd`, `thinking-cap-qwen3.8-fn`, `mistral5-nano-speedy-ht4`, `mistral5-nano-near-native` × all 7 JSON suites)
+- **2.2.0 (Previous — FULL 35/35 suite):** [`docs/benchmarks/2.2.0/`](benchmarks/2.2.0/)
 - **2.1.0 (solo & prefill only):** [`docs/benchmarks/2.1.0/`](benchmarks/2.1.0/)
 - **2.0.0 (`solo`, `prefill`, `multislot`, `mixed`):** [`docs/benchmarks/2.0.0/`](benchmarks/2.0.0/)
 - **Historical baselines:** [`docs/benchmarks/1.8.0/`](benchmarks/1.8.0/) · [`docs/benchmarks/1.7.1/`](benchmarks/1.7.1/) · [`docs/benchmarks/1.7.0/`](benchmarks/1.7.0/) · [`docs/benchmarks/1.5.0/`](benchmarks/1.5.0/) · [`docs/benchmarks/1.0.0/`](benchmarks/1.0.0/)
 
-### Latest `2.2.0` Complete Suite Summary (`139d698`, `chunk = 8192, chunk-shared = 512, prefill-yield = 4, prompt-cache = off`)
+### Latest `2.3.0` Complete Suite Summary (`0439c0d`, `chunk = 8192, chunk-shared = 512, prefill-yield = 4, prompt-cache = off`)
+
+#### A. Solo (`T = 0.0`, `n = 5`), Agentic `E1..E11` (`srv_tok_s`, `n = 5`), Suite C (`n = 3`), & Prefill (`4k–32k n = 5`, `64k–128k n = 3`)
+
+| Config | Solo EN / All-6 (`tok/s`) | Agentic `off → on` (`srv_tok_s`) | `sfx` acc / tok | Suite C (`4`-slot) | `4k` warm *(cold)* | `16k` warm *(cold)* | `32k` warm | `64k` warm | `128k` warm |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-35b-a3b-ram`** | **134.57 / 123.78** | 180.61 → **184.09** (+1.93%) | 1,050 / 3,770 | 201.12 ± 7.26 | **3,744.5** *(3,998.6)* | **3,948.7** *(3,948.8)* | **3,894.5** | **3,806.5** | **3,691.7** |
+| **`qwen4-35b-a3b-ssd`** | **134.64 / 123.79** | 180.41 → **184.21** (+2.11%) | 1,050 / 3,770 | **203.19 ± 3.12** | 3,575.5 *(2,818.4)* | **3,940.7** *(3,432.6)* | **3,885.1** | **3,802.1** | **3,689.3** |
+| **`thinking-cap-qwen3.8-fn`** | **90.11 / 82.84** | 116.40 → **118.75** (+2.02%) | 953 / 2,532 | **127.77 ± 2.36** | 1,837.2 *(1,634.0)* | **2,032.9** *(1,878.7)* | **2,023.5** | **1,998.2** | **1,970.0** |
+| **`mistral5-nano-speedy-ht4`** | **107.20 / 100.11** | 127.84 → **139.64** (+9.23%) | 1,202 / 3,669 | **162.84 ± 0.93** | **2,523.6** *(2,598.3)* | **2,632.0** *(2,636.2)* | **2,618.1** | **2,546.8** | **2,465.5** |
+| **`mistral5-nano-near-native`** | **79.52 / 73.85** | 102.66 → **110.32** (+7.46%) | 1,253 / 3,673 | **132.23 ± 7.53** | **2,513.5** *(2,559.6)* | **2,599.6** *(2,607.2)* | **2,579.3** | **2,502.9** | **2,424.3** |
+
+*(Parity: `30/30` solo greedy `5/5` SHA-256 deterministic, `qwen4 ram == ssd: 6/6`; `55/55` agentic `E1..E11` `suffix=off == suffix=on` exact bit-identical; `68/68` `bare (AR) == MTP-7 == suffix-draft` across all 4 distinct weights. Kernel audit: `3,619 / 3,619` kernels, `0` spills.)*
+
+#### B. Multi-Slot Concurrency Scaling (`1, 2, 4, 6, 8, 12, 16` Slots, `T = 0.6`, `n = 3`, `max_tokens = 256`, EN Pool)
+
+*Format: **`Agg Wall` (`total_tokens / wall_sec`)** / `(Sum Per-Slot decode_tps)` `[ITL p50 / p95 / p99 ms]`. Qwen uses `top_p=0.95, top_k=20, min_p=0`; Mistral 5 uses `top_p=1.0, top_k=0, min_p=0.005`.*
+
+| Slots | `qwen4-35b-a3b-ram` | `qwen4-35b-a3b-ssd` | `thinking-cap-qwen3.8-fn` | `mistral5-nano-speedy-ht4` | `mistral5-nano-near-native` |
+| ---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | **136.08 ± 4.83** *(143.45)* | **137.28 ± 11.76** *(144.67)* | **92.88 ± 12.58** *(98.33)* | **102.60 ± 3.89** *(108.62)* | **72.35 ± 9.73** *(75.87)* |
+| **2** | **160.03 ± 34.08** *(215.44)* | **172.22 ± 16.84** *(181.71)* | **106.22 ± 9.85** *(117.74)* | **138.94 ± 26.72** *(157.39)* | **105.44 ± 14.38** *(120.70)* |
+| **4** | **207.82 ± 16.70** *(238.85)* | **200.41 ± 6.85** *(231.23)* | **122.95 ± 5.09** *(148.59)* | **181.70 ± 10.84** *(222.55)* | **141.60 ± 7.70** *(170.86)* |
+| **6** | **240.25 ± 7.37** *(285.90)* | **239.40 ± 5.37** *(286.91)* | **144.53 ± 3.73** *(179.89)* | **201.96 ± 4.16** *(241.10)* | **150.83 ± 7.56** *(191.26)* |
+| **8** | **266.84 ± 12.10** *(321.83)* | **271.74 ± 7.86** *(316.07)* | **155.34 ± 6.58** *(191.78)* | **203.63 ± 12.55** *(270.04)* | **159.41 ± 11.36** *(194.13)* |
+| **12** | **347.34 ± 10.85** *(435.38)* | **337.03 ± 8.75** *(427.45)* | **200.98 ± 10.48** *(265.00)* | **266.16 ± 17.11** *(330.47)* | **179.16 ± 13.51** *(222.79)* |
+| **16** | **396.60 ± 4.88** *(482.28)* `[0.6/105/172]` | **395.48 ± 17.66** *(473.88)* `[0.7/108/169]` | **225.35 ± 4.68** *(286.73)* `[0.5/185/196]` | **282.09 ± 11.53** *(358.07)* `[65.8/82.6/101]` | **198.19 ± 2.67** *(245.37)* `[105/117/180]` |
+
+#### C. Mixed Concurrency Isolation (`chunk = 8192, chunk-shared = 512, prefill-yield = 4`, `16k` prefill, `n = 3`)
+
+| Config | `3D + 1P` (dec/slot · pref agg · p50/p95/max ms) | `2D + 2P` | `1D + 3P` |
+| :--- | :---: | :---: | :---: |
+| **`qwen4-35b-a3b-ram`** | **34.88 ± 0.48** · 1,410.7 · 41.4 / 246.0 / 342.5 | **38.98 ± 0.45** · 1,547.7 · 36.1 / 230.6 / 341.3 | **46.32 ± 5.09** · 1,993.3 · 30.0 / 224.9 / 335.7 |
+| **`qwen4-35b-a3b-ssd`** | **33.24 ± 0.87** · 1,399.8 · 44.6 / 242.4 / 346.3 | **39.32 ± 0.80** · 1,550.0 · 35.8 / 231.3 / 337.9 | **37.07 ± 13.64** · 2,322.8 · 29.3 / 225.3 / 1,182.6 |
+| **`thinking-cap-qwen3.8-fn`** | **20.17 ± 0.39** · 746.7 · 85.8 / 478.9 / 651.8 | **23.13 ± 0.42** · 809.2 · 62.2 / 472.1 / 641.8 | **29.36 ± 2.10** · 976.3 · 51.1 / 448.5 / 632.5 |
+| **`mistral5-nano-speedy-ht4`** | **19.25 ± 0.88** · 1,119.1 · 34.8 / 359.8 / 392.7 | **21.36 ± 0.35** · 1,178.0 · 30.9 / 351.4 / 384.1 | **23.97 ± 2.06** · 1,357.6 · 25.1 / 346.4 / 370.8 |
+| **`mistral5-nano-near-native`** | **17.15 ± 0.84** · 994.7 · 47.3 / 379.4 / 447.9 | **20.81 ± 0.39** · 1,044.9 · 42.4 / 369.5 / 414.8 | **18.52 ± 1.44** · 1,446.0 · 33.9 / 360.8 / 428.5 |
+
+#### D. `lm-head-2stage` v3 Adaptive Guard Telemetry (`2.3.0`, post-`#22` recalibration)
+
+- **Greedy (`T = 0.0`, `sfxoff + bare` runs):** **`0.00%`** fallback (`2 / 127,886` checked rows).
+- **Mixed + Multi-Slot (`T = 0.6`, `sfxon` runs):** `qwen4-ram: 0.01%` (`10 / 115,931`, down from `22.87%`), `qwen4-ssd: 0.01%` (`14 / 115,169`, down from `30.13%`), `qwen3.8: 0.00%` (`3 / 115,421`, down from `12.88%`), `mistral5-speedy-ht4: 0.03%` (`27 / 104,314`, down from `4.90%`), `mistral5-near-native: 0.02%` (`23 / 111,112`, down from `4.67%`).
+
+### Previous `2.2.0` Complete Suite Summary (`139d698`, `chunk = 8192, chunk-shared = 512, prefill-yield = 4, prompt-cache = off`)
 
 #### A. Solo (`T = 0.0`, `n = 5`), Agentic `E1..E11` (`srv_tok_s`, `n = 5`), Suite C (`n = 3`), & Prefill (`4k–32k n = 5`, `64k–128k n = 3`)
 
