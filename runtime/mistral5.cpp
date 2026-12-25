@@ -30,6 +30,7 @@
 #include "kernels/vision.hpp"
 #include "kernels/wide_residual.hpp"
 #include "runtime/head_build.hpp"
+#include "runtime/prefill_slices.hpp"
 #include "runtime/uniq_experts_debug.hpp"
 #include "runtime/verify_profile.hpp"
 
@@ -511,7 +512,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     // at least 16 MiB so dynamic qb up to 256 fits in MALL (32 MiB) alongside 8 MiB k_cache at P <= 32K.
     const size_t idx_scores_elems = std::max<size_t>(8ULL << 20, static_cast<size_t>(scores_batch_ * cap_));
     idx_scores_ = DeviceBuffer<uint16_t>(idx_scores_elems, "idx_scores");
-    idx_topk_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_ * dm.dsa_topk), "idx_topk");
+    idx_topk_ = DeviceBuffer<int32_t>(
+        static_cast<size_t>(std::min(max_chunk_, runtime::kPrefillPassRows) * dm.dsa_topk), "idx_topk");
     const int64_t topk_ws_batch = std::min<int64_t>(max_chunk_, 128);
     idx_topk_ws_ = DeviceBuffer<uint8_t>(std::max<size_t>(64, dsa_topk_workspace_bytes(topk_ws_batch)), "idx_topk_ws");
     dsa_split_ws_ = DeviceBuffer<float>(
@@ -1113,7 +1115,10 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     }
     for (const auto &r : runs) {
         VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kGdnAttn);
-        run_dsa_attention(b, dsa_layer_idx, r, query0, save_verify);
+        for (int64_t off = 0, n = 0; off < r.rows; off += n) {
+            n = runtime::prefill_slice(off, r.rows, r.rows);
+            run_dsa_attention(b, dsa_layer_idx, {r.seq, r.first + off, n, r.pos + off}, query0, save_verify);
+        }
     }
 
     if (b.attn_wo.bits == 10 && T <= 32) {
@@ -1513,8 +1518,9 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 if (act == Act::BF16 && gdp_precision_ != GdpPrecision::Exact && dm.gdp_hk == dm.gdp_hv &&
                     dm.gdp_dk == 128 && dm.gdp_dv == 64 && dm.gdp_nh == 3) {
                     const bool half_u = (gdp_precision_ == GdpPrecision::HalfU);
-                    for (int64_t t0 = 0, nt; t0 < T; t0 += nt) {
-                        nt = (T - t0 <= kGdpWyStripTokens + kGdpWyStripTail) ? T - t0 : kGdpWyStripTokens;
+                    for (int64_t t0 = 0, nt = 0; t0 < T; t0 += nt) {
+                        const int64_t left = runtime::prefill_slice(t0, T, runtime::kPrefillPassRows);
+                        nt = left <= kGdpWyStripTokens + kGdpWyStripTail ? left : kGdpWyStripTokens;
                         GdpFrontShape sf = fs;
                         sf.T = nt;
                         const bool first = (t0 == 0);
@@ -1944,6 +1950,14 @@ void Mistral5Session::set_ablit(const AblitSpec &spec) {
 void Mistral5Session::clear_ablit() { ablit_.reset(); }
 
 std::vector<float> Mistral5Session::forward(const std::vector<int32_t> &ids, int64_t n_logits, int seq) {
+    const int64_t tail = runtime::prefill_small_tail(static_cast<int64_t>(ids.size()));
+    if (tail > 0 && n_logits <= tail) {
+        // The candidate request belongs to the forward with the logits rows.
+        const bool cands = want_cands_, shortlist = want_shortlist_;
+        forward_impl(std::vector<int32_t>(ids.begin(), ids.end() - tail), 0, seq, /*save_verify=*/false);
+        want_cands_ = cands, want_shortlist_ = shortlist;
+        return forward_impl(std::vector<int32_t>(ids.end() - tail, ids.end()), n_logits, seq, /*save_verify=*/false);
+    }
     return forward_impl(ids, n_logits, seq, /*save_verify=*/false);
 }
 
@@ -2334,9 +2348,9 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                 const auto &mtp = model_.mtp();
                 const int64_t mc = std::min<int64_t>(max_chunk_, 512);
                 const QWeightView kv_proj = slice_rows(mtp.block.attn_qkv, dm.q_dim(), 2 * dm.kv_dim());
-                for (int64_t off = 0; off < n_pairs; off += mc) {
-                    const int64_t cn = std::min(mc, n_pairs - off);
+                for (int64_t off = 0, cn = 0; off < n_pairs; off += cn) {
                     const int64_t id_start = (pos0 == 0 ? 1 : 0) + off;
+                    cn = runtime::prefill_slice(id_start, T, mc);
                     if (!need_ids_dev && cn <= 16) {
                         if (cn == 1) {
                             if (model_.embed_is_q8()) {

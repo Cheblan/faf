@@ -365,6 +365,7 @@ faf_add_exe(test_think_nudge faf_serve)
 faf_add_exe(test_chat_template faf_serve)
 faf_add_exe(test_anthropic_api faf_serve)
 faf_add_exe(test_suffix_draft faf_serve)
+faf_add_exe(test_prefill_slices faf_serve)
 faf_add_exe(test_suffix_engine faf_serve)
 faf_add_exe(bench_suffix_replay faf_serve)
 faf_add_exe(test_responses_api faf_serve)
@@ -433,6 +434,7 @@ add_custom_target(tests DEPENDS
     test_server_config
     test_think_nudge
     test_suffix_draft
+    test_prefill_slices
     test_suffix_engine
     test_responses_api
     test_anthropic_api

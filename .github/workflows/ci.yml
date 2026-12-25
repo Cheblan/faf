@@ -139,6 +139,7 @@ jobs:
             test_arbiter_prefill \
             test_think_nudge \
             test_suffix_draft \
+            test_prefill_slices \
             test_online_mtp_lut \
             test_leviathan_sampler \
             test_kv_eviction \
@@ -159,6 +160,7 @@ jobs:
             test_arbiter_prefill \
             test_think_nudge \
             test_suffix_draft \
+            test_prefill_slices \
             test_online_mtp_lut \
             test_leviathan_sampler \
             test_kv_eviction \
