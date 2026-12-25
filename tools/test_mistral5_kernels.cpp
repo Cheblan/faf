@@ -1412,6 +1412,37 @@ int main() {
             std::printf("[PASS] pass3_fuses (A, B, C, D): 0-ULP exact match!\n");
         }
 
+        // HT4 packed input: the gate and the launcher agree (512 rows of gdp_in_proj and attn_qkv once passed the gate
+        // only), and the packed path gives the bits of the unpacked one.
+        {
+            const int64_t N = 1536, K = 128, M = 1280;
+            std::mt19937 rng(512);
+            std::vector<uint8_t> h_q((N / 16) * (K / 16) * 128);
+            for (auto &q : h_q) q = static_cast<uint8_t>(rng() >> 9);
+            std::vector<uint16_t> h_x(M * K), h_xp(M * K);
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t k = 0; k < K; ++k)
+                    h_x[m * K + k] = h_xp[((k / 16) * M + m) * 16 + k % 16] =
+                        static_cast<uint16_t>(((rng() & 1) << 15) | (0x3400 + (rng() & 0x0FFF)));
+            auto d_q = DeviceBuffer<uint8_t>::from_host(h_q, "ht4_q");
+            auto d_x = DeviceBuffer<uint16_t>::from_host(h_x, "ht4_x"), d_xp = DeviceBuffer<uint16_t>::from_host(h_xp, "ht4_xp");
+            DeviceBuffer<uint16_t> d_y(M * N, "ht4_y"), d_yp(M * N, "ht4_yp");
+            Ht4Scratch sc;
+            for (int64_t n : {18432, 4608}) {  // declined before anything is launched
+                const Ht4DeviceView big{d_q.get(), nullptr, nullptr, n, 3072};
+                FAF_CHECK(!ht4_takes_packed(big, 512), "HT4 pack gate N=", n);
+                FAF_CHECK(!linear_ht4_from_packed_rot(d_xp.get(), big, d_yp.get(), 512, Act::BF16, stream, &sc),
+                          "HT4 packed launcher N=", n);
+            }
+            const Ht4DeviceView hv{d_q.get(), nullptr, nullptr, N, K};
+            FAF_CHECK(ht4_takes_packed(hv, M) && !ht4_takes_packed(hv, M - 128), "HT4 pack gate N=", N);
+            linear_ht4_from_rot(d_x.get(), hv, d_y.get(), nullptr, M, Act::BF16, stream);
+            FAF_CHECK(linear_ht4_from_packed_rot(d_xp.get(), hv, d_yp.get(), M, Act::BF16, stream, &sc), "declined");
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            FAF_CHECK(d_y.to_host() == d_yp.to_host(), "HT4 packed input vs unpacked: bytes differ");
+            std::printf("[PASS] ht4_packed_gate (gate == launcher, packed == unpacked)\n");
+        }
+
         // HT4 M=9,12,16 0-ULP vs M=1 + partial-prefix DSA (pos0=1500, T=1000, topk=2048)
         {
             std::mt19937 rng(888);

@@ -1380,10 +1380,7 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
             run_ht4(b.shared_w2.ht4);
         } else {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-            const int64_t w2_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.shared_w2.ht4.K * 2)) & ~int64_t(127);
-            const bool can_pack = (T >= 512 && (T & 15) == 0 && (b.shared_w2.ht4.N & 127) == 0 &&
-                                   (b.shared_w2.ht4.K & 127) == 0 && w2_max_ns >= 512 &&
-                                   (std::min(w2_max_ns, b.shared_w2.ht4.N) / 128) * ((T + 127) / 128) >= 120);
+            const bool can_pack = ht4_takes_packed(b.shared_w2.ht4, T);
             const bool packed = ht4_x_packed_
                 ? (ht4_x_packed_ = false,
                    linear_ht4_clamped_relu2_rot_from_packed_rot(
@@ -1550,10 +1547,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 }
             };
             if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
-                const int64_t wo_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.gdp_wo.ht4.K * 2)) & ~int64_t(127);
-                const bool use_packed_wo = (T >= 512 && (T & 15) == 0 && (b.gdp_wo.ht4.N & 127) == 0 &&
-                                            (b.gdp_wo.ht4.K & 127) == 0 && wo_max_ns >= 512 &&
-                                            (std::min(wo_max_ns, b.gdp_wo.ht4.N) / 128) * ((T + 127) / 128) >= 120);
+                const bool use_packed_wo = ht4_takes_packed(b.gdp_wo.ht4, T);
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
                     uint16_t *rot_dst = nullptr;
@@ -1707,11 +1701,8 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const bool fused_mixer_to_ffn = fuse_wr_prefill && !mixer_y_rot_ready && (ffn_w1_ht4 || shared_w1_ht4);
 
     auto can_wr_pack = [&](const Ht4DeviceView &w) {
-        if (act != Act::BF16 || T < 512 || (T & 15) != 0 || dm.num_res < 1 || dm.num_res > 4 ||
-            (dm.d % 128) != 0 || dm.d > 4096 || (w.N & 127) != 0 || (w.K & 127) != 0)
-            return false;
-        const int64_t max_ns = ((24LL * 1024 * 1024) / ((size_t)w.K * 2)) & ~int64_t(127);
-        return max_ns >= 512 && (std::min(max_ns, w.N) / 128) * ((T + 127) / 128) >= 120;
+        return act == Act::BF16 && dm.num_res >= 1 && dm.num_res <= 4 && (dm.d % 128) == 0 && dm.d <= 4096 &&
+               ht4_takes_packed(w, T);
     };
 
     if (fused_mixer_to_ffn) {
@@ -1806,10 +1797,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             } else {
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
-                    const int64_t w2_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.ffn_w2.ht4.K * 2)) & ~int64_t(127);
-                    const bool can_pack = (T >= 512 && (T & 15) == 0 && (b.ffn_w2.ht4.N & 127) == 0 &&
-                                           (b.ffn_w2.ht4.K & 127) == 0 && w2_max_ns >= 512 &&
-                                           (std::min(w2_max_ns, b.ffn_w2.ht4.N) / 128) * ((T + 127) / 128) >= 120);
+                    const bool can_pack = ht4_takes_packed(b.ffn_w2.ht4, T);
                     const bool packed = ht4_x_packed_
                         ? (ht4_x_packed_ = false,
                            linear_ht4_clamped_relu2_rot_from_packed_rot(
