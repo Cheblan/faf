@@ -493,7 +493,36 @@ std::string layout_str(const std::map<std::string, QFmt> &by) {
 class Planner {
 public:
     Planner(const Source &src, std::map<std::string, QFmt> layout, Arch arch, const PrebuiltStore *prebuilt = nullptr)
-        : prebuilt_(prebuilt), arch_(arch), src_(src), layout_(std::move(layout)) {}
+        : prebuilt_(prebuilt), arch_(arch), src_(src), layout_(std::move(layout)) {
+        shared_split = layout_.at("exp_gu") != layout_.at("sh_gu") || layout_.at("exp_down") != layout_.at("sh_down");
+        for (const auto &[k, q] : layout_) {
+            if (k.size() >= 3 && k[0] == 'L') {
+                const size_t dot = k.find('.');
+                if (dot == std::string::npos) continue;
+                const int64_t u = std::stoll(k.substr(1, dot - 1));
+                if (fmt_for("exp_gu", u) != fmt_for("sh_gu", u) || fmt_for("exp_down", u) != fmt_for("sh_down", u)) {
+                    shared_split = true;
+                    break;
+                }
+            }
+        }
+        if (!shared_split && prebuilt_) {
+            for (const std::string &n : src_.names()) {
+                if (n.find(".mlp.experts_gate_up") != std::string::npos ||
+                    n.find(".mlp.experts_down") != std::string::npos ||
+                    n.find(".mlp.shared_expert.") != std::string::npos) {
+                    const size_t pos = n.find(".mlp.");
+                    const std::string mp = n.substr(0, pos + 5);
+                    if (prebuilt_->has(mp + "experts_gate_up") || prebuilt_->has(mp + "experts_down") ||
+                        prebuilt_->has(mp + "shared_expert.gate_up") ||
+                        prebuilt_->has(mp + "shared_expert.down_proj.weight")) {
+                        shared_split = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     ConvertPlan plan;
     std::set<std::string> used;
     const PrebuiltStore *prebuilt_ = nullptr;
@@ -656,14 +685,12 @@ public:
             if (g.name == M + "router") {
                 merge(g, true, unit);  // BF16 (router logits are kept FP32)
             } else if (g.name == M + "experts_gate_up" || g.name == M + "experts_down") {
-                // Shared expert as #512 of the stack only when it has the experts' format (one merged weight).
+                // Shared expert as #E of the stack only when shared_split is false across the whole file.
                 const bool gu = g.name == M + "experts_gate_up";
                 const std::string ecls = gu ? "exp_gu" : "exp_down", scls = gu ? "sh_gu" : "sh_down";
-                const bool prebuilt_split = prebuilt_ && (prebuilt_->has(g.name) || prebuilt_->has(M + "shared_expert.gate_up"));
-                if (fmt_for(ecls, unit) == fmt_for(scls, unit) && !prebuilt_split) {
+                if (!shared_split) {
                     merge(g, false, unit, ecls);
                 } else {
-                    shared_split = true;
                     experts_only(g.name, g.parts[0], ecls, unit);
                     if (gu)
                         merge({M + "shared_expert.gate_up", {g.parts[1], g.parts[2]}}, false, unit, scls);
