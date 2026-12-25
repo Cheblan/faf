@@ -965,7 +965,7 @@ struct Mxfp4Bf16Perm {
 
     __device__ __forceinline__ explicit Mxfp4Bf16Perm(uint32_t s) {
         uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u, m4 = 0u, m5 = 0u, m6 = 0u, m7 = 0u;
-        if (s >= 2u && s < 254u) {
+        if (s >= 2u && s < 253u) {
             m1 = (s - 1u) << 7;
             m2 = s << 7;
             m3 = m2 | 0x40u;
@@ -1153,7 +1153,7 @@ void mxfp4_wmma_grouped_kernel(const T *__restrict__ x, const uint8_t *__restric
                 const uint4 q4 =
                     *reinterpret_cast<const uint4 *>(w_q + b_wrow * (K >> 1) + ((k0 + b_q_half * 16) >> 1));
                 const uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
-                if (s >= 2u && s < 254u) {
+                if (s >= 2u && s < 253u) {
                     const uint32_t base = (s - 1u) << 7;
 #pragma unroll
                     for (int w = 0; w < 4; ++w) {
@@ -2648,6 +2648,260 @@ void mxfp4_swz_col_128x128_u4_kernel(const uint16_t *__restrict__ x, const uint8
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0-ULP pair-dot2 prefill W2 kernel for ColMajor BF16 MXFP4 MoE (BN=384, BK=32, 16 waves, 52 KiB DB LDS).
+// Each wave owns 8 rows of a 128-row expert tile and skips every (2p, 2p+1) pair that is zero in that row
+// via wave-uniform ballot masks + v_dot2_f32_bf16 in ascending pair order, matching v_wmma_f32_16x16x16_bf16
+// bit-for-bit (0-ULP) and remaining strictly independent of intra-expert slot placement.
+// ---------------------------------------------------------------------------
+constexpr int kPairDot2LutBaseExp = 119;
+
+__device__ __forceinline__ uint32_t mxfp4_pair_dot2_nib_fast(uint32_t n, uint32_t s) {
+    const uint32_t mag = n & 7u;
+    const uint32_t sgn = (n & 8u) << 12;
+    const uint32_t de_p1 = (0xFA50u >> (mag * 2)) & 3u;
+    const uint32_t mant = ((0xA8u >> mag) & 1u) << 6;
+    const uint32_t exp = (s + de_p1 - 1u) << 7;
+    const uint32_t nz = (mag != 0u && s != 0u) ? 0x7FFFu : 0u;
+    return sgn | ((exp | mant) & nz);
+}
+
+__device__ __forceinline__ uint32_t mxfp4_pair_dot2_nib_exact(uint32_t n, uint32_t s) {
+    if (s == 0u) return (n & 8u) << 12;
+    if (s >= 2u && s < 253u) return mxfp4_pair_dot2_nib_fast(n, s);
+    const uint32_t mag = n & 7u;
+    const uint32_t sgn = (n & 8u) << 12;
+    if (mag == 0u) return sgn;
+    const float sc = ue8m0_to_f32(static_cast<uint8_t>(s));
+    const uint32_t bf = f32_to_bf16_bits(e2m1_decode_f32(mag) * sc);
+    return sgn | (bf & 0x7FFFu);
+}
+
+__device__ __forceinline__ void mxfp4_fill_pair_lut_lds(uint32_t *__restrict__ s_lut, int tid, int nthreads) {
+    for (int i = tid; i < 256; i += nthreads) {
+        uint32_t w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = i * 4 + j;
+            const uint32_t s = static_cast<uint32_t>(kPairDot2LutBaseExp + (idx >> 8));
+            w[j] = mxfp4_pair_dot2_nib_exact(static_cast<uint32_t>(idx & 15), s) |
+                   (mxfp4_pair_dot2_nib_exact(static_cast<uint32_t>((idx >> 4) & 15), s) << 16);
+        }
+        reinterpret_cast<uint4 *>(s_lut)[i] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+}
+
+__device__ __forceinline__ bool mxfp4_sc4_in_lut(uint32_t sc4) {
+    const uint32_t d = sc4 - (static_cast<uint32_t>(kPairDot2LutBaseExp) * 0x01010101u);
+    return (d & 0xFCFCFCFCu) == 0u;
+}
+
+__device__ __forceinline__ void mxfp4_unpack_pair12_lut(const uint32_t *__restrict__ s_lut, uint32_t qe, uint32_t qo,
+                                                        uint2 sc8, uint32_t qe2, uint32_t qo2, uint32_t sc4,
+                                                        uint4 &w0, uint4 &w1, uint4 &w2) {
+    constexpr uint32_t bias = static_cast<uint32_t>(kPairDot2LutBaseExp) * 0x01010101u;
+    constexpr uint32_t low = 0x0f0f0f0fu;
+    const bool fast = mxfp4_sc4_in_lut(sc8.x) && mxfp4_sc4_in_lut(sc8.y) && mxfp4_sc4_in_lut(sc4);
+    uint32_t o0[4], o1[4], o2[4];
+    auto lookup = [&]() {
+        const uint32_t d0 = sc8.x - bias, d1 = sc8.y - bias, d2 = sc4 - bias;
+        const uint32_t z0 = (qe & low) | ((qo << 4) & ~low);
+        const uint32_t z1 = ((qe >> 4) & low) | (qo & ~low);
+        const uint32_t y0 = (qe2 & 0x0F0Fu) | ((qo2 << 4) & 0xF0F0u);
+        const uint32_t y1 = ((qe2 >> 4) & 0x0F0Fu) | (qo2 & 0xF0F0u);
+        o0[0] = s_lut[((d0 & 3u) << 8) | (z0 & 0xFFu)];
+        o0[1] = s_lut[(((d0 >> 8) & 3u) << 8) | (z1 & 0xFFu)];
+        o0[2] = s_lut[(((d0 >> 16) & 3u) << 8) | ((z0 >> 8) & 0xFFu)];
+        o0[3] = s_lut[(((d0 >> 24) & 3u) << 8) | ((z1 >> 8) & 0xFFu)];
+        o1[0] = s_lut[((d1 & 3u) << 8) | ((z0 >> 16) & 0xFFu)];
+        o1[1] = s_lut[(((d1 >> 8) & 3u) << 8) | ((z1 >> 16) & 0xFFu)];
+        o1[2] = s_lut[(((d1 >> 16) & 3u) << 8) | (z0 >> 24)];
+        o1[3] = s_lut[(((d1 >> 24) & 3u) << 8) | (z1 >> 24)];
+        o2[0] = s_lut[((d2 & 3u) << 8) | (y0 & 0xFFu)];
+        o2[1] = s_lut[(((d2 >> 8) & 3u) << 8) | (y1 & 0xFFu)];
+        o2[2] = s_lut[(((d2 >> 16) & 3u) << 8) | ((y0 >> 8) & 0xFFu)];
+        o2[3] = s_lut[(((d2 >> 24) & 3u) << 8) | ((y1 >> 8) & 0xFFu)];
+    };
+    if (__builtin_expect(__all(fast), 1)) {
+        lookup();
+    } else if (fast) {
+        lookup();
+    } else {
+#pragma unroll 1
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t s0 = (sc8.x >> (8 * i)) & 0xFFu;
+            o0[i] = mxfp4_pair_dot2_nib_exact((qe >> (4 * i)) & 0xFu, s0) |
+                    (mxfp4_pair_dot2_nib_exact((qo >> (4 * i)) & 0xFu, s0) << 16);
+            const uint32_t s1 = (sc8.y >> (8 * i)) & 0xFFu;
+            o1[i] = mxfp4_pair_dot2_nib_exact((qe >> (16 + 4 * i)) & 0xFu, s1) |
+                    (mxfp4_pair_dot2_nib_exact((qo >> (16 + 4 * i)) & 0xFu, s1) << 16);
+            const uint32_t s2 = (sc4 >> (8 * i)) & 0xFFu;
+            o2[i] = mxfp4_pair_dot2_nib_exact((qe2 >> (4 * i)) & 0xFu, s2) |
+                    (mxfp4_pair_dot2_nib_exact((qo2 >> (4 * i)) & 0xFu, s2) << 16);
+        }
+    }
+    w0 = make_uint4(o0[0], o0[1], o0[2], o0[3]);
+    w1 = make_uint4(o1[0], o1[1], o1[2], o1[3]);
+    w2 = make_uint4(o2[0], o2[1], o2[2], o2[3]);
+}
+
+__launch_bounds__(512) FAF_CUMODE __global__
+void mxfp4_swz_col_128x384_pair_dot2_kernel(const uint16_t *__restrict__ h, const uint8_t *__restrict__ w_q,
+                                            const uint8_t *__restrict__ w_sc, int64_t E,
+                                            const int32_t *__restrict__ ws, int64_t M, int64_t A, int64_t N,
+                                            int64_t K, int64_t h_ld, uint16_t *__restrict__ out) {
+    const int64_t S = M * A, wt = static_cast<int64_t>(blockIdx.y);
+    int32_t n_tiles = 0, eid = 0, tile_s0 = 0, rows = 0;
+    read_grouped_tile<128>(ws, S, E, wt, n_tiles, eid, tile_s0, rows);
+    if (wt >= n_tiles || eid < 0 || eid >= E || rows <= 0) return;
+    const int64_t n0 = static_cast<int64_t>(blockIdx.x) * 384;
+    if (n0 >= N) return;
+    const int32_t *slots = ws + 4 + (E + 2);
+
+    // 48 KiB conflict-free planar double-buffered weights + 4 KiB 4-exp bf16x2 LUT = 52 KiB LDS.
+    __shared__ __align__(16) uint4 s_w[2][3][16][32];
+    __shared__ __align__(16) uint32_t s_lut[1024];
+
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    mxfp4_fill_pair_lut_lds(s_lut, tid, 512);
+    lds_barrier();
+
+    const int64_t halfN = N >> 1, B = K >> 5;
+    const uint8_t *q_exp = w_q + static_cast<int64_t>(eid) * K * halfN;
+    const uint8_t *sc_exp = w_sc + static_cast<int64_t>(eid) * B * N;
+
+    const int64_t gn_p0 = n0 + lane * 4;
+    const int64_t q_row_off = (wid * 2) * halfN;
+
+    const int r_base = wid * 8;
+    const int half_row = lane >> 4;
+    const int pair_lane = lane & 15;
+    int64_t h_off[4];
+    bool r_live[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int r = r_base + q * 2 + half_row;
+        r_live[q] = (r < rows);
+        h_off[q] = r_live[q] ? (static_cast<int64_t>(tile_s0 + r) * h_ld + pair_lane * 2) : 0;
+    }
+
+    auto load_w = [&](int64_t k0, uint32_t &qe, uint32_t &qo, uint2 &sc8, uint32_t &qe2, uint32_t &qo2,
+                      uint32_t &sc4) {
+        const int64_t row_e = k0 * halfN + q_row_off;
+        const int64_t row_o = row_e + halfN;
+        const int64_t srow = (k0 >> 5) * N;
+        const uint32_t pe0 = *reinterpret_cast<const uint16_t *>(q_exp + row_e + ((gn_p0 + 0) >> 1));
+        const uint32_t pe1 = *reinterpret_cast<const uint16_t *>(q_exp + row_e + ((gn_p0 + 128) >> 1));
+        const uint32_t pe2 = *reinterpret_cast<const uint16_t *>(q_exp + row_e + ((gn_p0 + 256) >> 1));
+        const uint32_t po0 = *reinterpret_cast<const uint16_t *>(q_exp + row_o + ((gn_p0 + 0) >> 1));
+        const uint32_t po1 = *reinterpret_cast<const uint16_t *>(q_exp + row_o + ((gn_p0 + 128) >> 1));
+        const uint32_t po2 = *reinterpret_cast<const uint16_t *>(q_exp + row_o + ((gn_p0 + 256) >> 1));
+        qe = pe0 | (pe1 << 16);
+        qo = po0 | (po1 << 16);
+        qe2 = pe2;
+        qo2 = po2;
+        sc8.x = *reinterpret_cast<const uint32_t *>(sc_exp + srow + gn_p0 + 0);
+        sc8.y = *reinterpret_cast<const uint32_t *>(sc_exp + srow + gn_p0 + 128);
+        sc4 = *reinterpret_cast<const uint32_t *>(sc_exp + srow + gn_p0 + 256);
+    };
+    auto store_w = [&](int b, uint32_t qe, uint32_t qo, uint2 sc8, uint32_t qe2, uint32_t qo2, uint32_t sc4) {
+        uint4 w0, w1, w2;
+        mxfp4_unpack_pair12_lut(s_lut, qe, qo, sc8, qe2, qo2, sc4, w0, w1, w2);
+        s_w[b][0][wid][lane] = w0;
+        s_w[b][1][wid][lane] = w1;
+        s_w[b][2][wid][lane] = w2;
+    };
+    auto load_h = [&](int64_t k0, uint32_t (&hv)[4]) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            hv[q] = r_live[q] ? *reinterpret_cast<const uint32_t *>(h + h_off[q] + k0) : 0u;
+        }
+    };
+
+    float acc[8][12] = {};
+    uint32_t qe = 0, qo = 0, qe2 = 0, qo2 = 0, sc4 = 0, hv[4];
+    uint2 sc8 = make_uint2(0, 0);
+    load_w(0, qe, qo, sc8, qe2, qo2, sc4);
+    load_h(0, hv);
+    store_w(0, qe, qo, sc8, qe2, qo2, sc4);
+    if (32 < K) load_w(32, qe, qo, sc8, qe2, qo2, sc4);
+    lds_barrier();
+
+    int buf = 0;
+    const int n_steps = static_cast<int>(K >> 5);
+    for (int st = 0; st < n_steps; ++st) {
+        const int64_t nk0 = static_cast<int64_t>(st + 1) * 32;
+        uint32_t hv_next[4];
+        if (nk0 < K) load_h(nk0, hv_next);
+
+        if (r_base < rows) {
+            uint32_t m[4], any_p = 0u;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                m[q] = static_cast<uint32_t>(__ballot((hv[q] & 0x7fff7fffu) != 0u));
+                any_p |= m[q];
+            }
+            any_p = (any_p | (any_p >> 16)) & 0xffffu;
+            while (any_p != 0u) {
+                const int p = __ffs(any_p) - 1;
+                any_p &= any_p - 1u;
+                const uint4 a0 = s_w[buf][0][p][lane];
+                const uint4 a1 = s_w[buf][1][p][lane];
+                const uint4 a2 = s_w[buf][2][p][lane];
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int sl = p + (r & 1) * 16;
+                    if (!((m[r >> 1] >> sl) & 1u)) continue;
+                    const uint32_t xv = __builtin_amdgcn_readlane(hv[r >> 1], sl);
+                    acc[r][0] = dot2(xv, a0.x, acc[r][0]);
+                    acc[r][1] = dot2(xv, a0.y, acc[r][1]);
+                    acc[r][2] = dot2(xv, a0.z, acc[r][2]);
+                    acc[r][3] = dot2(xv, a0.w, acc[r][3]);
+                    acc[r][4] = dot2(xv, a1.x, acc[r][4]);
+                    acc[r][5] = dot2(xv, a1.y, acc[r][5]);
+                    acc[r][6] = dot2(xv, a1.z, acc[r][6]);
+                    acc[r][7] = dot2(xv, a1.w, acc[r][7]);
+                    acc[r][8] = dot2(xv, a2.x, acc[r][8]);
+                    acc[r][9] = dot2(xv, a2.y, acc[r][9]);
+                    acc[r][10] = dot2(xv, a2.z, acc[r][10]);
+                    acc[r][11] = dot2(xv, a2.w, acc[r][11]);
+                }
+            }
+        }
+        if (nk0 < K) {
+            store_w(buf ^ 1, qe, qo, sc8, qe2, qo2, sc4);
+            if (nk0 + 32 < K) load_w(nk0 + 32, qe, qo, sc8, qe2, qo2, sc4);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) hv[q] = hv_next[q];
+        }
+        buf ^= 1;
+        if (nk0 < K) lds_barrier();
+    }
+
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int gr = r_base + r;
+        if (gr >= rows) break;
+        const int64_t row_off = static_cast<int64_t>(slots[tile_s0 + gr]) * N;
+        uint2 p0, p1, p2;
+        p0.x = static_cast<uint32_t>(f32_to_bf16_bits(acc[r][0])) |
+               (static_cast<uint32_t>(f32_to_bf16_bits(acc[r][1])) << 16);
+        p0.y = static_cast<uint32_t>(f32_to_bf16_bits(acc[r][2])) |
+               (static_cast<uint32_t>(f32_to_bf16_bits(acc[r][3])) << 16);
+        p1.x = static_cast<uint32_t>(f32_to_bf16_bits(acc[r][4])) |
+               (static_cast<uint32_t>(f32_to_bf16_bits(acc[r][5])) << 16);
+        p1.y = static_cast<uint32_t>(f32_to_bf16_bits(acc[r][6])) |
+               (static_cast<uint32_t>(f32_to_bf16_bits(acc[r][7])) << 16);
+        p2.x = static_cast<uint32_t>(f32_to_bf16_bits(acc[r][8])) |
+               (static_cast<uint32_t>(f32_to_bf16_bits(acc[r][9])) << 16);
+        p2.y = static_cast<uint32_t>(f32_to_bf16_bits(acc[r][10])) |
+               (static_cast<uint32_t>(f32_to_bf16_bits(acc[r][11])) << 16);
+        *reinterpret_cast<uint2 *>(out + row_off + gn_p0 + 0) = p0;
+        *reinterpret_cast<uint2 *>(out + row_off + gn_p0 + 128) = p1;
+        *reinterpret_cast<uint2 *>(out + row_off + gn_p0 + 256) = p2;
+    }
+}
+
 }  // namespace
 
 void repack_mxfp4_to_col_major(const uint8_t *q_in, const uint8_t *sc_in, uint8_t *q_out, uint8_t *sc_out,
@@ -2972,10 +3226,21 @@ void linear_mxfp4_experts_combine_grouped(const void *h, const Mxfp4DeviceView &
                   "linear_mxfp4_experts_combine_grouped: ColMajor requires BF16, I % 64 == 0, even K_out");
         const int64_t max_xtiles = (S < (S / kMoeWmmaWideRows + E + 2)) ? S : (S / kMoeWmmaWideRows + E + 2);
         const bool use_bf16_p = bf16_partial && (K_out % 8) == 0;
+        static const bool pair_dot2_enabled = []() {
+            const char *e = std::getenv("FAF_M5_W2_PAIR_DOT2");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        const bool use_pair_dot2 = pair_dot2_enabled && (M >= 2048) && (S / E >= 32) && (K_out % 384) == 0 &&
+                                   (I % 32) == 0 && (x_ld % 2) == 0;
         const bool use_u4_128 = (S / E >= 128) && (K_out % 128) == 0 && (x_ld % 8) == 0;
         if (use_bf16_p) {
             uint16_t *p16 = reinterpret_cast<uint16_t *>(partial);
-            if (use_u4_128) {
+            if (use_pair_dot2) {
+                const dim3 grid(static_cast<unsigned>(K_out / 384), static_cast<unsigned>(max_xtiles));
+                hipLaunchKernelGGL(mxfp4_swz_col_128x384_pair_dot2_kernel, grid, dim3(512), 0, stream,
+                                   static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
+                                   M, A, K_out, I, x_ld, p16);
+            } else if (use_u4_128) {
                 const dim3 grid(static_cast<unsigned>(K_out / 128), static_cast<unsigned>(max_xtiles));
                 hipLaunchKernelGGL((mxfp4_swz_col_128x128_u4_kernel<uint16_t>), grid, dim3(256), 0, stream,
                                    static_cast<const uint16_t *>(h), w2.q, w2.scale, E, static_cast<const int32_t *>(ws),
