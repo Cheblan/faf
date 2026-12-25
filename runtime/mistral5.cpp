@@ -461,7 +461,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     s_in_buf_ = alloc_act(max_chunk_ * dm.d, "s_in_buf");
 
     const int64_t gdp_c = dm.gdp_conv_c(), gdp_o = dm.gdp_o_dim();
-    const int64_t gdp_strip_rows = std::min<int64_t>(max_chunk_, kernels::kGdpWyStripTokens);
+    const int64_t gdp_strip_rows =
+        std::min<int64_t>(max_chunk_, kernels::kGdpWyStripTokens + kernels::kGdpWyStripTail);
     const int64_t gdp_dec_rows = std::min<int64_t>(max_chunk_, 32);
     gdp_proj_ = alloc_act(max_chunk_ * (gdp_c + gdp_o), "gdp_proj");
     gdp_qkv_ = alloc_act(gdp_strip_rows * gdp_c, "gdp_qkv");
@@ -1512,8 +1513,8 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 if (act == Act::BF16 && gdp_precision_ != GdpPrecision::Exact && dm.gdp_hk == dm.gdp_hv &&
                     dm.gdp_dk == 128 && dm.gdp_dv == 64 && dm.gdp_nh == 3) {
                     const bool half_u = (gdp_precision_ == GdpPrecision::HalfU);
-                    for (int64_t t0 = 0; t0 < T; t0 += kGdpWyStripTokens) {
-                        const int64_t nt = std::min<int64_t>(kGdpWyStripTokens, T - t0);
+                    for (int64_t t0 = 0, nt; t0 < T; t0 += nt) {
+                        nt = (T - t0 <= kGdpWyStripTokens + kGdpWyStripTail) ? T - t0 : kGdpWyStripTokens;
                         GdpFrontShape sf = fs;
                         sf.T = nt;
                         const bool first = (t0 == 0);
