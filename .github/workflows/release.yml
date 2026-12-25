@@ -94,24 +94,50 @@ jobs:
           name: package-stage
           path: .
 
-      - name: Build deb, rpm, and archlinux packages with nfpm
+      - name: Build all packages with nfpm and verify the Debian 13 installation
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$GH_TOKEN" | base64 -w0)
+          unset GH_TOKEN
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' "$auth" > "$DOCKER_CONFIG/config.json"
+          export BUILDKIT_HOST="${BUILDKIT_HOST:-tcp://127.0.0.1:1234}"
+          for _ in {1..15}; do
+            if buildctl debug workers >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          deb_build=(buildctl build --frontend dockerfile.v0 --local context=. \
+                     --local dockerfile=packaging/debian --opt filename=Containerfile \
+                     --opt platform=linux/amd64)
+          "${deb_build[@]}" --opt target=binaries --output type=local,dest=build/trixie
+
           chmod +x build/stage/bin/* build/stage/libexec/*
           if ! command -v nfpm >/dev/null 2>&1; then
             NFPM_VER="2.41.3"
-            curl -sSfL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" | tar -xz -C /tmp nfpm
-            export PATH="/tmp:$PATH"
+            curl -sSfL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" | tar -xz -C "$DOCKER_CONFIG" nfpm
+            export PATH="$DOCKER_CONFIG:$PATH"
           fi
           mkdir -p dist
           for cfg in packaging/nfpm.yaml packaging/nfpm-webui.yaml; do
-            for pkg in deb rpm archlinux; do
+            for pkg in rpm archlinux; do
               nfpm pkg --config "$cfg" --packager "$pkg" --target dist/
             done
           done
-          (cd dist && sha256sum * > SHA256SUMS)
+
+          # Reuse only the two CGO-disabled Go binaries and the static frontend.
+          mv build/stage/bin/faf-{supervisor,webui} build/trixie/bin/
+          mv build/stage build/native
+          mv build/trixie build/stage
+          for cfg in packaging/nfpm.yaml packaging/nfpm-webui.yaml; do
+            nfpm pkg --config "$cfg" --packager deb --target dist/
+          done
+          "${deb_build[@]}" --opt target=check
+          (cd dist && sha256sum -- *.deb *.rpm *.pkg.tar.zst > SHA256SUMS)
           ls -lh dist/
 
       - name: Upload package artifacts

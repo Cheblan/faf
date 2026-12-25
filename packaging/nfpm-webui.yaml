@@ -12,6 +12,15 @@ license: "MIT"
 depends:
   - faf
 
+overrides:
+  deb:
+    depends:
+      - faf
+      - "libc6 (>= 2.38)"
+      - "libstdc++6 (>= 13.2)"
+      - libgcc-s1
+      - systemd
+
 contents:
   - src: build/stage/bin/faf-webui
     dst: /usr/bin/faf-webui
