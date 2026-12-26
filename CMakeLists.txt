@@ -377,6 +377,7 @@ faf_add_exe(test_split_invariance faf_serve_model)
 faf_add_exe(test_vision_batchable_edge_cases faf_serve_model)
 faf_add_exe(eval_ppl_kld faf_serve_model)
 faf_add_exe(eval_href_faf faf_serve_model)
+faf_add_exe(dump_logits faf_serve_model)
 faf_add_exe(test_linear_q6 faf_kernels faf_formats)
 faf_add_exe(test_linear_wmma_packed faf_kernels faf_formats)
 add_executable(test_wmma_decode_order)  # has its own device kernels
