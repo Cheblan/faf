@@ -11,7 +11,7 @@ import Link from '@mui/material/Link';
 import MenuItem from '@mui/material/MenuItem';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { mono } from './theme.jsx';
 import { api, gib, profileProblem, usePoll } from './util.js';
 
@@ -29,6 +29,7 @@ export default function Downloads({ open, setOpen, profiles, scanDirs, engine, p
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
   const revision = useRef(0);
+  const contentRef = useRef(null);
 
   const job = catalog?.job;
   const running = job?.state === 'downloading';
@@ -59,6 +60,11 @@ export default function Downloads({ open, setOpen, profiles, scanDirs, engine, p
   const canStart = verified && stopped && engine.checker_ok !== false && !pending && !busy && !disabled && matches.length === 1 &&
     !startProblem && !profile.path_issues?.length;
   const partial = model?.remaining_bytes < model?.size;
+
+  // Reveal progress or errors after a user scrolls down to inspect the files.
+  useEffect(() => {
+    if (open) contentRef.current?.scrollTo(0, 0);
+  }, [open, running, problem, loadError]);
 
   usePoll(async () => {
     const current = revision.current;
@@ -108,7 +114,7 @@ export default function Downloads({ open, setOpen, profiles, scanDirs, engine, p
         slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%' } } }}
       >
         <DialogTitle>Download weights</DialogTitle>
-        <DialogContent sx={{ overflowWrap: 'anywhere' }}>
+        <DialogContent ref={contentRef} sx={{ overflowWrap: 'anywhere' }}>
           {loadError && <Alert severity="error">{loadError} Retrying…</Alert>}
           {!catalog && !loadError && <LinearProgress aria-label="Loading models" />}
           {model && (

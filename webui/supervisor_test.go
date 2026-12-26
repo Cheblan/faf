@@ -66,7 +66,11 @@ func TestSupervisorRuntimeAndAutoResolve(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /v1/logs", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("line1\nline2\n"))
+		mu.Lock()
+		defer mu.Unlock()
+		if running {
+			_, _ = w.Write([]byte("line1\nline2\n"))
+		}
 	})
 
 	srv := &http.Server{Handler: mux}
@@ -91,6 +95,9 @@ func TestSupervisorRuntimeAndAutoResolve(t *testing.T) {
 	st, err = rt.inspect()
 	if err != nil || st.running() {
 		t.Fatalf("after stop inspect() = (%+v, %v), want stopped", st, err)
+	}
+	if lines, err := rt.logs(50); err != nil || lines == nil || len(lines) != 0 {
+		t.Fatalf("empty logs() = (%#v, %v), want an empty array", lines, err)
 	}
 	if err := rt.start(); err != nil {
 		t.Fatal(err)

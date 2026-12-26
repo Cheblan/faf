@@ -168,7 +168,7 @@ func (s *supervisorRuntime) logs(tail int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var lines []string
+	lines := []string{}
 	for _, line := range strings.Split(strings.TrimRight(string(body), "\r\n"), "\n") {
 		if line != "" {
 			lines = append(lines, line)
