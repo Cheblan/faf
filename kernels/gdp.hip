@@ -26,6 +26,65 @@ __device__ __forceinline__ float wave32_sum_all(float v) {
     return v;
 }
 
+#if defined(__gfx1151__) || defined(__HIP_DEVICE_COMPILE__)
+template <int DppCtrl>
+__device__ __forceinline__ float gdp_dpp_add_xmask(float v) {
+    const int vi = __float_as_int(v);
+    const int pi = __builtin_amdgcn_mov_dpp(vi, DppCtrl, 0xf, 0xf, false);
+    return v + __int_as_float(pi);
+}
+
+__device__ __forceinline__ float wave32_sum_all_dpp(float v) {
+    const int vi = __float_as_int(v);
+    const int p16 = __builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, true, false);
+    v = v + __int_as_float(p16);
+    v = gdp_dpp_add_xmask<0x168>(v);  // row_xmask:8
+    v = gdp_dpp_add_xmask<0x164>(v);  // row_xmask:4
+    v = gdp_dpp_add_xmask<0x162>(v);  // row_xmask:2
+    v = gdp_dpp_add_xmask<0x161>(v);  // row_xmask:1
+    return v;
+}
+
+// Interleaved 4-row DPP butterfly reduction using native 1-cycle v_add_f32_dpp (0 ds_bpermute, 0 mov_dpp).
+// Preserves the exact IEEE FP32 summation order of wave32_sum_all (__shfl_xor 16, 8, 4, 2, 1).
+__device__ __forceinline__ void dpp4_sum_all(float &v0, float &v1, float &v2, float &v3) {
+    const int i0 = __float_as_int(v0), i1 = __float_as_int(v1), i2 = __float_as_int(v2), i3 = __float_as_int(v3);
+    const int p0 = __builtin_amdgcn_permlanex16(i0, i0, 0x76543210u, 0xfedcba98u, true, false);
+    const int p1 = __builtin_amdgcn_permlanex16(i1, i1, 0x76543210u, 0xfedcba98u, true, false);
+    const int p2 = __builtin_amdgcn_permlanex16(i2, i2, 0x76543210u, 0xfedcba98u, true, false);
+    const int p3 = __builtin_amdgcn_permlanex16(i3, i3, 0x76543210u, 0xfedcba98u, true, false);
+    v0 += __int_as_float(p0);
+    v1 += __int_as_float(p1);
+    v2 += __int_as_float(p2);
+    v3 += __int_as_float(p3);
+    asm("v_add_f32_dpp %0, %0, %0 row_xmask:8 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %1, %1, %1 row_xmask:8 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %2, %2, %2 row_xmask:8 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %3, %3, %3 row_xmask:8 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %1, %1, %1 row_xmask:4 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %2, %2, %2 row_xmask:4 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %3, %3, %3 row_xmask:4 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %1, %1, %1 row_xmask:2 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %2, %2, %2 row_xmask:2 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %3, %3, %3 row_xmask:2 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %1, %1, %1 row_xmask:1 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %2, %2, %2 row_xmask:1 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %3, %3, %3 row_xmask:1 row_mask:0xf bank_mask:0xf"
+        : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+}
+#else
+__device__ __forceinline__ float wave32_sum_all_dpp(float v) { return wave32_sum_all(v); }
+__device__ __forceinline__ void dpp4_sum_all(float &v0, float &v1, float &v2, float &v3) {
+    v0 = wave32_sum_all(v0);
+    v1 = wave32_sum_all(v1);
+    v2 = wave32_sum_all(v2);
+    v3 = wave32_sum_all(v3);
+}
+#endif
+
 __device__ __forceinline__ float gdp_conv_step(float &h0, float &h1, float &h2, const float4 &w, float rval) {
     const float y = silu(h0 * w.x + h1 * w.y + h2 * w.z + rval * w.w);
     h0 = h1;
@@ -856,6 +915,244 @@ void gdp_fused_scan_tile16_kernel(const T *__restrict__ in_proj, int64_t in_ts, 
     }
 }
 
+// Pass A of exact FP32 GDP strip scan: head-major MALL-resident conv1d+silu+L2norm+decay/beta.
+// Grid: (Hv, tb), Block: 128 (4 Wave32 waves).
+// qk_norm: [Hv, strip_cap, 4, 128] float, v_out: [Hv, strip_cap, 3, 64] float, db_out: [Hv, strip_cap, 4] float.
+__launch_bounds__(128) __global__
+void gdp_exact_front_hm_kernel(const uint16_t *__restrict__ in_proj, int64_t in_ts,
+                               const uint16_t *__restrict__ decay_beta, int64_t db_ts,
+                               const float *__restrict__ conv_w, const uint16_t *__restrict__ conv_state_in,
+                               uint16_t *__restrict__ conv_state_out, bool reset_state,
+                               const float *__restrict__ A_log, const float *__restrict__ dt_bias,
+                               float *__restrict__ qk_norm, float *__restrict__ v_out, float *__restrict__ db_out,
+                               int64_t t_off, int64_t nt, int64_t strip_cap, int64_t T_total, int64_t Hk, int64_t Hv) {
+    constexpr int kDk = 128, kDv = 64, kNh = 3;
+    const int64_t h = static_cast<int64_t>(blockIdx.x);
+    const int64_t tb = static_cast<int64_t>(blockIdx.y);
+    const int64_t n_tb = static_cast<int64_t>(gridDim.y);
+    if (h >= Hv) return;
+    const int64_t tok_per = (nt + n_tb - 1) / n_tb;
+    const int64_t s0 = tb * tok_per;
+    const int64_t s1 = (s0 + tok_per < nt) ? (s0 + tok_per) : nt;
+    if (s0 >= s1) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane * 4;
+    const int64_t k_off = Hk * kDk;
+    const int64_t v_off = k_off + Hk * kNh * kDk;
+    const int64_t C = v_off + Hv * kNh * kDv;
+    const float q_scale = rsqrtf(static_cast<float>(kDk));
+
+    const int64_t c_qk = (wid == 0) ? (h * kDk + d0) : (k_off + (h * kNh + (wid - 1)) * kDk + d0);
+    float4 qw[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) qw[e] = *reinterpret_cast<const float4 *>(conv_w + (c_qk + e) * 4);
+
+    auto load_bf16_4 = [](const uint16_t *p, float (&dst)[4]) {
+        const uint2 u = *reinterpret_cast<const uint2 *>(p);
+        dst[0] = __uint_as_float(u.x << 16);
+        dst[1] = __uint_as_float(u.x & 0xFFFF0000u);
+        dst[2] = __uint_as_float(u.y << 16);
+        dst[3] = __uint_as_float(u.y & 0xFFFF0000u);
+    };
+    auto load_bf16_2 = [](const uint16_t *p, float (&dst)[2]) {
+        const uint32_t u = *reinterpret_cast<const uint32_t *>(p);
+        dst[0] = __uint_as_float(u << 16);
+        dst[1] = __uint_as_float(u & 0xFFFF0000u);
+    };
+
+    float qh0[4] = {0.f, 0.f, 0.f, 0.f}, qh1[4] = {0.f, 0.f, 0.f, 0.f}, qh2[4] = {0.f, 0.f, 0.f, 0.f};
+    const int64_t gt_init = t_off + s0;
+    if (gt_init >= 3) {
+        load_bf16_4(in_proj + (gt_init - 3) * in_ts + c_qk, qh0);
+        load_bf16_4(in_proj + (gt_init - 2) * in_ts + c_qk, qh1);
+        load_bf16_4(in_proj + (gt_init - 1) * in_ts + c_qk, qh2);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int64_t gi = gt_init - 3 + j;
+            float tmp[4] = {0.f, 0.f, 0.f, 0.f};
+            if (gi >= 0) load_bf16_4(in_proj + gi * in_ts + c_qk, tmp);
+            else if (!reset_state && conv_state_in != nullptr) load_bf16_4(conv_state_in + (3 + gi) * C + c_qk, tmp);
+            if (j == 0) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) qh0[e] = tmp[e];
+            } else if (j == 1) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) qh1[e] = tmp[e];
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) qh2[e] = tmp[e];
+            }
+        }
+    }
+
+    const bool has_v = (wid < kNh);
+    const int64_t c_v = v_off + (h * kNh + wid) * kDv + lane * 2;
+    float4 vw[2];
+    float vh0[2] = {0.f, 0.f}, vh1[2] = {0.f, 0.f}, vh2[2] = {0.f, 0.f};
+    if (has_v) {
+        vw[0] = *reinterpret_cast<const float4 *>(conv_w + (c_v + 0) * 4);
+        vw[1] = *reinterpret_cast<const float4 *>(conv_w + (c_v + 1) * 4);
+        if (gt_init >= 3) {
+            load_bf16_2(in_proj + (gt_init - 3) * in_ts + c_v, vh0);
+            load_bf16_2(in_proj + (gt_init - 2) * in_ts + c_v, vh1);
+            load_bf16_2(in_proj + (gt_init - 1) * in_ts + c_v, vh2);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const int64_t gi = gt_init - 3 + j;
+                float tmp[2] = {0.f, 0.f};
+                if (gi >= 0) load_bf16_2(in_proj + gi * in_ts + c_v, tmp);
+                else if (!reset_state && conv_state_in != nullptr) load_bf16_2(conv_state_in + (3 + gi) * C + c_v, tmp);
+                if (j == 0) { vh0[0] = tmp[0]; vh0[1] = tmp[1]; }
+                else if (j == 1) { vh1[0] = tmp[0]; vh1[1] = tmp[1]; }
+                else { vh2[0] = tmp[0]; vh2[1] = tmp[1]; }
+            }
+        }
+    }
+
+    const float neg_exp_a = -expf(A_log[h]);
+    const float dt_b = dt_bias[h];
+    float *qk_h = qk_norm + h * strip_cap * 4 * kDk + wid * kDk + d0;
+    float *v_h = v_out + h * strip_cap * kNh * kDv + wid * kDv + lane * 2;
+    float *db_h = db_out + h * strip_cap * 4;
+
+    for (int64_t i = s0; i < s1; ++i) {
+        const int64_t gt = t_off + i;
+        const int64_t rb = gt * in_ts;
+        float qr[4];
+        load_bf16_4(in_proj + rb + c_qk, qr);
+        float y[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) y[e] = gdp_conv_step(qh0[e], qh1[e], qh2[e], qw[e], qr[e]);
+        const float sq = wave32_sum_all_dpp(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]);
+        const float inv = rsqrtf(sq + 1e-6f) * (wid == 0 ? q_scale : 1.0f);
+        *reinterpret_cast<float4 *>(qk_h + i * 4 * kDk) = make_float4(y[0] * inv, y[1] * inv, y[2] * inv, y[3] * inv);
+        if (has_v) {
+            float vr[2];
+            load_bf16_2(in_proj + rb + c_v, vr);
+            const float vy0 = gdp_conv_step(vh0[0], vh1[0], vh2[0], vw[0], vr[0]);
+            const float vy1 = gdp_conv_step(vh0[1], vh1[1], vh2[1], vw[1], vr[1]);
+            *reinterpret_cast<float2 *>(v_h + i * kNh * kDv) = make_float2(vy0, vy1);
+        }
+        if (wid == 3 && lane < 4) {
+            const float val =
+                (lane == 0) ? expf(neg_exp_a * softplus_f32(load(decay_beta, gt * db_ts + h) + dt_b))
+                            : sigmoid_f32(load(decay_beta, gt * db_ts + Hv + h * kNh + (lane - 1)));
+            db_h[i * 4 + lane] = val;
+        }
+    }
+
+    if (conv_state_out != nullptr && (t_off + s1 == T_total)) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            store(conv_state_out, 0 * C + c_qk + e, qh0[e]);
+            store(conv_state_out, 1 * C + c_qk + e, qh1[e]);
+            store(conv_state_out, 2 * C + c_qk + e, qh2[e]);
+        }
+        if (has_v) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                store(conv_state_out, 0 * C + c_v + e, vh0[e]);
+                store(conv_state_out, 1 * C + c_v + e, vh1[e]);
+                store(conv_state_out, 2 * C + c_v + e, vh2[e]);
+            }
+        }
+    }
+}
+
+// Pass B of exact FP32 GDP strip scan: 96-block (Hv, 4), 4 waves/WG, 0 LDS, 0 barriers, 0 ds_bpermute.
+// Each wave holds 4 Dv rows (4x float4 = 16 VGPRs) and reduces all 4 rows in parallel via native v_add_f32_dpp.
+__launch_bounds__(128) __global__
+void gdp_exact_scan_r4_kernel(const float *__restrict__ qk_norm, const float *__restrict__ v_in,
+                              const float *__restrict__ db_in, const float *__restrict__ state_in,
+                              float *__restrict__ state_out, uint16_t *__restrict__ out_raw,
+                              int64_t nt, int64_t strip_cap, int64_t Hv, bool reset_state) {
+    constexpr int kDk = 128, kDv = 64, kNh = 3;
+    const int64_t h = static_cast<int64_t>(blockIdx.x);
+    const int64_t vt = static_cast<int64_t>(blockIdx.y);
+    if (h >= Hv || vt >= 4 || nt <= 0) return;
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int v_base = static_cast<int>(vt) * 16 + wid * 4;
+    const int d0 = lane * 4;
+    const int64_t s_base = h * kDv * kDk;
+
+    float4 s0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 s1 = s0, s2 = s0, s3 = s0;
+    if (!reset_state && state_in != nullptr) {
+        s0 = faf_load_f4_nt(state_in + s_base + (v_base + 0) * kDk + d0);
+        s1 = faf_load_f4_nt(state_in + s_base + (v_base + 1) * kDk + d0);
+        s2 = faf_load_f4_nt(state_in + s_base + (v_base + 2) * kDk + d0);
+        s3 = faf_load_f4_nt(state_in + s_base + (v_base + 3) * kDk + d0);
+    }
+
+    const float *qk_h = qk_norm + h * strip_cap * 4 * kDk + d0;
+    const float *v_h = v_in + h * strip_cap * kNh * kDv + v_base;
+    const float *db_h = db_in + h * strip_cap * 4;
+    uint16_t *out_p = out_raw + h * kDv + v_base;
+
+    for (int64_t i = 0; i < nt; ++i) {
+        const float4 db = *reinterpret_cast<const float4 *>(db_h + i * 4);
+        const float dec = db.x;
+        const float *qk_t = qk_h + i * 4 * kDk;
+        const float *v_t = v_h + i * kNh * kDv;
+        s0.x *= dec; s0.y *= dec; s0.z *= dec; s0.w *= dec;
+        s1.x *= dec; s1.y *= dec; s1.z *= dec; s1.w *= dec;
+        s2.x *= dec; s2.y *= dec; s2.z *= dec; s2.w *= dec;
+        s3.x *= dec; s3.y *= dec; s3.z *= dec; s3.w *= dec;
+
+        const float4 k0 = *reinterpret_cast<const float4 *>(qk_t + 1 * kDk);
+        const float4 k1 = *reinterpret_cast<const float4 *>(qk_t + 2 * kDk);
+        const float4 k2 = *reinterpret_cast<const float4 *>(qk_t + 3 * kDk);
+        const float4 qv = *reinterpret_cast<const float4 *>(qk_t + 0 * kDk);
+        const float4 v0 = *reinterpret_cast<const float4 *>(v_t + 0 * kDv);
+        const float4 v1 = *reinterpret_cast<const float4 *>(v_t + 1 * kDv);
+        const float4 v2 = *reinterpret_cast<const float4 *>(v_t + 2 * kDv);
+
+        auto step = [&](const float4 &kv, float bt, const float4 &vv) {
+            float d0_ = s0.x * kv.x + s0.y * kv.y + s0.z * kv.z + s0.w * kv.w;
+            float d1_ = s1.x * kv.x + s1.y * kv.y + s1.z * kv.z + s1.w * kv.w;
+            float d2_ = s2.x * kv.x + s2.y * kv.y + s2.z * kv.z + s2.w * kv.w;
+            float d3_ = s3.x * kv.x + s3.y * kv.y + s3.z * kv.z + s3.w * kv.w;
+            dpp4_sum_all(d0_, d1_, d2_, d3_);
+            const float dl0 = bt * (vv.x - d0_), dl1 = bt * (vv.y - d1_);
+            const float dl2 = bt * (vv.z - d2_), dl3 = bt * (vv.w - d3_);
+            s0.x = fmaf(dl0, kv.x, s0.x); s0.y = fmaf(dl0, kv.y, s0.y); s0.z = fmaf(dl0, kv.z, s0.z); s0.w = fmaf(dl0, kv.w, s0.w);
+            s1.x = fmaf(dl1, kv.x, s1.x); s1.y = fmaf(dl1, kv.y, s1.y); s1.z = fmaf(dl1, kv.z, s1.z); s1.w = fmaf(dl1, kv.w, s1.w);
+            s2.x = fmaf(dl2, kv.x, s2.x); s2.y = fmaf(dl2, kv.y, s2.y); s2.z = fmaf(dl2, kv.z, s2.z); s2.w = fmaf(dl2, kv.w, s2.w);
+            s3.x = fmaf(dl3, kv.x, s3.x); s3.y = fmaf(dl3, kv.y, s3.y); s3.z = fmaf(dl3, kv.z, s3.z); s3.w = fmaf(dl3, kv.w, s3.w);
+        };
+        step(k0, db.y, v0);
+        step(k1, db.z, v1);
+        step(k2, db.w, v2);
+
+        float o0 = s0.x * qv.x + s0.y * qv.y + s0.z * qv.z + s0.w * qv.w;
+        float o1 = s1.x * qv.x + s1.y * qv.y + s1.z * qv.z + s1.w * qv.w;
+        float o2 = s2.x * qv.x + s2.y * qv.y + s2.z * qv.z + s2.w * qv.w;
+        float o3 = s3.x * qv.x + s3.y * qv.y + s3.z * qv.z + s3.w * qv.w;
+        dpp4_sum_all(o0, o1, o2, o3);
+        if (lane == 0) {
+            const uint32_t b0 = f32_to_bf16_bits(o0);
+            const uint32_t b1 = f32_to_bf16_bits(o1);
+            const uint32_t b2 = f32_to_bf16_bits(o2);
+            const uint32_t b3 = f32_to_bf16_bits(o3);
+            *reinterpret_cast<uint2 *>(out_p + i * Hv * kDv) = make_uint2(b0 | (b1 << 16), b2 | (b3 << 16));
+        }
+    }
+
+    if (state_out != nullptr) {
+        faf_store_f4_nt(state_out + s_base + (v_base + 0) * kDk + d0, s0);
+        faf_store_f4_nt(state_out + s_base + (v_base + 1) * kDk + d0, s1);
+        faf_store_f4_nt(state_out + s_base + (v_base + 2) * kDk + d0, s2);
+        faf_store_f4_nt(state_out + s_base + (v_base + 3) * kDk + d0, s3);
+    }
+}
+
 template <typename T>
 __launch_bounds__(32) __global__
 void gdp_gated_rmsnorm_kernel(const T *__restrict__ out_in, const T *__restrict__ gate, int64_t gate_ts,
@@ -921,8 +1218,15 @@ void gdp_gated_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ out_in, const
         z[j] = load(out_in, o_base + j) * silu(load(gate, g_base + j));
         sq += z[j] * z[j];
     }
+#if defined(__gfx1151__) || defined(__HIP_DEVICE_COMPILE__)
+    sq = gdp_dpp_add_xmask<0x168>(sq);
+    sq = gdp_dpp_add_xmask<0x164>(sq);
+    sq = gdp_dpp_add_xmask<0x162>(sq);
+    sq = gdp_dpp_add_xmask<0x161>(sq);
+#else
 #pragma unroll
     for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 32);
+#endif
     const float inv = rsqrtf(sq / 64.0f + eps);
 
     const int64_t d_full = h_pair * 128 + lane * 4;
@@ -1877,6 +2181,32 @@ void gdp_fused_scan(const void *in_proj, const void *decay_beta, const GdpFrontS
     if (o_norm_w != nullptr) {
         gdp_gated_rmsnorm(y_out, in_proj, s.in_ts, s.channels(), o_norm_w, y_out, s.T, s.Hv, s.Dv, eps, act, stream);
     }
+}
+
+void gdp_exact_strip_scan(const void *in_proj, const void *decay_beta, const GdpFrontShape &s, const float *conv_w,
+                          const void *conv_state_in, void *conv_state_out, bool reset_state, const float *A_log,
+                          const float *dt_bias, const float *state_in, float *state_out, void *out_raw, float *qkv_ws,
+                          float *db_ws, int64_t t_off, int64_t nt, int64_t strip_cap, int64_t T_total,
+                          hipStream_t stream) {
+    if (nt <= 0) return;
+    FAF_CHECK(s.Hk == s.Hv && s.Dk == 128 && s.Dv == 64 && s.nh == 3,
+                "gdp_exact_strip_scan: expected Hk=Hv, Dk=128, Dv=64, nh=3");
+    FAF_CHECK(nt <= strip_cap, "gdp_exact_strip_scan: nt exceeds strip_cap");
+    float *qk_ws = qkv_ws;
+    float *v_ws = qkv_ws + s.Hv * strip_cap * 4 * s.Dk;
+    const int tb = (t_off == 0 && !reset_state && conv_state_in == conv_state_out && t_off + nt == T_total)
+                       ? 1
+                       : static_cast<int>(std::min<int64_t>(8, std::max<int64_t>(1, (nt + 7) / 8)));
+    hipLaunchKernelGGL(gdp_exact_front_hm_kernel, dim3(static_cast<unsigned>(s.Hv), static_cast<unsigned>(tb)),
+                       dim3(128), 0, stream, static_cast<const uint16_t *>(in_proj), s.in_ts,
+                       static_cast<const uint16_t *>(decay_beta), s.db_ts, conv_w,
+                       static_cast<const uint16_t *>(conv_state_in), static_cast<uint16_t *>(conv_state_out),
+                       reset_state, A_log, dt_bias, qk_ws, v_ws, db_ws, t_off, nt, strip_cap, T_total, s.Hk, s.Hv);
+    FAF_HIP_CHECK(hipGetLastError(), "gdp_exact_front_hm launch");
+    hipLaunchKernelGGL(gdp_exact_scan_r4_kernel, dim3(static_cast<unsigned>(s.Hv), 4), dim3(128), 0, stream,
+                       qk_ws, v_ws, db_ws, state_in, state_out, static_cast<uint16_t *>(out_raw), nt, strip_cap, s.Hv,
+                       reset_state);
+    FAF_HIP_CHECK(hipGetLastError(), "gdp_exact_scan_r4 launch");
 }
 
 void gdp_gated_rmsnorm(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col, const float *o_norm_w,

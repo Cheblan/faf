@@ -1682,6 +1682,47 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                           T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act, stream_);
                     }
                     return rot_dst != nullptr;
+                } else if (act == Act::BF16 && gdp_precision_ == GdpPrecision::Exact && dm.gdp_hk == dm.gdp_hv &&
+                           dm.gdp_dk == 128 && dm.gdp_dv == 64 && dm.gdp_nh == 3) {
+                    const int64_t qkv_ws_floats =
+                        static_cast<int64_t>(gdp_qkv_.size() * elem_bytes_) / static_cast<int64_t>(sizeof(float));
+                    const int64_t db_ws_floats = static_cast<int64_t>(gdp_beta_.size());
+                    const int64_t max_strip = std::min<int64_t>(
+                        {int64_t(256), qkv_ws_floats / (dm.gdp_hv * 704), db_ws_floats / (dm.gdp_hv * 4)});
+                    if (max_strip >= 64) {
+                        const int64_t strip_cap = max_strip & ~int64_t(15);
+                        for (int64_t t0 = 0, nt = 0; t0 < T; t0 += nt) {
+                            const int64_t left = runtime::prefill_slice(t0, T, runtime::kPrefillPassRows);
+                            nt = std::min(left, strip_cap);
+                            const bool first = (t0 == 0);
+                            const auto *proj_p =
+                                static_cast<const uint8_t *>(proj_dst) + static_cast<size_t>(t0) * fs.in_ts * elem_bytes_;
+                            auto *out_p = (rot_dst != nullptr)
+                                              ? static_cast<uint8_t *>(gdp_normed_.get())
+                                              : (static_cast<uint8_t *>(gdp_normed_.get()) +
+                                                 static_cast<size_t>(t0) * gdp_o * elem_bytes_);
+                            gdp_exact_strip_scan(proj_dst, db_dst, fs, b.gdp_conv1d,
+                                                 first ? gs_in.conv.get() : gs_out.conv.get(), gs_out.conv.get(),
+                                                 pos0 == 0 && first, b.gdp_A_log, b.gdp_dt_bias,
+                                                 first ? gs_in.s.get() : gs_out.s.get(), gs_out.s.get(), out_p,
+                                                 reinterpret_cast<float *>(gdp_qkv_.get()), gdp_beta_.get(), t0, nt,
+                                                 strip_cap, T, stream_);
+                            if (rot_dst != nullptr) {
+                                gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_p, fs.in_ts, gdp_c,
+                                                                 b.gdp_o_norm, b.gdp_wo.ht4.su, rot_dst, nt,
+                                                                 dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act, stream_,
+                                                                 /*pack_out=*/pack_rot, /*t_off=*/t0, /*T_total=*/T);
+                            } else if (o_norm_w != nullptr) {
+                                gdp_gated_rmsnorm(out_p, proj_p, fs.in_ts, gdp_c, o_norm_w, out_p, nt, dm.gdp_hv,
+                                                  dm.gdp_dv, dm.norm_eps, act, stream_);
+                            }
+                        }
+                        return rot_dst != nullptr;
+                    }
+                    gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
+                                   b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), o_norm_w,
+                                   gdp_normed_.get(), dm.norm_eps, act, stream_);
+                    return false;
                 } else {
                     gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
                                    b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), o_norm_w,

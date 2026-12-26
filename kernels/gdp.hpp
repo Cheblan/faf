@@ -98,6 +98,17 @@ void gdp_fused_scan(const void *in_proj, const void *decay_beta, const GdpFrontS
                     const float *dt_bias, const float *state_in, float *state_out, const float *o_norm_w,
                     void *y_out, float eps, Act act, hipStream_t stream);
 
+// Fast two-pass MALL-resident exact FP32 Householder-3 prefill scan for one strip [t_off, t_off + nt) of T_total.
+// Requires Act::BF16, Hk == Hv, Dk == 128, Dv == 64, nh == 3.
+// Workspace sizes: qkv_ws >= Hv * strip_cap * 704 floats, db_ws >= Hv * strip_cap * 4 floats.
+// Writes pre-norm BF16 output rows [0..nt) to out_raw; reads conv_state_in on t_off == 0, writes conv_state_out on
+// t_off + nt == T_total, and updates state_in -> state_out (in-place safe).
+void gdp_exact_strip_scan(const void *in_proj, const void *decay_beta, const GdpFrontShape &s, const float *conv_w,
+                          const void *conv_state_in, void *conv_state_out, bool reset_state, const float *A_log,
+                          const float *dt_bias, const float *state_in, float *state_out, void *out_raw, float *qkv_ws,
+                          float *db_ws, int64_t t_off, int64_t nt, int64_t strip_cap, int64_t T_total,
+                          hipStream_t stream);
+
 // RMSNormGated(norm_before_gate=False, group_size=Dv, activation="silu", eps=1e-5):
 //   z = out * silu(gate); y = (z * rsqrt(mean_d(z^2) + eps)) * o_norm_w
 void gdp_gated_rmsnorm(const void *out_in, const void *gate, int64_t gate_ts, int64_t gate_col, const float *o_norm_w,
