@@ -7,10 +7,11 @@
 | Task | Start here |
 |---|---|
 | Prepare a Strix Halo host | [GPU memory and ROCm](INSTALL.md#host-requirements) |
-| Install a release | [Interactive setup](INSTALL.md#install-a-release) · [Unattended install](INSTALL.md#installer-options) · [Updates](INSTALL.md#updates) |
+| Install a release | [Interactive setup](INSTALL.md#install-a-release) · [Unattended install](INSTALL.md#installer-options) · [Updates](INSTALL.md#updates) · [Removal](INSTALL.md#removal) |
+| Connect to the server | [Remote access](INSTALL.md#remote-access) · [First request](INSTALL.md#first-request) |
 | Use another deployment method | [Containers](INSTALL.md#containers) · [Source build](INSTALL.md#build-from-source) |
 | Supply your own model files | [Download one pack](INSTALL.md#manual-downloads) · [Permissions and disk cache](DEPLOYMENT.md) |
-| Switch models and monitor requests | [Web UI](../webui/README.md) · [Logs](CONFIGURATION.md#221-log-lines) · [Troubleshooting](INSTALL.md#troubleshooting) |
+| Switch models and monitor requests | [Add a model](INSTALL.md#add-a-model-later) · [Web UI](../webui/README.md) · [Logs](CONFIGURATION.md#221-log-lines) · [Troubleshooting](INSTALL.md#troubleshooting) |
 | Connect an agent | [OpenAI-compatible clients](CLIENTS.md#responses) · [Claude Code](CLIENTS.md#claude-code) · [opencode](CLIENTS.md#opencode) · [Vision](CLIENTS.md#vision-input) |
 
 ## Choose a model

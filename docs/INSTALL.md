@@ -1,15 +1,17 @@
 # Install and run faf
 
-[Host](#host-requirements) · [Packages](#install-a-release) · [First request](#first-request) · [Weights](#manual-downloads) · [Containers](#containers) · [Source](#build-from-source) · [Troubleshooting](#troubleshooting)
+[Host](#host-requirements) · [Packages](#install-a-release) · [Remote access](#remote-access) · [First request](#first-request) · [Weights](#manual-downloads) · [Containers](#containers) · [Source](#build-from-source) · [Updates](#updates) · [Removal](#removal) · [Troubleshooting](#troubleshooting)
 
 ## Host requirements
 
 - **Hardware.** AMD Strix Halo (`gfx1151`). The [benchmark host](BENCHMARKS.md) is a Ryzen AI Max+ 395 with 128 GB of unified LPDDR5X-8533.
 - **Linux.** x86-64 with a working AMD GPU driver and compatible ROCm HIP runtime. The native packages use systemd and the host's shared libraries. Arch Linux with ROCm in `/opt/rocm` is the reference environment.
-- **Installer.** Bash, curl, GNU coreutils including `sha256sum`, `runuser` and `flock` from util-linux, and root access via `sudo` or a root shell. The installer uses the system package manager to install `acl`.
+- **Installer.** Bash (5.1 or newer for model downloads), curl, GNU coreutils including `sha256sum`, util-linux (`runuser`, `flock`) and root access via `sudo` or a root shell. The installer uses the system package manager to install `acl`.
 - **Storage.** A dedicated models directory on fast NVMe with POSIX ACL and hard link support. Set aside about **45 GiB** for Qwen4, **54 GiB** for Mistral 5 Nano Speedy HT4 or **115 GiB** for Qwen 3.8. Budget separately for the [disk prompt cache](DEPLOYMENT.md), capped at 128 GiB in the shipped profiles. Set `prompt-cache = ram` to keep snapshots in memory only.
 
-The **2.3.0** Debian package ships an engine binary that requires `libamdhip64.so.7`, glibc 2.43 or newer and libstdc++ with `GLIBCXX_3.4.32`. On older distributions, use the [container](#containers) or [build from source](#build-from-source).
+The **2.3.0** native packages require `libamdhip64.so.7`, glibc 2.43 or newer and libstdc++ with `GLIBCXX_3.4.32`. On older distributions, use the [container](#containers) or [build from source](#build-from-source).
+
+If HIP is missing, install the runtime before starting the engine. On Fedora 45 use `sudo dnf install rocm-hip`. On Arch use `sudo pacman -Syu --needed hip-runtime-amd`, which also upgrades the system. Both commands use distribution packages. Check the library versions again after upgrading ROCm.
 
 Check the GPU device nodes, glibc version and kernel parameters before installing.
 
@@ -34,10 +36,10 @@ The installer leaves the bootloader alone. Review these values for your hardware
 
 ## Install a release
 
-Run the installer from an interactive terminal.
+Run the installer from an interactive Bash terminal.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/main/install.sh | bash
+(set -o pipefail && curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/main/install.sh | bash)
 ```
 
 1. Choose the host directory for models. The default is `/models`. For a dedicated NVMe mount, use a path such as `/mnt/nvme/faf`.
@@ -46,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/main/install.sh | bash
 
 Before installing, review the space available and the remaining download size. The installer verifies packages against `SHA256SUMS` from the latest stable [GitHub release](https://github.com/Cheblan/faf/releases/latest). Debian packages use `apt install`, RPMs use `dnf install`, and Arch packages use `pacman -U`.
 
-After package installation, the script checks the engine's shared libraries with `ldd` when available. If a library is missing or incompatible, press Enter to skip the model download. With `--yes --model ID`, the installer still fetches the requested files so you can prepare storage before fixing the runtime.
+After package installation, the script checks the engine's shared libraries with `ldd -r` when available. If a library is missing or incompatible, press Enter to skip the model download. With `--yes --model ID`, the installer still fetches the requested files so you can prepare storage before fixing the runtime.
 
 Each model file has a pinned Hugging Face revision and SHA-256 digest. Rerun with the same model and directory to resume an interrupted download. The installer leaves service startup to you.
 
@@ -83,17 +85,17 @@ With a custom path, the installer mounts the chosen directory at `/models` insid
 
 On a fresh setup the installer creates three profiles with loopback listeners and selects the one matching the download. If you skip weights, the initial profile is `qwen3.8-flash-next`. On repeat installs, `--model` downloads the requested files and leaves the active profile and saved listen addresses unchanged.
 
-The supervisor reads `/var/lib/faf/profiles/.active.conf` and falls back to `/etc/faf/faf-server.conf`. Adding the Web UI to an existing engine with no profiles imports that fallback as the active profile.
+The supervisor reads `/var/lib/faf/profiles/.active.conf` and falls back to `/etc/faf/faf-server.conf`. If you installed the engine package manually, the installer adds missing templates and keeps the fallback in use until you select a profile. Adding the Web UI with no active profile imports that fallback as `imported`.
 
 ### Add a model later
 
-- **Web UI 2.3.0 or engine only.** Rerun the installer, choose the same models directory and Web UI option, then select a model. Alternatively, [copy the files manually](#manual-downloads). In the Web UI, start the matching profile under **Models**. For a headless server, use the steps below.
-- **Newer Web UI with downloads.** [Start both services](#first-request) to reach the control panel. Select **Choose a model** in the setup wizard or **Models → Download weights**. Review the destination and size, then download. **Resume** continues a partial transfer. **Verify files** checks existing files against the pinned SHA-256 digests without modifying them. **Start** appears after verification when the engine is stopped and exactly one matching profile is ready.
+- **Web UI 2.3.0 or engine only.** Rerun the installer, choose the same models directory and Web UI option, then select a model. Alternatively, [copy the files manually](#manual-downloads). For Web UI 2.3.0, run `sudo systemctl start faf-server faf-webui` so the supervisor creates `/run/faf` before the panel starts. Select the matching profile under **Models** and click **Start**. For a headless server, use the steps below.
+- **Newer Web UI with downloads.** Run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). You can download files before starting the supervisor. Select **Choose a model** in the setup wizard or **Models → Download weights**. **Resume** continues a partial transfer from either the installer or the panel. **Verify files** checks a complete bundle against the pinned SHA-256 digests without modifying it. With the [supervisor running](#first-request), **Start** appears after verification when the engine is stopped and exactly one matching profile is ready.
 
 <details>
 <summary>Switch profiles without the Web UI</summary>
 
-This example selects Qwen4 on an installer-managed host. Save any custom edits to the active copy first. Restarting the supervisor interrupts active requests.
+This example selects Qwen4 on an installer-managed host. To switch to another installed model, change `profile` to its [installer ID](#installer-options). Save any custom edits to the active copy first. Restarting the supervisor interrupts active requests.
 
 ```bash
 sudo -u faf-webui -g faf sh -eu -c '
@@ -108,21 +110,35 @@ sudo systemctl restart faf-server
 
 </details>
 
+## Remote access
+
+Fresh installer-managed services listen on the server's loopback interface. If you run faf on another machine, open a terminal **on your workstation**, replace `user@strix` with the server's SSH destination and keep this command running.
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:5300:127.0.0.1:5300 \
+  -L 127.0.0.1:5380:127.0.0.1:5380 user@strix
+```
+
+Use the same local URLs below from a second terminal or browser. Omit the second `-L` option for an engine-only install. If a local port is busy, change the first port in that mapping and in the client URL. Press Ctrl+C in the tunnel terminal to disconnect.
+
+> [!WARNING]
+> The Web UI has no password. Anyone who can reach it can read profiles, including API keys, and control the engine. Keep it on loopback. An engine `api-key` does not protect the Web UI.
+
 ## First request
 
-Start the supervisor. Add the second service only if you installed the Web UI.
+Start the supervisor on the server.
 
 ```bash
 sudo systemctl start faf-server
-sudo systemctl start faf-webui  # only if installed
 ```
 
-Follow startup in the [control panel](http://127.0.0.1:5380/) or with `sudo journalctl -u faf-server -f`. A running supervisor can have no model loaded. If you skipped the download, [add a model](#add-a-model-later) first.
+If you installed the Web UI, run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). You can also follow startup with `sudo journalctl -u faf-server -f`. A running supervisor can have no model loaded. If you skipped the download, [add a model](#add-a-model-later) first.
 
 After loading and calibration, `/health` should report `"status": "ok"` and the expected `model`. Check the [startup diagnostics](#troubleshooting) if the API remains unavailable.
 
 ```bash
-curl -fsS http://127.0.0.1:5300/health
+curl -sS --fail-with-body http://127.0.0.1:5300/health
 curl -fsS http://127.0.0.1:5300/v1/models
 ```
 
@@ -131,39 +147,37 @@ Send a short prompt.
 ```bash
 curl -fsS http://127.0.0.1:5300/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"What is 6 times 7?"}]}'
+  -d '{"max_tokens":128,"messages":[{"role":"user","content":"What is 6 times 7?"}]}'
 ```
 
-The result contains a `choices` array. Use the model ID from `/v1/models` in your [client configuration](CLIENTS.md). To start on boot, run `sudo systemctl enable faf-server` and optionally `sudo systemctl enable faf-webui`.
-
-> [!WARNING]
-> The Web UI has no password. Anyone who can reach it can read profiles, including API keys, and control the engine. Keep it on loopback. An engine `api-key` does not protect the Web UI.
-
-For a remote host, forward both ports over SSH from your workstation. Replace `user@strix` with the SSH destination, then use the same local URLs.
-
-```bash
-ssh -N -L 5300:127.0.0.1:5300 -L 5380:127.0.0.1:5380 user@strix
-```
+Read the answer in `choices[0].message.content`. Use the model ID from `/v1/models` in your [client configuration](CLIENTS.md). To start on boot, run `sudo systemctl enable faf-server` and optionally `sudo systemctl enable faf-webui`.
 
 ## Manual downloads
 
-For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory.
+For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The revisions match the installer's checksums.
 
 ```bash
 models=/models
 
 # Qwen4-35B-A3B
 hf download Cheblan/Qwen4-35B-A3B-faf weights.faf tokenizer.json ngram.table vision.faf \
+  config.json preprocessor_config.json \
+  --revision 6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286 \
   --local-dir "$models/Qwen4-35B-A3B-faf"
 
 # Mistral 5 Nano, Speedy HT4 only
 hf download Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf weights_speedy_ht4.faf tekken.json vision.faf \
+  --revision 8e3d5511c14459b3220b456970f7813567ef5123 \
   --local-dir "$models/NemoChonk-Nano-95B-A7B-Preview-faf"
 
 # Qwen 3.8 Flash Next
 hf download Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf weights.faf tokenizer.json ngram.table vision.faf \
+  config.json preprocessor_config.json \
+  --revision 2b4698e3f2087d0b46e7f3e495645e67999c7466 \
   --local-dir "$models/Thinking-Cap-Qwen-3.8-FN-faf"
 ```
+
+Both Qwen profiles enable vision. Keep `vision.faf` beside the weights and `config.json` and `preprocessor_config.json` beside the tokenizer. If a previous download omitted either JSON file, rerun the same command to fetch the missing files.
 
 The Qwen 3.8 [repository name](https://huggingface.co/Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf) differs from its [profile directory](../deploy/faf-server.qwen3.8-flash-next.conf). For [Mistral's Q8 body](WEIGHTS_MISTRAL5_NANO.md), substitute `weights_near_native.faf` in the download and in the profile's `weights` path. Both Mistral packs share `tekken.json` and `vision.faf`.
 
@@ -233,16 +247,34 @@ To override individual settings, add a second `--config /path/to/my.conf`. Later
 
 ## Updates
 
-Rerun the installer to fetch the latest stable packages. Use the same directory and Web UI choice, and skip the model download to keep your local files. The installer refuses to change an existing model mount. Moving data and updating the unit drop-ins is a separate operation. Check the active profile and restart the services when it is safe to interrupt ongoing requests. For source builds and containers, select the new release tag explicitly.
+Rerun the [installer](#install-a-release) with the same directory and Web UI choice. Skip the model download to keep your local files. The installer preserves profiles and refuses to change an existing mount. For source builds and containers, select the new release tag explicitly.
+
+When requests and downloads finish, run `sudo systemctl restart faf-server` and, if installed, `sudo systemctl restart faf-webui`. Check [readiness and the active model](#first-request) again.
+
+## Removal
+
+Back up any custom files under `/etc/faf`. Stop the services and disable automatic startup before removing packages. If you skipped the Web UI, omit `faf-webui` from both commands.
+
+```bash
+sudo systemctl disable --now faf-webui faf-server
+```
+
+- On Debian or Ubuntu, run `sudo apt remove faf-webui faf`.
+- On Fedora, run `sudo dnf remove --no-autoremove faf-webui faf`.
+- On Arch, run `sudo pacman -R faf-webui faf`.
+
+The model directory, disk prompt cache, profiles under `/var/lib/faf/profiles` and installer drop-ins under `/etc/systemd/system/` remain on disk. A reinstall reuses the saved mount and profiles.
 
 ## Troubleshooting
 
-| Symptom | Check |
-|---|---|
-| Service starts but port 5300 stays closed | `sudo journalctl -u faf-server -n 80` shows model loading and startup errors. The supervisor can stay up while the engine is stopped. |
-| Missing library or incompatible runtime | Run `ldd /usr/bin/faf-server` and look for `not found`. Check the [runtime requirements](#host-requirements) or use the [container](#containers). |
-| GPU devices missing or inaccessible | Check `/dev/kfd`, the render nodes under `/dev/dri` and membership in `render` and `video` with `id faf`. |
-| Wrong model after a second install | Check `model` on `/health` and [switch the active profile](#add-a-model-later). |
-| No models found | Confirm the selected profile, the host mount and the [service permissions](DEPLOYMENT.md). A Qwen pack needs its n-gram table alongside the weights. |
-| Read-only cache or unsupported direct I/O | Use a writable NVMe directory supporting `O_DIRECT` or set `prompt-cache = ram`. |
-| Control panel unreachable | Check `systemctl status faf-webui`, port 5380 and your SSH tunnel. For API calls use port 5300. |
+- **Port 5300 stays closed.** Run `sudo journalctl -u faf-server -n 80` to see loading progress or startup errors. The supervisor can stay up while the engine is stopped.
+- **Download interrupted.** Choose **Resume** in a Web UI with downloads, or rerun the installer with the same model and directory. Keep the hidden `.part` files. Only one downloader can write a file at a time. If curl reports error 33, the server refused the range request. Move the named partial file aside and retry to start that file from the beginning.
+- **Model SHA-256 mismatch.** If the reported file still exists, move it aside. Retry with the same model and directory. The downloader checks existing files before fetching missing ones.
+- **Missing vision files.** [Download the full pack](#manual-downloads), including both Qwen JSON files, or set `vision = off` for text only.
+- **Missing library or incompatible runtime.** Run `sudo -u faf ldd -r /usr/bin/faf-server` and look for `not found` or `undefined symbol`. Check the [runtime requirements](#host-requirements) or use the [container](#containers).
+- **`hipErrorNoDevice`.** Check `ls -l /dev/kfd /dev/dri/renderD*` on the engine host. If the nodes are missing, check the AMD driver or VM device passthrough. Otherwise check `id faf` for `render` and `video`. If `rocminfo` is installed, confirm `sudo -u faf rocminfo` lists `gfx1151`, then restart `faf-server`.
+- **Wrong model after a second install.** Check `model` on `/health` and [switch the active profile](#add-a-model-later).
+- **No models found.** Confirm the selected profile, the host mount and [service permissions](DEPLOYMENT.md). A Qwen pack needs its n-gram table alongside the weights.
+- **Read-only cache or unsupported direct I/O.** Use a writable NVMe directory supporting `O_DIRECT` or set `prompt-cache = ram`.
+- **Control panel unreachable.** Check `systemctl status faf-webui`, port 5380 and your [SSH tunnel](#remote-access). If the 2.3.0 unit reports a missing `/run/faf`, run `sudo systemctl start faf-server faf-webui`.
+- **HTTP 401 from a client.** Check the active profile's `api-key` and send the [matching credentials](CLIENTS.md). `/health` remains public even when inference requires a key.

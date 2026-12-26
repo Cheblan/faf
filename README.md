@@ -36,7 +36,7 @@
 [Check your host](docs/INSTALL.md#host-requirements) for Linux x86-64, systemd and ROCm. Reserve at least 45 GiB on NVMe for weights, plus space for the prompt cache.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/main/install.sh | bash
+(set -o pipefail && curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/main/install.sh | bash)
 ```
 
 Choose a model directory and whether to install the **[Web UI](webui/README.md)**. For a first run, select **1** to download Qwen4-35B-A3B. The installer checks disk space and verifies release packages before invoking apt, dnf or pacman.
@@ -47,18 +47,16 @@ Press Enter at the model prompt to skip the download. [Add a model and select it
 
 ```bash
 sudo systemctl start faf-server
-# Optional control panel
-sudo systemctl start faf-webui
 ```
 
-Open the [control panel](http://127.0.0.1:5380/) locally. It has no password. Use an [SSH tunnel](docs/INSTALL.md#first-request) for remote access.
+If you installed the Web UI, run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). It has no password. From another computer, [forward the ports over SSH](docs/INSTALL.md#remote-access) before opening the panel or sending a request.
 
 ### 3. Send a request
 
 Wait for `/health` to report `"status": "ok"` and the expected model. If the port stays closed, run `sudo journalctl -u faf-server -n 80` to check for [startup errors](docs/INSTALL.md#troubleshooting).
 
 ```bash
-curl -fsS http://127.0.0.1:5300/health
+curl -sS --fail-with-body http://127.0.0.1:5300/health
 ```
 
 Send a short prompt.
@@ -66,8 +64,10 @@ Send a short prompt.
 ```bash
 curl -fsS http://127.0.0.1:5300/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"How do I print the current Git branch?"}]}'
+  -d '{"max_tokens":128,"messages":[{"role":"user","content":"How do I print the current Git branch?"}]}'
 ```
+
+Read the answer in `choices[0].message.content`, then [connect your client](docs/CLIENTS.md).
 
 [Unattended install](docs/INSTALL.md#installer-options) · [Podman or Docker](docs/INSTALL.md#containers) · [Troubleshooting](docs/INSTALL.md#troubleshooting)
 
@@ -81,7 +81,7 @@ With **2.3.0**, get [Hugging Face weights](https://huggingface.co/collections/Ch
 | [Mistral 5 Nano](docs/WEIGHTS_MISTRAL5_NANO.md) · [profile](deploy/faf-server.mistral5-nano.conf) | 53.5 GiB | 1M |
 | [Qwen 3.8 Flash Next](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md) · [profile](deploy/faf-server.qwen3.8-flash-next.conf) | 114.7 GiB | 512K |
 
-Sizes include the tokenizer, vision encoder and any n-gram table, rounded up to 0.1 GiB. Qwen 3.8 extends its native 262,144 tokens with 2× YaRN. The four slots in each profile share a [fixed KV pool](docs/README.md#memory-budget), so they cannot all reach their individual limit at once.
+Sizes include the tokenizer, vision files and any n-gram table, rounded up to 0.1 GiB. Qwen 3.8 extends its native 262,144 tokens with 2× YaRN. The four slots in each profile share a [fixed KV pool](docs/README.md#memory-budget), so they cannot all reach their individual limit at once.
 
 ## Performance summary
 
