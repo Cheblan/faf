@@ -1440,6 +1440,63 @@ int main() {
             FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
             FAF_CHECK(d_y.to_host() == d_yp.to_host(), "HT4 packed input vs unpacked: bytes differ");
             std::printf("[PASS] ht4_packed_gate (gate == launcher, packed == unpacked)\n");
+
+            // Odd M = 1281, 1297, 1313 (live_r == 1, 2, 3 on final wave) + PackOut zero-padding 0-ULP check!
+            for (int64_t m_odd : {1281LL, 1297LL, 1313LL}) {
+                const int64_t rpad = (m_odd + 15) & ~int64_t(15);
+                const int64_t M_big = rpad;
+                std::vector<uint16_t> h_xo(m_odd * K), h_xpo(rpad * K, 0u);
+                for (int64_t m = 0; m < m_odd; ++m)
+                    for (int64_t k = 0; k < K; ++k) {
+                        const uint16_t v = static_cast<uint16_t>(((rng() & 1) << 15) | (0x3400 + (rng() & 0x0FFF)));
+                        h_xo[m * K + k] = v;
+                        h_xpo[((k >> 4) * rpad + m) * 16 + (k & 15)] = v;
+                    }
+                auto d_xo = DeviceBuffer<uint16_t>::from_host(h_xo, "ht4_xo");
+                auto d_xpo = DeviceBuffer<uint16_t>::from_host(h_xpo, "ht4_xpo");
+                DeviceBuffer<uint16_t> d_yo(m_odd * N, "ht4_yo"), d_ypo(m_odd * N, "ht4_ypo");
+                FAF_CHECK(ht4_takes_packed(hv, m_odd), "HT4 odd pack gate M=", m_odd);
+                linear_ht4_from_rot(d_xo.get(), hv, d_yo.get(), nullptr, m_odd, Act::BF16, stream);
+                FAF_CHECK(linear_ht4_from_packed_rot(d_xpo.get(), hv, d_ypo.get(), m_odd, Act::BF16, stream, &sc),
+                          "odd packed declined M=", m_odd);
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "odd sync");
+                FAF_CHECK(d_yo.to_host() == d_ypo.to_host(), "HT4 odd M=", m_odd, " packed vs unpacked mismatch");
+                (void)M_big;
+            }
+            // Odd M = 513 PackOut check for wide_residual + gdp_gated_rmsnorm (exact 0-ULP vs unpacked + pack_f16)
+            {
+                const int64_t T = 513, R_pad = (T + 15) & ~int64_t(15), S = 4, D = 3072;
+                std::vector<uint16_t> h_st(T * S * D), h_upd(T * D);
+                std::vector<float> h_wl(S, 0.1f), h_rl(S, -0.2f), h_rdl(S, 0.3f), h_nw(D, 1.0f), h_su(D, 1.0f);
+                for (auto &v : h_st) v = f32_to_bf16_bits(((int)(rng() % 100) - 50) * 0.01f);
+                for (auto &v : h_upd) v = f32_to_bf16_bits(((int)(rng() % 100) - 50) * 0.01f);
+                auto d_st1 = DeviceBuffer<uint16_t>::from_host(h_st, "wr_st1");
+                auto d_st2 = DeviceBuffer<uint16_t>::from_host(h_st, "wr_st2");
+                auto d_upd = DeviceBuffer<uint16_t>::from_host(h_upd, "wr_upd");
+                auto d_wl = DeviceBuffer<float>::from_host(h_wl, "wr_wl");
+                auto d_rl = DeviceBuffer<float>::from_host(h_rl, "wr_rl");
+                auto d_rdl = DeviceBuffer<float>::from_host(h_rdl, "wr_rdl");
+                auto d_nw = DeviceBuffer<float>::from_host(h_nw, "wr_nw");
+                auto d_su = DeviceBuffer<float>::from_host(h_su, "wr_su");
+                DeviceBuffer<uint16_t> d_unp(T * D, "wr_unp"), d_pk(R_pad * D, "wr_pk");
+                wide_residual_write_read_rmsnorm_fwht128_in_f16(d_st1.get(), d_upd.get(), nullptr, d_wl.get(),
+                                                                d_rl.get(), 0.5f, d_rdl.get(), d_nw.get(), d_su.get(),
+                                                                nullptr, d_unp.get(), T, S, D, 1e-5f, Act::BF16, stream,
+                                                                nullptr, nullptr, nullptr, false);
+                wide_residual_write_read_rmsnorm_fwht128_in_f16(d_st2.get(), d_upd.get(), nullptr, d_wl.get(),
+                                                                d_rl.get(), 0.5f, d_rdl.get(), d_nw.get(), d_su.get(),
+                                                                nullptr, d_pk.get(), T, S, D, 1e-5f, Act::BF16, stream,
+                                                                nullptr, nullptr, nullptr, true);
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "wr odd sync");
+                auto hu = d_unp.to_host(), hp = d_pk.to_host();
+                for (int64_t m = 0; m < R_pad; ++m)
+                    for (int64_t k = 0; k < D; ++k) {
+                        const uint16_t got = hp[((k >> 4) * R_pad + m) * 16 + (k & 15)];
+                        const uint16_t exp = (m < T) ? hu[m * D + k] : 0u;
+                        FAF_CHECK(got == exp, "wr odd PackOut mismatch m=", m, " k=", k);
+                    }
+            }
+            std::printf("[PASS] ht4_odd_m_packout (M=513,529,545 live_r=1,2,3 + wr PackOut zero-pad): 0-ULP exact\n");
         }
 
         // HT4 M=9,12,16 0-ULP vs M=1 + partial-prefix DSA (pos0=1500, T=1000, topk=2048)

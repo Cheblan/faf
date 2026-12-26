@@ -892,9 +892,20 @@ void gdp_gated_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ out_in, const
     const int lane = threadIdx.x & 31;
     const int64_t h_pair = static_cast<int64_t>(blockIdx.x);
     const int64_t t = static_cast<int64_t>(blockIdx.y);
-    if (t >= T_len || (h_pair * 2 + 1) >= Hv) return;
+    if ((h_pair * 2 + 1) >= Hv) return;
     const int64_t T_tot = (T_total > 0) ? T_total : T_len;
+    const int64_t R_pad = PackOut ? ((T_tot + 15) & ~int64_t(15)) : T_tot;
     const int64_t t_dst = t_off + t;
+    if (t >= T_len) {
+        if constexpr (PackOut) {
+            if (t_dst < R_pad) {
+                const int64_t d_full = h_pair * 128 + lane * 4;
+                const int64_t kb = d_full >> 4;
+                *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * R_pad + t_dst) * 16 + (d_full & 15)) = 0ULL;
+            }
+        }
+        return;
+    }
 
     const int sub_h = lane >> 4;     // 0 or 1
     const int sub_lane = lane & 15;  // 0..15
@@ -935,7 +946,7 @@ void gdp_gated_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ out_in, const
         (static_cast<uint64_t>(fwht_f32_to_f16(v[3] * kInvSqrt128)) << 48);
     if constexpr (PackOut) {
         const int64_t kb = d_full >> 4;
-        *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * T_tot + t_dst) * 16 + (d_full & 15)) = packed;
+        *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * R_pad + t_dst) * 16 + (d_full & 15)) = packed;
     } else {
         *reinterpret_cast<uint64_t *>(out_rot_f16 + t_dst * (Hv * 64) + d_full) = packed;
     }
@@ -1892,8 +1903,10 @@ void gdp_gated_rmsnorm_fwht128_in_f16(const void *out_in, const void *gate, int6
     if (T <= 0) return;
     FAF_CHECK(Dv == 64 && (Hv % 2) == 0, "gdp_gated_rmsnorm_fwht128_in_f16: expected Dv=64, even Hv");
     const int64_t T_tot = (T_total > 0) ? T_total : T;
-    const bool do_pack = pack_out && ((T & 15) == 0) && ((t_off & 15) == 0) && ((T_tot & 15) == 0);
-    const dim3 grid(static_cast<unsigned>(Hv / 2), static_cast<unsigned>(T));
+    const bool do_pack = pack_out && ((t_off & 15) == 0) && (((T & 15) == 0) || (t_off + T == T_tot));
+    const int64_t R_pad = (T_tot + 15) & ~int64_t(15);
+    const int64_t grid_t = (do_pack && (t_off + T == T_tot)) ? (T + (R_pad - T_tot)) : T;
+    const dim3 grid(static_cast<unsigned>(Hv / 2), static_cast<unsigned>(grid_t));
     if (act == Act::BF16) {
         if (do_pack) {
             hipLaunchKernelGGL((gdp_gated_rmsnorm_fwht128_in_f16_kernel<uint16_t, true>), grid, dim3(32), 0, stream,

@@ -1695,7 +1695,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
                     uint16_t *rot_dst = nullptr;
                     if (use_packed_wo) {
-                        ht4_sc_.ensure_prefill_ws(T * b.gdp_wo.ht4.K, 12LL * 1024 * 1024);
+                        ht4_sc_.ensure_prefill_ws(((T + 15) & ~int64_t(15)) * b.gdp_wo.ht4.K, 12LL * 1024 * 1024);
                         rot_dst = ht4_sc_.x_packed_f16;
                     } else {
                         ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
@@ -1854,7 +1854,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         const auto &w2_ht4 = ffn_w1_ht4 ? b.ffn_w2.ht4 : b.shared_w2.ht4;
         const bool pack_w1 = can_wr_pack(w1_ht4);
         if (pack_w1) {
-            ht4_sc_.ensure_prefill_ws(T * w1_ht4.K, 12LL * 1024 * 1024);
+            ht4_sc_.ensure_prefill_ws(((T + 15) & ~int64_t(15)) * w1_ht4.K, 12LL * 1024 * 1024);
             wide_residual_write_read_rmsnorm_fwht128_in_f16(
                 streams_.get(), mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit, dm.max_forget,
                 b.ffn_read_logit, b.ffn_norm, w1_ht4.su, nullptr, ht4_sc_.x_packed_f16, T, dm.num_res, dm.d,
@@ -1890,7 +1890,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             void *nsc_out = (next_info->ffn == 'E') ? s_in_buf_.get() : nullptr;
             const bool pack_nxt = can_wr_pack(*nxt_w);
             if (pack_nxt) {
-                ht4_sc_.ensure_prefill_ws(T * dm.d, 12LL * 1024 * 1024);
+                ht4_sc_.ensure_prefill_ws(((T + 15) & ~int64_t(15)) * dm.d, 12LL * 1024 * 1024);
                 wide_residual_write_read_rmsnorm_fwht128_in_f16(
                     streams_.get(), upd, extra_upd, write_logit, ret_logit, dm.max_forget,
                     next_block->attn_read_logit, next_block->attn_norm, nxt_w->su, x_buf_.get(), ht4_sc_.x_packed_f16,

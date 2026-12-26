@@ -680,29 +680,14 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
     if (bm_base >= M) return;
 
     wmma_f32x8 acc[4][4] = {};
-    if (FullM || m0 + 64 <= R_pad) {
+    if (m0 < R_pad) {
 #if defined(__gfx1151__)
+        const int live_r = FullM ? 4 : (int)(((R_pad - m0) >> 4) < 4 ? ((R_pad - m0) >> 4) : 4);
         wmma_f16_4x4_packed_kloop_3bank(
             xp + (m0 + (lane & 15)) * 16, wb + (n_tile_w * 16 + (lane & 15)) * 16,
-            (uint64_t)R_pad * 32, (uint64_t)ns_tiles * 512, K16, acc);
+            (uint64_t)R_pad * 32, (uint64_t)ns_tiles * 512, K16, acc, live_r);
 #else
-        for (int64_t k = 0; k < K16; ++k) {
-            wmma_f16x16 af[4], bf[4];
-            const uint16_t *ap = xp + (k * R_pad + m0) * 16;
-            const uint16_t *bp = wb + (k * ns_tiles + n_tile_w) * 256;
-#pragma unroll
-            for (int r = 0; r < 4; ++r) af[r] = wmma_load_rows_a16_f16(ap + r * 256, 16);
-#pragma unroll
-            for (int c = 0; c < 4; ++c) bf[c] = wmma_load_rows_a16_f16(bp + c * 256, 16);
-#pragma unroll
-            for (int r = 0; r < 4; ++r)
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-                    acc[r][c] = wmma_f16(af[r], bf[c], acc[r][c]);
-        }
-#endif
-    } else if (m0 < R_pad) {
-        const int live_r = (int)((R_pad - m0) >> 4);
+        const int live_r = FullM ? 4 : (int)(((R_pad - m0) >> 4) < 4 ? ((R_pad - m0) >> 4) : 4);
         for (int64_t k = 0; k < K16; ++k) {
             wmma_f16x16 af[4], bf[4];
             const uint16_t *ap = xp + (k * R_pad + m0) * 16;
@@ -721,6 +706,7 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
                     acc[r][c] = wmma_f16(af[r], bf[c], acc[r][c]);
             }
         }
+#endif
     }
 
     constexpr int kFwLd = 132;
@@ -787,6 +773,11 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
                     } else {
                         *reinterpret_cast<uint2 *>(y_out + row * N_full + fw_col0) = out;
                     }
+                } else if constexpr (PackOut) {
+                    if (row < R_pad) {
+                        const int64_t kb = fw_col0 >> 4;
+                        *reinterpret_cast<uint2 *>(y_out + (kb * R_pad + row) * 16 + (fw_col0 & 15)) = make_uint2(0u, 0u);
+                    }
                 }
             }
             if (cm + 1 < 8) lds_barrier();
@@ -838,9 +829,6 @@ bool try_launch_ht4_strip_expand_4x4(const uint16_t *x_rot_f16, const Ht4DeviceV
                                      Ht4Scratch *sc, hipStream_t stream,
                                      const float *down_su = nullptr, float clamp_scale = 0.0f,
                                      bool skip_pack = false) {
-    if constexpr (PackOut) {
-        if ((M & 15) != 0) return false;
-    }
     const int64_t strip_n = ht4_strip_rows(w, M, skip_pack);
     if (!sc || strip_n == 0) return false;
     const int64_t R_pad = (M + 15) & ~int64_t(15);

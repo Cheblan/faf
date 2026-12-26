@@ -91,7 +91,8 @@ __device__ inline void lds_barrier() {
 
 __device__ inline void wmma_f16_4x4_packed_kloop_3bank(const uint16_t *ap, const uint16_t *bp,
                                                        uint64_t a_step_bytes, uint64_t b_step_bytes,
-                                                       int64_t K16, wmma_f32x8 (&acc)[4][4]) {
+                                                       int64_t K16, wmma_f32x8 (&acc)[4][4],
+                                                       int live_r = 4) {
     if (K16 <= 0) return;
     const uint64_t ap64 = reinterpret_cast<uint64_t>(ap);
     const uint64_t bp64 = reinterpret_cast<uint64_t>(bp);
@@ -114,6 +115,7 @@ __device__ inline void wmma_f16_4x4_packed_kloop_3bank(const uint16_t *ap, const
         "s_mov_b32 s42, %22\n"
         "s_mov_b32 s43, %23\n"
         "s_mov_b32 s44, %24\n"
+        "s_mov_b32 s45, %25\n"
         FAF_WMMA_Z32(8 + 0)
         FAF_WMMA_Z32(8 + 32)
         FAF_WMMA_Z32(8 + 64)
@@ -167,6 +169,8 @@ __device__ inline void wmma_f16_4x4_packed_kloop_3bank(const uint16_t *ap, const
         "s_cbranch_scc1 1b\n"
         // Epilogue iteration (final k = K16 - 1; no out-of-bounds prefetch).
         "2:\n"
+        "s_cmp_lt_i32 s45, 4\n"
+        "s_cbranch_scc1 3f\n"
         "global_load_b128 v[178:181], v[186:187], off offset:512\n"
         "global_load_b128 v[182:185], v[186:187], off offset:528\n"
         "s_waitcnt vmcnt(2)\n"
@@ -181,6 +185,23 @@ __device__ inline void wmma_f16_4x4_packed_kloop_3bank(const uint16_t *ap, const
         FAF_WMMA_4X4_ROW_AB(8, 170, 137, 2)
         "s_waitcnt vmcnt(0)\n"
         FAF_WMMA_4X4_ROW_AB(8, 178, 137, 3)
+        "s_branch 4f\n"
+        "3:\n"
+        "s_waitcnt vmcnt(0)\n"
+        FAF_WMMA_4X4_ROW_AB(8, 170, 137, 0)
+        "s_cmp_lt_i32 s45, 2\n"
+        "s_cbranch_scc1 4f\n"
+        "global_load_b128 v[178:181], v[186:187], off offset:512\n"
+        "global_load_b128 v[182:185], v[186:187], off offset:528\n"
+        "s_waitcnt vmcnt(0)\n"
+        FAF_WMMA_4X4_ROW_AB(8, 178, 137, 1)
+        "s_cmp_lt_i32 s45, 3\n"
+        "s_cbranch_scc1 4f\n"
+        "global_load_b128 v[170:173], v[186:187], off offset:1024\n"
+        "global_load_b128 v[174:177], v[186:187], off offset:1040\n"
+        "s_waitcnt vmcnt(0)\n"
+        FAF_WMMA_4X4_ROW_AB(8, 170, 137, 2)
+        "4:\n"
         : "=&{v[8:15]}"(acc[0][0]),    "=&{v[16:23]}"(acc[0][1]),   "=&{v[24:31]}"(acc[0][2]),   "=&{v[32:39]}"(acc[0][3]),
           "=&{v[40:47]}"(acc[1][0]),   "=&{v[48:55]}"(acc[1][1]),   "=&{v[56:63]}"(acc[1][2]),   "=&{v[64:71]}"(acc[1][3]),
           "=&{v[72:79]}"(acc[2][0]),   "=&{v[80:87]}"(acc[2][1]),   "=&{v[88:95]}"(acc[2][2]),   "=&{v[96:103]}"(acc[2][3]),
@@ -189,9 +210,9 @@ __device__ inline void wmma_f16_4x4_packed_kloop_3bank(const uint16_t *ap, const
           "v"((uint32_t)bp64), "v"((uint32_t)(bp64 >> 32)),
           "s"((uint32_t)a_step_bytes), "s"((uint32_t)(a_step_bytes >> 32)),
           "s"((uint32_t)b_step_bytes), "s"((uint32_t)(b_step_bytes >> 32)),
-          "s"((int)K16)
+          "s"((int)K16), "s"((int)live_r)
         : "memory", "vcc", "cc",
-          "s40", "s41", "s42", "s43", "s44",
+          "s40", "s41", "s42", "s43", "s44", "s45",
           "v137","v138","v139","v140","v141","v142","v143","v144",
           "v145","v146","v147","v148","v149","v150","v151","v152",
           "v153","v154","v155","v156","v157","v158","v159","v160",

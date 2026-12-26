@@ -919,7 +919,22 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
     __shared__ float smem[8];
     __shared__ float smem2[8];
     const int64_t t = static_cast<int64_t>(blockIdx.x);
-    if (t >= T_len) return;
+    const int64_t R_pad = PackOut ? ((T_len + 15) & ~int64_t(15)) : T_len;
+    if (t >= T_len) {
+        if constexpr (PackOut) {
+            if (t < R_pad) {
+                const int wid = threadIdx.x >> 5;
+                const int lane = threadIdx.x & 31;
+                const int64_t n_blk = D >> 7;
+                for (int64_t b = wid; b < n_blk; b += 8) {
+                    const int64_t d_base = (b << 7) + (lane << 2);
+                    const int64_t kb = d_base >> 4;
+                    *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * R_pad + t) * 16 + (d_base & 15)) = 0ULL;
+                }
+            }
+        }
+        return;
+    }
 
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1027,7 +1042,7 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
             (static_cast<uint64_t>(fwht_f32_to_f16(v3 * kInvSqrt128)) << 48);
         if constexpr (PackOut) {
             const int64_t kb = d_base >> 4;
-            *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * T_len + t) * 16 + (d_base & 15)) = packed;
+            *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * R_pad + t) * 16 + (d_base & 15)) = packed;
         } else {
             *reinterpret_cast<uint64_t *>(out_rot_f16 + t * D + d_base) = packed;
         }
@@ -1044,20 +1059,21 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16(
     const bool dual = (read_logit2 != nullptr && norm_w2 != nullptr && out_act2 != nullptr);
     const bool fast_ok = (act == Act::BF16 && S >= 1 && S <= 4 && (D % 128) == 0 && D <= 4096);
     if (fast_ok) {
-        const bool do_pack = pack_out && ((T & 15) == 0);
+        const bool do_pack = pack_out;
+        const dim3 grid(static_cast<unsigned>(do_pack ? ((T + 15) & ~int64_t(15)) : T));
         auto launch = [&](auto kmax_c, auto pack_c) {
             constexpr int kMaxK = decltype(kmax_c)::value;
             constexpr bool kPack = decltype(pack_c)::value;
             if (dual) {
                 hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<true, kMaxK, kPack>),
-                                   dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams),
+                                   grid, dim3(256), 0, stream, static_cast<uint16_t *>(streams),
                                    static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
                                    write_logit, retention_logit, max_forget, read_logit, norm_w, su,
                                    static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, read_logit2, norm_w2,
                                    static_cast<uint16_t *>(out_act2));
             } else {
                 hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, kMaxK, kPack>),
-                                   dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams),
+                                   grid, dim3(256), 0, stream, static_cast<uint16_t *>(streams),
                                    static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
                                    write_logit, retention_logit, max_forget, read_logit, norm_w, su,
                                    static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, nullptr, nullptr,
