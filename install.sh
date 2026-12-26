@@ -335,6 +335,7 @@ root() {
     if (( EUID == 0 )); then "$@"; else sudo -- "$@"; fi
 }
 
+active=$model
 # Only a full installation may change packages, profiles or permissions.
 if (( !download_only )); then
 command -v systemctl >/dev/null || die "systemctl is required"
@@ -379,7 +380,6 @@ esac
 # Seed before filesystem setup. An ACL failure must not turn a fresh install
 # into a manual fallback import on retry.
 # Never create or replace files as root inside the service-writable state tree.
-active=$model
 if [[ $active == none ]]; then active=qwen3.8-flash-next; fi
 root runuser -u faf-webui -g faf -- bash -seu -- "$active" "$upgrade" "$webui" <<'PROFILES'
 cd /var/lib/faf/profiles
@@ -469,10 +469,6 @@ fi
 
 selected=no
 if [[ $model != none ]]; then
-    # Check before a long transfer can expire the caller's sudo credentials.
-    if (( !download_only )) && root runuser -u faf-webui -g faf -- grep -Fxsq -- "$model" /var/lib/faf/profiles/.active; then
-        selected=yes
-    fi
     bundle "$model" "$qwen4_file"
     echo "Downloading $model into $models/$dir"
     printf 'To resume without changing the installed release, rerun this installer with\n  --download-only --model %s --models-dir %q\n' "$model" "$models"
@@ -556,45 +552,73 @@ while read -r file size hash; do
 done <<< "$2"
 DOWNLOAD
 fi
+if [[ $model != none || ( $webui == yes && $upgrade == no ) ]]; then
+    # The profile can change during a long transfer. Never prompt again if sudo expired.
+    check=()
+    if (( EUID != 0 )); then check=(sudo -n --); fi
+    selected=$("${check[@]}" runuser -u faf-webui -g faf -- /bin/bash -seu -- "$active" 2>/dev/null <<'ACTIVE'
+cd /var/lib/faf/profiles
+[[ -f .active && ! -L .active && -r .active ]] || exit 1
+if [[ $(<.active) != "$1" ]]; then echo no; exit 0; fi
+for file in .active.conf "$1.conf"; do
+    [[ -f $file && ! -L $file ]] || exit 1
+done
+if cmp -s "$1.conf" .active.conf; then echo yes
+elif [[ $? == 1 ]]; then echo changed
+else exit 1
+fi
+ACTIVE
+    ) || selected=unknown
+fi
 
+guide=https://github.com/Cheblan/faf/blob/main/docs/INSTALL.md
 if (( download_only )); then
     echo "Verified $model in $models/$dir. Services and profiles are unchanged."
-    exit 0
+else
+    echo "Installed faf $version. Services see $models at /models."
 fi
-echo "Installed faf $version. Services see $models at /models."
-guide=https://github.com/Cheblan/faf/blob/main/docs/INSTALL.md
 if [[ $model == none ]]; then
     echo "No model downloaded. To add Qwen4, rerun with --version $version --model qwen4-35b-a3b."
     if [[ $webui == yes ]]; then echo 'In Web UI builds with downloads, open Models > Download weights.'; fi
+    if [[ $selected != yes ]]; then echo 'Check the active profile before starting the supervisor.'; fi
     echo "$guide#add-a-model-later"
-elif [[ $selected == no ]]; then
-    echo "Downloaded $model without changing the active profile."
-    if [[ $webui == yes ]]; then
-        echo "Choose $model under Models in the Web UI."
-    else
-        echo "Switch to $model before starting the engine. See 'Switch profiles without the Web UI'."
+elif [[ $selected != yes ]]; then
+    case "$selected" in
+        changed) echo "The saved $model profile differs from .active.conf. Starting the service would use the old settings." ;;
+        no) echo "A different profile is selected. Switch to $model before starting the engine." ;;
+        *) echo "Could not verify which profile the service will load. Check it before starting." ;;
+    esac
+    if [[ $webui == yes || $download_only == 1 ]]; then
+        echo "In a running Web UI, choose $model in Models and start, switch or restart the engine."
     fi
+    echo "To apply $model from a terminal, see 'Switch profiles without the Web UI'."
     echo "$guide#add-a-model-later"
+elif (( download_only )); then
+    echo "The active copy matches $model. Check /health if the engine is running, or follow the startup instructions."
+    echo "$guide#first-request"
 fi
+if (( download_only )); then exit 0; fi
 if [[ $runtime_ok == no ]]; then
     echo "Resolve the library warnings before starting the engine. See $guide#troubleshooting"
 fi
 if [[ $webui == yes ]]; then
     echo 'The Web UI has no password. Anyone who can reach it can control faf.'
 fi
+start_server=no
+if [[ $runtime_ok == yes && $selected == yes ]]; then start_server=yes; fi
 if [[ $webui == yes ]] && grep -Eq '^ReadWritePaths=.* /run/faf( |$)' /usr/lib/systemd/system/faf-webui.service; then
     # Older units require the supervisor's RuntimeDirectory at startup.
     echo 'This Web UI build needs the supervisor. Starting both can load the active profile.'
-    echo "  ${admin}systemctl start faf-server.service faf-webui.service"
+    if [[ $start_server == yes ]]; then echo "  ${admin}systemctl start faf-server.service faf-webui.service"; fi
 elif [[ $webui == yes ]]; then
-    echo 'The Web UI can run before the engine is ready. Start the supervisor to control the engine.'
+    echo 'The Web UI can run on its own. Engine controls need the supervisor.'
     echo "  ${admin}systemctl start faf-webui.service"
-    if [[ $runtime_ok == yes ]]; then echo "  ${admin}systemctl start faf-server.service"; fi
-elif [[ $runtime_ok == yes && $selected == yes ]]; then
+    if [[ $start_server == yes ]]; then echo "  ${admin}systemctl start faf-server.service"; fi
+elif [[ $start_server == yes ]]; then
     echo 'Start the supervisor to load the active profile.'
     echo "  ${admin}systemctl start faf-server.service"
 fi
-if [[ $webui == yes || ( $runtime_ok == yes && $selected == yes ) ]]; then
+if [[ $webui == yes || $start_server == yes ]]; then
     echo 'After startup, use your saved addresses or these defaults. Replace strix with the server address.'
     tunnel='ssh -N -o ExitOnForwardFailure=yes'
     if [[ $webui == yes ]]; then
@@ -602,7 +626,7 @@ if [[ $webui == yes || ( $runtime_ok == yes && $selected == yes ) ]]; then
         echo '  Web UI on a trusted LAN   http://strix:5380/'
         tunnel+=' -L 127.0.0.1:5380:127.0.0.1:5380'
     fi
-    if [[ $runtime_ok == yes ]]; then
+    if [[ $start_server == yes && $model != none ]]; then
         echo '  API on this computer      http://127.0.0.1:5300/v1'
         echo '  API on a trusted LAN      http://strix:5300/v1'
         echo '  curl -sS --fail-with-body http://127.0.0.1:5300/health'

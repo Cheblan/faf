@@ -31,6 +31,7 @@ case "${0##*/}" in
         echo "$3" >> "$TMPDIR/urls"
         cat "$TMPDIR/release/${3##*/}" > "$2" ;;
     sudo)
+        if [ "$1" = -n ]; then [ ! -e "$TMPDIR/expired" ]; shift; fi
         [ "$1" = -- ]
         shift
         case "$1" in apt|dnf|pacman|runuser|bash) exec "$@" ;; *) exit 74 ;; esac ;;
@@ -38,7 +39,7 @@ case "${0##*/}" in
         [ "$1 $2 $3 $4 $5" = "-u faf-webui -g faf --" ]
         shift 5
         case "$1" in
-            /bin/bash) [ "$*" = "/bin/bash -seu" ]; exec "$@" ;;
+            /bin/bash) [ "$2" = -seu ]; exec "$@" ;;
             bash) [ "$2 $3" = "-seu --" ]; printf '%s\n' "$PWD" "$4" "$5" > "$TMPDIR/download" ;;
             *) exit 74 ;;
         esac ;;
@@ -58,7 +59,7 @@ class InstallTest(unittest.TestCase):
         self.dropin = self.root / "50-faf-install.conf"
         self.script = INSTALLER.read_text().replace(
             "/etc/systemd/system/faf-server.service.d/50-faf-install.conf", str(self.dropin))
-        self.saved = self.root / "saved.conf"
+        self.saved = self.root / "qwen4-35b-a3b.conf"
         self.template = self.root / "template.conf"
         self.script = self.script.replace("/var/lib/faf/profiles/qwen4-35b-a3b.conf", str(self.saved))
         self.script = self.script.replace("/etc/faf/faf-server.qwen4-35b-a3b.conf", str(self.template))
@@ -137,15 +138,15 @@ class InstallTest(unittest.TestCase):
     def test_start_instructions(self):
         unit = self.root / "faf-webui.service"
         (self.bin / "grep").symlink_to(shutil.which("grep"))
-        summary = self.script.split("\nDOWNLOAD\nfi\n", 1)[1].replace(
+        summary = self.script[self.script.index("guide=https://"):].replace(
             "/usr/lib/systemd/system/faf-webui.service", str(unit))
 
-        def instructions(webui, selected, admin="sudo ", runtime="yes"):
+        def instructions(webui, selected, admin="sudo ", runtime="yes", model="qwen4-35b-a3b", upgrade="yes"):
             return subprocess.run(
                 [shutil.which("bash"), "-eu", "-c", "{\n" + summary],
                 env={"PATH": str(self.bin), "webui": webui, "selected": selected, "admin": admin,
-                     "version": "2.3.0", "models": "/models", "model": "qwen4-35b-a3b",
-                     "runtime_ok": runtime, "upgrade": "yes", "download_only": "0"},
+                     "version": "2.3.0", "models": "/models", "model": model,
+                     "runtime_ok": runtime, "upgrade": upgrade, "download_only": "0"},
                 capture_output=True, text=True, check=True,
             ).stdout
 
@@ -158,8 +159,14 @@ class InstallTest(unittest.TestCase):
         self.assertNotIn("5380", headless)
         self.assertNotIn("sudo", instructions("no", "yes", ""))
         unit.write_text("ReadWritePaths=/var/lib/faf/profiles /run/faf\n")
-        self.assertIn("systemctl start faf-server.service faf-webui.service", instructions("yes", "no"))
+        self.assertIn("systemctl start faf-server.service faf-webui.service", instructions("yes", "yes"))
+        self.assertIn("systemctl start faf-server.service faf-webui.service",
+                      instructions("yes", "yes", model="none", upgrade="no"))
+        for state in ("changed", "unknown", "no"):
+            self.assertNotIn("systemctl start faf-server", instructions("yes", state))
         unit.write_text("ReadWritePaths=/var/lib/faf/profiles\n")
+        self.assertNotIn("systemctl start faf-server", instructions("yes", "changed"))
+        self.assertNotIn("systemctl start faf-server", instructions("yes", "no", model="none"))
         panel = instructions("yes", "yes")
         self.assertLess(panel.index("no password"), panel.index("systemctl start faf-webui.service"))
         for port, suffix in ((5380, "/"), (5300, "/v1")):
@@ -445,6 +452,8 @@ exec sleep 15
         (self.bin / "systemctl").unlink()
         (self.bin / "runuser").symlink_to(self.stub)
         (self.bin / "bash").symlink_to(shutil.which("bash"))
+        (self.bin / "cmp").symlink_to(shutil.which("cmp"))
+        self.script = self.script.replace("cd /var/lib/faf/profiles", 'cd "$TMPDIR"')
         self.engine.symlink_to(self.stub)
         model = "qwen4-35b-a3b"
         for path, weights in (("/models", "weights_speedy.faf"), ("/srv/fast disk", "weights.faf"),
@@ -455,8 +464,12 @@ exec sleep 15
                 mount += f'BindPaths="{path}":/models\n'
                 flags += ["--models-dir", path]
             self.dropin.write_text(mount)
-            profile = f"weights = /models/Qwen4-35B-A3B-faf/{weights}\n"
+            profile = f"weights = /models/Qwen4-35B-A3B-faf/{weights}\napi-key = example-secret\n"
             self.saved.write_text(profile)
+            active = "qwen3.8-flash-next" if weights == "weights.faf" else model
+            copy = profile.replace("weights_near_native.faf", "weights_speedy.faf")
+            (self.root / ".active").write_text(active + "\n")
+            (self.root / ".active.conf").write_text(copy)
             directory, *pins = self.bundle(model, weights)
             target = self.root / path[1:] / directory
             target.mkdir(parents=True)
@@ -469,11 +482,29 @@ exec sleep 15
             self.assertIn(f"--download-only --model {model} --models-dir " + path.replace(" ", "\\ "), result.stdout)
             self.assertNotIn("systemctl", result.stdout)
             self.assertNotIn("AMD driver", result.stderr)
+            self.assertNotIn("example-secret", result.stdout + result.stderr)
+            if active != model:
+                self.assertIn("Switch to " + model, result.stdout)
+            elif copy != profile:
+                self.assertIn("differs from .active.conf", result.stdout)
+                self.assertIn("Switch profiles without the Web UI", result.stdout)
+            else:
+                self.assertIn("active copy matches " + model, result.stdout)
+                self.assertIn("#first-request", result.stdout)
+            self.assertEqual((self.root / ".active").read_text(), active + "\n")
+            self.assertEqual((self.root / ".active.conf").read_text(), copy)
             self.assertEqual(transfer.read_text().splitlines(), [str(target), *pins])
             transfer.unlink()
             self.assertFalse((self.root / "urls").exists())
             self.assertEqual(self.dropin.read_text(), mount)
             self.assertEqual(self.saved.read_text(), profile)
+        if os.geteuid() == 0:
+            (self.bin / "cmp").unlink()
+        else:
+            (self.root / "expired").touch()
+        result = self.install(*flags, manager=None, expected=0)
+        self.assertIn("Could not verify which profile", result.stdout)
+        self.assertNotIn("example-secret", result.stdout + result.stderr)
 
     def test_download_only_requires_existing_layout(self):
         flags = ["--download-only", "--dry-run", "--model", "mistral5-nano"]
