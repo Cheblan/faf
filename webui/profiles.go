@@ -109,13 +109,13 @@ func newApp(dir, checker, docs, static, seed, modelsDir string, rt engineRuntime
 		}
 	}
 	a := &app{dir: dir, checker: checker, docs: docs, static: static, seed: seed, modelsDir: modelsDir, rt: rt}
-	if err := a.downloads.init(); err != nil {
+	if err := a.initDownloads(); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	if len(a.names()) == 0 {
+	if seed != "" && len(a.names()) == 0 {
 		for source, target := range seeds {
 			data, err := a.templateData(source)
 			if errors.Is(err, fs.ErrNotExist) {
@@ -588,6 +588,17 @@ func (a *app) summaryWithEnv(name string, env runtimeEnvInfo) (profileSummary, e
 		Missing: []string{}, Slots: lookup(own, "total-slots"), Capacity: lookup(own, "slot-capacity"),
 		TotalCapacity: lookup(own, "total-capacity"), Port: port}
 	checks := s.modelFiles(effective, own)
+	// The server selects the default model ID from the weights, after parsing the config.
+	if _, explicit := own["model-id"]; !explicit {
+		switch s.Arch {
+		case "qwen4moe":
+			s.ModelID = optional("qwen4-35b-a3b")
+		case "mistral5":
+			s.ModelID = optional("mistral-5-nano")
+		case "qwen4exp":
+			s.ModelID = optional("qwen3.8-flash-next")
+		}
+	}
 	if issue := a.checksumIssue(checks); issue != nil {
 		s.PathIssues = append(s.PathIssues, *issue)
 	}

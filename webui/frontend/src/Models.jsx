@@ -3,6 +3,7 @@ import BoltRounded from '@mui/icons-material/BoltRounded';
 import CheckRounded from '@mui/icons-material/CheckRounded';
 import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import DeleteOutlineRounded from '@mui/icons-material/DeleteOutlineRounded';
+import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import PlayArrowRounded from '@mui/icons-material/PlayArrowRounded';
 import SwapHorizRounded from '@mui/icons-material/SwapHorizRounded';
 import TuneRounded from '@mui/icons-material/TuneRounded';
@@ -29,8 +30,17 @@ import { api, count, gib, profileProblem, profileUrl } from './util.js';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+function copyName(source, profiles) {
+  const taken = new Set(profiles.map((p) => p.name));
+  for (let n = 1; ; n++) {
+    const suffix = n === 1 ? '-copy' : `-copy-${n}`;
+    const candidate = source.slice(0, 64 - suffix.length) + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
 function DuplicateDialog({ source, profiles, onClose, onDone }) {
-  const [name, setName] = useState(`${source}-copy`.slice(0, 64));
+  const [name, setName] = useState(() => copyName(source, profiles));
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
 
@@ -95,14 +105,15 @@ function IconAction({ label, icon: Icon, disabled, onClick }) {
   );
 }
 
-function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDuplicate, onDelete }) {
+function ProfileRow({ profile, engine, offline, pending, download, onAction, onEdit, onDuplicate, onDelete }) {
   const active = engine.profile === profile.name;
   const up = ['running', 'starting', 'stopping'].includes(engine.status) || (engine.status === 'failed' && engine.exit_code == null);
   const serving = active && up;
   const problem = profileProblem(profile, engine);
   const broken = Boolean(problem);
   const blocked = offline || Boolean(pending) || ['stopping', 'missing', 'unavailable'].includes(engine.status);
-  const Lead = broken ? WarningRounded : serving ? BoltRounded : ViewInArOutlined;
+  const hint = broken && !serving && download?.hint;
+  const Lead = hint ? DownloadRounded : broken ? WarningRounded : serving ? BoltRounded : ViewInArOutlined;
   const title = profile.model_id || profile.name;
   const state = serving ? ({ running: 'Serving', starting: 'Loading', stopping: 'Stopping' }[engine.status] ?? 'Failed') : null;
 
@@ -145,8 +156,8 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
             display: 'grid',
             placeItems: 'center',
             borderRadius: '12px',
-            bgcolor: broken ? 'md.errorContainer' : serving ? 'md.primary' : 'md.surfaceContainerHighest',
-            color: broken ? 'md.onErrorContainer' : serving ? 'md.onPrimary' : 'md.onSurfaceVariant',
+            bgcolor: hint ? 'md.secondaryContainer' : broken ? 'md.errorContainer' : serving ? 'md.primary' : 'md.surfaceContainerHighest',
+            color: hint ? 'md.onSecondaryContainer' : broken ? 'md.onErrorContainer' : serving ? 'md.onPrimary' : 'md.onSurfaceVariant',
           }}
         >
           <Lead />
@@ -161,7 +172,7 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
             {active && (!state || state === 'Failed') && (
               <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, typography: 'overline' }}>
                 <CheckRounded sx={{ fontSize: 16 }} />
-                Active
+                Selected
               </Box>
             )}
           </Box>
@@ -184,8 +195,8 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
             <bdi>{profile.weights || 'default weights path'}</bdi>
           </Typography>
           {broken && (
-            <Typography sx={{ color: 'md.error', fontWeight: 600, mt: 0.5, overflowWrap: 'anywhere' }}>
-              {problem}
+            <Typography sx={{ color: hint ? 'md.onSurface' : 'md.error', fontWeight: 600, mt: 0.5, overflowWrap: 'anywhere' }}>
+              {hint || download?.warning || problem}
             </Typography>
           )}
         </Box>
@@ -204,6 +215,10 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
               <Typography variant="button" sx={{ px: 1.5 }}>
                 {state}
               </Typography>
+            ) : broken && download ? (
+              <Button variant="tonal" size="small" onClick={download.open} aria-label={`${download.label} for ${profile.name}`}>
+                {download.label}
+              </Button>
             ) : (
               <Button
                 variant="tonal"
@@ -231,9 +246,10 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
 }
 
 function NewProfileDialog({ profiles, template, onClose, onDone }) {
-  const [name, setName] = useState(profiles.some((p) => p.name === template) ? `${template}-copy` : template);
+  const [name, setName] = useState(() => profiles.some((p) => p.name === template) ? copyName(template, profiles) : template);
   const [source, setSource] = useState('blank');
-  const [templates, setTemplates] = useState(null);
+  const [loaded, setTemplates] = useState(null);
+  const templates = loaded ?? [];
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
 
@@ -252,7 +268,7 @@ function NewProfileDialog({ profiles, template, onClose, onDone }) {
   }, [template]);
 
   const taken = profiles.some((p) => p.name === name);
-  const loadingTemplate = Boolean(template && !templates);
+  const loadingTemplate = Boolean(template && !loaded);
   const problem = !name
     ? 'Enter a profile name.'
     : taken
@@ -261,7 +277,7 @@ function NewProfileDialog({ profiles, template, onClose, onDone }) {
 
   async function submit(event) {
     event.preventDefault();
-    if (problem || loadingTemplate) return;
+    if (busy || problem || loadingTemplate) return;
     setBusy(true);
     try {
       let body = { name, blank: true };
@@ -299,13 +315,13 @@ function NewProfileDialog({ profiles, template, onClose, onDone }) {
           fullWidth
           label="Start from"
           disabled={loadingTemplate}
-          helperText={template && templates && !templates.includes(template) ? 'Template unavailable. Select the downloaded files in Settings.' : undefined}
+          helperText={template && loaded && !templates.includes(template) ? 'Template unavailable. Select the downloaded files in Settings.' : undefined}
           value={source}
           onChange={(e) => setSource(e.target.value)}
         >
           <MenuItem value="blank">Blank profile</MenuItem>
-          {templates?.length > 0 && <ListSubheader>Default templates</ListSubheader>}
-          {templates?.map((t) => (
+          {templates.length > 0 && <ListSubheader>Default templates</ListSubheader>}
+          {templates.map((t) => (
             <MenuItem key={`template:${t}`} value={`template:${t}`}>
               Default: {t}
             </MenuItem>
@@ -330,7 +346,7 @@ function NewProfileDialog({ profiles, template, onClose, onDone }) {
   );
 }
 
-export default function Models({ data, scanDirs, offline, pending, ask, notify, refresh, onAction, onEdit, downloadsOpen, setDownloadsOpen }) {
+export default function Models({ data, scanDirs, offline, pending, ask, notify, refresh, onAction, onEdit, downloads }) {
   const [source, setSource] = useState(null);
   const [creating, setCreating] = useState(null);
 
@@ -358,16 +374,13 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
           Profiles
         </Typography>
         <Downloads
-          open={downloadsOpen}
-          setOpen={setDownloadsOpen}
+          downloads={downloads}
           engine={data?.engine}
           pending={pending}
           onStart={(name) => onAction('start', name)}
           profiles={data?.profiles ?? []}
           scanDirs={scanDirs}
           disabled={offline || !data}
-          refresh={refresh}
-          notify={notify}
           onEdit={onEdit}
           onCreate={setCreating}
         />
@@ -403,6 +416,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
             <ProfileRow
               key={profile.name}
               profile={profile}
+              download={downloads.forProfile(profile)}
               engine={data.engine}
               offline={offline}
               pending={pending}

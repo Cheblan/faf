@@ -243,4 +243,13 @@ func TestReadFafArchAndMistral5Summary(t *testing.T) {
 	if sqw.Arch != "qwen4moe" || !slices.Equal(sqw.Missing, []string{"ngram"}) {
 		t.Fatalf("qwen4moe summary = %+v, want arch=qwen4moe missing=[ngram]", sqw)
 	}
+	if sm5.ModelID == nil || *sm5.ModelID != "mistral-5-nano" || sqw.ModelID == nil || *sqw.ModelID != "qwen4-35b-a3b" {
+		t.Fatalf("model IDs should follow the weights: %+v, %+v", sm5, sqw)
+	}
+	must(t, os.WriteFile(filepath.Join(profDir, "alias.conf"), []byte("weights = "+qw+"\nmodel-id = local\n"), 0o644))
+	alias, err := a.summary("alias")
+	must(t, err)
+	if alias.ModelID == nil || *alias.ModelID != "local" {
+		t.Fatalf("explicit ID lost: %+v", alias)
+	}
 }

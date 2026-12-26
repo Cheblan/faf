@@ -5,17 +5,31 @@ text, validated by the engine's own option table), start / stop / restart, and s
 
 ## Download weights
 
-Select **Choose a model** during setup or **Models → Download weights**. Check the source, destination,
-remaining download and available space. The dialog flags permission and space problems before transfer.
-Press **Download** to begin. You can hide the dialog or close the browser. **Cancel download** keeps
-partial files for **Resume**, even across Web UI restarts.
+On first launch, select **Choose a model** to preview a download or **Next** to find files already
+on the server. Later, use **Models → Download weights**. If a profile is missing files from a known
+bundle, its **Download** or **Resume** button opens that bundle directly.
+On an empty installation, setup suggests the first bundle that fits, normally Qwen4. If files
+already exist, setup offers to resume an incomplete download or verify a complete bundle first.
+
+Check the source, destination, remaining download and available disk space. **Download** in the
+dialog starts the transfer. The percentage on **Models** stays visible while you use other pages.
+You can close the browser. **Cancel download** keeps partial files for **Resume**, even across
+Web UI restarts.
+
+To browse the [FAF collection](https://huggingface.co/collections/Cheblan/faf-quantizations),
+open **Hugging Face collections** and choose **Load collection**. You can paste another public
+collection link from `huggingface.co` or `hf.co`. Only this action contacts the Hub to list models.
+The browser sends no credentials. Each model links to its repository. **Select** opens the
+download preview only for exact matches in the bundled catalog. Other repositories may require
+different files or engine support. You can still use the catalog if the collection is unavailable.
 
 Use **Verify files** to check a complete local bundle without network requests or file changes.
 The server remembers successful checks until it restarts or detects a change in file identity,
 size or modification time. **Verify files again** rereads the contents.
 After a successful download or check, **Start** is available if the engine is stopped and exactly one
-matching profile is ready. You can also open the profile or create one from a template. Downloads
-never start or switch the engine automatically.
+matching profile is ready. If several profiles use the same weights, choose one in **Models**.
+If none matches, choose **New profile** to start from the template. Downloads never start or switch
+the engine automatically.
 
 On a fresh install, the supervisor waits for a manual start if the profile points to a missing
 absolute weights path. The control socket stays available while you download the model.
@@ -29,9 +43,16 @@ a time, checks free space and verifies each file before making it visible. Exist
 never replaced. Move a conflicting file aside before retrying. The target filesystem must
 support hard links.
 
+At startup the Web UI checks the saved `qwen4-35b-a3b` profile, then the seed if the profile
+is absent. In the stock Qwen4 folder, `weights.faf` selects Classic (2.3.0) and
+`weights_near_native.faf` selects Near-Native (Q8). The default is Speedy (`weights_speedy.faf`).
+Use a v6-compatible engine for the two newer packs. Restart the Web UI after changing paths.
+
 The destination is the server's `--models-dir` (default `/models`). **Settings → Scan folders**
 controls discovery only. New profiles use this directory for their stock model and cache paths.
 Older profiles keep their original paths.
+With the installer or Compose, the panel sees `/models` inside the service. On the host the
+same files live under the directory you selected at installation or mounted into the container.
 
 - **Standalone** — create the directory first. The web UI needs write access and the engine needs
   read access. Pass the same absolute path to `--models-dir`.

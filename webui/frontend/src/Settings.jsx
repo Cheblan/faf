@@ -706,6 +706,7 @@ const HIDDEN_BY_ARCH = {
 
 function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
   const startProblem = profileProblem(profile, engine);
+  const pathIssues = profile.path_issues;
   const [doc, setDoc] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [view, setView] = useState('form');
@@ -877,7 +878,7 @@ function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schem
         weightsPath={changes.weights ?? doc?.values?.weights}
         cacheDir={changes['prompt-cache-dir'] ?? doc?.values?.['prompt-cache-dir']}
         promptCache={changes['prompt-cache'] ?? doc?.values?.['prompt-cache']}
-        issues={profile.path_issues || []}
+        issues={pathIssues || []}
         onOpenHelp={onOpenPermissions}
         onSwitchRamCache={switchPromptCacheToRam}
         switchingRam={switchingRam}

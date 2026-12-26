@@ -88,6 +88,58 @@ func TestDownloadCatalogMatchesProfiles(t *testing.T) {
 	}
 }
 
+func TestQwen4CatalogVariant(t *testing.T) {
+	const id = "qwen4-35b-a3b"
+	const bundle = "Qwen4-35B-A3B-faf"
+	root := filepath.Join(t.TempDir(), "my models")
+	classic := filepath.Join(root, bundle, "weights.faf")
+	speedy := filepath.Join(root, bundle, "weights_speedy.faf")
+	for _, tc := range []struct {
+		name, profile, seed, want string
+	}{
+		{"no template", "", "", "Speedy"},
+		{"old template", "", "weights.faf", "Classic"},
+		{"new template", "", "weights_speedy.faf", "Speedy"},
+		{"saved classic", classic, "weights_speedy.faf", "Classic"},
+		{"saved speedy", speedy, "weights.faf", "Speedy"},
+		{"saved Q8", filepath.Join(root, bundle, "weights_near_native.faf"), "weights_speedy.faf", "Near-Native"},
+		{"custom path", "/other/" + bundle + "/weights.faf", "weights.faf", "Speedy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, seed := t.TempDir(), ""
+			// A copy with the same weights must neither select the pack nor trigger reseeding.
+			must(t, os.WriteFile(filepath.Join(dir, "copy.conf"), []byte("weights = "+classic), 0o600))
+			if tc.profile != "" {
+				must(t, os.WriteFile(filepath.Join(dir, id+".conf"), []byte("weights = "+tc.profile+" # saved"), 0o600))
+			}
+			if tc.seed != "" {
+				seed = t.TempDir()
+				must(t, os.WriteFile(filepath.Join(seed, "faf-server."+id+".conf"), []byte("weights = /models/"+bundle+"/"+tc.seed), 0o600))
+			}
+			a, err := newApp(dir, checker, "", "", seed, root, newPodman("unused", "faf"))
+			must(t, err)
+			status := a.downloadStatus()
+			m := status["models"].([]modelBundle)[0]
+			file, rev, size := "weights_speedy.faf", "f4165523ae8d32c5574f354b3ae9ffc6a749c7a8", int64(47713126693)
+			switch tc.want {
+			case "Classic":
+				file, rev, size = "weights.faf", "6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286", 47504062757
+			case "Near-Native":
+				file, size = "weights_near_native.faf", 60413331749
+			}
+			if m.ID != id || m.Name != "Qwen4 35B A3B · "+tc.want || m.Revision != rev || len(m.Files) != 6 ||
+				m.Files[5].Name != file || m.Size != size || m.Remaining != size {
+				t.Fatal(m)
+			}
+			body, err := json.Marshal(status)
+			must(t, err)
+			if strings.Contains(string(body), `"alternatives"`) {
+				t.Fatal("unexpected alternate catalog in download response")
+			}
+		})
+	}
+}
+
 type testTransport func(*http.Request) (*http.Response, error)
 
 func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

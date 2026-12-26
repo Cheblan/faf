@@ -1,6 +1,7 @@
 import ArticleRounded from '@mui/icons-material/ArticleRounded';
 import CheckCircleRounded from '@mui/icons-material/CheckCircleRounded';
 import CloudOffRounded from '@mui/icons-material/CloudOffRounded';
+import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import ErrorRounded from '@mui/icons-material/ErrorRounded';
 import HourglassTopRounded from '@mui/icons-material/HourglassTopRounded';
 import LinkOffRounded from '@mui/icons-material/LinkOffRounded';
@@ -68,7 +69,8 @@ function Pill({ icon: Icon, iconColor, children, sx }) {
   );
 }
 
-export default function EngineSummary({ engine, profiles, selectedProfile, offline, pending, lastLine, compact, page, onAction, onLogs }) {
+export default function EngineSummary(props) {
+  const { engine, profiles, selectedProfile, offline, pending, lastLine, compact, page, onAction, onLogs } = props;
   if (!engine) return <Skeleton variant="rounded" height={compact ? 72 : 188} />;
 
   const status = offline ? 'offline' : engine.status;
@@ -81,8 +83,9 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
         ? [`${rtLabel} unavailable`, LinkOffRounded, 'errorContainer', 'onErrorContainer', 'error']
         : (STATES[status] ?? STATES.stopped);
   const [label, Icon, background, color, accent] = stateEntry;
-  // When stopped on Settings, preview and start the profile being viewed rather than the last active one.
-  const targetName = status === 'stopped' && page === 'settings' && selectedProfile ? selectedProfile : undefined;
+  const targetName = status === 'stopped'
+    ? (page === 'settings' && selectedProfile ? selectedProfile : props.suggestedProfile)
+    : undefined;
   const shownName = targetName ?? engine.profile;
   const profile = profiles.find((p) => p.name === shownName);
   const loading = status === 'starting' || status === 'stopping';
@@ -101,7 +104,9 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
     compact && timing,
   ].filter(Boolean);
   // What Start or Restart would load cannot start without these.
-  const problem = profileProblem(shownName ? profile : profiles[0], engine);
+  const target = shownName ? profile : profiles[0];
+  const problem = profileProblem(target, engine);
+  const download = problem && !containerUp && props.downloadFor(target);
 
   const button = (action, text, ButtonIcon, variant) => (
     <Button
@@ -138,6 +143,12 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
       if (status !== 'starting' && status !== 'stopping') {
         actions.push(button('restart', 'Restart', RestartAltRounded, 'contained'));
       }
+    } else if (download) {
+      actions.push(
+        <Button key="download" size={size} variant="contained" startIcon={<DownloadRounded />} onClick={download.open}>
+          {download.label}
+        </Button>,
+      );
     } else {
       actions.push(button('start', 'Start', PlayArrowRounded, 'contained'));
     }
@@ -204,7 +215,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
       </Box>
 
       {problem && !guidance && !offline && !loading && (
-        <Typography sx={{ mt: 1, fontWeight: 600, overflowWrap: 'anywhere' }}>{problem}</Typography>
+        <Typography sx={{ mt: 1, fontWeight: 600, overflowWrap: 'anywhere' }}>{download?.hint || download?.warning || problem}</Typography>
       )}
 
       {loading && (

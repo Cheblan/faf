@@ -22,7 +22,7 @@ import { useEffect, useState } from 'react';
 import { mono } from './theme.jsx';
 import { api } from './util.js';
 
-const STEPS = ['System', 'Model folders', 'Summary'];
+const STEPS = ['Start', 'Model folders', 'Summary'];
 
 function statusChip(entry) {
   if (!entry.exists) return { label: 'Not found', color: 'error' };
@@ -42,17 +42,17 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
   useEffect(() => {
     if (open) {
       setStep(initialStep);
-      setError(null);
-      setNewDir('');
     }
   }, [open, initialStep]);
 
   useEffect(() => {
     if (open) {
+      setError(null);
+      setNewDir('');
       setListenHost(config?.listen_host || config?.active_listen_host || '');
       setListenPort(String(config?.listen_port || config?.active_listen_port || 5380));
     }
-  }, [open, config]);
+  }, [open, initialStep, config]);
 
   const scanDirs = config?.scan_dirs ?? [];
   const statuses = config?.scan_dir_status ?? scanDirs.map((path) => ({ path, exists: false, readable: false, models: 0 }));
@@ -108,12 +108,22 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
     saveConfig({ scan_dirs: scanDirs.filter((d) => d !== target) });
   }
 
+  async function chooseModel() {
+    if (await saveConfig({ setup_done: true })) {
+      onClose();
+      onChooseModel();
+    }
+  }
+
   const readyProfiles = profiles.filter((p) => p.weights_ok && !p.missing?.length && !p.path_issues?.length);
   const weightsCount = paths?.weights?.length ?? 0;
   const incomplete = profiles.some((p) =>
     p.weights_ok && (p.missing?.length || p.path_issues?.some((issue) => issue.status === 'checksum_mismatch')),
   );
-  const needsModel = step === 2 && !readyProfiles.length && (!weightsCount || incomplete);
+  const missingFiles = !readyProfiles.length && (!weightsCount || incomplete);
+  const needsModel = step === 2 && missingFiles;
+  const needsProfile = step === 2 && !readyProfiles.length && !missingFiles;
+  const shortcut = firstRun && missingFiles;
   const ngramCount = paths?.ngram?.length ?? 0;
   const tokenizerCount = paths?.tokenizer?.length ?? 0;
   const loraCount = Math.max(0, (paths?.['lm-head-lora']?.length ?? 1) - 1);
@@ -148,9 +158,19 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
 
         {step === 0 && (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+            {shortcut && (
+              <>
+                <Typography variant="body2">
+                  Choose a model to see the download size and where the files will go. Nothing downloads until you confirm.
+                </Typography>
+                <Button variant="contained" startIcon={<DownloadRounded />} loading={busy} onClick={chooseModel}>
+                  Choose a model
+                </Button>
+              </>
+            )}
             <Typography variant="body2" color="md.onSurfaceVariant">
-              Configure which directories the Web UI scans for model weights, tokenizers, n-gram tables, and LoRA adapters.
-              CLI users can continue editing <Box component="span" sx={{ fontFamily: mono }}>.conf</Box> files directly at any time.
+              {shortcut ? 'Already have model files? Use Next to add their folders.'
+                : 'Add folders to find models on this server. You can change the search folders later in Settings.'}
             </Typography>
             <Box sx={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
               <Typography variant="body2" color="md.onSurfaceVariant">Runtime</Typography>
@@ -270,8 +290,10 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
         {step === 2 && (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-              {needsModel ? <DownloadRounded color="primary" /> : <CheckCircleOutlineRounded color="success" />}
-              <Typography variant="subtitle1">{needsModel ? (incomplete ? 'Check model files' : 'Get your first model') : 'Setup summary'}</Typography>
+              {needsModel ? <DownloadRounded color="primary" /> : needsProfile ? <FolderOutlined color="primary" /> : <CheckCircleOutlineRounded color="success" />}
+              <Typography variant="subtitle1">
+                {needsModel ? (incomplete ? 'Check model files' : 'Get your first model') : needsProfile ? 'Set up a profile' : 'Setup summary'}
+              </Typography>
             </Box>
             <Box sx={{ p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer', display: 'flex', flexDirection: 'column', gap: 0.75 }}>
               <Typography variant="body2">
@@ -284,6 +306,8 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
             <Typography variant="body2" color="md.onSurfaceVariant">
               {needsModel
                 ? 'Choose a model to check local files and see how much you need to download. You can also do this later in Models.'
+                : needsProfile
+                ? 'Found local weights. In Models, edit a profile or choose New profile. Select your weights and tokenizer in Settings.'
                 : 'You can reopen this setup anytime using the Repeat setup button in the sidebar or in Settings.'}
             </Typography>
           </Box>
@@ -310,13 +334,14 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
             Next
           </Button>
         ) : needsModel ? (
-          <Button variant="contained" loading={busy} onClick={async () => {
-            if (await saveConfig({ setup_done: true })) {
-              onClose();
-              onChooseModel();
-            }
-          }}>
+          <Button variant="contained" loading={busy} onClick={chooseModel}>
             Choose a model
+          </Button>
+        ) : needsProfile ? (
+          <Button variant="contained" loading={busy} onClick={async () => {
+            if (await saveConfig({ setup_done: true }, true)) location.hash = 'models';
+          }}>
+            Open Models
           </Button>
         ) : (
           <Button variant="contained" loading={busy} onClick={() => saveConfig({ setup_done: true, scan_dirs: scanDirs }, true)}>

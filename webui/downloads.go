@@ -66,14 +66,37 @@ type downloadManager struct {
 	cancel context.CancelFunc
 }
 
-func (d *downloadManager) init() error {
-	if err := json.Unmarshal(catalogJSON, &d.models); err != nil {
+func (a *app) initDownloads() error {
+	var catalog []struct {
+		modelBundle
+		Alternatives []struct {
+			Name, Revision string
+			File           modelFile
+		}
+	}
+	if err := json.Unmarshal(catalogJSON, &catalog); err != nil {
 		return err
 	}
-	for i, m := range d.models {
-		for _, f := range m.Files {
-			d.models[i].Size += f.Size
+	d := &a.downloads
+	d.models = make([]modelBundle, len(catalog))
+	for i, entry := range catalog {
+		m := entry.modelBundle
+		// Pin the pack at startup. A saved 2.3.0 profile wins over a newer seed.
+		// The profile can only select an exact stock path, never supply a download target.
+		if len(entry.Alternatives) > 0 {
+			weights := a.catalogWeights(m.ID)
+			for _, pack := range entry.Alternatives {
+				if weights == filepath.Join(a.defaultScanDirs()[0], m.Dir, pack.File.Name) {
+					m.Name, m.Revision = pack.Name, pack.Revision
+					m.Files[len(m.Files)-1] = pack.File
+					break
+				}
+			}
 		}
+		for _, f := range m.Files {
+			m.Size += f.Size
+		}
+		d.models[i] = m
 	}
 	d.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req.URL.Scheme != "https" || len(via) >= 10 {
@@ -82,6 +105,21 @@ func (d *downloadManager) init() error {
 		return nil
 	}
 	return nil
+}
+
+func (a *app) catalogWeights(id string) string {
+	path := filepath.Join(a.dir, id+".conf")
+	info, err := os.Lstat(path)
+	var data []byte
+	if err == nil && info.Mode().IsRegular() {
+		data, err = os.ReadFile(path)
+	} else if errors.Is(err, fs.ErrNotExist) && a.seed != "" {
+		data, err = a.templateData("faf-server." + id + ".conf")
+	}
+	if err != nil {
+		return ""
+	}
+	return parseConf(string(data), nil)["weights"]
 }
 
 func (a *app) downloadStatus() map[string]any {

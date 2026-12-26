@@ -1,9 +1,9 @@
 [
   {
     "id": "qwen4-35b-a3b",
-    "name": "Qwen4 35B A3B",
+    "name": "Qwen4 35B A3B · Speedy",
     "repo": "Cheblan/Qwen4-35B-A3B-faf",
-    "revision": "6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286",
+    "revision": "f4165523ae8d32c5574f354b3ae9ffc6a749c7a8",
     "dir": "Qwen4-35B-A3B-faf",
     "files": [
       {"name": "tokenizer.json", "size": 9833554, "sha256": "64ce3b95e018b1e8ee87580a4f8ac3c37cecc71d05923582b94a80ce0e1821eb"},
@@ -11,7 +11,19 @@
       {"name": "preprocessor_config.json", "size": 476, "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"},
       {"name": "vision.faf", "size": 893612032, "sha256": "e2aecf287b7abfe2cc6525b1acef25536dffe02182396b5535845814a28df2b6"},
       {"name": "ngram.table", "size": 20800470016, "sha256": "6e854b21ef0c8b8fa2a8fb34e0a78380a80b7998593d54303d8bd04eb0da72c6"},
-      {"name": "weights.faf", "size": 25800142848, "sha256": "4244a09d68f5556fe970ddedf2dc5cb124d8c58db4f1ce358152ac6d781732f1"}
+      {"name": "weights_speedy.faf", "size": 26009206784, "sha256": "d97147b592f46fd8c704a39964bd35872cb2b5e0bd9690b234cc7952eb9b1089"}
+    ],
+    "alternatives": [
+      {
+        "name": "Qwen4 35B A3B · Classic",
+        "revision": "6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286",
+        "file": {"name": "weights.faf", "size": 25800142848, "sha256": "4244a09d68f5556fe970ddedf2dc5cb124d8c58db4f1ce358152ac6d781732f1"}
+      },
+      {
+        "name": "Qwen4 35B A3B · Near-Native",
+        "revision": "f4165523ae8d32c5574f354b3ae9ffc6a749c7a8",
+        "file": {"name": "weights_near_native.faf", "size": 38709411840, "sha256": "9226194af96a7bec7672b8a4c44aaa9fd09249d461165090ee502cedd6839842"}
+      }
     ]
   },
   {
