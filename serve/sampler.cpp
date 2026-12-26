@@ -3,9 +3,11 @@
 #include "common/check.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 
 namespace faf {
@@ -898,6 +900,36 @@ int32_t Sampler::sample_large_k(const float *logits, int64_t k, float *out_margi
     return draw_from_candidates(k);
 }
 
+// Unpartitioned full rows arrive in id order. Stable byte passes therefore keep the lower id
+// first on ties. For descending finite floats, keep negative bits and flip positive magnitude
+// bits. Both signs of zero must have the same key.
+static void sort_nucleus(std::vector<std::pair<float, int32_t>> &c) {
+    static_assert(std::numeric_limits<float>::is_iec559);
+    auto key = [](float v) {
+        const uint32_t bits = v == 0.0f ? 0u : std::bit_cast<uint32_t>(v);
+        return bits >> 31 ? bits : bits ^ 0x7fffffffu;
+    };
+    uint32_t count[4][256]{};
+    for (const auto &a : c) {
+        const uint32_t k = key(a.first);
+        for (int i = 0; i < 4; ++i) ++count[i][(uint8_t)(k >> (8 * i))];
+    }
+    std::vector<std::pair<float, int32_t>> tmp(c.size());
+    for (int i = 0; i < 4; ++i) {
+        auto digit = [=](float v) { return (uint8_t)(key(v) >> (8 * i)); };
+        auto &offset = count[i];
+        if (offset[digit(c[0].first)] == c.size()) continue;
+        uint32_t start = 0;
+        for (uint32_t &n : offset) {
+            const uint32_t size = n;
+            n = start;
+            start += size;
+        }
+        for (const auto &a : c) tmp[offset[digit(a.first)]++] = a;
+        c.swap(tmp);
+    }
+}
+
 // The truncated distribution over a full row: the tokens that can carry probability (min_p cuts below min_p x the top
 // exactly; otherwise everything within kTailNats of the top), the best top_k of them, then min-p, then the top-p
 // prefix - the order draw_from_candidates applies them in. Only the steps that need it sort: top_k off with top_p 1
@@ -906,9 +938,14 @@ Sampler::TruncDist Sampler::trunc_dist_row(const float *x, float *out_margin) co
     const int64_t n = n_valid_;
     const double T = p_.temperature;
     FAF_CHECK(x != nullptr && T > 0, "Sampler::trunc_dist_row: temperature ", T, ", expected > 0");
-    const Top2 t = top2(x, n);
+    Top2 t = top2(x, n);
+    if (out_margin) {
+        *out_margin = (n > 1) ? (t.best_v - t.second_v) : std::numeric_limits<float>::infinity();
+        // sample() historically wrote the margin before building the distribution, even into the row itself.
+        const std::less<const float *> less;
+        if (!less(out_margin, x) && less(out_margin, x + n)) t = top2(x, n);
+    }
     const float top = t.best_v;
-    if (out_margin) *out_margin = (n > 1) ? (top - t.second_v) : std::numeric_limits<float>::infinity();
     FAF_CHECK(!t.nan, "Sampler::sample: NaN logit(s) in the row of ", n);
     FAF_CHECK(std::isfinite(top), "Sampler::sample: top logit is ", top);
     // A logit prefilter with a margin; min_p is then checked on the probability itself, as the candidate path does.
@@ -946,6 +983,8 @@ Sampler::TruncDist Sampler::trunc_dist_row(const float *x, float *out_margin) co
     if (p_.top_k > 0 && (size_t)p_.top_k < c.size()) {
         std::partial_sort(c.begin(), c.begin() + p_.top_k, c.end(), better);
         c.resize((size_t)p_.top_k);
+    } else if (p_.top_k == 0 && p_.top_p < 1 && n <= INT32_MAX && c.size() >= 2048) {
+        if (!std::is_sorted(c.begin(), c.end(), better)) sort_nucleus(c);
     } else if (p_.top_k > 0 || p_.top_p < 1) {
         std::sort(c.begin(), c.end(), better);
     }

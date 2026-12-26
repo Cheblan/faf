@@ -1010,6 +1010,33 @@ int main() {
         FAF_CHECK(p.id == std::vector<int32_t>({0, 129}), "full row rounded the tail cutoff");
         std::printf("%-28s ok\n", "top-k block ties and tail");
     }
+    // 16f. With top-k off, nucleus sorting preserves id order on ties and compares all float bits.
+    for (int32_t n : {2047, 2048, 2049, 4099}) {
+        const float tiny = std::numeric_limits<float>::denorm_min();
+        const float values[] = {-0.0f, -tiny, 0.0f, tiny, -0.5f, 0.5f, std::nextafter(0.5f, 1.0f)};
+        std::vector<float> x(n);
+        for (int32_t i = 0; i < n; ++i) x[(size_t)i] = values[i % std::size(values)];
+        const auto full = LogitRows::from_full(x, n);
+        for (double min_p : {0.0, 0.005}) {
+            SamplingParams sp{1.0, 0, 0.95, 17};
+            sp.min_p = min_p;
+            Sampler s(sp, n);
+            const Dist ref = oracle_full(x, 1.0, 0, 0.95, min_p);
+            Sampler::TruncDist p, q{{0}, {1.0}};
+            (void)s.verify_leviathan(full, 0, 0, q, &p);
+            FAF_CHECK(p.id == ref.id && p.p == ref.p, "nucleus sort mismatch at n=", n, ", min_p=", min_p);
+            sp.top_p = 1.0;
+            (void)Sampler(sp, n).verify_leviathan(full, 0, 0, q, &p);
+            FAF_CHECK(p.id == ids_from(n, 0), "unfiltered row changed id order");
+        }
+    }
+    // 16g. A margin written into the full row changes the logits before sampling.
+    for (int k : {0, 2}) {
+        std::vector<float> x{0, -100};
+        Sampler s({1.0, k, 0.95, 17}, 2);
+        const int32_t id = s.sample(x, &x[1]);
+        FAF_CHECK(id == 1 && x[1] == 100, "sample ignored an overlapping margin at k=", k);
+    }
     // 17. Sampler::compute_logprob exactness + penalties interaction.
     {
         SamplingParams sp;
