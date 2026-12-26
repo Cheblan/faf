@@ -33,7 +33,15 @@ case "${0##*/}" in
     sudo)
         [ "$1" = -- ]
         shift
-        case "$1" in apt|dnf|pacman) exec "$@" ;; *) exit 74 ;; esac ;;
+        case "$1" in apt|dnf|pacman|runuser|bash) exec "$@" ;; *) exit 74 ;; esac ;;
+    runuser)
+        [ "$1 $2 $3 $4 $5" = "-u faf-webui -g faf --" ]
+        shift 5
+        case "$1" in
+            /bin/bash) [ "$*" = "/bin/bash -seu" ]; exec "$@" ;;
+            bash) [ "$2 $3" = "-seu --" ]; printf '%s\n' "$PWD" "$4" "$5" > "$TMPDIR/download" ;;
+            *) exit 74 ;;
+        esac ;;
     apt|dnf|pacman)
         printf '%s\n' "${0##*/}" "$@" > "$TMPDIR/command"
         exit 73 ;; # Stop before system configuration.
@@ -46,12 +54,19 @@ class InstallTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.dropin = self.root / "50-faf-install.conf"
         self.script = INSTALLER.read_text().replace(
             "/etc/systemd/system/faf-server.service.d/50-faf-install.conf", str(self.dropin))
+        self.saved = self.root / "saved.conf"
+        self.template = self.root / "template.conf"
+        self.script = self.script.replace("/var/lib/faf/profiles/qwen4-35b-a3b.conf", str(self.saved))
+        self.script = self.script.replace("/etc/faf/faf-server.qwen4-35b-a3b.conf", str(self.template))
         # Installed models on the test host must not change the transfer estimate.
         self.script = self.script.replace("local target=$models/$dir", "local target=$TMPDIR$models/$dir")
+        self.engine = self.root / "faf-server"
+        self.script = self.script.replace("/usr/bin/faf-server", str(self.engine))
+        self.script = self.script.replace('bash "$models/$dir"', 'bash "$TMPDIR$models/$dir"')
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for name in ("awk", "cat", "sed", "sha256sum"):
@@ -75,14 +90,16 @@ class InstallTest(unittest.TestCase):
                     print(hashlib.sha256(name.encode()).hexdigest(), name, sep="  ", file=sums)
 
     def install(self, *args, manager="apt", expected=1, free=128 << 30):
-        (self.bin / manager).symlink_to(self.stub)
+        if manager:
+            (self.bin / manager).symlink_to(self.stub)
         result = subprocess.run(
             [shutil.which("bash"), "-s", "--", *args], input=self.script,
             cwd=self.root, env={"PATH": str(self.bin), "TMPDIR": str(self.root), "FREE_BYTES": str(free),
                                 "LC_ALL": "C"},
             text=True, capture_output=True, start_new_session=True, timeout=10,
         )
-        (self.bin / manager).unlink()
+        if manager:
+            (self.bin / manager).unlink()
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         if expected != 73:
             self.assertFalse((self.root / "command").exists())
@@ -123,24 +140,34 @@ class InstallTest(unittest.TestCase):
         summary = self.script.split("\nDOWNLOAD\nfi\n", 1)[1].replace(
             "/usr/lib/systemd/system/faf-webui.service", str(unit))
 
-        def instructions(webui, selected, admin="sudo "):
+        def instructions(webui, selected, admin="sudo ", runtime="yes"):
             return subprocess.run(
                 [shutil.which("bash"), "-eu", "-c", "{\n" + summary],
                 env={"PATH": str(self.bin), "webui": webui, "selected": selected, "admin": admin,
                      "version": "2.3.0", "models": "/models", "model": "qwen4-35b-a3b",
-                     "runtime_ok": "yes", "upgrade": "yes"},
+                     "runtime_ok": runtime, "upgrade": "yes", "download_only": "0"},
                 capture_output=True, text=True, check=True,
             ).stdout
 
         other = instructions("no", "no")
         self.assertIn("Switch to qwen4-35b-a3b", other)
         self.assertNotIn("systemctl start", other)
-        self.assertIn("systemctl start faf-server.service", instructions("no", "yes"))
+        headless = instructions("no", "yes")
+        self.assertIn("systemctl start faf-server.service", headless)
+        self.assertIn("http://strix:5300/v1", headless)
+        self.assertNotIn("5380", headless)
         self.assertNotIn("sudo", instructions("no", "yes", ""))
         unit.write_text("ReadWritePaths=/var/lib/faf/profiles /run/faf\n")
         self.assertIn("systemctl start faf-server.service faf-webui.service", instructions("yes", "no"))
         unit.write_text("ReadWritePaths=/var/lib/faf/profiles\n")
-        self.assertIn("systemctl start faf-webui.service", instructions("yes", "yes"))
+        panel = instructions("yes", "yes")
+        self.assertLess(panel.index("no password"), panel.index("systemctl start faf-webui.service"))
+        for port, suffix in ((5380, "/"), (5300, "/v1")):
+            for host in ("127.0.0.1", "strix"):
+                self.assertIn(f"http://{host}:{port}{suffix}", panel)
+            self.assertIn(f"-L 127.0.0.1:{port}:127.0.0.1:{port}", panel)
+        self.assertIn("ssh -N -o ExitOnForwardFailure=yes", panel)
+        self.assertNotIn("5300", instructions("yes", "no", runtime="no"))
 
     def test_manual_install_then_headless_then_panel(self):
         profiles = self.root / "profiles"
@@ -151,44 +178,139 @@ class InstallTest(unittest.TestCase):
         (self.release / "faf-server.conf").write_text(fallback)
         (self.release / "faf-server.qwen4-35b-a3b.conf").write_text("host = 0.0.0.0\n")
 
-        def seed(webui):
-            subprocess.run([shutil.which("bash"), "-euc", body, "bash", "qwen4-35b-a3b", "yes", webui],
-                           cwd=profiles, env={"PATH": str(self.bin), "HOME": str(self.root)}, check=True)
+        def seed(webui, upgrade="yes", directory=profiles):
+            subprocess.run([shutil.which("bash"), "-euc", body, "bash", "qwen4-35b-a3b", upgrade, webui],
+                           cwd=directory, env={"PATH": str(self.bin), "HOME": str(self.root)}, check=True)
 
+        fresh = self.root / "fresh"
+        fresh.mkdir()
+        seed("yes", "no", fresh)
+        self.assertEqual((fresh / ".active.conf").read_text(), "host = 0.0.0.0\n")
+        self.assertFalse((fresh / ".webui.json").exists())
         seed("no")
         stock = profiles / "qwen4-35b-a3b.conf"
-        self.assertEqual(stock.read_text(), "host = 127.0.0.1\n")
+        self.assertEqual(stock.read_text(), "host = 0.0.0.0\n")
         self.assertFalse((profiles / ".active.conf").exists())
-        stock.write_text("port = 5321\n")
+        self.assertFalse((profiles / ".webui.json").exists())
+        saved = "host = 127.0.0.1\nport = 5321\n"
+        stock.write_text(saved)
+        panel = '{"listen_host":"127.0.0.1","listen_port":5387,"scan_dirs":["/models/local"]}'
+        (profiles / ".webui.json").write_text(panel)
+        seed("yes")
         seed("yes")
         self.assertEqual((profiles / ".active.conf").read_text(), fallback)
         self.assertEqual((profiles / ".active").read_text().strip(), "imported")
-        self.assertEqual(stock.read_text(), "port = 5321\n")
+        self.assertEqual(stock.read_text(), saved)
+        self.assertEqual((profiles / ".webui.json").read_text(), panel)
+
+    def bundle(self, model, weights=""):
+        script = self.script.split("\nversion=latest\n", 1)[0] + '''
+bundle "$1" "$2"
+printf '%s\\n' "$dir" "$source" "$files"
+}
+'''
+        return subprocess.run([shutil.which("bash"), "-s", "--", model, weights],
+                              input=script, text=True, capture_output=True, check=True).stdout.splitlines()
 
     def test_bundles(self):
         root = INSTALLER.parent
-        script = INSTALLER.read_text()
         catalog = root / "webui/models.json"
         for profile in (root / "deploy").glob("faf-server.*.conf"):
             model = profile.name[len("faf-server."):-len(".conf")]
-            self.install("--dry-run", "--model", model, expected=0)
+            self.template.write_text(profile.read_text())
+            result = self.install("--dry-run", "--model", model, expected=0)
+            weights = next(Path(line.split("=", 1)[1].strip()).name for line in profile.read_text().splitlines()
+                           if line.startswith("weights ="))
+            if model == "qwen4-35b-a3b":
+                self.assertIn(f"Estimated for {weights}.", result.stdout)
+            directory, _, *rows = self.bundle(model, weights)
+            names = [row.split()[0] for row in rows]
             for line in profile.read_text().splitlines():
                 if line.startswith(("weights =", "tokenizer =", "ngram =")):
                     path = Path(line.split("=", 1)[1].strip())
-                    self.assertIn(f"dir={path.parent.name}\n", script)
-                    self.assertIn(path.name + " ", script)
+                    self.assertEqual(directory, path.parent.name)
+                    self.assertIn(path.name, names)
             if model.startswith("qwen"):
-                block = script.rsplit(f" {model})\n", 1)[1].split(" ;;", 1)[0]
-                for name in ("config.json", "preprocessor_config.json"):
-                    self.assertIn(f"\n{name} ", block)
+                self.assertTrue({"config.json", "preprocessor_config.json"}.issubset(names))
         # The piped installer must carry its own copy of the pins.
         if catalog.exists():
             for model in json.loads(catalog.read_text()):
-                block = script.rsplit(f" {model['id']})\n", 1)[1].split(" ;;", 1)[0]
-                self.assertIn("dir=" + model["dir"] + "\n", block)
-                self.assertIn(f"/{model['repo']}/resolve/{model['revision']}\n", block)
-                rows = "\n".join(f"{f['name']} {f['size']} {f['sha256']}" for f in model["files"])
-                self.assertIn(f"files='{rows}'", block)
+                packs = [(model["revision"], model["files"])]
+                for pack in model.get("alternatives", []):
+                    packs.append((pack["revision"], [*model["files"][:-1], pack["file"]]))
+                for revision, files in packs:
+                    source = f"https://huggingface.co/{model['repo']}/resolve/{revision}"
+                    rows = [f"{f['name']} {f['size']} {f['sha256']}" for f in files]
+                    self.assertEqual(self.bundle(model["id"], files[-1]["name"]), [model["dir"], source, *rows])
+
+    def test_qwen4_packs(self):
+        model = "qwen4-35b-a3b"
+        _, speedy_url, *speedy = self.bundle(model)
+        _, old_url, *old = self.bundle(model, "weights.faf")
+        _, near_url, *near = self.bundle(model, "weights_near_native.faf")
+        self.assertTrue(speedy_url.endswith("/f4165523ae8d32c5574f354b3ae9ffc6a749c7a8"))
+        self.assertTrue(old_url.endswith("/6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286"))
+        self.assertEqual(len(speedy), 6)
+        self.assertEqual(speedy[:-1], old[:-1])
+        self.assertEqual(speedy[:-1], near[:-1])
+        self.assertEqual(speedy_url, near_url)
+        self.assertTrue(speedy[-1].startswith("weights_speedy.faf 26009206784 "))
+        self.assertTrue(old[-1].startswith("weights.faf 25800142848 "))
+        self.assertTrue(near[-1].startswith("weights_near_native.faf 38709411840 "))
+        flags = ["--dry-run", "--model", model]
+        self.assertIn("44.44 GiB to download", self.install(*flags, expected=0).stdout)
+        self.assertIn("44.24 GiB to download", self.install(*flags, "--version", "2.3.0", expected=0).stdout)
+        self.template.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_near_native.faf\n")
+        self.assertIn("56.26 GiB to download", self.install(*flags, expected=0).stdout)
+        self.assertIn("not enough space", self.install(*flags, free=50 << 30).stderr)
+        self.template.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_speedy.faf\n")
+        saved = self.template.read_text() + "  weights = /models/Qwen4-35B-A3B-faf/weights.faf  # classic\n"
+        self.saved.write_text(saved)
+        self.assertIn("44.24 GiB to download", self.install(*flags, expected=0).stdout)
+        self.assertEqual(self.saved.read_text(), saved)
+        self.assertFalse((self.root / "urls").exists())
+
+    def test_latest_only_classic_fits(self):
+        free = int(44.3 * (1 << 30))
+        flags = ["--model", "qwen4-35b-a3b"]
+        result = self.install("--dry-run", *flags, free=free, expected=0)
+        self.assertIn("weights_speedy.faf does not fit", result.stdout)
+        self.assertIn("44.24 GiB to download", result.stdout)
+        self.assertFalse((self.root / "urls").exists())
+        self.assertFalse((self.root / "models").exists())
+        self.install("--yes", *flags, free=free, expected=73)
+
+    def installed_qwen4(self):
+        # Simulate the service account seeing a profile hidden during preflight.
+        self.script = self.script.split("\nversion=latest\n", 1)[0] + '''
+root() {
+    [[ "$*" == "runuser -u faf-webui -g faf -- /bin/bash -seu" ]] || exit 74
+    shift 6
+    "$@"
+}
+model=qwen4-35b-a3b
+models=/models
+qwen4_file=weights.faf
+confirm_qwen4
+echo "$qwen4_file"
+}
+'''
+
+    def test_installed_qwen4(self):
+        self.installed_qwen4()
+        self.template.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_speedy.faf\n")
+        self.assertIn("44.44 GiB to download", self.install(expected=0).stdout)
+        self.assertIn("not enough space", self.install(free=int(44.3 * (1 << 30))).stderr)
+        self.saved.write_text("weights = /models/Qwen4-35B-A3B-faf/weights.faf\n")
+        self.assertEqual(self.install(expected=0).stdout.strip(), "weights.faf")
+        self.saved.write_text("weights = /private/weights.faf\n")
+        self.assertIn("check the Qwen4 profile", self.install().stderr)
+        self.saved.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_near_native.faf.bak\n")
+        self.assertIn("check the Qwen4 profile", self.install().stderr)
+        self.saved.unlink()
+        self.saved.symlink_to(self.template)
+        self.assertIn("check the Qwen4 profile", self.install().stderr)
+        self.assertFalse((self.root / "urls").exists())
 
     def test_missing_or_duplicate_checksum(self):
         lines = self.manifest.read_text().splitlines(keepends=True)
@@ -217,13 +339,45 @@ class InstallTest(unittest.TestCase):
         (self.bin / "stat").symlink_to(shutil.which("stat"))
         target = self.root / "models/Qwen4-35B-A3B-faf"
         target.mkdir(parents=True)
-        digest = next(line.split()[2] for line in self.script.splitlines() if line.startswith("weights.faf "))
-        part = target / f".weights.faf.{digest[:12]}.part"
-        with part.open("wb") as f:
-            f.truncate(4 << 30)
-        result = self.install("--dry-run", "--model", "qwen4-35b-a3b", free=41 << 30, expected=0)
-        self.assertIn("40.24 GiB to download", result.stdout)
+        for name, remaining in (("weights.faf", "40.24"), ("weights_speedy.faf", "40.44")):
+            digest = self.bundle("qwen4-35b-a3b", name)[-1].split()[2]
+            part = target / f".{name}.{digest[:12]}.part"
+            with part.open("wb") as f:
+                f.truncate(4 << 30)
+            if name == "weights_speedy.faf":
+                self.saved.write_text(f"weights = /models/Qwen4-35B-A3B-faf/{name}\n")
+            result = self.install("--dry-run", "--model", "qwen4-35b-a3b", free=41 << 30, expected=0)
+            self.assertIn(f"{remaining} GiB to download", result.stdout)
+            self.assertEqual(part.stat().st_size, 4 << 30)
+        # Classic is complete but the installed profile needs the Speedy partial.
+        classic = next(target.glob(".weights.faf.*.part")).rename(target / "weights.faf")
+        with classic.open("wb") as f:
+            f.truncate(25800142848)
+        self.installed_qwen4()
+        self.assertIn("40.44 GiB to download", self.install(free=41 << 30, expected=0).stdout)
+        self.assertIn("not enough space", self.install(free=40 << 30).stderr)
+        self.assertEqual(classic.stat().st_size, 25800142848)
         self.assertEqual(part.stat().st_size, 4 << 30)
+        self.assertFalse((self.root / "urls").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "GNU stat")
+    def test_resume_private_near_native(self):
+        (self.bin / "stat").symlink_to(shutil.which("stat"))
+        name = "weights_near_native.faf"
+        directory, *rows = self.bundle("qwen4-35b-a3b", name)
+        target = self.root / "models" / directory
+        target.mkdir(parents=True)
+        part = target / f".{name}.{rows[-1].split()[2][:12]}.part"
+        with part.open("wb") as f:
+            f.truncate(20 << 30)
+        self.engine.symlink_to(self.stub)
+        self.dropin.write_text("[Service]\n")
+        flags = ["--dry-run", "--download-only", "--model", "qwen4-35b-a3b"]
+        result = self.install(*flags, free=37 << 30, expected=0)
+        self.assertIn("36.26 GiB to download", result.stdout)
+        self.saved.write_text(f"weights = /models/{directory}/weights_speedy.faf\n")
+        self.assertIn("not enough space", self.install(*flags, free=37 << 30).stderr)
+        self.assertEqual(part.stat().st_size, 20 << 30)
         self.assertFalse((self.root / "urls").exists())
 
     @unittest.skipUnless(sys.platform == "linux", "uses the Linux downloader and flock")
@@ -284,6 +438,61 @@ exec sleep 15
                 self.assertIn("Models: /srv/fast disk/faf", result.stdout)
                 result = self.install("--dry-run", "--models-dir", "/srv/other")
                 self.assertIn("already configured", result.stderr)
+
+    def test_download_only(self):
+        # No package manager, systemctl or ACL tools. Stop at the service-user
+        # boundary and check the real destination and all six transfer pins.
+        (self.bin / "systemctl").unlink()
+        (self.bin / "runuser").symlink_to(self.stub)
+        (self.bin / "bash").symlink_to(shutil.which("bash"))
+        self.engine.symlink_to(self.stub)
+        model = "qwen4-35b-a3b"
+        for path, weights in (("/models", "weights_speedy.faf"), ("/srv/fast disk", "weights.faf"),
+                              ("/srv/near", "weights_near_native.faf")):
+            flags = ["--yes", "--download-only", "--model", model]
+            mount = "[Service]\n"
+            if path != "/models":
+                mount += f'BindPaths="{path}":/models\n'
+                flags += ["--models-dir", path]
+            self.dropin.write_text(mount)
+            profile = f"weights = /models/Qwen4-35B-A3B-faf/{weights}\n"
+            self.saved.write_text(profile)
+            directory, *pins = self.bundle(model, weights)
+            target = self.root / path[1:] / directory
+            target.mkdir(parents=True)
+            transfer = self.root / "download"
+            preview = self.install(*flags, "--dry-run", manager=None, expected=0)
+            self.assertNotIn("systemd", preview.stdout)
+            self.assertFalse(transfer.exists())
+            result = self.install(*flags, manager=None, expected=0)
+            self.assertIn("Verified " + model, result.stdout)
+            self.assertIn(f"--download-only --model {model} --models-dir " + path.replace(" ", "\\ "), result.stdout)
+            self.assertNotIn("systemctl", result.stdout)
+            self.assertNotIn("AMD driver", result.stderr)
+            self.assertEqual(transfer.read_text().splitlines(), [str(target), *pins])
+            transfer.unlink()
+            self.assertFalse((self.root / "urls").exists())
+            self.assertEqual(self.dropin.read_text(), mount)
+            self.assertEqual(self.saved.read_text(), profile)
+
+    def test_download_only_requires_existing_layout(self):
+        flags = ["--download-only", "--dry-run", "--model", "mistral5-nano"]
+        self.assertIn("requires --model", self.install("--download-only").stderr)
+        self.assertIn("requires --model", self.install(*flags, "--model", "none").stderr)
+        for option in (["--webui"], ["--no-webui"], ["--version", "2.3.0"]):
+            self.assertIn("cannot change", self.install(*flags, *option).stderr)
+        self.assertIn("existing installation", self.install(*flags).stderr)
+        self.engine.symlink_to(self.stub)
+        self.assertIn("existing installation", self.install(*flags).stderr)
+        self.dropin.write_text("[Service]\nBindPaths=/other:/models\n")
+        self.assertIn("cannot verify", self.install(*flags).stderr)
+        self.dropin.write_text('[Service]\nBindPaths="/srv/faf":/models\nBindPaths=/other:/models\n')
+        self.assertIn("cannot verify", self.install(*flags, "--models-dir", "/srv/faf").stderr)
+        self.dropin.write_text('[Service]\nBindPaths="/srv/fast disk:/models"\n')
+        self.assertIn("repeat --models-dir", self.install(*flags).stderr)
+        self.assertIn("already configured", self.install(*flags, "--models-dir", "/srv/wrong").stderr)
+        self.assertIn("missing model directory", self.install(*flags, "--models-dir", "/srv/fast disk").stderr)
+        self.assertFalse((self.root / "urls").exists())
 
     def test_no_terminal(self):
         self.assertIn("--yes", self.install().stderr)
