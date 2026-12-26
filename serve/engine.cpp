@@ -764,7 +764,8 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
     const int64_t max_shared = (P - 1) & ~runtime::kKvPageMask;
     const int64_t dn_shared = allow_shared && options_.prefix_index && best < max_shared
                                   ? sl.be->probe_shared_prefix(prompt, P - 1) : 0;
-    const int64_t dn_cache = cache_ ? cache_->best(prompt, P - 1) : 0;
+    // A shared restore can fail. Keep any cache entry that beats the local state.
+    const int64_t dn_cache = cache_ ? cache_->best(prompt, P - 1, best) : 0;
     if (look_only) return std::max({best, dn_shared, dn_cache});
     if (dn_shared > best && dn_shared >= dn_cache) {
         if (sl.be->restore_shared_prefix(prompt, dn_shared / runtime::kKvPageSize)) {

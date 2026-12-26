@@ -70,6 +70,14 @@ void test_token_prefix() {
     add(258, 257);
     hit = cache.nearest(prompt);
     FAF_CHECK(hit.common == 257 && hit.tokens == 258, "missed longer prefix");
+
+    for (int n : {255, 256})
+        FAF_CHECK(cache.put(make_tokens(n), PromptCache::Kind::System, make_state(256, 1)), "put failed");
+    FAF_CHECK(cache.best(prompt, 255) == 255 && cache.best(prompt, 256, 255) == 256, "upper bound is inclusive");
+    FAF_CHECK(cache.best(prompt, 258, 256) == 0 && cache.best(prompt, 255, 255) == 0, "a tie cannot improve the slot");
+    auto changed = prompt;
+    changed[0] = -1;
+    FAF_CHECK(cache.best(changed, 256, 255) == 0, "a longer entry must still match from token zero");
     std::printf("  [PASS] test_token_prefix\n");
 }
 
