@@ -723,9 +723,18 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
   const mode = schemaError ? 'raw' : view;
   const edits = mode === 'form' ? Object.keys(changes).length : Number(text !== null && text !== doc?.text);
   const dirty = edits > 0;
+  function permissionValue(key) {
+    if (!doc) return undefined;
+    const value = key in changes ? changes[key] : doc.values[key];
+    return value ?? schema?.groups.flatMap((g) => g.options).find((o) => o.name === key)?.default;
+  }
+  const weightsPath = permissionValue('weights');
+  const cacheDir = permissionValue('prompt-cache-dir');
+  const promptCache = permissionValue('prompt-cache');
 
-  const report = useEffectEvent((value) => onDirty(name, value));
-  useEffect(() => report(dirty), [dirty]);
+  // The toolbar opens the same permission instructions as the editor banner.
+  const report = useEffectEvent(() => onDirty(name, { dirty, weightsPath, cacheDir, promptCache }));
+  useEffect(() => report(), [dirty, weightsPath, cacheDir, promptCache]);
 
   async function load() {
     try {
@@ -784,7 +793,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
   }
 
   async function switchPromptCacheToRam() {
-    if (!doc) return;
+    if (!doc || dirty || saving || switchingRam || schemaError || offline) return;
     setSwitchingRam(true);
     setFailure(null);
     try {
@@ -793,11 +802,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
         body: { version: doc.version, set: { 'prompt-cache': 'ram' } },
       });
       setDoc(next);
-      setChanges((cur) => {
-        const { 'prompt-cache': _, ...rest } = cur;
-        return rest;
-      });
-      if (text !== null) setText(next.text);
+      setText(null);
       if (engine.profile === name && ['running', 'starting'].includes(engine.status)) setSavedSince(engine.since);
       notify(`Switched ${name} prompt-cache to ram`);
       refresh();
@@ -839,6 +844,8 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
     );
   }
 
+  // Reserve the same space in raw mode so the editor switch stays put when the toolbar wraps.
+  const searchFlex = { xs: '1 1 100%', sm: '1 1 9rem', md: '1 1 11rem' };
   const needle = query.trim().toLowerCase();
   const activeWeights = 'weights' in changes ? changes.weights : doc.values.weights;
   const activeArch = (activeWeights && paths?.weights_arch?.[activeWeights]) || '';
@@ -875,12 +882,13 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
       )}
       <PermissionsAlert
         env={env}
-        weightsPath={changes.weights ?? doc?.values?.weights}
-        cacheDir={changes['prompt-cache-dir'] ?? doc?.values?.['prompt-cache-dir']}
-        promptCache={changes['prompt-cache'] ?? doc?.values?.['prompt-cache']}
+        weightsPath={weightsPath}
+        cacheDir={cacheDir}
+        promptCache={promptCache}
         issues={pathIssues || []}
         onOpenHelp={onOpenPermissions}
-        onSwitchRamCache={switchPromptCacheToRam}
+        onSwitchRamCache={schemaError || offline ? undefined : switchPromptCacheToRam}
+        unsaved={dirty}
         switchingRam={switchingRam}
       />
 
@@ -895,7 +903,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
                 value={query}
                 onChange={setQuery}
                 sx={{
-                  flex: { xs: '1 1 100%', sm: '1 1 9rem', md: '1 1 14rem' },
+                  flex: searchFlex,
                   minWidth: 0,
                   order: { xs: 1, sm: 0 },
                   '@media (min-width: 600px) and (max-width: 679px)': {
@@ -904,14 +912,19 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
                 }}
               />
             ) : (
-              <Box sx={{ flex: '1 1 0', display: { xs: 'none', sm: 'block' } }} />
+              <Box sx={{ flex: searchFlex, display: { xs: 'none', sm: 'block' } }} />
             )}
             <ToggleButtonGroup
+              disabled={saving || switchingRam}
               exclusive
               value={mode}
               onChange={(_, next) => switchMode(next)}
               aria-label="Editor"
-              sx={{ '& .MuiToggleButton-root': { px: { xs: 'clamp(7px, 10vw - 25px, 16px)', sm: 1, md: 2 }, height: 48 } }}
+              sx={{
+                display: 'inline-grid',
+                gridTemplateColumns: 'repeat(2, 1fr)',
+                '& .MuiToggleButton-root': { px: { xs: 'clamp(7px, 10vw - 25px, 16px)', sm: 1, md: 2 }, height: 48, whiteSpace: 'nowrap' },
+              }}
             >
               <ToggleButton value="form">Form</ToggleButton>
               <ToggleButton value="raw">Raw text</ToggleButton>
@@ -925,7 +938,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
           component="textarea"
           aria-label={`${name}.conf`}
           value={text ?? doc.text}
-          readOnly={Boolean(schemaError)}
+          readOnly={Boolean(schemaError) || saving || switchingRam}
           spellCheck={false}
           onChange={(e) => {
             setText(e.target.value);
@@ -960,7 +973,14 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
               setGroup(title);
             }}
           />
-          <Box sx={{ minWidth: 0 }}>
+          <Box
+            inert={saving || switchingRam}
+            sx={{
+              minWidth: 0,
+              // Leave the focused control above the sticky actions when tabbing.
+              '& :is(input, button, [role="combobox"])': { scrollMarginBottom: failure ? 'calc(20dvh + 12rem)' : '6.5rem' },
+            }}
+          >
             {!sections.length && <Empty icon={SearchOffRounded} title="No matching options" />}
             {sections.map((section) => (
               <Box component="section" key={section.title} aria-label={section.title} sx={{ '& + &': { mt: 2 } }}>
@@ -1073,7 +1093,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
                   <Button variant="text" disabled={!dirty || saving} onClick={discard}>
                     Discard
                   </Button>
-                  <Button variant="contained" loading={saving} disabled={!dirty || offline || Boolean(schemaError)} onClick={save}>
+                  <Button variant="contained" loading={saving} disabled={!dirty || offline || switchingRam || Boolean(schemaError)} onClick={save}>
                     Save
                   </Button>
                 </>
@@ -1093,7 +1113,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
   const [group, setGroup] = useState('');
   const [query, setQuery] = useState('');
   const [visited, setVisited] = useState([]);
-  const [dirty, setDirty] = useState({});
+  const [editors, setEditors] = useState({});
   const [toolbar, setToolbar] = useState(null);
   const [permsOpen, setPermsOpen] = useState(false);
 
@@ -1120,7 +1140,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
     api('/api/paths').then(setPaths, () => {});
   }, [active, offline, pathsVersion]);
 
-  const unsaved = names.some((n) => dirty[n]);
+  const unsaved = names.some((n) => editors[n]?.dirty);
   useEffect(() => {
     if (!unsaved) return undefined;
     const warn = (e) => e.preventDefault();
@@ -1143,7 +1163,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             // The closed field shows the name alone; the menu marks active and unsaved.
             slotProps={{ select: { renderValue: (name) => name } }}
             sx={{
-              flex: { xs: '1 1 10rem', sm: '1 1 11rem', md: '0 0 248px' },
+              flex: { xs: '1 1 9rem', sm: '1 1 10rem', md: '0 0 248px' },
               minWidth: 0,
               '& .MuiOutlinedInput-root': { minHeight: 48, borderRadius: '12px' },
               '& .MuiSelect-select': { pl: 1.5, whiteSpace: 'normal', overflowWrap: 'anywhere' },
@@ -1153,7 +1173,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
               <MenuItem key={n} value={n}>
                 {n}
                 {n === data.engine.profile && ' (active)'}
-                {dirty[n] && ' (unsaved)'}
+                {editors[n]?.dirty && ' (unsaved)'}
               </MenuItem>
             ))}
           </TextField>
@@ -1164,8 +1184,9 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             display: 'flex', flexWrap: 'wrap', gap: 1, ml: { lg: 'auto' }, width: { xs: '100%', lg: 'auto' },
             '& .MuiButton-root': {
               minHeight: { xs: 44, md: 48 }, height: 'auto', py: 0.75, borderRadius: '10px',
-              flex: { xs: 1, lg: 'none' }, px: { xs: 0.75, md: 1.75 }, whiteSpace: 'normal',
+              flex: { xs: '1 0 86px', lg: 'none' }, px: { xs: 0.75, md: 1.75 }, whiteSpace: 'normal',
             },
+            '@media (max-width: 699px)': { '& .MuiButton-startIcon': { display: 'none' } },
           }}
         >
           <Button
@@ -1226,14 +1247,16 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             setQuery={setQuery}
             engine={data.engine}
             offline={offline}
-            onDirty={(n, value) => setDirty((d) => ({ ...d, [n]: value }))}
+            onDirty={(n, value) => setEditors((d) => ({ ...d, [n]: value }))}
           />
         ))}
       <PermissionsDialog
         open={permsOpen}
         onClose={() => setPermsOpen(false)}
         env={data?.env}
-        weightsPath={data?.profiles.find((p) => p.name === current)?.weights}
+        weightsPath={editors[current]?.weightsPath ?? data?.profiles.find((p) => p.name === current)?.weights}
+        cacheDir={editors[current]?.cacheDir}
+        promptCache={editors[current]?.promptCache}
         issues={data?.profiles.find((p) => p.name === current)?.path_issues}
       />
     </section>
