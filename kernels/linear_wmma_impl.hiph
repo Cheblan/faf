@@ -945,6 +945,15 @@ __global__ void __launch_bounds__(128, 2)
 #endif
     }
 
+    auto pick_acc = [&](int t) -> wmma_f32x8 {
+        switch (t) {
+            case 0: return acc[0][0]; case 1: return acc[1][0]; case 2: return acc[2][0]; case 3: return acc[3][0];
+            case 4: return acc[0][1]; case 5: return acc[1][1]; case 6: return acc[2][1]; case 7: return acc[3][1];
+            case 8: return acc[0][2]; case 9: return acc[1][2]; case 10: return acc[2][2]; case 11: return acc[3][2];
+            case 12: return acc[0][3]; case 13: return acc[1][3]; case 14: return acc[2][3]; default: return acc[3][3];
+        }
+    };
+
     if constexpr (Relu2Pack) {
         static_assert(std::is_same_v<TY, uint16_t>, "Relu2Pack requires uint16_t");
         __shared__ __attribute__((aligned(16))) uint16_t out_lds[4][16][24];
@@ -952,28 +961,28 @@ __global__ void __launch_bounds__(128, 2)
         const int col_c = lane & 15;
         const int out_r = lane >> 1;
         const int out_c = (lane & 1) * 8;
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
+#pragma unroll 1
+        for (int t = 0; t < 16; ++t) {
+            const int c = t >> 2;
+            const int r = t & 3;
             const int64_t out_kb = (nw0 >> 4) + c;
             if (nw0 + c * 16 >= N_full) break;
+            if (!FullM && m0 + r * 16 >= R_pad) continue;
+            const wmma_f32x8 cur = pick_acc(t);
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                if (!FullM && m0 + r * 16 >= R_pad) break;
-#pragma unroll
-                for (int v = 0; v < 8; ++v)
-                    out_lds[wave][wmma_c_row(v)][col_c] = wmma_relu2_bf16(acc[r][c][v], clamp_scale);
-                const int64_t gm = m0 + r * 16 + out_r;
-                if (gm < R_pad) {
-                    uint4 u_out;
-                    if (gm < M) {
-                        const uint4 u = *reinterpret_cast<const uint4 *>(&out_lds[wave][out_r][out_c]);
-                        u_out = make_uint4(wmma_bf16_pair_to_f16x2(u.x), wmma_bf16_pair_to_f16x2(u.y),
-                                           wmma_bf16_pair_to_f16x2(u.z), wmma_bf16_pair_to_f16x2(u.w));
-                    } else {
-                        u_out = make_uint4(0u, 0u, 0u, 0u);
-                    }
-                    *reinterpret_cast<uint4 *>(xp_out + (out_kb * R_pad + gm) * 16 + out_c) = u_out;
+            for (int v = 0; v < 8; ++v)
+                out_lds[wave][wmma_c_row(v)][col_c] = wmma_relu2_bf16(cur[v], clamp_scale);
+            const int64_t gm = m0 + r * 16 + out_r;
+            if (gm < R_pad) {
+                uint4 u_out;
+                if (gm < M) {
+                    const uint4 u = *reinterpret_cast<const uint4 *>(&out_lds[wave][out_r][out_c]);
+                    u_out = make_uint4(wmma_bf16_pair_to_f16x2(u.x), wmma_bf16_pair_to_f16x2(u.y),
+                                       wmma_bf16_pair_to_f16x2(u.z), wmma_bf16_pair_to_f16x2(u.w));
+                } else {
+                    u_out = make_uint4(0u, 0u, 0u, 0u);
                 }
+                *reinterpret_cast<uint4 *>(xp_out + (out_kb * R_pad + gm) * 16 + out_c) = u_out;
             }
         }
         return;
@@ -986,39 +995,39 @@ __global__ void __launch_bounds__(128, 2)
             const int col_c = lane & 15;
             const int out_r = lane >> 1;
             const int out_c = (lane & 1) * 8;
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
+#pragma unroll 1
+            for (int t = 0; t < 16; ++t) {
+                const int c = t >> 2;
+                const int r = t & 3;
                 const int64_t gn = nw0 + c * 16 + out_c;
                 if (nw0 + c * 16 >= N_full) break;
+                if (!FullM && m0 + r * 16 >= M) continue;
+                const wmma_f32x8 cur = pick_acc(t);
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    if (!FullM && m0 + r * 16 >= M) break;
-#pragma unroll
-                    for (int v = 0; v < 8; ++v)
-                        out_lds[wave][wmma_c_row(v)][col_c] = wmma_f32_to_bf16(acc[r][c][v]);
-                    const int64_t gm = m0 + r * 16 + out_r;
-                    if (gm < M && gn < N_full) {
-                        *reinterpret_cast<uint4 *>(yb + gm * N_full + gn) =
-                            *reinterpret_cast<const uint4 *>(&out_lds[wave][out_r][out_c]);
-                    }
+                for (int v = 0; v < 8; ++v)
+                    out_lds[wave][wmma_c_row(v)][col_c] = wmma_f32_to_bf16(cur[v]);
+                const int64_t gm = m0 + r * 16 + out_r;
+                if (gm < M && gn < N_full) {
+                    *reinterpret_cast<uint4 *>(yb + gm * N_full + gn) =
+                        *reinterpret_cast<const uint4 *>(&out_lds[wave][out_r][out_c]);
                 }
             }
             return;
         }
     }
     const int col = lane & 15;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
+#pragma unroll 1
+    for (int t = 0; t < 16; ++t) {
+        const int c = t >> 2;
+        const int r = t & 3;
         const int64_t nc = nw0 + c * 16 + col;
-        if (nc >= N_full) continue;
+        if (nc >= N_full) break;
+        if (!FullM && m0 + r * 16 >= M) continue;
+        const wmma_f32x8 cur = pick_acc(t);
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            if (!FullM && m0 + r * 16 >= M) break;
-#pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const int64_t m = m0 + r * 16 + wmma_c_row(v);
-                if (m < M) store(y, m * N_full + nc, acc[r][c][v]);
-            }
+        for (int v = 0; v < 8; ++v) {
+            const int64_t m = m0 + r * 16 + wmma_c_row(v);
+            if (m < M) store(y, m * N_full + nc, cur[v]);
         }
     }
 }
