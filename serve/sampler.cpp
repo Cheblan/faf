@@ -1077,15 +1077,29 @@ TokenLogprob Sampler::compute_logprob_impl(const LogitRows &l, int64_t r, int32_
         };
         std::vector<std::pair<float, int32_t>> top;
         top.reserve(m);
-        for (int64_t i = 0; i < n; ++i) {
+        // top2 ruled out NaNs and +inf. IDs arrive in increasing order, so a
+        // tie at the cutoff always loses and -inf never enters a partial list.
+        float kth = -std::numeric_limits<float>::infinity();
+        const auto add = [&](int64_t i) {
             const float v = logits[i];
-            if (!std::isfinite(v)) continue;
-            if (top.size() == m) {
-                if (!(v > top.back().first)) continue;
-                top.pop_back();
-            }
+            if (!(v > kth)) return;
+            if (top.size() == m) top.pop_back();
             const std::pair<float, int32_t> c{v, (int32_t)i};
             top.insert(std::upper_bound(top.begin(), top.end(), c, better), c);
+            if (top.size() == m) kth = top.back().first;
+        };
+        if (m == 1) {
+            top.emplace_back(max_v, t.best);
+        } else {
+            int64_t i = 0;
+            constexpr int64_t kBlock = 64;
+            for (; i + kBlock <= n; i += kBlock) {
+                int hit = 0;
+                for (int64_t j = 0; j < kBlock; ++j) hit |= logits[i + j] > kth;
+                if (hit)
+                    for (int64_t j = 0; j < kBlock; ++j) add(i + j);
+            }
+            for (; i < n; ++i) add(i);
         }
         out.top.reserve(top.size());
         for (const auto &[v, tid] : top) {

@@ -1068,6 +1068,18 @@ int main() {
                     "masked compute_logprob must skip -inf entries");
         const double psum = std::exp((double)lpm.top[0].logprob) + std::exp((double)lpm.top[1].logprob);
         FAF_CHECK(std::abs(psum - 1.0) < 1e-5, "masked compute_logprob probabilities must sum to 1.0");
+        // A masked block, ties in different blocks and a winner in the scalar tail.
+        Sampler wide(sp, 257);
+        std::vector<float> values(258, -std::numeric_limits<float>::infinity());
+        values[63] = values[64] = values[192] = 1;
+        values[256] = 2;
+        values[257] = 100;  // padding
+        const auto rows = LogitRows::from_full(std::move(values), 258);
+        const auto three = wide.compute_logprob(rows, 0, 256, 3);
+        const auto one = wide.compute_logprob(rows, 0, 256, 1);
+        FAF_CHECK(three.top.size() == 3 && three.top[0].id == 256 && three.top[1].id == 63 && three.top[2].id == 64 &&
+                    one.top.size() == 1 && one.top[0].id == 256 && one.top[0].logprob == three.logprob,
+                    "top logprobs must preserve ties, ignore padding and include the final partial block");
         std::printf("%-28s ok (lp1=%.4f)\n", "compute_logprob", lp0.logprob);
     }
     // Compare against an explicitly penalized second row. Cross a 64-logit block and leave NaNs in padding.
