@@ -1651,7 +1651,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 if (act == Act::BF16 && dm.gdp_hk == dm.gdp_hv && dm.gdp_dk == 128 && dm.gdp_dv == 64 &&
                     dm.gdp_nh == 3) {
                     const int64_t qkv_ws_floats =
-                        static_cast<int64_t>(gdp_qkv_.size() * elem_bytes_) / static_cast<int64_t>(sizeof(float));
+                        static_cast<int64_t>(gdp_qkv_.size()) / static_cast<int64_t>(sizeof(float));
                     const int64_t db_ws_floats = static_cast<int64_t>(gdp_beta_.size());
                     const int64_t max_strip = std::min<int64_t>(
                         {int64_t(256), qkv_ws_floats / (dm.gdp_hv * 704), db_ws_floats / (dm.gdp_hv * 4)});
