@@ -173,7 +173,7 @@ export default function Status({ active, data, offline }) {
     ['Queued', count(health.queued)],
     ['Live tokens', count(health.live_tokens)],
     ['Context per slot', count(health.context_length)],
-    ['Idle for', health.busy ? '—' : duration(health.idle_seconds)],
+    ['Idle for', health.busy || health.idle_seconds == null ? '—' : duration(health.idle_seconds)],
     ['Vision', health.vision?.enabled ? 'On' : 'Off'],
     ['Backend', health.backend],
   ];

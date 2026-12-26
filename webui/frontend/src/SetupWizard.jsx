@@ -37,15 +37,22 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
   const [listenPort, setListenPort] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [advanced, setAdvanced] = useState(null);
   const errorRef = useRef(null);
 
   useEffect(() => {
-    if (error) errorRef.current?.scrollIntoView({ block: 'start' });
-  }, [error]);
+    if (!open) setAdvanced(null);
+    else if (error) errorRef.current?.scrollIntoView({ block: 'start' });
+  }, [error, open]);
 
   useEffect(() => {
     if (open) {
       setStep(initialStep);
+    }
+  }, [open, initialStep]);
+
+  useEffect(() => {
+    if (open) {
       setError(null);
       setNewDir('');
       setListenHost(config?.listen_host || config?.active_listen_host || '');
@@ -81,19 +88,18 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
     return ok;
   }
 
-  function addDir() {
+  async function addDir() {
     const trimmed = newDir.trim();
-    if (!trimmed) return;
+    if (busy || !trimmed) return;
     if (!trimmed.startsWith('/')) {
       setError('Enter an absolute path starting with /');
       return;
     }
     if (scanDirs.includes(trimmed)) {
-      setNewDir('');
+      setError('This folder is already in the list.');
       return;
     }
-    setNewDir('');
-    saveConfig({ scan_dirs: [...scanDirs, trimmed] });
+    if (await saveConfig({ scan_dirs: [...scanDirs, trimmed] })) setNewDir('');
   }
 
   async function saveListen() {
@@ -153,19 +159,28 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
               Configure which directories the Web UI scans for model weights, tokenizers, n-gram tables, and LoRA adapters.
               CLI users can continue editing <Box component="span" sx={{ fontFamily: mono }}>.conf</Box> files directly at any time.
             </Typography>
-            <Box sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
-              <Typography variant="body2" color="md.onSurfaceVariant">Runtime</Typography>
-              <Typography variant="body2" sx={{ fontFamily: mono }}>{config?.runtime || 'auto'}</Typography>
-              <Typography variant="body2" color="md.onSurfaceVariant">Target</Typography>
-              <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.target || '—'}</Typography>
-              <Typography variant="body2" color="md.onSurfaceVariant">Engine</Typography>
-              <Typography variant="body2" sx={{ fontFamily: mono }}>{engine?.status || 'unknown'}</Typography>
-              <Typography variant="body2" color="md.onSurfaceVariant">Profiles dir</Typography>
-              <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.profiles_dir || '—'}</Typography>
-            </Box>
+            <Box
+              component="details"
+              sx={{ '& .MuiTextField-root': { minWidth: 0 }, overflowWrap: 'anywhere' }}
+              open={advanced ?? (!firstRun || Boolean(config?.restart_required))}
+              onToggle={(e) => setAdvanced(e.currentTarget.open)}
+            >
+              <Typography component="summary" variant="subtitle2" sx={{ display: 'list-item', cursor: 'pointer', py: 1.5 }}>
+                System and network settings
+              </Typography>
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
+                <Typography variant="body2" color="md.onSurfaceVariant">Runtime</Typography>
+                <Typography variant="body2" sx={{ fontFamily: mono }}>{config?.runtime || 'auto'}</Typography>
+                <Typography variant="body2" color="md.onSurfaceVariant">Target</Typography>
+                <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.target || '—'}</Typography>
+                <Typography variant="body2" color="md.onSurfaceVariant">Engine</Typography>
+                <Typography variant="body2" sx={{ fontFamily: mono }}>{engine?.status || 'unknown'}</Typography>
+                <Typography variant="body2" color="md.onSurfaceVariant">Profiles dir</Typography>
+                <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.profiles_dir || '—'}</Typography>
+              </Box>
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, pt: 0.5 }}>
               <Typography variant="subtitle2">Web UI listen address</Typography>
-              <Box sx={{ display: 'grid', gap: 1.5, alignItems: 'center', gridTemplateColumns: { xs: '1fr auto', sm: '1fr 110px auto' } }}>
+              <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
                 <TextField
                   size="small"
                   label="Listen address"
@@ -173,7 +188,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                   value={listenHost}
                   onChange={(e) => setListenHost(e.target.value)}
                   disabled={busy}
-                  sx={{ gridColumn: { xs: '1 / -1', sm: 'auto' }, '& .MuiOutlinedInput-root': { borderRadius: '10px', fontFamily: mono } }}
+                  sx={{ flex: '1 1 180px', '& .MuiOutlinedInput-root': { borderRadius: '10px', fontFamily: mono } }}
                 />
                 <TextField
                   size="small"
@@ -182,7 +197,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                   value={listenPort}
                   onChange={(e) => setListenPort(e.target.value)}
                   disabled={busy}
-                  sx={{ '& .MuiOutlinedInput-root': { borderRadius: '10px', fontFamily: mono } }}
+                  sx={{ width: 110, '& .MuiOutlinedInput-root': { borderRadius: '10px', fontFamily: mono } }}
                 />
                 <Button variant="tonal" disabled={busy} onClick={saveListen}>
                   Save
@@ -196,6 +211,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                   Saved listen address differs from the running process. Restart faf-webui to apply.
                 </Alert>
               )}
+            </Box>
             </Box>
           </Box>
         )}
@@ -308,7 +324,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
           </Button>
         )}
         {step < STEPS.length - 1 ? (
-          <Button variant="contained" disabled={busy} onClick={() => changeStep(step + 1)}>
+          <Button variant={step === 0 && firstRun ? 'tonal' : 'contained'} disabled={busy} onClick={() => changeStep(step + 1)}>
             Next
           </Button>
         ) : (

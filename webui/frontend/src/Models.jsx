@@ -8,6 +8,7 @@ import SwapHorizRounded from '@mui/icons-material/SwapHorizRounded';
 import TuneRounded from '@mui/icons-material/TuneRounded';
 import ViewInArOutlined from '@mui/icons-material/ViewInArOutlined';
 import WarningRounded from '@mui/icons-material/WarningRounded';
+import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Dialog from '@mui/material/Dialog';
@@ -28,8 +29,17 @@ import { api, count, gib, missingFiles, profileUrl } from './util.js';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+function copyName(source, profiles) {
+  const taken = new Set(profiles.map((p) => p.name));
+  for (let n = 1; ; n++) {
+    const suffix = n === 1 ? '-copy' : `-copy-${n}`;
+    const candidate = source.slice(0, 64 - suffix.length) + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
 function DuplicateDialog({ source, profiles, onClose, onDone }) {
-  const [name, setName] = useState(`${source}-copy`.slice(0, 64));
+  const [name, setName] = useState(() => copyName(source, profiles));
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
 
@@ -40,7 +50,7 @@ function DuplicateDialog({ source, profiles, onClose, onDone }) {
 
   async function submit(event) {
     event.preventDefault();
-    if (problem) return;
+    if (busy || problem) return;
     setBusy(true);
     try {
       await api('/api/profiles', { method: 'POST', body: { name, from: source } });
@@ -53,7 +63,7 @@ function DuplicateDialog({ source, profiles, onClose, onDone }) {
   }
 
   return (
-    <Dialog open onClose={onClose} maxWidth="xs" fullWidth slotProps={{ paper: { component: 'form', onSubmit: submit } }}>
+    <Dialog open onClose={busy ? undefined : onClose} maxWidth="xs" fullWidth slotProps={{ paper: { component: 'form', onSubmit: submit } }}>
       <DialogTitle>Duplicate {source}</DialogTitle>
       <DialogContent>
         <TextField
@@ -71,7 +81,7 @@ function DuplicateDialog({ source, profiles, onClose, onDone }) {
         />
       </DialogContent>
       <DialogActions>
-        <Button variant="text" onClick={onClose}>
+        <Button variant="text" disabled={busy} onClick={onClose}>
           Cancel
         </Button>
         <Button type="submit" variant="contained" loading={busy} disabled={Boolean(problem)}>
@@ -102,7 +112,9 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
   const blocked = offline || Boolean(pending) || ['stopping', 'missing', 'unavailable'].includes(engine.status);
   const Lead = broken ? WarningRounded : serving ? BoltRounded : ViewInArOutlined;
   const title = profile.model_id || profile.name;
-  const state = serving ? ({ running: 'Serving', starting: 'Loading', stopping: 'Stopping' }[engine.status] ?? 'Failed') : null;
+  const state = serving
+    ? ({ running: engine.stale ? 'Restart to apply' : 'Serving', starting: 'Waiting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
+    : null;
 
   const facts = [
     profile.name !== title && profile.name,
@@ -214,7 +226,7 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
               </Button>
             )}
           </Box>
-          <IconAction label={`Edit ${title} settings`} icon={TuneRounded} onClick={() => onEdit(profile.name)} />
+          <IconAction label={`Edit ${profile.name} settings`} icon={TuneRounded} onClick={() => onEdit(profile.name)} />
           <IconAction label={`Duplicate ${profile.name}`} icon={ContentCopyRounded} disabled={offline} onClick={() => onDuplicate(profile.name)} />
           <IconAction
             label={serving ? 'Stop the engine to delete its profile' : `Delete ${profile.name}`}
@@ -272,7 +284,7 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
   }
 
   return (
-    <Dialog open onClose={onClose} maxWidth="xs" fullWidth slotProps={{ paper: { component: 'form', onSubmit: submit } }}>
+    <Dialog open onClose={busy ? undefined : onClose} maxWidth="xs" fullWidth slotProps={{ paper: { component: 'form', onSubmit: submit } }}>
       <DialogTitle>New profile</DialogTitle>
       <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
         <TextField
@@ -298,13 +310,13 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
           onChange={(e) => setSource(e.target.value)}
         >
           <MenuItem value="blank">Blank profile</MenuItem>
-          {templates.length > 0 && <ListSubheader>Default templates</ListSubheader>}
+          {templates.length > 0 && <ListSubheader aria-hidden>Default templates</ListSubheader>}
           {templates.map((t) => (
             <MenuItem key={`template:${t}`} value={`template:${t}`}>
               Default: {t}
             </MenuItem>
           ))}
-          {profiles.length > 0 && <ListSubheader>Existing profiles</ListSubheader>}
+          {profiles.length > 0 && <ListSubheader aria-hidden>Existing profiles</ListSubheader>}
           {profiles.map((p) => (
             <MenuItem key={`profile:${p.name}`} value={`profile:${p.name}`}>
               Copy of {p.name}
@@ -313,7 +325,7 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
         </TextField>
       </DialogContent>
       <DialogActions>
-        <Button variant="text" onClick={onClose}>
+        <Button variant="text" disabled={busy} onClick={onClose}>
           Cancel
         </Button>
         <Button type="submit" variant="contained" loading={busy} disabled={Boolean(problem)}>
@@ -328,6 +340,8 @@ export default function Models({ data, offline, pending, ask, notify, refresh, o
   const [source, setSource] = useState(null);
   const [creating, setCreating] = useState(false);
 
+  const [notice, setNotice] = useState('');
+
   const remove = (name) =>
     ask({
       title: `Delete ${name}?`,
@@ -337,7 +351,7 @@ export default function Models({ data, offline, pending, ask, notify, refresh, o
       onConfirm: async () => {
         try {
           await api(profileUrl(name), { method: 'DELETE' });
-          notify(`Deleted ${name}`);
+          setNotice(`Deleted ${name}`);
         } catch (e) {
           notify(e.message);
         }
@@ -362,6 +376,11 @@ export default function Models({ data, offline, pending, ask, notify, refresh, o
         </Button>
       </Box>
 
+      {notice && (
+        <Alert role="status" severity="success" onClose={() => setNotice('')} sx={{ mb: 1, overflowWrap: 'anywhere' }}>
+          {notice}
+        </Alert>
+      )}
       {!data && <Skeleton variant="rounded" height={220} />}
 
       {data && !data.profiles.length && (
@@ -401,7 +420,6 @@ export default function Models({ data, offline, pending, ask, notify, refresh, o
           onClose={() => setCreating(false)}
           onDone={async (name) => {
             await refresh();
-            notify(`Created ${name}`);
             onEdit(name);
           }}
         />
@@ -414,7 +432,7 @@ export default function Models({ data, offline, pending, ask, notify, refresh, o
           onClose={() => setSource(null)}
           onDone={async (name) => {
             await refresh();
-            notify(`Created ${name}`);
+            setNotice(`Created ${name}`);
           }}
         />
       )}

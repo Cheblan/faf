@@ -1,10 +1,11 @@
 import CloseRounded from '@mui/icons-material/CloseRounded';
 import PushPinRounded from '@mui/icons-material/PushPinRounded';
 import Alert from '@mui/material/Alert';
-import Autocomplete from '@mui/material/Autocomplete';
+import Autocomplete, { createFilterOptions } from '@mui/material/Autocomplete';
 import Box from '@mui/material/Box';
 import ButtonBase from '@mui/material/ButtonBase';
 import IconButton from '@mui/material/IconButton';
+import ListSubheader from '@mui/material/ListSubheader';
 import MenuItem from '@mui/material/MenuItem';
 import Select from '@mui/material/Select';
 import TextField from '@mui/material/TextField';
@@ -14,7 +15,7 @@ import Typography from '@mui/material/Typography';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { ChartsReferenceLine } from '@mui/x-charts/ChartsReferenceLine';
 import { LineChart } from '@mui/x-charts/LineChart';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, usePoll } from './util.js';
 
 const RANGES = [
@@ -194,7 +195,13 @@ function readStored(key, fallback, valid) {
 
 function useStored(key, fallback, valid) {
   const [value, setValue] = useState(() => readStored(key, fallback, valid));
-  useEffect(() => localStorage.setItem(key, JSON.stringify(value)), [key, value]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // Keep chart controls usable when the browser blocks storage.
+    }
+  }, [key, value]);
   return [value, setValue];
 }
 
@@ -382,7 +389,7 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
               <ButtonBase
                 key={s.key}
                 aria-pressed={!isHidden}
-                title="Click to isolate, Ctrl+click to toggle"
+                title="Click to isolate, Shift+click to toggle"
                 onClick={(e) => toggleSeries(n, e)}
                 sx={{
                   display: 'inline-flex',
@@ -436,6 +443,7 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
             const row = idx != null ? data[idx] : null;
             onHoverTime(row && !row.hole ? row.t.getTime() : null);
           }}
+          experimentalFeatures={{ keyboardActivation: true }}
           onAxisClick={(_, d) => {
             const idx = d?.dataIndex;
             const row = idx != null ? data[idx] : null;
@@ -485,7 +493,10 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
   );
 }
 
-function Picker({ state, available }) {
+const filterCharts = createFilterOptions({ stringify: (option) => `${option.label} ${option.id}` });
+
+function Picker({ state, available, inputRef }) {
+  const [query, setQuery] = useState('');
   const byBase = new Map();
   for (const item of available) {
     const base = item.key.split('{')[0];
@@ -526,14 +537,26 @@ function Picker({ state, available }) {
   return (
     <Autocomplete
       options={options}
+      filterOptions={filterCharts}
       value={null}
-      blurOnSelect
+      inputValue={query}
+      onInputChange={(_, next, reason) => setQuery(reason === 'input' ? next : '')}
+      blurOnSelect="touch"
       clearOnBlur
       groupBy={(option) => option.group}
+      renderGroup={({ key, group, children }) => (
+        <li key={key} role="presentation">
+          <ListSubheader component="div" aria-hidden disableSticky>{group}</ListSubheader>
+          <Box component="ul" role="group" aria-label={group} sx={{ p: 0 }}>{children}</Box>
+        </li>
+      )}
       getOptionKey={(option) => option.id}
-      onChange={(_, option) => option && state.add(option.chart)}
+      onChange={(_, option) => {
+        setQuery('');
+        if (option) state.add(option.chart);
+      }}
       noOptionsText="No metrics"
-      renderInput={(params) => <TextField {...params} label="Add chart" />}
+      renderInput={(params) => <TextField {...params} inputRef={inputRef} label="Add chart" />}
       slotProps={{ popper: { sx: { minWidth: 'min(360px, 100vw - 24px)', overflowWrap: 'anywhere' } } }}
       sx={{ minWidth: 0, '& .MuiOutlinedInput-root': { minHeight: 40, borderRadius: '12px' } }}
     />
@@ -541,6 +564,7 @@ function Picker({ state, available }) {
 }
 
 export default function Charts({ state, available, active }) {
+  const picker = useRef(null);
   const [history, setHistory] = useState(null);
   const [error, setError] = useState(null);
   const [hoverTime, setHoverTime] = useState(null);
@@ -600,7 +624,17 @@ export default function Charts({ state, available, active }) {
           <Typography id="charts-heading" variant="h6" component="h3" sx={{ px: 0.5 }}>
             Charts
           </Typography>
-          <ToggleButtonGroup exclusive value={range} onChange={(_, next) => next && state.setRange(next)} aria-label="Time range">
+          <ToggleButtonGroup
+            exclusive
+            value={range}
+            onChange={(_, next) => next && state.setRange(next)}
+            aria-label="Time range"
+            sx={{
+              display: 'inline-grid',
+              gridTemplateColumns: 'repeat(3, 1fr)',
+              '& .MuiToggleButton-root': { px: 1.5, whiteSpace: 'nowrap' },
+            }}
+          >
             {RANGES.map(([seconds, label]) => (
               <ToggleButton key={seconds} value={seconds}>
                 {label}
@@ -623,7 +657,7 @@ export default function Charts({ state, available, active }) {
             {PRESET_OPTIONS.map((p) => <ToggleButton key={p.id} value={p.id}>{p.label}</ToggleButton>)}
           </ToggleButtonGroup>
         )}
-        <Picker state={state} available={available} />
+        <Picker state={state} available={available} inputRef={picker} />
         {pinnedTime != null && (
           <ButtonBase
             onClick={() => setPinnedTime(null)}
@@ -670,7 +704,10 @@ export default function Charts({ state, available, active }) {
             isPinned={pinnedTime != null}
             onHoverTime={setHoverTime}
             onTogglePin={togglePin}
-            onRemove={() => state.remove(id)}
+            onRemove={(event) => {
+              if (event.detail === 0) picker.current?.focus();
+              state.remove(id);
+            }}
           />
         ))}
       </Box>

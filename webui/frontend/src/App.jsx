@@ -28,7 +28,7 @@ import Settings from './Settings.jsx';
 import SetupWizard from './SetupWizard.jsx';
 import Status from './Status.jsx';
 import { ease } from './theme.jsx';
-import { ConfirmDialog, Empty } from './ui.jsx';
+import { ConfirmDialog, CopyBlock, Empty } from './ui.jsx';
 import { api, gib, usePoll } from './util.js';
 
 const PAGES = [
@@ -113,6 +113,31 @@ function ThemeToggle() {
   );
 }
 
+function ClientHelp({ model, localURL }) {
+  const request = {
+    model,
+    messages: [{ role: 'user', content: 'Reply with OK.' }],
+    max_tokens: 64,
+    reasoning_effort: 'none',
+  };
+  return (
+    <Box component="details" sx={{ px: 2, bgcolor: 'md.surfaceContainer', borderRadius: '12px', overflowWrap: 'anywhere' }}>
+      <Typography component="summary" variant="subtitle2" sx={{ display: 'list-item', cursor: 'pointer', py: 1.5 }}>
+        Connect a client
+      </Typography>
+      <Typography variant="body2">
+        {localURL
+          ? 'Use this base URL on the engine host. From another computer, use the address and port of your tunnel or proxy.'
+          : 'Use the published engine address followed by /v1 in your OpenAI-compatible client.'}
+        {' '}Enter your API key if the server requires one.
+      </Typography>
+      {localURL && <CopyBlock label="Local API base URL" code={localURL} />}
+      <CopyBlock label="Model ID" code={model} />
+      <CopyBlock label="Request body for POST /v1/chat/completions" code={JSON.stringify(request, null, 2)} />
+    </Box>
+  );
+}
+
 function Mark({ size }) {
   return (
     <Box sx={{ width: size, height: size, display: 'grid', placeItems: 'center', borderRadius: `${size / 3}px`, bgcolor: 'md.primaryContainer', color: 'md.onPrimaryContainer' }}>
@@ -181,12 +206,16 @@ export default function App() {
     location.hash = id;
   };
 
+  const stateVersion = useRef(0);
   async function refresh() {
+    const current = ++stateVersion.current;
     try {
-      setData(await api('/api/state'));
+      const next = await api('/api/state');
+      if (current !== stateVersion.current) return;
+      setData(next);
       setOffline(null);
     } catch (e) {
-      setOffline(e.message);
+      if (current === stateVersion.current) setOffline(e.message);
     }
   }
   usePoll(refresh, status === 'starting' || status === 'stopping' ? 1000 : 2000);
@@ -225,7 +254,7 @@ export default function App() {
     if (!serving) return run();
 
     const find = (n) => profiles.find((p) => p.name === n);
-    const model = find(engine.profile)?.model_id || engine.profile;
+    const model = liveModel || find(engine.profile)?.model_id || engine.profile;
     const next = find(switching ? target : engine.profile);
     const size = next?.weights_bytes ? ` (${gib(next.weights_bytes)})` : '';
     const busy = health?.busy_slots ?? 0;
@@ -252,6 +281,8 @@ export default function App() {
     setQuestion({ ...questions[action], onConfirm: run });
   }
 
+  const liveModel = !offline && status === 'running' && data.health?.status === 'ok' &&
+    typeof data.health.model === 'string' && data.health.model.trim() ? data.health.model : '';
   const lastLine = logs?.findLast((line) => line.trim());
 
   return (
@@ -318,7 +349,10 @@ export default function App() {
 
       {/* Columns all the way down, so Logs and the raw editor can fill the height that is left. */}
       <Box component="main" sx={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', px: { xs: 1.5, sm: 0 }, pr: { sm: 3 }, pl: { sm: 1 }, pt: { sm: 2 }, pb: { xs: 'calc(88px + env(safe-area-inset-bottom))', sm: 3 } }}>
-        <Box sx={{ flex: 1, width: '100%', maxWidth: 1200, mx: 'auto', display: 'flex', flexDirection: 'column', gap: { xs: 2, sm: 3 } }}>
+        <Box
+          onInput={toast.open && toast.local ? dismiss : undefined}
+          sx={{ flex: 1, width: '100%', maxWidth: 1200, mx: 'auto', display: 'flex', flexDirection: 'column', gap: { xs: 2, sm: 3 } }}
+        >
           {offline && data && <Alert severity="error">{offline} Retrying…</Alert>}
 
           {offline && !data ? (
@@ -327,6 +361,7 @@ export default function App() {
             <>
               <EngineSummary
                 engine={data?.engine}
+                liveModel={liveModel}
                 profiles={data?.profiles ?? []}
                 selectedProfile={data?.profiles?.some((p) => p.name === selected) ? selected : undefined}
                 offline={Boolean(offline)}
@@ -337,6 +372,9 @@ export default function App() {
                 onAction={act}
                 onLogs={() => go('logs')}
               />
+              {page === 'models' && !pending && liveModel && (
+                <ClientHelp key={liveModel} model={liveModel} localURL={data.engine.local_api_url} />
+              )}
               {page === 'models' && (
                 <Models
                   data={data}
@@ -408,14 +446,17 @@ export default function App() {
         open={toast.open}
         message={toast.message}
         autoHideDuration={6000}
-        onClose={(_, reason) => reason !== 'clickaway' && dismiss()}
+        onClose={(_, reason) => (toast.local || reason !== 'clickaway') && dismiss()}
         action={
           <IconButton size="small" aria-label="Dismiss notification" onClick={dismiss}>
             <CloseRounded fontSize="small" />
           </IconButton>
         }
         sx={{
+          zIndex: (theme) => theme.zIndex.modal - 1,
           bottom: { xs: 'calc(88px + env(safe-area-inset-bottom))', sm: 24 },
+          // A background download may finish while the editor's sticky Save row is open.
+          ...(page === 'settings' && !toast.local && { top: 'max(12px, env(safe-area-inset-top))', bottom: 'auto' }),
           left: { xs: 12, sm: 'calc(104px + env(safe-area-inset-left))' },
           right: { xs: 12, sm: 'max(24px, env(safe-area-inset-right))' },
           maxWidth: { sm: 480 },

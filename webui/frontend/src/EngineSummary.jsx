@@ -68,7 +68,8 @@ function Pill({ icon: Icon, iconColor, children, sx }) {
   );
 }
 
-export default function EngineSummary({ engine, profiles, selectedProfile, offline, pending, lastLine, compact, page, onAction, onLogs }) {
+export default function EngineSummary(props) {
+  const { engine, profiles, selectedProfile, offline, pending, lastLine, compact, page, onAction, onLogs } = props;
   if (!engine) return <Skeleton variant="rounded" height={compact ? 72 : 188} />;
 
   const status = offline ? 'offline' : engine.status;
@@ -92,12 +93,13 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
   const size = compact ? 'small' : 'large';
 
   const elapsed = engine.since && containerUp && status !== 'failed' ? duration(Date.now() / 1000 - engine.since) : null;
-  const timing = elapsed && (status === 'running' ? `Up ${elapsed}` : `Loading for ${elapsed}`);
+  // A running process without a health response can also be recovering its connection.
+  const timing = elapsed && (status === 'running' ? `Up ${elapsed}` : `Process up ${elapsed}`);
 
-  const headline = profile?.model_id || shownName || 'No model selected';
+  const headline = props.liveModel || profile?.model_id || shownName || 'No model selected';
   const facts = [
     shownName && shownName !== headline && `Profile ${shownName}`,
-    !compact && profile && `port ${profile.port}`,
+    !compact && profile && !engine.stale && `port ${profile.port}`,
     compact && timing,
   ].filter(Boolean);
   // What Start or Restart would load cannot start without these.
@@ -125,7 +127,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
   );
 
   const actions = [];
-  if (status === 'failed' && page !== 'logs') {
+  if ((status === 'failed' || status === 'starting') && page !== 'logs') {
     actions.push(
       <Button key="logs" size={size} variant="outlined" startIcon={<ArticleRounded />} onClick={onLogs}>
         View logs
@@ -145,7 +147,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
 
   const badge = (
     <Pill icon={Icon} iconColor={`md.${accent}`}>
-      {label}
+      {status === 'starting' && elapsed ? 'Waiting for engine' : label}
     </Pill>
   );
   const stale = engine.stale && !offline && (

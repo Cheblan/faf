@@ -33,12 +33,22 @@ function findStartups(lines) {
   return found;
 }
 
+// Each poll returns the tail. Match the part of the cleared snapshot still in the window.
+function afterClear(lines, cleared) {
+  if (!lines || !cleared) return lines;
+  for (let n = Math.min(lines.length, cleared.length); n > 0; n--) {
+    if (lines[n - 1] !== cleared.at(-1)) continue;
+    const offset = cleared.length - n;
+    if (cleared.slice(offset).every((line, i) => line === lines[i])) return lines.slice(n);
+  }
+  return lines;
+}
+
 export default function Logs({ lines, error }) {
   const [filter, setFilter] = useState('');
   // Lines frozen at the moment of pausing; null while following the tail.
   const [paused, setPaused] = useState(null);
-  // Number of leading lines hidden after clicking Clear (new lines keep streaming in).
-  const [clearedCount, setClearedCount] = useState(0);
+  const [cleared, setCleared] = useState(null);
   const [pendingScroll, setPendingScroll] = useState(null);
   const [selectedStart, setSelectedStart] = useState(null);
   const box = useRef(null);
@@ -46,8 +56,7 @@ export default function Logs({ lines, error }) {
   const follow = paused === null;
 
   const baseSource = paused ?? lines;
-  const effectiveOffset = baseSource ? Math.min(clearedCount, baseSource.length) : 0;
-  const visibleSource = baseSource ? baseSource.slice(effectiveOffset) : baseSource;
+  const visibleSource = useMemo(() => afterClear(baseSource, cleared), [baseSource, cleared]);
   const startups = useMemo(() => findStartups(visibleSource), [visibleSource]);
   const startupSet = useMemo(() => new Set(startups.map((s) => s.index)), [startups]);
   const needle = filter.trim().toLowerCase();
@@ -78,7 +87,7 @@ export default function Logs({ lines, error }) {
     const observer = new ResizeObserver(toTail);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [follow, lines, filter, clearedCount, pendingScroll]);
+  }, [follow, lines, filter, cleared, pendingScroll]);
 
   // Scrolling up pauses; returning to the bottom resumes.
   function onScroll() {
@@ -100,13 +109,12 @@ export default function Logs({ lines, error }) {
   }
 
   function clearView() {
-    const current = paused ?? lines ?? [];
     setSelectedStart(null);
-    setClearedCount(current.length);
+    setCleared(baseSource);
   }
 
   function restoreView() {
-    setClearedCount(0);
+    setCleared(null);
   }
 
   return (
@@ -162,12 +170,12 @@ export default function Logs({ lines, error }) {
           <Button
             size="small"
             variant="text"
-            startIcon={clearedCount > 0 ? <RestoreRounded /> : <ClearAllRounded />}
-            disabled={!clearedCount && !visibleSource?.length}
-            onClick={clearedCount > 0 ? restoreView : clearView}
+            startIcon={cleared ? <RestoreRounded /> : <ClearAllRounded />}
+            disabled={!cleared && !visibleSource?.length}
+            onClick={cleared ? restoreView : clearView}
             sx={{ px: 1, minHeight: 44 }}
           >
-            {clearedCount > 0 ? 'Show all' : 'Clear'}
+            {cleared ? 'Show all' : 'Clear'}
           </Button>
           {needle && shown && visibleSource && (
             <Typography role="status" variant="body2" sx={{ color: 'md.onSurfaceVariant', fontVariantNumeric: 'tabular-nums' }}>
@@ -240,7 +248,7 @@ export default function Logs({ lines, error }) {
         })}
         {!shown?.length && (
           <Typography sx={{ px: 2, color: 'md.onSurfaceVariant' }}>
-            {!visibleSource ? 'Loading…' : clearedCount > 0 && !needle ? 'Logs cleared' : needle ? 'No matching lines' : 'No output'}
+            {!visibleSource ? 'Loading…' : cleared && !needle ? 'Logs cleared' : needle ? 'No matching lines' : 'No output'}
           </Typography>
         )}
       </Box>

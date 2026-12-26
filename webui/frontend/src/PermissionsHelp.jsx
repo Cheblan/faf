@@ -1,5 +1,3 @@
-import CheckRounded from '@mui/icons-material/CheckRounded';
-import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import ExpandMoreRounded from '@mui/icons-material/ExpandMoreRounded';
 import LockOutlined from '@mui/icons-material/LockOutlined';
 import MemoryRounded from '@mui/icons-material/MemoryRounded';
@@ -12,11 +10,9 @@ import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
-import IconButton from '@mui/material/IconButton';
-import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useState } from 'react';
-import { mono } from './theme.jsx';
+import { CopyBlock } from './ui.jsx';
 
 const parentDir = (p) => {
   if (!p) return '';
@@ -37,83 +33,6 @@ const modeLabel = (mode) => {
   return 'bare host';
 };
 
-async function copyToClipboard(text, sourceEl) {
-  if (window.isSecureContext && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback below.
-    }
-  }
-  const container = sourceEl?.closest?.('[role="dialog"]') || document.body;
-  const prevFocused = document.activeElement;
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.setAttribute('readonly', '');
-  ta.style.position = 'fixed';
-  ta.style.top = '-9999px';
-  ta.style.left = '-9999px';
-  ta.style.opacity = '0';
-  container.appendChild(ta);
-  ta.focus({ preventScroll: true });
-  ta.select();
-  ta.setSelectionRange(0, ta.value.length);
-  let ok = false;
-  try {
-    ok = document.execCommand('copy');
-  } catch {
-    ok = false;
-  }
-  container.removeChild(ta);
-  if (prevFocused && typeof prevFocused.focus === 'function') {
-    prevFocused.focus({ preventScroll: true });
-  }
-  return ok;
-}
-
-function CopyBlock({ code, label }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async (e) => {
-    const ok = await copyToClipboard(code, e.currentTarget);
-    if (!ok) return;
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
-  return (
-    <Box sx={{ mt: 0.75, mb: 1.25 }}>
-      {label && (
-        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.25 }}>
-          {label}
-        </Typography>
-      )}
-      <Box
-        sx={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          gap: 1,
-          p: 1.25,
-          borderRadius: '10px',
-          bgcolor: 'md.surfaceContainerHighest',
-          color: 'md.onSurface',
-          fontFamily: mono,
-          fontSize: '0.75rem',
-          lineHeight: 1.5,
-        }}
-      >
-        <Box component="pre" sx={{ m: 0, flex: 1, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'inherit' }}>
-          {code}
-        </Box>
-        <Tooltip title={copied ? 'Copied' : 'Copy'}>
-          <IconButton onClick={copy} aria-label={`Copy ${label || 'command'}`} sx={{ width: 44, height: 44, m: -0.75 }}>
-            {copied ? <CheckRounded fontSize="small" /> : <ContentCopyRounded fontSize="small" />}
-          </IconButton>
-        </Tooltip>
-      </Box>
-    </Box>
-  );
-}
-
 export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, hasAllowHelper, weightsPath, cacheDir, promptCache, issues }) {
   const mode = deployMode || 'bare';
   const eUser = engineUser || (mode === 'systemd' ? 'faf' : 'user');
@@ -128,9 +47,7 @@ export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, has
 
   if (mode === 'systemd') {
     if (hasAllowHelper) {
-      const cacheFlag = cacheOn || issues.some((i) => i.key === 'prompt-cache-dir')
-        ? ` --cache-dir "${effectiveCacheDir}"`
-        : ' --no-cache';
+      const cacheFlag = cacheOn ? ` --cache-dir "${effectiveCacheDir}"` : ' --no-cache';
       primary.push({
         label: 'Recommended one-liner (ACLs + /home drop-ins)',
         code: `sudo faf-allow "${weightsDir}"${cacheFlag}`,
@@ -141,7 +58,7 @@ export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, has
       label: 'Read access to model weights (chmod or ACL)',
       code: `sudo chmod -R a+rX "${weightsDir}"\n# or without changing owner:\nsudo setfacl -R -m u:${eUser}:rX,u:${wUser}:rX "${weightsDir}"`,
     });
-    if (cacheOn || issues.some((i) => i.key === 'prompt-cache-dir')) {
+    if (cacheOn) {
       targetManual.push({
         label: 'Write access for disk prompt-cache (or switch to RAM cache)',
         code: `sudo mkdir -p "${effectiveCacheDir}" && sudo chown ${eUser}:${eUser} "${effectiveCacheDir}"`,
@@ -155,7 +72,7 @@ export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, has
     }
   } else if (mode === 'container') {
     const lines = [`- ${weightsDir}:${weightsDir}:ro,Z`];
-    if (cacheOn || issues.some((i) => i.key === 'prompt-cache-dir')) {
+    if (cacheOn) {
       lines.push(`- ${effectiveCacheDir}:${effectiveCacheDir}:rw,Z`);
     }
     primary.push({
@@ -186,7 +103,7 @@ export function canOfferRamCache(issues, promptCache) {
   return cacheIssue && diskEnabled;
 }
 
-export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issues, onOpenHelp, onSwitchRamCache, switchingRam }) {
+export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issues, onOpenHelp, onSwitchRamCache, switchingRam, unsaved }) {
   const [showManual, setShowManual] = useState(false);
   const mode = env?.deploy_mode || 'bare';
   if (!shouldAutoShowBanner(issues, mode)) return null;
@@ -230,12 +147,17 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
             variant="contained"
             color="warning"
             startIcon={<MemoryRounded fontSize="small" />}
-            disabled={switchingRam}
+            disabled={switchingRam || unsaved}
             onClick={onSwitchRamCache}
             sx={{ textTransform: 'none', borderRadius: '8px', minHeight: 44 }}
           >
             {switchingRam ? 'Switching…' : 'Use RAM prompt cache'}
           </Button>
+          {unsaved && (
+            <Typography variant="body2" sx={{ mt: 0.5 }}>
+              Save or discard your edits before switching to RAM.
+            </Typography>
+          )}
         </Box>
       )}
       {primary.slice(0, 2).map((b, idx) => (
