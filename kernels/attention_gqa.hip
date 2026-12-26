@@ -1114,7 +1114,7 @@ attention_gathered_wmma_2tok_g8_kernel(const uint16_t *__restrict__ q, const uin
     }
     const int32_t *sel0 = sel + t0 * sel_ld;
     const int32_t *sel1 = has_t1 ? (sel + t1 * sel_ld) : nullptr;
-    const int32_t g032 = (int32_t)kv8_math::exact_from(pos_1);
+    const int32_t g032 = (int32_t)kv8_math::exact_from(pos_0);
     const int32_t pos32 = (int32_t)pos_1;
     const int64_t c0 = kh * kD + d_w;
 
