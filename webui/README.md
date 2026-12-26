@@ -60,10 +60,12 @@ mkdir -p ~/.config/faf/profiles /tmp/faf-run
   --static ./webui/frontend/dist \
   --docs ./docs/CONFIGURATION.md \
   --seed ./deploy \
-  --host 127.0.0.1 --port 5380
+  --host 0.0.0.0 --port 5380
 ```
 
-Open `http://127.0.0.1:5380/` (tunnel over SSH, or pass `--host 0.0.0.0` only on a trusted LAN since there is no auth). Pass `--autostart=false` to `faf-supervisor` if you do not want it launching `faf-server` immediately on startup.
+Open `http://localhost:5380/` on the host or `http://<server-ip>:5380/` on a trusted LAN.
+Pass `--host 127.0.0.1` for local access or SSH forwarding only. Pass `--autostart=false`
+to `faf-supervisor` to keep the engine stopped until you start a profile.
 
 ## Run natively with systemd (no containers)
 
@@ -85,7 +87,32 @@ systemctl --user daemon-reload
 systemctl --user enable --now faf-webui.service
 ```
 
-Then open `http://127.0.0.1:5380/` (native systemd binds `127.0.0.1` by default; tunnel over SSH or pass `--host 0.0.0.0` on a trusted LAN, whereas `Containerfile` / `up.sh` bind `0.0.0.0`).
+## Web UI network
+
+The native packages and user unit start with `--host 0.0.0.0 --port 5380`. The panel has no
+password. Restrict access to trusted devices before starting it. A confirmed address in
+`.webui.json` in the profiles directory takes precedence over the startup flags.
+
+1. Open **Settings → Web UI network**. The engine's API address belongs to its profile.
+2. Enter an IP address or `localhost` and a port from 1 to 65535. Choosing an interface fills in
+   one of its current IPs. The saved IP stays fixed if DHCP changes. **Use defaults** fills in
+   the startup values.
+3. Choose **Test address** and **Open new address**. In the new tab, choose **Keep this address**
+   within 30 seconds. The test listener serves only the confirmation page. The server keeps
+   the previous settings if you cancel, lose the connection or close the browser.
+
+If the old address already covers the new IP on the same port, confirm a free port first,
+then test the original port again. Each test has its own 30-second window. If the second test
+expires, the first confirmed port remains active. A failed bind leaves the current panel running.
+
+**SSH and proxies.** Forward the new port before testing. If the browser uses a different port,
+append the one-time **Confirmation path** to your new forwarded URL. For example, when forwarding
+local port 15381 to server port 5381, open `http://localhost:15381` followed by that path.
+Keep the original tunnel open until you confirm. The panel does not change your firewall or tunnels.
+
+**Compose.** The listed interfaces belong to the container. To change only the host address or
+external port, edit the host mapping in [compose.yaml](../compose.yaml) and recreate the Web UI
+container. Changing the internal listener does not update the published ports.
 
 ## What is where
 
@@ -103,7 +130,8 @@ Then open `http://127.0.0.1:5380/` (native systemd binds `127.0.0.1` by default;
 **There is no password.** Anyone who can reach port 5380 can read and change the profiles (including `api-key`),
 read the engine's logs, and start or stop the engine. In container mode the web UI holds the Podman/Docker API socket,
 which is equivalent to host shell access for that user. Keep port 5380 on a trusted LAN and firewall it from
-everything else (native runs default to `--host 127.0.0.1` for SSH tunneling; container runs via `Containerfile` / `up.sh` pass `--host 0.0.0.0`).
+everything else. The default Compose mapping publishes the panel on the host's loopback interface.
+The native units and `up.sh` listen on the host network.
 
 What is checked protects against web pages open in a LAN user's browser, not against people on the network: the
 `Host` header must be an IP address, `localhost`, this machine's name or `*.local` (DNS rebinding); changes need
