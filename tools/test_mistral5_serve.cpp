@@ -42,7 +42,7 @@ std::string b64_byte(uint8_t b) {
     return out;
 }
 
-std::string write_synthetic_tekken_json() {
+std::string write_synthetic_tekken_json(bool merges = false) {
     json::Value root = json::Value::object();
     json::Value cfg = json::Value::object();
     cfg.set("default_vocab_size", json::Value::integer(300));
@@ -70,6 +70,16 @@ std::string write_synthetic_tekken_json() {
         ve.set("rank", json::Value::integer(b));
         ve.set("token_bytes", json::Value::string(b64_byte((uint8_t)b)));
         vocab.push(std::move(ve));
+    }
+    if (merges) {
+        int rank = 256;
+        // ab, bc, cd, abc, aa, é, éé and a repeated ab. The first pair rank wins.
+        for (const char *bytes : {"YWI=", "YmM=", "Y2Q=", "YWJj", "YWE=", "w6k=", "w6nDqQ==", "YWI="}) {
+            json::Value ve = json::Value::object();
+            ve.set("rank", json::Value::integer(rank++));
+            ve.set("token_bytes", json::Value::string(bytes));
+            vocab.push(std::move(ve));
+        }
     }
     root.set("vocab", std::move(vocab));
 
@@ -261,6 +271,30 @@ int main(int argc, char **argv) {
         }
         test_ablit_fingerprint();
         test_precision_fingerprint();
+        {
+            // Number groups end at the right edge, including across Unicode number categories.
+            const auto cps = unicode::decode_utf8("1234x١२Ⅲ４5!678901", "numbers");
+            const std::vector<std::pair<size_t, size_t>> expected =
+                {{0, 1}, {1, 4}, {4, 5}, {5, 7}, {7, 10}, {10, 11}, {11, 14}, {14, 17}};
+            FAF_CHECK(Tokenizer::pretokenize_tekken(cps) == expected, "Tekken number grouping");
+            const auto path = write_synthetic_tekken_json(true);
+            Tokenizer tok(path);
+            std::remove(path.c_str());
+            constexpr int ab = 288, cd = 290, abc = 291, aa = 292, ee = 294;
+            const auto ids = [&](const std::string &s, std::vector<int32_t> want) {
+                FAF_CHECK(tok.encode(s) == want, "Tekken merge order for ", s);
+            };
+            ids("ab", {ab});
+            ids("ac", {tok.byte_token('a'), tok.byte_token('c')});
+            ids("abcd", {ab, cd});
+            ids("aabc", {tok.byte_token('a'), abc});
+            ids("ééab", {ee, ab});
+            for (size_t n : {15, 16, 17}) {
+                std::vector<int32_t> want(n / 2, aa);
+                if (n % 2) want.push_back(tok.byte_token('a'));
+                ids(std::string(n, 'a'), want);
+            }
+        }
         // 0. Self-contained Tekken v15 snapshot checkpoint regression test (runs without model files)
         {
             const std::string syn_path = write_synthetic_tekken_json();

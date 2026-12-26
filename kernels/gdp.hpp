@@ -91,6 +91,23 @@ struct GdpDeltaRun {
 void gdp_delta_rule_batch(const GdpDeltaRun *runs, int n_runs, int64_t Hk, int64_t Dk, int64_t Hv, int64_t Dv,
                           int64_t nh, Act act, hipStream_t stream);
 
+// A partial verify already has each layer's projection. Replay the accepted prefix independently
+// across layers, updating convolution history and S in place. No query readout is consumed.
+constexpr int kMaxGdpReplayLayers = 32;
+struct GdpReplayLayer {
+    const void *proj, *db;
+    const float *conv_w, *A_log, *dt_bias;
+    void *conv;
+    float *state;
+};
+struct GdpReplayBatch {
+    GdpReplayLayer layers[kMaxGdpReplayLayers];
+};
+
+// qkv, beta and g need n_layers * shape.T rows each.
+void gdp_replay(const GdpReplayBatch &batch, int n_layers, const GdpFrontShape &shape, bool reset_state,
+                void *qkv, float *beta, float *g, Act act, hipStream_t stream);
+
 // Single-launch register-resident prefill GDP: conv1d+silu + decay/beta + L2-norm + Householder-3 scan + gated RMSNorm.
 // Supports in-place conv_state_in == conv_state_out and state_in == state_out; state layout is [Hv, Dv, Dk].
 void gdp_fused_scan(const void *in_proj, const void *decay_beta, const GdpFrontShape &s, const float *conv_w,
