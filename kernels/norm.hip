@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <iterator>
+#include <type_traits>
 
 namespace faf::kernels {
 
@@ -271,14 +273,18 @@ void layernorm_kernel(const Tin *__restrict__ x, const float *__restrict__ w, co
     }
 }
 
-template <typename T>
+template <typename T, typename B>
 __launch_bounds__(256) __global__
-void rmsnorm_pair_concat_kernel(const T *__restrict__ a, const float *__restrict__ wa, const T *__restrict__ b,
+void rmsnorm_pair_concat_kernel(const T *__restrict__ a, const float *__restrict__ wa, B b,
                                 const float *__restrict__ wb, T *__restrict__ out, int64_t rows, int64_t D, float eps) {
     __shared__ float smem[8];
     const int64_t r = static_cast<int64_t>(blockIdx.y);
     if (r >= rows) return;
-    const T *src = (blockIdx.x == 0) ? (a + r * D) : (b + r * D);
+    const T *src;
+    if constexpr (std::is_same_v<B, NormInputRows>)
+        src = blockIdx.x == 0 ? a + r * D : static_cast<const T *>(b.at[r]);
+    else
+        src = blockIdx.x == 0 ? a + r * D : b + r * D;
     const float *w = (blockIdx.x == 0) ? wa : wb;
     T *dst = out + r * (2 * D) + ((blockIdx.x == 0) ? 0 : D);
     float sq_sum = 0.0f;
@@ -372,10 +378,10 @@ void residual_add_rmsnorm_inplace_kernel(T *__restrict__ x, const T *__restrict_
     }
 }
 
-template <typename T>
+template <typename T, typename O>
 __launch_bounds__(256) __global__
 void residual_add3_rmsnorm_dup_kernel(const T *__restrict__ a, const T *__restrict__ b, const T *__restrict__ c,
-                                      const float *__restrict__ w, T *__restrict__ out1, T *__restrict__ out2,
+                                      const float *__restrict__ w, T *__restrict__ out1, O out2,
                                       int64_t rows, int64_t D, float eps) {
     __shared__ float smem[8];
     const int64_t r = static_cast<int64_t>(blockIdx.x);
@@ -384,7 +390,9 @@ void residual_add3_rmsnorm_dup_kernel(const T *__restrict__ a, const T *__restri
     const T *br = b + r * D;
     const T *cr = c + r * D;
     T *o1 = out1 + r * D;
-    T *o2 = out2 ? (out2 + r * D) : nullptr;
+    T *o2;
+    if constexpr (std::is_same_v<O, NormOutputRows>) o2 = static_cast<T *>(out2.at[r]);
+    else o2 = out2 ? (out2 + r * D) : nullptr;
     if (D <= 4096) {
         float s_buf[16];
         float sq_sum = 0.0f;
@@ -451,6 +459,19 @@ void rmsnorm_pair_concat(const void *a, const float *wa, const void *b, const fl
     FAF_HIP_CHECK(hipGetLastError(), "rmsnorm_pair_concat launch");
 }
 
+void rmsnorm_pair_concat(const void *a, const float *wa, const NormInputRows &b, const float *wb, void *out,
+                         int64_t rows, int64_t D, float eps, Act act, hipStream_t stream) {
+    FAF_CHECK(rows > 0 && rows <= static_cast<int64_t>(std::size(b.at)), "invalid MTP input row count");
+    const dim3 grid(2, static_cast<unsigned>(rows));
+    if (act == Act::BF16)
+        hipLaunchKernelGGL(rmsnorm_pair_concat_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(a), wa, b, wb, static_cast<uint16_t *>(out), rows, D, eps);
+    else
+        hipLaunchKernelGGL(rmsnorm_pair_concat_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<const float *>(a), wa, b, wb, static_cast<float *>(out), rows, D, eps);
+    FAF_HIP_CHECK(hipGetLastError(), "rmsnorm_pair_concat rows");
+}
+
 void rmsnorm_dual(const void *x, const float *w1, const float *w2, void *out1, void *out2, int64_t rows, int64_t D,
                   float eps, Act act, hipStream_t stream) {
     if (rows <= 0) return;
@@ -496,6 +517,22 @@ void residual_add3_rmsnorm_dup(const void *a, const void *b, const void *c, cons
                            rows, D, eps);
     }
     FAF_HIP_CHECK(hipGetLastError(), "residual_add3_rmsnorm_dup launch");
+}
+
+void residual_add3_rmsnorm_dup(const void *a, const void *b, const void *c, const float *w, void *out1,
+                               const NormOutputRows &out2, int64_t rows, int64_t D, float eps, Act act,
+                               hipStream_t stream) {
+    FAF_CHECK(rows > 0 && rows <= static_cast<int64_t>(std::size(out2.at)), "invalid MTP output row count");
+    const dim3 grid(static_cast<unsigned>(rows));
+    if (act == Act::BF16)
+        hipLaunchKernelGGL(residual_add3_rmsnorm_dup_kernel<uint16_t>, grid, dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(a), static_cast<const uint16_t *>(b),
+                           static_cast<const uint16_t *>(c), w, static_cast<uint16_t *>(out1), out2, rows, D, eps);
+    else
+        hipLaunchKernelGGL(residual_add3_rmsnorm_dup_kernel<float>, grid, dim3(256), 0, stream,
+                           static_cast<const float *>(a), static_cast<const float *>(b), static_cast<const float *>(c),
+                           w, static_cast<float *>(out1), out2, rows, D, eps);
+    FAF_HIP_CHECK(hipGetLastError(), "residual_add3_rmsnorm_dup rows");
 }
 
 void layernorm_f32(const void *x, const float *w, const float *b, void *out, int64_t T, int64_t D, float eps,

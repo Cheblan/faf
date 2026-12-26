@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 namespace faf {
@@ -393,6 +394,9 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     const char *replay_env = std::getenv("FAF_M5_BATCH_REPLAY");
     batch_replay_ = replay_env && std::strcmp(replay_env, "1") == 0;
     if (batch_replay_) slog(LogLevel::Info, "startup: [mistral5] batched GDP replay (FAF_M5_BATCH_REPLAY=1)");
+    const char *rows_env = std::getenv("FAF_M5_MTP_ROWS");
+    mtp_rows_ = use_mtp_ && rows_env && std::strcmp(rows_env, "1") == 0;
+    if (mtp_rows_) slog(LogLevel::Info, "startup: [mistral5] direct MTP hidden rows (FAF_M5_MTP_ROWS=1)");
     const char *prefill_overlap_env = std::getenv("FAF_M5_PREFILL_OVERLAP");  // = 0 disables; see RoutedFork
     if (prefill_overlap_env == nullptr || std::strcmp(prefill_overlap_env, "0") != 0) {
         FAF_HIP_CHECK(hipStreamCreateWithFlags(&routed_stream_, hipStreamNonBlocking), "Mistral5Session routed_stream");
@@ -2164,6 +2168,8 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
     const size_t stride = dm.d * elem_bytes_;
     std::array<Segment, kMaxVerifyRows> pairs;
     const auto *h_src = mtp_h_batch_.get();
+    NormInputRows hidden{};
+    static_assert(std::size(hidden.at) == kMaxVerifyRows);
     int64_t n = 0, count = 0;
     std::array<int32_t, kMaxVerifyRows> ids{};
     for (const auto &r : runs) {
@@ -2181,6 +2187,12 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
         if (runs.size() == 1 && (skip || r.rows == 1)) {
             // A single contiguous source can feed the pair norm directly.
             h_src = skip ? accepted : st.last_h.get();
+        } else if (mtp_rows_) {
+            // The predecessor lives until catch-up finishes. The same stream consumes these
+            // rows before the next verify can reuse verify_h_post_.
+            if (!skip) hidden.at[n] = st.last_h.get();
+            for (int64_t j = 1; j < r.rows; ++j)
+                hidden.at[n + j - first] = accepted + (j - 1) * stride;
         } else {
             if (!skip) {
                 FAF_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get() + n * stride, st.last_h.get(), stride,
@@ -2205,8 +2217,12 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
         else
             embedding_lookup_ids16(chunk, cn, model_.embed(), dm.vocab, dm.d, dst, act, emb_err_.get(), stream_);
     }
-    rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, h_src, mtp.mtp_norm_h,
-                        mtp_cat_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
+    if (hidden.at[0])
+        rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, hidden, mtp.mtp_norm_h,
+                            mtp_cat_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
+    else
+        rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, h_src, mtp.mtp_norm_h,
+                            mtp_cat_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
     run_linear(mtp_cat_batch_.get(), mtp.mtp_linear, mtp_h_batch_.get(), n, act);
     rmsnorm_standard(mtp_h_batch_.get(), mtp.block.attn_norm, mtp_h_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
     const QWeightView kv_proj = slice_rows(mtp.block.attn_qkv, dm.q_dim(), 2 * dm.kv_dim());
@@ -2672,13 +2688,18 @@ void Mistral5Session::run_mtp_body(int seq, int32_t token_id, int64_t step) {
 
 void Mistral5Session::run_mtp_batch(std::span<const MtpDraftRun> runs) {
     const auto n = static_cast<int64_t>(runs.size());
-    FAF_CHECK(use_mtp_ && n > 0 && n <= std::min(max_chunk_, kMaxVerifyRows), "invalid Mistral 5 MTP batch");
+    EmbIds16 ids{};
+    // A draft carries one id per slot. The packed verify can have more rows than this id vector.
+    FAF_CHECK(use_mtp_ && n > 0 && n <= max_chunk_ && runs.size() <= std::size(ids.v), "invalid Mistral 5 MTP batch");
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const auto &mtp = model_.mtp();
     const size_t stride = dm.d * elem_bytes_;
     std::array<Segment, kMaxVerifyRows> segments;
-    EmbIds16 ids{};
+    NormInputRows hidden{};
+    NormOutputRows chains{};
+    static_assert(std::size(chains.at) == std::size(ids.v));
+    const bool direct = mtp_rows_ && n > 1;
     auto *emb = mtp_emb_batch_.get();
     auto *h = mtp_h_batch_.get();
     auto *cat = mtp_cat_batch_.get();
@@ -2697,6 +2718,9 @@ void Mistral5Session::run_mtp_batch(std::span<const MtpDraftRun> runs) {
         if (n == 1) {
             h_src = src;
             chain = st.mtp_chain_h.get();
+        } else if (direct) {
+            hidden.at[i] = src;
+            chains.at[i] = st.mtp_chain_h.get();
         } else {
             FAF_HIP_CHECK(hipMemcpyAsync(h + i * stride, src, stride, hipMemcpyDeviceToDevice, stream_),
                             "gather MTP hidden states");
@@ -2717,7 +2741,10 @@ void Mistral5Session::run_mtp_batch(std::span<const MtpDraftRun> runs) {
             embedding_lookup_ids16(ids, n, model_.embed(), dm.vocab, dm.d, emb, act, emb_err_.get(), stream_);
     }
 
-    rmsnorm_pair_concat(emb, mtp.mtp_norm_e, h_src, mtp.mtp_norm_h, cat, n, dm.d, dm.norm_eps, act, stream_);
+    if (direct)
+        rmsnorm_pair_concat(emb, mtp.mtp_norm_e, hidden, mtp.mtp_norm_h, cat, n, dm.d, dm.norm_eps, act, stream_);
+    else
+        rmsnorm_pair_concat(emb, mtp.mtp_norm_e, h_src, mtp.mtp_norm_h, cat, n, dm.d, dm.norm_eps, act, stream_);
     run_linear(cat, mtp.mtp_linear, h, n, act);
     // The MoE shortcut reads the residual before the attention add.
     rmsnorm_dual(h, mtp.block.moe_shortcut_pre_norm, mtp.block.attn_norm, s_in_buf_.get(), x_buf_.get(), n,
@@ -2727,11 +2754,15 @@ void Mistral5Session::run_mtp_batch(std::span<const MtpDraftRun> runs) {
     }
     residual_add_rmsnorm_inplace(h, mixer_out_.get(), mtp.block.ffn_norm, x_buf_.get(), n, dm.d, dm.norm_eps, act, stream_);
     run_moe_ffn(mtp.block, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), n);
-    residual_add3_rmsnorm_dup(ffn_out_.get(), routed_out_.get(), h, mtp.mtp_norm, x_buf_.get(), chain, n, dm.d,
-                              dm.norm_eps, act, stream_);
+    if (direct)
+        residual_add3_rmsnorm_dup(ffn_out_.get(), routed_out_.get(), h, mtp.mtp_norm, x_buf_.get(), chains, n, dm.d,
+                                  dm.norm_eps, act, stream_);
+    else
+        residual_add3_rmsnorm_dup(ffn_out_.get(), routed_out_.get(), h, mtp.mtp_norm, x_buf_.get(), chain, n, dm.d,
+                                  dm.norm_eps, act, stream_);
     for (int64_t i = 0; i < n; ++i) {
         auto &st = seqs_[runs[i].seq];
-        if (n > 1) {
+        if (n > 1 && !direct) {
             FAF_HIP_CHECK(hipMemcpyAsync(st.mtp_chain_h.get(), chain + i * stride, stride, hipMemcpyDeviceToDevice,
                                            stream_), "scatter MTP hidden states");
         }
