@@ -801,7 +801,7 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
             }
         }
         lds_barrier();
-#pragma unroll
+#pragma unroll 1
         for (int sr = 0; sr < 8; ++sr) {
             const int cr = w_half * 8 + sr;
             const int lr = r_grp * 16 + cr;
