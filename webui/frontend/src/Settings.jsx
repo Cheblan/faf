@@ -299,7 +299,8 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
           display: 'flex',
           alignItems: 'center',
           gap: 0.5,
-          height: 40,
+          minHeight: 40,
+          py: 0.25,
           pl: 1.75,
           pr: 0.75,
           borderRadius: '8px',
@@ -312,9 +313,8 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
           component="span"
           variant="body2"
           id={`${id}-label`}
-          noWrap
           title={option.name}
-          sx={{ flex: 1, minWidth: 0, fontWeight: changed ? 700 : 400, color: changed ? 'md.primary' : 'inherit' }}
+          sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere', fontWeight: changed ? 700 : 400, color: changed ? 'md.primary' : 'inherit' }}
         >
           {label}
         </Typography>
@@ -590,6 +590,7 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
       autoComplete={option.secret ? 'new-password' : 'off'}
       sx={{
         gridColumn: wide ? '1 / -1' : 'auto',
+        ...(wide && { '& input:not(:focus)': { textOverflow: 'ellipsis' } }),
         // An invalid value shows as an error only.
         ...(changed && !error && {
           '& .MuiOutlinedInput-notchedOutline': { borderColor: (t) => t.vars.palette.md.primary, borderWidth: 2 },
@@ -886,11 +887,29 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
         createPortal(
           <>
             {mode === 'form' ? (
-              <SearchField label="Search options" value={query} onChange={setQuery} sx={{ flex: { xs: '1 1 100%', sm: '1 1 14rem' }, order: { xs: 1, sm: 0 } }} />
+              <SearchField
+                label="Search options"
+                value={query}
+                onChange={setQuery}
+                sx={{
+                  flex: { xs: '1 1 100%', sm: '1 1 9rem', md: '1 1 14rem' },
+                  minWidth: 0,
+                  order: { xs: 1, sm: 0 },
+                  '@media (min-width: 600px) and (max-width: 679px)': {
+                    pl: 1, fontSize: '0.875rem', '& > svg': { mr: 0.5 },
+                  },
+                }}
+              />
             ) : (
               <Box sx={{ flex: '1 1 0', display: { xs: 'none', sm: 'block' } }} />
             )}
-            <ToggleButtonGroup exclusive value={mode} onChange={(_, next) => switchMode(next)} aria-label="Editor">
+            <ToggleButtonGroup
+              exclusive
+              value={mode}
+              onChange={(_, next) => switchMode(next)}
+              aria-label="Editor"
+              sx={{ '& .MuiToggleButton-root': { px: { xs: 'clamp(7px, 10vw - 25px, 16px)', sm: 1, md: 2 }, height: 48 } }}
+            >
               <ToggleButton value="form">Form</ToggleButton>
               <ToggleButton value="raw">Raw text</ToggleButton>
             </ToggleButtonGroup>
@@ -955,6 +974,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
                     alignItems: 'start',
                     columnGap: 1.5,
                     rowGap: 2,
+                    '& .MuiOutlinedInput-root': { minHeight: 40 },
                     p: { xs: 1.5, sm: 2 },
                     pt: { xs: 2, sm: 2.5 },
                     borderRadius: '16px',
@@ -996,17 +1016,16 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
             }}
           >
             {failure && (
-              <Alert
-                severity="error"
-                sx={{ mb: 1, '& .MuiAlert-message': { maxHeight: 160, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }}
-              >
-                {failure.message}
+              <Alert severity="error" sx={{ mb: 1, alignItems: 'flex-start' }}>
+                <Box sx={{ maxHeight: 'min(160px, 20dvh)', overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {failure.message}
+                </Box>
                 {failure.conflict && (
                   <Box>
                     <Button
                       size="small"
                       variant="outlined"
-                      sx={{ mt: 1 }}
+                      sx={{ mt: 1, whiteSpace: 'normal', height: 'auto', minHeight: 40, py: 0.5 }}
                       onClick={() => {
                         discard();
                         load();
@@ -1020,7 +1039,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
             )}
             <Box role="status" sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', gap: 1 }}>
               {/* Narrow enough that Discard and Save stay on this row on a phone. */}
-              <Typography variant="subtitle2" sx={{ flex: '1 1 7rem', px: 1 }}>
+              <Typography variant="subtitle2" sx={{ flex: '1 1 7rem', px: 1, overflowWrap: 'anywhere' }}>
                 {offerRestart
                   ? missing.length
                     ? `Saved. ${missingFiles(missing)}`
@@ -1111,7 +1130,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
       <Typography id="settings-heading" component="h2" sx={srOnly}>
         Settings
       </Typography>
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5, mb: 1.5 }}>
+      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: { xs: 1, sm: 1.5 }, mb: 1.5 }}>
         {current && (
           <TextField
             select
@@ -1120,7 +1139,12 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             onChange={(e) => onSelect(e.target.value)}
             // The closed field shows the name alone; the menu marks active and unsaved.
             slotProps={{ select: { renderValue: (name) => name } }}
-            sx={{ flex: { xs: '1 1 0', md: '0 0 248px' }, minWidth: 0, '& .MuiOutlinedInput-root': { height: 48, borderRadius: '12px' } }}
+            sx={{
+              flex: { xs: '1 1 0', sm: '1 1 11rem', md: '0 0 248px' },
+              minWidth: 0,
+              '& .MuiOutlinedInput-root': { height: 48, borderRadius: '12px' },
+              '& .MuiSelect-select': { pl: 1.5 },
+            }}
           >
             {names.map((n) => (
               <MenuItem key={n} value={n}>
@@ -1132,13 +1156,20 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
           </TextField>
         )}
         <Box ref={setToolbar} sx={{ display: 'contents' }} />
-        <Box sx={{ display: 'flex', gap: 1, ml: { md: 'auto' } }}>
+        <Box
+          sx={{
+            display: 'flex', flexWrap: 'wrap', gap: 1, ml: { lg: 'auto' }, width: { xs: '100%', lg: 'auto' },
+            '& .MuiButton-root': {
+              height: { xs: 44, md: 48 }, borderRadius: '10px', textTransform: 'none',
+              flex: { xs: 1, lg: 'none' }, px: { xs: 0.75, md: 1.75 }, whiteSpace: 'normal',
+            },
+          }}
+        >
           <Button
             size="small"
             variant="outlined"
             startIcon={<LockOutlined />}
             onClick={() => setPermsOpen(true)}
-            sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
           >
             Permissions help
           </Button>
@@ -1149,16 +1180,16 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
                 variant="outlined"
                 startIcon={<FolderOutlined />}
                 onClick={() => onOpenSetup(1)}
-                sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
               >
                 Scan folders ({scanDirsCount || 1})
               </Button>
+              {/* The mobile header already has a Repeat setup button. */}
               <Button
                 size="small"
                 variant="text"
                 startIcon={<RestartAltRounded />}
                 onClick={() => onOpenSetup(0)}
-                sx={{ height: 40, borderRadius: '10px', textTransform: 'none' }}
+                sx={{ display: { xs: 'none', sm: 'inline-flex' } }}
               >
                 Repeat setup
               </Button>

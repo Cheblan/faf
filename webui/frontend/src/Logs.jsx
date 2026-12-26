@@ -114,21 +114,34 @@ export default function Logs({ lines, error }) {
       <Typography id="logs-heading" component="h2" sx={srOnly}>
         Logs
       </Typography>
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', columnGap: 1.5, rowGap: 1, mb: 1.5 }}>
-        <SearchField label="Filter lines" value={filter} onChange={setFilter} sx={{ flex: '1 1 8rem', minWidth: 0 }} />
+      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: { xs: 1, sm: 1.5 }, rowGap: 1, mb: 1.5 }}>
+        <SearchField
+          label="Filter lines"
+          value={filter}
+          onChange={setFilter}
+          sx={{
+            flex: '1 1 8rem', minWidth: 0, pl: { xs: 1, sm: 2 },
+            '& > svg': { mr: { xs: 0.5, sm: 1.5 }, fontSize: { xs: 18, sm: 24 } },
+          }}
+        />
         {startups.length > 0 && (
           <TextField
             select
             size="small"
             value=""
             onChange={(e) => jumpToStartup(e.target.value)}
-            sx={{ minWidth: 210 }}
+            sx={{
+              width: { xs: 160, sm: 210 },
+              '& .MuiOutlinedInput-root': { height: 48, borderRadius: '12px' },
+              '& .MuiSelect-select': { pl: { xs: 1, sm: 1.75 }, fontSize: { xs: '0.8125rem', sm: '0.875rem' } },
+            }}
             slotProps={{
               select: {
                 displayEmpty: true,
+                inputProps: { 'aria-label': 'Jump to start' },
                 renderValue: () => (
                   <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75, color: 'md.onSurfaceVariant' }}>
-                    <HistoryRounded sx={{ fontSize: 18 }} />
+                    <HistoryRounded sx={{ fontSize: 18, display: { xs: 'none', sm: 'block' } }} />
                     <span>Jump to start ({startups.length})</span>
                   </Box>
                 ),
@@ -143,36 +156,33 @@ export default function Logs({ lines, error }) {
             ))}
           </TextField>
         )}
-        {clearedCount > 0 ? (
-          <Button size="small" variant="text" startIcon={<RestoreRounded />} onClick={restoreView}>
-            Show all
-          </Button>
-        ) : (
+        <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1, flexGrow: { xs: 1, md: 0 } }}>
           <Button
             size="small"
             variant="text"
-            startIcon={<ClearAllRounded />}
-            disabled={!visibleSource?.length}
-            onClick={clearView}
+            startIcon={clearedCount > 0 ? <RestoreRounded /> : <ClearAllRounded />}
+            disabled={!clearedCount && !visibleSource?.length}
+            onClick={clearedCount > 0 ? restoreView : clearView}
+            sx={{ px: 1, minHeight: 44 }}
           >
-            Clear
+            {clearedCount > 0 ? 'Show all' : 'Clear'}
           </Button>
-        )}
-        {needle && shown && visibleSource && (
-          <Typography role="status" sx={{ color: 'md.onSurfaceVariant', fontVariantNumeric: 'tabular-nums' }}>
-            {shown.length} of {visibleSource.length}
-          </Typography>
-        )}
-        <FormControlLabel
-          label="Follow tail"
-          labelPlacement="start"
-          control={<Switch checked={follow} onChange={() => setPaused(follow ? (lines ?? []) : null)} />}
-          sx={{ m: 0, gap: 1.5, '& .MuiFormControlLabel-label': { typography: 'button' } }}
-        />
+          {needle && shown && visibleSource && (
+            <Typography role="status" variant="body2" sx={{ color: 'md.onSurfaceVariant', fontVariantNumeric: 'tabular-nums' }}>
+              {shown.length} of {visibleSource.length}
+            </Typography>
+          )}
+          <FormControlLabel
+            label="Follow tail"
+            labelPlacement="start"
+            control={<Switch checked={follow} onChange={() => setPaused(follow ? (lines ?? []) : null)} />}
+            sx={{ m: 0, ml: 'auto', pr: 0.5, gap: 1, minHeight: 44, '& .MuiFormControlLabel-label': { typography: 'button' } }}
+          />
+        </Box>
       </Box>
 
       {error && (
-        <Alert severity="error" sx={{ mb: 1.5 }}>
+        <Alert severity="error" sx={{ mb: 1.5, '& .MuiAlert-message': { maxHeight: 'min(12rem, 30dvh)', overflow: 'auto' } }}>
           {error}
         </Alert>
       )}
@@ -205,11 +215,11 @@ export default function Logs({ lines, error }) {
               key={index}
               data-line-idx={index}
               sx={{
-                px: 2,
+                pr: { xs: 1.5, sm: 2 },
                 whiteSpace: 'pre-wrap',
                 overflowWrap: 'anywhere',
-                pl: '4em',
-                textIndent: '-2em',
+                pl: { xs: '2em', sm: '4em' },
+                textIndent: { xs: '-1em', sm: '-2em' },
                 ...(isStart && index > 0 && { mt: 0.75, pt: 0.5, borderTop: 1, borderColor: 'md.outlineVariant' }),
                 ...EMPHASIS[logLevel(line)],
                 ...(isSelected && {

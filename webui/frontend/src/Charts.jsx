@@ -5,10 +5,13 @@ import Autocomplete from '@mui/material/Autocomplete';
 import Box from '@mui/material/Box';
 import ButtonBase from '@mui/material/ButtonBase';
 import IconButton from '@mui/material/IconButton';
+import MenuItem from '@mui/material/MenuItem';
+import Select from '@mui/material/Select';
 import TextField from '@mui/material/TextField';
 import ToggleButton from '@mui/material/ToggleButton';
 import ToggleButtonGroup from '@mui/material/ToggleButtonGroup';
 import Typography from '@mui/material/Typography';
+import useMediaQuery from '@mui/material/useMediaQuery';
 import { ChartsReferenceLine } from '@mui/x-charts/ChartsReferenceLine';
 import { LineChart } from '@mui/x-charts/LineChart';
 import { useEffect, useMemo, useState } from 'react';
@@ -106,6 +109,8 @@ const PRESETS = [
   },
 ];
 
+const PRESET_OPTIONS = [...PRESETS, { id: 'custom', label: 'Custom' }];
+
 /** A chart is a default/group id string, or {key, rate} for a single metric. */
 export const chartId = (chart) => (typeof chart === 'string' ? chart : chart.key);
 
@@ -200,7 +205,7 @@ export function useCharts() {
   const [preset, setPreset] = useStored(
     'faf.charts.preset',
     'overview',
-    (v) => v === 'custom' || PRESETS.some((p) => p.id === v),
+    (v) => PRESET_OPTIONS.some((p) => p.id === v),
   );
   const [customCharts, setCustomCharts] = useStored('faf.charts.custom', PRESETS[0].charts, isValidChartList);
   const [range, setRange] = useStored('faf.range', 900, (v) => RANGES.some(([seconds]) => seconds === v));
@@ -297,7 +302,7 @@ function findNearestIndex(data, targetMs, maxDistMs) {
   return bestDiff <= maxDistMs ? bestIdx : null;
 }
 
-function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogglePin, onRemove }) {
+function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogglePin, onRemove, compactEmpty }) {
   const [hidden, setHidden] = useState(() => new Set());
   const data = useMemo(() => (history ? rows(history, spec, range) : []), [history, spec, range]);
   const empty = !data.some((row) => spec.series.some((_, n) => row[`s${n}`] != null));
@@ -346,10 +351,15 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
       sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '12px', p: 1, minWidth: 0 }}
     >
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, pl: 1 }}>
-        <Typography variant="subtitle2" component="h4" noWrap title={spec.title} sx={{ flex: 1, minWidth: 0 }}>
+        <Typography variant="subtitle2" component="h4" sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
           {spec.title}
         </Typography>
-        {activeRow && (
+        {empty && compactEmpty && (
+          <Typography variant="caption" sx={{ color: 'md.onSurfaceVariant' }}>
+            {history || !spec.series.length ? 'No data' : 'Loading…'}
+          </Typography>
+        )}
+        {!empty && activeRow && (
           <Typography
             variant="caption"
             sx={{ color: isPinned ? 'md.primary' : 'md.onSurfaceVariant', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
@@ -363,7 +373,7 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
         </IconButton>
       </Box>
 
-      {multi && (
+      {multi && !empty && (
         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5, px: 1, pb: 0.5 }}>
           {spec.series.map((s, n) => {
             const isHidden = hidden.has(n);
@@ -378,6 +388,8 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 0.5,
+                  maxWidth: '100%',
+                  overflowWrap: 'anywhere',
                   px: 0.75,
                   py: 0.25,
                   borderRadius: '8px',
@@ -405,18 +417,17 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
         </Box>
       )}
 
-      {empty ? (
-        <Box sx={{ height: HEIGHT, display: 'grid', placeItems: 'center', color: 'md.onSurfaceVariant' }}>
-          {history ? 'No data' : 'Loading…'}
-        </Box>
-      ) : (
+      {empty && !compactEmpty && (
+        <Box sx={{ height: HEIGHT, display: 'grid', placeItems: 'center', color: 'md.onSurfaceVariant' }}>No data</Box>
+      )}
+      {!empty && (
         <LineChart
           height={HEIGHT}
           dataset={data}
           skipAnimation
           hideLegend
           grid={{ horizontal: true }}
-          margin={{ top: 8, right: 16, bottom: 0, left: 0 }}
+          margin={{ top: 8, right: 24, bottom: 0, left: 0 }}
           axisHighlight={{ x: 'line' }}
           highlightedAxis={activeIndex != null ? [{ axisId: 'time', dataIndex: activeIndex }] : []}
           onHighlightedAxisChange={(items) => {
@@ -523,7 +534,8 @@ function Picker({ state, available }) {
       onChange={(_, option) => option && state.add(option.chart)}
       noOptionsText="No metrics"
       renderInput={(params) => <TextField {...params} label="Add chart" />}
-      sx={{ flex: '1 1 14rem', maxWidth: 360, '& .MuiOutlinedInput-root': { borderRadius: '12px' } }}
+      slotProps={{ popper: { sx: { minWidth: 'min(360px, 100vw - 24px)', overflowWrap: 'anywhere' } } }}
+      sx={{ minWidth: 0, '& .MuiOutlinedInput-root': { height: 40, borderRadius: '12px' } }}
     />
   );
 }
@@ -534,6 +546,7 @@ export default function Charts({ state, available, active }) {
   const [hoverTime, setHoverTime] = useState(null);
   const [pinnedTime, setPinnedTime] = useState(null);
   const { charts, range, preset, setPreset } = state;
+  const compact = useMediaQuery((theme) => theme.breakpoints.down('md'));
 
   useEffect(() => {
     if (pinnedTime == null) return undefined;
@@ -570,24 +583,51 @@ export default function Charts({ state, available, active }) {
 
   return (
     <Box component="section" aria-labelledby="charts-heading">
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5, mb: 1 }}>
-        <Typography id="charts-heading" variant="h6" component="h3" sx={{ px: 0.5 }}>
-          Charts
-        </Typography>
-        <ToggleButtonGroup exclusive value={preset} onChange={(_, next) => next && setPreset(next)} aria-label="Chart presets">
-          {PRESETS.map((p) => (
-            <ToggleButton key={p.id} value={p.id}>
-              {p.label}
-            </ToggleButton>
-          ))}
-          <ToggleButton value="custom">Custom</ToggleButton>
-        </ToggleButtonGroup>
+      <Box
+        sx={{
+          display: 'grid',
+          gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', md: 'auto minmax(0, 1fr)', lg: 'auto auto minmax(0, 1fr)' },
+          alignItems: 'center',
+          gap: { xs: 1, sm: 1.5, lg: 2 },
+          mb: 1.5,
+        }}
+      >
+        <Box sx={{ gridColumn: { xs: '1 / -1', lg: 'auto' }, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2 }}>
+          <Typography id="charts-heading" variant="h6" component="h3" sx={{ px: 0.5 }}>
+            Charts
+          </Typography>
+          <ToggleButtonGroup exclusive value={range} onChange={(_, next) => next && state.setRange(next)} aria-label="Time range">
+            {RANGES.map(([seconds, label]) => (
+              <ToggleButton key={seconds} value={seconds}>
+                {label}
+              </ToggleButton>
+            ))}
+          </ToggleButtonGroup>
+        </Box>
+        {compact ? (
+          <Select
+            size="small"
+            value={preset}
+            onChange={(e) => setPreset(e.target.value)}
+            inputProps={{ 'aria-label': 'Chart presets' }}
+            sx={{ height: 40, borderRadius: '12px' }}
+          >
+            {PRESET_OPTIONS.map((p) => <MenuItem key={p.id} value={p.id}>{p.label}</MenuItem>)}
+          </Select>
+        ) : (
+          <ToggleButtonGroup exclusive value={preset} onChange={(_, next) => next && setPreset(next)} aria-label="Chart presets">
+            {PRESET_OPTIONS.map((p) => <ToggleButton key={p.id} value={p.id}>{p.label}</ToggleButton>)}
+          </ToggleButtonGroup>
+        )}
+        <Picker state={state} available={available} />
         {pinnedTime != null && (
           <ButtonBase
             onClick={() => setPinnedTime(null)}
             aria-label="Clear pinned crosshair"
             title="Click or press Esc to unpin crosshair"
             sx={{
+              gridColumn: '1 / -1',
+              justifySelf: 'start',
               display: 'inline-flex',
               alignItems: 'center',
               gap: 0.5,
@@ -605,16 +645,6 @@ export default function Charts({ state, available, active }) {
             <CloseRounded sx={{ fontSize: 16 }} />
           </ButtonBase>
         )}
-        <Box sx={{ ml: 'auto', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5 }}>
-          <ToggleButtonGroup exclusive value={range} onChange={(_, next) => next && state.setRange(next)} aria-label="Time range">
-            {RANGES.map(([seconds, label]) => (
-              <ToggleButton key={seconds} value={seconds}>
-                {label}
-              </ToggleButton>
-            ))}
-          </ToggleButtonGroup>
-          <Picker state={state} available={available} />
-        </Box>
       </Box>
       {error && (
         <Alert severity="error" sx={{ mb: 1 }}>
@@ -629,6 +659,7 @@ export default function Charts({ state, available, active }) {
           <Chart
             key={id}
             spec={spec}
+            compactEmpty={compact || !history?.t.length}
             history={history}
             range={range}
             activeTime={activeTime}

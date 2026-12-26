@@ -95,6 +95,7 @@ function CopyBlock({ code, label }) {
           p: 1.25,
           borderRadius: '10px',
           bgcolor: 'md.surfaceContainerHighest',
+          color: 'md.onSurface',
           fontFamily: mono,
           fontSize: '0.75rem',
           lineHeight: 1.5,
@@ -104,7 +105,7 @@ function CopyBlock({ code, label }) {
           {code}
         </Box>
         <Tooltip title={copied ? 'Copied' : 'Copy'}>
-          <IconButton size="small" onClick={copy} aria-label={`Copy ${label || 'command'}`}>
+          <IconButton onClick={copy} aria-label={`Copy ${label || 'command'}`} sx={{ width: 44, height: 44, m: -0.75 }}>
             {copied ? <CheckRounded fontSize="small" /> : <ContentCopyRounded fontSize="small" />}
           </IconButton>
         </Tooltip>
@@ -207,17 +208,21 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
   return (
     <Alert
       severity="warning"
-      icon={<LockOutlined fontSize="small" />}
-      sx={{ mb: 1.5, borderRadius: '14px' }}
-      action={
-        <Button size="small" color="inherit" onClick={onOpenHelp} sx={{ textTransform: 'none', whiteSpace: 'nowrap' }}>
+      icon={false}
+      sx={{
+        mb: 1.5,
+        borderRadius: '14px',
+        '& .MuiAlert-message': { width: '100%' },
+      }}
+    >
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+        <LockOutlined fontSize="small" />
+        <Typography variant="subtitle2">Path access issue ({modeLabel(mode)})</Typography>
+        <Button size="small" color="inherit" onClick={onOpenHelp} sx={{ ml: 'auto', px: 1, minHeight: 44, flexShrink: 0 }}>
           All tips
         </Button>
-      }
-    >
-      <Typography variant="subtitle2" sx={{ mb: 0.5 }}>
-        Path access issue ({modeLabel(mode)}): {summary}
-      </Typography>
+      </Box>
+      {summary}
       {offerRam && (
         <Box sx={{ my: 0.75 }}>
           <Button
@@ -227,9 +232,9 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
             startIcon={<MemoryRounded fontSize="small" />}
             disabled={switchingRam}
             onClick={onSwitchRamCache}
-            sx={{ textTransform: 'none', borderRadius: '8px' }}
+            sx={{ textTransform: 'none', borderRadius: '8px', minHeight: 44 }}
           >
-            {switchingRam ? 'Switching…' : 'Use RAM prompt cache (no disk setup)'}
+            {switchingRam ? 'Switching…' : 'Use RAM prompt cache'}
           </Button>
         </Box>
       )}
@@ -250,7 +255,8 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
             color="inherit"
             endIcon={<ExpandMoreRounded sx={{ transform: showManual ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }} />}
             onClick={() => setShowManual((v) => !v)}
-            sx={{ textTransform: 'none', px: 0.5 }}
+            aria-expanded={showManual}
+            sx={{ textTransform: 'none', px: 0.5, minHeight: 44 }}
           >
             Manual commands
           </Button>
@@ -281,13 +287,13 @@ export function PermissionsDialog({ open, onClose, env, weightsPath, cacheDir, p
     issues: issues || [],
   });
   return (
-    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%' } } }}>
+      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, px: { xs: 2, sm: 3 }, typography: { xs: 'h6', sm: 'h4' } }}>
         <LockOutlined fontSize="small" />
         Permissions & mounts
-        <Chip size="small" label={modeLabel(mode)} sx={{ ml: 'auto' }} />
+        <Chip size="small" label={modeLabel(mode)} sx={{ ml: 'auto', display: { xs: 'none', sm: 'inline-flex' } }} />
       </DialogTitle>
-      <DialogContent dividers sx={{ py: 1.5 }}>
+      <DialogContent dividers sx={{ py: 1.5, px: { xs: 2, sm: 3 } }}>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
           Detected runtime: <b>{modeLabel(mode)}</b>
           {env?.engine_user ? ` (engine user: ${env.engine_user}` : ''}
@@ -311,7 +317,8 @@ export function PermissionsDialog({ open, onClose, env, weightsPath, cacheDir, p
               color="inherit"
               endIcon={<ExpandMoreRounded sx={{ transform: showManual ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }} />}
               onClick={() => setShowManual((v) => !v)}
-              sx={{ textTransform: 'none', px: 0.5 }}
+              aria-expanded={showManual}
+              sx={{ textTransform: 'none', px: 0.5, minHeight: 44 }}
             >
               Manual commands
             </Button>

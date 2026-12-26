@@ -101,7 +101,7 @@ export function ConfirmDialog({ request, onClose }) {
     <Dialog open={Boolean(request)} onClose={onClose} maxWidth="xs" fullWidth>
       <DialogTitle>{title}</DialogTitle>
       <DialogContent>{body}</DialogContent>
-      <DialogActions>
+      <DialogActions sx={{ flexWrap: 'wrap', '& > button': { px: { xs: 1.5, sm: 2.5 } } }}>
         <Button variant="text" onClick={onClose}>
           Cancel
         </Button>
@@ -122,7 +122,7 @@ export function ConfirmDialog({ request, onClose }) {
 
 export function Empty({ icon: Icon, title, children }) {
   return (
-    <Box sx={{ display: 'grid', justifyItems: 'center', textAlign: 'center', gap: 1.5, py: 5, px: 2 }}>
+    <Box sx={{ display: 'grid', justifyItems: 'center', textAlign: 'center', gap: 1.5, py: 5, px: 2, overflowWrap: 'anywhere' }}>
       <Box
         sx={{
           width: 72,
@@ -139,7 +139,7 @@ export function Empty({ icon: Icon, title, children }) {
       <Typography variant="h5" component="h2">
         {title}
       </Typography>
-      {children && <Typography sx={{ color: 'md.onSurfaceVariant', overflowWrap: 'anywhere' }}>{children}</Typography>}
+      {children && <Typography component="div" sx={{ color: 'md.onSurfaceVariant' }}>{children}</Typography>}
     </Box>
   );
 }

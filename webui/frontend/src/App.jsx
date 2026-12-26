@@ -2,6 +2,7 @@ import ArticleOutlined from '@mui/icons-material/ArticleOutlined';
 import ArticleRounded from '@mui/icons-material/ArticleRounded';
 import BoltRounded from '@mui/icons-material/BoltRounded';
 import BrightnessAutoRounded from '@mui/icons-material/BrightnessAutoRounded';
+import CloseRounded from '@mui/icons-material/CloseRounded';
 import CloudOffRounded from '@mui/icons-material/CloudOffRounded';
 import DarkModeRounded from '@mui/icons-material/DarkModeRounded';
 import LightModeRounded from '@mui/icons-material/LightModeRounded';
@@ -136,6 +137,10 @@ export default function App() {
   const [setupState, setSetupState] = useState({ open: false, step: 0 });
   const autoOpenedSetup = useRef(false);
   const notify = (message) => setToast({ open: true, message });
+  const notifySettings = (message) => {
+    if (readPage() === 'settings') setToast({ open: true, message, local: true });
+  };
+  const dismiss = () => setToast((t) => ({ ...t, open: false }));
 
   useEffect(() => {
     api('/api/webui/config').then(
@@ -164,6 +169,7 @@ export default function App() {
   useEffect(() => {
     const sync = () => {
       setPage(readPage());
+      setToast((t) => (t.local ? { ...t, open: false } : t));
       window.scrollTo(0, 0);
     };
     window.addEventListener('hashchange', sync);
@@ -249,7 +255,7 @@ export default function App() {
   const lastLine = logs?.findLast((line) => line.trim());
 
   return (
-    <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, minHeight: '100dvh' }}>
+    <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, minHeight: '100dvh', pl: 'env(safe-area-inset-left)', pr: 'env(safe-area-inset-right)' }}>
       <Box
         component="header"
         sx={{
@@ -261,14 +267,25 @@ export default function App() {
           height: '100dvh',
           position: 'sticky',
           top: 0,
-          py: 2,
+          overflowY: 'auto',
+          '& > *': { flexShrink: 0 },
+          pt: 'max(16px, env(safe-area-inset-top))',
+          pb: 'max(16px, env(safe-area-inset-bottom))',
           px: 1,
+          '@media (max-height: 480px)': {
+            pt: 'max(4px, env(safe-area-inset-top))',
+            pb: 'max(4px, env(safe-area-inset-bottom))',
+            '& nav': { mt: 0, gap: 0 },
+            '& nav a': { py: 0.25 },
+          },
         }}
       >
-        <Mark size={48} />
-        <Typography variant="caption" sx={{ mt: 0.5, fontWeight: 600 }}>
-          faf
-        </Typography>
+        <Box sx={{ textAlign: 'center', '@media (max-height: 480px)': { display: 'none' } }}>
+          <Mark size={48} />
+          <Typography variant="caption" component="div" sx={{ mt: 0.5, fontWeight: 600 }}>
+            faf
+          </Typography>
+        </Box>
         <Box component="nav" aria-label="Main" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, width: '100%', mt: 3, mb: 'auto' }}>
           <Destinations page={page} />
         </Box>
@@ -280,7 +297,13 @@ export default function App() {
         <ThemeToggle />
       </Box>
 
-      <Box component="header" sx={{ display: { xs: 'flex', sm: 'none' }, alignItems: 'center', gap: 1.5, px: 2, height: 64 }}>
+      <Box
+        component="header"
+        sx={{
+          display: { xs: 'flex', sm: 'none' }, alignItems: 'center', gap: 1.5, px: 2,
+          height: 64, mt: 'env(safe-area-inset-top)', '@media (max-height: 440px)': { height: 48 },
+        }}
+      >
         <Mark size={36} />
         <Typography variant="h5" component="span" sx={{ mr: 'auto' }}>
           faf
@@ -336,7 +359,7 @@ export default function App() {
                 selected={selected}
                 onSelect={setSelected}
                 ask={setQuestion}
-                notify={notify}
+                notify={notifySettings}
                 refresh={refresh}
                 onAction={act}
                 scanDirsCount={webuiConfig?.scan_dirs?.length ?? 0}
@@ -381,11 +404,22 @@ export default function App() {
         notify={notify}
       />
       <Snackbar
+        key={toast.message}
         open={toast.open}
         message={toast.message}
         autoHideDuration={6000}
-        onClose={(_, reason) => reason !== 'clickaway' && setToast((t) => ({ ...t, open: false }))}
-        sx={{ bottom: { xs: 96, sm: 24 } }}
+        onClose={(_, reason) => reason !== 'clickaway' && dismiss()}
+        action={
+          <IconButton size="small" aria-label="Dismiss notification" onClick={dismiss}>
+            <CloseRounded fontSize="small" />
+          </IconButton>
+        }
+        sx={{
+          bottom: { xs: 'calc(88px + env(safe-area-inset-bottom))', sm: 24 },
+          left: { xs: 12, sm: 'calc(104px + env(safe-area-inset-left))' },
+          right: { xs: 12, sm: 'max(24px, env(safe-area-inset-right))' },
+          maxWidth: { sm: 480 },
+        }}
       />
     </Box>
   );

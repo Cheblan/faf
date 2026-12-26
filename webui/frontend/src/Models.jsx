@@ -127,8 +127,8 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
       <Box
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: '48px minmax(0, 1fr)', md: '48px minmax(0, 1fr) 96px 264px' },
-          columnGap: 2,
+          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 96px 264px' },
+          columnGap: { xs: 1.5, sm: 2 },
           rowGap: 1,
           alignItems: 'center',
           px: 2,
@@ -138,8 +138,8 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
         <Box
           sx={{
             alignSelf: { xs: 'start', md: 'center' },
-            width: 48,
-            height: 48,
+            width: { xs: 40, sm: 48 },
+            height: { xs: 40, sm: 48 },
             display: 'grid',
             placeItems: 'center',
             borderRadius: '12px',
@@ -163,7 +163,7 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
               </Box>
             )}
           </Box>
-          <Typography>
+          <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
             {facts.join(' · ')}
             {profile.weights_bytes != null && (
               <Box component="span" sx={{ display: { md: 'none' } }}>
@@ -292,6 +292,7 @@ function NewProfileDialog({ profiles, onClose, onDone }) {
         <TextField
           select
           fullWidth
+          sx={{ '& .MuiSelect-select': { whiteSpace: 'normal' } }}
           label="Start from"
           value={source}
           onChange={(e) => setSource(e.target.value)}
