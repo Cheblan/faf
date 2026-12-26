@@ -208,13 +208,7 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
     <Alert
       severity="warning"
       icon={<LockOutlined fontSize="small" />}
-      sx={{
-        mb: 1.5,
-        borderRadius: '14px',
-        alignItems: 'flex-start',
-        flexWrap: { xs: 'wrap', sm: 'nowrap' },
-        '& .MuiAlert-message': { flex: '1 1 180px', overflowWrap: 'anywhere' },
-      }}
+      sx={{ mb: 1.5, borderRadius: '14px' }}
       action={
         <Button size="small" color="inherit" onClick={onOpenHelp} sx={{ textTransform: 'none', whiteSpace: 'nowrap' }}>
           All tips
@@ -235,7 +229,7 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
             onClick={onSwitchRamCache}
             sx={{ textTransform: 'none', borderRadius: '8px' }}
           >
-            {switchingRam ? 'Switching…' : 'Use RAM prompt cache'}
+            {switchingRam ? 'Switching…' : 'Use RAM prompt cache (no disk setup)'}
           </Button>
         </Box>
       )}
@@ -287,11 +281,11 @@ export function PermissionsDialog({ open, onClose, env, weightsPath, cacheDir, p
     issues: issues || [],
   });
   return (
-    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%' } } }}>
+    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
         <LockOutlined fontSize="small" />
         Permissions & mounts
-        <Chip size="small" label={modeLabel(mode)} sx={{ ml: 'auto', display: { xs: 'none', sm: 'inline-flex' } }} />
+        <Chip size="small" label={modeLabel(mode)} sx={{ ml: 'auto' }} />
       </DialogTitle>
       <DialogContent dividers sx={{ py: 1.5 }}>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>

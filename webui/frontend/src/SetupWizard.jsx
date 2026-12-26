@@ -124,7 +124,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
       onClose={busy ? undefined : onClose}
       fullWidth
       maxWidth="sm"
-      slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%', borderRadius: '16px', bgcolor: 'md.surfaceContainerHigh' } } }}
+      slotProps={{ paper: { sx: { borderRadius: '16px', bgcolor: 'md.surfaceContainerHigh' } } }}
     >
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, pb: 1 }}>
         <Typography variant="h6" component="span" sx={{ mr: 'auto' }}>
@@ -135,7 +135,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
         </IconButton>
       </DialogTitle>
 
-      <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1, px: { xs: 2, sm: 3 } }}>
+      <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1 }}>
         <Stepper activeStep={step} alternativeLabel>
           {STEPS.map((label) => (
             <Step key={label}>
@@ -152,7 +152,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
               Configure which directories the Web UI scans for model weights, tokenizers, n-gram tables, and LoRA adapters.
               CLI users can continue editing <Box component="span" sx={{ fontFamily: mono }}>.conf</Box> files directly at any time.
             </Typography>
-            <Box sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
+            <Box sx={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
               <Typography variant="body2" color="md.onSurfaceVariant">Runtime</Typography>
               <Typography variant="body2" sx={{ fontFamily: mono }}>{config?.runtime || 'auto'}</Typography>
               <Typography variant="body2" color="md.onSurfaceVariant">Target</Typography>
@@ -222,7 +222,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                 disabled={busy}
                 sx={{ '& .MuiOutlinedInput-root': { borderRadius: '10px', fontFamily: mono } }}
               />
-              <Button variant="contained" startIcon={<AddRounded />} disabled={busy || !newDir.trim()} onClick={addDir} sx={{ flexShrink: 0, px: { xs: 1, sm: 2 } }}>
+              <Button variant="contained" startIcon={<AddRounded />} disabled={busy || !newDir.trim()} onClick={addDir} sx={{ flexShrink: 0 }}>
                 Add
               </Button>
             </Box>

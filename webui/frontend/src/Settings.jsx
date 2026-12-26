@@ -1133,7 +1133,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
           </TextField>
         )}
         <Box ref={setToolbar} sx={{ display: 'contents' }} />
-        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, ml: { md: 'auto' } }}>
+        <Box sx={{ display: 'flex', gap: 1, ml: { md: 'auto' } }}>
           <Button
             size="small"
             variant="outlined"
