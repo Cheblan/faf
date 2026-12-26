@@ -53,15 +53,24 @@ RUN mkdir -p /opt/faf/bin /opt/faf/share && \
     cp -r presets /opt/faf/ && \
     cp LICENSE THIRD_PARTY.md /opt/faf/share/
 
-# --- Stage 2: Runtime ---
-FROM ${BASE_IMAGE} AS runtime
+# --- Stage 2: Root filesystem ---
+FROM ${BASE_IMAGE} AS rootfs
 
 COPY --from=build /opt/faf /opt/faf
+COPY deploy/container/make-rootfs.sh /tmp/make-rootfs.sh
+RUN bash /tmp/make-rootfs.sh /rootfs
 
-ENV PATH=/opt/faf/bin:/usr/bin:/bin \
+# --- Stage 3: Runtime ---
+FROM scratch AS runtime
+
+COPY --from=rootfs /rootfs/ /
+
+ENV PATH=/opt/faf/bin:/usr/bin \
     LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib/llvm/lib:/usr/lib \
     FAF_MODELS_DIR=/models \
     HSA_DISABLE_COREDUMP_ON_EXCEPTION=1
+
+LABEL org.opencontainers.image.source="https://github.com/Cheblan/faf"
 
 VOLUME /models
 EXPOSE 5300
