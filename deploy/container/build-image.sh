@@ -27,6 +27,7 @@ commit=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 echo "build-image: building faf:$tag ($commit) using $ENGINE on Arch Linux base..."
 
 $ENGINE build \
+    --platform linux/amd64 \
     --label org.opencontainers.image.revision="$commit" \
     --label org.opencontainers.image.version="$tag" \
     --label org.opencontainers.image.source=https://github.com/Cheblan/faf \
