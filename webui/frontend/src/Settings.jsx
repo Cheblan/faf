@@ -1165,8 +1165,12 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             sx={{
               flex: { xs: '1 1 9rem', sm: '1 1 10rem', md: '0 0 248px' },
               minWidth: 0,
+              '& .MuiInputLabel-root': { pointerEvents: 'none' },
               '& .MuiOutlinedInput-root': { minHeight: 48, borderRadius: '12px' },
-              '& .MuiSelect-select': { pl: 1.5, whiteSpace: 'normal', overflowWrap: 'anywhere' },
+              '& .MuiOutlinedInput-root .MuiSelect-select': {
+                display: 'flex', alignItems: 'center', boxSizing: 'border-box', minHeight: 48,
+                pl: 1.5, py: 0.5, lineHeight: 1.25, whiteSpace: 'normal', textWrap: 'balance', overflowWrap: 'anywhere',
+              },
             }}
           >
             {names.map((n) => (

@@ -71,6 +71,7 @@ const disabledFill = (theme) => ({
 });
 
 export default createTheme({
+  motion: { reducedMotion: 'system' },
   cssVariables: { colorSchemeSelector: 'data' },
   colorSchemes: { light: scheme(light), dark: scheme(dark) },
   shape: { borderRadius: 4 },
@@ -344,6 +345,7 @@ export default createTheme({
       styleOverrides: { root: { backgroundImage: 'none' } },
     },
     MuiMenu: {
+      defaultProps: { transitionDuration: { enter: 160, exit: 100 } },
       styleOverrides: {
         paper: ({ theme }) => ({
           marginTop: 4,
