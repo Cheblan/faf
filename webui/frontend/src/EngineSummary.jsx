@@ -16,7 +16,7 @@ import Skeleton from '@mui/material/Skeleton';
 import Typography from '@mui/material/Typography';
 import { mono } from './theme.jsx';
 import { WavyProgress } from './ui.jsx';
-import { duration, missingFiles } from './util.js';
+import { duration, profileProblem } from './util.js';
 
 // Every state has its own icon and word, so colour is never the only signal.
 const STATES = {
@@ -101,7 +101,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
     compact && timing,
   ].filter(Boolean);
   // What Start or Restart would load cannot start without these.
-  const lacking = (shownName ? profile : profiles[0])?.missing ?? [];
+  const problem = profileProblem(shownName ? profile : profiles[0], engine);
 
   const button = (action, text, ButtonIcon, variant) => (
     <Button
@@ -116,7 +116,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
         status === 'stopping' ||
         (Boolean(pending) && pending !== action) ||
         !profiles.length ||
-        (action !== 'stop' && lacking.length > 0)
+        (action !== 'stop' && Boolean(problem))
       }
       onClick={() => onAction(action, action === 'start' ? targetName : undefined)}
     >
@@ -203,8 +203,8 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
         {actions.length > 0 && <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>{actions}</Box>}
       </Box>
 
-      {lacking.length > 0 && !guidance && !offline && !loading && (
-        <Typography sx={{ mt: 1, fontWeight: 600 }}>{missingFiles(lacking)}</Typography>
+      {problem && !guidance && !offline && !loading && (
+        <Typography sx={{ mt: 1, fontWeight: 600, overflowWrap: 'anywhere' }}>{problem}</Typography>
       )}
 
       {loading && (
@@ -222,8 +222,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
       {(status === 'failed' || guidance) && (
         <Box role="alert" sx={{ mt: compact ? 1 : 2 }}>
           <Typography sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 120, overflow: 'auto' }}>
-            {engine.detail || 'The engine stopped unexpectedly.'}
-            {status === 'failed' && engine.exit_code != null && ` (exit code ${engine.exit_code})`}
+            {engine.detail || (engine.exit_code != null ? `The engine exited with code ${engine.exit_code}.` : 'The engine stopped unexpectedly.')}
           </Typography>
           {guidance && (
             <Box

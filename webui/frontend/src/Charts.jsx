@@ -574,7 +574,16 @@ export default function Charts({ state, available, active }) {
         <Typography id="charts-heading" variant="h6" component="h3" sx={{ px: 0.5 }}>
           Charts
         </Typography>
-        <ToggleButtonGroup exclusive value={preset} onChange={(_, next) => next && setPreset(next)} aria-label="Chart presets">
+        <ToggleButtonGroup
+          exclusive
+          value={preset}
+          onChange={(_, next) => next && setPreset(next)}
+          aria-label="Chart presets"
+          sx={{
+            flexWrap: 'wrap',
+            '& .MuiToggleButton-root': { flexGrow: 1, whiteSpace: 'nowrap', ml: 0, borderRadius: '8px' },
+          }}
+        >
           {PRESETS.map((p) => (
             <ToggleButton key={p.id} value={p.id}>
               {p.label}

@@ -44,6 +44,7 @@ type modelBundle struct {
 	Remaining int64       `json:"remaining_bytes"`
 	Available *int64      `json:"available_bytes"`
 	Blocked   string      `json:"blocked"`
+	badFile   string      // existing file that failed verification
 }
 
 type downloadJob struct {
@@ -144,17 +145,38 @@ func (a *app) changeDownload(id string, stop, verifyOnly bool) error {
 		case err == nil:
 			d.job.State = "complete"
 			d.models[i].Files = m.Files
-			d.models[i].Blocked = ""
+			d.models[i].Blocked, d.models[i].badFile = "", ""
 		case ctx.Err() != nil:
 			d.job.State = "cancelled"
 		default:
 			d.job.State, d.job.Error = "failed", err.Error()
 			// Keep a known mismatch visible even after checking another model.
 			if errors.Is(err, errExistingChecksum) {
-				d.models[i].Blocked = err.Error()
+				d.models[i].Blocked, d.models[i].badFile = err.Error(), d.job.File
 			}
 		}
 	})
+	return nil
+}
+
+// A failed check applies only to profiles that use that exact file. An
+// unverified local bundle remains usable until a mismatch is established.
+func (a *app) checksumIssue(files []pathCheckRequest) *pathCheckResult {
+	d := &a.downloads
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, model := range d.models {
+		if model.badFile == "" {
+			continue
+		}
+		path := filepath.Join(a.defaultScanDirs()[0], model.Dir, model.badFile)
+		for _, file := range files {
+			if filepath.Clean(file.Path) == path {
+				return &pathCheckResult{Key: file.Key, Path: path, Mode: file.Mode,
+					Status: "checksum_mismatch", Detail: model.Blocked}
+			}
+		}
+	}
 	return nil
 }
 

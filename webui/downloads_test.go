@@ -34,8 +34,14 @@ func TestDownloadCatalogMatchesProfiles(t *testing.T) {
 			t.Fatal(m)
 		}
 		want := []string{v["weights"], v["tokenizer"], filepath.Join(root, m.Dir, "vision.faf")}
+		summary, err := a.summary(m.ID)
+		must(t, err)
+		if slices.Contains(summary.Missing, "ngram") != (v["ngram"] != "") {
+			t.Fatalf("%s before download: unexpected missing files %v", m.ID, summary.Missing)
+		}
 		if v["ngram"] != "" {
-			want = append(want, v["ngram"])
+			want = append(want, v["ngram"], filepath.Join(root, m.Dir, "config.json"),
+				filepath.Join(root, m.Dir, "preprocessor_config.json"))
 		}
 		for _, f := range m.Files {
 			hash, err := hex.DecodeString(f.SHA256)
@@ -46,6 +52,31 @@ func TestDownloadCatalogMatchesProfiles(t *testing.T) {
 		}
 		if len(m.Files) != len(want) || filepath.Base(v["weights"]) != m.Files[len(m.Files)-1].Name {
 			t.Fatal(m.ID, want)
+		}
+		// A four-file Qwen download used to look complete but fail during
+		// engine startup. Check the profile against a directory missing JSON.
+		must(t, os.MkdirAll(filepath.Join(root, m.Dir), 0o755))
+		for _, file := range m.Files {
+			if file.Name != "config.json" && file.Name != "preprocessor_config.json" {
+				must(t, os.WriteFile(filepath.Join(root, m.Dir, file.Name), nil, 0o644))
+			}
+		}
+		if v["ngram"] == "" {
+			writeTestFaf(t, v["weights"], "mistral5")
+		} else {
+			partial, err := a.summary(m.ID)
+			must(t, err)
+			if !slices.Equal(partial.Missing, []string{"config.json", "preprocessor_config.json"}) {
+				t.Fatal(m.ID, partial.Missing)
+			}
+			for _, name := range partial.Missing {
+				must(t, os.WriteFile(filepath.Join(root, m.Dir, name), nil, 0o644))
+			}
+		}
+		complete, err := a.summary(m.ID)
+		must(t, err)
+		if len(complete.Missing) != 0 {
+			t.Fatal(m.ID, complete.Missing)
 		}
 		if checker != "" {
 			clone, err := a.createFromTemplate("copy-"+m.ID, m.ID)
@@ -302,6 +333,7 @@ func TestDownloadVerifyOnly(t *testing.T) {
 	})
 	dir := filepath.Dir(part)
 	file := filepath.Join(dir, "weights.faf")
+	must(t, os.WriteFile(filepath.Join(a.dir, "local.conf"), []byte("weights = "+file+"\n"), 0o600))
 	must(t, os.WriteFile(file, []byte("broken"), 0o444))
 	must(t, os.Chmod(dir, 0o555))
 	t.Cleanup(func() { must(t, os.Chmod(dir, 0o755)) })
@@ -327,12 +359,22 @@ func TestDownloadVerifyOnly(t *testing.T) {
 	if m := status(); !m.Installed || !strings.Contains(m.Blocked, "SHA-256") {
 		t.Fatal(m)
 	}
+	profile, err := a.summary("local")
+	must(t, err)
+	if len(profile.PathIssues) != 1 || profile.PathIssues[0].Status != "checksum_mismatch" || profile.PathIssues[0].Path != file {
+		t.Fatal(profile.PathIssues)
+	}
 	must(t, os.Chmod(file, 0o644))
 	must(t, os.WriteFile(file, []byte("abcdef"), 0o644))
 	downloadRequest(t, a, "", verifyTestModel, 202)
 	a.actions.Wait()
 	if job := downloadRequest(t, a, "", "", 200); job.State != "complete" || !job.VerifyOnly || job.Phase != "checking" || job.Bytes != 6 || status().Blocked != "" {
 		t.Fatal(job)
+	}
+	profile, err = a.summary("local")
+	must(t, err)
+	if len(profile.PathIssues) != 0 {
+		t.Fatal(profile.PathIssues)
 	}
 }
 

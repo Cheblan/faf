@@ -27,7 +27,7 @@ type pathCheckResult struct {
 	Key    string `json:"key"`
 	Path   string `json:"path"`
 	Mode   string `json:"mode"`
-	Status string `json:"status"` // "ok", "not_found", "permission_denied", "protect_home"
+	Status string `json:"status"` // "ok", "not_found", "permission_denied", "protect_home", "checksum_mismatch"
 	Detail string `json:"detail,omitempty"`
 }
 

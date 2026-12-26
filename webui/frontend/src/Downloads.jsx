@@ -13,9 +13,14 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useRef, useState } from 'react';
 import { mono } from './theme.jsx';
-import { api, gib, usePoll } from './util.js';
+import { api, gib, profileProblem, usePoll } from './util.js';
 
-const size = (bytes) => bytes >= 2 ** 30 ? gib(bytes) : `${(bytes / 2 ** 20).toFixed(1)}\u00a0MiB`;
+function size(bytes) {
+  if (bytes >= 2 ** 30) return gib(bytes);
+  if (bytes >= 2 ** 20) return `${(bytes / 2 ** 20).toFixed(1)}\u00a0MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)}\u00a0KiB`;
+  return `${bytes}\u00a0B`;
+}
 
 export default function Downloads({ open, setOpen, profiles, scanDirs, engine, pending, disabled, refresh, notify, onEdit, onCreate, onStart }) {
   const [catalog, setCatalog] = useState(null);
@@ -31,17 +36,28 @@ export default function Downloads({ open, setOpen, profiles, scanDirs, engine, p
   const percent = running ? Math.floor(100 * job.bytes / job.total) : 0;
   const id = running ? job.id : selected || job?.id;
   const models = catalog?.models ?? [];
-  const model = models.find((m) => m.id === id) ?? models[0];
-  const target = model && `${catalog.root.replace(/\/$/, '')}/${model.dir}`;
-  const weights = model?.files.find((f) => f.name.endsWith('.faf') && f.name !== 'vision.faf');
-  const matches = profiles.filter((p) => p.weights === `${target}/${weights?.name}`);
+  const root = catalog?.root.replace(/\/$/, '');
+  const weightsPath = (m) => {
+    const weights = m.files.find((f) => f.name.endsWith('.faf') && f.name !== 'vision.faf');
+    return `${root}/${m.dir}/${weights?.name}`;
+  };
+  // The installer leaves files but no Web UI job. Offer to resume before verifying a complete bundle.
+  const partials = models.filter((m) => !m.installed && m.remaining_bytes < m.size);
+  const local = partials.length ? partials : models.filter((m) => m.installed);
+  const activeWeights = profiles.find((p) => p.name === engine?.profile)?.weights;
+  const model = models.find((m) => m.id === id) ?? local.find((m) => weightsPath(m) === activeWeights) ?? local[0] ?? models[0];
+  const target = model && `${root}/${model.dir}`;
+  const weights = model && weightsPath(model);
+  const matches = profiles.filter((p) => p.weights === weights);
   const profile = matches.find((p) => p.name === model?.id) ?? matches[0];
+  const startProblem = profileProblem(profile, engine);
   const last = job?.id === model?.id ? job : null;
-  const problem = error || last?.error || model?.blocked;
+  // An installer run can finish a failed transfer while this dialog is closed.
+  const problem = error || model?.blocked || ((!model?.installed || last?.verify_only) && last?.error);
   const verified = model?.verified && !running && !problem && !loadError;
   const stopped = engine?.status === 'stopped' || (engine?.status === 'failed' && engine.exit_code != null);
   const canStart = verified && stopped && engine.checker_ok !== false && !pending && !busy && !disabled && matches.length === 1 &&
-    !profile.missing.length && !profile.path_issues?.length;
+    !startProblem && !profile.path_issues?.length;
   const partial = model?.remaining_bytes < model?.size;
 
   usePoll(async () => {
@@ -118,7 +134,7 @@ export default function Downloads({ open, setOpen, profiles, scanDirs, engine, p
                 <Box>
                   <Typography variant="body2">{job.file ? `${phase} ${job.file}` : 'Preparing…'}</Typography>
                   <LinearProgress aria-label={phase} variant="determinate" value={percent} sx={{ my: 1 }} />
-                  <Typography variant="body2">{gib(job.bytes)} of {gib(job.total)} · {percent}%</Typography>
+                  <Typography variant="body2">{size(job.bytes)} of {size(job.total)} · {percent}%</Typography>
                   <Typography variant="caption">
                     {job.verify_only ? 'Checking local files against SHA-256. No files will change.'
                       : 'You can close this window. Cancel keeps partial files for your next download.'}
@@ -132,6 +148,7 @@ export default function Downloads({ open, setOpen, profiles, scanDirs, engine, p
                   {verified && (profile ? ` Profile: ${profile.name}.` : ' Create a profile to use these files.')}
                 </Alert>
               )}
+              {verified && startProblem && <Alert severity="warning">{startProblem}</Alert>}
               {!running && !model.installed && !model.blocked && (
                 <Box>
                   <Typography variant="subtitle2" color="text.primary">
@@ -192,7 +209,7 @@ export default function Downloads({ open, setOpen, profiles, scanDirs, engine, p
               variant="contained"
               color={running ? 'error' : 'primary'}
               loading={busy}
-              disabled={disabled || (!running && !model.installed && Boolean(model.blocked))}
+              disabled={disabled || (!running && (Boolean(loadError) || (!model.installed && Boolean(model.blocked))))}
               onClick={submit}
             >
               {running ? (job.verify_only ? 'Cancel check' : 'Cancel download')

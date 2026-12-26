@@ -17,10 +17,17 @@ After a successful download or check, **Start** is available if the engine is st
 matching profile is ready. You can also open the profile or create one from a template. Downloads
 never start or switch the engine automatically.
 
+On a fresh install, the supervisor waits for a manual start if the profile points to a missing
+absolute weights path. The control socket stays available while you download the model.
+Before switching a running engine, the panel checks the target files as the engine user when
+the supervisor supports it. Missing or inaccessible files leave the current session running.
+
 Each [bundle](models.json) pins a Hugging Face revision and SHA-256 for every file, including the
-tokenizer, vision tower and any n-gram table. The server downloads one bundle at a time, checks free
-space and verifies each file before making it visible. Existing files are never replaced. Move a
-conflicting file aside before retrying. The target filesystem must support hard links.
+tokenizer, vision tower and any n-gram table. Qwen also needs `config.json` and
+`preprocessor_config.json` next to the tokenizer for vision. The server downloads one bundle at
+a time, checks free space and verifies each file before making it visible. Existing files are
+never replaced. Move a conflicting file aside before retrying. The target filesystem must
+support hard links.
 
 The destination is the server's `--models-dir` (default `/models`). **Settings → Scan folders**
 controls discovery only. New profiles use this directory for their stock model and cache paths.

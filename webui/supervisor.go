@@ -79,9 +79,20 @@ func (s *supervisorRuntime) inspect() (*runtimeState, error) {
 	if err != nil {
 		return nil, err
 	}
-	var st runtimeState
-	if json.Unmarshal(body, &st) != nil || st.Status == "" {
+	// The supervisor uses snake_case. Docker and Podman send the Go field names.
+	var reply struct {
+		runtimeState
+		Code    int    `json:"exit_code"`
+		Killed  bool   `json:"oom_killed"`
+		Started string `json:"started_at"`
+	}
+	if json.Unmarshal(body, &reply) != nil || reply.Status == "" {
 		return nil, errors.New("supervisor: unreadable status reply")
+	}
+	st := reply.runtimeState
+	st.ExitCode, st.OOMKilled, st.StartedAt = reply.Code, reply.Killed, reply.Started
+	if st.Error == fmt.Sprintf("exit status %d", st.ExitCode) {
+		st.Error = ""
 	}
 	return &st, nil
 }

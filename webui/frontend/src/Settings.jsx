@@ -28,7 +28,7 @@ import { createPortal } from 'react-dom';
 import { mono } from './theme.jsx';
 import { PermissionsAlert, PermissionsDialog } from './PermissionsHelp.jsx';
 import { Empty, Info, SearchField, srOnly } from './ui.jsx';
-import { api, count, missingFiles, profileUrl } from './util.js';
+import { api, count, profileProblem, profileUrl } from './util.js';
 
 const isNumber = (option) => option.kind === 'int' || option.kind === 'number';
 const range = (option) => option.lo != null && option.hi != null && `${count(option.lo)} – ${count(option.hi)}`;
@@ -704,7 +704,8 @@ const HIDDEN_BY_ARCH = {
   qwen4moe: new Set(['gdp-precision']),
 };
 
-function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
+function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
+  const startProblem = profileProblem(profile, engine);
   const [doc, setDoc] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [view, setView] = useState('form');
@@ -874,7 +875,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
         weightsPath={changes.weights ?? doc?.values?.weights}
         cacheDir={changes['prompt-cache-dir'] ?? doc?.values?.['prompt-cache-dir']}
         promptCache={changes['prompt-cache'] ?? doc?.values?.['prompt-cache']}
-        issues={pathIssues || []}
+        issues={profile.path_issues || []}
         onOpenHelp={onOpenPermissions}
         onSwitchRamCache={switchPromptCacheToRam}
         switchingRam={switchingRam}
@@ -1022,8 +1023,8 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
               {/* Narrow enough that Discard and Save stay on this row on a phone. */}
               <Typography variant="subtitle2" sx={{ flex: '1 1 7rem', px: 1 }}>
                 {offerRestart
-                  ? missing.length
-                    ? `Saved. ${missingFiles(missing)}`
+                  ? startProblem
+                    ? `Saved. ${startProblem}`
                     : 'Saved. Restart to apply.'
                   : mode === 'raw'
                     ? 'Unsaved changes'
@@ -1037,7 +1038,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
                   <Button
                     variant="contained"
                     startIcon={<RestartAltRounded />}
-                    disabled={offline || missing.length > 0}
+                    disabled={offline || Boolean(startProblem)}
                     onClick={() => {
                       setSavedSince(undefined);
                       onAction('restart');
@@ -1132,7 +1133,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
           </TextField>
         )}
         <Box ref={setToolbar} sx={{ display: 'contents' }} />
-        <Box sx={{ display: 'flex', gap: 1, ml: { md: 'auto' } }}>
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, ml: { md: 'auto' } }}>
           <Button
             size="small"
             variant="outlined"
@@ -1178,8 +1179,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             {...rest}
             name={name}
             visible={active && name === current}
-            missing={data.profiles.find((p) => p.name === name).missing}
-            pathIssues={data.profiles.find((p) => p.name === name).path_issues}
+            profile={data.profiles.find((p) => p.name === name)}
             env={data.env}
             onOpenPermissions={() => setPermsOpen(true)}
             toolbar={toolbar}

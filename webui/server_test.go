@@ -135,7 +135,7 @@ func newEnv(t *testing.T, startup time.Duration) *env {
 	}
 	must(t, os.Symlink(dir+"/secret.txt", e.static+"/link.txt"))
 	must(t, os.Symlink("../secret.txt", e.static+"/relative.txt"))
-	for _, file := range []string{"weights.faf", "ngram.table", "tokenizer.json"} {
+	for _, file := range []string{"weights.faf", "ngram.table", "tokenizer.json", "vision.faf", "config.json", "preprocessor_config.json"} {
 		must(t, os.WriteFile(e.models+"/"+file, make([]byte, 100), 0o644))
 	}
 	for name, ngram := range map[string]string{"alpha": e.models + "/ngram.table", "beta": e.models + "/absent"} {
@@ -566,6 +566,35 @@ func TestMetricHistory(t *testing.T) {
 	}
 	e.get("/api/metrics/history?" + strings.Join(many, "&"))
 	e.call("GET", "/api/metrics/history?"+strings.Join(append(many, "series=one-more"), "&"), nil, 400)
+}
+
+func TestNewProfilesKeepLoopback(t *testing.T) {
+	e := newEnv(t, time.Second)
+	blank, err := e.app.create("local", "")
+	must(t, err)
+	fromTemplate, err := e.app.createFromTemplate("stock", "qwen4-35b-a3b")
+	must(t, err)
+	for _, p := range []*profile{blank, fromTemplate} {
+		if p.Values["host"] != "127.0.0.1" {
+			t.Fatalf("%s: exposed host %s", p.Name, p.Values["host"])
+		}
+	}
+}
+
+func TestChecksumFailureDoesNotStopRunningProfile(t *testing.T) {
+	e := newEnv(t, 100*time.Millisecond)
+	e.running("alpha")
+	e.app.modelsDir = filepath.Dir(e.models)
+	e.app.downloads.models = []modelBundle{{Dir: filepath.Base(e.models), badFile: "weights.faf", Blocked: "SHA-256 mismatch"}}
+	for _, action := range []string{"start", "restart"} {
+		if msg := e.act(action, "beta", 422)["error"].(string); !strings.Contains(msg, "SHA-256") {
+			t.Fatal(msg)
+		}
+	}
+	expect(t, e.engine(), map[string]any{"status": "running", "profile": "alpha"})
+	if calls := e.fake.calls(); !slices.Equal(calls, []string{"start"}) {
+		t.Fatal(calls)
+	}
 }
 
 func TestValidationComesBeforeStopping(t *testing.T) {

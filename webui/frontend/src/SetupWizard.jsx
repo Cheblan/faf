@@ -110,7 +110,10 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
 
   const readyProfiles = profiles.filter((p) => p.weights_ok && !p.missing?.length && !p.path_issues?.length);
   const weightsCount = paths?.weights?.length ?? 0;
-  const needsModel = step === 2 && !weightsCount && !readyProfiles.length;
+  const incomplete = profiles.some((p) =>
+    p.weights_ok && (p.missing?.length || p.path_issues?.some((issue) => issue.status === 'checksum_mismatch')),
+  );
+  const needsModel = step === 2 && !readyProfiles.length && (!weightsCount || incomplete);
   const ngramCount = paths?.ngram?.length ?? 0;
   const tokenizerCount = paths?.tokenizer?.length ?? 0;
   const loraCount = Math.max(0, (paths?.['lm-head-lora']?.length ?? 1) - 1);
@@ -199,7 +202,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
         {step === 1 && (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
             <Typography variant="body2" color="md.onSurfaceVariant">
-              Add absolute folder paths to index models, n-gram tables, tokenizers, LoRA adapters, and cache directories.
+              Add absolute paths to find existing model files. Downloads always use the server's model directory.
             </Typography>
 
             <Box sx={{ display: 'flex', gap: 1 }}>
@@ -268,11 +271,11 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
               {needsModel ? <DownloadRounded color="primary" /> : <CheckCircleOutlineRounded color="success" />}
-              <Typography variant="subtitle1">{needsModel ? 'Get your first model' : 'Setup summary'}</Typography>
+              <Typography variant="subtitle1">{needsModel ? (incomplete ? 'Check model files' : 'Get your first model') : 'Setup summary'}</Typography>
             </Box>
             <Box sx={{ p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer', display: 'flex', flexDirection: 'column', gap: 0.75 }}>
               <Typography variant="body2">
-                Scan folders: <strong>{scanDirs.length}</strong> ({weightsCount} model weights discovered)
+                Scan folders: <strong>{scanDirs.length}</strong> · Weight files: <strong>{weightsCount}</strong>
               </Typography>
               <Typography variant="body2">
                 Profiles: <strong>{readyProfiles.length}</strong> ready out of <strong>{profiles.length}</strong>
@@ -280,7 +283,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
             </Box>
             <Typography variant="body2" color="md.onSurfaceVariant">
               {needsModel
-                ? 'Choose a model to review its files and disk space before downloading. You can also do this later in Models.'
+                ? 'Choose a model to check local files and see how much you need to download. You can also do this later in Models.'
                 : 'You can reopen this setup anytime using the Repeat setup button in the sidebar or in Settings.'}
             </Typography>
           </Box>

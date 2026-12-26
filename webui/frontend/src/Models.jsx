@@ -25,7 +25,7 @@ import { useEffect, useState } from 'react';
 import Downloads from './Downloads.jsx';
 import { mono } from './theme.jsx';
 import { Empty, segmented } from './ui.jsx';
-import { api, count, gib, missingFiles, profileUrl } from './util.js';
+import { api, count, gib, profileProblem, profileUrl } from './util.js';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -99,7 +99,8 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
   const active = engine.profile === profile.name;
   const up = ['running', 'starting', 'stopping'].includes(engine.status) || (engine.status === 'failed' && engine.exit_code == null);
   const serving = active && up;
-  const broken = profile.missing.length > 0;
+  const problem = profileProblem(profile, engine);
+  const broken = Boolean(problem);
   const blocked = offline || Boolean(pending) || ['stopping', 'missing', 'unavailable'].includes(engine.status);
   const Lead = broken ? WarningRounded : serving ? BoltRounded : ViewInArOutlined;
   const title = profile.model_id || profile.name;
@@ -183,8 +184,8 @@ function ProfileRow({ profile, engine, offline, pending, onAction, onEdit, onDup
             <bdi>{profile.weights || 'default weights path'}</bdi>
           </Typography>
           {broken && (
-            <Typography sx={{ color: 'md.error', fontWeight: 600, mt: 0.5 }}>
-              {missingFiles(profile.missing)}
+            <Typography sx={{ color: 'md.error', fontWeight: 600, mt: 0.5, overflowWrap: 'anywhere' }}>
+              {problem}
             </Typography>
           )}
         </Box>
