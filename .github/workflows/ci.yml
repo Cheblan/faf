@@ -253,6 +253,7 @@ jobs:
             sh -n "$s"
           done
           bash -n packaging/debian/check-packages.sh
+          sh packaging/scripts/test_preremove.sh
           bash -n packaging/scripts/faf-allow
           packaging/scripts/test_faf_allow.sh
       - name: Validate nfpm configs and stub-build deb/rpm/archlinux

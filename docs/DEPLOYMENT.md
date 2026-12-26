@@ -17,6 +17,10 @@ sudo -u faf faf-server --config /etc/faf/faf-server.conf --print-config
 
 The configuration check needs no weights. The engine still targets Zen 5 and AMD Strix Halo (`gfx1151`). Loading a model requires the AMD GPU driver and access to `/dev/kfd` and a render node.
 
+## Web UI access
+
+The packaged Web UI listens on `127.0.0.1:5380` by default. A saved address in `/var/lib/faf/profiles/.webui.json` takes precedence on upgrade. For remote access, forward the port with `ssh -N -L 127.0.0.1:5380:127.0.0.1:5380 user@host`. The panel has no password. You can start it before the supervisor and connect to the engine once `faf-server.service` starts.
+
 ## Service accounts
 
 The systemd packaging runs two separate unprivileged accounts (`packaging/systemd/faf.sysusers`):

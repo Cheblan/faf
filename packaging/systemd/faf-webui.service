@@ -20,7 +20,7 @@ ExecStart=/usr/bin/faf-webui \
   --static /usr/share/faf-webui/static \
   --docs /usr/share/faf/CONFIGURATION.md \
   --seed /etc/faf \
-  --host 0.0.0.0 \
+  --host 127.0.0.1 \
   --port 5380
 Restart=on-failure
 RestartSec=5
