@@ -7,7 +7,7 @@
 - **Hardware.** AMD Strix Halo (`gfx1151`). The [benchmark host](BENCHMARKS.md) is a Ryzen AI Max+ 395 with 128 GB of unified LPDDR5X-8533.
 - **Linux.** x86-64 with a working AMD GPU driver and compatible ROCm HIP runtime. The native packages use systemd and the host's shared libraries. Arch Linux with ROCm in `/opt/rocm` is the reference environment.
 - **Installer.** Bash (5.1 or newer for model downloads), curl, GNU coreutils including `sha256sum`, util-linux (`runuser`, `flock`) and root access via `sudo` or a root shell. The installer uses the system package manager to install `acl`.
-- **Storage.** A dedicated models directory on fast NVMe with POSIX ACL and hard link support. Set aside about **45 GiB** for Qwen4, **54 GiB** for Mistral 5 Nano Speedy HT4 or **115 GiB** for Qwen 3.8. Budget separately for the [disk prompt cache](DEPLOYMENT.md), capped at 128 GiB in the shipped profiles. Set `prompt-cache = ram` to keep snapshots in memory only.
+- **Storage.** A dedicated models directory on fast NVMe with POSIX ACL and hard link support. Set aside about **45 GiB** for Qwen4 Classic or Speedy, **57 GiB** for Near-Native, **54 GiB** for Mistral 5 Nano Speedy HT4 or **115 GiB** for Qwen 3.8. Budget separately for the [disk prompt cache](DEPLOYMENT.md), capped at 128 GiB in the shipped profiles. Set `prompt-cache = ram` to keep snapshots in memory only.
 
 The **2.3.0** native packages require `libamdhip64.so.7`, glibc 2.43 or newer and libstdc++ with `GLIBCXX_3.4.32`. On older distributions, use the [container](#containers) or [build from source](#build-from-source).
 
@@ -50,7 +50,7 @@ Before installing, review the space available and the remaining download size. T
 
 After package installation, the script checks the engine's shared libraries with `ldd -r` when available. If a library is missing or incompatible, press Enter to skip the model download. With `--yes --model ID`, the installer still fetches the requested files so you can prepare storage before fixing the runtime.
 
-Each model file has a pinned Hugging Face revision and SHA-256 digest. Rerun with the same model and directory to resume an interrupted download. The installer leaves service startup to you.
+Each model file has a pinned Hugging Face revision and SHA-256 digest. Use [download-only mode](#add-a-model-later) to resume an interrupted transfer. Start the services when you are ready.
 
 ### Installer options
 
@@ -76,20 +76,29 @@ bash install.sh --yes --version 2.3.0 --webui \
 | `--models-dir PATH` | Set the absolute host path. Defaults to `/models` on first install and the previous directory on upgrades. |
 | `--webui` / `--no-webui` | Include or skip the separate control panel package. The interactive default is yes. |
 | `--model ID` | Download `qwen4-35b-a3b`, `mistral5-nano` or `qwen3.8-flash-next`. Use `none` to skip. |
+| `--download-only` | Verify or resume `--model ID` on an existing installer-managed host. Repeat any custom `--models-dir`. Omit package and Web UI options. |
 | `--yes` | Skip installer prompts. With no other options, install only the engine package and skip weights. |
-| `--dry-run` | Preview the plan and check for GPU device nodes. With `--model`, check free space and estimate the remaining transfer. No downloads, sudo or file changes. |
+| `--dry-run` | Preview the plan. With `--model`, check free space and estimate the remaining transfer. A full install also checks GPU device nodes. No downloads, sudo or file changes. |
 
 ### Paths and profiles
 
 With a custom path, the installer mounts the chosen directory at `/models` inside the systemd services. Keep `/models` in the service profiles. For example, a host file at `/mnt/nvme/faf/Qwen4-35B-A3B-faf/weights.faf` appears as `/models/Qwen4-35B-A3B-faf/weights.faf` to the engine. A server launched directly from a shell sees the host paths.
 
-On a fresh setup the installer creates three profiles with loopback listeners and selects the one matching the download. If you skip weights, the initial profile is `qwen3.8-flash-next`. On repeat installs, `--model` downloads the requested files and leaves the active profile and saved listen addresses unchanged.
+On a fresh setup the installer copies three package profiles and selects the one matching the download. If you skip weights, the initial profile is `qwen3.8-flash-next`. On repeat installs, `--model` downloads the requested files and leaves the active profile and saved listen addresses unchanged.
 
 The supervisor reads `/var/lib/faf/profiles/.active.conf` and falls back to `/etc/faf/faf-server.conf`. If you installed the engine package manually, the installer adds missing templates and keeps the fallback in use until you select a profile. Adding the Web UI with no active profile imports that fallback as `imported`.
 
 ### Add a model later
 
-- **Web UI 2.3.0 or engine only.** Rerun the installer, choose the same models directory and Web UI option, then select a model. Alternatively, [copy the files manually](#manual-downloads). For Web UI 2.3.0, run `sudo systemctl start faf-server faf-webui` so the supervisor creates `/run/faf` before the panel starts. Select the matching profile under **Models** and click **Start**. For a headless server, use the steps below.
+To resume an interrupted download, run the [saved installer](#installer-options) with the original model and host directory. Omit `--models-dir` for the default `/models`.
+
+```bash
+bash install.sh --download-only --model qwen4-35b-a3b --models-dir /mnt/nvme/faf
+```
+
+This checks existing files and downloads missing data without fetching packages or changing services, permissions or the active profile. For a new model on an engine-only host, the download account may lack write access. In that case, run the full installer with the **installed release** pinned by `--version`, the same directory and Web UI choice, and the new model. You can also [copy the files manually](#manual-downloads).
+
+- **Web UI 2.3.0 or engine only.** For Web UI 2.3.0, run `sudo systemctl start faf-server faf-webui` so the supervisor creates `/run/faf` before the panel starts. Select the matching profile under **Models** and click **Start**. For a headless server, use the steps below.
 - **Newer Web UI with downloads.** Run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). You can download files before starting the supervisor. Select **Choose a model** in the setup wizard or **Models → Download weights**. **Resume** continues a partial transfer from either the installer or the panel. **Verify files** checks a complete bundle against the pinned SHA-256 digests without modifying it. With the [supervisor running](#first-request), **Start** appears after verification when the engine is stopped and exactly one matching profile is ready.
 
 <details>
@@ -112,7 +121,17 @@ sudo systemctl restart faf-server
 
 ## Remote access
 
-Fresh installer-managed services listen on the server's loopback interface. If you run faf on another machine, open a terminal **on your workstation**, replace `user@strix` with the server's SSH destination and keep this command running.
+The native packages listen on all IPv4 interfaces by default. Saved settings take precedence. The panel and inference API use separate addresses.
+
+| Where you connect from | Web UI | OpenAI-compatible API |
+| --- | --- | --- |
+| On the server | `http://localhost:5380/` | `http://localhost:5300/v1` |
+| On a trusted LAN | `http://<server-ip>:5380/` | `http://<server-ip>:5300/v1` |
+
+> [!WARNING]
+> The Web UI has no password. Anyone who can reach it can read profiles, including API keys, and control the engine. Restrict access to trusted devices before starting the services. An engine `api-key` only protects the inference API.
+
+For SSH access, open a terminal **on your workstation**, replace `user@strix` with the SSH destination and keep this command running. The tunnel assumes both services accept connections from the server's loopback interface. It does not block direct access to the server ports.
 
 ```bash
 ssh -N -o ExitOnForwardFailure=yes \
@@ -122,12 +141,9 @@ ssh -N -o ExitOnForwardFailure=yes \
 
 Use the same local URLs below from a second terminal or browser. Omit the second `-L` option for an engine-only install. If a local port is busy, change the first port in that mapping and in the client URL. Press Ctrl+C in the tunnel terminal to disconnect.
 
-> [!WARNING]
-> The Web UI has no password. Anyone who can reach it can read profiles, including API keys, and control the engine. Keep it on loopback. An engine `api-key` does not protect the Web UI.
-
 ## First request
 
-Start the supervisor on the server.
+Check [network access](#remote-access) and start the supervisor on the server. Run the examples on the server, through the SSH tunnel or with the server IP in place of `127.0.0.1`.
 
 ```bash
 sudo systemctl start faf-server
@@ -156,13 +172,27 @@ Read the answer in `choices[0].message.content`. Use the model ID from `/v1/mode
 
 For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The revisions match the installer's checksums.
 
+For Qwen4, check the `weights` line in your saved profile or the package template. Version 2.3.0 requires `weights.faf` (Classic). The v6 engine on `main` uses `weights_speedy.faf` by default and supports `weights_near_native.faf` for Q8. Choose **one** matching command below. The installer and newer Web UI follow the saved Qwen4 profile across upgrades. Keep each file under its original name.
+
 ```bash
 models=/models
 
-# Qwen4-35B-A3B
+# Qwen4-35B-A3B Classic (2.3.0)
 hf download Cheblan/Qwen4-35B-A3B-faf weights.faf tokenizer.json ngram.table vision.faf \
   config.json preprocessor_config.json \
   --revision 6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286 \
+  --local-dir "$models/Qwen4-35B-A3B-faf"
+
+# Qwen4-35B-A3B Speedy
+hf download Cheblan/Qwen4-35B-A3B-faf weights_speedy.faf tokenizer.json ngram.table vision.faf \
+  config.json preprocessor_config.json \
+  --revision f4165523ae8d32c5574f354b3ae9ffc6a749c7a8 \
+  --local-dir "$models/Qwen4-35B-A3B-faf"
+
+# Qwen4-35B-A3B Near-Native (Q8)
+hf download Cheblan/Qwen4-35B-A3B-faf weights_near_native.faf tokenizer.json ngram.table vision.faf \
+  config.json preprocessor_config.json \
+  --revision f4165523ae8d32c5574f354b3ae9ffc6a749c7a8 \
   --local-dir "$models/Qwen4-35B-A3B-faf"
 
 # Mistral 5 Nano, Speedy HT4 only
@@ -268,7 +298,7 @@ The model directory, disk prompt cache, profiles under `/var/lib/faf/profiles` a
 ## Troubleshooting
 
 - **Port 5300 stays closed.** Run `sudo journalctl -u faf-server -n 80` to see loading progress or startup errors. The supervisor can stay up while the engine is stopped.
-- **Download interrupted.** Choose **Resume** in a Web UI with downloads, or rerun the installer with the same model and directory. Keep the hidden `.part` files. Only one downloader can write a file at a time. If curl reports error 33, the server refused the range request. Move the named partial file aside and retry to start that file from the beginning.
+- **Download interrupted.** Choose **Resume** in a Web UI with downloads or use [`--download-only`](#add-a-model-later) with the same model and directory. Keep the hidden `.part` files. Only one downloader can write a file at a time. If curl reports error 33, the server refused the range request. Move the named partial file aside and retry to start that file from the beginning.
 - **Model SHA-256 mismatch.** If the reported file still exists, move it aside. Retry with the same model and directory. The downloader checks existing files before fetching missing ones.
 - **Missing vision files.** [Download the full pack](#manual-downloads), including both Qwen JSON files, or set `vision = off` for text only.
 - **Missing library or incompatible runtime.** Run `sudo -u faf ldd -r /usr/bin/faf-server` and look for `not found` or `undefined symbol`. Check the [runtime requirements](#host-requirements) or use the [container](#containers).

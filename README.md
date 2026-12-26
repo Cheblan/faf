@@ -45,11 +45,13 @@ Press Enter at the model prompt to skip the download. [Add a model and select it
 
 ### 2. Start the services
 
+The packaged services listen on all IPv4 interfaces by default. The Web UI has no password. [Limit access to trusted devices](docs/INSTALL.md#remote-access) before starting it.
+
 ```bash
 sudo systemctl start faf-server
 ```
 
-If you installed the Web UI, run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). It has no password. From another computer, [forward the ports over SSH](docs/INSTALL.md#remote-access) before opening the panel or sending a request.
+If you installed the Web UI, run `sudo systemctl start faf-webui`. Open the [local panel](http://localhost:5380/) on the same machine or `http://<server-ip>:5380/` from your LAN. For remote requests, replace `127.0.0.1` below with the server address or [use SSH](docs/INSTALL.md#remote-access).
 
 ### 3. Send a request
 
@@ -77,9 +79,11 @@ With **2.3.0**, get [Hugging Face weights](https://huggingface.co/collections/Ch
 
 | Model | Disk | Context per slot |
 |---|---:|---:|
-| [Qwen4-35B-A3B](docs/WEIGHTS_QWEN4_35B_A3B.md) · [profile](deploy/faf-server.qwen4-35b-a3b.conf) | 44.3 GiB | 1M |
+| [Qwen4-35B-A3B](docs/WEIGHTS_QWEN4_35B_A3B.md) · [profile](deploy/faf-server.qwen4-35b-a3b.conf) | 44.3 GiB Classic · 44.5 GiB Speedy · 56.3 GiB Near-Native | 1M |
 | [Mistral 5 Nano](docs/WEIGHTS_MISTRAL5_NANO.md) · [profile](deploy/faf-server.mistral5-nano.conf) | 53.5 GiB | 1M |
 | [Qwen 3.8 Flash Next](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md) · [profile](deploy/faf-server.qwen3.8-flash-next.conf) | 114.7 GiB | 512K |
+
+Version 2.3.0 uses Classic. On `main`, Qwen4 defaults to Speedy (24.22 GiB of weights) with Near-Native (36.05 GiB, Q8) as an option. The totals above include companion files. The installer follows your profile. For a [manual download](docs/INSTALL.md#manual-downloads), match its weights filename.
 
 Sizes include the tokenizer, vision files and any n-gram table, rounded up to 0.1 GiB. Qwen 3.8 extends its native 262,144 tokens with 2× YaRN. The four slots in each profile share a [fixed KV pool](docs/README.md#memory-budget), so they cannot all reach their individual limit at once.
 
