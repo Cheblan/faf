@@ -2,6 +2,7 @@
 
 #include "common/check.hpp"
 
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -327,17 +328,8 @@ private:
             if (c < 0x20) fail("no raw control character in a string (escape it)");
             if (c == '\\') {
                 if (++i_ >= t_.size()) fail("an escape character");
-                const char e = t_[i_++];
-                switch (e) {
-                case '"': out += '"'; break;
-                case '\\': out += '\\'; break;
-                case '/': out += '/'; break;
-                case 'b': out += '\b'; break;
-                case 'f': out += '\f'; break;
-                case 'n': out += '\n'; break;
-                case 'r': out += '\r'; break;
-                case 't': out += '\t'; break;
-                case 'u': {
+                const auto e = (unsigned char)t_[i_++];
+                if (e == 'u') {
                     uint32_t cp = hex4();
                     if (cp >= 0xDC00 && cp <= 0xDFFF) { i_ -= 6; fail("no lone low surrogate"); }
                     if (cp >= 0xD800 && cp <= 0xDBFF) {
@@ -349,14 +341,20 @@ private:
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                     }
                     append_utf8(out, cp);
-                    break;
-                }
-                default: --i_; fail("one of \" \\ / b f n r t u after '\\'");
+                } else {
+                    static constexpr auto escapes = [] {
+                        std::array<char, 256> a{};
+                        a['"'] = '"', a['\\'] = '\\', a['/'] = '/';
+                        a['b'] = '\b', a['f'] = '\f', a['n'] = '\n', a['r'] = '\r', a['t'] = '\t';
+                        return a;
+                    }();
+                    if (!escapes[e]) { --i_; fail("one of \" \\ / b f n r t u after '\\'"); }
+                    out += escapes[e];
                 }
                 continue;
             }
             // Copy a lone byte before an escape or the closing quote directly.
-            if (c < 0x80 && t_.size() - i_ > 1 && (t_[i_ + 1] == '\\' || t_[i_ + 1] == '"')) {
+            if (c < 0x80 && i_ + 1 < t_.size() && (t_[i_ + 1] == '\\' || t_[i_ + 1] == '"')) {
                 out += (char)c;
                 ++i_;
                 continue;
