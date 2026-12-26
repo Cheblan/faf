@@ -27,6 +27,8 @@ bundle() {
             dir=Qwen4-35B-A3B-faf
             source=https://huggingface.co/Cheblan/Qwen4-35B-A3B-faf/resolve/6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286
             files='tokenizer.json 9833554 64ce3b95e018b1e8ee87580a4f8ac3c37cecc71d05923582b94a80ce0e1821eb
+config.json 3831 14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba
+preprocessor_config.json 476 87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b
 vision.faf 893612032 e2aecf287b7abfe2cc6525b1acef25536dffe02182396b5535845814a28df2b6
 ngram.table 20800470016 6e854b21ef0c8b8fa2a8fb34e0a78380a80b7998593d54303d8bd04eb0da72c6
 weights.faf 25800142848 4244a09d68f5556fe970ddedf2dc5cb124d8c58db4f1ce358152ac6d781732f1' ;;
@@ -34,6 +36,8 @@ weights.faf 25800142848 4244a09d68f5556fe970ddedf2dc5cb124d8c58db4f1ce358152ac6d
             dir=Thinking-Cap-Qwen-3.8-FN-faf
             source=https://huggingface.co/Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf/resolve/2b4698e3f2087d0b46e7f3e495645e67999c7466
             files='tokenizer.json 12809320 0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3
+config.json 4745 889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b
+preprocessor_config.json 390 27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516
 vision.faf 898331648 1e1b285ba95a7c5b1a69d439e5ce74aa04620969df567b0ad1440caca6586f71
 ngram.table 51840252928 8546d677134e00c9fe93066ab1a317a28e05c1462aad66e9e17e6a279c7c7e07
 weights.faf 70337409024 1c10b373ccc24a20384e374ab08743ba2f45036a1f43319ca67bc76528dbf286' ;;
@@ -82,9 +86,16 @@ plan_model() {
     done <<< "$files"
     free=$(df -B1 --output=avail -- "$parent" | awk 'NR == 2 {print $1}')
     [[ $free =~ ^[0-9]+$ ]] || die "could not determine free space on $parent"
-    awk -v total="$total" -v need="$needed" -v free="$free" 'BEGIN {
-        printf "Model: %.2f GiB total, %.2f GiB to download, %.2f GiB free (allow extra for the prompt cache)\n",
-            total/2^30, need/2^30, free/2^30
+    awk -v total="$total" -v need="$needed" -v free="$free" '
+    function size(n) {
+        if (n >= 2^30) return sprintf("%.2f GiB", n/2^30)
+        if (n >= 2^20) return sprintf("%.2f MiB", n/2^20)
+        if (n >= 1024) return sprintf("%.2f KiB", n/1024)
+        return n " B"
+    }
+    BEGIN {
+        printf "Model: %s total, %s to download, %s free (allow extra for the prompt cache)\n",
+            size(total), size(need), size(free)
     }'
     (( needed <= free )) || die "not enough space for $model. Choose another --models-dir or a smaller model"
 }
@@ -196,6 +207,12 @@ fi
 for tool in curl sha256sum systemctl; do
     command -v "$tool" >/dev/null || die "$tool is required"
 done
+if (( EUID != 0 )) && ! command -v sudo >/dev/null; then
+    die "sudo is required to install packages. Run from a root shell or install sudo"
+fi
+if [[ $model != none ]] && (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 501 )); then
+    die "model downloads require Bash 5.1 or newer"
+fi
 root() {
     if (( EUID == 0 )); then "$@"; else sudo -- "$@"; fi
 }
@@ -204,7 +221,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 releases=https://github.com/Cheblan/faf/releases
 fetch() {
-    curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$2" "$1"
+    local progress=--silent
+    if [[ -t 2 ]]; then progress=--progress-bar; fi
+    curl -q --proto '=https' --proto-redir '=https' -fSL "$progress" --retry 3 \
+        --connect-timeout 30 --speed-limit 1 --speed-time 180 -o "$2" "$1"
 }
 if [[ $version == latest ]]; then
     fetch "$releases/latest/download/SHA256SUMS" "$tmp/SHA256SUMS"
@@ -232,7 +252,7 @@ for name in faf faf-webui; do
 done
 case "$manager" in
     apt|dnf) root "$manager" install -y acl "${packages[@]}" ;;
-    pacman) root pacman -U --noconfirm "${packages[@]}" ;;
+    pacman) root pacman -U --needed --noconfirm "${packages[@]}" ;;
 esac
 
 # Seed before filesystem setup. An ACL failure must not turn a fresh install
@@ -247,16 +267,20 @@ set -C
 if [[ ! -e .webui.json ]]; then
     echo '{"listen_host":"127.0.0.1","scan_dirs":["/models"]}' > .webui.json
 fi
-if [[ ! -e .active && ! -e .active.conf ]] && ! compgen -G '*.conf' >/dev/null; then
+if [[ ! -e .active && ! -e .active.conf ]]; then
+    # A manual package install or interrupted setup can leave no templates.
+    # Keep the fallback in use until a headless user explicitly switches.
+    for file in /etc/faf/faf-server.*.conf; do
+        target=${file##*/faf-server.}
+        if [[ ! -e $target ]]; then
+            sed -E 's/^host = 0\.0\.0\.0$/host = 127.0.0.1/' "$file" > "$target"
+        fi
+    done
     if [[ $2 == yes ]]; then
-        # A manually installed engine may still be using its fallback config.
-        if [[ $3 == no ]]; then exit 0; fi
+        if [[ $3 == no || -e imported.conf ]]; then exit 0; fi
         cat /etc/faf/faf-server.conf > imported.conf
         set -- imported
     fi
-    for file in /etc/faf/faf-server.*.conf; do
-        sed -E 's/^host = 0\.0\.0\.0$/host = 127.0.0.1/' "$file" > "${file##*/faf-server.}"
-    done
     cat "$1.conf" > .active.conf
     echo "$1" > .active
 fi
@@ -300,13 +324,27 @@ done
 # Package managers cannot check all of the release binary's ROCm and libc
 # requirements. Query the loader as the engine user without launching faf.
 runtime_ok=yes
+admin=
+if (( EUID != 0 )); then admin='sudo '; fi
 if command -v ldd >/dev/null; then
-    if ! libraries=$(root runuser -u faf -- env LC_ALL=C ldd /usr/bin/faf-server 2>&1) ||
-            [[ $libraries == *"not found"* ]]; then
+    if ! libraries=$(root runuser -u faf -- env LC_ALL=C ldd -r /usr/bin/faf-server 2>&1) ||
+            [[ $libraries == *"not found"* || $libraries == *"undefined symbol"* ]]; then
         runtime_ok=no
         echo "Warning: the engine's shared libraries are missing or incompatible." >&2
-        printf '%s\n' "$libraries" >&2
-        echo "Check the host ROCm runtime and glibc, or use the container or a local build." >&2
+        if [[ $libraries == *"not found"* ]]; then
+            # A missing runtime also produces dozens of secondary symbol errors.
+            awk '/not found/' <<< "$libraries" >&2
+        else
+            printf '%s\n' "$libraries" >&2
+        fi
+        if [[ $libraries == *"libamdhip64.so.7 => not found"* ]]; then
+            case "$manager" in
+                dnf) printf '%s\n' 'On Fedora with HIP 7 available, install the runtime.' "  ${admin}dnf install rocm-hip" >&2 ;;
+                pacman) printf '%s\n' 'On Arch, install HIP with a full system upgrade.' "  ${admin}pacman -Syu --needed hip-runtime-amd" >&2 ;;
+                apt) echo 'Install hip-runtime-amd from the AMD ROCm 7 repository for your distribution.' >&2 ;;
+            esac
+        fi
+        printf '%s\n' 'Check the engine libraries again after installation.' "  ${admin}runuser -u faf -- ldd -r /usr/bin/faf-server" >&2
         if (( !yes && needed > 0 )); then
             ask 'Download the model anyway? [y/N]'
             case "$answer" in [Yy]|[Yy][Ee][Ss]) ;; *) model=none ;; esac
@@ -314,14 +352,34 @@ if command -v ldd >/dev/null; then
     fi
 fi
 
+selected=no
 if [[ $model != none ]]; then
+    # Check before a long transfer can expire the caller's sudo credentials.
+    if root runuser -u faf-webui -g faf -- grep -Fxsq -- "$model" /var/lib/faf/profiles/.active; then
+        selected=yes
+    fi
     bundle "$model"
     echo "Downloading $model into $models/$dir"
     # Change directory before dropping privileges so a private parent stays private.
     # shellcheck disable=SC2016
-    root bash -ec 'cd -- "$1"; exec runuser -u faf-webui -g faf -- bash -seu -- "$2" "$3"' \
-        bash "$models/$dir" "$source" "$files" <<'DOWNLOAD'
+    root bash -ec 'cd -- "$1"; exec runuser -u faf-webui -g faf -- bash -seu -- "$2" "$3" "$4"' \
+        bash "$models/$dir" "$source" "$files" "$$" <<'DOWNLOAD'
 umask 022
+# sudo and runuser can move the downloader out of the caller's systemd unit.
+# Release the file lock and stop the transfer if the installer disappears.
+tail -f --pid="$3" /dev/null &
+watch=$!
+worker=
+trap 'kill "$watch" ${worker:+"$worker"} 2>/dev/null || :' EXIT
+guard() {
+    local finished status=0
+    "$@" <&0 &
+    worker=$!
+    wait -n -p finished "$watch" "$worker" || status=$?
+    [[ ${finished:-} == "$worker" ]] || exit 130
+    worker=
+    return "$status"
+}
 needed=0
 while read -r file size hash; do
     partial=".$file.${hash:0:12}.part"
@@ -329,7 +387,11 @@ while read -r file size hash; do
         if [[ -L $path || ( -e $path && ! -f $path ) ]]; then echo "Unsafe path: $path" >&2; exit 1; fi
     done
     if [[ -f $file ]]; then
-        printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
+        echo "Checking $file against SHA-256..."
+        if ! guard sha256sum -c - <<< "$hash  $file"; then
+            echo "Could not verify $file. Check permissions or move it aside before retrying." >&2
+            exit 1
+        fi
         continue
     fi
     have=0
@@ -351,9 +413,19 @@ while read -r file size hash; do
     [[ $partial -ef /proc/self/fd/9 && ! -L $partial && ! -e $file && $(stat -c %h "$partial") == 1 ]] ||
         { echo "Download target changed: $file" >&2; exit 1; }
     if [[ $(stat -c %s "$partial") != "$size" ]]; then
-        curl -q --proto '=https' --proto-redir '=https' -fL --retry 3 -C - -o "$partial" "$1/$file"
+        guard curl -q --proto '=https' --proto-redir '=https' -fL --retry 3 \
+            --connect-timeout 30 --speed-limit 1 --speed-time 180 -C - -o "$partial" "$1/$file" || {
+                status=$?
+                if (( status == 33 )); then
+                    echo "Server rejected resume. Move $partial aside and retry to download $file from the start." >&2
+                else
+                    echo "Download interrupted. Rerun the installer with the same model and directory to resume $file." >&2
+                fi
+                exit "$status"
+            }
     fi
-    if ! printf '%s  %s\n' "$hash" "$partial" | sha256sum -c -; then
+    echo "Checking $file against SHA-256..."
+    if ! guard sha256sum -c - <<< "$hash  $partial"; then
         echo "Check $partial and remove it before retrying." >&2
         exit 1
     fi
@@ -368,21 +440,38 @@ echo "Installed faf $version. Services see $models at /models."
 guide=https://github.com/Cheblan/faf/blob/main/docs/INSTALL.md
 if [[ $model == none ]]; then
     echo 'No model downloaded. If you need weights, rerun with --model qwen4-35b-a3b.'
+    if [[ $webui == yes ]]; then echo 'In Web UI builds with downloads, open Models > Download weights.'; fi
     echo "$guide#add-a-model-later"
-elif ! root runuser -u faf-webui -g faf -- grep -Fxsq -- "$model" /var/lib/faf/profiles/.active; then
-    echo "Downloaded $model. Select its profile before starting the engine."
+elif [[ $selected == no ]]; then
+    echo "Downloaded $model without changing the active profile."
+    if [[ $webui == yes ]]; then
+        echo "Choose $model under Models in the Web UI."
+    else
+        echo "Switch to $model before starting the engine. See 'Switch profiles without the Web UI'."
+    fi
     echo "$guide#add-a-model-later"
 fi
 if [[ $runtime_ok == no ]]; then
-    echo "Resolve the library warnings before starting faf. See $guide#troubleshooting"
-else
-    echo 'Start the supervisor. The engine needs weights for the active profile.'
-    echo '  sudo systemctl start faf-server.service'
-    if [[ $webui == yes ]]; then
-        echo '  sudo systemctl start faf-webui.service'
-        echo 'Open http://127.0.0.1:5380/ on a fresh install. There is no password.'
-    fi
-    echo 'Check readiness: curl -fsS http://127.0.0.1:5300/health'
+    echo "Resolve the library warnings before starting the engine. See $guide#troubleshooting"
+fi
+if [[ $webui == yes ]] && grep -Eq '^ReadWritePaths=.* /run/faf( |$)' /usr/lib/systemd/system/faf-webui.service; then
+    # Older units require the supervisor's RuntimeDirectory at startup.
+    echo 'This Web UI build needs the supervisor. Starting both can load the active profile.'
+    echo "  ${admin}systemctl start faf-server.service faf-webui.service"
+elif [[ $webui == yes ]]; then
+    echo 'The Web UI can run before the engine is ready. Start the supervisor to control the engine.'
+    echo "  ${admin}systemctl start faf-webui.service"
+    if [[ $runtime_ok == yes ]]; then echo "  ${admin}systemctl start faf-server.service"; fi
+elif [[ $runtime_ok == yes && $selected == yes ]]; then
+    echo 'Start the supervisor to load the active profile.'
+    echo "  ${admin}systemctl start faf-server.service"
+fi
+if [[ $webui == yes ]]; then
+    echo 'The Web UI defaults to http://127.0.0.1:5380/ and has no password.'
+fi
+if [[ $runtime_ok == yes && ( $selected == yes || $webui == yes ) ]]; then
+    echo 'Use the host and port from the active profile for /health. With the defaults, run'
+    echo '  curl -sS --fail-with-body http://127.0.0.1:5300/health'
 fi
 if [[ $upgrade == yes ]]; then
     echo 'Existing profiles and listen addresses are preserved. Running services pick up changes on restart.'
