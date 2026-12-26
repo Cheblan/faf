@@ -41,7 +41,7 @@ from quantize_qwen4moe_gptq import (
     write_safetensors,
 )
 
-CALIB_PT = "/home/cheblan/Desktop/strixite-playground/bf16_eval/calib_256k.pt"
+CALIB_PT = "/mnt/nvme2/strixite-playground/bf16_eval/calib_256k.pt"
 
 NUM_LAYERS = 40
 D_MODEL = 2048
@@ -300,15 +300,39 @@ def main():
     ap.add_argument("--expert-chunk", type=int, default=64)
     ap.add_argument("--damp", type=float, default=0.05)
     ap.add_argument("--tau", type=float, default=384.0)
+    ap.add_argument("--calib", default=CALIB_PT)
+    ap.add_argument("--dense-fmts", default=",".join(fn for fn, _, _ in DENSE_FMTS))
+    ap.add_argument("--exp-fmts", default=",".join(fn for fn, _, _ in EXP_FMTS))
+    ap.add_argument("--dense-classes", default=",".join(DENSE_CLASSES))
+    ap.add_argument("--exp-classes", default=",".join(EXP_CLASSES))
     ap.add_argument("--layers", type=int, default=None)
+    ap.add_argument("--skip-layers", default="", help="Comma-separated layer indices to skip writing (still forwarded)")
     args = ap.parse_args()
 
+    def _parse_fmts(spec: str, allow_all: bool = True):
+        out = []
+        for tok in [s.strip() for s in spec.split(",") if s.strip()]:
+            if tok == "none":
+                continue
+            assert tok.startswith("gptq_q") and "g" in tok, f"bad format '{tok}'"
+            b = int(tok[6])
+            g = int(tok.rsplit("g", 1)[1])
+            assert b in (4, 5, 6) and g in (32, 64, 128), f"unsupported format '{tok}'"
+            out.append((tok, b, g))
+        return tuple(out)
+
+    dense_fmts = _parse_fmts(args.dense_fmts)
+    exp_fmts = _parse_fmts(args.exp_fmts)
+    dense_classes = tuple(s.strip() for s in args.dense_classes.split(",") if s.strip() and s.strip() != "none")
+    exp_classes = tuple(s.strip() for s in args.exp_classes.split(",") if s.strip() and s.strip() != "none")
+    skip_layers = {int(s.strip()) for s in args.skip_layers.split(",") if s.strip()}
+
     os.makedirs(args.out, exist_ok=True)
-    for fmt_name, _, _ in DENSE_FMTS:
-        for cls in DENSE_CLASSES:
+    for fmt_name, _, _ in dense_fmts:
+        for cls in dense_classes:
             os.makedirs(os.path.join(args.out, fmt_name, cls), exist_ok=True)
-    for fmt_name, _, _ in EXP_FMTS:
-        for cls in EXP_CLASSES:
+    for fmt_name, _, _ in exp_fmts:
+        for cls in exp_classes:
             os.makedirs(os.path.join(args.out, fmt_name, cls), exist_ok=True)
 
     dev = torch.device("cuda:0")
@@ -320,7 +344,7 @@ def main():
 
     run_packer_selftest(dev)
 
-    data = torch.load(CALIB_PT, map_location="cpu", weights_only=True)
+    data = torch.load(args.calib, map_location="cpu", weights_only=True)
     ids_cal_2d = data["ids"][: args.n_seqs]
     assert ids_cal_2d.shape == (args.n_seqs, args.seq_len)
     T_cal = args.n_seqs * args.seq_len
@@ -385,8 +409,9 @@ def main():
 
             in_cls = "attn_qkv" if is_attn else "gdn_in"
             out_cls = "attn_o" if is_attn else "gdn_out"
-            need_in = any(not os.path.exists(os.path.join(args.out, fn, in_cls, f"layer_{L:02d}.safetensors")) for fn, _, _ in DENSE_FMTS)
-            need_out = any(not os.path.exists(os.path.join(args.out, fn, out_cls, f"layer_{L:02d}.safetensors")) for fn, _, _ in DENSE_FMTS)
+            write_layer = L not in skip_layers
+            need_in = write_layer and (in_cls in dense_classes) and any(not os.path.exists(os.path.join(args.out, fn, in_cls, f"layer_{L:02d}.safetensors")) for fn, _, _ in dense_fmts)
+            need_out = write_layer and (out_cls in dense_classes) and any(not os.path.exists(os.path.join(args.out, fn, out_cls, f"layer_{L:02d}.safetensors")) for fn, _, _ in dense_fmts)
 
             H_in_cpu = torch.zeros((D_MODEL, D_MODEL), dtype=torch.float64) if need_in else None
             H_out_cpu = torch.zeros((4096, 4096), dtype=torch.float64) if need_out else None
@@ -424,7 +449,7 @@ def main():
                 if need_in:
                     H_in_cpu.div_(float(T_cal))
                     pre_in = sg.prepare_actorder_chol_cpu(H_in_cpu, damp=args.damp)
-                    for fn, bits, G in DENSE_FMTS:
+                    for fn, bits, G in dense_fmts:
                         sp = os.path.join(args.out, fn, "gdn_in", f"layer_{L:02d}.safetensors")
                         if not os.path.exists(sp):
                             q, s, m = quant_gptq_dense_pack(w_gdn_in, pre_in, bits=bits, G=G)
@@ -434,7 +459,7 @@ def main():
                 if need_out:
                     H_out_cpu.div_(float(T_cal))
                     pre_out = sg.prepare_actorder_chol_cpu(H_out_cpu, damp=args.damp)
-                    for fn, bits, G in DENSE_FMTS:
+                    for fn, bits, G in dense_fmts:
                         sp = os.path.join(args.out, fn, "gdn_out", f"layer_{L:02d}.safetensors")
                         if not os.path.exists(sp):
                             q, s, m = quant_gptq_dense_pack(gout_bf16, pre_out, bits=bits, G=G)
@@ -474,7 +499,7 @@ def main():
                     H_in_cpu.div_(float(T_cal))
                     pre_in = sg.prepare_actorder_chol_cpu(H_in_cpu, damp=args.damp)
                     w_qkv_all = torch.cat([qkv_bf16, widx], dim=0)
-                    for fn, bits, G in DENSE_FMTS:
+                    for fn, bits, G in dense_fmts:
                         sp = os.path.join(args.out, fn, "attn_qkv", f"layer_{L:02d}.safetensors")
                         if not os.path.exists(sp):
                             q, s, m = quant_gptq_dense_pack(w_qkv_all, pre_in, bits=bits, G=G)
@@ -484,7 +509,7 @@ def main():
                 if need_out:
                     H_out_cpu.div_(float(T_cal))
                     pre_out = sg.prepare_actorder_chol_cpu(H_out_cpu, damp=args.damp)
-                    for fn, bits, G in DENSE_FMTS:
+                    for fn, bits, G in dense_fmts:
                         sp = os.path.join(args.out, fn, "attn_o", f"layer_{L:02d}.safetensors")
                         if not os.path.exists(sp):
                             q, s, m = quant_gptq_dense_pack(ao_bf16, pre_out, bits=bits, G=G)
@@ -551,17 +576,17 @@ def main():
             sh_out_cal = F.linear(sh_h_c, w_sh_d).float() * cal_route[2].unsqueeze(-1)
             del cal_route, sh_gu_c
 
-            if any(not os.path.exists(os.path.join(args.out, fn, "sh_gu", f"layer_{L:02d}.safetensors")) for fn, _, _ in DENSE_FMTS):
-                for fn, bits, G in DENSE_FMTS:
+            if write_layer and ("sh_gu" in dense_classes) and any(not os.path.exists(os.path.join(args.out, fn, "sh_gu", f"layer_{L:02d}.safetensors")) for fn, _, _ in dense_fmts):
+                for fn, bits, G in dense_fmts:
                     sp = os.path.join(args.out, fn, "sh_gu", f"layer_{L:02d}.safetensors")
                     if not os.path.exists(sp):
                         q, s, m = quant_gptq_dense_pack(w_sh_gu, act_precomp_mlp, bits=bits, G=G)
                         key = mp + "shared_expert.gate_up"
                         write_safetensors(sp, {key + ".q": q, key + ".scale": s, key + ".minv": m})
-            if any(not os.path.exists(os.path.join(args.out, fn, "sh_down", f"layer_{L:02d}.safetensors")) for fn, _, _ in DENSE_FMTS):
+            if write_layer and ("sh_down" in dense_classes) and any(not os.path.exists(os.path.join(args.out, fn, "sh_down", f"layer_{L:02d}.safetensors")) for fn, _, _ in dense_fmts):
                 H_sh_dn_cpu = (sh_h_c.float().T @ sh_h_c.float()).cpu().double() / float(T_cal)
                 pre_sh_dn = sg.prepare_actorder_chol_cpu(H_sh_dn_cpu, damp=args.damp)
-                for fn, bits, G in DENSE_FMTS:
+                for fn, bits, G in dense_fmts:
                     sp = os.path.join(args.out, fn, "sh_down", f"layer_{L:02d}.safetensors")
                     if not os.path.exists(sp):
                         q, s, m = quant_gptq_dense_pack(w_sh_d, pre_sh_dn, bits=bits, G=G)
@@ -570,11 +595,11 @@ def main():
                 del H_sh_dn_cpu, pre_sh_dn
             del w_sh_gu, w_sh_d, sh_h_c
 
-            # Routed experts in chunks: forward BF16 + pack exp_gu & exp_down for q4g32 & q4g64
-            need_exp_gu = {fn: not os.path.exists(os.path.join(args.out, fn, "exp_gu", f"layer_{L:02d}.safetensors")) for fn, _, _ in EXP_FMTS}
-            need_exp_dn = {fn: not os.path.exists(os.path.join(args.out, fn, "exp_down", f"layer_{L:02d}.safetensors")) for fn, _, _ in EXP_FMTS}
-            gu_parts = {fn: ([], [], []) for fn, _, _ in EXP_FMTS}
-            dn_parts = {fn: ([], [], []) for fn, _, _ in EXP_FMTS}
+            # Routed experts in chunks: forward BF16 + pack exp_gu & exp_down for selected exp_fmts
+            need_exp_gu = {fn: write_layer and ("exp_gu" in exp_classes) and (not os.path.exists(os.path.join(args.out, fn, "exp_gu", f"layer_{L:02d}.safetensors"))) for fn, _, _ in exp_fmts}
+            need_exp_dn = {fn: write_layer and ("exp_down" in exp_classes) and (not os.path.exists(os.path.join(args.out, fn, "exp_down", f"layer_{L:02d}.safetensors"))) for fn, _, _ in exp_fmts}
+            gu_parts = {fn: ([], [], []) for fn, _, _ in exp_fmts}
+            dn_parts = {fn: ([], [], []) for fn, _, _ in exp_fmts}
 
             cal_routed = torch.zeros((T_cal, D_MODEL), device=dev, dtype=torch.float32)
             gu_name = mp + "experts.gate_up_proj"
@@ -630,7 +655,7 @@ def main():
                         H_e_chunk, hits_chunk, H_mean_chunk, tau=args.tau, base_damp=args.damp, dev=dev
                     )
                     del H_e_chunk, H_mean_chunk
-                    for fn, bits, G in EXP_FMTS:
+                    for fn, bits, G in exp_fmts:
                         if need_exp_dn[fn]:
                             q, s, m = quant_gptq_exp_down_pack(dn_bf16, dn_precomp_b, bits=bits, G=G)
                             dn_parts[fn][0].append(q)
@@ -638,7 +663,7 @@ def main():
                             dn_parts[fn][2].append(m)
                     del dn_precomp_b
 
-                for fn, bits, G in EXP_FMTS:
+                for fn, bits, G in exp_fmts:
                     if need_exp_gu[fn]:
                         q, s, m = quant_gptq_exp_gu_pack(gu_bf16, act_precomp_mlp, bits=bits, G=G)
                         gu_parts[fn][0].append(q)
@@ -647,7 +672,7 @@ def main():
 
                 del gu_bf16, dn_bf16
 
-            for fn, _, _ in EXP_FMTS:
+            for fn, _, _ in exp_fmts:
                 if need_exp_gu[fn]:
                     sp = os.path.join(args.out, fn, "exp_gu", f"layer_{L:02d}.safetensors")
                     key = mp + "experts_gate_up"
@@ -686,22 +711,24 @@ def main():
     prefetch_pool.shutdown()
     reader.close()
 
-    for fn, _, _ in DENSE_FMTS:
-        for cls in DENSE_CLASSES:
+    for fn, _, _ in dense_fmts:
+        for cls in dense_classes:
             build_subdir_index(os.path.join(args.out, fn, cls))
-    for fn, _, _ in EXP_FMTS:
-        for cls in EXP_CLASSES:
+    for fn, _, _ in exp_fmts:
+        for cls in exp_classes:
             build_subdir_index(os.path.join(args.out, fn, cls))
 
     meta = {
-        "model": "Qwen4-35B-A3B",
+        "model": os.path.basename(os.path.normpath(args.src)),
         "method": "ActOrder Static-Groups FP64 GPTQ + Empirical Bayes shrinkage (exp_down)",
         "t_cal": T_cal,
         "calib_sha256_16": cal_sha,
         "damp": args.damp,
         "tau": args.tau,
-        "dense_fmts": [fn for fn, _, _ in DENSE_FMTS],
-        "exp_fmts": [fn for fn, _, _ in EXP_FMTS],
+        "dense_fmts": [fn for fn, _, _ in dense_fmts],
+        "exp_fmts": [fn for fn, _, _ in exp_fmts],
+        "dense_classes": list(dense_classes),
+        "exp_classes": list(exp_classes),
         "elapsed_s": round(time.time() - t0, 1),
     }
     with open(os.path.join(args.out, "calib_meta.json"), "w") as f:

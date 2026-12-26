@@ -766,10 +766,17 @@ __global__ void __launch_bounds__(256)
     store(y, m * N + n, acc);
 }
 
+void launch_moe_combine_dedup_reduce(const float *partial, uint16_t *y, int64_t M, int64_t A, int64_t N,
+                                     hipStream_t stream) {
+    moe_combine_dedup_reduce_kernel<<<dim3((unsigned)((N + 255) / 256), (unsigned)M), 256, 0, stream>>>(
+        partial, y, M, A, N);
+    FAF_HIP_CHECK_LAUNCH("moe_combine_dedup_reduce M=", M, " A=", A);
+}
+
 bool try_q5_p16_combine_dedup_k512(const void *h, const Q5DeviceView &w, int64_t E, const float *coef,
                                    const void *ws, size_t ws_bytes, float *partial, int64_t M, int64_t A, void *y,
                                    Act act, hipStream_t stream) {
-    if (M < 17 || M > 24 || M * A > 256 || E < 1 || E > kSmallDedupMaxE || A < 1 || A > 64 ||
+    if (M < 1 || M > 24 || M * A > 256 || E < 1 || E > kSmallDedupMaxE || A < 1 || A > 64 ||
         w.K != 512 || w.G != 64 || w.layout != Q5Layout::Panel16 || w.N % E != 0 || ((w.N / E) % 16) != 0 ||
         act != Act::BF16 || ws == nullptr || partial == nullptr || ws_bytes < moe_dedup_small_bytes(M, A) ||
         device_warp_size() != 32)
@@ -782,9 +789,7 @@ bool try_q5_p16_combine_dedup_k512(const void *h, const Q5DeviceView &w, int64_t
         static_cast<const uint16_t *>(h), w.q, w.scale, w.minv, static_cast<const int32_t *>(ws), coef, E, S,
         partial, N);
     FAF_HIP_CHECK_LAUNCH("q5_p16_combine_dedup_k512 M=", M, " A=", A);
-    moe_combine_dedup_reduce_kernel<<<dim3((unsigned)((N + 255) / 256), (unsigned)M), 256, 0, stream>>>(
-        partial, static_cast<uint16_t *>(y), M, A, N);
-    FAF_HIP_CHECK_LAUNCH("moe_combine_dedup_reduce M=", M, " A=", A);
+    launch_moe_combine_dedup_reduce(partial, static_cast<uint16_t *>(y), M, A, N, stream);
     return true;
 }
 
