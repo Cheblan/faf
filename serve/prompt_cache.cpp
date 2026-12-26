@@ -317,15 +317,17 @@ int PromptCache::find_locked(const Entry *e) const {
     return -1;
 }
 
-int64_t PromptCache::best(const std::vector<int32_t> &prompt, int64_t max_n) const {
+int64_t PromptCache::best(const std::vector<int32_t> &prompt, int64_t max_n, int64_t longer_than) const {
+    const int64_t limit = std::min(max_n, (int64_t)prompt.size());
+    if (longer_than >= limit) return 0;
     std::lock_guard<std::mutex> lock(mu_);
-    int64_t best = 0;
+    int64_t best = longer_than;
     for (const EntryPtr &e : entries_) {
         const int64_t n = (int64_t)e->tokens.size();
-        if (n <= best || n > max_n || n > (int64_t)prompt.size()) continue;
+        if (n <= best || n > limit) continue;
         if (std::memcmp(e->tokens.data(), prompt.data(), (size_t)n * 4) == 0) best = n;
     }
-    return best;
+    return best > longer_than ? best : 0;
 }
 
 PromptCache::Nearest PromptCache::nearest(const std::vector<int32_t> &prompt) const {

@@ -7,6 +7,7 @@
 #include "common/check.hpp"
 #include "serve/chat_template.hpp"
 #include "serve/json.hpp"
+#include "serve/unicode.hpp"
 
 #include <cstdio>
 #include <string>
@@ -14,6 +15,38 @@
 namespace {
 
 using namespace faf;
+
+void test_message_bytes() {
+    // Cross every offset in two SIMD blocks, with more input after the closing quote.
+    for (size_t len = 0; len <= 33; ++len) {
+        const std::string pad(len, 'a'), tail(35, 'b');
+        const std::string mixed = pad + "é日🌍" + tail;
+        const auto parsed = json::Value::parse("\"" + pad + "é日\\ud83c\\udf0d" + tail + "\\n\\\"\\\\\" " + std::string(32, ' '));
+        FAF_CHECK(parsed.as_string("content") == mixed + "\n\"\\", "escaped message at ", len);
+        FAF_CHECK(unicode::python_strip("\x1c " + mixed + "\t\x1f") == mixed, "ASCII strip at ", len);
+        FAF_CHECK(unicode::python_strip("\u3000" + mixed + "\u00a0") == mixed, "Unicode strip at ", len);
+        for (const char *bad : {"\xc0\x80", "\xe0\x9f\xbf", "\xed\xa0\x80", "\xf0\x8f\xbf\xbf", "\xf4\x90\x80\x80", "\xf0\x90"}) {
+            const auto s = pad + bad + tail;
+            FAF_CHECK(!json::valid_utf8(s), "accepted malformed message at ", len);
+            bool rejected = false;
+            try {
+                unicode::python_strip(" " + s);
+            } catch (const Error &) {
+                rejected = true;
+            }
+            FAF_CHECK(rejected, "strip accepted malformed message at ", len);
+        }
+        for (const char *bad : {"\x1f", "\xed\xa0\x80", "\xf4\x90\x80\x80"}) {
+            bool rejected = false;
+            try {
+                json::Value::parse("\"" + pad + bad + tail + "\"");
+            } catch (const Error &e) {
+                rejected = std::string(e.what()).find("at byte " + std::to_string(len + 1) + " (") != std::string::npos;
+            }
+            FAF_CHECK(rejected, "wrong JSON error offset at ", len);
+        }
+    }
+}
 
 json::Value str_msg(const char *role, const char *content) {
     json::Value m = json::Value::object();
@@ -233,6 +266,7 @@ void test_flash_next_mid_conversation_developer() {
 }  // namespace
 
 int main() {
+    test_message_bytes();
     test_effort_grid();
     test_thinking_off();
     test_system_second_block_and_tools();

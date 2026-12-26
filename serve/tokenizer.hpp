@@ -61,10 +61,14 @@ private:
     bool is_tekken_ = false;
     int32_t n_vocab_ = 0;
     int32_t n_special_ = 0;
+    int single_first_ = -1;  // Qwen added tokens may share one leading byte
     std::vector<std::string> bytes_;                    // id -> raw bytes
     std::unordered_map<std::string, int32_t, StringHash, std::equal_to<>> by_bytes_;  // raw bytes -> vocab id
     std::unordered_map<std::string, int32_t> by_text_;   // byte-level text / added content -> id
     std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> merges_;  // (left << 32 | right) -> (rank, merged id)
+    std::vector<std::pair<int32_t, int32_t>> byte_merges_;  // first round, keyed by two raw bytes
+    struct VerifiedPiece { uint32_t hash = 0; int32_t id = -1; };
+    std::vector<VerifiedPiece> verified_;  // Qwen vocabulary pieces that merge to their own ID
     std::vector<std::pair<std::string, int32_t>> added_;  // content, id; longest first
     int32_t byte_id_[256];
     bool added_first_[256] = {};  // bytes an added token starts with

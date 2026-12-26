@@ -3,9 +3,11 @@
 #include "common/check.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 
 namespace faf {
@@ -223,7 +225,7 @@ int32_t Sampler::sample(const float *logits, size_t size, float *out_margin) {
         return a.first != b.first ? a.first > b.first : a.second < b.second;
     };
     const int64_t k = p_.top_k > 0 ? std::min<int64_t>(p_.top_k, n) : n;
-    if (k == n) return sample_all(logits, out_margin);
+    if (k == n) return draw_from(trunc_dist_row(logits, out_margin));
     if (k > kSmallK) return sample_large_k(logits, k, out_margin);
     // Top-k in one pass over the row: the best max(k, 2) so far (2 for the margin), sorted. Once the list is full, a
     // logit enters only if it beats the last one - ids ascend, so an equal logit never does and the lower id stays
@@ -666,6 +668,7 @@ Sampler::TruncDist Sampler::trunc_dist_from_cands(const float *v, const int32_t 
     const bool do_pen = apply_pen && p_.has_penalties() && !gen_counts_.empty();
     std::vector<std::pair<float, int32_t>> valid;
     valid.reserve((size_t)m);
+    float best = -std::numeric_limits<float>::infinity();
     for (int64_t i = 0; i < m; ++i) {
         FAF_CHECK(!std::isnan(v[i]), "Sampler::trunc_dist_from_cands: NaN logit for token ", id[i]);
         if (id[i] == INT32_MAX && v[i] == -std::numeric_limits<float>::infinity()) continue;
@@ -673,21 +676,28 @@ Sampler::TruncDist Sampler::trunc_dist_from_cands(const float *v, const int32_t 
         if (v[i] == -std::numeric_limits<float>::infinity()) continue;
         FAF_CHECK(std::isfinite(v[i]), "Sampler::trunc_dist_from_cands: non-finite logit ", v[i], " for token ",
                     id[i]);
-        valid.emplace_back(do_pen ? penalize(id[i], v[i]) : v[i], id[i]);
+        const float value = do_pen ? penalize(id[i], v[i]) : v[i];
+        best = std::max(best, value);
+        valid.emplace_back(value, id[i]);
     }
     FAF_CHECK(!valid.empty(), "Sampler::trunc_dist_from_cands: no valid candidates");
     // As in trunc_dist_row, a logit prefilter first: min_p keeps only a few of a shortlist row's 1.5-2K candidates.
     if (p_.min_p > 0.0) {
-        float top = valid[0].first;
-        for (const auto &c : valid) top = std::max(top, c.first);
-        const double lo = (double)top - temp * (1e-3 - std::log(p_.min_p));
+        const double lo = (double)best - temp * (1e-3 - std::log(p_.min_p));
         std::erase_if(valid, [lo](const auto &c) { return (double)c.first < lo; });
     }
 
     const auto better = [](const std::pair<float, int32_t> &a, const std::pair<float, int32_t> &b) {
         return a.first != b.first ? a.first > b.first : a.second < b.second;
     };
-    std::sort(valid.begin(), valid.end(), better);
+    // Draft rows usually arrive sorted. On a wide shortlist, partition before sorting the retained prefix.
+    if (!std::is_sorted(valid.begin(), valid.end(), better)) {
+        if (valid.size() > (size_t)kCandidates && valid.size() / 2 >= (size_t)k) {
+            std::nth_element(valid.begin(), valid.begin() + k, valid.end(), better);
+            valid.resize((size_t)k);
+        }
+        std::sort(valid.begin(), valid.end(), better);
+    }
     if (valid.size() > (size_t)k) valid.resize((size_t)k);
 
     const int64_t keep_in = (int64_t)valid.size();
@@ -890,36 +900,91 @@ int32_t Sampler::sample_large_k(const float *logits, int64_t k, float *out_margi
     return draw_from_candidates(k);
 }
 
+// Unpartitioned full rows arrive in id order. Stable byte passes therefore keep the lower id
+// first on ties. For descending finite floats, keep negative bits and flip positive magnitude
+// bits. Both signs of zero must have the same key.
+static void sort_nucleus(std::vector<std::pair<float, int32_t>> &c) {
+    static_assert(std::numeric_limits<float>::is_iec559);
+    auto key = [](float v) {
+        const uint32_t bits = v == 0.0f ? 0u : std::bit_cast<uint32_t>(v);
+        return bits >> 31 ? bits : bits ^ 0x7fffffffu;
+    };
+    uint32_t count[4][256]{};
+    for (const auto &a : c) {
+        const uint32_t k = key(a.first);
+        for (int i = 0; i < 4; ++i) ++count[i][(uint8_t)(k >> (8 * i))];
+    }
+    std::vector<std::pair<float, int32_t>> tmp(c.size());
+    for (int i = 0; i < 4; ++i) {
+        auto digit = [=](float v) { return (uint8_t)(key(v) >> (8 * i)); };
+        auto &offset = count[i];
+        if (offset[digit(c[0].first)] == c.size()) continue;
+        uint32_t start = 0;
+        for (uint32_t &n : offset) {
+            const uint32_t size = n;
+            n = start;
+            start += size;
+        }
+        for (const auto &a : c) tmp[offset[digit(a.first)]++] = a;
+        c.swap(tmp);
+    }
+}
+
 // The truncated distribution over a full row: the tokens that can carry probability (min_p cuts below min_p x the top
 // exactly; otherwise everything within kTailNats of the top), the best top_k of them, then min-p, then the top-p
 // prefix - the order draw_from_candidates applies them in. Only the steps that need it sort: top_k off with top_p 1
 // keeps the scan's id order (a draw's distribution does not depend on it).
-Sampler::TruncDist Sampler::trunc_dist_row(const float *x) const {
+Sampler::TruncDist Sampler::trunc_dist_row(const float *x, float *out_margin) const {
     const int64_t n = n_valid_;
     const double T = p_.temperature;
     FAF_CHECK(x != nullptr && T > 0, "Sampler::trunc_dist_row: temperature ", T, ", expected > 0");
-    float top = -std::numeric_limits<float>::infinity();
-    bool nan = false;
-    for (int64_t i = 0; i < n; ++i) {
-        const float v = x[i];
-        nan |= v != v;
-        top = v > top ? v : top;
+    Top2 t = top2(x, n);
+    if (out_margin) {
+        *out_margin = (n > 1) ? (t.best_v - t.second_v) : std::numeric_limits<float>::infinity();
+        // sample() historically wrote the margin before building the distribution, even into the row itself.
+        const std::less<const float *> less;
+        if (!less(out_margin, x) && less(out_margin, x + n)) t = top2(x, n);
     }
-    FAF_CHECK(!nan, "Sampler::sample: NaN logit(s) in the row of ", n);
+    const float top = t.best_v;
+    FAF_CHECK(!t.nan, "Sampler::sample: NaN logit(s) in the row of ", n);
     FAF_CHECK(std::isfinite(top), "Sampler::sample: top logit is ", top);
     // A logit prefilter with a margin; min_p is then checked on the probability itself, as the candidate path does.
     double nats = kTailNats;
     if (p_.min_p > 0.0) nats = std::min(nats, -std::log(p_.min_p));
     const double lo = (double)top - T * (nats + 1e-3);
     std::vector<std::pair<float, int32_t>> c;
-    for (int64_t i = 0; i < n; ++i)
-        if ((double)x[i] >= lo) c.emplace_back(x[i], (int32_t)i);
     const auto better = [](const std::pair<float, int32_t> &a, const std::pair<float, int32_t> &b) {
         return a.first != b.first ? a.first > b.first : a.second < b.second;
     };
+    int64_t i = 0;
+    if (p_.top_k == 1 || (double)t.second_v < lo) {
+        c.emplace_back(top, t.best);
+        i = n;
+    } else if (p_.top_k > 0 || p_.min_p > 0.0) {
+        // The float test can admit an extra logit when lo rounds down. Recheck in double on every hit.
+        // As in sample_large_k, a later id cannot win a tie with the kth entry of an earlier block.
+        float kth = -std::numeric_limits<float>::infinity();
+        constexpr int64_t kBlock = 64;
+        for (; i + kBlock <= n; i += kBlock) {
+            int hit = 0;
+            for (int64_t j = 0; j < kBlock; ++j) hit |= (x[i + j] >= (float)lo) & (x[i + j] > kth);
+            if (!hit) continue;
+            for (int64_t j = 0; j < kBlock; ++j)
+                if (x[i + j] > kth && (double)x[i + j] >= lo) c.emplace_back(x[i + j], (int32_t)(i + j));
+            if (p_.top_k > 0 && (size_t)p_.top_k <= c.size() / 2) {
+                std::nth_element(c.begin(), c.begin() + p_.top_k - 1, c.end(), better);
+                c.resize((size_t)p_.top_k);
+                kth = c.back().first;
+            }
+        }
+    }
+    for (; i < n; ++i)
+        if ((double)x[i] >= lo) c.emplace_back(x[i], (int32_t)i);
     if (p_.top_k > 0 && (size_t)p_.top_k < c.size()) {
         std::partial_sort(c.begin(), c.begin() + p_.top_k, c.end(), better);
         c.resize((size_t)p_.top_k);
+    } else if (p_.top_k == 0 && p_.top_p < 1 && n <= INT32_MAX && c.size() >= 2048) {
+        if (!std::is_sorted(c.begin(), c.end(), better)) sort_nucleus(c);
     } else if (p_.top_k > 0 || p_.top_p < 1) {
         std::sort(c.begin(), c.end(), better);
     }
@@ -964,17 +1029,6 @@ int32_t Sampler::draw_from(const TruncDist &d) {
         if (u < acc) return d.id[i];
     }
     return d.id[last];
-}
-
-// top_k off: the full row's truncated distribution (trunc_dist_row - the same one verify_leviathan checks drafts
-// against), then one draw. Only tokens near the top are exponentiated: a peaked row touches a handful of the 248,320.
-int32_t Sampler::sample_all(const float *logits, float *out_margin) {
-    const int64_t n = n_valid_;
-    if (out_margin) {
-        const Top2 t = top2(logits, n);
-        *out_margin = (n > 1) ? (t.best_v - t.second_v) : std::numeric_limits<float>::infinity();
-    }
-    return draw_from(trunc_dist_row(logits));
 }
 
 TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k) {
@@ -1023,15 +1077,29 @@ TokenLogprob Sampler::compute_logprob_impl(const LogitRows &l, int64_t r, int32_
         };
         std::vector<std::pair<float, int32_t>> top;
         top.reserve(m);
-        for (int64_t i = 0; i < n; ++i) {
+        // top2 ruled out NaNs and +inf. IDs arrive in increasing order, so a
+        // tie at the cutoff always loses and -inf never enters a partial list.
+        float kth = -std::numeric_limits<float>::infinity();
+        const auto add = [&](int64_t i) {
             const float v = logits[i];
-            if (!std::isfinite(v)) continue;
-            if (top.size() == m) {
-                if (!(v > top.back().first)) continue;
-                top.pop_back();
-            }
+            if (!(v > kth)) return;
+            if (top.size() == m) top.pop_back();
             const std::pair<float, int32_t> c{v, (int32_t)i};
             top.insert(std::upper_bound(top.begin(), top.end(), c, better), c);
+            if (top.size() == m) kth = top.back().first;
+        };
+        if (m == 1) {
+            top.emplace_back(max_v, t.best);
+        } else {
+            int64_t i = 0;
+            constexpr int64_t kBlock = 64;
+            for (; i + kBlock <= n; i += kBlock) {
+                int hit = 0;
+                for (int64_t j = 0; j < kBlock; ++j) hit |= logits[i + j] > kth;
+                if (hit)
+                    for (int64_t j = 0; j < kBlock; ++j) add(i + j);
+            }
+            for (; i < n; ++i) add(i);
         }
         out.top.reserve(top.size());
         for (const auto &[v, tid] : top) {

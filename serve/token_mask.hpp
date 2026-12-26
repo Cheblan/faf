@@ -25,7 +25,7 @@ public:
     TokenMasker(const Tokenizer &tokenizer, int32_t mask_rows);
 
     int32_t mask_rows() const { return mask_rows_; }
-    int32_t mask_words() const { return (mask_rows_ + 31) / 32; }
+    int32_t mask_words() const { return (mask_rows_ + 31u) / 32; }
 
     // The allowed tokens in `state`: bit (id % 32) of word (id / 32) set = allowed. Cached in the automaton; the
     // returned shared_ptr keeps its mask alive as long as the caller holds it, whatever concurrent store_mask /
@@ -46,6 +46,11 @@ private:
         uint16_t depth;   // number of bytes before this edge
         uint8_t byte;
     };
+    // The literal fast path checks only transitions present in this vocabulary.
+    struct Step { uint8_t from, byte, to; };
+    std::vector<Step> literal_steps_;
+    std::vector<uint32_t> literal_mask_;
+    std::vector<uint32_t> other_edges_;  // indices in the full trie reaching all other tokens
     int32_t mask_rows_;
     std::vector<Edge> edges_;  // preorder, omitting the root
     size_t longest_token_ = 0;

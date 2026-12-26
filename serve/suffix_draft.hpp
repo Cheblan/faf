@@ -26,6 +26,8 @@
 // Drafts never change what is emitted: every drafted token is checked against the target's own logits by the verify
 // (greedy: equal to the argmax; T > 0: Leviathan with q = a point mass on the draft). Only the speed depends on them.
 
+#include "serve/token_prefix.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -116,10 +118,7 @@ public:
     // Make the index cover exactly `seq`: keeps the common prefix, undoes the rest, appends seq's tail. O(common
     // prefix) to find it plus O(changed tokens).
     void sync(const std::vector<int32_t> &seq) {
-        const size_t n = std::min(tok_.size(), seq.size());
-        size_t same = 0;
-        while (same < n && tok_[same] == seq[same]) ++same;
-        truncate((int64_t)same);
+        truncate(common_token_prefix(tok_, seq));
         append(seq);
     }
 

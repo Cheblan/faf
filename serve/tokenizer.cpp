@@ -5,6 +5,7 @@
 #include "serve/unicode.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <fstream>
 #include <queue>
 #include <sstream>
@@ -13,6 +14,8 @@
 namespace faf {
 
 namespace {
+
+constexpr size_t kSmallQwen = 16;
 
 // The pre-tokenizer patterns this implementation supports.
 constexpr const char *kPattern =
@@ -196,24 +199,27 @@ Tokenizer::Tokenizer(const std::string &path) {
     const auto &vocab = need(model, "vocab", p).as_object(p + ".model.vocab");
     n_vocab_ = (int32_t)vocab.size();
     bytes_.assign((size_t)n_vocab_, std::string());
+    std::fill(std::begin(byte_id_), std::end(byte_id_), -1);
+    by_text_.reserve(vocab.size());
     std::vector<bool> seen((size_t)n_vocab_, false);
     for (const auto &[tok, idv] : vocab) {
         const int64_t id = idv.as_int(p + ".model.vocab['" + tok + "']");
         FAF_CHECK(id >= 0 && id < n_vocab_ && !seen[(size_t)id], "Tokenizer: vocab id ", id, " of '", tok,
                     "' out of [0, ", n_vocab_, ") or repeated");
         seen[(size_t)id] = true;
-        bytes_[(size_t)id] = to_bytes(tok);
-        FAF_CHECK(by_bytes_.emplace(bytes_[(size_t)id], (int32_t)id).second, "Tokenizer: two vocab tokens decode to the same bytes ('", tok, "')");
-        by_text_.emplace(tok, (int32_t)id);
+        auto &raw = bytes_[(size_t)id];
+        raw = to_bytes(tok);
+        // The validated byte-level alphabet is bijective. A duplicate byte string is a duplicate spelling.
+        FAF_CHECK(by_text_.emplace(tok, (int32_t)id).second, "Tokenizer: two vocab tokens decode to the same bytes ('", tok, "')");
+        if (raw.size() == 1) byte_id_[(uint8_t)raw[0]] = (int32_t)id;
     }
     for (int b = 0; b < 256; ++b) {
-        const auto it = by_bytes_.find(std::string(1, (char)b));
-        FAF_CHECK(it != by_bytes_.end(), "Tokenizer: byte 0x", std::hex, b, std::dec, " has no token (byte-level BPE needs all 256)");
-        byte_id_[b] = it->second;
+        FAF_CHECK(byte_id_[b] >= 0, "Tokenizer: byte 0x", std::hex, b, std::dec, " has no token (byte-level BPE needs all 256)");
     }
 
     const auto &merges = need(model, "merges", p).as_array(p + ".model.merges");
     merges_.reserve(merges.size() * 2);
+    byte_merges_.resize(256 * 256, {0, -1});
     for (size_t r = 0; r < merges.size(); ++r) {
         std::string a, b;
         if (merges[r].is_string()) {
@@ -230,9 +236,32 @@ Tokenizer::Tokenizer(const std::string &path) {
         const auto ia = by_text_.find(a), ib = by_text_.find(b), iab = by_text_.find(a + b);
         FAF_CHECK(ia != by_text_.end() && ib != by_text_.end() && iab != by_text_.end(), "Tokenizer: merge ", r,
                     " ('", a, "' + '", b, "') refers to a token not in the vocab");
-        merges_.emplace(((uint64_t)(uint32_t)ia->second << 32) | (uint32_t)ib->second,
-                        std::pair{(int32_t)r, iab->second});  // a repeated pair keeps its first (lowest) rank
+        const auto &left = bytes_[(size_t)ia->second], &right = bytes_[(size_t)ib->second];
+        // Both tables keep the first rank for a repeated pair. After a merge, at least one neighbor spans 2+ bytes.
+        if (left.size() == 1 && right.size() == 1) {
+            auto &pair = byte_merges_[(uint8_t)left[0] * 256 + (uint8_t)right[0]];
+            if (pair.second < 0) pair = {(int32_t)r, iab->second};
+        } else {
+            merges_.emplace(((uint64_t)(uint32_t)ia->second << 32) | (uint32_t)ib->second,
+                            std::pair{(int32_t)r, iab->second});
+        }
     }
+
+    // A vocabulary spelling alone does not imply that ranked merges will produce its ID. Verify short pieces
+    // after loading all merges. Keep the first verified ID in each slot, favoring lower vocabulary IDs.
+    std::vector<VerifiedPiece> verified(std::min(std::bit_floor(vocab.size()), size_t{1} << 17));
+    std::vector<int32_t> ids;
+    for (int32_t id = 0; id < n_vocab_; ++id) {
+        const auto &raw = bytes_[(size_t)id];
+        if (raw.size() <= 2 || raw.size() > kSmallQwen) continue;
+        const uint32_t hash = (uint32_t)std::hash<std::string_view>{}(raw);
+        auto &entry = verified[hash & (verified.size() - 1)];
+        if (entry.id >= 0) continue;
+        ids.clear();
+        bpe_piece(raw, ids);
+        if (ids.size() == 1 && ids.front() == id) entry = {hash, id};
+    }
+    verified_ = std::move(verified);
 
     const auto &added = need(root, "added_tokens", p).as_array(p + ".added_tokens");
     for (size_t k = 0; k < added.size(); ++k) {
@@ -251,6 +280,8 @@ Tokenizer::Tokenizer(const std::string &path) {
     }
     std::stable_sort(added_.begin(), added_.end(), [](const auto &x, const auto &y) { return x.first.size() > y.first.size(); });
     for (const auto &a : added_) added_first_[(unsigned char)a.first[0]] = true;
+    if (std::count(std::begin(added_first_), std::end(added_first_), true) == 1)
+        single_first_ = (uint8_t)added_.front().first[0];
 }
 
 const std::string &Tokenizer::token_bytes(int32_t id) const {
@@ -270,14 +301,14 @@ int32_t Tokenizer::id_of(std::string_view token_text) const {
     return it->second;
 }
 
-std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize(const std::vector<uint32_t> &c) {
+template <class Text, class Emit>
+static void split_qwen(const Text &c, Emit emit) {
     using unicode::char_class, unicode::is_white_space, unicode::kLetter, unicode::kMark, unicode::kNumber;
     const size_t n = c.size();
     const auto lm = [&](size_t k) { return (char_class(c[k]) & (kLetter | kMark)) != 0; };
     const auto nl = [&](size_t k) { return c[k] == '\r' || c[k] == '\n'; };
     // [^\s\p{L}\p{M}\p{N}]
     const auto punct = [&](size_t k) { return !is_white_space(c[k]) && char_class(c[k]) == 0; };
-    std::vector<std::pair<size_t, size_t>> out;
     for (size_t i = 0; i < n;) {
         size_t end = i;
         // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
@@ -323,9 +354,14 @@ std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize(const std::vector<
             if (end == i) end = w;
         }
         FAF_CHECK(end > i, "Tokenizer::pretokenize: no alternative matched U+", std::hex, c[i], std::dec, " at ", i);
-        out.emplace_back(i, end);
+        emit(i, end);
         i = end;
     }
+}
+
+std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize(const std::vector<uint32_t> &c) {
+    std::vector<std::pair<size_t, size_t>> out;
+    split_qwen(c, [&](size_t b, size_t e) { out.emplace_back(b, e); });
     return out;
 }
 
@@ -354,7 +390,10 @@ void Tokenizer::bpe(std::string_view piece, std::vector<int32_t> &out) const {
         const auto it = merges_.find(((uint64_t)(uint32_t)s[(size_t)a].id << 32) | (uint32_t)s[(size_t)b].id);
         if (it != merges_.end()) q.push({it->second.first, a, s[(size_t)a].id, s[(size_t)b].id, it->second.second});
     };
-    for (int k = 0; k + 1 < (int)n; ++k) consider(k);
+    for (size_t k = 0; k + 1 < n; ++k) {
+        const auto [rank, merged] = byte_merges_[(uint8_t)piece[k] * 256 + (uint8_t)piece[k + 1]];
+        if (merged >= 0) q.push({rank, (int)k, s[k].id, s[k + 1].id, merged});
+    }
     while (!q.empty()) {
         const Cand m = q.top();
         q.pop();
@@ -375,12 +414,26 @@ void Tokenizer::bpe_piece(std::string_view piece, std::vector<int32_t> &out) con
     const size_t n = piece.size();
     // Short pieces: keep just the best merge at each live boundary. Scanning
     // left to right breaks ties by position, exactly like the heap in bpe().
-    constexpr size_t kSmall = 16;
-    if (n > kSmall) return bpe(piece, out);
+    if (n > kSmallQwen) return bpe(piece, out);
+    if (n == 2) {
+        const uint8_t a = (uint8_t)piece[0], b = (uint8_t)piece[1];
+        const int32_t id = byte_merges_[a * 256 + b].second;
+        if (id >= 0) out.push_back(id);
+        else { out.push_back(byte_id_[a]); out.push_back(byte_id_[b]); }
+        return;
+    }
+    if (n > 2 && !verified_.empty()) {
+        const uint32_t hash = (uint32_t)std::hash<std::string_view>{}(piece);
+        const auto [tag, id] = verified_[hash & (verified_.size() - 1)];
+        if (tag == hash && id >= 0 && bytes_[(size_t)id] == piece) {
+            out.push_back(id);
+            return;
+        }
+    }
     struct Node {
         int32_t id, rank, merged;
     };
-    Node nodes[kSmall];
+    Node nodes[kSmallQwen];
     size_t len = n;
     for (size_t i = 0; i < n; ++i) nodes[i] = {byte_id_[(unsigned char)piece[i]], 0, -1};
     const auto update = [&](size_t i) {
@@ -389,7 +442,8 @@ void Tokenizer::bpe_piece(std::string_view piece, std::vector<int32_t> &out) con
         if (it == merges_.end()) a.merged = -1;
         else std::tie(a.rank, a.merged) = it->second;
     };
-    for (size_t i = 0; i + 1 < n; ++i) update(i);
+    for (size_t i = 0; i + 1 < n; ++i)
+        std::tie(nodes[i].rank, nodes[i].merged) = byte_merges_[(uint8_t)piece[i] * 256 + (uint8_t)piece[i + 1]];
     while (len > 1) {
         size_t best = len;
         for (size_t i = 0; i + 1 < len; ++i)
@@ -564,15 +618,20 @@ void Tokenizer::encode_plain(std::string_view text, std::vector<int32_t> &out) c
         for (const auto &[b, e] : pretokenize_tekken(cps)) bpe_tekken(unicode::encode_utf8(cps, b, e), out);
         return;
     }
-    auto cps = unicode::decode_utf8(text, "Tokenizer::encode");
-    // One byte per decoded code point means ASCII: already NFC, with identical byte offsets.
-    const bool ascii = cps.size() == text.size();
-    if (!ascii) cps = unicode::nfc(cps);
-    for (const auto &[b, e] : pretokenize(cps)) {
-        if (e == b + 1 && cps[b] < 128) out.push_back(byte_id_[cps[b]]);
-        else if (ascii) bpe_piece(text.substr(b, e - b), out);
-        else bpe_piece(unicode::encode_utf8(cps, b, e), out);
+    // ASCII is already NFC. Split directly over validated input, with byte offsets identical to scalar offsets.
+    if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 128; })) {
+        split_qwen(text, [&](size_t b, size_t e) {
+            if (e == b + 1) out.push_back(byte_id_[(uint8_t)text[b]]);
+            else bpe_piece(text.substr(b, e - b), out);
+        });
+        return;
     }
+    auto cps = unicode::decode_utf8(text, "Tokenizer::encode");
+    if (!std::all_of(cps.begin(), cps.end(), unicode::nfc_inert)) cps = unicode::nfc(cps);
+    split_qwen(cps, [&](size_t b, size_t e) {
+        if (e == b + 1 && cps[b] < 128) out.push_back(byte_id_[cps[b]]);
+        else bpe_piece(unicode::encode_utf8(cps, b, e), out);
+    });
 }
 
 size_t Tokenizer::segment_bytes() const {
@@ -623,7 +682,11 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
         int32_t hit = -1;
         size_t len = 0;
         if (!added_first_[(unsigned char)text[i]]) {
-            ++i;
+            if (single_first_ >= 0) i = text.find((char)single_first_, i + 1);
+            else {
+                const auto next = std::find_if(text.begin() + i + 1, text.end(), [&](unsigned char c) { return added_first_[c]; });
+                i = (size_t)(next - text.begin());
+            }
             continue;
         }
         while (span < plain_spans.size() && plain_spans[span].second <= i) ++span;

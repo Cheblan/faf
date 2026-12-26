@@ -169,8 +169,8 @@ public:
     PromptCache(const PromptCache &) = delete;
     PromptCache &operator=(const PromptCache &) = delete;
 
-    // The entry covering the longest prefix of prompt with at most max_n tokens; 0 if none.
-    int64_t best(const std::vector<int32_t> &prompt, int64_t max_n) const;
+    // The longest cached prefix of prompt in (longer_than, max_n], or 0 if none.
+    int64_t best(const std::vector<int32_t> &prompt, int64_t max_n, int64_t longer_than = 0) const;
     // The entry sharing the longest prefix with prompt, whatever its length (a longer entry, or one that differs part
     // way): what a resume that fell short could have had (serve/resume_loss.hpp). O(entries x shared prefix) under the
     // lock - for requests that prefill a lot anyway, not every turn.

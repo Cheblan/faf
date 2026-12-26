@@ -352,7 +352,7 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
             continue;
         }
         const GenerationRequest &req = queue_[qi].req;
-        const std::vector<int32_t> &key = req.image_pos3.empty() ? req.prompt : req.cache_key;
+        const auto &key = queue_[qi].key();
         // The slot, among the idle ones: the one whose
         // state the prompt continues (its tokens a prefix of the prompt - the same conversation, longest first), else
         // an empty one, else the least recently used (its conversation goes back to the prompt cache). A shared
@@ -366,13 +366,13 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
             const Slot *mine = nullptr;
             bool mine_user = false;
             for (const auto &sl : slots_) {
-                const std::vector<int32_t> &rk = sl->running_key;
+                const auto rk = sl->running_key;
                 if (sl->busy && !rk.empty() && rk.size() < key.size() && std::equal(rk.begin(), rk.end(), key.begin()))
                     mine = sl.get();
             }
             if (mine == nullptr)
                 for (const auto &sl : slots_) {
-                    const std::vector<int32_t> &rk = sl->running_key;
+                    const auto rk = sl->running_key;
                     if (!sl->busy || !sl->exporting || sl->user_pos <= 0 || rk.empty()) continue;
                     const int64_t c = common_token_prefix(rk, key);
                     if (c >= sl->user_pos && c < (int64_t)rk.size()) { mine = sl.get(), mine_user = true; break; }
@@ -394,7 +394,7 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
         }
         const double now = now_s();
         Slot *cont = nullptr, *empty = nullptr, *lru = nullptr;
-        int64_t cont_common = 0;
+        int64_t cont_common = 0, lru_common = 0;
         double lru_score = 0.0, lru_idle = 0.0, lru_heat_now = 0.0;
         const double bonus_scale = (cache_ && cache_->options().disk) ? 0.2 : 1.0;
         for (auto &sl : slots_) {
@@ -413,6 +413,7 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
             const double sl_score = slot_evict_effective_idle(sl_idle, (int64_t)n, sl->heat, &sl_heat_now, bonus_scale);
             if (!lru || sl_score > lru_score || (sl_score == lru_score && sl->last_used < lru->last_used)) {
                 lru = sl.get();
+                lru_common = c;
                 lru_score = sl_score;
                 lru_idle = sl_idle;
                 lru_heat_now = sl_heat_now;
@@ -437,9 +438,10 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
                                         fmt_n((long long)best->seq.size()) + "-token conversation " + evict_dest;
             why += idle.empty() ? "; no other slot idle" : "; idle too: " + idle + " tokens";
         }
-        best->running_key = key;  // before the move: key refers into the queued request
         best->job = std::make_unique<Job>(std::move(queue_[qi]));
         queue_.erase(queue_.begin() + (std::ptrdiff_t)qi);
+        best->running_key = best->job->key();
+        best->job->common = cont ? cont_common : empty ? 0 : lru_common;
         best->job->slot_why = std::move(why);
         if (best == cont)
             best->heat = std::min(kSlotLruHeatCap, slot_heat_decay(best->heat, std::max(0.0, now - best->last_used)) + 1.0);
@@ -594,7 +596,7 @@ void Engine::worker(Slot &sl) {
             std::vector<Job> cancelled_jobs;
             {
                 std::lock_guard<std::mutex> lock(mu_);
-                sl.busy = false, sl.running_id = 0, sl.running_key.clear(), sl.share_end = -1, --stats_.busy;
+                sl.busy = false, sl.running_id = 0, sl.running_key = {}, sl.share_end = -1, --stats_.busy;
                 const double t_idle = now_s();
                 sl.last_used = t_idle;
                 idle_since_ = t_idle;
@@ -658,7 +660,7 @@ void Engine::worker(Slot &sl) {
                     fatal_ = sl.fatal_pending;
                     failed.swap(queue_);
                     stats_.queued = 0, --stats_.busy;
-                    sl.busy = false, sl.running_id = 0, sl.running_key.clear(), stats_.slot_request[(size_t)sl.index] = 0;
+                    sl.busy = false, sl.running_id = 0, sl.running_key = {}, stats_.slot_request[(size_t)sl.index] = 0;
                     sl.user_pos = -1, sl.exporting = false;  // nothing of this slot's state is trustworthy now
                 }
                 released = true;  // that was this slot's idle bookkeeping; the guard must not redo it
@@ -758,8 +760,12 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
         const int64_t sp = sl.be->snapshot_pos(slot);
         if (sp > best && sp <= lcp && sp < P && sl.be->can_restore_snapshot(slot)) best = sp, how = slot;
     }
-    const int64_t dn_shared = (allow_shared && options_.prefix_index) ? sl.be->probe_shared_prefix(prompt, P - 1) : 0;
-    const int64_t dn_cache = cache_ ? cache_->best(prompt, P - 1) : 0;
+    // A shared prefix ends on a page boundary. A tie keeps the live state or snapshot.
+    const int64_t max_shared = (P - 1) & ~runtime::kKvPageMask;
+    const int64_t dn_shared = allow_shared && options_.prefix_index && best < max_shared
+                                  ? sl.be->probe_shared_prefix(prompt, P - 1) : 0;
+    // A shared restore can fail. Keep any cache entry that beats the local state.
+    const int64_t dn_cache = cache_ ? cache_->best(prompt, P - 1, best) : 0;
     if (look_only) return std::max({best, dn_shared, dn_cache});
     if (dn_shared > best && dn_shared >= dn_cache) {
         if (sl.be->restore_shared_prefix(prompt, dn_shared / runtime::kKvPageSize)) {
@@ -844,13 +850,13 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
 // Returns with this slot marked as the one that computes, in the same step in which it found nobody to wait for: of
 // several requests with the same start one goes first, also after the one they waited for was cancelled or failed.
 // (Nobody waits for a slot that waits, so there is no circle.) False: the request was cancelled.
-bool Engine::await_prefill(Slot &sl, const std::vector<int32_t> &prompt, GenerationSink &sink) {
+bool Engine::await_prefill(Slot &sl, const std::vector<int32_t> &prompt, int64_t live_common, GenerationSink &sink) {
     const double t0 = now_s();
     int64_t least = 0;  // a shorter common part isn't worth waiting for
     bool waited = false;
     for (;; waited = true) {
         if (waited && sl.proxy->stale()) sl.be->reset(), sl.seq.clear();  // the other slot failed: all states are lost
-        const int64_t mine = common_token_prefix(sl.seq, prompt);
+        const int64_t mine = std::min(live_common, (int64_t)sl.seq.size());
         int src = kResumeCold;
         const int64_t have = resume_point(sl, prompt, mine, src, /*allow_shared=*/true, /*look_only=*/true);
         if (!waited) least = have + kMinSharedPrefill;
@@ -1207,7 +1213,7 @@ std::vector<PeerOverlap> Engine::snapshot_active_peers(const Slot &sl) const {
 }
 
 void Engine::run(Job &job, Slot &sl) {
-    GenerationRequest &req = job.req;
+    const GenerationRequest &req = job.req;
     const bool is_greedy = (req.sampling.temperature == 0.0);
     const MtpRuntimeConfig mtp_cfg = get_mtp_config(is_greedy);
     const Options::MtpGateRule active_gate = mtp_cfg.gate_rule;
@@ -1398,13 +1404,14 @@ void Engine::run(Job &job, Slot &sl) {
                             ") outside the prompt of ", req.prompt.size(), " (grid ", im.prefill.grid_h, "x",
                             im.prefill.grid_w, ")");
         }
-        const std::vector<int32_t> &prompt = has_images ? req.cache_key : req.prompt;
+        const auto &prompt = job.key();
         const int64_t P = (int64_t)prompt.size();
-        const int64_t live_common = common_token_prefix(sl.seq, prompt);  // before resume_point moves the live session
+        // Since dispatch the worker may have cleared the slot after a failure, but never extended it.
         const int64_t live_n = (int64_t)sl.seq.size();
+        const int64_t live_common = std::min(job.common, live_n);
         const double t_resume0 = now_s();
         const bool share = options_.share_running_prefill && !has_images && slots_.size() > 1;
-        if (share && !await_prefill(sl, prompt, sink)) {
+        if (share && !await_prefill(sl, prompt, live_common, sink)) {
             res.prompt_ms = (now_s() - t_start) * 1e3;
             return finish("cancelled");
         }
@@ -1433,7 +1440,12 @@ void Engine::run(Job &job, Slot &sl) {
         // checkpoint: a client rewriting that message, e.g. dropping a reminder it appended, still matches everything
         // before it), and - for the disk cache - the second <|im_start|> overall (the end of the system
         // prompt, shared by every conversation that has it), unless the disk already holds that prefix.
-        int64_t cut = -1, ustart = -1, sys = -1;
+        const auto last_marker = [&](int64_t end) {
+            for (int64_t k = end - 1; k > 0; --k)
+                if (prompt[(size_t)k] == im_start_) return k;
+            return int64_t{-1};
+        };
+        int64_t cut, ustart = -1, sys = -1;
         if (tok_.is_tekken()) {
             // Tekken v15 has no <|im_start|> before assistant replies (only [INST] on user turns and
             // [TOOL_RESULTS] on tool turns). The reply starts at P - or P - 2 when non-thinking appended
@@ -1441,25 +1453,17 @@ void Engine::run(Job &job, Slot &sl) {
             cut = (P > 2 && prompt[(size_t)(P - 2)] == think_start_ && prompt[(size_t)(P - 1)] == think_end_)
                       ? P - 2
                       : P;
-            // First [INST] (k > 0) ends the shared system/tools/settings prefix; last [INST] starts the
-            // last user message (equal to sys on turn 1, so ust > sys holds from turn 2 on).
-            for (int64_t k = P - 1; k > 0; --k)
-                if (prompt[(size_t)k] == im_start_) {
-                    if (ustart < 0) ustart = k;
-                    sys = k;
-                }
         } else {
-            for (int64_t k = P - 1; k > 0; --k)
-                if (prompt[(size_t)k] == im_start_) {
-                    if (cut < 0) cut = k;
-                    else if (ustart < 0) ustart = k;
-                    sys = k;
-                }
-            // A prompt without <|im_start|> (a raw /v1/completions prompt): the turn point is the prompt's end, so a
-            // next request that extends it - a benchmark priming a context, then adding to it - resumes there instead of
-            // prefilling the primed part again. Chat prompts always have one; nothing changes for them.
-            if (cut < 0) cut = P;
+            cut = last_marker(P);
         }
+        if (cache_) {
+            // The last [INST] for Tekken, or the last <|im_start|> before the reply for Qwen.
+            ustart = last_marker(tok_.is_tekken() ? P : cut);
+            if (ustart > 0)
+                sys = std::find(prompt.begin() + 1, prompt.begin() + ustart, im_start_) - prompt.begin();
+        }
+        // A raw completion has no role markers. The next request can resume at its end.
+        if (cut < 0) cut = P;
         const bool save_sys = cache_ && sys > start && sys < cut && !cache_->contains(prompt.data(), sys);
         // The user-turn checkpoint: only for user turns, only past the system prefix (the first user message's
         // start is the system entry) and not behind the resume point (then it was saved by an earlier request).

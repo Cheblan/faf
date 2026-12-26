@@ -70,6 +70,14 @@ void test_token_prefix() {
     add(258, 257);
     hit = cache.nearest(prompt);
     FAF_CHECK(hit.common == 257 && hit.tokens == 258, "missed longer prefix");
+
+    for (int n : {255, 256})
+        FAF_CHECK(cache.put(make_tokens(n), PromptCache::Kind::System, make_state(256, 1)), "put failed");
+    FAF_CHECK(cache.best(prompt, 255) == 255 && cache.best(prompt, 256, 255) == 256, "upper bound is inclusive");
+    FAF_CHECK(cache.best(prompt, 258, 256) == 0 && cache.best(prompt, 255, 255) == 0, "a tie cannot improve the slot");
+    auto changed = prompt;
+    changed[0] = -1;
+    FAF_CHECK(cache.best(changed, 256, 255) == 0, "a longer entry must still match from token zero");
     std::printf("  [PASS] test_token_prefix\n");
 }
 
@@ -307,12 +315,12 @@ void test_slot_lru_scoring() {
 }
 
 void test_ram_only_evicts_turn_before_system() {
-    std::atomic<uint64_t> fake_avail{2ull << 30};
     PromptCache::Options opts;
-    opts.disk = false;
+    opts.disk = opts.prefault = false;
     opts.ram_margin = 500ull << 20;
     opts.ram_watch_headroom = 0;
-    opts.mem_available = [&] { return fake_avail.load(); };
+    opts.room_wait_seconds = 0;
+    opts.mem_available = [] { return 502ull << 20; };
 
     PromptCache cache("", 0, "test-fp-turn-vs-sys", opts);
     const std::vector<int32_t> sys_tok = make_tokens(200, 1);
@@ -322,9 +330,10 @@ void test_ram_only_evicts_turn_before_system() {
     FAF_CHECK(cache.put(sys_tok, PromptCache::Kind::System, make_state(1 << 20, 0x11)), "put sys failed");
     FAF_CHECK(cache.put(turn_tok, PromptCache::Kind::Turn, make_state(4 << 20, 0x22)), "put turn failed");
 
-    // Pressure enough to evict one entry (System is older by last_used, but Turn must die first).
-    fake_avail.store(498ull << 20);
-    (void)cache.make_room_for(0);
+    // A 4 MiB reservation is 2 MiB over budget. Force one eviction pass before
+    // either lookup refreshes the older system entry. No spare can cover the deficit.
+    (void)cache.make_room_for(4ull << 20);
+    FAF_CHECK(cache.stats().ram_evicted == 1, "expected exactly one eviction");
 
     bool sys_hit = cache.with_state(sys_tok, (int64_t)sys_tok.size(), [&](const HostBuffer &) {});
     bool turn_hit = cache.with_state(turn_tok, (int64_t)turn_tok.size(), [&](const HostBuffer &) {});

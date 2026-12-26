@@ -2,10 +2,16 @@
 
 #include "common/check.hpp"
 
+#include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace faf::json {
 
@@ -134,25 +140,43 @@ bool Value::operator==(const Value &o) const {
 // ---- UTF-8 ----
 
 namespace {
-// Decodes one code point at s[i]; returns its length, 0 if malformed.
+// Validates one code point at s[i]; returns its length, 0 if malformed.
 int utf8_len(std::string_view s, size_t i) {
-    const auto b = [&](size_t k) { return (unsigned char)s[k]; };
-    const unsigned c = b(i);
+    const auto b = [&](size_t k) { return (unsigned char)s[i + k]; };
+    const unsigned c = b(0);
     if (c < 0x80) return 1;
-    int n;
-    uint32_t cp;
-    if ((c & 0xE0) == 0xC0) n = 2, cp = c & 0x1F;
-    else if ((c & 0xF0) == 0xE0) n = 3, cp = c & 0x0F;
-    else if ((c & 0xF8) == 0xF0) n = 4, cp = c & 0x07;
-    else return 0;
-    if (i + (size_t)n > s.size()) return 0;
-    for (int k = 1; k < n; ++k) {
-        if ((b(i + (size_t)k) & 0xC0) != 0x80) return 0;
-        cp = (cp << 6) | (b(i + (size_t)k) & 0x3F);
+    if (c < 0xC2 || c > 0xF4 || s.size() - i < 2 || (b(1) & 0xC0) != 0x80) return 0;
+    if (c < 0xE0) return 2;
+    if (s.size() - i < 3 || (b(2) & 0xC0) != 0x80) return 0;
+    if (c < 0xF0) {
+        // Exclude overlong encodings and UTF-16 surrogates.
+        if ((c == 0xE0 && b(1) < 0xA0) || (c == 0xED && b(1) >= 0xA0)) return 0;
+        return 3;
     }
-    static const uint32_t kMin[5] = {0, 0, 0x80, 0x800, 0x10000};
-    if (cp < kMin[n] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
-    return n;
+    // U+10000 through U+10FFFF.
+    if ((c == 0xF0 && b(1) < 0x90) || (c == 0xF4 && b(1) >= 0x90)) return 0;
+    return s.size() - i >= 4 && (b(3) & 0xC0) == 0x80 ? 4 : 0;
+}
+
+// For a quoted string, stop at controls and escapes too. A signed comparison
+// against space includes every high byte, leaving UTF-8 validation to utf8_len.
+template <bool quoted>
+size_t skip_ascii([[maybe_unused]] std::string_view s, size_t i) {
+#if defined(__SSE2__)
+    while (s.size() - i >= 16) {
+        const auto v = _mm_loadu_si128((const __m128i *)(s.data() + i));
+        auto stop = v;
+        if constexpr (quoted) {
+            const auto delimiters = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
+                                                 _mm_cmpeq_epi8(v, _mm_set1_epi8('\\')));
+            stop = _mm_or_si128(delimiters, _mm_cmplt_epi8(v, _mm_set1_epi8(0x20)));
+        }
+        const unsigned mask = _mm_movemask_epi8(stop);
+        if (mask) return i + std::countr_zero(mask);
+        i += 16;
+    }
+#endif
+    return i;
 }
 
 void append_utf8(std::string &out, uint32_t cp) {
@@ -167,10 +191,15 @@ void append_utf8(std::string &out, uint32_t cp) {
 }  // namespace
 
 bool valid_utf8(std::string_view s) {
-    for (size_t i = 0; i < s.size();) {
-        const int n = utf8_len(s, i);
-        if (n == 0) return false;
-        i += (size_t)n;
+    size_t i = 0;
+    while (i < s.size()) {
+        i = skip_ascii<false>(s, i);
+        while (i < s.size() && (unsigned char)s[i] < 0x80) ++i;
+        while (i < s.size() && (unsigned char)s[i] >= 0x80) {
+            const int n = utf8_len(s, i);
+            if (n == 0) return false;
+            i += (size_t)n;
+        }
     }
     return true;
 }
@@ -295,21 +324,12 @@ private:
         for (;;) {
             if (i_ >= t_.size()) fail("closing '\"'");
             const unsigned char c = (unsigned char)t_[i_];
-            if (c == '"') return ++i_, out;
+            if (c == '"') { ++i_; return out; }
             if (c < 0x20) fail("no raw control character in a string (escape it)");
             if (c == '\\') {
                 if (++i_ >= t_.size()) fail("an escape character");
-                const char e = t_[i_++];
-                switch (e) {
-                case '"': out += '"'; break;
-                case '\\': out += '\\'; break;
-                case '/': out += '/'; break;
-                case 'b': out += '\b'; break;
-                case 'f': out += '\f'; break;
-                case 'n': out += '\n'; break;
-                case 'r': out += '\r'; break;
-                case 't': out += '\t'; break;
-                case 'u': {
+                const auto e = (unsigned char)t_[i_++];
+                if (e == 'u') {
                     uint32_t cp = hex4();
                     if (cp >= 0xDC00 && cp <= 0xDFFF) { i_ -= 6; fail("no lone low surrogate"); }
                     if (cp >= 0xD800 && cp <= 0xDBFF) {
@@ -321,16 +341,40 @@ private:
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                     }
                     append_utf8(out, cp);
-                    break;
-                }
-                default: --i_; fail("one of \" \\ / b f n r t u after '\\'");
+                } else {
+                    static constexpr auto escapes = [] {
+                        std::array<char, 256> a{};
+                        a['"'] = '"', a['\\'] = '\\', a['/'] = '/';
+                        a['b'] = '\b', a['f'] = '\f', a['n'] = '\n', a['r'] = '\r', a['t'] = '\t';
+                        return a;
+                    }();
+                    if (!escapes[e]) { --i_; fail("one of \" \\ / b f n r t u after '\\'"); }
+                    out += escapes[e];
                 }
                 continue;
             }
-            const int n = utf8_len(t_, i_);
-            if (n == 0) fail("valid UTF-8");
-            out.append(t_.substr(i_, (size_t)n));
-            i_ += (size_t)n;
+            // Copy a lone byte before an escape or the closing quote directly.
+            if (c < 0x80 && i_ + 1 < t_.size() && (t_[i_ + 1] == '\\' || t_[i_ + 1] == '"')) {
+                out += (char)c;
+                ++i_;
+                continue;
+            }
+            const size_t start = i_;
+            do {
+                if ((unsigned char)t_[i_] < 0x80) {
+                    i_ = skip_ascii<true>(t_, i_ + 1);
+                } else {
+                    const int n = utf8_len(t_, i_);
+                    if (n == 0) fail("valid UTF-8");
+                    i_ += (size_t)n;
+                }
+            } while (i_ < t_.size() && t_[i_] != '\\' && t_[i_] != '"' && (unsigned char)t_[i_] >= 0x20);
+            const auto run = t_.substr(start, i_ - start);
+            if (out.empty() && i_ < t_.size() && t_[i_] == '"') {
+                ++i_;
+                return std::string(run);
+            }
+            out.append(run);
         }
     }
 
