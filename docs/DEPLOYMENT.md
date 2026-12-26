@@ -1,5 +1,28 @@
 # Deployment & Permissions (systemd / packages)
 
+## Debian 13 (amd64)
+
+Use a release built with the Debian 13 sysroot. The original **2.3.0** engine package imports `sqrtf@GLIBC_2.43` and cannot run with Debian 13's glibc 2.41. Upgrade the package, build from source or use the container. Keep the system glibc supplied by Debian.
+
+The server and `transcode_ngram_table` need **HIP 7** (`libamdhip64.so.7`). Debian 13's `libamdhip64-5` provides a different ABI. If needed, configure [AMD's Debian 13 repository for ROCm 7.2.4](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.4/install/install-methods/package-manager/package-manager-debian.html) and install `hip-runtime-amd`. With a parallel or runfile installation, make sure the runtime is visible to the systemd service as well as your shell.
+
+From a directory containing one release, install the engine and optionally the Web UI. Check for missing libraries and unresolved symbols before downloading weights.
+
+```bash
+sudo apt install ./faf_*_amd64.deb
+sudo apt install ./faf-webui_*_amd64.deb  # optional
+sudo -u faf ldd -r /usr/bin/faf-server
+sudo -u faf faf-server --config /etc/faf/faf-server.conf --print-config
+```
+
+The configuration check needs no weights. The engine still targets Zen 5 and AMD Strix Halo (`gfx1151`). Loading a model requires the AMD GPU driver and access to `/dev/kfd` and a render node.
+
+## Web UI access
+
+The packaged Web UI listens on `0.0.0.0:5380` by default. A saved address in `/var/lib/faf/profiles/.webui.json` takes precedence. The panel has no password. Restrict access to trusted devices before starting it. Use `http://localhost:5380/` on the host or `http://<server-ip>:5380/` on your LAN. You can start the panel before the supervisor and connect to the engine once `faf-server.service` starts.
+
+## Service accounts
+
 The systemd packaging runs two separate unprivileged accounts (`packaging/systemd/faf.sysusers`):
 
 - **`faf`** (group `faf`, supplementary groups `render`, `video`) — runs `faf-supervisor` and `faf-server`.

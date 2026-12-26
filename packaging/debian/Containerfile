@@ -1,0 +1,39 @@
+# Keep the production HIP compiler and device libraries. Only the host headers,
+# start files and link libraries come from the target distribution.
+ARG BUILDER_IMAGE=ghcr.io/cheblan/faf-ci-runner:builder
+FROM debian:trixie-slim AS sysroot
+RUN apt-get update && apt-get install -y --no-install-recommends libc6-dev libstdc++-14-dev libgcc-14-dev
+
+FROM ${BUILDER_IMAGE} AS build
+USER root
+WORKDIR /src
+COPY . .
+RUN --mount=type=bind,from=sysroot,target=/trixie \
+    gcc_dir=/trixie/usr/lib/gcc/x86_64-linux-gnu/14 && \
+    cmake --preset prod -DCMAKE_SYSROOT=/trixie \
+        -DFAF_GCC_INSTALL_DIR="$gcc_dir" && \
+    cmake --build build/prod --target faf-server tools -j"$(nproc)" && \
+    python3 tools/audit_kernels.py build/prod/faf-server --max-spills 0 && \
+    mkdir -p /out/bin /out/libexec && \
+    for b in faf-server inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do \
+        cp "build/prod/$b" /out/bin/ || exit 1; \
+    done && \
+    clang++ --sysroot=/trixie --gcc-install-dir="$gcc_dir" \
+        -fuse-ld=lld -O2 -std=c++20 -I. webui/cfgcheck.cpp serve/server_config.cpp -o /out/libexec/cfgcheck
+
+FROM scratch AS binaries
+COPY --from=build /out/ /
+
+# AMD publishes the Debian 13 HIP runtime in the noble suite. Keep the SDK
+# and the build host's libraries out of the installation test.
+FROM debian:trixie-slim AS check
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
+ADD --checksum=sha256:2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b \
+    https://repo.radeon.com/rocm/rocm.gpg.key /etc/apt/keyrings/rocm.asc
+RUN chmod 0644 /etc/apt/keyrings/rocm.asc && \
+    echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.asc] https://repo.radeon.com/rocm/apt/7.2.4 noble main' > /etc/apt/sources.list.d/rocm.list && \
+    printf 'Package: rocminfo\nPin: origin repo.radeon.com\nPin-Priority: 600\n' > /etc/apt/preferences.d/rocm && \
+    apt-get update --error-on=any && apt-get install -y --no-install-recommends hip-runtime-amd
+COPY packaging/debian/check-packages.sh /check-packages.sh
+COPY dist/*.deb /packages/
+RUN apt-get update --error-on=any && /check-packages.sh /packages/faf_*.deb /packages/faf-webui_*.deb

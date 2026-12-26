@@ -104,8 +104,14 @@ contents:
 
 overrides:
   deb:
+    depends:
+      - "libc6 (>= 2.38)"
+      - "libstdc++6 (>= 13.2)"
+      - libgcc-s1
+      - systemd
     recommends:
       - acl
+      - "hip-runtime-amd (>= 7)"
   rpm:
     recommends:
       - acl
