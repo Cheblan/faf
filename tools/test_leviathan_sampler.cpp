@@ -693,7 +693,7 @@ int main() {
         }
         std::printf("%-28s ok\n", "penalties (full + clamp + win)");
     }
-    // 16. min_p filtering on top_k > 0, top_k == 0 (sample_all), and verify_leviathan.
+    // 16. min_p filtering on top_k > 0, top_k == 0, and verify_leviathan.
     {
         // Logits: id 1 = 10.0, id 2 = 0.0 -> exp(0 - 10) = 4.54e-5 < min_p 0.1 -> only id 1 survives.
         SamplingParams sp_k;
@@ -970,6 +970,45 @@ int main() {
             FAF_CHECK(threw, "min_p candidate row: accepted ", v[2], " as the last logit of a row led by ", v[0]);
         }
         std::printf("%-28s ok (kept %zu of %zu)\n", "min_p candidate rows", kept, given);
+    }
+    // 16e. Ties cross block boundaries, the last (partial) block wins, and shortlist ids arrive in reverse.
+    {
+        constexpr int32_t n = 4099;
+        std::vector<float> x(n);
+        for (int32_t i = 0; i < n; ++i)
+            x[(size_t)i] = i % 11 == 0 ? -std::numeric_limits<float>::infinity() : (float)(i % 8);
+        x.back() = 8;
+        const auto full = LogitRows::from_full(x, n);
+        LogitRows sl;
+        sl.rows = 1, sl.row = n, sl.cands = n, sl.shortlist = true, sl.nan = {0};
+        sl.cand_id = ids_from(n, 0);
+        std::reverse(sl.cand_id.begin(), sl.cand_id.end());
+        sl.cand_v.assign(x.rbegin(), x.rend());
+        for (int k : {0, 1, 2, 20, 21, 40, 64, 65, 100, 1024}) {
+            for (double min_p : {0.0, 0.005}) {
+                SamplingParams sp{0.6, k, 0.95, 17};
+                sp.min_p = min_p;
+                Sampler s(sp, n);
+                const Dist ref = oracle_full(x, sp.temperature, k, sp.top_p, min_p);
+                Sampler::TruncDist p, q{{0}, {1.0}};
+                (void)s.verify_leviathan(full, 0, 0, q, &p);
+                FAF_CHECK(p.id == ref.id && p.p == ref.p, "full row mismatch at k=", k, ", min_p=", min_p);
+                if (k > 0 && k <= faf::kShortlistSupport) {
+                    (void)s.verify_leviathan(sl, 0, 0, q, &p);
+                    FAF_CHECK(p.id == ref.id && p.p == ref.p, "shortlist mismatch at k=", k, ", min_p=", min_p);
+                }
+            }
+        }
+        // The float scan admits both neighbours of the 50.001-nat bound. Only one passes in double.
+        std::fill(x.begin(), x.end(), -std::numeric_limits<float>::infinity());
+        x[0] = 0;
+        x[128] = (float)(-0.6 * 50.001);
+        x[129] = std::nextafter(x[128], 0.0f);
+        Sampler s({0.6, 4, 1.0, 17}, n);
+        Sampler::TruncDist p, q{{0}, {1.0}};
+        (void)s.verify_leviathan(LogitRows::from_full(x, n), 0, 0, q, &p);
+        FAF_CHECK(p.id == std::vector<int32_t>({0, 129}), "full row rounded the tail cutoff");
+        std::printf("%-28s ok\n", "top-k block ties and tail");
     }
     // 17. Sampler::compute_logprob exactness + penalties interaction.
     {

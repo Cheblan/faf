@@ -233,7 +233,6 @@ private:
     // Full rows: tokens more than this many nats below the top (at the temperature) are left out of the softmax -
     // all of them together hold < n * e^-50 (~5e-17) of the mass, below the normalizer's double rounding.
     static constexpr double kTailNats = 50.0;
-    int32_t sample_all(const float *logits, float *out_margin);  // top_k off
     int32_t sample_large_k(const float *logits, int64_t k, float *out_margin);
     int32_t draw_from_candidates(int64_t k);
     int32_t draw_from(const TruncDist &d);  // one uniform draw
@@ -244,7 +243,7 @@ private:
                                     bool apply_pen = true) const;
     // The same distribution over a full row (x: the n_valid logits, penalties already applied) at the request's
     // temperature - exactly what sample() draws from for that row, any top_k / top_p / min_p.
-    TruncDist trunc_dist_row(const float *x) const;
+    TruncDist trunc_dist_row(const float *x, float *out_margin = nullptr) const;
 };
 
 }  // namespace faf
