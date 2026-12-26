@@ -69,3 +69,62 @@ This file documents architectures, drafters, and optimizations that were impleme
 Only if **at least one** of these changes qualitatively:
 1. A next-generation parallel drafter achieves **significantly higher `tok/fwd`** (e.g., `+25–40%` over MTP-7 at `block=8`, not `+1.7–7.4%`), **or**
 2. Target model verify becomes cheap enough relative to drafting (e.g., fast `M=8` WMMA verify) that draft latency dominates round time and a sub-1 ms parallel drafter wins on Amdahl's law.
+
+
+---
+
+## 2. Block-16 LDLQ / QTIP Hadamard Trellis (`HT4`) on Qwen4-35B-A3B and Qwen 3.8-Flash-Next
+
+- **Evaluated architectures:** `Qwen4-35B-A3B` (`qwen4moe`, `d_model = 2048`, 40 layers, 4-stream Hyper-Connections, 256 experts top-8) and `Qwen 3.8-Flash-Next` (`qwen4exp`, `d_model = 2560`, 48 layers, 4-stream Hyper-Connections, 512 experts top-10)
+- **Hardware:** AMD Ryzen AI Max+ 395 (`gfx1151`, 40 CUs / 20 WGPs, 128 GB LPDDR5X-8533)
+- **Protocol:** Full-depth held-out KLD / PPL across `12,285` sterile tokens (`WT2-4K`: `4,096` WikiText-2 test tokens; `OOD-8K`: `4,096` Agentic Reasoning + `4,096` Code Systems tokens, zero 50-char overlap with `258,048`-token `calib_256k.pt`), plus bare-metal `gfx1151` `P1–P6` (`T = 0.0`, `18/18` `AR == MTP-7 == SFX`), `E1–E11`, and `16K / 32K` prefill (`--prompt-cache off --prefix-index off`).
+- **Verdict:** **NO-GO on both Qwen models (`qwen4moe` and `qwen4exp`).** Strictly Pareto-dominated in **held-out KLD**, **bare-metal `gfx1151` throughput**, and **calibration cost** by `Panel16` `FP64 ActOrder GPTQ` (`Q4_G128` / `Q5_G64` / `Q6_G64`) + `Q8_G32 / Q8_G64`. Completely retired from `Qwen4-35B-A3B` (`P02_SweetSpot` replaced by `weights_speedy.faf` and `weights_near_native.faf`) and excluded from `Qwen 3.8-Flash-Next`.
+
+### Why `P02_SweetSpot` (`attn_qkv=ht4, attn_o=ht4`) Initially Misled & Failed Multi-Domain Validation
+
+1. **Short single-slice evaluation masked long-horizon Hyper-Connection amplification.**
+   On `Qwen4-35B-A3B`, putting `gdn_in` into `HT4` failed immediately even on a short `1,807`-token slice (`Mean KLD = 0.0406` vs. `0.0326` `Q8` dense baseline), while `attn_qkv=ht4, attn_o=ht4` (`20` tensors across the `10` QSA layers in `P02_SweetSpot`) appeared benign on that single `1,807`-token document (`0.03525` KLD).
+2. **Full `12,285`-token multi-domain evaluation exposed a `+16%..+22%` KLD penalty from just those `20` `HT4` tensors.**
+   Replacing `attn_qkv=ht4, attn_o=ht4` with `attn_qkv=q8g32, attn_o=gptq_q6g64` (keeping the exact same `258k GPTQ Q5_G64` routed experts and `Q6_G64` `gdn_in/out`) immediately cut error across every domain while running at equal or higher `tok/s` on `gfx1151`:
+
+| `Qwen4-35B-A3B` Recipe (`256` Experts `GPTQ Q5_G64` unless noted) | Size | `WT2-4K` Mean / p95 KLD | `Agentic` Mean / p95 KLD | `Code` Mean / p95 KLD | `OOD-8K` Mean / p95 KLD | `gfx1151` `AR` / `MTP-7+SFX` | `16K / 32K` Prefill |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Retired `P02_SweetSpot` (`attn_qkv/o = ht4`)** | `24.03 GiB` | `0.03562 / 0.13320` | `0.04695 / 0.21112` | `0.01109 / 0.04653` | `0.02902 / 0.12816` | `— / 117.16`* | `—` |
+| `C1_lean_q6in` (`qkv=q8g32, o=g_q6, sh=q8g32/g_q5`) | `24.19 GiB` | `0.02925 / 0.11027` | `0.03933 / 0.18112` | `0.00952 / 0.04005` | `0.02443 / 0.11174` | `65.29 / 122.09` | `3,696.5 / 3,783.1` |
+| `C4_gdn8_sh8` (`gdn_in/qkv/sh=q8g32, out/o=g_q6`) | `24.51 GiB` | `0.02932 / 0.11025` | `0.03755 / 0.17823` | `0.00921 / 0.03711` | `0.02338 / 0.10445` | `60.55 / 113.13` | `3,823.9 / 3,775.1` |
+| **Shipped `weights_speedy.faf` (zero `HT4`)** | **`24.22 GiB`** | **`0.03028 / 0.11503`** | **`0.04084 / 0.19174`** | **`0.00935 / 0.03702`** | **`0.02509 / 0.11357`** | **`64.79 / 119.45`** | **`3,855.8 / 3,846.7`** |
+| **Shipped `weights_near_native.faf` (`Q8_G32/G64`)** | **`36.05 GiB`** | **`0.01586 / 0.06155`** | **`0.02819 / 0.12582`** | **`0.00373 / 0.01673`** | **`0.01596 / 0.07230`** | **`55.79 / 102.21`** | **`3,652.7 / 3,662.0`** |
+
+*\*`P02_SweetSpot` `117.16 tok/s` (`ALL`, `127.10` `EN`) from `2.3.0` solo `P1–P6`; all other rows measured back-to-back on the same binary with `chunk = 8192`, `T = 0.0`, `18/18` `0-ULP` parity.*
+
+### Why `HT4` Works on `Mistral 5 Nano` (`weights_speedy_ht4.faf`), Yet Fails on Both `Qwen` Models
+
+The divergence is governed by four concrete physical and mathematical invariants — not tuning hyper-parameters:
+
+1. **Active DRAM Byte Share: `Latent-Shortcut MoE (768)` vs. Full-Dimension MoE (`2048 / 2560`).**
+   - **`Mistral 5 Nano (95B-A7B)` (`~80%` of active per-token bytes sit in the dense body):**
+     All `512` routed experts operate inside a compressed `d_latent = 768` bottleneck (`768 → 4096 → 768` on `28/40` blocks) and ship in native QAT `MXFP4`, reading only **`~0.93 GB/tok`** across all `top-10` active experts combined. Conversely, the `d_model = 3072` dense body (`32 × GDP`, `8 × DSA`, `4 ×` dense FFNs, `28 ×` full-width shared experts) streams **`~3.7 GB/tok`** in `Q8_G64` (`weights_near_native.faf`) — **4× heavier than all routed experts**. Compressing that body from `Q8` (`8.25 bpw`) to `HT4` (`4.25 bpw`) cuts total per-token DRAM traffic nearly in half (`~4.6 → ~2.8 GB/tok`), delivering **`+20.7%` solo decode** (`88.78 → 107.20 tok/s`) and **`+24.4%` `16K` prefill** (`2,115.6 → 2,632.0+ tok/s`).
+   - **`Qwen 3.8-Flash-Next (125B-A6B)` (`97.0%` of weights are already `4-bit`, `Q6` dense body is `< 3%`):**
+     Routed experts are full-width (`d_model = 2560` across all `48/48` layers). **`63.54 GiB` out of `65.51 GiB`** (`exp_gu`, `exp_down`, `gdn_in`) already sit in **`FP64 ActOrder GPTQ Q4_G128`** (`Mean KLD = 0.0214–0.0216`). All remaining `Q6_G64` dense projections (`gdn_out`, `attn_qkv`, `attn_o`, `sh_gu`, `sh_down`) total **`< 1.97 GiB` across all 48 layers**. Dropping `< 1.97 GiB` from `Q6` to `HT4` saves `< 0.6 GiB` out of `128 GB` UMA while degrading output projections; converting `63.54 GiB` from `Q4_G128` (`~4.25 bpw`) to `HT4` (`~4.25 bpw`) saves **zero bytes** while imposing `FWHT-128` + trellis LUT overhead on `gdn_in` and `512` routed experts.
+   - **`Qwen4-35B-A3B` (`24.22 GiB` total in `128 GB` UMA):**
+     Eliminating `HT4` in `weights_speedy.faf` adds only **`+0.19 GiB`** (`24.03 → 24.22 GiB`), leaves `> 100 GiB` of unified memory for PLE / KV / prompt-cache, cuts `WT2-4K` and `OOD-8K` KLD by `13.5%–17.9%`, and runs faster on decode (`119.45 tok/s`, `177.37 tok/s` on `E1–E11`) and `3,855.8 tok/s` on `16K` prefill.
+
+2. **Activation Outliers & Residual Topology: Dynamic 4-Stream Hyper-Connections (`expf`) vs. Static 3-Stream Wide Residual.**
+   - **Both Qwen architectures (`80` and `96` dynamic Hyper-Connection nodes):**
+     Qwen activations `u` carry severe channel outliers (`RMS ~ 266`, Hessian diagonal $X^T X \approx 71{,}000$ vs. `~0.05` tail eigenvalues) routed through data-dependent 4-stream `hc_down → RMSNorm → hc_up` mixers with exponential stream gains (`expf`). Rotating a `71,000`-curvature outlier through `FWHT-128` smears 4-bit trellis quantization floor noise across all 127 quiet channels in that 128-element block; `80–96` cascaded `expf` mixers then amplify that injected noise exponentially down the trunk.
+   - **`Mistral 5 Nano`:**
+     Trained natively (QAT) with 4-bit `MXFP4` expert quantization noise in the loop at wider `d_model = 3072`, and uses a **static** 3-stream Wide Residual (`max_forget = 0.1`, no dynamic `expf` stream-gain amplification). Its smooth activation spectrum keeps full-body `HT4` at `0.00897` `WT2-4K` / `0.01617` `OOD-8K` KLD (beating `AllQ4_GPTQ` `0.02191`).
+
+3. **`gfx1151` Kernel Execution Physics: `3-Bank Panel16 FP16 WMMA` vs. `FWHT-128 + 16×16 Trellis`.**
+   - `Panel16` `Q4 / Q5 / Q6 / Q8` unpacks in a handful of bitwise VALU instructions directly into conflict-free `3-bank` `v_wmma_f32_16x16x16_f16` (prefill) and `dot2` / `small_dedup` (decode) pipelines with zero input/output butterfly synchronization.
+   - `linear_ht4` pays an unconditional runtime `FWHT-128` Hadamard butterfly (`LDS` / `DPP` `permlanex16`) on input activations plus sequential 16-step trellis state decoding. That VALU/LDS overhead is amortized **only** when halving multi-gigabyte `Q8` DRAM reads on `3072+`-wide dense matrices (`Mistral 5 Nano`), and loses or ties against `Panel16 Q4/Q6/Q8` at `d_model = 2048..2560`.
+
+4. **Calibration Cost Across Multi-Checkpoint Releases (`Base`, `ThinkingCap`, `Swift`).**
+   - `Block-16 LDLQ + QTIP HT4 (beam = 128)` requires hours of heavy GPU beam search per `Qwen4` checkpoint (and days on `63.54 GiB` of `Qwen 3.8` weights), whereas closed-form `FP64 ActOrder GPTQ` (`static_groups = True`) calibrates an entire `Qwen4` or `125B Qwen 3.8` checkpoint in ~30–45 minutes on a single 24 GB GPU and `Q8_G32` RTN is instantaneous.
+
+### When Could `HT4` Be Worth Using on a New Model?
+
+Only when **all three** architectural conditions hold simultaneously (as on `Mistral 5 Nano`):
+1. **Dense / shared projections dominate active per-token DRAM traffic** (e.g., latent-compressed or already-4-bit routed experts paired with a multi-gigabyte `d_model >= 3072` `BF16/Q8` dense body).
+2. **Smooth activation spectrum without dynamic exponential Hyper-Connection cascades** (so `FWHT-128` rotation does not contaminate quiet channels ahead of `expf` mixers, verified on `>= 12K` multi-domain `WT2 + OOD` KLD).
+3. **`4-bit` closed-form `FP64 ActOrder GPTQ` (`Q4_G64 / Q4_G128`) fails the KLD target on those dense layers** while `HT4` holds KLD and delivers a measured bare-metal `gfx1151` speedup over `Panel16 Q6 / Q8_G32`.
