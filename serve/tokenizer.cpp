@@ -102,6 +102,10 @@ std::string base64_decode(std::string_view s) {
     return out;
 }
 
+size_t tekken_pair(std::string_view s) {
+    return (static_cast<unsigned char>(s[0]) << 8) | static_cast<unsigned char>(s[1]);
+}
+
 }  // namespace
 
 Tokenizer::Tokenizer(const std::string &path) {
@@ -113,6 +117,7 @@ Tokenizer::Tokenizer(const std::string &path) {
     if (root.find("config") != nullptr && root.find("special_tokens") != nullptr &&
         root.find("vocab") != nullptr && root.find("vocab")->is_array()) {
         is_tekken_ = true;
+        tekken_pairs_.assign(1 << 16, -1);
         const json::Value &cfg = need(root, "config", p);
         const int64_t vocab_size = need(cfg, "default_vocab_size", p + ".config").as_int("default_vocab_size");
         n_special_ = static_cast<int32_t>(
@@ -142,8 +147,14 @@ Tokenizer::Tokenizer(const std::string &path) {
             if (id < 0 || id >= n_vocab_) continue;
             const std::string raw = base64_decode(need(ve, "token_bytes", p).as_string("vocab.token_bytes"));
             bytes_[static_cast<size_t>(id)] = raw;
-            by_bytes_.emplace(raw, id);
-            if (raw.size() == 1) byte_id_[static_cast<unsigned char>(raw[0])] = id;
+            if (raw.size() == 1) {
+                byte_id_[static_cast<unsigned char>(raw[0])] = id;
+            } else if (raw.size() == 2) {
+                auto &entry = tekken_pairs_[tekken_pair(raw)];
+                if (entry < 0) entry = id;  // Preserve unordered_map::emplace on duplicate bytes.
+            } else {
+                by_bytes_.emplace(raw, id);
+            }
             if (const auto *ts = ve.find("token_str"); ts && ts->is_string() && !ts->as_string("token_str").empty()) {
                 by_text_.emplace(ts->as_string("token_str"), id);
             }
@@ -404,25 +415,34 @@ void Tokenizer::bpe_piece(std::string_view piece, std::vector<int32_t> &out) con
     for (size_t i = 0; i < len; ++i) out.push_back(nodes[i].id);
 }
 
-std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize_tekken(const std::vector<uint32_t> &c) {
+// The caller supplies either ASCII bytes or decoded Unicode code points. Emit spans in order.
+static void split_tekken(const auto &c, auto emit) {
     using unicode::char_class, unicode::is_lower_letter, unicode::is_upper_or_title_letter, unicode::is_white_space,
         unicode::kLetter, unicode::kMark, unicode::kNumber;
     const size_t n = c.size();
-    const auto is_l = [&](size_t k) { return (char_class(c[k]) & kLetter) != 0; };
-    const auto is_n = [&](size_t k) { return (char_class(c[k]) & kNumber) != 0; };
+    const auto is_l = [&](size_t k) {
+        const uint32_t x = c[k];
+        if (x < 128) return (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z');
+        return (char_class(x) & kLetter) != 0;
+    };
+    const auto is_n = [&](size_t k) {
+        const uint32_t x = c[k];
+        return x < 128 ? x >= '0' && x <= '9' : (char_class(x) & kNumber) != 0;
+    };
     const auto is_m = [&](size_t k) { return (char_class(c[k]) & kMark) != 0; };
     const auto is_upper_cls = [&](size_t k) {
-        if (c[k] < 128) return c[k] >= 'A' && c[k] <= 'Z';
-        return (is_l(k) && !is_lower_letter(c[k])) || is_m(k);
+        const uint32_t x = c[k];
+        if (x < 128) return x >= 'A' && x <= 'Z';
+        return (is_l(k) && !is_lower_letter(x)) || is_m(k);
     };
     const auto is_lower_cls = [&](size_t k) {
-        if (c[k] < 128) return c[k] >= 'a' && c[k] <= 'z';
-        return (is_l(k) && !is_upper_or_title_letter(c[k])) || is_m(k);
+        const uint32_t x = c[k];
+        if (x < 128) return x >= 'a' && x <= 'z';
+        return (is_l(k) && !is_upper_or_title_letter(x)) || is_m(k);
     };
     const auto nl = [&](size_t k) { return c[k] == '\r' || c[k] == '\n'; };
     const auto punct = [&](size_t k) { return !is_white_space(c[k]) && !is_l(k) && !is_n(k); };
 
-    std::vector<std::pair<size_t, size_t>> out;
     for (size_t i = 0; i < n;) {
         size_t end = i;
         // 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
@@ -472,8 +492,8 @@ std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize_tekken(const std::
             while (j < n && is_n(j)) ++j;
             // Group from the right. After the first group every remaining group has three code points.
             const size_t first = (j - i - 1) % 3 + 1;
-            out.emplace_back(i, i + first);
-            for (i += first; i < j; i += 3) out.emplace_back(i, i + 3);
+            emit(i, i + first);
+            for (i += first; i < j; i += 3) emit(i, i + 3);
             continue;
         }
         // 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
@@ -500,9 +520,14 @@ std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize_tekken(const std::
             }
         }
         FAF_CHECK(end > i, "Tokenizer::pretokenize_tekken: no alternative matched U+", std::hex, c[i], std::dec, " at ", i);
-        out.emplace_back(i, end);
+        emit(i, end);
         i = end;
     }
+}
+
+std::vector<std::pair<size_t, size_t>> Tokenizer::pretokenize_tekken(const std::vector<uint32_t> &c) {
+    std::vector<std::pair<size_t, size_t>> out;
+    split_tekken(c, [&](size_t b, size_t e) { out.emplace_back(b, e); });
     return out;
 }
 
@@ -512,8 +537,17 @@ void Tokenizer::bpe_tekken(std::string_view piece, std::vector<int32_t> &out) co
         out.push_back(byte_id_[static_cast<unsigned char>(piece[0])]);
         return;
     }
-    if (const auto it_whole = by_bytes_.find(piece); it_whole != by_bytes_.end()) {
-        out.push_back(it_whole->second);
+    const auto rank = [&](std::string_view s) -> int32_t {
+        if (s.size() == 2) return tekken_pairs_[tekken_pair(s)];
+        const auto it = by_bytes_.find(s);
+        return it == by_bytes_.end() ? -1 : it->second;
+    };
+    if (const int32_t whole = rank(piece); whole >= 0) {
+        out.push_back(whole);
+        return;
+    }
+    if (piece.size() == 2) {
+        for (unsigned char b : piece) out.push_back(byte_id_[b]);
         return;
     }
     // The rank of a Tekken merge is its resulting token id. Keep the short-piece boundaries
@@ -527,8 +561,7 @@ void Tokenizer::bpe_tekken(std::string_view piece, std::vector<int32_t> &out) co
         for (size_t i = 0; i < len; ++i) nodes[i] = {byte_id_[(unsigned char)piece[i]], -1, i + 1};
         const auto update = [&](size_t i) {
             const size_t start = i == 0 ? 0 : nodes[i - 1].end;
-            const auto it = by_bytes_.find(piece.substr(start, nodes[i + 1].end - start));
-            nodes[i].rank = it == by_bytes_.end() ? -1 : it->second;
+            nodes[i].rank = rank(piece.substr(start, nodes[i + 1].end - start));
         };
         for (size_t i = 0; i + 1 < len; ++i) update(i);
         while (len > 1) {
@@ -571,9 +604,8 @@ void Tokenizer::bpe_tekken(std::string_view piece, std::vector<int32_t> &out) co
         if (b < 0) return;
         const std::string_view merged = piece.substr(s[static_cast<size_t>(a)].off,
                                                      s[static_cast<size_t>(a)].len + s[static_cast<size_t>(b)].len);
-        if (const auto it = by_bytes_.find(merged); it != by_bytes_.end()) {
-            pq.push({it->second, a, b, s[static_cast<size_t>(a)].len, s[static_cast<size_t>(b)].len});
-        }
+        if (const int32_t id = rank(merged); id >= 0)
+            pq.push({id, a, b, s[static_cast<size_t>(a)].len, s[static_cast<size_t>(b)].len});
     };
     for (int i = 0; i + 1 < n; ++i) push(i);
 
@@ -599,19 +631,19 @@ void Tokenizer::bpe_tekken(std::string_view piece, std::vector<int32_t> &out) co
 void Tokenizer::encode_plain(std::string_view text, std::vector<int32_t> &out) const {
     if (text.empty()) return;
     if (is_tekken_) {
-        const std::vector<uint32_t> cps = unicode::decode_utf8(text, "Tokenizer::encode");
-        // Tekken does not normalize. Slice the validated input at each code-point boundary.
-        const bool ascii = cps.size() == text.size();
-        size_t offset = 0;
-        for (const auto &[b, e] : pretokenize_tekken(cps)) {
-            size_t bytes = e - b;
-            if (!ascii) {
-                for (size_t i = b; i < e; ++i)
-                    bytes += (cps[i] >= 0x80) + (cps[i] >= 0x800) + (cps[i] >= 0x10000);
-            }
-            bpe_tekken(text.substr(offset, bytes), out);
-            offset += bytes;
+        // No normalization. Feed each piece straight from the validated input into BPE.
+        if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 128; })) {
+            split_tekken(text, [&](size_t b, size_t e) { bpe_tekken(text.substr(b, e - b), out); });
+            return;
         }
+        const auto cps = unicode::decode_utf8(text, "Tokenizer::encode");
+        size_t offset = 0;
+        split_tekken(cps, [&](size_t b, size_t e) {
+            const size_t start = offset;
+            for (size_t i = b; i < e; ++i)
+                offset += 1 + (cps[i] >= 0x80) + (cps[i] >= 0x800) + (cps[i] >= 0x10000);
+            bpe_tekken(text.substr(start, offset - start), out);
+        });
         return;
     }
     auto cps = unicode::decode_utf8(text, "Tokenizer::encode");

@@ -73,8 +73,8 @@ std::string write_synthetic_tekken_json(bool merges = false) {
     }
     if (merges) {
         int rank = 256;
-        // ab, bc, cd, abc, aa, é, éé
-        for (const char *bytes : {"YWI=", "YmM=", "Y2Q=", "YWJj", "YWE=", "w6k=", "w6nDqQ=="}) {
+        // ab, bc, cd, abc, aa, é, éé and a repeated ab. The first pair rank wins.
+        for (const char *bytes : {"YWI=", "YmM=", "Y2Q=", "YWJj", "YWE=", "w6k=", "w6nDqQ==", "YWI="}) {
             json::Value ve = json::Value::object();
             ve.set("rank", json::Value::integer(rank++));
             ve.set("token_bytes", json::Value::string(bytes));
@@ -284,6 +284,8 @@ int main(int argc, char **argv) {
             const auto ids = [&](const std::string &s, std::vector<int32_t> want) {
                 FAF_CHECK(tok.encode(s) == want, "Tekken merge order for ", s);
             };
+            ids("ab", {ab});
+            ids("ac", {tok.byte_token('a'), tok.byte_token('c')});
             ids("abcd", {ab, cd});
             ids("aabc", {tok.byte_token('a'), abc});
             ids("ééab", {ee, ab});
