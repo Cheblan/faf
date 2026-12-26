@@ -164,7 +164,7 @@ Setting `uncensor = on` enables runtime refusal-direction projection using the e
 ## 7. Serving Configuration (`deploy/faf-server.qwen4-35b-a3b.conf`)
 
 ```ini
-weights = /models/Qwen4-35B-A3B-faf/weights.faf
+weights = /models/Qwen4-35B-A3B-faf/weights_speedy.faf
 ngram = /models/Qwen4-35B-A3B-faf/ngram.table
 tokenizer = /models/Qwen4-35B-A3B-faf/tokenizer.json
 temperature = 0.6
