@@ -17,7 +17,8 @@ cp -a /opt/faf "$root/opt/"
 tools=(/usr/bin/bash /usr/bin/cat /usr/bin/ls)
 
 # ldd does not see dlopen'ed libraries; the ones faf needs are also DT_NEEDED.
-libs=()
+extra_libs=()  # Add full paths here if a non-DT_NEEDED dlopen dependency is ever introduced.
+libs=("${extra_libs[@]}")
 for binary in /opt/faf/bin/* "${tools[@]}"; do
     if ! deps=$(ldd "$binary" 2>&1); then
         grep -q 'not a dynamic executable' <<<"$deps" && continue # faf-supervisor is static
