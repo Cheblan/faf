@@ -3,12 +3,14 @@
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "common/hip_runtime.hpp"
+#include "formats/q5.hpp"
 #include "formats/q8.hpp"
 #include "kernels/linear_q4.hpp"
 #include "kernels/linear_q8.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/panel16.hpp"
 #include "kernels/swiglu.hpp"
+#include "runtime/q5_device.hpp"
 #include "runtime/q8_device.hpp"
 #include "runtime/qweight.hpp"
 
@@ -486,6 +488,152 @@ void test_qweight_q8_experts_and_inject(hipStream_t stream) {
     }
 }
 
+void test_q8_dedup_and_p16_combine_0ulp(int64_t G, hipStream_t stream) {
+    constexpr int64_t E = 16, A = 8, K = 512, N_gu = 1024, I = 512, N_dn = 512, M_max = 21;
+    std::mt19937 rng(2026 + (uint32_t)G);
+    const Q8Weight wgu_q8 = quantize_q8(make_rand_f32((size_t)(E * N_gu * K), rng, 0.25f).data(), E * N_gu, K, G);
+    const Q8Weight wdn_q8 = quantize_q8(make_rand_f32((size_t)(E * N_dn * I), rng, 0.25f).data(), E * N_dn, I, G);
+    const Q8Device d_gu_rm = Q8Device::upload(wgu_q8, "d_gu_rm");
+    const Q8Device d_dn_rm = Q8Device::upload(wdn_q8, "d_dn_rm");
+    const Q8Device d_gu_p16 = make_q8_panel16(d_gu_rm, stream);
+    const Q8Device d_dn_p16 = make_q8_panel16(d_dn_rm, stream);
+
+    Q8DeviceView gu_rm = d_gu_rm.view(), gu_p16 = d_gu_p16.view(), dn_p16 = d_dn_p16.view();
+    gu_p16.layout = WeightLayout::Panel16;
+    dn_p16.layout = WeightLayout::Panel16;
+
+    std::vector<uint16_t> x_h((size_t)(M_max * K)), h_in((size_t)(M_max * A * I));
+    for (auto &v : x_h) v = f32_to_bf16(make_rand_f32(1, rng, 0.6f)[0]);
+    for (auto &v : h_in) v = f32_to_bf16(make_rand_f32(1, rng, 0.6f)[0]);
+
+    std::vector<int32_t> ids((size_t)(M_max * A));
+    std::vector<float> coef((size_t)(M_max * A));
+    for (int64_t m = 0; m < M_max; ++m) {
+        float sum = 0.f;
+        for (int64_t a = 0; a < A; ++a) {
+            // Deliberately create heavy expert reuse across tokens.
+            ids[m * A + a] = (int32_t)((m + a * 3) % E);
+            coef[m * A + a] = 0.05f * (float)(a + 1);
+            sum += coef[m * A + a];
+        }
+        for (int64_t a = 0; a < A; ++a) coef[m * A + a] /= sum;
+    }
+
+    auto d_x = DeviceBuffer<uint16_t>::from_host(x_h, "dedup_x");
+    auto d_hin = DeviceBuffer<uint16_t>::from_host(h_in, "dedup_hin");
+    auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "dedup_ids");
+    auto d_coef = DeviceBuffer<float>::from_host(coef, "dedup_coef");
+    auto d_err = DeviceBuffer<uint32_t>(3, "dedup_err");
+    FAF_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 12, stream), "err0");
+    const size_t ws_bytes = moe_dedup_small_bytes(M_max, A);
+    auto d_ws = DeviceBuffer<uint8_t>(ws_bytes, "dedup_ws");
+    auto d_part = DeviceBuffer<float>((size_t)(M_max * A * N_dn), "dedup_part");
+    auto d_h_ref = DeviceBuffer<uint16_t>((size_t)(M_max * A * I), "dedup_h_ref");
+    auto d_h_ded = DeviceBuffer<uint16_t>((size_t)(M_max * A * I), "dedup_h_ded");
+    auto d_y_row0 = DeviceBuffer<uint16_t>((size_t)(M_max * N_dn), "dedup_y_row0");
+    auto d_y_batch = DeviceBuffer<uint16_t>((size_t)(M_max * N_dn), "dedup_y_batch");
+
+    // 1. gather_swiglu_dedup == gather_swiglu (0-ULP) for RowMajor & Panel16, M in {2, 4, 8, 16}
+    for (int64_t M : {int64_t(2), int64_t(4), int64_t(8), int64_t(16)}) {
+        moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+        for (int p16 = 0; p16 < 2; ++p16) {
+            const Q8DeviceView &gv = p16 ? gu_p16 : gu_rm;
+            linear_q8_experts_gather_swiglu(d_x.get(), gv, E, d_ids.get(), M, A, d_h_ref.get(), Act::BF16,
+                                            d_err.get(), stream);
+            linear_q8_experts_gather_swiglu_dedup(d_x.get(), gv, E, d_ws.get(), ws_bytes, M, A, d_h_ded.get(),
+                                                  Act::BF16, d_err.get(), stream);
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync gather dedup");
+            std::vector<uint16_t> a((size_t)(M * A * I)), b((size_t)(M * A * I));
+            FAF_HIP_CHECK(hipMemcpy(a.data(), d_h_ref.get(), a.size() * 2, hipMemcpyDeviceToHost), "d2h a");
+            FAF_HIP_CHECK(hipMemcpy(b.data(), d_h_ded.get(), b.size() * 2, hipMemcpyDeviceToHost), "d2h b");
+            check_bit_exact("q8_gather_swiglu_dedup", a, b);
+        }
+    }
+
+    // 2. q8_p16_combine_dedup_k512: T=1 row-by-row MUST be 0-ULP identical to batched T in {2,4,8,16,17,21}!
+    for (int64_t m = 0; m < M_max; ++m) {
+        moe_dedup_small(d_ids.get() + m * A, 1, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+        const bool ok = try_q8_p16_combine_dedup_k512(d_hin.get() + m * A * I, dn_p16, E, d_coef.get() + m * A,
+                                                      d_ws.get(), ws_bytes, d_part.get(), 1, A,
+                                                      d_y_row0.get() + m * N_dn, Act::BF16, stream);
+        FAF_CHECK(ok, "try_q8_p16_combine_dedup_k512 returned false at M=1 G=", G);
+    }
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync q8 combine T=1");
+    std::vector<uint16_t> y_ref = d_y_row0.to_host();
+    for (int64_t M : {int64_t(2), int64_t(4), int64_t(8), int64_t(16), int64_t(17), int64_t(21)}) {
+        moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+        const bool ok = try_q8_p16_combine_dedup_k512(d_hin.get(), dn_p16, E, d_coef.get(), d_ws.get(), ws_bytes,
+                                                      d_part.get(), M, A, d_y_batch.get(), Act::BF16, stream);
+        FAF_CHECK(ok, "try_q8_p16_combine_dedup_k512 returned false at M=", M, " G=", G);
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync q8 combine M");
+        std::vector<uint16_t> got((size_t)(M * N_dn));
+        FAF_HIP_CHECK(hipMemcpy(got.data(), d_y_batch.get(), got.size() * 2, hipMemcpyDeviceToHost), "d2h got");
+        std::vector<uint16_t> want(y_ref.begin(), y_ref.begin() + M * N_dn);
+        check_bit_exact("q8_p16_combine_dedup_k512_T1_vs_M", want, got);
+    }
+}
+
+void test_q5_p16_combine_0ulp(hipStream_t stream) {
+    constexpr int64_t E = 16, A = 8, I = 512, N_dn = 512, G = 64, M_max = 21;
+    std::mt19937 rng(9001);
+    const Q5Weight wdn_q5 = quantize_q5(make_rand_f32((size_t)(E * N_dn * I), rng, 0.25f).data(), E * N_dn, I, G);
+    const Q5Device d_rm = Q5Device::upload(wdn_q5, "q5_dn_rm");
+    Q5Device d_p16;
+    d_p16.q = DeviceBuffer<uint8_t>(d_rm.q.size(), "q5_p16_q");
+    d_p16.scale = DeviceBuffer<uint16_t>(d_rm.scale.size(), "q5_p16_s");
+    d_p16.minv = DeviceBuffer<uint16_t>(d_rm.minv.size(), "q5_p16_m");
+    d_p16.N = d_rm.N; d_p16.K = d_rm.K; d_p16.G = d_rm.G;
+    repack_q5_to_panel16(d_rm.q.get(), d_rm.scale.get(), d_rm.minv.get(), d_p16.q.get(), d_p16.scale.get(),
+                         d_p16.minv.get(), d_rm.N, d_rm.K, d_rm.G, stream);
+    Q5DeviceView dn_p16 = d_p16.view();
+    dn_p16.layout = Q5Layout::Panel16;
+
+    std::vector<uint16_t> h_in((size_t)(M_max * A * I));
+    for (auto &v : h_in) v = f32_to_bf16(make_rand_f32(1, rng, 0.6f)[0]);
+    std::vector<int32_t> ids((size_t)(M_max * A));
+    std::vector<float> coef((size_t)(M_max * A));
+    for (int64_t m = 0; m < M_max; ++m) {
+        float sum = 0.f;
+        for (int64_t a = 0; a < A; ++a) {
+            ids[m * A + a] = (int32_t)((m * 2 + a * 5) % E);
+            coef[m * A + a] = 0.05f * (float)(a + 1);
+            sum += coef[m * A + a];
+        }
+        for (int64_t a = 0; a < A; ++a) coef[m * A + a] /= sum;
+    }
+    auto d_hin = DeviceBuffer<uint16_t>::from_host(h_in, "q5_hin");
+    auto d_ids = DeviceBuffer<int32_t>::from_host(ids, "q5_ids");
+    auto d_coef = DeviceBuffer<float>::from_host(coef, "q5_coef");
+    auto d_err = DeviceBuffer<uint32_t>(3, "q5_err");
+    FAF_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 12, stream), "q5_err0");
+    const size_t ws_bytes = moe_dedup_small_bytes(M_max, A);
+    auto d_ws = DeviceBuffer<uint8_t>(ws_bytes, "q5_ws");
+    auto d_part = DeviceBuffer<float>((size_t)(M_max * A * N_dn), "q5_part");
+    auto d_y_row0 = DeviceBuffer<uint16_t>((size_t)(M_max * N_dn), "q5_y_row0");
+    auto d_y_batch = DeviceBuffer<uint16_t>((size_t)(M_max * N_dn), "q5_y_batch");
+
+    for (int64_t m = 0; m < M_max; ++m) {
+        moe_dedup_small(d_ids.get() + m * A, 1, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+        FAF_CHECK(try_q5_p16_combine_dedup_k512(d_hin.get() + m * A * I, dn_p16, E, d_coef.get() + m * A,
+                                                d_ws.get(), ws_bytes, d_part.get(), 1, A,
+                                                d_y_row0.get() + m * N_dn, Act::BF16, stream),
+                  "try_q5_p16_combine_dedup_k512 false at M=1");
+    }
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync q5 combine T=1");
+    std::vector<uint16_t> y_ref = d_y_row0.to_host();
+    for (int64_t M : {int64_t(2), int64_t(4), int64_t(8), int64_t(16), int64_t(17), int64_t(21)}) {
+        moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+        FAF_CHECK(try_q5_p16_combine_dedup_k512(d_hin.get(), dn_p16, E, d_coef.get(), d_ws.get(), ws_bytes,
+                                                d_part.get(), M, A, d_y_batch.get(), Act::BF16, stream),
+                  "try_q5_p16_combine_dedup_k512 false at M=", M);
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync q5 combine M");
+        std::vector<uint16_t> got((size_t)(M * N_dn));
+        FAF_HIP_CHECK(hipMemcpy(got.data(), d_y_batch.get(), got.size() * 2, hipMemcpyDeviceToHost), "d2h q5");
+        std::vector<uint16_t> want(y_ref.begin(), y_ref.begin() + M * N_dn);
+        check_bit_exact("q5_p16_combine_dedup_k512_T1_vs_M", want, got);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -497,6 +645,13 @@ int main() {
     test_decode_experts(8, 5, 4, 256, 256, 32, Act::BF16, stream);
     test_decode_experts(8, 2, 4, 256, 256, 128, Act::BF16, stream);
     test_decode_experts(8, 2, 4, 256, 256, 64, Act::F32, stream);
+    std::cout << "PASS\n";
+
+    std::cout << "Testing Q8 small_dedup + 0-ULP T=1..21 p16_combine_dedup (G=32,64) and Q5 (G=64)... "
+              << std::flush;
+    test_q8_dedup_and_p16_combine_0ulp(32, stream);
+    test_q8_dedup_and_p16_combine_0ulp(64, stream);
+    test_q5_p16_combine_0ulp(stream);
     std::cout << "PASS\n";
 
     std::cout << "Testing grouped Q8 experts (F32/WmmaBf16/WmmaF16 Narrow/Wide/Wide256, Panel16, MoeSharedAdd)... "

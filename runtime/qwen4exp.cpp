@@ -3155,8 +3155,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                                        h_f16, fused);
         } else {
             const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&
-                                    (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 256 &&
-                                    small_dedup_ws_bytes_ > 0;
+                                    (l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8) &&
+                                    Estack <= 1024 && T * A <= 256 && small_dedup_ws_bytes_ > 0;
             if (used_dedup) {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kMoeGu);
                 kernels::moe_dedup_small(route_ids_.get(), T, A, Estack, small_dedup_ws_.get(),
@@ -4283,8 +4283,8 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
 
     const int64_t Estack = D.experts + (sep ? 0 : 1);
     const bool used_dedup = small_dedup_min_t_ > 0 && T >= small_dedup_min_t_ && T <= 16 &&
-                            (l.gate_up.bits == 4 || l.gate_up.bits == 5) && Estack <= 1024 && T * A <= 256 &&
-                            small_dedup_ws_bytes_ > 0;
+                            (l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8) &&
+                            Estack <= 1024 && T * A <= 256 && small_dedup_ws_bytes_ > 0;
     if (used_dedup) {
         kernels::moe_dedup_small(route_ids_.get(), T, A, Estack, small_dedup_ws_.get(), small_dedup_ws_bytes_,
                                  expert_err_.get(), stream_);
