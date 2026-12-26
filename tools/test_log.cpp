@@ -585,14 +585,11 @@ private:
 
 struct TestSink : public GenerationSink {
     std::promise<GenerationResult> done;
-    std::function<void()> on_first_token;
-    bool fired = false;
+    std::function<void(int)> on_token;
+    int emitted = 0;
     void on_start() override {}
     void on_events(std::vector<OutputEvent> &) override {
-        if (!fired) {
-            fired = true;
-            if (on_first_token) on_first_token();
-        }
+        if (on_token) on_token(++emitted);
     }
     void on_done(const GenerationResult &r) override { done.set_value(r); }
     bool cancelled() override { return false; }
@@ -642,7 +639,8 @@ void test_engine_concurrent_peers_and_shared_chunks() {
             auto a_decoding_fut = a_decoding.get_future();
 
             auto sink_a = std::make_shared<TestSink>();
-            sink_a->on_first_token = [&] {
+            sink_a->on_token = [&](int step) {
+                if (step != 1) return;
                 a_decoding.set_value();
                 // Hold Req 201 in decode outside GpuArbiter lock until Req 202 runs >= 2 clamped prefill chunks.
                 be.wait_b_prefill(2);
@@ -778,14 +776,20 @@ void test_ar_multislot_batching_and_drr() {
     Engine engine(be, tok, opts);
 
     be.reset_counters();
-    std::promise<void> a_decoding;
+    std::promise<void> a_decoding, b_decoding;
     auto a_decoding_fut = a_decoding.get_future();
+    auto b_decoding_fut = b_decoding.get_future();
     auto sink_a = std::make_shared<TestSink>();
-    sink_a->on_first_token = [&] {
-        a_decoding.set_value();
-        // Wait only for req_b's first prefill chunk: with shared_chunk=256 (Kind::Prefill), DRR holds chunk 2
-        // until req_a completes its next decode step, so blocking here for 2 chunks deadlocks for the 5s timeout.
-        be.wait_b_prefill(1);
+    sink_a->on_token = [&](int step) {
+        if (step == 1) {
+            a_decoding.set_value();
+            be.wait_b_prefill(1);
+        }
+        // B needs three chunks. Let A run both intervening DRR quanta, then wait
+        // outside the arbiter so the fast fake backend cannot finish A before B decodes.
+        if (step == 1 + 2 * opts.prefill_yield_batches)
+            FAF_CHECK(b_decoding_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                      "second request did not reach decode after two DRR quanta");
     };
     auto fut_a = sink_a->done.get_future();
 
@@ -800,6 +804,9 @@ void test_ar_multislot_batching_and_drr() {
     a_decoding_fut.get();
 
     auto sink_b = std::make_shared<TestSink>();
+    sink_b->on_token = [&](int step) {
+        if (step == 1) b_decoding.set_value();
+    };
     auto fut_b = sink_b->done.get_future();
     GenerationRequest req_b;
     req_b.id = 302;
