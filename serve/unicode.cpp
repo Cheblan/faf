@@ -229,4 +229,20 @@ std::string python_strip(std::string_view s) {
 bool is_lower_letter(uint32_t cp) { return range_lookup(kLowerRanges, cp) != 0; }
 bool is_upper_or_title_letter(uint32_t cp) { return range_lookup(kUpperRanges, cp) != 0; }
 
+// Flag decomposition, reordering and composition with a preceding starter, including algorithmic Hangul.
+constexpr std::array<uint64_t, 2048> kNfcCheck = [] {
+    std::array<uint64_t, 2048> bits{};
+    const auto mark = [&](uint32_t cp) {
+        if (cp < bits.size() * 64) bits[cp >> 6] |= uint64_t{1} << (cp & 63);
+    };
+    for (const auto &d : kDecomp) mark(d.cp);
+    for (const auto &r : kCccRanges)
+        for (uint32_t c = r.first; c <= r.last; ++c) mark(c);
+    for (const auto &p : kCompose) mark(p.second);
+    for (uint32_t c = kVBase; c < kTBase + kTCount; ++c) mark(c);
+    for (uint32_t c = kSBase; c < kSBase + kSCount; ++c) mark(c);
+    return bits;
+}();
+static_assert(kNfcCheck[0] == 0 && kNfcCheck[1] == 0);
+
 }  // namespace faf::unicode

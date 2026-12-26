@@ -9,7 +9,8 @@
 int main() {
     using namespace faf;
     const auto path = test_support::write_synthetic_tokenizer("test_tokenizer",
-        {{"a", "a"}, {"b", "c"}, {"a", "b"}, {"d", "a"}, {"a", "bc"}, {"abc", "d"}});
+        {{"a", "a"}, {"b", "c"}, {"a", "b"}, {"d", "a"}, {"a", "bc"}, {"abc", "d"},
+         {"e", "f"}, {"f", "g"}, {"e", "fg"}});
     const Tokenizer tok(path);
 
     const auto expect = [&](std::string_view text, const std::vector<int32_t> &ids) {
@@ -22,8 +23,13 @@ int main() {
     expect("abcd", {261});                      // Refresh the right boundary too.
     expect("dabc", {259, 257});                 // da beats the newly available a + bc.
     expect("aaabc", {256, 260});
+    expect("efg", {262, 'g'});                 // The vocabulary has efg, but ef beats fg and ef + g cannot merge.
+    expect("ef", {262});
+    expect("eg", {'e', 'g'});
     expect("a1b", {'a', '1', 'b'});
     expect("e\u0301", {0xc3, 0xa9});             // NFC before byte-level merging.
+    expect("\u1100\u1161", {0xea, 0xb0, 0x80});  // Hangul composition uses the algorithmic rules.
+    expect("\u212a", {'K'});                    // Canonical singleton decomposition.
     for (size_t n = 2; n <= 64; ++n) {
         std::vector<int32_t> ids(n / 2, 256);
         if (n % 2) ids.push_back('a');

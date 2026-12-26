@@ -6,6 +6,7 @@
 // letter / mark / number classes and white space, NFC, and Python's str.isspace (Jinja's `trim`). The classes and
 // NFC come from different Unicode versions on purpose - the ones the reference tokenizer uses (see the script).
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -38,6 +39,12 @@ uint8_t combining_class(uint32_t cp);
 
 // Canonical composition (NFC) of a code point sequence.
 std::vector<uint32_t> nfc(const std::vector<uint32_t> &cps);
+
+// A run of these starters is already NFC. Outside the first two planes, use full normalization.
+extern const std::array<uint64_t, 2048> kNfcCheck;
+inline bool nfc_inert(uint32_t c) {
+    return c < 128 || (c < kNfcCheck.size() * 64 && !(kNfcCheck[c >> 6] & (uint64_t{1} << (c & 63))));
+}
 
 // Python's str.strip() on UTF-8 text (input must be valid UTF-8).
 std::string python_strip(std::string_view s);
