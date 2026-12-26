@@ -478,8 +478,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     s_in_buf_ = alloc_act(max_chunk_ * dm.d, "s_in_buf");
 
     const int64_t gdp_c = dm.gdp_conv_c(), gdp_o = dm.gdp_o_dim();
-    const int64_t gdp_strip_rows =
-        std::min<int64_t>(max_chunk_, kernels::kGdpWyStripTokens + kernels::kGdpWyStripTail);
+    // Keep exact GDP strip workspace sized for strip_cap=256 (512 BF16 qkv rows).
+    const int64_t gdp_strip_rows = std::min<int64_t>(max_chunk_, int64_t(512));
     const int64_t gdp_dec_rows = std::min<int64_t>(max_chunk_, 32);
     gdp_proj_ = alloc_act(max_chunk_ * (gdp_c + gdp_o), "gdp_proj");
     gdp_qkv_ = alloc_act(gdp_strip_rows * gdp_c, "gdp_qkv");
@@ -1648,42 +1648,8 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             const GdpState &gs_in = st.gdp[g];
             GdpState &gs_out = st.gdp[g];
             auto run_gdp_prefill = [&](const float *o_norm_w, uint16_t *rot_dst = nullptr, bool pack_rot = false) {
-                if (act == Act::BF16 && gdp_precision_ != GdpPrecision::Exact && dm.gdp_hk == dm.gdp_hv &&
-                    dm.gdp_dk == 128 && dm.gdp_dv == 64 && dm.gdp_nh == 3) {
-                    const bool half_u = (gdp_precision_ == GdpPrecision::HalfU);
-                    for (int64_t t0 = 0, nt = 0; t0 < T; t0 += nt) {
-                        const int64_t left = runtime::prefill_slice(t0, T, runtime::kPrefillPassRows);
-                        nt = left <= kGdpWyStripTokens + kGdpWyStripTail ? left : kGdpWyStripTokens;
-                        GdpFrontShape sf = fs;
-                        sf.T = nt;
-                        const bool first = (t0 == 0);
-                        const void *cs_in = first ? gs_in.conv.get() : gs_out.conv.get();
-                        const auto *proj_p = static_cast<const uint8_t *>(proj_dst) + static_cast<size_t>(t0) * fs.in_ts * elem_bytes_;
-                        const auto *db_p = static_cast<const uint8_t *>(db_dst) + static_cast<size_t>(t0) * fs.db_ts * elem_bytes_;
-                        auto *out_p = (rot_dst != nullptr)
-                                          ? static_cast<uint8_t *>(gdp_normed_.get())
-                                          : (static_cast<uint8_t *>(gdp_normed_.get()) + static_cast<size_t>(t0) * gdp_o * elem_bytes_);
-                        gdp_front(proj_p, db_p, sf, b.gdp_conv1d, cs_in, gs_out.conv.get(), pos0 == 0 && first,
-                                  b.gdp_A_log, b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act,
-                                  stream_);
-                        gdp_wy_wmma_prefill(gdp_qkv_.get(), gdp_c, gdp_beta_.get(), gdp_g_.get(),
-                                            first ? gs_in.s.get() : gs_out.s.get(), gs_out.s.get(), out_p, nt,
-                                            dm.gdp_hk, dm.gdp_hv, pos0 == 0 && first, half_u, stream_);
-                        if (rot_dst != nullptr) {
-                            // Keep the 480-row strip (1.47 MB) hot in the 32 MiB MALL across WY -> gated RMSNorm+FWHT128.
-                            gdp_gated_rmsnorm_fwht128_in_f16(gdp_normed_.get(), proj_p, fs.in_ts, gdp_c, b.gdp_o_norm,
-                                                             b.gdp_wo.ht4.su, rot_dst, nt, dm.gdp_hv, dm.gdp_dv,
-                                                             dm.norm_eps, act, stream_, /*pack_out=*/pack_rot,
-                                                             /*t_off=*/t0, /*T_total=*/T);
-                        }
-                    }
-                    if (rot_dst == nullptr && o_norm_w != nullptr) {
-                        gdp_gated_rmsnorm(gdp_normed_.get(), proj_dst, fs.in_ts, gdp_c, o_norm_w, gdp_normed_.get(),
-                                          T, dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act, stream_);
-                    }
-                    return rot_dst != nullptr;
-                } else if (act == Act::BF16 && gdp_precision_ == GdpPrecision::Exact && dm.gdp_hk == dm.gdp_hv &&
-                           dm.gdp_dk == 128 && dm.gdp_dv == 64 && dm.gdp_nh == 3) {
+                if (act == Act::BF16 && dm.gdp_hk == dm.gdp_hv && dm.gdp_dk == 128 && dm.gdp_dv == 64 &&
+                    dm.gdp_nh == 3) {
                     const int64_t qkv_ws_floats =
                         static_cast<int64_t>(gdp_qkv_.size() * elem_bytes_) / static_cast<int64_t>(sizeof(float));
                     const int64_t db_ws_floats = static_cast<int64_t>(gdp_beta_.size());
@@ -2066,22 +2032,11 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     }
 }
 
-kernels::GdpPrecision parse_gdp_precision(const std::string &v) {
-    if (v == "exact") return kernels::GdpPrecision::Exact;
-    if (v == "half-u") return kernels::GdpPrecision::HalfU;
-    if (v == "half") return kernels::GdpPrecision::Half;
-    FAF_FAIL("gdp-precision: '", v, "', expected exact (sequential FP32 scan), half-u (WY/UT WMMA, F16 hi+lo on U/PU/K~^T U) or half (single F16 WMMA)");
+std::string describe_precision(kernels::AttnPrecision attn) {
+    return std::string("attention=") + (attn == kernels::AttnPrecision::Fast ? "bf16" : "bf16x2");
 }
 
-std::string describe_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp) {
-    return std::string("gdp=") + (gdp == kernels::GdpPrecision::HalfU ? "half-u" : gdp == kernels::GdpPrecision::Half ? "half" : "exact") +
-           " attention=" + (attn == kernels::AttnPrecision::Fast ? "fast" : "exact");
-}
-
-void Mistral5Session::set_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp) {
-    attn_precision_ = attn;
-    gdp_precision_ = gdp;
-}
+void Mistral5Session::set_precision(kernels::AttnPrecision attn) { attn_precision_ = attn; }
 
 void Mistral5Session::set_ablit(const AblitSpec &spec) {
     const auto &dm = model_.dims();

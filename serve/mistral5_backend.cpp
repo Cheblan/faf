@@ -593,9 +593,9 @@ std::string Mistral5Backend::state_fingerprint() const {
     const uint64_t wh = faf_hash64(sig.data(), sig.size());
     const auto &meta = f.meta();
     const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
-    // Precision: another setting builds another state. The defaults are named too: entries from before this tag carry
-    // none and may hold any precision.
-    const std::string prec = describe_precision(session_->attention_precision(), session_->gdp_precision());
+    // Precision: another setting builds another state. Both the exact GDP mode and attention precision are named so
+    // entries from before the rename (or from removed half-u/half GDP modes) are never misread.
+    const std::string prec = std::string("gdp=exact ") + describe_precision(session_->attention_precision());
     char buf[224];
     const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s%s %s%s", pack.c_str(),
                                 static_cast<unsigned long long>(wh), kernels::act_name(model_.act()),
