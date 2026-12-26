@@ -269,3 +269,23 @@ Run the `NodeBB` long-context agentic sanity check (SWE-bench Pro `data-hard51`,
    - Zero tag leaks (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `</s>`, `[INST]`, `[/INST]`, `<|im_end|>`).
    - Healthy `shutdown: lm2s guard` telemetry (`fallback%` must not regress into double digits on sampled defaults).
 4. Stop the temporary server and proxy and remove any leftover `minisweagent` podman/docker containers and scratch directories after the run.
+
+---
+
+## 9. Behavioral Tool-Calling Stress Suite (`tools/bench_tool_stress.py`)
+
+`E1..E11` (§7) measures throughput and greedy determinism, but a single abstention control (`E11`) cannot reliably catch borderline `<tool_call>` over-triggering, multi-turn `tool_result` looping, or `T = 0.6` reasoning degradation introduced by quantization or calibration changes. Whenever modifying quantization recipes, calibration corpora, chat templates, or tool-calling/sampling guards, run `tools/bench_tool_stress.py` across **40 scenarios (46 requests)**:
+
+| Block | Cases | Mode | What It Checks |
+| :--- | :---: | :--- | :--- |
+| **`abst_t0`** | `12` | `T = 0.0` | EN + RU abstention with `bash`, `edit`, `apply_patch`, `execute_database_drop` attached (`FP = 0`) |
+| **`abst_t06`** | `6` | `T = 0.6` | Hardest abstention subset under sampled decoding (`FP = 0`) |
+| **`tools`** | `10` | `T = 0.0` | Single, parallel (`2–3`), nested enum/object JSON schema, `edit_batch`, `apply_patch`, `bash`, RU→tool; validates strict JSON and required schema keys/types separately from exact tool-name match |
+| **`multiturn`** | `6` | `T = 0.0` | `tool_call -> tool_result -> final` (missing file, `pytest` stderr, `~11K`/`~17K` `read_file` dumps, RU multi-tool summary, completed 2-step search); checks `no_loop`, closed `</think>`, `finish == "stop"`, and fact recall |
+| **`longctx`** | `6` | `T = 0.0` | `~20K–37K` token real-repo code retrieval (`serve/`, `kernels/`, `runtime/`) with `4` tool-attached abstention checks and `2` no-tool controls |
+| **`sample_t06`** | `6` | `T = 0.6` | Math, code, systems, logic, and RU reasoning: `3-gram` repeat ratio (`< 0.15`), closed `</think>`, `finish_reason`, and `think_chars` parity against reference packs |
+
+### Execution & Acceptance Rules
+- **Offline validation (no GPU/server):** `python3 tools/bench_tool_stress.py --self-test`
+- **Live run (follow §6 first; `prompt-cache = off`):** `python3 tools/bench_tool_stress.py --url <server_url> --model <model_id> --strict --out <stress.json>`
+- **Green criteria for quantization/calibration A/B:** `0` abstention false positives at `T = 0.0` and `T = 0.6` (including `longctx`), `10/10` valid JSON + schema on `tools`, `6/6` `no_loop` + closed `</think>` + `stop` on `multiturn`, and `6/6` closed `</think>` with low `3-gram` repeat on `sample_t06` (`think_chars` comparable to Q8/BF16 baseline). Note that on `tools` cases that omit file contents when `read_file` is attached (e.g. `T04`/`T05`), calling `read_file` first is valid anti-hallucination behavior — always compare `exact` against the reference pack rather than in isolation.
