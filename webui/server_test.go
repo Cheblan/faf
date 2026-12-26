@@ -897,13 +897,11 @@ func TestWebuiConfigAndMultiRootPaths(t *testing.T) {
 	e.call("PUT", "/api/webui/config", map[string]any{"listen_host": "bad host"}, http.StatusBadRequest)
 	e.call("PUT", "/api/webui/config", map[string]any{"listen_port": 70000}, http.StatusBadRequest)
 
-	updatedListen := e.call("PUT", "/api/webui/config", map[string]any{
+	// A valid address also has to go through a live connection test.
+	e.call("PUT", "/api/webui/config", map[string]any{
 		"listen_host": "127.0.0.1",
 		"listen_port": 5399,
-	}, http.StatusOK)
-	if updatedListen["listen_host"] != "127.0.0.1" || updatedListen["listen_port"].(float64) != 5399 {
-		t.Fatalf("unexpected listen config: %v", updatedListen)
-	}
+	}, http.StatusBadRequest)
 
 	// Save both roots + setup_done=true.
 	updated := e.call("PUT", "/api/webui/config", map[string]any{

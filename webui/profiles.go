@@ -38,13 +38,14 @@ var (
 
 type app struct {
 	dir, checker, docs, static, seed, modelsDir, engineHost string
-	listenHost                                              string
-	listenPort                                              int
+	listenHost, defaultListenHost                           string
+	listenPort, defaultListenPort                           int
 	rt                                                      engineRuntime
-	history                               history // sampled metrics (history.go)
+	history                                                 history // sampled metrics (history.go)
 
 	profileMu sync.Mutex // serializes profile writes
-	configMu  sync.Mutex // guards .webui.json
+	configMu  sync.Mutex // guards .webui.json and listener changes
+	network   *panelServer
 
 	schemaMu      sync.Mutex // guards the cached --help of the checker
 	schemaOf      string
@@ -70,14 +71,14 @@ type profile struct {
 }
 
 type profileSummary struct {
-	Name         string            `json:"name"`
-	ModelID      *string           `json:"model_id"`
-	Weights      *string           `json:"weights"`
-	Arch         string            `json:"arch,omitempty"`
-	WeightsOK    bool              `json:"weights_ok"`
-	WeightsBytes *int64            `json:"weights_bytes"`
-	Missing      []string          `json:"missing"`
-	PathIssues   []pathCheckResult `json:"path_issues,omitempty"`
+	Name          string            `json:"name"`
+	ModelID       *string           `json:"model_id"`
+	Weights       *string           `json:"weights"`
+	Arch          string            `json:"arch,omitempty"`
+	WeightsOK     bool              `json:"weights_ok"`
+	WeightsBytes  *int64            `json:"weights_bytes"`
+	Missing       []string          `json:"missing"`
+	PathIssues    []pathCheckResult `json:"path_issues,omitempty"`
 	Slots         *string           `json:"slots"`
 	Capacity      *string           `json:"capacity"`
 	TotalCapacity *string           `json:"total_capacity,omitempty"`

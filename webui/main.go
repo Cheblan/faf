@@ -6,13 +6,10 @@ import (
 	"errors"
 	"flag"
 	"log"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -123,35 +120,12 @@ func main() {
 	}
 	a.modelsDir = *modelsDir
 	a.engineHost = strings.TrimSpace(*engineHost)
-	bindHost := *host
-	bindPort := *port
-	saved := a.loadWebuiConfig()
-	if saved.ListenHost != "" {
-		bindHost = saved.ListenHost
-	}
-	if saved.ListenPort > 0 {
-		bindPort = saved.ListenPort
-	}
-	if bindHost != *host || bindPort != *port {
-		log.Printf("using saved listen address %s:%d from .webui.json (flag was %s:%d)", bindHost, bindPort, *host, *port)
-	}
-	a.listenHost = bindHost
-	a.listenPort = bindPort
-	address := net.JoinHostPort(bindHost, strconv.Itoa(bindPort))
-	listener, err := net.Listen("tcp", address)
+	server, err := a.startPanel(*host, *port)
 	if err != nil {
 		log.Fatal(err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	server := &http.Server{Handler: a, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute,
-		IdleTimeout: 2 * time.Minute}
-	go func() {
-		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
-			log.Fatal(err)
-		}
-	}()
 	go a.sampleMetrics(ctx)
-	log.Printf("listening on http://%s/ (no password); runtime=%s target=%s profiles=%s", address, rt.kind(), rt.target(), a.dir)
 	if !a.checkerOK() {
 		log.Printf("config checker not found: %s", a.checker)
 	}

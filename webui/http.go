@@ -155,6 +155,8 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, a.paths(), nil
 	case get && path == "/api/templates":
 		return http.StatusOK, a.templates(), nil
+	case strings.HasPrefix(path, "/api/webui/network") && a.network != nil:
+		return a.network.api(r, path)
 	case get && path == "/api/webui/config":
 		return http.StatusOK, a.webuiConfigResponse(), nil
 	case r.Method == http.MethodPut && path == "/api/webui/config":
