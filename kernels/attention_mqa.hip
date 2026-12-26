@@ -989,6 +989,41 @@ void dsa_mqa_prefill_wmma_kv8_kernel(const uint16_t *__restrict__ q, Kv8View kv,
 //    (halves L1 loads) and software-prefetches k+16 over WMMA.
 //  - Streaming SLC|DLC load on topk_idx so 131 MiB of indices never evicts the 32 MiB kv8_stage_ from MALL.
 //  - P@V uses 256B-contiguous V reads (2 halves of D=256) into s_Vt[128][40], O_acc[2] = 16 VGPRs/thread.
+template <int DppCtrl>
+__device__ __forceinline__ uint32_t dsa_shfl_xor_u32(uint32_t x) {
+#if defined(__gfx1151__)
+    return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(static_cast<int>(x), DppCtrl, 0xF, 0xF, true));
+#else
+    constexpr int mask = (DppCtrl == 0xB1) ? 1 : (DppCtrl == 0x4E) ? 2 : (DppCtrl == 0x164) ? 4 : 8;
+    return __shfl_xor(x, mask, 32);
+#endif
+}
+
+__device__ __forceinline__ uint32_t dsa_shfl_xor16_u32(uint32_t x) {
+#if defined(__gfx1151__)
+    const int i = static_cast<int>(x);
+    return static_cast<uint32_t>(__builtin_amdgcn_permlanex16(i, i, 0x76543210u, 0xfedcba98u, true, false));
+#else
+    return __shfl_xor(x, 16, 32);
+#endif
+}
+
+__device__ __forceinline__ float dsa_halfwave_max16(float mx) {
+    mx = fmaxf(mx, __uint_as_float(dsa_shfl_xor_u32<0x168>(__float_as_uint(mx))));
+    mx = fmaxf(mx, __uint_as_float(dsa_shfl_xor_u32<0x164>(__float_as_uint(mx))));
+    mx = fmaxf(mx, __uint_as_float(dsa_shfl_xor_u32<0x4E>(__float_as_uint(mx))));
+    mx = fmaxf(mx, __uint_as_float(dsa_shfl_xor_u32<0xB1>(__float_as_uint(mx))));
+    return mx;
+}
+
+__device__ __forceinline__ float dsa_halfwave_sum16(float sm) {
+    sm += __uint_as_float(dsa_shfl_xor_u32<0x168>(__float_as_uint(sm)));
+    sm += __uint_as_float(dsa_shfl_xor_u32<0x164>(__float_as_uint(sm)));
+    sm += __uint_as_float(dsa_shfl_xor_u32<0x4E>(__float_as_uint(sm)));
+    sm += __uint_as_float(dsa_shfl_xor_u32<0xB1>(__float_as_uint(sm)));
+    return sm;
+}
+
 template <bool kStaged>
 __launch_bounds__(256) __global__
 void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View kv,
@@ -1090,10 +1125,10 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
         };
         auto pack_k16 = [&](const uint4 &mine) -> wmma_bf16x16 {
             uint4 peer;
-            peer.x = __shfl_xor(mine.x, 16, 32);
-            peer.y = __shfl_xor(mine.y, 16, 32);
-            peer.z = __shfl_xor(mine.z, 16, 32);
-            peer.w = __shfl_xor(mine.w, 16, 32);
+            peer.x = dsa_shfl_xor16_u32(mine.x);
+            peer.y = dsa_shfl_xor16_u32(mine.y);
+            peer.z = dsa_shfl_xor16_u32(mine.z);
+            peer.w = dsa_shfl_xor16_u32(mine.w);
             const uint4 lo = h_half ? peer : mine;
             const uint4 hi = h_half ? mine : peer;
             uint32_t raw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
@@ -1121,9 +1156,7 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
         for (int v = 0; v < 8; ++v) {
             float sc = key_valid ? (S_acc[v] * scale) : -FLT_MAX;
             S_acc[v] = sc;
-            float mx = sc;
-#pragma unroll
-            for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+            const float mx = dsa_halfwave_max16(sc);
             if (r_lane == 0) s_m_wave[wid][2 * v + h_half] = mx;
         }
         lds_barrier();
@@ -1144,9 +1177,7 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
             const float m_new = s_m[row];
             const float p = (key_valid && m_new > -1e30f) ? expf(S_acc[v] - m_new) : 0.0f;
             s_P[row][j_local] = f32_to_bf16_bits(p);
-            float sm = p;
-#pragma unroll
-            for (int off = 8; off > 0; off >>= 1) sm += __shfl_xor(sm, off, 32);
+            const float sm = dsa_halfwave_sum16(p);
             if (r_lane == 0) s_l_wave[wid][row] = sm;
         }
         // Rescale O_acc once per 128 keys (before P@V)
@@ -1193,14 +1224,14 @@ void dsa_mqa_prefill_wmma_kv8_v2_kernel(const uint16_t *__restrict__ q, Kv8View 
                     auto store_vt = [&](int d_iter, const uint4 &val) {
                         const uint32_t p0 = (k4 & 1) ? val.x : val.y;
                         const uint32_t p1 = (k4 & 1) ? val.z : val.w;
-                        const uint32_t r0 = __shfl_xor(p0, 1, 32);
-                        const uint32_t r1 = __shfl_xor(p1, 1, 32);
+                        const uint32_t r0 = dsa_shfl_xor_u32<0xB1>(p0);
+                        const uint32_t r1 = dsa_shfl_xor_u32<0xB1>(p1);
                         const uint32_t q_lo0 = (k4 & 1) ? r0 : val.x;
                         const uint32_t q_lo1 = (k4 & 1) ? val.y : r0;
                         const uint32_t q_hi0 = (k4 & 1) ? r1 : val.z;
                         const uint32_t q_hi1 = (k4 & 1) ? val.w : r1;
-                        const uint32_t s0 = __shfl_xor((k4 & 2) ? q_lo0 : q_hi0, 2, 32);
-                        const uint32_t s1 = __shfl_xor((k4 & 2) ? q_lo1 : q_hi1, 2, 32);
+                        const uint32_t s0 = dsa_shfl_xor_u32<0x4E>((k4 & 2) ? q_lo0 : q_hi0);
+                        const uint32_t s1 = dsa_shfl_xor_u32<0x4E>((k4 & 2) ? q_lo1 : q_hi1);
                         const uint32_t k0w = (k4 & 2) ? s0    : q_lo0;
                         const uint32_t k1w = (k4 & 2) ? s1    : q_lo1;
                         const uint32_t k2w = (k4 & 2) ? q_hi0 : s0;
