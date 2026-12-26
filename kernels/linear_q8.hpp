@@ -19,7 +19,15 @@ void linear_q8_experts_gather(const void *x, const Q8DeviceView &w, int64_t E, c
                               int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream);
 void linear_q8_experts_gather_swiglu(const void *x, const Q8DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream);
+void linear_q8_experts_gather_swiglu_dedup(const void *x, const Q8DeviceView &w, int64_t E, const void *ws,
+                                           size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, uint32_t *err,
+                                           hipStream_t stream);
 void linear_q8_experts_combine(const void *h, const Q8DeviceView &w, int64_t E, const int32_t *ids,
                                const float *coef, int64_t M, int64_t A, void *y, Act act, uint32_t *err,
                                hipStream_t stream);
+// Q8 G in {32, 64} Panel16 K=512 deduplicated down (M = 1..24): half-wave 16 lanes/row (1 exact Panel16 tile per
+// block) with deterministic partial reduction into `partial` ([M * A * N] floats). Same reduction order for all M=1..24.
+bool try_q8_p16_combine_dedup_k512(const void *h, const Q8DeviceView &w, int64_t E, const float *coef,
+                                   const void *ws, size_t ws_bytes, float *partial, int64_t M, int64_t A, void *y,
+                                   Act act, hipStream_t stream);
 }  // namespace faf::kernels

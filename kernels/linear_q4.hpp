@@ -69,8 +69,11 @@ void linear_q5_experts_gather_swiglu_dedup(const void *x, const Q5DeviceView &w,
 // Wave32 Q4 short down. Returns false without launching for other shapes or layouts.
 bool try_q4_combine_wave(const void *h, const Q4DeviceView &w, int64_t E, const int32_t *ids, const float *coef,
                          int64_t M, int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream);
-// Q5 G=64 Panel16 K=512 deduplicated down (M = 17..24): half-wave 16 lanes/row (1 exact Panel16 tile per block)
-// with deterministic partial reduction into `partial` ([M * A * N] floats). Returns false without launching otherwise.
+// Shared deterministic partial-sum reducer for deduplicated combine_dedup_k512 kernels.
+void launch_moe_combine_dedup_reduce(const float *partial, uint16_t *y, int64_t M, int64_t A, int64_t N,
+                                     hipStream_t stream);
+// Q5 G=64 Panel16 K=512 deduplicated down (M = 1..24): half-wave 16 lanes/row (1 exact Panel16 tile per block)
+// with deterministic partial reduction into `partial` ([M * A * N] floats). Same reduction order for all M=1..24.
 bool try_q5_p16_combine_dedup_k512(const void *h, const Q5DeviceView &w, int64_t E, const float *coef,
                                    const void *ws, size_t ws_bytes, float *partial, int64_t M, int64_t A, void *y,
                                    Act act, hipStream_t stream);
