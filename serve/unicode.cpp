@@ -1,6 +1,7 @@
 #include "serve/unicode.hpp"
 
 #include "common/check.hpp"
+#include "serve/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -208,6 +209,16 @@ std::vector<uint32_t> nfc(const std::vector<uint32_t> &cps) {
 }
 
 std::string python_strip(std::string_view s) {
+    // With ASCII edges, the interior only needs validation. Keep the decoder's
+    // precise error offsets and Unicode whitespace rules on the fallback path.
+    std::string_view trimmed = s;
+    while (!trimmed.empty() && (unsigned char)trimmed.front() <= ' ' && python_isspace(trimmed.front()))
+        trimmed.remove_prefix(1);
+    while (!trimmed.empty() && (unsigned char)trimmed.back() <= ' ' && python_isspace(trimmed.back()))
+        trimmed.remove_suffix(1);
+    if (trimmed.empty() || ((unsigned char)trimmed.front() < 0x80 && (unsigned char)trimmed.back() < 0x80 &&
+                            json::valid_utf8(trimmed)))
+        return std::string(trimmed);
     const std::vector<uint32_t> cps = decode_utf8(s, "python_strip");
     size_t b = 0, e = cps.size();
     while (b < e && python_isspace(cps[b])) ++b;
