@@ -1872,10 +1872,13 @@ void Engine::run(Job &job, Slot &sl) {
             if (!options_.capture_dir.empty())
                 steps.push_back({(uint8_t)drafted, (uint8_t)accepted, (uint8_t)emitted});
         };
-        // A tool call begun inside the think block (Options::think_close_on_call): a sampled <tool_call> right after
-        // a newline while the think block is open. Not under a response_format grammar, which owns the structure.
+        // A tool call begun inside the think block (Options::think_close_on_call): match OutputParser::feed()'s
+        // structural rule - require a preceding newline only when literal_tags is on (Qwen4 runs with literal_tags
+        // off and emits </tool_call><tool_call> or text<tool_call> without newlines). Not under a response_format
+        // grammar, which owns the structure.
         const auto misplaced_call = [&](int32_t t) {
-            return options_.think_close_on_call && !so && t == call_begin_ && parser.in_reasoning() && parser.after_newline();
+            return options_.think_close_on_call && !so && t == call_begin_ && parser.in_reasoning() &&
+                   (!parser_cfg.literal_tags || parser.after_newline());
         };
         // Feeds kThinkCloseBeforeCall, then the sampled <tool_call> (counted already, not yet fed or forwarded), in one
         // forward: the call then parses as one. False: no room left for it under max_tokens (the caller ends, length).

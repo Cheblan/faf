@@ -455,6 +455,67 @@ void test_engine_loop_aborts() {
                   " think_aborts=", sink->res.think_loop_aborts);
     }
 
+    // 5. Qwen4 (literal_tags = false): <tool_call> without a preceding newline inside <think> still triggers
+    //    think-close-on-call and parses as a real tool call (matching OutputParser::feed()).
+    {
+        std::vector<int32_t> seq = {ok_id, call_begin};
+        const auto call_body = tok.encode("\n<function=ping>\n</function>\n");
+        seq.insert(seq.end(), call_body.begin(), call_body.end());
+        seq.push_back(tok.id_of("</tool_call>"));
+        seq.push_back(tok.id_of("<|im_end|>"));
+        ScriptedBackend be(tok.size(), seq, {tok.id_of("<|im_end|>")});
+        Engine::Options opts;
+        opts.think_nudge = false;
+        opts.think_close_on_call = true;
+        opts.literal_tags = false;
+        opts.qwen4_think_close = true;
+        Engine eng(be, tok, opts);
+        GenerationRequest req;
+        req.prompt = {ok_id};
+        req.max_tokens = 256;
+        req.sampling.temperature = 0.0;
+        req.parser.thinking = true;
+        auto sink = std::make_shared<LoopSink>();
+        eng.submit(std::move(req), sink);
+        std::unique_lock<std::mutex> lk(sink->mu);
+        FAF_CHECK(sink->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sink->done; }),
+                  "no-newline think-close-on-call E2E timed out");
+        FAF_CHECK(sink->res.finish_reason == "tool_calls" && sink->res.think_closed_for_call == 1 &&
+                      sink->res.tool_calls == 1,
+                  "no-newline think-close-on-call failed: finish=", sink->res.finish_reason,
+                  " closed=", sink->res.think_closed_for_call, " calls=", sink->res.tool_calls);
+    }
+
+    // 6. literal_tags = true: a mid-line <tool_call> inside <think> stays reasoning prose and does not close </think>.
+    {
+        std::vector<int32_t> seq = {ok_id, call_begin, ok_id};
+        const auto nl_ids = tok.encode("\n");
+        seq.insert(seq.end(), nl_ids.begin(), nl_ids.end());
+        seq.push_back(think_end);
+        seq.push_back(ok_id);
+        seq.push_back(tok.id_of("<|im_end|>"));
+        ScriptedBackend be(tok.size(), seq, {tok.id_of("<|im_end|>")});
+        Engine::Options opts;
+        opts.think_nudge = false;
+        opts.think_close_on_call = true;
+        opts.literal_tags = true;
+        Engine eng(be, tok, opts);
+        GenerationRequest req;
+        req.prompt = {ok_id};
+        req.max_tokens = 256;
+        req.sampling.temperature = 0.0;
+        req.parser.thinking = true;
+        auto sink = std::make_shared<LoopSink>();
+        eng.submit(std::move(req), sink);
+        std::unique_lock<std::mutex> lk(sink->mu);
+        FAF_CHECK(sink->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sink->done; }),
+                  "literal-tags mid-line think test timed out");
+        FAF_CHECK(sink->res.finish_reason == "stop" && sink->res.think_closed_for_call == 0 &&
+                      sink->res.tool_calls == 0,
+                  "literal-tags mid-line <tool_call> falsely closed </think>: finish=", sink->res.finish_reason,
+                  " closed=", sink->res.think_closed_for_call, " calls=", sink->res.tool_calls);
+    }
+
     std::printf("test_think_nudge: Engine E2E loop-abort tests passed\n");
 }
 
