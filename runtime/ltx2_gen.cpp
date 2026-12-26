@@ -705,24 +705,39 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
         kernels::ltx2_head_gate(aattn2, vgate, aattn2, Tv, d_.aheads, d_.ahd, act_, stream);
         kernels::vision_linear_bias(aattn2, b.a2v.out, b.a2v.outb, avproj, Tv, V, A, act_, stream);
         if (dbg_here) dump_dev(bp + "a2v_proj.bin", avproj, (size_t)Tv * V);
-        kernels::ltx2_add_scaled(hv, avproj, cag, hv, Tv * V, act_, stream);
+        kernels::ltx2_add_scaled(hv, avproj, cgbuf_v, hv, Tv * V, act_, stream);  // gate = a2vtable[4] + temb_ca_gate
         if (dbg_here) dump_dev(bp + "after_a2v.bin", hv, (size_t)Tv * V);
 
         // ---- v2a: audio query x video key/value (the same raw norms, modded with the v2a params)
         kernels::ltx2_mod_ss_col(amodv, cp + 2 * V, cp + 3 * V, amv2, Tv * V, V, act_, stream);
         kernels::ltx2_mod_ss_col(amoda, cqa + 2 * A, cqa + 3 * A, amoda2, Ta * A, A, act_, stream);
+        if (dbg_here) {  // v2a modded norms: compare vs golden attnop_v2a_{normv,norma}
+            dump_dev(bp + "v2a_normv.bin", amv2, (size_t)Tv * V);
+            dump_dev(bp + "v2a_norma.bin", amoda2, (size_t)Ta * A);
+        }
         kernels::vision_linear_bias(amoda2, b.v2a.q, b.v2a.qb, avq2, Ta, A, A, act_, stream);
         kernels::vision_linear_bias(amv2, b.v2a.k, b.v2a.kb, avk2, Tv, A, V, act_, stream);
         kernels::vision_linear_bias(amv2, b.v2a.v, b.v2a.vb, avv2, Tv, A, V, act_, stream);
         kernels::rmsnorm_standard(avq2, b.v2a.nqw, avq2, Ta, A, d_.eps, act_, stream);
         kernels::rmsnorm_standard(avk2, b.v2a.nkw, avk2, Tv, A, d_.eps, act_, stream);
+        if (dbg_here) {  // v2a q/k/v post-QK-norm (pre-rope) + v: compare vs golden attnop_v2a_{qn,kn,v}
+            dump_dev(bp + "v2a_qn.bin", avq2, (size_t)Ta * A);
+            dump_dev(bp + "v2a_kn.bin", avk2, (size_t)Tv * A);
+            dump_dev(bp + "v2a_v.bin", avv2, (size_t)Tv * A);
+        }
         kernels::ltx2_rope_split(avq2, cos_a, sin_a, avq2r, Ta, d_.aheads, d_.ahd, act_, stream);
         kernels::ltx2_rope_split(avk2, cos_cv, sin_cv, avk2r, Tv, d_.aheads, d_.ahd, act_, stream);
+        if (dbg_here) {  // v2a q/k post-rope
+            dump_dev(bp + "v2a_qr.bin", avq2r, (size_t)Ta * A);
+            dump_dev(bp + "v2a_kr.bin", avk2r, (size_t)Tv * A);
+        }
         kernels::ltx2_attn_scalar(avq2r, avk2r, avv2, aattn3, Ta, Tv, d_.aheads, d_.ahd, stream);
+        if (dbg_here) dump_dev(bp + "v2a_attn.bin", aattn3, (size_t)Ta * A);  // pre-head-gate
         kernels::vision_linear_bias(amoda2, b.v2a.gate, b.v2a.gateb, agate, Ta, d_.aheads, A, act_, stream);
         kernels::ltx2_head_gate(aattn3, agate, aattn3, Ta, d_.aheads, d_.ahd, act_, stream);
         kernels::vision_linear_bias(aattn3, b.v2a.out, b.v2a.outb, avproj2, Ta, A, A, act_, stream);
-        kernels::ltx2_add_scaled(ha, avproj2, cag_a, ha, Ta * A, act_, stream);
+        if (dbg_here) dump_dev(bp + "v2a_proj.bin", avproj2, (size_t)Ta * A);
+        kernels::ltx2_add_scaled(ha, avproj2, cgbuf_a, ha, Ta * A, act_, stream);  // gate = aa2vtable[4] + temb_ca_gate
         if (dbg_here) dump_dev(bp + "after_v2a.bin", ha, (size_t)Ta * A);
 
         // ---- ff

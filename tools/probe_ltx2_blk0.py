@@ -21,6 +21,13 @@ def main():
     ap.add_argument("--int", dest="int_dir", required=True)
     ap.add_argument("--gold", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--blk", type=int, default=0, help="transformer block index to replay")
+    ap.add_argument("--in-dir", default=None,
+                    help="if set, read the block input from <in-dir>/blk{N-1}_video_hidden.bin "
+                         "(engine trajectory) instead of <int>/blk{N}_in_v.bin (golden)")
+    ap.add_argument("--step0", action="store_true",
+                    help="replay step 0: sched[0] timestep + the golden's preserved blk{N}_step0_in_* "
+                         "input (default replays the last step)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -29,9 +36,9 @@ def main():
 
     meta = json.load(open(os.path.join(args.gold, "meta.json")))
     sched = json.load(open(os.path.join(args.int_dir, "scheduler.json")))
-    # the golden's per-block dumps are overwritten every denoise step -> they hold the LAST step's
-    # call; replay that step's kwargs.
-    s0 = sched[-1]
+    # the golden's plain per-block dumps are overwritten every denoise step -> they hold the LAST
+    # step's call; --step0 replays step 0 (sched[0] timestep + the preserved blk{N}_step0_* dumps).
+    s0 = sched[0] if args.step0 else sched[-1]
 
     def scalar(x):
         return x[0] if isinstance(x, list) else x
@@ -44,13 +51,25 @@ def main():
         args.model_dir, subfolder="transformer", torch_dtype=torch.bfloat16
     ).to("cpu")
     model.eval()
-    blk = model.transformer_blocks[0]
+    B = args.blk
+    pfx = f"blk{B:02d}"
+    blk = model.transformer_blocks[B]
 
     def rdb(path, shape):
         return torch.from_numpy(np.fromfile(path, dtype=np.float32).reshape(shape)).to(torch.bfloat16)
 
-    gin_v = rdb(os.path.join(args.int_dir, "blk00_in_v.bin"), (1, -1, 4096))
-    gin_a = rdb(os.path.join(args.int_dir, "blk00_in_a.bin"), (1, -1, 2048))
+    def rdb_bf16(path, shape):
+        # engine stage dumps are bf16 (uint16); golden dumps are fp32
+        bits = (np.fromfile(path, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+        return torch.from_numpy(bits.reshape(shape)).to(torch.bfloat16)
+
+    if args.in_dir:
+        gin_v = rdb_bf16(os.path.join(args.in_dir, f"blk{B-1:02d}_video_hidden.bin"), (1, -1, 4096))
+        gin_a = rdb_bf16(os.path.join(args.in_dir, f"blk{B-1:02d}_audio_hidden.bin"), (1, -1, 2048))
+    else:
+        ipfx = f"{pfx}_step0_" if args.step0 else f"{pfx}_"
+        gin_v = rdb(os.path.join(args.int_dir, f"{ipfx}in_v.bin"), (1, -1, 4096))
+        gin_a = rdb(os.path.join(args.int_dir, f"{ipfx}in_a.bin"), (1, -1, 2048))
     vt = rdb(os.path.join(args.gold, "video_tokens.bin"), (1, -1, 4096))
     at = rdb(os.path.join(args.gold, "audio_tokens.bin"), (1, -1, 2048))
     Tv, Ta, Nt = gin_v.shape[1], gin_a.shape[1], vt.shape[1]
@@ -65,7 +84,7 @@ def main():
     print(f"inputs: Tv={Tv} Ta={Ta} Nt={Nt} t0={t0} fps={fps}", flush=True)
 
     def dump(name, t):
-        t.float().numpy().tofile(os.path.join(args.out, name))
+        t.float().numpy().tofile(os.path.join(args.out, name.replace("blk00", pfx)))
 
     def sdpa(q, k, v, heads=32, tmask=None):
         # q/k/v [B, T, D] -> attention -> [B, T, D]; tmask [n_kv] 0=pad -> -inf additive mask
@@ -131,6 +150,7 @@ def main():
             (blk.prompt_scale_shift_table[0] + tp[:4096])
         at_mod = at * (1 + blk.audio_prompt_scale_shift_table[1] + tpa[2048:]) + \
             (blk.audio_prompt_scale_shift_table[0] + tpa[:2048])
+        dump("blk00_s_cross_a_at2.bin", at_mod)
 
         params = (blk.scale_shift_table[None, None] + temb.reshape(1, temb.shape[1], 9, -1)).unbind(2)
         p = [x[0, 0] for x in params]
@@ -197,13 +217,19 @@ def main():
         # ---- cross text (audio)
         nah2 = blk.audio_norm2(a)
         nah2 = nah2 * (1 + ap[7]) + ap[6]
+        dump("blk00_s_norm2_mod_a.bin", nah2)
         caq = blk.audio_attn2.norm_q(blk.audio_attn2.to_q(nah2))
         cak = blk.audio_attn2.norm_k(blk.audio_attn2.to_k(at_mod))
         cav = blk.audio_attn2.to_v(at_mod)
+        dump("blk00_s_cross_a_qn.bin", caq)
+        dump("blk00_s_cross_a_kn.bin", cak)
+        dump("blk00_s_cross_a_v.bin", cav)
         caattn = sdpa(caq, cak, cav, tmask=tmask)
+        dump("blk00_s_cross_a_attn.bin", caattn)
         cagl = blk.audio_attn2.to_gate_logits(nah2)
         caattn = blk.audio_attn2.to_out[0](
             blk.audio_attn2.to_out[1]((caattn.unflatten(2, (32, -1)) * (2 * torch.sigmoid(cagl)).unsqueeze(-1)).flatten(2)))
+        dump("blk00_s_cross_a_proj.bin", caattn)
         a = a + caattn * ap[8]
         dump("blk00_s_after_cross_a.bin", a)
 
@@ -236,15 +262,25 @@ def main():
 
         mv = anorm * (1 + cpp[2]) + cpp[3]
         ma = vnorm * (1 + acpp[2]) + acpp[3]
+        dump("blk00_s_v2a_normv.bin", mv)
+        dump("blk00_s_v2a_norma.bin", ma)
         q3 = blk.video_to_audio_attn.norm_q(blk.video_to_audio_attn.to_q(ma))
         k3 = blk.video_to_audio_attn.norm_k(blk.video_to_audio_attn.to_k(mv))
         v3 = blk.video_to_audio_attn.to_v(mv)
+        dump("blk00_s_v2a_qn.bin", q3)
+        dump("blk00_s_v2a_kn.bin", k3)
+        dump("blk00_s_v2a_v.bin", v3)
         q3 = apply_split_rotary_emb(q3, ca_rope)
         k3 = apply_split_rotary_emb(k3, cv_rope)
+        dump("blk00_s_v2a_qr.bin", q3)
+        dump("blk00_s_v2a_kr.bin", k3)
         a3 = sdpa(q3, k3, v3)
+        dump("blk00_s_v2a_attn.bin", a3)
         g3 = blk.video_to_audio_attn.to_gate_logits(ma)
-        a = a + blk.video_to_audio_attn.to_out[0](
-            blk.video_to_audio_attn.to_out[1]((a3.unflatten(2, (32, -1)) * (2 * torch.sigmoid(g3)).unsqueeze(-1)).flatten(2))) * acg
+        a3g = blk.video_to_audio_attn.to_out[1]((a3.unflatten(2, (32, -1)) * (2 * torch.sigmoid(g3)).unsqueeze(-1)).flatten(2))
+        a3p = blk.video_to_audio_attn.to_out[0](a3g)
+        dump("blk00_s_v2a_proj.bin", a3p)
+        a = a + a3p * acg
         dump("blk00_s_after_v2a.bin", a)
 
         # ---- ff
