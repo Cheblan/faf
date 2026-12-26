@@ -5,9 +5,17 @@ The systemd packaging runs two separate unprivileged accounts (`packaging/system
 - **`faf`** (group `faf`, supplementary groups `render`, `video`) — runs `faf-supervisor` and `faf-server`.
 - **`faf-webui`** (group `faf`) — runs `faf-webui`, reads model directories, writes profiles under `/var/lib/faf/profiles`, and talks to the supervisor over `/run/faf/control.sock`.
 
-## 1. Quick setup (systemd / package installs)
+## 1. Model access
 
-Use the bundled `faf-allow` helper to grant least-privilege ACLs (traverse-only `+x` on parents, `rX` on models, `rwX` on `prompt-cache`) and auto-configure `ProtectHome=read-only` + `ReadWritePaths` drop-ins when paths live under `/home/...`:
+### Installer-managed services
+
+The release installer (`install.sh`) creates directories for the three supported model packs and a separate `prompt-cache` directory. It grants the engine write access to the cache. The download account (`faf-webui`) can write the selected bundle, or all three bundle directories when you install the control panel.
+
+When you choose a custom path, a systemd drop-in binds that host directory to `/models` inside the services. Keep service profiles and the Web UI scan folder rooted at `/models`. Check the effective unit with `systemctl cat faf-server`. If you copy in private files, grant both accounts read access to those files.
+
+### Manually installed packages
+
+Use the bundled `faf-allow` helper for a read-only model library. It grants `rX` on parent directories and models, plus `rwX` for the engine on `prompt-cache`. For paths under `/home`, it configures systemd drop-ins. Applying this helper to an installer-managed tree can reset the Web UI's write ACLs.
 
 ```bash
 sudo faf-allow /path/to/models --cache-dir /path/to/models/prompt-cache
@@ -19,13 +27,7 @@ sudo faf-allow /path/to/models --no-cache
 
 ## 2. Manual read-only model directories
 
-Model weight directories only need read access for both services:
-
-```bash
-sudo chmod -R a+rX /models
-```
-
-Or without changing ownership, using POSIX ACLs:
+For inference and scanning, grant both services read access without changing ownership.
 
 ```bash
 sudo setfacl -R -m u:faf:rX,u:faf-webui:rX /path/to/models
@@ -61,7 +63,7 @@ Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`),
 
 ## 4. Models stored under `/home/<user>`
 
-`faf-webui.service` enables `ProtectHome=yes`. If your models live inside `/home/<user>`, add a drop-in override with `ProtectHome=read-only` to **both** services (`faf-server.service` and `faf-webui.service`) and grant traverse (`+x`) on the home directory:
+`faf-webui.service` enables `ProtectHome=yes`. For manually configured paths under `/home/<user>`, add a drop-in override with `ProtectHome=read-only` to **both** services (`faf-server.service` and `faf-webui.service`) and grant traverse (`+x`) on the home directory. Run the commands below as the user who owns that directory. Use a separate writable disk cache outside the home directory or specify a `ReadWritePaths` exception for the cache in the server unit.
 
 ```bash
 sudo systemctl edit faf-server.service faf-webui.service
@@ -73,18 +75,18 @@ ProtectHome=read-only
 ```
 
 ```bash
-sudo setfacl -m u:faf:x,u:faf-webui:x /home/<user>
+sudo setfacl -m u:faf:x,u:faf-webui:x "$HOME"
 sudo systemctl daemon-reload
 sudo systemctl restart faf-server.service faf-webui.service
 ```
 
 ## 5. Podman / Compose (`compose.yaml`)
 
-Point `FAF_MODELS_DIR` at your whole top-level models directory — you do not need to isolate `.faf` models into a separate folder or mount each model individually:
+Set `FAF_MODELS_DIR` to the host directory containing all your models.
 
 ```bash
 FAF_MODELS_DIR=/path/to/your/models podman compose up -d
 ```
 
-The WebUI scanner ignores non-`.faf` files (including `.gguf`, safetensors, etc.) and only reads the small `.faf` header metadata block, so mounting a mixed directory adds no disk scan overhead. On SELinux hosts (Fedora/RHEL), append `:Z` to the bind mounts in `compose.yaml` if needed.
+The Web UI identifies models by their `.faf` headers and skips unrelated weights such as `.gguf` files. On SELinux hosts, use a shared label (`,z`) for a dedicated models directory mounted by both containers.
 

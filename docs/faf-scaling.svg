@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="200" viewBox="0 0 880 200" role="img" aria-labelledby="title desc">
+  <title id="title">faf</title>
+  <desc id="desc">An abstract rendering of the aggregate throughput curves for Qwen4, Mistral 5 Nano and Qwen 3.8 in the faf 2.3.0 concurrency benchmark.</desc>
+  <defs>
+    <path id="f" d="M0 39H13V30C13 9 27 0 48 0H68V21H54C44 21 41 24 41 33V39H67V60H41V127H13V60H0Z"/>
+    <g id="word" fill-rule="evenodd">
+      <use href="#f"/>
+      <path d="M71 66C73 45 90 36 114 36C140 36 153 47 153 67V106Q153 119 156 127H130Q128 124 128 117Q119 130 99 130C80 130 68 120 68 103C68 84 81 78 105 75L116 73Q127 72 127 65C127 59 122 55 113 55Q99 55 98 66ZM127 85Q124 88 111 90C100 92 95 94 95 102Q95 111 107 111C119 111 127 104 127 93Z"/>
+      <use href="#f" x="160"/>
+    </g>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <rect x="11" y="3" width="2" height="2" fill="#424343"/>
+    </pattern>
+    <pattern id="raster" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="3" height="6" fill="white"/>
+    </pattern>
+    <mask id="bars"><rect x="300" width="580" height="200" fill="url(#raster)"/></mask>
+  </defs>
+  <rect width="880" height="200" fill="#101213"/>
+  <rect x="300" width="580" height="200" fill="url(#dots)"/>
+  <use href="#word" transform="translate(40 34)" fill="#F6F6F3"/>
+  <!-- Aggregate tok/s means, one to sixteen slots. See docs/benchmarks/2.3.0. -->
+  <g mask="url(#bars)">
+    <path fill="#FF5A27" stroke="#101213" stroke-width="4" d="M300,166.8 338.7,146.8 416,130.8 493.3,108.5 570.7,90.1 725.3,52.9 880,19.6V211H298Z"/>
+    <path fill="#929799" stroke="#101213" stroke-width="4" d="M300,186.5 338.7,165.8 416,141.4 493.3,129.9 570.7,128.9 725.3,93.3 880,84.2V211H298Z"/>
+    <path fill="#F7F6F2" stroke="#101213" stroke-width="4" d="M300,192.1 338.7,184.5 416,174.9 493.3,162.6 570.7,156.5 725.3,130.4 880,116.6V211H298Z"/>
+  </g>
+</svg>

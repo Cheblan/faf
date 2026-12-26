@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 368" width="880" height="368" role="img"
+     aria-labelledby="title desc" font-family="Arial, sans-serif" font-size="18" fill="#CAC4D0">
+  <title id="title">faf 2.3.0 aggregate generation throughput on AMD Strix Halo</title>
+  <desc id="desc">From one to sixteen active slots, Qwen4 35B rises from 137 to 395 tokens per second,
+    Mistral 5 Nano from 103 to 282 and Qwen 3.8 Flash Next from 93 to 225.</desc>
+  <rect width="880" height="368" rx="14" fill="#1D1B24"/>
+  <text x="80" y="36" font-weight="bold" fill="#F5EFF7">Aggregate tok/s</text>
+  <text x="852" y="36" text-anchor="end">faf 2.3.0  ·  Ryzen AI Max+ 395</text>
+  <path d="M80 64H560 M80 124H560 M80 184H560 M80 244H560 M80 304H560" stroke="#514C5E"/>
+  <g text-anchor="end">
+    <text x="62" y="70">400</text>
+    <text x="62" y="130">300</text>
+    <text x="62" y="190">200</text>
+    <text x="62" y="250">100</text>
+    <text x="62" y="310">0</text>
+  </g>
+  <g text-anchor="middle">
+    <text x="80" y="340">1</text>
+    <text x="112" y="340">2</text>
+    <text x="176" y="340">4</text>
+    <text x="240" y="340">6</text>
+    <text x="304" y="340">8</text>
+    <text x="432" y="340">12</text>
+    <text x="560" y="340">16</text>
+  </g>
+  <text x="592" y="340">Active slots</text>
+  <!-- benchmarks/2.3.0/*/benchmark_multislot_scaling.json, results[slot].agg_tps.mean -->
+  <g fill="#D0BCFF" stroke="#D0BCFF" stroke-width="3">
+    <polyline points="80,221.6 112,200.7 176,183.8 240,160.4 304,141.0 432,101.8 560,66.7" fill="none" stroke-linejoin="round"/>
+    <g fill="#1D1B24">
+      <circle cx="80" cy="221.6" r="4"/>
+      <circle cx="112" cy="200.7" r="4"/>
+      <circle cx="176" cy="183.8" r="4"/>
+      <circle cx="240" cy="160.4" r="4"/>
+      <circle cx="304" cy="141.0" r="4"/>
+      <circle cx="432" cy="101.8" r="4"/>
+      <circle cx="560" cy="66.7" r="4"/>
+    </g>
+    <g font-size="20" stroke="none">
+      <text x="592" y="73.7">Qwen4 35B</text>
+      <text x="852" y="73.7" text-anchor="end" font-weight="bold">395.5</text>
+    </g>
+  </g>
+  <g fill="#4FD8D8" stroke="#4FD8D8" stroke-width="3">
+    <polyline points="80,242.4 112,220.6 176,195.0 240,182.8 304,181.8 432,144.3 560,134.7" fill="none" stroke-linejoin="round"/>
+    <g fill="#1D1B24">
+      <circle cx="80" cy="242.4" r="4"/>
+      <circle cx="112" cy="220.6" r="4"/>
+      <circle cx="176" cy="195.0" r="4"/>
+      <circle cx="240" cy="182.8" r="4"/>
+      <circle cx="304" cy="181.8" r="4"/>
+      <circle cx="432" cy="144.3" r="4"/>
+      <circle cx="560" cy="134.7" r="4"/>
+    </g>
+    <g font-size="20" stroke="none">
+      <text x="592" y="141.7">Mistral 5 Nano</text>
+      <text x="852" y="141.7" text-anchor="end" font-weight="bold">282.1</text>
+    </g>
+  </g>
+  <g fill="#FFBC70" stroke="#FFBC70" stroke-width="3">
+    <polyline points="80,248.3 112,240.3 176,230.2 240,217.3 304,210.8 432,183.4 560,168.8" fill="none" stroke-linejoin="round"/>
+    <g fill="#1D1B24">
+      <circle cx="80" cy="248.3" r="4"/>
+      <circle cx="112" cy="240.3" r="4"/>
+      <circle cx="176" cy="230.2" r="4"/>
+      <circle cx="240" cy="217.3" r="4"/>
+      <circle cx="304" cy="210.8" r="4"/>
+      <circle cx="432" cy="183.4" r="4"/>
+      <circle cx="560" cy="168.8" r="4"/>
+    </g>
+    <g font-size="20" stroke="none">
+      <text x="592" y="175.8">Qwen 3.8 FN</text>
+      <text x="852" y="175.8" text-anchor="end" font-weight="bold">225.3</text>
+    </g>
+  </g>
+</svg>
