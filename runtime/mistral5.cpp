@@ -390,6 +390,9 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
     const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // = 0 disables; see run_block
     overlap_launches_ = (overlap_env == nullptr || std::strcmp(overlap_env, "0") != 0);
+    const char *replay_env = std::getenv("FAF_M5_BATCH_REPLAY");
+    batch_replay_ = replay_env && std::strcmp(replay_env, "1") == 0;
+    if (batch_replay_) slog(LogLevel::Info, "startup: [mistral5] batched GDP replay (FAF_M5_BATCH_REPLAY=1)");
     const char *prefill_overlap_env = std::getenv("FAF_M5_PREFILL_OVERLAP");  // = 0 disables; see RoutedFork
     if (prefill_overlap_env == nullptr || std::strcmp(prefill_overlap_env, "0") != 0) {
         FAF_HIP_CHECK(hipStreamCreateWithFlags(&routed_stream_, hipStreamNonBlocking), "Mistral5Session routed_stream");
@@ -2073,26 +2076,37 @@ void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
         const Act act = model_.act();
         const int64_t gdp_c = dm.gdp_conv_c(), gdp_o = dm.gdp_o_dim();
         const int64_t in_ts = gdp_c + gdp_o, db_ts = dm.gdp_hv + dm.gdp_hv * dm.gdp_nh;
-        for (size_t g = 0; g < st.gdp.size(); ++g) {
-            GdpFrontShape fs;
-            fs.T = rows;
-            fs.Hk = dm.gdp_hk;
-            fs.Dk = dm.gdp_dk;
-            fs.Hv = dm.gdp_hv;
-            fs.Dv = dm.gdp_dv;
-            fs.nh = dm.gdp_nh;
-            fs.in_ts = in_ts;
-            fs.db_ts = db_ts;
-            const int64_t blk_i = gdp_state_to_block_[g];
-            const Mistral5Model::Block &b = model_.block(blk_i);
-            const auto off = static_cast<size_t>(st.verify_row) * elem_bytes_;
-            gdp_front(verify_gdp_proj_[g].get() + off * in_ts, verify_gdp_db_[g].get() + off * db_ts,
-                      fs, b.gdp_conv1d, st.gdp[g].conv.get(),
-                      st.gdp[g].conv.get(), st.verify_pos0 == 0, b.gdp_A_log, b.gdp_dt_bias, gdp_qkv_.get(),
-                      gdp_beta_.get(), gdp_g_.get(), act, stream_);
-            gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), rows, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv,
-                           dm.gdp_dv, dm.gdp_nh, st.gdp[g].s.get(), st.gdp[g].s.get(), st.verify_pos0 == 0,
-                           gdp_out_.get(), act, stream_);
+        const GdpFrontShape fs{rows, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv, dm.gdp_nh, in_ts, db_ts};
+        const auto off = static_cast<size_t>(st.verify_row) * elem_bytes_;
+        const bool reset = st.verify_pos0 == 0;
+        // QKV, beta and g have the same strip capacity. Each layer uses a private slice until the
+        // state kernel has consumed it. Keeping the next group on this stream makes reuse safe.
+        const size_t group = batch_replay_ && rows < 32 && !st.gdp.empty()
+                                 ? std::min<size_t>(kMaxGdpReplayLayers, gdp_g_.size() / dm.gdp_hv / rows)
+                                 : 1;
+        for (size_t g = 0; g < st.gdp.size();) {
+            if (group > 1) {
+                GdpReplayBatch batch{};
+                const size_t n = std::min(group, st.gdp.size() - g);
+                for (size_t i = 0; i < n; ++i) {
+                    const auto &b = model_.block(gdp_state_to_block_[g + i]);
+                    batch.layers[i] = {verify_gdp_proj_[g + i].get() + off * in_ts,
+                                       verify_gdp_db_[g + i].get() + off * db_ts, b.gdp_conv1d, b.gdp_A_log,
+                                       b.gdp_dt_bias, st.gdp[g + i].conv.get(), st.gdp[g + i].s.get()};
+                }
+                gdp_replay(batch, static_cast<int>(n), fs, reset, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(),
+                           act, stream_);
+                g += n;
+            } else {
+                const auto &b = model_.block(gdp_state_to_block_[g]);
+                gdp_front(verify_gdp_proj_[g].get() + off * in_ts, verify_gdp_db_[g].get() + off * db_ts,
+                          fs, b.gdp_conv1d, st.gdp[g].conv.get(), st.gdp[g].conv.get(), reset, b.gdp_A_log,
+                          b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
+                gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), rows, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv,
+                               dm.gdp_dv, dm.gdp_nh, st.gdp[g].s.get(), st.gdp[g].s.get(), reset,
+                               gdp_out_.get(), act, stream_);
+                ++g;
+            }
         }
         if (kv_q8_) {
             const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());

@@ -414,6 +414,7 @@ private:
     bool kv_q8_ = false;
     kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Fast;
     bool overlap_launches_ = false;  // FAF_M5_OVERLAP=1
+    bool batch_replay_ = false;  // FAF_M5_BATCH_REPLAY=1
     kernels::GdpPrecision gdp_precision_ = kernels::GdpPrecision::HalfU;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     std::vector<int64_t> gdp_state_to_block_;

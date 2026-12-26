@@ -45,14 +45,31 @@ __device__ __forceinline__ void gdp_hh_upd(float4 &sr, const float4 &kv, float b
 
 constexpr int64_t kConvTile = 16;
 
-template <typename T>
+// The normal launch keeps its original argument list. Only replay passes a GdpReplayBatch,
+// giving each layer its own input, convolution history and scratch rows.
+template <typename T, typename... Layers>
 __launch_bounds__(256) __global__
 void gdp_front_fused_kernel(const T *__restrict__ in_proj, int64_t in_ts, const float *__restrict__ conv_w,
                             const T *__restrict__ conv_state_in, T *__restrict__ conv_state_out, bool reset_state,
                             T *__restrict__ qkv_out, int64_t T_len, int64_t C, int64_t cblocks,
                             const T *__restrict__ decay_beta, int64_t db_ts, const float *__restrict__ A_log,
                             const float *__restrict__ dt_bias, float *__restrict__ beta, float *__restrict__ g,
-                            int64_t Hv, int64_t nh) {
+                            int64_t Hv, int64_t nh, Layers... batch) {
+    static_assert(sizeof...(Layers) <= 1);
+    constexpr bool Replay = sizeof...(Layers) == 1;
+    if constexpr (Replay) {
+        const auto &l = (batch.layers[blockIdx.y], ...);
+        const int64_t row = blockIdx.y * T_len;
+        in_proj = static_cast<const T *>(l.proj);
+        decay_beta = static_cast<const T *>(l.db);
+        conv_w = l.conv_w;
+        conv_state_in = conv_state_out = static_cast<T *>(l.conv);
+        A_log = l.A_log;
+        dt_bias = l.dt_bias;
+        qkv_out += row * C;
+        beta += row * Hv * nh;
+        g += row * Hv;
+    }
     const int64_t conv_blocks = cblocks * ((T_len + kConvTile - 1) / kConvTile);
     if (static_cast<int64_t>(blockIdx.x) >= conv_blocks) {
         const int64_t total = T_len * Hv;
@@ -91,7 +108,9 @@ void gdp_front_fused_kernel(const T *__restrict__ in_proj, int64_t in_ts, const 
     }
     const float old0 = x[0], old1 = x[1], old2 = x[2];
 
-    for (int64_t t = t0; t < t1; ++t) {
+    // Q never feeds the recurrence. Its last three raw inputs still belong to the next convolution.
+    const int64_t stop = Replay && c < Hv * 128 ? t0 : t1;
+    for (int64_t t = t0; t < stop; ++t) {
         x[3] = load(in_proj, t * in_ts + c);
         const float y = silu(x[0] * w0 + x[1] * w1 + x[2] * w2 + x[3] * w3);
         store(qkv_out, t * C + c, y);
@@ -207,12 +226,21 @@ void gdp_front_from_ht4_kernel(const float *__restrict__ y_rot, const float *__r
 
 // PerToken Householder-3 GDP recurrence:
 // Grid: (Hv, Dv / 2), Block: 32 (1 Wave32). Each lane holds 4 rows of Dk=128 across 2 columns of Dv.
-template <typename T>
+template <typename T, typename... Layers>
 __launch_bounds__(32) FAF_CUMODE __global__
 void gdp_per_token_kernel(const T *__restrict__ qkv, int64_t C, const float *__restrict__ beta,
                           const float *__restrict__ g, int64_t T_len, int64_t Hk, int64_t Dk, int64_t Hv, int64_t Dv,
                           int64_t nh, const float *__restrict__ state_in, float *__restrict__ state_out,
-                          bool reset_state, T *__restrict__ out) {
+                          bool reset_state, T *__restrict__ out, Layers... batch) {
+    static_assert(sizeof...(Layers) <= 1);
+    constexpr bool Replay = sizeof...(Layers) == 1;
+    if constexpr (Replay) {
+        const int64_t row = blockIdx.z * T_len;
+        qkv += row * C;
+        beta += row * Hv * nh;
+        g += row * Hv;
+        state_in = state_out = (batch.layers[blockIdx.z].state, ...);
+    }
     const int lane = threadIdx.x & 31;
     const int64_t h = static_cast<int64_t>(blockIdx.x);
     const int64_t v0 = static_cast<int64_t>(blockIdx.y) * 2;
@@ -286,6 +314,7 @@ void gdp_per_token_kernel(const T *__restrict__ qkv, int64_t C, const float *__r
             }
         }
 
+        if constexpr (Replay) continue;
         const int64_t qb = q_off + h * Dk + d0;
         float qv[4];
         float qsq = 0.0f;
@@ -1372,6 +1401,30 @@ void gdp_front(const void *in_proj, const void *decay_beta, const GdpFrontShape 
                            static_cast<const float *>(decay_beta), s.db_ts, A_log, dt_bias, beta, g, s.Hv, s.nh);
     }
     FAF_HIP_CHECK(hipGetLastError(), "gdp launch");
+}
+
+void gdp_replay(const GdpReplayBatch &batch, int n_layers, const GdpFrontShape &s, bool reset_state,
+                void *qkv, float *beta, float *g, Act act, hipStream_t stream) {
+    FAF_CHECK(n_layers >= 1 && n_layers <= kMaxGdpReplayLayers && s.T > 0 && s.T < 32,
+              "gdp_replay: invalid layer or token count");
+    FAF_CHECK(s.Hk > 0 && s.Hk == s.Hv && s.Dk == 128 && s.Dv == 64 && s.nh == 3,
+              "gdp_replay: expected Hk=Hv, Dk=128, Dv=64, nh=3");
+    FAF_CHECK(s.in_ts >= s.channels() && s.db_ts >= s.Hv * (1 + s.nh), "gdp_replay: invalid input stride");
+    const int64_t C = s.channels(), cblocks = (C + 255) / 256;
+    const int64_t blocks = cblocks * ((s.T + kConvTile - 1) / kConvTile) + (s.T * s.Hv + 255) / 256;
+    const dim3 front(static_cast<unsigned>(blocks), static_cast<unsigned>(n_layers));
+    const dim3 state(static_cast<unsigned>(s.Hv), static_cast<unsigned>(s.Dv / 2), static_cast<unsigned>(n_layers));
+    auto launch = [&]<typename T>(T *scratch) {
+        hipLaunchKernelGGL((gdp_front_fused_kernel<T, GdpReplayBatch>), front, dim3(256), 0, stream,
+                           nullptr, s.in_ts, nullptr, nullptr, nullptr, reset_state, scratch, s.T, C, cblocks, nullptr,
+                           s.db_ts, nullptr, nullptr, beta, g, s.Hv, s.nh, batch);
+        FAF_HIP_CHECK(hipGetLastError(), "gdp_replay front");
+        hipLaunchKernelGGL((gdp_per_token_kernel<T, GdpReplayBatch>), state, dim3(32), 0, stream, scratch, C, beta,
+                           g, s.T, s.Hk, s.Dk, s.Hv, s.Dv, s.nh, nullptr, nullptr, reset_state, nullptr, batch);
+        FAF_HIP_CHECK(hipGetLastError(), "gdp_replay state");
+    };
+    if (act == Act::BF16) launch(static_cast<uint16_t *>(qkv));
+    else launch(static_cast<float *>(qkv));
 }
 
 void gdp_front_from_ht4(const float *y_rot, const float *sv, void *z_out, const void *decay_beta,

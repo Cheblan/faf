@@ -1,6 +1,7 @@
 // FAF_M5_OVERLAP=1 must not change a byte: a small random Mistral 5 (no real weights needed) runs the same decode and
 // verify forwards with the overlap off and on, and every logit and the whole exported state are compared.
-//   test_mistral5_overlap [--production] [--hash]
+//   test_mistral5_overlap [--production] [--hash] [--replay]
+// --replay: hold overlap fixed and compare serial and batched GDP replay after partial verifies.
 // --production: production widths with 16 experts (~0.4 GB file). --hash: overlap off only, print one digest per step
 // (to compare with another build).
 
@@ -144,9 +145,9 @@ void keep(std::vector<Record> &out, std::string what, const std::vector<T> &v) {
     out.push_back(std::move(r));
 }
 
-std::vector<Record> run(const Mistral5Model &model, const std::string &tag, int slots, bool kv_q8, bool overlap,
+std::vector<Record> run(const Mistral5Model &model, const std::string &tag, int slots, bool kv_q8, bool replay, bool on,
                         const std::vector<int> &row_counts) {
-    setenv("FAF_M5_OVERLAP", overlap ? "1" : "0", 1);  // read when the session is made
+    setenv(replay ? "FAF_M5_BATCH_REPLAY" : "FAF_M5_OVERLAP", on ? "1" : "0", 1);
     Mistral5Session sess(model, /*capacity=*/512, /*max_chunk=*/256, slots, /*use_mtp=*/false, /*pool_capacity=*/0, kv_q8);
     const int64_t vocab = model.dims().vocab;
     std::mt19937 rng(7);
@@ -156,8 +157,10 @@ std::vector<Record> run(const Mistral5Model &model, const std::string &tag, int 
         return v;
     };
     std::vector<Record> out;
-    for (int s = 0; s < slots; ++s) keep(out, tag + "prefill", sess.forward(ids(40 + 25 * s), 1, s));
-    keep(out, tag + "prefill of 9 rows", sess.forward(ids(9), 1, 0));  // a short chunk, not overlapped
+    if (!replay) {
+        for (int s = 0; s < slots; ++s) keep(out, tag + "prefill", sess.forward(ids(40 + 25 * s), 1, s));
+        keep(out, tag + "prefill of 9 rows", sess.forward(ids(9), 1, 0));  // a short chunk, not overlapped
+    }
     for (int rows : row_counts) {
         const int n = std::min(rows, slots);  // slots that take part
         const std::string step = tag + "pos=" + std::to_string(sess.pos(0)) + " rows=" + std::to_string(rows) + " ";
@@ -170,7 +173,8 @@ std::vector<Record> run(const Mistral5Model &model, const std::string &tag, int 
             std::vector<Mistral5Session::KeepRun> kept;
             for (int s = 0; s < n; ++s) {
                 runs.push_back({s, tok[(size_t)s]});
-                kept.push_back({s, std::max<int64_t>(1, (int64_t)tok[(size_t)s].size() - s), false});  // partial too
+                const int rejected = replay && slots == 1 ? 1 : s;
+                kept.push_back({s, std::max<int64_t>(1, (int64_t)tok[(size_t)s].size() - rejected), false});
             }
             keep(out, step + "logits", sess.forward_batch_verify(runs));
             sess.keep_verify_batch(kept);
@@ -196,16 +200,18 @@ std::vector<Record> run(const Mistral5Model &model, const std::string &tag, int 
 int main(int argc, char **argv) {
     std::string path;
     try {
-        bool production = false;
+        bool production = false, replay = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--production") production = true;
             else if (a == "--hash") print_digests = true;
-            else FAF_FAIL("usage: test_mistral5_overlap [--production] [--hash]");
+            else if (a == "--replay") replay = true;
+            else FAF_FAIL("usage: test_mistral5_overlap [--production] [--hash] [--replay]");
         }
         Shape shape;
         if (production) shape = {3072, 12288, 4096, 768, 16, 24, 1024, 2048};
-        const std::vector<int> rows = production ? std::vector<int>{1, 2} : std::vector<int>{1, 2, 8, 16, 1};
+        std::vector<int> rows = production ? std::vector<int>{1, 2} : std::vector<int>{1, 2, 8, 16, 1};
+        if (replay) rows = production ? std::vector<int>{2, 1} : std::vector<int>{8, 2, 16, 17, 18, 32, 1};
         struct Config {
             bool q8_body, kv_q8;
             int slots;
@@ -220,7 +226,7 @@ int main(int argc, char **argv) {
             const Mistral5Model model(path, kernels::Act::BF16, /*allow_truncated=*/true);
             const std::string tag = std::string(c.q8_body ? "Q8" : "HT4") + (c.kv_q8 ? " kv8" : " bf16") +
                                     " slots=" + std::to_string(c.slots) + " ";
-            const auto off = run(model, tag, c.slots, c.kv_q8, false, rows);
+            const auto off = run(model, tag, c.slots, c.kv_q8, replay, false, rows);
             for (const Record &r : off)
                 if (r.what.find("logits") != std::string::npos)
                     for (size_t i = 0; i + 4 <= r.bytes.size(); i += 4) {
@@ -229,7 +235,7 @@ int main(int argc, char **argv) {
                         FAF_CHECK(std::isfinite(x), r.what, ": logit ", i / 4, " is not finite");
                     }
             if (!print_digests) {
-                const auto on = run(model, tag, c.slots, c.kv_q8, true, rows);
+                const auto on = run(model, tag, c.slots, c.kv_q8, replay, true, rows);
                 FAF_CHECK(on.size() == off.size(), "different number of steps");
                 for (size_t i = 0; i < off.size(); ++i, ++compared) {
                     bytes += off[i].bytes.size();
@@ -241,8 +247,8 @@ int main(int argc, char **argv) {
             std::filesystem::remove(path);
         }
         if (print_digests) return 0;
-        std::printf("[%s] overlap off vs on: %zu outputs, %zu bytes, %zu differ\n", bad ? "FAIL" : "PASS", compared, bytes,
-                    bad);
+        std::printf("[%s] %s off vs on: %zu outputs, %zu bytes, %zu differ\n", bad ? "FAIL" : "PASS",
+                    replay ? "batch replay" : "overlap", compared, bytes, bad);
         return bad != 0;
     } catch (const std::exception &e) {
         if (!path.empty()) std::filesystem::remove(path);
