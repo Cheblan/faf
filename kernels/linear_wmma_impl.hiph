@@ -882,7 +882,7 @@ inline void launch_expand_w_f16(const View &w, uint16_t *out_f16, int64_t n0, in
 // 4-wave (2x2), 4x4 tile per wave -> BM=128, BN=128 pure FP16xFP16 WMMA, 0 LDS in main K loop.
 // SW_MODE: 0 = linear, 1 = column swizzle (wide N), 2 = row swizzle (tall K / narrow N).
 template <typename TY, int SW_MODE, int SW_COLS, bool FullM, bool Relu2Pack = false>
-__global__ void __launch_bounds__(128, 1)
+__global__ void __launch_bounds__(128, 2)
     linear_wmma_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__restrict__ wb,
                                 TY *__restrict__ y, int64_t M, int64_t R_pad, int64_t N_full,
                                 int64_t n0_strip, int64_t Ns, int64_t K, float clamp_scale = 0.0f) {
@@ -1295,7 +1295,7 @@ __global__ void __launch_bounds__(kWmmaThreads)
 // Fast 4-wave (2x2), 4x4 reg pure FP16 WMMA with fused GDN conv4 + SiLU + halo epilogue.
 // Uses a 64x128 half-tile LDS buffer + 3x128 mid_halo (17,152 B total -> full 3 WGs/CU occupancy).
 template <int SW_MODE, int SW_COLS, bool FullM>
-__global__ void __launch_bounds__(128, 1)
+__global__ void __launch_bounds__(128, 2)
     linear_wmma_half_4x4_gdn_prep_kernel(const uint16_t *__restrict__ xp, const uint16_t *__restrict__ wb,
                                          const float *__restrict__ conv_w,
                                          uint16_t *__restrict__ qkv_out, uint16_t *__restrict__ gp_out,

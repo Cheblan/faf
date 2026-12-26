@@ -536,7 +536,20 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     moe_lat_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_lat");
     const int64_t exp_h_ld = (dm.exp_hidden % 2048 == 0) ? (dm.exp_hidden + 64) : dm.exp_hidden;
     moe_h_ = alloc_act(max_chunk_ * dm.top_k * exp_h_ld, "moe_h");
-    moe_partial_ = DeviceBuffer<float>(static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent), "moe_partial");
+    bool all_w2_col_major = true;
+    for (int64_t bi = 0; bi < dm.n_blocks; ++bi) {
+        if (dm.blocks[static_cast<size_t>(bi)].ffn != 'E') continue;
+        if (model_.block(bi).experts_w2.layout != WeightLayout::ColMajor) {
+            all_w2_col_major = false;
+            break;
+        }
+    }
+    const size_t moe_partial_floats =
+        (all_w2_col_major && model_.act() == Act::BF16 && (dm.exp_latent % 8) == 0)
+            ? std::max<size_t>(static_cast<size_t>(std::min<int64_t>(max_chunk_, kMaxVerifyRows) * dm.top_k * dm.exp_latent),
+                               (static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent) + 1) / 2)
+            : static_cast<size_t>(max_chunk_ * dm.top_k * dm.exp_latent);
+    moe_partial_ = DeviceBuffer<float>(moe_partial_floats, "moe_partial");
     moe_e_acc_ = alloc_act(max_chunk_ * dm.exp_latent, "moe_e_acc");
     const size_t moe_ws_bytes = std::max<size_t>(
         64, std::max(moe_route_workspace_bytes(max_chunk_, dm.top_k, dm.experts),

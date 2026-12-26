@@ -1079,7 +1079,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.api_key = settings.text("api-key");
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
-    const int64_t chunk = settings.integer("chunk");
+    const int64_t chunk = (settings.setting("chunk").source == "default") ? 16384 : settings.integer("chunk");
     const int64_t chunk_shared = settings.integer("chunk-shared");
     const int64_t total_slots = settings.integer("total-slots");
     if (total_capacity > 0) {
