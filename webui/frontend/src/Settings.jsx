@@ -28,7 +28,7 @@ import { createPortal } from 'react-dom';
 import { mono } from './theme.jsx';
 import { PermissionsAlert, PermissionsDialog } from './PermissionsHelp.jsx';
 import { Empty, Info, SearchField, srOnly } from './ui.jsx';
-import { api, count, missingFiles, profileUrl } from './util.js';
+import { api, count, profileProblem, profileUrl } from './util.js';
 
 const isNumber = (option) => option.kind === 'int' || option.kind === 'number';
 const range = (option) => option.lo != null && option.hi != null && `${count(option.lo)} – ${count(option.hi)}`;
@@ -704,7 +704,9 @@ const HIDDEN_BY_ARCH = {
   qwen4moe: new Set(['gdp-precision']),
 };
 
-function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
+function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
+  const startProblem = profileProblem(profile, engine);
+  const pathIssues = profile.path_issues;
   const [doc, setDoc] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [view, setView] = useState('form');
@@ -835,6 +837,8 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
     );
   }
 
+  // Reserve the same space in raw mode so the editor switch stays put when the toolbar wraps.
+  const searchFlex = { xs: '1 1 100%', sm: '1 1 9rem', md: '1 1 11rem' };
   const needle = query.trim().toLowerCase();
   const activeWeights = 'weights' in changes ? changes.weights : doc.values.weights;
   const activeArch = (activeWeights && paths?.weights_arch?.[activeWeights]) || '';
@@ -886,11 +890,34 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
         createPortal(
           <>
             {mode === 'form' ? (
-              <SearchField label="Search options" value={query} onChange={setQuery} sx={{ flex: { xs: '1 1 100%', sm: '1 1 14rem' }, order: { xs: 1, sm: 0 } }} />
+              <SearchField
+                label="Search options"
+                value={query}
+                onChange={setQuery}
+                sx={{
+                  flex: searchFlex,
+                  minWidth: 0,
+                  order: { xs: 1, sm: 0 },
+                  '@media (min-width: 600px) and (max-width: 679px)': {
+                    pl: 1, fontSize: '0.875rem', '& > svg': { mr: 0.5 },
+                  },
+                }}
+              />
             ) : (
-              <Box sx={{ flex: '1 1 0', display: { xs: 'none', sm: 'block' } }} />
+              <Box sx={{ flex: searchFlex, display: { xs: 'none', sm: 'block' } }} />
             )}
-            <ToggleButtonGroup exclusive value={mode} onChange={(_, next) => switchMode(next)} aria-label="Editor">
+            <ToggleButtonGroup
+              disabled={saving || switchingRam}
+              exclusive
+              value={mode}
+              onChange={(_, next) => switchMode(next)}
+              aria-label="Editor"
+              sx={{
+                display: 'inline-grid',
+                gridTemplateColumns: 'repeat(2, 1fr)',
+                '& .MuiToggleButton-root': { px: { xs: 'clamp(7px, 10vw - 25px, 16px)', sm: 1, md: 2 }, height: 48, whiteSpace: 'nowrap' },
+              }}
+            >
               <ToggleButton value="form">Form</ToggleButton>
               <ToggleButton value="raw">Raw text</ToggleButton>
             </ToggleButtonGroup>
@@ -1022,8 +1049,8 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
               {/* Narrow enough that Discard and Save stay on this row on a phone. */}
               <Typography variant="subtitle2" sx={{ flex: '1 1 7rem', px: 1 }}>
                 {offerRestart
-                  ? missing.length
-                    ? `Saved. ${missingFiles(missing)}`
+                  ? startProblem
+                    ? `Saved. ${startProblem}`
                     : 'Saved. Restart to apply.'
                   : mode === 'raw'
                     ? 'Unsaved changes'
@@ -1037,7 +1064,7 @@ function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, to
                   <Button
                     variant="contained"
                     startIcon={<RestartAltRounded />}
-                    disabled={offline || missing.length > 0}
+                    disabled={offline || Boolean(startProblem)}
                     onClick={() => {
                       setSavedSince(undefined);
                       onAction('restart');
@@ -1111,7 +1138,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
       <Typography id="settings-heading" component="h2" sx={srOnly}>
         Settings
       </Typography>
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5, mb: 1.5 }}>
+      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: { xs: 1, sm: 1.5 }, mb: 1.5 }}>
         {current && (
           <TextField
             select
@@ -1120,7 +1147,12 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             onChange={(e) => onSelect(e.target.value)}
             // The closed field shows the name alone; the menu marks active and unsaved.
             slotProps={{ select: { renderValue: (name) => name } }}
-            sx={{ flex: { xs: '1 1 0', md: '0 0 248px' }, minWidth: 0, '& .MuiOutlinedInput-root': { height: 48, borderRadius: '12px' } }}
+            sx={{
+              flex: { xs: '1 1 9rem', sm: '1 1 10rem', md: '0 0 248px' },
+              minWidth: 0,
+              '& .MuiOutlinedInput-root': { minHeight: 48, borderRadius: '12px' },
+              '& .MuiSelect-select': { pl: 1.5, whiteSpace: 'normal', overflowWrap: 'anywhere' },
+            }}
           >
             {names.map((n) => (
               <MenuItem key={n} value={n}>
@@ -1132,7 +1164,16 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
           </TextField>
         )}
         <Box ref={setToolbar} sx={{ display: 'contents' }} />
-        <Box sx={{ display: 'flex', gap: 1, ml: { md: 'auto' } }}>
+        <Box
+          sx={{
+            display: 'flex', flexWrap: 'wrap', gap: 1, ml: { lg: 'auto' }, width: { xs: '100%', lg: 'auto' },
+            '& .MuiButton-root': {
+              minHeight: { xs: 44, md: 48 }, height: 'auto', py: 0.75, borderRadius: '10px',
+              flex: { xs: '1 0 86px', lg: 'none' }, px: { xs: 0.75, md: 1.75 }, whiteSpace: 'normal',
+            },
+            '@media (max-width: 699px)': { '& .MuiButton-startIcon': { display: 'none' } },
+          }}
+        >
           <Button
             size="small"
             variant="outlined"
@@ -1178,8 +1219,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             {...rest}
             name={name}
             visible={active && name === current}
-            missing={data.profiles.find((p) => p.name === name).missing}
-            pathIssues={data.profiles.find((p) => p.name === name).path_issues}
+            profile={data.profiles.find((p) => p.name === name)}
             env={data.env}
             onOpenPermissions={() => setPermsOpen(true)}
             toolbar={toolbar}

@@ -20,6 +20,7 @@ import { useColorScheme } from '@mui/material/styles';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useEffect, useRef, useState } from 'react';
+import { useDownloads } from './Downloads.jsx';
 import EngineSummary from './EngineSummary.jsx';
 import Logs from './Logs.jsx';
 import Models from './Models.jsx';
@@ -39,15 +40,17 @@ const PAGES = [
 
 const readPage = () => PAGES.find(([id]) => id === location.hash.slice(1))?.[0] ?? 'models';
 
-function Destinations({ page }) {
+function Destinations({ page, downloads }) {
   return PAGES.map(([id, label, Icon, ActiveIcon]) => {
     const selected = id === page;
+    const progress = id === 'models' && downloads.running;
     return (
       <ButtonBase
         key={id}
         component="a"
         href={`#${id}`}
         aria-current={selected ? 'page' : undefined}
+        aria-description={progress ? `${downloads.phase} ${downloads.percent}%` : undefined}
         sx={{
           flex: { xs: 1, sm: 'none' },
           flexDirection: 'column',
@@ -88,6 +91,19 @@ function Destinations({ page }) {
           }}
         >
           {selected ? <ActiveIcon /> : <Icon />}
+          {progress && (
+            <Box
+              component="span"
+              aria-hidden
+              sx={{
+                position: 'absolute', top: -4, right: -5, px: 0.75, borderRadius: '10px',
+                typography: 'caption', fontWeight: 700, fontVariantNumeric: 'tabular-nums',
+                bgcolor: 'md.primary', color: 'md.onPrimary',
+              }}
+            >
+              {downloads.percent}%
+            </Box>
+          )}
         </Box>
         {label}
       </ButtonBase>
@@ -184,6 +200,7 @@ export default function App() {
     }
   }
   usePoll(refresh, status === 'starting' || status === 'stopping' ? 1000 : 2000);
+  const downloads = useDownloads({ data, disabled: offline || !data, active: page === 'models', refresh, notify });
 
   usePoll(
     async () => {
@@ -270,7 +287,7 @@ export default function App() {
           faf
         </Typography>
         <Box component="nav" aria-label="Main" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, width: '100%', mt: 3, mb: 'auto' }}>
-          <Destinations page={page} />
+          <Destinations page={page} downloads={downloads} />
         </Box>
         <Tooltip title="Repeat setup">
           <IconButton aria-label="Repeat setup" onClick={() => openSetup(0)} sx={{ color: 'md.onSurfaceVariant', mb: 0.5 }}>
@@ -313,10 +330,14 @@ export default function App() {
                 page={page}
                 onAction={act}
                 onLogs={() => go('logs')}
+                downloadFor={downloads.forProfile}
+                suggestedProfile={downloads.suggested}
               />
               {page === 'models' && (
                 <Models
                   data={data}
+                  downloads={downloads}
+                  scanDirs={webuiConfig?.scan_dirs}
                   offline={Boolean(offline)}
                   pending={pending}
                   ask={setQuestion}
@@ -365,7 +386,7 @@ export default function App() {
           pb: 'calc(4px + env(safe-area-inset-bottom))',
         }}
       >
-        <Destinations page={page} />
+        <Destinations page={page} downloads={downloads} />
       </Box>
 
       <ConfirmDialog request={question} onClose={() => setQuestion(null)} />
@@ -377,6 +398,7 @@ export default function App() {
         profiles={data?.profiles ?? []}
         engine={data?.engine}
         onClose={() => setSetupState((s) => ({ ...s, open: false }))}
+        onChooseModel={() => downloads.show(undefined, true)}
         onSaved={handleConfigSaved}
         notify={notify}
       />

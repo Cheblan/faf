@@ -202,17 +202,17 @@ type supervisor struct {
 
 	opMu sync.Mutex // serializes start/stop/restart transitions
 
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	done        chan struct{}
-	stopping    bool
-	status      string
-	exitCode    int
-	oomKilled   bool
-	errMsg      string
-	startedAt   string
-	stdoutPipe  io.ReadCloser
-	stderrPipe  io.ReadCloser
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	done       chan struct{}
+	stopping   bool
+	status     string
+	exitCode   int
+	oomKilled  bool
+	errMsg     string
+	startedAt  string
+	stdoutPipe io.ReadCloser
+	stderrPipe io.ReadCloser
 }
 
 func newSupervisor(server, config, fallback string, extraArgs []string, stopTimeout time.Duration, logLines int) *supervisor {
@@ -239,6 +239,33 @@ func (s *supervisor) resolveConfig() (string, error) {
 	return "", fmt.Errorf("config not found (%s)", s.config)
 }
 
+// A fresh install can have a profile before its weights arrive. Keep the
+// control socket available and leave explicit starts and overrides to faf-server.
+func (s *supervisor) checkAutostart() error {
+	cfg, err := s.resolveConfig()
+	if err != nil || len(s.extraArgs) != 0 {
+		return err
+	}
+	file, err := os.Open(cfg)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	lines := bufio.NewScanner(file)
+	for lines.Scan() {
+		code, _, _ := strings.Cut(lines.Text(), "#")
+		key, value, _ := strings.Cut(code, "=")
+		path := strings.TrimSpace(value)
+		if strings.TrimSpace(key) == "weights" && filepath.IsAbs(path) {
+			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			break
+		}
+	}
+	return nil
+}
+
 func (s *supervisor) snapshot() statusPayload {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -252,15 +279,34 @@ func (s *supervisor) snapshot() statusPayload {
 	}
 }
 
-func (s *supervisor) pump(rc io.ReadCloser, dst *os.File, wg *sync.WaitGroup) {
-	defer wg.Done()
+func (s *supervisor) pump(rc io.ReadCloser, dst *os.File) string {
+	var last string
 	sc := bufio.NewScanner(rc)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := sc.Text()
 		s.logs.append(line)
 		_, _ = fmt.Fprintln(dst, line)
+		if line != "" {
+			last = line
+		}
 	}
+	return last
+}
+
+// Match only this child's final output. Never copy raw log lines into status.
+func exitMessage(code int, lines ...string) string {
+	for _, line := range lines {
+		switch {
+		case strings.Contains(line, "hipErrorNoDevice"):
+			return "ROCm found no GPU. Check /dev/kfd, the render device and the engine user's permissions."
+		case strings.Contains(line, "libamdhip64.so.7: cannot open shared object file"):
+			return "HIP 7 is missing. Install the ROCm runtime and check ldd -r /usr/bin/faf-server."
+		case strings.Contains(line, "GLIBC_") && strings.Contains(line, "not found"):
+			return "The installed glibc is too old for this package. Use a compatible build or the container."
+		}
+	}
+	return fmt.Sprintf("exit status %d", code)
 }
 
 func (s *supervisor) start() (bool, error) {
@@ -279,98 +325,8 @@ func (s *supervisor) start() (bool, error) {
 		return false, err
 	}
 
-	args := make([]string, 0, 2+len(s.extraArgs))
-	args = append(args, "--config", cfg)
-	args = append(args, s.extraArgs...)
-	cmd := exec.Command(s.server, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return false, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return false, err
-	}
-	if err := cmd.Start(); err != nil {
-		return false, err
-	}
-
-	done := make(chan struct{})
-	var pumpWG sync.WaitGroup
-	pumpWG.Add(2)
-	go s.pump(stdout, os.Stdout, &pumpWG)
-	go s.pump(stderr, os.Stderr, &pumpWG)
-
-	s.mu.Lock()
-	s.cmd = cmd
-	s.done = done
-	s.stopping = false
-	s.status = "running"
-	s.exitCode = 0
-	s.oomKilled = false
-	s.errMsg = ""
-	s.startedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	s.stdoutPipe = stdout
-	s.stderrPipe = stderr
-	s.mu.Unlock()
-
-	go func() {
-		pumpWG.Wait()
-		waitErr := cmd.Wait()
-
-		s.mu.Lock()
-		wasStopping := s.stopping
-		code := 0
-		oom := false
-		errStr := ""
-		if waitErr != nil {
-			var exitErr *exec.ExitError
-			if errors.As(waitErr, &exitErr) {
-				if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-					sig := ws.Signal()
-					code = 128 + int(sig)
-					if sig == syscall.SIGKILL && !wasStopping {
-						oom = true
-						errStr = "killed by SIGKILL"
-					} else if !wasStopping {
-						errStr = "signal: " + sig.String()
-					}
-				} else {
-					code = exitErr.ExitCode()
-					if !wasStopping {
-						errStr = fmt.Sprintf("exit status %d", code)
-					}
-				}
-			} else if !wasStopping {
-				code = 1
-				errStr = waitErr.Error()
-			}
-		}
-		if wasStopping {
-			s.status = "stopped"
-			s.exitCode = 0
-			s.oomKilled = false
-			s.errMsg = ""
-		} else if code != 0 {
-			s.status = "exited"
-			s.exitCode = code
-			s.oomKilled = oom
-			s.errMsg = errStr
-		} else {
-			s.status = "stopped"
-			s.exitCode = 0
-			s.oomKilled = false
-			s.errMsg = ""
-		}
-		s.cmd = nil
-		s.stopping = false
-		close(done)
-		s.mu.Unlock()
-	}()
-
-	return true, nil
+	err = s.startWithConfigLocked(cfg)
+	return err == nil, err
 }
 
 func (s *supervisor) stop() (bool, error) {
@@ -445,9 +401,9 @@ func (s *supervisor) startWithConfigLocked(cfg string) error {
 	}
 	done := make(chan struct{})
 	var pumpWG sync.WaitGroup
-	pumpWG.Add(2)
-	go s.pump(stdout, os.Stdout, &pumpWG)
-	go s.pump(stderr, os.Stderr, &pumpWG)
+	var lastOut, lastErr string
+	pumpWG.Go(func() { lastOut = s.pump(stdout, os.Stdout) })
+	pumpWG.Go(func() { lastErr = s.pump(stderr, os.Stderr) })
 	s.mu.Lock()
 	s.cmd = cmd
 	s.done = done
@@ -483,7 +439,7 @@ func (s *supervisor) startWithConfigLocked(cfg string) error {
 				} else {
 					code = exitErr.ExitCode()
 					if !wasStopping {
-						errStr = fmt.Sprintf("exit status %d", code)
+						errStr = exitMessage(code, lastErr, lastOut)
 					}
 				}
 			} else if !wasStopping {
@@ -592,7 +548,7 @@ func main() {
 	fallback := flag.String("fallback-config", "", "optional fallback config path if --config is absent")
 	socket := flag.String("socket", "/run/faf/control.sock", "control UNIX socket path")
 	socketMode := flag.String("socket-mode", "0660", "octal permissions for control socket")
-	autostart := flag.Bool("autostart", true, "start engine automatically on boot if config exists")
+	autostart := flag.Bool("autostart", true, "start the engine on boot if its config and weights are present")
 	stopTimeout := flag.Duration("stop-timeout", 90*time.Second, "SIGTERM grace period before SIGKILL")
 	logLines := flag.Int("log-lines", 4000, "retained log lines for /v1/logs")
 	flag.Parse()
@@ -619,7 +575,7 @@ func main() {
 
 	sup := newSupervisor(*server, *config, *fallback, flag.Args(), *stopTimeout, *logLines)
 	if *autostart {
-		if _, err := sup.resolveConfig(); err == nil {
+		if err := sup.checkAutostart(); err == nil {
 			if _, err := sup.start(); err != nil {
 				log.Printf("autostart failed: %v", err)
 			}

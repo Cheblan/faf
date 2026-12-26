@@ -45,10 +45,14 @@ services:
       - --engine-host=faf
       - --profiles=/profiles
       - --models-dir=/models
+      - --checker=/usr/libexec/faf/cfgcheck
+      - --static=/usr/share/faf-webui/static
+      - --docs=/usr/share/faf/CONFIGURATION.md
+      - --seed=/etc/faf
     ports:
       - "127.0.0.1:5380:5380"
     volumes:
-      - ${FAF_MODELS_DIR:-/models}:/models:ro
+      - ${FAF_MODELS_DIR:-/models}:/models:${FAF_WEBUI_MODELS_MODE:-rw}
       - faf-profiles:/profiles
       - faf-run:/run/faf
 
