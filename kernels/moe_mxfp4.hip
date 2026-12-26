@@ -835,7 +835,7 @@ inline void launch_mxfp4_combine_reduce_t(const PartialT *partial, const int32_t
                                           float norm_eps, hipStream_t stream, uint16_t *y_packed_f16 = nullptr) {
     if (norm_w != nullptr && K_out <= 2048) {
         if constexpr (sizeof(T) == 2) {
-            if (y_packed_f16 == nullptr && M <= 64 && A == 10 && K_out == 768) {
+            if (y_packed_f16 == nullptr && A == 10 && K_out == 768) {
                 hipLaunchKernelGGL((mxfp4_combine_reduce_rmsnorm_kernel<T, true, PartialT>),
                                    dim3(static_cast<unsigned>(M)), dim3(256), 0, stream, partial, ids, coef, E, M, A,
                                    K_out, norm_w, norm_eps, y, nullptr, 0);
