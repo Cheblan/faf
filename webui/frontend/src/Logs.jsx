@@ -131,9 +131,11 @@ export default function Logs({ lines, error }) {
             value=""
             onChange={(e) => jumpToStartup(e.target.value)}
             sx={{
-              width: { xs: 160, sm: 210 },
-              '& .MuiOutlinedInput-root': { height: 48, borderRadius: '12px' },
-              '& .MuiSelect-select': { pl: { xs: 1, sm: 1.75 }, fontSize: { xs: '0.8125rem', sm: '0.875rem' } },
+              flex: { xs: '1 1 10rem', sm: '0 1 13rem' }, maxWidth: '100%',
+              '& .MuiOutlinedInput-root': { minHeight: 48, borderRadius: '12px' },
+              '& .MuiSelect-select': {
+                pl: { xs: 1, sm: 1.75 }, fontSize: { xs: '0.8125rem', sm: '0.875rem' }, whiteSpace: 'normal',
+              },
             }}
             slotProps={{
               select: {

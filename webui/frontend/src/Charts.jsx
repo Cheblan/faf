@@ -535,7 +535,7 @@ function Picker({ state, available }) {
       noOptionsText="No metrics"
       renderInput={(params) => <TextField {...params} label="Add chart" />}
       slotProps={{ popper: { sx: { minWidth: 'min(360px, 100vw - 24px)', overflowWrap: 'anywhere' } } }}
-      sx={{ minWidth: 0, '& .MuiOutlinedInput-root': { height: 40, borderRadius: '12px' } }}
+      sx={{ minWidth: 0, '& .MuiOutlinedInput-root': { minHeight: 40, borderRadius: '12px' } }}
     />
   );
 }
@@ -586,13 +586,17 @@ export default function Charts({ state, available, active }) {
       <Box
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', md: 'auto minmax(0, 1fr)', lg: 'auto auto minmax(0, 1fr)' },
+          gridTemplateColumns: {
+            xs: 'repeat(auto-fit, minmax(max(40%, 9rem), 1fr))',
+            md: 'auto minmax(0, 1fr)',
+            lg: 'auto auto minmax(0, 1fr)',
+          },
           alignItems: 'center',
           gap: { xs: 1, sm: 1.5, lg: 2 },
           mb: 1.5,
         }}
       >
-        <Box sx={{ gridColumn: { xs: '1 / -1', lg: 'auto' }, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2 }}>
+        <Box sx={{ gridColumn: { xs: '1 / -1', lg: 'auto' }, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
           <Typography id="charts-heading" variant="h6" component="h3" sx={{ px: 0.5 }}>
             Charts
           </Typography>
@@ -610,7 +614,7 @@ export default function Charts({ state, available, active }) {
             value={preset}
             onChange={(e) => setPreset(e.target.value)}
             inputProps={{ 'aria-label': 'Chart presets' }}
-            sx={{ height: 40, borderRadius: '12px' }}
+            sx={{ minHeight: 40, borderRadius: '12px' }}
           >
             {PRESET_OPTIONS.map((p) => <MenuItem key={p.id} value={p.id}>{p.label}</MenuItem>)}
           </Select>

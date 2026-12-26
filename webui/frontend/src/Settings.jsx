@@ -636,7 +636,10 @@ function Groups({ schema, group, changes, query, onPick }) {
         label="Group"
         value={group}
         onChange={(e) => onPick(e.target.value)}
-        sx={{ display: { xs: query ? 'none' : 'flex', lg: 'none' } }}
+        sx={{
+          display: { xs: query ? 'none' : 'flex', lg: 'none' },
+          '& .MuiSelect-select': { whiteSpace: 'normal' },
+        }}
       >
         {schema.groups.map((g) => (
           <MenuItem key={g.title} value={g.title} sx={{ whiteSpace: 'normal' }}>
@@ -1140,10 +1143,10 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             // The closed field shows the name alone; the menu marks active and unsaved.
             slotProps={{ select: { renderValue: (name) => name } }}
             sx={{
-              flex: { xs: '1 1 0', sm: '1 1 11rem', md: '0 0 248px' },
+              flex: { xs: '1 1 10rem', sm: '1 1 11rem', md: '0 0 248px' },
               minWidth: 0,
-              '& .MuiOutlinedInput-root': { height: 48, borderRadius: '12px' },
-              '& .MuiSelect-select': { pl: 1.5 },
+              '& .MuiOutlinedInput-root': { minHeight: 48, borderRadius: '12px' },
+              '& .MuiSelect-select': { pl: 1.5, whiteSpace: 'normal', overflowWrap: 'anywhere' },
             }}
           >
             {names.map((n) => (
@@ -1160,7 +1163,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
           sx={{
             display: 'flex', flexWrap: 'wrap', gap: 1, ml: { lg: 'auto' }, width: { xs: '100%', lg: 'auto' },
             '& .MuiButton-root': {
-              height: { xs: 44, md: 48 }, borderRadius: '10px', textTransform: 'none',
+              minHeight: { xs: 44, md: 48 }, height: 'auto', py: 0.75, borderRadius: '10px',
               flex: { xs: 1, lg: 'none' }, px: { xs: 0.75, md: 1.75 }, whiteSpace: 'normal',
             },
           }}
