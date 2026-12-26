@@ -130,6 +130,7 @@ public:
     }
     int64_t probe_shared_prefix(const Tokens &tokens, int64_t max) const override {
         std::lock_guard<std::mutex> lock(mu_);
+        ++probes;
         int64_t best = 0;
         for (const auto &[key, s] : published_)
             if (s.pos <= max && s.pos > best && std::equal(key.begin(), key.end(), tokens.begin())) best = s.pos;
@@ -166,6 +167,7 @@ public:
     bool take_back = false;       // ... or when a slot goes on from it: Mistral 5 with MTP writes the last row again
     bool hash_borders = true;      // false: the state is a hash of the tokens alone
     unsigned jitter_us = 0;
+    mutable std::atomic<int64_t> probes{0};
 
 private:
     struct Seq {
@@ -389,6 +391,29 @@ void one_follows(Setup with, int64_t cached) {
 }
 void state_evicted() { one_follows({.keep = false}, 0); }  // gone before the follower takes it
 void prompt_cache_off() { one_follows({.cache = false}, kChunk); }  // only what the page pool holds
+
+void probe_page_boundary() {
+    // The first turn leaves a snapshot and a published page at kChunk. The new tail differs from its reply.
+    for (int slots : {1, 2})
+        for (int extra : {1, 256, 257}) {
+            Server s(slots, {.cache = false});
+            Tokens p(kChunk, 'A');
+            check_answer(s.send(p), p, 0, "prime", false);
+            p.resize(kChunk + extra, 'B');
+            const int64_t before = s.model.probes;
+            check_answer(s.send(p), p, kChunk, "extend", false);
+            check_eq(s.model.probes > before, extra > 256, "probe only if another page fits before the last token");
+        }
+    // A snapshot one token short of the published page must still lose to it.
+    Server s(1, {.cache = false});
+    Tokens p(kChunk, 'A');
+    check_answer(s.send(p), p, 0, "prime", false);
+    p.pop_back();
+    check_answer(s.send(p), p, 0, "shorten", false);
+    p.resize(kChunk + 1, 'A');
+    check_answer(s.send(p), p, kChunk, "longer shared prefix", false);
+}
+
 void pages_taken_back() {  // the followers take over at the system prompt's end, from the prompt cache
     three_follow({.take_back = true}), four_at_once({.take_back = true}), first_cancelled({.take_back = true});
     one_follows({.cache = false, .take_back = true}, -1);  // without one a follower mostly has to compute all of it
@@ -432,6 +457,26 @@ void strict_prefix() { part_in_common(9000, true, kChunk); }
 void strict_prefix_inside_the_chunk() { part_in_common(5000, true, 0); }
 void differs_after_the_chunk() { part_in_common(10000, false, kChunk); }
 void differs_inside_the_chunk() { part_in_common(5000, false, 0); }
+
+void pinned_continuation() {
+    Server s(2, {.cache = false});
+    Tokens first = chat(0, 0), next = first;
+    next.push_back('A');
+    s.model.hold(0);
+    const auto a = s.send(first);
+    s.model.wait_held();
+    const auto b = s.send(next);
+    const auto pinned = s.engine->stats();
+    const auto c = s.send(chat(1, 0));
+    const auto bypass = s.engine->stats();
+    s.model.let_go();
+    check_eq(pinned.queued, 1, "the continuation waits for its own slot");
+    // Only the continuation is still queued, even if the unrelated request has already finished.
+    check_eq(bypass.queued, 1, "the unrelated request takes the idle slot");
+    check_answer(a, first, 0, "the first", false);
+    check_answer(b, next, kSys + kUser, "the continuation", false);
+    check_answer(c, chat(1, 0), 0, "the unrelated request", false);
+}
 
 void slots_full() {  // a third request with the same start has no slot yet
     Server s(2);
@@ -538,12 +583,14 @@ int main(int argc, char **argv) {  // test_share_prefill [rounds] [one test's na
         {"leader_fails_with_all_states", leader_fails_with_all_states},
         {"state_evicted", state_evicted},
         {"prompt_cache_off", prompt_cache_off},
+        {"probe_page_boundary", probe_page_boundary},
         {"pages_taken_back", pages_taken_back},
         {"follower_cancelled", follower_cancelled},
         {"strict_prefix", strict_prefix},
         {"strict_prefix_inside_the_chunk", strict_prefix_inside_the_chunk},
         {"differs_after_the_chunk", differs_after_the_chunk},
         {"differs_inside_the_chunk", differs_inside_the_chunk},
+        {"pinned_continuation", pinned_continuation},
         {"slots_full", slots_full},
         {"shutdown", shutdown},
         {"leader_stuck", leader_stuck},
