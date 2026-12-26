@@ -68,7 +68,8 @@ function Pill({ icon: Icon, iconColor, children, sx }) {
   );
 }
 
-export default function EngineSummary({ engine, profiles, selectedProfile, offline, pending, lastLine, compact, page, onAction, onLogs }) {
+export default function EngineSummary(props) {
+  const { engine, profiles, selectedProfile, offline, pending, lastLine, compact, page, onAction, onLogs } = props;
   if (!engine) return <Skeleton variant="rounded" height={compact ? 72 : 188} />;
 
   const status = offline ? 'offline' : engine.status;
@@ -92,12 +93,13 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
   const size = compact ? 'small' : 'large';
 
   const elapsed = engine.since && containerUp && status !== 'failed' ? duration(Date.now() / 1000 - engine.since) : null;
-  const timing = elapsed && (status === 'running' ? `Up ${elapsed}` : `Loading for ${elapsed}`);
+  // A running process without a health response can also be recovering its connection.
+  const timing = elapsed && (status === 'running' ? `Up ${elapsed}` : `Process up ${elapsed}`);
 
-  const headline = profile?.model_id || shownName || 'No model selected';
+  const headline = props.liveModel || profile?.model_id || shownName || 'No model selected';
   const facts = [
     shownName && shownName !== headline && `Profile ${shownName}`,
-    !compact && profile && `port ${profile.port}`,
+    !compact && profile && !engine.stale && `port ${profile.port}`,
     compact && timing,
   ].filter(Boolean);
   // What Start or Restart would load cannot start without these.
@@ -125,7 +127,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
   );
 
   const actions = [];
-  if (status === 'failed' && page !== 'logs') {
+  if ((status === 'failed' || status === 'starting') && page !== 'logs') {
     actions.push(
       <Button key="logs" size={size} variant="outlined" startIcon={<ArticleRounded />} onClick={onLogs}>
         View logs
@@ -145,7 +147,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
 
   const badge = (
     <Pill icon={Icon} iconColor={`md.${accent}`}>
-      {label}
+      {status === 'starting' && elapsed ? 'Waiting for engine' : label}
     </Pill>
   );
   const stale = engine.stale && !offline && (
@@ -153,6 +155,7 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
       Restart to apply
     </Pill>
   );
+  const singleAction = actions.length === 1 && !stale && (compact || !timing);
 
   return (
     <Box
@@ -162,30 +165,40 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
         bgcolor: `md.${background}`,
         color: `md.${color}`,
         borderRadius: '16px',
-        p: compact ? { xs: 1.5, sm: '12px 16px' } : { xs: 2, sm: 3 },
+        overflowWrap: 'anywhere',
+        '& > p': { typography: 'body2', mt: 0.5 },
+        p: compact ? { xs: 1.5, md: '12px 16px' } : { xs: 2, sm: 3 },
       }}
     >
-      <Box role="status" sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5 }}>
-        {!compact && (
-          <>
-            {badge}
-            {timing && <span>{timing}</span>}
-            {stale}
-          </>
-        )}
-      </Box>
-
       <Box
         sx={{
           display: 'flex',
           flexWrap: 'wrap',
-          alignItems: compact ? 'center' : 'flex-end',
-          gap: compact ? 1.5 : 3,
-          mt: compact ? 0 : 1.5,
+          alignItems: compact ? 'center' : { xs: 'center', sm: 'flex-end' },
+          rowGap: { xs: 1, sm: 1.5 },
+          columnGap: compact ? { xs: 1, md: 1.5 } : { xs: 1, sm: 3 },
         }}
       >
-        {compact && badge}
-        <Box sx={{ flex: '1 1 14rem', minWidth: 0 }}>
+        <Box
+          role="status"
+          sx={{
+            display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5,
+            alignSelf: { xs: singleAction ? 'center' : 'flex-start', sm: 'center' },
+            ...(!compact && { flexBasis: { xs: singleAction ? 'auto' : '100%', sm: '100%' } }),
+          }}
+        >
+          {badge}
+          {!compact && timing && <span>{timing}</span>}
+          {!compact && stale}
+        </Box>
+        <Box
+          sx={{
+            flexGrow: 1,
+            flexBasis: { xs: singleAction ? '100%' : '10rem', sm: compact ? '9rem' : '14rem' },
+            order: { xs: singleAction ? 1 : 0, sm: 0 },
+            minWidth: 0,
+          }}
+        >
           <Typography
             variant={compact ? 'h6' : 'h1'}
             component="h1"
@@ -200,7 +213,20 @@ export default function EngineSummary({ engine, profiles, selectedProfile, offli
           )}
         </Box>
         {compact && stale}
-        {actions.length > 0 && <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>{actions}</Box>}
+        {actions.length > 0 && (
+          <Box
+            sx={(theme) => ({
+              display: 'flex', gap: 1, flexWrap: 'wrap', ml: 'auto',
+              flexBasis: { xs: singleAction ? 'auto' : '100%', sm: 'auto' },
+              [theme.breakpoints.down('sm')]: {
+                '& > button': { flex: '1 1 auto', minHeight: 40, height: 'auto', px: 1.5, fontSize: '0.875rem' },
+                '& > button:first-of-type:nth-last-of-type(3)': { flexBasis: '100%' },
+              },
+            })}
+          >
+            {actions}
+          </Box>
+        )}
       </Box>
 
       {lacking.length > 0 && !guidance && !offline && !loading && (

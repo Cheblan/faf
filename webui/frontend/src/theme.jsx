@@ -71,6 +71,7 @@ const disabledFill = (theme) => ({
 });
 
 export default createTheme({
+  motion: { reducedMotion: 'system' },
   cssVariables: { colorSchemeSelector: 'data' },
   colorSchemes: { light: scheme(light), dark: scheme(dark) },
   shape: { borderRadius: 4 },
@@ -98,6 +99,9 @@ export default createTheme({
           scrollbarColor: `${md(theme).outlineVariant} transparent`,
           textUnderlineOffset: '0.2em',
         },
+        [theme.breakpoints.down('sm')]: {
+          html: { scrollPaddingBottom: 'calc(88px + env(safe-area-inset-bottom))' },
+        },
         '::selection': { backgroundColor: md(theme).primaryContainer, color: md(theme).onPrimaryContainer },
         'input, textarea': { caretColor: md(theme).primary },
         'h1, h2, h3': { textWrap: 'balance' },
@@ -105,7 +109,7 @@ export default createTheme({
           '*, *::before, *::after': {
             animationDuration: '0.01ms !important',
             animationIterationCount: '1 !important',
-            transitionDuration: '0.01ms !important',
+            transition: 'none !important',
           },
         },
       }),
@@ -271,9 +275,17 @@ export default createTheme({
       },
     },
 
-    // Connected button group (replaces the segmented button in M3 Expressive).
-    MuiToggleButtonGroup: { styleOverrides: { root: { gap: 2 } } },
+    // Keep the silhouette fixed as the selected segment moves.
+    MuiToggleButtonGroup: {
+      styleOverrides: {
+        root: {
+          gap: 1,
+          '& .MuiToggleButton-root.MuiToggleButtonGroup-grouped': { margin: 0, border: 0 },
+        },
+      },
+    },
     MuiToggleButton: {
+      defaultProps: { disableRipple: true },
       styleOverrides: {
         root: ({ theme }) => ({
           ...theme.typography.button,
@@ -283,15 +295,16 @@ export default createTheme({
           border: 0,
           color: md(theme).onSecondaryContainer,
           backgroundColor: md(theme).secondaryContainer,
-          transition: `border-radius 200ms ${ease}`,
+          transition: 'background-color 120ms, color 120ms',
           '&:hover': { backgroundColor: md(theme).secondaryContainer },
-          '&.MuiToggleButtonGroup-grouped': { border: 0, margin: 0, borderRadius: 6 },
-          '&.MuiToggleButtonGroup-firstButton': { borderRadius: '12px 6px 6px 12px' },
-          '&.MuiToggleButtonGroup-lastButton': { borderRadius: '6px 12px 12px 6px' },
+          '&.MuiToggleButtonGroup-grouped': { borderRadius: 0 },
+          '&.MuiToggleButtonGroup-firstButton': { borderRadius: '12px 0 0 12px' },
+          '&.MuiToggleButtonGroup-lastButton': { borderRadius: '0 12px 12px 0' },
+          '&.Mui-focusVisible': { outline: '2px solid currentColor', outlineOffset: -4 },
           '&.Mui-selected, &.Mui-selected:hover': {
             backgroundColor: md(theme).secondary,
             color: md(theme).onSecondary,
-            borderRadius: 12,
+            '@media (forced-colors: active)': { forcedColorAdjust: 'none', backgroundColor: 'Highlight', color: 'HighlightText' },
           },
         }),
       },
@@ -332,6 +345,7 @@ export default createTheme({
       styleOverrides: { root: { backgroundImage: 'none' } },
     },
     MuiMenu: {
+      defaultProps: { transitionDuration: { enter: 160, exit: 100 } },
       styleOverrides: {
         paper: ({ theme }) => ({
           marginTop: 4,
@@ -347,6 +361,8 @@ export default createTheme({
         root: ({ theme }) => ({
           minHeight: 44,
           borderRadius: 8,
+          whiteSpace: 'normal',
+          overflowWrap: 'anywhere',
           '&:hover, &.Mui-focusVisible': { backgroundColor: 'transparent' },
           '&.Mui-focusVisible': { outlineOffset: -3 },
           '&.Mui-selected, &.Mui-selected:hover, &.Mui-selected.Mui-focusVisible': {
@@ -364,6 +380,11 @@ export default createTheme({
           borderRadius: 20,
           backgroundColor: md(theme).surfaceContainerHigh,
           boxShadow: 'none',
+          '@media (max-height: 440px)': {
+            marginBlock: 8,
+            maxHeight: 'calc(100% - 16px)',
+            '& .MuiDialogTitle-root, & .MuiDialogActions-root': { paddingBlock: 8 },
+          },
         }),
       },
     },
@@ -373,7 +394,7 @@ export default createTheme({
       },
     },
     MuiDialogContent: {
-      styleOverrides: { root: ({ theme }) => ({ padding: '0 24px', color: md(theme).onSurfaceVariant }) },
+      styleOverrides: { root: ({ theme }) => ({ padding: '0 24px', color: md(theme).onSurfaceVariant, overflowWrap: 'anywhere' }) },
     },
     MuiDialogActions: { styleOverrides: { root: { padding: '12px 24px 16px', gap: 8, '& > :not(style) ~ :not(style)': { margin: 0 } } } },
 
@@ -386,6 +407,7 @@ export default createTheme({
           padding: '4px 8px',
           backgroundColor: md(theme).inverseSurface,
           color: md(theme).inverseOnSurface,
+          overflowWrap: 'anywhere',
         }),
       },
     },
@@ -397,6 +419,9 @@ export default createTheme({
           borderRadius: 12,
           backgroundColor: md(theme).inverseSurface,
           color: md(theme).inverseOnSurface,
+          flexWrap: 'nowrap',
+          maxWidth: '100%',
+          '& .MuiSnackbarContent-message': { minWidth: 0, overflowWrap: 'anywhere', maxHeight: '40dvh', overflowY: 'auto' },
           '& .MuiButtonBase-root': { color: md(theme).inversePrimary },
         }),
       },
@@ -408,6 +433,7 @@ export default createTheme({
           ...theme.typography.body2,
           borderRadius: 12,
           alignItems: 'center',
+          overflowWrap: 'anywhere',
           variants: [
             ['error', 'errorContainer', 'onErrorContainer'],
             ['warning', 'warningContainer', 'onWarningContainer'],

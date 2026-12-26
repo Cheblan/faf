@@ -17,7 +17,7 @@ import StepLabel from '@mui/material/StepLabel';
 import Stepper from '@mui/material/Stepper';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { mono } from './theme.jsx';
 import { api } from './util.js';
 
@@ -37,10 +37,22 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
   const [listenPort, setListenPort] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [advanced, setAdvanced] = useState(null);
+  const errorRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) setAdvanced(null);
+    else if (error) errorRef.current?.scrollIntoView({ block: 'start' });
+  }, [error, open]);
 
   useEffect(() => {
     if (open) {
       setStep(initialStep);
+    }
+  }, [open, initialStep]);
+
+  useEffect(() => {
+    if (open) {
       setError(null);
       setNewDir('');
       setListenHost(config?.listen_host || config?.active_listen_host || '');
@@ -51,6 +63,11 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
   const scanDirs = config?.scan_dirs ?? [];
   const statuses = config?.scan_dir_status ?? scanDirs.map((path) => ({ path, exists: false, readable: false, models: 0 }));
   const firstRun = config ? !config.setup_done : false;
+
+  function changeStep(next) {
+    setError(null);
+    setStep(next);
+  }
 
   async function saveConfig(body, closeAfter = false) {
     setBusy(true);
@@ -71,19 +88,18 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
     return ok;
   }
 
-  function addDir() {
+  async function addDir() {
     const trimmed = newDir.trim();
-    if (!trimmed) return;
+    if (busy || !trimmed) return;
     if (!trimmed.startsWith('/')) {
       setError('Enter an absolute path starting with /');
       return;
     }
     if (scanDirs.includes(trimmed)) {
-      setNewDir('');
+      setError('This folder is already in the list.');
       return;
     }
-    setNewDir('');
-    saveConfig({ scan_dirs: [...scanDirs, trimmed] });
+    if (await saveConfig({ scan_dirs: [...scanDirs, trimmed] })) setNewDir('');
   }
 
   async function saveListen() {
@@ -114,9 +130,9 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
       onClose={busy ? undefined : onClose}
       fullWidth
       maxWidth="sm"
-      slotProps={{ paper: { sx: { borderRadius: '16px', bgcolor: 'md.surfaceContainerHigh' } } }}
+      slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%', borderRadius: '16px', bgcolor: 'md.surfaceContainerHigh' } } }}
     >
-      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, pb: 1 }}>
+      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, pb: 1, px: { xs: 2, sm: 3 } }}>
         <Typography variant="h6" component="span" sx={{ mr: 'auto' }}>
           {firstRun ? 'Welcome to faf' : 'Web UI Setup'}
         </Typography>
@@ -125,7 +141,8 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
         </IconButton>
       </DialogTitle>
 
-      <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1 }}>
+      {/* Each step opens at the top, even after scrolling a long folder list. */}
+      <DialogContent key={step} sx={{ display: 'flex', flexDirection: 'column', gap: 2.5, pt: 1, px: { xs: 2, sm: 3 } }}>
         <Stepper activeStep={step} alternativeLabel>
           {STEPS.map((label) => (
             <Step key={label}>
@@ -134,7 +151,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
           ))}
         </Stepper>
 
-        {error && <Alert severity="error">{error}</Alert>}
+        {error && <Alert ref={errorRef} severity="error" sx={{ flexShrink: 0 }}>{error}</Alert>}
 
         {step === 0 && (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
@@ -142,16 +159,25 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
               Configure which directories the Web UI scans for model weights, tokenizers, n-gram tables, and LoRA adapters.
               CLI users can continue editing <Box component="span" sx={{ fontFamily: mono }}>.conf</Box> files directly at any time.
             </Typography>
-            <Box sx={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
-              <Typography variant="body2" color="md.onSurfaceVariant">Runtime</Typography>
-              <Typography variant="body2" sx={{ fontFamily: mono }}>{config?.runtime || 'auto'}</Typography>
-              <Typography variant="body2" color="md.onSurfaceVariant">Target</Typography>
-              <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.target || '—'}</Typography>
-              <Typography variant="body2" color="md.onSurfaceVariant">Engine</Typography>
-              <Typography variant="body2" sx={{ fontFamily: mono }}>{engine?.status || 'unknown'}</Typography>
-              <Typography variant="body2" color="md.onSurfaceVariant">Profiles dir</Typography>
-              <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.profiles_dir || '—'}</Typography>
-            </Box>
+            <Box
+              component="details"
+              sx={{ '& .MuiTextField-root': { minWidth: 0 }, overflowWrap: 'anywhere' }}
+              open={advanced ?? (!firstRun || Boolean(config?.restart_required))}
+              onToggle={(e) => setAdvanced(e.currentTarget.open)}
+            >
+              <Typography component="summary" variant="subtitle2" sx={{ display: 'list-item', cursor: 'pointer', py: 1.5 }}>
+                System and network settings
+              </Typography>
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
+                <Typography variant="body2" color="md.onSurfaceVariant">Runtime</Typography>
+                <Typography variant="body2" sx={{ fontFamily: mono }}>{config?.runtime || 'auto'}</Typography>
+                <Typography variant="body2" color="md.onSurfaceVariant">Target</Typography>
+                <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.target || '—'}</Typography>
+                <Typography variant="body2" color="md.onSurfaceVariant">Engine</Typography>
+                <Typography variant="body2" sx={{ fontFamily: mono }}>{engine?.status || 'unknown'}</Typography>
+                <Typography variant="body2" color="md.onSurfaceVariant">Profiles dir</Typography>
+                <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.profiles_dir || '—'}</Typography>
+              </Box>
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, pt: 0.5 }}>
               <Typography variant="subtitle2">Web UI listen address</Typography>
               <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
@@ -186,6 +212,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                 </Alert>
               )}
             </Box>
+            </Box>
           </Box>
         )}
 
@@ -195,7 +222,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
               Add absolute folder paths to index models, n-gram tables, tokenizers, LoRA adapters, and cache directories.
             </Typography>
 
-            <Box sx={{ display: 'flex', gap: 1 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
               <TextField
                 size="small"
                 fullWidth
@@ -212,7 +239,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                 disabled={busy}
                 sx={{ '& .MuiOutlinedInput-root': { borderRadius: '10px', fontFamily: mono } }}
               />
-              <Button variant="contained" startIcon={<AddRounded />} disabled={busy || !newDir.trim()} onClick={addDir} sx={{ flexShrink: 0 }}>
+              <Button variant="contained" startIcon={<AddRounded />} disabled={busy || !newDir.trim()} onClick={addDir} sx={{ flexShrink: 0, px: { xs: 1, sm: 2 } }}>
                 Add
               </Button>
             </Box>
@@ -224,22 +251,25 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                   <Box
                     key={entry.path}
                     sx={{
-                      display: 'flex',
+                      display: 'grid',
+                      gridTemplateColumns: { xs: 'auto minmax(0, 1fr) auto', sm: 'auto minmax(0, 1fr) auto auto' },
                       alignItems: 'center',
-                      gap: 1,
+                      columnGap: 1,
+                      rowGap: 0.5,
                       px: 1.5,
                       py: 1,
                       borderRadius: '10px',
                       bgcolor: 'md.surfaceContainer',
                     }}
                   >
-                    <FolderOutlined fontSize="small" sx={{ color: 'md.onSurfaceVariant', flexShrink: 0 }} />
-                    <Typography variant="body2" sx={{ fontFamily: mono, flex: 1, minWidth: 0, wordBreak: 'break-all' }}>
+                    <FolderOutlined fontSize="small" sx={{ color: 'md.onSurfaceVariant' }} />
+                    <Typography variant="body2" sx={{ fontFamily: mono }}>
                       {entry.path}
                     </Typography>
-                    <Chip size="small" label={chip.label} color={chip.color} variant="outlined" />
+                    <Chip size="small" label={chip.label} color={chip.color} variant="outlined" sx={{ gridColumn: { xs: 2, sm: 'auto' }, justifySelf: 'start' }} />
                     <IconButton
                       size="small"
+                      sx={{ gridColumn: -2, gridRow: 1 }}
                       aria-label={`Remove ${entry.path}`}
                       disabled={busy || scanDirs.length <= 1}
                       onClick={() => removeDir(entry.path)}
@@ -289,12 +319,12 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
           </Button>
         )}
         {step > 0 && (
-          <Button disabled={busy} onClick={() => setStep((s) => s - 1)}>
+          <Button disabled={busy} onClick={() => changeStep(step - 1)}>
             Back
           </Button>
         )}
         {step < STEPS.length - 1 ? (
-          <Button variant="contained" disabled={busy} onClick={() => setStep((s) => s + 1)}>
+          <Button variant={step === 0 && firstRun ? 'tonal' : 'contained'} disabled={busy} onClick={() => changeStep(step + 1)}>
             Next
           </Button>
         ) : (

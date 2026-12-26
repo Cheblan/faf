@@ -1,5 +1,3 @@
-import CheckRounded from '@mui/icons-material/CheckRounded';
-import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import ExpandMoreRounded from '@mui/icons-material/ExpandMoreRounded';
 import LockOutlined from '@mui/icons-material/LockOutlined';
 import MemoryRounded from '@mui/icons-material/MemoryRounded';
@@ -12,11 +10,9 @@ import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
-import IconButton from '@mui/material/IconButton';
-import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useState } from 'react';
-import { mono } from './theme.jsx';
+import { CopyBlock } from './ui.jsx';
 
 const parentDir = (p) => {
   if (!p) return '';
@@ -37,82 +33,6 @@ const modeLabel = (mode) => {
   return 'bare host';
 };
 
-async function copyToClipboard(text, sourceEl) {
-  if (window.isSecureContext && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback below.
-    }
-  }
-  const container = sourceEl?.closest?.('[role="dialog"]') || document.body;
-  const prevFocused = document.activeElement;
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.setAttribute('readonly', '');
-  ta.style.position = 'fixed';
-  ta.style.top = '-9999px';
-  ta.style.left = '-9999px';
-  ta.style.opacity = '0';
-  container.appendChild(ta);
-  ta.focus({ preventScroll: true });
-  ta.select();
-  ta.setSelectionRange(0, ta.value.length);
-  let ok = false;
-  try {
-    ok = document.execCommand('copy');
-  } catch {
-    ok = false;
-  }
-  container.removeChild(ta);
-  if (prevFocused && typeof prevFocused.focus === 'function') {
-    prevFocused.focus({ preventScroll: true });
-  }
-  return ok;
-}
-
-function CopyBlock({ code, label }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async (e) => {
-    const ok = await copyToClipboard(code, e.currentTarget);
-    if (!ok) return;
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
-  return (
-    <Box sx={{ mt: 0.75, mb: 1.25 }}>
-      {label && (
-        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.25 }}>
-          {label}
-        </Typography>
-      )}
-      <Box
-        sx={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          gap: 1,
-          p: 1.25,
-          borderRadius: '10px',
-          bgcolor: 'md.surfaceContainerHighest',
-          fontFamily: mono,
-          fontSize: '0.75rem',
-          lineHeight: 1.5,
-        }}
-      >
-        <Box component="pre" sx={{ m: 0, flex: 1, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'inherit' }}>
-          {code}
-        </Box>
-        <Tooltip title={copied ? 'Copied' : 'Copy'}>
-          <IconButton size="small" onClick={copy} aria-label={`Copy ${label || 'command'}`}>
-            {copied ? <CheckRounded fontSize="small" /> : <ContentCopyRounded fontSize="small" />}
-          </IconButton>
-        </Tooltip>
-      </Box>
-    </Box>
-  );
-}
-
 export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, hasAllowHelper, weightsPath, cacheDir, promptCache, issues }) {
   const mode = deployMode || 'bare';
   const eUser = engineUser || (mode === 'systemd' ? 'faf' : 'user');
@@ -127,9 +47,7 @@ export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, has
 
   if (mode === 'systemd') {
     if (hasAllowHelper) {
-      const cacheFlag = cacheOn || issues.some((i) => i.key === 'prompt-cache-dir')
-        ? ` --cache-dir "${effectiveCacheDir}"`
-        : ' --no-cache';
+      const cacheFlag = cacheOn ? ` --cache-dir "${effectiveCacheDir}"` : ' --no-cache';
       primary.push({
         label: 'Recommended one-liner (ACLs + /home drop-ins)',
         code: `sudo faf-allow "${weightsDir}"${cacheFlag}`,
@@ -140,7 +58,7 @@ export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, has
       label: 'Read access to model weights (chmod or ACL)',
       code: `sudo chmod -R a+rX "${weightsDir}"\n# or without changing owner:\nsudo setfacl -R -m u:${eUser}:rX,u:${wUser}:rX "${weightsDir}"`,
     });
-    if (cacheOn || issues.some((i) => i.key === 'prompt-cache-dir')) {
+    if (cacheOn) {
       targetManual.push({
         label: 'Write access for disk prompt-cache (or switch to RAM cache)',
         code: `sudo mkdir -p "${effectiveCacheDir}" && sudo chown ${eUser}:${eUser} "${effectiveCacheDir}"`,
@@ -154,7 +72,7 @@ export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, has
     }
   } else if (mode === 'container') {
     const lines = [`- ${weightsDir}:${weightsDir}:ro,Z`];
-    if (cacheOn || issues.some((i) => i.key === 'prompt-cache-dir')) {
+    if (cacheOn) {
       lines.push(`- ${effectiveCacheDir}:${effectiveCacheDir}:rw,Z`);
     }
     primary.push({
@@ -185,7 +103,7 @@ export function canOfferRamCache(issues, promptCache) {
   return cacheIssue && diskEnabled;
 }
 
-export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issues, onOpenHelp, onSwitchRamCache, switchingRam }) {
+export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issues, onOpenHelp, onSwitchRamCache, switchingRam, unsaved }) {
   const [showManual, setShowManual] = useState(false);
   const mode = env?.deploy_mode || 'bare';
   if (!shouldAutoShowBanner(issues, mode)) return null;
@@ -207,17 +125,21 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
   return (
     <Alert
       severity="warning"
-      icon={<LockOutlined fontSize="small" />}
-      sx={{ mb: 1.5, borderRadius: '14px' }}
-      action={
-        <Button size="small" color="inherit" onClick={onOpenHelp} sx={{ textTransform: 'none', whiteSpace: 'nowrap' }}>
+      icon={false}
+      sx={{
+        mb: 1.5,
+        borderRadius: '14px',
+        '& .MuiAlert-message': { width: '100%' },
+      }}
+    >
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+        <LockOutlined fontSize="small" />
+        <Typography variant="subtitle2">Path access issue ({modeLabel(mode)})</Typography>
+        <Button size="small" color="inherit" onClick={onOpenHelp} sx={{ ml: 'auto', px: 1, minHeight: 44, flexShrink: 0 }}>
           All tips
         </Button>
-      }
-    >
-      <Typography variant="subtitle2" sx={{ mb: 0.5 }}>
-        Path access issue ({modeLabel(mode)}): {summary}
-      </Typography>
+      </Box>
+      {summary}
       {offerRam && (
         <Box sx={{ my: 0.75 }}>
           <Button
@@ -225,12 +147,17 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
             variant="contained"
             color="warning"
             startIcon={<MemoryRounded fontSize="small" />}
-            disabled={switchingRam}
+            disabled={switchingRam || unsaved}
             onClick={onSwitchRamCache}
-            sx={{ textTransform: 'none', borderRadius: '8px' }}
+            sx={{ textTransform: 'none', borderRadius: '8px', minHeight: 44 }}
           >
-            {switchingRam ? 'Switching…' : 'Use RAM prompt cache (no disk setup)'}
+            {switchingRam ? 'Switching…' : 'Use RAM prompt cache'}
           </Button>
+          {unsaved && (
+            <Typography variant="body2" sx={{ mt: 0.5 }}>
+              Save or discard your edits before switching to RAM.
+            </Typography>
+          )}
         </Box>
       )}
       {primary.slice(0, 2).map((b, idx) => (
@@ -250,7 +177,8 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
             color="inherit"
             endIcon={<ExpandMoreRounded sx={{ transform: showManual ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }} />}
             onClick={() => setShowManual((v) => !v)}
-            sx={{ textTransform: 'none', px: 0.5 }}
+            aria-expanded={showManual}
+            sx={{ textTransform: 'none', px: 0.5, minHeight: 44 }}
           >
             Manual commands
           </Button>
@@ -281,13 +209,13 @@ export function PermissionsDialog({ open, onClose, env, weightsPath, cacheDir, p
     issues: issues || [],
   });
   return (
-    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%' } } }}>
+      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, px: { xs: 2, sm: 3 }, typography: { xs: 'h6', sm: 'h4' } }}>
         <LockOutlined fontSize="small" />
         Permissions & mounts
-        <Chip size="small" label={modeLabel(mode)} sx={{ ml: 'auto' }} />
+        <Chip size="small" label={modeLabel(mode)} sx={{ ml: 'auto', display: { xs: 'none', sm: 'inline-flex' } }} />
       </DialogTitle>
-      <DialogContent dividers sx={{ py: 1.5 }}>
+      <DialogContent dividers sx={{ py: 1.5, px: { xs: 2, sm: 3 } }}>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
           Detected runtime: <b>{modeLabel(mode)}</b>
           {env?.engine_user ? ` (engine user: ${env.engine_user}` : ''}
@@ -311,7 +239,8 @@ export function PermissionsDialog({ open, onClose, env, weightsPath, cacheDir, p
               color="inherit"
               endIcon={<ExpandMoreRounded sx={{ transform: showManual ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }} />}
               onClick={() => setShowManual((v) => !v)}
-              sx={{ textTransform: 'none', px: 0.5 }}
+              aria-expanded={showManual}
+              sx={{ textTransform: 'none', px: 0.5, minHeight: 44 }}
             >
               Manual commands
             </Button>
