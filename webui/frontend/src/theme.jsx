@@ -271,9 +271,17 @@ export default createTheme({
       },
     },
 
-    // Connected button group (replaces the segmented button in M3 Expressive).
-    MuiToggleButtonGroup: { styleOverrides: { root: { gap: 2 } } },
+    // Keep the silhouette fixed as the selected segment moves.
+    MuiToggleButtonGroup: {
+      styleOverrides: {
+        root: {
+          gap: 1,
+          '& .MuiToggleButton-root.MuiToggleButtonGroup-grouped': { margin: 0, border: 0 },
+        },
+      },
+    },
     MuiToggleButton: {
+      defaultProps: { disableRipple: true },
       styleOverrides: {
         root: ({ theme }) => ({
           ...theme.typography.button,
@@ -283,15 +291,16 @@ export default createTheme({
           border: 0,
           color: md(theme).onSecondaryContainer,
           backgroundColor: md(theme).secondaryContainer,
-          transition: `border-radius 200ms ${ease}`,
+          transition: 'background-color 120ms, color 120ms',
           '&:hover': { backgroundColor: md(theme).secondaryContainer },
-          '&.MuiToggleButtonGroup-grouped': { border: 0, margin: 0, borderRadius: 6 },
-          '&.MuiToggleButtonGroup-firstButton': { borderRadius: '12px 6px 6px 12px' },
-          '&.MuiToggleButtonGroup-lastButton': { borderRadius: '6px 12px 12px 6px' },
+          '&.MuiToggleButtonGroup-grouped': { borderRadius: 0 },
+          '&.MuiToggleButtonGroup-firstButton': { borderRadius: '12px 0 0 12px' },
+          '&.MuiToggleButtonGroup-lastButton': { borderRadius: '0 12px 12px 0' },
+          '&.Mui-focusVisible': { outline: '2px solid currentColor', outlineOffset: -4 },
           '&.Mui-selected, &.Mui-selected:hover': {
             backgroundColor: md(theme).secondary,
             color: md(theme).onSecondary,
-            borderRadius: 12,
+            '@media (forced-colors: active)': { forcedColorAdjust: 'none', backgroundColor: 'Highlight', color: 'HighlightText' },
           },
         }),
       },
