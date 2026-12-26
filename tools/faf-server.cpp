@@ -1451,7 +1451,10 @@ int run(int argc, char **argv) {
     for (const ConfigOption &o : settings.options()) {
         if (!o.alias_for.empty()) continue;  // the canonical option carries the value
         const ConfigSetting &s = settings.setting(o.name);
-        const bool overridden = s.source != "default" && s.value != o.default_value;
+        // Always log arch-overridden options (chat-template, model-id) when explicitly set, even if equal to the
+        // static schema default (qwen4moe and mistral5 substitute different defaults when source == "default").
+        const bool arch_default = (o.name == "chat-template" || o.name == "model-id");
+        const bool overridden = s.source != "default" && (arch_default || s.value != o.default_value);
         const bool masked = config_option_secret(o.name) && s.value != "off";
         if (overridden || log_enabled(LogLevel::Debug))
             slog(overridden ? LogLevel::Info : LogLevel::Debug, "startup: config %s = %s (%s)", o.name.c_str(),
