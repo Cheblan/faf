@@ -280,6 +280,8 @@ Tokenizer::Tokenizer(const std::string &path) {
     }
     std::stable_sort(added_.begin(), added_.end(), [](const auto &x, const auto &y) { return x.first.size() > y.first.size(); });
     for (const auto &a : added_) added_first_[(unsigned char)a.first[0]] = true;
+    if (std::count(std::begin(added_first_), std::end(added_first_), true) == 1)
+        single_first_ = (uint8_t)added_.front().first[0];
 }
 
 const std::string &Tokenizer::token_bytes(int32_t id) const {
@@ -680,7 +682,11 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
         int32_t hit = -1;
         size_t len = 0;
         if (!added_first_[(unsigned char)text[i]]) {
-            ++i;
+            if (single_first_ >= 0) i = text.find((char)single_first_, i + 1);
+            else {
+                const auto next = std::find_if(text.begin() + i + 1, text.end(), [&](unsigned char c) { return added_first_[c]; });
+                i = (size_t)(next - text.begin());
+            }
             continue;
         }
         while (span < plain_spans.size() && plain_spans[span].second <= i) ++span;

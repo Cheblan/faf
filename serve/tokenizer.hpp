@@ -61,6 +61,7 @@ private:
     bool is_tekken_ = false;
     int32_t n_vocab_ = 0;
     int32_t n_special_ = 0;
+    int single_first_ = -1;  // Qwen added tokens may share one leading byte
     std::vector<std::string> bytes_;                    // id -> raw bytes
     std::unordered_map<std::string, int32_t, StringHash, std::equal_to<>> by_bytes_;  // raw bytes -> vocab id
     std::unordered_map<std::string, int32_t> by_text_;   // byte-level text / added content -> id

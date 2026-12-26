@@ -3,6 +3,7 @@
 #include "tools/test_support.hpp"
 
 #include <atomic>
+#include <fstream>
 #include <random>
 #include <thread>
 
@@ -72,6 +73,15 @@ int main() {
         });
     for (std::thread &t : threads) t.join();
     FAF_CHECK(wrong == 0, wrong.load(), " wrong results from concurrent requests");
+
+    // Give one added token a different first byte. Both starts must still be found after ordinary text.
+    std::string fixture;
+    FAF_CHECK(std::getline(std::ifstream(path), fixture, '\0'), "cannot read tokenizer fixture");
+    fixture.replace(fixture.find("<think>"), 7, "[think]");
+    FAF_CHECK(std::ofstream(path) << fixture, "cannot update tokenizer fixture");
+    const Tokenizer mixed(path);
+    const std::vector<int32_t> both{'x', mixed.id_of("[think]"), 'y', mixed.id_of("<|im_end|>")};
+    FAF_CHECK(mixed.encode("x[think]y<|im_end|>") == both, "missed an added token with a different first byte");
     std::filesystem::remove(path);
 
     // Both halves remembered apart: joined, they still merge ("a" + "bc") and compose ("e" + U+0301) across the border.
