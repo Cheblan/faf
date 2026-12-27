@@ -53,6 +53,51 @@ float max_abs_diff(const std::vector<float> &a, const std::vector<float> &b) {
     return m;
 }
 
+void test_verify_tail() {
+    constexpr int64_t D = 256, G = kKv8Group, cap = 2 * G;
+    std::mt19937 rng(913);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    auto data = [&](int64_t rows) {
+        std::vector<uint16_t> v(2 * rows * D);
+        for (auto &x : v) x = f2bf(dist(rng));
+        return DeviceBuffer<uint16_t>::from_host(v, "verify rows");
+    };
+    auto old = data(G), kv = data(G + 8);
+    DeviceBuffer<uint16_t> ref(old.size(), "reference tail"), spare(old.size(), "verify tail");
+    DeviceBuffer<uint8_t> a(kv8_bytes(cap, D), "reference store"), b(a.size(), "verify store");
+    auto err = DeviceBuffer<uint32_t>::from_host({0, 0, 0}, "verify errors");
+    auto commit = [&](int64_t offset, int64_t n, int64_t pos, auto &in, auto &out, auto &store) {
+        const auto *k = kv.get() + offset * 2 * D;
+        kv8_commit(k, k + D, 2 * D, n, pos, in.get(), out.get(), store.get(), cap, D, Act::BF16,
+                   err.get(), nullptr);
+    };
+    struct Case { int pos, verify, keep; bool reuse; };
+    for (const auto c : {Case{0, 5, 2, true}, Case{59, 4, 1, true}, Case{28, 4, 2, false},
+                         Case{29, 7, 2, false}, Case{29, 7, 4, false}}) {
+        const bool reuse = kv8_tail_keeps_prefix(c.pos, c.verify);
+        FAF_CHECK(reuse == c.reuse, "wrong tail path at pos ", c.pos, " T=", c.verify);
+        a.upload(std::vector<uint8_t>(a.size(), 0xa5));
+        b.upload(std::vector<uint8_t>(b.size(), 0xa5));
+        spare.upload(std::vector<uint16_t>(spare.size(), 0xdead));
+        commit(0, c.keep, c.pos, old, ref, a);
+        commit(0, c.verify, c.pos, old, spare, b);
+        if (!reuse) commit(0, c.keep, c.pos, old, spare, b);
+        const int next = c.pos + c.keep;
+        const auto x = ref.to_host(), y = spare.to_host();
+        for (int half = 0; half < 2; ++half) {
+            const size_t off = half * G * D;
+            FAF_CHECK(std::memcmp(x.data() + off, y.data() + off, next % G * D * sizeof(uint16_t)) == 0,
+                      "live tail mismatch at pos ", next, " half ", half);
+        }
+        // Replace discarded rows and compare every quantized byte when the next group closes.
+        commit(8, G - next % G, next, ref, old, a);
+        commit(8, G - next % G, next, spare, old, b);
+        FAF_CHECK(a.to_host() == b.to_host(), "continued KV8 store mismatch at pos ", next);
+    }
+    report_kv8_error(err.to_host().data(), "verify tail");
+    std::printf("[PASS] KV8 partial verify: 2 reused, 3 replayed, bitwise live tails and continued stores\n");
+}
+
 void test_shuffled_paged_kernels() {
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -884,6 +929,10 @@ void eval_kv8_kld(const std::string &weights_path, const std::string &tok_path, 
 }  // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--verify-tail") {
+        test_verify_tail();
+        return 0;
+    }
     std::string weights_path, tok_path, kld_text_path;
     int64_t max_tokens = 10240;
     for (int i = 1; i < argc; ++i) {
@@ -899,6 +948,7 @@ int main(int argc, char **argv) {
         eval_kv8_kld(weights_path, tok_path, kld_text_path, max_tokens);
         return 0;
     }
+    test_verify_tail();
     test_shuffled_paged_kernels();
     test_pool_cow_and_delta();
     test_prefill_rows();
