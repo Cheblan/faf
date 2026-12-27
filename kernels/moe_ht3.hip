@@ -279,8 +279,17 @@ void launch_ht3_in_rot_ids(const void *x, const Ht3ExpertsView &w, const int32_t
 // Identical 4-tile (64 K-col, 3x128B coalesced) loop and LDS reduction order -> 0-ULP bit-identical!
 // ============================================================================
 
+__device__ __forceinline__ uint32_t ht3_load_u32_nt_saddr(const uint32_t *uniform_base, uint32_t lane_byte_off) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const auto *p = reinterpret_cast<const uint8_t *>(uniform_base);
+    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(p + static_cast<uint64_t>(lane_byte_off)));
+#else
+    return ht4_load_u32_saddr(uniform_base, lane_byte_off);
+#endif
+}
+
 template <int KS, bool XStrideSlot>
-__global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
+__global__ void __launch_bounds__(KS * 32, (KS >= 16) ? 2 : 4) HT4_CUMODE
     ht3_experts_raw_decode_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                   const int32_t *__restrict__ ids, float *__restrict__ y_rot, int64_t E, int64_t A,
                                   int64_t N, int64_t K, uint32_t *__restrict__ err) {
@@ -355,7 +364,7 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
 }
 
 template <int KS, bool XStrideSlot, int SlotBatch = 4>
-__global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
+__global__ void __launch_bounds__(KS * 32, (KS >= 16) ? 2 : 4) HT4_CUMODE
     ht3_experts_raw_decode_dedup_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                         const int32_t *__restrict__ ws, float *__restrict__ y_rot, int64_t E,
                                         int64_t M, int64_t A, int64_t N, int64_t K) {
@@ -433,14 +442,14 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
         int64_t kg = wave_id;
         int64_t x_off = 0;
         if (kg < k_groups) {
-            uint32_t u0 = ht4_load_u32_saddr(w_ptr, w_lane_off);
-            uint32_t u1 = ht4_load_u32_saddr(w_ptr + 32, w_lane_off);
-            uint32_t u2 = ht4_load_u32_saddr(w_ptr + 64, w_lane_off);
+            uint32_t u0 = ht3_load_u32_nt_saddr(w_ptr, w_lane_off);
+            uint32_t u1 = ht3_load_u32_nt_saddr(w_ptr + 32, w_lane_off);
+            uint32_t u2 = ht3_load_u32_nt_saddr(w_ptr + 64, w_lane_off);
             for (; kg + KS < k_groups; kg += KS) {
                 w_ptr += KS * 96;
-                const uint32_t nu0 = ht4_load_u32_saddr(w_ptr, w_lane_off);
-                const uint32_t nu1 = ht4_load_u32_saddr(w_ptr + 32, w_lane_off);
-                const uint32_t nu2 = ht4_load_u32_saddr(w_ptr + 64, w_lane_off);
+                const uint32_t nu0 = ht3_load_u32_nt_saddr(w_ptr, w_lane_off);
+                const uint32_t nu1 = ht3_load_u32_nt_saddr(w_ptr + 32, w_lane_off);
+                const uint32_t nu2 = ht3_load_u32_nt_saddr(w_ptr + 64, w_lane_off);
                 step_4tiles(u0, u1, u2, x_off);
                 u0 = nu0;
                 u1 = nu1;
@@ -1178,6 +1187,13 @@ void launch_ht3_combine_reduce_t(const PartialT *partial, const int32_t *ids, co
 // Public entry points
 // ============================================================================
 
+// Uniform K-split shared by per-slot and dedup combine so FP32 reduction order stays bit-identical across M=1..32.
+inline int ht3_combine_ks(int64_t K) {
+    if (K >= 4096) return 16;
+    if (K > 1024) return 8;
+    return 4;
+}
+
 void linear_ht3_experts_gather_clamped_relu2(const void *x, const Ht3ExpertsView &w1, const int32_t *ids, int64_t M,
                                              int64_t A, void *h, float clamp_scale, Act act, Ht3MoeScratch &sc,
                                              uint32_t *err, hipStream_t stream, const float *w2_su,
@@ -1300,10 +1316,18 @@ void linear_ht3_experts_combine(const void *h, const Ht3ExpertsView &w2, const i
         h_rot = sc.x_f16;
     }
 
-    constexpr int KS = 4;
+    const int ks = ht3_combine_ks(w2.K);
     const dim3 grid(static_cast<unsigned>(w2.N >> 4), static_cast<unsigned>(A), static_cast<unsigned>(M));
-    hipLaunchKernelGGL((ht3_experts_raw_decode_kernel<KS, true>), grid, dim3(KS * 32), 0, stream, h_rot,
-                       reinterpret_cast<const uint32_t *>(w2.q), ids, partial, w2.E, A, w2.N, w2.K, err);
+    if (ks == 16) {
+        hipLaunchKernelGGL((ht3_experts_raw_decode_kernel<16, true>), grid, dim3(16 * 32), 0, stream, h_rot,
+                           reinterpret_cast<const uint32_t *>(w2.q), ids, partial, w2.E, A, w2.N, w2.K, err);
+    } else if (ks == 8) {
+        hipLaunchKernelGGL((ht3_experts_raw_decode_kernel<8, true>), grid, dim3(8 * 32), 0, stream, h_rot,
+                           reinterpret_cast<const uint32_t *>(w2.q), ids, partial, w2.E, A, w2.N, w2.K, err);
+    } else {
+        hipLaunchKernelGGL((ht3_experts_raw_decode_kernel<4, true>), grid, dim3(4 * 32), 0, stream, h_rot,
+                           reinterpret_cast<const uint32_t *>(w2.q), ids, partial, w2.E, A, w2.N, w2.K, err);
+    }
     FAF_HIP_CHECK(hipGetLastError(), "ht3_experts_raw_decode_kernel (W2) launch");
 
     if (act == Act::BF16) {
@@ -1339,12 +1363,22 @@ void linear_ht3_experts_combine_dedup(const void *h, const Ht3ExpertsView &w2, c
         h_rot = sc.x_f16;
     }
 
-    constexpr int KS = 4;
+    const int ks = ht3_combine_ks(w2.K);
     const int64_t max_u = S < w2.E ? S : w2.E;
     const dim3 grid(static_cast<unsigned>(w2.N >> 4), static_cast<unsigned>(max_u));
-    hipLaunchKernelGGL((ht3_experts_raw_decode_dedup_kernel<KS, true, 4>), grid, dim3(KS * 32), 0, stream, h_rot,
-                       reinterpret_cast<const uint32_t *>(w2.q), static_cast<const int32_t *>(ws), partial, w2.E, M,
-                       A, w2.N, w2.K);
+    if (ks == 16) {
+        hipLaunchKernelGGL((ht3_experts_raw_decode_dedup_kernel<16, true, 4>), grid, dim3(16 * 32), 0, stream, h_rot,
+                           reinterpret_cast<const uint32_t *>(w2.q), static_cast<const int32_t *>(ws), partial, w2.E,
+                           M, A, w2.N, w2.K);
+    } else if (ks == 8) {
+        hipLaunchKernelGGL((ht3_experts_raw_decode_dedup_kernel<8, true, 4>), grid, dim3(8 * 32), 0, stream, h_rot,
+                           reinterpret_cast<const uint32_t *>(w2.q), static_cast<const int32_t *>(ws), partial, w2.E,
+                           M, A, w2.N, w2.K);
+    } else {
+        hipLaunchKernelGGL((ht3_experts_raw_decode_dedup_kernel<4, true, 4>), grid, dim3(4 * 32), 0, stream, h_rot,
+                           reinterpret_cast<const uint32_t *>(w2.q), static_cast<const int32_t *>(ws), partial, w2.E,
+                           M, A, w2.N, w2.K);
+    }
     FAF_HIP_CHECK(hipGetLastError(), "ht3_experts_raw_decode_dedup_kernel (W2) launch");
 
     if (act == Act::BF16) {
