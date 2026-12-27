@@ -709,7 +709,10 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
             dump_dev(bp + "a2v_qr.bin", aq2r, (size_t)Tv * A);
             dump_dev(bp + "a2v_kr.bin", ak2r, (size_t)Ta * A);
         }
-        prof.tick("attn_a2v", [&] { kernels::ltx2_attn_scalar(aq2r, ak2r, av2, aattn2, Tv, Ta, d_.aheads, d_.ahd, stream); });
+        prof.tick("attn_a2v", [&] {
+            kernels::pixtral_vision_attn_split(aq2r, ak2r, av2, aattn2, Tv, Ta, d_.aheads, d_.ahd, A, A, A, A, false,
+                                               act_, stream, 1);
+        });
         if (dbg_here) dump_dev(bp + "a2v_attn.bin", aattn2, (size_t)Tv * A);  // pre-head-gate
         kernels::vision_linear_bias(amv2, b.a2v.gate, b.a2v.gateb, vgate, Tv, d_.aheads, V, act_, stream);
         kernels::ltx2_head_gate(aattn2, vgate, aattn2, Tv, d_.aheads, d_.ahd, act_, stream);
@@ -741,7 +744,10 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
             dump_dev(bp + "v2a_qr.bin", avq2r, (size_t)Ta * A);
             dump_dev(bp + "v2a_kr.bin", avk2r, (size_t)Tv * A);
         }
-        prof.tick("attn_v2a", [&] { kernels::ltx2_attn_scalar(avq2r, avk2r, avv2, aattn3, Ta, Tv, d_.aheads, d_.ahd, stream); });
+        prof.tick("attn_v2a", [&] {
+            kernels::pixtral_vision_attn_split(avq2r, avk2r, avv2, aattn3, Ta, Tv, d_.aheads, d_.ahd, A, A, A, A,
+                                               false, act_, stream, 1);
+        });
         if (dbg_here) dump_dev(bp + "v2a_attn.bin", aattn3, (size_t)Ta * A);  // pre-head-gate
         kernels::vision_linear_bias(amoda2, b.v2a.gate, b.v2a.gateb, agate, Ta, d_.aheads, A, act_, stream);
         kernels::ltx2_head_gate(aattn3, agate, aattn3, Ta, d_.aheads, d_.ahd, act_, stream);

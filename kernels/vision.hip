@@ -435,10 +435,16 @@ __global__ void __launch_bounds__(kAttnThreads) attn_wmma_kernel(const uint16_t 
 // scheme as attn_wmma_kernel (log2-domain exp2, P rounded to BF16 via LDS for the P V matrix-core step) but with
 // independent q/k/v pointers + row strides, asymmetric n_q/n_kv, and a causal mask (query row r sees keys
 // j <= r + causal_off; causal_off < 0 = every query sees all keys). Keys past n_kv and rows past n_q are masked.
+template<int kD>
 __global__ void __launch_bounds__(kDitThreads)
     dit_attn_split_wmma_kernel(const uint16_t *q, const uint16_t *k, const uint16_t *v, uint16_t *out, int64_t n_q,
                                int64_t n_kv, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts, float scale,
                                int64_t causal_off) {
+    // Head dim is a template param so this tiled matrix-core path serves hd=128 (video self/cross
+    // attention) and hd=64 (audio<->video cross attention). Shadow the hd=128 globals so the body
+    // below stays head-dim agnostic.
+    constexpr int kDitD = kD;
+    constexpr int kDitLd = kD + 4;
     __shared__ __attribute__((aligned(16))) uint16_t qs[kDitRows * kDitLd];
     __shared__ __attribute__((aligned(16))) uint16_t ks[kDitKeys * kDitLd];
     __shared__ __attribute__((aligned(16))) uint16_t vt[kDitD * kDitKLd];
@@ -1055,7 +1061,7 @@ void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out,
         // per 128 query rows x head, 32-key tiles, online softmax. The scalar hd128 kernel is one
         // warp per (row, head) scanning every key with strided global loads - measured 0.23 TFLOPS
         // at n=2304 vs 10.5 TFLOPS here (45x); the Wan DiT self-attention is 77% of the forward.
-        dit_attn_split_wmma_kernel<<<dim3((unsigned)((n + kDitRows - 1) / kDitRows), (unsigned)heads), kDitThreads,
+        dit_attn_split_wmma_kernel<128><<<dim3((unsigned)((n + kDitRows - 1) / kDitRows), (unsigned)heads), kDitThreads,
                                      0, stream>>>(
             (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, n, ts, ts, ts, ts,
             scale, -1);
@@ -1076,8 +1082,9 @@ void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void
                                bool causal, Act act, hipStream_t stream, int force_attn) {
     const char *fn = "pixtral_vision_attn_split";
     STRIX_CHECK(n_q >= 1 && n_kv >= 1 && n_kv <= kMaxDitAttnSeq, fn, ": n_q=", n_q, " n_kv=", n_kv);
-    STRIX_CHECK(heads >= 1 && hd == 128, fn, ": expected hd=128, got ", hd);
-    const int64_t row_w = heads * 128;
+    STRIX_CHECK(heads >= 1 && (hd == 128 || hd == 64), fn, ": expected hd=128 or 64, got ", hd);
+    STRIX_CHECK(hd == 128 || act == Act::BF16, fn, ": hd=64 requires bf16");
+    const int64_t row_w = heads * hd;
     STRIX_CHECK(q_ts >= row_w && k_ts >= row_w && v_ts >= row_w && o_ts >= row_w, fn, ": strides ", q_ts, "/", k_ts,
                 "/", v_ts, "/", o_ts, " smaller than a row (", row_w, ")");
     const size_t es = act_elem_size(fn, act);
@@ -1097,11 +1104,18 @@ void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void
                                                                         (const float *)v, (float *)out, n_q, n_kv,
                                                                         heads, q_ts, k_ts, v_ts, o_ts, scale,
                                                                         causal_off);
-    else if (force_attn == 1 || (force_attn == 0 && (n_kv > kDitAttnMinWmma || n_q >= kDitAttnCrossWmmaMin)))
-        dit_attn_split_wmma_kernel<<<dim3((unsigned)((n_q + kDitRows - 1) / kDitRows), (unsigned)heads), kDitThreads,
-                                     0, stream>>>((const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v,
-                                                   (uint16_t *)out, n_q, n_kv, q_ts, k_ts, v_ts, o_ts, scale,
-                                                   causal_off);
+    else if (hd == 64 || force_attn == 1 ||
+             (force_attn == 0 && (n_kv > kDitAttnMinWmma || n_q >= kDitAttnCrossWmmaMin))) {
+        const dim3 wgrid((unsigned)((n_q + kDitRows - 1) / kDitRows), (unsigned)heads);
+        if (hd == 64)
+            dit_attn_split_wmma_kernel<64><<<wgrid, kDitThreads, 0, stream>>>(
+                (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n_q, n_kv, q_ts,
+                k_ts, v_ts, o_ts, scale, causal_off);
+        else
+            dit_attn_split_wmma_kernel<128><<<wgrid, kDitThreads, 0, stream>>>(
+                (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n_q, n_kv, q_ts,
+                k_ts, v_ts, o_ts, scale, causal_off);
+    }
     else
         pixtral_attn_hd128_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
             (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n_q, n_kv, heads, q_ts,
