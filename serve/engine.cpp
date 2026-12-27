@@ -1830,13 +1830,17 @@ void Engine::run(Job &job, Slot &sl) {
         };
         std::vector<OutputEvent> events;
         const auto feed_with_logprob = [&](int32_t tok_id, const LogitRows &lr, int64_t row_idx) -> bool {
-            std::optional<TokenLogprob> lp;
-            if (req.logprobs) lp = sampler.compute_logprob(lr, row_idx, tok_id, req.top_logprobs);
             const bool was_content = !parser.in_reasoning() && !parser.in_call();
+            // Only content can carry this token's score. Validate every row before watch_tok observes it.
+            std::optional<TokenLogprob> lp;
+            if (req.logprobs) {
+                if (was_content) lp = sampler.compute_logprob(lr, row_idx, tok_id, req.top_logprobs);
+                else sampler.check_logprob(lr, row_idx, tok_id);
+            }
             const size_t ev0 = events.size();
             const bool st = parser.feed(tok_id, events);
             watch_tok(tok_id);
-            if (lp.has_value()) {
+            if (req.logprobs) {
                 OutputEvent *content_ev = nullptr;
                 for (size_t ei = ev0; ei < events.size(); ++ei) {
                     if (events[ei].kind == OutputEvent::Kind::Content) {
@@ -1859,8 +1863,8 @@ void Engine::run(Job &job, Slot &sl) {
                                                     std::make_move_iterator(pending_lps.end()));
                         pending_lps.clear();
                     }
-                    if (was_content && now_content) content_ev->logprobs.push_back(std::move(*lp));
-                } else if (was_content && now_content) {
+                    if (lp && now_content) content_ev->logprobs.push_back(std::move(*lp));
+                } else if (lp && now_content) {
                     pending_lps.push_back(std::move(*lp));
                 }
             }

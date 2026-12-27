@@ -215,6 +215,10 @@ public:
     // Decode reuses sample()'s penalty buffer. Const callers keep independent scratch for concurrent reads.
     TokenLogprob compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k);
     TokenLogprob compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k) const;
+    // Run the same checks for a token whose score the parser cannot expose.
+    void check_logprob(const LogitRows &l, int64_t r, int32_t chosen_id) {
+        checked_logprob_row(l, r, chosen_id, pen_buf_);
+    }
 
 private:
     SamplingParams p_;
@@ -224,6 +228,8 @@ private:
     std::vector<float> pen_buf_;
     std::unordered_map<int32_t, int32_t> gen_counts_;
     std::deque<int32_t> pen_window_;
+    std::pair<const float *, float> checked_logprob_row(const LogitRows &l, int64_t r, int32_t chosen_id,
+                                                        std::vector<float> &scratch) const;
     TokenLogprob compute_logprob_impl(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k,
                                      std::vector<float> &scratch) const;
     const float *penalized_row(const float *logits, std::vector<float> &scratch) const;
