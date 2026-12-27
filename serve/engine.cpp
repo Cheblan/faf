@@ -1927,6 +1927,14 @@ void Engine::run(Job &job, Slot &sl) {
         // Suffix drafting (serve/suffix_draft.hpp): the slot's index follows sl.seq (synced here, appended per step -
         // sl.seq only grows inside this loop).
         const bool suffix_on = options_.suffix_draft && sl.be->has_mtp();
+        const bool adaptive = suffix_on && options_.suffix_adaptive && is_greedy && slots_.size() == 1 &&
+                              req.image_pos3.empty() && !so;
+        constexpr int64_t kCopyProof = 10;
+        const int64_t copy_limit = adaptive ? std::min({options_.suffix_draft_max, be_.max_chunk() - 1,
+                                                         be_.max_verify_rows() - 1}) : options_.suffix_draft_max;
+        const int64_t suffix_limit = adaptive ? std::min(kCopyProof, copy_limit) : copy_limit;
+        int64_t copy_next = -1;
+        bool copy_lookup = false;
         const int suffix_regime = is_greedy ? 0 : 1;
         // Persists per slot/regime across turns so short tool-call turns inherit the model's observed head rate.
         HeadRate &head_rate = sl.suffix_head_rate[suffix_regime];
@@ -1979,7 +1987,7 @@ void Engine::run(Job &job, Slot &sl) {
             return std::string();
         };
         const int64_t spec_max =
-            std::max<int64_t>(1, std::max<int64_t>(mtp_cfg.draft, suffix_on ? options_.suffix_draft_max : 0));
+            std::max<int64_t>(1, std::max<int64_t>(mtp_cfg.draft, suffix_on ? suffix_limit : 0));
         std::vector<Sampler::TruncDist> q_store((size_t)spec_max);
         std::vector<LmBackend::MtpDraftCands> draft_cands_store;
         if (leviathan) draft_cands_store.resize((size_t)spec_max);
@@ -2218,9 +2226,9 @@ void Engine::run(Job &job, Slot &sl) {
                 bool sfx_line_whole = false, sfx_line_single = false;
                 int64_t sfx_line_next = -1;
                 sfx.clear();
-                int64_t sfx_cap = suffix_on ? std::min<int64_t>(options_.suffix_draft_max, room) : 0;
+                int64_t sfx_cap = suffix_on ? std::min<int64_t>(suffix_limit, room) : 0;
                 if (suffix_on)
-                    sfx_cap = std::min(sfx_cap, arbiter_->suggested_draft_max(sl.index, options_.suffix_draft_max,
+                    sfx_cap = std::min(sfx_cap, arbiter_->suggested_draft_max(sl.index, suffix_limit,
                                                                               arbiter_->backend().max_verify_rows()));
                 // sfx holds a proposed chain: cut it at what a draft never carries, choose its length.
                 const auto sfx_choose = [&](int cls) {
@@ -2246,7 +2254,9 @@ void Engine::run(Job &job, Slot &sl) {
                         },
                         &r_sfx);
                     sfx_worth = r_sfx > head_rate.rate();
+                    if (sfx_k > 0) ++res.suffix_candidates;
                 };
+                int64_t copy_start = -1;
                 if (suffix_on) {
                     sl.suffix.append(sl.seq);
                     const int64_t n_seq = (int64_t)sl.seq.size();
@@ -2277,10 +2287,21 @@ void Engine::run(Job &job, Slot &sl) {
                         sfx_line_seen = std::max(sfx_line_seen, n_seq + 1);
                     }
                     if (m.len > 0 && sfx_cap > 0) {
+                        int64_t limit = sfx_cap;
+                        if (adaptive) {
+                            const int64_t end = lookup ? sl.suffix_lookup.size() : sfx_gen_start;
+                            if (m.next == copy_next && lookup == copy_lookup && m.len >= kCopyProof) {
+                                // The longer chain must fit the current page without advancing page reservation.
+                                const int64_t left = runtime::kKvPageSize - (n_seq & runtime::kKvPageMask) - 2;
+                                limit = std::max(limit, std::min({copy_limit, room, left, end - m.next}));
+                            }
+                            if (m.next + kCopyProof <= end) copy_start = m.next, copy_lookup = lookup;
+                        }
                         // The slot's own history runs on into id; the lookup view just ends.
-                        (lookup ? sl.suffix_lookup : sl.suffix).continuation(m, lookup ? -1 : id, sfx_cap, sfx);
+                        (lookup ? sl.suffix_lookup : sl.suffix).continuation(m, lookup ? -1 : id, limit, sfx);
                         sfx_choose(SuffixAcceptance::match_class(m.len));
                     }
+                    copy_next = -1;
                 }
 
                 float P_cum = 1.0f;
@@ -2316,8 +2337,9 @@ void Engine::run(Job &job, Slot &sl) {
                     // Stage 1: Pre-draft check (Cost mode only)
                     // Under Renewal-Reward Bellman option value, Auto LUT tests expected net benefit over the
                     // unbiased seen_bins distribution against draft step cost; Static keeps optimistic p=1.0 check.
-                    // (A suffix candidate keeps step 0: the head's first draft is its agreement check.)
-                    if (active_gate == Options::MtpGateRule::Cost && !(step == 0 && sfx_k > 0)) {
+                    // Only a competitive chain needs to force the head's agreement check in adaptive mode.
+                    const bool probe = step == 0 && sfx_k > 0 && (!adaptive || sfx_worth);
+                    if (active_gate == Options::MtpGateRule::Cost && !probe) {
                         if (is_auto_lut) {
                             const float draft_cost_eff = c_draft / (float)m;
                             if (active_lut.expected_option_value(mtp_regime, step, P_cum, tau_global, delta_verify,
@@ -2477,6 +2499,7 @@ void Engine::run(Job &job, Slot &sl) {
                         // drafter selection, HedgeSpec arXiv 2510.20064), so a bucket whose estimate is low still learns.
                         sfx_cf = !leviathan;
                         sfx_declined = true;
+                        ++res.suffix_declines;
                     }
                     if (d == im_end_ || d == eot_) break;
                     // A <tool_call> drafted inside the think block might need the think close fed ahead of it: no draft.
@@ -2611,6 +2634,11 @@ void Engine::run(Job &job, Slot &sl) {
                     if (suffix_round) {  // the head's rate stays the head's: it is what a suffix draft must beat
                         sl.suffix_acc.observe(suffix_regime, sfx_cls, sfx_lines, k, acc, ended || cut);
                         ++res.suffix_rounds, res.suffix_drafted_tokens += k, res.suffix_accepted_tokens += acc;
+                        if (adaptive && sfx_cls != SuffixAcceptance::kPrefix) {
+                            if (k > kCopyProof) ++res.suffix_extensions;
+                            if (copy_start >= 0 && acc == k && k >= kCopyProof && !ended && !cut)
+                                copy_next = copy_start + k + 1;  // the next round supplies its own first token
+                        }
                         if (sfx_cls == SuffixAcceptance::kPrefix) ++res.suffix_line_rounds;
                         // A line-prefix chain accepted to its line's end: the source line after it is due.
                         if (sfx_line_whole && acc == k) {

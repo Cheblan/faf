@@ -137,6 +137,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-draft` | `Int` | `1` to `15` | `7` | Maximum speculative chain length per verification pass (up to 7 candidate tokens). |
 | `suffix-draft` | `OnOff` | `on`, `off` | `on` | Model-free suffix drafting (SuffixDecoding, arXiv 2411.04975): when the MTP head's first draft agrees with the continuation of the context's longest earlier repeat (code re-emitted from a file, tool-call arguments, paths, quoted text), that continuation is verified instead of the head's chain. **Lossless** — the verify decides every token (greedy: argmax; `T > 0`: Leviathan with a point-mass `q`). See Section 6. |
 | `suffix-draft-max` | `Int` | `1` to `15` | `10` | Most suffix tokens per verify. The length itself is chosen per step from the calibrated verify cost curve and the online acceptance estimate. Solo verify has `1 + N <= 16` rows (`M <= 16` uses decode, `M >= 17` uses WMMA). |
+| `suffix-adaptive` | `OnOff` | `on`, `off` | `off` | Experimental gate for single-slot greedy text. Let weak matches follow the MTP cost gate and reserve suffix drafts over 10 tokens for continuous copies. |
 | `suffix-min-match` | `Int` | `3` to `16` | `4` | Minimum backward match length (tokens) required to trigger a suffix draft. `4` suppresses noisy 3-token false hits in free-form prose while preserving full speedup on code/diff/tool-call spans. |
 | `mtp-margin` | `Number` | `0.0` to `100.0` | `1.5` | Base logit margin between top-1 and top-2 candidates under greedy decoding (T = 0). Candidate is drafted only if logit_1 - logit_2 >= margin. |
 | `mtp-escalating-margin` | `OnOff` | `on`, `off` | `on` | Increases margin threshold with each successive step in the draft chain to suppress tail hallucinations. |
@@ -565,6 +566,14 @@ Live decode audits show `TVD_mean ≈ 9.2e-8 .. 1.14e-7` and `KLD_mean ≈ 1.4e-
 ---
 
 ## 6. Suffix Drafting (`--suffix-draft` & `--suffix-draft-max`)
+
+For an opt-in copy experiment use `--total-slots 1 --suffix-adaptive on --suffix-draft-max 15`.
+The first chain is capped at 10. After a fully accepted direct copy of at least 10 tokens, the next
+match may extend from the same source position, subject to the configured maximum, backend row
+limits, token budget and space on the current KV page. The head must agree and the target verifies
+every token. A miss resets the extension. The policy skips image prompts, grammar-constrained
+outputs, sampling and multi-slot servers. Those cases still use the configured `suffix-draft-max`.
+The default maximum of 10 enables only the weak-match gate when `suffix-adaptive` is on.
 
 Agentic coding turns re-emit long spans that already sit in the context: file contents being edited, diff context lines, tool-call arguments, paths, identifiers, quoted error text. The chained MTP head saturates at ~2.1–2.4 tokens per verify on such spans because its acceptance collapses after step 0. Suffix drafting adds a second, model-free drafter that is near-free on the host (`serve/suffix_draft.hpp`):
 

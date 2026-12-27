@@ -58,6 +58,8 @@ public:
                          std::set<size_t> head_misses = {})
         : vocab_(vocab), script_(std::move(script)), exact_head_(exact_head), head_misses_(std::move(head_misses)) {}
     int64_t capacity() const override { return 1 << 16; }
+    int64_t max_verify_rows() const override { return verify_budget; }
+    int64_t verify_budget = 16;
     int64_t logits_row() const override { return vocab_; }
     int64_t pos() const override { return (int64_t)ctx_.size(); }
     void reset() override { ctx_.clear(), snaps_.clear(); }
@@ -66,6 +68,7 @@ public:
     }
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits) override {
         ++forwards;
+        if (n_logits > 1) verifies.emplace_back(pos(), (int64_t)ids.size());
         std::vector<float> out((size_t)(n_logits * vocab_), 0.0f);
         for (size_t i = 0; i < ids.size(); ++i) {
             FAF_CHECK(ids[i] >= 0 && ids[i] < vocab_, "FakeBackend: id ", ids[i], " outside the vocabulary");
@@ -78,6 +81,7 @@ public:
     bool has_mtp() const override { return true; }
     // The head: the target's next token on the draft chain, wrong where the chain's hash says so (about 1 in 4).
     std::vector<float> forward_mtp(int32_t token_id, int64_t step) override {
+        ++drafts;
         if (step == 0) chain_ = ctx_;
         chain_.push_back(token_id);
         int32_t t = next(chain_);
@@ -100,7 +104,8 @@ public:
     std::string state_fingerprint() const override { return "fake"; }
     std::string describe() const override { return "fake copy model"; }
 
-    int64_t forwards = 0;
+    int64_t forwards = 0, drafts = 0;
+    std::vector<std::pair<int64_t, int64_t>> verifies;
 
 private:
     static void put(float *row, int32_t best) {
@@ -137,27 +142,33 @@ struct Run {
     std::vector<int32_t> tokens;
     std::string text;
     GenerationResult res;
-    int64_t forwards = 0;
+    int64_t forwards = 0, drafts = 0;
+    std::vector<std::pair<int64_t, int64_t>> verifies;
 };
 
 Run generate(const Tokenizer &tok, bool suffix, const std::vector<int32_t> &prompt, int64_t max_tokens,
              const std::vector<int32_t> &script = {}, bool exact_head = false,
-             const std::set<size_t> &head_misses = {}) {
+             const std::set<size_t> &head_misses = {}, int64_t limit = 0, bool adaptive = false,
+             double temperature = 0.0, bool expensive = false, int64_t budget = 16) {
     FakeBackend be(tok.size(), script, exact_head, head_misses);
+    be.verify_budget = budget;
     Engine::Options o;
     o.mtp_draft = 7;
     o.suffix_draft = suffix;
-    o.suffix_draft_max = 10;
+    if (limit) o.suffix_draft_max = limit;
+    o.suffix_adaptive = adaptive;
+    if (expensive) o.mtp_hw_profile.solo_verify_latencies = {0, 25, 50, 51, 52, 53, 54, 55, 56};
     o.think_nudge = false;
     // The auto gate prices rounds by wall clock, and these forwards take none: the back-off needs the cost table.
-    if (!head_misses.empty()) o.mtp_lut_mode = Engine::Options::MtpLutMode::Static;
+    if (!head_misses.empty() || limit) o.mtp_lut_mode = Engine::Options::MtpLutMode::Static;
     Run out;
     {
         Engine engine(be, tok, o);
         GenerationRequest req;
         req.prompt = prompt;
         req.max_tokens = max_tokens;
-        req.sampling.temperature = 0.0, req.sampling.top_k = 1, req.sampling.top_p = 1.0;
+        req.sampling.temperature = temperature, req.sampling.top_k = temperature ? 2 : 1, req.sampling.top_p = 1.0;
+        req.sampling.seed = 173;
         req.parser.thinking = script.empty();  // the scripted answer is plain content
         req.capture_tokens = true;
         auto sink = std::make_shared<Sink>();
@@ -169,14 +180,70 @@ Run generate(const Tokenizer &tok, bool suffix, const std::vector<int32_t> &prom
     FAF_CHECK(out.res.error.empty(), "generate: ", out.res.error);
     out.tokens = out.res.tokens;
     out.forwards = be.forwards;
+    out.drafts = be.drafts;
+    out.verifies = std::move(be.verifies);
     return out;
+}
+
+void test_adaptive(const Tokenizer &tok) {
+    // The second round starts near the end of a KV page. Its extension must stay on that page.
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 188; ++i) prompt.push_back(kPool0 + i);
+    for (int i = 0; i < 40; ++i) prompt.push_back(kPool0 + i);
+    auto script = prompt;
+    script.insert(script.end(), prompt.begin() + 40, prompt.begin() + 144);
+    auto run = [&](int64_t cap, bool adaptive, double t = 0.0, bool weak = false) {
+        return generate(tok, true, prompt, weak ? 2 : 104, script, true, {}, cap, adaptive, t, weak);
+    };
+    auto same = [](const Run &a, const Run &b) {
+        FAF_CHECK(a.tokens == b.tokens && a.text == b.text && a.res.finish_reason == b.res.finish_reason &&
+                      a.res.completion_tokens == b.res.completion_tokens, "adaptive copy changed the output");
+    };
+    const auto base = run(10, false), copy = run(15, true);
+    same(base, copy);
+    FAF_CHECK(copy.res.suffix_extensions > 0 && copy.res.decode_forwards < base.res.decode_forwards &&
+                  !copy.verifies.empty() && copy.verifies.front().second <= 11, "copy did not warm up and extend");
+    for (auto [pos, rows] : copy.verifies)
+        FAF_CHECK(rows <= 16 && (rows <= 11 || pos % 256 + rows + 1 <= 256), "extension crossed a page at ", pos);
+    std::printf("adaptive copy: %lld tokens, %lld -> %lld forwards, %lld extensions\n",
+                (long long)copy.res.completion_tokens, (long long)base.res.decode_forwards,
+                (long long)copy.res.decode_forwards, (long long)copy.res.suffix_extensions);
+    const auto small = run(7, true);
+    same(base, small);
+    for (auto [pos, rows] : small.verifies) FAF_CHECK(rows <= 8, "draft limit exceeded at ", pos);
+    const auto bounded = generate(tok, true, prompt, 104, script, true, {}, 15, true, 0, false, 12);
+    same(base, bounded);
+    for (auto [pos, rows] : bounded.verifies) FAF_CHECK(rows <= 12, "backend limit exceeded at ", pos);
+    const auto sampled = run(15, false, 0.7), control = run(15, true, 0.7);
+    same(sampled, control);
+    FAF_CHECK(sampled.verifies == control.verifies && sampled.drafts == control.drafts &&
+                  !control.res.suffix_extensions, "adaptive policy changed a sampled request");
+    const auto weak = run(10, false, 0, true), gated = run(15, true, 0, true);
+    same(weak, gated);
+    FAF_CHECK(gated.drafts < weak.drafts && gated.res.suffix_candidates > 0, "weak repeat forced a draft");
+    // A changed token inside the extension must restore the ordinary limit at once.
+    script[prompt.size() + 23] = kPool0 + 622;
+    const auto edited = run(15, true);
+    same(run(10, false), edited);
+    FAF_CHECK(edited.res.mtp_rollbacks > 0, "edit did not reject a speculative token");
+    const int64_t at = (int64_t)prompt.size() + 23;
+    bool inside = false, resumed = false;
+    for (auto [pos, rows] : edited.verifies) {
+        if (rows > 11 && pos < at && pos + rows > at) inside = true;
+        if (pos == at && rows <= 11) resumed = true;
+    }
+    FAF_CHECK(inside && resumed, "failed to return to the base limit after a rejected extension");
+    std::puts("adaptive copy: weak, sampled, capped and edited controls passed");
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-    FAF_CHECK(argc == 2, "usage: test_suffix_engine <tokenizer.json>");
+    FAF_CHECK(argc == 2 || (argc == 3 && std::string(argv[2]) == "--adaptive"),
+              "usage: test_suffix_engine <tokenizer.json> [--adaptive]");
     const Tokenizer tok(argv[1]);
+    test_adaptive(tok);
+    if (argc == 3) return 0;
     // A prompt holding a "file" (pool tokens) twice with edits between: what the fake model copies from.
     std::vector<int32_t> prompt = tok.encode("<|im_start|>user\nRewrite this file:\n");
     std::vector<int32_t> file;

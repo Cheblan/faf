@@ -390,6 +390,8 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "draft agrees with it (lossless: the verify decides every token)"},
         {"suffix-draft-max", K::Int, 1, 15, "10",
          "suffix drafting: most suffix tokens per verify (1..15 so 1+N <= 16 stays on the 0-ULP decode path)"},
+        {"suffix-adaptive", K::OnOff, 0, 0, "off",
+         "single-slot greedy text: gate weak repeats and reserve drafts beyond 10 for confirmed copies"},
         {"suffix-min-match", K::Int, 3, 16, "4",
          "suffix drafting: minimum backward match length (tokens) to trigger a suffix draft"},
         {"mtp-escalating-margin", K::OnOff, 0, 0, "on", "escalate MTP margin with draft depth (slope 0.08 per step)"},

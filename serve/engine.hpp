@@ -638,6 +638,7 @@ struct GenerationResult {
     double mtp_rb_draft_ms = 0;
     // Suffix drafts (serve/suffix_draft.hpp): also counted in mtp_drafted_tokens / mtp_accepted_tokens.
     int64_t suffix_rounds = 0, suffix_drafted_tokens = 0, suffix_accepted_tokens = 0;
+    int64_t suffix_candidates = 0, suffix_declines = 0, suffix_extensions = 0;
     int64_t suffix_line_rounds = 0;  // of suffix_rounds: the chain was a source line under a line prefix
     int64_t mtp_reject_at[kMtpMaxDraft] = {};  // rollbacks by drafts j accepted before the rejected one (last: j >= 3)
     double queue_ms = 0, prompt_ms = 0, decode_ms = 0;
@@ -825,6 +826,7 @@ public:
         // draft agrees with the continuation of the context's longest earlier repeat, that continuation (up to
         // suffix_draft_max tokens, length chosen by the verify cost curve) is verified instead of the head's chain.
         bool suffix_draft = true;
+        bool suffix_adaptive = false;  // single-slot greedy text only
         int64_t suffix_draft_max = 10;
         int suffix_min_match = 4;
         bool mtp_escalating_margin = true; // escalate MTP margin with draft depth (slope 0.08 per step)
