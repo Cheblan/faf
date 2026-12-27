@@ -842,11 +842,12 @@ void test_mtp_index_norm(hipStream_t stream) {
 }
 
 void test_mtp_cache_batch(hipStream_t stream) {
-    constexpr int64_t D = 256, I = 128, P = 256, T = 6, stride = P * (2 * D + I) + 64;
+    constexpr int64_t D = 256, I = 128, P = 256, T = 32, stride = P * (2 * D + I) + 64;
+    constexpr int64_t src = 2 * D, dst = 2 * stride;
     // Three ragged runs, including a page transition. Preserve padding and untouched rows too.
     const auto bt = DeviceBuffer<int32_t>::from_host({4, 0, 2, 5, 3, 1}, "MTP pages");
     struct Run { int first, n, pos, table; };
-    const Run runs[] = {{0, 2, 255, 0}, {2, 1, 0, 2}, {3, 3, 509, 4}};
+    const Run runs[] = {{0, 2, 255, 0}, {2, 1, 0, 2}, {3, 29, 483, 4}};
     std::mt19937 rng(8042);
     auto bits = [&](int64_t n) {
         std::vector<uint16_t> v(n);
@@ -866,19 +867,25 @@ void test_mtp_cache_batch(hipStream_t stream) {
         copy_k_idx(idx.get() + r.first * I, ref.get() + 2 * P * D, r.n, r.pos, I, Act::BF16, stream,
                    table, 2 * stride);
     }
-    auto store = [&](int n, Act act, int dim) {
-        return store_mtp_cache_batch(batch, n, kv.get(), 2 * D, idx.get(), got.get(), got.get() + P * D,
-                                     got.get() + 2 * P * D, dim, I, act, stream, 2 * stride);
+    auto store = [&](int n, Act act, int dim, int idim, int64_t row_stride, int64_t page_stride) {
+        return store_mtp_cache_batch(batch, n, kv.get(), row_stride, idx.get(), got.get(), got.get() + P * D,
+                                     got.get() + 2 * P * D, dim, idim, act, stream, page_stride);
     };
-    FAF_CHECK(!store(1, Act::BF16, D) && !store(T, Act::F32, D) && !store(T, Act::BF16, 128) &&
-                  !store(T + 1, Act::BF16, D) && !store(MtpCacheRows::kMax + 1, Act::BF16, D),
-              "MTP cache accepted unsupported rows");
+    FAF_CHECK(!store(1, Act::BF16, D, I, src, dst) && !store(T + 1, Act::BF16, D, I, src, dst) &&
+                  !store(T, Act::F32, D, I, src, dst) && !store(T, Act::BF16, 128, I, src, dst) &&
+                  !store(T, Act::BF16, D, 64, src, dst) && !store(T, Act::BF16, D, I, src - 1, dst) &&
+                  !store(T, Act::BF16, D, I, src, dst - 1) && !store(T, Act::BF16, D, I, src, P * D),
+              "MTP cache accepted unsupported rows or strides");
+    const auto last = batch.rows[T - 1];
+    batch.rows[T - 1].table = nullptr;
+    FAF_CHECK(!store(T, Act::BF16, D, I, src, dst), "MTP cache accepted missing page table");
+    batch.rows[T - 1] = last;
     FAF_HIP_CHECK(hipStreamSynchronize(stream), "MTP fallback sync");
     FAF_CHECK(got.to_host() == initial, "MTP cache fallback wrote data");
-    FAF_CHECK(store(T, Act::BF16, D), "MTP cache batch declined");
+    FAF_CHECK(store(T, Act::BF16, D, I, src, dst), "MTP cache batch declined");
     FAF_HIP_CHECK(hipStreamSynchronize(stream), "MTP cache sync");
     FAF_CHECK(got.to_host() == ref.to_host(), "MTP cache mismatch");
-    std::printf("[PASS] MTP cache batch: 3 runs, 6 rows, bitwise K/V/index and padding\n");
+    std::printf("[PASS] MTP cache batch: 3 runs, 32 rows, bitwise K/V/index and padding\n");
 }
 
 void test_mtp_dsa_batch(hipStream_t stream) {
