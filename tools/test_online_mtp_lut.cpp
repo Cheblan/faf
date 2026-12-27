@@ -302,6 +302,73 @@ void test_calib_fingerprint_grouped_threshold() {
     FAF_CHECK(fp4 != fp6, "calibration fingerprint must change when kGroupedMinTokens changes");
 }
 
+void test_group_cost() {
+    MtpHardwareProfile hw;
+    hw.draft_step_ms = 2.0f;
+    hw.draft_batch_step_ms = 5.0f;
+    for (int i = 1; i <= 24; ++i) hw.verify_latencies[i] = 10.0f + i + (i > 16 ? 3.0f : 0.0f);
+    // One queued 4-row run plus three active 4-row runs. The shared kernel changes shape at 17.
+    // No individual run needs a second index pass. Each pays its own draft scan, even with unequal lengths.
+    float draft = 0.0f, verify = 0.0f;
+    for (float scan : {0.0f, 0.25f, 2.0f}) {
+        const auto extra = [scan](int64_t rows) { return scan * ((rows + 15) / 16 + rows * 0.125f); };
+        const auto cost = hw.group_step_cost(3, 4, 4, 4, 1.5f, 0.75f, scan, extra);
+        FAF_CHECK(std::abs(cost.verify_ms - (2.0f + 0.125f * scan) * 0.75f) < 1e-5f,
+                  "a packed row boundary must not add a per-run scan");
+        draft += cost.draft_ms;
+        verify += cost.verify_ms;
+    }
+    FAF_CHECK(std::abs(draft - (4.0f + 2.25f) * 1.5f) < 1e-5f, "draft group undercharged");
+    FAF_CHECK(std::abs(verify - (6.0f + 0.125f * 2.25f) * 0.75f) < 1e-5f, "verify group overcharged");
+    const auto one = hw.group_step_cost(1, 4, 0, 2, 1, 1, 0, [](int64_t) { return 0; });
+    FAF_CHECK(one.total_ms() == 3.0f, "single drafter without position work");
+}
+
+void test_group_grid() {
+    FAF_CHECK(faf::mtp_group_nodes(1, 64).empty(), "solo uses the existing solo grid");
+    FAF_CHECK(faf::mtp_group_runs(2, 33).empty(), "cannot verify 33 rows in two 16-row runs");
+    for (int slots : {2, 3, 4, 8, 16}) {
+        for (int budget : {16, 17, 24, 32, 64}) {
+            const auto nodes = faf::mtp_group_nodes(slots, budget);
+            const int limit = std::min(budget, 16 * slots);
+            FAF_CHECK(nodes.back() == limit, "wrong calibration endpoint");
+            for (int k : {16, 17, 21, 22, 24, 25, 28, 29, 31, 32, 33}) {
+                FAF_CHECK(std::count(nodes.begin(), nodes.end(), k) == (k <= limit), "missing boundary ", k);
+            }
+            for (int rows : nodes) {
+                const auto runs = faf::mtp_group_runs(slots, rows);
+                FAF_CHECK((int)runs.size() == std::min(slots, rows), "invalid run count");
+                int total = 0;
+                for (int n : runs) {
+                    FAF_CHECK(n >= 1 && n <= 16, "invalid run length");
+                    total += n;
+                }
+                FAF_CHECK(total == rows, "unbalanced verify shape");
+            }
+        }
+    }
+}
+
+void test_group_cache() {
+    faf::test_support::TempDir dir("faf", "group_calib");
+    const auto cache = dir.path + "/cache.json";
+    auto fp = [&](int slots, int budget) {
+        return faf::compute_weights_fingerprint(dir.path + "/mock.faf", "qwen-test", 4, "en", "half-u",
+                                                nullptr, nullptr, nullptr, 6, slots, budget);
+    };
+    faf::MtpCalibratedProfile p;
+    p.fingerprint = fp(4, 64);
+    FAF_CHECK(faf::save_cached_profile(cache, p), "write short grid");
+    FAF_CHECK(!faf::load_cached_profile(cache, p.fingerprint, 64), "short grid must miss");
+    p.hw.verify_latencies.resize(65, 123.0f);
+    FAF_CHECK(faf::save_cached_profile(cache, p), "write full grid");
+    const auto loaded = faf::load_cached_profile(cache, p.fingerprint, 64);
+    FAF_CHECK(loaded && loaded->hw.get_verify_cost(64) == 123.0f, "packed grid round trip");
+    for (const auto &other : {fp(0, 0), fp(8, 64), fp(4, 32)}) {
+        FAF_CHECK(!faf::load_cached_profile(cache, other), "grid version, slots and row limit must isolate profiles");
+    }
+}
+
 void test_online_draft_temp_tuner() {
     faf::OnlineDraftTempTuner tuner;
     // Before warmup (kWarmupObs = 28), scale_for must keep the formula fallback (0.70 at T=1.0, 0.88 at T=0.6)
@@ -415,7 +482,14 @@ void test_cold_step_not_locked() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    test_group_cost();
+    test_group_grid();
+    test_group_cache();
+    if (argc == 2 && std::string(argv[1]) == "--group-cost") {
+        std::printf("PASS: test_online_mtp_lut --group-cost\n");
+        return 0;
+    }
     test_censoring_and_stop_cut();
     test_pava_monotonicity();
     test_bernoulli_convergence();

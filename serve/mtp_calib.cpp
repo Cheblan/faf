@@ -22,6 +22,27 @@ float compute_median(std::vector<float> values) {
     return 0.5f * (values[n / 2 - 1] + values[n / 2]);
 }
 
+std::vector<int> mtp_group_nodes(int slots, int64_t max_verify_rows) {
+    // Both sides of dispatch changes (panel, small dedup, grouped and tiled heads).
+    const int limit = (int)std::min<int64_t>(max_verify_rows, slots * 16);
+    std::vector<int> nodes;
+    if (slots < 2 || limit < 2) return nodes;
+    for (int k : {1, 2, 4, 6, 8, 12, 16, 17, 21, 22, 24, 25, 28, 29, 31, 32, 33, 48}) {
+        if (k >= limit) break;
+        nodes.push_back(k);
+    }
+    nodes.push_back(limit);
+    return nodes;
+}
+
+std::vector<int> mtp_group_runs(int slots, int rows) {
+    const int n = std::min(slots, rows);
+    if (n < 1 || rows > 16 * n) return {};
+    std::vector<int> counts((size_t)n, rows / n);
+    for (int s = 0; s < rows % n; ++s) ++counts[(size_t)s];
+    return counts;
+}
+
 std::string compute_weights_fingerprint(
     const std::string& weights_path,
     const std::string& model_id,
@@ -31,7 +52,9 @@ std::string compute_weights_fingerprint(
     uint64_t* out_strix_hash,
     uint64_t* out_file_size,
     int64_t* out_mtime,
-    int grouped_min_tokens
+    int grouped_min_tokens,
+    int group_slots,
+    int64_t max_verify_rows
 ) {
     struct stat st;
     uint64_t file_size = 0;
@@ -67,6 +90,7 @@ std::string compute_weights_fingerprint(
        << mtp_vocab_filter << "|"
        << gdn_precision << "|"
        << "grp" << grouped_min_tokens;
+    if (group_slots > 0) ss << "|packed-v1|slots" << group_slots << "|rows" << max_verify_rows;
 
     std::string desc = ss.str();
     uint64_t h1 = faf_hash64(desc.data(), desc.size());
@@ -83,7 +107,8 @@ std::string compute_weights_fingerprint(
 
 std::optional<MtpCalibratedProfile> load_cached_profile(
     const std::string& cache_file,
-    const std::string& fingerprint
+    const std::string& fingerprint,
+    int64_t max_verify_rows
 ) {
     std::ifstream f(cache_file);
     if (!f.is_open()) {
@@ -127,13 +152,15 @@ std::optional<MtpCalibratedProfile> load_cached_profile(
         if (v_step) res.hw.verify_step_ms = static_cast<float>(v_step->as_double("verify_step_ms"));
 
         const json::Value *grid = hw->find("verify_ms_grid");
-        if (grid && grid->is_array()) {
-            res.hw.verify_latencies.clear();
-            for (const auto &item : grid->as_array("verify_ms_grid")) {
-                res.hw.verify_latencies.push_back(static_cast<float>(item.as_double("grid_item")));
-            }
+        if (!grid || !grid->is_array()) return std::nullopt;
+        res.hw.verify_latencies.clear();
+        for (const auto &item : grid->as_array("verify_ms_grid")) {
+            const float value = static_cast<float>(item.as_double("grid_item"));
+            if (!std::isfinite(value) || (res.hw.verify_latencies.empty() ? value != 0.0f : value <= 0.0f))
+                return std::nullopt;
+            res.hw.verify_latencies.push_back(value);
         }
-        if (res.hw.verify_latencies.size() < 25) return std::nullopt;
+        if ((int64_t)res.hw.verify_latencies.size() <= std::max<int64_t>(24, max_verify_rows)) return std::nullopt;
 
         const json::Value *solo_grid = hw->find("solo_verify_ms_grid");
         if (solo_grid && solo_grid->is_array()) {

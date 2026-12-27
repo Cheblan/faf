@@ -11,6 +11,13 @@
 
 namespace faf {
 
+// The batch curve shares work across runs. Position-dependent work is charged to its own run.
+struct MtpStepCost {
+    float draft_ms;
+    float verify_ms;
+    float total_ms() const { return draft_ms + verify_ms; }
+};
+
 struct MtpHardwareProfile {
     float draft_step_ms = 1.64f;            // solo draft latency (m = 1)
     float draft_batch_step_ms = 1.64f;      // batched draft latency (m = n_slots)
@@ -50,7 +57,21 @@ struct MtpHardwareProfile {
         float frac = std::clamp((float)(m - 1) / (float)(total_slots - 1), 0.0f, 1.0f);
         return draft_step_ms + frac * (draft_batch_step_ms - draft_step_ms);
     }
+
+    template <class VerifyExtra>
+    MtpStepCost group_step_cost(int m, int slots, int64_t pending_rows, int64_t run_rows, float sd, float sv,
+                                float draft_extra, VerifyExtra verify_extra) const {
+        const int64_t rows = pending_rows + m * run_rows;
+        const float shared = (get_verify_cost(rows + m) - get_verify_cost(rows)) / (float)m;
+        // Other slots' position costs cancel in this slot's marginal, including already queued runs.
+        const float extra = verify_extra(run_rows + 1) - verify_extra(run_rows);
+        return {(get_draft_cost(m, slots) / (float)m + draft_extra) * sd, (shared + extra) * sv};
+    }
 };
+
+// Only calibrate realizable packed verifies. A run has one input token and at most 15 drafts.
+std::vector<int> mtp_group_nodes(int slots, int64_t max_verify_rows);
+std::vector<int> mtp_group_runs(int slots, int rows);
 
 struct MtpAcceptanceProfile {
     float alpha = 0.85f;
@@ -86,12 +107,15 @@ std::string compute_weights_fingerprint(
     uint64_t* out_strix_hash = nullptr,
     uint64_t* out_file_size = nullptr,
     int64_t* out_mtime = nullptr,
-    int grouped_min_tokens = 6
+    int grouped_min_tokens = 6,
+    int group_slots = 0,
+    int64_t max_verify_rows = 0
 );
 
 std::optional<MtpCalibratedProfile> load_cached_profile(
     const std::string& cache_file,
-    const std::string& fingerprint
+    const std::string& fingerprint,
+    int64_t max_verify_rows = 24
 );
 
 bool save_cached_profile(
