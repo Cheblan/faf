@@ -14,6 +14,7 @@
 #include "serve/tokenizer.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -53,49 +55,64 @@ float max_abs_diff(const std::vector<float> &a, const std::vector<float> &b) {
     return m;
 }
 
-void test_verify_tail() {
-    constexpr int64_t D = 256, G = kKv8Group, cap = 2 * G;
+template <typename Bits>
+void test_verify_tail_bits() {
+    constexpr Act act = sizeof(Bits) == 2 ? Act::BF16 : Act::F32;
+    constexpr int64_t D = 256, Q = 16 * D, W = Q + 2 * D, G = kKv8Group, P = runtime::kKvPageSize;
+    const int64_t stride = kv8_bytes(P, D) + P * 128 * sizeof(Bits);
+    auto bt = DeviceBuffer<int32_t>::from_host({1, 0}, "verify pages");
     std::mt19937 rng(913);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
-    auto data = [&](int64_t rows) {
-        std::vector<uint16_t> v(2 * rows * D);
-        for (auto &x : v) x = f2bf(dist(rng));
-        return DeviceBuffer<uint16_t>::from_host(v, "verify rows");
+    auto data = [&](int64_t n) {
+        std::vector<Bits> v(n);
+        for (auto &x : v) {
+            const float f = dist(rng);
+            if constexpr (sizeof(Bits) == 2) x = f2bf(f);
+            else x = std::bit_cast<uint32_t>(f);
+        }
+        return v;
     };
-    auto old = data(G), kv = data(G + 8);
-    DeviceBuffer<uint16_t> ref(old.size(), "reference tail"), spare(old.size(), "verify tail");
-    DeviceBuffer<uint8_t> a(kv8_bytes(cap, D), "reference store"), b(a.size(), "verify store");
+    auto qkv = DeviceBuffer<Bits>::from_host(data(7 * W), "verify QKV");
+    auto replacement = DeviceBuffer<Bits>::from_host(data(G * 2 * D), "new rows");
+    DeviceBuffer<Bits> q(7 * Q, "verify Q"), kv(7 * 2 * D, "saved verify KV");
+    split_dsa_q_kv8(qkv.get(), q.get(), kv.get(), 7, Q, D, act, nullptr);
     auto err = DeviceBuffer<uint32_t>::from_host({0, 0, 0}, "verify errors");
-    auto commit = [&](int64_t offset, int64_t n, int64_t pos, auto &in, auto &out, auto &store) {
-        const auto *k = kv.get() + offset * 2 * D;
-        kv8_commit(k, k + D, 2 * D, n, pos, in.get(), out.get(), store.get(), cap, D, Act::BF16,
-                   err.get(), nullptr);
-    };
+    const auto previous = data(2 * G * D), unused = data(2 * G * D);
+    const std::vector<uint8_t> initial(2 * stride, 0xa5);
     struct Case { int pos, verify, keep; bool reuse; };
-    for (const auto c : {Case{0, 5, 2, true}, Case{59, 4, 1, true}, Case{28, 4, 2, false},
-                         Case{29, 7, 2, false}, Case{29, 7, 4, false}}) {
+    for (const auto c : {Case{0, 5, 2, true}, Case{283, 4, 1, true}, Case{28, 4, 2, false},
+                         Case{253, 7, 2, false}, Case{253, 7, 3, false}, Case{253, 7, 4, false}}) {
         const bool reuse = kv8_tail_keeps_prefix(c.pos, c.verify);
         FAF_CHECK(reuse == c.reuse, "wrong tail path at pos ", c.pos, " T=", c.verify);
-        a.upload(std::vector<uint8_t>(a.size(), 0xa5));
-        b.upload(std::vector<uint8_t>(b.size(), 0xa5));
-        spare.upload(std::vector<uint16_t>(spare.size(), 0xdead));
-        commit(0, c.keep, c.pos, old, ref, a);
-        commit(0, c.verify, c.pos, old, spare, b);
-        if (!reuse) commit(0, c.keep, c.pos, old, spare, b);
-        const int next = c.pos + c.keep;
-        const auto x = ref.to_host(), y = spare.to_host();
-        for (int half = 0; half < 2; ++half) {
-            const size_t off = half * G * D;
-            FAF_CHECK(std::memcmp(x.data() + off, y.data() + off, next % G * D * sizeof(uint16_t)) == 0,
-                      "live tail mismatch at pos ", next, " half ", half);
-        }
-        // Replace discarded rows and compare every quantized byte when the next group closes.
-        commit(8, G - next % G, next, ref, old, a);
-        commit(8, G - next % G, next, spare, old, b);
-        FAF_CHECK(a.to_host() == b.to_host(), "continued KV8 store mismatch at pos ", next);
+        auto run = [&](bool skip) {
+            auto tail = DeviceBuffer<Bits>::from_host(previous, "tail");
+            auto spare = DeviceBuffer<Bits>::from_host(unused, "spare");
+            auto store = DeviceBuffer<uint8_t>::from_host(initial, "paged store");
+            auto commit = [&](const Bits *k, int64_t row_stride, int64_t n, int64_t pos) {
+                kv8_commit(k, k + D, row_stride, n, pos, tail.get(), spare.get(), store.get(), P, D, act,
+                           err.get(), nullptr, bt.get(), stride);
+            };
+            commit(qkv.get() + Q, W, c.verify, c.pos);
+            if (!skip) commit(kv.get(), 2 * D, c.keep, c.pos);
+            std::swap(tail, spare);
+            // Snapshots copy all slots, including the inactive suffix. Then replace the discarded rows.
+            auto snapshot = std::tuple{tail.to_host(), spare.to_host(), store.to_host()};
+            const int next = c.pos + c.keep;
+            commit(replacement.get(), 2 * D, G - next % G, next);
+            return std::pair{std::move(snapshot), store.to_host()};
+        };
+        const auto ref = run(false);
+        FAF_CHECK(ref == run(reuse), "KV8 verify snapshot or continuation mismatch at pos ", c.pos);
+        if (c.pos == 28) FAF_CHECK(ref != run(true), "boundary control failed to detect a stale tail");
     }
     report_kv8_error(err.to_host().data(), "verify tail");
-    std::printf("[PASS] KV8 partial verify: 2 reused, 3 replayed, bitwise live tails and continued stores\n");
+    std::printf("[PASS] KV8 %s partial verify: 2 reused, 4 replayed, both tails and paged stores bitwise exact\n",
+                act == Act::BF16 ? "BF16" : "F32");
+}
+
+void test_verify_tail() {
+    test_verify_tail_bits<uint16_t>();
+    test_verify_tail_bits<uint32_t>();
 }
 
 void test_shuffled_paged_kernels() {
