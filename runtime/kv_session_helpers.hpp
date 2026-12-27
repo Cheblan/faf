@@ -12,6 +12,13 @@
 
 namespace faf::runtime {
 
+// A partial keep can retain the verify's other tail buffer only if the entire verify stayed
+// inside one group. The live rows start at the same offset, including the fixed K and V halves
+// of KV8. Ending exactly on a boundary leaves no tail and still requires replay.
+constexpr bool kv_verify_reuse_tail(int64_t pos, int64_t verified_rows, int64_t group) {
+    return verified_rows < group - pos % group;
+}
+
 template <typename SeqState>
 void kv_ensure_rows(KvPagePool &pool, SeqState &sq, int64_t end, hipStream_t stream, const char *who) {
     if (end <= 0) return;

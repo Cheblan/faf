@@ -3746,13 +3746,15 @@ void Qwen4MoeSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                     Qwen4MoeSeqState &sq = *seqs_[(size_t)r.seq];
                     const int64_t p0 = sq.verify_pos, rbase = sq.verify_row_base;
                     const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
-                    kernels::qsa_block_keys(proj_.get() + (size_t)(rbase * mtp_qkv_stride + mtp_idx_k_offset) * e,
-                                            mtp_qkv_stride, r.rows, p0,
-                                            p0 % kernels::kQsaBlock ? sq.tail_mtp[sq.verify_mtp_tail_cur].get() : nullptr,
-                                            sq.tail_mtp[1 - sq.verify_mtp_tail_cur].get(), D.idx_d, ml.idx_k_norm, D.eps,
-                                            m_.inv_freq(), D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_,
-                                            m_.rope_scale(), mk_block_, sq.rope_delta, sq.d_block_table.get(),
-                                            page_stride);
+                    if (!runtime::kv_verify_reuse_tail(p0, sq.verify_rows, kernels::kQsaBlock)) {
+                        kernels::qsa_block_keys(proj_.get() + (size_t)(rbase * mtp_qkv_stride + mtp_idx_k_offset) * e,
+                                                mtp_qkv_stride, r.rows, p0,
+                                                p0 % kernels::kQsaBlock ? sq.tail_mtp[sq.verify_mtp_tail_cur].get() : nullptr,
+                                                sq.tail_mtp[1 - sq.verify_mtp_tail_cur].get(), D.idx_d, ml.idx_k_norm, D.eps,
+                                                m_.inv_freq(), D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_,
+                                                m_.rope_scale(), mk_block_, sq.rope_delta, sq.d_block_table.get(),
+                                                page_stride);
+                    }
                     FAF_HIP_CHECK(hipMemcpyAsync(sq.mtp_prev.get(), x_.get() + (size_t)((rbase + r.rows - 1) * n4) * e,
                                                    (size_t)n4 * e, hipMemcpyDeviceToDevice, stream_),
                                     "Qwen4MoeSession::keep_verify_batch: MTP previous streams");
@@ -3786,12 +3788,15 @@ void Qwen4MoeSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                         Qwen4MoeSeqState &sq = *seqs_[(size_t)r.seq];
                         const int64_t p0 = sq.verify_pos;
                         const int32_t *bt = sq.d_block_table.get();
-                        kernels::qsa_block_keys(sq.verify_in[li].get(), D.idx_d, r.rows, p0,
-                                                p0 % kernels::kQsaBlock ? sq.tail[sq.verify_tail_cur][li].get() : nullptr,
-                                                sq.tail[1 - sq.verify_tail_cur][li].get(), D.idx_d, l.idx_k_norm, D.eps,
-                                                m_.inv_freq(), D.rot, kv_pool_->attn_bk_base(ai), kKvPageQsaBlocks, act,
-                                                stream_, m_.rope_scale(), mk_block_, sq.rope_delta, bt, page_stride);
-                        if (kv_format_ == KvFormat::Q8) {
+                        if (!runtime::kv_verify_reuse_tail(p0, sq.verify_rows, kernels::kQsaBlock)) {
+                            kernels::qsa_block_keys(sq.verify_in[li].get(), D.idx_d, r.rows, p0,
+                                                    p0 % kernels::kQsaBlock ? sq.tail[sq.verify_tail_cur][li].get() : nullptr,
+                                                    sq.tail[1 - sq.verify_tail_cur][li].get(), D.idx_d, l.idx_k_norm, D.eps,
+                                                    m_.inv_freq(), D.rot, kv_pool_->attn_bk_base(ai), kKvPageQsaBlocks, act,
+                                                    stream_, m_.rope_scale(), mk_block_, sq.rope_delta, bt, page_stride);
+                        }
+                        if (kv_format_ == KvFormat::Q8 &&
+                            !runtime::kv_verify_reuse_tail(p0, sq.verify_rows, kernels::kKv8Group)) {
                             const int64_t W = D.hkv * D.hd;
                             const uint8_t *rows_kv = sq.verify_in[li].get() + (size_t)(kMaxLogits * D.idx_d) * e;
                             kernels::kv8_commit(rows_kv, rows_kv + (size_t)W * e, 2 * W, r.rows, p0,
@@ -3857,6 +3862,9 @@ void Qwen4MoeSession::keep_verify_prefix_seq(Qwen4MoeSeqState &sq, int64_t rows)
     const size_t e = es(act);
     const int64_t n4 = D.H * D.d, p0 = sq.verify_pos;
     const bool wmma = prefill_math_ == PrefillMath::WmmaBf16;
+    const bool text_bf16 = sq.pos3_host.empty() && act == Act::BF16;
+    const bool reuse_qsa = text_bf16 && runtime::kv_verify_reuse_tail(p0, sq.verify_rows, kernels::kQsaBlock);
+    const bool reuse_kv8 = text_bf16 && runtime::kv_verify_reuse_tail(p0, sq.verify_rows, kernels::kKv8Group);
     // mRoPE: the verify's rows (kept and rejected alike) are already in the history; the block keys of a
     // block completed within the kept rows replay with its first row's triple / the scalar base + delta -
     // exactly like the verify's own forward did.
@@ -3872,12 +3880,14 @@ void Qwen4MoeSession::keep_verify_prefix_seq(Qwen4MoeSeqState &sq, int64_t rows)
         const int64_t mtp_idx_k_offset = (D.idx_col + D.idx_h * D.idx_d) - mtp_row0;
         FAF_CHECK(mtp_row0 > 0 && mtp_qkv_stride > 0 && mtp_idx_k_offset >= 0, "MTP keep_verify_prefix offsets invalid");
         const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
-        kernels::qsa_block_keys(proj_.get() + (size_t)(rbase * mtp_qkv_stride + mtp_idx_k_offset) * e,
-                                mtp_qkv_stride, rows, p0,
-                                p0 % kernels::kQsaBlock ? sq.tail_mtp[sq.verify_mtp_tail_cur].get() : nullptr,
-                                sq.tail_mtp[1 - sq.verify_mtp_tail_cur].get(), D.idx_d, ml.idx_k_norm, D.eps, m_.inv_freq(),
-                                D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_, m_.rope_scale(),
-                                mk_block_, sq.rope_delta, sq.d_block_table.get(), page_stride);
+        if (!reuse_qsa) {
+            kernels::qsa_block_keys(proj_.get() + (size_t)(rbase * mtp_qkv_stride + mtp_idx_k_offset) * e,
+                                    mtp_qkv_stride, rows, p0,
+                                    p0 % kernels::kQsaBlock ? sq.tail_mtp[sq.verify_mtp_tail_cur].get() : nullptr,
+                                    sq.tail_mtp[1 - sq.verify_mtp_tail_cur].get(), D.idx_d, ml.idx_k_norm, D.eps, m_.inv_freq(),
+                                    D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_, m_.rope_scale(),
+                                    mk_block_, sq.rope_delta, sq.d_block_table.get(), page_stride);
+        }
         FAF_HIP_CHECK(hipMemcpyAsync(sq.mtp_prev.get(), x_.get() + (size_t)((rbase + rows - 1) * n4) * e,
                                        (size_t)n4 * e, hipMemcpyDeviceToDevice, stream_),
                         "Qwen4MoeSession::keep_verify_prefix: MTP previous streams");
@@ -3915,14 +3925,16 @@ void Qwen4MoeSession::keep_verify_prefix_seq(Qwen4MoeSeqState &sq, int64_t rows)
             const int ai = attn_idx_[li];
             const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
             const int32_t *bt = sq.d_block_table.get();
-            kernels::qsa_block_keys(sq.verify_in[li].get(), D.idx_d, rows, p0,
-                                    p0 % kernels::kQsaBlock ? sq.tail[sq.verify_tail_cur][li].get() : nullptr,
-                                    sq.tail[1 - sq.verify_tail_cur][li].get(), D.idx_d, l.idx_k_norm, D.eps,
-                                    m_.inv_freq(), D.rot, kv_pool_->attn_bk_base(ai), kKvPageQsaBlocks, act, stream_,
-                                    m_.rope_scale(), mk_block_, sq.rope_delta, bt, page_stride);
+            if (!reuse_qsa) {
+                kernels::qsa_block_keys(sq.verify_in[li].get(), D.idx_d, rows, p0,
+                                        p0 % kernels::kQsaBlock ? sq.tail[sq.verify_tail_cur][li].get() : nullptr,
+                                        sq.tail[1 - sq.verify_tail_cur][li].get(), D.idx_d, l.idx_k_norm, D.eps,
+                                        m_.inv_freq(), D.rot, kv_pool_->attn_bk_base(ai), kKvPageQsaBlocks, act, stream_,
+                                        m_.rope_scale(), mk_block_, sq.rope_delta, bt, page_stride);
+            }
             // 8-bit K/V: the groups completed within the kept rows and the tail, from the verify's saved rows and
             // the tail before it (its own commit wrote the other tail buffer, which this overwrites).
-            if (kv_format_ == KvFormat::Q8) {
+            if (kv_format_ == KvFormat::Q8 && !reuse_kv8) {
                 const int64_t W = D.hkv * D.hd;
                 const uint8_t *rows_kv = sq.verify_in[li].get() + (size_t)(kMaxLogits * D.idx_d) * e;
                 kernels::kv8_commit(rows_kv, rows_kv + (size_t)W * e, 2 * W, rows, p0,
