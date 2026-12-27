@@ -62,18 +62,35 @@ int main(int argc, char **argv) {
         cfg.defaults.top_k = settings.integer("top-k");
         cfg.defaults.top_p = settings.number("top-p");
 
+        const std::string vid_model = settings.text("video-gen-model");
+        STRIX_CHECK(vid_model == "wan" || vid_model == "ltx", "faf_video: video-gen-model must be 'wan' or 'ltx', got '",
+                    vid_model, "'");
         const std::string vid_dir = settings.text("video-gen-dir");
-        const std::string vid_tok = settings.text("video-tokenizer");
-        const std::string vid_txt = vid_dir + "/wan_txt.faf";
-        const std::string vid_dit = vid_dir + "/wan_dit.faf";
-        const std::string vid_vae = vid_dir + "/wan_vae.faf";
-        for (const std::string &need : {vid_tok, vid_txt, vid_dit, vid_vae})
-            STRIX_CHECK(std::filesystem::is_regular_file(need), "faf_video: ", need, " is missing");
 
-        std::unique_ptr<VideoGen> video_backend = make_wan_video_gen_backend(vid_tok, vid_txt, vid_dit, vid_vae);
+        std::unique_ptr<VideoGen> video_backend;
+        if (vid_model == "ltx") {
+            // LTX-2.5: connectors + joint video/audio DiT + conv-VAE + the VAE denorm-stats sidecar.
+            const std::string ltx_conn = vid_dir + "/ltx2_conn.faf";
+            const std::string ltx_dit = vid_dir + "/ltx2_dit.faf";
+            const std::string ltx_vae = vid_dir + "/ltx2_vae.faf";
+            const std::string ltx_norm = vid_dir + "/ltx2_vae_norm.bin";
+            for (const std::string &need : {ltx_conn, ltx_dit, ltx_vae, ltx_norm})
+                STRIX_CHECK(std::filesystem::is_regular_file(need), "faf_video: ", need, " is missing");
+            video_backend = make_ltx_video_gen_backend(ltx_conn, ltx_dit, ltx_vae, ltx_norm);
+            slog(LogLevel::Info, "startup: video role - %s", video_backend->describe().c_str());
+        } else {
+            // Wan2.2-TI2V-5B: sentencepiece tokenizer + UMT5 + DiT + VAE.
+            const std::string vid_tok = settings.text("video-tokenizer");
+            const std::string vid_txt = vid_dir + "/wan_txt.faf";
+            const std::string vid_dit = vid_dir + "/wan_dit.faf";
+            const std::string vid_vae = vid_dir + "/wan_vae.faf";
+            for (const std::string &need : {vid_tok, vid_txt, vid_dit, vid_vae})
+                STRIX_CHECK(std::filesystem::is_regular_file(need), "faf_video: ", need, " is missing");
+            video_backend = make_wan_video_gen_backend(vid_tok, vid_txt, vid_dit, vid_vae);
+            slog(LogLevel::Info, "startup: video role - %s (tokenizer %s)", video_backend->describe().c_str(),
+                 vid_tok.c_str());
+        }
         cfg.video = video_backend.get();
-        slog(LogLevel::Info, "startup: video role - %s (tokenizer %s)", video_backend->describe().c_str(),
-             vid_tok.c_str());
 
         HttpServer server(nullptr, nullptr, cfg);
         const int port = server.bind();

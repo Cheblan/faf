@@ -117,4 +117,13 @@ std::unique_ptr<VideoGen> make_wan_video_gen_backend(const std::string &tokenize
                                                      const std::string &dit_faf, const std::string &vae_faf,
                                                      const GenQuotaSubmit &submit = {});
 
+// The LTX-2.5 backend: loads the text-connector / joint video+audio DiT / conv-VAE .faf files plus a
+// VAE denorm-stats sidecar, runs connectors -> flow-match Euler DiT -> denorm -> VAE decode, and
+// GIF-encodes the frames. The Gemma4Unified text encoder is the one unwired stage (text_encode throws
+// until it is); STRIX_LTX2_TEST_TOKENS loads pre-computed connector tokens for pipeline testing.
+// Defined in serve/video_backend_ltx.cpp.
+std::unique_ptr<VideoGen> make_ltx_video_gen_backend(const std::string &conn_faf, const std::string &dit_faf,
+                                                     const std::string &vae_faf, const std::string &vae_norm_faf,
+                                                     const GenQuotaSubmit &submit = {});
+
 }  // namespace strix

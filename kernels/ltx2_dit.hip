@@ -77,57 +77,24 @@ __global__ void __launch_bounds__(kThreads) k_qkv_cat(const uint16_t *q, const u
 __global__ void __launch_bounds__(256) k_attn_scalar(const uint16_t *q, const uint16_t *k,
                                                      const uint16_t *v, uint16_t *out, int64_t n_q,
                                                      int64_t n_kv, int64_t heads, int64_t hd) {
-    // wave64-native: one 64-lane wave per (query row, head); hd <= 64 so each lane holds <= 1 element
+    // wave32-native: one 32-lane wave per (query row, head); hd <= 64 so each lane holds <= 2 elements
+    // (lane and lane+32). 32-lane butterfly reduction (off 16..1).
     const float scale = rsqrtf((float)hd);
-    const int64_t warps = (int64_t)gridDim.x * (blockDim.x >> 6);
+    const int64_t warps = (int64_t)gridDim.x * (blockDim.x >> 5);
     const uint64_t mask = 0xffffffffffffffffull;
-    const int64_t lane = threadIdx.x & 63;
-    for (int64_t w = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 6; w < n_q * heads; w += warps) {
-        const int64_t row = w / heads, h = w % heads;
-        const uint16_t *qp = q + (row * heads + h) * hd;
-        const int64_t stride = heads * hd;
-        const float qv = lane < hd ? bf16_bits_to_f32(qp[lane]) : 0.0f;
-        float m = -1e30f, s = 0.0f, o = 0.0f;
-        for (int64_t t = 0; t < n_kv; ++t) {
-            const uint16_t *kp = k + t * stride + h * hd;
-            float dot = lane < hd ? qv * bf16_bits_to_f32(kp[lane]) : 0.0f;
-            for (int off = 32; off > 0; off >>= 1) dot += __shfl_xor_sync(mask, dot, off);
-            dot *= scale;
-            const float mn = fmaxf(m, dot);
-            const float corr = (m == -1e30f) ? 0.0f : expf(m - mn);
-            const float p = expf(dot - mn);
-            s = s * corr + p;
-            const uint16_t *vp = v + t * stride + h * hd;
-            o = o * corr + p * (lane < hd ? bf16_bits_to_f32(vp[lane]) : 0.0f);
-            m = mn;
-        }
-        if (lane < hd) out[(row * heads + h) * hd + lane] = f32_to_bf16_bits(o / s);
-    }
-}
-
-// Masked variant of k_attn_scalar: tmask [n_kv] fp32, 0 = pad (excluded from the softmax); hd <= 128
-// (two elements per lane). tmask may be null (plain attention).
-__global__ void __launch_bounds__(256) k_attn_masked(const uint16_t *q, const uint16_t *k,
-                                                     const uint16_t *v, uint16_t *out, int64_t n_q,
-                                                     int64_t n_kv, int64_t heads, int64_t hd,
-                                                     const float *tmask) {
-    const float scale = rsqrtf((float)hd);
-    const int64_t warps = (int64_t)gridDim.x * (blockDim.x >> 6);
-    const uint64_t mask = 0xffffffffffffffffull;
-    const int64_t lane = threadIdx.x & 63;
-    for (int64_t w = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 6; w < n_q * heads; w += warps) {
+    const int64_t lane = threadIdx.x & 31;
+    for (int64_t w = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5; w < n_q * heads; w += warps) {
         const int64_t row = w / heads, h = w % heads;
         const uint16_t *qp = q + (row * heads + h) * hd;
         const int64_t stride = heads * hd;
         const float qv0 = lane < hd ? bf16_bits_to_f32(qp[lane]) : 0.0f;
-        const float qv1 = (64 + lane) < hd ? bf16_bits_to_f32(qp[64 + lane]) : 0.0f;
+        const float qv1 = (32 + lane) < hd ? bf16_bits_to_f32(qp[32 + lane]) : 0.0f;
         float m = -1e30f, s = 0.0f, o0 = 0.0f, o1 = 0.0f;
         for (int64_t t = 0; t < n_kv; ++t) {
-            if (tmask != nullptr && tmask[t] == 0.0f) continue;
             const uint16_t *kp = k + t * stride + h * hd;
             float dot = (lane < hd ? qv0 * bf16_bits_to_f32(kp[lane]) : 0.0f) +
-                        ((64 + lane) < hd ? qv1 * bf16_bits_to_f32(kp[64 + lane]) : 0.0f);
-            for (int off = 32; off > 0; off >>= 1) dot += __shfl_xor_sync(mask, dot, off);
+                        ((32 + lane) < hd ? qv1 * bf16_bits_to_f32(kp[32 + lane]) : 0.0f);
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(mask, dot, off);
             dot *= scale;
             const float mn = fmaxf(m, dot);
             const float corr = (m == -1e30f) ? 0.0f : expf(m - mn);
@@ -135,16 +102,65 @@ __global__ void __launch_bounds__(256) k_attn_masked(const uint16_t *q, const ui
             s = s * corr + p;
             const uint16_t *vp = v + t * stride + h * hd;
             o0 = o0 * corr + p * (lane < hd ? bf16_bits_to_f32(vp[lane]) : 0.0f);
-            o1 = o1 * corr + p * ((64 + lane) < hd ? bf16_bits_to_f32(vp[64 + lane]) : 0.0f);
+            o1 = o1 * corr + p * ((32 + lane) < hd ? bf16_bits_to_f32(vp[32 + lane]) : 0.0f);
+            m = mn;
+        }
+        if (lane < hd) out[(row * heads + h) * hd + lane] = f32_to_bf16_bits(o0 / s);
+        if ((32 + lane) < hd) out[(row * heads + h) * hd + 32 + lane] = f32_to_bf16_bits(o1 / s);
+    }
+}
+
+// Masked variant of k_attn_scalar: tmask [n_kv] fp32, 0 = pad (excluded from the softmax); hd <= 128
+// (four elements per lane on wave32: lane, lane+32, lane+64, lane+96). tmask may be null (plain
+// attention). 32-lane butterfly reduction (off 16..1).
+__global__ void __launch_bounds__(256) k_attn_masked(const uint16_t *q, const uint16_t *k,
+                                                     const uint16_t *v, uint16_t *out, int64_t n_q,
+                                                     int64_t n_kv, int64_t heads, int64_t hd,
+                                                     const float *tmask) {
+    const float scale = rsqrtf((float)hd);
+    const int64_t warps = (int64_t)gridDim.x * (blockDim.x >> 5);
+    const uint64_t mask = 0xffffffffffffffffull;
+    const int64_t lane = threadIdx.x & 31;
+    for (int64_t w = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5; w < n_q * heads; w += warps) {
+        const int64_t row = w / heads, h = w % heads;
+        const uint16_t *qp = q + (row * heads + h) * hd;
+        const int64_t stride = heads * hd;
+        const float qv0 = lane < hd ? bf16_bits_to_f32(qp[lane]) : 0.0f;
+        const float qv1 = (32 + lane) < hd ? bf16_bits_to_f32(qp[32 + lane]) : 0.0f;
+        const float qv2 = (64 + lane) < hd ? bf16_bits_to_f32(qp[64 + lane]) : 0.0f;
+        const float qv3 = (96 + lane) < hd ? bf16_bits_to_f32(qp[96 + lane]) : 0.0f;
+        float m = -1e30f, s = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (int64_t t = 0; t < n_kv; ++t) {
+            if (tmask != nullptr && tmask[t] == 0.0f) continue;
+            const uint16_t *kp = k + t * stride + h * hd;
+            float dot = (lane < hd ? qv0 * bf16_bits_to_f32(kp[lane]) : 0.0f) +
+                        ((32 + lane) < hd ? qv1 * bf16_bits_to_f32(kp[32 + lane]) : 0.0f) +
+                        ((64 + lane) < hd ? qv2 * bf16_bits_to_f32(kp[64 + lane]) : 0.0f) +
+                        ((96 + lane) < hd ? qv3 * bf16_bits_to_f32(kp[96 + lane]) : 0.0f);
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(mask, dot, off);
+            dot *= scale;
+            const float mn = fmaxf(m, dot);
+            const float corr = (m == -1e30f) ? 0.0f : expf(m - mn);
+            const float p = expf(dot - mn);
+            s = s * corr + p;
+            const uint16_t *vp = v + t * stride + h * hd;
+            o0 = o0 * corr + p * (lane < hd ? bf16_bits_to_f32(vp[lane]) : 0.0f);
+            o1 = o1 * corr + p * ((32 + lane) < hd ? bf16_bits_to_f32(vp[32 + lane]) : 0.0f);
+            o2 = o2 * corr + p * ((64 + lane) < hd ? bf16_bits_to_f32(vp[64 + lane]) : 0.0f);
+            o3 = o3 * corr + p * ((96 + lane) < hd ? bf16_bits_to_f32(vp[96 + lane]) : 0.0f);
             m = mn;
         }
         if (s == 0.0f) {
             if (lane < hd) out[(row * heads + h) * hd + lane] = 0;
+            if ((32 + lane) < hd) out[(row * heads + h) * hd + 32 + lane] = 0;
             if ((64 + lane) < hd) out[(row * heads + h) * hd + 64 + lane] = 0;
+            if ((96 + lane) < hd) out[(row * heads + h) * hd + 96 + lane] = 0;
             continue;
         }
         if (lane < hd) out[(row * heads + h) * hd + lane] = f32_to_bf16_bits(o0 / s);
-        if ((64 + lane) < hd) out[(row * heads + h) * hd + 64 + lane] = f32_to_bf16_bits(o1 / s);
+        if ((32 + lane) < hd) out[(row * heads + h) * hd + 32 + lane] = f32_to_bf16_bits(o1 / s);
+        if ((64 + lane) < hd) out[(row * heads + h) * hd + 64 + lane] = f32_to_bf16_bits(o2 / s);
+        if ((96 + lane) < hd) out[(row * heads + h) * hd + 96 + lane] = f32_to_bf16_bits(o3 / s);
     }
 }
 
@@ -238,6 +254,50 @@ __global__ void __launch_bounds__(kThreads) k_up_shuffle(const uint16_t *x, uint
     }
 }
 
+// per_token_rms_norm over the packed TE hidden states (pe [seq, C*L], L innermost). One thread per
+// (s, l); the C reduction is strided (stride L). Masked rows (mask[s] == 0) write zeros. FP32 math,
+// one rounding at the store; 1/sqrtf (correctly rounded) to match the rmsnorm_zc convention.
+__global__ void __launch_bounds__(kThreads) k_per_token_rmsnorm(const uint16_t *pe, const float *mask,
+                                                                uint16_t *out, int64_t seq, int64_t C, int64_t L,
+                                                                float eps) {
+    const int64_t total = seq * L;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t s = i / L, l = i % L;
+        const uint16_t *xp = pe + s * C * L + l;
+        uint16_t *op = out + s * C * L + l;
+        if (mask != nullptr && mask[s] == 0.0f) {
+            for (int64_t c = 0; c < C; ++c) op[c * L] = 0;
+            continue;
+        }
+        float ss = 0.0f;
+        for (int64_t c = 0; c < C; ++c) {
+            const float v = bf16_bits_to_f32(xp[c * L]);
+            ss += v * v;
+        }
+        const float inv = 1.0f / sqrtf(ss / (float)C + eps);
+        for (int64_t c = 0; c < C; ++c) op[c * L] = f32_to_bf16_bits(bf16_bits_to_f32(xp[c * L]) * inv);
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) k_scale_const(const uint16_t *x, float scale, uint16_t *out,
+                                                          int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x)
+        out[i] = f32_to_bf16_bits(bf16_bits_to_f32(x[i]) * scale);
+}
+
+__global__ void __launch_bounds__(kThreads) k_registers_gather(const uint16_t *in, const int32_t *order,
+                                                               int64_t n_valid, const uint16_t *registers,
+                                                               uint16_t *out, int64_t seq, int64_t dim,
+                                                               int64_t n_reg) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < seq * dim;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = i / dim, d = i % dim;
+        out[i] = (r < n_valid) ? in[(int64_t)order[r] * dim + d] : registers[(r % n_reg) * dim + d];
+    }
+}
+
 }  // namespace
 
 void ltx2_mod_ss(const void *x, const void *scale, const void *shift, void *out, int64_t n, Act act,
@@ -306,7 +366,7 @@ void ltx2_attn_scalar(const void *q, const void *k, const void *v, void *out, in
     STRIX_CHECK(n_q >= 1 && n_kv >= 1 && heads >= 1 && hd >= 2 && hd <= 64 && hd % 2 == 0,
                 "ltx2_attn_scalar: n_q=", n_q, " n_kv=", n_kv, " heads=", heads, " hd=", hd);
     const int64_t warps = n_q * heads;
-    const int64_t blocks = std::max<int64_t>(1, std::min<int64_t>((warps + 3) / 4, 8192));  // 4 waves per block
+    const int64_t blocks = std::max<int64_t>(1, std::min<int64_t>((warps + 7) / 8, 8192));  // 8 waves per block (wave32)
     k_attn_scalar<<<blocks, 256, 0, stream>>>((const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v,
                                               (uint16_t *)out, n_q, n_kv, heads, hd);
     STRIX_HIP_CHECK_LAUNCH("ltx2_attn_scalar", " n_q=", n_q, " n_kv=", n_kv, " heads=", heads, " hd=", hd);
@@ -318,7 +378,7 @@ void ltx2_attn_masked(const void *q, const void *k, const void *v, void *out, in
     STRIX_CHECK(n_q >= 1 && n_kv >= 1 && heads >= 1 && hd >= 2 && hd <= 128 && hd % 2 == 0,
                 "ltx2_attn_masked: n_q=", n_q, " n_kv=", n_kv, " heads=", heads, " hd=", hd);
     const int64_t warps = n_q * heads;
-    const int64_t blocks = std::max<int64_t>(1, std::min<int64_t>((warps + 3) / 4, 8192));  // 4 waves per block
+    const int64_t blocks = std::max<int64_t>(1, std::min<int64_t>((warps + 7) / 8, 8192));  // 8 waves per block (wave32)
     k_attn_masked<<<blocks, 256, 0, stream>>>((const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v,
                                               (uint16_t *)out, n_q, n_kv, heads, hd, tmask);
     STRIX_HIP_CHECK_LAUNCH("ltx2_attn_masked", " n_q=", n_q, " n_kv=", n_kv, " heads=", heads, " hd=", hd);
@@ -411,6 +471,39 @@ void ltx2_up_shuffle(const void *x, void *out, int64_t T, int64_t H, int64_t W, 
     const int64_t blocks = grid_for(n);
     k_up_shuffle<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, (uint16_t *)out, T, H, W, Cp, st, sh, sw);
     STRIX_HIP_CHECK_LAUNCH("ltx2_up_shuffle", act_name(act), " T=", T, " H=", H, " W=", W);
+}
+
+void ltx2_per_token_rmsnorm(const void *pe, const float *mask, void *out, int64_t seq, int64_t C, int64_t L,
+                            float eps, Act act, hipStream_t stream) {
+    STRIX_CHECK(pe != nullptr && out != nullptr, "ltx2_per_token_rmsnorm: null pointer");
+    STRIX_CHECK(seq >= 1 && C >= 1 && L >= 1, "ltx2_per_token_rmsnorm: seq=", seq, " C=", C, " L=", L);
+    STRIX_CHECK(act == Act::BF16, "ltx2_per_token_rmsnorm: activation dtype must be BF16, got ", (int)act);
+    const int64_t blocks = grid_for(seq * L);
+    k_per_token_rmsnorm<<<blocks, kThreads, 0, stream>>>((const uint16_t *)pe, mask, (uint16_t *)out, seq, C, L, eps);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_per_token_rmsnorm", act_name(act), " seq=", seq, " C=", C, " L=", L);
+}
+
+void ltx2_scale_const(const void *x, float scale, void *out, int64_t n, Act act, hipStream_t stream) {
+    STRIX_CHECK(x != nullptr && out != nullptr, "ltx2_scale_const: null pointer");
+    STRIX_CHECK(n >= 1 && n <= kMaxElems, "ltx2_scale_const: n = ", n);
+    STRIX_CHECK(act == Act::BF16, "ltx2_scale_const: activation dtype must be BF16, got ", (int)act);
+    const int64_t blocks = grid_for(n);
+    k_scale_const<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, scale, (uint16_t *)out, n);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_scale_const", act_name(act), " n=", n);
+}
+
+void ltx2_registers_gather(const void *in, const int32_t *order, int64_t n_valid, const void *registers, void *out,
+                           int64_t seq, int64_t dim, int64_t n_reg, Act act, hipStream_t stream) {
+    STRIX_CHECK(in != nullptr && order != nullptr && registers != nullptr && out != nullptr,
+                "ltx2_registers_gather: null pointer");
+    STRIX_CHECK(seq >= 1 && dim >= 1 && n_reg >= 1 && n_valid >= 0 && n_valid <= seq,
+                "ltx2_registers_gather: seq=", seq, " dim=", dim, " n_reg=", n_reg, " n_valid=", n_valid);
+    STRIX_CHECK(act == Act::BF16, "ltx2_registers_gather: activation dtype must be BF16, got ", (int)act);
+    const int64_t blocks = grid_for(seq * dim);
+    k_registers_gather<<<blocks, kThreads, 0, stream>>>((const uint16_t *)in, order, n_valid,
+                                                        (const uint16_t *)registers, (uint16_t *)out, seq, dim,
+                                                        n_reg);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_registers_gather", act_name(act), " seq=", seq, " dim=", dim);
 }
 
 }  // namespace strix::kernels

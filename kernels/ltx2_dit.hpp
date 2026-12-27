@@ -75,4 +75,22 @@ void ltx2_rope_split(const void *q, const float *cos, const float *sin, void *ou
 void ltx2_up_shuffle(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t Cp, int64_t st, int64_t sh,
                      int64_t sw, Act act, hipStream_t stream);
 
+// ---- LTX-2.5 text-connector kernels (runtime/ltx2_conn) ----
+
+// per_token_rms_norm over the packed TE hidden states. pe is the 4D [seq, C, L] tensor flattened
+// (L innermost, row stride C*L): for each (s, l) the variance is the mean of pe[s, c*L+l]^2 over
+// c in [0, C); out[s, c*L+l] = mask[s] ? pe * rsqrt(var + eps) : 0 (mask may be null = all valid).
+// The C stride makes this a strided reduction - one thread per (s, l), serial loop over C.
+void ltx2_per_token_rmsnorm(const void *pe, const float *mask, void *out, int64_t seq, int64_t C, int64_t L,
+                            float eps, Act act, hipStream_t stream);
+
+// out[i] = x[i] * scale (a single scalar broadcast over all n elements).
+void ltx2_scale_const(const void *x, float scale, void *out, int64_t n, Act act, hipStream_t stream);
+
+// Learnable-register tail replacement (LTX2ConnectorTransformer1d): out[r] = (r < n_valid) ?
+// in[order[r]] : registers[r % n_reg], for dim-wide rows. order [seq] int32 is the host-computed
+// stable argsort of (1 - mask) that gathers the valid tokens to the front in their original order.
+void ltx2_registers_gather(const void *in, const int32_t *order, int64_t n_valid, const void *registers,
+                           void *out, int64_t seq, int64_t dim, int64_t n_reg, Act act, hipStream_t stream);
+
 }  // namespace strix::kernels

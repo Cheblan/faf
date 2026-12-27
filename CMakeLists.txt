@@ -275,7 +275,7 @@ add_library(strix_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_t
     runtime/qwen_image_vae.cpp runtime/flux2_vae.cpp runtime/qwen_image_gen.cpp runtime/flux2_gen.cpp)
 target_link_libraries(strix_model_image PUBLIC strix_model_base)
 add_library(strix_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp
-    runtime/ltx2_gen.cpp runtime/ltx2_vae.cpp runtime/ltx2_avae.cpp runtime/ltx2_voc.cpp)
+    runtime/ltx2_gen.cpp runtime/ltx2_conn.cpp runtime/ltx2_vae.cpp runtime/ltx2_avae.cpp runtime/ltx2_voc.cpp)
 target_link_libraries(strix_model_video PUBLIC strix_model_base)
 # Aggregate for tools/tests that want everything (the role binaries link the split libs directly so the
 # linker drops the unused roles' kernels).
@@ -354,7 +354,7 @@ add_library(strix_serve_model_llm STATIC serve/qwen_session_backend.cpp serve/mi
 target_link_libraries(strix_serve_model_llm PUBLIC strix_serve strix_model_llm)
 add_library(strix_serve_image STATIC serve/gen_backend_impl.cpp serve/gen_backend_flux2.cpp)
 target_link_libraries(strix_serve_image PUBLIC strix_serve strix_model_image)
-add_library(strix_serve_video STATIC serve/video_backend_impl.cpp)
+add_library(strix_serve_video STATIC serve/video_backend_impl.cpp serve/video_backend_ltx.cpp)
 target_link_libraries(strix_serve_video PUBLIC strix_serve strix_model_video)
 add_library(strix_serve_model INTERFACE)
 target_link_libraries(strix_serve_model INTERFACE strix_serve_model_llm strix_serve_image strix_serve_video)
@@ -406,6 +406,9 @@ strix_add_exe(test_linear_q6 strix_kernels strix_formats)
 strix_add_exe(test_mistral5_kernels strix_kernels strix_formats)
 strix_add_exe(test_wan_vae_kernels strix_kernels)
 strix_add_exe(test_ltx2_voc_kernels strix_kernels)
+# test_ltx2_attn -- CPU-vs-GPU check of k_attn_scalar (ltx2_attn_scalar) at the connector audio
+# geometry (hd=64) and a few others; the connector parity mismatch localized here.
+strix_add_exe(test_ltx2_attn strix_kernels)
 strix_add_exe(test_mistral5_paged_kv strix_serve_model)
 strix_add_exe(test_mistral5_runtime strix_serve_model)
 strix_add_exe(test_mistral5_serve strix_serve_model)
@@ -418,6 +421,12 @@ strix_add_exe(smoke_flux2_txt strix_serve strix_model)
 # distilled 4-step denoise -> packed-latent dumps for tools/gold_flux2_gen.py's comparison.
 strix_add_exe(parity_flux2_gen strix_serve strix_model)
 strix_add_exe(parity_ltx2_gen strix_serve strix_model)
+# LTX-2.5 engine denoise-loop driver: chain the DiT across the golden's scheduler steps -> the
+# engine's own final packed latents (for VAE decode + golden-vs-engine video side-by-side).
+strix_add_exe(ltx2_denoise strix_serve strix_model)
+# LTX-2.5 connector parity: golden TE dump (prompt_embeds + prompt_mask) -> runtime/ltx2_conn's
+# Ltx2Conn forward -> video_tokens / audio_tokens vs golden (l2_rel + cos; house gate).
+strix_add_exe(parity_ltx2_conn strix_serve strix_model)
 strix_add_exe(parity_ltx2_vae strix_serve strix_model)
 strix_add_exe(parity_ltx2_avae strix_serve strix_model)
 # LTX-2.5 vocoder parity: golden mel_out.bin -> runtime/ltx2_voc's LTX2VocoderWithBWE forward -> wav vs
@@ -438,6 +447,9 @@ strix_add_exe(dump_wan_unipc strix_formats)
 strix_add_exe(gen_qwen_image strix_serve strix_model)
 strix_add_exe(test_gen_backend strix_serve_model)
 strix_add_exe(test_wan_video_backend strix_serve_video)
+# End-to-end LTX-2.5 video backend test (connectors-bypass -> DiT -> VAE -> GIF); TE unwired, so it
+# needs STRIX_LTX2_TEST_TOKENS pointing at pre-computed connector tokens.
+strix_add_exe(test_ltx_video_backend strix_serve_video)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_ngram_cache strix_model strix_formats strix_runtime)

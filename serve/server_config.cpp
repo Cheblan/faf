@@ -299,10 +299,14 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"image-tokenizer", K::Path, 0, 0, models_dir + "/Qwen-Image-2.1/processor/tokenizer.json",
          "the Qwen BPE tokenizer.json for image prompts"},
         {"video-gen", K::OnOff, 0, 0, "off",
-         "video generation (txt2vid): load the Wan2.2-TI2V-5B sentencepiece tokenizer / UMT5 / DiT / VAE and serve "
-         "POST /v1/videos (async job + GIF output); off (the default) loads nothing and the route answers 400"},
+         "video generation (txt2vid): load a txt2vid backend and serve POST /v1/videos (async job + GIF "
+         "output); off (the default) loads nothing and the route answers 400"},
+        {"video-gen-model", K::Text, 0, 0, "wan",
+         "which txt2vid backend video-gen loads: 'wan' (Wan2.2-TI2V-5B) or 'ltx' (LTX-2.5); video-gen-dir "
+         "must point at the matching model directory"},
         {"video-gen-dir", K::Path, 0, 0, models_dir + "/Wan2.2-TI2V-5B-faf",
-         "directory holding wan_txt.faf / wan_dit.faf / wan_vae.faf"},
+         "directory holding the selected backend's .faf files: wan -> wan_txt/wan_dit/wan_vae.faf; "
+         "ltx -> ltx2_conn/ltx2_dit/ltx2_vae.faf + ltx2_vae_norm.bin"},
         {"video-tokenizer", K::Path, 0, 0, models_dir + "/Wan2.2-TI2V-5B-Diffusers/tokenizer/tokenizer.json",
          "the Wan UMT5 sentencepiece tokenizer.json for video prompts"},
         {"tokenizer", K::Path, 0, 0, ckpt + "/tokenizer.json", "tokenizer.json"},

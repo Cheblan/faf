@@ -16,7 +16,8 @@ def load_bf16(p):
 
 def main():
     eng, probe = sys.argv[1], sys.argv[2]
-    names = sorted(f for f in os.listdir(probe) if f.startswith("blk00_s_"))
+    pfx = sys.argv[3] if len(sys.argv) > 3 else "blk00_s_"
+    names = sorted(f for f in os.listdir(probe) if f.startswith(pfx))
     worst = 0.0
     for n in names:
         ep = os.path.join(eng, n)
