@@ -5,6 +5,7 @@
 #include "runtime/mtp_inputs.hpp"
 #include "runtime/ngram_table.hpp"
 #include "runtime/prefill_profile.hpp"
+#include "runtime/qwen_verify.hpp"
 #include "runtime/uniq_experts_debug.hpp"
 #include "runtime/verify_profile.hpp"
 
@@ -2517,7 +2518,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                                       hist_w, ple_sigma_.get() + (size_t)(r.base * D.H), act, stream_);
                     kernels::ple_conv(hist_w, ple_sigma_.get() + (size_t)(r.base * D.H),
                                       ple_kv_.get() + (size_t)(r.base * D.ple_ld) * e, l.ple_conv, sh,
-                                      x_.get() + (size_t)(r.base * n4) * e, r.sq->ple_state.get(), act, stream_);
+                                      x_.get() + (size_t)(r.base * n4) * e, runtime::qwen_ple_state_out(*r.sq), act, stream_);
                     wbase += ple_S + r.Tr;
                 }
             }
@@ -3440,7 +3441,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                                     m_.inv_freq(), D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_,
                                     m_.rope_scale(), mk_block_, sq.rope_delta, bt, page_stride);
             sq.mtp_tail_cur = 1 - sq.mtp_tail_cur;
-            FAF_HIP_CHECK(hipMemcpyAsync(sq.mtp_prev.get(), at(x_, (r.base + r.Tr - 1) * n4), (size_t)n4 * e,
+            FAF_HIP_CHECK(hipMemcpyAsync(runtime::qwen_mtp_prev_out(sq), at(x_, (r.base + r.Tr - 1) * n4), (size_t)n4 * e,
                                            hipMemcpyDeviceToDevice, stream_),
                             "MTP previous streams");
         }
@@ -3504,7 +3505,7 @@ int64_t Qwen4MoeSession::pending_verify_seq() const {
 
 // One state's verify preparation, shared by the single-sequence and batched paths: the mRoPE before-state (the
 // forward appends the verify's rows; keep / drop decide), the spare set (allocated on the first use - it needs
-// the session's kMaxLogits row sizing), the kept small states, and the position / history bookkeeping. The
+// the session's kMaxLogits row sizing), and the position / history bookkeeping. The
 // caller then records the verify's ids, sets gdn_to_spare and runs the forward.
 void Qwen4MoeSession::verify_prep(Qwen4MoeSeqState &sq) {
     sq.verify_hist_before = sq.pos3_host;
@@ -3533,8 +3534,8 @@ void Qwen4MoeSession::verify_prep(Qwen4MoeSeqState &sq) {
         }
     }
     if (sq.verify_in.empty()) {
-        if (sq.ple_state.size()) sq.ple_state_kept = DeviceBuffer<uint8_t>(sq.ple_state.size(), "kept PLE conv state");
-        if (mtp_) sq.mtp_prev_kept = DeviceBuffer<uint8_t>(sq.mtp_prev.size(), "kept MTP previous streams");
+        if (sq.ple_state.size()) sq.ple_state_spare = DeviceBuffer<uint8_t>(sq.ple_state.size(), "spare PLE conv state");
+        if (mtp_) sq.mtp_prev_spare = DeviceBuffer<uint8_t>(sq.mtp_prev.size(), "spare MTP previous streams");
         const Qwen4MoeDims &D = m_.dims();
         const size_t e = es(m_.act());
         for (size_t l = 0; l < sq.conv_state.size(); ++l)
@@ -3545,9 +3546,6 @@ void Qwen4MoeSession::verify_prep(Qwen4MoeSeqState &sq) {
             else
                 sq.verify_in.emplace_back();
     }
-    // What the forward changes in place (small): kept for drop_verify. The GDN states go to the spare set.
-    copy_state(sq.ple_state, sq.ple_state_kept, stream_, "PLE conv state");
-    copy_state(sq.mtp_prev, sq.mtp_prev_kept, stream_, "MTP previous streams");
     sq.verify_pos = sq.pos, sq.verify_tail_cur = sq.tail_cur, sq.verify_mtp_tail_cur = sq.mtp_tail_cur,
         sq.verify_hist = sq.ple_hist;
     // The batch row / PLE window bases: 0 for a single-sequence verify (forward_batch_verify sets the batched
@@ -3556,7 +3554,7 @@ void Qwen4MoeSession::verify_prep(Qwen4MoeSeqState &sq) {
 }
 
 // forward_batch with the verify mechanism (the batched MTP verify): every run's state is prepared like
-// forward_verify's, the batched forward writes each verifying state's GDN states into its spare set and saves
+// forward_verify's, the batched forward writes GDN, PLE and MTP state into each spare set and saves
 // its rows for the prefix replay, and the batch's logits come back run-concatenated. Every run resolves with
 // keep_verify(seq, ..) / drop_verify(seq) before anything else runs on the session; the acceptance decisions
 // differ per run, so the engine resolves them one by one.
@@ -3589,10 +3587,11 @@ std::vector<float> Qwen4MoeSession::forward_batch_verify(std::vector<BatchRun> &
         sq.verify_ids = br.ids;
         sq.verify_rows = (int64_t)br.ids.size(), sq.verify_carry = 0;
         sq.verify_row_base = base, sq.verify_ple_wbase = wbase;
-        sq.gdn_to_spare = true;
         base += (int64_t)br.ids.size();
         if (ple_S) wbase += ple_S + (int64_t)br.ids.size();
     }
+    // A later run's preparation can throw. Only redirect writes once every spare is ready.
+    for (const BatchRun &br : runs) seqs_[(size_t)br.seq]->gdn_to_spare = true;
     std::vector<float> logits;
     try {
         logits = forward_batch(runs, nullptr, {});
@@ -3621,6 +3620,7 @@ void Qwen4MoeSession::keep_verify() {
 void Qwen4MoeSession::keep_verify_full(Qwen4MoeSeqState &sq) {
     std::swap(sq.conv_state, sq.conv_spare);
     std::swap(sq.rec_state, sq.rec_spare);
+    runtime::qwen_keep_ple_mtp(sq);
     // mRoPE: the verify's rows are kept - the history / delta already include them (forward appended them).
     sq.verify_hist_before.clear();
     sq.verify_pending = false, sq.verify_rows = 0, sq.verify_carry = 0;
@@ -3642,8 +3642,6 @@ void Qwen4MoeSession::drop_verify(int seq) {
 }
 
 void Qwen4MoeSession::drop_verify_seq(Qwen4MoeSeqState &sq) {
-    copy_state(sq.ple_state_kept, sq.ple_state, stream_, "PLE conv state");
-    copy_state(sq.mtp_prev_kept, sq.mtp_prev, stream_, "MTP previous streams");
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4MoeSession::drop_verify");
     sq.pos = sq.verify_pos, sq.tail_cur = sq.verify_tail_cur, sq.mtp_tail_cur = sq.verify_mtp_tail_cur,
         sq.ple_hist = sq.verify_hist;

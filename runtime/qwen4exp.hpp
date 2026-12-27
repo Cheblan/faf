@@ -435,12 +435,12 @@ struct Qwen4ExpSeqState {
     // mtp_input): a chain step's prev is the step before's mtp_x_, so if the stamp moved, another draft or
     // a forward interleaved and the chain must not continue (run_mtp refuses).
     uint64_t mtp_chain_xver = 0;
-    // forward_verify's machinery, per state (one verify in flight per state): the spare GDN states it writes
+    // forward_verify's machinery, per state (one verify in flight per state): the spare GDN, PLE and MTP state
     // (gdn_to_spare during it), what drop_verify puts back, whether a keep / drop is owed, and the verify's
     // saved rows / bookkeeping for keep_verify_prefix.
     std::vector<DeviceBuffer<uint8_t>> conv_spare;
     std::vector<DeviceBuffer<float>> rec_spare;
-    DeviceBuffer<uint8_t> ple_state_kept, mtp_prev_kept;
+    DeviceBuffer<uint8_t> ple_state_spare, mtp_prev_spare;
     bool gdn_to_spare = false, verify_pending = false;
     int64_t verify_pos = 0;
     int verify_tail_cur = 0, verify_mtp_tail_cur = 0;
@@ -684,8 +684,8 @@ public:
     const Candidates &candidates() const { return cand_host_; }  // from the last forward that wanted them
     std::vector<float> last_full_logits();  // recompute full rows from last_logits_src_ on shortlist fallback/audit
     std::vector<float> last_full_logits_slice(int64_t at, int64_t rows);  // recompute only rows [at, at+rows)
-    // Draft verification without a snapshot copy: forward_verify is forward() writing the GDN states into a spare
-    // set (the ones before it kept); then exactly one of keep_verify() (the spare set becomes current: as if it were
+    // Draft verification without a snapshot copy: forward_verify writes GDN, PLE and MTP state into a spare
+    // set, preserving the old state. Then exactly one of keep_verify() (the spare set becomes current: as if it were
     // forward()) or drop_verify() (the session is back where it was before the call - position, GDN, PLE, indexer
     // tails, MTP state), before any other call. The spare set (~110 MiB) is allocated on the first use.
     // pos3 (mRoPE): interleaved triples for the verify's rows (set_positions semantics; consumed here instead of
@@ -717,8 +717,8 @@ public:
     // vision / mRoPE path keeps its own code - and an image forward runs on seq 0, set_positions' only slot).
     std::vector<float> forward_batch(std::vector<BatchRun> &runs, const ImageInput *image = nullptr,
                                      const Qwen4ExpProbe &probe = nullptr);
-    // forward_batch with the verify mechanism (the batched MTP verify): each run's GDN states write to its
-    // state's spare set and its rows are saved per layer for the prefix replay; then every run is resolved
+    // forward_batch with the verify mechanism (the batched MTP verify): each run writes to its spare set
+    // and saves its rows per layer for the prefix replay. Then every run is resolved
     // with keep_verify() / drop_verify() below before anything else runs on the session.
     std::vector<float> forward_batch_verify(std::vector<BatchRun> &runs);
     // Resolve one run of a pending batched verify (the single-sequence calls above address the same machine
@@ -1093,7 +1093,7 @@ private:
     // the pending verify's replay state lives in the shared workspaces.
     int64_t pending_verify_seq() const;
     // The per-state halves of the verify mechanism, shared by the single-sequence and batched paths:
-    // verify_prep allocates the state's spare set, keeps the small states, and records the before-state (the
+    // verify_prep allocates the state's spare set and records the before-state (the
     // caller then sets st.gdn_to_spare and runs the forward); keep / drop are the resolution bodies.
     void verify_prep(Qwen4ExpSeqState &sq);
     void keep_verify_full(Qwen4ExpSeqState &sq);
