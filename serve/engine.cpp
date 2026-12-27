@@ -1929,6 +1929,7 @@ void Engine::run(Job &job, Slot &sl) {
         const bool suffix_on = options_.suffix_draft && sl.be->has_mtp();
         const bool adaptive = suffix_on && options_.suffix_adaptive && is_greedy && slots_.size() == 1 &&
                               req.image_pos3.empty() && !so;
+        const bool can_skip_probe = adaptive && be_.rebuilds_mtp_on_verify();
         constexpr int64_t kCopyProof = 10;
         const int64_t copy_limit = adaptive ? std::min({options_.suffix_draft_max, be_.max_chunk() - 1,
                                                          be_.max_verify_rows() - 1}) : options_.suffix_draft_max;
@@ -2305,7 +2306,7 @@ void Engine::run(Job &job, Slot &sl) {
 
                 // Only an uninterrupted copy from the same source can exceed kCopyProof here.
                 // Qwen rebuilds every MTP cache row at verify. Mistral can reuse the step-zero projection.
-                const bool direct = adaptive && sfx_k > kCopyProof && sfx_worth && !tok_.is_tekken() &&
+                const bool direct = can_skip_probe && sfx_k > kCopyProof && sfx_worth &&
                                     draft_max > 0 && mtp_backoff_tier == 0 && !prev_round_rollback;
                 if (direct) {
                     ids.insert(ids.end(), sfx.begin(), sfx.begin() + sfx_k);

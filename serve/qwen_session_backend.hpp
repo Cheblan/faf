@@ -44,6 +44,7 @@ public:
         return session_->forward(ids, n_logits);
     }
     bool has_mtp() const override { return session_->has_mtp(); }
+    bool rebuilds_mtp_on_verify() const override { return true; }
     float mtp_draft_step_ms() const override {
         if (!session_->has_mtp()) return 1.64f;
         if (model_.has_draft_head_2s()) {

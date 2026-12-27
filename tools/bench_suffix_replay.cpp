@@ -254,6 +254,7 @@ public:
     void keep_verify_prefix(const std::vector<int32_t> &, int64_t rows) override { cut(verify_at_ + rows), kept(rows); }
 
     bool has_mtp() const override { return true; }
+    bool rebuilds_mtp_on_verify() const override { return true; }
     Top2 forward_mtp_top2(int32_t token_id, int64_t step, float) override {
         ++counts.draft_steps, ++drafts_;
         const int64_t at = (int64_t)ctx_.size() + step;  // token_id's position; the draft is the token after it

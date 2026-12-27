@@ -127,6 +127,8 @@ public:
         return forward(ids, n_logits > 0);
     }
     virtual bool has_mtp() const { return false; }
+    // Verify reconstructs all MTP cache rows independently of any step-zero draft.
+    virtual bool rebuilds_mtp_on_verify() const { return false; }
     // Latency of one MTP draft step in milliseconds (used by Cost-gate)
     virtual float mtp_draft_step_ms() const { return 2.16f; }
     // Extra latency (ms) of one MTP draft step at sequence position `pos` (e.g. DSA indexer at pos > dsa_topk).

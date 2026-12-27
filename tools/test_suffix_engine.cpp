@@ -79,6 +79,8 @@ public:
         return out;
     }
     bool has_mtp() const override { return true; }
+    bool rebuilds_mtp_on_verify() const override { return rebuild_mtp; }
+    bool rebuild_mtp = true;
     // The head: the target's next token on the draft chain, wrong where the chain's hash says so (about 1 in 4).
     std::vector<float> forward_mtp(int32_t token_id, int64_t step) override {
         ++drafts;
@@ -149,9 +151,10 @@ struct Run {
 Run generate(const Tokenizer &tok, bool suffix, const std::vector<int32_t> &prompt, int64_t max_tokens,
              const std::vector<int32_t> &script = {}, bool exact_head = false,
              const std::set<size_t> &head_misses = {}, int64_t limit = 0, bool adaptive = false,
-             double temperature = 0.0, bool expensive = false, int64_t budget = 16) {
+             double temperature = 0.0, bool expensive = false, int64_t budget = 16, bool rebuild_mtp = true) {
     FakeBackend be(tok.size(), script, exact_head, head_misses);
     be.verify_budget = budget;
+    be.rebuild_mtp = rebuild_mtp;
     Engine::Options o;
     o.mtp_draft = 7;
     o.suffix_draft = suffix;
@@ -207,6 +210,11 @@ void test_adaptive(const Tokenizer &tok) {
         FAF_CHECK(rows <= 16 && (rows <= 11 || pos % 256 + rows + 1 <= 256), "extension crossed a page at ", pos);
     const auto ext = std::find_if(copy.verifies.begin(), copy.verifies.end(), [](auto v) { return v.second > 11; });
     FAF_CHECK(ext != copy.verifies.end() && copy.drafts < copy.res.suffix_rounds, "no direct copy observed");
+    // The same tokenizer on a backend that reuses the first projection must still probe every copy.
+    const auto probed = generate(tok, true, prompt, 104, script, true, {}, 15, true, 0, false, 16, false);
+    same(copy, probed);
+    FAF_CHECK(probed.res.suffix_extensions > 0 && probed.drafts >= probed.res.suffix_rounds &&
+                  probed.drafts > copy.drafts, "skipped a required backend probe");
     // A wrong head at the first extended token has no effect when no probe is made.
     const size_t next = (size_t)ext->first + 1;
     const auto wrong_head = generate(tok, true, prompt, 104, script, true, {next}, 15, true);
