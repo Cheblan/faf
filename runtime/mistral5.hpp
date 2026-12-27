@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -130,6 +131,8 @@ public:
         QWeightView moe_up_proj;
         QWeightView shared_w1, shared_w2;
         Mxfp4DeviceView experts_w1, experts_w2;
+        kernels::Ht3ExpertsView experts_ht3_w1, experts_ht3_w2;
+        bool experts_is_ht3 = false;
     };
 
     struct MtpHead {
@@ -294,6 +297,11 @@ public:
     kernels::AttnPrecision attention_precision() const { return attn_precision_; }
     kernels::GdpPrecision gdp_precision() const { return gdp_precision_; }
 
+    // Optional calibration capture hook fired per MoE block after moe_down_proj & router top-k.
+    using MoeLatHook =
+        std::function<void(int64_t block_idx, const void *moe_lat, const int32_t *moe_ids, int64_t T, hipStream_t)>;
+    void set_moe_lat_hook(MoeLatHook hook) { moe_lat_hook_ = std::move(hook); }
+
     std::vector<float> forward_image(const std::vector<int32_t> &ids, const ImageInput &image,
                                      int64_t n_logits = 1, int seq = 0);
     // Extract last-token mean-3-stream residual after each block (40 vectors of [d] F32) for refusal extraction.
@@ -426,6 +434,7 @@ private:
 
     // Shared scratch buffers
     kernels::Ht4Scratch ht4_sc_;
+    kernels::Ht3MoeScratch moe_ht3_sc_;
     bool ht4_x_packed_ = false;
     DeviceBuffer<uint8_t> streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_;
     DeviceBuffer<uint8_t> gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_, gdp_normed_;
@@ -482,6 +491,8 @@ private:
         DeviceBuffer<float> r;
     };
     std::optional<AblitState> ablit_;
+    MoeLatHook moe_lat_hook_;
+    int64_t cur_block_idx_ = -1;
     PrefillProfiler prof_;
 };
 

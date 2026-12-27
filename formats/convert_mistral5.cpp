@@ -255,7 +255,119 @@ Mistral5ConvertResult convert_mistral5_vision(const Mistral5ConvertOptions &opt,
     return Mistral5ConvertResult{total_bytes, src_names.size()};
 }
 
+static Mistral5ConvertResult transplant_mistral5_base_faf(const Mistral5ConvertOptions &opt) {
+    FAF_CHECK(!opt.prebuilt_ht3_experts_dir.empty(), "--base-faf requires --prebuilt-ht3-experts <dir>");
+    FafFile base(opt.base_faf_path);
+    CheckpointReader ht3_reader(opt.prebuilt_ht3_experts_dir, "model.safetensors.index.json");
+
+    auto meta = base.meta();
+    const bool truncated = (opt.max_blocks > 0);
+    if (truncated) {
+        meta["n_blocks"] = std::to_string(opt.max_blocks);
+        meta["truncated"] = "1";
+    }
+    const auto base_pack_it = meta.find("pack");
+    const std::string base_pack = (base_pack_it != meta.end()) ? base_pack_it->second : "";
+    meta["pack"] = (base_pack == "speedy-ht4" || base_pack == "64gb-ht3") ? "64gb-ht3" : "near-native-ht3";
+
+    std::vector<FafTensor> out_tensors;
+    std::vector<const FafTensor *> base_ptrs;
+    std::vector<bool> replaced;
+    size_t n_replaced = 0;
+
+    for (const auto &bt : base.tensors()) {
+        if (truncated) {
+            if (bt.name.rfind("mtp.", 0) == 0) continue;
+            if (bt.name.rfind("blk.", 0) == 0) {
+                size_t dot = bt.name.find('.', 4);
+                if (dot != std::string::npos) {
+                    int bi = std::atoi(bt.name.substr(4, dot - 4).c_str());
+                    if (bi >= opt.max_blocks) continue;
+                }
+            }
+        }
+        FafTensor ft;
+        ft.name = bt.name;
+        ft.shape = bt.shape;
+        ft.experts = bt.experts;
+        ft.parts = bt.parts;
+        const bool swap = (bt.encoding == FafEncoding::MXFP4 || bt.encoding == FafEncoding::HT3) &&
+                          ht3_reader.has(bt.name + ".q");
+        if (swap) {
+            ft.encoding = FafEncoding::HT3;
+            ft.group_size = 0;
+            ++n_replaced;
+        } else {
+            ft.encoding = bt.encoding;
+            ft.group_size = bt.group_size;
+        }
+        out_tensors.push_back(std::move(ft));
+        base_ptrs.push_back(&bt);
+        replaced.push_back(swap);
+    }
+    FAF_CHECK(n_replaced > 0, "convert_mistral5 --base-faf: no matching HT3 expert tensors found in ",
+              opt.prebuilt_ht3_experts_dir);
+
+    auto parent = std::filesystem::path(opt.out_path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    FafWriter writer(opt.out_path, std::move(meta), std::move(out_tensors));
+    std::printf("convert_mistral5: transplanting %zu HT3 tensors onto %s -> %s (%zu tensors, %.2f GiB)...\n",
+                n_replaced, opt.base_faf_path.c_str(), opt.out_path.c_str(), base_ptrs.size(),
+                static_cast<double>(writer.file_bytes()) / (1024.0 * 1024.0 * 1024.0));
+    std::fflush(stdout);
+
+    for (size_t i = 0; i < base_ptrs.size(); ++i) {
+        const FafTensor &bt = *base_ptrs[i];
+        if (!replaced[i]) {
+            for (const auto &c : bt.components) {
+                writer.write(i, c.role, base.data(bt, c.role), static_cast<size_t>(c.bytes));
+            }
+        } else {
+            const int64_t N = bt.shape[0], K = bt.shape[1], E = std::max<int64_t>(bt.experts, 1);
+            const auto &se_q = ht3_reader.get(bt.name + ".q");
+            const auto &se_su = ht3_reader.get(bt.name + ".su");
+            const auto &se_sv = ht3_reader.get(bt.name + ".sv");
+            const size_t q_bytes = static_cast<size_t>((N / 8) * K * 3);
+            const size_t su_one_bytes = static_cast<size_t>(K) * 4;
+            const size_t su_bytes = static_cast<size_t>(E * K) * 4;
+            const size_t sv_bytes = static_cast<size_t>(N) * 4;
+            FAF_CHECK(se_q.info->dtype == Dtype::U8 && se_q.info->byte_length == q_bytes, "bad HT3 q ", bt.name);
+            FAF_CHECK(se_su.info->dtype == Dtype::F32 &&
+                          (se_su.info->byte_length == su_bytes || se_su.info->byte_length == su_one_bytes),
+                      "bad HT3 su ", bt.name);
+            FAF_CHECK(se_sv.info->dtype == Dtype::F32 && se_sv.info->byte_length == sv_bytes, "bad HT3 sv ", bt.name);
+            writer.write(i, FafRole::Q, se_q.file->data(*se_q.info), q_bytes);
+            if (se_su.info->byte_length == su_bytes) {
+                writer.write(i, FafRole::Su, se_su.file->data(*se_su.info), su_bytes);
+            } else {
+                std::vector<uint8_t> su_rep(su_bytes);
+                const uint8_t *src = static_cast<const uint8_t *>(se_su.file->data(*se_su.info));
+                for (int64_t e = 0; e < E; ++e) {
+                    std::memcpy(su_rep.data() + static_cast<size_t>(e) * su_one_bytes, src, su_one_bytes);
+                }
+                writer.write(i, FafRole::Su, su_rep.data(), su_bytes);
+            }
+            writer.write(i, FafRole::Sv, se_sv.file->data(*se_sv.info), sv_bytes);
+            se_q.file->drop_pages(*se_q.info);
+            se_su.file->drop_pages(*se_su.info);
+            se_sv.file->drop_pages(*se_sv.info);
+        }
+        if ((i + 1) % 50 == 0 || i + 1 == base_ptrs.size()) {
+            std::printf("  [%zu / %zu] %s\n", i + 1, base_ptrs.size(), bt.name.c_str());
+            std::fflush(stdout);
+        }
+    }
+
+    const uint64_t total_bytes = writer.file_bytes();
+    writer.finish();
+    return Mistral5ConvertResult{total_bytes, base_ptrs.size()};
+}
+
 Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
+    if (!opt.base_faf_path.empty()) {
+        FAF_CHECK(!opt.out_path.empty(), "convert_mistral5: empty out_path");
+        return transplant_mistral5_base_faf(opt);
+    }
     FAF_CHECK(!opt.checkpoint_dir.empty() && !opt.out_path.empty(), "convert_mistral5: empty paths");
     const std::string params_text = read_text_file(opt.checkpoint_dir + "/params.json");
     const auto params = json::Value::parse(params_text);
@@ -309,10 +421,12 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
     }
 
     const bool has_ht4 = !opt.prebuilt_ht4_dir.empty();
+    const bool has_ht3_experts = !opt.prebuilt_ht3_experts_dir.empty();
     const bool truncated = (opt.max_blocks > 0 && opt.max_blocks < 40);
     std::map<std::string, std::string> meta;
     meta["arch"] = "mistral5";
-    meta["pack"] = has_ht4 ? "speedy-ht4" : "near-native";
+    meta["pack"] = has_ht3_experts ? (has_ht4 ? "64gb-ht3" : "near-native-ht3")
+                                   : (has_ht4 ? "speedy-ht4" : "near-native");
     if (truncated) meta["truncated"] = "1";
     meta["dim"] = std::to_string(dim);
     meta["n_blocks"] = std::to_string(blocks.size());
@@ -494,6 +608,16 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
             }
         }
     }
+    std::unique_ptr<CheckpointReader> ht3_reader;
+    if (has_ht3_experts) {
+        ht3_reader = std::make_unique<CheckpointReader>(opt.prebuilt_ht3_experts_dir, "model.safetensors.index.json");
+        for (auto &t : tasks) {
+            if (t.enc == FafEncoding::MXFP4 && ht3_reader->has(t.faf_name + ".q")) {
+                t.enc = FafEncoding::HT3;
+                t.group_size = 0;
+            }
+        }
+    }
     std::vector<FafTensor> faf_tensors;
     faf_tensors.reserve(tasks.size());
     for (const auto &t : tasks) {
@@ -572,6 +696,34 @@ Mistral5ConvertResult convert_mistral5(const Mistral5ConvertOptions &opt) {
             FAF_CHECK(se_sv.info->dtype == Dtype::F32 && se_sv.info->byte_length == sv_bytes, "bad HT4 sv ", t.faf_name);
             writer.write(i, FafRole::Q, se_q.file->data(*se_q.info), q_bytes);
             writer.write(i, FafRole::Su, se_su.file->data(*se_su.info), su_bytes);
+            writer.write(i, FafRole::Sv, se_sv.file->data(*se_sv.info), sv_bytes);
+            se_q.file->drop_pages(*se_q.info);
+            se_su.file->drop_pages(*se_su.info);
+            se_sv.file->drop_pages(*se_sv.info);
+        } else if (t.enc == FafEncoding::HT3) {
+            const int64_t N = t.shape[0], K = t.shape[1], E = std::max<int64_t>(t.experts, 1);
+            const auto &se_q = ht3_reader->get(t.faf_name + ".q");
+            const auto &se_su = ht3_reader->get(t.faf_name + ".su");
+            const auto &se_sv = ht3_reader->get(t.faf_name + ".sv");
+            const size_t q_bytes = static_cast<size_t>((N / 8) * K * 3);
+            const size_t su_one_bytes = static_cast<size_t>(K) * 4;
+            const size_t su_bytes = static_cast<size_t>(E * K) * 4;
+            const size_t sv_bytes = static_cast<size_t>(N) * 4;
+            FAF_CHECK(se_q.info->dtype == Dtype::U8 && se_q.info->byte_length == q_bytes, "bad HT3 q ", t.faf_name);
+            FAF_CHECK(se_su.info->dtype == Dtype::F32 &&
+                          (se_su.info->byte_length == su_bytes || se_su.info->byte_length == su_one_bytes),
+                      "bad HT3 su ", t.faf_name);
+            FAF_CHECK(se_sv.info->dtype == Dtype::F32 && se_sv.info->byte_length == sv_bytes, "bad HT3 sv ", t.faf_name);
+            writer.write(i, FafRole::Q, se_q.file->data(*se_q.info), q_bytes);
+            if (se_su.info->byte_length == su_bytes) {
+                writer.write(i, FafRole::Su, se_su.file->data(*se_su.info), su_bytes);
+            } else {
+                // Replicate shared [K] Rademacher sign vector into [E, K] so the on-disk layout stays uniform.
+                std::vector<uint8_t> su_rep(su_bytes);
+                const uint8_t *src = static_cast<const uint8_t *>(se_su.file->data(*se_su.info));
+                for (int64_t e = 0; e < E; ++e) std::memcpy(su_rep.data() + static_cast<size_t>(e) * su_one_bytes, src, su_one_bytes);
+                writer.write(i, FafRole::Su, su_rep.data(), su_bytes);
+            }
             writer.write(i, FafRole::Sv, se_sv.file->data(*se_sv.info), sv_bytes);
             se_q.file->drop_pages(*se_q.info);
             se_su.file->drop_pages(*se_su.info);

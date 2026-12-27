@@ -22,6 +22,7 @@
 #include "kernels/logits_bias.hpp"
 #include "kernels/logits_topk.hpp"
 #include "kernels/moe_grouped.hpp"
+#include "kernels/moe_ht3.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/moe_router.hpp"
 #include "kernels/mtp_pick.hpp"
@@ -196,8 +197,17 @@ Mistral5Model::Mistral5Model(const std::string &weights_path, Act act, bool allo
         b.moe_up_proj = w_->qw(bp + "moe_up_proj", {dims_.d, dims_.exp_latent});
         b.shared_w1 = w_->qw(bp + "shared_w1", {dims_.exp_hidden, dims_.d});
         b.shared_w2 = w_->qw(bp + "shared_w2", {dims_.d, dims_.exp_hidden});
-        b.experts_w1 = w_->mxfp4(bp + "experts.w1", {dims_.experts * dims_.exp_hidden, dims_.exp_latent});
-        b.experts_w2 = w_->mxfp4(bp + "experts.w2", {dims_.experts * dims_.exp_latent, dims_.exp_hidden});
+        const FafEncoding exp_enc = f.get(bp + "experts.w1").encoding;
+        if (exp_enc == FafEncoding::HT3) {
+            b.experts_ht3_w1 =
+                w_->ht3_experts(bp + "experts.w1", {dims_.experts * dims_.exp_hidden, dims_.exp_latent}, dims_.experts);
+            b.experts_ht3_w2 =
+                w_->ht3_experts(bp + "experts.w2", {dims_.experts * dims_.exp_latent, dims_.exp_hidden}, dims_.experts);
+            b.experts_is_ht3 = true;
+        } else {
+            b.experts_w1 = w_->mxfp4(bp + "experts.w1", {dims_.experts * dims_.exp_hidden, dims_.exp_latent});
+            b.experts_w2 = w_->mxfp4(bp + "experts.w2", {dims_.experts * dims_.exp_latent, dims_.exp_hidden});
+        }
     };
 
     blocks_.resize(static_cast<size_t>(dims_.n_blocks));
@@ -1359,6 +1369,9 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
     uint16_t *moe_up_packed = pack_moe_up ? x_packed_.get() : nullptr;
     void *moe_acc_dst = pack_moe_up ? nullptr : static_cast<void *>(moe_e_acc_.get());
     if (step == 2) {
+        if (moe_lat_hook_ && cur_block_idx_ >= 0) {
+            moe_lat_hook_(cur_block_idx_, moe_lat_.get(), moe_ids_.get(), T, stream_);
+        }
         if (T >= kMxfp4GroupedMinM) {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kMoeGrouped);
             const int64_t h_ld = (act == Act::BF16 && (dm.exp_hidden % 2048) == 0 && (dm.exp_latent % 64) == 0)
@@ -1366,25 +1379,50 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
                                      : dm.exp_hidden;
             moe_group_routes(moe_ids_.get(), T, dm.top_k, dm.experts, moe_ws_.get(), moe_ws_.size(), moe_err_.get(),
                              stream_);
-            linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
-                                                              moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale,
-                                                              act, stream_, h_ld);
-            linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
-                                                 moe_weights_.get(), moe_ws_.get(), moe_ws_.size(), moe_partial_.get(),
-                                                 T, dm.top_k, moe_acc_dst, act, stream_, b.moe_expert_norm,
-                                                 dm.norm_eps, h_ld, /*bf16_partial=*/(act == Act::BF16),
-                                                 moe_up_packed);
+            if (b.experts_is_ht3) {
+                linear_ht3_experts_gather_clamped_relu2_grouped(
+                    moe_lat_.get(), b.experts_ht3_w1, moe_ws_.get(), moe_ws_.size(), T, dm.top_k, moe_h_.get(),
+                    dm.clamp_scale, act, moe_ht3_sc_, stream_, h_ld, b.experts_ht3_w2.su,
+                    b.experts_ht3_w2.su_per_expert, /*force_h_rot_f16=*/true);
+                linear_ht3_experts_combine_grouped(
+                    moe_h_.get(), b.experts_ht3_w2, moe_ids_.get(), moe_weights_.get(), moe_ws_.get(), moe_ws_.size(),
+                    moe_partial_.get(), T, dm.top_k, moe_acc_dst, act, moe_ht3_sc_, stream_, b.moe_expert_norm,
+                    dm.norm_eps, h_ld, /*bf16_partial=*/(act == Act::BF16), moe_up_packed, /*h_is_rot_f16=*/true);
+            } else {
+                linear_mxfp4_experts_gather_clamped_relu2_grouped(moe_lat_.get(), b.experts_w1, dm.experts,
+                                                                  moe_ws_.get(), moe_ws_.size(), T, dm.top_k,
+                                                                  moe_h_.get(), dm.clamp_scale, act, stream_, h_ld);
+                linear_mxfp4_experts_combine_grouped(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
+                                                     moe_weights_.get(), moe_ws_.get(), moe_ws_.size(),
+                                                     moe_partial_.get(), T, dm.top_k, moe_acc_dst, act, stream_,
+                                                     b.moe_expert_norm, dm.norm_eps, h_ld,
+                                                     /*bf16_partial=*/(act == Act::BF16), moe_up_packed);
+            }
         } else if (T >= 2) {
             VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kMoeGu);
             moe_dedup_small(moe_ids_.get(), T, dm.top_k, dm.experts, moe_ws_.get(), moe_ws_.size(), moe_err_.get(),
                             stream_);
-            linear_mxfp4_experts_gather_clamped_relu2_dedup(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
-                                                            moe_ws_.size(), T, dm.top_k, moe_h_.get(), dm.clamp_scale, act,
-                                                            stream_);
+            if (b.experts_is_ht3) {
+                linear_ht3_experts_gather_clamped_relu2_dedup(
+                    moe_lat_.get(), b.experts_ht3_w1, moe_ids_.get(), moe_ws_.get(), moe_ws_.size(), T, dm.top_k,
+                    moe_h_.get(), dm.clamp_scale, act, moe_ht3_sc_, moe_err_.get(), stream_, b.experts_ht3_w2.su,
+                    b.experts_ht3_w2.su_per_expert, /*force_h_rot_f16=*/true);
+            } else {
+                linear_mxfp4_experts_gather_clamped_relu2_dedup(moe_lat_.get(), b.experts_w1, dm.experts, moe_ws_.get(),
+                                                                moe_ws_.size(), T, dm.top_k, moe_h_.get(),
+                                                                dm.clamp_scale, act, stream_);
+            }
         } else {
             VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kMoeGu);
-            linear_mxfp4_experts_gather_clamped_relu2(moe_lat_.get(), b.experts_w1, dm.experts, moe_ids_.get(), T,
-                                                      dm.top_k, moe_h_.get(), dm.clamp_scale, act, stream_);
+            if (b.experts_is_ht3) {
+                linear_ht3_experts_gather_clamped_relu2(
+                    moe_lat_.get(), b.experts_ht3_w1, moe_ids_.get(), T, dm.top_k, moe_h_.get(), dm.clamp_scale, act,
+                    moe_ht3_sc_, moe_err_.get(), stream_, b.experts_ht3_w2.su, b.experts_ht3_w2.su_per_expert,
+                    /*force_h_rot_f16=*/true);
+            } else {
+                linear_mxfp4_experts_gather_clamped_relu2(moe_lat_.get(), b.experts_w1, dm.experts, moe_ids_.get(), T,
+                                                          dm.top_k, moe_h_.get(), dm.clamp_scale, act, stream_);
+            }
         }
         return true;
     }
@@ -1392,13 +1430,28 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
         if (T >= kMxfp4GroupedMinM) return true;  // combined in step 2
         VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kMoeDn);
         if (T >= 2) {
-            linear_mxfp4_experts_combine_dedup(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(),
-                                               moe_ws_.get(), moe_ws_.size(), moe_partial_.get(), T, dm.top_k,
-                                               moe_e_acc_.get(), act, stream_, b.moe_expert_norm, dm.norm_eps);
+            if (b.experts_is_ht3) {
+                linear_ht3_experts_combine_dedup(moe_h_.get(), b.experts_ht3_w2, moe_ids_.get(), moe_weights_.get(),
+                                                 moe_ws_.get(), moe_ws_.size(), moe_partial_.get(), T, dm.top_k,
+                                                 moe_e_acc_.get(), act, moe_ht3_sc_, moe_err_.get(), stream_,
+                                                 b.moe_expert_norm, dm.norm_eps, /*h_is_rot_f16=*/true);
+            } else {
+                linear_mxfp4_experts_combine_dedup(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(),
+                                                   moe_weights_.get(), moe_ws_.get(), moe_ws_.size(),
+                                                   moe_partial_.get(), T, dm.top_k, moe_e_acc_.get(), act, stream_,
+                                                   b.moe_expert_norm, dm.norm_eps);
+            }
         } else {
-            linear_mxfp4_experts_combine(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(), T,
-                                         dm.top_k, moe_e_acc_.get(), act, stream_, moe_partial_.get(), b.moe_expert_norm,
-                                         dm.norm_eps);
+            if (b.experts_is_ht3) {
+                linear_ht3_experts_combine(moe_h_.get(), b.experts_ht3_w2, moe_ids_.get(), moe_weights_.get(), T,
+                                           dm.top_k, moe_e_acc_.get(), act, moe_ht3_sc_, moe_partial_.get(),
+                                           moe_err_.get(), stream_, b.moe_expert_norm, dm.norm_eps,
+                                           /*h_is_rot_f16=*/true);
+            } else {
+                linear_mxfp4_experts_combine(moe_h_.get(), b.experts_w2, dm.experts, moe_ids_.get(), moe_weights_.get(),
+                                             T, dm.top_k, moe_e_acc_.get(), act, stream_, moe_partial_.get(),
+                                             b.moe_expert_norm, dm.norm_eps);
+            }
         }
         return true;
     }
@@ -1481,6 +1534,12 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
 
 void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool save_verify, bool mixer_x_ready,
                                 const Mistral5Model::Block *next_block, const Mistral5BlockInfo *next_info) {
+    struct BlockIdxGuard {
+        int64_t &slot;
+        int64_t prev;
+        BlockIdxGuard(int64_t &s, int64_t v) : slot(s), prev(s) { slot = v; }
+        ~BlockIdxGuard() { slot = prev; }
+    } b_guard(cur_block_idx_, b_idx);
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const Mistral5BlockInfo &bi = dm.blocks[static_cast<size_t>(b_idx)];

@@ -16,6 +16,7 @@
 #include "runtime/device_buffer.hpp"
 #include "common/hip_runtime.hpp"
 #include "formats/faf.hpp"
+#include "runtime/mistral5.hpp"
 #include "runtime/qwen4exp.hpp"
 #include "runtime/qwen4moe.hpp"
 #include "runtime/qweight.hpp"
@@ -135,7 +136,7 @@ DumpConfig parse_args(int argc, char **argv) {
             FAF_FAIL("dump_logits: unknown argument '", a, "'");
         }
     }
-    if (c.weights.empty() || c.ngram.empty() || c.out_dir.empty() || (c.jsonl.empty() == c.ids_bin.empty())) {
+    if (c.weights.empty() || c.out_dir.empty() || (c.jsonl.empty() == c.ids_bin.empty())) {
         usage(argv[0]);
         std::exit(2);
     }
@@ -323,6 +324,78 @@ void run_dump(const DumpConfig &cfg, const std::vector<Window> &wins) {
               << cfg.out_dir << std::endl;
 }
 
+void run_dump_mistral5(const DumpConfig &cfg, const std::vector<Window> &wins) {
+    const auto t0 = std::chrono::steady_clock::now();
+    int64_t max_len = 0;
+    for (const auto &win : wins) max_len = std::max<int64_t>(max_len, (int64_t)win.ids.size());
+    const int64_t chunk = std::min<int64_t>(cfg.chunk, max_len);
+    const int64_t cap = max_len + 64;
+
+    Mistral5Model model(cfg.weights, cfg.act);
+    const int64_t V = model.dims().vocab;
+    const bool kv_q8 = (cfg.kv == KvFormat::Q8);
+    Mistral5Session session(model, cap, chunk, /*n_seqs=*/1, /*use_mtp=*/false, /*pool_capacity=*/0, kv_q8);
+
+    std::cout << "dump_logits [mistral5]: weights=" << cfg.weights << " windows=" << wins.size()
+              << " max_len=" << max_len << " chunk=" << chunk << " vocab=" << V
+              << " kv=" << (kv_q8 ? "q8" : "bf16") << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
+              << std::endl;
+
+    int64_t total_rows_written = 0;
+    uint64_t total_bytes_written = 0;
+
+    for (size_t wi = 0; wi < wins.size(); ++wi) {
+        const Window &win = wins[wi];
+        const auto tw = std::chrono::steady_clock::now();
+        const int64_t T = (int64_t)win.ids.size();
+        const int64_t last_excl = T - 1;
+        const int64_t expect_rows = last_excl - win.first;
+
+        if (win.write_ids_json) write_ids_json(win.out_prefix + ".ids.json", win.ids);
+        const std::string bin_path = win.out_prefix + ".bin";
+        const std::string tmp_path = bin_path + ".tmp";
+        FILE *out = std::fopen(tmp_path.c_str(), "wb");
+        FAF_CHECK(out != nullptr, "dump_logits: cannot open '", tmp_path, "' for writing");
+
+        session.reset(0);
+        int64_t rows_written = 0;
+        for (int64_t off = 0; off < T; off += chunk) {
+            const int64_t n = std::min<int64_t>(chunk, T - off);
+            std::vector<int32_t> chunk_ids(win.ids.begin() + (ptrdiff_t)off, win.ids.begin() + (ptrdiff_t)(off + n));
+            const int64_t r0 = std::max<int64_t>(0, win.first - off);
+            const int64_t r1 = std::min<int64_t>(n, last_excl - off);
+            if (r0 >= r1) {
+                (void)session.forward(chunk_ids, /*n_logits=*/0, /*seq=*/0);
+                continue;
+            }
+            const int64_t need_tail = n - r0;
+            auto logits = session.forward(chunk_ids, need_tail, /*seq=*/0);
+            const int64_t keep_rows = r1 - r0;
+            const size_t n_floats = static_cast<size_t>(keep_rows * V);
+            FAF_CHECK(std::fwrite(logits.data(), sizeof(float), n_floats, out) == n_floats,
+                      "dump_logits: short write to '", tmp_path, "'");
+            rows_written += keep_rows;
+        }
+
+        FAF_CHECK(std::fclose(out) == 0, "dump_logits: close failed for '", tmp_path, "'");
+        FAF_CHECK(rows_written == expect_rows, "dump_logits: row count mismatch (", rows_written, " vs ", expect_rows, ")");
+        fs::rename(tmp_path, bin_path);
+
+        const uint64_t bytes = (uint64_t)rows_written * (uint64_t)V * sizeof(float);
+        total_rows_written += rows_written;
+        total_bytes_written += bytes;
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+        std::cout << "  [" << (wi + 1) << "/" << wins.size() << "] w=" << win.w << " len=" << T
+                  << " rows=" << rows_written << " (" << std::fixed << std::setprecision(1)
+                  << (double)bytes / (1024.0 * 1024.0) << " MiB) in " << std::setprecision(2) << dt << "s" << std::endl;
+    }
+
+    const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "done: " << total_rows_written << " rows (" << std::fixed << std::setprecision(2)
+              << (double)total_bytes_written / (1024.0 * 1024.0 * 1024.0) << " GiB) in " << total_s << "s -> "
+              << cfg.out_dir << std::endl;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -335,11 +408,15 @@ int main(int argc, char **argv) {
         return f.meta("arch");
     }();
     if (arch == "qwen4moe") {
+        FAF_CHECK(!cfg.ngram.empty(), "dump_logits: --ngram is required for qwen4moe");
         run_dump<Qwen4MoeModel, Qwen4MoeSession, Qwen4MoeProbe>(cfg, wins);
     } else if (arch == "qwen4exp") {
+        FAF_CHECK(!cfg.ngram.empty(), "dump_logits: --ngram is required for qwen4exp");
         run_dump<Qwen4ExpModel, Qwen4ExpSession, Qwen4ExpProbe>(cfg, wins);
+    } else if (arch == "mistral5") {
+        run_dump_mistral5(cfg, wins);
     } else {
-        FAF_FAIL("dump_logits: unsupported model arch '", arch, "' (expected qwen4moe|qwen4exp)");
+        FAF_FAIL("dump_logits: unsupported model arch '", arch, "' (expected qwen4moe|qwen4exp|mistral5)");
     }
     return 0;
 }

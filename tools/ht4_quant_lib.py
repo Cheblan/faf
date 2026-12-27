@@ -115,6 +115,42 @@ def pack_tiles_u8(codes_nb_r_256):
     return words.astype(np.uint32).view(np.uint8).reshape(nb_r, 128)
 
 
+def pack_ht3_tiles_u8(codes_nb_r_256):
+    """Pack per-column-block 3-bit codes [nb_r, 256] (values 0..7, left 16x8 then right 16x8)
+    into the HT3 [nb_r, 96] byte layout: 24 uint32 words per 16x16 tile packed MSB-first into a
+    768-bit circular bitstream matching kernels/ht3_device.hpp and ht_trellis_hip.hip decode_row_axis<3>."""
+    nb_r = codes_nb_r_256.shape[0]
+    g = (codes_nb_r_256.astype(np.uint32) & np.uint32(7)).reshape(nb_r, 8, 32)
+    s0 = np.uint32([29, 26, 23, 20, 17, 14, 11, 8, 5, 2])
+    w0 = (g[:, :, 0:10] << s0).sum(axis=2, dtype=np.uint32) | (g[:, :, 10] >> np.uint32(1))
+    s1 = np.uint32([28, 25, 22, 19, 16, 13, 10, 7, 4, 1])
+    w1 = (((g[:, :, 10] & np.uint32(1)) << np.uint32(31))
+          | (g[:, :, 11:21] << s1).sum(axis=2, dtype=np.uint32)
+          | (g[:, :, 21] >> np.uint32(2)))
+    s2 = np.uint32([27, 24, 21, 18, 15, 12, 9, 6, 3, 0])
+    w2 = (((g[:, :, 21] & np.uint32(3)) << np.uint32(30))
+          | (g[:, :, 22:32] << s2).sum(axis=2, dtype=np.uint32))
+    words = np.stack([w0, w1, w2], axis=2).reshape(nb_r, 24)  # [nb_r, 24] uint32
+    return np.ascontiguousarray(words, dtype=np.uint32).view(np.uint8).reshape(nb_r, 96)
+
+
+def unpack_ht3_tiles_codes(q_u8):
+    """Inverse of pack_ht3_tiles_u8: [..., 96] u8 -> [..., 256] int32 3-bit symbols."""
+    lead = q_u8.shape[:-1]
+    words = np.ascontiguousarray(q_u8).view(np.uint32).reshape(*lead, 8, 3)
+    w0, w1, w2 = words[..., 0], words[..., 1], words[..., 2]
+    out = np.empty((*lead, 8, 32), dtype=np.int32)
+    for j, sh in enumerate((29, 26, 23, 20, 17, 14, 11, 8, 5, 2)):
+        out[..., j] = (w0 >> np.uint32(sh)) & np.uint32(7)
+    out[..., 10] = ((w0 & np.uint32(3)) << np.uint32(1)) | (w1 >> np.uint32(31))
+    for j, sh in enumerate((28, 25, 22, 19, 16, 13, 10, 7, 4, 1)):
+        out[..., 11 + j] = (w1 >> np.uint32(sh)) & np.uint32(7)
+    out[..., 21] = ((w1 & np.uint32(1)) << np.uint32(2)) | (w2 >> np.uint32(30))
+    for j, sh in enumerate((27, 24, 21, 18, 15, 12, 9, 6, 3, 0)):
+        out[..., 22 + j] = (w2 >> np.uint32(sh)) & np.uint32(7)
+    return out.reshape(*lead, 256)
+
+
 # --------------------------------------------------------------------------- BlockLDLQ + HT4
 def prepare_qtip_U(H_cpu_f64, name, h128, sc, damp=0.01):
     dev = h128.device
@@ -197,6 +233,88 @@ def dequant_ht4(q_u8, su, sv, h128, cb_np):
     right = rec[:, :, 128:256].reshape(nb_r, nb_c, 16, 8)
     tile = torch.cat([left, right], dim=3)  # [nb_r, nb_c, 16, 16]
     Q_rot = tile.permute(0, 2, 1, 3).reshape(n, k)  # [N, K]
+    suf = torch.from_numpy(np.ascontiguousarray(su)).to(dev)
+    svf = torch.from_numpy(np.ascontiguousarray(sv)).to(dev)
+    ones_k, ones_n = torch.ones_like(suf), torch.ones(n, device=dev)
+    w_un = hadamard_inv_in(hadamard_inv_out(Q_rot, ones_n, h128), ones_k, h128)
+    return (w_un * svf.unsqueeze(-1)) * suf
+
+
+def decode_ht3_states_dev(codes_dev):
+    """Tail-biting 16-bit trellis state at each of 256 3-bit symbols ([..., 256] int32 -> [..., 256] int32).
+    Spans 6 symbols: bottom 1 bit of c[t-5] plus all 3 bits of c[t-4..t]."""
+    cp = torch.cat([codes_dev[..., -5:], codes_dev], dim=-1)
+    win = cp.unfold(-1, 6, 1)
+    return (((win[..., 0] & 1) << 15) | (win[..., 1] << 12) | (win[..., 2] << 9)
+            | (win[..., 3] << 6) | (win[..., 4] << 3) | win[..., 5])
+
+
+def quant_ht3_batched(w_batch, U_batch, su_batch, sv_batch, h128, ht_lib, cb_np, cb_dev, beam=128):
+    """Expert-batched Block-16 LDLQ + HT3 (3.00 bpw) trellis quantization.
+    w_batch: [B, N, K] float32 on device (N % 128 == 0, K % 128 == 0)
+    U_batch: [B, K, K] float32 upper-triangular LDLQ factor on device, or None for RTN (no LDLQ)
+    su_batch: [B, K] float32 input signs on device
+    sv_batch: [B, N] float32 output signs * row_rms on device
+    Returns: (q_u8 [B, N/16, K/16, 96] numpy uint8, Q_eff [B, N, K] float32 on device)."""
+    B, n, k = w_batch.shape
+    assert n % 128 == 0 and k % 128 == 0
+    dev = w_batch.device
+    ones_k = torch.ones((k,), device=dev, dtype=torch.float32)
+    ones_n = torch.ones((n,), device=dev, dtype=torch.float32)
+
+    w_norm = (w_batch.float() / sv_batch.unsqueeze(-1)) * su_batch.unsqueeze(1)
+    W_work = hadamard_rotate_out(hadamard_rotate_in(w_norm, ones_k, h128), ones_n, h128)
+
+    nb_r = n // 16
+    q_blocks = []
+    Q_rot_full = torch.empty((B, n, k), device=dev, dtype=torch.float32)
+    total_tiles = B * nb_r
+    codes_np = np.empty((total_tiles, 256), dtype=np.uint8)
+
+    for c0 in range(0, k, 16):
+        c1 = c0 + 16
+        W_blk = W_work[:, :, c0:c1]  # [B, n, 16]
+        wt = W_blk.view(B, nb_r, 16, 16)
+        tiles_t = torch.cat([wt[..., :8].reshape(total_tiles, 128),
+                             wt[..., 8:].reshape(total_tiles, 128)], dim=1).contiguous()
+        tiles_np = tiles_t.cpu().numpy().astype(np.float32)
+        rc = ht_lib.ht_encode_bits_hip(tiles_np.ctypes.data, cb_np.ctypes.data, codes_np.ctypes.data,
+                                       total_tiles, beam, 3)
+        assert rc == 0, f"ht_encode_bits_hip(bits=3) failed c0={c0}: rc={rc}"
+        q_blocks.append(pack_ht3_tiles_u8(codes_np).reshape(B, nb_r, 96))
+
+        codes_dev = torch.from_numpy(codes_np).to(device=dev, dtype=torch.int32)
+        st_all = decode_ht3_states_dev(codes_dev)
+        rec = cb_dev[st_all]  # [B*nb_r, 256]
+        Q_blk = torch.cat([rec[:, :128].view(B, nb_r, 16, 8),
+                           rec[:, 128:].view(B, nb_r, 16, 8)], dim=3).reshape(B, n, 16)
+        Q_rot_full[:, :, c0:c1] = Q_blk
+        if U_batch is not None and c1 < k:
+            E_blk = W_blk - Q_blk  # [B, n, 16]
+            U_00 = U_batch[:, c0:c1, c0:c1]  # [B, 16, 16] upper triangular
+            Err_s = torch.linalg.solve_triangular(U_00.transpose(-1, -2), E_blk.transpose(-1, -2),
+                                                  upper=False).transpose(-1, -2)
+            W_work[:, :, c1:] -= torch.bmm(Err_s, U_batch[:, c0:c1, c1:])
+
+    q = np.stack(q_blocks, axis=2).reshape(B, nb_r, k // 16, 96)  # [B, N/16, K/16, 96]
+    Q_un = hadamard_inv_in(hadamard_inv_out(Q_rot_full, ones_n, h128), ones_k, h128)
+    Q_eff = (Q_un * sv_batch.unsqueeze(-1)) * su_batch.unsqueeze(1)
+    return q, Q_eff
+
+
+def dequant_ht3(q_u8, su, sv, h128, cb_np):
+    """Pack-side inverse for HT3: q [N/16, K/16, 96] u8 + su/sv -> effective weight W' [N, K]."""
+    dev = h128.device
+    nb_r, nb_c = q_u8.shape[0], q_u8.shape[1]
+    n, k = nb_r * 16, nb_c * 16
+    codes = torch.from_numpy(unpack_ht3_tiles_codes(q_u8)).to(dev)  # [nb_r, nb_c, 256]
+    st = decode_ht3_states_dev(codes)
+    cb_dev = torch.from_numpy(cb_np).to(dev)
+    rec = cb_dev[st]
+    left = rec[:, :, 0:128].reshape(nb_r, nb_c, 16, 8)
+    right = rec[:, :, 128:256].reshape(nb_r, nb_c, 16, 8)
+    tile = torch.cat([left, right], dim=3)
+    Q_rot = tile.permute(0, 2, 1, 3).reshape(n, k)
     suf = torch.from_numpy(np.ascontiguousarray(su)).to(dev)
     svf = torch.from_numpy(np.ascontiguousarray(sv)).to(dev)
     ones_k, ones_n = torch.ones_like(suf), torch.ones(n, device=dev)
