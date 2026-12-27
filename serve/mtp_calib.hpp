@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 #include "serve/json.hpp"
 
@@ -16,6 +17,22 @@ struct MtpStepCost {
     float draft_ms;
     float verify_ms;
     float total_ms() const { return draft_ms + verify_ms; }
+};
+
+// Request-local counters. Compare each decision on the actual path, without simulating skipped drafts.
+struct MtpGateTrace {
+    int64_t checks = 0, base_pass = 0, group_pass = 0, changed = 0;
+    double base_ms = 0.0, group_ms = 0.0;
+    bool stop(float base_value, float base_cost, float group_value, float group_cost, bool apply) {
+        const bool baseline = base_value <= base_cost, proposed = group_value <= group_cost;
+        ++checks;
+        base_pass += !baseline;
+        group_pass += !proposed;
+        changed += baseline != proposed;
+        base_ms += base_cost;
+        group_ms += group_cost;
+        return apply ? proposed : baseline;
+    }
 };
 
 struct MtpHardwareProfile {
@@ -115,7 +132,7 @@ std::string compute_weights_fingerprint(
 std::optional<MtpCalibratedProfile> load_cached_profile(
     const std::string& cache_file,
     const std::string& fingerprint,
-    int64_t max_verify_rows = 24
+    int64_t max_verify_rows = 0
 );
 
 bool save_cached_profile(
@@ -169,12 +186,16 @@ public:
     void observe_seen(int regime, int64_t step, int bin);
     float expected_option_value(int regime, int64_t step, float p_cum, float tau_global, float delta_verify,
                                 float rollback_ms = 0.0f) const;
+    std::pair<float, float> paired_option_values(int regime, int64_t step, float p_cum, float tau, float delta,
+                                                float group_tau, float group_delta, float rollback_ms) const;
     void update(int regime, const DraftObs* obs, size_t count, int accepted, bool ended_or_cut);
 
     uint64_t updates_total() const;
     Cell cell(int regime, int step, int bin) const;
 
 private:
+    float option_value_locked(int regime, int64_t step, float p_cum, float tau_global, float delta_verify,
+                              float rollback_ms) const;
     void recompute_pava_locked(int regime, int step);
 
     PriorMode prior_mode_ = PriorMode::Argmax;

@@ -36,6 +36,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -833,6 +834,9 @@ public:
         float mtp_beta = -0.04f;
         float mtp_bias = 0.0f;
         MtpHardwareProfile mtp_hw_profile;
+        // Optional second curve for the multi-slot cost gate. Shadow by default, greedy-only when enabled.
+        std::optional<MtpHardwareProfile> mtp_group_profile;
+        bool mtp_group_apply = false;
         // Non-empty: every finished request's token ids and MTP steps are written there (serve/capture.hpp). The
         // directory must exist.
         std::string capture_dir;

@@ -152,14 +152,15 @@ std::optional<MtpCalibratedProfile> load_cached_profile(
         if (v_step) res.hw.verify_step_ms = static_cast<float>(v_step->as_double("verify_step_ms"));
 
         const json::Value *grid = hw->find("verify_ms_grid");
-        if (!grid || !grid->is_array()) return std::nullopt;
-        res.hw.verify_latencies.clear();
-        for (const auto &item : grid->as_array("verify_ms_grid")) {
-            const float value = static_cast<float>(item.as_double("grid_item"));
-            if (!std::isfinite(value) || (res.hw.verify_latencies.empty() ? value != 0.0f : value <= 0.0f))
-                return std::nullopt;
-            res.hw.verify_latencies.push_back(value);
-        }
+        if (grid && grid->is_array()) {
+            res.hw.verify_latencies.clear();
+            for (const auto &item : grid->as_array("verify_ms_grid")) {
+                const float value = static_cast<float>(item.as_double("grid_item"));
+                if (max_verify_rows > 0 && (!std::isfinite(value) ||
+                    (res.hw.verify_latencies.empty() ? value != 0.0f : value <= 0.0f))) return std::nullopt;
+                res.hw.verify_latencies.push_back(value);
+            }
+        } else if (max_verify_rows > 0) return std::nullopt;
         if ((int64_t)res.hw.verify_latencies.size() <= std::max<int64_t>(24, max_verify_rows)) return std::nullopt;
 
         const json::Value *solo_grid = hw->find("solo_verify_ms_grid");
@@ -411,9 +412,22 @@ void OnlineMtpLut::observe_seen(int regime, int64_t step, int bin) {
 
 float OnlineMtpLut::expected_option_value(int regime, int64_t step, float p_cum, float tau_global,
                                           float delta_verify, float rollback_ms) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return option_value_locked(regime, step, p_cum, tau_global, delta_verify, rollback_ms);
+}
+
+std::pair<float, float> OnlineMtpLut::paired_option_values(int regime, int64_t step, float p_cum, float tau,
+                                                          float delta, float group_tau, float group_delta,
+                                                          float rollback_ms) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return {option_value_locked(regime, step, p_cum, tau, delta, rollback_ms),
+            option_value_locked(regime, step, p_cum, group_tau, group_delta, rollback_ms)};
+}
+
+float OnlineMtpLut::option_value_locked(int regime, int64_t step, float p_cum, float tau_global,
+                                       float delta_verify, float rollback_ms) const {
     const int r = std::clamp(regime, 0, kRegimes - 1);
     const int k = static_cast<int>(std::clamp<int64_t>(step, 0, kMaxK - 1));
-    std::lock_guard<std::mutex> lock(mu_);
     float total = 0.0f;
     float ev_sum = 0.0f;
     for (int b = 0; b < kBins; ++b) {

@@ -192,6 +192,8 @@ void run_system_preflight_checks() {
 
 struct MtpCalibResult {
     MtpHardwareProfile hw;
+    std::optional<MtpHardwareProfile> group_hw;
+    bool apply_group = false;
     float alpha = 0.85f;
     float beta = -0.04f;
     float bias = 0.0f;
@@ -224,11 +226,11 @@ std::vector<float> parse_mtp_verify_latencies(const std::string &v_lat_cfg) {
     return grid;
 }
 
-MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
+MtpCalibResult calibrate_mtp_curve(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
                                      const Tokenizer &tok, const std::string &weights, int draft_head_bits,
                                      int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
                                      const std::string &gdn_precision, int grouped_min_tokens, int64_t total_slots,
-                                     bool use_mtp) {
+                                     bool use_mtp, const MtpHardwareProfile *base) {
     MtpCalibResult out;
     // Hardware latency profile comes from startup calibration / mtp_calib_cache.json (struct defaults as fallback).
     if (auto grid = parse_mtp_verify_latencies(settings.text("mtp-verify-latencies")); !grid.empty())
@@ -237,13 +239,16 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
     out.beta = (float)settings.number("mtp-beta");
     out.bias = (float)settings.number("mtp-bias");
 
+    if (base) out.hw = *base;
     if (!use_mtp || !settings.on("mtp-calib")) return out;
 
     uint64_t faf_h = 0, fsize = 0;
     int64_t fmtime = 0;
+    const int64_t limit = base ? std::min({backend.max_verify_rows(), backend.max_chunk(), total_slots * 16})
+                               : 0;
     const std::string fp = compute_weights_fingerprint(
         weights, cfg.model_id, draft_head_bits, calib_vocab_key, gdn_precision, &faf_h, &fsize, &fmtime,
-        grouped_min_tokens);
+        grouped_min_tokens, base ? (int)total_slots : 0, limit);
     std::string cache_path = settings.text("mtp-calib-cache-file");
     const bool explicit_cache_file = (!cache_path.empty() && cache_path != "off");
     std::string primary_cache_path, fallback_cache_path;
@@ -255,9 +260,9 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
     }
     std::optional<MtpCalibratedProfile> cached_prof;
     if (settings.on("mtp-calib-cache")) {
-        cached_prof = load_cached_profile(primary_cache_path, fp);
+        cached_prof = load_cached_profile(primary_cache_path, fp, limit);
         if (!cached_prof && !fallback_cache_path.empty())
-            cached_prof = load_cached_profile(fallback_cache_path, fp);
+            cached_prof = load_cached_profile(fallback_cache_path, fp, limit);
     }
     if (cached_prof) {
         slog(LogLevel::Debug,
@@ -324,19 +329,17 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         const std::vector<int32_t> calib_all = tok.encode(calib_text);
         FAF_CHECK(calib_all.size() >= 128, "Calibration corpus too short: ", calib_all.size());
 
-        if (total_slots >= 4) {
-            for (int s = 0; s < 4; ++s) {
-                std::vector<int32_t> ptok(calib_all.begin() + s * 16, calib_all.begin() + (s + 1) * 16 + 48);
-                backend.forward_rows(s, ptok, 1, false, 0);
-            }
-        } else {
-            std::vector<int32_t> ptok(calib_all.begin(), calib_all.begin() + 64);
-            backend.forward_rows(0, ptok, 1, false, 0);
+        const int seeded = base ? (int)total_slots : (total_slots >= 4 ? 4 : 1);
+        for (int s = 0; s < seeded; ++s) {
+            const auto first = calib_all.begin() + (s % 4) * 16;
+            std::vector<int32_t> ptok(first, first + 64);
+            backend.forward_rows(s, ptok, 1, false, 0);
         }
 
         const int64_t cal_valid = std::min<int64_t>((int64_t)tok.size(), vocab_size);
-        std::vector<float> solo_grid(17, 0.0f);
-        for (int k = 1; k <= 16; ++k) {
+        // Reuse the solo measurements in the opt-in profile.
+        std::vector<float> solo_grid = base ? base->solo_verify_latencies : std::vector<float>(17, 0.0f);
+        for (int k = 1; !base && k <= 16; ++k) {
             std::vector<int32_t> test_ids(calib_all.begin(), calib_all.begin() + k);
             std::vector<LmBackend::VerifyRun> runs = {{0, test_ids, nullptr}};
             backend.verify_batch(runs, cal_cands, cal_valid);
@@ -358,23 +361,22 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         out.hw.solo_verify_latencies = solo_grid;
         out.hw.verify_base_ms = solo_grid[1];
 
-        const std::vector<int> kNodes = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24};
-        // The calibration grid goes up to 24, but a packed Mistral 5 verify can serve at most 16 rows.
+        const auto kNodes = base ? mtp_group_nodes((int)total_slots, limit)
+                                 : std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24};
+        FAF_CHECK(!kNodes.empty(), "no valid MTP calibration shapes");
         const int max_rows = static_cast<int>(std::min<int64_t>(kNodes.back(), backend.max_verify_rows()));
         std::map<int, float> node_latencies;
         for (int k : kNodes) {
             if (k > max_rows) break;
             std::vector<LmBackend::VerifyRun> runs;
-            if (total_slots >= 4 && k >= 4) {
-                const int base_r = k / 4, rem = k % 4;
+            if (base || (total_slots >= 4 && k >= 4)) {
+                const auto counts = mtp_group_runs(seeded, k);
+                FAF_CHECK(!counts.empty(), "invalid packed MTP calibration shape");
                 size_t offset = 0;
-                for (int s = 0; s < 4; ++s) {
-                    const int count = base_r + (s < rem ? 1 : 0);
-                    if (count > 0) {
-                        std::vector<int32_t> slot_ids(calib_all.begin() + offset, calib_all.begin() + offset + count);
-                        runs.push_back({s, slot_ids, nullptr});
-                        offset += count;
-                    }
+                for (int s = 0; s < (int)counts.size(); ++s) {
+                    const auto first = calib_all.begin() + offset;
+                    runs.push_back({s, std::vector<int32_t>(first, first + counts[s]), nullptr});
+                    offset += counts[s];
                 }
             } else if (total_slots >= 4) {
                 for (int s = 0; s < k; ++s) runs.push_back({s, {calib_all[s * 10]}, nullptr});
@@ -385,7 +387,7 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
             backend.verify_batch(runs, cal_cands, cal_valid);
             for (const auto &r : runs) backend.drop_verify(r.seq);
             std::vector<float> k_times;
-            for (int t = 0; t < 5; ++t) {
+            for (int t = 0; t < (base ? 3 : 5); ++t) {
                 const auto t0 = std::chrono::steady_clock::now();
                 backend.verify_batch(runs, cal_cands, cal_valid);
                 const double ms =
@@ -397,7 +399,7 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         }
         backend.reset();
 
-        std::vector<float> verify_grid(25, 0.0f);
+        std::vector<float> verify_grid(std::max(24, max_rows) + 1, 0.0f);
         for (size_t i = 0; i < node_latencies.size(); ++i) {
             const int n_curr = kNodes[i];
             float lat_curr = node_latencies[n_curr];
@@ -406,7 +408,8 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
             } else {
                 const int n_prev = kNodes[i - 1];
                 const float lat_prev = verify_grid[n_prev];
-                if (lat_curr <= lat_prev) lat_curr = lat_prev + 0.5f;
+                // A wider dispatch can be faster. Preserve both sides of the measured crossover.
+                if (!base && lat_curr <= lat_prev) lat_curr = lat_prev + 0.5f;
                 for (int j = n_prev + 1; j <= n_curr; ++j) {
                     const float frac = (float)(j - n_prev) / (float)(n_curr - n_prev);
                     verify_grid[j] = lat_prev + frac * (lat_curr - lat_prev);
@@ -432,6 +435,7 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
              "startup: [MTP_CALIB] live calibration failed (%s); using baseline for this run without caching it",
              ex.what());
         backend.reset();
+        if (base) out.hw.verify_latencies.clear();
     }
 
     if (calib_ok && settings.on("mtp-calib-cache")) {
@@ -456,6 +460,30 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
                   "'. Check disk space and write permissions (or pass --mtp-calib-cache off).");
         slog(LogLevel::Debug, "startup: [MTP_CALIB] saved calibrated profile to %s", cache_path.c_str());
     }
+    return out;
+}
+
+MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
+                                     const Tokenizer &tok, const std::string &weights, int draft_head_bits,
+                                     int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
+                                     const std::string &gdn_precision, int grouped_min_tokens, int64_t total_slots,
+                                     bool use_mtp) {
+    const auto curve = [&](const MtpHardwareProfile *base) {
+        return calibrate_mtp_curve(settings, cfg, backend, tok, weights, draft_head_bits, vocab_size, cal_cands,
+                                   calib_vocab_key, gdn_precision, grouped_min_tokens, total_slots, use_mtp, base);
+    };
+    MtpCalibResult out = curve(nullptr);
+    const char *mode = std::getenv("FAF_MTP_GROUP_COST");
+    if (!use_mtp || total_slots < 2 || !mode || !*mode || std::string(mode) == "off") return out;
+    out.apply_group = std::string(mode) == "greedy";
+    FAF_CHECK(out.apply_group || std::string(mode) == "shadow", "FAF_MTP_GROUP_COST expects off, shadow or greedy");
+    // Keep the original profile for sampled requests, solo rounds and paired shadow decisions.
+    out.group_hw = curve(&out.hw).hw;
+    if (out.group_hw->verify_latencies.empty()) {
+        out.group_hw.reset();
+        return out;
+    }
+    slog(LogLevel::Info, "startup: MTP group cost %s (%lld slots)", mode, (long long)total_slots);
     return out;
 }
 
@@ -937,6 +965,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     Engine::Options eng_opts;
     eng_opts.cache = cache.get();
     eng_opts.mtp_hw_profile = hw_prof;
+    eng_opts.mtp_group_profile = calib.group_hw;
+    eng_opts.mtp_group_apply = calib.apply_group;
     eng_opts.mtp_alpha = eff_alpha;
     eng_opts.mtp_beta = eff_beta;
     eng_opts.mtp_bias = eff_bias;
@@ -1336,6 +1366,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
 
     Engine::Options eng_opts;
     eng_opts.mtp_hw_profile = hw_prof;
+    eng_opts.mtp_group_profile = calib.group_hw;
+    eng_opts.mtp_group_apply = calib.apply_group;
     eng_opts.mtp_alpha = eff_alpha;
     eng_opts.mtp_beta = eff_beta;
     eng_opts.mtp_bias = eff_bias;

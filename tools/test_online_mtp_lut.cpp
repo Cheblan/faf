@@ -120,6 +120,8 @@ public:
     std::string describe() const override { return "mock"; }
     bool has_mtp() const override { return true; }
     int n_seqs() const override { return n_; }
+    int64_t max_verify_rows() const override { return row_budget; }
+    bool batchable(int seq) const override { return seq != isolated_seq; }
 
     std::vector<float> forward_mtp(int32_t token_id, int64_t step) override {
         (void)token_id, (void)step;
@@ -161,6 +163,8 @@ public:
 
     int sleep_ms = 0;
     int verify_sleep_ms = 0;
+    int64_t row_budget = 16;
+    int isolated_seq = -1;
 
 private:
     int n_ = 1;
@@ -349,6 +353,57 @@ void test_group_grid() {
     }
 }
 
+void test_group_gate() {
+    MtpHardwareProfile hw;
+    hw.draft_step_ms = hw.draft_batch_step_ms = 4;
+    for (int i = 1; i <= 24; ++i) hw.verify_latencies[i] = 10.0f + i;
+    const auto extra = [](int64_t rows) { return 2.0f * ((rows + 15) / 16) + 0.1f * rows; };
+    const auto group = hw.group_step_cost(4, 4, 0, 4, 1, 1, 0.125f, extra);
+    const float old_draft = (4 + 0.125f) / 4;
+    const float old_verify = (4 + extra(20) - extra(16)) / 4;
+    OnlineMtpLut lut;
+    const auto ev = lut.paired_option_values(0, 3, 1, 2.4f, old_verify, 2.4f, group.verify_ms, 0);
+    FAF_CHECK(ev.first == lut.expected_option_value(0, 3, 1, 2.4f, old_verify), "shadow changed original LUT");
+    faf::MtpGateTrace trace;
+    FAF_CHECK(trace.stop(ev.first, old_draft, ev.second, group.draft_ms, false), "shadow must keep the stop");
+    FAF_CHECK(!trace.stop(ev.first, old_draft, ev.second, group.draft_ms, true), "group should draft at 16->20");
+    FAF_CHECK(trace.changed == 2 && trace.group_pass == 2 && trace.base_pass == 0, "decision counters");
+    // Away from a pass boundary, charging each slot's draft scan reverses the decision.
+    const auto early = hw.group_step_cost(4, 4, 0, 2, 1, 1, 0.125f, extra);
+    const float old_total = old_draft + (4 + extra(12) - extra(8)) / 4;
+    FAF_CHECK(trace.stop(2.2f, old_total, 2.2f, early.total_ms(), true) && trace.base_pass == 1,
+              "underpriced draft must stop at 8->12");
+}
+
+void test_group_buckets() {
+    MockLmBackend be(16);
+    be.row_budget = 64;
+    MtpHardwareProfile hw;
+    hw.verify_latencies.resize(65, 100);
+    GpuArbiter arb(be);
+    arb.set_hw_profile(&hw, &hw);
+    arb.set_decoding(0, true);
+    FAF_CHECK(!arb.group_timing(1, false, 16).available(), "solo must keep original gate");
+    for (int c = 2; c <= 16; ++c) {
+        arb.set_decoding(c - 1, true);
+        const auto t = arb.group_timing(1, false, 16);
+        const float expected = (25.0f + 20.0f * c) / (2.0f * c);
+        FAF_CHECK(t.drafters == c && t.tau == expected, "wrong group bucket or denominator at ", c);
+    }
+    FAF_CHECK(arb.cluster_tau() == (25.0f + 20.0f * 8) / 16, "baseline C>=8 estimate changed");
+    FAF_CHECK(arb.group_timing(3, false, 16).available(), "exactly 64 rows fit");
+    FAF_CHECK(!arb.group_timing(4, false, 16).available(), "overflow would split the batch");
+    arb.set_decoding(15, true, false);
+    FAF_CHECK(!arb.group_timing(1, false, 16).available(), "sampled peer must disable the experiment");
+    be.isolated_seq = 15;
+    arb.set_decoding(15, true);
+    FAF_CHECK(!arb.group_timing(1, false, 16).available(), "isolated peer must disable the experiment");
+    arb.set_decoding(15, false);
+    FAF_CHECK(arb.group_timing(1, false, 16).available(), "stale exclusion after peer left");
+    arb.set_hw_profile(&hw);
+    FAF_CHECK(!arb.group_timing(1, false, 16).available(), "group curve absent");
+}
+
 void test_group_cache() {
     faf::test_support::TempDir dir("faf", "group_calib");
     const auto cache = dir.path + "/cache.json";
@@ -486,6 +541,8 @@ int main(int argc, char **argv) {
     test_group_cost();
     test_group_grid();
     test_group_cache();
+    test_group_gate();
+    test_group_buckets();
     if (argc == 2 && std::string(argv[1]) == "--group-cost") {
         std::printf("PASS: test_online_mtp_lut --group-cost\n");
         return 0;
