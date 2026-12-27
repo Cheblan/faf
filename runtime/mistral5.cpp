@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 namespace faf {
@@ -2753,13 +2754,14 @@ void Mistral5Session::run_mtp_body(int seq, int32_t token_id, int64_t step) {
 
 void Mistral5Session::run_mtp_batch(std::span<const MtpDraftRun> runs) {
     const auto n = static_cast<int64_t>(runs.size());
-    FAF_CHECK(use_mtp_ && n > 0 && n <= std::min(max_chunk_, kMaxVerifyRows), "invalid Mistral 5 MTP batch");
+    EmbIds16 ids{};
+    FAF_CHECK(use_mtp_ && n > 0 && n <= std::min(max_chunk_, kMaxVerifyRows) && runs.size() <= std::size(ids.v),
+              "invalid Mistral 5 MTP batch: ", n, " rows");
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const auto &mtp = model_.mtp();
     const size_t stride = dm.d * elem_bytes_;
     std::array<Segment, kMaxVerifyRows> segments;
-    EmbIds16 ids{};
     auto *emb = mtp_emb_batch_.get();
     auto *h = mtp_h_batch_.get();
     auto *cat = mtp_cat_batch_.get();

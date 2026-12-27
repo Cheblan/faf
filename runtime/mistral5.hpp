@@ -336,6 +336,7 @@ public:
     // for an ordinary forward, and every member before starting the next verify.
     std::vector<float> forward_batch_verify(std::span<const BatchRun> runs);
     void keep_verify_batch(std::span<const KeepRun> runs);
+    // One draft ID per sequence, at most 16 in the embedding lookup.
     std::vector<MtpTop2> forward_mtp_top2_batch(std::span<const MtpDraftRun> runs);
     std::vector<MtpCands> forward_mtp_cands_batch(std::span<const MtpDraftRun> runs);
 
