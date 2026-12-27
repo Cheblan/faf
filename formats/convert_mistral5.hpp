@@ -11,7 +11,9 @@ namespace faf {
 struct Mistral5ConvertOptions {
     std::string checkpoint_dir;
     std::string out_path;
-    std::string prebuilt_ht4_dir;  // optional HT4 pre-quantized body shards (speedy-ht4)
+    std::string base_faf_path;             // optional existing .faf pack to transplant HT3 experts onto (e.g. speedy-ht4)
+    std::string prebuilt_ht4_dir;          // optional HT4 pre-quantized body shards (speedy-ht4)
+    std::string prebuilt_ht3_experts_dir;  // optional HT3 pre-quantized routed MoE expert shards (64gb-ht3)
     int threads = 16;
     int max_blocks = 0;  // 0 = all blocks + MTP; > 0 = first max_blocks only (truncated)
     bool q8_embeddings = false;

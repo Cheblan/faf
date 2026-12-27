@@ -107,6 +107,7 @@ const char *faf_encoding_name(FafEncoding e) {
     case FafEncoding::Q5RowMajor: return "q5";
     case FafEncoding::HT4: return "ht4";
     case FafEncoding::MXFP4: return "mxfp4";
+    case FafEncoding::HT3: return "ht3";
     }
     return "unknown";
 }
@@ -136,6 +137,7 @@ std::string faf_layout_token(const FafTensor &t) {
     case FafEncoding::Q8ChunkMajor: return with_g("q8");
     case FafEncoding::HT4: return "ht4";
     case FafEncoding::MXFP4: return "mxfp4";
+    case FafEncoding::HT3: return "ht3";
     case FafEncoding::BF16: return "bf16";
     case FafEncoding::F32: return "f32";
     case FafEncoding::I64: return "i64";
@@ -323,6 +325,16 @@ std::vector<FafComponent> faf_components(const FafTensor &t) {
         // q: [N/16, K/16, 128] bytes = N*K/2 (4-bit codes, [E*N, K] + experts=E for stacked MoE);
         // su: FP32 [K] shared or [E, K] per-expert; sv: FP32 [N] / [E, N] (N = rows/E per expert).
         return {comp(FafRole::Q, N * K / 2), comp(FafRole::Su, E * K * 4), comp(FafRole::Sv, N * 4)};
+    }
+    case FafEncoding::HT3: {  // kernels/moe_ht3.hpp: 3-bit tail-biting Hadamard-trellis codes + Rademacher signs
+        FAF_CHECK(t.shape.size() == 2, "faf tensor '", t.name, "': ht3 needs shape [N, K], got ", shape_str(t.shape));
+        const int64_t N = t.shape[0], K = t.shape[1], E = std::max<int64_t>(t.experts, 1);
+        FAF_CHECK(t.group_size == 0, "faf tensor '", t.name, "': ht3 has group size ", t.group_size, ", expected 0");
+        FAF_CHECK(N % 128 == 0 && K % 128 == 0, "faf tensor '", t.name, "': ht3 needs N % 128 == 0 and K % 128 == 0, got ",
+                    shape_str(t.shape));
+        // q: [N/16, K/16, 96] bytes = N*K*3/8 (unpadded 3-bit codes, 24 u32 words per 16x16 tile);
+        // su: FP32 [E, K] (or [K] for E=1); sv: FP32 [N] ([E, N/E] for stacked MoE).
+        return {comp(FafRole::Q, (N / 8) * K * 3), comp(FafRole::Su, E * K * 4), comp(FafRole::Sv, N * 4)};
     }
     case FafEncoding::MXFP4: {  // OCP MXFP4: packed E2M1 nibbles [N, K/2] + UE8M0 uint8 scales [N, K/32]
         FAF_CHECK(t.shape.size() == 2, "faf tensor '", t.name, "': mxfp4 needs shape [N, K], got ", shape_str(t.shape));
