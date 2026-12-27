@@ -187,7 +187,7 @@ private:
     std::map<int, PendingResolve> pending_resolves_;  // keep/drop resolves waiting for their batch
     std::set<int> resolving_;         // seqs of the last batch that have not kept / dropped yet
     std::set<int> decoding_;
-    std::set<int> group_excluded_;  // sampled requests and sequences that must verify alone
+    std::set<int> sampled_decoding_;
     bool failed_ = false;             // a failure since: every seq resets before its next call
     std::vector<uint64_t> epoch_;     // per seq: the failure count at its last reset
     uint64_t failures_ = 0;

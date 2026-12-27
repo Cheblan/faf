@@ -758,8 +758,8 @@ void GpuArbiter::set_decoding(int seq, bool on, bool greedy) {
         if (on) decoding_.insert(seq);
         else decoding_.erase(seq);
         if (group_prof_) {
-            if (on && (!greedy || !be_.batchable(seq))) group_excluded_.insert(seq);
-            else group_excluded_.erase(seq);
+            if (on && !greedy) sampled_decoding_.insert(seq);
+            else sampled_decoding_.erase(seq);
         }
         if (hold_seq_ == seq) hold_seq_ = -1;  // its prefill is over
     }
@@ -842,7 +842,7 @@ GpuArbiter::GroupTiming GpuArbiter::group_timing(int64_t run_rows, bool cands, i
     // Return the original gate's shape even when a packed estimate is unavailable. Both gates see one snapshot.
     GroupTiming timing;
     timing.drafters = std::max(1, n - (int)pending_.size());
-    bool compatible = group_prof_ && n >= 2 && group_excluded_.empty() && run_rows >= 1 && run_rows < 16;
+    bool compatible = group_prof_ && n >= 2 && sampled_decoding_.empty() && run_rows >= 1 && run_rows < 16;
     for (const auto &[s, p] : pending_) {
         timing.pending_rows += (int64_t)p.run.ids.size();
         if (p.done || !p.batchable || p.cands != cands || p.n_valid != n_valid || !decoding_.count(s))
@@ -850,6 +850,14 @@ GpuArbiter::GroupTiming GpuArbiter::group_timing(int64_t run_rows, bool cands, i
     }
     // An in-flight batch still owns its pending entries. After delivery those slots must resolve before drafting.
     if (!compatible || busy_ || !resolving_.empty()) return timing;
+    // Queued drafts expose their current depth. A host-side peer's depth is still an estimate.
+    for (const auto &[s, d] : pending_drafts_)
+        if (!d.done && d.run.step != run_rows - 1) return timing;
+    // Qwen's interleaved sequences can change batchability after every keep (position modulo four).
+    // Read live state only while the GPU and that slot's concurrent calls are idle under mu_.
+    for (int s : decoding_)
+        if ((size_t)s >= epoch_.size() || poisoned_locked(s) || concurrent_[(size_t)s] || !be_.batchable(s))
+            return timing;
     // If one more row per drafter would split the batch, the measured one-forward curve no longer applies.
     const int64_t next_rows = timing.pending_rows + timing.drafters * (run_rows + 1);
     if (next_rows > std::min(be_.max_verify_rows(), be_.max_chunk()) ||
