@@ -67,6 +67,18 @@ ttm.pages_limit=31457280 amdgpu.gttsize=122880 amd_iommu=off transparent_hugepag
 - **Speculative Acceleration:** Multi-Token Prediction (MTP) with decoupled draft heads and n-gram table assist.
 - **Weight Footprint:** ~65.5 GiB packed in `.faf` format.
 
+### 3.5 `gfx1151` Kernel & Memory Audit Rules
+Reference: [scientist42-lab/strix-halo-silicon-atlas](https://github.com/scientist42-lab/strix-halo-silicon-atlas) (verify each rule against the target `gfx1151` host before relying on it, as BIOS/ROCm/kernel versions may differ).
+
+1. **MALL Bypass Modifier (`dlc`, not bare `slc`):** On `gfx1151`, `slc` without `dlc` does **not** protect the 32 MiB MALL; `dlc` behaves as *hit-on-hit, no-allocate-on-miss*. Use `__builtin_nontemporal_load` (`slc dlc`) or verify `raw_buffer_load` flags actually emit `dlc` in `llvm-objdump -d --mcpu=gfx1151`.
+2. **Write-Only Dirty-Line Protection:** Large write-only buffers (`> 16–32 MiB`) not immediately re-read should use `__builtin_nontemporal_store` (`glc slc dlc`) to avoid saturating the 32 MiB MALL with dirty writebacks.
+3. **Host/Pinned Buffer Coherence:** `hipHostMallocDefault` and `hipHostRegister` bypass GPU `GL1/GL2` (`0%` hit). Reserve them strictly for CPU↔GPU DMA staging; use `hipMalloc` (2 MiB PTE) or `hipHostMallocNonCoherent` for any buffer read directly by GPU kernels.
+4. **LDS Bank Conflicts & Access Width:** Pad LDS rows minimally (`+4 B` for `b32`, `+8 B` for `b64`, `+16 B` for `b128`) to keep `SQC_LDS_BANK_CONFLICT` at `0`. On `gfx1151`, check `ds_read_b64` vs `ds_read_b128` for LDS-bound kernels (`ds_read_b64` peaks higher than `b128`).
+5. **VGPR Cliff & Zero Spills:** Keep heavy `BF16 WMMA` kernels at `<= 176` VGPRs where possible and always enforce `0` spills (`tools/audit_kernels.py --max-spills 0`).
+6. **Direct MALL Telemetry (`amd_df` DF 4.5):** When profiling MALL contention, use the `rr = 1.00` counter pair across 16 CS: `event = 0x005 + k*0x40` (`um = 0x20` pre-MALL total reads, `um = 0x08` DRAM read misses) and `event = 0x01F + k*0x40` (`um = 0xFFF` DRAM writes).
+7. **Clean Power/Clock Telemetry:** When reading `gpu_metrics_v3_0`, wait for settled idle before each arm, run steady bursts past SMU ramp-up, and average only active samples (never mix idle/loading samples into reported clocks or `W`).
+8. **Wave-Wide Sinks in Microbenchmarks:** Never sink reductions solely under `if (tid == 0)` in bandwidth probes; reduce per wave so tail waves cannot drop loads or diverge across compiler versions.
+
 ---
 
 ## 4. Strict Testing, Benchmarking, and Verification Protocol
