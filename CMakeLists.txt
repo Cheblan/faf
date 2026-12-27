@@ -406,6 +406,7 @@ faf_add_exe(test_q8_experts faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_ngram_cache faf_model faf_formats faf_runtime)
 faf_add_exe(test_ngram_in_ram faf_serve faf_model faf_formats faf_runtime)
 faf_add_exe(test_draft2s faf_model faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_mtp_pick_batch faf_kernels faf_runtime)
 faf_add_exe(test_logits_lora faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_ablit faf_serve_model)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
@@ -455,6 +456,7 @@ add_custom_target(tests DEPENDS
     test_ngram_cache
     test_ngram_in_ram
     test_draft2s
+    test_mtp_pick_batch
     test_lm_head_lora
     test_logits_lora
     test_ablit

@@ -4377,13 +4377,8 @@ std::vector<Qwen4ExpSession::MtpTop2> Qwen4ExpSession::mtp_batch_reduce(const st
                                                                          int64_t pick_vocab) {
     const char *fn = "Qwen4ExpSession::mtp_batch_reduce";
     const int64_t T = (int64_t)runs.size();
-    // Per-slot pick kernels and single host readback.
-    for (size_t r = 0; r < (size_t)T; ++r) {
-        const float *r_logits = logits_.get() + (size_t)r * (size_t)pick_vocab;
-        auto *dev_pick = mtp_batch_picks_.get() + r;
-        kernels::mtp_pick(r_logits, pick_vocab, runs[r].inv_T, router_err_.get(), expert_err_.get(), attn_err_.get(),
-                          emb_err_.get(), dev_pick, stream_);
-    }
+    kernels::mtp_pick_rows(logits_.get(), pick_vocab, runs, router_err_.get(), expert_err_.get(), attn_err_.get(),
+                           emb_err_.get(), mtp_batch_picks_.get(), stream_);
     auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
     FAF_HIP_CHECK(hipMemcpyAsync(host_picks, mtp_batch_picks_.get(),
                                    (size_t)T * sizeof(kernels::MtpPick),
