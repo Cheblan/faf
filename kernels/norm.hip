@@ -250,7 +250,8 @@ template <typename Tin, typename Tout>
 __launch_bounds__(256) __global__
 void layernorm_kernel(const Tin *__restrict__ x, const float *__restrict__ w, const float *__restrict__ b,
                       Tout *__restrict__ out, int64_t T_len, int64_t D, float eps) {
-    __shared__ float smem[8];
+    // Keep the broadcast mean alive until every wave has consumed it.
+    __shared__ float smem[8], sm_var[8];
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
 
@@ -263,7 +264,7 @@ void layernorm_kernel(const Tin *__restrict__ x, const float *__restrict__ w, co
         const float df = load(x, t * D + d) - mean;
         var_sum += df * df;
     }
-    const float inv = rsqrtf(block_sum_256_norm(var_sum, smem) / static_cast<float>(D) + eps);
+    const float inv = rsqrtf(block_sum_256_norm(var_sum, sm_var) / static_cast<float>(D) + eps);
 
     for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
         const float norm = (load(x, t * D + d) - mean) * inv;

@@ -821,6 +821,26 @@ void test_dsa_parallel_and_splitk(hipStream_t stream) {
     FAF_CHECK(max_diff < 1e-5f, "split-K MQA mismatch");
 }
 
+void test_mtp_index_norm(hipStream_t stream) {
+    // Each wave has a different partial mean. The variance is exactly one in both reduction orders.
+    constexpr int T = 32, D = 128;
+    std::vector<uint16_t> input(T * D), expected(T * D);
+    for (int i = 0; i < T * D; ++i) {
+        const float sign = (i / 32) % 2 ? 1.f : -1.f;
+        input[i] = f32_to_bf16(4.f * (1 + i / D) + sign);
+        expected[i] = f32_to_bf16(sign);
+    }
+    auto x = DeviceBuffer<uint16_t>::from_host(input, "MTP index");
+    auto w = DeviceBuffer<float>::from_host(std::vector<float>(D, 1.f), "MTP weight");
+    auto b = DeviceBuffer<float>::from_host(std::vector<float>(D, 0.f), "MTP bias");
+    DeviceBuffer<uint16_t> y(T * D, "MTP normalized index");
+    layernorm_f32_copy_k_idx(x.get(), w.get(), b.get(), y.get(), T, 0, D, 1e-6f, Act::BF16, stream);
+    layernorm_f32(x.get(), w.get(), b.get(), x.get(), T, D, 1e-6f, Act::BF16, Act::BF16, stream);
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "MTP norm sync");
+    FAF_CHECK(x.to_host() == expected && y.to_host() == expected, "MTP index normalization mismatch");
+    std::printf("[PASS] MTP index normalization: exact BF16 reference for draft and catch-up\n");
+}
+
 void test_mtp_cache_batch(hipStream_t stream) {
     constexpr int64_t D = 256, I = 128, P = 256, T = 6, stride = P * (2 * D + I) + 64;
     // Three ragged runs, including a page transition. Preserve padding and untouched rows too.
@@ -1405,6 +1425,7 @@ int main(int argc, char **argv) {
         hipStream_t stream = nullptr;
         FAF_HIP_CHECK(hipStreamCreate(&stream), "stream create");
 
+        test_mtp_index_norm(stream);
         test_mtp_cache_batch(stream);
         test_mtp_dsa_batch(stream);
         if (argc == 2 && std::strcmp(argv[1], "--mtp-batch") == 0) {

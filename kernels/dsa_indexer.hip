@@ -1004,7 +1004,8 @@ void layernorm_f32_copy_k_idx_kernel(const T *__restrict__ k_in, const float *__
                                      const float *__restrict__ norm_b, T *__restrict__ k_cache, int64_t T_len,
                                      int64_t pos0, float eps, const int32_t *__restrict__ block_table,
                                      int64_t page_stride_elems) {
-    __shared__ float sm[4];
+    // A wave can finish its variance reduction before another has read all four mean partials.
+    __shared__ float sm[4], sm_var[4];
     const int64_t t = static_cast<int64_t>(blockIdx.x);
     if (t >= T_len) return;
     const int d = threadIdx.x;  // 0..127
@@ -1023,9 +1024,9 @@ void layernorm_f32_copy_k_idx_kernel(const T *__restrict__ k_in, const float *__
     const float dx = x - mean;
     float ss = dx * dx;
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_down(ss, off, 32);
-    if (lane == 0) sm[wave] = ss;
+    if (lane == 0) sm_var[wave] = ss;
     __syncthreads();
-    const float inv = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + eps);
+    const float inv = rsqrtf((sm_var[0] + sm_var[1] + sm_var[2] + sm_var[3]) * (1.0f / 128.0f) + eps);
 
     const float y = dx * inv * norm_w[d] + norm_b[d];
     const int64_t p = pos0 + t;
