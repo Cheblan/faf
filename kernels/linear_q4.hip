@@ -383,50 +383,62 @@ __global__ void __launch_bounds__(kThreads) FAF_CUMODE
     }
 }
 
-// Short 125B down: preserve combine's (token, column) grid and flattened A*K reduction.
-// One wave owns each output. Keep route metadata in lanes 0..A-1 instead of staging terms in LDS.
+// Short 125B down. Adjacent output columns can share route metadata, h and xsum.
+// Each column keeps its own flattened A*K accumulation and wave reduction.
+template <int RW>
 __global__ void __launch_bounds__(kThreads) FAF_CUMODE
     q4_combine_wave_kernel(const uint16_t *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                            const int32_t *ids, const float *coef, int E, int A, uint16_t *y, uint32_t *err) {
     constexpr int K = 640, N = 2560, chunks = K / kChunk;
     const int m = blockIdx.x, lane = threadIdx.x % 32;
-    const int n = blockIdx.y * (kThreads / 32) + faf_uniform_i32(threadIdx.x / 32);
+    const int n = (blockIdx.y * (kThreads / 32) + faf_uniform_i32(threadIdx.x / 32)) * RW;
     const int slot = m * A + lane;
     const int id = lane < A ? ids[slot] : 0;
     const float weight = lane < A ? coef[slot] : 0.f;
     const unsigned bad = (unsigned)__ballot(id < 0 || id >= E);
     if (bad) {
         if (n == 0 && lane == __ffs(bad) - 1) expert_id_ok(id, E, err, slot);
-        if (lane == 0) store(y, m * N + n, __int_as_float(0x7fc00000));
+        if (lane == 0)
+            for (int r = 0; r < RW; ++r) store(y, m * N + n + r, __int_as_float(0x7fc00000));
         return;
     }
-    float acc = 0.f;
+    float acc[RW] = {};
     for (int base = 0; base < A * chunks; base += 32) {
         const int c = base + lane, a = c / chunks;
         // All lanes must shuffle before masking the tail. A=10 ends with 8 lanes needing lane 9.
         const int expert = __shfl(id, a, 32);
         const float coeff = __shfl(weight, a, 32);
         if (c >= A * chunks) break;
-        uint32_t words[4];
-        QHigh32<0> hb;
-        float s, mn;
-        load_q4_chunk<128, 0, false>(q, scale, minv, K, chunks, K / 128, expert * N + n, c % chunks, words, hb, s, mn);
+        uint32_t words[RW][4];
+        float s[RW], mn[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            QHigh32<0> hb;
+            load_q4_chunk<128, 0, false>(q, scale, minv, K, chunks, K / 128, expert * N + n + r, c % chunks,
+                                         words[r], hb, s[r], mn[r]);
+        }
         const auto *hp = reinterpret_cast<const uint4 *>(h + m * A * K + c * kChunk);
-        float dot = 0.f, xsum = 0.f;
+        float dot[RW] = {}, xsum = 0.f;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const uint4 v = hp[g];
             const uint32_t x[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                dot = dot2(x[p], code_pair_q45<0>(words[g], 0, g, p), dot);
+#pragma unroll
+                for (int r = 0; r < RW; ++r)
+                    dot[r] = dot2(x[p], code_pair_q45<0>(words[r][g], 0, g, p), dot[r]);
                 xsum = dot2(x[p], kOnePair, xsum);
             }
         }
-        acc = fmaf(coeff, fmaf(s, dot, mn * xsum), acc);
+#pragma unroll
+        for (int r = 0; r < RW; ++r) acc[r] = fmaf(coeff, fmaf(s[r], dot[r], mn[r] * xsum), acc[r]);
     }
-    acc = reduce_row(acc, nullptr, 0, 0, 1);
-    if (lane == 0) store(y, m * N + n, acc);
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const float v = reduce_row(acc[r], nullptr, 0, 0, 1);
+        if (lane == 0) store(y, m * N + n + r, v);
+    }
 }
 
 int device_warp_size() { return kernels::device_warp_size(kThreads); }
@@ -587,8 +599,18 @@ bool try_q4_combine_wave(const void *h, const Q4DeviceView &w, int64_t E, const 
     check_weight_view("try_q4_combine_wave", w);
     FAF_CHECK(ids && coef && h && y && err && (uintptr_t)h % 16 == 0, "try_q4_combine_wave: bad pointer or alignment");
     check_no_overlap("try_q4_combine_wave", h, M * A * w.K * 2, y, M * 2560 * 2);
-    q4_combine_wave_kernel<<<dim3((unsigned)M, 2560 / (kThreads / 32)), kThreads, 0, stream>>>(
-        static_cast<const uint16_t *>(h), w.q, w.scale, w.minv, ids, coef, (int)E, (int)A, static_cast<uint16_t *>(y), err);
+    static const bool paired = [] {
+        const char *v = std::getenv("FAF_Q4_DOWN_RW2");
+        return v && v[0] == '1' && !v[1];
+    }();
+    auto launch = [&](auto rw) {
+        constexpr int RW = decltype(rw)::value;
+        const dim3 grid((unsigned)M, 2560 / ((kThreads / 32) * RW));
+        q4_combine_wave_kernel<RW><<<grid, kThreads, 0, stream>>>(
+            static_cast<const uint16_t *>(h), w.q, w.scale, w.minv, ids, coef, (int)E, (int)A, static_cast<uint16_t *>(y), err);
+    };
+    if (paired) launch(std::integral_constant<int, 2>{});
+    else launch(std::integral_constant<int, 1>{});
     FAF_HIP_CHECK_LAUNCH("q4_combine_wave M=", M, " A=", A);
     return true;
 }

@@ -126,13 +126,13 @@ void verify_bit_identity(hipStream_t stream) {
     std::printf("0-ULP Bit-Identity check (RowMajor + Panel16, T=2..5): PASS\n");
 }
 
-// Compare the same combine grid and original expert order at three degrees of route overlap.
+// Compare the generic combine and the short wave path at three degrees of route overlap.
 void bench_down(hipStream_t stream, const auto &time_fn) {
     constexpr int E = 512, N = 2560, K = 640;
     const Q4Device w = synthetic_q4(E * N, K, 128, false, "down", stream);
     std::mt19937 rng(7181);
     std::printf("\n125B down Q4g128 BF16, cold MALL, median us (5 trials after warmup)\n");
-    for (int A : {10, 11}) for (int T : {3, 4, 5}) {
+    for (int A : {10, 11}) for (int T : {2, 3, 4, 5, 8, 16}) {
         std::vector<uint16_t> h(T * A * K);
         for (auto &v : h) v = (uint16_t)(0x3c00 + (rng() & 0x83ff));
         std::vector<float> coef(T * A);
@@ -154,8 +154,8 @@ void bench_down(hipStream_t stream, const auto &time_fn) {
                             "unexpected combine fallback");
             };
             FAF_CHECK(!kernels::try_q4_combine_wave(dh.get(), w.view(), E, ids.get(), dc.get(),
-                                                       2, A, out.get(), kernels::Act::BF16, err.get(), stream),
-                        "T=2 must stay on the baseline");
+                                                       17, A, out.get(), kernels::Act::BF16, err.get(), stream),
+                        "T=17 must stay on the baseline");
             baseline();
             candidate();
             FAF_HIP_CHECK(hipStreamSynchronize(stream), "down");
