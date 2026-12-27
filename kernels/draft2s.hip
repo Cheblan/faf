@@ -217,8 +217,8 @@ __device__ __forceinline__ __amdgpu_buffer_rsrc_t d2s_make_rsrc(const void *p, u
 
 __device__ __forceinline__ uint4 d2s_load_u4_slc(const void *base_uniform, uint32_t byte_off) {
     auto rs = d2s_make_rsrc(base_uniform, 0x7fffffffu);
-    // SLC (4) bypasses the 32 MiB MALL without dropping L2 reuse of scale/minv groups (faster than SLC|DLC=6).
-    auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, byte_off, 0u, 4 /* SLC */);
+    // DLC (4) bypasses the 32 MiB MALL without dropping L2 reuse of scale/minv groups (faster than SLC|DLC=6).
+    auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, byte_off, 0u, 4 /* DLC */);
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-// MALL_MODE: 0 = cached, 1 = unconditional SLC stream (branch-free, pin_bytes == 0), 2 = pin first pin_bytes + stream tail
+// MALL_MODE: 0 = cached, 1 = unconditional DLC stream (branch-free, pin_bytes == 0), 2 = pin first pin_bytes + stream tail
 template <int64_t K, int MR, bool FUSE_HIST1, bool P16, int MALL_MODE>
 __global__ void __launch_bounds__(kThreads)
     draft2s_preview_q4_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ q,

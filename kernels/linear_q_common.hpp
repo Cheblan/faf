@@ -168,7 +168,7 @@ template <> struct QuantTraits<8> {
         auto rs = __builtin_amdgcn_make_buffer_rsrc(const_cast<void *>(static_cast<const void *>(p)), short(0),
                                                     int(0x7fffffffu), kStreamBufW3);
         auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, static_cast<uint32_t>(byte_off & 0x7fffffffULL), 0u,
-                                                       4 /* SLC */);
+                                                       4 /* DLC */);
         return make_uint4(v[0], v[1], v[2], v[3]);
     }
 
@@ -177,7 +177,7 @@ template <> struct QuantTraits<8> {
         const uint8_t *p = reinterpret_cast<const uint8_t *>(base) + (bo & ~0x7fffffffULL);
         auto rs = __builtin_amdgcn_make_buffer_rsrc(const_cast<void *>(static_cast<const void *>(p)), short(0),
                                                     int(0x7fffffffu), kStreamBufW3);
-        return __builtin_amdgcn_raw_buffer_load_b16(rs, static_cast<uint32_t>(bo & 0x7fffffffULL), 0u, 4 /* SLC */);
+        return __builtin_amdgcn_raw_buffer_load_b16(rs, static_cast<uint32_t>(bo & 0x7fffffffULL), 0u, 4 /* DLC */);
     }
 
     template <int G, bool P16, bool StreamMall = false>
@@ -634,7 +634,7 @@ void linear_q_launch_mr(const char *fn, const TX *x, const DeviceView &w, TY *y,
     const int64_t rows_per_block = waves / KS;
     const dim3 grid((unsigned)((w.N + rows_per_block - 1) / rows_per_block), (unsigned)((M + MR - 1) / MR)),
         block(kDenseQThreads);
-    // Stream single-pass Q8 matrices strictly larger than the 32 MiB MALL (e.g. lm_head) with SLC (4) so they never
+    // Stream single-pass Q8 matrices strictly larger than the 32 MiB MALL (e.g. lm_head) with DLC (4) so they never
     // evict hot activations/KV while preserving L2 reuse of scale/minv groups (0-ULP bit-identical).
     const bool stream_mall = (Bits == 8) && std::is_same_v<TX, uint16_t> &&
                              (static_cast<size_t>(w.N) * static_cast<size_t>(w.K) > (32ull << 20));
