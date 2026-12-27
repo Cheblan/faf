@@ -252,7 +252,8 @@ public:
     // head's round revealed: of `drafted` positions the first `accepted` matched; the next one did not unless
     // accepted == drafted or `censored` (the scoring stopped for another reason: end of turn, budget, no more known
     // tokens) - then no rejection is recorded.
-    void observe(int regime, int cls, uint32_t line_starts, int64_t drafted, int64_t accepted, bool censored) {
+    void observe(int regime, int cls, uint32_t line_starts, int64_t drafted, int64_t accepted, bool censored,
+                 bool first_probed = true) {
         // The positions with an outcome.
         const int64_t judged = std::min<int64_t>(accepted + (accepted < drafted && !censored ? 1 : 0), kMaxLen);
         if (judged <= 0) return;
@@ -263,7 +264,8 @@ public:
             if (touched[slot] == nullptr) c.hits *= kDecay, c.trials *= kDecay, touched[slot] = &c;
             c.hits += hit, c.trials += trial;
         };
-        for (int64_t i = 0; i < judged; ++i) {
+        // Only the head's own prediction can update its first-token hit rate.
+        for (int64_t i = first_probed ? 0 : 1; i < judged; ++i) {
             const double hit = i < accepted ? 1.0 : 0.0;
             if (i == 0) add(0, first_[regime], hit, 1.0);
             else if ((line_starts >> i) & 1u) add(1, line_[regime], hit, inside[i]);  // accepted against expected

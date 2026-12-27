@@ -205,6 +205,20 @@ void test_adaptive(const Tokenizer &tok) {
                   !copy.verifies.empty() && copy.verifies.front().second <= 11, "copy did not warm up and extend");
     for (auto [pos, rows] : copy.verifies)
         FAF_CHECK(rows <= 16 && (rows <= 11 || pos % 256 + rows + 1 <= 256), "extension crossed a page at ", pos);
+    const auto ext = std::find_if(copy.verifies.begin(), copy.verifies.end(), [](auto v) { return v.second > 11; });
+    FAF_CHECK(ext != copy.verifies.end() && copy.drafts < copy.res.suffix_rounds, "no direct copy observed");
+    // A wrong head at the first extended token has no effect when no probe is made.
+    const size_t next = (size_t)ext->first + 1;
+    const auto wrong_head = generate(tok, true, prompt, 104, script, true, {next}, 15, true);
+    same(copy, wrong_head);
+    FAF_CHECK(copy.verifies == wrong_head.verifies && copy.drafts == wrong_head.drafts, "extension queried the head");
+    // A wrong copy at the same position must be rejected by the target, even without a probe.
+    auto changed = script;
+    changed[next] = kPool0 + 622;
+    const auto rejected = generate(tok, true, prompt, 104, changed, true, {}, 15, true);
+    same(generate(tok, true, prompt, 104, changed, true, {}, 10), rejected);
+    FAF_CHECK(rejected.res.mtp_rollbacks > 0 && std::any_of(rejected.verifies.begin(), rejected.verifies.end(),
+                  [&](auto v) { return v.first == (int64_t)next && v.second <= 11; }), "failed to resume after first miss");
     std::printf("adaptive copy: %lld tokens, %lld -> %lld forwards, %lld extensions\n",
                 (long long)copy.res.completion_tokens, (long long)base.res.decode_forwards,
                 (long long)copy.res.decode_forwards, (long long)copy.res.suffix_extensions);

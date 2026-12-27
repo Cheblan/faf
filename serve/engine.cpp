@@ -2181,7 +2181,6 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                     }
                 }
-                const int64_t steps = std::min(draft_max, room);
                 std::vector<int32_t> ids{id};
                 // Each token's PLE rows start loading as soon as it is known, while the next draft runs - so the
                 // verify (or id's own forward, when no draft passes) finds them in the row cache.
@@ -2212,7 +2211,7 @@ void Engine::run(Job &job, Slot &sl) {
                 // earlier repeat. Verified instead of the head's chain when the head's first draft agrees with its first
                 // token and its best length's expected tokens per ms (the verify cost curve, SuffixAcceptance) beat the
                 // head's rate in this request (HeadRate: its full chain, then what its rounds against a chain give).
-                // The head's step-0 draft is the agreement check, so a suffix round costs one draft step and one verify.
+                // Price one step for agreement even when a confirmed Qwen copy can skip the probe.
                 if (suffix_on && !head_rate.started())
                     head_rate.start(0.85 * (double)(draft_max + 1),
                                     (double)verify_cost_at(draft_max + 1, true) +
@@ -2304,6 +2303,16 @@ void Engine::run(Job &job, Slot &sl) {
                     copy_next = -1;
                 }
 
+                // Only an uninterrupted copy from the same source can exceed kCopyProof here.
+                // Qwen rebuilds every MTP cache row at verify. Mistral can reuse the step-zero projection.
+                const bool direct = adaptive && sfx_k > kCopyProof && sfx_worth && !tok_.is_tekken() &&
+                                    draft_max > 0 && mtp_backoff_tier == 0 && !prev_round_rollback;
+                if (direct) {
+                    ids.insert(ids.end(), sfx.begin(), sfx.begin() + sfx_k);
+                    suffix_round = true;
+                    sl.be->prefetch_ple(ids, 1);
+                }
+                const int64_t steps = direct ? 0 : std::min(draft_max, room);
                 float P_cum = 1.0f;
                 // The observation array covers the whole draft range the LUT models (kMaxK = 15, matching
                 // mtp-draft 1..15), not kMtpMaxDraft (4): that constant only buckets mtp_reject_at. A shorter array
@@ -2632,7 +2641,7 @@ void Engine::run(Job &job, Slot &sl) {
                         active_lut.update(mtp_regime, lut_obs, lut_obs_n, static_cast<int>(acc), ended || cut);
                     }
                     if (suffix_round) {  // the head's rate stays the head's: it is what a suffix draft must beat
-                        sl.suffix_acc.observe(suffix_regime, sfx_cls, sfx_lines, k, acc, ended || cut);
+                        sl.suffix_acc.observe(suffix_regime, sfx_cls, sfx_lines, k, acc, ended || cut, !direct);
                         ++res.suffix_rounds, res.suffix_drafted_tokens += k, res.suffix_accepted_tokens += acc;
                         if (adaptive && sfx_cls != SuffixAcceptance::kPrefix) {
                             if (k > kCopyProof) ++res.suffix_extensions;
@@ -2669,9 +2678,8 @@ void Engine::run(Job &job, Slot &sl) {
                         if (sfx_declined) head_rate.observe((double)round_E, (double)round_T, (double)decay);
                     }
                     arbiter_->report_slot_acceptance(sl.index, 1 + (int)acc);
-                    // A suffix round counts too: it starts only when the head's first draft agrees with the copy, so acc >= 1
-                    // is that draft's hit. Skipped, the probes inside a copied run never turn drafting back on.
-                    if (active_gate == Options::MtpGateRule::Cost) {
+                    // Count agreement probes toward recovery, but a direct extension never queried the head.
+                    if (!direct && active_gate == Options::MtpGateRule::Cost) {
                         const bool hit0 = (acc >= 1);
                         mtp_step0_ema = 0.80f * mtp_step0_ema + 0.20f * (hit0 ? 1.0f : 0.0f);
                         mtp_step0_hit_streak = hit0 ? (mtp_step0_hit_streak + 1) : 0;
