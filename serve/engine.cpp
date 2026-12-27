@@ -2349,20 +2349,19 @@ void Engine::run(Job &job, Slot &sl) {
                     // unbiased seen_bins distribution against draft step cost; Static keeps optimistic p=1.0 check.
                     // (A suffix candidate keeps step 0: the head's first draft is its agreement check.)
                     if (active_gate == Options::MtpGateRule::Cost && !(step == 0 && sfx_k > 0)) {
-                        if (timing.available()) {
-                            if (is_auto_lut) {
+                        if (is_auto_lut) {
+                            if (timing.available()) {
                                 const auto values = active_lut.paired_option_values(mtp_regime, step, P_cum, tau_global,
                                     delta_verify, timing.tau, proposed.verify_ms, avg_rb_only_ms);
                                 if (group_pre.stop(values.first, c_draft / (float)m, values.second, proposed.draft_ms,
                                                    apply_group)) break;
-                            } else if (group_pre.stop(P_cum * tau_global, delta_T, P_cum * timing.tau,
-                                                      proposed.total_ms(), apply_group)) break;
-                        } else if (is_auto_lut) {
-                            const float draft_cost_eff = c_draft / (float)m;
-                            if (active_lut.expected_option_value(mtp_regime, step, P_cum, tau_global, delta_verify,
-                                                                 avg_rb_only_ms) <= draft_cost_eff) {
+                            } else if (active_lut.expected_option_value(mtp_regime, step, P_cum, tau_global,
+                                                                        delta_verify, avg_rb_only_ms) <= c_draft / (float)m) {
                                 break;
                             }
+                        } else if (timing.available()) {
+                            if (group_pre.stop(P_cum * tau_global, delta_T, P_cum * timing.tau,
+                                               proposed.total_ms(), apply_group)) break;
                         } else if (P_cum * tau_global <= delta_T) {
                             break;
                         }
