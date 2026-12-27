@@ -13,7 +13,9 @@
 // "sigma"/1000 (the recorded value is sigma*1000, == the timestep fed to the DiT). The final
 // sigma after the last step is 0. latents_mean/std are None + scaling 1.0, so no denormalization.
 
+#include "common/ltx2_profile.hpp"
 #include "runtime/ltx2_gen.hpp"
+#include "runtime/ltx2_vae.hpp"
 #include "serve/json.hpp"
 
 #include <common/bf16.hpp>
@@ -88,7 +90,9 @@ int main(int argc, char **argv) {
     // the DiT's per-step velocity can be compared against the golden's with IDENTICAL inputs.
     const bool teacher = argc > 6 && std::string(argv[6]) == "teacher";
     std::filesystem::create_directories(out_dir);
-    setenv("STRIX_LTX2_DBG", out_dir.c_str(), 1);  // enable per-block dumps
+    // Per-block parity dumps are opt-in (set STRIX_LTX2_DUMP=1); profiling runs leave them off so the
+    // readback + disk I/O doesn't dominate the kernel timings.
+    if (std::getenv("STRIX_LTX2_DUMP") != nullptr) setenv("STRIX_LTX2_DBG", out_dir.c_str(), 1);
 
     // ---- meta (H, W)
     std::ifstream mf(gold_dir + "/meta.json");
@@ -163,6 +167,7 @@ int main(int argc, char **argv) {
     const std::vector<uint16_t> dev_at = to_bf16(atk);  // audio tokens are their own [Nt, 2048] buffer
     hipStream_t stream;
     STRIX_HIP_CHECK(hipStreamCreate(&stream), "denoise: stream");
+    strix::Ltx2Profiler::get().enable(stream);
     void *d_v, *d_a, *d_vt, *d_at, *d_ov, *d_oa, *d_mask = nullptr;
     STRIX_HIP_CHECK(hipMalloc(&d_v, (size_t)Tv * CH * 2), "alloc v");
     STRIX_HIP_CHECK(hipMalloc(&d_a, (size_t)Ta * CH * 2), "alloc a");
@@ -220,7 +225,7 @@ int main(int argc, char **argv) {
         in.out_vid = d_ov;
         in.out_aud = d_oa;
         in.stream = stream;
-        gen.forward(in);
+        strix::Ltx2Profiler::get().tick_total("dit_forward", [&] { gen.forward(in); });
         STRIX_HIP_CHECK(hipStreamSynchronize(stream), "denoise: sync step ", i);
 
         STRIX_HIP_CHECK(hipMemcpy(ov_h.data(), d_ov, ov_h.size() * 2, hipMemcpyDeviceToHost), "down ov");
@@ -265,5 +270,46 @@ int main(int argc, char **argv) {
     write_f32(out_dir + "/final_video_latents_packed.bin", xv);
     write_f32(out_dir + "/final_audio_latents_packed.bin", xa);
     std::printf("saved packed latents: video %zu audio %zu -> %s\n", xv.size(), xa.size(), out_dir.c_str());
+
+    // Optional: profile the VAE decode stage (STRIX_LTX2_VAE=1). The DiT emits normalized latents;
+    // the VAE decoder expects denormalized ones (x * latents_std + latents_mean), matching the
+    // backend. vae.faf + denorm stats sit next to the dit.faf.
+    if (std::getenv("STRIX_LTX2_VAE") != nullptr) {
+        const std::string dir = faf.substr(0, faf.rfind('/') + 1);
+        const std::string vae_faf = dir + "ltx2_vae.faf";
+        const std::string norm_faf = dir + "ltx2_vae_norm.bin";
+        STRIX_CHECK(std::filesystem::exists(vae_faf), "VAE decode: missing ", vae_faf);
+        std::vector<float> stats;
+        {
+            std::ifstream f(norm_faf, std::ios::binary);
+            STRIX_CHECK(f.good(), "VAE decode: cannot open ", norm_faf);
+            f.seekg(0, std::ios::end);
+            const size_t n = (size_t)f.tellg() / sizeof(float);
+            f.seekg(0, std::ios::beg);
+            stats.resize(n);
+            f.read(reinterpret_cast<char *>(stats.data()), (std::streamsize)(n * sizeof(float)));
+        }
+        STRIX_CHECK(stats.size() >= 2 * (size_t)CH, "VAE decode: bad denorm stats size ", stats.size());
+        for (size_t r = 0; r < (size_t)Tv; ++r)
+            for (int64_t c = 0; c < CH; ++c) {
+                const size_t idx = r * (size_t)CH + (size_t)c;
+                xv[idx] = xv[idx] * stats[(size_t)CH + (size_t)c] + stats[(size_t)c];
+            }
+        const int64_t Hp = H / 32, Wp = W / 32;
+        const int64_t T_out = (F - 1) * 8 + 1;
+        const int64_t Ho = Hp * 32, Wo = Wp * 32;
+        strix::Ltx2Vae vae(vae_faf, strix::kernels::Act::BF16);
+        const std::vector<uint16_t> dev_x = to_bf16(xv);
+        void *d_lat = nullptr, *d_vid = nullptr;
+        STRIX_HIP_CHECK(hipMalloc(&d_lat, dev_x.size() * 2), "VAE decode: alloc lat");
+        STRIX_HIP_CHECK(hipMalloc(&d_vid, (size_t)T_out * Ho * Wo * 3 * 2), "VAE decode: alloc video");
+        STRIX_HIP_CHECK(hipMemcpy(d_lat, dev_x.data(), dev_x.size() * 2, hipMemcpyHostToDevice), "VAE decode: up lat");
+        strix::Ltx2Profiler::get().tick_total("vae_decode", [&] { vae.decode(d_lat, F, Hp, Wp, d_vid, stream); });
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream), "VAE decode: sync");
+        std::printf("vae decode: T_out=%lld Ho=%lld Wo=%lld (profiled)\n", (long long)T_out, (long long)Ho,
+                    (long long)Wo);
+    }
+
+    strix::Ltx2Profiler::get().report("ltx2_denoise");
     return 0;
 }

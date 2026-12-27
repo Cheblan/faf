@@ -28,6 +28,7 @@
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "common/hip_runtime.hpp"
+#include "common/ltx2_profile.hpp"
 #include "runtime/ltx2_conn.hpp"
 #include "runtime/ltx2_gen.hpp"
 #include "runtime/ltx2_vae.hpp"
@@ -112,6 +113,7 @@ public:
           gen_(std::make_unique<Ltx2Gen>(dit_faf, kernels::Act::BF16)),
           vae_(std::make_unique<Ltx2Vae>(vae_faf, kernels::Act::BF16)) {
         STRIX_HIP_CHECK(hipStreamCreate(&stream_), "ltx video backend: hipStreamCreate");
+        Ltx2Profiler::get().enable(stream_);
         // VAE denorm sidecar: latents_mean[128] then latents_std[128], fp32 (scaling_factor 1.0).
         STRIX_CHECK(file_exists(vae_norm_faf), "ltx video backend: VAE denorm stats missing: ", vae_norm_faf,
                     " (run tools/dump_ltx2_vae_norm.py)");
@@ -248,7 +250,7 @@ public:
             in.out_vid = d_ov;
             in.out_aud = d_oa;
             in.stream = stream;
-            gen_->forward(in);
+            Ltx2Profiler::get().tick_total("dit_forward", [&] { gen_->forward(in); });
             STRIX_HIP_CHECK(hipStreamSynchronize(stream), "ltx video: denoise sync step ", i);
 
             STRIX_HIP_CHECK(hipMemcpy(ov_h.data(), d_ov, ov_h.size() * 2, hipMemcpyDeviceToHost), "down ov");
@@ -260,12 +262,14 @@ public:
         }
 
         // ---- denormalize the video latents (DiT normalized space -> VAE raw space), per channel.
-        for (size_t r = 0; r < (size_t)Tv; ++r) {
-            for (int64_t c = 0; c < kLatentCh; ++c) {
-                const size_t idx = r * (size_t)kLatentCh + (size_t)c;
-                xv[idx] = xv[idx] * latents_std_[(size_t)c] + latents_mean_[(size_t)c];
+        Ltx2Profiler::get().tick("denorm", [&] {
+            for (size_t r = 0; r < (size_t)Tv; ++r) {
+                for (int64_t c = 0; c < kLatentCh; ++c) {
+                    const size_t idx = r * (size_t)kLatentCh + (size_t)c;
+                    xv[idx] = xv[idx] * latents_std_[(size_t)c] + latents_mean_[(size_t)c];
+                }
             }
-        }
+        });
 
         // ---- VAE decode: packed [Tv,128] (F-major) is already channels-last [F,Hp,Wp,128].
         const int64_t Ho = Hp * kSpatialScale, Wo = Wp * kSpatialScale;
@@ -274,7 +278,7 @@ public:
         STRIX_HIP_CHECK(hipMalloc(&d_lat, dev_x.size() * 2), "alloc lat");
         STRIX_HIP_CHECK(hipMalloc(&d_vid, (size_t)T_out * Ho * Wo * 3 * 2), "alloc video");
         STRIX_HIP_CHECK(hipMemcpy(d_lat, dev_x.data(), dev_x.size() * 2, hipMemcpyHostToDevice), "up lat");
-        vae_->decode(d_lat, F, Hp, Wp, d_vid, stream);
+        Ltx2Profiler::get().tick_total("vae_decode", [&] { vae_->decode(d_lat, F, Hp, Wp, d_vid, stream); });
         STRIX_HIP_CHECK(hipStreamSynchronize(stream), "ltx video: vae decode sync");
 
         std::vector<uint16_t> vid_h((size_t)T_out * Ho * Wo * 3);
@@ -304,7 +308,10 @@ public:
         hip_free_quiet(d_mask);
 
         const int delay_cs = std::clamp(100 / req.fps, 1, 65535);
-        return encode_animated_gif(gif_frames, delay_cs);
+        std::vector<uint8_t> gif;
+        Ltx2Profiler::get().tick_total("gif_encode", [&] { gif = encode_animated_gif(gif_frames, delay_cs); });
+        Ltx2Profiler::get().report("ltx video backend (generate_gif)");
+        return gif;
     }
 
 private:
