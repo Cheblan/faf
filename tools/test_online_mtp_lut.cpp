@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <random>
 #include <thread>
 #include <vector>
@@ -148,6 +149,7 @@ public:
     }
     std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) override {
         (void)cands, (void)n_valid;
+        if (on_verify) on_verify();
         if (verify_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(verify_sleep_ms));
         std::vector<LogitRows> out;
         out.reserve(runs.size());
@@ -165,6 +167,7 @@ public:
     int verify_sleep_ms = 0;
     int64_t row_budget = 16;
     int isolated_seq = -1;
+    std::function<void()> on_verify;
 
 private:
     int n_ = 1;
@@ -427,6 +430,32 @@ void test_group_cache() {
               "a zero boundary sample must invalidate the packed grid");
 }
 
+void test_group_verify_lifecycle() {
+    MockLmBackend be(2);
+    MtpHardwareProfile hw;
+    GpuArbiter arb(be);
+    arb.set_hw_profile(&hw, &hw);
+    arb.set_decoding(0, true);
+    arb.set_decoding(1, true);
+    const auto timing = [&] { return arb.group_timing(1, false, 16); };
+    int probes = 0;
+    be.on_verify = [&] {  // run_batch has released the mutex, with the submitted rows still in pending_
+        const auto t = timing();
+        FAF_CHECK(!t.available() && t.pending_rows == 2, "cannot join an in-flight verify");
+        ++probes;
+    };
+    for (bool drop : {false, true}) {
+        (void)arb.draft_top2(0, 1, 0);
+        FAF_CHECK(timing().available(), "group disabled after draft");
+        (void)arb.verify(0, {0, {1, 2}, nullptr}, false, 16);
+        const auto t = timing();
+        FAF_CHECK(!t.available() && t.pending_rows == 0, "resolving peer counted as drafter");
+        arb.resolve_verify(0, 2, -1, drop);
+        FAF_CHECK(timing().available(), "group disabled after resolution");
+    }
+    FAF_CHECK(probes == 2, "missing in-flight probes");
+}
+
 void test_online_draft_temp_tuner() {
     faf::OnlineDraftTempTuner tuner;
     // Before warmup (kWarmupObs = 28), scale_for must keep the formula fallback (0.70 at T=1.0, 0.88 at T=0.6)
@@ -546,6 +575,7 @@ int main(int argc, char **argv) {
     test_group_cache();
     test_group_gate();
     test_group_buckets();
+    test_group_verify_lifecycle();
     if (argc == 2 && std::string(argv[1]) == "--group-cost") {
         std::printf("PASS: test_online_mtp_lut --group-cost\n");
         return 0;

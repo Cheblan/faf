@@ -848,8 +848,9 @@ GpuArbiter::GroupTiming GpuArbiter::group_timing(int64_t run_rows, bool cands, i
         if (p.done || !p.batchable || p.cands != cands || p.n_valid != n_valid || !decoding_.count(s))
             compatible = false;
     }
+    // An in-flight batch still owns its pending entries. After delivery those slots must resolve before drafting.
+    if (!compatible || busy_ || !resolving_.empty()) return timing;
     // If one more row per drafter would split the batch, the measured one-forward curve no longer applies.
-    if (!compatible) return timing;
     const int64_t next_rows = timing.pending_rows + timing.drafters * (run_rows + 1);
     if (next_rows > std::min(be_.max_verify_rows(), be_.max_chunk()) ||
         (size_t)next_rows >= group_prof_->verify_latencies.size()) return timing;
