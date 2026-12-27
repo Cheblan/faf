@@ -13,7 +13,7 @@
 //   - after a batched verify only its resolutions (keep / drop) and hints run until every member resolved;
 //   - a call that fails midway leaves every seq's state suspect (LmBackend::failed): every seq's next call refuses
 //     until it reset()s, and the first reset after the failure resets the whole backend.
-// Every configuration (1..8 slots) routes through GpuArbiter and SeqBackend so solo and multi-slot share
+// Every configuration (1..16 slots) routes through GpuArbiter and SeqBackend so solo and multi-slot share
 // the exact same scheduling and bucketed Renewal-Reward EMA path.
 
 #include "serve/engine.hpp"

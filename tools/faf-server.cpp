@@ -227,10 +227,10 @@ std::vector<float> parse_mtp_verify_latencies(const std::string &v_lat_cfg) {
 }
 
 MtpCalibResult calibrate_mtp_curve(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
-                                     const Tokenizer &tok, const std::string &weights, int draft_head_bits,
-                                     int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
-                                     const std::string &gdn_precision, int grouped_min_tokens, int64_t total_slots,
-                                     bool use_mtp, const MtpHardwareProfile *base) {
+                                   const Tokenizer &tok, const std::string &weights, int draft_head_bits,
+                                   int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
+                                   const std::string &gdn_precision, int grouped_min_tokens, int64_t total_slots,
+                                   bool use_mtp, const MtpHardwareProfile *base) {
     MtpCalibResult out;
     // Hardware latency profile comes from startup calibration / mtp_calib_cache.json (struct defaults as fallback).
     if (auto grid = parse_mtp_verify_latencies(settings.text("mtp-verify-latencies")); !grid.empty())
@@ -287,20 +287,25 @@ MtpCalibResult calibrate_mtp_curve(const ServerSettings &settings, const ServerC
          fp.substr(0, 12).c_str());
     bool calib_ok = false;
     try {
-        backend.forward_rows({100}, 1, false, 0);
-
-        std::vector<float> draft_times;
-        for (int t = 0; t < 2; ++t) backend.forward_mtp_top2(100, 0);
-        for (int t = 0; t < 5; ++t) {
-            const auto t0 = std::chrono::steady_clock::now();
-            backend.forward_mtp_top2(100, 0);
-            draft_times.push_back(
-                (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (!base) {
+            backend.forward_rows({100}, 1, false, 0);
+            std::vector<float> draft_times;
+            for (int t = 0; t < 2; ++t) backend.forward_mtp_top2(100, 0);
+            for (int t = 0; t < 5; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                backend.forward_mtp_top2(100, 0);
+                draft_times.push_back(
+                    (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            const float meas_draft_ms = compute_median(draft_times);
+            if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) out.hw.draft_step_ms = meas_draft_ms;
         }
-        const float meas_draft_ms = compute_median(draft_times);
-        if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) out.hw.draft_step_ms = meas_draft_ms;
 
-        if (total_slots >= 2) {
+        const auto measure_batch_draft = [&] {
+            if (total_slots < 2) {
+                out.hw.draft_batch_step_ms = out.hw.draft_step_ms;
+                return;
+            }
             std::vector<LmBackend::MtpDraftRun> batch_runs;
             for (int s = 0; s < total_slots; ++s) batch_runs.push_back({s, 100 + s, 0});
             std::vector<float> b_times;
@@ -312,10 +317,10 @@ MtpCalibResult calibrate_mtp_curve(const ServerSettings &settings, const ServerC
                     (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }
             const float meas_b_draft_ms = compute_median(b_times);
+            if (base) FAF_CHECK(meas_b_draft_ms > 0.1f && meas_b_draft_ms < 50.0f, "invalid batch draft latency");
             if (meas_b_draft_ms > 0.1f && meas_b_draft_ms < 50.0f) out.hw.draft_batch_step_ms = meas_b_draft_ms;
-        } else {
-            out.hw.draft_batch_step_ms = out.hw.draft_step_ms;
-        }
+        };
+        if (!base) measure_batch_draft();
 
         const std::string calib_text =
             "Write a robust, production-ready asynchronous task execution DAG in Python 3.12 using asyncio. "
@@ -330,11 +335,14 @@ MtpCalibResult calibrate_mtp_curve(const ServerSettings &settings, const ServerC
         FAF_CHECK(calib_all.size() >= 128, "Calibration corpus too short: ", calib_all.size());
 
         const int seeded = base ? (int)total_slots : (total_slots >= 4 ? 4 : 1);
+        const int64_t seed_len = base ? std::min<int64_t>(64, backend.max_chunk()) : 64;
+        if (base) FAF_CHECK(limit >= total_slots && limit >= 4, "packed calibration exceeds the row budget");
         for (int s = 0; s < seeded; ++s) {
             const auto first = calib_all.begin() + (s % 4) * 16;
-            std::vector<int32_t> ptok(first, first + 64);
+            std::vector<int32_t> ptok(first, first + seed_len);
             backend.forward_rows(s, ptok, 1, false, 0);
         }
+        if (base) measure_batch_draft();  // each slot now owns a valid hidden state
 
         const int64_t cal_valid = std::min<int64_t>((int64_t)tok.size(), vocab_size);
         // Reuse the solo measurements in the opt-in profile.
@@ -396,6 +404,7 @@ MtpCalibResult calibrate_mtp_curve(const ServerSettings &settings, const ServerC
                 k_times.push_back((float)ms);
             }
             node_latencies[k] = compute_median(k_times);
+            if (base) FAF_CHECK(std::isfinite(node_latencies[k]) && node_latencies[k] > 0, "invalid verify latency");
         }
         backend.reset();
 
@@ -416,10 +425,11 @@ MtpCalibResult calibrate_mtp_curve(const ServerSettings &settings, const ServerC
                 }
             }
         }
+        FAF_CHECK(!node_latencies.empty(), "no valid verify calibration rows");
         const int last = node_latencies.rbegin()->first;
-        if (last > 4 && verify_grid[1] > 1.0f) {
+        if (base || (last > 4 && verify_grid[1] > 1.0f)) {
             // Preserve the cache format. Extend the cost curve only beyond the scheduler's row budget.
-            out.hw.verify_step_ms = std::max(0.1f, (verify_grid[last] - verify_grid[4]) / (last - 4));
+            if (last > 4) out.hw.verify_step_ms = std::max(0.1f, (verify_grid[last] - verify_grid[4]) / (last - 4));
             for (int k = last + 1; k <= 24; ++k)
                 verify_grid[k] = verify_grid[last] + (k - last) * out.hw.verify_step_ms;
             out.hw.verify_latencies = verify_grid;
@@ -428,7 +438,7 @@ MtpCalibResult calibrate_mtp_curve(const ServerSettings &settings, const ServerC
              "startup: [MTP_CALIB] live calibration done: draft(1)=%.2f ms, draft(%d)=%.2f ms, solo_v[1]=%.2f ms, "
              "solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[%d]=%.2f ms",
              out.hw.draft_step_ms, (int)total_slots, out.hw.draft_batch_step_ms, out.hw.solo_verify_latencies[1],
-             out.hw.solo_verify_latencies[4], out.hw.verify_latencies[4], last, out.hw.verify_latencies[last]);
+             out.hw.solo_verify_latencies[4], out.hw.get_verify_cost(4), last, out.hw.get_verify_cost(last));
         calib_ok = true;
     } catch (const std::exception &ex) {
         slog(LogLevel::Warning,

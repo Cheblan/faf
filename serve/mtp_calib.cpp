@@ -144,6 +144,9 @@ std::optional<MtpCalibratedProfile> load_cached_profile(
         const json::Value *v_draft_b = hw->find("draft_batch_step_ms");
         if (v_draft_b) res.hw.draft_batch_step_ms = static_cast<float>(v_draft_b->as_double("draft_batch_step_ms"));
         else res.hw.draft_batch_step_ms = res.hw.draft_step_ms;
+        if (max_verify_rows > 0 && (!v_draft || !v_draft_b ||
+            !std::isfinite(res.hw.draft_step_ms) || res.hw.draft_step_ms <= 0 ||
+            !std::isfinite(res.hw.draft_batch_step_ms) || res.hw.draft_batch_step_ms <= 0)) return std::nullopt;
 
         const json::Value *v_base = hw->find("verify_base_ms");
         if (v_base) res.hw.verify_base_ms = static_cast<float>(v_base->as_double("verify_base_ms"));

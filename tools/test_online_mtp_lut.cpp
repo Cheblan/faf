@@ -422,6 +422,9 @@ void test_group_cache() {
     for (const auto &other : {fp(0, 0), fp(8, 64), fp(4, 32)}) {
         FAF_CHECK(!faf::load_cached_profile(cache, other), "grid version, slots and row limit must isolate profiles");
     }
+    p.hw.verify_latencies[17] = 0;
+    FAF_CHECK(faf::save_cached_profile(cache, p) && !faf::load_cached_profile(cache, p.fingerprint, 64),
+              "a zero boundary sample must invalidate the packed grid");
 }
 
 void test_online_draft_temp_tuner() {
