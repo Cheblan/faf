@@ -1183,8 +1183,8 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     // The Fast KV8 prefill kernel takes the row stride of the merged projection.
     // The attention read precedes reuse of dsa_qkv_ on the same stream.
     const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
-    const bool strided_q = use_kv8 && T > 32 && act == Act::BF16 && attn_precision_ == AttnPrecision::Fast &&
-                           dm.n_heads == 16 && dm.head_dim == 256;
+    // Keep strided_q KV8-only: kv8_commit already accepts new_ts, whereas split_dsa_qkv_and_cache assumes contiguous K|V.
+    const bool strided_q = use_kv8 && T > 32 && act == Act::BF16 && dm.n_heads == 16 && dm.head_dim == 256;
     const bool direct_q = T == 1 || strided_q;
     auto *q = direct_q ? qkv : dsa_q_.get() + off * q_dim;
     auto *ao = dsa_ao_.get() + off * q_dim;
@@ -1302,7 +1302,7 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         if (!dsa_tiled_ || !dsa_mqa_attention_tiled(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
                                                     dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride)) {
             dsa_mqa_attention(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
-                              dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride);
+                              dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride, attn_precision_);
         }
     }
 }

@@ -124,7 +124,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `gdn-precision` | `Text` | `half-u`, `half`, `fast`, `exact` | `half-u` | Precision for GDN linear attention recurrent gates: `half-u` (FP16 inputs with FP32 accumulator via WMMA, U-path products as F16 hi + lo), `half` (one F16 product), `fast` (one BF16 product), or `exact` (BF16 hi + lo products). |
-| `attention-precision` | `Text` | `bf16`, `bf16x2` (aliases `fast`, `exact`) | `bf16` | Precision for QSA windowed attention and Mistral 5 DSA sparse attention prefill kernels: `bf16` (alias `fast`; QSA: P as one BF16 term; DSA: `Bc=128` register-K WMMA v2) or `bf16x2` (alias `exact`; QSA: P as BF16 hi + lo products; DSA: v1 kernel). |
+| `attention-precision` | `Text` | `bf16`, `bf16x2` (aliases `fast`, `exact`) | `bf16` | Precision for QSA windowed attention and Mistral 5 DSA sparse attention prefill kernels (`P * V`): `bf16` (alias `fast`; P as one BF16 term) or `bf16x2` (alias `exact`; P as BF16 hi + lo products). Mistral 5 DSA uses the `Bc=128` register-K WMMA v2 kernel for both `kv-cache=q8` and `kv-cache=bf16` across both precision modes. |
 
 ---
 
