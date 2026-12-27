@@ -821,6 +821,46 @@ void test_dsa_parallel_and_splitk(hipStream_t stream) {
     FAF_CHECK(max_diff < 1e-5f, "split-K MQA mismatch");
 }
 
+void test_mtp_cache_batch(hipStream_t stream) {
+    constexpr int64_t D = 256, I = 128, P = 256, T = 6, stride = P * (2 * D + I) + 64;
+    // Three ragged runs, including a page transition. Preserve padding and untouched rows too.
+    const auto bt = DeviceBuffer<int32_t>::from_host({4, 0, 2, 5, 3, 1}, "MTP pages");
+    struct Run { int first, n, pos, table; };
+    const Run runs[] = {{0, 2, 255, 0}, {2, 1, 0, 2}, {3, 3, 509, 4}};
+    std::mt19937 rng(8042);
+    auto bits = [&](int64_t n) {
+        std::vector<uint16_t> v(n);
+        for (auto &x : v) x = static_cast<uint16_t>(rng());
+        return DeviceBuffer<uint16_t>::from_host(v, "MTP projection");
+    };
+    auto kv = bits(T * 2 * D), idx = bits(T * I);
+    const std::vector<uint16_t> initial(6 * stride, 0xace1);
+    auto ref = DeviceBuffer<uint16_t>::from_host(initial, "MTP reference");
+    auto got = DeviceBuffer<uint16_t>::from_host(initial, "MTP batch");
+    MtpCacheRows batch{};
+    for (const auto &r : runs) {
+        const auto *table = bt.get() + r.table;
+        for (int j = 0; j < r.n; ++j) batch.rows[r.first + j] = {table, r.pos + j};
+        split_dsa_qkv_and_cache(kv.get() + r.first * 2 * D, nullptr, ref.get(), ref.get() + P * D,
+                                r.n, r.pos, 0, D, Act::BF16, stream, table, 2 * stride);
+        copy_k_idx(idx.get() + r.first * I, ref.get() + 2 * P * D, r.n, r.pos, I, Act::BF16, stream,
+                   table, 2 * stride);
+    }
+    auto store = [&](int n, Act act, int dim) {
+        return store_mtp_cache_batch(batch, n, kv.get(), 2 * D, idx.get(), got.get(), got.get() + P * D,
+                                     got.get() + 2 * P * D, dim, I, act, stream, 2 * stride);
+    };
+    FAF_CHECK(!store(1, Act::BF16, D) && !store(T, Act::F32, D) && !store(T, Act::BF16, 128) &&
+                  !store(T + 1, Act::BF16, D) && !store(MtpCacheRows::kMax + 1, Act::BF16, D),
+              "MTP cache accepted unsupported rows");
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "MTP fallback sync");
+    FAF_CHECK(got.to_host() == initial, "MTP cache fallback wrote data");
+    FAF_CHECK(store(T, Act::BF16, D), "MTP cache batch declined");
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "MTP cache sync");
+    FAF_CHECK(got.to_host() == ref.to_host(), "MTP cache mismatch");
+    std::printf("[PASS] MTP cache batch: 3 runs, 6 rows, bitwise K/V/index and padding\n");
+}
+
 // The tiled sparse attention (FAF_DSA_TILED=1) against the shipped one: 1 to 16 rows, both caches, pages in shuffled
 // order, dense rows up to a page's edge and past it, picks with invalid ones among them. The FP32 partials of the
 // splits are compared too: rounded to BF16, the output hides a sum added up in another order almost everywhere.
@@ -1294,12 +1334,17 @@ void test_moe_mxfp4_col_major(hipStream_t stream) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
     try {
         FAF_HIP_CHECK(hipSetDevice(0), "set device");
         hipStream_t stream = nullptr;
         FAF_HIP_CHECK(hipStreamCreate(&stream), "stream create");
 
+        test_mtp_cache_batch(stream);
+        if (argc == 2 && std::strcmp(argv[1], "--mtp-batch") == 0) {
+            FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
+            return 0;
+        }
         test_moe_mxfp4(stream);
         test_moe_mxfp4_dedup_bit_identity(stream);
         test_moe_mxfp4_grouped_and_2stage(stream);

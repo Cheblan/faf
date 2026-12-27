@@ -537,6 +537,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     const char *tiled_env = std::getenv("FAF_DSA_TILED");  // = 0 disables attention_mqa_tiled.hpp for up to 16 rows
     dsa_tiled_ = (tiled_env == nullptr || std::strcmp(tiled_env, "0") != 0);
     if (dsa_tiled_) slog(LogLevel::Info, "startup: [mistral5] tiled sparse attention for 1-16 rows (FAF_DSA_TILED=1)");
+    const char *catchup = std::getenv("FAF_M5_BATCH_CATCHUP");
+    batch_mtp_catchup_ = catchup && std::strcmp(catchup, "1") == 0;
 
     const int64_t r_pad_max = (max_chunk_ + 15) & ~int64_t(15);
     ffn_mid_ = alloc_act(r_pad_max * dm.hidden_dim, "ffn_mid");
@@ -2260,6 +2262,19 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
     layernorm_f32(idx_k_.get(), mtp.block.idx_k_norm_w, mtp.block.idx_k_norm_b, idx_k_.get(), n,
                   dm.idx_dim, dm.dsa_norm_eps, act, act, stream_);
     const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
+    if (batch_mtp_catchup_ && count > 1) {
+        static_assert(kMaxVerifyRows <= MtpCacheRows::kMax);
+        MtpCacheRows batch{};
+        for (int64_t i = 0; i < count; ++i) {
+            const auto &p = pairs[i];
+            const auto *bt = seqs_[p.seq].dev_block_table.get();
+            for (int64_t j = 0; j < p.rows; ++j) batch.rows[p.first + j] = {bt, p.pos + j};
+        }
+        if (store_mtp_cache_batch(batch, n, dsa_qkv_.get(), 2 * dm.kv_dim(), idx_k_.get(),
+                                  kv_pool_->mtp_k_base(), kv_pool_->mtp_v_base(), kv_pool_->mtp_bk_base(),
+                                  dm.kv_dim(), dm.idx_dim, act, stream_, page_stride))
+            return;
+    }
     for (int64_t i = 0; i < count; ++i) {
         const auto &p = pairs[i];
         const auto *bt = seqs_[p.seq].dev_block_table.get();

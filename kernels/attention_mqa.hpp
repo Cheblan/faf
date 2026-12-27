@@ -37,6 +37,21 @@ void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *
                              int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream,
                              const int32_t *block_table = nullptr, int64_t page_stride_bytes = 0);
 
+// Packed MTP rows in projection order. Each destination must be independently writable after COW.
+struct MtpCacheRows {
+    static constexpr int kMax = 32;
+    struct Row {
+        const int32_t *table;
+        int64_t pos;
+    } rows[kMax];
+};
+
+// kv points to the first K in [K|V] or [Q|K|V], kv_stride is in elements. idx is already normalized.
+// Returns false without launching for unsupported layouts.
+bool store_mtp_cache_batch(const MtpCacheRows &batch, int64_t T, const void *kv, int64_t kv_stride,
+                           const void *idx, void *k_cache, void *v_cache, void *idx_cache, int64_t D,
+                           int64_t D_idx, Act act, hipStream_t stream, int64_t page_stride_bytes);
+
 // Split merged attn_qkv [T, q_dim + 2*kv_dim] -> q_out [T, q_dim] (+ optional verify K|V [T, 2*kv_dim]).
 void split_dsa_q_kv8(const void *qkv, void *q_out, void *verify_kv_out, int64_t T, int64_t q_dim, int64_t kv_dim,
                      Act act, hipStream_t stream);

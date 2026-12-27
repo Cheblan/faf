@@ -493,7 +493,36 @@ void split_dsa_qkv_and_cache_kernel(const T *__restrict__ qkv, T *__restrict__ q
     }
 }
 
+__global__ void store_mtp_cache_kernel(MtpCacheRows batch, const uint16_t *kv, int64_t kv_stride,
+                                        const uint16_t *idx, uint16_t *k_cache, uint16_t *v_cache,
+                                        uint16_t *idx_cache, int64_t page_stride) {
+    const int t = blockIdx.x, d = threadIdx.x;
+    const auto &r = batch.rows[t];
+    const int64_t base = static_cast<int64_t>(r.table[r.pos >> 8]) * page_stride;
+    const int64_t row = r.pos & 255;
+    const int64_t dst = base + row * 256 + d;
+    k_cache[dst] = kv[t * kv_stride + d];
+    v_cache[dst] = kv[t * kv_stride + 256 + d];
+    if (d < 128) idx_cache[base + row * 128 + d] = idx[t * 128 + d];
+}
+
 }  // namespace
+
+bool store_mtp_cache_batch(const MtpCacheRows &batch, int64_t T, const void *kv, int64_t kv_stride,
+                           const void *idx, void *k_cache, void *v_cache, void *idx_cache, int64_t D,
+                           int64_t D_idx, Act act, hipStream_t stream, int64_t page_stride_bytes) {
+    if (T < 2 || T > MtpCacheRows::kMax || act != Act::BF16 || D != 256 || D_idx != 128 ||
+        kv_stride < 2 * D || page_stride_bytes < 256 * D * 2 || page_stride_bytes % 2 != 0)
+        return false;
+    for (int64_t i = 0; i < T; ++i)
+        if (!batch.rows[i].table || batch.rows[i].pos < 0) return false;
+    hipLaunchKernelGGL(store_mtp_cache_kernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream, batch,
+                       static_cast<const uint16_t *>(kv), kv_stride, static_cast<const uint16_t *>(idx),
+                       static_cast<uint16_t *>(k_cache), static_cast<uint16_t *>(v_cache),
+                       static_cast<uint16_t *>(idx_cache), page_stride_bytes / 2);
+    FAF_HIP_CHECK(hipGetLastError(), "store_mtp_cache_batch launch");
+    return true;
+}
 
 size_t dsa_mqa_split_workspace_bytes(int64_t max_T, int64_t Hq, int64_t D) {
     return (max_T <= 0) ? 0 : static_cast<size_t>(max_T) * Hq * kDsaSplits * (2 + D) * sizeof(float);
