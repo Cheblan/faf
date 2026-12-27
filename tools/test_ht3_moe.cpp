@@ -283,8 +283,8 @@ void test_ht3_moe_correctness_and_bit_identity(hipStream_t stream, bool shared_w
     };
     check_vs_ref("decode_M1", solo_rows, 16);
 
-    // 2. Verify dedup M=7 and M=16 are 100.000% 0-ULP BIT-IDENTICAL to solo_rows!
-    for (int64_t M : {int64_t(7), int64_t(16)}) {
+    // 2. Verify dedup M=2, 4, 7, 16 are 100.000% 0-ULP BIT-IDENTICAL to solo_rows!
+    for (int64_t M : {int64_t(2), int64_t(4), int64_t(7), int64_t(16)}) {
         moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
         linear_ht3_experts_gather_clamped_relu2_dedup(d_x.get(), w1, d_ids.get(), d_ws.get(), ws_bytes, M, A, d_h.get(),
                                                       clamp_scale, Act::BF16, sc, d_err.get(), stream, w2.su,
@@ -376,51 +376,237 @@ void bench_ht3_mistral5_shapes(hipStream_t stream) {
     FAF_HIP_CHECK(hipEventCreate(&e1));
 
     std::printf("\n=== Mistral 5 HT3 MoE Micro-Bench (E=512, top_k=10, K=768, I=4096) ===\n");
-    for (int64_t M : {int64_t(1), int64_t(8), int64_t(32), int64_t(64), int64_t(512)}) {
-        auto run_once = [&]() {
-            if (M >= 33) {
+    hipEvent_t e2;
+    FAF_HIP_CHECK(hipEventCreate(&e2));
+    auto time_path = [&](int64_t M, bool use_grouped, bool use_dedup) {
+        auto run_w1 = [&]() {
+            if (use_grouped) {
                 moe_group_routes(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
                 linear_ht3_experts_gather_clamped_relu2_grouped(d_x.get(), w1, d_ws.get(), ws_bytes, M, A, d_h.get(),
                                                                 clamp_scale, Act::BF16, sc, stream, h_ld, w2.su,
                                                                 w2.su_per_expert, true);
-                linear_ht3_experts_combine_grouped(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
-                                                   d_partial.get(), M, A, d_y.get(), Act::BF16, sc, stream,
-                                                   d_norm.get(), norm_eps, h_ld, true, nullptr, true);
-            } else if (M >= 2) {
+            } else if (use_dedup) {
                 moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
                 linear_ht3_experts_gather_clamped_relu2_dedup(d_x.get(), w1, d_ids.get(), d_ws.get(), ws_bytes, M, A,
                                                               d_h.get(), clamp_scale, Act::BF16, sc, d_err.get(),
                                                               stream, w2.su, w2.su_per_expert, true);
-                linear_ht3_experts_combine_dedup(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
-                                                 d_partial.get(), M, A, d_y.get(), Act::BF16, sc, d_err.get(), stream,
-                                                 d_norm.get(), norm_eps, true);
             } else {
                 linear_ht3_experts_gather_clamped_relu2(d_x.get(), w1, d_ids.get(), M, A, d_h.get(), clamp_scale,
                                                         Act::BF16, sc, d_err.get(), stream, w2.su, w2.su_per_expert,
                                                         true);
+            }
+        };
+        auto run_w2 = [&]() {
+            if (use_grouped) {
+                linear_ht3_experts_combine_grouped(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
+                                                   d_partial.get(), M, A, d_y.get(), Act::BF16, sc, stream,
+                                                   d_norm.get(), norm_eps, h_ld, true, nullptr, true);
+            } else if (use_dedup) {
+                linear_ht3_experts_combine_dedup(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
+                                                 d_partial.get(), M, A, d_y.get(), Act::BF16, sc, d_err.get(), stream,
+                                                 d_norm.get(), norm_eps, true);
+            } else {
                 linear_ht3_experts_combine(d_h.get(), w2, d_ids.get(), d_coef.get(), M, A, d_y.get(), Act::BF16, sc,
                                            d_partial.get(), d_err.get(), stream, d_norm.get(), norm_eps, true);
             }
         };
-        // Warmup
-        for (int w = 0; w < 3; ++w) run_once();
+        for (int w = 0; w < 3; ++w) {
+            run_w1();
+            run_w2();
+        }
         FAF_HIP_CHECK(hipStreamSynchronize(stream));
         const int iters = (M <= 8) ? 30 : (M <= 64 ? 10 : 5);
         FAF_HIP_CHECK(hipEventRecord(e0, stream));
-        for (int it = 0; it < iters; ++it) run_once();
+        for (int it = 0; it < iters; ++it) run_w1();
         FAF_HIP_CHECK(hipEventRecord(e1, stream));
-        FAF_HIP_CHECK(hipEventSynchronize(e1));
-        float ms = 0.0f;
-        FAF_HIP_CHECK(hipEventElapsedTime(&ms, e0, e1));
-        const double us = (ms * 1000.0) / iters;
+        for (int it = 0; it < iters; ++it) run_w2();
+        FAF_HIP_CHECK(hipEventRecord(e2, stream));
+        FAF_HIP_CHECK(hipEventSynchronize(e2));
+        float ms1 = 0.0f, ms2 = 0.0f;
+        FAF_HIP_CHECK(hipEventElapsedTime(&ms1, e0, e1));
+        FAF_HIP_CHECK(hipEventElapsedTime(&ms2, e1, e2));
+        const double us1 = (ms1 * 1000.0) / iters;
+        const double us2 = (ms2 * 1000.0) / iters;
+        const double us = us1 + us2;
         const int64_t uniq = std::min<int64_t>(M * A, E);
         const double w_bytes = static_cast<double>(uniq) * (2.0 * I * K * 3.0 / 8.0);
         const double gbps = (w_bytes / (us * 1e-6)) / 1e9;
+        const double gbps1 = ((w_bytes * 0.5) / (us1 * 1e-6)) / 1e9;
+        const double gbps2 = ((w_bytes * 0.5) / (us2 * 1e-6)) / 1e9;
         const double flops = static_cast<double>(M * A) * (4.0 * I * K);
         const double tflops = (flops / (us * 1e-6)) / 1e12;
-        std::printf("  M=%3lld (U=%3lld) | %8.1f us | eff_W_BW=%6.1f GB/s | %.2f TF/s\n", (long long)M, (long long)uniq,
-                    us, gbps, tflops);
+        const char *tag = use_grouped ? "grouped" : (use_dedup ? "dedup  " : "per_slt");
+        std::printf("  M=%3lld (U=%3lld) [%s] | W1=%7.1fus (%5.1fGB/s) W2=%7.1fus (%5.1fGB/s) | tot=%7.1fus (%5.1fGB/s, %.2fTF/s)\n",
+                    (long long)M, (long long)uniq, tag, us1, gbps1, us2, gbps2, us, gbps, tflops);
+    };
+
+    for (int64_t M : {int64_t(1), int64_t(2), int64_t(4), int64_t(8), int64_t(16), int64_t(17), int64_t(24), int64_t(32)}) {
+        time_path(M, false, M >= 2);
+        if (M >= 16) time_path(M, true, false);
     }
+    for (int64_t M : {int64_t(33), int64_t(64), int64_t(512)}) {
+        time_path(M, true, false);
+    }
+
+    // True cold-DRAM M=1 sweep (cycles 50 disjoint 10-expert slices = 1.18 GiB >> 32 MiB MALL)
+    {
+        constexpr int kColdSlices = 50;
+        DeviceBuffer<int32_t> d_ids_cold(kColdSlices * A, "bids_cold");
+        std::vector<int32_t> h_ids_cold(kColdSlices * A);
+        for (int s = 0; s < kColdSlices; ++s) {
+            for (int a = 0; a < A; ++a) h_ids_cold[s * A + a] = (s * A + a) % E;
+        }
+        FAF_HIP_CHECK(hipMemcpy(d_ids_cold.get(), h_ids_cold.data(), h_ids_cold.size() * 4, hipMemcpyHostToDevice));
+        for (int s = 0; s < 5; ++s) {
+            const int32_t *ip = d_ids_cold.get() + s * A;
+            linear_ht3_experts_gather_clamped_relu2(d_x.get(), w1, ip, 1, A, d_h.get(), clamp_scale, Act::BF16, sc,
+                                                    d_err.get(), stream, w2.su, w2.su_per_expert, true);
+            linear_ht3_experts_combine(d_h.get(), w2, ip, d_coef.get(), 1, A, d_y.get(), Act::BF16, sc, d_partial.get(),
+                                       d_err.get(), stream, d_norm.get(), norm_eps, true);
+        }
+        FAF_HIP_CHECK(hipStreamSynchronize(stream));
+        FAF_HIP_CHECK(hipEventRecord(e0, stream));
+        for (int s = 0; s < kColdSlices; ++s) {
+            const int32_t *ip = d_ids_cold.get() + s * A;
+            linear_ht3_experts_gather_clamped_relu2(d_x.get(), w1, ip, 1, A, d_h.get(), clamp_scale, Act::BF16, sc,
+                                                    d_err.get(), stream, w2.su, w2.su_per_expert, true);
+        }
+        FAF_HIP_CHECK(hipEventRecord(e1, stream));
+        for (int s = 0; s < kColdSlices; ++s) {
+            const int32_t *ip = d_ids_cold.get() + s * A;
+            linear_ht3_experts_combine(d_h.get(), w2, ip, d_coef.get(), 1, A, d_y.get(), Act::BF16, sc, d_partial.get(),
+                                       d_err.get(), stream, d_norm.get(), norm_eps, true);
+        }
+        FAF_HIP_CHECK(hipEventRecord(e2, stream));
+        FAF_HIP_CHECK(hipEventSynchronize(e2));
+        float ms1 = 0.0f, ms2 = 0.0f;
+        FAF_HIP_CHECK(hipEventElapsedTime(&ms1, e0, e1));
+        FAF_HIP_CHECK(hipEventElapsedTime(&ms2, e1, e2));
+        const double us1 = (ms1 * 1000.0) / kColdSlices, us2 = (ms2 * 1000.0) / kColdSlices, us = us1 + us2;
+        const double w_half = static_cast<double>(A) * (static_cast<double>(I) * K * 3.0 / 8.0);
+        std::printf("  M=  1 COLD_DRAM (U=10, 50 slices) | W1=%6.1fus (%5.1fGB/s) W2=%6.1fus (%5.1fGB/s) | tot=%6.1fus (%5.1fGB/s)\n",
+                    us1, (w_half / (us1 * 1e-6)) / 1e9, us2, (w_half / (us2 * 1e-6)) / 1e9, us,
+                    ((2.0 * w_half) / (us * 1e-6)) / 1e9);
+    }
+
+    // Skewed/shared routing at M=16..33 (64 unique hot experts -> 2.5..5.2 slots/expert)
+    std::vector<int32_t> skew_ids(M_max * A);
+    for (int64_t s = 0; s < M_max * A; ++s) skew_ids[s] = static_cast<int32_t>(s % 64);
+    FAF_HIP_CHECK(hipMemcpy(d_ids.get(), skew_ids.data(), skew_ids.size() * 4, hipMemcpyHostToDevice));
+    std::printf("  --- Skewed routing (U=64 hot experts across M=16..33) ---\n");
+    for (int64_t M : {int64_t(16), int64_t(17), int64_t(24), int64_t(32), int64_t(33)}) {
+        auto skew_run = [&](bool use_grouped) {
+            auto rw1 = [&]() {
+                if (use_grouped) {
+                    moe_group_routes(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+                    linear_ht3_experts_gather_clamped_relu2_grouped(d_x.get(), w1, d_ws.get(), ws_bytes, M, A,
+                                                                    d_h.get(), clamp_scale, Act::BF16, sc, stream,
+                                                                    h_ld, w2.su, w2.su_per_expert, true);
+                } else {
+                    moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+                    linear_ht3_experts_gather_clamped_relu2_dedup(d_x.get(), w1, d_ids.get(), d_ws.get(), ws_bytes, M,
+                                                                  A, d_h.get(), clamp_scale, Act::BF16, sc, d_err.get(),
+                                                                  stream, w2.su, w2.su_per_expert, true);
+                }
+            };
+            auto rw2 = [&]() {
+                if (use_grouped) {
+                    linear_ht3_experts_combine_grouped(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
+                                                       d_partial.get(), M, A, d_y.get(), Act::BF16, sc, stream,
+                                                       d_norm.get(), norm_eps, h_ld, true, nullptr, true);
+                } else {
+                    linear_ht3_experts_combine_dedup(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
+                                                     d_partial.get(), M, A, d_y.get(), Act::BF16, sc, d_err.get(),
+                                                     stream, d_norm.get(), norm_eps, true);
+                }
+            };
+            for (int w = 0; w < 3; ++w) {
+                rw1();
+                rw2();
+            }
+            FAF_HIP_CHECK(hipStreamSynchronize(stream));
+            FAF_HIP_CHECK(hipEventRecord(e0, stream));
+            for (int it = 0; it < 15; ++it) rw1();
+            FAF_HIP_CHECK(hipEventRecord(e1, stream));
+            for (int it = 0; it < 15; ++it) rw2();
+            FAF_HIP_CHECK(hipEventRecord(e2, stream));
+            FAF_HIP_CHECK(hipEventSynchronize(e2));
+            float ms1 = 0.0f, ms2 = 0.0f;
+            FAF_HIP_CHECK(hipEventElapsedTime(&ms1, e0, e1));
+            FAF_HIP_CHECK(hipEventElapsedTime(&ms2, e1, e2));
+            const double us1 = (ms1 * 1000.0) / 15.0, us2 = (ms2 * 1000.0) / 15.0;
+            std::printf("  M=%3lld SKEW64 [%s] | W1=%7.1fus W2=%7.1fus | tot=%7.1fus\n", (long long)M,
+                        use_grouped ? "grouped" : "dedup  ", us1, us2, us1 + us2);
+        };
+        if (M <= 32) skew_run(false);
+        skew_run(true);
+    }
+
+    // Realistic uniform random E=512 routing (distinct within token) across M=16..33
+    {
+        std::mt19937 rrng(123);
+        std::vector<int32_t> rand_ids(M_max * A);
+        std::vector<int32_t> pool(E);
+        for (int64_t e = 0; e < E; ++e) pool[e] = static_cast<int32_t>(e);
+        for (int64_t m = 0; m < M_max; ++m) {
+            for (int64_t a = 0; a < A; ++a) {
+                std::uniform_int_distribution<int64_t> d(a, E - 1);
+                std::swap(pool[a], pool[d(rrng)]);
+                rand_ids[m * A + a] = pool[a];
+            }
+        }
+        FAF_HIP_CHECK(hipMemcpy(d_ids.get(), rand_ids.data(), rand_ids.size() * 4, hipMemcpyHostToDevice));
+        std::printf("  --- Random E=512 routing across M=16..33 ---\n");
+        for (int64_t M : {int64_t(16), int64_t(17), int64_t(24), int64_t(32), int64_t(33)}) {
+            auto r_run = [&](bool use_grouped) {
+                auto rw1 = [&]() {
+                    if (use_grouped) {
+                        moe_group_routes(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+                        linear_ht3_experts_gather_clamped_relu2_grouped(d_x.get(), w1, d_ws.get(), ws_bytes, M, A,
+                                                                        d_h.get(), clamp_scale, Act::BF16, sc, stream,
+                                                                        h_ld, w2.su, w2.su_per_expert, true);
+                    } else {
+                        moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+                        linear_ht3_experts_gather_clamped_relu2_dedup(d_x.get(), w1, d_ids.get(), d_ws.get(), ws_bytes,
+                                                                      M, A, d_h.get(), clamp_scale, Act::BF16, sc,
+                                                                      d_err.get(), stream, w2.su, w2.su_per_expert, true);
+                    }
+                };
+                auto rw2 = [&]() {
+                    if (use_grouped) {
+                        linear_ht3_experts_combine_grouped(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(),
+                                                           ws_bytes, d_partial.get(), M, A, d_y.get(), Act::BF16, sc,
+                                                           stream, d_norm.get(), norm_eps, h_ld, true, nullptr, true);
+                    } else {
+                        linear_ht3_experts_combine_dedup(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
+                                                         d_partial.get(), M, A, d_y.get(), Act::BF16, sc, d_err.get(),
+                                                         stream, d_norm.get(), norm_eps, true);
+                    }
+                };
+                for (int w = 0; w < 3; ++w) {
+                    rw1();
+                    rw2();
+                }
+                FAF_HIP_CHECK(hipStreamSynchronize(stream));
+                FAF_HIP_CHECK(hipEventRecord(e0, stream));
+                for (int it = 0; it < 15; ++it) rw1();
+                FAF_HIP_CHECK(hipEventRecord(e1, stream));
+                for (int it = 0; it < 15; ++it) rw2();
+                FAF_HIP_CHECK(hipEventRecord(e2, stream));
+                FAF_HIP_CHECK(hipEventSynchronize(e2));
+                float ms1 = 0.0f, ms2 = 0.0f;
+                FAF_HIP_CHECK(hipEventElapsedTime(&ms1, e0, e1));
+                FAF_HIP_CHECK(hipEventElapsedTime(&ms2, e1, e2));
+                const double us1 = (ms1 * 1000.0) / 15.0, us2 = (ms2 * 1000.0) / 15.0;
+                std::printf("  M=%3lld RAND512 [%s] | W1=%7.1fus W2=%7.1fus | tot=%7.1fus\n", (long long)M,
+                            use_grouped ? "grouped" : "dedup  ", us1, us2, us1 + us2);
+            };
+            if (M <= 32) r_run(false);
+            r_run(true);
+        }
+    }
+
+    FAF_HIP_CHECK(hipEventDestroy(e2));
     FAF_HIP_CHECK(hipEventDestroy(e0));
     FAF_HIP_CHECK(hipEventDestroy(e1));
 }
@@ -463,6 +649,89 @@ void bench_ht3_encoder(const std::string &so_path) {
     dlclose(h);
 }
 
+void test_ht3_w2_4k_dedup_0ulp(hipStream_t stream) {
+    // Exercise w2.K = 4096 (I = 4096 -> KS=16/8 combine path) across M=1 vs dedup M=2, 4, 7
+    const int64_t E = 16, K = 256, I = 4096, A = 4, M_max = 7;
+    const float clamp_scale = 16.0f, norm_eps = 1e-6f;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> u_x(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> u_norm(0.7f, 1.3f);
+
+    std::vector<uint8_t> w1_q, w2_q;
+    std::vector<float> w1_su, w1_sv, w2_su, w2_sv;
+    fill_random_ht3(rng, E, I, K, true, w1_q, w1_su, w1_sv);
+    fill_random_ht3(rng, E, K, I, false, w2_q, w2_su, w2_sv);
+
+    std::vector<float> norm_w(K), coef(M_max * A);
+    for (auto &v : norm_w) v = u_norm(rng);
+    std::vector<uint16_t> x_bf16(M_max * K);
+    for (auto &v : x_bf16) v = f32_to_bf16_cpu(u_x(rng));
+    std::vector<int32_t> ids(M_max * A);
+    for (int64_t m = 0; m < M_max; ++m) {
+        float sum = 0.0f;
+        for (int64_t a = 0; a < A; ++a) {
+            ids[m * A + a] = static_cast<int32_t>((m + a * 3) % E);
+            coef[m * A + a] = 0.1f + 0.1f * static_cast<float>(a + 1);
+            sum += coef[m * A + a];
+        }
+        for (int64_t a = 0; a < A; ++a) coef[m * A + a] /= sum;
+    }
+
+    DeviceBuffer<uint8_t> d_w1_q(w1_q.size(), "w1q_4k"), d_w2_q(w2_q.size(), "w2q_4k");
+    DeviceBuffer<float> d_w1_su(w1_su.size(), "w1su_4k"), d_w1_sv(w1_sv.size(), "w1sv_4k"),
+        d_w2_su(w2_su.size(), "w2su_4k"), d_w2_sv(w2_sv.size(), "w2sv_4k"), d_norm(K, "nw_4k"),
+        d_coef(M_max * A, "coef_4k"), d_partial(M_max * A * K, "part_4k");
+    DeviceBuffer<uint16_t> d_x(M_max * K, "x_4k"), d_h(M_max * A * (I + 64), "h_4k"), d_y(M_max * K, "y_4k");
+    DeviceBuffer<int32_t> d_ids(M_max * A, "ids_4k");
+    DeviceBuffer<uint32_t> d_err(4, "err_4k");
+    const size_t ws_bytes = moe_dedup_small_bytes(16, A);
+    DeviceBuffer<uint8_t> d_ws(ws_bytes, "ws_4k");
+    FAF_HIP_CHECK(hipMemset(d_err.get(), 0, 16));
+    FAF_HIP_CHECK(hipMemcpy(d_w1_q.get(), w1_q.data(), w1_q.size(), hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_w2_q.get(), w2_q.data(), w2_q.size(), hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_w1_su.get(), w1_su.data(), w1_su.size() * 4, hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_w1_sv.get(), w1_sv.data(), w1_sv.size() * 4, hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_w2_su.get(), w2_su.data(), w2_su.size() * 4, hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_w2_sv.get(), w2_sv.data(), w2_sv.size() * 4, hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_norm.get(), norm_w.data(), K * 4, hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_x.get(), x_bf16.data(), x_bf16.size() * 2, hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_ids.get(), ids.data(), ids.size() * 4, hipMemcpyHostToDevice));
+    FAF_HIP_CHECK(hipMemcpy(d_coef.get(), coef.data(), coef.size() * 4, hipMemcpyHostToDevice));
+
+    Ht3ExpertsView w1{d_w1_q.get(), d_w1_su.get(), d_w1_sv.get(), E, I, K, false};
+    Ht3ExpertsView w2{d_w2_q.get(), d_w2_su.get(), d_w2_sv.get(), E, K, I, true};
+    Ht3MoeScratch sc;
+    std::vector<uint16_t> solo(M_max * K);
+    for (int64_t m = 0; m < M_max; ++m) {
+        linear_ht3_experts_gather_clamped_relu2(d_x.get() + m * K, w1, d_ids.get() + m * A, 1, A, d_h.get(),
+                                                clamp_scale, Act::BF16, sc, d_err.get(), stream, w2.su,
+                                                w2.su_per_expert, true);
+        linear_ht3_experts_combine(d_h.get(), w2, d_ids.get() + m * A, d_coef.get() + m * A, 1, A, d_y.get(),
+                                   Act::BF16, sc, d_partial.get(), d_err.get(), stream, d_norm.get(), norm_eps, true);
+        FAF_HIP_CHECK(hipStreamSynchronize(stream));
+        FAF_HIP_CHECK(hipMemcpy(solo.data() + m * K, d_y.get(), K * 2, hipMemcpyDeviceToHost));
+    }
+    for (int64_t M : {int64_t(2), int64_t(4), int64_t(7)}) {
+        moe_dedup_small(d_ids.get(), M, A, E, d_ws.get(), ws_bytes, d_err.get(), stream);
+        linear_ht3_experts_gather_clamped_relu2_dedup(d_x.get(), w1, d_ids.get(), d_ws.get(), ws_bytes, M, A, d_h.get(),
+                                                      clamp_scale, Act::BF16, sc, d_err.get(), stream, w2.su,
+                                                      w2.su_per_expert, true);
+        linear_ht3_experts_combine_dedup(d_h.get(), w2, d_ids.get(), d_coef.get(), d_ws.get(), ws_bytes,
+                                         d_partial.get(), M, A, d_y.get(), Act::BF16, sc, d_err.get(), stream,
+                                         d_norm.get(), norm_eps, true);
+        FAF_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<uint16_t> got(M * K);
+        FAF_HIP_CHECK(hipMemcpy(got.data(), d_y.get(), M * K * 2, hipMemcpyDeviceToHost));
+        int diffs = 0;
+        for (int64_t i = 0; i < M * K; ++i) {
+            if (got[i] != solo[i]) ++diffs;
+        }
+        std::printf("  [dedup_0ulp w2.K=4096 M=%lld] bit_diffs=%d / %lld\n", (long long)M, diffs, (long long)(M * K));
+        FAF_CHECK(diffs == 0, "w2.K=4096 dedup not 0-ULP bit-identical to M=1 decode: diffs=", diffs);
+    }
+    std::printf("PASS: test_ht3_w2_4k_dedup_0ulp\n");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -480,6 +749,7 @@ int main(int argc, char **argv) {
     FAF_HIP_CHECK(hipStreamCreate(&stream));
     test_ht3_moe_correctness_and_bit_identity(stream, true);
     test_ht3_moe_correctness_and_bit_identity(stream, false);
+    test_ht3_w2_4k_dedup_0ulp(stream);
     if (do_bench) bench_ht3_mistral5_shapes(stream);
     if (!enc_so.empty()) bench_ht3_encoder(enc_so);
     FAF_HIP_CHECK(hipStreamDestroy(stream));

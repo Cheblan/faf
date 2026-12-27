@@ -58,54 +58,82 @@ inline uint16_t ht3_tile_state16_host(const uint32_t *words24, int r, int c) {
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
 
 // Extract each Wave32 lane's 24-bit chunk B[24*lane .. 24*lane + 23] from 24 words held in lanes 0..23.
+// Masking to 24 bits is omitted on device because ht3_decode_cur24_to_f16x2_4 only reads bits [23:0].
 __device__ __forceinline__ uint32_t ht3_words_to_cur24(uint32_t w_lane, int lane) {
     const int idx_hi = (lane * 3) >> 2;
-    const int idx_lo = (lane * 3 + 2) >> 2;
     const uint32_t shift = static_cast<uint32_t>(((lane + 1) & 3) << 3);
     const uint32_t whi = __shfl(w_lane, idx_hi, 32);
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t wlo = __builtin_amdgcn_mov_dpp(whi, 0xF8, 0xF, 0xF, true);  // quad_perm:[0,2,3,3]
+#else
+    const int idx_lo = (lane * 3 + 2) >> 2;
     const uint32_t wlo = __shfl(w_lane, idx_lo, 32);
-    return __builtin_amdgcn_alignbit(whi, wlo, shift) & 0xFFFFFFu;
+#endif
+    return __builtin_amdgcn_alignbit(whi, wlo, shift);
 }
 
 // Extract 4 contiguous tiles (96 words = 3 x 128B coalesced loads in u0, u1, u2 across Wave32)
 // directly into each lane's 4 x 24-bit chunks (c0..c3). Unconditional shuffles keep EXEC full.
+// Uses single-cycle quad_perm:[0,2,3,3] DPP on whi to derive wlo, cutting ds_bpermute in half.
 __device__ __forceinline__ void ht3_4tiles_to_cur24(uint32_t u0, uint32_t u1, uint32_t u2, int lane,
                                                     uint32_t &c0, uint32_t &c1, uint32_t &c2, uint32_t &c3) {
     const int idx_hi = (lane * 3) >> 2;        // 0..23
-    const int idx_lo = (lane * 3 + 2) >> 2;    // 0..23
     const uint32_t shift = static_cast<uint32_t>(((lane + 1) & 3) << 3);
+#if defined(__HIP_DEVICE_COMPILE__)
+    auto dpp_lo = [](uint32_t whi) -> uint32_t {
+        return __builtin_amdgcn_mov_dpp(whi, 0xF8, 0xF, 0xF, true);  // quad_perm:[0,2,3,3]
+    };
+#else
+    const int idx_lo = (lane * 3 + 2) >> 2;    // 0..23
+#endif
 
     // Tile 0: words 0..23 in u0[0..23]
     {
         const uint32_t whi = __shfl(u0, idx_hi, 32);
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t wlo = dpp_lo(whi);
+#else
         const uint32_t wlo = __shfl(u0, idx_lo, 32);
-        c0 = __builtin_amdgcn_alignbit(whi, wlo, shift) & 0xFFFFFFu;
+#endif
+        c0 = __builtin_amdgcn_alignbit(whi, wlo, shift);
     }
     // Tile 1: words 24..47 -> u0[24..31] (idx < 8) then u1[0..15] (idx >= 8)
     {
         const uint32_t hi_a = __shfl(u0, (idx_hi + 24) & 31, 32);
         const uint32_t hi_b = __shfl(u1, (idx_hi - 8) & 31, 32);
+        const uint32_t whi = (idx_hi < 8) ? hi_a : hi_b;
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t wlo = dpp_lo(whi);
+#else
         const uint32_t lo_a = __shfl(u0, (idx_lo + 24) & 31, 32);
         const uint32_t lo_b = __shfl(u1, (idx_lo - 8) & 31, 32);
-        const uint32_t whi = (idx_hi < 8) ? hi_a : hi_b;
         const uint32_t wlo = (idx_lo < 8) ? lo_a : lo_b;
-        c1 = __builtin_amdgcn_alignbit(whi, wlo, shift) & 0xFFFFFFu;
+#endif
+        c1 = __builtin_amdgcn_alignbit(whi, wlo, shift);
     }
     // Tile 2: words 48..71 -> u1[16..31] (idx < 16) then u2[0..7] (idx >= 16)
     {
         const uint32_t hi_a = __shfl(u1, (idx_hi + 16) & 31, 32);
         const uint32_t hi_b = __shfl(u2, (idx_hi - 16) & 31, 32);
+        const uint32_t whi = (idx_hi < 16) ? hi_a : hi_b;
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t wlo = dpp_lo(whi);
+#else
         const uint32_t lo_a = __shfl(u1, (idx_lo + 16) & 31, 32);
         const uint32_t lo_b = __shfl(u2, (idx_lo - 16) & 31, 32);
-        const uint32_t whi = (idx_hi < 16) ? hi_a : hi_b;
         const uint32_t wlo = (idx_lo < 16) ? lo_a : lo_b;
-        c2 = __builtin_amdgcn_alignbit(whi, wlo, shift) & 0xFFFFFFu;
+#endif
+        c2 = __builtin_amdgcn_alignbit(whi, wlo, shift);
     }
     // Tile 3: words 72..95 in u2[8..31]
     {
         const uint32_t whi = __shfl(u2, idx_hi + 8, 32);
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t wlo = dpp_lo(whi);
+#else
         const uint32_t wlo = __shfl(u2, idx_lo + 8, 32);
-        c3 = __builtin_amdgcn_alignbit(whi, wlo, shift) & 0xFFFFFFu;
+#endif
+        c3 = __builtin_amdgcn_alignbit(whi, wlo, shift);
     }
 }
 
