@@ -86,4 +86,17 @@ python3 -u tools/calib/render_calib.py \
   --out /tmp/calib_qwen4_1m_v31.pt
 ```
 
-> **Mistral 5 (`tekken.json`) note:** `calib_1m_v31.jsonl` and `ood_v3.jsonl` are model-agnostic JSONL. `render_calib.py` currently imports `QwenTokenizer` from `tools/sim_qwen4moe_quant.py`, so rendering for Mistral 5 requires plugging in a Tekken tokenizer pass on top of the same JSONL records.
+## Mistral 5 (`tekken.json`) Rendering
+
+`render_calib.py` includes a zero-dependency pure-Python **Tekken v15** tokenizer and native Mistral 5 chat renderer matching `serve/tokenizer.cpp` and `serve/chat_template.cpp` (`--jinja` is not needed):
+
+```bash
+python3 -u tools/calib/render_calib.py \
+  --input tools/calib/calib_1m_v31.jsonl \
+  --template mistral5 \
+  --tokenizer /path/to/NemoChonk-Nano-95B-A7B-Preview-faf/tekken.json \
+  --n-seqs 256 --seq-len 4096 --profile v31 \
+  --out /tmp/calib_mistral5_1m_v31.pt
+```
+
+Verified output (`(256, 4096) = 1,048,576 tok`, `sha=c466048d3192a55a`, `zero-EOT=73/256`): `<s>=1190`, `</s>=2747`, `[INST]=1294 / [/INST]=1294`, `[THINK]=238 / [/THINK]=237` (real non-empty reasoning turns; Qwen templates also emit empty `<think>\n\n</think>` wrappers on non-reasoning turns), `[TOOL_CALLS]=153`, `[TOOL_RESULTS]=153 / [/TOOL_RESULTS]=153`.
