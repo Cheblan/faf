@@ -66,14 +66,15 @@ inline int parse_convert_options(int argc, char **argv, ConvertOptions &o) {
         else if (a == "--no-mtp") o.mtp = false;
         else if (a == "--mtp-from") o.mtp_from = value("--mtp-from");
         else if (a == "--prebuilt") o.prebuilt_dir = value("--prebuilt");
+        else if (a == "--allow-rtn-lt-q8") o.allow_rtn_lt_q8 = true;
         else if (a == "--vision") o.vision = true;
         else if (a == "--tower-only") o.vision = true, o.tower_only = true;
         else if (a == "--plan") o.plan_only = true;
         else {
             std::fprintf(stderr,
                          "usage: %s --src DIR --out DIR --git HASH [--threads N] [--layout default=q4g64,...] "
-                         "[--layers 0,3] [--no-globals] [--no-mtp] [--mtp-from FILE] [--prebuilt DIR] [--vision] "
-                         "[--tower-only] [--plan]\n",
+                         "[--layers 0,3] [--no-globals] [--no-mtp] [--mtp-from FILE] [--prebuilt DIR] "
+                         "[--allow-rtn-lt-q8] [--vision] [--tower-only] [--plan]\n",
                          argv[0]);
             return 2;
         }

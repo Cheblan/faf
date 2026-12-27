@@ -1300,6 +1300,7 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
     std::set<std::string> explained_kinds;
     uint64_t done_src = 0, done_out = 0;
     size_t unit_first = 0;
+    size_t lt_q8_total = 0, lt_q8_prebuilt = 0;
     int units_done = 0, units_total = 0;
     {
         std::set<int64_t> u;
@@ -1354,6 +1355,15 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
             const int64_t N = s.out.shape[0], K = s.out.shape[1], G = s.out.group_size;
             W q = empty_w<W>(N, K, G);
             const bool use_prebuilt = prebuilt && prebuilt->has(s.out.name);
+            if (bits < 8) {
+                ++lt_q8_total;
+                if (use_prebuilt) {
+                    ++lt_q8_prebuilt;
+                } else if (prebuilt && complete && !opt.allow_rtn_lt_q8) {
+                    FAF_CHECK(false, "convert --prebuilt: refusing Static RTN for <q8 tensor '", s.out.name,
+                              "' (q", bits, "g", G, "); provide it in --prebuilt or pass --allow-rtn-lt-q8");
+                }
+            }
             if (use_prebuilt) prebuilt->load(s.out.name, q);
 
             if (s.op == ConvertOp::Q4FoldHC) {
@@ -1496,6 +1506,8 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
         for (size_t i = 0; i < unused.size() && i < 10; ++i) list += "\n  " + unused[i];
         FAF_CHECK(unused.empty(), "convert --prebuilt: ", unused.size(),
                     " prebuilt base tensors were not consumed by any step (name mismatch or unsupported op):", list);
+        log("  prebuilt <q8 coverage: %zu/%zu tensors (%zu Static RTN)", lt_q8_prebuilt, lt_q8_total,
+            lt_q8_total - lt_q8_prebuilt);
     }
 
     log.blank();

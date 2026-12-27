@@ -1,8 +1,8 @@
-# Qwen4-35B-A3B Weights Specification (`.faf` v6) — Calibrated 258k GPTQ & Near-Native Q8 Packs
+# Qwen4-35B-A3B Weights Specification (`.faf` v6) — Calibrated 1M `v3.1` GPTQ & Near-Native Q8 Packs
 
 > Looking for **`Qwen 3.8-Flash-Next (125B)`** or **`Mistral 5 Nano (95B-A7B)`**? See [`WEIGHTS_QWEN3.8_FLASH_NEXT.md`](WEIGHTS_QWEN3.8_FLASH_NEXT.md) and [`WEIGHTS_MISTRAL5_NANO.md`](WEIGHTS_MISTRAL5_NANO.md).
 
-This document specifies the quantization geometry, `.faf` v6 binary layout, two-pack distribution (`weights_speedy.faf` and `weights_near_native.faf`), 258k FP64 ActOrder GPTQ calibration pipeline, per-layer `--layout` overrides, Strix Halo hardware performance across all 6 production packs (`Base`, `ThinkingCap`, `Swift`), and runtime `--uncensor` preset for **`Qwen4-35B-A3B`** (`qwen4_moe`) on AMD Strix Halo silicon (Ryzen AI Max+ 395, `gfx1151`, 128 GB Unified LPDDR5X-8533).
+This document specifies the quantization geometry, `.faf` v6 binary layout, two-pack distribution (`weights_speedy.faf` and `weights_near_native.faf`), 1M `v3.1` FP64 ActOrder GPTQ calibration pipeline (plus the earlier 258k `v2` baseline), per-layer `--layout` overrides, Strix Halo hardware performance across all 6 production packs (`Base`, `ThinkingCap`, `Swift`), and runtime `uncensor = on` preset for **`Qwen4-35B-A3B`** (`qwen4_moe`) on AMD Strix Halo silicon (Ryzen AI Max+ 395, `gfx1151`, 128 GB Unified LPDDR5X-8533).
 
 ---
 
@@ -10,12 +10,12 @@ This document specifies the quantization geometry, `.faf` v6 binary layout, two-
 
 - **Target Baseline Architecture:** `Qwen/Qwen4-35B-A3B` (`35B` total parameters / `~3B` active per token, `40` hybrid layers: `30` GDN linear attention + `10` QSA sparse full attention, `256` routed experts `top-8` + `1` separate shared expert, `mtp.layers.0` carrying the upstream `1207` MTP refresh, `1M` native context, `qwen4_moe`).
 - **Two Standardized `.faf` v6 Packs (Shipped Across `Base`, `ThinkingCap`, and `Swift`):**
-  1. **`weights_speedy.faf` (Default Fast Pack):** **`26,009,206,784` bytes (`24.22 GiB`)**, `717` tensors — **258,048-token FP64 ActOrder GPTQ** (`exp_gu/down = q5g64` with Normalized Empirical Bayes shrinkage, `gdn_in/out = q6g64`, `attn_o = q6g64`, `static_groups = True`) paired with **`Q8_G32`** (`attn_qkv`, `sh_gu`, `sh_down`, `ple_kv`, `mtp_fc`), **`Q8_G64`** (`hc_down`, `hc_up`, `lm_head`), and **`BF16`** (`embed`). Eliminates all `HT4` layers completely, cutting `WT2-4K` Mean KLD by **`-15.0%`** (`0.035617 → 0.030283`) and `OOD-8K` Mean KLD by **`-13.5%`** (`0.029016 → 0.025093`) vs. the retired `P02_SweetSpot` build while delivering **`119.45–124.53 tok/s`** solo `MTP-7 + SFX` (`177.37–179.54 tok/s` on `E1–E11`), **`3,828–3,856 tok/s`** `16K / 32K` prefill, and **`18/18` (`E11: 11/11`) `0-ULP` parity**.
-  2. **`weights_near_native.faf` (Maximum-Accuracy Pack):** **`38,709,411,840` bytes (`36.05 GiB`)**, `717` tensors — high-precision **`Q8`** pack (`default = q8g64` with tighter **`Q8_G32`** on high-curvature input projections `gdn_in`, `attn_qkv`, `sh_gu`, and **`BF16`** `embed`). Powered by `Q8 small_dedup` (`linear_q8_experts_gather_swiglu_dedup`, `G ∈ {32, 64}`) and `0-ULP` `q8_p16_combine_dedup_k512_kernel`, achieving **`0.01565–0.01640` `WT2-4K` KLD**, **`0.01596–0.01816` `OOD-8K` KLD** (`ΔPPL = +0.000..+0.008`, **`97.08%–97.22%` Top-1**, **`99.88%–99.98%` Top-5**), **`102.21–106.59 tok/s`** solo `MTP-7 + SFX` (`143.71–148.77 tok/s` on `E1–E11`), **`3,653–3,686 tok/s`** `16K / 32K` prefill, and **`18/18` `0-ULP` parity**.
+  1. **`weights_speedy.faf` (Default Fast Pack — `v3.1` 1M Release):** **`26,032,275,456` bytes (`24.24 GiB`)**, `717` tensors (`prebuilt_fingerprint = 29388f0e2380e77d`) — **1,048,576-token (`256 × 4096`) FP64 ActOrder GPTQ** (`calib_1m_v31.jsonl`, `sha256_16 = 9aa8e69cebdbfe58`, `calib_qwen4_1m_v31.pt` `sha256_16 = 4f9580524d022813`, `zero-EOT = 72/256`, **`0 <q8` on Static RTN incl. `--mtp`**) across `exp_gu/down = q5g64` (Shrink256, `tau = 384`), `gdn_in/out = q6g64`, `static_groups = True`, paired with **`Q8_G64`** (`attn_o`, `hc_down`, `hc_up`, `lm_head`), **`Q8_G32`** (`attn_qkv`, `sh_gu`, `sh_down`, `ple_kv`, `mtp_fc`), and **`BF16`** (`embed`). Cuts `OOD-v3-4K` max outlier spike sharply on Base (`19.5465 → 12.8843`, near `Q8 nn`'s `12.2305`), achieves the best `WT2-32K tail` KLD (`0.02292` Base, `0.02269` Swift), and delivers **`117.53–122.26 tok/s`** solo `P1..P6` (`178.1–182.6 tok/s` `E1–E11`), **`3,816–3,946 tok/s`** `14K–35K` prefill, and **`100%` `0-ULP` determinism**.
+  2. **`weights_near_native.faf` (Maximum-Accuracy Pack):** **`38,709,411,840` bytes (`36.05 GiB`)**, `717` tensors — high-precision **`Q8`** pack (`default = q8g64` with tighter **`Q8_G32`** on high-curvature input projections `gdn_in`, `attn_qkv`, `sh_gu`, and **`BF16`** `embed`). Powered by `Q8 small_dedup` (`linear_q8_experts_gather_swiglu_dedup`, `G ∈ {32, 64}`) and `0-ULP` `q8_p16_combine_dedup_k512_kernel`, achieving **`0.01496–0.01661` `WT2-4K` KLD**, **`0.10554–0.11876` `OOD-v3-4K` KLD**, **`0.01320–0.01532` `WT2-32K tail` KLD**, **`102.21–106.59 tok/s`** solo `MTP-7 + SFX` (`143.71–148.77 tok/s` on `E1–E11`), **`3,653–3,686 tok/s`** `16K / 32K` prefill, and **`18/18` `0-ULP` parity**.
 - **Companion Artifacts:**
   - `ngram.table`: **`19.37 GiB`** (`20,800,470,016` bytes, `160,003,584`-row, `130 B/row` `q8` PLE table, `rel_row_err_median = 0.00644`).
   - `vision.faf`: **`852.2 MiB`** (`893,612,032` bytes, `333` BF16 tensors for native image/video multimodal input).
-  - `uncensor_spec.json` + `uncensor_direction.st` *(Base)*: Runtime refusal-direction projection (`hidden = 2048`, `n_layers = 40`, `hierophant` BF16 per-layer rank-1, `positive_only = false`, embedded into `faf-server` as `uncensor-spec = builtin`; source in [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)).
+  - **Built-in Uncensor Preset (`uncensor = on`):** Runtime refusal-direction projection using the embedded `khimaros/hierophant` BF16 per-layer rank-1 preset (`hidden = 2048`, `n_layers = 40`, `positive_only = false`, `uncensor-spec = builtin`, see [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)).
   - **Multilingual-Leak Fix (optional):** `lm-head-lora = <dir>` applies [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`peft/`, rank 29, `lora_A [29, 2048]`, 14.5 MB) to logits at run time without modifying `.faf` weights (see [CONFIGURATION.md](CONFIGURATION.md) Section 7).
 - **Prompt Cache Isolation:** Embedded `"layout"`, `"source_fingerprint"`, and `"prebuilt_fingerprint"` headers in `.faf` v6 ensure `Qwen4MoeBackend::state_fingerprint()` (`serve/qwen_session_backend.cpp`) isolates `.pcache` and `mtp_calib_cache.json` entries across packs and checkpoints.
 
@@ -23,9 +23,9 @@ This document specifies the quantization geometry, `.faf` v6 binary layout, two-
 
 ## 2. Production Layout Specifications (`.faf` v6 14-Field Schema)
 
-### Default Fast Pack (`weights_speedy.faf`, `24.22 GiB`)
+### Default Fast Pack (`weights_speedy.faf`, `24.24 GiB`, `v3.1` 1M Release)
 ```text
-layout = exp_gu=q5g64,exp_down=q5g64,sh_gu=q8g32,sh_down=q8g32,gdn_in=q6g64,gdn_out=q6g64,attn_qkv=q8g32,attn_o=q6g64,hc_down=q8g64,hc_up=q8g64,ple_kv=q8g32,lm_head=q8g64,mtp_fc=q8g32,embed=bf16
+layout = exp_gu=q5g64,exp_down=q5g64,sh_gu=q8g32,sh_down=q8g32,gdn_in=q6g64,gdn_out=q6g64,attn_qkv=q8g32,attn_o=q8g64,hc_down=q8g64,hc_up=q8g64,ple_kv=q8g32,lm_head=q8g64,mtp_fc=q8g32,embed=bf16
 ```
 
 ### Maximum-Accuracy Pack (`weights_near_native.faf`, `36.05 GiB`)
@@ -36,14 +36,14 @@ layout = exp_gu=q8g64,exp_down=q8g64,sh_gu=q8g32,sh_down=q8g64,gdn_in=q8g32,gdn_
 
 ### Exact Precision, Calibration & Silicon Execution Breakdown
 
-| Layout Field | Sub-Module / Tensor Description | `weights_speedy.faf` | `weights_near_native.faf` | Calibration (`speedy` / `near_native`) | Target Silicon Execution (`gfx1151`) |
+| Layout Field | Sub-Module / Tensor Description | `weights_speedy.faf` | `weights_near_native.faf` | Calibration (`speedy v3.1` / `near_native`) | Target Silicon Execution (`gfx1151`) |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **`exp_gu`** | Routed MoE Experts: Gate & Up (`256 × [1024, 2048]`) | **`q5g64`** | **`q8g64`** | **258k FP64 ActOrder GPTQ** / Static RTN | `Panel16` `Q5` / `Q8 small_dedup` (`M <= 16`) & WMMA `F16` (`M >= 17`) |
-| **`exp_down`** | Routed MoE Experts: Down (`256 × [2048, 512]`) | **`q5g64`** | **`q8g64`** | **258k ActOrder Shrink256** (`tau=384`) / RTN | `Panel16` `0-ULP` `combine_dedup_k512` (`M <= 16`) & WMMA `F16` (`M >= 17`) |
-| **`gdn_in`** | Linear Attention (GDN): Input (`[12352, 2048]`, ×30) | **`q6g64`** | **`q8g32`** | **258k FP64 ActOrder GPTQ** / Static RTN | `Panel16` `linear_q6` / `linear_q8` (`3-bank` WMMA `F16`) |
-| **`gdn_out`** | Linear Attention (GDN): Output (`[2048, 4096]`, ×30) | **`q6g64`** | **`q8g64`** | **258k FP64 ActOrder GPTQ** / Static RTN | `Panel16` `linear_q6` / `linear_q8` (`3-bank` WMMA `F16`) |
+| **`exp_gu`** | Routed MoE Experts: Gate & Up (`256 × [1024, 2048]`) | **`q5g64`** | **`q8g64`** | **1M FP64 ActOrder GPTQ** / Static RTN | `Panel16` `Q5` / `Q8 small_dedup` (`M <= 16`) & WMMA `F16` (`M >= 17`) |
+| **`exp_down`** | Routed MoE Experts: Down (`256 × [2048, 512]`) | **`q5g64`** | **`q8g64`** | **1M ActOrder Shrink256** (`tau=384`) / RTN | `Panel16` `0-ULP` `combine_dedup_k512` (`M <= 16`) & WMMA `F16` (`M >= 17`) |
+| **`gdn_in`** | Linear Attention (GDN): Input (`[12352, 2048]`, ×30) | **`q6g64`** | **`q8g32`** | **1M FP64 ActOrder GPTQ** / Static RTN | `Panel16` `linear_q6` / `linear_q8` (`3-bank` WMMA `F16`) |
+| **`gdn_out`** | Linear Attention (GDN): Output (`[2048, 4096]`, ×30) | **`q6g64`** | **`q8g64`** | **1M FP64 ActOrder GPTQ** / Static RTN | `Panel16` `linear_q6` / `linear_q8` (`3-bank` WMMA `F16`) |
 | **`attn_qkv`** | Full Attention (QSA): Q, K, V + Indexer (`[9856, 2048]`, ×10) | **`q8g32`** | **`q8g32`** | Static RTN (`G = 32`) | `Panel16` `linear_q8` (`3-bank` WMMA `F16`) |
-| **`attn_o`** | Full Attention (QSA): Output (`[2048, 4096]`, ×10) | **`q6g64`** | **`q8g64`** | **258k FP64 ActOrder GPTQ** / Static RTN | `Panel16` `linear_q6` / `linear_q8` (`3-bank` WMMA `F16`) |
+| **`attn_o`** | Full Attention (QSA): Output (`[2048, 4096]`, ×10) | **`q8g64`** | **`q8g64`** | Static RTN (`v3.1`; promoted from `q6g64`) | `Panel16` `linear_q8` (`3-bank` WMMA `F16`) |
 | **`sh_gu`** | Shared Expert: Gate & Up (`[1024, 2048]`, ×40) | **`q8g32`** | **`q8g32`** | Static RTN (`G = 32`) | `Panel16` `linear_q8` (`3-bank` WMMA `F16`) |
 | **`sh_down`** | Shared Expert: Down (`[2048, 512]`, ×40) | **`q8g32`** | **`q8g64`** | Static RTN (`G = 32` / `G = 64`) | `Panel16` `linear_q8` (`3-bank` WMMA `F16`) |
 | **`hc_down`** | Hyper-Connection Mixer: Down | **`q8g64`** | **`q8g64`** | Static RTN | `Panel16` Dot2 Vectorized Accumulator |
@@ -93,7 +93,40 @@ In addition to the 14 layout fields:
 | `N1_near_native_g32` | `q8g32` all dense | `q8g32` | `0.01643` (`0.0611`) | `0.02907` | `0.00546` | `0.01727` (`0.0730`) | `97.26%` |
 | **`weights_near_native.faf` (Shipped)** | **`q8g32` (`gdn_in, qkv, sh_gu`) + `q8g64` rest** | **`q8g64`** | **`0.01586` (`0.0616`)** | **`0.02819`** | **`0.00373`** | **`0.01596` (`0.0723`)** | **`97.12%`** |
 
-### Verified 6-Pack Production Release Matrix (`gfx1151` Hardware Ground Truth)
+### `v3.1` 1M Release Matrix (1-to-1 Native BF16 Teacher, `old` / `v2` / `v3` → **`v3.1`** / `Q8 nn`)
+
+All three `v3.1` `weights_speedy.faf` packs are **`26,032,275,456` bytes (`24.24 GiB`)**, `.faf` v6, `prebuilt_fingerprint = 29388f0e2380e77d`, calibrated with **`calib_1m_v31.jsonl`** (`sha256_16 = 9aa8e69cebdbfe58`, `calib_qwen4_1m_v31.pt` `sha256_16 = 4f9580524d022813`, `zero-EOT = 72/256`, **`0 <q8` on Static RTN incl. `--mtp`**). Historical `old` (`P02_SweetSpot` HT4) existed only for base `Qwen4-35B-A3B`; `Swift-Qwen4-35B-A3B` and `ThinkingCap-Qwen4-35B-A3B` were introduced directly with `v2`.
+
+- `Qwen4-35B-A3B`: `sha256_16 = 6d0fc66e28efe670`, `source_fingerprint = 7403bf0680f2a0d0`
+- `Swift-Qwen4-35B-A3B`: `sha256_16 = b466bbcca74890fd`, `source_fingerprint = 2dc587f817212365`
+- `ThinkingCap-Qwen4-35B-A3B`: `sha256_16 = 0383571c9f4ffddd`, `source_fingerprint = 7403bf0680f2a0d0`
+
+#### KLD vs. Native BF16 (Same Checkpoint Reference)
+
+| Model | Suite (`BF16 PPL`) | `old` (`HT4`) | `v2` (`258k`) | `v3` | **`v3.1` (`1M`)** | `Q8 nn` (`36.05 GiB`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen4-35B-A3B`** | `WT2-4K` (`6.1427`) | `0.02909` (`max 2.6647`) | `0.03114` (`max 2.4047`) | `0.02849` (`max 1.2446`) | **`0.03098`** (`p95 0.11583, max 1.7744, top1 93.04%, dPPL +0.0526`) | `0.01633` (`max 1.7209, top1 95.51%, dPPL +0.0247`) |
+| **`Qwen4-35B-A3B`** | `OOD-v3-4K` (`14.7137`) | `0.13924` (`max 18.3446`) | `0.13487` (`max 19.5465`) | `0.12578` (`max 16.8793`) | **`0.13009`** (`p50 0.00591, p95 0.54465,` **`max 12.8843, top1 92.53%`**`, dPPL -0.4482`) | `0.11876` (`max 12.2305, top1 93.09%`) |
+| **`Qwen4-35B-A3B`** | `S4K` (`6.8579`) | `0.03096` (`top1 93.27%`) | `0.03051` (`top1 93.60%`) | `0.02700` (`top1 94.61%`) | **`0.03400`** (`p50 0.01474,` **`p95 0.10028`**`, max 1.2127, top1 92.93%, dPPL +0.0218`) | `0.02138` (`top1 92.93%, dPPL +0.0442`) |
+| **`Qwen4-35B-A3B`** | `WT2-32K tail` (`6.9554`) | `0.02449` (`max 1.5850`) | `0.02571` (`max 3.0440`) | `0.02413` (`max 1.5015`) | **`0.02292`** (`p50 0.00978,` **`p95 0.07859, max 1.1855`**`, top1 93.24%, dPPL +0.0127`) | `0.01501` (`max 2.0889, top1 95.12%`) |
+| **`Swift-Qwen4`** | `WT2-4K` (`6.0634`) | — | `0.02686` (`p95 0.11274`) | — | **`0.02759`** (`p95 0.10327, max 0.9628,` **`top1 93.68%`**`, dPPL +0.0455`) | `0.01496` (`top1 95.19%`) |
+| **`Swift-Qwen4`** | `OOD-v3-4K` (`14.0802`) | — | `0.13927` (`p95 0.64652`) | — | **`0.13564`** (`p50 0.00612, p95 0.63076, max 13.3680,` **`top1 92.14%`**`, dPPL -0.2244`) | `0.10554` (`top1 92.75%`) |
+| **`Swift-Qwen4`** | `S4K` (`6.9594`) | — | `0.02639` (`top1 91.25%`) | — | `0.03527` (`p50 0.01189, max 2.7979,` **`top1 92.59%`**`, dPPL -0.1145`) | `0.01895` (`top1 93.94%`) |
+| **`Swift-Qwen4`** | `WT2-32K tail` (`6.8909`) | — | `0.02366` (`max 2.8111`) | — | **`0.02269`** (`p50 0.00966, p95 0.07894,` **`max 1.7478, top1 94.11%`**`, dPPL -0.0233`) | `0.01320` (`top1 95.24%`) |
+| **`ThinkingCap-Qwen4`** | `WT2-4K` (`6.2089`) | — | `0.03150` (`max 2.6559`) | — | **`0.03071`** (`p95 0.11181, max 2.1770, top1 92.94%, dPPL +0.0377`) | `0.01661` (`top1 94.68%`) |
+| **`ThinkingCap-Qwen4`** | `OOD-v3-4K` (`15.6904`) | — | `0.14991` (`dPPL -0.8179`) | — | **`0.12886`** (`p50 0.00568, p95 0.58302, max 15.5692,` **`top1 91.62%, dPPL -0.4029`**) | `0.11138` (`top1 92.80%, dPPL -0.4156`) |
+| **`ThinkingCap-Qwen4`** | `S4K` (`6.9557`) | — | `0.02709` (`dPPL +0.0604`) | — | `0.02935` (`p50 0.01411, p95 0.09890, max 0.4328, top1 91.92%,` **`dPPL +0.0070`**) | `0.02174` (`top1 92.93%`) |
+| **`ThinkingCap-Qwen4`** | `WT2-32K tail` (`7.0375`) | — | `0.02483` (`max 1.6089`) | — | `0.02510` (`p50 0.00997, p95 0.08502, max 2.2566, top1 93.41%, dPPL -0.0329`) | `0.01532` (`top1 95.07%`) |
+
+#### Live `gfx1151` E2E & `tools/bench_tool_stress.py` (`v3.1`, `prompt-cache = off`)
+
+| Model | `P1..P6` (`det`) | Prefill `14K/28K/35K` | `E1..E11` srv / cli (`det`) | `abst T0 / T0.6 / LC` | Tools (`JSON`) | MT (`cl`) | `T0.6 cl / thk / max_rep3` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen4-35B-A3B`** | `122.03` (`True`) | `3937 / 3834 / 3823` | `182.6 / 195.1` (`11/11`) | `12/12 · 6/6 · 6/6` | `7/10 (10/10)` | `6/6 (6/6)` | `6/6 · 1868 · 0.0872` |
+| **`Swift-Qwen4-35B-A3B`** | `122.26` (`True`) | `3946 / 3835 / 3825` | `178.1 / 188.6` (`11/11`) | `12/12 · 6/6 · 6/6` | `7/10 (10/10)` | `5/6 (6/6)` | `6/6 · 1744 · 0.0417` |
+| **`ThinkingCap-Qwen4-35B-A3B`** | `117.53` (`True`) | `3933 / 3829 / 3816` | `179.4 / 192.0` (`11/11`) | `12/12 · 6/6 · 6/6` | `6/10 (10/10)` | `5/6 (6/6)` | `6/6 · 1865 · 0.0900` |
+
+### Historical `258k` (`v2`) 6-Pack Release Matrix (`gfx1151` Hardware Ground Truth)
 
 Measured on bare-metal **AMD Ryzen AI Max+ 395** (40 CUs RDNA 3.5 `gfx1151`, 128 GB LPDDR5X-8533 @ 273 GB/s) with `prompt-cache = off`, `prefix-index = off`, `chunk = 8192`, `gdn-precision = half-u`, `attention-precision = fast`, `kv-cache = q8`, `draft-head-2stage = on`, `lm-head-2stage = on`, `T = 0.0, top_p = 1.0, top_k = 1`, after untimed warmup (`P1–P6`: `n = 3` AR / `n = 5` `MTP-7` & `SFX`; `E1–E11`: `n = 5`; prefill `16K / 32K`: `n = 3`).
 
@@ -138,13 +171,13 @@ python3 -u tools/quantize_qwen4moe_pareto_gptq.py \
 # Merge q6g64 shards (gdn_in, gdn_out, attn_o) into /mnt/nvme2/tmp-qwen4-prebuilt, then build tools:
 cmake --preset prod && cmake --build --preset tools
 
-# 3A. Assemble default fast pack: weights_speedy.faf (24.22 GiB, .faf v6)
+# 3A. Assemble default fast pack: weights_speedy.faf (24.24 GiB, .faf v6, attn_o=q8g64)
 ./build/prod/convert_qwen4moe \
   --src /path/to/Qwen4-35B-A3B \
   --out /path/to/Qwen4-35B-A3B-faf/weights_speedy.faf \
   --prebuilt /mnt/nvme2/tmp-qwen4-prebuilt \
   --git "$(git rev-parse HEAD)" \
-  --layout default=q8g64,exp_gu=q5g64,exp_down=q5g64,gdn_in=q6g64,gdn_out=q6g64,attn_qkv=q8g32,attn_o=q6g64,sh_gu=q8g32,sh_down=q8g32,hc_down=q8g64,hc_up=q8g64,ple_kv=q8g32,lm_head=q8g64,mtp_fc=q8g32,embed=bf16
+  --layout default=q8g64,exp_gu=q5g64,exp_down=q5g64,gdn_in=q6g64,gdn_out=q6g64,attn_qkv=q8g32,attn_o=q8g64,sh_gu=q8g32,sh_down=q8g32,hc_down=q8g64,hc_up=q8g64,ple_kv=q8g32,lm_head=q8g64,mtp_fc=q8g32,embed=bf16
 
 # 3B. Assemble maximum-accuracy pack: weights_near_native.faf (36.05 GiB, .faf v6, no prebuilt needed)
 ./build/prod/convert_qwen4moe \
