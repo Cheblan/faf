@@ -9,6 +9,7 @@
 #include "kernels/kv8.hpp"
 #include "runtime/device_buffer.hpp"
 #include "runtime/kv_page_pool.hpp"
+#include "runtime/kv_session_helpers.hpp"
 #include "runtime/mistral5.hpp"
 #include "serve/mistral5_backend.hpp"
 #include "serve/tokenizer.hpp"
@@ -82,7 +83,7 @@ void test_verify_tail_bits() {
     struct Case { int pos, verify, keep; bool reuse; };
     for (const auto c : {Case{0, 5, 2, true}, Case{283, 4, 1, true}, Case{28, 4, 2, false},
                          Case{253, 7, 2, false}, Case{253, 7, 3, false}, Case{253, 7, 4, false}}) {
-        const bool reuse = kv8_tail_keeps_prefix(c.pos, c.verify);
+        const bool reuse = runtime::kv_verify_reuse_tail(c.pos, c.verify, kKv8Group);
         FAF_CHECK(reuse == c.reuse, "wrong tail path at pos ", c.pos, " T=", c.verify);
         auto run = [&](bool skip) {
             auto tail = DeviceBuffer<Bits>::from_host(previous, "tail");

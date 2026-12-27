@@ -41,8 +41,6 @@ constexpr int64_t kKv8Group = 32;  // K rows sharing one (scale, zero) per chann
 constexpr int64_t kKv8Block = 32;  // V channels of one row sharing one (scale, zero)
 // The first row a query at position p sees exact (host side; kv8_math::exact_from is the device twin).
 constexpr int64_t kv8_exact_from(int64_t p) { return (p + 1) / kKv8Group * kKv8Group; }
-// Only a call that finishes no group leaves every shorter prefix in the same tail slots.
-constexpr bool kv8_tail_keeps_prefix(int64_t pos0, int64_t T) { return pos0 % kKv8Group + T < kKv8Group; }
 
 // Bytes of one layer's 8-bit storage (no tail) for capacity rows of W values.
 size_t kv8_bytes(int64_t capacity, int64_t W);

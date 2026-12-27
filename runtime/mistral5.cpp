@@ -1,4 +1,5 @@
 #include "runtime/mistral5.hpp"
+#include "runtime/kv_session_helpers.hpp"
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"
@@ -2153,7 +2154,7 @@ void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
                            gdp_out_.get(), act, stream_);
         }
         // A verify ending exactly at a group boundary wrote no tail. Check its full length, not the keep count.
-        if (kv_q8_ && !kv8_tail_keeps_prefix(st.verify_pos0, st.verify_T)) {
+        if (kv_q8_ && !runtime::kv_verify_reuse_tail(st.verify_pos0, st.verify_T, kKv8Group)) {
             const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
             for (int d = 0; d < dm.n_dsa; ++d) {
                 const void *k_new = verify_dsa_kv_[d].get() + st.verify_row * 2 * dm.kv_dim() * elem_bytes_;
