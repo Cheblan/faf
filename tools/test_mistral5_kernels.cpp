@@ -861,6 +861,71 @@ void test_mtp_cache_batch(hipStream_t stream) {
     std::printf("[PASS] MTP cache batch: 3 runs, 6 rows, bitwise K/V/index and padding\n");
 }
 
+void test_mtp_dsa_batch(hipStream_t stream) {
+    constexpr int64_t T = 4, H = 16, D = 256, I = 128, P = 256, Q = H * D, W = Q + 2 * D;
+    constexpr int64_t stride = P * (2 * D + I) + 64;
+    constexpr float eps = 1e-6f, scale = 1.0f / 16.0f;
+    // The long sequences share a read-only first page. All four writes have distinct physical pages.
+    const auto bt = DeviceBuffer<int32_t>::from_host({0, 3, 1, 4, 1, 8, 7, 2, 6, 10, 9, 5}, "MTP DSA pages");
+    MtpCacheRows batch{};
+    batch.rows[0] = {bt.get(), 31};
+    batch.rows[1] = {bt.get() + 1, 255};
+    batch.rows[2] = {bt.get() + 2, 256};
+    batch.rows[3] = {bt.get() + 4, 2047};
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    auto bf16 = [&](int64_t n) {
+        std::vector<uint16_t> v(n);
+        for (auto &x : v) x = rng() % 31 ? f32_to_bf16(dist(rng)) : 0x8000;
+        return v;
+    };
+    const auto initial = bf16(11 * stride);
+    auto ref = DeviceBuffer<uint16_t>::from_host(initial, "MTP DSA reference");
+    auto got = DeviceBuffer<uint16_t>::from_host(initial, "MTP DSA packed");
+    auto qkv = DeviceBuffer<uint16_t>::from_host(bf16(T * W), "MTP QKV");
+    auto idx = DeviceBuffer<uint16_t>::from_host(bf16(T * I), "MTP index");
+    DeviceBuffer<uint16_t> norm(T * I, "normalized index"), a(T * Q, "ref out"), b(T * Q, "packed out");
+    std::vector<float> w(I), bias(I);
+    for (int i = 0; i < I; ++i) w[i] = 1.0f + dist(rng), bias[i] = dist(rng);
+    auto dw = DeviceBuffer<float>::from_host(w, "index weight"), db = DeviceBuffer<float>::from_host(bias, "index bias");
+    const auto row_ws = dsa_mqa_split_workspace_bytes(1, H, D) / sizeof(float);
+    DeviceBuffer<float> wa(T * row_ws, "ref splits"), wb(T * row_ws, "packed splits");
+    auto run = [&](int n, int topk, Act act, float *ws) {
+        return dsa_mqa_mtp_batch_tiled(batch, qkv.get(), idx.get(), dw.get(), db.get(), eps, norm.get(), got.get(),
+                                       got.get() + P * D, got.get() + 2 * P * D, b.get(), n, H, D, I, topk,
+                                       scale, act, stream, ws, stride * 2);
+    };
+    auto *ws = wb.get();
+    FAF_CHECK(!run(1, 2048, Act::BF16, ws) && !run(17, 2048, Act::BF16, ws) && !run(T, 2048, Act::F32, ws) &&
+                  !run(T, 2048, Act::BF16, nullptr) && !run(T, 2047, Act::BF16, ws),
+              "MTP DSA accepted unsupported batch");
+    for (int pos : {30, 2048}) {
+        batch.rows[T - 1].pos = pos;
+        FAF_CHECK(!run(T, 4096, Act::BF16, ws), "MTP DSA accepted ", pos + 1, " keys");
+    }
+    batch.rows[T - 1].pos = 2047;
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "MTP DSA fallback sync");
+    FAF_CHECK(got.to_host() == initial, "MTP DSA fallback wrote cache rows");
+    for (int t = 0; t < T; ++t) {
+        const auto &r = batch.rows[t];
+        const auto *q = qkv.get() + t * W;
+        split_dsa_qkv_and_cache(q + Q, nullptr, ref.get(), ref.get() + P * D, 1, r.pos, 0, D, Act::BF16,
+                                stream, r.table, stride * 2);
+        layernorm_f32_copy_k_idx(idx.get() + t * I, dw.get(), db.get(), ref.get() + 2 * P * D, 1, r.pos,
+                                 I, eps, Act::BF16, stream, r.table, stride * 2);
+        FAF_CHECK(dsa_mqa_attention_tiled(q, ref.get(), ref.get() + P * D, nullptr, a.get() + t * Q, 1, r.pos,
+                                          H, D, 2048, scale, Act::BF16, stream, wa.get() + t * row_ws,
+                                          r.table, stride * 2), "MTP reference declined row ", t);
+    }
+    FAF_CHECK(run(T, 2048, Act::BF16, ws), "MTP DSA packed path declined");
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "MTP DSA sync");
+    FAF_CHECK(got.to_host() == ref.to_host(), "MTP DSA cache mismatch");
+    FAF_CHECK(std::memcmp(wa.to_host().data(), wb.to_host().data(), T * row_ws * sizeof(float)) == 0,
+              "MTP DSA split partials differ");
+    FAF_CHECK(a.to_host() == b.to_host(), "MTP DSA outputs differ");
+    std::printf("[PASS] MTP DSA batch: 32/256/257/2048 keys, bitwise caches, FP32 splits and BF16 outputs\n");
+}
+
 // The tiled sparse attention (FAF_DSA_TILED=1) against the shipped one: 1 to 16 rows, both caches, pages in shuffled
 // order, dense rows up to a page's edge and past it, picks with invalid ones among them. The FP32 partials of the
 // splits are compared too: rounded to BF16, the output hides a sum added up in another order almost everywhere.
@@ -1341,6 +1406,7 @@ int main(int argc, char **argv) {
         FAF_HIP_CHECK(hipStreamCreate(&stream), "stream create");
 
         test_mtp_cache_batch(stream);
+        test_mtp_dsa_batch(stream);
         if (argc == 2 && std::strcmp(argv[1], "--mtp-batch") == 0) {
             FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
             return 0;

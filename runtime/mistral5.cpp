@@ -539,6 +539,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     if (dsa_tiled_) slog(LogLevel::Info, "startup: [mistral5] tiled sparse attention for 1-16 rows (FAF_DSA_TILED=1)");
     const char *catchup = std::getenv("FAF_M5_BATCH_CATCHUP");
     batch_mtp_catchup_ = catchup && std::strcmp(catchup, "1") == 0;
+    const char *mtp_dsa = std::getenv("FAF_M5_BATCH_DSA");
+    batch_mtp_dsa_ = dsa_tiled_ && mtp_dsa && std::strcmp(mtp_dsa, "1") == 0;
 
     const int64_t r_pad_max = (max_chunk_ + 15) & ~int64_t(15);
     ffn_mid_ = alloc_act(r_pad_max * dm.hidden_dim, "ffn_mid");
@@ -1137,11 +1139,30 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
         dsa_indexer_weights_proj(x_slice, b.idx_weights_proj, idx_w_.get(), t_cnt, dm.idx_heads, dm.d, w_scale, act,
                                  stream_);
     }
-    for (const auto &r : runs) {
+    bool packed = false;
+    if (dsa_layer_idx == -1 && batch_mtp_dsa_ && query0 == T && T >= 2 && T <= 16 &&
+        runs.size() == static_cast<size_t>(T) && dm.n_kv_heads == 1) {
+        // run_mtp_batch has made each slot's page writable. Reuse the idle index query buffer for normalized K.
+        MtpCacheRows batch{};
+        for (int64_t i = 0; i < T; ++i) {
+            const auto &r = runs[i];
+            if (r.first != i || r.rows != 1) break;  // a missing table declines the entire batch
+            batch.rows[i] = {seqs_[r.seq].dev_block_table.get(), r.pos};
+        }
         VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kGdnAttn);
-        for (int64_t off = 0, n = 0; off < r.rows; off += n) {
-            n = runtime::prefill_slice(off, r.rows, r.rows);
-            run_dsa_attention(b, dsa_layer_idx, {r.seq, r.first + off, n, r.pos + off}, query0, save_verify);
+        packed = dsa_mqa_mtp_batch_tiled(batch, dsa_qkv_.get(), idx_k_.get(), b.idx_k_norm_w, b.idx_k_norm_b,
+                                         dm.dsa_norm_eps, idx_q_.get(), kv_pool_->mtp_k_base(), kv_pool_->mtp_v_base(),
+                                         kv_pool_->mtp_bk_base(), dsa_ao_.get(), T, dm.n_heads, dm.head_dim, dm.idx_dim,
+                                         dm.dsa_topk, 1.0f / std::sqrt(static_cast<float>(dm.head_dim)), act, stream_,
+                                         dsa_split_ws_.get(), static_cast<int64_t>(kv_pool_->page_bytes()));
+    }
+    if (!packed) {
+        for (const auto &r : runs) {
+            VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kGdnAttn);
+            for (int64_t off = 0, n = 0; off < r.rows; off += n) {
+                n = runtime::prefill_slice(off, r.rows, r.rows);
+                run_dsa_attention(b, dsa_layer_idx, {r.seq, r.first + off, n, r.pos + off}, query0, save_verify);
+            }
         }
     }
 

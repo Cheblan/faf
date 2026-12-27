@@ -2,11 +2,14 @@
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
+#include "kernels/attention_mqa.hpp"
+#include "kernels/dsa_indexer.hpp"
 #include "kernels/kv8_math.hpp"
 #include "kernels/math_utils.hpp"
 #include "kernels/wmma.hpp"
 
 #include <cfloat>
+#include <type_traits>
 
 namespace faf::kernels {
 
@@ -144,9 +147,14 @@ struct Kv8Rows {
     }
 };
 
-template <typename Rows>
+struct MtpRows {
+    Bf16Rows cache;
+    MtpCacheRows batch;
+};
+
+template <typename Params>
 __launch_bounds__(kWaves * 32) __global__
-void dsa_mqa_tiled_kernel(const uint16_t *__restrict__ q, Rows rows, const int32_t *__restrict__ topk_idx,
+void dsa_mqa_tiled_kernel(const uint16_t *__restrict__ q, Params params, const int32_t *__restrict__ topk_idx,
                           float *__restrict__ split_ws, int64_t pos0, int64_t topk, float scale) {
     // 32 KB, so that a WGP holds four of these groups; that is why the key masks borrow the second buffer below.
     __shared__ u32x4 s_k[2][kTile][32], s_v[2][kTile][32];
@@ -154,13 +162,25 @@ void dsa_mqa_tiled_kernel(const uint16_t *__restrict__ q, Rows rows, const int32
     const int lane = threadIdx.x & 31, wave = faf_uniform_i32(threadIdx.x >> 5);
     const bool hi = lane & 16, up = lane & 8;
     const int h = blockIdx.x * kWaves + wave, t = blockIdx.y, sp = blockIdx.z;
-    const int64_t p = pos0 + t, g0 = kv8_math::exact_from(p);
+    constexpr bool mtp = std::is_same_v<Params, MtpRows>;
+    int64_t p = pos0 + t;
+    auto rows = [&] {
+        if constexpr (mtp) {
+            const auto &r = params.batch.rows[t];
+            p = r.pos;
+            return Bf16Rows{params.cache.k, params.cache.v, r.table, params.cache.stride};
+        } else {
+            return params;
+        }
+    }();
+    using Rows = decltype(rows);
+    const int64_t g0 = kv8_math::exact_from(p);
     const bool sparse = topk_idx != nullptr && p + 1 > topk;
     const int n_keys = sparse ? (int)topk : (int)(p + 1);
     const int j0 = n_keys * sp / kSplits, n = n_keys * (sp + 1) / kSplits - j0;
 
     float qv[8];
-    const uint16_t *q_row = q + ((int64_t)t * kHeads + h) * kDim;
+    const uint16_t *q_row = q + ((int64_t)t * (mtp ? kHeads + 2 : kHeads) + h) * kDim;
     const u32x4 q4 = reinterpret_cast<const u32x4 *>(q_row)[lane];
 #pragma unroll
     for (int i = 0; i < 4; ++i) qv[2 * i] = bf16_lo(q4[i]), qv[2 * i + 1] = bf16_hi(q4[i]);
@@ -324,6 +344,31 @@ bool dsa_mqa_attention_tiled(const void *q, const void *k_cache, const void *v_c
            Bf16Rows{static_cast<const uint16_t *>(k_cache), static_cast<const uint16_t *>(v_cache), block_table,
                     page_stride_bytes / 2},
            topk_idx, out, T, pos0, topk, scale, stream, split_ws);
+    return true;
+}
+
+bool dsa_mqa_mtp_batch_tiled(const MtpCacheRows &batch, const void *qkv, const void *idx_k, const float *norm_w,
+                             const float *norm_b, float eps, void *idx_scratch, void *k_cache, void *v_cache,
+                             void *idx_cache, void *out, int64_t T, int64_t Hq, int64_t D, int64_t D_idx,
+                             int64_t topk, float scale, Act act, hipStream_t stream, float *split_ws,
+                             int64_t page_stride_bytes) {
+    if (T < 2 || T > 16 || D_idx != 128 || !idx_scratch || page_stride_bytes < 256 * kDim * 2 ||
+        page_stride_bytes % 2 != 0)
+        return false;
+    for (int64_t i = 0; i < T; ++i) {
+        const auto &r = batch.rows[i];
+        if (!r.table || r.pos < 0 || r.pos >= topk || !covered(1, r.pos, Hq, D, nullptr, topk, act, split_ws))
+            return false;
+    }
+    // Keep the original 128-thread normalization and its reduction order. Dense rows need no index queries.
+    layernorm_f32_copy_k_idx(idx_k, norm_w, norm_b, idx_scratch, T, 0, D_idx, eps, act, stream);
+    const auto *kv = static_cast<const uint16_t *>(qkv) + Hq * D;
+    FAF_CHECK(store_mtp_cache_batch(batch, T, kv, (Hq + 2) * D, idx_scratch, k_cache, v_cache, idx_cache,
+                                    D, D_idx, act, stream, page_stride_bytes),
+              "MTP cache rejected a covered tiled batch");
+    const Bf16Rows cache{static_cast<const uint16_t *>(k_cache), static_cast<const uint16_t *>(v_cache),
+                         nullptr, page_stride_bytes / 2};
+    launch(qkv, MtpRows{cache, batch}, nullptr, out, T, 0, topk, scale, stream, split_ws);
     return true;
 }
 
