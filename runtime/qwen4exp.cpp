@@ -3,6 +3,7 @@
 #include "runtime/head_build.hpp"
 #include "runtime/kv_session_helpers.hpp"
 #include "runtime/mtp_inputs.hpp"
+#include "runtime/qwen_mtp_qsa.hpp"
 #include "runtime/ngram_table.hpp"
 #include "runtime/prefill_profile.hpp"
 #include "runtime/uniq_experts_debug.hpp"
@@ -4184,21 +4185,15 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
     hc_mix(l.hc_attn, true, mtp_x_.get(), u_.get());
     kernels::linear_qw(u_.get(), l.qkv, proj_.get(), ht4_sc_, T, act, act, stream_);
 
-    // 7. Per-slot Attention loop
+    // 7. Prepare draft rows together when possible, then attend per slot.
+    const auto batch = runtime::prepare_mtp_qsa_batch(m_, runs, seqs_, *kv_pool_, proj_.get(), qsa_scores_,
+                                                       qsa_sel_, qsa_nsel_, stream_);
     for (size_t r = 0; r < (size_t)T; ++r) {
         const int seq = runs[r].seq;
         const int64_t step = runs[r].step;
         Qwen4ExpSeqState &sq = *seqs_[(size_t)seq];
         const int64_t p = sq.pos + step;
-        const int64_t rope_p = p + sq.rope_delta;
-        const kernels::MropePos no_mrope{};
         const bool qsa_layer = p + 1 > D.dense_key_limit();
-
-        const void *tail_in = step == 0 ? sq.tail_mtp[sq.mtp_tail_cur].get()
-                              : step == 1 ? sq.tail_mtp[1 - sq.mtp_tail_cur].get()
-                                          : sq.mtp_chain_tail[step % 2].get();
-        void *tail_out = step == 0 ? sq.tail_mtp[1 - sq.mtp_tail_cur].get()
-                                   : sq.mtp_chain_tail[(step + 1) % 2].get();
 
         uint8_t *kc = kv_pool_->mtp_k_base(), *vc = kv_pool_->mtp_v_base();
         const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
@@ -4207,18 +4202,21 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
         uint8_t *core_r = core_.get() + (size_t)(r * D.hq * hd) * e;
         auto at_r = [&](size_t col) { return proj_r + col * e; };
 
-        const kernels::NormRopeJob nr[4] = {
-            {proj_r, D.astride, 2 * hd, proj_r, D.astride, 2 * hd, D.hq, hd, l.q_norm},
-            {at_r(D.hq * 2 * hd), D.astride, hd, kc, D.hkv * hd, hd, D.hkv, hd, l.k_norm, bt, page_stride, p},
-            {at_r(D.hq * 2 * hd + D.hkv * hd), D.astride, hd, vc, D.hkv * hd, hd, D.hkv, hd, nullptr, bt, page_stride, p},
-            {at_r(D.idx_col), D.astride, D.idx_d, at_r(D.idx_col), D.astride, D.idx_d, D.idx_h, D.idx_d, l.idx_q_norm}
-        };
-        kernels::qk_norm_rope_jobs(nr, qsa_layer ? 4 : 3, 1, D.eps, D.rot, rope_p, m_.inv_freq(), act, stream_,
-                                   m_.rope_scale(), no_mrope);
-        kernels::qsa_block_keys(at_r(D.idx_col + D.idx_h * D.idx_d), D.astride, 1, p,
-                                p % kernels::kQsaBlock ? tail_in : nullptr, tail_out, D.idx_d, l.idx_k_norm, D.eps, m_.inv_freq(),
-                                D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_, m_.rope_scale(), no_mrope,
-                                sq.rope_delta, bt, page_stride);
+        if (!batch.prepared) {
+            const auto tail = runtime::mtp_qsa_tails(sq, step);
+            const kernels::NormRopeJob nr[4] = {
+                {proj_r, D.astride, 2 * hd, proj_r, D.astride, 2 * hd, D.hq, hd, l.q_norm},
+                {at_r(D.hq * 2 * hd), D.astride, hd, kc, D.hkv * hd, hd, D.hkv, hd, l.k_norm, bt, page_stride, p},
+                {at_r(D.hq * 2 * hd + D.hkv * hd), D.astride, hd, vc, D.hkv * hd, hd, D.hkv, hd, nullptr, bt, page_stride, p},
+                {at_r(D.idx_col), D.astride, D.idx_d, at_r(D.idx_col), D.astride, D.idx_d, D.idx_h, D.idx_d, l.idx_q_norm}
+            };
+            kernels::qk_norm_rope_jobs(nr, qsa_layer ? 4 : 3, 1, D.eps, D.rot, p + sq.rope_delta, m_.inv_freq(), act, stream_,
+                                       m_.rope_scale(), {});
+            kernels::qsa_block_keys(at_r(D.idx_col + D.idx_h * D.idx_d), D.astride, 1, p,
+                                    p % kernels::kQsaBlock ? tail.in : nullptr, tail.out, D.idx_d, l.idx_k_norm, D.eps, m_.inv_freq(),
+                                    D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_, m_.rope_scale(), {},
+                                    sq.rope_delta, bt, page_stride);
+        }
         const kernels::AttentionShape as{1, p, D.hq, D.hkv, hd, D.astride, 2 * hd};
         const float scale = 1.0f / std::sqrt((float)hd);
         const bool wmma_attn = prefill_math_ == PrefillMath::WmmaBf16 && act == Act::BF16 && 1 >= kWmmaAttnMinTokens;
@@ -4233,15 +4231,16 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
                                    attn_ws_.get(), attn_ws_bytes_, act, stream_, bt, page_stride);
         } else {
             const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
-            void *iq = at_r(D.idx_col);
-            float *slot_scores = qsa_scores_.get() + (size_t)r * cap_blocks_;
             int32_t *slot_sel = qsa_sel_.get() + (size_t)r * qsa_k;
             int32_t *slot_nsel = qsa_nsel_.get() + (size_t)r;
-            kernels::qsa_scores(iq, D.astride, D.idx_d, 1, p, D.idx_h, D.idx_d, kv_pool_->mtp_bk_base(),
-                                kKvPageQsaBlocks, slot_scores, cap_blocks_, act, stream_, kernels::ScoresPath::Auto, bt,
-                                page_stride);
-            kernels::qsa_topk(slot_scores, cap_blocks_, 1, p, qsa_k, slot_sel, slot_nsel,
-                              qsa_topk_ws_.get(), qsa_topk_ws_bytes_, stream_);
+            if (!batch.selected) {
+                float *slot_scores = qsa_scores_.get() + (size_t)r * cap_blocks_;
+                kernels::qsa_scores(at_r(D.idx_col), D.astride, D.idx_d, 1, p, D.idx_h, D.idx_d, kv_pool_->mtp_bk_base(),
+                                    kKvPageQsaBlocks, slot_scores, cap_blocks_, act, stream_, kernels::ScoresPath::Auto, bt,
+                                    page_stride);
+                kernels::qsa_topk(slot_scores, cap_blocks_, 1, p, qsa_k, slot_sel, slot_nsel,
+                                  qsa_topk_ws_.get(), qsa_topk_ws_bytes_, stream_);
+            }
             if (wmma_attn)
                 kernels::attention_gathered_wmma(proj_r, at_r(hd), kc, vc, kKvPageSize, as, slot_sel,
                                                   slot_nsel, qsa_k, scale, core_r, attn_ws_.get(), attn_ws_bytes_,
