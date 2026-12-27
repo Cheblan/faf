@@ -156,6 +156,13 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 
 ---
 
+Mistral 5 has two independent experimental switches. Both default to off. Set
+`FAF_M5_BATCH_CATCHUP=1` to combine paged BF16 K/V and index stores for multiple catch-up
+segments. Set `FAF_M5_BATCH_DSA=1` to pack 2–16 independent one-row drafts when every row
+uses dense tiled attention with 32–2048 visible keys. `FAF_DSA_TILED=0` disables the latter.
+Other shapes use the ordinary path. Changing either active switch selects a different
+Mistral 5 calibration cache entry.
+
 ### 2.7 Prefix Lookahead Engine (PLE)
 
 | Key | Type | Options | Default | Description |

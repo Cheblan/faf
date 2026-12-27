@@ -1318,6 +1318,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         (model.has_lm_head_2s() ? "+lm2s_r1024_m3072" : "") +
         (kv_q8 ? "+kvq8" : "") +
         (use_uncensor ? "+uncensor" : "") +
+        (backend.session().batch_mtp_dsa() ? "+mtp_batch_dsa" : "") +
+        (backend.session().batch_mtp_catchup() ? "+mtp_batch_catchup" : "") +
         "+mistral5_solo16_batch16";
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;

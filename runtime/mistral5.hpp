@@ -296,6 +296,8 @@ public:
     void set_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp);
     kernels::AttnPrecision attention_precision() const { return attn_precision_; }
     kernels::GdpPrecision gdp_precision() const { return gdp_precision_; }
+    bool batch_mtp_dsa() const { return batch_mtp_dsa_; }
+    bool batch_mtp_catchup() const { return batch_mtp_catchup_; }
 
     // Optional calibration capture hook fired per MoE block after moe_down_proj & router top-k.
     using MoeLatHook =
