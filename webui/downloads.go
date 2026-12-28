@@ -726,7 +726,10 @@ func (m *modelBundle) inspect(base *os.Root) error {
 		return nil
 	}
 	if err := syscall.Access(target, 0x2|0x1); err != nil {
-		return fmt.Errorf("Cannot write to %s. Check the Web UI permissions and read-only mounts.", target)
+		if errors.Is(err, syscall.EROFS) {
+			return fmt.Errorf("Cannot write to %s (read-only filesystem or mount). On systemd, run: sudo faf-allow %s (in containers, mount without :ro).", target, root)
+		}
+		return fmt.Errorf("Cannot write to %s (%v). Run: sudo faf-allow %s", target, err, root)
 	}
 	if m.Size > 0 && m.Available != nil && m.Remaining > *m.Available {
 		return fmt.Errorf("Not enough free space. Need %.2f GiB, have %.2f GiB.", float64(m.Remaining)/(1<<30), float64(*m.Available)/(1<<30))

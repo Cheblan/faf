@@ -10,7 +10,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/lib/faf/profiles
+ReadWritePaths=/var/lib/faf/profiles -/models
 ExecStart=/usr/bin/faf-webui \
   --runtime supervisor \
   --socket /run/faf/control.sock \

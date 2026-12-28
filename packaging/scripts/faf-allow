@@ -5,7 +5,7 @@ set -euo pipefail
 # FAF model weights and optional disk prompt-cache.
 #
 # Usage:
-#   sudo faf-allow <models_path> [--cache-dir <cache_path> | --no-cache]
+#   sudo faf-allow <models_path> [--cache-dir <cache_path> | --no-cache] [--read-only]
 
 ENGINE_USER="${FAF_ALLOW_ENGINE_USER:-faf}"
 WEBUI_USER="${FAF_ALLOW_WEBUI_USER:-faf-webui}"
@@ -15,11 +15,12 @@ TEST_MODE="${FAF_ALLOW_TEST_MODE:-0}"
 usage() {
     cat <<'EOF'
 Usage:
-  sudo faf-allow <models_path> [--cache-dir <cache_path> | --no-cache]
+  sudo faf-allow <models_path> [--cache-dir <cache_path> | --no-cache] [--read-only]
 
 Options:
   --cache-dir <path>  Directory for disk prompt-cache (default: <models_dir>/prompt-cache)
   --no-cache          Do not configure a disk prompt-cache directory
+  --read-only         Grant read-only ACLs to faf-webui (disables Web UI model downloads)
   -h, --help          Show this help
 EOF
 }
@@ -66,6 +67,7 @@ fi
 MODELS_ARG=""
 CACHE_ARG=""
 NO_CACHE=0
+READ_ONLY=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -76,6 +78,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-cache)
             NO_CACHE=1
+            shift
+            ;;
+        --read-only)
+            READ_ONLY=1
             shift
             ;;
         -h|--help)
@@ -146,17 +152,21 @@ update_dropin() {
     echo "Updated $dropin_file"
 }
 
-merge_server_dropin() {
-    local add_rw="$1"
-    local dropin_file="${SYSTEMD_DIR}/faf-server.service.d/faf-allow.conf"
+merge_dropin() {
+    local service="$1"
+    local need_home="$2"
+    shift 2
+    local dropin_file="${SYSTEMD_DIR}/${service}.d/faf-allow.conf"
     local -a rw_paths=()
+    local has_home="$need_home"
 
-    # Preserve previously configured ReadWritePaths from our drop-in.
+    # Preserve previously configured directives from our drop-in.
     if [[ -f "$dropin_file" ]]; then
         while IFS= read -r line; do
-            if [[ "$line" == ReadWritePaths=* ]]; then
+            if [[ "$line" == "ProtectHome=read-only" ]]; then
+                has_home=1
+            elif [[ "$line" == ReadWritePaths=* ]]; then
                 local val="${line#ReadWritePaths=}"
-                # Strip surrounding quotes if present.
                 val="${val#\"}"
                 val="${val%\"}"
                 [[ -n "$val" ]] && rw_paths+=("$val")
@@ -164,7 +174,8 @@ merge_server_dropin() {
         done < "$dropin_file"
     fi
 
-    if [[ -n "$add_rw" ]]; then
+    for add_rw in "$@"; do
+        [[ -z "$add_rw" ]] && continue
         local found=0
         for p in "${rw_paths[@]+"${rw_paths[@]}"}"; do
             if [[ "$p" == "$add_rw" ]]; then
@@ -175,14 +186,34 @@ merge_server_dropin() {
         if [[ "$found" -eq 0 ]]; then
             rw_paths+=("$add_rw")
         fi
+    done
+
+    if [[ "$has_home" -eq 0 && "${#rw_paths[@]}" -eq 0 ]]; then
+        return 0
     fi
 
-    local content="[Service]
-ProtectHome=read-only"
+    local content="[Service]"
+    if [[ "$has_home" -eq 1 ]]; then
+        content+=$'\n'"ProtectHome=read-only"
+    fi
     for p in "${rw_paths[@]+"${rw_paths[@]}"}"; do
         content+=$'\n'"ReadWritePaths=\"${p}\""
     done
-    update_dropin "faf-server.service" "$content"
+    update_dropin "$service" "$content"
+}
+
+has_models_bind() {
+    local service="$1"
+    local dropin_dir="${SYSTEMD_DIR}/${service}.d"
+    [[ -d "$dropin_dir" ]] || return 1
+    local f
+    for f in "$dropin_dir"/*.conf; do
+        [[ -f "$f" ]] || continue
+        if grep -Eq '^BindPaths=.*:/models"?[[:space:]]*$' "$f"; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 grant_traverse_ancestors() {
@@ -210,14 +241,22 @@ if [[ "$TEST_MODE" != "1" ]]; then
         die "setfacl not found (install the 'acl' package)"
     fi
 
+    WEBUI_PERM="rwX"
+    if [[ "$READ_ONLY" -eq 1 ]]; then
+        WEBUI_PERM="rX"
+    fi
     grant_traverse_ancestors "$MODELS_REAL"
-    if ! setfacl -R -m "u:${ENGINE_USER}:rX,u:${WEBUI_USER}:rX" -- "$MODELS_REAL"; then
+    if ! setfacl -R -m "u:${ENGINE_USER}:rX,u:${WEBUI_USER}:${WEBUI_PERM}" -- "$MODELS_REAL"; then
         die "setfacl failed on '$MODELS_REAL' (if this is exFAT/NTFS, mount it with uid/gid/fmask/dmask for $ENGINE_USER)"
     fi
     if [[ -d "$MODELS_REAL" ]]; then
-        setfacl -R -d -m "u:${ENGINE_USER}:rX,u:${WEBUI_USER}:rX" -- "$MODELS_REAL" || true
+        setfacl -R -d -m "u:${ENGINE_USER}:rX,u:${WEBUI_USER}:${WEBUI_PERM}" -- "$MODELS_REAL" || true
     fi
-    echo "Granted read ACLs on $MODELS_REAL"
+    if [[ "$READ_ONLY" -eq 1 ]]; then
+        echo "Granted read-only ACLs on $MODELS_REAL"
+    else
+        echo "Granted engine read and Web UI write ACLs on $MODELS_REAL"
+    fi
 
     if [[ -n "$CACHE_REAL" ]]; then
         CACHE_EXISTED=0
@@ -235,9 +274,17 @@ if [[ "$TEST_MODE" != "1" ]]; then
     fi
 fi
 
-# Auto-configure systemd ProtectHome=read-only (and ReadWritePaths for cache under /home).
+# Auto-configure systemd ProtectHome=read-only and ReadWritePaths.
+# faf-webui needs ReadWritePaths on the models directory for downloads unless --read-only is passed.
 NEEDS_HOME_DROPIN=0
 ADD_RW_CACHE=""
+WEBUI_RW_PATHS=()
+if [[ "$READ_ONLY" -eq 0 ]]; then
+    WEBUI_RW_PATHS+=("$MODELS_DIR")
+    if has_models_bind "faf-webui.service" && [[ "$MODELS_DIR" != "/models" ]]; then
+        WEBUI_RW_PATHS+=("/models")
+    fi
+fi
 if is_under_home "$MODELS_REAL"; then
     NEEDS_HOME_DROPIN=1
 fi
@@ -246,9 +293,9 @@ if [[ -n "$CACHE_REAL" ]] && is_under_home "$CACHE_REAL"; then
     ADD_RW_CACHE="$CACHE_REAL"
 fi
 
+merge_dropin "faf-webui.service" "$NEEDS_HOME_DROPIN" "${WEBUI_RW_PATHS[@]+"${WEBUI_RW_PATHS[@]}"}"
 if [[ "$NEEDS_HOME_DROPIN" -eq 1 ]]; then
-    update_dropin "faf-webui.service" $'[Service]\nProtectHome=read-only'
-    merge_server_dropin "$ADD_RW_CACHE"
+    merge_dropin "faf-server.service" 1 "$ADD_RW_CACHE"
 fi
 
 if [[ "$CHANGED_SYSTEMD" -eq 1 && "$TEST_MODE" != "1" ]]; then
