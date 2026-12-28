@@ -22,6 +22,8 @@ enum class ActPcaTemplate {
 std::vector<uint16_t> compute_act_pca_basis_bf16(const uint16_t *u_bf16, int64_t N, int64_t K, int64_t R);
 
 // Atomic SPCA v3 cache persistence keyed by weights fingerprint, rank R, and hidden dimension K.
+// has_valid_act_pca_cache validates header, fingerprint, R, and payload size without loading the matrix.
+bool has_valid_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R);
 bool load_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,
                         std::vector<uint16_t> &out_bf16);
 bool save_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,

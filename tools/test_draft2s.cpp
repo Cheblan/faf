@@ -160,11 +160,21 @@ void test_act_pca() {
         ::chmod((ro_dir / "calibration").c_str(), 0555);
         std::vector<uint16_t> ro_hit;
         FAF_CHECK(faf::load_act_pca_cache(ro_cal.string(), "stale_fp", R, K, ro_hit), "ro valid hit readable");
+        FAF_CHECK(faf::has_valid_act_pca_cache(ro_cal.string(), "stale_fp", R), "header-only hit must pass");
+        FAF_CHECK(!faf::has_valid_act_pca_cache(ro_cal.string(), fp_a, R), "header-only stale fp rejected");
+        FAF_CHECK(!faf::has_valid_act_pca_cache(ro_cal.string(), "stale_fp", R + 1), "header-only wrong R rejected");
         FAF_CHECK(!faf::load_act_pca_cache(ro_cal.string(), fp_a, R, K, ro_hit), "ro stale file rejected");
         const std::string fb_path =
             faf::calibration_fallback_path((ro_dir / "weights.faf").string(), "draft2s_pca_r1024.bin", fb_dir.string());
         FAF_CHECK(faf::select_writable_calibration_path(ro_cal.string(), fb_path, "test") == fb_path,
                   "stale ro primary must fall back to writable fallback");
+        // Flat directory with multiple models must get distinct fallback paths.
+        const std::string fb_other =
+            faf::calibration_fallback_path((ro_dir / "other.faf").string(), "draft2s_pca_r1024.bin", fb_dir.string());
+        FAF_CHECK(fb_path != fb_other, "flat dir models must not collide in fallback cache");
+        const std::string prim_m1 = faf::calibration_primary_path((dir_a / "qwen38.faf").string(), "qwen38.faf.pca_r1024.bin");
+        const std::string prim_m2 = faf::calibration_primary_path((dir_a / "qwen4.faf").string(), "qwen4.faf.pca_r1024.bin");
+        FAF_CHECK(prim_m1 != prim_m2, "flat dir models must not collide in primary calibration/");
         bool threw = false;
         try {
             (void)faf::select_writable_calibration_path(ro_cal.string(), "", "test");
