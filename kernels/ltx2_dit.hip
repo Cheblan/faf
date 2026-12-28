@@ -63,6 +63,13 @@ __global__ void __launch_bounds__(kThreads) k_mod_add2(const uint16_t *emb, cons
     }
 }
 
+__global__ void __launch_bounds__(kThreads) k_bcast_row(const uint16_t *in, uint16_t *out, int64_t n,
+                                                        int64_t total) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x)
+        out[i] = in[i % n];
+}
+
 __global__ void __launch_bounds__(kThreads) k_qkv_cat(const uint16_t *q, const uint16_t *k,
                                                      const uint16_t *v, uint16_t *out, int64_t rows,
                                                      int64_t d) {
@@ -347,6 +354,16 @@ void ltx2_mod_add2(const void *emb, const void *table, void *out, int64_t rows, 
     k_mod_add2<<<blocks, kThreads, 0, stream>>>((const uint16_t *)emb, (const uint16_t *)table, (uint16_t *)out,
                                                 cnt, d, n * d);
     STRIX_HIP_CHECK_LAUNCH("ltx2_mod_add2", act_name(act), " rows=", rows, " n=", n, " d=", d);
+}
+
+void ltx2_bcast_row(const void *in, void *out, int64_t rows, int64_t n, Act act, hipStream_t stream) {
+    STRIX_CHECK(in != nullptr && out != nullptr, "ltx2_bcast_row: null pointer");
+    STRIX_CHECK(rows >= 1 && n >= 1 && rows * n <= kMaxElems, "ltx2_bcast_row: rows=", rows, " n=", n);
+    STRIX_CHECK(act == Act::BF16, "ltx2_bcast_row: activation dtype must be BF16, got ", (int)act);
+    const int64_t total = rows * n;
+    const int64_t blocks = grid_for(total);
+    k_bcast_row<<<blocks, kThreads, 0, stream>>>((const uint16_t *)in, (uint16_t *)out, n, total);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_bcast_row", act_name(act), " rows=", rows, " n=", n);
 }
 
 void ltx2_qkv_cat(const void *q, const void *k, const void *v, void *out, int64_t rows, int64_t d, Act act,

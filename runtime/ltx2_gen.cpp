@@ -435,10 +435,21 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
     float *cos_cv = fp32(Tv * A / 2), *sin_cv = fp32(Tv * A / 2);
 
     // ---- host-side uploads: timesteps + rope
+    bool uni_v = true, uni_a = true;  // per-sample timestep? then every token's adaLN params are identical
     {
         std::vector<float> htv((size_t)Tv), hta((size_t)Ta);
         for (int64_t r = 0; r < Tv; ++r) htv[r] = in.vid_t[r];
         for (int64_t r = 0; r < Ta; ++r) hta[r] = in.aud_t[r];
+        for (int64_t r = 1; r < Tv; ++r)
+            if (htv[r] != htv[0]) {
+                uni_v = false;
+                break;
+            }
+        for (int64_t r = 1; r < Ta; ++r)
+            if (hta[r] != hta[0]) {
+                uni_a = false;
+                break;
+            }
         STRIX_HIP_CHECK(hipMemcpy(tv_f, htv.data(), (size_t)Tv * 4, hipMemcpyHostToDevice), "ltx2: upload vid_t");
         STRIX_HIP_CHECK(hipMemcpy(ta_f, hta.data(), (size_t)Ta * 4, hipMemcpyHostToDevice), "ltx2: upload aud_t");
         std::vector<uint16_t> hsin((size_t)std::max(Tv, Ta) * 256);
@@ -508,27 +519,36 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
 
     // ---- time embedders. sin_v half holds the video sinusoids, sin_a the audio ones.
     auto time_mlp = [&](const TimeEmbW &tw, const uint16_t *sin_in, int64_t rows, uint16_t *emb_out,
-                        uint16_t *temb_out, int64_t n_out) {
-        kernels::vision_linear_bias(sin_in, tw.l1, tw.l1b, e1, rows, tw.h1, 256, act_, stream);
-        kernels::act_silu(e1, rows * tw.h1, act_, stream);  // TimestepEmbedding act_fn="silu"
-        kernels::vision_linear_bias(e1, tw.l2, tw.l2b, e2, rows, tw.mid, tw.h1, act_, stream);
-        if (emb_out) STRIX_HIP_CHECK(hipMemcpy(emb_out, e2, (size_t)rows * tw.mid * 2, hipMemcpyDeviceToDevice),
-                                     "ltx2: save embedded_timestep");
-        kernels::act_silu(e2, rows * tw.mid, act_, stream);
-        kernels::vision_linear_bias(e2, tw.lin, tw.linb, temb_out, rows, n_out, tw.mid, act_, stream);
+                        uint16_t *temb_out, int64_t n_out, bool uni = false) {
+        // uni: the timestep is per-sample, so every token's adaLN params are identical - run the MLP on
+        // one row and replicate it (ltx2_bcast_row) instead of over all rows.
+        const int64_t r = uni ? 1 : rows;
+        kernels::vision_linear_bias(sin_in, tw.l1, tw.l1b, e1, r, tw.h1, 256, act_, stream);
+        kernels::act_silu(e1, r * tw.h1, act_, stream);  // TimestepEmbedding act_fn="silu"
+        kernels::vision_linear_bias(e1, tw.l2, tw.l2b, e2, r, tw.mid, tw.h1, act_, stream);
+        if (emb_out) {
+            if (uni)
+                kernels::ltx2_bcast_row(e2, emb_out, rows, tw.mid, act_, stream);  // [1,mid] -> [rows,mid]
+            else
+                STRIX_HIP_CHECK(hipMemcpy(emb_out, e2, (size_t)rows * tw.mid * 2, hipMemcpyDeviceToDevice),
+                                "ltx2: save embedded_timestep");
+        }
+        kernels::act_silu(e2, r * tw.mid, act_, stream);
+        kernels::vision_linear_bias(e2, tw.lin, tw.linb, temb_out, r, n_out, tw.mid, act_, stream);
+        if (uni) kernels::ltx2_bcast_row(temb_out, temb_out, rows, n_out, act_, stream);  // [1,n_out] -> [rows,n_out]
     };
     prof.tick("time_mlp", [&] {
-        time_mlp(temb_v_, sinb, Tv, emb_v, pv, 9 * V);
-        time_mlp(temb_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, emb_a, pa, 9 * A);
+        time_mlp(temb_v_, sinb, Tv, emb_v, pv, 9 * V, uni_v);
+        time_mlp(temb_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, emb_a, pa, 9 * A, uni_a);
         // prompt adaLN takes the sigma input (the pipeline passes sigma=timestep), one row
         time_mlp(temb_prompt_, sinb, 1, nullptr, ptp, 2 * V);
         time_mlp(temb_aprompt_, sinb + (size_t)std::max(Tv, Ta) * 256, 1, nullptr, ptpa, 2 * A);
         dump_dev("blk00_s_temb_prompt.bin", ptp, (size_t)2 * V);
         dump_dev("blk00_s_temb_prompt_a.bin", ptpa, (size_t)2 * A);
-        time_mlp(temb_ca_v_, sinb, Tv, nullptr, cav, 4 * V);
-        time_mlp(temb_ca_gate_v_, sinb, Tv, nullptr, cag, V);
-        time_mlp(temb_ca_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, nullptr, caa, 4 * A);
-        time_mlp(temb_ca_gate_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, nullptr, cag_a, A);
+        time_mlp(temb_ca_v_, sinb, Tv, nullptr, cav, 4 * V, uni_v);
+        time_mlp(temb_ca_gate_v_, sinb, Tv, nullptr, cag, V, uni_v);
+        time_mlp(temb_ca_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, nullptr, caa, 4 * A, uni_a);
+        time_mlp(temb_ca_gate_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, nullptr, cag_a, A, uni_a);
     });
 
     // ---- (the static cross-attn KV modulation is per-block: each block has its own prompt table)

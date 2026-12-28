@@ -37,6 +37,11 @@ void ltx2_mod_add(const void *temb, const void *table, void *out, int64_t rows, 
 void ltx2_mod_add2(const void *emb, const void *table, void *out, int64_t rows, int64_t n, int64_t d,
                    Act act, hipStream_t stream);
 
+// Uniform-adaLN fast path: replicate the single computed row in [n] over `rows` rows
+// (out[r*n+j] = in[j]); in may equal out. Used when the timestep is per-sample so a time_mlp output
+// is identical for every token (runtime/ltx2_gen) - one MLP row + a copy instead of rows MLP rows.
+void ltx2_bcast_row(const void *in, void *out, int64_t rows, int64_t n, Act act, hipStream_t stream);
+
 // Three-way row concat: out[r, 0:d]=q, [d:2d)=k, [2d:3d)=v (the fused-qkv layout vision_attn wants;
 // the hd=64 attention paths have no split kernel, so the three projections land in one buffer).
 void ltx2_qkv_cat(const void *q, const void *k, const void *v, void *out, int64_t rows, int64_t d,
