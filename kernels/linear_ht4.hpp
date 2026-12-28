@@ -102,7 +102,7 @@ void linear_ht4_from_rot(const uint16_t *x_rot_f16, const Ht4DeviceView &w, void
 constexpr int64_t kHt4StripElems = 12LL * 1024 * 1024;  // 24 MiB MALL-resident F16 strip
 inline int64_t ht4_strip_rows(const Ht4DeviceView &w, int64_t M, bool packed_in) {
     if (M < 512 || (w.N & 127) != 0 || (w.K & 127) != 0) return 0;
-    if (packed_in ? (M & 15) != 0 : w.K > 6144) return 0;
+    if (!packed_in && w.K > 6144) return 0;
     const int64_t max_ns = (kHt4StripElems / w.K) & ~int64_t(127);
     const int64_t min_ns = packed_in ? 512 : 1536;
     if (max_ns < min_ns) return 0;

@@ -388,14 +388,14 @@ __global__ void __launch_bounds__(kWmmaThreads)
             const int64_t p_rel = grow_rel / 16, rr = grow_rel & 15;
             const uint32_t tile_off = (uint32_t)((p_rel * KT + c) * kTileBytes);
             const uint8_t *tp = q_exp + tile_off;
-            // SLC (4) bypasses the 32 MiB MALL for one-shot expert weights while keeping x/h/scales hot in L2/MALL.
+            // DLC (4) bypasses the 32 MiB MALL for one-shot expert weights while keeping x/h/scales hot in L2/MALL.
             auto rs = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t *>(q_exp), short(0), int(0x7fffffffu),
                                                         0x31004000);
-            auto v0 = __builtin_amdgcn_raw_buffer_load_b128(rs, tile_off + (uint32_t)rr * 16u, 0u, 4 /* SLC */);
+            auto v0 = __builtin_amdgcn_raw_buffer_load_b128(rs, tile_off + (uint32_t)rr * 16u, 0u, 4 /* DLC */);
             cq = make_uint4(v0[0], v0[1], v0[2], v0[3]);
             if constexpr (BITS == 8) {
                 auto v1 = __builtin_amdgcn_raw_buffer_load_b128(
-                    rs, tile_off + (uint32_t)kTileBytes + (uint32_t)rr * 16u, 0u, 4 /* SLC */);
+                    rs, tile_off + (uint32_t)kTileBytes + (uint32_t)rr * 16u, 0u, 4 /* DLC */);
                 cq1 = make_uint4(v1[0], v1[1], v1[2], v1[3]);
             }
             if constexpr (BITS == 5) ch = *reinterpret_cast<const uint32_t *>(tp + 256 + rr * 4);
@@ -642,7 +642,7 @@ __global__ void __launch_bounds__(kWmmaThreads)
     const uint8_t *qg = q + pg * KT * kTB, *qu = q + pu * KT * kTB;
     const uint16_t *sg = scale + pg * n_groups * 16, *mg = minv + pg * n_groups * 16;
     const uint16_t *su = scale + pu * n_groups * 16, *mu = minv + pu * n_groups * 16;
-    // SLC (4) bypasses the 32 MiB MALL for one-shot single-pass buckets (<= 16 rows);
+    // DLC (4) bypasses the 32 MiB MALL for one-shot single-pass buckets (<= 16 rows);
     // hot multi-pass buckets (> 16 rows) keep weights & scales cached in L2/MALL across r_base passes.
     const bool cache_hot = (total_rows > 16);
     auto rsg = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t *>(qg), short(0), int(0x7fffffffu), 0x31004000);
