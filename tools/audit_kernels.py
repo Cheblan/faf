@@ -74,13 +74,15 @@ def audit_binary(bin_path, max_spills=None, same_fatbin_as=None):
             for k in kernels:
                 m_name = re.search(r"^(?:    )?\.name:[ \t]+([^\n]+)", k, flags=re.MULTILINE)
                 vgpr = re.search(r"\.vgpr_count:\s+(\d+)", k)
-                spill = re.search(r"\.vgpr_spill_count:\s+(\d+)", k)
+                vgpr_spills = re.search(r"\.vgpr_spill_count:\s+(\d+)", k)
+                sgpr_spills = re.search(r"\.sgpr_spill_count:\s+(\d+)", k)
                 priv = re.search(r"\.private_segment_fixed_size:\s+(\d+)", k)
-                if not (m_name and vgpr and priv):
+                if not (m_name and vgpr and vgpr_spills and sgpr_spills and priv):
                     sys.exit(f"FAIL: incomplete gfx1151 kernel metadata in bundle {i}")
                 name = m_name.group(1).strip()
                 v = int(vgpr.group(1))
-                s = int(spill.group(1)) if spill else "n/a"
+                vs = int(vgpr_spills.group(1))
+                ss = int(sgpr_spills.group(1))
                 p = int(priv.group(1))
                 total_kernels += 1
 
@@ -103,9 +105,9 @@ def audit_binary(bin_path, max_spills=None, same_fatbin_as=None):
                 st["count"] += 1
                 st["max_vgpr"] = max(st["max_vgpr"], v)
                 st["min_vgpr"] = min(st["min_vgpr"], v)
-                if p > 0:
+                if vs or ss or p:
                     st["spills"] += 1
-                    spilled_kernels.append((cat, name, v, s, p))
+                    spilled_kernels.append((cat, name, v, vs, ss, p))
 
         print(f"\n=== COMPREHENSIVE KERNEL AUDIT REPORT ({total_kernels} KERNELS) ===")
         header = f"{'Module / Family':<25} | {'Kernels':>7} | {'Spills':>6} | {'VGPR Range':>12}"
@@ -119,8 +121,8 @@ def audit_binary(bin_path, max_spills=None, same_fatbin_as=None):
         if not spilled_kernels:
             print("NONE! 100% Zero Spills across all compiled kernels!")
         else:
-            for cat, name, v, s, p in spilled_kernels:
-                print(f"[{cat}] VGPR: {v:>3} | Spill: {s:>2} | Private: {p:>3} B | {name[:75]}")
+            for cat, name, v, vs, ss, p in spilled_kernels:
+                print(f"[{cat}] VGPR: {v:>3} | VGPR spills: {vs} | SGPR spills: {ss} | Private: {p:>3} B | {name[:75]}")
 
         if max_spills is not None and len(spilled_kernels) > max_spills:
             print(f"\nFAIL: found {len(spilled_kernels)} spilled kernels (max allowed: {max_spills})")

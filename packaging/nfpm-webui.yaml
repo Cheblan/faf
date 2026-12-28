@@ -7,10 +7,19 @@ priority: "optional"
 maintainer: "Cheblan <lminener@gmail.com>"
 description: "Web UI control panel for FAF inference engine"
 homepage: "https://github.com/Cheblan/faf"
-license: "MIT"
+license: "AGPL-3.0"
 
 depends:
   - faf
+
+overrides:
+  deb:
+    depends:
+      - faf
+      - "libc6 (>= 2.38)"
+      - "libstdc++6 (>= 13.2)"
+      - libgcc-s1
+      - systemd
 
 contents:
   - src: build/stage/bin/faf-webui

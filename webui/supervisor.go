@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +40,18 @@ func (s *supervisorRuntime) missingMsg() string {
 	return fmt.Sprintf("supervisor socket not found at %s", s.socket)
 }
 func (s *supervisorRuntime) unavailableHint() string {
-	return "sudo systemctl enable --now faf-server || podman compose up -d"
+	if s.socket == "/run/faf/control.sock" {
+		switch detectDeployMode(s.kind(), fileExists, os.Getenv) {
+		case "systemd":
+			return "sudo systemctl start faf-server.service"
+		case "container":
+			if os.Getenv("container") == "docker" || (fileExists("/.dockerenv") && os.Getenv("container") == "") {
+				return "docker compose up -d faf"
+			}
+			return "podman compose up -d faf"
+		}
+	}
+	return s.missingHint()
 }
 func (s *supervisorRuntime) missingHint() string {
 	return "ensure faf-supervisor is running with --socket " + s.socket
