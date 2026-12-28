@@ -1282,22 +1282,23 @@ int main() {
                     "raw_completion must emit EOS logprobs even when text is empty");
 
         // Sub-case: user stop string ("END") stripped from text must not emit logprob for the stop token.
-        class StopStrBackend final : public faf::test_support::StubLmBackend {
+        class ScriptBackend final : public faf::test_support::StubLmBackend {
         public:
-            StopStrBackend(int32_t vocab, int32_t t0, int32_t t1) : vocab_(vocab), t0_(t0), t1_(t1) {}
+            ScriptBackend(int32_t vocab, std::vector<int32_t> ids) : vocab_(vocab), ids_(std::move(ids)) {}
             int64_t logits_row() const override { return vocab_; }
             std::vector<float> forward(const std::vector<int32_t> &, bool) override {
                 std::vector<float> l((size_t)vocab_, -10.0f);
-                l[(size_t)(step_++ == 0 ? t0_ : t1_)] = 5.0f;
+                l[(size_t)ids_.at(step_++)] = 5.0f;
                 return l;
             }
         private:
-            int32_t vocab_, t0_, t1_;
-            int step_ = 0;
+            int32_t vocab_;
+            std::vector<int32_t> ids_;
+            size_t step_ = 0;
         };
         const std::vector<int32_t> bang_ids = tok.encode("!");
         FAF_CHECK(bang_ids.size() == 1, "synthetic tokenizer '!' must be 1 token");
-        StopStrBackend sbe(tok.size(), ok_id, bang_ids[0]);
+        ScriptBackend sbe(tok.size(), {ok_id, bang_ids[0]});
         faf::Engine seng(sbe, tok, opts);
         faf::GenerationRequest sreq;
         sreq.prompt = {ok_id};
@@ -1328,6 +1329,39 @@ int main() {
         FAF_CHECK(s_text == tok.decode({ok_id}) && s_lps.size() == 1 && s_lps[0].id == ok_id,
                     "stop-string token must not emit logprob when stripped from text (got text='", s_text,
                     "', lps=", s_lps.size(), ")");
+        // A hidden token changes the penalty history exactly once, even though it has no reported score.
+        const int32_t close = tok.id_of("</think>");
+        ScriptBackend hbe(tok.size(), {ok_id, close, ok_id});
+        opts.literal_tags = opts.text_end_guard = false;
+        faf::Engine heng(hbe, tok, opts);
+        faf::GenerationRequest hreq;
+        hreq.prompt = {bang_ids[0]};
+        hreq.max_tokens = 3;
+        hreq.sampling.temperature = 0;
+        hreq.sampling.frequency_penalty = 1;
+        hreq.logprobs = true;
+        faf::Sampler ref(hreq.sampling, tok.size());
+        ref.observe(ok_id);
+        ref.observe(close);
+        auto row = faf::LogitRows::from_full(std::vector<float>(tok.size(), -10.f), tok.size());
+        row.full[ok_id] = 5.f;
+        const auto expected = ref.compute_logprob(row, 0, ok_id, 0);
+        auto hsink = std::make_shared<TestSink>();
+        heng.submit(std::move(hreq), hsink);
+        {
+            std::unique_lock<std::mutex> lk(hsink->mu);
+            FAF_CHECK(hsink->cv.wait_for(lk, std::chrono::seconds(5), [&] { return hsink->done; }),
+                      "reasoning completion timed out");
+            FAF_CHECK(hsink->res.error.empty() && hsink->res.reasoning_tokens == 2, "missing reasoning");
+            int scores = 0;
+            for (const auto &ev : hsink->evs)
+                for (const auto &lp : ev.logprobs) {
+                    FAF_CHECK(ev.kind == faf::OutputEvent::Kind::Content && lp.id == ok_id &&
+                                  lp.logprob == expected.logprob, "incorrect visible logprob");
+                    ++scores;
+                }
+            FAF_CHECK(scores == 1, "expected exactly one visible logprob");
+        }
         std::printf("%-28s ok\n", "EOS completion logprobs");
     }
     // cand_guard_covered: top_p nucleus floor skips negligible tails without weakening flat/top_p=1.0 rows.
@@ -1364,6 +1398,19 @@ int main() {
                   "borderline p0=0.9655 < p_guard=0.98 must use v[1] as floor");
         FAF_CHECK(cand_guard_covered(p_nuc, v_border.data(), id20.data(), kCands, 1000, 1.0f, 6.5f),
                   "borderline p0=0.9655 covered when v[1]-cutoff > margin");
+        // Non-finite u_miss (+inf / NaN) must fail closed, never disable the guard.
+        FAF_CHECK(!cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000,
+                                      std::numeric_limits<float>::infinity(), 0.0f),
+                  "+inf u_miss must fail closed");
+        FAF_CHECK(!cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000,
+                                      std::numeric_limits<float>::quiet_NaN(), 0.0f),
+                  "NaN u_miss must fail closed");
+        // may_ban filtering: banning top0 (id=10) exposes runner-up v[1]=18, which fails against u_miss=19.
+        const std::vector<int32_t> ban_top0 = {10};
+        FAF_CHECK(cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000, 19.0f, 0.0f),
+                  "without may_ban, top0=28 > 19 passes");
+        FAF_CHECK(!cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000, 19.0f, 0.0f, &ban_top0),
+                  "with may_ban={10}, runner-up v[1]=18 <= 19 must fail");
         std::printf("%-28s ok\n", "cand_guard_covered top_p");
     }
     // shortlist_covers with exact may_ban list (Mistral 5 top_k=0, min_p=0.005 fast path).

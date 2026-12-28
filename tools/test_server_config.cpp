@@ -295,6 +295,12 @@ void test_literal_tags_auto() {
                     dep.setting("literal-tags").value, "'");
         FAF_CHECK(dep.integer("chunk") == 8192, f, " must ship chunk = 8192, got ", dep.integer("chunk"));
     }
+    {
+        ServerSettings m5(faf_server_options("/tmp/models"));
+        m5.load_file(std::string(FAF_SOURCE_DIR) + "/deploy/faf-server.mistral5-nano.conf");
+        FAF_CHECK(m5.integer("chunk") == 16384, "faf-server.mistral5-nano.conf must ship chunk = 16384, got ",
+                  m5.integer("chunk"));
+    }
 #endif
     std::printf("  [PASS] test_literal_tags_auto\n");
 }

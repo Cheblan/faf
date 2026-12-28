@@ -1,0 +1,140 @@
+{
+  "name": "faf-calib-1m-v3.1",
+  "license_policy": "AGPL-3.0 compatible only (Apache-2.0, MIT, CC-BY-4.0, ODC-By-1.0)",
+  "calib": {
+    "file": "calib_1m_v31.jsonl",
+    "records": 2827,
+    "bytes": 9769578,
+    "sha256": "9aa8e69cebdbfe587017ff60e23f361f822725308954960c0a930708b5b00a6a",
+    "domains": {
+      "agentic_multiturn_tools": 209,
+      "code_instruct": 972,
+      "math_stem_think": 93,
+      "en_prose": 275,
+      "russian": 320,
+      "multilingual": 455,
+      "dialogue": 239,
+      "raw_structured": 254,
+      "chinese": 6,
+      "russian_doc": 4
+    },
+    "licenses": {
+      "CC-BY-4.0": 196,
+      "Apache-2.0": 1396,
+      "ODC-By-1.0": 1208,
+      "MIT": 27
+    },
+    "sources": {
+      "nvidia/Nemotron-Post-Training-Dataset-v1:tool_calling": 54,
+      "NousResearch/hermes-function-calling-v1:func_calling": 56,
+      "interstellarninja/hermes_reasoning_tool_use": 99,
+      "bigcode/self-oss-instruct-sc2-exec-filter-50k": 972,
+      "open-r1/OpenR1-Math-220k": 44,
+      "nvidia/Nemotron-Post-Training-Dataset-v1:stem": 49,
+      "HuggingFaceFW/finepdfs-edu:eng_Latn": 44,
+      "HuggingFaceTB/cosmopedia:stanford": 49,
+      "HuggingFaceTB/cosmopedia:openstax": 54,
+      "HuggingFaceTB/cosmopedia:web_samples_v2": 54,
+      "HuggingFaceFW/fineweb-edu": 74,
+      "Vikhrmodels/GrandMaster-PRO-MAX": 320,
+      "CohereLabs/aya_dataset:fra": 29,
+      "CohereLabs/aya_dataset:arb": 38,
+      "CohereLabs/aya_dataset:ita": 12,
+      "CohereLabs/aya_dataset:spa": 46,
+      "CohereLabs/aya_dataset:por": 82,
+      "CohereLabs/aya_dataset:vie": 13,
+      "CohereLabs/aya_dataset:nld": 34,
+      "CohereLabs/aya_dataset:tur": 67,
+      "CohereLabs/aya_dataset:zho": 23,
+      "CohereLabs/aya_dataset:ukr": 13,
+      "CohereLabs/aya_dataset:deu": 6,
+      "CohereLabs/aya_dataset:pol": 30,
+      "CohereLabs/aya_dataset:jpn": 25,
+      "CohereLabs/aya_dataset:hin": 18,
+      "CohereLabs/aya_dataset:kor": 5,
+      "OpenAssistant/oasst_top1_2023-08-25": 119,
+      "nvidia/HelpSteer2": 93,
+      "HuggingFaceH4/ultrachat_200k": 27,
+      "HuggingFaceTB/cosmopedia:khanacademy": 79,
+      "HuggingFaceTB/cosmopedia:auto_math_text": 81,
+      "allenai/c4": 94,
+      "HuggingFaceFW/finepdfs-edu:cmn_Hani": 6,
+      "HuggingFaceFW/finepdfs-edu:rus_Cyrl": 4,
+      "HuggingFaceFW/finepdfs-edu:deu_Latn": 3,
+      "HuggingFaceFW/finepdfs-edu:fra_Latn": 4,
+      "HuggingFaceFW/finepdfs-edu:jpn_Jpan": 2,
+      "HuggingFaceFW/finepdfs-edu:spa_Latn": 3,
+      "HuggingFaceFW/finepdfs-edu:kor_Hang": 2
+    },
+    "aya_lang_chars": {
+      "fra": 12785,
+      "arb": 27991,
+      "ita": 5610,
+      "spa": 27966,
+      "por": 27981,
+      "vie": 27986,
+      "nld": 19381,
+      "tur": 27958,
+      "zho": 5481,
+      "ukr": 10037,
+      "deu": 3838,
+      "pol": 12484,
+      "jpn": 12441,
+      "hin": 13220,
+      "kor": 2898
+    },
+    "v31_finepdfs_added": {
+      "cmn_Hani": {
+        "domain": "chinese",
+        "recs": 6,
+        "tok": 44353,
+        "whole_4k": 8
+      },
+      "rus_Cyrl": {
+        "domain": "russian_doc",
+        "recs": 4,
+        "tok": 24701,
+        "whole_4k": 5
+      },
+      "deu_Latn": {
+        "domain": "multilingual",
+        "recs": 3,
+        "tok": 18575,
+        "whole_4k": 3
+      },
+      "fra_Latn": {
+        "domain": "multilingual",
+        "recs": 4,
+        "tok": 26832,
+        "whole_4k": 5
+      },
+      "jpn_Jpan": {
+        "domain": "multilingual",
+        "recs": 2,
+        "tok": 21860,
+        "whole_4k": 5
+      },
+      "spa_Latn": {
+        "domain": "multilingual",
+        "recs": 3,
+        "tok": 21493,
+        "whole_4k": 4
+      },
+      "kor_Hang": {
+        "domain": "multilingual",
+        "recs": 2,
+        "tok": 19647,
+        "whole_4k": 4
+      }
+    }
+  },
+  "ood": {
+    "file": "ood_v3.jsonl",
+    "gz_file": "ood_v3.jsonl.gz",
+    "records": 113,
+    "bytes": 334023,
+    "gz_bytes": 85621,
+    "sha256": "397fc4bd91cc4b60eb1df3e42ece005c138abb3f3bc683ad7b0a1e470aed31e1",
+    "overlap_50char_vs_calib": 0
+  }
+}

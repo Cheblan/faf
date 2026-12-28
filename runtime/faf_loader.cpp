@@ -147,6 +147,25 @@ kernels::Ht4DeviceView FafDevice::ht4(const std::string &name, const std::vector
             static_cast<const float *>(ptr(t, FafRole::Sv)), shape[0], shape[1]};
 }
 
+kernels::Ht3ExpertsView FafDevice::ht3_experts(const std::string &name, const std::vector<int64_t> &shape,
+                                               int64_t experts) const {
+    const FafTensor &t = tensor(name, FafEncoding::HT3, shape);
+    FAF_CHECK(t.experts == experts && experts > 0 && (shape[0] % experts) == 0, "FafDevice: '", name,
+              "' experts=", t.experts, ", expected ", experts);
+    // Check host-mapped Su rows to detect uniform shared su[K] across all E experts (enables 1 FWHT/token on W1).
+    bool su_per_expert = false;
+    const auto *su_host = static_cast<const uint8_t *>(file_->data(t, FafRole::Su));
+    const size_t row_bytes = static_cast<size_t>(shape[1]) * sizeof(float);
+    for (int64_t e = 1; e < experts; ++e) {
+        if (std::memcmp(su_host, su_host + static_cast<size_t>(e) * row_bytes, row_bytes) != 0) {
+            su_per_expert = true;
+            break;
+        }
+    }
+    return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)), static_cast<const float *>(ptr(t, FafRole::Su)),
+            static_cast<const float *>(ptr(t, FafRole::Sv)), experts, shape[0] / experts, shape[1], su_per_expert};
+}
+
 Mxfp4DeviceView FafDevice::mxfp4(const std::string &name, const std::vector<int64_t> &shape) const {
     const FafTensor &t = tensor(name, FafEncoding::MXFP4, shape);
     return {static_cast<const uint8_t *>(ptr(t, FafRole::Q)),

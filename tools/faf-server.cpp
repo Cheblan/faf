@@ -1079,7 +1079,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.api_key = settings.text("api-key");
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
-    const int64_t chunk = settings.integer("chunk");
+    const int64_t chunk = (settings.setting("chunk").source == "default") ? 16384 : settings.integer("chunk");
     const int64_t chunk_shared = settings.integer("chunk-shared");
     const int64_t total_slots = settings.integer("total-slots");
     if (total_capacity > 0) {
@@ -1190,9 +1190,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
     const bool kv_q8 = (kv_format == KvFormat::Q8);
     const kernels::AttnPrecision attn_prec = parse_attention_precision(settings.text("attention-precision"));
-    const kernels::GdpPrecision gdp_prec = parse_gdp_precision(settings.text("gdp-precision"));
     Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
-    backend.set_precision(attn_prec, gdp_prec);
+    backend.set_precision(attn_prec);
     backend.set_draft_vocab_filter(filter_spec.canonical);
     if (ablit_spec) {
         backend.set_ablit(*ablit_spec);
@@ -1451,7 +1450,10 @@ int run(int argc, char **argv) {
     for (const ConfigOption &o : settings.options()) {
         if (!o.alias_for.empty()) continue;  // the canonical option carries the value
         const ConfigSetting &s = settings.setting(o.name);
-        const bool overridden = s.source != "default" && s.value != o.default_value;
+        // Always log arch-overridden options (chat-template, model-id) when explicitly set, even if equal to the
+        // static schema default (qwen4moe and mistral5 substitute different defaults when source == "default").
+        const bool arch_default = (o.name == "chat-template" || o.name == "model-id");
+        const bool overridden = s.source != "default" && (arch_default || s.value != o.default_value);
         const bool masked = config_option_secret(o.name) && s.value != "off";
         if (overridden || log_enabled(LogLevel::Debug))
             slog(overridden ? LogLevel::Info : LogLevel::Debug, "startup: config %s = %s (%s)", o.name.c_str(),

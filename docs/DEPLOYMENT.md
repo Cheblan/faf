@@ -33,7 +33,7 @@ For inference and scanning, grant both services read access without changing own
 sudo setfacl -R -m u:faf:rX,u:faf-webui:rX /path/to/models
 ```
 
-Small per-model sidecar caches (`draft2s_pca_r512.bin` / `<weights>.pca_r512.bin`, ~3 MiB, and `mtp_calib_cache.json`) are read from next to `weights.faf` if present. When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only.
+Small per-model sidecar caches (`draft2s_pca_r1024.bin` / `<weights>.pca_r1024.bin`, ~6 MiB, and `mtp_calib_cache.json`) are read from next to `weights.faf` if present. When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only.
 
 ## 3. Disk `prompt-cache` options
 

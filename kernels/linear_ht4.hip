@@ -5,6 +5,7 @@
 #include "kernels/fwht.hpp"
 #include "kernels/fwht_device.hpp"
 #include "kernels/ht4_device.hpp"
+#include "kernels/math_utils.hpp"
 #include "kernels/wmma.hpp"
 #include "kernels/wmma_gemm.hpp"
 
@@ -646,7 +647,7 @@ ht4_pack_f16_kernel(const uint16_t *__restrict__ x, uint16_t *__restrict__ xp,
 
 template <typename OutT, bool FusedClampedRelu2Rot, bool Bf16Act, int SW_MODE, int SW_COLS, bool FullM,
           bool PackOut = false>
-__global__ void __launch_bounds__(128, 1)
+__global__ void __launch_bounds__(128, 2)
 linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__restrict__ wb,
                            const float *__restrict__ sv, OutT *__restrict__ y_out,
                            int64_t M, int64_t R_pad, int64_t N_full, int64_t n0_strip, int64_t Ns, int64_t K,
@@ -679,29 +680,14 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
     if (bm_base >= M) return;
 
     wmma_f32x8 acc[4][4] = {};
-    if (FullM || m0 + 64 <= R_pad) {
+    if (m0 < R_pad) {
 #if defined(__gfx1151__)
+        const int live_r = FullM ? 4 : (int)(((R_pad - m0) >> 4) < 4 ? ((R_pad - m0) >> 4) : 4);
         wmma_f16_4x4_packed_kloop_3bank(
             xp + (m0 + (lane & 15)) * 16, wb + (n_tile_w * 16 + (lane & 15)) * 16,
-            (uint64_t)R_pad * 32, (uint64_t)ns_tiles * 512, K16, acc);
+            (uint64_t)R_pad * 32, (uint64_t)ns_tiles * 512, K16, acc, live_r);
 #else
-        for (int64_t k = 0; k < K16; ++k) {
-            wmma_f16x16 af[4], bf[4];
-            const uint16_t *ap = xp + (k * R_pad + m0) * 16;
-            const uint16_t *bp = wb + (k * ns_tiles + n_tile_w) * 256;
-#pragma unroll
-            for (int r = 0; r < 4; ++r) af[r] = wmma_load_rows_a16_f16(ap + r * 256, 16);
-#pragma unroll
-            for (int c = 0; c < 4; ++c) bf[c] = wmma_load_rows_a16_f16(bp + c * 256, 16);
-#pragma unroll
-            for (int r = 0; r < 4; ++r)
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-                    acc[r][c] = wmma_f16(af[r], bf[c], acc[r][c]);
-        }
-#endif
-    } else if (m0 < R_pad) {
-        const int live_r = (int)((R_pad - m0) >> 4);
+        const int live_r = FullM ? 4 : (int)(((R_pad - m0) >> 4) < 4 ? ((R_pad - m0) >> 4) : 4);
         for (int64_t k = 0; k < K16; ++k) {
             wmma_f16x16 af[4], bf[4];
             const uint16_t *ap = xp + (k * R_pad + m0) * 16;
@@ -720,35 +706,40 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
                     acc[r][c] = wmma_f16(af[r], bf[c], acc[r][c]);
             }
         }
+#endif
     }
 
-    constexpr int kFwLd = 132;
-    __shared__ __attribute__((aligned(16))) float fw[16 * kFwLd];
+    // 16,384 B exact (4 WG/WGP = 2 WG/CU): 4 iterations, 7 barriers, all 4 waves active, XOR 0-conflict writes.
+    __shared__ __attribute__((aligned(16))) float fw[32 * 128];
     const int64_t bn_base = n0_strip + bx * 128;
     const int64_t fw_col0 = bn_base + (int64_t)lane * 4;
     const int col_in_tile = lane & 15;
+    const int r_grp = wave >> 1;   // 0 handles wm=0 rows [0..63], 1 handles wm=1 rows [64..127]
+    const int w_half = wave & 1;
     if constexpr (FusedClampedRelu2Rot) {
-        // Load sv4/dsu4 once after the K loop (not live across WMMA), unroll cm so acc[cm&3] stays in VGPRs (0 Private).
         const float4 sv4 = sv ? *reinterpret_cast<const float4 *>(sv + fw_col0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         const float4 dsu4 = down_su ? *reinterpret_cast<const float4 *>(down_su + fw_col0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const float inv_cs = 1.0f / clamp_scale;
 #pragma unroll
-        for (int cm = 0; cm < 8; ++cm) {
-            if (bm_base + cm * 16 >= M) break;
-            if (wm == (cm >> 2)) {
+        for (int it = 0; it < 4; ++it) {
+            if (bm_base + it * 16 >= M) break;
 #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    const int lc = wn * 64 + c * 16 + col_in_tile;
+            for (int c = 0; c < 4; ++c) {
+                const int lc = wn * 64 + c * 16 + col_in_tile;
 #pragma unroll
-                    for (int v = 0; v < 8; ++v) fw[wmma_c_row(v) * kFwLd + lc] = acc[cm & 3][c][v];
+                for (int v = 0; v < 8; ++v) {
+                    const int cr = wmma_c_row(v);
+                    fw[(wm * 16 + cr) * 128 + (lc ^ ((cr & 1) << 4))] = acc[it][c][v];
                 }
             }
             lds_barrier();
 #pragma unroll 1
-            for (int sr = 0; sr < 4; ++sr) {
-                const int lr = wave * 4 + sr;
-                const int64_t row = bm_base + cm * 16 + lr;
+            for (int sr = 0; sr < 8; ++sr) {
+                const int cr = w_half * 8 + sr;
+                const int lr = r_grp * 16 + cr;
+                const int64_t row = bm_base + r_grp * 64 + it * 16 + cr;
                 if (row < M) {
-                    const float4 raw = *reinterpret_cast<const float4 *>(fw + lr * kFwLd + lane * 4);
+                    const float4 raw = *reinterpret_cast<const float4 *>(fw + lr * 128 + ((lane * 4) ^ ((cr & 1) << 4)));
                     float v0 = raw.x, v1 = raw.y, v2 = raw.z, v3 = raw.w;
                     fwht128_wave(v0, v1, v2, v3, lane);
                     v0 *= kInvSqrt128 * sv4.x;
@@ -758,6 +749,11 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
                     auto act_fn = [&](float x) {
                         x = ht4_as_stored<Bf16Act>(x);
                         if (x <= 0.0f) return 0.0f;
+                        if constexpr (Bf16Act) {
+                            bool ne = false;
+                            const uint16_t bv = clamped_relu2_bf16_fast_ex(x, clamp_scale, inv_cs, ne);
+                            if (__builtin_expect(!ne, 1)) return bf16_bits_to_f32(bv);
+                        }
                         const float c = clamp_scale * tanhf(x / clamp_scale);
                         const float r = fmaxf(0.0f, c);
                         return ht4_as_stored<Bf16Act>(r * r);
@@ -780,31 +776,38 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
                     } else {
                         *reinterpret_cast<uint2 *>(y_out + row * N_full + fw_col0) = out;
                     }
+                } else if constexpr (PackOut) {
+                    if (row < R_pad) {
+                        const int64_t kb = fw_col0 >> 4;
+                        *reinterpret_cast<uint2 *>(y_out + (kb * R_pad + row) * 16 + (fw_col0 & 15)) = make_uint2(0u, 0u);
+                    }
                 }
             }
-            if (cm + 1 < 8) lds_barrier();
+            if (it + 1 < 4) lds_barrier();
         }
         return;
     }
     const float4 sv4 = sv ? *reinterpret_cast<const float4 *>(sv + fw_col0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
 #pragma unroll
-    for (int cm = 0; cm < 8; ++cm) {
-        if (bm_base + cm * 16 >= M) break;
-        if (wm == (cm >> 2)) {
+    for (int it = 0; it < 4; ++it) {
+        if (bm_base + it * 16 >= M) break;
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const int lc = wn * 64 + c * 16 + col_in_tile;
+        for (int c = 0; c < 4; ++c) {
+            const int lc = wn * 64 + c * 16 + col_in_tile;
 #pragma unroll
-                for (int v = 0; v < 8; ++v) fw[wmma_c_row(v) * kFwLd + lc] = acc[cm & 3][c][v];
+            for (int v = 0; v < 8; ++v) {
+                const int cr = wmma_c_row(v);
+                fw[(wm * 16 + cr) * 128 + (lc ^ ((cr & 1) << 4))] = acc[it][c][v];
             }
         }
         lds_barrier();
-#pragma unroll
-        for (int sr = 0; sr < 4; ++sr) {
-            const int lr = wave * 4 + sr;
-            const int64_t row = bm_base + cm * 16 + lr;
+#pragma unroll 1
+        for (int sr = 0; sr < 8; ++sr) {
+            const int cr = w_half * 8 + sr;
+            const int lr = r_grp * 16 + cr;
+            const int64_t row = bm_base + r_grp * 64 + it * 16 + cr;
             if (row < M) {
-                const float4 raw = *reinterpret_cast<const float4 *>(fw + lr * kFwLd + lane * 4);
+                const float4 raw = *reinterpret_cast<const float4 *>(fw + lr * 128 + ((lane * 4) ^ ((cr & 1) << 4)));
                 float v0 = raw.x, v1 = raw.y, v2 = raw.z, v3 = raw.w;
                 fwht128_wave(v0, v1, v2, v3, lane);
                 v0 *= kInvSqrt128 * sv4.x;
@@ -822,7 +825,7 @@ linear_ht4_half_4x4_kernel(const uint16_t *__restrict__ xp, const uint16_t *__re
                 }
             }
         }
-        if (cm + 1 < 8) lds_barrier();
+        if (it + 1 < 4) lds_barrier();
     }
 }
 
@@ -831,9 +834,6 @@ bool try_launch_ht4_strip_expand_4x4(const uint16_t *x_rot_f16, const Ht4DeviceV
                                      Ht4Scratch *sc, hipStream_t stream,
                                      const float *down_su = nullptr, float clamp_scale = 0.0f,
                                      bool skip_pack = false) {
-    if constexpr (PackOut) {
-        if ((M & 15) != 0) return false;
-    }
     const int64_t strip_n = ht4_strip_rows(w, M, skip_pack);
     if (!sc || strip_n == 0) return false;
     const int64_t R_pad = (M + 15) & ~int64_t(15);
@@ -850,7 +850,7 @@ bool try_launch_ht4_strip_expand_4x4(const uint16_t *x_rot_f16, const Ht4DeviceV
     }
     const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
     const bool full_m = (M % 128 == 0);
-    const int sw_mode = (w.N <= 4096 && w.K >= 8192) ? 2 : ((strip_n / 128 <= 32) ? 0 : 1);
+    const int sw_mode = (w.N > 12288) ? 2 : ((strip_n / 128 <= 32) ? 0 : 1);
 
     for (int64_t n0 = 0; n0 < w.N; n0 += strip_n) {
         const int64_t ns = (n0 + strip_n <= w.N) ? strip_n : (w.N - n0);
@@ -860,7 +860,7 @@ bool try_launch_ht4_strip_expand_4x4(const uint16_t *x_rot_f16, const Ht4DeviceV
         const dim3 grid((unsigned)(ns / 128), (unsigned)m_blks);
         if (full_m) {
             if (sw_mode == 2)
-                linear_ht4_half_4x4_kernel<OutT, FusedClampedRelu2Rot, Bf16Act, 2, 16, true, PackOut><<<grid, 128, 0, stream>>>(
+                linear_ht4_half_4x4_kernel<OutT, FusedClampedRelu2Rot, Bf16Act, 2, 8, true, PackOut><<<grid, 128, 0, stream>>>(
                     xp_use, sc->w_exp_f16, w.sv, y_out, M, R_pad, w.N, n0, ns, w.K, down_su, clamp_scale);
             else if (sw_mode == 1)
                 linear_ht4_half_4x4_kernel<OutT, FusedClampedRelu2Rot, Bf16Act, 1, 32, true, PackOut><<<grid, 128, 0, stream>>>(
@@ -870,7 +870,7 @@ bool try_launch_ht4_strip_expand_4x4(const uint16_t *x_rot_f16, const Ht4DeviceV
                     xp_use, sc->w_exp_f16, w.sv, y_out, M, R_pad, w.N, n0, ns, w.K, down_su, clamp_scale);
         } else {
             if (sw_mode == 2)
-                linear_ht4_half_4x4_kernel<OutT, FusedClampedRelu2Rot, Bf16Act, 2, 16, false, PackOut><<<grid, 128, 0, stream>>>(
+                linear_ht4_half_4x4_kernel<OutT, FusedClampedRelu2Rot, Bf16Act, 2, 8, false, PackOut><<<grid, 128, 0, stream>>>(
                     xp_use, sc->w_exp_f16, w.sv, y_out, M, R_pad, w.N, n0, ns, w.K, down_su, clamp_scale);
             else if (sw_mode == 1)
                 linear_ht4_half_4x4_kernel<OutT, FusedClampedRelu2Rot, Bf16Act, 1, 32, false, PackOut><<<grid, 128, 0, stream>>>(

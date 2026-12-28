@@ -89,13 +89,13 @@ bool Mistral5Backend::shortlist_rows(const SamplingParams &p, int64_t at, int64_
         const int64_t n = std::min<int64_t>(c.sl_cnt[static_cast<size_t>(src)], cap);
         std::copy_n(c.sl_v.begin() + src * cap, n, out.cand_v.begin() + r * cap);
         std::copy_n(c.sl_id.begin() + src * cap, n, out.cand_id.begin() + r * cap);
-        float preview_cutoff = -1e30f;
-        if (static_cast<size_t>(src) < c.sl_thr24.size())
+        float preview_cutoff = std::numeric_limits<float>::infinity();
+        float preview_margin = 0.0f;
+        if (c.sl_has_guard && static_cast<size_t>(src) < c.sl_thr24.size() &&
+            static_cast<size_t>(src) < c.sl_x_perp.size()) {
             preview_cutoff = decode_thr24(c.sl_thr24[static_cast<size_t>(src)]);
-        const float preview_margin =
-            (c.sl_has_guard && static_cast<size_t>(src) < c.sl_x_perp.size())
-                ? (c.sl_guard_m0 + c.sl_guard_kappa * c.sl_x_perp[static_cast<size_t>(src)])
-                : 2.0f;
+            preview_margin = c.sl_guard_m0 + c.sl_guard_kappa * c.sl_x_perp[static_cast<size_t>(src)];
+        }
         gs.rows_checked.fetch_add(1, std::memory_order_relaxed);
         const bool ok =
             (c.nan[static_cast<size_t>(src)] == 0) &&
@@ -169,6 +169,58 @@ void shortlist_audit(const LogitRows &sl, const std::vector<float> &full, int64_
                      (long long)seen, (long long)rows_missed.load(), (long long)tokens_missed.load());
 }
 
+void cand_audit_m5(const LogitRows &l, const std::vector<float> &full, int64_t at, int64_t vocab,
+                   const SamplingParams &p, int64_t n_valid, const std::vector<int32_t> *may_ban) {
+    static std::atomic<int64_t> rows_seen{0}, rows_missed{0}, argmax_miss{0}, support_miss{0};
+    bool any_miss = false;
+    for (int64_t r = 0; r < l.rows; ++r) {
+        if (!l.row_uncovered.empty() && l.row_uncovered[static_cast<size_t>(r)]) continue;
+        const float *x = full.data() + (at + r) * vocab;
+        std::vector<int32_t> ord(static_cast<size_t>(n_valid));
+        for (int64_t i = 0; i < n_valid; ++i) ord[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+        const auto banned = [&](int32_t id) {
+            return may_ban && !may_ban->empty() && std::binary_search(may_ban->begin(), may_ban->end(), id);
+        };
+        std::vector<int32_t> unb;
+        unb.reserve(static_cast<size_t>(n_valid));
+        for (int64_t i = 0; i < n_valid; ++i) {
+            if (!banned(static_cast<int32_t>(i))) unb.push_back(static_cast<int32_t>(i));
+        }
+        const int64_t k = (p.temperature <= 0.0 || p.top_k == 1)
+                              ? 1
+                              : std::min<int64_t>(p.top_k > 0 ? p.top_k : l.cands, static_cast<int64_t>(unb.size()));
+        if (k < 1) continue;
+        std::partial_sort(unb.begin(), unb.begin() + k, unb.end(),
+                          [&](int32_t a, int32_t b) { return x[a] != x[b] ? x[a] > x[b] : a < b; });
+        std::vector<int32_t> have;
+        have.reserve(static_cast<size_t>(l.cands));
+        for (int64_t i = 0; i < l.cands; ++i) {
+            const int32_t id = l.cand_id[static_cast<size_t>(r * l.cands + i)];
+            if (id >= 0 && id < n_valid && !banned(id)) have.push_back(id);
+        }
+        std::sort(have.begin(), have.end());
+        int64_t am = 0, sm = 0;
+        if (!have.empty() && !std::binary_search(have.begin(), have.end(), unb[0])) am = 1;
+        for (int64_t i = 0; i < k; ++i) {
+            if (p.min_p > 0.0 && (double)x[unb[static_cast<size_t>(i)]] < (double)x[unb[0]] + p.temperature * std::log(p.min_p))
+                break;
+            if (!std::binary_search(have.begin(), have.end(), unb[static_cast<size_t>(i)])) ++sm;
+        }
+        ++rows_seen;
+        if (am || sm) {
+            ++rows_missed;
+            argmax_miss += am;
+            support_miss += sm;
+            any_miss = true;
+        }
+    }
+    const int64_t seen = rows_seen.load();
+    if (any_miss || seen % 512 < l.rows)
+        std::fprintf(stderr, "[cand-audit m5] rows %lld, missed_rows %lld, argmax_miss %lld, support_miss %lld\n",
+                     (long long)seen, (long long)rows_missed.load(),
+                     (long long)argmax_miss.load(), (long long)support_miss.load());
+}
+
 }  // namespace
 
 LogitRows Mistral5Backend::shortlist_or_full(const LogitMasks &masks, int64_t at, int64_t rows, int64_t n_valid,
@@ -240,19 +292,27 @@ LogitRows Mistral5Backend::candidate_rows(int64_t rows, int64_t at, int64_t n_va
         bool any_bad = false;
         for (int64_t r = 0; r < rows; ++r) {
             const int64_t src = at + r;
-            const float thr =
-                (static_cast<size_t>(src) < c.sl_thr24.size()) ? decode_thr24(c.sl_thr24[static_cast<size_t>(src)]) : -1e30f;
-            const float xp = (static_cast<size_t>(src) < c.sl_x_perp.size()) ? c.sl_x_perp[static_cast<size_t>(src)] : 0.0f;
-            const float margin = c.sl_guard_m0 + c.sl_guard_kappa * xp;
+            float thr = std::numeric_limits<float>::infinity();
+            float margin = 0.0f;
+            if (static_cast<size_t>(src) < c.sl_thr24.size() && static_cast<size_t>(src) < c.sl_x_perp.size()) {
+                thr = decode_thr24(c.sl_thr24[static_cast<size_t>(src)]);
+                margin = c.sl_guard_m0 + c.sl_guard_kappa * c.sl_x_perp[static_cast<size_t>(src)];
+            }
             gs.rows_checked.fetch_add(1, std::memory_order_relaxed);
             const bool ok = (l.nan[static_cast<size_t>(r)] == 0) &&
                             cand_guard_covered(*masks->cand_guard, l.cand_v.data() + r * K, l.cand_id.data() + r * K,
-                                               K, n_valid > 0 ? n_valid : l.row, thr, margin);
+                                               K, n_valid > 0 ? n_valid : l.row, thr, margin,
+                                               masks->shortlist_may_ban.get());
             if (!ok) {
                 gs.rows_uncovered.fetch_add(1, std::memory_order_relaxed);
                 l.row_uncovered[static_cast<size_t>(r)] = 1;
                 any_bad = true;
             }
+        }
+        if (shortlist_audit_on()) {
+            const std::vector<float> full = session_->last_full_logits_slice(at, rows);
+            cand_audit_m5(l, full, 0, l.row, *masks->cand_guard, n_valid > 0 ? n_valid : l.row,
+                          masks->shortlist_may_ban.get());
         }
         if (any_bad) {
             if (rows == 1) {
@@ -593,9 +653,9 @@ std::string Mistral5Backend::state_fingerprint() const {
     const uint64_t wh = faf_hash64(sig.data(), sig.size());
     const auto &meta = f.meta();
     const std::string pack = meta.count("pack") ? meta.at("pack") : "near-native";
-    // Precision: another setting builds another state. The defaults are named too: entries from before this tag carry
-    // none and may hold any precision.
-    const std::string prec = describe_precision(session_->attention_precision(), session_->gdp_precision());
+    // Precision: another setting builds another state. Both the exact GDP mode and attention precision are named so
+    // entries from before the rename (or from removed half-u/half GDP modes) are never misread.
+    const std::string prec = std::string("gdp=exact ") + describe_precision(session_->attention_precision());
     char buf[224];
     const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s%s %s%s", pack.c_str(),
                                 static_cast<unsigned long long>(wh), kernels::act_name(model_.act()),
@@ -651,4 +711,4 @@ float Mistral5Backend::mtp_verify_extra_ms(int64_t pos, int64_t rows) const {
                        static_cast<float>(rows) * (0.015f + (static_cast<float>(pos) * 1.1f) / kIdxBwBytesPerMs));
 }
 
-}  // namespace faf
+}  // namespace

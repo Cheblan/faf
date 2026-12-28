@@ -1477,7 +1477,7 @@ void Engine::run(Job &job, Slot &sl) {
         const auto shortlist_spec = shortlist ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
         const std::shared_ptr<const std::vector<int32_t>> shortlist_may_ban =
             [&]() -> std::shared_ptr<const std::vector<int32_t>> {
-            if (!shortlist) return nullptr;
+            if (!shortlist && !top_cands) return nullptr;
             auto v = std::make_shared<std::vector<int32_t>>();
             if (options_.think_end_guard || options_.text_end_guard) {
                 if (im_end_ >= 0) v->push_back(im_end_);
@@ -1830,13 +1830,17 @@ void Engine::run(Job &job, Slot &sl) {
         };
         std::vector<OutputEvent> events;
         const auto feed_with_logprob = [&](int32_t tok_id, const LogitRows &lr, int64_t row_idx) -> bool {
-            std::optional<TokenLogprob> lp;
-            if (req.logprobs) lp = sampler.compute_logprob(lr, row_idx, tok_id, req.top_logprobs);
             const bool was_content = !parser.in_reasoning() && !parser.in_call();
+            // Only content can carry this token's score. Validate every row before watch_tok observes it.
+            std::optional<TokenLogprob> lp;
+            if (req.logprobs) {
+                if (was_content) lp = sampler.compute_logprob(lr, row_idx, tok_id, req.top_logprobs);
+                else sampler.check_logprob(lr, row_idx, tok_id);
+            }
             const size_t ev0 = events.size();
             const bool st = parser.feed(tok_id, events);
             watch_tok(tok_id);
-            if (lp.has_value()) {
+            if (req.logprobs) {
                 OutputEvent *content_ev = nullptr;
                 for (size_t ei = ev0; ei < events.size(); ++ei) {
                     if (events[ei].kind == OutputEvent::Kind::Content) {
@@ -1859,8 +1863,8 @@ void Engine::run(Job &job, Slot &sl) {
                                                     std::make_move_iterator(pending_lps.end()));
                         pending_lps.clear();
                     }
-                    if (was_content && now_content) content_ev->logprobs.push_back(std::move(*lp));
-                } else if (was_content && now_content) {
+                    if (lp && now_content) content_ev->logprobs.push_back(std::move(*lp));
+                } else if (lp && now_content) {
                     pending_lps.push_back(std::move(*lp));
                 }
             }
@@ -1872,10 +1876,13 @@ void Engine::run(Job &job, Slot &sl) {
             if (!options_.capture_dir.empty())
                 steps.push_back({(uint8_t)drafted, (uint8_t)accepted, (uint8_t)emitted});
         };
-        // A tool call begun inside the think block (Options::think_close_on_call): a sampled <tool_call> right after
-        // a newline while the think block is open. Not under a response_format grammar, which owns the structure.
+        // A tool call begun inside the think block (Options::think_close_on_call): match OutputParser::feed()'s
+        // structural rule - require a preceding newline only when literal_tags is on (Qwen4 runs with literal_tags
+        // off and emits </tool_call><tool_call> or text<tool_call> without newlines). Not under a response_format
+        // grammar, which owns the structure.
         const auto misplaced_call = [&](int32_t t) {
-            return options_.think_close_on_call && !so && t == call_begin_ && parser.in_reasoning() && parser.after_newline();
+            return options_.think_close_on_call && !so && t == call_begin_ && parser.in_reasoning() &&
+                   (!parser_cfg.literal_tags || parser.after_newline());
         };
         // Feeds kThinkCloseBeforeCall, then the sampled <tool_call> (counted already, not yet fed or forwarded), in one
         // forward: the call then parses as one. False: no room left for it under max_tokens (the caller ends, length).

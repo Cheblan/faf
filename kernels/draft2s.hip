@@ -4,6 +4,7 @@
 #include "common/hip_check.hpp"
 #include "kernels/linear.hpp"
 #include "kernels/linear_q4.hpp"
+#include "kernels/linear_q_common.hpp"
 #include "kernels/linear_wmma.hpp"
 #include "kernels/logits_lora_math.hpp"
 #include "kernels/math_utils.hpp"
@@ -95,16 +96,16 @@ __global__ void __launch_bounds__(kThreads)
     const int64_t t = blockIdx.y;
     const float *row = scores + t * ld;
     const int64_t stride = (int64_t)gridDim.x * kThreads;
-    uint32_t my_nan = 0u;
+    uint32_t my_bad = 0u;
     for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < n_valid; i += stride) {
         const float v = row[i];
-        if (isnan(v)) {
-            my_nan = 1u;
+        if (!isfinite(v)) {
+            my_bad = 1u;
         } else {
             atomicAdd(&lhist[order_key(v) >> 20], 1u);
         }
     }
-    if (__any(my_nan != 0u) && (threadIdx.x % warpSize) == 0) atomicOr(&row_nan[t], 1u);
+    if (__any(my_bad != 0u) && (threadIdx.x % warpSize) == 0) atomicOr(&row_nan[t], 1u);
     __syncthreads();
     uint32_t *ghist = hist1 + t * kBins;
     for (int i = threadIdx.x; i < kBins; i += kThreads) {
@@ -141,7 +142,7 @@ __global__ void __launch_bounds__(kThreads)
     const int64_t stride = (int64_t)gridDim.x * kThreads;
     for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < n_valid; i += stride) {
         const float v = row[i];
-        if (!isnan(v)) {
+        if (isfinite(v)) {
             const uint32_t k = order_key(v);
             if ((k >> 20) == thr1) {
                 atomicAdd(&lhist[(k >> 8) & 0xFFFu], 1u);
@@ -160,7 +161,7 @@ __global__ void __launch_bounds__(kThreads)
     preview_thresh2_kernel(const uint32_t *__restrict__ hist2, const int32_t *__restrict__ thr1_in,
                            const int32_t *__restrict__ need2_in, const int32_t *__restrict__ gt1_in, int32_t cap,
                            int32_t *__restrict__ thr24_out, int32_t *__restrict__ gt_total_out,
-                           int32_t *__restrict__ cand_cnt_out) {
+                           int32_t *__restrict__ cand_cnt_out, float *__restrict__ x_perp_out) {
     __shared__ uint32_t wave_sums[kThreads / 32];
     __shared__ int32_t s_best;
     __shared__ uint32_t s_above;
@@ -173,6 +174,8 @@ __global__ void __launch_bounds__(kThreads)
         thr24_out[t] = (thr1_in[t] << 12) | b2;
         gt_total_out[t] = gt_tot;
         cand_cnt_out[t] = min(cap, gt_tot + eq_tot);
+        // Tie overflow on the thr24 bucket would drop arbitrary tokens across blocks; force deterministic fallback.
+        if (gt_tot + eq_tot > cap) x_perp_out[t] = INFINITY;
     }
 }
 
@@ -190,7 +193,7 @@ __global__ void __launch_bounds__(kThreads)
     const int64_t stride = (int64_t)gridDim.x * kThreads;
     for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < n_valid; i += stride) {
         const float v = row[i];
-        if (!isnan(v)) {
+        if (isfinite(v)) {
             const uint32_t k24 = order_key(v) >> 8;
             if (k24 > thr24) {
                 const int32_t pos = atomicAdd(p_gt, 1);
@@ -217,14 +220,14 @@ __device__ __forceinline__ __amdgpu_buffer_rsrc_t d2s_make_rsrc(const void *p, u
 
 __device__ __forceinline__ uint4 d2s_load_u4_slc(const void *base_uniform, uint32_t byte_off) {
     auto rs = d2s_make_rsrc(base_uniform, 0x7fffffffu);
-    // SLC (4) bypasses the 32 MiB MALL without dropping L2 reuse of scale/minv groups (faster than SLC|DLC=6).
-    auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, byte_off, 0u, 4 /* SLC */);
+    // DLC (4) bypasses the 32 MiB MALL without dropping L2 reuse of scale/minv groups (faster than SLC|DLC=6).
+    auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, byte_off, 0u, 4 /* DLC */);
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
 __global__ void __launch_bounds__(kThreads)
     row_x_perp_kernel(const uint16_t *__restrict__ x, const uint16_t *__restrict__ xr, float *__restrict__ x_perp,
-                      int64_t K, int64_t R) {
+                      int64_t K, int64_t R, bool used_wmma) {
     __shared__ float wave_x[kThreads / 32];
     __shared__ float wave_r[kThreads / 32];
     const int64_t t = blockIdx.x;
@@ -258,11 +261,17 @@ __global__ void __launch_bounds__(kThreads)
             tot_r += wave_r[w];
         }
         const float diff = tot_x - tot_r;
-        x_perp[t] = (isfinite(diff) && diff > 0.0f) ? sqrtf(diff) : 0.0f;
+        // Fail closed (+inf margin) on non-finite norms/diff or WMMA FP16 input clipping range.
+        if (!isfinite(tot_x) || !isfinite(tot_r) || !isfinite(diff) || tot_x < 0.0f || tot_r < 0.0f ||
+            (used_wmma && sqrtf(tot_r) > 65500.0f)) {
+            x_perp[t] = INFINITY;
+        } else {
+            x_perp[t] = (diff > 0.0f) ? sqrtf(diff) : 0.0f;
+        }
     }
 }
 
-// MALL_MODE: 0 = cached, 1 = unconditional SLC stream (branch-free, pin_bytes == 0), 2 = pin first pin_bytes + stream tail
+// MALL_MODE: 0 = cached, 1 = unconditional DLC stream (branch-free, pin_bytes == 0), 2 = pin first pin_bytes + stream tail
 template <int64_t K, int MR, bool FUSE_HIST1, bool P16, int MALL_MODE>
 __global__ void __launch_bounds__(kThreads)
     draft2s_preview_q4_kernel(const uint16_t *__restrict__ x, const uint8_t *__restrict__ q,
@@ -444,6 +453,111 @@ __global__ void __launch_bounds__(kThreads)
     for (int r = 0; r < MR; ++r) {
         for (int off = 8; off >= 1; off >>= 1) acc[r] += __shfl_xor(acc[r], off);
         if (n < N && r < M && h == 0) y[(int64_t)r * N + n] = acc[r];
+    }
+}
+
+// Bit-identical to linear_q_dense_kernel<8> (kernels/linear_q_common.hpp): 8/KS candidate rows per 256-thread
+// block, kChunk=32 two-phase FMA, ascending ks partial-sum reduction. Zero-ULP parity with Full Q8.
+template <int KS>
+__global__ void __launch_bounds__(kGatherThreads)
+    q8_gather_rows_exact_kernel(const uint16_t *__restrict__ x, const Q8DeviceView w,
+                                const int32_t *__restrict__ row_map, const int32_t *__restrict__ cand_idx,
+                                const int32_t *__restrict__ cand_cnt, int32_t cap,
+                                const uint32_t *__restrict__ row_nan_in, uint32_t *__restrict__ row_nan_out,
+                                float *__restrict__ out_vals, int32_t *__restrict__ out_orig_ids,
+                                const uint16_t *__restrict__ lora_b, const float *__restrict__ lora_z, int lora_rank,
+                                float lora_scale) {
+    constexpr int kWaves = kGatherThreads / 32;  // 8
+    constexpr int kRowsPerBlock = kWaves / KS;
+    constexpr int kChunk = 32;
+    __shared__ float part[kRowsPerBlock][KS];
+
+    const int t = blockIdx.y;
+    if (row_nan_in[t]) return;
+    const int n_live = min(cand_cnt[t], cap);
+    const int lane = threadIdx.x % warpSize;
+    const int wave = threadIdx.x / warpSize;
+    const int lr = wave / KS;
+    const int ks = wave % KS;
+    const int m = (int)blockIdx.x * kRowsPerBlock + lr;
+    if (m >= n_live) return;
+
+    const int32_t local_id = cand_idx[(int64_t)t * cap + m];
+    const int32_t orig_id = row_map ? row_map[local_id] : local_id;
+    const int64_t n_grp = w.K / w.G;
+    const int64_t stride = (int64_t)KS * warpSize * kChunk;
+    float acc = 0.0f;
+
+    for (int64_t k = ((int64_t)ks * warpSize + lane) * kChunk; k < w.K; k += stride) {
+        const uint4 *qp = reinterpret_cast<const uint4 *>(w.q + (int64_t)orig_id * w.K + k);
+        const uint4 q0 = qp[0], q1 = qp[1];
+        const uint32_t w0[4] = {q0.x, q0.y, q0.z, q0.w};
+        const uint32_t w1[4] = {q1.x, q1.y, q1.z, q1.w};
+        const int64_t grp = k / w.G;
+        const float s = bf16_bits_to_f32(w.scale[(int64_t)orig_id * n_grp + grp]);
+        const float mn = bf16_bits_to_f32(w.minv[(int64_t)orig_id * n_grp + grp]);
+
+        uint32_t cp[16];
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            cp[p] = q8_code_pair(w0, p);
+            cp[8 + p] = q8_code_pair(w1, p);
+        }
+
+        const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)t * w.K + k);
+        {
+            const uint4 u0 = xp[0], u1 = xp[1];
+            const uint32_t xw0[4] = {u0.x, u0.y, u0.z, u0.w};
+            const uint32_t xw1[4] = {u1.x, u1.y, u1.z, u1.w};
+            float dot = 0.f, xsum = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dot = dot2(xw0[j], cp[j], dot);
+                xsum = dot2(xw0[j], kOnePair, xsum);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dot = dot2(xw1[j], cp[4 + j], dot);
+                xsum = dot2(xw1[j], kOnePair, xsum);
+            }
+            acc = fmaf(s, dot, fmaf(mn, xsum, acc));
+        }
+        {
+            const uint4 u2 = xp[2], u3 = xp[3];
+            const uint32_t xw2[4] = {u2.x, u2.y, u2.z, u2.w};
+            const uint32_t xw3[4] = {u3.x, u3.y, u3.z, u3.w};
+            float dot = 0.f, xsum = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dot = dot2(xw2[j], cp[8 + j], dot);
+                xsum = dot2(xw2[j], kOnePair, xsum);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dot = dot2(xw3[j], cp[12 + j], dot);
+                xsum = dot2(xw3[j], kOnePair, xsum);
+            }
+            acc = fmaf(s, dot, fmaf(mn, xsum, acc));
+        }
+    }
+
+    for (int off = warpSize / 2; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+    if constexpr (KS > 1) {
+        if (lane == 0) part[lr][ks] = acc;
+        __syncthreads();
+    }
+    if (ks == 0 && lane == 0) {
+        float tot = acc;
+        if constexpr (KS > 1) {
+            tot = 0.f;
+            for (int i = 0; i < KS; ++i) tot += part[lr][i];
+        }
+        if (lora_b != nullptr)
+            tot = logits_lora_math::add(tot, lora_b + (int64_t)orig_id * lora_rank, lora_z + (int64_t)t * lora_rank,
+                                        lora_rank, lora_scale);
+        if (isnan(tot)) atomicOr(&row_nan_out[t], 1u);
+        out_vals[(int64_t)t * cap + m] = tot;
+        out_orig_ids[(int64_t)t * cap + m] = orig_id;
     }
 }
 
@@ -811,16 +925,22 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
     auto *exact_vals = static_cast<float *>(ptr(l.off_exact_vals));
     auto *exact_ids = static_cast<int32_t *>(ptr(l.off_exact_ids));
 
-    // Stage 1: low-rank Act-PCA projection xr = x @ E^T + residual norm ||x_perp||_2 per row
-    linear_bf16w(x_bf16, p.E_bf16, xr, T, p.R, p.W_q8.K, Act::BF16, Act::BF16, stream);
-    row_x_perp_kernel<<<(unsigned)T, kThreads, 0, stream>>>(
-        static_cast<const uint16_t *>(x_bf16), xr, x_perp, p.W_q8.K, p.R);
+    const bool fast_q4 = ((p.R == 512 || p.R == 1024) && p.P_q4.G == 64 && p.P_q4.N == p.V);
+    const size_t q_bytes = (size_t)p.V * (size_t)(p.R / 2);
+    const size_t pin_bytes = (p.row_map != nullptr) ? kDraft2SMallPinBytes : 0u;
+    const int mall_mode = (q_bytes <= pin_bytes) ? 0 : (pin_bytes == 0u ? 1 : 2);
+    const bool used_wmma = fast_q4 && mall_mode == 1 && T >= 17 && (p.V % 128) == 0 && (p.R % 64) == 0 &&
+                           reinterpret_cast<uintptr_t>(xr) % 16 == 0 &&
+                           reinterpret_cast<uintptr_t>(preview) % 16 == 0;
 
-    // Stage 2: Q4 preview scores + exact zero-overflow 24-bit radix selection
+    // Stage 1: low-rank Act-PCA projection xr = x @ E^T + residual norm ||x_perp||_2 per row
     const unsigned zg = (unsigned)std::min<int64_t>(256, std::max<int64_t>(1, (T * kBins + kThreads - 1) / kThreads));
     preview_zero_kernel<<<zg, kThreads, 0, stream>>>(hist1, hist2, cnt_gt, cnt_eq, row_nan, T);
+    linear_bf16w(x_bf16, p.E_bf16, xr, T, p.R, p.W_q8.K, Act::BF16, Act::BF16, stream);
+    row_x_perp_kernel<<<(unsigned)T, kThreads, 0, stream>>>(
+        static_cast<const uint16_t *>(x_bf16), xr, x_perp, p.W_q8.K, p.R, used_wmma);
 
-    const bool fast_q4 = ((p.R == 512 || p.R == 1024) && p.P_q4.G == 64 && p.P_q4.N == p.V);
+    // Stage 2: Q4 preview scores + exact zero-overflow 24-bit radix selection
     // Separated preview_hist1_kernel (256 blocks) beats fused hist1 on T=1 (-16..-52 us) and is required
     // for T>1 because the fused kernel only holds a single-row lhist[kBins] and writes row 0's hist1.
     if (fast_q4) {
@@ -829,9 +949,6 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
         // Pin draft_head_2s (reused every draft step) up to 28 MiB in 32 MiB MALL; stream the tail.
         // For lm_head_2s (pin_bytes == 0, one-shot ~150 MiB scan), use the branch-free StreamAll instantiation:
         // avoids the tile_off >= pin_bytes branch that regressed M=8 by ~426 us on gfx1151.
-        const size_t q_bytes = (size_t)p.V * (size_t)(p.R / 2);
-        const size_t pin_bytes = (p.row_map != nullptr) ? kDraft2SMallPinBytes : 0u;
-        const int mall_mode = (q_bytes <= pin_bytes) ? 0 : (pin_bytes == 0u ? 1 : 2);
         auto launch_chunk = [&](auto k_c, auto mr_c, int64_t t0, int64_t ct) {
             constexpr int64_t RK = decltype(k_c)::value;
             constexpr int MR = decltype(mr_c)::value;
@@ -915,16 +1032,36 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
     preview_hist1_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, hist1, row_nan);
     preview_thresh1_kernel<<<(unsigned)T, kThreads, 0, stream>>>(hist1, eff_M, thr1, need2, gt1);
     preview_hist2_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, thr1, hist2);
-    preview_thresh2_kernel<<<(unsigned)T, kThreads, 0, stream>>>(hist2, thr1, need2, gt1, p.cap, thr24, gt_tot, cand_cnt);
+    preview_thresh2_kernel<<<(unsigned)T, kThreads, 0, stream>>>(hist2, thr1, need2, gt1, p.cap, thr24, gt_tot, cand_cnt,
+                                                                 x_perp);
     preview_compact_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, thr24, gt_tot, p.cap, cand_idx, cnt_gt,
                                                            cnt_eq);
 
-    // Stage 3: exact Q8 dot products on gathered candidates + fused top-kLogitCands / MtpPick
-    const int gthreads = (int)std::min<int64_t>(kGatherThreads, std::max<int64_t>(32, ((p.W_q8.K / 16 + 31) / 32) * 32));
-    q8_gather_rows_kernel<<<dim3((unsigned)p.cap, (unsigned)T), gthreads, 0, stream>>>(
-        static_cast<const uint16_t *>(x_bf16), p.W_q8, p.row_map, cand_idx, cand_cnt, p.cap, row_nan, row_nan,
-        exact_vals, exact_ids, lora ? lora->b : nullptr, lora ? lora->z : nullptr, lora ? (int)lora->rank : 0,
-        lora ? lora->scale : 0.0f);
+    // Stage 3: exact Q8 dot products on gathered candidates (0-ULP parity with linear_q_dense_kernel<8> when K%32==0)
+    const int ks = (p.W_q8.K % 32 == 0 && p.W_q8.G >= 32 && (p.W_q8.G % 32) == 0) ? linear_q_split_k<8>(p.W_q8.K) : 0;
+    const uint16_t *lb = lora ? lora->b : nullptr;
+    const float *lz = lora ? lora->z : nullptr;
+    const int lrk = lora ? (int)lora->rank : 0;
+    const float lsc = lora ? lora->scale : 0.0f;
+    if (ks == 1 || ks == 2 || ks == 4 || ks == 8) {
+        auto launch_exact = [&](auto ks_c) {
+            constexpr int KS = decltype(ks_c)::value;
+            constexpr int kRowsPerBlock = (kGatherThreads / 32) / KS;
+            const dim3 ggrid((unsigned)((p.cap + kRowsPerBlock - 1) / kRowsPerBlock), (unsigned)T);
+            q8_gather_rows_exact_kernel<KS><<<ggrid, kGatherThreads, 0, stream>>>(
+                static_cast<const uint16_t *>(x_bf16), p.W_q8, p.row_map, cand_idx, cand_cnt, p.cap, row_nan, row_nan,
+                exact_vals, exact_ids, lb, lz, lrk, lsc);
+        };
+        if (ks == 1) launch_exact(std::integral_constant<int, 1>{});
+        else if (ks == 2) launch_exact(std::integral_constant<int, 2>{});
+        else if (ks == 4) launch_exact(std::integral_constant<int, 4>{});
+        else launch_exact(std::integral_constant<int, 8>{});
+    } else {
+        const int gthreads = (int)std::min<int64_t>(kGatherThreads, std::max<int64_t>(32, ((p.W_q8.K / 16 + 31) / 32) * 32));
+        q8_gather_rows_kernel<<<dim3((unsigned)p.cap, (unsigned)T), gthreads, 0, stream>>>(
+            static_cast<const uint16_t *>(x_bf16), p.W_q8, p.row_map, cand_idx, cand_cnt, p.cap, row_nan, row_nan,
+            exact_vals, exact_ids, lb, lz, lrk, lsc);
+    }
 
     const size_t gather_lds = (size_t)p.cap * (sizeof(float) + sizeof(int32_t));
     gather_top20_and_pick_kernel<<<(unsigned)T, kThreads, gather_lds, stream>>>(

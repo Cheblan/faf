@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -43,8 +44,7 @@ struct Mistral5BlockInfo {
     int state_idx = 0; // index into GDP states (if 'M') or DSA KV caches (if '*')
 };
 
-kernels::GdpPrecision parse_gdp_precision(const std::string &v);
-std::string describe_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp);  // "gdp=half-u attention=fast"
+std::string describe_precision(kernels::AttnPrecision attn);  // "attention=bf16"
 
 struct Mistral5Dims {
     int64_t d = 3072, n_blocks = 40, head_dim = 256, n_heads = 16, n_kv_heads = 1;
@@ -130,6 +130,8 @@ public:
         QWeightView moe_up_proj;
         QWeightView shared_w1, shared_w2;
         Mxfp4DeviceView experts_w1, experts_w2;
+        kernels::Ht3ExpertsView experts_ht3_w1, experts_ht3_w2;
+        bool experts_is_ht3 = false;
     };
 
     struct MtpHead {
@@ -290,9 +292,13 @@ public:
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
-    void set_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp);
+    void set_precision(kernels::AttnPrecision attn);
     kernels::AttnPrecision attention_precision() const { return attn_precision_; }
-    kernels::GdpPrecision gdp_precision() const { return gdp_precision_; }
+
+    // Optional calibration capture hook fired per MoE block after moe_down_proj & router top-k.
+    using MoeLatHook =
+        std::function<void(int64_t block_idx, const void *moe_lat, const int32_t *moe_ids, int64_t T, hipStream_t)>;
+    void set_moe_lat_hook(MoeLatHook hook) { moe_lat_hook_ = std::move(hook); }
 
     std::vector<float> forward_image(const std::vector<int32_t> &ids, const ImageInput &image,
                                      int64_t n_logits = 1, int seq = 0);
@@ -414,7 +420,6 @@ private:
     bool kv_q8_ = false;
     kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Fast;
     bool overlap_launches_ = false;  // FAF_M5_OVERLAP=1
-    kernels::GdpPrecision gdp_precision_ = kernels::GdpPrecision::HalfU;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     std::vector<int64_t> gdp_state_to_block_;
     hipStream_t stream_ = nullptr;
@@ -426,6 +431,7 @@ private:
 
     // Shared scratch buffers
     kernels::Ht4Scratch ht4_sc_;
+    kernels::Ht3MoeScratch moe_ht3_sc_;
     bool ht4_x_packed_ = false;
     DeviceBuffer<uint8_t> streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_;
     DeviceBuffer<uint8_t> gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_, gdp_normed_;
@@ -482,6 +488,8 @@ private:
         DeviceBuffer<float> r;
     };
     std::optional<AblitState> ablit_;
+    MoeLatHook moe_lat_hook_;
+    int64_t cur_block_idx_ = -1;
     PrefillProfiler prof_;
 };
 

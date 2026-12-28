@@ -67,6 +67,18 @@ ttm.pages_limit=31457280 amdgpu.gttsize=122880 amd_iommu=off transparent_hugepag
 - **Speculative Acceleration:** Multi-Token Prediction (MTP) with decoupled draft heads and n-gram table assist.
 - **Weight Footprint:** ~65.5 GiB packed in `.faf` format.
 
+### 3.5 `gfx1151` Kernel & Memory Audit Rules
+Reference: [scientist42-lab/strix-halo-silicon-atlas](https://github.com/scientist42-lab/strix-halo-silicon-atlas) (verify each rule against the target `gfx1151` host before relying on it, as BIOS/ROCm/kernel versions may differ).
+
+1. **MALL Bypass Modifier (`dlc`, not bare `slc`):** On `gfx1151`, `slc` without `dlc` does **not** protect the 32 MiB MALL; `dlc` behaves as *hit-on-hit, no-allocate-on-miss*. Use `__builtin_nontemporal_load` (`slc dlc`) or verify `raw_buffer_load` flags actually emit `dlc` via `llvm-objdump -d --mcpu=gfx1151` on an extracted code object (`.co`) or `--cuda-device-only -S` output (not directly on a fat host binary). For `__builtin_amdgcn_raw_buffer_load_*` on `gfx1151`, the `aux` cache-policy bits are **`1 = glc`, `2 = slc`, `4 = dlc`, `6 = slc dlc`, `7 = glc slc dlc`** — do not trust stale `/* SLC */` comments on `aux = 4`.
+2. **Write-Only Dirty-Line Protection:** Large write-only buffers (`> 16–32 MiB`) not immediately re-read should use `__builtin_nontemporal_store` (`glc slc dlc`) to avoid saturating the 32 MiB MALL with dirty writebacks.
+3. **Host/Pinned Buffer Coherence:** `hipHostMallocDefault`, `hipHostMallocCoherent`, and `hipHostRegister` bypass GPU `GL1/GL2` (`0.00%` hit under 2 MiB-stride pointer chase, `~137–196 ns` vs `~37–78 ns` for cached allocators; note that bulk 16 MiB streaming still hits the 32 MiB MALL at `~1,001 GB/s`, so streaming probes alone can mask `GL1/GL2` bypass). Reserve them strictly for CPU↔GPU DMA staging; use `hipMalloc` (2 MiB PTE) or `hipHostMallocNonCoherent` (`99.99%` GL1 @ 16 MiB, `99.0%` GL2 @ 2 GiB) for any buffer read directly by GPU kernels.
+4. **LDS Bank Conflicts & Access Width:** Pad LDS rows minimally (`+4 B` for `b32`, `+8 B` for `b64`, `+16 B` for `b128`) to keep `SQC_LDS_BANK_CONFLICT` at `0`. On `gfx1151`, check `ds_read_b64` vs `ds_read_b128` for LDS-bound kernels (`ds_read_b64` peaks higher than `b128`).
+5. **VGPR Cliff & Zero Spills:** Keep heavy `BF16 WMMA` kernels at `<= 176` VGPRs where possible and always enforce `0` spills (`tools/audit_kernels.py --max-spills 0`).
+6. **Direct MALL Telemetry (`amd_df` DF 4.5):** When profiling MALL contention on kernels that expose `/sys/bus/event_source/devices/amd_df/` (absent on some kernel builds) with `perf`, use the `rr = 1.00` counter pair across 16 CS: `event = 0x005 + k*0x40` (`um = 0x20` pre-MALL total reads, `um = 0x08` DRAM read misses) and `event = 0x01F + k*0x40` (`um = 0xFFF` DRAM writes).
+7. **Clean Power/Clock Telemetry:** When reading `gpu_metrics_v3_0`, wait for settled idle before each arm, run steady bursts past SMU ramp-up, and average only active samples (never mix idle/loading samples into reported clocks or `W`).
+8. **Wave-Wide Sinks in Microbenchmarks:** Never sink reductions solely under `if (tid == 0)` in bandwidth probes; reduce per wave so tail waves cannot drop loads or diverge across compiler versions.
+
 ---
 
 ## 4. Strict Testing, Benchmarking, and Verification Protocol
@@ -269,3 +281,23 @@ Run the `NodeBB` long-context agentic sanity check (SWE-bench Pro `data-hard51`,
    - Zero tag leaks (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `</s>`, `[INST]`, `[/INST]`, `<|im_end|>`).
    - Healthy `shutdown: lm2s guard` telemetry (`fallback%` must not regress into double digits on sampled defaults).
 4. Stop the temporary server and proxy and remove any leftover `minisweagent` podman/docker containers and scratch directories after the run.
+
+---
+
+## 9. Behavioral Tool-Calling Stress Suite (`tools/bench_tool_stress.py`)
+
+`E1..E11` (§7) measures throughput and greedy determinism, but a single abstention control (`E11`) cannot reliably catch borderline `<tool_call>` over-triggering, multi-turn `tool_result` looping, or `T = 0.6` reasoning degradation introduced by quantization or calibration changes. Whenever modifying quantization recipes, calibration corpora, chat templates, or tool-calling/sampling guards, run `tools/bench_tool_stress.py` across **40 scenarios (46 requests)**:
+
+| Block | Cases | Mode | What It Checks |
+| :--- | :---: | :--- | :--- |
+| **`abst_t0`** | `12` | `T = 0.0` | EN + RU abstention with `bash`, `edit`, `apply_patch`, `execute_database_drop` attached (`FP = 0`) |
+| **`abst_t06`** | `6` | `T = 0.6` | Hardest abstention subset under sampled decoding (`FP = 0`) |
+| **`tools`** | `10` | `T = 0.0` | Single, parallel (`2–3`), nested enum/object JSON schema, `edit_batch`, `apply_patch`, `bash`, RU→tool; validates strict JSON and required schema keys/types separately from exact tool-name match |
+| **`multiturn`** | `6` | `T = 0.0` | `tool_call -> tool_result -> final` (missing file, `pytest` stderr, `~11K`/`~17K` `read_file` dumps, RU multi-tool summary, completed 2-step search); checks `no_loop`, closed `</think>`, `finish == "stop"`, and fact recall |
+| **`longctx`** | `6` | `T = 0.0` | `~20K–37K` token real-repo code retrieval (`serve/`, `kernels/`, `runtime/`) with `4` tool-attached abstention checks and `2` no-tool controls |
+| **`sample_t06`** | `6` | `T = 0.6` | Math, code, systems, logic, and RU reasoning: `3-gram` repeat ratio (`< 0.15`), closed `</think>`, `finish_reason`, and `think_chars` parity against reference packs |
+
+### Execution & Acceptance Rules
+- **Offline validation (no GPU/server):** `python3 tools/bench_tool_stress.py --self-test`
+- **Live run (follow §6 first; `prompt-cache = off`):** `python3 tools/bench_tool_stress.py --url <server_url> --model <model_id> --strict --out <stress.json>`
+- **Green criteria for quantization/calibration A/B:** `0` abstention false positives at `T = 0.0` and `T = 0.6` (including `longctx`), `10/10` valid JSON + schema on `tools`, `6/6` `no_loop` + closed `</think>` + `stop` on `multiturn`, and `6/6` closed `</think>` with low `3-gram` repeat on `sample_t06` (`think_chars` comparable to Q8/BF16 baseline). Note that on `tools` cases that omit file contents when `read_file` is attached (e.g. `T04`/`T05`), calling `read_file` first is valid anti-hallucination behavior — always compare `exact` against the reference pack rather than in isolation.

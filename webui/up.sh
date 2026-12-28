@@ -102,7 +102,7 @@ else
     [ -S "$socket" ] || die "no Docker API socket at $socket; enable Docker or set DOCKER_SOCKET"
 
     if ! $cli image inspect faf:latest >/dev/null 2>&1; then
-        $cli build -t faf:latest -f "$root/deploy/container/Containerfile" "$root"
+        $cli build --platform linux/amd64 -t faf:latest -f "$root/deploy/container/Containerfile" "$root"
     fi
     $cli build -t faf-webui:latest -f "$root/webui/Containerfile" "$root"
 

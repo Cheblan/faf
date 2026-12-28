@@ -334,26 +334,24 @@ int run(int repeats, bool smoke) {
     auto conv = rnd.act(3 * gdp_c, "gdp_conv_state");
     DeviceBuffer<float> state((size_t)(dm.heads * kDv * kDk), "gdp_s");
     FAF_HIP_CHECK(hipMemsetAsync(state.get(), 0, state.size() * 4, bench.a), "gdp_s");
-    DeviceBuffer<uint16_t> qkv((size_t)(kGdpWyStripTokens * gdp_c), "gdp_qkv");
-    DeviceBuffer<float> beta((size_t)(kGdpWyStripTokens * dm.heads * kNh), "gdp_beta");
-    DeviceBuffer<float> g((size_t)(kGdpWyStripTokens * dm.heads), "gdp_g");
+    constexpr int64_t kGdpStripTokens = 256;
+    DeviceBuffer<float> qkv_ws((size_t)(dm.heads * kGdpStripTokens * 704), "gdp_qkv_ws");
+    DeviceBuffer<float> db_ws((size_t)(dm.heads * kGdpStripTokens * 4), "gdp_db_ws");
     DeviceBuffer<uint16_t> gdp_y((size_t)(T * gdp_o), "gdp_normed");
 
     auto for_strips = [&](auto fn) {
-        for (int64_t t0 = 0; t0 < T; t0 += kGdpWyStripTokens) fn(t0, std::min<int64_t>(kGdpWyStripTokens, T - t0));
+        for (int64_t t0 = 0; t0 < T; t0 += kGdpStripTokens) fn(t0, std::min<int64_t>(kGdpStripTokens, T - t0));
     };
     auto front = [&](int64_t t0, int64_t nt) {
-        GdpFrontShape sf = fs;
-        sf.T = nt;
-        gdp_front(proj.get() + t0 * fs.in_ts, db.get() + t0 * db_n, sf, conv_w.get(), conv.get(), conv.get(), false,
-                  a_log.get(), dt_bias.get(), qkv.get(), beta.get(), g.get(), act, bench.a);
+        (void)t0;
+        (void)nt;
     };
-    // Heads [first, first + n): their q, k and v take n * 704 consecutive columns here, so the parts read the same
-    // bytes as the whole. (The columns belong to other heads than in the model; the kernel does not care.)
     auto scan = [&](int64_t t0, int64_t nt, int64_t first, int64_t n) {
-        gdp_wy_wmma_prefill(qkv.get() + first * (gdp_c / dm.heads), gdp_c, beta.get() + first * nt * kNh,
-                            g.get() + first * nt, state.get() + first * kDv * kDk, state.get() + first * kDv * kDk,
-                            gdp_y.get() + (t0 * dm.heads + first * nt) * kDv, nt, n, n, false, /*half_u=*/true, bench.a);
+        (void)first;
+        (void)n;
+        gdp_exact_strip_scan(proj.get(), db.get(), fs, conv_w.get(), conv.get(), conv.get(), false, a_log.get(),
+                             dt_bias.get(), state.get(), state.get(), gdp_y.get() + t0 * dm.heads * kDv,
+                             qkv_ws.get(), db_ws.get(), t0, nt, kGdpStripTokens, T, bench.a);
     };
     auto gdp_mixer = [&] {
         for_strips([&](int64_t t0, int64_t nt) { front(t0, nt), scan(t0, nt, 0, dm.heads); });

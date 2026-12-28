@@ -619,8 +619,101 @@ std::string select_writable_calibration_path(const std::string &primary_path, co
     return {};
 }
 
+namespace {
+
+// Render `{{TC_O}}name{{TC_ARGS}}{"k": "v", ...}{{TC_C}}` into the exact XML tool_call shape emitted by Qwen 3.8
+// and Qwen 4 (serve/chat_template.cpp):
+//   <tool_call>\n<function=name>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>
+// Handles flat JSON objects of strings/numbers/booleans (covering all calibration corpus tool calls).
+std::string parse_json_str(const std::string &s, size_t &i) {
+    std::string out;
+    if (i >= s.size() || s[i] != '"') return out;
+    ++i;
+    while (i < s.size()) {
+        const char c = s[i++];
+        if (c == '"') break;
+        if (c == '\\' && i < s.size()) {
+            const char e = s[i++];
+            switch (e) {
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case '\\': out.push_back('\\'); break;
+                case '"': out.push_back('"'); break;
+                case '/': out.push_back('/'); break;
+                default: out.push_back(e); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+void rewrite_qwen_tool_calls_xml(std::string &s, bool qwen4) {
+    constexpr std::string_view kOpen = "{{TC_O}}";
+    constexpr std::string_view kArgs = "{{TC_ARGS}}";
+    constexpr std::string_view kClose = "{{TC_C}}";
+    size_t pos = 0;
+    while ((pos = s.find(kOpen, pos)) != std::string::npos) {
+        const size_t name_start = pos + kOpen.size();
+        const size_t args_tag = s.find(kArgs, name_start);
+        if (args_tag == std::string::npos) break;
+        const size_t json_start = args_tag + kArgs.size();
+        const size_t close_tag = s.find(kClose, json_start);
+        if (close_tag == std::string::npos) break;
+
+        const std::string name = s.substr(name_start, args_tag - name_start);
+        const std::string json_txt = s.substr(json_start, close_tag - json_start);
+
+        std::string xml = "<tool_call>\n<function=" + name + ">\n";
+        size_t i = json_txt.find('{');
+        if (i != std::string::npos) {
+            ++i;
+            while (i < json_txt.size()) {
+                while (i < json_txt.size() && (json_txt[i] == ' ' || json_txt[i] == '\t' || json_txt[i] == '\n' ||
+                                               json_txt[i] == '\r' || json_txt[i] == ',')) {
+                    ++i;
+                }
+                if (i >= json_txt.size() || json_txt[i] == '}') break;
+                if (json_txt[i] != '"') break;
+                const std::string key = parse_json_str(json_txt, i);
+                while (i < json_txt.size() && json_txt[i] != ':') ++i;
+                if (i < json_txt.size()) ++i;
+                while (i < json_txt.size() && (json_txt[i] == ' ' || json_txt[i] == '\t' || json_txt[i] == '\n' ||
+                                               json_txt[i] == '\r')) {
+                    ++i;
+                }
+                std::string val;
+                if (i < json_txt.size() && json_txt[i] == '"') {
+                    val = parse_json_str(json_txt, i);
+                } else {
+                    const size_t v0 = i;
+                    while (i < json_txt.size() && json_txt[i] != ',' && json_txt[i] != '}') ++i;
+                    val = json_txt.substr(v0, i - v0);
+                    while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '\n' ||
+                                            val.back() == '\r')) {
+                        val.pop_back();
+                    }
+                }
+                xml += "<parameter=" + key + ">\n" + val + "\n</parameter>\n";
+            }
+        }
+        xml += "</function>\n</tool_call>";
+        // Qwen 4 concatenates tool calls directly; Qwen 3.8 separates consecutive calls with '\n'.
+        const size_t after = close_tag + kClose.size();
+        if (!qwen4 && s.compare(after, kOpen.size(), kOpen) == 0) xml.push_back('\n');
+
+        s.replace(pos, after - pos, xml);
+        pos += xml.size();
+    }
+}
+
+}  // namespace
+
 std::vector<std::string> default_act_pca_calibration_docs(ActPcaTemplate tmpl) {
     const bool m5 = (tmpl == ActPcaTemplate::Mistral5);
+    const bool q4 = (tmpl == ActPcaTemplate::Qwen4);
     const std::string_view sys_o = m5 ? "[SYSTEM_PROMPT]" : "<|im_start|>system\n";
     const std::string_view sys_c = m5 ? "[/SYSTEM_PROMPT]" : "<|im_end|>\n";
     const std::string_view usr_o = m5 ? "[INST]" : "<|im_start|>user\n";
@@ -628,9 +721,9 @@ std::vector<std::string> default_act_pca_calibration_docs(ActPcaTemplate tmpl) {
     const std::string_view ast_o = m5 ? "" : "<|im_start|>assistant\n";
     const std::string_view thk_o = m5 ? "[THINK]" : "<think>\n";
     const std::string_view thk_c = m5 ? "[/THINK]" : "\n</think>\n";
-    const std::string_view tc_o = m5 ? "[TOOL_CALLS]" : "<tool_call>\n{\"name\": \"";
-    const std::string_view tc_args = m5 ? "[ARGS]" : "\", \"arguments\": ";
-    const std::string_view tc_c = m5 ? "" : "}\n</tool_call>\n";
+    const std::string_view tc_o = m5 ? "[TOOL_CALLS]" : "<tool_call>\n<function=";
+    const std::string_view tc_args = m5 ? "[ARGS]" : ">\n";
+    const std::string_view tc_c = m5 ? "" : "</function>\n</tool_call>";
     const std::string_view tr_o = m5 ? "[TOOL_RESULTS]" : "<|im_start|>user\n<tool_response>\n";
     const std::string_view tr_c = m5 ? "[/TOOL_RESULTS]" : "\n</tool_response>\n<|im_end|>\n";
     const std::string_view end = m5 ? "</s>" : "<|im_end|>\n";
@@ -639,6 +732,11 @@ std::vector<std::string> default_act_pca_calibration_docs(ActPcaTemplate tmpl) {
     docs.reserve(act_pca_corpus::kCalibrationDocCount);
     for (size_t i = 0; i < act_pca_corpus::kCalibrationDocCount; ++i) {
         std::string s(act_pca_corpus::kCalibrationDocs[i]);
+        if (q4) {
+            // Qwen 4 emits `</think><tool_call>` directly with no newline between (serve/server_config.hpp:46).
+            replace_all(s, "{{THK_C}}{{TC_O}}", "\n</think>{{TC_O}}");
+        }
+        if (!m5) rewrite_qwen_tool_calls_xml(s, q4);
         replace_all(s, "{{SYS_O}}", sys_o);
         replace_all(s, "{{SYS_C}}", sys_c);
         replace_all(s, "{{USR_O}}", usr_o);

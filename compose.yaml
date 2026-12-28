@@ -30,6 +30,7 @@ services:
       - ${FAF_MODELS_DIR:-/models}:/models:rw
       - faf-profiles:/profiles
       - faf-run:/run/faf
+      - /etc/localtime:/etc/localtime:ro
 
   faf-webui:
     image: ghcr.io/cheblan/faf-webui:latest
@@ -51,6 +52,7 @@ services:
       - ${FAF_MODELS_DIR:-/models}:/models:ro
       - faf-profiles:/profiles
       - faf-run:/run/faf
+      - /etc/localtime:/etc/localtime:ro
 
 volumes:
   faf-profiles:

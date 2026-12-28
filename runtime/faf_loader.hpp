@@ -8,6 +8,7 @@
 // per tensor, 256 per component). On gfx1151 hipMalloc comes out of GTT (system RAM: 124 GiB of a 128 GB machine).
 
 #include "formats/faf.hpp"
+#include "kernels/moe_ht3.hpp"
 #include "runtime/device_buffer.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q5_device.hpp"
@@ -43,6 +44,8 @@ public:
     Q6DeviceView q6(const std::string &name, const std::vector<int64_t> &shape) const;
     Q5DeviceView q5(const std::string &name, const std::vector<int64_t> &shape) const;
     kernels::Ht4DeviceView ht4(const std::string &name, const std::vector<int64_t> &shape) const;
+    kernels::Ht3ExpertsView ht3_experts(const std::string &name, const std::vector<int64_t> &shape,
+                                        int64_t experts) const;
     Mxfp4DeviceView mxfp4(const std::string &name, const std::vector<int64_t> &shape) const;
     // A dense projection stored as Q4, Q5, Q6, Q8 row-major, HT4, or MXFP4, whichever the file has.
     QWeightView qw(const std::string &name, const std::vector<int64_t> &shape) const;

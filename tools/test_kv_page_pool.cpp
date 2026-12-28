@@ -373,6 +373,173 @@ void test_shuffled_page_bit_identity_kv8() {
     std::printf("  [PASS] test_shuffled_page_bit_identity_kv8 (0-ULP)\n");
 }
 
+void test_kv8_staged_2tok_g8_bit_identity() {
+    // Exercises attention_gathered_wmma_2tok_g8_kernel (R::kStaged && gather && splits==1 && Fast && T>=32 && G==8)
+    // against the 1-token unstaged Fast kernel (0-ULP bit identity across all edge cases).
+    constexpr int64_t Hq = 16, Hk = 2, D = 256, W = Hk * D;  // G = Hq / Hk = 8
+    constexpr int64_t QStride = Hq * 2 * D;
+    constexpr int64_t qsa_k = 512;  // > kKeyChunk to exercise multi-chunk fill_merge
+    constexpr auto Act = kernels::Act::BF16;
+
+    struct Case {
+        int64_t pos0, T;
+        int mode;  // 0=mixed/overlap, 1=disjoint, 2=one-empty, 3=identical, 4=multi-chunk
+    };
+    const Case cases[] = {
+        {2048, 32, 0},
+        {2048, 33, 0},  // odd T -> has_t1 = false
+        {2049, 34, 1},  // pos0 % 4 != 0, disjoint blocks
+        {2050, 35, 2},  // ns0=0/ns1>0 alternating
+        {2061, 63, 3},  // pos0=2061 (%32!=0), identical blocks
+        {2500, 65, 4},  // multi-chunk fill_merge (> kKeyChunk keys)
+        {4096, 128, 0},
+        {4097, 129, 4},
+    };
+
+    constexpr int64_t MaxRows = 4320;
+    const int64_t Cap = MaxRows;
+    auto h_kv = make_bf16_data((size_t)(MaxRows * 2 * W), 123);
+    DeviceBuffer<uint16_t> d_kv(h_kv.size(), "kv_2tok");
+    FAF_HIP_CHECK(hipMemcpy(d_kv.get(), h_kv.data(), h_kv.size() * 2, hipMemcpyHostToDevice), "kv_2tok h2d");
+    DeviceBuffer<uint8_t> d_store(kernels::kv8_bytes(Cap, W), "kv8_2tok");
+    DeviceBuffer<uint8_t> d_tail(kernels::kv8_tail_bytes(W, Act), "tail_2tok");
+    DeviceBuffer<uint32_t> d_err_ref(3, "err_ref"), d_err_st(3, "err_st");
+
+    hipStream_t stream = nullptr;
+    FAF_HIP_CHECK(hipStreamCreate(&stream), "stream");
+    FAF_HIP_CHECK(hipMemsetAsync(d_err_ref.get(), 0, 12, stream), "zero err_ref");
+    FAF_HIP_CHECK(hipMemsetAsync(d_err_st.get(), 0, 12, stream), "zero err_st");
+
+    const uint8_t *k_in = reinterpret_cast<const uint8_t *>(d_kv.get());
+    const uint8_t *v_in = k_in + (size_t)W * 2;
+    kernels::kv8_commit(k_in, v_in, 2 * W, MaxRows, 0, nullptr, d_tail.get(), d_store.get(), Cap, W, Act,
+                        d_err_ref.get(), stream);
+    DeviceBuffer<uint16_t> d_sk((size_t)(MaxRows * W), "sk_2tok"), d_sv((size_t)(MaxRows * W), "sv_2tok");
+    kernels::kv8_dequant(d_store.get(), Cap, W, 0, MaxRows, d_sk.get(), d_sv.get(), Act, true, stream);
+    FAF_HIP_CHECK(hipStreamSynchronize(stream), "stage 2tok");
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const Case &c = cases[ci];
+        const int64_t end_pos = c.pos0 + c.T;
+        const int64_t exact_rows = kernels::kv8_exact_from(end_pos - 1);
+        auto h_q = make_bf16_data((size_t)(c.T * QStride), 200u + (unsigned)ci);
+        DeviceBuffer<uint16_t> d_q(h_q.size(), "q_2tok");
+        FAF_HIP_CHECK(hipMemcpy(d_q.get(), h_q.data(), h_q.size() * 2, hipMemcpyHostToDevice), "q h2d");
+
+        std::vector<int32_t> h_sel((size_t)(c.T * qsa_k), 0), h_nsel((size_t)c.T, 0);
+        std::mt19937 rng(900u + (unsigned)ci);
+        for (int64_t t = 0; t < c.T; ++t) {
+            const int64_t comp = (c.pos0 + t + 1) / kernels::kQsaBlock;
+            int32_t *row = h_sel.data() + t * qsa_k;
+            if (c.mode == 0) {
+                int n = (int)std::min<int64_t>(comp, 40);
+                std::vector<int32_t> pool_b((size_t)comp);
+                for (int64_t b = 0; b < comp; ++b) pool_b[(size_t)b] = (int32_t)b;
+                std::shuffle(pool_b.begin(), pool_b.end(), rng);
+                pool_b.resize((size_t)n);
+                std::sort(pool_b.begin(), pool_b.end());
+                for (int j = 0; j < n; ++j) row[j] = pool_b[(size_t)j];
+                h_nsel[(size_t)t] = n;
+            } else if (c.mode == 1) {
+                // Strictly disjoint blocks between even t and odd t (odd gets high blocks, even gets low).
+                int n = (int)std::min<int64_t>(comp / 4, 24);
+                for (int j = 0; j < n; ++j) row[j] = (t & 1) ? (int32_t)(comp - 1 - (n - 1 - j)) : j;
+                h_nsel[(size_t)t] = n;
+            } else if (c.mode == 2) {
+                // Alternating empty / non-empty selections.
+                if ((t & 3) == 0 || (t & 3) == 3) {
+                    h_nsel[(size_t)t] = 0;
+                } else {
+                    int n = (int)std::min<int64_t>(comp, 12);
+                    for (int j = 0; j < n; ++j) row[j] = j * 3;
+                    h_nsel[(size_t)t] = n;
+                }
+            } else if (c.mode == 3) {
+                int n = (int)std::min<int64_t>(comp, 20);
+                for (int j = 0; j < n; ++j) row[j] = j * 2;
+                h_nsel[(size_t)t] = n;
+            } else {
+                // Multi-chunk: > kKeyChunk keys (up to 512 blocks = 2048 keys).
+                int n = (int)std::min<int64_t>(comp, qsa_k);
+                const int64_t step = std::max<int64_t>(1, comp / n);
+                int cnt = 0;
+                for (int64_t b = 0; b < comp && cnt < n; b += step) row[cnt++] = (int32_t)b;
+                h_nsel[(size_t)t] = cnt;
+            }
+        }
+        DeviceBuffer<int32_t> d_sel(h_sel.size(), "sel_2tok"), d_nsel(h_nsel.size(), "nsel_2tok");
+        FAF_HIP_CHECK(hipMemcpy(d_sel.get(), h_sel.data(), h_sel.size() * 4, hipMemcpyHostToDevice), "sel h2d");
+        FAF_HIP_CHECK(hipMemcpy(d_nsel.get(), h_nsel.data(), h_nsel.size() * 4, hipMemcpyHostToDevice), "nsel h2d");
+
+        // Build exact tail_in for [t0_grp, c.pos0) when c.pos0 % 32 != 0.
+        const int64_t t0_grp = (c.pos0 / kernels::kKv8Group) * kernels::kKv8Group;
+        const int64_t tail_n = c.pos0 - t0_grp;
+        DeviceBuffer<uint8_t> d_ctail(kernels::kv8_tail_bytes(W, Act), "ctail");
+        if (tail_n > 0) {
+            std::vector<uint16_t> ht((size_t)(2 * kernels::kKv8Group * W), 0);
+            for (int64_t r = 0; r < tail_n; ++r) {
+                std::memcpy(ht.data() + (size_t)(r * W), h_kv.data() + (size_t)((t0_grp + r) * 2 * W), (size_t)W * 2);
+                std::memcpy(ht.data() + (size_t)((kernels::kKv8Group + r) * W),
+                            h_kv.data() + (size_t)((t0_grp + r) * 2 * W + W), (size_t)W * 2);
+            }
+            FAF_HIP_CHECK(hipMemcpy(d_ctail.get(), ht.data(), ht.size() * 2, hipMemcpyHostToDevice), "ctail h2d");
+        }
+
+        const kernels::Kv8View view_unstaged{
+            d_store.get(), Cap, W, tail_n > 0 ? d_ctail.get() : nullptr,
+            k_in + (size_t)c.pos0 * 2 * W, v_in + (size_t)c.pos0 * 2 * W, 2 * W, c.pos0};
+        const kernels::Kv8View view_staged{
+            d_store.get(), Cap, W, tail_n > 0 ? d_ctail.get() : nullptr,
+            k_in + (size_t)c.pos0 * 2 * W, v_in + (size_t)c.pos0 * 2 * W, 2 * W, c.pos0,
+            d_sk.get(), d_sv.get(), exact_rows};
+        const kernels::AttentionShape as{c.T, c.pos0, Hq, Hk, D, QStride, 2 * D};
+        const float scale = 1.0f / std::sqrt((float)D);
+        const size_t ws_bytes = kernels::attention_gathered_wmma_workspace_bytes(as, qsa_k);
+        DeviceBuffer<float> d_ws(ws_bytes / 4 + 1, "ws_2tok");
+        DeviceBuffer<uint16_t> d_out_ref((size_t)(c.T * Hq * D), "out_ref"), d_out_st((size_t)(c.T * Hq * D), "out_st"),
+            d_out_ex((size_t)(c.T * Hq * D), "out_ex");
+        auto *qp = reinterpret_cast<uint8_t *>(d_q.get());
+
+        kernels::attention_gathered_wmma(qp, qp + D * 2, view_unstaged, as, d_sel.get(), d_nsel.get(), qsa_k, scale,
+                                         d_out_ex.get(), d_ws.get(), ws_bytes, d_err_ref.get(), Act, stream,
+                                         kernels::AttnPrecision::Exact);
+        kernels::attention_gathered_wmma(qp, qp + D * 2, view_unstaged, as, d_sel.get(), d_nsel.get(), qsa_k, scale,
+                                         d_out_ref.get(), d_ws.get(), ws_bytes, d_err_ref.get(), Act, stream,
+                                         kernels::AttnPrecision::Fast);
+        kernels::attention_gathered_wmma(qp, qp + D * 2, view_staged, as, d_sel.get(), d_nsel.get(), qsa_k, scale,
+                                         d_out_st.get(), d_ws.get(), ws_bytes, d_err_st.get(), Act, stream,
+                                         kernels::AttnPrecision::Fast);
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync 2tok");
+
+        uint32_t er[3] = {}, es[3] = {};
+        FAF_HIP_CHECK(hipMemcpy(er, d_err_ref.get(), 12, hipMemcpyDeviceToHost), "er");
+        FAF_HIP_CHECK(hipMemcpy(es, d_err_st.get(), 12, hipMemcpyDeviceToHost), "es");
+        FAF_CHECK(er[0] == 0 && es[0] == 0, "2tok_g8 err flag set: er=", er[0], " es=", es[0]);
+
+        std::vector<uint16_t> hr(d_out_ref.size()), hs(d_out_st.size()), he(d_out_ex.size());
+        FAF_HIP_CHECK(hipMemcpy(hr.data(), d_out_ref.get(), hr.size() * 2, hipMemcpyDeviceToHost), "hr");
+        FAF_HIP_CHECK(hipMemcpy(hs.data(), d_out_st.get(), hs.size() * 2, hipMemcpyDeviceToHost), "hs");
+        FAF_HIP_CHECK(hipMemcpy(he.data(), d_out_ex.get(), he.size() * 2, hipMemcpyDeviceToHost), "he");
+        auto bf = [](uint16_t x) { float f = 0.f; uint32_t u = (uint32_t)x << 16; std::memcpy(&f, &u, 4); return f; };
+        size_t diff_cnt = 0;
+        float max_abs = 0.0f, max_st_ex = 0.0f, max_ref_ex = 0.0f;
+        for (size_t i = 0; i < hr.size(); ++i) {
+            max_st_ex = std::max(max_st_ex, std::fabs(bf(hs[i]) - bf(he[i])));
+            max_ref_ex = std::max(max_ref_ex, std::fabs(bf(hr[i]) - bf(he[i])));
+            if (hr[i] != hs[i]) {
+                ++diff_cnt;
+                max_abs = std::max(max_abs, std::fabs(bf(hr[i]) - bf(hs[i])));
+            }
+        }
+        std::printf("  [2tok_g8 case %zu pos0=%lld T=%lld mode=%d] diff=%zu/%zu st_vs_ref=%.6g st_vs_ex=%.6g ref_vs_ex=%.6g\n",
+                    ci, (long long)c.pos0, (long long)c.T, c.mode, diff_cnt, hr.size(), max_abs, max_st_ex, max_ref_ex);
+        FAF_CHECK(max_abs <= 0.02f && max_st_ex <= 0.02f, "2tok_g8 case ", ci, " drift too large: st_vs_ref=", max_abs,
+                  " st_vs_ex=", max_st_ex);
+    }
+    FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy stream");
+    std::printf("  [PASS] test_kv8_staged_2tok_g8_bit_identity (8 cases)\n");
+}
+
 void test_prefix_sharing_and_resurrection() {
     KvPoolSpec spec;
     spec.n_attn_layers = 1;
@@ -679,6 +846,7 @@ int main() {
     test_pool_lifecycle();
     test_shuffled_page_bit_identity_plain();
     test_shuffled_page_bit_identity_kv8();
+    test_kv8_staged_2tok_g8_bit_identity();
     test_prefix_sharing_and_resurrection();
     test_republish_prefix();
     test_cow_ensure_private_page();

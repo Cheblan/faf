@@ -700,8 +700,6 @@ const HIDDEN_BY_ARCH = {
     'literal-tags',
     'think-close-on-call',
   ]),
-  qwen4exp: new Set(['gdp-precision']),
-  qwen4moe: new Set(['gdp-precision']),
 };
 
 function Editor({ name, visible, missing, pathIssues, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
