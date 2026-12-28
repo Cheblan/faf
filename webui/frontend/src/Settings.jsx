@@ -1205,8 +1205,6 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             Permissions help
           </Button>
           <NetworkSettings unsaved={unsaved} />
-          <AutostartSetting />
-          <UpdateSetting />
           {onOpenSetup && (
             <>
               <Button
@@ -1229,6 +1227,10 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
               </Button>
             </>
           )}
+        </Box>
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 2.5, width: '100%' }}>
+          <AutostartSetting />
+          <UpdateSetting />
         </Box>
       </Box>
 

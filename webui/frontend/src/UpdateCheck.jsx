@@ -24,6 +24,10 @@ function updateCommand(version) {
   return `(set -o pipefail && curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/${version}/install.sh | bash -s -- --webui --version ${version})`;
 }
 
+function updateCommandDisplay(version) {
+  return `(set -o pipefail &&\n  curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/${version}/install.sh \\\n  | bash -s -- --webui --version ${version})`;
+}
+
 // Quiet opt-in toggle shown only inside Settings (off by default, zero outbound requests until enabled).
 export function UpdateSetting() {
   const [enabled, setEnabled] = useState(false);
@@ -86,10 +90,10 @@ export function UpdateSetting() {
   }
 
   return (
-    <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+    <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
       <Tooltip title="Off by default. When enabled, the Web UI backend checks GitHub Releases once every 24 hours (using ETag caching).">
         <FormControlLabel
-          sx={{ ml: 0, mr: 0 }}
+          sx={{ m: 0, gap: 1 }}
           control={
             <Switch
               size="small"
@@ -170,7 +174,7 @@ export function UpdateChip({ disabled }) {
   return (
     <>
       <Chip
-        icon={<SystemUpdateAltRounded sx={{ fontSize: 16 }} />}
+        icon={<SystemUpdateAltRounded />}
         label={`${info.latest_version} available`}
         color="primary"
         variant="filled"
@@ -180,8 +184,26 @@ export function UpdateChip({ disabled }) {
           right: { xs: 14, sm: 20 },
           bottom: { xs: 'calc(76px + env(safe-area-inset-bottom))', sm: 20 },
           zIndex: (theme) => theme.zIndex.appBar + 1,
+          height: 36,
+          px: 1.75,
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 0.75,
           fontWeight: 500,
           boxShadow: 3,
+          '& .MuiChip-icon': {
+            m: 0,
+            fontSize: 17,
+            display: 'block',
+          },
+          '& .MuiChip-label': {
+            px: 0,
+            py: 0,
+            lineHeight: 1,
+            display: 'inline-flex',
+            alignItems: 'center',
+          },
         }}
       />
       <Dialog open={open} onClose={() => setOpen(false)} maxWidth="sm" fullWidth>
@@ -210,12 +232,12 @@ export function UpdateChip({ disabled }) {
                   bgcolor: 'md.surfaceContainer',
                   fontFamily: mono,
                   fontSize: 12,
+                  lineHeight: 1.55,
                   overflowX: 'auto',
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-all',
+                  whiteSpace: 'pre',
                 }}
               >
-                {cmd}
+                {updateCommandDisplay(info.latest_version)}
               </Box>
               <Box>
                 <Button size="small" variant="tonal" startIcon={<ContentCopyRounded />} onClick={copy}>
