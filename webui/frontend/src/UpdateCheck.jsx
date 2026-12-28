@@ -97,7 +97,6 @@ export function UpdateSetting() {
           sx={{ m: 0, gap: 1 }}
           control={
             <Switch
-              size="small"
               checked={enabled}
               disabled={!loaded || busy}
               onChange={toggle}
