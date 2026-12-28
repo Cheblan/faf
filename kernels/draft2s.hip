@@ -457,7 +457,7 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 // Bit-identical to linear_q_dense_kernel<8> (kernels/linear_q_common.hpp): 8/KS candidate rows per 256-thread
-// block, kChunk=32 two-phase FMA, ascending ks partial-sum reduction. Zero-ULP parity with Full Q8.
+// block, QuantTraits<8>::kChunk=16 (kTwoPhaseFma=false), ascending ks partial-sum reduction. Zero-ULP parity with Full Q8.
 template <int KS>
 __global__ void __launch_bounds__(kGatherThreads)
     q8_gather_rows_exact_kernel(const uint16_t *__restrict__ x, const Q8DeviceView w,
@@ -469,7 +469,7 @@ __global__ void __launch_bounds__(kGatherThreads)
                                 float lora_scale) {
     constexpr int kWaves = kGatherThreads / 32;  // 8
     constexpr int kRowsPerBlock = kWaves / KS;
-    constexpr int kChunk = 32;
+    constexpr int kChunk = 16;
     __shared__ float part[kRowsPerBlock][KS];
 
     const int t = blockIdx.y;
@@ -489,56 +489,25 @@ __global__ void __launch_bounds__(kGatherThreads)
     float acc = 0.0f;
 
     for (int64_t k = ((int64_t)ks * warpSize + lane) * kChunk; k < w.K; k += stride) {
-        const uint4 *qp = reinterpret_cast<const uint4 *>(w.q + (int64_t)orig_id * w.K + k);
-        const uint4 q0 = qp[0], q1 = qp[1];
-        const uint32_t w0[4] = {q0.x, q0.y, q0.z, q0.w};
-        const uint32_t w1[4] = {q1.x, q1.y, q1.z, q1.w};
+        const int64_t c = k / kChunk;
+        const uint4 lo = reinterpret_cast<const uint4 *>(w.q + (int64_t)orig_id * w.K)[c];
         const int64_t grp = k / w.G;
         const float s = bf16_bits_to_f32(w.scale[(int64_t)orig_id * n_grp + grp]);
         const float mn = bf16_bits_to_f32(w.minv[(int64_t)orig_id * n_grp + grp]);
-
-        uint32_t cp[16];
+        const uint32_t w0[4] = {lo.x, lo.y, lo.z, lo.w};
+        uint32_t cp[8];
+#pragma unroll
+        for (int p = 0; p < 8; ++p) cp[p] = q8_code_pair(w0, p);
+        const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)t * w.K + k);
+        const uint4 u0 = xp[0], u1 = xp[1];
+        const uint32_t xw[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+        float dot = 0.f, xsum = 0.f;
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
-            cp[p] = q8_code_pair(w0, p);
-            cp[8 + p] = q8_code_pair(w1, p);
+            dot = dot2(xw[p], cp[p], dot);
+            xsum = dot2(xw[p], kOnePair, xsum);
         }
-
-        const uint4 *xp = reinterpret_cast<const uint4 *>(x + (int64_t)t * w.K + k);
-        {
-            const uint4 u0 = xp[0], u1 = xp[1];
-            const uint32_t xw0[4] = {u0.x, u0.y, u0.z, u0.w};
-            const uint32_t xw1[4] = {u1.x, u1.y, u1.z, u1.w};
-            float dot = 0.f, xsum = 0.f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                dot = dot2(xw0[j], cp[j], dot);
-                xsum = dot2(xw0[j], kOnePair, xsum);
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                dot = dot2(xw1[j], cp[4 + j], dot);
-                xsum = dot2(xw1[j], kOnePair, xsum);
-            }
-            acc = fmaf(s, dot, fmaf(mn, xsum, acc));
-        }
-        {
-            const uint4 u2 = xp[2], u3 = xp[3];
-            const uint32_t xw2[4] = {u2.x, u2.y, u2.z, u2.w};
-            const uint32_t xw3[4] = {u3.x, u3.y, u3.z, u3.w};
-            float dot = 0.f, xsum = 0.f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                dot = dot2(xw2[j], cp[8 + j], dot);
-                xsum = dot2(xw2[j], kOnePair, xsum);
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                dot = dot2(xw3[j], cp[12 + j], dot);
-                xsum = dot2(xw3[j], kOnePair, xsum);
-            }
-            acc = fmaf(s, dot, fmaf(mn, xsum, acc));
-        }
+        acc = fmaf(s, dot, fmaf(mn, xsum, acc));
     }
 
     for (int off = warpSize / 2; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
@@ -1037,8 +1006,8 @@ void draft2s_forward(const void *x_bf16, const Draft2SParams &p, int64_t T, int6
     preview_compact_kernel<<<hgrid, kThreads, 0, stream>>>(preview, p.V, n_valid, thr24, gt_tot, p.cap, cand_idx, cnt_gt,
                                                            cnt_eq);
 
-    // Stage 3: exact Q8 dot products on gathered candidates (0-ULP parity with linear_q_dense_kernel<8> when K%32==0)
-    const int ks = (p.W_q8.K % 32 == 0 && p.W_q8.G >= 32 && (p.W_q8.G % 32) == 0) ? linear_q_split_k<8>(p.W_q8.K) : 0;
+    // Stage 3: exact Q8 dot products on gathered candidates (0-ULP parity with linear_q_dense_kernel<8> when K%16==0)
+    const int ks = (p.W_q8.K % 16 == 0 && p.W_q8.G >= 16 && (p.W_q8.G % 16) == 0) ? linear_q_split_k<8>(p.W_q8.K) : 0;
     const uint16_t *lb = lora ? lora->b : nullptr;
     const float *lz = lora ? lora->z : nullptr;
     const int lrk = lora ? (int)lora->rank : 0;
