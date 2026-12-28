@@ -1320,6 +1320,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         (use_uncensor ? "+uncensor" : "") +
         (backend.session().batch_mtp_dsa() ? "+mtp_batch_dsa" : "") +
         (backend.session().batch_mtp_catchup() ? "+mtp_batch_catchup" : "") +
+        (backend.session().decode_wr() ? "+ht4_decode_wr" : "") +
         "+mistral5_solo16_batch16";
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;

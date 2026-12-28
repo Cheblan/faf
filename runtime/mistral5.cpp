@@ -1882,7 +1882,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             ht4_x_packed_ = false;
         }
     } else if (mixer_y_rot_ready) {
-        if (decode_wr_ && decode && !ablit_ && (ffn_w1_ht4 || shared_w1_ht4)) {
+        if (decode && decode_wr() && (ffn_w1_ht4 || shared_w1_ht4)) {
             const auto &w1 = ffn_w1_ht4 ? b.ffn_w1.ht4 : b.shared_w1.ht4;
             const auto &w2 = ffn_w1_ht4 ? b.ffn_w2.ht4 : b.shared_w2.ht4;
             // Reserve both projections now so the FFN cannot reallocate its input after the fused write.

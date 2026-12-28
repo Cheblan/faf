@@ -298,6 +298,7 @@ public:
     kernels::GdpPrecision gdp_precision() const { return gdp_precision_; }
     bool batch_mtp_dsa() const { return batch_mtp_dsa_; }
     bool batch_mtp_catchup() const { return batch_mtp_catchup_; }
+    bool decode_wr() const { return decode_wr_ && !ablit_; }
 
     // Optional calibration capture hook fired per MoE block after moe_down_proj & router top-k.
     using MoeLatHook =
