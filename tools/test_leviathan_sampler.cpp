@@ -1398,6 +1398,19 @@ int main() {
                   "borderline p0=0.9655 < p_guard=0.98 must use v[1] as floor");
         FAF_CHECK(cand_guard_covered(p_nuc, v_border.data(), id20.data(), kCands, 1000, 1.0f, 6.5f),
                   "borderline p0=0.9655 covered when v[1]-cutoff > margin");
+        // Non-finite u_miss (+inf / NaN) must fail closed, never disable the guard.
+        FAF_CHECK(!cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000,
+                                      std::numeric_limits<float>::infinity(), 0.0f),
+                  "+inf u_miss must fail closed");
+        FAF_CHECK(!cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000,
+                                      std::numeric_limits<float>::quiet_NaN(), 0.0f),
+                  "NaN u_miss must fail closed");
+        // may_ban filtering: banning top0 (id=10) exposes runner-up v[1]=18, which fails against u_miss=19.
+        const std::vector<int32_t> ban_top0 = {10};
+        FAF_CHECK(cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000, 19.0f, 0.0f),
+                  "without may_ban, top0=28 > 19 passes");
+        FAF_CHECK(!cand_guard_covered(p_greedy, v_peak.data(), id20.data(), kCands, 1000, 19.0f, 0.0f, &ban_top0),
+                  "with may_ban={10}, runner-up v[1]=18 <= 19 must fail");
         std::printf("%-28s ok\n", "cand_guard_covered top_p");
     }
     // shortlist_covers with exact may_ban list (Mistral 5 top_k=0, min_p=0.005 fast path).

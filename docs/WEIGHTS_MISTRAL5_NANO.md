@@ -27,7 +27,7 @@ This document specifies the quantization geometry, `.faf` v6 binary layout, two-
 | **GDP Body (`gdp_qkv`, `gdp_out`, ×32)** | **Block-16 LDLQ `HT4`** | **`Q8_G64`** | `linear_ht4` (`FWHT-128`) / `Panel16` `linear_q8` |
 | **DSA Attention (`attn_qkv`, `attn_o`, ×8)** | **Block-16 LDLQ `HT4`** | **`Q8_G64`** | `linear_ht4` (`FWHT-128`) / `Panel16` `linear_q8` |
 | **Dense FFN & Shared Experts (`dense_ffn`, `sh_w1/w2`)** | **Block-16 LDLQ `HT4`** | **`Q8_G64`** | `linear_ht4` (`FWHT-128`) / `Panel16` `linear_q8` |
-| **`latent_proj`, `lm_head`, `mtp.*`, `tok_embeddings`** | **`Q8_G64`** | **`Q8_G64`** | `Panel16` / `draft2s` + `lm_head_2s` Act-PCA (`R=512`) |
+| **`latent_proj`, `lm_head`, `mtp.*`, `tok_embeddings`** | **`Q8_G64`** | **`Q8_G64`** | `Panel16` / `draft2s` (`R=512`) + `lm_head_2s` (`R=1024`) Act-PCA |
 | **MoE Router, Norms, Conv1D, Wide Residual Logits** | **BF16 / FP32** | **BF16 / FP32** | Native BF16 / FP32 |
 
 ---
