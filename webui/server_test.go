@@ -995,3 +995,33 @@ func TestWebuiConfigAndMultiRootPaths(t *testing.T) {
 		t.Fatalf("expected lora from second root, got %v", loras)
 	}
 }
+
+func TestStaticBrandAssets(t *testing.T) {
+	e := newEnv(t, 0)
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"favicon.svg", "<svg xmlns='http://www.w3.org/2000/svg'></svg>", "image/svg+xml"},
+		{"manifest.webmanifest", `{"name":"faf"}`, "application/manifest+json"},
+		{"icon-192.png", "pngdata", "image/png"},
+	}
+	for _, tc := range cases {
+		must(t, os.WriteFile(filepath.Join(e.static, tc.name), []byte(tc.body), 0o644))
+		resp, err := http.Get(e.url + "/" + tc.name)
+		must(t, err)
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		must(t, err)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, want 200", tc.name, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, tc.want) {
+			t.Fatalf("%s: Content-Type %q, want prefix %q", tc.name, got, tc.want)
+		}
+		if string(data) != tc.body {
+			t.Fatalf("%s: body mismatch", tc.name)
+		}
+	}
+}

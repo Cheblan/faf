@@ -13,9 +13,9 @@ import TableRow from '@mui/material/TableRow';
 import Typography from '@mui/material/Typography';
 import { Fragment, useState } from 'react';
 import Charts, { isNoisyMetric, useCharts } from './Charts.jsx';
-import { mono } from './theme.jsx';
+import { cardSurface, mono } from './theme.jsx';
 import { Info, SearchField, segmented, srOnly } from './ui.jsx';
-import { api, count, duration, usePoll } from './util.js';
+import { count, duration } from './util.js';
 
 const sampleKey = (m) => {
   const tags = Object.entries(m.labels).map(([k, v]) => `${k}="${v}"`).join(',');
@@ -41,14 +41,14 @@ function Meter({ fraction, label }) {
       aria-valuenow={Math.round(percent)}
       sx={{ display: 'flex', gap: '4px', height: 8 }}
     >
-      {percent > 0 && <Box sx={{ width: `${percent}%`, minWidth: 8, borderRadius: '4px', bgcolor: 'md.primary' }} />}
+      {percent > 0 && <Box sx={{ width: `${percent}%`, minWidth: 8, borderRadius: '4px', bgcolor: 'md.secondary' }} />}
       <Box
         sx={{
           flex: 1,
           position: 'relative',
           borderRadius: '4px',
-          bgcolor: 'md.secondaryContainer',
-          '&::after': { content: '""', position: 'absolute', right: 2, top: 2, width: 4, height: 4, borderRadius: '50%', bgcolor: 'md.primary' },
+          bgcolor: 'md.surfaceContainerHigh',
+          '&::after': { content: '""', position: 'absolute', right: 2, top: 2, width: 4, height: 4, borderRadius: '50%', bgcolor: 'md.secondary' },
         }}
       />
     </Box>
@@ -78,7 +78,7 @@ function Metrics({ samples, help, charts }) {
         />
         <SearchField label="Filter metrics" value={filter} onChange={setFilter} sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, minWidth: 0 }} />
       </Box>
-      <Box sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '16px', overflow: 'hidden' }}>
+      <Box sx={[cardSurface('neutral'), { borderRadius: '20px', overflow: 'hidden' }]}>
         <Table size="small" sx={{ tableLayout: 'fixed', '& tr:last-of-type td': { border: 0 }, '& td': { py: 0.25, overflowWrap: 'anywhere' } }}>
           <TableHead>
             <TableRow>
@@ -142,23 +142,9 @@ function Metrics({ samples, help, charts }) {
   );
 }
 
-export default function Status({ active, data, offline }) {
-  const [metrics, setMetrics] = useState({ metrics: null, help: {}, type: {} });
-  const [error, setError] = useState(null);
+export default function Status({ active, data, offline, metrics = { metrics: null, help: {}, type: {} }, metricsError = null }) {
   const charts = useCharts();
-
-  usePoll(
-    async () => {
-      try {
-        setMetrics(await api('/api/metrics'));
-        setError(null);
-      } catch (e) {
-        setError(e.message);
-      }
-    },
-    2000,
-    active && !offline,
-  );
+  const error = metricsError;
 
   if (!active) return null;
 
@@ -197,11 +183,18 @@ export default function Status({ active, data, offline }) {
         <>
           <Box
             component="dl"
-            sx={{
-              display: 'grid',
-              gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(3, minmax(0, 1fr))', md: 'repeat(6, minmax(0, 1fr))' },
-              gap: 1, m: 0, px: 2, py: 1.5, borderRadius: '16px', bgcolor: 'md.surfaceContainer',
-            }}
+            sx={[
+              cardSurface('neutral'),
+              {
+                display: 'grid',
+                gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(3, minmax(0, 1fr))', md: 'repeat(6, minmax(0, 1fr))' },
+                gap: 1.5,
+                m: 0,
+                px: 2.5,
+                py: 2,
+                borderRadius: '20px',
+              },
+            ]}
           >
             {facts.map(([term, value]) => (
               <Box key={term} sx={{ gridColumn: term === 'Backend' ? '1 / -1' : 'auto' }}>

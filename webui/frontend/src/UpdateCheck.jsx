@@ -16,7 +16,7 @@ import Switch from '@mui/material/Switch';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useEffect, useState } from 'react';
-import { mono } from './theme.jsx';
+import { mix, mono } from './theme.jsx';
 import { api } from './util.js';
 
 const POLL_MS = 15 * 60 * 1000;
@@ -131,7 +131,7 @@ export function UpdateSetting() {
 }
 
 // Floating bottom-right badge shown ONLY when check_updates is enabled.
-export function UpdateChip({ disabled }) {
+export function UpdateChip({ disabled, onInfo }) {
   const [info, setInfo] = useState(null);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -143,7 +143,10 @@ export function UpdateChip({ disabled }) {
     const load = () => {
       api('/api/update')
         .then((data) => {
-          if (!cancelled) setInfo(data);
+          if (!cancelled) {
+            setInfo(data);
+            onInfo?.(data);
+          }
         })
         .catch(() => {});
     };
@@ -155,16 +158,17 @@ export function UpdateChip({ disabled }) {
       clearInterval(timer);
       window.removeEventListener('faf:update-setting-changed', load);
     };
-  }, [disabled]);
+  }, [disabled, onInfo]);
 
   if (!info?.enabled) return null;
   const hasUpdate = Boolean(info.update_available && info.latest_version);
   if (!hasUpdate && !info.checked_at) return null;
 
   const cmd = hasUpdate ? updateCommand(info.latest_version) : '';
-  const releaseURL = hasUpdate
+  const latestURL = info.latest_version
     ? (info.release_url || `https://github.com/Cheblan/faf/releases/tag/${info.latest_version}`)
     : '';
+  const releaseURL = hasUpdate ? latestURL : '';
 
   async function copy() {
     try {
@@ -189,40 +193,108 @@ export function UpdateChip({ disabled }) {
 
   return (
     <>
-      <Chip
-        icon={hasUpdate ? <SystemUpdateAltRounded /> : <CheckCircleOutlineRounded />}
-        label={hasUpdate ? `${info.latest_version} available` : 'Up to date'}
-        color={hasUpdate ? 'primary' : 'default'}
-        variant={hasUpdate ? 'filled' : 'outlined'}
-        onClick={() => setOpen(true)}
-        sx={{
-          position: 'fixed',
-          right: { xs: 14, sm: 20 },
-          bottom: { xs: 'calc(76px + env(safe-area-inset-bottom))', sm: 20 },
-          zIndex: (theme) => theme.zIndex.appBar + 1,
-          height: 36,
-          px: 1.75,
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: 0.75,
-          fontWeight: 500,
-          boxShadow: hasUpdate ? 3 : 1,
-          bgcolor: hasUpdate ? undefined : 'md.surfaceContainerHigh',
-          '& .MuiChip-icon': {
-            m: 0,
-            fontSize: 17,
-            display: 'block',
-          },
-          '& .MuiChip-label': {
-            px: 0,
-            py: 0,
-            lineHeight: 1,
+      {hasUpdate ? (
+        <Chip
+          icon={<SystemUpdateAltRounded />}
+          label={`${info.latest_version} available`}
+          color="primary"
+          variant="filled"
+          onClick={() => setOpen(true)}
+          sx={{
+            position: 'fixed',
+            right: { xs: 14, sm: 20 },
+            bottom: { xs: 'calc(76px + env(safe-area-inset-bottom))', sm: 20 },
+            zIndex: (theme) => theme.zIndex.appBar + 1,
+            height: 36,
+            px: 1.75,
             display: 'inline-flex',
             alignItems: 'center',
-          },
-        }}
-      />
+            justifyContent: 'center',
+            gap: 0.75,
+            fontWeight: 600,
+            borderRadius: '999px',
+            border: '1px solid',
+            borderColor: 'md.primary',
+            boxShadow: '0 4px 14px rgb(0 0 0 / .24)',
+            bgcolor: 'md.primary',
+            color: 'md.onPrimary',
+            '& .MuiChip-icon': { m: 0, fontSize: 17, display: 'block', color: 'inherit' },
+            '& .MuiChip-label': { px: 0, py: 0, lineHeight: 1, display: 'inline-flex', alignItems: 'center' },
+          }}
+        />
+      ) : (
+        <Box
+          sx={(theme) => {
+            const c = theme.vars.palette.md;
+            return {
+              position: 'fixed',
+              right: { xs: 14, sm: 20 },
+              bottom: { xs: 'calc(76px + env(safe-area-inset-bottom))', sm: 18 },
+              zIndex: theme.zIndex.appBar + 1,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '9px',
+              typography: 'caption',
+              fontWeight: 500,
+              lineHeight: 1,
+              letterSpacing: '0.01em',
+              color: c.onSurfaceVariant,
+              ...theme.applyStyles('dark', { color: '#8a8a98' }),
+              '& .status': {
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                lineHeight: 1,
+                userSelect: 'none',
+              },
+              '& .status svg': {
+                fontSize: 15,
+                margin: '0 -1px',
+                display: 'block',
+              },
+              '& .sep': {
+                display: 'inline-block',
+                width: 3,
+                height: 3,
+                borderRadius: '50%',
+                backgroundColor: 'currentColor',
+                opacity: 0.45,
+                flexShrink: 0,
+              },
+              '& .check-btn': {
+                appearance: 'none',
+                background: 'none',
+                border: 0,
+                padding: '4px 6px',
+                margin: '-4px -6px',
+                borderRadius: '6px',
+                cursor: 'pointer',
+                font: 'inherit',
+                fontWeight: 500,
+                lineHeight: 1,
+                color: c.primary,
+                transition: 'color 120ms ease, background-color 120ms ease',
+                '&:hover': {
+                  backgroundColor: mix(c.primary, 10),
+                },
+                '&:focus-visible': {
+                  outline: `2px solid ${c.primary}`,
+                  outlineOffset: 2,
+                },
+              },
+            };
+          }}
+        >
+          <span className="status">
+            <CheckCircleOutlineRounded />
+            <span>Up to date</span>
+          </span>
+          <span className="sep" aria-hidden="true" />
+          <button type="button" className="check-btn" onClick={() => setOpen(true)}>
+            Check now
+          </button>
+        </Box>
+      )}
       {hasUpdate ? (
         <Dialog open={open} onClose={() => setOpen(false)} maxWidth="sm" fullWidth>
           <DialogTitle>Update available: {info.latest_version}</DialogTitle>
@@ -246,8 +318,10 @@ export function UpdateChip({ disabled }) {
                   sx={{
                     m: 0,
                     p: 1.5,
-                    borderRadius: '12px',
-                    bgcolor: 'md.surfaceContainer',
+                    borderRadius: '14px',
+                    bgcolor: 'md.surfaceContainerLowest',
+                    border: '1px solid',
+                    borderColor: 'md.outlineVariant',
                     fontFamily: mono,
                     fontSize: 12,
                     lineHeight: 1.55,
@@ -277,8 +351,25 @@ export function UpdateChip({ disabled }) {
           <DialogTitle>Up to date</DialogTitle>
           <DialogContent sx={{ display: 'grid', gap: 1 }}>
             <Typography variant="body2" color="text.secondary">
-              Running <Box component="span" sx={{ fontFamily: mono, color: 'text.primary' }}>{info.current_version}</Box>
-              {info.latest_version ? ` (latest: ${info.latest_version})` : ''}.
+              Running <Box component="span" sx={{ fontFamily: mono, color: 'text.primary', fontVariantNumeric: 'tabular-nums' }}>{info.current_version}</Box>
+              {info.latest_version ? (
+                <>
+                  {' ('}
+                  <Link
+                    href={latestURL}
+                    target="_blank"
+                    rel="noreferrer"
+                    underline="hover"
+                    sx={{ color: 'md.info' }}
+                  >
+                    latest:{' '}
+                    <Box component="span" sx={{ fontFamily: mono, fontVariantNumeric: 'tabular-nums' }}>
+                      {info.latest_version}
+                    </Box>
+                  </Link>
+                  {')'}
+                </>
+              ) : ''}.
             </Typography>
             <Typography variant="body2">
               {info.error ? info.error : "Really no updates, I'm not hiding anything :)"}

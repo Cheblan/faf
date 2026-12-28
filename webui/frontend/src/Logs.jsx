@@ -209,11 +209,14 @@ export default function Logs({ lines, error }) {
           minHeight: 120,
           overflow: 'auto',
           py: 1.5,
-          borderRadius: '16px',
-          bgcolor: 'md.surfaceContainer',
+          borderRadius: '20px',
+          bgcolor: 'md.surfaceContainerLowest',
+          border: '1px solid',
+          borderColor: 'md.outlineVariant',
           fontFamily: mono,
           fontSize: '0.75rem',
           lineHeight: 1.7,
+          fontVariantNumeric: 'tabular-nums',
           '&:focus-visible': { outline: 2, outlineStyle: 'solid', outlineColor: 'md.primary' },
         }}
       >

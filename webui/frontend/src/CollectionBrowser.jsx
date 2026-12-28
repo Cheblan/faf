@@ -9,7 +9,7 @@ import MenuItem from '@mui/material/MenuItem';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useEffect, useRef, useState } from 'react';
-import { mono } from './theme.jsx';
+import { cardSurface, mono } from './theme.jsx';
 import { api, gib } from './util.js';
 
 const hub = 'https://huggingface.co';
@@ -228,7 +228,7 @@ export default function CollectionBrowser({ models, onClose, onSelectCustom, ini
       {inspectError && <Typography role="alert" color="error" variant="body2">{inspectError}</Typography>}
 
       {inspected && (
-        <Box sx={{ bgcolor: 'md.surfaceContainer', p: 1.5, borderRadius: '12px', display: 'grid', gap: 1.25 }}>
+        <Box sx={[cardSurface('neutral'), { p: 1.75, borderRadius: '16px', display: 'grid', gap: 1.25 }]}>
           <Typography variant="subtitle2" color="text.primary">{inspected.repo}</Typography>
           <TextField
             select
