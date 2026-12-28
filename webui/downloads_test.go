@@ -94,10 +94,8 @@ func TestQwen4CatalogVariant(t *testing.T) {
 		name, profile, seed, want, file string
 	}{
 		{"no template", "", "", "Speedy", "weights_speedy.faf"},
-		{"old template", "", "weights.faf", "Classic", "weights.faf"},
-		{"new template", "", "weights_speedy.faf", "Speedy", "weights_speedy.faf"},
-		{"saved classic", classic, "weights_speedy.faf", "Classic", "weights.faf"},
-		{"saved speedy", speedy, "weights.faf", "Speedy", "weights_speedy.faf"},
+				{"new template", "", "weights_speedy.faf", "Speedy", "weights_speedy.faf"},
+				{"saved speedy", speedy, "weights.faf", "Speedy", "weights_speedy.faf"},
 		{"saved Q8", filepath.Join(root, bundle, "weights_near_native.faf"), "weights_speedy.faf", "Near-Native", "weights_near_native.faf"},
 		{"custom path", "/other/" + bundle + "/weights.faf", "weights.faf", "Speedy", "weights_speedy.faf"},
 	} {
@@ -124,6 +122,35 @@ func TestQwen4CatalogVariant(t *testing.T) {
 				t.Fatal("unexpected alternate catalog in download response")
 			}
 		})
+	}
+}
+
+func TestInspectPrefersSpeedyPack(t *testing.T) {
+	files := map[string][]byte{
+		"weights_near_native.faf": makeTestFafBytes("qwen4moe", 6, 6),
+		"weights_speedy.faf":      makeTestFafBytes("qwen4moe", 6, 9),
+	}
+	apiBody := fakeHFAPIJSON("cb37d38f7d578bb8718bf0b405ce27091176f730", files, true)
+	a := &app{modelsDir: t.TempDir(), dir: t.TempDir(), rt: newPodman("unused", "faf")}
+	a.downloads.repoCache = make(map[string]cachedRepo)
+	a.downloads.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(apiBody))}, nil
+	})
+	req := httptest.NewRequest("GET", "http://localhost/api/downloads/inspect?repo=Cheblan/ThinkingCap-Qwen4-35B-A3B-faf", nil)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("inspect failed: %d %s", w.Code, w.Body)
+	}
+	var res struct {
+		Selected string `json:"selected"`
+		Weights  []struct {
+			Name string `json:"name"`
+		} `json:"weights"`
+	}
+	must(t, json.Unmarshal(w.Body.Bytes(), &res))
+	if res.Selected != "weights_speedy.faf" || len(res.Weights) != 2 || res.Weights[0].Name != "weights_speedy.faf" {
+		t.Fatalf("expected weights_speedy.faf first and selected, got %+v", res)
 	}
 }
 

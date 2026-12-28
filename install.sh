@@ -34,7 +34,7 @@ hf_dry_skip=0
 bundle_meta() {
     case "$1" in
         qwen4-35b-a3b)
-            repo=Cheblan/Qwen4-35B-A3B-faf
+            repo=Cheblan/ThinkingCap-Qwen4-35B-A3B-faf
             dir=Qwen4-35B-A3B-faf
             local w=${2:-weights_speedy.faf}
             case "$w" in
@@ -85,7 +85,10 @@ if wanted_raw and wanted_raw[0] == "__auto__":
             sys.exit(f"weights file {req_w!r} not found in {repo}")
         w = req_w
     else:
-        cands = [n for n in siblings if n.endswith(".faf") and n != "vision.faf"]
+        cands = sorted(
+            (n for n in siblings if n.endswith(".faf") and n != "vision.faf"),
+            key=lambda n: (0 if "speedy" in n.lower() else 1, n),
+        )
         if not cands:
             sys.exit(f"no .faf weights files found in {repo}")
         w = cands[0]

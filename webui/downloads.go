@@ -341,6 +341,17 @@ func (a *app) inspectHFSource(ctx context.Context, repo, rawURL, wantedWeights s
 	if len(weights) == 0 {
 		return nil, fail(http.StatusNotFound, "no .faf weights files found in %s", repo)
 	}
+	slices.SortFunc(weights, func(a, b map[string]any) int {
+		an, bn := a["name"].(string), b["name"].(string)
+		as, bs := strings.Contains(strings.ToLower(an), "speedy"), strings.Contains(strings.ToLower(bn), "speedy")
+		if as != bs {
+			if as {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(an, bn)
+	})
 	selected := wantedWeights
 	if selected == "" {
 		selected = weights[0]["name"].(string)
@@ -569,8 +580,10 @@ func pickCustomBundleFiles(info hfRepoInfo, wantedWeights string) []string {
 			continue
 		}
 		byName[s.RFilename] = true
-		if firstWeights == "" && strings.HasSuffix(s.RFilename, ".faf") && s.RFilename != "vision.faf" {
-			firstWeights = s.RFilename
+		if strings.HasSuffix(s.RFilename, ".faf") && s.RFilename != "vision.faf" {
+			if firstWeights == "" || (strings.Contains(strings.ToLower(s.RFilename), "speedy") && !strings.Contains(strings.ToLower(firstWeights), "speedy")) {
+				firstWeights = s.RFilename
+			}
 		}
 	}
 	weights := wantedWeights
