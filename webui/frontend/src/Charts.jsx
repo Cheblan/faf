@@ -1,4 +1,5 @@
 import CloseRounded from '@mui/icons-material/CloseRounded';
+import DragIndicatorRounded from '@mui/icons-material/DragIndicatorRounded';
 import PushPinRounded from '@mui/icons-material/PushPinRounded';
 import Alert from '@mui/material/Alert';
 import Autocomplete, { createFilterOptions } from '@mui/material/Autocomplete';
@@ -26,6 +27,7 @@ const RANGES = [
 const HEIGHT = 200;
 const MAX_POINTS = 360;
 const MAX_QUERIED = 200;
+const RATE_WINDOW = 15;
 
 // Generation and prefill differ by orders of magnitude, so each gets its own axis and chart.
 const DEFAULTS = {
@@ -236,10 +238,22 @@ export function useCharts() {
       setCustomCharts(charts.filter((c) => chartId(c) !== id));
       setPreset('custom');
     },
+    move: (fromId, toId) => {
+      if (!fromId || !toId || fromId === toId) return;
+      const from = charts.findIndex((c) => chartId(c) === fromId);
+      const to = charts.findIndex((c) => chartId(c) === toId);
+      if (from === -1 || to === -1) return;
+      const next = [...charts];
+      const [item] = next.splice(from, 1);
+      next.splice(to, 0, item);
+      setCustomCharts(next);
+      setPreset('custom');
+    },
   };
 }
 
-// Counters become per-second rates; a hole in time (engine down) breaks the line.
+// Counters become per-second rates over a ~15 s (3-sample) sliding window (damps single-chunk aliasing);
+// a hole in time (engine down) or a counter reset breaks the line.
 function rows({ t, series, interval }, { series: wanted, scale = 1 }, range) {
   const out = [];
   const count = wanted.length;
@@ -252,11 +266,21 @@ function rows({ t, series, interval }, { series: wanted, scale = 1 }, range) {
     }
     const row = { t: new Date(time * 1000) };
     wanted.forEach(({ key, rate }, n) => {
-      let value = series[key]?.[i] ?? null;
+      const values = series[key];
+      let value = values?.[i] ?? null;
       if (rate) {
-        const before = i > 0 && !gap ? series[key]?.[i - 1] : null;
-        // A falling counter means the engine restarted: leave a hole.
-        value = value != null && before != null && value >= before ? (value - before) / (time - t[i - 1]) : null;
+        let prev = null;
+        if (value != null && !gap) {
+          for (let j = i - 1; j >= 0; j--) {
+            if (t[j + 1] - t[j] > 3 * interval) break;
+            const cur = values?.[j + 1];
+            const earlier = values?.[j];
+            if (cur == null || earlier == null || cur < earlier) break;
+            prev = j;
+            if (time - t[j] >= RATE_WINDOW) break;
+          }
+        }
+        value = prev != null ? (value - values[prev]) / (time - t[prev]) : null;
       }
       row[`s${n}`] = value == null ? null : value * scale;
     });
@@ -309,8 +333,29 @@ function findNearestIndex(data, targetMs, maxDistMs) {
   return bestDiff <= maxDistMs ? bestIdx : null;
 }
 
-function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogglePin, onRemove, compactEmpty }) {
+function Chart({
+  id,
+  spec,
+  history,
+  range,
+  activeTime,
+  isPinned,
+  onHoverTime,
+  onTogglePin,
+  onRemove,
+  compactEmpty,
+  isDragging,
+  isDropTarget,
+  onDragStart,
+  onDragOver,
+  onDragLeave,
+  onDrop,
+  onDragEnd,
+  onMoveBy,
+  handleRef,
+}) {
   const [hidden, setHidden] = useState(() => new Set());
+  const [dragArmed, setDragArmed] = useState(false);
   const data = useMemo(() => (history ? rows(history, spec, range) : []), [history, spec, range]);
   const empty = !data.some((row) => spec.series.some((_, n) => row[`s${n}`] != null));
   const end = history ? Math.max(history.now, (history.t.at(-1) ?? 0) * 1000) : 0;
@@ -352,13 +397,94 @@ function Chart({ spec, history, range, activeTime, isPinned, onHoverTime, onTogg
   return (
     <Box
       component="li"
+      draggable={dragArmed}
+      onDragStart={(e) => {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', id);
+        onDragStart(id);
+      }}
+      onDragOver={(e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        onDragOver(id);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) onDragLeave(id);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        onDrop(id, e.dataTransfer.getData('text/plain'));
+        setDragArmed(false);
+      }}
+      onDragEnd={() => {
+        setDragArmed(false);
+        onDragEnd();
+      }}
       onMouseLeave={() => {
         if (!isPinned) onHoverTime(null);
       }}
-      sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '12px', p: 1, minWidth: 0 }}
+      sx={{
+        bgcolor: isDropTarget ? 'md.surfaceContainerHigh' : 'md.surfaceContainer',
+        borderRadius: '12px',
+        p: 1,
+        minWidth: 0,
+        opacity: isDragging ? 0.45 : 1,
+        outline: isDropTarget
+          ? '2px solid var(--mui-palette-md-primary)'
+          : isDragging
+            ? '2px dashed var(--mui-palette-md-outlineVariant)'
+            : '2px solid transparent',
+        outlineOffset: '-2px',
+        transition: 'opacity 120ms ease, background-color 120ms ease, outline-color 120ms ease',
+      }}
     >
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, pl: 1 }}>
-        <Typography variant="subtitle2" component="h4" sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, pl: 0.25 }}>
+        <Box
+          component="span"
+          ref={handleRef}
+          role="button"
+          tabIndex={0}
+          aria-label={`Reorder chart ${spec.title}`}
+          title="Drag to reorder (or use arrow keys)"
+          onPointerDown={() => setDragArmed(true)}
+          onPointerUp={() => setDragArmed(false)}
+          onPointerCancel={() => setDragArmed(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              onMoveBy(id, -1);
+            } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+              e.preventDefault();
+              onMoveBy(id, 1);
+            }
+          }}
+          sx={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: 24,
+            height: 28,
+            borderRadius: '6px',
+            color: 'md.onSurfaceVariant',
+            cursor: isDragging ? 'grabbing' : 'grab',
+            flexShrink: 0,
+            userSelect: 'none',
+            touchAction: 'none',
+            '&:hover': { color: 'md.onSurface', bgcolor: 'md.surfaceContainerHighest' },
+            '&:active': { cursor: 'grabbing' },
+            '&:focus-visible': { outline: '2px solid var(--mui-palette-md-primary)', outlineOffset: 1 },
+          }}
+        >
+          <DragIndicatorRounded sx={{ fontSize: 18 }} />
+        </Box>
+        <Typography
+          variant="subtitle2"
+          component="h4"
+          onPointerDown={() => setDragArmed(true)}
+          onPointerUp={() => setDragArmed(false)}
+          onPointerCancel={() => setDragArmed(false)}
+          sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere', cursor: isDragging ? 'grabbing' : 'grab', userSelect: 'none' }}
+        >
           {spec.title}
         </Typography>
         {empty && compactEmpty && (
@@ -569,6 +695,9 @@ export default function Charts({ state, available, active }) {
   const [error, setError] = useState(null);
   const [hoverTime, setHoverTime] = useState(null);
   const [pinnedTime, setPinnedTime] = useState(null);
+  const [dragId, setDragId] = useState(null);
+  const [overId, setOverId] = useState(null);
+  const handleRefs = useRef(new Map());
   const { charts, range, preset, setPreset } = state;
   const compact = useMediaQuery((theme) => theme.breakpoints.down('md'));
 
@@ -693,9 +822,10 @@ export default function Charts({ state, available, active }) {
         component="ul"
         sx={{ listStyle: 'none', p: 0, m: 0, display: 'grid', gap: 1.5, gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 360px), 1fr))' }}
       >
-        {specs.map(({ id, spec }) => (
+        {specs.map(({ id, spec }, index) => (
           <Chart
             key={id}
+            id={id}
             spec={spec}
             compactEmpty={compact || !history?.t.length}
             history={history}
@@ -704,6 +834,38 @@ export default function Charts({ state, available, active }) {
             isPinned={pinnedTime != null}
             onHoverTime={setHoverTime}
             onTogglePin={togglePin}
+            isDragging={dragId === id}
+            isDropTarget={dragId != null && dragId !== id && overId === id}
+            handleRef={(el) => {
+              if (el) handleRefs.current.set(id, el);
+              else handleRefs.current.delete(id);
+            }}
+            onDragStart={(fromId) => {
+              setDragId(fromId);
+              setOverId(null);
+            }}
+            onDragOver={(targetId) => {
+              if (dragId && dragId !== targetId && overId !== targetId) setOverId(targetId);
+            }}
+            onDragLeave={(targetId) => {
+              setOverId((cur) => (cur === targetId ? null : cur));
+            }}
+            onDrop={(targetId, fallbackFromId) => {
+              const fromId = dragId || fallbackFromId;
+              if (fromId && fromId !== targetId) state.move(fromId, targetId);
+              setDragId(null);
+              setOverId(null);
+            }}
+            onDragEnd={() => {
+              setDragId(null);
+              setOverId(null);
+            }}
+            onMoveBy={(fromId, delta) => {
+              const target = specs[index + delta];
+              if (!target) return;
+              state.move(fromId, target.id);
+              requestAnimationFrame(() => handleRefs.current.get(fromId)?.focus());
+            }}
             onRemove={(event) => {
               if (event.detail === 0) picker.current?.focus();
               state.remove(id);
