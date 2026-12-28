@@ -151,6 +151,25 @@ function shortestDelta(fromDeg, toDeg) {
 const LEFT_PUPIL_BASE_DEG = (Math.atan2(3.4, -4.3) * 180) / Math.PI; // ~ +141.7° (↙)
 const RIGHT_PUPIL_BASE_DEG = (Math.atan2(-3.4, 4.3) * 180) / Math.PI; // ~ -38.3° (↗)
 
+function cursorEyeTargets(entry, pointer, now) {
+  if (!(pointer.active && now - pointer.lastMoveAt < 4000) || !entry.svg) return null;
+  const rect = entry.svg.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const scaleX = rect.width / 56;
+  const scaleY = rect.height / 50;
+  const lCx = rect.left + (22.5 - 4) * scaleX;
+  const lCy = rect.top + (32 - 12) * scaleY;
+  const rCx = rect.left + (41.5 - 4) * scaleX;
+  const rCy = rect.top + (32 - 12) * scaleY;
+  const degL = (Math.atan2(pointer.y - lCy, pointer.x - lCx) * 180) / Math.PI;
+  const degR = (Math.atan2(pointer.y - rCy, pointer.x - rCx) * 180) / Math.PI;
+  return {
+    wantL: degL - LEFT_PUPIL_BASE_DEG,
+    // Subtle derpy offset so Laf stays charming without looking jittery.
+    wantR: degR - RIGHT_PUPIL_BASE_DEG + 6,
+  };
+}
+
 function formatEyeBlink(scaleY) {
   if (scaleY >= 0.995) return '';
   return `translate(0 32) scale(1 ${scaleY.toFixed(3)}) translate(0 -32)`;
@@ -158,7 +177,7 @@ function formatEyeBlink(scaleY) {
 
 /**
  * Drives every mounted LafMark:
- * - starting/stopping: randomized 6-move ADHD loading choreography
+ * - starting/stopping: randomized calm loading choreography + derpy cursor-tracking eyes
  * - running + decoding: body still, both eyes spin in lockstep at 10 tokens = 360°
  * - running + idle (0 tok/s): gentle breathing, natural blinks, and derpy cursor-tracking eyes
  * - stopped/offline/failed: settles cleanly to canonical ↙ · · ↗ and halts rAF
@@ -281,15 +300,21 @@ export function LafProvider({ status, offline, telemetry, children }) {
         s.pose.tilt += (target.tilt - s.pose.tilt) * blend;
         const bodyTx = formatBodyTx(s.pose);
         const blinkK = Math.min(1, dt * 12);
-        // Each entry eases smoothly from its own live eye angles (no jump from cursor tracking!).
+        const p = pointerRef.current;
+        const eyeKL = Math.min(1, dt * 6.0);
+        const eyeKR = Math.min(1, dt * 4.8);
+        // Each entry eases smoothly from its own live eye angles; tracks cursor while active.
         let firstL = 0;
         let firstR = 0;
         let first = true;
         for (const entry of nodesRef.current) {
           const curL = entry.curL ?? 0;
           const curR = entry.curR ?? 0;
-          const nextL = curL + shortestDelta(curL, target.eyeL) * blend;
-          const nextR = curR + shortestDelta(curR, target.eyeR) * blend;
+          const gaze = cursorEyeTargets(entry, p, now);
+          const wantL = gaze ? gaze.wantL : target.eyeL;
+          const wantR = gaze ? gaze.wantR : target.eyeR;
+          const nextL = curL + shortestDelta(curL, wantL) * (gaze ? eyeKL : blend);
+          const nextR = curR + shortestDelta(curR, wantR) * (gaze ? eyeKR : blend);
           const nextBlink = relaxBlink(entry, 1, blinkK);
           applyEntry(entry, nextL, nextR, bodyTx, nextBlink);
           if (first) {
@@ -388,24 +413,11 @@ export function LafProvider({ status, offline, telemetry, children }) {
         }
 
         const p = pointerRef.current;
-        const tracking = p.active && now - p.lastMoveAt < 4000;
         for (const entry of nodesRef.current) {
-          let wantL = 0;
-          let wantR = 0;
-          if (tracking && entry.svg) {
-            const rect = entry.svg.getBoundingClientRect();
-            const scaleX = rect.width / 56;
-            const scaleY = rect.height / 50;
-            const lCx = rect.left + (22.5 - 4) * scaleX;
-            const lCy = rect.top + (32 - 12) * scaleY;
-            const rCx = rect.left + (41.5 - 4) * scaleX;
-            const rCy = rect.top + (32 - 12) * scaleY;
-            const degL = (Math.atan2(p.y - lCy, p.x - lCx) * 180) / Math.PI;
-            const degR = (Math.atan2(p.y - rCy, p.x - rCx) * 180) / Math.PI;
-            wantL = degL - LEFT_PUPIL_BASE_DEG;
-            // Subtle derpy offset so Laf stays charming without looking jittery.
-            wantR = degR - RIGHT_PUPIL_BASE_DEG + 6;
-          }
+          const gaze = cursorEyeTargets(entry, p, now);
+          const tracking = gaze !== null;
+          const wantL = gaze ? gaze.wantL : 0;
+          const wantR = gaze ? gaze.wantR : 0;
           const kL = Math.min(1, dt * (tracking ? 5.5 : 3.2));
           const kR = Math.min(1, dt * (tracking ? 4.2 : 2.8));
           const nextL = (entry.curL ?? 0) + shortestDelta(entry.curL ?? 0, wantL) * kL;
