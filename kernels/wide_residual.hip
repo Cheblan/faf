@@ -6,6 +6,8 @@
 #include "kernels/fwht_device.hpp"
 #include "kernels/math_utils.hpp"
 
+#include <type_traits>
+
 namespace faf::kernels {
 
 namespace {
@@ -443,21 +445,8 @@ void wide_residual_read_rmsnorm_fwht128_in_f16_kernel(const T *__restrict__ stre
 }
 
 template <typename T>
-__launch_bounds__(128) FAF_CUMODE __global__
-void fwht128_out_wide_residual_write_kernel(T *__restrict__ streams, const float *__restrict__ y_rot,
-                                            const float *__restrict__ sv, const T *__restrict__ extra_update,
-                                            const float *__restrict__ write_logit,
-                                            const float *__restrict__ retention_logit, float max_forget, int64_t T_len,
-                                            int64_t S, int64_t D) {
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int64_t b = static_cast<int64_t>(blockIdx.x) * 4 + wave;
-    const int64_t t = static_cast<int64_t>(blockIdx.y);
-    if (t >= T_len || (b << 7) >= D) return;
-
-    const int64_t d_base = (b << 7) + (lane << 2);
-    const int64_t off = t * D + d_base;
-
+__device__ __forceinline__ float4 rotated_update(const float *y_rot, const float *sv, int64_t off, int64_t d_base,
+                                                int lane) {
     const float4 y4 = *reinterpret_cast<const float4 *>(y_rot + off);
     float v0 = y4.x, v1 = y4.y, v2 = y4.z, v3 = y4.w;
     fwht128_wave(v0, v1, v2, v3, lane);
@@ -473,10 +462,26 @@ void fwht128_out_wide_residual_write_kernel(T *__restrict__ streams, const float
         v3 *= sv4.w;
     }
 
-    float u0 = as_stored<T>(v0);
-    float u1 = as_stored<T>(v1);
-    float u2 = as_stored<T>(v2);
-    float u3 = as_stored<T>(v3);
+    return {as_stored<T>(v0), as_stored<T>(v1), as_stored<T>(v2), as_stored<T>(v3)};
+}
+
+template <typename T>
+__launch_bounds__(128) FAF_CUMODE __global__
+void fwht128_out_wide_residual_write_kernel(T *__restrict__ streams, const float *__restrict__ y_rot,
+                                            const float *__restrict__ sv, const T *__restrict__ extra_update,
+                                            const float *__restrict__ write_logit,
+                                            const float *__restrict__ retention_logit, float max_forget, int64_t T_len,
+                                            int64_t S, int64_t D) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t b = static_cast<int64_t>(blockIdx.x) * 4 + wave;
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    if (t >= T_len || (b << 7) >= D) return;
+
+    const int64_t d_base = (b << 7) + (lane << 2);
+    const int64_t off = t * D + d_base;
+    const float4 u = rotated_update<T>(y_rot, sv, off, d_base, lane);
+    float u0 = u.x, u1 = u.y, u2 = u.z, u3 = u.w;
     if (extra_update != nullptr) {
         if constexpr (sizeof(T) == 2) {
             const uint2 ex = *reinterpret_cast<const uint2 *>(extra_update + off);
@@ -907,10 +912,10 @@ void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const fl
     FAF_HIP_CHECK(hipGetLastError(), "fwht128_out_wide_residual_write launch");
 }
 
-template <bool kDual, int kMaxK, bool PackOut = false>
+template <bool kDual, int kMaxK, bool PackOut = false, typename Update = uint16_t>
 __launch_bounds__(256) FAF_CUMODE __global__
 void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
-    uint16_t *__restrict__ streams, const uint16_t *__restrict__ update, const uint16_t *__restrict__ extra_update,
+    uint16_t *__restrict__ streams, const Update *__restrict__ update, const Update *__restrict__ extra_or_sv,
     const float *__restrict__ write_logit, const float *__restrict__ retention_logit, float max_forget,
     const float *__restrict__ read_logit, const float *__restrict__ norm_w, const float *__restrict__ su,
     uint16_t *__restrict__ out_act, uint16_t *__restrict__ out_rot_f16, int64_t T_len, int64_t S, int64_t D,
@@ -942,17 +947,23 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
     for (int64_t b = wid; b < n_blk; b += 8) {
         const int64_t d_base = (b << 7) + (lane << 2);
         const int64_t u_off = t * D + d_base;
-        const uint2 u_in = *reinterpret_cast<const uint2 *>(update + u_off);
-        float u0 = bf16_bits_to_f32((uint16_t)u_in.x);
-        float u1 = bf16_bits_to_f32((uint16_t)(u_in.x >> 16));
-        float u2 = bf16_bits_to_f32((uint16_t)u_in.y);
-        float u3 = bf16_bits_to_f32((uint16_t)(u_in.y >> 16));
-        if (extra_update != nullptr) {
-            const uint2 ex = *reinterpret_cast<const uint2 *>(extra_update + u_off);
-            u0 = as_stored<uint16_t>(u0 + bf16_bits_to_f32((uint16_t)ex.x));
-            u1 = as_stored<uint16_t>(u1 + bf16_bits_to_f32((uint16_t)(ex.x >> 16)));
-            u2 = as_stored<uint16_t>(u2 + bf16_bits_to_f32((uint16_t)ex.y));
-            u3 = as_stored<uint16_t>(u3 + bf16_bits_to_f32((uint16_t)(ex.y >> 16)));
+        float u0, u1, u2, u3;
+        if constexpr (std::is_same_v<Update, float>) {
+            const float4 u = rotated_update<uint16_t>(update, extra_or_sv, u_off, d_base, lane);
+            u0 = u.x; u1 = u.y; u2 = u.z; u3 = u.w;
+        } else {
+            const uint2 u_in = *reinterpret_cast<const uint2 *>(update + u_off);
+            u0 = bf16_bits_to_f32((uint16_t)u_in.x);
+            u1 = bf16_bits_to_f32((uint16_t)(u_in.x >> 16));
+            u2 = bf16_bits_to_f32((uint16_t)u_in.y);
+            u3 = bf16_bits_to_f32((uint16_t)(u_in.y >> 16));
+            if (extra_or_sv != nullptr) {
+                const uint2 ex = *reinterpret_cast<const uint2 *>(extra_or_sv + u_off);
+                u0 = as_stored<uint16_t>(u0 + bf16_bits_to_f32((uint16_t)ex.x));
+                u1 = as_stored<uint16_t>(u1 + bf16_bits_to_f32((uint16_t)(ex.x >> 16)));
+                u2 = as_stored<uint16_t>(u2 + bf16_bits_to_f32((uint16_t)ex.y));
+                u3 = as_stored<uint16_t>(u3 + bf16_bits_to_f32((uint16_t)(ex.y >> 16)));
+            }
         }
 
         float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
@@ -1033,6 +1044,19 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
         }
         ++k;
     }
+}
+
+bool try_ht4_residual_to_ffn(void *streams, const float *y_rot, const float *sv, const float *write_logit,
+                             const float *retention_logit, float max_forget, const float *read_logit,
+                             const float *norm_w, const float *su, uint16_t *out_rot_f16, int64_t T, int64_t S,
+                             int64_t D, float eps, Act act, hipStream_t stream) {
+    if (act != Act::BF16 || T < 1 || T > 16 || S != 3 || D <= 0 || D > 3072 || D % 128 != 0) return false;
+    hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, 3, false, float>),
+                       dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams), y_rot, sv, write_logit,
+                       retention_logit, max_forget, read_logit, norm_w, su, nullptr, out_rot_f16, T, S, D, eps,
+                       nullptr, nullptr, nullptr);
+    FAF_HIP_CHECK(hipGetLastError(), "try_ht4_residual_to_ffn launch");
+    return true;
 }
 
 void wide_residual_write_read_rmsnorm_fwht128_in_f16(

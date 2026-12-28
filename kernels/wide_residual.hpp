@@ -43,6 +43,12 @@ void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const fl
                                      const float *ablit_r = nullptr, float ablit_w = 0.0f,
                                      bool ablit_pos_only = true, int ablit_rank = 1);
 
+// Decode: consume the raw HT4 mixer output and emit the unpacked FFN input. False leaves both buffers untouched.
+bool try_ht4_residual_to_ffn(void *streams, const float *y_rot, const float *sv, const float *write_logit,
+                             const float *retention_logit, float max_forget, const float *read_logit,
+                             const float *norm_w, const float *su, uint16_t *out_rot_f16, int64_t T, int64_t S,
+                             int64_t D, float eps, Act act, hipStream_t stream);
+
 // Fused wide_residual_write + next sublayer's wide_residual_read_rmsnorm_fwht128_in_f16 (1 pass over streams, 0-ULP).
 // Falls back to the unfused pair if dtype/shape isn't covered by the fast BF16 kernel.
 // When pack_out is true (requires act == BF16, T % 16 == 0, fast kernel path), writes [D/16, T, 16] F16 directly.

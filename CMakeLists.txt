@@ -392,6 +392,7 @@ faf_add_exe(bench_dsa_attn faf_kernels faf_formats)
 faf_add_exe(bench_dsa_tiled faf_kernels faf_formats)
 faf_add_exe(bench_hc faf_kernels faf_formats)
 faf_add_exe(test_mistral5_kernels faf_kernels faf_formats)
+faf_add_exe(test_mistral5_ht4_residual faf_kernels faf_formats)
 faf_add_exe(test_ht3_moe faf_kernels faf_formats)
 faf_add_exe(dump_mistral5_moe_lat faf_model)
 faf_add_exe(test_mistral5_paged_kv faf_serve_model)
@@ -450,6 +451,7 @@ add_custom_target(tests DEPENDS
     test_linear_q6
     test_wmma_decode_order
     test_mistral5_kernels
+    test_mistral5_ht4_residual
     test_mistral5_prefill_overlap
     test_q8_experts
     test_ngram_cache

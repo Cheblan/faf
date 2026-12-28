@@ -401,6 +401,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
     const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // = 0 disables; see run_block
     overlap_launches_ = (overlap_env == nullptr || std::strcmp(overlap_env, "0") != 0);
+    const char *decode_wr = std::getenv("FAF_M5_DECODE_WR");
+    decode_wr_ = decode_wr && std::strcmp(decode_wr, "1") == 0;
     const char *prefill_overlap_env = std::getenv("FAF_M5_PREFILL_OVERLAP");  // = 0 disables; see RoutedFork
     if (prefill_overlap_env == nullptr || std::strcmp(prefill_overlap_env, "0") != 0) {
         FAF_HIP_CHECK(hipStreamCreateWithFlags(&routed_stream_, hipStreamNonBlocking), "Mistral5Session routed_stream");
@@ -1852,7 +1854,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const bool ffn_w1_ht4 = (bi.ffn == '-' && b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10);
     const bool shared_w1_ht4 = (bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
                                 b.shared_w1.bits == 10 && b.shared_w2.bits == 10);
-    const bool fused_mixer_to_ffn = fuse_wr_prefill && !mixer_y_rot_ready && (ffn_w1_ht4 || shared_w1_ht4);
+    bool fused_mixer_to_ffn = fuse_wr_prefill && !mixer_y_rot_ready && (ffn_w1_ht4 || shared_w1_ht4);
     const bool fused_mixer_to_next = fuse_wr_prefill && !mixer_y_rot_ready && bi.ffn == 0 && next_block != nullptr;
 
     auto can_wr_pack = [&](const Ht4DeviceView &w) {
@@ -1880,9 +1882,20 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             ht4_x_packed_ = false;
         }
     } else if (mixer_y_rot_ready) {
-        fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, mixer_sv, nullptr, b.attn_write_logit,
-                                        b.attn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
-                                        ablit_attn_w, ablit_pos_only, ablit_rank);
+        if (decode_wr_ && decode && !ablit_ && (ffn_w1_ht4 || shared_w1_ht4)) {
+            const auto &w1 = ffn_w1_ht4 ? b.ffn_w1.ht4 : b.shared_w1.ht4;
+            const auto &w2 = ffn_w1_ht4 ? b.ffn_w2.ht4 : b.shared_w2.ht4;
+            // Reserve both projections now so the FFN cannot reallocate its input after the fused write.
+            ht4_sc_.ensure_x(T * std::max(w1.K, w2.K));
+            ht4_x_packed_ = false;
+            fused_mixer_to_ffn = try_ht4_residual_to_ffn(
+                streams_.get(), ht4_sc_.y_f32, mixer_sv, b.attn_write_logit, b.attn_ret_logit, dm.max_forget,
+                b.ffn_read_logit, b.ffn_norm, w1.su, ht4_sc_.x_f16, T, dm.num_res, dm.d, dm.norm_eps, act, stream_);
+        }
+        if (!fused_mixer_to_ffn)
+            fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, mixer_sv, nullptr, b.attn_write_logit,
+                                            b.attn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
+                                            ablit_attn_w, ablit_pos_only, ablit_rank);
     } else if (!fused_mixer_to_next) {
         wide_residual_write(streams_.get(), mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit,
                             dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_attn_w, ablit_pos_only,
