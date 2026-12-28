@@ -170,6 +170,8 @@ Read the answer in `choices[0].message.content`. Use the model ID from `/v1/mode
 
 ## Manual downloads
 
+After `2.3.0`, the `faf-webui` image also provides [`models list`, `pull` and `verify`](../webui/README.md#model-commands) without a running panel. The `faf` engine image does not include them.
+
 For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The revisions match the installer's checksums.
 
 For Qwen4, check the `weights` line in your saved profile or the package template. Release `2.3.0` uses legacy `weights.faf`. The `.faf` v6 / `v3.1` engine on `main` uses `weights_speedy.faf` (`24.24 GiB`) by default and supports `weights_near_native.faf` (`36.05 GiB`, Q8). Choose **one** matching command below. The installer and newer Web UI follow the saved Qwen4 profile across upgrades. Keep each file under its original name.

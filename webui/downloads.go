@@ -95,6 +95,7 @@ type hfRepoInfo struct {
 }
 
 type hfRepoFile struct {
+	BlobID    string `json:"blobId"`
 	RFilename string `json:"rfilename"`
 	Size      int64  `json:"size"`
 	LFS       *struct {
@@ -108,6 +109,7 @@ type cachedRepo struct {
 }
 
 type downloadManager struct {
+	idleLimit      time.Duration
 	models         []modelBundle
 	client         http.Client
 	hfAPIBase      string
@@ -807,7 +809,10 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadU
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	const idle = 3 * time.Minute
+	idle := 3 * time.Minute
+	if d.idleLimit > 0 {
+		idle = d.idleLimit
+	}
 	timer := time.AfterFunc(idle, cancel)
 	defer timer.Stop()
 	hash := sha256.New()
@@ -837,7 +842,10 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadU
 		if err := copyBytes(hash, file, offset); err != nil {
 			return "", err
 		}
-	} else if existing {
+	} else {
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return "", err
+		}
 		if err := progress(offset); err != nil {
 			return "", err
 		}

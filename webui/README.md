@@ -81,6 +81,21 @@ Supported engine runtimes (`--runtime`):
 - `docker`: controls the engine container through the Docker API unix socket.
 - `systemd-user` / `systemd`: controls a bare-metal `faf-server.service` unit via `systemctl` and `journalctl`.
 
+## Model commands
+
+These commands are newer than release `2.3.0`. They ship in the `faf-webui` image and are unavailable in the `faf` engine image. They run without a panel or GPU.
+
+```sh
+faf-webui models list
+faf-webui models pull mistral5-nano --models-dir /models
+faf-webui models verify thinkingcap-qwen4-35b-a3b --weights weights_near_native.faf --dir /mnt/usb/qwen4
+podman run --rm -v /path/to/models:/models ghcr.io/cheblan/faf-webui models pull mistral5-nano
+```
+
+`list` shows the offline catalog, with default weights first. For `pull` and `verify`, use a catalog ID or a public Hugging Face `owner/repo`. Choose a bundle root with `--models-dir` (default `/models`) or the exact file directory with `--dir`. Both commands fetch current hashes from Hugging Face. `verify` works on read-only media. `pull` checks existing files and resumes interrupted downloads.
+
+Results go to stdout and progress and errors to stderr. Exit codes are `0` for success, `1` for failure, missing files, mismatch or interruption, and `2` for invalid usage or an unknown model. `verify` reports `ERROR` for unreadable files and prints the reason to stderr. A file marked `no hash published` passes the size check only.
+
 ## Run with Podman (rootless)
 
 ```sh

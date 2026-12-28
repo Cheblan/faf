@@ -105,6 +105,9 @@ func main() {
 	host := flag.String("host", "0.0.0.0", "address to listen on")
 	port := flag.Int("port", 5380, "port to listen on")
 	flag.Parse()
+	if flag.Arg(0) == "models" {
+		os.Exit(runModelsCLI(flag.Args()[1:]))
+	}
 	log.SetPrefix("[webui] ")
 	if flag.NArg() > 0 {
 		log.Fatalf("unexpected argument %q", flag.Arg(0))
