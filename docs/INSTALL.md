@@ -7,7 +7,7 @@
 - **Hardware.** AMD Strix Halo (`gfx1151`). The [benchmark host](BENCHMARKS.md) is a Ryzen AI Max+ 395 with 128 GB of unified LPDDR5X-8533.
 - **Linux.** x86-64 with a working AMD GPU driver and compatible ROCm HIP runtime. The native packages use systemd and the host's shared libraries. Arch Linux with ROCm in `/opt/rocm` is the reference environment.
 - **Installer.** Bash (5.1 or newer for model downloads), curl, GNU coreutils including `sha256sum`, util-linux (`runuser`, `flock`) and root access via `sudo` or a root shell. The installer uses the system package manager to install `acl`.
-- **Storage.** A dedicated models directory on fast NVMe with POSIX ACL and hard link support. Set aside about **45 GiB** for Qwen4 Classic or Speedy, **57 GiB** for Near-Native, **54 GiB** for Mistral 5 Nano Speedy HT4 (**41 GiB** for the community 64 GB HT3 pack) or **115 GiB** for Qwen 3.8. Budget separately for the [disk prompt cache](DEPLOYMENT.md), capped at 128 GiB in the shipped profiles. Set `prompt-cache = ram` to keep snapshots in memory only.
+- **Storage.** A dedicated models directory on fast NVMe with POSIX ACL and hard link support. Set aside about **45 GiB** for Qwen4 Speedy, **57 GiB** for Near-Native, **54 GiB** for Mistral 5 Nano Speedy HT4 (**41 GiB** for the community 64 GB HT3 pack) or **115 GiB** for Qwen 3.8. Budget separately for the [disk prompt cache](DEPLOYMENT.md), capped at 128 GiB in the shipped profiles. Set `prompt-cache = ram` to keep snapshots in memory only.
 
 The **2.3.0** native packages require `libamdhip64.so.7`, glibc 2.43 or newer and libstdc++ with `GLIBCXX_3.4.32`. On older distributions, use the [container](#containers) or [build from source](#build-from-source).
 
@@ -172,12 +172,12 @@ Read the answer in `choices[0].message.content`. Use the model ID from `/v1/mode
 
 For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The revisions match the installer's checksums.
 
-For Qwen4, check the `weights` line in your saved profile or the package template. Version 2.3.0 requires `weights.faf` (Classic). The `.faf` v6 / `v3.1` engine on `main` uses `weights_speedy.faf` (`24.24 GiB`) by default and supports `weights_near_native.faf` (`36.05 GiB`, Q8). Choose **one** matching command below. The installer and newer Web UI follow the saved Qwen4 profile across upgrades. Keep each file under its original name.
+For Qwen4, check the `weights` line in your saved profile or the package template. Release `2.3.0` uses legacy `weights.faf`. The `.faf` v6 / `v3.1` engine on `main` uses `weights_speedy.faf` (`24.24 GiB`) by default and supports `weights_near_native.faf` (`36.05 GiB`, Q8). Choose **one** matching command below. The installer and newer Web UI follow the saved Qwen4 profile across upgrades. Keep each file under its original name.
 
 ```bash
 models=/models
 
-# Qwen4-35B-A3B Classic (2.3.0)
+# Qwen4-35B-A3B (2.3.0 legacy)
 hf download Cheblan/Qwen4-35B-A3B-faf weights.faf tokenizer.json ngram.table vision.faf \
   config.json preprocessor_config.json \
   --revision 6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286 \
