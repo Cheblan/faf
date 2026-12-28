@@ -155,15 +155,16 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, a.paths(), nil
 	case get && path == "/api/downloads":
 		return http.StatusOK, a.downloadStatus(), nil
+	case get && path == "/api/downloads/inspect":
+		q := r.URL.Query()
+		res, err := a.inspectHFSource(r.Context(), q.Get("repo"), q.Get("url"), q.Get("weights"))
+		return http.StatusOK, res, err
 	case r.Method == http.MethodPost && (path == "/api/downloads" || path == "/api/downloads/cancel"):
-		var body struct {
-			ID         string `json:"id"`
-			VerifyOnly bool   `json:"verify_only"`
-		}
+		var body downloadRequest
 		if err := readJSON(r, &body); err != nil {
 			return 0, nil, err
 		}
-		if err := a.changeDownload(body.ID, path == "/api/downloads/cancel", body.VerifyOnly); err != nil {
+		if err := a.changeDownload(body, path == "/api/downloads/cancel"); err != nil {
 			return 0, nil, err
 		}
 		return http.StatusAccepted, a.downloadStatus(), nil

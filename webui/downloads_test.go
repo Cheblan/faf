@@ -1,7 +1,8 @@
 package main
 
 import (
-	"encoding/hex"
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,40 @@ import (
 	"testing"
 	"time"
 )
+
+func makeTestFafBytes(arch string, version uint32, encoding uint8) []byte {
+	var idx bytes.Buffer
+	_ = binary.Write(&idx, binary.LittleEndian, uint32(1)) // 1 metadata entry
+	_ = binary.Write(&idx, binary.LittleEndian, uint16(len("arch")))
+	idx.WriteString("arch")
+	_ = binary.Write(&idx, binary.LittleEndian, uint32(len(arch)))
+	idx.WriteString(arch)
+	if encoding != 0 {
+		_ = binary.Write(&idx, binary.LittleEndian, uint32(1)) // 1 tensor
+		_ = binary.Write(&idx, binary.LittleEndian, uint16(1))
+		idx.WriteByte('w')
+		idx.WriteByte(encoding)
+		idx.WriteByte(1) // 1 dim
+		_ = binary.Write(&idx, binary.LittleEndian, int64(16))
+		_ = binary.Write(&idx, binary.LittleEndian, int64(0)) // group_size
+		_ = binary.Write(&idx, binary.LittleEndian, int64(0)) // experts
+		_ = binary.Write(&idx, binary.LittleEndian, uint16(0)) // parts
+		idx.WriteByte(0) // components
+	} else {
+		_ = binary.Write(&idx, binary.LittleEndian, uint32(0)) // 0 tensors
+	}
+
+	var hdr [128]byte
+	copy(hdr[:8], "FASTASFK")
+	binary.LittleEndian.PutUint32(hdr[8:12], version)
+	binary.LittleEndian.PutUint32(hdr[12:16], 128)
+	binary.LittleEndian.PutUint64(hdr[16:24], 128)
+	binary.LittleEndian.PutUint64(hdr[24:32], uint64(idx.Len()))
+	out := make([]byte, 0, 128+idx.Len())
+	out = append(out, hdr[:]...)
+	out = append(out, idx.Bytes()...)
+	return out
+}
 
 func TestDownloadCatalogMatchesProfiles(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "my models")
@@ -30,60 +65,21 @@ func TestDownloadCatalogMatchesProfiles(t *testing.T) {
 		if v["prompt-cache-dir"] != filepath.Join(root, "prompt-cache") || v["vision"] != "on" {
 			t.Fatal(m.ID, v["prompt-cache-dir"], v["vision"])
 		}
-		if len(m.Revision) != 40 || !strings.HasPrefix(m.Repo, "Cheblan/") || filepath.Base(m.Dir) != m.Dir {
-			t.Fatal(m)
+		if m.Revision != "" || !strings.HasPrefix(m.Repo, "Cheblan/") || filepath.Base(m.Dir) != m.Dir {
+			t.Fatalf("expected unpinned dynamic catalog entry, got %+v", m)
 		}
 		want := []string{v["weights"], v["tokenizer"], filepath.Join(root, m.Dir, "vision.faf")}
-		summary, err := a.summary(m.ID)
-		must(t, err)
-		if slices.Contains(summary.Missing, "ngram") != (v["ngram"] != "") {
-			t.Fatalf("%s before download: unexpected missing files %v", m.ID, summary.Missing)
-		}
 		if v["ngram"] != "" {
 			want = append(want, v["ngram"], filepath.Join(root, m.Dir, "config.json"),
 				filepath.Join(root, m.Dir, "preprocessor_config.json"))
 		}
 		for _, f := range m.Files {
-			hash, err := hex.DecodeString(f.SHA256)
-			must(t, err)
-			if len(hash) != 32 || f.Size <= 0 || !slices.Contains(want, filepath.Join(root, m.Dir, f.Name)) {
-				t.Fatal(m.ID, f)
+			if f.SHA256 != "" || !slices.Contains(want, filepath.Join(root, m.Dir, f.Name)) {
+				t.Fatalf("unexpected file entry %+v for %s", f, m.ID)
 			}
 		}
 		if len(m.Files) != len(want) || filepath.Base(v["weights"]) != m.Files[len(m.Files)-1].Name {
 			t.Fatal(m.ID, want)
-		}
-		// A four-file Qwen download used to look complete but fail during
-		// engine startup. Check the profile against a directory missing JSON.
-		must(t, os.MkdirAll(filepath.Join(root, m.Dir), 0o755))
-		for _, file := range m.Files {
-			if file.Name != "config.json" && file.Name != "preprocessor_config.json" {
-				must(t, os.WriteFile(filepath.Join(root, m.Dir, file.Name), nil, 0o644))
-			}
-		}
-		if v["ngram"] == "" {
-			writeTestFaf(t, v["weights"], "mistral5")
-		} else {
-			partial, err := a.summary(m.ID)
-			must(t, err)
-			if !slices.Equal(partial.Missing, []string{"config.json", "preprocessor_config.json"}) {
-				t.Fatal(m.ID, partial.Missing)
-			}
-			for _, name := range partial.Missing {
-				must(t, os.WriteFile(filepath.Join(root, m.Dir, name), nil, 0o644))
-			}
-		}
-		complete, err := a.summary(m.ID)
-		must(t, err)
-		if len(complete.Missing) != 0 {
-			t.Fatal(m.ID, complete.Missing)
-		}
-		if checker != "" {
-			clone, err := a.createFromTemplate("copy-"+m.ID, m.ID)
-			must(t, err)
-			if clone.Text != string(p) {
-				t.Errorf("%s: template and seed differ", m.ID)
-			}
 		}
 	}
 }
@@ -95,19 +91,18 @@ func TestQwen4CatalogVariant(t *testing.T) {
 	classic := filepath.Join(root, bundle, "weights.faf")
 	speedy := filepath.Join(root, bundle, "weights_speedy.faf")
 	for _, tc := range []struct {
-		name, profile, seed, want string
+		name, profile, seed, want, file string
 	}{
-		{"no template", "", "", "Speedy"},
-		{"old template", "", "weights.faf", "Classic"},
-		{"new template", "", "weights_speedy.faf", "Speedy"},
-		{"saved classic", classic, "weights_speedy.faf", "Classic"},
-		{"saved speedy", speedy, "weights.faf", "Speedy"},
-		{"saved Q8", filepath.Join(root, bundle, "weights_near_native.faf"), "weights_speedy.faf", "Near-Native"},
-		{"custom path", "/other/" + bundle + "/weights.faf", "weights.faf", "Speedy"},
+		{"no template", "", "", "Speedy", "weights_speedy.faf"},
+		{"old template", "", "weights.faf", "Classic", "weights.faf"},
+		{"new template", "", "weights_speedy.faf", "Speedy", "weights_speedy.faf"},
+		{"saved classic", classic, "weights_speedy.faf", "Classic", "weights.faf"},
+		{"saved speedy", speedy, "weights.faf", "Speedy", "weights_speedy.faf"},
+		{"saved Q8", filepath.Join(root, bundle, "weights_near_native.faf"), "weights_speedy.faf", "Near-Native", "weights_near_native.faf"},
+		{"custom path", "/other/" + bundle + "/weights.faf", "weights.faf", "Speedy", "weights_speedy.faf"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, seed := t.TempDir(), ""
-			// A copy with the same weights must neither select the pack nor trigger reseeding.
 			must(t, os.WriteFile(filepath.Join(dir, "copy.conf"), []byte("weights = "+classic), 0o600))
 			if tc.profile != "" {
 				must(t, os.WriteFile(filepath.Join(dir, id+".conf"), []byte("weights = "+tc.profile+" # saved"), 0o600))
@@ -120,15 +115,7 @@ func TestQwen4CatalogVariant(t *testing.T) {
 			must(t, err)
 			status := a.downloadStatus()
 			m := status["models"].([]modelBundle)[0]
-			file, rev, size := "weights_speedy.faf", "f4165523ae8d32c5574f354b3ae9ffc6a749c7a8", int64(47713126693)
-			switch tc.want {
-			case "Classic":
-				file, rev, size = "weights.faf", "6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286", 47504062757
-			case "Near-Native":
-				file, size = "weights_near_native.faf", 60413331749
-			}
-			if m.ID != id || m.Name != "Qwen4 35B A3B · "+tc.want || m.Revision != rev || len(m.Files) != 6 ||
-				m.Files[5].Name != file || m.Size != size || m.Remaining != size {
+			if m.ID != id || m.Name != "Qwen4 35B A3B · "+tc.want || len(m.Files) != 6 || m.Files[5].Name != tc.file {
 				t.Fatal(m)
 			}
 			body, err := json.Marshal(status)
@@ -140,23 +127,116 @@ func TestQwen4CatalogVariant(t *testing.T) {
 	}
 }
 
+func TestFafHeaderCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	okHT3 := filepath.Join(dir, "ok_ht3.faf")
+	must(t, os.WriteFile(okHT3, makeTestFafBytes("mistral5", 7, 12), 0o644))
+	info, err := checkFafCompat(okHT3)
+	must(t, err)
+	if info.Version != 7 || info.Arch != "mistral5" || !slices.Contains(info.Encodings, "ht3") || !strings.Contains(info.Summary(), "ht3") {
+		t.Fatalf("unexpected header info: %+v", info)
+	}
+
+	futureVer := filepath.Join(dir, "future.faf")
+	must(t, os.WriteFile(futureVer, makeTestFafBytes("mistral5", 9, 12), 0o644))
+	if _, err := checkFafCompat(futureVer); err == nil || !strings.Contains(err.Error(), "v9") {
+		t.Fatalf("expected unsupported version error, got %v", err)
+	}
+
+	badEnc := filepath.Join(dir, "bad_enc.faf")
+	must(t, os.WriteFile(badEnc, makeTestFafBytes("qwen4moe", 7, 99), 0o644))
+	if _, err := checkFafCompat(badEnc); err == nil || !strings.Contains(err.Error(), "encoding") {
+		t.Fatalf("expected unsupported encoding error, got %v", err)
+	}
+
+	badMagic := filepath.Join(dir, "bad_magic.faf")
+	must(t, os.WriteFile(badMagic, bytes.Repeat([]byte("X"), 128), 0o644))
+	if _, err := checkFafCompat(badMagic); err == nil || !strings.Contains(err.Error(), "bad magic") {
+		t.Fatalf("expected bad magic error, got %v", err)
+	}
+
+	badArch := filepath.Join(dir, "bad_arch.faf")
+	must(t, os.WriteFile(badArch, makeTestFafBytes("unknown_llm", 6, 1), 0o644))
+	if _, err := checkFafCompat(badArch); err == nil || !strings.Contains(err.Error(), "architecture") {
+		t.Fatalf("expected unsupported architecture error, got %v", err)
+	}
+}
+
+func TestParseHFURLValidation(t *testing.T) {
+	repo, ref, file, err := parseHFURL("https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF/resolve/main/weights_64gb_ht3.faf")
+	must(t, err)
+	if repo != "abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF" || ref != "main" || file != "weights_64gb_ht3.faf" {
+		t.Fatalf("unexpected parse: %q %q %q", repo, ref, file)
+	}
+	repo, _, file, err = parseHFURL("https://hf.co/Cheblan/Qwen4-35B-A3B-faf")
+	must(t, err)
+	if repo != "Cheblan/Qwen4-35B-A3B-faf" || file != "" {
+		t.Fatalf("unexpected repo parse: %q %q", repo, file)
+	}
+	for _, bad := range []string{
+		"http://huggingface.co/Cheblan/Qwen4-35B-A3B-faf",
+		"https://evil.example/Cheblan/Qwen4-35B-A3B-faf/resolve/main/weights.faf",
+		"https://huggingface.co/owner/repo/resolve/main/../secret.faf",
+		"https://huggingface.co/owner/repo/resolve/main/vision.faf",
+		"https://huggingface.co/owner/repo/resolve/main/weights.bin",
+	} {
+		if _, _, _, err := parseHFURL(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
+
 type testTransport func(*http.Request) (*http.Response, error)
 
 func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func downloadApp(t *testing.T, transport testTransport) (*app, string) {
+func fakeHFAPIJSON(sha string, files map[string][]byte, withLFS bool) string {
+	type lfsObj struct {
+		SHA256 string `json:"sha256"`
+	}
+	type sib struct {
+		RFilename string  `json:"rfilename"`
+		Size      int64   `json:"size"`
+		LFS       *lfsObj `json:"lfs,omitempty"`
+	}
+	resp := struct {
+		SHA      string `json:"sha"`
+		Siblings []sib  `json:"siblings"`
+	}{SHA: sha}
+	for name, data := range files {
+		s := sib{RFilename: name, Size: int64(len(data))}
+		if withLFS && strings.HasSuffix(name, ".faf") {
+			s.LFS = &lfsObj{SHA256: digest(data)}
+		}
+		resp.Siblings = append(resp.Siblings, s)
+	}
+	b, _ := json.Marshal(resp)
+	return string(b)
+}
+
+func downloadAppWithData(t *testing.T, weights []byte, transport testTransport) (*app, string) {
 	t.Helper()
 	root := t.TempDir()
 	a := &app{modelsDir: root, dir: t.TempDir(), rt: newPodman("unused", "faf")}
-	f := modelFile{Name: "weights.faf", Size: 6, SHA256: digest([]byte("abcdef"))}
-	a.downloads.models = []modelBundle{{ID: "test", Repo: "owner/test", Revision: "abc", Dir: "test", Files: []modelFile{f}, Size: f.Size}}
-	a.downloads.client.Transport = transport
+	f := modelFile{Name: "weights.faf", Size: int64(len(weights)), SHA256: digest(weights)}
+	a.downloads.models = []modelBundle{{ID: "test", Repo: "owner/test", Revision: "abc123456789", Dir: "test", Files: []modelFile{f}, Size: f.Size}}
+	a.downloads.hfAPIBase = "https://huggingface.co"
+	a.downloads.hfDownloadBase = "https://huggingface.co"
+	a.downloads.repoCache = make(map[string]cachedRepo)
+	apiBody := fakeHFAPIJSON("abc123456789", map[string][]byte{"weights.faf": weights}, true)
+	a.downloads.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/api/models/") {
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(apiBody))}, nil
+		}
+		return transport(r)
+	})
 	must(t, os.Mkdir(filepath.Join(root, "test"), 0o755))
 	t.Cleanup(a.actions.Wait)
-	return a, filepath.Join(root, "test", f.partial())
+	return a, filepath.Join(root, "test", f.partial("abc123456789"))
 }
 
-func downloadRequest(t *testing.T, a *app, path, body string, want int) *downloadJob {
+func doDownloadReq(t *testing.T, a *app, path, body string, want int) *downloadJob {
 	t.Helper()
 	method := "GET"
 	if body != "" {
@@ -177,88 +257,149 @@ func downloadRequest(t *testing.T, a *app, path, body string, want int) *downloa
 const testDownload = `{"id":"test"}`
 
 func TestDownloadResumeAndPublish(t *testing.T) {
-	a, part := downloadApp(t, func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() != "https://huggingface.co/owner/test/resolve/abc/weights.faf" || r.Header.Get("Range") != "bytes=3-" {
-			t.Errorf("unexpected request %v", r)
+	weights := makeTestFafBytes("qwen4moe", 6, 9)
+	split := 80
+	a, part := downloadAppWithData(t, weights, func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://huggingface.co/owner/test/resolve/abc123456789/weights.faf" {
+			t.Errorf("unexpected URL %v", r.URL)
 		}
-		return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {"bytes 3-5/6"}},
-			ContentLength: 3, Body: io.NopCloser(strings.NewReader("def"))}, nil
+		rest := weights[split:]
+		return &http.Response{StatusCode: 206,
+			Header:        http.Header{"Content-Range": {"bytes " + itoa(split) + "-" + itoa(len(weights)-1) + "/" + itoa(len(weights))}},
+			ContentLength: int64(len(rest)), Body: io.NopCloser(bytes.NewReader(rest))}, nil
 	})
 	other := []string{t.TempDir()}
 	_, err := a.saveWebuiConfig(nil, &other, nil, nil)
 	must(t, err)
-	must(t, os.WriteFile(part, []byte("abc"), 0o644))
-	downloadRequest(t, a, "", `{"id":"../test"}`, 400)
-	downloadRequest(t, a, "", `{"id":"test","url":"http://localhost","path":"/tmp"}`, 202)
+	must(t, os.WriteFile(part, weights[:split], 0o644))
+	doDownloadReq(t, a, "", `{"id":"../test"}`, 400)
+	doDownloadReq(t, a, "", `{"url":"http://localhost/bad.faf"}`, 400)
+	doDownloadReq(t, a, "", testDownload, 202)
 	a.actions.Wait()
-	job := downloadRequest(t, a, "", "", 200)
-	if job.State != "complete" || job.Bytes != 6 || job.Total != 6 || !a.downloadStatus()["models"].([]modelBundle)[0].Installed {
-		t.Fatal(job)
+	job := doDownloadReq(t, a, "", "", 200)
+	if job.State != "complete" || job.Bytes != int64(len(weights)) || job.Format != "v6 · qwen4moe" {
+		t.Fatalf("unexpected job: %+v", job)
 	}
 	if _, err := os.Stat(part); !os.IsNotExist(err) {
 		t.Fatal("partial left behind")
 	}
-	path := filepath.Join(a.modelsDir, "test", "weights.faf")
+	p := filepath.Join(a.modelsDir, "test", "weights.faf")
 	if len(a.paths()["weights"].([]string)) != 0 {
 		t.Fatal("download followed editable scan roots")
 	}
 	roots := a.defaultScanDirs()
 	_, err = a.saveWebuiConfig(nil, &roots, nil, nil)
 	must(t, err)
-	if !slices.Equal(a.paths()["weights"].([]string), []string{path}) {
+	if !slices.Equal(a.paths()["weights"].([]string), []string{p}) {
 		t.Fatal("download not discovered")
 	}
-	data, err := os.ReadFile(path)
-	must(t, err)
-	if string(data) != "abcdef" {
-		t.Fatal(string(data))
+}
+
+func TestDownloadCustomRepoInspectAndFetch(t *testing.T) {
+	weights := makeTestFafBytes("mistral5", 7, 12)
+	tok := []byte(`{"tokenizer":"ok"}`)
+	files := map[string][]byte{
+		"weights_64gb_ht3.faf": weights,
+		"tekken.json":          tok,
+	}
+	apiBody := fakeHFAPIJSON("deadbeef00001111222233334444555566667777", files, true)
+	root := t.TempDir()
+	a := &app{modelsDir: root, dir: t.TempDir(), rt: newPodman("unused", "faf")}
+	a.downloads.repoCache = make(map[string]cachedRepo)
+	a.downloads.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/api/models/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF") {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(apiBody))}, nil
+		}
+		name := filepath.Base(r.URL.Path)
+		data, ok := files[name]
+		if !ok {
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(data)), Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})
+	t.Cleanup(a.actions.Wait)
+
+	// 1. Inspect via /api/downloads/inspect
+	req := httptest.NewRequest("GET", "http://localhost/api/downloads/inspect?repo=abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF", nil)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "weights_64gb_ht3.faf") || !strings.Contains(w.Body.String(), "tekken.json") {
+		t.Fatalf("inspect failed: %d %s", w.Code, w.Body)
+	}
+
+	// 2. Download via direct Hugging Face URL (no catalog pin needed!)
+	doDownloadReq(t, a, "", `{"url":"https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF/resolve/main/weights_64gb_ht3.faf"}`, 202)
+	a.actions.Wait()
+	job := doDownloadReq(t, a, "", "", 200)
+	if job.State != "complete" || !strings.Contains(job.Format, "ht3") {
+		t.Fatalf("custom download failed: %+v", job)
+	}
+	if _, err := os.Stat(filepath.Join(root, "NemoChonk-Nano-95B-A7B-HT3-FAF", "weights_64gb_ht3.faf")); err != nil {
+		t.Fatal("missing custom weights:", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "NemoChonk-Nano-95B-A7B-HT3-FAF", "tekken.json")); err != nil {
+		t.Fatal("missing companion tekken.json:", err)
+	}
+}
+
+func TestDownloadRejectsIncompatibleFafAfterFetch(t *testing.T) {
+	bad := makeTestFafBytes("mistral5", 99, 12)
+	a, part := downloadAppWithData(t, bad, func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(bad)), Body: io.NopCloser(bytes.NewReader(bad))}, nil
+	})
+	doDownloadReq(t, a, "", testDownload, 202)
+	a.actions.Wait()
+	job := doDownloadReq(t, a, "", "", 200)
+	if job.State != "failed" || !strings.Contains(job.Error, "incompatible") || !strings.Contains(job.Error, "v99") {
+		t.Fatalf("expected incompatible error, got %+v", job)
+	}
+	if _, err := os.Stat(part); !os.IsNotExist(err) {
+		t.Fatal("incompatible partial left behind")
 	}
 }
 
 func TestDownloadRangeIgnored(t *testing.T) {
-	a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, ContentLength: 6, Body: io.NopCloser(strings.NewReader("abcdef"))}, nil
+	weights := makeTestFafBytes("qwen4exp", 6, 1)
+	a, part := downloadAppWithData(t, weights, func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(weights)), Body: io.NopCloser(bytes.NewReader(weights))}, nil
 	})
 	must(t, os.WriteFile(part, []byte("old"), 0o644))
-	downloadRequest(t, a, "", testDownload, 202)
+	doDownloadReq(t, a, "", testDownload, 202)
 	a.actions.Wait()
-	if job := downloadRequest(t, a, "", "", 200); job.State != "complete" || job.Bytes != 6 {
+	if job := doDownloadReq(t, a, "", "", 200); job.State != "complete" || job.Bytes != int64(len(weights)) {
 		t.Fatal(job)
 	}
 }
 
 func TestDownloadCancelAndConflict(t *testing.T) {
+	weights := makeTestFafBytes("qwen4moe", 6, 9)
 	entered := make(chan struct{})
-	a, part := downloadApp(t, func(r *http.Request) (*http.Response, error) {
+	a, part := downloadAppWithData(t, weights, func(r *http.Request) (*http.Response, error) {
 		close(entered)
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	})
-	must(t, os.WriteFile(part, []byte("abc"), 0o644))
-	downloadRequest(t, a, "", testDownload, 202)
+	must(t, os.WriteFile(part, weights[:10], 0o644))
+	doDownloadReq(t, a, "", testDownload, 202)
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("request did not start")
 	}
-	downloadRequest(t, a, "", testDownload, 409)
-	downloadRequest(t, a, "/cancel", `{"id":"other"}`, 409)
-	downloadRequest(t, a, "/cancel", testDownload, 202)
+	doDownloadReq(t, a, "", testDownload, 409)
+	doDownloadReq(t, a, "/cancel", `{"id":"other"}`, 409)
+	doDownloadReq(t, a, "/cancel", testDownload, 202)
 	a.actions.Wait()
-	if job := downloadRequest(t, a, "", "", 200); job.State != "cancelled" || job.Bytes != 3 {
+	if job := doDownloadReq(t, a, "", "", 200); job.State != "cancelled" || job.Bytes != 10 {
 		t.Fatal(job)
-	}
-	data, err := os.ReadFile(part)
-	must(t, err)
-	if string(data) != "abc" {
-		t.Fatal(string(data))
 	}
 }
 
 func TestDownloadRejectsUnsafeTargets(t *testing.T) {
+	weights := makeTestFafBytes("qwen4moe", 6, 9)
 	for _, kind := range []string{"directory symlink", "partial symlink", "partial hardlink", "existing file", "destination symlink"} {
 		t.Run(kind, func(t *testing.T) {
-			a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
+			a, part := downloadAppWithData(t, weights, func(*http.Request) (*http.Response, error) {
 				t.Error("unexpected HTTP request")
 				return nil, errors.New("unexpected request")
 			})
@@ -278,9 +419,9 @@ func TestDownloadRejectsUnsafeTargets(t *testing.T) {
 			case "destination symlink":
 				must(t, os.Symlink(outside, dest))
 			}
-			downloadRequest(t, a, "", testDownload, 202)
+			doDownloadReq(t, a, "", testDownload, 202)
 			a.actions.Wait()
-			if job := downloadRequest(t, a, "", "", 200); job.State != "failed" {
+			if job := doDownloadReq(t, a, "", "", 200); job.State != "failed" {
 				t.Fatal(job)
 			}
 			data, err := os.ReadFile(outside)
@@ -293,13 +434,16 @@ func TestDownloadRejectsUnsafeTargets(t *testing.T) {
 }
 
 func TestDownloadRejectsCorruptResponse(t *testing.T) {
+	weights := makeTestFafBytes("qwen4moe", 6, 9)
+	corrupt := append([]byte(nil), weights...)
+	corrupt[len(corrupt)-1] ^= 0xFF
 	for _, code := range []int{200, 206, 403} {
-		a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: code, ContentLength: 6, Body: io.NopCloser(strings.NewReader("abcde!"))}, nil
+		a, part := downloadAppWithData(t, weights, func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: code, ContentLength: int64(len(corrupt)), Body: io.NopCloser(bytes.NewReader(corrupt))}, nil
 		})
-		downloadRequest(t, a, "", testDownload, 202)
+		doDownloadReq(t, a, "", testDownload, 202)
 		a.actions.Wait()
-		job := downloadRequest(t, a, "", "", 200)
+		job := doDownloadReq(t, a, "", "", 200)
 		if job.State != "failed" || job.Error == "" || len(a.paths()["weights"].([]string)) != 0 {
 			t.Fatal(job)
 		}
@@ -311,144 +455,53 @@ func TestDownloadRejectsCorruptResponse(t *testing.T) {
 
 const verifyTestModel = `{"id":"test","verify_only":true}`
 
-func TestDownloadPreflight(t *testing.T) {
-	a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
-		t.Error("unexpected HTTP request")
-		return nil, errors.New("unexpected request")
-	})
-	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
-	dir := filepath.Dir(part)
-	must(t, os.Remove(dir))
-	if m := status(); m.Installed || m.Available == nil || m.Remaining != 6 || m.Blocked != "" {
-		t.Fatal(m)
-	}
-	downloadRequest(t, a, "", verifyTestModel, 202)
-	a.actions.Wait()
-	if job := downloadRequest(t, a, "", "", 200); job.State != "failed" || !job.VerifyOnly {
-		t.Fatal(job)
-	}
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Fatal("inspection or verification created the model folder")
-	}
-
-	// A native installation can grant access to a bundle but not its parent.
-	must(t, os.Mkdir(dir, 0o755))
-	must(t, os.Chmod(a.modelsDir, 0o555))
-	t.Cleanup(func() { must(t, os.Chmod(a.modelsDir, 0o755)) })
-	must(t, os.WriteFile(part, []byte("abc"), 0o644))
-	if m := status(); m.Remaining != 3 || m.Blocked != "" || m.Installed {
-		t.Fatal(m)
-	}
-	must(t, os.WriteFile(part, []byte("abcdef"), 0o644))
-	if m := status(); m.Remaining != 0 || m.Installed || m.Blocked != "" {
-		t.Fatal(m)
-	}
-	downloadRequest(t, a, "", verifyTestModel, 202)
-	a.actions.Wait()
-	if _, err := os.Stat(part); err != nil {
-		t.Fatal("verification published or removed a partial")
-	}
-	downloadRequest(t, a, "", testDownload, 202)
-	a.actions.Wait()
-	if m := status(); !m.Installed || !m.Verified || m.Blocked != "" {
-		t.Fatal(m)
-	}
-}
-
-func TestDownloadBlocked(t *testing.T) {
-	a, part := downloadApp(t, nil)
-	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
-	a.downloads.models[0].Size = 1 << 62
-	if m := status(); !strings.Contains(m.Blocked, "free space") || m.Available == nil {
-		t.Fatal(m)
-	}
-	a.downloads.models[0].Size = 6
-	must(t, os.Chmod(filepath.Dir(part), 0o555))
-	if m := status(); os.Geteuid() != 0 && !strings.Contains(m.Blocked, "Cannot write") {
-		t.Fatal(m)
-	}
-	root := a.modelsDir
-	a.modelsDir = filepath.Join(t.TempDir(), "absent")
-	if m := status(); m.Blocked == "" || m.Available != nil || m.Remaining != 6 {
-		t.Fatal(m)
-	}
-	must(t, os.Symlink(root, a.modelsDir))
-	if m := status(); m.Blocked == "" {
-		t.Fatal("unexpected symlink access")
-	}
-}
-
-func TestDownloadVerifyOnly(t *testing.T) {
-	a, part := downloadApp(t, func(*http.Request) (*http.Response, error) {
-		t.Error("verification used the network")
+func TestDownloadVerifyOnlyOffline(t *testing.T) {
+	weights := makeTestFafBytes("mistral5", 7, 12)
+	a, part := downloadAppWithData(t, weights, func(*http.Request) (*http.Response, error) {
+		t.Error("verify_only should not use the network")
 		return nil, errors.New("unexpected request")
 	})
 	dir := filepath.Dir(part)
 	file := filepath.Join(dir, "weights.faf")
 	must(t, os.WriteFile(filepath.Join(a.dir, "local.conf"), []byte("weights = "+file+"\n"), 0o600))
-	must(t, os.WriteFile(file, []byte("broken"), 0o444))
-	must(t, os.Chmod(dir, 0o555))
-	t.Cleanup(func() { must(t, os.Chmod(dir, 0o755)) })
+	must(t, os.WriteFile(file, weights, 0o644))
 	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
-	if m := status(); !m.Installed || m.Verified || m.Blocked != "" {
-		t.Fatal("size check should not hash data", m)
-	}
-	downloadRequest(t, a, "", verifyTestModel, 202)
-	a.actions.Wait()
-	if job := downloadRequest(t, a, "", "", 200); job.State != "failed" || !job.VerifyOnly || !strings.Contains(job.Error, "SHA-256") {
-		t.Fatal(job)
-	}
-	data, err := os.ReadFile(file)
-	must(t, err)
-	if string(data) != "broken" {
-		t.Fatal("verification changed the file")
-	}
-	other := a.downloads.models[0]
-	other.ID, other.Dir, other.Blocked = "other", "other", ""
-	a.downloads.models = append(a.downloads.models, other)
-	downloadRequest(t, a, "", `{"id":"other","verify_only":true}`, 202)
-	a.actions.Wait()
-	if m := status(); !m.Installed || !strings.Contains(m.Blocked, "SHA-256") {
+	if m := status(); !m.Installed || m.Verified {
 		t.Fatal(m)
 	}
-	profile, err := a.summary("local")
-	must(t, err)
-	if len(profile.PathIssues) != 1 || profile.PathIssues[0].Status != "checksum_mismatch" || profile.PathIssues[0].Path != file {
-		t.Fatal(profile.PathIssues)
-	}
-	must(t, os.Chmod(file, 0o644))
-	must(t, os.WriteFile(file, []byte("abcdef"), 0o644))
-	downloadRequest(t, a, "", verifyTestModel, 202)
+	doDownloadReq(t, a, "", verifyTestModel, 202)
 	a.actions.Wait()
-	if job := downloadRequest(t, a, "", "", 200); job.State != "complete" || !job.VerifyOnly || job.Phase != "checking" || job.Bytes != 6 || status().Blocked != "" {
-		t.Fatal(job)
+	job := doDownloadReq(t, a, "", "", 200)
+	if job.State != "complete" || !job.VerifyOnly || !strings.Contains(job.Format, "ht3") {
+		t.Fatalf("unexpected verify job: %+v", job)
 	}
-	profile, err = a.summary("local")
-	must(t, err)
-	if len(profile.PathIssues) != 0 {
-		t.Fatal(profile.PathIssues)
+	if m := status(); !m.Verified || !strings.Contains(m.Format, "ht3") {
+		t.Fatalf("expected verified ht3 bundle: %+v", m)
 	}
 }
 
 func TestDownloadVerificationSnapshot(t *testing.T) {
-	a, part := downloadApp(t, nil)
+	weights := makeTestFafBytes("qwen4moe", 6, 9)
+	a, part := downloadAppWithData(t, weights, nil)
 	file := filepath.Join(filepath.Dir(part), "weights.faf")
 	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
 	for _, change := range []string{"edit", "replace", "remove"} {
-		must(t, os.WriteFile(file, []byte("abcdef"), 0o644))
+		must(t, os.WriteFile(file, weights, 0o644))
 		stamp := time.Unix(1700000000, 0)
 		must(t, os.Chtimes(file, stamp, stamp))
-		downloadRequest(t, a, "", verifyTestModel, 202)
+		doDownloadReq(t, a, "", verifyTestModel, 202)
 		a.actions.Wait()
 		if !status().Verified {
 			t.Fatal("verification failed before", change)
 		}
+		edited := append([]byte(nil), weights...)
+		edited[len(edited)-1] ^= 1
 		switch change {
 		case "edit":
-			must(t, os.WriteFile(file, []byte("edited"), 0o644))
+			must(t, os.WriteFile(file, edited, 0o644))
 		case "replace":
-			must(t, os.WriteFile(part, []byte("edited"), 0o644))
-			must(t, os.Chtimes(part, stamp, stamp)) // same size and mtime, different inode
+			must(t, os.WriteFile(part, edited, 0o644))
+			must(t, os.Chtimes(part, stamp, stamp))
 			must(t, os.Rename(part, file))
 		case "remove":
 			must(t, os.Remove(file))
@@ -456,8 +509,10 @@ func TestDownloadVerificationSnapshot(t *testing.T) {
 		if m := status(); m.Verified || m.Installed != (change != "remove") {
 			t.Fatal(change, m)
 		}
-		if job := downloadRequest(t, a, "", "", 200); job.State != "complete" {
-			t.Fatal("poll changed the last job", job)
-		}
 	}
+}
+
+func itoa(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

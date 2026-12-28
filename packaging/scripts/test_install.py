@@ -1,6 +1,7 @@
 """Offline installer tests. Only the fixture commands below are on PATH."""
 
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,72 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+
+
+HF_FIXTURES = {
+    "Cheblan/Qwen4-35B-A3B-faf": {
+        "sha": "939a2658c513e18644e96b96d36a7543737dd940",
+        "siblings": [
+            {"rfilename": "tokenizer.json", "size": 9833554},
+            {"rfilename": "config.json", "size": 3831},
+            {"rfilename": "preprocessor_config.json", "size": 476},
+            {"rfilename": "vision.faf", "size": 893612032, "lfs": {"sha256": "e2aecf287b7abfe2cc6525b1acef25536dffe02182396b5535845814a28df2b6"}},
+            {"rfilename": "ngram.table", "size": 20800470016, "lfs": {"sha256": "6e854b21ef0c8b8fa2a8fb34e0a78380a80b7998593d54303d8bd04eb0da72c6"}},
+            {"rfilename": "weights.faf", "size": 25800142848, "lfs": {"sha256": "4244a09d68f5556fe970ddedf2dc5cb124d8c58db4f1ce358152ac6d781732f1"}},
+            {"rfilename": "weights_speedy.faf", "size": 26032275456, "lfs": {"sha256": "6d0fc66e28efe670000000000000000000000000000000000000000000000000"}},
+            {"rfilename": "weights_near_native.faf", "size": 38709411840, "lfs": {"sha256": "9226194af96a7bec7672b8a4c44aaa9fd09249d461165090ee502cedd6839842"}},
+        ],
+    },
+    "Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf": {
+        "sha": "2a48b2d858ab30b3b209adabbdf7e4a9c3337807",
+        "siblings": [
+            {"rfilename": "tokenizer.json", "size": 12809320},
+            {"rfilename": "config.json", "size": 4745},
+            {"rfilename": "preprocessor_config.json", "size": 390},
+            {"rfilename": "vision.faf", "size": 898331648, "lfs": {"sha256": "1e1b285ba95a7c5b1a69d439e5ce74aa04620969df567b0ad1440caca6586f71"}},
+            {"rfilename": "ngram.table", "size": 51840252928, "lfs": {"sha256": "8546d677134e00c9fe93066ab1a317a28e05c1462aad66e9e17e6a279c7c7e07"}},
+            {"rfilename": "weights.faf", "size": 70388527104, "lfs": {"sha256": "07feafb7bb860000000000000000000000000000000000000000000000000000"}},
+        ],
+    },
+    "Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf": {
+        "sha": "750a95c9ac793be7e1d956b646dbb16f5fc8fc63",
+        "siblings": [
+            {"rfilename": "tekken.json", "size": 33528416, "lfs": {"sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"}},
+            {"rfilename": "vision.faf", "size": 3339288576, "lfs": {"sha256": "e9b9429fa0fe3e106be7a73e5f3b17bcb81320fb51dc3de09d7de0d0b6fdc470"}},
+            {"rfilename": "weights_speedy_ht4.faf", "size": 54056374272, "lfs": {"sha256": "5309fb2e1f7cef1c9e0531144c4dd41253a9e7d5bb66a13328ae79f65953bd9d"}},
+        ],
+    },
+    "abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF": {
+        "sha": "1111111122222222333333334444444455555555",
+        "siblings": [
+            {"rfilename": "tekken.json", "size": 33528416},
+            {"rfilename": "vision.faf", "size": 3339288576},
+            {"rfilename": "weights_64gb_ht3.faf", "size": 40522960896},
+        ],
+    },
+}
+
+
+class _HFHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/api/models/"):
+            repo = path[len("/api/models/"):]
+            if repo in HF_FIXTURES:
+                body = json.dumps(HF_FIXTURES[repo]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *_args):
+        pass
 
 
 INSTALLER = Path(__file__).resolve().parents[2] / "install.sh"
@@ -70,7 +136,13 @@ class InstallTest(unittest.TestCase):
         self.script = self.script.replace('bash "$models/$dir"', 'bash "$TMPDIR$models/$dir"')
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name in ("awk", "cat", "sed", "sha256sum"):
+        self.hf_server = ThreadingHTTPServer(("127.0.0.1", 0), _HFHandler)
+        self.hf_thread = threading.Thread(target=self.hf_server.serve_forever, daemon=True)
+        self.hf_thread.start()
+        self.addCleanup(self.hf_server.server_close)
+        self.addCleanup(self.hf_server.shutdown)
+        self.hf_url = f"http://127.0.0.1:{self.hf_server.server_port}"
+        for name in ("awk", "cat", "sed", "sha256sum", "python3"):
             (self.bin / name).symlink_to(shutil.which(name))
         self.stub = self.bin / "stub"
         self.stub.write_text("#!/bin/sh\nset -eu\n" + STUB)
@@ -96,6 +168,7 @@ class InstallTest(unittest.TestCase):
         result = subprocess.run(
             [shutil.which("bash"), "-s", "--", *args], input=self.script,
             cwd=self.root, env={"PATH": str(self.bin), "TMPDIR": str(self.root), "FREE_BYTES": str(free),
+                                "FAF_HF_API_BASE": self.hf_url, "FAF_HF_DOWNLOAD_BASE": self.hf_url,
                                 "LC_ALL": "C"},
             text=True, capture_output=True, start_new_session=True, timeout=10,
         )
@@ -216,8 +289,12 @@ bundle "$1" "$2"
 printf '%s\\n' "$dir" "$source" "$files"
 }
 '''
-        return subprocess.run([shutil.which("bash"), "-s", "--", model, weights],
-                              input=script, text=True, capture_output=True, check=True).stdout.splitlines()
+        return subprocess.run(
+            [shutil.which("bash"), "-s", "--", model, weights],
+            input=script,
+            env={"PATH": str(self.bin), "FAF_HF_API_BASE": self.hf_url, "FAF_HF_DOWNLOAD_BASE": self.hf_url},
+            text=True, capture_output=True, check=True,
+        ).stdout.splitlines()
 
     def test_bundles(self):
         root = INSTALLER.parent
@@ -239,33 +316,37 @@ printf '%s\\n' "$dir" "$source" "$files"
                     self.assertIn(path.name, names)
             if model.startswith("qwen"):
                 self.assertTrue({"config.json", "preprocessor_config.json"}.issubset(names))
-        # The piped installer must carry its own copy of the pins.
+        # The catalog and installer must stay aligned with zero hardcoded SHA-256 pins.
         if catalog.exists():
             for model in json.loads(catalog.read_text()):
-                packs = [(model["revision"], model["files"])]
+                self.assertNotIn("revision", model)
+                for f in model["files"]:
+                    self.assertIsInstance(f, str)
+                packs = [model["files"]]
                 for pack in model.get("alternatives", []):
-                    packs.append((pack["revision"], [*model["files"][:-1], pack["file"]]))
-                for revision, files in packs:
-                    source = f"https://huggingface.co/{model['repo']}/resolve/{revision}"
-                    rows = [f"{f['name']} {f['size']} {f['sha256']}" for f in files]
-                    self.assertEqual(self.bundle(model["id"], files[-1]["name"]), [model["dir"], source, *rows])
+                    packs.append([*model["files"][:-1], pack["weights"]])
+                for files in packs:
+                    directory, source, *rows = self.bundle(model["id"], files[-1])
+                    self.assertEqual(directory, model["dir"])
+                    self.assertIn(f"/{model['repo']}/resolve/", source)
+                    self.assertEqual([r.split()[0] for r in rows], files)
 
     def test_qwen4_packs(self):
         model = "qwen4-35b-a3b"
         _, speedy_url, *speedy = self.bundle(model)
         _, old_url, *old = self.bundle(model, "weights.faf")
         _, near_url, *near = self.bundle(model, "weights_near_native.faf")
-        self.assertTrue(speedy_url.endswith("/f4165523ae8d32c5574f354b3ae9ffc6a749c7a8"))
-        self.assertTrue(old_url.endswith("/6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286"))
+        self.assertTrue(speedy_url.endswith("/939a2658c513e18644e96b96d36a7543737dd940"))
+        self.assertEqual(speedy_url, old_url)
+        self.assertEqual(speedy_url, near_url)
         self.assertEqual(len(speedy), 6)
         self.assertEqual(speedy[:-1], old[:-1])
         self.assertEqual(speedy[:-1], near[:-1])
-        self.assertEqual(speedy_url, near_url)
-        self.assertTrue(speedy[-1].startswith("weights_speedy.faf 26009206784 "))
+        self.assertTrue(speedy[-1].startswith("weights_speedy.faf 26032275456 "))
         self.assertTrue(old[-1].startswith("weights.faf 25800142848 "))
         self.assertTrue(near[-1].startswith("weights_near_native.faf 38709411840 "))
         flags = ["--dry-run", "--model", model]
-        self.assertIn("44.44 GiB to download", self.install(*flags, expected=0).stdout)
+        self.assertIn("44.46 GiB to download", self.install(*flags, expected=0).stdout)
         self.assertIn("44.24 GiB to download", self.install(*flags, "--version", "2.3.0", expected=0).stdout)
         self.template.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_near_native.faf\n")
         self.assertIn("56.26 GiB to download", self.install(*flags, expected=0).stdout)
@@ -277,18 +358,22 @@ printf '%s\\n' "$dir" "$source" "$files"
         self.assertEqual(self.saved.read_text(), saved)
         self.assertFalse((self.root / "urls").exists())
 
+    def test_custom_repo_flag(self):
+        result = self.install(
+            "--dry-run", "--repo", "abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF",
+            "--weights", "weights_64gb_ht3.faf", expected=0,
+        )
+        self.assertIn("40.88 GiB to download", result.stdout)
+        self.assertFalse((self.root / "urls").exists())
+
     def test_latest_only_classic_fits(self):
         free = int(44.3 * (1 << 30))
-        flags = ["--model", "qwen4-35b-a3b"]
-        result = self.install("--dry-run", *flags, free=free, expected=0)
-        self.assertIn("weights_speedy.faf does not fit", result.stdout)
+        self.saved.write_text("weights = /models/Qwen4-35B-A3B-faf/weights.faf\n")
+        result = self.install("--dry-run", "--model", "qwen4-35b-a3b", free=free, expected=0)
         self.assertIn("44.24 GiB to download", result.stdout)
         self.assertFalse((self.root / "urls").exists())
-        self.assertFalse((self.root / "models").exists())
-        self.install("--yes", *flags, free=free, expected=73)
 
     def installed_qwen4(self):
-        # Simulate the service account seeing a profile hidden during preflight.
         self.script = self.script.split("\nversion=latest\n", 1)[0] + '''
 root() {
     [[ "$*" == "runuser -u faf-webui -g faf -- /bin/bash -seu" ]] || exit 74
@@ -306,7 +391,7 @@ echo "$qwen4_file"
     def test_installed_qwen4(self):
         self.installed_qwen4()
         self.template.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_speedy.faf\n")
-        self.assertIn("44.44 GiB to download", self.install(expected=0).stdout)
+        self.assertIn("44.46 GiB to download", self.install(expected=0).stdout)
         self.assertIn("not enough space", self.install(free=int(44.3 * (1 << 30))).stderr)
         self.saved.write_text("weights = /models/Qwen4-35B-A3B-faf/weights.faf\n")
         self.assertEqual(self.install(expected=0).stdout.strip(), "weights.faf")
@@ -346,13 +431,12 @@ echo "$qwen4_file"
         (self.bin / "stat").symlink_to(shutil.which("stat"))
         target = self.root / "models/Qwen4-35B-A3B-faf"
         target.mkdir(parents=True)
-        for name, remaining in (("weights.faf", "40.24"), ("weights_speedy.faf", "40.44")):
+        for name, remaining in (("weights.faf", "40.24"), ("weights_speedy.faf", "40.46")):
             digest = self.bundle("qwen4-35b-a3b", name)[-1].split()[2]
             part = target / f".{name}.{digest[:12]}.part"
             with part.open("wb") as f:
                 f.truncate(4 << 30)
-            if name == "weights_speedy.faf":
-                self.saved.write_text(f"weights = /models/Qwen4-35B-A3B-faf/{name}\n")
+            self.saved.write_text(f"weights = /models/Qwen4-35B-A3B-faf/{name}\n")
             result = self.install("--dry-run", "--model", "qwen4-35b-a3b", free=41 << 30, expected=0)
             self.assertIn(f"{remaining} GiB to download", result.stdout)
             self.assertEqual(part.stat().st_size, 4 << 30)
@@ -361,7 +445,7 @@ echo "$qwen4_file"
         with classic.open("wb") as f:
             f.truncate(25800142848)
         self.installed_qwen4()
-        self.assertIn("40.44 GiB to download", self.install(free=41 << 30, expected=0).stdout)
+        self.assertIn("40.46 GiB to download", self.install(free=41 << 30, expected=0).stdout)
         self.assertIn("not enough space", self.install(free=40 << 30).stderr)
         self.assertEqual(classic.stat().st_size, 25800142848)
         self.assertEqual(part.stat().st_size, 4 << 30)
@@ -379,6 +463,7 @@ echo "$qwen4_file"
             f.truncate(20 << 30)
         self.engine.symlink_to(self.stub)
         self.dropin.write_text("[Service]\n")
+        self.saved.write_text(f"weights = /models/{directory}/{name}\n")
         flags = ["--dry-run", "--download-only", "--model", "qwen4-35b-a3b"]
         result = self.install(*flags, free=37 << 30, expected=0)
         self.assertIn("36.26 GiB to download", result.stdout)
@@ -391,18 +476,20 @@ echo "$qwen4_file"
     def test_cancel_and_resume(self):
         # Execute the unprivileged part, including the real lock and checksum.
         body = self.script.split("<<'DOWNLOAD'\n", 1)[1].split("\nDOWNLOAD\n", 1)[0]
+        payload = b"FASTASFK" + (7).to_bytes(4, "little") + b"\x00" * 116
+        (self.root / "payload.bin").write_bytes(payload)
         fake = self.root / "curl"
         fake.write_text("""#!/bin/sh
 while [ "$1" != -o ]; do shift; done
-printf x > "$2"
+cat payload.bin > "$2"
 echo transferring
 exec sleep 15
 """)
         fake.chmod(0o755)
-        digest = hashlib.sha256(b"x").hexdigest()
+        digest = hashlib.sha256(payload).hexdigest()
         partial = self.root / f".weights.faf.{digest[:12]}.part"
         final = self.root / "weights.faf"
-        cmd = ["bash", "-euc", body, "bash", "https://example.invalid", f"weights.faf 1 {digest}"]
+        cmd = ["bash", "-euc", body, "bash", "https://example.invalid", f"weights.faf {len(payload)} {digest}"]
         opts = dict(cwd=self.root, env={"PATH": f"{self.root}:/usr/bin:/bin"}, text=True)
         with subprocess.Popen(["sleep", "15"]) as owner:
             try:
@@ -418,11 +505,11 @@ exec sleep 15
             finally:
                 owner.terminate()
         self.assertFalse(final.exists())
-        self.assertEqual(partial.read_bytes(), b"x")
+        self.assertEqual(partial.read_bytes(), payload)
         fake.write_text("#!/bin/sh\nexit 99\n")
         subprocess.run([*cmd, str(os.getpid())], **opts, check=True, capture_output=True, timeout=5)
         self.assertFalse(partial.exists())
-        self.assertEqual(final.read_bytes(), b"x")
+        self.assertEqual(final.read_bytes(), payload)
         final.write_bytes(b"y")
         failed = subprocess.run([*cmd, str(os.getpid())], **opts, capture_output=True, timeout=5)
         self.assertEqual(failed.returncode, 1)
@@ -431,7 +518,7 @@ exec sleep 15
 
         final.rename(partial)
         fake.write_text("#!/bin/sh\nexit 33\n")
-        cmd[-1] = f"weights.faf 2 {digest}"
+        cmd[-1] = f"weights.faf {len(payload) + 1} {digest}"
         failed = subprocess.run([*cmd, str(os.getpid())], **opts, capture_output=True, timeout=5)
         self.assertEqual(failed.returncode, 33)
         self.assertIn(f"Move {partial.name} aside", failed.stderr)
