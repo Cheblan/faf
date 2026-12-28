@@ -98,7 +98,7 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
-| `total-slots` | `Int` | `1` to `8` | `4` | Number of concurrent agent sessions served simultaneously with complete hardware state isolation. |
+| `total-slots` | `Int` | `1` to `16` | `4` | Number of concurrent sessions sharing the KV pool. |
 | `capacity`<br>*(alias: `slot-capacity`)* | `Int` | `4096` to `1048576` | `262144` | Context capacity per slot in tokens (256K tokens per active slot). |
 | `total-capacity` | `Int` | `0` to `16777216` | `1048576` | Global physical capacity ceiling across all slots (4 slots x 262,144 = 1,048,576 tokens). `0` = unconstrained by a global ceiling. |
 | `kv-cache` | `Text` | `q8`, `bf16` | `q8` | KV cache quantization format: `q8` (saves 50% DRAM vs BF16 with negligible perplexity difference) or `bf16`. |
