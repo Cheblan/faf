@@ -155,6 +155,18 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-lut-step-penalty` | `Number` | `0.0` to `1.0` | `0.015` | MTP cost-gating empirical LUT step penalty deduction. |
 | `mtp-ema-decay` | `Number` | `0.01` to `1.0` | `0.15` | MTP cost-gating Renewal-Reward exponential moving average (EMA) smoothing factor. |
 
+**Experimental multi-slot cost gate.** Leave `FAF_MTP_GROUP_COST` unset or set it to `off` for the default gate.
+With `shadow`, the server compares both gates on the steps actually reached and keeps the original decisions.
+With `greedy`, it uses the packed estimate for compatible greedy groups that fit one verify batch. Solo rounds,
+sampled peers and isolated runs keep the original gate. The estimate divides shared GPU work across drafters
+and charges each run for its own context scans.
+
+With calibration enabled, both experimental modes cache a separate curve keyed by grid version, slot count
+and row budget. The first launch measures extra batch shapes and reuses solo measurements. With calibration
+disabled, the experiment stays within the supplied or default grid. At `--log-level debug`, completed requests
+report paired pre-draft and post-draft pass counts, disagreements and mean decision thresholds in milliseconds.
+These comparisons cover the observed path only and do not measure a throughput gain.
+
 ---
 
 ### 2.7 Prefix Lookahead Engine (PLE)

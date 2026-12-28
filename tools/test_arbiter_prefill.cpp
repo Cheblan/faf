@@ -685,6 +685,39 @@ void test_stress() {
     }
 }
 
+void test_group_batchability() {
+    struct InterleavedBackend : FakeBackend {
+        int64_t at = 0;
+        bool active = false;
+        bool batchable(int seq) const override {
+            FAF_CHECK(!active || seq != 0, "batchability read during an active backend call");
+            return seq != 0 || at % 4 == 0;
+        }
+        void keep_verify(int seq, int64_t rows, int32_t) override {
+            if (seq == 0) at += rows;
+        }
+    } be;
+    MtpHardwareProfile hw;
+    GpuArbiter arb(be);
+    arb.set_hw_profile(&hw, &hw);
+    arb.set_decoding(0, true);
+    arb.set_decoding(1, true);
+    const auto available = [&] { return arb.group_timing(1, false, 1).available(); };
+    FAF_CHECK(available(), "initially aligned slots");
+    const auto probe = [&] {
+        be.active = true;
+        FAF_CHECK(!available(), "busy slot should disable the packed estimate");
+        be.active = false;
+    };
+    arb.run(0, GpuArbiter::Kind::Call, probe);
+    arb.run_concurrent(0, true, probe);
+    for (int rows : {1, 3}) {
+        (void)arb.verify(0, {0, std::vector<int32_t>(rows, 0), nullptr}, false, 1);
+        arb.resolve_verify(0, rows, -1, false);
+        FAF_CHECK(available() == (be.at == 4), "stale batchability after keep at ", be.at);
+    }
+}
+
 void test_staggered_verifies_coalesce() {
     struct CoalesceBackend : public FakeBackend {
         std::mutex mu;
@@ -957,6 +990,7 @@ int main(int argc, char **argv) {
         {"no_hold_when_a_turn_is_due", test_no_hold_when_a_turn_is_due},
         {"batched_resolve_wakes_a_prefill", test_batched_resolve_wakes_a_prefill},
         {"stress", test_stress},
+        {"group_batchability", test_group_batchability},
         {"staggered_verifies_coalesce", test_staggered_verifies_coalesce},
         {"fallback_row_serialized", test_fallback_row_serialized},
         {"logit_masks_slice_row", test_logit_masks_slice_row},

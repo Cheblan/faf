@@ -50,6 +50,8 @@ GpuArbiter::GpuArbiter(LmBackend &be)
     for (int b = 1; b <= kMaxBuckets; ++b) {
         buckets_[(size_t)b].ema_round_gpu_ms = 25.0f + 20.0f * (float)b;
     }
+    for (size_t b = 1; b < group_buckets_.size(); ++b)
+        group_buckets_[b].ema_round_gpu_ms = 25.0f + 20.0f * (float)b;
 }
 
 void GpuArbiter::check_ok_locked(int seq) const {
@@ -358,22 +360,24 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
         for (int s : members) {
             batch_draft_ms += slot_draft_ms_[(size_t)s];
             slot_draft_ms_[(size_t)s] = 0.0;
-            last_verify_bucket_[(size_t)s] = b;
+            last_verify_bucket_[(size_t)s] = (int)members.size();
         }
-        MtpBucket &bk = buckets_[(size_t)b];
-        float round_gpu_ms = std::max(0.1f, (float)actual_verify_ms + (float)batch_draft_ms);
-        update_clamped_ema(round_gpu_ms, bk.verify_rounds, bk.verify_outliers, bk.ema_round_gpu_ms,
-                           kOutlierWarmupRounds, kEmaDecay);
-        if (hw_prof_) {
-            const bool is_solo = (members.size() == 1);
-            const float expected_v_ms = hw_prof_->get_verify_cost(rows, is_solo) + verify_extra_ms;
-            if (expected_v_ms > 1.0f) {
-                const float verify_eff = std::max(0.1f, round_gpu_ms - std::min(round_gpu_ms - 0.1f, (float)batch_draft_ms));
-                const float ratio = std::clamp(verify_eff / expected_v_ms, 0.5f, 3.0f);
-                bk.s_verify = (bk.verify_rounds == 0) ? ratio : ((1.0f - kEmaDecay) * bk.s_verify + kEmaDecay * ratio);
+        const auto observe = [&](MtpBucket &bk, const MtpHardwareProfile *profile) {
+            float round_gpu_ms = std::max(0.1f, (float)actual_verify_ms + (float)batch_draft_ms);
+            update_clamped_ema(round_gpu_ms, bk.verify_rounds, bk.verify_outliers, bk.ema_round_gpu_ms,
+                               kOutlierWarmupRounds, kEmaDecay);
+            if (profile) {
+                const float expected = profile->get_verify_cost(rows, members.size() == 1) + verify_extra_ms;
+                if (expected > 1.0f) {
+                    const float actual = std::max(0.1f, round_gpu_ms - std::min(round_gpu_ms - 0.1f, (float)batch_draft_ms));
+                    const float ratio = std::clamp(actual / expected, 0.5f, 3.0f);
+                    bk.s_verify = bk.verify_rounds == 0 ? ratio : (1.0f - kEmaDecay) * bk.s_verify + kEmaDecay * ratio;
+                }
             }
-        }
-        ++bk.verify_rounds;
+            ++bk.verify_rounds;
+        };
+        observe(buckets_[(size_t)b], hw_prof_);
+        if (group_prof_) observe(group_buckets_[members.size()], group_prof_);
     }
     if (err && be_.failed() && !is_recoverable_error(err)) {
         for (int m : members) pending_[m].done = true, pending_[m].error = err;  // the batch's own error
@@ -473,19 +477,21 @@ void GpuArbiter::run_draft_batch(std::unique_lock<std::mutex> &lock) {
             slot_draft_ms_[(size_t)s] += per_slot_draft;
         }
         const int bd = std::clamp(std::max((int)members.size(), (int)decoding_.size()), 1, kMaxBuckets);
-        MtpBucket &bk = buckets_[(size_t)bd];
-        float step_ms = std::max(0.05f, (float)actual_draft_ms);
-        update_clamped_ema(step_ms, bk.draft_rounds, bk.draft_outliers, bk.ema_draft_step_ms,
-                           kOutlierWarmupRounds, kEmaDecay);
-        if (hw_prof_) {
-            const float expected_d_ms =
-                hw_prof_->get_draft_cost((int)members.size(), (int)epoch_.size()) + draft_extra_ms;
-            if (expected_d_ms > 0.1f) {
-                const float ratio = std::clamp((float)actual_draft_ms / expected_d_ms, 0.5f, 3.0f);
-                bk.s_draft = (bk.draft_rounds == 0) ? ratio : ((1.0f - kEmaDecay) * bk.s_draft + kEmaDecay * ratio);
+        const auto observe = [&](MtpBucket &bk, const MtpHardwareProfile *profile) {
+            float step_ms = std::max(0.05f, (float)actual_draft_ms);
+            update_clamped_ema(step_ms, bk.draft_rounds, bk.draft_outliers, bk.ema_draft_step_ms,
+                               kOutlierWarmupRounds, kEmaDecay);
+            if (profile) {
+                const float expected = profile->get_draft_cost((int)members.size(), (int)epoch_.size()) + draft_extra_ms;
+                if (expected > 0.1f) {
+                    const float ratio = std::clamp((float)actual_draft_ms / expected, 0.5f, 3.0f);
+                    bk.s_draft = bk.draft_rounds == 0 ? ratio : (1.0f - kEmaDecay) * bk.s_draft + kEmaDecay * ratio;
+                }
             }
-        }
-        ++bk.draft_rounds;
+            ++bk.draft_rounds;
+        };
+        observe(buckets_[(size_t)bd], hw_prof_);
+        if (group_prof_) observe(group_buckets_[members.size()], group_prof_);
     }
     if (err && be_.failed() && !is_recoverable_error(err)) {
         for (int m : members) {
@@ -746,11 +752,15 @@ int GpuArbiter::prefill_waiting_count() const {
     return (int)prefill_waiting_.size();
 }
 
-void GpuArbiter::set_decoding(int seq, bool on) {
+void GpuArbiter::set_decoding(int seq, bool on, bool greedy) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (on) decoding_.insert(seq);
         else decoding_.erase(seq);
+        if (group_prof_) {
+            if (on && !greedy) sampled_decoding_.insert(seq);
+            else sampled_decoding_.erase(seq);
+        }
         if (hold_seq_ == seq) hold_seq_ = -1;  // its prefill is over
     }
     cv_.notify_all();
@@ -813,15 +823,50 @@ void GpuArbiter::set_prefill_yield_batches(int64_t n) {
     last_prefill_batch_ = stats_.verify_batches - n;
 }
 
-void GpuArbiter::set_hw_profile(const MtpHardwareProfile *prof) {
+void GpuArbiter::set_hw_profile(const MtpHardwareProfile *prof, const MtpHardwareProfile *group) {
     std::lock_guard<std::mutex> lock(mu_);
+    FAF_CHECK(!group || epoch_.size() < group_buckets_.size(), "MTP group cost supports up to 16 slots");
     hw_prof_ = prof;
+    group_prof_ = group;
     const float d_ms = (prof && prof->draft_step_ms > 0.0f) ? prof->draft_step_ms : 1.64f;
     for (int b = 1; b <= kMaxBuckets; ++b) {
         if (buckets_[(size_t)b].draft_rounds == 0) {
             buckets_[(size_t)b].ema_draft_step_ms = d_ms;
         }
     }
+}
+
+GpuArbiter::GroupTiming GpuArbiter::group_timing(int64_t run_rows, bool cands, int64_t n_valid) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const int n = (int)decoding_.size();
+    // Return the original gate's shape even when a packed estimate is unavailable. Both gates see one snapshot.
+    GroupTiming timing;
+    timing.drafters = std::max(1, n - (int)pending_.size());
+    bool compatible = group_prof_ && n >= 2 && sampled_decoding_.empty() && run_rows >= 1 && run_rows < 16;
+    for (const auto &[s, p] : pending_) {
+        timing.pending_rows += (int64_t)p.run.ids.size();
+        if (p.done || !p.batchable || p.cands != cands || p.n_valid != n_valid || !decoding_.count(s))
+            compatible = false;
+    }
+    // An in-flight batch still owns its pending entries. After delivery those slots must resolve before drafting.
+    if (!compatible || busy_ || !resolving_.empty()) return timing;
+    // Queued drafts expose their current depth. A host-side peer's depth is still an estimate.
+    for (const auto &[s, d] : pending_drafts_)
+        if (!d.done && d.run.step != run_rows - 1) return timing;
+    // Qwen's interleaved sequences can change batchability after every keep (position modulo four).
+    // Read live state only while the GPU and that slot's concurrent calls are idle under mu_.
+    for (int s : decoding_)
+        if ((size_t)s >= epoch_.size() || poisoned_locked(s) || concurrent_[(size_t)s] || !be_.batchable(s))
+            return timing;
+    // If one more row per drafter would split the batch, the measured one-forward curve no longer applies.
+    const int64_t next_rows = timing.pending_rows + timing.drafters * (run_rows + 1);
+    if (next_rows > std::min(be_.max_verify_rows(), be_.max_chunk()) ||
+        (size_t)next_rows >= group_prof_->verify_latencies.size()) return timing;
+    const auto &bk = group_buckets_[(size_t)n];
+    timing.tau = std::max(1.0f, bk.ema_round_gpu_ms / ((float)n * bk.ema_slot_E));
+    timing.sd = group_buckets_[(size_t)timing.drafters].s_draft;
+    timing.sv = bk.s_verify;
+    return timing;
 }
 
 const GpuArbiter::MtpBucket &GpuArbiter::read_bucket_locked(int requested_b, int &eff_b) const {
@@ -894,13 +939,14 @@ float GpuArbiter::bucket_tau(int bucket) const {
 
 void GpuArbiter::report_slot_acceptance(int seq, int accepted) {
     std::lock_guard<std::mutex> lock(mu_);
-    const int b = (seq >= 0 && seq < (int)last_verify_bucket_.size())
-                      ? std::clamp(last_verify_bucket_[(size_t)seq], 1, kMaxBuckets)
-                      : 1;
-    MtpBucket &bk = buckets_[(size_t)b];
+    const int b = (seq >= 0 && seq < (int)last_verify_bucket_.size()) ? last_verify_bucket_[(size_t)seq] : 1;
     const float e = std::max(1.0f, (float)accepted);
-    bk.ema_slot_E = (bk.accept_rounds == 0) ? e : ((1.0f - kEmaDecay) * bk.ema_slot_E + kEmaDecay * e);
-    ++bk.accept_rounds;
+    const auto observe = [&](MtpBucket &bk) {
+        bk.ema_slot_E = bk.accept_rounds == 0 ? e : (1.0f - kEmaDecay) * bk.ema_slot_E + kEmaDecay * e;
+        ++bk.accept_rounds;
+    };
+    observe(buckets_[(size_t)std::clamp(b, 1, kMaxBuckets)]);
+    if (group_prof_) observe(group_buckets_[(size_t)b]);
 }
 
 bool GpuArbiter::others_decoding(int seq) const {

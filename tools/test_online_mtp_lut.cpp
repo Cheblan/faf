@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <random>
 #include <thread>
 #include <vector>
@@ -120,6 +121,8 @@ public:
     std::string describe() const override { return "mock"; }
     bool has_mtp() const override { return true; }
     int n_seqs() const override { return n_; }
+    int64_t max_verify_rows() const override { return row_budget; }
+    bool batchable(int seq) const override { return seq != isolated_seq; }
 
     std::vector<float> forward_mtp(int32_t token_id, int64_t step) override {
         (void)token_id, (void)step;
@@ -146,6 +149,7 @@ public:
     }
     std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) override {
         (void)cands, (void)n_valid;
+        if (on_verify) on_verify();
         if (verify_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(verify_sleep_ms));
         std::vector<LogitRows> out;
         out.reserve(runs.size());
@@ -161,6 +165,9 @@ public:
 
     int sleep_ms = 0;
     int verify_sleep_ms = 0;
+    int64_t row_budget = 16;
+    int isolated_seq = -1;
+    std::function<void()> on_verify;
 
 private:
     int n_ = 1;
@@ -302,6 +309,153 @@ void test_calib_fingerprint_grouped_threshold() {
     FAF_CHECK(fp4 != fp6, "calibration fingerprint must change when kGroupedMinTokens changes");
 }
 
+void test_group_cost() {
+    MtpHardwareProfile hw;
+    hw.draft_step_ms = 2.0f;
+    hw.draft_batch_step_ms = 5.0f;
+    for (int i = 1; i <= 24; ++i) hw.verify_latencies[i] = 10.0f + i + (i > 16 ? 3.0f : 0.0f);
+    // One queued 4-row run plus three active 4-row runs. The shared kernel changes shape at 17.
+    // No individual run needs a second index pass. Each pays its own draft scan, even with unequal lengths.
+    float draft = 0.0f, verify = 0.0f;
+    for (float scan : {0.0f, 0.25f, 2.0f}) {
+        const auto extra = [scan](int64_t rows) { return scan * ((rows + 15) / 16 + rows * 0.125f); };
+        const auto cost = hw.group_step_cost(3, 4, 4, 4, 1.5f, 0.75f, scan, extra);
+        FAF_CHECK(std::abs(cost.verify_ms - (2.0f + 0.125f * scan) * 0.75f) < 1e-5f,
+                  "a packed row boundary must not add a per-run scan");
+        draft += cost.draft_ms;
+        verify += cost.verify_ms;
+    }
+    FAF_CHECK(std::abs(draft - (4.0f + 2.25f) * 1.5f) < 1e-5f, "draft group undercharged");
+    FAF_CHECK(std::abs(verify - (6.0f + 0.125f * 2.25f) * 0.75f) < 1e-5f, "verify group overcharged");
+    const auto one = hw.group_step_cost(1, 4, 0, 2, 1, 1, 0, [](int64_t) { return 0; });
+    FAF_CHECK(one.total_ms() == 3.0f, "single drafter without position work");
+}
+
+void test_group_grid() {
+    FAF_CHECK(faf::mtp_group_nodes(1, 64).empty(), "solo uses the existing solo grid");
+    FAF_CHECK(faf::mtp_group_runs(2, 33).empty(), "cannot verify 33 rows in two 16-row runs");
+    for (int slots : {2, 3, 4, 8, 16}) {
+        for (int budget : {16, 17, 24, 32, 64}) {
+            const auto nodes = faf::mtp_group_nodes(slots, budget);
+            const int limit = std::min(budget, 16 * slots);
+            FAF_CHECK(nodes.back() == limit, "wrong calibration endpoint");
+            for (int k : {16, 17, 21, 22, 24, 25, 28, 29, 31, 32, 33}) {
+                FAF_CHECK(std::count(nodes.begin(), nodes.end(), k) == (k <= limit), "missing boundary ", k);
+            }
+            for (int rows : nodes) {
+                const auto runs = faf::mtp_group_runs(slots, rows);
+                FAF_CHECK((int)runs.size() == std::min(slots, rows), "invalid run count");
+                int total = 0;
+                for (int n : runs) {
+                    FAF_CHECK(n >= 1 && n <= 16, "invalid run length");
+                    total += n;
+                }
+                FAF_CHECK(total == rows, "unbalanced verify shape");
+            }
+        }
+    }
+}
+
+void test_group_gate() {
+    MtpHardwareProfile hw;
+    hw.draft_step_ms = hw.draft_batch_step_ms = 4;
+    for (int i = 1; i <= 24; ++i) hw.verify_latencies[i] = 10.0f + i;
+    const auto extra = [](int64_t rows) { return 2.0f * ((rows + 15) / 16) + 0.1f * rows; };
+    const auto group = hw.group_step_cost(4, 4, 0, 4, 1, 1, 0.125f, extra);
+    const float old_draft = (4 + 0.125f) / 4;
+    const float old_verify = (4 + extra(20) - extra(16)) / 4;
+    OnlineMtpLut lut;
+    const auto ev = lut.paired_option_values(0, 3, 1, 2.4f, old_verify, 2.4f, group.verify_ms, 0);
+    FAF_CHECK(ev.first == lut.expected_option_value(0, 3, 1, 2.4f, old_verify), "shadow changed original LUT");
+    faf::MtpGateTrace trace;
+    FAF_CHECK(trace.stop(ev.first, old_draft, ev.second, group.draft_ms, false), "shadow must keep the stop");
+    FAF_CHECK(!trace.stop(ev.first, old_draft, ev.second, group.draft_ms, true), "group should draft at 16->20");
+    FAF_CHECK(trace.changed == 2 && trace.group_pass == 2 && trace.base_pass == 0, "decision counters");
+    // Away from a pass boundary, charging each slot's draft scan reverses the decision.
+    const auto early = hw.group_step_cost(4, 4, 0, 2, 1, 1, 0.125f, extra);
+    const float old_total = old_draft + (4 + extra(12) - extra(8)) / 4;
+    FAF_CHECK(trace.stop(2.2f, old_total, 2.2f, early.total_ms(), true) && trace.base_pass == 1,
+              "underpriced draft must stop at 8->12");
+}
+
+void test_group_buckets() {
+    MockLmBackend be(16);
+    be.row_budget = 64;
+    MtpHardwareProfile hw;
+    hw.verify_latencies.resize(65, 100);
+    GpuArbiter arb(be);
+    arb.set_hw_profile(&hw, &hw);
+    arb.set_decoding(0, true);
+    FAF_CHECK(!arb.group_timing(1, false, 16).available(), "solo must keep original gate");
+    for (int c = 2; c <= 16; ++c) {
+        arb.set_decoding(c - 1, true);
+        const auto t = arb.group_timing(1, false, 16);
+        const float expected = (25.0f + 20.0f * c) / (2.0f * c);
+        FAF_CHECK(t.drafters == c && t.tau == expected, "wrong group bucket or denominator at ", c);
+    }
+    FAF_CHECK(arb.cluster_tau() == (25.0f + 20.0f * 8) / 16, "baseline C>=8 estimate changed");
+    FAF_CHECK(arb.group_timing(3, false, 16).available(), "exactly 64 rows fit");
+    FAF_CHECK(!arb.group_timing(4, false, 16).available(), "overflow would split the batch");
+    arb.set_decoding(15, true, false);
+    FAF_CHECK(!arb.group_timing(1, false, 16).available(), "sampled peer must disable the experiment");
+    be.isolated_seq = 15;
+    arb.set_decoding(15, true);
+    FAF_CHECK(!arb.group_timing(1, false, 16).available(), "isolated peer must disable the experiment");
+    arb.set_decoding(15, false);
+    FAF_CHECK(arb.group_timing(1, false, 16).available(), "stale exclusion after peer left");
+    arb.set_hw_profile(&hw);
+    FAF_CHECK(!arb.group_timing(1, false, 16).available(), "group curve absent");
+}
+
+void test_group_cache() {
+    faf::test_support::TempDir dir("faf", "group_calib");
+    const auto cache = dir.path + "/cache.json";
+    auto fp = [&](int slots, int budget) {
+        return faf::compute_weights_fingerprint(dir.path + "/mock.faf", "qwen-test", 4, "en", "half-u",
+                                                nullptr, nullptr, nullptr, 6, slots, budget);
+    };
+    faf::MtpCalibratedProfile p;
+    p.fingerprint = fp(4, 64);
+    FAF_CHECK(faf::save_cached_profile(cache, p), "write short grid");
+    FAF_CHECK(!faf::load_cached_profile(cache, p.fingerprint, 64), "short grid must miss");
+    p.hw.verify_latencies.resize(65, 123.0f);
+    FAF_CHECK(faf::save_cached_profile(cache, p), "write full grid");
+    const auto loaded = faf::load_cached_profile(cache, p.fingerprint, 64);
+    FAF_CHECK(loaded && loaded->hw.get_verify_cost(64) == 123.0f, "packed grid round trip");
+    for (const auto &other : {fp(0, 0), fp(8, 64), fp(4, 32)}) {
+        FAF_CHECK(!faf::load_cached_profile(cache, other), "grid version, slots and row limit must isolate profiles");
+    }
+    p.hw.verify_latencies[17] = 0;
+    FAF_CHECK(faf::save_cached_profile(cache, p) && !faf::load_cached_profile(cache, p.fingerprint, 64),
+              "a zero boundary sample must invalidate the packed grid");
+}
+
+void test_group_verify_lifecycle() {
+    MockLmBackend be(2);
+    MtpHardwareProfile hw;
+    GpuArbiter arb(be);
+    arb.set_hw_profile(&hw, &hw);
+    arb.set_decoding(0, true);
+    arb.set_decoding(1, true);
+    const auto timing = [&] { return arb.group_timing(1, false, 16); };
+    int probes = 0;
+    be.on_verify = [&] {  // run_batch has released the mutex, with the submitted rows still in pending_
+        const auto t = timing();
+        FAF_CHECK(!t.available() && t.pending_rows == 2, "cannot join an in-flight verify");
+        ++probes;
+    };
+    for (bool drop : {false, true}) {
+        (void)arb.draft_top2(0, 1, 0);
+        FAF_CHECK(timing().available(), "group disabled after draft");
+        (void)arb.verify(0, {0, {1, 2}, nullptr}, false, 16);
+        const auto t = timing();
+        FAF_CHECK(!t.available() && t.pending_rows == 0, "resolving peer counted as drafter");
+        arb.resolve_verify(0, 2, -1, drop);
+        FAF_CHECK(timing().available(), "group disabled after resolution");
+    }
+    FAF_CHECK(probes == 2, "missing in-flight probes");
+}
+
 void test_online_draft_temp_tuner() {
     faf::OnlineDraftTempTuner tuner;
     // Before warmup (kWarmupObs = 28), scale_for must keep the formula fallback (0.70 at T=1.0, 0.88 at T=0.6)
@@ -415,7 +569,17 @@ void test_cold_step_not_locked() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    test_group_cost();
+    test_group_grid();
+    test_group_cache();
+    test_group_gate();
+    test_group_buckets();
+    test_group_verify_lifecycle();
+    if (argc == 2 && std::string(argv[1]) == "--group-cost") {
+        std::printf("PASS: test_online_mtp_lut --group-cost\n");
+        return 0;
+    }
     test_censoring_and_stop_cut();
     test_pava_monotonicity();
     test_bernoulli_convergence();
