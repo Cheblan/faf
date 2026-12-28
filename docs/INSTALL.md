@@ -232,16 +232,18 @@ podman run -d --name faf \
   ghcr.io/cheblan/faf:2.3.0 --config /opt/faf/faf-server.thinkingcap-qwen4-35b-a3b.conf
 ```
 
-The server interprets paths **inside** the container. For read-only weights, replace the models mount with `-v /models:/models:ro` and either append `--prompt-cache ram` after the config or mount a writable NVMe cache.
+The server interprets paths **inside** the container. For read-only weights, replace the models mount with `-v /models:/models:ro` and mount a writable cache volume with `-e XDG_CACHE_HOME=/cache` (covers both calibration caches and prompt cache; append `--prompt-cache ram` if you only want calibration caches on disk).
 
 ```bash
 mkdir -p "$HOME/faf-cache"
 podman run -d --name faf \
   --device /dev/kfd --device /dev/dri \
   --security-opt seccomp=unconfined \
-  -p 127.0.0.1:5300:5300 -v /models:/models:ro -v "$HOME/faf-cache:/cache:rw" \
+  -p 127.0.0.1:5300:5300 \
+  -e XDG_CACHE_HOME=/cache \
+  -v /models:/models:ro -v "$HOME/faf-cache:/cache:rw" \
   ghcr.io/cheblan/faf:2.3.0 --config /opt/faf/faf-server.thinkingcap-qwen4-35b-a3b.conf \
-  --prompt-cache-dir /cache
+  --prompt-cache-dir /cache/prompt-cache
 ```
 
 For a private overlay, mount `-v "$PWD/my.conf:/etc/faf.conf:ro"` before the image and append `--config /etc/faf.conf` after the stock config. On SELinux hosts, use the appropriate label for dedicated bind mounts (`,Z` for a private volume or `,z` for a shared volume).

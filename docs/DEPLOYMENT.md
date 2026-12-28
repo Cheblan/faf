@@ -60,7 +60,7 @@ For inference and scanning, grant both services read access without changing own
 sudo setfacl -R -m u:faf:rX,u:faf-webui:rX /path/to/models
 ```
 
-Small per-model sidecar caches (`draft2s_pca_r1024.bin` / `<weights>.pca_r1024.bin`, ~6 MiB, and `mtp_calib_cache.json`) are read from next to `weights.faf` if present. When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only.
+Small per-model sidecar caches (`<weights_basename>.pca_r1024.bin`, ~6 MiB, and `<weights_basename>.mtp_calib_cache.json`) are stored under `<weights_dir>/calibration/` when writable (legacy shared `draft2s_pca_r1024.bin` and `mtp_calib_cache.json` are still checked read-only for compatibility). When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only, and multiple models sharing a single flat directory never collide. If a required Act-PCA cache is missing/stale and neither location is writable, `faf-server` fails fast before loading model weights.
 
 ## 3. Disk `prompt-cache` options
 

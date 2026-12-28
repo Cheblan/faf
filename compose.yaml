@@ -5,6 +5,8 @@
 #
 # Mount your entire models directory (mixed .gguf / other files are ignored;
 # only .faf headers are read, with zero disk overhead).
+# To keep /models read-only, change :rw -> :ro on faf, add a writable /cache volume,
+# set XDG_CACHE_HOME=/cache (calibration caches), and pass --prompt-cache-dir=/cache/prompt-cache.
 # On SELinux hosts (Fedora/RHEL), append :Z to bind mounts if needed.
 
 services:
