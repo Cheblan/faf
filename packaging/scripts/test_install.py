@@ -125,10 +125,10 @@ class InstallTest(unittest.TestCase):
         self.dropin = self.root / "50-faf-install.conf"
         self.script = INSTALLER.read_text().replace(
             "/etc/systemd/system/faf-server.service.d/50-faf-install.conf", str(self.dropin))
-        self.saved = self.root / "qwen4-35b-a3b.conf"
+        self.saved = self.root / "thinkingcap-qwen4-35b-a3b.conf"
         self.template = self.root / "template.conf"
-        self.script = self.script.replace("/var/lib/faf/profiles/qwen4-35b-a3b.conf", str(self.saved))
-        self.script = self.script.replace("/etc/faf/faf-server.qwen4-35b-a3b.conf", str(self.template))
+        self.script = self.script.replace("/var/lib/faf/profiles/thinkingcap-qwen4-35b-a3b.conf", str(self.saved))
+        self.script = self.script.replace("/etc/faf/faf-server.thinkingcap-qwen4-35b-a3b.conf", str(self.template))
         # Installed models on the test host must not change the transfer estimate.
         self.script = self.script.replace("local target=$models/$dir", "local target=$TMPDIR$models/$dir")
         self.engine = self.root / "faf-server"
@@ -214,7 +214,7 @@ class InstallTest(unittest.TestCase):
         summary = self.script[self.script.index("guide=https://"):].replace(
             "/usr/lib/systemd/system/faf-webui.service", str(unit))
 
-        def instructions(webui, selected, admin="sudo ", runtime="yes", model="qwen4-35b-a3b", upgrade="yes"):
+        def instructions(webui, selected, admin="sudo ", runtime="yes", model="thinkingcap-qwen4-35b-a3b", upgrade="yes"):
             return subprocess.run(
                 [shutil.which("bash"), "-eu", "-c", "{\n" + summary],
                 env={"PATH": str(self.bin), "webui": webui, "selected": selected, "admin": admin,
@@ -224,7 +224,7 @@ class InstallTest(unittest.TestCase):
             ).stdout
 
         other = instructions("no", "no")
-        self.assertIn("Switch to qwen4-35b-a3b", other)
+        self.assertIn("Switch to thinkingcap-qwen4-35b-a3b", other)
         self.assertNotIn("systemctl start", other)
         headless = instructions("no", "yes")
         self.assertIn("systemctl start faf-server.service", headless)
@@ -256,10 +256,10 @@ class InstallTest(unittest.TestCase):
         body = body.replace("/var/lib/faf/profiles", ".").replace("/etc/faf", "../release")
         fallback = "host = 192.0.2.1\n"
         (self.release / "faf-server.conf").write_text(fallback)
-        (self.release / "faf-server.qwen4-35b-a3b.conf").write_text("host = 0.0.0.0\n")
+        (self.release / "faf-server.thinkingcap-qwen4-35b-a3b.conf").write_text("host = 0.0.0.0\n")
 
         def seed(webui, upgrade="yes", directory=profiles):
-            subprocess.run([shutil.which("bash"), "-euc", body, "bash", "qwen4-35b-a3b", upgrade, webui],
+            subprocess.run([shutil.which("bash"), "-euc", body, "bash", "thinkingcap-qwen4-35b-a3b", upgrade, webui],
                            cwd=directory, env={"PATH": str(self.bin), "HOME": str(self.root)}, check=True)
 
         fresh = self.root / "fresh"
@@ -268,7 +268,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual((fresh / ".active.conf").read_text(), "host = 0.0.0.0\n")
         self.assertFalse((fresh / ".webui.json").exists())
         seed("no")
-        stock = profiles / "qwen4-35b-a3b.conf"
+        stock = profiles / "thinkingcap-qwen4-35b-a3b.conf"
         self.assertEqual(stock.read_text(), "host = 0.0.0.0\n")
         self.assertFalse((profiles / ".active.conf").exists())
         self.assertFalse((profiles / ".webui.json").exists())
@@ -305,7 +305,7 @@ printf '%s\\n' "$dir" "$source" "$files"
             result = self.install("--dry-run", "--model", model, expected=0)
             weights = next(Path(line.split("=", 1)[1].strip()).name for line in profile.read_text().splitlines()
                            if line.startswith("weights ="))
-            if model == "qwen4-35b-a3b":
+            if model == "thinkingcap-qwen4-35b-a3b":
                 self.assertIn(f"Estimated for {weights}.", result.stdout)
             directory, _, *rows = self.bundle(model, weights)
             names = [row.split()[0] for row in rows]
@@ -332,7 +332,7 @@ printf '%s\\n' "$dir" "$source" "$files"
                     self.assertEqual([r.split()[0] for r in rows], files)
 
     def test_qwen4_packs(self):
-        model = "qwen4-35b-a3b"
+        model = "thinkingcap-qwen4-35b-a3b"
         _, speedy_url, *speedy = self.bundle(model)
         _, old_url, *old = self.bundle(model, "weights.faf")
         _, near_url, *near = self.bundle(model, "weights_near_native.faf")
@@ -348,11 +348,11 @@ printf '%s\\n' "$dir" "$source" "$files"
         flags = ["--dry-run", "--model", model]
         self.assertIn("44.46 GiB to download", self.install(*flags, expected=0).stdout)
         self.assertIn("44.24 GiB to download", self.install(*flags, "--version", "2.3.0", expected=0).stdout)
-        self.template.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_near_native.faf\n")
+        self.template.write_text("weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights_near_native.faf\n")
         self.assertIn("56.26 GiB to download", self.install(*flags, expected=0).stdout)
         self.assertIn("not enough space", self.install(*flags, free=50 << 30).stderr)
-        self.template.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_speedy.faf\n")
-        saved = self.template.read_text() + "  weights = /models/Qwen4-35B-A3B-faf/weights.faf  # classic\n"
+        self.template.write_text("weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights_speedy.faf\n")
+        saved = self.template.read_text() + "  weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights.faf  # classic\n"
         self.saved.write_text(saved)
         self.assertIn("44.24 GiB to download", self.install(*flags, expected=0).stdout)
         self.assertEqual(self.saved.read_text(), saved)
@@ -368,8 +368,8 @@ printf '%s\\n' "$dir" "$source" "$files"
 
     def test_latest_only_classic_fits(self):
         free = int(44.3 * (1 << 30))
-        self.saved.write_text("weights = /models/Qwen4-35B-A3B-faf/weights.faf\n")
-        result = self.install("--dry-run", "--model", "qwen4-35b-a3b", free=free, expected=0)
+        self.saved.write_text("weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights.faf\n")
+        result = self.install("--dry-run", "--model", "thinkingcap-qwen4-35b-a3b", free=free, expected=0)
         self.assertIn("44.24 GiB to download", result.stdout)
         self.assertFalse((self.root / "urls").exists())
 
@@ -380,7 +380,7 @@ root() {
     shift 6
     "$@"
 }
-model=qwen4-35b-a3b
+model=thinkingcap-qwen4-35b-a3b
 models=/models
 qwen4_file=weights.faf
 confirm_qwen4
@@ -390,14 +390,14 @@ echo "$qwen4_file"
 
     def test_installed_qwen4(self):
         self.installed_qwen4()
-        self.template.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_speedy.faf\n")
+        self.template.write_text("weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights_speedy.faf\n")
         self.assertIn("44.46 GiB to download", self.install(expected=0).stdout)
         self.assertIn("not enough space", self.install(free=int(44.3 * (1 << 30))).stderr)
-        self.saved.write_text("weights = /models/Qwen4-35B-A3B-faf/weights.faf\n")
+        self.saved.write_text("weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights.faf\n")
         self.assertEqual(self.install(expected=0).stdout.strip(), "weights.faf")
         self.saved.write_text("weights = /private/weights.faf\n")
         self.assertIn("check the Qwen4 profile", self.install().stderr)
-        self.saved.write_text("weights = /models/Qwen4-35B-A3B-faf/weights_near_native.faf.bak\n")
+        self.saved.write_text("weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights_near_native.faf.bak\n")
         self.assertIn("check the Qwen4 profile", self.install().stderr)
         self.saved.unlink()
         self.saved.symlink_to(self.template)
@@ -421,7 +421,7 @@ echo "$qwen4_file"
 
     def test_space_before_any_download(self):
         for flag in ("--dry-run", "--yes"):
-            result = self.install(flag, "--model", "qwen4-35b-a3b", free=40 << 30)
+            result = self.install(flag, "--model", "thinkingcap-qwen4-35b-a3b", free=40 << 30)
             self.assertIn("not enough space", result.stderr)
             self.assertIn("40.00 GiB free", result.stdout)
             self.assertFalse((self.root / "urls").exists())
@@ -429,15 +429,15 @@ echo "$qwen4_file"
     @unittest.skipUnless(sys.platform == "linux", "GNU stat")
     def test_space_after_partial_download(self):
         (self.bin / "stat").symlink_to(shutil.which("stat"))
-        target = self.root / "models/Qwen4-35B-A3B-faf"
+        target = self.root / "models/ThinkingCap-Qwen4-35B-A3B-faf"
         target.mkdir(parents=True)
         for name, remaining in (("weights.faf", "40.24"), ("weights_speedy.faf", "40.46")):
-            digest = self.bundle("qwen4-35b-a3b", name)[-1].split()[2]
+            digest = self.bundle("thinkingcap-qwen4-35b-a3b", name)[-1].split()[2]
             part = target / f".{name}.{digest[:12]}.part"
             with part.open("wb") as f:
                 f.truncate(4 << 30)
-            self.saved.write_text(f"weights = /models/Qwen4-35B-A3B-faf/{name}\n")
-            result = self.install("--dry-run", "--model", "qwen4-35b-a3b", free=41 << 30, expected=0)
+            self.saved.write_text(f"weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/{name}\n")
+            result = self.install("--dry-run", "--model", "thinkingcap-qwen4-35b-a3b", free=41 << 30, expected=0)
             self.assertIn(f"{remaining} GiB to download", result.stdout)
             self.assertEqual(part.stat().st_size, 4 << 30)
         # Classic is complete but the installed profile needs the Speedy partial.
@@ -455,7 +455,7 @@ echo "$qwen4_file"
     def test_resume_private_near_native(self):
         (self.bin / "stat").symlink_to(shutil.which("stat"))
         name = "weights_near_native.faf"
-        directory, *rows = self.bundle("qwen4-35b-a3b", name)
+        directory, *rows = self.bundle("thinkingcap-qwen4-35b-a3b", name)
         target = self.root / "models" / directory
         target.mkdir(parents=True)
         part = target / f".{name}.{rows[-1].split()[2][:12]}.part"
@@ -464,7 +464,7 @@ echo "$qwen4_file"
         self.engine.symlink_to(self.stub)
         self.dropin.write_text("[Service]\n")
         self.saved.write_text(f"weights = /models/{directory}/{name}\n")
-        flags = ["--dry-run", "--download-only", "--model", "qwen4-35b-a3b"]
+        flags = ["--dry-run", "--download-only", "--model", "thinkingcap-qwen4-35b-a3b"]
         result = self.install(*flags, free=37 << 30, expected=0)
         self.assertIn("36.26 GiB to download", result.stdout)
         self.saved.write_text(f"weights = /models/{directory}/weights_speedy.faf\n")
@@ -542,7 +542,7 @@ exec sleep 15
         (self.bin / "cmp").symlink_to(shutil.which("cmp"))
         self.script = self.script.replace("cd /var/lib/faf/profiles", 'cd "$TMPDIR"')
         self.engine.symlink_to(self.stub)
-        model = "qwen4-35b-a3b"
+        model = "thinkingcap-qwen4-35b-a3b"
         for path, weights in (("/models", "weights_speedy.faf"), ("/srv/fast disk", "weights.faf"),
                               ("/srv/near", "weights_near_native.faf")):
             flags = ["--yes", "--download-only", "--model", model]
@@ -551,9 +551,9 @@ exec sleep 15
                 mount += f'BindPaths="{path}":/models\n'
                 flags += ["--models-dir", path]
             self.dropin.write_text(mount)
-            profile = f"weights = /models/Qwen4-35B-A3B-faf/{weights}\napi-key = example-secret\n"
+            profile = f"weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/{weights}\napi-key = example-secret\n"
             self.saved.write_text(profile)
-            active = "qwen3.8-flash-next" if weights == "weights.faf" else model
+            active = "thinkingcap-qwen3.8-flash-next" if weights == "weights.faf" else model
             copy = profile.replace("weights_near_native.faf", "weights_speedy.faf")
             (self.root / ".active").write_text(active + "\n")
             (self.root / ".active.conf").write_text(copy)

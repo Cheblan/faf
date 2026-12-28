@@ -223,7 +223,7 @@ All three packs are **`70,388,527,104` bytes (`65.55 GiB`)**, `.faf` v6, `prebui
 
 ## 5. Serving Configuration
 
-In `deploy/faf-server.qwen3.8-flash-next.conf`:
+In `deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf`:
 
 ```ini
 # Path to packed .faf weights (RTN or calibrated GPTQ drop-in)

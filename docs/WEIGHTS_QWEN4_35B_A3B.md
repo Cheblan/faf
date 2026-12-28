@@ -206,14 +206,14 @@ Setting `uncensor = on` enables runtime refusal-direction projection using the e
 
 ---
 
-## 6. Serving Configuration (`deploy/faf-server.qwen4-35b-a3b.conf`)
+## 6. Serving Configuration (`deploy/faf-server.thinkingcap-qwen4-35b-a3b.conf`)
 
 ```ini
-weights = /models/Qwen4-35B-A3B-faf/weights_speedy.faf
+weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights_speedy.faf
 # Optional near-native Q8 pack (36.05 GiB, 0.01596 OOD-8K KLD, dPPL +0.000):
-# weights = /models/Qwen4-35B-A3B-faf/weights_near_native.faf
-ngram = /models/Qwen4-35B-A3B-faf/ngram.table
-tokenizer = /models/Qwen4-35B-A3B-faf/tokenizer.json
+# weights = /models/ThinkingCap-Qwen4-35B-A3B-faf/weights_near_native.faf
+ngram = /models/ThinkingCap-Qwen4-35B-A3B-faf/ngram.table
+tokenizer = /models/ThinkingCap-Qwen4-35B-A3B-faf/tokenizer.json
 temperature = 0.6
 top-p = 0.95
 top-k = 20

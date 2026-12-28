@@ -79,11 +79,11 @@ With **2.3.0**, get [Hugging Face weights](https://huggingface.co/collections/Ch
 
 | Model | Disk | Context per slot |
 |---|---:|---:|
-| [Qwen4-35B-A3B](docs/WEIGHTS_QWEN4_35B_A3B.md) · [profile](deploy/faf-server.qwen4-35b-a3b.conf) | 44.5 GiB (Speedy) · 56.3 GiB (Near-Native) | 1M |
+| [ThinkingCap Qwen4-35B-A3B](docs/WEIGHTS_QWEN4_35B_A3B.md) *(recommended)* · [profile](deploy/faf-server.thinkingcap-qwen4-35b-a3b.conf) | 44.5 GiB (Speedy) · 56.3 GiB (Near-Native) | 1M |
 | [Mistral 5 Nano](docs/WEIGHTS_MISTRAL5_NANO.md) · [profile](deploy/faf-server.mistral5-nano.conf) | 53.5 GiB (Speedy HT4) · 40.9 GiB ([HT3](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) by `@abliter8-ai`, 64 GB) | 1M |
-| [Qwen 3.8 Flash Next](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md) · [profile](deploy/faf-server.qwen3.8-flash-next.conf) | 114.7 GiB | 512K |
+| [ThinkingCap Qwen 3.8 Flash Next](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md) *(recommended)* · [profile](deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf) | 114.7 GiB | 512K |
 
-On `main` (`.faf` v6 / `v3.1`), Qwen4 defaults to Speedy (`24.24 GiB` of weights, fits comfortably on 64 GB hosts) with Near-Native (`36.05 GiB`, Q8) as an option. For 64 GB machines running Mistral 5 Nano, [`abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) provides `3.00 bpw` HT3 expert packs (`37.74 GiB` weights — pick either `weights_64gb_ht3.faf` or `weights_64gb_ht3_breadchonk_v4_ht4.faf`; HT3 support is on `main` via #57). The totals above include companion files. The installer follows your profile. For a [manual download](docs/INSTALL.md#manual-downloads), match its weights filename.
+On `main` (`.faf` v6 / `v3.1`), both Qwen defaults point explicitly to the recommended ThinkingCap fine-tunes (`thinkingcap-qwen4-35b-a3b` and `thinkingcap-qwen3.8-flash-next`); Qwen4 defaults to Speedy (`24.24 GiB` of weights, fits comfortably on 64 GB hosts) with Near-Native (`36.05 GiB`, Q8) as an option. Original non-ThinkingCap weights remain available in the Hugging Face collection and direct repo downloads. For 64 GB machines running Mistral 5 Nano, [`abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) provides `3.00 bpw` HT3 expert packs (`37.74 GiB` weights — pick either `weights_64gb_ht3.faf` or `weights_64gb_ht3_breadchonk_v4_ht4.faf`; HT3 support is on `main` via #57). The totals above include companion files. The installer follows your profile. For a [manual download](docs/INSTALL.md#manual-downloads), match its weights filename.
 
 Sizes include the tokenizer, vision files and any n-gram table, rounded up to 0.1 GiB. Qwen 3.8 extends its native 262,144 tokens with 2× YaRN. The four slots in each profile share a [fixed KV pool](docs/README.md#memory-budget), so they cannot all reach their individual limit at once.
 

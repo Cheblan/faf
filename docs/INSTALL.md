@@ -60,14 +60,14 @@ To inspect the script and preview the plan before installing, download it into a
 mkdir faf-setup && cd faf-setup
 curl -fsSLo install.sh https://raw.githubusercontent.com/Cheblan/faf/main/install.sh
 less install.sh
-bash install.sh --dry-run --webui --models-dir /mnt/nvme/faf --model qwen4-35b-a3b
+bash install.sh --dry-run --webui --models-dir /mnt/nvme/faf --model thinkingcap-qwen4-35b-a3b
 ```
 
 For a repeatable install with a specific package version and model, run the saved script with explicit choices.
 
 ```bash
 bash install.sh --yes --version 2.3.0 --webui \
-  --models-dir /mnt/nvme/faf --model qwen4-35b-a3b
+  --models-dir /mnt/nvme/faf --model thinkingcap-qwen4-35b-a3b
 ```
 
 | Option | Effect |
@@ -75,7 +75,7 @@ bash install.sh --yes --version 2.3.0 --webui \
 | `--version 2.3.0` | Pin the release packages. The default is the latest stable release. |
 | `--models-dir PATH` | Set the absolute host path. Defaults to `/models` on first install and the previous directory on upgrades. |
 | `--webui` / `--no-webui` | Include or skip the separate control panel package. The interactive default is yes. |
-| `--model ID` | Download `qwen4-35b-a3b`, `mistral5-nano` or `qwen3.8-flash-next`. Use `none` to skip. |
+| `--model ID` | Download `thinkingcap-qwen4-35b-a3b`, `mistral5-nano` or `thinkingcap-qwen3.8-flash-next` (both ThinkingCap models are recommended defaults; short aliases `qwen4-35b-a3b` / `qwen3.8-flash-next` are also accepted). Use `none` to skip. |
 | `--download-only` | Verify or resume `--model ID` on an existing installer-managed host. Repeat any custom `--models-dir`. Omit package and Web UI options. |
 | `--yes` | Skip installer prompts. With no other options, install only the engine package and skip weights. |
 | `--dry-run` | Preview the plan. With `--model`, check free space and estimate the remaining transfer. A full install also checks GPU device nodes. No downloads, sudo or file changes. |
@@ -84,7 +84,7 @@ bash install.sh --yes --version 2.3.0 --webui \
 
 With a custom path, the installer mounts the chosen directory at `/models` inside the systemd services. Keep `/models` in the service profiles. For example, a host file at `/mnt/nvme/faf/Qwen4-35B-A3B-faf/weights.faf` appears as `/models/Qwen4-35B-A3B-faf/weights.faf` to the engine. A server launched directly from a shell sees the host paths.
 
-On a fresh setup the installer copies three package profiles and selects the one matching the download. If you skip weights, the initial profile is `qwen3.8-flash-next`. On repeat installs, `--model` downloads the requested files and leaves the active profile and saved listen addresses unchanged.
+On a fresh setup the installer copies three package profiles and selects the one matching the download. If you skip weights, the initial profile is `thinkingcap-qwen3.8-flash-next`. On repeat installs, `--model` downloads the requested files and leaves the active profile and saved listen addresses unchanged.
 
 The supervisor reads `/var/lib/faf/profiles/.active.conf` and falls back to `/etc/faf/faf-server.conf`. If you installed the engine package manually, the installer adds missing templates and keeps the fallback in use until you select a profile. Adding the Web UI with no active profile imports that fallback as `imported`.
 
@@ -93,7 +93,7 @@ The supervisor reads `/var/lib/faf/profiles/.active.conf` and falls back to `/et
 To resume an interrupted download, run the [saved installer](#installer-options) with the original model and host directory. Omit `--models-dir` for the default `/models`.
 
 ```bash
-bash install.sh --download-only --model qwen4-35b-a3b --models-dir /mnt/nvme/faf
+bash install.sh --download-only --model thinkingcap-qwen4-35b-a3b --models-dir /mnt/nvme/faf
 ```
 
 This checks existing files and downloads missing data without fetching packages or changing services, permissions or the active profile. For a new model on an engine-only host, the download account may lack write access. In that case, run the full installer with the **installed release** pinned by `--version`, the same directory and Web UI choice, and the new model. You can also [copy the files manually](#manual-downloads).
@@ -109,7 +109,7 @@ This example selects Qwen4 on an installer-managed host. To switch to another in
 ```bash
 sudo -u faf-webui -g faf sh -eu -c '
   cd /var/lib/faf/profiles
-  profile=qwen4-35b-a3b
+  profile=thinkingcap-qwen4-35b-a3b
   umask 027
   cp "$profile.conf" .active.conf
   echo "$profile" > .active
@@ -209,7 +209,7 @@ hf download Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf weights.faf tokenizer.jso
 
 Both Qwen profiles enable vision. Keep `vision.faf` beside the weights and `config.json` and `preprocessor_config.json` beside the tokenizer. If a previous download omitted either JSON file, rerun the same command to fetch the missing files.
 
-The Qwen 3.8 [repository name](https://huggingface.co/Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf) differs from its [profile directory](../deploy/faf-server.qwen3.8-flash-next.conf). For [Mistral's Q8 body](WEIGHTS_MISTRAL5_NANO.md), substitute `weights_near_native.faf` in the download and in the profile's `weights` path. Both Mistral packs share `tekken.json` and `vision.faf`. For 64 GB hosts, [`abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) provides `3.00 bpw` HT3 expert packs (`37.74 GiB` weights — download either `weights_64gb_ht3.faf` or `weights_64gb_ht3_breadchonk_v4_ht4.faf` with `tekken.json` and `vision.faf`; HT3 support is on `main` via #57).
+The Qwen 3.8 [repository name](https://huggingface.co/Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf) differs from its [profile directory](../deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf). For [Mistral's Q8 body](WEIGHTS_MISTRAL5_NANO.md), substitute `weights_near_native.faf` in the download and in the profile's `weights` path. Both Mistral packs share `tekken.json` and `vision.faf`. For 64 GB hosts, [`abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) provides `3.00 bpw` HT3 expert packs (`37.74 GiB` weights — download either `weights_64gb_ht3.faf` or `weights_64gb_ht3_breadchonk_v4_ht4.faf` with `tekken.json` and `vision.faf`; HT3 support is on `main` via #57).
 
 For a systemd install, check [access to the host directory](DEPLOYMENT.md) after copying files. In the Web UI, select the matching profile and check the file paths before starting it.
 
@@ -229,7 +229,7 @@ podman run -d --name faf \
   --device /dev/kfd --device /dev/dri \
   --security-opt seccomp=unconfined \
   -p 127.0.0.1:5300:5300 -v /models:/models:rw \
-  ghcr.io/cheblan/faf:2.3.0 --config /opt/faf/faf-server.qwen4-35b-a3b.conf
+  ghcr.io/cheblan/faf:2.3.0 --config /opt/faf/faf-server.thinkingcap-qwen4-35b-a3b.conf
 ```
 
 The server interprets paths **inside** the container. For read-only weights, replace the models mount with `-v /models:/models:ro` and either append `--prompt-cache ram` after the config or mount a writable NVMe cache.
@@ -240,7 +240,7 @@ podman run -d --name faf \
   --device /dev/kfd --device /dev/dri \
   --security-opt seccomp=unconfined \
   -p 127.0.0.1:5300:5300 -v /models:/models:ro -v "$HOME/faf-cache:/cache:rw" \
-  ghcr.io/cheblan/faf:2.3.0 --config /opt/faf/faf-server.qwen4-35b-a3b.conf \
+  ghcr.io/cheblan/faf:2.3.0 --config /opt/faf/faf-server.thinkingcap-qwen4-35b-a3b.conf \
   --prompt-cache-dir /cache
 ```
 
@@ -260,9 +260,9 @@ cmake --preset prod && cmake --build --preset prod
 [Download the files](#manual-downloads) under `/models`. Pick the matching command to run in the foreground. The examples override the profiles' default `0.0.0.0` listener and use a RAM-only prompt cache.
 
 ```bash
-build/prod/faf-server --config deploy/faf-server.qwen4-35b-a3b.conf --host 127.0.0.1 --prompt-cache ram
+build/prod/faf-server --config deploy/faf-server.thinkingcap-qwen4-35b-a3b.conf --host 127.0.0.1 --prompt-cache ram
 build/prod/faf-server --config deploy/faf-server.mistral5-nano.conf --host 127.0.0.1 --prompt-cache ram
-build/prod/faf-server --config deploy/faf-server.qwen3.8-flash-next.conf --host 127.0.0.1 --prompt-cache ram
+build/prod/faf-server --config deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf --host 127.0.0.1 --prompt-cache ram
 ```
 
 To override individual settings, add a second `--config /path/to/my.conf`. Later files take precedence and CLI flags win. See the [configuration reference](CONFIGURATION.md).

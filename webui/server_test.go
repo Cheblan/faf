@@ -585,7 +585,7 @@ func TestNewProfilesKeepLoopback(t *testing.T) {
 	e := newEnv(t, time.Second)
 	blank, err := e.app.create("local", "")
 	must(t, err)
-	fromTemplate, err := e.app.createFromTemplate("stock", "qwen4-35b-a3b")
+	fromTemplate, err := e.app.createFromTemplate("stock", "thinkingcap-qwen4-35b-a3b")
 	must(t, err)
 	for _, p := range []*profile{blank, fromTemplate} {
 		if p.Values["host"] != "127.0.0.1" {
@@ -833,7 +833,7 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 	dir := t.TempDir()
 	a, err := newApp(dir, checker, "", "", "../deploy", "", newPodman(dir+"/no.sock", "x"))
 	must(t, err)
-	if !slices.Equal(a.names(), []string{"mistral5-nano", "qwen3.8-flash-next", "qwen4-35b-a3b"}) || a.active() != "mistral5-nano" {
+	if !slices.Equal(a.names(), []string{"mistral5-nano", "thinkingcap-qwen3.8-flash-next", "thinkingcap-qwen4-35b-a3b"}) || a.active() != "mistral5-nano" {
 		t.Fatal(a.names(), a.active())
 	}
 	want, err := os.ReadFile("../deploy/faf-server.mistral5-nano.conf")
@@ -853,7 +853,7 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 		}
 	}
 	// an existing directory is not reseeded
-	must(t, os.Remove(dir+"/qwen4-35b-a3b.conf"))
+	must(t, os.Remove(dir+"/thinkingcap-qwen4-35b-a3b.conf"))
 	a, err = newApp(dir, checker, "", "", "../deploy", "", newPodman(dir+"/no.sock", "x"))
 	must(t, err)
 	if len(a.names()) != 2 {
