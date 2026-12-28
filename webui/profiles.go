@@ -38,14 +38,15 @@ var (
 
 type app struct {
 	dir, checker, docs, static, seed, modelsDir, engineHost string
-	listenHost                                              string
-	listenPort                                              int
+	listenHost, defaultListenHost                           string
+	listenPort, defaultListenPort                           int
 	rt                                                      engineRuntime
 	history                                                 history // sampled metrics (history.go)
 
 	downloads downloadManager
 	profileMu sync.Mutex // serializes profile writes
-	configMu  sync.Mutex // guards .webui.json
+	configMu  sync.Mutex // guards .webui.json and listener changes
+	network   *panelServer
 
 	schemaMu      sync.Mutex // guards the cached --help of the checker
 	schemaOf      string

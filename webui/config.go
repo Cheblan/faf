@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -37,6 +38,8 @@ type webuiConfigResponse struct {
 	ListenPort       int           `json:"listen_port"`
 	ActiveListenHost string        `json:"active_listen_host"`
 	ActiveListenPort int           `json:"active_listen_port"`
+	DefaultHost      string        `json:"default_listen_host"`
+	DefaultPort      int           `json:"default_listen_port"`
 	RestartRequired  bool          `json:"restart_required"`
 	Runtime          string        `json:"runtime"`
 	Target           string        `json:"target"`
@@ -81,15 +84,18 @@ func cleanScanDirs(dirs []string) ([]string, error) {
 	return out, nil
 }
 
-func (a *app) loadWebuiConfigLocked() webuiConfig {
+func (a *app) readWebuiConfigLocked() (webuiConfig, error) {
 	def := a.defaultScanDirs()
 	data, err := os.ReadFile(a.webuiConfigPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return webuiConfig{ScanDirs: def}, nil
+	}
 	if err != nil {
-		return webuiConfig{SetupDone: false, ScanDirs: def}
+		return webuiConfig{ScanDirs: def}, err
 	}
 	var cfg webuiConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return webuiConfig{SetupDone: false, ScanDirs: def}
+		return webuiConfig{ScanDirs: def}, err
 	}
 	cleaned, err := cleanScanDirs(cfg.ScanDirs)
 	if err != nil {
@@ -97,13 +103,14 @@ func (a *app) loadWebuiConfigLocked() webuiConfig {
 	} else {
 		cfg.ScanDirs = cleaned
 	}
-	return cfg
+	return cfg, nil
 }
 
 func (a *app) loadWebuiConfig() webuiConfig {
 	a.configMu.Lock()
 	defer a.configMu.Unlock()
-	return a.loadWebuiConfigLocked()
+	cfg, _ := a.readWebuiConfigLocked()
+	return cfg
 }
 
 func (a *app) scanDirs() []string {
@@ -169,30 +176,23 @@ func cleanListenHost(raw string) (string, error) {
 	return "", fail(400, "listen address must be an IP address (e.g. 0.0.0.0 or 127.0.0.1) or localhost")
 }
 
-func cleanListenPort(port int) (int, error) {
-	if port == 0 {
-		return 0, nil
-	}
-	if port < 1 || port > 65535 {
-		return 0, fail(400, "listen port must be between 1 and 65535 (or 0 to use startup default)")
-	}
-	return port, nil
+// Clearing an override restores the startup flags, even if the current process used a saved address.
+func (a *app) listenAddress(cfg webuiConfig) (string, int) {
+	return cmp.Or(cfg.ListenHost, a.defaultListenHost), cmp.Or(cfg.ListenPort, a.defaultListenPort)
 }
 
-func (a *app) buildWebuiConfigResponse(cfg webuiConfig) webuiConfigResponse {
+func (a *app) webuiConfigResponse() webuiConfigResponse {
+	a.configMu.Lock()
+	cfg, _ := a.readWebuiConfigLocked()
+	host, port := a.listenHost, a.listenPort
+	a.configMu.Unlock()
+
 	statuses := make([]scanDirInfo, 0, len(cfg.ScanDirs))
 	for _, d := range cfg.ScanDirs {
 		statuses = append(statuses, inspectScanDir(d))
 	}
-	effHost := cfg.ListenHost
-	if effHost == "" {
-		effHost = a.listenHost
-	}
-	effPort := cfg.ListenPort
-	if effPort == 0 {
-		effPort = a.listenPort
-	}
-	restart := (a.listenHost != "" && effHost != a.listenHost) || (a.listenPort > 0 && effPort != a.listenPort)
+	effHost, effPort := a.listenAddress(cfg)
+	restart := (host != "" && effHost != host) || (port > 0 && effPort != port)
 	return webuiConfigResponse{
 		SetupDone:        cfg.SetupDone,
 		ScanDirs:         slices.Clone(cfg.ScanDirs),
@@ -200,8 +200,10 @@ func (a *app) buildWebuiConfigResponse(cfg webuiConfig) webuiConfigResponse {
 		DefaultScanDirs:  a.defaultScanDirs(),
 		ListenHost:       cfg.ListenHost,
 		ListenPort:       cfg.ListenPort,
-		ActiveListenHost: a.listenHost,
-		ActiveListenPort: a.listenPort,
+		ActiveListenHost: host,
+		ActiveListenPort: port,
+		DefaultHost:      a.defaultListenHost,
+		DefaultPort:      a.defaultListenPort,
 		RestartRequired:  restart,
 		Runtime:          a.rt.kind(),
 		Target:           a.rt.target(),
@@ -209,73 +211,40 @@ func (a *app) buildWebuiConfigResponse(cfg webuiConfig) webuiConfigResponse {
 	}
 }
 
-func (a *app) webuiConfigResponse() webuiConfigResponse {
-	return a.buildWebuiConfigResponse(a.loadWebuiConfig())
+func (a *app) writeWebuiConfigLocked(cfg webuiConfig) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWrite(a.webuiConfigPath(), append(data, '\n'), 0o644)
 }
 
 func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *string, listenPort *int) (webuiConfigResponse, error) {
-	a.configMu.Lock()
-	defer a.configMu.Unlock()
-
-	cfg := a.loadWebuiConfigLocked()
+	// Older browser tabs must not bypass confirmation by writing restart-only overrides.
+	if listenHost != nil || listenPort != nil {
+		return webuiConfigResponse{}, fail(400, "reload the panel and use Settings → Web UI network to test a new address")
+	}
+	var dirs []string
 	if scanDirs != nil {
-		cleaned, err := cleanScanDirs(*scanDirs)
-		if err != nil {
+		var err error
+		if dirs, err = cleanScanDirs(*scanDirs); err != nil {
 			return webuiConfigResponse{}, err
 		}
-		cfg.ScanDirs = cleaned
 	}
-	if listenHost != nil {
-		cleaned, err := cleanListenHost(*listenHost)
-		if err != nil {
-			return webuiConfigResponse{}, err
+	a.configMu.Lock()
+	cfg, err := a.readWebuiConfigLocked()
+	if err == nil {
+		if scanDirs != nil {
+			cfg.ScanDirs = dirs
 		}
-		cfg.ListenHost = cleaned
-	}
-	if listenPort != nil {
-		cleaned, err := cleanListenPort(*listenPort)
-		if err != nil {
-			return webuiConfigResponse{}, err
+		if setupDone != nil {
+			cfg.SetupDone = *setupDone
 		}
-		cfg.ListenPort = cleaned
+		err = a.writeWebuiConfigLocked(cfg)
 	}
-	if setupDone != nil {
-		cfg.SetupDone = *setupDone
-	}
-
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	a.configMu.Unlock()
 	if err != nil {
 		return webuiConfigResponse{}, err
 	}
-	data = append(data, '\n')
-
-	tmp, err := os.CreateTemp(a.dir, ".webui-*.tmp")
-	if err != nil {
-		return webuiConfigResponse{}, err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return webuiConfigResponse{}, err
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		cleanup()
-		return webuiConfigResponse{}, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return webuiConfigResponse{}, err
-	}
-	if err := os.Rename(tmpName, a.webuiConfigPath()); err != nil {
-		_ = os.Remove(tmpName)
-		return webuiConfigResponse{}, err
-	}
-	if !errors.Is(err, nil) {
-		return webuiConfigResponse{}, err
-	}
-	return a.buildWebuiConfigResponse(cfg), nil
+	return a.webuiConfigResponse(), nil
 }
