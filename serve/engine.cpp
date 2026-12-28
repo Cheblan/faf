@@ -1477,7 +1477,7 @@ void Engine::run(Job &job, Slot &sl) {
         const auto shortlist_spec = shortlist ? std::make_shared<const SamplingParams>(req.sampling) : nullptr;
         const std::shared_ptr<const std::vector<int32_t>> shortlist_may_ban =
             [&]() -> std::shared_ptr<const std::vector<int32_t>> {
-            if (!shortlist) return nullptr;
+            if (!shortlist && !top_cands) return nullptr;
             auto v = std::make_shared<std::vector<int32_t>>();
             if (options_.think_end_guard || options_.text_end_guard) {
                 if (im_end_ >= 0) v->push_back(im_end_);

@@ -220,6 +220,6 @@ top-k = 20
 min-p = 0
 literal-tags = auto      # resolves to off on Qwen4 (natively emits </think><tool_call> without a leading newline)
 draft-head-2stage = on   # Lossless MTP draft accelerator (exact Q8 gather)
-lm-head-2stage = on      # Fast verify head; auto-fallback on top_k=0/>20/grammars
+lm-head-2stage = on      # Fast verify head; auto-fallback on top_k=0 with min_p=0, grammars, logit_bias, logprobs
 uncensor = off           # Set 'on' to use embedded built-in preset (uncensor-spec = builtin)
 ```

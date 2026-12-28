@@ -137,10 +137,12 @@ float decode_thr24(int32_t thr24);
 bool shortlist_covers(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
                       float preview_cutoff = -1e30f, float preview_margin = 2.0f,
                       const std::vector<int32_t> *may_ban = nullptr);
-// Coverage guard for top_cands (T == 0 or top_k in 1..20) when lm-head-2stage ran: checks z_floor - thr > margin,
-// where z_floor = cands[0] for T == 0, or max(cands[k-1], min_p > 0 ? cands[0] + T*ln(min_p) : -inf) for top_k = k.
+// Coverage guard for top_cands (T == 0 or top_k in 1..20) when lm-head-2stage ran.
+// `preview_cutoff + preview_margin` is the upper bound u_miss on any skipped row (pass (u_miss, 0) when per-token
+// u_miss is available). Non-finite u_miss (except exact -inf meaning 0 skipped rows) always returns false (uncovered).
 bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
-                        float preview_cutoff, float preview_margin);
+                        float preview_cutoff, float preview_margin,
+                        const std::vector<int32_t> *may_ban = nullptr);
 
 // Process-wide counters for lm-head-2stage adaptive guard fallback telemetry.
 struct Lm2SGuardStats {

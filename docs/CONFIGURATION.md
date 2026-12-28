@@ -143,8 +143,8 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-gate-rule` | `Text` | `cost`, `margin` | `cost` | Gating rule for greedy decoding (T = 0): `cost` or `margin` (both produce identical lossless greedy output). |
 | `sampled-gate` | `Text` | `cost`, `margin` | `cost` | Gating rule for stochastic sampling (T > 0): `cost` (evaluates expected time speedup using empirical verify latency tables) or `margin`. |
 | `mtp-vocab-filter` | `Text` | `all`, `en`, or `en+<blocks>` | `en` | Lossless draft-head vocabulary filter. Default `en` retains ~93,294 rows (core + English/code, lossless since the full 248k verifier is unchanged); `all` retains all 248,320 rows (slower drafting, emits startup warning). Filter mode requires mandatory `en` with blocks combined via `+`: `eu`, `ru` (`cyrillic`), `zh` (`cn`), `ja` (`jp`), `ko` (`kr`), `ar` (`fa`), `other`. See Section 4. |
-| `draft-head-2stage` | `OnOff` | `on`, `off` | `on` | Two-Stage Act-PCA MTP draft head (`R=512`, `M_cand=512`, `cap=1024`, exact Q8 gather). **100% lossless** (`KLD = 0.0000`), cuts draft step latency ~30–44%, and saves ~126 MB VRAM vs. legacy Q4 draft (`en+ru`). See Section 5. |
-| `lm-head-2stage` | `OnOff` | `on`, `off` | `on` | Two-Stage Act-PCA verify LM head (`R=512`, `M_cand=1536`, `cap=2048`, exact Q8 gather). Saves 2.2–2.7 ms per verify round (+6–12% end-to-end tok/s). Supports `top_k 1..20` and `min_p > 0` shortlist (including non-encouraging penalties `presence >= 0, frequency >= 0, repetition >= 1` at `T > 0`); automatically falls back to Full Q8 on `top_k=0` with `min_p=0`, `top_k > 20` without `min_p`, encouraging penalties, `T=0` with penalties, grammars, `logit_bias`, and FP32. See Section 5. |
+| `draft-head-2stage` | `OnOff` | `on`, `off` | `on` | Two-Stage Act-PCA MTP draft head (`R=512`, `M_cand=512`, `cap=1024`, exact Q8 gather). **100% lossless** (`KLD = 0.0000`). See Section 5. |
+| `lm-head-2stage` | `OnOff` | `on`, `off` | `on` | Two-Stage Act-PCA verify LM head (`R=1024`, `M_cand=3072`, `cap=4096`, exact Q8 gather). Saves 2.2–2.7 ms per verify round (+6–12% end-to-end tok/s). Supports `top_k 1..20` and `min_p > 0` shortlist (including non-encouraging penalties `presence >= 0, frequency >= 0, repetition >= 1` at `T > 0`); automatically falls back to Full Q8 on `top_k=0` with `min_p=0`, `top_k > 20` without `min_p`, encouraging penalties, `T=0` with penalties, grammars, `logit_bias`, `logprobs`, and FP32. See Section 5. |
 | `lm-head-lora` | `PathOrOff` | Adapter directory, `off` | `off` | **Currently accepts `lm_head`-only PEFT adapters (`target_modules = ["lm_head"]`)** — a fast targeted fix for the multilingual-leak issue (full multi-layer LoRA support is planned; adapters targeting other layers are rejected). Adds `scale * B * (A * h)` to every logits row at run time (verify, decode, prefill; full rows and two-stage verify head) without modifying `weights.faf` or MTP drafts. `off` = no adapter. See Section 7. |
 | `lm-head-lora-scale` | `Number` | `0.01` to `8.0` | `1` | Strength multiplier on the adapter's own `lora_alpha / r` (the value llama.cpp takes as `--lora-scaled`). Ignored while `lm-head-lora = off`. |
 | `mtp-calib` | `OnOff` | `on`, `off` | `on` | Executes automated hardware latency calibration on physical GPU silicon at server startup. |
@@ -497,7 +497,9 @@ Whenever filtering is enabled (`!= all`), `core` + `en` are **mandatory** and ca
 
 Combine blocks with `+`:
 
-| Block Tag (Aliases) | Included Vocabulary Content | Qwen 3.8 Rows | Q4 Footprint | Example Config |
+> Note: the `Q4 Footprint` column and measurements below are historical 1.x reference numbers; current builds run `draft-head-2stage = on` (`R=512, M_cand=512, cap=1024`) by default, and `draft-head-2stage = off` slices the native `Q8`/`Q6` `lm_head`.
+
+| Block Tag (Aliases) | Included Vocabulary Content | Qwen 3.8 Rows | Q4 Footprint (1.x ref) | Example Config |
 | :--- | :--- | :---: | :---: | :--- |
 | `all` | Full unfiltered vocabulary (emits startup warning) | 248,320 | ~357.6 MB | `mtp-vocab-filter = all` |
 | `en` | **Mandatory base:** `core` (special tokens, 256 bytes, whitespace, digits, code/math symbols, single Greek math letters) + English/code ASCII-Latin (Epoch 1) | 93,294 | ~134.3 MB | `mtp-vocab-filter = en` |
@@ -529,7 +531,7 @@ Switching from the legacy `en+ru` filter (160,904 rows / 231.7 MB, which include
 
 ## 5. Two-Stage Act-PCA Vocabulary Heads (`--draft-head-2stage` & `--lm-head-2stage`)
 
-On AMD Strix Halo (`32 MiB` MALL cache, `273 GB/s` LPDDR5X), scanning the dense `lm_head.weight` (`~676 MB` in Q8 across 248,320 rows) or legacy dense Q4 draft heads (`161–358 MB`) thrashes the MALL cache on every decode and verify step. Beginning in **Release 1.3.0**, **both** two-stage Activation-PCA heads are enabled out of the box:
+On AMD Strix Halo (`32 MiB` MALL cache, `273 GB/s` LPDDR5X), scanning the dense `lm_head.weight` (`~676 MB` in Q8 across 248–262k rows) thrashes the MALL cache on every decode and verify step. Both two-stage Activation-PCA heads are enabled out of the box:
 
 ```ini
 draft-head-2stage = on
@@ -537,28 +539,26 @@ lm-head-2stage = on
 ```
 
 ### 5.1 Three-Stage GPU Pipeline & Startup Caching
-1. **First-Startup Calibration (`draft2s_pca_r512.bin`, ~2.6 MB):** Once per model weight + calibration fingerprint (`SPCA v2`), the server captures `1,022` real `final_mixed` BF16 hidden states covering code, math, Linux internals, Russian prose, `<think>` reasoning, JSON tool calls, CJK, and rare Unicode symbols (`runtime/act_pca.cpp`), solving an exact FP64 dual-Gram eigensystem (`U U^T`) for orthonormal rank `R = 512` directions `E [512, K]` in ~5 s. Ensure the weights directory is writable on first startup so `draft2s_pca_r512.bin` can be cached next to `weights.faf` (restarts then load it in `~0.2 s`; read-only directories recompute cleanly in ~5 s). `mtp_calib_cache.json` automatically isolates calibration profiles via `+2s_r512_m512` and `+lm2s_m1536` tags.
-2. **Stage 1 & 2 (`kernels/draft2s.hip`):** Projects hidden states `x_r = x * E^T` (`2560 -> 512` BF16), scores compressed Q4 (`G = 64`) projection weights `P_q4`, and shortlists the top `M_cand` rows (`<= cap`) via a zero-overflow 2-pass 24-bit radix histogram:
-   - **`draft-head-2stage` (`M_cand = 512, cap = 1024`):** `35.3 MB` (`en+ru`) or `74.1 MB` (`all`) — saves ~`126 MB` vs. legacy Q4 `en+ru` (`161.1 MB`), cuts draft latency by ~30–44% (`1.28 -> 0.88–0.89 ms`), and lifts draft Top-1 match vs. Q8 from `96.5%` to `100.0%`.
-   - **`lm-head-2stage` (`M_cand = 1536, cap = 2048`):** `74.1 MB` over the full 248,077-token vocabulary (vs. `676 MB` Full Q8), saving `2.2–2.7 ms` per verify round (+6–12% end-to-end tok/s). Together, `draft2s + lm2s` (`109.4 MB` on `en+ru`) fit in less memory than the legacy 1.2.2 Q4 draft head alone.
-3. **Stage 3 (`q8_gather_rows_kernel`):** Reads and dot-products the exact unmodified Q8 `lm_head.weight` rows for only the `<= cap` shortlisted candidates, then extracts top-20 candidates / `MtpPick`.
+1. **First-Startup Calibration:** Once per model weight + calibration fingerprint (`SPCA v3`), the server captures real `final_mixed` BF16 hidden states (`runtime/act_pca.cpp`) and solves an exact FP64 dual-Gram eigensystem (`U U^T`) for the orthonormal Activation-PCA basis `E [1024, K]`. Ensure the weights directory is writable on first startup so the basis cache can be written next to `weights.faf` (restarts then load it in `~0.2 s`; read-only directories recompute cleanly at startup). `mtp_calib_cache.json` automatically isolates calibration profiles.
+2. **Stage 1 & 2 (`kernels/draft2s.hip`):** Projects hidden states `x_r = x * E^T`, scores compressed Q4 (`G = 64`) projection weights `P_q4`, and shortlists the top `M_cand` rows (`<= cap`) via a zero-overflow 2-pass 24-bit radix histogram:
+   - **`draft-head-2stage` (`R = 512, M_cand = 512, cap = 1024`):** runs over the `--mtp-vocab-filter` draft subset (`en` by default) and keeps draft latency low with exact Q8 Stage-3 scoring.
+   - **`lm-head-2stage` (`R = 1024, M_cand = 3072, cap = 4096`):** `~150 MB` over the full vocabulary (vs. `~676 MB` Full Q8), saving `2.2–2.7 ms` per verify round (+6–12% end-to-end tok/s).
+3. **Stage 3 (`q8_gather_rows_exact_kernel`):** Reads and dot-products the exact unmodified Q8 `lm_head.weight` rows for only the `<= cap` shortlisted candidates, then extracts top-20 candidates / `MtpPick`.
 
 ### 5.2 Safety, Parity & Automatic Fallback
 - **`--draft-head-2stage` (`on`):** Strictly **100% lossless (`KLD = 0.0000`)** under both greedy (`T = 0`) and Leviathan (`T > 0`) decoding — the base verifier checks every proposed token against full-precision verify logits and cleanly rejects/resamples any miss with zero distribution bias.
-- **`--lm-head-2stage` (`on`):** Verified against Full Q8 across live generation and OOD stress suites:
-  - **Greedy (`T = 0.0`, P1–P6):** **6/6 (100.000%) exact SHA-256 bit-identity** with Full Q8 (`76.49 -> 80.36 tok/s`).
-  - **Live decode (`T = 0.6`):** **0/936** nucleus misses across `<think>` decode, real response decode, and EN/RU prompts (`KLD ~ 3e-13`). **0/128** misses on `<think>` at `T = 1.0` (`KLD ~ 1.4e-13`).
-  - **Automatic Full-Q8 Fallback:** `lm_head_2s` runs only when `Sampler::takes_candidates()` is true (`T = 0` or `top_k` in `1..20`), activations are `BF16`, `mask_rows == 0`, and `bias_n == 0`. Requests with `top_k = 0`, `top_k > 20`, structured output / JSON grammars, `logit_bias`, or FP32 automatically execute Full Q8 `lm_head`.
+- **`--lm-head-2stage` (`on`):** Verified against Full Q8 across live generation and stress suites:
+  - **Greedy (`T = 0.0`):** exact **SHA-256 bit-identity** with Full Q8 (`0-ULP` Stage-3 gather parity when `K % 32 == 0` and `G % 32 == 0`).
+  - **Live decode (`T = 0.6`):** **`0` audited misses** across Mistral 5 Nano, Qwen4-35B, and Qwen 3.8.
+  - **Extreme `T = 1.0, top_k = 0, min_p = 0.005` (Mistral 5 Nano):** `~0.1–0.2%` of steps can omit a single borderline tail token right at the `min_p` floor (e.g. rank `23/24`, `p ≈ 0.19%`, `+0.13` logit above cutoff). That trims a negligible tail probability — it does **not** alter greedy choices, inject garbage, or degrade reasoning.
+  - **Automatic Full-Q8 Fallback:** whenever the per-row guard is not confident (including non-finite preview cutoff/margin, tie overflow, or WMMA FP16 clipping), or for `top_p`-only (`top_k = 0, min_p = 0`), `top_k > 20` without `min_p`, encouraging penalties, `T = 0` with penalties, structured output / JSON grammars, `logit_bias`, `logprobs`, or FP32.
 
-### 5.3 Why `~3e-13` KLD Appears vs. Full Q8 (Not a Math Bug or WMMA)
-Live decode audits show `TVD_mean ≈ 9.2e-8 .. 1.14e-7` and `KLD_mean ≈ 1.4e-13 .. 3.04e-13` between `lm-head-2stage` and Full Q8. This `~3e-13` residual is the hardware FP32 reduction-order floor — **not** quantization inaccuracy and **not** WMMA (FP16/BF16 WMMA rounding would produce `~1e-3..1e-2` TVD and `~1e-6` KLD, a million times larger):
-1. **Exact Stage-3 Q8 Math:** `q8_gather_rows_kernel` (`kernels/draft2s.hip`) executes the exact same asymmetric Q8 `v_dot2_f32_bf16` (`__builtin_amdgcn_fdot2_f32_bf16`) arithmetic on the exact same `lm_head.weight` bytes as `linear_q8_kernel` (`kernels/linear_q8.hip`).
-2. **1-ULP FP32 Associativity Difference:** Because FP32 FMA accumulation is non-associative (`(a + b) + c != a + (b + c)`), the slightly different warp/thread parallel reduction tree shifts logits by at most **~1 ULP in FP32** (`ε_FP32 = 2^-23 ≈ 1.19e-7`), giving `TVD ~ 1e-7`.
-3. **Quadratic KLD Scaling Near `q = p`:** Expanding KL divergence around `q = p` yields `KLD(p || q) ≈ (1/2) * sum_i ((δp_i)^2 / p_i) ~ (ε_FP32)^2 ~ 1e-14 .. 3e-13`. Dividing that same 1-ULP logit delta by `T = 0.6` instead of `T = 1.0` scales `(δp)^2` by `(1/0.6)^2 ≈ 2.78x`, explaining `1.64e-13 -> 3.04e-13`.
+### 5.3 Exact Stage-3 Parity (`0-ULP` vs. Full Q8)
+`q8_gather_rows_exact_kernel<KS>` (`kernels/draft2s.hip`) mirrors `linear_q_dense_kernel<8>` (`kernels/linear_q_common.hpp`): identical asymmetric Q8 `v_dot2_f32_bf16` arithmetic, `kChunk = 32` two-phase FMA, and ascending `ks` partial-sum reduction. For all standard heads (`K % 32 == 0` and `G % 32 == 0`), shortlisted candidate logits match Full Q8 **bit-for-bit (`0-ULP`)**. The fallback scalar `q8_gather_rows_kernel` (only for non-multiple-of-32 shapes) computes the same arithmetic with a different reduction order (~1 ULP FP32).
 
 ### 5.4 When to Disable (`off`)
-- **`--lm-head-2stage off`:** Disable if you run high-temperature (`T >= 1.0`) creative writing in CJK or rare scripts with `top_k` in `1..20` and want zero tail pruning, run strict full-vocab perplexity/KLD reference evals against Full Q8, or send exclusively `top_k = 0` / grammar-constrained traffic (already handled via auto-fallback) and want to reclaim `74.1 MB` VRAM.
-- **`--draft-head-2stage off`:** Rarely needed — keep `on` unless A/B-benchmarking against the legacy Q4 draft head.
+- **`--lm-head-2stage off`:** Only if you run strict full-vocab reference perplexity/KLD evals against Full Q8, want zero tail pruning even at `p < 0.2%` on `T >= 1.0`, or send exclusively auto-fallback traffic (`top_k = 0` with `min_p = 0`, grammars, `logit_bias`, or `logprobs`) and want to reclaim the preview head VRAM (`~150 MB`).
+- **`--draft-head-2stage off`:** Rarely needed — keep `on` unless A/B-benchmarking against the native dense draft head slice (`Q8`/`Q6`, filtered by `--mtp-vocab-filter`).
 
 ---
 
@@ -618,7 +618,7 @@ Download only the `peft/` directory (14.5 MB): `hf download LPFchan/Qwen4-35B-A3
 ### 7.1 Where the Delta Is Applied
 - **Run time, never merged.** The head is quantized (`Q8` / `Q6` / `Q4`); a merge would requantize all 248,320 rows and change the weights file. Adding the delta to the logits keeps the head's rows as loaded and keeps the adapter a switch.
 - **Every logits row of the trunk LM head** — single-token decode, a prefill's sampled rows, MTP / suffix verify rows, batched runs — through the one place they are made (`forward_batch` in `runtime/qwen4moe.cpp` / `runtime/qwen4exp.cpp`). `z = A * h` runs through the existing `linear_bf16w`; `kernels/logits_lora.hip` adds `scale * B * z` in place, **before** `logit_bias`, structured-output masks, the GPU top-20 candidates and any full row copied to the host.
-- **Two-stage verify head (`lm-head-2stage = on`).** The delta goes onto the Stage-2 preview scores (so the candidate cutoff sees the corrected ranking) and onto the Stage-3 exact Q8 dots. The delta itself is the one the full row gets (the same `fma` chain); the Q8 dot it is added to still differs from `linear_q8`'s by the FP32 summation order of Section 5.3, so a candidate's logit matches the full row's to that rounding, not bit for bit. The head stays on. A client-side `logit_bias` over ~74k token ids, the previous workaround, forces the Full-Q8 fallback on every request (Section 5.2); with the adapter on the server that bias is no longer needed.
+- **Two-stage verify head (`lm-head-2stage = on`).** The delta goes onto the Stage-2 preview scores (so the candidate cutoff sees the corrected ranking) and onto the Stage-3 exact Q8 dots. The delta itself is the one the full row gets (the same `fma` chain), and on standard shapes (`K % 32 == 0, G % 32 == 0`) the Stage-3 Q8 dot uses `q8_gather_rows_exact_kernel` for `0-ULP` parity with `linear_q_dense_kernel<8>` (Section 5.3). The head stays on. A client-side `logit_bias` over ~74k token ids, the previous workaround, forces the Full-Q8 fallback on every request (Section 5.2); with the adapter on the server that bias is no longer needed.
 - **MTP draft heads are not corrected.** A draft only proposes; the verify row decides every token (greedy: its argmax; `T > 0`: Leviathan against the draft's actual distribution), so the output distribution is the corrected one either way. The draft step keeps its launch count and stays bit-identical with the adapter on or off. The price is a rejected draft wherever the delta moves the verify's pick away from the draft's, which is what the adapter does in the leaking contexts. The acceptance cost is not measured yet (Section 7.4).
 
 ### 7.2 Load-Time Checks
@@ -627,9 +627,9 @@ The adapter is read before the weights (a bad path fails in under a second, not 
 Startup logs one `info` line when the adapter is active (`startup: lm_head_lora source=<dir> base=<base model> rank=29 d=2048 vocab=248320 scale=1 strength=1 gpu=14.5MB`; `lora_A` is `[rank, d]`, `lora_B` `[vocab, rank]`), the `startup: features:` line ends `, lm-head-lora on`, and `backend.describe()` gains `lm_head_lora r29`. `lm-head-lora` / `lm-head-lora-scale` set in a config file or by flag also appear among the `startup: config ...` lines like any other overridden key (the path is printed as is; only `api-key` is masked).
 
 ### 7.3 Cost
-- **`off`:** nothing is loaded, allocated or launched; the hot path gains one predictable host branch per forward. Outputs must stay bit-identical to the build without the option (the `q8_gather_rows_kernel` signature gained four parameters, so run the Bit-Identity suite once on the target build).
+- **`off`:** nothing is loaded, allocated or launched; the hot path gains one predictable host branch per forward. Outputs stay bit-identical to the build without the option.
 - **`on`, memory:** `lora_B` 14.4 MB + `lora_A` 0.12–0.15 MB as `BF16` on the GPU (the adapters' own dtype, half of `FP32`), plus a `24 x rank` `FP32` scratch per session.
-- **`on`, compute per forward with logits:** two extra launches — `A * h` (`29 x d` multiply-adds per row) and the delta (`248,320 x 29 = 7.2 M` FMAs per row, one pass over the 14.4 MB `B` per launch; a multi-row verify reads `B` once). In the two-stage head the exact candidates add 29 FMAs each inside the existing gather kernel. For scale: the dense Q8 head reads roughly 0.5–0.7 GB per launch and the two-stage preview 74 MB.
+- **`on`, compute per forward with logits:** two extra launches — `A * h` (`29 x d` multiply-adds per row) and the delta (`248,320 x 29 = 7.2 M` FMAs per row, one pass over the 14.4 MB `B` per launch; a multi-row verify reads `B` once). In the two-stage head the exact candidates add 29 FMAs each inside the existing gather kernel. For scale: the dense Q8 head reads roughly 0.5–0.7 GB per launch and the two-stage preview (`R=1024`) roughly 150 MB.
 
 ### 7.4 Quality: What Is Claimed and What Is Not Measured Here
 The adapters' model cards report (llama.cpp / transformers, not this engine): `Qwen4-35B-A3B` — `KL_general = 0.001436` (`+0.17%` PPL on English prose + code), `KL_korean = 0.141` (`-4.95%` PPL), MMLU `79.0% -> 78.7%` (`n = 300`, n.s.); `Qwen 3.8 Flash Next` — `KL_general = 0.001027` (`+0.44%` PPL), `KL_korean = 0.0309` (`-1.14%` PPL). The server computes the same formula on its own quantized head, so the logit delta is the adapter's; the numbers above are still the authors' and were not reproduced on faf.
@@ -639,7 +639,7 @@ Not measured on Strix Halo yet, and to be filled in from the standard protocol (
 ### 7.5 Determinism and Caches
 - The delta kernel is deterministic (one thread owns a token id; a fixed `fma` chain over the rank), so greedy output with the adapter on is reproducible run to run. It is a different output from `off` by design.
 - `mtp_calib_cache.json` profiles are keyed by the adapter: the vocabulary key gains `+lmlora_<fingerprint>` (shape, scale and both tensors), so each adapter and strength calibrates once and profiles made without an adapter stay valid for `off`.
-- The Act-PCA basis (`draft2s_pca_r512.bin`) is computed before the adapter is attached and does not depend on it. The prompt cache stores K/V state, not logits, and is shared between `on` and `off`.
+- The Act-PCA basis (`draft2s_pca_r1024.bin` / `<weights>.pca_r1024.bin`) is computed before the adapter is attached and does not depend on it. The prompt cache stores K/V state, not logits, and is shared between `on` and `off`.
 
 ### 7.6 Tests
 - `test_lm_head_lora` (host only): the PEFT reader's checks on synthetic adapters and the reference arithmetic. With a downloaded adapter it also checks an independent NumPy evaluation: `python3 -I tools/lm_head_lora_ref.py <peft dir> /tmp/ref.bin && test_lm_head_lora --adapter <peft dir> --d <2048|2560> --ref /tmp/ref.bin`.
