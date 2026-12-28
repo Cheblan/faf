@@ -548,14 +548,31 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
     return out;
 }
 
+UncensorMode parse_uncensor_mode(const std::string &raw) {
+    if (raw == "off" || raw == "0" || raw == "false" || raw == "no") return UncensorMode::Off;
+    if (raw == "on" || raw == "1" || raw == "true" || raw == "yes") return UncensorMode::On;
+    if (raw == "request") return UncensorMode::Request;
+    FAF_CHECK(false, "faf-server: invalid uncensor = '", raw, "' (expected off, on, or request)");
+    return UncensorMode::Off;
+}
+
+const char *uncensor_mode_label(UncensorMode m) {
+    switch (m) {
+        case UncensorMode::On: return ", uncensor on";
+        case UncensorMode::Request: return ", uncensor request";
+        case UncensorMode::Off: return "";
+    }
+    return "";
+}
+
 std::optional<AblitSpec> load_startup_ablit_spec(const ServerSettings &settings, const std::string &preset_name,
                                                   std::string &out_label) {
-    const bool use_uncensor = settings.on("uncensor");
+    const UncensorMode mode = parse_uncensor_mode(settings.text("uncensor"));
     const std::string spec_opt = settings.text("uncensor-spec");
-    if (!use_uncensor) {
+    if (mode == UncensorMode::Off) {
         FAF_CHECK(spec_opt == "builtin",
                   "faf-server: uncensor = off, but uncensor-spec = '", spec_opt,
-                  "' (set uncensor = on or leave uncensor-spec = builtin)");
+                  "' (set uncensor = on|request or leave uncensor-spec = builtin)");
         return std::nullopt;
     }
     if (spec_opt == "builtin") {
@@ -578,6 +595,11 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                        ? (is_qwen4_moe ? "qwen4-35b-a3b" : "qwen3.8-flash-next")
                        : settings.text("model-id");
     cfg.model_aliases = settings.text("model-aliases");
+    cfg.uncensor_mode = parse_uncensor_mode(settings.text("uncensor"));
+    if (cfg.uncensor_mode == UncensorMode::Request) {
+        const std::string uid = settings.text("uncensor-model-id");
+        cfg.uncensor_model_id = (uid.empty() || uid == "auto") ? (cfg.model_id + "-ablit") : uid;
+    }
     cfg.api_key = settings.text("api-key");
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
@@ -655,8 +677,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
-    // Uncensor spec (uncensor = on): load built-in embedded preset or explicit file before loading weights.
-    const bool use_uncensor = settings.on("uncensor");
+    // Uncensor spec (uncensor = on|request): load built-in embedded preset or explicit file before loading weights.
+    const UncensorMode uncensor_mode = parse_uncensor_mode(settings.text("uncensor"));
+    const bool use_uncensor = (uncensor_mode != UncensorMode::Off);
     const std::string uncensor_preset =
         std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
     std::string uncensor_spec_path;
@@ -805,7 +828,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     backend.set_draft_vocab_filter(filter_spec.canonical);
     if (ablit_spec) {
         backend.set_ablit(*ablit_spec);
-        slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
+        if (uncensor_mode == UncensorMode::Request) backend.set_ablit_enabled(false);
+        slog(LogLevel::Debug, "startup: uncensor %s (%s, hidden=%lld, layers=%zu)",
+             uncensor_mode == UncensorMode::Request ? "request" : "on", uncensor_spec_path.c_str(),
              (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
     }
     slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s pool tokens, max %s/slot, %lld slots)",
@@ -1120,7 +1145,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         }
         slog(LogLevel::Info, "startup: features: mtp %s, suffix-draft %s, vision %s, prompt-cache %s, thinking %s%s%s",
              mtp.c_str(), eng_opts.suffix_draft ? "on" : "off", vision ? "on" : "off", pc.c_str(),
-             cfg.thinking_default ? "on" : "off", ablit_spec ? ", uncensor on" : "",
+             cfg.thinking_default ? "on" : "off", uncensor_mode_label(uncensor_mode),
              lm_head_lora_key.empty() ? "" : ", lm-head-lora on");
     } catch (const std::exception &e) {
         slog(LogLevel::Warning, "startup: summary incomplete: %s", e.what());
@@ -1160,6 +1185,11 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.request_read_timeout_s = (int)settings.integer("request-read-timeout-s");
     cfg.model_id = settings.setting("model-id").source == "default" ? "mistral-5-nano" : settings.text("model-id");
     cfg.model_aliases = settings.text("model-aliases");
+    cfg.uncensor_mode = parse_uncensor_mode(settings.text("uncensor"));
+    if (cfg.uncensor_mode == UncensorMode::Request) {
+        const std::string uid = settings.text("uncensor-model-id");
+        cfg.uncensor_model_id = (uid.empty() || uid == "auto") ? (cfg.model_id + "-ablit") : uid;
+    }
     cfg.api_key = settings.text("api-key");
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
@@ -1244,7 +1274,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
-    const bool use_uncensor = settings.on("uncensor");
+    const UncensorMode uncensor_mode = parse_uncensor_mode(settings.text("uncensor"));
+    const bool use_uncensor = (uncensor_mode != UncensorMode::Off);
     std::string uncensor_spec_path;
     const std::optional<AblitSpec> ablit_spec =
         load_startup_ablit_spec(settings, "mistral5-nano-uncensor", uncensor_spec_path);
@@ -1283,7 +1314,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     backend.set_draft_vocab_filter(filter_spec.canonical);
     if (ablit_spec) {
         backend.set_ablit(*ablit_spec);
-        slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
+        if (uncensor_mode == UncensorMode::Request) backend.set_ablit_enabled(false);
+        slog(LogLevel::Debug, "startup: uncensor %s (%s, hidden=%lld, layers=%zu)",
+             uncensor_mode == UncensorMode::Request ? "request" : "on", uncensor_spec_path.c_str(),
              (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
     }
     slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s, %s pool tokens, max %s/slot, %lld slots)",
@@ -1477,7 +1510,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
          (use_mtp && model.has_mtp()) ? "on" : "off", model.has_draft_head_2s() ? "on" : "off",
          model.has_lm_head_2s() ? "on" : "off", eng_opts.suffix_draft ? "on" : "off",
          cfg.thinking_default ? "on" : "off", model.has_vision() ? "on" : "off",
-         ablit_spec ? ", uncensor on" : "");
+         uncensor_mode_label(uncensor_mode));
     slog(LogLevel::Info, "startup: serving %s on %s:%d", cfg.model_id.c_str(), cfg.host.c_str(), port);
     server.serve();
     g_server = nullptr;

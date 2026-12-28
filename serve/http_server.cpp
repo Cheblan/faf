@@ -841,7 +841,13 @@ void HttpServer::routes() {
         std::vector<std::shared_ptr<QueueSink>> sinks((size_t)cr.n);
         for (int ci = 0; ci < cr.n; ++ci) sinks[(size_t)ci] = std::make_shared<QueueSink>();
         const bool thinking_on = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
-        const ResponseMeta meta{random_id("chatcmpl-"), cfg_.model_id, unix_now(),
+        const bool req_uncensor = (cfg_.uncensor_mode == UncensorMode::On) ||
+                                  (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
+                                   cr.model == cfg_.uncensor_model_id);
+        gen.uncensor = req_uncensor;
+        const std::string reply_model =
+            (cfg_.uncensor_mode == UncensorMode::Request && req_uncensor) ? cfg_.uncensor_model_id : cfg_.model_id;
+        const ResponseMeta meta{random_id("chatcmpl-"), reply_model, unix_now(),
                                 thinking_skipped ? "skipped" : thinking_on ? "on" : "off",
                                 fingerprint_of(engine_.backend().state_fingerprint())};
         try {
@@ -1022,6 +1028,9 @@ void HttpServer::routes() {
             return send_anthropic_error(res, 500, e.what());
         }
         fill_chat_generation(req, id, p);
+        p.gen.uncensor = (cfg_.uncensor_mode == UncensorMode::On) ||
+                         (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
+                          p.cr.model == cfg_.uncensor_model_id);
         p.gen.sampling.seed = p.cr.seeded ? p.cr.sampling.seed : std::random_device{}();  // as the chat route's choice 0
         const auto prompt_tokens = (int64_t)p.gen.prompt.size();
         auto sink = std::make_shared<QueueSink>();
@@ -1130,6 +1139,9 @@ void HttpServer::routes() {
         }
         ResponsesRequest &rr = p.rr;
         GenerationRequest &gen = p.gen;
+        gen.uncensor = (cfg_.uncensor_mode == UncensorMode::On) ||
+                       (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
+                        rr.model == cfg_.uncensor_model_id);
         std::vector<StoredImage> &session_images = p.session_images;
         std::vector<int32_t> &prompt_ids = p.prompt_ids;
         auto tools = p.tools;
@@ -1703,7 +1715,13 @@ void HttpServer::routes() {
         const size_t total_jobs = encoded_prompts.size() * (size_t)k_per;
         std::vector<std::shared_ptr<QueueSink>> sinks(total_jobs);
         for (size_t ji = 0; ji < total_jobs; ++ji) sinks[ji] = std::make_shared<QueueSink>();
-        const ResponseMeta meta{random_id("cmpl-"), cfg_.model_id, unix_now(), "",
+        const bool req_uncensor = (cfg_.uncensor_mode == UncensorMode::On) ||
+                                  (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
+                                   cr.model == cfg_.uncensor_model_id);
+        base_gen.uncensor = req_uncensor;
+        const std::string reply_model =
+            (cfg_.uncensor_mode == UncensorMode::Request && req_uncensor) ? cfg_.uncensor_model_id : cfg_.model_id;
+        const ResponseMeta meta{random_id("cmpl-"), reply_model, unix_now(), "",
                                 fingerprint_of(engine_.backend().state_fingerprint())};
         try {
             for (size_t pi = 0; pi < encoded_prompts.size(); ++pi) {
@@ -1911,6 +1929,10 @@ void HttpServer::routes() {
             data.push(std::move(m));
         };
         add_model(cfg_.model_id);
+        if (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
+            cfg_.uncensor_model_id != cfg_.model_id) {
+            add_model(cfg_.uncensor_model_id);
+        }
         if (!cfg_.model_aliases.empty()) {
             std::stringstream ss(cfg_.model_aliases);
             std::string item;

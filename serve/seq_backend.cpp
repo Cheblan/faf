@@ -39,6 +39,7 @@ bool is_recoverable_error(const std::exception_ptr &err) {
 GpuArbiter::GpuArbiter(LmBackend &be)
     : be_(be),
       epoch_((size_t)be.n_seqs(), 0),
+      seq_ablit_((size_t)be.n_seqs(), be.ablit_enabled()),
       last_prefill_batch_(-prefill_yield_batches_),
       prefill_rows_((size_t)be.n_seqs(), 0),
       prefill_passed_((size_t)be.n_seqs(), 0),
@@ -199,9 +200,11 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
     check_ok_locked(seq);
     FAF_CHECK((kind != Kind::Resolve && kind != Kind::Fallback) || resolving_.count(seq), "GpuArbiter: seq ", seq,
                 " resolves a verify it has no pending run of");
+    const bool want_ablit = seq_ablit_[(size_t)seq];
     busy_ = true;
     lock.unlock();
     try {
+        be_.set_ablit_enabled(want_ablit);
         f();
     } catch (const runtime::KvPoolExhaustedError &) {
         lock.lock();
@@ -318,6 +321,7 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
     const int64_t budget = be_.max_verify_rows();
     bool cands = false;
     int64_t n_valid = 0;
+    bool batch_ablit = false;
     cv_.wait(lock, [&] { return !busy_; });
     for (int s : order) {
         const Pending &p = pending_[s];
@@ -325,8 +329,8 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
         // A run that can't share a forward (LmBackend::batchable: image rows, mRoPE positions) goes alone: it
         // leads a batch of one when it is the oldest, and otherwise waits for the next batch (upstream #29: both
         // requests of a mixed batch failed the multi-run forward's scalar-positions check).
-        if (!runs.empty() && (!p.batchable || rows + r > budget || p.cands != cands || p.n_valid != n_valid)) continue;
-        if (runs.empty()) cands = p.cands, n_valid = p.n_valid;
+        if (!runs.empty() && (!p.batchable || rows + r > budget || p.cands != cands || p.n_valid != n_valid || p.ablit != batch_ablit)) continue;
+        if (runs.empty()) cands = p.cands, n_valid = p.n_valid, batch_ablit = p.ablit;
         runs.push_back(p.run), members.push_back(s), rows += r;
         if (!p.batchable) break;
     }
@@ -340,6 +344,7 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
     std::exception_ptr err;
     const double t0 = now_s();
     try {
+        be_.set_ablit_enabled(batch_ablit);
         out = be_.verify_batch(runs, cands, n_valid);
         FAF_CHECK(out.size() == runs.size(), "GpuArbiter: verify_batch returned ", out.size(), " results for ",
                     runs.size(), " runs");
@@ -576,6 +581,7 @@ LogitRows GpuArbiter::verify(int seq, const LmBackend::VerifyRun &run, bool cand
     Pending &me = pending_[seq];
     me.run = run, me.cands = cands, me.n_valid = n_valid, me.since = now_s();
     me.batchable = be_.batchable(seq);  // read here: this seq's own state, between its own calls
+    me.ablit = seq_ablit_[(size_t)seq];
     cv_.notify_all();
     for (;;) {
         if (me.done) break;
@@ -811,6 +817,16 @@ int GpuArbiter::active_drafting_count() const {
     int n = (int)decoding_.size();
     int pending_v = (int)pending_.size();
     return std::max(1, n - pending_v);
+}
+
+void GpuArbiter::set_ablit_enabled(int seq, bool enabled) {
+    std::lock_guard<std::mutex> lock(mu_);
+    seq_ablit_[(size_t)seq] = enabled && be_.has_ablit();
+}
+
+bool GpuArbiter::ablit_enabled(int seq) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return seq_ablit_[(size_t)seq];
 }
 
 void GpuArbiter::set_prefill_yield_batches(int64_t n) {

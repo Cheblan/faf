@@ -223,6 +223,9 @@ public:
 
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
+    bool has_ablit() const override { return ablit_.has_value(); }
+    bool ablit_enabled() const override { return session_ && session_->ablit_active(); }
+    void set_ablit_enabled(bool enabled) override { if (session_) session_->set_ablit_enabled(enabled); }
 
 private:
     LogitRows candidate_rows(int64_t rows, int64_t at = 0, int64_t n_valid = 0,

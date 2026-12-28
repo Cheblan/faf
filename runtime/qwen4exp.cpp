@@ -3038,7 +3038,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             show(L + "attn_core", core_.get(), D.hq * D.hd, pt);
             lin(core_.get(), l.o_proj, y_.get(), T, act);
         }
-        if (ablit_ && ablit_->attn_w[(size_t)i] != 0.0f) {
+        if (ablit_active() && ablit_->attn_w[(size_t)i] != 0.0f) {
             const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? i * D.d : 0);
             kernels::ablit_project(y_.get(), r_ptr, ablit_->attn_w[(size_t)i], T, D.d, act, stream_,
                                    ablit_->positive_only);
@@ -3058,7 +3058,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         }
         show(L + "mlp_in", u_.get(), D.d, pt);
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
-        const float mlp_w = ablit_ ? ablit_->mlp_w[(size_t)i] : 0.0f;
+        const float mlp_w = ablit_active() ? ablit_->mlp_w[(size_t)i] : 0.0f;
         const bool fold_shared = sep && fuse_inv && T >= grouped_min_t_;
         const bool f16_gu = l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8;
         const bool f16_dn = l.down.bits == 4 || l.down.bits == 5 || l.down.bits == 8;
@@ -3952,9 +3952,10 @@ void Qwen4ExpSession::set_ablit(const AblitSpec &spec) {
     FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), (size_t)expected_r * sizeof(float), hipMemcpyHostToDevice),
                     "Qwen4ExpSession::set_ablit: upload direction");
     ablit_ = std::move(st_ablit);
+    ablit_enabled_ = true;
 }
 
-void Qwen4ExpSession::clear_ablit() { ablit_.reset(); }
+void Qwen4ExpSession::clear_ablit() { ablit_.reset(); ablit_enabled_ = false; }
 
 void Qwen4ExpSession::set_mtp_vocab(int64_t n) {
     FAF_CHECK(n >= 1 && n <= m_.dims().vocab, "Qwen4ExpSession::set_mtp_vocab: ", n, ", expected 1..",

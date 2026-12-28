@@ -1843,12 +1843,13 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         if (mixer_y_rot_ready) mixer_sv = b.attn_wo.ht4.sv;
     }
 
-    const int ablit_rank = ablit_ ? static_cast<int>(ablit_->rank) : 1;
-    const float *ablit_r = ablit_ ? (ablit_->r.get() + (ablit_->per_layer ? b_idx * ablit_->rank * dm.d : 0)) : nullptr;
-    const float ablit_attn_w = ablit_ ? ablit_->attn_w[static_cast<size_t>(b_idx)] : 0.0f;
-    const bool ablit_pos_only = ablit_ ? ablit_->positive_only : true;
+    const bool use_ablit = ablit_active();
+    const int ablit_rank = use_ablit ? static_cast<int>(ablit_->rank) : 1;
+    const float *ablit_r = use_ablit ? (ablit_->r.get() + (ablit_->per_layer ? b_idx * ablit_->rank * dm.d : 0)) : nullptr;
+    const float ablit_attn_w = use_ablit ? ablit_->attn_w[static_cast<size_t>(b_idx)] : 0.0f;
+    const bool ablit_pos_only = use_ablit ? ablit_->positive_only : true;
 
-    const float ablit_mlp_w = ablit_ ? ablit_->mlp_w[static_cast<size_t>(b_idx)] : 0.0f;
+    const float ablit_mlp_w = use_ablit ? ablit_->mlp_w[static_cast<size_t>(b_idx)] : 0.0f;
     const bool fuse_wr_prefill = (T > 32 && act == Act::BF16 && ablit_attn_w == 0.0f && ablit_mlp_w == 0.0f);
     const bool ffn_w1_ht4 = (bi.ffn == '-' && b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10);
     const bool shared_w1_ht4 = (bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
@@ -2082,9 +2083,10 @@ void Mistral5Session::set_ablit(const AblitSpec &spec) {
                       "Mistral5Session::set_ablit: upload direction");
     }
     ablit_ = std::move(st_ablit);
+    ablit_enabled_ = true;
 }
 
-void Mistral5Session::clear_ablit() { ablit_.reset(); }
+void Mistral5Session::clear_ablit() { ablit_.reset(); ablit_enabled_ = false; }
 
 std::vector<float> Mistral5Session::forward(const std::vector<int32_t> &ids, int64_t n_logits, int seq) {
     const int64_t tail = runtime::prefill_small_tail(static_cast<int64_t>(ids.size()));
@@ -2430,7 +2432,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     const bool allow_cross_fuse = (T > 32 && act == Act::BF16 && !out_block_residuals);
     for (int64_t i = 0; i < dm.n_blocks; ++i) {
         const bool no_ablit_pair =
-            !ablit_ || (ablit_->attn_w[static_cast<size_t>(i)] == 0.0f &&
+            !ablit_active() || (ablit_->attn_w[static_cast<size_t>(i)] == 0.0f &&
                         ablit_->mlp_w[static_cast<size_t>(i)] == 0.0f &&
                         (i + 1 >= dm.n_blocks || ablit_->attn_w[static_cast<size_t>(i + 1)] == 0.0f));
         const bool can_fuse_next = allow_cross_fuse && no_ablit_pair && (i + 1 < dm.n_blocks);

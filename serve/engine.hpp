@@ -190,6 +190,9 @@ public:
     // block's rows, pos3 the walk's triples for these rows) with the logits as forward_rows takes them. The
     // default refuses naming the missing tower - a text-only backend never runs one.
     virtual bool has_vision() const { return false; }
+    virtual bool has_ablit() const { return false; }
+    virtual bool ablit_enabled() const { return false; }
+    virtual void set_ablit_enabled(bool enabled) { (void)enabled; }
     virtual int64_t max_positions() const { return 0; }
     virtual LogitRows forward_image_prefill(const std::vector<int32_t> &ids, const PrefillImage &image,
                                             const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
@@ -468,6 +471,7 @@ struct GenerationRequest {
     // The stream resume / prompt-cache matching runs on: prompt with each image's pad run replaced by its
     // content-derived pseudo ids (serve/vision_request.cpp). Empty = text prompt (prompt is used as is).
     std::vector<int32_t> cache_key;
+    bool uncensor = false;
     int64_t max_tokens = 0;  // >= 1; prompt + max_tokens <= capacity (the API layer clamps)
     SamplingParams sampling;
     OutputParser::Config parser;  // parser.tools must outlive the request

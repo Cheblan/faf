@@ -1404,6 +1404,7 @@ void Engine::run(Job &job, Slot &sl) {
                             ") outside the prompt of ", req.prompt.size(), " (grid ", im.prefill.grid_h, "x",
                             im.prefill.grid_w, ")");
         }
+        sl.be->set_ablit_enabled(req.uncensor);
         const auto &prompt = job.key();
         const int64_t P = (int64_t)prompt.size();
         // Since dispatch the worker may have cleared the slot after a failure, but never extended it.
@@ -1450,7 +1451,7 @@ void Engine::run(Job &job, Slot &sl) {
             // Tekken v15 has no <|im_start|> before assistant replies (only [INST] on user turns and
             // [TOOL_RESULTS] on tool turns). The reply starts at P - or P - 2 when non-thinking appended
             // [THINK][/THINK], which render_chat_mistral5 omits in history when reasoning is empty.
-            cut = (P > 2 && prompt[(size_t)(P - 2)] == think_start_ && prompt[(size_t)(P - 1)] == think_end_)
+            cut = (P > 2 && req.prompt[(size_t)(P - 2)] == think_start_ && req.prompt[(size_t)(P - 1)] == think_end_)
                       ? P - 2
                       : P;
         } else {

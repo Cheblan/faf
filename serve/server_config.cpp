@@ -509,11 +509,13 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"thinking", K::OnOff, 0, 0, "on",
          "thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = "
          "rendered without the think block unless the request asks"},
-        {"uncensor", K::OnOff, 0, 0, "off",
-         "runtime refusal-direction projection (no weight edits); uses uncensor-spec (default: built-in preset embedded in the binary)"},
+        {"uncensor", K::Text, 0, 0, "off",
+         "runtime refusal-direction projection (no weight edits): off, on (always active), or request (per-request via uncensor-model-id); uses uncensor-spec"},
         {"uncensor-spec", K::Text, 0, 0, "builtin",
          "path to uncensor_spec.json, or 'builtin' to use the embedded preset for the loaded model arch (no filesystem lookup); "
          "setting an explicit path while uncensor = off fails startup"},
+        {"uncensor-model-id", K::Text, 0, 0, "auto",
+         "model id that enables runtime uncensoring when uncensor = request (default: <model-id>-ablit)"},
     };
 }
 

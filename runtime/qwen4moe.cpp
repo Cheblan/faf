@@ -3059,7 +3059,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             show(L + "attn_core", core_.get(), D.hq * D.hd, pt);
             lin(core_.get(), l.o_proj, y_.get(), T, act);
         }
-        if (ablit_ && ablit_->attn_w[(size_t)i] != 0.0f) {
+        if (ablit_active() && ablit_->attn_w[(size_t)i] != 0.0f) {
             const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? i * D.d : 0);
             kernels::ablit_project(y_.get(), r_ptr, ablit_->attn_w[(size_t)i], T, D.d, act, stream_,
                                    ablit_->positive_only);
@@ -3079,7 +3079,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         }
         show(L + "mlp_in", u_.get(), D.d, pt);
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
-        const float mlp_w = ablit_ ? ablit_->mlp_w[(size_t)i] : 0.0f;
+        const float mlp_w = ablit_active() ? ablit_->mlp_w[(size_t)i] : 0.0f;
         const int64_t Estack_p = D.experts + (sep ? 0 : 1);
         const int64_t dedup_p16_max_t = 21;
         const bool p16_dn_eligible =
@@ -4005,9 +4005,10 @@ void Qwen4MoeSession::set_ablit(const AblitSpec &spec) {
     FAF_HIP_CHECK(hipMemcpy(st_ablit.r.get(), spec.r.data(), (size_t)expected_r * sizeof(float), hipMemcpyHostToDevice),
                     "Qwen4MoeSession::set_ablit: upload direction");
     ablit_ = std::move(st_ablit);
+    ablit_enabled_ = true;
 }
 
-void Qwen4MoeSession::clear_ablit() { ablit_.reset(); }
+void Qwen4MoeSession::clear_ablit() { ablit_.reset(); ablit_enabled_ = false; }
 
 void Qwen4MoeSession::set_mtp_vocab(int64_t n) {
     FAF_CHECK(n >= 1 && n <= m_.dims().vocab, "Qwen4MoeSession::set_mtp_vocab: ", n, ", expected 1..",

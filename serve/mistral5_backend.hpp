@@ -22,6 +22,9 @@ public:
     void set_draft_vocab_filter(std::string f) { draft_vocab_filter_ = std::move(f); }
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
+    bool has_ablit() const override { return ablit_.has_value(); }
+    bool ablit_enabled() const override { return session_ && session_->ablit_active(); }
+    void set_ablit_enabled(bool enabled) override { if (session_) session_->set_ablit_enabled(enabled); }
     void set_precision(kernels::AttnPrecision attn) { session_->set_precision(attn); }
     uint64_t state_bytes_at(int64_t n) const { return static_cast<uint64_t>(session_->state_bytes(n, 0)); }
 
