@@ -11,9 +11,11 @@ Usage: bash install.sh [options]
   --models-dir PATH    Dedicated model directory (default /models)
   --webui              Include the browser control panel
   --no-webui           Install only the engine
-  --model ID           Download a complete model bundle (default none)
+  --model ID           Download a model bundle (default none)
                        qwen4-35b-a3b | qwen3.8-flash-next | mistral5-nano
-  --download-only      Verify or resume --model on an existing install.
+  --repo OWNER/REPO    Download any public Hugging Face .faf repository
+  --weights FILE.faf   Select a specific .faf weights file inside the repo
+  --download-only      Verify or resume --model/--repo on an existing install.
                        Repeat --models-dir for a custom directory.
   -y, --yes            Skip prompts (engine only unless --webui is set)
   --dry-run            Check GPU devices and model space without downloads or sudo
@@ -21,48 +23,106 @@ Usage: bash install.sh [options]
 HELP
 }
 
-# Pinned Hugging Face snapshots. Each row gives file, bytes and SHA-256.
+# Built-in Hugging Face repository mappings (no hardcoded SHA-256 pins).
+# File revisions, sizes and LFS SHA-256 digests are resolved live from the HF API.
 ids=(qwen4-35b-a3b qwen3.8-flash-next mistral5-nano)
-bundle() {
+hf_api_base=${FAF_HF_API_BASE:-https://huggingface.co}
+hf_dl_base=${FAF_HF_DOWNLOAD_BASE:-https://huggingface.co}
+hf_resolved=0
+hf_dry_skip=0
+
+bundle_meta() {
     case "$1" in
         qwen4-35b-a3b)
+            repo=Cheblan/Qwen4-35B-A3B-faf
             dir=Qwen4-35B-A3B-faf
-            # All three packs share the five sidecars.
-            local weights
-            source=https://huggingface.co/Cheblan/Qwen4-35B-A3B-faf/resolve/f4165523ae8d32c5574f354b3ae9ffc6a749c7a8
-            case ${2:-weights_speedy.faf} in
-                weights.faf)
-                    source=https://huggingface.co/Cheblan/Qwen4-35B-A3B-faf/resolve/6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286
-                    weights='weights.faf 25800142848 4244a09d68f5556fe970ddedf2dc5cb124d8c58db4f1ce358152ac6d781732f1' ;;
-                weights_speedy.faf)
-                    weights='weights_speedy.faf 26009206784 d97147b592f46fd8c704a39964bd35872cb2b5e0bd9690b234cc7952eb9b1089' ;;
-                weights_near_native.faf)
-                    weights='weights_near_native.faf 38709411840 9226194af96a7bec7672b8a4c44aaa9fd09249d461165090ee502cedd6839842' ;;
-                *) die "unsupported Qwen4 weights" ;;
+            local w=${2:-weights_speedy.faf}
+            case "$w" in
+                weights.faf|weights_speedy.faf|weights_near_native.faf) ;;
+                *) die "unsupported Qwen4 weights $w" ;;
             esac
-            files="tokenizer.json 9833554 64ce3b95e018b1e8ee87580a4f8ac3c37cecc71d05923582b94a80ce0e1821eb
-config.json 3831 14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba
-preprocessor_config.json 476 87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b
-vision.faf 893612032 e2aecf287b7abfe2cc6525b1acef25536dffe02182396b5535845814a28df2b6
-ngram.table 20800470016 6e854b21ef0c8b8fa2a8fb34e0a78380a80b7998593d54303d8bd04eb0da72c6
-$weights" ;;
+            wanted_files="tokenizer.json config.json preprocessor_config.json vision.faf ngram.table $w" ;;
         qwen3.8-flash-next)
+            repo=Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf
             dir=Thinking-Cap-Qwen-3.8-FN-faf
-            source=https://huggingface.co/Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf/resolve/2b4698e3f2087d0b46e7f3e495645e67999c7466
-            files='tokenizer.json 12809320 0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3
-config.json 4745 889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b
-preprocessor_config.json 390 27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516
-vision.faf 898331648 1e1b285ba95a7c5b1a69d439e5ce74aa04620969df567b0ad1440caca6586f71
-ngram.table 51840252928 8546d677134e00c9fe93066ab1a317a28e05c1462aad66e9e17e6a279c7c7e07
-weights.faf 70337409024 1c10b373ccc24a20384e374ab08743ba2f45036a1f43319ca67bc76528dbf286' ;;
+            wanted_files="tokenizer.json config.json preprocessor_config.json vision.faf ngram.table ${2:-weights.faf}" ;;
         mistral5-nano)
+            repo=Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf
             dir=NemoChonk-Nano-95B-A7B-Preview-faf
-            source=https://huggingface.co/Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf/resolve/8e3d5511c14459b3220b456970f7813567ef5123
-            files='tekken.json 33528416 27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c
-vision.faf 3339288576 e9b9429fa0fe3e106be7a73e5f3b17bcb81320fb51dc3de09d7de0d0b6fdc470
-weights_speedy_ht4.faf 54056374272 5309fb2e1f7cef1c9e0531144c4dd41253a9e7d5bb66a13328ae79f65953bd9d' ;;
+            wanted_files="tekken.json vision.faf ${2:-weights_speedy_ht4.faf}" ;;
+        custom)
+            [[ $custom_repo =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$ ]] ||
+                die "invalid Hugging Face repo $custom_repo"
+            repo=$custom_repo
+            dir=${custom_repo#*/}
+            wanted_files="__auto__ ${2:-}" ;;
         *) die "unknown model $1 (see --help)" ;;
     esac
+}
+
+resolve_hf_bundle() {
+    command -v python3 >/dev/null || die "python3 is required to resolve Hugging Face metadata"
+    local out
+    out=$(python3 - "$hf_api_base" "$hf_dl_base" "$repo" "$wanted_files" <<'PYEOF'
+import json, sys, urllib.request
+api_base, dl_base, repo, wanted_raw = sys.argv[1].rstrip("/"), sys.argv[2].rstrip("/"), sys.argv[3], sys.argv[4].split()
+companions = ("tokenizer.json", "tekken.json", "config.json", "preprocessor_config.json", "vision.faf", "ngram.table")
+url = f"{api_base}/api/models/{repo}?blobs=true"
+req = urllib.request.Request(url, headers={"Accept": "application/json"})
+with urllib.request.urlopen(req, timeout=20) as resp:
+    data = json.load(resp)
+sha = data.get("sha") or "main"
+siblings = {}
+for s in data.get("siblings") or []:
+    name = s.get("rfilename") or ""
+    if not name or "/" in name or name.startswith("."):
+        continue
+    siblings[name] = s
+if wanted_raw and wanted_raw[0] == "__auto__":
+    req_w = wanted_raw[1] if len(wanted_raw) > 1 else ""
+    if req_w:
+        if req_w not in siblings or not req_w.endswith(".faf") or req_w == "vision.faf":
+            sys.exit(f"weights file {req_w!r} not found in {repo}")
+        w = req_w
+    else:
+        cands = [n for n in siblings if n.endswith(".faf") and n != "vision.faf"]
+        if not cands:
+            sys.exit(f"no .faf weights files found in {repo}")
+        w = cands[0]
+    names = [c for c in companions if c in siblings] + [w]
+else:
+    names = wanted_raw
+print(f"SOURCE {dl_base}/{repo}/resolve/{sha}")
+print(f"REV {sha}")
+for name in names:
+    s = siblings.get(name)
+    if s is None:
+        sys.exit(f"file {name!r} not found in {repo}")
+    size = int(s.get("size") or 0)
+    lfs = (s.get("lfs") or {}).get("sha256") or "-"
+    print(f"FILE {name} {size} {lfs}")
+PYEOF
+    ) || die "failed to resolve $repo from Hugging Face API"
+    source=
+    revision=
+    files=
+    local kind a b c
+    while read -r kind a b c; do
+        case "$kind" in
+            SOURCE) source=$a ;;
+            REV) revision=$a ;;
+            FILE) files+="${files:+$'\n'}$a $b $c" ;;
+        esac
+    done <<< "$out"
+    [[ -n $source && -n $files ]] || die "empty metadata returned for $repo"
+    hf_resolved=1
+}
+
+bundle() {
+    bundle_meta "$1" "${2:-}"
+    if (( ! hf_dry_skip )); then
+        resolve_hf_bundle
+    fi
 }
 
 ask() {
@@ -119,33 +179,16 @@ confirm_qwen4() {
 # Estimate from file sizes only. The unprivileged downloader verifies every
 # digest and rechecks available space on the actual destination before writing.
 plan_model() {
-    local target=$models/$dir parent file size hash partial have free total=0 alternate=${1:-} near=
+    local target=$models/$dir parent file size hash tag partial have free total=0
     if (( download_only )) && [[ ! -d $target ]]; then
         die "missing model directory $target. Check the mount or run the full installer first"
     fi
     [[ ! -L $target && ( ! -e $target || -d $target ) ]] || die "expected a directory at $target"
     if [[ $model == qwen4-35b-a3b && -z $qwen4_file ]]; then
-        # Offline estimate only. The installed profile decides before transfer.
         if ! qwen4_file=$(qwen4_profile); then
             qwen4_file=weights_speedy.faf
             if [[ $version == 2.1.[01] || $version == 2.[23].0 ]]; then
                 qwen4_file=weights.faf
-            elif [[ $version == latest && ! -e $target/weights_speedy.faf ]]; then
-                bundle "$model" weights.faf
-                hash=${files##* }
-                if [[ -f $target/weights.faf || -f $target/.weights.faf.${hash:0:12}.part ]]; then
-                    qwen4_file=weights.faf
-                    alternate=weights_speedy.faf
-                else
-                    alternate=weights.faf
-                fi
-                # A saved profile can be private to faf-webui. A resumed
-                # Near-Native transfer may fit even when both defaults do not.
-                bundle "$model" weights_near_native.faf
-                hash=${files##* }
-                if [[ -f $target/weights_near_native.faf || -f $target/.weights_near_native.faf.${hash:0:12}.part ]]; then
-                    near=weights_near_native.faf
-                fi
             fi
         fi
         echo "Estimated for $qwen4_file. The installed profile determines the download."
@@ -160,17 +203,18 @@ plan_model() {
     needed=0
     while read -r file size hash; do
         total=$((total + size))
-        partial=$target/.$file.${hash:0:12}.part
+        if [[ $hash != - && ${#hash} -ge 12 ]]; then tag=${hash:0:12}; else tag=${revision:0:12}; fi
+        partial=$target/.$file.$tag.part
         have=0
         if [[ -e $target/$file || -L $target/$file ]]; then
-            [[ -f $target/$file && ! -L $target/$file && $(stat -c %s -- "$target/$file") == "$size" ]] ||
+            [[ -f $target/$file && ! -L $target/$file && ( $size == 0 || $(stat -c %s -- "$target/$file") == "$size" ) ]] ||
                 die "unexpected file at $target/$file. Move it aside before retrying"
             have=$size
         elif [[ -e $partial || -L $partial ]]; then
             [[ -f $partial && ! -L $partial && $(stat -c %h -- "$partial") == 1 ]] ||
                 die "unsafe partial file at $partial"
             have=$(stat -c %s -- "$partial")
-            (( have <= size )) || die "oversized partial file at $partial"
+            (( size == 0 || have <= size )) || die "oversized partial file at $partial"
         fi
         needed=$((needed + size - have))
     done <<< "$files"
@@ -187,14 +231,6 @@ plan_model() {
         printf "Model: %s total, %s to download, %s free (allow extra for the prompt cache)\n",
             size(total), size(need), size(free)
     }'
-    # Only an unresolved latest release gets alternative offline estimates.
-    if (( needed > free )) && [[ -n $alternate ]]; then
-        echo "$qwen4_file does not fit. Checking whether $alternate fits."
-        qwen4_file=$alternate
-        bundle "$model" "$qwen4_file"
-        plan_model "$near"
-        return
-    fi
     (( needed <= free )) || die "not enough space for $model. Free space in $models or choose a smaller model"
 }
 
@@ -210,16 +246,21 @@ if [[ -f $installed ]]; then
 fi
 webui=
 model=
+custom_repo=
+custom_weights=
+hf_dry_skip=0
 yes=0
 dry=0
 while (($#)); do
     case "$1" in
-        --version|--models-dir|--model)
+        --version|--models-dir|--model|--repo|--weights)
             [[ -n ${2:-} && $2 != -* ]] || die "$1 needs a value"
             case "$1" in
                 --version) version=$2 ;;
                 --models-dir) models=$2 ;;
                 --model) model=$2 ;;
+                --repo) custom_repo=$2; model=custom ;;
+                --weights) custom_weights=$2 ;;
             esac
             shift ;;
         --webui) webui=yes ;;
@@ -279,7 +320,7 @@ fi
 models=${models:-$previous}
 webui=${webui:-no}
 model=${model:-none}
-if [[ $model != none ]]; then bundle "$model"; fi
+if [[ $model != none ]]; then bundle "$model" "$custom_weights"; fi
 
 # The canonical path becomes a systemd bind mount. Reject directives, specifiers
 # and broad system directories before creating anything or asking for sudo.
@@ -423,7 +464,9 @@ for id in "${ids[@]}" prompt-cache; do
         dir=prompt-cache
         acl=u:faf:rwx
     else
-        bundle "$id"
+        hf_dry_skip=1
+        bundle_meta "$id"
+        hf_dry_skip=0
         acl=u:faf:rx
         if [[ $webui == yes || $id == "$model" ]]; then acl=u:faf:rx,u:faf-webui:rwx; fi
     fi
@@ -469,14 +512,14 @@ fi
 
 selected=no
 if [[ $model != none ]]; then
-    bundle "$model" "$qwen4_file"
+    bundle "$model" "${qwen4_file:-$custom_weights}"
     echo "Downloading $model into $models/$dir"
     printf 'To resume without changing the installed release, rerun this installer with\n  --download-only --model %s --models-dir %q\n' "$model" "$models"
     # Change directory before dropping privileges so a private parent stays private.
     # shellcheck disable=SC2016
     root bash -ec 'cd -- "$1"; [[ $(pwd -P) == "$1" ]] || { echo "Model directory changed" >&2; exit 1; }
-        exec runuser -u faf-webui -g faf -- bash -seu -- "$2" "$3" "$4"' \
-        bash "$models/$dir" "$source" "$files" "$$" <<'DOWNLOAD'
+        exec runuser -u faf-webui -g faf -- bash -seu -- "$2" "$3" "$4" "$5"' \
+        bash "$models/$dir" "$source" "$files" "$$" "$revision" <<'DOWNLOAD'
 umask 022
 # sudo and runuser can move the downloader out of the caller's systemd unit.
 # Release the file lock and stop the transfer if the installer disappears.
@@ -494,16 +537,35 @@ guard() {
     return "$status"
 }
 needed=0
+rev=${4:-live}
+check_faf_header() {
+    python3 - "$1" <<'FAFCHK'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    hdr = f.read(128)
+if len(hdr) < 128 or hdr[:8] not in (b"FASTASFK", b"STRIXWT\x00"):
+    sys.exit("not a valid .faf weights file (bad magic)")
+ver = struct.unpack_from("<I", hdr, 8)[0]
+if hdr[:8] == b"FASTASFK" and not (1 <= ver <= 7):
+    sys.exit(f"unsupported .faf format v{ver} (engine supports v1..v7); update faf")
+FAFCHK
+}
 while read -r file size hash; do
-    partial=".$file.${hash:0:12}.part"
+    if [[ $hash != - && ${#hash} -ge 12 ]]; then tag=${hash:0:12}; else tag=${rev:0:12}; fi
+    partial=".$file.$tag.part"
     for path in "$file" "$partial"; do
         if [[ -L $path || ( -e $path && ! -f $path ) ]]; then echo "Unsafe path: $path" >&2; exit 1; fi
     done
     if [[ -f $file ]]; then
-        echo "Checking $file against SHA-256..."
-        if ! guard sha256sum -c - <<< "$hash  $file"; then
-            echo "Could not verify $file. Check permissions or move it aside before retrying." >&2
-            exit 1
+        if [[ $hash != - && ${#hash} -eq 64 ]]; then
+            echo "Checking $file against Hugging Face LFS SHA-256..."
+            if ! guard sha256sum -c - <<< "$hash  $file"; then
+                echo "Could not verify $file. Check permissions or move it aside before retrying." >&2
+                exit 1
+            fi
+        fi
+        if [[ $file == *.faf && $file != vision.faf ]]; then
+            check_faf_header "$file" || exit 1
         fi
         continue
     fi
@@ -512,7 +574,7 @@ while read -r file size hash; do
         [[ $(stat -c %h "$partial") == 1 ]] || { echo "Refusing hard link: $partial" >&2; exit 1; }
         have=$(stat -c %s "$partial")
     fi
-    (( have <= size )) || { echo "Oversized partial file: $partial" >&2; exit 1; }
+    (( size == 0 || have <= size )) || { echo "Oversized partial file: $partial" >&2; exit 1; }
     needed=$((needed + size - have))
 done <<< "$2"
 available=$(df -B1 --output=avail . | tail -1)
@@ -523,13 +585,14 @@ while read -r file size hash; do
         echo "faf-webui needs write access here. Run the full installer with this model, directory and release." >&2
         exit 1
     fi
-    partial=".$file.${hash:0:12}.part"
+    if [[ $hash != - && ${#hash} -ge 12 ]]; then tag=${hash:0:12}; else tag=${rev:0:12}; fi
+    partial=".$file.$tag.part"
     # Share the Web UI's partial-file lock, including across a resumed transfer.
     exec 9>>"$partial"
     flock -n 9 || { echo "Download already running: $file" >&2; exit 1; }
     [[ $partial -ef /proc/self/fd/9 && ! -L $partial && ! -e $file && $(stat -c %h "$partial") == 1 ]] ||
         { echo "Download target changed: $file" >&2; exit 1; }
-    if [[ $(stat -c %s "$partial") != "$size" ]]; then
+    if [[ $size == 0 || $(stat -c %s "$partial") != "$size" ]]; then
         guard curl -q --proto '=https' --proto-redir '=https' -fL --retry 3 \
             --connect-timeout 30 --speed-limit 1 --speed-time 180 -C - -o "$partial" "$1/$file" || {
                 status=$?
@@ -541,10 +604,19 @@ while read -r file size hash; do
                 exit "$status"
             }
     fi
-    echo "Checking $file against SHA-256..."
-    if ! guard sha256sum -c - <<< "$hash  $partial"; then
-        echo "Check $partial and remove it before retrying." >&2
+    if [[ $size != 0 && $(stat -c %s "$partial") != "$size" ]]; then
+        echo "Size mismatch for $partial. Move it aside and retry." >&2
         exit 1
+    fi
+    if [[ $hash != - && ${#hash} -eq 64 ]]; then
+        echo "Checking $file against Hugging Face LFS SHA-256..."
+        if ! guard sha256sum -c - <<< "$hash  $partial"; then
+            echo "Check $partial and remove it before retrying." >&2
+            exit 1
+        fi
+    fi
+    if [[ $file == *.faf && $file != vision.faf ]]; then
+        check_faf_header "$partial" || { rm -f -- "$partial"; exit 1; }
     fi
     ln -T -- "$partial" "$file"
     unlink "$partial"

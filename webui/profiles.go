@@ -5,11 +5,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"net"
@@ -220,53 +218,11 @@ func (a *app) checkerArgs(args ...string) []string {
 
 // readFafArch reads only the 128-byte .faf header and metadata table to return meta["arch"], or "".
 func readFafArch(path string) string {
-	f, err := os.Open(path)
+	info, err := readFafHeader(path)
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
-
-	var hdr [128]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return ""
-	}
-	magic := string(hdr[:8])
-	if magic != "FASTASFK" && magic != "STRIXWT\x00" {
-		return ""
-	}
-	indexBytes := binary.LittleEndian.Uint64(hdr[24:32])
-	if indexBytes < 4 || indexBytes > 16<<20 {
-		return ""
-	}
-	buf := make([]byte, indexBytes)
-	if _, err := io.ReadFull(f, buf); err != nil {
-		return ""
-	}
-	metaCount := binary.LittleEndian.Uint32(buf[0:4])
-	off := uint64(4)
-	for i := uint32(0); i < metaCount; i++ {
-		if off+2 > indexBytes {
-			return ""
-		}
-		klen := uint64(binary.LittleEndian.Uint16(buf[off : off+2]))
-		off += 2
-		if off+klen+4 > indexBytes {
-			return ""
-		}
-		key := string(buf[off : off+klen])
-		off += klen
-		vlen := uint64(binary.LittleEndian.Uint32(buf[off : off+4]))
-		off += 4
-		if off+vlen > indexBytes {
-			return ""
-		}
-		val := string(buf[off : off+vlen])
-		off += vlen
-		if key == "arch" {
-			return val
-		}
-	}
-	return ""
+	return info.Arch
 }
 
 // paths discovers model weights, n-gram tables, tokenizers, configs, LoRA directories, and cache dirs across scanDirs.

@@ -48,7 +48,7 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
 
   const job = catalog?.job;
   const running = job?.state === 'downloading';
-  const phase = job?.phase === 'checking' ? 'Checking' : 'Downloading';
+  const phase = job?.phase === 'checking' ? 'Checking' : job?.phase === 'resolving' ? 'Resolving HF' : 'Downloading';
   const percent = running && job.total ? Math.floor(100 * job.bytes / job.total) : 0;
   const id = running ? job.id : selected || job?.id;
   const models = catalog?.models ?? [];
@@ -144,14 +144,31 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
     }
   }
 
+  const startCustom = async ({ repo, weights, url }) => {
+    if (busy) return;
+    revision.current++;
+    setBusy(true);
+    setError('');
+    try {
+      const next = await api('/api/downloads', { method: 'POST', body: { repo, weights, url } });
+      setCatalog(next);
+      if (next.job?.id) setSelected(next.job.id);
+    } catch (e) {
+      setError(e.message);
+      if (!visible.current) notify(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return {
-    open, show, close: () => setOpen(false), forProfile, select, submit, collection, setCollection,
+    open, show, close: () => setOpen(false), forProfile, select, submit, startCustom, collection, setCollection,
     catalog, model, matches, suggested, job, running, phase, percent, error, loadError, busy,
   };
 }
 
 export default function Downloads({ downloads, scanDirs, engine, pending, disabled, onEdit, onCreate, onStart }) {
-  const { open, show, close, select, submit, catalog, model, matches, job, running, phase, percent, error, loadError, busy } = downloads;
+  const { open, show, close, select, submit, startCustom, catalog, model, matches, job, running, phase, percent, error, loadError, busy } = downloads;
   const contentRef = useRef(null);
   const collectionButton = useRef(null);
   const [browsing, setBrowsing] = useState(false);
@@ -167,7 +184,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
   const stopped = engine?.status === 'stopped' || (engine?.status === 'failed' && engine.exit_code != null);
   const canStart = verified && stopped && engine.checker_ok !== false && !pending && !busy && !disabled && matches.length === 1 &&
     !startProblem && !profile.path_issues?.length;
-  const partial = model?.remaining_bytes < model?.size;
+  const partial = model?.size > 0 && model?.remaining_bytes < model?.size;
   const guidance = matches.length > 1 ? 'Several profiles use these files. Choose one in Models.'
     : !profile ? 'Create a profile to use these files.'
     : startProblem || (profile.path_issues?.length ? 'Check file access in Settings.'
@@ -185,6 +202,11 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
     if (id) select(id);
     setBrowsing(false);
     collectionButton.current?.focus();
+  }
+
+  function handleSelectCustom(req) {
+    setBrowsing(false);
+    startCustom(req);
   }
 
   return (
@@ -217,7 +239,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
             </Button>
           )}
           {browsing ? (
-            <CollectionBrowser models={models} onClose={closeCollection} initialURL={downloads.collection} remember={downloads.setCollection} />
+            <CollectionBrowser models={models} onClose={closeCollection} onSelectCustom={handleSelectCustom} initialURL={downloads.collection} remember={downloads.setCollection} />
           ) : model && (
             <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 2, pt: 1 }}>
               <TextField
@@ -231,7 +253,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               >
                 {models.map((m) => (
                   <MenuItem key={m.id} value={m.id} sx={{ whiteSpace: 'normal' }}>
-                    {m.name} · {m.installed ? 'Installed' : diskSpace(m.size)}
+                    {m.name} · {m.installed ? 'Installed' : m.size > 0 ? diskSpace(m.size) : 'live from HF'}
                     {shortOnSpace(m) && ' · Not enough disk space'}
                   </MenuItem>
                 ))}
@@ -242,7 +264,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                   <LinearProgress aria-label={phase} variant="determinate" value={percent} sx={{ my: 1 }} />
                   <Typography variant="body2">{size(job.bytes)} of {size(job.total)} · {percent}%</Typography>
                   <Typography variant="caption">
-                    {job.verify_only ? 'Checking local files against SHA-256. No files will change.'
+                    {job.verify_only ? 'Checking .faf compatibility and local files. No files will change.'
                       : 'You can close this window. Cancel keeps partial files for your next download.'}
                   </Typography>
                 </Box>
@@ -250,7 +272,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               {problem && (!running || error) && <Alert severity="error">{problem}</Alert>}
               {!running && model.installed && !problem && (
                 <Alert severity={verified ? 'success' : 'info'}>
-                  {verified ? 'SHA-256 verified.' : 'Files found. Verify SHA-256 locally before starting here.'}
+                  {verified ? (model.format ? `Compatible (${model.format}).` : 'Verified locally.') : 'Files found. Verify .faf compatibility locally before starting here.'}
                   {verified && profile && ` Profile: ${profile.name}.`}
                 </Alert>
               )}
@@ -258,7 +280,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               {!running && !model.installed && !model.blocked && (
                 <Box>
                   <Typography variant="subtitle2" color="text.primary">
-                    {diskSpace(model.remaining_bytes)} of disk space needed
+                    {model.size > 0 ? `${diskSpace(model.remaining_bytes)} of disk space needed` : 'File sizes resolved from Hugging Face on download'}
                     {model.available_bytes != null && ` · ${diskSpace(model.available_bytes, Math.floor)} available`}
                   </Typography>
                   {partial && (
@@ -268,7 +290,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               )}
               <Box>
                 <Typography variant="subtitle2" color="text.primary">Source on Hugging Face</Typography>
-                <Link href={`https://huggingface.co/${model.repo}/tree/${model.revision}`} target="_blank" rel="noreferrer">{model.repo}</Link>
+                <Link href={`https://huggingface.co/${model.repo}${model.revision ? `/tree/${model.revision}` : ''}`} target="_blank" rel="noreferrer">{model.repo}</Link>
               </Box>
               <Box>
                 <Typography variant="subtitle2" color="text.primary">Folder in faf</Typography>
@@ -281,7 +303,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                 {model.files.map((f) => (
                   <Box key={f.name} sx={{ display: 'flex', justifyContent: 'space-between', gap: 1 }}>
                     <Typography variant="caption" sx={{ fontFamily: mono, letterSpacing: 0 }}>{f.name}</Typography>
-                    <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>{size(f.size)}</Typography>
+                    <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>{f.size > 0 ? size(f.size) : 'HF live'}</Typography>
                   </Box>
                 ))}
                 {verified && (
@@ -325,7 +347,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                 : model.installed ? 'Verify files'
                 : partial ? 'Resume'
                 : last?.state === 'failed' ? 'Retry'
-                : `Download ${diskSpace(model.size)}`}
+                : model.size > 0 ? `Download ${diskSpace(model.size)}` : 'Download latest'}
             </Button>
           )}
         </DialogActions>
