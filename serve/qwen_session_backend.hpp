@@ -226,6 +226,7 @@ public:
     bool has_ablit() const override { return ablit_.has_value(); }
     bool ablit_enabled() const override { return session_ && session_->ablit_active(); }
     void set_ablit_enabled(bool enabled) override { if (session_) session_->set_ablit_enabled(enabled); }
+    void set_ablit_per_request(bool on) { ablit_per_request_ = on; }
 
 private:
     LogitRows candidate_rows(int64_t rows, int64_t at = 0, int64_t n_valid = 0,
@@ -257,6 +258,7 @@ private:
     const int64_t n_seqs_, pool_capacity_;
     std::string draft_vocab_filter_;
     std::optional<AblitSpec> ablit_;
+    bool ablit_per_request_ = false;
     std::unique_ptr<Session> session_;
     std::vector<std::vector<Snapshot>> snapshots_;  // [seq][snapshot slot]
     Snapshot &snap(int seq, int slot);

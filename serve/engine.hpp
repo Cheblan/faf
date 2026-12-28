@@ -472,6 +472,7 @@ struct GenerationRequest {
     // content-derived pseudo ids (serve/vision_request.cpp). Empty = text prompt (prompt is used as is).
     std::vector<int32_t> cache_key;
     bool uncensor = false;
+    bool uncensor_cache_tag = false;
     int64_t max_tokens = 0;  // >= 1; prompt + max_tokens <= capacity (the API layer clamps)
     SamplingParams sampling;
     OutputParser::Config parser;  // parser.tools must outlive the request

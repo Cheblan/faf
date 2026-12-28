@@ -214,7 +214,8 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 | `text-end-guard` | `OnOff` | `on`, `off` | `on` | Prevents turn finalization in answer text when a message ends mid-heading, mid-code span/fence, on trailing punctuation (`,` `:` `(` `[` `{`), or on a written-out `<tool_call>` tag. See 2.9.1. |
 | `think-close-on-call` | `OnOff` | `on`, `off` | `on` | Automatically injects `</think>` before an opened `<tool_call>` if the model initiates a call inside reasoning. |
 | `literal-tags` | `AutoOnOff` | `auto`, `on`, `off` | `auto` | Treats tag strings as literal text unless immediately preceded by a newline (guards against hallucinated formatting tags). `auto` picks per model: `off` on `Qwen4-35B-A3B` (it natively emits `</think><tool_call>` without a leading newline), `on` on `Qwen 3.8 Flash Next`. |
-| `uncensor` | `OnOff` | `on`, `off` | `off` | Runtime refusal-direction projection (zero weight edits). Uses `uncensor-spec` (default: built-in preset embedded in `faf-server` for the loaded architecture). |
+| `uncensor` | `Text` | `off`, `on`, `request` | `off` | Runtime refusal-direction projection (zero weight edits): `off`, `on` (always active), or `request` (per-request via `uncensor-model-id` with isolated KV/prompt-cache keys). Uses `uncensor-spec`. |
+| `uncensor-model-id` | `Text` | `auto`, or model ID | `auto` | Model ID advertised and matched for uncensored requests when `uncensor = request` (`auto` resolves to `<model-id>-ablit`). |
 | `uncensor-spec` | `Text` | `builtin`, or valid file path | `builtin` | Path to `uncensor_spec.json`, or `builtin` to load the embedded preset (`qwen-uncensor-think`, `qwen4-35b-a3b-uncensor`, or `mistral5-nano-uncensor`) directly from the binary with no filesystem lookup. Setting an explicit path while `uncensor = off` fails startup. |
 
 #### 2.9.1 `text-end-guard` Details

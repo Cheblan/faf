@@ -25,6 +25,7 @@ public:
     bool has_ablit() const override { return ablit_.has_value(); }
     bool ablit_enabled() const override { return session_ && session_->ablit_active(); }
     void set_ablit_enabled(bool enabled) override { if (session_) session_->set_ablit_enabled(enabled); }
+    void set_ablit_per_request(bool on) { ablit_per_request_ = on; }
     void set_precision(kernels::AttnPrecision attn) { session_->set_precision(attn); }
     uint64_t state_bytes_at(int64_t n) const { return static_cast<uint64_t>(session_->state_bytes(n, 0)); }
 
@@ -172,6 +173,7 @@ private:
     std::string draft_vocab_filter_;
     std::unique_ptr<Mistral5Session> session_;
     std::optional<AblitSpec> ablit_;
+    bool ablit_per_request_ = false;
     std::vector<std::vector<Mistral5Snapshot>> snapshots_;
     std::vector<std::vector<bool>> snap_valid_;
 };

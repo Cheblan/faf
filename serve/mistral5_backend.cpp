@@ -662,7 +662,7 @@ std::string Mistral5Backend::state_fingerprint() const {
                                 session_->kv_q8() ? "kv-q8" : "kv-bf16",
                                 static_cast<long long>(model_.dims().n_blocks), mtp_ ? " mtp" : "",
                                 model_.has_vision() ? " vis" : "", prec.c_str(),
-                                ablit_ ? " uncensor" : "");
+                                ablit_ ? (ablit_per_request_ ? " uncensor-req" : " uncensor") : "");
     FAF_CHECK(n > 0 && n < static_cast<int>(sizeof buf), "Mistral5Backend::state_fingerprint overflow");
     std::string out(buf);
     if (ablit_) {

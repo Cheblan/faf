@@ -845,6 +845,7 @@ void HttpServer::routes() {
                                   (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
                                    cr.model == cfg_.uncensor_model_id);
         gen.uncensor = req_uncensor;
+        gen.uncensor_cache_tag = (cfg_.uncensor_mode == UncensorMode::Request && req_uncensor);
         const std::string reply_model =
             (cfg_.uncensor_mode == UncensorMode::Request && req_uncensor) ? cfg_.uncensor_model_id : cfg_.model_id;
         const ResponseMeta meta{random_id("chatcmpl-"), reply_model, unix_now(),
@@ -1028,9 +1029,11 @@ void HttpServer::routes() {
             return send_anthropic_error(res, 500, e.what());
         }
         fill_chat_generation(req, id, p);
-        p.gen.uncensor = (cfg_.uncensor_mode == UncensorMode::On) ||
-                         (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
-                          p.cr.model == cfg_.uncensor_model_id);
+        const bool msg_uncensor = (cfg_.uncensor_mode == UncensorMode::On) ||
+                                  (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
+                                   p.cr.model == cfg_.uncensor_model_id);
+        p.gen.uncensor = msg_uncensor;
+        p.gen.uncensor_cache_tag = (cfg_.uncensor_mode == UncensorMode::Request && msg_uncensor);
         p.gen.sampling.seed = p.cr.seeded ? p.cr.sampling.seed : std::random_device{}();  // as the chat route's choice 0
         const auto prompt_tokens = (int64_t)p.gen.prompt.size();
         auto sink = std::make_shared<QueueSink>();
@@ -1139,9 +1142,11 @@ void HttpServer::routes() {
         }
         ResponsesRequest &rr = p.rr;
         GenerationRequest &gen = p.gen;
-        gen.uncensor = (cfg_.uncensor_mode == UncensorMode::On) ||
-                       (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
-                        rr.model == cfg_.uncensor_model_id);
+        const bool resp_uncensor = (cfg_.uncensor_mode == UncensorMode::On) ||
+                                   (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
+                                    rr.model == cfg_.uncensor_model_id);
+        gen.uncensor = resp_uncensor;
+        gen.uncensor_cache_tag = (cfg_.uncensor_mode == UncensorMode::Request && resp_uncensor);
         std::vector<StoredImage> &session_images = p.session_images;
         std::vector<int32_t> &prompt_ids = p.prompt_ids;
         auto tools = p.tools;
@@ -1719,6 +1724,7 @@ void HttpServer::routes() {
                                   (cfg_.uncensor_mode == UncensorMode::Request && !cfg_.uncensor_model_id.empty() &&
                                    cr.model == cfg_.uncensor_model_id);
         base_gen.uncensor = req_uncensor;
+        base_gen.uncensor_cache_tag = (cfg_.uncensor_mode == UncensorMode::Request && req_uncensor);
         const std::string reply_model =
             (cfg_.uncensor_mode == UncensorMode::Request && req_uncensor) ? cfg_.uncensor_model_id : cfg_.model_id;
         const ResponseMeta meta{random_id("cmpl-"), reply_model, unix_now(), "",

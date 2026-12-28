@@ -828,7 +828,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     backend.set_draft_vocab_filter(filter_spec.canonical);
     if (ablit_spec) {
         backend.set_ablit(*ablit_spec);
-        if (uncensor_mode == UncensorMode::Request) backend.set_ablit_enabled(false);
+        if (uncensor_mode == UncensorMode::Request) { backend.set_ablit_per_request(true); backend.set_ablit_enabled(false); }
         slog(LogLevel::Debug, "startup: uncensor %s (%s, hidden=%lld, layers=%zu)",
              uncensor_mode == UncensorMode::Request ? "request" : "on", uncensor_spec_path.c_str(),
              (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
@@ -1314,7 +1314,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     backend.set_draft_vocab_filter(filter_spec.canonical);
     if (ablit_spec) {
         backend.set_ablit(*ablit_spec);
-        if (uncensor_mode == UncensorMode::Request) backend.set_ablit_enabled(false);
+        if (uncensor_mode == UncensorMode::Request) { backend.set_ablit_per_request(true); backend.set_ablit_enabled(false); }
         slog(LogLevel::Debug, "startup: uncensor %s (%s, hidden=%lld, layers=%zu)",
              uncensor_mode == UncensorMode::Request ? "request" : "on", uncensor_spec_path.c_str(),
              (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
