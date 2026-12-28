@@ -217,7 +217,7 @@ public:
     TokenLogprob compute_logprob(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k) const;
     // Run the same checks for a token whose score the parser cannot expose.
     void check_logprob(const LogitRows &l, int64_t r, int32_t chosen_id) {
-        checked_logprob_row(l, r, chosen_id, pen_buf_);
+        (void)compute_logprob_impl(l, r, chosen_id, 0, pen_buf_, true);
     }
 
 private:
@@ -228,10 +228,8 @@ private:
     std::vector<float> pen_buf_;
     std::unordered_map<int32_t, int32_t> gen_counts_;
     std::deque<int32_t> pen_window_;
-    std::pair<const float *, float> checked_logprob_row(const LogitRows &l, int64_t r, int32_t chosen_id,
-                                                        std::vector<float> &scratch) const;
     TokenLogprob compute_logprob_impl(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k,
-                                     std::vector<float> &scratch) const;
+                                     std::vector<float> &scratch, bool check_only = false) const;
     const float *penalized_row(const float *logits, std::vector<float> &scratch) const;
     float apply_penalty(float logit, int32_t count) const;
     float penalize(int32_t id, float logit) const;

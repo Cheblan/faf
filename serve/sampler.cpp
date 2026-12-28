@@ -986,8 +986,8 @@ TokenLogprob Sampler::compute_logprob(const LogitRows &l, int64_t r, int32_t cho
     return compute_logprob_impl(l, r, chosen_id, top_k, scratch);
 }
 
-std::pair<const float *, float> Sampler::checked_logprob_row(const LogitRows &l, int64_t r, int32_t chosen_id,
-                                                             std::vector<float> &scratch) const {
+TokenLogprob Sampler::compute_logprob_impl(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k,
+                                         std::vector<float> &scratch, bool check_only) const {
     FAF_CHECK(l.cands == 0, "Sampler::compute_logprob: requires full logits row");
     FAF_CHECK(r >= 0 && r < l.rows, "Sampler::compute_logprob: row ", r, " of ", l.rows);
     FAF_CHECK(l.full.size() == (size_t)(l.rows * l.row), "Sampler::compute_logprob: ", l.full.size(),
@@ -1002,13 +1002,8 @@ std::pair<const float *, float> Sampler::checked_logprob_row(const LogitRows &l,
     FAF_CHECK(!t.nan, "Sampler::compute_logprob: NaN logit(s) in row ", r);
     const float max_v = t.best_v;
     FAF_CHECK(std::isfinite(max_v), "Sampler::compute_logprob: non-finite max logit ", max_v);
-    return {logits, max_v};
-}
+    if (check_only) return {};
 
-TokenLogprob Sampler::compute_logprob_impl(const LogitRows &l, int64_t r, int32_t chosen_id, int top_k,
-                                         std::vector<float> &scratch) const {
-    const auto [logits, max_v] = checked_logprob_row(l, r, chosen_id, scratch);
-    const int64_t n = n_valid_;
     double sum_exp = 0.0;
     for (int64_t i = 0; i < n; ++i) {
         const float v = logits[i];
