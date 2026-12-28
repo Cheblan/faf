@@ -1011,6 +1011,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         (model.has_lm_head_2s() ? "+lm2s_r1024_m3072" : "") +
         (use_uncensor ? "+uncensor" : "") +
+        ([] { const char *v = std::getenv("FAF_Q6_DENSE_KS1"); return !(v && v[0] == '0' && !v[1]); }()
+             ? "+q6_dense_ks1"
+             : "") +
         lm_head_lora_key +
         "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
 

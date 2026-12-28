@@ -4,12 +4,14 @@
 #include "formats/q6.hpp"
 #include "kernels/linear_q6.hpp"
 #include "kernels/linear_wmma.hpp"
+#include "runtime/device_buffer.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <vector>
 #include <iostream>
 #include <iomanip>
@@ -232,7 +234,52 @@ void test_q6_wmma_shape(int64_t M, int64_t N, int64_t K, int64_t G) {
     FAF_HIP_CHECK(hipFree(d_y));
 }
 
-int main() {
+// Run FAF_Q6_DENSE_KS1=1 test_linear_q6 --panel16 to exercise the full-tile decode path.
+void test_q6_panel16(int K) {
+    constexpr int N = 16, G = 64;
+    std::mt19937 rng(17329);
+    std::vector<uint8_t> q(N * K * 3 / 4);
+    std::vector<uint16_t> scale(N * K / G), minv(scale.size()), x(9 * K);
+    for (auto &v : q) v = uint8_t(rng());
+    for (auto &v : scale) v = 0x3980 + rng() % 256;
+    for (auto &v : minv) v = 0xbd80 + rng() % 256;
+    for (int i = 0; i < 9 * K; ++i)
+        if (i < K || i >= 3 * K) x[i] = 0x3c00 + (rng() & 0x83ff);
+
+    // Unit weights at output 0 for the active chunks of rows 1 and 2. XOR 16 adds the large
+    // opposite terms first in row 1. In row 2 it rounds away the unit before cancellation.
+    scale[0] = scale[8 * N] = 0;
+    minv[0] = minv[8 * N] = f32_to_bf16_bits(1.f);
+    x[K + 31] = x[2 * K + 31] = f32_to_bf16_bits(0x1p26f);
+    x[K + 32 + 31] = x[2 * K + 16 * 32 + 31] = f32_to_bf16_bits(1.f);
+    x[K + 16 * 32 + 31] = x[2 * K + 32 + 31] = f32_to_bf16_bits(-0x1p26f);
+
+    auto dq = DeviceBuffer<uint8_t>::from_host(q, "q");
+    auto ds = DeviceBuffer<uint16_t>::from_host(scale, "scale");
+    auto dm = DeviceBuffer<uint16_t>::from_host(minv, "min");
+    auto dx = DeviceBuffer<uint16_t>::from_host(x, "x");
+    Q6DeviceView w{dq.get(), ds.get(), dm.get(), N, K, G, WeightLayout::Panel16};
+    for (int M : {1, 4, 9}) {
+        DeviceBuffer<uint16_t> dy(M * N, "y");
+        DeviceBuffer<float> ref(M * N, "reference");
+        linear_q6(dx.get(), w, dy.get(), M, Act::BF16, nullptr);
+        // FP32 output always takes the generic kernel and exposes its unrounded accumulators.
+        linear_q6(dx.get(), w, ref.get(), M, Act::BF16, Act::F32, nullptr);
+        const auto y = dy.to_host();
+        const auto expected = ref.to_host();
+        for (int i = 0; i < M * N; ++i)
+            FAF_CHECK(std::isfinite(expected[i]) && y[i] == f32_to_bf16_bits(expected[i]),
+                      "Panel16 mismatch at M=", M, " K=", K, " index=", i);
+        if (M >= 3)
+            FAF_CHECK(y[N] == f32_to_bf16_bits(1.f) && y[2 * N] == 0, "Panel16 reduction order changed at K=", K);
+    }
+    std::cout << "PASSED linear_q6 Panel16 K=" << K << " M=1,4,9\n";
+}
+
+int main(int argc, char **argv) {
+    FAF_CHECK(argc == 1 || (argc == 2 && std::strcmp(argv[1], "--panel16") == 0), "usage: test_linear_q6 [--panel16]");
+    for (int K : {2048, 4096}) test_q6_panel16(K);
+    if (argc == 2) return 0;
     std::cout << "=================================================================\n";
     std::cout << "   TEST LINEAR_Q6: ACCURACY AND BOUNDS VERIFICATION ON GPU       \n";
     std::cout << "=================================================================\n";

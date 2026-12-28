@@ -10,6 +10,7 @@
 #include "kernels/types.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace faf::kernels {
@@ -224,23 +225,28 @@ template <> struct QuantTraits<8> {
     }
 };
 
-template <int Bits, typename TX, typename TY, int G, int MR, bool P16 = false, bool StreamMall = false>
+template <int Bits, typename TX, typename TY, int G, int MR, bool P16 = false, bool StreamMall = false,
+          bool FullTileKS1 = false>
 __global__ void __launch_bounds__(kDenseQThreads)
     linear_q_dense_kernel(const TX *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv, TY *y, int64_t M,
-                          int64_t N, int64_t K, int KS) {
+                          int64_t N, int64_t K, int split_k) {
     using Traits = QuantTraits<Bits>;
+    const int KS = FullTileKS1 ? 1 : split_k;
     constexpr int kChunk = Traits::kChunk;
     __shared__ float part[kDenseQThreads / 32][MR];
     const int lane = threadIdx.x % warpSize;
     const int wave = faf_uniform_i32(threadIdx.x / warpSize);
     const int64_t n = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
     const int ks = wave % KS;
-    const int64_t m0 = (int64_t)blockIdx.y * MR;
-    const int rows = (int)((M - m0) < MR ? (M - m0) : MR);
+    const int64_t m0 = FullTileKS1 ? 0 : (int64_t)blockIdx.y * MR;
+    const int rows = FullTileKS1 ? MR : (int)((M - m0) < MR ? (M - m0) : MR);
     float acc[MR] = {};
-    if (n < N) {
-        const int64_t stride = (int64_t)KS * warpSize * kChunk;
-        for (int64_t k = ((int64_t)ks * warpSize + lane) * kChunk; k < K; k += stride) {
+    if (FullTileKS1 || n < N) {
+        // The small full tiles cover K <= 4096. Narrow only their loop counter.
+        constexpr bool small_tile = FullTileKS1 && MR <= 4;
+        using Index = std::conditional_t<small_tile, int, int64_t>;
+        const Index stride = Index(KS) * warpSize * kChunk;
+        for (Index k = (Index(ks) * warpSize + lane) * kChunk; k < Index(K); k += stride) {
             if constexpr (std::is_same_v<TX, uint16_t>) {
                 if constexpr (Traits::kTwoPhaseFma) {
                     static_assert(kChunk == 32, "two-phase FMA expects 32-code chunks");
@@ -251,7 +257,13 @@ __global__ void __launch_bounds__(kDenseQThreads)
                     const uint32_t words[4] = {lo.x, lo.y, lo.z, lo.w};
                     uint32_t cp[kChunk / 2];
 #pragma unroll
-                    for (int p = 0; p < kChunk / 2; ++p) cp[p] = Traits::code_pair(words, hb, p);
+                    for (int p = 0; p < kChunk / 2; ++p) {
+                        cp[p] = Traits::code_pair(words, hb, p);
+                        // Bound live unpack temporaries. No instruction or wave synchronization.
+                        if constexpr (small_tile) {
+                            if (p % 4 == 3) __builtin_amdgcn_sched_barrier(0);
+                        }
+                    }
 
                     if constexpr (MR <= 11) {
                         {
@@ -474,7 +486,7 @@ __global__ void __launch_bounds__(kDenseQThreads)
     for (int r = 0; r < MR; ++r)
         for (int off = warpSize / 2; off > 0; off >>= 1) acc[r] += __shfl_xor(acc[r], off);
     if (KS == 1) {
-        if (lane == 0 && n < N)
+        if (lane == 0 && (FullTileKS1 || n < N))
             for (int r = 0; r < rows; ++r) store(y, (m0 + r) * N + n, acc[r]);
         return;
     }
@@ -634,6 +646,19 @@ void linear_q_launch_mr(const char *fn, const TX *x, const DeviceView &w, TY *y,
     const int64_t rows_per_block = waves / KS;
     const dim3 grid((unsigned)((w.N + rows_per_block - 1) / rows_per_block), (unsigned)((M + MR - 1) / MR)),
         block(kDenseQThreads);
+    if constexpr (Bits == 6 && std::is_same_v<TX, uint16_t> && std::is_same_v<TY, uint16_t> && MR <= 9 && MR != 8) {
+        static const bool enabled = [] {
+            const char *v = std::getenv("FAF_Q6_DENSE_KS1");
+            return !(v && v[0] == '0' && !v[1]);
+        }();
+        // One full M tile, eight complete output rows per block and no split-K reduction.
+        if (enabled && KS == 1 && M == MR && waves == 8 && w.N % 16 == 0 && w.layout == WeightLayout::Panel16 &&
+            w.G == 64 && (w.K == 2048 || w.K == 4096)) {
+            linear_q_dense_kernel<6, TX, TY, 64, MR, true, false, true>
+                <<<grid, block, 0, stream>>>(x, w.q, w.scale, w.minv, y, M, w.N, w.K, KS);
+            return;
+        }
+    }
     // Stream single-pass Q8 matrices strictly larger than the 32 MiB MALL (e.g. lm_head) with DLC (4) so they never
     // evict hot activations/KV while preserving L2 reuse of scale/minv groups (0-ULP bit-identical).
     const bool stream_mall = (Bits == 8) && std::is_same_v<TX, uint16_t> &&
