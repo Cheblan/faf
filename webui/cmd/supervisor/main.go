@@ -239,9 +239,32 @@ func (s *supervisor) resolveConfig() (string, error) {
 	return "", fmt.Errorf("config not found (%s)", s.config)
 }
 
+// autostartEnabled reads autostart_on_boot from .webui.json beside the primary
+// profile config. Missing file, unreadable file, or invalid JSON defaults to false
+// so fresh installs keep the supervisor ready without loading weights.
+func (s *supervisor) autostartEnabled() bool {
+	if s.config == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(s.config), ".webui.json"))
+	if err != nil {
+		return false
+	}
+	var cfg struct {
+		AutostartOnBoot bool `json:"autostart_on_boot"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return false
+	}
+	return cfg.AutostartOnBoot
+}
+
 // A fresh install can have a profile before its weights arrive. Keep the
 // control socket available and leave explicit starts and overrides to faf-server.
 func (s *supervisor) checkAutostart() error {
+	if !s.autostartEnabled() {
+		return errors.New("autostart_on_boot is disabled in .webui.json")
+	}
 	cfg, err := s.resolveConfig()
 	if err != nil || len(s.extraArgs) != 0 {
 		return err
@@ -548,7 +571,7 @@ func main() {
 	fallback := flag.String("fallback-config", "", "optional fallback config path if --config is absent")
 	socket := flag.String("socket", "/run/faf/control.sock", "control UNIX socket path")
 	socketMode := flag.String("socket-mode", "0660", "octal permissions for control socket")
-	autostart := flag.Bool("autostart", true, "start the engine on boot if its config and weights are present")
+	autostart := flag.Bool("autostart", true, "allow starting the engine on boot when enabled in .webui.json (autostart_on_boot)")
 	stopTimeout := flag.Duration("stop-timeout", 90*time.Second, "SIGTERM grace period before SIGKILL")
 	logLines := flag.Int("log-lines", 4000, "retained log lines for /v1/logs")
 	flag.Parse()

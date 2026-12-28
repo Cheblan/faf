@@ -96,7 +96,8 @@ function NetworkDialog({ onClose, unsaved }) {
   const defaults = network && typedHost === network.default_listen_host && Number(port) === network.default_listen_port;
   const mapped = network && (window.location.protocol !== 'http:' || Number(window.location.port || 80) !== network.listen_port);
   const sharesPort = network && Number(port) === network.listen_port && (wild(typedHost) || wild(network.listen_host));
-  const cannotTest = busy || unchanged || Boolean(otherDeadline) || unsaved;
+  const locked = Boolean(network?.locked);
+  const cannotTest = locked || busy || unchanged || Boolean(otherDeadline) || unsaved;
 
   function edit(h, p) {
     setHost(h);
@@ -171,8 +172,13 @@ function NetworkDialog({ onClose, unsaved }) {
               Current address <Box component="span" sx={{ fontFamily: mono }}>{address(network.listen_host, network.listen_port)}</Box>
               <br />These settings only affect the control panel.
             </Typography>
-            {network.interfaces_unavailable && <Alert severity="info">Cannot list interfaces. Enter an IP address below.</Alert>}
-            <TextField select label="Network interface" size="small" fullWidth disabled={busy}
+            {locked && (
+              <Alert severity="info" role="note">
+                Running inside a container — listen address, interface, and port are locked. Change the port mapping in Compose or container run flags instead.
+              </Alert>
+            )}
+            {network.interfaces_unavailable && !locked && <Alert severity="info">Cannot list interfaces. Enter an IP address below.</Alert>}
+            <TextField select label="Network interface" size="small" fullWidth disabled={locked || busy}
               sx={{ '& .MuiSelect-select': { whiteSpace: 'normal', overflowWrap: 'anywhere' } }}
               value={selected || wild(host) ? host : 'manual'}
               onChange={(event) => edit(event.target.value === 'manual' ? '' : event.target.value, port)}
@@ -187,22 +193,24 @@ function NetworkDialog({ onClose, unsaved }) {
               ))}
             </TextField>
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'minmax(0, 1fr) 112px' }, gap: 2 }}>
-              <TextField inputRef={addressInput} label="Listen address" size="small" value={host} disabled={busy}
+              <TextField inputRef={addressInput} label="Listen address" size="small" value={host} disabled={locked || busy}
                 onChange={(event) => edit(event.target.value, port)} autoComplete="off" />
-              <TextField inputRef={portInput} label="Listen port" size="small" value={port} disabled={busy}
+              <TextField inputRef={portInput} label="Listen port" size="small" value={port} disabled={locked || busy}
                 onChange={(event) => edit(host, event.target.value)} slotProps={{ htmlInput: { inputMode: 'numeric' } }} />
             </Box>
-            {local(typedHost) ? (
+            {!locked && (local(typedHost) ? (
               <Typography variant="body2" color="md.onSurfaceVariant">
                 Only the server itself can connect directly. From another device, use an SSH tunnel to the new port.
               </Typography>
             ) : (
               <Alert severity="warning" role="note">The panel has no password. Anyone with access can read API keys and control the engine. Use a trusted network.</Alert>
+            ))}
+            {!locked && (
+              <Typography variant="body2" color="md.onSurfaceVariant">
+                Test the new address and confirm there within 30 seconds. Otherwise faf keeps the current address.
+              </Typography>
             )}
-            <Typography variant="body2" color="md.onSurfaceVariant">
-              Test the new address and confirm there within 30 seconds. Otherwise faf keeps the current address.
-            </Typography>
-            {mapped && <Alert severity="info" role="note">Your browser uses a different port or a proxy. Set up forwarding for the new port before testing. In Compose, change the host port in the port mapping.</Alert>}
+            {!locked && mapped && <Alert severity="info" role="note">Your browser uses a different port or a proxy. Set up forwarding for the new port before testing. In Compose, change the host port in the port mapping.</Alert>}
           </Box>
         )}
         {trial && (
@@ -237,7 +245,7 @@ function NetworkDialog({ onClose, unsaved }) {
             <Button disabled={busy} onClick={() => cancel(false)}>Cancel test</Button>
           ) : (
             <>
-              <Button disabled={busy || defaults} onClick={() => {
+              <Button disabled={locked || busy || defaults} onClick={() => {
                 edit(network.default_listen_host, String(network.default_listen_port));
                 addressInput.current?.focus();
               }}>Use defaults</Button>

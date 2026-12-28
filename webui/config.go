@@ -16,10 +16,11 @@ import (
 const maxScanDirs = 16
 
 type webuiConfig struct {
-	SetupDone  bool     `json:"setup_done"`
-	ScanDirs   []string `json:"scan_dirs"`
-	ListenHost string   `json:"listen_host,omitempty"`
-	ListenPort int      `json:"listen_port,omitempty"`
+	SetupDone       bool     `json:"setup_done"`
+	ScanDirs        []string `json:"scan_dirs"`
+	ListenHost      string   `json:"listen_host,omitempty"`
+	ListenPort      int      `json:"listen_port,omitempty"`
+	AutostartOnBoot bool     `json:"autostart_on_boot"`
 }
 
 type scanDirInfo struct {
@@ -41,6 +42,7 @@ type webuiConfigResponse struct {
 	DefaultHost      string        `json:"default_listen_host"`
 	DefaultPort      int           `json:"default_listen_port"`
 	RestartRequired  bool          `json:"restart_required"`
+	AutostartOnBoot  bool          `json:"autostart_on_boot"`
 	Runtime          string        `json:"runtime"`
 	Target           string        `json:"target"`
 	ProfilesDir      string        `json:"profiles_dir"`
@@ -205,6 +207,7 @@ func (a *app) webuiConfigResponse() webuiConfigResponse {
 		DefaultHost:      a.defaultListenHost,
 		DefaultPort:      a.defaultListenPort,
 		RestartRequired:  restart,
+		AutostartOnBoot:  cfg.AutostartOnBoot,
 		Runtime:          a.rt.kind(),
 		Target:           a.rt.target(),
 		ProfilesDir:      a.dir,
@@ -219,7 +222,7 @@ func (a *app) writeWebuiConfigLocked(cfg webuiConfig) error {
 	return atomicWrite(a.webuiConfigPath(), append(data, '\n'), 0o644)
 }
 
-func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *string, listenPort *int) (webuiConfigResponse, error) {
+func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *string, listenPort *int, autostartOnBoot *bool) (webuiConfigResponse, error) {
 	// Older browser tabs must not bypass confirmation by writing restart-only overrides.
 	if listenHost != nil || listenPort != nil {
 		return webuiConfigResponse{}, fail(400, "reload the panel and use Settings → Web UI network to test a new address")
@@ -239,6 +242,9 @@ func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *s
 		}
 		if setupDone != nil {
 			cfg.SetupDone = *setupDone
+		}
+		if autostartOnBoot != nil {
+			cfg.AutostartOnBoot = *autostartOnBoot
 		}
 		err = a.writeWebuiConfigLocked(cfg)
 	}

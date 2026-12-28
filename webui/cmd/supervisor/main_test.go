@@ -31,6 +31,27 @@ func TestAutostartBeforeDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newSupervisor("unused", filepath.Join(dir, ".active.conf"), cfg, nil, time.Second, 1)
+	// Default (missing .webui.json): autostart disabled so weights are never touched on fresh install.
+	if err := s.checkAutostart(); err == nil || !strings.Contains(err.Error(), "autostart_on_boot is disabled") {
+		t.Fatalf("expected autostart disabled by default, got %v", err)
+	}
+	// Explicit false stays disabled even when weights exist.
+	if err := os.WriteFile(weights, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".webui.json"), []byte(`{"autostart_on_boot":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkAutostart(); err == nil || !strings.Contains(err.Error(), "autostart_on_boot is disabled") {
+		t.Fatalf("expected autostart disabled when false, got %v", err)
+	}
+	// When enabled in .webui.json, missing weights still defers startup.
+	if err := os.Remove(weights); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".webui.json"), []byte(`{"autostart_on_boot":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.checkAutostart(); !os.IsNotExist(err) || !strings.Contains(err.Error(), weights) {
 		t.Fatalf("expected to defer missing weights, got %v", err)
 	}

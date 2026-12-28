@@ -269,7 +269,7 @@ func TestDownloadResumeAndPublish(t *testing.T) {
 			ContentLength: int64(len(rest)), Body: io.NopCloser(bytes.NewReader(rest))}, nil
 	})
 	other := []string{t.TempDir()}
-	_, err := a.saveWebuiConfig(nil, &other, nil, nil)
+	_, err := a.saveWebuiConfig(nil, &other, nil, nil, nil)
 	must(t, err)
 	must(t, os.WriteFile(part, weights[:split], 0o644))
 	doDownloadReq(t, a, "", `{"id":"../test"}`, 400)
@@ -288,7 +288,7 @@ func TestDownloadResumeAndPublish(t *testing.T) {
 		t.Fatal("download followed editable scan roots")
 	}
 	roots := a.defaultScanDirs()
-	_, err = a.saveWebuiConfig(nil, &roots, nil, nil)
+	_, err = a.saveWebuiConfig(nil, &roots, nil, nil, nil)
 	must(t, err)
 	if !slices.Equal(a.paths()["weights"].([]string), []string{p}) {
 		t.Fatal("download not discovered")

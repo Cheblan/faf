@@ -176,15 +176,16 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, a.webuiConfigResponse(), nil
 	case r.Method == http.MethodPut && path == "/api/webui/config":
 		var body struct {
-			SetupDone  *bool     `json:"setup_done"`
-			ScanDirs   *[]string `json:"scan_dirs"`
-			ListenHost *string   `json:"listen_host"`
-			ListenPort *int      `json:"listen_port"`
+			SetupDone       *bool     `json:"setup_done"`
+			ScanDirs        *[]string `json:"scan_dirs"`
+			ListenHost      *string   `json:"listen_host"`
+			ListenPort      *int      `json:"listen_port"`
+			AutostartOnBoot *bool     `json:"autostart_on_boot"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			return 0, nil, err
 		}
-		res, err := a.saveWebuiConfig(body.SetupDone, body.ScanDirs, body.ListenHost, body.ListenPort)
+		res, err := a.saveWebuiConfig(body.SetupDone, body.ScanDirs, body.ListenHost, body.ListenPort, body.AutostartOnBoot)
 		return http.StatusOK, res, err
 	case get && path == "/api/metrics":
 		return http.StatusOK, a.metrics(), nil

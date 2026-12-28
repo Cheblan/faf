@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"syscall"
 	"time"
@@ -124,7 +125,23 @@ func (s *panelServer) bind(host string, port int) (*http.Server, error) {
 	return srv, nil
 }
 
+// isContainerized detects when the Web UI process itself runs inside a container
+// (Podman/Docker) or has FAF_LOCK_NETWORK=1 set. Checking runtime markers avoids
+// locking a host-run Web UI that merely manages a containerized engine.
+func isContainerized() bool {
+	if os.Getenv("FAF_LOCK_NETWORK") == "1" {
+		return true
+	}
+	for _, marker := range []string{"/run/.containerenv", "/.dockerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *panelServer) api(r *http.Request, path string) (int, any, error) {
+	locked := isContainerized()
 	switch {
 	case (r.Method == http.MethodGet || r.Method == http.MethodHead) && path == "/api/webui/network":
 		addresses, err := interfaceAddresses()
@@ -138,9 +155,12 @@ func (s *panelServer) api(r *http.Request, path string) (int, any, error) {
 			"listen_host": s.a.listenHost, "listen_port": s.a.listenPort,
 			"default_listen_host": s.a.defaultListenHost, "default_listen_port": s.a.defaultListenPort,
 			"interfaces": addresses, "interfaces_unavailable": err != nil, "testing": s.trial != nil,
-			"remaining_ms": remaining,
+			"remaining_ms": remaining, "locked": locked,
 		}, nil
 	case r.Method == http.MethodPost && path == "/api/webui/network/preview":
+		if locked {
+			return 0, nil, fail(http.StatusForbidden, "listen address and port are locked inside a container. Change the port mapping in Compose or container run flags instead")
+		}
 		var req listenRequest
 		if err := readJSON(r, &req); err != nil {
 			return 0, nil, err
