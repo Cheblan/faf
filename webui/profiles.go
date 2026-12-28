@@ -42,6 +42,7 @@ type app struct {
 	history                                                 history // sampled metrics (history.go)
 
 	downloads downloadManager
+	updates   updateChecker
 	profileMu sync.Mutex // serializes profile writes
 	configMu  sync.Mutex // guards .webui.json and listener changes
 	network   *panelServer

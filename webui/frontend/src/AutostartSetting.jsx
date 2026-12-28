@@ -48,10 +48,9 @@ export default function AutostartSetting() {
   return (
     <Tooltip title="When enabled, faf-supervisor automatically loads the last active profile when it starts or restarts (if its weights file exists). Off by default.">
       <FormControlLabel
-        sx={{ ml: 0, mr: 0.5 }}
+        sx={{ m: 0, gap: 1 }}
         control={
           <Switch
-            size="small"
             checked={enabled}
             disabled={!loaded || busy}
             onChange={toggle}

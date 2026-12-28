@@ -168,6 +168,10 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 			return 0, nil, err
 		}
 		return http.StatusAccepted, a.downloadStatus(), nil
+	case get && path == "/api/update":
+		return http.StatusOK, a.updateStatus(r.Context(), false), nil
+	case r.Method == http.MethodPost && path == "/api/update/check":
+		return http.StatusOK, a.updateStatus(r.Context(), true), nil
 	case get && path == "/api/templates":
 		return http.StatusOK, a.templates(), nil
 	case strings.HasPrefix(path, "/api/webui/network") && a.network != nil:
@@ -181,11 +185,12 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 			ListenHost      *string   `json:"listen_host"`
 			ListenPort      *int      `json:"listen_port"`
 			AutostartOnBoot *bool     `json:"autostart_on_boot"`
+			CheckUpdates    *bool     `json:"check_updates"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			return 0, nil, err
 		}
-		res, err := a.saveWebuiConfig(body.SetupDone, body.ScanDirs, body.ListenHost, body.ListenPort, body.AutostartOnBoot)
+		res, err := a.saveWebuiConfig(body.SetupDone, body.ScanDirs, body.ListenHost, body.ListenPort, body.AutostartOnBoot, body.CheckUpdates)
 		return http.StatusOK, res, err
 	case get && path == "/api/metrics":
 		return http.StatusOK, a.metrics(), nil
