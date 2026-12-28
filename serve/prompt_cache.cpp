@@ -219,6 +219,29 @@ uint64_t proc_mem_available() {
     return (uint64_t)kib << 10;
 }
 
+void PromptCache::probe_dir_writable(const std::string &dir) {
+    FAF_CHECK(!dir.empty(), "PromptCache: empty directory");
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        FAF_CHECK(false, "prompt-cache-dir '", dir, "' not writable (", ec.message(),
+                  "): mount it read-write (podman/docker: -v host:/models:rw or a separate rw volume with "
+                  "--prompt-cache-dir), or set prompt-cache = ram / off");
+    }
+    // Probe writability and O_DIRECT support at startup so read-only /models mounts fail fast instead of
+    // silently leaving the disk tier dead on the background writer thread.
+    const std::string probe = dir + "/.faf-probe." + std::to_string((long long)::getpid());
+    const int pfd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0644);
+    if (pfd < 0) {
+        const int err = errno;
+        FAF_CHECK(false, "prompt-cache-dir '", dir, "' not writable (", std::strerror(err),
+                  "): mount it read-write (podman/docker: -v host:/models:rw or a separate rw volume with "
+                  "--prompt-cache-dir), or set prompt-cache = ram / off");
+    }
+    ::close(pfd);
+    fs::remove(probe, ec);
+}
+
 PromptCache::PromptCache(std::string dir, uint64_t max_bytes, std::string fingerprint)
     : PromptCache(std::move(dir), max_bytes, std::move(fingerprint), Options{}) {}
 
@@ -253,20 +276,8 @@ PromptCache::PromptCache(std::string dir, uint64_t max_bytes, std::string finger
     if (opt_.disk) {
         subdir_name_ = cache_subdir_name(fingerprint_);
         cache_dir_ = dir_ + "/" + subdir_name_;
-        fs::create_directories(dir_);
-        // Probe writability and O_DIRECT support at startup so read-only /models mounts fail fast instead of
-        // silently leaving the disk tier dead on the background writer thread.
-        const std::string probe = dir_ + "/.faf-probe." + std::to_string((long long)::getpid());
-        const int pfd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0644);
-        if (pfd < 0) {
-            const int err = errno;
-            FAF_CHECK(false, "prompt-cache-dir '", dir_, "' not writable (", std::strerror(err),
-                        "): mount it read-write (podman/docker: -v host:/models:rw or a separate rw volume with "
-                        "--prompt-cache-dir), or set prompt-cache = ram / off");
-        }
-        ::close(pfd);
+        probe_dir_writable(dir_);
         std::error_code ec;
-        fs::remove(probe, ec);
         fs::create_directories(cache_dir_);
         (void)disk_free();
         // Own subdirectory index: every entry's header and tokens. Anything that doesn't check out goes.

@@ -273,6 +273,49 @@ std::vector<float> parse_mtp_verify_latencies(const std::string &v_lat_cfg) {
     return grid;
 }
 
+struct MtpCalibPaths {
+    std::string primary_write;
+    std::string fallback_write;
+    std::vector<std::string> read_candidates;
+};
+
+MtpCalibPaths resolve_mtp_calib_paths(const ServerSettings &settings, const std::string &weights) {
+    MtpCalibPaths out;
+    const std::string cache_path = settings.text("mtp-calib-cache-file");
+    const bool explicit_cache_file = (!cache_path.empty() && cache_path != "off");
+    if (explicit_cache_file) {
+        out.primary_write = cache_path;
+        out.read_candidates.push_back(cache_path);
+    } else {
+        const std::string per_weights_name = weights_basename(weights) + ".mtp_calib_cache.json";
+        const std::string fb_dir = fallback_cache_dir();
+        out.primary_write = calibration_primary_path(weights, per_weights_name);
+        out.fallback_write = calibration_fallback_path(weights, per_weights_name, fb_dir);
+        out.read_candidates.push_back(out.primary_write);
+        // Legacy shared filename kept read-only so existing pre-calibrated caches still hit.
+        out.read_candidates.push_back(calibration_primary_path(weights, "mtp_calib_cache.json"));
+        if (!out.fallback_write.empty()) out.read_candidates.push_back(out.fallback_write);
+        if (!fb_dir.empty())
+            out.read_candidates.push_back(calibration_fallback_path(weights, "mtp_calib_cache.json", fb_dir));
+    }
+    return out;
+}
+
+// Fail fast BEFORE loading model weights if MTP calibration persistence is enabled and neither primary nor fallback
+// destination is writable (unless a candidate file with saved profiles already exists — exact fingerprint matching
+// requires loaded model metadata and runs in calibrate_mtp_profile()).
+void preflight_mtp_calib_writable(const ServerSettings &settings, const std::string &weights) {
+    if (!settings.on("mtp-calib") || !settings.on("mtp-calib-cache")) return;
+    const MtpCalibPaths paths = resolve_mtp_calib_paths(settings, weights);
+    std::string err;
+    if (probe_calibration_file_writable(paths.primary_write, err)) return;
+    if (!paths.fallback_write.empty() && probe_calibration_file_writable(paths.fallback_write, err)) return;
+    for (const std::string &cand : paths.read_candidates) {
+        if (has_any_cached_profile(cand)) return;
+    }
+    (void)select_writable_calibration_path(paths.primary_write, paths.fallback_write, "MTP calibration");
+}
+
 MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
                                      const Tokenizer &tok, const std::string &weights, int draft_head_bits,
                                      int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
@@ -293,25 +336,11 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
     const std::string fp = compute_weights_fingerprint(
         weights, cfg.model_id, draft_head_bits, calib_vocab_key, gdn_precision, &faf_h, &fsize, &fmtime,
         grouped_min_tokens);
-    std::string cache_path = settings.text("mtp-calib-cache-file");
-    const bool explicit_cache_file = (!cache_path.empty() && cache_path != "off");
-    std::string primary_cache_path, fallback_cache_path;
-    std::vector<std::string> cache_read_candidates;
-    if (explicit_cache_file) {
-        primary_cache_path = cache_path;
-        cache_read_candidates.push_back(cache_path);
-    } else {
-        const std::string per_weights_name = weights_basename(weights) + ".mtp_calib_cache.json";
-        const std::string fb_dir = fallback_cache_dir();
-        primary_cache_path = calibration_primary_path(weights, per_weights_name);
-        fallback_cache_path = calibration_fallback_path(weights, per_weights_name, fb_dir);
-        cache_read_candidates.push_back(primary_cache_path);
-        // Legacy shared filename kept read-only so existing pre-calibrated caches still hit.
-        cache_read_candidates.push_back(calibration_primary_path(weights, "mtp_calib_cache.json"));
-        if (!fallback_cache_path.empty()) cache_read_candidates.push_back(fallback_cache_path);
-        if (!fb_dir.empty())
-            cache_read_candidates.push_back(calibration_fallback_path(weights, "mtp_calib_cache.json", fb_dir));
-    }
+    const MtpCalibPaths calib_paths = resolve_mtp_calib_paths(settings, weights);
+    std::string cache_path = calib_paths.primary_write;
+    const std::string &primary_cache_path = calib_paths.primary_write;
+    const std::string &fallback_cache_path = calib_paths.fallback_write;
+    const std::vector<std::string> &cache_read_candidates = calib_paths.read_candidates;
     std::optional<MtpCalibratedProfile> cached_prof;
     if (settings.on("mtp-calib-cache")) {
         for (const std::string &cand : cache_read_candidates) {
@@ -691,7 +720,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
             return kExitLowMemory;
         }
     }
-    // Fail fast BEFORE loading 50-70 GiB weights / allocating KV if Act-PCA cache is missing or stale and unwritable.
+    // Fail fast BEFORE loading 50-70 GiB weights / allocating KV if any enabled disk cache is missing/unwritable.
+    if (use_prompt_cache && !prompt_cache_ram_only) PromptCache::probe_dir_writable(cache_dir);
+    if (use_mtp) preflight_mtp_calib_writable(settings, weights);
     constexpr int64_t kLmPcaRankEarly = 1024;
     if ((use_mtp && draft_head_2stage) || lm_head_2stage) {
         const ActPcaTemplate pca_tmpl =
@@ -1225,7 +1256,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const std::optional<AblitSpec> ablit_spec =
         load_startup_ablit_spec(settings, "mistral5-nano-uncensor", uncensor_spec_path);
 
-    // Fail fast BEFORE loading ~51 GiB weights / allocating KV if Act-PCA cache is missing or stale and unwritable.
+    // Fail fast BEFORE loading ~51 GiB weights / allocating KV if any enabled disk cache is missing/unwritable.
+    if (use_prompt_cache && !prompt_cache_ram_only) PromptCache::probe_dir_writable(cache_dir);
+    if (use_mtp) preflight_mtp_calib_writable(settings, weights);
     constexpr int64_t kLmPcaRankEarly = 1024;
     if ((use_mtp && draft_head_2stage) || lm_head_2stage) {
         preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, ActPcaTemplate::Mistral5),

@@ -89,6 +89,8 @@ std::string compute_weights_fingerprint(
     int grouped_min_tokens = 6
 );
 
+bool has_any_cached_profile(const std::string& cache_file);
+
 std::optional<MtpCalibratedProfile> load_cached_profile(
     const std::string& cache_file,
     const std::string& fingerprint

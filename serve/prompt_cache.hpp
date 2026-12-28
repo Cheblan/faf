@@ -298,6 +298,10 @@ public:
     const std::string &cache_dir() const { return cache_dir_; }
     const Options &options() const { return opt_; }
 
+    // Probes that `dir` exists (or can be created) and supports O_DIRECT writes; throws with an actionable error.
+    // Reused by server startup preflight so read-only /models mounts fail fast before loading model weights.
+    static void probe_dir_writable(const std::string &dir);
+
     // Queued eviction writes beyond max(this, 4 x the last saved state) are refused (Options::max_pending_bytes): 8 GiB
     // alone held two ~3.7 GB states, and switching two long conversations dropped an entry a run on "write queue full".
     static constexpr uint64_t kMaxPendingBytes = 8ull << 30;

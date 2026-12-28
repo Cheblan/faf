@@ -248,7 +248,7 @@ Used when a request omits `temperature`, `top_p`, or `top_k`. Explicit request f
 
 The repository ships three model-specific default configurations for **AMD Strix Halo (128 GB LPDDR5X-8533, 40 CUs RDNA 3.5)** (`deploy/faf-server.conf` remains available for generic `/models/` container mounts):
 
-### 3.1 `Qwen4-35B-A3B` (`deploy/faf-server.qwen4-35b-a3b.conf`)
+### 3.1 `Qwen4-35B-A3B` (`deploy/faf-server.thinkingcap-qwen4-35b-a3b.conf`)
 
 ```ini
 # ==============================================================================
@@ -339,7 +339,7 @@ vision = on
 vision-preprocess-limit = 2
 ```
 
-### 3.2 `Qwen 3.8 Flash Next` 125B (`deploy/faf-server.qwen3.8-flash-next.conf`)
+### 3.2 `Qwen 3.8 Flash Next` 125B (`deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf`)
 
 ```ini
 # ==============================================================================

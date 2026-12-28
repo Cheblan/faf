@@ -389,8 +389,15 @@ void test_readonly_dir_fails_fast() {
     } catch (const std::exception &ex) {
         threw = std::string(ex.what()).find("not writable") != std::string::npos;
     }
+    bool threw_child = false;
+    try {
+        PromptCache::probe_dir_writable(dir.path + "/nested/child");
+    } catch (const std::exception &ex) {
+        threw_child = std::string(ex.what()).find("not writable") != std::string::npos;
+    }
     ::chmod(dir.path.c_str(), 0755);
     FAF_CHECK(threw, "PromptCache ctor must throw with 'not writable' on read-only dir");
+    FAF_CHECK(threw_child, "PromptCache::probe_dir_writable must throw with 'not writable' on read-only parent");
     std::printf("  [PASS] test_readonly_dir_fails_fast\n");
 }
 

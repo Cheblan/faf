@@ -287,8 +287,8 @@ void test_literal_tags_auto() {
 
 #ifdef FAF_SOURCE_DIR
     FAF_CHECK(d.integer("chunk") == 8192, "default chunk must be 8192, got ", d.integer("chunk"));
-    for (const char *f : {"/deploy/faf-server.conf", "/deploy/faf-server.qwen3.8-flash-next.conf",
-                          "/deploy/faf-server.qwen4-35b-a3b.conf"}) {
+    for (const char *f : {"/deploy/faf-server.conf", "/deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf",
+                          "/deploy/faf-server.thinkingcap-qwen4-35b-a3b.conf"}) {
         ServerSettings dep(faf_server_options("/tmp/models"));
         dep.load_file(std::string(FAF_SOURCE_DIR) + f);
         FAF_CHECK(dep.setting("literal-tags").value == "auto", f, " must ship literal-tags = auto, has '",
