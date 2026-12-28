@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,6 +26,7 @@ type engineState struct {
 	Container string   `json:"container"`
 	Guidance  string   `json:"guidance,omitempty"`
 	CheckerOK bool     `json:"checker_ok"`
+	LocalURL  string   `json:"local_api_url,omitempty"`
 }
 
 type health struct {
@@ -105,12 +107,18 @@ func (a *app) snapshot() (engineState, json.RawMessage) {
 		if failedRun == c.StartedAt {
 			s.Detail = optional(failure)
 		}
-		if h := fetchHealth(a.engineAddress()); h != nil {
+		address := a.engineAddress()
+		if h := fetchHealth(address); h != nil {
 			raw = h.raw
 			if h.status == "error" {
 				s.Status, s.Detail = "failed", optional(h.error)
 			} else if h.code == http.StatusOK {
 				s.Status = "running"
+				// Only advertise loopback on the engine host. A Compose polling override can be private.
+				host, _, err := net.SplitHostPort(address)
+				if h.status == "ok" && a.engineHost == "" && err == nil && (host == "localhost" || net.ParseIP(host).IsLoopback()) {
+					s.LocalURL = "http://" + address + "/v1"
+				}
 			}
 		}
 		if s.Status != "failed" && profile != "" {

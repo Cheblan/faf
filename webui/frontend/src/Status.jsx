@@ -67,18 +67,16 @@ function Metrics({ samples, help, charts }) {
 
   return (
     <Box component="section" aria-labelledby="metrics-heading">
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, mb: 1 }}>
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr auto', md: '1fr auto minmax(0, 22rem)' }, alignItems: 'center', gap: 1.5, mb: 1 }}>
         <Typography id="metrics-heading" variant="h6" component="h3" sx={{ px: 0.5 }}>
           Metrics
         </Typography>
-        <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5, ml: 'auto' }}>
-          <FormControlLabel
-            control={<Switch checked={showBuckets} onChange={(e) => setShowBuckets(e.target.checked)} />}
-            label="Show buckets"
-            sx={{ m: 0, gap: 1, '& .MuiFormControlLabel-label': { fontSize: '0.875rem', color: 'md.onSurfaceVariant' } }}
-          />
-          <SearchField label="Filter metrics" value={filter} onChange={setFilter} sx={{ flex: '0 1 22rem' }} />
-        </Box>
+        <FormControlLabel
+          control={<Switch checked={showBuckets} onChange={(e) => setShowBuckets(e.target.checked)} />}
+          label="Show buckets"
+          sx={{ m: 0, gap: 1, '& .MuiFormControlLabel-label': { fontSize: '0.875rem', color: 'md.onSurfaceVariant' } }}
+        />
+        <SearchField label="Filter metrics" value={filter} onChange={setFilter} sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, minWidth: 0 }} />
       </Box>
       <Box sx={{ bgcolor: 'md.surfaceContainer', borderRadius: '16px', overflow: 'hidden' }}>
         <Table size="small" sx={{ tableLayout: 'fixed', '& tr:last-of-type td': { border: 0 }, '& td': { py: 0.25, overflowWrap: 'anywhere' } }}>
@@ -114,7 +112,7 @@ function Metrics({ samples, help, charts }) {
                       {help[m.name] && <Info label={`About ${m.name}`}>{help[m.name]}</Info>}
                     </Box>
                   </TableCell>
-                  <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', px: { xs: 0.5, sm: 2 } }}>
+                  <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums', px: { xs: 0.5, sm: 2 } }}>
                     {count(m.value)}
                   </TableCell>
                   <TableCell sx={{ px: { xs: 0.5, sm: 1 } }}>
@@ -175,7 +173,7 @@ export default function Status({ active, data, offline }) {
     ['Queued', count(health.queued)],
     ['Live tokens', count(health.live_tokens)],
     ['Context per slot', count(health.context_length)],
-    ['Idle for', health.busy ? '—' : duration(health.idle_seconds)],
+    ['Idle for', health.busy || health.idle_seconds == null ? '—' : duration(health.idle_seconds)],
     ['Vision', health.vision?.enabled ? 'On' : 'Off'],
     ['Backend', health.backend],
   ];
@@ -189,7 +187,7 @@ export default function Status({ active, data, offline }) {
       {health?.error && <Alert severity="error">{health.error}</Alert>}
       {health?.degraded && <Alert severity="warning">{health.degraded}</Alert>}
 
-      {!health && (
+      {!health && !offline && ['starting', 'running'].includes(data?.engine.status) && (
         <Typography role="status" sx={{ px: 0.5, color: 'md.onSurfaceVariant' }}>
           {data?.engine.status === 'starting' ? 'Waiting for the engine' : 'No live status'}
         </Typography>
@@ -199,10 +197,14 @@ export default function Status({ active, data, offline }) {
         <>
           <Box
             component="dl"
-            sx={{ display: 'flex', flexWrap: 'wrap', columnGap: 4, rowGap: 1, m: 0, px: 2.5, py: 1.5, borderRadius: '16px', bgcolor: 'md.surfaceContainer' }}
+            sx={{
+              display: 'grid',
+              gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(3, minmax(0, 1fr))', md: 'repeat(6, minmax(0, 1fr))' },
+              gap: 1, m: 0, px: 2, py: 1.5, borderRadius: '16px', bgcolor: 'md.surfaceContainer',
+            }}
           >
             {facts.map(([term, value]) => (
-              <Box key={term} sx={{ minWidth: 0, maxWidth: '100%', ...(term === 'Backend' && { flexBasis: '100%' }) }}>
+              <Box key={term} sx={{ gridColumn: term === 'Backend' ? '1 / -1' : 'auto' }}>
                 <Typography variant="caption" component="dt" sx={{ color: 'md.onSurfaceVariant' }}>
                   {term}
                 </Typography>
@@ -232,23 +234,23 @@ export default function Status({ active, data, offline }) {
                     <Box
                       sx={{
                         display: 'grid',
-                        gridTemplateColumns: { xs: '1fr auto', sm: '64px 120px minmax(0, 1fr) 200px' },
+                        gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '64px 160px minmax(0, 1fr) auto' },
                         alignItems: 'center',
                         columnGap: 2,
                         rowGap: 0.5,
-                        px: 2.5,
+                        px: 2,
                         py: 1,
                         fontVariantNumeric: 'tabular-nums',
                       }}
                     >
                       <Typography variant="subtitle2">Slot {i}</Typography>
-                      <Typography sx={{ textAlign: { xs: 'right', sm: 'left' }, fontWeight: slot.request ? 700 : 400 }}>
+                      <Typography sx={{ textAlign: { xs: 'right', md: 'left' }, fontWeight: slot.request ? 700 : 400, overflowWrap: 'anywhere' }}>
                         {slot.request ? `Request ${slot.request}` : 'Idle'}
                       </Typography>
-                      <Box sx={{ gridColumn: { xs: '1 / -1', sm: 'auto' } }}>
+                      <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' } }}>
                         <Meter fraction={fraction} label={`Slot ${i} context used`} />
                       </Box>
-                      <Typography sx={{ gridColumn: { xs: '1 / -1', sm: 'auto' }, textAlign: 'right' }}>
+                      <Typography sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, textAlign: 'right' }}>
                         {count(slot.live_tokens)} tokens, {Math.round(fraction * 100)}%
                       </Typography>
                     </Box>

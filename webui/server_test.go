@@ -457,6 +457,19 @@ func TestWithoutTheChecker(t *testing.T) {
 	}
 }
 
+func TestClientAddressUsesTheHealthyProcess(t *testing.T) {
+	e := newEnv(t, 0)
+	e.running("alpha")
+	url := "http://127.0.0.1:" + strconv.Itoa(e.port["alpha"]) + "/v1"
+	expect(t, e.engine(), map[string]any{"local_api_url": url})
+	e.set("alpha", map[string]any{"port": strconv.Itoa(e.port["beta"])}, 200)
+	expect(t, e.engine(), map[string]any{"stale": true, "local_api_url": url})
+	e.app.engineHost = "127.0.0.1"
+	if _, ok := e.engine()["local_api_url"]; ok {
+		t.Fatal("a polling override is not a client URL")
+	}
+}
+
 func TestStartRestartSwitchStop(t *testing.T) {
 	e := newEnv(t, 400*time.Millisecond)
 	e.act("start", "alpha", 202)

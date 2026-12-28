@@ -33,12 +33,22 @@ function findStartups(lines) {
   return found;
 }
 
+// Each poll returns the tail. Match the part of the cleared snapshot still in the window.
+function afterClear(lines, cleared) {
+  if (!lines || !cleared) return lines;
+  for (let n = Math.min(lines.length, cleared.length); n > 0; n--) {
+    if (lines[n - 1] !== cleared.at(-1)) continue;
+    const offset = cleared.length - n;
+    if (cleared.slice(offset).every((line, i) => line === lines[i])) return lines.slice(n);
+  }
+  return lines;
+}
+
 export default function Logs({ lines, error }) {
   const [filter, setFilter] = useState('');
   // Lines frozen at the moment of pausing; null while following the tail.
   const [paused, setPaused] = useState(null);
-  // Number of leading lines hidden after clicking Clear (new lines keep streaming in).
-  const [clearedCount, setClearedCount] = useState(0);
+  const [cleared, setCleared] = useState(null);
   const [pendingScroll, setPendingScroll] = useState(null);
   const [selectedStart, setSelectedStart] = useState(null);
   const box = useRef(null);
@@ -46,8 +56,7 @@ export default function Logs({ lines, error }) {
   const follow = paused === null;
 
   const baseSource = paused ?? lines;
-  const effectiveOffset = baseSource ? Math.min(clearedCount, baseSource.length) : 0;
-  const visibleSource = baseSource ? baseSource.slice(effectiveOffset) : baseSource;
+  const visibleSource = useMemo(() => afterClear(baseSource, cleared), [baseSource, cleared]);
   const startups = useMemo(() => findStartups(visibleSource), [visibleSource]);
   const startupSet = useMemo(() => new Set(startups.map((s) => s.index)), [startups]);
   const needle = filter.trim().toLowerCase();
@@ -78,7 +87,7 @@ export default function Logs({ lines, error }) {
     const observer = new ResizeObserver(toTail);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [follow, lines, filter, clearedCount, pendingScroll]);
+  }, [follow, lines, filter, cleared, pendingScroll]);
 
   // Scrolling up pauses; returning to the bottom resumes.
   function onScroll() {
@@ -100,13 +109,12 @@ export default function Logs({ lines, error }) {
   }
 
   function clearView() {
-    const current = paused ?? lines ?? [];
     setSelectedStart(null);
-    setClearedCount(current.length);
+    setCleared(baseSource);
   }
 
   function restoreView() {
-    setClearedCount(0);
+    setCleared(null);
   }
 
   return (
@@ -114,21 +122,36 @@ export default function Logs({ lines, error }) {
       <Typography id="logs-heading" component="h2" sx={srOnly}>
         Logs
       </Typography>
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', columnGap: 1.5, rowGap: 1, mb: 1.5 }}>
-        <SearchField label="Filter lines" value={filter} onChange={setFilter} sx={{ flex: '1 1 8rem', minWidth: 0 }} />
+      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: { xs: 1, sm: 1.5 }, rowGap: 1, mb: 1.5 }}>
+        <SearchField
+          label="Filter lines"
+          value={filter}
+          onChange={setFilter}
+          sx={{
+            flex: '1 1 8rem', minWidth: 0, pl: { xs: 1, sm: 2 },
+            '& > svg': { mr: { xs: 0.5, sm: 1.5 }, fontSize: { xs: 18, sm: 24 } },
+          }}
+        />
         {startups.length > 0 && (
           <TextField
             select
             size="small"
             value=""
             onChange={(e) => jumpToStartup(e.target.value)}
-            sx={{ minWidth: 210 }}
+            sx={{
+              flex: { xs: '1 1 10rem', sm: '0 1 13rem' }, maxWidth: '100%',
+              '& .MuiOutlinedInput-root': { minHeight: 48, borderRadius: '12px' },
+              '& .MuiSelect-select': {
+                pl: { xs: 1, sm: 1.75 }, fontSize: { xs: '0.8125rem', sm: '0.875rem' }, whiteSpace: 'normal',
+              },
+            }}
             slotProps={{
               select: {
                 displayEmpty: true,
+                inputProps: { 'aria-label': 'Jump to start' },
                 renderValue: () => (
                   <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75, color: 'md.onSurfaceVariant' }}>
-                    <HistoryRounded sx={{ fontSize: 18 }} />
+                    <HistoryRounded sx={{ fontSize: 18, display: { xs: 'none', sm: 'block' } }} />
                     <span>Jump to start ({startups.length})</span>
                   </Box>
                 ),
@@ -143,36 +166,33 @@ export default function Logs({ lines, error }) {
             ))}
           </TextField>
         )}
-        {clearedCount > 0 ? (
-          <Button size="small" variant="text" startIcon={<RestoreRounded />} onClick={restoreView}>
-            Show all
-          </Button>
-        ) : (
+        <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1, flexGrow: { xs: 1, md: 0 } }}>
           <Button
             size="small"
             variant="text"
-            startIcon={<ClearAllRounded />}
-            disabled={!visibleSource?.length}
-            onClick={clearView}
+            startIcon={cleared ? <RestoreRounded /> : <ClearAllRounded />}
+            disabled={!cleared && !visibleSource?.length}
+            onClick={cleared ? restoreView : clearView}
+            sx={{ px: 1, minHeight: 44 }}
           >
-            Clear
+            {cleared ? 'Show all' : 'Clear'}
           </Button>
-        )}
-        {needle && shown && visibleSource && (
-          <Typography role="status" sx={{ color: 'md.onSurfaceVariant', fontVariantNumeric: 'tabular-nums' }}>
-            {shown.length} of {visibleSource.length}
-          </Typography>
-        )}
-        <FormControlLabel
-          label="Follow tail"
-          labelPlacement="start"
-          control={<Switch checked={follow} onChange={() => setPaused(follow ? (lines ?? []) : null)} />}
-          sx={{ m: 0, gap: 1.5, '& .MuiFormControlLabel-label': { typography: 'button' } }}
-        />
+          {needle && shown && visibleSource && (
+            <Typography role="status" variant="body2" sx={{ color: 'md.onSurfaceVariant', fontVariantNumeric: 'tabular-nums' }}>
+              {shown.length} of {visibleSource.length}
+            </Typography>
+          )}
+          <FormControlLabel
+            label="Follow tail"
+            labelPlacement="start"
+            control={<Switch checked={follow} onChange={() => setPaused(follow ? (lines ?? []) : null)} />}
+            sx={{ m: 0, ml: 'auto', pr: 0.5, gap: 1, minHeight: 44, '& .MuiFormControlLabel-label': { typography: 'button' } }}
+          />
+        </Box>
       </Box>
 
       {error && (
-        <Alert severity="error" sx={{ mb: 1.5 }}>
+        <Alert severity="error" sx={{ mb: 1.5, '& .MuiAlert-message': { maxHeight: 'min(12rem, 30dvh)', overflow: 'auto' } }}>
           {error}
         </Alert>
       )}
@@ -205,11 +225,11 @@ export default function Logs({ lines, error }) {
               key={index}
               data-line-idx={index}
               sx={{
-                px: 2,
+                pr: { xs: 1.5, sm: 2 },
                 whiteSpace: 'pre-wrap',
                 overflowWrap: 'anywhere',
-                pl: '4em',
-                textIndent: '-2em',
+                pl: { xs: '2em', sm: '4em' },
+                textIndent: { xs: '-1em', sm: '-2em' },
                 ...(isStart && index > 0 && { mt: 0.75, pt: 0.5, borderTop: 1, borderColor: 'md.outlineVariant' }),
                 ...EMPHASIS[logLevel(line)],
                 ...(isSelected && {
@@ -228,7 +248,7 @@ export default function Logs({ lines, error }) {
         })}
         {!shown?.length && (
           <Typography sx={{ px: 2, color: 'md.onSurfaceVariant' }}>
-            {!visibleSource ? 'Loading…' : clearedCount > 0 && !needle ? 'Logs cleared' : needle ? 'No matching lines' : 'No output'}
+            {!visibleSource ? 'Loading…' : cleared && !needle ? 'Logs cleared' : needle ? 'No matching lines' : 'No output'}
           </Typography>
         )}
       </Box>

@@ -1,4 +1,6 @@
+import CheckRounded from '@mui/icons-material/CheckRounded';
 import CloseRounded from '@mui/icons-material/CloseRounded';
+import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import InfoOutlined from '@mui/icons-material/InfoOutlined';
 import SearchRounded from '@mui/icons-material/SearchRounded';
 import Box from '@mui/material/Box';
@@ -12,7 +14,8 @@ import IconButton from '@mui/material/IconButton';
 import InputBase from '@mui/material/InputBase';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { mono } from './theme.jsx';
 
 /** For headings that screen readers need and sighted users get from the navigation. */
 export const srOnly = { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' };
@@ -20,11 +23,26 @@ export const srOnly = { position: 'absolute', width: '1px', height: '1px', overf
 /** Help behind an icon (M3 rich tooltip): hover, focus or tap opens it; Escape or a tap elsewhere closes it. */
 export function Info({ label, children }) {
   const [open, setOpen] = useState(false);
+  const content = useRef(null);
+
+  // Keep keyboard focus on the trigger while reading long help.
+  function scrollHelp(event) {
+    const el = content.current;
+    if (!open || !el || el.scrollHeight <= el.clientHeight) return;
+    const page = el.clientHeight - 24;
+    const delta = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page }[event.key];
+    if (!delta) return;
+    event.preventDefault();
+    el.scrollTop += delta;
+  }
+
   return (
     <ClickAwayListener onClickAway={() => setOpen(false)}>
       <span>
         <Tooltip
           describeChild
+          enterDelay={0}
+          enterNextDelay={0}
           disableTouchListener
           open={open}
           onOpen={() => setOpen(true)}
@@ -32,8 +50,13 @@ export function Info({ label, children }) {
           title={children}
           slotProps={{
             tooltip: {
+              ref: content,
               sx: {
-                maxWidth: 440,
+                maxWidth: 'min(440px, 100vw - 24px)',
+                maxHeight: 'calc(50dvh - 40px)',
+                mx: 1.5,
+                overflowY: 'auto',
+                overscrollBehavior: 'contain',
                 p: 1.5,
                 borderRadius: '12px',
                 typography: 'body2',
@@ -44,7 +67,7 @@ export function Info({ label, children }) {
             },
           }}
         >
-          <IconButton size="small" aria-label={label} onClick={() => setOpen(true)} sx={{ width: 28, height: 28 }}>
+          <IconButton size="small" aria-label={label} onClick={() => setOpen(true)} onKeyDown={scrollHelp} sx={{ width: 28, height: 28 }}>
             <InfoOutlined sx={{ fontSize: 18 }} />
           </IconButton>
         </Tooltip>
@@ -66,18 +89,108 @@ export const segmented = {
   '& > li:last-of-type': { borderBottomLeftRadius: '16px', borderBottomRightRadius: '16px' },
 };
 
+async function copyToClipboard(text, sourceEl) {
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  const container = sourceEl?.closest?.('[role="dialog"]') || document.body;
+  const prevFocused = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  container.appendChild(ta);
+  ta.focus({ preventScroll: true });
+  ta.select();
+  ta.setSelectionRange(0, ta.value.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  container.removeChild(ta);
+  if (prevFocused && typeof prevFocused.focus === 'function') {
+    prevFocused.focus({ preventScroll: true });
+  }
+  return ok;
+}
+
+export function CopyBlock({ code, label }) {
+  const [result, setResult] = useState(null);
+  const copy = async (e) => {
+    const ok = await copyToClipboard(code, e.currentTarget);
+    setResult(ok);
+    if (ok) setTimeout(() => setResult(null), 1500);
+  };
+  return (
+    <Box sx={{ mt: 0.75, mb: 1.25 }}>
+      {label && (
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.25 }}>
+          {label}
+        </Typography>
+      )}
+      <Box
+        sx={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: 1,
+          p: 1.25,
+          borderRadius: '10px',
+          bgcolor: 'md.surfaceContainerHighest',
+          color: 'md.onSurface',
+          fontFamily: mono,
+          fontSize: '0.75rem',
+          lineHeight: 1.5,
+        }}
+      >
+        <Box component="pre" sx={{ m: 0, flex: 1, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'inherit' }}>
+          {code}
+        </Box>
+        <Tooltip title={result ? 'Copied' : 'Copy'}>
+          <IconButton onClick={copy} aria-label={`Copy ${label || 'command'}`} sx={{ width: 44, height: 44, m: -0.75 }}>
+            {result ? <CheckRounded fontSize="small" /> : <ContentCopyRounded fontSize="small" />}
+          </IconButton>
+        </Tooltip>
+      </Box>
+      {result !== null && (
+        <Typography role="status" variant="caption" sx={result ? srOnly : undefined}>
+          {result ? 'Copied' : 'Could not copy. Select the text and copy it manually.'}
+        </Typography>
+      )}
+    </Box>
+  );
+}
+
 export function SearchField({ label, value, onChange, sx }) {
+  const input = useRef(null);
   return (
     <InputBase
+      inputRef={input}
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      onKeyDown={(e) => e.key === 'Escape' && onChange('')}
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape' || !value || e.nativeEvent.isComposing) return;
+        e.stopPropagation();
+        onChange('');
+      }}
       placeholder={label}
       inputProps={{ 'aria-label': label, spellCheck: false }}
       startAdornment={<SearchRounded sx={{ mr: 1.5, color: 'md.onSurfaceVariant' }} />}
       endAdornment={
         value && (
-          <IconButton size="small" aria-label="Clear" onClick={() => onChange('')}>
+          <IconButton size="small" aria-label="Clear filter" onClick={() => {
+            onChange('');
+            input.current?.focus();
+          }}>
             <CloseRounded fontSize="small" />
           </IconButton>
         )
@@ -101,7 +214,7 @@ export function ConfirmDialog({ request, onClose }) {
     <Dialog open={Boolean(request)} onClose={onClose} maxWidth="xs" fullWidth>
       <DialogTitle>{title}</DialogTitle>
       <DialogContent>{body}</DialogContent>
-      <DialogActions>
+      <DialogActions sx={{ flexWrap: 'wrap', '& > button': { px: { xs: 1.5, sm: 2.5 } } }}>
         <Button variant="text" onClick={onClose}>
           Cancel
         </Button>
@@ -122,7 +235,7 @@ export function ConfirmDialog({ request, onClose }) {
 
 export function Empty({ icon: Icon, title, children }) {
   return (
-    <Box sx={{ display: 'grid', justifyItems: 'center', textAlign: 'center', gap: 1.5, py: 5, px: 2 }}>
+    <Box sx={{ display: 'grid', justifyItems: 'center', textAlign: 'center', gap: 1.5, py: 5, px: 2, overflowWrap: 'anywhere' }}>
       <Box
         sx={{
           width: 72,
@@ -139,7 +252,7 @@ export function Empty({ icon: Icon, title, children }) {
       <Typography variant="h5" component="h2">
         {title}
       </Typography>
-      {children && <Typography sx={{ color: 'md.onSurfaceVariant', overflowWrap: 'anywhere' }}>{children}</Typography>}
+      {children && <Typography component="div" sx={{ color: 'md.onSurfaceVariant' }}>{children}</Typography>}
     </Box>
   );
 }
