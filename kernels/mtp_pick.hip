@@ -37,9 +37,9 @@ __device__ inline Part shfl_xor(const Part &p, int off) {
             __shfl_xor(p.i1, off, kLanes), (uint32_t)__shfl_xor((int)p.nan, off, kLanes)};
 }
 
-__global__ void __launch_bounds__(kThreads)
-    mtp_pick_kernel(const float *x, int64_t n, float inv_T, const uint32_t *router_err, const uint32_t *expert_err,
-                    const uint32_t *attn_err, const EmbeddingError *emb_err, MtpPick *out) {
+__device__ __forceinline__ void pick_row(const float *x, int64_t n, float inv_T, const uint32_t *router_err,
+                                         const uint32_t *expert_err, const uint32_t *attn_err,
+                                         const EmbeddingError *emb_err, MtpPick *out) {
     __shared__ Part wave_part[kThreads / kLanes];
     const int tid = threadIdx.x, lane = tid % kLanes, wave = tid / kLanes;
     // Each thread's indices ascend, so a strict > keeps the lower index of equal values (top2's order).
@@ -86,19 +86,50 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-}  // namespace
+__global__ void __launch_bounds__(kThreads)
+    mtp_pick_kernel(const float *x, int64_t n, float inv_T, const uint32_t *router_err, const uint32_t *expert_err,
+                    const uint32_t *attn_err, const EmbeddingError *emb_err, MtpPick *out) {
+    pick_row(x, n, inv_T, router_err, expert_err, attn_err, emb_err, out);
+}
 
-void mtp_pick(const float *logits, int64_t n, float inv_T, const uint32_t *router_err, const uint32_t *expert_err,
-              const uint32_t *attn_err, const EmbeddingError *emb_err, MtpPick *out, hipStream_t stream) {
+__global__ void __launch_bounds__(kThreads)
+    mtp_pick_batch_kernel(const float *x, int64_t n, MtpInvT16 inv_T, const uint32_t *router_err,
+                          const uint32_t *expert_err, const uint32_t *attn_err, const EmbeddingError *emb_err,
+                          MtpPick *out) {
+    const int row = blockIdx.x;
+    pick_row(x + row * n, n, inv_T.v[row], router_err, expert_err, attn_err, emb_err, out + row);
+}
+
+void check_pick(const float *logits, int64_t n, const uint32_t *router_err, const uint32_t *expert_err,
+                const uint32_t *attn_err, const EmbeddingError *emb_err, MtpPick *out) {
     FAF_CHECK(logits != nullptr && router_err != nullptr && expert_err != nullptr && attn_err != nullptr &&
                     emb_err != nullptr && out != nullptr,
                 "mtp_pick: null pointer (logits=", (const void *)logits, ", router_err=", (const void *)router_err,
                 ", expert_err=", (const void *)expert_err, ", attn_err=", (const void *)attn_err,
                 ", emb_err=", (const void *)emb_err, ", out=", (const void *)out, ")");
     FAF_CHECK(n >= 1 && n <= INT_MAX, "mtp_pick: n = ", n, " logits, expected 1..", INT_MAX);
-    const float eff_inv_T = (inv_T > 0.0f && std::isfinite(inv_T)) ? inv_T : 1.0f;
+}
+
+float effective_inv_T(float inv_T) { return (inv_T > 0.0f && std::isfinite(inv_T)) ? inv_T : 1.0f; }
+
+}  // namespace
+
+void mtp_pick(const float *logits, int64_t n, float inv_T, const uint32_t *router_err, const uint32_t *expert_err,
+              const uint32_t *attn_err, const EmbeddingError *emb_err, MtpPick *out, hipStream_t stream) {
+    check_pick(logits, n, router_err, expert_err, attn_err, emb_err, out);
+    const float eff_inv_T = effective_inv_T(inv_T);
     mtp_pick_kernel<<<1, kThreads, 0, stream>>>(logits, n, eff_inv_T, router_err, expert_err, attn_err, emb_err, out);
     FAF_HIP_CHECK_LAUNCH("mtp_pick n=", n);
+}
+
+void mtp_pick_batch(const float *logits, int64_t n, int rows, MtpInvT16 inv_T, const uint32_t *router_err,
+                    const uint32_t *expert_err, const uint32_t *attn_err, const EmbeddingError *emb_err,
+                    MtpPick *out, hipStream_t stream) {
+    FAF_CHECK(rows >= 1 && rows <= MtpInvT16::capacity, "mtp_pick_batch: expected 1..16 rows, got ", rows);
+    check_pick(logits, n, router_err, expert_err, attn_err, emb_err, out);
+    for (int r = 0; r < rows; ++r) inv_T.v[r] = effective_inv_T(inv_T.v[r]);
+    mtp_pick_batch_kernel<<<rows, kThreads, 0, stream>>>(logits, n, inv_T, router_err, expert_err, attn_err, emb_err, out);
+    FAF_HIP_CHECK_LAUNCH("mtp_pick_batch rows=", rows, " n=", n);
 }
 
 }  // namespace faf::kernels
