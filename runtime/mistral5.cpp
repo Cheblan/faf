@@ -1,4 +1,5 @@
 #include "runtime/mistral5.hpp"
+#include "runtime/kv_session_helpers.hpp"
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"
@@ -2136,7 +2137,6 @@ void Mistral5Session::keep_verify(int seq, int64_t rows) {
 void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
     if (rows == st.verify_T) {
         std::swap(st.gdp, st.gdp_spare);
-        if (kv_q8_) std::swap(st.kv8_tail, st.kv8_tail_spare);
     } else {
         const auto &dm = model_.dims();
         const Act act = model_.act();
@@ -2163,7 +2163,8 @@ void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
                            dm.gdp_dv, dm.gdp_nh, st.gdp[g].s.get(), st.gdp[g].s.get(), st.verify_pos0 == 0,
                            gdp_out_.get(), act, stream_);
         }
-        if (kv_q8_) {
+        // A verify ending exactly at a group boundary wrote no tail. Check its full length, not the keep count.
+        if (kv_q8_ && !runtime::kv_verify_reuse_tail(st.verify_pos0, st.verify_T, kKv8Group)) {
             const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
             for (int d = 0; d < dm.n_dsa; ++d) {
                 const void *k_new = verify_dsa_kv_[d].get() + st.verify_row * 2 * dm.kv_dim() * elem_bytes_;
@@ -2175,10 +2176,10 @@ void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
                            kv_pool_->attn_kv_base(d), runtime::kKvPageSize, dm.kv_dim(), act,
                            kv8_err_.get() + static_cast<size_t>(d) * 3, stream_, st.dev_block_table.get(), page_stride);
             }
-            std::swap(st.kv8_tail, st.kv8_tail_spare);
         }
         st.pos = st.verify_pos0 + rows;
     }
+    if (kv_q8_) std::swap(st.kv8_tail, st.kv8_tail_spare);
     truncate_rows(st, st.pos);
     if (use_mtp_) {
         const size_t stride = st.last_h.size();

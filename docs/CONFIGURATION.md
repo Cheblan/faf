@@ -153,6 +153,9 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-lut-step-penalty` | `Number` | `0.0` to `1.0` | `0.015` | MTP cost-gating empirical LUT step penalty deduction. |
 | `mtp-ema-decay` | `Number` | `0.01` to `1.0` | `0.15` | MTP cost-gating Renewal-Reward exponential moving average (EMA) smoothing factor. |
 
+With MTP off on a two-slot server, the arbiter skips the verify wait when one request uses candidates and the other needs full logits for the same vocabulary.
+Matching formats and servers with more slots keep the usual wait.
+
 ---
 
 ### 2.7 Prefix Lookahead Engine (PLE)

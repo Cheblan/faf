@@ -9,11 +9,13 @@
 #include "kernels/kv8.hpp"
 #include "runtime/device_buffer.hpp"
 #include "runtime/kv_page_pool.hpp"
+#include "runtime/kv_session_helpers.hpp"
 #include "runtime/mistral5.hpp"
 #include "serve/mistral5_backend.hpp"
 #include "serve/tokenizer.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +26,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -51,6 +54,72 @@ float max_abs_diff(const std::vector<float> &a, const std::vector<float> &b) {
     float m = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::abs(a[i] - b[i]));
     return m;
+}
+
+template <typename Bits>
+void test_verify_tail_bits() {
+    constexpr Act act = sizeof(Bits) == 2 ? Act::BF16 : Act::F32;
+    constexpr int64_t D = 256, Q = 16 * D, W = Q + 2 * D, G = kKv8Group, P = runtime::kKvPageSize;
+    const int64_t stride = kv8_bytes(P, D) + P * 128 * sizeof(Bits);
+    auto bt = DeviceBuffer<int32_t>::from_host({1, 0}, "verify pages");
+    std::mt19937 rng(913);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    auto data = [&](int64_t n) {
+        std::vector<Bits> v(n);
+        for (auto &x : v) {
+            const float f = dist(rng);
+            if constexpr (sizeof(Bits) == 2) x = f2bf(f);
+            else x = std::bit_cast<uint32_t>(f);
+        }
+        return v;
+    };
+    auto qkv = DeviceBuffer<Bits>::from_host(data(7 * W), "verify QKV");
+    auto replacement = DeviceBuffer<Bits>::from_host(data(G * 2 * D), "new rows");
+    DeviceBuffer<Bits> q(7 * Q, "verify Q"), kv(7 * 2 * D, "saved verify KV");
+    split_dsa_q_kv8(qkv.get(), q.get(), kv.get(), 7, Q, D, act, nullptr);
+    auto err = DeviceBuffer<uint32_t>::from_host({0, 0, 0}, "verify errors");
+    const auto previous = data(2 * G * D), unused = data(2 * G * D);
+    const std::vector<uint8_t> initial(2 * stride, 0xa5);
+    struct Case { int pos, verify, keep; bool reuse; };
+    for (const auto c : {Case{0, 5, 2, true}, Case{283, 4, 1, true}, Case{28, 4, 2, false},
+                         Case{253, 7, 2, false}, Case{253, 7, 3, false}, Case{253, 7, 4, false}}) {
+        const bool reuse = runtime::kv_verify_reuse_tail(c.pos, c.verify, kKv8Group);
+        FAF_CHECK(reuse == c.reuse, "wrong tail path at pos ", c.pos, " T=", c.verify);
+        auto run = [&](bool skip) {
+            auto tail = DeviceBuffer<Bits>::from_host(previous, "tail");
+            auto spare = DeviceBuffer<Bits>::from_host(unused, "spare");
+            auto store = DeviceBuffer<uint8_t>::from_host(initial, "paged store");
+            auto commit = [&](const Bits *k, int64_t row_stride, int64_t n, int64_t pos) {
+                kv8_commit(k, k + D, row_stride, n, pos, tail.get(), spare.get(), store.get(), P, D, act,
+                           err.get(), nullptr, bt.get(), stride);
+            };
+            commit(qkv.get() + Q, W, c.verify, c.pos);
+            if (!skip) commit(kv.get(), 2 * D, c.keep, c.pos);
+            std::swap(tail, spare);
+            // Snapshots copy all slots, including the inactive suffix. Then replace the discarded rows.
+            auto snapshot = std::tuple{tail.to_host(), spare.to_host(), store.to_host()};
+            const int next = c.pos + c.keep;
+            commit(replacement.get(), 2 * D, G - next % G, next);
+            return std::pair{std::move(snapshot), store.to_host()};
+        };
+        const auto ref = run(false);
+        FAF_CHECK(ref == run(reuse), "KV8 verify snapshot or continuation mismatch at pos ", c.pos);
+        if (c.pos == 28) FAF_CHECK(ref != run(true), "boundary control failed to detect a stale tail");
+    }
+    report_kv8_error(err.to_host().data(), "verify tail");
+    std::printf("[PASS] KV8 %s partial verify: 2 reused, 4 replayed, both tails and paged stores bitwise exact\n",
+                act == Act::BF16 ? "BF16" : "F32");
+}
+
+void test_verify_tail() {
+    // QSA blocks span four rows. KV8 groups span 32.
+    for (int64_t group : {4, 32})
+        for (int64_t pos = 0; pos < 2 * group; ++pos)
+            for (int64_t rows = 2; rows <= 64; ++rows)
+                FAF_CHECK(runtime::kv_verify_reuse_tail(pos, rows, group) == (pos / group == (pos + rows) / group),
+                          "tail boundary mismatch at ", pos, " + ", rows, ", group ", group);
+    test_verify_tail_bits<uint16_t>();
+    test_verify_tail_bits<uint32_t>();
 }
 
 void test_shuffled_paged_kernels() {
@@ -884,6 +953,10 @@ void eval_kv8_kld(const std::string &weights_path, const std::string &tok_path, 
 }  // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "--verify-tail") {
+        test_verify_tail();
+        return 0;
+    }
     std::string weights_path, tok_path, kld_text_path;
     int64_t max_tokens = 10240;
     for (int i = 1; i < argc; ++i) {
@@ -899,6 +972,7 @@ int main(int argc, char **argv) {
         eval_kv8_kld(weights_path, tok_path, kld_text_path, max_tokens);
         return 0;
     }
+    test_verify_tail();
     test_shuffled_paged_kernels();
     test_pool_cow_and_delta();
     test_prefill_rows();

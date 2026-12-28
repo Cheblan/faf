@@ -74,7 +74,8 @@ public:
     void begin_request(int seq);
     int prefill_waiting_count() const;  // Prefill calls waiting for the GPU
     // The seq runs a request's decode (it will verify soon) / is done with it (its verifies are not waited for).
-    void set_decoding(int seq, bool on);
+    // A positive n_valid declares the request's fixed verify format. Zero leaves the format unknown.
+    void set_decoding(int seq, bool on, bool cands = false, int64_t n_valid = 0);
     // A call failed midway since seq's last reset (its state is suspect: reset before using it).
     bool stale(int seq) const;
     // Another seq than this one is running a request's decode (set_decoding): the engine then prefills in smaller
@@ -101,7 +102,7 @@ public:
     void set_hw_profile(const MtpHardwareProfile *prof);
 
     // How long a waiting verify holds its batch for a decoding seq that hasn't sent its own yet,
-    // within [kBatchWaitMinSeconds, kBatchWaitMaxSeconds].
+    // within [kBatchWaitMinSeconds, kBatchWaitMaxSeconds], or zero for an incompatible two-slot AR pair.
     static constexpr double kBatchWaitMinSeconds = 0.002, kBatchWaitMaxSeconds = 0.020;
     static constexpr double kDraftWaitMaxSeconds = 0.0010;
     static constexpr double kResolveWaitMaxSeconds = 0.0005;
@@ -180,6 +181,9 @@ private:
     std::map<int, PendingResolve> pending_resolves_;  // keep/drop resolves waiting for their batch
     std::set<int> resolving_;         // seqs of the last batch that have not kept / dropped yet
     std::set<int> decoding_;
+    struct VerifyFormat { bool cands; int64_t n_valid; };
+    std::array<VerifyFormat, 2> pair_formats_{};
+    bool mixed_ar_pair_ = false;
     bool failed_ = false;             // a failure since: every seq resets before its next call
     std::vector<uint64_t> epoch_;     // per seq: the failure count at its last reset
     uint64_t failures_ = 0;
@@ -292,7 +296,9 @@ public:
 
     // The engine marks a request's start (GpuArbiter::begin_request) and its decode (GpuArbiter::set_decoding).
     void begin_request() { arb_.begin_request(seq_); }
-    void set_decoding(bool on) { arb_.set_decoding(seq_, on); }
+    void set_decoding(bool on, bool cands = false, int64_t n_valid = 0) {
+        arb_.set_decoding(seq_, on, cands, n_valid);
+    }
     bool stale() const { return arb_.stale(seq_); }  // reset() before the next request (GpuArbiter::stale)
 
 private:

@@ -685,6 +685,48 @@ void test_stress() {
     }
 }
 
+void test_mixed_verify_wait() {
+    struct Backend : FakeBackend {
+        int slots = 2;
+        bool mtp = false;
+        int n_seqs() const override { return slots; }
+        bool has_mtp() const override { return mtp; }
+    };
+    for (int slots : {1, 2, 3}) for (bool mtp : {false, true}) {
+        Backend be;
+        be.slots = slots;
+        be.mtp = mtp;
+        GpuArbiter arb(be);
+        // Single-threaded: inspect the selected wait directly, independent of clocks and wakeups.
+        const double normal = arb.batch_wait_locked();
+        FAF_CHECK(normal > 0, "missing default verify wait");
+        for (bool cands : {false, true}) {
+            arb.set_decoding(0, true, cands, 128);
+            FAF_CHECK(arb.batch_wait_locked() == normal, "one active slot");
+            if (slots > 1) {
+                const auto peer = [&](bool mode, int64_t vocab, bool skip) {
+                    arb.set_decoding(1, true, mode, vocab);
+                    FAF_CHECK(arb.batch_wait_locked() == (skip ? 0.0 : normal),
+                              "verify wait: slots=", slots, " mtp=", mtp, " modes=", cands, "/", mode, " vocab=", vocab);
+                    arb.set_decoding(1, false);
+                    FAF_CHECK(arb.batch_wait_locked() == normal, "wait not restored after peer left");
+                };
+                peer(!cands, 128, slots == 2 && !mtp);
+                peer(!cands, 0, false);  // reused slot, unknown format
+                peer(!cands, 129, false);
+                peer(cands, 128, false);
+            }
+            arb.set_decoding(0, false);
+        }
+        if (slots > 1) {
+            arb.set_decoding(0, true);
+            arb.set_decoding(1, true, true, 0);
+            FAF_CHECK(arb.batch_wait_locked() == normal, "two unknown formats must still wait");
+        }
+    }
+    std::printf("  [PASS] test_mixed_verify_wait\n");
+}
+
 void test_staggered_verifies_coalesce() {
     struct CoalesceBackend : public FakeBackend {
         std::mutex mu;
@@ -957,6 +999,7 @@ int main(int argc, char **argv) {
         {"no_hold_when_a_turn_is_due", test_no_hold_when_a_turn_is_due},
         {"batched_resolve_wakes_a_prefill", test_batched_resolve_wakes_a_prefill},
         {"stress", test_stress},
+        {"mixed_verify_wait", test_mixed_verify_wait},
         {"staggered_verifies_coalesce", test_staggered_verifies_coalesce},
         {"fallback_row_serialized", test_fallback_row_serialized},
         {"logit_masks_slice_row", test_logit_masks_slice_row},
