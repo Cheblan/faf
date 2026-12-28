@@ -7,7 +7,7 @@ Encodes the locked Material You Dark + ice-iris design system from AGENTS.md §1
   - Right-panel horizontal ambient bounce + 1 px horizontal gradient border stroke
   - Option A anti-cherry-pick rule: color in symmetric headers only; all figures pure white
   - Hero: evergreen (no model names, no version, no tok/s, no hardcoded RAM size),
-    derpy owl mascot (pot1_derp_c), 4 warm-peach (#e8b89a) inline icons
+    official mascot Laf (pot1_derp_c), 4 warm-peach (#e8b89a) inline icons
   - Fonts: strictly vendored OFL-1.1 Google Sans v14.000 from third_party/fonts/google-sans/,
     baked to pure <path> outlines (<text> count 0) via isolated fontconfig + rsvg-convert.
 
@@ -94,7 +94,7 @@ HERO_ICONS = [
     ('<line x1="8.6" y1="10.4" x2="15.4" y2="6.8"/><line x1="8.6" y1="13.6" x2="15.4" y2="17.2"/><circle cx="6" cy="12" r="2.8"/><circle cx="18" cy="5.5" r="2.8"/><circle cx="18" cy="18.5" r="2.8"/>', 12.0, "OpenAI · Anthropic"),
 ]
 
-# Locked mascot: pot1_derp_c (mega-potato owl, diagonal ↙ · · ↗ pupils)
+# Official mascot: Laf (pot1_derp_c, diagonal ↙ · · ↗ pupils)
 OWL_SVG = f'''  <g transform="translate(744,30) scale(1.26)" fill="none" stroke="{C_PINK}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
     <path d="M13 18 L20 22 Q32 18 44 22 L51 18"/>
     <path d="M13 18 C5 27 5 49 20 53 L44 53 C59 49 59 27 51 18"/>

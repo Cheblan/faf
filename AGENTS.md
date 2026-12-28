@@ -332,7 +332,7 @@ All README/docs SVG cards, headers, and visual assets follow one unified Materia
   - Hero: `#231920 → #18161c` | Decode: `#201a26 → #17161e` | Prefill: `#191d28 → #16171f`
 - **Accent Roles:**
   - Hero bottom inline icons (4 icons: `[=]` `0-ULP greedy`, `layers` `1M native`, `panel` `WebUI`, `nodes` `OpenAI · Anthropic`): `#e8b89a` (M3 Tertiary warm peach), optically centered to `13.5 px` text cap-height.
-  - Hero silicon highlight & mascot owl (`pot1_derp_c`, diagonal `↙ · · ↗` pupils): `#ee7798`.
+  - Hero silicon highlight & official mascot **Laf** (`pot1_derp_c`, diagonal `↙ · · ↗` pupils): `#ee7798`.
   - Decode open-column headers (`C1`, `C16`): `#e5bef7` (zero inner boxes, single vertical hairline).
   - Prefill pill headers (`16k ctx`, `32k ctx`, `128k ctx`): `#252630` fill, `#b4cbf7` text.
 - **Anti-Cherry-Pick Rule (Option `A`):** Color encodes **row metric category in symmetric headers only**. Never highlight only `C16` or only one column's figures — **all** numeric values remain pure crisp white (`#efebf2` / `#eceef5`).
