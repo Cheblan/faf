@@ -62,7 +62,7 @@ jobs:
                 webui_frontend=true
                 packaging_smoke=true
                 ;;
-              .github/workflows/release.yml|packaging/*|deploy/container/*|compose.yaml|docs/DEPLOYMENT.md)
+              .github/workflows/release.yml|install.sh|packaging/*|deploy/container/*|compose.yaml|docs/DEPLOYMENT.md)
                 packaging_smoke=true
                 ;;
               CMakeLists.txt|CMakePresets.json)
@@ -85,6 +85,10 @@ jobs:
                 ;;
               webui/frontend/*)
                 webui_frontend=true
+                ;;
+              webui/models.json)
+                webui_go=true
+                packaging_smoke=true
                 ;;
               webui/*)
                 webui_go=true
@@ -246,7 +250,7 @@ jobs:
     runs-on: faf-pr
     steps:
       - uses: actions/checkout@v4
-      - name: Lint packaging scripts and run faf-allow tests
+      - name: Check packaging scripts, installer and access helper
         run: |
           set -euo pipefail
           for s in packaging/scripts/*.sh; do
@@ -254,6 +258,8 @@ jobs:
           done
           bash -n packaging/scripts/faf-allow
           packaging/scripts/test_faf_allow.sh
+          bash -n install.sh
+          python3 packaging/scripts/test_install.py
       - name: Validate nfpm configs and stub-build deb/rpm/archlinux
         run: |
           set -euo pipefail
