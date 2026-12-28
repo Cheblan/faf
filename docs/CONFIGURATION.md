@@ -136,7 +136,6 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-draft` | `Int` | `1` to `15` | `7` | Maximum speculative chain length per verification pass (up to 7 candidate tokens). |
 | `suffix-draft` | `OnOff` | `on`, `off` | `on` | Model-free suffix drafting (SuffixDecoding, arXiv 2411.04975): when the MTP head's first draft agrees with the continuation of the context's longest earlier repeat (code re-emitted from a file, tool-call arguments, paths, quoted text), that continuation is verified instead of the head's chain. **Lossless** — the verify decides every token (greedy: argmax; `T > 0`: Leviathan with a point-mass `q`). See Section 6. |
 | `suffix-draft-max` | `Int` | `1` to `15` | `10` | Most suffix tokens per verify. The length itself is chosen per step from the calibrated verify cost curve and the online acceptance estimate. Solo verify has `1 + N <= 16` rows (`M <= 16` uses decode, `M >= 17` uses WMMA). |
-| `suffix-adaptive` | `OnOff` | `on`, `off` | `off` | Experimental gate for single-slot greedy text. Let weak matches follow the MTP cost gate and reserve suffix drafts over 10 tokens for continuous copies. |
 | `suffix-min-match` | `Int` | `3` to `16` | `4` | Minimum backward match length (tokens) required to trigger a suffix draft. `4` suppresses noisy 3-token false hits in free-form prose while preserving full speedup on code/diff/tool-call spans. |
 | `mtp-margin` | `Number` | `0.0` to `100.0` | `1.5` | Base logit margin between top-1 and top-2 candidates under greedy decoding (T = 0). Candidate is drafted only if logit_1 - logit_2 >= margin. |
 | `mtp-escalating-margin` | `OnOff` | `on`, `off` | `on` | Increases margin threshold with each successive step in the draft chain to suppress tail hallucinations. |
@@ -154,21 +153,8 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-lut-step-penalty` | `Number` | `0.0` to `1.0` | `0.015` | MTP cost-gating empirical LUT step penalty deduction. |
 | `mtp-ema-decay` | `Number` | `0.01` to `1.0` | `0.15` | MTP cost-gating Renewal-Reward exponential moving average (EMA) smoothing factor. |
 
-**Two-slot autoregressive decoding.** With MTP off, the server skips the verify wait when one active
-request uses candidates and the other needs full logits (for example, to return logprobs). These
-requests cannot share a verify batch. Matching formats and servers with more slots keep the usual wait.
-
-**Experimental multi-slot cost gate.** Leave `FAF_MTP_GROUP_COST` unset or set it to `off` for the default gate.
-With `shadow`, the server compares both gates on the steps actually reached and keeps the original decisions.
-With `greedy`, it uses the packed estimate for compatible greedy groups that fit one verify batch. Solo rounds,
-sampled peers and isolated runs keep the original gate. The estimate divides shared GPU work across drafters
-and charges each run for its own context scans.
-
-With calibration enabled, both experimental modes cache a separate curve keyed by grid version, slot count
-and row budget. The first launch measures extra batch shapes and reuses solo measurements. With calibration
-disabled, the experiment stays within the supplied or default grid. At `--log-level debug`, completed requests
-report paired pre-draft and post-draft pass counts, disagreements and mean decision thresholds in milliseconds.
-These comparisons cover the observed path only and do not measure a throughput gain.
+With MTP off on a two-slot server, the arbiter skips the verify wait when one request uses candidates and the other needs full logits for the same vocabulary.
+Matching formats and servers with more slots keep the usual wait.
 
 ---
 
@@ -509,11 +495,6 @@ mtp-vocab-filter = en
 ```
 This retains ~93,294 rows (`core` + English/code, lossless because the full 248,320-token base verifier is untouched), avoiding unnecessary LPDDR5X traffic on unused language blocks. Operators using non-English languages should add the corresponding blocks (e.g. `en+ru`, `en+eu`, `en+zh`, `en+ja`), or set `mtp-vocab-filter = all` (which retains all 248,320 rows / ~357.6 MB in Q4 and emits a startup warning because drafting is slower).
 
-For bilingual English/Russian workloads, compare `--mtp-vocab-filter en+ru` with `en` on the same weights.
-Keep the prompt cache off, run the English prompts and P4 separately, and check the greedy output hashes.
-The additional Cyrillic rows can improve draft acceptance on Russian text while increasing draft-head traffic.
-This setting has no effect with `--mtp off`.
-
 ### Language Blocks & Syntax (`+`-separated)
 Whenever filtering is enabled (`!= all`), `core` + `en` are **mandatory** and cannot be omitted — Qwen 3.8 performs internal `<think>` reasoning in English, and stripping `core` special tokens (`<think>`, `</think>`, `<tool_call>`, `<|im_end|>`) or raw byte-fallback tokens breaks speculative drafting. Trying to run without `en` (e.g. `ru` or `eu` alone) fails fatally at startup.
 
@@ -586,27 +567,17 @@ Live decode audits show `TVD_mean ≈ 9.2e-8 .. 1.14e-7` and `KLD_mean ≈ 1.4e-
 
 ## 6. Suffix Drafting (`--suffix-draft` & `--suffix-draft-max`)
 
-For an opt-in copy experiment use `--total-slots 1 --suffix-adaptive on --suffix-draft-max 15`.
-The first chain is capped at 10. After a fully accepted direct copy of at least 10 tokens, the next
-match may extend from the same source position, subject to the configured maximum, backend row
-limits, token budget and space on the current KV page. The first copy requires head agreement.
-Qwen can skip the head probe on extensions longer than 10 tokens while MTP runs at full depth.
-Mistral keeps the probe. The target verifies every token. A miss resets the extension.
-The policy skips image prompts, grammar-constrained outputs, sampling and multi-slot servers.
-Those cases still use the configured `suffix-draft-max`.
-The default maximum of 10 enables only the weak-match gate when `suffix-adaptive` is on.
-
 Agentic coding turns re-emit long spans that already sit in the context: file contents being edited, diff context lines, tool-call arguments, paths, identifiers, quoted error text. The chained MTP head saturates at ~2.1–2.4 tokens per verify on such spans because its acceptance collapses after step 0. Suffix drafting adds a second, model-free drafter that is near-free on the host (`serve/suffix_draft.hpp`):
 
 1. **Index (`SuffixIndex`):** LZ77-style hash chains over the slot's token history (prompt + output). Every position is filed under the hash of the 3-gram ending there; a lookup walks at most 48 candidates newest-first and keeps the longest true backward match (up to 64 tokens). Append is O(1); a new prompt that shares a prefix with the slot's previous state re-syncs in O(changed tokens). Memory: 8 bytes per token + a 4 MiB head table per slot. `lookup_view` also strips leading line-number prefixes (e.g. `123: ` or `123| `) when matching so `edit`/`apply_patch` turns still hit long suffix chains against `read_file` output.
-2. **Agreement check**. By default the MTP head drafts step 0. If its token equals the suffix continuation's first token and the chain's expected rate beats the head's (item 3), the continuation becomes the verify chain. Otherwise MTP continues. The opt-in Qwen extension above retains the same cost test, including one draft step in the estimate. A skipped probe contributes no head statistics.
+2. **Agreement check:** the MTP head still drafts step 0 (~0.9 ms). If its token equals the suffix continuation's first token and the chain's expected rate beats the head's (item 3), the continuation becomes the verify chain and the remaining head steps are skipped. If they disagree, the step continues as a normal MTP step, so suffix drafting only ever replaces a chain the head itself agreed to start.
 3. **Length (`SuffixAcceptance::best_len`):** k maximizes `E(k) / cost(k + 1)`, where `E(k) = 1 + p0 + p0·p1 + … + p0·…·p(k-1)` and `cost` is the calibrated solo verify curve plus one draft step. The verify curve carries the MoE expert-union growth (SpecDec++ arXiv 2405.19715, MoESD arXiv 2505.19645). The chances are by position, because a chain is not accepted evenly along its length: `p0` is the head's own draft, `p1` the entry (does the copy follow at all — the weakest position of a short repeat), the rest the run (a copy under way). Entry and run are per-slot, decayed Beta estimates keyed by what proposed the chain (match-length class, or a line prefix — item 5) and by regime (greedy or sampled). A position that starts a line carries one more factor, learned per request: a file written out copies across line ends, while a diff starts every line with a mark of its own, so a chain there is cut at the line end. The suffix chain is taken only when its rate beats the head's (`HeadRate`): tokens per ms over the request's rounds in which a chain agreed with the head's first draft and was declined, starting from the head's full chain (`mtp-draft` + 1 tokens for their verify and draft steps). Only such a round measures the head, while the declined chain is scored on it as well (item 4), so a request opens with the head and hands a round to a chain where a long repeat proposes it or the head has shown less: with a head that keeps 7 of 8 tokens a round, the chains of short repeats lose that comparison (a 4–9 token repeat's first chain is worth 0.07–0.08 tokens per ms on the 125B's verify curve, the head's round 0.11–0.12), with one that keeps 2 they win it after two to four such rounds.
 4. **Full-information learning (HedgeSpec, arXiv 2510.20064):** under greedy decoding, a suffix chain that agreed with the head but was declined is still scored against the verified tokens. Low-prior buckets therefore keep learning without exploration rounds.
 5. **Line prefix:** a line written with other bytes in front of its source line (a unified diff's ` `, `-` or `+`, a quote's `> `, a deeper indent) starts with different tokens than the source, so no repeat is found until the line is half written. The engine keeps a line cursor: once an output line ends like a source line (the lookup view's, else one in the prompt), the source line after it is due. When the head's step-0 draft, together with the line's first tokens (at most 4), reads as up to 8 inserted ASCII bytes followed by the first bytes of that line (or of the one before it — a `+` line rewriting the line its `-` line just copied) and confirms a non-blank byte of it, the source line is retokenized behind the inserted bytes and becomes the chain. It is a class of its own in `SuffixAcceptance`.
 
 **Losslessness:** a suffix token is an ordinary draft, so the verify accepts it only when the target's own row picks it (greedy: the argmax; `T > 0`: Leviathan with `q` a point mass on the token). `suffix-draft-max` is `1..15` (default `10`), so solo verify passes are `1..16` rows. Across all backends, `M <= 16` uses the decode path (`mistral5` `M <= 16`; `qwen4exp`/`qwen4moe` `kGroupedMinTokens = 17`, `kWmmaMinTokens = 17`), keeping greedy solo `AR == MTP-7 == suffix-draft` bit-identical; multi-slot batches of `M >= 17` rows use grouped/WMMA kernels and remain run-identical across restarts. `tools/test_suffix_engine.cpp` runs `Engine`'s real decode loop on a deterministic fake target. It checks that greedy output is identical with suffix drafting on and off, including chains rejected mid-way. `tools/test_suffix_draft.cpp` checks the index against a brute-force search.
 
-**Calibration** covers 1–16 solo verify rows, including the longest supported suffix draft.
+**Calibration:** the solo verify grid now spans 1–12 rows, which covers suffix chains up to `suffix-draft-max = 10` and `suffix-min-match = 4`. The calibration cache key gained `+solo12`, so existing `mtp_calib_cache.json` profiles recalibrate once.
 
 **Metrics:** per response, `faf.suffix_rounds`, `faf.suffix_drafted_tokens`, `faf.suffix_accepted_tokens` and `faf.suffix_line_rounds` (the rounds whose chain came from a line prefix). Suffix tokens are also counted in `mtp_drafted_tokens` and `mtp_accepted_tokens`. The request log's debug `suffix` line reports the same counts.
 

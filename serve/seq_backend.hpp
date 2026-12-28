@@ -13,7 +13,7 @@
 //   - after a batched verify only its resolutions (keep / drop) and hints run until every member resolved;
 //   - a call that fails midway leaves every seq's state suspect (LmBackend::failed): every seq's next call refuses
 //     until it reset()s, and the first reset after the failure resets the whole backend.
-// Every configuration (1..16 slots) routes through GpuArbiter and SeqBackend so solo and multi-slot share
+// Every configuration (1..8 slots) routes through GpuArbiter and SeqBackend so solo and multi-slot share
 // the exact same scheduling and bucketed Renewal-Reward EMA path.
 
 #include "serve/engine.hpp"
@@ -75,7 +75,7 @@ public:
     int prefill_waiting_count() const;  // Prefill calls waiting for the GPU
     // The seq runs a request's decode (it will verify soon) / is done with it (its verifies are not waited for).
     // A positive n_valid declares the request's fixed verify format. Zero leaves the format unknown.
-    void set_decoding(int seq, bool on, bool greedy = true, bool cands = false, int64_t n_valid = 0);
+    void set_decoding(int seq, bool on, bool cands = false, int64_t n_valid = 0);
     // A call failed midway since seq's last reset (its state is suspect: reset before using it).
     bool stale(int seq) const;
     // Another seq than this one is running a request's decode (set_decoding): the engine then prefills in smaller
@@ -99,14 +99,7 @@ public:
     float bucket_scale_verify(int bucket) const;
     float bucket_tau(int bucket) const;
     void report_slot_acceptance(int seq, int accepted);
-    void set_hw_profile(const MtpHardwareProfile *prof, const MtpHardwareProfile *group = nullptr);
-    struct GroupTiming {
-        int drafters = 1;
-        int64_t pending_rows = 0;
-        float tau = 0.0f, sd = 1.0f, sv = 1.0f;
-        bool available() const { return tau > 0.0f; }
-    };
-    GroupTiming group_timing(int64_t run_rows, bool cands, int64_t n_valid) const;
+    void set_hw_profile(const MtpHardwareProfile *prof);
 
     // How long a waiting verify holds its batch for a decoding seq that hasn't sent its own yet,
     // within [kBatchWaitMinSeconds, kBatchWaitMaxSeconds], or zero for an incompatible two-slot AR pair.
@@ -191,7 +184,6 @@ private:
     struct VerifyFormat { bool cands; int64_t n_valid; };
     std::array<VerifyFormat, 2> pair_formats_{};
     bool mixed_ar_pair_ = false;
-    std::set<int> sampled_decoding_;
     bool failed_ = false;             // a failure since: every seq resets before its next call
     std::vector<uint64_t> epoch_;     // per seq: the failure count at its last reset
     uint64_t failures_ = 0;
@@ -231,13 +223,10 @@ private:
     const MtpBucket &read_bucket_locked(int requested_b, int &eff_b) const;
 
     const MtpHardwareProfile *hw_prof_ = nullptr;
-    const MtpHardwareProfile *group_prof_ = nullptr;
     std::vector<double> slot_draft_ms_;
     std::vector<int> last_verify_bucket_;
     std::vector<int64_t> last_draft_len_;
     std::array<MtpBucket, kMaxBuckets + 1> buckets_{};
-    // Keep the sampled and default estimates independent of the packed curve and its full 1..16 range.
-    std::array<MtpBucket, 17> group_buckets_{};
     int last_active_bucket_ = 1;
     static constexpr float kEmaDecay = 0.05f;
     static constexpr uint64_t kOutlierWarmupRounds = 16;
@@ -307,8 +296,8 @@ public:
 
     // The engine marks a request's start (GpuArbiter::begin_request) and its decode (GpuArbiter::set_decoding).
     void begin_request() { arb_.begin_request(seq_); }
-    void set_decoding(bool on, bool greedy = true, bool cands = false, int64_t n_valid = 0) {
-        arb_.set_decoding(seq_, on, greedy, cands, n_valid);
+    void set_decoding(bool on, bool cands = false, int64_t n_valid = 0) {
+        arb_.set_decoding(seq_, on, cands, n_valid);
     }
     bool stale() const { return arb_.stale(seq_); }  // reset() before the next request (GpuArbiter::stale)
 

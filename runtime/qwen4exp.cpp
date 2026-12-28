@@ -2,7 +2,6 @@
 
 #include "runtime/head_build.hpp"
 #include "runtime/kv_session_helpers.hpp"
-#include "runtime/qwen_tail_replay.hpp"
 #include "runtime/mtp_inputs.hpp"
 #include "runtime/ngram_table.hpp"
 #include "runtime/prefill_profile.hpp"
@@ -3645,9 +3644,8 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
     const int64_t n4 = D.H * D.d;
     const bool wmma = prefill_math_ == PrefillMath::WmmaBf16;
 
-    FAF_CHECK(runs.size() <= kMaxLogits, fn, ": too many verify resolutions");
-    const KeepRun *prefix_batch[kMaxLogits];
-    size_t prefix_count = 0;
+    std::vector<KeepRun> prefix_batch;
+    prefix_batch.reserve(runs.size());
     for (const KeepRun &r : runs) {
         if (r.drop) {
             drop_verify(r.seq);
@@ -3667,28 +3665,25 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
         if (r.rows == R) {
             keep_verify_full(sq);
             sq.verify_carry = r.carry;
-        } else if (sq.pos3_host.empty() && act == Act::BF16 && r.rows <= 16 && (!wmma || r.rows < kWmmaMinTokens) &&
-                   std::in_range<int32_t>(sq.rope_delta)) {
-            prefix_batch[prefix_count++] = &r;
+        } else if (sq.pos3_host.empty() && act == Act::BF16 && r.rows <= 16 && (!wmma || r.rows < kWmmaMinTokens)) {
+            prefix_batch.push_back(r);
         } else {
             keep_verify_prefix_seq(sq, r.rows);
             sq.verify_carry = r.carry;
         }
     }
-    if (prefix_count == 0) return;
-    if (prefix_count == 1) {
-        Qwen4ExpSeqState &sq = *seqs_[(size_t)prefix_batch[0]->seq];
-        keep_verify_prefix_seq(sq, prefix_batch[0]->rows);
-        sq.verify_carry = prefix_batch[0]->carry;
+    if (prefix_batch.empty()) return;
+    if (prefix_batch.size() == 1) {
+        Qwen4ExpSeqState &sq = *seqs_[(size_t)prefix_batch[0].seq];
+        keep_verify_prefix_seq(sq, prefix_batch[0].rows);
+        sq.verify_carry = prefix_batch[0].carry;
         return;
     }
 
     try {
         mk_block_ = {};
-        const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
-        runtime::QwenTailReplay replay(runtime::qwen_batch_replay_enabled());
-        for (size_t off = 0; off < prefix_count; off += (size_t)kernels::kMaxFusedGdnBatch) {
-            const int cnt = (int)std::min<size_t>(prefix_count - off, (size_t)kernels::kMaxFusedGdnBatch);
+        for (size_t off = 0; off < prefix_batch.size(); off += (size_t)kernels::kMaxFusedGdnBatch) {
+            const int cnt = (int)std::min<size_t>(prefix_batch.size() - off, (size_t)kernels::kMaxFusedGdnBatch);
             if (mtp_) {
                 const Qwen4ExpModel::Layer &ml = m_.mtp().layer;
                 const int64_t mtp_row0 = D.hq * 2 * D.hd;
@@ -3697,20 +3692,23 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                 FAF_CHECK(mtp_row0 > 0 && mtp_qkv_stride > 0 && mtp_idx_k_offset >= 0,
                             "MTP keep_verify_batch offsets invalid");
                 for (int k = 0; k < cnt; ++k) {
-                    const KeepRun &r = *prefix_batch[off + (size_t)k];
+                    const KeepRun &r = prefix_batch[off + (size_t)k];
                     Qwen4ExpSeqState &sq = *seqs_[(size_t)r.seq];
                     const int64_t p0 = sq.verify_pos, rbase = sq.verify_row_base;
-                    replay.add_qsa(sq.verify_rows, {
-                        proj_.get() + (size_t)(rbase * mtp_qkv_stride + mtp_idx_k_offset) * e,
-                        p0 % kernels::kQsaBlock ? sq.tail_mtp[sq.verify_mtp_tail_cur].get() : nullptr,
-                        sq.tail_mtp[1 - sq.verify_mtp_tail_cur].get(), sq.d_block_table.get(),
-                        (int32_t)r.rows, (int32_t)p0, (int32_t)sq.rope_delta});
+                    const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
+                    if (!runtime::kv_verify_reuse_tail(p0, sq.verify_rows, kernels::kQsaBlock)) {
+                        kernels::qsa_block_keys(proj_.get() + (size_t)(rbase * mtp_qkv_stride + mtp_idx_k_offset) * e,
+                                                mtp_qkv_stride, r.rows, p0,
+                                                p0 % kernels::kQsaBlock ? sq.tail_mtp[sq.verify_mtp_tail_cur].get() : nullptr,
+                                                sq.tail_mtp[1 - sq.verify_mtp_tail_cur].get(), D.idx_d, ml.idx_k_norm, D.eps,
+                                                m_.inv_freq(), D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_,
+                                                m_.rope_scale(), mk_block_, sq.rope_delta, sq.d_block_table.get(),
+                                                page_stride);
+                    }
                     FAF_HIP_CHECK(hipMemcpyAsync(sq.mtp_prev.get(), x_.get() + (size_t)((rbase + r.rows - 1) * n4) * e,
                                                    (size_t)n4 * e, hipMemcpyDeviceToDevice, stream_),
                                     "Qwen4ExpSession::keep_verify_batch: MTP previous streams");
                 }
-                replay.flush_qsa(mtp_qkv_stride, D.idx_d, ml.idx_k_norm, D.eps, m_.inv_freq(), D.rot,
-                                 kv_pool_->mtp_bk_base(), m_.rope_scale(), page_stride, stream_);
             }
             for (int64_t i = 0; i < D.layers; ++i) {
                 const Qwen4ExpModel::Layer &l = m_.layer(i);
@@ -3718,7 +3716,7 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                 if (!D.is_attention[li]) {
                     kernels::FusedGdnRun gbatch[kernels::kMaxFusedGdnBatch];
                     for (int k = 0; k < cnt; ++k) {
-                        const KeepRun &r = *prefix_batch[off + (size_t)k];
+                        const KeepRun &r = prefix_batch[off + (size_t)k];
                         Qwen4ExpSeqState &sq = *seqs_[(size_t)r.seq];
                         gbatch[k] = {verify_gdn_in_[li].get() + (size_t)(sq.verify_row_base * D.gstride) * e,
                                      sq.conv_state[li].get(), sq.conv_spare[li].get(),
@@ -3728,37 +3726,40 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                         gbatch, cnt, {0, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz, D.conv_c + D.gz + D.gv},
                         D.conv_c, l.conv_w, l.A_log, l.dt_bias, l.gdn_norm, D.eps, act, stream_);
                     for (int k = 0; k < cnt; ++k) {
-                        Qwen4ExpSeqState &sq = *seqs_[(size_t)prefix_batch[off + (size_t)k]->seq];
+                        Qwen4ExpSeqState &sq = *seqs_[(size_t)prefix_batch[off + (size_t)k].seq];
                         std::swap(sq.conv_state[li], sq.conv_spare[li]);
                         std::swap(sq.rec_state[li], sq.rec_spare[li]);
                     }
                 } else {
                     const int ai = attn_idx_[li];
-                    const int64_t W = D.hkv * D.hd;
+                    const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
                     for (int k = 0; k < cnt; ++k) {
-                        const KeepRun &r = *prefix_batch[off + (size_t)k];
+                        const KeepRun &r = prefix_batch[off + (size_t)k];
                         Qwen4ExpSeqState &sq = *seqs_[(size_t)r.seq];
-                        const int32_t p0 = (int32_t)sq.verify_pos, rows = (int32_t)r.rows;
+                        const int64_t p0 = sq.verify_pos;
                         const int32_t *bt = sq.d_block_table.get();
-                        const int cur = sq.verify_tail_cur;
-                        replay.add_qsa(sq.verify_rows, {
-                            sq.verify_in[li].get(), p0 % kernels::kQsaBlock ? sq.tail[cur][li].get() : nullptr,
-                            sq.tail[1 - cur][li].get(), bt, rows, p0, (int32_t)sq.rope_delta});
-                        if (kv_format_ == KvFormat::Q8) {
-                            const uint8_t *kv = sq.verify_in[li].get() + (size_t)(kMaxLogits * D.idx_d) * e;
-                            replay.add_kv8(sq.verify_rows, {
-                                kv, kv + (size_t)W * e, p0 % kernels::kKv8Group ? sq.kv8_tail[cur][li].get() : nullptr,
-                                sq.kv8_tail[1 - cur][li].get(), bt, rows, p0});
+                        if (!runtime::kv_verify_reuse_tail(p0, sq.verify_rows, kernels::kQsaBlock)) {
+                            kernels::qsa_block_keys(sq.verify_in[li].get(), D.idx_d, r.rows, p0,
+                                                    p0 % kernels::kQsaBlock ? sq.tail[sq.verify_tail_cur][li].get() : nullptr,
+                                                    sq.tail[1 - sq.verify_tail_cur][li].get(), D.idx_d, l.idx_k_norm, D.eps,
+                                                    m_.inv_freq(), D.rot, kv_pool_->attn_bk_base(ai), kKvPageQsaBlocks, act,
+                                                    stream_, m_.rope_scale(), mk_block_, sq.rope_delta, bt, page_stride);
+                        }
+                        if (kv_format_ == KvFormat::Q8 &&
+                            !runtime::kv_verify_reuse_tail(p0, sq.verify_rows, kernels::kKv8Group)) {
+                            const int64_t W = D.hkv * D.hd;
+                            const uint8_t *rows_kv = sq.verify_in[li].get() + (size_t)(kMaxLogits * D.idx_d) * e;
+                            kernels::kv8_commit(rows_kv, rows_kv + (size_t)W * e, 2 * W, r.rows, p0,
+                                                p0 % kernels::kKv8Group ? sq.kv8_tail[sq.verify_tail_cur][li].get() : nullptr,
+                                                sq.kv8_tail[1 - sq.verify_tail_cur][li].get(),
+                                                kv_pool_->attn_kv_base(ai), kKvPageSize, W, act, kv8_err_.get() + li * 3,
+                                                stream_, bt, page_stride);
                         }
                     }
-                    replay.flush_qsa(D.idx_d, D.idx_d, l.idx_k_norm, D.eps, m_.inv_freq(), D.rot,
-                                     kv_pool_->attn_bk_base(ai), m_.rope_scale(), page_stride, stream_);
-                    if (replay.nk)
-                        replay.flush_kv8(W, kv_pool_->attn_kv_base(ai), kv8_err_.get() + li * 3, page_stride, stream_);
                 }
             }
             for (int k = 0; k < cnt; ++k) {
-                const KeepRun &r = *prefix_batch[off + (size_t)k];
+                const KeepRun &r = prefix_batch[off + (size_t)k];
                 Qwen4ExpSeqState &sq = *seqs_[(size_t)r.seq];
                 const int64_t p0 = sq.verify_pos;
                 if (D.ple_layer >= 0) {
@@ -3770,9 +3771,9 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                 }
                 PleHistory h = sq.verify_hist;
                 if (D.ple_layer >= 0) {
-                    int64_t tok[16], out[16 * 16];
-                    std::copy_n(sq.verify_ids.begin(), r.rows, tok);
-                    ple_ngram_ids(m_.ngram_rows().hash_params(), tok, r.rows, h, out);
+                    std::vector<int64_t> tok(sq.verify_ids.begin(), sq.verify_ids.begin() + r.rows),
+                        out((size_t)(r.rows * 16));
+                    ple_ngram_ids(m_.ngram_rows().hash_params(), tok.data(), r.rows, h, out.data());
                 }
                 sq.ple_hist = h;
                 sq.pos = p0 + r.rows;

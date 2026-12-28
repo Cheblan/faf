@@ -165,12 +165,6 @@ void test_acceptance_and_length() {
         acc.reset();
         acc.steps(0, 2, 0, 4, q);
         FAF_CHECK(std::equal(q, q + 4, q0), "reset restores the priors");
-        acc.observe(0, 2, 0, 12, 0, false, false);
-        acc.steps(0, 2, 0, 4, q);
-        FAF_CHECK(std::equal(q, q + 4, q0), "a rejected first copy token was never a head prediction");
-        acc.observe(0, 2, 0, 12, 12, false, false);
-        acc.steps(0, 2, 0, 4, q);
-        FAF_CHECK(q[0] == q0[0] && q[1] > q0[1] && q[2] > q0[2], "direct copies train only later positions");
 
         // Line starts. A request whose chains are rejected at every line start (a diff): such a position's chance falls,
         // the positions inside a line keep theirs. Accepted there (a file written out): no penalty.

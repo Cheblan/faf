@@ -259,8 +259,7 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     const int n = be_.n_seqs();
     FAF_CHECK(n >= 1 && n <= 16, "Engine: the backend holds ", n, " conversations, expected 1..16");
     arbiter_ = std::make_unique<GpuArbiter>(be_);
-    arbiter_->set_hw_profile(&options_.mtp_hw_profile,
-                             options_.mtp_group_profile ? &*options_.mtp_group_profile : nullptr);
+    arbiter_->set_hw_profile(&options_.mtp_hw_profile);
     arbiter_->set_prefill_yield_batches(options_.prefill_yield_batches);
     for (int k = 0; k < n; ++k) {
         auto sl = std::make_unique<Slot>();
@@ -1212,9 +1211,6 @@ void Engine::run(Job &job, Slot &sl) {
     const bool is_greedy = (req.sampling.temperature == 0.0);
     const MtpRuntimeConfig mtp_cfg = get_mtp_config(is_greedy);
     const Options::MtpGateRule active_gate = mtp_cfg.gate_rule;
-    const bool compare_group = is_greedy && options_.mtp_group_profile && active_gate == Options::MtpGateRule::Cost;
-    const bool apply_group = compare_group && options_.mtp_group_apply;
-    MtpGateTrace group_pre, group_post;
     GenerationSink &sink = *job.sink;
     GenerationResult res;
     int64_t generated_counted = 0;  // of res.completion_tokens, already in stats_.generated_tokens (per decode step)
@@ -1358,19 +1354,6 @@ void Engine::run(Job &job, Slot &sl) {
             win_finish(t_done, ttft_s, sl.last_turn_seconds, res.decode_ms / 1e3, fwd, ttft_s > 0);
         }
         log_detail(res);
-        if (compare_group && log_enabled(LogLevel::Debug)) {
-            const auto log_gate = [&](const char *stage, const MtpGateTrace &g) {
-                if (!g.checks) return;
-                slog_event(LogLevel::Debug, "mtp",
-                           "group cost %s %s: checks=%lld actual_pass=%lld base_pass=%lld group_pass=%lld "
-                           "changed=%lld mean_base_cost_ms=%.4f mean_group_cost_ms=%.4f",
-                           apply_group ? "greedy" : "shadow", stage, (long long)g.checks,
-                           (long long)(apply_group ? g.group_pass : g.base_pass), (long long)g.base_pass,
-                           (long long)g.group_pass, (long long)g.changed, g.base_ms / g.checks, g.group_ms / g.checks);
-            };
-            log_gate("pre", group_pre);
-            log_gate("post", group_post);
-        }
         job.result_sent = true;  // the worker's guard leaves the one-delivery duty to this call
         job.finish_reason = res.finish_reason;
         sink.on_done(res);       // sinks must not throw (GenerationSink's contract, serve/engine.hpp)
@@ -1717,9 +1700,9 @@ void Engine::run(Job &job, Slot &sl) {
             Engine &e;
             Slot &sl;
             SeqBackend *p;
-            explicit Decoding(Engine &e, Slot &sl, SeqBackend *q, double t, bool greedy, bool cands, int64_t n_valid)
+            explicit Decoding(Engine &e, Slot &sl, SeqBackend *q, double t, bool cands, int64_t n_valid)
                 : e(e), sl(sl), p(q) {
-                if (p) p->set_decoding(true, greedy, cands, n_valid);
+                if (p) p->set_decoding(true, cands, n_valid);
                 e.begin_decode(sl, t);
             }
             void end(double t) {
@@ -1728,7 +1711,7 @@ void Engine::run(Job &job, Slot &sl) {
                 e.end_decode(sl, t);
             }
             ~Decoding() { end(now_s()); }
-        } decoding{*this, sl, sl.proxy.get(), t_first, is_greedy, cands, n_valid};
+        } decoding{*this, sl, sl.proxy.get(), t_first, cands, n_valid};
 
         Sampler sampler(req.sampling, tok_.size());
         live_sampler = &sampler;
@@ -1949,15 +1932,6 @@ void Engine::run(Job &job, Slot &sl) {
         // Suffix drafting (serve/suffix_draft.hpp): the slot's index follows sl.seq (synced here, appended per step -
         // sl.seq only grows inside this loop).
         const bool suffix_on = options_.suffix_draft && sl.be->has_mtp();
-        const bool adaptive = suffix_on && options_.suffix_adaptive && is_greedy && slots_.size() == 1 &&
-                              req.image_pos3.empty() && !so;
-        const bool can_skip_probe = adaptive && be_.rebuilds_mtp_on_verify();
-        constexpr int64_t kCopyProof = 10;
-        const int64_t copy_limit = adaptive ? std::min({options_.suffix_draft_max, be_.max_chunk() - 1,
-                                                         be_.max_verify_rows() - 1}) : options_.suffix_draft_max;
-        const int64_t suffix_limit = adaptive ? std::min(kCopyProof, copy_limit) : copy_limit;
-        int64_t copy_next = -1;
-        bool copy_lookup = false;
         const int suffix_regime = is_greedy ? 0 : 1;
         // Persists per slot/regime across turns so short tool-call turns inherit the model's observed head rate.
         HeadRate &head_rate = sl.suffix_head_rate[suffix_regime];
@@ -2010,7 +1984,7 @@ void Engine::run(Job &job, Slot &sl) {
             return std::string();
         };
         const int64_t spec_max =
-            std::max<int64_t>(1, std::max<int64_t>(mtp_cfg.draft, suffix_on ? suffix_limit : 0));
+            std::max<int64_t>(1, std::max<int64_t>(mtp_cfg.draft, suffix_on ? options_.suffix_draft_max : 0));
         std::vector<Sampler::TruncDist> q_store((size_t)spec_max);
         std::vector<LmBackend::MtpDraftCands> draft_cands_store;
         if (leviathan) draft_cands_store.resize((size_t)spec_max);
@@ -2204,6 +2178,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                     }
                 }
+                const int64_t steps = std::min(draft_max, room);
                 std::vector<int32_t> ids{id};
                 // Each token's PLE rows start loading as soon as it is known, while the next draft runs - so the
                 // verify (or id's own forward, when no draft passes) finds them in the row cache.
@@ -2234,7 +2209,7 @@ void Engine::run(Job &job, Slot &sl) {
                 // earlier repeat. Verified instead of the head's chain when the head's first draft agrees with its first
                 // token and its best length's expected tokens per ms (the verify cost curve, SuffixAcceptance) beat the
                 // head's rate in this request (HeadRate: its full chain, then what its rounds against a chain give).
-                // Price one step for agreement even when a confirmed Qwen copy can skip the probe.
+                // The head's step-0 draft is the agreement check, so a suffix round costs one draft step and one verify.
                 if (suffix_on && !head_rate.started())
                     head_rate.start(0.85 * (double)(draft_max + 1),
                                     (double)verify_cost_at(draft_max + 1, true) +
@@ -2248,9 +2223,9 @@ void Engine::run(Job &job, Slot &sl) {
                 bool sfx_line_whole = false, sfx_line_single = false;
                 int64_t sfx_line_next = -1;
                 sfx.clear();
-                int64_t sfx_cap = suffix_on ? std::min<int64_t>(suffix_limit, room) : 0;
+                int64_t sfx_cap = suffix_on ? std::min<int64_t>(options_.suffix_draft_max, room) : 0;
                 if (suffix_on)
-                    sfx_cap = std::min(sfx_cap, arbiter_->suggested_draft_max(sl.index, suffix_limit,
+                    sfx_cap = std::min(sfx_cap, arbiter_->suggested_draft_max(sl.index, options_.suffix_draft_max,
                                                                               arbiter_->backend().max_verify_rows()));
                 // sfx holds a proposed chain: cut it at what a draft never carries, choose its length.
                 const auto sfx_choose = [&](int cls) {
@@ -2276,9 +2251,7 @@ void Engine::run(Job &job, Slot &sl) {
                         },
                         &r_sfx);
                     sfx_worth = r_sfx > head_rate.rate();
-                    if (sfx_k > 0) ++res.suffix_candidates;
                 };
-                int64_t copy_start = -1;
                 if (suffix_on) {
                     sl.suffix.append(sl.seq);
                     const int64_t n_seq = (int64_t)sl.seq.size();
@@ -2309,33 +2282,12 @@ void Engine::run(Job &job, Slot &sl) {
                         sfx_line_seen = std::max(sfx_line_seen, n_seq + 1);
                     }
                     if (m.len > 0 && sfx_cap > 0) {
-                        int64_t limit = sfx_cap;
-                        if (adaptive) {
-                            const int64_t end = lookup ? sl.suffix_lookup.size() : sfx_gen_start;
-                            if (m.next == copy_next && lookup == copy_lookup && m.len >= kCopyProof) {
-                                // The longer chain must fit the current page without advancing page reservation.
-                                const int64_t left = runtime::kKvPageSize - (n_seq & runtime::kKvPageMask) - 2;
-                                limit = std::max(limit, std::min({copy_limit, room, left, end - m.next}));
-                            }
-                            if (m.next + kCopyProof <= end) copy_start = m.next, copy_lookup = lookup;
-                        }
                         // The slot's own history runs on into id; the lookup view just ends.
-                        (lookup ? sl.suffix_lookup : sl.suffix).continuation(m, lookup ? -1 : id, limit, sfx);
+                        (lookup ? sl.suffix_lookup : sl.suffix).continuation(m, lookup ? -1 : id, sfx_cap, sfx);
                         sfx_choose(SuffixAcceptance::match_class(m.len));
                     }
-                    copy_next = -1;
                 }
 
-                // Only an uninterrupted copy from the same source can exceed kCopyProof here.
-                // Qwen rebuilds every MTP cache row at verify. Mistral can reuse the step-zero projection.
-                const bool direct = can_skip_probe && sfx_k > kCopyProof && sfx_worth &&
-                                    draft_max > 0 && mtp_backoff_tier == 0 && !prev_round_rollback;
-                if (direct) {
-                    ids.insert(ids.end(), sfx.begin(), sfx.begin() + sfx_k);
-                    suffix_round = true;
-                    sl.be->prefetch_ple(ids, 1);
-                }
-                const int64_t steps = direct ? 0 : std::min(draft_max, room);
                 float P_cum = 1.0f;
                 // The observation array covers the whole draft range the LUT models (kMaxK = 15, matching
                 // mtp-draft 1..15), not kMtpMaxDraft (4): that constant only buckets mtp_reject_at. A shorter array
@@ -2357,48 +2309,26 @@ void Engine::run(Job &job, Slot &sl) {
 
                 for (int64_t step = 0; step < steps; ++step) {
                     const int64_t k_curr = step;
-                    GpuArbiter::GroupTiming timing;
-                    if (n_dec > 1) {
-                        if (compare_group) timing = arbiter_->group_timing(k_curr + 1, cands, n_valid);
-                        else {
-                            timing.drafters = arbiter_->active_drafting_count();
-                            timing.pending_rows = arbiter_->pending_verify_rows();
-                        }
-                    }
-                    const int m = timing.drafters;
-                    const int64_t pending_rows = timing.pending_rows;
+                    const int m = (n_dec > 1) ? arbiter_->active_drafting_count() : 1;
+                    const int64_t pending_rows = (n_dec > 1) ? arbiter_->pending_verify_rows() : 0;
                     const int64_t M_curr = pending_rows + (int64_t)m * (k_curr + 1);
                     const float v_curr = verify_cost_at(M_curr, is_solo);
                     const float v_next = verify_cost_at(M_curr + m, is_solo);
                     const float delta_verify = ((v_next - v_curr) / (float)m) * sv;
                     const float c_draft = (mtp_cfg.hw_profile.get_draft_cost(m, (int)slots_.size()) + pos_draft_extra) * sd;
                     const float delta_T = (c_draft / (float)m) + delta_verify;
-                    MtpStepCost proposed{};
-                    if (timing.available()) {
-                        proposed = options_.mtp_group_profile->group_step_cost(
-                            m, (int)slots_.size(), pending_rows, k_curr + 1, timing.sd, timing.sv, pos_draft_extra,
-                            [&](int64_t rows) { return sl.be->mtp_verify_extra_ms(cur_pos, rows); });
-                    }
 
                     // Stage 1: Pre-draft check (Cost mode only)
                     // Under Renewal-Reward Bellman option value, Auto LUT tests expected net benefit over the
                     // unbiased seen_bins distribution against draft step cost; Static keeps optimistic p=1.0 check.
-                    // Only a competitive chain needs to force the head's agreement check in adaptive mode.
-                    const bool probe = step == 0 && sfx_k > 0 && (!adaptive || sfx_worth);
-                    if (active_gate == Options::MtpGateRule::Cost && !probe) {
+                    // (A suffix candidate keeps step 0: the head's first draft is its agreement check.)
+                    if (active_gate == Options::MtpGateRule::Cost && !(step == 0 && sfx_k > 0)) {
                         if (is_auto_lut) {
-                            if (timing.available()) {
-                                const auto values = active_lut.paired_option_values(mtp_regime, step, P_cum, tau_global,
-                                    delta_verify, timing.tau, proposed.verify_ms, avg_rb_only_ms);
-                                if (group_pre.stop(values.first, c_draft / (float)m, values.second, proposed.draft_ms,
-                                                   apply_group)) break;
-                            } else if (active_lut.expected_option_value(mtp_regime, step, P_cum, tau_global,
-                                                                        delta_verify, avg_rb_only_ms) <= c_draft / (float)m) {
+                            const float draft_cost_eff = c_draft / (float)m;
+                            if (active_lut.expected_option_value(mtp_regime, step, P_cum, tau_global, delta_verify,
+                                                                 avg_rb_only_ms) <= draft_cost_eff) {
                                 break;
                             }
-                        } else if (timing.available()) {
-                            if (group_pre.stop(P_cum * tau_global, delta_T, P_cum * timing.tau,
-                                               proposed.total_ms(), apply_group)) break;
                         } else if (P_cum * tau_global <= delta_T) {
                             break;
                         }
@@ -2552,7 +2482,6 @@ void Engine::run(Job &job, Slot &sl) {
                         // drafter selection, HedgeSpec arXiv 2510.20064), so a bucket whose estimate is low still learns.
                         sfx_cf = !leviathan;
                         sfx_declined = true;
-                        ++res.suffix_declines;
                     }
                     if (d == im_end_ || d == eot_) break;
                     // A <tool_call> drafted inside the think block might need the think close fed ahead of it: no draft.
@@ -2575,11 +2504,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                         const float P_cum_next = P_cum * p_next;
 
-                        const float charge = is_auto_lut ? delta_verify : delta_T;
-                        if (timing.available()
-                                ? group_post.stop(P_cum_next * tau_global, charge, P_cum_next * timing.tau,
-                                                  is_auto_lut ? proposed.verify_ms : proposed.total_ms(), apply_group)
-                                : P_cum_next * tau_global <= charge) {
+                        if (P_cum_next * tau_global <= (is_auto_lut ? delta_verify : delta_T)) {
                             // Marginal addition does not improve global throughput (Renewal-Reward criterion)
                             break;
                         }
@@ -2689,13 +2614,8 @@ void Engine::run(Job &job, Slot &sl) {
                         active_lut.update(mtp_regime, lut_obs, lut_obs_n, static_cast<int>(acc), ended || cut);
                     }
                     if (suffix_round) {  // the head's rate stays the head's: it is what a suffix draft must beat
-                        sl.suffix_acc.observe(suffix_regime, sfx_cls, sfx_lines, k, acc, ended || cut, !direct);
+                        sl.suffix_acc.observe(suffix_regime, sfx_cls, sfx_lines, k, acc, ended || cut);
                         ++res.suffix_rounds, res.suffix_drafted_tokens += k, res.suffix_accepted_tokens += acc;
-                        if (adaptive && sfx_cls != SuffixAcceptance::kPrefix) {
-                            if (k > kCopyProof) ++res.suffix_extensions;
-                            if (copy_start >= 0 && acc == k && k >= kCopyProof && !ended && !cut)
-                                copy_next = copy_start + k + 1;  // the next round supplies its own first token
-                        }
                         if (sfx_cls == SuffixAcceptance::kPrefix) ++res.suffix_line_rounds;
                         // A line-prefix chain accepted to its line's end: the source line after it is due.
                         if (sfx_line_whole && acc == k) {
@@ -2726,8 +2646,9 @@ void Engine::run(Job &job, Slot &sl) {
                         if (sfx_declined) head_rate.observe((double)round_E, (double)round_T, (double)decay);
                     }
                     arbiter_->report_slot_acceptance(sl.index, 1 + (int)acc);
-                    // Count agreement probes toward recovery, but a direct extension never queried the head.
-                    if (!direct && active_gate == Options::MtpGateRule::Cost) {
+                    // A suffix round counts too: it starts only when the head's first draft agrees with the copy, so acc >= 1
+                    // is that draft's hit. Skipped, the probes inside a copied run never turn drafting back on.
+                    if (active_gate == Options::MtpGateRule::Cost) {
                         const bool hit0 = (acc >= 1);
                         mtp_step0_ema = 0.80f * mtp_step0_ema + 0.20f * (hit0 ? 1.0f : 0.0f);
                         mtp_step0_hit_streak = hit0 ? (mtp_step0_hit_streak + 1) : 0;

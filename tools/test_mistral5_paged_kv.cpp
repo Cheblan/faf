@@ -112,6 +112,12 @@ void test_verify_tail_bits() {
 }
 
 void test_verify_tail() {
+    // QSA blocks span four rows. KV8 groups span 32.
+    for (int64_t group : {4, 32})
+        for (int64_t pos = 0; pos < 2 * group; ++pos)
+            for (int64_t rows = 2; rows <= 64; ++rows)
+                FAF_CHECK(runtime::kv_verify_reuse_tail(pos, rows, group) == (pos / group == (pos + rows) / group),
+                          "tail boundary mismatch at ", pos, " + ", rows, ", group ", group);
     test_verify_tail_bits<uint16_t>();
     test_verify_tail_bits<uint32_t>();
 }

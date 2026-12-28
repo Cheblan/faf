@@ -15,7 +15,7 @@
 // Usage: bench_suffix_replay <tokenizer.json> <corpus.jsonl> [--profile 35b|125b] [--head preset,k=v,...] [--seed N]
 //            [--variant name:k=v,...]... [--kinds a,b] [--limit N] [--threads N] [--json out.json]
 //            [--cases 1] [--trace <id substring>] [--clock decode|stream]
-//   variant keys: suffix=on|off  adaptive=on|off  max=<suffix-draft-max>  min=<suffix-min-match>  draft=<mtp-draft>
+//   variant keys: suffix=on|off  max=<suffix-draft-max>  min=<suffix-min-match>  draft=<mtp-draft>
 //   --head: a preset (weak | mid | strong) and / or fields, e.g. --head strong,follow=0.3
 //   --cases 1: one line per turn as well; --trace: the decode forwards of the turns whose id holds the substring
 //   --clock: what a turn's time is - decode (default): all its decode forwards; stream: those between its first and
@@ -254,7 +254,6 @@ public:
     void keep_verify_prefix(const std::vector<int32_t> &, int64_t rows) override { cut(verify_at_ + rows), kept(rows); }
 
     bool has_mtp() const override { return true; }
-    bool rebuilds_mtp_on_verify() const override { return true; }
     Top2 forward_mtp_top2(int32_t token_id, int64_t step, float) override {
         ++counts.draft_steps, ++drafts_;
         const int64_t at = (int64_t)ctx_.size() + step;  // token_id's position; the draft is the token after it
@@ -378,7 +377,6 @@ Engine::Options options_of(const Variant &v, const Profile &p) {
     o.mtp_hw_profile.solo_verify_latencies = p.verify_ms;
     for (const auto &[k, val] : v.set) {
         if (k == "suffix") o.suffix_draft = val == "on";
-        else if (k == "adaptive") o.suffix_adaptive = val == "on";
         else if (k == "max") o.suffix_draft_max = std::atoll(val.c_str());
         else if (k == "min") o.suffix_min_match = std::atoi(val.c_str());
         else if (k == "draft") o.mtp_draft = std::atoll(val.c_str());
@@ -389,14 +387,12 @@ Engine::Options options_of(const Variant &v, const Profile &p) {
 
 struct Outcome {
     int64_t tokens = 0, forwards = 0, rows = 0, suffix_rounds = 0, suffix_drafted = 0, suffix_accepted = 0;
-    int64_t candidates = 0, declines = 0, extensions = 0, steps = 0;
     double ms = 0;  // by --clock
     int64_t first_chunk = 0, last_chunk = 0;  // decode forwards done at the turn's first / last streamed chunk
     std::vector<Forward> trace;  // --trace: the first pass's decode forwards
     void operator+=(const Outcome &o) {
         tokens += o.tokens, forwards += o.forwards, rows += o.rows, suffix_rounds += o.suffix_rounds;
         suffix_drafted += o.suffix_drafted, suffix_accepted += o.suffix_accepted, ms += o.ms;
-        candidates += o.candidates, declines += o.declines, extensions += o.extensions, steps += o.steps;
     }
 };
 
@@ -433,8 +429,6 @@ Outcome replay(const Tokenizer &tok, const Case &c, const Variant &v, const Prof
             out.tokens = res.completion_tokens;
             out.suffix_rounds = res.suffix_rounds, out.suffix_drafted = res.suffix_drafted_tokens;
             out.suffix_accepted = res.suffix_accepted_tokens;
-            out.candidates = res.suffix_candidates, out.declines = res.suffix_declines;
-            out.extensions = res.suffix_extensions, out.steps = first.draft_steps;
             if (trace) out.trace = be.forwards;
             for (int64_t rows = 1; rows <= kRowsMax; ++rows) {
                 out.forwards += first.verifies[rows], out.rows += first.verifies[rows] * rows;
@@ -613,10 +607,6 @@ int main(int argc, char **argv) {
             row.set("rows", json::Value::integer(sum.rows)), row.set("suffix_rounds", json::Value::integer(sum.suffix_rounds));
             row.set("suffix_drafted", json::Value::integer(sum.suffix_drafted));
             row.set("suffix_accepted", json::Value::integer(sum.suffix_accepted));
-            row.set("suffix_candidates", json::Value::integer(sum.candidates));
-            row.set("suffix_declines", json::Value::integer(sum.declines));
-            row.set("suffix_extensions", json::Value::integer(sum.extensions));
-            row.set("draft_steps", json::Value::integer(sum.steps));
             report.push(std::move(row));
         }
     }
