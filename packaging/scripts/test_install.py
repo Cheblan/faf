@@ -15,7 +15,7 @@ import unittest
 
 
 HF_FIXTURES = {
-    "Cheblan/Qwen4-35B-A3B-faf": {
+    "Cheblan/ThinkingCap-Qwen4-35B-A3B-faf": {
         "sha": "939a2658c513e18644e96b96d36a7543737dd940",
         "siblings": [
             {"rfilename": "tokenizer.json", "size": 9833554},

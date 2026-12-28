@@ -2,7 +2,7 @@
   {
     "id": "qwen4-35b-a3b",
     "name": "Qwen4 35B A3B · Speedy",
-    "repo": "Cheblan/Qwen4-35B-A3B-faf",
+    "repo": "Cheblan/ThinkingCap-Qwen4-35B-A3B-faf",
     "dir": "Qwen4-35B-A3B-faf",
     "files": [
       "tokenizer.json",
@@ -13,10 +13,6 @@
       "weights_speedy.faf"
     ],
     "alternatives": [
-      {
-        "name": "Qwen4 35B A3B · Classic",
-        "weights": "weights.faf"
-      },
       {
         "name": "Qwen4 35B A3B · Near-Native",
         "weights": "weights_near_native.faf"

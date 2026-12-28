@@ -38,12 +38,16 @@ When you choose a custom path, a systemd drop-in binds that host directory to `/
 
 ### Manually installed packages
 
-Use the bundled `faf-allow` helper for a read-only model library. It grants `rX` on parent directories and models, plus `rwX` for the engine on `prompt-cache`. For paths under `/home`, it configures systemd drop-ins. Applying this helper to an installer-managed tree can reset the Web UI's write ACLs.
+Use the bundled `faf-allow` helper to configure ACLs and systemd drop-ins. By default it grants `rX` for `faf` and `rwX` for `faf-webui` on the models directory (plus `ReadWritePaths` on `faf-webui.service` so Web UI model downloads work under `ProtectSystem=strict`), and `rwX` for `faf` on `prompt-cache`. Pass `--read-only` to keep the model library read-only for `faf-webui`. For paths under `/home` or `/root`, it also sets `ProtectHome=read-only`.
+
+The default `faf-webui.service` unit includes `ReadWritePaths=/var/lib/faf/profiles -/models`, so `/models` is writable once ACLs are granted. For custom paths without `install.sh`, either bind-mount your directory onto `/models` (`BindPaths="/path/to/models":/models` in drop-ins for both services) or point `--models-dir` at it.
 
 ```bash
 sudo faf-allow /path/to/models --cache-dir /path/to/models/prompt-cache
-# or without a disk prompt-cache:
+# without a disk prompt-cache:
 sudo faf-allow /path/to/models --no-cache
+# read-only model library (disables Web UI downloads):
+sudo faf-allow /path/to/models --read-only
 ```
 
 `daemon-reload` and `try-restart` only run when drop-in contents actually change.
