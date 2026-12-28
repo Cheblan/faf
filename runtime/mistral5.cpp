@@ -399,10 +399,10 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
       elem_bytes_(model.act() == Act::BF16 ? 2 : 4), use_mtp_(use_mtp && model.has_mtp()), kv_q8_(kv_q8) {
     FAF_CHECK(cap_ > 0 && max_chunk_ > 0 && n_seqs_ >= 1, "Mistral5Session: invalid dims");
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
-    const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // = 0 disables; see run_block
-    overlap_launches_ = (overlap_env == nullptr || std::strcmp(overlap_env, "0") != 0);
     const char *decode_wr = std::getenv("FAF_M5_DECODE_WR");
     decode_wr_ = decode_wr && std::strcmp(decode_wr, "1") == 0;
+    const char *overlap_env = std::getenv("FAF_M5_OVERLAP");  // = 0 disables; see run_block
+    overlap_launches_ = (overlap_env == nullptr || std::strcmp(overlap_env, "0") != 0);
     const char *prefill_overlap_env = std::getenv("FAF_M5_PREFILL_OVERLAP");  // = 0 disables; see RoutedFork
     if (prefill_overlap_env == nullptr || std::strcmp(prefill_overlap_env, "0") != 0) {
         FAF_HIP_CHECK(hipStreamCreateWithFlags(&routed_stream_, hipStreamNonBlocking), "Mistral5Session routed_stream");
@@ -2767,19 +2767,19 @@ void Mistral5Session::run_mtp_body(int seq, int32_t token_id, int64_t step) {
 
 void Mistral5Session::run_mtp_batch(std::span<const MtpDraftRun> runs) {
     const auto n = static_cast<int64_t>(runs.size());
-    EmbIds16 ids{};
-    FAF_CHECK(use_mtp_ && n > 0 && n <= std::min(max_chunk_, kMaxVerifyRows) && runs.size() <= std::size(ids.v),
-              "invalid Mistral 5 MTP batch: ", n, " rows");
+    FAF_CHECK(use_mtp_ && n > 0 && n <= std::min(max_chunk_, kMaxVerifyRows), "invalid Mistral 5 MTP batch");
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const auto &mtp = model_.mtp();
     const size_t stride = dm.d * elem_bytes_;
     std::array<Segment, kMaxVerifyRows> segments;
+    EmbIds16 ids{};
     auto *emb = mtp_emb_batch_.get();
     auto *h = mtp_h_batch_.get();
     auto *cat = mtp_cat_batch_.get();
     const auto *h_src = h;
     auto *chain = emb;
+    FAF_CHECK(runs.size() <= std::size(ids.v), "too many Mistral 5 draft IDs: ", n);
     for (int64_t i = 0; i < n; ++i) {
         const auto &r = runs[i];
         for (int64_t j = 0; j < i; ++j) FAF_CHECK(runs[j].seq != r.seq, "duplicate MTP sequence");
