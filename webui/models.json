@@ -1,9 +1,9 @@
 [
   {
-    "id": "qwen4-35b-a3b",
-    "name": "Qwen4 35B A3B · Speedy",
+    "id": "thinkingcap-qwen4-35b-a3b",
+    "name": "ThinkingCap Qwen4 35B A3B · Speedy (Recommended)",
     "repo": "Cheblan/ThinkingCap-Qwen4-35B-A3B-faf",
-    "dir": "Qwen4-35B-A3B-faf",
+    "dir": "ThinkingCap-Qwen4-35B-A3B-faf",
     "files": [
       "tokenizer.json",
       "config.json",
@@ -14,14 +14,14 @@
     ],
     "alternatives": [
       {
-        "name": "Qwen4 35B A3B · Near-Native",
+        "name": "ThinkingCap Qwen4 35B A3B · Near-Native",
         "weights": "weights_near_native.faf"
       }
     ]
   },
   {
-    "id": "qwen3.8-flash-next",
-    "name": "Qwen 3.8 Flash Next",
+    "id": "thinkingcap-qwen3.8-flash-next",
+    "name": "ThinkingCap Qwen 3.8 Flash Next (Recommended)",
     "repo": "Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf",
     "dir": "Thinking-Cap-Qwen-3.8-FN-faf",
     "files": [

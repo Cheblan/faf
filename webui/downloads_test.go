@@ -85,19 +85,19 @@ func TestDownloadCatalogMatchesProfiles(t *testing.T) {
 }
 
 func TestQwen4CatalogVariant(t *testing.T) {
-	const id = "qwen4-35b-a3b"
-	const bundle = "Qwen4-35B-A3B-faf"
+	const id = "thinkingcap-qwen4-35b-a3b"
+	const bundle = "ThinkingCap-Qwen4-35B-A3B-faf"
 	root := filepath.Join(t.TempDir(), "my models")
 	classic := filepath.Join(root, bundle, "weights.faf")
 	speedy := filepath.Join(root, bundle, "weights_speedy.faf")
 	for _, tc := range []struct {
 		name, profile, seed, want, file string
 	}{
-		{"no template", "", "", "Speedy", "weights_speedy.faf"},
-				{"new template", "", "weights_speedy.faf", "Speedy", "weights_speedy.faf"},
-				{"saved speedy", speedy, "weights.faf", "Speedy", "weights_speedy.faf"},
+		{"no template", "", "", "Speedy (Recommended)", "weights_speedy.faf"},
+		{"new template", "", "weights_speedy.faf", "Speedy (Recommended)", "weights_speedy.faf"},
+		{"saved speedy", speedy, "weights.faf", "Speedy (Recommended)", "weights_speedy.faf"},
 		{"saved Q8", filepath.Join(root, bundle, "weights_near_native.faf"), "weights_speedy.faf", "Near-Native", "weights_near_native.faf"},
-		{"custom path", "/other/" + bundle + "/weights.faf", "weights.faf", "Speedy", "weights_speedy.faf"},
+		{"custom path", "/other/" + bundle + "/weights.faf", "weights.faf", "Speedy (Recommended)", "weights_speedy.faf"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, seed := t.TempDir(), ""
@@ -113,7 +113,7 @@ func TestQwen4CatalogVariant(t *testing.T) {
 			must(t, err)
 			status := a.downloadStatus()
 			m := status["models"].([]modelBundle)[0]
-			if m.ID != id || m.Name != "Qwen4 35B A3B · "+tc.want || len(m.Files) != 6 || m.Files[5].Name != tc.file {
+			if m.ID != id || m.Name != "ThinkingCap Qwen4 35B A3B · "+tc.want || len(m.Files) != 6 || m.Files[5].Name != tc.file {
 				t.Fatal(m)
 			}
 			body, err := json.Marshal(status)
