@@ -517,17 +517,19 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
         kernels::act_silu(e2, rows * tw.mid, act_, stream);
         kernels::vision_linear_bias(e2, tw.lin, tw.linb, temb_out, rows, n_out, tw.mid, act_, stream);
     };
-    time_mlp(temb_v_, sinb, Tv, emb_v, pv, 9 * V);
-    time_mlp(temb_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, emb_a, pa, 9 * A);
-    // prompt adaLN takes the sigma input (the pipeline passes sigma=timestep), one row
-    time_mlp(temb_prompt_, sinb, 1, nullptr, ptp, 2 * V);
-    time_mlp(temb_aprompt_, sinb + (size_t)std::max(Tv, Ta) * 256, 1, nullptr, ptpa, 2 * A);
-    dump_dev("blk00_s_temb_prompt.bin", ptp, (size_t)2 * V);
-    dump_dev("blk00_s_temb_prompt_a.bin", ptpa, (size_t)2 * A);
-    time_mlp(temb_ca_v_, sinb, Tv, nullptr, cav, 4 * V);
-    time_mlp(temb_ca_gate_v_, sinb, Tv, nullptr, cag, V);
-    time_mlp(temb_ca_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, nullptr, caa, 4 * A);
-    time_mlp(temb_ca_gate_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, nullptr, cag_a, A);
+    prof.tick("time_mlp", [&] {
+        time_mlp(temb_v_, sinb, Tv, emb_v, pv, 9 * V);
+        time_mlp(temb_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, emb_a, pa, 9 * A);
+        // prompt adaLN takes the sigma input (the pipeline passes sigma=timestep), one row
+        time_mlp(temb_prompt_, sinb, 1, nullptr, ptp, 2 * V);
+        time_mlp(temb_aprompt_, sinb + (size_t)std::max(Tv, Ta) * 256, 1, nullptr, ptpa, 2 * A);
+        dump_dev("blk00_s_temb_prompt.bin", ptp, (size_t)2 * V);
+        dump_dev("blk00_s_temb_prompt_a.bin", ptpa, (size_t)2 * A);
+        time_mlp(temb_ca_v_, sinb, Tv, nullptr, cav, 4 * V);
+        time_mlp(temb_ca_gate_v_, sinb, Tv, nullptr, cag, V);
+        time_mlp(temb_ca_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, nullptr, caa, 4 * A);
+        time_mlp(temb_ca_gate_a_, sinb + (size_t)std::max(Tv, Ta) * 256, Ta, nullptr, cag_a, A);
+    });
 
     // ---- (the static cross-attn KV modulation is per-block: each block has its own prompt table)
 
@@ -541,20 +543,22 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
         tf_load(bn, "in_v", hv, (size_t)Tv * V);
         tf_load(bn, "in_a", ha, (size_t)Ta * A);
         // prompt-adaLN text modulation: shift/scale rows = table + temb_prompt halves
-        kernels::ltx2_row_add((const uint16_t *)b.ptable + V, ptp + V, sev, V, act_, stream);
-        kernels::ltx2_row_add((const uint16_t *)b.ptable, ptp, shv, V, act_, stream);
-        kernels::ltx2_row_add((const uint16_t *)b.aptable + A, ptpa + A, sea, A, act_, stream);
-        kernels::ltx2_row_add((const uint16_t *)b.aptable, ptpa, sha, A, act_, stream);
-        kernels::ltx2_mod_ss_col(in.vt, sev, shv, vt2, Nt * V, V, act_, stream);
-        kernels::ltx2_mod_ss_col(in.at, sea, sha, at2, Nt * A, A, act_, stream);
-        if (dbg_here) dump_dev(bp + "cross_a_at2.bin", at2, (size_t)Nt * A);
-        // ---- adaLN params: table + temb into per-block param buffers (the temb itself is shared)
-        kernels::ltx2_mod_add(pv, b.table, pbuf_v, Tv, 9, V, act_, stream);
-        kernels::ltx2_mod_add(pa, b.atable, pbuf_a, Ta, 9, A, act_, stream);
-        kernels::ltx2_mod_add(cav, b.a2vtable, cpbuf_v, Tv, 4, V, act_, stream);
-        kernels::ltx2_mod_add(caa, b.aa2vtable, cpbuf_a, Ta, 4, A, act_, stream);
-        kernels::ltx2_mod_add(cag, (const uint16_t *)b.a2vtable + 4 * V, cgbuf_v, Tv, 1, V, act_, stream);
-        kernels::ltx2_mod_add(cag_a, (const uint16_t *)b.aa2vtable + 4 * A, cgbuf_a, Ta, 1, A, act_, stream);
+        prof.tick("glue_in_mod", [&] {
+            kernels::ltx2_row_add((const uint16_t *)b.ptable + V, ptp + V, sev, V, act_, stream);
+            kernels::ltx2_row_add((const uint16_t *)b.ptable, ptp, shv, V, act_, stream);
+            kernels::ltx2_row_add((const uint16_t *)b.aptable + A, ptpa + A, sea, A, act_, stream);
+            kernels::ltx2_row_add((const uint16_t *)b.aptable, ptpa, sha, A, act_, stream);
+            kernels::ltx2_mod_ss_col(in.vt, sev, shv, vt2, Nt * V, V, act_, stream);
+            kernels::ltx2_mod_ss_col(in.at, sea, sha, at2, Nt * A, A, act_, stream);
+            if (dbg_here) dump_dev(bp + "cross_a_at2.bin", at2, (size_t)Nt * A);
+            // ---- adaLN params: table + temb into per-block param buffers (the temb itself is shared)
+            kernels::ltx2_mod_add(pv, b.table, pbuf_v, Tv, 9, V, act_, stream);
+            kernels::ltx2_mod_add(pa, b.atable, pbuf_a, Ta, 9, A, act_, stream);
+            kernels::ltx2_mod_add(cav, b.a2vtable, cpbuf_v, Tv, 4, V, act_, stream);
+            kernels::ltx2_mod_add(caa, b.aa2vtable, cpbuf_a, Ta, 4, A, act_, stream);
+            kernels::ltx2_mod_add(cag, (const uint16_t *)b.a2vtable + 4 * V, cgbuf_v, Tv, 1, V, act_, stream);
+            kernels::ltx2_mod_add(cag_a, (const uint16_t *)b.aa2vtable + 4 * A, cgbuf_a, Ta, 1, A, act_, stream);
+        });
         const uint16_t *p = pbuf_v;    // [9, V] per token
         const uint16_t *ap = pbuf_a;   // [9, A]
         const uint16_t *cp = cpbuf_v;  // [4, V]: a2v scale, a2v shift, v2a scale, v2a shift
@@ -592,12 +596,14 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
                                                vstride, vstride, false, act_, stream, 0);
         });
         if (dbg_here) dump_dev(bp + "attn.bin", vattn, (size_t)Tv * V);
-        kernels::ltx2_head_gate(vattn, vgate, vattn, Tv, d_.vheads, d_.vhd, act_, stream);
-        if (dbg_here) dump_dev(bp + "attn_gated.bin", vattn, (size_t)Tv * V);
-        kernels::vision_linear_bias(vattn, b.self.out, b.self.outb, vproj, Tv, V, V, act_, stream);
-        if (dbg_here) dump_dev(bp + "proj.bin", vproj, (size_t)Tv * V);
-        kernels::ltx2_add_scaled_col(hv, vproj, p + 2 * V, hv, Tv * V, V, act_, stream);  // gate_msa
-        if (dbg_here) dump_dev(bp + "after_self.bin", hv, (size_t)Tv * V);
+        prof.tick("video_self_out", [&] {
+            kernels::ltx2_head_gate(vattn, vgate, vattn, Tv, d_.vheads, d_.vhd, act_, stream);
+            if (dbg_here) dump_dev(bp + "attn_gated.bin", vattn, (size_t)Tv * V);
+            kernels::vision_linear_bias(vattn, b.self.out, b.self.outb, vproj, Tv, V, V, act_, stream);
+            if (dbg_here) dump_dev(bp + "proj.bin", vproj, (size_t)Tv * V);
+            kernels::ltx2_add_scaled_col(hv, vproj, p + 2 * V, hv, Tv * V, V, act_, stream);  // gate_msa
+            if (dbg_here) dump_dev(bp + "after_self.bin", hv, (size_t)Tv * V);
+        });
 
         // ---- audio self-attn
         kernels::rmsnorm_zc(ha, zero_a_, nah, Ta, A, d_.eps, act_, stream);
@@ -625,17 +631,19 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
         // internal gate -> to_out -> * gate_text_q -> residual
         kernels::rmsnorm_zc(hv, zero_v_, nh, Tv, V, d_.eps, act_, stream);
         if (dbg_here) dump_dev(bp + "norm2.bin", nh, (size_t)Tv * V);
-        kernels::ltx2_mod_ss_col(nh, p + 7 * V, p + 6 * V, nh, Tv * V, V, act_, stream);  // scale_text_q=p[7], shift_text_q=p[6]
-        if (dbg_here) dump_dev(bp + "norm2_mod.bin", nh, (size_t)Tv * V);
-        kernels::vision_linear_bias(nh, b.cross.q, b.cross.qb, vq, Tv, V, V, act_, stream);
-        kernels::rmsnorm_standard(vq, b.cross.nqw, vq, Tv, V, d_.eps, act_, stream);
-        if (dbg_here) dump_dev(bp + "cross_qn.bin", vq, (size_t)Tv * V);
-        kernels::vision_linear_bias(vt2, b.cross.k, b.cross.kb, vtk, Nt, V, V, act_, stream);
-        kernels::rmsnorm_standard(vtk, b.cross.nkw, vtk, Nt, V, d_.eps, act_, stream);
-        if (dbg_here) dump_dev(bp + "cross_kn.bin", vtk, (size_t)Nt * V);
-        kernels::vision_linear_bias(vt2, b.cross.v, b.cross.vb, vtv, Nt, V, V, act_, stream);
-        if (dbg_here) dump_dev(bp + "cross_v.bin", vtv, (size_t)Nt * V);
-        kernels::vision_linear_bias(nh, b.cross.gate, b.cross.gateb, vgate, Tv, d_.vheads, V, act_, stream);
+        prof.tick("video_cross_proj", [&] {
+            kernels::ltx2_mod_ss_col(nh, p + 7 * V, p + 6 * V, nh, Tv * V, V, act_, stream);  // scale_text_q=p[7], shift_text_q=p[6]
+            if (dbg_here) dump_dev(bp + "norm2_mod.bin", nh, (size_t)Tv * V);
+            kernels::vision_linear_bias(nh, b.cross.q, b.cross.qb, vq, Tv, V, V, act_, stream);
+            kernels::rmsnorm_standard(vq, b.cross.nqw, vq, Tv, V, d_.eps, act_, stream);
+            if (dbg_here) dump_dev(bp + "cross_qn.bin", vq, (size_t)Tv * V);
+            kernels::vision_linear_bias(vt2, b.cross.k, b.cross.kb, vtk, Nt, V, V, act_, stream);
+            kernels::rmsnorm_standard(vtk, b.cross.nkw, vtk, Nt, V, d_.eps, act_, stream);
+            if (dbg_here) dump_dev(bp + "cross_kn.bin", vtk, (size_t)Nt * V);
+            kernels::vision_linear_bias(vt2, b.cross.v, b.cross.vb, vtv, Nt, V, V, act_, stream);
+            if (dbg_here) dump_dev(bp + "cross_v.bin", vtv, (size_t)Nt * V);
+            kernels::vision_linear_bias(nh, b.cross.gate, b.cross.gateb, vgate, Tv, d_.vheads, V, act_, stream);
+        });
         // cross-attn applies the text mask when one is supplied (padded prompts); the unmasked
         // kernels match the bf16 golden's SDPA numerics more closely, so parity runs without it.
         prof.tick("attn_video_cross", [&] {
@@ -647,11 +655,13 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
             }
         });
         if (dbg_here) dump_dev(bp + "cross_attn.bin", vattn, (size_t)Tv * V);
-        kernels::ltx2_head_gate(vattn, vgate, vattn, Tv, d_.vheads, d_.vhd, act_, stream);
-        kernels::vision_linear_bias(vattn, b.cross.out, b.cross.outb, vproj, Tv, V, V, act_, stream);
-        if (dbg_here) dump_dev(bp + "cross_proj.bin", vproj, (size_t)Tv * V);
-        kernels::ltx2_add_scaled_col(hv, vproj, p + 8 * V, hv, Tv * V, V, act_, stream);  // h += gate_text_q * attn
-        if (dbg_here) dump_dev(bp + "after_cross.bin", hv, (size_t)Tv * V);
+        prof.tick("video_cross_out", [&] {
+            kernels::ltx2_head_gate(vattn, vgate, vattn, Tv, d_.vheads, d_.vhd, act_, stream);
+            kernels::vision_linear_bias(vattn, b.cross.out, b.cross.outb, vproj, Tv, V, V, act_, stream);
+            if (dbg_here) dump_dev(bp + "cross_proj.bin", vproj, (size_t)Tv * V);
+            kernels::ltx2_add_scaled_col(hv, vproj, p + 8 * V, hv, Tv * V, V, act_, stream);  // h += gate_text_q * attn
+            if (dbg_here) dump_dev(bp + "after_cross.bin", hv, (size_t)Tv * V);
+        });
 
         // ---- text cross-attn (audio)
         kernels::rmsnorm_zc(ha, zero_a_, nah, Ta, A, d_.eps, act_, stream);
@@ -757,10 +767,12 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
         if (dbg_here) dump_dev(bp + "after_v2a.bin", ha, (size_t)Ta * A);
 
         // ---- ff
-        kernels::rmsnorm_zc(hv, zero_v_, nh, Tv, V, d_.eps, act_, stream);
-        if (dbg_here) dump_dev(bp + "ff_norm.bin", nh, (size_t)Tv * V);
-        kernels::ltx2_mod_ss_col(nh, p + 4 * V, p + 3 * V, nh, Tv * V, V, act_, stream);
-        if (dbg_here) dump_dev(bp + "ff_mod.bin", nh, (size_t)Tv * V);
+        prof.tick("glue_ff_norm", [&] {
+            kernels::rmsnorm_zc(hv, zero_v_, nh, Tv, V, d_.eps, act_, stream);
+            if (dbg_here) dump_dev(bp + "ff_norm.bin", nh, (size_t)Tv * V);
+            kernels::ltx2_mod_ss_col(nh, p + 4 * V, p + 3 * V, nh, Tv * V, V, act_, stream);
+            if (dbg_here) dump_dev(bp + "ff_mod.bin", nh, (size_t)Tv * V);
+        });
         prof.tick("ff_video", [&] {
             kernels::linear_bf16w_wmma(nh, b.ff1, ffv, Tv, d_.vff, V, act_, act_, stream);
             if (dbg_here) dump_dev(bp + "ff_w1.bin", ffv, (size_t)Tv * d_.vff);
