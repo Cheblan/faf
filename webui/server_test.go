@@ -135,7 +135,7 @@ func newEnv(t *testing.T, startup time.Duration) *env {
 	}
 	must(t, os.Symlink(dir+"/secret.txt", e.static+"/link.txt"))
 	must(t, os.Symlink("../secret.txt", e.static+"/relative.txt"))
-	for _, file := range []string{"weights.faf", "ngram.table", "tokenizer.json"} {
+	for _, file := range []string{"weights.faf", "ngram.table", "tokenizer.json", "vision.faf", "config.json", "preprocessor_config.json"} {
 		must(t, os.WriteFile(e.models+"/"+file, make([]byte, 100), 0o644))
 	}
 	for name, ngram := range map[string]string{"alpha": e.models + "/ngram.table", "beta": e.models + "/absent"} {
@@ -145,7 +145,7 @@ func newEnv(t *testing.T, startup time.Duration) *env {
 	e.fake, err = startFakePodman(dir+"/podman.sock", e.profiles+"/.active.conf", startup)
 	must(t, err)
 	t.Cleanup(e.fake.close)
-	e.app, err = newApp(e.profiles, checker, "../docs/CONFIGURATION.md", e.static, "../deploy",
+	e.app, err = newApp(e.profiles, checker, "../docs/CONFIGURATION.md", e.static, "../deploy", "",
 		newPodman(dir+"/podman.sock", "faf"))
 	must(t, err)
 	server := httptest.NewServer(e.app)
@@ -568,6 +568,35 @@ func TestMetricHistory(t *testing.T) {
 	e.call("GET", "/api/metrics/history?"+strings.Join(append(many, "series=one-more"), "&"), nil, 400)
 }
 
+func TestNewProfilesKeepLoopback(t *testing.T) {
+	e := newEnv(t, time.Second)
+	blank, err := e.app.create("local", "")
+	must(t, err)
+	fromTemplate, err := e.app.createFromTemplate("stock", "qwen4-35b-a3b")
+	must(t, err)
+	for _, p := range []*profile{blank, fromTemplate} {
+		if p.Values["host"] != "127.0.0.1" {
+			t.Fatalf("%s: exposed host %s", p.Name, p.Values["host"])
+		}
+	}
+}
+
+func TestChecksumFailureDoesNotStopRunningProfile(t *testing.T) {
+	e := newEnv(t, 100*time.Millisecond)
+	e.running("alpha")
+	e.app.modelsDir = filepath.Dir(e.models)
+	e.app.downloads.models = []modelBundle{{Dir: filepath.Base(e.models), badFile: "weights.faf", Blocked: "SHA-256 mismatch"}}
+	for _, action := range []string{"start", "restart"} {
+		if msg := e.act(action, "beta", 422)["error"].(string); !strings.Contains(msg, "SHA-256") {
+			t.Fatal(msg)
+		}
+	}
+	expect(t, e.engine(), map[string]any{"status": "running", "profile": "alpha"})
+	if calls := e.fake.calls(); !slices.Equal(calls, []string{"start"}) {
+		t.Fatal(calls)
+	}
+}
+
 func TestValidationComesBeforeStopping(t *testing.T) {
 	e := newEnv(t, 100*time.Millisecond)
 	e.running("alpha")
@@ -789,7 +818,7 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 		t.Skip("no C++ compiler and no FAF_CFGCHECK")
 	}
 	dir := t.TempDir()
-	a, err := newApp(dir, checker, "", "", "../deploy", newPodman(dir+"/no.sock", "x"))
+	a, err := newApp(dir, checker, "", "", "../deploy", "", newPodman(dir+"/no.sock", "x"))
 	must(t, err)
 	if !slices.Equal(a.names(), []string{"mistral5-nano", "qwen3.8-flash-next", "qwen4-35b-a3b"}) || a.active() != "mistral5-nano" {
 		t.Fatal(a.names(), a.active())
@@ -812,7 +841,7 @@ func TestSeedsAnEmptyDirectory(t *testing.T) {
 	}
 	// an existing directory is not reseeded
 	must(t, os.Remove(dir+"/qwen4-35b-a3b.conf"))
-	a, err = newApp(dir, checker, "", "", "../deploy", newPodman(dir+"/no.sock", "x"))
+	a, err = newApp(dir, checker, "", "", "../deploy", "", newPodman(dir+"/no.sock", "x"))
 	must(t, err)
 	if len(a.names()) != 2 {
 		t.Error(a.names())

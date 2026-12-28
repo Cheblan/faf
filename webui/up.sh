@@ -44,6 +44,8 @@ case "$runtime" in
 esac
 
 MODELS_DIR=${MODELS_DIR:-/models}
+models_mode=${FAF_WEBUI_MODELS_MODE:-rw}
+[[ $models_mode == ro || $models_mode == rw ]] || die "FAF_WEBUI_MODELS_MODE must be ro or rw"
 PROFILES_DIR=${PROFILES_DIR:-$HOME/.config/faf/profiles}
 root=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -91,7 +93,7 @@ if [ "$runtime" = podman ]; then
         --security-opt label=disable \
         -v "$socket:/run/podman.sock" \
         -v "$PROFILES_DIR:/profiles:rw" \
-        -v "$MODELS_DIR:/models:ro" \
+        -v "$MODELS_DIR:/models:$models_mode" \
         faf-webui:latest --host 0.0.0.0 --runtime podman --socket /run/podman.sock >/dev/null
 else
     cli=docker
@@ -147,7 +149,7 @@ else
         --group-add "$sock_gid" \
         -v "$socket:/run/docker.sock" \
         -v "$PROFILES_DIR:/profiles:rw" \
-        -v "$MODELS_DIR:/models:ro" \
+        -v "$MODELS_DIR:/models:$models_mode" \
         faf-webui:latest --host 0.0.0.0 --runtime docker --socket /run/docker.sock >/dev/null
 fi
 

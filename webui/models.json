@@ -1,0 +1,56 @@
+[
+  {
+    "id": "qwen4-35b-a3b",
+    "name": "Qwen4 35B A3B · Speedy",
+    "repo": "Cheblan/Qwen4-35B-A3B-faf",
+    "revision": "f4165523ae8d32c5574f354b3ae9ffc6a749c7a8",
+    "dir": "Qwen4-35B-A3B-faf",
+    "files": [
+      {"name": "tokenizer.json", "size": 9833554, "sha256": "64ce3b95e018b1e8ee87580a4f8ac3c37cecc71d05923582b94a80ce0e1821eb"},
+      {"name": "config.json", "size": 3831, "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"},
+      {"name": "preprocessor_config.json", "size": 476, "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"},
+      {"name": "vision.faf", "size": 893612032, "sha256": "e2aecf287b7abfe2cc6525b1acef25536dffe02182396b5535845814a28df2b6"},
+      {"name": "ngram.table", "size": 20800470016, "sha256": "6e854b21ef0c8b8fa2a8fb34e0a78380a80b7998593d54303d8bd04eb0da72c6"},
+      {"name": "weights_speedy.faf", "size": 26009206784, "sha256": "d97147b592f46fd8c704a39964bd35872cb2b5e0bd9690b234cc7952eb9b1089"}
+    ],
+    "alternatives": [
+      {
+        "name": "Qwen4 35B A3B · Classic",
+        "revision": "6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286",
+        "file": {"name": "weights.faf", "size": 25800142848, "sha256": "4244a09d68f5556fe970ddedf2dc5cb124d8c58db4f1ce358152ac6d781732f1"}
+      },
+      {
+        "name": "Qwen4 35B A3B · Near-Native",
+        "revision": "f4165523ae8d32c5574f354b3ae9ffc6a749c7a8",
+        "file": {"name": "weights_near_native.faf", "size": 38709411840, "sha256": "9226194af96a7bec7672b8a4c44aaa9fd09249d461165090ee502cedd6839842"}
+      }
+    ]
+  },
+  {
+    "id": "qwen3.8-flash-next",
+    "name": "Qwen 3.8 Flash Next",
+    "repo": "Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf",
+    "revision": "2b4698e3f2087d0b46e7f3e495645e67999c7466",
+    "dir": "Thinking-Cap-Qwen-3.8-FN-faf",
+    "files": [
+      {"name": "tokenizer.json", "size": 12809320, "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"},
+      {"name": "config.json", "size": 4745, "sha256": "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b"},
+      {"name": "preprocessor_config.json", "size": 390, "sha256": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"},
+      {"name": "vision.faf", "size": 898331648, "sha256": "1e1b285ba95a7c5b1a69d439e5ce74aa04620969df567b0ad1440caca6586f71"},
+      {"name": "ngram.table", "size": 51840252928, "sha256": "8546d677134e00c9fe93066ab1a317a28e05c1462aad66e9e17e6a279c7c7e07"},
+      {"name": "weights.faf", "size": 70337409024, "sha256": "1c10b373ccc24a20384e374ab08743ba2f45036a1f43319ca67bc76528dbf286"}
+    ]
+  },
+  {
+    "id": "mistral5-nano",
+    "name": "Mistral 5 Nano · Speedy HT4",
+    "repo": "Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf",
+    "revision": "8e3d5511c14459b3220b456970f7813567ef5123",
+    "dir": "NemoChonk-Nano-95B-A7B-Preview-faf",
+    "files": [
+      {"name": "tekken.json", "size": 33528416, "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"},
+      {"name": "vision.faf", "size": 3339288576, "sha256": "e9b9429fa0fe3e106be7a73e5f3b17bcb81320fb51dc3de09d7de0d0b6fdc470"},
+      {"name": "weights_speedy_ht4.faf", "size": 54056374272, "sha256": "5309fb2e1f7cef1c9e0531144c4dd41253a9e7d5bb66a13328ae79f65953bd9d"}
+    ]
+  }
+]

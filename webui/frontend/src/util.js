@@ -47,7 +47,19 @@ export const count = (n) => Number(n).toLocaleString('en-US', { maximumFractionD
 // Non-breaking spaces keep a number and its unit on one line.
 export const gib = (bytes) => (bytes == null ? null : `${(bytes / 2 ** 30).toFixed(1)}\u00a0GiB`);
 
-export const missingFiles = (keys) => `Missing ${keys.length > 1 ? 'files' : 'file'}: ${keys.join(', ')}`;
+export function profileProblem(profile, engine) {
+  if (!profile) return '';
+  const { missing, path_issues: issues } = profile;
+  if (issues?.some((i) => i.status === 'checksum_mismatch')) {
+    return 'SHA-256 check failed. Open Download weights to repair the files.';
+  }
+  // Only the connected supervisor can check paths as the engine user.
+  if (engine?.runtime === 'supervisor' && !['unavailable', 'missing'].includes(engine.status)) {
+    const denied = issues?.find((i) => i.status === 'permission_denied' || i.status === 'protect_home');
+    if (denied) return `Access denied for ${denied.key}. Open Permissions help in Settings.`;
+  }
+  return missing?.length ? `Missing ${missing.length > 1 ? 'files' : 'file'}: ${missing.join(', ')}` : '';
+}
 
 export function duration(seconds) {
   const s = Math.max(0, Math.floor(seconds));

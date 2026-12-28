@@ -23,6 +23,30 @@ func unixClient(sock string) *http.Client {
 	}}
 }
 
+func TestAutostartBeforeDownload(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "fallback.conf")
+	weights := filepath.Join(dir, "model weights.faf")
+	if err := os.WriteFile(cfg, []byte("# weights = /ignored\n weights = "+weights+" # model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newSupervisor("unused", filepath.Join(dir, ".active.conf"), cfg, nil, time.Second, 1)
+	if err := s.checkAutostart(); !os.IsNotExist(err) || !strings.Contains(err.Error(), weights) {
+		t.Fatalf("expected to defer missing weights, got %v", err)
+	}
+	s.extraArgs = []string{"--weights", "/override.faf"}
+	if err := s.checkAutostart(); err != nil {
+		t.Fatalf("unexpected check with command-line overrides: %v", err)
+	}
+	s.extraArgs = nil
+	if err := os.WriteFile(weights, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkAutostart(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSupervisorLifecycleAndLogs(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "control.sock")
@@ -138,6 +162,19 @@ func TestSupervisorLifecycleAndLogs(t *testing.T) {
 	}
 }
 
+func TestStartupErrorHints(t *testing.T) {
+	for line, want := range map[string]string{
+		"fatal: hipErrorNoDevice (no ROCm-capable device is detected)": "/dev/kfd",
+		"libamdhip64.so.7: cannot open shared object file":             "HIP 7",
+		"version 'GLIBC_2.43' not found":                               "glibc",
+		"unknown error in private file":                                "exit status 1",
+	} {
+		if got := exitMessage(1, "", line); !strings.Contains(got, want) || strings.Contains(got, line) {
+			t.Fatalf("exitMessage(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
+
 func TestSupervisorCrashReportsExited(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "server.conf")
@@ -153,7 +190,7 @@ func TestSupervisorCrashReportsExited(t *testing.T) {
 	for time.Now().Before(deadline) {
 		st := sup.snapshot()
 		if st.Status == "exited" {
-			if st.ExitCode != 7 || st.Running {
+			if st.ExitCode != 7 || st.Running || st.Error != "exit status 7" {
 				t.Fatalf("unexpected crash state: %+v", st)
 			}
 			return

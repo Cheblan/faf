@@ -265,6 +265,25 @@ func (a *app) action(action, name string) error {
 				return nil // already running it
 			}
 		}
+		var candidate profileSummary
+		files := candidate.modelFiles(a.values(data))
+		if issue := a.checksumIssue(files); issue != nil {
+			return fail(http.StatusUnprocessableEntity, "%s", issue.Detail)
+		}
+		// Before stopping a running engine, trust only checks made as its user.
+		// Older supervisors have no path-check endpoint.
+		if sup, ok := a.rt.(*supervisorRuntime); ok && running && len(files) > 0 {
+			if _, results, err := sup.checkPaths(files); err == nil && len(results) == len(files) {
+				for _, result := range results {
+					switch result.Status {
+					case "not_found":
+						return fail(http.StatusUnprocessableEntity, "%s: missing %s at %s", name, result.Key, result.Path)
+					case "permission_denied", "protect_home":
+						return fail(http.StatusUnprocessableEntity, "%s: the engine cannot read %s at %s", name, result.Key, result.Path)
+					}
+				}
+			}
+		}
 	}
 	a.mu.Lock()
 	a.busy, a.target, a.failure, a.phase = true, name, "", "starting"

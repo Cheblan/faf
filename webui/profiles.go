@@ -41,8 +41,9 @@ type app struct {
 	listenHost                                              string
 	listenPort                                              int
 	rt                                                      engineRuntime
-	history                               history // sampled metrics (history.go)
+	history                                                 history // sampled metrics (history.go)
 
+	downloads downloadManager
 	profileMu sync.Mutex // serializes profile writes
 	configMu  sync.Mutex // guards .webui.json
 
@@ -70,14 +71,14 @@ type profile struct {
 }
 
 type profileSummary struct {
-	Name         string            `json:"name"`
-	ModelID      *string           `json:"model_id"`
-	Weights      *string           `json:"weights"`
-	Arch         string            `json:"arch,omitempty"`
-	WeightsOK    bool              `json:"weights_ok"`
-	WeightsBytes *int64            `json:"weights_bytes"`
-	Missing      []string          `json:"missing"`
-	PathIssues   []pathCheckResult `json:"path_issues,omitempty"`
+	Name          string            `json:"name"`
+	ModelID       *string           `json:"model_id"`
+	Weights       *string           `json:"weights"`
+	Arch          string            `json:"arch,omitempty"`
+	WeightsOK     bool              `json:"weights_ok"`
+	WeightsBytes  *int64            `json:"weights_bytes"`
+	Missing       []string          `json:"missing"`
+	PathIssues    []pathCheckResult `json:"path_issues,omitempty"`
 	Slots         *string           `json:"slots"`
 	Capacity      *string           `json:"capacity"`
 	TotalCapacity *string           `json:"total_capacity,omitempty"`
@@ -91,7 +92,7 @@ type update struct {
 }
 
 // newApp seeds an empty profiles directory and makes sure there is an .active.conf.
-func newApp(dir, checker, docs, static, seed string, rt engineRuntime) (*app, error) {
+func newApp(dir, checker, docs, static, seed, modelsDir string, rt engineRuntime) (*app, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -99,13 +100,24 @@ func newApp(dir, checker, docs, static, seed string, rt engineRuntime) (*app, er
 	if checker, err = filepath.Abs(checker); err != nil {
 		return nil, err
 	}
-	a := &app{dir: dir, checker: checker, docs: docs, static: static, seed: seed, rt: rt}
+	if modelsDir != "" {
+		if strings.ContainsAny(modelsDir, "#\r\n") || modelsDir != strings.TrimSpace(modelsDir) {
+			return nil, errors.New("--models-dir cannot contain #, newlines or surrounding whitespace in profiles")
+		}
+		if modelsDir, err = filepath.Abs(modelsDir); err != nil {
+			return nil, err
+		}
+	}
+	a := &app{dir: dir, checker: checker, docs: docs, static: static, seed: seed, modelsDir: modelsDir, rt: rt}
+	if err := a.initDownloads(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	if len(a.names()) == 0 {
+	if seed != "" && len(a.names()) == 0 {
 		for source, target := range seeds {
-			data, err := os.ReadFile(filepath.Join(seed, source))
+			data, err := a.templateData(source)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -513,6 +525,52 @@ func (a *app) summary(name string) (profileSummary, error) {
 	})
 }
 
+func (s *profileSummary) modelFiles(effective, own map[string]string) []pathCheckRequest {
+	if weights, ok := effective["weights"]; ok {
+		s.Weights = &weights
+		if info, err := os.Stat(*s.Weights); err == nil && info.Mode().IsRegular() {
+			s.Arch = readFafArch(weights)
+			size := info.Size()
+			s.WeightsOK, s.WeightsBytes = true, &size
+		}
+	}
+	var checks []pathCheckRequest
+	checkFile := func(key, path string) {
+		checks = append(checks, pathCheckRequest{Key: key, Path: path, Mode: "read"})
+		if !isFile(path) {
+			s.Missing = append(s.Missing, key)
+		}
+	}
+	// Before the weights arrive, avoid reporting the checker's default Qwen
+	// table as a missing Mistral file. A local weights header takes precedence.
+	mistral := s.Arch == "mistral5" || (!s.WeightsOK && own["chat-template"] == "mistral5" && own["ngram"] == "")
+	for _, key := range fileKeys {
+		if key == "ngram" && mistral {
+			continue
+		}
+		if value, ok := effective[key]; ok {
+			checkFile(key, value)
+		}
+	}
+	// Mistral can fall back to text when vision was not explicitly requested.
+	if s.WeightsOK && effective["vision"] == "on" && (!mistral || own["vision"] != "") {
+		// Match faf-server: Qwen also accepts the legacy tower filename and
+		// reads the two vision configuration files beside the tokenizer.
+		dir := filepath.Dir(*s.Weights)
+		tower := filepath.Join(dir, "vision.faf")
+		if !mistral && !isFile(tower) && isFile(filepath.Join(dir, "vision.strixw")) {
+			tower = filepath.Join(dir, "vision.strixw")
+		}
+		checkFile(filepath.Base(tower), tower)
+		if !mistral {
+			for _, name := range []string{"config.json", "preprocessor_config.json"} {
+				checkFile(name, filepath.Join(filepath.Dir(effective["tokenizer"]), name))
+			}
+		}
+	}
+	return checks
+}
+
 func (a *app) summaryWithEnv(name string, env runtimeEnvInfo) (profileSummary, error) {
 	data, err := a.read(name)
 	if err != nil {
@@ -526,27 +584,23 @@ func (a *app) summaryWithEnv(name string, env runtimeEnvInfo) (profileSummary, e
 		return nil
 	}
 	_, port := a.address(data)
-	s := profileSummary{Name: name, ModelID: lookup(effective, "model-id"), Weights: lookup(effective, "weights"),
+	s := profileSummary{Name: name, ModelID: lookup(effective, "model-id"),
 		Missing: []string{}, Slots: lookup(own, "total-slots"), Capacity: lookup(own, "slot-capacity"),
 		TotalCapacity: lookup(own, "total-capacity"), Port: port}
-	if s.Weights != nil {
-		s.Arch = readFafArch(*s.Weights)
-		if info, err := os.Stat(*s.Weights); err == nil && info.Mode().IsRegular() {
-			size := info.Size()
-			s.WeightsOK, s.WeightsBytes = true, &size
+	checks := s.modelFiles(effective, own)
+	// The server selects the default model ID from the weights, after parsing the config.
+	if _, explicit := own["model-id"]; !explicit {
+		switch s.Arch {
+		case "qwen4moe":
+			s.ModelID = optional("qwen4-35b-a3b")
+		case "mistral5":
+			s.ModelID = optional("mistral-5-nano")
+		case "qwen4exp":
+			s.ModelID = optional("qwen3.8-flash-next")
 		}
 	}
-	var checks []pathCheckRequest
-	for _, key := range fileKeys {
-		if key == "ngram" && s.Arch == "mistral5" {
-			continue
-		}
-		if value, ok := effective[key]; ok {
-			checks = append(checks, pathCheckRequest{Key: key, Path: value, Mode: "read"})
-			if !isFile(value) {
-				s.Missing = append(s.Missing, key)
-			}
-		}
+	if issue := a.checksumIssue(checks); issue != nil {
+		s.PathIssues = append(s.PathIssues, *issue)
 	}
 	if pc := effective["prompt-cache"]; pc == "on" || pc == "disk" {
 		cacheDir := effective["prompt-cache-dir"]
@@ -558,12 +612,13 @@ func (a *app) summaryWithEnv(name string, env runtimeEnvInfo) (profileSummary, e
 		}
 	}
 	var results []pathCheckResult
-	if sup, ok := a.rt.(*supervisorRuntime); ok && len(checks) > 0 {
+	if sup, ok := a.rt.(*supervisorRuntime); ok {
+		// The panel and engine run as different users. A missing RPC on an
+		// older supervisor must not turn panel permissions into engine errors.
 		if _, r, err := sup.checkPaths(checks); err == nil && len(r) == len(checks) {
 			results = r
 		}
-	}
-	if results == nil {
+	} else {
 		for _, c := range checks {
 			results = append(results, checkPathAccess(c, env.DeployMode))
 		}
@@ -662,6 +717,39 @@ func (a *app) save(name string, u update) (*profile, error) {
 	return a.profile(name)
 }
 
+// Keep a loopback installation local when creating a blank or stock profile.
+func (a *app) newProfileHost() string {
+	if data, err := os.ReadFile(a.activeConf()); err == nil {
+		host := parseConf(string(data), nil)["host"]
+		if host == "localhost" || net.ParseIP(host).IsLoopback() {
+			return host
+		}
+	}
+	return "0.0.0.0"
+}
+
+// Apply --models-dir only to newly created profiles and only to stock paths.
+func (a *app) templateData(source string) ([]byte, error) {
+	data, err := os.ReadFile(filepath.Join(a.seed, source))
+	root := a.defaultScanDirs()[0]
+	host := a.newProfileHost()
+	if err != nil || (root == "/models" && host == "0.0.0.0") {
+		return data, err
+	}
+	values := parseConf(string(data), nil)
+	changes := map[string]*string{}
+	if host != "0.0.0.0" && values["host"] == "0.0.0.0" {
+		changes["host"] = &host
+	}
+	for _, key := range []string{"weights", "ngram", "tokenizer", "prompt-cache-dir"} {
+		if rel, ok := strings.CutPrefix(values[key], "/models/"); ok && root != "/models" {
+			path := filepath.Join(root, rel)
+			changes[key] = &path
+		}
+	}
+	return []byte(editConf(string(data), changes, nil)), nil
+}
+
 func (a *app) templates() []string {
 	if a.seed == "" {
 		return []string{}
@@ -682,7 +770,7 @@ func (a *app) createFromTemplate(name, tmpl string) (*profile, error) {
 		if strings.TrimSuffix(target, ".conf") != tmpl {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(a.seed, source))
+		data, err := a.templateData(source)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil, fail(http.StatusNotFound, "template %s not found", tmpl)
@@ -705,7 +793,7 @@ func (a *app) create(name, text string) (*profile, error) {
 		return nil, fail(http.StatusConflict, "a profile named %s already exists", name)
 	}
 	if text == "" {
-		text = "host = 0.0.0.0\nport = 5300\n"
+		text = "host = " + a.newProfileHost() + "\nport = 5300\n"
 	}
 	data := []byte(text)
 	if len(data) == 0 || data[len(data)-1] != '\n' {
