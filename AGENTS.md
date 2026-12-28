@@ -301,3 +301,54 @@ Run the `NodeBB` long-context agentic sanity check (SWE-bench Pro `data-hard51`,
 - **Offline validation (no GPU/server):** `python3 tools/bench_tool_stress.py --self-test`
 - **Live run (follow §6 first; `prompt-cache = off`):** `python3 tools/bench_tool_stress.py --url <server_url> --model <model_id> --strict --out <stress.json>`
 - **Green criteria for quantization/calibration A/B:** `0` abstention false positives at `T = 0.0` and `T = 0.6` (including `longctx`), `10/10` valid JSON + schema on `tools`, `6/6` `no_loop` + closed `</think>` + `stop` on `multiturn`, and `6/6` closed `</think>` with low `3-gram` repeat on `sample_t06` (`think_chars` comparable to Q8/BF16 baseline). Note that on `tools` cases that omit file contents when `read_file` is attached (e.g. `T04`/`T05`), calling `read_file` first is valid anti-hallucination behavior — always compare `exact` against the reference pack rather than in isolation.
+
+---
+
+## 10. Brand, Visual Design & README Banner Standard
+
+All README/docs SVG cards, headers, and visual assets follow one unified Material You Dark design language (no ad-hoc charts, no neon/glass Web3 styling, no generic AI gradients).
+
+> **Canonical Generator Rule:** All README/docs banners (`faf-hero.svg`, `faf-decode.svg`, `faf-prefill.svg`) **MUST** be generated exclusively with [`tools/gen_readme_banners.py`](tools/gen_readme_banners.py). Do not hand-edit generated SVG XML or bake text using system fonts.
+> ```bash
+> python3 tools/gen_readme_banners.py --out-dir docs
+> # Optional: --data release_numbers.json | --preview | --live-text
+> ```
+
+### 10.1 Layout & Grid Tokens
+- **Canvas:** `880 px` wide, `240 px` tall per card (metric cards auto-grow vertically if more model families are added), transparent outside card boundaries (`alpha = 0`).
+- **Floating Dual-Card Split:**
+  - Left monolith: `x = 0..252` (`w = 252 px`), `rx = 26`, borderless.
+  - Gutter: `10 px` transparent gap.
+  - Right panel: `x = 262..880` (`w = 618 px`), `rx = 26`, `1 px` horizontal gradient stroke (`26–28%` neighbor color → `6%` white).
+- **Vertical Alignment:** All stacked cards (`faf-hero`, `faf-decode`, `faf-prefill`) share the exact `252 / 262 px` seam so the column reads as one object.
+
+### 10.2 Color Tokens (`MaterialYouDark` + `ice-iris`)
+- **Left Monolith Vertical Gradient (`0% → 58% → 100%` across the 3-card stack):**
+  - Top anchor (`0%`, Hero `faf`): `#ee7798` (`#3f0e22` ink)
+  - Mid anchor (`58%`, Decode `decode`): `#e0b8f0` (`#2a1233` ink)
+  - Bottom anchor (`100%`, Prefill `prefill`): `#a8c4f5` (`#171b30` ink)
+  - *Rule:* Keep all 3 monoliths bright pastel with dark bold typography; never invert lower monoliths to dark plum/graphite.
+- **Right Panel Ambient Fill (horizontal left→right bounce, subtle 3–8 step shift):**
+  - Hero: `#231920 → #18161c` | Decode: `#201a26 → #17161e` | Prefill: `#191d28 → #16171f`
+- **Accent Roles:**
+  - Hero bottom inline icons (4 icons: `[=]` `0-ULP greedy`, `layers` `1M native`, `panel` `WebUI`, `nodes` `OpenAI · Anthropic`): `#e8b89a` (M3 Tertiary warm peach), optically centered to `13.5 px` text cap-height.
+  - Hero silicon highlight & mascot owl (`pot1_derp_c`, diagonal `↙ · · ↗` pupils): `#ee7798`.
+  - Decode open-column headers (`C1`, `C16`): `#e5bef7` (zero inner boxes, single vertical hairline).
+  - Prefill pill headers (`16k ctx`, `32k ctx`, `128k ctx`): `#252630` fill, `#b4cbf7` text.
+- **Anti-Cherry-Pick Rule (Option `A`):** Color encodes **row metric category in symmetric headers only**. Never highlight only `C16` or only one column's figures — **all** numeric values remain pure crisp white (`#efebf2` / `#eceef5`).
+
+### 10.3 Typography & Vendored Font Assets
+- **Typeface:** Official **`Google Sans`** (`Version 14.000`, `OFL-1.1`), vendored under [`third_party/fonts/google-sans/`](third_party/fonts/google-sans/) alongside `OFL.txt` and `TRADEMARKS.md`.
+- **GitHub Compatibility:** GitHub strips external `@font-face` rules inside README SVGs, so release SVGs committed to `docs/` MUST have all text converted to `<path>` outlines (`<text>` count `0`) using an isolated `fontconfig` pointing exclusively at `third_party/fonts/google-sans/`.
+- **WebUI Font:** `@fontsource-variable/roboto-flex` (`OFL-1.1`), pinned in `webui/frontend/package.json`.
+
+### 10.4 Hero Content Rules & Hard Bans
+- **Do include:** `faf`, `LLM inference engine`, `AMD STRIX HALO`, `AGPL-3.0`, `gfx1151 · RDNA 3.5 · Multi-agent`, `0-ULP greedy`, `1M native`, `WebUI`, `OpenAI · Anthropic`.
+- **Never put in the Hero banner:**
+  - Specific model family names (e.g., `Qwen`, `Mistral`) — keep Hero evergreen as families grow.
+  - Release version numbers (e.g., `v2.3.0`) — GitHub Releases already displays the version.
+  - Benchmark `tok/s` numbers — those belong strictly in `docs/faf-decode.svg` and `docs/faf-prefill.svg`.
+  - Hardcoded RAM size (e.g., `128 GB`) — smaller unified-memory machines run HT3 / Qwen4 packs.
+  - Shield icons / `isolated` copy on WebUI, globe icons on APIs, checkmark/certificate icons on `0-ULP`, or `compatible APIs` wording.
+- **Scaling Benchmark Cards:** Show **one representative default config per model family** on the SVG cards; keep secondary quantizations/SSD vs RAM variants in Markdown tables and `docs/benchmarks/<X.Y.0>/`.
+

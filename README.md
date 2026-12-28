@@ -1,8 +1,8 @@
 <p align="center">
-  <a href="#performance-summary"><img src="docs/faf-scaling.svg" alt="faf" width="100%"></a>
+  <a href="#performance-summary"><img src="docs/faf-hero.svg" alt="faf — LLM inference engine for AMD Strix Halo (gfx1151)" width="100%"></a>
 </p>
 
-**faf** runs Qwen or Mistral on **AMD Strix Halo** (`gfx1151`). The C++ and HIP engine shares one model across concurrent coding sessions on a single 128 GB APU.
+**faf** runs Qwen or Mistral on **AMD Strix Halo** (`gfx1151`). The C++ and HIP engine shares one model across concurrent coding sessions on a single unified-memory APU (**Qwen4-35B-A3B** and the community **Mistral 5 Nano HT3** pack fit on 64 GB machines; 128 GB hosts run all shipped packs including 125B Qwen 3.8).
 
 <table>
   <tr>
@@ -80,20 +80,23 @@ With **2.3.0**, get [Hugging Face weights](https://huggingface.co/collections/Ch
 | Model | Disk | Context per slot |
 |---|---:|---:|
 | [Qwen4-35B-A3B](docs/WEIGHTS_QWEN4_35B_A3B.md) · [profile](deploy/faf-server.qwen4-35b-a3b.conf) | 44.3 GiB Classic · 44.5 GiB Speedy · 56.3 GiB Near-Native | 1M |
-| [Mistral 5 Nano](docs/WEIGHTS_MISTRAL5_NANO.md) · [profile](deploy/faf-server.mistral5-nano.conf) | 53.5 GiB | 1M |
+| [Mistral 5 Nano](docs/WEIGHTS_MISTRAL5_NANO.md) · [profile](deploy/faf-server.mistral5-nano.conf) | 53.5 GiB (Speedy HT4) · 40.9 GiB ([HT3](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) by `@abliter8-ai`, 64 GB) | 1M |
 | [Qwen 3.8 Flash Next](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md) · [profile](deploy/faf-server.qwen3.8-flash-next.conf) | 114.7 GiB | 512K |
 
-Version 2.3.0 uses Classic. On `main`, Qwen4 defaults to Speedy (24.22 GiB of weights) with Near-Native (36.05 GiB, Q8) as an option. The totals above include companion files. The installer follows your profile. For a [manual download](docs/INSTALL.md#manual-downloads), match its weights filename.
+Version 2.3.0 uses Classic. On `main` (`.faf` v6 / `v3.1`), Qwen4 defaults to Speedy (`24.24 GiB` of weights, fits comfortably on 64 GB hosts) with Near-Native (`36.05 GiB`, Q8) as an option. For 64 GB machines running Mistral 5 Nano, [`abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) provides `3.00 bpw` HT3 expert packs (`37.74 GiB` weights — pick either `weights_64gb_ht3.faf` or `weights_64gb_ht3_breadchonk_v4_ht4.faf`; HT3 support is on `main` via #57). The totals above include companion files. The installer follows your profile. For a [manual download](docs/INSTALL.md#manual-downloads), match its weights filename.
 
 Sizes include the tokenizer, vision files and any n-gram table, rounded up to 0.1 GiB. Qwen 3.8 extends its native 262,144 tokens with 2× YaRN. The four slots in each profile share a [fixed KV pool](docs/README.md#memory-budget), so they cannot all reach their individual limit at once.
 
 ## Performance summary
 
-Each point shows aggregate throughput across active slots. We divide generated tokens by elapsed wall time and average three runs after warmup.
+Decode throughput splits single-slot greedy (`C1`) and 16-slot aggregate concurrent load (`C16`). Prefill shows warm-RAM throughput across `16k`, `32k` and `128k` context with cold `4k` noted below.
 
-[![Aggregate generation throughput from one to 16 slots in faf 2.3.0. Qwen4 rises from 137 to 395 tok/s, Mistral 5 Nano from 103 to 282, and Qwen 3.8 from 93 to 225.](docs/throughput.svg)](docs/BENCHMARKS.md)
+<p align="center">
+  <a href="docs/BENCHMARKS.md"><img src="docs/faf-decode.svg" alt="Decode throughput (C1 solo T=0.0 EN mean vs C16 aggregate T=0.6) in faf 2.3.0" width="100%"></a><br>
+  <a href="docs/BENCHMARKS.md"><img src="docs/faf-prefill.svg" alt="Warm RAM prefill throughput at 16k, 32k, and 128k context (plus cold 4k) in faf 2.3.0" width="100%"></a>
+</p>
 
-Measured on a Ryzen AI Max+ 395 with 128 GB LPDDR5X-8533 on Arch Linux, faf **2.3.0**. English prompts P1–P3 and P5–P6, `T = 0.6`, 256 output tokens, Q8 KV, prompt cache off, Qwen n-grams on SSD and Mistral Speedy HT4.
+Measured on a Ryzen AI Max+ 395 with 128 GB LPDDR5X-8533 on Arch Linux, faf **2.3.0**. `C1` = solo greedy `T = 0.0` EN mean (`P1–P6`); `C16` = aggregate wall throughput across 16 concurrent slots at `T = 0.6`; prefill = warm RAM (`chunk = 8192`, Q8 KV, `prompt-cache = off`, Qwen4 n-grams in RAM, Qwen 3.8 n-grams on SSD, Mistral Speedy HT4).
 
 [P1–P6 solo results and concurrency statistics](docs/BENCHMARKS.md) · [Raw runs](docs/benchmarks/2.3.0/) · [Benchmark script](tools/bench/bench_multislot_scaling.py)
 
@@ -107,7 +110,7 @@ Point OpenAI-compatible clients at `http://127.0.0.1:5300/v1`. Get the active mo
 
 ## How faf shares the GPU
 
-- **Prefill and decode.** When one agent submits a large repository, the scheduler splits its prompt into smaller chunks so other agents can keep generating. The [shipped profiles](deploy/) switch from 8,192 tokens per chunk to 512 under contention.
+- **Prefill and decode.** When one agent submits a large repository, the scheduler splits its prompt into smaller chunks so other agents can keep generating. The [shipped profiles](deploy/) switch from `8,192` tokens per chunk (Qwen) or `16,384` (Mistral 5 Nano) down to `512` under contention.
 - **Conversation state.** Paged KV reuse and RAM or NVMe snapshots let agents return to earlier turns without reprocessing the full prompt on a cache hit.
 - **Speculative decoding.** Multi-token prediction proposes continuations. Suffix drafting can reuse matching code or tool arguments from context. The verifier checks each proposal. [Configuration](docs/CONFIGURATION.md) covers the two-stage vocabulary heads, sampling options and LM-head LoRA.
 
@@ -116,3 +119,5 @@ Point OpenAI-compatible clients at `http://127.0.0.1:5300/v1`. Get the active mo
 ## License
 
 faf is licensed under [AGPL-3.0](LICENSE). Each model retains its own license.
+
+AMD, Ryzen, and Strix Halo are trademarks of Advanced Micro Devices, Inc. faf is an independent project and is not affiliated with or endorsed by AMD.

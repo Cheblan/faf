@@ -20,11 +20,11 @@ Each link covers the model's tensor layout, quantization recipe and quality meas
 
 | Weights guide | Backend | Total / active | Layers | Routed experts | Pack |
 |---|---|---:|---:|---:|---|
-| [Qwen4-35B-A3B](WEIGHTS_QWEN4_35B_A3B.md) | `qwen4moe` | 35B / 3B | 40 | 256, top 8 | HT4 attention, Q5 experts, Q6 GDN |
-| [Mistral 5 Nano](WEIGHTS_MISTRAL5_NANO.md) | `mistral5` | 95.2B / 6.7B | 32 GDP + 8 DSA | 512, top 10 | Native MXFP4 experts, HT4 or Q8 body |
-| [Qwen 3.8 Flash Next](WEIGHTS_QWEN3.8_FLASH_NEXT.md) | `qwen4exp` | 125B / 6B | 48 | 512, top 10 | Q4 experts, Q6 attention, Q8 LM head |
+| [Qwen4-35B-A3B](WEIGHTS_QWEN4_35B_A3B.md) | `qwen4moe` | 35B / 3B | 40 | 256, top 8 | Q5 experts, Q6 GDN, Q8 `attn_o` (Speedy `v3.1`) or Near-Native Q8 |
+| [Mistral 5 Nano](WEIGHTS_MISTRAL5_NANO.md) | `mistral5` | 95.2B / 6.7B | 32 GDP + 8 DSA | 512, top 10 | Native MXFP4 experts + HT4 or Q8 body, or community 64 GB HT3 experts |
+| [Qwen 3.8 Flash Next](WEIGHTS_QWEN3.8_FLASH_NEXT.md) | `qwen4exp` | 125B / 6B | 48 | 512, top 10 | Q4 experts, Q6 QKV/GDN/shared, Q8 `attn_o` & LM head (`.faf` v6) |
 
-For custom Qwen checkpoints, see the FP64 ActOrder GPTQ scripts for [35B](../tools/quantize_qwen4moe_gptq.py) and [125B](../tools/quantize_qwen_gptq.py). The [tools build](INSTALL.md#build-from-source) provides `convert_qwen4moe`, `convert_qwen4exp`, `convert_mistral5` and `inspect_faf`.
+For custom checkpoints, see the FP64 ActOrder GPTQ scripts for Qwen4-35B ([`quantize_qwen4moe_pareto_gptq.py`](../tools/quantize_qwen4moe_pareto_gptq.py) / [`quantize_qwen4moe_gptq.py`](../tools/quantize_qwen4moe_gptq.py)), Qwen 3.8-125B ([`quantize_qwen_gptq.py`](../tools/quantize_qwen_gptq.py)), and Mistral 5 HT3 ([`quantize_mistral5_ht3_experts.py`](../tools/quantize_mistral5_ht3_experts.py)). The [tools build](INSTALL.md#build-from-source) provides `convert_qwen4moe`, `convert_qwen4exp`, `convert_mistral5` and `inspect_faf`.
 
 ## Memory budget
 
@@ -32,9 +32,9 @@ The Zen 5 CPU and RDNA 3.5 GPU share the same physical memory. With **four slots
 
 | Allocation | Qwen4 35B | Mistral 5 Nano HT4 | Qwen 3.8 125B |
 |---|---:|---:|---:|
-| Weights and vision encoder | 24.9 | 53.5 | 66.3 |
+| Weights and vision encoder | 24.9 | 53.5 | 66.4 |
 | Paged KV pool | 27.9 | 15.5 | 16.3 |
-| Prompt snapshots in RAM | 57.2 | 46.8 | 27.5 |
+| Prompt snapshots in RAM | 57.2 | 46.8 | 27.4 |
 | Checkpoints and deltas | 2.2 | 2.2 | 2.2 |
 | N-gram row cache | 2.5 | 0 | 3.0 |
 | Scratch and per-slot state | 5.3 | 2.0 | 4.7 |

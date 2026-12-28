@@ -7,7 +7,7 @@
 - **Hardware.** AMD Strix Halo (`gfx1151`). The [benchmark host](BENCHMARKS.md) is a Ryzen AI Max+ 395 with 128 GB of unified LPDDR5X-8533.
 - **Linux.** x86-64 with a working AMD GPU driver and compatible ROCm HIP runtime. The native packages use systemd and the host's shared libraries. Arch Linux with ROCm in `/opt/rocm` is the reference environment.
 - **Installer.** Bash (5.1 or newer for model downloads), curl, GNU coreutils including `sha256sum`, util-linux (`runuser`, `flock`) and root access via `sudo` or a root shell. The installer uses the system package manager to install `acl`.
-- **Storage.** A dedicated models directory on fast NVMe with POSIX ACL and hard link support. Set aside about **45 GiB** for Qwen4 Classic or Speedy, **57 GiB** for Near-Native, **54 GiB** for Mistral 5 Nano Speedy HT4 or **115 GiB** for Qwen 3.8. Budget separately for the [disk prompt cache](DEPLOYMENT.md), capped at 128 GiB in the shipped profiles. Set `prompt-cache = ram` to keep snapshots in memory only.
+- **Storage.** A dedicated models directory on fast NVMe with POSIX ACL and hard link support. Set aside about **45 GiB** for Qwen4 Classic or Speedy, **57 GiB** for Near-Native, **54 GiB** for Mistral 5 Nano Speedy HT4 (**41 GiB** for the community 64 GB HT3 pack) or **115 GiB** for Qwen 3.8. Budget separately for the [disk prompt cache](DEPLOYMENT.md), capped at 128 GiB in the shipped profiles. Set `prompt-cache = ram` to keep snapshots in memory only.
 
 The **2.3.0** native packages require `libamdhip64.so.7`, glibc 2.43 or newer and libstdc++ with `GLIBCXX_3.4.32`. On older distributions, use the [container](#containers) or [build from source](#build-from-source).
 
@@ -172,7 +172,7 @@ Read the answer in `choices[0].message.content`. Use the model ID from `/v1/mode
 
 For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The revisions match the installer's checksums.
 
-For Qwen4, check the `weights` line in your saved profile or the package template. Version 2.3.0 requires `weights.faf` (Classic). The v6 engine on `main` uses `weights_speedy.faf` by default and supports `weights_near_native.faf` for Q8. Choose **one** matching command below. The installer and newer Web UI follow the saved Qwen4 profile across upgrades. Keep each file under its original name.
+For Qwen4, check the `weights` line in your saved profile or the package template. Version 2.3.0 requires `weights.faf` (Classic). The `.faf` v6 / `v3.1` engine on `main` uses `weights_speedy.faf` (`24.24 GiB`) by default and supports `weights_near_native.faf` (`36.05 GiB`, Q8). Choose **one** matching command below. The installer and newer Web UI follow the saved Qwen4 profile across upgrades. Keep each file under its original name.
 
 ```bash
 models=/models
@@ -195,7 +195,7 @@ hf download Cheblan/Qwen4-35B-A3B-faf weights_near_native.faf tokenizer.json ngr
   --revision f4165523ae8d32c5574f354b3ae9ffc6a749c7a8 \
   --local-dir "$models/Qwen4-35B-A3B-faf"
 
-# Mistral 5 Nano, Speedy HT4 only
+# Mistral 5 Nano, Speedy HT4 (default)
 hf download Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf weights_speedy_ht4.faf tekken.json vision.faf \
   --revision 8e3d5511c14459b3220b456970f7813567ef5123 \
   --local-dir "$models/NemoChonk-Nano-95B-A7B-Preview-faf"
@@ -209,7 +209,7 @@ hf download Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf weights.faf tokenizer.jso
 
 Both Qwen profiles enable vision. Keep `vision.faf` beside the weights and `config.json` and `preprocessor_config.json` beside the tokenizer. If a previous download omitted either JSON file, rerun the same command to fetch the missing files.
 
-The Qwen 3.8 [repository name](https://huggingface.co/Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf) differs from its [profile directory](../deploy/faf-server.qwen3.8-flash-next.conf). For [Mistral's Q8 body](WEIGHTS_MISTRAL5_NANO.md), substitute `weights_near_native.faf` in the download and in the profile's `weights` path. Both Mistral packs share `tekken.json` and `vision.faf`.
+The Qwen 3.8 [repository name](https://huggingface.co/Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf) differs from its [profile directory](../deploy/faf-server.qwen3.8-flash-next.conf). For [Mistral's Q8 body](WEIGHTS_MISTRAL5_NANO.md), substitute `weights_near_native.faf` in the download and in the profile's `weights` path. Both Mistral packs share `tekken.json` and `vision.faf`. For 64 GB hosts, [`abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) provides `3.00 bpw` HT3 expert packs (`37.74 GiB` weights — download either `weights_64gb_ht3.faf` or `weights_64gb_ht3_breadchonk_v4_ht4.faf` with `tekken.json` and `vision.faf`; HT3 support is on `main` via #57).
 
 For a systemd install, check [access to the host directory](DEPLOYMENT.md) after copying files. In the Web UI, select the matching profile and check the file paths before starting it.
 
