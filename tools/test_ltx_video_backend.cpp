@@ -78,6 +78,26 @@ int main(int argc, char **argv) {
             std::printf("wrote %s\n", argv[5]);
         }
     }
+
+    // Audio: generate_wav returns the 48 kHz stereo WAV the joint DiT's audio stream decodes to (the
+    // same DiT run as generate_gif — the backend caches the denoised latents). RIFF/WAVE magic check.
+    const std::vector<uint8_t> wav = backend->generate_wav(req);
+    if (wav.size() >= 12 && std::memcmp(wav.data(), "RIFF", 4) == 0 && std::memcmp(wav.data() + 8, "WAVE", 4) == 0) {
+        std::printf("generated WAV %zu bytes, magic ok\n", wav.size());
+        if (argc > 5) {
+            std::string wav_path = argv[5];
+            const size_t dot = wav_path.rfind('.');
+            if (dot != std::string::npos) wav_path = wav_path.substr(0, dot) + ".wav";
+            std::FILE *wf = std::fopen(wav_path.c_str(), "wb");
+            if (wf) {
+                std::fwrite(wav.data(), 1, wav.size(), wf);
+                std::fclose(wf);
+                std::printf("wrote %s\n", wav_path.c_str());
+            }
+        }
+    } else {
+        std::printf("no audio track (wav size %zu) — audio stack not loaded?\n", wav.size());
+    }
     std::printf("test_ltx_video_backend: PASS\n");
     return 0;
 }

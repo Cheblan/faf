@@ -6,8 +6,11 @@
 // async job store that calls it lives in serve/video_backend.cpp and the HTTP routes in
 // serve/http_server.cpp. The Wan2.2 backend (serve/video_backend_impl.cpp) is the sibling.
 //
-// Output is an animated GIF89a (no ffmpeg in this deployment), so the audio stream is denoised (the
-// DiT couples video<->audio through a2v/v2a) but never decoded to waveform here.
+// Output is an animated GIF89a (no ffmpeg in this deployment). The joint DiT denoises a coupled audio
+// stream (video<->audio through a2v/v2a); when the audio stack (ltx2_avae.faf + ltx2_voc.faf +
+// ltx2_avae_norm.bin) sits next to the video VAE, generate_wav decodes that same DiT run to a 48 kHz
+// stereo WAV (the denoised latents are cached, so the DiT runs once per job), served by the
+// /v1/videos/{id}/audio route.
 //
 // TEXT ENCODER PLUG-IN (the one unwired stage): LTX-2.5 conditions on a 12B Gemma4Unified text
 // encoder whose hidden states the connectors pack to [seq, 188160]. That encoder has no engine
@@ -32,6 +35,8 @@
 #include "runtime/ltx2_conn.hpp"
 #include "runtime/ltx2_gen.hpp"
 #include "runtime/ltx2_vae.hpp"
+#include "runtime/ltx2_avae.hpp"
+#include "runtime/ltx2_voc.hpp"
 #include "serve/gif_encoder.hpp"
 #include "kernels/gif_quant.hpp"
 
@@ -122,6 +127,24 @@ public:
         STRIX_CHECK(stats.size() >= 2 * (size_t)kLatentCh, "ltx video backend: bad denorm stats size ", stats.size());
         latents_mean_.assign(stats.begin(), stats.begin() + kLatentCh);
         latents_std_.assign(stats.begin() + kLatentCh, stats.begin() + 2 * (size_t)kLatentCh);
+
+        // Audio decode (optional): the audio conv-VAE + vocoder live next to the video VAE. When all
+        // three are present the backend also emits a 48 kHz wav (generate_wav); otherwise it degrades
+        // to video-only. Stats sidecar: audio latents_mean[128] then latents_std[128], fp32.
+        const std::string vdir = std::filesystem::path(vae_faf).parent_path().string();
+        const std::string avae_faf = vdir + "/ltx2_avae.faf";
+        const std::string voc_faf = vdir + "/ltx2_voc.faf";
+        const std::string avae_norm = vdir + "/ltx2_avae_norm.bin";
+        if (file_exists(avae_faf) && file_exists(voc_faf) && file_exists(avae_norm)) {
+            avae_ = std::make_unique<Ltx2Avae>(avae_faf, kernels::Act::BF16);
+            voc_ = std::make_unique<Ltx2Voc>(voc_faf, kernels::Act::BF16);
+            const std::vector<float> anorm = read_f32_file(avae_norm);
+            STRIX_CHECK(anorm.size() >= 2 * (size_t)kLatentCh, "ltx video backend: bad audio denorm stats size ",
+                        anorm.size());
+            audio_mean_.assign(anorm.begin(), anorm.begin() + kLatentCh);
+            audio_std_.assign(anorm.begin() + kLatentCh, anorm.begin() + 2 * (size_t)kLatentCh);
+            audio_ready_ = true;
+        }
     }
 
     ~LtxVideoGenBackend() override {
@@ -129,7 +152,10 @@ public:
     }
 
     std::string describe() const override {
-        return "LTX-2.5 txt2vid (Gemma4 TE + connectors + flow-match DiT + conv-VAE, GIF output)";
+        return audio_ready_
+                   ? "LTX-2.5 txt2vid (Gemma4 TE + connectors + flow-match DiT + conv-VAE + audio VAE/vocoder, "
+                     "GIF + WAV output)"
+                   : "LTX-2.5 txt2vid (Gemma4 TE + connectors + flow-match DiT + conv-VAE, GIF output)";
     }
 
     std::vector<uint8_t> generate_gif(const VideoGenRequest &req) const override {
@@ -262,6 +288,24 @@ public:
             for (size_t k = 0; k < xa.size(); ++k) xa[k] += (float)(dt * va[k]);
         }
 
+        // Optional offline dump of the denoised audio latents (fp32 [Ta*128]) for diffusers cross-checks.
+        if (const char *dump_a = std::getenv("STRIX_LTX2_DUMP_AUDIO")) {
+            if (std::FILE *f = std::fopen(dump_a, "wb")) {
+                std::fwrite(xa.data(), sizeof(float), xa.size(), f);
+                std::fclose(f);
+                std::fprintf(stderr, "ltx video: dumped %zu audio latents -> %s\n", xa.size(), dump_a);
+            }
+        }
+
+        // ---- audio decode (best-effort): the joint DiT denoised xa; the audio conv-VAE + vocoder
+        // turn it into a 48 kHz wav, stored for generate_wav. A failure here must not lose the video.
+        try {
+            cached_wav_ = decode_audio_wav(xa, Ta);
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "ltx video: audio decode failed (gif unaffected): %s\n", e.what());
+            cached_wav_.clear();
+        }
+
         // ---- denormalize the video latents (DiT normalized space -> VAE raw space), per channel.
         Ltx2Profiler::get().tick("denorm", [&] {
             for (size_t r = 0; r < (size_t)Tv; ++r) {
@@ -340,6 +384,12 @@ public:
         return gif;
     }
 
+    std::vector<uint8_t> generate_wav(const VideoGenRequest &req) const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        (void)req;
+        return cached_wav_;  // filled by the preceding generate_gif call (same job, same DiT run)
+    }
+
 private:
     // The packed TE hidden states the connectors consume. PLUG-IN POINT: the 12B Gemma4Unified text
     // encoder has no engine runtime yet, so this throws; wire it here (or via a sidecar) to finish
@@ -396,9 +446,78 @@ private:
         hip_free_quiet(d_am);
     }
 
+    // Decode the denoised audio latents [Ta*128] (normalized DiT space) to a 48 kHz stereo WAV:
+    // denorm -> unpack+transpose to channels-last [Ta,16,8] -> audio conv-VAE -> mel [Tm,64,2] ->
+    // vocoder -> wav [3*Tm*160, 2] -> 16-bit PCM RIFF/WAV. Tm = 4*Ta - 3 (the causal crop).
+    std::vector<uint8_t> decode_audio_wav(const std::vector<float> &xa, int64_t Ta) const {
+        if (!audio_ready_) return {};
+        const int64_t Tm = 4 * Ta - 3;
+        const int64_t wav_n = 3 * Tm * 160;  // samples per channel
+        // Denorm + unpack + transpose: packed [Ta,128] (channel c*16+m) -> channels-last [Ta,16,8].
+        std::vector<uint16_t> lat_cl((size_t)Ta * kLatentCh);
+        for (int64_t t = 0; t < Ta; ++t) {
+            for (int64_t c = 0; c < 8; ++c) {
+                for (int64_t m = 0; m < 16; ++m) {
+                    const size_t pc = (size_t)(c * 16 + m);  // packed channel index
+                    const float v = xa[(size_t)(t * kLatentCh) + pc] * audio_std_[pc] + audio_mean_[pc];
+                    lat_cl[(size_t)(t * kLatentCh) + (size_t)(m * 8 + c)] = f32_to_bf16(v);
+                }
+            }
+        }
+        void *d_lat = nullptr, *d_mel = nullptr, *d_wav = nullptr;
+        STRIX_HIP_CHECK(hipMalloc(&d_lat, lat_cl.size() * 2), "alloc audio lat");
+        STRIX_HIP_CHECK(hipMalloc(&d_mel, (size_t)Tm * 64 * 2 * 2), "alloc mel");
+        STRIX_HIP_CHECK(hipMalloc(&d_wav, (size_t)wav_n * 2 * 2), "alloc wav");
+        STRIX_HIP_CHECK(hipMemcpy(d_lat, lat_cl.data(), lat_cl.size() * 2, hipMemcpyHostToDevice), "up audio lat");
+        Ltx2Profiler::get().tick_total("avae_decode", [&] { avae_->decode(d_lat, Ta, 16, d_mel, stream_); });
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "ltx video: avae decode sync");
+        if (const char *dump_m = std::getenv("STRIX_LTX2_DUMP_MEL")) {
+            std::vector<uint16_t> mel_h((size_t)Tm * 64 * 2);
+            STRIX_HIP_CHECK(hipMemcpy(mel_h.data(), d_mel, mel_h.size() * 2, hipMemcpyDeviceToHost), "down mel");
+            if (std::FILE *f = std::fopen(dump_m, "wb")) {
+                std::fwrite(mel_h.data(), 2, mel_h.size(), f);
+                std::fclose(f);
+                std::fprintf(stderr, "ltx video: dumped mel [Tm=%lld,64,2] -> %s\n", (long long)Tm, dump_m);
+            }
+        }
+        Ltx2Profiler::get().tick_total("voc_forward", [&] { voc_->forward(d_mel, Tm, d_wav, stream_); });
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "ltx video: voc forward sync");
+        std::vector<uint16_t> wav_h((size_t)wav_n * 2);
+        STRIX_HIP_CHECK(hipMemcpy(wav_h.data(), d_wav, wav_h.size() * 2, hipMemcpyDeviceToHost), "down wav");
+        hip_free_quiet(d_lat);
+        hip_free_quiet(d_mel);
+        hip_free_quiet(d_wav);
+        // bf16 [-1,1] channels-last [N,2] -> 16-bit PCM interleaved RIFF/WAV (48 kHz stereo).
+        const size_t data_sz = (size_t)wav_n * 2 * 2;  // N samples * 2 ch * 2 bytes
+        std::vector<uint8_t> wav(44 + data_sz);
+        auto put32 = [&](size_t off, uint32_t v) {
+            wav[off + 0] = v & 0xff; wav[off + 1] = (v >> 8) & 0xff;
+            wav[off + 2] = (v >> 16) & 0xff; wav[off + 3] = (v >> 24) & 0xff;
+        };
+        auto put16 = [&](size_t off, uint16_t v) { wav[off] = v & 0xff; wav[off + 1] = (v >> 8) & 0xff; };
+        std::memcpy(&wav[0], "RIFF", 4); put32(4, (uint32_t)(36 + data_sz)); std::memcpy(&wav[8], "WAVE", 4);
+        std::memcpy(&wav[12], "fmt ", 4); put32(16, 16); put16(20, 1); put16(22, 2);
+        put32(24, 48000); put32(28, 48000 * 2 * 2); put16(32, 2 * 2); put16(34, 16);
+        std::memcpy(&wav[36], "data", 4); put32(40, (uint32_t)data_sz);
+        for (int64_t i = 0; i < wav_n; ++i) {
+            for (int ch = 0; ch < 2; ++ch) {
+                const float v = std::clamp(bf16_to_f32(wav_h[(size_t)(i * 2 + ch)]), -1.0f, 1.0f);
+                const int16_t s = (int16_t)std::lround(v * 32767.0f);
+                const size_t off = 44 + (size_t)(i * 2 + ch) * 2;
+                wav[off] = s & 0xff; wav[off + 1] = (uint8_t)((s >> 8) & 0xff);
+            }
+        }
+        return wav;
+    }
+
     std::unique_ptr<Ltx2Conn> conn_;
     std::unique_ptr<Ltx2Gen> gen_;
     std::unique_ptr<Ltx2Vae> vae_;
+    std::unique_ptr<Ltx2Avae> avae_;  // audio conv-VAE decoder (null when the audio stack is absent)
+    std::unique_ptr<Ltx2Voc> voc_;    // vocoder + BWE (null when the audio stack is absent)
+    bool audio_ready_ = false;
+    std::vector<float> audio_mean_, audio_std_;  // [128] audio VAE denorm stats
+    mutable std::vector<uint8_t> cached_wav_;    // generate_gif fills it; generate_wav returns it
     hipStream_t stream_ = nullptr;
     std::vector<float> latents_mean_, latents_std_;  // [128] VAE denorm stats
     mutable std::mutex mu_;

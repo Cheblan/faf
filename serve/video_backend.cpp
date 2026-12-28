@@ -73,6 +73,7 @@ bool VideoJobStore::get(const std::string &id, VideoJobInfo &out) const {
     out.id = id;
     out.status = j.status;
     out.gif = j.gif;
+    out.wav = j.wav;
     out.error = j.error;
     out.created = j.created;
     out.width = j.req.width;
@@ -111,11 +112,15 @@ void VideoJobStore::worker_loop() {
             req = it->second.req;
         }
         try {
+            // generate_gif first: the LTX backend caches the denoised latents so the generate_wav call
+            // that follows reuses them instead of re-running the (expensive) DiT.
             std::vector<uint8_t> gif = gen_->generate_gif(req);
+            std::vector<uint8_t> wav = gen_->generate_wav(req);
             std::lock_guard<std::mutex> lk(mu_);
             auto it = jobs_.find(id);
             if (it != jobs_.end()) {
                 it->second.gif = std::move(gif);
+                it->second.wav = std::move(wav);
                 it->second.status = "completed";
             }
         } catch (const std::exception &e) {

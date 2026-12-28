@@ -54,6 +54,10 @@ public:
     virtual ~VideoGen() = default;
     // Renders `req` and returns the GIF-encoded bytes (an animated GIF89a).
     virtual std::vector<uint8_t> generate_gif(const VideoGenRequest &req) const = 0;
+    // Renders `req` and returns the decoded 48 kHz stereo waveform as a RIFF/WAV file. Backends with no
+    // audio path (Wan) leave the default, which returns an empty vector; the LTX-2.5 backend overrides
+    // it (the joint DiT denoises a coupled audio stream the conv-VAE + vocoder turn into sound).
+    virtual std::vector<uint8_t> generate_wav(const VideoGenRequest &req) const { (void)req; return {}; }
     // A short human-readable description for /health.
     virtual std::string describe() const = 0;
     // Optional arbiter interleave hook (the server sets it after the Engine is built so renders submit
@@ -66,6 +70,7 @@ struct VideoJobInfo {
     std::string id;
     std::string status;  // "queued" | "processing" | "completed" | "failed"
     std::vector<uint8_t> gif;  // populated when completed
+    std::vector<uint8_t> wav;  // populated when completed (LTX backend; empty for audio-less backends)
     std::string error;         // populated when failed
     int64_t created = 0;       // ms since epoch
     int width = 0, height = 0, num_frames = 0;
@@ -93,6 +98,7 @@ private:
         VideoGenRequest req;
         std::string status = "queued";
         std::vector<uint8_t> gif;
+        std::vector<uint8_t> wav;
         std::string error;
         int64_t created = 0;
     };

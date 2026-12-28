@@ -2077,6 +2077,23 @@ void HttpServer::routes() {
         res.set_content((const char *)info.gif.data(), info.gif.size(), "image/gif");
     });
 
+    // GET /v1/videos/{id}/audio: the finished 48 kHz stereo WAV (audio/wav). 409 if the job isn't done
+    // yet; 404 if the backend produced no audio (audio-less backends). Mirrors the /content route.
+    svr_->Get(R"(/v1/videos/([^/]+)/audio)", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+        VideoJobInfo info;
+        if (!video_jobs_->get(id, info))
+            return send_error(res, 404, "unknown video job id '" + id + "'", "invalid_request_error", "id");
+        if (info.status != "completed")
+            return send_error(res, 409, "video job '" + id + "' is not completed (status: " + info.status + ")",
+                              "invalid_request_error", "status");
+        if (info.wav.empty())
+            return send_error(res, 404, "video job '" + id + "' has no audio track", "invalid_request_error");
+        res.set_content((const char *)info.wav.data(), info.wav.size(), "audio/wav");
+    });
+
     // GET /v1/videos/{id}: poll a job. Returns its status; when completed, video_url points at the content route.
     svr_->Get(R"(/v1/videos/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         if (!cfg_.video || !video_jobs_)
@@ -2095,6 +2112,8 @@ void HttpServer::routes() {
             out.set("height", json::Value::integer(info.height));
             out.set("num_frames", json::Value::integer(info.num_frames));
             out.set("video_url", json::Value::string("/v1/videos/" + info.id + "/content"));
+            if (!info.wav.empty())
+                out.set("audio_url", json::Value::string("/v1/videos/" + info.id + "/audio"));
         } else if (info.status == "failed") {
             out.set("error", json::Value::string(info.error));
         }
