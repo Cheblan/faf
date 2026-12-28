@@ -28,7 +28,7 @@ import ToggleButtonGroup from '@mui/material/ToggleButtonGroup';
 import Typography from '@mui/material/Typography';
 import { useEffect, useEffectEvent, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { mono } from './theme.jsx';
+import { cardSurface, mono } from './theme.jsx';
 import { PermissionsAlert, PermissionsDialog } from './PermissionsHelp.jsx';
 import { Empty, Info, SearchField, srOnly } from './ui.jsx';
 import { api, count, profileProblem, profileUrl } from './util.js';
@@ -655,7 +655,19 @@ function Groups({ schema, group, changes, query, onPick }) {
       <Box
         component="nav"
         aria-label="Option groups"
-        sx={{ display: { xs: 'none', lg: 'flex' }, flexDirection: 'column', gap: '2px', position: 'sticky', top: 16, alignSelf: 'start' }}
+        sx={{
+          display: { xs: 'none', lg: 'flex' },
+          flexDirection: 'column',
+          gap: '2px',
+          position: 'sticky',
+          top: 16,
+          alignSelf: 'start',
+          p: 1,
+          borderRadius: '18px',
+          bgcolor: 'md.surfaceContainerLow',
+          border: '1px solid',
+          borderColor: 'md.outlineVariant',
+        }}
       >
         {schema.groups.map((g) => {
           const selected = !query && g.title === group;
@@ -668,13 +680,18 @@ function Groups({ schema, group, changes, query, onPick }) {
                 justifyContent: 'space-between',
                 gap: 1,
                 minHeight: 40,
-                px: 2,
+                px: 1.75,
                 py: 0.75,
                 borderRadius: '12px',
                 textAlign: 'left',
                 typography: 'button',
                 color: 'md.onSurfaceVariant',
-                ...(selected && { bgcolor: 'md.secondaryContainer', color: 'md.onSecondaryContainer', fontWeight: 700 }),
+                position: 'relative',
+                ...(selected && {
+                  bgcolor: 'md.primaryContainer',
+                  color: 'md.onPrimaryContainer',
+                  fontWeight: 700,
+                }),
               }}
             >
               {shortTitle(g.title)}
@@ -926,7 +943,7 @@ function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schem
               sx={{
                 display: 'inline-grid',
                 gridTemplateColumns: 'repeat(2, 1fr)',
-                '& .MuiToggleButton-root': { px: { xs: 'clamp(7px, 10vw - 25px, 16px)', sm: 1, md: 2 }, height: 48, whiteSpace: 'nowrap' },
+                '& .MuiToggleButton-root': { px: { xs: 'clamp(7px, 10vw - 25px, 16px)', sm: 1.25, md: 2 }, height: 40, whiteSpace: 'nowrap' },
               }}
             >
               <ToggleButton value="form">Form</ToggleButton>
@@ -954,9 +971,10 @@ function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schem
             minHeight: 160,
             resize: 'none',
             p: 2.5,
-            border: 0,
-            borderRadius: '16px',
-            bgcolor: 'md.surfaceContainer',
+            border: '1px solid',
+            borderColor: 'md.outlineVariant',
+            borderRadius: '20px',
+            bgcolor: 'md.surfaceContainerLowest',
             color: 'md.onSurface',
             fontFamily: mono,
             fontSize: '0.8125rem',
@@ -994,18 +1012,20 @@ function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schem
                   </Typography>
                 )}
                 <Box
-                  sx={{
-                    display: 'grid',
-                    gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'repeat(2, minmax(0, 1fr))' },
-                    alignItems: 'start',
-                    columnGap: 1.5,
-                    rowGap: 2,
-                    '& .MuiOutlinedInput-root': { minHeight: 40 },
-                    p: { xs: 1.5, sm: 2 },
-                    pt: { xs: 2, sm: 2.5 },
-                    borderRadius: '16px',
-                    bgcolor: 'md.surfaceContainer',
-                  }}
+                  sx={[
+                    cardSurface('neutral'),
+                    {
+                      display: 'grid',
+                      gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'repeat(2, minmax(0, 1fr))' },
+                      alignItems: 'start',
+                      columnGap: 1.5,
+                      rowGap: 2,
+                      '& .MuiOutlinedInput-root': { minHeight: 40 },
+                      p: { xs: 1.75, sm: 2.25 },
+                      pt: { xs: 2.25, sm: 2.5 },
+                      borderRadius: '20px',
+                    },
+                  ]}
                 >
                   {section.options.map((option) => {
                     const changed = option.name in changes;

@@ -15,6 +15,7 @@ import InputBase from '@mui/material/InputBase';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useRef, useState } from 'react';
+import LafMark from './LafMark.jsx';
 import { mono } from './theme.jsx';
 
 /** For headings that screen readers need and sighted users get from the navigation. */
@@ -25,7 +26,6 @@ export function Info({ label, children }) {
   const [open, setOpen] = useState(false);
   const content = useRef(null);
 
-  // Keep keyboard focus on the trigger while reading long help.
   function scrollHelp(event) {
     const el = content.current;
     if (!open || !el || el.scrollHeight <= el.clientHeight) return;
@@ -58,11 +58,13 @@ export function Info({ label, children }) {
                 overflowY: 'auto',
                 overscrollBehavior: 'contain',
                 p: 1.5,
-                borderRadius: '12px',
+                borderRadius: '14px',
                 typography: 'body2',
                 bgcolor: 'md.surfaceContainerHigh',
                 color: 'md.onSurface',
-                boxShadow: '0 4px 8px 3px rgb(0 0 0 / .15), 0 1px 3px rgb(0 0 0 / .3)',
+                border: '1px solid',
+                borderColor: 'md.outlineVariant',
+                boxShadow: '0 8px 24px rgb(0 0 0 / .32)',
               },
             },
           }}
@@ -76,7 +78,7 @@ export function Info({ label, children }) {
   );
 }
 
-/** M3 Expressive segmented list: 2px gaps, large outer and small inner corners. */
+/** Segmented card list with hairline borders and clean rounded outer frame. */
 export const segmented = {
   listStyle: 'none',
   p: 0,
@@ -84,9 +86,15 @@ export const segmented = {
   display: 'flex',
   flexDirection: 'column',
   gap: '2px',
-  '& > li': { bgcolor: 'md.surfaceContainer', borderRadius: '4px', minWidth: 0 },
-  '& > li:first-of-type': { borderTopLeftRadius: '16px', borderTopRightRadius: '16px' },
-  '& > li:last-of-type': { borderBottomLeftRadius: '16px', borderBottomRightRadius: '16px' },
+  '& > li': {
+    bgcolor: 'md.surfaceContainer',
+    border: '1px solid',
+    borderColor: 'md.outlineVariant',
+    borderRadius: '6px',
+    minWidth: 0,
+  },
+  '& > li:first-of-type': { borderTopLeftRadius: '20px', borderTopRightRadius: '20px' },
+  '& > li:last-of-type': { borderBottomLeftRadius: '20px', borderBottomRightRadius: '20px' },
 };
 
 async function copyToClipboard(text, sourceEl) {
@@ -126,6 +134,7 @@ async function copyToClipboard(text, sourceEl) {
 
 export function CopyBlock({ code, label }) {
   const [result, setResult] = useState(null);
+  const multiline = String(code ?? '').includes('\n');
   const copy = async (e) => {
     const ok = await copyToClipboard(code, e.currentTarget);
     setResult(ok);
@@ -141,22 +150,39 @@ export function CopyBlock({ code, label }) {
       <Box
         sx={{
           display: 'flex',
-          alignItems: 'flex-start',
+          alignItems: multiline ? 'flex-start' : 'center',
           gap: 1,
-          p: 1.25,
-          borderRadius: '10px',
-          bgcolor: 'md.surfaceContainerHighest',
+          pl: 1.5,
+          pr: 0.75,
+          py: 0.75,
+          minHeight: 44,
+          borderRadius: '12px',
+          bgcolor: 'md.surfaceContainerLowest',
           color: 'md.onSurface',
+          border: '1px solid',
+          borderColor: 'md.outlineVariant',
           fontFamily: mono,
           fontSize: '0.75rem',
           lineHeight: 1.5,
         }}
       >
-        <Box component="pre" sx={{ m: 0, flex: 1, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'inherit' }}>
+        <Box
+          component="pre"
+          sx={{
+            m: 0,
+            py: multiline ? 0.75 : 0,
+            flex: 1,
+            minWidth: 0,
+            overflow: 'auto',
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+            fontFamily: 'inherit',
+          }}
+        >
           {code}
         </Box>
         <Tooltip title={result ? 'Copied' : 'Copy'}>
-          <IconButton onClick={copy} aria-label={`Copy ${label || 'command'}`} sx={{ width: 44, height: 44, m: -0.75 }}>
+          <IconButton onClick={copy} size="small" aria-label={`Copy ${label || 'command'}`} sx={{ width: 32, height: 32, flexShrink: 0 }}>
             {result ? <CheckRounded fontSize="small" /> : <ContentCopyRounded fontSize="small" />}
           </IconButton>
         </Tooltip>
@@ -196,12 +222,14 @@ export function SearchField({ label, value, onChange, sx }) {
         )
       }
       sx={{
-        height: 48,
+        height: 44,
         pl: 2,
         pr: 1,
         borderRadius: '12px',
         bgcolor: 'md.surfaceContainerHigh',
-        '&.Mui-focused': { outline: 2, outlineColor: 'md.primary', outlineStyle: 'solid' },
+        border: '1px solid',
+        borderColor: 'md.outlineVariant',
+        '&.Mui-focused': { outline: 2, outlineColor: 'md.primary', outlineStyle: 'solid', borderColor: 'transparent' },
         ...sx,
       }}
     />
@@ -233,22 +261,28 @@ export function ConfirmDialog({ request, onClose }) {
   );
 }
 
-export function Empty({ icon: Icon, title, children }) {
+export function Empty({ icon: Icon, mascot = false, title, children }) {
   return (
     <Box sx={{ display: 'grid', justifyItems: 'center', textAlign: 'center', gap: 1.5, py: 5, px: 2, overflowWrap: 'anywhere' }}>
-      <Box
-        sx={{
-          width: 72,
-          height: 72,
-          display: 'grid',
-          placeItems: 'center',
-          borderRadius: '16px',
-          bgcolor: 'md.surfaceContainerHigh',
-          color: 'md.onSurfaceVariant',
-        }}
-      >
-        <Icon sx={{ fontSize: 32 }} />
-      </Box>
+      {mascot ? (
+        <LafMark size={64} variant="dark" />
+      ) : (
+        <Box
+          sx={{
+            width: 72,
+            height: 72,
+            display: 'grid',
+            placeItems: 'center',
+            borderRadius: '20px',
+            bgcolor: 'md.surfaceContainerHigh',
+            color: 'md.onSurfaceVariant',
+            border: '1px solid',
+            borderColor: 'md.outlineVariant',
+          }}
+        >
+          <Icon sx={{ fontSize: 32 }} />
+        </Box>
+      )}
       <Typography variant="h5" component="h2">
         {title}
       </Typography>
@@ -257,22 +291,28 @@ export function Empty({ icon: Icon, title, children }) {
   );
 }
 
-// M3 Expressive wavy indicator, indeterminate: the engine does not report load progress.
+// Wavy indeterminate progress indicator; static flat bar when reduced motion is preferred.
 const wave =
   "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='12' viewBox='0 0 40 12'%3E%3Cpath d='M-20 6Q-10 12 0 6T20 6T40 6T60 6' fill='none' stroke='black' stroke-width='4'/%3E%3C/svg%3E\")";
 
-export function WavyProgress({ label }) {
+export function WavyProgress({ label, color = 'md.primary' }) {
   return (
     <Box
       role="progressbar"
       aria-label={label}
       sx={{
         height: 12,
-        bgcolor: 'md.primary',
-        maskImage: wave,
-        maskRepeat: 'repeat-x',
-        animation: 'wave 1s linear infinite',
-        '@keyframes wave': { to: { maskPosition: '40px 0' } },
+        borderRadius: 6,
+        bgcolor: color,
+        opacity: 0.45,
+        '@media (prefers-reduced-motion: no-preference)': {
+          opacity: 1,
+          borderRadius: 0,
+          maskImage: wave,
+          maskRepeat: 'repeat-x',
+          animation: 'wave 1s linear infinite',
+          '@keyframes wave': { to: { maskPosition: '40px 0' } },
+        },
       }}
     />
   );

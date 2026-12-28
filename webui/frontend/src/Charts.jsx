@@ -17,6 +17,7 @@ import useMediaQuery from '@mui/material/useMediaQuery';
 import { ChartsReferenceLine } from '@mui/x-charts/ChartsReferenceLine';
 import { LineChart } from '@mui/x-charts/LineChart';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { cardSurface } from './theme.jsx';
 import { api, usePoll } from './util.js';
 
 const RANGES = [
@@ -30,6 +31,7 @@ const MAX_QUERIED = 200;
 const RATE_WINDOW = 15;
 
 // Generation and prefill differ by orders of magnitude, so each gets its own axis and chart.
+// Single-series charts share one calm color (chart1); multi-series charts assign distinct hues per series.
 const DEFAULTS = {
   generation: { title: 'Generation', unit: 'tok/s', series: [{ key: 'faf_wall_decode_tokens_per_second_60s' }] },
   prefill: { title: 'Prefill', unit: 'tok/s', series: [{ key: 'faf_agg_prefill_tokens_total', rate: true }] },
@@ -423,20 +425,22 @@ function Chart({
       onMouseLeave={() => {
         if (!isPinned) onHoverTime(null);
       }}
-      sx={{
-        bgcolor: isDropTarget ? 'md.surfaceContainerHigh' : 'md.surfaceContainer',
-        borderRadius: '12px',
-        p: 1,
-        minWidth: 0,
-        opacity: isDragging ? 0.45 : 1,
-        outline: isDropTarget
-          ? '2px solid var(--mui-palette-md-primary)'
-          : isDragging
-            ? '2px dashed var(--mui-palette-md-outlineVariant)'
-            : '2px solid transparent',
-        outlineOffset: '-2px',
-        transition: 'opacity 120ms ease, background-color 120ms ease, outline-color 120ms ease',
-      }}
+      sx={[
+        cardSurface('neutral'),
+        {
+          borderRadius: '18px',
+          p: 1.25,
+          minWidth: 0,
+          opacity: isDragging ? 0.45 : 1,
+          outline: isDropTarget
+            ? '2px solid var(--mui-palette-md-primary)'
+            : isDragging
+              ? '2px dashed var(--mui-palette-md-outlineVariant)'
+              : '2px solid transparent',
+          outlineOffset: '-2px',
+          transition: 'opacity 120ms ease, outline-color 120ms ease',
+        },
+      ]}
     >
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, pl: 0.25 }}>
         <Box
@@ -483,7 +487,14 @@ function Chart({
           onPointerDown={() => setDragArmed(true)}
           onPointerUp={() => setDragArmed(false)}
           onPointerCancel={() => setDragArmed(false)}
-          sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere', cursor: isDragging ? 'grabbing' : 'grab', userSelect: 'none' }}
+          sx={{
+            flex: 1,
+            minWidth: 0,
+            overflowWrap: 'anywhere',
+            cursor: isDragging ? 'grabbing' : 'grab',
+            userSelect: 'none',
+            color: 'md.onSurface',
+          }}
         >
           {spec.title}
         </Typography>
@@ -495,10 +506,14 @@ function Chart({
         {!empty && activeRow && (
           <Typography
             variant="caption"
-            sx={{ color: isPinned ? 'md.primary' : 'md.onSurfaceVariant', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
+            sx={{ color: isPinned ? 'md.onSurface' : 'md.onSurfaceVariant', fontWeight: isPinned ? 600 : 500, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
           >
             {clock(activeRow.t, true)}
-            {!multi && ` · ${formatVal(activeRow.s0)}`}
+            {!multi && (
+              <Box component="span" sx={{ color: 'md.onSurface', fontWeight: 600 }}>
+                {` · ${formatVal(activeRow.s0)}`}
+              </Box>
+            )}
           </Typography>
         )}
         <IconButton size="small" aria-label={`Remove chart ${spec.title}`} onClick={onRemove}>
@@ -586,12 +601,12 @@ function Chart({
               valueFormatter: (date, context) => clock(date, context.location !== 'tick'),
             },
           ]}
-          yAxis={[{ min: 0, width: 56, label: spec.unit, valueFormatter: (v) => compact.format(v) }]}
+          yAxis={[{ min: 0, width: 68, label: spec.unit, valueFormatter: (v) => compact.format(v) }]}
           series={effectiveVisible.map(({ s, n }) => ({
             id: s.key,
             dataKey: `s${n}`,
             label: s.label ?? spec.title,
-            color: `var(--mui-palette-md-chart${(n % 8) + 1})`,
+            color: multi ? `var(--mui-palette-md-chart${(n % 8) + 1})` : 'var(--mui-palette-md-chart1)',
             area: singleVisible,
             showMark: false,
             curve: spec.unit === 'requests' ? 'stepAfter' : 'linear',
@@ -602,7 +617,7 @@ function Chart({
             // Two classes deep, to outrank the axis component's own colours.
             '& .MuiChartsAxis-root :is(.MuiChartsAxis-line, .MuiChartsAxis-tick)': { stroke: 'var(--mui-palette-md-outlineVariant)' },
             '& .MuiChartsAxis-root :is(.MuiChartsAxis-tickLabel, .MuiChartsAxis-label)': { fill: 'var(--mui-palette-md-onSurfaceVariant)' },
-            '& .MuiChartsGrid-line': { stroke: 'var(--mui-palette-md-outlineVariant)', strokeOpacity: 0.6 },
+            '& .MuiChartsGrid-line': { stroke: 'var(--mui-palette-md-outlineVariant)', strokeOpacity: 0.75 },
             '& .MuiLineChart-area': { fillOpacity: 0.14 },
             '& .MuiLineChart-line': { strokeWidth: 2 },
           }}

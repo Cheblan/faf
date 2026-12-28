@@ -1,6 +1,6 @@
 import AddRounded from '@mui/icons-material/AddRounded';
-import BoltRounded from '@mui/icons-material/BoltRounded';
 import CheckRounded from '@mui/icons-material/CheckRounded';
+import TokenRounded from '@mui/icons-material/TokenRounded';
 import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import DeleteOutlineRounded from '@mui/icons-material/DeleteOutlineRounded';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
@@ -25,8 +25,8 @@ import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useEffect, useState } from 'react';
 import Downloads from './Downloads.jsx';
-import { mono } from './theme.jsx';
-import { Empty, segmented } from './ui.jsx';
+import { cardSurface, mono } from './theme.jsx';
+import { Empty } from './ui.jsx';
 import { api, count, gib, profileProblem, profileUrl } from './util.js';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -114,8 +114,9 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
   const broken = Boolean(problem);
   const blocked = offline || Boolean(pending) || ['stopping', 'missing', 'unavailable'].includes(engine.status);
   const hint = broken && !serving && download?.hint;
-  const Lead = hint ? DownloadRounded : broken ? WarningRounded : serving ? BoltRounded : ViewInArOutlined;
+  const Lead = hint ? DownloadRounded : broken ? WarningRounded : serving ? TokenRounded : ViewInArOutlined;
   const title = profile.model_id || profile.name;
+  const isThinkingCap = /thinkingcap/i.test(`${profile.name} ${profile.weights || ''}`);
   const state = serving
     ? ({ running: engine.stale ? 'Restart to apply' : 'Serving', starting: 'Waiting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
     : null;
@@ -134,55 +135,102 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
     <Box
       component="li"
       aria-current={active ? 'true' : undefined}
-      sx={{
-        // The selected row takes the full round shape (M3 Expressive list selection).
-        // Doubled selector: outranks the list's own item style.
-        ...(active && { '&&': { bgcolor: 'md.secondaryContainer', borderRadius: '12px' }, color: 'md.onSecondaryContainer' }),
-      }}
+      sx={[
+        cardSurface(active ? 'hero' : 'neutral'),
+        {
+          borderRadius: '20px',
+          position: 'relative',
+          overflow: 'hidden',
+          ...(active && {
+            '&::before': {
+              content: '""',
+              position: 'absolute',
+              left: 0,
+              top: 14,
+              bottom: 14,
+              width: 3,
+              borderRadius: '0 3px 3px 0',
+              bgcolor: 'md.primary',
+            },
+          }),
+        },
+      ]}
     >
       <Box
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 96px 264px' },
+          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 104px 268px' },
           columnGap: { xs: 1.5, sm: 2 },
           rowGap: 1,
           alignItems: 'center',
-          px: 2,
-          py: 1.5,
+          px: 2.25,
+          py: 1.75,
         }}
       >
         <Box
           sx={{
             alignSelf: { xs: 'start', md: 'center' },
-            width: { xs: 40, sm: 48 },
-            height: { xs: 40, sm: 48 },
+            width: { xs: 42, sm: 48 },
+            height: { xs: 42, sm: 48 },
             display: 'grid',
             placeItems: 'center',
-            borderRadius: '12px',
-            bgcolor: hint ? 'md.secondaryContainer' : broken ? 'md.errorContainer' : serving ? 'md.primary' : 'md.surfaceContainerHighest',
-            color: hint ? 'md.onSecondaryContainer' : broken ? 'md.onErrorContainer' : serving ? 'md.onPrimary' : 'md.onSurfaceVariant',
+            borderRadius: '14px',
+            bgcolor: hint ? 'md.infoContainer' : broken ? 'md.errorContainer' : serving ? 'md.monolithHero' : 'md.surfaceContainerHigh',
+            color: hint ? 'md.onInfoContainer' : broken ? 'md.onErrorContainer' : serving ? 'md.monolithHeroInk' : 'md.onSurfaceVariant',
+            border: serving || broken || hint ? 'none' : '1px solid',
+            borderColor: 'md.outlineVariant',
           }}
         >
           <Lead />
         </Box>
 
         <Box sx={{ minWidth: 0 }}>
-          <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 1 }}>
-            <Typography variant="h6" component="h3" sx={{ overflowWrap: 'anywhere' }}>
+          <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 1, rowGap: 0.5 }}>
+            <Typography variant="h6" component="h3" sx={{ overflowWrap: 'anywhere', color: 'md.onSurface' }}>
               {title}
             </Typography>
+            {isThinkingCap && (
+              <Box
+                component="span"
+                sx={{
+                  px: 1,
+                  py: 0.125,
+                  borderRadius: '8px',
+                  bgcolor: 'md.infoContainer',
+                  color: 'md.onInfoContainer',
+                  typography: 'caption',
+                  fontWeight: 600,
+                }}
+              >
+                ThinkingCap
+              </Box>
+            )}
             {/* Serving, Loading and Stopping already say it. */}
             {active && (!state || state === 'Failed') && (
-              <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, typography: 'overline' }}>
-                <CheckRounded sx={{ fontSize: 16 }} />
-                Selected
+              <Box
+                component="span"
+                sx={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 0.5,
+                  px: 1,
+                  py: 0.125,
+                  borderRadius: '8px',
+                  bgcolor: 'md.primaryContainer',
+                  color: 'md.onPrimaryContainer',
+                  typography: 'caption',
+                  fontWeight: 600,
+                }}
+              >
+                <CheckRounded sx={{ fontSize: 14 }} />
+                Active
               </Box>
             )}
           </Box>
-          <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
+          <Typography variant="body2" sx={{ color: 'md.onSurfaceVariant', overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' }}>
             {facts.join(' · ')}
             {profile.weights_bytes != null && (
-              <Box component="span" sx={{ display: { md: 'none' } }}>
+              <Box component="span" sx={{ display: { md: 'none' }, color: 'md.onSurface', fontWeight: 500 }}>
                 {' '}
                 · {gib(profile.weights_bytes)}
               </Box>
@@ -193,12 +241,12 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
             variant="caption"
             component="p"
             title={profile.weights}
-            sx={{ fontFamily: mono, opacity: 0.85, direction: 'rtl', textAlign: 'left' }}
+            sx={{ fontFamily: mono, color: 'md.onSurfaceVariant', opacity: 0.85, direction: 'rtl', textAlign: 'left', mt: 0.25 }}
           >
             <bdi>{profile.weights || 'default weights path'}</bdi>
           </Typography>
           {broken && (
-            <Typography sx={{ color: hint ? 'md.onSurface' : 'md.error', fontWeight: 600, mt: 0.5, overflowWrap: 'anywhere' }}>
+            <Typography variant="caption" sx={{ display: 'block', color: hint ? 'md.info' : 'md.error', fontWeight: 600, mt: 0.5, overflowWrap: 'anywhere' }}>
               {hint || download?.warning || problem}
             </Typography>
           )}
@@ -207,7 +255,7 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
         <Typography
           variant="subtitle1"
           aria-label={`Weights size: ${gib(profile.weights_bytes) ?? 'unknown'}`}
-          sx={{ display: { xs: 'none', md: 'block' }, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}
+          sx={{ display: { xs: 'none', md: 'block' }, textAlign: 'right', color: 'md.onSurface', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
         >
           {gib(profile.weights_bytes) ?? '—'}
         </Typography>
@@ -215,20 +263,39 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
         <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0.5 }}>
           <Box sx={{ mr: { xs: 'auto', md: 1 } }}>
             {state ? (
-              <Typography variant="button" sx={{ px: 1.5 }}>
+              <Box
+                component="span"
+                sx={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  height: 32,
+                  minWidth: 94,
+                  px: 1.75,
+                  borderRadius: '10px',
+                  typography: 'button',
+                  fontWeight: 600,
+                  whiteSpace: 'nowrap',
+                  bgcolor: engine.stale ? 'md.warningContainer' : 'md.primaryContainer',
+                  color: engine.stale ? 'md.onWarningContainer' : 'md.onPrimaryContainer',
+                  border: '1px solid',
+                  borderColor: engine.stale ? 'transparent' : 'color-mix(in srgb, var(--mui-palette-md-primary) 28%, transparent)',
+                }}
+              >
                 {state}
-              </Typography>
+              </Box>
             ) : broken && download ? (
-              <Button variant="tonal" size="small" onClick={download.open} aria-label={`${download.label} for ${profile.name}`}>
+              <Button variant="tonal" size="small" onClick={download.open} aria-label={`${download.label} for ${profile.name}`} sx={{ minWidth: 94 }}>
                 {download.label}
               </Button>
             ) : (
               <Button
-                variant="tonal"
+                variant={active ? 'contained' : 'tonal'}
+                size="small"
                 startIcon={up ? <SwapHorizRounded /> : <PlayArrowRounded />}
                 disabled={blocked || broken}
                 onClick={() => onAction('start', profile.name)}
-                sx={{ ...(active && { bgcolor: 'md.surface' }) }}
+                sx={{ minWidth: 94 }}
               >
                 {up ? 'Switch' : 'Start'}
               </Button>
@@ -409,7 +476,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
       {!data && <Skeleton variant="rounded" height={220} />}
 
       {data && !data.profiles.length && (
-        <Empty icon={ViewInArOutlined} title="No profiles">
+        <Empty icon={ViewInArOutlined} mascot title="No profiles">
           <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1.5 }}>
             <Typography variant="body2" color="text.secondary">
               Create a profile or add a .conf file to the profiles folder.
@@ -422,7 +489,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
       )}
 
       {data && data.profiles.length > 0 && (
-        <Box component="ul" sx={segmented}>
+        <Box component="ul" sx={{ listStyle: 'none', p: 0, m: 0, display: 'flex', flexDirection: 'column', gap: 1.25 }}>
           {data.profiles.map((profile) => (
             <ProfileRow
               key={profile.name}

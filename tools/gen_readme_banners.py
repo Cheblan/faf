@@ -95,7 +95,7 @@ HERO_ICONS = [
 ]
 
 # Official mascot: Laf (pot1_derp_c, diagonal ↙ · · ↗ pupils)
-OWL_SVG = f'''  <g transform="translate(744,30) scale(1.26)" fill="none" stroke="{C_PINK}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+OWL_SVG = f'''  <g transform="translate(744,25.6) scale(1.26)" fill="none" stroke="{C_PINK}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
     <path d="M13 18 L20 22 Q32 18 44 22 L51 18"/>
     <path d="M13 18 C5 27 5 49 20 53 L44 53 C59 49 59 27 51 18"/>
     <circle cx="22.5" cy="32" r="8.2"/>
@@ -220,6 +220,7 @@ def build_hero(y0: float, h: float, total_h: float) -> str:
   <text x="{LW / 2:.1f}" y="214" font-family="Google Sans" font-size="11" font-weight="500" fill="{INK_HERO}" letter-spacing="1" text-anchor="middle">AGPL-3.0</text>
   <rect x="{RX}" y="0" width="{RW}" height="{int(h)}" rx="{RAD}" fill="url(#hero_bg)"/>
 {OWL_SVG}
+  <text x="784.3" y="118" font-family="Google Sans" font-size="11" font-weight="500" fill="#9e8c91" opacity="0.82" text-anchor="middle">he&apos;s called Laf btw</text>
   <text x="302" y="84" font-family="Google Sans" font-size="38" font-weight="500" fill="#efdfe2" letter-spacing="-1.0">LLM inference engine</text>
   {_text_row(302, 118, sub_parts, gap=8)}
   <line x1="302" y1="150" x2="842" y2="150" stroke="#342d38" stroke-width="1"/>

@@ -19,7 +19,8 @@ import Stepper from '@mui/material/Stepper';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useEffect, useRef, useState } from 'react';
-import { mono } from './theme.jsx';
+import LafMark from './LafMark.jsx';
+import { cardSurface, mono } from './theme.jsx';
 import { api } from './util.js';
 
 const STEPS = ['Start', 'Model folders', 'Summary'];
@@ -130,9 +131,10 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
       onClose={busy ? undefined : onClose}
       fullWidth
       maxWidth="sm"
-      slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%', borderRadius: '16px', bgcolor: 'md.surfaceContainerHigh' } } }}
+      slotProps={{ paper: { sx: { m: { xs: 1.5, sm: 3 }, width: '100%', borderRadius: '24px', bgcolor: 'md.surfaceContainerHigh' } } }}
     >
-      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, pb: 1, px: { xs: 2, sm: 3 } }}>
+      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1.5, pb: 1, px: { xs: 2, sm: 3 } }}>
+        <LafMark size={40} variant="dark" spin={false} />
         <Typography variant="h6" component="span" sx={{ mr: 'auto' }}>
           {firstRun ? 'Welcome to faf' : 'Web UI Setup'}
         </Typography>
@@ -178,7 +180,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
               <Typography component="summary" variant="subtitle2" sx={{ display: 'list-item', cursor: 'pointer', py: 1.5 }}>
                 System and network settings
               </Typography>
-              <Box sx={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', gap: 1, p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer' }}>
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', gap: 1, p: 2, borderRadius: '14px', bgcolor: 'md.surfaceContainerLowest', border: '1px solid', borderColor: 'md.outlineVariant' }}>
                 <Typography variant="body2" color="md.onSurfaceVariant">Runtime</Typography>
                 <Typography variant="body2" sx={{ fontFamily: mono }}>{config?.runtime || 'auto'}</Typography>
                 <Typography variant="body2" color="md.onSurfaceVariant">Target</Typography>
@@ -239,8 +241,10 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                       rowGap: 0.5,
                       px: 1.5,
                       py: 1,
-                      borderRadius: '10px',
-                      bgcolor: 'md.surfaceContainer',
+                      borderRadius: '12px',
+                      bgcolor: 'md.surfaceContainerLowest',
+                      border: '1px solid',
+                      borderColor: 'md.outlineVariant',
                     }}
                   >
                     <FolderOutlined fontSize="small" sx={{ color: 'md.onSurfaceVariant' }} />
@@ -276,7 +280,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                 {needsModel ? (incomplete ? 'Check model files' : 'Get your first model') : needsProfile ? 'Set up a profile' : 'Setup summary'}
               </Typography>
             </Box>
-            <Box sx={{ p: 2, borderRadius: '12px', bgcolor: 'md.surfaceContainer', display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+            <Box sx={[cardSurface('neutral'), { p: 2, borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: 0.75, fontVariantNumeric: 'tabular-nums' }]}>
               <Typography variant="body2">
                 Scan folders: <strong>{scanDirs.length}</strong> · Weight files: <strong>{weightsCount}</strong>
               </Typography>

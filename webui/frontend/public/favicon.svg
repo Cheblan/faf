@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <style>
+    .body { fill: #ee7798; }
+    .eye { fill: #fff6f9; }
+    .pupil { fill: #3f0e22; }
+    .beak { fill: #f2bf68; }
+    @media (prefers-color-scheme: light) {
+      .body { fill: #c43f6b; }
+      .eye { fill: #ffffff; }
+      .pupil { fill: #2a0a16; }
+      .beak { fill: #d9941f; }
+    }
+  </style>
+  <g transform="translate(32,32) scale(1.06) translate(-32,-34)">
+    <path class="body" d="M18 14 L25 19 Q32 16 39 19 L46 14 C56 23 56 49 41 53 L23 53 C8 49 8 23 18 14 Z"/>
+    <rect class="beak" x="20" y="51" width="7" height="6" rx="3"/>
+    <rect class="beak" x="37" y="51" width="7" height="6" rx="3"/>
+    <circle class="eye" cx="22.5" cy="31" r="10.2"/>
+    <circle class="eye" cx="41.5" cy="31" r="10.2"/>
+    <circle class="pupil" cx="19.0" cy="34.2" r="4.1"/>
+    <circle class="pupil" cx="45.0" cy="27.8" r="4.1"/>
+    <path class="beak" d="M26.5 39 L32 49 L37.5 39 Z"/>
+  </g>
+</svg>

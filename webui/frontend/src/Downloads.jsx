@@ -262,7 +262,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                 <Box>
                   <Typography variant="body2">{job.file ? `${phase} ${job.file}` : 'Preparing…'}</Typography>
                   <LinearProgress aria-label={phase} variant="determinate" value={percent} sx={{ my: 1 }} />
-                  <Typography variant="body2">{size(job.bytes)} of {size(job.total)} · {percent}%</Typography>
+                  <Typography variant="body2" sx={{ fontVariantNumeric: 'tabular-nums', color: 'md.onSurface' }}>{size(job.bytes)} of {size(job.total)} · {percent}%</Typography>
                   <Typography variant="caption">
                     {job.verify_only ? 'Checking .faf compatibility and local files. No files will change.'
                       : 'You can close this window. Cancel keeps partial files for your next download.'}
@@ -299,11 +299,11 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                   <Typography variant="caption">On the host, look in the models folder you chose during installation.</Typography>
                 )}
               </Box>
-              <Box sx={{ bgcolor: 'md.surfaceContainer', p: { xs: 1, sm: 1.5 }, borderRadius: '12px', display: 'grid', gap: 1 }}>
+              <Box sx={{ bgcolor: 'md.surfaceContainerLowest', border: '1px solid', borderColor: 'md.outlineVariant', p: { xs: 1.25, sm: 1.5 }, borderRadius: '14px', display: 'grid', gap: 1 }}>
                 {model.files.map((f) => (
                   <Box key={f.name} sx={{ display: 'flex', justifyContent: 'space-between', gap: 1 }}>
-                    <Typography variant="caption" sx={{ fontFamily: mono, letterSpacing: 0 }}>{f.name}</Typography>
-                    <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>{f.size > 0 ? size(f.size) : 'HF live'}</Typography>
+                    <Typography variant="caption" sx={{ fontFamily: mono, letterSpacing: 0, color: 'md.onSurface' }}>{f.name}</Typography>
+                    <Typography variant="caption" sx={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', color: 'md.onSurfaceVariant' }}>{f.size > 0 ? size(f.size) : 'HF live'}</Typography>
                   </Box>
                 ))}
                 {verified && (

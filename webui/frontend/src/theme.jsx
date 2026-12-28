@@ -1,39 +1,60 @@
-// Material 3 on top of MUI (which ships Material 2): colour roles, type scale,
-// shapes, state layers and component styles all live here.
+// Material You Dark (ice-iris) + mirrored light scheme on top of MUI.
+// All color roles, ambient surfaces, border hairlines, type scale and component styles live here.
 import CheckRounded from '@mui/icons-material/CheckRounded';
 import { createTheme } from '@mui/material/styles';
 
-// M3 baseline scheme, plus success / warning custom colours for engine state.
+// Mirrored light ice-iris scheme (contrast >= 4.5:1 on text and primary buttons).
 const light = {
-  primary: '#6750A4', onPrimary: '#FFFFFF', primaryContainer: '#EADDFF', onPrimaryContainer: '#4F378B',
-  secondary: '#625B71', onSecondary: '#FFFFFF', secondaryContainer: '#E8DEF8', onSecondaryContainer: '#4A4458',
-  tertiaryContainer: '#FFD8E4', onTertiaryContainer: '#633B48',
-  error: '#B3261E', onError: '#FFFFFF', errorContainer: '#F9DEDC', onErrorContainer: '#8C1D18',
-  success: '#146C2E', successContainer: '#C4EED0', onSuccessContainer: '#0F5223',
-  warning: '#795900', warningContainer: '#FFDF9E', onWarningContainer: '#5C4300',
-  surface: '#FEF7FF', onSurface: '#1D1B20', onSurfaceVariant: '#49454F',
-  surfaceContainerLowest: '#FFFFFF', surfaceContainerLow: '#F7F2FA', surfaceContainer: '#F3EDF7',
-  surfaceContainerHigh: '#ECE6F0', surfaceContainerHighest: '#E6E0E9',
-  outline: '#79747E', outlineVariant: '#CAC4D0',
-  inverseSurface: '#322F35', inverseOnSurface: '#F5EFF7', inversePrimary: '#D0BCFF',
-  chart1: '#6750A4', chart2: '#B25E02', chart3: '#006A6A', chart4: '#BA1A1A',
-  chart5: '#005AC1', chart6: '#146C2E', chart7: '#984061', chart8: '#006783',
+  primary: '#B83B64', onPrimary: '#FFFFFF', primaryContainer: '#FCE2EA', onPrimaryContainer: '#691834',
+  secondary: '#7C4899', onSecondary: '#FFFFFF', secondaryContainer: '#F0E5F7', onSecondaryContainer: '#432059',
+  tertiary: '#9B5E3A', onTertiary: '#FFFFFF', tertiaryContainer: '#F9E6DA', onTertiaryContainer: '#562D16',
+  info: '#3A64B0', onInfo: '#FFFFFF', infoContainer: '#E1EBFA', onInfoContainer: '#1E3A6E',
+  error: '#B3261E', onError: '#FFFFFF', errorContainer: '#FADAD8', onErrorContainer: '#7B1A16',
+  success: '#146C2E', successContainer: '#C8EDD3', onSuccessContainer: '#0E4E21',
+  warning: '#825B00', warningContainer: '#FCE4B0', onWarningContainer: '#5A3E00',
+  surface: '#F7F5FA', onSurface: '#1B1921', onSurfaceVariant: '#565463',
+  surfaceContainerLowest: '#F0EDF4', surfaceContainerLow: '#F4F1F8', surfaceContainer: '#FFFFFF',
+  surfaceContainerHigh: '#EFEBF4', surfaceContainerHighest: '#E6E1EE',
+  outline: '#8B8798', outlineVariant: 'rgba(27, 25, 33, 0.12)',
+  inverseSurface: '#26232D', inverseOnSurface: '#F5F2F8', inversePrimary: '#EE7798',
+  heroBg: '#FFFFFF', heroAmbient: '#FBF1F5', heroAccent: '#B83B64', heroInk: '#FFFFFF',
+  decodeBg: '#FFFFFF', decodeAmbient: '#F6EFFA', decodeAccent: '#7C4899', decodeInk: '#FFFFFF',
+  prefillBg: '#FFFFFF', prefillAmbient: '#EEF3FB', prefillAccent: '#3A64B0', prefillInk: '#FFFFFF',
+  neutralBg: '#FFFFFF', neutralAmbient: '#F8F6FB', neutralAccent: 'rgba(27, 25, 33, 0.18)',
+  monolithHero: '#B83B64', monolithHeroInk: '#FFFFFF',
+  monolithDecode: '#7C4899', monolithDecodeInk: '#FFFFFF',
+  monolithPrefill: '#3A64B0', monolithPrefillInk: '#FFFFFF',
+  monolithStopped: '#E6E1EE', monolithStoppedInk: '#3D3A47',
+  monolithFailed: '#FADAD8', monolithFailedInk: '#7B1A16',
+  chart1: '#7C4899', chart2: '#2563B8', chart3: '#B83B64', chart4: '#146C2E',
+  chart5: '#A86400', chart6: '#0E7C7B', chart7: '#C2412D', chart8: '#4C51BF',
 };
 
+// Canonical Material You Dark + ice-iris scheme matching AGENTS.md §9 & gen_readme_banners.py.
 const dark = {
-  primary: '#D0BCFF', onPrimary: '#381E72', primaryContainer: '#4F378B', onPrimaryContainer: '#EADDFF',
-  secondary: '#CCC2DC', onSecondary: '#332D41', secondaryContainer: '#4A4458', onSecondaryContainer: '#E8DEF8',
-  tertiaryContainer: '#633B48', onTertiaryContainer: '#FFD8E4',
-  error: '#F2B8B5', onError: '#601410', errorContainer: '#8C1D18', onErrorContainer: '#F9DEDC',
-  success: '#6DD58C', successContainer: '#0F5223', onSuccessContainer: '#C4EED0',
-  warning: '#F5BF48', warningContainer: '#5C4300', onWarningContainer: '#FFDF9E',
-  surface: '#141218', onSurface: '#E6E0E9', onSurfaceVariant: '#CAC4D0',
-  surfaceContainerLowest: '#0F0D13', surfaceContainerLow: '#1D1B20', surfaceContainer: '#211F26',
-  surfaceContainerHigh: '#2B2930', surfaceContainerHighest: '#36343B',
-  outline: '#938F99', outlineVariant: '#49454F',
-  inverseSurface: '#E6E0E9', inverseOnSurface: '#322F35', inversePrimary: '#6750A4',
-  chart1: '#9A82DB', chart2: '#E5953A', chart3: '#4FD8D8', chart4: '#F28B82',
-  chart5: '#8AB4F8', chart6: '#6DD58C', chart7: '#F48FB1', chart8: '#67D4FF',
+  primary: '#EE7798', onPrimary: '#3F0E22', primaryContainer: '#3A1B29', onPrimaryContainer: '#F7C6D4',
+  secondary: '#E0B8F0', onSecondary: '#2A1233', secondaryContainer: '#262030', onSecondaryContainer: '#E5BEF7',
+  tertiary: '#E8B89A', onTertiary: '#3C2010', tertiaryContainer: '#38251C', onTertiaryContainer: '#F5D5C0',
+  info: '#A8C4F5', onInfo: '#171B30', infoContainer: '#1F2538', onInfoContainer: '#B4CBF7',
+  error: '#F59AA8', onError: '#44111B', errorContainer: '#401922', onErrorContainer: '#FCC8D0',
+  success: '#6DD58C', successContainer: '#133422', onSuccessContainer: '#B9F0C9',
+  warning: '#F2BF68', warningContainer: '#382A14', onWarningContainer: '#FCE0A8',
+  surface: '#121116', onSurface: '#ECEEF5', onSurfaceVariant: '#B2B4C2',
+  surfaceContainerLowest: '#0E0D12', surfaceContainerLow: '#16171F', surfaceContainer: '#18161C',
+  surfaceContainerHigh: '#252630', surfaceContainerHighest: '#2F303C',
+  outline: '#6E7082', outlineVariant: 'rgba(255, 255, 255, 0.08)',
+  inverseSurface: '#ECEEF5', inverseOnSurface: '#18161C', inversePrimary: '#B83B64',
+  heroBg: '#18161C', heroAmbient: '#231920', heroAccent: '#EE7798', heroInk: '#3F0E22',
+  decodeBg: '#17161E', decodeAmbient: '#201A26', decodeAccent: '#E0B8F0', decodeInk: '#2A1233',
+  prefillBg: '#16171F', prefillAmbient: '#191D28', prefillAccent: '#A8C4F5', prefillInk: '#171B30',
+  neutralBg: '#16171F', neutralAmbient: '#1C1C23', neutralAccent: 'rgba(255, 255, 255, 0.16)',
+  monolithHero: '#EE7798', monolithHeroInk: '#3F0E22',
+  monolithDecode: '#E0B8F0', monolithDecodeInk: '#2A1233',
+  monolithPrefill: '#A8C4F5', monolithPrefillInk: '#171B30',
+  monolithStopped: '#1F1D24', monolithStoppedInk: '#ECEEF5',
+  monolithFailed: '#F59AA8', monolithFailedInk: '#44111B',
+  chart1: '#E0B8F0', chart2: '#79B8FF', chart3: '#EE7798', chart4: '#6DD58C',
+  chart5: '#F2BF68', chart6: '#5ED4D4', chart7: '#F08A6C', chart8: '#B6C2FF',
 };
 
 const scheme = (c) => ({
@@ -41,6 +62,7 @@ const scheme = (c) => ({
     md: c,
     primary: { main: c.primary, contrastText: c.onPrimary },
     secondary: { main: c.secondary, contrastText: c.onSecondary },
+    info: { main: c.info, contrastText: c.onInfo },
     error: { main: c.error, contrastText: c.onError },
     success: { main: c.success },
     warning: { main: c.warning },
@@ -54,6 +76,35 @@ const scheme = (c) => ({
 export const mono = 'ui-monospace, "SF Mono", "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace';
 export const ease = 'cubic-bezier(.2, 0, 0, 1)';
 export const mix = (color, percent) => `color-mix(in srgb, ${color} ${percent}%, transparent)`;
+export const brandGradient = 'linear-gradient(180deg, #ee7798 0%, #e0b8f0 58%, #a8c4f5 100%)';
+
+/**
+ * Ambient surface + 1 px horizontal gradient hairline matching gen_readme_banners.py.
+ * Adapts automatically between dark and light schemes via CSS variables.
+ * role: 'hero' | 'decode' | 'prefill' | 'neutral'
+ */
+export const cardSurface = (role = 'neutral') => (theme) => {
+  const c = theme.vars.palette.md;
+  const map = {
+    hero: [c.heroAmbient, c.heroBg, c.heroAccent],
+    decode: [c.decodeAmbient, c.decodeBg, c.decodeAccent],
+    prefill: [c.prefillAmbient, c.prefillBg, c.prefillAccent],
+    neutral: [c.neutralAmbient, c.neutralBg, c.neutralAccent],
+  };
+  const [l, r, accent] = map[role] ?? map.neutral;
+  const isNeutral = role === 'neutral';
+  return {
+    background: `linear-gradient(90deg, ${l} 0%, ${r} 65%, ${r} 100%) padding-box,
+                 linear-gradient(90deg, ${mix(accent, isNeutral ? 22 : 28)} 0%,
+                                        ${mix(accent, isNeutral ? 10 : 10)} 45%,
+                                        ${c.outlineVariant} 100%) border-box`,
+    border: '1px solid transparent',
+    '@media (forced-colors: active)': {
+      background: 'Canvas',
+      borderColor: 'CanvasText',
+    },
+  };
+};
 
 // M3 type scale: size / line height / weight / tracking, in px.
 const type = (size, line, weight = 400, tracking = 0) => ({
@@ -76,27 +127,33 @@ export default createTheme({
   colorSchemes: { light: scheme(light), dark: scheme(dark) },
   shape: { borderRadius: 4 },
   typography: {
-    fontFamily: '"Roboto Flex Variable", Roboto, system-ui, sans-serif',
-    h1: type(36, 44, 500), // display small, emphasized
-    h2: type(28, 36, 500), // headline medium
-    h3: type(24, 32, 500), // headline small
-    h4: type(24, 32, 400),
-    h5: type(22, 28, 500), // title large
-    h6: type(16, 24, 600, 0.15), // title medium, emphasized
-    subtitle1: type(16, 24, 500, 0.15),
+    fontFamily: '"Google Sans", system-ui, sans-serif',
+    h1: type(36, 44, 600, -0.5), // hero display
+    h2: type(28, 36, 600, -0.25),
+    h3: type(24, 32, 500),
+    h4: type(22, 30, 500),
+    h5: type(20, 26, 500),
+    h6: type(16, 24, 600, 0.15),
+    subtitle1: type(16, 24, 500, 0.1),
     subtitle2: type(14, 20, 600, 0.1),
     body1: type(16, 24, 400, 0.15),
-    body2: type(14, 20, 400, 0.25),
+    body2: type(14, 20, 400, 0.2),
     button: { ...type(14, 20, 500, 0.1), textTransform: 'none' },
-    caption: type(12, 16, 400, 0.4),
-    overline: { ...type(12, 16, 500, 0.5), textTransform: 'none' }, // label medium
+    caption: type(12, 16, 400, 0.35),
+    overline: { ...type(12, 16, 500, 0.4), textTransform: 'none' },
   },
   components: {
     MuiCssBaseline: {
       styleOverrides: (theme) => ({
+        ':root': {
+          colorScheme: 'light dark',
+          accentColor: md(theme).primary,
+        },
         body: {
           ...theme.typography.body2,
-          scrollbarColor: `${md(theme).outlineVariant} transparent`,
+          backgroundColor: md(theme).surface,
+          color: md(theme).onSurface,
+          scrollbarColor: `${mix(md(theme).onSurfaceVariant, 35)} transparent`,
           textUnderlineOffset: '0.2em',
         },
         [theme.breakpoints.down('sm')]: {
@@ -105,17 +162,10 @@ export default createTheme({
         '::selection': { backgroundColor: md(theme).primaryContainer, color: md(theme).onPrimaryContainer },
         'input, textarea': { caretColor: md(theme).primary },
         'h1, h2, h3': { textWrap: 'balance' },
-        '@media (prefers-reduced-motion: reduce)': {
-          '*, *::before, *::after': {
-            animationDuration: '0.01ms !important',
-            animationIterationCount: '1 !important',
-            transition: 'none !important',
-          },
-        },
       }),
     },
 
-    // State layers (hover 8%, focus / pressed 10%) and the M3 focus ring.
+    // State layers (hover 8%, focus / pressed 10%) and crisp focus ring.
     MuiButtonBase: {
       styleOverrides: {
         root: ({ theme }) => ({
@@ -131,7 +181,7 @@ export default createTheme({
           },
           '@media (hover: hover)': { '&:hover::after': { opacity: 0.08 } },
           '&:active::after, &.Mui-focusVisible::after': { opacity: 0.1 },
-          '&.Mui-focusVisible': { outline: `3px solid ${md(theme).secondary}`, outlineOffset: 2 },
+          '&.Mui-focusVisible': { outline: `2px solid ${md(theme).primary}`, outlineOffset: 2 },
         }),
       },
     },
@@ -139,36 +189,46 @@ export default createTheme({
     MuiButton: {
       defaultProps: { disableElevation: true },
       styleOverrides: {
-        // Pill at rest, squarer while pressed (M3 Expressive shape morph).
         root: ({ theme }) => ({
           height: 40,
           minWidth: 0,
           padding: '0 20px',
           borderRadius: 12,
           whiteSpace: 'nowrap',
-          transition: `border-radius 200ms ${ease}`,
-          '&:active': { borderRadius: 8 },
+          transition: 'background-color 150ms, border-color 150ms, color 150ms',
+          '@media (prefers-reduced-motion: no-preference)': {
+            transition: `border-radius 200ms ${ease}, background-color 150ms, border-color 150ms, color 150ms`,
+            '&:active': { borderRadius: 8 },
+          },
           '&.Mui-disabled': { color: mix(md(theme).onSurface, 38) },
           variants: [
             {
               props: { size: 'small' },
-              style: { height: 32, padding: '0 14px', borderRadius: 10, '&:active': { borderRadius: 6 } },
+              style: {
+                height: 32,
+                padding: '0 14px',
+                borderRadius: 10,
+                '@media (prefers-reduced-motion: no-preference)': { '&:active': { borderRadius: 6 } },
+              },
             },
             {
               props: { size: 'large' },
               style: {
                 ...theme.typography.subtitle1,
-                height: 56,
-                padding: '0 28px',
-                borderRadius: 16,
-                '&:active': { borderRadius: 10 },
+                fontWeight: 600,
+                height: 52,
+                padding: '0 26px',
+                borderRadius: 14,
+                '@media (prefers-reduced-motion: no-preference)': { '&:active': { borderRadius: 10 } },
               },
             },
-            ...['primary', 'error'].map((color) => ({
+            ...['primary', 'error', 'secondary', 'info'].map((color) => ({
               props: { variant: 'contained', color },
               style: {
                 backgroundColor: theme.vars.palette[color].main,
                 color: theme.vars.palette[color].contrastText,
+                willChange: 'transform',
+                transform: 'translateZ(0)',
                 '&:hover': { backgroundColor: theme.vars.palette[color].main },
                 '&.Mui-disabled': disabledFill(theme),
               },
@@ -176,9 +236,11 @@ export default createTheme({
             {
               props: { variant: 'tonal' },
               style: {
-                backgroundColor: md(theme).secondaryContainer,
-                color: md(theme).onSecondaryContainer,
-                '&.Mui-disabled': disabledFill(theme),
+                backgroundColor: md(theme).surfaceContainerHigh,
+                color: md(theme).onSurface,
+                border: `1px solid ${md(theme).outlineVariant}`,
+                '&:hover': { backgroundColor: md(theme).surfaceContainerHighest },
+                '&.Mui-disabled': { ...disabledFill(theme), borderColor: 'transparent' },
               },
             },
             {
@@ -205,9 +267,12 @@ export default createTheme({
         root: ({ theme }) => ({
           width: 40,
           height: 40,
-          transition: `border-radius 200ms ${ease}`,
+          transition: 'color 150ms',
+          '@media (prefers-reduced-motion: no-preference)': {
+            transition: `border-radius 200ms ${ease}, color 150ms`,
+            '&:active': { borderRadius: 12 },
+          },
           '&:hover': { backgroundColor: 'transparent' },
-          '&:active': { borderRadius: 12 },
           '&.Mui-disabled': { color: mix(md(theme).onSurface, 38) },
           variants: [{ props: { size: 'small' }, style: { width: 32, height: 32 } }],
         }),
@@ -225,7 +290,37 @@ export default createTheme({
         ),
       },
       styleOverrides: {
-        root: { width: 52, height: 32, padding: 0, overflow: 'visible', flexShrink: 0 },
+        root: {
+          width: 52,
+          height: 32,
+          padding: 0,
+          overflow: 'visible',
+          flexShrink: 0,
+          variants: [
+            {
+              props: { size: 'small' },
+              style: {
+                width: 38,
+                height: 22,
+                '& .MuiSwitch-switchBase': {
+                  width: 22,
+                  height: 22,
+                  '& .MuiSwitch-input': { left: 0, width: 38 },
+                  '& .thumb': { width: 12, height: 12 },
+                  '&:active .thumb': { width: 16, height: 16 },
+                  '&.Mui-checked': {
+                    transform: 'translateX(16px)',
+                    '& .MuiSwitch-input': { left: -16 },
+                    '& .thumb': { width: 16, height: 16 },
+                    '&:active .thumb': { width: 18, height: 18 },
+                    '& svg': { fontSize: 12 },
+                  },
+                },
+                '& .MuiSwitch-track': { width: 38, height: 22, borderRadius: 11 },
+              },
+            },
+          ],
+        },
         switchBase: ({ theme }) => ({
           width: 32,
           height: 32,
@@ -243,16 +338,18 @@ export default createTheme({
             backgroundColor: 'currentColor',
             display: 'grid',
             placeItems: 'center',
-            transition: `width 150ms ${ease}, height 150ms ${ease}`,
+            '@media (prefers-reduced-motion: no-preference)': {
+              transition: `width 150ms ${ease}, height 150ms ${ease}`,
+            },
           },
-          '&:active .thumb': { width: 28, height: 28 },
+          '&:active .thumb': { width: 26, height: 26 },
           '&.Mui-checked': {
             transform: 'translateX(20px)',
             color: md(theme).primary,
             '&:hover': { backgroundColor: 'transparent' },
             '& .MuiSwitch-input': { left: -20 },
             '& .thumb': { width: 24, height: 24, backgroundColor: md(theme).onPrimary },
-            '&:active .thumb': { width: 28, height: 28 },
+            '&:active .thumb': { width: 26, height: 26 },
             '& svg': { fontSize: 16, color: md(theme).primary },
           },
           '&.Mui-checked + .MuiSwitch-track': {
@@ -275,13 +372,20 @@ export default createTheme({
       },
     },
 
-    // Keep the silhouette fixed as the selected segment moves.
     MuiToggleButtonGroup: {
       styleOverrides: {
-        root: {
-          gap: 1,
-          '& .MuiToggleButton-root.MuiToggleButtonGroup-grouped': { margin: 0, border: 0 },
-        },
+        root: ({ theme }) => ({
+          padding: 3,
+          gap: 2,
+          borderRadius: 12,
+          backgroundColor: md(theme).surfaceContainerLowest,
+          border: `1px solid ${md(theme).outlineVariant}`,
+          '& .MuiToggleButton-root.MuiToggleButtonGroup-grouped': {
+            margin: 0,
+            border: 0,
+            borderRadius: 9,
+          },
+        }),
       },
     },
     MuiToggleButton: {
@@ -289,23 +393,36 @@ export default createTheme({
       styleOverrides: {
         root: ({ theme }) => ({
           ...theme.typography.button,
-          height: 40,
-          padding: '0 16px',
+          height: 36,
+          padding: '0 14px',
           gap: 8,
           border: 0,
-          color: md(theme).onSecondaryContainer,
-          backgroundColor: md(theme).secondaryContainer,
+          borderRadius: 9,
+          color: md(theme).onSurfaceVariant,
+          ...theme.applyStyles('dark', { color: '#7e7e8c' }),
+          backgroundColor: 'transparent',
           transition: 'background-color 120ms, color 120ms',
-          '&:hover': { backgroundColor: md(theme).secondaryContainer },
-          '&.MuiToggleButtonGroup-grouped': { borderRadius: 0 },
-          '&.MuiToggleButtonGroup-firstButton': { borderRadius: '12px 0 0 12px' },
-          '&.MuiToggleButtonGroup-lastButton': { borderRadius: '0 12px 12px 0' },
-          '&.Mui-focusVisible': { outline: '2px solid currentColor', outlineOffset: -4 },
+          '&:hover': { backgroundColor: mix(md(theme).onSurface, 6) },
+          '&.Mui-focusVisible': { outline: `2px solid ${md(theme).primary}`, outlineOffset: -2 },
           '&.Mui-selected, &.Mui-selected:hover': {
-            backgroundColor: md(theme).secondary,
-            color: md(theme).onSecondary,
+            backgroundColor: md(theme).primaryContainer,
+            color: md(theme).onPrimaryContainer,
+            fontWeight: 600,
+            boxShadow: `inset 0 0 0 1px ${mix(md(theme).primary, 25)}`,
             '@media (forced-colors: active)': { forcedColorAdjust: 'none', backgroundColor: 'Highlight', color: 'HighlightText' },
           },
+        }),
+      },
+    },
+
+    MuiChip: {
+      styleOverrides: {
+        root: {
+          borderRadius: 10,
+          fontWeight: 500,
+        },
+        outlined: ({ theme }) => ({
+          borderColor: md(theme).outlineVariant,
         }),
       },
     },
@@ -314,7 +431,7 @@ export default createTheme({
     MuiInputBase: {
       styleOverrides: {
         input: ({ theme }) => ({
-          '&::placeholder': { color: md(theme).onSurfaceVariant, opacity: 1 },
+          '&::placeholder': { color: md(theme).onSurfaceVariant, opacity: 0.85 },
         }),
       },
     },
@@ -322,11 +439,11 @@ export default createTheme({
       styleOverrides: {
         root: ({ theme }) => ({
           ...theme.typography.body2,
-          borderRadius: 8,
-          '& .MuiOutlinedInput-notchedOutline': { borderColor: md(theme).outline },
-          // The notch is measured by this legend: keep it the size and weight of the floating label.
+          borderRadius: 10,
+          backgroundColor: mix(md(theme).surfaceContainerLowest, 50),
+          '& .MuiOutlinedInput-notchedOutline': { borderColor: md(theme).outlineVariant },
           '& .MuiOutlinedInput-notchedOutline legend': { fontSize: '0.75rem', fontWeight: 500, letterSpacing: '0.15px' },
-          '&:hover .MuiOutlinedInput-notchedOutline': { borderColor: md(theme).onSurface },
+          '&:hover .MuiOutlinedInput-notchedOutline': { borderColor: md(theme).outline },
           '&.Mui-focused .MuiOutlinedInput-notchedOutline': { borderColor: md(theme).primary, borderWidth: 2 },
           '&.Mui-error .MuiOutlinedInput-notchedOutline': { borderColor: md(theme).error },
         }),
@@ -339,7 +456,6 @@ export default createTheme({
       styleOverrides: { root: ({ theme }) => ({ ...theme.typography.caption, margin: '4px 12px 0' }) },
     },
 
-    // Tonal surfaces instead of elevation shadows.
     MuiPaper: {
       defaultProps: { elevation: 0 },
       styleOverrides: { root: { backgroundImage: 'none' } },
@@ -349,9 +465,10 @@ export default createTheme({
       styleOverrides: {
         paper: ({ theme }) => ({
           marginTop: 4,
-          borderRadius: 12,
-          backgroundColor: md(theme).surfaceContainer,
-          boxShadow: '0 4px 8px 3px rgb(0 0 0 / .12), 0 1px 3px rgb(0 0 0 / .2)',
+          borderRadius: 14,
+          backgroundColor: md(theme).surfaceContainerHigh,
+          border: `1px solid ${md(theme).outlineVariant}`,
+          boxShadow: '0 8px 24px rgb(0 0 0 / .28)',
         }),
         list: { padding: 4 },
       },
@@ -359,15 +476,15 @@ export default createTheme({
     MuiMenuItem: {
       styleOverrides: {
         root: ({ theme }) => ({
-          minHeight: 44,
-          borderRadius: 8,
+          minHeight: 42,
+          borderRadius: 10,
           whiteSpace: 'normal',
           overflowWrap: 'anywhere',
           '&:hover, &.Mui-focusVisible': { backgroundColor: 'transparent' },
           '&.Mui-focusVisible': { outlineOffset: -3 },
           '&.Mui-selected, &.Mui-selected:hover, &.Mui-selected.Mui-focusVisible': {
-            backgroundColor: md(theme).secondaryContainer,
-            color: md(theme).onSecondaryContainer,
+            backgroundColor: md(theme).primaryContainer,
+            color: md(theme).onPrimaryContainer,
           },
         }),
       },
@@ -377,9 +494,10 @@ export default createTheme({
       styleOverrides: {
         paper: ({ theme }) => ({
           margin: 24,
-          borderRadius: 20,
+          borderRadius: 24,
           backgroundColor: md(theme).surfaceContainerHigh,
-          boxShadow: 'none',
+          border: `1px solid ${md(theme).outlineVariant}`,
+          boxShadow: '0 16px 40px rgb(0 0 0 / .35)',
           '@media (max-height: 440px)': {
             marginBlock: 8,
             maxHeight: 'calc(100% - 16px)',
@@ -396,17 +514,23 @@ export default createTheme({
     MuiDialogContent: {
       styleOverrides: { root: ({ theme }) => ({ padding: '0 24px', color: md(theme).onSurfaceVariant, overflowWrap: 'anywhere' }) },
     },
-    MuiDialogActions: { styleOverrides: { root: { padding: '12px 24px 16px', gap: 8, '& > :not(style) ~ :not(style)': { margin: 0 } } } },
+    MuiDialogActions: {
+      styleOverrides: {
+        root: { padding: '12px 24px 18px', gap: 8, '& > :not(style) ~ :not(style)': { margin: 0 } },
+      },
+    },
 
     MuiTooltip: {
-      defaultProps: { enterDelay: 400 },
+      defaultProps: { enterDelay: 350 },
       styleOverrides: {
         tooltip: ({ theme }) => ({
           ...theme.typography.caption,
-          borderRadius: 4,
-          padding: '4px 8px',
-          backgroundColor: md(theme).inverseSurface,
-          color: md(theme).inverseOnSurface,
+          borderRadius: 8,
+          padding: '6px 10px',
+          backgroundColor: md(theme).surfaceContainerHighest,
+          color: md(theme).onSurface,
+          border: `1px solid ${md(theme).outlineVariant}`,
+          boxShadow: '0 6px 18px rgb(0 0 0 / .28)',
           overflowWrap: 'anywhere',
         }),
       },
@@ -416,7 +540,7 @@ export default createTheme({
       styleOverrides: {
         root: ({ theme }) => ({
           ...theme.typography.body2,
-          borderRadius: 12,
+          borderRadius: 14,
           backgroundColor: md(theme).inverseSurface,
           color: md(theme).inverseOnSurface,
           flexWrap: 'nowrap',
@@ -431,13 +555,15 @@ export default createTheme({
       styleOverrides: {
         root: ({ theme }) => ({
           ...theme.typography.body2,
-          borderRadius: 12,
+          borderRadius: 14,
           alignItems: 'center',
           overflowWrap: 'anywhere',
+          border: `1px solid ${md(theme).outlineVariant}`,
           variants: [
             ['error', 'errorContainer', 'onErrorContainer'],
             ['warning', 'warningContainer', 'onWarningContainer'],
-            ['info', 'secondaryContainer', 'onSecondaryContainer'],
+            ['info', 'infoContainer', 'onInfoContainer'],
+            ['success', 'successContainer', 'onSuccessContainer'],
           ].map(([severity, background, color]) => ({
             props: { severity },
             style: {
@@ -446,6 +572,33 @@ export default createTheme({
               '& .MuiAlert-icon': { color: 'inherit' },
             },
           })),
+        }),
+      },
+    },
+
+    MuiLinearProgress: {
+      styleOverrides: {
+        root: ({ theme }) => ({
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: md(theme).surfaceContainerHighest,
+        }),
+        bar: ({ theme }) => ({
+          borderRadius: 3,
+          backgroundColor: md(theme).info,
+        }),
+      },
+    },
+
+    MuiStepIcon: {
+      styleOverrides: {
+        root: ({ theme }) => ({
+          color: md(theme).surfaceContainerHighest,
+          '&.Mui-active': { color: md(theme).primary },
+          '&.Mui-completed': { color: md(theme).info },
+          '& .MuiStepIcon-text': { fill: md(theme).onSurfaceVariant, fontWeight: 600 },
+          '&.Mui-active .MuiStepIcon-text': { fill: md(theme).onPrimary },
+          '&.Mui-completed .MuiStepIcon-text': { fill: md(theme).onInfo },
         }),
       },
     },
@@ -461,14 +614,15 @@ export default createTheme({
       styleOverrides: {
         paper: ({ theme }) => ({
           marginTop: 4,
-          borderRadius: 12,
-          backgroundColor: md(theme).surfaceContainer,
-          boxShadow: '0 4px 8px 3px rgb(0 0 0 / .12), 0 1px 3px rgb(0 0 0 / .2)',
+          borderRadius: 14,
+          backgroundColor: md(theme).surfaceContainerHigh,
+          border: `1px solid ${md(theme).outlineVariant}`,
+          boxShadow: '0 8px 24px rgb(0 0 0 / .28)',
         }),
         groupLabel: ({ theme }) => ({
           ...theme.typography.overline,
           lineHeight: '2rem',
-          backgroundColor: md(theme).surfaceContainer,
+          backgroundColor: md(theme).surfaceContainerHigh,
           color: md(theme).primary,
         }),
         option: { borderRadius: 8, marginInline: 4, overflowWrap: 'anywhere' },
@@ -480,17 +634,17 @@ export default createTheme({
       styleOverrides: {
         paper: ({ theme }) => ({
           borderRadius: 12,
-          border: 0,
+          border: `1px solid ${md(theme).outlineVariant}`,
           backgroundColor: md(theme).surfaceContainerHighest,
-          boxShadow: '0 4px 8px 3px rgb(0 0 0 / .15), 0 1px 3px rgb(0 0 0 / .3)',
+          boxShadow: '0 6px 20px rgb(0 0 0 / .3)',
         }),
       },
     },
 
     MuiSkeleton: {
       styleOverrides: {
-        root: ({ theme }) => ({ backgroundColor: md(theme).surfaceContainerHigh }),
-        rounded: { borderRadius: 16 },
+        root: ({ theme }) => ({ backgroundColor: md(theme).monolithStopped }),
+        rounded: { borderRadius: 20 },
       },
     },
   },

@@ -1,6 +1,5 @@
 import ArticleOutlined from '@mui/icons-material/ArticleOutlined';
 import ArticleRounded from '@mui/icons-material/ArticleRounded';
-import BoltRounded from '@mui/icons-material/BoltRounded';
 import BrightnessAutoRounded from '@mui/icons-material/BrightnessAutoRounded';
 import CloseRounded from '@mui/icons-material/CloseRounded';
 import CloudOffRounded from '@mui/icons-material/CloudOffRounded';
@@ -22,15 +21,16 @@ import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useEffect, useRef, useState } from 'react';
 import { useDownloads } from './Downloads.jsx';
-import { UpdateChip } from './UpdateCheck.jsx';
 import EngineSummary from './EngineSummary.jsx';
+import LafMark, { extractDecodeTelemetry, LafProvider, useLafInfo } from './LafMark.jsx';
 import Logs from './Logs.jsx';
 import Models from './Models.jsx';
 import Settings from './Settings.jsx';
 import SetupWizard from './SetupWizard.jsx';
 import Status from './Status.jsx';
-import { ease } from './theme.jsx';
+import { cardSurface, ease, mono } from './theme.jsx';
 import { ConfirmDialog, CopyBlock, Empty } from './ui.jsx';
+import { UpdateChip } from './UpdateCheck.jsx';
 import { api, gib, usePoll } from './util.js';
 
 const PAGES = [
@@ -63,7 +63,6 @@ function Destinations({ page, downloads }) {
           typography: 'overline',
           fontWeight: selected ? 700 : 500,
           color: selected ? 'md.onSurface' : 'md.onSurfaceVariant',
-          // The state layer belongs to the indicator pill, not the whole item.
           '&::after': { display: 'none' },
           '@media (hover: hover)': { '&:hover .indicator::after': { opacity: 0.08 } },
         }}
@@ -77,16 +76,18 @@ function Destinations({ page, downloads }) {
             display: 'grid',
             placeItems: 'center',
             borderRadius: '16px',
-            color: selected ? 'md.onSecondaryContainer' : 'inherit',
+            color: selected ? 'md.onPrimaryContainer' : 'inherit',
             '&::before': {
               content: '""',
               position: 'absolute',
               inset: 0,
               borderRadius: 'inherit',
-              bgcolor: 'md.secondaryContainer',
+              bgcolor: 'md.primaryContainer',
               transform: selected ? 'none' : 'scaleX(.4)',
               opacity: selected ? 1 : 0,
-              transition: `transform 250ms ${ease}, opacity 150ms`,
+              '@media (prefers-reduced-motion: no-preference)': {
+                transition: `transform 220ms ${ease}, opacity 150ms`,
+              },
             },
             '&::after': { content: '""', position: 'absolute', inset: 0, borderRadius: 'inherit', bgcolor: 'currentColor', opacity: 0 },
             '& svg': { position: 'relative' },
@@ -98,9 +99,9 @@ function Destinations({ page, downloads }) {
               component="span"
               aria-hidden
               sx={{
-                position: 'absolute', top: -4, right: -5, px: 0.75, borderRadius: '10px',
+                position: 'absolute', top: -4, right: -6, px: 0.75, borderRadius: '10px',
                 typography: 'caption', fontWeight: 700, fontVariantNumeric: 'tabular-nums',
-                bgcolor: 'md.primary', color: 'md.onPrimary',
+                bgcolor: 'md.info', color: 'md.onInfo',
               }}
             >
               {downloads.percent}%
@@ -113,7 +114,7 @@ function Destinations({ page, downloads }) {
   });
 }
 
-function ThemeToggle() {
+function ThemeToggle({ placement = 'top' }) {
   const { mode, setMode } = useColorScheme();
   const [next, Icon] = {
     system: ['light', BrightnessAutoRounded],
@@ -122,11 +123,37 @@ function ThemeToggle() {
   }[mode ?? 'system'];
   const label = `Theme: ${mode ?? 'system'}. Switch to ${next}`;
   return (
-    <Tooltip title={label}>
-      <IconButton aria-label={label} onClick={() => setMode(next)}>
+    <Tooltip title={label} placement={placement}>
+      <IconButton aria-label={label} onClick={() => setMode(next)} sx={{ color: 'md.onSurfaceVariant' }}>
         <Icon />
       </IconButton>
     </Tooltip>
+  );
+}
+
+function BrandWordmark() {
+  const laf = useLafInfo();
+  const live = laf?.liveRate > 0.1;
+  return (
+    <Box sx={{ mt: 0.75, textAlign: 'center' }}>
+      <Typography variant="caption" component="div" sx={{ fontWeight: 700, letterSpacing: '0.02em', lineHeight: 1.2 }}>
+        faf
+      </Typography>
+      {live && (
+        <Typography
+          variant="caption"
+          component="div"
+          sx={{
+            fontSize: '0.625rem',
+            lineHeight: 1.2,
+            color: 'md.onSurfaceVariant',
+            fontVariantNumeric: 'tabular-nums',
+          }}
+        >
+          {Math.round(laf.liveRate)} tok/s
+        </Typography>
+      )}
+    </Box>
   );
 }
 
@@ -138,27 +165,47 @@ function ClientHelp({ model, localURL }) {
     reasoning_effort: 'none',
   };
   return (
-    <Box component="details" sx={{ px: 2, bgcolor: 'md.surfaceContainer', borderRadius: '12px', overflowWrap: 'anywhere' }}>
-      <Typography component="summary" variant="subtitle2" sx={{ display: 'list-item', cursor: 'pointer', py: 1.5 }}>
+    <Box
+      component="details"
+      sx={[
+        cardSurface('neutral'),
+        {
+          px: 2.25,
+          borderRadius: '18px',
+          overflowWrap: 'anywhere',
+          '& > summary': {
+            listStyle: 'none',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 1,
+            cursor: 'pointer',
+            py: 1.5,
+            '&::-webkit-details-marker': { display: 'none' },
+            '&::before': {
+              content: '"▸"',
+              color: 'md.tertiary',
+              fontSize: '0.85rem',
+              transition: 'transform 150ms',
+            },
+          },
+          '&[open] > summary::before': { transform: 'rotate(90deg)' },
+        },
+      ]}
+    >
+      <Typography component="summary" variant="subtitle2">
         Connect a client
       </Typography>
-      <Typography variant="body2">
-        {localURL
-          ? 'Use this base URL on the engine host. From another computer, use the address and port of your tunnel or proxy.'
-          : 'Use the published engine address followed by /v1 in your OpenAI-compatible client.'}
-        {' '}Enter your API key if the server requires one.
-      </Typography>
-      {localURL && <CopyBlock label="Local API base URL" code={localURL} />}
-      <CopyBlock label="Model ID" code={model} />
-      <CopyBlock label="Request body for POST /v1/chat/completions" code={JSON.stringify(request, null, 2)} />
-    </Box>
-  );
-}
-
-function Mark({ size }) {
-  return (
-    <Box sx={{ width: size, height: size, display: 'grid', placeItems: 'center', borderRadius: `${size / 3}px`, bgcolor: 'md.primaryContainer', color: 'md.onPrimaryContainer' }}>
-      <BoltRounded />
+      <Box sx={{ pb: 1.5 }}>
+        <Typography variant="body2" color="md.onSurfaceVariant" sx={{ mb: 1 }}>
+          {localURL
+            ? 'Use this base URL on the engine host. From another computer, use the address and port of your tunnel or proxy.'
+            : 'Use the published engine address followed by /v1 in your OpenAI-compatible client.'}
+          {' '}Enter your API key if the server requires one.
+        </Typography>
+        {localURL && <CopyBlock label="Local API base URL" code={localURL} />}
+        <CopyBlock label="Model ID" code={model} />
+        <CopyBlock label="Request body for POST /v1/chat/completions" code={JSON.stringify(request, null, 2)} />
+      </Box>
     </Box>
   );
 }
@@ -169,6 +216,9 @@ export default function App() {
   const [offline, setOffline] = useState(null);
   const [logs, setLogs] = useState(null);
   const [logError, setLogError] = useState(null);
+  const [metrics, setMetrics] = useState({ metrics: null, help: {}, type: {} });
+  const [metricsError, setMetricsError] = useState(null);
+  const [lafTelemetry, setLafTelemetry] = useState({ totalTokens: null, reportedRate: null, seq: 0 });
   const [pending, setPending] = useState(null);
   const [selected, setSelected] = useState(null);
   const [question, setQuestion] = useState(null);
@@ -177,6 +227,7 @@ export default function App() {
   const [wizardPaths, setWizardPaths] = useState({});
   const [pathsVersion, setPathsVersion] = useState(0);
   const [setupState, setSetupState] = useState({ open: false, step: 0 });
+  const [updateInfo, setUpdateInfo] = useState(null);
   const autoOpenedSetup = useRef(false);
   const notify = (message) => setToast({ open: true, message });
   const notifySettings = (message) => {
@@ -237,6 +288,24 @@ export default function App() {
   }
   usePoll(refresh, status === 'starting' || status === 'stopping' ? 1000 : 2000);
   const downloads = useDownloads({ data, disabled: offline || !data, active: page === 'models', refresh, notify });
+
+  // Single shared /api/metrics poll: drives Status charts AND Laf's eyes without duplicate requests.
+  const pollMetrics = !offline && (page === 'status' || status === 'running');
+  usePoll(
+    async () => {
+      try {
+        const next = await api('/api/metrics');
+        setMetrics(next);
+        setMetricsError(null);
+        const extracted = extractDecodeTelemetry(next);
+        setLafTelemetry((prev) => ({ ...extracted, seq: prev.seq + 1 }));
+      } catch (e) {
+        setMetricsError(e.message);
+      }
+    },
+    status === 'running' ? 1500 : 2000,
+    pollMetrics,
+  );
 
   usePoll(
     async () => {
@@ -304,188 +373,232 @@ export default function App() {
   const lastLine = logs?.findLast((line) => line.trim());
 
   return (
-    <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, minHeight: '100dvh', pl: 'env(safe-area-inset-left)', pr: 'env(safe-area-inset-right)' }}>
-      <Box
-        component="header"
-        sx={{
-          display: { xs: 'none', sm: 'flex' },
-          flexDirection: 'column',
-          alignItems: 'center',
-          flexShrink: 0,
-          width: 96,
-          height: '100dvh',
-          position: 'sticky',
-          top: 0,
-          overflowY: 'auto',
-          '& > *': { flexShrink: 0 },
-          pt: 'max(16px, env(safe-area-inset-top))',
-          pb: 'max(16px, env(safe-area-inset-bottom))',
-          px: 1,
-          '@media (max-height: 480px)': {
-            pt: 'max(4px, env(safe-area-inset-top))',
-            pb: 'max(4px, env(safe-area-inset-bottom))',
-            '& nav': { mt: 0, gap: 0 },
-            '& nav a': { py: 0.25 },
-          },
-        }}
-      >
-        <Box sx={{ textAlign: 'center', '@media (max-height: 480px)': { display: 'none' } }}>
-          <Mark size={48} />
-          <Typography variant="caption" component="div" sx={{ mt: 0.5, fontWeight: 600 }}>
+    <LafProvider status={status} offline={Boolean(offline)} telemetry={lafTelemetry}>
+      <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, minHeight: '100dvh', pl: 'env(safe-area-inset-left)', pr: 'env(safe-area-inset-right)' }}>
+        <Box
+          component="header"
+          sx={{
+            display: { xs: 'none', sm: 'flex' },
+            flexDirection: 'column',
+            alignItems: 'center',
+            flexShrink: 0,
+            width: 96,
+            height: '100dvh',
+            position: 'sticky',
+            top: 0,
+            overflowY: 'auto',
+            bgcolor: 'md.surfaceContainerLow',
+            borderRight: '1px solid',
+            borderColor: 'md.outlineVariant',
+            '& > *': { flexShrink: 0 },
+            pt: 'max(16px, env(safe-area-inset-top))',
+            pb: 'max(16px, env(safe-area-inset-bottom))',
+            px: 1,
+            '@media (max-height: 480px)': {
+              pt: 'max(4px, env(safe-area-inset-top))',
+              pb: 'max(4px, env(safe-area-inset-bottom))',
+              '& nav': { mt: 0, gap: 0 },
+              '& nav a': { py: 0.25 },
+            },
+          }}
+        >
+          <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', '@media (max-height: 480px)': { display: 'none' } }}>
+            <LafMark size={48} variant="monolith" onClick={() => go('models')} />
+            <BrandWordmark />
+          </Box>
+          <Box component="nav" aria-label="Main" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, width: '100%', mt: 2.5, mb: 'auto' }}>
+            <Destinations page={page} downloads={downloads} />
+          </Box>
+          {updateInfo?.current_version && (() => {
+            const ver = updateInfo.current_version;
+            const sha = updateInfo.git_sha || updateInfo.build_sha;
+            return (
+              <Box
+                component="span"
+                title={sha || undefined}
+                sx={(theme) => ({
+                  mb: '12px',
+                  maxWidth: '100%',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  fontFamily: mono,
+                  fontSize: '11px',
+                  lineHeight: 1,
+                  fontVariantNumeric: 'tabular-nums',
+                  color: theme.vars.palette.md.onSurfaceVariant,
+                  userSelect: 'none',
+                  ...theme.applyStyles('dark', { color: '#6e6e7c' }),
+                })}
+              >
+                {ver}
+              </Box>
+            );
+          })()}
+          <Tooltip title="Repeat setup" placement="right">
+            <IconButton aria-label="Repeat setup" onClick={() => openSetup(0)} sx={{ color: 'md.onSurfaceVariant', mb: 0.5 }}>
+              <RestartAltRounded />
+            </IconButton>
+          </Tooltip>
+          <ThemeToggle placement="right" />
+        </Box>
+
+        <Box
+          component="header"
+          sx={{
+            display: { xs: 'flex', sm: 'none' },
+            alignItems: 'center',
+            gap: 1.5,
+            px: 2,
+            height: 64,
+            bgcolor: 'md.surfaceContainerLow',
+            borderBottom: '1px solid',
+            borderColor: 'md.outlineVariant',
+            mt: 'env(safe-area-inset-top)',
+            '@media (max-height: 440px)': { height: 48 },
+          }}
+        >
+          <LafMark size={36} variant="monolith" onClick={() => go('models')} />
+          <Typography variant="h5" component="span" sx={{ mr: 'auto', fontWeight: 700, letterSpacing: '-0.01em' }}>
             faf
           </Typography>
+          <Tooltip title="Repeat setup">
+            <IconButton aria-label="Repeat setup" onClick={() => openSetup(0)} sx={{ color: 'md.onSurfaceVariant' }}>
+              <RestartAltRounded />
+            </IconButton>
+          </Tooltip>
+          <ThemeToggle />
         </Box>
-        <Box component="nav" aria-label="Main" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, width: '100%', mt: 3, mb: 'auto' }}>
-          <Destinations page={page} downloads={downloads} />
-        </Box>
-        <Tooltip title="Repeat setup">
-          <IconButton aria-label="Repeat setup" onClick={() => openSetup(0)} sx={{ color: 'md.onSurfaceVariant', mb: 0.5 }}>
-            <RestartAltRounded />
-          </IconButton>
-        </Tooltip>
-        <ThemeToggle />
-      </Box>
 
-      <Box
-        component="header"
-        sx={{
-          display: { xs: 'flex', sm: 'none' }, alignItems: 'center', gap: 1.5, px: 2,
-          height: 64, mt: 'env(safe-area-inset-top)', '@media (max-height: 440px)': { height: 48 },
-        }}
-      >
-        <Mark size={36} />
-        <Typography variant="h5" component="span" sx={{ mr: 'auto' }}>
-          faf
-        </Typography>
-        <Tooltip title="Repeat setup">
-          <IconButton aria-label="Repeat setup" onClick={() => openSetup(0)} sx={{ color: 'md.onSurfaceVariant' }}>
-            <RestartAltRounded />
-          </IconButton>
-        </Tooltip>
-        <ThemeToggle />
-      </Box>
+        {/* Columns all the way down, so Logs and the raw editor can fill the height that is left. */}
+        <Box component="main" sx={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', px: { xs: 1.5, sm: 3 }, pt: { xs: 2, sm: 2.5 }, pb: { xs: 'calc(88px + env(safe-area-inset-bottom))', sm: 3 } }}>
+          <Box
+            onInput={toast.open && toast.local ? dismiss : undefined}
+            sx={{ flex: 1, width: '100%', maxWidth: 1200, mx: 'auto', display: 'flex', flexDirection: 'column', gap: { xs: 2, sm: 2.5 } }}
+          >
+            {offline && data && <Alert severity="error">{offline} Retrying…</Alert>}
 
-      {/* Columns all the way down, so Logs and the raw editor can fill the height that is left. */}
-      <Box component="main" sx={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', px: { xs: 1.5, sm: 0 }, pr: { sm: 3 }, pl: { sm: 1 }, pt: { sm: 2 }, pb: { xs: 'calc(88px + env(safe-area-inset-bottom))', sm: 3 } }}>
-        <Box
-          onInput={toast.open && toast.local ? dismiss : undefined}
-          sx={{ flex: 1, width: '100%', maxWidth: 1200, mx: 'auto', display: 'flex', flexDirection: 'column', gap: { xs: 2, sm: 3 } }}
-        >
-          {offline && data && <Alert severity="error">{offline} Retrying…</Alert>}
-
-          {offline && !data ? (
-            <Empty icon={CloudOffRounded} title={`${offline} Retrying…`} />
-          ) : (
-            <>
-              <EngineSummary
-                engine={data?.engine}
-                liveModel={liveModel}
-                profiles={data?.profiles ?? []}
-                selectedProfile={data?.profiles?.some((p) => p.name === selected) ? selected : undefined}
-                offline={Boolean(offline)}
-                pending={pending}
-                lastLine={lastLine}
-                compact={page !== 'models'}
-                page={page}
-                onAction={act}
-                onLogs={() => go('logs')}
-                downloadFor={downloads.forProfile}
-                suggestedProfile={downloads.suggested}
-              />
-              {page === 'models' && !pending && liveModel && (
-                <ClientHelp key={liveModel} model={liveModel} localURL={data.engine.local_api_url} />
-              )}
-              {page === 'models' && (
-                <Models
-                  data={data}
-                  downloads={downloads}
-                  scanDirs={webuiConfig?.scan_dirs}
+            {offline && !data ? (
+              <Empty icon={CloudOffRounded} mascot title={`${offline} Retrying…`} />
+            ) : (
+              <>
+                <EngineSummary
+                  engine={data?.engine}
+                  liveModel={liveModel}
+                  profiles={data?.profiles ?? []}
+                  selectedProfile={data?.profiles?.some((p) => p.name === selected) ? selected : undefined}
                   offline={Boolean(offline)}
                   pending={pending}
+                  lastLine={lastLine}
+                  compact={page !== 'models'}
+                  page={page}
+                  onAction={act}
+                  onLogs={() => go('logs')}
+                  downloadFor={downloads.forProfile}
+                  suggestedProfile={downloads.suggested}
+                />
+                {page === 'models' && !pending && liveModel && (
+                  <ClientHelp key={liveModel} model={liveModel} localURL={data.engine.local_api_url} />
+                )}
+                {page === 'models' && (
+                  <Models
+                    data={data}
+                    downloads={downloads}
+                    scanDirs={webuiConfig?.scan_dirs}
+                    offline={Boolean(offline)}
+                    pending={pending}
+                    ask={setQuestion}
+                    notify={notify}
+                    refresh={refresh}
+                    onAction={act}
+                    onEdit={(name) => {
+                      setSelected(name);
+                      go('settings');
+                    }}
+                  />
+                )}
+                <Settings
+                  active={page === 'settings'}
+                  data={data}
+                  offline={Boolean(offline)}
+                  selected={selected}
+                  onSelect={setSelected}
                   ask={setQuestion}
-                  notify={notify}
+                  notify={notifySettings}
                   refresh={refresh}
                   onAction={act}
-                  onEdit={(name) => {
-                    setSelected(name);
-                    go('settings');
-                  }}
+                  scanDirsCount={webuiConfig?.scan_dirs?.length ?? 0}
+                  pathsVersion={pathsVersion}
+                  onOpenSetup={openSetup}
                 />
-              )}
-              <Settings
-                active={page === 'settings'}
-                data={data}
-                offline={Boolean(offline)}
-                selected={selected}
-                onSelect={setSelected}
-                ask={setQuestion}
-                notify={notifySettings}
-                refresh={refresh}
-                onAction={act}
-                scanDirsCount={webuiConfig?.scan_dirs?.length ?? 0}
-                pathsVersion={pathsVersion}
-                onOpenSetup={openSetup}
-              />
-              <Status active={page === 'status'} data={data} offline={Boolean(offline)} />
-              {page === 'logs' && <Logs lines={logs} error={logError} />}
-            </>
-          )}
+                <Status
+                  active={page === 'status'}
+                  data={data}
+                  offline={Boolean(offline)}
+                  metrics={metrics}
+                  metricsError={metricsError}
+                />
+                {page === 'logs' && <Logs lines={logs} error={logError} />}
+              </>
+            )}
+          </Box>
         </Box>
-      </Box>
 
-      <Box
-        component="nav"
-        aria-label="Main"
-        sx={{
-          display: { xs: 'flex', sm: 'none' },
-          position: 'fixed',
-          bottom: 0,
-          insetInline: 0,
-          zIndex: 'appBar',
-          bgcolor: 'md.surfaceContainer',
-          px: 1,
-          pt: 0.5,
-          pb: 'calc(4px + env(safe-area-inset-bottom))',
-        }}
-      >
-        <Destinations page={page} downloads={downloads} />
-      </Box>
+        <Box
+          component="nav"
+          aria-label="Main"
+          sx={{
+            display: { xs: 'flex', sm: 'none' },
+            position: 'fixed',
+            bottom: 0,
+            insetInline: 0,
+            zIndex: 'appBar',
+            bgcolor: 'md.surfaceContainerLow',
+            borderTop: '1px solid',
+            borderColor: 'md.outlineVariant',
+            px: 1,
+            pt: 0.5,
+            pb: 'calc(4px + env(safe-area-inset-bottom))',
+          }}
+        >
+          <Destinations page={page} downloads={downloads} />
+        </Box>
 
-      <ConfirmDialog request={question} onClose={() => setQuestion(null)} />
-      <UpdateChip disabled={offline || !data} />
-      <SetupWizard
-        open={setupState.open}
-        initialStep={setupState.step}
-        config={webuiConfig}
-        paths={wizardPaths}
-        profiles={data?.profiles ?? []}
-        engine={data?.engine}
-        onClose={() => setSetupState((s) => ({ ...s, open: false }))}
-        onChooseModel={() => downloads.show(undefined, true)}
-        onSaved={handleConfigSaved}
-        notify={notify}
-      />
-      <Snackbar
-        key={toast.message}
-        open={toast.open}
-        message={toast.message}
-        autoHideDuration={6000}
-        onClose={(_, reason) => (toast.local || reason !== 'clickaway') && dismiss()}
-        action={
-          <IconButton size="small" aria-label="Dismiss notification" onClick={dismiss}>
-            <CloseRounded fontSize="small" />
-          </IconButton>
-        }
-        sx={{
-          zIndex: (theme) => theme.zIndex.modal - 1,
-          bottom: { xs: 'calc(88px + env(safe-area-inset-bottom))', sm: 24 },
-          // A background download may finish while the editor's sticky Save row is open.
-          ...(page === 'settings' && !toast.local && { top: 'max(12px, env(safe-area-inset-top))', bottom: 'auto' }),
-          left: { xs: 12, sm: 'calc(104px + env(safe-area-inset-left))' },
-          right: { xs: 12, sm: 'max(24px, env(safe-area-inset-right))' },
-          maxWidth: { sm: 480 },
-        }}
-      />
-    </Box>
+        <ConfirmDialog request={question} onClose={() => setQuestion(null)} />
+        <UpdateChip disabled={offline || !data} onInfo={setUpdateInfo} />
+        <SetupWizard
+          open={setupState.open}
+          initialStep={setupState.step}
+          config={webuiConfig}
+          paths={wizardPaths}
+          profiles={data?.profiles ?? []}
+          engine={data?.engine}
+          onClose={() => setSetupState((s) => ({ ...s, open: false }))}
+          onChooseModel={() => downloads.show(undefined, true)}
+          onSaved={handleConfigSaved}
+          notify={notify}
+        />
+        <Snackbar
+          key={toast.message}
+          open={toast.open}
+          message={toast.message}
+          autoHideDuration={6000}
+          onClose={(_, reason) => (toast.local || reason !== 'clickaway') && dismiss()}
+          action={
+            <IconButton size="small" aria-label="Dismiss notification" onClick={dismiss}>
+              <CloseRounded fontSize="small" />
+            </IconButton>
+          }
+          sx={{
+            zIndex: (theme) => theme.zIndex.modal - 1,
+            bottom: { xs: 'calc(88px + env(safe-area-inset-bottom))', sm: 24 },
+            ...(page === 'settings' && !toast.local && { top: 'max(12px, env(safe-area-inset-top))', bottom: 'auto' }),
+            left: { xs: 12, sm: 'calc(112px + env(safe-area-inset-left))' },
+            right: { xs: 12, sm: 'max(24px, env(safe-area-inset-right))' },
+            maxWidth: { sm: 480 },
+          }}
+        />
+      </Box>
+    </LafProvider>
   );
 }
