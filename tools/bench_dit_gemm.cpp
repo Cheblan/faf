@@ -168,6 +168,10 @@ int main(int argc, char **argv) {
         {"wan qkv/o   M=27280", 27280, 3072, 3072, false, true},
         {"wan ffn_up  M=27280", 27280, 14336, 3072, false, true},
         {"wan ffn_dn  M=27280", 27280, 3072, 14336, false, true},
+        // LTX-2.5 video DiT feed-forward: hidden 4096 (32 heads x 128), ffn 16384. M=11776 = 46 latent
+        // frames x 16 x 16 at 512px. These are the ff_video GEMMs (weights 134 MB, exceed L2).
+        {"ltx2 ff_up  M=11776", 11776, 16384, 4096, false, true},
+        {"ltx2 ff_dn  M=11776", 11776, 4096, 16384, false, true},
         // Wan2.2 VAE decode VT conv3d shapes (anchor7 log): the long-K GEMMs behind im2col.
         {"vae vt0 3520x1024x27648", 3520, 1024, 27648, false, true},
         {"vae vt1 14080x1024x27648", 14080, 1024, 27648, false, true},
