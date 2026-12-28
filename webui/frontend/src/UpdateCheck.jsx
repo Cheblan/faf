@@ -1,3 +1,4 @@
+import CheckCircleOutlineRounded from '@mui/icons-material/CheckCircleOutlineRounded';
 import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import OpenInNewRounded from '@mui/icons-material/OpenInNewRounded';
 import SystemUpdateAltRounded from '@mui/icons-material/SystemUpdateAltRounded';
@@ -130,11 +131,12 @@ export function UpdateSetting() {
   );
 }
 
-// Floating bottom-right badge shown ONLY when check_updates is enabled and a newer release exists.
+// Floating bottom-right badge shown ONLY when check_updates is enabled.
 export function UpdateChip({ disabled }) {
   const [info, setInfo] = useState(null);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [checking, setChecking] = useState(false);
 
   useEffect(() => {
     if (disabled) return undefined;
@@ -156,10 +158,14 @@ export function UpdateChip({ disabled }) {
     };
   }, [disabled]);
 
-  if (!info?.enabled || !info?.update_available || !info?.latest_version) return null;
+  if (!info?.enabled) return null;
+  const hasUpdate = Boolean(info.update_available && info.latest_version);
+  if (!hasUpdate && !info.checked_at) return null;
 
-  const cmd = updateCommand(info.latest_version);
-  const releaseURL = info.release_url || `https://github.com/Cheblan/faf/releases/tag/${info.latest_version}`;
+  const cmd = hasUpdate ? updateCommand(info.latest_version) : '';
+  const releaseURL = hasUpdate
+    ? (info.release_url || `https://github.com/Cheblan/faf/releases/tag/${info.latest_version}`)
+    : '';
 
   async function copy() {
     try {
@@ -171,13 +177,24 @@ export function UpdateChip({ disabled }) {
     }
   }
 
+  async function recheck() {
+    setChecking(true);
+    try {
+      const next = await api('/api/update/check', { method: 'POST', body: {} });
+      setInfo(next);
+      window.dispatchEvent(new CustomEvent('faf:update-setting-changed'));
+    } finally {
+      setChecking(false);
+    }
+  }
+
   return (
     <>
       <Chip
-        icon={<SystemUpdateAltRounded />}
-        label={`${info.latest_version} available`}
-        color="primary"
-        variant="filled"
+        icon={hasUpdate ? <SystemUpdateAltRounded /> : <CheckCircleOutlineRounded />}
+        label={hasUpdate ? `${info.latest_version} available` : 'Up to date'}
+        color={hasUpdate ? 'primary' : 'default'}
+        variant={hasUpdate ? 'filled' : 'outlined'}
         onClick={() => setOpen(true)}
         sx={{
           position: 'fixed',
@@ -191,7 +208,8 @@ export function UpdateChip({ disabled }) {
           justifyContent: 'center',
           gap: 0.75,
           fontWeight: 500,
-          boxShadow: 3,
+          boxShadow: hasUpdate ? 3 : 1,
+          bgcolor: hasUpdate ? undefined : 'md.surfaceContainerHigh',
           '& .MuiChip-icon': {
             m: 0,
             fontSize: 17,
@@ -206,54 +224,73 @@ export function UpdateChip({ disabled }) {
           },
         }}
       />
-      <Dialog open={open} onClose={() => setOpen(false)} maxWidth="sm" fullWidth>
-        <DialogTitle>Update available: {info.latest_version}</DialogTitle>
-        <DialogContent sx={{ display: 'grid', gap: 2 }}>
-          <Typography variant="body2" color="text.secondary">
-            Running <Box component="span" sx={{ fontFamily: mono }}>{info.current_version}</Box>
-            {' → '}
-            <Box component="span" sx={{ fontFamily: mono, color: 'text.primary' }}>{info.latest_version}</Box>
-          </Typography>
-          {info.containerized ? (
-            <Alert severity="info">
-              Running inside a container. Pull or rebuild the image for tag <strong>{info.latest_version}</strong> and recreate the stack (e.g. <code>podman compose pull &amp;&amp; podman compose up -d</code>).
-            </Alert>
-          ) : (
-            <Box sx={{ display: 'grid', gap: 1 }}>
-              <Typography variant="body2">
-                Update using the tagged release installer (preserves profiles, models, and config; does not auto-restart running services):
-              </Typography>
-              <Box
-                component="pre"
-                sx={{
-                  m: 0,
-                  p: 1.5,
-                  borderRadius: '12px',
-                  bgcolor: 'md.surfaceContainer',
-                  fontFamily: mono,
-                  fontSize: 12,
-                  lineHeight: 1.55,
-                  overflowX: 'auto',
-                  whiteSpace: 'pre',
-                }}
-              >
-                {updateCommandDisplay(info.latest_version)}
+      {hasUpdate ? (
+        <Dialog open={open} onClose={() => setOpen(false)} maxWidth="sm" fullWidth>
+          <DialogTitle>Update available: {info.latest_version}</DialogTitle>
+          <DialogContent sx={{ display: 'grid', gap: 2 }}>
+            <Typography variant="body2" color="text.secondary">
+              Running <Box component="span" sx={{ fontFamily: mono }}>{info.current_version}</Box>
+              {' → '}
+              <Box component="span" sx={{ fontFamily: mono, color: 'text.primary' }}>{info.latest_version}</Box>
+            </Typography>
+            {info.containerized ? (
+              <Alert severity="info">
+                Running inside a container. Pull or rebuild the image for tag <strong>{info.latest_version}</strong> and recreate the stack (e.g. <code>podman compose pull &amp;&amp; podman compose up -d</code>).
+              </Alert>
+            ) : (
+              <Box sx={{ display: 'grid', gap: 1 }}>
+                <Typography variant="body2">
+                  Update using the tagged release installer (preserves profiles, models, and config; does not auto-restart running services):
+                </Typography>
+                <Box
+                  component="pre"
+                  sx={{
+                    m: 0,
+                    p: 1.5,
+                    borderRadius: '12px',
+                    bgcolor: 'md.surfaceContainer',
+                    fontFamily: mono,
+                    fontSize: 12,
+                    lineHeight: 1.55,
+                    overflowX: 'auto',
+                    whiteSpace: 'pre',
+                  }}
+                >
+                  {updateCommandDisplay(info.latest_version)}
+                </Box>
+                <Box>
+                  <Button size="small" variant="tonal" startIcon={<ContentCopyRounded />} onClick={copy}>
+                    {copied ? 'Copied' : 'Copy command'}
+                  </Button>
+                </Box>
               </Box>
-              <Box>
-                <Button size="small" variant="tonal" startIcon={<ContentCopyRounded />} onClick={copy}>
-                  {copied ? 'Copied' : 'Copy command'}
-                </Button>
-              </Box>
-            </Box>
-          )}
-          <Link href={releaseURL} target="_blank" rel="noreferrer" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, width: 'fit-content' }}>
-            View release notes <OpenInNewRounded sx={{ fontSize: 16 }} />
-          </Link>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setOpen(false)}>Close</Button>
-        </DialogActions>
-      </Dialog>
+            )}
+            <Link href={releaseURL} target="_blank" rel="noreferrer" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, width: 'fit-content' }}>
+              View release notes <OpenInNewRounded sx={{ fontSize: 16 }} />
+            </Link>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setOpen(false)}>Close</Button>
+          </DialogActions>
+        </Dialog>
+      ) : (
+        <Dialog open={open} onClose={() => setOpen(false)} maxWidth="xs" fullWidth>
+          <DialogTitle>Up to date</DialogTitle>
+          <DialogContent sx={{ display: 'grid', gap: 1 }}>
+            <Typography variant="body2" color="text.secondary">
+              Running <Box component="span" sx={{ fontFamily: mono, color: 'text.primary' }}>{info.current_version}</Box>
+              {info.latest_version ? ` (latest: ${info.latest_version})` : ''}.
+            </Typography>
+            <Typography variant="body2">
+              {info.error ? info.error : "Really no updates, I'm not hiding anything :)"}
+            </Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button disabled={checking} onClick={recheck}>Check again</Button>
+            <Button onClick={() => setOpen(false)}>Close</Button>
+          </DialogActions>
+        </Dialog>
+      )}
     </>
   );
 }
