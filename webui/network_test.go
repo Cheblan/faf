@@ -37,6 +37,19 @@ func expectPanelClosed(t *testing.T, address string) {
 	t.Fatalf("listener still accepts connections on %s", address)
 }
 
+func TestNetworkLockedInContainer(t *testing.T) {
+	t.Setenv("FAF_LOCK_NETWORK", "1")
+	e, _ := startTestPanel(t)
+	got := e.get(networkPath)
+	if got["locked"] != true {
+		t.Fatalf("expected locked=true, got %v", got)
+	}
+	res := e.call("POST", networkPath+"/preview", listenRequest{Host: "127.0.0.1", Port: freePort(t)}, 403)
+	if errMsg, _ := res["error"].(string); !strings.Contains(errMsg, "container") {
+		t.Fatalf("expected container lock error, got %v", res)
+	}
+}
+
 func TestNetworkProofRequiresNewListener(t *testing.T) {
 	e, s := startTestPanel(t)
 	first := e.url
