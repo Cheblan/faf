@@ -375,6 +375,7 @@ target_include_directories(test_messages_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}
 faf_add_exe(faf-server faf_serve_model)
 faf_add_exe(test_split_invariance faf_serve_model)
 faf_add_exe(test_vision_batchable_edge_cases faf_serve_model)
+faf_add_exe(test_qwen_ple_state faf_kernels)
 faf_add_exe(eval_ppl_kld faf_serve_model)
 faf_add_exe(eval_href_faf faf_serve_model)
 faf_add_exe(dump_logits faf_serve_model)
@@ -392,7 +393,6 @@ faf_add_exe(bench_dsa_attn faf_kernels faf_formats)
 faf_add_exe(bench_dsa_tiled faf_kernels faf_formats)
 faf_add_exe(bench_hc faf_kernels faf_formats)
 faf_add_exe(test_mistral5_kernels faf_kernels faf_formats)
-faf_add_exe(test_qwen_ple_state faf_kernels)
 faf_add_exe(test_ht3_moe faf_kernels faf_formats)
 faf_add_exe(dump_mistral5_moe_lat faf_model)
 faf_add_exe(test_mistral5_paged_kv faf_serve_model)
@@ -448,6 +448,7 @@ add_custom_target(tests DEPENDS
     test_messages_api
     test_split_invariance
     test_vision_batchable_edge_cases
+    test_qwen_ple_state
     test_linear_q6
     test_wmma_decode_order
     test_mistral5_kernels
