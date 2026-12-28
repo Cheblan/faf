@@ -303,6 +303,8 @@ double GpuArbiter::batch_wait_locked() const {
     if (!calls_waiting_.empty()) {
         return kBatchWaitMinSeconds;
     }
+    // The only peer cannot join this verify. With more slots, starting early can split a later batch.
+    if (mixed_ar_pair_ && pending_drafts_.empty()) return 0.0;
     return std::clamp(0.35 * last_batch_seconds_, kBatchWaitMinSeconds, kBatchWaitMaxSeconds);
 }
 
@@ -752,11 +754,16 @@ int GpuArbiter::prefill_waiting_count() const {
     return (int)prefill_waiting_.size();
 }
 
-void GpuArbiter::set_decoding(int seq, bool on, bool greedy) {
+void GpuArbiter::set_decoding(int seq, bool on, bool greedy, bool cands, int64_t n_valid) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (on) decoding_.insert(seq);
         else decoding_.erase(seq);
+        if (be_.n_seqs() == 2) {
+            pair_formats_.at((size_t)seq) = {cands, on ? n_valid : 0};
+            const auto &[a, b] = pair_formats_;
+            mixed_ar_pair_ = a.n_valid > 0 && a.n_valid == b.n_valid && a.cands != b.cands && !be_.has_mtp();
+        }
         if (group_prof_) {
             if (on && !greedy) sampled_decoding_.insert(seq);
             else sampled_decoding_.erase(seq);

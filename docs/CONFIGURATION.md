@@ -155,6 +155,10 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `mtp-lut-step-penalty` | `Number` | `0.0` to `1.0` | `0.015` | MTP cost-gating empirical LUT step penalty deduction. |
 | `mtp-ema-decay` | `Number` | `0.01` to `1.0` | `0.15` | MTP cost-gating Renewal-Reward exponential moving average (EMA) smoothing factor. |
 
+**Two-slot autoregressive decoding.** With MTP off, the server skips the verify wait when one active
+request uses candidates and the other needs full logits (for example, to return logprobs). These
+requests cannot share a verify batch. Matching formats and servers with more slots keep the usual wait.
+
 **Experimental multi-slot cost gate.** Leave `FAF_MTP_GROUP_COST` unset or set it to `off` for the default gate.
 With `shadow`, the server compares both gates on the steps actually reached and keeps the original decisions.
 With `greedy`, it uses the packed estimate for compatible greedy groups that fit one verify batch. Solo rounds,
@@ -506,6 +510,11 @@ The built-in default is:
 mtp-vocab-filter = en
 ```
 This retains ~93,294 rows (`core` + English/code, lossless because the full 248,320-token base verifier is untouched), avoiding unnecessary LPDDR5X traffic on unused language blocks. Operators using non-English languages should add the corresponding blocks (e.g. `en+ru`, `en+eu`, `en+zh`, `en+ja`), or set `mtp-vocab-filter = all` (which retains all 248,320 rows / ~357.6 MB in Q4 and emits a startup warning because drafting is slower).
+
+For bilingual English/Russian workloads, compare `--mtp-vocab-filter en+ru` with `en` on the same weights.
+Keep the prompt cache off, run the English prompts and P4 separately, and check the greedy output hashes.
+The additional Cyrillic rows can improve draft acceptance on Russian text while increasing draft-head traffic.
+This setting has no effect with `--mtp off`.
 
 ### Language Blocks & Syntax (`+`-separated)
 Whenever filtering is enabled (`!= all`), `core` + `en` are **mandatory** and cannot be omitted — Qwen 3.8 performs internal `<think>` reasoning in English, and stripping `core` special tokens (`<think>`, `</think>`, `<tool_call>`, `<|im_end|>`) or raw byte-fallback tokens breaks speculative drafting. Trying to run without `en` (e.g. `ru` or `eu` alone) fails fatally at startup.

@@ -1717,8 +1717,9 @@ void Engine::run(Job &job, Slot &sl) {
             Engine &e;
             Slot &sl;
             SeqBackend *p;
-            explicit Decoding(Engine &e, Slot &sl, SeqBackend *q, double t, bool greedy) : e(e), sl(sl), p(q) {
-                if (p) p->set_decoding(true, greedy);
+            explicit Decoding(Engine &e, Slot &sl, SeqBackend *q, double t, bool greedy, bool cands, int64_t n_valid)
+                : e(e), sl(sl), p(q) {
+                if (p) p->set_decoding(true, greedy, cands, n_valid);
                 e.begin_decode(sl, t);
             }
             void end(double t) {
@@ -1727,7 +1728,7 @@ void Engine::run(Job &job, Slot &sl) {
                 e.end_decode(sl, t);
             }
             ~Decoding() { end(now_s()); }
-        } decoding{*this, sl, sl.proxy.get(), t_first, is_greedy};
+        } decoding{*this, sl, sl.proxy.get(), t_first, is_greedy, cands, n_valid};
 
         Sampler sampler(req.sampling, tok_.size());
         live_sampler = &sampler;
