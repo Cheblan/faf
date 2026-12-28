@@ -64,7 +64,7 @@ Small per-model sidecar caches (`<weights_basename>.pca_r1024.bin`, ~6 MiB, and 
 
 ## 3. Disk `prompt-cache` options
 
-Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`), it is **not** moved into `/var/lib/faf` (which may sit on a small system SSD). `faf-server.service` uses `ProtectSystem=full`, so standard `chown`/`setfacl` works on `/models` and `/mnt/...` without extra `ReadWritePaths=`. Pick one of:
+Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`), it is **not** moved into `/var/lib/faf` (which may sit on a small system SSD). All models can share one `prompt-cache-dir`: each state fingerprint gets its own `<backend>-<pack>-<hash>/` subdirectory, and older files from other models (or legacy root `*.pcache` files) are evicted oldest-first only when combined usage hits `prompt-cache-gib` or `prompt-cache-disk-free-gib`. `faf-server.service` uses `ProtectSystem=full`, so standard `chown`/`setfacl` works on `/models` and `/mnt/...` without extra `ReadWritePaths=`. Pick one of:
 
 1. **Same NVMe as models (default `<models_dir>/prompt-cache`):**
    ```bash

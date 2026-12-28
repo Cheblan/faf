@@ -5,6 +5,7 @@
 #include "serve/token_prefix.hpp"
 #include "tools/test_support.hpp"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -13,7 +14,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -100,15 +103,15 @@ void test_bug1_write_failure_drops_base_and_delta() {
     FAF_CHECK(cache.put(delta_tok, PromptCache::Kind::Turn, make_state(64 << 10, 0x22), false, 500),
                 "put delta failed");
 
-    // Make directory read-only so write_entry() fails on open(partial, O_CREAT).
-    FAF_CHECK(::chmod(dir.path.c_str(), 0555) == 0, "chmod 0555 failed");
+    // Make this model's cache subdir read-only so write_entry() fails on open(partial, O_CREAT).
+    FAF_CHECK(::chmod(cache.cache_dir().c_str(), 0555) == 0, "chmod 0555 failed");
 
     // Trigger RAM eviction of base_tok (and/or delta_tok).
     fake_avail.store(50ull << 20);
     (void)cache.make_room_for(128 << 10);
     cache.flush();
 
-    ::chmod(dir.path.c_str(), 0755);
+    ::chmod(cache.cache_dir().c_str(), 0755);
     fake_avail.store(1ull << 30);
 
     const PromptCacheStats st = cache.stats();
@@ -352,7 +355,7 @@ void test_write_fail_sets_no_room() {
     const std::vector<int32_t> tok = make_tokens(300, 55);
     FAF_CHECK(cache.put(tok, PromptCache::Kind::System, make_state(256 << 10, 0x33)), "put failed");
 
-    FAF_CHECK(::chmod(dir.path.c_str(), 0555) == 0, "chmod failed");
+    FAF_CHECK(::chmod(cache.cache_dir().c_str(), 0555) == 0, "chmod failed");
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     cache.write_idle();
     cache.flush();
@@ -364,7 +367,7 @@ void test_write_fail_sets_no_room() {
     cache.flush();
     FAF_CHECK(cache.stats().write_failures == fails_after_first,
                 "failed write must mark no_room=true so idle scan does not retry endlessly");
-    ::chmod(dir.path.c_str(), 0755);
+    ::chmod(cache.cache_dir().c_str(), 0755);
     std::printf("  [PASS] test_write_fail_sets_no_room\n");
 }
 
@@ -425,6 +428,127 @@ void test_heat_cap_and_bonus_scale() {
     std::printf("  [PASS] test_heat_cap_and_bonus_scale\n");
 }
 
+void set_file_mtime(const std::string &path, time_t sec) {
+    struct timespec ts[2] = {{sec, 0}, {sec, 0}};
+    FAF_CHECK(::utimensat(AT_FDCWD, path.c_str(), ts, 0) == 0, "utimensat failed on ", path);
+}
+
+void write_dummy_file(const std::string &path, size_t bytes, uint8_t fill = 0x5a) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    FAF_CHECK((bool)out, "failed to create dummy file ", path);
+    std::vector<char> buf(bytes, (char)fill);
+    out.write(buf.data(), (std::streamsize)buf.size());
+    out.close();
+    FAF_CHECK((bool)out, "failed to write dummy file ", path);
+}
+
+void test_shared_subdirs_preserve_and_lru_evict() {
+    TempDir dir("subdirs");
+    PromptCache::Options opts;
+    opts.disk = true;
+    opts.ram_margin = 100ull << 20;
+    opts.idle_seconds = 0.01;
+    opts.write_gib_per_hour = 0;
+    opts.disk_free_margin = 0;
+    opts.prefault = false;
+    opts.max_spares = 0;
+    opts.mem_available = [] { return 2ull << 30; };
+    opts.disk_free = [] { return 100ull << 30; };
+
+    const std::string fp_a = "qwen4exp-state-v2 srcA layout-1111 bf16 L48 mtp";
+    const std::string fp_b = "mistral5-state-v1 near-native w-2222 bf16 kv-bf16 B40";
+    const std::vector<int32_t> tok_a = make_tokens(300, 1000);
+    const std::vector<int32_t> tok_b = make_tokens(300, 2000);
+    const std::vector<int32_t> tok_b2 = make_tokens(300, 3000);
+
+    std::string dir_a, dir_b, file_a;
+    {
+        PromptCache cache_a(dir.path, 4ull << 20, fp_a, opts);
+        dir_a = cache_a.cache_dir();
+        FAF_CHECK(cache_a.dir() == dir.path, "dir() must return configured root");
+        FAF_CHECK(fs::path(dir_a).parent_path() == fs::path(dir.path), "cache_dir() must live inside root");
+        FAF_CHECK(fs::path(dir_a).filename().string().find("qwen4exp-state-v2-srcA-") == 0,
+                  "unexpected subdir name: ", dir_a);
+        FAF_CHECK(cache_a.put(tok_a, PromptCache::Kind::System, make_state(1 << 20, 0xaa)), "put A failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        cache_a.write_idle();
+        cache_a.flush();
+        FAF_CHECK(cache_a.on_disk(tok_a.data(), (int64_t)tok_a.size()), "A must be flushed to disk");
+        for (const auto &de : fs::directory_iterator(dir_a)) {
+            if (de.path().extension() == ".pcache") file_a = de.path().string();
+        }
+        FAF_CHECK(!file_a.empty(), "expected .pcache file inside model A subdir");
+    }
+
+    // Drop a live-looking .partial inside model A's subdir + a legacy root .pcache file + a corrupt file inside B's subdir.
+    const std::string partial_a = dir_a + "/inflight.pcache.partial";
+    write_dummy_file(partial_a, 4096, 0x11);
+    const std::string legacy_root = dir.path + "/legacy-old.pcache";
+    write_dummy_file(legacy_root, 1 << 20, 0x22);
+    const time_t now_t = std::time(nullptr);
+    set_file_mtime(legacy_root, now_t - 600);  // oldest
+    set_file_mtime(file_a, now_t - 300);       // newer than legacy
+
+    // Model B starts with 4 MiB cap: A (1 MiB) + legacy (1 MiB) = 2 MiB <= 4 MiB -> NOTHING wiped!
+    {
+        PromptCache cache_b(dir.path, 4ull << 20, fp_b, opts);
+        dir_b = cache_b.cache_dir();
+        FAF_CHECK(dir_b != dir_a, "distinct fingerprints must use distinct subdirs");
+        FAF_CHECK(fs::path(dir_b).filename().string().find("mistral5-state-v1-near-native-") == 0,
+                  "unexpected subdir name: ", dir_b);
+        const PromptCacheStats st0 = cache_b.stats();
+        FAF_CHECK(st0.invalid == 0, "other models' caches must never be counted as invalid");
+        FAF_CHECK(st0.foreign_entries == 2, "expected 2 foreign entries (model A + legacy root), got ", st0.foreign_entries);
+        FAF_CHECK(fs::exists(file_a), "model A .pcache must survive model B startup under cap");
+        FAF_CHECK(fs::exists(legacy_root), "legacy root .pcache must survive model B startup under cap");
+        FAF_CHECK(fs::exists(partial_a), ".partial in sibling subdir must never be deleted by another model");
+
+        // Write 1.2 MiB into B: total ~3.2 MiB <= 4 MiB -> still preserves both foreign entries.
+        FAF_CHECK(cache_b.put(tok_b, PromptCache::Kind::System, make_state(1200 << 10, 0xbb)), "put B failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        cache_b.write_idle();
+        cache_b.flush();
+        FAF_CHECK(fs::exists(legacy_root) && fs::exists(file_a), "foreign entries must stay while total <= cap");
+
+        // Write another 1.2 MiB into B: total ~4.4 MiB > 4 MiB -> MUST evict oldest foreign entry (legacy_root) first,
+        // keeping newer model A entry intact!
+        FAF_CHECK(cache_b.put(tok_b2, PromptCache::Kind::System, make_state(1200 << 10, 0xcc)), "put B2 failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        cache_b.write_idle();
+        cache_b.flush();
+        FAF_CHECK(!fs::exists(legacy_root), "oldest foreign entry (legacy_root) must be evicted over cap");
+        FAF_CHECK(fs::exists(file_a), "newer foreign entry (model A) must survive when evicting legacy suffices");
+        FAF_CHECK(fs::exists(partial_a), "sibling .partial must remain untouched");
+    }
+
+    // Corrupt file inside model A's OWN subdir must still be dropped and counted in invalid.
+    const std::string corrupt_a = dir_a + "/corrupt.pcache";
+    write_dummy_file(corrupt_a, 8192, 0xde);
+    {
+        PromptCache cache_a2(dir.path, 4ull << 20, fp_a, opts);
+        FAF_CHECK(!fs::exists(corrupt_a), "corrupt .pcache in own subdir must be dropped");
+        FAF_CHECK(cache_a2.stats().invalid == 1, "expected stats.invalid == 1 for own corrupt file");
+        FAF_CHECK(cache_a2.on_disk(tok_a.data(), (int64_t)tok_a.size()),
+                  "model A's valid cache must still be intact after switching to B and back");
+        FAF_CHECK(cache_a2.stats().foreign_entries == 2, "model B's 2 entries must be preserved");
+    }
+
+    // Tight cap on startup: 1.5 MiB cap with A (1 MiB, oldest) + B (2.4 MiB) -> evicts A's file, leaves sibling .partial
+    // (so dir_a is not empty and stays intact for partial). Remove partial first to test empty subdir cleanup.
+    fs::remove(partial_a);
+    set_file_mtime(file_a, now_t - 900);
+    {
+        PromptCache cache_b2(dir.path, 3ull << 20, fp_b, opts);
+        FAF_CHECK(!fs::exists(file_a), "oldest foreign entry (model A) must be evicted at startup over 3 MiB cap");
+        FAF_CHECK(!fs::exists(dir_a), "emptied sibling subdir must be cleaned up after last .pcache eviction");
+        FAF_CHECK(cache_b2.on_disk(tok_b.data(), (int64_t)tok_b.size()) &&
+                      cache_b2.on_disk(tok_b2.data(), (int64_t)tok_b2.size()),
+                  "newer model B entries must remain intact");
+    }
+
+    std::printf("  [PASS] test_shared_subdirs_preserve_and_lru_evict\n");
+}
+
 }  // namespace
 
 int main() {
@@ -441,6 +565,7 @@ int main() {
     test_write_fail_sets_no_room();
     test_readonly_dir_fails_fast();
     test_prefault_watch_margin_no_oscillation();
+    test_shared_subdirs_preserve_and_lru_evict();
     std::printf("All prompt cache & slot LRU tests passed!\n");
     return 0;
 }
