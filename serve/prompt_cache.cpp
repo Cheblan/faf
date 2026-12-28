@@ -10,17 +10,20 @@
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 #include <tuple>
 
 namespace faf {
@@ -39,7 +42,59 @@ constexpr uint64_t kHeaderBytes = 4096;
 //              256 u64 header hash (of 0..256)
 constexpr size_t kFpAt = 56, kFpBytes = 192, kHeaderHashAtV1 = 248, kBaseAt = 248, kHeaderHashAt = 256;
 
+constexpr double kTouchIntervalS = 60.0;  // throttle utimensat mtime refresh on disk hits
+
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+double wall_now_s() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+
+double stat_mtime_s(const struct stat &st) {
+    return (double)st.st_mtim.tv_sec + (double)st.st_mtim.tv_nsec * 1e-9;
+}
+
+void touch_file_mtime(const std::string &path) {
+    (void)::utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
+}
+
+std::string sanitize_tag(std::string_view s, size_t max_len) {
+    std::string out;
+    out.reserve(std::min(s.size(), max_len));
+    for (char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(c);
+        } else if (c == '.') {
+            out.push_back('_');
+        } else {
+            break;
+        }
+        if (out.size() >= max_len) break;
+    }
+    while (!out.empty() && (out.back() == '-' || out.back() == '_')) out.pop_back();
+    return out;
+}
+
+// Per-fingerprint subdirectory name: <backend>[-<pack_or_source>]-<fnv1a64(fingerprint)>
+// Full 64-bit hash isolates distinct architectures, packs, quantizations, KV formats, YaRN/precision/ablit settings.
+std::string cache_subdir_name(const std::string &fingerprint) {
+    const uint64_t h = faf_hash64(fingerprint.data(), fingerprint.size());
+    const size_t sp = fingerprint.find(' ');
+    std::string tag = sanitize_tag(sp == std::string::npos ? std::string_view(fingerprint)
+                                                           : std::string_view(fingerprint.data(), sp),
+                                   32);
+    if (tag.empty()) tag = "cache";
+    if (sp != std::string::npos) {
+        const size_t next = fingerprint.find_first_not_of(' ', sp);
+        if (next != std::string::npos) {
+            const size_t sp2 = fingerprint.find(' ', next);
+            const std::string_view tok2(fingerprint.data() + next,
+                                        sp2 == std::string::npos ? fingerprint.size() - next : sp2 - next);
+            const std::string p = sanitize_tag(tok2, 24);
+            if (!p.empty()) tag += "-" + p;
+        }
+    }
+    char hex[20];
+    std::snprintf(hex, sizeof hex, "-%016llx", (unsigned long long)h);
+    return tag + hex;
+}
 
 // For log lines: what an entry is.
 const char *kind_name(PromptCache::Kind k) {
@@ -164,6 +219,29 @@ uint64_t proc_mem_available() {
     return (uint64_t)kib << 10;
 }
 
+void PromptCache::probe_dir_writable(const std::string &dir) {
+    FAF_CHECK(!dir.empty(), "PromptCache: empty directory");
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        FAF_CHECK(false, "prompt-cache-dir '", dir, "' not writable (", ec.message(),
+                  "): mount it read-write (podman/docker: -v host:/models:rw or a separate rw volume with "
+                  "--prompt-cache-dir), or set prompt-cache = ram / off");
+    }
+    // Probe writability and O_DIRECT support at startup so read-only /models mounts fail fast instead of
+    // silently leaving the disk tier dead on the background writer thread.
+    const std::string probe = dir + "/.faf-probe." + std::to_string((long long)::getpid());
+    const int pfd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0644);
+    if (pfd < 0) {
+        const int err = errno;
+        FAF_CHECK(false, "prompt-cache-dir '", dir, "' not writable (", std::strerror(err),
+                  "): mount it read-write (podman/docker: -v host:/models:rw or a separate rw volume with "
+                  "--prompt-cache-dir), or set prompt-cache = ram / off");
+    }
+    ::close(pfd);
+    fs::remove(probe, ec);
+}
+
 PromptCache::PromptCache(std::string dir, uint64_t max_bytes, std::string fingerprint)
     : PromptCache(std::move(dir), max_bytes, std::move(fingerprint), Options{}) {}
 
@@ -196,50 +274,45 @@ PromptCache::PromptCache(std::string dir, uint64_t max_bytes, std::string finger
     (void)mem_available();
     budget_bytes_ = opt_.write_gib_per_hour * (double)(1ull << 30), budget_at_ = now_s();
     if (opt_.disk) {
-        fs::create_directories(dir_);
-        // Probe writability and O_DIRECT support at startup so read-only /models mounts fail fast instead of
-        // silently leaving the disk tier dead on the background writer thread.
-        const std::string probe = dir_ + "/.faf-probe." + std::to_string((long long)::getpid());
-        const int pfd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0644);
-        if (pfd < 0) {
-            const int err = errno;
-            FAF_CHECK(false, "prompt-cache-dir '", dir_, "' not writable (", std::strerror(err),
-                        "): mount it read-write (podman/docker: -v host:/models:rw or a separate rw volume with "
-                        "--prompt-cache-dir), or set prompt-cache = ram / off");
-        }
-        ::close(pfd);
+        subdir_name_ = cache_subdir_name(fingerprint_);
+        cache_dir_ = dir_ + "/" + subdir_name_;
+        probe_dir_writable(dir_);
         std::error_code ec;
-        fs::remove(probe, ec);
+        fs::create_directories(cache_dir_);
         (void)disk_free();
-        // The disk index: every entry's header and tokens. Anything that doesn't check out goes.
+        // Own subdirectory index: every entry's header and tokens. Anything that doesn't check out goes.
         std::vector<fs::path> files;
-        for (const auto &de : fs::directory_iterator(dir_)) files.push_back(de.path());
+        for (const auto &de : fs::directory_iterator(cache_dir_)) files.push_back(de.path());
         std::sort(files.begin(), files.end());
         const double t = now_s();
         std::vector<std::pair<EntryPtr, uint64_t>> deltas;  // (entry, base_n): linked to their bases below
         for (const fs::path &p : files) {
             const std::string path = p.string();
-            if (p.extension() == ".partial") {  // a write that never finished
-                fs::remove(p);
+            if (p.extension() == ".partial") {  // a write that never finished inside this model's subdir
+                fs::remove(p, ec);
                 continue;
             }
             if (p.extension() != ".pcache") continue;
             const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
             try {
                 FAF_CHECK(fd >= 0, path, ": open failed: ", std::strerror(errno));
-                const uint64_t size = fs::file_size(p);
+                struct stat st {};
+                FAF_CHECK(::fstat(fd, &st) == 0, path, ": fstat failed: ", std::strerror(errno));
+                const uint64_t size = (uint64_t)st.st_size;
                 const Header h = read_header(fd, path, fingerprint_, size);
                 auto e = std::make_shared<Entry>();
                 e->tokens.resize(h.tokens);
                 read_all(fd, e->tokens.data(), e->tokens.size() * 4, kHeaderBytes, path);
                 FAF_CHECK(faf_hash64(e->tokens.data(), e->tokens.size() * 4) == h.token_hash, path, ": token hash mismatch");
-                e->kind = (Kind)h.kind, e->last_used = ++clock_, e->touched_s = t, e->path = path, e->file_bytes = size;
+                const double mt = stat_mtime_s(st);
+                e->kind = (Kind)h.kind, e->last_used = ++clock_, e->touched_s = t, e->mtime_s = mt, e->mtime_disk_s = mt;
+                e->path = path, e->file_bytes = size;
                 if (h.base_n > 0) deltas.emplace_back(e, h.base_n);
                 entries_.push_back(std::move(e));
                 disk_bytes_ += size;
             } catch (const std::exception &e) {
                 slog(LogLevel::Warning, "prompt cache: dropping %s", e.what());
-                fs::remove(p);
+                fs::remove(p, ec);
                 ++stats_.invalid;
             }
             if (fd >= 0) ::close(fd);
@@ -259,7 +332,18 @@ PromptCache::PromptCache(std::string dir, uint64_t max_bytes, std::string finger
                 remove_locked((size_t)find_locked(d.get()));
                 ++stats_.invalid, ++stats_.deltas_dropped;
             }
-            (void)disk_room_locked(0, UINT64_MAX);  // trims the directory to the cap (and the free-space margin)
+            // Scan sibling model subdirectories and legacy root *.pcache files (metadata-only, never read/wiped).
+            scan_foreign_locked();
+            if (!foreign_files_.empty()) {
+                slog(LogLevel::Info,
+                     "prompt cache: preserving %s entries (%.2f GiB) from other models in '%s' "
+                     "(evicted oldest-first only when total exceeds the %.0f GiB cap)",
+                     fmt_n((long long)foreign_files_.size()).c_str(),
+                     (double)foreign_bytes_ / (double)(1ull << 30),
+                     dir_.c_str(),
+                     (double)max_bytes_ / (double)(1ull << 30));
+            }
+            (void)disk_room_locked(0, UINT64_MAX);  // trims globally to the cap (and the free-space margin)
         }
     }
     thread_ = std::thread([this] { writer(); });
@@ -294,6 +378,38 @@ PromptCache::~PromptCache() {
 
 uint64_t PromptCache::mem_available() const {
     return opt_.mem_available ? opt_.mem_available() : proc_mem_available();
+}
+
+void PromptCache::scan_foreign_locked() {
+    foreign_files_.clear();
+    foreign_bytes_ = 0;
+    if (!opt_.disk) return;
+    auto add_file = [&](const fs::path &p) {
+        if (p.extension() != ".pcache") return;
+        struct stat st {};
+        if (::lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+        const uint64_t bytes = (uint64_t)st.st_size;
+        foreign_files_.push_back({p.string(), bytes, stat_mtime_s(st)});
+        foreign_bytes_ += bytes;
+    };
+    std::error_code ec;
+    for (fs::directory_iterator it(dir_, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const fs::path &p = it->path();
+        if (p.filename() == subdir_name_) continue;
+        struct stat st {};
+        if (::lstat(p.c_str(), &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) {
+            // Legacy root-level *.pcache file (before per-model subdirectories). Never touch .partial here.
+            add_file(p);
+        } else if (S_ISDIR(st.st_mode)) {
+            // Sibling model subdirectory: stat *.pcache only; never delete .partial (may belong to a live server).
+            std::error_code sub_ec;
+            for (fs::directory_iterator sit(p, sub_ec); !sub_ec && sit != fs::directory_iterator();
+                 sit.increment(sub_ec)) {
+                add_file(sit->path());
+            }
+        }
+    }
 }
 
 uint64_t PromptCache::disk_free() const {
@@ -436,6 +552,7 @@ bool PromptCache::with_state(const std::vector<int32_t> &prompt, int64_t n,
         uint64_t file_bytes = 0;  // the file's size (a disk part): what the load needs in RAM, about
     };
     std::vector<Part> parts;
+    std::vector<std::string> to_touch;
     {
         std::unique_lock<std::mutex> lock(mu_);
         // A part whose eviction write is giving its RAM back reads as zero pages: wait for the file (the writer
@@ -465,14 +582,21 @@ bool PromptCache::with_state(const std::vector<int32_t> &prompt, int64_t n,
             }
             idle_cv_.wait_for(lock, std::chrono::milliseconds(50));
         }
+        const double wall = wall_now_s();
         for (Part &p : parts) {
             p.e->last_used = ++clock_, p.e->touched_s = now_s(), p.e->no_room = false;
+            p.e->mtime_s = wall;
+            if (!p.e->path.empty() && wall - p.e->mtime_disk_s >= kTouchIntervalS) {
+                p.e->mtime_disk_s = wall;
+                to_touch.push_back(p.e->path);
+            }
             FAF_CHECK(p.e->in_ram() || !p.e->path.empty(), "PromptCache::with_state: the entry of ",
                         p.e->tokens.size(), " tokens is neither in RAM nor on disk");
             if (p.e->in_ram()) ++p.e->readers;
             else p.path = p.e->path, p.file_bytes = p.e->file_bytes;
         }
     }
+    for (const std::string &tp : to_touch) touch_file_mtime(tp);
     // Every RAM part's reader count goes back down however this ends; loaded buffers are promoted or kept as spares.
     struct Done {
         PromptCache &c;
@@ -701,6 +825,8 @@ bool PromptCache::put_impl(std::vector<int32_t> tokens, Kind kind, HostBuffer st
                 "PromptCache::put: base of ", base_n, " tokens for a kind ", (uint32_t)kind, " entry of ", tokens.size(),
                 " (a delta is a Turn or a Checkpoint on a shorter base)");
     Handback hb;
+    std::vector<std::string> to_touch;
+    const double wall = wall_now_s();
     std::lock_guard<std::mutex> lock(mu_);
     EntryPtr base;
     if (base_n > 0) {
@@ -713,11 +839,19 @@ bool PromptCache::put_impl(std::vector<int32_t> tokens, Kind kind, HostBuffer st
             return false;
         }
         base = entries_[(size_t)b];
-        base->last_used = ++clock_, base->touched_s = now_s();
+        base->last_used = ++clock_, base->touched_s = now_s(), base->mtime_s = wall;
+        if (!base->path.empty() && wall - base->mtime_disk_s >= kTouchIntervalS) {
+            base->mtime_disk_s = wall;
+            to_touch.push_back(base->path);
+        }
     }
     if (const int i = find_locked(tokens.data(), (int64_t)tokens.size()); i >= 0) {
         Entry &e = *entries_[(size_t)i];
-        e.last_used = ++clock_, e.touched_s = now_s(), e.no_room = false;  // already there
+        e.last_used = ++clock_, e.touched_s = now_s(), e.mtime_s = wall, e.no_room = false;  // already there
+        if (!e.path.empty() && wall - e.mtime_disk_s >= kTouchIntervalS) {
+            e.mtime_disk_s = wall;
+            to_touch.push_back(e.path);
+        }
         if (!ram_only && opt_.disk) e.ram_only = false;  // a request that may continue it wants it on disk too
         if (!e.in_ram() && !e.dead) {  // on disk only: this copy saves the next hit a read
             ram_bytes_ += state.capacity();
@@ -727,6 +861,7 @@ bool PromptCache::put_impl(std::vector<int32_t> tokens, Kind kind, HostBuffer st
             keep_spare_locked(std::move(state));
         }
         hb.take(this);
+        for (const std::string &tp : to_touch) touch_file_mtime(tp);
         return true;
     }
     // A new turn or checkpoint replaces the turns it extends (the same conversation, one step further); checkpoints
@@ -766,7 +901,7 @@ bool PromptCache::put_impl(std::vector<int32_t> tokens, Kind kind, HostBuffer st
     // The spares to keep ready follow whole states (a delta's few hundred MB would shrink them below the next rebase).
     if (!base) prefault_bytes_ = state.size() + opt_.prefault_headroom;
     auto e = std::make_shared<Entry>();
-    e->tokens = std::move(tokens), e->kind = kind, e->last_used = ++clock_, e->touched_s = now_s();
+    e->tokens = std::move(tokens), e->kind = kind, e->last_used = ++clock_, e->touched_s = now_s(), e->mtime_s = wall;
     e->ram_only = ram_only || !opt_.disk, e->saved_by = saved_by;
     if (base) {
         e->base = base, ++base->dependents;
@@ -777,6 +912,7 @@ bool PromptCache::put_impl(std::vector<int32_t> tokens, Kind kind, HostBuffer st
     entries_.push_back(std::move(e));
     make_room_locked();
     hb.take(this);
+    for (const std::string &tp : to_touch) touch_file_mtime(tp);
     if (opt_.prefault) cv_.notify_one();  // the writer tops the spares up
     return true;
 }
@@ -802,29 +938,92 @@ bool PromptCache::spend_budget_locked(uint64_t bytes, uint64_t reserve) {
 
 uint64_t PromptCache::disk_cap_locked() const {
     const uint64_t free = disk_free();
-    const uint64_t fs_cap = disk_bytes_ + (free > opt_.disk_free_margin ? free - opt_.disk_free_margin : 0);
+    const uint64_t used = disk_bytes_ + foreign_bytes_;
+    const uint64_t fs_cap = used + (free > opt_.disk_free_margin ? free - opt_.disk_free_margin : 0);
     return std::min(max_bytes_, fs_cap);
 }
 
 bool PromptCache::disk_room_locked(uint64_t need, uint64_t last_used) {
-    // The cap: max_bytes, and never less than disk_free_margin left on the filesystem.
+    // The cap: max_bytes, and never less than disk_free_margin left on the filesystem (across all models).
     const uint64_t cap = disk_cap_locked();
     if (need > cap) return false;
-    // Enough to evict? Only entries used less recently than the one being written count.
+    // Enough to evict? Evictable foreign entries (other models + legacy root files) and own entries used less recently
+    // than the one being written count.
     uint64_t evictable = 0;
+    for (const ForeignFile &f : foreign_files_)
+        if (f.evictable) evictable += f.bytes;
     for (const EntryPtr &e : entries_)
         if (!e->path.empty() && e->last_used < last_used) evictable += e->file_bytes;
-    if (disk_bytes_ + need > cap + evictable) return false;
-    while (disk_bytes_ + need > cap) {
-        Entry *lru = nullptr;
+    if (disk_bytes_ + foreign_bytes_ + need > cap + evictable) return false;
+    while (disk_bytes_ + foreign_bytes_ + need > cap) {
+        Entry *own_lru = nullptr;
         for (const EntryPtr &e : entries_)
-            if (!e->path.empty() && e->last_used < last_used && (!lru || e->last_used < lru->last_used)) lru = e.get();
-        FAF_CHECK(lru != nullptr, "PromptCache: ", disk_bytes_, " bytes on disk, ", need, " more wanted under a cap of ",
-                    cap, ", and no entry left to evict (the evictable count said ", evictable, ")");
+            if (!e->path.empty() && e->last_used < last_used) {
+                if (!own_lru || e->mtime_s < own_lru->mtime_s ||
+                    (e->mtime_s == own_lru->mtime_s && e->last_used < own_lru->last_used))
+                    own_lru = e.get();
+            }
+        size_t foreign_idx = foreign_files_.size();
+        for (size_t i = 0; i < foreign_files_.size(); ++i)
+            if (foreign_files_[i].evictable &&
+                (foreign_idx == foreign_files_.size() || foreign_files_[i].mtime_s < foreign_files_[foreign_idx].mtime_s))
+                foreign_idx = i;
+        const bool pick_foreign =
+            foreign_idx < foreign_files_.size() &&
+            (!own_lru || foreign_files_[foreign_idx].mtime_s < own_lru->mtime_s);
+        FAF_CHECK(pick_foreign || own_lru != nullptr, "PromptCache: ", disk_bytes_, " own + ", foreign_bytes_,
+                    " foreign bytes on disk, ", need, " more wanted under a cap of ", cap,
+                    ", and no entry left to evict (the evictable count said ", evictable, ")");
+        if (pick_foreign) {
+            ForeignFile &f = foreign_files_[foreign_idx];
+            // Re-stat right before unlinking so we don't evict a file another live server just touched or already deleted.
+            struct stat st {};
+            if (::lstat(f.path.c_str(), &st) != 0) {
+                foreign_bytes_ -= f.bytes;
+                foreign_files_.erase(foreign_files_.begin() + (int64_t)foreign_idx);
+                continue;
+            }
+            const double cur_mt = stat_mtime_s(st);
+            const uint64_t cur_sz = (uint64_t)st.st_size;
+            if (cur_mt > f.mtime_s + 1e-6 || cur_sz != f.bytes) {
+                foreign_bytes_ = foreign_bytes_ - f.bytes + cur_sz;
+                f.bytes = cur_sz;
+                f.mtime_s = cur_mt;
+                continue;
+            }
+            const std::string victim = f.path;
+            const uint64_t vbytes = f.bytes;
+            const int rc = ::unlink(victim.c_str());
+            if (rc == 0 || errno == ENOENT) {
+                foreign_bytes_ -= vbytes;
+                foreign_files_.erase(foreign_files_.begin() + (int64_t)foreign_idx);
+                if (rc == 0) {
+                    ++stats_.evicted;
+                    const fs::path parent = fs::path(victim).parent_path();
+                    if (parent != fs::path(dir_) && parent != fs::path(cache_dir_)) {
+                        (void)::rmdir(parent.c_str());  // only succeeds when completely empty
+                    }
+                    slog(LogLevel::Info, "prompt cache: evicted stale other-model entry '%s' (%.1f MiB) to stay within cap",
+                         victim.c_str(), (double)vbytes / (double)(1ull << 20));
+                }
+                continue;
+            }
+            // Permission/IO error on a foreign file: keep its bytes accounted for, stop retrying it, and re-check room.
+            slog(LogLevel::Warning, "prompt cache: failed to evict other-model entry '%s': %s", victim.c_str(),
+                 std::strerror(errno));
+            f.evictable = false;
+            uint64_t left_evictable = 0;
+            for (const ForeignFile &ff : foreign_files_)
+                if (ff.evictable) left_evictable += ff.bytes;
+            for (const EntryPtr &e : entries_)
+                if (!e->path.empty() && e->last_used < last_used) left_evictable += e->file_bytes;
+            if (disk_bytes_ + foreign_bytes_ + need > cap + left_evictable) return false;
+            continue;
+        }
         ++stats_.evicted;
-        const bool ram_keeps = (lru->in_ram() && !lru->drop_ram) || lru->queued;
-        if (ram_keeps) unlink_locked(*lru), lru->no_room = true;  // RAM keeps it
-        else remove_locked((size_t)find_locked(lru));
+        const bool ram_keeps = (own_lru->in_ram() && !own_lru->drop_ram) || own_lru->queued;
+        if (ram_keeps) unlink_locked(*own_lru), own_lru->no_room = true;  // RAM keeps it
+        else remove_locked((size_t)find_locked(own_lru));
     }
     return true;
 }
@@ -1041,9 +1240,11 @@ void PromptCache::summary_locked(double now) {
         if (opt_.write_gib_per_hour > 0)
             std::snprintf(budget, sizeof budget, "write budget %s of %s GiB left this hour",
                           fmt_rate(budget_now_locked() / gib, 1).c_str(), fmt_rate(opt_.write_gib_per_hour, 0).c_str());
-        disk = "disk " + fmt_n(disk_n) + " entries, " + fmt_rate(disk_bytes_ / gib, 1) + " of " +
-               fmt_rate(max_bytes_ / gib, 0) + " GiB; " + budget + "; since the start: " + fmt_n(stats_.writes) +
-               " written, " + fmt_n(stats_.rejected_queue + stats_.rejected_space + stats_.rejected_budget) +
+        disk = "disk " + fmt_n(disk_n) + " entries, " + fmt_rate(disk_bytes_ / gib, 1) +
+               (foreign_bytes_ > 0 ? " (+ " + fmt_rate(foreign_bytes_ / gib, 1) + " other models)" : "") +
+               " of " + fmt_rate(max_bytes_ / gib, 0) + " GiB; " + budget + "; since the start: " +
+               fmt_n(stats_.writes) + " written, " +
+               fmt_n(stats_.rejected_queue + stats_.rejected_space + stats_.rejected_budget) +
                " dropped leaving RAM, " + fmt_n(stats_.write_failures) + " write failures";
     }
     slog(LogLevel::Debug, "prompt cache: RAM %s entries, %s GB (+ %s GB spare buffers); MemAvailable %s GiB (margin %s)%s%s; "
@@ -1096,6 +1297,7 @@ PromptCacheStats PromptCache::stats() const {
     for (const EntryPtr &e : entries_) s.ram_entries += e->in_ram(), s.disk_entries += !e->path.empty();
     s.ram_bytes = (int64_t)ram_bytes_, s.spare_bytes = (int64_t)spare_bytes_;
     s.bytes = (int64_t)disk_bytes_, s.max_bytes = (int64_t)max_bytes_;
+    s.foreign_entries = (int64_t)foreign_files_.size(), s.foreign_bytes = (int64_t)foreign_bytes_;
     s.pending = (int64_t)queue_.size();
     return s;
 }
@@ -1252,7 +1454,7 @@ void PromptCache::write_entry(Job &job) {
     const uint64_t token_hash = faf_hash64(e.tokens.data(), n * 4);
     char name[64];
     std::snprintf(name, sizeof name, "%016llx-%llu.pcache", (unsigned long long)token_hash, (unsigned long long)n);
-    const std::string path = dir_ + "/" + name, partial = path + ".partial";
+    const std::string path = cache_dir_ + "/" + name, partial = path + ".partial";
     bool ok = false;
     uint64_t released = 0;
     try {
@@ -1278,7 +1480,12 @@ void PromptCache::write_entry(Job &job) {
         put(kHeaderHashAt, faf_hash64(h, kHeaderHashAt));
         std::memcpy(h + kHeaderBytes, e.tokens.data(), n * 4);
         if (tail) std::memcpy(h + state_at, e.ram.data() + body, tail);
-        const int fd = ::open(partial.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0644);
+        int fd = ::open(partial.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0644);
+        if (fd < 0 && errno == ENOENT) {
+            std::error_code ec;
+            fs::create_directories(cache_dir_, ec);
+            fd = ::open(partial.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0644);
+        }
         FAF_CHECK(fd >= 0, partial, ": create failed: ", std::strerror(errno));
         try {
             int flags = 0;  // compression off while empty (KV doesn't compress; a compressed extent costs reads)
@@ -1321,7 +1528,8 @@ void PromptCache::write_entry(Job &job) {
         std::error_code ec;
         fs::remove(path, ec);
     } else if (ok) {
-        e.path = path, e.file_bytes = total;
+        const double wall = wall_now_s();
+        e.path = path, e.file_bytes = total, e.mtime_s = wall, e.mtime_disk_s = wall;
         disk_bytes_ += total;
         if (log_enabled(LogLevel::Debug)) {
             const std::string by = e.saved_by > 0 ? " (saved by request " + std::to_string(e.saved_by) + ")" : "";

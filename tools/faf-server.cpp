@@ -68,13 +68,62 @@ std::string fallback_cache_dir() {
     return {};
 }
 
-// Small per-model calibration caches live under <weights_dir>/calibration/ (with optional $CACHE_DIRECTORY /
-// $XDG_CACHE_HOME/faf fallback when explicitly configured). Reads check both locations so a valid pre-calibrated
-// cache works on a strictly read-only mount; a cache miss/stale file probes writability and fails fast BEFORE
-// starting GPU calibration.
+// Small per-model calibration caches live under <weights_dir>/calibration/<weights_basename>.* (with optional
+// $CACHE_DIRECTORY / $XDG_CACHE_HOME/faf fallback when explicitly configured). Legacy shared names
+// (draft2s_pca_r1024.bin, mtp_calib_cache.json) are still checked read-only for backward compatibility, while new
+// writes always use per-weights filenames so multiple models sharing a single flat directory never collide.
+// Act-PCA cache hits/writability are checked BEFORE loading model weights (< 1 ms fail-fast).
 std::string weights_basename(const std::string &weights) {
     const size_t slash = weights.rfind('/');
     return (slash != std::string::npos) ? weights.substr(slash + 1) : weights;
+}
+
+struct ActPcaPaths {
+    std::string fp;
+    std::string primary_write;
+    std::string fallback_write;
+    std::vector<std::string> read_candidates;
+};
+
+ActPcaPaths resolve_act_pca_paths(const std::string &weights, const std::string &model_id, ActPcaTemplate tmpl) {
+    const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(tmpl);
+    uint64_t cal_hash = 14695981039346656037ULL;
+    for (const auto &d : cal_docs) {
+        for (unsigned char c : d) {
+            cal_hash ^= c;
+            cal_hash *= 1099511628211ULL;
+        }
+        cal_hash ^= 0xFFu;
+        cal_hash *= 1099511628211ULL;
+    }
+    const char *tmpl_name =
+        (tmpl == ActPcaTemplate::Qwen4) ? "qwen4" : (tmpl == ActPcaTemplate::Mistral5 ? "mistral5" : "qwen38");
+    char cal_tag[64];
+    std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r1024_v3_%s_%016llx", tmpl_name, (unsigned long long)cal_hash);
+
+    ActPcaPaths out;
+    out.fp = compute_act_pca_fingerprint(weights, model_id, cal_tag);
+    const std::string per_weights_name = weights_basename(weights) + ".pca_r1024.bin";
+    const std::string fb_dir = fallback_cache_dir();
+    out.primary_write = calibration_primary_path(weights, per_weights_name);
+    out.fallback_write = calibration_fallback_path(weights, per_weights_name, fb_dir);
+    out.read_candidates.push_back(out.primary_write);
+    if (tmpl != ActPcaTemplate::Mistral5) {
+        // Legacy shared Qwen filename kept read-only for existing pre-calibrated caches.
+        out.read_candidates.push_back(calibration_primary_path(weights, "draft2s_pca_r1024.bin"));
+    }
+    if (!out.fallback_write.empty()) out.read_candidates.push_back(out.fallback_write);
+    if (tmpl != ActPcaTemplate::Mistral5 && !fb_dir.empty()) {
+        out.read_candidates.push_back(calibration_fallback_path(weights, "draft2s_pca_r1024.bin", fb_dir));
+    }
+    return out;
+}
+
+void preflight_act_pca_writable_if_missing(const ActPcaPaths &paths, int64_t R) {
+    for (const std::string &cand : paths.read_candidates) {
+        if (has_valid_act_pca_cache(cand, paths.fp, R)) return;
+    }
+    (void)select_writable_calibration_path(paths.primary_write, paths.fallback_write, "Act-PCA (SPCA v3)");
 }
 
 // A model's recommended sampling (its model card), used for every sampling option the configuration leaves unset.
@@ -224,6 +273,49 @@ std::vector<float> parse_mtp_verify_latencies(const std::string &v_lat_cfg) {
     return grid;
 }
 
+struct MtpCalibPaths {
+    std::string primary_write;
+    std::string fallback_write;
+    std::vector<std::string> read_candidates;
+};
+
+MtpCalibPaths resolve_mtp_calib_paths(const ServerSettings &settings, const std::string &weights) {
+    MtpCalibPaths out;
+    const std::string cache_path = settings.text("mtp-calib-cache-file");
+    const bool explicit_cache_file = (!cache_path.empty() && cache_path != "off");
+    if (explicit_cache_file) {
+        out.primary_write = cache_path;
+        out.read_candidates.push_back(cache_path);
+    } else {
+        const std::string per_weights_name = weights_basename(weights) + ".mtp_calib_cache.json";
+        const std::string fb_dir = fallback_cache_dir();
+        out.primary_write = calibration_primary_path(weights, per_weights_name);
+        out.fallback_write = calibration_fallback_path(weights, per_weights_name, fb_dir);
+        out.read_candidates.push_back(out.primary_write);
+        // Legacy shared filename kept read-only so existing pre-calibrated caches still hit.
+        out.read_candidates.push_back(calibration_primary_path(weights, "mtp_calib_cache.json"));
+        if (!out.fallback_write.empty()) out.read_candidates.push_back(out.fallback_write);
+        if (!fb_dir.empty())
+            out.read_candidates.push_back(calibration_fallback_path(weights, "mtp_calib_cache.json", fb_dir));
+    }
+    return out;
+}
+
+// Fail fast BEFORE loading model weights if MTP calibration persistence is enabled and neither primary nor fallback
+// destination is writable (unless a candidate file with saved profiles already exists — exact fingerprint matching
+// requires loaded model metadata and runs in calibrate_mtp_profile()).
+void preflight_mtp_calib_writable(const ServerSettings &settings, const std::string &weights) {
+    if (!settings.on("mtp-calib") || !settings.on("mtp-calib-cache")) return;
+    const MtpCalibPaths paths = resolve_mtp_calib_paths(settings, weights);
+    std::string err;
+    if (probe_calibration_file_writable(paths.primary_write, err)) return;
+    if (!paths.fallback_write.empty() && probe_calibration_file_writable(paths.fallback_write, err)) return;
+    for (const std::string &cand : paths.read_candidates) {
+        if (has_any_cached_profile(cand)) return;
+    }
+    (void)select_writable_calibration_path(paths.primary_write, paths.fallback_write, "MTP calibration");
+}
+
 MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
                                      const Tokenizer &tok, const std::string &weights, int draft_head_bits,
                                      int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
@@ -244,20 +336,17 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
     const std::string fp = compute_weights_fingerprint(
         weights, cfg.model_id, draft_head_bits, calib_vocab_key, gdn_precision, &faf_h, &fsize, &fmtime,
         grouped_min_tokens);
-    std::string cache_path = settings.text("mtp-calib-cache-file");
-    const bool explicit_cache_file = (!cache_path.empty() && cache_path != "off");
-    std::string primary_cache_path, fallback_cache_path;
-    if (explicit_cache_file) {
-        primary_cache_path = cache_path;
-    } else {
-        primary_cache_path = calibration_primary_path(weights, "mtp_calib_cache.json");
-        fallback_cache_path = calibration_fallback_path(weights, "mtp_calib_cache.json", fallback_cache_dir());
-    }
+    const MtpCalibPaths calib_paths = resolve_mtp_calib_paths(settings, weights);
+    std::string cache_path = calib_paths.primary_write;
+    const std::string &primary_cache_path = calib_paths.primary_write;
+    const std::string &fallback_cache_path = calib_paths.fallback_write;
+    const std::vector<std::string> &cache_read_candidates = calib_paths.read_candidates;
     std::optional<MtpCalibratedProfile> cached_prof;
     if (settings.on("mtp-calib-cache")) {
-        cached_prof = load_cached_profile(primary_cache_path, fp);
-        if (!cached_prof && !fallback_cache_path.empty())
-            cached_prof = load_cached_profile(fallback_cache_path, fp);
+        for (const std::string &cand : cache_read_candidates) {
+            cached_prof = load_cached_profile(cand, fp);
+            if (cached_prof) break;
+        }
     }
     if (cached_prof) {
         slog(LogLevel::Debug,
@@ -631,6 +720,15 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
             return kExitLowMemory;
         }
     }
+    // Fail fast BEFORE loading 50-70 GiB weights / allocating KV if any enabled disk cache is missing/unwritable.
+    if (use_prompt_cache && !prompt_cache_ram_only) PromptCache::probe_dir_writable(cache_dir);
+    if (use_mtp) preflight_mtp_calib_writable(settings, weights);
+    constexpr int64_t kLmPcaRankEarly = 1024;
+    if ((use_mtp && draft_head_2stage) || lm_head_2stage) {
+        const ActPcaTemplate pca_tmpl =
+            (cfg.chat_template == ChatTemplate::Qwen4) ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
+        preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, pca_tmpl), kLmPcaRankEarly);
+    }
     ModelT model(weights, ngram, kernels::Act::BF16, /*allow_truncated=*/false, ngram_cache_rows, yarn_factor,
                  vision_weights, ngram_in_ram);
     if (model.has_ngram_rows()) {
@@ -823,29 +921,18 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         const ActPcaTemplate pca_tmpl = is_q4 ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
         const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(pca_tmpl);
         const auto t_2s0 = std::chrono::steady_clock::now();
-        uint64_t cal_hash = 14695981039346656037ULL;
-        for (const auto &d : cal_docs) {
-            for (unsigned char c : d) {
-                cal_hash ^= c;
-                cal_hash *= 1099511628211ULL;
-            }
-            cal_hash ^= 0xFFu;
-            cal_hash *= 1099511628211ULL;
-        }
-        char cal_tag[64];
-        std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r1024_v3_%s_%016llx",
-                      is_q4 ? "qwen4" : "qwen38", (unsigned long long)cal_hash);
-        const std::string pca_fp = compute_act_pca_fingerprint(weights, cfg.model_id, cal_tag);
-        const std::string pca_primary = calibration_primary_path(weights, "draft2s_pca_r1024.bin");
-        const std::string pca_fallback =
-            calibration_fallback_path(weights, "draft2s_pca_r1024.bin", fallback_cache_dir());
+        const ActPcaPaths pca_paths = resolve_act_pca_paths(weights, cfg.model_id, pca_tmpl);
         std::vector<uint16_t> e_bf16;
-        bool pca_hit = load_act_pca_cache(pca_primary, pca_fp, kLmPcaRank, model.dims().d, e_bf16);
-        if (!pca_hit && !pca_fallback.empty())
-            pca_hit = load_act_pca_cache(pca_fallback, pca_fp, kLmPcaRank, model.dims().d, e_bf16);
+        bool pca_hit = false;
+        for (const std::string &cand : pca_paths.read_candidates) {
+            if (load_act_pca_cache(cand, pca_paths.fp, kLmPcaRank, model.dims().d, e_bf16)) {
+                pca_hit = true;
+                break;
+            }
+        }
         if (!pca_hit) {
             const std::string pca_save_path =
-                select_writable_calibration_path(pca_primary, pca_fallback, "Act-PCA (SPCA v3)");
+                select_writable_calibration_path(pca_paths.primary_write, pca_paths.fallback_write, "Act-PCA (SPCA v3)");
             std::vector<uint16_t> u_cal;
             for (size_t di = 0; di < cal_docs.size(); ++di) {
                 const std::vector<int32_t> cal_ids = tok.encode(cal_docs[di]);
@@ -855,7 +942,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
             }
             const int64_t n_cal = (int64_t)u_cal.size() / model.dims().d;
             e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kLmPcaRank);
-            FAF_CHECK(save_act_pca_cache(pca_save_path, pca_fp, kLmPcaRank, model.dims().d, e_bf16),
+            FAF_CHECK(save_act_pca_cache(pca_save_path, pca_paths.fp, kLmPcaRank, model.dims().d, e_bf16),
                       "startup: failed to save Act-PCA cache (SPCA v3) to '", pca_save_path,
                       "'. Check disk space and write permissions.");
             slog(LogLevel::Debug, "startup: Act-PCA basis R=%lld (SPCA v3) computed from %lld hidden states and cached to %s",
@@ -1169,6 +1256,14 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const std::optional<AblitSpec> ablit_spec =
         load_startup_ablit_spec(settings, "mistral5-nano-uncensor", uncensor_spec_path);
 
+    // Fail fast BEFORE loading ~51 GiB weights / allocating KV if any enabled disk cache is missing/unwritable.
+    if (use_prompt_cache && !prompt_cache_ram_only) PromptCache::probe_dir_writable(cache_dir);
+    if (use_mtp) preflight_mtp_calib_writable(settings, weights);
+    constexpr int64_t kLmPcaRankEarly = 1024;
+    if ((use_mtp && draft_head_2stage) || lm_head_2stage) {
+        preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, ActPcaTemplate::Mistral5),
+                                              kLmPcaRankEarly);
+    }
     Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, vision_weights);
 
     std::vector<int32_t> compact_ids;
@@ -1247,28 +1342,18 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         constexpr int64_t kLmPcaRank = 1024;
         const auto t_2s0 = std::chrono::steady_clock::now();
         const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(ActPcaTemplate::Mistral5);
-        uint64_t cal_hash = 14695981039346656037ULL;
-        for (const auto &d : cal_docs) {
-            for (unsigned char c : d) {
-                cal_hash ^= c;
-                cal_hash *= 1099511628211ULL;
-            }
-            cal_hash ^= 0xFFu;
-            cal_hash *= 1099511628211ULL;
-        }
-        char cal_tag[64];
-        std::snprintf(cal_tag, sizeof(cal_tag), "act_pca_r1024_v3_mistral5_%016llx", (unsigned long long)cal_hash);
-        const std::string pca_fp = compute_act_pca_fingerprint(weights, cfg.model_id, cal_tag);
-        const std::string pca_fname = weights_basename(weights) + ".pca_r1024.bin";
-        const std::string pca_primary = calibration_primary_path(weights, pca_fname);
-        const std::string pca_fallback = calibration_fallback_path(weights, pca_fname, fallback_cache_dir());
+        const ActPcaPaths pca_paths = resolve_act_pca_paths(weights, cfg.model_id, ActPcaTemplate::Mistral5);
         std::vector<uint16_t> e_bf16;
-        bool pca_hit = load_act_pca_cache(pca_primary, pca_fp, kLmPcaRank, model.dims().d, e_bf16);
-        if (!pca_hit && !pca_fallback.empty())
-            pca_hit = load_act_pca_cache(pca_fallback, pca_fp, kLmPcaRank, model.dims().d, e_bf16);
+        bool pca_hit = false;
+        for (const std::string &cand : pca_paths.read_candidates) {
+            if (load_act_pca_cache(cand, pca_paths.fp, kLmPcaRank, model.dims().d, e_bf16)) {
+                pca_hit = true;
+                break;
+            }
+        }
         if (!pca_hit) {
             const std::string pca_save_path =
-                select_writable_calibration_path(pca_primary, pca_fallback, "Act-PCA (SPCA v3)");
+                select_writable_calibration_path(pca_paths.primary_write, pca_paths.fallback_write, "Act-PCA (SPCA v3)");
             std::vector<uint16_t> u_cal;
             for (size_t di = 0; di < cal_docs.size(); ++di) {
                 std::vector<int32_t> cal_ids;
@@ -1281,7 +1366,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
             }
             const int64_t n_cal = static_cast<int64_t>(u_cal.size()) / model.dims().d;
             e_bf16 = compute_act_pca_basis_bf16(u_cal.data(), n_cal, model.dims().d, kLmPcaRank);
-            FAF_CHECK(save_act_pca_cache(pca_save_path, pca_fp, kLmPcaRank, model.dims().d, e_bf16),
+            FAF_CHECK(save_act_pca_cache(pca_save_path, pca_paths.fp, kLmPcaRank, model.dims().d, e_bf16),
                       "startup: failed to save Act-PCA cache (SPCA v3) to '", pca_save_path,
                       "'. Check disk space and write permissions.");
             slog(LogLevel::Info, "startup: Act-PCA basis R=%lld (SPCA v3) computed from %lld hidden states and cached to %s",

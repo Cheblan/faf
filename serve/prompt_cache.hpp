@@ -16,14 +16,17 @@
 // disk to keep disk_free_margin free after it. A rejected eviction write drops the entry and counts why.
 // The writer runs at idle I/O priority, so the n-gram table's reads on the same SSD go first.
 //
-// An entry on disk is one file: a 4096-byte header (magic, version, kind, token count, state size, the backend's state
-// fingerprint, hashes of the tokens and the state, a hash of the header), the token ids, then the state bytes
-// (LmBackend::export_snapshot) at a 4096-aligned offset. Written as ".partial", then renamed; btrfs compression off
-// for the file. The disk index is rebuilt from the directory at startup (RAM starts empty); an entry with another
-// fingerprint, a bad header or a bad checksum is deleted and counted as invalid. A disk hit is promoted to RAM (the
-// buffer it was read into becomes the entry's RAM copy). Disk eviction: least recently used first, until the
-// entries fit min(max_bytes, what's on disk + free space - disk_free_margin) - and a write only evicts entries used
-// less recently than its own (else it is refused for space), so RAM and disk never churn each other's entries.
+// An entry on disk is one file inside a per-fingerprint subdirectory (<dir>/<backend>-<pack>-<hash64>/): a 4096-byte
+// header (magic, version, kind, token count, state size, the backend's state fingerprint, hashes of the tokens and the
+// state, a hash of the header), the token ids, then the state bytes (LmBackend::export_snapshot) at a 4096-aligned
+// offset. Written as ".partial", then renamed; btrfs compression off for the file. The disk index is rebuilt from the
+// server's own subdirectory at startup (RAM starts empty); an entry with a bad header, mismatched fingerprint or bad
+// checksum inside that subdirectory is deleted and counted as invalid. Sibling model subdirectories and legacy root
+// *.pcache files are scanned by metadata only (stat, no reads) and kept untouched until total disk usage across all
+// models exceeds min(max_bytes, total on disk + free space - disk_free_margin), at which point the oldest files (LRU by
+// mtime) are evicted globally across own and foreign entries. A disk hit is promoted to RAM (the buffer it was read
+// into becomes the entry's RAM copy). Disk writes only evict own entries used less recently than the entry being
+// written (else refused for space), so RAM and disk never churn each other's entries.
 //
 // A RAM entry may also be held in parked form (put_paged): the state's big ranges are physical K/V pages the GPU
 // session handed over instead of a host copy, and the request path never touches those bytes - a conversation
@@ -96,7 +99,8 @@ struct PromptCacheStats {
     int64_t entries = 0;                           // RAM or disk or both
     int64_t ram_entries = 0, ram_bytes = 0;        // RAM: entries' buffers (capacity)
     int64_t spare_bytes = 0;                       // RAM: spare buffers
-    int64_t disk_entries = 0, bytes = 0, max_bytes = 0;  // disk
+    int64_t disk_entries = 0, bytes = 0, max_bytes = 0;  // disk (this server's subdirectory)
+    int64_t foreign_entries = 0, foreign_bytes = 0;      // disk (other models' subdirs + legacy root *.pcache)
     int64_t ram_hits = 0, loads = 0, load_failures = 0;  // hits from RAM / loads from disk
     int64_t writes = 0, write_failures = 0, bytes_written = 0;
     int64_t writes_evict = 0, writes_idle = 0, writes_shutdown = 0;  // writes by rule
@@ -291,7 +295,12 @@ public:
     void flush();  // waits until no write is queued or running (tests)
     PromptCacheStats stats() const;
     const std::string &dir() const { return dir_; }
+    const std::string &cache_dir() const { return cache_dir_; }
     const Options &options() const { return opt_; }
+
+    // Probes that `dir` exists (or can be created) and supports O_DIRECT writes; throws with an actionable error.
+    // Reused by server startup preflight so read-only /models mounts fail fast before loading model weights.
+    static void probe_dir_writable(const std::string &dir);
 
     // Queued eviction writes beyond max(this, 4 x the last saved state) are refused (Options::max_pending_bytes): 8 GiB
     // alone held two ~3.7 GB states, and switching two long conversations dropped an entry a run on "write queue full".
@@ -304,7 +313,9 @@ private:
         std::vector<int32_t> tokens;
         Kind kind;
         uint64_t last_used = 0;  // LRU clock
-        double touched_s = 0;    // put or last hit (the idle rule)
+        double touched_s = 0;    // put or last hit (steady_clock, for the idle rule)
+        double mtime_s = 0;      // epoch seconds (CLOCK_REALTIME), comparable with foreign files' mtime
+        double mtime_disk_s = 0; // last epoch time written/refreshed to the file's mtime (utimensat throttling)
         HostBuffer ram;          // empty: not in RAM
         std::string path;        // empty: not on disk
         uint64_t file_bytes = 0;
@@ -328,6 +339,13 @@ private:
         Why why;
         uint64_t bytes;  // the state's size, counted in pending_bytes_
     };
+    struct ForeignFile {
+        std::string path;
+        uint64_t bytes = 0;
+        double mtime_s = 0;
+        bool evictable = true;
+    };
+    void scan_foreign_locked();
     void writer();
     void write_entry(Job &job);
     bool put_impl(std::vector<int32_t> tokens, Kind kind, HostBuffer state, bool ram_only,
@@ -374,7 +392,7 @@ private:
     uint64_t disk_free() const;
     uint64_t disk_cap_locked() const;
 
-    std::string dir_, fingerprint_;
+    std::string dir_, cache_dir_, subdir_name_, fingerprint_;
     uint64_t max_bytes_;
     Options opt_;
     // The RAM budget: floor + one-reading rule (serve/memory_governor.hpp), built from the options, the probe the
@@ -383,6 +401,7 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_, idle_cv_;
     std::vector<EntryPtr> entries_;
+    std::vector<ForeignFile> foreign_files_;
     std::deque<Job> queue_;
     std::vector<HostBuffer> spares_;
     std::vector<HostBuffer> trash_;  // unmapped after the lock is released (~20 ms for 5 GiB of huge pages)
@@ -392,7 +411,7 @@ private:
         ~Handback() { trash.clear(); }
     };
     uint64_t pending_bytes_ = 0, clock_ = 0;
-    uint64_t ram_bytes_ = 0, spare_bytes_ = 0, disk_bytes_ = 0;
+    uint64_t ram_bytes_ = 0, spare_bytes_ = 0, disk_bytes_ = 0, foreign_bytes_ = 0;
     uint64_t prefault_bytes_ = 0;  // the spare size to keep ready: the last saved state + prefault_headroom
     double budget_bytes_ = 0, budget_at_ = 0;  // write budget tokens and when they were last topped up
     double summary_at_ = 0;                    // the last summary line (steady clock, s)

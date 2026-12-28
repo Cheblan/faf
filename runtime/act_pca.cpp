@@ -433,6 +433,29 @@ std::vector<uint16_t> compute_act_pca_basis_bf16(const uint16_t *u_bf16, int64_t
     return E_bf16;
 }
 
+bool has_valid_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R) {
+    FILE *fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    CacheHeader h{};
+    if (std::fread(&h, sizeof(h), 1, fp) != 1 || std::memcmp(h.magic, "SPCA", 4) != 0 || h.version != 3 ||
+        h.R != R || h.K <= 0 || h.fp_len != (uint32_t)fingerprint.size()) {
+        std::fclose(fp);
+        return false;
+    }
+    std::string fbuf(h.fp_len, '\0');
+    if (h.fp_len > 0 && std::fread(fbuf.data(), 1, h.fp_len, fp) != h.fp_len) {
+        std::fclose(fp);
+        return false;
+    }
+    std::fclose(fp);
+    if (fbuf != fingerprint) return false;
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || st.st_size < 0) return false;
+    const uint64_t expected =
+        (uint64_t)sizeof(CacheHeader) + (uint64_t)h.fp_len + (uint64_t)h.R * (uint64_t)h.K * sizeof(uint16_t);
+    return (uint64_t)st.st_size == expected;
+}
+
 bool load_act_pca_cache(const std::string &path, const std::string &fingerprint, int64_t R, int64_t K,
                         std::vector<uint16_t> &out_bf16) {
     FILE *fp = std::fopen(path.c_str(), "rb");

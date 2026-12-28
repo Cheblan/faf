@@ -81,6 +81,20 @@ std::string compute_weights_fingerprint(
     return out.str();
 }
 
+bool has_any_cached_profile(const std::string& cache_file) {
+    std::ifstream f(cache_file);
+    if (!f.is_open()) return false;
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    try {
+        json::Value root = json::Value::parse(content);
+        if (!root.is_object()) return false;
+        const json::Value *profiles = root.find("profiles");
+        return profiles && profiles->is_object() && !profiles->as_object("profiles").empty();
+    } catch (...) {
+        return false;
+    }
+}
+
 std::optional<MtpCalibratedProfile> load_cached_profile(
     const std::string& cache_file,
     const std::string& fingerprint

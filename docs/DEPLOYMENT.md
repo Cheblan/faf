@@ -60,11 +60,11 @@ For inference and scanning, grant both services read access without changing own
 sudo setfacl -R -m u:faf:rX,u:faf-webui:rX /path/to/models
 ```
 
-Small per-model sidecar caches (`draft2s_pca_r1024.bin` / `<weights>.pca_r1024.bin`, ~6 MiB, and `mtp_calib_cache.json`) are read from next to `weights.faf` if present. When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only.
+Small per-model sidecar caches (`<weights_basename>.pca_r1024.bin`, ~6 MiB, and `<weights_basename>.mtp_calib_cache.json`) are stored under `<weights_dir>/calibration/` when writable (legacy shared `draft2s_pca_r1024.bin` and `mtp_calib_cache.json` are still checked read-only for compatibility). When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only, and multiple models sharing a single flat directory never collide. If a required Act-PCA cache is missing/stale and neither location is writable, `faf-server` fails fast before loading model weights.
 
 ## 3. Disk `prompt-cache` options
 
-Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`), it is **not** moved into `/var/lib/faf` (which may sit on a small system SSD). `faf-server.service` uses `ProtectSystem=full`, so standard `chown`/`setfacl` works on `/models` and `/mnt/...` without extra `ReadWritePaths=`. Pick one of:
+Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`), it is **not** moved into `/var/lib/faf` (which may sit on a small system SSD). All models can share one `prompt-cache-dir`: each state fingerprint gets its own `<backend>-<pack>-<hash>/` subdirectory, and older files from other models (or legacy root `*.pcache` files) are evicted oldest-first only when combined usage hits `prompt-cache-gib` or `prompt-cache-disk-free-gib`. `faf-server.service` uses `ProtectSystem=full`, so standard `chown`/`setfacl` works on `/models` and `/mnt/...` without extra `ReadWritePaths=`. Pick one of:
 
 1. **Same NVMe as models (default `<models_dir>/prompt-cache`):**
    ```bash
