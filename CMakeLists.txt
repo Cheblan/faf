@@ -374,6 +374,7 @@ faf_add_exe(test_messages_api faf_serve)
 target_include_directories(test_messages_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
 faf_add_exe(faf-server faf_serve_model)
 faf_add_exe(test_split_invariance faf_serve_model)
+faf_add_exe(test_qwen_verify_state faf_kernels)
 faf_add_exe(test_vision_batchable_edge_cases faf_serve_model)
 faf_add_exe(eval_ppl_kld faf_serve_model)
 faf_add_exe(eval_href_faf faf_serve_model)
@@ -446,6 +447,7 @@ add_custom_target(tests DEPENDS
     test_anthropic_api
     test_messages_api
     test_split_invariance
+    test_qwen_verify_state
     test_vision_batchable_edge_cases
     test_linear_q6
     test_wmma_decode_order
