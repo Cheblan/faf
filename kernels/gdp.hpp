@@ -33,23 +33,6 @@ void gdp_front_from_ht4(const float *y_rot, const float *sv, void *z_out, const 
 
 enum class GdpPath { Auto, PerToken, Chunked };
 
-// Prefill precision for Mistral 5 GDP layers (config gdp-precision):
-//   Exact - sequential FP32 Householder-3 scan (gdp_fused_scan).
-//   HalfU - chunked WY/UT WMMA (BT=10 -> 32 steps, 8 waves, 0 spills) with F16 hi+lo on U / PU / K~^T U.
-//   Half  - same WY/UT WMMA with single F16 products (faster, ~1.83x vs sequential scan).
-enum class GdpPrecision { Exact, HalfU, Half };
-
-// Strip length (multiple of BT=10 and 16) so gdp_front -> gdp_wy_wmma_prefill -> norm_rot stays resident in 32 MiB MALL.
-constexpr int64_t kGdpWyStripTokens = 480;
-// A remainder of up to this many tokens joins the strip before it. The 10-token blocks keep their borders.
-constexpr int64_t kGdpWyStripTail = 32;
-
-// Householder-3 Gated DeltaProduct chunked WY/UT WMMA prefill (BF16 qkv [T, C], beta [T, Hv, 3] F32, g [T, Hv] F32).
-// Outputs pre-norm y_out [T, Hv, Dv] BF16 and updates state_in/state_out [Hv, Dv, Dk] F32 (in-place supported).
-void gdp_wy_wmma_prefill(const void *qkv, int64_t qkv_ts, const float *beta, const float *g,
-                         const float *state_in, float *state_out, void *out_raw, int64_t T, int64_t Hk, int64_t Hv,
-                         bool reset_state, bool half_u, hipStream_t stream);
-
 // Householder-3 Gated DeltaProduct recurrence:
 //   qkv [T, C] (q[Hk,Dk] | k[Hk,nh,Dk] | v[Hv,nh,Dv]), beta [T, Hv, nh] F32, g [T, Hv] F32
 //   state_in / state_out [Hv, Dv, Dk] F32 -> out [T, Hv, Dv]
@@ -97,6 +80,17 @@ void gdp_fused_scan(const void *in_proj, const void *decay_beta, const GdpFrontS
                     const void *conv_state_in, void *conv_state_out, bool reset_state, const float *A_log,
                     const float *dt_bias, const float *state_in, float *state_out, const float *o_norm_w,
                     void *y_out, float eps, Act act, hipStream_t stream);
+
+// Fast two-pass MALL-resident exact FP32 Householder-3 prefill scan for one strip [t_off, t_off + nt) of T_total.
+// Requires Act::BF16, Hk == Hv, Dk == 128, Dv == 64, nh == 3.
+// Workspace sizes: qkv_ws >= Hv * strip_cap * 704 floats, db_ws >= Hv * strip_cap * 4 floats.
+// Writes pre-norm BF16 output rows [0..nt) to out_raw; reads conv_state_in on t_off == 0, writes conv_state_out on
+// t_off + nt == T_total, and updates state_in -> state_out (in-place safe).
+void gdp_exact_strip_scan(const void *in_proj, const void *decay_beta, const GdpFrontShape &s, const float *conv_w,
+                          const void *conv_state_in, void *conv_state_out, bool reset_state, const float *A_log,
+                          const float *dt_bias, const float *state_in, float *state_out, void *out_raw, float *qkv_ws,
+                          float *db_ws, int64_t t_off, int64_t nt, int64_t strip_cap, int64_t T_total,
+                          hipStream_t stream);
 
 // RMSNormGated(norm_before_gate=False, group_size=Dv, activation="silu", eps=1e-5):
 //   z = out * silu(gate); y = (z * rsqrt(mean_d(z^2) + eps)) * o_norm_w

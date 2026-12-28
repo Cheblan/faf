@@ -49,7 +49,66 @@ __device__ __forceinline__ void fwht128_wave(float &v0, float &v1, float &v2, fl
         v2 = a2;
         v3 = a3;
     }
-    // Stages 2..6: strides 4..64 via Wave32 XOR shuffles across lanes
+    // Stages 2..6: strides 4..64 via DPP / permlanex16 (gfx1151, 0 ds_bpermute, 0 lgkmcnt) or XOR shuffles.
+#if defined(__gfx1151__)
+    {
+        const bool hi = (lane & 1) != 0;
+        const float o0 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v0), 0xB1, 0xF, 0xF, true));
+        const float o1 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v1), 0xB1, 0xF, 0xF, true));
+        const float o2 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v2), 0xB1, 0xF, 0xF, true));
+        const float o3 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v3), 0xB1, 0xF, 0xF, true));
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+    {
+        const bool hi = (lane & 2) != 0;
+        const float o0 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v0), 0x4E, 0xF, 0xF, true));
+        const float o1 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v1), 0x4E, 0xF, 0xF, true));
+        const float o2 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v2), 0x4E, 0xF, 0xF, true));
+        const float o3 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v3), 0x4E, 0xF, 0xF, true));
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+    {
+        const bool hi = (lane & 4) != 0;
+        const float o0 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v0), 0x164, 0xF, 0xF, true));
+        const float o1 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v1), 0x164, 0xF, 0xF, true));
+        const float o2 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v2), 0x164, 0xF, 0xF, true));
+        const float o3 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v3), 0x164, 0xF, 0xF, true));
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+    {
+        const bool hi = (lane & 8) != 0;
+        const float o0 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v0), 0x168, 0xF, 0xF, true));
+        const float o1 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v1), 0x168, 0xF, 0xF, true));
+        const float o2 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v2), 0x168, 0xF, 0xF, true));
+        const float o3 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v3), 0x168, 0xF, 0xF, true));
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+    {
+        const bool hi = (lane & 16) != 0;
+        const int i0 = __float_as_int(v0), i1 = __float_as_int(v1);
+        const int i2 = __float_as_int(v2), i3 = __float_as_int(v3);
+        const float o0 = __int_as_float(__builtin_amdgcn_permlanex16(i0, i0, 0x76543210u, 0xfedcba98u, true, false));
+        const float o1 = __int_as_float(__builtin_amdgcn_permlanex16(i1, i1, 0x76543210u, 0xfedcba98u, true, false));
+        const float o2 = __int_as_float(__builtin_amdgcn_permlanex16(i2, i2, 0x76543210u, 0xfedcba98u, true, false));
+        const float o3 = __int_as_float(__builtin_amdgcn_permlanex16(i3, i3, 0x76543210u, 0xfedcba98u, true, false));
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+#else
 #pragma unroll
     for (int d = 1; d <= 16; d <<= 1) {
         const bool hi = (lane & d) != 0;
@@ -62,6 +121,7 @@ __device__ __forceinline__ void fwht128_wave(float &v0, float &v1, float &v2, fl
         v2 = hi ? (o2 - v2) : (v2 + o2);
         v3 = hi ? (o3 - v3) : (v3 + o3);
     }
+#endif
 }
 
 #endif

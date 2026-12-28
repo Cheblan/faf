@@ -44,8 +44,7 @@ struct Mistral5BlockInfo {
     int state_idx = 0; // index into GDP states (if 'M') or DSA KV caches (if '*')
 };
 
-kernels::GdpPrecision parse_gdp_precision(const std::string &v);
-std::string describe_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp);  // "gdp=half-u attention=fast"
+std::string describe_precision(kernels::AttnPrecision attn);  // "attention=bf16"
 
 struct Mistral5Dims {
     int64_t d = 3072, n_blocks = 40, head_dim = 256, n_heads = 16, n_kv_heads = 1;
@@ -293,9 +292,8 @@ public:
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
-    void set_precision(kernels::AttnPrecision attn, kernels::GdpPrecision gdp);
+    void set_precision(kernels::AttnPrecision attn);
     kernels::AttnPrecision attention_precision() const { return attn_precision_; }
-    kernels::GdpPrecision gdp_precision() const { return gdp_precision_; }
     bool batch_mtp_dsa() const { return batch_mtp_dsa_; }
     bool batch_mtp_catchup() const { return batch_mtp_catchup_; }
     bool decode_wr() const { return decode_wr_ && !ablit_; }
@@ -427,7 +425,6 @@ private:
     kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Fast;
     bool decode_wr_ = false;         // FAF_M5_DECODE_WR=1
     bool overlap_launches_ = false;  // FAF_M5_OVERLAP=1
-    kernels::GdpPrecision gdp_precision_ = kernels::GdpPrecision::HalfU;
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;
     std::vector<int64_t> gdp_state_to_block_;
     hipStream_t stream_ = nullptr;

@@ -912,7 +912,7 @@ void fwht128_out_wide_residual_write(void *streams, const float *y_rot, const fl
     FAF_HIP_CHECK(hipGetLastError(), "fwht128_out_wide_residual_write launch");
 }
 
-template <bool kDual, int kMaxK, bool PackOut = false, typename Update = uint16_t>
+template <bool kDual, int kMaxK, bool PackOut = false, int StreamMode = 0, typename Update = uint16_t>
 __launch_bounds__(256) FAF_CUMODE __global__
 void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
     uint16_t *__restrict__ streams, const Update *__restrict__ update, const Update *__restrict__ extra_or_sv,
@@ -924,7 +924,22 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
     __shared__ float smem[8];
     __shared__ float smem2[8];
     const int64_t t = static_cast<int64_t>(blockIdx.x);
-    if (t >= T_len) return;
+    const int64_t R_pad = PackOut ? ((T_len + 15) & ~int64_t(15)) : T_len;
+    if (t >= T_len) {
+        if constexpr (PackOut) {
+            if (t < R_pad) {
+                const int wid = threadIdx.x >> 5;
+                const int lane = threadIdx.x & 31;
+                const int64_t n_blk = D >> 7;
+                for (int64_t b = wid; b < n_blk; b += 8) {
+                    const int64_t d_base = (b << 7) + (lane << 2);
+                    const int64_t kb = d_base >> 4;
+                    *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * R_pad + t) * 16 + (d_base & 15)) = 0ULL;
+                }
+            }
+        }
+        return;
+    }
 
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -970,12 +985,25 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
         float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f, n3 = 0.0f;
         for (int64_t s = 0; s < S; ++s) {
             uint2 *sp = reinterpret_cast<uint2 *>(streams + (t * S + s) * D + d_base);
-            const uint2 sv = *sp;
+            uint2 sv;
+            if constexpr (StreamMode == 1) {
+                using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+                const u32x2 tv = __builtin_nontemporal_load(reinterpret_cast<const u32x2 *>(sp));
+                sv = make_uint2(tv[0], tv[1]);
+            } else {
+                sv = *sp;
+            }
             const uint16_t b0 = f32_to_bf16_bits(r_s[s] * bf16_bits_to_f32((uint16_t)sv.x) + w_s[s] * u0);
             const uint16_t b1 = f32_to_bf16_bits(r_s[s] * bf16_bits_to_f32((uint16_t)(sv.x >> 16)) + w_s[s] * u1);
             const uint16_t b2 = f32_to_bf16_bits(r_s[s] * bf16_bits_to_f32((uint16_t)sv.y) + w_s[s] * u2);
             const uint16_t b3 = f32_to_bf16_bits(r_s[s] * bf16_bits_to_f32((uint16_t)(sv.y >> 16)) + w_s[s] * u3);
-            *sp = {(uint32_t)b0 | ((uint32_t)b1 << 16), (uint32_t)b2 | ((uint32_t)b3 << 16)};
+            const uint2 ov = {(uint32_t)b0 | ((uint32_t)b1 << 16), (uint32_t)b2 | ((uint32_t)b3 << 16)};
+            if constexpr (StreamMode >= 1) {
+                using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+                __builtin_nontemporal_store(u32x2{ov.x, ov.y}, reinterpret_cast<u32x2 *>(sp));
+            } else {
+                *sp = ov;
+            }
             const float s0 = bf16_bits_to_f32(b0);
             const float s1 = bf16_bits_to_f32(b1);
             const float s2 = bf16_bits_to_f32(b2);
@@ -1038,7 +1066,7 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel(
             (static_cast<uint64_t>(fwht_f32_to_f16(v3 * kInvSqrt128)) << 48);
         if constexpr (PackOut) {
             const int64_t kb = d_base >> 4;
-            *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * T_len + t) * 16 + (d_base & 15)) = packed;
+            *reinterpret_cast<uint64_t *>(out_rot_f16 + (kb * R_pad + t) * 16 + (d_base & 15)) = packed;
         } else {
             *reinterpret_cast<uint64_t *>(out_rot_f16 + t * D + d_base) = packed;
         }
@@ -1051,7 +1079,7 @@ bool try_ht4_residual_to_ffn(void *streams, const float *y_rot, const float *sv,
                              const float *norm_w, const float *su, uint16_t *out_rot_f16, int64_t T, int64_t S,
                              int64_t D, float eps, Act act, hipStream_t stream) {
     if (act != Act::BF16 || T < 1 || T > 16 || S != 3 || D <= 0 || D > 3072 || D % 128 != 0) return false;
-    hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, 3, false, float>),
+    hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, 3, false, 0, float>),
                        dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams), y_rot, sv, write_logit,
                        retention_logit, max_forget, read_logit, norm_w, su, nullptr, out_rot_f16, T, S, D, eps,
                        nullptr, nullptr, nullptr);
@@ -1068,20 +1096,21 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16(
     const bool dual = (read_logit2 != nullptr && norm_w2 != nullptr && out_act2 != nullptr);
     const bool fast_ok = (act == Act::BF16 && S >= 1 && S <= 4 && (D % 128) == 0 && D <= 4096);
     if (fast_ok) {
-        const bool do_pack = pack_out && ((T & 15) == 0);
+        const bool do_pack = pack_out;
+        const dim3 grid(static_cast<unsigned>(do_pack ? ((T + 15) & ~int64_t(15)) : T));
         auto launch = [&](auto kmax_c, auto pack_c) {
             constexpr int kMaxK = decltype(kmax_c)::value;
             constexpr bool kPack = decltype(pack_c)::value;
             if (dual) {
                 hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<true, kMaxK, kPack>),
-                                   dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams),
+                                   grid, dim3(256), 0, stream, static_cast<uint16_t *>(streams),
                                    static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
                                    write_logit, retention_logit, max_forget, read_logit, norm_w, su,
                                    static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, read_logit2, norm_w2,
                                    static_cast<uint16_t *>(out_act2));
             } else {
                 hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, kMaxK, kPack>),
-                                   dim3((unsigned)T), dim3(256), 0, stream, static_cast<uint16_t *>(streams),
+                                   grid, dim3(256), 0, stream, static_cast<uint16_t *>(streams),
                                    static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
                                    write_logit, retention_logit, max_forget, read_logit, norm_w, su,
                                    static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, nullptr, nullptr,
@@ -1089,8 +1118,30 @@ void wide_residual_write_read_rmsnorm_fwht128_in_f16(
             }
         };
         if (D <= 3072) {
-            if (do_pack) launch(std::integral_constant<int, 3>{}, std::true_type{});
-            else launch(std::integral_constant<int, 3>{}, std::false_type{});
+            if (do_pack) {
+                auto launch_sm = [&](auto sm_c) {
+                    constexpr int kSM = decltype(sm_c)::value;
+                    if (dual) {
+                        hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<true, 3, true, kSM>),
+                                           grid, dim3(256), 0, stream, static_cast<uint16_t *>(streams),
+                                           static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
+                                           write_logit, retention_logit, max_forget, read_logit, norm_w, su,
+                                           static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, read_logit2, norm_w2,
+                                           static_cast<uint16_t *>(out_act2));
+                    } else {
+                        hipLaunchKernelGGL((wide_residual_write_read_rmsnorm_fwht128_in_f16_bf16_kernel<false, 3, true, kSM>),
+                                           grid, dim3(256), 0, stream, static_cast<uint16_t *>(streams),
+                                           static_cast<const uint16_t *>(update), static_cast<const uint16_t *>(extra_update),
+                                           write_logit, retention_logit, max_forget, read_logit, norm_w, su,
+                                           static_cast<uint16_t *>(out_act), out_rot_f16, T, S, D, eps, nullptr, nullptr,
+                                           nullptr);
+                    }
+                };
+                if (T >= 2048) launch_sm(std::integral_constant<int, 1>{});
+                else launch_sm(std::integral_constant<int, 0>{});
+            } else {
+                launch(std::integral_constant<int, 3>{}, std::false_type{});
+            }
         } else {
             if (do_pack) launch(std::integral_constant<int, 4>{}, std::true_type{});
             else launch(std::integral_constant<int, 4>{}, std::false_type{});

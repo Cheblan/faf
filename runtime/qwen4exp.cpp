@@ -386,13 +386,13 @@ const NgramRowSource &Qwen4ExpModel::ngram_rows() const {
 
 std::string PrecisionOptions::describe() const {
     return std::string("gdn=") + (gdn == kernels::DrPrecision::Fast ? "fast" : gdn == kernels::DrPrecision::Half ? "half" : gdn == kernels::DrPrecision::HalfU ? "half-u" : "exact") +
-           " attention=" + (attention == kernels::AttnPrecision::Fast ? "fast" : "exact");
+           " attention=" + (attention == kernels::AttnPrecision::Fast ? "bf16" : "bf16x2");
 }
 
 kernels::AttnPrecision parse_attention_precision(const std::string &v) {
-    if (v == "exact") return kernels::AttnPrecision::Exact;
-    if (v == "fast") return kernels::AttnPrecision::Fast;
-    FAF_FAIL("attention-precision: '", v, "', expected exact (P as BF16 hi + lo) or fast (P as one BF16 term)");
+    if (v == "bf16" || v == "fast") return kernels::AttnPrecision::Fast;
+    if (v == "bf16x2" || v == "exact") return kernels::AttnPrecision::Exact;
+    FAF_FAIL("attention-precision: '", v, "', expected bf16 (alias fast; P as one BF16 term) or bf16x2 (alias exact; P as BF16 hi + lo)");
 }
 
 kernels::DrPrecision parse_gdn_precision(const std::string &v) {

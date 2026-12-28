@@ -222,12 +222,15 @@ void test_ablit_fingerprint() {
 
 // The same for the prefill precisions: the fingerprint names each setting the server accepts.
 void test_precision_fingerprint() {
-    for (const std::string gdp : {"exact", "half-u", "half"})
-        for (const std::string attn : {"exact", "fast"}) {
-            const std::string tag = describe_precision(parse_attention_precision(attn), parse_gdp_precision(gdp));
-            FAF_CHECK(tag == "gdp=" + gdp + " attention=" + attn, "gdp-precision ", gdp, ", attention-precision ", attn,
-                      ": '", tag, "'");
-        }
+    for (const auto &[input, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"bf16", "attention=bf16"},
+             {"fast", "attention=bf16"},
+             {"bf16x2", "attention=bf16x2"},
+             {"exact", "attention=bf16x2"},
+         }) {
+        const std::string tag = describe_precision(parse_attention_precision(input));
+        FAF_CHECK(tag == expected, "attention-precision ", input, ": '", tag, "' != '", expected, "'");
+    }
     std::printf("[PASS] precisions are named in the state fingerprint\n");
 }
 

@@ -124,8 +124,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `gdn-precision` | `Text` | `half-u`, `half`, `fast`, `exact` | `half-u` | Precision for GDN linear attention recurrent gates: `half-u` (FP16 inputs with FP32 accumulator via WMMA, U-path products as F16 hi + lo), `half` (one F16 product), `fast` (one BF16 product), or `exact` (BF16 hi + lo products). |
-| `gdp-precision` | `Text` | `half-u`, `half`, `exact` | `half-u` | Precision for Mistral 5 prefill GDP (Householder-3) layers: `half-u` (strip-MALL chunked WY/UT WMMA with F16 hi + lo on `U`/`PU`/`K~^T U`, ~1.62x faster than `exact`), `half` (single F16 WMMA, ~1.83x faster), or `exact` (sequential FP32 scan). |
-| `attention-precision` | `Text` | `fast`, `exact` | `fast` | Precision for QSA windowed attention and Mistral 5 DSA sparse attention prefill kernels: `fast` (QSA: P as one BF16 term; DSA: `Bc=128` register-K WMMA v2) or `exact` (QSA: P as BF16 hi + lo products; DSA: v1 kernel). |
+| `attention-precision` | `Text` | `bf16`, `bf16x2` (aliases `fast`, `exact`) | `bf16` | Precision for QSA windowed attention and Mistral 5 DSA sparse attention prefill kernels (`P * V`): `bf16` (alias `fast`; P as one BF16 term) or `bf16x2` (alias `exact`; P as BF16 hi + lo products). Mistral 5 DSA uses the `Bc=128` register-K WMMA v2 kernel for both `kv-cache=q8` and `kv-cache=bf16` across both precision modes. |
 
 ---
 
@@ -156,11 +155,13 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 
 ---
 
-Mistral 5 has two independent experimental switches. Both default to off. Set
+The following three experimental Mistral 5 options default to off. Set
 `FAF_M5_BATCH_CATCHUP=1` to combine paged BF16 K/V and index stores for multiple catch-up
 segments. Set `FAF_M5_BATCH_DSA=1` to pack 2–16 independent one-row drafts when every row
 uses dense tiled attention with 32–2048 visible keys. `FAF_DSA_TILED=0` disables the latter.
-Other shapes use the ordinary path. Changing either active switch selects a different
+Set `FAF_M5_DECODE_WR=1` to fuse the HT4 mixer output with the HT4 FFN input for BF16
+decode and verify runs of up to 16 rows with three residual streams and no abliteration.
+Other shapes use the ordinary path. Changing any active switch selects a different
 Mistral 5 calibration cache entry.
 
 ### 2.7 Prefix Lookahead Engine (PLE)
@@ -292,7 +293,7 @@ prefill-yield = 4
 
 # --- Compute Precision ---
 gdn-precision = half-u
-attention-precision = fast
+attention-precision = bf16
 
 # --- MTP Speculative Drafting ---
 mtp = on
@@ -383,7 +384,7 @@ prefill-yield = 4
 
 # --- Compute Precision ---
 gdn-precision = half-u
-attention-precision = fast
+attention-precision = bf16
 
 # --- MTP Speculative Drafting ---
 mtp = on
@@ -461,8 +462,7 @@ chunk = 8192
 chunk-shared = 512
 prefill-yield = 4
 kv-cache = q8
-gdp-precision = half-u
-attention-precision = fast
+attention-precision = bf16
 
 # --- Speculative Decoding ---
 mtp = on
