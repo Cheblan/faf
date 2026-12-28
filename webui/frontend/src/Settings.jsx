@@ -1,3 +1,4 @@
+import AutostartSetting from './AutostartSetting.jsx';
 import NetworkSettings from './NetworkSettings.jsx';
 import ArrowDropDownRounded from '@mui/icons-material/ArrowDropDownRounded';
 import FolderOutlined from '@mui/icons-material/FolderOutlined';
@@ -1203,6 +1204,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             Permissions help
           </Button>
           <NetworkSettings unsaved={unsaved} />
+          <AutostartSetting />
           {onOpenSetup && (
             <>
               <Button
