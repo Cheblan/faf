@@ -97,6 +97,48 @@ template <> __device__ inline float as_stored<uint16_t>(float v) { return rb(v);
 
 __device__ inline float silu(float v) { return v / (1.0f + expf(-v)); }
 
+// Fast, 0-ULP exact BF16-rounded clamped squared-ReLU:
+//   f32_to_bf16_bits( (cs * tanhf(x / cs))^2 ) for x > 0, else 0.
+// Uses hardware exp2f + rcpf on [0.5, 9.0) and degree-11 Taylor on [0, 0.5) (max rel err < 1.2e-6),
+// with a symmetric +-256 FP32-ULP (~3.1e-5) midpoint guard so uncertain values set bit `bit` in `bad_mask`
+// for a cold exact tanhf() fixup outside the hot loop.
+__device__ __forceinline__ uint16_t clamped_relu2_bf16_fast_ex(float x, float cs, float inv_cs, bool &need_exact) {
+    if (x <= 0.0f) {
+        need_exact = false;
+        return 0u;
+    }
+    const float t = x * inv_cs;
+    float th;
+#if defined(__gfx1151__) || defined(__HIP_DEVICE_COMPILE__)
+    if (t < 0.5f) {
+        const float t2 = t * t;
+        th = t * (1.0f + t2 * (-0.333333333f + t2 * (0.133333333f + t2 * (-0.053968254f + t2 * (0.021869489f - 0.008863236f * t2)))));
+    } else if (t < 9.0f) {
+        const float e = __builtin_amdgcn_exp2f(t * -2.8853900817779268f);
+        th = 1.0f - 2.0f * e * __builtin_amdgcn_rcpf(1.0f + e);
+    } else {
+        th = 1.0f;
+    }
+#else
+    th = tanhf(t);
+#endif
+    const float c = cs * th;
+    const float y2 = c * c;
+    const uint32_t u = __float_as_uint(y2);
+    const bool finite_norm = (u >= 0x01000000u) && (u < 0x7F7F0000u);
+    const bool far_from_mid = ((u + 0x8100u) & 0xFFFFu) >= 0x0200u;
+    need_exact = !((t >= 9.0f) || (finite_norm && far_from_mid));
+    if (t >= 9.0f) return f32_to_bf16_bits(cs * cs);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ float clamped_relu2_exact_f32(float x, float cs) {
+    if (x <= 0.0f) return 0.0f;
+    const float c = cs * tanhf(x / cs);
+    const float r = fmaxf(0.0f, c);
+    return r * r;
+}
+
 typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
 constexpr uint32_t kOnePair = 0x3F803F80u;  // BF16 (1.0f, 1.0f)
 

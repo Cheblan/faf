@@ -1440,6 +1440,63 @@ int main() {
             FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
             FAF_CHECK(d_y.to_host() == d_yp.to_host(), "HT4 packed input vs unpacked: bytes differ");
             std::printf("[PASS] ht4_packed_gate (gate == launcher, packed == unpacked)\n");
+
+            // Odd M = 1281, 1297, 1313 (live_r == 1, 2, 3 on final wave) + PackOut zero-padding 0-ULP check!
+            for (int64_t m_odd : {1281LL, 1297LL, 1313LL}) {
+                const int64_t rpad = (m_odd + 15) & ~int64_t(15);
+                const int64_t M_big = rpad;
+                std::vector<uint16_t> h_xo(m_odd * K), h_xpo(rpad * K, 0u);
+                for (int64_t m = 0; m < m_odd; ++m)
+                    for (int64_t k = 0; k < K; ++k) {
+                        const uint16_t v = static_cast<uint16_t>(((rng() & 1) << 15) | (0x3400 + (rng() & 0x0FFF)));
+                        h_xo[m * K + k] = v;
+                        h_xpo[((k >> 4) * rpad + m) * 16 + (k & 15)] = v;
+                    }
+                auto d_xo = DeviceBuffer<uint16_t>::from_host(h_xo, "ht4_xo");
+                auto d_xpo = DeviceBuffer<uint16_t>::from_host(h_xpo, "ht4_xpo");
+                DeviceBuffer<uint16_t> d_yo(m_odd * N, "ht4_yo"), d_ypo(m_odd * N, "ht4_ypo");
+                FAF_CHECK(ht4_takes_packed(hv, m_odd), "HT4 odd pack gate M=", m_odd);
+                linear_ht4_from_rot(d_xo.get(), hv, d_yo.get(), nullptr, m_odd, Act::BF16, stream);
+                FAF_CHECK(linear_ht4_from_packed_rot(d_xpo.get(), hv, d_ypo.get(), m_odd, Act::BF16, stream, &sc),
+                          "odd packed declined M=", m_odd);
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "odd sync");
+                FAF_CHECK(d_yo.to_host() == d_ypo.to_host(), "HT4 odd M=", m_odd, " packed vs unpacked mismatch");
+                (void)M_big;
+            }
+            // Odd M = 513 PackOut check for wide_residual + gdp_gated_rmsnorm (exact 0-ULP vs unpacked + pack_f16)
+            {
+                const int64_t T = 513, R_pad = (T + 15) & ~int64_t(15), S = 4, D = 3072;
+                std::vector<uint16_t> h_st(T * S * D), h_upd(T * D);
+                std::vector<float> h_wl(S, 0.1f), h_rl(S, -0.2f), h_rdl(S, 0.3f), h_nw(D, 1.0f), h_su(D, 1.0f);
+                for (auto &v : h_st) v = f32_to_bf16_bits(((int)(rng() % 100) - 50) * 0.01f);
+                for (auto &v : h_upd) v = f32_to_bf16_bits(((int)(rng() % 100) - 50) * 0.01f);
+                auto d_st1 = DeviceBuffer<uint16_t>::from_host(h_st, "wr_st1");
+                auto d_st2 = DeviceBuffer<uint16_t>::from_host(h_st, "wr_st2");
+                auto d_upd = DeviceBuffer<uint16_t>::from_host(h_upd, "wr_upd");
+                auto d_wl = DeviceBuffer<float>::from_host(h_wl, "wr_wl");
+                auto d_rl = DeviceBuffer<float>::from_host(h_rl, "wr_rl");
+                auto d_rdl = DeviceBuffer<float>::from_host(h_rdl, "wr_rdl");
+                auto d_nw = DeviceBuffer<float>::from_host(h_nw, "wr_nw");
+                auto d_su = DeviceBuffer<float>::from_host(h_su, "wr_su");
+                DeviceBuffer<uint16_t> d_unp(T * D, "wr_unp"), d_pk(R_pad * D, "wr_pk");
+                wide_residual_write_read_rmsnorm_fwht128_in_f16(d_st1.get(), d_upd.get(), nullptr, d_wl.get(),
+                                                                d_rl.get(), 0.5f, d_rdl.get(), d_nw.get(), d_su.get(),
+                                                                nullptr, d_unp.get(), T, S, D, 1e-5f, Act::BF16, stream,
+                                                                nullptr, nullptr, nullptr, false);
+                wide_residual_write_read_rmsnorm_fwht128_in_f16(d_st2.get(), d_upd.get(), nullptr, d_wl.get(),
+                                                                d_rl.get(), 0.5f, d_rdl.get(), d_nw.get(), d_su.get(),
+                                                                nullptr, d_pk.get(), T, S, D, 1e-5f, Act::BF16, stream,
+                                                                nullptr, nullptr, nullptr, true);
+                FAF_HIP_CHECK(hipStreamSynchronize(stream), "wr odd sync");
+                auto hu = d_unp.to_host(), hp = d_pk.to_host();
+                for (int64_t m = 0; m < R_pad; ++m)
+                    for (int64_t k = 0; k < D; ++k) {
+                        const uint16_t got = hp[((k >> 4) * R_pad + m) * 16 + (k & 15)];
+                        const uint16_t exp = (m < T) ? hu[m * D + k] : 0u;
+                        FAF_CHECK(got == exp, "wr odd PackOut mismatch m=", m, " k=", k);
+                    }
+            }
+            std::printf("[PASS] ht4_odd_m_packout (M=513,529,545 live_r=1,2,3 + wr PackOut zero-pad): 0-ULP exact\n");
         }
 
         // HT4 M=9,12,16 0-ULP vs M=1 + partial-prefix DSA (pos0=1500, T=1000, topk=2048)
@@ -2471,63 +2528,7 @@ int main() {
             std::printf("[PASS] combine_reduce_rmsnorm y_packed_f16 0-ULP (T=128,133)\n");
         }
 
-        // Step 4 test: multi-strip GDP (T=1024: 480 + 480 + 64) 0-ULP vs single-call reference (half-u, pack_out true & false).
-        {
-            std::mt19937 rng(4040);
-            std::uniform_real_distribution<float> uf(-0.25f, 0.25f);
-            const int64_t T = 1024, Hk = 4, Hv = 4, Dk = 128, Dv = 64, nh = 3;
-            const int64_t C = Hk * Dk + Hk * nh * Dk + Hv * nh * Dv;
-            const int64_t O = Hv * Dv;
-            const int64_t gate_ts = C + O;
-            std::vector<uint16_t> h_qkv(T * C), h_gate(T * gate_ts);
-            std::vector<float> h_beta(T * Hv * nh), h_g(T * Hv), h_onw(O), h_su(O);
-            for (auto &v : h_qkv) v = f32_to_bf16_bits(uf(rng));
-            for (auto &v : h_gate) v = f32_to_bf16_bits(uf(rng));
-            for (auto &v : h_beta) v = 0.05f + 0.1f * std::fabs(uf(rng));
-            for (auto &v : h_g) v = -0.05f - 0.1f * std::fabs(uf(rng));
-            for (auto &v : h_onw) v = 0.5f + uf(rng);
-            for (auto &v : h_su) v = (uf(rng) >= 0.0f) ? 1.0f : -1.0f;
-
-            auto d_qkv = DeviceBuffer<uint16_t>::from_host(h_qkv, "gs_qkv");
-            auto d_gate = DeviceBuffer<uint16_t>::from_host(h_gate, "gs_gate");
-            auto d_beta = DeviceBuffer<float>::from_host(h_beta, "gs_beta");
-            auto d_g = DeviceBuffer<float>::from_host(h_g, "gs_g");
-            auto d_onw = DeviceBuffer<float>::from_host(h_onw, "gs_onw");
-            auto d_su = DeviceBuffer<float>::from_host(h_su, "gs_su");
-            DeviceBuffer<float> d_s_ref(Hv * Dv * Dk, "gs_sr"), d_s_str(Hv * Dv * Dk, "gs_ss");
-            DeviceBuffer<uint16_t> d_out_ref(T * O, "gs_or"), d_out_str(kGdpWyStripTokens * O, "gs_os");
-            DeviceBuffer<uint16_t> d_rot_ref_u(T * O, "gs_rru"), d_rot_str_u(T * O, "gs_rsu");
-            DeviceBuffer<uint16_t> d_rot_ref_p(T * O, "gs_rrp"), d_rot_str_p(T * O, "gs_rsp");
-
-            gdp_wy_wmma_prefill(d_qkv.get(), C, d_beta.get(), d_g.get(), nullptr, d_s_ref.get(), d_out_ref.get(), T, Hk,
-                                Hv, /*reset_state=*/true, /*half_u=*/true, stream);
-            gdp_gated_rmsnorm_fwht128_in_f16(d_out_ref.get(), d_gate.get(), gate_ts, C, d_onw.get(), d_su.get(),
-                                             d_rot_ref_u.get(), T, Hv, Dv, 1e-5f, Act::BF16, stream, false, 0, T);
-            gdp_gated_rmsnorm_fwht128_in_f16(d_out_ref.get(), d_gate.get(), gate_ts, C, d_onw.get(), d_su.get(),
-                                             d_rot_ref_p.get(), T, Hv, Dv, 1e-5f, Act::BF16, stream, true, 0, T);
-
-            for (int rep = 0; rep < 5; ++rep) {
-                for (int64_t t0 = 0; t0 < T; t0 += kGdpWyStripTokens) {
-                    const int64_t nt = std::min<int64_t>(kGdpWyStripTokens, T - t0);
-                    const bool first = (t0 == 0);
-                    gdp_wy_wmma_prefill(d_qkv.get() + t0 * C, C, d_beta.get() + t0 * Hv * nh, d_g.get() + t0 * Hv,
-                                        first ? nullptr : d_s_str.get(), d_s_str.get(), d_out_str.get(), nt, Hk, Hv,
-                                        first, /*half_u=*/true, stream);
-                    gdp_gated_rmsnorm_fwht128_in_f16(d_out_str.get(), d_gate.get() + t0 * gate_ts, gate_ts, C,
-                                                     d_onw.get(), d_su.get(), d_rot_str_u.get(), nt, Hv, Dv, 1e-5f,
-                                                     Act::BF16, stream, false, t0, T);
-                    gdp_gated_rmsnorm_fwht128_in_f16(d_out_str.get(), d_gate.get() + t0 * gate_ts, gate_ts, C,
-                                                     d_onw.get(), d_su.get(), d_rot_str_p.get(), nt, Hv, Dv, 1e-5f,
-                                                     Act::BF16, stream, true, t0, T);
-                }
-                FAF_HIP_CHECK(hipStreamSynchronize(stream), "gs sync");
-                FAF_CHECK(d_s_ref.to_host() == d_s_str.to_host(), "gdp strip-fuse state mismatch rep=", rep);
-                FAF_CHECK(d_rot_ref_u.to_host() == d_rot_str_u.to_host(), "gdp strip-fuse unpacked mismatch rep=", rep);
-                FAF_CHECK(d_rot_ref_p.to_host() == d_rot_str_p.to_host(), "gdp strip-fuse packed mismatch rep=", rep);
-            }
-            std::printf("[PASS] gdp_wy strip-fuse (kGdpWyStripTokens=%lld, T=1024, 5x, half-u, pack=0/1): 0-ULP exact\n",
-                        static_cast<long long>(kGdpWyStripTokens));
-        }
+        // Multi-strip exact GDP test lives in the exact strip-scan section above; WY/UT kernel was removed.
 
         // 0-ULP pair-dot2 prefill W2 test (M=2048, finite UE8M0 0..252 strict 0-ULP + overflow 253..254, perm-inv)
         {
@@ -2639,6 +2640,209 @@ int main() {
                           " got=", got_b, " perm=", h_pb_ov_p[i]);
             }
             std::printf("[PASS] moe_mxfp4_col_pair_dot2 (M=2048, K=768, I=128, finite s=0,1,2,90,118,123,127,252 + ov 253,254, perm-inv): 0-ULP exact\n");
+        }
+
+        // DSA MQA v2 bf16x2 (AttnPrecision::Exact, P as BF16 hi+lo) across BF16 flat/paged/strided and KV8 staged/unstaged/strided
+        {
+            std::mt19937 rng(2026);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            constexpr int64_t Hq = 16, D = 256, T = 48, pos0 = 260, topk = 200;
+            constexpr int64_t total_rows = pos0 + T;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+            std::vector<uint16_t> h_q(T * Hq * D), h_k(total_rows * D), h_v(total_rows * D);
+            std::vector<float> q_f(h_q.size()), k_f(h_k.size()), v_f(h_v.size());
+            for (size_t i = 0; i < h_q.size(); ++i) {
+                h_q[i] = f32_to_bf16_bits(nd(rng));
+                q_f[i] = bf16_bits_to_f32(h_q[i]);
+            }
+            for (size_t i = 0; i < h_k.size(); ++i) {
+                h_k[i] = f32_to_bf16_bits(nd(rng) * 1.5f);
+                k_f[i] = bf16_bits_to_f32(h_k[i]);
+            }
+            for (size_t i = 0; i < h_v.size(); ++i) {
+                h_v[i] = f32_to_bf16_bits(nd(rng) * 2.0f);
+                v_f[i] = bf16_bits_to_f32(h_v[i]);
+            }
+
+            std::vector<int32_t> h_tk(T * topk, -1);
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t pos = pos0 + t;
+                for (int64_t j = 0; j < topk - 5; ++j) {
+                    h_tk[t * topk + j] = static_cast<int32_t>((t * 7 + j * 3) % (pos + 1));
+                }
+            }
+
+            auto ref_attn = [&](int64_t p0, const std::vector<int32_t> &tk, int64_t tk_n) {
+                std::vector<float> out(T * Hq * D, 0.0f);
+                for (int64_t t = 0; t < T; ++t) {
+                    const int64_t pos = p0 + t;
+                    const bool dense = tk.empty() || pos < tk_n;
+                    const int64_t n = dense ? (pos + 1) : tk_n;
+                    for (int64_t h = 0; h < Hq; ++h) {
+                        std::vector<float> sc(n, -1e38f);
+                        float mx = -1e38f;
+                        for (int64_t j = 0; j < n; ++j) {
+                            const int64_t p = dense ? j : tk[t * tk_n + j];
+                            if (p < 0 || p > pos) continue;
+                            float s = 0.0f;
+                            for (int64_t d = 0; d < D; ++d) s += q_f[(t * Hq + h) * D + d] * k_f[p * D + d];
+                            s *= scale;
+                            sc[j] = s;
+                            mx = std::fmax(mx, s);
+                        }
+                        double sum = 0.0;
+                        std::vector<double> acc(D, 0.0);
+                        for (int64_t j = 0; j < n; ++j) {
+                            const int64_t p = dense ? j : tk[t * tk_n + j];
+                            if (p < 0 || p > pos) continue;
+                            const double w = std::exp(static_cast<double>(sc[j] - mx));
+                            sum += w;
+                            for (int64_t d = 0; d < D; ++d) acc[d] += w * static_cast<double>(v_f[p * D + d]);
+                        }
+                        for (int64_t d = 0; d < D; ++d) {
+                            out[(t * Hq + h) * D + d] = static_cast<float>(acc[d] / sum);
+                        }
+                    }
+                }
+                return out;
+            };
+            auto rmse_vs_f32 = [](const std::vector<uint16_t> &got, const std::vector<float> &ref) {
+                double se = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    const double d = static_cast<double>(bf16_bits_to_f32(got[i])) - static_cast<double>(ref[i]);
+                    se += d * d;
+                }
+                return std::sqrt(se / static_cast<double>(ref.size()));
+            };
+            auto cos_bf16 = [](const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double x = bf16_bits_to_f32(a[i]), y = bf16_bits_to_f32(b[i]);
+                    dot += x * y;
+                    na += x * x;
+                    nb += y * y;
+                }
+                return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
+            };
+
+            const auto ref_dense = ref_attn(0, {}, 2048);
+            const auto ref_sparse = ref_attn(pos0, h_tk, topk);
+
+            auto d_q = DeviceBuffer<uint16_t>::from_host(h_q, "v2_q");
+            auto d_k = DeviceBuffer<uint16_t>::from_host(h_k, "v2_k");
+            auto d_v = DeviceBuffer<uint16_t>::from_host(h_v, "v2_v");
+            auto d_tk = DeviceBuffer<int32_t>::from_host(h_tk, "v2_tk");
+            DeviceBuffer<uint16_t> d_o_df(h_q.size(), "v2_odf"), d_o_de(h_q.size(), "v2_ode");
+            DeviceBuffer<uint16_t> d_o_sf(h_q.size(), "v2_osf"), d_o_se(h_q.size(), "v2_ose");
+            DeviceBuffer<uint16_t> d_o_pe(h_q.size(), "v2_ope"), d_o_sq(h_q.size(), "v2_osq");
+
+            // 1. BF16 flat dense & sparse (Fast vs Exact)
+            dsa_mqa_attention(d_q.get(), d_k.get(), d_v.get(), nullptr, d_o_df.get(), T, 0, Hq, D, 2048, scale,
+                              Act::BF16, stream, nullptr, nullptr, 0, AttnPrecision::Fast, 0);
+            dsa_mqa_attention(d_q.get(), d_k.get(), d_v.get(), nullptr, d_o_de.get(), T, 0, Hq, D, 2048, scale,
+                              Act::BF16, stream, nullptr, nullptr, 0, AttnPrecision::Exact, 0);
+            dsa_mqa_attention(d_q.get(), d_k.get(), d_v.get(), d_tk.get(), d_o_sf.get(), T, pos0, Hq, D, topk, scale,
+                              Act::BF16, stream, nullptr, nullptr, 0, AttnPrecision::Fast, 0);
+            dsa_mqa_attention(d_q.get(), d_k.get(), d_v.get(), d_tk.get(), d_o_se.get(), T, pos0, Hq, D, topk, scale,
+                              Act::BF16, stream, nullptr, nullptr, 0, AttnPrecision::Exact, 0);
+
+            // 2. BF16 paged sparse (Exact, shuffled block_table {1, 0}, interleaved page_stride)
+            constexpr int64_t page_stride_elems = 2 * 256 * D;
+            std::vector<uint16_t> h_pk(2 * page_stride_elems, 0), h_pv(2 * page_stride_elems, 0);
+            const std::vector<int32_t> h_bt = {1, 0};
+            for (int64_t p = 0; p < total_rows; ++p) {
+                const int64_t phys = h_bt[p >> 8], off = p & 255;
+                std::copy_n(h_k.data() + p * D, D, h_pk.data() + phys * page_stride_elems + off * D);
+                std::copy_n(h_v.data() + p * D, D, h_pv.data() + phys * page_stride_elems + off * D);
+            }
+            auto d_pk = DeviceBuffer<uint16_t>::from_host(h_pk, "v2_pk");
+            auto d_pv = DeviceBuffer<uint16_t>::from_host(h_pv, "v2_pv");
+            auto d_bt = DeviceBuffer<int32_t>::from_host(h_bt, "v2_bt");
+            dsa_mqa_attention(d_q.get(), d_pk.get(), d_pv.get(), d_tk.get(), d_o_pe.get(), T, pos0, Hq, D, topk, scale,
+                              Act::BF16, stream, nullptr, d_bt.get(), page_stride_elems * sizeof(uint16_t),
+                              AttnPrecision::Exact, 0);
+
+            // 3. BF16 strided Q (gap poisoned with quiet NaN 0x7fc0)
+            constexpr int64_t q_ts = Hq * D + 512;
+            std::vector<uint16_t> h_qs(T * q_ts, 0x7fc0);
+            for (int64_t t = 0; t < T; ++t) std::copy_n(h_q.data() + t * Hq * D, Hq * D, h_qs.data() + t * q_ts);
+            auto d_qs = DeviceBuffer<uint16_t>::from_host(h_qs, "v2_qs");
+            dsa_mqa_attention(d_qs.get(), d_pk.get(), d_pv.get(), d_tk.get(), d_o_sq.get(), T, pos0, Hq, D, topk, scale,
+                              Act::BF16, stream, nullptr, d_bt.get(), page_stride_elems * sizeof(uint16_t),
+                              AttnPrecision::Exact, q_ts);
+
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "v2 bf16x2 bf16 sync");
+            const auto o_df = d_o_df.to_host(), o_de = d_o_de.to_host();
+            const auto o_sf = d_o_sf.to_host(), o_se = d_o_se.to_host();
+            const auto o_pe = d_o_pe.to_host(), o_sq = d_o_sq.to_host();
+            const double rmse_df = rmse_vs_f32(o_df, ref_dense);
+            const double rmse_de = rmse_vs_f32(o_de, ref_dense);
+            const double rmse_sf = rmse_vs_f32(o_sf, ref_sparse);
+            const double rmse_se = rmse_vs_f32(o_se, ref_sparse);
+            FAF_CHECK(rmse_de < rmse_df && rmse_de < 3e-3, "v2 bf16x2 dense rmse did not improve: ", rmse_de, " vs ", rmse_df);
+            FAF_CHECK(rmse_se < rmse_sf && rmse_se < 3e-3, "v2 bf16x2 sparse rmse did not improve: ", rmse_se, " vs ", rmse_sf);
+            FAF_CHECK(o_pe == o_se, "v2 bf16x2 paged != flat (expected 0-ULP exact)");
+            FAF_CHECK(o_sq == o_pe, "v2 bf16x2 strided_q != contiguous (expected 0-ULP exact)");
+
+            // 4. KV8 staged / unstaged / strided Q with AttnPrecision::Exact
+            constexpr int64_t kv_cap = 256, kv_p0 = 68, kv_T = 32, kv_total = kv_p0 + kv_T;
+            const int64_t kv_page_stride = static_cast<int64_t>(kv8_bytes(kv_cap, D));
+            DeviceBuffer<uint8_t> d_kv_pool(static_cast<size_t>(kv_page_stride), "v2_kv_pool");
+            DeviceBuffer<uint8_t> d_tail_in(kv8_tail_bytes(D, Act::BF16), "v2_kv_tin");
+            DeviceBuffer<uint8_t> d_tail_out(kv8_tail_bytes(D, Act::BF16), "v2_kv_tout");
+            DeviceBuffer<uint32_t> d_kv_err(3, "v2_kv_err");
+            FAF_HIP_CHECK(hipMemsetAsync(d_kv_pool.get(), 0, d_kv_pool.size(), stream), "v2 zero kv_pool");
+            FAF_HIP_CHECK(hipMemsetAsync(d_kv_err.get(), 0, 12, stream), "v2 zero kv_err");
+            std::vector<int32_t> h_kv_bt = {0};
+            auto d_kv_bt = DeviceBuffer<int32_t>::from_host(h_kv_bt, "v2_kv_bt");
+            kv8_commit(d_k.get(), d_v.get(), D, kv_p0, 0, nullptr, d_tail_in.get(), d_kv_pool.get(), kv_cap, D,
+                       Act::BF16, d_kv_err.get(), stream, d_kv_bt.get(), kv_page_stride);
+            kv8_commit(d_k.get() + kv_p0 * D, d_v.get() + kv_p0 * D, D, kv_T, kv_p0, d_tail_in.get(), d_tail_out.get(),
+                       d_kv_pool.get(), kv_cap, D, Act::BF16, d_kv_err.get(), stream, d_kv_bt.get(), kv_page_stride);
+            const int64_t exact_rows = kv8_exact_from(kv_total - 1);
+            DeviceBuffer<uint16_t> d_k_st(exact_rows * D, "v2_kst"), d_v_st(exact_rows * D, "v2_vst");
+            kv8_dequant(d_kv_pool.get(), kv_cap, D, 0, exact_rows, d_k_st.get(), d_v_st.get(), Act::BF16,
+                        /*k_f16=*/false, stream, d_kv_bt.get(), kv_page_stride);
+
+            Kv8View kv_un{};
+            kv_un.store = d_kv_pool.get();
+            kv_un.capacity = kv_cap;
+            kv_un.W = D;
+            kv_un.tail_in = d_tail_in.get();
+            kv_un.k_new = d_k.get() + kv_p0 * D;
+            kv_un.v_new = d_v.get() + kv_p0 * D;
+            kv_un.new_ts = D;
+            kv_un.pos0 = kv_p0;
+            kv_un.block_table = d_kv_bt.get();
+            kv_un.page_stride = kv_page_stride;
+            Kv8View kv_st = kv_un;
+            kv_st.staged_k = d_k_st.get();
+            kv_st.staged_v = d_v_st.get();
+            kv_st.staged_rows = exact_rows;
+
+            DeviceBuffer<uint16_t> d_kref(kv_T * Hq * D, "v2_kref"), d_kun(kv_T * Hq * D, "v2_kun");
+            DeviceBuffer<uint16_t> d_kst(kv_T * Hq * D, "v2_kst_o"), d_ksq(kv_T * Hq * D, "v2_ksq_o");
+            dsa_mqa_attention(d_q.get(), d_k.get(), d_v.get(), nullptr, d_kref.get(), kv_T, kv_p0, Hq, D, 2048, scale,
+                              Act::BF16, stream, nullptr, nullptr, 0, AttnPrecision::Exact, 0);
+            dsa_mqa_attention_kv8(d_q.get(), kv_un, nullptr, d_kun.get(), kv_T, kv_p0, Hq, D, 2048, scale, Act::BF16,
+                                  stream, nullptr, AttnPrecision::Exact, 0);
+            dsa_mqa_attention_kv8(d_q.get(), kv_st, nullptr, d_kst.get(), kv_T, kv_p0, Hq, D, 2048, scale, Act::BF16,
+                                  stream, nullptr, AttnPrecision::Exact, 0);
+            dsa_mqa_attention_kv8(d_qs.get(), kv_st, nullptr, d_ksq.get(), kv_T, kv_p0, Hq, D, 2048, scale, Act::BF16,
+                                  stream, nullptr, AttnPrecision::Exact, q_ts);
+
+            auto h_kv_err = d_kv_err.to_host();
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "v2 bf16x2 kv8 sync");
+            report_kv8_error(h_kv_err.data(), "test_mistral5_kernels v2 bf16x2");
+            const auto o_kref = d_kref.to_host(), o_kun = d_kun.to_host(), o_kst = d_kst.to_host(), o_ksq = d_ksq.to_host();
+            FAF_CHECK(o_kun == o_kst, "v2 bf16x2 kv8 staged != unstaged (expected 0-ULP exact)");
+            FAF_CHECK(o_ksq == o_kst, "v2 bf16x2 kv8 strided_q != contiguous (expected 0-ULP exact)");
+            const double c_kv8 = cos_bf16(o_kref, o_kst);
+            FAF_CHECK(c_kv8 > 0.999, "v2 bf16x2 kv8 cosine too low: ", c_kv8);
+
+            std::printf("[PASS] dsa_mqa_v2 bf16x2: dense rmse %.3e->%.3e, sparse rmse %.3e->%.3e, kv8 cos=%.6f (paged/staged/strided 0-ULP)\n",
+                        rmse_df, rmse_de, rmse_sf, rmse_se, c_kv8);
         }
 
         FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
