@@ -7,7 +7,7 @@ priority: "optional"
 maintainer: "Cheblan <lminener@gmail.com>"
 description: "Production LLM inference engine for AMD Strix Halo (gfx1151) unified memory"
 homepage: "https://github.com/Cheblan/faf"
-license: "MIT"
+license: "AGPL-3.0"
 
 contents:
   # Engine, supervisor, ACL helper, and tools

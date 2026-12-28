@@ -7,7 +7,7 @@ priority: "optional"
 maintainer: "Cheblan <lminener@gmail.com>"
 description: "Web UI control panel for FAF inference engine"
 homepage: "https://github.com/Cheblan/faf"
-license: "MIT"
+license: "AGPL-3.0"
 
 depends:
   - faf
