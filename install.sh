@@ -12,7 +12,7 @@ Usage: bash install.sh [options]
   --webui              Include the browser control panel
   --no-webui           Install only the engine
   --model ID           Download a model bundle (default none)
-                       qwen4-35b-a3b | qwen3.8-flash-next | mistral5-nano
+                       thinkingcap-qwen4-35b-a3b | thinkingcap-qwen3.8-flash-next | mistral5-nano
   --repo OWNER/REPO    Download any public Hugging Face .faf repository
   --weights FILE.faf   Select a specific .faf weights file inside the repo
   --download-only      Verify or resume --model/--repo on an existing install.
@@ -25,7 +25,7 @@ HELP
 
 # Built-in Hugging Face repository mappings (no hardcoded SHA-256 pins).
 # File revisions, sizes and LFS SHA-256 digests are resolved live from the HF API.
-ids=(qwen4-35b-a3b qwen3.8-flash-next mistral5-nano)
+ids=(thinkingcap-qwen4-35b-a3b thinkingcap-qwen3.8-flash-next mistral5-nano)
 hf_api_base=${FAF_HF_API_BASE:-https://huggingface.co}
 hf_dl_base=${FAF_HF_DOWNLOAD_BASE:-https://huggingface.co}
 hf_resolved=0
@@ -33,16 +33,16 @@ hf_dry_skip=0
 
 bundle_meta() {
     case "$1" in
-        qwen4-35b-a3b)
+        thinkingcap-qwen4-35b-a3b)
             repo=Cheblan/ThinkingCap-Qwen4-35B-A3B-faf
-            dir=Qwen4-35B-A3B-faf
+            dir=ThinkingCap-Qwen4-35B-A3B-faf
             local w=${2:-weights_speedy.faf}
             case "$w" in
                 weights.faf|weights_speedy.faf|weights_near_native.faf) ;;
                 *) die "unsupported Qwen4 weights $w" ;;
             esac
             wanted_files="tokenizer.json config.json preprocessor_config.json vision.faf ngram.table $w" ;;
-        qwen3.8-flash-next)
+        thinkingcap-qwen3.8-flash-next)
             repo=Cheblan/ThinkingCap-Qwen3.8-Flash-Next-faf
             dir=Thinking-Cap-Qwen-3.8-FN-faf
             wanted_files="tokenizer.json config.json preprocessor_config.json vision.faf ngram.table ${2:-weights.faf}" ;;
@@ -145,10 +145,10 @@ mount_config() {
 # paths, never a download URL or a destination supplied by a profile.
 qwen4_profile() {
     "$@" /bin/bash -seu <<'QWEN4'
-profile=/var/lib/faf/profiles/qwen4-35b-a3b.conf
+profile=/var/lib/faf/profiles/thinkingcap-qwen4-35b-a3b.conf
 if [[ ! -e $profile && ! -L $profile ]]; then
     [[ ! -d /var/lib/faf || -x ${profile%/*} ]] || exit 1
-    profile=/etc/faf/faf-server.qwen4-35b-a3b.conf
+    profile=/etc/faf/faf-server.thinkingcap-qwen4-35b-a3b.conf
 fi
 [[ -f $profile && ! -L $profile && -r $profile ]] || exit 1
 awk '
@@ -158,9 +158,9 @@ awk '
         path = $0
     }
     END {
-        if (path == "/models/Qwen4-35B-A3B-faf/weights.faf") print "weights.faf"
-        else if (path == "/models/Qwen4-35B-A3B-faf/weights_speedy.faf") print "weights_speedy.faf"
-        else if (path == "/models/Qwen4-35B-A3B-faf/weights_near_native.faf") print "weights_near_native.faf"
+        if (path == "/models/ThinkingCap-Qwen4-35B-A3B-faf/weights.faf") print "weights.faf"
+        else if (path == "/models/ThinkingCap-Qwen4-35B-A3B-faf/weights_speedy.faf") print "weights_speedy.faf"
+        else if (path == "/models/ThinkingCap-Qwen4-35B-A3B-faf/weights_near_native.faf") print "weights_near_native.faf"
         else exit 1
     }
 ' "$profile"
@@ -170,7 +170,7 @@ QWEN4
 confirm_qwen4() {
     local actual
     actual=$(qwen4_profile root runuser -u faf-webui -g faf --) ||
-        die "check the Qwen4 profile. Expected weights.faf, weights_speedy.faf or weights_near_native.faf under /models/Qwen4-35B-A3B-faf"
+        die "check the Qwen4 profile. Expected weights.faf, weights_speedy.faf or weights_near_native.faf under /models/ThinkingCap-Qwen4-35B-A3B-faf"
     if [[ $actual != "$qwen4_file" ]]; then
         qwen4_file=$actual
         echo "The installed profile uses $qwen4_file. Checking disk space again."
@@ -187,7 +187,7 @@ plan_model() {
         die "missing model directory $target. Check the mount or run the full installer first"
     fi
     [[ ! -L $target && ( ! -e $target || -d $target ) ]] || die "expected a directory at $target"
-    if [[ $model == qwen4-35b-a3b && -z $qwen4_file ]]; then
+    if [[ $model == thinkingcap-qwen4-35b-a3b && -z $qwen4_file ]]; then
         if ! qwen4_file=$(qwen4_profile); then
             qwen4_file=weights_speedy.faf
             if [[ $version == 2.1.[01] || $version == 2.[23].0 ]]; then
@@ -261,7 +261,12 @@ while (($#)); do
             case "$1" in
                 --version) version=$2 ;;
                 --models-dir) models=$2 ;;
-                --model) model=$2 ;;
+                --model)
+                    case "$2" in
+                        qwen4-35b-a3b) model=thinkingcap-qwen4-35b-a3b ;;
+                        qwen3.8-flash-next) model=thinkingcap-qwen3.8-flash-next ;;
+                        *) model=$2 ;;
+                    esac ;;
                 --repo) custom_repo=$2; model=custom ;;
                 --weights) custom_weights=$2 ;;
             esac
@@ -309,11 +314,11 @@ if (( !yes && !dry && !download_only )); then
         esac
     fi
     if [[ -z $model ]]; then
-        printf '\n  1  Qwen4 35B A3B         44–57 GiB (depends on profile)\n  2  Qwen 3.8 Flash Next  114.7 GiB\n  3  Mistral 5 Nano HT4    53.5 GiB\n'
+        printf '\n  1  ThinkingCap Qwen4 35B A3B (recommended)        44–57 GiB (depends on profile)\n  2  ThinkingCap Qwen 3.8 Flash Next (recommended)  114.7 GiB\n  3  Mistral 5 Nano HT4                             53.5 GiB\n'
         ask 'Download weights, tokenizer and sidecars now? [1/2/3, Enter to skip]'
         case "$answer" in
-            1) model=qwen4-35b-a3b ;;
-            2) model=qwen3.8-flash-next ;;
+            1) model=thinkingcap-qwen4-35b-a3b ;;
+            2) model=thinkingcap-qwen3.8-flash-next ;;
             3) model=mistral5-nano ;;
             '') model=none ;;
             *) die "expected 1, 2, 3 or Enter" ;;
@@ -424,7 +429,7 @@ esac
 # Seed before filesystem setup. An ACL failure must not turn a fresh install
 # into a manual fallback import on retry.
 # Never create or replace files as root inside the service-writable state tree.
-if [[ $active == none ]]; then active=qwen3.8-flash-next; fi
+if [[ $active == none ]]; then active=thinkingcap-qwen3.8-flash-next; fi
 root runuser -u faf-webui -g faf -- bash -seu -- "$active" "$upgrade" "$webui" <<'PROFILES'
 cd /var/lib/faf/profiles
 umask 027
@@ -480,7 +485,7 @@ for id in "${ids[@]}" prompt-cache; do
 done
 fi
 
-if [[ $model == qwen4-35b-a3b ]]; then confirm_qwen4; fi
+if [[ $model == thinkingcap-qwen4-35b-a3b ]]; then confirm_qwen4; fi
 
 # Package managers cannot check all of the release binary's ROCm and libc
 # requirements. Query the loader as the engine user without launching faf.
@@ -653,7 +658,7 @@ else
     echo "Installed faf $version. Services see $models at /models."
 fi
 if [[ $model == none ]]; then
-    echo "No model downloaded. To add Qwen4, rerun with --version $version --model qwen4-35b-a3b."
+    echo "No model downloaded. To add ThinkingCap Qwen4, rerun with --version $version --model thinkingcap-qwen4-35b-a3b."
     if [[ $webui == yes ]]; then echo 'In Web UI builds with downloads, open Models > Download weights.'; fi
     if [[ $selected != yes ]]; then echo 'Check the active profile before starting the supervisor.'; fi
     echo "$guide#add-a-model-later"

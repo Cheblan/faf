@@ -54,13 +54,13 @@ contents:
     type: config|noreplace
     file_info:
       mode: 0644
-  - src: deploy/faf-server.qwen3.8-flash-next.conf
-    dst: /etc/faf/faf-server.qwen3.8-flash-next.conf
+  - src: deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf
+    dst: /etc/faf/faf-server.thinkingcap-qwen3.8-flash-next.conf
     type: config|noreplace
     file_info:
       mode: 0644
-  - src: deploy/faf-server.qwen4-35b-a3b.conf
-    dst: /etc/faf/faf-server.qwen4-35b-a3b.conf
+  - src: deploy/faf-server.thinkingcap-qwen4-35b-a3b.conf
+    dst: /etc/faf/faf-server.thinkingcap-qwen4-35b-a3b.conf
     type: config|noreplace
     file_info:
       mode: 0644

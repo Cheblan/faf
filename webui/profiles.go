@@ -28,8 +28,8 @@ var (
 	keyRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
 	fileKeys = []string{"weights", "ngram", "tokenizer"}
 	seeds    = map[string]string{
-		"faf-server.qwen3.8-flash-next.conf": "qwen3.8-flash-next.conf",
-		"faf-server.qwen4-35b-a3b.conf":      "qwen4-35b-a3b.conf",
+		"faf-server.thinkingcap-qwen3.8-flash-next.conf": "thinkingcap-qwen3.8-flash-next.conf",
+		"faf-server.thinkingcap-qwen4-35b-a3b.conf":      "thinkingcap-qwen4-35b-a3b.conf",
 		"faf-server.mistral5-nano.conf":      "mistral5-nano.conf",
 	}
 )
