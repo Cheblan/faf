@@ -549,7 +549,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     bool all_w2_col_major = true;
     for (int64_t bi = 0; bi < dm.n_blocks; ++bi) {
         if (dm.blocks[static_cast<size_t>(bi)].ffn != 'E') continue;
-        if (model_.block(bi).experts_w2.layout != WeightLayout::ColMajor) {
+        const auto &blk = model_.block(bi);
+        if (blk.experts_is_ht3 || blk.experts_w2.layout != WeightLayout::ColMajor) {
             all_w2_col_major = false;
             break;
         }
@@ -2530,6 +2531,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                             i += run;
                         }
                     }
+                    const void *mtp_h_in = mtp_h_batch_.get();
                     if (pos0 > 0 && off == 0) {
                         FAF_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get(), st.last_h.get(),
                                                        static_cast<size_t>(dm.d) * elem_bytes_,
@@ -2543,13 +2545,9 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                         }
                     } else {
                         const int64_t h_start = (pos0 == 0) ? off : (off - 1);
-                        FAF_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get(),
-                                                       x_buf_.get() + static_cast<size_t>(h_start * dm.d) * elem_bytes_,
-                                                       static_cast<size_t>(cn * dm.d) * elem_bytes_,
-                                                       hipMemcpyDeviceToDevice, stream_),
-                                        "mtp catchup h_post");
+                        mtp_h_in = x_buf_.get() + static_cast<size_t>(h_start * dm.d) * elem_bytes_;
                     }
-                    rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_h_batch_.get(), mtp.mtp_norm_h,
+                    rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_h_in, mtp.mtp_norm_h,
                                         mtp_cat_batch_.get(), cn, dm.d, dm.norm_eps, act, stream_);
                     run_linear(mtp_cat_batch_.get(), mtp.mtp_linear, mtp_h_batch_.get(), cn, act);
                     rmsnorm_standard(mtp_h_batch_.get(), mtp.block.attn_norm, mtp_h_batch_.get(), cn, dm.d, dm.norm_eps,

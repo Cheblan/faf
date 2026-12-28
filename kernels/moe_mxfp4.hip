@@ -743,7 +743,7 @@ __device__ __forceinline__ uint16_t bf16_bits_to_f16_rtz(uint16_t b) {
     return static_cast<uint16_t>(pair & 0xFFFFu);
 }
 
-template <typename T, bool Decode = false, typename PartialT = float>
+template <typename T, bool Decode = false, typename PartialT = float, bool FastPrefill = false>
 __launch_bounds__(256) __global__
 void mxfp4_combine_reduce_rmsnorm_kernel(const PartialT *__restrict__ partial, const int32_t *__restrict__ ids,
                                          const float *__restrict__ coef, int64_t E, int64_t M, int64_t A,
@@ -761,8 +761,8 @@ void mxfp4_combine_reduce_rmsnorm_kernel(const PartialT *__restrict__ partial, c
     float vals[kMaxPerThread];
     float ss = 0.0f;
     int k = 0;
-    if constexpr (Decode) {
-        // The 768-wide decode row has exactly three elements per lane. Visit each
+    if constexpr (Decode || FastPrefill) {
+        // The 768-wide row has exactly three elements per lane. Visit each
         // route once, preserving both the expert order and the sum of squares.
         float acc[3] = {};
         for (int64_t a = 0; a < 10; ++a) {
@@ -771,7 +771,17 @@ void mxfp4_combine_reduce_rmsnorm_kernel(const PartialT *__restrict__ partial, c
             const float c = coef[ma];
             if (eid >= 0 && eid < E && c != 0.0f) {
 #pragma unroll
-                for (int j = 0; j < 3; ++j) acc[j] += c * load_partial_f32(partial, ma * 768 + tid + 256 * j);
+                for (int j = 0; j < 3; ++j) {
+                    const int64_t idx = ma * 768 + tid + 256 * j;
+                    const float pv = FastPrefill
+                                         ? ((sizeof(PartialT) == 2)
+                                                ? bf16_bits_to_f32(__builtin_nontemporal_load(
+                                                      reinterpret_cast<const uint16_t *>(partial) + idx))
+                                                : __builtin_nontemporal_load(
+                                                      reinterpret_cast<const float *>(partial) + idx))
+                                         : load_partial_f32(partial, idx);
+                    acc[j] += c * pv;
+                }
             }
         }
 #pragma unroll
@@ -843,7 +853,15 @@ inline void launch_mxfp4_combine_reduce_t(const PartialT *partial, const int32_t
             }
         }
         const int64_t r_pad = (M + 15) & ~int64_t(15);
-        hipLaunchKernelGGL((mxfp4_combine_reduce_rmsnorm_kernel<T, false, PartialT>), dim3(static_cast<unsigned>(M)),
+        if constexpr (sizeof(T) == 2) {
+            if (A == 10 && K_out == 768 && M >= 512) {
+                hipLaunchKernelGGL((mxfp4_combine_reduce_rmsnorm_kernel<T, false, PartialT, true>),
+                                   dim3(static_cast<unsigned>(M)), dim3(256), 0, stream, partial, ids, coef, E, M,
+                                   A, K_out, norm_w, norm_eps, y, y_packed_f16, r_pad);
+                return;
+            }
+        }
+        hipLaunchKernelGGL((mxfp4_combine_reduce_rmsnorm_kernel<T, false, PartialT, false>), dim3(static_cast<unsigned>(M)),
                            dim3(256), 0, stream, partial, ids, coef, E, M, A, K_out, norm_w, norm_eps, y,
                            y_packed_f16, r_pad);
     } else {

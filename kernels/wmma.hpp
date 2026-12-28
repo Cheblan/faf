@@ -96,74 +96,87 @@ __device__ inline void wmma_f16_4x4_packed_kloop_3bank(const uint16_t *ap, const
     if (K16 <= 0) return;
     const uint64_t ap64 = reinterpret_cast<uint64_t>(ap);
     const uint64_t bp64 = reinterpret_cast<uint64_t>(bp);
-    // Pinned register banks (mod 4) packed strictly under 192 VGPRs (8 waves/SIMD = 2 WG/CU on gfx1151):
-    //   C  = v[8..135]   (bank 0, 128 VGPRs)
-    //   B  = v[137..168] (bank 1,  32 VGPRs)
-    //   A0 = v[170..177] (bank 2,   8 VGPRs, ping-pong)
-    //   A1 = v[178..185] (bank 2,   8 VGPRs, ping-pong)
-    //   ptrs = v[186..189], loop counter/steps = s[40..44].
+    // Pinned register banks (mod 4) packed strictly under 192 VGPRs (8 WG/WGP = 8 waves/SIMD on gfx1151):
+    //   C  = v[4..131]   (bank 0, 128 VGPRs)
+    //   B  = v[133..164] (bank 1,  32 VGPRs)
+    //   A0 = v[166..173] (bank 2,   8 VGPRs, ping-pong)
+    //   A1 = v[174..181] (bank 2,   8 VGPRs, ping-pong)
+    //   ptrs = v[182..185], loop counter/steps = s[40..45].
+    // Leaving v[0..3] and v[186..191] free lets linear_wmma_half_4x4_kernel stay <= 192 VGPRs (8 WG/WGP vs 7).
     // VMEM loads are software-pipelined in strict FIFO order using partial s_waitcnt vmcnt(2).
     // Copy inputs into pinned ptr/scalar regs BEFORE zeroing C, and mark C outputs earlyclobber (=&)
-    // so the compiler cannot alias inputs inside v[8..135].
+    // so the compiler cannot alias inputs inside v[4..131].
     asm volatile(
-        "v_mov_b32 v186, %16\n"
-        "v_mov_b32 v187, %17\n"
-        "v_mov_b32 v188, %18\n"
-        "v_mov_b32 v189, %19\n"
+        "v_mov_b32 v182, %16\n"
+        "v_mov_b32 v183, %17\n"
+        "v_mov_b32 v184, %18\n"
+        "v_mov_b32 v185, %19\n"
         "s_mov_b32 s40, %20\n"
         "s_mov_b32 s41, %21\n"
         "s_mov_b32 s42, %22\n"
         "s_mov_b32 s43, %23\n"
         "s_mov_b32 s44, %24\n"
         "s_mov_b32 s45, %25\n"
-        FAF_WMMA_Z32(8 + 0)
-        FAF_WMMA_Z32(8 + 32)
-        FAF_WMMA_Z32(8 + 64)
-        FAF_WMMA_Z32(8 + 96)
+        FAF_WMMA_Z32(4 + 0)
+        FAF_WMMA_Z32(4 + 32)
+        FAF_WMMA_Z32(4 + 64)
+        FAF_WMMA_Z32(4 + 96)
         // Prologue: issue k=0 A0 (2) and B (8) -> 10 loads in flight.
-        "global_load_b128 v[170:173], v[186:187], off offset:0\n"
-        "global_load_b128 v[174:177], v[186:187], off offset:16\n"
-        "global_load_b128 v[137:140], v[188:189], off offset:0\n"
-        "global_load_b128 v[141:144], v[188:189], off offset:16\n"
-        "global_load_b128 v[145:148], v[188:189], off offset:512\n"
-        "global_load_b128 v[149:152], v[188:189], off offset:528\n"
-        "global_load_b128 v[153:156], v[188:189], off offset:1024\n"
-        "global_load_b128 v[157:160], v[188:189], off offset:1040\n"
-        "global_load_b128 v[161:164], v[188:189], off offset:1536\n"
-        "global_load_b128 v[165:168], v[188:189], off offset:1552\n"
+        "global_load_b128 v[166:169], v[182:183], off offset:0\n"
+        "global_load_b128 v[170:173], v[182:183], off offset:16\n"
+        "global_load_b128 v[133:136], v[184:185], off offset:0\n"
+        "global_load_b128 v[137:140], v[184:185], off offset:16\n"
+        "global_load_b128 v[141:144], v[184:185], off offset:512\n"
+        "global_load_b128 v[145:148], v[184:185], off offset:528\n"
+        "global_load_b128 v[149:152], v[184:185], off offset:1024\n"
+        "global_load_b128 v[153:156], v[184:185], off offset:1040\n"
+        "global_load_b128 v[157:160], v[184:185], off offset:1536\n"
+        "global_load_b128 v[161:164], v[184:185], off offset:1552\n"
+        // VMEM loads are software-pipelined in strict FIFO order:
+        // B_next[0..3] are issued inside r=3 right after each column is consumed,
+        // giving 96-128 WMMA cycles of latency hiding before r=0 waits with vmcnt(8/6/4/2).
         "s_addk_i32 s44, -1\n"
         "s_cmp_le_i32 s44, 0\n"
         "s_cbranch_scc1 2f\n"
         ".p2align 4\n"
         "1:\n"
-        "global_load_b128 v[178:181], v[186:187], off offset:512\n"
-        "global_load_b128 v[182:185], v[186:187], off offset:528\n"
+        "global_load_b128 v[174:177], v[182:183], off offset:512\n"
+        "global_load_b128 v[178:181], v[182:183], off offset:528\n"
+        "s_waitcnt vmcnt(8)\n"
+        "v_wmma_f32_16x16x16_f16 v[4+0*32+0:4+0*32+7],   v[166+0:166+7], v[133+0:133+7],   v[4+0*32+0:4+0*32+7]\n"
+        "s_waitcnt vmcnt(6)\n"
+        "v_wmma_f32_16x16x16_f16 v[4+0*32+8:4+0*32+15],  v[166+0:166+7], v[133+8:133+15],  v[4+0*32+8:4+0*32+15]\n"
+        "s_waitcnt vmcnt(4)\n"
+        "v_wmma_f32_16x16x16_f16 v[4+0*32+16:4+0*32+23], v[166+0:166+7], v[133+16:133+23], v[4+0*32+16:4+0*32+23]\n"
         "s_waitcnt vmcnt(2)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 170, 137, 0)
-        "global_load_b128 v[170:173], v[186:187], off offset:1024\n"
-        "global_load_b128 v[174:177], v[186:187], off offset:1040\n"
+        "v_wmma_f32_16x16x16_f16 v[4+0*32+24:4+0*32+31], v[166+0:166+7], v[133+24:133+31], v[4+0*32+24:4+0*32+31]\n"
+        "global_load_b128 v[166:169], v[182:183], off offset:1024\n"
+        "global_load_b128 v[170:173], v[182:183], off offset:1040\n"
         "s_waitcnt vmcnt(2)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 178, 137, 1)
-        "global_load_b128 v[178:181], v[186:187], off offset:1536\n"
-        "global_load_b128 v[182:185], v[186:187], off offset:1552\n"
+        FAF_WMMA_4X4_ROW_AB(4, 174, 133, 1)
+        "global_load_b128 v[174:177], v[182:183], off offset:1536\n"
+        "global_load_b128 v[178:181], v[182:183], off offset:1552\n"
         "s_waitcnt vmcnt(2)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 170, 137, 2)
-        "v_add_co_u32 v186, vcc_lo, v186, s40\n"
-        "v_add_co_ci_u32 v187, vcc_lo, v187, s41, vcc_lo\n"
-        "v_add_co_u32 v188, vcc_lo, v188, s42\n"
-        "v_add_co_ci_u32 v189, vcc_lo, v189, s43, vcc_lo\n"
-        "global_load_b128 v[170:173], v[186:187], off offset:0\n"
-        "global_load_b128 v[174:177], v[186:187], off offset:16\n"
+        FAF_WMMA_4X4_ROW_AB(4, 166, 133, 2)
+        "v_add_co_u32 v182, vcc_lo, v182, s40\n"
+        "v_add_co_ci_u32 v183, vcc_lo, v183, s41, vcc_lo\n"
+        "v_add_co_u32 v184, vcc_lo, v184, s42\n"
+        "v_add_co_ci_u32 v185, vcc_lo, v185, s43, vcc_lo\n"
+        "global_load_b128 v[166:169], v[182:183], off offset:0\n"
+        "global_load_b128 v[170:173], v[182:183], off offset:16\n"
         "s_waitcnt vmcnt(2)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 178, 137, 3)
-        "global_load_b128 v[137:140], v[188:189], off offset:0\n"
-        "global_load_b128 v[141:144], v[188:189], off offset:16\n"
-        "global_load_b128 v[145:148], v[188:189], off offset:512\n"
-        "global_load_b128 v[149:152], v[188:189], off offset:528\n"
-        "global_load_b128 v[153:156], v[188:189], off offset:1024\n"
-        "global_load_b128 v[157:160], v[188:189], off offset:1040\n"
-        "global_load_b128 v[161:164], v[188:189], off offset:1536\n"
-        "global_load_b128 v[165:168], v[188:189], off offset:1552\n"
+        "v_wmma_f32_16x16x16_f16 v[4+3*32+0:4+3*32+7],   v[174+0:174+7], v[133+0:133+7],   v[4+3*32+0:4+3*32+7]\n"
+        "global_load_b128 v[133:136], v[184:185], off offset:0\n"
+        "global_load_b128 v[137:140], v[184:185], off offset:16\n"
+        "v_wmma_f32_16x16x16_f16 v[4+3*32+8:4+3*32+15],  v[174+0:174+7], v[133+8:133+15],  v[4+3*32+8:4+3*32+15]\n"
+        "global_load_b128 v[141:144], v[184:185], off offset:512\n"
+        "global_load_b128 v[145:148], v[184:185], off offset:528\n"
+        "v_wmma_f32_16x16x16_f16 v[4+3*32+16:4+3*32+23], v[174+0:174+7], v[133+16:133+23], v[4+3*32+16:4+3*32+23]\n"
+        "global_load_b128 v[149:152], v[184:185], off offset:1024\n"
+        "global_load_b128 v[153:156], v[184:185], off offset:1040\n"
+        "v_wmma_f32_16x16x16_f16 v[4+3*32+24:4+3*32+31], v[174+0:174+7], v[133+24:133+31], v[4+3*32+24:4+3*32+31]\n"
+        "global_load_b128 v[157:160], v[184:185], off offset:1536\n"
+        "global_load_b128 v[161:164], v[184:185], off offset:1552\n"
         "s_addk_i32 s44, -1\n"
         "s_cmp_gt_i32 s44, 0\n"
         "s_cbranch_scc1 1b\n"
@@ -171,41 +184,47 @@ __device__ inline void wmma_f16_4x4_packed_kloop_3bank(const uint16_t *ap, const
         "2:\n"
         "s_cmp_lt_i32 s45, 4\n"
         "s_cbranch_scc1 3f\n"
-        "global_load_b128 v[178:181], v[186:187], off offset:512\n"
-        "global_load_b128 v[182:185], v[186:187], off offset:528\n"
+        "global_load_b128 v[174:177], v[182:183], off offset:512\n"
+        "global_load_b128 v[178:181], v[182:183], off offset:528\n"
+        "s_waitcnt vmcnt(8)\n"
+        "v_wmma_f32_16x16x16_f16 v[4+0*32+0:4+0*32+7],   v[166+0:166+7], v[133+0:133+7],   v[4+0*32+0:4+0*32+7]\n"
+        "s_waitcnt vmcnt(6)\n"
+        "v_wmma_f32_16x16x16_f16 v[4+0*32+8:4+0*32+15],  v[166+0:166+7], v[133+8:133+15],  v[4+0*32+8:4+0*32+15]\n"
+        "s_waitcnt vmcnt(4)\n"
+        "v_wmma_f32_16x16x16_f16 v[4+0*32+16:4+0*32+23], v[166+0:166+7], v[133+16:133+23], v[4+0*32+16:4+0*32+23]\n"
         "s_waitcnt vmcnt(2)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 170, 137, 0)
-        "global_load_b128 v[170:173], v[186:187], off offset:1024\n"
-        "global_load_b128 v[174:177], v[186:187], off offset:1040\n"
+        "v_wmma_f32_16x16x16_f16 v[4+0*32+24:4+0*32+31], v[166+0:166+7], v[133+24:133+31], v[4+0*32+24:4+0*32+31]\n"
+        "global_load_b128 v[166:169], v[182:183], off offset:1024\n"
+        "global_load_b128 v[170:173], v[182:183], off offset:1040\n"
         "s_waitcnt vmcnt(2)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 178, 137, 1)
-        "global_load_b128 v[178:181], v[186:187], off offset:1536\n"
-        "global_load_b128 v[182:185], v[186:187], off offset:1552\n"
+        FAF_WMMA_4X4_ROW_AB(4, 174, 133, 1)
+        "global_load_b128 v[174:177], v[182:183], off offset:1536\n"
+        "global_load_b128 v[178:181], v[182:183], off offset:1552\n"
         "s_waitcnt vmcnt(2)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 170, 137, 2)
+        FAF_WMMA_4X4_ROW_AB(4, 166, 133, 2)
         "s_waitcnt vmcnt(0)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 178, 137, 3)
+        FAF_WMMA_4X4_ROW_AB(4, 174, 133, 3)
         "s_branch 4f\n"
         "3:\n"
         "s_waitcnt vmcnt(0)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 170, 137, 0)
+        FAF_WMMA_4X4_ROW_AB(4, 166, 133, 0)
         "s_cmp_lt_i32 s45, 2\n"
         "s_cbranch_scc1 4f\n"
-        "global_load_b128 v[178:181], v[186:187], off offset:512\n"
-        "global_load_b128 v[182:185], v[186:187], off offset:528\n"
+        "global_load_b128 v[174:177], v[182:183], off offset:512\n"
+        "global_load_b128 v[178:181], v[182:183], off offset:528\n"
         "s_waitcnt vmcnt(0)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 178, 137, 1)
+        FAF_WMMA_4X4_ROW_AB(4, 174, 133, 1)
         "s_cmp_lt_i32 s45, 3\n"
         "s_cbranch_scc1 4f\n"
-        "global_load_b128 v[170:173], v[186:187], off offset:1024\n"
-        "global_load_b128 v[174:177], v[186:187], off offset:1040\n"
+        "global_load_b128 v[166:169], v[182:183], off offset:1024\n"
+        "global_load_b128 v[170:173], v[182:183], off offset:1040\n"
         "s_waitcnt vmcnt(0)\n"
-        FAF_WMMA_4X4_ROW_AB(8, 170, 137, 2)
+        FAF_WMMA_4X4_ROW_AB(4, 166, 133, 2)
         "4:\n"
-        : "=&{v[8:15]}"(acc[0][0]),    "=&{v[16:23]}"(acc[0][1]),   "=&{v[24:31]}"(acc[0][2]),   "=&{v[32:39]}"(acc[0][3]),
-          "=&{v[40:47]}"(acc[1][0]),   "=&{v[48:55]}"(acc[1][1]),   "=&{v[56:63]}"(acc[1][2]),   "=&{v[64:71]}"(acc[1][3]),
-          "=&{v[72:79]}"(acc[2][0]),   "=&{v[80:87]}"(acc[2][1]),   "=&{v[88:95]}"(acc[2][2]),   "=&{v[96:103]}"(acc[2][3]),
-          "=&{v[104:111]}"(acc[3][0]), "=&{v[112:119]}"(acc[3][1]), "=&{v[120:127]}"(acc[3][2]), "=&{v[128:135]}"(acc[3][3])
+        : "=&{v[4:11]}"(acc[0][0]),     "=&{v[12:19]}"(acc[0][1]),    "=&{v[20:27]}"(acc[0][2]),    "=&{v[28:35]}"(acc[0][3]),
+          "=&{v[36:43]}"(acc[1][0]),    "=&{v[44:51]}"(acc[1][1]),    "=&{v[52:59]}"(acc[1][2]),    "=&{v[60:67]}"(acc[1][3]),
+          "=&{v[68:75]}"(acc[2][0]),    "=&{v[76:83]}"(acc[2][1]),    "=&{v[84:91]}"(acc[2][2]),    "=&{v[92:99]}"(acc[2][3]),
+          "=&{v[100:107]}"(acc[3][0]),  "=&{v[108:115]}"(acc[3][1]),  "=&{v[116:123]}"(acc[3][2]),  "=&{v[124:131]}"(acc[3][3])
         : "v"((uint32_t)ap64), "v"((uint32_t)(ap64 >> 32)),
           "v"((uint32_t)bp64), "v"((uint32_t)(bp64 >> 32)),
           "s"((uint32_t)a_step_bytes), "s"((uint32_t)(a_step_bytes >> 32)),
@@ -213,13 +232,13 @@ __device__ inline void wmma_f16_4x4_packed_kloop_3bank(const uint16_t *ap, const
           "s"((int)K16), "s"((int)live_r)
         : "memory", "vcc", "cc",
           "s40", "s41", "s42", "s43", "s44", "s45",
-          "v137","v138","v139","v140","v141","v142","v143","v144",
-          "v145","v146","v147","v148","v149","v150","v151","v152",
-          "v153","v154","v155","v156","v157","v158","v159","v160",
-          "v161","v162","v163","v164","v165","v166","v167","v168",
-          "v170","v171","v172","v173","v174","v175","v176","v177",
-          "v178","v179","v180","v181","v182","v183","v184","v185",
-          "v186","v187","v188","v189"
+          "v133","v134","v135","v136","v137","v138","v139","v140",
+          "v141","v142","v143","v144","v145","v146","v147","v148",
+          "v149","v150","v151","v152","v153","v154","v155","v156",
+          "v157","v158","v159","v160","v161","v162","v163","v164",
+          "v166","v167","v168","v169","v170","v171","v172","v173",
+          "v174","v175","v176","v177","v178","v179","v180","v181",
+          "v182","v183","v184","v185"
     );
 }
 #undef FAF_WMMA_4X4_ROW_AB
