@@ -39,6 +39,9 @@
 #include "runtime/ltx2_voc.hpp"
 #include "serve/gif_encoder.hpp"
 #include "kernels/gif_quant.hpp"
+#ifdef STRIX_HAVE_MP4
+#include "serve/mp4_encoder.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -118,6 +121,7 @@ public:
         : conn_(std::make_unique<Ltx2Conn>(conn_faf, kernels::Act::BF16)),
           gen_(std::make_unique<Ltx2Gen>(dit_faf, kernels::Act::BF16)),
           vae_(std::make_unique<Ltx2Vae>(vae_faf, kernels::Act::BF16)) {
+        std::fprintf(stderr, "ltx video backend: conn+dit+vae weights loaded\n");
         STRIX_HIP_CHECK(hipStreamCreate(&stream_), "ltx video backend: hipStreamCreate");
         Ltx2Profiler::get().enable(stream_);
         // VAE denorm sidecar: latents_mean[128] then latents_std[128], fp32 (scaling_factor 1.0).
@@ -156,6 +160,14 @@ public:
                    ? "LTX-2.5 txt2vid (Gemma4 TE + connectors + flow-match DiT + conv-VAE + audio VAE/vocoder, "
                      "GIF + WAV output)"
                    : "LTX-2.5 txt2vid (Gemma4 TE + connectors + flow-match DiT + conv-VAE, GIF output)";
+    }
+
+    void validate(const VideoGenRequest &req) const override {
+        // LTX-2.5's conv-VAE has a 32x spatial scale; width/height must be whole multiples of it.
+        STRIX_CHECK(req.width % kSpatialScale == 0, "video: width ", req.width, " must be a multiple of ",
+                    kSpatialScale);
+        STRIX_CHECK(req.height % kSpatialScale == 0, "video: height ", req.height, " must be a multiple of ",
+                    kSpatialScale);
     }
 
     std::vector<uint8_t> generate_gif(const VideoGenRequest &req) const override {
@@ -277,8 +289,10 @@ public:
             in.out_vid = d_ov;
             in.out_aud = d_oa;
             in.stream = stream;
+            std::fprintf(stderr, "ltx video: denoise step %d/%d start\n", i + 1, S);
             Ltx2Profiler::get().tick_total("dit_forward", [&] { gen_->forward(in); });
             STRIX_HIP_CHECK(hipStreamSynchronize(stream), "ltx video: denoise sync step ", i);
+            std::fprintf(stderr, "ltx video: denoise step %d/%d done\n", i + 1, S);
 
             STRIX_HIP_CHECK(hipMemcpy(ov_h.data(), d_ov, ov_h.size() * 2, hipMemcpyDeviceToHost), "down ov");
             STRIX_HIP_CHECK(hipMemcpy(oa_h.data(), d_oa, oa_h.size() * 2, hipMemcpyDeviceToHost), "down oa");
@@ -340,6 +354,17 @@ public:
             for (size_t i = 0; i < px * 3; ++i) gif_frames[(size_t)t].rgb[i] = frame_to_u8(src[i]);
         }
 
+        // Optional offline dump of the decoded RGB frames (raw rgb24, T_out*Ho*Wo*3 bytes) for local
+        // muxing into a high-quality video (the GIF path is 256-color).
+        if (const char *dump_rgb = std::getenv("STRIX_LTX2_DUMP_RGB")) {
+            if (std::FILE *f = std::fopen(dump_rgb, "wb")) {
+                for (const auto &fr : gif_frames) std::fwrite(fr.rgb.data(), 1, fr.rgb.size(), f);
+                std::fclose(f);
+                std::fprintf(stderr, "ltx video: dumped %zu rgb24 frames %dx%d -> %s\n", gif_frames.size(), (int)Wo,
+                             (int)Ho, dump_rgb);
+            }
+        }
+
         hip_free_quiet(d_v);
         hip_free_quiet(d_a);
         hip_free_quiet(d_ov);
@@ -380,6 +405,31 @@ public:
             gif = strix::gif_assemble(gif_frames, palette, indexed, delay_cs);
         });
         hip_free_quiet(d_vid);
+#ifdef STRIX_HAVE_MP4
+        // Best-effort MP4: mux the decoded frames + the waveform in-process (h264+AAC, no ffmpeg
+        // binary). A failure here must not lose the gif/wav. Skipped when the audio stack is absent
+        // (no PCM to mux), so the route 404s rather than serving a video-only file.
+        cached_mp4_.clear();
+        if (!cached_pcm_.empty()) {
+            try {
+                strix::Mp4Input mp4_in;
+                mp4_in.width = (int)Wo;
+                mp4_in.height = (int)Ho;
+                mp4_in.fps = (double)req.fps;
+                mp4_in.n_frames = (int)T_out;
+                mp4_in.rgb.resize((size_t)T_out * px * 3);
+                for (int64_t t = 0; t < T_out; ++t)
+                    std::memcpy(mp4_in.rgb.data() + (size_t)t * px * 3, gif_frames[(size_t)t].rgb.data(), px * 3);
+                mp4_in.pcm = cached_pcm_;
+                mp4_in.sample_rate = 48000;
+                mp4_in.channels = 2;
+                cached_mp4_ = strix::encode_mp4(mp4_in);
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "ltx video: mp4 encode failed (gif/wav unaffected): %s\n", e.what());
+                cached_mp4_.clear();
+            }
+        }
+#endif
         Ltx2Profiler::get().report("ltx video backend (generate_gif)");
         return gif;
     }
@@ -389,6 +439,14 @@ public:
         (void)req;
         return cached_wav_;  // filled by the preceding generate_gif call (same job, same DiT run)
     }
+
+#ifdef STRIX_HAVE_MP4
+    std::vector<uint8_t> generate_mp4(const VideoGenRequest &req) const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        (void)req;
+        return cached_mp4_;  // filled by the preceding generate_gif call (same job, same DiT run)
+    }
+#endif
 
 private:
     // The packed TE hidden states the connectors consume. PLUG-IN POINT: the 12B Gemma4Unified text
@@ -499,12 +557,18 @@ private:
         std::memcpy(&wav[12], "fmt ", 4); put32(16, 16); put16(20, 1); put16(22, 2);
         put32(24, 48000); put32(28, 48000 * 2 * 2); put16(32, 2 * 2); put16(34, 16);
         std::memcpy(&wav[36], "data", 4); put32(40, (uint32_t)data_sz);
+#ifdef STRIX_HAVE_MP4
+        cached_pcm_.resize((size_t)wav_n * 2);
+#endif
         for (int64_t i = 0; i < wav_n; ++i) {
             for (int ch = 0; ch < 2; ++ch) {
                 const float v = std::clamp(bf16_to_f32(wav_h[(size_t)(i * 2 + ch)]), -1.0f, 1.0f);
                 const int16_t s = (int16_t)std::lround(v * 32767.0f);
                 const size_t off = 44 + (size_t)(i * 2 + ch) * 2;
                 wav[off] = s & 0xff; wav[off + 1] = (uint8_t)((s >> 8) & 0xff);
+#ifdef STRIX_HAVE_MP4
+                cached_pcm_[(size_t)(i * 2 + ch)] = s;
+#endif
             }
         }
         return wav;
@@ -518,6 +582,10 @@ private:
     bool audio_ready_ = false;
     std::vector<float> audio_mean_, audio_std_;  // [128] audio VAE denorm stats
     mutable std::vector<uint8_t> cached_wav_;    // generate_gif fills it; generate_wav returns it
+#ifdef STRIX_HAVE_MP4
+    mutable std::vector<uint8_t> cached_mp4_;    // generate_gif fills it; generate_mp4 returns it
+    mutable std::vector<int16_t> cached_pcm_;    // 16-bit interleaved PCM for the MP4 audio track
+#endif
     hipStream_t stream_ = nullptr;
     std::vector<float> latents_mean_, latents_std_;  // [128] VAE denorm stats
     mutable std::mutex mu_;

@@ -2043,13 +2043,14 @@ void HttpServer::routes() {
         if (const json::Value *v = body.find("steps")) r.steps = (int)v->as_int("steps");
         if (const json::Value *v = body.find("seed")) r.seed = (uint64_t)v->as_int("seed");
         if (const json::Value *v = body.find("fps")) r.fps = (int)v->as_int("fps");
-        // Wan2.2-TI2V-5B is documented for 720P only (1280x704 / 704x1280). Other sizes are
-        // out-of-distribution: the official stack renders flat mush and ours saturates to garbage,
-        // so refuse loudly instead of silently returning nonsense.
-        if ((r.width != 1280 || r.height != 704) && (r.width != 704 || r.height != 1280))
-            return send_error(res, 400,
-                              "unsupported resolution: Wan2.2-TI2V-5B supports 1280x704 and 704x1280 only",
-                              "invalid_request_error", "width");
+        // Backend-specific request validation (resolution etc.): each backend owns its own constraints,
+        // so this rejects a bad request immediately for both Wan (720P only) and LTX (any multiple of the
+        // VAE spatial scale) instead of hardcoding one backend's sizes here.
+        try {
+            cfg_.video->validate(r);
+        } catch (const std::exception &e) {
+            return send_error(res, 400, e.what(), "invalid_request_error");
+        }
         try {
             const std::string id = video_jobs_->submit(r);
             json::Value out = json::Value::object();
@@ -2094,6 +2095,24 @@ void HttpServer::routes() {
         res.set_content((const char *)info.wav.data(), info.wav.size(), "audio/wav");
     });
 
+    // GET /v1/videos/{id}/mp4: the finished h264+AAC MP4 (video/mp4). 409 if the job isn't done yet;
+    // 404 if the backend produced no MP4 (audio-less backends, or builds without FFmpeg). Mirrors /audio.
+    svr_->Get(R"(/v1/videos/([^/]+)/mp4)", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+        VideoJobInfo info;
+        if (!video_jobs_->get(id, info))
+            return send_error(res, 404, "unknown video job id '" + id + "'", "invalid_request_error", "id");
+        if (info.status != "completed")
+            return send_error(res, 409, "video job '" + id + "' is not completed (status: " + info.status + ")",
+                              "invalid_request_error", "status");
+        if (info.mp4.empty())
+            return send_error(res, 404, "video job '" + id + "' has no MP4 (backend or build lacks an MP4 path)",
+                              "invalid_request_error");
+        res.set_content((const char *)info.mp4.data(), info.mp4.size(), "video/mp4");
+    });
+
     // GET /v1/videos/{id}: poll a job. Returns its status; when completed, video_url points at the content route.
     svr_->Get(R"(/v1/videos/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         if (!cfg_.video || !video_jobs_)
@@ -2114,6 +2133,8 @@ void HttpServer::routes() {
             out.set("video_url", json::Value::string("/v1/videos/" + info.id + "/content"));
             if (!info.wav.empty())
                 out.set("audio_url", json::Value::string("/v1/videos/" + info.id + "/audio"));
+            if (!info.mp4.empty())
+                out.set("mp4_url", json::Value::string("/v1/videos/" + info.id + "/mp4"));
         } else if (info.status == "failed") {
             out.set("error", json::Value::string(info.error));
         }

@@ -58,6 +58,14 @@ public:
     // audio path (Wan) leave the default, which returns an empty vector; the LTX-2.5 backend overrides
     // it (the joint DiT denoises a coupled audio stream the conv-VAE + vocoder turn into sound).
     virtual std::vector<uint8_t> generate_wav(const VideoGenRequest &req) const { (void)req; return {}; }
+    // Renders `req` and returns an h264+AAC MP4 (the decoded frames muxed with the waveform in-process
+    // via the FFmpeg libraries — no ffmpeg binary). Backends without an MP4 path (or builds without
+    // FFmpeg) leave the default, which returns an empty vector; the LTX-2.5 backend overrides it.
+    virtual std::vector<uint8_t> generate_mp4(const VideoGenRequest &req) const { (void)req; return {}; }
+    // Validates a request's backend-specific constraints (resolution, etc.) BEFORE the job is queued, so
+    // the HTTP layer can reject a bad request immediately (400) instead of failing it asynchronously.
+    // Throws std::runtime_error on a bad request. Default: no extra constraint (generate_gif re-checks).
+    virtual void validate(const VideoGenRequest &req) const { (void)req; }
     // A short human-readable description for /health.
     virtual std::string describe() const = 0;
     // Optional arbiter interleave hook (the server sets it after the Engine is built so renders submit
@@ -71,6 +79,7 @@ struct VideoJobInfo {
     std::string status;  // "queued" | "processing" | "completed" | "failed"
     std::vector<uint8_t> gif;  // populated when completed
     std::vector<uint8_t> wav;  // populated when completed (LTX backend; empty for audio-less backends)
+    std::vector<uint8_t> mp4;  // populated when completed (LTX backend + an FFmpeg-linked build; empty otherwise)
     std::string error;         // populated when failed
     int64_t created = 0;       // ms since epoch
     int width = 0, height = 0, num_frames = 0;
@@ -99,6 +108,7 @@ private:
         std::string status = "queued";
         std::vector<uint8_t> gif;
         std::vector<uint8_t> wav;
+        std::vector<uint8_t> mp4;
         std::string error;
         int64_t created = 0;
     };

@@ -74,6 +74,7 @@ bool VideoJobStore::get(const std::string &id, VideoJobInfo &out) const {
     out.status = j.status;
     out.gif = j.gif;
     out.wav = j.wav;
+    out.mp4 = j.mp4;
     out.error = j.error;
     out.created = j.created;
     out.width = j.req.width;
@@ -116,11 +117,13 @@ void VideoJobStore::worker_loop() {
             // that follows reuses them instead of re-running the (expensive) DiT.
             std::vector<uint8_t> gif = gen_->generate_gif(req);
             std::vector<uint8_t> wav = gen_->generate_wav(req);
+            std::vector<uint8_t> mp4 = gen_->generate_mp4(req);
             std::lock_guard<std::mutex> lk(mu_);
             auto it = jobs_.find(id);
             if (it != jobs_.end()) {
                 it->second.gif = std::move(gif);
                 it->second.wav = std::move(wav);
+                it->second.mp4 = std::move(mp4);
                 it->second.status = "completed";
             }
         } catch (const std::exception &e) {

@@ -68,6 +68,14 @@ public:
         return "Wan2.2-TI2V-5B txt2vid (UMT5 + UniPC + causal-3D-VAE, GIF output)";
     }
 
+    void validate(const VideoGenRequest &req) const override {
+        // Wan2.2-TI2V-5B is documented for 720P only (1280x704 / 704x1280); other sizes are
+        // out-of-distribution (the official stack renders flat mush, ours saturates to garbage).
+        STRIX_CHECK((req.width == 1280 && req.height == 704) || (req.width == 704 && req.height == 1280),
+                    "unsupported resolution: Wan2.2-TI2V-5B supports 1280x704 and 704x1280 only, got ", req.width,
+                    "x", req.height);
+    }
+
     std::vector<uint8_t> generate_gif(const VideoGenRequest &req) const override {
         std::lock_guard<std::mutex> lk(mu_);
         STRIX_CHECK(!req.prompt.empty(), "video: 'prompt' is required");

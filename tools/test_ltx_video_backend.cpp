@@ -18,6 +18,7 @@
 #include <vector>
 
 int main(int argc, char **argv) {
+    std::setvbuf(stdout, NULL, _IONBF, 0);  // unbuffered: progress must be visible when redirected to a file
     if (argc < 5) {
         std::fprintf(stderr,
                      "usage: test_ltx_video_backend <ltx2_conn.faf> <ltx2_dit.faf> <ltx2_vae.faf> "
@@ -56,7 +57,7 @@ int main(int argc, char **argv) {
     req.prompt = "test (conditioning from STRIX_LTX2_TEST_TOKENS)";
     req.width = (argc > 7) ? std::atoi(argv[7]) : 512;
     req.height = (argc > 8) ? std::atoi(argv[8]) : 512;
-    req.num_frames = 49;
+    req.num_frames = std::getenv("STRIX_LTX2_TEST_FRAMES") ? std::atoi(std::getenv("STRIX_LTX2_TEST_FRAMES")) : 49;
     req.steps = (argc > 6) ? std::atoi(argv[6]) : 32;
     req.seed = 1234;
     req.fps = 24;
@@ -97,6 +98,27 @@ int main(int argc, char **argv) {
         }
     } else {
         std::printf("no audio track (wav size %zu) — audio stack not loaded?\n", wav.size());
+    }
+
+    // MP4: generate_mp4 returns the h264+AAC MP4 (decoded frames + waveform muxed in-process via the
+    // FFmpeg libraries). ftyp magic check (bytes 4..8 == "ftyp"). Empty when the build lacked FFmpeg or
+    // the audio stack is absent (no PCM to mux).
+    const std::vector<uint8_t> mp4 = backend->generate_mp4(req);
+    if (mp4.size() >= 12 && std::memcmp(mp4.data() + 4, "ftyp", 4) == 0) {
+        std::printf("generated MP4 %zu bytes, ftyp magic ok\n", mp4.size());
+        if (argc > 5) {
+            std::string mp4_path = argv[5];
+            const size_t dot = mp4_path.rfind('.');
+            if (dot != std::string::npos) mp4_path = mp4_path.substr(0, dot) + ".mp4";
+            std::FILE *mf = std::fopen(mp4_path.c_str(), "wb");
+            if (mf) {
+                std::fwrite(mp4.data(), 1, mp4.size(), mf);
+                std::fclose(mf);
+                std::printf("wrote %s\n", mp4_path.c_str());
+            }
+        }
+    } else {
+        std::printf("no MP4 (size %zu) — build without FFmpeg, or audio stack absent?\n", mp4.size());
     }
     std::printf("test_ltx_video_backend: PASS\n");
     return 0;
