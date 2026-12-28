@@ -794,9 +794,7 @@ void Ltx2Gen::forward(const Ltx2FwdInput &in) {
             if (dbg_here) dump_dev(bp + "ff_mod.bin", nh, (size_t)Tv * V);
         });
         prof.tick("ff_video", [&] {
-            kernels::linear_bf16w_wmma(nh, b.ff1, ffv, Tv, d_.vff, V, act_, act_, stream);
-            if (dbg_here) dump_dev(bp + "ff_w1.bin", ffv, (size_t)Tv * d_.vff);
-            kernels::vision_gelu(ffv, Tv * d_.vff, kernels::VisionGelu::Tanh, act_, stream);
+            kernels::linear_bf16w_wmma(nh, b.ff1, ffv, Tv, d_.vff, V, act_, act_, stream, true);
             if (dbg_here) dump_dev(bp + "ff_gelu.bin", ffv, (size_t)Tv * d_.vff);
             kernels::linear_bf16w_wmma(ffv, b.ff2, nh, Tv, V, d_.vff, act_, act_, stream);
         });

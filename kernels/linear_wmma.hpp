@@ -26,6 +26,6 @@ void linear_q8_wmma(const void *x, const Q8DeviceView &w, void *y, int64_t M, Ac
 // BF16 weights W [N, K] (row-major, 16-byte aligned rows: K % 64 == 0): y = bf16(x) * W^T, FP32 accumulation - the
 // products are exact, only the summation order differs from linear_bf16w (the router: logits FP32).
 void linear_bf16w_wmma(const void *x, const uint16_t *w, void *y, int64_t M, int64_t N, int64_t K, Act act, Act out_act,
-                       hipStream_t stream);
+                       hipStream_t stream, bool gelu = false);
 
 }  // namespace strix::kernels

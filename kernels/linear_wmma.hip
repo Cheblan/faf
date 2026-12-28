@@ -3,6 +3,7 @@
 #include "common/hip_check.hpp"
 #include "kernels/device_info.hpp"
 #include "kernels/wmma_gemm.hpp"
+#include "kernels/math_utils.hpp"
 
 #include <cstdint>
 #include <type_traits>
@@ -17,14 +18,21 @@ constexpr int64_t kMaxM = 65535ll * 64;
 __device__ inline void store(float *p, int64_t i, float v) { p[i] = v; }
 __device__ inline void store(uint16_t *p, int64_t i, float v) { p[i] = wmma_f32_to_bf16(v); }
 
+// Tanh-form GELU, identical expression to kernels/vision.hip gelu_one(Tanh) so the fused epilogue is bit-identical
+// to the separate vision_gelu kernel it replaces.
+__device__ inline float gelu_tanh_f(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
 
 // Block tile BM x BN over NT threads as (BM/32) x (BN/32) waves of 32 x 32 (2 x 2 WMMA tiles each). BM=64/NT=256
 // is the 2-blocks-per-CU occupancy pick for small N*K; BM=128/NT=512 halves the weight re-read (w traffic = M/BM * w)
 // for the large-N*K ffn shapes whose weights exceed L2 - bench_dit_gemm on the LTX2 ff (11776x16384x4096):
 // 128-row 16.9 vs 64-row 9.5 TFLOPS (1.78x). Same K-reduction order, so the output is bit-identical.
-template <int BM, int NT, typename TX, typename TY>
+template <int BM, int NT, typename TX, typename TY, bool GELU = false>
 __global__ void __launch_bounds__(NT)
     linear_bf16w_wmma_kernel(const TX *x, const uint16_t *w, TY *y, int64_t M, int64_t N, int64_t K) {
+    static_assert(!GELU || std::is_same_v<TY, uint16_t>, "GELU epilogue requires BF16 output");
     __shared__ __attribute__((aligned(16))) uint16_t xs[BM * kWmmaLd], ws[BN * kWmmaLd];
     __shared__ int64_t xoff[BM];
     const int64_t m0 = (int64_t)blockIdx.y * BM, n0 = (int64_t)blockIdx.x * BN;
@@ -56,7 +64,13 @@ __global__ void __launch_bounds__(NT)
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
                 const int64_t m = m0 + wm * 32 + i * 16 + wmma_c_row(v), n = n0 + wn * 32 + j * 16 + threadIdx.x % 16;
-                if (m < M && n < N) store(y, m * N + n, acc[i][j][v]);
+                if (m < M && n < N) {
+                    float val = acc[i][j][v];
+                    // Fused tanh-GELU: round the accumulator to BF16 first (the separate vision_gelu kernel reads the
+                    // BF16 ffv), then apply GELU - bit-identical to GEMM -> vision_gelu.
+                    if (GELU) val = gelu_tanh_f(bf16_bits_to_f32(wmma_f32_to_bf16(val)));
+                    store(y, m * N + n, val);
+                }
             }
 }
 
@@ -64,7 +78,7 @@ __global__ void __launch_bounds__(NT)
 }  // namespace
 
 void linear_bf16w_wmma(const void *x, const uint16_t *w, void *y, int64_t M, int64_t N, int64_t K, Act act, Act out_act,
-                       hipStream_t stream) {
+                       hipStream_t stream, bool gelu) {
     const char *fn = "linear_bf16w_wmma";
     STRIX_CHECK(x != nullptr && w != nullptr && y != nullptr, fn, ": null pointer (x=", x, ", w=", (const void *)w,
                 ", y=", y, ")");
@@ -80,6 +94,7 @@ void linear_bf16w_wmma(const void *x, const uint16_t *w, void *y, int64_t M, int
     STRIX_CHECK(device_warp_size(kWmmaThreads) == 32, fn, ": needs wave32 (gfx11 WMMA)");
     STRIX_CHECK(!buffers_overlap(x, (size_t)(M * K) * es, y, (size_t)(M * N) * oes), fn, ": output y [", y,
                 ", +", M * N * (int64_t)oes, " B) overlaps input x [", x, ", +", M * K * (int64_t)es, " B)");
+    STRIX_CHECK(!gelu || (act == Act::BF16 && out_act == Act::BF16), fn, ": gelu epilogue requires BF16 -> BF16");
     // 128-row tile for the large-N*K ffn shapes (weights exceed L2, weight re-read dominates); 64-row otherwise
     // (2-blocks-per-CU occupancy wins at small N*K). Same threshold the vision_linear_bias dispatch uses.
     const bool wide = N * K >= (1 << 24);
@@ -95,6 +110,11 @@ void linear_bf16w_wmma(const void *x, const uint16_t *w, void *y, int64_t M, int
                       <<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x), w, static_cast<float *>(y), M, N, K)
               : linear_bf16w_wmma_kernel<64, kWmmaThreads, uint16_t, float>
                         <<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x), w, static_cast<float *>(y), M, N, K);
+    else if (gelu)
+        wide ? linear_bf16w_wmma_kernel<128, 512, uint16_t, uint16_t, true>
+                      <<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(y), M, N, K)
+              : linear_bf16w_wmma_kernel<64, kWmmaThreads, uint16_t, uint16_t, true>
+                        <<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(y), M, N, K);
     else
         wide ? linear_bf16w_wmma_kernel<128, 512, uint16_t, uint16_t>
                       <<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x), w, static_cast<uint16_t *>(y), M, N, K)
