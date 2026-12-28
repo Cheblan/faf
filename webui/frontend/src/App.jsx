@@ -22,6 +22,7 @@ import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useEffect, useRef, useState } from 'react';
 import { useDownloads } from './Downloads.jsx';
+import { UpdateChip } from './UpdateCheck.jsx';
 import EngineSummary from './EngineSummary.jsx';
 import Logs from './Logs.jsx';
 import Models from './Models.jsx';
@@ -451,6 +452,7 @@ export default function App() {
       </Box>
 
       <ConfirmDialog request={question} onClose={() => setQuestion(null)} />
+      <UpdateChip disabled={offline || !data} />
       <SetupWizard
         open={setupState.open}
         initialStep={setupState.step}

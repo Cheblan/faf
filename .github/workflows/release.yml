@@ -49,8 +49,14 @@ jobs:
 
           g++ -O2 -std=c++20 -static-libstdc++ -static-libgcc -I. webui/cfgcheck.cpp serve/server_config.cpp -o build/stage/libexec/cfgcheck
 
+          WEBUI_VER="dev"
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            WEBUI_VER="${{ github.event.inputs.version }}"
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+            WEBUI_VER="${GITHUB_REF_NAME#v}"
+          fi
           (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/faf-supervisor ./cmd/supervisor)
-          (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/faf-webui .)
+          (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w -X main.buildVersion=${WEBUI_VER}" -o ../build/stage/bin/faf-webui .)
           (cd webui/frontend && npm ci --offline && npm run build)
 
       - name: Upload staged package files

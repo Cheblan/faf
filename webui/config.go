@@ -21,6 +21,7 @@ type webuiConfig struct {
 	ListenHost      string   `json:"listen_host,omitempty"`
 	ListenPort      int      `json:"listen_port,omitempty"`
 	AutostartOnBoot bool     `json:"autostart_on_boot"`
+	CheckUpdates    bool     `json:"check_updates"`
 }
 
 type scanDirInfo struct {
@@ -43,6 +44,7 @@ type webuiConfigResponse struct {
 	DefaultPort      int           `json:"default_listen_port"`
 	RestartRequired  bool          `json:"restart_required"`
 	AutostartOnBoot  bool          `json:"autostart_on_boot"`
+	CheckUpdates     bool          `json:"check_updates"`
 	Runtime          string        `json:"runtime"`
 	Target           string        `json:"target"`
 	ProfilesDir      string        `json:"profiles_dir"`
@@ -208,6 +210,7 @@ func (a *app) webuiConfigResponse() webuiConfigResponse {
 		DefaultPort:      a.defaultListenPort,
 		RestartRequired:  restart,
 		AutostartOnBoot:  cfg.AutostartOnBoot,
+		CheckUpdates:     cfg.CheckUpdates,
 		Runtime:          a.rt.kind(),
 		Target:           a.rt.target(),
 		ProfilesDir:      a.dir,
@@ -222,7 +225,7 @@ func (a *app) writeWebuiConfigLocked(cfg webuiConfig) error {
 	return atomicWrite(a.webuiConfigPath(), append(data, '\n'), 0o644)
 }
 
-func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *string, listenPort *int, autostartOnBoot *bool) (webuiConfigResponse, error) {
+func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *string, listenPort *int, autostartOnBoot *bool, checkUpdates *bool) (webuiConfigResponse, error) {
 	// Older browser tabs must not bypass confirmation by writing restart-only overrides.
 	if listenHost != nil || listenPort != nil {
 		return webuiConfigResponse{}, fail(400, "reload the panel and use Settings → Web UI network to test a new address")
@@ -245,6 +248,9 @@ func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *s
 		}
 		if autostartOnBoot != nil {
 			cfg.AutostartOnBoot = *autostartOnBoot
+		}
+		if checkUpdates != nil {
+			cfg.CheckUpdates = *checkUpdates
 		}
 		err = a.writeWebuiConfigLocked(cfg)
 	}
