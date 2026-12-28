@@ -33,6 +33,7 @@
 #include "runtime/ltx2_gen.hpp"
 #include "runtime/ltx2_vae.hpp"
 #include "serve/gif_encoder.hpp"
+#include "kernels/gif_quant.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -304,12 +305,37 @@ public:
         hip_free_quiet(d_vt);
         hip_free_quiet(d_at);
         hip_free_quiet(d_lat);
-        hip_free_quiet(d_vid);
         hip_free_quiet(d_mask);
 
         const int delay_cs = std::clamp(100 / req.fps, 1, 65535);
         std::vector<uint8_t> gif;
-        Ltx2Profiler::get().tick_total("gif_encode", [&] { gif = encode_animated_gif(gif_frames, delay_cs); });
+        // d_vid stays alive here: the GPU quantizer reads the bf16 frames straight off the device.
+        Ltx2Profiler::get().tick_total("gif_encode", [&] {
+            // Median-cut palette on the CPU (bounded sample), per-pixel nearest-color quantization on
+            // the GPU (the CPU search is ~95% of the encode), then LZW + assemble on the CPU.
+            const strix::GifPalette palette = strix::gif_build_palette(gif_frames);
+            const size_t n_pixels = (size_t)T_out * px;
+            std::vector<uint8_t> pal_h(palette.size() * 3);
+            for (size_t i = 0; i < palette.size(); ++i) {
+                pal_h[i * 3 + 0] = palette[i].r;
+                pal_h[i * 3 + 1] = palette[i].g;
+                pal_h[i * 3 + 2] = palette[i].b;
+            }
+            void *d_pal = nullptr, *d_idx = nullptr;
+            STRIX_HIP_CHECK(hipMalloc(&d_pal, pal_h.size()), "alloc gif palette");
+            STRIX_HIP_CHECK(hipMalloc(&d_idx, n_pixels), "alloc gif indices");
+            STRIX_HIP_CHECK(hipMemcpy(d_pal, pal_h.data(), pal_h.size(), hipMemcpyHostToDevice), "up gif palette");
+            kernels::gif_quantize_bf16(d_vid, d_pal, d_idx, (int64_t)n_pixels, stream);
+            std::vector<uint8_t> idx_h(n_pixels);
+            STRIX_HIP_CHECK(hipMemcpy(idx_h.data(), d_idx, n_pixels, hipMemcpyDeviceToHost), "down gif indices");
+            hip_free_quiet(d_pal);
+            hip_free_quiet(d_idx);
+            strix::GifIndexed indexed((size_t)T_out);
+            for (int64_t t = 0; t < T_out; ++t)
+                indexed[(size_t)t].assign(idx_h.begin() + (size_t)t * px, idx_h.begin() + (size_t)t * px + px);
+            gif = strix::gif_assemble(gif_frames, palette, indexed, delay_cs);
+        });
+        hip_free_quiet(d_vid);
         Ltx2Profiler::get().report("ltx video backend (generate_gif)");
         return gif;
     }

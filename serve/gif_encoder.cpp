@@ -7,7 +7,9 @@
 #include "serve/gif_encoder.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include "common/check.hpp"
@@ -21,9 +23,7 @@ constexpr size_t kSampleBudget = 200000;
 constexpr int kMaxPalette = 256;
 constexpr int kMinCodeSize = 8;  // 256-color global color table
 
-struct Pix {
-    uint8_t r, g, b;
-};
+using Pix = GifColor;  // public palette color type (serve/gif_encoder.hpp)
 
 // --------------------------------------------------------------------------------------------
 // Median-cut quantization
@@ -264,9 +264,8 @@ void put_u16_le(std::vector<uint8_t> &out, uint32_t v) {
 
 }  // namespace
 
-std::vector<uint8_t> encode_animated_gif(const std::vector<GifFrame> &frames, int delay_cs) {
+GifPalette gif_build_palette(const std::vector<GifFrame> &frames) {
     if (frames.empty()) return {};  // documented: empty input => empty output
-    STRIX_CHECK(delay_cs >= 0 && delay_cs <= 65535, "delay_cs ", delay_cs, " must be in [0, 65535]");
     for (size_t f = 0; f < frames.size(); ++f) {
         const GifFrame &fr = frames[f];
         STRIX_CHECK(fr.width > 0 && fr.height > 0, "frame ", f, " has empty dimensions ", fr.width, "x", fr.height);
@@ -291,11 +290,14 @@ std::vector<uint8_t> encode_animated_gif(const std::vector<GifFrame> &frames, in
             ++seen;
         }
     }
-    const std::vector<Pix> palette = median_cut_palette(std::move(samples));
+    GifPalette palette = median_cut_palette(std::move(samples));
     STRIX_CHECK(palette.size() == (size_t)kMaxPalette, "palette has ", palette.size(), " entries, expected ", kMaxPalette);
+    return palette;
+}
 
+GifIndexed gif_quantize_cpu(const std::vector<GifFrame> &frames, const GifPalette &palette) {
     // ---- quantize every frame to palette indices (nearest color, Euclidean distance in RGB) ----
-    std::vector<std::vector<uint8_t>> indexed(frames.size());
+    GifIndexed indexed(frames.size());
     for (size_t f = 0; f < frames.size(); ++f) {
         const GifFrame &fr = frames[f];
         const size_t n = (size_t)fr.width * (size_t)fr.height;
@@ -314,6 +316,17 @@ std::vector<uint8_t> encode_animated_gif(const std::vector<GifFrame> &frames, in
             }
             indexed[f][i] = (uint8_t)best;
         }
+    }
+    return indexed;
+}
+
+std::vector<uint8_t> gif_assemble(const std::vector<GifFrame> &frames, const GifPalette &palette,
+                                  const GifIndexed &indexed, int delay_cs) {
+    STRIX_CHECK(delay_cs >= 0 && delay_cs <= 65535, "delay_cs ", delay_cs, " must be in [0, 65535]");
+    STRIX_CHECK(indexed.size() == frames.size(), "indexed has ", indexed.size(), " frames, expected ", frames.size());
+    for (size_t f = 0; f < frames.size(); ++f) {
+        const size_t n = (size_t)frames[f].width * (size_t)frames[f].height;
+        STRIX_CHECK(indexed[f].size() == n, "frame ", f, " has ", indexed[f].size(), " indices, expected ", n);
     }
 
     // ---- assemble the GIF89a file ----
@@ -358,6 +371,28 @@ std::vector<uint8_t> encode_animated_gif(const std::vector<GifFrame> &frames, in
         append_lzw_data_block(indexed[f], out);
     }
     out.push_back(0x3B);  // trailer
+    return out;
+}
+
+std::vector<uint8_t> encode_animated_gif(const std::vector<GifFrame> &frames, int delay_cs) {
+    if (frames.empty()) return {};  // documented: empty input => empty output
+    // Optional stage timing (STRIX_GIF_TIME=1): zero cost when unset.
+    const bool kTime = std::getenv("STRIX_GIF_TIME") != nullptr;
+    const auto gif_t0 = std::chrono::steady_clock::now();
+    const GifPalette palette = gif_build_palette(frames);
+    const auto gif_t1 = std::chrono::steady_clock::now();
+    const GifIndexed indexed = gif_quantize_cpu(frames, palette);
+    const auto gif_t2 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> out = gif_assemble(frames, palette, indexed, delay_cs);
+    if (kTime) {
+        const auto gif_t3 = std::chrono::steady_clock::now();
+        const auto ms = [](const auto &a, const auto &b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::fprintf(stderr,
+                     "gif: frames=%zu median_cut=%.0fms quantize=%.0fms lzw+assemble=%.0fms total=%.0fms\n",
+                     frames.size(), ms(gif_t0, gif_t1), ms(gif_t1, gif_t2), ms(gif_t2, gif_t3), ms(gif_t0, gif_t3));
+    }
     return out;
 }
 

@@ -242,7 +242,7 @@ strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/l
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
     kernels/clamped_relu2.hip kernels/gdp.hip kernels/txt_attn.hip kernels/vae.hip kernels/wan_vae.hip
-    kernels/wan_dit.hip kernels/wan_txt.hip kernels/ltx2_dit.hip kernels/ltx2_voc.hip)
+    kernels/wan_dit.hip kernels/wan_txt.hip kernels/ltx2_dit.hip kernels/ltx2_voc.hip kernels/gif_quant.hip)
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_kernels PUBLIC strix_rocm strix_formats)
 
@@ -373,6 +373,8 @@ strix_add_exe(bench_token_mask strix_serve)
 strix_add_exe(check_qwen_tokenizer strix_serve)
 strix_add_exe(check_wan_tokenizer strix_serve)
 strix_add_exe(test_gif_encoder strix_serve)
+strix_add_exe(bench_gif strix_serve)
+strix_add_exe(test_gif_quant strix_serve strix_kernels)
 strix_add_exe(test_online_mtp_lut strix_serve)
 strix_add_exe(test_leviathan_sampler strix_serve)
 strix_add_exe(bench_logprob strix_serve)
