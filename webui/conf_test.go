@@ -253,3 +253,53 @@ func TestReadFafArchAndMistral5Summary(t *testing.T) {
 		t.Fatalf("explicit ID lost: %+v", alias)
 	}
 }
+
+func TestSummaryNgramInRAM(t *testing.T) {
+	dir := t.TempDir()
+	qw := filepath.Join(dir, "qw.faf")
+	tok := filepath.Join(dir, "tokenizer.json")
+	ngram := filepath.Join(dir, "ngram.table")
+	writeTestFaf(t, qw, "qwen4moe")
+	must(t, os.WriteFile(tok, []byte("{}"), 0o644))
+	must(t, os.WriteFile(ngram, make([]byte, 4096), 0o644))
+
+	m5 := filepath.Join(dir, "m5.faf")
+	writeTestFaf(t, m5, "mistral5")
+
+	profDir := filepath.Join(dir, "profiles")
+	must(t, os.MkdirAll(profDir, 0o755))
+	a := &app{dir: profDir}
+
+	must(t, os.WriteFile(filepath.Join(profDir, "off.conf"),
+		[]byte("weights = "+qw+"\nngram = "+ngram+"\ntokenizer = "+tok+"\nngram-in-ram = off\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(profDir, "on.conf"),
+		[]byte("weights = "+qw+"\nngram = "+ngram+"\ntokenizer = "+tok+"\nngram-in-ram = on\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(profDir, "missing.conf"),
+		[]byte("weights = "+qw+"\nngram = "+filepath.Join(dir, "nope.table")+"\ntokenizer = "+tok+"\nngram-in-ram = on\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(profDir, "m5.conf"),
+		[]byte("weights = "+m5+"\nngram = "+ngram+"\ntokenizer = "+tok+"\nngram-in-ram = on\n"), 0o644))
+
+	off, err := a.summary("off")
+	must(t, err)
+	if off.NgramInRAM || off.NgramBytes != nil {
+		t.Fatalf("ngram-in-ram=off should omit ngram bytes: %+v", off)
+	}
+
+	on, err := a.summary("on")
+	must(t, err)
+	if !on.NgramInRAM || on.NgramBytes == nil || *on.NgramBytes != 4096 {
+		t.Fatalf("ngram-in-ram=on summary = %+v, want ngram_in_ram=true ngram_bytes=4096", on)
+	}
+
+	miss, err := a.summary("missing")
+	must(t, err)
+	if miss.NgramInRAM || miss.NgramBytes != nil || !slices.Equal(miss.Missing, []string{"ngram"}) {
+		t.Fatalf("missing ngram summary = %+v, want ngram omitted and missing=[ngram]", miss)
+	}
+
+	ms, err := a.summary("m5")
+	must(t, err)
+	if ms.NgramInRAM || ms.NgramBytes != nil {
+		t.Fatalf("mistral5 should ignore ngram-in-ram: %+v", ms)
+	}
+}

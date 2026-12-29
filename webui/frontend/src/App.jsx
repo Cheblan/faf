@@ -31,7 +31,7 @@ import Status from './Status.jsx';
 import { cardSurface, ease, mono } from './theme.jsx';
 import { ConfirmDialog, CopyBlock, Empty } from './ui.jsx';
 import { UpdateChip } from './UpdateCheck.jsx';
-import { api, gib, usePoll } from './util.js';
+import { api, gib, profileBytes, usePoll } from './util.js';
 
 const PAGES = [
   ['models', 'Models', ViewInArOutlined, ViewInArRounded],
@@ -347,7 +347,8 @@ export default function App() {
     const find = (n) => profiles.find((p) => p.name === n);
     const model = liveModel || find(engine.profile)?.model_id || engine.profile;
     const next = find(switching ? target : engine.profile);
-    const size = next?.weights_bytes ? ` (${gib(next.weights_bytes)})` : '';
+    const nextBytes = profileBytes(next);
+    const size = nextBytes ? ` (${gib(nextBytes)})` : '';
     const busy = health?.busy_slots ?? 0;
     const cut = busy ? ` ${busy} ${busy === 1 ? 'request' : 'requests'} in progress will be cut off.` : '';
 

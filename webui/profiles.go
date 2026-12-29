@@ -78,6 +78,8 @@ type profileSummary struct {
 	Arch          string            `json:"arch,omitempty"`
 	WeightsOK     bool              `json:"weights_ok"`
 	WeightsBytes  *int64            `json:"weights_bytes"`
+	NgramBytes    *int64            `json:"ngram_bytes,omitempty"`
+	NgramInRAM    bool              `json:"ngram_in_ram,omitempty"`
 	Missing       []string          `json:"missing"`
 	PathIssues    []pathCheckResult `json:"path_issues,omitempty"`
 	Slots         *string           `json:"slots"`
@@ -503,6 +505,14 @@ func (s *profileSummary) modelFiles(effective, own map[string]string) []pathChec
 	// Before the weights arrive, avoid reporting the checker's default Qwen
 	// table as a missing Mistral file. A local weights header takes precedence.
 	mistral := s.Arch == "mistral5"
+	if !mistral && effective["ngram-in-ram"] == "on" {
+		if ngram, ok := effective["ngram"]; ok && ngram != "" {
+			if info, err := os.Stat(ngram); err == nil && info.Mode().IsRegular() {
+				size := info.Size()
+				s.NgramBytes, s.NgramInRAM = &size, true
+			}
+		}
+	}
 	for _, key := range fileKeys {
 		if key == "ngram" && mistral {
 			continue

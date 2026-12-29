@@ -47,6 +47,15 @@ export const count = (n) => Number(n).toLocaleString('en-US', { maximumFractionD
 // Non-breaking spaces keep a number and its unit on one line.
 export const gib = (bytes) => (bytes == null ? null : `${(bytes / 2 ** 30).toFixed(1)}\u00a0GiB`);
 
+// Total resident size shown for a profile: weights plus the n-gram table when
+// ngram-in-ram is enabled and the table file is present.
+export function profileBytes(profile) {
+  if (profile?.weights_bytes == null) return null;
+  return profile.ngram_in_ram && profile.ngram_bytes != null
+    ? profile.weights_bytes + profile.ngram_bytes
+    : profile.weights_bytes;
+}
+
 export function profileProblem(profile, engine) {
   if (!profile) return '';
   const { missing, path_issues: issues } = profile;
