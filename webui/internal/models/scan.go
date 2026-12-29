@@ -38,6 +38,25 @@ func (m LocalModel) StatusLabel() string {
 	}
 }
 
+// DirBytes returns the total byte size of regular files directly inside dirPath
+// (including .part partial downloads and sidecars).
+func DirBytes(dirPath string) int64 {
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
 // InspectLocalDir inspects one model folder for .faf weights, partials, and sidecars.
 func InspectLocalDir(dirPath string) (weights []string, totalBytes int64, hasPartial bool, ngram, tok string) {
 	entries, err := os.ReadDir(dirPath)

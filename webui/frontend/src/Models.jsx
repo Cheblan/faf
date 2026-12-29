@@ -544,8 +544,42 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
   const [source, setSource] = useState(null);
   const [creating, setCreating] = useState(null);
   const [deleting, setDeleting] = useState(null);
+  const [diskModels, setDiskModels] = useState([]);
 
   const [notice, setNotice] = useState('');
+
+  const loadDisk = async () => {
+    try {
+      const res = await api('/api/models/disk');
+      setDiskModels(Array.isArray(res?.models) ? res.models : []);
+    } catch {
+      setDiskModels([]);
+    }
+  };
+
+  useEffect(() => {
+    if (!offline) loadDisk();
+  }, [offline, data?.profiles?.length, downloads?.job?.state]);
+
+  const extraDisk = diskModels.filter((m) => m.has_partial || !m.profiles || m.profiles.length === 0);
+
+  const removeDiskFolder = (m) =>
+    ask({
+      title: `Delete ${m.dir}?`,
+      body: `Deletes ${m.path}${m.size_bytes ? ` (${gib(m.size_bytes)})` : ''}, including any partial downloads.`,
+      confirm: 'Delete files',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await api(`/api/models/disk/${encodeURIComponent(m.dir)}`, { method: 'DELETE' });
+          setNotice(`Deleted ${m.dir}`);
+        } catch (e) {
+          notify(e.message);
+        }
+        await refresh();
+        loadDisk();
+      },
+    });
 
   return (
     <section aria-labelledby="profiles-heading">
@@ -647,8 +681,54 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
           onDone={async (msg) => {
             setNotice(msg);
             await refresh();
+            loadDisk();
           }}
         />
+      )}
+
+      {extraDisk.length > 0 && (
+        <Box sx={{ mt: 3 }}>
+          <Typography variant="subtitle2" sx={{ color: 'text.secondary', mb: 1, fontWeight: 600 }}>
+            Unlinked &amp; partial model folders
+          </Typography>
+          <Box component="ul" sx={{ listStyle: 'none', p: 0, m: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
+            {extraDisk.map((m) => {
+              const status = m.has_partial && !m.default_weights ? 'Partial download' : m.has_partial ? `${m.default_weights} + partial` : m.default_weights;
+              return (
+                <Box
+                  component="li"
+                  key={m.dir}
+                  sx={{
+                    ...cardSurface,
+                    px: 2,
+                    py: 1.25,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 2,
+                  }}
+                >
+                  <Box sx={{ flex: 1, minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 600, wordBreak: 'break-all' }}>
+                      {m.dir}
+                    </Typography>
+                    <Typography variant="caption" sx={{ color: 'text.secondary', fontFamily: mono, display: 'block', wordBreak: 'break-all' }}>
+                      {status} · {m.path}
+                    </Typography>
+                  </Box>
+                  <Typography variant="body2" sx={{ fontFamily: mono, color: 'text.secondary', whiteSpace: 'nowrap' }}>
+                    {gib(m.size_bytes)}
+                  </Typography>
+                  <IconAction
+                    label={`Delete ${m.dir}`}
+                    icon={DeleteOutlineRounded}
+                    disabled={offline}
+                    onClick={() => removeDiskFolder(m)}
+                  />
+                </Box>
+              );
+            })}
+          </Box>
+        </Box>
       )}
     </section>
   );

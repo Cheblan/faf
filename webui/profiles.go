@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"faf/webui/internal/models"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -806,6 +807,119 @@ func (a *app) delete(name string) error {
 	return a.deleteWithTarget(name, "profile")
 }
 
+type diskModelEntry struct {
+	Dir        string   `json:"dir"`
+	Path       string   `json:"path"`
+	SizeBytes  int64    `json:"size_bytes"`
+	HasPartial bool     `json:"has_partial"`
+	Weights    []string `json:"weights,omitempty"`
+	DefaultW   string   `json:"default_weights,omitempty"`
+	Profiles   []string `json:"profiles,omitempty"`
+}
+
+func (a *app) listDiskModels() []diskModelEntry {
+	root := a.modelsDir
+	if root == "" {
+		root = "/models"
+	}
+	root = filepath.Clean(root)
+	linked := make(map[string][]string)
+	for _, name := range a.names() {
+		data, err := a.read(name)
+		if err != nil {
+			continue
+		}
+		eff, _ := a.values(data)
+		if w := strings.TrimSpace(eff["weights"]); w != "" {
+			d := filepath.Clean(filepath.Dir(w))
+			linked[d] = append(linked[d], name)
+		}
+	}
+	out := []diskModelEntry{}
+	for _, m := range models.ScanLocal(root) {
+		if len(m.Weights) == 0 && !m.HasPartial {
+			continue
+		}
+		clean := filepath.Clean(m.Path)
+		out = append(out, diskModelEntry{
+			Dir:        m.Dir,
+			Path:       clean,
+			SizeBytes:  models.DirBytes(clean),
+			HasPartial: m.HasPartial,
+			Weights:    m.Weights,
+			DefaultW:   m.DefaultW,
+			Profiles:   linked[clean],
+		})
+	}
+	return out
+}
+
+func (a *app) deleteModelFolderLocked(dir string) error {
+	root := a.modelsDir
+	if root == "" {
+		root = "/models"
+	}
+	root = filepath.Clean(root)
+	dir = filepath.Clean(dir)
+	if dir == root || !strings.HasPrefix(dir, root+string(filepath.Separator)) {
+		return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
+	}
+	if filepath.Base(dir) == "prompt-cache" {
+		return fail(http.StatusForbidden, "refusing to delete prompt-cache directory")
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fail(http.StatusNotFound, "model directory not found: %s", dir)
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return fail(http.StatusBadRequest, "model path is not a directory: %s", dir)
+	}
+	a.downloads.mu.Lock()
+	dlRunning := a.downloads.job.State == "running"
+	dlID := a.downloads.job.ID
+	a.downloads.mu.Unlock()
+	if dlRunning {
+		for _, m := range a.downloads.models {
+			if m.ID == dlID && filepath.Clean(filepath.Join(root, m.Dir)) == dir {
+				return fail(http.StatusConflict, "a download is running for %s; cancel it first", filepath.Base(dir))
+			}
+		}
+	}
+	for _, other := range a.names() {
+		if !a.uses(other) {
+			continue
+		}
+		odata, oerr := a.read(other)
+		if oerr != nil {
+			continue
+		}
+		oeff, _ := a.values(odata)
+		ow := strings.TrimSpace(oeff["weights"])
+		if ow != "" && filepath.Clean(filepath.Dir(ow)) == dir {
+			return fail(http.StatusConflict, "%s is using these weights; stop the engine first", other)
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
+func (a *app) deleteDiskModel(dirName string) error {
+	if dirName == "" || dirName == "." || dirName == ".." || strings.ContainsAny(dirName, `/\`) {
+		return fail(http.StatusBadRequest, "invalid model directory name %q", dirName)
+	}
+	a.actionMu.Lock()
+	defer a.actionMu.Unlock()
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
+	root := a.modelsDir
+	if root == "" {
+		root = "/models"
+	}
+	return a.deleteModelFolderLocked(filepath.Join(filepath.Clean(root), dirName))
+}
+
 func (a *app) deleteWithTarget(name, target string) error {
 	if target == "" {
 		target = "profile"
@@ -832,51 +946,7 @@ func (a *app) deleteWithTarget(name, target string) error {
 		if w == "" {
 			return fail(http.StatusBadRequest, "%s has no weights path configured", name)
 		}
-		root := a.modelsDir
-		if root == "" {
-			root = "/models"
-		}
-		root = filepath.Clean(root)
-		dir := filepath.Clean(filepath.Dir(w))
-		if dir == root || !strings.HasPrefix(dir, root+string(filepath.Separator)) {
-			return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
-		}
-		info, err := os.Lstat(dir)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return fail(http.StatusNotFound, "model directory not found: %s", dir)
-			}
-			return err
-		}
-		if !info.IsDir() {
-			return fail(http.StatusBadRequest, "model path is not a directory: %s", dir)
-		}
-		a.downloads.mu.Lock()
-		dlRunning := a.downloads.job.State == "running"
-		dlID := a.downloads.job.ID
-		a.downloads.mu.Unlock()
-		if dlRunning {
-			for _, m := range a.downloads.models {
-				if m.ID == dlID && filepath.Clean(filepath.Join(root, m.Dir)) == dir {
-					return fail(http.StatusConflict, "a download is running for %s; cancel it first", filepath.Base(dir))
-				}
-			}
-		}
-		for _, other := range a.names() {
-			if !a.uses(other) {
-				continue
-			}
-			odata, oerr := a.read(other)
-			if oerr != nil {
-				continue
-			}
-			oeff, _ := a.values(odata)
-			ow := strings.TrimSpace(oeff["weights"])
-			if ow != "" && filepath.Clean(filepath.Dir(ow)) == dir {
-				return fail(http.StatusConflict, "%s is using these weights; stop the engine first", other)
-			}
-		}
-		if err := os.RemoveAll(dir); err != nil {
+		if err := a.deleteModelFolderLocked(filepath.Dir(w)); err != nil {
 			return err
 		}
 	}

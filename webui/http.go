@@ -154,6 +154,14 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, map[string]any{"groups": groups}, err
 	case get && path == "/api/paths":
 		return http.StatusOK, a.paths(), nil
+	case get && path == "/api/models/disk":
+		return http.StatusOK, map[string]any{"models": a.listDiskModels()}, nil
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/api/models/disk/"):
+		dirName, err := url.PathUnescape(strings.TrimPrefix(path, "/api/models/disk/"))
+		if err != nil {
+			return 0, nil, fail(http.StatusBadRequest, "bad directory name")
+		}
+		return http.StatusOK, done, a.deleteDiskModel(dirName)
 	case get && path == "/api/downloads":
 		return http.StatusOK, a.downloadStatus(), nil
 	case get && path == "/api/downloads/inspect":

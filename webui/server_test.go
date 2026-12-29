@@ -476,6 +476,24 @@ func TestDeleteProfileTargets(t *testing.T) {
 		t.Fatalf("expected dirB deleted, got err=%v", err)
 	}
 	e.call("GET", "/api/profiles/pb", nil, 404)
+
+	// Unlinked & partial folders via /api/models/disk
+	partDir := filepath.Join(modelsRoot, "partial-model")
+	cacheDir := filepath.Join(modelsRoot, "prompt-cache")
+	must(t, os.MkdirAll(partDir, 0o755))
+	must(t, os.MkdirAll(cacheDir, 0o755))
+	must(t, os.WriteFile(filepath.Join(partDir, ".weights.faf.abc.part"), []byte("12345"), 0o644))
+	disk := e.get("/api/models/disk")
+	items, _ := disk["models"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 disk model folder, got %v", items)
+	}
+	e.call("DELETE", "/api/models/disk/prompt-cache", nil, 403)
+	e.call("DELETE", "/api/models/disk/..%2Fetc", nil, 400)
+	e.call("DELETE", "/api/models/disk/partial-model", nil, 200)
+	if _, err := os.Stat(partDir); !os.IsNotExist(err) {
+		t.Fatalf("expected partial-model deleted, got err=%v", err)
+	}
 }
 
 func TestWithoutTheChecker(t *testing.T) {
