@@ -405,13 +405,64 @@ void Mistral5Model::set_lora(const LoraAdapter &adapter) {
         descs.push_back({bi.mixer, bi.ffn});
         n_sub += (bi.ffn == '-' || bi.ffn == 'E') ? 2 : 1;
     }
-    const LoraModelSpec spec = make_mistral5_lora_spec(
+    const bool hf_layout = adapter.is_hf_block_indexed();
+    const LoraModelSpec check_spec = make_mistral5_lora_spec(
         "Mistral5", dims_.d, dims_.vocab, descs, dims_.q_dim(), dims_.kv_dim(), dims_.idx_heads,
         dims_.idx_dim, dims_.hidden_dim, dims_.exp_hidden, dims_.exp_latent, dims_.gdp_hk, dims_.gdp_hv,
-        dims_.gdp_dk, dims_.gdp_dv, dims_.gdp_nh);
-    adapter.check_model(spec);
+        dims_.gdp_dk, dims_.gdp_dv, dims_.gdp_nh, hf_layout);
+    adapter.check_model(check_spec);
     if (adapter.is_noop()) return;
-    LoraDevice dev = upload_hidden_lora_device(adapter, spec, n_sub, [](int64_t, LoraTargetKind k, bool &ia, bool &im) {
+    LoraAdapter canonical_holder;
+    const LoraAdapter *upload_src = &adapter;
+    LoraModelSpec native_spec = check_spec;
+    if (hf_layout) {
+        std::vector<int64_t> m_sub_of(dims_.blocks.size(), -1);
+        std::vector<int64_t> f_sub_of(dims_.blocks.size(), -1);
+        int64_t cur = 0;
+        for (size_t b = 0; b < dims_.blocks.size(); ++b) {
+            const int64_t ms = cur++;
+            m_sub_of[b] = ms;
+            if (dims_.blocks[b].ffn == '-') f_sub_of[b] = cur++;
+            else if (dims_.blocks[b].ffn == 'E') { f_sub_of[b] = ms; cur++; }
+        }
+        canonical_holder = adapter;
+        for (LoraModule &m : canonical_holder.modules) {
+            if (lora_target_is_lm_head(m.target)) continue;
+            const int64_t b = m.layer;
+            FAF_CHECK(b >= 0 && (size_t)b < dims_.blocks.size(), "Mistral5Model::set_lora: block ", b, " out of range");
+            m.hf_layout = false;
+            switch (m.target) {
+            case LoraTargetKind::QProj: m.target = LoraTargetKind::MistralWq; m.layer = m_sub_of[(size_t)b]; break;
+            case LoraTargetKind::KProj: m.target = LoraTargetKind::MistralWk; m.layer = m_sub_of[(size_t)b]; break;
+            case LoraTargetKind::VProj: m.target = LoraTargetKind::MistralWv; m.layer = m_sub_of[(size_t)b]; break;
+            case LoraTargetKind::OProj: m.target = LoraTargetKind::MistralWo; m.layer = m_sub_of[(size_t)b]; break;
+            case LoraTargetKind::MistralGdpInProjQkv:
+            case LoraTargetKind::MistralWoGate:
+            case LoraTargetKind::MistralWo:
+            case LoraTargetKind::MistralIdxWqB:
+                m.layer = m_sub_of[(size_t)b];
+                break;
+            case LoraTargetKind::MistralFfnW1:
+            case LoraTargetKind::MistralFfnW2:
+            case LoraTargetKind::MistralSharedW1:
+            case LoraTargetKind::MistralSharedW2:
+            case LoraTargetKind::MistralMoeDownProj:
+            case LoraTargetKind::MistralMoeUpProj:
+                m.layer = f_sub_of[(size_t)b];
+                break;
+            default:
+                FAF_FAIL("Mistral5Model::set_lora: unexpected target '", lora_target_name(m.target), "'");
+            }
+            FAF_CHECK(m.layer >= 0, "Mistral5Model::set_lora: block ", b, " has no matching sub-layer for '",
+                      lora_target_name(m.target), "'");
+        }
+        native_spec = make_mistral5_lora_spec(
+            "Mistral5", dims_.d, dims_.vocab, descs, dims_.q_dim(), dims_.kv_dim(), dims_.idx_heads,
+            dims_.idx_dim, dims_.hidden_dim, dims_.exp_hidden, dims_.exp_latent, dims_.gdp_hk, dims_.gdp_hv,
+            dims_.gdp_dk, dims_.gdp_dv, dims_.gdp_nh, false);
+        upload_src = &canonical_holder;
+    }
+    LoraDevice dev = upload_hidden_lora_device(*upload_src, native_spec, n_sub, [](int64_t, LoraTargetKind k, bool &ia, bool &im) {
         switch (k) {
         case LoraTargetKind::MistralFfnW1:
         case LoraTargetKind::MistralFfnW2:
@@ -1776,6 +1827,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             const int64_t gq = dm.gdp_hk * dm.gdp_dk;
             const int64_t gk = dm.gdp_hk * dm.gdp_nh * dm.gdp_dk;
             const int64_t gld = gdp_c + gdp_o;
+            model_.lora().apply(b_m_sub, LoraTargetKind::MistralGdpInProjQkv, x_buf_.get(), proj_dst, T, gld, 0, act, act, lora_z_, stream_);
             model_.lora().apply(b_m_sub, LoraTargetKind::MistralWq, x_buf_.get(), proj_dst, T, gld, 0, act, act, lora_z_, stream_);
             model_.lora().apply(b_m_sub, LoraTargetKind::MistralWk, x_buf_.get(), proj_dst, T, gld, gq, act, act, lora_z_, stream_);
             model_.lora().apply(b_m_sub, LoraTargetKind::MistralWv, x_buf_.get(), proj_dst, T, gld, gq + gk, act, act, lora_z_, stream_);

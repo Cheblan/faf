@@ -1339,7 +1339,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         for (const auto &bi : D.blocks) descs.push_back({bi.mixer, bi.ffn});
         m5_full_lora->check_model(make_mistral5_lora_spec(
             weights, D.d, D.vocab, descs, D.q_dim(), D.kv_dim(), D.idx_heads, D.idx_dim, D.hidden_dim,
-            D.exp_hidden, D.exp_latent, D.gdp_hk, D.gdp_hv, D.gdp_dk, D.gdp_dv, D.gdp_nh));
+            D.exp_hidden, D.exp_latent, D.gdp_hk, D.gdp_hv, D.gdp_dk, D.gdp_dv, D.gdp_nh,
+            m5_full_lora->is_hf_block_indexed()));
     }
 
     std::vector<int32_t> compact_ids;
