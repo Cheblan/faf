@@ -400,7 +400,7 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "startup memory check: adapt (start with RAM caches turned down, each step logged) or fail (refuse to start "
          "when MemAvailable after loading is short of the prompt cache margin plus one full-capacity state, naming "
          "settings that fit)"},
-        {"prompt-cache-idle-s", K::Number, 0, 1e7, "300",
+        {"prompt-cache-idle-s", K::Number, 0, 1e7, "0",
          "RAM tier: an entry idle this many seconds is written to disk; 0 = evict-only (write to disk only on RAM pressure or shutdown)"},
         {"prompt-cache-write-gib-per-hour", K::Number, 0, 1e6, "48",
          "RAM tier: disk write budget in GiB per hour; 0 = no limit"},

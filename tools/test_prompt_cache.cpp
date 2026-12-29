@@ -286,11 +286,11 @@ void test_evict_only_mode() {
 void test_config_options() {
     ServerSettings s(faf_server_options("/tmp/models"));
     FAF_CHECK(s.text("prompt-cache") == "on", "default prompt-cache should be 'on'");
-    FAF_CHECK(s.number("prompt-cache-idle-s") == 300.0, "default prompt-cache-idle-s should be 300");
+    FAF_CHECK(s.number("prompt-cache-idle-s") == 0.0, "default prompt-cache-idle-s should be 0 (evict-only)");
 
-    s.load({"--prompt-cache", "ram", "--prompt-cache-idle-s", "0"});
+    s.load({"--prompt-cache", "ram", "--prompt-cache-idle-s", "300"});
     FAF_CHECK(s.text("prompt-cache") == "ram", "expected prompt-cache=ram");
-    FAF_CHECK(s.number("prompt-cache-idle-s") == 0.0, "expected prompt-cache-idle-s=0");
+    FAF_CHECK(s.number("prompt-cache-idle-s") == 300.0, "expected prompt-cache-idle-s=300");
     std::printf("  [PASS] test_config_options\n");
 }
 

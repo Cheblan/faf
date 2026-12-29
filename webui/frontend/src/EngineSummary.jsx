@@ -1,5 +1,5 @@
 import ArticleRounded from '@mui/icons-material/ArticleRounded';
-import CheckCircleRounded from '@mui/icons-material/CheckCircleRounded';
+import PlayCircleRounded from '@mui/icons-material/PlayCircleRounded';
 import CloudOffRounded from '@mui/icons-material/CloudOffRounded';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import ErrorRounded from '@mui/icons-material/ErrorRounded';
@@ -22,7 +22,7 @@ import { duration, profileProblem } from './util.js';
 
 // Every state has its own icon, word, and monolith token — color is never the only signal.
 const STATES = {
-  running: ['Running', CheckCircleRounded, 'monolithHero', 'monolithHeroInk', 'hero'],
+  running: ['Running', PlayCircleRounded, 'monolithHero', 'monolithHeroInk', 'hero'],
   starting: ['Starting', HourglassTopRounded, 'primaryContainer', 'onPrimaryContainer', 'hero'],
   stopping: ['Stopping', HourglassTopRounded, 'primaryContainer', 'onPrimaryContainer', 'hero'],
   stopped: ['Stopped', StopCircleRounded, 'monolithStopped', 'monolithStoppedInk', 'neutral'],

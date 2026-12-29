@@ -176,7 +176,7 @@ Matching formats and servers with more slots keep the usual wait.
 | `prompt-cache-gib` | `Int` | `0` to `4096` | `128` | Maximum combined disk storage allocation (in GiB) across all model subdirectories in `prompt-cache-dir`. |
 | `prompt-cache-ram-margin-gib`| `Int` | `0` to `64` | `8` | Host RAM safety floor (in GiB); when free RAM drops below this margin, idle snapshots are flushed from RAM to NVMe. |
 | `low-memory` | `Text` | `adapt`, `fail` | `adapt` | Memory governor behavior: `adapt` (smoothly evicts RAM tier caches under pressure) or `fail` (refuses startup if RAM floor is violated). |
-| `prompt-cache-idle-s` | `Number` | `0` to `1e7` | `300` | Session idle timeout (seconds) before spilling inactive RAM snapshots to NVMe; `0` = evict-only (write to disk only on RAM pressure or shutdown). |
+| `prompt-cache-idle-s` | `Number` | `0` to `1e7` | `0` | Session idle timeout (seconds) before spilling inactive RAM snapshots to NVMe; `0` = evict-only (write to disk only on RAM pressure or shutdown). |
 | `prompt-cache-write-gib-per-hour` | `Int` | `1` to `1024` | `48` | Maximum disk write bandwidth throttle (GiB/hour) to protect NVMe endurance. |
 | `prompt-cache-disk-free-gib` | `Int` | `1` to `1024` | `32` | Minimum free disk space floor required before pausing snapshot persistence. |
 | `prompt-cache-checkpoints` | `Int` | `1` to `64` | `16` | Maximum full session checkpoints retained per conversation. |
@@ -314,7 +314,7 @@ prompt-cache = on               # on (RAM + disk) | ram (RAM-only, zero disk I/O
 prompt-cache-dir = /models/prompt-cache
 prompt-cache-gib = 128
 prompt-cache-ram-margin-gib = 8
-prompt-cache-idle-s = 300       # 0 = evict-only (write to disk only on RAM pressure or shutdown)
+prompt-cache-idle-s = 0         # 0 = evict-only (write to disk only on RAM pressure or shutdown)
 prompt-cache-write-gib-per-hour = 48
 prompt-cache-disk-free-gib = 32
 prompt-cache-checkpoints = 16
@@ -404,7 +404,7 @@ prompt-cache = on               # on (RAM + disk) | ram (RAM-only, zero disk I/O
 prompt-cache-dir = /models/prompt-cache
 prompt-cache-gib = 128
 prompt-cache-ram-margin-gib = 8
-prompt-cache-idle-s = 300       # 0 = evict-only (write to disk only on RAM pressure or shutdown)
+prompt-cache-idle-s = 0         # 0 = evict-only (write to disk only on RAM pressure or shutdown)
 prompt-cache-write-gib-per-hour = 48
 prompt-cache-disk-free-gib = 32
 prompt-cache-checkpoints = 16
