@@ -55,3 +55,42 @@ func TestActivateAndList(t *testing.T) {
 		t.Fatalf("got url %q, want http://127.0.0.1:5302", u)
 	}
 }
+
+func TestCreateForModelAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	seed := t.TempDir()
+	if err := os.WriteFile(filepath.Join(seed, "faf-server.conf"), []byte("host = 0.0.0.0\nport = 5300\nslots = 4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	name, err := CreateForModel(dir, seed, "my-model", "my-model", "/models/my-model/weights.faf", "/models/my-model/ngram.table", "/models/my-model/tokenizer.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "my-model.conf" {
+		t.Fatalf("got %q, want my-model.conf", name)
+	}
+	data, err := Read(dir, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv := ParseQuick(data)
+	if kv["weights"] != "/models/my-model/weights.faf" || kv["model-id"] != "my-model" {
+		t.Fatalf("unexpected kv: %+v", kv)
+	}
+	if err := Activate(dir, name); err != nil {
+		t.Fatal(err)
+	}
+	if err := Delete(dir, name); err == nil {
+		t.Fatal("expected deleting active profile to fail")
+	}
+	other, err := CreateFromTemplate(dir, seed, "other", "faf-server.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Activate(dir, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := Delete(dir, name); err != nil {
+		t.Fatal(err)
+	}
+}

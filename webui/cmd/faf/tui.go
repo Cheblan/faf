@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"faf/webui/internal/metrics"
 	"faf/webui/internal/models"
@@ -28,6 +31,13 @@ const (
 	tabModels
 	tabLogs
 )
+
+type pickerItem struct {
+	label string
+	kind  string // "model" or "template"
+	model models.LocalModel
+	tmpl  string
+}
 
 type tui struct {
 	socket    string
@@ -45,9 +55,11 @@ type tui struct {
 	active      string
 	autostart   bool
 	profList    []profiles.Summary
+	profErr     string
 	profSel     int
-	catalog     []models.CatalogEntry
+	localModels []models.LocalModel
 	modelSel    int
+	linkedProfs map[string][]string
 	logs        []string
 	logOffset   int
 	followLogs  bool
@@ -58,10 +70,18 @@ type tui struct {
 	dlProgress  models.ProgressEvent
 	dlActiveID  string
 	cols, rows  int
+
+	// Overlays
+	pickOpen   bool
+	pickItems  []pickerItem
+	pickSel    int
+	confirmDel string
+	fd         int
+	term       *termState
+	keysPaused atomic.Bool
 }
 
 func runTUI(parentCtx context.Context, o globalOpts) int {
-	cat, _ := models.LoadCatalog()
 	t := &tui{
 		socket:     o.socket,
 		profDir:    o.profiles,
@@ -69,18 +89,19 @@ func runTUI(parentCtx context.Context, o globalOpts) int {
 		checker:    o.checker,
 		engineURL:  o.engineURL,
 		noColor:    os.Getenv("NO_COLOR") != "",
-		catalog:    cat,
 		followLogs: true,
 	}
 	fd := int(os.Stdin.Fd())
+	t.fd = fd
 	ts, err := makeRaw(fd)
 	if err != nil {
 		fmt.Fprintf(o.errOut, "faf tui: requires an interactive terminal: %v\n", err)
 		return 1
 	}
+	t.term = ts
 	defer func() {
 		fmt.Print("\x1b[?25h\x1b[?1049l")
-		ts.restore()
+		t.term.restore()
 	}()
 	fmt.Print("\x1b[?1049h\x1b[?25l")
 	t.cols, t.rows = termSize(fd)
@@ -93,7 +114,7 @@ func runTUI(parentCtx context.Context, o globalOpts) int {
 	defer signal.Stop(winch)
 
 	keys := make(chan string, 16)
-	go readKeys(os.Stdin, keys)
+	go readKeys(os.Stdin, keys, &t.keysPaused)
 
 	t.refresh(ctx)
 	t.render()
@@ -126,9 +147,30 @@ func runTUI(parentCtx context.Context, o globalOpts) int {
 	}
 }
 
-func readKeys(f *os.File, ch chan<- string) {
+type pollFD struct {
+	fd      int32
+	events  int16
+	revents int16
+}
+
+func readKeys(f *os.File, ch chan<- string, paused *atomic.Bool) {
 	buf := make([]byte, 32)
+	pfd := pollFD{fd: int32(f.Fd()), events: 1 /* POLLIN */}
 	for {
+		if paused.Load() {
+			time.Sleep(30 * time.Millisecond)
+			continue
+		}
+		nready, _, errno := syscall.Syscall(syscall.SYS_POLL, uintptr(unsafe.Pointer(&pfd)), 1, 50)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if nready == 0 {
+			continue
+		}
+		if paused.Load() {
+			continue
+		}
 		n, err := f.Read(buf)
 		if err != nil || n == 0 {
 			ch <- "q"
@@ -136,6 +178,8 @@ func readKeys(f *os.File, ch chan<- string) {
 		}
 		s := string(buf[:n])
 		switch s {
+		case "\x1b":
+			ch <- "esc"
 		case "\x1b[A":
 			ch <- "up"
 		case "\x1b[B":
@@ -187,9 +231,19 @@ func (t *tui) refresh(ctx context.Context) {
 	sup := supclient.New(t.socket)
 	st, serr := sup.Status(ctx)
 	snap := metrics.Fetch(ctx, t.url(), 1500*time.Millisecond)
-	list := profiles.List(t.profDir)
+	list, perr := profiles.ListE(t.profDir)
 	active := profiles.Active(t.profDir)
 	state, _ := profiles.ReadState(t.profDir)
+	local := models.ScanLocal(t.modelsDir)
+
+	linked := make(map[string][]string)
+	for _, p := range list {
+		if p.Weights != "" {
+			d := filepath.Clean(filepath.Dir(p.Weights))
+			linked[d] = append(linked[d], p.Name)
+		}
+	}
+
 	var logs []string
 	if serr == nil {
 		logs, _ = sup.Logs(ctx, 300)
@@ -203,10 +257,24 @@ func (t *tui) refresh(ctx context.Context) {
 	}
 	t.snap = snap
 	t.profList = list
+	if perr != nil {
+		if errors.Is(perr, os.ErrPermission) {
+			t.profErr = fmt.Sprintf("permission denied on %s — run: sudo usermod -aG faf $USER && newgrp faf", t.profDir)
+		} else {
+			t.profErr = perr.Error()
+		}
+	} else {
+		t.profErr = ""
+	}
 	t.active = active
 	t.autostart = state.AutostartOnBoot
+	t.localModels = local
+	t.linkedProfs = linked
 	if t.profSel >= len(list) && len(list) > 0 {
 		t.profSel = len(list) - 1
+	}
+	if t.modelSel >= len(local) && len(local) > 0 {
+		t.modelSel = len(local) - 1
 	}
 	if logs != nil {
 		t.logs = logs
@@ -233,8 +301,13 @@ func (t *tui) runAsync(ctx context.Context, label string, fn func() (string, err
 		t.mu.Lock()
 		t.busy = false
 		if err != nil {
-			t.notice = err.Error()
-			t.noticeErr = true
+			if errors.Is(err, context.Canceled) {
+				t.notice = "cancelled"
+				t.noticeErr = false
+			} else {
+				t.notice = err.Error()
+				t.noticeErr = true
+			}
 		} else {
 			t.notice = msg
 			t.noticeErr = false
@@ -245,7 +318,149 @@ func (t *tui) runAsync(ctx context.Context, label string, fn func() (string, err
 	}()
 }
 
+func (t *tui) openNewProfilePicker() {
+	var items []pickerItem
+	for _, m := range t.localModels {
+		if len(m.Weights) > 0 {
+			items = append(items, pickerItem{
+				label: fmt.Sprintf("model: %s (%s)", m.Dir, m.DefaultW),
+				kind:  "model",
+				model: m,
+			})
+		}
+	}
+	for _, tmpl := range profiles.Templates(profiles.DefaultSeedDir) {
+		items = append(items, pickerItem{
+			label: "template: " + tmpl,
+			kind:  "template",
+			tmpl:  tmpl,
+		})
+	}
+	if len(items) == 0 {
+		t.setNotice("no installed models or templates in "+profiles.DefaultSeedDir, true)
+		return
+	}
+	t.pickItems = items
+	t.pickSel = 0
+	t.pickOpen = true
+}
+
+func (t *tui) createProfileFromModel(ctx context.Context, m models.LocalModel) {
+	if len(m.Weights) == 0 {
+		t.setNotice(m.Dir+" has no .faf weights installed yet", true)
+		return
+	}
+	rawName := m.CatalogID
+	if rawName == "" {
+		rawName = strings.TrimSuffix(m.Dir, "-faf")
+	}
+	weightsPath := filepath.Join(m.Path, m.DefaultW)
+	t.runAsync(ctx, "creating profile "+rawName, func() (string, error) {
+		name, err := profiles.CreateForModel(t.profDir, profiles.DefaultSeedDir, rawName, rawName, weightsPath, m.NgramPath, m.TokPath)
+		if err != nil {
+			// If base name exists, append timestamp suffix so creating another variant works.
+			alt := fmt.Sprintf("%s-%d", rawName, time.Now().Unix()%10000)
+			name, err = profiles.CreateForModel(t.profDir, profiles.DefaultSeedDir, alt, rawName, weightsPath, m.NgramPath, m.TokPath)
+			if err != nil {
+				return "", err
+			}
+		}
+		return "created profile " + name + " (press e to edit, Enter to activate)", nil
+	})
+}
+
+func (t *tui) editSelectedProfile(ctx context.Context) {
+	if len(t.profList) == 0 {
+		return
+	}
+	name := t.profList[t.profSel].Name
+	confPath := filepath.Join(t.profDir, name)
+	editor := envOr("VISUAL", envOr("EDITOR", "vi"))
+
+	// Pause key reader cleanly before leaving alt screen so editor gets all input.
+	t.keysPaused.Store(true)
+	time.Sleep(60 * time.Millisecond)
+	fmt.Print("\x1b[?25h\x1b[?1049l")
+	t.term.restore()
+
+	cmd := exec.Command(editor, confPath)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err := cmd.Run()
+
+	// Re-enter raw alt screen.
+	if ts, rerr := makeRaw(t.fd); rerr == nil {
+		t.term = ts
+	}
+	fmt.Print("\x1b[?1049h\x1b[?25l")
+	t.cols, t.rows = termSize(t.fd)
+	t.keysPaused.Store(false)
+
+	if err != nil {
+		t.setNotice("editor failed: "+err.Error(), true)
+	} else if _, serr := os.Stat(t.checker); serr == nil {
+		if cerr := profiles.Check(t.checker, confPath); cerr != nil {
+			t.setNotice(name+" invalid: "+cerr.Error(), true)
+		} else {
+			t.setNotice(name+": saved & valid", false)
+		}
+	} else {
+		t.setNotice(name+": saved", false)
+	}
+	t.refresh(ctx)
+}
+
 func (t *tui) handleKey(ctx context.Context, k string) bool {
+	if t.confirmDel != "" {
+		if k == "y" || k == "Y" {
+			name := t.confirmDel
+			t.confirmDel = ""
+			t.runAsync(ctx, "deleting "+name, func() (string, error) {
+				if err := profiles.Delete(t.profDir, name); err != nil {
+					return "", err
+				}
+				return "deleted " + name, nil
+			})
+		} else {
+			t.confirmDel = ""
+			t.setNotice("delete cancelled", false)
+		}
+		return false
+	}
+
+	if t.pickOpen {
+		switch k {
+		case "esc", "q":
+			t.pickOpen = false
+		case "up", "k":
+			t.pickSel = max(0, t.pickSel-1)
+		case "down", "j":
+			t.pickSel = min(len(t.pickItems)-1, t.pickSel+1)
+		case "enter":
+			item := t.pickItems[t.pickSel]
+			t.pickOpen = false
+			if item.kind == "model" {
+				t.createProfileFromModel(ctx, item.model)
+			} else {
+				base := strings.TrimSuffix(strings.TrimPrefix(item.tmpl, "faf-server."), ".conf")
+				if base == "faf-server" || base == "" {
+					base = fmt.Sprintf("custom-%d", time.Now().Unix()%10000)
+				}
+				t.runAsync(ctx, "creating "+base, func() (string, error) {
+					name, err := profiles.CreateFromTemplate(t.profDir, profiles.DefaultSeedDir, base, item.tmpl)
+					if err != nil {
+						alt := fmt.Sprintf("%s-%d", base, time.Now().Unix()%10000)
+						name, err = profiles.CreateFromTemplate(t.profDir, profiles.DefaultSeedDir, alt, item.tmpl)
+						if err != nil {
+							return "", err
+						}
+					}
+					return "created profile " + name + " (press e to edit)", nil
+				})
+			}
+		}
+		return false
+	}
+
 	switch k {
 	case "q", "Q":
 		return true
@@ -312,6 +527,33 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 			t.logOffset = 0
 			t.followLogs = true
 		}
+	case "n":
+		if t.tab == tabProfiles {
+			t.openNewProfilePicker()
+		} else if t.tab == tabModels && len(t.localModels) > 0 {
+			t.createProfileFromModel(ctx, t.localModels[t.modelSel])
+		}
+	case "e":
+		if t.tab == tabProfiles && len(t.profList) > 0 {
+			t.editSelectedProfile(ctx)
+		}
+	case "d", "D":
+		if t.tab == tabProfiles && len(t.profList) > 0 {
+			p := t.profList[t.profSel]
+			if p.Active {
+				t.setNotice("cannot delete active profile "+p.Name, true)
+			} else {
+				t.confirmDel = p.Name
+				t.setNotice("delete "+p.Name+"? press y to confirm, any other key to cancel", false)
+			}
+		} else if t.tab == tabModels && len(t.localModels) > 0 {
+			m := t.localModels[t.modelSel]
+			if m.CatalogID == "" {
+				t.setNotice(m.Dir+" is a local model (not in catalog)", true)
+			} else {
+				t.startPull(ctx, m.CatalogID)
+			}
+		}
 	case "enter":
 		if t.tab == tabProfiles && len(t.profList) > 0 {
 			name := t.profList[t.profSel].Name
@@ -335,13 +577,16 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 				return "activated " + name, nil
 			})
 		}
-	case "p":
-		if t.tab == tabModels && len(t.catalog) > 0 {
-			t.startPull(ctx, t.catalog[t.modelSel].ID)
-		}
 	case "c":
-		t.cancelDownload()
-		t.setNotice("download cancelled", false)
+		t.mu.Lock()
+		active := t.dlCancel != nil
+		t.mu.Unlock()
+		if !active {
+			t.setNotice("no active download", false)
+		} else {
+			t.cancelDownload()
+			t.setNotice("download cancelled", false)
+		}
 	case "v":
 		if t.tab == tabProfiles && len(t.profList) > 0 {
 			name := t.profList[t.profSel].Name
@@ -351,21 +596,25 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 				}
 				return name + ": config OK", nil
 			})
-		} else if t.tab == tabModels && len(t.catalog) > 0 {
-			id := t.catalog[t.modelSel].ID
-			t.runAsync(ctx, "verifying "+id, func() (string, error) {
-				b, err := models.ResolveBundle(ctx, nil, "", id, "")
+		} else if t.tab == tabModels && len(t.localModels) > 0 {
+			m := t.localModels[t.modelSel]
+			if m.CatalogID == "" {
+				t.setNotice(m.Dir+" is local — no HF manifest to verify", true)
+				return false
+			}
+			t.runAsync(ctx, "verifying "+m.CatalogID, func() (string, error) {
+				b, err := models.ResolveBundle(ctx, nil, "", m.CatalogID, "")
 				if err != nil {
 					return "", err
 				}
-				res, err := models.VerifyBundle(ctx, b, filepath.Join(t.modelsDir, b.Dir))
+				res, err := models.VerifyBundle(ctx, b, m.Path)
 				if err != nil {
 					return "", err
 				}
 				if !res.OK {
-					return "", fmt.Errorf("%s: verification failed (check with `faf models verify %s`)", id, id)
+					return "", fmt.Errorf("%s: verification failed (run: faf models verify %s)", m.CatalogID, m.CatalogID)
 				}
-				return id + ": all files OK", nil
+				return m.CatalogID + ": all files OK", nil
 			})
 		}
 	}
@@ -382,10 +631,10 @@ func (t *tui) move(delta int) {
 		}
 		t.profSel = min(max(t.profSel+delta, 0), len(t.profList)-1)
 	case tabModels:
-		if len(t.catalog) == 0 {
+		if len(t.localModels) == 0 {
 			return
 		}
-		t.modelSel = min(max(t.modelSel+delta, 0), len(t.catalog)-1)
+		t.modelSel = min(max(t.modelSel+delta, 0), len(t.localModels)-1)
 	case tabLogs:
 		if delta < 0 {
 			t.followLogs = false
@@ -410,7 +659,7 @@ func (t *tui) startPull(parent context.Context, id string) {
 	t.dlCancel = cancel
 	t.dlActiveID = id
 	t.dlProgress = models.ProgressEvent{Phase: "resolving", File: id}
-	t.notice = "pulling " + id + "..."
+	t.notice = "downloading " + id + "..."
 	t.noticeErr = false
 	t.mu.Unlock()
 
@@ -421,11 +670,16 @@ func (t *tui) startPull(parent context.Context, id string) {
 			t.dlCancel = nil
 			t.dlActiveID = ""
 			t.mu.Unlock()
+			t.refresh(parent)
 			t.render()
 		}()
 		b, err := models.ResolveBundle(ctx, nil, "", id, "")
 		if err != nil {
-			t.setNotice(err.Error(), true)
+			if errors.Is(err, context.Canceled) {
+				t.setNotice("download cancelled", false)
+			} else {
+				t.setNotice(err.Error(), true)
+			}
 			return
 		}
 		var lastDraw time.Time
@@ -449,10 +703,14 @@ func (t *tui) startPull(parent context.Context, id string) {
 			},
 		})
 		if err != nil {
-			t.setNotice(err.Error(), true)
+			if errors.Is(err, context.Canceled) {
+				t.setNotice("download cancelled", false)
+			} else {
+				t.setNotice(err.Error(), true)
+			}
 			return
 		}
-		t.setNotice("downloaded "+id, false)
+		t.setNotice("downloaded "+id+" (press n to create a profile)", false)
 	}()
 }
 
@@ -473,8 +731,6 @@ func (t *tui) render() {
 	if rows < 12 {
 		rows = 24
 	}
-	// Explicit row positioning prevents flicker and ensures long lines never
-	// wrap and scroll the header off the top of the terminal.
 	writeRow := func(row int, s string) {
 		fmt.Fprintf(&b, "\x1b[%d;1H%s\x1b[K", row, truncANSI(s, cols))
 	}
@@ -512,13 +768,17 @@ func (t *tui) render() {
 		writeRow(rows-1, "")
 	}
 	footer := "tab/1-4 views · s start · x stop · r restart · a autostart · q quit"
-	switch t.tab {
-	case tabProfiles:
-		footer = "↑/↓ select · enter activate+restart · v check cfg · tab views · q quit"
-	case tabModels:
-		footer = "↑/↓ select · p pull/resume · c cancel · v verify · tab views · q quit"
-	case tabLogs:
-		footer = "↑/↓/pgup/pgdn scroll · G follow tail · tab views · q quit"
+	if t.pickOpen {
+		footer = "↑/↓ select · enter create profile · esc cancel"
+	} else {
+		switch t.tab {
+		case tabProfiles:
+			footer = "↑/↓ select · enter activate · n new · e edit · d del · v check · q quit"
+		case tabModels:
+			footer = "↑/↓ select · d download/resume · c cancel · v verify · n new profile · q quit"
+		case tabLogs:
+			footer = "↑/↓/pgup/pgdn scroll · G follow tail · tab views · q quit"
+		}
 	}
 	writeRow(rows, t.color("90", trunc(footer, cols)))
 	t.mu.Unlock()
@@ -526,6 +786,20 @@ func (t *tui) render() {
 }
 
 func (t *tui) renderBody(cols, maxRows int) []string {
+	if t.pickOpen {
+		out := []string{"  " + t.color("1;38;2;238;119;152", "Create new profile from:"), ""}
+		for i, it := range t.pickItems {
+			line := trunc(it.label, cols-4)
+			if i == t.pickSel {
+				line = t.color("48;2;50;34;48;1", "▸ "+line)
+			} else {
+				line = "  " + line
+			}
+			out = append(out, line)
+		}
+		return out
+	}
+
 	var out []string
 	switch t.tab {
 	case tabStatus:
@@ -573,11 +847,23 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			out = append(out, "  "+t.color("90", "Engine HTTP offline ("+t.url()+")"))
 		}
 	case tabProfiles:
+		if t.profErr != "" {
+			return []string{"  " + t.color("38;2;245;130;140", t.profErr)}
+		}
 		if len(t.profList) == 0 {
-			if _, err := os.ReadDir(t.profDir); errors.Is(err, os.ErrPermission) {
-				return []string{"  " + t.color("38;2;245;130;140", "permission denied on "+t.profDir+" (run with sudo or add user to group 'faf')")}
+			installed := 0
+			for _, m := range t.localModels {
+				if len(m.Weights) > 0 {
+					installed++
+				}
 			}
-			return []string{"  (no .conf profiles in " + t.profDir + ")"}
+			lines := []string{"  (no .conf profiles in " + t.profDir + ")"}
+			if installed > 0 {
+				lines = append(lines, fmt.Sprintf("  Found %d installed model(s) in %s — press n to create a profile.", installed, t.modelsDir))
+			} else {
+				lines = append(lines, "  Press n to create a profile from a template in "+profiles.DefaultSeedDir+".")
+			}
+			return lines
 		}
 		for i, p := range t.profList {
 			mark := "  "
@@ -590,7 +876,7 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			} else if p.Weights == "" {
 				w = "unset"
 			}
-			line := trunc(fmt.Sprintf("%s%-38s %-20s port=%d w=%s", mark, p.Name, orDash(p.ModelID), p.Port, w), cols-2)
+			line := fmt.Sprintf("%s%-38s %-20s port=%d w=%s", mark, p.Name, orDash(p.ModelID), p.Port, w)
 			if i == t.profSel {
 				line = t.color("48;2;50;34;48;1", "▸ "+line)
 			} else {
@@ -599,13 +885,21 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			out = append(out, line)
 		}
 	case tabModels:
-		for i, m := range t.catalog {
-			dirPath := filepath.Join(t.modelsDir, m.Dir)
-			state := "not installed"
-			if st, err := os.Stat(dirPath); err == nil && st.IsDir() {
-				state = "dir exists"
+		for i, m := range t.localModels {
+			label := m.CatalogID
+			if label == "" {
+				label = m.Dir + " (local)"
 			}
-			line := trunc(fmt.Sprintf("%-30s %-36s [%s]", m.ID, m.Repo, state), cols-2)
+			st := m.StatusLabel()
+			if m.WeightsSize > 0 {
+				st += " " + fmtBytes(m.WeightsSize)
+			}
+			ps := t.linkedProfs[filepath.Clean(m.Path)]
+			profInfo := "no profile"
+			if len(ps) > 0 {
+				profInfo = "→ " + strings.Join(ps, ",")
+			}
+			line := fmt.Sprintf("%-30s %-28s %s", trunc(label, 30), trunc(st, 28), profInfo)
 			if i == t.modelSel {
 				line = t.color("48;2;50;34;48;1", "▸ "+line)
 			} else {
@@ -633,7 +927,7 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 		end := max(0, len(t.logs)-t.logOffset)
 		start := max(0, end-maxRows)
 		for _, l := range t.logs[start:end] {
-			out = append(out, trunc(l, cols))
+			out = append(out, l)
 		}
 	}
 	return out
@@ -643,7 +937,6 @@ func truncANSI(s string, maxLen int) string {
 	if maxLen <= 0 {
 		return ""
 	}
-	// Count visible runes first so exact-fit strings (like rules) aren't ellipsized.
 	visTotal := 0
 	inEsc := false
 	for _, r := range s {

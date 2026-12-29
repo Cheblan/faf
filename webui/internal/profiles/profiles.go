@@ -21,6 +21,7 @@ import (
 
 const (
 	DefaultDir      = "/var/lib/faf/profiles"
+	DefaultSeedDir  = "/etc/faf"
 	DefaultChecker  = "/usr/libexec/faf/cfgcheck"
 	ActiveFile      = ".active.conf"
 	StateFile       = "state.json"
@@ -164,8 +165,25 @@ func Read(dir, name string) ([]byte, error) {
 }
 
 func List(dir string) []Summary {
+	out, _ := ListE(dir)
+	return out
+}
+
+// ListE returns all valid .conf profiles in dir, surfacing directory errors
+// (such as permission denied) instead of pretending the directory is empty.
+func ListE(dir string) ([]Summary, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && ValidName(e.Name()) {
+			names = append(names, e.Name())
+		}
+	}
+	slices.Sort(names)
 	active := Active(dir)
-	names := Names(dir)
 	out := make([]Summary, 0, len(names))
 	for _, name := range names {
 		p := filepath.Join(dir, name)
@@ -200,7 +218,166 @@ func List(dir string) []Summary {
 			Path:      p,
 		})
 	}
+	return out, nil
+}
+
+// Templates lists template .conf files available in seedDir (default /etc/faf).
+func Templates(seedDir string) []string {
+	if seedDir == "" {
+		seedDir = DefaultSeedDir
+	}
+	entries, err := os.ReadDir(seedDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") && strings.HasPrefix(e.Name(), "faf-server") {
+			out = append(out, e.Name())
+		}
+	}
+	slices.Sort(out)
 	return out
+}
+
+// NormalizeName ensures a profile name ends with .conf and sanitizes characters.
+func NormalizeName(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("profile name cannot be empty")
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-':
+			b.WriteRune(r)
+		case r == ' ' || r == '/':
+			b.WriteByte('-')
+		}
+	}
+	name := strings.Trim(b.String(), ".-_")
+	if !strings.HasSuffix(name, ".conf") {
+		name += ".conf"
+	}
+	if !ValidName(name) {
+		return "", fmt.Errorf("invalid profile name %q", raw)
+	}
+	return name, nil
+}
+
+// CreateFromTemplate creates a new profile from a template file in seedDir.
+func CreateFromTemplate(dir, seedDir, name, tmpl string) (string, error) {
+	if seedDir == "" {
+		seedDir = DefaultSeedDir
+	}
+	name, err := NormalizeName(name)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(filepath.Join(seedDir, filepath.Base(tmpl)))
+	if err != nil {
+		return "", err
+	}
+	if err := SaveNew(dir, name, data); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// SetKey replaces or appends a `key = value` line in a .conf file body.
+func SetKey(text, key, value string) string {
+	lines := strings.Split(text, "\n")
+	replaced := false
+	for i, line := range lines {
+		code, _, _ := strings.Cut(line, "#")
+		k, _, ok := strings.Cut(code, "=")
+		if ok && strings.TrimSpace(k) == key {
+			lines[i] = key + " = " + value
+			replaced = true
+		}
+	}
+	if !replaced {
+		if len(lines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, key+" = "+value)
+		} else if len(lines) > 0 {
+			lines[len(lines)-1] = key + " = " + value
+			lines = append(lines, "")
+		} else {
+			lines = append(lines, key+" = "+value, "")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// CreateForModel generates a new profile targeting the given model weights path,
+// using a matching template from seedDir when available.
+func CreateForModel(dir, seedDir, name, modelID, weightsPath, ngramPath, tokPath string) (string, error) {
+	if seedDir == "" {
+		seedDir = DefaultSeedDir
+	}
+	name, err := NormalizeName(name)
+	if err != nil {
+		return "", err
+	}
+	var base string
+	if modelID != "" {
+		if data, err := os.ReadFile(filepath.Join(seedDir, "faf-server."+modelID+".conf")); err == nil {
+			base = string(data)
+		}
+	}
+	if base == "" {
+		if data, err := os.ReadFile(filepath.Join(seedDir, "faf-server.conf")); err == nil {
+			base = string(data)
+		} else {
+			base = "host = 0.0.0.0\nport = 5300\nslots = 4\n"
+		}
+	}
+	if modelID != "" {
+		base = SetKey(base, "model-id", modelID)
+	}
+	if weightsPath != "" {
+		base = SetKey(base, "weights", weightsPath)
+	}
+	if ngramPath != "" {
+		base = SetKey(base, "ngram", ngramPath)
+	}
+	if tokPath != "" {
+		base = SetKey(base, "tokenizer", tokPath)
+	}
+	if !strings.HasSuffix(base, "\n") {
+		base += "\n"
+	}
+	if err := SaveNew(dir, name, []byte(base)); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// SaveNew writes a new profile atomically under lock, refusing to overwrite an existing one.
+func SaveNew(dir, name string, data []byte) error {
+	if !ValidName(name) {
+		return fmt.Errorf("invalid profile name %q (must match *.conf)", name)
+	}
+	return WithLock(dir, func() error {
+		dst := filepath.Join(dir, name)
+		if _, err := os.Stat(dst); err == nil {
+			return fmt.Errorf("profile %s already exists", name)
+		}
+		return AtomicWrite(dst, data, 0o644)
+	})
+}
+
+// Delete removes a profile .conf under lock, refusing to delete the active profile.
+func Delete(dir, name string) error {
+	if !ValidName(name) {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	return WithLock(dir, func() error {
+		if Active(dir) == name {
+			return fmt.Errorf("cannot delete active profile %s (switch to another profile first)", name)
+		}
+		return os.Remove(filepath.Join(dir, name))
+	})
 }
 
 // EngineURL returns the HTTP base URL for the active profile (fallback 127.0.0.1:5300).

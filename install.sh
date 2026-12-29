@@ -519,6 +519,20 @@ if (( !download_only )) && command -v ldd >/dev/null; then
 fi
 
 selected=no
+added_faf_group=
+if (( !download_only )); then
+    target_user=${SUDO_USER:-}
+    if [[ -z $target_user && EUID -ne 0 ]]; then
+        target_user=${USER:-$(id -un 2>/dev/null || true)}
+    fi
+    if [[ -n $target_user && $target_user != root ]] && command -v usermod >/dev/null 2>&1 && id "$target_user" >/dev/null 2>&1; then
+        if ! id -nG "$target_user" 2>/dev/null | tr ' ' '\n' | grep -qx faf; then
+            if root usermod -aG faf "$target_user" 2>/dev/null; then
+                added_faf_group=$target_user
+            fi
+        fi
+    fi
+fi
 if [[ $model != none ]]; then
     bundle "$model" "${qwen4_file:-$custom_weights}"
     echo "Downloading $model into $models/$dir"
@@ -730,5 +744,8 @@ if [[ $webui == yes || $start_server == yes ]]; then
 fi
 if [[ $upgrade == yes ]]; then
     echo 'Existing profiles and listen addresses are preserved. Running services pick up changes on restart.'
+fi
+if [[ -n ${added_faf_group:-} ]]; then
+    echo "Added $added_faf_group to group faf. Re-login or run 'newgrp faf' to use 'faf' without sudo."
 fi
 }

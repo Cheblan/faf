@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -67,9 +68,13 @@ Commands:
   logs [--tail N] [-f]          Print or follow engine logs from faf-supervisor
   profiles list                 List .conf profiles
   profiles show <name>          Print profile contents
+  profiles new <name>           Create profile (--template FILE | --from NAME | --weights PATH)
+  profiles edit <name>          Edit profile in $EDITOR and validate with cfgcheck
+  profiles rm <name>            Delete a non-active profile
+  profiles templates            List template configs in /etc/faf
   profiles use <name>           Validate, activate, and restart if running (--no-restart|--restart)
   profiles check [name]         Validate profile with cfgcheck (defaults to active)
-  models list                   List offline model catalog
+  models list                   List catalog and local models with linked profiles
   models pull <id|owner/repo>   Download/resume model bundle (auto-retry, never overwrites)
   models verify <id|owner/repo> Verify local files read-only against Hugging Face hashes
   autostart [status|on|off]     Read or toggle autostart_on_boot in state.json
@@ -355,7 +360,15 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 	}
 	switch args[0] {
 	case "list", "ls":
-		list := profiles.List(o.profiles)
+		list, err := profiles.ListE(o.profiles)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				fmt.Fprintf(o.errOut, "faf profiles list: permission denied on %s — run: sudo usermod -aG faf $USER && newgrp faf\n", o.profiles)
+			} else {
+				fmt.Fprintf(o.errOut, "faf profiles list: %v\n", err)
+			}
+			return 1
+		}
 		if o.asJSON {
 			return writeJSON(o.out, list)
 		}
@@ -377,6 +390,114 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 			fmt.Fprintf(o.out, "%s %-42s model=%-24s slots=%-3s port=%d weights=%s\n",
 				mark, p.Name, nonEmpty(p.ModelID, "-"), nonEmpty(p.Slots, "-"), p.Port, wState)
 		}
+		return 0
+	case "templates":
+		tmpls := profiles.Templates(profiles.DefaultSeedDir)
+		if o.asJSON {
+			return writeJSON(o.out, tmpls)
+		}
+		for _, t := range tmpls {
+			fmt.Fprintln(o.out, t)
+		}
+		return 0
+	case "new", "create":
+		fs := flag.NewFlagSet("profiles new", flag.ContinueOnError)
+		fs.SetOutput(o.errOut)
+		tmpl := fs.String("template", "", "template file in /etc/faf")
+		from := fs.String("from", "", "copy existing profile name")
+		weights := fs.String("weights", "", "path to .faf weights file")
+		modelID := fs.String("model-id", "", "model-id override")
+		activate := fs.Bool("activate", false, "activate after creating")
+		if err := fs.Parse(reorderFlags(args[1:], "activate")); err != nil {
+			return 2
+		}
+		if fs.NArg() != 1 {
+			fmt.Fprintln(o.errOut, "usage: faf profiles new <name> [--template FILE | --from NAME | --weights PATH [--model-id ID]] [--activate]")
+			return 2
+		}
+		rawName := fs.Arg(0)
+		var (
+			created string
+			err     error
+		)
+		switch {
+		case *from != "":
+			var data []byte
+			data, err = profiles.Read(o.profiles, *from)
+			if err == nil {
+				created, err = profiles.NormalizeName(rawName)
+			}
+			if err == nil {
+				err = profiles.SaveNew(o.profiles, created, data)
+			}
+		case *tmpl != "":
+			created, err = profiles.CreateFromTemplate(o.profiles, profiles.DefaultSeedDir, rawName, *tmpl)
+		case *weights != "":
+			absW, _ := filepath.Abs(*weights)
+			dir := filepath.Dir(absW)
+			_, _, _, ng, tok := models.InspectLocalDir(dir)
+			mid := *modelID
+			if mid == "" {
+				mid = strings.TrimSuffix(filepath.Base(dir), "-faf")
+			}
+			created, err = profiles.CreateForModel(o.profiles, profiles.DefaultSeedDir, rawName, mid, absW, ng, tok)
+		default:
+			created, err = profiles.CreateFromTemplate(o.profiles, profiles.DefaultSeedDir, rawName, "faf-server.conf")
+		}
+		if err != nil {
+			fmt.Fprintf(o.errOut, "faf profiles new: %v\n", err)
+			return 1
+		}
+		if *activate {
+			if err := profiles.Activate(o.profiles, created); err != nil {
+				fmt.Fprintf(o.errOut, "faf profiles new: created %s, failed to activate: %v\n", created, err)
+				return 1
+			}
+		}
+		if o.asJSON {
+			return writeJSON(o.out, map[string]any{"ok": true, "profile": created, "activated": *activate})
+		}
+		fmt.Fprintf(o.out, "created %s\n", created)
+		return 0
+	case "edit":
+		if len(args) < 2 {
+			fmt.Fprintln(o.errOut, "usage: faf profiles edit <name>")
+			return 2
+		}
+		name := args[1]
+		if !profiles.ValidName(name) {
+			fmt.Fprintf(o.errOut, "faf profiles edit: invalid profile name %q\n", name)
+			return 2
+		}
+		editor := envOr("VISUAL", envOr("EDITOR", "vi"))
+		confPath := filepath.Join(o.profiles, name)
+		cmd := exec.Command(editor, confPath)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(o.errOut, "faf profiles edit: %v\n", err)
+			return 1
+		}
+		if _, err := os.Stat(o.checker); err == nil {
+			if err := profiles.Check(o.checker, confPath); err != nil {
+				fmt.Fprintf(o.errOut, "%s: INVALID\n%s\n", name, err)
+				return 1
+			}
+			fmt.Fprintf(o.out, "%s: OK\n", name)
+		}
+		return 0
+	case "rm", "delete":
+		if len(args) < 2 {
+			fmt.Fprintln(o.errOut, "usage: faf profiles rm <name>")
+			return 2
+		}
+		if err := profiles.Delete(o.profiles, args[1]); err != nil {
+			fmt.Fprintf(o.errOut, "faf profiles rm: %v\n", err)
+			return 1
+		}
+		if o.asJSON {
+			return writeJSON(o.out, map[string]any{"ok": true, "deleted": args[1]})
+		}
+		fmt.Fprintf(o.out, "deleted %s\n", args[1])
 		return 0
 	case "show", "cat":
 		if len(args) < 2 {
@@ -485,23 +606,41 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 	}
 	switch args[0] {
 	case "list", "ls":
-		cat, err := models.LoadCatalog()
-		if err != nil {
-			fmt.Fprintf(o.errOut, "faf models list: %v\n", err)
-			return 1
+		local := models.ScanLocal(o.modelsDir)
+		profs := profiles.List(o.profiles)
+		linked := make(map[string][]string)
+		for _, p := range profs {
+			if p.Weights != "" {
+				d := filepath.Clean(filepath.Dir(p.Weights))
+				linked[d] = append(linked[d], p.Name)
+			}
 		}
 		if o.asJSON {
-			return writeJSON(o.out, cat)
+			type row struct {
+				models.LocalModel
+				Profiles []string `json:"profiles,omitempty"`
+			}
+			rows := make([]row, len(local))
+			for i, m := range local {
+				rows[i] = row{LocalModel: m, Profiles: linked[filepath.Clean(m.Path)]}
+			}
+			return writeJSON(o.out, rows)
 		}
-		for _, e := range cat {
-			defW := ""
-			if len(e.Files) > 0 {
-				defW = e.Files[len(e.Files)-1]
+		for _, m := range local {
+			id := m.CatalogID
+			if id == "" {
+				id = m.Dir + " (local)"
 			}
-			fmt.Fprintf(o.out, "%-32s %-40s weights=%s\n", e.ID, e.Repo, defW)
-			for _, alt := range e.Alternatives {
-				fmt.Fprintf(o.out, "%-32s %-40s alt=%s\n", "", "", alt.Weights)
+			status := m.StatusLabel()
+			if m.WeightsSize > 0 {
+				status += " " + fmtBytes(m.WeightsSize)
 			}
+			ps := linked[filepath.Clean(m.Path)]
+			profLabel := "no profile"
+			if len(ps) > 0 {
+				profLabel = strings.Join(ps, ",")
+			}
+			fmt.Fprintf(o.out, "%-32s %-32s [%s]  profiles=%s\n", id, status, nonEmpty(m.Repo, "local"), profLabel)
 		}
 		return 0
 	case "pull":
