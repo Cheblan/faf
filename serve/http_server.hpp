@@ -53,7 +53,7 @@ struct ServerConfig {
     // see vision::PreprocessGate (serve/vision_request.hpp).
     const vision::ServedVision *vision = nullptr;
     int64_t vision_preprocess_limit = 2;
-    // chat-template: the template requests render with (default FlashNext; the Qwen4 pack takes Qwen4).
+    // Selected automatically from the loaded model architecture (FlashNext, Qwen4, or Mistral5).
     ChatTemplate chat_template = ChatTemplate::FlashNext;
 };
 

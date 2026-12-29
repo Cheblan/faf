@@ -224,15 +224,12 @@ const MODEL_DEFAULTS = {
     'top-p': '1',
     'top-k': '0',
     'min-p': '0.005',
-    'chat-template': 'mistral5',
     'model-id': 'mistral-5-nano',
   },
   qwen4exp: {
-    'chat-template': 'flash-next',
     'model-id': 'qwen3.8-flash-next',
   },
   qwen4moe: {
-    'chat-template': 'qwen4',
     'model-id': 'qwen4-35b-a3b',
   },
 };

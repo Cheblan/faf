@@ -202,7 +202,6 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `thinking` | `OnOff` | `on`, `off` | `on` | Enables reasoning output blocks (`<think>...</think>`) for requests that do not specify thinking parameters. |
-| `chat-template` | `Text` | `flash-next`, `qwen4`, `mistral5` | `flash-next` | The chat template requests render with: `flash-next` (Qwen3.8-Flash-Next), `qwen4` (Qwen4-35B-A3B, effort `xhigh`/`high`/`low`, default `high`), or `mistral5` (Tekken / Mistral 5 Nano). Pick the pack's own template. |
 | `thinking-cap` | `Int` | `0` to `1048576` | `0` | Upper bound on generated thinking tokens (`0` = unconstrained). Forces reasoning termination and triggers answer generation. |
 | `thinking-cap-grace` | `Int` | `0` to `65536` | `256` | Token grace period past `thinking-cap` allowing the model to finish its active sentence before closing the block. `0` = hard stop at the cap. |
 | `think-nudge` | `OnOff` | `on`, `off` | `on` | Loop detection heuristic. Detects repetitive reasoning patterns and nudges the model to commit to a decision. |
@@ -330,7 +329,6 @@ think-nudge = on
 think-end-guard = on
 text-end-guard = on             # no stop in the answer text at a heading / open code span / a comma
 literal-tags = auto             # off on Qwen4-35B-A3B (natively emits '</think><tool_call>' without a newline), on on Flash Next
-chat-template = qwen4
 think-close-on-call = on
 think-nudge-rate = 0.25
 think-nudge-min-tokens = 3072
@@ -469,7 +467,6 @@ draft-head-2stage = on
 lm-head-2stage = on
 
 # --- Serving Behaviour ---
-chat-template = mistral5
 thinking = on
 think-nudge = on
 think-end-guard = on

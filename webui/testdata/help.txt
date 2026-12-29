@@ -175,8 +175,6 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
       past the thinking cap, wait at most this many more thinking tokens for a sentence end before the stop (0 = stop at the cap)
   --thinking on|off  (default on)
       thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = rendered without the think block unless the request asks
-  --chat-template TEXT  (default flash-next)
-      the chat template requests render with: flash-next, qwen4, or mistral5
   --uncensor on|off  (default off)
       runtime refusal-direction projection (no weight edits); uses uncensor-spec (default: built-in preset embedded in the binary)
   --uncensor-spec TEXT  (default builtin)

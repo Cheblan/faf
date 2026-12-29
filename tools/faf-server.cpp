@@ -608,11 +608,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     precision.gdn = parse_gdn_precision(settings.text("gdn-precision"));  // an unknown value fails startup
     precision.attention = parse_attention_precision(settings.text("attention-precision"));
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));  // an unknown value fails startup
-    if (settings.setting("chat-template").source == "default") {
-        cfg.chat_template = is_qwen4_moe ? ChatTemplate::Qwen4 : ChatTemplate::FlashNext;
-    } else {
-        cfg.chat_template = parse_chat_template(settings.text("chat-template"));
-    }
+    cfg.chat_template = is_qwen4_moe ? ChatTemplate::Qwen4 : ChatTemplate::FlashNext;
     const bool use_mtp = settings.on("mtp");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
     const bool lm_head_2stage = settings.on("lm-head-2stage");
@@ -725,8 +721,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (use_mtp) preflight_mtp_calib_writable(settings, weights);
     constexpr int64_t kLmPcaRankEarly = 1024;
     if ((use_mtp && draft_head_2stage) || lm_head_2stage) {
-        const ActPcaTemplate pca_tmpl =
-            (cfg.chat_template == ChatTemplate::Qwen4) ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
+        const ActPcaTemplate pca_tmpl = is_qwen4_moe ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
         preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, pca_tmpl), kLmPcaRankEarly);
     }
     ModelT model(weights, ngram, kernels::Act::BF16, /*allow_truncated=*/false, ngram_cache_rows, yarn_factor,
@@ -917,8 +912,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (want_draft_2s || want_lm_2s) {
         constexpr int64_t kDraftPcaRank = 512;
         constexpr int64_t kLmPcaRank = 1024;
-        const bool is_q4 = (cfg.chat_template == ChatTemplate::Qwen4);
-        const ActPcaTemplate pca_tmpl = is_q4 ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
+        const ActPcaTemplate pca_tmpl = is_qwen4_moe ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
         const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(pca_tmpl);
         const auto t_2s0 = std::chrono::steady_clock::now();
         const ActPcaPaths pca_paths = resolve_act_pca_paths(weights, cfg.model_id, pca_tmpl);
@@ -1203,11 +1197,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     slog(LogLevel::Debug, "startup: tokenizer %s (%d tokens, tekken=%s)", resolved_tok.c_str(), tok.size(),
          tok.is_tekken() ? "yes" : "no");
 
-    if (settings.setting("chat-template").source == "default") {
-        cfg.chat_template = ChatTemplate::Mistral5;
-    } else {
-        cfg.chat_template = parse_chat_template(settings.text("chat-template"));
-    }
+    cfg.chat_template = ChatTemplate::Mistral5;
 
     cfg.defaults = sampling_defaults(settings, kMistral5Sampling);
 
@@ -1538,9 +1528,9 @@ int run(int argc, char **argv) {
     for (const ConfigOption &o : settings.options()) {
         if (!o.alias_for.empty()) continue;  // the canonical option carries the value
         const ConfigSetting &s = settings.setting(o.name);
-        // Always log arch-overridden options (chat-template, model-id) when explicitly set, even if equal to the
+        // Always log arch-overridden options (model-id) when explicitly set, even if equal to the
         // static schema default (qwen4moe and mistral5 substitute different defaults when source == "default").
-        const bool arch_default = (o.name == "chat-template" || o.name == "model-id");
+        const bool arch_default = (o.name == "model-id");
         const bool overridden = s.source != "default" && (arch_default || s.value != o.default_value);
         const bool masked = config_option_secret(o.name) && s.value != "off";
         if (overridden || log_enabled(LogLevel::Debug))

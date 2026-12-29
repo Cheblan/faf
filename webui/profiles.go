@@ -501,7 +501,7 @@ func (s *profileSummary) modelFiles(effective, own map[string]string) []pathChec
 	}
 	// Before the weights arrive, avoid reporting the checker's default Qwen
 	// table as a missing Mistral file. A local weights header takes precedence.
-	mistral := s.Arch == "mistral5" || (!s.WeightsOK && own["chat-template"] == "mistral5" && own["ngram"] == "")
+	mistral := s.Arch == "mistral5"
 	for _, key := range fileKeys {
 		if key == "ngram" && mistral {
 			continue

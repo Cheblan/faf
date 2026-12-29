@@ -136,6 +136,9 @@ void ServerSettings::load_file(const std::string &raw_path) {
         FAF_CHECK(key != "mtp-vocab", where,
                     ": option 'mtp-vocab' has been removed; use 'mtp-vocab-filter' instead "
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
+        FAF_CHECK(key != "chat-template", where,
+                    ": option 'chat-template' has been removed; each model architecture always uses its native chat template automatically. "
+                    "Remove this line from your config. See docs/CONFIGURATION.md");
         size_t i = 0;
         while (i < options_.size() && options_[i].name != key) ++i;
         FAF_CHECK(i < options_.size(), where, ": unknown key '", key, "'",
@@ -187,6 +190,9 @@ void ServerSettings::load(const std::vector<std::string> &args) {
         FAF_CHECK(name != "mtp-vocab",
                     "command line: option '--mtp-vocab' has been removed; use '--mtp-vocab-filter' instead "
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
+        FAF_CHECK(name != "chat-template",
+                    "command line: option '--chat-template' has been removed; each model architecture always uses its native chat template automatically. "
+                    "See docs/CONFIGURATION.md");
         size_t i = 0;
         while (i < options_.size() && options_[i].name != name) ++i;
         FAF_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see faf-server --help");
@@ -482,8 +488,6 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"thinking", K::OnOff, 0, 0, "on",
          "thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = "
          "rendered without the think block unless the request asks"},
-        {"chat-template", K::Text, 0, 0, "flash-next",
-         "the chat template requests render with: flash-next, qwen4, or mistral5"},
         {"uncensor", K::OnOff, 0, 0, "off",
          "runtime refusal-direction projection (no weight edits); uses uncensor-spec (default: built-in preset embedded in the binary)"},
         {"uncensor-spec", K::Text, 0, 0, "builtin",

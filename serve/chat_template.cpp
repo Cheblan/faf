@@ -804,11 +804,4 @@ std::string render_chat(const json::Value &messages, const json::Value *tools, c
     return out;
 }
 
-ChatTemplate parse_chat_template(const std::string &name) {
-    if (name == "flash-next") return ChatTemplate::FlashNext;
-    if (name == "qwen4") return ChatTemplate::Qwen4;
-    if (name == "mistral5") return ChatTemplate::Mistral5;
-    FAF_FAIL("parse_chat_template: chat-template '", name, "', expected flash-next, qwen4 or mistral5");
-}
-
 }  // namespace faf

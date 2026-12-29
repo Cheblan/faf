@@ -355,6 +355,29 @@ void test_penalty_options() {
     std::printf("  [PASS] test_penalty_options\n");
 }
 
+void test_removed_chat_template_option() {
+    TempDir dir("chattmpl");
+    const std::string conf = dir.path + "/old.conf";
+    write_file_str(conf, "chat-template = flash-next\n");
+
+    const auto check_removed = [](const std::vector<std::string> &args) {
+        ServerSettings s(faf_server_options("/tmp/models"));
+        try {
+            s.load(args);
+        } catch (const std::exception &ex) {
+            return std::string(ex.what()).find("has been removed") != std::string::npos;
+        }
+        return false;
+    };
+    FAF_CHECK(check_removed({"--config", conf}), "chat-template in a config file must fail with removed error");
+    FAF_CHECK(check_removed({"--chat-template", "qwen4"}), "--chat-template CLI flag must fail with removed error");
+    ServerSettings def(faf_server_options("/tmp/models"));
+    def.load({});
+    FAF_CHECK(def.usage("faf-server").find("--chat-template") == std::string::npos,
+              "--help must not list removed --chat-template");
+    std::printf("  [PASS] test_removed_chat_template_option\n");
+}
+
 int main() {
     std::printf("Running server config tests...\n");
     test_multi_config_merge_and_precedence();
@@ -365,6 +388,7 @@ int main() {
     test_tilde_path_expansion();
     test_literal_tags_auto();
     test_penalty_options();
+    test_removed_chat_template_option();
     std::printf("All server config tests passed!\n");
     return 0;
 }
