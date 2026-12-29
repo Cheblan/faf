@@ -345,3 +345,4 @@ The model directory, disk prompt cache, profiles under `/var/lib/faf/profiles` a
 - **Read-only cache or unsupported direct I/O.** Use a writable NVMe directory supporting `O_DIRECT` or set `prompt-cache = ram`.
 - **Control panel unreachable.** Check `systemctl status faf-webui`, port 5380 and your [SSH tunnel](#remote-access). If the 2.3.0 unit reports a missing `/run/faf`, run `sudo systemctl start faf-server faf-webui`.
 - **HTTP 401 from a client.** Check the active profile's `api-key` and send the [matching credentials](CLIENTS.md). `/health` remains public even when inference requires a key.
+- **Filing a bug report.** Run `faf diag --redact-home --out faf-diag.tar.gz` (or omit `--out` to print sanitized Markdown), or open **Settings → Export diagnostics** in the Web UI. Secrets and API keys are always redacted and no data is uploaded automatically.

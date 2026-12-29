@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"faf/webui/internal/diag"
 	"faf/webui/internal/metrics"
 	"faf/webui/internal/models"
 	"faf/webui/internal/profiles"
@@ -80,6 +81,7 @@ Commands:
   models verify <id|owner/repo> Verify local files read-only against Hugging Face hashes
   models rm <id|dir> [--yes]    Delete local model directory (weights & .part files)
   autostart [status|on|off]     Read or toggle autostart_on_boot in state.json
+  diag [--out FILE]             Export sanitized diagnostic report (.md or .tar.gz)
   tui                           Launch interactive terminal UI (default when no args in a TTY)
   version                       Print version
 
@@ -161,6 +163,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdModels(ctx, opts, sub)
 	case "autostart":
 		return cmdAutostart(opts, sub)
+	case "diag":
+		return cmdDiag(ctx, opts, sub)
 	case "tui":
 		return runTUI(ctx, opts)
 	default:
@@ -905,6 +909,62 @@ func cmdAutostart(o globalOpts, args []string) int {
 		return writeJSON(o.out, map[string]bool{"autostart_on_boot": st.AutostartOnBoot})
 	}
 	fmt.Fprintf(o.out, "autostart: %s\n", args[0])
+	return 0
+}
+
+func cmdDiag(ctx context.Context, o globalOpts, args []string) int {
+	fs := flag.NewFlagSet("diag", flag.ContinueOnError)
+	fs.SetOutput(o.errOut)
+	outPath := fs.String("out", "", "output file (.md or .tar.gz/.tgz); omit to print Markdown to stdout")
+	redactHome := fs.Bool("redact-home", false, "redact /home/<user> and /root paths")
+	tail := fs.Int("tail", 500, "number of log lines to inspect (1-3000)")
+	if err := fs.Parse(reorderFlags(args, "redact-home")); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(o.errOut, "usage: faf diag [--out report.md|report.tar.gz] [--redact-home] [--tail N]")
+		return 2
+	}
+	n := min(max(*tail, 1), 3000)
+	rep := diag.Collect(ctx, diag.Options{
+		Version:    buildVersion,
+		Component:  "faf",
+		Socket:     o.socket,
+		Profiles:   o.profiles,
+		ModelsDir:  o.modelsDir,
+		EngineURL:  o.engineURL,
+		LogTail:    n,
+		RedactHome: *redactHome,
+	})
+	if *outPath == "" {
+		if o.asJSON {
+			return writeJSON(o.out, rep)
+		}
+		_, _ = io.WriteString(o.out, rep.RenderMarkdown())
+		return 0
+	}
+	lower := strings.ToLower(*outPath)
+	var (
+		data []byte
+		err  error
+	)
+	if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") {
+		data, err = rep.RenderTarGz()
+	} else {
+		data = []byte(rep.RenderMarkdown())
+	}
+	if err != nil {
+		fmt.Fprintf(o.errOut, "faf diag: %v\n", err)
+		return 1
+	}
+	if err := os.WriteFile(*outPath, data, 0o644); err != nil {
+		fmt.Fprintf(o.errOut, "faf diag: %v\n", err)
+		return 1
+	}
+	if o.asJSON {
+		return writeJSON(o.out, map[string]any{"ok": true, "path": *outPath, "bytes": len(data), "redact_home": *redactHome})
+	}
+	fmt.Fprintf(o.out, "wrote %s (%s)\n", *outPath, fmtBytes(int64(len(data))))
 	return 0
 }
 

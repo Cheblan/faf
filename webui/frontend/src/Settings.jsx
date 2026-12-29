@@ -1,4 +1,5 @@
 import AutostartSetting from './AutostartSetting.jsx';
+import DiagExport from './DiagExport.jsx';
 import NetworkSettings from './NetworkSettings.jsx';
 import { UpdateSetting } from './UpdateCheck.jsx';
 import ArrowDropDownRounded from '@mui/icons-material/ArrowDropDownRounded';
@@ -1221,6 +1222,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
           >
             Permissions help
           </Button>
+          <DiagExport />
           <NetworkSettings unsaved={unsaved} />
           {onOpenSetup && (
             <>

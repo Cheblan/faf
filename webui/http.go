@@ -18,6 +18,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"faf/webui/internal/diag"
+	"faf/webui/internal/supclient"
 )
 
 const bodyLimit = 1 << 20
@@ -112,6 +115,81 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Write(data)
 }
 
+func (a *app) serveDiag(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format == "" {
+		format = "md"
+	}
+	if format != "md" && format != "tar.gz" && format != "tgz" && format != "json" {
+		writeError(w, fail(http.StatusBadRequest, "'format' must be md, tar.gz or json"))
+		return
+	}
+	redactHome := q.Get("redact_home") == "1" || strings.EqualFold(q.Get("redact_home"), "true")
+	tail := 500
+	if s := q.Get("tail"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			writeError(w, fail(http.StatusBadRequest, "'tail' must be an integer"))
+			return
+		}
+		tail = min(max(n, 1), 3000)
+	}
+	opts := diag.Options{
+		Version:    buildVersion,
+		Component:  "faf-webui",
+		Profiles:   a.dir,
+		ModelsDir:  a.modelsDir,
+		EngineURL:  a.engineAddress(),
+		LogTail:    tail,
+		RedactHome: redactHome,
+	}
+	if a.rt != nil {
+		if st, err := a.rt.inspect(); err == nil && st != nil {
+			opts.Supervisor = &supclient.StatusPayload{
+				Status:     st.Status,
+				Running:    st.Running,
+				ExitCode:   st.ExitCode,
+				OOMKilled:  st.OOMKilled,
+				Error:      st.Error,
+				StartedAt:  st.StartedAt,
+				DeployMode: st.DeployMode,
+				EngineUser: st.EngineUser,
+			}
+		} else if err != nil {
+			opts.SupErr = diag.RedactText(err.Error(), redactHome)
+		}
+		if lines, err := a.rt.logs(tail); err == nil {
+			opts.Logs = lines
+		}
+	}
+	rep := diag.Collect(r.Context(), opts)
+	w.Header().Set("Cache-Control", "no-store")
+	switch format {
+	case "json":
+		writeJSON(w, http.StatusOK, rep)
+	case "tar.gz", "tgz":
+		data, err := rep.RenderTarGz()
+		if err != nil {
+			writeError(w, fail(http.StatusInternalServerError, "could not build archive: %v", err))
+			return
+		}
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Disposition", `attachment; filename="faf-diag.tar.gz"`)
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(data)
+		}
+	default:
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="faf-diag.md"`)
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, rep.RenderMarkdown())
+		}
+	}
+}
+
 func writeError(w http.ResponseWriter, err error) {
 	var known *apiError
 	if errors.As(err, &known) {
@@ -133,6 +211,10 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath()
 	if path != "/api" && !strings.HasPrefix(path, "/api/") {
 		a.serveStatic(w, r)
+		return
+	}
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && path == "/api/diag" {
+		a.serveDiag(w, r)
 		return
 	}
 	status, value, err := a.api(r, path)
