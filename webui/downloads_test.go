@@ -283,6 +283,29 @@ func doDownloadReq(t *testing.T, a *app, path, body string, want int) *downloadJ
 
 const testDownload = `{"id":"test"}`
 
+func TestDownloadResumeWithoutHash(t *testing.T) {
+	dir, err := os.OpenRoot(t.TempDir())
+	must(t, err)
+	defer dir.Close()
+	f := modelFile{Name: "config.json", Size: 2}
+	must(t, dir.WriteFile(f.partial("rev"), []byte("{"), 0600))
+	d := &downloadManager{}
+	d.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Range") != "bytes=1-" {
+			t.Fatal(r.Header)
+		}
+		return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {"bytes 1-1/2"}},
+			ContentLength: 1, Body: io.NopCloser(strings.NewReader("}"))}, nil
+	})
+	_, err = d.fetchFile(t.Context(), dir, "https://example.org/config.json", "rev", &f, false)
+	must(t, err)
+	got, err := dir.ReadFile(f.Name)
+	must(t, err)
+	if string(got) != "{}" || d.job.Bytes != 2 {
+		t.Fatalf("got %q, counted %d bytes", got, d.job.Bytes)
+	}
+}
+
 func TestDownloadResumeAndPublish(t *testing.T) {
 	weights := makeTestFafBytes("qwen4moe", 6, 9)
 	split := 80
