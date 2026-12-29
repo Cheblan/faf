@@ -259,7 +259,7 @@ func (a *app) action(action, name string) error {
 		if data, err = a.read(name); err != nil {
 			return err
 		}
-		tmp, err := writeTemp(a.dir, data, 0o600)
+		tmp, err := writeTemp(a.dir, data, 0o660)
 		if err != nil {
 			return err
 		}

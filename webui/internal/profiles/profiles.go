@@ -53,9 +53,10 @@ type Summary struct {
 	WeightsOK bool   `json:"weights_ok"`
 	Slots     string `json:"slots,omitempty"`
 	Capacity  string `json:"capacity,omitempty"`
-	Host      string `json:"host,omitempty"`
-	Port      int    `json:"port,omitempty"`
-	Path      string `json:"path"`
+	Host       string `json:"host,omitempty"`
+	Port       int    `json:"port,omitempty"`
+	Path       string `json:"path"`
+	Unreadable bool   `json:"unreadable,omitempty"`
 }
 
 func ValidName(name string) bool {
@@ -189,6 +190,9 @@ func ListE(dir string) ([]Summary, error) {
 		p := filepath.Join(dir, name)
 		data, err := os.ReadFile(p)
 		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				out = append(out, Summary{Name: name, Path: p, Unreadable: true})
+			}
 			continue
 		}
 		kv := ParseQuick(data)
@@ -363,7 +367,7 @@ func SaveNew(dir, name string, data []byte) error {
 		if _, err := os.Stat(dst); err == nil {
 			return fmt.Errorf("profile %s already exists", name)
 		}
-		return AtomicWrite(dst, data, 0o644)
+		return AtomicWrite(dst, data, 0o660)
 	})
 }
 
@@ -410,7 +414,11 @@ func Activate(dir, name string) error {
 		if err != nil {
 			return err
 		}
-		return AtomicWrite(filepath.Join(dir, ActiveFile), data, 0o640)
+		if err := AtomicWrite(filepath.Join(dir, ActiveFile), data, 0o660); err != nil {
+			return err
+		}
+		// Keep .active (without .conf) synced with faf-webui.
+		return AtomicWrite(filepath.Join(dir, ".active"), []byte(strings.TrimSuffix(name, ".conf")), 0o660)
 	})
 }
 
@@ -465,6 +473,6 @@ func WriteState(dir string, st State) error {
 			return err
 		}
 		data = append(data, '\n')
-		return AtomicWrite(filepath.Join(dir, StateFile), data, 0o644)
+		return AtomicWrite(filepath.Join(dir, StateFile), data, 0o660)
 	})
 }

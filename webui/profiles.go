@@ -122,7 +122,7 @@ func newApp(dir, checker, docs, static, seed, modelsDir string, rt engineRuntime
 				continue
 			}
 			if err == nil {
-				err = atomicWrite(filepath.Join(dir, target), data, 0o600)
+				err = atomicWrite(filepath.Join(dir, target), data, 0o660)
 			}
 			if err != nil {
 				return nil, err
@@ -437,10 +437,10 @@ func (a *app) defaultProfile() string {
 }
 
 func (a *app) activate(name string, data []byte) error {
-	if err := atomicWrite(a.activeConf(), data, 0o640); err != nil {
+	if err := atomicWrite(a.activeConf(), data, 0o660); err != nil {
 		return err
 	}
-	return atomicWrite(filepath.Join(a.dir, ".active"), []byte(name), 0o600)
+	return atomicWrite(filepath.Join(a.dir, ".active"), []byte(name), 0o660)
 }
 
 // values is the effective settings (defaults overlaid with the file) and the file's own.
@@ -658,7 +658,8 @@ func (a *app) save(name string, u update) (*profile, error) {
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := writeTemp(a.dir, []byte(text), info.Mode().Perm())
+	mode := info.Mode().Perm() | 0o060
+	tmp, err := writeTemp(a.dir, []byte(text), mode)
 	if err != nil {
 		return nil, err
 	}
@@ -666,7 +667,7 @@ func (a *app) save(name string, u update) (*profile, error) {
 	if err := a.check(tmp, name+".conf"); err != nil {
 		return nil, err
 	}
-	if err := atomicWrite(path+".bak", data, info.Mode().Perm()); err != nil {
+	if err := atomicWrite(path+".bak", data, mode); err != nil {
 		return nil, err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -758,7 +759,7 @@ func (a *app) create(name, text string) (*profile, error) {
 		data = append(data, '\n')
 	}
 	if a.checkerOK() {
-		tmp, err := writeTemp(a.dir, data, 0o600)
+		tmp, err := writeTemp(a.dir, data, 0o660)
 		if err != nil {
 			return nil, err
 		}
@@ -770,7 +771,7 @@ func (a *app) create(name, text string) (*profile, error) {
 			return nil, err
 		}
 	} else {
-		if err := atomicWrite(target, data, 0o600); err != nil {
+		if err := atomicWrite(target, data, 0o660); err != nil {
 			return nil, err
 		}
 	}

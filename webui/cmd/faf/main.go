@@ -378,6 +378,10 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 			return 0
 		}
 		for _, p := range list {
+			if p.Unreadable {
+				fmt.Fprintf(o.out, "! %-42s unreadable (run: sudo chmod 660 %s/*.conf %s/.active)\n", p.Name, o.profiles, o.profiles)
+				continue
+			}
 			mark := " "
 			if p.Active {
 				mark = "*"

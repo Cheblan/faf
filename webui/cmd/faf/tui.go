@@ -75,6 +75,8 @@ type tui struct {
 	pickOpen     bool
 	pickItems    []pickerItem
 	pickSel      int
+	pathInput    bool
+	pathBuf      string
 	confirmDel   string
 	confirmModel string // full path to delete
 	fd           int
@@ -197,6 +199,8 @@ func readKeys(f *os.File, ch chan<- string, paused *atomic.Bool) {
 			ch <- "del"
 		case "\r", "\n":
 			ch <- "enter"
+		case "\x7f", "\x08":
+			ch <- "backspace"
 		case "\x03":
 			ch <- "q"
 		default:
@@ -339,10 +343,10 @@ func (t *tui) openNewProfilePicker() {
 			tmpl:  tmpl,
 		})
 	}
-	if len(items) == 0 {
-		t.setNotice("no installed models or templates in "+profiles.DefaultSeedDir, true)
-		return
-	}
+	items = append(items, pickerItem{
+		label: "custom path (/path/to/weights.faf or /path/to/profile.conf)...",
+		kind:  "custom",
+	})
 	t.pickItems = items
 	t.pickSel = 0
 	t.pickOpen = true
@@ -369,6 +373,44 @@ func (t *tui) promptDeleteModel(m models.LocalModel) {
 	}
 	t.confirmModel = m.Path
 	t.setNotice(fmt.Sprintf("delete %s (%s)? press y to confirm, any other key to cancel", m.Path, detail), false)
+}
+
+func (t *tui) createProfileFromPath(ctx context.Context, rawPath string) {
+	t.runAsync(ctx, "creating profile from "+rawPath, func() (string, error) {
+		abs, err := filepath.Abs(rawPath)
+		if err != nil {
+			return "", err
+		}
+		if _, err := os.Stat(abs); err != nil {
+			return "", err
+		}
+		if strings.HasSuffix(abs, ".conf") {
+			data, err := os.ReadFile(abs)
+			if err != nil {
+				return "", err
+			}
+			name, err := profiles.NormalizeName(filepath.Base(abs))
+			if err != nil {
+				return "", err
+			}
+			if err := profiles.SaveNew(t.profDir, name, data); err != nil {
+				return "", err
+			}
+			return "imported profile " + name, nil
+		}
+		dir := filepath.Dir(abs)
+		_, _, _, ng, tok := models.InspectLocalDir(dir)
+		mid := strings.TrimSuffix(filepath.Base(dir), "-faf")
+		name, err := profiles.CreateForModel(t.profDir, profiles.DefaultSeedDir, mid, mid, abs, ng, tok)
+		if err != nil {
+			alt := fmt.Sprintf("%s-%d", mid, time.Now().Unix()%10000)
+			name, err = profiles.CreateForModel(t.profDir, profiles.DefaultSeedDir, alt, mid, abs, ng, tok)
+			if err != nil {
+				return "", err
+			}
+		}
+		return "created profile " + name + " (press e to edit, Enter to activate)", nil
+	})
 }
 
 func (t *tui) createProfileFromModel(ctx context.Context, m models.LocalModel) {
@@ -475,6 +517,31 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 		return false
 	}
 
+	if t.pathInput {
+		switch k {
+		case "esc":
+			t.pathInput = false
+			t.pathBuf = ""
+		case "backspace":
+			if r := []rune(t.pathBuf); len(r) > 0 {
+				t.pathBuf = string(r[:len(r)-1])
+			}
+		case "enter":
+			raw := strings.TrimSpace(t.pathBuf)
+			t.pathInput = false
+			t.pathBuf = ""
+			if raw == "" {
+				return false
+			}
+			t.createProfileFromPath(ctx, raw)
+		default:
+			if len(k) == 1 && k[0] >= 32 && k[0] < 127 {
+				t.pathBuf += k
+			}
+		}
+		return false
+	}
+
 	if t.pickOpen {
 		switch k {
 		case "esc", "q":
@@ -486,6 +553,11 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 		case "enter":
 			item := t.pickItems[t.pickSel]
 			t.pickOpen = false
+			if item.kind == "custom" {
+				t.pathInput = true
+				t.pathBuf = ""
+				return false
+			}
 			if item.kind == "model" {
 				t.createProfileFromModel(ctx, item.model)
 			} else {
@@ -832,7 +904,9 @@ func (t *tui) render() {
 		writeRow(rows-1, "")
 	}
 	footer := "tab/1-4 views · s start · x stop · r restart · a autostart · q quit"
-	if t.pickOpen {
+	if t.pathInput {
+		footer = "type path to .faf weights or .conf profile · enter create · esc cancel"
+	} else if t.pickOpen {
 		footer = "↑/↓ select · enter create profile · esc cancel"
 	} else {
 		switch t.tab {
@@ -850,6 +924,14 @@ func (t *tui) render() {
 }
 
 func (t *tui) renderBody(cols, maxRows int) []string {
+	if t.pathInput {
+		return []string{
+			"  " + t.color("1;38;2;238;119;152", "Create profile from path:"),
+			"  " + t.color("90", "Enter path to a .faf weights file or an existing .conf file:"),
+			"",
+			"  > " + t.pathBuf + t.color("38;2;238;119;152", "▏"),
+		}
+	}
 	if t.pickOpen {
 		out := []string{"  " + t.color("1;38;2;238;119;152", "Create new profile from:"), ""}
 		for i, it := range t.pickItems {
@@ -930,17 +1012,22 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			return lines
 		}
 		for i, p := range t.profList {
-			mark := "  "
-			if p.Active {
-				mark = t.color("38;2;238;119;152", "* ")
+			var line string
+			if p.Unreadable {
+				line = fmt.Sprintf("  ! %-38s %s", p.Name, t.color("38;2;245;130;140", "unreadable — run: sudo chmod 660 "+t.profDir+"/*.conf "+t.profDir+"/.active"))
+			} else {
+				mark := "  "
+				if p.Active {
+					mark = t.color("38;2;238;119;152", "* ")
+				}
+				w := "missing"
+				if p.WeightsOK {
+					w = "ok"
+				} else if p.Weights == "" {
+					w = "unset"
+				}
+				line = fmt.Sprintf("%s%-38s %-20s port=%d w=%s", mark, p.Name, orDash(p.ModelID), p.Port, w)
 			}
-			w := "missing"
-			if p.WeightsOK {
-				w = "ok"
-			} else if p.Weights == "" {
-				w = "unset"
-			}
-			line := fmt.Sprintf("%s%-38s %-20s port=%d w=%s", mark, p.Name, orDash(p.ModelID), p.Port, w)
 			if i == t.profSel {
 				line = t.color("48;2;50;34;48;1", "▸ "+line)
 			} else {
