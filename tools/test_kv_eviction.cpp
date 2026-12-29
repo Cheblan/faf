@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -129,6 +130,8 @@ public:
         : pool_(std::move(pool)), seqs_((size_t)n_seqs), vocab_(vocab), eos_id_(eos) {}
 
     int n_seqs() const override { return (int)seqs_.size(); }
+    int64_t max_chunk_ = 0;
+    int64_t max_chunk() const override { return max_chunk_ > 0 ? max_chunk_ : StubLmBackend::max_chunk(); }
     int64_t capacity() const override { return 2048; }
     int64_t logits_row() const override { return vocab_; }
 
@@ -193,8 +196,15 @@ public:
         const int64_t n = std::max<int64_t>(1, sz - from);
         return (uint64_t)n * 4;
     }
+    std::atomic<int> failing_imports{0};
+    std::atomic<int> import_calls{0};
+    std::function<void(int seq, int64_t pos, int64_t from)> on_import_hook;
     void import_state(const HostBuffer &s, int64_t n, int64_t from) override { import_state(0, s, n, from); }
     void import_state(int seq, const HostBuffer &, int64_t pos, int64_t from) override {
+        ++import_calls;
+        if (on_import_hook) on_import_hook(seq, pos, from);
+        if (failing_imports > 0 && failing_imports-- > 0)
+            throw runtime::KvPoolExhaustedError("FakePool injected import exhaustion");
         auto &st = seqs_[(size_t)seq];
         if (from == 0) pool_->truncate(st.bt, 0);
         if (!pool_->alloc_pages(st.bt, pos))
@@ -411,6 +421,220 @@ int main() {
         FAF_CHECK(r.finish_reason != "error", "Case C: a failed copy failed the request: ", r.error);
     }
     std::printf("  [PASS] case_c_system_prompt_saved_early\n");
+
+    // Case D: Concurrent PromptCache import_state TOCTOU race (Wibla reproducer).
+    // Pool has 8 pages; Slot 2 sits idle holding 3 pages (free = 5).
+    // Two concurrent requests each restore 3 pages from PromptCache (need 3 + 3 = 6 > 5).
+    // Without KvPageReservation both pass ensure_kv_pages_for before either pops pages, then the 2nd crashes.
+    // With KvPageReservation the 2nd sees avail = 5 - 3 = 2 < 3, evicts idle Slot 2, and BOTH succeed.
+    {
+        auto pool = std::make_shared<FakePool>(8);
+        PoolGroupBackend be(pool, 3, tok.size(), eos);
+        PromptCache::Options pc_opts;
+        pc_opts.disk = false;
+        pc_opts.ram_margin = 0;
+        PromptCache pc("", 64ULL << 20, "fake-pool", pc_opts);
+        Engine::Options opts;
+        opts.cache = &pc;
+
+        auto make_p = [&](int seed, int64_t len) {
+            std::vector<int32_t> p((size_t)len);
+            for (int64_t i = 0; i < len; ++i) p[(size_t)i] = 65 + (int32_t)((i * 7 + seed) % 26);
+            p[0] = im_start;
+            p[(size_t)(len - 10)] = im_start;
+            return p;
+        };
+        auto pA = make_p(1, 700);
+        auto pB = make_p(11, 700);
+        auto pIdle = make_p(21, 700);
+
+        {
+            Engine seed_eng(be, tok, opts);
+            FAF_CHECK(run_req(seed_eng, pA, false).finish_reason != "error", "Case D seed pA");
+            FAF_CHECK(run_req(seed_eng, pB, false).finish_reason != "error", "Case D seed pB");
+        }
+        be.reset(0);
+        be.reset(1);
+        be.reset(2);
+        FAF_CHECK(pool->free_pages() == 8, "Case D expected clean pool");
+
+        Engine eng(be, tok, opts);
+        FAF_CHECK(run_req(eng, pIdle, false).finish_reason != "error", "Case D seed pIdle");
+        FAF_CHECK(pool->free_pages() == 5, "Case D expected free_pages == 5 after pIdle");
+
+        // Slow down the first import so the second request reliably overlaps inside ensure_kv_pages_for.
+        std::atomic<int> first_entered{0};
+        be.on_import_hook = [&](int, int64_t, int64_t) {
+            if (first_entered.fetch_add(1) == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        };
+
+        auto sinkA = std::make_shared<WaitSink>();
+        auto sinkB = std::make_shared<WaitSink>();
+        GenerationRequest rA, rB;
+        rA.prompt = pA; rA.max_tokens = 1; rA.sampling.temperature = 0;
+        rB.prompt = pB; rB.max_tokens = 1; rB.sampling.temperature = 0;
+        eng.submit(std::move(rA), sinkA);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        eng.submit(std::move(rB), sinkB);
+
+        const auto resA = sinkA->wait();
+        const auto resB = sinkB->wait();
+        be.on_import_hook = nullptr;
+        FAF_CHECK(resA.finish_reason != "error", "Case D rA failed: ", resA.error);
+        FAF_CHECK(resB.finish_reason != "error", "Case D rB failed: ", resB.error);
+        FAF_CHECK(resA.cached_tokens == 690 && resB.cached_tokens == 690,
+                  "Case D expected both cached_tokens==690, got ", resA.cached_tokens, ", ", resB.cached_tokens);
+        std::printf("  [PASS] case_d_concurrent_import_toctou_evicts_idle\n");
+    }
+
+    // Case E: Busy-only tight pool (no idle slot to evict): 2 concurrent imports wait on reservation and both succeed
+    // (total_pages=6, pA=3, pB=3; while pA holds its 3-page import, pB waits until pA finishes or evicts pA).
+    {
+        auto pool = std::make_shared<FakePool>(4);
+        PoolGroupBackend be(pool, 2, tok.size(), eos);
+        PromptCache::Options pc_opts;
+        pc_opts.disk = false;
+        pc_opts.ram_margin = 0;
+        PromptCache pc("", 64ULL << 20, "fake-pool", pc_opts);
+        Engine::Options opts;
+        opts.cache = &pc;
+
+        auto make_p = [&](int seed, int64_t len) {
+            std::vector<int32_t> p((size_t)len);
+            for (int64_t i = 0; i < len; ++i) p[(size_t)i] = 65 + (int32_t)((i * 13 + seed) % 26);
+            p[0] = im_start;
+            p[(size_t)(len - 10)] = im_start;
+            return p;
+        };
+        auto pA = make_p(3, 700);
+        auto pB = make_p(17, 700);
+        {
+            Engine seed_eng(be, tok, opts);
+            FAF_CHECK(run_req(seed_eng, pA, false).finish_reason != "error", "Case E seed pA");
+            FAF_CHECK(run_req(seed_eng, pB, false).finish_reason != "error", "Case E seed pB");
+        }
+        be.reset(0);
+        be.reset(1);
+
+        Engine eng(be, tok, opts);
+        std::atomic<int> entered{0};
+        be.on_import_hook = [&](int, int64_t, int64_t) {
+            if (entered.fetch_add(1) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        };
+        auto sinkA = std::make_shared<WaitSink>();
+        auto sinkB = std::make_shared<WaitSink>();
+        GenerationRequest rA, rB;
+        rA.prompt = pA; rA.max_tokens = 1; rA.sampling.temperature = 0;
+        rB.prompt = pB; rB.max_tokens = 1; rB.sampling.temperature = 0;
+        eng.submit(std::move(rA), sinkA);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        eng.submit(std::move(rB), sinkB);
+        const auto resA = sinkA->wait();
+        const auto resB = sinkB->wait();
+        be.on_import_hook = nullptr;
+        FAF_CHECK(resA.finish_reason != "error", "Case E rA failed: ", resA.error);
+        FAF_CHECK(resB.finish_reason != "error", "Case E rB failed: ", resB.error);
+        std::printf("  [PASS] case_e_tight_pool_waits_then_evicts\n");
+    }
+
+    // Case F & G: import_state throws KvPoolExhaustedError:
+    //   - 1 failure -> retries once, resets cleanly, succeeds from cache with no leaked reservation.
+    //   - 2 failures -> falls back cleanly to cold prefill (cached_tokens == 0) instead of 503.
+    {
+        auto pool = std::make_shared<FakePool>(3);
+        PoolGroupBackend be(pool, 1, tok.size(), eos);
+        PromptCache::Options pc_opts;
+        pc_opts.disk = false;
+        pc_opts.ram_margin = 0;
+        PromptCache pc("", 64ULL << 20, "fake-pool", pc_opts);
+        Engine::Options opts;
+        opts.cache = &pc;
+
+        std::vector<int32_t> p(700);
+        for (int i = 0; i < 700; ++i) p[i] = 65 + ((i * 9) % 26);
+        p[0] = im_start;
+        p[690] = im_start;
+
+        Engine eng(be, tok, opts);
+        FAF_CHECK(run_req(eng, p, false).finish_reason != "error", "Case F seed");
+        be.reset(0);
+
+        // Single transient exhaustion -> retry succeeds from cache.
+        be.import_calls = 0;
+        be.failing_imports = 1;
+        const auto r1 = run_req(eng, p, false);
+        FAF_CHECK(r1.finish_reason != "error", "Case F retry failed: ", r1.error);
+        FAF_CHECK(r1.cached_tokens == 690 && be.import_calls == 2,
+                  "Case F expected cached=690 calls=2, got cached=", r1.cached_tokens, " calls=", be.import_calls.load());
+
+        // Persistent exhaustion on both attempts -> graceful cold prefill fallback, no leak.
+        be.reset(0);
+        be.import_calls = 0;
+        be.failing_imports = 2;
+        const auto r2 = run_req(eng, p, false);
+        FAF_CHECK(r2.finish_reason != "error", "Case F cold fallback failed: ", r2.error);
+        FAF_CHECK(r2.cached_tokens == 0 && be.import_calls == 2,
+                  "Case F expected cold fallback cached=0 calls=2, got cached=", r2.cached_tokens,
+                  " calls=", be.import_calls.load());
+
+        // Subsequent request needing all 3 pages succeeds -> zero leaked reservations!
+        be.reset(0);
+        be.import_calls = 0;
+        be.failing_imports = 0;
+        const auto r3 = run_req(eng, p, false);
+        FAF_CHECK(r3.finish_reason != "error" && r3.cached_tokens == 690,
+                  "Case G reservation leak check failed: ", r3.error);
+        std::printf("  [PASS] case_fg_import_retry_cold_fallback_no_leak\n");
+    }
+
+    // Case H: Reservation covers chunked prefill; concurrent import must wait/evict instead of stealing chunk pages.
+    {
+        auto pool = std::make_shared<FakePool>(6);
+        PoolGroupBackend be(pool, 2, tok.size(), eos);
+        PromptCache::Options pc_opts;
+        pc_opts.disk = false;
+        pc_opts.ram_margin = 0;
+        PromptCache pc("", 64ULL << 20, "fake-pool", pc_opts);
+        Engine::Options opts;
+        opts.cache = &pc;
+        be.max_chunk_ = 512;
+
+        std::vector<int32_t> pBig(700);
+        for (int i = 0; i < 700; ++i) pBig[i] = 65 + ((i * 5) % 26);
+        pBig[0] = im_start;
+        pBig[690] = im_start;
+
+        std::vector<int32_t> pPrefill(1000);
+        for (int i = 0; i < 1000; ++i) pPrefill[i] = 65 + ((i * 11 + 3) % 26);
+        pPrefill[0] = im_start;
+        pPrefill[990] = im_start;
+
+        {
+            Engine seed_eng(be, tok, opts);
+            FAF_CHECK(run_req(seed_eng, pBig, false).finish_reason != "error", "Case H seed");
+        }
+        be.reset(0);
+        be.reset(1);
+
+        Engine eng(be, tok, opts);
+        GenerationRequest r1, r2;
+        r1.prompt = pPrefill; r1.max_tokens = 1; r1.sampling.temperature = 0;
+        r2.prompt = pBig; r2.max_tokens = 1; r2.sampling.temperature = 0;
+        auto hold = std::make_shared<HoldSink>(500);
+        auto sink2 = std::make_shared<WaitSink>();
+        eng.submit(std::move(r1), hold);
+        hold->wait_held();
+        eng.submit(std::move(r2), sink2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        hold->let_go();
+        const auto res1 = hold->wait();
+        const auto res2 = sink2->wait();
+        FAF_CHECK(res1.finish_reason != "error", "Case H prefill failed: ", res1.error);
+        FAF_CHECK(res2.finish_reason != "error", "Case H import failed: ", res2.error);
+        std::printf("  [PASS] case_h_prefill_and_concurrent_import_coexist\n");
+    }
 
     std::remove(tok_path.c_str());
     std::printf("All KV eviction & CoW tests passed!\n");
