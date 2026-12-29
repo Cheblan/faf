@@ -1066,8 +1066,11 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 	case tabModels:
 		// Compute dynamic column widths from actual rows so filenames like
 		// weights_speedy_ht4.faf 52.03 GiB are never needlessly cropped.
+		// ScanLocal already sorts installed/partial models first; suppress
+		// "no profile" noise on uninstalled catalog rows.
 		type modelRow struct {
 			label, status, prof string
+			installed           bool
 		}
 		rows := make([]modelRow, len(t.localModels))
 		labelW, statusW := 0, 0
@@ -1077,15 +1080,18 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 				label = m.Dir + " (local)"
 			}
 			st := m.StatusLabel()
+			installed := len(m.Weights) > 0 || m.HasPartial
 			if m.WeightsSize > 0 {
 				st += " " + fmtBytes(m.WeightsSize)
 			}
 			ps := t.linkedProfs[filepath.Clean(m.Path)]
-			profInfo := "no profile"
+			profInfo := ""
 			if len(ps) > 0 {
 				profInfo = "→ " + strings.Join(ps, ",")
+			} else if len(m.Weights) > 0 {
+				profInfo = "no profile"
 			}
-			rows[i] = modelRow{label: label, status: st, prof: profInfo}
+			rows[i] = modelRow{label: label, status: st, prof: profInfo, installed: installed}
 			if n := len([]rune(label)); n > labelW {
 				labelW = n
 			}
@@ -1094,9 +1100,16 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			}
 		}
 		for i, r := range rows {
-			line := fmt.Sprintf("%-*s  %-*s  %s", labelW, r.label, statusW, r.status, r.prof)
+			var line string
+			if r.prof != "" {
+				line = fmt.Sprintf("%-*s  %-*s  %s", labelW, r.label, statusW, r.status, r.prof)
+			} else {
+				line = fmt.Sprintf("%-*s  %s", labelW, r.label, r.status)
+			}
 			if i == t.modelSel {
 				line = t.color("48;2;50;34;48;1", "▸ "+line)
+			} else if !r.installed {
+				line = t.color("90", "  "+line)
 			} else {
 				line = "  " + line
 			}

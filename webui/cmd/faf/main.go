@@ -645,11 +645,13 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 				status += " " + fmtBytes(m.WeightsSize)
 			}
 			ps := linked[filepath.Clean(m.Path)]
-			profLabel := "no profile"
+			profLabel := ""
 			if len(ps) > 0 {
-				profLabel = strings.Join(ps, ",")
+				profLabel = "  profiles=" + strings.Join(ps, ",")
+			} else if len(m.Weights) > 0 {
+				profLabel = "  profiles=none"
 			}
-			fmt.Fprintf(o.out, "%-32s %-32s [%s]  profiles=%s\n", id, status, nonEmpty(m.Repo, "local"), profLabel)
+			fmt.Fprintf(o.out, "%-32s %-32s [%s]%s\n", id, status, nonEmpty(m.Repo, "local"), profLabel)
 		}
 		return 0
 	case "pull":

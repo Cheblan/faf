@@ -147,5 +147,17 @@ func ScanLocal(modelsDir string) []LocalModel {
 	slices.SortFunc(extras, func(a, b LocalModel) int {
 		return strings.Compare(a.Dir, b.Dir)
 	})
-	return append(out, extras...)
+	all := append(out, extras...)
+	slices.SortStableFunc(all, func(a, b LocalModel) int {
+		ai := len(a.Weights) > 0 || a.HasPartial
+		bi := len(b.Weights) > 0 || b.HasPartial
+		if ai != bi {
+			if ai {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	return all
 }
