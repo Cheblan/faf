@@ -52,6 +52,55 @@ void Mistral5Backend::reset(int seq) {
     std::fill(sv.begin(), sv.end(), false);
 }
 
+namespace {
+void merge_rq_params(const LogitMasks *m, int32_t &k_thr, float &margin, int32_t &seed_clamp_k) {
+    if (!m) {
+        k_thr = std::max<int32_t>(k_thr, kernels::kLogitCands);
+        return;
+    }
+    const SamplingParams *p = m->shortlist ? m->shortlist.get() : m->cand_guard.get();
+    if (!p) {
+        k_thr = std::max<int32_t>(k_thr, kernels::kLogitCands);
+        return;
+    }
+    const int32_t n_ban = m->shortlist_may_ban ? static_cast<int32_t>(m->shortlist_may_ban->size()) : 0;
+    const bool has_p_guard = !m->shortlist && p->temperature > 0.0 && p->top_k > 1 &&
+                             p->top_k <= kernels::kLogitCands && p->top_p > 0.0 && p->top_p < 1.0;
+    if (has_p_guard) {
+        const double p_guard = std::min(1.0, p->top_p + 0.03);
+        const double tail = 1.0 - p_guard;
+        // Exact seed-k clamping (seed_val[top_k - 1 + n_ban]) prevents surv2 overflow on flat high-entropy rows,
+        // while keeping the tighter ln(tail) margin and live Stage-0 UPDATE_LB pruning.
+        if (tail > 1e-6) {
+            seed_clamp_k = std::max(seed_clamp_k, std::min<int32_t>(128, static_cast<int32_t>(p->top_k) + n_ban));
+            constexpr double kMgExtra = 0.15;
+            double mg_d = p->temperature * std::log(tail) - kMgExtra;
+            if (p->min_p > 0.0) {
+                const double mp_d = p->temperature * (std::log(p->min_p) - 1e-3) - 0.05;
+                if (mp_d > mg_d) mg_d = mp_d;
+            }
+            const float mg = static_cast<float>(mg_d);
+            if (std::isfinite(mg) && mg < margin) margin = mg;
+        } else {
+            k_thr = std::max(k_thr, static_cast<int32_t>(p->top_k));
+        }
+    } else if (!m->shortlist && p->temperature > 0.0 && p->top_k >= 1 && p->top_k <= kernels::kLogitCands) {
+        k_thr = std::max(k_thr, static_cast<int32_t>(p->top_k));
+    }
+    if (m->shortlist && p->temperature > 0.0) {
+        if (p->min_p > 0.0) {
+            const float mg = static_cast<float>(p->temperature * (std::log(p->min_p) - 1e-3) - 0.05);
+            if (std::isfinite(mg) && mg < margin) margin = mg;
+            if (p->top_k > kernels::kLogitCands && p->top_k <= kShortlistSupport) {
+                seed_clamp_k = std::max(seed_clamp_k, std::min<int32_t>(128, static_cast<int32_t>(p->top_k) + n_ban));
+            }
+        } else if (p->top_k >= 1 && p->top_k <= kShortlistSupport) {
+            k_thr = std::max(k_thr, std::min<int32_t>(128, static_cast<int32_t>(p->top_k) + n_ban));
+        }
+    }
+}
+}  // namespace
+
 void Mistral5Backend::prepare_candidates(int64_t n_valid, const LogitMasks *masks, int64_t n_logits, bool shortlist) {
     const bool bits = masks != nullptr && masks->has_bits();
     std::vector<kernels::LogitBiasEntry> bias;
@@ -62,9 +111,14 @@ void Mistral5Backend::prepare_candidates(int64_t n_valid, const LogitMasks *mask
             bias.push_back({0, static_cast<int32_t>(n_logits), b.id[i], b.v[i]});
         }
     }
+    int32_t rq_k_thr = 1;
+    int32_t rq_seed_clamp_k = 0;
+    float rq_margin = 0.0f;
+    merge_rq_params(masks, rq_k_thr, rq_margin, rq_seed_clamp_k);
+    if (rq_k_thr > 1) rq_seed_clamp_k = 0;
     session_->want_candidates(n_valid, bits ? masks->bits.data() : nullptr, bits ? masks->rows : 0,
                               bits ? masks->words : 0, bias.empty() ? nullptr : bias.data(),
-                              static_cast<int64_t>(bias.size()), shortlist);
+                              static_cast<int64_t>(bias.size()), shortlist, rq_k_thr, rq_margin, rq_seed_clamp_k);
 }
 
 bool Mistral5Backend::shortlist_rows(const SamplingParams &p, int64_t at, int64_t rows, int64_t n_valid,
@@ -91,10 +145,9 @@ bool Mistral5Backend::shortlist_rows(const SamplingParams &p, int64_t at, int64_
         std::copy_n(c.sl_id.begin() + src * cap, n, out.cand_id.begin() + r * cap);
         float preview_cutoff = std::numeric_limits<float>::infinity();
         float preview_margin = 0.0f;
-        if (c.sl_has_guard && static_cast<size_t>(src) < c.sl_thr24.size() &&
-            static_cast<size_t>(src) < c.sl_x_perp.size()) {
-            preview_cutoff = decode_thr24(c.sl_thr24[static_cast<size_t>(src)]);
-            preview_margin = c.sl_guard_m0 + c.sl_guard_kappa * c.sl_x_perp[static_cast<size_t>(src)];
+        if (c.sl_has_guard && static_cast<size_t>(src) < c.sl_u_miss.size()) {
+            preview_cutoff = c.sl_u_miss[static_cast<size_t>(src)];
+            preview_margin = 0.0f;
         }
         gs.rows_checked.fetch_add(1, std::memory_order_relaxed);
         const bool ok =
@@ -176,8 +229,6 @@ void cand_audit_m5(const LogitRows &l, const std::vector<float> &full, int64_t a
     for (int64_t r = 0; r < l.rows; ++r) {
         if (!l.row_uncovered.empty() && l.row_uncovered[static_cast<size_t>(r)]) continue;
         const float *x = full.data() + (at + r) * vocab;
-        std::vector<int32_t> ord(static_cast<size_t>(n_valid));
-        for (int64_t i = 0; i < n_valid; ++i) ord[static_cast<size_t>(i)] = static_cast<int32_t>(i);
         const auto banned = [&](int32_t id) {
             return may_ban && !may_ban->empty() && std::binary_search(may_ban->begin(), may_ban->end(), id);
         };
@@ -201,7 +252,31 @@ void cand_audit_m5(const LogitRows &l, const std::vector<float> &full, int64_t a
         std::sort(have.begin(), have.end());
         int64_t am = 0, sm = 0;
         if (!have.empty() && !std::binary_search(have.begin(), have.end(), unb[0])) am = 1;
-        for (int64_t i = 0; i < k; ++i) {
+        int64_t check_k = k;
+        if (p.temperature > 0.0 && p.top_k > 1 && p.top_p > 0.0 && p.top_p < 1.0 && k > 1) {
+            const double inv_t = 1.0 / p.temperature;
+            const double top0 = static_cast<double>(x[unb[0]]);
+            double z = 0.0;
+            for (int64_t i = 0; i < k; ++i) {
+                const double vi = static_cast<double>(x[unb[static_cast<size_t>(i)]]);
+                if (p.min_p > 0.0 && vi < top0 + p.temperature * std::log(p.min_p)) break;
+                z += std::exp((vi - top0) * inv_t);
+            }
+            double cum = 0.0;
+            for (int64_t i = 0; i < k; ++i) {
+                const double vi = static_cast<double>(x[unb[static_cast<size_t>(i)]]);
+                if (p.min_p > 0.0 && vi < top0 + p.temperature * std::log(p.min_p)) {
+                    check_k = i;
+                    break;
+                }
+                cum += std::exp((vi - top0) * inv_t);
+                if (cum >= p.top_p * z) {
+                    check_k = i + 1;
+                    break;
+                }
+            }
+        }
+        for (int64_t i = 0; i < check_k; ++i) {
             if (p.min_p > 0.0 && (double)x[unb[static_cast<size_t>(i)]] < (double)x[unb[0]] + p.temperature * std::log(p.min_p))
                 break;
             if (!std::binary_search(have.begin(), have.end(), unb[static_cast<size_t>(i)])) ++sm;
@@ -224,7 +299,7 @@ void cand_audit_m5(const LogitRows &l, const std::vector<float> &full, int64_t a
 }  // namespace
 
 LogitRows Mistral5Backend::shortlist_or_full(const LogitMasks &masks, int64_t at, int64_t rows, int64_t n_valid,
-                                             std::vector<float> &full) {
+                                             std::vector<float> &full, bool defer_single_fallback) {
     const SamplingParams &p = *masks.shortlist;
     LogitRows l;
     const bool all_ok =
@@ -237,7 +312,7 @@ LogitRows Mistral5Backend::shortlist_or_full(const LogitMasks &masks, int64_t at
             }
             return l;
         }
-        if (rows > 1 && full.empty()) {
+        if ((rows > 1 || defer_single_fallback) && full.empty()) {
             // Lazy per-row fallback: only rows actually reached during speculative verify invoke full Q8.
             const LogitMasks masks_copy = masks;
             const int64_t row_w = logits_row();
@@ -265,7 +340,8 @@ LogitRows Mistral5Backend::shortlist_or_full(const LogitMasks &masks, int64_t at
     return f;
 }
 
-LogitRows Mistral5Backend::candidate_rows(int64_t rows, int64_t at, int64_t n_valid, const LogitMasks *masks) {
+LogitRows Mistral5Backend::candidate_rows(int64_t rows, int64_t at, int64_t n_valid, const LogitMasks *masks,
+                                          bool defer_single_fallback) {
     const auto &c = session_->candidates();
     constexpr int64_t K = kernels::kLogitCands;
     FAF_CHECK(at >= 0 && at + rows <= c.rows && c.cand.size() == static_cast<size_t>(c.rows * K) &&
@@ -286,7 +362,11 @@ LogitRows Mistral5Backend::candidate_rows(int64_t rows, int64_t at, int64_t n_va
         }
         l.nan[static_cast<size_t>(r)] = c.nan[static_cast<size_t>(src)] != 0;
     }
-    if (masks && masks->cand_guard && c.sl_has_guard) {
+    if (c.sl_has_guard) {
+        SamplingParams default_p{};
+        default_p.top_p = 1.0;
+        const SamplingParams &guard_p = (masks && masks->cand_guard) ? *masks->cand_guard : default_p;
+        const std::vector<int32_t> *may_ban = masks ? masks->shortlist_may_ban.get() : nullptr;
         auto &gs = lm2s_guard_stats();
         l.row_uncovered.assign(static_cast<size_t>(rows), 0);
         bool any_bad = false;
@@ -294,15 +374,14 @@ LogitRows Mistral5Backend::candidate_rows(int64_t rows, int64_t at, int64_t n_va
             const int64_t src = at + r;
             float thr = std::numeric_limits<float>::infinity();
             float margin = 0.0f;
-            if (static_cast<size_t>(src) < c.sl_thr24.size() && static_cast<size_t>(src) < c.sl_x_perp.size()) {
-                thr = decode_thr24(c.sl_thr24[static_cast<size_t>(src)]);
-                margin = c.sl_guard_m0 + c.sl_guard_kappa * c.sl_x_perp[static_cast<size_t>(src)];
+            if (static_cast<size_t>(src) < c.sl_u_miss.size()) {
+                thr = c.sl_u_miss[static_cast<size_t>(src)];
+                margin = 0.0f;
             }
             gs.rows_checked.fetch_add(1, std::memory_order_relaxed);
             const bool ok = (l.nan[static_cast<size_t>(r)] == 0) &&
-                            cand_guard_covered(*masks->cand_guard, l.cand_v.data() + r * K, l.cand_id.data() + r * K,
-                                               K, n_valid > 0 ? n_valid : l.row, thr, margin,
-                                               masks->shortlist_may_ban.get());
+                            cand_guard_covered(guard_p, l.cand_v.data() + r * K, l.cand_id.data() + r * K,
+                                               K, n_valid > 0 ? n_valid : l.row, thr, margin, may_ban);
             if (!ok) {
                 gs.rows_uncovered.fetch_add(1, std::memory_order_relaxed);
                 l.row_uncovered[static_cast<size_t>(r)] = 1;
@@ -311,26 +390,26 @@ LogitRows Mistral5Backend::candidate_rows(int64_t rows, int64_t at, int64_t n_va
         }
         if (shortlist_audit_on()) {
             const std::vector<float> full = session_->last_full_logits_slice(at, rows);
-            cand_audit_m5(l, full, 0, l.row, *masks->cand_guard, n_valid > 0 ? n_valid : l.row,
-                          masks->shortlist_may_ban.get());
+            cand_audit_m5(l, full, 0, l.row, guard_p, n_valid > 0 ? n_valid : l.row, may_ban);
         }
         if (any_bad) {
-            if (rows == 1) {
+            const bool has_masks = (masks != nullptr);
+            if (rows == 1 && !defer_single_fallback) {
                 gs.rows_fallback.fetch_add(1, std::memory_order_relaxed);
                 LogitRows f;
                 f.rows = 1, f.row = l.row;
                 f.full = session_->last_full_logits_slice(at, 1);
-                apply_masks(f, *masks);
+                if (has_masks) apply_masks(f, *masks);
                 return f;
             }
-            const LogitMasks masks_copy = *masks;
+            const LogitMasks masks_copy = has_masks ? *masks : LogitMasks{};
             const int64_t row_w = l.row;
-            l.fallback_row = [this, at, masks_copy, row_w](int64_t r) {
+            l.fallback_row = [this, at, has_masks, masks_copy, row_w](int64_t r) {
                 lm2s_guard_stats().rows_fallback.fetch_add(1, std::memory_order_relaxed);
                 LogitRows f;
                 f.rows = 1, f.row = row_w;
                 f.full = session_->last_full_logits_slice(at + r, 1);
-                apply_masks(f, masks_copy.slice_row(r));
+                if (has_masks) apply_masks(f, masks_copy.slice_row(r));
                 return f;
             };
         }
@@ -378,7 +457,7 @@ LogitRows Mistral5Backend::forward_image_prefill(int seq, const std::vector<int3
     }
     prepare_candidates(n_valid, masks, n_logits);
     session_->forward_image(ids, in, n_logits, seq);
-    return candidate_rows(n_logits);
+    return candidate_rows(n_logits, 0, n_valid, masks);
 }
 
 BackendStats Mistral5Backend::backend_stats() const {
@@ -486,19 +565,25 @@ std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun
                 at += static_cast<int64_t>(r.ids.size());
             }
         }
+        int32_t rq_k_thr = 1;
+        int32_t rq_seed_clamp_k = 0;
+        float rq_margin = 0.0f;
+        for (const auto &r : runs) merge_rq_params(r.masks, rq_k_thr, rq_margin, rq_seed_clamp_k);
+        if (rq_k_thr > 1) {
+            rq_seed_clamp_k = 0;
+            if (rq_margin < 0.0f) rq_margin = 0.0f;
+        }
         session_->want_candidates(n_valid, masks.bits.data(), masks.rows, masks.words, bias.data(), bias.size(),
-                                  any_shortlist);
+                                  any_shortlist, rq_k_thr, rq_margin, rq_seed_clamp_k);
     }
 
     auto logits = session_->forward_batch_verify(batch);
     try {
         std::vector<float> full;  // the exact rows, fetched once if a shortlist run does not cover
-        if (runs.size() == 1) {
+        if (!cands && runs.size() == 1) {
             const auto &r0 = runs.front();
-            LogitRows l = !cands ? LogitRows::from_full(std::move(logits), logits_row())
-                          : (r0.masks && r0.masks->shortlist) ? shortlist_or_full(*r0.masks, 0, rows, n_valid, full)
-                                                              : candidate_rows(rows, 0, n_valid, r0.masks);
-            if (!cands && r0.masks) apply_masks(l, *r0.masks);
+            LogitRows l = LogitRows::from_full(std::move(logits), logits_row());
+            if (r0.masks) apply_masks(l, *r0.masks);
             std::vector<LogitRows> out;
             out.push_back(std::move(l));
             return out;
@@ -514,44 +599,62 @@ std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun
             l.rows = static_cast<int64_t>(r.ids.size());
             l.row = logits_row();
             if (cands && r.masks && r.masks->shortlist) {
-                l = shortlist_or_full(*r.masks, at, l.rows, n_valid, full);
+                l = shortlist_or_full(*r.masks, at, l.rows, n_valid, full, /*defer_single_fallback=*/true);
             } else if (cands) {
-                l = candidate_rows(l.rows, at, n_valid, r.masks);
+                l = candidate_rows(l.rows, at, n_valid, r.masks, /*defer_single_fallback=*/true);
             } else {
                 l.full.assign(logits.begin() + at * l.row, logits.begin() + (at + l.rows) * l.row);
                 if (r.masks) apply_masks(l, *r.masks);
             }
             at += l.rows;
         }
-        // Coalesce guaranteed-reached row 0 fallbacks across slots into a single full Q8 lm_head pass (weight-bandwidth
-        // bound: M=4 costs ~0.4% more than M=1, vs k * 3.6 ms). Tail rows j > 0 stay lazy.
+        // Shared lazy compact-gather fallback across ALL slots (including rows == 1!):
+        //   - If 0 uncovered rows are reached during verify -> 0 Full Q8 passes!
+        //   - On the first reached uncovered row -> gathers ONLY those U uncovered rows (not [lo..hi]!) in 1 pass.
         if (cands && full.empty()) {
-            std::vector<size_t> bad0;
+            struct LazyCoalesced {
+                std::vector<int64_t> indices;
+                std::vector<float> data;
+                bool loaded = false;
+                int64_t row_w = 0;
+            };
+            auto shared = std::make_shared<LazyCoalesced>();
+            shared->row_w = logits_row();
+            std::vector<std::vector<int64_t>> slot_pos(out.size());
             for (size_t i = 0; i < out.size(); ++i) {
-                if (out[i].cands > 0 && !out[i].row_uncovered.empty() && out[i].row_uncovered[0] != 0 &&
-                    out[i].fallback_row) {
-                    bad0.push_back(i);
+                if (out[i].cands == 0 || out[i].row_uncovered.empty() || !out[i].fallback_row) continue;
+                slot_pos[i].assign(static_cast<size_t>(out[i].rows), -1);
+                for (int64_t r = 0; r < out[i].rows; ++r) {
+                    if (out[i].row_uncovered[static_cast<size_t>(r)] != 0) {
+                        slot_pos[i][static_cast<size_t>(r)] = static_cast<int64_t>(shared->indices.size());
+                        shared->indices.push_back(run_at[i] + r);
+                    }
                 }
             }
-            if (bad0.size() >= 2) {
-                int64_t lo = run_at[bad0.front()], hi = lo;
-                for (size_t i : bad0) {
-                    lo = std::min(lo, run_at[i]);
-                    hi = std::max(hi, run_at[i]);
-                }
-                const int64_t row_w = logits_row();
-                const std::vector<float> slice = session_->last_full_logits_slice(lo, hi - lo + 1);
-                for (size_t i : bad0) {
-                    auto pre = std::make_shared<LogitRows>();
-                    pre->rows = 1;
-                    pre->row = row_w;
-                    const int64_t off = (run_at[i] - lo) * row_w;
-                    pre->full.assign(slice.begin() + off, slice.begin() + off + row_w);
-                    if (runs[i].masks) apply_masks(*pre, runs[i].masks->slice_row(0));
-                    lm2s_guard_stats().rows_fallback.fetch_add(1, std::memory_order_relaxed);
+            if (!shared->indices.empty()) {
+                for (size_t i = 0; i < out.size(); ++i) {
+                    if (slot_pos[i].empty()) continue;
+                    const bool has_mask = (runs[i].masks != nullptr);
+                    const LogitMasks masks_copy = has_mask ? *runs[i].masks : LogitMasks{};
+                    auto pos_map = std::move(slot_pos[i]);
                     auto inner = std::move(out[i].fallback_row);
-                    out[i].fallback_row = [pre, inner = std::move(inner)](int64_t r) {
-                        if (r == 0) return *pre;
+                    out[i].fallback_row = [this, shared, pos_map = std::move(pos_map), has_mask, masks_copy,
+                                           inner = std::move(inner)](int64_t r) {
+                        if (r >= 0 && static_cast<size_t>(r) < pos_map.size() && pos_map[static_cast<size_t>(r)] >= 0) {
+                            if (!shared->loaded) {
+                                shared->data = session_->last_full_logits_indices(shared->indices);
+                                shared->loaded = true;
+                            }
+                            lm2s_guard_stats().rows_fallback.fetch_add(1, std::memory_order_relaxed);
+                            const int64_t pidx = pos_map[static_cast<size_t>(r)];
+                            LogitRows pr;
+                            pr.rows = 1;
+                            pr.row = shared->row_w;
+                            const int64_t off = pidx * shared->row_w;
+                            pr.full.assign(shared->data.begin() + off, shared->data.begin() + off + shared->row_w);
+                            if (has_mask) apply_masks(pr, masks_copy.slice_row(r));
+                            return pr;
+                        }
                         return inner(r);
                     };
                 }
@@ -683,7 +786,7 @@ std::string Mistral5Backend::describe() const {
                     (session_->kv_q8() ? "q8" : "bf16") + ", mtp=" + (mtp_ ? "on" : "off");
     if (mtp_ && model_.has_draft_head_2s()) s += ", 2s-pca";
     if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
-    if (model_.has_lm_head_2s()) s += ", lm_head_2s";
+    if (model_.has_lm_head_rabitq()) s += ", lm_head_rabitq";
     if (model_.has_vision()) s += ", vision";
     if (ablit_) s += ", uncensor";
     s += ")";

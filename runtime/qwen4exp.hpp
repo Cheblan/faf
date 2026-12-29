@@ -26,6 +26,7 @@
 #include "kernels/logits_topk.hpp"
 #include "kernels/logits_bias.hpp"
 #include "kernels/logits_lora.hpp"
+#include "kernels/rabitq_head.hpp"
 #include "kernels/attention_gqa.hpp"  // AttnPrecision
 #include "kernels/gdn.hpp"        // DrPrecision
 #include "runtime/gdn_branch_cache.hpp"
@@ -195,7 +196,7 @@ public:
     }
 
     // Two-Stage Act-PCA + Q4 preview + exact Q8 gather head (kernels/draft2s):
-    //   compact draft_head_2s (M_cand=512, cap=1024) and optional lm_head_2s (M_cand=1024, cap=1536).
+    //   compact draft_head_2s (M_cand=512, cap=1024) and optional lm_head_rabitq (Split-RaBitQ z=8.5).
     struct Head2S {
         int64_t R = 0, V = 0;
         int32_t M_cand = 0, cap = 0;
@@ -207,21 +208,20 @@ public:
     };
     void make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, const std::vector<int32_t> &selected_rows,
                             int32_t M_cand = 512, int32_t cap = 1024, int threads = 16);
-    void make_lm_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, int32_t M_cand = 1024, int32_t cap = 1536,
-                         int threads = 16);
+    void make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg = {}, int threads = 16);
     bool has_draft_head_2s() const { return draft_head_2s_.R > 0; }
     const Head2S &draft_head_2s() const { return draft_head_2s_; }
     size_t draft_head_2s_bytes() const { return draft_head_2s_.bytes; }
-    bool has_lm_head_2s() const { return lm_head_2s_.R > 0; }
-    const Head2S &lm_head_2s() const { return lm_head_2s_; }
-    size_t lm_head_2s_bytes() const { return lm_head_2s_.bytes; }
+    bool has_lm_head_rabitq() const { return lm_head_rabitq_.valid(); }
+    const kernels::RabitqHead &lm_head_rabitq() const { return lm_head_rabitq_; }
+    size_t lm_head_rabitq_bytes() const { return lm_head_rabitq_.bytes; }
 
     // An LM-head LoRA (runtime/lm_head_lora.hpp): logits = W * h + scale * B * (A * h), the delta added at run time
     // (kernels/logits_lora.hpp) - the quantized head is not touched, so a model without an adapter is exactly the
     // model (no launch, no buffer), and one with it keeps its head's rows as loaded.
     //   - Every logits row the trunk's LM head makes gets it (Qwen4ExpSession::forward_batch: decode, a prefill's
-    //     sampled rows, verify rows, batched runs; candidates and full rows alike; with lm_head_2s the two-stage
-    //     head's preview scores and its exact candidates).
+    //     sampled rows, verify rows, batched runs; candidates and full rows alike; when an adapter is attached,
+    //     lm_head_rabitq is bypassed to the dense full Q8 head so logits_lora applies directly).
     //   - The MTP draft heads do not: a draft only proposes, the verify decides every token from the corrected
     //     rows, so the output is the same either way and a draft step keeps its launches. What it costs is a
     //     rejected draft where the delta moves the verify's pick past the draft's.
@@ -252,7 +252,7 @@ private:
     size_t draft_q6_bytes_ = 0;
     size_t draft_q8_bytes_ = 0;
     Head2S draft_head_2s_;
-    Head2S lm_head_2s_;
+    kernels::RabitqHead lm_head_rabitq_;
     LmHeadLoraDevice lm_head_lora_;  // set_lm_head_lora's (rank 0: none)
     bool truncated_ = false, shared_separate_ = false, has_mtp_ = false;
     MtpHead mtp_;
@@ -666,7 +666,8 @@ public:
     // ahead of logits_topk - in runs' order: row0 ascending, a run's ids ascending, runs' row ranges disjoint, every
     // row range inside that forward's n_logits (checked there); copied here into a pinned buffer like the masks.
     void want_candidates(int64_t n_valid, const uint32_t *masks = nullptr, int64_t mask_rows = 0, int64_t mask_words = 0,
-                         const kernels::LogitBiasEntry *bias = nullptr, int64_t bias_n = 0, bool shortlist = false);
+                         const kernels::LogitBiasEntry *bias = nullptr, int64_t bias_n = 0, bool shortlist = false,
+                         int32_t rq_k_thr = 1, float rq_margin = 0.0f, int32_t rq_seed_clamp_k = 0);
     struct Candidates {
         int64_t rows = 0;
         std::vector<kernels::LogitCand> cand;  // [rows, kernels::kLogitCands]
@@ -675,15 +676,13 @@ public:
         std::vector<float> sl_v;
         std::vector<int32_t> sl_id;
         std::vector<int32_t> sl_cnt;
-        std::vector<int32_t> sl_thr24;
-        std::vector<float> sl_x_perp;
-        float sl_guard_m0 = 0.5f;
-        float sl_guard_kappa = 0.12f;
+        std::vector<float> sl_u_miss;  // populated by Split-RaBitQ
         bool sl_has_guard = false;
     };
     const Candidates &candidates() const { return cand_host_; }  // from the last forward that wanted them
     std::vector<float> last_full_logits();  // recompute full rows from last_logits_src_ on shortlist fallback/audit
     std::vector<float> last_full_logits_slice(int64_t at, int64_t rows);  // recompute only rows [at, at+rows)
+    std::vector<float> last_full_logits_indices(const std::vector<int64_t> &indices);
     // Draft verification without a snapshot copy: forward_verify writes GDN, PLE and MTP state into a spare
     // set, preserving the old state. Then exactly one of keep_verify() (the spare set becomes current: as if it were
     // forward()) or drop_verify() (the session is back where it was before the call - position, GDN, PLE, indexer
@@ -946,6 +945,9 @@ private:
     PinnedHostBuffer host_batch_cands_;
     DeviceBuffer<uint8_t> draft2s_ws_;
     size_t draft2s_ws_bytes_ = 0;
+    DeviceBuffer<uint8_t> rabitq_ws_;
+    DeviceBuffer<float> rabitq_umiss_dev_;
+    size_t rabitq_ws_bytes_ = 0;
     std::vector<uint16_t> *mtp_calib_sink_ = nullptr;
     // Grouped experts for multi-token forwards (kernels/moe_grouped): the route grouping and combine's FP32
     // per-slot dots. Allocated when max_tokens reaches kGroupedMinTokens.
@@ -1015,8 +1017,14 @@ private:
     std::vector<float> read_back(size_t n_floats, const char *what, int64_t n_cand_rows = 0);
     int64_t cand_n_valid_ = 0;  // want_candidates() for the next forward; 0 = full rows
     bool want_shortlist_ = false;
+    int32_t rq_k_thr_ = 1;
+    int32_t rq_seed_clamp_k_ = 0;
+    float rq_margin_ = 0.0f;
+    DeviceBuffer<uint8_t> gather_lm_src_;
+    PinnedHostBuffer sl_pin_;
     DeviceBuffer<uint8_t> last_logits_src_buf_;
     bool last_logits_src_is_lg_src_ = false;
+    bool last_logits_src_saved_ = false;
     int64_t last_n_logits_ = 0;
     // Structured-output masks for the next forward (want_candidates): mask_rows_ rows of mask_words_ in mask_host_
     // (pinned), uploaded into mask_dev_ by that forward. The pinned buffer is written again only after the event of

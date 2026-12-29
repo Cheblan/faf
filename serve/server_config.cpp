@@ -459,13 +459,12 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "with original Q8 weights (drafting never alters final verified output; saves ~126 MB VRAM vs Q4). Keep on — "
          "off falls back to dense Q4/Q8 and slows drafting ~2x (~10-15% lower decode tok/s)"},
         {"lm-head-2stage", K::OnOff, 0, 0, "on",
-         "Two-stage Act-PCA verify LM head (SPCA v3, R=1024, M=3072, cap=4096): Q4 preview shortlists candidates, "
-         "Stage 2 scores them with original Q8 weights. Runs an adaptive p98 residual guard with lazy per-row full-Q8 "
-         "fallback on all candidate/shortlist paths (including T=0, top_k 1..20, min_p>0, and non-encouraging "
-         "penalties: presence>=0, frequency>=0, repetition>=1 at T>0), and always falls back to full Q8 when full-row "
-         "normalization is needed (top_k=0 with min_p=0, top_k>20 without min_p, encouraging penalties, T=0 with "
-         "penalties, grammars, logit_bias, FP32). Keep on (~3.5-9.5% faster decode vs full Q8; off guarantees strict "
-         "exact full Q8 on every row)"},
+         "Screened verify LM head (Subspace-Deflated Split-RaBitQ, z=8.5, ~2^-52 fail bound, exact Q8 rescore on "
+         "survivors). Uses orthonormal Act-PCA subspace deflation + exact KS split-K Q8 seed lower bound + XB=6 + "
+         "MR=8 Stage 0, with lazy compact-gather full-Q8 fallback on any uncovered row "
+         "(guarantees exact Q8 logits on all candidate/shortlist paths; always uses full Q8 when full-row "
+         "normalization is needed: top_k=0 with min_p=0, encouraging penalties, T=0 with penalties, grammars, "
+         "logit_bias, FP32, or LM-head LoRA). Keep on for +5-18% faster decode vs full Q8; off forces dense full Q8"},
         {"lm-head-lora", K::PathOrOff, 0, 0, "off",
          "LM-head LoRA: a PEFT adapter directory (adapter_config.json + adapter_model.safetensors, target_modules "
          "[\"lm_head\"]) whose low-rank delta is added to every logits row at run time - the quantized head is not "

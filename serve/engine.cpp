@@ -709,35 +709,14 @@ std::string Engine::fatal_error() const {
     return fatal_;
 }
 
-void Engine::KvPageReservation::release() {
-    if (eng_ == nullptr || sl_ == nullptr || pages_ <= 0) {
-        eng_ = nullptr;
-        sl_ = nullptr;
-        pages_ = 0;
-        return;
-    }
-    Engine *eng = eng_;
-    Slot *sl = sl_;
-    const int64_t n = pages_;
-    eng_ = nullptr;
-    sl_ = nullptr;
-    pages_ = 0;
-    {
-        std::lock_guard<std::mutex> lock(eng->mu_);
-        sl->kv_reserved_pages = std::max<int64_t>(0, sl->kv_reserved_pages - n);
-    }
-    eng->cv_.notify_all();
-}
-
-bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot, KvPageReservation *reserve_out) {
-    if (reserve_out != nullptr) reserve_out->release();  // release outside mu_ to avoid re-entrant locking
+bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot) {
     if (sl.be->kv_pool_total_pages() <= 0 || target_tokens <= 0) return true;
     const int64_t cur_pages = ((int64_t)sl.seq.size() + runtime::kKvPageSize - 1) / runtime::kKvPageSize;
     const int64_t want_pages = (target_tokens + runtime::kKvPageSize - 1) / runtime::kKvPageSize;
     auto compute_need = [&]() -> int64_t {
         if (replace_slot) {
-            // Treat only this slot's private pages (refcount == 1) as reclaimable: shared pages stay pinned by
-            // sibling slots or the prefix index. Sessions whose import_state keeps block_table stay conservative.
+            // import_state(..., from = 0) frees this slot's private pages first, while shared pages (refcount > 1)
+            // stay pinned by other slots or the prefix index and do not return to free_pages.
             const int64_t freed_if_reset = sl.be->kv_private_pages();
             return std::max<int64_t>(0, want_pages - freed_if_reset);
         }
@@ -750,22 +729,9 @@ bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_s
     if (need_new <= 0) return true;
 
     std::unique_lock<std::mutex> lock(mu_);
-    const double start_t = now_s();
-    const double deadline = start_t + 2.0;
-    const double reserve_deadline = start_t + 10.0;
+    const double deadline = now_s() + 2.0;
     const double bonus_scale = (cache_ && cache_->options().disk) ? 0.2 : 1.0;
-    auto other_reserved_locked = [&]() -> int64_t {
-        int64_t sum = 0;
-        for (const auto &s : slots_) {
-            if (s.get() != &sl) sum += s->kv_reserved_pages;
-        }
-        return sum;
-    };
-    for (;;) {
-        const int64_t other_res = other_reserved_locked();
-        const int64_t free_now = sl.be->kv_pool_free_pages();
-        const int64_t avail = std::max<int64_t>(0, free_now - other_res);
-        if (avail >= need_new) break;
+    while (sl.be->kv_pool_free_pages() < need_new) {
         if (stop_) return false;
         const double now = now_s();
         Slot *evict = nullptr;
@@ -777,10 +743,9 @@ bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_s
             if (!evict || score > evict_score) evict = s.get(), evict_score = score;
         }
         if (evict != nullptr) {
-            slog_event(LogLevel::Info, "kv_pool",
-                       "evicting idle slot %d (%s tokens) to free KV pages (free %lld, reserved %lld, avail %lld < need %lld)",
-                       evict->index, fmt_n((long long)evict->seq.size()).c_str(), (long long)free_now,
-                       (long long)other_res, (long long)avail, (long long)need_new);
+            slog_event(LogLevel::Info, "kv_pool", "evicting idle slot %d (%s tokens) to free KV pages (free %lld < need %lld)",
+                       evict->index, fmt_n((long long)evict->seq.size()).c_str(),
+                       (long long)sl.be->kv_pool_free_pages(), (long long)need_new);
             evict->evict_requested = true;
             cv_.notify_all();
             cv_.wait(lock, [&] { return stop_ || !evict->evict_requested; });
@@ -791,13 +756,8 @@ bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_s
             if (need_new <= 0) return true;
             continue;
         }
-        const double limit = other_res > 0 ? reserve_deadline : deadline;
-        if ((stats_.busy <= 1 && other_res == 0) || now >= limit) return false;
+        if (stats_.busy <= 1 || now >= deadline) return false;
         cv_.wait_for(lock, std::chrono::milliseconds(100));
-    }
-    if (reserve_out != nullptr) {
-        sl.kv_reserved_pages += need_new;
-        reserve_out->set_locked(this, &sl, need_new);
     }
     return true;
 }
@@ -834,34 +794,17 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
     // In the prompt cache (RAM, else disk), if it covers more.
     if (cache_) {
         const int64_t dn = dn_cache;
-        for (int attempt = 0; dn > best && attempt < 2; ++attempt) {
-            KvPageReservation import_res;
-            if (!ensure_kv_pages_for(sl, dn, /*replace_slot=*/true, &import_res)) break;
+        if (dn > best && ensure_kv_pages_for(sl, dn, /*replace_slot=*/true)) {
             const double t0 = now_s();
             size_t bytes = 0;
             bool ram = false;
             int64_t delta_from = 0;
-            bool loaded = false;
-            try {
-                loaded = cache_->with_state(prompt, dn, [&](const HostBuffer &state, int64_t from,
-                                                            int64_t to) {
-                    sl.be->import_state(state, to, from);  // a delta entry: its base (0, base), then the delta (base, dn)
-                    bytes += state.size();
-                    if (from > 0) delta_from = from;
-                }, &ram);
-            } catch (const runtime::KvPoolExhaustedError &e) {
-                // Release before reset/retry so a concurrent import race can evict an idle slot or fall back cleanly.
-                import_res.release();
-                slog_event(LogLevel::Warning, "kv_pool",
-                           "prompt cache import of %s tokens hit pool exhaustion (attempt %d/2: %s) - %s",
-                           fmt_n(dn).c_str(), attempt + 1, e.what(),
-                           attempt == 0 ? "resetting slot and retrying" : "falling back to cold prefill");
-                sl.be->reset();
-                sl.seq.clear();
-                best = 0;
-                how = -2;
-                continue;
-            }
+            const bool loaded = cache_->with_state(prompt, dn, [&](const HostBuffer &state, int64_t from,
+                                                                   int64_t to) {
+                sl.be->import_state(state, to, from);  // a delta entry: its base (0, base), then the delta (base, dn)
+                bytes += state.size();
+                if (from > 0) delta_from = from;
+            }, &ram);
             if (loaded) {
                 if (log_enabled(LogLevel::Debug)) {
                     const std::string what =
@@ -875,7 +818,6 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
                 src = ram ? kResumeRam : kResumeDisk;
                 return dn;
             }
-            break;
         }
     }
     const auto none = [&] {
@@ -1660,9 +1602,7 @@ void Engine::run(Job &job, Slot &sl) {
             if (end < P)  // the real ids: the lookahead feeds ple_ngram_ids, and the negative cache-key ids
                 sl.be->set_lookahead(std::vector<int32_t>(req.prompt.begin() + end,  // are matchers, never model
                                   req.prompt.begin() + chunk_end(end)));          // inputs (vision)
-            KvPageReservation chunk_res;
-            if (!ensure_kv_pages_for(sl, end, /*replace_slot=*/false, &chunk_res))
-                throw runtime::KvPoolExhaustedError("KV page pool exhausted");
+            if (!ensure_kv_pages_for(sl, end)) throw runtime::KvPoolExhaustedError("KV page pool exhausted");
             if (const PrefillImage *im = block_for(pos)) {  // the whole block (chunk_end checked), in one forward
                 FAF_CHECK(pos == im->row_start && end == im->row_start + im->rows,
                             "Engine::run: the image forward covers rows [", pos, ", ", end, "), the block is [",
@@ -2077,9 +2017,8 @@ void Engine::run(Job &job, Slot &sl) {
                 reason = "cancelled";
                 break;
             }
-            KvPageReservation step_res;
             if (((int64_t)sl.seq.size() & runtime::kKvPageMask) >= (runtime::kKvPageSize - spec_max - 2)) {
-                if (!ensure_kv_pages_for(sl, (int64_t)sl.seq.size() + spec_max + 2, /*replace_slot=*/false, &step_res))
+                if (!ensure_kv_pages_for(sl, (int64_t)sl.seq.size() + spec_max + 2))
                     throw runtime::KvPoolExhaustedError("KV page pool exhausted");
             }
             // An injection due (the budget's stop or a nudge, below) while a token is carried: forward the carried token

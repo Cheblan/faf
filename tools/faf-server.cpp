@@ -606,6 +606,15 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const bool use_mtp = settings.on("mtp");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
     const bool lm_head_2stage = settings.on("lm-head-2stage");
+    const std::string lm_head_mode = [&]() -> std::string {
+        if (!lm_head_2stage) return "full";
+        const char *e = std::getenv("FAF_LM_HEAD_MODE");
+        if (!e || !e[0] || std::strcmp(e, "rabitq") == 0) return "rabitq";
+        if (std::strcmp(e, "full") == 0) return "full";
+        FAF_CHECK(false, "faf-server: unknown FAF_LM_HEAD_MODE='", e, "' (expected rabitq or full)");
+        return "rabitq";
+    }();
+    const bool want_lm_rq_mode = (lm_head_mode == "rabitq");
     const int64_t mtp_draft = settings.integer("mtp-draft");
     const float mtp_margin = (float)settings.number("mtp-margin");
     const std::string mtp_gate_rule = settings.text("mtp-gate-rule");
@@ -710,7 +719,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (use_prompt_cache && !prompt_cache_ram_only) PromptCache::probe_dir_writable(cache_dir);
     if (use_mtp) preflight_mtp_calib_writable(settings, weights);
     constexpr int64_t kLmPcaRankEarly = 1024;
-    if ((use_mtp && draft_head_2stage) || lm_head_2stage) {
+    if ((use_mtp && draft_head_2stage) || want_lm_rq_mode) {
         const ActPcaTemplate pca_tmpl = is_qwen4_moe ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
         preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, pca_tmpl), kLmPcaRankEarly);
     }
@@ -739,7 +748,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     std::vector<int32_t> compact_ids;
     int64_t eu_ascii_boundary = 0;
     const bool want_draft_2s = use_mtp && model.has_mtp() && draft_head_2stage && model.lm_head().bits == 8;
-    const bool want_lm_2s = lm_head_2stage && model.lm_head().bits == 8;
+    const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
     if (use_mtp && model.has_mtp()) {
         const auto t0 = std::chrono::steady_clock::now();
         if (is_filtered) {
@@ -835,6 +844,16 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         MemoryPlanInput mi;
         mi.adapt = parse_low_memory(settings.text("low-memory"));
         mi.mem_available = proc_mem_available();
+        // Account for lm_head_rabitq weights + lazy workspace (~380-590 MiB) not yet allocated before plan_memory().
+        if (want_lm_rq) {
+            const int64_t n_pad = ((model.dims().vocab + 255) / 256) * 256;
+            const int64_t sub_r = is_qwen4_moe ? 128 : 64;
+            const size_t est_head = (size_t)n_pad * (size_t)(model.dims().d / 4 + sub_r + 40);
+            const size_t est_ws = kernels::rabitq_workspace_bytes(
+                kernels::kRabitqMaxBatchT, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap,
+                kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
+            gpu_total += (int64_t)(est_head + est_ws);
+        }
         mi.gpu_bytes = (uint64_t)gpu_total;
         mi.prompt_cache = use_prompt_cache;
         mi.ram_margin = cache_opts.ram_margin;
@@ -900,14 +919,14 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                  (long long)cache_gib, used / gib, margin / gib,
                  free <= margin ? "; below the free margin: no entry is written" : "");
     }
-    if (want_draft_2s || want_lm_2s) {
+    std::vector<uint16_t> e_bf16;
+    if (want_draft_2s || want_lm_rq) {
         constexpr int64_t kDraftPcaRank = 512;
         constexpr int64_t kLmPcaRank = 1024;
         const ActPcaTemplate pca_tmpl = is_qwen4_moe ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
         const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(pca_tmpl);
         const auto t_2s0 = std::chrono::steady_clock::now();
         const ActPcaPaths pca_paths = resolve_act_pca_paths(weights, cfg.model_id, pca_tmpl);
-        std::vector<uint16_t> e_bf16;
         bool pca_hit = false;
         for (const std::string &cand : pca_paths.read_candidates) {
             if (load_act_pca_cache(cand, pca_paths.fp, kLmPcaRank, model.dims().d, e_bf16)) {
@@ -944,17 +963,40 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                  (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V / (double)model.dims().vocab,
                  (double)model.draft_head_2s_bytes() / 1e6, pca_hit ? "cache-hit" : "calibrated", dur_s);
         }
-        if (want_lm_2s) {
-            const auto t_lm0 = std::chrono::steady_clock::now();
-            model.make_lm_head_2s(e_bf16, kLmPcaRank, /*M_cand=*/3072, /*cap=*/4096, /*threads=*/16);
-            const double lm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lm0).count();
-            const auto &g = model.lm_head_2s().guard;
-            slog(LogLevel::Info,
-                 "startup: verify LM head: two-stage Act-PCA (R=%lld, M=3072, cap=4096, exact Q8 gather) %.1f MB, "
-                 "guard m0=%.3f kappa=%.4f (w_perp_scale=%.5f q4_rms=%.4f), built in %.2f s",
-                 (long long)kLmPcaRank, (double)model.lm_head_2s_bytes() / 1e6,
-                 g.m0, g.kappa, g.w_perp_scale, g.q4_row_rms, lm_s);
+    }
+    if (want_lm_rq) {
+        kernels::RabitqHeadConfig rq_cfg;
+        rq_cfg.prefix_dim = model.dims().d;  // P == K skips stage1_tail_kernel completely
+        rq_cfg.x_bits = 6;
+        rq_cfg.z = kernels::kRabitqDefaultZ;
+        rq_cfg.use_mean = true;
+        rq_cfg.mean_scale = 0.0f;
+        if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) rq_cfg.prefix_dim = std::stoll(e);
+        if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) rq_cfg.x_bits = std::stoi(e);
+        if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) rq_cfg.z = std::stof(e);
+        int64_t want_sub_r = is_qwen4_moe ? 128 : 64;
+        if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) want_sub_r = std::stoll(e);
+        if (want_sub_r > 0) {
+            FAF_CHECK(want_sub_r <= 1024, "startup: FAF_RABITQ_SUB_R=", want_sub_r, " exceeds Act-PCA rank 1024");
+            if (!e_bf16.empty()) {
+                rq_cfg.sub_R = want_sub_r;
+                if (const char *eh = std::getenv("FAF_RABITQ_SUB_HI"); eh && eh[0]) rq_cfg.sub_hi = std::stoll(eh);
+                rq_cfg.sub_e_bf16 = e_bf16.data();
+            } else {
+                slog(LogLevel::Warning,
+                     "startup: Act-PCA basis unavailable; building Split-RaBitQ with sub_R=0 (higher fallback rate expected)");
+            }
         }
+        const auto t_rq0 = std::chrono::steady_clock::now();
+        model.make_lm_head_rabitq(rq_cfg, /*threads=*/16);
+        const double rq_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_rq0).count();
+        const auto &rq = model.lm_head_rabitq();
+        slog(LogLevel::Info,
+             "startup: verify LM head: Subspace-Deflated Split-RaBitQ (R=%lld [hi=%lld q8, lo=%lld q4], "
+             "P=%lld, x_bits=%d, z=%.2f) %.1f MiB (prefix %.1f MiB), built in %.2f s",
+             (long long)rq.sub_R, (long long)rq.sub_hi, (long long)rq.sub_lo, (long long)rq.P,
+             rq.x_bits, rq.z, (double)rq.bytes / (1024.0 * 1024.0),
+             (rq.N_pad * rq.P / 8.0) / (1024.0 * 1024.0), rq_s);
     }
     // The LM-head LoRA goes on here: after the Act-PCA calibration above (its forwards see the model without the
     // adapter, so the cached basis - and with it lm-head-lora = off - is what it was before the option existed)
@@ -983,7 +1025,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         slog(LogLevel::Debug,
              "startup: LM-head LoRA: the delta is added to every verify / decode / prefill logits row%s, MTP drafts "
              "are not corrected",
-             model.has_lm_head_2s() ? " (two-stage verify head: preview scores and exact candidates)" : "");
+             model.has_lm_head_rabitq() ? " (Split-RaBitQ verify head falls back to Full Q8 when LoRA active)" : "");
         if (lm_head_lora->rounded > 0)
             slog(LogLevel::Warning,
                  "startup: LM-head LoRA: %lld of the adapter's values aren't BF16 values and were rounded to nearest "
@@ -991,10 +1033,15 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                  (long long)lm_head_lora->rounded, (double)lm_head_lora->max_rounding);
         lm_head_lora.reset();  // both tensors are on the device now: the host copy (14.5 MB for rank 29) goes
     }
+    const std::string lm_rq_key = model.has_lm_head_rabitq()
+                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
+                                         std::to_string(model.lm_head_rabitq().P) + "_xb" +
+                                         std::to_string(model.lm_head_rabitq().x_bits))
+                                      : "";
     const std::string calib_vocab_key =
         vocab_filter::cache_key(filter_spec, compact_ids) +
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
-        (model.has_lm_head_2s() ? "+lm2s_r1024_m3072" : "") +
+        lm_rq_key +
         ([] { const char *v = std::getenv("FAF_Q6_DENSE_KS1"); return !(v && v[0] == '0' && !v[1]); }()
              ? "+q6_dense_ks1"
              : "") +
@@ -1003,7 +1050,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
     const MtpCalibResult calib = calibrate_mtp_profile(
-        settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab, model.has_lm_head_2s(),
+        settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab,
+        model.has_lm_head_rabitq(),
         calib_vocab_key, settings.text("gdn-precision"), static_cast<int>(GroupedMinTokens), total_slots, use_mtp);
     const MtpHardwareProfile &hw_prof = calib.hw;
     const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
@@ -1230,6 +1278,15 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const bool use_mtp = settings.on("mtp");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
     const bool lm_head_2stage = settings.on("lm-head-2stage");
+    const std::string lm_head_mode = [&]() -> std::string {
+        if (!lm_head_2stage) return "full";
+        const char *e = std::getenv("FAF_LM_HEAD_MODE");
+        if (!e || !e[0] || std::strcmp(e, "rabitq") == 0) return "rabitq";
+        if (std::strcmp(e, "full") == 0) return "full";
+        FAF_CHECK(false, "faf-server: unknown FAF_LM_HEAD_MODE='", e, "' (expected rabitq or full)");
+        return "rabitq";
+    }();
+    const bool want_lm_rq_mode = (lm_head_mode == "rabitq");
     const int64_t mtp_draft = settings.integer("mtp-draft");
     const std::string vocab_filter_spec_raw = settings.text("mtp-vocab-filter");
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
@@ -1242,7 +1299,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     if (use_prompt_cache && !prompt_cache_ram_only) PromptCache::probe_dir_writable(cache_dir);
     if (use_mtp) preflight_mtp_calib_writable(settings, weights);
     constexpr int64_t kLmPcaRankEarly = 1024;
-    if ((use_mtp && draft_head_2stage) || lm_head_2stage) {
+    if ((use_mtp && draft_head_2stage) || want_lm_rq_mode) {
         preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, ActPcaTemplate::Mistral5),
                                               kLmPcaRankEarly);
     }
@@ -1251,7 +1308,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     std::vector<int32_t> compact_ids;
     int64_t eu_ascii_boundary = 0;
     const bool want_draft_2s = use_mtp && model.has_mtp() && draft_head_2stage && model.lm_head().bits == 8;
-    const bool want_lm_2s = lm_head_2stage && model.lm_head().bits == 8;
+    const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
     if (use_mtp && model.has_mtp()) {
         if (is_filtered) {
             const int64_t max_v = std::min<int64_t>(tok.size(), model.dims().vocab);
@@ -1288,6 +1345,15 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         MemoryPlanInput mi;
         mi.adapt = parse_low_memory(settings.text("low-memory"));
         mi.mem_available = proc_mem_available();
+        if (want_lm_rq) {
+            const int64_t n_pad = ((model.dims().vocab + 255) / 256) * 256;
+            const int64_t sub_r = 64;
+            const size_t est_head = (size_t)n_pad * (size_t)(model.dims().d / 4 + sub_r + 40);
+            const size_t est_ws = kernels::rabitq_workspace_bytes(
+                32, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap, kernels::kRabitqDefaultSurv1Cap,
+                kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
+            gpu_total += (int64_t)(est_head + est_ws);
+        }
         mi.gpu_bytes = (uint64_t)gpu_total;
         mi.prompt_cache = use_prompt_cache;
         mi.ram_margin = cache_opts.ram_margin;
@@ -1320,13 +1386,13 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
              cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
     }
 
-    if (want_draft_2s || want_lm_2s) {
+    std::vector<uint16_t> e_bf16;
+    if (want_draft_2s || want_lm_rq) {
         constexpr int64_t kDraftPcaRank = 512;
         constexpr int64_t kLmPcaRank = 1024;
         const auto t_2s0 = std::chrono::steady_clock::now();
         const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(ActPcaTemplate::Mistral5);
         const ActPcaPaths pca_paths = resolve_act_pca_paths(weights, cfg.model_id, ActPcaTemplate::Mistral5);
-        std::vector<uint16_t> e_bf16;
         bool pca_hit = false;
         for (const std::string &cand : pca_paths.read_candidates) {
             if (load_act_pca_cache(cand, pca_paths.fp, kLmPcaRank, model.dims().d, e_bf16)) {
@@ -1366,29 +1432,58 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
                  (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V / (double)model.dims().vocab,
                  (double)model.draft_head_2s_bytes() / 1e6, pca_hit ? "cache-hit" : "calibrated", dur_s);
         }
-        if (want_lm_2s) {
-            const auto t_lm0 = std::chrono::steady_clock::now();
-            model.make_lm_head_2s(e_bf16, kLmPcaRank, /*M_cand=*/3072, /*cap=*/4096, /*threads=*/16);
-            const double lm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lm0).count();
-            const auto &g = model.lm_head_2s().guard;
-            slog(LogLevel::Info,
-                 "startup: verify LM head: two-stage Act-PCA (R=%lld, M=3072, cap=4096, exact Q8 gather) %.1f MB, "
-                 "guard m0=%.3f kappa=%.4f (w_perp_scale=%.5f q4_rms=%.4f), built in %.2f s",
-                 (long long)kLmPcaRank, (double)model.lm_head_2s_bytes() / 1e6,
-                 g.m0, g.kappa, g.w_perp_scale, g.q4_row_rms, lm_s);
+    }
+    if (want_lm_rq) {
+        kernels::RabitqHeadConfig rq_cfg;
+        rq_cfg.prefix_dim = model.dims().d;  // P == K skips stage1_tail_kernel completely
+        rq_cfg.x_bits = 6;
+        rq_cfg.z = kernels::kRabitqDefaultZ;
+        rq_cfg.use_mean = true;
+        rq_cfg.mean_scale = 0.0f;
+        if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) rq_cfg.prefix_dim = std::stoll(e);
+        if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) rq_cfg.x_bits = std::stoi(e);
+        if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) rq_cfg.z = std::stof(e);
+        int64_t want_sub_r = 64;
+        if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) want_sub_r = std::stoll(e);
+        if (want_sub_r > 0) {
+            FAF_CHECK(want_sub_r <= 1024, "startup: FAF_RABITQ_SUB_R=", want_sub_r, " exceeds Act-PCA rank 1024");
+            if (!e_bf16.empty()) {
+                rq_cfg.sub_R = want_sub_r;
+                if (const char *eh = std::getenv("FAF_RABITQ_SUB_HI"); eh && eh[0]) rq_cfg.sub_hi = std::stoll(eh);
+                rq_cfg.sub_e_bf16 = e_bf16.data();
+            } else {
+                slog(LogLevel::Warning,
+                     "startup: Act-PCA basis unavailable; building Split-RaBitQ with sub_R=0 (higher fallback rate expected)");
+            }
         }
+        const auto t_rq0 = std::chrono::steady_clock::now();
+        model.make_lm_head_rabitq(rq_cfg, /*threads=*/16);
+        const double rq_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_rq0).count();
+        const auto &rq = model.lm_head_rabitq();
+        slog(LogLevel::Info,
+             "startup: verify LM head: Subspace-Deflated Split-RaBitQ (R=%lld [hi=%lld q8, lo=%lld q4], "
+             "P=%lld, x_bits=%d, z=%.2f) %.1f MiB (prefix %.1f MiB), built in %.2f s",
+             (long long)rq.sub_R, (long long)rq.sub_hi, (long long)rq.sub_lo, (long long)rq.P,
+             rq.x_bits, rq.z, (double)rq.bytes / (1024.0 * 1024.0),
+             (rq.N_pad * rq.P / 8.0) / (1024.0 * 1024.0), rq_s);
     }
 
+    const std::string lm_rq_key = model.has_lm_head_rabitq()
+                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
+                                         std::to_string(model.lm_head_rabitq().P) + "_xb" +
+                                         std::to_string(model.lm_head_rabitq().x_bits))
+                                      : "";
     const std::string calib_vocab_key =
         vocab_filter::cache_key(filter_spec, compact_ids) +
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
-        (model.has_lm_head_2s() ? "+lm2s_r1024_m3072" : "") +
+        lm_rq_key +
         (kv_q8 ? "+kvq8" : "") +
         "+mistral5_solo16_batch16";
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
     const MtpCalibResult calib = calibrate_mtp_profile(
-        settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab, model.has_lm_head_2s(),
+        settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab,
+        model.has_lm_head_rabitq(),
         calib_vocab_key, "exact", 8, total_slots, use_mtp && model.has_mtp());
     const MtpHardwareProfile &hw_prof = calib.hw;
     const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
@@ -1462,9 +1557,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     slog(LogLevel::Info, "startup: model %s: mistral5 (%s), %lld blocks, layout %s, %.1f GiB loaded in %.1f s (%s)",
          cfg.model_id.c_str(), pack.c_str(), (long long)model.dims().n_blocks, layout.c_str(),
          (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
-    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s, vision %s, ablit %s",
+    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-rabitq %s, suffix-draft %s, thinking %s, vision %s, ablit %s",
          (use_mtp && model.has_mtp()) ? "on" : "off", model.has_draft_head_2s() ? "on" : "off",
-         model.has_lm_head_2s() ? "on" : "off", eng_opts.suffix_draft ? "on" : "off",
+         model.has_lm_head_rabitq() ? "on" : "off", eng_opts.suffix_draft ? "on" : "off",
          cfg.thinking_default ? "on" : "off", model.has_vision() ? "on" : "off",
          cfg.uncensor_model_id.c_str());
     slog(LogLevel::Info, "startup: serving %s on %s:%d", cfg.model_id.c_str(), cfg.host.c_str(), port);

@@ -379,18 +379,11 @@ void Mistral5Model::make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int6
     compact_to_vocab_ = selected_rows;
 }
 
-void Mistral5Model::make_lm_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, int32_t M_cand, int32_t cap,
-                                   int threads) {
-    const char *fn = "Mistral5Model::make_lm_head_2s";
-    FAF_CHECK(!has_lm_head_2s(), fn, ": lm_head_2s already built");
+void Mistral5Model::make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg, int threads) {
+    const char *fn = "Mistral5Model::make_lm_head_rabitq";
+    FAF_CHECK(!has_lm_head_rabitq(), fn, ": lm_head_rabitq already built");
     FAF_CHECK(lm_head_.bits == 8, fn, ": Q8 LM head required, got bits=", lm_head_.bits);
-    lm_head_2s_.R = R;
-    lm_head_2s_.V = lm_head_.q8.N;
-    lm_head_2s_.M_cand = M_cand;
-    lm_head_2s_.cap = cap;
-    runtime::build_head_2s_impl(fn, lm_head_.q8, dims_.vocab, e_bf16, R, {}, M_cand, cap, threads, "lm_head.full_2s",
-                                lm_head_2s_.E_bf16, lm_head_2s_.P_q4, lm_head_2s_.row_map, lm_head_2s_.bytes,
-                                &lm_head_2s_.guard);
+    lm_head_rabitq_ = kernels::build_rabitq_head(lm_head_.q8, cfg, threads);
 }
 
 Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs,
@@ -1075,9 +1068,13 @@ void Mistral5Session::ensure_cand_ws(int64_t rows, int64_t n_valid) {
 }
 
 void Mistral5Session::want_candidates(int64_t n_valid, const uint32_t *mask_bits, int64_t mask_rows,
-                                      int64_t mask_words, const LogitBiasEntry *bias, int64_t bias_n, bool shortlist) {
+                                      int64_t mask_words, const LogitBiasEntry *bias, int64_t bias_n, bool shortlist,
+                                      int32_t rq_k_thr, float rq_margin, int32_t rq_seed_clamp_k) {
     want_cands_ = true;
     want_shortlist_ = shortlist;
+    rq_k_thr_ = std::max<int32_t>(1, std::min<int32_t>(rq_k_thr, 128));
+    rq_margin_ = (rq_margin < 0.0f) ? rq_margin : 0.0f;
+    rq_seed_clamp_k_ = std::max<int32_t>(0, rq_seed_clamp_k);
     cand_n_valid_ = n_valid;
     mask_bits_host_ = mask_bits;
     mask_rows_ = mask_rows;
@@ -1108,6 +1105,37 @@ std::vector<float> Mistral5Session::last_full_logits_slice(int64_t at, int64_t r
                                    stream_),
                     "last_full_logits_slice d2h");
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "last_full_logits_slice sync");
+    return out;
+}
+
+std::vector<float> Mistral5Session::last_full_logits_indices(const std::vector<int64_t> &indices) {
+    const auto &dm = model_.dims();
+    const int64_t rows = static_cast<int64_t>(indices.size());
+    FAF_CHECK(last_lm_in_ && rows >= 1, "Mistral5Session::last_full_logits_indices: invalid request");
+    if (rows == 1) return last_full_logits_slice(indices[0], 1);
+    const size_t row_b = static_cast<size_t>(dm.d) * elem_bytes_;
+    const size_t need_src = static_cast<size_t>(rows) * row_b;
+    if (gather_lm_src_.size() < need_src) {
+        gather_lm_src_ = DeviceBuffer<uint8_t>(need_src, "gather_lm_src");
+    }
+    for (int64_t i = 0; i < rows; ++i) {
+        const int64_t idx = indices[static_cast<size_t>(i)];
+        FAF_CHECK(idx >= 0 && idx < last_n_logits_, "Mistral5Session::last_full_logits_indices: oob ", idx);
+        FAF_HIP_CHECK(hipMemcpyAsync(gather_lm_src_.get() + static_cast<size_t>(i) * row_b,
+                                       last_lm_in_ + static_cast<size_t>(idx) * row_b, row_b,
+                                       hipMemcpyDeviceToDevice, stream_),
+                        "last_full_logits_indices gather");
+    }
+    if (rows > max_logits_rows_) {
+        max_logits_rows_ = rows;
+        logits_buf_ = DeviceBuffer<float>(static_cast<size_t>(max_logits_rows_ * dm.vocab), "logits_buf");
+    }
+    run_linear(gather_lm_src_.get(), model_.lm_head(), logits_buf_.get(), rows, Act::F32);
+    std::vector<float> out(static_cast<size_t>(rows * dm.vocab));
+    FAF_HIP_CHECK(hipMemcpyAsync(out.data(), logits_buf_.get(), out.size() * sizeof(float), hipMemcpyDeviceToHost,
+                                   stream_),
+                    "last_full_logits_indices d2h");
+    FAF_HIP_CHECK(hipStreamSynchronize(stream_), "last_full_logits_indices sync");
     return out;
 }
 
@@ -2497,6 +2525,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     last_lm_in_ = nullptr;
     cands_.sl_cap = 0;
     cands_.sl_has_guard = false;
+    cands_.sl_u_miss.clear();
 
     if (n_logits > 0 || use_mtp_) {
         // Keep verified rows live for both the LM head and subsequent MTP resolution.
@@ -2619,49 +2648,93 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                 ensure_cand_ws(n_logits, cands_n_valid);
                 auto *cd = reinterpret_cast<LogitCand *>(cand_dev_.get());
                 auto *nan_ptr = reinterpret_cast<uint32_t *>(cd + n_logits * kLogitCands);
-                const bool use_lm_2s = model_.has_lm_head_2s() && act == Act::BF16 && cands_mask_rows == 0 &&
-                                       bias_host_.empty();
-                if (use_lm_2s) {
-                    const auto &h = model_.lm_head_2s();
+                const bool use_lm_rabitq = model_.has_lm_head_rabitq() && act == Act::BF16 && cands_mask_rows == 0 &&
+                                           bias_host_.empty() && n_logits <= kernels::kRabitqMaxBatchT &&
+                                           [&]() {
+                                               const auto &rq = model_.lm_head_rabitq();
+                                               const size_t pass_b =
+                                                   static_cast<size_t>(rq.N_pad) *
+                                                   static_cast<size_t>(rq.P / 8 + rq.sub_hi + rq.sub_lo / 2);
+                                               const size_t q8_b = static_cast<size_t>(rq.N) * static_cast<size_t>(rq.K);
+                                               const size_t cost_pct = (rq_margin_ < 0.0f) ? 85u : 90u;
+                                               return pass_b * 100 < q8_b * cost_pct;
+                                           }();
+                if (use_lm_rabitq) {
+                    const auto &rq = model_.lm_head_rabitq();
+                    const int64_t cap = kernels::kRabitqDefaultSurv2Cap;
                     {
                         VerifySpanGuard vg(vprof, VerifyProfiler::kHead);
-                        ensure_draft2s_ws(std::max<int64_t>(kMaxVerifyRows, n_logits), h.V, h.R, h.cap);
-                        Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), model_.lm_head().q8,
-                                             h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
-                        draft2s_forward(lm_in, params, n_logits, std::min(cands_n_valid, h.V), nullptr, nullptr, nullptr,
-                                        nullptr, nullptr, cd, nan_ptr, nullptr, draft2s_ws_.get(), draft2s_ws_bytes_,
-                                        stream_);
+                        const int64_t ws_t = std::max<int64_t>(kMaxVerifyRows, n_logits);
+                        const size_t need_ws = kernels::rabitq_workspace_bytes(
+                            ws_t, rq.N_pad, rq.K, rq.x_bits, kernels::kRabitqDefaultSurv0Cap,
+                            kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, rq.sub_R, rq.sub_lo);
+                        if (rabitq_ws_bytes_ < need_ws) {
+                            rabitq_ws_ = DeviceBuffer<uint8_t>(need_ws, "rabitq_ws");
+                            rabitq_ws_bytes_ = need_ws;
+                        }
+                        if (static_cast<int64_t>(rabitq_umiss_dev_.size()) < ws_t) {
+                            rabitq_umiss_dev_ = DeviceBuffer<float>(static_cast<size_t>(ws_t), "rabitq_umiss");
+                        }
+                        kernels::rabitq_head_forward(lm_in, rq, model_.lm_head().q8, n_logits,
+                                                     std::min(cands_n_valid, rq.N), rq_k_thr_, rq_margin_, nullptr,
+                                                     nullptr, nullptr, nullptr, nullptr, cd, nan_ptr, nullptr,
+                                                     rabitq_ws_.get(), rabitq_ws_bytes_, stream_,
+                                                     rabitq_umiss_dev_.get(), nullptr,
+                                                     kernels::kRabitqDefaultSurv0Cap, kernels::kRabitqDefaultSurv1Cap,
+                                                     kernels::kRabitqDefaultSurv2Cap, rq_seed_clamp_k_);
                     }
-                    const Draft2SShortlist sl = draft2s_shortlist(draft2s_ws_.get(), n_logits, h.V, h.R, h.cap);
-                    // Always copy thr24 + ||x_perp||_2 (8 B/row) so top_cands (T=0, top_k=1..20) never bypass the guard.
-                    cands_.sl_thr24.resize(static_cast<size_t>(n_logits));
-                    cands_.sl_x_perp.resize(static_cast<size_t>(n_logits));
-                    cands_.sl_guard_m0 = h.guard.m0;
-                    cands_.sl_guard_kappa = h.guard.kappa;
+                    const size_t u_bytes = static_cast<size_t>(n_logits) * sizeof(float);
+                    const size_t c_bytes = static_cast<size_t>(n_logits) * sizeof(int32_t);
+                    cands_.sl_u_miss.resize(static_cast<size_t>(n_logits));
                     cands_.sl_has_guard = true;
-                    FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_thr24.data(), sl.thr24,
-                                                   cands_.sl_thr24.size() * sizeof(int32_t),
-                                                   hipMemcpyDeviceToHost, stream_),
-                                    "shortlist thr24 d2h");
-                    FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_x_perp.data(), sl.x_perp,
-                                                   cands_.sl_x_perp.size() * sizeof(float),
-                                                   hipMemcpyDeviceToHost, stream_),
-                                    "shortlist x_perp d2h");
-                    if (do_shortlist) {  // the exact gathered logits behind the top candidates, for wider truncations
-                        const size_t cells = static_cast<size_t>(n_logits * h.cap);
-                        cands_.sl_cap = h.cap;
-                        cands_.sl_v.resize(cells);
-                        cands_.sl_id.resize(cells);
+                    if (do_shortlist) {
+                        const size_t need_pin = std::max<size_t>(u_bytes + c_bytes, 4096);
+                        if (sl_pin_.size() < need_pin) {
+                            sl_pin_ = PinnedHostBuffer(need_pin, "mistral5.sl_pin");
+                        }
+                        auto *u_pin = reinterpret_cast<float *>(sl_pin_.get());
+                        auto *cnt_pin = reinterpret_cast<int32_t *>(reinterpret_cast<uint8_t *>(sl_pin_.get()) + u_bytes);
+                        const kernels::RabitqShortlist sl = kernels::rabitq_shortlist(
+                            rabitq_ws_.get(), n_logits, rq.N_pad, rq.K, rq.x_bits, kernels::kRabitqDefaultSurv0Cap,
+                            kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, rq.sub_R, rq.sub_lo);
+                        FAF_HIP_CHECK(hipMemcpyAsync(u_pin, rabitq_umiss_dev_.get(), u_bytes, hipMemcpyDeviceToHost,
+                                                       stream_),
+                                        "rabitq u_miss d2h");
+                        FAF_HIP_CHECK(hipMemcpyAsync(cnt_pin, sl.cnt, c_bytes, hipMemcpyDeviceToHost, stream_),
+                                        "rabitq shortlist cnt d2h");
+                        FAF_HIP_CHECK(hipStreamSynchronize(stream_), "rabitq shortlist cnt sync");
+                        std::memcpy(cands_.sl_u_miss.data(), u_pin, u_bytes);
                         cands_.sl_cnt.resize(static_cast<size_t>(n_logits));
-                        FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_v.data(), sl.vals, cells * sizeof(float),
+                        int64_t max_cnt = 0;
+                        for (int64_t r = 0; r < n_logits; ++r) {
+                            const int64_t cr = std::min<int64_t>(cap, std::max<int64_t>(0, cnt_pin[r]));
+                            cands_.sl_cnt[static_cast<size_t>(r)] = static_cast<int32_t>(cr);
+                            if (cr > max_cnt) max_cnt = cr;
+                        }
+                        cands_.sl_cap = max_cnt;
+                        if (max_cnt > 0) {
+                            const size_t cells = static_cast<size_t>(n_logits * max_cnt);
+                            cands_.sl_v.resize(cells);
+                            cands_.sl_id.resize(cells);
+                            FAF_HIP_CHECK(hipMemcpy2DAsync(cands_.sl_v.data(), static_cast<size_t>(max_cnt) * sizeof(float),
+                                                           sl.vals, static_cast<size_t>(cap) * sizeof(float),
+                                                           static_cast<size_t>(max_cnt) * sizeof(float),
+                                                           static_cast<size_t>(n_logits), hipMemcpyDeviceToHost, stream_),
+                                            "rabitq shortlist vals 2d d2h");
+                            FAF_HIP_CHECK(hipMemcpy2DAsync(cands_.sl_id.data(),
+                                                           static_cast<size_t>(max_cnt) * sizeof(int32_t), sl.ids,
+                                                           static_cast<size_t>(cap) * sizeof(int32_t),
+                                                           static_cast<size_t>(max_cnt) * sizeof(int32_t),
+                                                           static_cast<size_t>(n_logits), hipMemcpyDeviceToHost, stream_),
+                                            "rabitq shortlist ids 2d d2h");
+                        } else {
+                            cands_.sl_v.clear();
+                            cands_.sl_id.clear();
+                        }
+                    } else {
+                        FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_u_miss.data(), rabitq_umiss_dev_.get(), u_bytes,
                                                        hipMemcpyDeviceToHost, stream_),
-                                        "shortlist vals d2h");
-                        FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_id.data(), sl.ids, cells * sizeof(int32_t),
-                                                       hipMemcpyDeviceToHost, stream_),
-                                        "shortlist ids d2h");
-                        FAF_HIP_CHECK(hipMemcpyAsync(cands_.sl_cnt.data(), sl.cnt, cands_.sl_cnt.size() * sizeof(int32_t),
-                                                       hipMemcpyDeviceToHost, stream_),
-                                        "shortlist cnt d2h");
+                                        "rabitq u_miss d2h");
                     }
                 } else {
                     VerifySpanGuard vg(vprof, VerifyProfiler::kHead);

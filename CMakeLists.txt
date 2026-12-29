@@ -205,7 +205,7 @@ faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linea
     kernels/hc_wmma.hip
     kernels/hc_wmma_q4_down.hip kernels/hc_wmma_q4_up.hip kernels/hc_wmma_q8_down.hip kernels/hc_wmma_q8_up.hip
     kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
-    kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
+    kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/rabitq_head.hip kernels/vision.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip kernels/moe_ht3.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
     kernels/attention_mqa_tiled.hip
@@ -413,6 +413,8 @@ faf_add_exe(test_q8_experts faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_ngram_cache faf_model faf_formats faf_runtime)
 faf_add_exe(test_ngram_in_ram faf_serve faf_model faf_formats faf_runtime)
 faf_add_exe(test_draft2s faf_model faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_rabitq_head faf_model faf_kernels faf_formats faf_runtime)
+faf_add_microbench(bench_rabitq_head faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_mtp_pick_batch faf_kernels faf_runtime)
 faf_add_exe(test_logits_lora faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_ablit faf_serve_model)
@@ -464,6 +466,7 @@ add_custom_target(tests DEPENDS
     test_ngram_cache
     test_ngram_in_ram
     test_draft2s
+    test_rabitq_head
     test_mtp_pick_batch
     test_lm_head_lora
     test_logits_lora
