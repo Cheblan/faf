@@ -33,10 +33,12 @@ const (
 )
 
 type pickerItem struct {
-	label string
-	kind  string // "model" or "template"
-	model models.LocalModel
-	tmpl  string
+	label   string
+	kind    string // "model", "template", "custom", "hf-repo", "hf-custom", "hf-weight"
+	model   models.LocalModel
+	tmpl    string
+	repo    string
+	weights string
 }
 
 type tui struct {
@@ -73,9 +75,11 @@ type tui struct {
 
 	// Overlays
 	pickOpen     bool
+	pickTitle    string
 	pickItems    []pickerItem
 	pickSel      int
 	pathInput    bool
+	pathInputHF  bool
 	pathBuf      string
 	confirmDel   string
 	confirmModel string // full path to delete
@@ -347,9 +351,87 @@ func (t *tui) openNewProfilePicker() {
 		label: "custom path (/path/to/weights.faf or /path/to/profile.conf)...",
 		kind:  "custom",
 	})
+	t.pickTitle = "Create new profile from:"
 	t.pickItems = items
 	t.pickSel = 0
 	t.pickOpen = true
+}
+
+func (t *tui) openHFPicker(ctx context.Context) {
+	t.runAsync(ctx, "fetching Hugging Face *-faf repos", func() (string, error) {
+		repos, err := models.ListAuthorRepos(ctx, nil, "", "Cheblan")
+		items := []pickerItem{{
+			label: "custom repo or URL (owner/repo or https://huggingface.co/...)...",
+			kind:  "hf-custom",
+		}}
+		for _, r := range repos {
+			items = append(items, pickerItem{label: r, kind: "hf-repo", repo: r})
+		}
+		t.mu.Lock()
+		t.pickTitle = "Download from Hugging Face:"
+		t.pickItems = items
+		t.pickSel = 0
+		t.pickOpen = true
+		t.mu.Unlock()
+		if err != nil {
+			return "", fmt.Errorf("HF list failed (you can still pick custom repo): %v", err)
+		}
+		return fmt.Sprintf("found %d repo(s) on Hugging Face", len(repos)), nil
+	})
+}
+
+func (t *tui) pickWeightsAndDownload(ctx context.Context, ref, preselected string) {
+	t.runAsync(ctx, "inspecting "+ref, func() (string, error) {
+		repo := ref
+		if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://") {
+			r, _, f, err := models.ParseHFURL(ref)
+			if err != nil {
+				return "", err
+			}
+			repo = r
+			if preselected == "" && f != "" && strings.HasSuffix(f, ".faf") && !strings.Contains(f, "/") {
+				preselected = f
+			}
+		} else if entry, ok, _ := models.FindCatalog(ref); ok {
+			repo = entry.Repo
+		}
+		if preselected != "" {
+			t.startPull(ctx, ref, preselected)
+			return "downloading " + ref + " (" + preselected + ")", nil
+		}
+		info, err := models.ResolveRepo(ctx, nil, "", repo)
+		if err != nil {
+			return "", err
+		}
+		wfiles := models.ListWeightFiles(info)
+		if len(wfiles) == 0 {
+			return "", fmt.Errorf("no .faf weights files found in %s", repo)
+		}
+		if len(wfiles) == 1 {
+			t.startPull(ctx, ref, wfiles[0].RFilename)
+			return "downloading " + repo + " (" + wfiles[0].RFilename + ")", nil
+		}
+		items := make([]pickerItem, 0, len(wfiles))
+		for _, wf := range wfiles {
+			lbl := wf.RFilename
+			if wf.Size > 0 {
+				lbl += "  (" + fmtBytes(wf.Size) + ")"
+			}
+			items = append(items, pickerItem{
+				label:   lbl,
+				kind:    "hf-weight",
+				repo:    ref,
+				weights: wf.RFilename,
+			})
+		}
+		t.mu.Lock()
+		t.pickTitle = "Select weights for " + repo + ":"
+		t.pickItems = items
+		t.pickSel = 0
+		t.pickOpen = true
+		t.mu.Unlock()
+		return fmt.Sprintf("%d weight file(s) available", len(wfiles)), nil
+	})
 }
 
 func (t *tui) promptDeleteModel(m models.LocalModel) {
@@ -532,12 +614,18 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 			}
 		case "enter":
 			raw := strings.TrimSpace(t.pathBuf)
+			isHF := t.pathInputHF
 			t.pathInput = false
+			t.pathInputHF = false
 			t.pathBuf = ""
 			if raw == "" {
 				return false
 			}
-			t.createProfileFromPath(ctx, raw)
+			if isHF {
+				t.pickWeightsAndDownload(ctx, raw, "")
+			} else {
+				t.createProfileFromPath(ctx, raw)
+			}
 		default:
 			if len(k) == 1 && k[0] >= 32 && k[0] < 127 {
 				t.pathBuf += k
@@ -557,14 +645,22 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 		case "enter":
 			item := t.pickItems[t.pickSel]
 			t.pickOpen = false
-			if item.kind == "custom" {
+			switch item.kind {
+			case "custom":
 				t.pathInput = true
+				t.pathInputHF = false
 				t.pathBuf = ""
-				return false
-			}
-			if item.kind == "model" {
+			case "hf-custom":
+				t.pathInput = true
+				t.pathInputHF = true
+				t.pathBuf = ""
+			case "hf-repo":
+				t.pickWeightsAndDownload(ctx, item.repo, "")
+			case "hf-weight":
+				t.startPull(ctx, item.repo, item.weights)
+			case "model":
 				t.createProfileFromModel(ctx, item.model)
-			} else {
+			default:
 				base := strings.TrimSuffix(strings.TrimPrefix(item.tmpl, "faf-server."), ".conf")
 				if base == "faf-server" || base == "" {
 					base = fmt.Sprintf("custom-%d", time.Now().Unix()%10000)
@@ -689,10 +785,14 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 		} else if t.tab == tabModels && len(t.localModels) > 0 {
 			m := t.localModels[t.modelSel]
 			if m.CatalogID == "" {
-				t.setNotice(m.Dir+" is a local model (not in catalog)", true)
+				t.setNotice(m.Dir+" is a local model (press f to download from Hugging Face)", true)
 			} else {
-				t.startPull(ctx, m.CatalogID)
+				t.pickWeightsAndDownload(ctx, m.CatalogID, "")
 			}
+		}
+	case "f", "F", "+":
+		if t.tab == tabModels {
+			t.openHFPicker(ctx)
 		}
 	case "enter":
 		if t.tab == tabProfiles && len(t.profList) > 0 {
@@ -788,7 +888,7 @@ func (t *tui) move(delta int) {
 	}
 }
 
-func (t *tui) startPull(parent context.Context, id string) {
+func (t *tui) startPull(parent context.Context, id, weights string) {
 	t.mu.Lock()
 	if t.dlCancel != nil {
 		t.mu.Unlock()
@@ -813,7 +913,7 @@ func (t *tui) startPull(parent context.Context, id string) {
 			t.refresh(parent)
 			t.render()
 		}()
-		b, err := models.ResolveBundle(ctx, nil, "", id, "")
+		b, err := models.ResolveBundle(ctx, nil, "", id, weights)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				t.setNotice("download cancelled", false)
@@ -825,6 +925,7 @@ func (t *tui) startPull(parent context.Context, id string) {
 		var lastDraw time.Time
 		err = models.Pull(ctx, b, models.PullOptions{
 			RootDir: t.modelsDir,
+			Weights: weights,
 			Retry:   true,
 			OnProgress: func(ev models.ProgressEvent) {
 				t.mu.Lock()
@@ -909,15 +1010,19 @@ func (t *tui) render() {
 	}
 	footer := "tab/1-4 views · s start · x stop · r restart · a autostart · q quit"
 	if t.pathInput {
-		footer = "type path to .faf weights or .conf profile · enter create · esc cancel"
+		if t.pathInputHF {
+			footer = "type owner/repo or huggingface.co URL · enter inspect · esc cancel"
+		} else {
+			footer = "type path to .faf weights or .conf profile · enter create · esc cancel"
+		}
 	} else if t.pickOpen {
-		footer = "↑/↓ select · enter create profile · esc cancel"
+		footer = "↑/↓ select · enter confirm · esc cancel"
 	} else {
 		switch t.tab {
 		case tabProfiles:
 			footer = "↑/↓ · enter use · n new · e edit · d/del rm · v chk · s/x/r srv · q quit"
 		case tabModels:
-			footer = "↑/↓ select · d download/resume · c cancel · v verify · n profile · x/del delete · q quit"
+			footer = "↑/↓ · d download · f from HF · c cancel · v verify · n prof · x/del rm · q"
 		case tabLogs:
 			footer = "↑/↓/pgup/pgdn scroll · G follow tail · tab views · q quit"
 		}
@@ -929,6 +1034,14 @@ func (t *tui) render() {
 
 func (t *tui) renderBody(cols, maxRows int) []string {
 	if t.pathInput {
+		if t.pathInputHF {
+			return []string{
+				"  " + t.color("1;38;2;238;119;152", "Download from Hugging Face:"),
+				"  " + t.color("90", "Enter owner/repo or huggingface.co model URL:"),
+				"",
+				"  > " + t.pathBuf + t.color("38;2;238;119;152", "▏"),
+			}
+		}
 		return []string{
 			"  " + t.color("1;38;2;238;119;152", "Create profile from path:"),
 			"  " + t.color("90", "Enter path to a .faf weights file or an existing .conf file:"),
@@ -937,7 +1050,11 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 		}
 	}
 	if t.pickOpen {
-		out := []string{"  " + t.color("1;38;2;238;119;152", "Create new profile from:"), ""}
+		title := t.pickTitle
+		if title == "" {
+			title = "Select:"
+		}
+		out := []string{"  " + t.color("1;38;2;238;119;152", title), ""}
 		for i, it := range t.pickItems {
 			line := trunc(it.label, cols-4)
 			if i == t.pickSel {

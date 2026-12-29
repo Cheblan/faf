@@ -357,11 +357,89 @@ func ApplyRepoFiles(b *Bundle, info HFRepoInfo, wanted []string) error {
 	return nil
 }
 
-// ResolveBundle resolves either a catalog ID or a public Hugging Face owner/repo.
+// ListWeightFiles returns all downloadable .faf weights files in info (excluding
+// vision.faf), sorted with "speedy" variants first.
+func ListWeightFiles(info HFRepoInfo) []HFRepoFile {
+	var out []HFRepoFile
+	for _, s := range info.Siblings {
+		if !ValidFilename(s.RFilename) {
+			continue
+		}
+		if strings.HasSuffix(s.RFilename, ".faf") && s.RFilename != "vision.faf" {
+			out = append(out, s)
+		}
+	}
+	slices.SortFunc(out, func(a, b HFRepoFile) int {
+		as := strings.Contains(strings.ToLower(a.RFilename), "speedy")
+		bs := strings.Contains(strings.ToLower(b.RFilename), "speedy")
+		if as != bs {
+			if as {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.RFilename, b.RFilename)
+	})
+	return out
+}
+
+// ListAuthorRepos queries Hugging Face for public *-faf model repositories by author.
+func ListAuthorRepos(ctx context.Context, client *http.Client, base, author string) ([]string, error) {
+	author = strings.TrimSpace(author)
+	if author == "" {
+		author = "Cheblan"
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	u := apiBase(base) + "/api/models?author=" + url.QueryEscape(author) + "&limit=50"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Hugging Face API returned HTTP %d", resp.StatusCode)
+	}
+	var raw []struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&raw); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, r := range raw {
+		if ValidHFRepo(r.ID) && strings.HasSuffix(strings.ToLower(r.ID), "-faf") {
+			out = append(out, r.ID)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// ResolveBundle resolves a catalog ID, a public Hugging Face owner/repo, or a huggingface.co URL.
 func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights string) (*Bundle, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return nil, errors.New("model ID or owner/repo is required")
+	}
+	if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://") {
+		repo, _, file, err := ParseHFURL(ref)
+		if err != nil {
+			return nil, err
+		}
+		ref = repo
+		if weights == "" && file != "" && strings.HasSuffix(file, ".faf") && !strings.Contains(file, "/") {
+			weights = file
+		}
 	}
 	entry, found, err := FindCatalog(ref)
 	if err != nil {
