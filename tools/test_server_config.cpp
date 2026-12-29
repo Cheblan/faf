@@ -355,22 +355,25 @@ void test_penalty_options() {
     std::printf("  [PASS] test_penalty_options\n");
 }
 
-void test_removed_chat_template_option() {
-    TempDir dir("chattmpl");
+void test_removed_options_warn_and_ignore() {
+    TempDir dir("removed");
     const std::string conf = dir.path + "/old.conf";
-    write_file_str(conf, "chat-template = flash-next\nmodel-id = test-model\n");
+    write_file_str(conf, "chat-template = flash-next\ngdp-precision = half-u\nmodel-id = test-model\n");
 
     ServerSettings f(faf_server_options("/tmp/models"));
     f.load({"--config", conf});
-    FAF_CHECK(f.text("model-id") == "test-model", "removed chat-template in config must warn and be skipped, not fail");
+    FAF_CHECK(f.text("model-id") == "test-model",
+              "removed chat-template / gdp-precision in config must warn and be skipped, not fail");
 
     ServerSettings cli(faf_server_options("/tmp/models"));
-    cli.load({"--chat-template", "qwen4", "--model-id", "cli-model"});
-    FAF_CHECK(cli.text("model-id") == "cli-model", "removed --chat-template CLI flag must warn and be skipped, not fail");
+    cli.load({"--chat-template", "qwen4", "--gdp-precision", "half-u", "--model-id", "cli-model"});
+    FAF_CHECK(cli.text("model-id") == "cli-model",
+              "removed --chat-template / --gdp-precision CLI flags must warn and be skipped, not fail");
 
-    FAF_CHECK(cli.usage("faf-server").find("--chat-template") == std::string::npos,
-              "--help must not list removed --chat-template");
-    std::printf("  [PASS] test_removed_chat_template_option\n");
+    const std::string help = cli.usage("faf-server");
+    FAF_CHECK(help.find("--chat-template") == std::string::npos, "--help must not list removed --chat-template");
+    FAF_CHECK(help.find("--gdp-precision") == std::string::npos, "--help must not list removed --gdp-precision");
+    std::printf("  [PASS] test_removed_options_warn_and_ignore\n");
 }
 
 int main() {
@@ -383,7 +386,7 @@ int main() {
     test_tilde_path_expansion();
     test_literal_tags_auto();
     test_penalty_options();
-    test_removed_chat_template_option();
+    test_removed_options_warn_and_ignore();
     std::printf("All server config tests passed!\n");
     return 0;
 }

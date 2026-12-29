@@ -144,6 +144,13 @@ void ServerSettings::load_file(const std::string &raw_path) {
                  where.c_str());
             continue;
         }
+        if (key == "gdp-precision") {
+            slog(LogLevel::Warning,
+                 "startup: %s: option 'gdp-precision' has been removed and is ignored; Mistral 5 always uses exact FP32 "
+                 "GDP scan (remove this line from your config)",
+                 where.c_str());
+            continue;
+        }
         size_t i = 0;
         while (i < options_.size() && options_[i].name != key) ++i;
         FAF_CHECK(i < options_.size(), where, ": unknown key '", key, "'",
@@ -199,6 +206,12 @@ void ServerSettings::load(const std::vector<std::string> &args) {
             slog(LogLevel::Warning,
                  "startup: command line: option '--chat-template' has been removed and is ignored; each model "
                  "architecture always uses its native chat template automatically");
+            continue;
+        }
+        if (name == "gdp-precision") {
+            slog(LogLevel::Warning,
+                 "startup: command line: option '--gdp-precision' has been removed and is ignored; Mistral 5 always uses "
+                 "exact FP32 GDP scan");
             continue;
         }
         size_t i = 0;
