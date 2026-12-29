@@ -1,4 +1,5 @@
 import AutostartSetting from './AutostartSetting.jsx';
+import DiagExport from './DiagExport.jsx';
 import NetworkSettings from './NetworkSettings.jsx';
 import { UpdateSetting } from './UpdateCheck.jsx';
 import ArrowDropDownRounded from '@mui/icons-material/ArrowDropDownRounded';
@@ -1208,7 +1209,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             display: 'flex', flexWrap: 'wrap', gap: 1, ml: { lg: 'auto' }, width: { xs: '100%', lg: 'auto' },
             '& .MuiButton-root': {
               minHeight: { xs: 44, md: 48 }, height: 'auto', py: 0.75, borderRadius: '10px',
-              flex: { xs: '1 0 86px', lg: 'none' }, px: { xs: 0.75, md: 1.75 }, whiteSpace: 'normal',
+              flex: { xs: '1 0 auto', lg: 'none' }, px: { xs: 1, md: 1.75 }, whiteSpace: 'nowrap',
             },
             '@media (max-width: 699px)': { '& .MuiButton-startIcon': { display: 'none' } },
           }}
@@ -1221,6 +1222,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
           >
             Permissions help
           </Button>
+          <DiagExport />
           <NetworkSettings unsaved={unsaved} />
           {onOpenSetup && (
             <>

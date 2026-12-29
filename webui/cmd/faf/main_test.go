@@ -98,3 +98,36 @@ func TestLifecycleAgainstMockSupervisor(t *testing.T) {
 		t.Fatalf("unexpected logs: %s", out.String())
 	}
 }
+
+func TestDiagCommand(t *testing.T) {
+	profDir := t.TempDir()
+	conf := "model-id = diag-demo\napi-key = cli-secret-xyz\nweights = /home/carol/models/weights.faf\nport = 59997\n"
+	if err := os.WriteFile(filepath.Join(profDir, "demo.conf"), []byte(conf), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, ".active.conf"), []byte(conf), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := run(context.Background(), []string{"--profiles", profDir, "--engine-url", "http://127.0.0.1:1", "diag", "--redact-home"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("diag failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	md := out.String()
+	if strings.Contains(md, "cli-secret-xyz") || strings.Contains(md, "/home/carol") {
+		t.Fatalf("secret/home leaked:\n%s", md)
+	}
+	if !strings.Contains(md, "# faf diagnostic report") || !strings.Contains(md, "api-key = [REDACTED]") {
+		t.Fatalf("unexpected markdown:\n%s", md)
+	}
+	tgzPath := filepath.Join(t.TempDir(), "report.tar.gz")
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{"--profiles", profDir, "--engine-url", "http://127.0.0.1:1", "diag", "--redact-home", "--out", tgzPath}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("diag --out tar.gz failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if fi, err := os.Stat(tgzPath); err != nil || fi.Size() == 0 {
+		t.Fatalf("tar.gz missing or empty: err=%v", err)
+	}
+}
