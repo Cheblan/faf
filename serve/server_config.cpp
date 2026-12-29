@@ -151,6 +151,13 @@ void ServerSettings::load_file(const std::string &raw_path) {
                  where.c_str());
             continue;
         }
+        if (key == "uncensor" || key == "uncensor-model-id") {
+            slog(LogLevel::Warning,
+                 "startup: %s: option '%s' has been removed and is ignored; both <model-id> and <model-id>-ablit are "
+                 "always served from the same weights (remove this line from your config)",
+                 where.c_str(), key.c_str());
+            continue;
+        }
         size_t i = 0;
         while (i < options_.size() && options_[i].name != key) ++i;
         FAF_CHECK(i < options_.size(), where, ": unknown key '", key, "'",
@@ -212,6 +219,13 @@ void ServerSettings::load(const std::vector<std::string> &args) {
             slog(LogLevel::Warning,
                  "startup: command line: option '--gdp-precision' has been removed and is ignored; Mistral 5 always uses "
                  "exact FP32 GDP scan");
+            continue;
+        }
+        if (name == "uncensor" || name == "uncensor-model-id") {
+            slog(LogLevel::Warning,
+                 "startup: command line: option '--%s' has been removed and is ignored; both <model-id> and "
+                 "<model-id>-ablit are always served from the same weights",
+                 name.c_str());
             continue;
         }
         size_t i = 0;
@@ -509,13 +523,8 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"thinking", K::OnOff, 0, 0, "on",
          "thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = "
          "rendered without the think block unless the request asks"},
-        {"uncensor", K::Text, 0, 0, "off",
-         "runtime refusal-direction projection (no weight edits): off, on (always active), or request (per-request via uncensor-model-id); uses uncensor-spec"},
         {"uncensor-spec", K::Text, 0, 0, "builtin",
-         "path to uncensor_spec.json, or 'builtin' to use the embedded preset for the loaded model arch (no filesystem lookup); "
-         "setting an explicit path while uncensor = off fails startup"},
-        {"uncensor-model-id", K::Text, 0, 0, "auto",
-         "model id that enables runtime uncensoring when uncensor = request (default: <model-id>-ablit)"},
+         "path to uncensor_spec.json, or 'builtin' to use the embedded preset for <model-id>-ablit (no filesystem lookup)"},
     };
 }
 

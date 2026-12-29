@@ -358,21 +358,30 @@ void test_penalty_options() {
 void test_removed_options_warn_and_ignore() {
     TempDir dir("removed");
     const std::string conf = dir.path + "/old.conf";
-    write_file_str(conf, "chat-template = flash-next\ngdp-precision = half-u\nmodel-id = test-model\n");
+    write_file_str(conf,
+                   "chat-template = flash-next\n"
+                   "gdp-precision = half-u\n"
+                   "uncensor = request\n"
+                   "uncensor-model-id = custom-ablit\n"
+                   "model-id = test-model\n");
 
     ServerSettings f(faf_server_options("/tmp/models"));
     f.load({"--config", conf});
     FAF_CHECK(f.text("model-id") == "test-model",
-              "removed chat-template / gdp-precision in config must warn and be skipped, not fail");
+              "removed chat-template / gdp-precision / uncensor / uncensor-model-id in config must warn and be skipped, not fail");
 
     ServerSettings cli(faf_server_options("/tmp/models"));
-    cli.load({"--chat-template", "qwen4", "--gdp-precision", "half-u", "--model-id", "cli-model"});
+    cli.load({"--chat-template", "qwen4", "--gdp-precision", "half-u", "--uncensor", "on",
+              "--uncensor-model-id", "custom-ablit", "--model-id", "cli-model"});
     FAF_CHECK(cli.text("model-id") == "cli-model",
-              "removed --chat-template / --gdp-precision CLI flags must warn and be skipped, not fail");
+              "removed --chat-template / --gdp-precision / --uncensor / --uncensor-model-id CLI flags must warn and be skipped, not fail");
 
     const std::string help = cli.usage("faf-server");
     FAF_CHECK(help.find("--chat-template") == std::string::npos, "--help must not list removed --chat-template");
     FAF_CHECK(help.find("--gdp-precision") == std::string::npos, "--help must not list removed --gdp-precision");
+    FAF_CHECK(help.find("--uncensor ") == std::string::npos, "--help must not list removed --uncensor");
+    FAF_CHECK(help.find("--uncensor-model-id") == std::string::npos, "--help must not list removed --uncensor-model-id");
+    FAF_CHECK(help.find("--uncensor-spec") != std::string::npos, "--help must still list --uncensor-spec");
     std::printf("  [PASS] test_removed_options_warn_and_ignore\n");
 }
 

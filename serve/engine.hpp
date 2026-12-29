@@ -993,7 +993,10 @@ private:
         bool wait_logged = false;   // under mu_: INF wait emitted for busy-slot continuation
         int64_t common = 0;         // tokens already matched in the assigned slot at dispatch
 
-        const std::vector<int32_t> &key() const { return req.image_pos3.empty() ? req.prompt : req.cache_key; }
+        std::vector<int32_t> tagged_key;  // populated once in submit() when req.uncensor_cache_tag is set
+        const std::vector<int32_t> &key() const {
+            return !tagged_key.empty() ? tagged_key : req.image_pos3.empty() ? req.prompt : req.cache_key;
+        }
     };
     // One conversation slot: its backend view (the backend itself with one slot, else a SeqBackend), the tokens its
     // state holds, its worker and the request it was given.
@@ -1076,8 +1079,8 @@ private:
     // Writes the finished request's tokens and MTP steps to options_.capture_dir (serve/capture.hpp); logs, never
     // throws.
     void capture(Slot &sl, const GenerationRequest &req, const std::vector<CaptureStep> &steps, const std::string &reason);
-    void report_resume_loss(const std::vector<int32_t> &prompt, int64_t start, int64_t live_common, int64_t live_n,
-                            int64_t id);
+    void report_resume_loss(const std::vector<int32_t> &raw_prompt, const std::vector<int32_t> &cache_key,
+                            int64_t start, int64_t live_common, int64_t live_n, int64_t id);
     bool save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, PromptCache::Kind kind, const char *what,
                     bool one_shot, int64_t req_id);
 

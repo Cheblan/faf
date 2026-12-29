@@ -158,6 +158,7 @@ function BrandWordmark() {
 }
 
 function ClientHelp({ model, localURL }) {
+  const ablitModel = `${model}-ablit`;
   const request = {
     model,
     messages: [{ role: 'user', content: 'Reply with OK.' }],
@@ -200,10 +201,13 @@ function ClientHelp({ model, localURL }) {
           {localURL
             ? 'Use this base URL on the engine host. From another computer, use the address and port of your tunnel or proxy.'
             : 'Use the published engine address followed by /v1 in your OpenAI-compatible client.'}
-          {' '}Enter your API key if the server requires one.
+          {' '}Enter your API key if the server requires one. Both model IDs share the same loaded weights with isolated prompt caches.
         </Typography>
         {localURL && <CopyBlock label="Local API base URL" code={localURL} />}
-        <CopyBlock label="Model ID" code={model} />
+        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1.5 }}>
+          <CopyBlock label="Model ID" code={model} />
+          <CopyBlock label="Model ID (uncensored)" code={ablitModel} />
+        </Box>
         <CopyBlock label="Request body for POST /v1/chat/completions" code={JSON.stringify(request, null, 2)} />
       </Box>
     </Box>

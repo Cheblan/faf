@@ -27,14 +27,11 @@ namespace faf {
 
 struct ResponsesRequest;
 
-enum class UncensorMode { Off, On, Request };
-
 struct ServerConfig {
     std::string host = "0.0.0.0";
     int port = 5300;
     std::string model_id = "qwen3.8-flash-next";
     std::string model_aliases;
-    UncensorMode uncensor_mode = UncensorMode::Off;
     std::string uncensor_model_id;
     std::string api_key;
     SamplingParams defaults;  // server config sampling defaults

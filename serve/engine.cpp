@@ -308,6 +308,14 @@ void Engine::submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink)
     for (int32_t id : req.prompt)
         FAF_CHECK(id >= 0 && id < tok_.size(), "Engine::submit: prompt token ", id, " outside [0, ", tok_.size(), ")");
     if (req.logit_bias) req.logit_bias->check(tok_.size(), "Engine::submit");
+    std::vector<int32_t> tagged_key;
+    if (req.uncensor_cache_tag) {
+        const auto &base = req.image_pos3.empty() ? req.prompt : req.cache_key;
+        if (!base.empty()) {
+            tagged_key = base;
+            tagged_key[0] ^= 0x40000000;
+        }
+    }
     std::vector<Job> cancelled_jobs;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -324,7 +332,12 @@ void Engine::submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink)
                 .str("running", running.empty() ? "-" : running)
                 .emit();
         }
-        queue_.push_back({std::move(req), std::move(sink), now_s(), "", false, "", false});
+        Job job;
+        job.req = std::move(req);
+        job.sink = std::move(sink);
+        job.enqueued = now_s();
+        job.tagged_key = std::move(tagged_key);
+        queue_.push_back(std::move(job));
         ++stats_.queued;
         dispatch_locked(&cancelled_jobs);
     }
@@ -898,10 +911,16 @@ void Engine::capture(Slot &sl, const GenerationRequest &req, const std::vector<C
     // A side channel: a failure here is logged as an error and never touches the session or the response.
     try {
         const int64_t P = (int64_t)req.prompt.size();
-        FAF_CHECK((int64_t)sl.seq.size() >= P && std::equal(req.prompt.begin(), req.prompt.end(), sl.seq.begin()),
+        const int32_t tag_mask = req.uncensor_cache_tag ? 0x40000000 : 0;
+        const bool ok_len = (int64_t)sl.seq.size() >= P;
+        const bool ok_prompt = ok_len && (P == 0 || (sl.seq[0] == (req.prompt[0] ^ tag_mask) &&
+                                                     std::equal(req.prompt.begin() + 1, req.prompt.end(),
+                                                                sl.seq.begin() + 1)));
+        FAF_CHECK(ok_prompt,
                     "Engine::capture: the session (", sl.seq.size(), " tokens) doesn't start with the ", P, "-token prompt");
         CaptureRecord rec;
         rec.id = req.id, rec.prompt_n = P, rec.tokens = sl.seq, rec.steps = steps;
+        if (req.uncensor_cache_tag && !rec.tokens.empty()) rec.tokens[0] ^= 0x40000000;
         rec.tools = req.parser.tools && req.parser.tools->is_array() ? (int64_t)req.parser.tools->as_array("tools").size() : 0;
         rec.one_shot = req.one_shot, rec.user_turn = req.user_turn, rec.finish = reason;
         rec.mtp_draft = options_.mtp_draft, rec.mtp_margin = options_.mtp_margin;
@@ -913,14 +932,14 @@ void Engine::capture(Slot &sl, const GenerationRequest &req, const std::vector<C
     }
 }
 
-void Engine::report_resume_loss(const std::vector<int32_t> &prompt, int64_t start, int64_t live_common, int64_t live_n,
-                                int64_t id) {
-    const int64_t P = (int64_t)prompt.size();
+void Engine::report_resume_loss(const std::vector<int32_t> &raw_prompt, const std::vector<int32_t> &cache_key,
+                                int64_t start, int64_t live_common, int64_t live_n, int64_t id) {
+    const int64_t P = (int64_t)raw_prompt.size();
     if (P - 1 - start < kResumeLossReportTokens) return;  // nothing big enough to lose: skip the cache scan
     int64_t common = live_common, their_n = live_n;
     std::string what = "the live session";
     if (cache_) {
-        const PromptCache::Nearest n = cache_->nearest(prompt);
+        const PromptCache::Nearest n = cache_->nearest(cache_key);
         if (n.common > common) {
             common = n.common, their_n = n.tokens;
             what = std::string("the prompt cache's ") +
@@ -928,7 +947,7 @@ void Engine::report_resume_loss(const std::vector<int32_t> &prompt, int64_t star
                    " entry (" + (n.in_ram ? "RAM" : "disk") + ")";
         }
     }
-    const std::string text = resume_loss_text(prompt, start, common, their_n, what, im_start_);
+    const std::string text = resume_loss_text(raw_prompt, start, common, their_n, what, im_start_);
     if (text.empty()) return;
     const int64_t lost = std::min(common, P - 1) - start;
     const bool warn = lost >= kResumeLossWarnTokens;
@@ -1433,7 +1452,7 @@ void Engine::run(Job &job, Slot &sl) {
                 start = 0;
             }
         }
-        report_resume_loss(prompt, start, live_common, live_n, req.id);
+        report_resume_loss(req.prompt, prompt, start, live_common, live_n, req.id);
         res.cached_tokens = start;
         log_start(start);
         // Snapshot points: the prompt's last <|im_start|> (where the generation prompt begins; the next turn resumes
