@@ -474,7 +474,11 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 			fmt.Fprintf(o.errOut, "faf profiles edit: invalid profile name %q\n", name)
 			return 2
 		}
-		editor := envOr("VISUAL", envOr("EDITOR", "vi"))
+		editor := resolveEditor()
+		if editor == "" {
+			fmt.Fprintln(o.errOut, "faf profiles edit: no editor found (install nano or set $EDITOR)")
+			return 1
+		}
 		confPath := filepath.Join(o.profiles, name)
 		cmd := exec.Command(editor, confPath)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -865,6 +869,20 @@ func cmdAutostart(o globalOpts, args []string) int {
 	}
 	fmt.Fprintf(o.out, "autostart: %s\n", args[0])
 	return 0
+}
+
+func resolveEditor() string {
+	for _, env := range []string{"VISUAL", "EDITOR"} {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+			return v
+		}
+	}
+	for _, cand := range []string{"nano", "nvim", "vim", "vi"} {
+		if p, err := exec.LookPath(cand); err == nil {
+			return p
+		}
+	}
+	return ""
 }
 
 func isTTY(f *os.File) bool {

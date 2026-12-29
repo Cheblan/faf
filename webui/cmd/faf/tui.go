@@ -443,7 +443,11 @@ func (t *tui) editSelectedProfile(ctx context.Context) {
 	}
 	name := t.profList[t.profSel].Name
 	confPath := filepath.Join(t.profDir, name)
-	editor := envOr("VISUAL", envOr("EDITOR", "vi"))
+	editor := resolveEditor()
+	if editor == "" {
+		t.setNotice("no editor found (install nano or set $EDITOR)", true)
+		return
+	}
 
 	// Pause key reader cleanly before leaving alt screen so editor gets all input.
 	t.keysPaused.Store(true)
