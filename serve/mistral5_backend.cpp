@@ -773,6 +773,11 @@ std::string Mistral5Backend::state_fingerprint() const {
         std::snprintf(ubuf, sizeof ubuf, "-%016llx", static_cast<unsigned long long>(ablit_fingerprint(*ablit_)));
         out += ubuf;
     }
+    if (lora_fp_ != 0) {
+        char lbuf[32];
+        std::snprintf(lbuf, sizeof lbuf, " lora-%016llx", static_cast<unsigned long long>(lora_fp_));
+        out += lbuf;
+    }
     return out;
 }
 

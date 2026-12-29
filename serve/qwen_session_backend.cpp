@@ -168,14 +168,22 @@ std::string QwenSessionBackend<Traits>::state_fingerprint() const {
         std::snprintf(ubuf, sizeof ubuf, ablit_per_request_ ? " uncensor-req-%016llx" : " uncensor-%016llx", (unsigned long long)ablit_fingerprint(*ablit_));
         unc = ubuf;
     }
+    std::string lora_tag;
+    if (model_.has_lm_head_lora() && model_.lm_head_lora().fingerprint != 0) {
+        char lbuf[32];
+        std::snprintf(lbuf, sizeof lbuf, " lora-%016llx",
+                      (unsigned long long)model_.lm_head_lora().fingerprint);
+        lora_tag = lbuf;
+    }
     // 8-bit K/V (" kv8"): another state layout - a BF16 entry is dropped at load, never misread (nothing for the
     // activation dtype's K/V, so those entries stay valid).
-    char buf[224];
-    const int n = std::snprintf(buf, sizeof buf, "%s-state-v2 %s layout-%016llx %s L%lld%s%s%s%s%s%s",
+    char buf[256];
+    const int n = std::snprintf(buf, sizeof buf, "%s-state-v2 %s layout-%016llx %s L%lld%s%s%s%s%s%s%s",
                                 Traits::kArchName, f.meta("source_fingerprint").c_str(), (unsigned long long)faf_hash64(layout.data(), layout.size()),
                                 kernels::act_name(model_.act()), (long long)model_.dims().layers,
                                 session_->has_mtp() ? " mtp" : "", yarn, prec.c_str(),
-                                session_->kv_format() == KvFormat::Q8 ? " kv8" : "", cal.c_str(), unc.c_str());
+                                session_->kv_format() == KvFormat::Q8 ? " kv8" : "", cal.c_str(), unc.c_str(),
+                                lora_tag.c_str());
     FAF_CHECK(n > 0 && n < (int)sizeof buf, Traits::kClassName, "::state_fingerprint: ", n, " characters, expected < ", sizeof buf);
     return buf;
 }

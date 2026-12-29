@@ -667,13 +667,40 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
               "faf-server: uncensor on qwen only supports rank-1 direction (got rank=", ablit_spec.rank,
               ") in '", uncensor_spec_path, "'");
 
-    // LM-head LoRA (lm-head-lora; off = none): read and checked before the weight load too - a wrong path or an
-    // adapter that isn't an lm_head LoRA fails here, its d / vocab against the model right after the load.
+    // LoRA (lm-head-lora or general PEFT lora; mutually exclusive): read and validated before loading weights.
     const std::string lm_head_lora_path = settings.text("lm-head-lora");  // empty: off
     const double lm_head_lora_strength = settings.number("lm-head-lora-scale");
-    std::optional<LmHeadLora> lm_head_lora =  // the host copy: released once it is on the device
-        lm_head_lora_path.empty() ? std::nullopt
-                                  : std::optional<LmHeadLora>(load_lm_head_lora(lm_head_lora_path, lm_head_lora_strength));
+    const std::string lora_path = settings.text("lora");  // empty: off
+    const double lora_strength = settings.number("lora-scale");
+    FAF_CHECK(lm_head_lora_path.empty() || lora_path.empty(),
+              "faf-server: cannot set both --lora and --lm-head-lora (use one adapter option)");
+    std::optional<LmHeadLora> lm_head_lora;
+    uint64_t lora_est_device_bytes = 0;
+    uint64_t lora_est_host_bytes = 0;
+    uint64_t lora_est_scratch_bytes = 0;
+    if (!lm_head_lora_path.empty()) {
+        lm_head_lora = load_lm_head_lora(lm_head_lora_path, lm_head_lora_strength);
+        lora_est_host_bytes = (uint64_t)(lm_head_lora->a_bf16.size() + lm_head_lora->b_bf16.size()) * 2u;
+        lora_est_device_bytes =
+            (uint64_t)(lm_head_lora->a_bf16.size() + lm_head_lora->b_bf16.size() * 2u) * 2u;
+        lora_est_scratch_bytes =
+            (uint64_t)total_slots * (uint64_t)chunk * (uint64_t)lm_head_lora->rank * sizeof(float);
+    } else if (!lora_path.empty()) {
+        const LoraAdapter adapter = load_lora(lora_path, lora_strength);
+        if (adapter.is_noop()) {
+            slog(LogLevel::Info,
+                 "startup: lora: lora-scale=0 -> validated '%s' (%zu modules), running as exact Bit-ID no-op",
+                 adapter.source.c_str(), adapter.modules.size());
+        } else {
+            FAF_CHECK(!adapter.has_hidden_layers(),
+                      "faf-server: --lora '", lora_path, "' targets hidden layers, which requires PR 2 runtime "
+                      "layer hooks (this host-only PR 1 build supports lm_head-only LoRA on Qwen4)");
+            lm_head_lora = adapter.to_lm_head_lora();
+            lora_est_host_bytes = adapter.host_bytes();
+            lora_est_device_bytes = adapter.estimated_device_bytes();
+            lora_est_scratch_bytes = adapter.estimated_scratch_bytes(chunk, total_slots);
+        }
+    }
 
     // Vision: the tower file is a sibling of the served weights; the preprocessor values come
     // from the checkpoint's own files next to the tokenizer (the producer is JSON-free, this is where
@@ -867,6 +894,10 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         mi.ngram_table_preallocated = mi.ngram_in_ram;
         mi.slots = total_slots;
         mi.slot_bytes = backend.state_bytes_at(slot_capacity);
+        mi.lora_device_bytes = lora_est_device_bytes;
+        mi.lora_host_bytes = lora_est_host_bytes;
+        mi.lora_scratch_bytes = lora_est_scratch_bytes;
+        mi.lora_preallocated = false;
         const MemoryPlan plan = plan_memory(mi);
         for (const std::string &l : plan.info) slog(LogLevel::Debug, "%s", l.c_str());
         if (plan.refuse) {
@@ -1017,7 +1048,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                   log_str("base", lm_head_lora->base_model.empty() ? "-" : lm_head_lora->base_model),
                   log_int("rank", (long long)lm_head_lora->rank), log_int("d", (long long)lm_head_lora->d),
                   log_int("vocab", (long long)lm_head_lora->vocab), log_num("scale", (double)lm_head_lora->scale, -1),
-                  log_num("strength", lm_head_lora_strength, -1),
+                  log_num("strength", lm_head_lora_path.empty() ? lora_strength : lm_head_lora_strength, -1),
                   log_num("gpu", (double)model.lm_head_lora().bytes / 1e6, 1, "MB")})
                 fields += ' ' + f.text;
             slog(LogLevel::Info, "startup: lm_head_lora%s", fields.c_str());
@@ -1302,6 +1333,23 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     if ((use_mtp && draft_head_2stage) || want_lm_rq_mode) {
         preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, ActPcaTemplate::Mistral5),
                                               kLmPcaRankEarly);
+    }
+    const std::string m5_lm_lora_path = settings.text("lm-head-lora");
+    const std::string m5_lora_path = settings.text("lora");
+    const double m5_lora_strength = settings.number("lora-scale");
+    FAF_CHECK(m5_lm_lora_path.empty() || m5_lora_path.empty(),
+              "faf-server: cannot set both --lora and --lm-head-lora (use one adapter option)");
+    if (!m5_lm_lora_path.empty()) {
+        (void)load_lm_head_lora(m5_lm_lora_path, settings.number("lm-head-lora-scale"));
+        FAF_FAIL("faf-server: Mistral5 LoRA runtime support lands in PR 2 (this host-only PR 1 build does not apply LoRA on Mistral5)");
+    }
+    if (!m5_lora_path.empty()) {
+        const LoraAdapter adapter = load_lora(m5_lora_path, m5_lora_strength);
+        if (adapter.is_noop()) {
+            slog(LogLevel::Info, "startup: lora: lora-scale=0 -> validated '%s' (%zu modules), running as exact Bit-ID no-op", adapter.source.c_str(), adapter.modules.size());
+        } else {
+            FAF_FAIL("faf-server: Mistral5 LoRA runtime support lands in PR 2 (this host-only PR 1 build does not apply LoRA on Mistral5)");
+        }
     }
     Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, vision_weights);
 

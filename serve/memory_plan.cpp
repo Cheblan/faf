@@ -73,7 +73,9 @@ MemoryPlan plan_memory(const MemoryPlanInput &in) {
     const uint64_t S = in.prompt_cache ? in.state_bytes(in.capacity) : 0;
     const uint64_t M = std::max(in.ram_margin, F);
     const uint64_t row_cache = (uint64_t)effective_row_cache_rows * in.row_cache_row_bytes;
-    p.need = (in.prompt_cache ? M + S : F) + ngram_need;
+    const uint64_t lora_total = in.lora_device_bytes + in.lora_scratch_bytes;
+    const uint64_t lora_need = in.lora_preallocated ? 0 : lora_total;
+    p.need = (in.prompt_cache ? M + S : F) + ngram_need + lora_need;
     const std::string ngram_desc =
         in.ngram_in_ram ? ", PLE table resident " + gib(aligned_ngram) + " (row-LRU 0)"
                         : ", n-gram row cache " + gib(row_cache);
@@ -84,15 +86,26 @@ MemoryPlan plan_memory(const MemoryPlanInput &in) {
                                       ? "the prompt cache's RAM margin " + gib(M) + " + one state at full capacity (" +
                                             fmt_n((long long)in.capacity) + " tokens) " + gib(S)
                                       : "the floor " + gib(F) + " (no prompt cache)";
-    const std::string rule = ngram_need > 0
-                                 ? base_rule + " + resident PLE table " + gib(ngram_need) + " = " + gib(p.need)
-                                 : base_rule + " = " + gib(p.need);
+    std::string rule = base_rule;
+    if (ngram_need > 0) rule += " + resident PLE table " + gib(ngram_need);
+    if (lora_need > 0) rule += " + LoRA " + gib(lora_need);
+    rule += " = " + gib(p.need);
     p.info.push_back("startup: memory: " + measured + "; needs " + rule +
                      (in.adapt ? " (low-memory adapt: short of it, the RAM caches are turned down)"
                                : " (low-memory fail: short of it, startup fails; adapt would start with the RAM "
                                  "caches turned down)"));
+    if (lora_total > 0 || in.lora_host_bytes > 0) {
+        char lbuf[160];
+        std::snprintf(lbuf, sizeof lbuf,
+                      "startup: memory: LoRA device %.1f MiB, per-slot scratch %.1f MiB, host %.1f MiB (%s)",
+                      (double)in.lora_device_bytes / (1024.0 * 1024.0),
+                      (double)in.lora_scratch_bytes / (1024.0 * 1024.0),
+                      (double)in.lora_host_bytes / (1024.0 * 1024.0),
+                      in.lora_preallocated ? "preallocated" : "pending");
+        p.info.push_back(lbuf);
+    }
     if (A >= p.need) {
-        if (in.prompt_cache && A < M + 2 * S + ngram_need)
+        if (in.prompt_cache && A < M + 2 * S + ngram_need + lora_need)
             p.info.push_back("startup: memory: room for one full-capacity state above the margin, not two: spare "
                              "buffers stay only while MemAvailable allows");
         return p;
@@ -134,7 +147,7 @@ MemoryPlan plan_memory(const MemoryPlanInput &in) {
         p.warnings.push_back("WARNING: low memory (" + measured + "): prompt cache spare buffers and prefault off - each "
                              "export maps a fresh buffer (~0.2 s at 100-200k context instead of ~0.05). Back on with "
                              "more free memory or a lower slot-capacity; low-memory = fail refuses to start instead");
-        if (avail < M + S + ngram_need && in.ram_margin > F) {
+        if (avail < M + S + ngram_need + lora_need && in.ram_margin > F) {
             // 2. The RAM tier: entries go to disk and leave RAM; an allocation keeps only the floor.
             p.ram_tier_off = true;
             status.push_back("RAM tier off");
@@ -142,10 +155,10 @@ MemoryPlan plan_memory(const MemoryPlanInput &in) {
                                  ": the prompt cache's RAM tier is off - every save goes to disk (within the write "
                                  "budget) and leaves RAM, other conversations resume from disk (the live one still "
                                  "from the GPU snapshot); allocations keep " + gib(F) + " free instead of the " +
-                                 gib(M) + " margin. Back on above " + gib(M + S + ngram_need) + " MemAvailable");
+                                 gib(M) + " margin. Back on above " + gib(M + S + ngram_need + lora_need) + " MemAvailable");
         }
     }
-    const uint64_t want = (in.prompt_cache ? F + S : F) + ngram_need;  // what the plan now needs
+    const uint64_t want = (in.prompt_cache ? F + S : F) + ngram_need + lora_need;  // what the plan now needs
     if (avail < want && !in.ngram_in_ram && effective_row_cache_rows > in.row_cache_min_rows) {
         // 3. The n-gram row cache, down to the default: rows come from the table file instead (SSD reads).
         const uint64_t short_by = want - avail;

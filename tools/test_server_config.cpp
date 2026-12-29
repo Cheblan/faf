@@ -99,6 +99,42 @@ void test_lm_head_lora_options() {
     std::printf("  [PASS] test_lm_head_lora_options\n");
 }
 
+void test_general_lora_options() {
+    TempDir dir("genlora");
+    ServerSettings def(faf_server_options("/tmp/models"));
+    def.load({});
+    FAF_CHECK(def.text("lora").empty(), "lora must default to off");
+    FAF_CHECK(def.number("lora-scale") == 1.0, "lora-scale must default to 1");
+
+    const std::string conf = dir.path + "/lora.conf";
+    write_file_str(conf, "lora = /models/my-lora/peft\nlora-scale = 0\n");
+    ServerSettings zero(faf_server_options("/tmp/models"));
+    zero.load({"--config", conf});
+    FAF_CHECK(zero.text("lora") == "/models/my-lora/peft", "lora path read failed");
+    FAF_CHECK(zero.number("lora-scale") == 0.0, "lora-scale = 0 must be accepted as exact Bit-ID no-op");
+
+    ServerSettings off(faf_server_options("/tmp/models"));
+    off.load({"--config", conf, "--lora", "off"});
+    FAF_CHECK(off.text("lora").empty(), "--lora off must override the file");
+
+    const auto refused = [&](const std::string &body) {
+        write_file_str(conf, body);
+        ServerSettings bad(faf_server_options("/tmp/models"));
+        try {
+            bad.load({"--config", conf});
+            (void)bad.number("lora-scale");
+        } catch (const std::exception &) {
+            return true;
+        }
+        return false;
+    };
+    FAF_CHECK(refused("lora = rel/peft\n"), "relative lora path in config file must be refused");
+    FAF_CHECK(refused("lora-scale = -0.1\n"), "negative lora-scale must be refused");
+    FAF_CHECK(refused("lora-scale = 9\n"), "lora-scale > 8 must be refused");
+    std::printf("  [PASS] test_general_lora_options\n");
+}
+
+
 // log-format goes through the same table as log-level: a default, a file key, a flag, and startup's parse naming
 // the choices.
 void test_log_format_option() {
@@ -390,6 +426,7 @@ int main() {
     test_multi_config_merge_and_precedence();
     test_per_file_duplicate_still_fails();
     test_lm_head_lora_options();
+    test_general_lora_options();
     test_log_format_option();
     test_secret_options();
     test_tilde_path_expansion();

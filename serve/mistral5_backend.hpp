@@ -20,6 +20,8 @@ public:
 
     Mistral5Session &session() { return *session_; }
     void set_draft_vocab_filter(std::string f) { draft_vocab_filter_ = std::move(f); }
+    void set_lora_fingerprint(uint64_t fp) { lora_fp_ = fp; }
+    uint64_t lora_fingerprint() const { return lora_fp_; }
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
     bool has_ablit() const override { return ablit_.has_value(); }
@@ -171,6 +173,7 @@ private:
     int64_t n_seqs_ = 1;
     bool mtp_ = false;
     std::string draft_vocab_filter_;
+    uint64_t lora_fp_ = 0;
     std::unique_ptr<Mistral5Session> session_;
     std::optional<AblitSpec> ablit_;
     bool ablit_per_request_ = false;
