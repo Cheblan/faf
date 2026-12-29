@@ -281,7 +281,7 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 			p, err := a.save(name, body)
 			return http.StatusOK, p, err
 		case r.Method == http.MethodDelete:
-			return http.StatusOK, done, a.delete(name)
+			return http.StatusOK, done, a.deleteWithTarget(name, r.URL.Query().Get("target"))
 		}
 	}
 	return 0, nil, fail(http.StatusNotFound, "not found")
