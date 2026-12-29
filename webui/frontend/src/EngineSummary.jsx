@@ -196,8 +196,8 @@ export default function EngineSummary(props) {
               whiteSpace: 'nowrap',
             }}
           >
-            <Icon sx={{ fontSize: 17 }} />
-            {status === 'starting' && elapsed ? 'Waiting' : label}
+            <Icon sx={{ fontSize: 17, ...(status === 'stopping' && { transform: 'rotate(180deg)' }) }} />
+            {label}
           </Box>
           <Typography variant="h6" component="h1" sx={{ flex: '1 1 10rem', minWidth: 0, overflowWrap: 'anywhere' }}>
             {headline}
@@ -277,7 +277,7 @@ export default function EngineSummary(props) {
         })}
       >
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-          <Icon sx={{ fontSize: { xs: 22, sm: 24 }, flexShrink: 0 }} />
+          <Icon sx={{ fontSize: { xs: 22, sm: 24 }, flexShrink: 0, ...(status === 'stopping' && { transform: 'rotate(180deg)' }) }} />
           <Typography
             component="span"
             sx={{
@@ -287,7 +287,7 @@ export default function EngineSummary(props) {
               letterSpacing: '-0.01em',
             }}
           >
-            {status === 'starting' && elapsed ? 'Waiting' : label}
+            {label}
           </Typography>
         </Box>
         <Box sx={{ textAlign: { xs: 'right', sm: 'left' } }}>

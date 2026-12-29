@@ -124,7 +124,7 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
       ? `Weights ${gib(profile.weights_bytes)} + n-gram ${gib(profile.ngram_bytes)} (in RAM)`
       : undefined;
   const state = serving
-    ? ({ running: engine.stale ? 'Restart to apply' : 'Serving', starting: 'Waiting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
+    ? ({ running: engine.stale ? 'Restart to apply' : 'Serving', starting: 'Starting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
     : null;
 
   const facts = [
