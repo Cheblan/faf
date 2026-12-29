@@ -683,7 +683,7 @@ void linear_q5_experts_gather_swiglu_dedup(const void *x, const Q5DeviceView &w,
     }
 }
 
-// Q5 G=64 Panel16 K=512 deduplicated down (M = 17..24): 16 lanes per output row, 16 rows per block (= 1 Panel16 tile).
+// Q5 G=64 Panel16 K=512 deduplicated down (M = 1..24): 16 lanes per output row, 16 rows per block (= 1 Panel16 tile).
 // Deterministic partial reduction into `partial` ([M * A * N] floats).
 __global__ void __launch_bounds__(kThreads) FAF_CUMODE
     q5_p16_combine_dedup_k512_kernel(const uint16_t *h, const uint8_t *q, const uint16_t *scale,
@@ -719,21 +719,26 @@ __global__ void __launch_bounds__(kThreads) FAF_CUMODE
         }
         return;
     }
-    const int64_t p = ((int64_t)id * N + n) >> 4;
-    const uint8_t *tp_base = q + (p * chunks + c) * 320;
-    auto rs_q = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t *>(tp_base), short(0), int(0x7fffffffu),
+    // N is a multiple of 16. Keep the panel descriptor uniform and put the lane's chunk in the byte offset.
+    const int64_t p = (int64_t)faf_uniform_i32(id) * (N / 16) + blockIdx.x;
+    const uint8_t *panel = q + p * chunks * 320;
+    const uint32_t off = c * 320u;
+    auto rs_q = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t *>(panel), short(0), int(0x7fffffffu),
                                                   0x31004000);
-    const auto lo_v = __builtin_amdgcn_raw_buffer_load_b128(rs_q, (uint32_t)rr * 16u, 0u, 4 /* DLC */);
+    const auto lo_v = __builtin_amdgcn_raw_buffer_load_b128(rs_q, off + rr * 16u, 0u, 4 /* DLC */);
     const uint4 lo = make_uint4(lo_v[0], lo_v[1], lo_v[2], lo_v[3]);
-    const uint32_t hbw = *reinterpret_cast<const uint32_t *>(tp_base + 256 + rr * 4);
+    const uint32_t hbw = *reinterpret_cast<const uint32_t *>(panel + off + 256 + rr * 4);
     const float s = bf16_bits_to_f32(scale[(p * groups + (c >> 1)) * 16 + rr]);
     const float mn = bf16_bits_to_f32(minv[(p * groups + (c >> 1)) * 16 + rr]);
     const uint32_t wd[4] = {lo.x, lo.y, lo.z, lo.w};
     uint32_t cp[16];
 #pragma unroll
-    for (int g8 = 0; g8 < 4; ++g8)
+    for (int g8 = 0; g8 < 4; ++g8) {
 #pragma unroll
         for (int p2 = 0; p2 < 4; ++p2) cp[g8 * 4 + p2] = code_pair_q45<1>(wd[g8], hbw, g8, p2);
+        // Bound the live unpack temporaries without a hardware barrier.
+        if (g8 == 1) __builtin_amdgcn_sched_barrier(0);
+    }
 
     for (int r = 0; r < rows; ++r) {
         const uint4 *hp = reinterpret_cast<const uint4 *>(h + (int64_t)s_slot[r] * K + c * 32);

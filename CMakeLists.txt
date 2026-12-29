@@ -375,6 +375,7 @@ target_include_directories(test_messages_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}
 faf_add_exe(faf-server faf_serve_model)
 faf_add_exe(test_split_invariance faf_serve_model)
 faf_add_exe(test_vision_batchable_edge_cases faf_serve_model)
+faf_add_exe(test_qwen_ple_state faf_kernels)
 faf_add_exe(eval_ppl_kld faf_serve_model)
 faf_add_exe(eval_href_faf faf_serve_model)
 faf_add_exe(dump_logits faf_serve_model)
@@ -407,6 +408,7 @@ faf_add_exe(test_q8_experts faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_ngram_cache faf_model faf_formats faf_runtime)
 faf_add_exe(test_ngram_in_ram faf_serve faf_model faf_formats faf_runtime)
 faf_add_exe(test_draft2s faf_model faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_mtp_pick_batch faf_kernels faf_runtime)
 faf_add_exe(test_logits_lora faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_ablit faf_serve_model)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
@@ -448,6 +450,7 @@ add_custom_target(tests DEPENDS
     test_messages_api
     test_split_invariance
     test_vision_batchable_edge_cases
+    test_qwen_ple_state
     test_linear_q6
     test_wmma_decode_order
     test_mistral5_kernels
@@ -456,6 +459,7 @@ add_custom_target(tests DEPENDS
     test_ngram_cache
     test_ngram_in_ram
     test_draft2s
+    test_mtp_pick_batch
     test_lm_head_lora
     test_logits_lora
     test_ablit
