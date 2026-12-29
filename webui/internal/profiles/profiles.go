@@ -225,10 +225,18 @@ func ListE(dir string) ([]Summary, error) {
 	return out, nil
 }
 
-// Templates lists template .conf files available in seedDir (default /etc/faf).
+// SeedDir returns FAF_SEED_DIR when set, falling back to DefaultSeedDir (/etc/faf).
+func SeedDir() string {
+	if v := strings.TrimSpace(os.Getenv("FAF_SEED_DIR")); v != "" {
+		return v
+	}
+	return DefaultSeedDir
+}
+
+// Templates lists template .conf files available in seedDir (default SeedDir()).
 func Templates(seedDir string) []string {
 	if seedDir == "" {
-		seedDir = DefaultSeedDir
+		seedDir = SeedDir()
 	}
 	entries, err := os.ReadDir(seedDir)
 	if err != nil {

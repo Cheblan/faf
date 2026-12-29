@@ -340,7 +340,7 @@ func (t *tui) openNewProfilePicker() {
 			})
 		}
 	}
-	for _, tmpl := range profiles.Templates(profiles.DefaultSeedDir) {
+	for _, tmpl := range profiles.Templates(profiles.SeedDir()) {
 		items = append(items, pickerItem{
 			label: "template: " + tmpl,
 			kind:  "template",
@@ -483,10 +483,10 @@ func (t *tui) createProfileFromPath(ctx context.Context, rawPath string) {
 		dir := filepath.Dir(abs)
 		_, _, _, ng, tok := models.InspectLocalDir(dir)
 		mid := strings.TrimSuffix(filepath.Base(dir), "-faf")
-		name, err := profiles.CreateForModel(t.profDir, profiles.DefaultSeedDir, mid, mid, abs, ng, tok)
+		name, err := profiles.CreateForModel(t.profDir, profiles.SeedDir(), mid, mid, abs, ng, tok)
 		if err != nil {
 			alt := fmt.Sprintf("%s-%d", mid, time.Now().Unix()%10000)
-			name, err = profiles.CreateForModel(t.profDir, profiles.DefaultSeedDir, alt, mid, abs, ng, tok)
+			name, err = profiles.CreateForModel(t.profDir, profiles.SeedDir(), alt, mid, abs, ng, tok)
 			if err != nil {
 				return "", err
 			}
@@ -506,11 +506,11 @@ func (t *tui) createProfileFromModel(ctx context.Context, m models.LocalModel) {
 	}
 	weightsPath := filepath.Join(m.Path, m.DefaultW)
 	t.runAsync(ctx, "creating profile "+rawName, func() (string, error) {
-		name, err := profiles.CreateForModel(t.profDir, profiles.DefaultSeedDir, rawName, rawName, weightsPath, m.NgramPath, m.TokPath)
+		name, err := profiles.CreateForModel(t.profDir, profiles.SeedDir(), rawName, rawName, weightsPath, m.NgramPath, m.TokPath)
 		if err != nil {
 			// If base name exists, append timestamp suffix so creating another variant works.
 			alt := fmt.Sprintf("%s-%d", rawName, time.Now().Unix()%10000)
-			name, err = profiles.CreateForModel(t.profDir, profiles.DefaultSeedDir, alt, rawName, weightsPath, m.NgramPath, m.TokPath)
+			name, err = profiles.CreateForModel(t.profDir, profiles.SeedDir(), alt, rawName, weightsPath, m.NgramPath, m.TokPath)
 			if err != nil {
 				return "", err
 			}
@@ -666,10 +666,10 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 					base = fmt.Sprintf("custom-%d", time.Now().Unix()%10000)
 				}
 				t.runAsync(ctx, "creating "+base, func() (string, error) {
-					name, err := profiles.CreateFromTemplate(t.profDir, profiles.DefaultSeedDir, base, item.tmpl)
+					name, err := profiles.CreateFromTemplate(t.profDir, profiles.SeedDir(), base, item.tmpl)
 					if err != nil {
 						alt := fmt.Sprintf("%s-%d", base, time.Now().Unix()%10000)
-						name, err = profiles.CreateFromTemplate(t.profDir, profiles.DefaultSeedDir, alt, item.tmpl)
+						name, err = profiles.CreateFromTemplate(t.profDir, profiles.SeedDir(), alt, item.tmpl)
 						if err != nil {
 							return "", err
 						}
@@ -1128,7 +1128,7 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			if installed > 0 {
 				lines = append(lines, fmt.Sprintf("  Found %d installed model(s) in %s — press n to create a profile.", installed, t.modelsDir))
 			} else {
-				lines = append(lines, "  Press n to create a profile from a template in "+profiles.DefaultSeedDir+".")
+				lines = append(lines, "  Press n to create a profile from a template in "+profiles.SeedDir()+".")
 			}
 			return lines
 		}

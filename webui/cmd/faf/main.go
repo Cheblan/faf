@@ -398,7 +398,7 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		}
 		return 0
 	case "templates":
-		tmpls := profiles.Templates(profiles.DefaultSeedDir)
+		tmpls := profiles.Templates(profiles.SeedDir())
 		if o.asJSON {
 			return writeJSON(o.out, tmpls)
 		}
@@ -437,7 +437,7 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 				err = profiles.SaveNew(o.profiles, created, data)
 			}
 		case *tmpl != "":
-			created, err = profiles.CreateFromTemplate(o.profiles, profiles.DefaultSeedDir, rawName, *tmpl)
+			created, err = profiles.CreateFromTemplate(o.profiles, profiles.SeedDir(), rawName, *tmpl)
 		case *weights != "":
 			absW, _ := filepath.Abs(*weights)
 			dir := filepath.Dir(absW)
@@ -446,9 +446,9 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 			if mid == "" {
 				mid = strings.TrimSuffix(filepath.Base(dir), "-faf")
 			}
-			created, err = profiles.CreateForModel(o.profiles, profiles.DefaultSeedDir, rawName, mid, absW, ng, tok)
+			created, err = profiles.CreateForModel(o.profiles, profiles.SeedDir(), rawName, mid, absW, ng, tok)
 		default:
-			created, err = profiles.CreateFromTemplate(o.profiles, profiles.DefaultSeedDir, rawName, "faf-server.conf")
+			created, err = profiles.CreateFromTemplate(o.profiles, profiles.SeedDir(), rawName, "faf-server.conf")
 		}
 		if err != nil {
 			fmt.Fprintf(o.errOut, "faf profiles new: %v\n", err)

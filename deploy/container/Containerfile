@@ -71,11 +71,13 @@ RUN bash /tmp/make-rootfs.sh /rootfs
 FROM scratch AS runtime
 
 COPY --from=rootfs /rootfs/ /
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 ENV PATH=/opt/faf/bin:/usr/bin \
     LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib/llvm/lib:/usr/lib \
     FAF_MODELS_DIR=/models \
     FAF_PROFILES_DIR=/profiles \
+    FAF_SEED_DIR=/opt/faf \
     FAF_CHECKER=/opt/faf/libexec/cfgcheck \
     HSA_DISABLE_COREDUMP_ON_EXCEPTION=1
 
