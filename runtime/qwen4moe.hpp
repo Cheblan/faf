@@ -813,6 +813,9 @@ public:
 
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
+    void set_ablit_enabled(bool enabled) { ablit_enabled_ = enabled && ablit_.has_value(); }
+    bool has_ablit() const { return ablit_.has_value(); }
+    bool ablit_active() const { return ablit_enabled_ && ablit_.has_value(); }
 
 private:
     struct AblitState {
@@ -823,6 +826,7 @@ private:
         DeviceBuffer<float> r;
     };
     std::optional<AblitState> ablit_;
+    bool ablit_enabled_ = false;
 
     const Qwen4MoeModel &m_;
     std::unique_ptr<KvPagePool> kv_pool_;

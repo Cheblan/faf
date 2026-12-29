@@ -165,7 +165,7 @@ std::string QwenSessionBackend<Traits>::state_fingerprint() const {
     std::string unc;
     if (ablit_) {
         char ubuf[32];
-        std::snprintf(ubuf, sizeof ubuf, " uncensor-%016llx", (unsigned long long)ablit_fingerprint(*ablit_));
+        std::snprintf(ubuf, sizeof ubuf, ablit_per_request_ ? " uncensor-req-%016llx" : " uncensor-%016llx", (unsigned long long)ablit_fingerprint(*ablit_));
         unc = ubuf;
     }
     // 8-bit K/V (" kv8"): another state layout - a BF16 entry is dropped at load, never misread (nothing for the

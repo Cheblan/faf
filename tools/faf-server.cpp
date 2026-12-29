@@ -548,16 +548,9 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
     return out;
 }
 
-std::optional<AblitSpec> load_startup_ablit_spec(const ServerSettings &settings, const std::string &preset_name,
-                                                  std::string &out_label) {
-    const bool use_uncensor = settings.on("uncensor");
+AblitSpec load_startup_ablit_spec(const ServerSettings &settings, const std::string &preset_name,
+                                  std::string &out_label) {
     const std::string spec_opt = settings.text("uncensor-spec");
-    if (!use_uncensor) {
-        FAF_CHECK(spec_opt == "builtin",
-                  "faf-server: uncensor = off, but uncensor-spec = '", spec_opt,
-                  "' (set uncensor = on or leave uncensor-spec = builtin)");
-        return std::nullopt;
-    }
     if (spec_opt == "builtin") {
         out_label = "builtin:" + preset_name;
         return load_builtin_ablit_spec(preset_name);
@@ -578,6 +571,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                        ? (is_qwen4_moe ? "qwen4-35b-a3b" : "qwen3.8-flash-next")
                        : settings.text("model-id");
     cfg.model_aliases = settings.text("model-aliases");
+    cfg.uncensor_model_id = cfg.model_id + "-ablit";
     cfg.api_key = settings.text("api-key");
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
@@ -655,18 +649,14 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
-    // Uncensor spec (uncensor = on): load built-in embedded preset or explicit file before loading weights.
-    const bool use_uncensor = settings.on("uncensor");
+    // Uncensor spec: always loaded so <model-id> and <model-id>-ablit are both served from one weight load.
     const std::string uncensor_preset =
         std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
     std::string uncensor_spec_path;
-    const std::optional<AblitSpec> ablit_spec =
-        load_startup_ablit_spec(settings, uncensor_preset, uncensor_spec_path);
-    if (ablit_spec) {
-        FAF_CHECK(ablit_spec->rank == 1,
-                  "faf-server: uncensor = on on qwen only supports rank-1 direction (got rank=", ablit_spec->rank,
-                  ") in '", uncensor_spec_path, "'");
-    }
+    const AblitSpec ablit_spec = load_startup_ablit_spec(settings, uncensor_preset, uncensor_spec_path);
+    FAF_CHECK(ablit_spec.rank == 1,
+              "faf-server: uncensor on qwen only supports rank-1 direction (got rank=", ablit_spec.rank,
+              ") in '", uncensor_spec_path, "'");
 
     // LM-head LoRA (lm-head-lora; off = none): read and checked before the weight load too - a wrong path or an
     // adapter that isn't an lm_head LoRA fails here, its d / vocab against the model right after the load.
@@ -803,11 +793,12 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     BackendT backend(model, slot_capacity, chunk, use_mtp, /*mtp_vocab=*/0, precision, kv_format, total_slots,
                      total_capacity);
     backend.set_draft_vocab_filter(filter_spec.canonical);
-    if (ablit_spec) {
-        backend.set_ablit(*ablit_spec);
-        slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
-             (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
-    }
+    backend.set_ablit(ablit_spec);
+    backend.set_ablit_per_request(true);
+    backend.set_ablit_enabled(false);
+    slog(LogLevel::Debug, "startup: uncensor per-request (%s -> %s, hidden=%lld, layers=%zu)",
+         cfg.uncensor_model_id.c_str(), uncensor_spec_path.c_str(),
+         (long long)ablit_spec.hidden, ablit_spec.attn_w.size());
     slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s pool tokens, max %s/slot, %lld slots)",
          fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
          fmt_n(slot_capacity).c_str(), (long long)total_slots);
@@ -1004,7 +995,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         vocab_filter::cache_key(filter_spec, compact_ids) +
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         (model.has_lm_head_2s() ? "+lm2s_r1024_m3072" : "") +
-        (use_uncensor ? "+uncensor" : "") +
         ([] { const char *v = std::getenv("FAF_Q6_DENSE_KS1"); return !(v && v[0] == '0' && !v[1]); }()
              ? "+q6_dense_ks1"
              : "") +
@@ -1118,9 +1108,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                           (double)cs.bytes / gib, (long long)cache_gib);
             pc = buf;
         }
-        slog(LogLevel::Info, "startup: features: mtp %s, suffix-draft %s, vision %s, prompt-cache %s, thinking %s%s%s",
+        slog(LogLevel::Info, "startup: features: mtp %s, suffix-draft %s, vision %s, prompt-cache %s, thinking %s, ablit %s%s",
              mtp.c_str(), eng_opts.suffix_draft ? "on" : "off", vision ? "on" : "off", pc.c_str(),
-             cfg.thinking_default ? "on" : "off", ablit_spec ? ", uncensor on" : "",
+             cfg.thinking_default ? "on" : "off", cfg.uncensor_model_id.c_str(),
              lm_head_lora_key.empty() ? "" : ", lm-head-lora on");
     } catch (const std::exception &e) {
         slog(LogLevel::Warning, "startup: summary incomplete: %s", e.what());
@@ -1160,6 +1150,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.request_read_timeout_s = (int)settings.integer("request-read-timeout-s");
     cfg.model_id = settings.setting("model-id").source == "default" ? "mistral-5-nano" : settings.text("model-id");
     cfg.model_aliases = settings.text("model-aliases");
+    cfg.uncensor_model_id = cfg.model_id + "-ablit";
     cfg.api_key = settings.text("api-key");
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
@@ -1244,10 +1235,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
     const bool is_filtered = !vocab_filter::is_all(filter_spec);
 
-    const bool use_uncensor = settings.on("uncensor");
     std::string uncensor_spec_path;
-    const std::optional<AblitSpec> ablit_spec =
-        load_startup_ablit_spec(settings, "mistral5-nano-uncensor", uncensor_spec_path);
+    const AblitSpec ablit_spec = load_startup_ablit_spec(settings, "mistral5-nano-uncensor", uncensor_spec_path);
 
     // Fail fast BEFORE loading ~51 GiB weights / allocating KV if any enabled disk cache is missing/unwritable.
     if (use_prompt_cache && !prompt_cache_ram_only) PromptCache::probe_dir_writable(cache_dir);
@@ -1281,11 +1270,12 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
     backend.set_precision(attn_prec);
     backend.set_draft_vocab_filter(filter_spec.canonical);
-    if (ablit_spec) {
-        backend.set_ablit(*ablit_spec);
-        slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
-             (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
-    }
+    backend.set_ablit(ablit_spec);
+    backend.set_ablit_per_request(true);
+    backend.set_ablit_enabled(false);
+    slog(LogLevel::Debug, "startup: uncensor per-request (%s -> %s, hidden=%lld, layers=%zu)",
+         cfg.uncensor_model_id.c_str(), uncensor_spec_path.c_str(),
+         (long long)ablit_spec.hidden, ablit_spec.attn_w.size());
     slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s, %s pool tokens, max %s/slot, %lld slots)",
          kv_q8 ? "q8" : "bf16",
          fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
@@ -1394,7 +1384,6 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         (model.has_lm_head_2s() ? "+lm2s_r1024_m3072" : "") +
         (kv_q8 ? "+kvq8" : "") +
-        (use_uncensor ? "+uncensor" : "") +
         "+mistral5_solo16_batch16";
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
@@ -1473,11 +1462,11 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     slog(LogLevel::Info, "startup: model %s: mistral5 (%s), %lld blocks, layout %s, %.1f GiB loaded in %.1f s (%s)",
          cfg.model_id.c_str(), pack.c_str(), (long long)model.dims().n_blocks, layout.c_str(),
          (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
-    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s, vision %s%s",
+    slog(LogLevel::Info, "startup: features: mtp %s, draft-2s %s, lm-2s %s, suffix-draft %s, thinking %s, vision %s, ablit %s",
          (use_mtp && model.has_mtp()) ? "on" : "off", model.has_draft_head_2s() ? "on" : "off",
          model.has_lm_head_2s() ? "on" : "off", eng_opts.suffix_draft ? "on" : "off",
          cfg.thinking_default ? "on" : "off", model.has_vision() ? "on" : "off",
-         ablit_spec ? ", uncensor on" : "");
+         cfg.uncensor_model_id.c_str());
     slog(LogLevel::Info, "startup: serving %s on %s:%d", cfg.model_id.c_str(), cfg.host.c_str(), port);
     server.serve();
     g_server = nullptr;

@@ -32,6 +32,7 @@ struct ServerConfig {
     int port = 5300;
     std::string model_id = "qwen3.8-flash-next";
     std::string model_aliases;
+    std::string uncensor_model_id;
     std::string api_key;
     SamplingParams defaults;  // server config sampling defaults
     // Thinking for requests that don't say (no enable_thinking in any spelling, no reasoning_effort, no budget): false

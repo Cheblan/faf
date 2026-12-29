@@ -292,6 +292,9 @@ public:
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits = 1, int seq = 0);
     void set_ablit(const AblitSpec &spec);
     void clear_ablit();
+    void set_ablit_enabled(bool enabled) { ablit_enabled_ = enabled && ablit_.has_value(); }
+    bool has_ablit() const { return ablit_.has_value(); }
+    bool ablit_active() const { return ablit_enabled_ && ablit_.has_value(); }
     void set_precision(kernels::AttnPrecision attn);
     kernels::AttnPrecision attention_precision() const { return attn_precision_; }
 
@@ -489,6 +492,7 @@ private:
         DeviceBuffer<float> r;
     };
     std::optional<AblitState> ablit_;
+    bool ablit_enabled_ = false;
     MoeLatHook moe_lat_hook_;
     int64_t cur_block_idx_ = -1;
     PrefillProfiler prof_;

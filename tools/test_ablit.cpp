@@ -1,6 +1,9 @@
 #include "kernels/ablit.hpp"
 #include "runtime/device_buffer.hpp"
 #include "serve/qwen4exp_backend.hpp"
+#include "serve/seq_backend.hpp"
+#include <atomic>
+#include <thread>
 
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
@@ -106,8 +109,85 @@ void test_load_preset() {
 
 }  // namespace
 
+
+struct MockAblitBackend : public faf::LmBackend {
+    int n_ = 2;
+    bool ablit_on_ = false;
+    std::atomic<int> batches_run_{0};
+    std::atomic<int> mixed_violations_{0};
+    std::vector<bool> expected_per_seq_{false, true};
+
+    int64_t capacity() const override { return 1024; }
+    int64_t max_chunk() const override { return 64; }
+    int64_t logits_row() const override { return 4; }
+    int64_t pos() const override { return 0; }
+    int64_t pos(int) const override { return 0; }
+    void reset() override {}
+    void reset(int) override {}
+    int n_seqs() const override { return n_; }
+    bool has_ablit() const override { return true; }
+    bool ablit_enabled() const override { return ablit_on_; }
+    void set_ablit_enabled(bool enabled) override { ablit_on_ = enabled; }
+    std::vector<float> forward(const std::vector<int32_t> &, bool) override { return {1, 0, 0, 0}; }
+    std::vector<faf::LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool, int64_t) override {
+        ++batches_run_;
+        for (const auto &r : runs) {
+            if (ablit_on_ != expected_per_seq_[(size_t)r.seq]) ++mixed_violations_;
+        }
+        std::vector<faf::LogitRows> out;
+        for (const auto &r : runs) {
+            std::vector<float> vals((size_t)r.ids.size() * 4, 0.0f);
+            out.push_back(faf::LogitRows::from_full(std::move(vals), 4));
+        }
+        return out;
+    }
+    void keep_verify(int, int64_t, int32_t) override {}
+    void drop_verify(int) override {}
+    void keep_verify_batch(const std::vector<VerifyResolve> &) override {}
+    void save_snapshot(int) override {}
+    int64_t snapshot_pos(int) const override { return -1; }
+    bool can_restore_snapshot(int) const override { return false; }
+    void restore_snapshot(int) override {}
+    void export_snapshot(int, faf::HostBuffer &, int64_t = 0) override {}
+    uint64_t snapshot_bytes(int, int64_t = 0) const override { return 0; }
+    void import_state(const faf::HostBuffer &, int64_t, int64_t = 0) override {}
+    std::string state_fingerprint() const override { return "mock-ablit"; }
+    std::string describe() const override { return "mock-ablit"; }
+};
+
+void test_arbiter_per_request_ablit() {
+    MockAblitBackend be;
+    faf::GpuArbiter arb(be);
+    faf::SeqBackend s0(arb, 0);
+    faf::SeqBackend s1(arb, 1);
+    s0.set_ablit_enabled(false);
+    s1.set_ablit_enabled(true);
+    FAF_CHECK(!s0.ablit_enabled() && s1.ablit_enabled(), "per-seq ablit flags mismatch");
+
+    std::thread t0([&] {
+        s0.set_decoding(true);
+        (void)s0.forward_verify_rows({1, 2}, 2, false, 0, nullptr);
+        s0.keep_verify();
+        s0.set_decoding(false);
+    });
+    std::thread t1([&] {
+        s1.set_decoding(true);
+        (void)s1.forward_verify_rows({3, 4}, 2, false, 0, nullptr);
+        s1.keep_verify();
+        s1.set_decoding(false);
+    });
+    t0.join();
+    t1.join();
+
+    FAF_CHECK(be.batches_run_.load() == 2, "expected stock and ablit seqs to partition into 2 batches, got ",
+              be.batches_run_.load());
+    FAF_CHECK(be.mixed_violations_.load() == 0, "mixed-batch ablit state violation");
+    std::printf("arbiter per-request ablit partition PASS (batches=%d, violations=0)\n", be.batches_run_.load());
+}
+
 int main() {
     test_ablit_f32_and_bf16();
     test_load_preset();
+    test_arbiter_per_request_ablit();
     return 0;
 }

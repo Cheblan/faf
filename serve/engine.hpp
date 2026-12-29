@@ -190,6 +190,9 @@ public:
     // block's rows, pos3 the walk's triples for these rows) with the logits as forward_rows takes them. The
     // default refuses naming the missing tower - a text-only backend never runs one.
     virtual bool has_vision() const { return false; }
+    virtual bool has_ablit() const { return false; }
+    virtual bool ablit_enabled() const { return false; }
+    virtual void set_ablit_enabled(bool enabled) { (void)enabled; }
     virtual int64_t max_positions() const { return 0; }
     virtual LogitRows forward_image_prefill(const std::vector<int32_t> &ids, const PrefillImage &image,
                                             const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
@@ -468,6 +471,8 @@ struct GenerationRequest {
     // The stream resume / prompt-cache matching runs on: prompt with each image's pad run replaced by its
     // content-derived pseudo ids (serve/vision_request.cpp). Empty = text prompt (prompt is used as is).
     std::vector<int32_t> cache_key;
+    bool uncensor = false;
+    bool uncensor_cache_tag = false;
     int64_t max_tokens = 0;  // >= 1; prompt + max_tokens <= capacity (the API layer clamps)
     SamplingParams sampling;
     OutputParser::Config parser;  // parser.tools must outlive the request
@@ -988,7 +993,10 @@ private:
         bool wait_logged = false;   // under mu_: INF wait emitted for busy-slot continuation
         int64_t common = 0;         // tokens already matched in the assigned slot at dispatch
 
-        const std::vector<int32_t> &key() const { return req.image_pos3.empty() ? req.prompt : req.cache_key; }
+        std::vector<int32_t> tagged_key;  // populated once in submit() when req.uncensor_cache_tag is set
+        const std::vector<int32_t> &key() const {
+            return !tagged_key.empty() ? tagged_key : req.image_pos3.empty() ? req.prompt : req.cache_key;
+        }
     };
     // One conversation slot: its backend view (the backend itself with one slot, else a SeqBackend), the tokens its
     // state holds, its worker and the request it was given.
@@ -1071,8 +1079,8 @@ private:
     // Writes the finished request's tokens and MTP steps to options_.capture_dir (serve/capture.hpp); logs, never
     // throws.
     void capture(Slot &sl, const GenerationRequest &req, const std::vector<CaptureStep> &steps, const std::string &reason);
-    void report_resume_loss(const std::vector<int32_t> &prompt, int64_t start, int64_t live_common, int64_t live_n,
-                            int64_t id);
+    void report_resume_loss(const std::vector<int32_t> &raw_prompt, const std::vector<int32_t> &cache_key,
+                            int64_t start, int64_t live_common, int64_t live_n, int64_t id);
     bool save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, PromptCache::Kind kind, const char *what,
                     bool one_shot, int64_t req_id);
 

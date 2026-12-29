@@ -109,6 +109,8 @@ public:
     static constexpr int64_t kDefaultPrefillYieldBatches = 2;
     static constexpr int kPrefillMaxPasses = 4;  // how often in a row other prefills may run past a waiting one
     void set_prefill_yield_batches(int64_t n);
+    void set_ablit_enabled(int seq, bool enabled);
+    bool ablit_enabled(int seq) const;
     // The hold: a slot between two prefill chunks is on the host, not in the queue. Prefills with more rows than it
     // leave it the GPU for kPrefillHoldSeconds after its chunk. A plain call of its own in between (the engine's
     // snapshot saves, a prompt's short tail) does not use that up: what was left when the slot queued it is given back
@@ -131,6 +133,7 @@ private:
         int64_t n_valid = 0;
         double since = 0;
         bool batchable = true;  // LmBackend::batchable(seq) when the verify arrived: false runs alone
+        bool ablit = false;     // per-seq uncensor state; mixed batches never share one forward
         bool done = false;
         LogitRows rows;
         std::exception_ptr error;
@@ -186,6 +189,7 @@ private:
     bool mixed_ar_pair_ = false;
     bool failed_ = false;             // a failure since: every seq resets before its next call
     std::vector<uint64_t> epoch_;     // per seq: the failure count at its last reset
+    std::vector<bool> seq_ablit_;     // per seq: desired runtime uncensor flag
     uint64_t failures_ = 0;
     Stats stats_;
     double last_batch_seconds_ = 0;  // the last batched verify's forward time
@@ -265,6 +269,9 @@ public:
     LogitRows forward_verify_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
                                   const LogitMasks *masks = nullptr) override;
     bool has_vision() const override { return be().has_vision(); }
+    bool has_ablit() const override { return be().has_ablit(); }
+    bool ablit_enabled() const override { return arb_.ablit_enabled(seq_); }
+    void set_ablit_enabled(bool enabled) override { arb_.set_ablit_enabled(seq_, enabled); }
     int64_t max_positions() const override { return be().max_positions(); }
     LogitRows forward_image_prefill(const std::vector<int32_t> &ids, const PrefillImage &image,
                                     const std::vector<int64_t> &pos3, int64_t n_logits, bool cands, int64_t n_valid,

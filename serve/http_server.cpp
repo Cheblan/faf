@@ -841,7 +841,11 @@ void HttpServer::routes() {
         std::vector<std::shared_ptr<QueueSink>> sinks((size_t)cr.n);
         for (int ci = 0; ci < cr.n; ++ci) sinks[(size_t)ci] = std::make_shared<QueueSink>();
         const bool thinking_on = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
-        const ResponseMeta meta{random_id("chatcmpl-"), cfg_.model_id, unix_now(),
+        const bool req_uncensor = !cfg_.uncensor_model_id.empty() && cr.model == cfg_.uncensor_model_id;
+        gen.uncensor = req_uncensor;
+        gen.uncensor_cache_tag = req_uncensor;
+        const std::string reply_model = req_uncensor ? cfg_.uncensor_model_id : cfg_.model_id;
+        const ResponseMeta meta{random_id("chatcmpl-"), reply_model, unix_now(),
                                 thinking_skipped ? "skipped" : thinking_on ? "on" : "off",
                                 fingerprint_of(engine_.backend().state_fingerprint())};
         try {
@@ -1022,6 +1026,10 @@ void HttpServer::routes() {
             return send_anthropic_error(res, 500, e.what());
         }
         fill_chat_generation(req, id, p);
+        const bool msg_uncensor = !cfg_.uncensor_model_id.empty() && p.cr.model == cfg_.uncensor_model_id;
+        p.gen.uncensor = msg_uncensor;
+        p.gen.uncensor_cache_tag = msg_uncensor;
+        const std::string msg_reply_model = msg_uncensor ? cfg_.uncensor_model_id : p.cr.model;
         p.gen.sampling.seed = p.cr.seeded ? p.cr.sampling.seed : std::random_device{}();  // as the chat route's choice 0
         const auto prompt_tokens = (int64_t)p.gen.prompt.size();
         auto sink = std::make_shared<QueueSink>();
@@ -1042,13 +1050,13 @@ void HttpServer::routes() {
                 const int st = engine_error_status(r);
                 return send_anthropic_error(res, st, r.error, /*permanent=*/st != 503);
             }
-            res.set_content(anthropic_message_body(msg_id, p.cr.model, reasoning, content, calls, r, p.clamped),
+            res.set_content(anthropic_message_body(msg_id, msg_reply_model, reasoning, content, calls, r, p.clamped),
                             "application/json");
             return;
         }
 
         res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [sink, msg_id, model = p.cr.model, prompt_tokens,
+        res.set_chunked_content_provider("text/event-stream", [sink, msg_id, model = msg_reply_model, prompt_tokens,
                                                                clamped = p.clamped, keepalive = cfg_.keepalive_s](
                                                                   size_t, httplib::DataSink &out) {
             const auto send = [&](const std::string &frames) {
@@ -1130,6 +1138,10 @@ void HttpServer::routes() {
         }
         ResponsesRequest &rr = p.rr;
         GenerationRequest &gen = p.gen;
+        const bool resp_uncensor = !cfg_.uncensor_model_id.empty() && rr.model == cfg_.uncensor_model_id;
+        gen.uncensor = resp_uncensor;
+        gen.uncensor_cache_tag = resp_uncensor;
+        const std::string reply_model = resp_uncensor ? cfg_.uncensor_model_id : cfg_.model_id;
         std::vector<StoredImage> &session_images = p.session_images;
         std::vector<int32_t> &prompt_ids = p.prompt_ids;
         auto tools = p.tools;
@@ -1138,7 +1150,7 @@ void HttpServer::routes() {
             GenerationResult empty_res;
             empty_res.finish_reason = "stop";
             json::Value output_items = json::Value::array();
-            std::string body_str = response_non_stream_body(resp_id, cfg_.model_id, created_at, output_items, empty_res, false);
+            std::string body_str = response_non_stream_body(resp_id, reply_model, created_at, output_items, empty_res, false);
             response_store_.put({
                 resp_id,
                 {},
@@ -1157,8 +1169,8 @@ void HttpServer::routes() {
             res.set_header("Content-Type", "text/event-stream");
             res.set_header("Cache-Control", "no-cache");
             res.set_chunked_content_provider("text/event-stream",
-                                             [this, resp_id, created_at, empty_res](size_t, httplib::DataSink &out) {
-                ResponsesStreamEmitter emitter(resp_id, cfg_.model_id, created_at,
+                                             [resp_id, reply_model, created_at, empty_res](size_t, httplib::DataSink &out) {
+                ResponsesStreamEmitter emitter(resp_id, reply_model, created_at,
                                                [&](const std::string &ev_name, const std::string &json_data) {
                     const std::string frame = "event: " + ev_name + "\ndata: " + json_data + "\n\n";
                     return out.write(frame.data(), frame.size());
@@ -1224,7 +1236,7 @@ void HttpServer::routes() {
 
             save_responses_entry(resp_id, created_at, rr, prompt_ids, session_images, r.tokens, r, output_items,
                                  r.finish_reason == "length", /*resolve_prev=*/false);
-            res.set_content(response_non_stream_body(resp_id, cfg_.model_id, created_at, output_items, r,
+            res.set_content(response_non_stream_body(resp_id, reply_model, created_at, output_items, r,
                                                      r.finish_reason == "length"),
                             "application/json");
             return;
@@ -1234,9 +1246,9 @@ void HttpServer::routes() {
         res.set_header("Content-Type", "text/event-stream");
         res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider("text/event-stream",
-                                         [this, sink, resp_id, created_at, rr, tools, session_images,
+                                         [this, sink, resp_id, reply_model, created_at, rr, tools, session_images,
                                           prompt_ids](size_t, httplib::DataSink &out) {
-            ResponsesStreamEmitter emitter(resp_id, cfg_.model_id, created_at,
+            ResponsesStreamEmitter emitter(resp_id, reply_model, created_at,
                                            [&](const std::string &ev_name, const std::string &json_data) {
                 const std::string frame = "event: " + ev_name + "\ndata: " + json_data + "\n\n";
                 if (!out.write(frame.data(), frame.size())) {
@@ -1703,7 +1715,11 @@ void HttpServer::routes() {
         const size_t total_jobs = encoded_prompts.size() * (size_t)k_per;
         std::vector<std::shared_ptr<QueueSink>> sinks(total_jobs);
         for (size_t ji = 0; ji < total_jobs; ++ji) sinks[ji] = std::make_shared<QueueSink>();
-        const ResponseMeta meta{random_id("cmpl-"), cfg_.model_id, unix_now(), "",
+        const bool req_uncensor = !cfg_.uncensor_model_id.empty() && cr.model == cfg_.uncensor_model_id;
+        base_gen.uncensor = req_uncensor;
+        base_gen.uncensor_cache_tag = req_uncensor;
+        const std::string reply_model = req_uncensor ? cfg_.uncensor_model_id : cfg_.model_id;
+        const ResponseMeta meta{random_id("cmpl-"), reply_model, unix_now(), "",
                                 fingerprint_of(engine_.backend().state_fingerprint())};
         try {
             for (size_t pi = 0; pi < encoded_prompts.size(); ++pi) {
@@ -1911,6 +1927,9 @@ void HttpServer::routes() {
             data.push(std::move(m));
         };
         add_model(cfg_.model_id);
+        if (!cfg_.uncensor_model_id.empty() && cfg_.uncensor_model_id != cfg_.model_id) {
+            add_model(cfg_.uncensor_model_id);
+        }
         if (!cfg_.model_aliases.empty()) {
             std::stringstream ss(cfg_.model_aliases);
             std::string item;
@@ -1919,7 +1938,7 @@ void HttpServer::routes() {
                 size_t end = item.find_last_not_of(" \t\r\n");
                 if (start != std::string::npos && end != std::string::npos) {
                     std::string alias = item.substr(start, end - start + 1);
-                    if (!alias.empty() && alias != cfg_.model_id) {
+                    if (!alias.empty() && alias != cfg_.model_id && alias != cfg_.uncensor_model_id) {
                         add_model(alias);
                     }
                 }
