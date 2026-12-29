@@ -410,6 +410,10 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
         FAF_HIP_CHECK(hipEventCreateWithFlags(&routed_start_ev_, hipEventDisableTiming), "Mistral5Session routed_start");
         FAF_HIP_CHECK(hipEventCreateWithFlags(&routed_done_ev_, hipEventDisableTiming), "Mistral5Session routed_done");
     }
+    const char *dec_fork_env = std::getenv("FAF_M5_DECODE_FORK");  // = 0 falls back to single-stream LaunchLanes
+    if (dec_fork_env != nullptr && std::strcmp(dec_fork_env, "0") == 0) {
+        slog(LogLevel::Info, "startup: [mistral5] decode RoutedFork disabled (FAF_M5_DECODE_FORK=0)");
+    }
 
     const auto &dm = model_.dims();
     scores_batch_ = std::min<int64_t>(max_chunk_, 64);
@@ -1562,16 +1566,24 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const Act act = model_.act();
     const Mistral5BlockInfo &bi = dm.blocks[static_cast<size_t>(b_idx)];
     const Mistral5Model::Block &b = model_.block(b_idx);
-    // Overlap independent launches of a decode or verify forward (kernels/launch_lanes.hpp), or run routed experts on
-    // routed_stream_ beside the GDP mixer in prefill (RoutedFork). The routed experts read only s_in_buf_, which the
-    // first launch below writes. The HT4 shared expert keeps to ht4_sc_ on decode (T <= 16) and reuses moe_h_ on prefill
-    // (T > 32), so RoutedFork joins before run_moe_ffn while LaunchLanes joins after.
+    // Overlap independent launches of a decode or verify forward: by default fork routed experts onto the real
+    // non-blocking routed_stream_ (RoutedFork) while stream_ runs the GDP mixer (FAF_M5_DECODE_FORK=0 falls back to
+    // single-stream LaunchLanes). The routed experts read only s_in_buf_, which the first launch below writes. The HT4
+    // shared expert keeps to ht4_sc_ on decode (T <= 16) and reuses moe_h_ on prefill (T > 32), so prefill RoutedFork
+    // joins before run_moe_ffn while decode RoutedFork / LaunchLanes join after it (before routed_out_ is read).
     const bool shared_rot = bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
                             b.shared_w1.bits == 10 && b.shared_w2.bits == 10;
     RoutedFork routed(*this);
     // A prefill chunk keeps one launch after another, whatever its size.
     const bool decode = (save_verify || T == 1) && T <= kMaxOverlapRows;
-    LaunchLanes lanes(stream_, overlap_launches_ && decode && !VerifyProfiler::instance().active);
+    static const bool m5_decode_fork = [] {
+        const char *e = std::getenv("FAF_M5_DECODE_FORK");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    const bool use_decode_fork =
+        m5_decode_fork && routed_stream_ != nullptr && decode && shared_rot && bi.mixer == 'M' &&
+        b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active;
+    LaunchLanes lanes(stream_, overlap_launches_ && decode && !use_decode_fork && !VerifyProfiler::instance().active);
     const bool routed_beside = LaunchLanes::current() == &lanes && shared_rot;
     if (routed_beside) lanes.fork([&](int step) { return moe_routed_step(b, s_in_buf_.get(), T, step); });
 
@@ -1633,8 +1645,9 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         }
         // With HT4 projections the mixer only uses the scratch of ht4_sc_, the routed experts x_packed_ and expand_ws_.
         // in_proj stays in front of the fork: it keeps all matrix units busy and its weight strips fill the MALL.
-        if (routed_stream_ != nullptr && T > 32 && runs.size() == 1 && !save_verify && shared_rot &&
-            b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active) {
+        if (routed_stream_ != nullptr &&
+            ((T > 32 && runs.size() == 1 && !save_verify) || use_decode_fork) &&
+            shared_rot && b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active) {
             routed.fork(b, T);
         }
 
@@ -2016,10 +2029,11 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                                           dm.d, dm.norm_eps, act, stream_);
             }
             const bool routed_done = routed.open();
-            if (routed_done) routed.join();  // at T > 32 the shared expert reuses moe_h_
+            if (routed_done && T > 32) routed.join();  // at T > 32 the shared expert reuses moe_h_
             run_moe_ffn(b, s_in_buf_.get(), nullptr, ffn_out_.get(), T, /*shared_from_rot=*/true,
                         routed_beside || routed_done);
             if (routed_beside) lanes.join();  // at T <= 16 routed_out_ is read next
+            if (routed_done && T <= 32) routed.join();  // decode RoutedFork: join before reading routed_out_
             if (T <= 32) {
                 fwht128_out_wide_residual_write(streams_.get(), ht4_sc_.y_f32, b.shared_w2.ht4.sv, routed_out_.get(),
                                                 b.ffn_write_logit, b.ffn_ret_logit, dm.max_forget, T, dm.num_res,
