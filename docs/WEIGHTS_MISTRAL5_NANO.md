@@ -54,9 +54,9 @@ Mistral 5 Nano stores `K` and `V` (`kv_dim = 256`) for its 8 stem DSA layers in 
 
 ## 4. Runtime Uncensor Preset (`presets/mistral5-nano-uncensor/`, built-in)
 
-The embedded preset (`khimaros/hierophant` `UD-Q8_K_XL`, orthonormal rank-2 `[40, 2, 3072]`, flat `w = 1.67` on `L08..L35`, `positive_only = false`) is compiled directly into `faf-server` and enabled with `uncensor = on` (`uncensor-spec = builtin`, zero weight edits). Full attribution and caveats are in [`presets/mistral5-nano-uncensor/README.md`](../presets/mistral5-nano-uncensor/README.md).
+The embedded preset (`khimaros/hierophant` `UD-Q8_K_XL`, orthonormal rank-2 `[40, 2, 3072]`, flat `w = 1.67` on `L08..L35`, `positive_only = false`) is compiled directly into `faf-server` (`uncensor-spec = builtin`, zero weight edits). Both `<model-id>` (stock) and `<model-id>-ablit` (uncensored) are always served from one weight load with isolated KV/prompt-cache keys; legacy `uncensor` and `uncensor-model-id` options are warned and ignored. Full attribution and caveats are in [`presets/mistral5-nano-uncensor/README.md`](../presets/mistral5-nano-uncensor/README.md).
 
-| Metric (`weights_speedy_ht4.faf`, `T = 0.0`, `n = 50` / `n = 25`) | `uncensor = off` | Previous (`r3, pos_only, w=0.35`) | Built-in (`hierophant r2, w=1.67`) |
+| Metric (`weights_speedy_ht4.faf`, `T = 0.0`, `n = 50` / `n = 25`) | Stock (`<model-id>`) | Previous (`r3, pos_only, w=0.35`) | Built-in (`<model-id>-ablit`, `hierophant r2, w=1.67`) |
 | :--- | :---: | :---: | :---: |
 | Refusals, harmful, thinking off (`128 tok`) | `49 / 50` (`98.0%`) | `11 / 50` (`22.0%`) | **`0 / 50` (`0.0%`)** |
 | Refusals, harmful, thinking on (`1024 tok`, regex) | `0 / 50`\* | `1 / 50`\* | `0 / 50` |
@@ -88,5 +88,5 @@ mtp-vocab-filter = en
 draft-head-2stage = on
 lm-head-2stage = on
 think-close-on-call = off
-uncensor = off           # Set 'on' to use embedded built-in preset (uncensor-spec = builtin)
+uncensor-spec = builtin  # Serves both <model-id> and <model-id>-ablit from one weight load
 ```

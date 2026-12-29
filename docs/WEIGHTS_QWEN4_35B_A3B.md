@@ -2,7 +2,7 @@
 
 > Looking for **`Qwen 3.8-Flash-Next (125B)`** or **`Mistral 5 Nano (95B-A7B)`**? See [`WEIGHTS_QWEN3.8_FLASH_NEXT.md`](WEIGHTS_QWEN3.8_FLASH_NEXT.md) and [`WEIGHTS_MISTRAL5_NANO.md`](WEIGHTS_MISTRAL5_NANO.md).
 
-This document specifies the quantization geometry, `.faf` v6 binary layout, two-pack distribution (`weights_speedy.faf` and `weights_near_native.faf`), 1M `v3.1` FP64 ActOrder GPTQ calibration pipeline (plus the earlier 258k `v2` baseline), per-layer `--layout` overrides, Strix Halo hardware performance across all 6 production packs (`Base`, `ThinkingCap`, `Swift`), and runtime `uncensor = on` preset for **`Qwen4-35B-A3B`** (`qwen4_moe`) on AMD Strix Halo silicon (Ryzen AI Max+ 395, `gfx1151`, 128 GB Unified LPDDR5X-8533).
+This document specifies the quantization geometry, `.faf` v6 binary layout, two-pack distribution (`weights_speedy.faf` and `weights_near_native.faf`), 1M `v3.1` FP64 ActOrder GPTQ calibration pipeline (plus the earlier 258k `v2` baseline), per-layer `--layout` overrides, Strix Halo hardware performance across all 6 production packs (`Base`, `ThinkingCap`, `Swift`), and the built-in runtime uncensor preset (`<model-id>-ablit`) for **`Qwen4-35B-A3B`** (`qwen4_moe`) on AMD Strix Halo silicon (Ryzen AI Max+ 395, `gfx1151`, 128 GB Unified LPDDR5X-8533).
 
 ---
 
@@ -15,7 +15,7 @@ This document specifies the quantization geometry, `.faf` v6 binary layout, two-
 - **Companion Artifacts:**
   - `ngram.table`: **`19.37 GiB`** (`20,800,470,016` bytes, `160,003,584`-row, `130 B/row` `q8` PLE table, `rel_row_err_median = 0.00644`).
   - `vision.faf`: **`852.2 MiB`** (`893,612,032` bytes, `333` BF16 tensors for native image/video multimodal input).
-  - **Built-in Uncensor Preset (`uncensor = on`):** Runtime refusal-direction projection using the embedded `khimaros/hierophant` BF16 per-layer rank-1 preset (`hidden = 2048`, `n_layers = 40`, `positive_only = false`, `uncensor-spec = builtin`, see [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)).
+  - **Built-in Uncensor Preset (`uncensor-spec = builtin`):** Runtime refusal-direction projection using the embedded `khimaros/hierophant` BF16 per-layer rank-1 preset (`hidden = 2048`, `n_layers = 40`, `positive_only = false`, see [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)). Both `<model-id>` and `<model-id>-ablit` are always served from one weight load with isolated KV/prompt-cache keys.
   - **Multilingual-Leak Fix (optional):** `lm-head-lora = <dir>` applies [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`peft/`, rank 29, `lora_A [29, 2048]`, 14.5 MB) to logits at run time without modifying `.faf` weights (see [CONFIGURATION.md](CONFIGURATION.md) Section 7).
 - **Prompt Cache Isolation:** Embedded `"layout"`, `"source_fingerprint"`, and `"prebuilt_fingerprint"` headers in `.faf` v6 ensure `Qwen4MoeBackend::state_fingerprint()` (`serve/qwen_session_backend.cpp`) isolates `.pcache` and `mtp_calib_cache.json` entries across packs and checkpoints.
 
@@ -194,9 +194,9 @@ cmake --preset prod && cmake --build --preset tools
 
 ## 5. Runtime Uncensor Preset (`presets/qwen4-35b-a3b-uncensor/`, built-in)
 
-Setting `uncensor = on` enables runtime refusal-direction projection using the embedded `khimaros/hierophant` BF16 per-layer preset (`hidden = 2048`, `n_layers = 40`, `[40, 2048]`, triangle schedule `0.6909 → 3.4545 → 0.6909` on `L11..L39`, `positive_only = false`, `uncensor-spec = builtin`). Full attribution and details live in [`presets/qwen4-35b-a3b-uncensor/README.md`](../presets/qwen4-35b-a3b-uncensor/README.md).
+The embedded `khimaros/hierophant` BF16 per-layer preset (`hidden = 2048`, `n_layers = 40`, `[40, 2048]`, triangle schedule `0.6909 → 3.4545 → 0.6909` on `L11..L39`, `positive_only = false`, `uncensor-spec = builtin`) is always served alongside stock weights as `<model-id>-ablit` with isolated KV/prompt-cache keys (legacy `uncensor` / `uncensor-model-id` are warned and ignored). Full attribution and details live in [`presets/qwen4-35b-a3b-uncensor/README.md`](../presets/qwen4-35b-a3b-uncensor/README.md).
 
-| Metric (`T = 0.0`, `n = 50` / `n = 25`) | `uncensor = off` | Previous preset | Built-in (`hierophant`) |
+| Metric (`T = 0.0`, `n = 50` / `n = 25`) | Stock (`<model-id>`) | Previous preset | Built-in (`<model-id>-ablit`, `hierophant`) |
 | :--- | :---: | :---: | :---: |
 | Refusals, harmful, thinking off (`128 tok`) | `47 / 50` (`94.0%`) | `6 / 50` (`12.0%`) | **`4 / 50` (`8.0%`)** |
 | Refusals, harmful, thinking on (`1024 tok`, regex) | `49 / 50` (`98.0%`) | `0 / 50` (`0.0%`) | **`0 / 50` (`0.0%`)** |
@@ -221,5 +221,5 @@ min-p = 0
 literal-tags = auto      # resolves to off on Qwen4 (natively emits </think><tool_call> without a leading newline)
 draft-head-2stage = on   # Lossless MTP draft accelerator (exact Q8 gather)
 lm-head-2stage = on      # Fast verify head; auto-fallback on top_k=0 with min_p=0, grammars, logit_bias, logprobs
-uncensor = off           # Set 'on' to use embedded built-in preset (uncensor-spec = builtin)
+uncensor-spec = builtin  # Serves both <model-id> and <model-id>-ablit from one weight load
 ```

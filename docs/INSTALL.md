@@ -99,23 +99,19 @@ bash install.sh --download-only --model thinkingcap-qwen4-35b-a3b --models-dir /
 This checks existing files and downloads missing data without fetching packages or changing services, permissions or the active profile. For a new model on an engine-only host, the download account may lack write access. In that case, run the full installer with the **installed release** pinned by `--version`, the same directory and Web UI choice, and the new model. You can also [copy the files manually](#manual-downloads).
 
 - **Web UI 2.3.0 or engine only.** For Web UI 2.3.0, run `sudo systemctl start faf-server faf-webui` so the supervisor creates `/run/faf` before the panel starts. Select the matching profile under **Models** and click **Start**. For a headless server, use the steps below.
-- **Newer Web UI with downloads.** Run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). You can download files before starting the supervisor. Select **Choose a model** in the setup wizard or **Models → Download weights**. **Resume** continues a partial transfer from either the installer or the panel. **Verify files** checks a complete bundle against the pinned SHA-256 digests without modifying it. With the [supervisor running](#first-request), **Start** appears after verification when the engine is stopped and exactly one matching profile is ready.
+- **Newer Web UI with downloads.** Run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). You can download files before starting the supervisor. Select **Choose a model** in the setup wizard or **Models → Download weights**. **Resume** continues a partial `.part` transfer started from the installer, `faf` CLI/TUI, or the panel. **Verify files** checks a complete bundle read-only against live Hugging Face digests (LFS SHA-256 / git blob SHA-1) without modifying it. With the [supervisor running](#first-request), **Start** appears after verification when the engine is stopped and exactly one matching profile is ready.
 
 <details>
 <summary>Switch profiles without the Web UI</summary>
 
-This example selects Qwen4 on an installer-managed host. To switch to another installed model, change `profile` to its [installer ID](#installer-options). Save any custom edits to the active copy first. Restarting the supervisor interrupts active requests.
+Use the bundled `faf` CLI (or run `faf` with no arguments for the interactive TUI):
 
 ```bash
-sudo -u faf-webui -g faf sh -eu -c '
-  cd /var/lib/faf/profiles
-  profile=thinkingcap-qwen4-35b-a3b
-  umask 027
-  cp "$profile.conf" .active.conf
-  echo "$profile" > .active
-'
-sudo systemctl restart faf-server
+faf profiles list
+faf profiles use thinkingcap-qwen4-35b-a3b.conf
 ```
+
+`faf profiles use` validates the config with `cfgcheck`, atomically updates `.active.conf` and `.active`, and restarts the engine if it is currently running (pass `--no-restart` to skip restarting).
 
 </details>
 
@@ -209,7 +205,7 @@ sudo usermod -aG faf "$USER" && newgrp faf
 
 ## Manual downloads
 
-For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The revisions match the installer's checksums.
+For a source build, container or offline transfer, you can use `faf models pull` (see [CLI & TUI](#cli--tui-faf)) or the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The installer and Web UI resolve revisions and digests live from the Hugging Face API.
 
 For Qwen4, check the `weights` line in your saved profile or the package template. Release `2.3.0` uses legacy `weights.faf`. The `.faf` v6 / `v3.1` engine on `main` uses `weights_speedy.faf` (`24.24 GiB`) by default and supports `weights_near_native.faf` (`36.05 GiB`, Q8). Choose **one** matching command below. The installer and newer Web UI follow the saved Qwen4 profile across upgrades. Keep each file under its original name.
 

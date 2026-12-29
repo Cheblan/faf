@@ -38,10 +38,18 @@ the supervisor supports it. Missing or inaccessible files leave the current sess
 
 Each [bundle](internal/models/models.json) resolves Hugging Face metadata dynamically, including the
 tokenizer, vision tower and any n-gram table. Qwen also needs `config.json` and
-`preprocessor_config.json` next to the tokenizer for vision. The server downloads one bundle at
-a time, checks free space and verifies each file before making it visible. Existing files are
-never replaced. Move a conflicting file aside before retrying. The target filesystem must
-support hard links.
+`preprocessor_config.json` next to the tokenizer for vision. The downloader runs one bundle at
+a time (with 4-stream parallel `Range` transfers for large files and automatic retry), checks
+free space and verifies each file before making it visible. Partial `.part` files are shared
+with `faf` CLI/TUI and `install.sh`, so a transfer started in one can be resumed in another.
+Existing files are never replaced. Move a conflicting file aside before retrying. The target
+filesystem must support hard links.
+
+Deleting a profile in **Models** lets you remove **Profile only**, **Weights only**, or
+**Profile + weights**. Unlinked model folders and interrupted `.part` downloads appear under
+**Unlinked & partial model folders** (`/api/models/disk`) and can be deleted directly from the
+panel. Deletions are strictly confined to `--models-dir` and refuse active downloads, symlinks,
+`prompt-cache`, and weights used by a running profile.
 
 At startup the Web UI checks the saved `qwen4-35b-a3b` profile, then the seed if the profile
 is absent. In the stock Qwen4 folder, `weights.faf` selects Classic (2.3.0) and
@@ -161,7 +169,7 @@ systemctl --user enable --now faf-webui.service
 
 The native packages and user unit start with `--host 0.0.0.0 --port 5380`. The panel has no
 password. Restrict access to trusted devices before starting it. A confirmed address in
-`.webui.json` in the profiles directory takes precedence over the startup flags.
+`state.json` (or legacy `.webui.json`) in the profiles directory takes precedence over the startup flags.
 
 1. Open **Settings → Web UI network**. The engine's API address belongs to its profile.
 2. Enter an IP address or `localhost` and a port from 1 to 65535. Choosing an interface fills in
