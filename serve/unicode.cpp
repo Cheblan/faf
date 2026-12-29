@@ -1,6 +1,7 @@
 #include "serve/unicode.hpp"
 
 #include "common/check.hpp"
+#include "serve/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -208,6 +209,16 @@ std::vector<uint32_t> nfc(const std::vector<uint32_t> &cps) {
 }
 
 std::string python_strip(std::string_view s) {
+    // With ASCII edges, the interior only needs validation. Keep the decoder's
+    // precise error offsets and Unicode whitespace rules on the fallback path.
+    std::string_view trimmed = s;
+    while (!trimmed.empty() && (unsigned char)trimmed.front() <= ' ' && python_isspace(trimmed.front()))
+        trimmed.remove_prefix(1);
+    while (!trimmed.empty() && (unsigned char)trimmed.back() <= ' ' && python_isspace(trimmed.back()))
+        trimmed.remove_suffix(1);
+    if (trimmed.empty() || ((unsigned char)trimmed.front() < 0x80 && (unsigned char)trimmed.back() < 0x80 &&
+                            json::valid_utf8(trimmed)))
+        return std::string(trimmed);
     const std::vector<uint32_t> cps = decode_utf8(s, "python_strip");
     size_t b = 0, e = cps.size();
     while (b < e && python_isspace(cps[b])) ++b;
@@ -217,5 +228,21 @@ std::string python_strip(std::string_view s) {
 
 bool is_lower_letter(uint32_t cp) { return range_lookup(kLowerRanges, cp) != 0; }
 bool is_upper_or_title_letter(uint32_t cp) { return range_lookup(kUpperRanges, cp) != 0; }
+
+// Flag decomposition, reordering and composition with a preceding starter, including algorithmic Hangul.
+constexpr std::array<uint64_t, 2048> kNfcCheck = [] {
+    std::array<uint64_t, 2048> bits{};
+    const auto mark = [&](uint32_t cp) {
+        if (cp < bits.size() * 64) bits[cp >> 6] |= uint64_t{1} << (cp & 63);
+    };
+    for (const auto &d : kDecomp) mark(d.cp);
+    for (const auto &r : kCccRanges)
+        for (uint32_t c = r.first; c <= r.last; ++c) mark(c);
+    for (const auto &p : kCompose) mark(p.second);
+    for (uint32_t c = kVBase; c < kTBase + kTCount; ++c) mark(c);
+    for (uint32_t c = kSBase; c < kSBase + kSCount; ++c) mark(c);
+    return bits;
+}();
+static_assert(kNfcCheck[0] == 0 && kNfcCheck[1] == 0);
 
 }  // namespace faf::unicode

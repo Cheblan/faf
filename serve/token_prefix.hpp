@@ -3,12 +3,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <vector>
+#include <span>
 
 namespace faf {
 
 // Skip equal 64-byte blocks, then locate the first differing token in the failing block or tail.
-inline int64_t common_token_prefix(const std::vector<int32_t> &a, const std::vector<int32_t> &b) {
+inline int64_t common_token_prefix(std::span<const int32_t> a, std::span<const int32_t> b) {
     constexpr size_t block = 16;
     const size_t n = std::min(a.size(), b.size());
     size_t i = 0;

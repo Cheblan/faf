@@ -56,6 +56,8 @@ int main(int argc, char **argv) {
         }
         const int32_t state = actual.next(actual.initial(), prefix);
         FAF_CHECK(masker.compute(actual, state) == expected, "mask mismatch after ", prefix);
+        FAF_CHECK(actual.state_count() == ref.state_count() && actual.transition_count() == ref.transition_count(),
+                  "mask explored a different set of grammar transitions after ", prefix);
         const auto cached = masker.mask(actual, state);
         FAF_CHECK(*cached == expected && cached == masker.mask(actual, state), "cache mismatch after ", prefix);
     };
@@ -69,6 +71,19 @@ int main(int argc, char **argv) {
     check(bounded, "\"abcdefghijkl");
     const auto choice = json_schema::compile(json::Value::parse(R"({"enum":["a","ab","abc","b"]})"), "test");
     check(choice, "\"a");
+
+    // Both grammars loop on every ASCII byte. Only one also loops on all UTF-8
+    // characters. Neither treats a quote or a backslash as a JSON delimiter.
+    for (uint8_t last : {127, 255}) {
+        using grammar::Element;
+        auto g = std::make_shared<grammar::Grammar>();
+        const int root = g->add_rule("bytes");
+        g->add_alternative(root, {});
+        g->add_alternative(root, {Element::byte_range(0, last), Element::reference(root)});
+        g->set_root(root);
+        g->validate();
+        check(g, "abc");
+    }
 
     // A verify batch spans reasoning, the content boundary, JSON and an accepting state. Compare every
     // mask bit with the single-token predicate, including end tokens and row padding.

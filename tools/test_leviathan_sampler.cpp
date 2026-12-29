@@ -693,7 +693,7 @@ int main() {
         }
         std::printf("%-28s ok\n", "penalties (full + clamp + win)");
     }
-    // 16. min_p filtering on top_k > 0, top_k == 0 (sample_all), and verify_leviathan.
+    // 16. min_p filtering on top_k > 0, top_k == 0, and verify_leviathan.
     {
         // Logits: id 1 = 10.0, id 2 = 0.0 -> exp(0 - 10) = 4.54e-5 < min_p 0.1 -> only id 1 survives.
         SamplingParams sp_k;
@@ -971,6 +971,72 @@ int main() {
         }
         std::printf("%-28s ok (kept %zu of %zu)\n", "min_p candidate rows", kept, given);
     }
+    // 16e. Ties cross block boundaries, the last (partial) block wins, and shortlist ids arrive in reverse.
+    {
+        constexpr int32_t n = 4099;
+        std::vector<float> x(n);
+        for (int32_t i = 0; i < n; ++i)
+            x[(size_t)i] = i % 11 == 0 ? -std::numeric_limits<float>::infinity() : (float)(i % 8);
+        x.back() = 8;
+        const auto full = LogitRows::from_full(x, n);
+        LogitRows sl;
+        sl.rows = 1, sl.row = n, sl.cands = n, sl.shortlist = true, sl.nan = {0};
+        sl.cand_id = ids_from(n, 0);
+        std::reverse(sl.cand_id.begin(), sl.cand_id.end());
+        sl.cand_v.assign(x.rbegin(), x.rend());
+        for (int k : {0, 1, 2, 20, 21, 40, 64, 65, 100, 1024}) {
+            for (double min_p : {0.0, 0.005}) {
+                SamplingParams sp{0.6, k, 0.95, 17};
+                sp.min_p = min_p;
+                Sampler s(sp, n);
+                const Dist ref = oracle_full(x, sp.temperature, k, sp.top_p, min_p);
+                Sampler::TruncDist p, q{{0}, {1.0}};
+                (void)s.verify_leviathan(full, 0, 0, q, &p);
+                FAF_CHECK(p.id == ref.id && p.p == ref.p, "full row mismatch at k=", k, ", min_p=", min_p);
+                if (k > 0 && k <= faf::kShortlistSupport) {
+                    (void)s.verify_leviathan(sl, 0, 0, q, &p);
+                    FAF_CHECK(p.id == ref.id && p.p == ref.p, "shortlist mismatch at k=", k, ", min_p=", min_p);
+                }
+            }
+        }
+        // The float scan admits both neighbours of the 50.001-nat bound. Only one passes in double.
+        std::fill(x.begin(), x.end(), -std::numeric_limits<float>::infinity());
+        x[0] = 0;
+        x[128] = (float)(-0.6 * 50.001);
+        x[129] = std::nextafter(x[128], 0.0f);
+        Sampler s({0.6, 4, 1.0, 17}, n);
+        Sampler::TruncDist p, q{{0}, {1.0}};
+        (void)s.verify_leviathan(LogitRows::from_full(x, n), 0, 0, q, &p);
+        FAF_CHECK(p.id == std::vector<int32_t>({0, 129}), "full row rounded the tail cutoff");
+        std::printf("%-28s ok\n", "top-k block ties and tail");
+    }
+    // 16f. With top-k off, nucleus sorting preserves id order on ties and compares all float bits.
+    for (int32_t n : {2047, 2048, 2049, 4099}) {
+        const float tiny = std::numeric_limits<float>::denorm_min();
+        const float values[] = {-0.0f, -tiny, 0.0f, tiny, -0.5f, 0.5f, std::nextafter(0.5f, 1.0f)};
+        std::vector<float> x(n);
+        for (int32_t i = 0; i < n; ++i) x[(size_t)i] = values[i % std::size(values)];
+        const auto full = LogitRows::from_full(x, n);
+        for (double min_p : {0.0, 0.005}) {
+            SamplingParams sp{1.0, 0, 0.95, 17};
+            sp.min_p = min_p;
+            Sampler s(sp, n);
+            const Dist ref = oracle_full(x, 1.0, 0, 0.95, min_p);
+            Sampler::TruncDist p, q{{0}, {1.0}};
+            (void)s.verify_leviathan(full, 0, 0, q, &p);
+            FAF_CHECK(p.id == ref.id && p.p == ref.p, "nucleus sort mismatch at n=", n, ", min_p=", min_p);
+            sp.top_p = 1.0;
+            (void)Sampler(sp, n).verify_leviathan(full, 0, 0, q, &p);
+            FAF_CHECK(p.id == ids_from(n, 0), "unfiltered row changed id order");
+        }
+    }
+    // 16g. A margin written into the full row changes the logits before sampling.
+    for (int k : {0, 2}) {
+        std::vector<float> x{0, -100};
+        Sampler s({1.0, k, 0.95, 17}, 2);
+        const int32_t id = s.sample(x, &x[1]);
+        FAF_CHECK(id == 1 && x[1] == 100, "sample ignored an overlapping margin at k=", k);
+    }
     // 17. Sampler::compute_logprob exactness + penalties interaction.
     {
         SamplingParams sp;
@@ -1002,6 +1068,18 @@ int main() {
                     "masked compute_logprob must skip -inf entries");
         const double psum = std::exp((double)lpm.top[0].logprob) + std::exp((double)lpm.top[1].logprob);
         FAF_CHECK(std::abs(psum - 1.0) < 1e-5, "masked compute_logprob probabilities must sum to 1.0");
+        // A masked block, ties in different blocks and a winner in the scalar tail.
+        Sampler wide(sp, 257);
+        std::vector<float> values(258, -std::numeric_limits<float>::infinity());
+        values[63] = values[64] = values[192] = 1;
+        values[256] = 2;
+        values[257] = 100;  // padding
+        const auto rows = LogitRows::from_full(std::move(values), 258);
+        const auto three = wide.compute_logprob(rows, 0, 256, 3);
+        const auto one = wide.compute_logprob(rows, 0, 256, 1);
+        FAF_CHECK(three.top.size() == 3 && three.top[0].id == 256 && three.top[1].id == 63 && three.top[2].id == 64 &&
+                    one.top.size() == 1 && one.top[0].id == 256 && one.top[0].logprob == three.logprob,
+                    "top logprobs must preserve ties, ignore padding and include the final partial block");
         std::printf("%-28s ok (lp1=%.4f)\n", "compute_logprob", lp0.logprob);
     }
     // Compare against an explicitly penalized second row. Cross a 64-logit block and leave NaNs in padding.

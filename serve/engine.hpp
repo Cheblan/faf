@@ -36,6 +36,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -410,6 +411,7 @@ public:
         (void)seq;
         return 0;
     }
+    // Read-only. Returns the number of tokens in complete shared pages, at most max_tokens.
     virtual int64_t probe_shared_prefix(const std::vector<int32_t> &tokens, int64_t max_tokens) const {
         (void)tokens;
         (void)max_tokens;
@@ -984,6 +986,9 @@ private:
         bool result_sent = false;
         std::string finish_reason;  // set by deliver() so release_slot knows whether to reset heat
         bool wait_logged = false;   // under mu_: INF wait emitted for busy-slot continuation
+        int64_t common = 0;         // tokens already matched in the assigned slot at dispatch
+
+        const std::vector<int32_t> &key() const { return req.image_pos3.empty() ? req.prompt : req.cache_key; }
     };
     // One conversation slot: its backend view (the backend itself with one slot, else a SeqBackend), the tokens its
     // state holds, its worker and the request it was given.
@@ -996,7 +1001,8 @@ private:
         std::unique_ptr<Job> job;     // assigned, not started; under mu_
         bool busy = false;            // a request assigned or running; under mu_
         int64_t running_id = 0;       // under mu_
-        std::vector<int32_t> running_key;  // the running request's prompt (its cache key); empty when idle; under mu_
+        // Under mu_. The worker takes ownership of the Job without moving it and clears this view before freeing it.
+        std::span<const int32_t> running_key;
         double last_used = 0;         // when it was last assigned or became idle (steady clock, s); under mu_
         double heat = 1.0;            // exponentially decayed session continuation frequency; under mu_
         int64_t turn_pos = -1;        // its turn snapshot's position after its last request (-1: none); under mu_
@@ -1058,7 +1064,7 @@ private:
     // look_only: only says how many tokens that would be; nothing moves.
     int64_t resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t lcp, int &src, bool allow_shared = true,
                          bool look_only = false);
-    bool await_prefill(Slot &sl, const std::vector<int32_t> &prompt, GenerationSink &sink);
+    bool await_prefill(Slot &sl, const std::vector<int32_t> &prompt, int64_t live_common, GenerationSink &sink);
     bool ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot = false);
     // Logs where the prompt left the state it shared the most with (the live session before resume_point, or a
     // prompt cache entry) when that cost >= kResumeLossReportTokens of prefill (serve/resume_loss.hpp).
