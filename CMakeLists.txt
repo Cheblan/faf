@@ -216,7 +216,7 @@ target_link_options(faf_kernels INTERFACE "-Wl,--wrap=hipLaunchKernel")
 target_include_directories(faf_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(faf_kernels PUBLIC faf_rocm faf_formats)
 
-# QTIP HT4 trellis encoders (tools/quantize_qwen_ht4.py's backend; never linked into the engine). The HIP
+# QTIP HT4 trellis encoders (tools/quantize_mistral5_ht3_experts.py and tools/quantize_mistral5_ht4.py backend; never linked into the engine). The HIP
 # encoder's byte-exactness contract with the CPU reference rests on libstdc++ 16 nth_element permutation and
 # strict IEEE FP, so this target carries -fno-fast-math -ffp-contract=off (the file #errors otherwise). Device
 # code ships for both hosts: the quantizer runs on gfx1100, verification on gfx1151.
