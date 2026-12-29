@@ -323,7 +323,7 @@ struct TargetNameMap {
     LoraTargetKind kind;
 };
 
-constexpr std::array<TargetNameMap, 27> kAllowedTargetNames = {{
+constexpr std::array<TargetNameMap, 53> kAllowedTargetNames = {{
     {"lm_head", LoraTargetKind::LmHead},
     {"output", LoraTargetKind::LmHead},
     {"q_proj", LoraTargetKind::QProj},
@@ -339,6 +339,21 @@ constexpr std::array<TargetNameMap, 27> kAllowedTargetNames = {{
     {"gate_proj", LoraTargetKind::SharedGateProj},
     {"up_proj", LoraTargetKind::SharedUpProj},
     {"down_proj", LoraTargetKind::SharedDownProj},
+    {"self_attn.q_proj", LoraTargetKind::QProj},
+    {"self_attn.k_proj", LoraTargetKind::KProj},
+    {"self_attn.v_proj", LoraTargetKind::VProj},
+    {"self_attn.o_proj", LoraTargetKind::OProj},
+    {"self_attn.in_proj_qkv", LoraTargetKind::MistralGdpInProjQkv},
+    {"self_attn.in_proj_z", LoraTargetKind::MistralWoGate},
+    {"self_attn.out_proj", LoraTargetKind::MistralWo},
+    {"linear_attn.in_proj_qkv", LoraTargetKind::InProjQkv},
+    {"linear_attn.in_proj_z", LoraTargetKind::InProjZ},
+    {"linear_attn.in_proj_b", LoraTargetKind::InProjB},
+    {"linear_attn.in_proj_a", LoraTargetKind::InProjA},
+    {"linear_attn.out_proj", LoraTargetKind::OutProj},
+    {"mlp.shared_expert.gate_proj", LoraTargetKind::SharedGateProj},
+    {"mlp.shared_expert.up_proj", LoraTargetKind::SharedUpProj},
+    {"mlp.shared_expert.down_proj", LoraTargetKind::SharedDownProj},
     {"wq", LoraTargetKind::MistralWq},
     {"wk", LoraTargetKind::MistralWk},
     {"wv", LoraTargetKind::MistralWv},
@@ -349,18 +364,43 @@ constexpr std::array<TargetNameMap, 27> kAllowedTargetNames = {{
     {"w2", LoraTargetKind::MistralFfnW2},
     {"shared_experts.w1", LoraTargetKind::MistralSharedW1},
     {"shared_experts.w2", LoraTargetKind::MistralSharedW2},
+    {"shared_experts.up_proj", LoraTargetKind::MistralSharedW1},
+    {"shared_experts.down_proj", LoraTargetKind::MistralSharedW2},
+    {"mlp.shared_experts.w1", LoraTargetKind::MistralSharedW1},
+    {"mlp.shared_experts.w2", LoraTargetKind::MistralSharedW2},
+    {"mlp.shared_experts.up_proj", LoraTargetKind::MistralSharedW1},
+    {"mlp.shared_experts.down_proj", LoraTargetKind::MistralSharedW2},
     {"routed_expert_down_proj", LoraTargetKind::MistralMoeDownProj},
     {"routed_expert_up_proj", LoraTargetKind::MistralMoeUpProj},
+    {"mlp.routed_expert_down_proj", LoraTargetKind::MistralMoeDownProj},
+    {"mlp.routed_expert_up_proj", LoraTargetKind::MistralMoeUpProj},
+    {"mlp.w1", LoraTargetKind::MistralFfnW1},
+    {"mlp.w2", LoraTargetKind::MistralFfnW2},
+    {"mlp.up_proj", LoraTargetKind::MistralFfnW1},
 }};
 
-bool lookup_target_name(const std::string &s, LoraTargetKind &out) {
+// Extra aliases for bare names shared between Qwen4 and HF Mistral 5 (checked strictly against model spec).
+bool lookup_target_kinds(const std::string &s, std::set<LoraTargetKind> &out) {
+    bool found = false;
+    if (s == "mlp.down_proj") { out.insert(LoraTargetKind::MistralFfnW2); return true; }
     for (const auto &entry : kAllowedTargetNames) {
         if (s == entry.name) {
-            out = entry.kind;
-            return true;
+            out.insert(entry.kind);
+            found = true;
         }
     }
-    return false;
+    if (!found) return false;
+    if (s == "in_proj_qkv") out.insert(LoraTargetKind::MistralGdpInProjQkv);
+    else if (s == "in_proj_z") out.insert(LoraTargetKind::MistralWoGate);
+    else if (s == "out_proj") out.insert(LoraTargetKind::MistralWo);
+    else if (s == "up_proj") out.insert(LoraTargetKind::MistralFfnW1);
+    else if (s == "down_proj") out.insert(LoraTargetKind::MistralFfnW2);
+    else if (s == "o_proj") out.insert(LoraTargetKind::MistralWo);
+    return true;
+}
+
+bool is_regex_target_pattern(const std::string &s) {
+    return s == "all-linear" || s.find_first_of("*?()[]|^$\\+") != std::string::npos;
 }
 
 struct SubpathMap {
@@ -368,11 +408,14 @@ struct SubpathMap {
     LoraTargetKind kind;
 };
 
-constexpr std::array<SubpathMap, 25> kLayerSubpaths = {{
+constexpr std::array<SubpathMap, 38> kLayerSubpaths = {{
     {"self_attn.q_proj", LoraTargetKind::QProj},
     {"self_attn.k_proj", LoraTargetKind::KProj},
     {"self_attn.v_proj", LoraTargetKind::VProj},
     {"self_attn.o_proj", LoraTargetKind::OProj},
+    {"self_attn.in_proj_qkv", LoraTargetKind::MistralGdpInProjQkv},
+    {"self_attn.in_proj_z", LoraTargetKind::MistralWoGate},
+    {"self_attn.out_proj", LoraTargetKind::MistralWo},
     {"self_attn.indexer.index_qk_proj", LoraTargetKind::IndexQkProj},
     {"linear_attn.in_proj_qkv", LoraTargetKind::InProjQkv},
     {"linear_attn.in_proj_z", LoraTargetKind::InProjZ},
@@ -382,6 +425,16 @@ constexpr std::array<SubpathMap, 25> kLayerSubpaths = {{
     {"mlp.shared_expert.gate_proj", LoraTargetKind::SharedGateProj},
     {"mlp.shared_expert.up_proj", LoraTargetKind::SharedUpProj},
     {"mlp.shared_expert.down_proj", LoraTargetKind::SharedDownProj},
+    {"mlp.shared_experts.w1", LoraTargetKind::MistralSharedW1},
+    {"mlp.shared_experts.w2", LoraTargetKind::MistralSharedW2},
+    {"mlp.shared_experts.up_proj", LoraTargetKind::MistralSharedW1},
+    {"mlp.shared_experts.down_proj", LoraTargetKind::MistralSharedW2},
+    {"mlp.routed_expert_down_proj", LoraTargetKind::MistralMoeDownProj},
+    {"mlp.routed_expert_up_proj", LoraTargetKind::MistralMoeUpProj},
+    {"mlp.w1", LoraTargetKind::MistralFfnW1},
+    {"mlp.w2", LoraTargetKind::MistralFfnW2},
+    {"mlp.up_proj", LoraTargetKind::MistralFfnW1},
+    {"mlp.down_proj", LoraTargetKind::MistralFfnW2},
     {"attention.wq", LoraTargetKind::MistralWq},
     {"attention.wk", LoraTargetKind::MistralWk},
     {"attention.wv", LoraTargetKind::MistralWv},
@@ -400,28 +453,18 @@ struct ParsedTensorKey {
     LoraTargetKind kind = LoraTargetKind::LmHead;
     int64_t layer = -1;
     bool is_a = false;
+    bool hf_layout = false;
+    bool native_m5_layout = false;
     std::string base_name;
 };
 
-bool parse_peft_tensor_key(const std::string &name, ParsedTensorKey &out, std::string &err) {
-    constexpr const char *kA = ".lora_A.weight";
-    constexpr const char *kB = ".lora_B.weight";
-    std::string base;
-    if (ends_with(name, kA)) {
-        out.is_a = true;
-        base = name.substr(0, name.size() - std::strlen(kA));
-    } else if (ends_with(name, kB)) {
-        out.is_a = false;
-        base = name.substr(0, name.size() - std::strlen(kB));
-    } else {
-        err = "expected suffix .lora_A.weight or .lora_B.weight";
-        return false;
-    }
-    out.base_name = base;
-
+bool parse_base_module_path(const std::string &base, LoraTargetKind &kind, int64_t &layer,
+                            bool &hf_layout, bool &native_m5_layout, std::string &err) {
+    hf_layout = false;
+    native_m5_layout = false;
     if (base == "lm_head" || ends_with(base, ".lm_head") || base == "output" || ends_with(base, ".output")) {
-        out.kind = LoraTargetKind::LmHead;
-        out.layer = -1;
+        kind = LoraTargetKind::LmHead;
+        layer = -1;
         return true;
     }
 
@@ -442,7 +485,7 @@ bool parse_peft_tensor_key(const std::string &name, ParsedTensorKey &out, std::s
         err = "missing layer index or module subpath after 'layers.'";
         return false;
     }
-    int64_t layer = 0;
+    int64_t li = 0;
     for (size_t k = num_start; k < dot; ++k) {
         const char ch = base[k];
         if (ch < '0' || ch > '9') {
@@ -450,22 +493,44 @@ bool parse_peft_tensor_key(const std::string &name, ParsedTensorKey &out, std::s
             return false;
         }
         const int d = ch - '0';
-        if (layer > (std::numeric_limits<int64_t>::max() - d) / 10) {
+        if (li > (std::numeric_limits<int64_t>::max() - d) / 10) {
             err = "layer index overflows int64";
             return false;
         }
-        layer = layer * 10 + d;
+        li = li * 10 + d;
     }
     const std::string subpath = base.substr(dot + 1);
     for (const auto &entry : kLayerSubpaths) {
         if (subpath == entry.subpath) {
-            out.kind = entry.kind;
-            out.layer = layer;
+            kind = entry.kind;
+            layer = li;
+            if (subpath.rfind("self_attn.", 0) == 0 || subpath.rfind("mlp.", 0) == 0) hf_layout = true;
+            if (subpath.rfind("attention.", 0) == 0 || subpath.rfind("ffn.ffn.", 0) == 0 ||
+                subpath.rfind("shared_experts.", 0) == 0 || subpath.rfind("routed_expert_", 0) == 0)
+                native_m5_layout = true;
             return true;
         }
     }
     err = "unsupported layer projection subpath '" + subpath + "'";
     return false;
+}
+
+bool parse_peft_tensor_key(const std::string &name, ParsedTensorKey &out, std::string &err) {
+    constexpr const char *kA = ".lora_A.weight";
+    constexpr const char *kB = ".lora_B.weight";
+    std::string base;
+    if (ends_with(name, kA)) {
+        out.is_a = true;
+        base = name.substr(0, name.size() - std::strlen(kA));
+    } else if (ends_with(name, kB)) {
+        out.is_a = false;
+        base = name.substr(0, name.size() - std::strlen(kB));
+    } else {
+        err = "expected suffix .lora_A.weight or .lora_B.weight";
+        return false;
+    }
+    out.base_name = base;
+    return parse_base_module_path(base, out.kind, out.layer, out.hf_layout, out.native_m5_layout, err);
 }
 
 void check_no_numel_overflow(int64_t rows, int64_t cols, const std::string &st_path, const std::string &tname,
@@ -636,23 +701,45 @@ LoraAdapter load_lora(const std::string &path, double strength) {
               kLabel, ": ", at("target_modules"), " is ", targets_v ? targets_v->dump() : "missing",
               ", expected a module name string or non-empty array of strings");
     std::vector<std::string> raw_targets;
+    bool unrestricted_targets = false;
+    std::set<LoraTargetKind> allowed_kinds;
+    std::vector<std::string> unsupported;
     if (targets_v->is_string()) {
-        raw_targets.push_back(targets_v->as_string(at("target_modules")));
+        const std::string ts = targets_v->as_string(at("target_modules"));
+        raw_targets.push_back(ts);
+        if (is_regex_target_pattern(ts)) {
+            unrestricted_targets = true;
+        } else {
+            LoraTargetKind pk_kind;
+            int64_t pk_layer = -1;
+            bool hf = false, nat = false;
+            std::string perr;
+            if (!lookup_target_kinds(ts, allowed_kinds)) {
+                if (parse_base_module_path(ts, pk_kind, pk_layer, hf, nat, perr))
+                    allowed_kinds.insert(pk_kind);
+                else
+                    unsupported.push_back(ts);
+            }
+        }
     } else {
         const auto &arr = targets_v->as_array(at("target_modules"));
         FAF_CHECK(!arr.empty(), kLabel, ": ", at("target_modules"), " is empty, expected at least one target module");
         for (size_t i = 0; i < arr.size(); ++i) {
             FAF_CHECK(arr[i].is_string(), kLabel, ": ", at("target_modules"), "[", i, "] is ", arr[i].dump(),
                       ", expected a string");
-            raw_targets.push_back(arr[i].as_string(at("target_modules")));
+            const std::string name = arr[i].as_string(at("target_modules"));
+            raw_targets.push_back(name);
+            LoraTargetKind pk_kind;
+            int64_t pk_layer = -1;
+            bool hf = false, nat = false;
+            std::string perr;
+            if (!lookup_target_kinds(name, allowed_kinds)) {
+                if (parse_base_module_path(name, pk_kind, pk_layer, hf, nat, perr))
+                    allowed_kinds.insert(pk_kind);
+                else
+                    unsupported.push_back(name);
+            }
         }
-    }
-    std::set<LoraTargetKind> allowed_kinds;
-    std::vector<std::string> unsupported;
-    for (const std::string &name : raw_targets) {
-        LoraTargetKind k;
-        if (!lookup_target_name(name, k)) unsupported.push_back(name);
-        else allowed_kinds.insert(k);
     }
     if (!unsupported.empty()) {
         std::string list;
@@ -717,23 +804,28 @@ LoraAdapter load_lora(const std::string &path, double strength) {
     struct Pair {
         LoraTargetKind kind = LoraTargetKind::LmHead;
         int64_t layer = -1;
+        bool hf_layout = false;
         std::string base_name;
         const TensorInfo *a = nullptr;
         const TensorInfo *b = nullptr;
     };
+    bool any_hf_m5 = false, any_native_m5 = false;
     std::map<std::pair<int64_t, int>, Pair> pairs;
     for (const TensorInfo &t : sf.tensors()) {
         ParsedTensorKey pk;
         std::string err;
         FAF_CHECK(parse_peft_tensor_key(t.name, pk, err), kLabel, ": ", st_path, " tensor '", t.name,
                   "' rejected: ", err);
-        FAF_CHECK(allowed_kinds.count(pk.kind) > 0, kLabel, ": ", st_path, " tensor '", t.name,
+        FAF_CHECK(unrestricted_targets || allowed_kinds.count(pk.kind) > 0, kLabel, ": ", st_path, " tensor '", t.name,
                   "' targets '", lora_target_name(pk.kind), "', which is not listed in ", at("target_modules"));
+        if (pk.hf_layout) any_hf_m5 = true;
+        if (pk.native_m5_layout) any_native_m5 = true;
         const auto key = std::make_pair(pk.layer, (int)pk.kind);
         Pair &p = pairs[key];
         if (p.a == nullptr && p.b == nullptr) {
             p.kind = pk.kind;
             p.layer = pk.layer;
+            p.hf_layout = pk.hf_layout;
             p.base_name = pk.base_name;
         }
         if (pk.is_a) {
@@ -747,6 +839,8 @@ LoraAdapter load_lora(const std::string &path, double strength) {
         }
     }
     FAF_CHECK(!pairs.empty(), kLabel, ": ", st_path, " contains no LoRA tensor pairs");
+    FAF_CHECK(!(any_hf_m5 && any_native_m5), kLabel, ": ", st_path,
+              " mixes HF block-indexed (self_attn.*/mlp.*) and mistral-common sub-layer keys in one adapter");
 
     out.modules.reserve(pairs.size());
     std::vector<uint64_t> fp_words;
@@ -775,6 +869,7 @@ LoraAdapter load_lora(const std::string &path, double strength) {
         m.rank = r;
         m.in_dim = p.a->shape[1];
         m.out_dim = p.b->shape[0];
+        m.hf_layout = p.hf_layout;
         m.a_bf16 = to_bf16(sf, *p.a, kLabel, out.rounded, out.max_rounding);
         m.b_bf16 = to_bf16(sf, *p.b, kLabel, out.rounded, out.max_rounding);
 

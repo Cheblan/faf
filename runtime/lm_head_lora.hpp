@@ -53,6 +53,7 @@ enum class LoraTargetKind : uint8_t {
     MistralWq,
     MistralWk,
     MistralWv,
+    MistralGdpInProjQkv,
     MistralWoGate,
     MistralWo,
     MistralIdxWqB,
@@ -83,6 +84,7 @@ inline const char *lora_target_name(LoraTargetKind kind) {
     case LoraTargetKind::MistralWq: return "wq";
     case LoraTargetKind::MistralWk: return "wk";
     case LoraTargetKind::MistralWv: return "wv";
+    case LoraTargetKind::MistralGdpInProjQkv: return "in_proj_qkv";
     case LoraTargetKind::MistralWoGate: return "wo_gate";
     case LoraTargetKind::MistralWo: return "wo";
     case LoraTargetKind::MistralIdxWqB: return "wq_b";
@@ -137,6 +139,7 @@ struct LoraModule {
     int64_t out_dim = 0;
     std::vector<uint16_t> a_bf16;  // lora_A [rank, in_dim], row-major
     std::vector<uint16_t> b_bf16;  // lora_B [out_dim, rank], row-major
+    bool hf_layout = false;        // true when tensor key uses HF self_attn.*/mlp.* naming
 };
 
 struct LoraExpectedTarget {
@@ -226,7 +229,7 @@ inline LoraModelSpec make_mistral5_lora_spec(const std::string &model_name, int6
                                              int64_t q_dim, int64_t kv_dim, int64_t idx_heads, int64_t idx_dim,
                                              int64_t hidden_dim, int64_t exp_hidden, int64_t exp_latent,
                                              int64_t gdp_hk, int64_t gdp_hv, int64_t gdp_dk, int64_t gdp_dv,
-                                             int64_t gdp_nh) {
+                                             int64_t gdp_nh, bool hf_block_indexed = false) {
     struct SubMap {
         int64_t mixer_block = -1;
         int64_t ffn_block = -1;
@@ -255,52 +258,81 @@ inline LoraModelSpec make_mistral5_lora_spec(const std::string &model_name, int6
     spec.arch = "mistral5";
     spec.d = d;
     spec.vocab = vocab;
-    spec.n_layers = (int64_t)sub_map.size();
+    spec.n_layers = hf_block_indexed ? (int64_t)blocks.size() : (int64_t)sub_map.size();
     spec.expected_dims = [=](LoraTargetKind kind, int64_t layer) -> LoraExpectedTarget {
         if (kind == LoraTargetKind::LmHead) return {d, vocab, true, ""};
-        if (layer < 0 || (size_t)layer >= sub_map.size())
-            return {0, 0, false, "sub-layer index " + std::to_string(layer) + " is outside [0, " + std::to_string(sub_map.size()) + ")"};
-        const SubMap &sm = sub_map[(size_t)layer];
-        const bool has_m = sm.mixer_block >= 0;
-        const bool has_f = sm.ffn_block >= 0;
-        const char mtype = has_m ? blocks[(size_t)sm.mixer_block].mixer : 0;
-        const char ftype = has_f ? blocks[(size_t)sm.ffn_block].ffn : 0;
+        bool has_m = false, has_f = false;
+        char mtype = 0, ftype = 0;
+        if (hf_block_indexed) {
+            if (layer < 0 || (size_t)layer >= blocks.size())
+                return {0, 0, false, "block index " + std::to_string(layer) + " is outside [0, " + std::to_string(blocks.size()) + ")"};
+            has_m = true;
+            mtype = blocks[(size_t)layer].mixer;
+            ftype = blocks[(size_t)layer].ffn;
+            has_f = (ftype == '-' || ftype == 'E');
+        } else {
+            if (layer < 0 || (size_t)layer >= sub_map.size())
+                return {0, 0, false, "sub-layer index " + std::to_string(layer) + " is outside [0, " + std::to_string(sub_map.size()) + ")"};
+            const SubMap &sm = sub_map[(size_t)layer];
+            has_m = sm.mixer_block >= 0;
+            has_f = sm.ffn_block >= 0;
+            mtype = has_m ? blocks[(size_t)sm.mixer_block].mixer : 0;
+            ftype = has_f ? blocks[(size_t)sm.ffn_block].ffn : 0;
+        }
+        const char *lkind = hf_block_indexed ? "block " : "sub-layer ";
         switch (kind) {
+        case LoraTargetKind::QProj:
+            if (!hf_block_indexed || !has_m || mtype != '*')
+                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF DSA attention block"};
+            return {d, q_dim, true, ""};
+        case LoraTargetKind::KProj:
+        case LoraTargetKind::VProj:
+            if (!hf_block_indexed || !has_m || mtype != '*')
+                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF DSA attention block"};
+            return {d, kv_dim, true, ""};
+        case LoraTargetKind::OProj:
+            if (!hf_block_indexed || !has_m)
+                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF mixer block"};
+            return {mtype == 'M' ? gdp_o : q_dim, d, true, ""};
+        case LoraTargetKind::MistralGdpInProjQkv:
+            if (!has_m || mtype != 'M')
+                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a GDP mixer layer"};
+            return {d, gdp_q + gdp_k + gdp_v, true, ""};
         case LoraTargetKind::MistralWq:
-            if (!has_m) return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not a mixer layer"};
+            if (!has_m) return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a mixer layer"};
             return {d, mtype == 'M' ? gdp_q : q_dim, true, ""};
         case LoraTargetKind::MistralWk:
-            if (!has_m) return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not a mixer layer"};
+            if (!has_m) return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a mixer layer"};
             return {d, mtype == 'M' ? gdp_k : kv_dim, true, ""};
         case LoraTargetKind::MistralWv:
-            if (!has_m) return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not a mixer layer"};
+            if (!has_m) return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a mixer layer"};
             return {d, mtype == 'M' ? gdp_v : kv_dim, true, ""};
         case LoraTargetKind::MistralWoGate:
-            if (!has_m || mtype != 'M') return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not a GDP mixer layer"};
+            if (!has_m || mtype != 'M') return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a GDP mixer layer"};
             return {d, gdp_o, true, ""};
         case LoraTargetKind::MistralWo:
-            if (!has_m) return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not a mixer layer"};
+            if (!has_m) return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a mixer layer"};
             return {mtype == 'M' ? gdp_o : q_dim, d, true, ""};
         case LoraTargetKind::MistralIdxWqB:
-            if (!has_m || mtype != '*') return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not a DSA attention layer"};
+            if (!has_m || mtype != '*') return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a DSA attention layer"};
             return {d, idx_heads * idx_dim, true, ""};
         case LoraTargetKind::MistralFfnW1:
-            if (!has_f || ftype != '-') return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not a dense FFN layer"};
+            if (!has_f || ftype != '-') return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a dense FFN layer"};
             return {d, hidden_dim, true, ""};
         case LoraTargetKind::MistralFfnW2:
-            if (!has_f || ftype != '-') return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not a dense FFN layer"};
+            if (!has_f || ftype != '-') return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not a dense FFN layer"};
             return {hidden_dim, d, true, ""};
         case LoraTargetKind::MistralSharedW1:
-            if (!has_f || ftype != 'E') return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not an MoE layer"};
+            if (!has_f || ftype != 'E') return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an MoE layer"};
             return {d, exp_hidden, true, ""};
         case LoraTargetKind::MistralSharedW2:
-            if (!has_f || ftype != 'E') return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not an MoE layer"};
+            if (!has_f || ftype != 'E') return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an MoE layer"};
             return {exp_hidden, d, true, ""};
         case LoraTargetKind::MistralMoeDownProj:
-            if (!has_f || ftype != 'E') return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not an MoE layer"};
+            if (!has_f || ftype != 'E') return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an MoE layer"};
             return {d, exp_latent, true, ""};
         case LoraTargetKind::MistralMoeUpProj:
-            if (!has_f || ftype != 'E') return {0, 0, false, "sub-layer " + std::to_string(layer) + " is not an MoE layer"};
+            if (!has_f || ftype != 'E') return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an MoE layer"};
             return {exp_latent, d, true, ""};
         default:
             return {0, 0, false, std::string("target '") + lora_target_name(kind) + "' is not a mistral5 module"};
@@ -335,6 +367,12 @@ struct LoraAdapter {
     bool has_hidden_layers() const {
         for (const LoraModule &m : modules)
             if (!lora_target_is_lm_head(m.target)) return true;
+        return false;
+    }
+
+    bool is_hf_block_indexed() const {
+        for (const LoraModule &m : modules)
+            if (!lora_target_is_lm_head(m.target) && m.hf_layout) return true;
         return false;
     }
 

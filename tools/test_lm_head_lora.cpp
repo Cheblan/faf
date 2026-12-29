@@ -521,7 +521,42 @@ void test_general_lora_refusals() {
     expect_error("bias", load_g("bias", config_json(kR, 6, {{"target_modules", "[\"q_proj\"]"}, {"bias", "\"lora_only\""}}), ok), {"bias", "none"});
     expect_error("fan_in_fan_out", load_g("fifo", config_json(kR, 6, {{"target_modules", "[\"q_proj\"]"}, {"fan_in_fan_out", "true"}}), ok), {"fan_in_fan_out"});
     expect_error("unknown target", load_g("unk", config_json(kR, 6, {{"target_modules", "[\"q_proj\",\"bogus_proj\"]"}}), ok), {"unsupported", "bogus_proj"});
-    expect_error("all-linear", load_g("alllin", config_json(kR, 6, {{"target_modules", "\"all-linear\""}}), ok), {"unsupported", "all-linear"});
+    {
+        const auto al = load_lora(make_adapter(tmp, "alllin", config_json(kR, 6, {{"target_modules", "\"all-linear\""}}), ok));
+        FAF_CHECK(al.modules.size() == 1, "all-linear should load valid q_proj pair");
+        const auto rx = load_lora(make_adapter(tmp, "regex_tm", config_json(kR, 6, {{"target_modules", "\".*layers\\\\.0\\\\.self_attn\\\\.(q_proj)$\""}}), ok));
+        FAF_CHECK(rx.modules.size() == 1, "regex target_modules should load valid q_proj pair");
+        const std::string fp_cfg = config_json(kR, 6, {{"target_modules", "[\"model.layers.0.self_attn.q_proj\"]"}});
+        const auto fp = load_lora(make_adapter(tmp, "fullpath_tm", fp_cfg, ok));
+        FAF_CHECK(fp.modules.size() == 1, "full-path target_modules should load valid q_proj pair");
+        const int64_t hr = 2, hd = 8, hv = 20;
+        const LoraModelSpec hfm = make_mistral5_lora_spec(
+            "tiny-m5-hf", hd, hv, {{'M', 'E'}, {'*', 'E'}}, 12, 4, 2, 4, 16, 10, 6, 2, 2, 4, 4, 2, true);
+        const std::vector<Tensor> hft = {
+            {"language_model.model.layers.0.self_attn.in_proj_qkv.lora_A.weight", "BF16", {hr, hd}, bytes_of(bf16_of(std::vector<float>(hr * hd, 0.1f)))},
+            {"language_model.model.layers.0.self_attn.in_proj_qkv.lora_B.weight", "BF16", {8 + 16 + 16, hr}, bytes_of(bf16_of(std::vector<float>(40 * hr, 0.1f)))},
+            {"language_model.model.layers.0.self_attn.o_proj.lora_A.weight", "BF16", {hr, 8}, bytes_of(bf16_of(std::vector<float>(hr * 8, 0.1f)))},
+            {"language_model.model.layers.0.self_attn.o_proj.lora_B.weight", "BF16", {hd, hr}, bytes_of(bf16_of(std::vector<float>(hd * hr, 0.1f)))},
+            {"language_model.model.layers.0.mlp.shared_experts.down_proj.lora_A.weight", "BF16", {hr, 10}, bytes_of(bf16_of(std::vector<float>(hr * 10, 0.1f)))},
+            {"language_model.model.layers.0.mlp.shared_experts.down_proj.lora_B.weight", "BF16", {hd, hr}, bytes_of(bf16_of(std::vector<float>(hd * hr, 0.1f)))},
+            {"language_model.model.layers.0.mlp.routed_expert_up_proj.lora_A.weight", "BF16", {hr, 6}, bytes_of(bf16_of(std::vector<float>(hr * 6, 0.1f)))},
+            {"language_model.model.layers.0.mlp.routed_expert_up_proj.lora_B.weight", "BF16", {hd, hr}, bytes_of(bf16_of(std::vector<float>(hd * hr, 0.1f)))},
+            {"language_model.model.layers.1.self_attn.o_proj.lora_A.weight", "BF16", {hr, 12}, bytes_of(bf16_of(std::vector<float>(hr * 12, 0.1f)))},
+            {"language_model.model.layers.1.self_attn.o_proj.lora_B.weight", "BF16", {hd, hr}, bytes_of(bf16_of(std::vector<float>(hd * hr, 0.1f)))},
+        };
+        const std::string hfc = config_json(hr, 6, {{"target_modules", "[\"in_proj_qkv\",\"o_proj\",\"mlp.shared_experts.down_proj\",\"mlp.routed_expert_up_proj\"]"}});
+        const auto hf_ad = load_lora(make_adapter(tmp, "m5hf", hfc, hft));
+        FAF_CHECK(hf_ad.is_hf_block_indexed(), "expected HF block-indexed flag");
+        hf_ad.check_model(hfm);
+        std::vector<Tensor> mixt = hft;
+        mixt.push_back({"layers.1.attention.wq.lora_A.weight", "BF16", {hr, hd}, bytes_of(bf16_of(std::vector<float>(hr * hd, 0.1f)))});
+        mixt.push_back({"layers.1.attention.wq.lora_B.weight", "BF16", {12, hr}, bytes_of(bf16_of(std::vector<float>(12 * hr, 0.1f)))});
+        expect_error("mixed HF and native M5", load_g("m5mix", config_json(hr, 6, {{"target_modules", "\"all-linear\""}}), mixt), {"mixes HF block-indexed"});
+        std::vector<Tensor> expt = ok;
+        expt.push_back({"base_model.model.layers.0.mlp.experts.lora_A.weight", "BF16", {kR, 4}, bytes_of(bf16_of(std::vector<float>(kR * 4, 0.1f)))});
+        expt.push_back({"base_model.model.layers.0.mlp.experts.lora_B.weight", "BF16", {kD, kR}, bytes_of(bf16_of(std::vector<float>(kD * kR, 0.1f)))});
+        expect_error("unsupported mlp.experts", load_g("mlpexp", config_json(kR, 6, {{"target_modules", "[\"q_proj\"]"}}), expt), {"mlp.experts"});
+    }
     expect_error("r=0", load_g("r0", config_json(0, 6, {{"target_modules", "[\"q_proj\"]"}}), ok), {".r = 0"});
     expect_error("r=257", load_g("r257", config_json(257, 6, {{"target_modules", "[\"q_proj\"]"}}), ok), {".r = 257"});
     expect_error("orphan A", load_g("orph", qcfg, {ok[0]}), {"orphan", "lora_B.weight"});
