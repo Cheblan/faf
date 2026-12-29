@@ -6,7 +6,7 @@
 # CLI & TUI (no WebUI or podman.sock required):
 #   podman compose exec faf faf status
 #   podman compose exec faf faf profiles list
-#   podman compose exec -it faf faf-tui
+#   podman compose exec -it faf faf
 #   podman compose run --rm --entrypoint faf faf models pull mistral5-nano
 #
 # Mount your entire models directory (mixed .gguf / other files are ignored;

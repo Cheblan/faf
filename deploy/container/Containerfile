@@ -55,7 +55,6 @@ RUN mkdir -p /opt/faf/bin /opt/faf/libexec /opt/faf/share && \
     done && \
     (cd /src/webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /opt/faf/bin/faf-supervisor ./cmd/supervisor) && \
     (cd /src/webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /opt/faf/bin/faf ./cmd/faf) && \
-    (cd /src/webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /opt/faf/bin/faf-tui ./cmd/faf-tui) && \
     g++ -O2 -std=c++20 -static-libstdc++ -static-libgcc -I. webui/cfgcheck.cpp serve/server_config.cpp -o /opt/faf/libexec/cfgcheck && \
     cp deploy/faf-server*.conf /opt/faf/ && \
     cp -r presets /opt/faf/ && \

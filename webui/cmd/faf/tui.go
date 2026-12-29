@@ -1,10 +1,9 @@
-// Command faf-tui is a zero-dependency interactive terminal UI built on top of
-// the shared faf internal packages (supervisor socket, profiles, models, metrics).
+// Interactive terminal UI for faf (launched by running `faf` with no args in a TTY,
+// or explicitly via `faf tui`).
 package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"os/signal"
@@ -19,8 +18,6 @@ import (
 	"faf/webui/internal/profiles"
 	"faf/webui/internal/supclient"
 )
-
-var buildVersion = "dev"
 
 type tabID int
 
@@ -62,34 +59,14 @@ type tui struct {
 	cols, rows  int
 }
 
-func envOr(k, def string) string {
-	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-		return v
-	}
-	return def
-}
-
-func main() {
-	var (
-		socket    = flag.String("socket", envOr("FAF_SOCKET", supclient.DefaultSocket), "supervisor UNIX socket")
-		profDir   = flag.String("profiles", envOr("FAF_PROFILES_DIR", profiles.DefaultDir), "profiles directory")
-		modelsDir = flag.String("models-dir", envOr("FAF_MODELS_DIR", "/models"), "model bundle root")
-		checker   = flag.String("checker", envOr("FAF_CHECKER", profiles.DefaultChecker), "cfgcheck binary path")
-		engineURL = flag.String("engine-url", envOr("FAF_ENGINE_URL", ""), "override engine HTTP URL")
-		showVer   = flag.Bool("version", false, "print version and exit")
-	)
-	flag.Parse()
-	if *showVer {
-		fmt.Println(buildVersion)
-		return
-	}
+func runTUI(parentCtx context.Context, o globalOpts) int {
 	cat, _ := models.LoadCatalog()
 	t := &tui{
-		socket:     *socket,
-		profDir:    *profDir,
-		modelsDir:  *modelsDir,
-		checker:    *checker,
-		engineURL:  *engineURL,
+		socket:     o.socket,
+		profDir:    o.profiles,
+		modelsDir:  o.modelsDir,
+		checker:    o.checker,
+		engineURL:  o.engineURL,
 		noColor:    os.Getenv("NO_COLOR") != "",
 		catalog:    cat,
 		followLogs: true,
@@ -97,8 +74,8 @@ func main() {
 	fd := int(os.Stdin.Fd())
 	ts, err := makeRaw(fd)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "faf-tui: requires an interactive terminal: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(o.errOut, "faf tui: requires an interactive terminal: %v\n", err)
+		return 1
 	}
 	defer func() {
 		fmt.Print("\x1b[?25h\x1b[?1049l")
@@ -107,7 +84,7 @@ func main() {
 	fmt.Print("\x1b[?1049h\x1b[?25l")
 	t.cols, t.rows = termSize(fd)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
+	ctx, stop := signal.NotifyContext(parentCtx, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
 	winch := make(chan os.Signal, 1)
@@ -127,7 +104,7 @@ func main() {
 		select {
 		case <-ctx.Done():
 			t.cancelDownload()
-			return
+			return 0
 		case <-winch:
 			t.mu.Lock()
 			t.cols, t.rows = termSize(fd)
@@ -141,7 +118,7 @@ func main() {
 		case k := <-keys:
 			if t.handleKey(ctx, k) {
 				t.cancelDownload()
-				return
+				return 0
 			}
 			t.render()
 		}

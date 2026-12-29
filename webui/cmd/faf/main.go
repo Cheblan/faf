@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -56,7 +55,9 @@ func defaultOpts() globalOpts {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprint(w, `Usage: faf [global flags] <command> [args]
+	fmt.Fprint(w, `Usage: faf [global flags] [command] [args]
+
+Run ` + "`faf`" + ` with no arguments in a terminal to launch the interactive TUI.
 
 Commands:
   status                        Show supervisor state, active profile, and live metrics
@@ -72,7 +73,7 @@ Commands:
   models pull <id|owner/repo>   Download/resume model bundle (auto-retry, never overwrites)
   models verify <id|owner/repo> Verify local files read-only against Hugging Face hashes
   autostart [status|on|off]     Read or toggle autostart_on_boot in state.json
-  tui                           Launch interactive terminal UI (faf-tui)
+  tui                           Launch interactive terminal UI (default when no args in a TTY)
   version                       Print version
 
 Global flags (also via env: FAF_SOCKET, FAF_PROFILES_DIR, FAF_MODELS_DIR, FAF_CHECKER, FAF_ENGINE_URL):
@@ -120,6 +121,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
+		if !opts.asJSON && isTTY(os.Stdin) {
+			return runTUI(ctx, opts)
+		}
 		usage(stderr)
 		return 2
 	}
@@ -151,7 +155,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "autostart":
 		return cmdAutostart(opts, sub)
 	case "tui":
-		return cmdTUI(opts, sub)
+		return runTUI(ctx, opts)
 	default:
 		fmt.Fprintf(stderr, "faf: unknown command %q (try: faf help)\n", cmd)
 		return 2
@@ -664,36 +668,12 @@ func cmdAutostart(o globalOpts, args []string) int {
 	return 0
 }
 
-func cmdTUI(o globalOpts, extra []string) int {
-	bin, err := exec.LookPath("faf-tui")
-	if err != nil {
-		if self, serr := os.Executable(); serr == nil {
-			cand := filepath.Join(filepath.Dir(self), "faf-tui")
-			if info, sterr := os.Stat(cand); sterr == nil && !info.IsDir() {
-				bin = cand
-			}
-		}
+func isTTY(f *os.File) bool {
+	if f == nil {
+		return false
 	}
-	if bin == "" {
-		fmt.Fprintln(o.errOut, "faf tui: faf-tui binary not found in PATH")
-		return 1
-	}
-	argv := []string{
-		bin,
-		"--socket", o.socket,
-		"--profiles", o.profiles,
-		"--models-dir", o.modelsDir,
-		"--checker", o.checker,
-	}
-	if o.engineURL != "" {
-		argv = append(argv, "--engine-url", o.engineURL)
-	}
-	argv = append(argv, extra...)
-	if err := syscall.Exec(bin, argv, os.Environ()); err != nil {
-		fmt.Fprintf(o.errOut, "faf tui: exec %s: %v\n", bin, err)
-		return 1
-	}
-	return 0
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // reorderFlags allows flags before or after positional arguments.

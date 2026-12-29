@@ -287,7 +287,7 @@ jobs:
           PY
           if command -v nfpm >/dev/null 2>&1; then
             mkdir -p build/stage/bin build/stage/libexec webui/frontend/dist /tmp/nfpm-smoke
-            for b in faf-server faf-supervisor faf faf-tui faf-webui inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do
+            for b in faf-server faf-supervisor faf faf-webui inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do
               printf '#!/bin/sh\nexit 0\n' > "build/stage/bin/$b"
               chmod 0755 "build/stage/bin/$b"
             done
