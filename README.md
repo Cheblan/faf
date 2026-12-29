@@ -51,7 +51,7 @@ The packaged services listen on all IPv4 interfaces by default. The Web UI has n
 sudo systemctl start faf-server
 ```
 
-If you installed the Web UI, run `sudo systemctl start faf-webui`. Open the [local panel](http://localhost:5380/) on the same machine or `http://<server-ip>:5380/` from your LAN. For remote requests, replace `127.0.0.1` below with the server address or [use SSH](docs/INSTALL.md#remote-access).
+If you installed the Web UI, run `sudo systemctl start faf-webui`. Open the [local panel](http://localhost:5380/) on the same machine or `http://<server-ip>:5380/` from your LAN. Without the Web UI (or over SSH), run `faf` for the interactive terminal UI, or pass subcommands like `faf status`, `faf profiles list`, and `faf models remote` ([CLI & TUI docs](docs/INSTALL.md#cli--tui-faf)). For remote requests, replace `127.0.0.1` below with the server address or [use SSH](docs/INSTALL.md#remote-access).
 
 ### 3. Send a request
 
