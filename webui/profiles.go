@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"faf/webui/internal/models"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -122,7 +123,7 @@ func newApp(dir, checker, docs, static, seed, modelsDir string, rt engineRuntime
 				continue
 			}
 			if err == nil {
-				err = atomicWrite(filepath.Join(dir, target), data, 0o600)
+				err = atomicWrite(filepath.Join(dir, target), data, 0o660)
 			}
 			if err != nil {
 				return nil, err
@@ -437,10 +438,10 @@ func (a *app) defaultProfile() string {
 }
 
 func (a *app) activate(name string, data []byte) error {
-	if err := atomicWrite(a.activeConf(), data, 0o640); err != nil {
+	if err := atomicWrite(a.activeConf(), data, 0o660); err != nil {
 		return err
 	}
-	return atomicWrite(filepath.Join(a.dir, ".active"), []byte(name), 0o600)
+	return atomicWrite(filepath.Join(a.dir, ".active"), []byte(name), 0o660)
 }
 
 // values is the effective settings (defaults overlaid with the file) and the file's own.
@@ -658,7 +659,8 @@ func (a *app) save(name string, u update) (*profile, error) {
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := writeTemp(a.dir, []byte(text), info.Mode().Perm())
+	mode := info.Mode().Perm() | 0o060
+	tmp, err := writeTemp(a.dir, []byte(text), mode)
 	if err != nil {
 		return nil, err
 	}
@@ -666,7 +668,7 @@ func (a *app) save(name string, u update) (*profile, error) {
 	if err := a.check(tmp, name+".conf"); err != nil {
 		return nil, err
 	}
-	if err := atomicWrite(path+".bak", data, info.Mode().Perm()); err != nil {
+	if err := atomicWrite(path+".bak", data, mode); err != nil {
 		return nil, err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -758,7 +760,7 @@ func (a *app) create(name, text string) (*profile, error) {
 		data = append(data, '\n')
 	}
 	if a.checkerOK() {
-		tmp, err := writeTemp(a.dir, data, 0o600)
+		tmp, err := writeTemp(a.dir, data, 0o660)
 		if err != nil {
 			return nil, err
 		}
@@ -770,7 +772,7 @@ func (a *app) create(name, text string) (*profile, error) {
 			return nil, err
 		}
 	} else {
-		if err := atomicWrite(target, data, 0o600); err != nil {
+		if err := atomicWrite(target, data, 0o660); err != nil {
 			return nil, err
 		}
 	}
@@ -802,15 +804,154 @@ func (a *app) duplicate(name, source string) (*profile, error) {
 }
 
 func (a *app) delete(name string) error {
+	return a.deleteWithTarget(name, "profile")
+}
+
+type diskModelEntry struct {
+	Dir        string   `json:"dir"`
+	Path       string   `json:"path"`
+	SizeBytes  int64    `json:"size_bytes"`
+	HasPartial bool     `json:"has_partial"`
+	Weights    []string `json:"weights,omitempty"`
+	DefaultW   string   `json:"default_weights,omitempty"`
+	Profiles   []string `json:"profiles,omitempty"`
+}
+
+func (a *app) listDiskModels() []diskModelEntry {
+	root := a.modelsDir
+	if root == "" {
+		root = "/models"
+	}
+	root = filepath.Clean(root)
+	linked := make(map[string][]string)
+	for _, name := range a.names() {
+		data, err := a.read(name)
+		if err != nil {
+			continue
+		}
+		eff, _ := a.values(data)
+		if w := strings.TrimSpace(eff["weights"]); w != "" {
+			d := filepath.Clean(filepath.Dir(w))
+			linked[d] = append(linked[d], name)
+		}
+	}
+	out := []diskModelEntry{}
+	for _, m := range models.ScanLocal(root) {
+		if len(m.Weights) == 0 && !m.HasPartial {
+			continue
+		}
+		clean := filepath.Clean(m.Path)
+		out = append(out, diskModelEntry{
+			Dir:        m.Dir,
+			Path:       clean,
+			SizeBytes:  models.DirBytes(clean),
+			HasPartial: m.HasPartial,
+			Weights:    m.Weights,
+			DefaultW:   m.DefaultW,
+			Profiles:   linked[clean],
+		})
+	}
+	return out
+}
+
+func (a *app) deleteModelFolderLocked(dir string) error {
+	root := a.modelsDir
+	if root == "" {
+		root = "/models"
+	}
+	root = filepath.Clean(root)
+	dir = filepath.Clean(dir)
+	if dir == root || !strings.HasPrefix(dir, root+string(filepath.Separator)) {
+		return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
+	}
+	if filepath.Base(dir) == "prompt-cache" {
+		return fail(http.StatusForbidden, "refusing to delete prompt-cache directory")
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fail(http.StatusNotFound, "model directory not found: %s", dir)
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return fail(http.StatusBadRequest, "model path is not a directory: %s", dir)
+	}
+	a.downloads.mu.Lock()
+	dlRunning := a.downloads.job.State == "running"
+	dlID := a.downloads.job.ID
+	a.downloads.mu.Unlock()
+	if dlRunning {
+		for _, m := range a.downloads.models {
+			if m.ID == dlID && filepath.Clean(filepath.Join(root, m.Dir)) == dir {
+				return fail(http.StatusConflict, "a download is running for %s; cancel it first", filepath.Base(dir))
+			}
+		}
+	}
+	for _, other := range a.names() {
+		if !a.uses(other) {
+			continue
+		}
+		odata, oerr := a.read(other)
+		if oerr != nil {
+			continue
+		}
+		oeff, _ := a.values(odata)
+		ow := strings.TrimSpace(oeff["weights"])
+		if ow != "" && filepath.Clean(filepath.Dir(ow)) == dir {
+			return fail(http.StatusConflict, "%s is using these weights; stop the engine first", other)
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
+func (a *app) deleteDiskModel(dirName string) error {
+	if dirName == "" || dirName == "." || dirName == ".." || strings.ContainsAny(dirName, `/\`) {
+		return fail(http.StatusBadRequest, "invalid model directory name %q", dirName)
+	}
 	a.actionMu.Lock()
 	defer a.actionMu.Unlock()
 	a.profileMu.Lock()
 	defer a.profileMu.Unlock()
-	if _, err := a.read(name); err != nil {
+	root := a.modelsDir
+	if root == "" {
+		root = "/models"
+	}
+	return a.deleteModelFolderLocked(filepath.Join(filepath.Clean(root), dirName))
+}
+
+func (a *app) deleteWithTarget(name, target string) error {
+	if target == "" {
+		target = "profile"
+	}
+	if target != "profile" && target != "weights" && target != "both" {
+		return fail(http.StatusBadRequest, "invalid delete target %q (expected profile, weights, or both)", target)
+	}
+	a.actionMu.Lock()
+	defer a.actionMu.Unlock()
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
+	data, err := a.read(name)
+	if err != nil {
 		return err
 	}
-	if a.uses(name) {
+	delProfile := target == "profile" || target == "both"
+	delWeights := target == "weights" || target == "both"
+	if delProfile && a.uses(name) {
 		return fail(http.StatusConflict, "%s is running; stop the engine first", name)
 	}
-	return os.Remove(filepath.Join(a.dir, name+".conf"))
+	if delWeights {
+		effective, _ := a.values(data)
+		w := strings.TrimSpace(effective["weights"])
+		if w == "" {
+			return fail(http.StatusBadRequest, "%s has no weights path configured", name)
+		}
+		if err := a.deleteModelFolderLocked(filepath.Dir(w)); err != nil {
+			return err
+		}
+	}
+	if delProfile {
+		return os.Remove(filepath.Join(a.dir, name+".conf"))
+	}
+	return nil
 }

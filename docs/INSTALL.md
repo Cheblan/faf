@@ -168,6 +168,45 @@ curl -fsS http://127.0.0.1:5300/v1/chat/completions \
 
 Read the answer in `choices[0].message.content`. Use the model ID from `/v1/models` in your [client configuration](CLIENTS.md). To start on boot, run `sudo systemctl enable faf-server` and optionally `sudo systemctl enable faf-webui`.
 
+## CLI & TUI (`faf`)
+
+The `faf` package and engine container image include the standalone `faf` binary (zero Web UI required). Run `faf` with no arguments in a terminal to open the interactive TUI, or pass a subcommand for scripting (`--json` for machine-readable output):
+
+```bash
+faf                                         # interactive TUI (Status, Profiles, Models, Logs)
+faf status                                  # supervisor state, active profile, live metrics
+faf --json status                           # JSON output for scripts / plugins
+faf start | stop | restart                  # control faf-server via faf-supervisor
+faf logs --tail 100 -f                      # tail / follow engine logs
+
+faf profiles list | templates | show <name>
+faf profiles new <name> [--template FILE | --from NAME | --weights PATH] [--activate]
+faf profiles edit <name>                    # uses $VISUAL / $EDITOR / nano, validates with cfgcheck
+faf profiles use <name> [--no-restart]
+faf profiles check [name] | rm <name>
+
+faf models list                             # catalog + local .faf dirs + linked profiles
+faf models remote [--collection SLUG | --author USER]
+faf models pull <id|owner/repo|hf-url> [--weights FILE] [--models-dir DIR | --dir DIR]
+faf models verify <id|owner/repo|hf-url> [--weights FILE] [--models-dir DIR | --dir DIR]
+faf models rm <id|dir> -y
+faf autostart [status|on|off]
+```
+
+With Compose, `faf` talks directly to the containerized supervisor over `/run/faf/control.sock` (no `podman.sock` or `faf-webui` required):
+
+```bash
+podman compose exec -it faf faf
+podman compose exec faf faf status
+podman compose run --rm --entrypoint faf faf models pull mistral5-nano
+```
+
+To run `faf` without `sudo` after a manual package install, add your user to group `faf`:
+
+```bash
+sudo usermod -aG faf "$USER" && newgrp faf
+```
+
 ## Manual downloads
 
 For a source build, container or offline transfer, use the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The revisions match the installer's checksums.

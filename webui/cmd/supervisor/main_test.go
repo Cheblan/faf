@@ -66,6 +66,13 @@ func TestAutostartBeforeDownload(t *testing.T) {
 	if err := s.checkAutostart(); err != nil {
 		t.Fatal(err)
 	}
+	// state.json takes precedence over legacy .webui.json.
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"autostart_on_boot":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkAutostart(); err == nil || !strings.Contains(err.Error(), "autostart_on_boot is disabled") {
+		t.Fatalf("expected state.json false to override legacy .webui.json, got %v", err)
+	}
 }
 
 func TestSupervisorLifecycleAndLogs(t *testing.T) {

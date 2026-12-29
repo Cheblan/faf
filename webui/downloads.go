@@ -6,20 +6,15 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"faf/webui/internal/models"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -27,22 +22,11 @@ import (
 	"time"
 )
 
-//go:embed models.json
-var catalogJSON []byte
+var catalogJSON = models.CatalogJSON
 
-const defaultHFBase = "https://huggingface.co"
+const defaultHFBase = models.DefaultHFBase
 
-var (
-	hfRepoRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$`)
-	hfCompanions = []string{
-		"tokenizer.json",
-		"tekken.json",
-		"config.json",
-		"preprocessor_config.json",
-		"vision.faf",
-		"ngram.table",
-	}
-)
+var hfCompanions = models.Companions
 
 type modelFile struct {
 	Name    string      `json:"name"`
@@ -186,55 +170,11 @@ func (a *app) initDownloads() error {
 	return nil
 }
 
-func validHFRepo(repo string) bool {
-	if !hfRepoRE.MatchString(repo) {
-		return false
-	}
-	return !strings.Contains(repo, "..") && !strings.Contains(repo, "--") &&
-		!strings.HasSuffix(repo, ".git") && !strings.HasSuffix(repo, ".") && !strings.HasSuffix(repo, "-")
-}
+func validHFRepo(repo string) bool { return models.ValidHFRepo(repo) }
 
-func validModelFilename(name string) bool {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return false
-	}
-	return path.Base(name) == name && !strings.HasPrefix(name, ".")
-}
+func validModelFilename(name string) bool { return models.ValidFilename(name) }
 
-// parseHFURL parses a Hugging Face repo URL or direct resolve URL strictly into (repo, ref, file).
-func parseHFURL(raw string) (repo, ref, file string, err error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return "", "", "", errors.New("invalid Hugging Face URL")
-	}
-	host := strings.ToLower(u.Hostname())
-	if u.Scheme != "https" || (host != "huggingface.co" && host != "hf.co") {
-		return "", "", "", errors.New("only https://huggingface.co or https://hf.co URLs are allowed")
-	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) < 2 {
-		return "", "", "", errors.New("expected https://huggingface.co/<owner>/<repo>")
-	}
-	repo = parts[0] + "/" + parts[1]
-	if !validHFRepo(repo) {
-		return "", "", "", errors.New("invalid Hugging Face repository name")
-	}
-	switch {
-	case len(parts) == 2:
-		return repo, "", "", nil
-	case len(parts) >= 5 && (parts[2] == "resolve" || parts[2] == "blob"):
-		ref = parts[3]
-		file = strings.Join(parts[4:], "/")
-		if !validModelFilename(file) || !strings.HasSuffix(file, ".faf") || file == "vision.faf" {
-			return "", "", "", errors.New("direct URL must point to a root-level model weights .faf file")
-		}
-		return repo, ref, file, nil
-	case len(parts) == 4 && parts[2] == "tree":
-		return repo, parts[3], "", nil
-	default:
-		return "", "", "", errors.New("unsupported Hugging Face URL format")
-	}
-}
+func parseHFURL(raw string) (repo, ref, file string, err error) { return models.ParseHFURL(raw) }
 
 func (d *downloadManager) resolveRepo(ctx context.Context, repo string) (hfRepoInfo, error) {
 	if !validHFRepo(repo) {
@@ -366,13 +306,7 @@ func (a *app) inspectHFSource(ctx context.Context, repo, rawURL, wantedWeights s
 	}, nil
 }
 
-func repoDirName(repo string) string {
-	_, name, ok := strings.Cut(repo, "/")
-	if !ok || !validModelFilename(name) {
-		return ""
-	}
-	return name
-}
+func repoDirName(repo string) string { return models.RepoDirName(repo) }
 
 func (a *app) catalogWeights(id string) string {
 	path := filepath.Join(a.dir, id+".conf")
@@ -623,17 +557,11 @@ func (a *app) checksumIssue(files []pathCheckRequest) *pathCheckResult {
 }
 
 func (f modelFile) partialTag(revision string) string {
-	if len(f.SHA256) >= 12 {
-		return f.SHA256[:12]
-	}
-	if len(revision) >= 12 {
-		return revision[:12]
-	}
-	return "live"
+	return models.File{Name: f.Name, Size: f.Size, SHA256: f.SHA256}.PartialTag(revision)
 }
 
 func (f modelFile) partial(revision string) string {
-	return "." + f.Name + "." + f.partialTag(revision) + ".part"
+	return models.File{Name: f.Name, Size: f.Size, SHA256: f.SHA256}.PartialName(revision)
 }
 
 var (
@@ -642,17 +570,7 @@ var (
 )
 
 func (f modelFile) safe(info fs.FileInfo, partial bool) bool {
-	if !info.Mode().IsRegular() {
-		return false
-	}
-	if f.Size > 0 && info.Size() > f.Size {
-		return false
-	}
-	if !partial {
-		return f.Size == 0 || info.Size() == f.Size
-	}
-	stat := info.Sys().(*syscall.Stat_t)
-	return stat.Nlink == 1 && int(stat.Uid) == os.Geteuid()
+	return models.SafeInfo(info, f.Size, partial)
 }
 
 func openModelRoot(root string) (*os.Root, error) {
@@ -782,189 +700,32 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 }
 
 func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, f *modelFile, verifyOnly bool) (string, error) {
-	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-	partName := f.partial(revision)
-	file, err := dir.OpenFile(f.Name, os.O_RDONLY|flags, 0)
-	existing := err == nil
-	if !verifyOnly && errors.Is(err, fs.ErrNotExist) {
-		file, err = dir.OpenFile(partName, os.O_CREATE|os.O_RDWR|flags, 0o644)
-	}
+	mf := models.File{Name: f.Name, Size: f.Size, SHA256: f.SHA256}
+	res, err := models.FetchFile(ctx, dir, downloadURL, revision, &mf, models.FetchConfig{
+		Client:     &d.client,
+		VerifyOnly: verifyOnly,
+		Retry:      true,
+		Streams:    models.ResolveStreams(0),
+		OnPhase: func(phase string) {
+			d.mu.Lock()
+			d.job.Phase = phase
+			d.mu.Unlock()
+		},
+		OnBytes: func(n int64) {
+			d.mu.Lock()
+			d.job.Bytes += n
+			d.mu.Unlock()
+		},
+	})
 	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !f.safe(info, !existing) {
-		return "", errors.New("unsafe partial or destination file")
-	}
-	if !existing {
-		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			return "", err
-		}
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	const idle = 3 * time.Minute
-	timer := time.AfterFunc(idle, cancel)
-	defer timer.Stop()
-	hash := sha256.New()
-	needHash := f.SHA256 != ""
-	progress := func(n int64) error {
-		timer.Reset(idle)
-		d.mu.Lock()
-		d.job.Bytes += n
-		d.mu.Unlock()
-		return ctx.Err()
-	}
-	copyBytes := func(dst io.Writer, src io.Reader, length int64) error {
-		for length > 0 {
-			n, err := io.CopyN(dst, src, min(length, 4<<20))
-			if ctxErr := progress(n); ctxErr != nil {
-				return ctxErr
-			}
-			if err != nil {
-				return err
-			}
-			length -= n
-		}
-		return nil
-	}
-	offset := info.Size()
-	if needHash {
-		if err := copyBytes(hash, file, offset); err != nil {
-			return "", err
-		}
-	} else {
-		if _, err := file.Seek(offset, io.SeekStart); err != nil {
-			return "", err
-		}
-		if err := progress(offset); err != nil {
-			return "", err
-		}
-	}
-	if !existing && (f.Size == 0 || offset < f.Size) {
-		d.mu.Lock()
-		d.job.Phase = "downloading"
-		d.mu.Unlock()
-		resp, err := d.request(ctx, downloadURL, offset, f.Size)
-		if err != nil {
-			return "", err
-		}
-		defer resp.Body.Close()
-		if offset > 0 && resp.StatusCode == 200 {
-			if _, err := file.Seek(0, io.SeekStart); err != nil {
-				return "", err
-			}
-			hash.Reset()
-			_ = progress(-offset)
-			offset = 0
-		}
-		dst := io.Writer(file)
-		if needHash {
-			dst = io.MultiWriter(file, hash)
-		}
-		if f.Size > 0 {
-			if err := copyBytes(dst, resp.Body, f.Size-offset); err != nil {
-				return "", fmt.Errorf("download interrupted, retry to resume: %w", err)
-			}
-		} else {
-			buf := make([]byte, 4<<20)
-			for {
-				n, rerr := resp.Body.Read(buf)
-				if n > 0 {
-					if _, werr := dst.Write(buf[:n]); werr != nil {
-						return "", werr
-					}
-					if ctxErr := progress(int64(n)); ctxErr != nil {
-						return "", ctxErr
-					}
-				}
-				if errors.Is(rerr, io.EOF) {
-					break
-				}
-				if rerr != nil {
-					return "", fmt.Errorf("download interrupted, retry to resume: %w", rerr)
-				}
-			}
-		}
-	}
-	if needHash && hex.EncodeToString(hash.Sum(nil)) != f.SHA256 {
-		if existing {
+		if errors.Is(err, models.ErrExistingChecksum) {
 			return "", errExistingChecksum
 		}
-		_ = dir.Remove(partName)
-		return "", errors.New("SHA256 mismatch against Hugging Face LFS digest, retry to download again")
-	}
-	// Check .faf header compatibility for weights files (magic, version 1..7, known encodings/arch).
-	formatSummary := ""
-	if strings.HasSuffix(f.Name, ".faf") && f.Name != "vision.faf" {
-		checkPath := filepath.Join(dir.Name(), f.Name)
-		if !existing {
-			checkPath = filepath.Join(dir.Name(), partName)
-		}
-		hdr, err := checkFafCompat(checkPath)
-		if err != nil {
-			if !existing {
-				_ = dir.Remove(partName)
-			}
+		if errors.Is(err, models.ErrIncompatibleFaf) {
 			return "", fmt.Errorf("%w: %v", errIncompatibleFaf, err)
 		}
-		formatSummary = hdr.Summary()
-	}
-	if existing {
-		f.checked = info
-		return formatSummary, nil
-	}
-	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := file.Sync(); err != nil {
-		return "", err
-	}
-	f.checked, err = file.Stat()
-	if err != nil {
-		return "", err
-	}
-	if err := dir.Link(partName, f.Name); err != nil {
-		return "", err
-	}
-	return formatSummary, dir.Remove(partName)
-}
-
-func (d *downloadManager) request(ctx context.Context, downloadURL string, offset, size int64) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept-Encoding", "identity")
-	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-	}
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return nil, errors.New("cannot reach Hugging Face, check network and TLS certificates")
-	}
-	expected := size
-	switch resp.StatusCode {
-	case http.StatusPartialContent:
-		if size > 0 && resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size) {
-			resp.Body.Close()
-			return nil, errors.New("unexpected byte range")
-		}
-		if size > 0 {
-			expected -= offset
-		}
-	case http.StatusOK:
-	default:
-		resp.Body.Close()
-		return nil, fmt.Errorf("Hugging Face returned HTTP %d", resp.StatusCode)
-	}
-	if size > 0 && resp.ContentLength >= 0 && resp.ContentLength != expected {
-		resp.Body.Close()
-		return nil, errors.New("unexpected response size")
-	}
-	return resp, nil
+	f.checked = res.Info
+	return res.Format, nil
 }

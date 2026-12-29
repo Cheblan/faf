@@ -439,6 +439,63 @@ func TestDuplicateAndDelete(t *testing.T) {
 	}
 }
 
+func TestDeleteProfileTargets(t *testing.T) {
+	e := newEnv(t, time.Second)
+	modelsRoot := t.TempDir()
+	e.app.modelsDir = modelsRoot
+
+	dirA := filepath.Join(modelsRoot, "model-a")
+	dirB := filepath.Join(modelsRoot, "model-b")
+	outsideDir := t.TempDir()
+	must(t, os.MkdirAll(dirA, 0o755))
+	must(t, os.MkdirAll(dirB, 0o755))
+	must(t, os.WriteFile(filepath.Join(dirA, "weights.faf"), []byte("a"), 0o644))
+	must(t, os.WriteFile(filepath.Join(dirB, "weights.faf"), []byte("b"), 0o644))
+	must(t, os.WriteFile(filepath.Join(outsideDir, "weights.faf"), []byte("x"), 0o644))
+
+	must(t, os.WriteFile(filepath.Join(e.app.dir, "pa.conf"), []byte("weights = "+filepath.Join(dirA, "weights.faf")+"\n"), 0o660))
+	must(t, os.WriteFile(filepath.Join(e.app.dir, "pb.conf"), []byte("weights = "+filepath.Join(dirB, "weights.faf")+"\n"), 0o660))
+	must(t, os.WriteFile(filepath.Join(e.app.dir, "pout.conf"), []byte("weights = "+filepath.Join(outsideDir, "weights.faf")+"\n"), 0o660))
+
+	// Invalid target
+	e.call("DELETE", "/api/profiles/pa?target=bogus", nil, 400)
+	// Outside modelsDir refused
+	e.call("DELETE", "/api/profiles/pout?target=weights", nil, 403)
+	if _, err := os.Stat(filepath.Join(outsideDir, "weights.faf")); err != nil {
+		t.Fatalf("outside file should remain: %v", err)
+	}
+	// Weights only keeps pa.conf
+	e.call("DELETE", "/api/profiles/pa?target=weights", nil, 200)
+	if _, err := os.Stat(dirA); !os.IsNotExist(err) {
+		t.Fatalf("expected dirA deleted, got err=%v", err)
+	}
+	e.get("/api/profiles/pa")
+	// Both deletes pb.conf and dirB
+	e.call("DELETE", "/api/profiles/pb?target=both", nil, 200)
+	if _, err := os.Stat(dirB); !os.IsNotExist(err) {
+		t.Fatalf("expected dirB deleted, got err=%v", err)
+	}
+	e.call("GET", "/api/profiles/pb", nil, 404)
+
+	// Unlinked & partial folders via /api/models/disk
+	partDir := filepath.Join(modelsRoot, "partial-model")
+	cacheDir := filepath.Join(modelsRoot, "prompt-cache")
+	must(t, os.MkdirAll(partDir, 0o755))
+	must(t, os.MkdirAll(cacheDir, 0o755))
+	must(t, os.WriteFile(filepath.Join(partDir, ".weights.faf.abc.part"), []byte("12345"), 0o644))
+	disk := e.get("/api/models/disk")
+	items, _ := disk["models"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 disk model folder, got %v", items)
+	}
+	e.call("DELETE", "/api/models/disk/prompt-cache", nil, 403)
+	e.call("DELETE", "/api/models/disk/..%2Fetc", nil, 400)
+	e.call("DELETE", "/api/models/disk/partial-model", nil, 200)
+	if _, err := os.Stat(partDir); !os.IsNotExist(err) {
+		t.Fatalf("expected partial-model deleted, got err=%v", err)
+	}
+}
+
 func TestWithoutTheChecker(t *testing.T) {
 	e := newEnv(t, time.Second)
 	before := e.file("alpha.conf")

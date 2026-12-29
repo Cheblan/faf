@@ -48,12 +48,14 @@ RUN cmake --preset prod && \
     cmake --build --preset tools
 
 # Stage binaries and configs
-RUN mkdir -p /opt/faf/bin /opt/faf/share && \
+RUN mkdir -p /opt/faf/bin /opt/faf/libexec /opt/faf/share && \
     for b in faf-server inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do \
         test -x build/prod/$b || { echo "Containerfile: build/prod/$b missing"; exit 1; }; \
         cp build/prod/$b /opt/faf/bin/; \
     done && \
     (cd /src/webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /opt/faf/bin/faf-supervisor ./cmd/supervisor) && \
+    (cd /src/webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /opt/faf/bin/faf ./cmd/faf) && \
+    g++ -O2 -std=c++20 -static-libstdc++ -static-libgcc -I. webui/cfgcheck.cpp serve/server_config.cpp -o /opt/faf/libexec/cfgcheck && \
     cp deploy/faf-server*.conf /opt/faf/ && \
     cp -r presets /opt/faf/ && \
     cp LICENSE THIRD_PARTY.md /opt/faf/share/
@@ -69,10 +71,14 @@ RUN bash /tmp/make-rootfs.sh /rootfs
 FROM scratch AS runtime
 
 COPY --from=rootfs /rootfs/ /
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 ENV PATH=/opt/faf/bin:/usr/bin \
     LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib/llvm/lib:/usr/lib \
     FAF_MODELS_DIR=/models \
+    FAF_PROFILES_DIR=/profiles \
+    FAF_SEED_DIR=/opt/faf \
+    FAF_CHECKER=/opt/faf/libexec/cfgcheck \
     HSA_DISABLE_COREDUMP_ON_EXCEPTION=1
 
 LABEL org.opencontainers.image.source="https://github.com/Cheblan/faf"

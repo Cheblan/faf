@@ -519,10 +519,36 @@ if (( !download_only )) && command -v ldd >/dev/null; then
 fi
 
 selected=no
+added_faf_group=
+if (( !download_only )); then
+    target_user=${SUDO_USER:-}
+    if [[ -z $target_user && EUID -ne 0 ]]; then
+        target_user=${USER:-$(id -un 2>/dev/null || true)}
+    fi
+    if [[ -n $target_user && $target_user != root ]] && command -v usermod >/dev/null 2>&1 && id "$target_user" >/dev/null 2>&1; then
+        if ! id -nG "$target_user" 2>/dev/null | tr ' ' '\n' | grep -qx faf; then
+            if root usermod -aG faf "$target_user" 2>/dev/null; then
+                added_faf_group=$target_user
+            fi
+        fi
+    fi
+fi
 if [[ $model != none ]]; then
     bundle "$model" "${qwen4_file:-$custom_weights}"
     echo "Downloading $model into $models/$dir"
     printf 'To resume without changing the installed release, rerun this installer with\n  --download-only --model %s --models-dir %q\n' "$model" "$models"
+    if command -v faf >/dev/null 2>&1; then
+        faf_ref=$model
+        if [[ $model == custom ]]; then faf_ref=$custom_repo; fi
+        faf_args=(models pull "$faf_ref" --dir "$models/$dir")
+        if [[ -n ${qwen4_file:-$custom_weights} ]]; then
+            faf_args+=(--weights "${qwen4_file:-$custom_weights}")
+        fi
+        root runuser -u faf-webui -g faf -- env \
+            FAF_HF_API_BASE="$hf_api_base" \
+            FAF_HF_DOWNLOAD_BASE="$hf_dl_base" \
+            faf "${faf_args[@]}"
+    else
     # Change directory before dropping privileges so a private parent stays private.
     # shellcheck disable=SC2016
     root bash -ec 'cd -- "$1"; [[ $(pwd -P) == "$1" ]] || { echo "Model directory changed" >&2; exit 1; }
@@ -631,6 +657,7 @@ while read -r file size hash; do
     exec 9>&-
 done <<< "$2"
 DOWNLOAD
+    fi
 fi
 if [[ $model != none || ( $webui == yes && $upgrade == no ) ]]; then
     # The profile can change during a long transfer. Never prompt again if sudo expired.
@@ -717,5 +744,8 @@ if [[ $webui == yes || $start_server == yes ]]; then
 fi
 if [[ $upgrade == yes ]]; then
     echo 'Existing profiles and listen addresses are preserved. Running services pick up changes on restart.'
+fi
+if [[ -n ${added_faf_group:-} ]]; then
+    echo "Added $added_faf_group to group faf. Re-login or run 'newgrp faf' to use 'faf' without sudo."
 fi
 }

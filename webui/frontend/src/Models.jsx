@@ -307,7 +307,7 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
             label={serving ? 'Stop the engine to delete its profile' : `Delete ${profile.name}`}
             icon={DeleteOutlineRounded}
             disabled={offline || serving}
-            onClick={() => onDelete(profile.name)}
+            onClick={() => onDelete(profile)}
           />
         </Box>
       </Box>
@@ -417,26 +417,167 @@ function NewProfileDialog({ profiles, template, onClose, onDone }) {
   );
 }
 
+function modelDirOf(weights) {
+  if (!weights) return '';
+  const i = weights.lastIndexOf('/');
+  return i > 0 ? weights.slice(0, i) : '';
+}
+
+function DeleteProfileDialog({ profile, profiles, onClose, onDone, notify }) {
+  const dir = modelDirOf(profile.weights);
+  const canDeleteWeights = Boolean(dir && profile.weights_ok);
+  const [target, setTarget] = useState('profile');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  const sharedWith = dir
+    ? profiles.filter((p) => p.name !== profile.name && modelDirOf(p.weights) === dir).map((p) => p.name)
+    : [];
+
+  const options = [
+    {
+      id: 'profile',
+      title: 'Profile only',
+      desc: `Removes ${profile.name}.conf. Model files stay.`,
+      disabled: false,
+    },
+    {
+      id: 'weights',
+      title: 'Weights only',
+      desc: dir
+        ? `Deletes ${dir}${profile.weights_bytes ? ` (${gib(profile.weights_bytes)})` : ''}. Keeps ${profile.name}.conf.`
+        : 'No model weights path configured.',
+      disabled: !canDeleteWeights,
+    },
+    {
+      id: 'both',
+      title: 'Profile + weights',
+      desc: dir
+        ? `Deletes both ${profile.name}.conf and ${dir}${profile.weights_bytes ? ` (${gib(profile.weights_bytes)})` : ''}.`
+        : 'No model weights path configured.',
+      disabled: !canDeleteWeights,
+    },
+  ];
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const qs = target === 'profile' ? '' : `?target=${encodeURIComponent(target)}`;
+      await api(profileUrl(profile.name) + qs, { method: 'DELETE' });
+      const msg =
+        target === 'weights'
+          ? `Deleted weights for ${profile.name}`
+          : target === 'both'
+            ? `Deleted ${profile.name} and weights`
+            : `Deleted ${profile.name}`;
+      onDone(msg);
+      onClose();
+    } catch (e) {
+      setError(e.message);
+      notify?.(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open onClose={busy ? undefined : onClose} maxWidth="xs" fullWidth>
+      <DialogTitle>Delete {profile.name}?</DialogTitle>
+      <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+        {options.map((opt) => {
+          const selected = target === opt.id;
+          return (
+            <Box
+              key={opt.id}
+              component="button"
+              type="button"
+              disabled={opt.disabled || busy}
+              onClick={() => setTarget(opt.id)}
+              sx={{
+                textAlign: 'left',
+                width: '100%',
+                p: 1.5,
+                borderRadius: 2,
+                cursor: opt.disabled ? 'not-allowed' : 'pointer',
+                opacity: opt.disabled ? 0.45 : 1,
+                backgroundColor: selected ? 'rgba(238, 119, 152, 0.14)' : 'rgba(255, 255, 255, 0.03)',
+                border: '1px solid',
+                borderColor: selected ? 'rgba(238, 119, 152, 0.55)' : 'rgba(255, 255, 255, 0.10)',
+                color: 'inherit',
+                font: 'inherit',
+              }}
+            >
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                {opt.title}
+              </Typography>
+              <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block', mt: 0.25, wordBreak: 'break-all' }}>
+                {opt.desc}
+              </Typography>
+            </Box>
+          );
+        })}
+        {target !== 'profile' && sharedWith.length > 0 && (
+          <Alert severity="warning" sx={{ mt: 0.5 }}>
+            Also used by: {sharedWith.join(', ')}.
+          </Alert>
+        )}
+        {error && (
+          <Alert severity="error" sx={{ mt: 0.5 }}>
+            {error}
+          </Alert>
+        )}
+      </DialogContent>
+      <DialogActions sx={{ px: 3, pb: 2.5 }}>
+        <Button onClick={onClose} disabled={busy}>
+          Cancel
+        </Button>
+        <Button variant="contained" color="primary" onClick={submit} disabled={busy}>
+          {target === 'weights' ? 'Delete weights' : target === 'both' ? 'Delete both' : 'Delete'}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 export default function Models({ data, scanDirs, offline, pending, ask, notify, refresh, onAction, onEdit, downloads }) {
   const [source, setSource] = useState(null);
   const [creating, setCreating] = useState(null);
+  const [deleting, setDeleting] = useState(null);
+  const [diskModels, setDiskModels] = useState([]);
 
   const [notice, setNotice] = useState('');
 
-  const remove = (name) =>
+  const loadDisk = async () => {
+    try {
+      const res = await api('/api/models/disk');
+      setDiskModels(Array.isArray(res?.models) ? res.models : []);
+    } catch {
+      setDiskModels([]);
+    }
+  };
+
+  useEffect(() => {
+    if (!offline) loadDisk();
+  }, [offline, data?.profiles?.length, downloads?.job?.state]);
+
+  const extraDisk = diskModels.filter((m) => m.has_partial || !m.profiles || m.profiles.length === 0);
+
+  const removeDiskFolder = (m) =>
     ask({
-      title: `Delete ${name}?`,
-      body: `Removes ${name}.conf. Model files stay.`,
-      confirm: 'Delete',
+      title: `Delete ${m.dir}?`,
+      body: `Deletes ${m.path}${m.size_bytes ? ` (${gib(m.size_bytes)})` : ''}, including any partial downloads.`,
+      confirm: 'Delete files',
       danger: true,
       onConfirm: async () => {
         try {
-          await api(profileUrl(name), { method: 'DELETE' });
-          setNotice(`Deleted ${name}`);
+          await api(`/api/models/disk/${encodeURIComponent(m.dir)}`, { method: 'DELETE' });
+          setNotice(`Deleted ${m.dir}`);
         } catch (e) {
           notify(e.message);
         }
-        refresh();
+        await refresh();
+        loadDisk();
       },
     });
 
@@ -501,7 +642,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
               onAction={onAction}
               onEdit={onEdit}
               onDuplicate={setSource}
-              onDelete={remove}
+              onDelete={setDeleting}
             />
           ))}
         </Box>
@@ -529,6 +670,65 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
             setNotice(`Created ${name}`);
           }}
         />
+      )}
+
+      {deleting && (
+        <DeleteProfileDialog
+          profile={deleting}
+          profiles={data?.profiles ?? []}
+          onClose={() => setDeleting(null)}
+          notify={notify}
+          onDone={async (msg) => {
+            setNotice(msg);
+            await refresh();
+            loadDisk();
+          }}
+        />
+      )}
+
+      {extraDisk.length > 0 && (
+        <Box sx={{ mt: 3 }}>
+          <Typography variant="subtitle2" sx={{ color: 'text.secondary', mb: 1, fontWeight: 600 }}>
+            Unlinked &amp; partial model folders
+          </Typography>
+          <Box component="ul" sx={{ listStyle: 'none', p: 0, m: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
+            {extraDisk.map((m) => {
+              const status = m.has_partial && !m.default_weights ? 'Partial download' : m.has_partial ? `${m.default_weights} + partial` : m.default_weights;
+              return (
+                <Box
+                  component="li"
+                  key={m.dir}
+                  sx={{
+                    ...cardSurface,
+                    px: 2,
+                    py: 1.25,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 2,
+                  }}
+                >
+                  <Box sx={{ flex: 1, minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 600, wordBreak: 'break-all' }}>
+                      {m.dir}
+                    </Typography>
+                    <Typography variant="caption" sx={{ color: 'text.secondary', fontFamily: mono, display: 'block', wordBreak: 'break-all' }}>
+                      {status} · {m.path}
+                    </Typography>
+                  </Box>
+                  <Typography variant="body2" sx={{ fontFamily: mono, color: 'text.secondary', whiteSpace: 'nowrap' }}>
+                    {gib(m.size_bytes)}
+                  </Typography>
+                  <IconAction
+                    label={`Delete ${m.dir}`}
+                    icon={DeleteOutlineRounded}
+                    disabled={offline}
+                    onClick={() => removeDiskFolder(m)}
+                  />
+                </Box>
+              );
+            })}
+          </Box>
+        </Box>
       )}
     </section>
   );

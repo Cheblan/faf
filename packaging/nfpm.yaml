@@ -19,6 +19,14 @@ contents:
     dst: /usr/bin/faf-supervisor
     file_info:
       mode: 0755
+  - src: build/stage/bin/faf
+    dst: /usr/bin/faf
+    file_info:
+      mode: 0755
+  - src: build/stage/libexec/cfgcheck
+    dst: /usr/libexec/faf/cfgcheck
+    file_info:
+      mode: 0755
   - src: packaging/scripts/faf-allow
     dst: /usr/bin/faf-allow
     file_info:
@@ -122,3 +130,7 @@ overrides:
 scripts:
   postinstall: packaging/scripts/postinstall.sh
   preremove: packaging/scripts/preremove.sh
+
+archlinux:
+  scripts:
+    postupgrade: packaging/scripts/postinstall.sh

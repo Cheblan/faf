@@ -56,6 +56,7 @@ jobs:
             WEBUI_VER="${GITHUB_REF_NAME#v}"
           fi
           (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/faf-supervisor ./cmd/supervisor)
+          (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w -X main.buildVersion=${WEBUI_VER}" -o ../build/stage/bin/faf ./cmd/faf)
           (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w -X main.buildVersion=${WEBUI_VER}" -o ../build/stage/bin/faf-webui .)
           (cd webui/frontend && npm ci --offline && npm run build)
 
@@ -135,8 +136,8 @@ jobs:
             done
           done
 
-          # Reuse only the two CGO-disabled Go binaries and the static frontend.
-          mv build/stage/bin/faf-{supervisor,webui} build/trixie/bin/
+          # Reuse only the CGO-disabled Go binaries and the static frontend.
+          mv build/stage/bin/faf-{supervisor,webui} build/stage/bin/faf build/trixie/bin/
           mv build/stage build/native
           mv build/trixie build/stage
           for cfg in packaging/nfpm.yaml packaging/nfpm-webui.yaml; do

@@ -298,7 +298,7 @@ printf '%s\\n' "$dir" "$source" "$files"
 
     def test_bundles(self):
         root = INSTALLER.parent
-        catalog = root / "webui/models.json"
+        catalog = root / "webui/internal/models/models.json"
         for profile in (root / "deploy").glob("faf-server.*.conf"):
             model = profile.name[len("faf-server."):-len(".conf")]
             self.template.write_text(profile.read_text())
@@ -615,6 +615,35 @@ exec sleep 15
     def test_no_terminal(self):
         self.assertIn("--yes", self.install().stderr)
         self.assertFalse((self.root / "urls").exists())
+
+    def test_auto_add_user_to_faf_group(self):
+        script = INSTALLER.read_text()
+        start = script.index("added_faf_group=")
+        end = script.index("if [[ $model != none ]]; then\n    bundle", start)
+        block = script[start:end]
+        for sudo_user, groups, want_add in (
+            ("alice", "alice wheel", True),
+            ("bob", "bob faf wheel", False),
+            ("root", "root", False),
+        ):
+            with self.subTest(sudo_user=sudo_user, groups=groups):
+                with tempfile.TemporaryDirectory() as d:
+                    log = Path(d) / "usermod.log"
+                    harness = (
+                        f"set -euo pipefail\ndownload_only=0\nSUDO_USER={sudo_user}\n"
+                        f"id() {{ if [[ $1 == -nG ]]; then echo '{groups}'; else echo 'uid=1000'; fi; }}\n"
+                        f"usermod() {{ echo \"$*\" >> '{log}'; }}\n"
+                        f"root() {{ \"$@\"; }}\n"
+                        + block
+                        + 'printf "ADDED=%s\\n" "$added_faf_group"\n'
+                    )
+                    res = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=True)
+                    if want_add:
+                        self.assertEqual(res.stdout.strip(), f"ADDED={sudo_user}")
+                        self.assertEqual(log.read_text().strip(), f"-aG faf {sudo_user}")
+                    else:
+                        self.assertEqual(res.stdout.strip(), "ADDED=")
+                        self.assertFalse(log.exists())
 
     def test_invalid_input(self):
         for args in (["--bogus"], ["--version", "../latest"], ["--model", "unknown"],

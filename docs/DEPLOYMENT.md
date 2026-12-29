@@ -19,14 +19,15 @@ The configuration check needs no weights. The engine still targets Zen 5 and AMD
 
 ## Web UI access
 
-The packaged Web UI listens on `0.0.0.0:5380` by default. A saved address in `/var/lib/faf/profiles/.webui.json` takes precedence. The panel has no password. Restrict access to trusted devices before starting it. Use `http://localhost:5380/` on the host or `http://<server-ip>:5380/` on your LAN. You can start the panel before the supervisor and connect to the engine once `faf-server.service` starts.
+The packaged Web UI listens on `0.0.0.0:5380` by default. A saved address in `/var/lib/faf/profiles/state.json` (or legacy `.webui.json`) takes precedence. The panel has no password. Restrict access to trusted devices before starting it. Use `http://localhost:5380/` on the host or `http://<server-ip>:5380/` on your LAN. You can start the panel before the supervisor and connect to the engine once `faf-server.service` starts.
 
 ## Service accounts
 
 The systemd packaging runs two separate unprivileged accounts (`packaging/systemd/faf.sysusers`):
 
 - **`faf`** (group `faf`, supplementary groups `render`, `video`) — runs `faf-supervisor` and `faf-server`.
-- **`faf-webui`** (group `faf`) — runs `faf-webui`, reads model directories, writes profiles under `/var/lib/faf/profiles`, and talks to the supervisor over `/run/faf/control.sock`.
+- **`faf-webui`** (group `faf`) — runs `faf-webui`, reads model directories, writes profiles under `/var/lib/faf/profiles` (mode `0660`, dir `2770` setgid), and talks to the supervisor over `/run/faf/control.sock`.
+- **Interactive / CLI users:** `install.sh` adds the invoking non-root user to group `faf` (re-login or run `newgrp faf`). For manual package installs, run `sudo usermod -aG faf "$USER" && newgrp faf` to run `faf` (CLI/TUI) without `sudo`.
 
 ## 1. Model access
 

@@ -30,7 +30,7 @@ dpkg-query -L faf faf-webui | while IFS= read -r bin; do
     echo "Checking $bin"
     case "$bin" in
         /usr/bin/faf-allow) bash -n "$bin" ;;
-        /usr/bin/faf-supervisor|/usr/bin/faf-webui) "$bin" --help >/dev/null ;;
+        /usr/bin/faf-supervisor|/usr/bin/faf-webui|/usr/bin/faf) "$bin" --help >/dev/null ;;
         *)
             deps=$(runuser -u faf -- ldd -r "$bin" 2>&1) || { echo "$deps" >&2; exit 1; }
             if [[ $deps == *"not found"* || $deps == *"undefined symbol"* ]]; then
