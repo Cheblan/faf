@@ -284,7 +284,17 @@ sequenceDiagram
 
 ## 9. Reproducibility Standard Commands
 
-All benchmark scripts are version-controlled in `tools/` and `tools/bench/` (run against a server started with `prompt-cache = off`):
+Use the single stdlib-only CLI entrypoint ([`tools/faf_bench.py`](../tools/faf_bench.py)) against any server started with `prompt-cache = off`:
+
+```bash
+# Quick smoke (P1..P6 greedy determinism n=2 + agentic sanity E1..E11)
+python3 tools/faf_bench.py quick --url http://127.0.0.1:5300
+
+# Full standardized suite (solo, prefill, multislot, mixed, agentic, stress)
+python3 tools/faf_bench.py all --url http://127.0.0.1:5300 --out bench_report.json
+```
+
+Individual suites are also selectable as subcommands (`solo`, `prefill`, `multislot`, `mixed`, `agentic`, `stress`) or invoked directly via `tools/bench/` and `tools/`. Developer C++/HIP kernel microbenchmarks live separately under [`tools/microbench/`](../tools/README.md).
 
 ```bash
 MODEL=qwen4-35b-a3b   # or qwen3.8-flash-next

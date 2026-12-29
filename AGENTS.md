@@ -254,6 +254,7 @@ Alongside the 6 standardized prose/coding prompts (`P1..P6`), all speculative de
 | **`E11`** | Abstention (Negative control) | `serve/suffix_draft.hpp` with `edit`/`read_file` attached; Q&A only | Ensures tools are NOT called when prose is requested |
 
 ### Sterile Execution & Reporting Rules
+- **Unified CLI entrypoint:** `python3 tools/faf_bench.py <quick|solo|prefill|multislot|mixed|agentic|stress|all> --url <server_url> [--out report.json]` (stdlib-only wrapper over the scripts below; see `tools/README.md` for `tools/microbench/` vs quality/quant tools).
 - **Quick sanity check (non-disruptive):** `python3 tools/bench_agentic_tools.py --url <server_url> --sanity --out /tmp/agentic_sanity.json`
 - **Full A/B evaluation (`--prompt-cache off`, `T=0.0, top_p=1.0, top_k=1`, warmup ping):**
   - Solo gate + agentic suite (`n=5` trials): `python3 tools/bench_agentic_tools.py --url <test_server_url> --suite AB --trials 5 --out <res_ab.json>`
