@@ -36,7 +36,7 @@ absolute weights path. The control socket stays available while you download the
 Before switching a running engine, the panel checks the target files as the engine user when
 the supervisor supports it. Missing or inaccessible files leave the current session running.
 
-Each [bundle](models.json) pins a Hugging Face revision and SHA-256 for every file, including the
+Each [bundle](internal/models/models.json) resolves Hugging Face metadata dynamically, including the
 tokenizer, vision tower and any n-gram table. Qwen also needs `config.json` and
 `preprocessor_config.json` next to the tokenizer for vision. The server downloads one bundle at
 a time, checks free space and verifies each file before making it visible. Existing files are

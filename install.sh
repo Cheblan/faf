@@ -523,6 +523,18 @@ if [[ $model != none ]]; then
     bundle "$model" "${qwen4_file:-$custom_weights}"
     echo "Downloading $model into $models/$dir"
     printf 'To resume without changing the installed release, rerun this installer with\n  --download-only --model %s --models-dir %q\n' "$model" "$models"
+    if command -v faf >/dev/null 2>&1; then
+        faf_ref=$model
+        if [[ $model == custom ]]; then faf_ref=$custom_repo; fi
+        faf_args=(models pull "$faf_ref" --dir "$models/$dir")
+        if [[ -n ${qwen4_file:-$custom_weights} ]]; then
+            faf_args+=(--weights "${qwen4_file:-$custom_weights}")
+        fi
+        root runuser -u faf-webui -g faf -- env \
+            FAF_HF_API_BASE="$hf_api_base" \
+            FAF_HF_DOWNLOAD_BASE="$hf_dl_base" \
+            faf "${faf_args[@]}"
+    else
     # Change directory before dropping privileges so a private parent stays private.
     # shellcheck disable=SC2016
     root bash -ec 'cd -- "$1"; [[ $(pwd -P) == "$1" ]] || { echo "Model directory changed" >&2; exit 1; }
@@ -631,6 +643,7 @@ while read -r file size hash; do
     exec 9>&-
 done <<< "$2"
 DOWNLOAD
+    fi
 fi
 if [[ $model != none || ( $webui == yes && $upgrade == no ) ]]; then
     # The profile can change during a long transfer. Never prompt again if sudo expired.

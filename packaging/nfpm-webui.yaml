@@ -26,10 +26,6 @@ contents:
     dst: /usr/bin/faf-webui
     file_info:
       mode: 0755
-  - src: build/stage/libexec/cfgcheck
-    dst: /usr/libexec/faf/cfgcheck
-    file_info:
-      mode: 0755
   - src: webui/frontend/dist
     dst: /usr/share/faf-webui/static
     type: tree

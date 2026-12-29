@@ -298,7 +298,7 @@ printf '%s\\n' "$dir" "$source" "$files"
 
     def test_bundles(self):
         root = INSTALLER.parent
-        catalog = root / "webui/models.json"
+        catalog = root / "webui/internal/models/models.json"
         for profile in (root / "deploy").glob("faf-server.*.conf"):
             model = profile.name[len("faf-server."):-len(".conf")]
             self.template.write_text(profile.read_text())

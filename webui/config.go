@@ -50,6 +50,10 @@ type webuiConfigResponse struct {
 	ProfilesDir      string        `json:"profiles_dir"`
 }
 
+func (a *app) stateConfigPath() string {
+	return filepath.Join(a.dir, "state.json")
+}
+
 func (a *app) webuiConfigPath() string {
 	return filepath.Join(a.dir, ".webui.json")
 }
@@ -90,7 +94,15 @@ func cleanScanDirs(dirs []string) ([]string, error) {
 
 func (a *app) readWebuiConfigLocked() (webuiConfig, error) {
 	def := a.defaultScanDirs()
-	data, err := os.ReadFile(a.webuiConfigPath())
+	var data []byte
+	var err error
+	for _, p := range []string{a.stateConfigPath(), a.webuiConfigPath()} {
+		data, err = os.ReadFile(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		break
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return webuiConfig{ScanDirs: def}, nil
 	}
@@ -222,7 +234,11 @@ func (a *app) writeWebuiConfigLocked(cfg webuiConfig) error {
 	if err != nil {
 		return err
 	}
-	return atomicWrite(a.webuiConfigPath(), append(data, '\n'), 0o644)
+	target := a.webuiConfigPath()
+	if _, err := os.Stat(a.stateConfigPath()); err == nil {
+		target = a.stateConfigPath()
+	}
+	return atomicWrite(target, append(data, '\n'), 0o644)
 }
 
 func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *string, listenPort *int, autostartOnBoot *bool, checkUpdates *bool) (webuiConfigResponse, error) {

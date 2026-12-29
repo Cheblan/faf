@@ -19,6 +19,18 @@ contents:
     dst: /usr/bin/faf-supervisor
     file_info:
       mode: 0755
+  - src: build/stage/bin/faf
+    dst: /usr/bin/faf
+    file_info:
+      mode: 0755
+  - src: build/stage/bin/faf-tui
+    dst: /usr/bin/faf-tui
+    file_info:
+      mode: 0755
+  - src: build/stage/libexec/cfgcheck
+    dst: /usr/libexec/faf/cfgcheck
+    file_info:
+      mode: 0755
   - src: packaging/scripts/faf-allow
     dst: /usr/bin/faf-allow
     file_info:

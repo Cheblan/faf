@@ -239,31 +239,36 @@ func (s *supervisor) resolveConfig() (string, error) {
 	return "", fmt.Errorf("config not found (%s)", s.config)
 }
 
-// autostartEnabled reads autostart_on_boot from .webui.json beside the primary
-// profile config. Missing file, unreadable file, or invalid JSON defaults to false
-// so fresh installs keep the supervisor ready without loading weights.
+// autostartEnabled reads autostart_on_boot from state.json (falling back to
+// legacy .webui.json) beside the primary profile config. Missing file,
+// unreadable file, or invalid JSON defaults to false so fresh installs keep
+// the supervisor ready without loading weights.
 func (s *supervisor) autostartEnabled() bool {
 	if s.config == "" {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(s.config), ".webui.json"))
-	if err != nil {
-		return false
+	dir := filepath.Dir(s.config)
+	for _, name := range []string{"state.json", ".webui.json"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		var cfg struct {
+			AutostartOnBoot bool `json:"autostart_on_boot"`
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return false
+		}
+		return cfg.AutostartOnBoot
 	}
-	var cfg struct {
-		AutostartOnBoot bool `json:"autostart_on_boot"`
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return false
-	}
-	return cfg.AutostartOnBoot
+	return false
 }
 
 // A fresh install can have a profile before its weights arrive. Keep the
 // control socket available and leave explicit starts and overrides to faf-server.
 func (s *supervisor) checkAutostart() error {
 	if !s.autostartEnabled() {
-		return errors.New("autostart_on_boot is disabled in .webui.json")
+		return errors.New("autostart_on_boot is disabled in state.json")
 	}
 	cfg, err := s.resolveConfig()
 	if err != nil || len(s.extraArgs) != 0 {

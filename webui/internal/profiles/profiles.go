@@ -1,0 +1,293 @@
+// Package profiles provides shared, locked access to faf profile .conf files,
+// .active.conf switching, cfgcheck validation, and persistent state.json
+// (falling back to legacy .webui.json).
+package profiles
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+const (
+	DefaultDir      = "/var/lib/faf/profiles"
+	DefaultChecker  = "/usr/libexec/faf/cfgcheck"
+	ActiveFile      = ".active.conf"
+	StateFile       = "state.json"
+	LegacyStateFile = ".webui.json"
+	lockFile        = ".faf.lock"
+)
+
+var (
+	NameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	KeyRE  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
+)
+
+// State holds shared daemon/panel state persisted alongside profiles.
+type State struct {
+	SetupDone       bool     `json:"setup_done"`
+	ScanDirs        []string `json:"scan_dirs,omitempty"`
+	ListenHost      string   `json:"listen_host,omitempty"`
+	ListenPort      int      `json:"listen_port,omitempty"`
+	AutostartOnBoot bool     `json:"autostart_on_boot"`
+	CheckUpdates    bool     `json:"check_updates"`
+}
+
+// Summary describes one profile .conf on disk.
+type Summary struct {
+	Name      string `json:"name"`
+	Active    bool   `json:"active"`
+	ModelID   string `json:"model_id,omitempty"`
+	Weights   string `json:"weights,omitempty"`
+	WeightsOK bool   `json:"weights_ok"`
+	Slots     string `json:"slots,omitempty"`
+	Capacity  string `json:"capacity,omitempty"`
+	Host      string `json:"host,omitempty"`
+	Port      int    `json:"port,omitempty"`
+	Path      string `json:"path"`
+}
+
+func ValidName(name string) bool {
+	return NameRE.MatchString(name) && strings.HasSuffix(name, ".conf") && !strings.HasPrefix(name, ".")
+}
+
+func AtomicWrite(path string, data []byte, mode fs.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".*.tmp")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	err = errors.Join(err, f.Chmod(mode), f.Sync(), f.Close())
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		_ = os.Remove(f.Name())
+		return err
+	}
+	return nil
+}
+
+// WithLock serializes profile/state mutations across faf CLI, faf-tui, and faf-webui.
+func WithLock(dir string, fn func() error) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_CREATE|os.O_RDWR, 0o660)
+	if err != nil {
+		// Fall back if directory is writable only via parent ACL without create perm on lock.
+		if errors.Is(err, os.ErrPermission) {
+			return fn()
+		}
+		return err
+	}
+	defer lf.Close()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+func ParseQuick(data []byte) map[string]string {
+	out := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if KeyRE.MatchString(k) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func Names(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && ValidName(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func Active(dir string) string {
+	activeData, err := os.ReadFile(filepath.Join(dir, ActiveFile))
+	if err != nil {
+		return ""
+	}
+	for _, name := range Names(dir) {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err == nil && bytes.Equal(data, activeData) {
+			return name
+		}
+	}
+	return ""
+}
+
+func Read(dir, name string) ([]byte, error) {
+	if !ValidName(name) {
+		return nil, fmt.Errorf("invalid profile name %q (must match *.conf)", name)
+	}
+	return os.ReadFile(filepath.Join(dir, name))
+}
+
+func List(dir string) []Summary {
+	active := Active(dir)
+	names := Names(dir)
+	out := make([]Summary, 0, len(names))
+	for _, name := range names {
+		p := filepath.Join(dir, name)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		kv := ParseQuick(data)
+		port := 5300
+		if ps := kv["port"]; ps != "" {
+			if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 65535 {
+				port = n
+			}
+		}
+		w := kv["weights"]
+		wOK := false
+		if w != "" {
+			if st, err := os.Stat(w); err == nil && st.Mode().IsRegular() {
+				wOK = true
+			}
+		}
+		out = append(out, Summary{
+			Name:      name,
+			Active:    name == active,
+			ModelID:   kv["model-id"],
+			Weights:   w,
+			WeightsOK: wOK,
+			Slots:     kv["slots"],
+			Capacity:  kv["capacity"],
+			Host:      kv["host"],
+			Port:      port,
+			Path:      p,
+		})
+	}
+	return out
+}
+
+// EngineURL returns the HTTP base URL for the active profile (fallback 127.0.0.1:5300).
+func EngineURL(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, ActiveFile))
+	if err != nil {
+		return "http://127.0.0.1:5300"
+	}
+	kv := ParseQuick(data)
+	host := kv["host"]
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+		host = "127.0.0.1"
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	port := "5300"
+	if p := kv["port"]; p != "" {
+		port = p
+	}
+	return "http://" + host + ":" + port
+}
+
+func Activate(dir, name string) error {
+	if !ValidName(name) {
+		return fmt.Errorf("invalid profile name %q (must match *.conf)", name)
+	}
+	return WithLock(dir, func() error {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return err
+		}
+		return AtomicWrite(filepath.Join(dir, ActiveFile), data, 0o640)
+	})
+}
+
+func Check(checker, confPath string) error {
+	if checker == "" {
+		checker = DefaultChecker
+	}
+	if _, err := os.Stat(checker); err != nil {
+		return fmt.Errorf("cfgcheck not found at %s", checker)
+	}
+	cmd := exec.Command(checker, "--config", confPath, "--print-config")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+
+// ReadState reads state.json, falling back to legacy .webui.json when absent.
+func ReadState(dir string) (State, error) {
+	for _, name := range []string{StateFile, LegacyStateFile} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return State{}, err
+		}
+		var st State
+		if err := json.Unmarshal(data, &st); err != nil {
+			return State{}, err
+		}
+		return st, nil
+	}
+	return State{}, nil
+}
+
+// WriteState writes state.json atomically under lock.
+func WriteState(dir string, st State) error {
+	return WithLock(dir, func() error {
+		data, err := json.MarshalIndent(st, "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		return AtomicWrite(filepath.Join(dir, StateFile), data, 0o644)
+	})
+}

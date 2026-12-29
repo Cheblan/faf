@@ -7,10 +7,10 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"faf/webui/internal/models"
 	"fmt"
 	"io"
 	"io/fs"
@@ -27,8 +27,7 @@ import (
 	"time"
 )
 
-//go:embed models.json
-var catalogJSON []byte
+var catalogJSON = models.CatalogJSON
 
 const defaultHFBase = "https://huggingface.co"
 

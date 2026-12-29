@@ -2,35 +2,23 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
 	"os"
-	"strconv"
-	"strings"
 	"time"
+
+	"faf/webui/internal/supclient"
 )
 
 type supervisorRuntime struct {
 	socket string
-	client *http.Client
+	client *supclient.Client
 }
 
 func newSupervisor(socket string) *supervisorRuntime {
 	return &supervisorRuntime{
 		socket: socket,
-		client: &http.Client{Transport: &http.Transport{
-			DisableKeepAlives: true,
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var dialer net.Dialer
-				return dialer.DialContext(ctx, "unix", socket)
-			},
-		}},
+		client: supclient.New(socket),
 	}
 }
 
@@ -40,7 +28,7 @@ func (s *supervisorRuntime) missingMsg() string {
 	return fmt.Sprintf("supervisor socket not found at %s", s.socket)
 }
 func (s *supervisorRuntime) unavailableHint() string {
-	if s.socket == "/run/faf/control.sock" {
+	if s.socket == supclient.DefaultSocket {
 		switch detectDeployMode(s.kind(), fileExists, os.Getenv) {
 		case "systemd":
 			return "sudo systemctl start faf-server.service"
@@ -57,134 +45,51 @@ func (s *supervisorRuntime) missingHint() string {
 	return "ensure faf-supervisor is running with --socket " + s.socket
 }
 
-func (s *supervisorRuntime) call(method, path string, timeout time.Duration, ok ...int) (int, []byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	unreachable := func(err error) error { return fmt.Errorf("cannot reach supervisor at %s: %w", s.socket, err) }
-	req, err := http.NewRequestWithContext(ctx, method, "http://supervisor"+path, nil)
-	if err != nil {
-		return 0, nil, unreachable(err)
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return 0, nil, unreachable(err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return 0, nil, unreachable(err)
-	}
-	for _, code := range ok {
-		if resp.StatusCode == code {
-			return resp.StatusCode, body, nil
-		}
-	}
-	var reply struct{ Message string }
-	if json.Unmarshal(body, &reply) != nil || reply.Message == "" {
-		reply.Message = strings.TrimSpace(resp.Status + " " + string(body))
-	}
-	return resp.StatusCode, nil, errors.New("supervisor: " + reply.Message)
-}
-
 func (s *supervisorRuntime) inspect() (*runtimeState, error) {
-	_, body, err := s.call("GET", "/v1/status", 15*time.Second, http.StatusOK)
+	st, err := s.client.Status(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	// The supervisor uses snake_case. Docker and Podman send the Go field names.
-	var reply struct {
-		runtimeState
-		Code    int    `json:"exit_code"`
-		Killed  bool   `json:"oom_killed"`
-		Started string `json:"started_at"`
-	}
-	if json.Unmarshal(body, &reply) != nil || reply.Status == "" {
-		return nil, errors.New("supervisor: unreadable status reply")
-	}
-	st := reply.runtimeState
-	st.ExitCode, st.OOMKilled, st.StartedAt = reply.Code, reply.Killed, reply.Started
-	if st.Error == fmt.Sprintf("exit status %d", st.ExitCode) {
-		st.Error = ""
-	}
-	return &st, nil
+	return &runtimeState{
+		Status:     st.Status,
+		Running:    st.Running,
+		ExitCode:   st.ExitCode,
+		OOMKilled:  st.OOMKilled,
+		Error:      st.Error,
+		StartedAt:  st.StartedAt,
+		DeployMode: st.DeployMode,
+		EngineUser: st.EngineUser,
+	}, nil
 }
 
 func (s *supervisorRuntime) start() error {
-	_, _, err := s.call("POST", "/v1/start", 30*time.Second, http.StatusNoContent, http.StatusNotModified)
+	_, err := s.client.Start(context.Background())
 	return err
 }
 
 func (s *supervisorRuntime) stop() error {
-	_, _, err := s.call("POST", "/v1/stop", 2*time.Minute, http.StatusNoContent, http.StatusNotModified)
+	_, err := s.client.Stop(context.Background())
 	return err
 }
 
-func (s *supervisorRuntime) callJSON(method, path string, payload any, timeout time.Duration, ok ...int) (int, []byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	unreachable := func(err error) error { return fmt.Errorf("cannot reach supervisor at %s: %w", s.socket, err) }
-	var bodyReader io.Reader
-	if payload != nil {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return 0, nil, err
-		}
-		bodyReader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://supervisor"+path, bodyReader)
-	if err != nil {
-		return 0, nil, unreachable(err)
-	}
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return 0, nil, unreachable(err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return 0, nil, unreachable(err)
-	}
-	for _, code := range ok {
-		if resp.StatusCode == code {
-			return resp.StatusCode, body, nil
-		}
-	}
-	var reply struct{ Message string }
-	if json.Unmarshal(body, &reply) != nil || reply.Message == "" {
-		reply.Message = strings.TrimSpace(resp.Status + " " + string(body))
-	}
-	return resp.StatusCode, nil, errors.New("supervisor: " + reply.Message)
-}
-
 func (s *supervisorRuntime) checkPaths(checks []pathCheckRequest) (runtimeEnvInfo, []pathCheckResult, error) {
-	_, body, err := s.callJSON("POST", "/v1/check-paths", map[string]any{"checks": checks}, 5*time.Second, http.StatusOK)
+	reqs := make([]supclient.PathCheckRequest, len(checks))
+	for i, c := range checks {
+		reqs[i] = supclient.PathCheckRequest{Key: c.Key, Path: c.Path, Mode: c.Mode}
+	}
+	reply, err := s.client.CheckPaths(context.Background(), reqs)
 	if err != nil {
 		return runtimeEnvInfo{}, nil, err
 	}
-	var reply struct {
-		DeployMode string            `json:"deploy_mode"`
-		EngineUser string            `json:"engine_user"`
-		Results    []pathCheckResult `json:"results"`
+	res := make([]pathCheckResult, len(reply.Results))
+	for i, r := range reply.Results {
+		res[i] = pathCheckResult{Key: r.Key, Path: r.Path, Mode: r.Mode, Status: r.Status, Detail: r.Detail}
 	}
-	if err := json.Unmarshal(body, &reply); err != nil {
-		return runtimeEnvInfo{}, nil, err
-	}
-	return runtimeEnvInfo{DeployMode: reply.DeployMode, EngineUser: reply.EngineUser}, reply.Results, nil
+	return runtimeEnvInfo{DeployMode: reply.DeployMode, EngineUser: reply.EngineUser}, res, nil
 }
 
 func (s *supervisorRuntime) logs(tail int) ([]string, error) {
-	_, body, err := s.call("GET", "/v1/logs?tail="+strconv.Itoa(tail), 15*time.Second, http.StatusOK)
-	if err != nil {
-		return nil, err
-	}
-	lines := []string{}
-	for _, line := range strings.Split(strings.TrimRight(string(body), "\r\n"), "\n") {
-		if line != "" {
-			lines = append(lines, line)
-		}
-	}
-	return lines, nil
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return s.client.Logs(ctx, tail)
 }
