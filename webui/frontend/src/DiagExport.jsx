@@ -1,5 +1,6 @@
 import ArchiveOutlined from '@mui/icons-material/ArchiveOutlined';
 import BugReportOutlined from '@mui/icons-material/BugReportOutlined';
+import CloseRounded from '@mui/icons-material/CloseRounded';
 import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import DescriptionOutlined from '@mui/icons-material/DescriptionOutlined';
 import Alert from '@mui/material/Alert';
@@ -10,6 +11,7 @@ import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
 import FormControlLabel from '@mui/material/FormControlLabel';
+import IconButton from '@mui/material/IconButton';
 import Switch from '@mui/material/Switch';
 import Typography from '@mui/material/Typography';
 import { useState } from 'react';
@@ -82,8 +84,13 @@ export default function DiagExport() {
         Export diagnostics
       </Button>
       <Dialog open={open} onClose={() => setOpen(false)} maxWidth="sm" fullWidth>
-        <DialogTitle>Export diagnostics</DialogTitle>
-        <DialogContent sx={{ display: 'grid', gap: 1.75 }}>
+        <DialogTitle sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', pr: 1.5 }}>
+          <span>Export diagnostics</span>
+          <IconButton aria-label="Close" size="small" onClick={() => setOpen(false)}>
+            <CloseRounded fontSize="small" />
+          </IconButton>
+        </DialogTitle>
+        <DialogContent sx={{ display: 'grid', gap: 1.75, pb: 1, overflowY: 'visible' }}>
           <Typography variant="body2" color="text.secondary">
             Build a local snapshot ready to attach to a GitHub issue. Nothing is uploaded automatically and no outbound network requests are made.
           </Typography>
@@ -93,7 +100,7 @@ export default function DiagExport() {
             ))}
           </Box>
           <FormControlLabel
-            sx={{ m: 0 }}
+            sx={{ m: 0, gap: 1.5 }}
             control={
               <Switch
                 checked={redactHome}
@@ -104,38 +111,35 @@ export default function DiagExport() {
             label={<Typography variant="body2">Redact home paths (<code>/home/[REDACTED]</code>)</Typography>}
           />
           {error && <Alert severity="error">{error}</Alert>}
-          <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, pt: 0.5 }}>
-            <Button
-              variant="tonal"
-              size="small"
-              disabled={Boolean(busy)}
-              startIcon={<ContentCopyRounded />}
-              onClick={copyMarkdown}
-            >
-              {copied ? 'Copied Markdown' : 'Copy Markdown'}
-            </Button>
-            <Button
-              variant="outlined"
-              size="small"
-              disabled={Boolean(busy)}
-              startIcon={<DescriptionOutlined />}
-              onClick={() => download('md', 'faf-diag.md')}
-            >
-              Download .md
-            </Button>
-            <Button
-              variant="outlined"
-              size="small"
-              disabled={Boolean(busy)}
-              startIcon={<ArchiveOutlined />}
-              onClick={() => download('tar.gz', 'faf-diag.tar.gz')}
-            >
-              Download .tar.gz
-            </Button>
-          </Box>
         </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setOpen(false)}>Close</Button>
+        <DialogActions sx={{ px: 3, pb: 2.5, pt: 2, flexWrap: 'wrap', gap: 1 }}>
+          <Button
+            variant="outlined"
+            disabled={Boolean(busy)}
+            startIcon={<ContentCopyRounded />}
+            onClick={copyMarkdown}
+            sx={{ px: 1.75 }}
+          >
+            {copied ? 'Copied' : 'Copy Markdown'}
+          </Button>
+          <Button
+            variant="outlined"
+            disabled={Boolean(busy)}
+            startIcon={<DescriptionOutlined />}
+            onClick={() => download('md', 'faf-diag.md')}
+            sx={{ px: 1.75 }}
+          >
+            Download .md
+          </Button>
+          <Button
+            variant="contained"
+            disabled={Boolean(busy)}
+            startIcon={<ArchiveOutlined />}
+            onClick={() => download('tar.gz', 'faf-diag.tar.gz')}
+            sx={{ px: 1.75 }}
+          >
+            Download .tar.gz
+          </Button>
         </DialogActions>
       </Dialog>
     </>
