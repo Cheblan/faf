@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -465,7 +466,6 @@ func (t *tui) color(code, s string) string {
 func (t *tui) render() {
 	t.mu.Lock()
 	var b strings.Builder
-	b.WriteString("\x1b[H\x1b[2J")
 	cols, rows := t.cols, t.rows
 	if cols < 40 {
 		cols = 80
@@ -473,6 +473,12 @@ func (t *tui) render() {
 	if rows < 12 {
 		rows = 24
 	}
+	// Explicit row positioning prevents flicker and ensures long lines never
+	// wrap and scroll the header off the top of the terminal.
+	writeRow := func(row int, s string) {
+		fmt.Fprintf(&b, "\x1b[%d;1H%s\x1b[K", row, truncANSI(s, cols))
+	}
+
 	tabs := []string{"1:Status", "2:Profiles", "3:Models", "4:Logs"}
 	header := t.color("1;38;2;238;119;152", "faf") + t.color("90", " "+buildVersion+"  ")
 	for i, name := range tabs {
@@ -482,27 +488,28 @@ func (t *tui) render() {
 			header += t.color("37", " "+name+" ") + " "
 		}
 	}
-	b.WriteString(header + "\r\n")
-	b.WriteString(t.color("90", strings.Repeat("─", cols)) + "\r\n")
+	writeRow(1, header)
+	writeRow(2, t.color("90", strings.Repeat("─", cols)))
 
 	bodyRows := rows - 5
 	lines := t.renderBody(cols, bodyRows)
 	for i := 0; i < bodyRows; i++ {
 		if i < len(lines) {
-			b.WriteString(lines[i])
+			writeRow(3+i, lines[i])
+		} else {
+			writeRow(3+i, "")
 		}
-		b.WriteString("\x1b[K\r\n")
 	}
 
-	b.WriteString(t.color("90", strings.Repeat("─", cols)) + "\r\n")
+	writeRow(rows-2, t.color("90", strings.Repeat("─", cols)))
 	if t.notice != "" {
 		col := "38;2;168;220;180"
 		if t.noticeErr {
 			col = "38;2;245;130;140"
 		}
-		b.WriteString(t.color(col, trunc(t.notice, cols)) + "\x1b[K\r\n")
+		writeRow(rows-1, t.color(col, trunc(t.notice, cols)))
 	} else {
-		b.WriteString("\x1b[K\r\n")
+		writeRow(rows-1, "")
 	}
 	footer := "tab/1-4 views · s start · x stop · r restart · a autostart · q quit"
 	switch t.tab {
@@ -513,7 +520,7 @@ func (t *tui) render() {
 	case tabLogs:
 		footer = "↑/↓/pgup/pgdn scroll · G follow tail · tab views · q quit"
 	}
-	b.WriteString(t.color("90", trunc(footer, cols)))
+	writeRow(rows, t.color("90", trunc(footer, cols)))
 	t.mu.Unlock()
 	_, _ = os.Stdout.WriteString(b.String())
 }
@@ -529,7 +536,7 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 				st += " (" + t.status.DeployMode + ", user=" + t.status.EngineUser + ")"
 			}
 		} else if t.statusErr != "" {
-			st = "unreachable: " + t.statusErr
+			st = t.color("38;2;245;130;140", t.statusErr)
 		}
 		out = append(out, "  "+t.color("1", "Supervisor:  ")+st)
 		out = append(out, "  "+t.color("1", "Socket:      ")+t.socket)
@@ -567,6 +574,9 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 		}
 	case tabProfiles:
 		if len(t.profList) == 0 {
+			if _, err := os.ReadDir(t.profDir); errors.Is(err, os.ErrPermission) {
+				return []string{"  " + t.color("38;2;245;130;140", "permission denied on "+t.profDir+" (run with sudo or add user to group 'faf')")}
+			}
 			return []string{"  (no .conf profiles in " + t.profDir + ")"}
 		}
 		for i, p := range t.profList {
@@ -627,6 +637,71 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 		}
 	}
 	return out
+}
+
+func truncANSI(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	// Count visible runes first so exact-fit strings (like rules) aren't ellipsized.
+	visTotal := 0
+	inEsc := false
+	for _, r := range s {
+		if inEsc {
+			if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
+				inEsc = false
+			}
+			continue
+		}
+		if r == '\x1b' {
+			inEsc = true
+			continue
+		}
+		if r != '\r' && r != '\n' {
+			visTotal++
+		}
+	}
+	if visTotal <= maxLen {
+		return s
+	}
+	limit := maxLen - 1
+	if maxLen <= 1 {
+		limit = maxLen
+	}
+	var out strings.Builder
+	vis := 0
+	inEsc = false
+	hasANSI := false
+	for _, r := range s {
+		if inEsc {
+			out.WriteRune(r)
+			if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
+				inEsc = false
+			}
+			continue
+		}
+		if r == '\x1b' {
+			inEsc = true
+			hasANSI = true
+			out.WriteRune(r)
+			continue
+		}
+		if r == '\r' || r == '\n' {
+			continue
+		}
+		if vis >= limit {
+			if maxLen > 1 {
+				out.WriteRune('…')
+			}
+			break
+		}
+		out.WriteRune(r)
+		vis++
+	}
+	if hasANSI {
+		out.WriteString("\x1b[0m")
+	}
+	return out.String()
 }
 
 func trunc(s string, maxLen int) string {
