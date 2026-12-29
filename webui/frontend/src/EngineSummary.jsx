@@ -1,5 +1,5 @@
 import ArticleRounded from '@mui/icons-material/ArticleRounded';
-import CheckCircleRounded from '@mui/icons-material/CheckCircleRounded';
+import PlayCircleRounded from '@mui/icons-material/PlayCircleRounded';
 import CloudOffRounded from '@mui/icons-material/CloudOffRounded';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import ErrorRounded from '@mui/icons-material/ErrorRounded';
@@ -22,7 +22,7 @@ import { duration, profileProblem } from './util.js';
 
 // Every state has its own icon, word, and monolith token — color is never the only signal.
 const STATES = {
-  running: ['Running', CheckCircleRounded, 'monolithHero', 'monolithHeroInk', 'hero'],
+  running: ['Running', PlayCircleRounded, 'monolithHero', 'monolithHeroInk', 'hero'],
   starting: ['Starting', HourglassTopRounded, 'primaryContainer', 'onPrimaryContainer', 'hero'],
   stopping: ['Stopping', HourglassTopRounded, 'primaryContainer', 'onPrimaryContainer', 'hero'],
   stopped: ['Stopped', StopCircleRounded, 'monolithStopped', 'monolithStoppedInk', 'neutral'],
@@ -196,8 +196,8 @@ export default function EngineSummary(props) {
               whiteSpace: 'nowrap',
             }}
           >
-            <Icon sx={{ fontSize: 17 }} />
-            {status === 'starting' && elapsed ? 'Waiting' : label}
+            <Icon sx={{ fontSize: 17, ...(status === 'stopping' && { transform: 'rotate(180deg)' }) }} />
+            {label}
           </Box>
           <Typography variant="h6" component="h1" sx={{ flex: '1 1 10rem', minWidth: 0, overflowWrap: 'anywhere' }}>
             {headline}
@@ -277,7 +277,7 @@ export default function EngineSummary(props) {
         })}
       >
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-          <Icon sx={{ fontSize: { xs: 22, sm: 24 }, flexShrink: 0 }} />
+          <Icon sx={{ fontSize: { xs: 22, sm: 24 }, flexShrink: 0, ...(status === 'stopping' && { transform: 'rotate(180deg)' }) }} />
           <Typography
             component="span"
             sx={{
@@ -287,7 +287,7 @@ export default function EngineSummary(props) {
               letterSpacing: '-0.01em',
             }}
           >
-            {status === 'starting' && elapsed ? 'Waiting' : label}
+            {label}
           </Typography>
         </Box>
         <Box sx={{ textAlign: { xs: 'right', sm: 'left' } }}>

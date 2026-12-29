@@ -27,7 +27,7 @@ import { useEffect, useState } from 'react';
 import Downloads from './Downloads.jsx';
 import { cardSurface, mono } from './theme.jsx';
 import { Empty } from './ui.jsx';
-import { api, count, gib, profileProblem, profileUrl } from './util.js';
+import { api, count, gib, profileBytes, profileProblem, profileUrl } from './util.js';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -117,8 +117,14 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
   const Lead = hint ? DownloadRounded : broken ? WarningRounded : serving ? TokenRounded : ViewInArOutlined;
   const title = profile.model_id || profile.name;
   const isThinkingCap = /thinkingcap/i.test(`${profile.name} ${profile.weights || ''}`);
+  const totalBytes = profileBytes(profile);
+  const sizeLabel = gib(totalBytes);
+  const sizeTitle =
+    profile.ngram_in_ram && profile.ngram_bytes != null && profile.weights_bytes != null
+      ? `Weights ${gib(profile.weights_bytes)} + n-gram ${gib(profile.ngram_bytes)} (in RAM)`
+      : undefined;
   const state = serving
-    ? ({ running: engine.stale ? 'Restart to apply' : 'Serving', starting: 'Waiting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
+    ? ({ running: engine.stale ? 'Restart to apply' : 'Serving', starting: 'Starting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
     : null;
 
   const facts = [
@@ -229,10 +235,10 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
           </Box>
           <Typography variant="body2" sx={{ color: 'md.onSurfaceVariant', overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' }}>
             {facts.join(' · ')}
-            {profile.weights_bytes != null && (
+            {totalBytes != null && (
               <Box component="span" sx={{ display: { md: 'none' }, color: 'md.onSurface', fontWeight: 500 }}>
                 {' '}
-                · {gib(profile.weights_bytes)}
+                · {sizeLabel}
               </Box>
             )}
           </Typography>
@@ -254,10 +260,11 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
 
         <Typography
           variant="subtitle1"
-          aria-label={`Weights size: ${gib(profile.weights_bytes) ?? 'unknown'}`}
+          title={sizeTitle}
+          aria-label={sizeTitle || `Weights size: ${sizeLabel ?? 'unknown'}`}
           sx={{ display: { xs: 'none', md: 'block' }, textAlign: 'right', color: 'md.onSurface', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
         >
-          {gib(profile.weights_bytes) ?? '—'}
+          {sizeLabel ?? '—'}
         </Typography>
 
         <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0.5 }}>
