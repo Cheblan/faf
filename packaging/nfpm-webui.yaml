@@ -37,3 +37,7 @@ contents:
 scripts:
   postinstall: packaging/scripts/postinstall-webui.sh
   preremove: packaging/scripts/preremove-webui.sh
+
+archlinux:
+  scripts:
+    postupgrade: packaging/scripts/postinstall-webui.sh

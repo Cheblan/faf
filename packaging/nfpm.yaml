@@ -130,3 +130,7 @@ overrides:
 scripts:
   postinstall: packaging/scripts/postinstall.sh
   preremove: packaging/scripts/preremove.sh
+
+archlinux:
+  scripts:
+    postupgrade: packaging/scripts/postinstall.sh

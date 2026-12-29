@@ -911,7 +911,7 @@ func (t *tui) render() {
 	} else {
 		switch t.tab {
 		case tabProfiles:
-			footer = "↑/↓ select · enter activate · n new · e edit · d del · v check · q quit"
+			footer = "↑/↓ · enter use · n new · e edit · d/del rm · v chk · s/x/r srv · q quit"
 		case tabModels:
 			footer = "↑/↓ select · d download/resume · c cancel · v verify · n profile · x/del delete · q quit"
 		case tabLogs:
@@ -1011,10 +1011,19 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			}
 			return lines
 		}
+		type profRow struct {
+			mark, name, model, rest string
+			unreadable              bool
+		}
+		rows := make([]profRow, len(t.profList))
+		nameW, modelW := 0, 0
 		for i, p := range t.profList {
-			var line string
 			if p.Unreadable {
-				line = fmt.Sprintf("  ! %-38s %s", p.Name, t.color("38;2;245;130;140", "unreadable — run: sudo chmod 660 "+t.profDir+"/*.conf "+t.profDir+"/.active"))
+				rows[i] = profRow{
+					name:       p.Name,
+					unreadable: true,
+					rest:       "unreadable — run: sudo chmod 660 " + t.profDir + "/*.conf " + t.profDir + "/.active",
+				}
 			} else {
 				mark := "  "
 				if p.Active {
@@ -1026,7 +1035,22 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 				} else if p.Weights == "" {
 					w = "unset"
 				}
-				line = fmt.Sprintf("%s%-38s %-20s port=%d w=%s", mark, p.Name, orDash(p.ModelID), p.Port, w)
+				m := orDash(p.ModelID)
+				rows[i] = profRow{mark: mark, name: p.Name, model: m, rest: fmt.Sprintf("port=%d w=%s", p.Port, w)}
+				if n := len([]rune(m)); n > modelW {
+					modelW = n
+				}
+			}
+			if n := len([]rune(p.Name)); n > nameW {
+				nameW = n
+			}
+		}
+		for i, r := range rows {
+			var line string
+			if r.unreadable {
+				line = fmt.Sprintf("! %-*s  %s", nameW, r.name, t.color("38;2;245;130;140", r.rest))
+			} else {
+				line = fmt.Sprintf("%s%-*s  %-*s  %s", r.mark, nameW, r.name, modelW, r.model, r.rest)
 			}
 			if i == t.profSel {
 				line = t.color("48;2;50;34;48;1", "▸ "+line)
