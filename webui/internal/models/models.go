@@ -120,6 +120,7 @@ type PullOptions struct {
 	ExactDir   string // if set, place files directly here instead of RootDir/<bundle.Dir>
 	Weights    string
 	Retry      bool
+	Streams    int
 	Stall      time.Duration
 	Limit      time.Duration
 	HFAPIBase  string
@@ -722,6 +723,7 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 		_, err := FetchFile(ctx, dir, downloadURL, rev, f, FetchConfig{
 			Client:  opts.Client,
 			Retry:   opts.Retry,
+			Streams: opts.Streams,
 			Stall:   opts.Stall,
 			Limit:   opts.Limit,
 			Bearer:  os.Getenv("HF_TOKEN"),

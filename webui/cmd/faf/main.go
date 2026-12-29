@@ -759,6 +759,7 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 	exactDir := fs.String("dir", "", "exact target directory (overrides --models-dir/<dir>)")
 	weights := fs.String("weights", "", "specific .faf weights file")
 	noRetry := fs.Bool("no-retry", false, "disable automatic retry on network drops")
+	streams := fs.Int("streams", 0, "parallel Range streams (default FAF_DL_STREAMS or 4, max 16)")
 	if err := fs.Parse(reorderFlags(args, "no-retry")); err != nil {
 		return 2
 	}
@@ -780,6 +781,7 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 		ExactDir: *exactDir,
 		Weights:  *weights,
 		Retry:    !*noRetry,
+		Streams:  *streams,
 		OnRetry: func(file string, offset int64, cause string, delay time.Duration) {
 			fmt.Fprintf(o.errOut, "retry %s at byte %d: %s, waiting %s\n", file, offset, cause, delay.Round(time.Millisecond))
 		},

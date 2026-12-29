@@ -704,6 +704,8 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadU
 	res, err := models.FetchFile(ctx, dir, downloadURL, revision, &mf, models.FetchConfig{
 		Client:     &d.client,
 		VerifyOnly: verifyOnly,
+		Retry:      true,
+		Streams:    models.ResolveStreams(0),
 		OnPhase: func(phase string) {
 			d.mu.Lock()
 			d.job.Phase = phase

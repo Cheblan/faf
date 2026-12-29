@@ -189,3 +189,106 @@ func TestVerifyBundle(t *testing.T) {
 		t.Fatalf("expected mismatch, got %+v", res)
 	}
 }
+
+func TestFetchFileParallelAndResume(t *testing.T) {
+	dirPath := t.TempDir()
+	dir, err := os.OpenRoot(dirPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	payload := strings.Repeat("0123456789abcdef", 16) // 256 bytes
+	sum := sha256.Sum256([]byte(payload))
+	f := File{Name: "big.bin", Size: int64(len(payload)), SHA256: hex.EncodeToString(sum[:])}
+
+	// Pre-populate chunk 0 (bytes 0..63) and .state so resume skips chunk 0.
+	partName := f.PartialName("abc123456789")
+	stateName := partName + ".state"
+	buf := make([]byte, len(payload))
+	copy(buf[:64], payload[:64])
+	if err := dir.WriteFile(partName, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePartState(dir, stateName, partState{Size: int64(len(payload)), ChunkSize: 64, Start: 0, Done: []int{0}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotChunk0 bool
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rg := r.Header.Get("Range")
+		var s, e int
+		if _, err := parseRange(rg, &s, &e); err != nil {
+			t.Fatalf("bad Range %q: %v", rg, err)
+		}
+		if s == 0 {
+			gotChunk0 = true
+		}
+		slice := payload[s : e+1]
+		return &http.Response{
+			StatusCode:    http.StatusPartialContent,
+			Header:        http.Header{"Content-Range": {strings.Replace(rg, "=", " ", 1) + "/" + strconvItoa(len(payload))}},
+			ContentLength: int64(len(slice)),
+			Body:          io.NopCloser(strings.NewReader(slice)),
+		}, nil
+	})}
+	_, err = FetchFile(t.Context(), dir, "https://example.org/big.bin", "abc123456789", &f, FetchConfig{
+		Client:          client,
+		Streams:         4,
+		ChunkSize:       64,
+		MinParallelSize: 128,
+		Retry:           true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotChunk0 {
+		t.Fatal("chunk 0 should have been skipped via .state")
+	}
+	got, err := dir.ReadFile("big.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != payload {
+		t.Fatalf("payload mismatch")
+	}
+	if _, err := dir.Stat(stateName); err == nil {
+		t.Fatal(".state sidecar should be removed on completion")
+	}
+}
+
+func parseRange(rg string, s, e *int) (int, error) {
+	_, err := io.Copy(io.Discard, strings.NewReader(""))
+	_ = err
+	if !strings.HasPrefix(rg, "bytes=") {
+		return 0, os.ErrInvalid
+	}
+	a, b, ok := strings.Cut(strings.TrimPrefix(rg, "bytes="), "-")
+	if !ok {
+		return 0, os.ErrInvalid
+	}
+	*s = mustAtoi(a)
+	*e = mustAtoi(b)
+	return 2, nil
+}
+
+func mustAtoi(s string) int {
+	n := 0
+	for _, r := range s {
+		n = n*10 + int(r-'0')
+	}
+	return n
+}
+
+func strconvItoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
