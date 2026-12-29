@@ -3,6 +3,7 @@
 #include "common/args.hpp"
 #include "common/check.hpp"
 #include "serve/http_server.hpp"
+#include "serve/log.hpp"
 #include "serve/prompt_cache.hpp"
 
 #include <cstdio>
@@ -136,9 +137,13 @@ void ServerSettings::load_file(const std::string &raw_path) {
         FAF_CHECK(key != "mtp-vocab", where,
                     ": option 'mtp-vocab' has been removed; use 'mtp-vocab-filter' instead "
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
-        FAF_CHECK(key != "chat-template", where,
-                    ": option 'chat-template' has been removed; each model architecture always uses its native chat template automatically. "
-                    "Remove this line from your config. See docs/CONFIGURATION.md");
+        if (key == "chat-template") {
+            slog(LogLevel::Warning,
+                 "startup: %s: option 'chat-template' has been removed and is ignored; each model architecture always "
+                 "uses its native chat template automatically (remove this line from your config)",
+                 where.c_str());
+            continue;
+        }
         size_t i = 0;
         while (i < options_.size() && options_[i].name != key) ++i;
         FAF_CHECK(i < options_.size(), where, ": unknown key '", key, "'",
@@ -190,9 +195,12 @@ void ServerSettings::load(const std::vector<std::string> &args) {
         FAF_CHECK(name != "mtp-vocab",
                     "command line: option '--mtp-vocab' has been removed; use '--mtp-vocab-filter' instead "
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
-        FAF_CHECK(name != "chat-template",
-                    "command line: option '--chat-template' has been removed; each model architecture always uses its native chat template automatically. "
-                    "See docs/CONFIGURATION.md");
+        if (name == "chat-template") {
+            slog(LogLevel::Warning,
+                 "startup: command line: option '--chat-template' has been removed and is ignored; each model "
+                 "architecture always uses its native chat template automatically");
+            continue;
+        }
         size_t i = 0;
         while (i < options_.size() && options_[i].name != name) ++i;
         FAF_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see faf-server --help");

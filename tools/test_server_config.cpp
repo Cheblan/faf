@@ -358,22 +358,17 @@ void test_penalty_options() {
 void test_removed_chat_template_option() {
     TempDir dir("chattmpl");
     const std::string conf = dir.path + "/old.conf";
-    write_file_str(conf, "chat-template = flash-next\n");
+    write_file_str(conf, "chat-template = flash-next\nmodel-id = test-model\n");
 
-    const auto check_removed = [](const std::vector<std::string> &args) {
-        ServerSettings s(faf_server_options("/tmp/models"));
-        try {
-            s.load(args);
-        } catch (const std::exception &ex) {
-            return std::string(ex.what()).find("has been removed") != std::string::npos;
-        }
-        return false;
-    };
-    FAF_CHECK(check_removed({"--config", conf}), "chat-template in a config file must fail with removed error");
-    FAF_CHECK(check_removed({"--chat-template", "qwen4"}), "--chat-template CLI flag must fail with removed error");
-    ServerSettings def(faf_server_options("/tmp/models"));
-    def.load({});
-    FAF_CHECK(def.usage("faf-server").find("--chat-template") == std::string::npos,
+    ServerSettings f(faf_server_options("/tmp/models"));
+    f.load({"--config", conf});
+    FAF_CHECK(f.text("model-id") == "test-model", "removed chat-template in config must warn and be skipped, not fail");
+
+    ServerSettings cli(faf_server_options("/tmp/models"));
+    cli.load({"--chat-template", "qwen4", "--model-id", "cli-model"});
+    FAF_CHECK(cli.text("model-id") == "cli-model", "removed --chat-template CLI flag must warn and be skipped, not fail");
+
+    FAF_CHECK(cli.usage("faf-server").find("--chat-template") == std::string::npos,
               "--help must not list removed --chat-template");
     std::printf("  [PASS] test_removed_chat_template_option\n");
 }
