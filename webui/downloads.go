@@ -15,11 +15,8 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -29,19 +26,9 @@ import (
 
 var catalogJSON = models.CatalogJSON
 
-const defaultHFBase = "https://huggingface.co"
+const defaultHFBase = models.DefaultHFBase
 
-var (
-	hfRepoRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$`)
-	hfCompanions = []string{
-		"tokenizer.json",
-		"tekken.json",
-		"config.json",
-		"preprocessor_config.json",
-		"vision.faf",
-		"ngram.table",
-	}
-)
+var hfCompanions = models.Companions
 
 type modelFile struct {
 	Name    string      `json:"name"`
@@ -185,55 +172,11 @@ func (a *app) initDownloads() error {
 	return nil
 }
 
-func validHFRepo(repo string) bool {
-	if !hfRepoRE.MatchString(repo) {
-		return false
-	}
-	return !strings.Contains(repo, "..") && !strings.Contains(repo, "--") &&
-		!strings.HasSuffix(repo, ".git") && !strings.HasSuffix(repo, ".") && !strings.HasSuffix(repo, "-")
-}
+func validHFRepo(repo string) bool { return models.ValidHFRepo(repo) }
 
-func validModelFilename(name string) bool {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return false
-	}
-	return path.Base(name) == name && !strings.HasPrefix(name, ".")
-}
+func validModelFilename(name string) bool { return models.ValidFilename(name) }
 
-// parseHFURL parses a Hugging Face repo URL or direct resolve URL strictly into (repo, ref, file).
-func parseHFURL(raw string) (repo, ref, file string, err error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return "", "", "", errors.New("invalid Hugging Face URL")
-	}
-	host := strings.ToLower(u.Hostname())
-	if u.Scheme != "https" || (host != "huggingface.co" && host != "hf.co") {
-		return "", "", "", errors.New("only https://huggingface.co or https://hf.co URLs are allowed")
-	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) < 2 {
-		return "", "", "", errors.New("expected https://huggingface.co/<owner>/<repo>")
-	}
-	repo = parts[0] + "/" + parts[1]
-	if !validHFRepo(repo) {
-		return "", "", "", errors.New("invalid Hugging Face repository name")
-	}
-	switch {
-	case len(parts) == 2:
-		return repo, "", "", nil
-	case len(parts) >= 5 && (parts[2] == "resolve" || parts[2] == "blob"):
-		ref = parts[3]
-		file = strings.Join(parts[4:], "/")
-		if !validModelFilename(file) || !strings.HasSuffix(file, ".faf") || file == "vision.faf" {
-			return "", "", "", errors.New("direct URL must point to a root-level model weights .faf file")
-		}
-		return repo, ref, file, nil
-	case len(parts) == 4 && parts[2] == "tree":
-		return repo, parts[3], "", nil
-	default:
-		return "", "", "", errors.New("unsupported Hugging Face URL format")
-	}
-}
+func parseHFURL(raw string) (repo, ref, file string, err error) { return models.ParseHFURL(raw) }
 
 func (d *downloadManager) resolveRepo(ctx context.Context, repo string) (hfRepoInfo, error) {
 	if !validHFRepo(repo) {
@@ -365,13 +308,7 @@ func (a *app) inspectHFSource(ctx context.Context, repo, rawURL, wantedWeights s
 	}, nil
 }
 
-func repoDirName(repo string) string {
-	_, name, ok := strings.Cut(repo, "/")
-	if !ok || !validModelFilename(name) {
-		return ""
-	}
-	return name
-}
+func repoDirName(repo string) string { return models.RepoDirName(repo) }
 
 func (a *app) catalogWeights(id string) string {
 	path := filepath.Join(a.dir, id+".conf")

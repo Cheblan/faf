@@ -154,46 +154,57 @@ func ValidHFRepo(repo string) bool {
 	if !hfRepoRE.MatchString(repo) {
 		return false
 	}
-	owner, name, _ := strings.Cut(repo, "/")
-	return owner != "." && owner != ".." && name != "." && name != ".."
+	return !strings.Contains(repo, "..") && !strings.Contains(repo, "--") &&
+		!strings.HasSuffix(repo, ".git") && !strings.HasSuffix(repo, ".") && !strings.HasSuffix(repo, "-")
 }
 
 func ValidFilename(name string) bool {
-	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 		return false
 	}
-	return !strings.ContainsAny(name, `/\`) && !strings.ContainsRune(name, 0)
+	return path.Base(name) == name && !strings.HasPrefix(name, ".")
 }
 
 func RepoDirName(repo string) string {
-	_, name, _ := strings.Cut(repo, "/")
-	name = strings.TrimSpace(name)
-	if name == "" || name == "." || name == ".." {
-		return "custom-model"
+	_, name, ok := strings.Cut(repo, "/")
+	if !ok || !ValidFilename(name) {
+		return ""
 	}
 	return name
 }
 
 func ParseHFURL(raw string) (repo, ref, file string, err error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || !strings.EqualFold(u.Host, "huggingface.co") {
-		return "", "", "", errors.New("enter a huggingface.co model URL or owner/repo")
+	if err != nil {
+		return "", "", "", errors.New("invalid Hugging Face URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	if u.Scheme != "https" || (host != "huggingface.co" && host != "hf.co") {
+		return "", "", "", errors.New("only https://huggingface.co or https://hf.co URLs are allowed")
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	if len(parts) < 2 {
-		return "", "", "", errors.New("URL must include owner/repo")
+		return "", "", "", errors.New("expected https://huggingface.co/<owner>/<repo>")
 	}
 	repo = parts[0] + "/" + parts[1]
 	if !ValidHFRepo(repo) {
-		return "", "", "", errors.New("invalid Hugging Face repo name in URL")
+		return "", "", "", errors.New("invalid Hugging Face repository name")
 	}
-	if len(parts) >= 4 && (parts[2] == "resolve" || parts[2] == "blob" || parts[2] == "tree") {
+	switch {
+	case len(parts) == 2:
+		return repo, "", "", nil
+	case len(parts) >= 5 && (parts[2] == "resolve" || parts[2] == "blob"):
 		ref = parts[3]
-		if len(parts) > 4 {
-			file = strings.Join(parts[4:], "/")
+		file = strings.Join(parts[4:], "/")
+		if !ValidFilename(file) || !strings.HasSuffix(file, ".faf") || file == "vision.faf" {
+			return "", "", "", errors.New("direct URL must point to a root-level model weights .faf file")
 		}
+		return repo, ref, file, nil
+	case len(parts) == 4 && parts[2] == "tree":
+		return repo, parts[3], "", nil
+	default:
+		return "", "", "", errors.New("unsupported Hugging Face URL format")
 	}
-	return repo, ref, file, nil
 }
 
 func OpenRoot(root string) (*os.Root, error) {
