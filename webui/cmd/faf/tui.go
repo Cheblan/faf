@@ -358,8 +358,8 @@ func (t *tui) openNewProfilePicker() {
 }
 
 func (t *tui) openHFPicker(ctx context.Context) {
-	t.runAsync(ctx, "fetching Hugging Face *-faf repos", func() (string, error) {
-		repos, err := models.ListAuthorRepos(ctx, nil, "", "Cheblan")
+	t.runAsync(ctx, "fetching Hugging Face .faf collection", func() (string, error) {
+		repos, err := models.ListCollectionRepos(ctx, nil, "", models.DefaultCollection)
 		items := []pickerItem{{
 			label: "custom repo or URL (owner/repo or https://huggingface.co/...)...",
 			kind:  "hf-custom",
@@ -368,15 +368,15 @@ func (t *tui) openHFPicker(ctx context.Context) {
 			items = append(items, pickerItem{label: r, kind: "hf-repo", repo: r})
 		}
 		t.mu.Lock()
-		t.pickTitle = "Download from Hugging Face:"
+		t.pickTitle = "Download from Hugging Face (.faf quantizations):"
 		t.pickItems = items
 		t.pickSel = 0
 		t.pickOpen = true
 		t.mu.Unlock()
 		if err != nil {
-			return "", fmt.Errorf("HF list failed (you can still pick custom repo): %v", err)
+			return "", fmt.Errorf("HF collection fetch failed (you can still pick custom repo): %v", err)
 		}
-		return fmt.Sprintf("found %d repo(s) on Hugging Face", len(repos)), nil
+		return fmt.Sprintf("found %d repo(s) in HF collection", len(repos)), nil
 	})
 }
 

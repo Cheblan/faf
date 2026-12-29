@@ -75,7 +75,7 @@ Commands:
   profiles use <name>           Validate, activate, and restart if running (--no-restart|--restart)
   profiles check [name]         Validate profile with cfgcheck (defaults to active)
   models list                   List catalog and local models with linked profiles
-  models remote [--author USER] List public *-faf repos from Hugging Face (default Cheblan)
+  models remote                 List all models in the default HF collection (--collection|--author)
   models pull <id|owner/repo>   Download/resume model bundle (auto-retry, never overwrites)
   models verify <id|owner/repo> Verify local files read-only against Hugging Face hashes
   models rm <id|dir> [--yes]    Delete local model directory (weights & .part files)
@@ -672,11 +672,20 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 func cmdModelsRemote(ctx context.Context, o globalOpts, args []string) int {
 	fs := flag.NewFlagSet("models remote", flag.ContinueOnError)
 	fs.SetOutput(o.errOut)
-	author := fs.String("author", "Cheblan", "Hugging Face author/org")
+	collection := fs.String("collection", models.DefaultCollection, "Hugging Face collection slug")
+	author := fs.String("author", "", "list *-faf repos by author/org instead of collection")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	repos, err := models.ListAuthorRepos(ctx, nil, "", *author)
+	var (
+		repos []string
+		err   error
+	)
+	if strings.TrimSpace(*author) != "" {
+		repos, err = models.ListAuthorRepos(ctx, nil, "", *author)
+	} else {
+		repos, err = models.ListCollectionRepos(ctx, nil, "", *collection)
+	}
 	if err != nil {
 		fmt.Fprintf(o.errOut, "faf models remote: %v\n", err)
 		return 1

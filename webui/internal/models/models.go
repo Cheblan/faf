@@ -28,7 +28,10 @@ import (
 //go:embed models.json
 var CatalogJSON []byte
 
-const DefaultHFBase = "https://huggingface.co"
+const (
+	DefaultHFBase     = "https://huggingface.co"
+	DefaultCollection = "Cheblan/faf-quantizations-6b04d8793ab8d264f17a09a4"
+)
 
 var (
 	hfRepoRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$`)
@@ -381,6 +384,54 @@ func ListWeightFiles(info HFRepoInfo) []HFRepoFile {
 		return strings.Compare(a.RFilename, b.RFilename)
 	})
 	return out
+}
+
+// ListCollectionRepos fetches all model repos from a Hugging Face collection
+// (e.g. Cheblan/faf-quantizations-6b04d8793ab8d264f17a09a4), including community
+// repositories such as abliter8-ai/*.
+func ListCollectionRepos(ctx context.Context, client *http.Client, base, slug string) ([]string, error) {
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		slug = DefaultCollection
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	u := apiBase(base) + "/api/collections/" + slug
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Hugging Face collection API returned HTTP %d", resp.StatusCode)
+	}
+	var raw struct {
+		Items []struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&raw); err != nil {
+		return nil, err
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, it := range raw.Items {
+		if (it.Type == "" || it.Type == "model") && ValidHFRepo(it.ID) && !seen[it.ID] {
+			seen[it.ID] = true
+			out = append(out, it.ID)
+		}
+	}
+	return out, nil
 }
 
 // ListAuthorRepos queries Hugging Face for public *-faf model repositories by author.
