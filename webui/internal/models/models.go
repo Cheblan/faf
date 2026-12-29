@@ -225,26 +225,37 @@ func PartialTag(revision string) string {
 	return tag
 }
 
-func (f File) PartialName(revision string) string {
-	return "." + f.Name + "." + PartialTag(revision) + ".part"
+func (f File) PartialTag(revision string) string {
+	if len(f.SHA256) >= 12 {
+		return f.SHA256[:12]
+	}
+	if len(revision) >= 12 {
+		return revision[:12]
+	}
+	return "live"
 }
 
-func SafeInfo(info fs.FileInfo, name string, partial bool) bool {
+func (f File) PartialName(revision string) string {
+	return "." + f.Name + "." + f.PartialTag(revision) + ".part"
+}
+
+// SafeInfo validates that a destination or partial file is safe to read/resume.
+// Partials must be regular files with nlink==1 owned by the current euid.
+func SafeInfo(info fs.FileInfo, maxSize int64, partial bool) bool {
 	if !info.Mode().IsRegular() {
 		return false
 	}
-	if partial {
+	if maxSize > 0 && info.Size() > maxSize {
+		return false
+	}
+	if !partial {
+		return maxSize == 0 || info.Size() == maxSize
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
 		return true
 	}
-	if nlink := uint64(0); info.Sys() != nil {
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			nlink = uint64(st.Nlink)
-		}
-		if nlink > 1 {
-			return false
-		}
-	}
-	return !strings.HasPrefix(name, ".")
+	return stat.Nlink == 1 && int(stat.Uid) == os.Geteuid()
 }
 
 func apiBase(custom string) string {
@@ -708,209 +719,25 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 	for i := range b.Files {
 		f := &b.Files[i]
 		downloadURL := base + "/" + b.Repo + "/resolve/" + url.PathEscape(rev) + "/" + path.Clean(f.Name)
-		if err := fetchFile(ctx, dir, downloadURL, rev, f, opts, func(delta int64) {
-			doneBytes += delta
-			emit("downloading", f.Name, doneBytes)
-		}, func(phase string) {
-			emit(phase, f.Name, doneBytes)
-		}); err != nil {
+		_, err := FetchFile(ctx, dir, downloadURL, rev, f, FetchConfig{
+			Client:  opts.Client,
+			Retry:   opts.Retry,
+			Stall:   opts.Stall,
+			Limit:   opts.Limit,
+			Bearer:  os.Getenv("HF_TOKEN"),
+			OnRetry: opts.OnRetry,
+			OnPhase: func(phase string) {
+				emit(phase, f.Name, doneBytes)
+			},
+			OnBytes: func(delta int64) {
+				doneBytes += delta
+				emit("downloading", f.Name, doneBytes)
+			},
+		})
+		if err != nil {
 			return err
-		}
-		if strings.HasSuffix(f.Name, ".faf") && f.Name != "vision.faf" {
-			if _, err := CheckCompat(filepath.Join(dirPath, f.Name)); err != nil {
-				return fmt.Errorf("%s: %w", f.Name, err)
-			}
 		}
 	}
 	emit("done", "", doneBytes)
 	return nil
-}
-
-func fetchFile(
-	ctx context.Context,
-	dir *os.Root,
-	downloadURL, revision string,
-	f *File,
-	opts PullOptions,
-	addBytes func(int64),
-	setPhase func(string),
-) error {
-	if _, err := dir.Lstat(f.Name); err == nil {
-		setPhase("verifying")
-		fh, err := dir.Open(f.Name)
-		if err != nil {
-			return err
-		}
-		defer fh.Close()
-		info, err := fh.Stat()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%s is not a regular file", f.Name)
-		}
-		if f.Size > 0 && info.Size() != f.Size {
-			return fmt.Errorf("%s exists with unexpected size (%d != %d)", f.Name, info.Size(), f.Size)
-		}
-		if f.SHA256 != "" {
-			h := sha256.New()
-			if _, err := io.Copy(h, ctxReader{ctx, fh}); err != nil {
-				return err
-			}
-			got := hex.EncodeToString(h.Sum(nil))
-			if !strings.EqualFold(got, f.SHA256) {
-				return fmt.Errorf("%s SHA-256 mismatch (got %s, want %s)", f.Name, got, f.SHA256)
-			}
-		}
-		addBytes(info.Size())
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-
-	partName := f.PartialName(revision)
-	fh, err := dir.OpenFile(partName, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return err
-	}
-	defer fh.Close()
-	info, err := fh.Stat()
-	if err != nil {
-		return err
-	}
-	offset := info.Size()
-	if f.Size > 0 && offset > f.Size {
-		if err := fh.Truncate(0); err != nil {
-			return err
-		}
-		offset = 0
-	}
-
-	h := sha256.New()
-	needHash := f.SHA256 != ""
-	if needHash && offset > 0 {
-		setPhase("verifying")
-		buf := make([]byte, 1<<20)
-		var rem = offset
-		for rem > 0 {
-			n := int64(len(buf))
-			if n > rem {
-				n = rem
-			}
-			k, rerr := fh.Read(buf[:n])
-			if k > 0 {
-				h.Write(buf[:k])
-				addBytes(int64(k))
-				rem -= int64(k)
-			}
-			if rerr != nil {
-				return rerr
-			}
-		}
-	} else {
-		// Always seek to offset so resuming a file without SHA-256 appends
-		// instead of overwriting from byte 0. (Fix from PR #82 / SUNsung.)
-		if _, err := fh.Seek(offset, io.SeekStart); err != nil {
-			return err
-		}
-		if offset > 0 {
-			addBytes(offset)
-		}
-	}
-
-	if f.Size == 0 || offset < f.Size {
-		setPhase("downloading")
-		client := http.Client{}
-		if opts.Client != nil {
-			client = *opts.Client
-		}
-		var reqClient http.Client
-		if opts.Retry {
-			base := client
-			reqClient = http.Client{
-				Transport: &RetryTransport{
-					Client:  base,
-					File:    f.Name,
-					Size:    f.Size,
-					Stall:   opts.Stall,
-					Limit:   opts.Limit,
-					OnRetry: opts.OnRetry,
-				},
-			}
-		} else {
-			reqClient = client
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
-		if err != nil {
-			return err
-		}
-		if offset > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		}
-		if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
-		resp, err := reqClient.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-
-		if offset > 0 && resp.StatusCode == http.StatusOK {
-			if err := fh.Truncate(0); err != nil {
-				return err
-			}
-			if _, err := fh.Seek(0, io.SeekStart); err != nil {
-				return err
-			}
-			h.Reset()
-			addBytes(-offset)
-			offset = 0
-		} else if offset > 0 && resp.StatusCode != http.StatusPartialContent {
-			return fmt.Errorf("cannot resume %s at byte %d: HTTP %d", f.Name, offset, resp.StatusCode)
-		} else if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			return fmt.Errorf("download %s: HTTP %d", f.Name, resp.StatusCode)
-		}
-
-		buf := make([]byte, 1<<20)
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			n, rerr := resp.Body.Read(buf)
-			if n > 0 {
-				if _, werr := fh.Write(buf[:n]); werr != nil {
-					return werr
-				}
-				if needHash {
-					h.Write(buf[:n])
-				}
-				offset += int64(n)
-				addBytes(int64(n))
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				return rerr
-			}
-		}
-	}
-
-	if f.Size > 0 && offset != f.Size {
-		return fmt.Errorf("incomplete download for %s (%d != %d bytes; .part kept)", f.Name, offset, f.Size)
-	}
-	if needHash {
-		got := hex.EncodeToString(h.Sum(nil))
-		if !strings.EqualFold(got, f.SHA256) {
-			return fmt.Errorf("%s SHA-256 mismatch (got %s, want %s; .part kept)", f.Name, got, f.SHA256)
-		}
-	}
-	if err := fh.Sync(); err != nil {
-		return err
-	}
-	if err := fh.Close(); err != nil {
-		return err
-	}
-	return dir.Rename(partName, f.Name)
 }

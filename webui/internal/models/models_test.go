@@ -54,9 +54,13 @@ func TestFetchFileResumeWithoutHash(t *testing.T) {
 		}, nil
 	})}
 	var counted int64
-	err = fetchFile(t.Context(), dir, "https://example.org/config.json", "rev", &f, PullOptions{Client: client}, func(d int64) {
-		counted += d
-	}, func(string) {})
+	err = func() error {
+		_, e := FetchFile(t.Context(), dir, "https://example.org/config.json", "rev", &f, FetchConfig{
+			Client:  client,
+			OnBytes: func(d int64) { counted += d },
+		})
+		return e
+	}()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,15 +109,13 @@ func TestFetchFileRetryOnDropAnd503(t *testing.T) {
 		}
 	})}
 	var retries int
-	err = fetchFile(t.Context(), dir, "https://example.org/data.bin", "abc123", &f, PullOptions{
-		Client: client,
-		Retry:  true,
-		Stall:  time.Second,
-		Limit:  5 * time.Second,
-		OnRetry: func(string, int64, string, time.Duration) {
-			retries++
-		},
-	}, func(int64) {}, func(string) {})
+	_, err = FetchFile(t.Context(), dir, "https://example.org/data.bin", "abc123", &f, FetchConfig{
+		Client:  client,
+		Retry:   true,
+		Stall:   time.Second,
+		Limit:   5 * time.Second,
+		OnRetry: func(string, int64, string, time.Duration) { retries++ },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
