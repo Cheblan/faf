@@ -14,6 +14,7 @@
 #include "kernels/logits_bias.hpp"
 #include "kernels/logits_topk.hpp"
 #include "kernels/mtp_pick.hpp"
+#include "kernels/rabitq_head.hpp"
 #include "kernels/types.hpp"
 #include "runtime/device_buffer.hpp"
 #include "runtime/faf_loader.hpp"
@@ -164,17 +165,17 @@ public:
     void make_draft_head(const std::vector<int32_t> &selected_rows);
     void make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, const std::vector<int32_t> &selected_rows,
                             int32_t M_cand, int32_t cap, int threads);
-    void make_lm_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, int32_t M_cand, int32_t cap, int threads);
+    void make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg = {}, int threads = 16);
 
     const QWeightView &draft_head() const { return draft_head_.bits ? draft_head_ : lm_head_; }
     size_t draft_head_bytes() const { return draft_q8_bytes_; }
     const std::vector<int32_t> &compact_to_vocab() const { return compact_to_vocab_; }
     bool has_draft_head_2s() const { return draft_head_2s_.V > 0; }
-    bool has_lm_head_2s() const { return lm_head_2s_.V > 0; }
+    bool has_lm_head_rabitq() const { return lm_head_rabitq_.valid(); }
     const Head2S &draft_head_2s() const { return draft_head_2s_; }
-    const Head2S &lm_head_2s() const { return lm_head_2s_; }
+    const kernels::RabitqHead &lm_head_rabitq() const { return lm_head_rabitq_; }
     size_t draft_head_2s_bytes() const { return draft_head_2s_.bytes; }
-    size_t lm_head_2s_bytes() const { return lm_head_2s_.bytes; }
+    size_t lm_head_rabitq_bytes() const { return lm_head_rabitq_.bytes; }
 
 private:
     Mistral5Dims dims_;
@@ -194,7 +195,8 @@ private:
     size_t draft_q8_bytes_ = 0;
     QWeightView draft_head_;
     std::vector<int32_t> compact_to_vocab_;
-    Head2S draft_head_2s_, lm_head_2s_;
+    Head2S draft_head_2s_;
+    kernels::RabitqHead lm_head_rabitq_;
     std::unique_ptr<PixtralVisionTower> vision_;
     int32_t image_token_id_ = 10;
 };
@@ -254,10 +256,7 @@ public:
         std::vector<float> sl_v;
         std::vector<int32_t> sl_id;
         std::vector<int32_t> sl_cnt;
-        std::vector<int32_t> sl_thr24;
-        std::vector<float> sl_x_perp;
-        float sl_guard_m0 = 0.5f;
-        float sl_guard_kappa = 0.12f;
+        std::vector<float> sl_u_miss;  // populated by Split-RaBitQ (preview_cutoff = u_miss, preview_margin = 0)
         bool sl_has_guard = false;
     };
 
@@ -279,13 +278,15 @@ public:
 
     void want_candidates(int64_t n_valid, const uint32_t *mask_bits = nullptr, int64_t mask_rows = 0,
                          int64_t mask_words = 0, const kernels::LogitBiasEntry *bias = nullptr, int64_t bias_n = 0,
-                         bool shortlist = false);
+                         bool shortlist = false, int32_t rq_k_thr = 1, float rq_margin = 0.0f,
+                         int32_t rq_seed_clamp_k = 0);
     const Candidates &candidates() const { return cands_; }
     // The full logits rows [n_logits, vocab] of the last forward's logits rows, from the final hidden states it left
     // (nothing else may run on the session in between): the exact fallback for a candidate forward whose rows turn
     // out not to hold everything a request can draw. Unmasked, unbiased (the caller applies those, as for full rows).
     std::vector<float> last_full_logits();
     std::vector<float> last_full_logits_slice(int64_t at, int64_t rows);
+    std::vector<float> last_full_logits_indices(const std::vector<int64_t> &indices);
 
     // Forward tokens for sequence `seq` at its current pos(), returning last `n_logits` rows [n_logits, vocab] F32
     // (or empty when `want_candidates` was called, populating `candidates()`).
@@ -467,6 +468,11 @@ private:
     // GPU candidate & MTP pick reduction buffers
     bool want_cands_ = false;
     bool want_shortlist_ = false;
+    int32_t rq_k_thr_ = 1;
+    int32_t rq_seed_clamp_k_ = 0;
+    float rq_margin_ = 0.0f;
+    DeviceBuffer<uint8_t> gather_lm_src_;
+    PinnedHostBuffer sl_pin_;
     const uint8_t *last_lm_in_ = nullptr;  // First projected row in x_buf_ or verify_h_post_ for exact fallback.
     int64_t last_n_logits_ = 0;
     int64_t cand_n_valid_ = 0;
@@ -474,8 +480,9 @@ private:
     int64_t mask_rows_ = 0, mask_words_ = 0;
     std::vector<kernels::LogitBiasEntry> bias_host_;
     Candidates cands_;
-    DeviceBuffer<uint8_t> cand_dev_, cand_ws_, draft2s_ws_;
-    size_t cand_ws_bytes_ = 0, draft2s_ws_bytes_ = 0;
+    DeviceBuffer<uint8_t> cand_dev_, cand_ws_, draft2s_ws_, rabitq_ws_;
+    DeviceBuffer<float> rabitq_umiss_dev_;
+    size_t cand_ws_bytes_ = 0, draft2s_ws_bytes_ = 0, rabitq_ws_bytes_ = 0;
     DeviceBuffer<uint32_t> mask_dev_;
     DeviceBuffer<kernels::LogitBiasEntry> bias_dev_;
     DeviceBuffer<kernels::MtpPick> mtp_pick_dev_;

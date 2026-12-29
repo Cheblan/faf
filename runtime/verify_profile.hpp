@@ -21,7 +21,7 @@ namespace faf {
 //   2a_moe_gu  : Routed MoE gate_up (+ moe_dedup_small / route grouping)
 //   2b_moe_dn  : Routed MoE down / combine
 //   3_dense_hc : Total GPU - (1_gdn_attn + 2a_moe_gu + 2b_moe_dn + 4_head)
-//   4_head     : lm_head_2s / full lm_head
+//   4_head     : lm_head_rabitq / full lm_head
 //   5_sync_res : forward wall-vs-GPU sync overhead + resolve_verify / keep_verify
 struct VerifyProfiler {
     enum Cat : uint8_t {

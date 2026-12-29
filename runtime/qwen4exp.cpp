@@ -341,11 +341,11 @@ void Qwen4ExpModel::make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int6
     compact_to_vocab_ = selected_rows;
 }
 
-void Qwen4ExpModel::make_lm_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, int32_t M_cand, int32_t cap,
-                                    int threads) {
-    const char *fn = "Qwen4ExpModel::make_lm_head_2s";
-    FAF_CHECK(!has_lm_head_2s(), fn, ": lm_head_2s was already built");
-    build_head_2s(fn, lm_head_2s_, e_bf16, R, {}, M_cand, cap, threads, "lm_head.full_2s");
+void Qwen4ExpModel::make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg, int threads) {
+    const char *fn = "Qwen4ExpModel::make_lm_head_rabitq";
+    FAF_CHECK(!has_lm_head_rabitq(), fn, ": lm_head_rabitq was already built");
+    FAF_CHECK(lm_head_.bits == 8, fn, ": Q8 LM head required, got bits=", lm_head_.bits);
+    lm_head_rabitq_ = kernels::build_rabitq_head(lm_head_.q8, cfg, threads);
 }
 
 LmHeadLoraDevice upload_lm_head_lora(const LmHeadLora &lora, int64_t d, int64_t vocab) {
@@ -1879,11 +1879,17 @@ std::vector<float> Qwen4ExpSession::last_full_logits() {
 
 std::vector<float> Qwen4ExpSession::last_full_logits_slice(int64_t at, int64_t rows) {
     uint8_t *base = last_logits_src_is_lg_src_ ? lg_src_.get() : last_logits_src_buf_.get();
-    FAF_CHECK(last_n_logits_ > 0 && base != nullptr && at >= 0 && rows >= 1 &&
-                  at + rows <= last_n_logits_,
-              "Qwen4ExpSession::last_full_logits_slice: invalid slice ", at, "..", at + rows, " of ", last_n_logits_);
     const auto &D = m_.dims();
     const size_t e = m_.act() == Act::F32 ? sizeof(float) : sizeof(uint16_t);
+    FAF_CHECK(last_logits_src_saved_ && last_n_logits_ > 0 && base != nullptr && at >= 0 && rows >= 1 &&
+                  at + rows <= last_n_logits_,
+              "Qwen4ExpSession::last_full_logits_slice: invalid slice ", at, "..", at + rows, " of ", last_n_logits_);
+    if (!last_logits_src_is_lg_src_) {
+        FAF_CHECK(last_logits_src_buf_.size() >= (size_t)(last_n_logits_ * D.d) * e,
+                  "Qwen4ExpSession::last_full_logits_slice: saved src buffer too small");
+    }
+    FAF_CHECK((size_t)(rows * D.vocab) <= logits_.size(),
+              "Qwen4ExpSession::last_full_logits_slice: rows=", rows, " exceeds logits buffer");
     uint8_t *src = base + (size_t)(at * D.d) * e;
     const bool lora = m_.has_lm_head_lora();
     const kernels::LogitsLora lora_rows = lora ? lm_head_lora_rows(src, rows) : kernels::LogitsLora{};
@@ -1896,8 +1902,44 @@ std::vector<float> Qwen4ExpSession::last_full_logits_slice(int64_t at, int64_t r
     return out;
 }
 
+std::vector<float> Qwen4ExpSession::last_full_logits_indices(const std::vector<int64_t> &indices) {
+    uint8_t *base = last_logits_src_is_lg_src_ ? lg_src_.get() : last_logits_src_buf_.get();
+    const int64_t rows = static_cast<int64_t>(indices.size());
+    const auto &D = m_.dims();
+    const size_t e = m_.act() == Act::F32 ? sizeof(float) : sizeof(uint16_t);
+    FAF_CHECK(last_logits_src_saved_ && last_n_logits_ > 0 && base != nullptr && rows >= 1,
+              "Qwen4ExpSession::last_full_logits_indices: invalid request");
+    if (!last_logits_src_is_lg_src_) {
+        FAF_CHECK(last_logits_src_buf_.size() >= (size_t)(last_n_logits_ * D.d) * e,
+                  "Qwen4ExpSession::last_full_logits_indices: saved src buffer too small");
+    }
+    FAF_CHECK((size_t)(rows * D.vocab) <= logits_.size(),
+              "Qwen4ExpSession::last_full_logits_indices: rows=", rows, " exceeds logits buffer");
+    if (rows == 1) return last_full_logits_slice(indices[0], 1);
+    const size_t row_b = (size_t)D.d * e;
+    const size_t need_src = (size_t)rows * row_b;
+    if (gather_lm_src_.size() < need_src) gather_lm_src_ = DeviceBuffer<uint8_t>(need_src, "qwen4exp.gather_lm_src");
+    for (int64_t i = 0; i < rows; ++i) {
+        const int64_t idx = indices[(size_t)i];
+        FAF_CHECK(idx >= 0 && idx < last_n_logits_, "Qwen4ExpSession::last_full_logits_indices: oob ", idx);
+        FAF_HIP_CHECK(hipMemcpyAsync(gather_lm_src_.get() + (size_t)i * row_b, base + (size_t)idx * row_b, row_b,
+                                       hipMemcpyDeviceToDevice, stream_),
+                        "Qwen4ExpSession::last_full_logits_indices gather");
+    }
+    const bool lora = m_.has_lm_head_lora();
+    const kernels::LogitsLora lora_rows = lora ? lm_head_lora_rows(gather_lm_src_.get(), rows) : kernels::LogitsLora{};
+    kernels::linear_qw(gather_lm_src_.get(), m_.lm_head(), logits_.get(), rows, m_.act(), Act::F32, stream_);
+    if (lora) kernels::logits_lora(logits_.get(), rows, D.vocab, D.vocab, lora_rows, stream_);
+    std::vector<float> out((size_t)(rows * D.vocab));
+    FAF_HIP_CHECK(hipMemcpyAsync(out.data(), logits_.get(), out.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
+                    "Qwen4ExpSession::last_full_logits_indices d2h");
+    FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4ExpSession::last_full_logits_indices sync");
+    return out;
+}
+
 void Qwen4ExpSession::want_candidates(int64_t n_valid, const uint32_t *masks, int64_t mask_rows, int64_t mask_words,
-                                      const kernels::LogitBiasEntry *bias, int64_t bias_n, bool shortlist) {
+                                      const kernels::LogitBiasEntry *bias, int64_t bias_n, bool shortlist,
+                                      int32_t rq_k_thr, float rq_margin, int32_t rq_seed_clamp_k) {
     const char *fn = "Qwen4ExpSession::want_candidates";
     const int64_t vocab = m_.dims().vocab;
     FAF_CHECK(n_valid >= 1 && n_valid <= vocab, fn, ": n_valid = ", n_valid, ", expected 1..", vocab);
@@ -1967,6 +2009,9 @@ void Qwen4ExpSession::want_candidates(int64_t n_valid, const uint32_t *masks, in
     bias_rows_end_ = rows_end;
     cand_n_valid_ = n_valid;
     want_shortlist_ = shortlist;
+    rq_k_thr_ = std::max<int32_t>(1, std::min<int32_t>(rq_k_thr, 128));
+    rq_margin_ = (rq_margin < 0.0f) ? rq_margin : 0.0f;
+    rq_seed_clamp_k_ = std::max<int32_t>(0, rq_seed_clamp_k);
 }
 
 std::vector<float> Qwen4ExpSession::forward(const std::vector<int32_t> &ids, int64_t n_logits, const Qwen4ExpProbe &probe) {
@@ -2146,6 +2191,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     cand_n_valid_ = 0, want_shortlist_ = false, mask_rows_ = 0, mask_words_ = 0, bias_n_ = 0, bias_rows_end_ = 0;
     cand_host_.sl_cap = 0;
     cand_host_.sl_has_guard = false;
+    cand_host_.sl_u_miss.clear();
     FAF_CHECK(mask_rows == 0 || (cand_n_valid > 0 && mask_rows == nL_total), "Qwen4ExpSession::forward: ",
                 mask_rows, " structured-output mask rows for a forward of ", nL_total, " logits rows");
     FAF_CHECK(bias_n == 0 || (cand_n_valid > 0 && bias_rows_end <= nL_total), "Qwen4ExpSession::forward: ",
@@ -3248,55 +3294,89 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     const int64_t n_logits = lrow;  // the batch's returned logits rows
     last_n_logits_ = n_logits;
     const bool cands = cand_n_valid > 0 && n_logits > 0;
-    const bool use_lm_2s = cands && m_.has_lm_head_2s() && act == Act::BF16 && mask_rows == 0 && bias_n == 0;
+    const bool lora = n_logits > 0 && m_.has_lm_head_lora();
+    const bool use_lm_rabitq = cands && m_.has_lm_head_rabitq() && act == Act::BF16 && mask_rows == 0 &&
+                               bias_n == 0 && !lora && n_logits <= kernels::kRabitqMaxBatchT &&
+                               [&]() {
+                                   const auto &rq = m_.lm_head_rabitq();
+                                   const size_t pass_b =
+                                       static_cast<size_t>(rq.N_pad) *
+                                       static_cast<size_t>(rq.P / 8 + rq.sub_hi + rq.sub_lo / 2);
+                                   const size_t q8_b = static_cast<size_t>(rq.N) * static_cast<size_t>(rq.K);
+                                   // High-T wide-margin top_p=0.95 rows on Q4/Q3.8 have ~15-25% flat-row fallback:
+                                   // bypass directly to Full Q8 instead of paying RaBitQ + Full Q8 double-work.
+                                   if (!do_shortlist && rq_margin_ < -2.6f && q8_b < (750ull << 20)) return false;
+                                   const size_t cost_pct = (rq_margin_ < 0.0f) ? 85u : 90u;
+                                   return pass_b * 100 < q8_b * cost_pct;
+                               }();
     last_logits_src_is_lg_src_ = (runs.size() > 1 && logits_src == lg_src_.get());
-    if (use_lm_2s && !last_logits_src_is_lg_src_) {
+    last_logits_src_saved_ = false;
+    if ((use_lm_rabitq || do_shortlist) && !last_logits_src_is_lg_src_ && n_logits > 0) {
         const size_t src_bytes = (size_t)(n_logits * D.d) * e;
         if (last_logits_src_buf_.size() < src_bytes)
             last_logits_src_buf_ = DeviceBuffer<uint8_t>(src_bytes, "shortlist fallback src");
         FAF_HIP_CHECK(hipMemcpyAsync(last_logits_src_buf_.get(), logits_src, src_bytes, hipMemcpyDeviceToDevice, stream_),
                         "Qwen4ExpSession: save shortlist logits src");
+        last_logits_src_saved_ = true;
+    } else if (last_logits_src_is_lg_src_ && n_logits > 0) {
+        last_logits_src_saved_ = true;
     }
-    // The LM-head LoRA (none: nothing of it runs - no launch, no buffer): z = A * h of the logits rows, then its
-    // delta on whichever head makes them, ahead of the bias, the candidates' top-k and any copy to the host - so
-    // sampling sees the corrected rows on every path (decode, a prefill's sampled rows, verify rows, batched runs).
-    const bool lora = n_logits > 0 && m_.has_lm_head_lora();
+    bool sl_pending_2d = false;
+    int64_t sl_cap_pending = 0;
+    float *sl_u_pin = nullptr;
+    int32_t *sl_cnt_pin = nullptr;
+    kernels::RabitqShortlist sl_dev{};
     const kernels::LogitsLora lora_rows = lora ? lm_head_lora_rows(logits_src, n_logits) : kernels::LogitsLora{};
-    if (use_lm_2s) {
-        const auto &h = m_.lm_head_2s();
+    if (use_lm_rabitq) {
+        const auto &rq = m_.lm_head_rabitq();
+        const int64_t cap = kernels::kRabitqDefaultSurv2Cap;
         {
             VerifySpanGuard vg(vprof, VerifyProfiler::kHead);
-            ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, n_logits), h.V, h.R, h.cap);
+            const int64_t ws_t = std::max<int64_t>(kMaxLogits, n_logits);
+            const size_t need_ws = kernels::rabitq_workspace_bytes(
+                ws_t, rq.N_pad, rq.K, rq.x_bits, kernels::kRabitqDefaultSurv0Cap, kernels::kRabitqDefaultSurv1Cap,
+                kernels::kRabitqDefaultSurv2Cap, rq.sub_R, rq.sub_lo);
+            if (rabitq_ws_bytes_ < need_ws) {
+                rabitq_ws_ = DeviceBuffer<uint8_t>(need_ws, "rabitq_ws");
+                rabitq_ws_bytes_ = need_ws;
+            }
+            if ((int64_t)rabitq_umiss_dev_.size() < ws_t)
+                rabitq_umiss_dev_ = DeviceBuffer<float>((size_t)ws_t, "rabitq_umiss");
             auto *cd = reinterpret_cast<kernels::LogitCand *>(cand_dev_.get());
             auto *nan_ptr = reinterpret_cast<uint32_t *>(cd + n_logits * kernels::kLogitCands);
-            kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,
-                                          h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
-            kernels::draft2s_forward(logits_src, params, n_logits, std::min(cand_n_valid, h.V), nullptr, nullptr, nullptr,
-                                     nullptr, nullptr, cd, nan_ptr, nullptr, draft2s_ws_.get(), draft2s_ws_bytes_, stream_,
-                                     lora ? &lora_rows : nullptr);
+            kernels::rabitq_head_forward(logits_src, rq, m_.lm_head().q8, n_logits, std::min(cand_n_valid, rq.N),
+                                         rq_k_thr_, rq_margin_, nullptr, nullptr, nullptr, nullptr, nullptr, cd,
+                                         nan_ptr, nullptr, rabitq_ws_.get(), rabitq_ws_bytes_, stream_,
+                                         rabitq_umiss_dev_.get(), nullptr, kernels::kRabitqDefaultSurv0Cap,
+                                         kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap,
+                                         rq_seed_clamp_k_);
         }
-        const kernels::Draft2SShortlist sl = kernels::draft2s_shortlist(draft2s_ws_.get(), n_logits, h.V, h.R, h.cap);
-        cand_host_.sl_thr24.resize((size_t)n_logits);
-        cand_host_.sl_x_perp.resize((size_t)n_logits);
-        cand_host_.sl_guard_m0 = h.guard.m0;
-        cand_host_.sl_guard_kappa = h.guard.kappa;
+        const size_t u_bytes = (size_t)n_logits * sizeof(float);
+        const size_t c_bytes = (size_t)n_logits * sizeof(int32_t);
+        cand_host_.sl_u_miss.resize((size_t)n_logits);
         cand_host_.sl_has_guard = true;
-        FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_thr24.data(), sl.thr24, (size_t)n_logits * sizeof(int32_t), hipMemcpyDeviceToHost, stream_),
-                        "Qwen4ExpSession: shortlist thr24 d2h");
-        FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_x_perp.data(), sl.x_perp, (size_t)n_logits * sizeof(float), hipMemcpyDeviceToHost, stream_),
-                        "Qwen4ExpSession: shortlist x_perp d2h");
         if (do_shortlist) {
-            const size_t cells = (size_t)(n_logits * h.cap);
-            cand_host_.sl_cap = h.cap;
-            cand_host_.sl_v.resize(cells);
-            cand_host_.sl_id.resize(cells);
-            cand_host_.sl_cnt.resize((size_t)n_logits);
-            FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_v.data(), sl.vals, cells * sizeof(float), hipMemcpyDeviceToHost, stream_),
-                            "Qwen4ExpSession: shortlist vals d2h");
-            FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_id.data(), sl.ids, cells * sizeof(int32_t), hipMemcpyDeviceToHost, stream_),
-                            "Qwen4ExpSession: shortlist ids d2h");
-            FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_cnt.data(), sl.cnt, (size_t)n_logits * sizeof(int32_t), hipMemcpyDeviceToHost, stream_),
-                            "Qwen4ExpSession: shortlist cnt d2h");
+            const size_t need_pin = std::max<size_t>(u_bytes + c_bytes, 4096);
+            if (sl_pin_.size() < need_pin) sl_pin_ = PinnedHostBuffer(need_pin, "qwen4exp.sl_pin");
+            auto *u_pin = reinterpret_cast<float *>(sl_pin_.get());
+            auto *cnt_pin = reinterpret_cast<int32_t *>(reinterpret_cast<uint8_t *>(sl_pin_.get()) + u_bytes);
+            const kernels::RabitqShortlist sl = kernels::rabitq_shortlist(
+                rabitq_ws_.get(), n_logits, rq.N_pad, rq.K, rq.x_bits, kernels::kRabitqDefaultSurv0Cap,
+                kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, rq.sub_R, rq.sub_lo);
+            FAF_HIP_CHECK(hipMemcpyAsync(u_pin, rabitq_umiss_dev_.get(), u_bytes, hipMemcpyDeviceToHost, stream_),
+                            "Qwen4ExpSession: rabitq u_miss d2h");
+            FAF_HIP_CHECK(hipMemcpyAsync(cnt_pin, sl.cnt, c_bytes, hipMemcpyDeviceToHost, stream_),
+                            "Qwen4ExpSession: rabitq shortlist cnt d2h");
+            // Defer sync + 2D shortlist D2H until after read_back so MTP catch-up stays pipelined behind RaBitQ.
+            sl_pending_2d = true;
+            sl_cap_pending = cap;
+            sl_u_pin = u_pin;
+            sl_cnt_pin = cnt_pin;
+            sl_dev = sl;
+        } else {
+            FAF_HIP_CHECK(hipMemcpyAsync(cand_host_.sl_u_miss.data(), rabitq_umiss_dev_.get(), u_bytes,
+                                           hipMemcpyDeviceToHost, stream_),
+                            "Qwen4ExpSession: rabitq u_miss d2h");
         }
     } else {
         if (n_logits > 0) {
@@ -3399,6 +3479,35 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     prof.end_and_report();
     vprof.mark_stop_before_sync();
     std::vector<float> logits = cands ? read_back(0, "", n_logits) : read_back((size_t)(n_logits * D.vocab), "");
+    if (sl_pending_2d) {
+        const size_t u_bytes = (size_t)n_logits * sizeof(float);
+        std::memcpy(cand_host_.sl_u_miss.data(), sl_u_pin, u_bytes);
+        cand_host_.sl_cnt.resize((size_t)n_logits);
+        int64_t max_cnt = 0;
+        for (int64_t r = 0; r < n_logits; ++r) {
+            const int64_t cr = std::min<int64_t>(sl_cap_pending, std::max<int64_t>(0, sl_cnt_pin[r]));
+            cand_host_.sl_cnt[(size_t)r] = (int32_t)cr;
+            if (cr > max_cnt) max_cnt = cr;
+        }
+        cand_host_.sl_cap = max_cnt;
+        if (max_cnt > 0) {
+            const size_t cells = (size_t)(n_logits * max_cnt);
+            cand_host_.sl_v.resize(cells);
+            cand_host_.sl_id.resize(cells);
+            FAF_HIP_CHECK(hipMemcpy2DAsync(cand_host_.sl_v.data(), (size_t)max_cnt * sizeof(float), sl_dev.vals,
+                                           (size_t)sl_cap_pending * sizeof(float), (size_t)max_cnt * sizeof(float),
+                                           (size_t)n_logits, hipMemcpyDeviceToHost, stream_),
+                            "Qwen4ExpSession: rabitq shortlist vals 2d d2h");
+            FAF_HIP_CHECK(hipMemcpy2DAsync(cand_host_.sl_id.data(), (size_t)max_cnt * sizeof(int32_t), sl_dev.ids,
+                                           (size_t)sl_cap_pending * sizeof(int32_t), (size_t)max_cnt * sizeof(int32_t),
+                                           (size_t)n_logits, hipMemcpyDeviceToHost, stream_),
+                            "Qwen4ExpSession: rabitq shortlist ids 2d d2h");
+            FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4ExpSession: rabitq shortlist 2d sync");
+        } else {
+            cand_host_.sl_v.clear();
+            cand_host_.sl_id.clear();
+        }
+    }
     vprof.finish_after_sync();
     for (Run &r : runs) r.sq->pos += r.Tr, r.sq->verify_carry = 0;  // the run's rows consumed its carried token
     for (Run &r : runs) r.sq->mtp_chain_step = -1;
@@ -4423,9 +4532,9 @@ std::vector<Qwen4ExpSession::MtpTop2> Qwen4ExpSession::forward_mtp_top2_batch(co
         const auto &h = m_.draft_head_2s();
         const int64_t T = (int64_t)runs.size();
         const int64_t max_row = std::max<int64_t>(T, n_slots());
-        const int64_t ws_v = m_.has_lm_head_2s() ? std::max(h.V, m_.lm_head_2s().V) : h.V;
-        const int64_t ws_r = m_.has_lm_head_2s() ? std::max(h.R, m_.lm_head_2s().R) : h.R;
-        const int32_t ws_c = m_.has_lm_head_2s() ? std::max(h.cap, m_.lm_head_2s().cap) : h.cap;
+        const int64_t ws_v = h.V;
+        const int64_t ws_r = h.R;
+        const int32_t ws_c = h.cap;
         ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), ws_v, ws_r, ws_c);
         const float *inv_t = mtp_batch_trunk(runs, /*draft2s=*/true);
         kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,
@@ -4464,9 +4573,9 @@ std::vector<Qwen4ExpSession::MtpCands> Qwen4ExpSession::forward_mtp_cands_batch(
         const auto &h = m_.draft_head_2s();
         const int64_t T = (int64_t)runs.size();
         const int64_t max_row = std::max<int64_t>(T, n_slots());
-        const int64_t ws_v = m_.has_lm_head_2s() ? std::max(h.V, m_.lm_head_2s().V) : h.V;
-        const int64_t ws_r = m_.has_lm_head_2s() ? std::max(h.R, m_.lm_head_2s().R) : h.R;
-        const int32_t ws_c = m_.has_lm_head_2s() ? std::max(h.cap, m_.lm_head_2s().cap) : h.cap;
+        const int64_t ws_v = h.V;
+        const int64_t ws_r = h.R;
+        const int32_t ws_c = h.cap;
         ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), ws_v, ws_r, ws_c);
         const float *inv_t = mtp_batch_trunk(runs, /*draft2s=*/true);
         kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,

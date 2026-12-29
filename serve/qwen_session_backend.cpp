@@ -200,7 +200,7 @@ std::string QwenSessionBackend<Traits>::describe() const {
                s += ")";
                return s;
            }() : std::string()) +
-           (model_.has_lm_head_2s() ? ", lm_head_2s" : "") +
+           (model_.has_lm_head_rabitq() ? ", lm_head_rabitq" : "") +
            (model_.has_lm_head_lora() ? ", lm_head_lora r" + std::to_string(model_.lm_head_lora().rank) : std::string()) +
            (ablit_.has_value() ? ", uncensor" : "") +
            (model_.has_vision() ? ", vision tower on" : "") + [&] {
@@ -228,15 +228,63 @@ void append_bias(std::vector<kernels::LogitBiasEntry> &out, const LogitMasks *ma
     for (size_t i = 0; i < b.id.size(); ++i) out.push_back({(int32_t)row0, (int32_t)rows, b.id[i], b.v[i]});
 }
 
+void merge_rq_params_q(const LogitMasks *m, int32_t &k_thr, float &margin, int32_t &seed_clamp_k) {
+    if (!m) {
+        k_thr = std::max<int32_t>(k_thr, kernels::kLogitCands);
+        return;
+    }
+    const SamplingParams *p = m->shortlist ? m->shortlist.get() : m->cand_guard.get();
+    if (!p) {
+        k_thr = std::max<int32_t>(k_thr, kernels::kLogitCands);
+        return;
+    }
+    const int32_t n_ban = m->shortlist_may_ban ? (int32_t)m->shortlist_may_ban->size() : 0;
+    const bool has_p_guard = !m->shortlist && p->temperature > 0.0 && p->top_k > 1 &&
+                             p->top_k <= kernels::kLogitCands && p->top_p > 0.0 && p->top_p < 1.0;
+    if (has_p_guard) {
+        const double p_guard = std::min(1.0, p->top_p + 0.03);
+        const double tail = 1.0 - p_guard;
+        // Exact seed-k clamping (seed_val[top_k - 1 + n_ban]) prevents surv2 overflow on flat high-entropy rows,
+        // while keeping the tighter ln(tail) margin and live Stage-0 UPDATE_LB pruning.
+        if (tail > 1e-6) {
+            seed_clamp_k = std::max(seed_clamp_k, std::min<int32_t>(128, (int32_t)p->top_k + n_ban));
+            constexpr double kMgExtra = 0.15;
+            double mg_d = p->temperature * std::log(tail) - kMgExtra;
+            if (p->min_p > 0.0) {
+                const double mp_d = p->temperature * (std::log(p->min_p) - 1e-3) - 0.05;
+                if (mp_d > mg_d) mg_d = mp_d;
+            }
+            const float mg = static_cast<float>(mg_d);
+            if (std::isfinite(mg) && mg < margin) margin = mg;
+        } else {
+            k_thr = std::max(k_thr, static_cast<int32_t>(p->top_k));
+        }
+    } else if (!m->shortlist && p->temperature > 0.0 && p->top_k >= 1 && p->top_k <= kernels::kLogitCands) {
+        k_thr = std::max(k_thr, static_cast<int32_t>(p->top_k));
+    }
+    if (m->shortlist && p->temperature > 0.0) {
+        if (p->min_p > 0.0) {
+            const float mg = static_cast<float>(p->temperature * (std::log(p->min_p) - 1e-3) - 0.05);
+            if (std::isfinite(mg) && mg < margin) margin = mg;
+            if (p->top_k > kernels::kLogitCands && p->top_k <= kShortlistSupport) {
+                seed_clamp_k = std::max(seed_clamp_k, std::min<int32_t>(128, (int32_t)p->top_k + n_ban));
+            }
+        } else if (p->top_k >= 1 && p->top_k <= kShortlistSupport) {
+            k_thr = std::max(k_thr, std::min<int32_t>(128, (int32_t)p->top_k + n_ban));
+        }
+    }
+}
+
 }  // namespace
 
 template <typename Traits>
 void QwenSessionBackend<Traits>::want_candidates(int64_t n_valid, const LogitMasks *masks,
-                                      const std::vector<kernels::LogitBiasEntry> &bias, bool shortlist) {
+                                      const std::vector<kernels::LogitBiasEntry> &bias, bool shortlist,
+                                      int32_t rq_k_thr, float rq_margin, int32_t rq_seed_clamp_k) {
     const bool bits = masks != nullptr && masks->has_bits();
     session_->want_candidates(n_valid, bits ? masks->bits.data() : nullptr, bits ? masks->rows : 0,
                               bits ? masks->words : 0, bias.empty() ? nullptr : bias.data(), (int64_t)bias.size(),
-                              shortlist);
+                              shortlist, rq_k_thr, rq_margin, rq_seed_clamp_k);
 }
 
 template <typename Traits>
@@ -244,7 +292,12 @@ void QwenSessionBackend<Traits>::want_candidates(int64_t n_valid, const LogitMas
                                                  bool shortlist) {
     std::vector<kernels::LogitBiasEntry> bias;
     append_bias(bias, masks, 0, n_logits);
-    want_candidates(n_valid, masks, bias, shortlist);
+    int32_t rq_k_thr = 1;
+    int32_t rq_seed_clamp_k = 0;
+    float rq_margin = 0.0f;
+    merge_rq_params_q(masks, rq_k_thr, rq_margin, rq_seed_clamp_k);
+    if (rq_k_thr > 1) rq_seed_clamp_k = 0;
+    want_candidates(n_valid, masks, bias, shortlist, rq_k_thr, rq_margin, rq_seed_clamp_k);
 }
 
 namespace {
@@ -260,7 +313,7 @@ bool qwen_shortlist_audit_on() {
 // Separates Q4->Q8 preview_margin misses (raw logit > u_out) from true penalty formula misses (must be 0).
 void qwen_shortlist_audit(const char *cls, const LogitRows &sl, const std::vector<float> &full, int64_t at,
                           int64_t vocab, const SamplingParams &p, int64_t n_valid, const Sampler *sampler,
-                          const std::vector<int32_t> &thr24) {
+                          const std::vector<float> &u_miss) {
     static std::atomic<int64_t> rows_seen{0}, rows_missed{0}, formula_miss{0}, margin_miss{0};
     const bool pen = sampler && sampler->has_penalties();
     bool any_miss = false;
@@ -268,13 +321,7 @@ void qwen_shortlist_audit(const char *cls, const LogitRows &sl, const std::vecto
         const float *raw = full.data() + (at + r) * vocab;
         std::vector<float> x((size_t)n_valid);
         for (int64_t i = 0; i < n_valid; ++i) x[(size_t)i] = pen ? sampler->penalize_logit((int32_t)i, raw[i]) : raw[i];
-        float preview_cutoff = -1e30f;
-        if ((size_t)(at + r) < thr24.size()) {
-            const uint32_t k = ((uint32_t)thr24[(size_t)(at + r)] << 8) | 0xFFu;
-            const uint32_t u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
-            std::memcpy(&preview_cutoff, &u, sizeof(preview_cutoff));
-        }
-        const double u_out = (double)preview_cutoff + 2.0;
+        const double u_out = ((size_t)(at + r) < u_miss.size()) ? (double)u_miss[(size_t)(at + r)] : -1e30;
 
         float top = -std::numeric_limits<float>::infinity();
         for (int64_t i = 0; i < n_valid; ++i) top = std::max(top, x[(size_t)i]);
@@ -422,9 +469,9 @@ bool QwenSessionBackend<Traits>::shortlist_rows(const SamplingParams &p, int64_t
         std::copy_n(c.sl_id.begin() + src * cap, n, out.cand_id.begin() + r * cap);
         float preview_cutoff = std::numeric_limits<float>::infinity();
         float preview_margin = 0.0f;
-        if (c.sl_has_guard && (size_t)src < c.sl_thr24.size() && (size_t)src < c.sl_x_perp.size()) {
-            preview_cutoff = decode_thr24(c.sl_thr24[(size_t)src]);
-            preview_margin = c.sl_guard_m0 + c.sl_guard_kappa * c.sl_x_perp[(size_t)src];
+        if (c.sl_has_guard && (size_t)src < c.sl_u_miss.size()) {
+            preview_cutoff = c.sl_u_miss[(size_t)src];
+            preview_margin = 0.0f;
         }
         gs.rows_checked.fetch_add(1, std::memory_order_relaxed);
         const bool ok = (c.nan[(size_t)src] == 0) &&
@@ -443,7 +490,8 @@ bool QwenSessionBackend<Traits>::shortlist_rows(const SamplingParams &p, int64_t
 
 template <typename Traits>
 LogitRows QwenSessionBackend<Traits>::shortlist_or_full(const LogitMasks &masks, int64_t at, int64_t rows,
-                                                        int64_t n_valid, std::vector<float> &full) {
+                                                        int64_t n_valid, std::vector<float> &full,
+                                                        bool defer_single_fallback) {
     const SamplingParams &p = *masks.shortlist;
     LogitRows l;
     const bool all_ok =
@@ -453,11 +501,11 @@ LogitRows QwenSessionBackend<Traits>::shortlist_or_full(const LogitMasks &masks,
             if (qwen_shortlist_audit_on()) {
                 if (full.empty()) full = session_->last_full_logits();
                 qwen_shortlist_audit(Traits::kClassName, l, full, at, logits_row(), p, n_valid,
-                                     masks.shortlist_sampler, session_->candidates().sl_thr24);
+                                     masks.shortlist_sampler, session_->candidates().sl_u_miss);
             }
             return l;
         }
-        if (rows > 1 && full.empty()) {
+        if ((rows > 1 || defer_single_fallback) && full.empty()) {
             const LogitMasks masks_copy = masks;
             const int64_t row_w = logits_row();
             l.fallback_row = [this, at, masks_copy, row_w](int64_t r) {
@@ -528,14 +576,14 @@ LogitRows QwenSessionBackend<Traits>::forward_image_prefill(int seq, const std::
     in.pixel_values = image.prefill.pixel_values;  // one copy per image forward (the block runs once)
     in.grid_t = image.prefill.grid_t, in.grid_h = image.prefill.grid_h, in.grid_w = image.prefill.grid_w;
     std::vector<typename Traits::Session::BatchRun> run{{seq, ids, n_logits}};
-    if (!cands || n_logits == 0) {
+    if (!cands || n_logits == 0 || (masks != nullptr && masks->shortlist != nullptr)) {
         LogitRows l = LogitRows::from_full(session_->forward_batch(run, &in), logits_row());
         if (masks != nullptr) apply_masks(l, *masks);
         return l;
     }
     want_candidates(n_valid, masks, n_logits);
     session_->forward_batch(run, &in);
-    return candidate_rows(n_logits);
+    return candidate_rows(n_logits, 0, n_valid, masks);
 }
 
 template <typename Traits>
@@ -548,7 +596,7 @@ LmBackend::MtpDraftCands QwenSessionBackend<Traits>::to_draft_cands(const typena
 
 template <typename Traits>
 LogitRows QwenSessionBackend<Traits>::candidate_rows(int64_t rows, int64_t at, int64_t n_valid,
-                                                     const LogitMasks *masks) {
+                                                     const LogitMasks *masks, bool defer_single_fallback) {
     const typename Traits::Session::Candidates &c = session_->candidates();
     constexpr int64_t K = kernels::kLogitCands;
     static_assert(K == Sampler::kCandidates, "the GPU's candidates per row are what the sampler takes");
@@ -566,7 +614,11 @@ LogitRows QwenSessionBackend<Traits>::candidate_rows(int64_t rows, int64_t at, i
         }
         l.nan[(size_t)r] = c.nan[(size_t)src] != 0;
     }
-    if (masks && masks->cand_guard && c.sl_has_guard) {
+    if (c.sl_has_guard) {
+        SamplingParams default_p{};
+        default_p.top_p = 1.0;
+        const SamplingParams &guard_p = (masks && masks->cand_guard) ? *masks->cand_guard : default_p;
+        const std::vector<int32_t> *may_ban = masks ? masks->shortlist_may_ban.get() : nullptr;
         auto &gs = lm2s_guard_stats();
         l.row_uncovered.assign((size_t)rows, 0);
         bool any_bad = false;
@@ -574,15 +626,14 @@ LogitRows QwenSessionBackend<Traits>::candidate_rows(int64_t rows, int64_t at, i
             const int64_t src = at + r;
             float thr = std::numeric_limits<float>::infinity();
             float margin = 0.0f;
-            if ((size_t)src < c.sl_thr24.size() && (size_t)src < c.sl_x_perp.size()) {
-                thr = decode_thr24(c.sl_thr24[(size_t)src]);
-                margin = c.sl_guard_m0 + c.sl_guard_kappa * c.sl_x_perp[(size_t)src];
+            if ((size_t)src < c.sl_u_miss.size()) {
+                thr = c.sl_u_miss[(size_t)src];
+                margin = 0.0f;
             }
             gs.rows_checked.fetch_add(1, std::memory_order_relaxed);
             const bool ok = (l.nan[(size_t)r] == 0) &&
-                            cand_guard_covered(*masks->cand_guard, l.cand_v.data() + r * K, l.cand_id.data() + r * K,
-                                               K, n_valid > 0 ? n_valid : l.row, thr, margin,
-                                               masks->shortlist_may_ban.get());
+                            cand_guard_covered(guard_p, l.cand_v.data() + r * K, l.cand_id.data() + r * K,
+                                               K, n_valid > 0 ? n_valid : l.row, thr, margin, may_ban);
             if (!ok) {
                 gs.rows_uncovered.fetch_add(1, std::memory_order_relaxed);
                 l.row_uncovered[(size_t)r] = 1;
@@ -591,26 +642,26 @@ LogitRows QwenSessionBackend<Traits>::candidate_rows(int64_t rows, int64_t at, i
         }
         if (qwen_shortlist_audit_on()) {
             const std::vector<float> full = session_->last_full_logits_slice(at, rows);
-            qwen_cand_audit(Traits::kClassName, l, full, 0, l.row, *masks->cand_guard, n_valid > 0 ? n_valid : l.row,
-                            masks->shortlist_may_ban.get());
+            qwen_cand_audit(Traits::kClassName, l, full, 0, l.row, guard_p, n_valid > 0 ? n_valid : l.row, may_ban);
         }
         if (any_bad) {
-            if (rows == 1) {
+            const bool has_masks = (masks != nullptr);
+            if (rows == 1 && !defer_single_fallback) {
                 gs.rows_fallback.fetch_add(1, std::memory_order_relaxed);
                 LogitRows f;
                 f.rows = 1, f.row = l.row;
                 f.full = session_->last_full_logits_slice(at, 1);
-                apply_masks(f, *masks);
+                if (has_masks) apply_masks(f, *masks);
                 return f;
             }
-            const LogitMasks masks_copy = *masks;
+            const LogitMasks masks_copy = has_masks ? *masks : LogitMasks{};
             const int64_t row_w = l.row;
-            l.fallback_row = [this, at, masks_copy, row_w](int64_t r) {
+            l.fallback_row = [this, at, has_masks, masks_copy, row_w](int64_t r) {
                 lm2s_guard_stats().rows_fallback.fetch_add(1, std::memory_order_relaxed);
                 LogitRows f;
                 f.rows = 1, f.row = row_w;
                 f.full = session_->last_full_logits_slice(at + r, 1);
-                apply_masks(f, masks_copy.slice_row(r));
+                if (has_masks) apply_masks(f, masks_copy.slice_row(r));
                 return f;
             };
         }
@@ -712,8 +763,18 @@ std::vector<LogitRows> QwenSessionBackend<Traits>::verify_batch(const std::vecto
         }
     }
     bool any_shortlist = false;
-    for (const VerifyRun &r : runs) any_shortlist |= r.masks != nullptr && r.masks->shortlist != nullptr;
-    want_candidates(n_valid, &masks, bias, any_shortlist);
+    int32_t rq_k_thr = 1;
+    int32_t rq_seed_clamp_k = 0;
+    float rq_margin = 0.0f;
+    for (const VerifyRun &r : runs) {
+        any_shortlist |= r.masks != nullptr && r.masks->shortlist != nullptr;
+        merge_rq_params_q(r.masks, rq_k_thr, rq_margin, rq_seed_clamp_k);
+    }
+    if (rq_k_thr > 1) {
+        rq_seed_clamp_k = 0;
+        if (rq_margin < 0.0f) rq_margin = 0.0f;
+    }
+    want_candidates(n_valid, &masks, bias, any_shortlist, rq_k_thr, rq_margin, rq_seed_clamp_k);
     session_->forward_batch_verify(batch);
     try {
         std::vector<float> full;
@@ -724,41 +785,59 @@ std::vector<LogitRows> QwenSessionBackend<Traits>::verify_batch(const std::vecto
             run_at.push_back(at);
             const int64_t n = (int64_t)r.ids.size();
             if (r.masks && r.masks->shortlist) {
-                out.push_back(shortlist_or_full(*r.masks, at, n, n_valid, full));
+                out.push_back(shortlist_or_full(*r.masks, at, n, n_valid, full, /*defer_single_fallback=*/true));
             } else {
-                out.push_back(candidate_rows(n, at, n_valid, r.masks));
+                out.push_back(candidate_rows(n, at, n_valid, r.masks, /*defer_single_fallback=*/true));
             }
             at += n;
         }
-        // Coalesce guaranteed-reached row 0 fallbacks across slots into a single full Q8 lm_head pass (weight-bandwidth
-        // bound: M=4 costs ~0.4% more than M=1, vs k * full head scan). Tail rows j > 0 stay lazy.
-        if (runs.size() >= 2 && full.empty()) {
-            std::vector<size_t> bad0;
+        // Shared lazy compact-gather fallback across ALL slots (including rows == 1!):
+        //   - If 0 uncovered rows are reached during verify -> 0 Full Q8 passes!
+        //   - On the first reached uncovered row -> gathers ONLY those U uncovered rows (not [lo..hi]!) in 1 pass.
+        if (full.empty()) {
+            struct LazyCoalesced {
+                std::vector<int64_t> indices;
+                std::vector<float> data;
+                bool loaded = false;
+                int64_t row_w = 0;
+            };
+            auto shared = std::make_shared<LazyCoalesced>();
+            shared->row_w = logits_row();
+            std::vector<std::vector<int64_t>> slot_pos(out.size());
             for (size_t i = 0; i < out.size(); ++i) {
-                if (out[i].cands > 0 && !out[i].row_uncovered.empty() && out[i].row_uncovered[0] != 0 &&
-                    out[i].fallback_row) {
-                    bad0.push_back(i);
+                if (out[i].cands == 0 || out[i].row_uncovered.empty() || !out[i].fallback_row) continue;
+                slot_pos[i].assign((size_t)out[i].rows, -1);
+                for (int64_t r = 0; r < out[i].rows; ++r) {
+                    if (out[i].row_uncovered[(size_t)r] != 0) {
+                        slot_pos[i][(size_t)r] = (int64_t)shared->indices.size();
+                        shared->indices.push_back(run_at[i] + r);
+                    }
                 }
             }
-            if (bad0.size() >= 2) {
-                int64_t lo = run_at[bad0.front()], hi = lo;
-                for (size_t i : bad0) {
-                    lo = std::min(lo, run_at[i]);
-                    hi = std::max(hi, run_at[i]);
-                }
-                const int64_t row_w = logits_row();
-                const std::vector<float> slice = session_->last_full_logits_slice(lo, hi - lo + 1);
-                for (size_t i : bad0) {
-                    auto pre = std::make_shared<LogitRows>();
-                    pre->rows = 1;
-                    pre->row = row_w;
-                    const int64_t off = (run_at[i] - lo) * row_w;
-                    pre->full.assign(slice.begin() + off, slice.begin() + off + row_w);
-                    if (runs[i].masks) apply_masks(*pre, runs[i].masks->slice_row(0));
-                    lm2s_guard_stats().rows_fallback.fetch_add(1, std::memory_order_relaxed);
+            if (!shared->indices.empty()) {
+                for (size_t i = 0; i < out.size(); ++i) {
+                    if (slot_pos[i].empty()) continue;
+                    const bool has_mask = (runs[i].masks != nullptr);
+                    const LogitMasks masks_copy = has_mask ? *runs[i].masks : LogitMasks{};
+                    auto pos_map = std::move(slot_pos[i]);
                     auto inner = std::move(out[i].fallback_row);
-                    out[i].fallback_row = [pre, inner = std::move(inner)](int64_t r) {
-                        if (r == 0) return *pre;
+                    out[i].fallback_row = [this, shared, pos_map = std::move(pos_map), has_mask, masks_copy,
+                                           inner = std::move(inner)](int64_t r) {
+                        if (r >= 0 && (size_t)r < pos_map.size() && pos_map[(size_t)r] >= 0) {
+                            if (!shared->loaded) {
+                                shared->data = session_->last_full_logits_indices(shared->indices);
+                                shared->loaded = true;
+                            }
+                            lm2s_guard_stats().rows_fallback.fetch_add(1, std::memory_order_relaxed);
+                            const int64_t pidx = pos_map[(size_t)r];
+                            LogitRows pr;
+                            pr.rows = 1;
+                            pr.row = shared->row_w;
+                            const int64_t off = pidx * shared->row_w;
+                            pr.full.assign(shared->data.begin() + off, shared->data.begin() + off + shared->row_w);
+                            if (has_mask) apply_masks(pr, masks_copy.slice_row(r));
+                            return pr;
+                        }
                         return inner(r);
                     };
                 }

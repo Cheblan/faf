@@ -386,10 +386,13 @@ bool Sampler::shortlist_covers(const float *v, const int32_t *id, int64_t m, flo
     }
     if (vals.empty()) return false;
 
+    const bool has_minp = p_.min_p > 0.0;
+    if (may_ban == nullptr && (int64_t)vals.size() < kBanGuard + 1 && (int64_t)vals.size() < n_valid_) return false;
     const int64_t need_ref = (may_ban != nullptr) ? 0 : std::min<int64_t>((int64_t)vals.size(), kBanGuard + 1);
     const int64_t need_k = (p_.top_k > 0) ? ((may_ban != nullptr) ? p_.top_k : (p_.top_k + kBanGuard)) : 0;
     const std::vector<float> &k_pool = (may_ban != nullptr && p_.top_k > 0) ? unbanned_vals : vals;
-    if (need_k > (int64_t)k_pool.size()) return false;
+    const bool have_k = (need_k <= (int64_t)k_pool.size());
+    if (!have_k && !(has_u && has_minp)) return false;
 
     if (need_ref > 0) {
         if (need_ref < (int64_t)vals.size()) {
@@ -399,7 +402,7 @@ bool Sampler::shortlist_covers(const float *v, const int32_t *id, int64_t m, flo
             std::sort(vals.begin(), vals.end(), std::greater<float>());
         }
     }
-    if (need_k > 0 && &k_pool != &vals) {
+    if (have_k && need_k > 0 && &k_pool != &vals) {
         if (need_k < (int64_t)unbanned_vals.size()) {
             std::nth_element(unbanned_vals.begin(), unbanned_vals.begin() + need_k - 1, unbanned_vals.end(),
                              std::greater<float>());
@@ -407,7 +410,7 @@ bool Sampler::shortlist_covers(const float *v, const int32_t *id, int64_t m, flo
         } else {
             std::sort(unbanned_vals.begin(), unbanned_vals.end(), std::greater<float>());
         }
-    } else if (need_k > need_ref) {
+    } else if (have_k && need_k > need_ref) {
         if (need_k < (int64_t)vals.size()) {
             std::nth_element(vals.begin(), vals.begin() + need_k - 1, vals.end(), std::greater<float>());
             std::sort(vals.begin(), vals.begin() + need_k, std::greater<float>());
@@ -419,14 +422,13 @@ bool Sampler::shortlist_covers(const float *v, const int32_t *id, int64_t m, flo
     const float ref = (may_ban != nullptr) ? best_unbanned : vals[(size_t)(need_ref - 1)];
     if (!std::isfinite(ref)) return false;
 
-    const bool has_minp = p_.min_p > 0.0;
     const double cut = has_minp ? ((double)ref + p_.temperature * (std::log(p_.min_p) - 1e-3)) : -1e30;
-    const double kth = (p_.top_k > 0) ? (double)k_pool[(size_t)(need_k - 1)] : -1e30;
+    const double kth = (have_k && p_.top_k > 0) ? (double)k_pool[(size_t)(need_k - 1)] : -1e30;
 
     // Strict '>' prevents tie-breaking mismatches with lower token IDs outside the shortlist.
     if (has_u) {
         if (p_.top_k > 0) {
-            const double guard = has_minp ? std::max(kth, cut) : kth;
+            const double guard = has_minp ? (have_k ? std::max(kth, cut) : cut) : kth;
             if (!(guard > u_out)) return false;
         } else {
             if (!(cut > u_out)) return false;
@@ -444,14 +446,6 @@ bool Sampler::shortlist_covers(const float *v, const int32_t *id, int64_t m, flo
     return support <= kShortlistSupport;
 }
 
-float decode_thr24(int32_t thr24) {
-    const uint32_t k = (static_cast<uint32_t>(thr24) << 8) | 0xFFu;
-    const uint32_t u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
-    float out = -1e30f;
-    std::memcpy(&out, &u, sizeof(out));
-    return out;
-}
-
 bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *id, int64_t m, int64_t n_valid,
                         float preview_cutoff, float preview_margin, const std::vector<int32_t> *may_ban) {
     if (m < 1 || !v || !id) return false;
@@ -466,10 +460,14 @@ bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *
     float uv[Sampler::kCandidates];
     int32_t uid[Sampler::kCandidates];
     int64_t u_cnt = 0;
+    int64_t n_raw = 0;
+    float last_raw_v = -std::numeric_limits<float>::infinity();
     const int64_t lim = std::min<int64_t>(m, Sampler::kCandidates);
     for (int64_t i = 0; i < lim; ++i) {
         if (id[i] < 0 || id[i] >= n_valid) continue;
         if (!std::isfinite(v[i])) return false;
+        ++n_raw;
+        last_raw_v = v[i];
         if (may_ban != nullptr && !may_ban->empty() &&
             std::binary_search(may_ban->begin(), may_ban->end(), id[i])) {
             continue;
@@ -480,22 +478,25 @@ bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *
     }
     if (u_cnt < 1) return false;
     const double top0 = (double)uv[0];
+    // Any unreturned valid token is bounded by u_miss when RaBitQ padded trailing slots (n_raw < lim),
+    // or by max(last_raw_v, u_miss) when all lim slots were populated by surviving rows.
+    const double u_other = (n_raw == lim) ? std::max((double)last_raw_v, u_miss) : u_miss;
 
     // Greedy (T == 0): exact argmax + lowest-ID tie-break across all unbanned subsets.
     if (!(p.temperature > 0.0) || p.top_k == 1) {
         return top0 > u_miss || (top0 == u_miss && uid[0] == 0);
     }
 
-    const int64_t k_want = std::min<int64_t>(p.top_k >= 1 ? p.top_k : m, Sampler::kCandidates);
+    const int64_t k_want = std::min<int64_t>({p.top_k >= 1 ? p.top_k : m, Sampler::kCandidates, n_valid});
     const int64_t k_end = std::min<int64_t>(k_want, u_cnt);
     if (k_end < 1) return false;
-    // If may_ban removed token(s) from the top-m shortlist, up to `missing_k` unbanned tokens beyond rank m could
-    // enter top_k. Account for their worst-case weight (bounded by uv[k_end - 1]) instead of blindly falling back.
-    const int64_t missing_k = (may_ban != nullptr && u_cnt < k_want) ? (k_want - u_cnt) : 0;
+    // If may_ban or RaBitQ padding left fewer than k_want valid unbanned candidates, up to `missing_k` tokens
+    // beyond the returned rows could enter top_k. Bound their worst-case weight by `u_other` (NOT uv[k_end - 1]).
+    const int64_t missing_k = (u_cnt < k_want) ? (k_want - u_cnt) : 0;
 
     // Guard nucleus coverage for top_k <= 20 and top_p < 1.0 using p_guard = min(1.0, top_p + 0.03),
     // ensuring every token inside the nucleus stays comfortably above u_miss (preserves Q3.8/Q4 throughput).
-    if (k_end > 1 && p.top_p > 0.0 && p.top_p < 1.0) {
+    if (k_want > 1 && p.top_p > 0.0 && p.top_p < 1.0) {
         const double inv_t = 1.0 / p.temperature;
         const bool has_minp = p.min_p > 0.0;
         const double cut_minp = has_minp ? (top0 + p.temperature * std::log(p.min_p)) : -std::numeric_limits<double>::infinity();
@@ -509,7 +510,13 @@ bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *
             w[i] = std::exp(((double)uv[i] - top0) * inv_t);
             z += w[i];
         }
-        if (missing_k > 0) z += (double)missing_k * w[k_end - 1];
+        if (missing_k > 0) {
+            const double w_other =
+                ((std::isinf(u_other) && u_other < 0.0) || (has_minp && u_other < cut_minp))
+                    ? 0.0
+                    : std::exp((u_other - top0) * inv_t);
+            z += (double)missing_k * w_other;
+        }
         if (!(z > 0.0) || !std::isfinite(z)) return false;
         const double p_guard = std::min(1.0, p.top_p + 0.03);
         const double target = p_guard * z;
@@ -528,7 +535,7 @@ bool cand_guard_covered(const SamplingParams &p, const float *v, const int32_t *
     }
 
     const double cut_minp = (p.min_p > 0.0) ? (top0 + p.temperature * std::log(p.min_p)) : -std::numeric_limits<double>::infinity();
-    if (missing_k > 0 && !(p.min_p > 0.0 && cut_minp > (double)uv[k_end - 1])) return false;
+    if (missing_k > 0 && !((std::isinf(u_other) && u_other < 0.0) || (p.min_p > 0.0 && cut_minp > u_other))) return false;
     const double z_floor = (p.min_p > 0.0) ? std::max((double)uv[k_end - 1], cut_minp) : (double)uv[k_end - 1];
     return z_floor > u_miss;
 }

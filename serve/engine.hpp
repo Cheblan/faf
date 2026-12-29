@@ -1021,7 +1021,6 @@ private:
         bool needs_reset = false;     // the worker's guard saw an error escape the request path: reset before the
                                       // next job (the slot's thread only) - an unclean state must not carry over
         bool evict_requested = false; // another slot needs KV pages from the pool; under mu_
-        int64_t kv_reserved_pages = 0;  // pages admitted by ensure_kv_pages_for and not yet consumed/released; under mu_
         // share_running_prefill, under mu_: the running prefill chunk takes this slot's prompt from share_from to
         // share_end, where it leaves a state other slots can take, and should be done by share_by. share_end 0: a
         // prefill is about to start, from about share_from; -1: nothing to wait for.
@@ -1074,46 +1073,7 @@ private:
     int64_t resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t lcp, int &src, bool allow_shared = true,
                          bool look_only = false);
     bool await_prefill(Slot &sl, const std::vector<int32_t> &prompt, int64_t live_common, GenerationSink &sink);
-    class KvPageReservation {
-    public:
-        KvPageReservation() = default;
-        KvPageReservation(const KvPageReservation &) = delete;
-        KvPageReservation &operator=(const KvPageReservation &) = delete;
-        KvPageReservation(KvPageReservation &&other) noexcept
-            : eng_(other.eng_), sl_(other.sl_), pages_(other.pages_) {
-            other.eng_ = nullptr;
-            other.sl_ = nullptr;
-            other.pages_ = 0;
-        }
-        KvPageReservation &operator=(KvPageReservation &&other) noexcept {
-            if (this != &other) {
-                release();
-                eng_ = other.eng_;
-                sl_ = other.sl_;
-                pages_ = other.pages_;
-                other.eng_ = nullptr;
-                other.sl_ = nullptr;
-                other.pages_ = 0;
-            }
-            return *this;
-        }
-        ~KvPageReservation() { release(); }
-        void release();
-        int64_t pages() const { return pages_; }
-
-    private:
-        friend class Engine;
-        void set_locked(Engine *eng, Slot *sl, int64_t pages) {
-            eng_ = eng;
-            sl_ = sl;
-            pages_ = pages;
-        }
-        Engine *eng_ = nullptr;
-        Slot *sl_ = nullptr;
-        int64_t pages_ = 0;
-    };
-    bool ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot = false,
-                             KvPageReservation *reserve_out = nullptr);
+    bool ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_slot = false);
     // Logs where the prompt left the state it shared the most with (the live session before resume_point, or a
     // prompt cache entry) when that cost >= kResumeLossReportTokens of prefill (serve/resume_loss.hpp).
     // Writes the finished request's tokens and MTP steps to options_.capture_dir (serve/capture.hpp); logs, never
