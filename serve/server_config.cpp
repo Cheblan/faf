@@ -3,6 +3,7 @@
 #include "common/args.hpp"
 #include "common/check.hpp"
 #include "serve/http_server.hpp"
+#include "serve/log.hpp"
 #include "serve/prompt_cache.hpp"
 
 #include <cstdio>
@@ -136,6 +137,20 @@ void ServerSettings::load_file(const std::string &raw_path) {
         FAF_CHECK(key != "mtp-vocab", where,
                     ": option 'mtp-vocab' has been removed; use 'mtp-vocab-filter' instead "
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
+        if (key == "chat-template") {
+            slog(LogLevel::Warning,
+                 "startup: %s: option 'chat-template' has been removed and is ignored; each model architecture always "
+                 "uses its native chat template automatically (remove this line from your config)",
+                 where.c_str());
+            continue;
+        }
+        if (key == "gdp-precision") {
+            slog(LogLevel::Warning,
+                 "startup: %s: option 'gdp-precision' has been removed and is ignored; Mistral 5 always uses exact FP32 "
+                 "GDP scan (remove this line from your config)",
+                 where.c_str());
+            continue;
+        }
         size_t i = 0;
         while (i < options_.size() && options_[i].name != key) ++i;
         FAF_CHECK(i < options_.size(), where, ": unknown key '", key, "'",
@@ -187,6 +202,18 @@ void ServerSettings::load(const std::vector<std::string> &args) {
         FAF_CHECK(name != "mtp-vocab",
                     "command line: option '--mtp-vocab' has been removed; use '--mtp-vocab-filter' instead "
                     "(e.g. 'en', 'en+ru', 'en+eu', 'en+ja', or 'all'). See docs/CONFIGURATION.md");
+        if (name == "chat-template") {
+            slog(LogLevel::Warning,
+                 "startup: command line: option '--chat-template' has been removed and is ignored; each model "
+                 "architecture always uses its native chat template automatically");
+            continue;
+        }
+        if (name == "gdp-precision") {
+            slog(LogLevel::Warning,
+                 "startup: command line: option '--gdp-precision' has been removed and is ignored; Mistral 5 always uses "
+                 "exact FP32 GDP scan");
+            continue;
+        }
         size_t i = 0;
         while (i < options_.size() && options_[i].name != name) ++i;
         FAF_CHECK(i < options_.size(), "command line: unknown option '", k, "'; see faf-server --help");
@@ -482,8 +509,6 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"thinking", K::OnOff, 0, 0, "on",
          "thinking for requests that don't say (enable_thinking / thinking.type / reasoning_effort / a budget); off = "
          "rendered without the think block unless the request asks"},
-        {"chat-template", K::Text, 0, 0, "flash-next",
-         "the chat template requests render with: flash-next, qwen4, or mistral5"},
         {"uncensor", K::OnOff, 0, 0, "off",
          "runtime refusal-direction projection (no weight edits); uses uncensor-spec (default: built-in preset embedded in the binary)"},
         {"uncensor-spec", K::Text, 0, 0, "builtin",

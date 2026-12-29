@@ -58,7 +58,6 @@ var (
 		"log-format":          {"text", "json"},
 		"literal-tags":        {"auto", "on", "off"},
 		"think-nudge-wording": {"commit", "decide"},
-		"chat-template":       {"flash-next", "qwen4", "mistral5"},
 	}
 	sectionRE  = regexp.MustCompile(`^[\d.]+\s+`)
 	backtickRE = regexp.MustCompile("`([^`]+)`")
