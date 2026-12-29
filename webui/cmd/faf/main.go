@@ -77,6 +77,7 @@ Commands:
   models list                   List catalog and local models with linked profiles
   models pull <id|owner/repo>   Download/resume model bundle (auto-retry, never overwrites)
   models verify <id|owner/repo> Verify local files read-only against Hugging Face hashes
+  models rm <id|dir> [--yes]    Delete local model directory (weights & .part files)
   autostart [status|on|off]     Read or toggle autostart_on_boot in state.json
   tui                           Launch interactive terminal UI (default when no args in a TTY)
   version                       Print version
@@ -647,10 +648,65 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 		return cmdModelsPull(ctx, o, args[1:])
 	case "verify":
 		return cmdModelsVerify(ctx, o, args[1:])
+	case "rm", "delete":
+		return cmdModelsRM(o, args[1:])
 	default:
 		fmt.Fprintf(o.errOut, "faf models: unknown subcommand %q\n", args[0])
 		return 2
 	}
+}
+
+func cmdModelsRM(o globalOpts, args []string) int {
+	fs := flag.NewFlagSet("models rm", flag.ContinueOnError)
+	fs.SetOutput(o.errOut)
+	modelsDir := fs.String("models-dir", o.modelsDir, "bundle root directory")
+	yes := fs.Bool("yes", false, "skip confirmation prompt")
+	fs.BoolVar(yes, "y", false, "skip confirmation prompt")
+	if err := fs.Parse(reorderFlags(args, "yes", "y")); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(o.errOut, "usage: faf models rm <id|dir> [--models-dir DIR] [-y|--yes]")
+		return 2
+	}
+	ref := fs.Arg(0)
+	dirName := ref
+	if entry, ok, err := models.FindCatalog(ref); err == nil && ok {
+		dirName = entry.Dir
+	}
+	if dirName == "" || dirName == "." || dirName == ".." || strings.ContainsAny(dirName, `/\`) {
+		fmt.Fprintf(o.errOut, "faf models rm: invalid model directory %q\n", ref)
+		return 2
+	}
+	root := filepath.Clean(*modelsDir)
+	target := filepath.Clean(filepath.Join(root, dirName))
+	if target == root || !strings.HasPrefix(target, root+string(filepath.Separator)) {
+		fmt.Fprintf(o.errOut, "faf models rm: refusing to delete outside %s\n", root)
+		return 2
+	}
+	if _, err := os.Stat(target); err != nil {
+		fmt.Fprintf(o.errOut, "faf models rm: %v\n", err)
+		return 1
+	}
+	for _, p := range profiles.List(o.profiles) {
+		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(p.Weights)) == target {
+			fmt.Fprintf(o.errOut, "faf models rm: %s is used by active profile %s\n", dirName, p.Name)
+			return 1
+		}
+	}
+	if !*yes {
+		fmt.Fprintf(o.errOut, "refusing to delete %s without -y/--yes\n", target)
+		return 2
+	}
+	if err := os.RemoveAll(target); err != nil {
+		fmt.Fprintf(o.errOut, "faf models rm: %v\n", err)
+		return 1
+	}
+	if o.asJSON {
+		return writeJSON(o.out, map[string]any{"ok": true, "deleted": target})
+	}
+	fmt.Fprintf(o.out, "deleted %s\n", target)
+	return 0
 }
 
 func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {

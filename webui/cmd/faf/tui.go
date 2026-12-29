@@ -72,11 +72,12 @@ type tui struct {
 	cols, rows  int
 
 	// Overlays
-	pickOpen   bool
-	pickItems  []pickerItem
-	pickSel    int
-	confirmDel string
-	fd         int
+	pickOpen     bool
+	pickItems    []pickerItem
+	pickSel      int
+	confirmDel   string
+	confirmModel string // full path to delete
+	fd           int
 	term       *termState
 	keysPaused atomic.Bool
 }
@@ -192,6 +193,8 @@ func readKeys(f *os.File, ch chan<- string, paused *atomic.Bool) {
 			ch <- "pgup"
 		case "\x1b[6~":
 			ch <- "pgdn"
+		case "\x1b[3~":
+			ch <- "del"
 		case "\r", "\n":
 			ch <- "enter"
 		case "\x03":
@@ -345,6 +348,29 @@ func (t *tui) openNewProfilePicker() {
 	t.pickOpen = true
 }
 
+func (t *tui) promptDeleteModel(m models.LocalModel) {
+	if _, err := os.Stat(m.Path); err != nil {
+		t.setNotice(m.Dir+" is not on disk", false)
+		return
+	}
+	if t.dlActiveID != "" && t.dlActiveID == m.CatalogID {
+		t.setNotice("cancel the active download first (press c)", true)
+		return
+	}
+	for _, p := range t.profList {
+		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(p.Weights)) == filepath.Clean(m.Path) {
+			t.setNotice("cannot delete "+m.Dir+" (used by active profile "+p.Name+")", true)
+			return
+		}
+	}
+	detail := m.StatusLabel()
+	if m.WeightsSize > 0 {
+		detail += " " + fmtBytes(m.WeightsSize)
+	}
+	t.confirmModel = m.Path
+	t.setNotice(fmt.Sprintf("delete %s (%s)? press y to confirm, any other key to cancel", m.Path, detail), false)
+}
+
 func (t *tui) createProfileFromModel(ctx context.Context, m models.LocalModel) {
 	if len(m.Weights) == 0 {
 		t.setNotice(m.Dir+" has no .faf weights installed yet", true)
@@ -410,6 +436,28 @@ func (t *tui) editSelectedProfile(ctx context.Context) {
 }
 
 func (t *tui) handleKey(ctx context.Context, k string) bool {
+	if t.confirmModel != "" {
+		if k == "y" || k == "Y" {
+			target := t.confirmModel
+			t.confirmModel = ""
+			t.runAsync(ctx, "deleting "+filepath.Base(target), func() (string, error) {
+				root := filepath.Clean(t.modelsDir)
+				clean := filepath.Clean(target)
+				if clean == root || !strings.HasPrefix(clean, root+string(filepath.Separator)) {
+					return "", fmt.Errorf("refusing to delete path outside %s", root)
+				}
+				if err := os.RemoveAll(clean); err != nil {
+					return "", err
+				}
+				return "deleted " + filepath.Base(clean), nil
+			})
+		} else {
+			t.confirmModel = ""
+			t.setNotice("delete cancelled", false)
+		}
+		return false
+	}
+
 	if t.confirmDel != "" {
 		if k == "y" || k == "Y" {
 			name := t.confirmDel
@@ -482,10 +530,14 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 			return "engine start requested", err
 		})
 	case "x":
-		t.runAsync(ctx, "stopping engine", func() (string, error) {
-			_, err := supclient.New(t.socket).Stop(ctx)
-			return "engine stopped", err
-		})
+		if t.tab == tabModels && len(t.localModels) > 0 {
+			t.promptDeleteModel(t.localModels[t.modelSel])
+		} else {
+			t.runAsync(ctx, "stopping engine", func() (string, error) {
+				_, err := supclient.New(t.socket).Stop(ctx)
+				return "engine stopped", err
+			})
+		}
 	case "r":
 		t.runAsync(ctx, "restarting engine", func() (string, error) {
 			return "engine restarted", supclient.New(t.socket).Restart(ctx)
@@ -536,6 +588,18 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 	case "e":
 		if t.tab == tabProfiles && len(t.profList) > 0 {
 			t.editSelectedProfile(ctx)
+		}
+	case "del":
+		if t.tab == tabProfiles && len(t.profList) > 0 {
+			p := t.profList[t.profSel]
+			if p.Active {
+				t.setNotice("cannot delete active profile "+p.Name, true)
+			} else {
+				t.confirmDel = p.Name
+				t.setNotice("delete "+p.Name+"? press y to confirm, any other key to cancel", false)
+			}
+		} else if t.tab == tabModels && len(t.localModels) > 0 {
+			t.promptDeleteModel(t.localModels[t.modelSel])
 		}
 	case "d", "D":
 		if t.tab == tabProfiles && len(t.profList) > 0 {
@@ -775,7 +839,7 @@ func (t *tui) render() {
 		case tabProfiles:
 			footer = "↑/↓ select · enter activate · n new · e edit · d del · v check · q quit"
 		case tabModels:
-			footer = "↑/↓ select · d download/resume · c cancel · v verify · n new profile · q quit"
+			footer = "↑/↓ select · d download/resume · c cancel · v verify · n profile · x/del delete · q quit"
 		case tabLogs:
 			footer = "↑/↓/pgup/pgdn scroll · G follow tail · tab views · q quit"
 		}
@@ -885,6 +949,13 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			out = append(out, line)
 		}
 	case tabModels:
+		// Compute dynamic column widths from actual rows so filenames like
+		// weights_speedy_ht4.faf 52.03 GiB are never needlessly cropped.
+		type modelRow struct {
+			label, status, prof string
+		}
+		rows := make([]modelRow, len(t.localModels))
+		labelW, statusW := 0, 0
 		for i, m := range t.localModels {
 			label := m.CatalogID
 			if label == "" {
@@ -899,7 +970,16 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			if len(ps) > 0 {
 				profInfo = "→ " + strings.Join(ps, ",")
 			}
-			line := fmt.Sprintf("%-30s %-28s %s", trunc(label, 30), trunc(st, 28), profInfo)
+			rows[i] = modelRow{label: label, status: st, prof: profInfo}
+			if n := len([]rune(label)); n > labelW {
+				labelW = n
+			}
+			if n := len([]rune(st)); n > statusW {
+				statusW = n
+			}
+		}
+		for i, r := range rows {
+			line := fmt.Sprintf("%-*s  %-*s  %s", labelW, r.label, statusW, r.status, r.prof)
 			if i == t.modelSel {
 				line = t.color("48;2;50;34;48;1", "▸ "+line)
 			} else {
