@@ -209,7 +209,7 @@ std::string QwenSessionBackend<Traits>::describe() const {
                return s;
            }() : std::string()) +
            (model_.has_lm_head_rabitq() ? ", lm_head_rabitq" : "") +
-           (model_.has_lm_head_lora() ? ", lora r" + std::to_string(model_.lm_head_lora().rank) + " (lm_head)" : std::string()) +
+           (model_.has_hidden_lora() ? ", lora r" + std::to_string(model_.lora().rank) + " (" + std::to_string(model_.lora().modules.size()) + " hidden" + (model_.has_lm_head_lora() ? "+lm_head" : "") + ")" : (model_.has_lm_head_lora() ? ", lora r" + std::to_string(model_.lm_head_lora().rank) + " (lm_head)" : std::string())) +
            (ablit_.has_value() ? ", uncensor" : "") +
            (model_.has_vision() ? ", vision tower on" : "") + [&] {
                const NgramTableRows *t = ngram_table();

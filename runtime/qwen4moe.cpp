@@ -345,21 +345,24 @@ void Qwen4MoeModel::make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg, in
 
 void Qwen4MoeModel::set_lora(const LoraAdapter &adapter) {
     const char *fn = "Qwen4MoeModel::set_lora";
-    FAF_CHECK(!has_lora(), fn, ": an adapter is already attached (one adapter, attached once at load)");
+    FAF_CHECK(!has_lora(), fn, ": an adapter is already attached (one adapter per load)");
     const LoraModelSpec spec = make_qwen4_lora_spec(
         "Qwen4Moe", "qwen4moe", dims_.d, dims_.vocab, dims_.layers, dims_.is_attention, shared_separate_,
         dims_.gk, dims_.gv, dims_.conv_c, dims_.gz, dims_.hq, dims_.hkv, dims_.hd, dims_.idx_h, dims_.idx_d, dims_.inter);
     adapter.check_model(spec);
     if (adapter.is_noop()) return;
-    FAF_CHECK(!adapter.has_hidden_layers(), fn,
-              ": adapter targets hidden layers, which requires PR #97 runtime layer hooks");
-    const LoraModule *lm = adapter.find_lm_head();
-    if (!lm) return;
-    FAF_CHECK(lm_head_.bits != 0 && lm_head_.N() == dims_.vocab && lm_head_.K() == dims_.d, fn, ": the LM head is [",
-              lm_head_.N(), ", ", lm_head_.K(), "] at ", lm_head_.bits, " bits, expected the loaded [", dims_.vocab,
-              ", ", dims_.d, "]");
-    lm_head_lora_ = upload_lm_head_lora(*lm, adapter.scale, adapter.fingerprint, dims_.d, dims_.vocab,
-                                        adapter.source, adapter.base_model);
+    LoraDevice dev = upload_hidden_lora_device(adapter, spec, dims_.layers);
+    LmHeadLoraDevice lm_dev;
+    if (const LoraModule *lm = adapter.find_lm_head()) {
+        FAF_CHECK(lm_head_.bits != 0 && lm_head_.N() == dims_.vocab && lm_head_.K() == dims_.d, fn, ": the LM head is [",
+                  lm_head_.N(), ", ", lm_head_.K(), "] at ", lm_head_.bits, " bits, expected the loaded [", dims_.vocab,
+                  ", ", dims_.d, "]");
+        lm_dev = upload_lm_head_lora(*lm, adapter.scale, adapter.fingerprint, dims_.d, dims_.vocab,
+                                     adapter.source, adapter.base_model);
+    }
+    lora_ = std::move(dev);
+    if (lm_dev.rank > 0) lm_head_lora_ = std::move(lm_dev);
+    lora_fp_ = adapter.fingerprint;
 }
 
 const Qwen4MoeModel::Layer &Qwen4MoeModel::layer(int64_t i) const {
@@ -2593,8 +2596,9 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             for (const Run &r : runs) any_verify_gdn |= (r.sq->gdn_to_spare && r.Tr > 1);
             const bool direct_verify_rows = any_verify_gdn && T <= kMaxLogits && !verify_gdn_in_.empty();
             uint8_t *gp = direct_verify_rows ? verify_gdn_in_[(size_t)i].get() : proj_.get();
+            const bool has_gdn_in_lora = m_.has_hidden_lora() && m_.lora().has_any_of(i, {LoraTargetKind::InProjQkv, LoraTargetKind::InProjZ, LoraTargetKind::InProjB, LoraTargetKind::InProjA});
             bool did_gdn_prep = false;
-            if (wmma && act == Act::BF16 && !probe && !direct_verify_rows && runs.size() == 1 && runs[0].Tr >= 128 &&
+            if (!has_gdn_in_lora && wmma && act == Act::BF16 && !probe && !direct_verify_rows && runs.size() == 1 && runs[0].Tr >= 128 &&
                 (D.conv_c % 128 == 0) && (D.gstride % 8 == 0) && gdn_halo_.size() > 0) {
                 PrefillSpanGuard pg(prof, PrefillProfiler::kDenseLin);
                 const kernels::GdnPrepEpi epi{l.conv_w, reinterpret_cast<uint16_t *>(qkv_.get()),
@@ -2610,6 +2614,12 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 }
             }
             if (!did_gdn_prep) lin(u_.get(), l.in_proj, gp, T, act);
+            if (has_gdn_in_lora) {
+                m_.lora().apply(i, LoraTargetKind::InProjQkv, u_.get(), gp, T, D.gstride, 0, act, act, lora_z_, stream_);
+                m_.lora().apply(i, LoraTargetKind::InProjZ, u_.get(), gp, T, D.gstride, D.conv_c, act, act, lora_z_, stream_);
+                m_.lora().apply(i, LoraTargetKind::InProjB, u_.get(), gp, T, D.gstride, D.conv_c + D.gz, act, act, lora_z_, stream_);
+                m_.lora().apply(i, LoraTargetKind::InProjA, u_.get(), gp, T, D.gstride, D.conv_c + D.gz + D.gv, act, act, lora_z_, stream_);
+            }
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kGdnAttn);
             bool can_fuse_gdn = !probe && act == Act::BF16 && runs.size() <= (size_t)kernels::kMaxFusedGdnBatch;
@@ -2745,6 +2755,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             }
             show(L + "gdn_core", gnorm_.get(), D.gz, pt);
             lin(gnorm_.get(), l.out_proj, y_.get(), T, act);
+            if (m_.has_hidden_lora()) m_.lora().apply(i, LoraTargetKind::OutProj, gnorm_.get(), y_.get(), T, D.d, 0, act, act, lora_z_, stream_);
         } else {
             // 8-bit K/V (the served format; the plain caches are empty then): the new rows go to a staging
             // area first - a run's into kv_new_, or (verify, any batch size) straight into its own saved
@@ -2755,6 +2766,12 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             const int ai = attn_idx_[(size_t)i];
             const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
             lin(u_.get(), l.qkv, proj_.get(), T, act);
+            if (m_.has_hidden_lora()) {
+                m_.lora().apply(i, LoraTargetKind::QProj, u_.get(), proj_.get(), T, D.astride, 0, act, act, lora_z_, stream_);
+                m_.lora().apply(i, LoraTargetKind::KProj, u_.get(), proj_.get(), T, D.astride, D.hq * D.hd * 2, act, act, lora_z_, stream_);
+                m_.lora().apply(i, LoraTargetKind::VProj, u_.get(), proj_.get(), T, D.astride, D.hq * D.hd * 2 + D.hkv * D.hd, act, act, lora_z_, stream_);
+                m_.lora().apply(i, LoraTargetKind::IndexQkProj, u_.get(), proj_.get(), T, D.astride, D.idx_col, act, act, lora_z_, stream_);
+            }
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kGdnAttn);
                 bool can_batch_prep = !probe && q8 && act == Act::BF16 && runs.size() > 1 &&
@@ -3113,6 +3130,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             }
             show(L + "attn_core", core_.get(), D.hq * D.hd, pt);
             lin(core_.get(), l.o_proj, y_.get(), T, act);
+            if (m_.has_hidden_lora()) m_.lora().apply(i, LoraTargetKind::OProj, core_.get(), y_.get(), T, D.d, 0, act, act, lora_z_, stream_);
         }
         if (ablit_active() && ablit_->attn_w[(size_t)i] != 0.0f) {
             const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? i * D.d : 0);
@@ -3146,13 +3164,14 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         const bool dedup_p16_ext = small_dedup_min_t_ > 0 && T >= 17 && T <= dedup_p16_max_t && p16_dn_eligible &&
                                    (l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8);
         const bool use_small_moe = T < grouped_min_t_ || dedup_p16_ext;
-        const bool fold_shared = sep && fuse_inv && !use_small_moe;
+        const bool has_shared_lora = m_.has_hidden_lora() && m_.lora().has_any_of(i, {LoraTargetKind::SharedGateProj, LoraTargetKind::SharedUpProj, LoraTargetKind::SharedDownProj});
+        const bool fold_shared = sep && fuse_inv && !has_shared_lora && !use_small_moe;
         const bool f16_gu = l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8;
         const bool f16_dn = l.down.bits == 4 || l.down.bits == 5 || l.down.bits == 8;
         const kernels::MoeMath em =
             moe_math == kernels::MoeMath::WmmaBf16 && f16_gu && f16_dn ? kernels::MoeMath::WmmaF16 : moe_math;
         const bool fused_gather = use_small_moe || (em == kernels::MoeMath::WmmaF16 && f16_gu);
-        const bool overlap_shared = sep && !probe && fused_gather && T <= 64 && sh_stream_ != nullptr &&
+        const bool overlap_shared = sep && !probe && !has_shared_lora && fused_gather && T <= 64 && sh_stream_ != nullptr &&
                                     l.shared_gate_up.bits != 10 && l.shared_down.bits != 10;
         if (overlap_shared) {
             FAF_HIP_CHECK(hipEventRecord(sh_start_ev_, stream_), "sh_start_ev record");
@@ -3192,9 +3211,14 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         // The shared expert as dense projections (its h through gu_ / hh_ before the routed experts reuse them).
         auto shared_expert = [&] {
             lin(u_.get(), l.shared_gate_up, gu_.get(), T, act);
+            if (has_shared_lora) {
+                m_.lora().apply(i, LoraTargetKind::SharedGateProj, u_.get(), gu_.get(), T, 2 * D.inter, 0, act, act, lora_z_, stream_);
+                m_.lora().apply(i, LoraTargetKind::SharedUpProj, u_.get(), gu_.get(), T, 2 * D.inter, D.inter, act, act, lora_z_, stream_);
+            }
             kernels::swiglu(gu_.get(), hh_.get(), T, D.inter, act, stream_);
             show(L + "shared_h", hh_.get(), D.inter, pt);
             lin(hh_.get(), l.shared_down, sh_y_.get(), T, act);
+            if (has_shared_lora) m_.lora().apply(i, LoraTargetKind::SharedDownProj, hh_.get(), sh_y_.get(), T, D.d, 0, act, act, lora_z_, stream_);
         };
         // Prefill (the grouped combine, then the injection's fused form): the shared expert's gated add rides in the
         // combine's reduce (kernels::MoeSharedAdd, bit-identical to moe_shared_add after it), so it runs first.

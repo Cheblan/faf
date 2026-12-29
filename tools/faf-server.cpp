@@ -678,9 +678,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (!lora_path.empty()) {
         LoraAdapter adapter = load_lora(lora_path, lora_strength);
         if (!adapter.is_noop()) {
-            FAF_CHECK(!adapter.has_hidden_layers(),
-                      "faf-server: --lora '", lora_path, "' targets hidden layers, which requires PR 2 runtime "
-                      "layer hooks (this host-only PR 1 build supports lm_head-only LoRA on Qwen4)");
             lora_est_host_bytes = adapter.host_bytes();
             lora_est_device_bytes = adapter.estimated_device_bytes();
             lora_est_scratch_bytes = adapter.estimated_scratch_bytes(chunk, total_slots);
@@ -908,40 +905,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         cache_opts.status_note = plan.status;
         degraded = plan.status;
     }
-    std::unique_ptr<PromptCache> cache;
-    if (prompt_cache_ram_only) {
-        cache = std::make_unique<PromptCache>("", 0, backend.state_fingerprint(), cache_opts);
-        slog(LogLevel::Debug, "startup: prompt cache: RAM-only mode (zero disk I/O), margin %.0f GiB",
-             (double)cache_opts.ram_margin / (1ull << 30));
-    } else if (cache_gib > 0) {
-        cache = std::make_unique<PromptCache>(cache_dir, (uint64_t)cache_gib << 30, backend.state_fingerprint(), cache_opts);
-        const PromptCacheStats s = cache->stats();
-        slog(LogLevel::Debug, "startup: prompt cache %s: %lld entries, %.1f of %lld GiB (%lld invalid dropped)",
-             cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
-        const std::string idle_desc =
-            cache_opts.idle_seconds <= 0 ? "idle write off (evict-only)"
-                                         : "idle write after " + std::to_string((long long)cache_opts.idle_seconds) + " s";
-        slog(LogLevel::Debug, "startup: prompt cache RAM tier: margin %.0f GiB, %s, budget %.0f GiB/h, "
-             "disk free margin %.0f GiB", (double)cache_opts.ram_margin / (1ull << 30), idle_desc.c_str(),
-             cache_opts.write_gib_per_hour, (double)cache_opts.disk_free_margin / (1ull << 30));
-        // Disk space (logged only; whether low space should adapt too is open): the cap is reachable when the
-        // filesystem's free space minus the free margin covers what the cache doesn't hold yet. Short of it, the cache
-        // stays smaller (disk_room_locked's rule) - and with no room at all, nothing is written.
-        const double gib = (double)(1ull << 30);
-        const uint64_t free = cache->disk_free_now(), margin = cache_opts.disk_free_margin;
-        const uint64_t cap = (uint64_t)cache_gib << 30, used = (uint64_t)s.bytes;
-        const uint64_t usable = used + (free > margin ? free - margin : 0);  // what the cache can grow to
-        if (usable >= cap)
-            slog(LogLevel::Debug, "startup: disk: %.0f GiB free on the prompt cache's filesystem; the %lld GiB cap fits "
-                 "(%.1f GiB used, %.0f GiB kept free)", free / gib, (long long)cache_gib, used / gib, margin / gib);
-        else
-            slog(LogLevel::Warning, "startup: WARNING: disk: %.0f GiB free on the prompt cache's filesystem (%s): the "
-                 "cache can grow to %.1f GiB, not its %lld GiB cap (%.1f GiB used, %.0f GiB kept free by "
-                 "prompt-cache-disk-free-gib)%s - fewer conversations survive a switch or a restart. Free disk space, or "
-                 "lower prompt-cache-gib / prompt-cache-disk-free-gib", free / gib, cache_dir.c_str(), usable / gib,
-                 (long long)cache_gib, used / gib, margin / gib,
-                 free <= margin ? "; below the free margin: no entry is written" : "");
-    }
     std::vector<uint16_t> e_bf16;
     if (want_draft_2s || want_lm_rq) {
         constexpr int64_t kDraftPcaRank = 512;
@@ -1051,6 +1014,40 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                      (long long)full_lora->rounded, (double)full_lora->max_rounding);
         }
         full_lora.reset();  // host copy released once uploaded to device
+    }
+    std::unique_ptr<PromptCache> cache;
+    if (prompt_cache_ram_only) {
+        cache = std::make_unique<PromptCache>("", 0, backend.state_fingerprint(), cache_opts);
+        slog(LogLevel::Debug, "startup: prompt cache: RAM-only mode (zero disk I/O), margin %.0f GiB",
+             (double)cache_opts.ram_margin / (1ull << 30));
+    } else if (cache_gib > 0) {
+        cache = std::make_unique<PromptCache>(cache_dir, (uint64_t)cache_gib << 30, backend.state_fingerprint(), cache_opts);
+        const PromptCacheStats s = cache->stats();
+        slog(LogLevel::Debug, "startup: prompt cache %s: %lld entries, %.1f of %lld GiB (%lld invalid dropped)",
+             cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
+        const std::string idle_desc =
+            cache_opts.idle_seconds <= 0 ? "idle write off (evict-only)"
+                                         : "idle write after " + std::to_string((long long)cache_opts.idle_seconds) + " s";
+        slog(LogLevel::Debug, "startup: prompt cache RAM tier: margin %.0f GiB, %s, budget %.0f GiB/h, "
+             "disk free margin %.0f GiB", (double)cache_opts.ram_margin / (1ull << 30), idle_desc.c_str(),
+             cache_opts.write_gib_per_hour, (double)cache_opts.disk_free_margin / (1ull << 30));
+        // Disk space (logged only; whether low space should adapt too is open): the cap is reachable when the
+        // filesystem's free space minus the free margin covers what the cache doesn't hold yet. Short of it, the cache
+        // stays smaller (disk_room_locked's rule) - and with no room at all, nothing is written.
+        const double gib = (double)(1ull << 30);
+        const uint64_t free = cache->disk_free_now(), margin = cache_opts.disk_free_margin;
+        const uint64_t cap = (uint64_t)cache_gib << 30, used = (uint64_t)s.bytes;
+        const uint64_t usable = used + (free > margin ? free - margin : 0);  // what the cache can grow to
+        if (usable >= cap)
+            slog(LogLevel::Debug, "startup: disk: %.0f GiB free on the prompt cache's filesystem; the %lld GiB cap fits "
+                 "(%.1f GiB used, %.0f GiB kept free)", free / gib, (long long)cache_gib, used / gib, margin / gib);
+        else
+            slog(LogLevel::Warning, "startup: WARNING: disk: %.0f GiB free on the prompt cache's filesystem (%s): the "
+                 "cache can grow to %.1f GiB, not its %lld GiB cap (%.1f GiB used, %.0f GiB kept free by "
+                 "prompt-cache-disk-free-gib)%s - fewer conversations survive a switch or a restart. Free disk space, or "
+                 "lower prompt-cache-gib / prompt-cache-disk-free-gib", free / gib, cache_dir.c_str(), usable / gib,
+                 (long long)cache_gib, used / gib, margin / gib,
+                 free <= margin ? "; below the free margin: no entry is written" : "");
     }
     const std::string lm_rq_key = model.has_lm_head_rabitq()
                                       ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
@@ -1324,15 +1321,26 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     }
     const std::string m5_lora_path = settings.text("lora");
     const double m5_lora_strength = settings.number("lora-scale");
+    std::optional<LoraAdapter> m5_full_lora;
+    uint64_t m5_lora_dev_b = 0, m5_lora_host_b = 0, m5_lora_scr_b = 0;
     if (!m5_lora_path.empty()) {
-        const LoraAdapter adapter = load_lora(m5_lora_path, m5_lora_strength);
-        if (adapter.is_noop()) {
-            slog(LogLevel::Info, "startup: lora: lora-scale=0 -> validated '%s' (%zu modules), running as exact Bit-ID no-op", adapter.source.c_str(), adapter.modules.size());
-        } else {
-            FAF_FAIL("faf-server: Mistral5 LoRA runtime support lands in PR 2 (this host-only PR 1 build does not apply LoRA on Mistral5)");
+        LoraAdapter adapter = load_lora(m5_lora_path, m5_lora_strength);
+        if (!adapter.is_noop()) {
+            m5_lora_host_b = adapter.host_bytes();
+            m5_lora_dev_b = adapter.estimated_device_bytes();
+            m5_lora_scr_b = adapter.estimated_scratch_bytes(chunk, total_slots);
         }
+        m5_full_lora = std::move(adapter);
     }
     Mistral5Model model(weights, kernels::Act::BF16, /*allow_truncated=*/false, vision_weights);
+    if (m5_full_lora) {
+        const auto &D = model.dims();
+        std::vector<Mistral5LoraBlockDesc> descs;
+        for (const auto &bi : D.blocks) descs.push_back({bi.mixer, bi.ffn});
+        m5_full_lora->check_model(make_mistral5_lora_spec(
+            weights, D.d, D.vocab, descs, D.q_dim(), D.kv_dim(), D.idx_heads, D.idx_dim, D.hidden_dim,
+            D.exp_hidden, D.exp_latent, D.gdp_hk, D.gdp_hv, D.gdp_dk, D.gdp_dv, D.gdp_nh));
+    }
 
     std::vector<int32_t> compact_ids;
     int64_t eu_ascii_boundary = 0;
@@ -1390,6 +1398,10 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         mi.state_bytes = [&backend](int64_t n) { return backend.state_bytes_at(n); };
         mi.slots = total_slots;
         mi.slot_bytes = backend.state_bytes_at(slot_capacity);
+        mi.lora_device_bytes = m5_lora_dev_b;
+        mi.lora_host_bytes = m5_lora_host_b;
+        mi.lora_scratch_bytes = m5_lora_scr_b;
+        mi.lora_preallocated = false;
         const MemoryPlan plan = plan_memory(mi);
         for (const std::string &l : plan.info) slog(LogLevel::Debug, "%s", l.c_str());
         if (plan.refuse) {
@@ -1402,17 +1414,6 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         if (plan.ram_tier_off) cache_opts.ram_tier = false, cache_opts.ram_margin = kLowMemoryFloor;
         cache_opts.status_note = plan.status;
         degraded = plan.status;
-    }
-    std::unique_ptr<PromptCache> cache;
-    if (prompt_cache_ram_only) {
-        cache = std::make_unique<PromptCache>("", 0, backend.state_fingerprint(), cache_opts);
-        slog(LogLevel::Debug, "startup: prompt cache: RAM-only mode (zero disk I/O), margin %.0f GiB",
-             (double)cache_opts.ram_margin / (1ull << 30));
-    } else if (cache_gib > 0) {
-        cache = std::make_unique<PromptCache>(cache_dir, (uint64_t)cache_gib << 30, backend.state_fingerprint(), cache_opts);
-        const PromptCacheStats s = cache->stats();
-        slog(LogLevel::Debug, "startup: prompt cache %s: %lld entries, %.1f of %lld GiB (%lld invalid dropped)",
-             cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
     }
 
     std::vector<uint16_t> e_bf16;
@@ -1497,6 +1498,34 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
              (rq.N_pad * rq.P / 8.0) / (1024.0 * 1024.0), rq_s);
     }
 
+    if (m5_full_lora) {
+        model.set_lora(*m5_full_lora);
+        if (m5_full_lora->is_noop()) {
+            slog(LogLevel::Info,
+                 "startup: lora: lora-scale=0 -> validated '%s' (%zu modules), running as exact Bit-ID no-op",
+                 m5_full_lora->source.c_str(), m5_full_lora->modules.size());
+        } else {
+            backend.set_lora_fingerprint(model.lora_fingerprint());
+            slog(LogLevel::Info,
+                 "startup: lora source=%s rank=%lld modules=%zu hidden=%d lm_head=%d scale=%.6g strength=%.6g gpu=%.1fMB rabitq=%s mtp=frozen",
+                 m5_full_lora->source.c_str(), (long long)m5_full_lora->rank, m5_full_lora->modules.size(),
+                 m5_full_lora->has_hidden_layers() ? 1 : 0, m5_full_lora->has_lm_head() ? 1 : 0,
+                 (double)m5_full_lora->scale, m5_lora_strength, (double)model.lora_bytes() / 1e6,
+                 (model.has_lm_head_rabitq() && !model.has_lm_head_lora()) ? "on" : (model.has_lm_head_rabitq() ? "bypassed" : "off"));
+        }
+        m5_full_lora.reset();
+    }
+    std::unique_ptr<PromptCache> cache;
+    if (prompt_cache_ram_only) {
+        cache = std::make_unique<PromptCache>("", 0, backend.state_fingerprint(), cache_opts);
+        slog(LogLevel::Debug, "startup: prompt cache: RAM-only mode (zero disk I/O), margin %.0f GiB",
+             (double)cache_opts.ram_margin / (1ull << 30));
+    } else if (cache_gib > 0) {
+        cache = std::make_unique<PromptCache>(cache_dir, (uint64_t)cache_gib << 30, backend.state_fingerprint(), cache_opts);
+        const PromptCacheStats s = cache->stats();
+        slog(LogLevel::Debug, "startup: prompt cache %s: %lld entries, %.1f of %lld GiB (%lld invalid dropped)",
+             cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
+    }
     const std::string lm_rq_key = model.has_lm_head_rabitq()
                                       ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
                                          std::to_string(model.lm_head_rabitq().P) + "_xb" +
@@ -1507,6 +1536,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         lm_rq_key +
         (kv_q8 ? "+kvq8" : "") +
+        (model.lora_fingerprint() != 0 ? [&] { char b[32]; std::snprintf(b, sizeof b, "+lora_%016llx", (unsigned long long)model.lora_fingerprint()); return std::string(b); }() : std::string()) +
         "+mistral5_solo16_batch16";
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
