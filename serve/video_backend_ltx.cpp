@@ -12,11 +12,11 @@
 // stereo WAV (the denoised latents are cached, so the DiT runs once per job), served by the
 // /v1/videos/{id}/audio route.
 //
-// TEXT ENCODER PLUG-IN (the one unwired stage): LTX-2.5 conditions on a 12B Gemma4Unified text
-// encoder whose hidden states the connectors pack to [seq, 188160]. That encoder has no engine
-// runtime yet, so text_encode() below is the single plug-in point and currently throws. For
-// pipeline testing without it, set STRIX_LTX2_TEST_TOKENS=<golden dir> to load pre-computed
-// connector tokens (video_tokens.bin / audio_tokens.bin / text_mask.bin) directly.
+// TEXT ENCODER: LTX-2.5 conditions on a 12B Gemma4Unified text encoder (runtime/ltx2_txt) whose
+// packed per-layer hidden states [seq, 188160] the connectors consume. text_encode() tokenizes the
+// prompt with the Gemma4 SentencePiece-BPE tokenizer (serve/gemma_tokenizer) and runs the TE in
+// process. For pipeline testing without the TE, set STRIX_LTX2_TEST_TOKENS=<golden dir> to load
+// pre-computed connector tokens (video_tokens.bin / audio_tokens.bin / text_mask.bin) directly.
 //
 // Latent-space contract (validated by tools/ltx2_denoise + tools/parity_ltx2_vae): the DiT
 // accumulates in the VAE's NORMALIZED latent space (initial noise ~ N(0,1)); vae.decode expects
@@ -36,7 +36,9 @@
 #include "runtime/ltx2_gen.hpp"
 #include "runtime/ltx2_vae.hpp"
 #include "runtime/ltx2_avae.hpp"
+#include "runtime/ltx2_txt.hpp"
 #include "runtime/ltx2_voc.hpp"
+#include "serve/gemma_tokenizer.hpp"
 #include "serve/gif_encoder.hpp"
 #include "kernels/gif_quant.hpp"
 #ifdef STRIX_HAVE_MP4
@@ -116,12 +118,14 @@ std::vector<float> from_bf16(const std::vector<uint16_t> &in) {
 
 class LtxVideoGenBackend : public VideoGen {
 public:
-    LtxVideoGenBackend(const std::string &conn_faf, const std::string &dit_faf, const std::string &vae_faf,
-                       const std::string &vae_norm_faf)
-        : conn_(std::make_unique<Ltx2Conn>(conn_faf, kernels::Act::BF16)),
+    LtxVideoGenBackend(const std::string &tokenizer_path, const std::string &txt_faf, const std::string &conn_faf,
+                       const std::string &dit_faf, const std::string &vae_faf, const std::string &vae_norm_faf)
+        : tokenizer_(std::make_unique<GemmaTokenizer>(tokenizer_path)),
+          txt_(std::make_unique<Ltx2Txt>(txt_faf, kernels::Act::BF16)),
+          conn_(std::make_unique<Ltx2Conn>(conn_faf, kernels::Act::BF16)),
           gen_(std::make_unique<Ltx2Gen>(dit_faf, kernels::Act::BF16)),
           vae_(std::make_unique<Ltx2Vae>(vae_faf, kernels::Act::BF16)) {
-        std::fprintf(stderr, "ltx video backend: conn+dit+vae weights loaded\n");
+        std::fprintf(stderr, "ltx video backend: te+conn+dit+vae weights loaded\n");
         STRIX_HIP_CHECK(hipStreamCreate(&stream_), "ltx video backend: hipStreamCreate");
         Ltx2Profiler::get().enable(stream_);
         // VAE denorm sidecar: latents_mean[128] then latents_std[128], fp32 (scaling_factor 1.0).
@@ -458,11 +462,38 @@ private:
         int64_t seq = 0;
     };
     TextEmbeds text_encode(const std::string &prompt) const {
-        (void)prompt;
-        throw std::runtime_error(
-            "LTX video: the Gemma4Unified 12B text encoder is not wired into the engine yet. The rest "
-            "of the pipeline (connectors -> flow-match DiT -> conv-VAE -> GIF) is complete; set "
-            "STRIX_LTX2_TEST_TOKENS=<golden dir> to test it with pre-computed connector tokens.");
+        std::vector<int32_t> ids = tokenizer_->encode(prompt);
+        STRIX_CHECK(!ids.empty(), "video: prompt tokenized to zero tokens");
+        // The connector's sequence must be a multiple of its 128 learnable registers, and the
+        // reference pipeline conditions on max_sequence_length=256 tokens (tools/gold_ltx2_txt.py).
+        // Run the TE on the real tokens only -- causal, mask-attended attention makes the valid
+        // hidden states padding-independent (pinned by parity_ltx2_txt) -- then right-pad the
+        // packed states to 256 with a 1/0 prompt mask; the connector stable-sorts the valid tokens
+        // to the front and fills the tail with its registers, so right- vs left-padding is equivalent.
+        const int64_t max_seq = 256;
+        if ((int64_t)ids.size() > max_seq) ids.resize((size_t)max_seq);
+        const int64_t n = (int64_t)ids.size();
+        void *d_ids = nullptr;
+        STRIX_HIP_CHECK(hipMalloc(&d_ids, (size_t)n * 4), "ltx video: alloc TE ids");
+        STRIX_HIP_CHECK(hipMemcpy(d_ids, ids.data(), (size_t)n * 4, hipMemcpyHostToDevice), "ltx video: up TE ids");
+        Ltx2TxtScratchBuffers bufs;
+        bufs.ensure(*txt_, n);
+        const Ltx2TxtScratch s = bufs.scratch();
+        txt_->forward((const int32_t *)d_ids, n, s, stream_);
+        STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "ltx video: TE forward sync");
+        std::vector<float> pe_raw;
+        txt_->pack(s, n, pe_raw, stream_);
+        (void)hipFree(d_ids);
+        const int64_t packed = conn_->dims().packed;
+        STRIX_CHECK((int64_t)pe_raw.size() == n * packed, "ltx video: TE pe size ", pe_raw.size(), " != ", n, "*",
+                    packed);
+        TextEmbeds out;
+        out.seq = max_seq;
+        out.pe.assign((size_t)max_seq * (size_t)packed, 0.0f);
+        std::memcpy(out.pe.data(), pe_raw.data(), (size_t)n * (size_t)packed * sizeof(float));
+        out.pm.assign((size_t)max_seq, 0.0f);
+        for (int64_t t = 0; t < n; ++t) out.pm[(size_t)t] = 1.0f;
+        return out;
     }
 
     // Run the text connectors: packed TE hidden states [seq, 188160] -> video [seq,4096] / audio
@@ -491,7 +522,9 @@ private:
         conn_->forward(ci);
         STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "ltx video: connector sync");
 
-        std::vector<uint16_t> vt_h((size_t)seq * cd.vdim), at_h((size_t)seq * cd.adim), am_h((size_t)seq);
+        std::vector<uint16_t> vt_h((size_t)seq * cd.vdim), at_h((size_t)seq * cd.adim);
+        std::vector<float> am_h((size_t)seq);  // d_am is fp32 (4 B/elem) -- must NOT be uint16_t or the
+                                               // size()*4 download overflows the buffer (heap corruption).
         STRIX_HIP_CHECK(hipMemcpy(vt_h.data(), d_vt, vt_h.size() * 2, hipMemcpyDeviceToHost), "down conn vt");
         STRIX_HIP_CHECK(hipMemcpy(at_h.data(), d_at, at_h.size() * 2, hipMemcpyDeviceToHost), "down conn at");
         STRIX_HIP_CHECK(hipMemcpy(am_h.data(), d_am, am_h.size() * 4, hipMemcpyDeviceToHost), "down conn am");
@@ -574,6 +607,8 @@ private:
         return wav;
     }
 
+    std::unique_ptr<GemmaTokenizer> tokenizer_;
+    std::unique_ptr<Ltx2Txt> txt_;
     std::unique_ptr<Ltx2Conn> conn_;
     std::unique_ptr<Ltx2Gen> gen_;
     std::unique_ptr<Ltx2Vae> vae_;
@@ -591,10 +626,12 @@ private:
     mutable std::mutex mu_;
 };
 
-std::unique_ptr<VideoGen> make_ltx_video_gen_backend(const std::string &conn_faf, const std::string &dit_faf,
+std::unique_ptr<VideoGen> make_ltx_video_gen_backend(const std::string &tokenizer_path, const std::string &txt_faf,
+                                                     const std::string &conn_faf, const std::string &dit_faf,
                                                      const std::string &vae_faf, const std::string &vae_norm_faf,
                                                      const GenQuotaSubmit &submit) {
-    auto backend = std::make_unique<LtxVideoGenBackend>(conn_faf, dit_faf, vae_faf, vae_norm_faf);
+    auto backend =
+        std::make_unique<LtxVideoGenBackend>(tokenizer_path, txt_faf, conn_faf, dit_faf, vae_faf, vae_norm_faf);
     if (submit) backend->set_gen_submit(submit);
     return backend;
 }

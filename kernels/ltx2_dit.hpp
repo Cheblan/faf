@@ -54,6 +54,12 @@ void ltx2_qkv_cat(const void *q, const void *k, const void *v, void *out, int64_
 void ltx2_attn_scalar(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,
                       int64_t heads, int64_t hd, hipStream_t stream);
 
+// Generic CAUSAL MHA attention for wide head dims (hd 256/512; the Gemma4 text encoder). q/k/v/out
+// are [n, heads*hd] with row strides q_ts/k_ts/v_ts/o_ts. BF16 in/out, FP32 online-softmax.
+void ltx2_attn_causal_wide(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,
+                           int64_t heads, int64_t hd, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts,
+                           float scale, hipStream_t stream);
+
 void ltx2_add_scaled(const void *x, const void *y, const void *g, void *out, int64_t n, Act act,
                      hipStream_t stream);
 void ltx2_add_scaled_col(const void *x, const void *y, const void *g, void *out, int64_t n, int64_t d, Act act,

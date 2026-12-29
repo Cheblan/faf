@@ -275,7 +275,7 @@ add_library(strix_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_t
     runtime/qwen_image_vae.cpp runtime/flux2_vae.cpp runtime/qwen_image_gen.cpp runtime/flux2_gen.cpp)
 target_link_libraries(strix_model_image PUBLIC strix_model_base)
 add_library(strix_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp
-    runtime/ltx2_gen.cpp runtime/ltx2_conn.cpp runtime/ltx2_vae.cpp runtime/ltx2_avae.cpp runtime/ltx2_voc.cpp)
+    runtime/ltx2_gen.cpp runtime/ltx2_conn.cpp runtime/ltx2_txt.cpp runtime/ltx2_vae.cpp runtime/ltx2_avae.cpp runtime/ltx2_voc.cpp)
 target_link_libraries(strix_model_video PUBLIC strix_model_base)
 # Aggregate for tools/tests that want everything (the role binaries link the split libs directly so the
 # linker drops the unused roles' kernels).
@@ -302,6 +302,7 @@ add_library(strix_serve STATIC
     serve/tokenizer.cpp
     serve/gif_encoder.cpp
     serve/wan_tokenizer.cpp
+    serve/gemma_tokenizer.cpp
     serve/video_backend.cpp
     serve/chat_template.cpp
     serve/sampler.cpp
@@ -390,6 +391,7 @@ strix_add_exe(test_token_mask strix_serve)
 strix_add_exe(bench_token_mask strix_serve)
 strix_add_exe(check_qwen_tokenizer strix_serve)
 strix_add_exe(check_wan_tokenizer strix_serve)
+strix_add_exe(check_gemma_tokenizer strix_serve)
 strix_add_exe(test_gif_encoder strix_serve)
 strix_add_exe(bench_gif strix_serve)
 strix_add_exe(test_gif_quant strix_serve strix_kernels)
@@ -450,6 +452,9 @@ strix_add_exe(ltx2_denoise strix_serve strix_model)
 # LTX-2.5 connector parity: golden TE dump (prompt_embeds + prompt_mask) -> runtime/ltx2_conn's
 # Ltx2Conn forward -> video_tokens / audio_tokens vs golden (l2_rel + cos; house gate).
 strix_add_exe(parity_ltx2_conn strix_serve strix_model)
+# LTX-2.5 Gemma4 text-encoder parity: prompt real token ids -> runtime/ltx2_txt's Ltx2Txt forward
+# -> packed per-layer hidden states [L,188160] vs the golden TE dump (l2_rel + cos; house gate).
+strix_add_exe(parity_ltx2_txt strix_model)
 strix_add_exe(parity_ltx2_vae strix_serve strix_model)
 strix_add_exe(parity_ltx2_avae strix_serve strix_model)
 # LTX-2.5 vocoder parity: golden mel_out.bin -> runtime/ltx2_voc's LTX2VocoderWithBWE forward -> wav vs
@@ -470,8 +475,8 @@ strix_add_exe(dump_wan_unipc strix_formats)
 strix_add_exe(gen_qwen_image strix_serve strix_model)
 strix_add_exe(test_gen_backend strix_serve_model)
 strix_add_exe(test_wan_video_backend strix_serve_video)
-# End-to-end LTX-2.5 video backend test (connectors-bypass -> DiT -> VAE -> GIF); TE unwired, so it
-# needs STRIX_LTX2_TEST_TOKENS pointing at pre-computed connector tokens.
+# End-to-end LTX-2.5 video backend test (Gemma4 TE -> connectors -> DiT -> VAE -> GIF). STRIX_LTX2_TEST_TOKENS
+# (or the golden_tokens_dir arg) optionally bypasses the TE with pre-computed connector tokens.
 strix_add_exe(test_ltx_video_backend strix_serve_video)
 strix_add_exe(bench_moe_uniq strix_kernels strix_formats strix_runtime)
 strix_add_exe(test_q8_experts strix_kernels strix_formats strix_runtime)

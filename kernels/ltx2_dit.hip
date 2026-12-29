@@ -171,6 +171,60 @@ __global__ void __launch_bounds__(256) k_attn_masked(const uint16_t *q, const ui
     }
 }
 
+// Generic CAUSAL MHA attention for wide head dims (the Gemma4 text encoder uses hd=256/512, too
+// wide for the WMMA tiling's LDS budget). Wave32-native: one 32-lane wave per (query row, head);
+// each lane holds E=head_dim/32 elements of the head dim (lane, lane+32, ..., lane+32*(E-1)).
+// Causal: query row r attends to keys t <= r. BF16 in/out, FP32 online-softmax accumulate.
+// q/k/v/out are [n_q, heads*hd] / [n_kv, heads*hd] with row strides q_ts/k_ts/v_ts/o_ts.
+template <int E>
+__global__ void __launch_bounds__(256) k_attn_causal_wide(const uint16_t *q, const uint16_t *k,
+                                                          const uint16_t *v, uint16_t *out, int64_t n_q,
+                                                          int64_t n_kv, int64_t heads, int64_t hd, int64_t q_ts,
+                                                          int64_t k_ts, int64_t v_ts, int64_t o_ts, float scale) {
+    const int64_t warps = (int64_t)gridDim.x * (blockDim.x >> 5);
+    const uint64_t mask = 0xffffffffffffffffull;
+    const int64_t lane = threadIdx.x & 31;
+    for (int64_t w = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5; w < n_q * heads; w += warps) {
+        const int64_t row = w / heads, h = w % heads;
+        const uint16_t *qp = q + row * q_ts + h * hd;
+        float qv[E];
+#pragma unroll
+        for (int e = 0; e < E; ++e) qv[e] = (32 * e + lane) < hd ? bf16_bits_to_f32(qp[32 * e + lane]) : 0.0f;
+        float m = -1e30f, s = 0.0f, o[E];
+#pragma unroll
+        for (int e = 0; e < E; ++e) o[e] = 0.0f;
+        const int64_t tmax = row < n_kv ? row : n_kv - 1;  // causal: keys 0..min(row, n_kv-1)
+        for (int64_t t = 0; t <= tmax; ++t) {
+            const uint16_t *kp = k + t * k_ts + h * hd;
+            float dot = 0.0f;
+#pragma unroll
+            for (int e = 0; e < E; ++e)
+                dot += (32 * e + lane) < hd ? qv[e] * bf16_bits_to_f32(kp[32 * e + lane]) : 0.0f;
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(mask, dot, off);
+            dot *= scale;
+            const float mn = fmaxf(m, dot);
+            const float corr = (m == -1e30f) ? 0.0f : expf(m - mn);
+            const float p = expf(dot - mn);
+            s = s * corr + p;
+            const uint16_t *vp = v + t * v_ts + h * hd;
+#pragma unroll
+            for (int e = 0; e < E; ++e)
+                o[e] = o[e] * corr + p * ((32 * e + lane) < hd ? bf16_bits_to_f32(vp[32 * e + lane]) : 0.0f);
+            m = mn;
+        }
+        uint16_t *op = out + row * o_ts + h * hd;
+        if (s == 0.0f) {
+#pragma unroll
+            for (int e = 0; e < E; ++e)
+                if ((32 * e + lane) < hd) op[32 * e + lane] = 0;
+            continue;
+        }
+#pragma unroll
+        for (int e = 0; e < E; ++e)
+            if ((32 * e + lane) < hd) op[32 * e + lane] = f32_to_bf16_bits(o[e] / s);
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) k_add_scaled(const uint16_t *x, const uint16_t *y,
                                                         const uint16_t *g, uint16_t *out, int64_t n) {
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x)
@@ -387,6 +441,26 @@ void ltx2_attn_scalar(const void *q, const void *k, const void *v, void *out, in
     k_attn_scalar<<<blocks, 256, 0, stream>>>((const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v,
                                               (uint16_t *)out, n_q, n_kv, heads, hd);
     STRIX_HIP_CHECK_LAUNCH("ltx2_attn_scalar", " n_q=", n_q, " n_kv=", n_kv, " heads=", heads, " hd=", hd);
+}
+
+void ltx2_attn_causal_wide(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,
+                           int64_t heads, int64_t hd, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts,
+                           float scale, hipStream_t stream) {
+    STRIX_CHECK(q != nullptr && k != nullptr && v != nullptr && out != nullptr, "ltx2_attn_causal_wide: null pointer");
+    STRIX_CHECK(n_q >= 1 && n_kv >= 1 && heads >= 1 && hd >= 256 && hd <= 512 && hd % 32 == 0,
+                "ltx2_attn_causal_wide: n_q=", n_q, " n_kv=", n_kv, " heads=", heads, " hd=", hd);
+    const int64_t E = hd / 32;  // 8 for hd=256, 16 for hd=512
+    const int64_t warps = n_q * heads;
+    const int64_t blocks = std::max<int64_t>(1, std::min<int64_t>((warps + 7) / 8, 8192));  // 8 waves per block
+    if (E == 8)
+        k_attn_causal_wide<8><<<blocks, 256, 0, stream>>>((const uint16_t *)q, (const uint16_t *)k,
+                                                          (const uint16_t *)v, (uint16_t *)out, n_q, n_kv, heads, hd,
+                                                          q_ts, k_ts, v_ts, o_ts, scale);
+    else
+        k_attn_causal_wide<16><<<blocks, 256, 0, stream>>>((const uint16_t *)q, (const uint16_t *)k,
+                                                           (const uint16_t *)v, (uint16_t *)out, n_q, n_kv, heads, hd,
+                                                           q_ts, k_ts, v_ts, o_ts, scale);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_attn_causal_wide", " n_q=", n_q, " n_kv=", n_kv, " heads=", heads, " hd=", hd);
 }
 
 void ltx2_attn_masked(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,

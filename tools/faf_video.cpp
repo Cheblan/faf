@@ -69,15 +69,19 @@ int main(int argc, char **argv) {
 
         std::unique_ptr<VideoGen> video_backend;
         if (vid_model == "ltx") {
-            // LTX-2.5: connectors + joint video/audio DiT + conv-VAE + the VAE denorm-stats sidecar.
+            // LTX-2.5: Gemma4 tokenizer + text encoder + connectors + joint video/audio DiT + conv-VAE +
+            // the VAE denorm-stats sidecar.
+            const std::string ltx_tok = settings.text("video-tokenizer");
+            const std::string ltx_txt = vid_dir + "/ltx2_txt.faf";
             const std::string ltx_conn = vid_dir + "/ltx2_conn.faf";
             const std::string ltx_dit = vid_dir + "/ltx2_dit.faf";
             const std::string ltx_vae = vid_dir + "/ltx2_vae.faf";
             const std::string ltx_norm = vid_dir + "/ltx2_vae_norm.bin";
-            for (const std::string &need : {ltx_conn, ltx_dit, ltx_vae, ltx_norm})
+            for (const std::string &need : {ltx_tok, ltx_txt, ltx_conn, ltx_dit, ltx_vae, ltx_norm})
                 STRIX_CHECK(std::filesystem::is_regular_file(need), "faf_video: ", need, " is missing");
-            video_backend = make_ltx_video_gen_backend(ltx_conn, ltx_dit, ltx_vae, ltx_norm);
-            slog(LogLevel::Info, "startup: video role - %s", video_backend->describe().c_str());
+            video_backend = make_ltx_video_gen_backend(ltx_tok, ltx_txt, ltx_conn, ltx_dit, ltx_vae, ltx_norm);
+            slog(LogLevel::Info, "startup: video role - %s (tokenizer %s)", video_backend->describe().c_str(),
+                 ltx_tok.c_str());
         } else {
             // Wan2.2-TI2V-5B: sentencepiece tokenizer + UMT5 + DiT + VAE.
             const std::string vid_tok = settings.text("video-tokenizer");
