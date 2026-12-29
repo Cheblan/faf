@@ -837,7 +837,10 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadU
 		if err := copyBytes(hash, file, offset); err != nil {
 			return "", err
 		}
-	} else if existing {
+	} else {
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return "", err
+		}
 		if err := progress(offset); err != nil {
 			return "", err
 		}
