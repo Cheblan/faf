@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Suite B of tools/bench_agentic_tools.py (E1..E11) as replay turns for tools/bench_suffix_replay.
+"""Suite B of tools/bench_agentic_tools.py (E1..E11) as replay turns for tools/microbench/bench_suffix_replay.
 
 The prompts are the suite's own - its messages and tools, with the repository files it reads taken at REV -
 rendered as serve/chat_template.cpp renders them with thinking off (the published runs show no reasoning). The
@@ -9,7 +9,7 @@ its wording is not. Where the two models answer differently (E3, E7: the 125B re
 both answers are turns, and so are the forms a short answer takes in agent traffic: a sentence before the call, a
 call that leaves the earlier one after its path.
 
-One JSON object per line, as tools/make_suffix_replay_corpus.py writes them ("kind" names the answer's form).
+One JSON object per line, as tools/microbench/make_suffix_replay_corpus.py writes them ("kind" names the answer's form).
 
 Usage: make_suffix_replay_suite.py [--repo DIR] [--out suite.jsonl]
 """

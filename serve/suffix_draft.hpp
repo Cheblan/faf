@@ -295,7 +295,7 @@ private:
         double rate(double prior, double weight) const { return (hits + prior * weight) / (trials + weight); }
     };
     // Priors, each worth `weight` observations. {entry, run} by class: below what replayed edits of four
-    // repositories show (tools/bench_suffix_replay), since a request that copies less than those costs rows until
+    // repositories show (tools/microbench/bench_suffix_replay), since a request that copies less than those costs rows until
     // its own counts take over.
     static constexpr double kPrior[kClasses][2] = {{0.55, 0.72}, {0.64, 0.74}, {0.72, 0.78}, {0.82, 0.86},
                                                    {0.90, 0.91}, {0.95, 0.96}, {0.85, 0.95}};

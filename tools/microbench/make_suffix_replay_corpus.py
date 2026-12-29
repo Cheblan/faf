@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cut a replay corpus for tools/bench_suffix_replay out of a git history: real edits as agent turns.
+"""Cut a replay corpus for tools/microbench/bench_suffix_replay out of a git history: real edits as agent turns.
 
 Every modified text file of a commit becomes agent turns whose answer is known - the commit's own result - so a
 drafting policy can be replayed on them with no model:

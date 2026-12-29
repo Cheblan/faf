@@ -384,10 +384,10 @@ def run_prefill_short(base_url: str, model: str, repo_dir: str, n_trials: int = 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default="http://192.168.1.8:5300")
-    ap.add_argument("--model", default="thinking-cap")
+    ap.add_argument("--url", default="http://127.0.0.1:5300")
+    ap.add_argument("--model", default="")
     ap.add_argument("--suite", choices=["bare", "mtp", "all"], required=True)
-    ap.add_argument("--repo", default="/home/cheblan/Desktop/strixite-playground/strixite")
+    ap.add_argument("--repo", default=".")
     ap.add_argument("--solo-trials", type=int, default=5)
     ap.add_argument("--multislot-trials", type=int, default=3)
     ap.add_argument("--prefill-trials", type=int, default=5)

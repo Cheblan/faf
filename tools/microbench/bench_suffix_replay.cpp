@@ -1,6 +1,6 @@
 // CPU-only replay of the decode loop's drafting on recorded agent turns: no GPU, no weights.
 //
-// A turn's answer is known (tools/make_suffix_replay_corpus.py cuts turns out of a git history), so a fake target
+// A turn's answer is known (tools/microbench/make_suffix_replay_corpus.py cuts turns out of a git history), so a fake target
 // can "generate" it: the replay backend's trunk rows pick the recorded next token, and its MTP head is a seeded
 // model of a real one - right with a probability by draft step, confident mostly when right, and when wrong mostly
 // continuing the copy the context suggests. Engine::run then does what it does in service (head drafts, suffix

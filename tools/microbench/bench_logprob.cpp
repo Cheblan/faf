@@ -1,5 +1,5 @@
 // CPU only. Build against either revision with the same compiler and flags:
-// g++ -std=c++20 -O3 -march=native -flto -DNDEBUG -I. tools/bench_logprob.cpp serve/sampler.cpp -o bench_logprob
+// g++ -std=c++20 -O3 -march=native -flto -DNDEBUG -I. tools/microbench/bench_logprob.cpp serve/sampler.cpp -o bench_logprob
 // One untimed pass, then five trials. Single-thread process CPU time excludes descheduling on shared hosts.
 #include "serve/sampler.hpp"
 

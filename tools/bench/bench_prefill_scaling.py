@@ -80,7 +80,7 @@ def reset_vm_cache() -> None:
         print("[VM] Warning: could not drop caches/compact memory (needs root or passwordless sudo); continuing.")
 
 
-def run_prefill_scaling(base_url: str, repo_dir: str = "/home/cheblan/faf-main", output_json: str = None,
+def run_prefill_scaling(base_url: str, repo_dir: str = ".", output_json: str = None,
                         reset_cache: bool = False) -> Dict[str, Any]:
     print("=" * 85)
     print("FAF PREFILL CONTEXT SCALING BENCHMARK (1 Slot)")
@@ -197,7 +197,7 @@ def run_prefill_scaling(base_url: str, repo_dir: str = "/home/cheblan/faf-main",
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="faf Prefill Context Scaling Benchmark")
     parser.add_argument("--url", default="http://127.0.0.1:5300", help="Base URL of faf-server")
-    parser.add_argument("--repo", default="/home/cheblan/faf-main", help="Path to repo root for corpus")
+    parser.add_argument("--repo", default=".", help="Path to repo root for corpus (default: current directory)")
     parser.add_argument("--output", default="benchmark_prefill_scaling.json", help="Path to save JSON report")
     parser.add_argument("--reset-cache", action="store_true",
                         help="Run drop_caches + compact_memory before starting (requires root or passwordless sudo)")

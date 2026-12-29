@@ -98,7 +98,7 @@ Decode throughput splits single-slot greedy (`C1`) and 16-slot aggregate concurr
 
 Measured on a Ryzen AI Max+ 395 with 128 GB LPDDR5X-8533 on Arch Linux, faf **2.3.0**. `C1` = solo greedy `T = 0.0` EN mean (`P1–P6`); `C16` = aggregate wall throughput across 16 concurrent slots at `T = 0.6`; prefill = warm RAM (`chunk = 8192`, Q8 KV, `prompt-cache = off`, Qwen4 n-grams in RAM, Qwen 3.8 n-grams on SSD, Mistral Speedy HT4).
 
-[P1–P6 solo results and concurrency statistics](docs/BENCHMARKS.md) · [Raw runs](docs/benchmarks/2.3.0/) · [Benchmark script](tools/bench/bench_multislot_scaling.py)
+[P1–P6 solo results and concurrency statistics](docs/BENCHMARKS.md) · [Raw runs](docs/benchmarks/2.3.0/) · [Run benchmarks](tools/faf_bench.py)
 
 ## Connect an agent
 
