@@ -58,11 +58,20 @@ function effectivePoolTokens(slots, slotCap, totalCap) {
 const align256 = (v) => Math.ceil(v / 256) * 256;
 
 // Exact KvPagePool::bytes_per_page() math from runtime/kv_page_pool.cpp + kernels/kv8.hip.
+const DEFAULT_NGRAM_CACHE_ROWS = 16777216;
 const ARCH_SPECS = {
-  mistral5: { nAttn: 8, W: 256, qsaD: 128, qsaKeysPerPage: 256, fixedPerSlot: 50 * MIB, rabitqMtp: 262 * MIB, scratch: 2.4 * GIB },
-  qwen4exp: { nAttn: 12, W: 512, qsaD: 128, qsaKeysPerPage: 64, fixedPerSlot: 160 * MIB, rabitqMtp: 500 * MIB, scratch: 2.5 * GIB },
-  qwen4moe: { nAttn: 10, W: 512, qsaD: 128, qsaKeysPerPage: 64, fixedPerSlot: 110 * MIB, rabitqMtp: 460 * MIB, scratch: 2.2 * GIB },
+  mistral5: { nAttn: 8, W: 256, qsaD: 128, qsaKeysPerPage: 256, fixedPerSlot: 50 * MIB, rabitqMtp: 262 * MIB, scratch: 2.4 * GIB, ngramRowBytes: 0 },
+  qwen4exp: { nAttn: 12, W: 512, qsaD: 128, qsaKeysPerPage: 64, fixedPerSlot: 160 * MIB, rabitqMtp: 500 * MIB, scratch: 2.5 * GIB, ngramRowBytes: 191 },
+  qwen4moe: { nAttn: 10, W: 512, qsaD: 128, qsaKeysPerPage: 64, fixedPerSlot: 110 * MIB, rabitqMtp: 460 * MIB, scratch: 2.2 * GIB, ngramRowBytes: 159 },
 };
+
+function estimateNgramRowCacheBytes(arch, rawRows) {
+  const sp = ARCH_SPECS[arch];
+  if (!sp || !sp.ngramRowBytes) return 0;
+  const n = rawRows !== undefined && String(rawRows).trim() !== '' ? Number(rawRows) : DEFAULT_NGRAM_CACHE_ROWS;
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n * sp.ngramRowBytes);
+}
 
 function kv8Bytes(cap, W) {
   return cap * W * 2 + (cap / 32) * W * 4 + cap * (W / 32) * 4;
@@ -211,13 +220,26 @@ function buildModel(memory, preview, idleSysBytes = 0) {
       }
 
       const knownNgramBytes = liveEng.ngram_bytes || profile?.ngram_bytes || 0;
-      if (arch !== 'mistral5' && knownNgramBytes > 0 && nextNgramOn !== Boolean(liveEng.ngram_in_ram)) {
-        const nextNgram = nextNgramOn ? knownNgramBytes : 0;
-        const d = nextNgram - ngram;
+      const rawCacheRows = pEff['ngram-cache-rows'];
+      const estRowCache = estimateNgramRowCacheBytes(arch, rawCacheRows);
+      if (arch !== 'mistral5' && nextNgramOn !== Boolean(liveEng.ngram_in_ram)) {
+        const nextNgram = nextNgramOn ? knownNgramBytes : estRowCache;
+        if (nextNgram !== ngram) {
+          const d = nextNgram - ngram;
+          totalDelta += d;
+          deltaNotes.push(`N-gram ${fmtSignedBytes(d)}`);
+          ngram = nextNgram;
+          ngramDetail = nextNgramOn
+            ? 'Full n-gram table in RAM'
+            : `LRU row cache (${count(rawCacheRows !== undefined && String(rawCacheRows).trim() !== '' ? Number(rawCacheRows) : DEFAULT_NGRAM_CACHE_ROWS)} rows in RAM)`;
+          mode = 'estimated';
+        }
+      } else if (arch !== 'mistral5' && !nextNgramOn && !liveEng.ngram_in_ram && rawCacheRows !== undefined && Math.abs(estRowCache - ngram) >= 64 * MIB) {
+        const d = estRowCache - ngram;
         totalDelta += d;
-        deltaNotes.push(`N-gram ${fmtSignedBytes(d)}`);
-        ngram = nextNgram;
-        ngramDetail = nextNgramOn ? 'Estimated full table in RAM' : 'Disabled (disk + LRU cache)';
+        deltaNotes.push(`N-gram cache ${fmtSignedBytes(d)}`);
+        ngram = estRowCache;
+        ngramDetail = `LRU row cache (${count(Number(rawCacheRows))} rows in RAM)`;
         mode = 'estimated';
       }
 
@@ -258,9 +280,13 @@ function buildModel(memory, preview, idleSysBytes = 0) {
         if (nextNgramOn) {
           ngram = profile?.ngram_bytes ?? snap.ngram_bytes ?? 0;
           ngramDetail = 'Full n-gram table in RAM';
-        } else if (!snap.ngram_in_ram && snap.ngram_row_cache_bytes > 0) {
-          ngram = snap.ngram_row_cache_bytes;
-          ngramDetail = 'LRU row cache in RAM';
+        } else {
+          const rawCacheRows = pEff['ngram-cache-rows'];
+          const rowsNum = rawCacheRows !== undefined && String(rawCacheRows).trim() !== '' ? Number(rawCacheRows) : DEFAULT_NGRAM_CACHE_ROWS;
+          ngram = !snap.ngram_in_ram && snap.ngram_row_cache_bytes > 0 && rawCacheRows === undefined
+            ? snap.ngram_row_cache_bytes
+            : estimateNgramRowCacheBytes(arch, rawCacheRows);
+          ngramDetail = ngram > 0 ? `LRU row cache (${count(rowsNum)} rows in RAM)` : '';
         }
       }
 
@@ -284,9 +310,16 @@ function buildModel(memory, preview, idleSysBytes = 0) {
         kv = estimateKvBytes(arch, nextKvPrec, nextPool, nextSlots, nextMtp);
         kvDetail = `Estimated (${nextSlots} ${Number(nextSlots) === 1 ? 'slot' : 'slots'} · ${count(nextPool)} pool · ${nextKvPrec})`;
       }
-      if (arch !== 'mistral5' && nextNgramOn && profile.ngram_bytes) {
-        ngram = profile.ngram_bytes;
-        ngramDetail = 'Full n-gram table in RAM';
+      if (arch !== 'mistral5') {
+        if (nextNgramOn && profile.ngram_bytes) {
+          ngram = profile.ngram_bytes;
+          ngramDetail = 'Full n-gram table in RAM';
+        } else if (!nextNgramOn) {
+          const rawCacheRows = pEff['ngram-cache-rows'];
+          const rowsNum = rawCacheRows !== undefined && String(rawCacheRows).trim() !== '' ? Number(rawCacheRows) : DEFAULT_NGRAM_CACHE_ROWS;
+          ngram = estimateNgramRowCacheBytes(arch, rawCacheRows);
+          ngramDetail = ngram > 0 ? `LRU row cache (${count(rowsNum)} rows in RAM)` : '';
+        }
       }
       if (sp && nextMtp) rabitqMtp = sp.rabitqMtp;
       if (nextLoraOn && fileSizes?.lora_bytes) {
@@ -354,7 +387,7 @@ function buildModel(memory, preview, idleSysBytes = 0) {
   const rawSegments = [
     { id: 'weights', label: 'Weights', bytes: weights, color: 'md.primary', detail: 'Packed .faf weights mapped in unified memory' },
     { id: 'kv', label: 'KV / State', bytes: kv, color: 'md.secondary', detail: kvDetail || 'Attention KV pool & recurrent state buffers' },
-    { id: 'ngram', label: 'N-gram', bytes: ngram, color: 'md.chart6', detail: ngramDetail || 'PLE n-gram lookup memory' },
+    { id: 'ngram', label: ngramDetail.startsWith('LRU') ? 'N-gram cache' : 'N-gram', bytes: ngram, color: 'md.chart6', detail: ngramDetail || 'PLE n-gram lookup memory' },
     { id: 'prompt_cache', label: 'Prompt cache', bytes: promptCache, color: 'md.chart4', detail: promptCacheDetail || 'RAM-tier reusable conversation prefixes' },
     { id: 'rabitq', label: 'MTP / RaBitQ', bytes: rabitqMtp, color: 'md.info', detail: 'Speculative draft head & Split-RaBitQ verifier' },
     { id: 'lora', label: 'LoRA', bytes: lora, color: 'md.chart5', detail: loraDetail || 'Adapter weights & per-slot scratch' },
