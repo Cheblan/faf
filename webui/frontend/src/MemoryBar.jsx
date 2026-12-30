@@ -514,7 +514,20 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
       component="section"
       aria-label="Unified memory breakdown"
       sx={[
-        cardSurface(role),
+        role === 'hero'
+          ? (theme) => {
+              const c = theme.vars.palette.md;
+              return {
+                background: `linear-gradient(90deg, ${c.heroAmbient} 0%, ${c.neutralBg} 38%, ${c.neutralBg} 62%, ${c.prefillAmbient} 100%) padding-box,
+                             linear-gradient(90deg, ${mix(c.heroAccent, 38)} 0%, ${c.outlineVariant} 38%, ${c.outlineVariant} 62%, ${mix(c.prefillAccent, 38)} 100%) border-box`,
+                border: '1px solid transparent',
+                '@media (forced-colors: active)': {
+                  background: 'Canvas',
+                  borderColor: 'CanvasText',
+                },
+              };
+            }
+          : cardSurface(role),
         {
           px: compact ? { xs: 1.5, sm: 2 } : { xs: 2, sm: 2.5 },
           py: compact ? { xs: 1.25, sm: 1.5 } : { xs: 1.75, sm: 2 },
