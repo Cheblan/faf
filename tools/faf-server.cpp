@@ -685,12 +685,13 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         full_lora = std::move(adapter);
     }
 
-    // Vision: the tower file is a sibling of the served weights; the preprocessor values come
-    // from the checkpoint's own files next to the tokenizer (the producer is JSON-free, this is where
-    // the JSON lives). vision = off (the served default): no tower loaded, image parts stay a 400.
-    const bool vision = settings.on("vision");
+    // Vision: path to vision.faf / vision.strixw, legacy "on" (sibling of --weights), or "off".
+    // Preprocessor values come from preprocessor_config.json next to the tokenizer.
+    const std::string vision_val = settings.text("vision");
+    const bool vision = !vision_val.empty();
     const std::string vision_weights = [&] {
         if (!vision) return std::string();
+        if (vision_val != "on") return vision_val;
         const size_t slash = weights.rfind('/');
         FAF_CHECK(slash != std::string::npos && slash > 0, "faf-server: --weights '", weights,
                     "' is not a plain path - can't find sibling vision.faf or vision.strixw");
@@ -704,9 +705,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         const std::string pp = ts == std::string::npos ? std::string("preprocessor_config.json")
                                                        : tokenizer.substr(0, ts) + "/preprocessor_config.json";
         for (const std::string &need : {vision_weights, pp})
-            FAF_CHECK(std::filesystem::is_regular_file(need), "faf-server: vision = on but ", need,
-                        " is missing - download it from the weights repo (re-running the download fetches only the new "
-                        "files), or set vision = off");
+            FAF_CHECK(std::filesystem::is_regular_file(need), "faf-server: vision is enabled but ", need,
+                        " is missing - download it from the weights repo, check the vision path, or set vision = off");
     }
     // Early fail-fast before weight/table loading if ngram-in-ram = on cannot possibly fit in available RAM.
     if (ngram_in_ram && std::filesystem::is_regular_file(ngram)) {
@@ -791,7 +791,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     }
     std::unique_ptr<vision::ServedVision> served_vision;
     if (vision) {
-        FAF_CHECK(model.has_vision(), "faf-server: vision = on but the model loaded without a tower");
+        FAF_CHECK(model.has_vision(), "faf-server: vision is enabled but the model loaded without a tower");
         const size_t slash = tokenizer.rfind('/');
         FAF_CHECK(slash != std::string::npos && slash > 0, "faf-server: --tokenizer '", tokenizer,
                     "' is not a plain path - can't find the checkpoint's config files");
@@ -1260,17 +1260,24 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.thinking_cap = settings.integer("thinking-cap");
     cfg.thinking_cap_grace = settings.integer("thinking-cap-grace");
 
-    const bool want_vision = settings.on("vision");
+    const std::string vision_val = settings.text("vision");
     std::string vision_weights;
-    if (want_vision) {
-        const auto w_dir = std::filesystem::path(weights).parent_path();
-        const std::string cand = (w_dir / "vision.faf").string();
-        if (std::filesystem::is_regular_file(cand)) {
-            vision_weights = cand;
-        } else if (settings.setting("vision").source != "default") {
-            FAF_FAIL("faf-server: vision = on but ", cand, " is missing");
+    if (!vision_val.empty()) {
+        if (vision_val != "on") {
+            if (!std::filesystem::is_regular_file(vision_val)) {
+                FAF_FAIL("faf-server: vision path ", vision_val, " is missing");
+            }
+            vision_weights = vision_val;
         } else {
-            slog(LogLevel::Warning, "startup: %s not found; falling back to vision = off", cand.c_str());
+            const size_t slash = weights.rfind('/');
+            FAF_CHECK(slash != std::string::npos && slash > 0, "faf-server: --weights '", weights,
+                        "' is not a plain path - can't find sibling vision.faf");
+            const std::string cand = weights.substr(0, slash) + "/vision.faf";
+            if (std::filesystem::is_regular_file(cand)) {
+                vision_weights = cand;
+            } else {
+                FAF_FAIL("faf-server: vision = on but ", cand, " is missing");
+            }
         }
     }
     std::optional<vision::ServedVision> served_vision;
@@ -1652,6 +1659,11 @@ int run(int argc, char **argv) {
         std::fputs(settings.usage("faf-server").c_str(), stdout);
         return 0;
     }
+    const int64_t slot_capacity = settings.integer("slot-capacity");
+    const int64_t total_capacity = settings.integer("total-capacity");
+    FAF_CHECK(total_capacity == 0 || slot_capacity <= total_capacity,
+              "startup: slot-capacity (", slot_capacity, ") cannot exceed total-capacity (", total_capacity, ")");
+    (void)parse_log_format(settings.text("log-format"));
     if (settings.print_config()) {
         std::fputs(settings.render().c_str(), stdout);
         return 0;

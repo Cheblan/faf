@@ -33,18 +33,27 @@ function findStartups(lines) {
   return found;
 }
 
-// Each poll returns the tail. Match the part of the cleared snapshot still in the window.
+// Each poll returns the tail. Match a multi-line suffix of the cleared snapshot still in the window.
 function afterClear(lines, cleared) {
-  if (!lines || !cleared) return lines;
-  for (let n = Math.min(lines.length, cleared.length); n > 0; n--) {
-    if (lines[n - 1] !== cleared.at(-1)) continue;
+  if (!lines || !cleared?.length) return lines;
+  const anchorLen = Math.min(3, cleared.length);
+  const anchor = cleared.slice(-anchorLen);
+  for (let n = Math.min(lines.length, cleared.length); n >= anchorLen; n--) {
+    let matchAnchor = true;
+    for (let k = 0; k < anchorLen; k++) {
+      if (lines[n - anchorLen + k] !== anchor[k]) {
+        matchAnchor = false;
+        break;
+      }
+    }
+    if (!matchAnchor) continue;
     const offset = cleared.length - n;
     if (cleared.slice(offset).every((line, i) => line === lines[i])) return lines.slice(n);
   }
   return lines;
 }
 
-export default function Logs({ lines, error }) {
+export default function Logs({ lines, error, offline, engineStatus }) {
   const [filter, setFilter] = useState('');
   // Lines frozen at the moment of pausing; null while following the tail.
   const [paused, setPaused] = useState(null);
@@ -54,6 +63,7 @@ export default function Logs({ lines, error }) {
   const box = useRef(null);
   const lastTop = useRef(0);
   const follow = paused === null;
+  const noService = Boolean(!offline && ['missing', 'unavailable', 'stopped'].includes(engineStatus));
 
   const baseSource = paused ?? lines;
   const visibleSource = useMemo(() => afterClear(baseSource, cleared), [baseSource, cleared]);
@@ -251,7 +261,21 @@ export default function Logs({ lines, error }) {
         })}
         {!shown?.length && (
           <Typography sx={{ px: 2, color: 'md.onSurfaceVariant' }}>
-            {!visibleSource ? 'Loading…' : cleared && !needle ? 'Logs cleared' : needle ? 'No matching lines' : 'No output'}
+            {error && !visibleSource
+              ? 'Unable to load logs'
+              : !visibleSource
+                ? (noService
+                    ? 'Engine service is not running — start a model or run Setup to view live logs'
+                    : offline
+                      ? 'Web UI is offline'
+                      : 'Loading…')
+                : cleared && !needle
+                  ? 'Logs cleared'
+                  : needle
+                    ? 'No matching lines'
+                    : noService
+                      ? 'Engine service is not running — start a model or run Setup to view live logs'
+                      : 'No output'}
           </Typography>
         )}
       </Box>

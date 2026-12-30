@@ -14,7 +14,7 @@ import FormControlLabel from '@mui/material/FormControlLabel';
 import IconButton from '@mui/material/IconButton';
 import Switch from '@mui/material/Switch';
 import Typography from '@mui/material/Typography';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 const INCLUDED = [
   'faf version, OS, CPU, RAM, GPU target, ROCm version, kernel flags and THP mode',
@@ -24,24 +24,87 @@ const INCLUDED = [
   'Recent warnings / errors (Markdown) and sampled engine log tail (.tar.gz)',
 ];
 
+async function responseError(res) {
+  const data = await res.json().catch(() => null);
+  return data?.error || `Request failed (HTTP ${res.status}).`;
+}
+
+async function copyText(text, sourceEl) {
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  const container = sourceEl?.closest?.('[role="dialog"]') || document.body;
+  const prevFocused = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  container.appendChild(ta);
+  ta.focus({ preventScroll: true });
+  ta.select();
+  ta.setSelectionRange(0, ta.value.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  container.removeChild(ta);
+  if (prevFocused && typeof prevFocused.focus === 'function') {
+    prevFocused.focus({ preventScroll: true });
+  }
+  return ok;
+}
+
 export default function DiagExport() {
   const [open, setOpen] = useState(false);
   const [redactHome, setRedactHome] = useState(true);
   const [busy, setBusy] = useState('');
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
+  const [cachedMd, setCachedMd] = useState({ url: '', text: null });
 
   const urlFor = (format) =>
     `/api/diag?format=${encodeURIComponent(format)}&redact_home=${redactHome ? '1' : '0'}`;
+  const mdUrl = urlFor('md');
 
-  async function copyMarkdown() {
+  useEffect(() => {
+    if (!open) {
+      setCachedMd({ url: '', text: null });
+      return undefined;
+    }
+    const controller = new AbortController();
+    fetch(mdUrl, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) })
+      .then((res) => (res.ok ? res.text() : null))
+      .then((text) => {
+        if (!controller.signal.aborted && text != null) setCachedMd({ url: mdUrl, text });
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [open, mdUrl]);
+
+  async function copyMarkdown(e) {
+    const trigger = e?.currentTarget;
     setBusy('copy');
     setError('');
     try {
-      const res = await fetch(urlFor('md'), { signal: AbortSignal.timeout(15_000) });
-      if (!res.ok) throw new Error(`Request failed (HTTP ${res.status}).`);
-      const text = await res.text();
-      await navigator.clipboard.writeText(text);
+      let text = cachedMd.url === mdUrl ? cachedMd.text : null;
+      if (text == null) {
+        const res = await fetch(mdUrl, { signal: AbortSignal.timeout(15_000) });
+        if (!res.ok) throw new Error(await responseError(res));
+        text = await res.text();
+        setCachedMd({ url: mdUrl, text });
+      }
+      const ok = await copyText(text, trigger);
+      if (!ok) throw new Error('Could not copy to clipboard. Download the .md file instead.');
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch (e) {
@@ -56,7 +119,7 @@ export default function DiagExport() {
     setError('');
     try {
       const res = await fetch(urlFor(format), { signal: AbortSignal.timeout(30_000) });
-      if (!res.ok) throw new Error(`Request failed (HTTP ${res.status}).`);
+      if (!res.ok) throw new Error(await responseError(res));
       const blob = await res.blob();
       const href = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -83,10 +146,10 @@ export default function DiagExport() {
       >
         Export diagnostics
       </Button>
-      <Dialog open={open} onClose={() => setOpen(false)} maxWidth="sm" fullWidth>
+      <Dialog open={open} onClose={busy ? undefined : () => setOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', pr: 1.5 }}>
           <span>Export diagnostics</span>
-          <IconButton aria-label="Close" size="small" onClick={() => setOpen(false)}>
+          <IconButton aria-label="Close" size="small" disabled={Boolean(busy)} onClick={() => setOpen(false)}>
             <CloseRounded fontSize="small" />
           </IconButton>
         </DialogTitle>

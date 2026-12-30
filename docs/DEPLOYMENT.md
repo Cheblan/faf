@@ -26,7 +26,7 @@ The packaged Web UI listens on `0.0.0.0:5380` by default. A saved address in `/v
 The systemd packaging runs two separate unprivileged accounts (`packaging/systemd/faf.sysusers`):
 
 - **`faf`** (group `faf`, supplementary groups `render`, `video`) — runs `faf-supervisor` and `faf-server`.
-- **`faf-webui`** (group `faf`) — runs `faf-webui`, reads model directories, writes profiles under `/var/lib/faf/profiles` (mode `0660`, dir `2770` setgid), and talks to the supervisor over `/run/faf/control.sock`.
+- **`faf-webui`** (group `faf`) — runs `faf-webui`, reads model directories, writes profiles under `/var/lib/faf/profiles` (mode `0660`, dir `2770` setgid), validates edits with `cfgcheck` (the standalone C++ config-checker binary built from the engine's option table), and talks to the supervisor over `/run/faf/control.sock`.
 - **Interactive / CLI users:** `install.sh` adds the invoking non-root user to group `faf` (re-login or run `newgrp faf`). For manual package installs, run `sudo usermod -aG faf "$USER" && newgrp faf` to run `faf` (CLI/TUI) without `sudo`.
 
 ## 1. Model access
@@ -39,7 +39,7 @@ When you choose a custom path, a systemd drop-in binds that host directory to `/
 
 ### Manually installed packages
 
-Use the bundled `faf-allow` helper to configure ACLs and systemd drop-ins. By default it grants `rX` for `faf` and `rwX` for `faf-webui` on the models directory (plus `ReadWritePaths` on `faf-webui.service` so Web UI model downloads work under `ProtectSystem=strict`), and `rwX` for `faf` on `prompt-cache`. Pass `--read-only` to keep the model library read-only for `faf-webui`. For paths under `/home` or `/root`, it also sets `ProtectHome=read-only`.
+Use the bundled `faf-allow` helper to configure ACLs and systemd drop-ins. By default it grants `rX` for `faf` and `rwX` for `faf-webui` on the models directory (plus `ReadWritePaths` on `faf-webui.service` so Web UI model downloads work under `ProtectSystem=strict`, a systemd sandbox that mounts OS directories read-only except listed writable paths), and `rwX` for `faf` on `prompt-cache`. Pass `--read-only` to keep the model library read-only for `faf-webui`. For paths under `/home` or `/root`, it also sets `ProtectHome=read-only` (a systemd option that hides `/home` and `/root` by default, or exposes them read-only when set to `read-only`).
 
 The default `faf-webui.service` unit includes `ReadWritePaths=/var/lib/faf/profiles -/models`, so `/models` is writable once ACLs are granted. For custom paths without `install.sh`, either bind-mount your directory onto `/models` (`BindPaths="/path/to/models":/models` in drop-ins for both services) or point `--models-dir` at it.
 
@@ -61,11 +61,11 @@ For inference and scanning, grant both services read access without changing own
 sudo setfacl -R -m u:faf:rX,u:faf-webui:rX /path/to/models
 ```
 
-Small per-model sidecar caches (`<weights_basename>.pca_r1024.bin`, ~6 MiB, and `<weights_basename>.mtp_calib_cache.json`) are stored under `<weights_dir>/calibration/` when writable (legacy shared `draft2s_pca_r1024.bin` and `mtp_calib_cache.json` are still checked read-only for compatibility). When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only, and multiple models sharing a single flat directory never collide. If a required Act-PCA cache is missing/stale and neither location is writable, `faf-server` fails fast before loading model weights.
+Small per-model sidecar caches (`<weights_basename>.pca_r1024.bin`, ~6 MiB, and `<weights_basename>.mtp_calib_cache.json`) are stored under `<weights_dir>/calibration/` when writable (legacy shared `draft2s_pca_r1024.bin` and `mtp_calib_cache.json` are still checked read-only for compatibility). When the weights directory is read-only, `faf-server` automatically stores and reloads them in `$CACHE_DIRECTORY` (`/var/cache/faf` via `CacheDirectory=faf`, or `$XDG_CACHE_HOME/faf`) keyed by the weights path hash — so `.faf` directories can stay strictly read-only, and multiple models sharing a single flat directory never collide. If a required Act-PCA (activation principal component analysis basis used by the screened vocabulary heads) cache is missing/stale and neither location is writable, `faf-server` fails fast before loading model weights.
 
 ## 3. Disk `prompt-cache` options
 
-Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`), it is **not** moved into `/var/lib/faf` (which may sit on a small system SSD). All models can share one `prompt-cache-dir`: each state fingerprint gets its own `<backend>-<pack>-<hash>/` subdirectory, and older files from other models (or legacy root `*.pcache` files) are evicted oldest-first only when combined usage hits `prompt-cache-gib` or `prompt-cache-disk-free-gib`. `faf-server.service` uses `ProtectSystem=full`, so standard `chown`/`setfacl` works on `/models` and `/mnt/...` without extra `ReadWritePaths=`. Pick one of:
+Because `prompt-cache` can reach tens of GiB (default `prompt-cache-gib = 128`), it is **not** moved into `/var/lib/faf` (which may sit on a small system SSD). All models can share one `prompt-cache-dir` (disk files use `O_DIRECT`, unbuffered direct I/O that bypasses the Linux page cache so large snapshots do not evict live memory): each state fingerprint gets its own `<backend>-<pack>-<hash>/` subdirectory, and older files from other models (or legacy root `*.pcache` files) are evicted oldest-first only when combined usage hits `prompt-cache-gib` or `prompt-cache-disk-free-gib`. `faf-server.service` uses `ProtectSystem=full` (OS `/usr` and `/etc` read-only, while `/models` and `/mnt/...` stay writable), so standard `chown`/`setfacl` works on `/models` and `/mnt/...` without extra `ReadWritePaths=`. Pick one of:
 
 1. **Same NVMe as models (default `<models_dir>/prompt-cache`):**
    ```bash

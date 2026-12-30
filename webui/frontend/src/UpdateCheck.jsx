@@ -1,7 +1,7 @@
 import CheckCircleOutlineRounded from '@mui/icons-material/CheckCircleOutlineRounded';
-import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import OpenInNewRounded from '@mui/icons-material/OpenInNewRounded';
 import SystemUpdateAltRounded from '@mui/icons-material/SystemUpdateAltRounded';
+import WarningAmberRounded from '@mui/icons-material/WarningAmberRounded';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -17,13 +17,10 @@ import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useEffect, useState } from 'react';
 import { mix, mono } from './theme.jsx';
+import { CopyBlock } from './ui.jsx';
 import { api } from './util.js';
 
 const POLL_MS = 15 * 60 * 1000;
-
-function updateCommand(version) {
-  return `(set -o pipefail && curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/${version}/install.sh | bash -s -- --webui --version ${version})`;
-}
 
 function updateCommandDisplay(version) {
   return `(set -o pipefail &&\n  curl -fsSL https://raw.githubusercontent.com/Cheblan/faf/${version}/install.sh \\\n  | bash -s -- --webui --version ${version})`;
@@ -134,8 +131,8 @@ export function UpdateSetting() {
 export function UpdateChip({ disabled, onInfo }) {
   const [info, setInfo] = useState(null);
   const [open, setOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [recheckError, setRecheckError] = useState('');
 
   useEffect(() => {
     if (disabled) return undefined;
@@ -162,30 +159,24 @@ export function UpdateChip({ disabled, onInfo }) {
 
   if (!info?.enabled) return null;
   const hasUpdate = Boolean(info.update_available && info.latest_version);
-  if (!hasUpdate && !info.checked_at) return null;
+  const hasError = Boolean(info.error && !hasUpdate);
+  if (!hasUpdate && !info.checked_at && !hasError) return null;
 
-  const cmd = hasUpdate ? updateCommand(info.latest_version) : '';
   const latestURL = info.latest_version
     ? (info.release_url || `https://github.com/Cheblan/faf/releases/tag/${info.latest_version}`)
     : '';
   const releaseURL = hasUpdate ? latestURL : '';
 
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(cmd);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      setCopied(false);
-    }
-  }
-
   async function recheck() {
     setChecking(true);
+    setRecheckError('');
     try {
       const next = await api('/api/update/check', { method: 'POST', body: {} });
       setInfo(next);
+      onInfo?.(next);
       window.dispatchEvent(new CustomEvent('faf:update-setting-changed'));
+    } catch (e) {
+      setRecheckError(e.message || 'Could not check for updates.');
     } finally {
       setChecking(false);
     }
@@ -238,8 +229,8 @@ export function UpdateChip({ disabled, onInfo }) {
               fontWeight: 500,
               lineHeight: 1,
               letterSpacing: '0.01em',
-              color: c.onSurfaceVariant,
-              ...theme.applyStyles('dark', { color: '#8a8a98' }),
+              color: hasError ? c.warning : c.onSurfaceVariant,
+              ...(!hasError && theme.applyStyles('dark', { color: '#8a8a98' })),
               '& .status': {
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -286,12 +277,12 @@ export function UpdateChip({ disabled, onInfo }) {
           }}
         >
           <span className="status">
-            <CheckCircleOutlineRounded />
-            <span>Up to date</span>
+            {hasError ? <WarningAmberRounded /> : <CheckCircleOutlineRounded />}
+            <span>{hasError ? 'Update check failed' : 'Up to date'}</span>
           </span>
           <span className="sep" aria-hidden="true" />
-          <button type="button" className="check-btn" onClick={() => setOpen(true)}>
-            Check now
+          <button type="button" className="check-btn" onClick={() => { setRecheckError(''); setOpen(true); }}>
+            {hasError ? 'Details' : 'Check now'}
           </button>
         </Box>
       )}
@@ -313,29 +304,7 @@ export function UpdateChip({ disabled, onInfo }) {
                 <Typography variant="body2">
                   Update using the tagged release installer (preserves profiles, models, and config; does not auto-restart running services):
                 </Typography>
-                <Box
-                  component="pre"
-                  sx={{
-                    m: 0,
-                    p: 1.5,
-                    borderRadius: '14px',
-                    bgcolor: 'md.surfaceContainerLowest',
-                    border: '1px solid',
-                    borderColor: 'md.outlineVariant',
-                    fontFamily: mono,
-                    fontSize: 12,
-                    lineHeight: 1.55,
-                    overflowX: 'auto',
-                    whiteSpace: 'pre',
-                  }}
-                >
-                  {updateCommandDisplay(info.latest_version)}
-                </Box>
-                <Box>
-                  <Button size="small" variant="tonal" startIcon={<ContentCopyRounded />} onClick={copy}>
-                    {copied ? 'Copied' : 'Copy command'}
-                  </Button>
-                </Box>
+                <CopyBlock code={updateCommandDisplay(info.latest_version)} />
               </Box>
             )}
             <Link href={releaseURL} target="_blank" rel="noreferrer" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, width: 'fit-content' }}>
@@ -348,7 +317,7 @@ export function UpdateChip({ disabled, onInfo }) {
         </Dialog>
       ) : (
         <Dialog open={open} onClose={() => setOpen(false)} maxWidth="xs" fullWidth>
-          <DialogTitle>Up to date</DialogTitle>
+          <DialogTitle>{hasError ? 'Update check failed' : 'Up to date'}</DialogTitle>
           <DialogContent sx={{ display: 'grid', gap: 1 }}>
             <Typography variant="body2" color="text.secondary">
               Running <Box component="span" sx={{ fontFamily: mono, color: 'text.primary', fontVariantNumeric: 'tabular-nums' }}>{info.current_version}</Box>
@@ -371,9 +340,14 @@ export function UpdateChip({ disabled, onInfo }) {
                 </>
               ) : ''}.
             </Typography>
-            <Typography variant="body2">
-              {info.error ? info.error : "Really no updates, I'm not hiding anything :)"}
-            </Typography>
+            {info.error ? (
+              <Alert severity="warning">{info.error}</Alert>
+            ) : (
+              <Typography variant="body2">
+                Really no updates, I&apos;m not hiding anything :)
+              </Typography>
+            )}
+            {recheckError && <Alert severity="error">{recheckError}</Alert>}
           </DialogContent>
           <DialogActions>
             <Button disabled={checking} onClick={recheck}>Check again</Button>

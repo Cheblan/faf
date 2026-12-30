@@ -149,19 +149,23 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
   if (!active) return null;
 
   const health = data?.health;
-  const slots = health?.slot_states ?? [];
+  const hasHealth = Boolean(health && (health.status === 'ok' || health.slots != null));
+  const slots = hasHealth ? (health.slot_states ?? []) : [];
   const samples = (metrics.metrics ?? []).map((m) => {
     const key = sampleKey(m);
     return { ...m, key, rate: isCounter(m.name, metrics.type ?? {}) };
   });
-  const facts = health && [
-    ['Busy slots', `${health.busy_slots} of ${health.slots}`],
-    ['Queued', count(health.queued)],
-    ['Live tokens', count(health.live_tokens)],
-    ['Context per slot', count(health.context_length)],
+  const engineStatus = data?.engine?.status;
+  const noService = Boolean(data && ['missing', 'unavailable'].includes(engineStatus));
+  const showEmptyState = !hasHealth && !offline && Boolean(data) && (noService || (engineStatus === 'stopped' && !samples.length));
+  const facts = hasHealth && [
+    ['Busy slots', health.busy_slots != null && health.slots != null ? `${health.busy_slots} of ${health.slots}` : '—'],
+    ['Queued', health.queued != null ? count(health.queued) : '—'],
+    ['Live tokens', health.live_tokens != null ? count(health.live_tokens) : '—'],
+    ['Context per slot', health.context_length != null ? count(health.context_length) : '—'],
     ['Idle for', health.busy || health.idle_seconds == null ? '—' : duration(health.idle_seconds)],
     ['Vision', health.vision?.enabled ? 'On' : 'Off'],
-    ['Backend', health.backend],
+    ['Backend', health.backend || '—'],
   ];
 
   return (
@@ -173,13 +177,26 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
       {health?.error && <Alert severity="error">{health.error}</Alert>}
       {health?.degraded && <Alert severity="warning">{health.degraded}</Alert>}
 
-      {!health && !offline && ['starting', 'running'].includes(data?.engine.status) && (
+      {!hasHealth && !offline && !data && (
         <Typography role="status" sx={{ px: 0.5, color: 'md.onSurfaceVariant' }}>
-          {data?.engine.status === 'starting' ? 'Waiting for the engine' : 'No live status'}
+          Loading…
+        </Typography>
+      )}
+      {!hasHealth && !offline && ['starting', 'running'].includes(engineStatus) && (
+        <Typography role="status" sx={{ px: 0.5, color: 'md.onSurfaceVariant' }}>
+          {engineStatus === 'starting' ? 'Waiting for the engine' : 'No live status'}
         </Typography>
       )}
 
-      {health && (
+      {showEmptyState && (
+        <Box sx={[cardSurface('neutral'), { p: 3, borderRadius: '20px', textAlign: 'center' }]}>
+          <Typography variant="body1" sx={{ color: 'md.onSurfaceVariant' }}>
+            Engine service is not running — start a model or run Setup to view live metrics
+          </Typography>
+        </Box>
+      )}
+
+      {hasHealth && (
         <>
           <Box
             component="dl"
@@ -221,7 +238,7 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
             </Typography>
             <Box component="ul" sx={segmented}>
               {slots.map((slot, i) => {
-                const fraction = health.context_length ? slot.live_tokens / health.context_length : 0;
+                const fraction = health.context_length > 0 && slot.live_tokens != null ? slot.live_tokens / health.context_length : 0;
                 return (
                   <Box component="li" key={i}>
                     <Box
@@ -244,7 +261,7 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
                         <Meter fraction={fraction} label={`Slot ${i} context used`} />
                       </Box>
                       <Typography sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, textAlign: 'right' }}>
-                        {count(slot.live_tokens)} tokens, {Math.round(fraction * 100)}%
+                        {slot.live_tokens != null ? `${count(slot.live_tokens)} tokens, ${Math.round(fraction * 100)}%` : '—'}
                       </Typography>
                     </Box>
                   </Box>
@@ -255,10 +272,10 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
         </>
       )}
 
-      {/* History outlives the engine, so the charts stay when it is down. */}
-      <Charts state={charts} available={samples.map(({ key, rate }) => ({ key, rate }))} active={!offline} />
+      {/* Keep history charts mounted even when stopped so the 6-hour metric history stays visible. */}
+      {Boolean(data) && !offline && !noService && <Charts state={charts} available={samples.map(({ key, rate }) => ({ key, rate }))} active={!offline} />}
 
-      {metrics.metrics && health && <Metrics samples={samples} help={metrics.help} charts={charts} />}
+      {metrics.metrics && hasHealth && <Metrics samples={samples} help={metrics.help} charts={charts} />}
     </Box>
   );
 }

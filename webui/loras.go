@@ -1,7 +1,7 @@
 // Hugging Face PEFT LoRA discovery, lazy compatibility checks, downloads, and local listing.
 //
 // Design constraints:
-//   - Zero automatic outbound requests on page load or dialog open.
+//   - Zero automatic outbound requests on page load.
 //   - Search costs 1 HF API request (2 when "include derivatives" is enabled), cached 10 min with singleflight.
 //   - Never fan out adapter_config.json fetches across search results; inspect happens lazily on click.
 //   - Respect HF RateLimit / Retry-After headers and fail closed without retry loops on 429.
@@ -9,13 +9,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -38,6 +43,7 @@ const (
 	loraMaxRank         = 256
 	loraRateLowMark     = 20
 	loraMetaFile        = ".faf-lora.json"
+	loraMaxDirNameLen   = 220
 )
 
 var (
@@ -190,6 +196,8 @@ type loraManager struct {
 	inspMemo   map[string]cachedLoraInspect
 	inflight   map[string]*inflightCall
 	rateLimit  hfRateLimit
+	resetAt    time.Time
+	hardUntil  time.Time
 	job        loraDownloadJob
 	cancel     context.CancelFunc
 }
@@ -207,13 +215,14 @@ func (a *app) initLoras() {
 			if lm.hfBase == "" && req.URL.Scheme != "https" {
 				return errors.New("refusing non-HTTPS redirect")
 			}
-			// Never leak HF_TOKEN to third-party CDN/Xet storage hosts.
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			// Never leak HF_TOKEN to third-party CDN/Xet storage hosts or across scheme downgrades.
+			if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
 				req.Header.Del("Authorization")
 			}
 			return nil
 		},
 	}
+	a.sweepOrphanLoraDirs()
 }
 
 func (lm *loraManager) baseURL() string {
@@ -230,8 +239,13 @@ func (lm *loraManager) managedRoot(a *app) string {
 func (lm *loraManager) recordRateLimit(resp *http.Response) hfRateLimit {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
+	now := time.Now()
 	rl := lm.rateLimit
+	hasRLHeader := false
+	gotReset := false
+	rlResetSecs := 0
 	if h := resp.Header.Get("RateLimit"); h != "" {
+		hasRLHeader = true
 		if m := loraRateRemRE.FindStringSubmatch(h); m != nil {
 			if v, err := strconv.Atoi(m[1]); err == nil {
 				rl.Remaining = &v
@@ -239,7 +253,9 @@ func (lm *loraManager) recordRateLimit(resp *http.Response) hfRateLimit {
 		}
 		if m := loraRateSecRE.FindStringSubmatch(h); m != nil {
 			if v, err := strconv.Atoi(m[1]); err == nil {
+				rlResetSecs = v
 				rl.ResetSeconds = &v
+				gotReset = true
 			}
 		}
 	}
@@ -250,17 +266,71 @@ func (lm *loraManager) recordRateLimit(resp *http.Response) hfRateLimit {
 			}
 		}
 	}
+	const maxCooldownSecs = 24 * 3600
+	clampReset := func(secs int) int {
+		if secs < 0 {
+			return 0
+		}
+		if secs > maxCooldownSecs {
+			return maxCooldownSecs
+		}
+		return secs
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		rl.Limited = true
 		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
 			if v, err := strconv.Atoi(ra); err == nil && v >= 0 {
-				rl.ResetSeconds = &v
+				v = clampReset(v)
+				if !gotReset || v > rlResetSecs {
+					rlResetSecs = v
+					rl.ResetSeconds = &v
+				}
+				gotReset = true
+			} else if t, err := http.ParseTime(ra); err == nil {
+				secs := clampReset(int(math.Ceil(t.Sub(now).Seconds())))
+				if !gotReset || secs > rlResetSecs {
+					rlResetSecs = secs
+					rl.ResetSeconds = &secs
+				}
+				gotReset = true
 			}
 		}
-	} else {
+		if !gotReset {
+			v := 60
+			rlResetSecs = v
+			rl.ResetSeconds = &v
+		}
+		rlResetSecs = clampReset(rlResetSecs)
+		rl.ResetSeconds = &rlResetSecs
+		rl.UpdatedAt = now.Unix()
+		reset := now.Add(time.Duration(rlResetSecs) * time.Second)
+		if reset.After(lm.resetAt) {
+			lm.resetAt = reset
+		}
+		if rlResetSecs > 0 {
+			if reset.After(lm.hardUntil) {
+				lm.hardUntil = reset
+			}
+		}
+	} else if hasRLHeader {
 		rl.Limited = rl.Remaining != nil && *rl.Remaining <= loraRateLowMark
+		if !gotReset {
+			if rl.Limited {
+				v := 60
+				rlResetSecs = v
+				rl.ResetSeconds = &v
+				lm.resetAt = now.Add(time.Duration(v) * time.Second)
+			} else {
+				rl.ResetSeconds = nil
+				lm.resetAt = time.Time{}
+			}
+		} else {
+			rlResetSecs = clampReset(rlResetSecs)
+			rl.ResetSeconds = &rlResetSecs
+			lm.resetAt = now.Add(time.Duration(rlResetSecs) * time.Second)
+		}
+		rl.UpdatedAt = now.Unix()
 	}
-	rl.UpdatedAt = time.Now().Unix()
 	lm.rateLimit = rl
 	return rl
 }
@@ -269,18 +339,29 @@ func (lm *loraManager) snapshotRateLimit() hfRateLimit {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 	rl := lm.rateLimit
-	if rl.UpdatedAt > 0 && rl.ResetSeconds != nil {
-		elapsed := int(time.Since(time.Unix(rl.UpdatedAt, 0)).Seconds())
-		left := *rl.ResetSeconds - elapsed
-		if left <= 0 {
+	if !lm.resetAt.IsZero() {
+		rem := time.Until(lm.resetAt)
+		if rem <= 0 {
 			rl.Limited = false
 			rl.Remaining = nil
 			rl.ResetSeconds = nil
 		} else {
+			left := int(math.Ceil(rem.Seconds()))
 			rl.ResetSeconds = &left
 		}
 	}
 	return rl
+}
+
+// hardCooldownLeft returns remaining seconds for an active HTTP 429 cooldown (0 if none).
+func (lm *loraManager) hardCooldownLeft() int {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	rem := time.Until(lm.hardUntil)
+	if rem <= 0 {
+		return 0
+	}
+	return int(math.Ceil(rem.Seconds()))
 }
 
 func (lm *loraManager) newHFRequest(ctx context.Context, rawURL string, timeout time.Duration) (*http.Request, context.CancelFunc, error) {
@@ -292,8 +373,10 @@ func (lm *loraManager) newHFRequest(ctx context.Context, rawURL string, timeout 
 	}
 	req.Header.Set("User-Agent", "faf-webui/1.0")
 	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
-		if u, err := url.Parse(rawURL); err == nil && (strings.EqualFold(u.Host, "huggingface.co") || strings.EqualFold(u.Host, "www.huggingface.co")) {
-			req.Header.Set("Authorization", "Bearer "+tok)
+		if u, err := url.Parse(rawURL); err == nil && strings.EqualFold(u.Scheme, "https") {
+			if h := u.Hostname(); strings.EqualFold(h, "huggingface.co") || strings.EqualFold(h, "www.huggingface.co") {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
 		}
 	}
 	return req, cancel, nil
@@ -311,12 +394,19 @@ func (lm *loraManager) doOnce(key string, fn func() (any, error)) (any, error) {
 	lm.inflight[key] = c
 	lm.mu.Unlock()
 
-	c.val, c.err = fn()
+	panicked := true
+	defer func() {
+		if panicked {
+			c.err = errors.New("request aborted unexpectedly")
+		}
+		lm.mu.Lock()
+		delete(lm.inflight, key)
+		close(c.done)
+		lm.mu.Unlock()
+	}()
 
-	lm.mu.Lock()
-	delete(lm.inflight, key)
-	close(c.done)
-	lm.mu.Unlock()
+	c.val, c.err = fn()
+	panicked = false
 	return c.val, c.err
 }
 
@@ -347,15 +437,67 @@ func cleanLoraSubfolder(sub string) (string, error) {
 	return sub, nil
 }
 
+func shortHex8(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+func disambiguateLoraDir(base, repo, subfolder string) string {
+	suffix := "-" + shortHex8(strings.ToLower(repo)+"\x00"+subfolder)
+	maxBase := loraMaxDirNameLen - len(suffix)
+	if len(base) > maxBase {
+		base = base[:maxBase]
+	}
+	return base + suffix
+}
+
 func loraDirName(repo, subfolder string) string {
 	base := repoDirName(repo)
 	if base == "" {
 		base = strings.ReplaceAll(repo, "/", "__")
 	}
-	if subfolder == "" {
-		return base
+	name := base
+	if subfolder != "" {
+		name = base + "__" + strings.ReplaceAll(subfolder, "/", "__")
 	}
-	return base + "__" + strings.ReplaceAll(subfolder, "/", "__")
+	if len(name) > loraMaxDirNameLen || strings.Contains(subfolder, "__") {
+		return disambiguateLoraDir(name, repo, subfolder)
+	}
+	return name
+}
+
+func loraDirMatches(dir, repo, subfolder string) bool {
+	metaBytes, err := os.ReadFile(filepath.Join(dir, loraMetaFile))
+	if err != nil {
+		return true
+	}
+	var m loraMeta
+	if json.Unmarshal(metaBytes, &m) != nil {
+		return true
+	}
+	if m.Repo == "" && m.Subfolder == "" {
+		return true
+	}
+	return strings.EqualFold(m.Repo, repo) && m.Subfolder == subfolder
+}
+
+func resolveLoraDir(managedRoot, repo, subfolder string) (dirName, destDir string) {
+	dirName = loraDirName(repo, subfolder)
+	destDir = filepath.Join(managedRoot, dirName)
+	if !loraDirMatches(destDir, repo, subfolder) {
+		dirName = disambiguateLoraDir(dirName, repo, subfolder)
+		destDir = filepath.Join(managedRoot, dirName)
+	}
+	return dirName, destDir
+}
+
+func normalizeLoraPath(p string) string {
+	clean := filepath.Clean(p)
+	base := filepath.Base(clean)
+	if base == "adapter_config.json" || base == "adapter_model.safetensors" {
+		return filepath.Dir(clean)
+	}
+	return clean
 }
 
 // resolveHFRepoInput accepts either "owner/repo" or a full huggingface.co URL.
@@ -429,21 +571,362 @@ func isRoutedExpertsTarget(raw string) bool {
 	return strings.Contains(s, "experts.")
 }
 
-func checkUniformPattern(raw json.RawMessage, expected float64, name string) (bool, string) {
+// isRegexTargetPattern mirrors serve/lm_head_lora.cpp is_regex_target_pattern().
+func isRegexTargetPattern(s string) bool {
+	return s == "all-linear" || strings.ContainsAny(s, "*?()[]|^$\\+")
+}
+
+// allowedLoraTargetNames mirrors serve/lm_head_lora.cpp kAllowedTargetNames (plus mlp.down_proj).
+var allowedLoraTargetNames = map[string]bool{
+	"lm_head":                         true,
+	"output":                          true,
+	"q_proj":                          true,
+	"k_proj":                          true,
+	"v_proj":                          true,
+	"o_proj":                          true,
+	"index_qk_proj":                   true,
+	"in_proj_qkv":                     true,
+	"in_proj_z":                       true,
+	"in_proj_b":                       true,
+	"in_proj_a":                       true,
+	"out_proj":                        true,
+	"gate_proj":                       true,
+	"up_proj":                         true,
+	"down_proj":                       true,
+	"self_attn.q_proj":                true,
+	"self_attn.k_proj":                true,
+	"self_attn.v_proj":                true,
+	"self_attn.o_proj":                true,
+	"self_attn.in_proj_qkv":           true,
+	"self_attn.in_proj_z":             true,
+	"self_attn.out_proj":              true,
+	"linear_attn.in_proj_qkv":         true,
+	"linear_attn.in_proj_z":           true,
+	"linear_attn.in_proj_b":           true,
+	"linear_attn.in_proj_a":           true,
+	"linear_attn.out_proj":            true,
+	"mlp.shared_expert.gate_proj":     true,
+	"mlp.shared_expert.up_proj":       true,
+	"mlp.shared_expert.down_proj":     true,
+	"wq":                              true,
+	"wk":                              true,
+	"wv":                              true,
+	"wo_gate":                         true,
+	"wo":                              true,
+	"wq_b":                            true,
+	"w1":                              true,
+	"w2":                              true,
+	"shared_experts.w1":               true,
+	"shared_experts.w2":               true,
+	"shared_experts.up_proj":          true,
+	"shared_experts.down_proj":        true,
+	"mlp.shared_experts.w1":           true,
+	"mlp.shared_experts.w2":           true,
+	"mlp.shared_experts.up_proj":      true,
+	"mlp.shared_experts.down_proj":    true,
+	"routed_expert_down_proj":         true,
+	"routed_expert_up_proj":           true,
+	"mlp.routed_expert_down_proj":     true,
+	"mlp.routed_expert_up_proj":       true,
+	"mlp.w1":                          true,
+	"mlp.w2":                          true,
+	"mlp.up_proj":                     true,
+	"mlp.down_proj":                   true,
+	"fc1_latent_proj":                 true,
+	"fc2_latent_proj":                 true,
+	"mlp.fc1_latent_proj":             true,
+	"mlp.fc2_latent_proj":             true,
+	"mixer.q_proj":                    true,
+	"mixer.k_proj":                    true,
+	"mixer.v_proj":                    true,
+	"mixer.o_proj":                    true,
+	"mixer.in_proj_qkv":               true,
+	"mixer.in_proj_z":                 true,
+	"mixer.out_proj":                  true,
+}
+
+// loraLayerSubpaths mirrors serve/lm_head_lora.cpp kLayerSubpaths.
+var loraLayerSubpaths = map[string]bool{
+	"self_attn.q_proj":                true,
+	"self_attn.k_proj":                true,
+	"self_attn.v_proj":                true,
+	"self_attn.o_proj":                true,
+	"self_attn.in_proj_qkv":           true,
+	"self_attn.in_proj_z":             true,
+	"self_attn.out_proj":              true,
+	"self_attn.indexer.index_qk_proj": true,
+	"linear_attn.in_proj_qkv":         true,
+	"linear_attn.in_proj_z":           true,
+	"linear_attn.in_proj_b":           true,
+	"linear_attn.in_proj_a":           true,
+	"linear_attn.out_proj":            true,
+	"mlp.shared_expert.gate_proj":     true,
+	"mlp.shared_expert.up_proj":       true,
+	"mlp.shared_expert.down_proj":     true,
+	"mlp.shared_experts.w1":           true,
+	"mlp.shared_experts.w2":           true,
+	"mlp.shared_experts.up_proj":      true,
+	"mlp.shared_experts.down_proj":    true,
+	"mlp.routed_expert_down_proj":     true,
+	"mlp.routed_expert_up_proj":       true,
+	"mlp.w1":                          true,
+	"mlp.w2":                          true,
+	"mlp.up_proj":                     true,
+	"mlp.down_proj":                   true,
+	"attention.wq":                    true,
+	"attention.wk":                    true,
+	"attention.wv":                    true,
+	"attention.wo_gate":               true,
+	"attention.wo":                    true,
+	"attention.indexer.wq_b":          true,
+	"ffn.ffn.w1":                      true,
+	"ffn.ffn.w2":                      true,
+	"shared_experts.w1":               true,
+	"shared_experts.w2":               true,
+	"routed_expert_down_proj":         true,
+	"routed_expert_up_proj":           true,
+	"mlp.fc1_latent_proj":             true,
+	"mlp.fc2_latent_proj":             true,
+	"mixer.q_proj":                    true,
+	"mixer.k_proj":                    true,
+	"mixer.v_proj":                    true,
+	"mixer.o_proj":                    true,
+	"mixer.in_proj_qkv":               true,
+	"mixer.in_proj_z":                 true,
+	"mixer.out_proj":                  true,
+}
+
+func parseBaseModulePath(base string) bool {
+	if base == "lm_head" || strings.HasSuffix(base, ".lm_head") || base == "output" || strings.HasSuffix(base, ".output") {
+		return true
+	}
+	const tag = "layers."
+	found := -1
+	for pos := 0; ; {
+		idx := strings.Index(base[pos:], tag)
+		if idx < 0 {
+			break
+		}
+		abs := pos + idx
+		if abs == 0 || base[abs-1] == '.' {
+			found = abs
+		}
+		pos = abs + 1
+	}
+	if found < 0 {
+		return false
+	}
+	numStart := found + len(tag)
+	dot := strings.IndexByte(base[numStart:], '.')
+	if dot <= 0 {
+		return false
+	}
+	var li int64
+	for i := numStart; i < numStart+dot; i++ {
+		if base[i] < '0' || base[i] > '9' {
+			return false
+		}
+		d := int64(base[i] - '0')
+		if li > (math.MaxInt64-d)/10 {
+			return false
+		}
+		li = li*10 + d
+	}
+	return loraLayerSubpaths[base[numStart+dot+1:]]
+}
+
+func isAllowedLoraTargetName(name string) bool {
+	if allowedLoraTargetNames[name] || parseBaseModulePath(name) {
+		return true
+	}
+	i := 0
+	for i < len(name) && name[i] >= '0' && name[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(name) && name[i] == '.' && parseBaseModulePath("layers."+name) {
+		return true
+	}
+	return false
+}
+
+func checkUniformPattern(raw json.RawMessage, expected float64, name string, isInt bool) (bool, string) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
 		return true, ""
 	}
-	var m map[string]float64
+	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return false, fmt.Sprintf("invalid %s format", name)
 	}
-	for k, v := range m {
-		if v != expected {
-			return false, fmt.Sprintf("non-uniform %s entry %q (%v != %v) is not supported", name, k, v, expected)
+	for k, vRaw := range m {
+		vt := strings.TrimSpace(string(vRaw))
+		if vt == "" || vt == "null" {
+			return false, fmt.Sprintf("invalid %s entry %q (expected a number, got null)", name, k)
+		}
+		if isInt {
+			var iv int64
+			if err := json.Unmarshal(vRaw, &iv); err != nil {
+				return false, fmt.Sprintf("invalid %s entry %q (expected an integer)", name, k)
+			}
+			if float64(iv) != expected {
+				return false, fmt.Sprintf("non-uniform %s entry %q (%v != %v) is not supported", name, k, iv, expected)
+			}
+		} else {
+			var fv float64
+			if err := json.Unmarshal(vRaw, &fv); err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
+				return false, fmt.Sprintf("invalid %s entry %q (expected a finite number)", name, k)
+			}
+			tol := 1e-6 * math.Max(1.0, math.Abs(expected))
+			if math.Abs(fv-expected) > tol {
+				return false, fmt.Sprintf("non-uniform %s entry %q (%v != %v) is not supported", name, k, fv, expected)
+			}
 		}
 	}
 	return true, ""
+}
+
+func parseHex4(data []byte, pos int) (uint32, bool) {
+	if pos+4 > len(data) {
+		return 0, false
+	}
+	var v uint32
+	for k := 0; k < 4; k++ {
+		c := data[pos+k]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= uint32(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			v |= uint32(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+func validateStrictJSONStrings(data []byte) error {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '"' {
+			continue
+		}
+		i++
+		for i < len(data) {
+			c := data[i]
+			if c == '"' {
+				break
+			}
+			if c != '\\' {
+				i++
+				continue
+			}
+			i++
+			if i >= len(data) {
+				return errors.New("truncated escape sequence")
+			}
+			if data[i] != 'u' {
+				i++
+				continue
+			}
+			cp, ok := parseHex4(data, i+1)
+			if !ok {
+				return errors.New("invalid \\u escape sequence")
+			}
+			i += 5
+			if cp >= 0xD800 && cp <= 0xDBFF {
+				if i+6 > len(data) || data[i] != '\\' || data[i+1] != 'u' {
+					return errors.New("unpaired UTF-16 high surrogate")
+				}
+				lo, ok := parseHex4(data, i+2)
+				if !ok || lo < 0xDC00 || lo > 0xDFFF {
+					return errors.New("unpaired UTF-16 high surrogate")
+				}
+				i += 6
+			} else if cp >= 0xDC00 && cp <= 0xDFFF {
+				return errors.New("unpaired UTF-16 low surrogate")
+			}
+		}
+	}
+	return nil
+}
+
+func validateStrictJSON(data []byte, maxDepth int) error {
+	if !utf8.Valid(data) {
+		return errors.New("invalid UTF-8")
+	}
+	if err := validateStrictJSONStrings(data); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := scanJSONValue(dec, 0, maxDepth); err != nil {
+		return err
+	}
+	if tok, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("unexpected trailing token %v", tok)
+	}
+	return nil
+}
+
+func scanJSONValue(dec *json.Decoder, depth, maxDepth int) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if num, ok := tok.(json.Number); ok {
+		fv, err := strconv.ParseFloat(string(num), 64)
+		if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
+			return fmt.Errorf("JSON number %q is out of float64 range", string(num))
+		}
+		return nil
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	depth++
+	if depth > maxDepth {
+		return fmt.Errorf("JSON nesting depth exceeds %d", maxDepth)
+	}
+	switch d {
+	case '{':
+		seen := make(map[string]bool)
+		for dec.More() {
+			ktok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := ktok.(string)
+			if !ok {
+				return errors.New("expected JSON object key")
+			}
+			if seen[key] {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[key] = true
+			if err := scanJSONValue(dec, depth, maxDepth); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	case '[':
+		for dec.More() {
+			if err := scanJSONValue(dec, depth, maxDepth); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // parseAndCheckAdapterConfig mirrors serve/lm_head_lora.cpp fail-closed rules for preview.
@@ -451,9 +934,15 @@ func parseAndCheckAdapterConfig(data []byte) (loraInspectResult, error) {
 	if len(data) > loraConfigMaxBytes {
 		return loraInspectResult{}, errors.New("adapter_config.json exceeds 4 MiB")
 	}
+	if err := validateStrictJSON(data, 64); err != nil {
+		return loraInspectResult{}, fmt.Errorf("invalid adapter_config.json: %w", err)
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return loraInspectResult{}, fmt.Errorf("invalid adapter_config.json: %w", err)
+	}
+	if raw == nil {
+		return loraInspectResult{}, errors.New("invalid adapter_config.json: expected a JSON object")
 	}
 	var res loraInspectResult
 	res.Compatible = true
@@ -464,7 +953,7 @@ func parseAndCheckAdapterConfig(data []byte) (loraInspectResult, error) {
 
 	getStr := func(k string) (string, bool) {
 		b, ok := raw[k]
-		if !ok || string(b) == "null" {
+		if !ok || strings.TrimSpace(string(b)) == "null" {
 			return "", false
 		}
 		var s string
@@ -473,30 +962,41 @@ func parseAndCheckAdapterConfig(data []byte) (loraInspectResult, error) {
 		}
 		return s, true
 	}
-	getBool := func(k string) bool {
+	getBoolStrict := func(k string) (bool, bool) {
 		b, ok := raw[k]
-		if !ok {
-			return false
+		if !ok || strings.TrimSpace(string(b)) == "null" {
+			// Match serve/lm_head_lora.cpp field(): JSON null is treated as absent (default false).
+			return false, true
 		}
 		var v bool
-		_ = json.Unmarshal(b, &v)
-		return v
+		if err := json.Unmarshal(b, &v); err != nil {
+			reject(fmt.Sprintf("%s must be a boolean", k))
+			return false, false
+		}
+		return v, true
 	}
 
-	if pt, ok := getStr("peft_type"); ok {
-		res.PeftType = pt
-		if pt != "LORA" {
-			reject(fmt.Sprintf("unsupported peft_type %q (only LORA is supported)", pt))
-		}
-	} else {
+	if b, ok := raw["peft_type"]; !ok {
 		reject("missing peft_type")
+	} else if strings.TrimSpace(string(b)) == "null" {
+		reject("peft_type must be \"LORA\" (got null)")
+	} else {
+		var pt string
+		if err := json.Unmarshal(b, &pt); err != nil {
+			reject("peft_type must be a string")
+		} else {
+			res.PeftType = pt
+			if pt != "LORA" {
+				reject(fmt.Sprintf("unsupported peft_type %q (only LORA is supported)", pt))
+			}
+		}
 	}
 	if bm, ok := getStr("base_model_name_or_path"); ok {
 		res.BaseModel = bm
 	}
 	if b, ok := raw["r"]; ok {
 		var r int
-		if err := json.Unmarshal(b, &r); err != nil || r < 1 || r > loraMaxRank {
+		if strings.TrimSpace(string(b)) == "null" || json.Unmarshal(b, &r) != nil || r < 1 || r > loraMaxRank {
 			reject(fmt.Sprintf("rank r must be an integer in [1, %d]", loraMaxRank))
 		} else {
 			res.Rank = r
@@ -506,7 +1006,7 @@ func parseAndCheckAdapterConfig(data []byte) (loraInspectResult, error) {
 	}
 	if b, ok := raw["lora_alpha"]; ok {
 		var alpha float64
-		if err := json.Unmarshal(b, &alpha); err != nil || alpha <= 0 {
+		if strings.TrimSpace(string(b)) == "null" || json.Unmarshal(b, &alpha) != nil || math.IsNaN(alpha) || math.IsInf(alpha, 0) || alpha <= 0 {
 			reject("lora_alpha must be > 0")
 		} else {
 			res.Alpha = alpha
@@ -514,64 +1014,114 @@ func parseAndCheckAdapterConfig(data []byte) (loraInspectResult, error) {
 	} else {
 		reject("missing lora_alpha")
 	}
-	res.UseRSLoRA = getBool("use_rslora")
-	if bias, ok := getStr("bias"); ok {
-		res.Bias = bias
-		if bias != "none" {
-			reject(fmt.Sprintf("unsupported bias %q (must be 'none')", bias))
-		}
-	} else {
-		res.Bias = "none"
+	if rslora, ok := getBoolStrict("use_rslora"); ok {
+		res.UseRSLoRA = rslora
 	}
-	if getBool("fan_in_fan_out") {
+	if res.Rank > 0 && res.Alpha > 0 {
+		divisor := float64(res.Rank)
+		if res.UseRSLoRA {
+			divisor = math.Sqrt(divisor)
+		}
+		scale := float32(res.Alpha / divisor)
+		if math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) || scale <= 0 {
+			reject("LoRA scaling factor (lora_alpha / divisor) must be finite and > 0 in float32")
+		}
+	}
+	if b, ok := raw["bias"]; !ok || strings.TrimSpace(string(b)) == "null" {
+		// Match serve/lm_head_lora.cpp field(): JSON null is treated as absent (default "none").
+		res.Bias = "none"
+	} else {
+		var bias string
+		if err := json.Unmarshal(b, &bias); err != nil {
+			reject("bias must be a string ('none')")
+		} else {
+			res.Bias = bias
+			if bias != "none" {
+				reject(fmt.Sprintf("unsupported bias %q (must be 'none')", bias))
+			}
+		}
+	}
+	if fifo, ok := getBoolStrict("fan_in_fan_out"); ok && fifo {
 		reject("fan_in_fan_out=true is not supported")
 	}
-	if getBool("use_dora") {
+	if dora, ok := getBoolStrict("use_dora"); ok && dora {
 		reject("DoRA (use_dora=true) is not supported")
 	}
 	if b, ok := raw["modules_to_save"]; ok {
 		trimmed := strings.TrimSpace(string(b))
-		if trimmed != "" && trimmed != "null" && trimmed != "[]" && trimmed != "{}" {
-			reject("non-empty modules_to_save is not supported")
+		if trimmed != "" && trimmed != "null" {
+			var mods []json.RawMessage
+			if err := json.Unmarshal(b, &mods); err != nil {
+				reject("modules_to_save must be an array or null")
+			} else if len(mods) > 0 {
+				reject("non-empty modules_to_save is not supported")
+			}
 		}
 	}
 	if b, ok := raw["rank_pattern"]; ok && res.Rank > 0 {
-		if okPat, reason := checkUniformPattern(b, float64(res.Rank), "rank_pattern"); !okPat {
+		if okPat, reason := checkUniformPattern(b, float64(res.Rank), "rank_pattern", true); !okPat {
 			reject(reason)
 		}
 	}
 	if b, ok := raw["alpha_pattern"]; ok && res.Alpha > 0 {
-		if okPat, reason := checkUniformPattern(b, res.Alpha, "alpha_pattern"); !okPat {
+		if okPat, reason := checkUniformPattern(b, res.Alpha, "alpha_pattern", false); !okPat {
 			reject(reason)
 		}
 	}
 	if tmRaw, ok := raw["target_modules"]; ok {
+		trimmed := strings.TrimSpace(string(tmRaw))
 		var s string
-		var arr []string
-		if err := json.Unmarshal(tmRaw, &s); err == nil {
-			if s == "all-linear" {
+		var arrRaw []json.RawMessage
+		if trimmed == "null" {
+			reject("target_modules cannot be null")
+		} else if err := json.Unmarshal(tmRaw, &s); err == nil {
+			if strings.TrimSpace(s) == "" {
+				reject("target_modules is empty")
+			} else if s == "all-linear" {
 				res.TargetKind = "all-linear"
 				res.TargetModules = []string{"all-linear"}
-			} else {
+			} else if isRegexTargetPattern(s) {
 				res.TargetKind = "regex"
 				res.TargetModules = []string{s}
 				if isRoutedExpertsTarget(s) {
 					reject("targets routed MoE experts (mlp.experts), which are not supported")
 				}
+			} else {
+				res.TargetKind = "list"
+				res.TargetModules = []string{s}
+				if isRoutedExpertsTarget(s) {
+					reject(fmt.Sprintf("unsupported target module %q (routed MoE experts)", s))
+				} else if !isAllowedLoraTargetName(s) {
+					reject(fmt.Sprintf("unsupported target module %q", s))
+				}
 			}
-		} else if err := json.Unmarshal(tmRaw, &arr); err == nil {
+		} else if err := json.Unmarshal(tmRaw, &arrRaw); err == nil {
 			res.TargetKind = "list"
-			res.TargetModules = arr
-			if len(arr) == 0 {
+			if len(arrRaw) == 0 {
 				reject("target_modules is empty")
 			}
-			for _, t := range arr {
+			for i, item := range arrRaw {
+				it := strings.TrimSpace(string(item))
+				var t string
+				if it == "null" || json.Unmarshal(item, &t) != nil {
+					reject(fmt.Sprintf("target_modules[%d] must be a string", i))
+					break
+				}
+				if strings.TrimSpace(t) == "" {
+					reject(fmt.Sprintf("target_modules[%d] is empty", i))
+					break
+				}
+				res.TargetModules = append(res.TargetModules, t)
 				if isRoutedExpertsTarget(t) {
 					reject(fmt.Sprintf("unsupported target module %q (routed MoE experts)", t))
 					break
 				}
+				if !isAllowedLoraTargetName(t) {
+					reject(fmt.Sprintf("unsupported target module %q", t))
+					break
+				}
 			}
-		} else if strings.TrimSpace(string(tmRaw)) != "null" {
+		} else {
 			reject("invalid target_modules format")
 		}
 	} else {
@@ -714,11 +1264,67 @@ func (a *app) fetchHFSearchPage(ctx context.Context, q url.Values, source string
 	return out, rl, nil
 }
 
+func hasLoraFiles(dir string) bool {
+	cfgInfo, err := os.Stat(filepath.Join(dir, "adapter_config.json"))
+	if err != nil || cfgInfo.IsDir() {
+		return false
+	}
+	stInfo, err := os.Stat(filepath.Join(dir, "adapter_model.safetensors"))
+	return err == nil && !stInfo.IsDir()
+}
+
+func isOrphanLoraTempName(name string) bool {
+	if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+		return false
+	}
+	if strings.HasPrefix(name, ".tmp-") && len(name) > len(".tmp-") {
+		return true
+	}
+	if strings.HasPrefix(name, ".") {
+		if idx := strings.Index(name[1:], ".old-"); idx >= 0 && idx+len(".old-") < len(name[1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) sweepOrphanLoraDirs() {
+	a.actionMu.Lock()
+	defer a.actionMu.Unlock()
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
+	a.loras.mu.Lock()
+	defer a.loras.mu.Unlock()
+	if a.loras.cancel != nil || a.loras.job.State == "downloading" {
+		return
+	}
+	managed := filepath.Clean(a.loras.managedRoot(a))
+	entries, err := os.ReadDir(managed)
+	if err != nil {
+		return
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if !isOrphanLoraTempName(name) {
+			continue
+		}
+		target := filepath.Join(managed, name)
+		if filepath.Dir(target) != managed {
+			continue
+		}
+		info, err := os.Lstat(target)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		_ = os.RemoveAll(target)
+	}
+}
+
 func (a *app) annotateInstalled(items []loraSearchItem) {
 	managed := a.loras.managedRoot(a)
 	for i := range items {
-		dir := filepath.Join(managed, loraDirName(items[i].ID, items[i].Subfolder))
-		if _, err := os.Stat(filepath.Join(dir, "adapter_config.json")); err == nil {
+		_, dir := resolveLoraDir(managed, items[i].ID, items[i].Subfolder)
+		if hasLoraFiles(dir) {
 			items[i].Installed = true
 			items[i].LocalPath = dir
 		}
@@ -763,6 +1369,9 @@ func (a *app) searchHFLoras(ctx context.Context, base, query, sortBy string, inc
 	}
 	a.loras.mu.Unlock()
 
+	if wait := a.loras.hardCooldownLeft(); wait > 0 {
+		return loraSearchResponse{}, fail(http.StatusTooManyRequests, "Hugging Face API rate limit reached; try again in %ds", wait)
+	}
 	if rl := a.loras.snapshotRateLimit(); rl.Limited {
 		wait := 60
 		if rl.ResetSeconds != nil {
@@ -794,7 +1403,7 @@ func (a *app) searchHFLoras(ctx context.Context, base, query, sortBy string, inc
 			q.Set("sort", sortBy)
 			q.Set("direction", "-1")
 			q.Set("limit", strconv.Itoa(limit))
-			items, rl, err := a.fetchHFSearchPage(ctx, q, "base")
+			items, rl, err := a.fetchHFSearchPage(context.Background(), q, "base")
 			used++
 			lastRL = rl
 			if err != nil {
@@ -813,7 +1422,7 @@ func (a *app) searchHFLoras(ctx context.Context, base, query, sortBy string, inc
 				q.Set("sort", sortBy)
 				q.Set("direction", "-1")
 				q.Set("limit", strconv.Itoa(limit))
-				items, rl, err := a.fetchHFSearchPage(ctx, q, "derivative")
+				items, rl, err := a.fetchHFSearchPage(context.Background(), q, "derivative")
 				used++
 				lastRL = rl
 				if err != nil {
@@ -878,12 +1487,19 @@ func (a *app) fetchLoraConfigBytes(ctx context.Context, repo, rev, subfolder str
 	defer cancel()
 	resp, err := a.loras.client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, a.loras.snapshotRateLimit(), ctx.Err()
+		}
 		return nil, a.loras.snapshotRateLimit(), fail(http.StatusBadGateway, "cannot reach Hugging Face to read adapter_config.json")
 	}
 	defer resp.Body.Close()
 	rl := a.loras.recordRateLimit(resp)
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, rl, fail(http.StatusTooManyRequests, "Hugging Face rate limit reached")
+		wait := 60
+		if rl.ResetSeconds != nil {
+			wait = *rl.ResetSeconds
+		}
+		return nil, rl, fail(http.StatusTooManyRequests, "Hugging Face rate limit reached; try again in %ds", wait)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, rl, fail(http.StatusForbidden, "repository requires authentication (set HF_TOKEN for gated repos)")
@@ -896,6 +1512,9 @@ func (a *app) fetchLoraConfigBytes(ctx context.Context, repo, rev, subfolder str
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, loraConfigMaxBytes+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, rl, ctx.Err()
+		}
 		return nil, rl, fail(http.StatusBadGateway, "failed reading adapter_config.json")
 	}
 	if len(data) > loraConfigMaxBytes {
@@ -928,8 +1547,8 @@ func (a *app) inspectHFLora(ctx context.Context, rawRepo, rawRev, rawSub string)
 		a.loras.mu.Unlock()
 		res.Cached = true
 		res.RateLimit = a.loras.snapshotRateLimit()
-		dir := filepath.Join(a.loras.managedRoot(a), loraDirName(repo, sub))
-		if _, err := os.Stat(filepath.Join(dir, "adapter_config.json")); err == nil {
+		_, dir := resolveLoraDir(a.loras.managedRoot(a), repo, sub)
+		if hasLoraFiles(dir) {
 			res.Installed = true
 			res.LocalPath = dir
 		}
@@ -937,8 +1556,12 @@ func (a *app) inspectHFLora(ctx context.Context, rawRepo, rawRev, rawSub string)
 	}
 	a.loras.mu.Unlock()
 
+	if wait := a.loras.hardCooldownLeft(); wait > 0 {
+		return loraInspectResult{}, fail(http.StatusTooManyRequests, "Hugging Face API rate limit reached; try again in %ds", wait)
+	}
+
 	val, err := a.loras.doOnce(key, func() (any, error) {
-		data, rl, err := a.fetchLoraConfigBytes(ctx, repo, rev, sub)
+		data, rl, err := a.fetchLoraConfigBytes(context.Background(), repo, rev, sub)
 		if err != nil {
 			return nil, err
 		}
@@ -959,12 +1582,30 @@ func (a *app) inspectHFLora(ctx context.Context, rawRepo, rawRev, rawSub string)
 		return loraInspectResult{}, err
 	}
 	res := val.(loraInspectResult)
-	dir := filepath.Join(a.loras.managedRoot(a), loraDirName(repo, sub))
-	if _, err := os.Stat(filepath.Join(dir, "adapter_config.json")); err == nil {
+	_, dir := resolveLoraDir(a.loras.managedRoot(a), repo, sub)
+	if hasLoraFiles(dir) {
 		res.Installed = true
 		res.LocalPath = dir
 	}
 	return res, nil
+}
+
+func (a *app) loraInUseLocked(target string) string {
+	cleanTarget := normalizeLoraPath(target)
+	for _, other := range a.names() {
+		if !a.uses(other) {
+			continue
+		}
+		data, err := a.read(other)
+		if err != nil {
+			continue
+		}
+		eff, _ := a.values(data)
+		if p := strings.TrimSpace(eff["lora"]); p != "" && p != "off" && normalizeLoraPath(p) == cleanTarget {
+			return other
+		}
+	}
+	return ""
 }
 
 func (a *app) startLoraDownload(req loraDownloadRequest) error {
@@ -984,14 +1625,22 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 			return fail(http.StatusBadRequest, "%s", err.Error())
 		}
 	}
-	dirName := loraDirName(repo, sub)
 	managed := a.loras.managedRoot(a)
-	destDir := filepath.Join(managed, dirName)
+
+	a.actionMu.Lock()
+	defer a.actionMu.Unlock()
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
+	dirName, destDir := resolveLoraDir(managed, repo, sub)
+	if other := a.loraInUseLocked(destDir); other != "" {
+		return fail(http.StatusConflict, "%s is currently using this LoRA; stop the engine first", other)
+	}
 
 	a.loras.mu.Lock()
 	if a.loras.job.State == "downloading" {
+		activeRepo := a.loras.job.Repo
 		a.loras.mu.Unlock()
-		return fail(http.StatusConflict, "another LoRA download is already running (%s)", a.loras.job.Repo)
+		return fail(http.StatusConflict, "another LoRA download is already running (%s)", activeRepo)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.loras.cancel = cancel
@@ -1008,7 +1657,7 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 	}
 	a.loras.mu.Unlock()
 
-	go func() {
+	a.actions.Go(func() {
 		defer cancel()
 		err := a.runLoraDownload(ctx, managed, destDir, repo, rev, sub)
 		a.loras.mu.Lock()
@@ -1028,7 +1677,7 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 			a.loras.job.Error = ""
 		}
 		a.loras.mu.Unlock()
-	}()
+	})
 	return nil
 }
 
@@ -1042,6 +1691,9 @@ func (a *app) cancelLoraDownload() {
 }
 
 func (a *app) runLoraDownload(ctx context.Context, managedRoot, destDir, repo, rev, sub string) error {
+	if wait := a.loras.hardCooldownLeft(); wait > 0 {
+		return fail(http.StatusTooManyRequests, "Hugging Face API rate limit reached; try again in %ds", wait)
+	}
 	if err := os.MkdirAll(managedRoot, 0o755); err != nil {
 		return fmt.Errorf("cannot create LoRA directory %s: %w", managedRoot, err)
 	}
@@ -1074,6 +1726,9 @@ func (a *app) runLoraDownload(ctx context.Context, managedRoot, destDir, repo, r
 	a.loras.job.Total = 0
 	a.loras.mu.Unlock()
 
+	if wait := a.loras.hardCooldownLeft(); wait > 0 {
+		return fail(http.StatusTooManyRequests, "Hugging Face API rate limit reached; try again in %ds", wait)
+	}
 	weightsURL := hfResolveURL(a.loras.baseURL(), repo, rev, sub, "adapter_model.safetensors")
 	req, cancel, err := a.loras.newHFRequest(ctx, weightsURL, 30*time.Minute)
 	if err != nil {
@@ -1088,9 +1743,13 @@ func (a *app) runLoraDownload(ctx context.Context, managedRoot, destDir, repo, r
 		return errors.New("failed downloading adapter_model.safetensors")
 	}
 	defer resp.Body.Close()
-	a.loras.recordRateLimit(resp)
+	rl := a.loras.recordRateLimit(resp)
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return errors.New("Hugging Face rate limit reached")
+		wait := 60
+		if rl.ResetSeconds != nil {
+			wait = *rl.ResetSeconds
+		}
+		return fmt.Errorf("Hugging Face rate limit reached; try again in %ds", wait)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return errors.New("repository requires authentication (set HF_TOKEN for gated repos)")
@@ -1155,22 +1814,41 @@ func (a *app) runLoraDownload(ctx context.Context, managedRoot, destDir, repo, r
 	a.loras.job.Phase = "finalizing"
 	a.loras.mu.Unlock()
 
-	metaBytes, _ := json.MarshalIndent(loraMeta{
+	metaBytes, err := json.MarshalIndent(loraMeta{
 		Repo:         repo,
 		Revision:     rev,
 		Subfolder:    sub,
 		DownloadedAt: time.Now().UTC().Format(time.RFC3339),
 	}, "", "  ")
-	_ = os.WriteFile(filepath.Join(tmpDir, loraMetaFile), metaBytes, 0o644)
+	if err != nil {
+		return fmt.Errorf("cannot encode LoRA metadata: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, loraMetaFile), metaBytes, 0o644); err != nil {
+		return fmt.Errorf("cannot write %s: %w", loraMetaFile, err)
+	}
 
 	if err := os.Chmod(tmpDir, 0o755); err != nil {
 		return err
 	}
+	a.actionMu.Lock()
+	a.profileMu.Lock()
+	if other := a.loraInUseLocked(destDir); other != "" {
+		a.profileMu.Unlock()
+		a.actionMu.Unlock()
+		return fail(http.StatusConflict, "%s is currently using this LoRA; stop the engine first", other)
+	}
+	if !loraDirMatches(destDir, repo, sub) {
+		a.profileMu.Unlock()
+		a.actionMu.Unlock()
+		return fail(http.StatusConflict, "existing LoRA directory belongs to a different repository or subfolder")
+	}
 	// Replace any existing managed folder atomically via backup swap.
 	backupDir := ""
 	if _, err := os.Lstat(destDir); err == nil {
-		backupDir = destDir + ".old-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		backupDir = filepath.Join(managedRoot, "."+filepath.Base(destDir)+".old-"+strconv.FormatInt(time.Now().UnixNano(), 36))
 		if err := os.Rename(destDir, backupDir); err != nil {
+			a.profileMu.Unlock()
+			a.actionMu.Unlock()
 			return fmt.Errorf("cannot replace existing LoRA directory: %w", err)
 		}
 	}
@@ -1178,8 +1856,12 @@ func (a *app) runLoraDownload(ctx context.Context, managedRoot, destDir, repo, r
 		if backupDir != "" {
 			_ = os.Rename(backupDir, destDir)
 		}
+		a.profileMu.Unlock()
+		a.actionMu.Unlock()
 		return err
 	}
+	a.profileMu.Unlock()
+	a.actionMu.Unlock()
 	if backupDir != "" {
 		_ = os.RemoveAll(backupDir)
 	}
@@ -1262,7 +1944,7 @@ func (a *app) listLocalLoras(arch, profileName, weightsPath, modelID string) map
 		eff, _ := a.values(data)
 		p := strings.TrimSpace(eff["lora"])
 		if p != "" && p != "off" {
-			clean := filepath.Clean(p)
+			clean := normalizeLoraPath(p)
 			usedBy[clean] = append(usedBy[clean], name)
 		}
 	}
@@ -1275,6 +1957,9 @@ func (a *app) listLocalLoras(arch, profileName, weightsPath, modelID string) map
 			return
 		}
 		seen[clean] = true
+		if !hasLoraFiles(clean) {
+			return
+		}
 		cfgPath := filepath.Join(clean, "adapter_config.json")
 		cfgInfo, err := os.Stat(cfgPath)
 		if err != nil || cfgInfo.IsDir() {
@@ -1370,6 +2055,10 @@ func (a *app) deleteLocalLora(dirName string) error {
 	if dirName == "" || dirName == "." || dirName == ".." || strings.HasPrefix(dirName, ".") || strings.ContainsAny(dirName, `/\`) {
 		return fail(http.StatusBadRequest, "invalid LoRA directory name %q", dirName)
 	}
+	a.actionMu.Lock()
+	defer a.actionMu.Unlock()
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
 	managed := filepath.Clean(a.loras.managedRoot(a))
 	target := filepath.Join(managed, dirName)
 	if filepath.Dir(target) != managed {
@@ -1391,18 +2080,16 @@ func (a *app) deleteLocalLora(dirName string) error {
 	if busy {
 		return fail(http.StatusConflict, "download in progress for %s; cancel it first", dirName)
 	}
-	for _, other := range a.names() {
-		if !a.uses(other) {
-			continue
-		}
-		data, err := a.read(other)
-		if err != nil {
-			continue
-		}
-		eff, _ := a.values(data)
-		if p := strings.TrimSpace(eff["lora"]); p != "" && p != "off" && filepath.Clean(p) == target {
-			return fail(http.StatusConflict, "%s is currently using this LoRA; stop the engine first", other)
-		}
+	if other := a.loraInUseLocked(target); other != "" {
+		return fail(http.StatusConflict, "%s is currently using this LoRA; stop the engine first", other)
 	}
-	return os.RemoveAll(target)
+	if err := os.RemoveAll(target); err != nil {
+		return err
+	}
+	a.loras.mu.Lock()
+	if a.loras.job.State != "downloading" && a.loras.job.Dir == dirName {
+		a.loras.job = loraDownloadJob{}
+	}
+	a.loras.mu.Unlock()
+	return nil
 }

@@ -169,16 +169,31 @@ func parseHelp(text string) ([]option, map[string]string) {
 	return options, aliases
 }
 
-// Low-level MTP calibration and cost-gating knobs live in "Other" to keep the main MTP panel concise.
-var advancedMtpOptions = map[string]bool{
-	"mtp-margin":                true,
-	"mtp-escalating-margin":     true,
-	"mtp-margin-slope":          true,
+// Low-level MTP calibration and cost-gating knobs live in a dedicated group to keep the main MTP panel concise
+// without dumping them into a catch-all "Other" group.
+const mtpCalibGroupTitle = "MTP Calibration & Cost Gating"
+
+var mtpCalibrationOptions = map[string]bool{
+	"mtp-margin":            true,
+	"mtp-escalating-margin": true,
+	"mtp-margin-slope":      true,
+	"mtp-lut-mode":          true,
 	"mtp-calib":             true,
 	"mtp-calib-cache":       true,
 	"mtp-calib-cache-file":  true,
+	"mtp-verify-latencies":  true,
+	"mtp-alpha":             true,
+	"mtp-beta":              true,
+	"mtp-bias":              true,
 	"mtp-lut-step-penalty":  true,
 	"mtp-ema-decay":         true,
+}
+
+var optionGroupOverrides = map[string]string{
+	"lora":            "Model Files & Binary Formats",
+	"lora-scale":      "Model Files & Binary Formats",
+	"prefix-index":    "Persistent Multi-Tier Prompt Cache",
+	"mtp-speculative": "Multi-Token Prediction (MTP) Speculative Drafting",
 }
 
 // groupOptions groups by the "### 2.x Title" tables of docs/CONFIGURATION.md; unlisted keys go to "Other".
@@ -200,7 +215,10 @@ func groupOptions(options []option, aliases map[string]string, doc string) []gro
 			first := strings.Split(line, "|")[1]
 			for _, m := range backtickRE.FindAllStringSubmatch(first, -1) {
 				key := canonical(m[1], aliases)
-				if advancedMtpOptions[key] {
+				if mtpCalibrationOptions[key] {
+					continue
+				}
+				if _, overridden := optionGroupOverrides[key]; overridden {
 					continue
 				}
 				if o, ok := byName[key]; ok && !used[key] {
@@ -211,14 +229,39 @@ func groupOptions(options []option, aliases map[string]string, doc string) []gro
 			}
 		}
 	}
-	if o, ok := byName["mtp-speculative"]; ok && !used["mtp-speculative"] {
+	placeInGroup := func(title, key string) {
+		o, ok := byName[key]
+		if !ok || used[key] {
+			return
+		}
+		used[key] = true
+		for i := range groups {
+			if groups[i].Title == title {
+				groups[i].Options = append(groups[i].Options, o)
+				return
+			}
+		}
+		groups = append(groups, group{Title: title, Options: []option{o}})
+	}
+	for _, key := range []string{"lora", "lora-scale", "prefix-index", "mtp-speculative"} {
+		placeInGroup(optionGroupOverrides[key], key)
+	}
+	mtpCalib := group{Title: mtpCalibGroupTitle}
+	for _, o := range options {
+		if mtpCalibrationOptions[o.Name] && !used[o.Name] {
+			used[o.Name] = true
+			mtpCalib.Options = append(mtpCalib.Options, o)
+		}
+	}
+	if len(mtpCalib.Options) > 0 {
+		insertAt := len(groups)
 		for i := range groups {
 			if strings.Contains(groups[i].Title, "Multi-Token Prediction") {
-				groups[i].Options = append(groups[i].Options, o)
-				used["mtp-speculative"] = true
+				insertAt = i + 1
 				break
 			}
 		}
+		groups = slices.Insert(groups, insertAt, mtpCalib)
 	}
 	other := group{Title: "Other"}
 	for _, o := range options {

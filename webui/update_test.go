@@ -101,4 +101,19 @@ func TestUpdateCheckStrictlyOptInAndETagCached(t *testing.T) {
 	if !res3.UpdateAvailable || res3.LatestVersion != "2.4.1" || res3.Error != "" || calls.Load() != 2 {
 		t.Fatalf("expected 304 ETag hit: %+v (calls=%d)", res3, calls.Load())
 	}
+
+	// 5. Failed check must not advance checked_at.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer failSrv.Close()
+	a2, err := newApp(t.TempDir(), checker, "", "", "", t.TempDir(), newPodman("unused", "faf"))
+	must(t, err)
+	a2.updates.apiURL = failSrv.URL
+	_, err = a2.saveWebuiConfig(nil, nil, nil, nil, nil, &on)
+	must(t, err)
+	resFail := a2.updateStatus(context.Background(), true)
+	if resFail.Error == "" || resFail.CheckedAt != "" {
+		t.Fatalf("expected error with empty checked_at on 429, got %+v", resFail)
+	}
 }

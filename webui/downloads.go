@@ -12,10 +12,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -50,7 +53,9 @@ type modelBundle struct {
 	Available *int64      `json:"available_bytes"`
 	Blocked   string      `json:"blocked"`
 	Custom    bool        `json:"custom,omitempty"`
+	pinnedRef string      // explicit git revision parsed from a URL/request
 	badFile   string      // existing file that failed verification/compat check
+	badInfo   fs.FileInfo // identity/mtime/size of badFile when it failed
 }
 
 type downloadJob struct {
@@ -68,6 +73,7 @@ type downloadJob struct {
 type downloadRequest struct {
 	ID         string `json:"id"`
 	Repo       string `json:"repo"`
+	Revision   string `json:"revision,omitempty"`
 	Weights    string `json:"weights"`
 	URL        string `json:"url"`
 	VerifyOnly bool   `json:"verify_only"`
@@ -165,6 +171,10 @@ func (a *app) initDownloads() error {
 		if d.hfDownloadBase == "" && req.URL.Scheme != "https" {
 			return errors.New("invalid download redirect")
 		}
+		// Never leak HF_TOKEN to third-party CDN/Xet storage hosts or across scheme downgrades.
+		if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
+			req.Header.Del("Authorization")
+		}
 		return nil
 	}
 	return nil
@@ -177,25 +187,42 @@ func validModelFilename(name string) bool { return models.ValidFilename(name) }
 func parseHFURL(raw string) (repo, ref, file string, err error) { return models.ParseHFURL(raw) }
 
 func (d *downloadManager) resolveRepo(ctx context.Context, repo string) (hfRepoInfo, error) {
+	return d.resolveRepoRef(ctx, repo, "")
+}
+
+func (d *downloadManager) resolveRepoRef(ctx context.Context, repo, ref string) (hfRepoInfo, error) {
 	if !validHFRepo(repo) {
 		return hfRepoInfo{}, fmt.Errorf("invalid Hugging Face repo %q", repo)
+	}
+	cacheKey := repo
+	if ref != "" {
+		cacheKey = repo + "@" + ref
 	}
 	d.mu.Lock()
 	if d.repoCache == nil {
 		d.repoCache = make(map[string]cachedRepo)
 	}
-	if cached, ok := d.repoCache[repo]; ok && time.Since(cached.fetchedAt) < 60*time.Second {
+	if cached, ok := d.repoCache[cacheKey]; ok && time.Since(cached.fetchedAt) < 60*time.Second {
 		d.mu.Unlock()
 		return cached.info, nil
 	}
 	d.mu.Unlock()
 
-	apiURL := d.apiBase() + "/api/models/" + repo + "?blobs=true"
+	apiURL := d.apiBase() + "/api/models/" + repo
+	if ref != "" {
+		apiURL += "/revision/" + url.PathEscape(ref)
+	}
+	apiURL += "?blobs=true"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return hfRepoInfo{}, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
+		if h := req.URL.Hostname(); strings.EqualFold(req.URL.Scheme, "https") && (strings.EqualFold(h, "huggingface.co") || strings.EqualFold(h, "www.huggingface.co")) {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
 	client := d.client
 	client.Timeout = 20 * time.Second
 	resp, err := client.Do(req)
@@ -203,7 +230,26 @@ func (d *downloadManager) resolveRepo(ctx context.Context, repo string) (hfRepoI
 		return hfRepoInfo{}, errors.New("cannot reach Hugging Face API, check network and TLS certificates")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return hfRepoInfo{}, fmt.Errorf("Hugging Face API returned HTTP %d for %s (check access or set HF_TOKEN for private/gated repos)", resp.StatusCode, repo)
+	case http.StatusNotFound:
+		return hfRepoInfo{}, fmt.Errorf("Hugging Face repo %s not found (check the owner/repo name, revision, or set HF_TOKEN if private)", repo)
+	case http.StatusTooManyRequests:
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, perr := strconv.Atoi(ra); perr == nil && secs >= 0 {
+				return hfRepoInfo{}, fmt.Errorf("Hugging Face API rate limit reached for %s; try again in %ds", repo, secs)
+			} else if t, perr := http.ParseTime(ra); perr == nil {
+				secs := int(math.Ceil(time.Until(t).Seconds()))
+				if secs < 0 {
+					secs = 0
+				}
+				return hfRepoInfo{}, fmt.Errorf("Hugging Face API rate limit reached for %s; try again in %ds", repo, secs)
+			}
+		}
+		return hfRepoInfo{}, fmt.Errorf("Hugging Face API rate limit reached for %s; try again later", repo)
+	default:
 		return hfRepoInfo{}, fmt.Errorf("Hugging Face API returned HTTP %d for %s", resp.StatusCode, repo)
 	}
 	var info hfRepoInfo
@@ -211,10 +257,14 @@ func (d *downloadManager) resolveRepo(ctx context.Context, repo string) (hfRepoI
 		return hfRepoInfo{}, errors.New("invalid response from Hugging Face API")
 	}
 	if info.SHA == "" {
-		info.SHA = "main"
+		if ref != "" {
+			info.SHA = ref
+		} else {
+			info.SHA = "main"
+		}
 	}
 	d.mu.Lock()
-	d.repoCache[repo] = cachedRepo{info: info, fetchedAt: time.Now()}
+	d.repoCache[cacheKey] = cachedRepo{info: info, fetchedAt: time.Now()}
 	d.mu.Unlock()
 	return info, nil
 }
@@ -224,7 +274,11 @@ func applyRepoFiles(m *modelBundle, info hfRepoInfo, wantedNames []string) error
 	for _, s := range info.Siblings {
 		byName[s.RFilename] = s
 	}
-	m.Revision = info.SHA
+	if m.pinnedRef != "" {
+		m.Revision = m.pinnedRef
+	} else {
+		m.Revision = info.SHA
+	}
 	m.Size = 0
 	files := make([]modelFile, 0, len(wantedNames))
 	for _, name := range wantedNames {
@@ -244,12 +298,14 @@ func applyRepoFiles(m *modelBundle, info hfRepoInfo, wantedNames []string) error
 }
 
 func (a *app) inspectHFSource(ctx context.Context, repo, rawURL, wantedWeights string) (map[string]any, error) {
+	ref := ""
 	if rawURL != "" {
-		r, _, f, err := parseHFURL(rawURL)
+		r, parsedRef, f, err := parseHFURL(rawURL)
 		if err != nil {
 			return nil, fail(http.StatusBadRequest, "%s", err.Error())
 		}
 		repo = r
+		ref = parsedRef
 		if f != "" {
 			wantedWeights = f
 		}
@@ -257,7 +313,14 @@ func (a *app) inspectHFSource(ctx context.Context, repo, rawURL, wantedWeights s
 	if !validHFRepo(repo) {
 		return nil, fail(http.StatusBadRequest, "expected owner/repo or a Hugging Face URL")
 	}
-	info, err := a.downloads.resolveRepo(ctx, repo)
+	if ref != "" {
+		cleaned, err := cleanLoraRef(ref)
+		if err != nil {
+			return nil, fail(http.StatusBadRequest, "%s", err.Error())
+		}
+		ref = cleaned
+	}
+	info, err := a.downloads.resolveRepoRef(ctx, repo, ref)
 	if err != nil {
 		return nil, fail(http.StatusBadGateway, "%s", err.Error())
 	}
@@ -296,10 +359,14 @@ func (a *app) inspectHFSource(ctx context.Context, repo, rawURL, wantedWeights s
 	if selected == "" {
 		selected = weights[0]["name"].(string)
 	}
+	rev := info.SHA
+	if ref != "" {
+		rev = ref
+	}
 	return map[string]any{
 		"repo":       repo,
-		"revision":   info.SHA,
-		"dir":        repoDirName(repo),
+		"revision":   rev,
+		"dir":        a.downloads.dirForRepo(repo),
 		"weights":    weights,
 		"selected":   selected,
 		"companions": companions,
@@ -307,6 +374,42 @@ func (a *app) inspectHFSource(ctx context.Context, repo, rawURL, wantedWeights s
 }
 
 func repoDirName(repo string) string { return models.RepoDirName(repo) }
+
+func (d *downloadManager) dirForRepoLocked(repo string) string {
+	dirName := ""
+	for _, e := range d.models {
+		if !e.Custom && strings.EqualFold(e.Repo, repo) && models.ValidDirName(e.Dir) {
+			return e.Dir
+		}
+		if e.Custom && strings.EqualFold(e.Repo, repo) && models.ValidDirName(e.Dir) {
+			dirName = e.Dir
+			break
+		}
+	}
+	if dirName == "" {
+		dirName = models.DirForRepo(repo)
+	}
+	if !models.ValidDirName(dirName) {
+		return ""
+	}
+	for _, e := range d.models {
+		if e.Dir == dirName && !strings.EqualFold(e.Repo, repo) {
+			suffix := "-" + shortHex8(strings.ToLower(repo))
+			base := dirName
+			if len(base) > loraMaxDirNameLen-len(suffix) {
+				base = base[:loraMaxDirNameLen-len(suffix)]
+			}
+			return base + suffix
+		}
+	}
+	return dirName
+}
+
+func (d *downloadManager) dirForRepo(repo string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dirForRepoLocked(repo)
+}
 
 func (a *app) catalogWeights(id string) string {
 	path := filepath.Join(a.dir, id+".conf")
@@ -337,9 +440,26 @@ func (a *app) downloadStatus() map[string]any {
 	for i := range models {
 		m := &models[i]
 		m.Files = slices.Clone(m.Files)
+		// Clear stale verification block if the offending file was removed or replaced.
+		if err == nil && m.badFile != "" {
+			badFile, badInfo := m.badFile, m.badInfo
+			fi, serr := base.Lstat(filepath.Join(m.Dir, badFile))
+			if errors.Is(serr, fs.ErrNotExist) || (serr == nil && badInfo != nil && (!os.SameFile(fi, badInfo) || !fi.ModTime().Equal(badInfo.ModTime()) || fi.Size() != badInfo.Size())) {
+				m.Blocked, m.badFile, m.badInfo = "", "", nil
+				d.mu.Lock()
+				if i < len(d.models) && d.models[i].ID == m.ID && d.models[i].badFile == badFile && d.models[i].badInfo == badInfo {
+					d.models[i].Blocked, d.models[i].badFile, d.models[i].badInfo = "", "", nil
+				}
+				d.mu.Unlock()
+			}
+		}
 		// Best-effort cached HF metadata refresh (never blocks status polling on offline hosts).
+		cacheKey := m.Repo
+		if m.pinnedRef != "" {
+			cacheKey = m.Repo + "@" + m.pinnedRef
+		}
 		d.mu.Lock()
-		cached, ok := d.repoCache[m.Repo]
+		cached, ok := d.repoCache[cacheKey]
 		d.mu.Unlock()
 		if ok && m.Size == 0 {
 			names := make([]string, len(m.Files))
@@ -365,8 +485,8 @@ func (a *app) downloadStatus() map[string]any {
 
 func (a *app) changeDownload(req downloadRequest, stop bool) error {
 	d := &a.downloads
-	d.mu.Lock()
 	if stop {
+		d.mu.Lock()
 		if d.cancel == nil || (req.ID != "" && d.job.ID != req.ID) {
 			d.mu.Unlock()
 			return fail(409, "no matching download in progress")
@@ -375,45 +495,65 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		d.mu.Unlock()
 		return nil
 	}
+	a.actionMu.Lock()
+	a.profileMu.Lock()
+	d.mu.Lock()
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			d.mu.Unlock()
+			a.profileMu.Unlock()
+			a.actionMu.Unlock()
+		}
+	}
+	defer unlock()
 	if d.cancel != nil {
-		d.mu.Unlock()
 		return fail(409, "another download is in progress")
 	}
 
 	var m modelBundle
 	catalogIdx := -1
 	if req.URL != "" || req.Repo != "" {
-		repo, weights := req.Repo, req.Weights
+		repo, ref, weights := req.Repo, strings.TrimSpace(req.Revision), req.Weights
 		if req.URL != "" {
-			r, _, f, err := parseHFURL(req.URL)
+			r, parsedRef, f, err := parseHFURL(req.URL)
 			if err != nil {
-				d.mu.Unlock()
 				return fail(400, "%s", err.Error())
 			}
 			repo = r
+			if parsedRef != "" {
+				ref = parsedRef
+			}
 			if f != "" {
 				weights = f
 			}
 		}
+		if ref != "" {
+			cleaned, err := cleanLoraRef(ref)
+			if err != nil {
+				return fail(400, "%s", err.Error())
+			}
+			ref = cleaned
+		}
 		if !validHFRepo(repo) {
-			d.mu.Unlock()
 			return fail(400, "invalid Hugging Face repository")
 		}
 		if weights != "" && (!validModelFilename(weights) || !strings.HasSuffix(weights, ".faf") || weights == "vision.faf") {
-			d.mu.Unlock()
 			return fail(400, "invalid weights filename")
 		}
-		dirName := repoDirName(repo)
+		dirName := d.dirForRepoLocked(repo)
 		if dirName == "" {
-			d.mu.Unlock()
 			return fail(400, "invalid repository directory name")
 		}
 		m = modelBundle{
-			ID:     "hf:" + repo + ":" + weights,
-			Name:   repo,
-			Repo:   repo,
-			Dir:    dirName,
-			Custom: true,
+			ID:        "hf:" + repo + ":" + weights,
+			Name:      repo,
+			Repo:      repo,
+			Revision:  ref,
+			pinnedRef: ref,
+			Dir:       dirName,
+			Custom:    true,
 		}
 		if weights != "" {
 			m.Name = repo + " · " + weights
@@ -424,11 +564,13 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		if catalogIdx < 0 {
 			d.models = append(d.models, m)
 			catalogIdx = len(d.models) - 1
+		} else {
+			d.models[catalogIdx].Revision = m.Revision
+			d.models[catalogIdx].pinnedRef = m.pinnedRef
 		}
 	} else {
 		catalogIdx = slices.IndexFunc(d.models, func(e modelBundle) bool { return e.ID == req.ID })
 		if catalogIdx < 0 {
-			d.mu.Unlock()
 			return fail(400, "unknown model")
 		}
 		m = d.models[catalogIdx]
@@ -438,7 +580,7 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	d.cancel = cancel
 	d.job = downloadJob{ID: m.ID, State: "downloading", VerifyOnly: req.VerifyOnly, Phase: "resolving", Total: m.Size}
-	d.mu.Unlock()
+	unlock()
 
 	a.actions.Go(func() {
 		defer cancel()
@@ -456,13 +598,18 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		switch {
 		case err == nil:
 			d.job.State = "complete"
-			d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile = "", ""
+			d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile, d.models[catalogIdx].badInfo = "", "", nil
 		case ctx.Err() != nil:
 			d.job.State = "cancelled"
 		default:
 			d.job.State, d.job.Error = "failed", err.Error()
 			if errors.Is(err, errExistingChecksum) || errors.Is(err, errIncompatibleFaf) {
-				d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile = err.Error(), d.job.File
+				p := filepath.Join(a.defaultScanDirs()[0], m.Dir, d.job.File)
+				if fi, serr := os.Lstat(p); serr == nil {
+					d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile, d.models[catalogIdx].badInfo = err.Error(), d.job.File, fi
+				} else {
+					d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile, d.models[catalogIdx].badInfo = "", "", nil
+				}
 			}
 		}
 	})
@@ -471,7 +618,7 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 
 func (d *downloadManager) runJob(ctx context.Context, root string, m *modelBundle, verifyOnly bool) error {
 	if !verifyOnly {
-		info, err := d.resolveRepo(ctx, m.Repo)
+		info, err := d.resolveRepoRef(ctx, m.Repo, m.pinnedRef)
 		if err != nil {
 			return err
 		}
@@ -541,11 +688,16 @@ func (a *app) checksumIssue(files []pathCheckRequest) *pathCheckResult {
 	d := &a.downloads
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for _, model := range d.models {
+	for i := range d.models {
+		model := &d.models[i]
 		if model.badFile == "" {
 			continue
 		}
 		p := filepath.Join(a.defaultScanDirs()[0], model.Dir, model.badFile)
+		if fi, serr := os.Lstat(p); errors.Is(serr, fs.ErrNotExist) || (serr == nil && model.badInfo != nil && (!os.SameFile(fi, model.badInfo) || !fi.ModTime().Equal(model.badInfo.ModTime()) || fi.Size() != model.badInfo.Size())) {
+			model.Blocked, model.badFile, model.badInfo = "", "", nil
+			continue
+		}
 		for _, file := range files {
 			if filepath.Clean(file.Path) == p {
 				return &pathCheckResult{Key: file.Key, Path: p, Mode: file.Mode,
@@ -682,13 +834,13 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 		return err
 	}
 	defer dir.Close()
-	prefix := d.downloadBase() + "/" + m.Repo + "/resolve/" + m.Revision + "/"
+	prefix := d.downloadBase() + "/" + m.Repo + "/resolve/" + url.PathEscape(m.Revision) + "/"
 	for i := range m.Files {
 		f := &m.Files[i]
 		d.mu.Lock()
 		d.job.File, d.job.Phase = f.Name, "checking"
 		d.mu.Unlock()
-		formatSummary, err := d.fetchFile(ctx, dir, prefix+f.Name, m.Revision, f, verifyOnly)
+		formatSummary, err := d.fetchFile(ctx, dir, prefix+url.PathEscape(f.Name), m.Revision, f, verifyOnly)
 		if err != nil {
 			return fmt.Errorf("%s: %w", f.Name, err)
 		}
@@ -706,6 +858,7 @@ func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadU
 		VerifyOnly: verifyOnly,
 		Retry:      true,
 		Streams:    models.ResolveStreams(0),
+		Bearer:     os.Getenv("HF_TOKEN"),
 		OnPhase: func(phase string) {
 			d.mu.Lock()
 			d.job.Phase = phase

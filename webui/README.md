@@ -16,12 +16,16 @@ dialog starts the transfer. The percentage on **Models** stays visible while you
 You can close the browser. **Cancel download** keeps partial files for **Resume**, even across
 Web UI restarts.
 
-To browse the [FAF collection](https://huggingface.co/collections/Cheblan/faf-quantizations),
-open **Hugging Face collections** and choose **Load collection**. You can paste another public
-collection link from `huggingface.co` or `hf.co`. Only this action contacts the Hub to list models.
-The browser sends no credentials. Each model links to its repository. **Select** opens the
-download preview only for exact matches in the bundled catalog. Other repositories may require
-different files or engine support. You can still use the catalog if the collection is unavailable.
+The download dialog has three tabs: **Presets** (the bundled catalog), **HF Collections**, and
+**Direct repo**. To browse the [FAF collection](https://huggingface.co/collections/Cheblan/faf-quantizations),
+open **HF Collections** and choose **Load collection** (you can also paste and save another public
+collection link from `huggingface.co` or `hf.co`). Loading a collection fetches the list directly from
+the Hub with no credentials. Each model links to its repository: **Select** opens catalog matches in
+**Presets**, while **Inspect** queries the backend for available `.faf` packs so you can pick a
+**Weights pack** and choose **Download pack**. To fetch a repository or file URL directly, open
+**Direct repo**, enter `owner/repo` or a Hugging Face URL, choose **Inspect files**, and then
+**Download pack**. Other repositories may require different files or engine support, and **Presets**
+remains usable if a collection is unavailable.
 
 Use **Verify files** to check a complete local bundle without network requests or file changes.
 The server remembers successful checks until it restarts or detects a change in file identity,
@@ -51,10 +55,19 @@ Deleting a profile in **Models** lets you remove **Profile only**, **Weights onl
 panel. Deletions are strictly confined to `--models-dir` and refuse active downloads, symlinks,
 `prompt-cache`, and weights used by a running profile.
 
-At startup the Web UI checks the saved `qwen4-35b-a3b` profile, then the seed if the profile
-is absent. In the stock Qwen4 folder, `weights.faf` selects Classic (2.3.0) and
-`weights_near_native.faf` selects Near-Native (Q8). The default is Speedy (`weights_speedy.faf`).
-Use a v6-compatible engine for the two newer packs. Restart the Web UI after changing paths.
+At startup the Web UI checks the saved `thinkingcap-qwen4-35b-a3b` profile, then the seed if the profile
+is absent. In the bundled catalog, the default Qwen4 pack is Speedy (`weights_speedy.faf`), with
+`weights_near_native.faf` (Near-Native, Q8) listed under `alternatives`. Users who need Classic (2.3.0,
+`weights.faf`) can use the **Direct repo** tab or download it manually. Use a v6-compatible engine for
+Speedy and Near-Native. Restart the Web UI after changing paths.
+
+## LoRA browser
+
+In **Settings → Quick Settings → Model & Adapter**, click **Browse** next to **LoRA adapter** (`lora`) to inspect local PEFT adapters or search Hugging Face for compatible adapters.
+
+- Downloads and deletions are strictly confined to `<models-dir>/loras/` (using the `--models-dir` passed to `faf-webui`).
+- Additional folders added under **Settings → Scan folders** (`scan_dirs`) are scanned **read-only** for existing adapters.
+- Changing `lora` or `lora-scale` applies on the next engine restart; see [Configuration §7](../docs/CONFIGURATION.md#7-peft-lora---lora----lora-scale-deprecated-aliases---lm-head-lora----lm-head-lora-scale).
 
 The destination is the server's `--models-dir` (default `/models`). **Settings → Scan folders**
 controls discovery only. New profiles use this directory for their stock model and cache paths.
@@ -88,6 +101,15 @@ Supported engine runtimes (`--runtime`):
 - `podman`: controls the engine container through the Podman API unix socket.
 - `docker`: controls the engine container through the Docker API unix socket.
 - `systemd-user` / `systemd`: controls a bare-metal `faf-server.service` unit via `systemctl` and `journalctl`.
+
+### Launch paths at a glance
+
+| Launch path | Engine (`5300`) default bind | Web UI (`5380`) default bind | Control mechanism | Best for |
+| --- | --- | --- | --- | --- |
+| `webui/up.sh --runtime podman\|docker` | `0.0.0.0:5300` (profile default, `--network host`) | `0.0.0.0:5380` (`--host 0.0.0.0`, `--network host`) | Podman / Docker API socket | Existing container users who want `up.sh` to manage containers |
+| `compose.yaml` (`podman compose up -d`) | `0.0.0.0:5300` (`5300:5300`) | `127.0.0.1:5380` (`127.0.0.1:5380:5380`) | `faf-supervisor` over `/run/faf/control.sock` | Turnkey containers with no container socket exposed to Web UI |
+| Standalone `faf-supervisor` + `faf-webui` | `0.0.0.0:5300` (profile default) | `0.0.0.0:5380` in example (`--host 127.0.0.1` for local/SSH) | `faf-supervisor` over Unix socket | Source builds without Docker or systemd |
+| `systemd-user` (`deploy/*.service`) | `0.0.0.0:5300` (profile default) | `0.0.0.0:5380` (`--host 0.0.0.0`) | `systemctl --user` + `journalctl --user` | Native source builds managed by user systemd |
 
 ## Run with Podman (rootless)
 
@@ -134,6 +156,7 @@ mkdir -p ~/.config/faf/profiles /tmp/faf-run
   --runtime supervisor \
   --socket /tmp/faf-run/control.sock \
   --profiles ~/.config/faf/profiles \
+  --models-dir /models \
   --checker ./webui/bin/cfgcheck \
   --static ./webui/frontend/dist \
   --docs ./docs/CONFIGURATION.md \
@@ -142,12 +165,13 @@ mkdir -p ~/.config/faf/profiles /tmp/faf-run
 ```
 
 Open `http://localhost:5380/` on the host or `http://<server-ip>:5380/` on a trusted LAN.
+Pass `--models-dir` to match your writable model directory (default `/models`; downloads and LoRA management write under it).
 Pass `--host 127.0.0.1` for local access or SSH forwarding only. Pass `--autostart=false`
 to `faf-supervisor` to keep the engine stopped until you start a profile.
 
 ## Run natively with systemd (no containers)
 
-Build the static Go binary, `cfgcheck`, and the frontend once on the inference box:
+Build `faf-webui` (linked against the host libc unless you explicitly pass `CGO_ENABLED=0`), `cfgcheck`, and the frontend once on the inference box (`faf-supervisor` is optional and only needed for standalone/container supervisor setups):
 
 ```sh
 c++ -std=c++20 -O2 -I. webui/cfgcheck.cpp serve/server_config.cpp -o webui/bin/cfgcheck
@@ -155,14 +179,13 @@ c++ -std=c++20 -O2 -I. webui/cfgcheck.cpp serve/server_config.cpp -o webui/bin/c
 (cd webui/frontend && npm ci && npm run build)
 ```
 
-Point your `faf-server.service` unit at `~/.config/faf/profiles/.active.conf`, then install and enable
-`deploy/faf-webui.service` as a user unit (or use `--runtime systemd` for a system-wide unit):
+`deploy/faf-server.service` starts `faf-server` with `--config %h/.config/faf/profiles/.active.conf` (no hardcoded `--weights` override) so Web UI and `faf` profile switching apply cleanly on restart. Install and enable both user units (or use `--runtime systemd` for system-wide units):
 
 ```sh
 mkdir -p ~/.config/systemd/user
-cp deploy/faf-webui.service ~/.config/systemd/user/
+cp deploy/faf-server.service deploy/faf-webui.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now faf-webui.service
+systemctl --user enable --now faf-server.service faf-webui.service
 ```
 
 ## Web UI network

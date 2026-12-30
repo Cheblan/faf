@@ -171,7 +171,8 @@ func (a *app) serveDiag(w http.ResponseWriter, r *http.Request) {
 	case "tar.gz", "tgz":
 		data, err := rep.RenderTarGz()
 		if err != nil {
-			writeError(w, fail(http.StatusInternalServerError, "could not build archive: %v", err))
+			log.Printf("diag archive build failed: %v", err)
+			writeError(w, fail(http.StatusInternalServerError, "could not build diagnostic archive"))
 			return
 		}
 		w.Header().Set("Content-Type", "application/gzip")
@@ -197,7 +198,7 @@ func writeError(w http.ResponseWriter, err error) {
 		return
 	}
 	log.Print(err)
-	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error: " + err.Error()})
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error (check server logs for details)"})
 }
 
 func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -233,7 +234,11 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, a.state(), nil
 	case get && path == "/api/schema":
 		groups, err := a.groups()
-		return http.StatusOK, map[string]any{"groups": groups}, err
+		if err != nil {
+			return 0, nil, err
+		}
+		_, aliases := a.meta()
+		return http.StatusOK, map[string]any{"groups": groups, "aliases": aliases}, nil
 	case get && path == "/api/paths":
 		return http.StatusOK, a.paths(), nil
 	case get && path == "/api/models/disk":
@@ -280,10 +285,12 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		if err := a.startLoraDownload(body); err != nil {
 			return 0, nil, err
 		}
-		return http.StatusAccepted, a.listLocalLoras("", "", "", ""), nil
+		q := r.URL.Query()
+		return http.StatusAccepted, a.listLocalLoras(q.Get("arch"), q.Get("profile"), q.Get("weights"), q.Get("model_id")), nil
 	case r.Method == http.MethodPost && path == "/api/loras/download/cancel":
 		a.cancelLoraDownload()
-		return http.StatusAccepted, a.listLocalLoras("", "", "", ""), nil
+		q := r.URL.Query()
+		return http.StatusAccepted, a.listLocalLoras(q.Get("arch"), q.Get("profile"), q.Get("weights"), q.Get("model_id")), nil
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/api/loras/"):
 		dirName, err := url.PathUnescape(strings.TrimPrefix(path, "/api/loras/"))
 		if err != nil {

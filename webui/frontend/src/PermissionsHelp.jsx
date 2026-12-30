@@ -33,6 +33,15 @@ const modeLabel = (mode) => {
   return 'bare host';
 };
 
+const STATUS_LABELS = {
+  permission_denied: 'permission denied',
+  protect_home: 'blocked by systemd ProtectHome',
+  not_found: 'not found',
+  checksum_mismatch: 'checksum mismatch',
+};
+
+const statusLabel = (status) => STATUS_LABELS[status] || status;
+
 export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, hasAllowHelper, weightsPath, cacheDir, promptCache, issues }) {
   const mode = deployMode || 'bare';
   const eUser = engineUser || (mode === 'systemd' ? 'faf' : 'user');
@@ -41,7 +50,25 @@ export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, has
   const effectiveCacheDir = cacheDir || `${parentDir(weightsDir) || '/models'}/prompt-cache`;
   const cacheOn = promptCache === 'on' || promptCache === 'disk' || promptCache === undefined || promptCache === null;
   const needsProtectHome = issues.some((i) => i.status === 'protect_home');
-  const homePath = homeRoot(weightsPath) || homeRoot(effectiveCacheDir) || '/home/<user>';
+  const weightsHome = homeRoot(weightsPath);
+  const cacheHome = cacheOn ? homeRoot(effectiveCacheDir) : '';
+  const homeRoots = new Set();
+  const sharedHomes = new Set();
+  if (weightsHome) {
+    homeRoots.add(weightsHome);
+    sharedHomes.add(weightsHome);
+  }
+  if (cacheHome) homeRoots.add(cacheHome);
+  for (const i of issues) {
+    if (i.status === 'protect_home' && i.path) {
+      const hr = homeRoot(i.path);
+      if (hr) {
+        homeRoots.add(hr);
+        if (i.key !== 'prompt-cache-dir') sharedHomes.add(hr);
+      }
+    }
+  }
+  const allHomes = homeRoots.size > 0 ? [...homeRoots] : ['/home/<user>'];
   const primary = [];
   const manual = [];
 
@@ -64,10 +91,22 @@ export function buildPermissionSnippets({ deployMode, engineUser, webuiUser, has
         code: `sudo mkdir -p "${effectiveCacheDir}" && sudo chown ${eUser}:${eUser} "${effectiveCacheDir}"`,
       });
     }
-    if (needsProtectHome || homeRoot(weightsPath) || homeRoot(effectiveCacheDir)) {
+    if (needsProtectHome || homeRoot(weightsPath) || (cacheOn && homeRoot(effectiveCacheDir))) {
+      const cacheInHome = cacheOn && Boolean(homeRoot(effectiveCacheDir));
+      const baseCode = `sudo systemctl edit faf-server.service faf-webui.service\n# add:\n[Service]\nProtectHome=read-only`;
+      const rwBlock = cacheInHome
+        ? `\n\nsudo systemctl edit faf-server.service\n# add (only the engine writes prompt cache):\n[Service]\nReadWritePaths="${effectiveCacheDir}"`
+        : '';
+      const aclLines = allHomes
+        .map((hp) =>
+          hp === cacheHome && !sharedHomes.has(hp)
+            ? `sudo setfacl -m u:${eUser}:x "${hp}"`
+            : `sudo setfacl -m u:${eUser}:x,u:${wUser}:x "${hp}"`,
+        )
+        .join('\n');
       targetManual.push({
         label: 'Allow models under /home in both systemd services',
-        code: `sudo systemctl edit faf-server.service faf-webui.service\n# add:\n[Service]\nProtectHome=read-only\n\nsudo setfacl -m u:${eUser}:x,u:${wUser}:x "${homePath}"\nsudo systemctl daemon-reload && sudo systemctl restart faf-server.service faf-webui.service`,
+        code: `${baseCode}${rwBlock}\n\n${aclLines}\nsudo systemctl daemon-reload && sudo systemctl restart faf-server.service faf-webui.service`,
       });
     }
   } else if (mode === 'container') {
@@ -120,7 +159,7 @@ export function PermissionsAlert({ env, weightsPath, cacheDir, promptCache, issu
   const offerRam = Boolean(onSwitchRamCache) && canOfferRamCache(issues, promptCache);
   const summary = issues
     .filter((i) => i.status === 'permission_denied' || i.status === 'protect_home' || (mode === 'container' && i.status === 'not_found'))
-    .map((i) => `${i.key} (${i.status})`)
+    .map((i) => `${i.key} (${statusLabel(i.status)})`)
     .join(', ');
   return (
     <Alert

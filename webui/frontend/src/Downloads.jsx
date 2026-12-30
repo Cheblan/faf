@@ -1,5 +1,4 @@
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
-import ExpandMoreRounded from '@mui/icons-material/ExpandMoreRounded';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -10,6 +9,8 @@ import DialogTitle from '@mui/material/DialogTitle';
 import LinearProgress from '@mui/material/LinearProgress';
 import Link from '@mui/material/Link';
 import MenuItem from '@mui/material/MenuItem';
+import Tab from '@mui/material/Tab';
+import Tabs from '@mui/material/Tabs';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import { useEffect, useRef, useState } from 'react';
@@ -32,7 +33,7 @@ function diskSpace(bytes, round = Math.ceil) {
 }
 
 // Stay subscribed to an active transfer when the Models page unmounts.
-export function useDownloads({ data, disabled, active, refresh, notify }) {
+export function useDownloads({ data, disabled, active, refresh, notify, onStarted }) {
   const [open, setOpen] = useState(false);
   const profiles = data?.profiles ?? [];
   const engine = data?.engine;
@@ -52,20 +53,24 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
   const percent = running && job.total ? Math.floor(100 * job.bytes / job.total) : 0;
   const id = running ? job.id : selected || job?.id;
   const models = catalog?.models ?? [];
-  const root = catalog?.root.replace(/\/$/, '');
+  const root = catalog?.root?.replace(/\/$/, '');
   const weightsPath = (m) => {
     const weights = m.files.find((f) => f.name.endsWith('.faf') && f.name !== 'vision.faf');
-    return `${root}/${m.dir}/${weights?.name}`;
+    return weights ? `${root}/${m.dir}/${weights.name}` : '';
   };
   // The installer leaves files but no Web UI job. Offer to resume before verifying a complete bundle.
   const partials = models.filter((m) => !m.installed && m.remaining_bytes < m.size);
   const local = partials.length ? partials : models.filter((m) => m.installed);
   const current = profiles.find((p) => p.name === engine?.profile);
-  const forCurrent = (m) => weightsPath(m) === current?.weights;
+  const forCurrent = (m) => {
+    const path = weightsPath(m);
+    return Boolean(path) && path === current?.weights;
+  };
   // An empty installation has a seeded profile, not a user choice. Start with the first bundle that fits.
   const fallback = fromSetup ? models.find((m) => !m.blocked && !shortOnSpace(m)) : models.find(forCurrent);
   const model = models.find((m) => m.id === id) ?? local.find(forCurrent) ?? local[0] ?? fallback ?? models[0];
-  const matches = model ? profiles.filter((p) => p.weights === weightsPath(model)) : [];
+  const modelWeights = model ? weightsPath(model) : '';
+  const matches = modelWeights ? profiles.filter((p) => p.weights === modelWeights) : [];
   // Preview the one matching download while the last profile still lacks files. Only Start changes .active.
   const suggested = current?.missing?.length && matches.length === 1 && job?.id === model?.id &&
     (running || (job?.state === 'complete' && model?.verified && !profileProblem(matches[0], engine) && !matches[0].path_issues?.length))
@@ -92,7 +97,10 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
 
   function forProfile(profile) {
     if (!profile || disabled || loadError) return null;
-    const m = models.find((m) => weightsPath(m) === profile.weights);
+    const m = models.find((m) => {
+      const path = weightsPath(m);
+      return Boolean(path) && path === profile.weights;
+    });
     if (!m || (running && job.id !== m.id)) return null;
     // Custom tokenizer, LoRA or cache paths cannot be repaired by this bundle.
     const issues = profile.path_issues ?? [];
@@ -102,7 +110,7 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
     const label = running ? 'Progress' : shortOnSpace(m) ? 'Check space' : m.blocked || m.installed ? 'Review files'
       : m.remaining_bytes < m.size ? 'Resume' : 'Download';
     const hint = running ? `${phase} · ${percent}%` : !m.blocked && !m.installed
-      ? `${diskSpace(m.remaining_bytes)} to download` : '';
+      ? (m.size > 0 ? `${diskSpace(m.remaining_bytes)} to download` : 'File sizes resolved on download') : '';
     const warning = !running && shortOnSpace(m) ? `Not enough disk space for ${diskSpace(m.remaining_bytes)}` : '';
     return { label, hint, warning, open: () => show(m.id) };
   }
@@ -116,7 +124,7 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
       setLoadError('');
       if (running && next.job?.state !== 'downloading') {
         refresh();
-        if (!visible.current) notify(next.job?.error || `${model.name} ${job.verify_only ? 'verification' : 'download'} ${next.job?.state || 'stopped'}`);
+        if (!visible.current) notify(next.job?.error || `${model?.name || job.id} ${job.verify_only ? 'verification' : 'download'} ${next.job?.state || 'stopped'}`);
       }
     } catch (e) {
       if (current === revision.current) setLoadError(e.message);
@@ -135,6 +143,7 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
       if (model.installed && !running) body.verify_only = true;
       const next = await api(running ? '/api/downloads/cancel' : '/api/downloads', { method: 'POST', body });
       setCatalog(next);
+      if (!running && !model.installed && next.job) onStarted?.();
       if (next.job?.state === 'complete') refresh();
     } catch (e) {
       setError(e.message);
@@ -144,14 +153,15 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
     }
   }
 
-  const startCustom = async ({ repo, weights, url }) => {
+  const startCustom = async ({ repo, weights, revision: pinnedRevision, url }) => {
     if (busy) return;
     revision.current++;
     setBusy(true);
     setError('');
     try {
-      const next = await api('/api/downloads', { method: 'POST', body: { repo, weights, url } });
+      const next = await api('/api/downloads', { method: 'POST', body: { repo, weights, revision: pinnedRevision, url } });
       setCatalog(next);
+      if (next.job) onStarted?.();
       if (next.job?.id) setSelected(next.job.id);
     } catch (e) {
       setError(e.message);
@@ -170,10 +180,12 @@ export function useDownloads({ data, disabled, active, refresh, notify }) {
 export default function Downloads({ downloads, scanDirs, engine, pending, disabled, onEdit, onCreate, onStart }) {
   const { open, show, close, select, submit, startCustom, catalog, model, matches, job, running, phase, percent, error, loadError, busy } = downloads;
   const contentRef = useRef(null);
-  const collectionButton = useRef(null);
-  const [browsing, setBrowsing] = useState(false);
+  const [tab, setTab] = useState('presets');
   const models = catalog?.models ?? [];
-  const root = catalog?.root.replace(/\/$/, '');
+  const root = catalog?.root?.replace(/\/$/, '');
+  const hasNearNativeOption = models.some(
+    (m) => m.files?.some((f) => f.name.includes('near_native')) || /near[-_ ]native/i.test(m.name || ''),
+  );
   const target = model && `${root}/${model.dir}`;
   const profile = matches.length === 1 ? matches[0] : null;
   const startProblem = profileProblem(profile, engine);
@@ -194,20 +206,21 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
 
   // Reveal progress or errors after a user scrolls down to inspect the files.
   useEffect(() => {
-    if (!open || running) setBrowsing(false);
+    if (!open || running) setTab('presets');
     if (open) contentRef.current?.scrollTo(0, 0);
-  }, [open, running, problem, loadError, browsing]);
+  }, [open, running, problem, loadError, tab]);
 
   function closeCollection(id) {
     if (id) select(id);
-    setBrowsing(false);
-    collectionButton.current?.focus();
+    setTab('presets');
   }
 
   function handleSelectCustom(req) {
-    setBrowsing(false);
+    setTab('presets');
     startCustom(req);
   }
+
+  const onPresets = tab === 'presets';
 
   return (
     <>
@@ -227,19 +240,29 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
           {!disabled && loadError && <Alert severity="error">{loadError} Retrying…</Alert>}
           {!catalog && !loadError && <LinearProgress aria-label="Loading models" />}
           {model && !running && (
-            <Button
-              ref={collectionButton}
-              size="small"
-              aria-expanded={browsing}
-              disabled={busy}
-              endIcon={<ExpandMoreRounded sx={{ transform: browsing ? 'rotate(180deg)' : undefined }} />}
-              onClick={() => setBrowsing(!browsing)}
+            <Tabs
+              value={tab}
+              onChange={(_, next) => setTab(next)}
+              variant="scrollable"
+              scrollButtons="auto"
+              aria-label="Download source"
+              sx={{ mb: 1.5, borderBottom: '1px solid', borderColor: 'md.outlineVariant', minHeight: 40, '& .MuiTab-root': { minHeight: 40, py: 0.75, textTransform: 'none' } }}
             >
-              Hugging Face collections
-            </Button>
+              <Tab value="presets" label="Presets" disabled={busy} />
+              <Tab value="collections" label="HF Collections" disabled={busy} />
+              <Tab value="direct" label="Direct repo" disabled={busy} />
+            </Tabs>
           )}
-          {browsing ? (
-            <CollectionBrowser models={models} onClose={closeCollection} onSelectCustom={handleSelectCustom} initialURL={downloads.collection} remember={downloads.setCollection} />
+          {!onPresets && !running ? (
+            <CollectionBrowser
+              key={tab}
+              mode={tab}
+              models={models}
+              onClose={closeCollection}
+              onSelectCustom={handleSelectCustom}
+              initialURL={downloads.collection}
+              remember={downloads.setCollection}
+            />
           ) : model && (
             <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 2, pt: 1 }}>
               <TextField
@@ -264,7 +287,9 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                 const packLine = isNearNative
                   ? 'Heavier pack: Speedy already has near-zero KLD vs baseline, so Near-Native brings little practical gain for the extra RAM and slower decode.'
                   : isSpeedy
-                    ? 'Recommended pack: near-zero KLD vs baseline — Near-Native brings no practical quality gain for the extra RAM and slower decode.'
+                    ? hasNearNativeOption
+                      ? 'Recommended fast pack: near-zero KLD vs unquantized baseline — Near-Native brings little practical quality gain for the extra RAM and slower decode.'
+                      : 'Recommended fast pack: near-zero KLD vs unquantized baseline.'
                     : null;
                 return (
                   <Box sx={{ mt: -1, px: 0.5, display: 'grid', gap: 0.75 }}>
@@ -301,7 +326,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               {!running && !model.installed && !model.blocked && (
                 <Box>
                   <Typography variant="subtitle2" color="text.primary">
-                    {model.size > 0 ? `${diskSpace(model.remaining_bytes)} of disk space needed` : 'File sizes resolved from Hugging Face on download'}
+                    {model.size > 0 ? `${diskSpace(model.remaining_bytes)} of disk space needed` : 'File sizes resolved on download'}
                     {model.available_bytes != null && ` · ${diskSpace(model.available_bytes, Math.floor)} available`}
                   </Typography>
                   {partial && (
@@ -339,7 +364,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
         </DialogContent>
         <DialogActions sx={{ flexWrap: 'wrap', '& > button': { px: { xs: 1, sm: 2 } } }}>
           <Button onClick={close}>{running ? 'Hide' : 'Close'}</Button>
-          {!browsing && model?.installed && !running && !problem && matches.length <= 1 && (
+          {onPresets && model?.installed && !running && !problem && matches.length <= 1 && (
             <Button variant={verified && !canStart ? 'contained' : 'text'} disabled={disabled || busy} onClick={() => {
               close();
               if (profile) onEdit(profile.name);
@@ -348,7 +373,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               {profile ? 'Open profile' : 'New profile'}
             </Button>
           )}
-          {!browsing && canStart && (
+          {onPresets && canStart && (
             <Button variant="contained" onClick={() => {
               close();
               onStart(profile.name);
@@ -356,7 +381,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               Start
             </Button>
           )}
-          {!browsing && model && !verified && (
+          {onPresets && model && !verified && (
             <Button
               variant="contained"
               color={running ? 'error' : 'primary'}

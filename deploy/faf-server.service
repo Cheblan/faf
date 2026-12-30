@@ -9,9 +9,11 @@ LimitMEMLOCK=infinity
 LimitNOFILE=1048576
 # Environment=HSA_OVERRIDE_GFX_VERSION=11.5.1  # Uncomment for older ROCm versions lacking native gfx1151 support
 Environment=HSA_DISABLE_COREDUMP_ON_EXCEPTION=1
-Environment=FAF_WEIGHTS=/models/Thinking-Cap-Qwen-3.8-FN-faf/weights.faf
 Environment=FAF_EXTRA_ARGS=
-ExecStart=%h/faf/build/prod/faf-server --config %h/faf-server.conf --weights ${FAF_WEIGHTS} $FAF_EXTRA_ARGS
+# Uses the active profile managed by faf-webui / `faf --profiles ~/.config/faf/profiles profiles use` so profile switching works seamlessly.
+# For a static single-model setup without profiles, replace ExecStart with:
+#   ExecStart=%h/faf/build/prod/faf-server --config %h/faf-server.conf $FAF_EXTRA_ARGS
+ExecStart=%h/faf/build/prod/faf-server --config %h/.config/faf/profiles/.active.conf $FAF_EXTRA_ARGS
 TimeoutStopSec=90
 Restart=on-failure
 RestartSec=10

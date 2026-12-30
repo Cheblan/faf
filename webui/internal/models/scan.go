@@ -104,6 +104,13 @@ func InspectLocalDir(dirPath string) (weights []string, totalBytes int64, hasPar
 // ScanLocal returns all catalog entries enriched with real on-disk status, plus
 // any extra non-catalog subdirectories under modelsDir containing .faf weights.
 func ScanLocal(modelsDir string) []LocalModel {
+	all, _ := ScanLocalE(modelsDir)
+	return all
+}
+
+// ScanLocalE is like ScanLocal but also returns any os.ReadDir error encountered
+// when scanning modelsDir (such as permission denied or missing directory).
+func ScanLocalE(modelsDir string) ([]LocalModel, error) {
 	if modelsDir == "" {
 		modelsDir = "/models"
 	}
@@ -134,7 +141,7 @@ func ScanLocal(modelsDir string) []LocalModel {
 	}
 	entries, err := os.ReadDir(modelsDir)
 	if err != nil {
-		return out
+		return out, err
 	}
 	var extras []LocalModel
 	for _, e := range entries {
@@ -178,5 +185,5 @@ func ScanLocal(modelsDir string) []LocalModel {
 		}
 		return 0
 	})
-	return all
+	return all, nil
 }

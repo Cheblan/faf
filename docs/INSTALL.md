@@ -82,7 +82,7 @@ bash install.sh --yes --version 2.3.0 --webui \
 
 ### Paths and profiles
 
-With a custom path, the installer mounts the chosen directory at `/models` inside the systemd services. Keep `/models` in the service profiles. For example, a host file at `/mnt/nvme/faf/Qwen4-35B-A3B-faf/weights.faf` appears as `/models/Qwen4-35B-A3B-faf/weights.faf` to the engine. A server launched directly from a shell sees the host paths.
+With a custom path, the installer mounts the chosen directory at `/models` inside the systemd services. Keep `/models` in the service profiles. For example, a host file at `/mnt/nvme/faf/ThinkingCap-Qwen4-35B-A3B-faf/weights_speedy.faf` appears as `/models/ThinkingCap-Qwen4-35B-A3B-faf/weights_speedy.faf` to the engine. A server launched directly from a shell sees the host paths.
 
 On a fresh setup the installer copies three package profiles and selects the one matching the download. If you skip weights, the initial profile is `thinkingcap-qwen3.8-flash-next`. On repeat installs, `--model` downloads the requested files and leaves the active profile and saved listen addresses unchanged.
 
@@ -99,7 +99,7 @@ bash install.sh --download-only --model thinkingcap-qwen4-35b-a3b --models-dir /
 This checks existing files and downloads missing data without fetching packages or changing services, permissions or the active profile. For a new model on an engine-only host, the download account may lack write access. In that case, run the full installer with the **installed release** pinned by `--version`, the same directory and Web UI choice, and the new model. You can also [copy the files manually](#manual-downloads).
 
 - **Web UI 2.3.0 or engine only.** For Web UI 2.3.0, run `sudo systemctl start faf-server faf-webui` so the supervisor creates `/run/faf` before the panel starts. Select the matching profile under **Models** and click **Start**. For a headless server, use the steps below.
-- **Newer Web UI with downloads.** Run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). You can download files before starting the supervisor. Select **Choose a model** in the setup wizard or **Models → Download weights**. **Resume** continues a partial `.part` transfer started from the installer, `faf` CLI/TUI, or the panel. **Verify files** checks a complete bundle read-only against live Hugging Face digests (LFS SHA-256 / git blob SHA-1) without modifying it. With the [supervisor running](#first-request), **Start** appears after verification when the engine is stopped and exactly one matching profile is ready.
+- **Newer Web UI with downloads.** Run `sudo systemctl start faf-webui` and open the [control panel](http://127.0.0.1:5380/). You can download files before starting the supervisor. Select **Choose a model** in the setup wizard or **Models → Download weights**. **Resume** continues a partial `.part` transfer started from the installer, `faf` CLI/TUI, or the panel. **Verify files** checks a complete local bundle read-only for `.faf` compatibility (plus cached SHA-256 digests if metadata was already resolved) without contacting Hugging Face or modifying files; use `faf models verify` for live Hugging Face LFS SHA-256 / git blob SHA-1 verification. With the [supervisor running](#first-request), **Start** appears after verification when the engine is stopped and exactly one matching profile is ready.
 
 <details>
 <summary>Switch profiles without the Web UI</summary>
@@ -194,7 +194,7 @@ With Compose, `faf` talks directly to the containerized supervisor over `/run/fa
 ```bash
 podman compose exec -it faf faf
 podman compose exec faf faf status
-podman compose run --rm --entrypoint faf faf models pull mistral5-nano
+podman compose run --rm --entrypoint faf faf models pull thinkingcap-qwen4-35b-a3b
 ```
 
 To run `faf` without `sudo` after a manual package install, add your user to group `faf`:
@@ -207,28 +207,41 @@ sudo usermod -aG faf "$USER" && newgrp faf
 
 For a source build, container or offline transfer, you can use `faf models pull` (see [CLI & TUI](#cli--tui-faf)) or the Hugging Face `hf` CLI on a connected machine. Pick **one** command and use a writable directory. The installer and Web UI resolve revisions and digests live from the Hugging Face API.
 
-For Qwen4, check the `weights` line in your saved profile or the package template. Release `2.3.0` uses legacy `weights.faf`. The `.faf` v6 / `v3.1` engine on `main` uses `weights_speedy.faf` (`24.24 GiB`) by default and supports `weights_near_native.faf` (`36.05 GiB`, Q8). Choose **one** matching command below. The installer and newer Web UI follow the saved Qwen4 profile across upgrades. Keep each file under its original name.
+### Stable release (`2.3.0`) vs `main` (pre-release)
+
+| Engine version | Qwen4 weights filename | Shipped features |
+| --- | --- | --- |
+| **Stable `2.3.0`** | `weights.faf` (classic) | Packaged `.deb`/`.rpm`/`.pkg.tar.zst` release; `lm-head-lora` (`lm_head`-only); manual/installer downloads |
+| **`main` (pre-release)** | `weights_speedy.faf` (default) · `weights_near_native.faf` (Q8) | `.faf` v6 / `v3.1` 1M-calibrated packs; standalone `faf` CLI/TUI; general PEFT LoRA (`lora` / `lora-scale`) + Web UI LoRA browser; HT3 64 GB Mistral support (#57); Web UI model downloads & verification |
+
+**Speedy vs Near-Native & 64 GB / lower-TDP hosts:**
+- **Speedy** (`weights_speedy.faf` on Qwen4, `weights_speedy_ht4.faf` on Mistral 5 Nano) uses more aggressive quantization for lower memory footprint and higher decode throughput; **Near-Native** (`weights_near_native.faf`, Q8) prioritizes accuracy at higher RAM usage and slightly lower throughput.
+- **64 GB hosts:** Use ThinkingCap Qwen4 Speedy (`24.24 GiB` weights) or the community Mistral 5 Nano HT3 pack (`37.74 GiB` weights; requires `main`). Set `prompt-cache = ram` or lower `slot-capacity` / `total-slots` if host RAM headroom is tight.
+- **Lower-TDP hosts (e.g. 65–95 W vs 120–140 W mini-PCs):** Expect lower sustained prefill and multi-slot throughput due to power limits; single-slot decode is mostly memory-bandwidth bound and degrades less.
+
+**PEFT LoRA adapters (optional, `main`):**
+- Enable any supported PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`) with `lora = /models/loras/<adapter>` and `lora-scale = 1` (see [Configuration §7](CONFIGURATION.md#7-peft-lora---lora----lora-scale-deprecated-aliases---lm-head-lora----lm-head-lora-scale)).
+- The Web UI LoRA browser downloads and manages adapters strictly inside `<models-dir>/loras/` (ensure `faf-webui` has write access and `faf` has read access to that folder; extra `scan_dirs` stay read-only).
+
+For Qwen4, check the `weights` line in your saved profile or the package template. The commands below omit `--revision` for `Cheblan/ThinkingCap-Qwen4-35B-A3B-faf` so `hf download` fetches the current matching revision; keep each file under its original name.
 
 ```bash
 models=/models
 
-# Qwen4-35B-A3B (2.3.0 legacy)
-hf download Cheblan/Qwen4-35B-A3B-faf weights.faf tokenizer.json ngram.table vision.faf \
+# ThinkingCap Qwen4-35B-A3B Speedy (default on main)
+hf download Cheblan/ThinkingCap-Qwen4-35B-A3B-faf weights_speedy.faf tokenizer.json ngram.table vision.faf \
   config.json preprocessor_config.json \
-  --revision 6f747a4f1f995585f355d9f9fe4e8f8ebbdcf286 \
-  --local-dir "$models/Qwen4-35B-A3B-faf"
+  --local-dir "$models/ThinkingCap-Qwen4-35B-A3B-faf"
 
-# Qwen4-35B-A3B Speedy
-hf download Cheblan/Qwen4-35B-A3B-faf weights_speedy.faf tokenizer.json ngram.table vision.faf \
+# ThinkingCap Qwen4-35B-A3B Near-Native (Q8, optional on main)
+hf download Cheblan/ThinkingCap-Qwen4-35B-A3B-faf weights_near_native.faf tokenizer.json ngram.table vision.faf \
   config.json preprocessor_config.json \
-  --revision f4165523ae8d32c5574f354b3ae9ffc6a749c7a8 \
-  --local-dir "$models/Qwen4-35B-A3B-faf"
+  --local-dir "$models/ThinkingCap-Qwen4-35B-A3B-faf"
 
-# Qwen4-35B-A3B Near-Native (Q8)
-hf download Cheblan/Qwen4-35B-A3B-faf weights_near_native.faf tokenizer.json ngram.table vision.faf \
+# ThinkingCap Qwen4-35B-A3B (2.3.0 legacy pack)
+hf download Cheblan/ThinkingCap-Qwen4-35B-A3B-faf weights.faf tokenizer.json ngram.table vision.faf \
   config.json preprocessor_config.json \
-  --revision f4165523ae8d32c5574f354b3ae9ffc6a749c7a8 \
-  --local-dir "$models/Qwen4-35B-A3B-faf"
+  --local-dir "$models/ThinkingCap-Qwen4-35B-A3B-faf"
 
 # Mistral 5 Nano, Speedy HT4 (default)
 hf download Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf weights_speedy_ht4.faf tekken.json vision.faf \

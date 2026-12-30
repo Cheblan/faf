@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -167,29 +168,69 @@ func ValidFilename(name string) bool {
 }
 
 func RepoDirName(repo string) string {
-	_, name, ok := strings.Cut(repo, "/")
-	if !ok || !ValidFilename(name) {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || !ValidFilename(owner) || !ValidFilename(name) {
 		return ""
 	}
-	return name
+	dir := owner + "-" + name
+	if !ValidFilename(dir) {
+		return ""
+	}
+	return dir
 }
+
+// ValidDirName reports whether name is a safe, non-reserved model directory name.
+func ValidDirName(name string) bool {
+	return ValidFilename(name) && !strings.EqualFold(name, "prompt-cache") && !strings.EqualFold(name, "loras")
+}
+
+// DirForRepo returns the catalog directory when repo matches an official catalog
+// entry (so alternate weight packs reuse shared files), or Owner-Repo otherwise
+// to prevent collisions across different Hugging Face owners.
+func DirForRepo(repo string) string {
+	if cat, err := LoadCatalog(); err == nil {
+		for _, e := range cat {
+			if strings.EqualFold(e.Repo, repo) && ValidDirName(e.Dir) {
+				return e.Dir
+			}
+		}
+	}
+	dir := RepoDirName(repo)
+	if !ValidDirName(dir) {
+		return ""
+	}
+	return dir
+}
+
+// ErrInvalidRef marks invalid model IDs, repo names, URLs, or weights filenames
+// so CLI callers can reliably exit with code 2.
+var ErrInvalidRef = errors.New("invalid model reference")
+
+type invalidRefError struct {
+	msg string
+}
+
+func (e invalidRefError) Error() string        { return e.msg }
+func (e invalidRefError) Is(target error) bool { return target == ErrInvalidRef }
+
+func invalidRef(msg string) error { return invalidRefError{msg: msg} }
 
 func ParseHFURL(raw string) (repo, ref, file string, err error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return "", "", "", errors.New("invalid Hugging Face URL")
+		return "", "", "", invalidRef("invalid Hugging Face URL")
 	}
 	host := strings.ToLower(u.Hostname())
 	if u.Scheme != "https" || (host != "huggingface.co" && host != "hf.co") {
-		return "", "", "", errors.New("only https://huggingface.co or https://hf.co URLs are allowed")
+		return "", "", "", invalidRef("only https://huggingface.co or https://hf.co URLs are allowed")
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	if len(parts) < 2 {
-		return "", "", "", errors.New("expected https://huggingface.co/<owner>/<repo>")
+		return "", "", "", invalidRef("expected https://huggingface.co/<owner>/<repo>")
 	}
 	repo = parts[0] + "/" + parts[1]
 	if !ValidHFRepo(repo) {
-		return "", "", "", errors.New("invalid Hugging Face repository name")
+		return "", "", "", invalidRef("invalid Hugging Face repository name")
 	}
 	switch {
 	case len(parts) == 2:
@@ -198,13 +239,13 @@ func ParseHFURL(raw string) (repo, ref, file string, err error) {
 		ref = parts[3]
 		file = strings.Join(parts[4:], "/")
 		if !ValidFilename(file) || !strings.HasSuffix(file, ".faf") || file == "vision.faf" {
-			return "", "", "", errors.New("direct URL must point to a root-level model weights .faf file")
+			return "", "", "", invalidRef("direct URL must point to a root-level model weights .faf file")
 		}
 		return repo, ref, file, nil
-	case len(parts) == 4 && parts[2] == "tree":
-		return repo, parts[3], "", nil
+	case len(parts) >= 4 && parts[2] == "tree":
+		return repo, strings.Join(parts[3:], "/"), "", nil
 	default:
-		return "", "", "", errors.New("unsupported Hugging Face URL format")
+		return "", "", "", invalidRef("unsupported Hugging Face URL format")
 	}
 }
 
@@ -226,14 +267,47 @@ func PartialTag(revision string) string {
 	return tag
 }
 
+func isSafeTagChar(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+}
+
+func isSafeRevisionTag(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isSafeTagChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexSHA40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (f File) PartialTag(revision string) string {
-	if len(f.SHA256) >= 12 {
+	if len(f.SHA256) >= 12 && isSafeRevisionTag(f.SHA256[:12]) {
 		return f.SHA256[:12]
 	}
-	if len(revision) >= 12 {
+	if revision == "" {
+		return "live"
+	}
+	if isHexSHA40(revision) {
 		return revision[:12]
 	}
-	return "live"
+	sum := sha256.Sum256([]byte(revision))
+	return hex.EncodeToString(sum[:6])
 }
 
 func (f File) PartialName(revision string) string {
@@ -259,6 +333,37 @@ func SafeInfo(info fs.FileInfo, maxSize int64, partial bool) bool {
 	return stat.Nlink == 1 && int(stat.Uid) == os.Geteuid()
 }
 
+func isHFHost(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	h := u.Hostname()
+	return strings.EqualFold(h, "huggingface.co") || strings.EqualFold(h, "www.huggingface.co")
+}
+
+func defaultHFClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			// Never leak HF_TOKEN across host or scheme changes.
+			if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
+				req.Header.Del("Authorization")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("refusing non-HTTPS redirect")
+			}
+			return nil
+		},
+	}
+}
+
 func apiBase(custom string) string {
 	if custom == "" {
 		custom = os.Getenv("FAF_HF_API_BASE")
@@ -280,19 +385,30 @@ func dlBase(custom string) string {
 }
 
 func ResolveRepo(ctx context.Context, client *http.Client, base, repo string) (HFRepoInfo, error) {
+	return ResolveRepoRef(ctx, client, base, repo, "")
+}
+
+func ResolveRepoRef(ctx context.Context, client *http.Client, base, repo, ref string) (HFRepoInfo, error) {
 	if !ValidHFRepo(repo) {
 		return HFRepoInfo{}, fmt.Errorf("invalid Hugging Face repo %q", repo)
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+	if ref != "" && (strings.Contains(ref, "..") || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.Contains(ref, "//")) {
+		return HFRepoInfo{}, invalidRef(fmt.Sprintf("invalid revision %q", ref))
 	}
-	u := apiBase(base) + "/api/models/" + repo + "?blobs=true"
+	if client == nil {
+		client = defaultHFClient(30 * time.Second)
+	}
+	u := apiBase(base) + "/api/models/" + repo
+	if ref != "" {
+		u += "/revision/" + url.PathEscape(ref)
+	}
+	u += "?blobs=true"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return HFRepoInfo{}, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
+	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" && isHFHost(u) {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := client.Do(req)
@@ -308,7 +424,11 @@ func ResolveRepo(ctx context.Context, client *http.Client, base, repo string) (H
 		return HFRepoInfo{}, fmt.Errorf("failed to parse Hugging Face response for %s: %w", repo, err)
 	}
 	if info.SHA == "" {
-		info.SHA = "main"
+		if ref != "" {
+			info.SHA = ref
+		} else {
+			info.SHA = "main"
+		}
 	}
 	return info, nil
 }
@@ -418,7 +538,7 @@ func ListCollectionRepos(ctx context.Context, client *http.Client, base, slug st
 		slug = DefaultCollection
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = defaultHFClient(15 * time.Second)
 	}
 	u := apiBase(base) + "/api/collections/" + slug
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -426,7 +546,7 @@ func ListCollectionRepos(ctx context.Context, client *http.Client, base, slug st
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
+	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" && isHFHost(u) {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := client.Do(req)
@@ -464,7 +584,7 @@ func ListAuthorRepos(ctx context.Context, client *http.Client, base, author stri
 		author = "Cheblan"
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = defaultHFClient(15 * time.Second)
 	}
 	u := apiBase(base) + "/api/models?author=" + url.QueryEscape(author) + "&limit=50"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -472,7 +592,7 @@ func ListAuthorRepos(ctx context.Context, client *http.Client, base, author stri
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
+	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" && isHFHost(u) {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := client.Do(req)
@@ -503,14 +623,16 @@ func ListAuthorRepos(ctx context.Context, client *http.Client, base, author stri
 func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights string) (*Bundle, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return nil, errors.New("model ID or owner/repo is required")
+		return nil, invalidRef("model ID or owner/repo is required")
 	}
-	if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://") {
-		repo, _, file, err := ParseHFURL(ref)
+	gitRef := ""
+	if strings.Contains(ref, "://") {
+		repo, parsedRef, file, err := ParseHFURL(ref)
 		if err != nil {
 			return nil, err
 		}
 		ref = repo
+		gitRef = parsedRef
 		if weights == "" && file != "" && strings.HasSuffix(file, ".faf") && !strings.Contains(file, "/") {
 			weights = file
 		}
@@ -523,7 +645,7 @@ func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights s
 		wanted := append([]string(nil), entry.Files...)
 		if weights != "" {
 			if !ValidFilename(weights) || !strings.HasSuffix(weights, ".faf") || weights == "vision.faf" {
-				return nil, fmt.Errorf("invalid weights file %q", weights)
+				return nil, invalidRef(fmt.Sprintf("invalid weights file %q", weights))
 			}
 			// Replace last entry (the weights file).
 			if len(wanted) > 0 {
@@ -532,7 +654,7 @@ func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights s
 				wanted = []string{weights}
 			}
 		}
-		info, err := ResolveRepo(ctx, client, api, entry.Repo)
+		info, err := ResolveRepoRef(ctx, client, api, entry.Repo, gitRef)
 		if err != nil {
 			return nil, err
 		}
@@ -540,12 +662,15 @@ func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights s
 		if err := ApplyRepoFiles(b, info, wanted); err != nil {
 			return nil, err
 		}
+		if gitRef != "" {
+			b.Revision = gitRef
+		}
 		return b, nil
 	}
 	if !ValidHFRepo(ref) {
-		return nil, fmt.Errorf("unknown model %q (use a catalog ID or Hugging Face owner/repo)", ref)
+		return nil, invalidRef(fmt.Sprintf("unknown model %q (use a catalog ID or Hugging Face owner/repo)", ref))
 	}
-	info, err := ResolveRepo(ctx, client, api, ref)
+	info, err := ResolveRepoRef(ctx, client, api, ref, gitRef)
 	if err != nil {
 		return nil, err
 	}
@@ -553,9 +678,16 @@ func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights s
 	if err != nil {
 		return nil, err
 	}
-	b := &Bundle{ID: ref, Name: ref, Repo: ref, Dir: RepoDirName(ref), Custom: true}
+	dir := DirForRepo(ref)
+	if dir == "" {
+		return nil, invalidRef(fmt.Sprintf("reserved or invalid directory name for %q", ref))
+	}
+	b := &Bundle{ID: ref, Name: ref, Repo: ref, Dir: dir, Custom: true}
 	if err := ApplyRepoFiles(b, info, wanted); err != nil {
 		return nil, err
+	}
+	if gitRef != "" {
+		b.Revision = gitRef
 	}
 	return b, nil
 }
@@ -703,7 +835,10 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 		rev = "main"
 	}
 
-	var doneBytes int64
+	var (
+		progressMu sync.Mutex
+		doneBytes  int64
+	)
 	start := time.Now()
 	emit := func(phase, file string, bytes int64) {
 		if opts.OnProgress == nil {
@@ -719,7 +854,7 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 
 	for i := range b.Files {
 		f := &b.Files[i]
-		downloadURL := base + "/" + b.Repo + "/resolve/" + url.PathEscape(rev) + "/" + path.Clean(f.Name)
+		downloadURL := base + "/" + b.Repo + "/resolve/" + url.PathEscape(rev) + "/" + url.PathEscape(path.Clean(f.Name))
 		_, err := FetchFile(ctx, dir, downloadURL, rev, f, FetchConfig{
 			Client:  opts.Client,
 			Retry:   opts.Retry,
@@ -729,17 +864,23 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 			Bearer:  os.Getenv("HF_TOKEN"),
 			OnRetry: opts.OnRetry,
 			OnPhase: func(phase string) {
+				progressMu.Lock()
 				emit(phase, f.Name, doneBytes)
+				progressMu.Unlock()
 			},
 			OnBytes: func(delta int64) {
+				progressMu.Lock()
 				doneBytes += delta
 				emit("downloading", f.Name, doneBytes)
+				progressMu.Unlock()
 			},
 		})
 		if err != nil {
 			return err
 		}
 	}
+	progressMu.Lock()
 	emit("done", "", doneBytes)
+	progressMu.Unlock()
 	return nil
 }

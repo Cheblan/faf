@@ -308,7 +308,9 @@ func TestSchema(t *testing.T) {
 	e := newEnv(t, time.Second)
 	_, data := e.do("GET", "/api/schema", nil, nil)
 	want := `{"name":"slot-capacity","kind":"int","lo":4096,"hi":1048576,"default":"262144","help":`
-	if !strings.Contains(string(data), want) || !strings.Contains(string(data), `"lo":null,"hi":null`) {
+	if !strings.Contains(string(data), want) || !strings.Contains(string(data), `"lo":null,"hi":null`) ||
+		!strings.Contains(string(data), `"lm-head-lora":"lora"`) ||
+		!strings.Contains(string(data), `"capacity":"slot-capacity"`) {
 		t.Errorf("schema: %.300s", data)
 	}
 	out, err := exec.Command(checker, "--help").Output()
@@ -490,6 +492,65 @@ func TestDeleteProfileTargets(t *testing.T) {
 	}
 	e.call("DELETE", "/api/models/disk/prompt-cache", nil, 403)
 	e.call("DELETE", "/api/models/disk/..%2Fetc", nil, 400)
+
+	// Managed loras directory and its children cannot be deleted via /api/models/disk or deleteModelFolderLocked.
+	lorasDir := filepath.Join(modelsRoot, "loras")
+	loraChild := filepath.Join(lorasDir, "my-lora")
+	must(t, os.MkdirAll(loraChild, 0o755))
+	e.call("DELETE", "/api/models/disk/loras", nil, 403)
+	e.app.actionMu.Lock()
+	e.app.profileMu.Lock()
+	err := e.app.deleteModelFolderLocked(loraChild)
+	e.app.profileMu.Unlock()
+	e.app.actionMu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "managed LoRAs directory") {
+		t.Fatalf("expected 403 refusing child under managed loras, got %v", err)
+	}
+	if _, err := os.Stat(loraChild); err != nil {
+		t.Fatalf("lora child dir should remain: %v", err)
+	}
+
+	// Model folder containing a LoRA referenced by a profile cannot be deleted.
+	withLoraDir := filepath.Join(modelsRoot, "with-lora")
+	must(t, os.MkdirAll(filepath.Join(withLoraDir, "sub-lora"), 0o755))
+	must(t, os.WriteFile(filepath.Join(e.app.dir, "plora.conf"), []byte("lora = "+filepath.Join(withLoraDir, "sub-lora")+"\n"), 0o660))
+	e.call("DELETE", "/api/models/disk/with-lora", nil, 409)
+	if _, err := os.Stat(withLoraDir); err != nil {
+		t.Fatalf("with-lora dir should remain while referenced by profile: %v", err)
+	}
+	_ = os.Remove(filepath.Join(e.app.dir, "plora.conf"))
+
+	// Active LoRA download blocks deleting its parent folder.
+	e.app.loras.mu.Lock()
+	e.app.loras.job = loraDownloadJob{State: "downloading", Path: filepath.Join(withLoraDir, "sub-lora")}
+	e.app.loras.mu.Unlock()
+	e.call("DELETE", "/api/models/disk/with-lora", nil, 409)
+	e.app.loras.mu.Lock()
+	e.app.loras.job = loraDownloadJob{}
+	e.app.loras.mu.Unlock()
+
+	// Direct vision path without weights present or tokenizer skips companion JSON checks.
+	var s profileSummary
+	s.modelFiles(map[string]string{
+		"weights": filepath.Join(modelsRoot, "missing.faf"),
+		"vision":  filepath.Join(modelsRoot, "vision.faf"),
+	}, map[string]string{})
+	if slices.Contains(s.Missing, "config.json") || slices.Contains(s.Missing, "preprocessor_config.json") {
+		t.Fatalf("expected companion JSON checks skipped when weights missing / tokenizer empty, got %v", s.Missing)
+	}
+
+	// vision = on with weights present and empty tokenizer also skips companion JSON checks.
+	presentWeights := filepath.Join(modelsRoot, "present.faf")
+	must(t, os.WriteFile(presentWeights, []byte("w"), 0o644))
+	var sOn profileSummary
+	sOn.modelFiles(map[string]string{
+		"weights": presentWeights,
+		"vision":  "on",
+	}, map[string]string{})
+	if slices.Contains(sOn.Missing, "config.json") || slices.Contains(sOn.Missing, "preprocessor_config.json") {
+		t.Fatalf("expected companion JSON checks skipped when vision=on and tokenizer empty, got %v", sOn.Missing)
+	}
+
 	e.call("DELETE", "/api/models/disk/partial-model", nil, 200)
 	if _, err := os.Stat(partDir); !os.IsNotExist(err) {
 		t.Fatalf("expected partial-model deleted, got err=%v", err)
@@ -927,6 +988,8 @@ func TestPathsDiscoversModelsAndLoras(t *testing.T) {
 		"m1/ngram.table",
 		"m1/tokenizer.json",
 		"lora1/peft/adapter_config.json",
+		"lora1/peft/adapter_model.safetensors",
+		"lora_incomplete/adapter_config.json",
 		"prompt-cache/blob.bin",
 	} {
 		p := filepath.Join(e.models, rel)
@@ -984,6 +1047,7 @@ func TestWebuiConfigAndMultiRootPaths(t *testing.T) {
 		"m2/model.faf",
 		"m2/tokenizer.json",
 		"lora2/adapter_config.json",
+		"lora2/adapter_model.safetensors",
 	} {
 		p := filepath.Join(extra, rel)
 		must(t, os.MkdirAll(filepath.Dir(p), 0o755))

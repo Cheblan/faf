@@ -123,7 +123,6 @@ func (a *app) updateStatus(ctx context.Context, force bool) updateStatusResponse
 			}
 			resp, doErr := client.Do(req)
 			u.mu.Lock()
-			u.checkedAt = time.Now().UTC()
 			if doErr != nil {
 				u.lastErr = "could not reach GitHub releases"
 			} else {
@@ -131,6 +130,7 @@ func (a *app) updateStatus(ctx context.Context, force bool) updateStatusResponse
 					defer resp.Body.Close()
 					switch resp.StatusCode {
 					case http.StatusNotModified:
+						u.checkedAt = time.Now().UTC()
 						u.lastErr = ""
 					case http.StatusOK:
 						var rel struct {
@@ -151,6 +151,7 @@ func (a *app) updateStatus(ctx context.Context, force bool) updateStatusResponse
 						if et := resp.Header.Get("ETag"); et != "" {
 							u.etag = et
 						}
+						u.checkedAt = time.Now().UTC()
 						u.lastErr = ""
 					case http.StatusForbidden, http.StatusTooManyRequests:
 						u.lastErr = "GitHub rate limit reached; try again later"

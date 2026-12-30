@@ -145,6 +145,20 @@ func Names(dir string) []string {
 }
 
 func Active(dir string) string {
+	// Prefer .active (authoritative in faf-webui) so saving edits to the active
+	// profile without restarting never detaches active tracking or lets an
+	// identical sibling profile hijack it.
+	if raw, err := os.ReadFile(filepath.Join(dir, ".active")); err == nil {
+		name := strings.TrimSpace(string(raw))
+		if name != "" && !strings.HasSuffix(name, ".conf") {
+			name += ".conf"
+		}
+		if ValidName(name) {
+			if info, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil && info.Mode().IsRegular() {
+				return name
+			}
+		}
+	}
 	activeData, err := os.ReadFile(filepath.Join(dir, ActiveFile))
 	if err != nil {
 		return ""

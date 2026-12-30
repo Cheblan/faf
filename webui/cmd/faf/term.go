@@ -10,6 +10,12 @@ type termState struct {
 	fd   int
 }
 
+func isTerminalFD(fd int) bool {
+	var termios syscall.Termios
+	_, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, uintptr(fd), syscall.TCGETS, uintptr(unsafe.Pointer(&termios)), 0, 0, 0)
+	return errno == 0
+}
+
 func makeRaw(fd int) (*termState, error) {
 	var orig syscall.Termios
 	if _, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, uintptr(fd), syscall.TCGETS, uintptr(unsafe.Pointer(&orig)), 0, 0, 0); errno != 0 {

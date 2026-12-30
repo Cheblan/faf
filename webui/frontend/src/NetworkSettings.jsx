@@ -75,13 +75,16 @@ function NetworkDialog({ onClose, unsaved }) {
   useEffect(() => {
     const deadline = trial?.deadline || otherDeadline;
     if (!deadline) return undefined;
+    let done = false;
     const tick = () => {
       const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       setSeconds(left);
-      if (left === 0) {
+      if (left === 0 && !done) {
+        done = true;
         setTrial(null);
         setOtherDeadline(0);
         setMessage('Test ended. If you confirmed in the new tab, continue there. Otherwise your previous address still works.');
+        load();
       }
     };
     tick();
@@ -97,7 +100,9 @@ function NetworkDialog({ onClose, unsaved }) {
   const mapped = network && (window.location.protocol !== 'http:' || Number(window.location.port || 80) !== network.listen_port);
   const sharesPort = network && Number(port) === network.listen_port && (wild(typedHost) || wild(network.listen_host));
   const locked = Boolean(network?.locked);
-  const cannotTest = locked || busy || unchanged || Boolean(otherDeadline) || unsaved;
+  const unsavedList = Array.isArray(unsaved) ? unsaved : [];
+  const hasUnsaved = Array.isArray(unsaved) ? unsaved.length > 0 : Boolean(unsaved);
+  const cannotTest = locked || busy || unchanged || Boolean(otherDeadline) || hasUnsaved;
 
   function edit(h, p) {
     setHost(h);
@@ -131,6 +136,7 @@ function NetworkDialog({ onClose, unsaved }) {
 
   async function cancel(close) {
     if (busy) return;
+    let stale = false;
     if (trial) {
       setBusy(true);
       try {
@@ -139,12 +145,21 @@ function NetworkDialog({ onClose, unsaved }) {
         setError('');
         setMessage('Test canceled. Your previous address is still active.');
       } catch (e) {
-        setError(e.message);
+        if (e.status === 409) {
+          stale = true;
+          setTrial(null);
+          setError('');
+          if (!close) setMessage('This test is no longer active. Showing current network settings.');
+        } else {
+          setError(e.message);
+          return;
+        }
       } finally {
         setBusy(false);
       }
     }
-    if (close) onClose();
+    if (close) { onClose(); return; }
+    if (stale) load();
   }
 
   const url = trial && confirmationURL(trial, mapped);
@@ -162,7 +177,11 @@ function NetworkDialog({ onClose, unsaved }) {
             <Button color="inherit" onClick={() => { portInput.current?.focus(); portInput.current?.select(); }}>Choose another port</Button>
           )}
         </Alert>}
-        {unsaved && <Alert severity="info" sx={{ mb: 2 }}>Save or discard your profile edits before changing the Web UI address.</Alert>}
+        {hasUnsaved && (
+          <Alert severity="info" sx={{ mb: 2 }}>
+            You have unsaved profile edits{unsavedList.length ? ` (${unsavedList.join(', ')})` : ''}. Save or discard them before testing a new Web UI address.
+          </Alert>
+        )}
         {otherDeadline > 0 && <Alert severity="info" role="status" sx={{ mb: 2 }}>A test is open in another tab. Confirm there or wait {seconds} s.</Alert>}
         {message && <Alert severity="info" role="status" sx={{ mb: 2 }}>{message}</Alert>}
         {!network && (busy ? <Typography role="status">Reading network settings…</Typography> : <Button onClick={load}>Try again</Button>)}
@@ -249,7 +268,15 @@ function NetworkDialog({ onClose, unsaved }) {
                 edit(network.default_listen_host, String(network.default_listen_port));
                 addressInput.current?.focus();
               }}>Use defaults</Button>
-              <Button disabled={cannotTest} variant="contained" type="submit" form="network-form">Test address</Button>
+              <Button
+                disabled={cannotTest}
+                title={hasUnsaved ? 'Save or discard unsaved profile edits first' : undefined}
+                variant="contained"
+                type="submit"
+                form="network-form"
+              >
+                Test address
+              </Button>
             </>
           )}
         </DialogActions>
