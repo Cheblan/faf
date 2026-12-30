@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"faf/webui/internal/loras"
 	"faf/webui/internal/models"
 	"faf/webui/internal/profiles"
 	"fmt"
@@ -319,6 +321,22 @@ func (a *app) paths() map[string]any {
 		}
 	}
 	out["weights_arch"] = weightsArch
+	loraArch := make(map[string]string, len(sets["lora"]))
+	for p := range sets["lora"] {
+		baseModel := ""
+		if cfgData, err := os.ReadFile(filepath.Join(p, "adapter_config.json")); err == nil {
+			var cfg struct {
+				Base string `json:"base_model_name_or_path"`
+			}
+			if json.Unmarshal(cfgData, &cfg) == nil {
+				baseModel = cfg.Base
+			}
+		}
+		if arch := loras.InferArch("", filepath.Base(p), p, baseModel); arch != "" {
+			loraArch[p] = arch
+		}
+	}
+	out["lora_arch"] = loraArch
 	return out
 }
 

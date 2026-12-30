@@ -822,8 +822,27 @@ function Option({
     );
   }
 
-  const isPathOption = option.kind === 'path' || option.kind === 'path_or_off';
-  const pathOptions = isPathOption ? (paths?.[option.name] ?? []).filter((p) => !(option.name === 'lora' && p === 'off')) : [];
+function inferLoraPathArch(p, loraArchMap) {
+  if (!p || p === 'off') return '';
+  if (loraArchMap?.[p]) return String(loraArchMap[p]).toLowerCase();
+  const hint = String(p).toLowerCase();
+  if (hint.includes('mistral5') || hint.includes('nemochonk') || hint.includes('breadchonk')) return 'mistral5';
+  if (hint.includes('qwen3.8') || hint.includes('qwen38') || hint.includes('flash-next') || hint.includes('qwen4exp')) return 'qwen4exp';
+  if (hint.includes('qwen4') || hint.includes('qwen4moe') || hint.includes('35b-a3b')) return 'qwen4moe';
+  return '';
+}
+
+const isPathOption = option.kind === 'path' || option.kind === 'path_or_off';
+  const rawPathOptions = isPathOption ? (paths?.[option.name] ?? []) : [];
+  const targetArch = String(arch || '').trim().toLowerCase();
+  const pathOptions =
+    option.name === 'lora'
+      ? rawPathOptions.filter((p) => {
+          if (p === 'off' || p === value) return true;
+          const ea = inferLoraPathArch(p, paths?.lora_arch);
+          return !targetArch || !ea || ea === targetArch;
+        })
+      : rawPathOptions;
   if (isPathOption && pathOptions.length > 0) {
     const displayedPath = option.name === 'lora' && isOffSentinel && !(focused && typedInFocus) ? '' : (value ?? '');
     return (
@@ -858,7 +877,7 @@ function Option({
           }}
           renderOption={({ key, ...props }, opt) => (
             <Box component="li" {...props} key={opt} sx={{ fontFamily: mono, fontSize: '0.8125rem' }}>
-              {opt}
+              {option.name === 'lora' && opt === 'off' ? 'off (no adapter)' : opt}
             </Box>
           )}
           sx={{
