@@ -877,7 +877,7 @@ func (a *app) listDiskModels() []diskModelEntry {
 		}
 		eff, _ := a.values(data)
 		if w := strings.TrimSpace(eff["weights"]); w != "" {
-			d := filepath.Clean(filepath.Dir(w))
+			d := filepath.Clean(filepath.Dir(expandHomePath(w)))
 			linked[d] = append(linked[d], name)
 		}
 	}
@@ -1017,7 +1017,7 @@ func (a *app) deleteWithTarget(name, target string) error {
 		if w == "" {
 			return fail(http.StatusBadRequest, "%s has no weights path configured", name)
 		}
-		if err := a.deleteModelFolderLocked(filepath.Dir(w)); err != nil {
+		if err := a.deleteModelFolderLocked(filepath.Dir(expandHomePath(w))); err != nil {
 			return err
 		}
 	}

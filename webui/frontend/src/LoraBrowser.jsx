@@ -218,6 +218,27 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     return s ? `?${s}` : '';
   }
 
+  function applyCompletedJob(nextJob) {
+    if (!nextJob || nextJob.state !== 'complete') return;
+    onPathsChanged?.(nextJob);
+    setSearchRes((prev) => {
+      if (!prev?.items) return prev;
+      return {
+        ...prev,
+        items: prev.items.map((it) =>
+          sameRepo(it.id, nextJob.repo) && (it.subfolder || '') === (nextJob.subfolder || '')
+            ? { ...it, installed: true, local_path: nextJob.path }
+            : it,
+        ),
+      };
+    });
+    setDirectInfo((prev) =>
+      prev && sameRepo(prev.repo, nextJob.repo) && (prev.subfolder || '') === (nextJob.subfolder || '')
+        ? { ...prev, installed: true, local_path: nextJob.path }
+        : prev,
+    );
+  }
+
   async function loadLocal() {
     const reqId = ++localReqId.current;
     try {
@@ -237,25 +258,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
         }
       }
       if (prevState.current === 'downloading' && data.job?.state && data.job.state !== 'downloading') {
-        if (data.job.state === 'complete') {
-          onPathsChanged?.(data.job);
-          setSearchRes((prev) => {
-            if (!prev?.items) return prev;
-            return {
-              ...prev,
-              items: prev.items.map((it) =>
-                sameRepo(it.id, data.job.repo) && (it.subfolder || '') === (data.job.subfolder || '')
-                  ? { ...it, installed: true, local_path: data.job.path }
-                  : it,
-              ),
-            };
-          });
-          setDirectInfo((prev) =>
-            prev && sameRepo(prev.repo, data.job.repo) && (prev.subfolder || '') === (data.job.subfolder || '')
-              ? { ...prev, installed: true, local_path: data.job.path }
-              : prev,
-          );
-        }
+        applyCompletedJob(data.job);
       } else if (data.job?.state === 'complete' && data.job.path) {
         // Also notify parent if a download finished while the dialog was closed.
         onPathsChanged?.(data.job);
@@ -405,6 +408,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       });
       localReqId.current++;
       setLocal((prev) => mergeLocal(prev, next));
+      if (next.job?.state === 'complete') applyCompletedJob(next.job);
       prevState.current = next.job?.state || 'downloading';
     } catch (err) {
       if (err.status === 429) loadLocal();
@@ -420,6 +424,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       const next = await api(`/api/loras/download/cancel${buildContextQs()}`, { method: 'POST', body: {} });
       localReqId.current++;
       setLocal((prev) => mergeLocal(prev, next));
+      if (next.job?.state === 'complete') applyCompletedJob(next.job);
       prevState.current = next.job?.state || '';
     } catch (err) {
       setDlErr(err.message || 'Could not cancel download.');
@@ -952,11 +957,18 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                   >
                     Download
                   </Button>
-                  {directInfo?.installed && (
-                    <Button size="small" variant="tonal" onClick={() => pickPath(directInfo.local_path)}>
-                      Use installed
-                    </Button>
-                  )}
+                  {(() => {
+                    const directLocalMatch = directInfo
+                      ? local?.items?.find((e) => sameRepo(e.repo, directInfo.repo) && (e.subfolder || '') === (directInfo.subfolder || ''))
+                      : null;
+                    const directInstalled = Boolean(directInfo?.installed || directLocalMatch);
+                    const directInstalledPath = directLocalMatch?.path || directInfo?.local_path;
+                    return directInstalled && directInstalledPath ? (
+                      <Button size="small" variant="tonal" onClick={() => pickPath(directInstalledPath)}>
+                        Use installed
+                      </Button>
+                    ) : null;
+                  })()}
                 </Box>
                 {directErr && <Typography variant="caption" color="error">{directErr}</Typography>}
                 <InspectDetails info={directInfo} />

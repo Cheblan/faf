@@ -151,13 +151,6 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
     `port ${profile.port}`,
   ].filter(Boolean);
 
-  const downloadLabel = download
-    ? download.label === 'Download'
-      ? 'Download files'
-      : download.label === 'Review files'
-        ? 'Fix missing files'
-        : download.label
-    : null;
   const missingWeights = Boolean(profile.missing?.includes('weights'));
   const hasChecksumMismatch = Boolean(profile.path_issues?.some((i) => i.status === 'checksum_mismatch'));
   const hasFixableFiles = Boolean(profile.missing?.length || profile.path_issues?.length);
@@ -165,16 +158,18 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
   const hasAccessIssue = canFixAccess && Boolean(
     profile.path_issues?.some((i) => i.status === 'permission_denied' || i.status === 'protect_home'),
   );
-  const opensDownloads = Boolean(download) && !hasAccessIssue && (hasChecksumMismatch || missingWeights);
+  const downloadLabel = download
+    ? download.label === 'Download'
+      ? 'Download files'
+      : download.label === 'Review files'
+        ? (hasChecksumMismatch ? 'Repair files' : 'Fix missing files')
+        : download.label
+    : null;
   const fixLabel = hasAccessIssue
     ? 'Fix file access'
-    : opensDownloads && hasChecksumMismatch
-      ? 'Repair files'
-      : opensDownloads && missingWeights
-        ? 'Download files'
-        : hasChecksumMismatch
-          ? 'Fix checksum mismatch'
-          : 'Fix missing files';
+    : hasChecksumMismatch
+      ? 'Fix checksum mismatch'
+      : 'Fix missing files';
 
   return (
     <Box
@@ -353,9 +348,9 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
               <Button
                 variant="contained"
                 size="small"
-                startIcon={opensDownloads ? <DownloadRounded /> : <TuneRounded />}
+                startIcon={<TuneRounded />}
                 disabled={offline}
-                onClick={() => (opensDownloads && onOpenDownloads ? onOpenDownloads() : onEdit(profile.name))}
+                onClick={() => onEdit(profile.name)}
                 aria-label={`${fixLabel} for ${profile.name}`}
                 sx={{ minWidth: 94 }}
               >

@@ -395,7 +395,7 @@ func (d *downloadManager) dirForRepoLocked(repo string) string {
 		return ""
 	}
 	for _, e := range d.models {
-		if e.Dir == dirName && !strings.EqualFold(e.Repo, repo) {
+		if strings.EqualFold(e.Dir, dirName) && !strings.EqualFold(e.Repo, repo) {
 			suffix := "-" + shortHex8(strings.ToLower(repo))
 			base := dirName
 			if len(base) > loraMaxDirNameLen-len(suffix) {
@@ -566,10 +566,23 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		if catalogIdx < 0 {
 			d.models = append(d.models, m)
 			catalogIdx = len(d.models) - 1
-		} else if req.VerifyOnly && weights == "" && req.Revision == "" {
-			// Reuse the already-tracked custom bundle for verify-only so its Files/Size are checked instead of cleared.
-			m = d.models[catalogIdx]
-			m.Files = slices.Clone(m.Files)
+		} else if req.VerifyOnly {
+			existing := d.models[catalogIdx]
+			sameRev := ref == "" || ref == existing.pinnedRef || ref == existing.Revision
+			if len(existing.Files) > 0 && sameRev {
+				m = existing
+				m.Files = slices.Clone(existing.Files)
+			}
+		}
+		if req.VerifyOnly && len(m.Files) == 0 {
+			return fail(400, "no tracked file list to verify for %s; download the model first", repo)
+		}
+		if req.VerifyOnly {
+			for _, f := range m.Files {
+				if f.Size <= 0 && f.SHA256 == "" {
+					return fail(400, "missing expected size/checksum for %s; download the model first", f.Name)
+				}
+			}
 		}
 	} else {
 		catalogIdx = slices.IndexFunc(d.models, func(e modelBundle) bool { return e.ID == req.ID })

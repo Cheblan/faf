@@ -684,6 +684,7 @@ type loraTabState struct {
 	searchRes    *loras.SearchResponse
 	searchErr    string
 	searchBusy   bool
+	searchDirty  bool
 	searchSel    int
 	searchOffset int
 	inspections  map[string]loras.InspectResult

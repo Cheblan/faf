@@ -37,7 +37,7 @@ func (t *tui) targetProfileNameLocked() string {
 	if t.settings.profileName != "" {
 		// If profile list has been loaded cleanly and no longer contains the cached profile,
 		// avoid staying stuck on a deleted profile.
-		if t.profErr == "" && len(t.profList) > 0 {
+		if t.profErr == "" && (t.profLoaded || len(t.profList) > 0) {
 			found := false
 			for _, p := range t.profList {
 				if p.Name == t.settings.profileName {
@@ -520,6 +520,7 @@ func (t *tui) startLoraSearch(ctx context.Context) {
 		t.loras = newLoraTabState()
 	}
 	if t.loras.searchBusy {
+		t.loras.searchDirty = true
 		t.mu.Unlock()
 		return
 	}
@@ -548,12 +549,14 @@ func (t *tui) startLoraSearch(ctx context.Context) {
 		res, err := client.Search(ctx, opts, managedRoot, scanDirs)
 		t.mu.Lock()
 		t.loras.searchBusy = false
+		retrigger := t.loras.searchDirty
+		t.loras.searchDirty = false
 		t.loras.rateLimit = client.SnapshotRateLimit()
 		if err != nil {
 			t.loras.searchErr = err.Error()
 			t.notice = err.Error()
 			t.noticeErr = true
-		} else {
+		} else if !retrigger {
 			t.loras.searchRes = &res
 			t.loras.searchSel = 0
 			t.loras.searchOffset = 0
@@ -561,6 +564,10 @@ func (t *tui) startLoraSearch(ctx context.Context) {
 			t.noticeErr = false
 		}
 		t.mu.Unlock()
+		if retrigger {
+			t.startLoraSearch(ctx)
+			return
+		}
 		t.render()
 	}()
 }
@@ -645,7 +652,13 @@ func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub string) {
 			Subfolder: sub,
 			DownloadOpts: loras.DownloadOpts{
 				InUseCheck: func(destDir string) error {
+					if dlCtx.Err() != nil {
+						return dlCtx.Err()
+					}
 					inUseFn := loraInUseMap(dlCtx, o)
+					if dlCtx.Err() != nil {
+						return dlCtx.Err()
+					}
 					if users := inUseFn(destDir); len(users) > 0 {
 						return fmt.Errorf("LoRA in use by %s; stop engine first", strings.Join(users, ", "))
 					}
@@ -680,7 +693,7 @@ func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub string) {
 		}
 		if err != nil {
 			if isCurrent {
-				if errors.Is(err, context.Canceled) {
+				if errors.Is(err, context.Canceled) || dlCtx.Err() != nil {
 					t.notice = "LoRA download cancelled"
 					t.noticeErr = false
 				} else {
@@ -822,6 +835,12 @@ func (t *tui) deleteLoraDir(ctx context.Context, dirName string) {
 			return "", errors.New("cancel active LoRA download before deleting")
 		}
 		inUseFn := loraInUseMap(ctx, o)
+		t.mu.Lock()
+		dlBusy = t.loras.dlBusy
+		t.mu.Unlock()
+		if dlBusy {
+			return "", errors.New("cancel active LoRA download before deleting")
+		}
 		if err := loras.DeleteLocal(managedRoot, dirName, inUseFn); err != nil {
 			return "", err
 		}

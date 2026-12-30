@@ -67,6 +67,7 @@ type tui struct {
 	autostart   bool
 	profList         []profiles.Summary
 	profErr          string
+	profLoaded       bool
 	profSel          int
 	profOffset       int
 	settings         settingsState
@@ -615,6 +616,7 @@ func (t *tui) refresh(ctx context.Context) {
 		}
 	} else {
 		t.profErr = ""
+		t.profLoaded = true
 	}
 	t.active = active
 	t.autostart = state.AutostartOnBoot

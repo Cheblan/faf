@@ -1723,10 +1723,12 @@ func (c *Client) Search(ctx context.Context, opts SearchOpts, managedRoot string
 			RateLimit:    lastRL,
 			Warning:      warning,
 		}
-		c.mu.Lock()
-		c.ensureMapsLocked()
-		c.searchMemo[key] = cachedSearch{resp: res, fetchedAt: time.Now()}
-		c.mu.Unlock()
+		if warning == "" {
+			c.mu.Lock()
+			c.ensureMapsLocked()
+			c.searchMemo[key] = cachedSearch{resp: res, fetchedAt: time.Now()}
+			c.mu.Unlock()
+		}
 		return res, nil
 	})
 	if err != nil {

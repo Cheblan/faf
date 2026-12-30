@@ -371,8 +371,10 @@ function Option({
   const [selectOpen, setSelectOpen] = useState(false);
   const [cleared, setCleared] = useState(false);
   const [focused, setFocused] = useState(false);
+  const [typedInFocus, setTypedInFocus] = useState(false);
   useEffect(() => {
     setCleared(false);
+    setTypedInFocus(false);
   }, [resetKey]);
   const meta = layout?.meta?.[option.name] || {};
   const sliderDef = layout?.sliders?.[option.name];
@@ -819,7 +821,7 @@ function Option({
   const isPathOption = option.kind === 'path' || option.kind === 'path_or_off';
   const pathOptions = isPathOption ? (paths?.[option.name] ?? []).filter((p) => !(option.name === 'lora' && p === 'off')) : [];
   if (isPathOption && pathOptions.length > 0) {
-    const displayedPath = option.name === 'lora' && isOffSentinel && !focused ? '' : (value ?? '');
+    const displayedPath = option.name === 'lora' && isOffSentinel && !(focused && typedInFocus) ? '' : (value ?? '');
     return (
       <Box sx={wrapSx}>
         {header}
@@ -837,7 +839,10 @@ function Option({
           onClose={() => setSelectOpen(false)}
           onChange={(_, next) => onChange(next ?? '')}
           onInputChange={(_, next, reason) => {
-            if (reason === 'input') onChange(next);
+            if (reason === 'input') {
+              setTypedInFocus(true);
+              onChange(next);
+            }
           }}
           filterOptions={(opts, state) => {
             const q = state.inputValue.trim().toLowerCase();
@@ -866,10 +871,12 @@ function Option({
               autoComplete="off"
               onFocus={(e) => {
                 setFocused(true);
+                setTypedInFocus(false);
                 params.onFocus?.(e);
               }}
               onBlur={(e) => {
                 setFocused(false);
+                setTypedInFocus(false);
                 params.onBlur?.(e);
               }}
               slotProps={{
@@ -926,18 +933,18 @@ function Option({
   }
 
   const editableDefault = !option.secret && !isPathOption && option.name !== 'api-key' && option.name !== 'uncensor-spec' && def != null && def !== '';
-  const suppressOff = !focused && isOffSentinel;
+  const suppressOff = isOffSentinel && !(focused && typedInFocus);
   const displayedValue =
     option.name === 'lora' && suppressOff
       ? ''
       : option.name === 'api-key' && suppressOff
         ? ''
-        : option.name === 'uncensor-spec' && (value == null || value === '' || (!focused && value === 'builtin'))
+        : option.name === 'uncensor-spec' && (value == null || value === '' || (value === 'builtin' && !(focused && typedInFocus)))
           ? ''
           : cleared && value == null
             ? ''
             : (value ?? (editableDefault ? def : ''));
-  const maskPassword = option.secret && !reveal && !(option.name === 'api-key' && suppressOff);
+  const maskPassword = option.secret && !reveal && !suppressOff;
 
   return (
     <Box sx={wrapSx}>
@@ -949,9 +956,16 @@ function Option({
         type={maskPassword ? 'password' : 'text'}
         value={displayedValue}
         placeholder={editableDefault ? (cleared ? def : undefined) : defDisplay}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
+        onFocus={() => {
+          setFocused(true);
+          setTypedInFocus(false);
+        }}
+        onBlur={() => {
+          setFocused(false);
+          setTypedInFocus(false);
+        }}
         onChange={(e) => {
+          setTypedInFocus(true);
           setCleared(e.target.value === '');
           onChange(e.target.value);
         }}

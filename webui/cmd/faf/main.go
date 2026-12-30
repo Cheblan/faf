@@ -885,6 +885,10 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		if !*noRestart {
 			sup := supclient.New(o.socket)
 			st, serr := sup.Status(ctx)
+			if *forceRestart && serr != nil {
+				emitError(o, "faf profiles use", fmt.Errorf("activated %s, but restart failed: %w", name, serr))
+				return 1
+			}
 			if serr == nil && (st.IsRunning() || *forceRestart) {
 				if err := sup.Restart(ctx); err != nil {
 					emitError(o, "faf profiles use", fmt.Errorf("activated %s, but restart failed: %w", name, err))
