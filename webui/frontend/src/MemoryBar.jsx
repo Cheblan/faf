@@ -518,11 +518,12 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
       </Box>
 
       {/* Stacked bar + ram-margin threshold marker */}
-      <Box sx={{ position: 'relative', pt: marginLeftPct != null ? 0.5 : 0, pb: marginLeftPct != null ? 0.5 : 0 }}>
+      <Box sx={{ position: 'relative', pt: loadingLeftPct != null ? 2.75 : marginLeftPct != null ? 0.5 : 0, pb: marginLeftPct != null ? 0.5 : 0 }}>
         <Box
           role="img"
           aria-label={`Memory usage: ${fmtBytes(usedRaw)} of ${fmtBytes(total)}`}
           sx={{
+            position: 'relative',
             display: 'flex',
             alignItems: 'stretch',
             height: compact ? 16 : 22,
@@ -584,15 +585,55 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
               <Box sx={{ flex: 1, minWidth: 0 }} />
             </Tooltip>
           )}
-        </Box>
-
-        {loadingLeftPct != null && (
-          <Tooltip title={`Currently allocated in host RAM: ${fmtBytes(loadingProgressBytes)}`} arrow placement="top" enterTouchDelay={0}>
+          {loadingLeftPct != null && (
             <Box
               aria-hidden
               sx={(theme) => ({
                 position: 'absolute',
                 top: 0,
+                bottom: 0,
+                left: `${loadingLeftPct}%`,
+                right: 0,
+                bgcolor: mix(theme.vars.palette.md.surface, 58),
+                pointerEvents: 'none',
+                transition: 'left 260ms cubic-bezier(.2, 0, 0, 1)',
+              })}
+            />
+          )}
+        </Box>
+
+        {loadingLeftPct != null && (
+          <>
+            <Box
+              aria-hidden
+              sx={(theme) => ({
+                position: 'absolute',
+                top: 0,
+                left: `${loadingLeftPct}%`,
+                transform: loadingLeftPct < 10 ? 'translateX(0)' : loadingLeftPct > 90 ? 'translateX(-100%)' : 'translateX(-50%)',
+                px: 0.75,
+                py: '1px',
+                borderRadius: '6px',
+                bgcolor: theme.vars.palette.md.onSurface,
+                color: theme.vars.palette.md.surface,
+                fontFamily: mono,
+                fontSize: '0.68rem',
+                fontWeight: 700,
+                lineHeight: 1.35,
+                whiteSpace: 'nowrap',
+                fontVariantNumeric: 'tabular-nums',
+                transition: 'left 260ms cubic-bezier(.2, 0, 0, 1)',
+                pointerEvents: 'none',
+                zIndex: 4,
+              })}
+            >
+              {fmtBytes(loadingProgressBytes)} loaded
+            </Box>
+            <Box
+              aria-hidden
+              sx={(theme) => ({
+                position: 'absolute',
+                top: 19,
                 bottom: 0,
                 left: `${loadingLeftPct}%`,
                 width: '3px',
@@ -601,10 +642,11 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
                 bgcolor: theme.vars.palette.md.onSurface,
                 boxShadow: `0 0 0 1px ${theme.vars.palette.md.surface}`,
                 transition: 'left 260ms cubic-bezier(.2, 0, 0, 1)',
+                pointerEvents: 'none',
                 zIndex: 3,
               })}
             />
-          </Tooltip>
+          </>
         )}
 
         {marginLeftPct != null && (
@@ -618,7 +660,7 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
               aria-hidden
               sx={(theme) => ({
                 position: 'absolute',
-                top: 0,
+                top: loadingLeftPct != null ? 22 : 0,
                 bottom: 0,
                 left: `${marginLeftPct}%`,
                 width: '2px',
