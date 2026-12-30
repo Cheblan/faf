@@ -647,3 +647,42 @@ func TestTargetProfileActiveAndDeletedAndTotalCapacityValidation(t *testing.T) {
 		t.Fatalf("expected total-capacity=0 (unconstrained) accepted, got %q", msg)
 	}
 }
+
+func TestModelsRMRefusesReservedDirsAndReorderFlagsPreservesDashDash(t *testing.T) {
+	modelsDir := t.TempDir()
+	profDir := t.TempDir()
+	for _, reserved := range []string{"loras", "prompt-cache"} {
+		dir := filepath.Join(modelsDir, reserved)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut strings.Builder
+		o := globalOpts{profiles: profDir, modelsDir: modelsDir, out: &out, errOut: &errOut}
+		if code := cmdModelsRM(o, []string{reserved, "-y"}); code != 2 {
+			t.Fatalf("cmdModelsRM(%q) exit=%d, want 2", reserved, code)
+		}
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("expected reserved dir %q preserved, err=%v", reserved, err)
+		}
+	}
+
+	got := reorderFlagsFor(nil, []string{"--", "-foo", "bar"})
+	if strings.Join(got, " ") != "-- -foo bar" {
+		t.Fatalf("reorderFlagsFor dropped --: got %v", got)
+	}
+
+	st := settingsState{
+		values:  map[string]string{"prompt-cache-idle-s": "30000"},
+		changes: map[string]*string{},
+		options: []profiles.Option{{Name: "prompt-cache-idle-s", Kind: "int", Default: "0"}},
+		filter:  "prompt-cache-idle-s",
+		loaded:  true,
+	}
+	st.move(0)
+	if handled, errMsg := st.stepValue(1); !handled || errMsg != "" {
+		t.Fatalf("stepValue overflow: handled=%v err=%q", handled, errMsg)
+	}
+	if gotVal := st.effectiveValue("prompt-cache-idle-s"); gotVal != "30000" {
+		t.Fatalf("expected out-of-range prompt-cache-idle-s preserved at 30000, got %q", gotVal)
+	}
+}

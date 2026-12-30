@@ -50,6 +50,11 @@ function afterClear(lines, cleared) {
     const offset = cleared.length - n;
     if (cleared.slice(offset).every((line, i) => line === lines[i])) return lines.slice(n);
   }
+  // Fallback for 1-2 overlapping trailing lines remaining after window rollover.
+  for (let n = Math.min(anchorLen - 1, lines.length, cleared.length); n >= 1; n--) {
+    const offset = cleared.length - n;
+    if (cleared.slice(offset).every((line, i) => line === lines[i])) return lines.slice(n);
+  }
   return lines;
 }
 

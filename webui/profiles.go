@@ -552,7 +552,7 @@ func (s *profileSummary) modelFiles(effective, own map[string]string) []pathChec
 	if v := strings.TrimSpace(effective["vision"]); v != "" && v != "off" {
 		if v == "on" {
 			if s.WeightsOK && (!mistral || own["vision"] != "") {
-				dir := filepath.Dir(*s.Weights)
+				dir := filepath.Dir(expandHomePath(*s.Weights))
 				tower := filepath.Join(dir, "vision.faf")
 				if !mistral && !isFile(tower) && isFile(filepath.Join(dir, "vision.strixw")) {
 					tower = filepath.Join(dir, "vision.strixw")

@@ -349,6 +349,7 @@ export default function App() {
     setPending(action);
     try {
       await api('/api/engine', { method: 'POST', body: { action, profile } });
+      if (action === 'start') markSetupDone();
       await refresh();
     } catch (e) {
       notify(e.message);

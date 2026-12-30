@@ -556,6 +556,9 @@ func (s *settingsState) stepValue(delta int) (handled bool, errMsg string) {
 				return false, ""
 			}
 			v := parseSliderFloat(cur, opt.Default, float64(slider.Stops[0]))
+			if (delta > 0 && v > float64(slider.Stops[len(slider.Stops)-1])) || (delta < 0 && v < float64(slider.Stops[0])) {
+				return true, ""
+			}
 			idx := nearestStopIndex(slider.Stops, v)
 			nextIdx := min(max(idx+delta, 0), len(slider.Stops)-1)
 			return true, s.setValue(opt.Name, strconv.Itoa(slider.Stops[nextIdx]))

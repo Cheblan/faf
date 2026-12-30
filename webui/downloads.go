@@ -566,6 +566,10 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		if catalogIdx < 0 {
 			d.models = append(d.models, m)
 			catalogIdx = len(d.models) - 1
+		} else if req.VerifyOnly && weights == "" && req.Revision == "" {
+			// Reuse the already-tracked custom bundle for verify-only so its Files/Size are checked instead of cleared.
+			m = d.models[catalogIdx]
+			m.Files = slices.Clone(m.Files)
 		}
 	} else {
 		catalogIdx = slices.IndexFunc(d.models, func(e modelBundle) bool { return e.ID == req.ID })
@@ -587,14 +591,14 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.cancel = nil
-		d.models[catalogIdx].Files = m.Files
-		d.models[catalogIdx].Size = m.Size
-		if m.Format != "" {
-			d.models[catalogIdx].Format = m.Format
-			d.job.Format = m.Format
-		}
 		switch {
 		case err == nil:
+			d.models[catalogIdx].Files = m.Files
+			d.models[catalogIdx].Size = m.Size
+			if m.Format != "" {
+				d.models[catalogIdx].Format = m.Format
+				d.job.Format = m.Format
+			}
 			if m.Custom {
 				d.models[catalogIdx].pinnedRef = m.pinnedRef
 			}
@@ -606,6 +610,12 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		default:
 			d.job.State, d.job.Error = "failed", err.Error()
 			if errors.Is(err, errExistingChecksum) || errors.Is(err, errIncompatibleFaf) {
+				d.models[catalogIdx].Files = m.Files
+				d.models[catalogIdx].Size = m.Size
+				if m.Format != "" {
+					d.models[catalogIdx].Format = m.Format
+					d.job.Format = m.Format
+				}
 				if m.Custom {
 					d.models[catalogIdx].pinnedRef = m.pinnedRef
 				}

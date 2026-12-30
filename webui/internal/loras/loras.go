@@ -1535,9 +1535,19 @@ func (c *Client) fetchSearchPage(ctx context.Context, q url.Values, source strin
 
 func findInstalledPath(managedRoot string, scanDirs []string, repo, subfolder string) (string, bool) {
 	if managedRoot != "" {
+		baseName := DirName(repo, subfolder)
 		_, dir := ResolveDir(managedRoot, repo, subfolder)
 		if HasFiles(dir) {
 			return dir, true
+		}
+		disDir := filepath.Join(managedRoot, DisambiguateDir(baseName, repo, subfolder))
+		if disDir != dir && HasFiles(disDir) {
+			if metaBytes, err := os.ReadFile(filepath.Join(disDir, MetaFile)); err == nil {
+				var m Meta
+				if json.Unmarshal(metaBytes, &m) == nil && strings.EqualFold(m.Repo, repo) && m.Subfolder == subfolder {
+					return disDir, true
+				}
+			}
 		}
 	}
 	for _, d := range scanDirs {

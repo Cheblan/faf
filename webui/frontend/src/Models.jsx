@@ -165,14 +165,16 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
   const hasAccessIssue = canFixAccess && Boolean(
     profile.path_issues?.some((i) => i.status === 'permission_denied' || i.status === 'protect_home'),
   );
-  const opensDownloads = !hasAccessIssue && (hasChecksumMismatch || missingWeights);
+  const opensDownloads = Boolean(download) && !hasAccessIssue && (hasChecksumMismatch || missingWeights);
   const fixLabel = hasAccessIssue
     ? 'Fix file access'
-    : hasChecksumMismatch
+    : opensDownloads && hasChecksumMismatch
       ? 'Repair files'
-      : missingWeights
+      : opensDownloads && missingWeights
         ? 'Download files'
-        : 'Fix missing files';
+        : hasChecksumMismatch
+          ? 'Fix checksum mismatch'
+          : 'Fix missing files';
 
   return (
     <Box

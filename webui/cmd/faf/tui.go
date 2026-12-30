@@ -914,7 +914,7 @@ func (t *tui) editSelectedProfile(ctx context.Context) {
 	t.editProfileByName(ctx, name)
 }
 
-func (t *tui) editProfileByName(ctx context.Context, name string) {
+func (t *tui) editProfileByName(ctx context.Context, name string) bool {
 	t.mu.Lock()
 	var (
 		unreadable bool
@@ -930,22 +930,22 @@ func (t *tui) editProfileByName(ctx context.Context, name string) {
 	t.mu.Unlock()
 	if !found {
 		t.setNotice(fmt.Sprintf("profile %s not found in list", name), true)
-		return
+		return false
 	}
 	if unreadable {
 		t.setNotice(name+" unreadable — run: "+t.chmodHint(), true)
-		return
+		return false
 	}
 	confPath := filepath.Join(t.profDir, name)
 	editor := resolveEditor()
 	if editor == "" {
 		t.setNotice("no editor found (install nano or set $EDITOR)", true)
-		return
+		return false
 	}
 	cmd, err := editorCommand(editor, confPath)
 	if err != nil {
 		t.setNotice("editor error: "+err.Error(), true)
-		return
+		return false
 	}
 
 	// Pause key reader cleanly via handshake before leaving alt screen so editor gets all input.
@@ -986,7 +986,7 @@ func (t *tui) editProfileByName(ctx context.Context, name string) {
 		t.mu.Lock()
 		t.fatalErr = errors.New(msg)
 		t.mu.Unlock()
-		return
+		return false
 	}
 	t.outMu.Lock()
 	_, _ = os.Stdout.WriteString("\x1b[?1049h\x1b[?25l\x1b[?2004h")
@@ -1017,6 +1017,7 @@ func (t *tui) editProfileByName(ctx context.Context, name string) {
 		t.setNotice(name+": saved", false)
 	}
 	t.refresh(ctx)
+	return true
 }
 
 func (t *tui) handleKey(ctx context.Context, k string) bool {

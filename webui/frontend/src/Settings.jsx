@@ -841,7 +841,7 @@ function Option({
           }}
           filterOptions={(opts, state) => {
             const q = state.inputValue.trim().toLowerCase();
-            if (!q || state.inputValue === displayedPath) return opts;
+            if (!q || opts.includes(state.inputValue)) return opts;
             return opts.filter((o) => o.toLowerCase().includes(q));
           }}
           renderOption={({ key, ...props }, opt) => (
@@ -1226,6 +1226,7 @@ function Editor({
   const [switchingRam, setSwitchingRam] = useState(false);
   const [failure, setFailure] = useState(null);
   const [savedSince, setSavedSince] = useState(undefined);
+  const [dismissedStaleKey, setDismissedStaleKey] = useState(null);
   const [resetSeq, setResetSeq] = useState(0);
 
   // Without the checker there is no schema: show the file, read only.
@@ -1333,6 +1334,7 @@ function Editor({
     try {
       setDoc(await api(profileUrl(name), { method: 'PUT', body }));
       discard();
+      setDismissedStaleKey(null);
       const isActive = engine.profile === name && ['running', 'starting'].includes(engine.status);
       if (isActive) setSavedSince(engine.since);
       else notify(`Saved ${name}`);
@@ -1357,6 +1359,7 @@ function Editor({
       });
       setDoc(next);
       setText(null);
+      setDismissedStaleKey(null);
       if (engine.profile === name && ['running', 'starting'].includes(engine.status)) setSavedSince(engine.since);
       notify(`Switched ${name} prompt-cache to ram`);
       refresh();
@@ -1382,12 +1385,17 @@ function Editor({
     });
   };
 
+  const hiddenByArch = new Set(layout.hidden_by_arch?.[activeArch] ?? []);
+  const hiddenEditCount = mode === 'form' ? Object.keys(changes).filter((k) => hiddenByArch.has(k)).length : 0;
+
   // Offer a restart while the engine process predating the save is still running (or backend marks stale).
+  const staleKey = `${engine.since ?? ''}:${doc?.version ?? ''}`;
   const offerRestart =
     !dirty &&
     engine.profile === name &&
     !['starting', 'stopping'].includes(engine.status) &&
-    ((savedSince !== undefined && savedSince === engine.since) || Boolean(engine.stale));
+    ((savedSince !== undefined && savedSince === engine.since) ||
+      (Boolean(engine.stale) && dismissedStaleKey !== staleKey));
 
   const isRunningProfile = engine.profile === name && engine.status === 'running';
 
@@ -1696,11 +1704,19 @@ function Editor({
                     : 'Saved. Restart to apply.'
                   : mode === 'raw'
                     ? 'Unsaved changes'
-                    : `${edits} unsaved ${edits === 1 ? 'change' : 'changes'}`}
+                    : hiddenEditCount > 0
+                      ? `${edits} unsaved ${edits === 1 ? 'change' : 'changes'} (${hiddenEditCount} hidden for ${activeArch})`
+                      : `${edits} unsaved ${edits === 1 ? 'change' : 'changes'}`}
               </Typography>
               {offerRestart ? (
                 <>
-                  <Button variant="text" onClick={() => setSavedSince(undefined)}>
+                  <Button
+                    variant="text"
+                    onClick={() => {
+                      setSavedSince(undefined);
+                      setDismissedStaleKey(staleKey);
+                    }}
+                  >
                     Later
                   </Button>
                   <Button

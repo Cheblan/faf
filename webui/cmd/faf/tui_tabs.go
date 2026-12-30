@@ -132,6 +132,46 @@ func (t *tui) refreshLoras(ctx context.Context) {
 	t.loras.local = entries
 	t.loras.localErr = ""
 	t.loras.activeLoraDir = activeStatus.loraDir
+	// Reconcile cached Browse HF and inspection entries against what is actually on disk.
+	installedByPath := make(map[string]string, len(entries))
+	installedByRepoSub := make(map[string]string, len(entries))
+	for _, e := range entries {
+		norm := normalizeLoraPath(e.Path)
+		installedByPath[norm] = e.Path
+		if e.Repo != "" {
+			key := strings.ToLower(e.Repo) + "|" + e.Subfolder
+			installedByRepoSub[key] = e.Path
+		}
+	}
+	if t.loras.searchRes != nil {
+		for i := range t.loras.searchRes.Items {
+			it := &t.loras.searchRes.Items[i]
+			repoSubKey := strings.ToLower(it.ID) + "|" + it.Subfolder
+			if p, ok := installedByRepoSub[repoSubKey]; ok {
+				it.Installed = true
+				it.LocalPath = p
+			} else if it.LocalPath != "" {
+				if _, ok := installedByPath[normalizeLoraPath(it.LocalPath)]; !ok {
+					it.Installed = false
+					it.LocalPath = ""
+				}
+			}
+		}
+	}
+	for k, ins := range t.loras.inspections {
+		repoSubKey := strings.ToLower(ins.Repo) + "|" + ins.Subfolder
+		if p, ok := installedByRepoSub[repoSubKey]; ok {
+			ins.Installed = true
+			ins.LocalPath = p
+			t.loras.inspections[k] = ins
+		} else if ins.LocalPath != "" {
+			if _, ok := installedByPath[normalizeLoraPath(ins.LocalPath)]; !ok {
+				ins.Installed = false
+				ins.LocalPath = ""
+				t.loras.inspections[k] = ins
+			}
+		}
+	}
 	if t.loras.localSel >= len(entries) {
 		t.loras.localSel = max(0, len(entries)-1)
 	}
@@ -447,14 +487,16 @@ func (t *tui) handleSettingsKey(ctx context.Context, k string) bool {
 			return false
 		}
 		t.mu.Unlock()
-		t.editProfileByName(ctx, name)
+		ran := t.editProfileByName(ctx, name)
 		t.mu.Lock()
 		fatal := t.fatalErr != nil
 		t.mu.Unlock()
 		if fatal {
 			return true
 		}
-		t.openSettingsForProfile(name)
+		if ran {
+			t.openSettingsForProfile(name)
+		}
 	}
 	return false
 }

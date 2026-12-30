@@ -648,6 +648,17 @@
     },
     {
       "targets": [
+        "prompt-cache-checkpoints",
+        "prompt-cache-delta-max-tokens"
+      ],
+      "when_key": "prompt-cache",
+      "default_value": "on",
+      "op": "eq",
+      "value": "off",
+      "reason": "Prompt cache is disabled."
+    },
+    {
+      "targets": [
         "ngram-cache-rows"
       ],
       "when_key": "ngram-in-ram",

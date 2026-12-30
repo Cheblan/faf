@@ -500,13 +500,13 @@ func cmdLorasPull(ctx context.Context, o globalOpts, args []string) int {
 
 	rawRef := fs.Arg(0)
 	managedRoot, _ := loraScanDirs(o)
-	inUseFn := loraInUseMap(ctx, o)
 	req := loras.DownloadRequest{
 		Repo:      rawRef,
 		Revision:  *revision,
 		Subfolder: *subfolder,
 		DownloadOpts: loras.DownloadOpts{
 			InUseCheck: func(destDir string) error {
+				inUseFn := loraInUseMap(ctx, o)
 				if users := inUseFn(destDir); len(users) > 0 {
 					return &loras.StatusError{
 						Status: http.StatusConflict,

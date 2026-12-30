@@ -1044,8 +1044,8 @@ func cmdModelsRM(o globalOpts, args []string) int {
 	if entry, ok, err := models.FindCatalog(ref); err == nil && ok {
 		dirName = entry.Dir
 	}
-	if dirName == "" || dirName == "." || dirName == ".." || strings.ContainsAny(dirName, `/\`) {
-		emitErrorMsg(o, "faf models rm", fmt.Sprintf("invalid model directory %q", ref))
+	if !models.ValidDirName(dirName) {
+		emitErrorMsg(o, "faf models rm", fmt.Sprintf("invalid or reserved model directory %q", ref))
 		return 2
 	}
 	root := filepath.Clean(*modelsDir)
@@ -1442,11 +1442,13 @@ func isTTY(f *os.File) bool {
 // reorderFlagsFor moves recognized flags (with their values if non-bool) before
 // positional arguments. -h/--help and unknown flags never consume the next arg.
 func reorderFlagsFor(fs *flag.FlagSet, args []string) []string {
-	var flags, pos []string
+	var flags, pos, afterDash []string
+	hasDashDash := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			pos = append(pos, args[i+1:]...)
+			hasDashDash = true
+			afterDash = append(afterDash, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
@@ -1472,7 +1474,12 @@ func reorderFlagsFor(fs *flag.FlagSet, args []string) []string {
 			pos = append(pos, a)
 		}
 	}
-	return append(flags, pos...)
+	out := append(flags, pos...)
+	if hasDashDash {
+		out = append(out, "--")
+		out = append(out, afterDash...)
+	}
+	return out
 }
 
 func nonEmpty(s, fallback string) string {

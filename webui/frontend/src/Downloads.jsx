@@ -143,7 +143,7 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
       if (model.installed && !running) body.verify_only = true;
       const next = await api(running ? '/api/downloads/cancel' : '/api/downloads', { method: 'POST', body });
       setCatalog(next);
-      if (!running && !model.installed && next.job) onStarted?.();
+      if (!running && next.job && (!model.installed || (body.verify_only && next.job.state === 'complete'))) onStarted?.();
       if (next.job?.state === 'complete') refresh();
     } catch (e) {
       setError(e.message);
@@ -154,7 +154,7 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
   }
 
   const startCustom = async ({ repo, weights, revision: pinnedRevision, url }) => {
-    if (busy) return;
+    if (busy) return false;
     revision.current++;
     setBusy(true);
     setError('');
@@ -163,9 +163,11 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
       setCatalog(next);
       if (next.job) onStarted?.();
       if (next.job?.id) setSelected(next.job.id);
+      return true;
     } catch (e) {
       setError(e.message);
       if (!visible.current) notify(e.message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -215,9 +217,8 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
     setTab('presets');
   }
 
-  function handleSelectCustom(req) {
-    setTab('presets');
-    startCustom(req);
+  async function handleSelectCustom(req) {
+    if (await startCustom(req)) setTab('presets');
   }
 
   const onPresets = tab === 'presets';

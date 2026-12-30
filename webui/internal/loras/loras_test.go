@@ -539,4 +539,19 @@ func TestNormalizePathTildeAndHeaderObjectAndHardCooldown(t *testing.T) {
 	if err != nil || repo != "owner/repo" || rev != "feature/foo" || sub != "sub-dir" {
 		t.Fatalf("ResolveHFInput(%%2F branch) = (%q, %q, %q, %v)", repo, rev, sub, err)
 	}
+
+	// Disambiguated <dir>-<hash8> LoRA remains discoverable after colliding directory is deleted.
+	managed := t.TempDir()
+	disName := DisambiguateDir(DirName("owner-foo/bar", ""), "owner-foo/bar", "")
+	disDir := filepath.Join(managed, disName)
+	if err := os.MkdirAll(disDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(disDir, "adapter_config.json"), []byte(`{}`), 0o644)
+	_ = os.WriteFile(filepath.Join(disDir, "adapter_model.safetensors"), []byte("1234567890123456"), 0o644)
+	metaBytes, _ := json.Marshal(Meta{Repo: "owner-foo/bar"})
+	_ = os.WriteFile(filepath.Join(disDir, MetaFile), metaBytes, 0o644)
+	if foundPath, ok := findInstalledPath(managed, nil, "owner-foo/bar", ""); !ok || foundPath != disDir {
+		t.Fatalf("findInstalledPath disambiguated = (%q, %v), want (%q, true)", foundPath, ok, disDir)
+	}
 }

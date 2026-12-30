@@ -197,6 +197,8 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   const [inspectErrs, setInspectErrs] = useState({});
   const [selectedSubs, setSelectedSubs] = useState({});
   const [dlErr, setDlErr] = useState('');
+  const [dlBusy, setDlBusy] = useState(false);
+  const dlBusyRef = useRef(false);
   const [delBusy, setDelBusy] = useState('');
   const defaultsApplied = useRef('');
   const userEditedSearchRef = useRef(false);
@@ -392,6 +394,9 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   }
 
   async function startDownload(repo, revision = '', subfolder = '') {
+    if (dlBusyRef.current) return;
+    dlBusyRef.current = true;
+    setDlBusy(true);
     setDlErr('');
     try {
       const next = await api(`/api/loras/download${buildContextQs()}`, {
@@ -404,6 +409,9 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     } catch (err) {
       if (err.status === 429) loadLocal();
       setDlErr(err.message || 'Could not start download.');
+    } finally {
+      dlBusyRef.current = false;
+      setDlBusy(false);
     }
   }
 
@@ -884,7 +892,8 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                                   size="small"
                                   variant="contained"
                                   startIcon={<DownloadRounded />}
-                                  disabled={downloading || (info && !info.compatible)}
+                                  loading={dlBusy}
+                                  disabled={dlBusy || downloading || (info && !info.compatible)}
                                   onClick={() => startDownload(item.id, '', sub)}
                                 >
                                   Download
@@ -937,7 +946,8 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                     size="small"
                     variant="contained"
                     startIcon={<DownloadRounded />}
-                    disabled={!directRepo.trim() || downloading || (directInfo && !directInfo.compatible)}
+                    loading={dlBusy}
+                    disabled={!directRepo.trim() || dlBusy || downloading || (directInfo && !directInfo.compatible)}
                     onClick={() => startDownload(directRepo.trim(), directInfo?.revision || '', directInfo?.subfolder || '')}
                   >
                     Download
