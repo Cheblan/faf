@@ -219,7 +219,7 @@ function buildModel(memory, preview, idleSysBytes = 0) {
         mode = 'estimated';
       }
 
-      const knownNgramBytes = liveEng.ngram_bytes || profile?.ngram_bytes || 0;
+      const knownNgramBytes = liveEng.ngram_bytes || profile?.ngram_bytes || fileSizes?.ngram_bytes || 0;
       const rawCacheRows = pEff['ngram-cache-rows'];
       const estRowCache = estimateNgramRowCacheBytes(arch, rawCacheRows);
       if (arch !== 'mistral5' && nextNgramOn !== Boolean(liveEng.ngram_in_ram)) {
@@ -278,7 +278,7 @@ function buildModel(memory, preview, idleSysBytes = 0) {
 
       if (arch !== 'mistral5') {
         if (nextNgramOn) {
-          ngram = profile?.ngram_bytes ?? snap.ngram_bytes ?? 0;
+          ngram = profile?.ngram_bytes || snap.ngram_bytes || fileSizes?.ngram_bytes || 0;
           ngramDetail = 'Full n-gram table in RAM';
         } else {
           const rawCacheRows = pEff['ngram-cache-rows'];
@@ -311,8 +311,8 @@ function buildModel(memory, preview, idleSysBytes = 0) {
         kvDetail = `Estimated (${nextSlots} ${Number(nextSlots) === 1 ? 'slot' : 'slots'} · ${count(nextPool)} pool · ${nextKvPrec})`;
       }
       if (arch !== 'mistral5') {
-        if (nextNgramOn && profile.ngram_bytes) {
-          ngram = profile.ngram_bytes;
+        if (nextNgramOn && (profile.ngram_bytes || fileSizes?.ngram_bytes)) {
+          ngram = profile.ngram_bytes || fileSizes.ngram_bytes;
           ngramDetail = 'Full n-gram table in RAM';
         } else if (!nextNgramOn) {
           const rawCacheRows = pEff['ngram-cache-rows'];

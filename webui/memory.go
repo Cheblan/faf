@@ -57,6 +57,7 @@ type engineMemory struct {
 type profileFileSizes struct {
 	VisionBytes uint64 `json:"vision_bytes,omitempty"`
 	LoraBytes   uint64 `json:"lora_bytes,omitempty"`
+	NgramBytes  uint64 `json:"ngram_bytes,omitempty"`
 }
 
 type memoryReply struct {
@@ -352,7 +353,10 @@ func (a *app) profileFileSizesAll() map[string]profileFileSizes {
 		if loraDir := strings.TrimSpace(vals["lora"]); loraDir != "" && !strings.EqualFold(loraDir, "off") {
 			fs.LoraBytes = loraBF16Bytes(filepath.Join(loraDir, "adapter_model.safetensors"))
 		}
-		if fs.VisionBytes > 0 || fs.LoraBytes > 0 {
+		if ngramPath := expandHomePath(vals["ngram"]); ngramPath != "" {
+			fs.NgramBytes = statFileBytes(ngramPath)
+		}
+		if fs.VisionBytes > 0 || fs.LoraBytes > 0 || fs.NgramBytes > 0 {
 			out[pname] = fs
 		}
 	}
