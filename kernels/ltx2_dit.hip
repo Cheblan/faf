@@ -39,11 +39,14 @@ __global__ void __launch_bounds__(kThreads) k_mod_ss(const uint16_t *x, const ui
 
 __global__ void __launch_bounds__(kThreads) k_mod_ss_col(const uint16_t *x, const uint16_t *scale,
                                                         const uint16_t *shift, uint16_t *out, int64_t n,
-                                                        int64_t d) {
+                                                        int64_t d, int64_t stride) {
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
         int64_t c = i % d;
-        out[i] = f32_to_bf16_bits(bf16_bits_to_f32(x[i]) * (1.0f + bf16_bits_to_f32(scale[c])) +
-                                  bf16_bits_to_f32(shift[c]));
+        // stride=0 -> single [d] row broadcast over all rows (uniform temb); stride>0 -> per-token
+        // row of a [rows, stride] adaLN param buffer (per-token timestep, e.g. I2V frame-0 pinning).
+        int64_t si = (i / d) * stride + c;
+        out[i] = f32_to_bf16_bits(bf16_bits_to_f32(x[i]) * (1.0f + bf16_bits_to_f32(scale[si])) +
+                                  bf16_bits_to_f32(shift[si]));
     }
 }
 
@@ -243,10 +246,11 @@ __global__ void __launch_bounds__(kThreads) k_add_scaled_row(const uint16_t *x, 
 // g is a single [d] row broadcast over all n elements (uniform adaLN gate rows).
 __global__ void __launch_bounds__(kThreads) k_add_scaled_col(const uint16_t *x, const uint16_t *y,
                                                              const uint16_t *g, uint16_t *out, int64_t n,
-                                                             int64_t d) {
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x)
-        out[i] = f32_to_bf16_bits(bf16_bits_to_f32(x[i]) +
-                                  bf16_bits_to_f32(y[i]) * bf16_bits_to_f32(g[i % d]));
+                                                             int64_t d, int64_t stride) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        int64_t gi = (i / d) * stride + (i % d);  // stride=0 -> single [d] row; else per-token row
+        out[i] = f32_to_bf16_bits(bf16_bits_to_f32(x[i]) + bf16_bits_to_f32(y[i]) * bf16_bits_to_f32(g[gi]));
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) k_row_add(const uint16_t *a, const uint16_t *b, uint16_t *out,
@@ -372,15 +376,15 @@ void ltx2_mod_ss(const void *x, const void *scale, const void *shift, void *out,
     STRIX_HIP_CHECK_LAUNCH("ltx2_mod_ss", act_name(act), " n=", n);
 }
 
-void ltx2_mod_ss_col(const void *x, const void *scale, const void *shift, void *out, int64_t n, int64_t d, Act act,
-                     hipStream_t stream) {
+void ltx2_mod_ss_col(const void *x, const void *scale, const void *shift, void *out, int64_t n, int64_t d,
+                     int64_t stride, Act act, hipStream_t stream) {
     STRIX_CHECK(x != nullptr && scale != nullptr && shift != nullptr && out != nullptr,
                 "ltx2_mod_ss_col: null pointer");
     STRIX_CHECK(n >= 1 && d >= 1 && n <= kMaxElems, "ltx2_mod_ss_col: n = ", n, " d = ", d);
     STRIX_CHECK(act == Act::BF16, "ltx2_mod_ss_col: activation dtype must be BF16, got ", (int)act);
     const int64_t blocks = grid_for(n);
     k_mod_ss_col<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, (const uint16_t *)scale,
-                                                  (const uint16_t *)shift, (uint16_t *)out, n, d);
+                                                  (const uint16_t *)shift, (uint16_t *)out, n, d, stride);
     STRIX_HIP_CHECK_LAUNCH("ltx2_mod_ss_col", act_name(act), " n=", n, " d=", d);
 }
 
@@ -486,14 +490,14 @@ void ltx2_add_scaled(const void *x, const void *y, const void *g, void *out, int
     STRIX_HIP_CHECK_LAUNCH("ltx2_add_scaled", act_name(act), " n=", n);
 }
 
-void ltx2_add_scaled_col(const void *x, const void *y, const void *g, void *out, int64_t n, int64_t d, Act act,
-                         hipStream_t stream) {
+void ltx2_add_scaled_col(const void *x, const void *y, const void *g, void *out, int64_t n, int64_t d,
+                         int64_t stride, Act act, hipStream_t stream) {
     STRIX_CHECK(x != nullptr && y != nullptr && g != nullptr && out != nullptr, "ltx2_add_scaled_col: null pointer");
     STRIX_CHECK(n >= 1 && d >= 1 && n <= kMaxElems, "ltx2_add_scaled_col: n = ", n, " d = ", d);
     STRIX_CHECK(act == Act::BF16, "ltx2_add_scaled_col: activation dtype must be BF16, got ", (int)act);
     const int64_t blocks = grid_for(n);
     k_add_scaled_col<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, (const uint16_t *)y,
-                                                      (const uint16_t *)g, (uint16_t *)out, n, d);
+                                                      (const uint16_t *)g, (uint16_t *)out, n, d, stride);
     STRIX_HIP_CHECK_LAUNCH("ltx2_add_scaled_col", act_name(act), " n=", n, " d=", d);
 }
 

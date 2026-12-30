@@ -246,6 +246,23 @@ public:
             for (float &v : xa) v = dist(rng);
         }
 
+        // ---- I2V (image-to-video): when a frame-0 image latent is supplied, pin latent frame 0 to it
+        // and denoise the remaining frames around the fixed first frame. The latent is the normalized
+        // [Hp*Wp, 128] packed image encode (row = h*Wp + w), matching xv's frame-0 row layout. Fed via
+        // an env var for now; the in-engine VAE encoder will supply it from a request image.
+        const char *i2v_f0_path = std::getenv("STRIX_LTX2_I2V_FRAME0");
+        const bool i2v = i2v_f0_path && *i2v_f0_path;
+        const int64_t i2v_f0_rows = Hp * Wp;  // xv rows [0, i2v_f0_rows) are latent frame 0
+        if (i2v) {
+            const std::vector<float> f0 = read_f32_file(i2v_f0_path);
+            STRIX_CHECK((int64_t)f0.size() == i2v_f0_rows * kLatentCh,
+                        "I2V: frame-0 latent has ", f0.size(), " floats, expected ",
+                        i2v_f0_rows * kLatentCh, " (Hp*Wp*128 for ", req.width, "x", req.height, ")");
+            for (int64_t r = 0; r < i2v_f0_rows; ++r)
+                for (int64_t c = 0; c < kLatentCh; ++c)
+                    xv[(size_t)(r * kLatentCh + c)] = f0[(size_t)(r * kLatentCh + c)];
+        }
+
         // ---- flow-match Euler sigma schedule: sigmas = linspace(1, 0, steps+1) (shift 1.0 = no
         // shift); the DiT timestep input is sigma * 1000. Mirrors tools/ltx2_denoise.
         const int S = req.steps;
@@ -266,7 +283,13 @@ public:
 
         for (int i = 0; i < S; ++i) {
             const double t = sig[(size_t)i] * 1000.0;  // timestep = sigma * t_mult
-            std::fill(vid_t.begin(), vid_t.end(), (float)t);
+            // I2V: latent frame 0 is the fixed image, so its tokens get timestep 0 (clean) while the
+            // rest see the current sigma. T2V gives every video token the same sigma.
+            if (i2v) {
+                for (int64_t k = 0; k < Tv; ++k) vid_t[(size_t)k] = (k < i2v_f0_rows) ? 0.0f : (float)t;
+            } else {
+                std::fill(vid_t.begin(), vid_t.end(), (float)t);
+            }
             std::fill(aud_t.begin(), aud_t.end(), (float)t);
             host_v = to_bf16(xv);
             host_a = to_bf16(xa);
@@ -301,9 +324,30 @@ public:
             STRIX_HIP_CHECK(hipMemcpy(ov_h.data(), d_ov, ov_h.size() * 2, hipMemcpyDeviceToHost), "down ov");
             STRIX_HIP_CHECK(hipMemcpy(oa_h.data(), d_oa, oa_h.size() * 2, hipMemcpyDeviceToHost), "down oa");
             const std::vector<float> vv = from_bf16(ov_h), va = from_bf16(oa_h);
+            if (std::getenv("STRIX_LTX2_VVSTAT")) {
+                const size_t f0e = (i2v ? (size_t) (i2v_f0_rows * kLatentCh) : 0);
+                const size_t n = vv.size() - f0e;  // denoised region: frames 1+ for I2V, all tokens for T2V
+                double s = 0, s2 = 0, mn = 1e30, mx = -1e30;
+                for (size_t j = f0e; j < vv.size(); ++j) {
+                    const double v = vv[j];
+                    s += v; s2 += v * v; if (v < mn) mn = v; if (v > mx) mx = v;
+                }
+                const double m = s / (double) n, sd = std::sqrt(s2 / (double) n - m * m);
+                std::fprintf(stderr, "DBG step %d sigma=%.3f vv[denoised n=%zu]: mean=%.5f std=%.5f min=%.4f max=%.4f\n",
+                             i, sig[(size_t) i], n, m, sd, mn, mx);
+            }
             const double dt = sig[(size_t)i + 1] - sig[(size_t)i];
-            for (size_t k = 0; k < xv.size(); ++k) xv[k] += (float)(dt * vv[k]);
+            // I2V: skip the Euler update on latent frame 0 so the pinned image frame is never moved.
+            const size_t xv_skip = (i2v ? (size_t)(i2v_f0_rows * kLatentCh) : 0);
+            for (size_t k = xv_skip; k < xv.size(); ++k) xv[k] += (float)(dt * vv[k]);
             for (size_t k = 0; k < xa.size(); ++k) xa[k] += (float)(dt * va[k]);
+            if (std::getenv("STRIX_LTX2_VVSTAT")) {
+                const size_t f0e = xv_skip;
+                double s = 0, s2 = 0;
+                for (size_t j = f0e; j < xv.size(); ++j) { const double v = xv[j]; s += v; s2 += v * v; }
+                const double n = (double) (xv.size() - f0e), m = s / n, sd = std::sqrt(s2 / n - m * m);
+                std::fprintf(stderr, "DBG step %d xv[after]: mean=%.5f std=%.5f\n", i, m, sd);
+            }
         }
 
         // Optional offline dump of the denoised audio latents (fp32 [Ta*128]) for diffusers cross-checks.

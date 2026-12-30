@@ -4,10 +4,10 @@
 // and out, FP32 math with one rounding at the store - the same contract as residual.hip / norm.hpp.
 //
 //   ltx2_mod_ss        out = x * (1 + scale) + shift        (adaLN modulation, elementwise)
-//   ltx2_mod_ss_col    same but scale/shift are [d] (static table rows broadcast over rows)
+//   ltx2_mod_ss_col    same but scale/shift are [d] broadcast, or [rows,stride] per-token (stride>0)
 //   ltx2_mod_add       out[r, p*d+j] = temb[r, p*d+j] + table[p*d+j]  (table + per-token temb)
 //   ltx2_add_scaled    out = x + y * g                      (g elementwise, e.g. gate_msa rows)
-//   ltx2_add_scaled_col out = x + y * g[i % d]              (g a single [d] row broadcast over rows)
+//   ltx2_add_scaled_col out = x + y * g[(i/d)*stride + i%d]  (g [d] broadcast, or [rows,stride] per-token)
 //   ltx2_add_scaled_row out = x + y * g[row]                (g per token, e.g. the a2v/v2a gates)
 //   ltx2_add           out = a + b
 //   ltx2_head_gate     out[row, h*hd+i] = x[...] * 2*sigmoid(gate[row, h])   (gated attention)
@@ -24,9 +24,10 @@ namespace strix::kernels {
 void ltx2_mod_ss(const void *x, const void *scale, const void *shift, void *out, int64_t n, Act act,
                  hipStream_t stream);
 
-// scale/shift are [d] rows broadcast over the n elements (column index i % d).
+// scale/shift are [d] broadcast over the n elements when stride==0 (column index i % d); when stride>0
+// they are a [rows, stride] per-token adaLN buffer indexed by (i/d)*stride + i%d (per-token timestep).
 void ltx2_mod_ss_col(const void *x, const void *scale, const void *shift, void *out, int64_t n, int64_t d,
-                     Act act, hipStream_t stream);
+                     int64_t stride, Act act, hipStream_t stream);
 
 // adaLN parameter split: temb [rows, n*d] + table [n*d] -> out [rows, n*d] (per-token + per-param).
 void ltx2_mod_add(const void *temb, const void *table, void *out, int64_t rows, int64_t n, int64_t d,
@@ -62,8 +63,8 @@ void ltx2_attn_causal_wide(const void *q, const void *k, const void *v, void *ou
 
 void ltx2_add_scaled(const void *x, const void *y, const void *g, void *out, int64_t n, Act act,
                      hipStream_t stream);
-void ltx2_add_scaled_col(const void *x, const void *y, const void *g, void *out, int64_t n, int64_t d, Act act,
-                         hipStream_t stream);
+void ltx2_add_scaled_col(const void *x, const void *y, const void *g, void *out, int64_t n, int64_t d,
+                         int64_t stride, Act act, hipStream_t stream);
 void ltx2_row_add(const void *a, const void *b, void *out, int64_t n, Act act, hipStream_t stream);
 
 // Masked scalar attention: tmask [n_kv] fp32 (0 = pad, excluded), hd <= 128, tmask may be null.
