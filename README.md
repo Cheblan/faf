@@ -100,6 +100,8 @@ Measured on a Ryzen AI Max+ 395 with 128 GB LPDDR5X-8533 on Arch Linux, faf **2.
 
 [P1–P6 solo results and concurrency statistics](docs/BENCHMARKS.md) · [Raw runs](docs/benchmarks/2.3.0/) · [Run benchmarks](tools/faf_bench.py)
 
+> **Verify-head accuracy audit (`main`, `Subspace-Deflated Split-RaBitQ`, `z = 8.5`):** Across **`3.256T`** `(row, token)` pairs per stage (**`6.512T` total**, `12.87M` prefill + `46,976` live decode rows, `3 × Strix Halo × 7 h`), **0** `sub_hi` Cauchy–Schwarz violations, **0** `NaN`/bit-flips, **0** misses at `z = 6.0 / 7.0 / 8.0 / 8.5` across all 7 sampling criteria (`argmax, top20, top40, top64, minp005, minp05, topp95`), Gaussian residuals (`var = 0.991–0.994`, `kurt = 2.996–2.998`), peak **`+7.15σ`** (`1.35σ` below `8.50σ`), and **`0-ULP` Stage-3 parity** vs. Full Q8. [Full audit data & methodology](docs/benchmarks/rabitq-tail-audit-20261230/README.md) · [Configuration](docs/CONFIGURATION.md#5-screened-vocabulary-heads).
+
 ## Connect an agent
 
 Point OpenAI-compatible clients at `http://127.0.0.1:5300/v1`. Get the active model ID and context length with `curl -fsS http://127.0.0.1:5300/v1/models`.
