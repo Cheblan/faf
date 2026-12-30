@@ -200,7 +200,7 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
       <Box
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 104px 268px' },
+          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 88px auto' },
           columnGap: { xs: 1.5, sm: 2 },
           rowGap: 1,
           alignItems: 'center',
@@ -305,19 +305,19 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
           variant="subtitle1"
           title={sizeTitle}
           aria-label={sizeTitle || `Weights size: ${sizeLabel ?? 'unknown'}`}
-          sx={{ display: { xs: 'none', md: 'block' }, textAlign: 'right', color: 'md.onSurface', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
+          sx={{ display: { xs: 'none', md: 'block' }, textAlign: 'right', whiteSpace: 'nowrap', color: 'md.onSurface', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
         >
           {sizeLabel ?? '—'}
         </Typography>
 
-        <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0.5 }}>
+        <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', flexWrap: { xs: 'wrap', md: 'nowrap' }, alignItems: 'center', justifyContent: 'flex-end', gap: 0.5, minWidth: { md: 344 } }}>
           {!up && !active && !broken && (
             <Button
               variant="text"
               size="small"
               disabled={blocked}
               onClick={() => onActivate(profile.name)}
-              sx={{ mr: 0.25, whiteSpace: 'nowrap', color: 'md.onSurfaceVariant' }}
+              sx={{ mr: 0.5, px: 1.25, flexShrink: 0, whiteSpace: 'nowrap', color: 'md.onSurfaceVariant' }}
             >
               Set active
             </Button>
