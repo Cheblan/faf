@@ -1,0 +1,706 @@
+{
+  "quick_groups": [
+    {
+      "id": "quick-model",
+      "title": "Model & Adapter",
+      "subtitle": "Model weights, optional vision tower, and LoRA adapter.",
+      "keys": [
+        "weights",
+        "vision",
+        "lora",
+        "lora-scale"
+      ]
+    },
+    {
+      "id": "quick-capacity",
+      "title": "Capacity & Concurrency",
+      "subtitle": "Concurrent request slots, context limits, and KV cache precision.",
+      "keys": [
+        "total-slots",
+        "slot-capacity",
+        "total-capacity",
+        "kv-cache",
+        "rope-yarn-factor"
+      ]
+    },
+    {
+      "id": "quick-cache",
+      "title": "Prompt Cache",
+      "subtitle": "Reuse repeated prompt prefixes in RAM and optionally on disk.",
+      "keys": [
+        "prompt-cache",
+        "prompt-cache-gib",
+        "prompt-cache-ram-margin-gib",
+        "prompt-cache-write-gib-per-hour",
+        "prompt-cache-idle-s",
+        "prompt-cache-dir"
+      ]
+    },
+    {
+      "id": "quick-server",
+      "title": "Server & Behavior",
+      "subtitle": "Network listener, authentication, model naming, and draft vocabulary filter.",
+      "keys": [
+        "host",
+        "port",
+        "api-key",
+        "model-id",
+        "model-aliases",
+        "mtp-vocab-filter"
+      ]
+    },
+    {
+      "id": "quick-sampling",
+      "title": "Sampling Defaults",
+      "subtitle": "Applied only when an API request omits sampling parameters.",
+      "keys": [
+        "temperature",
+        "top-p",
+        "top-k",
+        "min-p",
+        "presence-penalty",
+        "frequency-penalty",
+        "repetition-penalty",
+        "penalty-last-n"
+      ]
+    }
+  ],
+  "advanced_groups": [
+    {
+      "id": "adv-model-files",
+      "title": "Model Internals",
+      "subtitle": "Tokenizer and companion n-gram table paths (set automatically by downloads).",
+      "keys": [
+        "tokenizer",
+        "ngram"
+      ]
+    },
+    {
+      "id": "adv-memory",
+      "title": "Memory & Scheduling",
+      "subtitle": "Cache precision, chunking, and multi-slot prefill fairness.",
+      "keys": [
+        "gdn-precision",
+        "attention-precision",
+        "chunk",
+        "chunk-shared",
+        "prefill-yield",
+        "share-running-prefill",
+        "low-memory"
+      ]
+    },
+    {
+      "id": "adv-cache-tuning",
+      "title": "Prompt, N-gram & Vision Tuning",
+      "subtitle": "Eviction, disk budgets, checkpoints, n-gram memory, and image decoding limits.",
+      "keys": [
+        "prefix-index",
+        "prompt-cache-disk-free-gib",
+        "prompt-cache-checkpoints",
+        "prompt-cache-delta-max-tokens",
+        "ngram-cache-rows",
+        "ngram-in-ram",
+        "vision-preprocess-limit"
+      ]
+    },
+    {
+      "id": "adv-speculative",
+      "title": "Speculative Decoding & Heads",
+      "subtitle": "MTP draft heads, suffix drafting, and screened output head settings.",
+      "keys": [
+        "mtp",
+        "mtp-draft",
+        "mtp-gate-rule",
+        "sampled-gate",
+        "mtp-speculative",
+        "mtp-margin",
+        "mtp-escalating-margin",
+        "mtp-margin-slope",
+        "mtp-calib",
+        "mtp-calib-cache",
+        "suffix-draft",
+        "suffix-draft-max",
+        "suffix-min-match",
+        "draft-head-2stage",
+        "lm-head-2stage"
+      ]
+    },
+    {
+      "id": "adv-guards",
+      "title": "Reasoning & Tool Guards",
+      "subtitle": "Loop detection, end-of-turn protection, tag parsing, and preset specs.",
+      "keys": [
+        "thinking",
+        "thinking-cap",
+        "thinking-cap-grace",
+        "think-nudge",
+        "think-nudge-rate",
+        "think-nudge-min-tokens",
+        "think-nudge-wording",
+        "think-end-guard",
+        "text-end-guard",
+        "think-close-on-call",
+        "think-loop-abort",
+        "tool-loop-guard",
+        "literal-tags",
+        "uncensor-spec"
+      ]
+    },
+    {
+      "id": "adv-server",
+      "title": "Server & Logging",
+      "subtitle": "Request read timeouts and structured log output.",
+      "keys": [
+        "request-read-timeout-s",
+        "log-level",
+        "log-format"
+      ]
+    }
+  ],
+  "deprecated": [
+    "capacity",
+    "lm-head-lora",
+    "lm-head-lora-scale",
+    "mtp-lut-mode",
+    "mtp-calib-cache-file",
+    "mtp-verify-latencies",
+    "mtp-alpha",
+    "mtp-beta",
+    "mtp-bias",
+    "mtp-lut-step-penalty",
+    "mtp-ema-decay",
+    "capture-dir"
+  ],
+  "deprecated_aliases": [
+    "capacity",
+    "lm-head-lora",
+    "lm-head-lora-scale"
+  ],
+  "hidden_by_arch": {
+    "mistral5": [
+      "ngram",
+      "ngram-cache-rows",
+      "ngram-in-ram",
+      "gdn-precision",
+      "rope-yarn-factor",
+      "literal-tags",
+      "think-close-on-call"
+    ]
+  },
+  "model_defaults": {
+    "mistral5": {
+      "temperature": "0.6",
+      "top-p": "1",
+      "top-k": "0",
+      "min-p": "0.005",
+      "model-id": "mistral-5-nano",
+      "chunk": "16384"
+    },
+    "qwen4exp": {
+      "model-id": "qwen3.8-flash-next"
+    },
+    "qwen4moe": {
+      "model-id": "qwen4-35b-a3b"
+    }
+  },
+  "meta": {
+    "weights": {
+      "label": "Model weights",
+      "desc": "Path to the converted .faf model weights file.",
+      "wide": true
+    },
+    "tokenizer": {
+      "label": "Tokenizer",
+      "desc": "Path to tokenizer.json matching this model.",
+      "wide": true
+    },
+    "ngram": {
+      "label": "N-gram table",
+      "desc": "Path to the companion n-gram lookup table file.",
+      "wide": true
+    },
+    "lora": {
+      "label": "LoRA adapter",
+      "desc": "Optional adapter folder to adjust model style or behavior without replacing the base weights.",
+      "wide": true,
+      "aliases": [
+        "lm-head-lora"
+      ]
+    },
+    "lora-scale": {
+      "label": "LoRA strength",
+      "desc": "How strongly the selected LoRA adapter affects responses (1 = standard, 0 = no effect).",
+      "unit": "×",
+      "wide": true,
+      "aliases": [
+        "lm-head-lora-scale"
+      ]
+    },
+    "vision": {
+      "label": "Vision tower",
+      "desc": "Path to vision.faf / vision.strixw to enable image input (off = disabled)."
+    },
+    "total-slots": {
+      "label": "Concurrent slots",
+      "desc": "Number of requests the server can process at the same time.",
+      "unit": "slots"
+    },
+    "slot-capacity": {
+      "label": "Context per slot",
+      "desc": "Maximum token history allowed for a single conversation.",
+      "unit": "tokens",
+      "aliases": [
+        "capacity"
+      ]
+    },
+    "total-capacity": {
+      "label": "Total shared capacity",
+      "desc": "Global token pool ceiling across all slots combined (0 = unconstrained).",
+      "unit": "tokens"
+    },
+    "rope-yarn-factor": {
+      "label": "Context extension (YaRN)",
+      "desc": "Multiplies trained context length (1 = standard trained range).",
+      "unit": "×"
+    },
+    "prompt-cache": {
+      "label": "Prompt cache mode",
+      "desc": "Store reused prompt states in RAM + disk, RAM only, or turn caching off.",
+      "choices_label": {
+        "on": "on (RAM + disk)",
+        "ram": "ram (RAM only)",
+        "off": "off (disabled)"
+      }
+    },
+    "prompt-cache-gib": {
+      "label": "Disk cache size limit",
+      "desc": "Maximum space used for saved prompts on disk (0 disables caching).",
+      "unit": "GiB"
+    },
+    "prompt-cache-dir": {
+      "label": "Disk cache folder",
+      "desc": "Directory where saved prompt cache entries are written.",
+      "wide": true
+    },
+    "host": {
+      "label": "Listen address",
+      "desc": "Network interface address the API server binds to."
+    },
+    "port": {
+      "label": "Server port",
+      "desc": "TCP port the OpenAI-compatible API listens on."
+    },
+    "api-key": {
+      "label": "API key",
+      "desc": "Optional bearer token required on API requests (leave off for no auth)."
+    },
+    "model-id": {
+      "label": "Model ID",
+      "desc": "Primary model name reported by /v1/models."
+    },
+    "model-aliases": {
+      "label": "Model aliases",
+      "desc": "Comma-separated extra names accepted by the API (off = none)."
+    },
+    "thinking": {
+      "label": "Thinking by default",
+      "desc": "Enable reasoning blocks when a request does not specify one."
+    },
+    "thinking-cap": {
+      "label": "Default thinking cap",
+      "desc": "Maximum reasoning tokens per reply when unspecified (0 = no cap).",
+      "unit": "tokens"
+    },
+    "mtp-vocab-filter": {
+      "label": "Draft vocabulary filter",
+      "desc": "Limit fast draft tokens to selected languages without changing final output."
+    },
+    "temperature": {
+      "label": "Temperature",
+      "desc": "Randomness of sampling when omitted by the request (0 = greedy)."
+    },
+    "top-p": {
+      "label": "Top-p",
+      "desc": "Nucleus sampling probability cutoff when omitted by the request."
+    },
+    "top-k": {
+      "label": "Top-k",
+      "desc": "Consider only the k most likely tokens (0 = off)."
+    },
+    "min-p": {
+      "label": "Min-p",
+      "desc": "Drop tokens below min-p × top token probability (0 = off)."
+    },
+    "presence-penalty": {
+      "label": "Presence penalty",
+      "desc": "Discourage repeating tokens that already appeared in the reply."
+    },
+    "frequency-penalty": {
+      "label": "Frequency penalty",
+      "desc": "Penalize tokens proportionally to how often they already appeared."
+    },
+    "repetition-penalty": {
+      "label": "Repetition penalty",
+      "desc": "Scale logits of repeated generated tokens (1 = off)."
+    },
+    "penalty-last-n": {
+      "label": "Penalty window",
+      "desc": "Recent generated tokens checked by penalties (0 = entire reply).",
+      "unit": "tokens"
+    },
+    "kv-cache": {
+      "label": "KV cache precision",
+      "desc": "Quantized q8 uses ~56% of bf16 memory for attention cache."
+    },
+    "gdn-precision": {
+      "label": "GDN prefill precision",
+      "desc": "Numeric precision used for linear-attention state products."
+    },
+    "attention-precision": {
+      "label": "Attention prefill precision",
+      "desc": "Numeric precision used for prefill P × V products."
+    },
+    "chunk": {
+      "label": "Prefill chunk size",
+      "desc": "Maximum tokens processed per prefill slice when solo.",
+      "unit": "tokens"
+    },
+    "chunk-shared": {
+      "label": "Shared prefill chunk",
+      "desc": "Smaller chunk while other slots decode (0 = always full chunk).",
+      "unit": "tokens"
+    },
+    "prefill-yield": {
+      "label": "Prefill yield batches",
+      "desc": "Decode verify steps run between concurrent prefill chunks."
+    },
+    "share-running-prefill": {
+      "label": "Share running prefill",
+      "desc": "Reuse an in-flight prefill prefix (>= 1,024 tokens) from another slot."
+    },
+    "low-memory": {
+      "label": "Low-memory behavior",
+      "desc": "Adapt RAM caches downward at startup or fail when headroom is short."
+    },
+    "prefix-index": {
+      "label": "GPU prefix index",
+      "desc": "Share page-aligned KV prefixes across active requests."
+    },
+    "prompt-cache-ram-margin-gib": {
+      "label": "RAM headroom margin",
+      "desc": "Keep at least this much free host RAM when caching.",
+      "unit": "GiB"
+    },
+    "prompt-cache-idle-s": {
+      "label": "Idle flush delay",
+      "desc": "Flush idle RAM entries to disk after this delay (0 = evict-only, write only on RAM pressure or shutdown).",
+      "unit": "s",
+      "wide": true
+    },
+    "prompt-cache-write-gib-per-hour": {
+      "label": "Disk write budget",
+      "desc": "Maximum disk cache write rate per hour (0 = unlimited).",
+      "unit": "GiB/h"
+    },
+    "prompt-cache-disk-free-gib": {
+      "label": "Minimum free disk space",
+      "desc": "Stop writing cache files when disk free space drops below this.",
+      "unit": "GiB"
+    },
+    "prompt-cache-checkpoints": {
+      "label": "Checkpoints per chain",
+      "desc": "How many intermediate prompt checkpoints to retain per conversation."
+    },
+    "prompt-cache-delta-max-tokens": {
+      "label": "Delta save limit",
+      "desc": "Store incremental deltas up to this size (0 = save whole entries).",
+      "unit": "tokens"
+    },
+    "ngram-cache-rows": {
+      "label": "N-gram LRU cache",
+      "desc": "Rows cached in RAM when n-gram table is read from disk (0 = none)."
+    },
+    "ngram-in-ram": {
+      "label": "Pin n-gram table in RAM",
+      "desc": "Keep the entire n-gram table resident in host memory."
+    },
+    "vision-preprocess-limit": {
+      "label": "Vision concurrency limit",
+      "desc": "Maximum images decoded and packed at once before returning 503."
+    },
+    "mtp": {
+      "label": "MTP drafting",
+      "desc": "Enable multi-token prediction drafts for faster generation."
+    },
+    "mtp-draft": {
+      "label": "Max MTP drafts",
+      "desc": "Maximum draft tokens proposed per verification step."
+    },
+    "mtp-gate-rule": {
+      "label": "Greedy gate rule",
+      "desc": "How greedy decoding decides when to stop chaining drafts."
+    },
+    "sampled-gate": {
+      "label": "Sampled gate rule",
+      "desc": "How sampled decoding decides when to stop chaining drafts."
+    },
+    "mtp-speculative": {
+      "label": "Speculative sampling",
+      "desc": "Exact lossless speculative sampling when temperature > 0."
+    },
+    "mtp-margin": {
+      "label": "MTP logit margin",
+      "desc": "Minimum confidence margin needed to propose another draft token."
+    },
+    "mtp-escalating-margin": {
+      "label": "Escalating margin",
+      "desc": "Increase required draft confidence at deeper draft positions."
+    },
+    "mtp-margin-slope": {
+      "label": "Escalating margin slope",
+      "desc": "Extra margin required per additional draft step."
+    },
+    "mtp-calib": {
+      "label": "MTP startup calibration",
+      "desc": "Measure draft/verify timing automatically on server start."
+    },
+    "mtp-calib-cache": {
+      "label": "Cache MTP calibration",
+      "desc": "Save measured MTP timing profiles to disk across restarts."
+    },
+    "suffix-draft": {
+      "label": "Suffix drafting",
+      "desc": "Draft continuations from earlier repeated sequences in context."
+    },
+    "suffix-draft-max": {
+      "label": "Max suffix drafts",
+      "desc": "Maximum suffix tokens proposed per verify step (1–15).",
+      "unit": "tokens"
+    },
+    "suffix-min-match": {
+      "label": "Minimum suffix match",
+      "desc": "Shortest backward match required to trigger a suffix draft.",
+      "unit": "tokens"
+    },
+    "draft-head-2stage": {
+      "label": "2-stage draft head",
+      "desc": "Fast shortlisted draft scoring (keeps final output unchanged)."
+    },
+    "lm-head-2stage": {
+      "label": "2-stage verify head",
+      "desc": "Fast screened verify scoring with exact rescoring on candidates."
+    },
+    "thinking-cap-grace": {
+      "label": "Thinking cap grace",
+      "desc": "Extra tokens allowed to finish a sentence after hitting the cap.",
+      "unit": "tokens"
+    },
+    "think-nudge": {
+      "label": "Thinking loop nudge",
+      "desc": "Prompt the model to move on when thinking becomes repetitive."
+    },
+    "think-nudge-rate": {
+      "label": "Nudge repeat threshold",
+      "desc": "Fraction of repeated 8-grams in recent thinking that triggers a nudge."
+    },
+    "think-nudge-min-tokens": {
+      "label": "Nudge minimum tokens",
+      "desc": "Minimum thinking tokens before repeat detection can trigger.",
+      "unit": "tokens"
+    },
+    "think-nudge-wording": {
+      "label": "Nudge phrasing",
+      "desc": "Instruction style inserted on the first loop nudge."
+    },
+    "think-end-guard": {
+      "label": "Thinking end guard",
+      "desc": "Prevent premature stop while a think block or tool call is open."
+    },
+    "text-end-guard": {
+      "label": "Text end guard",
+      "desc": "Prevent premature stop on clearly cut-off text or fences."
+    },
+    "think-close-on-call": {
+      "label": "Close think on tool call",
+      "desc": "Auto-close an open think block when a tool call begins."
+    },
+    "think-loop-abort": {
+      "label": "Abort thinking loops",
+      "desc": "Stop generation if thinking stays stuck in a loop after nudges."
+    },
+    "tool-loop-guard": {
+      "label": "Abort tool call loops",
+      "desc": "Stop and drop an incomplete tool call stuck repeating tokens."
+    },
+    "literal-tags": {
+      "label": "Literal inline tags",
+      "desc": "Treat mid-line or fenced </think> and <tool_call> tags as plain text."
+    },
+    "uncensor-spec": {
+      "label": "Uncensor spec",
+      "desc": "Path to uncensor_spec.json, or \"builtin\" to use the embedded preset.",
+      "wide": true
+    },
+    "request-read-timeout-s": {
+      "label": "Request read timeout",
+      "desc": "Idle timeout while receiving an incoming request body.",
+      "unit": "s"
+    },
+    "log-level": {
+      "label": "Log level",
+      "desc": "Minimum severity written to server logs."
+    },
+    "log-format": {
+      "label": "Log format",
+      "desc": "Human-readable text or structured JSON log lines."
+    }
+  },
+  "sliders": {
+    "lora-scale": {
+      "mode": "linear",
+      "min": 0,
+      "max": 2,
+      "step": 0.05,
+      "hard_max": 8,
+      "unit": "×",
+      "marks": [
+        {
+          "value": 0,
+          "label": "0×"
+        },
+        {
+          "value": 2,
+          "label": "2×"
+        }
+      ]
+    },
+    "prompt-cache-idle-s": {
+      "mode": "stops",
+      "stops": [
+        0,
+        60,
+        120,
+        300,
+        600,
+        900,
+        1800,
+        3600,
+        7200,
+        10800,
+        14400,
+        18000,
+        21600
+      ],
+      "unit": "s",
+      "min_label": "evict",
+      "max_label": "6h",
+      "zero_label": "evict"
+    }
+  },
+  "disabled_when": [
+    {
+      "targets": [
+        "vision-preprocess-limit"
+      ],
+      "when_key": "vision",
+      "default_value": "off",
+      "op": "empty_or_eq",
+      "value": "off",
+      "reason": "Set a vision tower path to enable image decoding limits."
+    },
+    {
+      "targets": [
+        "lora-scale"
+      ],
+      "when_key": "lora",
+      "default_value": "off",
+      "op": "empty_or_eq",
+      "value": "off",
+      "reason": "Select a LoRA adapter to adjust strength."
+    },
+    {
+      "targets": [
+        "prompt-cache-dir",
+        "prompt-cache-gib",
+        "prompt-cache-idle-s",
+        "prompt-cache-write-gib-per-hour",
+        "prompt-cache-disk-free-gib"
+      ],
+      "when_key": "prompt-cache",
+      "default_value": "on",
+      "op": "eq",
+      "value": "ram",
+      "reason": "Not used in RAM-only prompt cache mode."
+    },
+    {
+      "targets": [
+        "prompt-cache-dir",
+        "prompt-cache-gib",
+        "prompt-cache-idle-s",
+        "prompt-cache-write-gib-per-hour",
+        "prompt-cache-disk-free-gib"
+      ],
+      "when_key": "prompt-cache",
+      "default_value": "on",
+      "op": "neq",
+      "value": "on",
+      "reason": "Prompt cache is disabled."
+    },
+    {
+      "targets": [
+        "ngram-cache-rows"
+      ],
+      "when_key": "ngram-in-ram",
+      "default_value": "off",
+      "op": "eq",
+      "value": "on",
+      "reason": "Ignored while the full n-gram table is pinned in RAM."
+    },
+    {
+      "targets": [
+        "thinking-cap-grace"
+      ],
+      "when_key": "thinking-cap",
+      "default_value": "0",
+      "op": "le_zero",
+      "reason": "Set a thinking cap above 0 to enable grace tokens."
+    },
+    {
+      "targets": [
+        "draft-head-2stage"
+      ],
+      "target_prefixes": [
+        "mtp-"
+      ],
+      "exclude": [
+        "mtp"
+      ],
+      "when_key": "mtp",
+      "default_value": "on",
+      "op": "eq",
+      "value": "off",
+      "reason": "Disabled while MTP drafting is off."
+    },
+    {
+      "targets": [
+        "mtp-margin-slope"
+      ],
+      "when_key": "mtp-escalating-margin",
+      "default_value": "on",
+      "op": "eq",
+      "value": "off",
+      "reason": "Disabled while escalating margin is off."
+    },
+    {
+      "targets": [
+        "suffix-draft-max",
+        "suffix-min-match"
+      ],
+      "when_key": "suffix-draft",
+      "default_value": "on",
+      "op": "eq",
+      "value": "off",
+      "reason": "Disabled while suffix drafting is off."
+    }
+  ]
+}

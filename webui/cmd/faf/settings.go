@@ -14,17 +14,11 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"faf/webui/internal/confschema"
 	"faf/webui/internal/loras"
 	"faf/webui/internal/models"
 	"faf/webui/internal/profiles"
 )
-
-type settingGroup struct {
-	id       string
-	title    string
-	subtitle string
-	keys     []string
-}
 
 type settingRow struct {
 	isHeader bool
@@ -34,435 +28,46 @@ type settingRow struct {
 	opt      profiles.Option
 }
 
-var quickSettingGroups = []settingGroup{
-	{
-		id:       "quick-model",
-		title:    "Model & Adapter",
-		subtitle: "Model weights, optional vision tower, and LoRA adapter.",
-		keys:     []string{"weights", "vision", "lora", "lora-scale"},
-	},
-	{
-		id:       "quick-capacity",
-		title:    "Capacity & Concurrency",
-		subtitle: "Concurrent request slots, context limits, and KV cache precision.",
-		keys:     []string{"total-slots", "slot-capacity", "total-capacity", "kv-cache", "rope-yarn-factor"},
-	},
-	{
-		id:       "quick-cache",
-		title:    "Prompt Cache",
-		subtitle: "Reuse repeated prompt prefixes in RAM and optionally on disk.",
-		keys:     []string{"prompt-cache", "prompt-cache-gib", "prompt-cache-ram-margin-gib", "prompt-cache-write-gib-per-hour", "prompt-cache-idle-s", "prompt-cache-dir"},
-	},
-	{
-		id:       "quick-server",
-		title:    "Server & Behavior",
-		subtitle: "Network listener, authentication, model naming, and draft vocabulary filter.",
-		keys:     []string{"host", "port", "api-key", "model-id", "model-aliases", "mtp-vocab-filter"},
-	},
-	{
-		id:       "quick-sampling",
-		title:    "Sampling Defaults",
-		subtitle: "Applied only when an API request omits sampling parameters.",
-		keys: []string{
-			"temperature",
-			"top-p",
-			"top-k",
-			"min-p",
-			"presence-penalty",
-			"frequency-penalty",
-			"repetition-penalty",
-			"penalty-last-n",
-		},
-	},
+const settingSliderWide = 9
+
+func linearSliderBounds(s confschema.SliderDef) (minVal, barMax, hardMax, step float64, ok bool) {
+	if s.Min == nil || s.Max == nil || *s.Max <= *s.Min {
+		return 0, 0, 0, 0, false
+	}
+	minVal, barMax = *s.Min, *s.Max
+	hardMax = barMax
+	if s.HardMax != nil {
+		hardMax = *s.HardMax
+	}
+	if s.Step != nil && *s.Step > 0 {
+		step = *s.Step
+	}
+	return minVal, barMax, hardMax, step, true
 }
 
-var advancedSettingGroups = []settingGroup{
-	{
-		id:       "adv-model-files",
-		title:    "Model Internals",
-		subtitle: "Tokenizer and companion n-gram table paths (set automatically by downloads).",
-		keys:     []string{"tokenizer", "ngram"},
-	},
-	{
-		id:       "adv-memory",
-		title:    "Memory & Scheduling",
-		subtitle: "Cache precision, chunking, and multi-slot prefill fairness.",
-		keys: []string{
-			"gdn-precision",
-			"attention-precision",
-			"chunk",
-			"chunk-shared",
-			"prefill-yield",
-			"share-running-prefill",
-			"low-memory",
-		},
-	},
-	{
-		id:       "adv-cache-tuning",
-		title:    "Prompt, N-gram & Vision Tuning",
-		subtitle: "Eviction, disk budgets, checkpoints, n-gram memory, and image decoding limits.",
-		keys: []string{
-			"prefix-index",
-			"prompt-cache-disk-free-gib",
-			"prompt-cache-checkpoints",
-			"prompt-cache-delta-max-tokens",
-			"ngram-cache-rows",
-			"ngram-in-ram",
-			"vision-preprocess-limit",
-		},
-	},
-	{
-		id:       "adv-speculative",
-		title:    "Speculative Decoding & Heads",
-		subtitle: "MTP draft heads, suffix drafting, and screened output head settings.",
-		keys: []string{
-			"mtp",
-			"mtp-draft",
-			"mtp-gate-rule",
-			"sampled-gate",
-			"mtp-speculative",
-			"mtp-margin",
-			"mtp-escalating-margin",
-			"mtp-margin-slope",
-			"mtp-calib",
-			"mtp-calib-cache",
-			"suffix-draft",
-			"suffix-draft-max",
-			"suffix-min-match",
-			"draft-head-2stage",
-			"lm-head-2stage",
-		},
-	},
-	{
-		id:       "adv-guards",
-		title:    "Reasoning & Tool Guards",
-		subtitle: "Loop detection, end-of-turn protection, tag parsing, and preset specs.",
-		keys: []string{
-			"thinking",
-			"thinking-cap",
-			"thinking-cap-grace",
-			"think-nudge",
-			"think-nudge-rate",
-			"think-nudge-min-tokens",
-			"think-nudge-wording",
-			"think-end-guard",
-			"text-end-guard",
-			"think-close-on-call",
-			"think-loop-abort",
-			"tool-loop-guard",
-			"literal-tags",
-			"uncensor-spec",
-		},
-	},
-	{
-		id:       "adv-server",
-		title:    "Server & Logging",
-		subtitle: "Request read timeouts and structured log output.",
-		keys:     []string{"request-read-timeout-s", "log-level", "log-format"},
-	},
-}
-
-var deprecatedSettingFlags = map[string]bool{
-	"capacity":             true,
-	"lm-head-lora":         true,
-	"lm-head-lora-scale":   true,
-	"mtp-lut-mode":         true,
-	"mtp-calib-cache-file": true,
-	"mtp-verify-latencies": true,
-	"mtp-alpha":            true,
-	"mtp-beta":             true,
-	"mtp-bias":             true,
-	"mtp-lut-step-penalty": true,
-	"mtp-ema-decay":        true,
-	"capture-dir":          true,
-}
-
-var deprecatedAliasFlags = map[string]bool{
-	"capacity":           true,
-	"lm-head-lora":       true,
-	"lm-head-lora-scale": true,
-}
-
-var settingStaticAliases = map[string][]string{
-	"lora":          {"lm-head-lora"},
-	"lora-scale":    {"lm-head-lora-scale"},
-	"slot-capacity": {"capacity"},
-}
-
-var hiddenSettingByArch = map[string]map[string]bool{
-	"mistral5": {
-		"ngram":               true,
-		"ngram-cache-rows":    true,
-		"ngram-in-ram":        true,
-		"gdn-precision":       true,
-		"rope-yarn-factor":    true,
-		"literal-tags":        true,
-		"think-close-on-call": true,
-	},
-}
-
-var settingLabels = map[string]string{
-	"weights":                         "Model weights",
-	"tokenizer":                       "Tokenizer",
-	"ngram":                           "N-gram table",
-	"lora":                            "LoRA adapter",
-	"lora-scale":                      "LoRA strength",
-	"vision":                          "Vision tower",
-	"total-slots":                     "Concurrent slots",
-	"slot-capacity":                   "Context per slot",
-	"total-capacity":                  "Total shared capacity",
-	"rope-yarn-factor":                "Context extension (YaRN)",
-	"prompt-cache":                    "Prompt cache mode",
-	"prompt-cache-gib":                "Disk cache size limit",
-	"prompt-cache-dir":                "Disk cache folder",
-	"host":                            "Listen address",
-	"port":                            "Server port",
-	"api-key":                         "API key",
-	"model-id":                        "Model ID",
-	"model-aliases":                   "Model aliases",
-	"thinking":                        "Thinking by default",
-	"thinking-cap":                    "Default thinking cap",
-	"mtp-vocab-filter":                "Draft vocabulary filter",
-	"temperature":                     "Temperature",
-	"top-p":                           "Top-p",
-	"top-k":                           "Top-k",
-	"min-p":                           "Min-p",
-	"presence-penalty":                "Presence penalty",
-	"frequency-penalty":               "Frequency penalty",
-	"repetition-penalty":              "Repetition penalty",
-	"penalty-last-n":                  "Penalty window",
-	"kv-cache":                        "KV cache precision",
-	"gdn-precision":                   "GDN prefill precision",
-	"attention-precision":             "Attention prefill precision",
-	"chunk":                           "Prefill chunk size",
-	"chunk-shared":                    "Shared prefill chunk",
-	"prefill-yield":                   "Prefill yield batches",
-	"share-running-prefill":           "Share running prefill",
-	"low-memory":                      "Low-memory behavior",
-	"prefix-index":                    "GPU prefix index",
-	"prompt-cache-ram-margin-gib":     "RAM headroom margin",
-	"prompt-cache-idle-s":             "Idle flush delay",
-	"prompt-cache-write-gib-per-hour": "Disk write budget",
-	"prompt-cache-disk-free-gib":      "Minimum free disk space",
-	"prompt-cache-checkpoints":        "Checkpoints per chain",
-	"prompt-cache-delta-max-tokens":   "Delta save limit",
-	"ngram-cache-rows":                "N-gram LRU cache",
-	"ngram-in-ram":                    "Pin n-gram table in RAM",
-	"vision-preprocess-limit":         "Vision concurrency limit",
-	"mtp":                             "MTP drafting",
-	"mtp-draft":                       "Max MTP drafts",
-	"mtp-gate-rule":                   "Greedy gate rule",
-	"sampled-gate":                    "Sampled gate rule",
-	"mtp-speculative":                 "Speculative sampling",
-	"mtp-margin":                      "MTP logit margin",
-	"mtp-escalating-margin":           "Escalating margin",
-	"mtp-margin-slope":                "Escalating margin slope",
-	"mtp-calib":                       "MTP startup calibration",
-	"mtp-calib-cache":                 "Cache MTP calibration",
-	"suffix-draft":                    "Suffix drafting",
-	"suffix-draft-max":                "Max suffix drafts",
-	"suffix-min-match":                "Minimum suffix match",
-	"draft-head-2stage":               "2-stage draft head",
-	"lm-head-2stage":                  "2-stage verify head",
-	"thinking-cap-grace":              "Thinking cap grace",
-	"think-nudge":                     "Thinking loop nudge",
-	"think-nudge-rate":                "Nudge repeat threshold",
-	"think-nudge-min-tokens":          "Nudge minimum tokens",
-	"think-nudge-wording":             "Nudge phrasing",
-	"think-end-guard":                 "Thinking end guard",
-	"text-end-guard":                  "Text end guard",
-	"think-close-on-call":             "Close think on tool call",
-	"think-loop-abort":                "Abort thinking loops",
-	"tool-loop-guard":                 "Abort tool call loops",
-	"literal-tags":                    "Literal inline tags",
-	"uncensor-spec":                   "Uncensor spec",
-	"request-read-timeout-s":          "Request read timeout",
-	"log-level":                       "Log level",
-	"log-format":                      "Log format",
-}
-
-var settingUnits = map[string]string{
-	"lora-scale":                      "×",
-	"total-slots":                     "slots",
-	"slot-capacity":                   "tokens",
-	"total-capacity":                  "tokens",
-	"rope-yarn-factor":                "×",
-	"prompt-cache-gib":                "GiB",
-	"thinking-cap":                    "tokens",
-	"penalty-last-n":                  "tokens",
-	"chunk":                           "tokens",
-	"chunk-shared":                    "tokens",
-	"prompt-cache-ram-margin-gib":     "GiB",
-	"prompt-cache-idle-s":             "s",
-	"prompt-cache-write-gib-per-hour": "GiB/h",
-	"prompt-cache-disk-free-gib":      "GiB",
-	"prompt-cache-delta-max-tokens":   "tokens",
-	"suffix-draft-max":                "tokens",
-	"suffix-min-match":                "tokens",
-	"thinking-cap-grace":              "tokens",
-	"think-nudge-min-tokens":          "tokens",
-	"request-read-timeout-s":          "s",
-}
-
-var settingDescs = map[string]string{
-	"weights":                         "Path to the converted .faf model weights file.",
-	"tokenizer":                       "Path to tokenizer.json matching this model.",
-	"ngram":                           "Path to the companion n-gram lookup table file.",
-	"lora":                            "Optional adapter folder to adjust model behavior (off = none).",
-	"lora-scale":                      "LoRA adapter strength (1 = standard, 0 = no effect).",
-	"vision":                          "Path to vision.faf / vision.strixw for image input (off = disabled).",
-	"total-slots":                     "Number of requests processed concurrently.",
-	"slot-capacity":                   "Max token history per conversation slot.",
-	"total-capacity":                  "Global token pool ceiling across all slots (0 = unconstrained).",
-	"rope-yarn-factor":                "Multiplies trained context length (1 = standard range).",
-	"prompt-cache":                    "Reuse prompt states: on (RAM+disk), ram (RAM only), or off.",
-	"prompt-cache-gib":                "Max disk space for saved prompt cache entries (0 = off).",
-	"prompt-cache-dir":                "Directory for saved prompt cache entries.",
-	"host":                            "Network interface address the API server binds to.",
-	"port":                            "TCP port for the OpenAI-compatible API.",
-	"api-key":                         "Optional bearer token for API requests (off = no auth).",
-	"model-id":                        "Primary model name reported by /v1/models.",
-	"model-aliases":                   "Comma-separated extra names accepted by the API (off = none).",
-	"thinking":                        "Enable reasoning blocks when a request omits the setting.",
-	"thinking-cap":                    "Max reasoning tokens per reply when unspecified (0 = no cap).",
-	"mtp-vocab-filter":                "Limit draft tokens to selected languages (final output unchanged).",
-	"temperature":                     "Sampling randomness when omitted (0 = greedy).",
-	"top-p":                           "Nucleus sampling probability cutoff when omitted.",
-	"top-k":                           "Keep only the k most likely tokens (0 = off).",
-	"min-p":                           "Drop tokens below min-p × top probability (0 = off).",
-	"presence-penalty":                "Discourage repeating tokens already seen in the reply.",
-	"frequency-penalty":               "Penalize tokens by how often they already appeared.",
-	"repetition-penalty":              "Scale logits of repeated generated tokens (1 = off).",
-	"penalty-last-n":                  "Recent generated tokens checked by penalties (0 = entire reply).",
-	"kv-cache":                        "KV cache precision (q8 uses ~56% of bf16 memory).",
-	"gdn-precision":                   "Numeric precision for linear-attention state products.",
-	"attention-precision":             "Numeric precision for prefill P × V products.",
-	"chunk":                           "Max tokens per solo prefill slice.",
-	"chunk-shared":                    "Smaller prefill chunk while other slots decode (0 = full chunk).",
-	"prefill-yield":                   "Decode verify steps run between concurrent prefill chunks.",
-	"share-running-prefill":           "Reuse an in-flight prefill prefix (>= 1,024 tokens) across slots.",
-	"low-memory":                      "Adapt RAM caches down at startup or fail when headroom is short.",
-	"prefix-index":                    "Share page-aligned KV prefixes across active requests.",
-	"prompt-cache-ram-margin-gib":     "Minimum free host RAM kept while caching.",
-	"prompt-cache-idle-s":             "Idle delay before flushing RAM cache to disk (0 = evict-only).",
-	"prompt-cache-write-gib-per-hour": "Max disk cache write rate per hour (0 = unlimited).",
-	"prompt-cache-disk-free-gib":      "Stop writing cache files below this free disk space.",
-	"prompt-cache-checkpoints":        "Intermediate prompt checkpoints kept per conversation.",
-	"prompt-cache-delta-max-tokens":   "Store incremental deltas up to this size (0 = whole entries).",
-	"ngram-cache-rows":                "LRU rows cached in RAM when reading n-gram from disk (0 = none).",
-	"ngram-in-ram":                    "Pin the entire n-gram table in host RAM.",
-	"vision-preprocess-limit":         "Max images decoded concurrently before returning 503.",
-	"mtp":                             "Enable multi-token prediction drafts for faster decode.",
-	"mtp-draft":                       "Max draft tokens proposed per verification step.",
-	"mtp-gate-rule":                   "Greedy decoding rule for stopping draft chains.",
-	"sampled-gate":                    "Sampled decoding rule for stopping draft chains.",
-	"mtp-speculative":                 "Exact lossless speculative sampling when temperature > 0.",
-	"mtp-margin":                      "Min confidence margin to propose another draft token.",
-	"mtp-escalating-margin":           "Raise required draft confidence at deeper draft steps.",
-	"mtp-margin-slope":                "Extra margin required per additional draft step.",
-	"mtp-calib":                       "Measure draft/verify timing automatically on startup.",
-	"mtp-calib-cache":                 "Save measured MTP timing profiles across restarts.",
-	"suffix-draft":                    "Draft continuations from repeated sequences in context.",
-	"suffix-draft-max":                "Max suffix tokens proposed per verify step (1–15).",
-	"suffix-min-match":                "Shortest backward match to trigger a suffix draft.",
-	"draft-head-2stage":               "Fast shortlisted draft scoring (final output unchanged).",
-	"lm-head-2stage":                  "Fast screened verify scoring with exact rescoring.",
-	"thinking-cap-grace":              "Extra tokens allowed to finish a sentence past the cap.",
-	"think-nudge":                     "Nudge the model forward when thinking turns repetitive.",
-	"think-nudge-rate":                "Fraction of repeated 8-grams that triggers a nudge.",
-	"think-nudge-min-tokens":          "Min thinking tokens before repeat detection triggers.",
-	"think-nudge-wording":             "Instruction phrasing inserted on the first loop nudge.",
-	"think-end-guard":                 "Prevent premature stop while think/tool tags are open.",
-	"text-end-guard":                  "Prevent premature stop on cut-off text or code fences.",
-	"think-close-on-call":             "Auto-close an open think block when a tool call starts.",
-	"think-loop-abort":                "Stop generation if thinking stays stuck after nudges.",
-	"tool-loop-guard":                 "Stop and drop an incomplete repeating tool call.",
-	"literal-tags":                    "Treat mid-line or fenced </think>/<tool_call> tags as text.",
-	"uncensor-spec":                   "Path to uncensor_spec.json, or \"builtin\" for embedded preset.",
-	"request-read-timeout-s":          "Idle timeout while receiving an incoming request body.",
-	"log-level":                       "Minimum severity written to server logs.",
-	"log-format":                      "Human-readable text or structured JSON log output.",
-}
-
-var idleStops = []int{0, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 18000, 21600}
-
-var modelDefaults = map[string]map[string]string{
-	"mistral5": {
-		"temperature": "0.6",
-		"top-p":       "1",
-		"top-k":       "0",
-		"min-p":       "0.005",
-		"model-id":    "mistral-5-nano",
-		"chunk":       "16384",
-	},
-	"qwen4exp": {
-		"model-id": "qwen3.8-flash-next",
-	},
-	"qwen4moe": {
-		"model-id": "qwen4-35b-a3b",
-	},
-}
-
-var knownSettingKeys = func() map[string]bool {
-	m := make(map[string]bool)
-	for _, g := range quickSettingGroups {
-		for _, k := range g.keys {
-			m[k] = true
+func parseSliderFloat(raw, defRaw string, fallback float64) float64 {
+	for _, s := range []string{raw, defRaw} {
+		if parsed, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+			return parsed
 		}
 	}
-	for _, g := range advancedSettingGroups {
-		for _, k := range g.keys {
-			m[k] = true
-		}
-	}
-	return m
-}()
-
-var deprecatedNonAliasFlags = func() []string {
-	var out []string
-	for flag := range deprecatedSettingFlags {
-		if !deprecatedAliasFlags[flag] {
-			out = append(out, flag)
-		}
-	}
-	slices.Sort(out)
-	return out
-}()
-
-const (
-	loraScaleStep     = 0.05
-	loraScaleMin      = 0.0
-	loraScaleMax      = 8.0
-	loraScaleBarMax   = 2.0
-	settingSliderWide = 9
-)
-
-func formatIdleSeconds(s int) string {
-	if s <= 0 {
-		return "evict"
-	}
-	if s%3600 == 0 {
-		return fmt.Sprintf("%dh", s/3600)
-	}
-	if s%60 == 0 {
-		return fmt.Sprintf("%dm", s/60)
-	}
-	return fmt.Sprintf("%ds", s)
+	return fallback
 }
 
-func nearestIdleIndex(sec float64) int {
-	if sec <= 0 {
+func nearestStopIndex(stops []int, val float64) int {
+	if len(stops) == 0 {
 		return 0
 	}
-	maxSec := float64(idleStops[len(idleStops)-1])
-	if sec >= maxSec {
-		return len(idleStops) - 1
+	if val <= float64(stops[0]) {
+		return 0
+	}
+	if val >= float64(stops[len(stops)-1]) {
+		return len(stops) - 1
 	}
 	best := 0
-	bestDiff := math.Abs(float64(idleStops[0]) - sec)
-	for i := 1; i < len(idleStops); i++ {
-		d := math.Abs(float64(idleStops[i]) - sec)
-		if d < bestDiff {
+	bestDiff := math.Abs(float64(stops[0]) - val)
+	for i := 1; i < len(stops); i++ {
+		if d := math.Abs(float64(stops[i]) - val); d < bestDiff {
 			bestDiff = d
 			best = i
 		}
@@ -470,58 +75,9 @@ func nearestIdleIndex(sec float64) int {
 	return best
 }
 
-func effOrDefault(effective map[string]string, key, fallback string) string {
-	if effective == nil {
-		return fallback
-	}
-	if v, ok := effective[key]; ok {
-		return v
-	}
-	return fallback
-}
-
+// disabledSettingReason delegates to confschema.DisabledReason for callers in cmd/faf.
 func disabledSettingReason(name string, effective map[string]string) string {
-	vis := strings.TrimSpace(effOrDefault(effective, "vision", "off"))
-	if name == "vision-preprocess-limit" && (vis == "" || vis == "off") {
-		return "Set a vision tower path to enable image decoding limits."
-	}
-	lora := strings.TrimSpace(effOrDefault(effective, "lora", "off"))
-	if name == "lora-scale" && (lora == "" || lora == "off") {
-		return "Select a LoRA adapter to adjust strength."
-	}
-	pc := effOrDefault(effective, "prompt-cache", "on")
-	switch name {
-	case "prompt-cache-dir", "prompt-cache-gib", "prompt-cache-idle-s", "prompt-cache-write-gib-per-hour", "prompt-cache-disk-free-gib":
-		if pc != "on" {
-			if pc == "ram" {
-				return "Not used in RAM-only prompt cache mode."
-			}
-			return "Prompt cache is disabled."
-		}
-	}
-	if name == "ngram-cache-rows" && effOrDefault(effective, "ngram-in-ram", "off") == "on" {
-		return "Ignored while the full n-gram table is pinned in RAM."
-	}
-	if name == "thinking-cap-grace" {
-		capVal, err := strconv.ParseFloat(strings.TrimSpace(effOrDefault(effective, "thinking-cap", "0")), 64)
-		if err != nil || math.IsNaN(capVal) || math.IsInf(capVal, 0) || capVal <= 0 {
-			return "Set a thinking cap above 0 to enable grace tokens."
-		}
-	}
-	mtpOn := effOrDefault(effective, "mtp", "on") != "off"
-	if strings.HasPrefix(name, "mtp-") && name != "mtp" && !mtpOn {
-		return "Disabled while MTP drafting is off."
-	}
-	if name == "draft-head-2stage" && !mtpOn {
-		return "Disabled while MTP drafting is off."
-	}
-	if name == "mtp-margin-slope" && effOrDefault(effective, "mtp-escalating-margin", "on") == "off" {
-		return "Disabled while escalating margin is off."
-	}
-	if (name == "suffix-draft-max" || name == "suffix-min-match") && effOrDefault(effective, "suffix-draft", "on") == "off" {
-		return "Disabled while suffix drafting is off."
-	}
-	return ""
+	return confschema.DisabledReason(name, effective)
 }
 
 func isNumericKind(kind string) bool {
@@ -606,25 +162,17 @@ func validateSettingValue(opt profiles.Option, raw string, effective map[string]
 	return ""
 }
 
-func effectiveSettingDefault(opt profiles.Option, arch string) string {
-	if overrides, ok := modelDefaults[arch]; ok {
-		if def, ok := overrides[opt.Name]; ok {
-			return def
-		}
-	}
-	return opt.Default
-}
-
-func matchedDeprecatedFlags(needle string) []string {
+func matchedDeprecatedFlags(needle string, layout confschema.Layout) []string {
 	if len([]rune(needle)) < 3 {
 		return nil
 	}
 	var out []string
-	for _, f := range deprecatedNonAliasFlags {
-		if strings.Contains(f, needle) {
+	for _, f := range layout.Deprecated {
+		if !confschema.IsDeprecatedAlias(f) && strings.Contains(f, needle) {
 			out = append(out, f)
 		}
 	}
+	slices.Sort(out)
 	return out
 }
 
@@ -778,14 +326,9 @@ func (s *settingsState) effectiveValue(name string) string {
 		return v
 	}
 	if opt, ok := s.optionByName(name); ok {
-		return effectiveSettingDefault(opt, s.arch)
+		return confschema.EffectiveDefault(opt.Name, s.arch, opt.Default)
 	}
-	if overrides, ok := modelDefaults[s.arch]; ok {
-		if def, ok := overrides[name]; ok {
-			return def
-		}
-	}
-	return ""
+	return confschema.EffectiveDefault(name, s.arch, "")
 }
 
 func (s *settingsState) effectiveMap() map[string]string {
@@ -806,17 +349,18 @@ func (s *settingsState) effectiveMap() map[string]string {
 	return eff
 }
 
-func (s *settingsState) matchOption(opt profiles.Option, needle string) bool {
+func (s *settingsState) matchOption(opt profiles.Option, needle string, meta map[string]confschema.OptionMeta) bool {
 	if needle == "" {
 		return true
 	}
+	m := meta[opt.Name]
 	parts := []string{
 		opt.Name,
-		settingLabels[opt.Name],
-		settingDescs[opt.Name],
+		m.Label,
+		m.Desc,
 		opt.Help,
 	}
-	parts = append(parts, settingStaticAliases[opt.Name]...)
+	parts = append(parts, m.Aliases...)
 	for alias, canon := range s.aliases {
 		if canon == opt.Name {
 			parts = append(parts, alias)
@@ -830,10 +374,21 @@ func (s *settingsState) rows() []settingRow {
 	if len(s.options) == 0 {
 		return nil
 	}
-	hidden := hiddenSettingByArch[s.arch]
+	layout := confschema.Get()
+	known := make(map[string]bool)
+	for _, g := range layout.QuickGroups {
+		for _, k := range g.Keys {
+			known[k] = true
+		}
+	}
+	for _, g := range layout.AdvancedGroups {
+		for _, k := range g.Keys {
+			known[k] = true
+		}
+	}
 	byName := make(map[string]profiles.Option, len(s.options))
 	for _, opt := range s.options {
-		if deprecatedSettingFlags[opt.Name] || hidden[opt.Name] {
+		if confschema.IsDeprecated(opt.Name) || confschema.IsHidden(s.arch, opt.Name) {
 			continue
 		}
 		byName[opt.Name] = opt
@@ -841,21 +396,21 @@ func (s *settingsState) rows() []settingRow {
 	needle := strings.ToLower(strings.TrimSpace(s.filter))
 
 	var out []settingRow
-	appendGroups := func(groups []settingGroup, advanced bool, leftovers []profiles.Option) {
+	appendGroups := func(groups []confschema.GroupDef, advanced bool, leftovers []profiles.Option) {
 		for _, g := range groups {
 			var opts []profiles.Option
-			for _, k := range g.keys {
+			for _, k := range g.Keys {
 				opt, ok := byName[k]
 				if !ok {
 					continue
 				}
-				if s.matchOption(opt, needle) {
+				if s.matchOption(opt, needle, layout.Meta) {
 					opts = append(opts, opt)
 				}
 			}
-			if g.id == "adv-server" && len(leftovers) > 0 {
+			if g.ID == "adv-server" && len(leftovers) > 0 {
 				for _, opt := range leftovers {
-					if s.matchOption(opt, needle) {
+					if s.matchOption(opt, needle, layout.Meta) {
 						opts = append(opts, opt)
 					}
 				}
@@ -865,8 +420,8 @@ func (s *settingsState) rows() []settingRow {
 			}
 			out = append(out, settingRow{
 				isHeader: true,
-				header:   g.title,
-				subtitle: g.subtitle,
+				header:   g.Title,
+				subtitle: g.Subtitle,
 				advanced: advanced,
 			})
 			for _, opt := range opts {
@@ -880,14 +435,14 @@ func (s *settingsState) rows() []settingRow {
 
 	var leftovers []profiles.Option
 	for _, opt := range s.options {
-		if _, ok := byName[opt.Name]; ok && !knownSettingKeys[opt.Name] {
+		if _, ok := byName[opt.Name]; ok && !known[opt.Name] {
 			leftovers = append(leftovers, opt)
 		}
 	}
 
-	appendGroups(quickSettingGroups, false, nil)
+	appendGroups(layout.QuickGroups, false, nil)
 	if s.showAdv || needle != "" {
-		appendGroups(advancedSettingGroups, true, leftovers)
+		appendGroups(layout.AdvancedGroups, true, leftovers)
 	}
 	return out
 }
@@ -948,7 +503,7 @@ func (s *settingsState) stepValue(delta int) (handled bool, errMsg string) {
 		return false, ""
 	}
 	eff := s.effectiveMap()
-	if reason := disabledSettingReason(opt.Name, eff); reason != "" {
+	if reason := confschema.DisabledReason(opt.Name, eff); reason != "" {
 		return true, reason
 	}
 	cur := s.effectiveValue(opt.Name)
@@ -969,29 +524,33 @@ func (s *settingsState) stepValue(delta int) (handled bool, errMsg string) {
 		n := len(opt.Choices)
 		nextIdx := (idx + (delta % n) + n) % n
 		return true, s.setValue(opt.Name, opt.Choices[nextIdx])
+	}
 
-	case opt.Name == "lora-scale":
-		v := 1.0
-		if parsed, err := strconv.ParseFloat(strings.TrimSpace(cur), 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
-			v = parsed
-		}
-		next := v + float64(delta)*loraScaleStep
-		next = math.Round(next*100) / 100
-		if next < loraScaleMin {
-			next = loraScaleMin
-		} else if next > loraScaleMax {
-			next = loraScaleMax
-		}
-		return true, s.setValue(opt.Name, strconv.FormatFloat(next, 'f', -1, 64))
+	if slider, ok := confschema.Get().Sliders[opt.Name]; ok {
+		switch slider.Mode {
+		case "linear":
+			minVal, _, hardMax, step, ok := linearSliderBounds(slider)
+			if !ok || step <= 0 {
+				return false, ""
+			}
+			v := parseSliderFloat(cur, opt.Default, minVal)
+			next := math.Round((v+float64(delta)*step)*100) / 100
+			if next < minVal {
+				next = minVal
+			} else if next > hardMax {
+				next = hardMax
+			}
+			return true, s.setValue(opt.Name, strconv.FormatFloat(next, 'f', -1, 64))
 
-	case opt.Name == "prompt-cache-idle-s":
-		v := 0.0
-		if parsed, err := strconv.ParseFloat(strings.TrimSpace(cur), 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
-			v = parsed
+		case "stops":
+			if len(slider.Stops) == 0 {
+				return false, ""
+			}
+			v := parseSliderFloat(cur, opt.Default, float64(slider.Stops[0]))
+			idx := nearestStopIndex(slider.Stops, v)
+			nextIdx := min(max(idx+delta, 0), len(slider.Stops)-1)
+			return true, s.setValue(opt.Name, strconv.Itoa(slider.Stops[nextIdx]))
 		}
-		idx := nearestIdleIndex(v)
-		nextIdx := min(max(idx+delta, 0), len(idleStops)-1)
-		return true, s.setValue(opt.Name, strconv.Itoa(idleStops[nextIdx]))
 	}
 	return false, ""
 }
@@ -1144,33 +703,39 @@ func renderSliderBar(pos, maxPos, width int) string {
 	return "[" + strings.Repeat("=", idx) + "o" + strings.Repeat("-", width-1-idx) + "]"
 }
 
-func (s *settingsState) formatSettingValue(opt profiles.Option, effVal string, isUnset bool) (text string, extraNote string) {
-	if opt.Name == "lora-scale" {
-		v := 1.0
-		if parsed, err := strconv.ParseFloat(strings.TrimSpace(effVal), 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
-			v = parsed
+func (s *settingsState) formatSettingValue(opt profiles.Option, effVal string, isUnset bool, layout confschema.Layout) (text string, extraNote string) {
+	if slider, ok := layout.Sliders[opt.Name]; ok {
+		switch slider.Mode {
+		case "linear":
+			if minVal, barMax, _, _, ok := linearSliderBounds(slider); ok {
+				v := parseSliderFloat(effVal, opt.Default, minVal)
+				barVal := min(max(v, minVal), barMax)
+				bar := renderSliderBar(int(math.Round((barVal-minVal)*100)), int(math.Round((barMax-minVal)*100)), settingSliderWide)
+				disp := formatSettingBound(v) + slider.Unit
+				if v > barMax {
+					extraNote = fmt.Sprintf("Slider spans %s–%s; value %s will be saved.",
+						formatSettingBound(minVal), confschema.FormatSliderValue(slider, barMax), disp)
+				}
+				return bar + " " + disp, extraNote
+			}
+		case "stops":
+			if len(slider.Stops) > 0 {
+				v := parseSliderFloat(effVal, opt.Default, float64(slider.Stops[0]))
+				idx := nearestStopIndex(slider.Stops, v)
+				bar := renderSliderBar(idx, len(slider.Stops)-1, settingSliderWide)
+				label := confschema.FormatSliderValue(slider, math.Round(v))
+				maxStop := slider.Stops[len(slider.Stops)-1]
+				if v > float64(maxStop) {
+					maxLabel := slider.MaxLabel
+					if maxLabel == "" {
+						maxLabel = confschema.FormatSliderValue(slider, float64(maxStop))
+					}
+					extraNote = fmt.Sprintf("Slider tops out at %s (%d%s); value %s%s will be saved.",
+						maxLabel, maxStop, slider.Unit, formatSettingBound(v), slider.Unit)
+				}
+				return bar + " " + label, extraNote
+			}
 		}
-		barVal := min(max(v, 0.0), loraScaleBarMax)
-		bar := renderSliderBar(int(math.Round(barVal*100)), int(math.Round(loraScaleBarMax*100)), settingSliderWide)
-		disp := strconv.FormatFloat(v, 'f', -1, 64)
-		if v > loraScaleBarMax {
-			extraNote = fmt.Sprintf("Slider spans 0–2×; value %s× will be saved.", disp)
-		}
-		return bar + " " + disp + "×", extraNote
-	}
-	if opt.Name == "prompt-cache-idle-s" {
-		v := 0.0
-		if parsed, err := strconv.ParseFloat(strings.TrimSpace(effVal), 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
-			v = parsed
-		}
-		idx := nearestIdleIndex(v)
-		bar := renderSliderBar(idx, len(idleStops)-1, settingSliderWide)
-		label := formatIdleSeconds(int(math.Round(v)))
-		maxIdle := idleStops[len(idleStops)-1]
-		if v > float64(maxIdle) {
-			extraNote = fmt.Sprintf("Slider tops out at 6h (%ds); value %ss will be saved.", maxIdle, formatSettingBound(v))
-		}
-		return bar + " " + label, extraNote
 	}
 	if opt.Secret {
 		if effVal == "" || effVal == "off" {
@@ -1193,7 +758,7 @@ func (s *settingsState) formatSettingValue(opt profiles.Option, effVal string, i
 	if effVal == "" {
 		return "—", ""
 	}
-	unit := settingUnits[opt.Name]
+	unit := layout.Meta[opt.Name].Unit
 	if unit != "" && effVal != "off" && effVal != "builtin" {
 		if unit == "×" {
 			return effVal + unit, ""
@@ -1262,21 +827,23 @@ func (s *settingsState) renderSettingsLines(cols, maxRows int, color bool) []str
 		return out
 	}
 
+	layout := confschema.Get()
 	rows := s.rows()
 	eff := s.effectiveMap()
 	needle := strings.ToLower(strings.TrimSpace(s.filter))
-	matchedDep := matchedDeprecatedFlags(needle)
+	matchedDep := matchedDeprecatedFlags(needle, layout)
 
 	// Reserve space for header blank line and bottom detail bar when tall enough.
 	var detailLines []string
 	if maxRows >= 7 {
 		detailLines = append(detailLines, truncANSI("  "+settingsColor(color, "90", strings.Repeat("─", max(0, cols-4))), cols))
 		if opt, ok := s.selectedOption(rows); ok {
-			label := settingLabels[opt.Name]
+			optMeta := layout.Meta[opt.Name]
+			label := optMeta.Label
 			if label == "" {
 				label = opt.Name
 			}
-			def := effectiveSettingDefault(opt, s.arch)
+			def := confschema.EffectiveDefault(opt.Name, s.arch, opt.Default)
 			meta := "--" + opt.Name + " · " + label
 			if def != "" {
 				meta += "  default " + def
@@ -1302,12 +869,12 @@ func (s *settingsState) renderSettingsLines(cols, maxRows int, color bool) []str
 			if hasExplicit {
 				valErr = validateSettingValue(opt, valToCheck, eff)
 			}
-			disabled := disabledSettingReason(opt.Name, eff)
+			disabled := confschema.DisabledReason(opt.Name, eff)
 			_, isSet := s.values[opt.Name]
 			if chgPtr, inChg := s.changes[opt.Name]; inChg {
 				isSet = chgPtr != nil
 			}
-			_, sliderNote := s.formatSettingValue(opt, s.effectiveValue(opt.Name), !isSet)
+			_, sliderNote := s.formatSettingValue(opt, s.effectiveValue(opt.Name), !isSet, layout)
 
 			infoLine := ""
 			if valErr != "" {
@@ -1317,7 +884,7 @@ func (s *settingsState) renderSettingsLines(cols, maxRows int, color bool) []str
 			} else if sliderNote != "" {
 				infoLine = settingsColor(color, "90", sliderNote)
 			} else {
-				desc := settingDescs[opt.Name]
+				desc := optMeta.Desc
 				if desc == "" {
 					desc = opt.Help
 				}
@@ -1407,7 +974,7 @@ func (s *settingsState) renderSettingsLines(cols, maxRows int, color bool) []str
 		} else if !changed && inFile {
 			errMsg = validateSettingValue(opt, origVal, eff)
 		}
-		disabled := disabledSettingReason(opt.Name, eff) != ""
+		disabled := confschema.DisabledReason(opt.Name, eff) != ""
 		effVal := s.effectiveValue(opt.Name)
 
 		mark := " "
@@ -1420,7 +987,7 @@ func (s *settingsState) renderSettingsLines(cols, maxRows int, color bool) []str
 			markCode = "38;2;240;198;116"
 		}
 
-		label := settingLabels[opt.Name]
+		label := layout.Meta[opt.Name].Label
 		if label == "" {
 			label = opt.Name
 		}
@@ -1435,7 +1002,7 @@ func (s *settingsState) renderSettingsLines(cols, maxRows int, color bool) []str
 			valAvail := max(4, cols-4-labelW-2-1)
 			valText = leftTrunc(s.editBuf, valAvail) + "▏"
 		} else {
-			valText, _ = s.formatSettingValue(opt, effVal, isUnset)
+			valText, _ = s.formatSettingValue(opt, effVal, isUnset, layout)
 			switch {
 			case errMsg != "":
 				valCode = "38;2;245;130;140"

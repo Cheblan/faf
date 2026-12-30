@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"faf/webui/internal/confschema"
 	"faf/webui/internal/loras"
 	"faf/webui/internal/profiles"
 )
@@ -27,31 +28,32 @@ func TestSettingsTaxonomyMatchesHelpTxt(t *testing.T) {
 	if len(opts) == 0 {
 		t.Fatal("expected parsed options")
 	}
+	layout := confschema.Get()
 	seen := map[string]string{}
-	for _, g := range quickSettingGroups {
-		for _, k := range g.keys {
+	for _, g := range layout.QuickGroups {
+		for _, k := range g.Keys {
 			if prev, dup := seen[k]; dup {
-				t.Fatalf("duplicate key %q in %s and %s", k, prev, g.id)
+				t.Fatalf("duplicate key %q in %s and %s", k, prev, g.ID)
 			}
-			if deprecatedSettingFlags[k] {
-				t.Fatalf("deprecated key %q in quick group %s", k, g.id)
+			if confschema.IsDeprecated(k) {
+				t.Fatalf("deprecated key %q in quick group %s", k, g.ID)
 			}
-			seen[k] = g.id
+			seen[k] = g.ID
 		}
 	}
-	for _, g := range advancedSettingGroups {
-		for _, k := range g.keys {
+	for _, g := range layout.AdvancedGroups {
+		for _, k := range g.Keys {
 			if prev, dup := seen[k]; dup {
-				t.Fatalf("duplicate key %q in %s and %s", k, prev, g.id)
+				t.Fatalf("duplicate key %q in %s and %s", k, prev, g.ID)
 			}
-			if deprecatedSettingFlags[k] {
-				t.Fatalf("deprecated key %q in advanced group %s", k, g.id)
+			if confschema.IsDeprecated(k) {
+				t.Fatalf("deprecated key %q in advanced group %s", k, g.ID)
 			}
-			seen[k] = g.id
+			seen[k] = g.ID
 		}
 	}
 	for _, o := range opts {
-		if deprecatedSettingFlags[o.Name] {
+		if confschema.IsDeprecated(o.Name) {
 			continue
 		}
 		if _, ok := seen[o.Name]; !ok {
@@ -89,7 +91,7 @@ func TestSettingsStateStepValidateAndSave(t *testing.T) {
 	// mistral5 hides all 7 arch-specific flags.
 	st.showAdv = true
 	for _, r := range st.rows() {
-		if !r.isHeader && hiddenSettingByArch["mistral5"][r.opt.Name] {
+		if !r.isHeader && confschema.IsHidden("mistral5", r.opt.Name) {
 			t.Fatalf("mistral5 should hide %q", r.opt.Name)
 		}
 	}

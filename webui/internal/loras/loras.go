@@ -216,7 +216,9 @@ type Meta struct {
 
 // DownloadOpts carries optional hooks for Client.Download.
 type DownloadOpts struct {
+	DestDir    string // optional explicit target directory (must be directly inside managedRoot)
 	InUseCheck func(destDir string) error
+	WithLock   func(fn func() error) error // optional lock wrapper around final checks + atomic swap
 }
 
 // DownloadRequest identifies a Hugging Face PEFT LoRA to download.
@@ -290,11 +292,25 @@ func (c *Client) ensureMapsLocked() {
 	}
 }
 
+// SetHFBase updates HFBase safely under c.mu.
+func (c *Client) SetHFBase(base string) {
+	c.mu.Lock()
+	c.HFBase = base
+	c.mu.Unlock()
+}
+
+func (c *Client) hfBase() string {
+	c.mu.Lock()
+	base := c.HFBase
+	c.mu.Unlock()
+	return base
+}
+
 func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("too many redirects")
 	}
-	if c.HFBase == "" && req.URL.Scheme != "https" {
+	if c.hfBase() == "" && req.URL.Scheme != "https" {
 		return errors.New("refusing non-HTTPS redirect")
 	}
 	// Never leak HF_TOKEN to third-party CDN/Xet storage hosts or across scheme downgrades.
@@ -312,8 +328,8 @@ func (c *Client) httpClient() *http.Client {
 }
 
 func (c *Client) baseURL() string {
-	if c.HFBase != "" {
-		return strings.TrimRight(c.HFBase, "/")
+	if base := c.hfBase(); base != "" {
+		return strings.TrimRight(base, "/")
 	}
 	return models.DefaultHFBase
 }
@@ -326,6 +342,11 @@ func clampReset(secs int) int {
 		return maxCooldownSecs
 	}
 	return secs
+}
+
+// RecordRateLimit updates tracked rate-limit state from an HTTP response.
+func (c *Client) RecordRateLimit(resp *http.Response) RateLimit {
+	return c.recordRateLimit(resp)
 }
 
 func (c *Client) recordRateLimit(resp *http.Response) RateLimit {
@@ -434,6 +455,11 @@ func (c *Client) SnapshotRateLimit() RateLimit {
 	return rl
 }
 
+// HardCooldownLeft returns remaining seconds for an active HTTP 429 cooldown (0 if none).
+func (c *Client) HardCooldownLeft() int {
+	return c.hardCooldownLeft()
+}
+
 func (c *Client) hardCooldownLeft() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -442,6 +468,11 @@ func (c *Client) hardCooldownLeft() int {
 		return 0
 	}
 	return int(math.Ceil(rem.Seconds()))
+}
+
+// NewHFRequest builds a bounded GET request that attaches HF_TOKEN only on HTTPS huggingface.co hosts.
+func (c *Client) NewHFRequest(ctx context.Context, rawURL string, timeout time.Duration) (*http.Request, context.CancelFunc, error) {
+	return c.newHFRequest(ctx, rawURL, timeout)
 }
 
 func (c *Client) newHFRequest(ctx context.Context, rawURL string, timeout time.Duration) (*http.Request, context.CancelFunc, error) {
@@ -460,6 +491,11 @@ func (c *Client) newHFRequest(ctx context.Context, rawURL string, timeout time.D
 		}
 	}
 	return req, cancel, nil
+}
+
+// DoOnce deduplicates concurrent identical outbound requests with panic-safe cleanup.
+func (c *Client) DoOnce(ctx context.Context, key string, fn func() (any, error)) (any, error) {
+	return c.doOnce(ctx, key, fn)
 }
 
 // doOnce deduplicates concurrent identical outbound requests with panic-safe cleanup.
@@ -536,6 +572,11 @@ func CleanSubfolder(sub string) (string, error) {
 		}
 	}
 	return sub, nil
+}
+
+// ShortHex8 returns the first 8 hex characters of the SHA-256 digest of s.
+func ShortHex8(s string) string {
+	return shortHex8(s)
 }
 
 func shortHex8(s string) string {
@@ -811,6 +852,11 @@ var loraLayerSubpaths = map[string]bool{
 	"mixer.in_proj_qkv":               true,
 	"mixer.in_proj_z":                 true,
 	"mixer.out_proj":                  true,
+}
+
+// ParseBaseModulePath reports whether base matches a supported LoRA module path.
+func ParseBaseModulePath(base string) bool {
+	return parseBaseModulePath(base)
 }
 
 func parseBaseModulePath(base string) bool {
@@ -1650,6 +1696,11 @@ func (c *Client) Search(ctx context.Context, opts SearchOpts, managedRoot string
 	return res, nil
 }
 
+// FetchConfigBytes downloads adapter_config.json for (repo, rev, subfolder) up to ConfigMaxBytes.
+func (c *Client) FetchConfigBytes(ctx context.Context, repo, rev, subfolder string) ([]byte, RateLimit, error) {
+	return c.fetchConfigBytes(ctx, repo, rev, subfolder)
+}
+
 func (c *Client) fetchConfigBytes(ctx context.Context, repo, rev, subfolder string) ([]byte, RateLimit, error) {
 	rawURL := hfResolveURL(c.baseURL(), repo, rev, subfolder, "adapter_config.json")
 	req, cancel, err := c.newHFRequest(ctx, rawURL, 20*time.Second)
@@ -1792,7 +1843,16 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 		}
 	}
 	managed := filepath.Clean(managedRoot)
-	_, destDir := ResolveDir(managed, repo, sub)
+	var destDir string
+	if req.DestDir != "" {
+		destDir = filepath.Clean(req.DestDir)
+		base := filepath.Base(destDir)
+		if destDir == managed || filepath.Dir(destDir) != managed || base == "" || base == "." || base == ".." || base == "/" || strings.HasPrefix(base, ".") {
+			return LocalEntry{}, statusErr(http.StatusBadRequest, "invalid LoRA destination directory")
+		}
+	} else {
+		_, destDir = ResolveDir(managed, repo, sub)
+	}
 	if req.InUseCheck != nil {
 		if err := req.InUseCheck(destDir); err != nil {
 			return LocalEntry{}, err
@@ -1935,30 +1995,43 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 	if err := os.Chmod(tmpDir, 0o755); err != nil {
 		return LocalEntry{}, err
 	}
-	if req.InUseCheck != nil {
-		if err := req.InUseCheck(destDir); err != nil {
-			return LocalEntry{}, err
-		}
-	}
-	if !DirMatches(destDir, repo, sub) {
-		return LocalEntry{}, statusErr(http.StatusConflict, "existing LoRA directory belongs to a different repository or subfolder")
-	}
-	if err := ctx.Err(); err != nil {
-		return LocalEntry{}, err
-	}
-
 	backupDir := ""
-	if _, err := os.Lstat(destDir); err == nil {
-		backupDir = filepath.Join(managed, "."+filepath.Base(destDir)+".old-"+strconv.FormatInt(time.Now().UnixNano(), 36))
-		if err := os.Rename(destDir, backupDir); err != nil {
-			return LocalEntry{}, fmt.Errorf("cannot replace existing LoRA directory: %w", err)
+	swap := func() error {
+		if req.InUseCheck != nil {
+			if err := req.InUseCheck(destDir); err != nil {
+				return err
+			}
 		}
+		if !DirMatches(destDir, repo, sub) {
+			return statusErr(http.StatusConflict, "existing LoRA directory belongs to a different repository or subfolder")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(destDir); err == nil {
+			backupDir = filepath.Join(managed, "."+filepath.Base(destDir)+".old-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+			if err := os.Rename(destDir, backupDir); err != nil {
+				backupDir = ""
+				return fmt.Errorf("cannot replace existing LoRA directory: %w", err)
+			}
+		}
+		if err := os.Rename(tmpDir, destDir); err != nil {
+			if backupDir != "" {
+				_ = os.Rename(backupDir, destDir)
+				backupDir = ""
+			}
+			return err
+		}
+		return nil
 	}
-	if err := os.Rename(tmpDir, destDir); err != nil {
-		if backupDir != "" {
-			_ = os.Rename(backupDir, destDir)
-		}
-		return LocalEntry{}, err
+	var swapErr error
+	if req.WithLock != nil {
+		swapErr = req.WithLock(swap)
+	} else {
+		swapErr = swap()
+	}
+	if swapErr != nil {
+		return LocalEntry{}, swapErr
 	}
 	if backupDir != "" {
 		_ = os.RemoveAll(backupDir)

@@ -75,319 +75,16 @@ function nextVocabFilter(prev, nextArr) {
   return [...picked].sort((a, b) => VOCAB_ORDER.get(a) - VOCAB_ORDER.get(b)).join('+');
 }
 
-const DEPRECATED_FLAGS = new Set([
-  'capacity',
-  'lm-head-lora',
-  'lm-head-lora-scale',
-  'mtp-lut-mode',
-  'mtp-calib-cache-file',
-  'mtp-verify-latencies',
-  'mtp-alpha',
-  'mtp-beta',
-  'mtp-bias',
-  'mtp-lut-step-penalty',
-  'mtp-ema-decay',
-  'capture-dir',
-]);
+const EMPTY_LAYOUT = {};
 
-const DEPRECATED_ALIASES = new Set(['capacity', 'lm-head-lora', 'lm-head-lora-scale']);
-const DEPRECATED_NON_ALIAS_FLAGS = [...DEPRECATED_FLAGS].filter((f) => !DEPRECATED_ALIASES.has(f));
-
-const HIDDEN_BY_ARCH = {
-  mistral5: new Set([
-    'ngram',
-    'ngram-cache-rows',
-    'ngram-in-ram',
-    'gdn-precision',
-    'rope-yarn-factor',
-    'literal-tags',
-    'think-close-on-call',
-  ]),
-};
-
-const QUICK_GROUPS = [
-  {
-    id: 'quick-model',
-    title: 'Model & Adapter',
-    subtitle: 'Model weights, optional vision tower, and LoRA adapter.',
-    keys: ['weights', 'vision', 'lora', 'lora-scale'],
-  },
-  {
-    id: 'quick-capacity',
-    title: 'Capacity & Concurrency',
-    subtitle: 'Concurrent request slots, context limits, and KV cache precision.',
-    keys: ['total-slots', 'slot-capacity', 'total-capacity', 'kv-cache', 'rope-yarn-factor'],
-  },
-  {
-    id: 'quick-cache',
-    title: 'Prompt Cache',
-    subtitle: 'Reuse repeated prompt prefixes in RAM and optionally on disk.',
-    keys: ['prompt-cache', 'prompt-cache-gib', 'prompt-cache-ram-margin-gib', 'prompt-cache-write-gib-per-hour', 'prompt-cache-idle-s', 'prompt-cache-dir'],
-  },
-  {
-    id: 'quick-server',
-    title: 'Server & Behavior',
-    subtitle: 'Network listener, authentication, model naming, and draft vocabulary filter.',
-    keys: ['host', 'port', 'api-key', 'model-id', 'model-aliases', 'mtp-vocab-filter'],
-  },
-  {
-    id: 'quick-sampling',
-    title: 'Sampling Defaults',
-    subtitle: 'Applied only when an API request omits sampling parameters.',
-    keys: [
-      'temperature',
-      'top-p',
-      'top-k',
-      'min-p',
-      'presence-penalty',
-      'frequency-penalty',
-      'repetition-penalty',
-      'penalty-last-n',
-    ],
-  },
-];
-
-const ADVANCED_GROUPS = [
-  {
-    id: 'adv-model-files',
-    title: 'Model Internals',
-    subtitle: 'Tokenizer and companion n-gram table paths (set automatically by downloads).',
-    keys: ['tokenizer', 'ngram'],
-  },
-  {
-    id: 'adv-memory',
-    title: 'Memory & Scheduling',
-    subtitle: 'Cache precision, chunking, and multi-slot prefill fairness.',
-    keys: [
-      'gdn-precision',
-      'attention-precision',
-      'chunk',
-      'chunk-shared',
-      'prefill-yield',
-      'share-running-prefill',
-      'low-memory',
-    ],
-  },
-  {
-    id: 'adv-cache-tuning',
-    title: 'Prompt, N-gram & Vision Tuning',
-    subtitle: 'Eviction, disk budgets, checkpoints, n-gram memory, and image decoding limits.',
-    keys: [
-      'prefix-index',
-      'prompt-cache-disk-free-gib',
-      'prompt-cache-checkpoints',
-      'prompt-cache-delta-max-tokens',
-      'ngram-cache-rows',
-      'ngram-in-ram',
-      'vision-preprocess-limit',
-    ],
-  },
-  {
-    id: 'adv-speculative',
-    title: 'Speculative Decoding & Heads',
-    subtitle: 'MTP draft heads, suffix drafting, and screened output head settings.',
-    keys: [
-      'mtp',
-      'mtp-draft',
-      'mtp-gate-rule',
-      'sampled-gate',
-      'mtp-speculative',
-      'mtp-margin',
-      'mtp-escalating-margin',
-      'mtp-margin-slope',
-      'mtp-calib',
-      'mtp-calib-cache',
-      'suffix-draft',
-      'suffix-draft-max',
-      'suffix-min-match',
-      'draft-head-2stage',
-      'lm-head-2stage',
-    ],
-  },
-  {
-    id: 'adv-guards',
-    title: 'Reasoning & Tool Guards',
-    subtitle: 'Loop detection, end-of-turn protection, tag parsing, and preset specs.',
-    keys: [
-      'thinking',
-      'thinking-cap',
-      'thinking-cap-grace',
-      'think-nudge',
-      'think-nudge-rate',
-      'think-nudge-min-tokens',
-      'think-nudge-wording',
-      'think-end-guard',
-      'text-end-guard',
-      'think-close-on-call',
-      'think-loop-abort',
-      'tool-loop-guard',
-      'literal-tags',
-      'uncensor-spec',
-    ],
-  },
-  {
-    id: 'adv-server',
-    title: 'Server & Logging',
-    subtitle: 'Request read timeouts and structured log output.',
-    keys: ['request-read-timeout-s', 'log-level', 'log-format'],
-  },
-];
-
-const OPTION_META = {
-  // Quick: Model & Adapter
-  weights: { label: 'Model weights', desc: 'Path to the converted .faf model weights file.', wide: true },
-  tokenizer: { label: 'Tokenizer', desc: 'Path to tokenizer.json matching this model.', wide: true },
-  ngram: { label: 'N-gram table', desc: 'Path to the companion n-gram lookup table file.', wide: true },
-  lora: {
-    label: 'LoRA adapter',
-    desc: 'Optional adapter folder to adjust model style or behavior without replacing the base weights.',
-    wide: true,
-    aliases: ['lm-head-lora'],
-  },
-  'lora-scale': {
-    label: 'LoRA strength',
-    desc: 'How strongly the selected LoRA adapter affects responses (1 = standard, 0 = no effect).',
-    unit: '×',
-    wide: true,
-    aliases: ['lm-head-lora-scale'],
-  },
-  vision: { label: 'Vision tower', desc: 'Path to vision.faf / vision.strixw to enable image input (off = disabled).' },
-
-  // Quick: Capacity & Concurrency
-  'total-slots': { label: 'Concurrent slots', desc: 'Number of requests the server can process at the same time.', unit: 'slots' },
-  'slot-capacity': {
-    label: 'Context per slot',
-    desc: 'Maximum token history allowed for a single conversation.',
-    unit: 'tokens',
-    aliases: ['capacity'],
-  },
-  'total-capacity': {
-    label: 'Total shared capacity',
-    desc: 'Global token pool ceiling across all slots combined (0 = unconstrained).',
-    unit: 'tokens',
-  },
-  'rope-yarn-factor': { label: 'Context extension (YaRN)', desc: 'Multiplies trained context length (1 = standard trained range).', unit: '×' },
-
-  // Quick: Prompt Cache
-  'prompt-cache': {
-    label: 'Prompt cache mode',
-    desc: 'Store reused prompt states in RAM + disk, RAM only, or turn caching off.',
-    choicesLabel: {
-      on: 'on (RAM + disk)',
-      ram: 'ram (RAM only)',
-      off: 'off (disabled)',
-    },
-  },
-  'prompt-cache-gib': { label: 'Disk cache size limit', desc: 'Maximum space used for saved prompts on disk (0 disables caching).', unit: 'GiB' },
-  'prompt-cache-dir': { label: 'Disk cache folder', desc: 'Directory where saved prompt cache entries are written.', wide: true },
-
-  // Quick: Server & Behavior
-  host: { label: 'Listen address', desc: 'Network interface address the API server binds to.' },
-  port: { label: 'Server port', desc: 'TCP port the OpenAI-compatible API listens on.' },
-  'api-key': { label: 'API key', desc: 'Optional bearer token required on API requests (leave off for no auth).' },
-  'model-id': { label: 'Model ID', desc: 'Primary model name reported by /v1/models.' },
-  'model-aliases': { label: 'Model aliases', desc: 'Comma-separated extra names accepted by the API (off = none).' },
-  thinking: { label: 'Thinking by default', desc: 'Enable reasoning blocks when a request does not specify one.' },
-  'thinking-cap': { label: 'Default thinking cap', desc: 'Maximum reasoning tokens per reply when unspecified (0 = no cap).', unit: 'tokens' },
-  'mtp-vocab-filter': { label: 'Draft vocabulary filter', desc: 'Limit fast draft tokens to selected languages without changing final output.' },
-
-  // Advanced: Sampling Defaults
-  temperature: { label: 'Temperature', desc: 'Randomness of sampling when omitted by the request (0 = greedy).' },
-  'top-p': { label: 'Top-p', desc: 'Nucleus sampling probability cutoff when omitted by the request.' },
-  'top-k': { label: 'Top-k', desc: 'Consider only the k most likely tokens (0 = off).' },
-  'min-p': { label: 'Min-p', desc: 'Drop tokens below min-p × top token probability (0 = off).' },
-  'presence-penalty': { label: 'Presence penalty', desc: 'Discourage repeating tokens that already appeared in the reply.' },
-  'frequency-penalty': { label: 'Frequency penalty', desc: 'Penalize tokens proportionally to how often they already appeared.' },
-  'repetition-penalty': { label: 'Repetition penalty', desc: 'Scale logits of repeated generated tokens (1 = off).' },
-  'penalty-last-n': { label: 'Penalty window', desc: 'Recent generated tokens checked by penalties (0 = entire reply).', unit: 'tokens' },
-
-  // Advanced: Memory & Scheduling
-  'kv-cache': { label: 'KV cache precision', desc: 'Quantized q8 uses ~56% of bf16 memory for attention cache.' },
-  'gdn-precision': { label: 'GDN prefill precision', desc: 'Numeric precision used for linear-attention state products.' },
-  'attention-precision': { label: 'Attention prefill precision', desc: 'Numeric precision used for prefill P × V products.' },
-  chunk: { label: 'Prefill chunk size', desc: 'Maximum tokens processed per prefill slice when solo.', unit: 'tokens' },
-  'chunk-shared': { label: 'Shared prefill chunk', desc: 'Smaller chunk while other slots decode (0 = always full chunk).', unit: 'tokens' },
-  'prefill-yield': { label: 'Prefill yield batches', desc: 'Decode verify steps run between concurrent prefill chunks.' },
-  'share-running-prefill': { label: 'Share running prefill', desc: 'Reuse an in-flight prefill prefix (>= 1,024 tokens) from another slot.' },
-  'low-memory': { label: 'Low-memory behavior', desc: 'Adapt RAM caches downward at startup or fail when headroom is short.' },
-
-  // Advanced: Prompt, N-gram & Vision Tuning
-  'prefix-index': { label: 'GPU prefix index', desc: 'Share page-aligned KV prefixes across active requests.' },
-  'prompt-cache-ram-margin-gib': { label: 'RAM headroom margin', desc: 'Keep at least this much free host RAM when caching.', unit: 'GiB' },
-  'prompt-cache-idle-s': { label: 'Idle flush delay', desc: 'Flush idle RAM entries to disk after this delay (0 = evict-only, write only on RAM pressure or shutdown).', unit: 's', wide: true },
-  'prompt-cache-write-gib-per-hour': { label: 'Disk write budget', desc: 'Maximum disk cache write rate per hour (0 = unlimited).', unit: 'GiB/h' },
-  'prompt-cache-disk-free-gib': { label: 'Minimum free disk space', desc: 'Stop writing cache files when disk free space drops below this.', unit: 'GiB' },
-  'prompt-cache-checkpoints': { label: 'Checkpoints per chain', desc: 'How many intermediate prompt checkpoints to retain per conversation.' },
-  'prompt-cache-delta-max-tokens': { label: 'Delta save limit', desc: 'Store incremental deltas up to this size (0 = save whole entries).', unit: 'tokens' },
-  'ngram-cache-rows': { label: 'N-gram LRU cache', desc: 'Rows cached in RAM when n-gram table is read from disk (0 = none).' },
-  'ngram-in-ram': { label: 'Pin n-gram table in RAM', desc: 'Keep the entire n-gram table resident in host memory.' },
-  'vision-preprocess-limit': { label: 'Vision concurrency limit', desc: 'Maximum images decoded and packed at once before returning 503.' },
-
-  // Advanced: Speculative Decoding & Heads
-  mtp: { label: 'MTP drafting', desc: 'Enable multi-token prediction drafts for faster generation.' },
-  'mtp-draft': { label: 'Max MTP drafts', desc: 'Maximum draft tokens proposed per verification step.' },
-  'mtp-gate-rule': { label: 'Greedy gate rule', desc: 'How greedy decoding decides when to stop chaining drafts.' },
-  'sampled-gate': { label: 'Sampled gate rule', desc: 'How sampled decoding decides when to stop chaining drafts.' },
-  'mtp-speculative': { label: 'Speculative sampling', desc: 'Exact lossless speculative sampling when temperature > 0.' },
-  'mtp-margin': { label: 'MTP logit margin', desc: 'Minimum confidence margin needed to propose another draft token.' },
-  'mtp-escalating-margin': { label: 'Escalating margin', desc: 'Increase required draft confidence at deeper draft positions.' },
-  'mtp-margin-slope': { label: 'Escalating margin slope', desc: 'Extra margin required per additional draft step.' },
-  'mtp-calib': { label: 'MTP startup calibration', desc: 'Measure draft/verify timing automatically on server start.' },
-  'mtp-calib-cache': { label: 'Cache MTP calibration', desc: 'Save measured MTP timing profiles to disk across restarts.' },
-  'suffix-draft': { label: 'Suffix drafting', desc: 'Draft continuations from earlier repeated sequences in context.' },
-  'suffix-draft-max': { label: 'Max suffix drafts', desc: 'Maximum suffix tokens proposed per verify step (1–15).', unit: 'tokens' },
-  'suffix-min-match': { label: 'Minimum suffix match', desc: 'Shortest backward match required to trigger a suffix draft.', unit: 'tokens' },
-  'draft-head-2stage': { label: '2-stage draft head', desc: 'Fast shortlisted draft scoring (keeps final output unchanged).' },
-  'lm-head-2stage': { label: '2-stage verify head', desc: 'Fast screened verify scoring with exact rescoring on candidates.' },
-
-  // Advanced: Reasoning & Tool Guards
-  'thinking-cap-grace': { label: 'Thinking cap grace', desc: 'Extra tokens allowed to finish a sentence after hitting the cap.', unit: 'tokens' },
-  'think-nudge': { label: 'Thinking loop nudge', desc: 'Prompt the model to move on when thinking becomes repetitive.' },
-  'think-nudge-rate': { label: 'Nudge repeat threshold', desc: 'Fraction of repeated 8-grams in recent thinking that triggers a nudge.' },
-  'think-nudge-min-tokens': { label: 'Nudge minimum tokens', desc: 'Minimum thinking tokens before repeat detection can trigger.', unit: 'tokens' },
-  'think-nudge-wording': { label: 'Nudge phrasing', desc: 'Instruction style inserted on the first loop nudge.' },
-  'think-end-guard': { label: 'Thinking end guard', desc: 'Prevent premature stop while a think block or tool call is open.' },
-  'text-end-guard': { label: 'Text end guard', desc: 'Prevent premature stop on clearly cut-off text or fences.' },
-  'think-close-on-call': { label: 'Close think on tool call', desc: 'Auto-close an open think block when a tool call begins.' },
-  'think-loop-abort': { label: 'Abort thinking loops', desc: 'Stop generation if thinking stays stuck in a loop after nudges.' },
-  'tool-loop-guard': { label: 'Abort tool call loops', desc: 'Stop and drop an incomplete tool call stuck repeating tokens.' },
-  'literal-tags': { label: 'Literal inline tags', desc: 'Treat mid-line or fenced </think> and <tool_call> tags as plain text.' },
-  'uncensor-spec': { label: 'Uncensor spec', desc: 'Path to uncensor_spec.json, or "builtin" to use the embedded preset.', wide: true },
-
-  // Advanced: Server & Logging
-  'request-read-timeout-s': { label: 'Request read timeout', desc: 'Idle timeout while receiving an incoming request body.', unit: 's' },
-  'log-level': { label: 'Log level', desc: 'Minimum severity written to server logs.' },
-  'log-format': { label: 'Log format', desc: 'Human-readable text or structured JSON log lines.' },
-};
-
-const QUICK_KEY_SET = new Set(QUICK_GROUPS.flatMap((g) => g.keys));
-const ADVANCED_KEY_SET = new Set(ADVANCED_GROUPS.flatMap((g) => g.keys));
-
-const MODEL_DEFAULTS = {
-  mistral5: {
-    temperature: '0.6',
-    'top-p': '1',
-    'top-k': '0',
-    'min-p': '0.005',
-    'model-id': 'mistral-5-nano',
-    chunk: '16384',
-  },
-  qwen4exp: {
-    'model-id': 'qwen3.8-flash-next',
-  },
-  qwen4moe: {
-    'model-id': 'qwen4-35b-a3b',
-  },
-};
-
-function effectiveDefault(option, arch) {
-  const overrides = arch && MODEL_DEFAULTS[arch];
+function effectiveDefault(option, arch, layout) {
+  const overrides = arch && layout?.model_defaults?.[arch];
   if (overrides && Object.hasOwn(overrides, option.name)) return overrides[option.name];
   return option.default;
 }
 
-function defaultPlaceholder(option, arch) {
-  const def = effectiveDefault(option, arch);
+function defaultPlaceholder(option, arch, layout) {
+  const def = effectiveDefault(option, arch, layout);
   if (option.name === 'lora') return 'off (no adapter)';
   if (option.name === 'api-key') return 'off (no authentication)';
   if (option.name === 'uncensor-spec') return 'builtin';
@@ -412,8 +109,8 @@ function helpTextFor(option, arch) {
   return option.help || '';
 }
 
-function choiceLabel(option, choice, arch) {
-  const custom = OPTION_META[option.name]?.choicesLabel?.[choice];
+function choiceLabel(option, choice, arch, layout) {
+  const custom = layout?.meta?.[option.name]?.choices_label?.[choice];
   if (option.name === 'literal-tags' && choice === 'auto') {
     if (arch === 'qwen4moe') return 'auto (currently off)';
     if (arch === 'qwen4exp') return 'auto (currently on)';
@@ -541,8 +238,8 @@ function parseHelpChoices(help, choices) {
   return { intro, items };
 }
 
-function OptionHelp({ option, arch }) {
-  const def = effectiveDefault(option, arch);
+function OptionHelp({ option, arch, layout }) {
+  const def = effectiveDefault(option, arch, layout);
   const rawText = helpTextFor(option, arch);
   const parsed = option.name === 'lora' || option.name === 'lora-scale' || (arch === 'mistral5' && (option.name === 'weights' || option.name === 'ngram'))
     ? null
@@ -616,43 +313,42 @@ function problem(option, value, ctx = {}) {
   return null;
 }
 
-function inactiveReason(optionName, eff) {
-  const vis = (eff.vision ?? 'off').trim();
-  if (optionName === 'vision-preprocess-limit' && (!vis || vis === 'off')) {
-    return 'Set a vision tower path to enable image decoding limits.';
-  }
-  const lora = (eff.lora ?? 'off').trim();
-  if (optionName === 'lora-scale' && (!lora || lora === 'off')) {
-    return 'Select a LoRA adapter to adjust strength.';
-  }
-  const pc = eff['prompt-cache'] ?? 'on';
-  if (
-    ['prompt-cache-dir', 'prompt-cache-gib', 'prompt-cache-idle-s', 'prompt-cache-write-gib-per-hour', 'prompt-cache-disk-free-gib'].includes(optionName) &&
-    pc !== 'on'
-  ) {
-    return pc === 'ram' ? 'Not used in RAM-only prompt cache mode.' : 'Prompt cache is disabled.';
-  }
-  if (optionName === 'ngram-cache-rows' && eff['ngram-in-ram'] === 'on') {
-    return 'Ignored while the full n-gram table is pinned in RAM.';
-  }
-  const cap = Number(eff['thinking-cap'] ?? 0);
-  if (optionName === 'thinking-cap-grace' && (!Number.isFinite(cap) || cap <= 0)) {
-    return 'Set a thinking cap above 0 to enable grace tokens.';
-  }
-  const mtpOn = (eff.mtp ?? 'on') !== 'off';
-  if (optionName.startsWith('mtp-') && optionName !== 'mtp' && !mtpOn) {
-    return 'Disabled while MTP drafting is off.';
-  }
-  if (optionName === 'draft-head-2stage' && !mtpOn) {
-    return 'Disabled while MTP drafting is off.';
-  }
-  if (optionName === 'mtp-margin-slope' && eff['mtp-escalating-margin'] === 'off') {
-    return 'Disabled while escalating margin is off.';
-  }
-  if ((optionName === 'suffix-draft-max' || optionName === 'suffix-min-match') && eff['suffix-draft'] === 'off') {
-    return 'Disabled while suffix drafting is off.';
+function evalDisabledReason(name, effective, layout) {
+  for (const rule of layout?.disabled_when ?? []) {
+    if (rule.exclude?.includes(name)) continue;
+    const hit = rule.targets?.includes(name) || rule.target_prefixes?.some((p) => name.startsWith(p));
+    if (!hit) continue;
+    const raw = effective && Object.hasOwn(effective, rule.when_key) && effective[rule.when_key] != null
+      ? effective[rule.when_key]
+      : (rule.default_value ?? '');
+    const val = String(raw ?? '');
+    const trimmed = val.trim();
+    const num = trimmed === '' ? Number.NaN : Number(trimmed);
+    const matched =
+      rule.op === 'empty_or_eq' ? trimmed === '' || trimmed === rule.value
+        : rule.op === 'eq' ? val === rule.value
+          : rule.op === 'neq' ? val !== rule.value
+            : rule.op === 'le_zero' ? !Number.isFinite(num) || num <= 0
+              : false;
+    if (matched) return rule.reason;
   }
   return null;
+}
+
+function formatSliderValue(def, val) {
+  if (!Number.isFinite(val)) return '';
+  const unit = def.unit || '';
+  if (def.mode === 'stops') {
+    if (val <= 0) return def.zero_label || `0${unit}`;
+    if (unit === 's' && Number.isInteger(val)) {
+      if (val % 3600 === 0) return `${val / 3600}h`;
+      if (val % 60 === 0) return `${val / 60}m`;
+      return `${val}s`;
+    }
+    return `${val}${unit}`;
+  }
+  const rounded = Number(val.toFixed(2));
+  return `${rounded === 0 ? 0 : rounded}${unit}`;
 }
 
 function Option({
@@ -662,6 +358,7 @@ function Option({
   changed,
   paths,
   arch,
+  layout,
   disabledReason,
   warning,
   validationCtx,
@@ -676,9 +373,10 @@ function Option({
   useEffect(() => {
     setCleared(false);
   }, [resetKey]);
-  const meta = OPTION_META[option.name] || {};
-  const def = effectiveDefault(option, arch);
-  const defDisplay = defaultPlaceholder(option, arch);
+  const meta = layout?.meta?.[option.name] || {};
+  const sliderDef = layout?.sliders?.[option.name];
+  const def = effectiveDefault(option, arch, layout);
+  const defDisplay = defaultPlaceholder(option, arch, layout);
   const unset = value == null;
   const isDefault = matchesDefault(option, value, def);
   const wide = Boolean(meta.wide) || option.kind === 'path' || option.kind === 'path_or_off';
@@ -690,7 +388,7 @@ function Option({
 
   const showReset =
     (!unset && !isDefault) ||
-    (cleared && !option.secret && (!wide || option.name === 'lora-scale' || option.name === 'prompt-cache-idle-s') && def != null && def !== '');
+    (cleared && !option.secret && (!wide || Boolean(sliderDef)) && def != null && def !== '');
 
   const header = (
     <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.75, mb: 0.75, minHeight: 24, flex: 1 }}>
@@ -772,7 +470,7 @@ function Option({
           </IconButton>
         )}
         <Info label={`About ${option.name}`}>
-          <OptionHelp option={option} arch={arch} />
+          <OptionHelp option={option} arch={arch} layout={layout} />
           {!(arch === 'mistral5' && option.name === 'ngram') && (
             <Box sx={{ mt: 1, fontWeight: 600, overflowWrap: 'anywhere' }}>
               Default {arch === 'mistral5' && option.name === 'weights' ? '<models-dir>/weights.faf' : (def || 'empty')}
@@ -850,25 +548,25 @@ function Option({
     );
   }
 
-  if (option.name === 'prompt-cache-idle-s') {
-    const rawVal = cleared && value == null ? '' : (value ?? def ?? '0');
+  if (sliderDef && (sliderDef.mode !== 'stops' || sliderDef.stops?.length > 0)) {
+    const isStops = sliderDef.mode === 'stops';
+    const unit = sliderDef.unit || meta.unit || '';
+    const stops = isStops ? sliderDef.stops : [];
+    const sliderMin = isStops ? stops[0] : (sliderDef.min ?? 0);
+    const sliderMax = isStops ? stops[stops.length - 1] : (sliderDef.max ?? 1);
+    const minLabel = sliderDef.min_label || sliderDef.marks?.[0]?.label || formatSliderValue(sliderDef, sliderMin);
+    const maxLabel = sliderDef.max_label || sliderDef.marks?.at(-1)?.label || formatSliderValue(sliderDef, sliderMax);
+    const rawVal = cleared && value == null ? '' : (value ?? def ?? String(sliderMin));
     const parsedNum = rawVal.trim() === '' ? Number.NaN : Number(rawVal);
     const hasValidNum = Number.isFinite(parsedNum);
-    const stops = [0, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 18000, 21600];
-    const sliderMaxSec = stops[stops.length - 1];
-    const formatIdle = (sec) => {
-      if (sec <= 0) return 'evict';
-      if (sec % 3600 === 0) return `${sec / 3600}h`;
-      if (sec % 60 === 0) return `${sec / 60}m`;
-      return `${sec}s`;
-    };
-    const nearestIdx = (sec) => {
-      if (sec <= 0) return 0;
-      if (sec >= sliderMaxSec) return stops.length - 1;
+    const defNum = Number(def);
+    const nearestIdx = (v) => {
+      if (v <= stops[0]) return 0;
+      if (v >= sliderMax) return stops.length - 1;
       let best = 0;
-      let bestDiff = Math.abs(stops[0] - sec);
+      let bestDiff = Math.abs(stops[0] - v);
       for (let i = 1; i < stops.length; i++) {
-        const d = Math.abs(stops[i] - sec);
+        const d = Math.abs(stops[i] - v);
         if (d < bestDiff) {
           bestDiff = d;
           best = i;
@@ -876,131 +574,21 @@ function Option({
       }
       return best;
     };
-    const sliderIdx = hasValidNum ? nearestIdx(parsedNum) : 0;
-    const marks = stops.map((_, i) => ({ value: i }));
-    const showOverflow = hasValidNum && parsedNum > sliderMaxSec && !error;
-    const captionId = error || showOverflow ? `${id}-caption` : undefined;
-    return (
-      <Box sx={wrapSx}>
-        {header}
-        <Box
-          sx={{
-            display: 'flex',
-            alignItems: 'center',
-            height: 40,
-            minHeight: 40,
-            borderRadius: '10px',
-            border: 1,
-            borderColor: error ? 'error.main' : changed ? 'md.primary' : 'md.outlineVariant',
-            boxShadow: changed
-              ? (t) => `inset 0 0 0 1px ${error ? t.vars.palette.error.main : t.vars.palette.md.primary}`
-              : 'none',
-            bgcolor: (t) => `color-mix(in srgb, ${t.vars.palette.md.surfaceContainerLowest} 50%, transparent)`,
-            cursor: isDisabled ? 'not-allowed' : 'default',
-            '&:hover': !isDisabled ? { borderColor: error ? 'error.main' : changed ? 'md.primary' : 'md.outline' } : undefined,
-            '&:has(input[type="text"]:focus-visible)': {
-              borderColor: error ? 'error.main' : 'md.primary',
-              boxShadow: (t) => `inset 0 0 0 1px ${error ? t.vars.palette.error.main : t.vars.palette.md.primary}`,
-            },
-          }}
-        >
-          <Box sx={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 1.5, px: 1.75, height: '100%' }}>
-            <Typography variant="caption" color="md.onSurfaceVariant" sx={{ fontSize: '0.75rem', whiteSpace: 'nowrap', flexShrink: 0 }}>
-              evict
-            </Typography>
-            <Slider
-              size="small"
-              disabled={isDisabled}
-              min={0}
-              max={stops.length - 1}
-              step={1}
-              marks={marks}
-              value={sliderIdx}
-              valueLabelDisplay="auto"
-              valueLabelFormat={(idx) => formatIdle(stops[idx] ?? 0)}
-              getAriaValueText={(idx) => formatIdle(stops[idx] ?? 0)}
-              aria-label={meta.label || option.name}
-              onChange={(_, next) => {
-                const idx = Array.isArray(next) ? next[0] : next;
-                setCleared(false);
-                onChange(String(stops[idx] ?? 0));
-              }}
-              sx={{
-                flex: 1,
-                minWidth: { xs: 60, sm: 100 },
-                height: 2,
-                my: 0,
-                py: '14px',
-                '@media (pointer: coarse)': { py: '17px' },
-              }}
-            />
-            <Typography variant="caption" color="md.onSurfaceVariant" sx={{ fontSize: '0.75rem', whiteSpace: 'nowrap', flexShrink: 0 }}>
-              6h
-            </Typography>
-          </Box>
-          <Divider orientation="vertical" flexItem sx={{ borderColor: 'md.outlineVariant' }} />
-          <Box sx={{ width: { xs: 84, sm: 108 }, flexShrink: 0, display: 'flex', alignItems: 'center', height: '100%', pr: 1.5 }}>
-            <Box
-              component="input"
-              id={id}
-              type="text"
-              inputMode="decimal"
-              spellCheck={false}
-              disabled={isDisabled}
-              aria-label={`${meta.label || option.name} value`}
-              aria-invalid={Boolean(error)}
-              aria-describedby={captionId}
-              value={rawVal}
-              placeholder={def ?? '0'}
-              onChange={(e) => {
-                setCleared(e.target.value === '');
-                onChange(e.target.value);
-              }}
-              sx={{
-                width: '100%',
-                minWidth: 0,
-                border: 0,
-                outline: 0,
-                bgcolor: 'transparent',
-                color: isDisabled ? 'text.disabled' : 'text.primary',
-                fontFamily: 'inherit',
-                fontSize: '0.875rem',
-                fontVariantNumeric: 'tabular-nums',
-                textAlign: 'right',
-                pl: 1,
-                pr: 0.75,
-                '&::placeholder': { color: 'md.onSurfaceVariant', opacity: 0.85 },
-              }}
-            />
-            <Typography variant="caption" color="md.onSurfaceVariant" sx={{ fontSize: '0.78rem', lineHeight: 1.4, flexShrink: 0 }}>
-              s
-            </Typography>
-          </Box>
-        </Box>
-        {error && (
-          <Typography id={captionId} variant="caption" color="error.main" sx={{ mt: 0.5, mx: 1.5 }}>
-            {error}
-          </Typography>
-        )}
-        {showOverflow && (
-          <Typography id={captionId} variant="caption" color="md.onSurfaceVariant" sx={{ mt: 0.5, mx: 1.5 }}>
-            Slider tops out at 6h (21600s); typed value {rawVal}s will be saved.
-          </Typography>
-        )}
-        {warningLine}
-      </Box>
-    );
-  }
-
-  if (option.name === 'lora-scale') {
-    const rawVal = cleared && value == null ? '' : (value ?? def ?? '1');
-    const parsedNum = rawVal.trim() === '' ? Number.NaN : Number(rawVal);
-    const hasValidNum = Number.isFinite(parsedNum);
-    const sliderMax = 2;
-    const sliderVal = hasValidNum ? Math.min(sliderMax, Math.max(0, parsedNum)) : 1;
-    const marks = [0, 0.5, 1, 1.5, 2].map((v) => ({ value: v }));
+    const linearFallback = Number.isFinite(defNum) ? Math.min(sliderMax, Math.max(sliderMin, defNum)) : sliderMin;
+    const sliderVal = isStops
+      ? (hasValidNum ? nearestIdx(parsedNum) : 0)
+      : (hasValidNum ? Math.min(sliderMax, Math.max(sliderMin, parsedNum)) : linearFallback);
+    const marks = isStops
+      ? stops.map((_, i) => ({ value: i }))
+      : Array.from({ length: 5 }, (_, i) => ({ value: Number((sliderMin + ((sliderMax - sliderMin) * i) / 4).toFixed(4)) }));
+    const labelFor = (v) => formatSliderValue(sliderDef, isStops ? (stops[v] ?? sliderMin) : v);
     const showOverflow = hasValidNum && parsedNum > sliderMax && !error;
     const captionId = error || showOverflow ? `${id}-caption` : undefined;
+    const overflowText = isStops
+      ? `Slider tops out at ${maxLabel} (${sliderMax}${unit}); typed value ${rawVal}${unit} will be saved.`
+      : `Slider tops out at ${maxLabel}; typed value ${rawVal}${unit} will be saved${
+          sliderDef.hard_max != null ? ` (allowed range ${sliderMin}–${sliderDef.hard_max}${unit})` : ''
+        }.`;
     return (
       <Box sx={wrapSx}>
         {header}
@@ -1027,24 +615,24 @@ function Option({
         >
           <Box sx={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 1.5, px: 1.75, height: '100%' }}>
             <Typography variant="caption" color="md.onSurfaceVariant" sx={{ fontSize: '0.75rem', whiteSpace: 'nowrap', flexShrink: 0 }}>
-              0×
+              {minLabel}
             </Typography>
             <Slider
               size="small"
               disabled={isDisabled}
-              min={0}
-              max={sliderMax}
-              step={0.05}
+              min={isStops ? 0 : sliderMin}
+              max={isStops ? stops.length - 1 : sliderMax}
+              step={isStops ? 1 : (sliderDef.step ?? 0.05)}
               marks={marks}
               value={sliderVal}
               valueLabelDisplay="auto"
-              valueLabelFormat={(v) => `${Number(v.toFixed(2))}×`}
+              valueLabelFormat={labelFor}
+              getAriaValueText={labelFor}
               aria-label={meta.label || option.name}
               onChange={(_, next) => {
                 const n = Array.isArray(next) ? next[0] : next;
-                const formatted = Number(n.toFixed(2)).toString();
                 setCleared(false);
-                onChange(formatted);
+                onChange(isStops ? String(stops[n] ?? sliderMin) : Number(n.toFixed(2)).toString());
               }}
               sx={{
                 flex: 1,
@@ -1056,11 +644,11 @@ function Option({
               }}
             />
             <Typography variant="caption" color="md.onSurfaceVariant" sx={{ fontSize: '0.75rem', whiteSpace: 'nowrap', flexShrink: 0 }}>
-              2×
+              {maxLabel}
             </Typography>
           </Box>
           <Divider orientation="vertical" flexItem sx={{ borderColor: 'md.outlineVariant' }} />
-          <Box sx={{ width: { xs: 76, sm: 92 }, flexShrink: 0, display: 'flex', alignItems: 'center', height: '100%', pr: 1.5 }}>
+          <Box sx={{ width: isStops ? { xs: 84, sm: 108 } : { xs: 76, sm: 92 }, flexShrink: 0, display: 'flex', alignItems: 'center', height: '100%', pr: 1.5 }}>
             <Box
               component="input"
               id={id}
@@ -1072,7 +660,7 @@ function Option({
               aria-invalid={Boolean(error)}
               aria-describedby={captionId}
               value={rawVal}
-              placeholder={def ?? '1'}
+              placeholder={def ?? String(sliderMin)}
               onChange={(e) => {
                 setCleared(e.target.value === '');
                 onChange(e.target.value);
@@ -1094,7 +682,7 @@ function Option({
               }}
             />
             <Typography variant="caption" color="md.onSurfaceVariant" sx={{ fontSize: '0.78rem', lineHeight: 1.4, flexShrink: 0 }}>
-              ×
+              {unit}
             </Typography>
           </Box>
         </Box>
@@ -1105,7 +693,7 @@ function Option({
         )}
         {showOverflow && (
           <Typography id={captionId} variant="caption" color="md.onSurfaceVariant" sx={{ mt: 0.5, mx: 1.5 }}>
-            Slider tops out at {sliderMax}×; typed value {rawVal}× will be saved (allowed range 0–8×).
+            {overflowText}
           </Typography>
         )}
         {warningLine}
@@ -1214,7 +802,7 @@ function Option({
         >
           {choices.map((c) => (
             <MenuItem key={c} value={c}>
-              {choiceLabel(option, c, arch)}
+              {choiceLabel(option, c, arch, layout)}
               {c === def ? ' (default)' : ''}
             </MenuItem>
           ))}
@@ -1408,11 +996,20 @@ function Option({
 
 function buildSectionList(schema, arch, needle) {
   if (!schema) return { quickSections: [], advancedSections: [], advancedTotal: 0 };
+  const layout = schema.layout ?? EMPTY_LAYOUT;
+  const deprecated = new Set(layout.deprecated ?? []);
+  const hidden = new Set(layout.hidden_by_arch?.[arch] ?? []);
+  const quickGroups = layout.quick_groups ?? [];
+  const advancedGroups = layout.advanced_groups ?? [];
+  const quickKeySet = new Set(quickGroups.flatMap((g) => g.keys));
+  const advancedKeySet = new Set(advancedGroups.flatMap((g) => g.keys));
+  const optionMeta = layout.meta ?? EMPTY_LAYOUT;
+
   const byName = new Map();
   for (const g of schema.groups) {
     for (const o of g.options) {
-      if (DEPRECATED_FLAGS.has(o.name)) continue;
-      if (HIDDEN_BY_ARCH[arch]?.has(o.name)) continue;
+      if (deprecated.has(o.name)) continue;
+      if (hidden.has(o.name)) continue;
       byName.set(o.name, o);
     }
   }
@@ -1432,13 +1029,13 @@ function buildSectionList(schema, arch, needle) {
       })
       .filter((s) => s.options.length > 0);
 
-  const quickSections = buildFromDefs(QUICK_GROUPS, false);
-  const advancedSections = buildFromDefs(ADVANCED_GROUPS, true);
+  const quickSections = buildFromDefs(quickGroups, false);
+  const advancedSections = buildFromDefs(advancedGroups, true);
 
   // Gracefully retain any future schema flag not yet categorized inside Server & Logging.
   const leftovers = [];
   for (const [name, opt] of byName) {
-    if (!assigned.has(name) && !QUICK_KEY_SET.has(name) && !ADVANCED_KEY_SET.has(name)) {
+    if (!assigned.has(name) && !quickKeySet.has(name) && !advancedKeySet.has(name)) {
       leftovers.push(opt);
     }
   }
@@ -1455,7 +1052,7 @@ function buildSectionList(schema, arch, needle) {
   }
 
   const matchOption = (opt) => {
-    const meta = OPTION_META[opt.name] || {};
+    const meta = optionMeta[opt.name] || {};
     const hay = [
       opt.name,
       meta.label || '',
@@ -1479,7 +1076,7 @@ function buildSectionList(schema, arch, needle) {
   };
 }
 
-function SectionCard({ section, name, changes, docValues, paths, activeArch, eff, validationCtx, showAdvancedBadge, resetKey, onEdit, onBrowseLora }) {
+function SectionCard({ section, name, changes, docValues, paths, activeArch, layout, eff, validationCtx, showAdvancedBadge, resetKey, onEdit, onBrowseLora }) {
   const changedCount = section.options.filter((o) => o.name in changes).length;
   return (
     <Box
@@ -1547,8 +1144,9 @@ function SectionCard({ section, name, changes, docValues, paths, activeArch, eff
               changed={changed}
               paths={paths}
               arch={activeArch}
+              layout={layout}
               value={val}
-              disabledReason={inactiveReason(option.name, eff)}
+              disabledReason={evalDisabledReason(option.name, eff, layout)}
               warning={warn}
               validationCtx={validationCtx}
               isAdvancedBadge={showAdvancedBadge && section.isAdvanced}
@@ -1616,13 +1214,15 @@ function Editor({
   const edits = mode === 'form' ? Object.keys(changes).length : Number(text !== null && text !== doc?.text);
   const dirty = edits > 0;
 
+  const layout = schema?.layout ?? EMPTY_LAYOUT;
+  const modelDefaults = layout.model_defaults ?? EMPTY_LAYOUT;
   const activeWeights = doc ? ('weights' in changes ? changes.weights : doc.values.weights) : undefined;
   const activeModelId = doc ? ('model-id' in changes ? changes['model-id'] : doc.values['model-id']) : '';
   const savedArch = activeWeights === doc?.values?.weights ? profile?.arch : '';
   const detectedArch = (activeWeights && paths?.weights_arch?.[activeWeights]) || savedArch || '';
   const activeArch = (() => {
     const a = String(detectedArch).trim().toLowerCase();
-    if (a && Object.hasOwn(MODEL_DEFAULTS, a)) return a;
+    if (a && Object.hasOwn(modelDefaults, a)) return a;
     const hint = `${name || ''} ${activeWeights || ''} ${activeModelId || ''}`.toLowerCase();
     if (hint.includes('mistral5') || hint.includes('nemochonk')) return 'mistral5';
     if (hint.includes('qwen3.8') || hint.includes('qwen38') || hint.includes('flash-next') || hint.includes('qwen4exp')) return 'qwen4exp';
@@ -1636,7 +1236,7 @@ function Editor({
     const raw = key in changes ? changes[key] : doc.values[key];
     if (raw != null) return raw;
     const opt = flatOptions.find((o) => o.name === key);
-    return opt ? effectiveDefault(opt, activeArch) : undefined;
+    return opt ? effectiveDefault(opt, activeArch, layout) : undefined;
   }
 
   function permissionValue(key) {
@@ -1649,7 +1249,7 @@ function Editor({
       if (derived) return derived;
     }
     const opt = flatOptions.find((o) => o.name === key);
-    return opt ? effectiveDefault(opt, activeArch) : undefined;
+    return opt ? effectiveDefault(opt, activeArch, layout) : undefined;
   }
 
   const weightsPath = permissionValue('weights');
@@ -1687,7 +1287,7 @@ function Editor({
   function edit(option, value) {
     setFailure(null);
     setSavedSince(undefined);
-    const def = effectiveDefault(option, activeArch);
+    const def = effectiveDefault(option, activeArch, layout);
     const next = value === '' ? null : value;
     const original = doc.values[option.name] ?? null;
     const same =
@@ -1791,8 +1391,10 @@ function Editor({
   };
 
   const { quickSections, advancedSections, advancedTotal } = buildSectionList(schema, activeArch, needle);
+  const deprecatedAliases = new Set(layout.deprecated_aliases ?? []);
+  const deprecatedNonAliasFlags = (layout.deprecated ?? []).filter((f) => !deprecatedAliases.has(f));
   const matchedDeprecated =
-    needle.length >= 3 ? DEPRECATED_NON_ALIAS_FLAGS.filter((f) => f.includes(needle)) : [];
+    needle.length >= 3 ? deprecatedNonAliasFlags.filter((f) => f.includes(needle)) : [];
   const optionResetKey = `${doc.version}:${resetSeq}`;
   const changedInAdvanced = advancedSections.reduce(
     (sum, s) => sum + s.options.filter((o) => o.name in changes).length,
@@ -1939,6 +1541,7 @@ function Editor({
               docValues={doc.values}
               paths={paths}
               activeArch={activeArch}
+              layout={layout}
               eff={eff}
               validationCtx={validationCtx}
               showAdvancedBadge={Boolean(needle)}
@@ -2017,6 +1620,7 @@ function Editor({
                 docValues={doc.values}
                 paths={paths}
                 activeArch={activeArch}
+                layout={layout}
                 eff={eff}
                 validationCtx={validationCtx}
                 showAdvancedBadge={Boolean(needle)}

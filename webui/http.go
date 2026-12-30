@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"faf/webui/internal/confschema"
 	"faf/webui/internal/diag"
 	"faf/webui/internal/supclient"
 )
@@ -238,7 +239,7 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 			return 0, nil, err
 		}
 		_, aliases := a.meta()
-		return http.StatusOK, map[string]any{"groups": groups, "aliases": aliases}, nil
+		return http.StatusOK, map[string]any{"groups": groups, "aliases": aliases, "layout": confschema.Get()}, nil
 	case get && path == "/api/paths":
 		return http.StatusOK, a.paths(), nil
 	case get && path == "/api/models/disk":
