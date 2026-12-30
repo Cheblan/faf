@@ -139,5 +139,6 @@ func main() {
 		a.downloads.cancel()
 	}
 	a.downloads.mu.Unlock()
+	a.cancelLoraDownload()
 	a.actions.Wait() // finish a switch in flight, if we are given the time
 }

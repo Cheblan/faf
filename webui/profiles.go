@@ -6,8 +6,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"faf/webui/internal/loras"
 	"faf/webui/internal/models"
+	"faf/webui/internal/profiles"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -46,6 +49,9 @@ type app struct {
 	loras     loraManager
 	updates   updateChecker
 	profileMu sync.Mutex // serializes profile writes
+	memMu     sync.Mutex // guards last-observed /memory snapshots per profile
+	memCache  map[string]*engineMemory
+	memLoaded bool
 	configMu  sync.Mutex // guards .webui.json and listener changes
 	network   *panelServer
 
@@ -239,6 +245,7 @@ func (a *app) paths() map[string]any {
 		"weights":              {},
 		"ngram":                {},
 		"tokenizer":            {},
+		"vision":               {},
 		"prompt-cache-dir":     {},
 		"lora":                 {},
 		"mtp-calib-cache-file": {},
@@ -287,8 +294,13 @@ func (a *app) paths() map[string]any {
 				sets["ngram"][p] = true
 			case name == "tokenizer.json" || name == "tekken.json":
 				sets["tokenizer"][p] = true
+			case name == "vision.faf" || name == "vision.strixw":
+				sets["vision"][p] = true
 			case name == "adapter_config.json":
-				sets["lora"][filepath.Dir(p)] = true
+				dir := filepath.Dir(p)
+				if isFile(filepath.Join(dir, "adapter_model.safetensors")) {
+					sets["lora"][dir] = true
+				}
 			case strings.HasSuffix(name, ".json") && strings.Contains(strings.ToLower(name), "calib"):
 				sets["mtp-calib-cache-file"][p] = true
 			}
@@ -297,7 +309,7 @@ func (a *app) paths() map[string]any {
 	}
 
 	out := make(map[string]any, len(sets)+1)
-	offFirst := map[string]bool{"lora": true, "mtp-calib-cache-file": true, "capture-dir": true}
+	offFirst := map[string]bool{"vision": true, "lora": true, "mtp-calib-cache-file": true, "capture-dir": true}
 	for k, m := range sets {
 		items := slices.Sorted(maps.Keys(m))
 		if offFirst[k] {
@@ -312,6 +324,22 @@ func (a *app) paths() map[string]any {
 		}
 	}
 	out["weights_arch"] = weightsArch
+	loraArch := make(map[string]string, len(sets["lora"]))
+	for p := range sets["lora"] {
+		baseModel := ""
+		if cfgData, err := os.ReadFile(filepath.Join(p, "adapter_config.json")); err == nil {
+			var cfg struct {
+				Base string `json:"base_model_name_or_path"`
+			}
+			if json.Unmarshal(cfgData, &cfg) == nil {
+				baseModel = cfg.Base
+			}
+		}
+		if arch := loras.InferArch("", filepath.Base(p), p, baseModel); arch != "" {
+			loraArch[p] = arch
+		}
+	}
+	out["lora_arch"] = loraArch
 	return out
 }
 
@@ -361,11 +389,19 @@ func (a *app) schema() ([]option, map[string]string) {
 	return a.schemaOptions, a.schemaAliases
 }
 
+var knownAliases = map[string]string{
+	"capacity":           "slot-capacity",
+	"lm-head-lora":       "lora",
+	"lm-head-lora-scale": "lora-scale",
+}
+
 // meta is the defaults and aliases, with the little that is known without a checker.
 func (a *app) meta() (defaults, aliases map[string]string) {
-	options, aliases := a.schema()
+	options, parsedAliases := a.schema()
+	aliases = maps.Clone(knownAliases)
+	maps.Copy(aliases, parsedAliases)
 	if options == nil {
-		return map[string]string{"host": "0.0.0.0", "port": "5300"}, map[string]string{"capacity": "slot-capacity"}
+		return map[string]string{"host": "0.0.0.0", "port": "5300"}, aliases
 	}
 	defaults = map[string]string{}
 	for _, o := range options {
@@ -488,19 +524,30 @@ func (a *app) summary(name string) (profileSummary, error) {
 	})
 }
 
+func expandHomePath(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
 func (s *profileSummary) modelFiles(effective, own map[string]string) []pathCheckRequest {
 	if weights, ok := effective["weights"]; ok {
 		s.Weights = &weights
-		if info, err := os.Stat(*s.Weights); err == nil && info.Mode().IsRegular() {
-			s.Arch = readFafArch(weights)
+		wPath := expandHomePath(weights)
+		if info, err := os.Stat(wPath); err == nil && info.Mode().IsRegular() {
+			s.Arch = readFafArch(wPath)
 			size := info.Size()
 			s.WeightsOK, s.WeightsBytes = true, &size
 		}
 	}
 	var checks []pathCheckRequest
 	checkFile := func(key, path string) {
-		checks = append(checks, pathCheckRequest{Key: key, Path: path, Mode: "read"})
-		if !isFile(path) {
+		p := expandHomePath(path)
+		checks = append(checks, pathCheckRequest{Key: key, Path: p, Mode: "read"})
+		if !isFile(p) {
 			s.Missing = append(s.Missing, key)
 		}
 	}
@@ -509,7 +556,7 @@ func (s *profileSummary) modelFiles(effective, own map[string]string) []pathChec
 	mistral := s.Arch == "mistral5"
 	if !mistral && effective["ngram-in-ram"] == "on" {
 		if ngram, ok := effective["ngram"]; ok && ngram != "" {
-			if info, err := os.Stat(ngram); err == nil && info.Mode().IsRegular() {
+			if info, err := os.Stat(expandHomePath(ngram)); err == nil && info.Mode().IsRegular() {
 				size := info.Size()
 				s.NgramBytes, s.NgramInRAM = &size, true
 			}
@@ -523,19 +570,28 @@ func (s *profileSummary) modelFiles(effective, own map[string]string) []pathChec
 			checkFile(key, value)
 		}
 	}
-	// Mistral can fall back to text when vision was not explicitly requested.
-	if s.WeightsOK && effective["vision"] == "on" && (!mistral || own["vision"] != "") {
-		// Match faf-server: Qwen also accepts the legacy tower filename and
-		// reads the two vision configuration files beside the tokenizer.
-		dir := filepath.Dir(*s.Weights)
-		tower := filepath.Join(dir, "vision.faf")
-		if !mistral && !isFile(tower) && isFile(filepath.Join(dir, "vision.strixw")) {
-			tower = filepath.Join(dir, "vision.strixw")
-		}
-		checkFile(filepath.Base(tower), tower)
-		if !mistral {
-			for _, name := range []string{"config.json", "preprocessor_config.json"} {
-				checkFile(name, filepath.Join(filepath.Dir(effective["tokenizer"]), name))
+	// vision accepts a direct path to vision.faf / vision.strixw, legacy "on" (sibling beside weights), or "off".
+	if v := strings.TrimSpace(effective["vision"]); v != "" && v != "off" {
+		if v == "on" {
+			if s.WeightsOK && (!mistral || own["vision"] != "") {
+				dir := filepath.Dir(expandHomePath(*s.Weights))
+				tower := filepath.Join(dir, "vision.faf")
+				if !mistral && !isFile(tower) && isFile(filepath.Join(dir, "vision.strixw")) {
+					tower = filepath.Join(dir, "vision.strixw")
+				}
+				checkFile(filepath.Base(tower), tower)
+				if !mistral && effective["tokenizer"] != "" {
+					for _, name := range []string{"config.json", "preprocessor_config.json"} {
+						checkFile(name, filepath.Join(filepath.Dir(effective["tokenizer"]), name))
+					}
+				}
+			}
+		} else {
+			checkFile("vision", v)
+			if s.WeightsOK && !mistral && effective["tokenizer"] != "" {
+				for _, name := range []string{"config.json", "preprocessor_config.json"} {
+					checkFile(name, filepath.Join(filepath.Dir(effective["tokenizer"]), name))
+				}
 			}
 		}
 	}
@@ -574,9 +630,9 @@ func (a *app) summaryWithEnv(name string, env runtimeEnvInfo) (profileSummary, e
 		s.PathIssues = append(s.PathIssues, *issue)
 	}
 	if pc := effective["prompt-cache"]; pc == "on" || pc == "disk" {
-		cacheDir := effective["prompt-cache-dir"]
+		cacheDir := expandHomePath(effective["prompt-cache-dir"])
 		if cacheDir == "" && s.Weights != nil && *s.Weights != "" {
-			cacheDir = filepath.Join(filepath.Dir(filepath.Dir(*s.Weights)), "prompt-cache")
+			cacheDir = filepath.Join(filepath.Dir(filepath.Dir(expandHomePath(*s.Weights))), "prompt-cache")
 		}
 		if cacheDir != "" {
 			checks = append(checks, pathCheckRequest{Key: "prompt-cache-dir", Path: cacheDir, Mode: "write"})
@@ -713,7 +769,7 @@ func (a *app) templateData(source string) ([]byte, error) {
 	if host != "0.0.0.0" && values["host"] == "0.0.0.0" {
 		changes["host"] = &host
 	}
-	for _, key := range []string{"weights", "ngram", "tokenizer", "prompt-cache-dir"} {
+	for _, key := range []string{"weights", "ngram", "tokenizer", "vision", "prompt-cache-dir"} {
 		if rel, ok := strings.CutPrefix(values[key], "/models/"); ok && root != "/models" {
 			path := filepath.Join(root, rel)
 			changes[key] = &path
@@ -843,7 +899,7 @@ func (a *app) listDiskModels() []diskModelEntry {
 		}
 		eff, _ := a.values(data)
 		if w := strings.TrimSpace(eff["weights"]); w != "" {
-			d := filepath.Clean(filepath.Dir(w))
+			d := filepath.Clean(filepath.Dir(expandHomePath(w)))
 			linked[d] = append(linked[d], name)
 		}
 	}
@@ -866,19 +922,17 @@ func (a *app) listDiskModels() []diskModelEntry {
 	return out
 }
 
-func (a *app) deleteModelFolderLocked(dir string) error {
+func (a *app) deleteModelFolderLocked(dir string, ignoreProfile ...string) error {
+	skipProf := ""
+	if len(ignoreProfile) > 0 {
+		skipProf = ignoreProfile[0]
+	}
 	root := a.modelsDir
 	if root == "" {
 		root = "/models"
 	}
 	root = filepath.Clean(root)
 	dir = filepath.Clean(dir)
-	if dir == root || !strings.HasPrefix(dir, root+string(filepath.Separator)) {
-		return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
-	}
-	if filepath.Base(dir) == "prompt-cache" {
-		return fail(http.StatusForbidden, "refusing to delete prompt-cache directory")
-	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -889,29 +943,117 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 	if !info.IsDir() {
 		return fail(http.StatusBadRequest, "model path is not a directory: %s", dir)
 	}
+	// Resolve symlinks on both root and dir to prevent intermediate-symlink traversal outside root
+	// while still accepting canonical weights paths under a symlinked modelsDir.
+	resolveClean := func(p string) string {
+		c := filepath.Clean(p)
+		if rp, rerr := filepath.EvalSymlinks(c); rerr == nil {
+			return filepath.Clean(rp)
+		}
+		return c
+	}
+	origDir := dir
+	realRoot := resolveClean(root)
+	realDir, derr := filepath.EvalSymlinks(dir)
+	if derr != nil {
+		return derr
+	}
+	realDir = filepath.Clean(realDir)
+	sep := string(filepath.Separator)
+	if realDir == realRoot || !strings.HasPrefix(realDir, realRoot+sep) {
+		return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
+	}
+	realPromptCache := resolveClean(filepath.Join(root, "prompt-cache"))
+	if realDir == realPromptCache || strings.HasPrefix(realPromptCache, realDir+sep) || strings.HasPrefix(realDir, realPromptCache+sep) {
+		return fail(http.StatusForbidden, "refusing to delete prompt-cache directory")
+	}
+	managedLoras := filepath.Clean(a.loras.managedRoot(a))
+	realManagedLoras := resolveClean(managedLoras)
+	if realDir == realManagedLoras || strings.HasPrefix(realManagedLoras, realDir+sep) || strings.HasPrefix(realDir, realManagedLoras+sep) {
+		return fail(http.StatusForbidden, "refusing to delete managed LoRAs directory; delete individual LoRAs via the LoRA browser")
+	}
+	matchesSubtree := func(cand string, allowParent bool) bool {
+		if cand == "" {
+			return false
+		}
+		for _, c := range []string{filepath.Clean(cand), resolveClean(cand)} {
+			for _, d := range []string{origDir, realDir} {
+				if c == d || strings.HasPrefix(c, d+sep) || (allowParent && strings.HasPrefix(d, c+sep)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	dir = realDir
 	a.downloads.mu.Lock()
-	dlRunning := a.downloads.job.State == "running"
+	dlRunning := a.downloads.job.State == "downloading" || a.downloads.cancel != nil
 	dlID := a.downloads.job.ID
-	a.downloads.mu.Unlock()
+	dlDir := ""
 	if dlRunning {
 		for _, m := range a.downloads.models {
-			if m.ID == dlID && filepath.Clean(filepath.Join(root, m.Dir)) == dir {
-				return fail(http.StatusConflict, "a download is running for %s; cancel it first", filepath.Base(dir))
+			if m.ID == dlID {
+				dlDir = filepath.Clean(filepath.Join(root, m.Dir))
+				break
 			}
 		}
 	}
-	for _, other := range a.names() {
-		if !a.uses(other) {
-			continue
+	a.downloads.mu.Unlock()
+	if dlRunning && matchesSubtree(dlDir, true) {
+		return fail(http.StatusConflict, "a download is running for %s; cancel it first", filepath.Base(dir))
+	}
+	a.loras.mu.Lock()
+	loraBusy := a.loras.cancel != nil || a.loras.job.State == "downloading"
+	loraJobPath := a.loras.job.Path
+	a.loras.mu.Unlock()
+	if loraBusy && matchesSubtree(loraJobPath, false) {
+		return fail(http.StatusConflict, "a LoRA download is running in %s; cancel it first", filepath.Base(dir))
+	}
+	checkRunningPaths := func(label string, eff map[string]string) error {
+		for _, key := range []string{"weights", "vision", "ngram", "tokenizer"} {
+			val := strings.TrimSpace(eff[key])
+			if val == "" || val == "off" || (key == "vision" && val == "on") {
+				continue
+			}
+			if matchesSubtree(expandHomePath(val), false) {
+				return fail(http.StatusConflict, "%s is using these %s files; stop the engine first", label, key)
+			}
 		}
+		return nil
+	}
+	for _, other := range a.names() {
 		odata, oerr := a.read(other)
 		if oerr != nil {
 			continue
 		}
 		oeff, _ := a.values(odata)
-		ow := strings.TrimSpace(oeff["weights"])
-		if ow != "" && filepath.Clean(filepath.Dir(ow)) == dir {
-			return fail(http.StatusConflict, "%s is using these weights; stop the engine first", other)
+		if other != skipProf {
+			if ol := strings.TrimSpace(oeff["lora"]); ol != "" && ol != "off" {
+				if matchesSubtree(normalizeLoraPath(ol), false) {
+					return fail(http.StatusConflict, "%s references a LoRA in this directory; update the profile first", other)
+				}
+			}
+		}
+		if !a.uses(other) {
+			continue
+		}
+		if err := checkRunningPaths(other, oeff); err != nil {
+			return err
+		}
+	}
+	if a.engineRunningLocked() {
+		if adata, aerr := os.ReadFile(filepath.Join(a.dir, profiles.ActiveFile)); aerr == nil {
+			aeff, _ := a.values(adata)
+			label := profiles.Active(a.dir)
+			if label == "" {
+				label = profiles.ActiveFile
+			}
+			if ol := strings.TrimSpace(aeff["lora"]); ol != "" && ol != "off" && matchesSubtree(normalizeLoraPath(ol), false) {
+				return fail(http.StatusConflict, "%s is using a LoRA in this directory; stop the engine first", label)
+			}
+			if err := checkRunningPaths(label, aeff); err != nil {
+				return err
+			}
 		}
 	}
 	return os.RemoveAll(dir)
@@ -958,7 +1100,11 @@ func (a *app) deleteWithTarget(name, target string) error {
 		if w == "" {
 			return fail(http.StatusBadRequest, "%s has no weights path configured", name)
 		}
-		if err := a.deleteModelFolderLocked(filepath.Dir(w)); err != nil {
+		ignoreProf := ""
+		if delProfile {
+			ignoreProf = name
+		}
+		if err := a.deleteModelFolderLocked(filepath.Dir(expandHomePath(w)), ignoreProf); err != nil {
 			return err
 		}
 	}

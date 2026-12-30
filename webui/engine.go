@@ -304,6 +304,36 @@ func (a *app) action(action, name string) error {
 	return nil
 }
 
+// activateOnly validates name and writes .active + .active.conf without starting the engine.
+// Refuses while the engine is running or an action is already in flight.
+func (a *app) activateOnly(name string) error {
+	a.actionMu.Lock()
+	defer a.actionMu.Unlock()
+	a.mu.Lock()
+	busy := a.busy
+	a.mu.Unlock()
+	if busy {
+		return fail(http.StatusConflict, "the engine is already stopping, starting or switching")
+	}
+	if c, err := a.rt.inspect(); err == nil && c.running() {
+		return fail(http.StatusConflict, "stop the engine before switching the active profile without restarting")
+	}
+	data, err := a.read(name)
+	if err != nil {
+		return err
+	}
+	tmp, err := writeTemp(a.dir, data, 0o660)
+	if err != nil {
+		return err
+	}
+	err = a.check(tmp, name+".conf")
+	os.Remove(tmp)
+	if err != nil {
+		return err
+	}
+	return a.activate(name, data)
+}
+
 // perform stops the running engine, then starts name with the validated data (name "": only stop).
 func (a *app) perform(running bool, startedAt, name string, data []byte) {
 	err := func() error {

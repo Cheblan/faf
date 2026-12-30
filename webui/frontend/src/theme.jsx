@@ -476,6 +476,7 @@ export default createTheme({
     MuiMenuItem: {
       styleOverrides: {
         root: ({ theme }) => ({
+          ...theme.typography.body2,
           minHeight: 42,
           borderRadius: 10,
           whiteSpace: 'normal',

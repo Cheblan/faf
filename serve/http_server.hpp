@@ -15,6 +15,8 @@
 #include "serve/vision_request.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -56,6 +58,29 @@ struct ServerConfig {
     int64_t vision_preprocess_limit = 2;
     // Selected automatically from the loaded model architecture (FlashNext, Qwen4, or Mistral5).
     ChatTemplate chat_template = ChatTemplate::FlashNext;
+    // Live memory breakdown callback for GET /memory (implemented in faf-server where GpuMemoryTally is linked).
+    struct MemoryBreakdown {
+        uint64_t weights_bytes = 0;
+        uint64_t kv_bytes = 0;
+        uint64_t ngram_bytes = 0;            // full mmap'd RAM table (anonymous THP)
+        uint64_t ngram_row_cache_bytes = 0;  // LRU row cache in host RAM
+        bool ngram_in_ram = false;
+        uint64_t lora_bytes = 0;
+        uint64_t lora_scratch_bytes = 0;
+        uint64_t rabitq_mtp_bytes = 0;
+        uint64_t vision_bytes = 0;
+        uint64_t other_gpu_bytes = 0;
+        uint64_t gpu_total_bytes = 0;
+        uint64_t ram_margin_bytes = 0;
+        uint64_t slot_bytes = 0;
+        int64_t slots = 0;
+        int64_t capacity = 0;
+        int64_t total_capacity = 0;
+        std::string kv_cache;
+        bool spares_off = false;
+        bool ram_tier_off = false;
+    };
+    std::function<MemoryBreakdown()> memory_breakdown;
 };
 
 class HttpServer {

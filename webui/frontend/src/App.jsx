@@ -13,6 +13,7 @@ import ViewInArOutlined from '@mui/icons-material/ViewInArOutlined';
 import ViewInArRounded from '@mui/icons-material/ViewInArRounded';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';
 import ButtonBase from '@mui/material/ButtonBase';
 import IconButton from '@mui/material/IconButton';
 import Snackbar from '@mui/material/Snackbar';
@@ -228,6 +229,7 @@ export default function App() {
   const [question, setQuestion] = useState(null);
   const [toast, setToast] = useState({ open: false, message: '' });
   const [webuiConfig, setWebuiConfig] = useState(null);
+  const [configError, setConfigError] = useState(null);
   const [wizardPaths, setWizardPaths] = useState({});
   const [pathsVersion, setPathsVersion] = useState(0);
   const [setupState, setSetupState] = useState({ open: false, step: 0 });
@@ -239,18 +241,37 @@ export default function App() {
   };
   const dismiss = () => setToast((t) => ({ ...t, open: false }));
 
-  useEffect(() => {
+  function loadWebuiConfig() {
     api('/api/webui/config').then(
       (cfg) => {
+        setConfigError(null);
         setWebuiConfig(cfg);
         if (!cfg.setup_done && !autoOpenedSetup.current) {
           autoOpenedSetup.current = true;
           setSetupState({ open: true, step: 0 });
         }
       },
-      () => {},
+      (e) => {
+        setConfigError(e.message || 'Could not load Web UI configuration.');
+      },
     );
+  }
+
+  useEffect(() => {
+    loadWebuiConfig();
   }, []);
+
+  const markSetupDone = () => {
+    if (!webuiConfig || webuiConfig.setup_done) return;
+    api('/api/webui/config', { method: 'PUT', body: { setup_done: true } })
+      .then((cfg) => {
+        setConfigError(null);
+        setWebuiConfig(cfg);
+      })
+      .catch((e) => {
+        notify(e.message || 'Could not save setup status.');
+      });
+  };
 
   useEffect(() => {
     if (!setupState.open) return;
@@ -291,7 +312,7 @@ export default function App() {
     }
   }
   usePoll(refresh, status === 'starting' || status === 'stopping' ? 1000 : 2000);
-  const downloads = useDownloads({ data, disabled: offline || !data, active: page === 'models', refresh, notify });
+  const downloads = useDownloads({ data, disabled: offline || !data, active: page === 'models', refresh, notify, onStarted: markSetupDone });
 
   // Single shared /api/metrics poll: drives Status charts AND Laf's eyes without duplicate requests.
   const pollMetrics = !offline && (page === 'status' || status === 'running');
@@ -328,6 +349,7 @@ export default function App() {
     setPending(action);
     try {
       await api('/api/engine', { method: 'POST', body: { action, profile } });
+      if (action === 'start') markSetupDone();
       await refresh();
     } catch (e) {
       notify(e.message);
@@ -414,32 +436,27 @@ export default function App() {
           <Box component="nav" aria-label="Main" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, width: '100%', mt: 2.5, mb: 'auto' }}>
             <Destinations page={page} downloads={downloads} />
           </Box>
-          {updateInfo?.current_version && (() => {
-            const ver = updateInfo.current_version;
-            const sha = updateInfo.git_sha || updateInfo.build_sha;
-            return (
-              <Box
-                component="span"
-                title={sha || undefined}
-                sx={(theme) => ({
-                  mb: '12px',
-                  maxWidth: '100%',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  fontFamily: mono,
-                  fontSize: '11px',
-                  lineHeight: 1,
-                  fontVariantNumeric: 'tabular-nums',
-                  color: theme.vars.palette.md.onSurfaceVariant,
-                  userSelect: 'none',
-                  ...theme.applyStyles('dark', { color: '#6e6e7c' }),
-                })}
-              >
-                {ver}
-              </Box>
-            );
-          })()}
+          {updateInfo?.current_version && (
+            <Box
+              component="span"
+              sx={(theme) => ({
+                mb: '12px',
+                maxWidth: '100%',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                fontFamily: mono,
+                fontSize: '11px',
+                lineHeight: 1,
+                fontVariantNumeric: 'tabular-nums',
+                color: theme.vars.palette.md.onSurfaceVariant,
+                userSelect: 'none',
+                ...theme.applyStyles('dark', { color: '#6e6e7c' }),
+              })}
+            >
+              {updateInfo.current_version}
+            </Box>
+          )}
           <Tooltip title="Repeat setup" placement="right">
             <IconButton aria-label="Repeat setup" onClick={() => openSetup(0)} sx={{ color: 'md.onSurfaceVariant', mb: 0.5 }}>
               <RestartAltRounded />
@@ -482,11 +499,39 @@ export default function App() {
             sx={{ flex: 1, width: '100%', maxWidth: 1200, mx: 'auto', display: 'flex', flexDirection: 'column', gap: { xs: 2, sm: 2.5 } }}
           >
             {offline && data && <Alert severity="error">{offline} Retrying…</Alert>}
+            {!offline && configError && (
+              <Alert severity="error" action={<Button color="inherit" size="small" onClick={loadWebuiConfig}>Retry</Button>}>
+                {configError}
+              </Alert>
+            )}
 
             {offline && !data ? (
               <Empty icon={CloudOffRounded} mascot title={`${offline} Retrying…`} />
             ) : (
               <>
+                {data?.engine?.profile && (
+                  <Typography
+                    variant="caption"
+                    component="div"
+                    sx={{
+                      px: 0.5,
+                      mb: -1,
+                      color: 'md.onSurfaceVariant',
+                      fontWeight: 600,
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 0.75,
+                    }}
+                  >
+                    <span>
+                      {!offline && (status === 'running' || status === 'starting') ? 'Running:' : 'Active profile:'}
+                    </span>
+                    <Box component="span" sx={{ fontFamily: mono, color: 'md.onSurface', overflowWrap: 'anywhere' }}>
+                      {data.engine.profile}
+                    </Box>
+                  </Typography>
+                )}
                 <EngineSummary
                   engine={data?.engine}
                   liveModel={liveModel}
@@ -516,6 +561,7 @@ export default function App() {
                     notify={notify}
                     refresh={refresh}
                     onAction={act}
+                    onProfileCreated={markSetupDone}
                     onEdit={(name) => {
                       setSelected(name);
                       go('settings');
@@ -543,7 +589,7 @@ export default function App() {
                   metrics={metrics}
                   metricsError={metricsError}
                 />
-                {page === 'logs' && <Logs lines={logs} error={logError} />}
+                {page === 'logs' && <Logs lines={logs} error={logError} offline={Boolean(offline)} engineStatus={status} />}
               </>
             )}
           </Box>
@@ -575,6 +621,9 @@ export default function App() {
           open={setupState.open}
           initialStep={setupState.step}
           config={webuiConfig}
+          configError={configError}
+          onRetryConfig={loadWebuiConfig}
+          downloadRoot={downloads.catalog?.root}
           paths={wizardPaths}
           profiles={data?.profiles ?? []}
           engine={data?.engine}

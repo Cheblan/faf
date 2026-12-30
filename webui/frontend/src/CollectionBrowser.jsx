@@ -63,7 +63,7 @@ function repositories(data) {
   return [...repos];
 }
 
-export default function CollectionBrowser({ models, onClose, onSelectCustom, initialURL, remember }) {
+export default function CollectionBrowser({ mode = 'both', models, onClose, onSelectCustom, initialURL, remember }) {
   const [collections, setCollections] = useState(loadSavedCollections);
   const [url, setUrl] = useState(initialURL ?? defaultCollection);
   const [direct, setDirect] = useState('');
@@ -73,9 +73,15 @@ export default function CollectionBrowser({ models, onClose, onSelectCustom, ini
   const [inspectError, setInspectError] = useState('');
   const [inspecting, setInspecting] = useState(false);
   const request = useRef(null);
+  const inspectSeq = useRef(0);
   const path = collectionPath(url);
   const catalog = new Map(models.map((m) => [m.repo, m]));
-  useEffect(() => () => request.current?.abort(), []);
+  const showCollections = mode === 'both' || mode === 'collections';
+  const showDirect = mode === 'both' || mode === 'direct';
+  useEffect(() => () => {
+    request.current?.abort();
+    inspectSeq.current += 1;
+  }, []);
 
   function addCurrentCollection() {
     if (!path) return;
@@ -122,18 +128,21 @@ export default function CollectionBrowser({ models, onClose, onSelectCustom, ini
   }
 
   async function inspect(params) {
+    const seq = ++inspectSeq.current;
     setInspecting(true);
     setInspectError('');
     setInspected(null);
     try {
       const query = new URLSearchParams(params);
       const data = await api(`/api/downloads/inspect?${query.toString()}`);
+      if (seq !== inspectSeq.current) return;
       setInspected(data);
       setSelectedWeights(data.selected || data.weights?.[0]?.name || '');
     } catch (e) {
+      if (seq !== inspectSeq.current) return;
       setInspectError(e.message || 'Could not inspect Hugging Face repository.');
     } finally {
-      setInspecting(false);
+      if (seq === inspectSeq.current) setInspecting(false);
     }
   }
 
@@ -141,7 +150,7 @@ export default function CollectionBrowser({ models, onClose, onSelectCustom, ini
     event.preventDefault();
     const val = direct.trim();
     if (!val) return;
-    if (val.startsWith('https://')) {
+    if (/^https?:\/\//i.test(val)) {
       inspect({ url: val });
     } else {
       inspect({ repo: val });
@@ -159,71 +168,80 @@ export default function CollectionBrowser({ models, onClose, onSelectCustom, ini
       sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 2, pt: 1, '& button': { minHeight: 40 } }}
     >
       {/* Saved collections switcher */}
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, alignItems: 'center' }}>
-        {collections.map((c) => {
-          const label = collectionPath(c) || c;
-          const active = c === url;
-          return (
-            <Chip
-              key={c}
-              size="small"
-              label={label}
-              color={active ? 'primary' : 'default'}
-              variant={active ? 'filled' : 'outlined'}
-              onClick={() => {
-                request.current?.abort();
-                setUrl(c);
-                setResult(null);
-                setInspected(null);
-              }}
-              onDelete={c === defaultCollection ? undefined : () => removeCollection(c)}
-              deleteIcon={<CloseRounded />}
-            />
-          );
-        })}
-      </Box>
+      {showCollections && (
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, alignItems: 'center' }}>
+          {collections.map((c) => {
+            const label = collectionPath(c) || c;
+            const active = c === url;
+            return (
+              <Chip
+                key={c}
+                size="small"
+                label={label}
+                color={active ? 'primary' : 'default'}
+                variant={active ? 'filled' : 'outlined'}
+                onClick={() => {
+                  request.current?.abort();
+                  inspectSeq.current += 1;
+                  setInspecting(false);
+                  setUrl(c);
+                  setResult(null);
+                  setInspected(null);
+                  setInspectError('');
+                }}
+                onDelete={c === defaultCollection ? undefined : () => removeCollection(c)}
+                deleteIcon={<CloseRounded />}
+              />
+            );
+          })}
+        </Box>
+      )}
 
       {/* Collection loader */}
-      <Box component="form" onSubmit={load} sx={{ display: 'grid', gap: 1 }}>
-        <TextField
-          label="Collection URL"
-          value={url}
-          onChange={(event) => {
-            request.current?.abort();
-            setUrl(event.target.value);
-            setResult(null);
-          }}
-          error={Boolean(url && !path)}
-          helperText={path || 'Use https://huggingface.co/collections/owner/name'}
-          slotProps={{ htmlInput: { inputMode: 'url', spellCheck: false, autoComplete: 'off' } }}
-        />
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-          <Button type="submit" variant="tonal" size="small" disabled={!path} loading={result?.loading}>
-            {result?.error ? 'Retry' : 'Load collection'}
-          </Button>
-          {path && !collections.includes(hub + '/collections/' + path) && (
-            <Button size="small" startIcon={<AddRounded />} onClick={addCurrentCollection}>Save collection</Button>
-          )}
-          {path && <Link variant="body2" target="_blank" rel="noreferrer" href={hub + '/collections/' + path}>Open on HF</Link>}
+      {showCollections && (
+        <Box component="form" onSubmit={load} sx={{ display: 'grid', gap: 1 }}>
+          <TextField
+            label="Collection URL"
+            value={url}
+            onChange={(event) => {
+              request.current?.abort();
+              setUrl(event.target.value);
+              setResult(null);
+            }}
+            error={Boolean(url && !path)}
+            helperText={path || 'Use https://huggingface.co/collections/owner/name'}
+            slotProps={{ htmlInput: { inputMode: 'url', spellCheck: false, autoComplete: 'off' } }}
+          />
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+            <Button type="submit" variant="tonal" size="small" disabled={!path} loading={result?.loading}>
+              {result?.error ? 'Retry' : 'Load collection'}
+            </Button>
+            {path && !collections.includes(hub + '/collections/' + path) && (
+              <Button size="small" startIcon={<AddRounded />} onClick={addCurrentCollection}>Save collection</Button>
+            )}
+            {path && <Link variant="body2" target="_blank" rel="noreferrer" href={hub + '/collections/' + path}>Open on HF</Link>}
+          </Box>
         </Box>
-      </Box>
+      )}
 
       {/* Direct repo or Hugging Face file URL */}
-      <Box component="form" onSubmit={handleDirectSubmit} sx={{ display: 'grid', gap: 1, pt: 1, borderTop: '1px solid', borderColor: 'md.outlineVariant' }}>
-        <TextField
-          label="Direct repo or Hugging Face URL"
-          placeholder="owner/repo or https://huggingface.co/.../resolve/main/weights.faf"
-          value={direct}
-          onChange={(e) => setDirect(e.target.value)}
-          helperText="Downloads any compatible public .faf pack (no hardcoded SHA-256 pins)."
-          slotProps={{ htmlInput: { spellCheck: false, autoComplete: 'off' } }}
-        />
-        <Box>
-          <Button type="submit" variant="outlined" size="small" disabled={!direct.trim()} loading={inspecting}>
-            Inspect files
-          </Button>
+      {showDirect && (
+        <Box component="form" onSubmit={handleDirectSubmit} sx={{ display: 'grid', gap: 1, ...(showCollections && { pt: 1, borderTop: '1px solid', borderColor: 'md.outlineVariant' }) }}>
+          <TextField
+            label="Direct repo or Hugging Face URL"
+            placeholder="owner/repo or https://huggingface.co/.../resolve/main/weights.faf"
+            value={direct}
+            onChange={(e) => setDirect(e.target.value)}
+            helperText="Downloads any compatible public .faf pack (no hardcoded SHA-256 pins)."
+            slotProps={{ htmlInput: { spellCheck: false, autoComplete: 'off' } }}
+          />
+          <Box>
+            <Button type="submit" variant="outlined" size="small" disabled={!direct.trim()} loading={inspecting}>
+              Inspect files
+            </Button>
+          </Box>
         </Box>
-      </Box>
+      )}
 
       {inspectError && <Typography role="alert" color="error" variant="body2">{inspectError}</Typography>}
 
@@ -254,7 +272,7 @@ export default function CollectionBrowser({ models, onClose, onSelectCustom, ini
             <Button
               size="small"
               variant="contained"
-              onClick={() => onSelectCustom({ repo: inspected.repo, weights: selectedWeights })}
+              onClick={() => onSelectCustom({ repo: inspected.repo, weights: selectedWeights, revision: inspected.revision })}
             >
               Download pack
             </Button>
@@ -262,8 +280,12 @@ export default function CollectionBrowser({ models, onClose, onSelectCustom, ini
         </Box>
       )}
 
-      {result?.error && <Typography role="alert" color="error" variant="body2">Could not load this collection. Check the URL and your connection.</Typography>}
-      {result?.repos && (
+      {showCollections && result?.error && (
+        <Typography role="alert" color="error" variant="body2">
+          Could not load this collection. Check the URL, your network connection, or whether browser CORS access to Hugging Face is blocked.
+        </Typography>
+      )}
+      {showCollections && result?.repos && (
         <>
           <Typography role="status" variant="body2">
             {!result.repos.length ? 'No public models in this collection.'

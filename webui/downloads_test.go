@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -62,7 +63,7 @@ func TestDownloadCatalogMatchesProfiles(t *testing.T) {
 		p, err := a.read(m.ID)
 		must(t, err)
 		v := parseConf(string(p), nil)
-		if v["prompt-cache-dir"] != filepath.Join(root, "prompt-cache") || v["vision"] != "on" {
+		if v["prompt-cache-dir"] != filepath.Join(root, "prompt-cache") || v["vision"] != filepath.Join(root, m.Dir, "vision.faf") {
 			t.Fatal(m.ID, v["prompt-cache-dir"], v["vision"])
 		}
 		if m.Revision != "" || !strings.HasPrefix(m.Repo, "Cheblan/") || filepath.Base(m.Dir) != m.Dir {
@@ -384,11 +385,17 @@ func TestDownloadCustomRepoInspectAndFetch(t *testing.T) {
 	if job.State != "complete" || !strings.Contains(job.Format, "ht3") {
 		t.Fatalf("custom download failed: %+v", job)
 	}
-	if _, err := os.Stat(filepath.Join(root, "NemoChonk-Nano-95B-A7B-HT3-FAF", "weights_64gb_ht3.faf")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "abliter8-ai-NemoChonk-Nano-95B-A7B-HT3-FAF", "weights_64gb_ht3.faf")); err != nil {
 		t.Fatal("missing custom weights:", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "NemoChonk-Nano-95B-A7B-HT3-FAF", "tekken.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "abliter8-ai-NemoChonk-Nano-95B-A7B-HT3-FAF", "tekken.json")); err != nil {
 		t.Fatal("missing companion tekken.json:", err)
+	}
+	if got := a.downloads.dirForRepo("Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf"); got != "NemoChonk-Nano-95B-A7B-Preview-faf" {
+		t.Fatalf("expected catalog repo to reuse catalog dir, got %q", got)
+	}
+	if got := a.downloads.dirForRepo("other-owner/NemoChonk-Nano-95B-A7B-Preview-faf"); got != "other-owner-NemoChonk-Nano-95B-A7B-Preview-faf" {
+		t.Fatalf("expected other owner repo to use Owner-Repo dir, got %q", got)
 	}
 }
 
@@ -559,6 +566,250 @@ func TestDownloadVerificationSnapshot(t *testing.T) {
 		if m := status(); m.Verified || m.Installed != (change != "remove") {
 			t.Fatal(change, m)
 		}
+	}
+}
+
+func TestDownloadDeleteBlockedDuringActiveDownload(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "m1")
+	must(t, os.MkdirAll(dir, 0o755))
+	a := &app{modelsDir: root, dir: t.TempDir(), rt: newPodman("unused", "faf")}
+	a.downloads.models = []modelBundle{{ID: "m1", Dir: "m1"}}
+	a.downloads.job = downloadJob{ID: "m1", State: "downloading"}
+	err := a.deleteDiskModel("m1")
+	if err == nil || !strings.Contains(err.Error(), "download is running") {
+		t.Fatalf("expected 409 during active download, got %v", err)
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatalf("model dir was deleted during active download: %v", statErr)
+	}
+}
+
+func TestDownloadResolveRepoAuthErrorsAndPinnedRef(t *testing.T) {
+	t.Setenv("HF_TOKEN", "hf_secret_test")
+	var gotAuth string
+	var gotPath string
+	d := &downloadManager{hfAPIBase: "https://huggingface.co", repoCache: make(map[string]cachedRepo)}
+	weights := makeTestFafBytes("qwen4moe", 6, 9)
+	d.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		switch {
+		case strings.Contains(r.URL.Path, "auth-fail"):
+			return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case strings.Contains(r.URL.Path, "not-found"):
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case strings.Contains(r.URL.Path, "rate-limit"):
+			return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"30"}}, Body: io.NopCloser(strings.NewReader(""))}, nil
+		default:
+			apiBody := fakeHFAPIJSON("deadbeef00001111222233334444555566667777", map[string][]byte{"weights.faf": weights}, true)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(apiBody))}, nil
+		}
+	})
+	if _, err := d.resolveRepo(t.Context(), "org/auth-fail"); err == nil || !strings.Contains(err.Error(), "HF_TOKEN") {
+		t.Fatalf("expected HF_TOKEN hint on 401, got %v", err)
+	}
+	if gotAuth != "Bearer hf_secret_test" {
+		t.Fatalf("expected Authorization header to huggingface.co, got %q", gotAuth)
+	}
+	if _, err := d.resolveRepo(t.Context(), "org/not-found"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected not found message on 404, got %v", err)
+	}
+	if _, err := d.resolveRepo(t.Context(), "org/rate-limit"); err == nil || !strings.Contains(err.Error(), "30s") {
+		t.Fatalf("expected Retry-After seconds on 429, got %v", err)
+	}
+	info, err := d.resolveRepoRef(t.Context(), "org/pinned", "v1.2.3")
+	must(t, err)
+	if !strings.Contains(gotPath, "/revision/v1.2.3") {
+		t.Fatalf("expected pinned ref in API URL, got %s", gotPath)
+	}
+	m := modelBundle{Repo: "org/pinned", pinnedRef: "v1.2.3"}
+	must(t, applyRepoFiles(&m, info, []string{"weights.faf"}))
+	if m.Revision != "deadbeef00001111222233334444555566667777" {
+		t.Fatalf("expected resolved commit SHA preserved over mutable ref, got %q", m.Revision)
+	}
+	// Fallback to pinnedRef only when the API response omits SHA.
+	infoNoSHA := info
+	infoNoSHA.SHA = ""
+	mFallback := modelBundle{Repo: "org/pinned", pinnedRef: "v1.2.3"}
+	must(t, applyRepoFiles(&mFallback, infoNoSHA, []string{"weights.faf"}))
+	if mFallback.Revision != "v1.2.3" {
+		t.Fatalf("expected pinned ref fallback when SHA is empty, got %q", mFallback.Revision)
+	}
+}
+
+func TestDownloadClearsStaleBlockedOnFileChange(t *testing.T) {
+	weights := makeTestFafBytes("qwen4moe", 6, 9)
+	a, part := downloadAppWithData(t, weights, nil)
+	dir := filepath.Dir(part)
+	file := filepath.Join(dir, "weights.faf")
+	corrupt := append([]byte(nil), weights...)
+	corrupt[0] = 'X'
+	must(t, os.WriteFile(file, corrupt, 0o644))
+	stamp := time.Unix(1700000000, 0)
+	must(t, os.Chtimes(file, stamp, stamp))
+
+	doDownloadReq(t, a, "", verifyTestModel, 202)
+	a.actions.Wait()
+	status := func() modelBundle { return a.downloadStatus()["models"].([]modelBundle)[0] }
+	if m := status(); m.Blocked == "" {
+		t.Fatal("expected blocked status after failed verify")
+	}
+
+	// Replace the file atomically and verify stale block clears without waiting for a new download.
+	must(t, os.WriteFile(part, weights, 0o644))
+	must(t, os.Rename(part, file))
+	if m := status(); m.Blocked != "" {
+		t.Fatalf("expected stale blocked cleared after file replacement, got %q", m.Blocked)
+	}
+}
+
+func TestDownloadDirForRepoRaceAndCollision(t *testing.T) {
+	d := &downloadManager{
+		models: []modelBundle{
+			{ID: "hf:a-b/c:w.faf", Repo: "a-b/c", Dir: "a-b-c", Custom: true},
+		},
+	}
+	if got := d.dirForRepo("a/b-c"); got == "a-b-c" || !strings.HasPrefix(got, "a-b-c-") {
+		t.Fatalf("expected disambiguated dir for colliding custom repo, got %q", got)
+	}
+	if got := d.dirForRepo("a-b/c"); got != "a-b-c" {
+		t.Fatalf("expected existing custom repo dir reused, got %q", got)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = d.dirForRepo("other/repo")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			d.mu.Lock()
+			d.models = append(d.models, modelBundle{ID: "x", Repo: "x/y", Dir: "x-y", Custom: true})
+			d.mu.Unlock()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestInspectRejectsInvalidRefAndStatusUsesPinnedCacheKey(t *testing.T) {
+	a := &app{modelsDir: t.TempDir(), dir: t.TempDir(), rt: newPodman("unused", "faf")}
+	a.downloads.repoCache = make(map[string]cachedRepo)
+	_, err := a.inspectHFSource(t.Context(), "", "https://huggingface.co/owner/repo/tree/bad..ref", "")
+	if err == nil || !strings.Contains(err.Error(), "invalid revision") {
+		t.Fatalf("expected invalid revision error, got %v", err)
+	}
+
+	a.downloads.models = []modelBundle{
+		{ID: "m1", Repo: "owner/repo", pinnedRef: "v1.0", Dir: "owner-repo", Files: []modelFile{{Name: "weights.faf"}}},
+	}
+	a.downloads.repoCache["owner/repo@v1.0"] = cachedRepo{
+		fetchedAt: time.Now(),
+		info: hfRepoInfo{
+			SHA:      "v1.0",
+			Siblings: []hfRepoFile{{RFilename: "weights.faf", Size: 1234}},
+		},
+	}
+	st := a.downloadStatus()
+	m := st["models"].([]modelBundle)[0]
+	if m.Size != 1234 {
+		t.Fatalf("expected downloadStatus to match pinnedRef cache key, got size=%d", m.Size)
+	}
+}
+
+func TestDownloadEscapesRevisionInURL(t *testing.T) {
+	weights := makeTestFafBytes("qwen4moe", 6, 9)
+	a := &app{modelsDir: t.TempDir(), dir: t.TempDir(), rt: newPodman("unused", "faf")}
+	a.downloads.hfAPIBase = "https://huggingface.co"
+	a.downloads.hfDownloadBase = "https://huggingface.co"
+	a.downloads.repoCache = make(map[string]cachedRepo)
+	var gotEscaped string
+	apiBody := fakeHFAPIJSON("release/v1", map[string][]byte{"weights.faf": weights}, true)
+	a.downloads.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/api/models/") {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(apiBody))}, nil
+		}
+		gotEscaped = r.URL.EscapedPath()
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(weights)), Body: io.NopCloser(bytes.NewReader(weights))}, nil
+	})
+	m := modelBundle{ID: "revtest", Repo: "owner/test", pinnedRef: "release/v1", Dir: "owner-test", Files: []modelFile{{Name: "weights.faf"}}}
+	must(t, a.downloads.runJob(t.Context(), a.modelsDir, &m, false))
+	if !strings.Contains(gotEscaped, "/resolve/release%2Fv1/weights.faf") {
+		t.Fatalf("expected escaped revision in download URL, got %q", gotEscaped)
+	}
+}
+
+func TestDownloadFetchFileBearerAndHTTPSOnly(t *testing.T) {
+	t.Setenv("HF_TOKEN", "hf_bearer_test")
+	dir, err := os.OpenRoot(t.TempDir())
+	must(t, err)
+	defer dir.Close()
+	var gotAuth string
+	d := &downloadManager{}
+	d.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		gotAuth = r.Header.Get("Authorization")
+		return &http.Response{StatusCode: 200, ContentLength: 2, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	f := modelFile{Name: "config.json", Size: 2}
+	_, err = d.fetchFile(t.Context(), dir, "https://huggingface.co/owner/repo/resolve/main/config.json", "main", &f, false)
+	must(t, err)
+	if gotAuth != "Bearer hf_bearer_test" {
+		t.Fatalf("expected HF_TOKEN Bearer sent to https://huggingface.co, got %q", gotAuth)
+	}
+
+	gotAuth = ""
+	d.hfAPIBase = "http://huggingface.co"
+	d.repoCache = make(map[string]cachedRepo)
+	d.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		gotAuth = r.Header.Get("Authorization")
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"sha":"abc","siblings":[]}`))}, nil
+	})
+	_, err = d.resolveRepoRef(t.Context(), "owner/repo", "")
+	must(t, err)
+	if gotAuth != "" {
+		t.Fatalf("expected HF_TOKEN omitted for http://huggingface.co, got %q", gotAuth)
+	}
+}
+
+func TestDownloadResolveRepoHTTPDateRetryAfterAndEscapedFilename(t *testing.T) {
+	d := &downloadManager{hfAPIBase: "https://huggingface.co", repoCache: make(map[string]cachedRepo)}
+	future := time.Now().Add(25 * time.Second).UTC().Format(http.TimeFormat)
+	d.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": {future}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	_, err := d.resolveRepo(t.Context(), "org/rl")
+	if err == nil || !strings.Contains(err.Error(), "try again in ") {
+		t.Fatalf("expected Retry-After HTTP-date seconds in error, got %v", err)
+	}
+
+	root := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(root, "esc"), 0o755))
+	var gotEscaped string
+	d.hfDownloadBase = "https://huggingface.co"
+	d.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		gotEscaped = r.URL.EscapedPath()
+		return &http.Response{StatusCode: 200, ContentLength: 2, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	m := modelBundle{Repo: "owner/repo", Revision: "main", Dir: "esc", Files: []modelFile{{Name: "a#b c.json", Size: 2}}}
+	must(t, d.fetch(t.Context(), root, &m, false))
+	if !strings.HasSuffix(gotEscaped, "/a%23b%20c.json") {
+		t.Fatalf("expected escaped filename in download URL, got %q", gotEscaped)
+	}
+
+	if got := d.dirForRepo("prompt/cache"); got != "" {
+		t.Fatalf("expected reserved prompt-cache rejected, got %q", got)
+	}
+	d.models = []modelBundle{{ID: "bad", Repo: "org/bad", Dir: "loras"}}
+	if got := d.dirForRepo("org/bad"); got != "org-bad" {
+		t.Fatalf("expected reserved catalog dir ignored, got %q", got)
 	}
 }
 

@@ -26,10 +26,20 @@ import Typography from '@mui/material/Typography';
 import { useEffect, useState } from 'react';
 import Downloads from './Downloads.jsx';
 import { cardSurface, mono } from './theme.jsx';
-import { Empty } from './ui.jsx';
+import { CopyBlock, Empty } from './ui.jsx';
 import { api, count, gib, profileBytes, profileProblem, profileUrl } from './util.js';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function humanTokens(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return String(n);
+  if (v >= 1_048_576 && v % 1_048_576 === 0) return `${v / 1_048_576}M`;
+  if (v >= 1_000_000) return `${+(v / 1_048_576).toFixed(1)}M`;
+  if (v >= 1024 && v % 1024 === 0) return `${v / 1024}K`;
+  if (v >= 1000) return `${+(v / 1024).toFixed(1)}K`;
+  return count(v);
+}
 
 function copyName(source, profiles) {
   const taken = new Set(profiles.map((p) => p.name));
@@ -106,7 +116,7 @@ function IconAction({ label, icon: Icon, disabled, onClick }) {
   );
 }
 
-function ProfileRow({ profile, engine, offline, pending, download, onAction, onEdit, onDuplicate, onDelete }) {
+function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloads, onAction, onActivate, onEdit, onDuplicate, onDelete }) {
   const active = engine.profile === profile.name;
   const up = ['running', 'starting', 'stopping'].includes(engine.status) || (engine.status === 'failed' && engine.exit_code == null);
   const serving = active && up;
@@ -116,7 +126,6 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
   const hint = broken && !serving && download?.hint;
   const Lead = hint ? DownloadRounded : broken ? WarningRounded : serving ? TokenRounded : ViewInArOutlined;
   const title = profile.model_id || profile.name;
-  const isThinkingCap = /thinkingcap/i.test(`${profile.name} ${profile.weights || ''}`);
   const totalBytes = profileBytes(profile);
   const sizeLabel = gib(totalBytes);
   const sizeTitle =
@@ -124,18 +133,43 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
       ? `Weights ${gib(profile.weights_bytes)} + n-gram ${gib(profile.ngram_bytes)} (in RAM)`
       : undefined;
   const state = serving
-    ? ({ running: engine.stale ? 'Restart to apply' : 'Serving', starting: 'Starting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
+    ? ({ running: engine.stale ? 'Restart to apply' : 'Running', starting: 'Starting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
     : null;
+
+  const hasTotalCap = Number(profile.total_capacity) > 0;
+  const slotLabel = profile.slots
+    ? `${profile.slots} concurrent ${Number(profile.slots) === 1 ? 'chat' : 'chats'}${
+        profile.capacity ? ` · ${humanTokens(profile.capacity)} context each` : ''
+      }${hasTotalCap ? ` (${humanTokens(profile.total_capacity)} shared pool)` : ''}`
+    : hasTotalCap
+      ? `${humanTokens(profile.total_capacity)} shared pool`
+      : null;
 
   const facts = [
     profile.name !== title && profile.name,
-    profile.slots &&
-      `${profile.slots} × ${profile.capacity ? count(profile.capacity) : 'default'} tokens${
-        profile.total_capacity ? ` (${count(profile.total_capacity)} pool)` : ''
-      }`,
-    !profile.slots && profile.total_capacity && `${count(profile.total_capacity)} pool`,
+    slotLabel,
     `port ${profile.port}`,
   ].filter(Boolean);
+
+  const missingWeights = Boolean(profile.missing?.includes('weights'));
+  const hasChecksumMismatch = Boolean(profile.path_issues?.some((i) => i.status === 'checksum_mismatch'));
+  const hasFixableFiles = Boolean(profile.missing?.length || profile.path_issues?.length);
+  const canFixAccess = engine?.runtime === 'supervisor' && !['unavailable', 'missing'].includes(engine.status);
+  const hasAccessIssue = canFixAccess && Boolean(
+    profile.path_issues?.some((i) => i.status === 'permission_denied' || i.status === 'protect_home'),
+  );
+  const downloadLabel = download
+    ? download.label === 'Download'
+      ? 'Download files'
+      : download.label === 'Review files'
+        ? (hasChecksumMismatch ? 'Repair files' : 'Fix missing files')
+        : download.label
+    : null;
+  const fixLabel = hasAccessIssue
+    ? 'Fix file access'
+    : hasChecksumMismatch
+      ? 'Fix checksum mismatch'
+      : 'Fix missing files';
 
   return (
     <Box
@@ -165,8 +199,8 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
       <Box
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 104px 268px' },
-          columnGap: { xs: 1.5, sm: 2 },
+          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 84px auto' },
+          columnGap: { xs: 1.5, sm: 1.5 },
           rowGap: 1,
           alignItems: 'center',
           px: 2.25,
@@ -195,23 +229,7 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
             <Typography variant="h6" component="h3" sx={{ overflowWrap: 'anywhere', color: 'md.onSurface' }}>
               {title}
             </Typography>
-            {isThinkingCap && (
-              <Box
-                component="span"
-                sx={{
-                  px: 1,
-                  py: 0.125,
-                  borderRadius: '8px',
-                  bgcolor: 'md.infoContainer',
-                  color: 'md.onInfoContainer',
-                  typography: 'caption',
-                  fontWeight: 600,
-                }}
-              >
-                ThinkingCap
-              </Box>
-            )}
-            {/* Serving, Loading and Stopping already say it. */}
+            {/* Running, Starting and Stopping already say it. */}
             {active && (!state || state === 'Failed') && (
               <Box
                 component="span"
@@ -229,7 +247,15 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
                 }}
               >
                 <CheckRounded sx={{ fontSize: 14 }} />
-                Active
+                Active ({offline
+                  ? 'offline'
+                  : engine.status === 'failed'
+                    ? 'failed'
+                    : engine.status === 'missing'
+                      ? 'service missing'
+                      : engine.status === 'unavailable'
+                        ? 'unavailable'
+                        : 'stopped'})
               </Box>
             )}
           </Box>
@@ -262,13 +288,26 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
           variant="subtitle1"
           title={sizeTitle}
           aria-label={sizeTitle || `Weights size: ${sizeLabel ?? 'unknown'}`}
-          sx={{ display: { xs: 'none', md: 'block' }, textAlign: 'right', color: 'md.onSurface', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
+          sx={{ display: { xs: 'none', md: 'block' }, textAlign: 'right', whiteSpace: 'nowrap', color: 'md.onSurface', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
         >
           {sizeLabel ?? '—'}
         </Typography>
 
-        <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0.5 }}>
-          <Box sx={{ mr: { xs: 'auto', md: 1 } }}>
+        <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', flexWrap: { xs: 'wrap', md: 'nowrap' }, alignItems: 'center', justifyContent: 'flex-end', gap: 1.5 }}>
+          <Box sx={{ display: { xs: !up && !active && !broken ? 'flex' : 'none', md: 'flex' }, width: { md: 88 }, justifyContent: 'center', flexShrink: 0 }}>
+            {!up && !active && !broken && (
+              <Button
+                variant="text"
+                size="small"
+                disabled={blocked}
+                onClick={() => onActivate(profile.name)}
+                sx={{ px: 1.25, whiteSpace: 'nowrap', color: 'md.onSurfaceVariant' }}
+              >
+                Set active
+              </Button>
+            )}
+          </Box>
+          <Box sx={{ mr: { xs: 'auto', md: 0 }, flexShrink: 0 }}>
             {state ? (
               <Box
                 component="span"
@@ -292,8 +331,27 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
                 {state}
               </Box>
             ) : broken && download ? (
-              <Button variant="tonal" size="small" onClick={download.open} aria-label={`${download.label} for ${profile.name}`} sx={{ minWidth: 94 }}>
-                {download.label}
+              <Button
+                variant="contained"
+                size="small"
+                startIcon={<DownloadRounded />}
+                onClick={download.open}
+                aria-label={`${downloadLabel} for ${profile.name}`}
+                sx={{ minWidth: 94 }}
+              >
+                {downloadLabel}
+              </Button>
+            ) : broken && hasFixableFiles ? (
+              <Button
+                variant="contained"
+                size="small"
+                startIcon={<TuneRounded />}
+                disabled={offline}
+                onClick={() => onEdit(profile.name)}
+                aria-label={`${fixLabel} for ${profile.name}`}
+                sx={{ minWidth: 94 }}
+              >
+                {fixLabel}
               </Button>
             ) : (
               <Button
@@ -308,14 +366,16 @@ function ProfileRow({ profile, engine, offline, pending, download, onAction, onE
               </Button>
             )}
           </Box>
-          <IconAction label={`Edit ${profile.name} settings`} icon={TuneRounded} onClick={() => onEdit(profile.name)} />
-          <IconAction label={`Duplicate ${profile.name}`} icon={ContentCopyRounded} disabled={offline} onClick={() => onDuplicate(profile.name)} />
-          <IconAction
-            label={serving ? 'Stop the engine to delete its profile' : `Delete ${profile.name}`}
-            icon={DeleteOutlineRounded}
-            disabled={offline || serving}
-            onClick={() => onDelete(profile)}
-          />
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.25, flexShrink: 0 }}>
+            <IconAction label={`Edit ${profile.name} settings`} icon={TuneRounded} onClick={() => onEdit(profile.name)} />
+            <IconAction label={`Duplicate ${profile.name}`} icon={ContentCopyRounded} disabled={offline} onClick={() => onDuplicate(profile.name)} />
+            <IconAction
+              label={serving ? 'Stop the engine to delete its profile' : `Delete ${profile.name}`}
+              icon={DeleteOutlineRounded}
+              disabled={offline || serving}
+              onClick={() => onDelete(profile)}
+            />
+          </Box>
         </Box>
       </Box>
     </Box>
@@ -430,7 +490,7 @@ function modelDirOf(weights) {
   return i > 0 ? weights.slice(0, i) : '';
 }
 
-function DeleteProfileDialog({ profile, profiles, onClose, onDone, notify }) {
+function DeleteProfileDialog({ profile, profiles, onClose, onDone }) {
   const dir = modelDirOf(profile.weights);
   const canDeleteWeights = Boolean(dir && profile.weights_ok);
   const [target, setTarget] = useState('profile');
@@ -482,7 +542,6 @@ function DeleteProfileDialog({ profile, profiles, onClose, onDone, notify }) {
       onClose();
     } catch (e) {
       setError(e.message);
-      notify?.(e.message);
     } finally {
       setBusy(false);
     }
@@ -547,11 +606,12 @@ function DeleteProfileDialog({ profile, profiles, onClose, onDone, notify }) {
   );
 }
 
-export default function Models({ data, scanDirs, offline, pending, ask, notify, refresh, onAction, onEdit, downloads }) {
+export default function Models({ data, scanDirs, offline, pending, ask, notify, refresh, onAction, onEdit, onProfileCreated, downloads }) {
   const [source, setSource] = useState(null);
   const [creating, setCreating] = useState(null);
   const [deleting, setDeleting] = useState(null);
   const [diskModels, setDiskModels] = useState([]);
+  const [diskError, setDiskError] = useState('');
 
   const [notice, setNotice] = useState('');
 
@@ -559,8 +619,9 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
     try {
       const res = await api('/api/models/disk');
       setDiskModels(Array.isArray(res?.models) ? res.models : []);
-    } catch {
-      setDiskModels([]);
+      setDiskError('');
+    } catch (e) {
+      setDiskError(e.message || 'Could not load disk model folders.');
     }
   };
 
@@ -621,6 +682,48 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
           {notice}
         </Alert>
       )}
+      {data && ['missing', 'unavailable'].includes(data.engine?.status) && !offline && (() => {
+        const engine = data.engine;
+        const isContainer = engine.runtime === 'podman' || engine.runtime === 'docker';
+        const guidance = engine.guidance || (engine.runtime === 'podman'
+          ? (engine.status === 'unavailable'
+            ? 'systemctl --user enable --now podman.socket && webui/up.sh'
+            : 'webui/up.sh')
+          : '');
+        const isCommand = /^(?:sudo|systemctl|docker|podman|webui\/|\/|\.\.?\/)/i.test(guidance.trim());
+        return (
+          <Alert severity="warning" sx={{ mb: 1.5, '& .MuiAlert-message': { width: '100%' } }}>
+            <Typography variant="subtitle2" sx={{ mb: 0.25 }}>
+              {engine.status === 'missing' && !isContainer
+                ? "Background engine service isn't installed or running yet"
+                : engine.status === 'missing'
+                  ? "Background engine container isn't installed or running yet"
+                  : "Background engine service isn't reachable yet"}
+            </Typography>
+            {isCommand ? (
+              <>
+                <Typography variant="body2" sx={{ mb: 0.5 }}>
+                  {/\bstatus\b/i.test(guidance)
+                    ? 'Run this command on the host to check the engine service:'
+                    : 'Run this command on the host to start or enable the engine service:'}
+                </Typography>
+                <CopyBlock label={/\bstatus\b/i.test(guidance) ? 'Check engine service' : 'Start engine service'} code={guidance} />
+              </>
+            ) : guidance ? (
+              <Typography variant="body2">{guidance}</Typography>
+            ) : null}
+          </Alert>
+        );
+      })()}
+      {diskError && !offline && (
+        <Alert
+          severity="warning"
+          action={<Button color="inherit" size="small" onClick={loadDisk}>Retry</Button>}
+          sx={{ mb: 1, overflowWrap: 'anywhere' }}
+        >
+          {diskError}
+        </Alert>
+      )}
       {!data && <Skeleton variant="rounded" height={220} />}
 
       {data && !data.profiles.length && (
@@ -643,10 +746,20 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
               key={profile.name}
               profile={profile}
               download={downloads.forProfile(profile)}
+              onOpenDownloads={() => downloads.show?.()}
               engine={data.engine}
               offline={offline}
               pending={pending}
               onAction={onAction}
+              onActivate={async (name) => {
+                try {
+                  await api(`/api/profiles/${encodeURIComponent(name)}/activate`, { method: 'POST', body: {} });
+                  notify(`Active profile set to ${name}`);
+                  refresh();
+                } catch (e) {
+                  notify(e.message);
+                }
+              }}
               onEdit={onEdit}
               onDuplicate={setSource}
               onDelete={setDeleting}
@@ -661,6 +774,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
           profiles={data?.profiles ?? []}
           onClose={() => setCreating(null)}
           onDone={async (name) => {
+            onProfileCreated?.();
             await refresh();
             onEdit(name);
           }}
@@ -684,7 +798,6 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
           profile={deleting}
           profiles={data?.profiles ?? []}
           onClose={() => setDeleting(null)}
-          notify={notify}
           onDone={async (msg) => {
             setNotice(msg);
             await refresh();
@@ -705,14 +818,16 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
                 <Box
                   component="li"
                   key={m.dir}
-                  sx={{
-                    ...cardSurface,
-                    px: 2,
-                    py: 1.25,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 2,
-                  }}
+                  sx={[
+                    cardSurface('neutral'),
+                    {
+                      px: 2,
+                      py: 1.25,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 2,
+                    },
+                  ]}
                 >
                   <Box sx={{ flex: 1, minWidth: 0 }}>
                     <Typography variant="body2" sx={{ fontWeight: 600, wordBreak: 'break-all' }}>

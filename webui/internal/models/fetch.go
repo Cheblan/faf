@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -36,20 +37,39 @@ var (
 )
 
 // ResolveStreams returns the requested stream count clamped to [1, MaxParallelStreams],
-// reading FAF_DL_STREAMS when explicit <= 0.
+// reading FAF_DL_STREAMS when explicit == 0.
 func ResolveStreams(explicit int) int {
-	n := explicit
-	if n <= 0 {
-		if raw := strings.TrimSpace(os.Getenv("FAF_DL_STREAMS")); raw != "" {
-			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-				n = parsed
-			}
+	n, _ := ResolveStreamsChecked(explicit)
+	return n
+}
+
+// ResolveStreamsChecked returns the effective stream count in [1, MaxParallelStreams]
+// and a non-empty warning when the explicit value or FAF_DL_STREAMS was out of range
+// or invalid.
+func ResolveStreamsChecked(explicit int) (int, string) {
+	if explicit < 0 {
+		return 1, fmt.Sprintf("streams %d is out of range (1-%d); clamping to 1", explicit, MaxParallelStreams)
+	}
+	if explicit > MaxParallelStreams {
+		return MaxParallelStreams, fmt.Sprintf("streams %d is out of range (1-%d); clamping to %d", explicit, MaxParallelStreams, MaxParallelStreams)
+	}
+	if explicit > 0 {
+		return explicit, ""
+	}
+	if raw := strings.TrimSpace(os.Getenv("FAF_DL_STREAMS")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return DefaultParallelStreams, fmt.Sprintf("invalid FAF_DL_STREAMS=%q; using default %d", raw, DefaultParallelStreams)
 		}
+		if parsed < 1 {
+			return 1, fmt.Sprintf("FAF_DL_STREAMS=%d is out of range (1-%d); clamping to 1", parsed, MaxParallelStreams)
+		}
+		if parsed > MaxParallelStreams {
+			return MaxParallelStreams, fmt.Sprintf("FAF_DL_STREAMS=%d is out of range (1-%d); clamping to %d", parsed, MaxParallelStreams, MaxParallelStreams)
+		}
+		return parsed, ""
 	}
-	if n <= 0 {
-		n = DefaultParallelStreams
-	}
-	return min(max(n, 1), MaxParallelStreams)
+	return DefaultParallelStreams, ""
 }
 
 // FetchConfig configures a single FetchFile call shared by faf CLI, faf-tui, and faf-webui.
@@ -142,13 +162,20 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 	hash := sha256.New()
 	needHash := f.SHA256 != ""
 	var progressMu sync.Mutex
+	setPhase := func(phase string) {
+		if cfg.OnPhase != nil {
+			progressMu.Lock()
+			cfg.OnPhase(phase)
+			progressMu.Unlock()
+		}
+	}
 	progress := func(n int64) error {
 		progressMu.Lock()
 		timer.Reset(idle)
-		progressMu.Unlock()
 		if cfg.OnBytes != nil {
 			cfg.OnBytes(n)
 		}
+		progressMu.Unlock()
 		return ctx.Err()
 	}
 	copyBytes := func(dst io.Writer, src io.Reader, length int64) error {
@@ -178,16 +205,12 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 
 	var verifiedHash bool
 	if useParallel {
-		if cfg.OnPhase != nil {
-			cfg.OnPhase("downloading")
-		}
+		setPhase("downloading")
 		perr := fetchParallel(ctx, dir, file, stateName, downloadURL, f, streams, chunkSize, info.Size(), cfg, progress)
 		if perr == nil {
 			_ = dir.Remove(stateName)
 			if needHash {
-				if cfg.OnPhase != nil {
-					cfg.OnPhase("checking")
-				}
+				setPhase("checking")
 				if _, err := file.Seek(0, io.SeekStart); err != nil {
 					return FetchResult{}, err
 				}
@@ -213,8 +236,19 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 				verifiedHash = true
 			}
 		} else if errors.Is(perr, errNoRangeSupport) {
-			// Server rejected or ignored Range; fall back cleanly to single-stream.
+			// Server rejected or ignored Range; reset the sparse partial file and fall back cleanly to single-stream.
 			_ = dir.Remove(stateName)
+			if err := file.Truncate(0); err != nil {
+				return FetchResult{}, err
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				return FetchResult{}, err
+			}
+			st, err := file.Stat()
+			if err != nil {
+				return FetchResult{}, err
+			}
+			info = st
 			useParallel = false
 		} else {
 			return FetchResult{}, perr
@@ -223,6 +257,27 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 
 	if !useParallel {
 		offset := info.Size()
+		if !existing {
+			if raw, serr := dir.ReadFile(stateName); serr == nil {
+				var saved partState
+				contig := int64(0)
+				if json.Unmarshal(raw, &saved) == nil && saved.Size == f.Size && saved.ChunkSize > 0 && saved.Start >= 0 && saved.Start <= f.Size {
+					doneSet := make(map[int]bool, len(saved.Done))
+					for _, idx := range saved.Done {
+						doneSet[idx] = true
+					}
+					contig = saved.Start
+					for i := 0; doneSet[i] && contig < f.Size; i++ {
+						contig = min(f.Size, contig+saved.ChunkSize)
+					}
+				}
+				if err := file.Truncate(contig); err != nil {
+					return FetchResult{}, err
+				}
+				_ = dir.Remove(stateName)
+				offset = contig
+			}
+		}
 		if !existing && f.Size > 0 && offset > f.Size {
 			if err := file.Truncate(0); err != nil {
 				return FetchResult{}, err
@@ -244,9 +299,7 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 			}
 		}
 		if !existing && (f.Size == 0 || offset < f.Size) {
-			if cfg.OnPhase != nil {
-				cfg.OnPhase("downloading")
-			}
+			setPhase("downloading")
 			resp, err := doFetchRequest(ctx, downloadURL, offset, f, cfg)
 			if err != nil {
 				return FetchResult{}, err
@@ -362,12 +415,22 @@ func fetchParallel(
 			for _, idx := range saved.Done {
 				doneSet[idx] = true
 			}
+		} else {
+			// Stale or corrupt parallel state; drop sparse partial contents safely.
+			if err := file.Truncate(0); err != nil {
+				return err
+			}
+			st.Start = 0
 		}
 	}
 	if st.Start > f.Size {
 		st.Start = 0
 		doneSet = make(map[int]bool)
 		st.Done = nil
+	}
+	// Persist initial state before any worker WriteAt can extend the file with sparse zero holes.
+	if err := savePartState(dir, stateName, st); err != nil {
+		return err
 	}
 	rem := f.Size - st.Start
 	if rem <= 0 {
@@ -390,8 +453,13 @@ func fetchParallel(
 			pending = append(pending, i)
 		}
 	}
+	var reported atomic.Int64
+	parProgress := func(n int64) error {
+		reported.Add(n)
+		return progress(n)
+	}
 	if already > 0 {
-		if err := progress(already); err != nil {
+		if err := parProgress(already); err != nil {
 			return err
 		}
 	}
@@ -399,7 +467,7 @@ func fetchParallel(
 		return nil
 	}
 
-	client := http.Client{}
+	client := *defaultHFClient(0)
 	if cfg.Client != nil {
 		client = *cfg.Client
 	}
@@ -436,7 +504,7 @@ func fetchParallel(
 					return
 				}
 				cs, ce := chunkBounds(idx)
-				if err := fetchChunk(ctx, &client, file, downloadURL, f, cs, ce, cfg, buf, progress); err != nil {
+				if err := fetchChunk(ctx, &client, file, downloadURL, f, cs, ce, cfg, buf, parProgress); err != nil {
 					setErr(err)
 					return
 				}
@@ -452,6 +520,11 @@ func fetchParallel(
 		}()
 	}
 	wg.Wait()
+	if errors.Is(firstErr, errNoRangeSupport) {
+		if r := reported.Load(); r > 0 {
+			_ = progress(-r)
+		}
+	}
 	return firstErr
 }
 
@@ -495,7 +568,7 @@ func fetchChunk(
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", pos, end))
-		if tok := strings.TrimSpace(cfg.Bearer); tok != "" {
+		if tok := strings.TrimSpace(cfg.Bearer); tok != "" && isHFHost(downloadURL) {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 		resp, err := client.Do(req)
@@ -563,10 +636,10 @@ func doFetchRequest(ctx context.Context, downloadURL string, offset int64, f *Fi
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
-	if tok := strings.TrimSpace(cfg.Bearer); tok != "" {
+	if tok := strings.TrimSpace(cfg.Bearer); tok != "" && isHFHost(downloadURL) {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	client := http.Client{}
+	client := *defaultHFClient(0)
 	if cfg.Client != nil {
 		client = *cfg.Client
 	}

@@ -60,7 +60,8 @@ type Summary struct {
 }
 
 func ValidName(name string) bool {
-	return NameRE.MatchString(name) && strings.HasSuffix(name, ".conf") && !strings.HasPrefix(name, ".")
+	stem, ok := strings.CutSuffix(name, ".conf")
+	return ok && NameRE.MatchString(stem) && !strings.HasPrefix(name, ".")
 }
 
 func AtomicWrite(path string, data []byte, mode fs.FileMode) error {
@@ -145,6 +146,20 @@ func Names(dir string) []string {
 }
 
 func Active(dir string) string {
+	// Prefer .active (authoritative in faf-webui) so saving edits to the active
+	// profile without restarting never detaches active tracking or lets an
+	// identical sibling profile hijack it.
+	if raw, err := os.ReadFile(filepath.Join(dir, ".active")); err == nil {
+		name := strings.TrimSpace(string(raw))
+		if name != "" && !strings.HasSuffix(name, ".conf") {
+			name += ".conf"
+		}
+		if ValidName(name) {
+			if info, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil && info.Mode().IsRegular() {
+				return name
+			}
+		}
+	}
 	activeData, err := os.ReadFile(filepath.Join(dir, ActiveFile))
 	if err != nil {
 		return ""
@@ -205,9 +220,23 @@ func ListE(dir string) ([]Summary, error) {
 		w := kv["weights"]
 		wOK := false
 		if w != "" {
-			if st, err := os.Stat(w); err == nil && st.Mode().IsRegular() {
+			wCheck := w
+			if strings.HasPrefix(wCheck, "~/") {
+				if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+					wCheck = filepath.Join(home, wCheck[2:])
+				}
+			}
+			if st, err := os.Stat(wCheck); err == nil && st.Mode().IsRegular() {
 				wOK = true
 			}
+		}
+		slots := kv["total-slots"]
+		if slots == "" {
+			slots = kv["slots"]
+		}
+		capacity := kv["slot-capacity"]
+		if capacity == "" {
+			capacity = kv["capacity"]
 		}
 		out = append(out, Summary{
 			Name:      name,
@@ -215,8 +244,8 @@ func ListE(dir string) ([]Summary, error) {
 			ModelID:   kv["model-id"],
 			Weights:   w,
 			WeightsOK: wOK,
-			Slots:     kv["slots"],
-			Capacity:  kv["capacity"],
+			Slots:     slots,
+			Capacity:  capacity,
 			Host:      kv["host"],
 			Port:      port,
 			Path:      p,
@@ -341,7 +370,7 @@ func CreateForModel(dir, seedDir, name, modelID, weightsPath, ngramPath, tokPath
 		if data, err := os.ReadFile(filepath.Join(seedDir, "faf-server.conf")); err == nil {
 			base = string(data)
 		} else {
-			base = "host = 0.0.0.0\nport = 5300\nslots = 4\n"
+			base = "host = 0.0.0.0\nport = 5300\ntotal-slots = 4\n"
 		}
 	}
 	if modelID != "" {

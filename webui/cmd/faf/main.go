@@ -14,10 +14,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"faf/webui/internal/diag"
+	"faf/webui/internal/loras"
 	"faf/webui/internal/metrics"
 	"faf/webui/internal/models"
 	"faf/webui/internal/profiles"
@@ -59,7 +61,7 @@ func defaultOpts() globalOpts {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage: faf [global flags] [command] [args]
 
-Run ` + "`faf`" + ` with no arguments in a terminal to launch the interactive TUI.
+Run `+"`faf`"+` with no arguments in a terminal to launch the interactive TUI.
 
 Commands:
   status                        Show supervisor state, active profile, and live metrics
@@ -68,20 +70,28 @@ Commands:
   restart                       Restart faf-server via faf-supervisor
   logs [--tail N] [-f]          Print or follow engine logs from faf-supervisor
   profiles list                 List .conf profiles
-  profiles show <name>          Print profile contents
-  profiles new <name>           Create profile (--template FILE | --from NAME | --weights PATH)
-  profiles edit <name>          Edit profile in $EDITOR and validate with cfgcheck
+  profiles show <name>          Print profile contents (supports --json)
+  profiles new <name>           Create profile (--template FILE | --from NAME | --weights PATH [--model-id ID] [--activate])
+  profiles edit <name>          Edit profile in $VISUAL/$EDITOR (flags allowed) and validate
   profiles rm <name>            Delete a non-active profile
   profiles templates            List template configs in /etc/faf
   profiles use <name>           Validate, activate, and restart if running (--no-restart|--restart)
   profiles check [name]         Validate profile with cfgcheck (defaults to active)
   models list                   List catalog and local models with linked profiles
-  models remote                 List all models in the default HF collection (--collection|--author)
-  models pull <id|owner/repo>   Download/resume model bundle (auto-retry, never overwrites)
-  models verify <id|owner/repo> Verify local files read-only against Hugging Face hashes
-  models rm <id|dir> [--yes]    Delete local model directory (weights & .part files)
-  autostart [status|on|off]     Read or toggle autostart_on_boot in state.json
-  diag [--out FILE]             Export sanitized diagnostic report (.md or .tar.gz)
+  models remote                 List models in HF collection (--collection SLUG | --author USER)
+  models pull <ref>             Download/resume model bundle (id, owner/repo, or https://huggingface.co/ URL)
+                                Flags: --weights FILE, --models-dir DIR | --dir DIR, --streams N (1-16), --no-retry
+  models verify <ref>           Verify local files read-only against Hugging Face hashes
+                                (id, owner/repo, or https://huggingface.co/ URL; --weights, --models-dir | --dir)
+  models rm <id|dir> [-y|--yes] Delete local model directory (weights & .part files)
+  loras list                    List installed PEFT LoRA adapters (supports --json)
+  loras search [flags]          Search HF for PEFT LoRAs (--base, --q, --derivatives, --sort, --limit, --arch)
+  loras inspect <repo-or-url>   Check PEFT adapter_config.json compatibility (--revision, --subfolder)
+  loras pull <repo-or-url>      Download PEFT LoRA into <models-dir>/loras/ (--revision, --subfolder)
+  loras rm <dir>                Delete a managed LoRA directory
+  autostart [status|on|off]     Read or toggle autostart_on_boot in state.json (also accepts enable/disable/1/0/true/false)
+  diag [--out FILE]             Export sanitized diagnostic report (.md or .tar.gz; alias: doctor)
+                                Flags: --out FILE, --redact-home, --tail N (1-3000)
   tui                           Launch interactive terminal UI (default when no args in a TTY)
   version                       Print version
 
@@ -91,9 +101,118 @@ Global flags (also via env: FAF_SOCKET, FAF_PROFILES_DIR, FAF_MODELS_DIR, FAF_CH
   --models-dir PATH   Default model bundle root (default /models)
   --checker PATH      Path to cfgcheck binary (default /usr/libexec/faf/cfgcheck)
   --engine-url URL    Override engine HTTP base URL for /health and /metrics
-  --json              Emit machine-readable JSON on stdout
+  --json              Emit machine-readable JSON on stdout (and JSON errors on stderr)
   -h, --help          Show this help
 `)
+}
+
+func profilesUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage: faf profiles <subcommand> [args]
+
+Subcommands:
+  list                          List .conf profiles
+  templates                     List template configs in /etc/faf
+  show <name>                   Print profile contents (supports --json)
+  new <name> [flags]            Create profile (--template FILE | --from NAME | --weights PATH [--model-id ID] [--activate])
+  edit <name>                   Edit profile in $VISUAL/$EDITOR and validate with cfgcheck
+  rm <name>                     Delete a non-active profile
+  use <name> [flags]            Validate, activate, and restart if running (--no-restart | --restart)
+  check [name]                  Validate profile with cfgcheck (defaults to active)
+
+Missing .conf extensions are resolved automatically when <name>.conf exists.
+`)
+}
+
+func modelsUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage: faf models <subcommand> [args]
+
+Subcommands:
+  list                          List catalog and local models with linked profiles
+  remote [flags]                List HF collection repos (--collection SLUG | --author USER)
+  pull <ref> [flags]            Download/resume model bundle
+                                <ref>: catalog id, owner/repo, or https://huggingface.co/... URL
+                                Flags: --weights FILE, --models-dir DIR | --dir DIR, --streams N (1-16), --no-retry
+  verify <ref> [flags]          Verify local files read-only against Hugging Face hashes
+                                Flags: --weights FILE, --models-dir DIR | --dir DIR
+  rm <id|dir> [-y|--yes]        Delete local model directory (weights & .part files; --models-dir DIR)
+`)
+}
+
+func emitError(o globalOpts, prefix string, err error) {
+	if o.asJSON {
+		enc := json.NewEncoder(o.errOut)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	fmt.Fprintf(o.errOut, "%s: %v\n", prefix, err)
+}
+
+func emitErrorMsg(o globalOpts, prefix, msg string) {
+	emitError(o, prefix, errors.New(msg))
+}
+
+func newSubFlagSet(o *globalOpts, name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	fs.BoolVar(&o.asJSON, "json", o.asJSON, "emit machine-readable JSON on stdout")
+	return fs
+}
+
+func preScanJSON(fs *flag.FlagSet, args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--json" || a == "-json" || a == "--json=true" || a == "-json=true" {
+			return true
+		}
+		if strings.HasPrefix(a, "-") && a != "-" && !strings.Contains(a, "=") {
+			name := strings.TrimLeft(a, "-")
+			if name == "h" || name == "help" {
+				continue
+			}
+			if f := fs.Lookup(name); f != nil {
+				if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+					i++
+				}
+			}
+		}
+	}
+	return false
+}
+
+func parseSubFlags(fs *flag.FlagSet, o *globalOpts, args []string, helpFn func(io.Writer)) (bool, int) {
+	if preScanJSON(fs, args) {
+		o.asJSON = true
+	}
+	reordered := reorderFlagsFor(fs, args)
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			helpFn(o.out)
+			return false, 0
+		}
+		emitError(*o, "faf "+fs.Name(), err)
+		return false, 2
+	}
+	return true, 0
+}
+
+func resolveProfileName(dir, raw string) string {
+	if raw == "" || profiles.ValidName(raw) {
+		return raw
+	}
+	if !strings.HasSuffix(raw, ".conf") {
+		cand := raw + ".conf"
+		if profiles.ValidName(cand) {
+			if _, err := os.Stat(filepath.Join(dir, cand)); err == nil {
+				return cand
+			}
+		}
+	}
+	return raw
 }
 
 func main() {
@@ -114,8 +233,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	opts.out, opts.errOut = stdout, stderr
 
 	fs := flag.NewFlagSet("faf", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { usage(stderr) }
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	fs.StringVar(&opts.socket, "socket", opts.socket, "supervisor UNIX socket")
 	fs.StringVar(&opts.profiles, "profiles", opts.profiles, "profiles directory")
 	fs.StringVar(&opts.modelsDir, "models-dir", opts.modelsDir, "model bundle root")
@@ -124,14 +243,30 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&opts.asJSON, "json", false, "machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			usage(stdout)
 			return 0
+		}
+		if opts.asJSON {
+			emitError(opts, "faf", err)
+		} else {
+			fmt.Fprintf(stderr, "faf: %v\n", err)
+			usage(stderr)
 		}
 		return 2
 	}
+	if opts.modelsDir != "" {
+		if abs, aerr := filepath.Abs(opts.modelsDir); aerr == nil {
+			opts.modelsDir = abs
+		}
+	}
 	rest := fs.Args()
 	if len(rest) == 0 {
-		if !opts.asJSON && isTTY(os.Stdin) {
+		if !opts.asJSON && isTTY(os.Stdin) && isTTY(os.Stdout) {
 			return runTUI(ctx, opts)
+		}
+		if opts.asJSON {
+			emitErrorMsg(opts, "faf", "missing command (try: faf help)")
+			return 2
 		}
 		usage(stderr)
 		return 2
@@ -142,33 +277,47 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		usage(stdout)
 		return 0
 	case "version":
+		vfs := newSubFlagSet(&opts, "version")
+		if ok, code := parseSubFlags(vfs, &opts, sub, func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf version [--json]")
+		}); !ok {
+			return code
+		}
 		if opts.asJSON {
 			return writeJSON(stdout, map[string]string{"version": buildVersion})
 		}
 		fmt.Fprintln(stdout, buildVersion)
 		return 0
 	case "status":
-		return cmdStatus(ctx, opts)
+		return cmdStatus(ctx, opts, sub)
 	case "start":
-		return cmdLifecycle(ctx, opts, "start")
+		return cmdLifecycle(ctx, opts, "start", sub)
 	case "stop":
-		return cmdLifecycle(ctx, opts, "stop")
+		return cmdLifecycle(ctx, opts, "stop", sub)
 	case "restart":
-		return cmdLifecycle(ctx, opts, "restart")
+		return cmdLifecycle(ctx, opts, "restart", sub)
 	case "logs":
 		return cmdLogs(ctx, opts, sub)
 	case "profiles":
 		return cmdProfiles(ctx, opts, sub)
 	case "models":
 		return cmdModels(ctx, opts, sub)
+	case "loras":
+		return cmdLoras(ctx, opts, sub)
 	case "autostart":
 		return cmdAutostart(opts, sub)
-	case "diag":
+	case "diag", "doctor":
 		return cmdDiag(ctx, opts, sub)
 	case "tui":
+		tfs := newSubFlagSet(&opts, "tui")
+		if ok, code := parseSubFlags(tfs, &opts, sub, func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf tui")
+		}); !ok {
+			return code
+		}
 		return runTUI(ctx, opts)
 	default:
-		fmt.Fprintf(stderr, "faf: unknown command %q (try: faf help)\n", cmd)
+		emitErrorMsg(opts, "faf", fmt.Sprintf("unknown command %q (try: faf help)", cmd))
 		return 2
 	}
 }
@@ -180,7 +329,13 @@ func (o globalOpts) resolvedEngineURL() string {
 	return profiles.EngineURL(o.profiles)
 }
 
-func cmdStatus(ctx context.Context, o globalOpts) int {
+func cmdStatus(ctx context.Context, o globalOpts, args []string) int {
+	fs := newSubFlagSet(&o, "status")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf status [--json]")
+	}); !ok {
+		return code
+	}
 	sup := supclient.New(o.socket)
 	st, supErr := sup.Status(ctx)
 	active := profiles.Active(o.profiles)
@@ -262,7 +417,13 @@ func cmdStatus(ctx context.Context, o globalOpts) int {
 	return 0
 }
 
-func cmdLifecycle(ctx context.Context, o globalOpts, action string) int {
+func cmdLifecycle(ctx context.Context, o globalOpts, action string, args []string) int {
+	fs := newSubFlagSet(&o, action)
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintf(w, "usage: faf %s [--json]\n", action)
+	}); !ok {
+		return code
+	}
 	sup := supclient.New(o.socket)
 	var (
 		changed = true
@@ -270,15 +431,21 @@ func cmdLifecycle(ctx context.Context, o globalOpts, action string) int {
 	)
 	switch action {
 	case "start":
-		changed, err = sup.Start(ctx)
+		if err = syncActiveConfForLifecycle(ctx, sup, o.profiles, o.checker, action); err == nil {
+			changed, err = sup.Start(ctx)
+		}
 	case "stop":
 		changed, err = sup.Stop(ctx)
 	case "restart":
-		err = sup.Restart(ctx)
+		if err = syncActiveConfForLifecycle(ctx, sup, o.profiles, o.checker, action); err == nil {
+			err = sup.Restart(ctx)
+		}
 	}
 	if err != nil {
 		if o.asJSON {
-			writeJSON(o.out, map[string]any{"ok": false, "action": action, "error": err.Error()})
+			enc := json.NewEncoder(o.errOut)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(map[string]any{"ok": false, "action": action, "error": err.Error()})
 		} else {
 			fmt.Fprintf(o.errOut, "faf %s: %v\n", action, err)
 		}
@@ -296,30 +463,54 @@ func cmdLifecycle(ctx context.Context, o globalOpts, action string) int {
 }
 
 func cmdLogs(ctx context.Context, o globalOpts, args []string) int {
-	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-	fs.SetOutput(o.errOut)
+	fs := newSubFlagSet(&o, "logs")
 	tail := fs.Int("tail", 100, "number of lines")
 	follow := fs.Bool("f", false, "follow log output")
 	fs.BoolVar(follow, "follow", false, "follow log output")
-	if err := fs.Parse(reorderFlags(args, "f", "follow")); err != nil {
-		return 2
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf logs [--tail N] [-f|--follow] [--json]")
+	}); !ok {
+		return code
 	}
 	sup := supclient.New(o.socket)
-	lines, err := sup.Logs(ctx, *tail)
-	if err != nil {
-		fmt.Fprintf(o.errOut, "faf logs: %v\n", err)
-		return 1
-	}
-	if o.asJSON && !*follow {
-		return writeJSON(o.out, map[string]any{"lines": lines})
-	}
-	for _, l := range lines {
-		fmt.Fprintln(o.out, l)
-	}
 	if !*follow {
+		lines, err := sup.Logs(ctx, *tail)
+		if err != nil {
+			emitError(o, "faf logs", err)
+			return 1
+		}
+		if o.asJSON {
+			return writeJSON(o.out, map[string]any{"lines": lines})
+		}
+		for _, l := range lines {
+			fmt.Fprintln(o.out, l)
+		}
 		return 0
 	}
-	last := append([]string(nil), lines...)
+	fetchTail := max(*tail, 200)
+	cur, err := sup.Logs(ctx, fetchTail)
+	if err != nil {
+		emitError(o, "faf logs", err)
+		return 1
+	}
+	emitLine := func(l string) {
+		fmt.Fprintln(o.out, l)
+	}
+	if o.asJSON {
+		enc := json.NewEncoder(o.out)
+		emitLine = func(l string) {
+			_ = enc.Encode(map[string]string{"line": l})
+		}
+	}
+	printLines := cur
+	if *tail > 0 {
+		n := min(len(cur), *tail)
+		printLines = cur[len(cur)-n:]
+	}
+	for _, l := range printLines {
+		emitLine(l)
+	}
+	last := cur
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -327,13 +518,13 @@ func cmdLogs(ctx context.Context, o globalOpts, args []string) int {
 		case <-ctx.Done():
 			return 0
 		case <-ticker.C:
-			cur, err := sup.Logs(ctx, max(*tail, 200))
+			cur, err := sup.Logs(ctx, fetchTail)
 			if err != nil {
 				continue
 			}
 			newLines := diffTail(last, cur)
 			for _, l := range newLines {
-				fmt.Fprintln(o.out, l)
+				emitLine(l)
 			}
 			last = cur
 		}
@@ -360,18 +551,47 @@ func diffTail(prev, cur []string) []string {
 	return cur
 }
 
+func stripLeadingFlags(o *globalOpts, args []string) (rest []string, showHelp bool) {
+	for len(args) > 0 {
+		switch args[0] {
+		case "-h", "--help", "help":
+			return nil, true
+		case "--json", "-json", "--json=true", "-json=true":
+			o.asJSON = true
+			args = args[1:]
+		case "--json=false", "-json=false":
+			o.asJSON = false
+			args = args[1:]
+		default:
+			return args, false
+		}
+	}
+	return args, false
+}
+
 func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
+	args, showHelp := stripLeadingFlags(&o, args)
+	if showHelp {
+		profilesUsage(o.out)
+		return 0
+	}
 	if len(args) == 0 {
 		args = []string{"list"}
 	}
 	switch args[0] {
 	case "list", "ls":
+		fs := newSubFlagSet(&o, "profiles list")
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf profiles list [--json]")
+		}); !ok {
+			return code
+		}
 		list, err := profiles.ListE(o.profiles)
 		if err != nil {
 			if errors.Is(err, os.ErrPermission) {
-				fmt.Fprintf(o.errOut, "faf profiles list: permission denied on %s — run: sudo usermod -aG faf $USER && newgrp faf\n", o.profiles)
+				emitErrorMsg(o, "faf profiles list", fmt.Sprintf("permission denied on %s — run: sudo usermod -aG faf $USER && newgrp faf", o.profiles))
 			} else {
-				fmt.Fprintf(o.errOut, "faf profiles list: %v\n", err)
+				emitError(o, "faf profiles list", err)
 			}
 			return 1
 		}
@@ -384,7 +604,7 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		}
 		for _, p := range list {
 			if p.Unreadable {
-				fmt.Fprintf(o.out, "! %-42s unreadable (run: sudo chmod 660 %s/*.conf %s/.active)\n", p.Name, o.profiles, o.profiles)
+				fmt.Fprintf(o.out, "! %-42s unreadable (run: sudo chmod 660 %s/*.conf %s/.active %s/.active.conf)\n", p.Name, o.profiles, o.profiles, o.profiles)
 				continue
 			}
 			mark := " "
@@ -402,8 +622,17 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		}
 		return 0
 	case "templates":
+		fs := newSubFlagSet(&o, "profiles templates")
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf profiles templates [--json]")
+		}); !ok {
+			return code
+		}
 		tmpls := profiles.Templates(profiles.SeedDir())
 		if o.asJSON {
+			if tmpls == nil {
+				tmpls = []string{}
+			}
 			return writeJSON(o.out, tmpls)
 		}
 		for _, t := range tmpls {
@@ -411,18 +640,19 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		}
 		return 0
 	case "new", "create":
-		fs := flag.NewFlagSet("profiles new", flag.ContinueOnError)
-		fs.SetOutput(o.errOut)
+		fs := newSubFlagSet(&o, "profiles new")
 		tmpl := fs.String("template", "", "template file in /etc/faf")
 		from := fs.String("from", "", "copy existing profile name")
 		weights := fs.String("weights", "", "path to .faf weights file")
 		modelID := fs.String("model-id", "", "model-id override")
 		activate := fs.Bool("activate", false, "activate after creating")
-		if err := fs.Parse(reorderFlags(args[1:], "activate")); err != nil {
-			return 2
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf profiles new <name> [--template FILE | --from NAME | --weights PATH [--model-id ID]] [--activate] [--json]")
+		}); !ok {
+			return code
 		}
 		if fs.NArg() != 1 {
-			fmt.Fprintln(o.errOut, "usage: faf profiles new <name> [--template FILE | --from NAME | --weights PATH [--model-id ID]] [--activate]")
+			emitErrorMsg(o, "faf profiles new", "usage: faf profiles new <name> [--template FILE | --from NAME | --weights PATH [--model-id ID]] [--activate]")
 			return 2
 		}
 		rawName := fs.Arg(0)
@@ -433,7 +663,7 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		switch {
 		case *from != "":
 			var data []byte
-			data, err = profiles.Read(o.profiles, *from)
+			data, err = profiles.Read(o.profiles, resolveProfileName(o.profiles, *from))
 			if err == nil {
 				created, err = profiles.NormalizeName(rawName)
 			}
@@ -443,24 +673,31 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		case *tmpl != "":
 			created, err = profiles.CreateFromTemplate(o.profiles, profiles.SeedDir(), rawName, *tmpl)
 		case *weights != "":
-			absW, _ := filepath.Abs(*weights)
-			dir := filepath.Dir(absW)
-			_, _, _, ng, tok := models.InspectLocalDir(dir)
-			mid := *modelID
-			if mid == "" {
-				mid = strings.TrimSuffix(filepath.Base(dir), "-faf")
+			var absW string
+			absW, err = filepath.Abs(*weights)
+			if err == nil {
+				if _, serr := os.Stat(absW); serr != nil {
+					emitError(o, "faf profiles new", fmt.Errorf("weights file not found: %w", serr))
+					return 1
+				}
+				dir := filepath.Dir(absW)
+				_, _, _, ng, tok := models.InspectLocalDir(dir)
+				mid := *modelID
+				if mid == "" {
+					mid = strings.TrimSuffix(filepath.Base(dir), "-faf")
+				}
+				created, err = profiles.CreateForModel(o.profiles, profiles.SeedDir(), rawName, mid, absW, ng, tok)
 			}
-			created, err = profiles.CreateForModel(o.profiles, profiles.SeedDir(), rawName, mid, absW, ng, tok)
 		default:
 			created, err = profiles.CreateFromTemplate(o.profiles, profiles.SeedDir(), rawName, "faf-server.conf")
 		}
 		if err != nil {
-			fmt.Fprintf(o.errOut, "faf profiles new: %v\n", err)
+			emitError(o, "faf profiles new", err)
 			return 1
 		}
 		if *activate {
 			if err := profiles.Activate(o.profiles, created); err != nil {
-				fmt.Fprintf(o.errOut, "faf profiles new: created %s, failed to activate: %v\n", created, err)
+				emitError(o, "faf profiles new", fmt.Errorf("created %s, failed to activate: %w", created, err))
 				return 1
 			}
 		}
@@ -470,25 +707,39 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		fmt.Fprintf(o.out, "created %s\n", created)
 		return 0
 	case "edit":
-		if len(args) < 2 {
-			fmt.Fprintln(o.errOut, "usage: faf profiles edit <name>")
+		fs := newSubFlagSet(&o, "profiles edit")
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf profiles edit <name>")
+		}); !ok {
+			return code
+		}
+		if o.asJSON {
+			emitErrorMsg(o, "faf profiles edit", "interactive editor is not supported with --json")
 			return 2
 		}
-		name := args[1]
+		if fs.NArg() != 1 {
+			emitErrorMsg(o, "faf profiles edit", "usage: faf profiles edit <name>")
+			return 2
+		}
+		name := resolveProfileName(o.profiles, fs.Arg(0))
 		if !profiles.ValidName(name) {
-			fmt.Fprintf(o.errOut, "faf profiles edit: invalid profile name %q\n", name)
+			emitErrorMsg(o, "faf profiles edit", fmt.Sprintf("invalid profile name %q", fs.Arg(0)))
 			return 2
 		}
 		editor := resolveEditor()
 		if editor == "" {
-			fmt.Fprintln(o.errOut, "faf profiles edit: no editor found (install nano or set $EDITOR)")
+			emitErrorMsg(o, "faf profiles edit", "no editor found (install nano or set $EDITOR)")
 			return 1
 		}
 		confPath := filepath.Join(o.profiles, name)
-		cmd := exec.Command(editor, confPath)
+		cmd, err := editorCommand(editor, confPath)
+		if err != nil {
+			emitError(o, "faf profiles edit", err)
+			return 1
+		}
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		if err := cmd.Run(); err != nil {
-			fmt.Fprintf(o.errOut, "faf profiles edit: %v\n", err)
+			emitError(o, "faf profiles edit", err)
 			return 1
 		}
 		if _, err := os.Stat(o.checker); err == nil {
@@ -500,51 +751,99 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		}
 		return 0
 	case "rm", "delete":
-		if len(args) < 2 {
-			fmt.Fprintln(o.errOut, "usage: faf profiles rm <name>")
+		fs := newSubFlagSet(&o, "profiles rm")
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf profiles rm <name> [--json]")
+		}); !ok {
+			return code
+		}
+		if fs.NArg() != 1 {
+			emitErrorMsg(o, "faf profiles rm", "usage: faf profiles rm <name>")
 			return 2
 		}
-		if err := profiles.Delete(o.profiles, args[1]); err != nil {
-			fmt.Fprintf(o.errOut, "faf profiles rm: %v\n", err)
+		name := resolveProfileName(o.profiles, fs.Arg(0))
+		if err := profiles.Delete(o.profiles, name); err != nil {
+			emitError(o, "faf profiles rm", err)
 			return 1
 		}
 		if o.asJSON {
-			return writeJSON(o.out, map[string]any{"ok": true, "deleted": args[1]})
+			return writeJSON(o.out, map[string]any{"ok": true, "deleted": name})
 		}
-		fmt.Fprintf(o.out, "deleted %s\n", args[1])
+		fmt.Fprintf(o.out, "deleted %s\n", name)
 		return 0
 	case "show", "cat":
-		if len(args) < 2 {
-			fmt.Fprintln(o.errOut, "usage: faf profiles show <name>")
+		fs := newSubFlagSet(&o, "profiles show")
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf profiles show <name> [--json]")
+		}); !ok {
+			return code
+		}
+		if fs.NArg() != 1 {
+			emitErrorMsg(o, "faf profiles show", "usage: faf profiles show <name>")
 			return 2
 		}
-		data, err := profiles.Read(o.profiles, args[1])
+		name := resolveProfileName(o.profiles, fs.Arg(0))
+		data, err := profiles.Read(o.profiles, name)
 		if err != nil {
-			fmt.Fprintf(o.errOut, "faf profiles show: %v\n", err)
+			emitError(o, "faf profiles show", err)
 			return 1
+		}
+		if o.asJSON {
+			return writeJSON(o.out, map[string]any{
+				"profile": name,
+				"path":    filepath.Join(o.profiles, name),
+				"content": string(data),
+			})
 		}
 		_, _ = o.out.Write(data)
 		return 0
 	case "check", "validate":
+		fs := newSubFlagSet(&o, "profiles check")
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf profiles check [name] [--json]")
+		}); !ok {
+			return code
+		}
+		if fs.NArg() > 1 {
+			emitErrorMsg(o, "faf profiles check", "usage: faf profiles check [name]")
+			return 2
+		}
 		name := ""
-		if len(args) >= 2 {
-			name = args[1]
+		if fs.NArg() == 1 {
+			name = resolveProfileName(o.profiles, fs.Arg(0))
 		} else {
 			name = profiles.Active(o.profiles)
 		}
 		if name == "" {
-			fmt.Fprintln(o.errOut, "faf profiles check: no active profile; specify a name")
+			emitErrorMsg(o, "faf profiles check", "no active profile; specify a name")
+			return 2
+		}
+		if !profiles.ValidName(name) {
+			emitErrorMsg(o, "faf profiles check", fmt.Sprintf("invalid profile name %q", name))
 			return 2
 		}
 		confPath := filepath.Join(o.profiles, name)
-		if !profiles.ValidName(name) {
-			fmt.Fprintf(o.errOut, "faf profiles check: invalid profile name %q\n", name)
-			return 2
+		if _, err := os.Stat(confPath); err != nil {
+			emitError(o, "faf profiles check", err)
+			return 1
+		}
+		if _, err := os.Stat(o.checker); err != nil {
+			msg := fmt.Sprintf("checker unavailable (%s)", o.checker)
+			if o.asJSON {
+				enc := json.NewEncoder(o.errOut)
+				enc.SetIndent("", "  ")
+				_ = enc.Encode(map[string]any{"ok": false, "profile": name, "status": "error", "error": msg})
+			} else {
+				fmt.Fprintf(o.errOut, "%s: ERROR: %s\n", name, msg)
+			}
+			return 1
 		}
 		err := profiles.Check(o.checker, confPath)
 		if o.asJSON {
 			if err != nil {
-				writeJSON(o.out, map[string]any{"ok": false, "profile": name, "error": err.Error()})
+				enc := json.NewEncoder(o.errOut)
+				enc.SetIndent("", "  ")
+				_ = enc.Encode(map[string]any{"ok": false, "profile": name, "status": "invalid", "error": err.Error()})
 				return 1
 			}
 			return writeJSON(o.out, map[string]any{"ok": true, "profile": name})
@@ -556,44 +855,53 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		fmt.Fprintf(o.out, "%s: OK\n", name)
 		return 0
 	case "use", "switch":
-		fs := flag.NewFlagSet("profiles use", flag.ContinueOnError)
-		fs.SetOutput(o.errOut)
+		fs := newSubFlagSet(&o, "profiles use")
 		noRestart := fs.Bool("no-restart", false, "do not restart running engine")
 		forceRestart := fs.Bool("restart", false, "restart even if currently stopped")
-		if err := fs.Parse(reorderFlags(args[1:], "no-restart", "restart")); err != nil {
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf profiles use <name> [--no-restart|--restart] [--json]")
+		}); !ok {
+			return code
+		}
+		if *noRestart && *forceRestart {
+			emitErrorMsg(o, "faf profiles use", "--no-restart and --restart are mutually exclusive")
 			return 2
 		}
 		if fs.NArg() != 1 {
-			fmt.Fprintln(o.errOut, "usage: faf profiles use <name> [--no-restart|--restart]")
+			emitErrorMsg(o, "faf profiles use", "usage: faf profiles use <name> [--no-restart|--restart]")
 			return 2
 		}
-		name := fs.Arg(0)
+		name := resolveProfileName(o.profiles, fs.Arg(0))
 		if !profiles.ValidName(name) {
-			fmt.Fprintf(o.errOut, "faf profiles use: invalid profile name %q\n", name)
+			emitErrorMsg(o, "faf profiles use", fmt.Sprintf("invalid profile name %q", fs.Arg(0)))
 			return 2
 		}
 		confPath := filepath.Join(o.profiles, name)
 		if _, err := os.Stat(confPath); err != nil {
-			fmt.Fprintf(o.errOut, "faf profiles use: %v\n", err)
+			emitError(o, "faf profiles use", err)
 			return 1
 		}
 		if _, err := os.Stat(o.checker); err == nil {
 			if err := profiles.Check(o.checker, confPath); err != nil {
-				fmt.Fprintf(o.errOut, "faf profiles use: validation failed: %v\n", err)
+				emitError(o, "faf profiles use", fmt.Errorf("validation failed: %w", err))
 				return 1
 			}
 		}
 		if err := profiles.Activate(o.profiles, name); err != nil {
-			fmt.Fprintf(o.errOut, "faf profiles use: %v\n", err)
+			emitError(o, "faf profiles use", err)
 			return 1
 		}
 		restarted := false
 		if !*noRestart {
 			sup := supclient.New(o.socket)
 			st, serr := sup.Status(ctx)
+			if *forceRestart && serr != nil {
+				emitError(o, "faf profiles use", fmt.Errorf("activated %s, but restart failed: %w", name, serr))
+				return 1
+			}
 			if serr == nil && (st.IsRunning() || *forceRestart) {
 				if err := sup.Restart(ctx); err != nil {
-					fmt.Fprintf(o.errOut, "faf profiles use: activated %s, but restart failed: %v\n", name, err)
+					emitError(o, "faf profiles use", fmt.Errorf("activated %s, but restart failed: %w", name, err))
 					return 1
 				}
 				restarted = true
@@ -609,23 +917,47 @@ func cmdProfiles(ctx context.Context, o globalOpts, args []string) int {
 		}
 		return 0
 	default:
-		fmt.Fprintf(o.errOut, "faf profiles: unknown subcommand %q\n", args[0])
+		emitErrorMsg(o, "faf profiles", fmt.Sprintf("unknown subcommand %q (try: faf profiles --help)", args[0]))
 		return 2
 	}
 }
 
 func cmdModels(ctx context.Context, o globalOpts, args []string) int {
+	args, showHelp := stripLeadingFlags(&o, args)
+	if showHelp {
+		modelsUsage(o.out)
+		return 0
+	}
 	if len(args) == 0 {
 		args = []string{"list"}
 	}
 	switch args[0] {
 	case "list", "ls":
-		local := models.ScanLocal(o.modelsDir)
+		fs := newSubFlagSet(&o, "models list")
+		if ok, code := parseSubFlags(fs, &o, args[1:], func(w io.Writer) {
+			fmt.Fprintln(w, "usage: faf models list [--json]")
+		}); !ok {
+			return code
+		}
+		local, err := models.ScanLocalE(o.modelsDir)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+				emitError(o, "faf models list", fmt.Errorf("permission denied reading %s: %w", o.modelsDir, err))
+				return 1
+			}
+			if !o.asJSON {
+				if errors.Is(err, os.ErrNotExist) {
+					fmt.Fprintf(o.errOut, "faf models list: warning: models directory %s does not exist\n", o.modelsDir)
+				} else {
+					fmt.Fprintf(o.errOut, "faf models list: warning: cannot read %s: %v\n", o.modelsDir, err)
+				}
+			}
+		}
 		profs := profiles.List(o.profiles)
 		linked := make(map[string][]string)
 		for _, p := range profs {
 			if p.Weights != "" {
-				d := filepath.Clean(filepath.Dir(p.Weights))
+				d := filepath.Clean(filepath.Dir(resolveWeightsPath(p.Weights, o.modelsDir)))
 				linked[d] = append(linked[d], p.Name)
 			}
 		}
@@ -668,18 +1000,19 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 	case "rm", "delete":
 		return cmdModelsRM(o, args[1:])
 	default:
-		fmt.Fprintf(o.errOut, "faf models: unknown subcommand %q\n", args[0])
+		emitErrorMsg(o, "faf models", fmt.Sprintf("unknown subcommand %q (try: faf models --help)", args[0]))
 		return 2
 	}
 }
 
 func cmdModelsRemote(ctx context.Context, o globalOpts, args []string) int {
-	fs := flag.NewFlagSet("models remote", flag.ContinueOnError)
-	fs.SetOutput(o.errOut)
+	fs := newSubFlagSet(&o, "models remote")
 	collection := fs.String("collection", models.DefaultCollection, "Hugging Face collection slug")
 	author := fs.String("author", "", "list *-faf repos by author/org instead of collection")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf models remote [--collection SLUG | --author USER] [--json]")
+	}); !ok {
+		return code
 	}
 	var (
 		repos []string
@@ -691,10 +1024,13 @@ func cmdModelsRemote(ctx context.Context, o globalOpts, args []string) int {
 		repos, err = models.ListCollectionRepos(ctx, nil, "", *collection)
 	}
 	if err != nil {
-		fmt.Fprintf(o.errOut, "faf models remote: %v\n", err)
+		emitError(o, "faf models remote", err)
 		return 1
 	}
 	if o.asJSON {
+		if repos == nil {
+			repos = []string{}
+		}
 		return writeJSON(o.out, repos)
 	}
 	for _, r := range repos {
@@ -704,16 +1040,17 @@ func cmdModelsRemote(ctx context.Context, o globalOpts, args []string) int {
 }
 
 func cmdModelsRM(o globalOpts, args []string) int {
-	fs := flag.NewFlagSet("models rm", flag.ContinueOnError)
-	fs.SetOutput(o.errOut)
+	fs := newSubFlagSet(&o, "models rm")
 	modelsDir := fs.String("models-dir", o.modelsDir, "bundle root directory")
 	yes := fs.Bool("yes", false, "skip confirmation prompt")
 	fs.BoolVar(yes, "y", false, "skip confirmation prompt")
-	if err := fs.Parse(reorderFlags(args, "yes", "y")); err != nil {
-		return 2
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf models rm <id|dir> [--models-dir DIR] [-y|--yes] [--json]")
+	}); !ok {
+		return code
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(o.errOut, "usage: faf models rm <id|dir> [--models-dir DIR] [-y|--yes]")
+		emitErrorMsg(o, "faf models rm", "usage: faf models rm <id|dir> [--models-dir DIR] [-y|--yes]")
 		return 2
 	}
 	ref := fs.Arg(0)
@@ -721,32 +1058,35 @@ func cmdModelsRM(o globalOpts, args []string) int {
 	if entry, ok, err := models.FindCatalog(ref); err == nil && ok {
 		dirName = entry.Dir
 	}
-	if dirName == "" || dirName == "." || dirName == ".." || strings.ContainsAny(dirName, `/\`) {
-		fmt.Fprintf(o.errOut, "faf models rm: invalid model directory %q\n", ref)
+	if !models.ValidDirName(dirName) {
+		emitErrorMsg(o, "faf models rm", fmt.Sprintf("invalid or reserved model directory %q", ref))
 		return 2
 	}
 	root := filepath.Clean(*modelsDir)
-	target := filepath.Clean(filepath.Join(root, dirName))
-	if target == root || !strings.HasPrefix(target, root+string(filepath.Separator)) {
-		fmt.Fprintf(o.errOut, "faf models rm: refusing to delete outside %s\n", root)
-		return 2
-	}
-	if _, err := os.Stat(target); err != nil {
-		fmt.Fprintf(o.errOut, "faf models rm: %v\n", err)
+	absRoot, rerr := filepath.Abs(root)
+	if rerr != nil {
+		emitError(o, "faf models rm", rerr)
 		return 1
 	}
-	for _, p := range profiles.List(o.profiles) {
-		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(p.Weights)) == target {
-			fmt.Fprintf(o.errOut, "faf models rm: %s is used by active profile %s\n", dirName, p.Name)
-			return 1
-		}
+	target := filepath.Clean(filepath.Join(absRoot, dirName))
+	if target == absRoot || !strings.HasPrefix(target, absRoot+string(filepath.Separator)) {
+		emitErrorMsg(o, "faf models rm", fmt.Sprintf("refusing to delete outside %s", root))
+		return 2
+	}
+	if _, err := os.Lstat(target); err != nil {
+		emitError(o, "faf models rm", err)
+		return 1
+	}
+	if err := checkModelDirDeleteSafe(o.profiles, absRoot, target); err != nil {
+		emitError(o, "faf models rm", err)
+		return 1
 	}
 	if !*yes {
-		fmt.Fprintf(o.errOut, "refusing to delete %s without -y/--yes\n", target)
+		emitErrorMsg(o, "faf models rm", fmt.Sprintf("refusing to delete %s without -y/--yes", target))
 		return 2
 	}
 	if err := os.RemoveAll(target); err != nil {
-		fmt.Fprintf(o.errOut, "faf models rm: %v\n", err)
+		emitError(o, "faf models rm", err)
 		return 1
 	}
 	if o.asJSON {
@@ -757,46 +1097,81 @@ func cmdModelsRM(o globalOpts, args []string) int {
 }
 
 func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
-	fs := flag.NewFlagSet("models pull", flag.ContinueOnError)
-	fs.SetOutput(o.errOut)
+	fs := newSubFlagSet(&o, "models pull")
 	modelsDir := fs.String("models-dir", o.modelsDir, "bundle root directory")
 	exactDir := fs.String("dir", "", "exact target directory (overrides --models-dir/<dir>)")
 	weights := fs.String("weights", "", "specific .faf weights file")
 	noRetry := fs.Bool("no-retry", false, "disable automatic retry on network drops")
-	streams := fs.Int("streams", 0, "parallel Range streams (default FAF_DL_STREAMS or 4, max 16)")
-	if err := fs.Parse(reorderFlags(args, "no-retry")); err != nil {
-		return 2
+	streams := fs.Int("streams", 0, "parallel Range streams (default FAF_DL_STREAMS or 4, range 1-16)")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--streams N] [--no-retry] [--json]")
+	}); !ok {
+		return code
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(o.errOut, "usage: faf models pull <id|owner/repo> [--weights FILE] [--models-dir DIR | --dir DIR] [--no-retry]")
+		emitErrorMsg(o, "faf models pull", "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--streams N] [--no-retry]")
 		return 2
+	}
+	streamsSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "streams" {
+			streamsSet = true
+		}
+	})
+	var (
+		effStreams int
+		streamWarn string
+	)
+	if streamsSet && *streams == 0 {
+		effStreams = 1
+		streamWarn = "streams=0 is invalid; clamping to 1"
+	} else {
+		effStreams, streamWarn = models.ResolveStreamsChecked(*streams)
+	}
+	if streamWarn != "" && !o.asJSON {
+		fmt.Fprintf(o.errOut, "faf models pull: warning: %s\n", streamWarn)
 	}
 	ref := fs.Arg(0)
 	b, err := models.ResolveBundle(ctx, nil, "", ref, *weights)
 	if err != nil {
-		fmt.Fprintf(o.errOut, "faf models pull: %v\n", err)
-		if strings.HasPrefix(err.Error(), "unknown model") || strings.HasPrefix(err.Error(), "invalid ") {
+		emitError(o, "faf models pull", err)
+		if errors.Is(err, models.ErrInvalidRef) || strings.HasPrefix(err.Error(), "unknown model") || strings.HasPrefix(err.Error(), "invalid ") {
 			return 2
 		}
 		return 1
 	}
+	var errMu sync.Mutex
 	opts := models.PullOptions{
 		RootDir:  *modelsDir,
 		ExactDir: *exactDir,
 		Weights:  *weights,
 		Retry:    !*noRetry,
-		Streams:  *streams,
+		Streams:  effStreams,
 		OnRetry: func(file string, offset int64, cause string, delay time.Duration) {
+			if o.asJSON {
+				return
+			}
+			errMu.Lock()
 			fmt.Fprintf(o.errOut, "retry %s at byte %d: %s, waiting %s\n", file, offset, cause, delay.Round(time.Millisecond))
+			errMu.Unlock()
 		},
 	}
 	dest := models.TargetDir(b, opts)
-	fmt.Fprintf(o.errOut, "pulling %s (%s @ %s) -> %s\n", b.ID, b.Repo, models.PartialTag(b.Revision), dest)
+	if !o.asJSON {
+		errMu.Lock()
+		fmt.Fprintf(o.errOut, "pulling %s (%s @ %s) -> %s\n", b.ID, b.Repo, models.PartialTag(b.Revision), dest)
+		errMu.Unlock()
+	}
 
 	var lastPrint time.Time
 	var lastPhase, lastFile string
 	opts.OnProgress = func(ev models.ProgressEvent) {
+		if o.asJSON {
+			return
+		}
 		now := time.Now()
+		errMu.Lock()
+		defer errMu.Unlock()
 		if ev.Phase == "done" {
 			fmt.Fprintf(o.errOut, "\r\033[Kdone: %s (%s)\n", b.ID, fmtBytes(ev.Total))
 			return
@@ -813,7 +1188,10 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 			ev.Phase, ev.File, pct, fmtBytes(ev.Bytes), fmtBytes(ev.Total), ev.Speed/(1024*1024))
 	}
 	if err := models.Pull(ctx, b, opts); err != nil {
-		fmt.Fprintf(o.errOut, "\nfaf models pull: %v\n", err)
+		if !o.asJSON {
+			fmt.Fprintln(o.errOut)
+		}
+		emitError(o, "faf models pull", err)
 		return 1
 	}
 	if o.asJSON {
@@ -824,23 +1202,24 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 }
 
 func cmdModelsVerify(ctx context.Context, o globalOpts, args []string) int {
-	fs := flag.NewFlagSet("models verify", flag.ContinueOnError)
-	fs.SetOutput(o.errOut)
+	fs := newSubFlagSet(&o, "models verify")
 	modelsDir := fs.String("models-dir", o.modelsDir, "bundle root directory")
 	exactDir := fs.String("dir", "", "exact directory to verify")
 	weights := fs.String("weights", "", "specific .faf weights file")
-	if err := fs.Parse(reorderFlags(args)); err != nil {
-		return 2
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf models verify <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--json]")
+	}); !ok {
+		return code
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(o.errOut, "usage: faf models verify <id|owner/repo> [--weights FILE] [--models-dir DIR | --dir DIR]")
+		emitErrorMsg(o, "faf models verify", "usage: faf models verify <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR]")
 		return 2
 	}
 	ref := fs.Arg(0)
 	b, err := models.ResolveBundle(ctx, nil, "", ref, *weights)
 	if err != nil {
-		fmt.Fprintf(o.errOut, "faf models verify: %v\n", err)
-		if strings.HasPrefix(err.Error(), "unknown model") || strings.HasPrefix(err.Error(), "invalid ") {
+		emitError(o, "faf models verify", err)
+		if errors.Is(err, models.ErrInvalidRef) || strings.HasPrefix(err.Error(), "unknown model") || strings.HasPrefix(err.Error(), "invalid ") {
 			return 2
 		}
 		return 1
@@ -851,7 +1230,7 @@ func cmdModelsVerify(ctx context.Context, o globalOpts, args []string) int {
 	}
 	res, err := models.VerifyBundle(ctx, b, dir)
 	if err != nil {
-		fmt.Fprintf(o.errOut, "faf models verify: %v\n", err)
+		emitError(o, "faf models verify", err)
 		return 1
 	}
 	if o.asJSON {
@@ -876,12 +1255,23 @@ func cmdModelsVerify(ctx context.Context, o globalOpts, args []string) int {
 }
 
 func cmdAutostart(o globalOpts, args []string) int {
+	fs := newSubFlagSet(&o, "autostart")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf autostart [status|on|off|enable|disable|1|0|true|false] [--json]")
+	}); !ok {
+		return code
+	}
+	pos := fs.Args()
+	if len(pos) > 1 {
+		emitErrorMsg(o, "faf autostart", "usage: faf autostart [status|on|off]")
+		return 2
+	}
 	st, err := profiles.ReadState(o.profiles)
 	if err != nil {
-		fmt.Fprintf(o.errOut, "faf autostart: %v\n", err)
+		emitError(o, "faf autostart", err)
 		return 1
 	}
-	if len(args) == 0 || args[0] == "status" {
+	if len(pos) == 0 || pos[0] == "status" {
 		if o.asJSON {
 			return writeJSON(o.out, map[string]bool{"autostart_on_boot": st.AutostartOnBoot})
 		}
@@ -892,37 +1282,42 @@ func cmdAutostart(o globalOpts, args []string) int {
 		}
 		return 0
 	}
-	switch strings.ToLower(args[0]) {
+	switch strings.ToLower(pos[0]) {
 	case "on", "true", "1", "enable":
 		st.AutostartOnBoot = true
 	case "off", "false", "0", "disable":
 		st.AutostartOnBoot = false
 	default:
-		fmt.Fprintln(o.errOut, "usage: faf autostart [status|on|off]")
+		emitErrorMsg(o, "faf autostart", "usage: faf autostart [status|on|off]")
 		return 2
 	}
 	if err := profiles.WriteState(o.profiles, st); err != nil {
-		fmt.Fprintf(o.errOut, "faf autostart: %v\n", err)
+		emitError(o, "faf autostart", err)
 		return 1
 	}
 	if o.asJSON {
 		return writeJSON(o.out, map[string]bool{"autostart_on_boot": st.AutostartOnBoot})
 	}
-	fmt.Fprintf(o.out, "autostart: %s\n", args[0])
+	stateStr := "off"
+	if st.AutostartOnBoot {
+		stateStr = "on"
+	}
+	fmt.Fprintf(o.out, "autostart: %s\n", stateStr)
 	return 0
 }
 
 func cmdDiag(ctx context.Context, o globalOpts, args []string) int {
-	fs := flag.NewFlagSet("diag", flag.ContinueOnError)
-	fs.SetOutput(o.errOut)
+	fs := newSubFlagSet(&o, "diag")
 	outPath := fs.String("out", "", "output file (.md or .tar.gz/.tgz); omit to print Markdown to stdout")
 	redactHome := fs.Bool("redact-home", false, "redact /home/<user> and /root paths")
 	tail := fs.Int("tail", 500, "number of log lines to inspect (1-3000)")
-	if err := fs.Parse(reorderFlags(args, "redact-home")); err != nil {
-		return 2
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf diag [--out report.md|report.tar.gz] [--redact-home] [--tail N] [--json]  (alias: doctor)")
+	}); !ok {
+		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintln(o.errOut, "usage: faf diag [--out report.md|report.tar.gz] [--redact-home] [--tail N]")
+		emitErrorMsg(o, "faf diag", "usage: faf diag [--out report.md|report.tar.gz] [--redact-home] [--tail N]")
 		return 2
 	}
 	n := min(max(*tail, 1), 3000)
@@ -954,11 +1349,11 @@ func cmdDiag(ctx context.Context, o globalOpts, args []string) int {
 		data = []byte(rep.RenderMarkdown())
 	}
 	if err != nil {
-		fmt.Fprintf(o.errOut, "faf diag: %v\n", err)
+		emitError(o, "faf diag", err)
 		return 1
 	}
 	if err := os.WriteFile(*outPath, data, 0o644); err != nil {
-		fmt.Fprintf(o.errOut, "faf diag: %v\n", err)
+		emitError(o, "faf diag", err)
 		return 1
 	}
 	if o.asJSON {
@@ -982,43 +1377,126 @@ func resolveEditor() string {
 	return ""
 }
 
+// splitCommandLine parses a command string like `code --wait` or
+// `"/usr/bin/my editor" -w` into argv tokens without invoking a shell.
+func splitCommandLine(s string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	quote := rune(0)
+	escaped := false
+
+	for _, r := range s {
+		if escaped {
+			cur.WriteRune(r)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if r == '\\' && quote != '\'' {
+			escaped = true
+			inToken = true
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		switch r {
+		case '\'', '"':
+			quote = r
+			inToken = true
+		case ' ', '\t', '\r', '\n':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
+	}
+	if escaped {
+		cur.WriteRune('\\')
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated quote in editor command %q", s)
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+func editorCommand(editor, filePath string) (*exec.Cmd, error) {
+	parts, err := splitCommandLine(editor)
+	if err != nil {
+		return nil, err
+	}
+	if len(parts) == 0 {
+		return nil, errors.New("empty editor command")
+	}
+	bin, err := exec.LookPath(parts[0])
+	if err != nil {
+		return nil, fmt.Errorf("editor %q not found: %w", parts[0], err)
+	}
+	args := append(parts[1:], filePath)
+	return exec.Command(bin, args...), nil
+}
+
 func isTTY(f *os.File) bool {
 	if f == nil {
 		return false
 	}
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return isTerminalFD(int(f.Fd()))
 }
 
-// reorderFlags allows flags before or after positional arguments.
-func reorderFlags(args []string, boolFlags ...string) []string {
-	isBool := func(name string) bool {
-		name = strings.TrimLeft(name, "-")
-		for _, b := range boolFlags {
-			if name == b {
-				return true
-			}
-		}
-		return false
-	}
-	var flags, pos []string
+// reorderFlagsFor moves recognized flags (with their values if non-bool) before
+// positional arguments. -h/--help and unknown flags never consume the next arg.
+func reorderFlagsFor(fs *flag.FlagSet, args []string) []string {
+	var flags, pos, afterDash []string
+	hasDashDash := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			pos = append(pos, args[i+1:]...)
+			hasDashDash = true
+			afterDash = append(afterDash, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
 			flags = append(flags, a)
-			if !strings.Contains(a, "=") && !isBool(a) && i+1 < len(args) {
-				flags = append(flags, args[i+1])
-				i++
+			if strings.Contains(a, "=") {
+				continue
+			}
+			name := strings.TrimLeft(a, "-")
+			if name == "h" || name == "help" {
+				continue
+			}
+			if fs != nil {
+				if f := fs.Lookup(name); f != nil {
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							flags = append(flags, args[i+1])
+							i++
+						}
+					}
+				}
 			}
 		} else {
 			pos = append(pos, a)
 		}
 	}
-	return append(flags, pos...)
+	out := append(flags, pos...)
+	if hasDashDash {
+		out = append(out, "--")
+		out = append(out, afterDash...)
+	}
+	return out
 }
 
 func nonEmpty(s, fallback string) string {
@@ -1026,6 +1504,157 @@ func nonEmpty(s, fallback string) string {
 		return fallback
 	}
 	return s
+}
+
+// syncActiveConfForLifecycle validates and copies <active>.conf to .active.conf
+// before starting or restarting so saved settings/LoRA edits take effect.
+func syncActiveConfForLifecycle(ctx context.Context, sup *supclient.Client, profDir, checker, action string) error {
+	active := profiles.Active(profDir)
+	if active == "" {
+		return nil
+	}
+	srcPath := filepath.Join(profDir, active)
+	srcData, err := os.ReadFile(srcPath)
+	if err != nil {
+		return nil
+	}
+	dstData, dstErr := os.ReadFile(filepath.Join(profDir, profiles.ActiveFile))
+	if dstErr == nil && string(srcData) == string(dstData) {
+		return nil
+	}
+	st, serr := sup.Status(ctx)
+	if serr != nil {
+		return serr
+	}
+	if action == "start" && st.IsRunning() {
+		return nil
+	}
+	if checker != "" {
+		if _, cerr := os.Stat(checker); cerr == nil {
+			if err := profiles.Check(checker, srcPath); err != nil {
+				return err
+			}
+		}
+	}
+	return profiles.Activate(profDir, active)
+}
+
+func resolveAbsClean(p string) string {
+	p = strings.TrimSpace(p)
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	c := filepath.Clean(p)
+	if rp, err := filepath.EvalSymlinks(c); err == nil {
+		return filepath.Clean(rp)
+	}
+	return c
+}
+
+// checkModelDirDeleteSafe enforces reserved-dir, symlink, .active.conf, and
+// weights/vision/ngram/tokenizer/lora guards before deleting a model directory.
+func checkModelDirDeleteSafe(profDir, modelsDir, target string) error {
+	cleanTarget := filepath.Clean(target)
+	if !models.ValidDirName(filepath.Base(cleanTarget)) {
+		return fmt.Errorf("refusing to delete reserved directory %q", filepath.Base(cleanTarget))
+	}
+	info, err := os.Lstat(cleanTarget)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", cleanTarget)
+	}
+	absRoot, rerr := filepath.Abs(modelsDir)
+	if rerr != nil {
+		return rerr
+	}
+	realRoot := resolveAbsClean(absRoot)
+	realTarget, derr := filepath.EvalSymlinks(cleanTarget)
+	if derr != nil {
+		return derr
+	}
+	realTarget = filepath.Clean(realTarget)
+	sep := string(filepath.Separator)
+	if realTarget == realRoot || !strings.HasPrefix(realTarget, realRoot+sep) {
+		return fmt.Errorf("refusing to delete outside %s", absRoot)
+	}
+	for _, reserved := range []string{"prompt-cache", loras.Subdir} {
+		rr := resolveAbsClean(filepath.Join(absRoot, reserved))
+		if realTarget == rr || strings.HasPrefix(rr, realTarget+sep) || strings.HasPrefix(realTarget, rr+sep) {
+			return fmt.Errorf("refusing to delete reserved directory %s", reserved)
+		}
+	}
+	matchesSubtree := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw == "off" {
+			return false
+		}
+		if !strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "~/") {
+			raw = filepath.Join(absRoot, raw)
+		}
+		absCand := raw
+		if strings.HasPrefix(absCand, "~/") {
+			if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+				absCand = filepath.Join(home, absCand[2:])
+			}
+		}
+		if a, aerr := filepath.Abs(absCand); aerr == nil {
+			absCand = a
+		}
+		absCand = filepath.Clean(absCand)
+		realCand := resolveAbsClean(absCand)
+		for _, c := range []string{absCand, realCand} {
+			for _, d := range []string{cleanTarget, realTarget} {
+				if c == d || strings.HasPrefix(c, d+sep) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	checkConf := func(label string, data []byte, isActive bool) error {
+		kv := profiles.ParseConf(string(data), map[string]string{"lm-head-lora": "lora"})
+		if l := strings.TrimSpace(kv["lora"]); l != "" && l != "off" && matchesSubtree(l) {
+			return fmt.Errorf("%s references a LoRA in %s", label, filepath.Base(cleanTarget))
+		}
+		if !isActive {
+			return nil
+		}
+		for _, key := range []string{"weights", "vision", "ngram", "tokenizer"} {
+			v := strings.TrimSpace(kv[key])
+			if v == "" || v == "off" || (key == "vision" && v == "on") {
+				continue
+			}
+			if matchesSubtree(v) {
+				return fmt.Errorf("%s is using %s in %s", label, key, filepath.Base(cleanTarget))
+			}
+		}
+		return nil
+	}
+	activeName := profiles.Active(profDir)
+	for _, p := range profiles.List(profDir) {
+		if data, rerr := os.ReadFile(p.Path); rerr == nil {
+			if err := checkConf(p.Name, data, p.Active || p.Name == activeName); err != nil {
+				return err
+			}
+		}
+	}
+	if adata, aerr := os.ReadFile(filepath.Join(profDir, profiles.ActiveFile)); aerr == nil {
+		label := activeName
+		if label == "" {
+			label = profiles.ActiveFile
+		}
+		if err := checkConf(label, adata, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func fmtBytes(b int64) string {

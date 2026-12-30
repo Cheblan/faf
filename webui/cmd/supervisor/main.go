@@ -576,7 +576,7 @@ func main() {
 	fallback := flag.String("fallback-config", "", "optional fallback config path if --config is absent")
 	socket := flag.String("socket", "/run/faf/control.sock", "control UNIX socket path")
 	socketMode := flag.String("socket-mode", "0660", "octal permissions for control socket")
-	autostart := flag.Bool("autostart", true, "allow starting the engine on boot when enabled in .webui.json (autostart_on_boot)")
+	autostart := flag.Bool("autostart", true, "allow starting the engine on boot when enabled in state.json (or legacy .webui.json) (autostart_on_boot)")
 	stopTimeout := flag.Duration("stop-timeout", 90*time.Second, "SIGTERM grace period before SIGKILL")
 	logLines := flag.Int("log-lines", 4000, "retained log lines for /v1/logs")
 	flag.Parse()

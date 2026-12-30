@@ -31,9 +31,11 @@
 #include "serve/vision_request.hpp"
 #include "kernels/vision.hpp"  // kernels::kMaxVisionSeq (the attention cap = the resize clamp)
 
-#include <chrono>
 #include <atomic>
+#include <cctype>
+#include <chrono>
 #include <csignal>
+#include <cstring>
 #include <filesystem>
 #include <cstdio>
 #include <cstdlib>
@@ -117,6 +119,110 @@ ActPcaPaths resolve_act_pca_paths(const std::string &weights, const std::string 
         out.read_candidates.push_back(calibration_fallback_path(weights, "draft2s_pca_r1024.bin", fb_dir));
     }
     return out;
+}
+
+ServerConfig::MemoryBreakdown build_memory_breakdown(
+    uint64_t exact_weights_bytes, uint64_t exact_lora_bytes, const NgramTableRows *table,
+    uint64_t ram_margin_bytes, uint64_t slot_bytes, int64_t slots, int64_t capacity,
+    int64_t total_capacity, const std::string &kv_cache, bool spares_off, bool ram_tier_off) {
+    ServerConfig::MemoryBreakdown mb;
+    mb.ram_margin_bytes = ram_margin_bytes;
+    mb.slot_bytes = slot_bytes;
+    mb.slots = slots;
+    mb.capacity = capacity;
+    mb.total_capacity = total_capacity;
+    mb.kv_cache = kv_cache;
+    mb.spares_off = spares_off;
+    mb.ram_tier_off = ram_tier_off;
+
+    auto starts_with = [](const std::string &s, const char *p) { return s.rfind(p, 0) == 0; };
+    auto ends_with = [](const std::string &s, const char *p) {
+        const size_t n = std::strlen(p);
+        return s.size() >= n && s.compare(s.size() - n, n, p) == 0;
+    };
+    auto contains_ci = [](const std::string &s, const char *p) {
+        const size_t n = std::strlen(p);
+        if (n > s.size()) return false;
+        for (size_t i = 0; i + n <= s.size(); ++i) {
+            bool ok = true;
+            for (size_t j = 0; j < n; ++j) {
+                if (std::tolower((unsigned char)s[i + j]) != std::tolower((unsigned char)p[j])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    };
+
+    uint64_t counted_lora_w = 0;
+    for (const auto &kv : GpuMemoryTally::snapshot()) {
+        const std::string &name = kv.first;
+        const uint64_t bytes = kv.second > 0 ? (uint64_t)kv.second : 0;
+        mb.gpu_total_bytes += bytes;
+        if (starts_with(name, "faf data region of")) {
+            mb.weights_bytes += bytes;
+        } else if (contains_ci(name, "lora_z") || contains_ci(name, "LoRA z")) {
+            mb.lora_scratch_bytes += bytes;
+        } else if (contains_ci(name, "lora")) {
+            counted_lora_w += bytes;
+        } else if (starts_with(name, "vision ") || starts_with(name, "pixtral ")) {
+            mb.vision_bytes += bytes;
+        } else if (starts_with(name, "PLE n-gram rows")) {
+            mb.ngram_row_cache_bytes += bytes;
+        } else if (name == "kv_page_pool" || name == "kv" || name == "m" ||
+                   starts_with(name, "K/V tail") ||
+                   starts_with(name, "kv8_tail") || starts_with(name, "staged K | V") ||
+                   starts_with(name, "recurrent state") || starts_with(name, "conv state") ||
+                   name == "gdp_s" || name == "gdp_s_spare" ||
+                   starts_with(name, "indexer tail") || starts_with(name, "MTP indexer tail") ||
+                   starts_with(name, "snapshot MTP") || starts_with(name, "spare MTP") ||
+                   starts_with(name, "MTP previous streams") || starts_with(name, "MTP chain previous streams") ||
+                   starts_with(name, "PLE conv state") || starts_with(name, "snapshot PLE conv state") ||
+                   starts_with(name, "spare PLE conv state") || starts_with(name, "PLE history") ||
+                   starts_with(name, "slot block table") || name == "m5_block_table" ||
+                   starts_with(name, "kv copy")) {
+            mb.kv_bytes += bytes;
+        } else if (starts_with(name, "rabitq.") || starts_with(name, "rabitq_") ||
+                   starts_with(name, "lm_head.draft_") || name == "draft" || starts_with(name, "draft2s") ||
+                   name == "mtp_pick" || name == "MTP ones" ||
+                   starts_with(name, "batched MTP") || starts_with(name, "batched host MTP") ||
+                   starts_with(name, "gather_lm_src") || ends_with(name, ".gather_lm_src") ||
+                   name == "shortlist fallback src" ||
+                   ends_with(name, ".q") || ends_with(name, ".scale") || ends_with(name, ".min") ||
+                   ends_with(name, ".E") || ends_with(name, ".row_map") || ends_with(name, ".dot_tmp")) {
+            mb.rabitq_mtp_bytes += bytes;
+        } else {
+            mb.other_gpu_bytes += bytes;
+        }
+    }
+    // Both weights.faf and vision.faf use "faf data region of '...'" which GpuMemoryTally truncates
+    // before the quote. Separate vision.faf using the exact base model.weights().data_bytes().
+    if (exact_weights_bytes > 0 && mb.weights_bytes > exact_weights_bytes) {
+        mb.vision_bytes += mb.weights_bytes - exact_weights_bytes;
+        mb.weights_bytes = exact_weights_bytes;
+    }
+    // GpuMemoryTally truncates category names at the first digit, so per-layer LoRA buffers
+    // like "model.layers.0....lora_A" collapse into "model.layers" (other_gpu_bytes). Reconcile
+    // using the exact model.lora_bytes() so the total matches gpu_total_bytes without double-counting.
+    if (exact_lora_bytes > counted_lora_w) {
+        const uint64_t rem = exact_lora_bytes - counted_lora_w;
+        mb.other_gpu_bytes = mb.other_gpu_bytes > rem ? (mb.other_gpu_bytes - rem) : 0;
+        mb.lora_bytes = exact_lora_bytes;
+    } else {
+        mb.lora_bytes = counted_lora_w;
+    }
+    if (table) {
+        mb.ngram_in_ram = table->in_ram();
+        if (table->in_ram()) {
+            mb.ngram_bytes = table->resident_bytes();
+        } else {
+            const int64_t rc = table->cache_rows();
+            if (rc > 0) mb.ngram_row_cache_bytes += (uint64_t)rc * table->cache_bytes_per_row();
+        }
+    }
+    return mb;
 }
 
 void preflight_act_pca_writable_if_missing(const ActPcaPaths &paths, int64_t R) {
@@ -685,12 +791,13 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         full_lora = std::move(adapter);
     }
 
-    // Vision: the tower file is a sibling of the served weights; the preprocessor values come
-    // from the checkpoint's own files next to the tokenizer (the producer is JSON-free, this is where
-    // the JSON lives). vision = off (the served default): no tower loaded, image parts stay a 400.
-    const bool vision = settings.on("vision");
+    // Vision: path to vision.faf / vision.strixw, legacy "on" (sibling of --weights), or "off".
+    // Preprocessor values come from preprocessor_config.json next to the tokenizer.
+    const std::string vision_val = settings.text("vision");
+    const bool vision = !vision_val.empty();
     const std::string vision_weights = [&] {
         if (!vision) return std::string();
+        if (vision_val != "on") return vision_val;
         const size_t slash = weights.rfind('/');
         FAF_CHECK(slash != std::string::npos && slash > 0, "faf-server: --weights '", weights,
                     "' is not a plain path - can't find sibling vision.faf or vision.strixw");
@@ -704,9 +811,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         const std::string pp = ts == std::string::npos ? std::string("preprocessor_config.json")
                                                        : tokenizer.substr(0, ts) + "/preprocessor_config.json";
         for (const std::string &need : {vision_weights, pp})
-            FAF_CHECK(std::filesystem::is_regular_file(need), "faf-server: vision = on but ", need,
-                        " is missing - download it from the weights repo (re-running the download fetches only the new "
-                        "files), or set vision = off");
+            FAF_CHECK(std::filesystem::is_regular_file(need), "faf-server: vision is enabled but ", need,
+                        " is missing - download it from the weights repo, check the vision path, or set vision = off");
     }
     // Early fail-fast before weight/table loading if ngram-in-ram = on cannot possibly fit in available RAM.
     if (ngram_in_ram && std::filesystem::is_regular_file(ngram)) {
@@ -791,7 +897,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     }
     std::unique_ptr<vision::ServedVision> served_vision;
     if (vision) {
-        FAF_CHECK(model.has_vision(), "faf-server: vision = on but the model loaded without a tower");
+        FAF_CHECK(model.has_vision(), "faf-server: vision is enabled but the model loaded without a tower");
         const size_t slash = tokenizer.rfind('/');
         FAF_CHECK(slash != std::string::npos && slash > 0, "faf-server: --tokenizer '", tokenizer,
                     "' is not a plain path - can't find the checkpoint's config files");
@@ -851,6 +957,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
              (double)total / (1ull << 30), tally.size(), top.c_str());
     }
     std::string degraded;  // what the memory plan turned down (Engine::Options::degraded)
+    bool mem_spares_off = false, mem_ram_tier_off = false;
     {
         // The startup memory check (serve/memory_plan.hpp, upstream issue #6): every GPU buffer is allocated now.
         int64_t gpu_total = 0;
@@ -895,8 +1002,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
             return kExitLowMemory;
         }
         for (const std::string &l : plan.warnings) slog(LogLevel::Warning, "startup: %s", l.c_str());
-        if (plan.spares_off) cache_opts.max_spares = 0, cache_opts.prefault = false;
-        if (plan.ram_tier_off) cache_opts.ram_tier = false, cache_opts.ram_margin = kLowMemoryFloor;
+        if (plan.spares_off) cache_opts.max_spares = 0, cache_opts.prefault = false, mem_spares_off = true;
+        if (plan.ram_tier_off) cache_opts.ram_tier = false, cache_opts.ram_margin = kLowMemoryFloor, mem_ram_tier_off = true;
         if (table && plan.row_cache_rows != table->cache_rows()) {
             table->resize_cache(plan.row_cache_rows);
             slog(LogLevel::Info, "startup: memory: MemAvailable %.1f GiB after the row cache shrink",
@@ -1133,6 +1240,17 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         gpu_fatal = true;
         if (server_ptr) server_ptr->stop();
     };
+    const uint64_t qwen_slot_bytes = backend.state_bytes_at(slot_capacity);
+    const std::string qwen_kv_name = kv_format_name(kv_format);
+    const NgramTableRows *qwen_ngram_table =
+        model.has_ngram_rows() ? dynamic_cast<const NgramTableRows *>(&model.ngram_rows()) : nullptr;
+    const uint64_t qwen_ram_margin = cache_opts.ram_margin;
+    cfg.memory_breakdown = [&model, qwen_ngram_table, qwen_ram_margin, qwen_slot_bytes, total_slots,
+                            slot_capacity, total_capacity, qwen_kv_name, mem_spares_off, mem_ram_tier_off]() {
+        return build_memory_breakdown((uint64_t)model.weights().data_bytes(), (uint64_t)model.lora_bytes(),
+                                      qwen_ngram_table, qwen_ram_margin, qwen_slot_bytes, total_slots,
+                                      slot_capacity, total_capacity, qwen_kv_name, mem_spares_off, mem_ram_tier_off);
+    };
     Engine engine(backend, tok, eng_opts);
     HttpServer server(engine, tok, cfg);
     const int port = server.bind();
@@ -1260,17 +1378,22 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.thinking_cap = settings.integer("thinking-cap");
     cfg.thinking_cap_grace = settings.integer("thinking-cap-grace");
 
-    const bool want_vision = settings.on("vision");
+    const std::string vision_val = settings.text("vision");
     std::string vision_weights;
-    if (want_vision) {
-        const auto w_dir = std::filesystem::path(weights).parent_path();
-        const std::string cand = (w_dir / "vision.faf").string();
-        if (std::filesystem::is_regular_file(cand)) {
-            vision_weights = cand;
-        } else if (settings.setting("vision").source != "default") {
-            FAF_FAIL("faf-server: vision = on but ", cand, " is missing");
+    if (!vision_val.empty()) {
+        if (vision_val != "on") {
+            if (!std::filesystem::is_regular_file(vision_val)) {
+                FAF_FAIL("faf-server: vision path ", vision_val, " is missing");
+            }
+            vision_weights = vision_val;
         } else {
-            slog(LogLevel::Warning, "startup: %s not found; falling back to vision = off", cand.c_str());
+            const std::filesystem::path w_dir = std::filesystem::path(weights).parent_path();
+            const std::string cand = w_dir.empty() ? "vision.faf" : (w_dir / "vision.faf").string();
+            if (std::filesystem::is_regular_file(cand)) {
+                vision_weights = cand;
+            } else {
+                FAF_FAIL("faf-server: vision = on but ", cand, " is missing");
+            }
         }
     }
     std::optional<vision::ServedVision> served_vision;
@@ -1377,6 +1500,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
          fmt_n(slot_capacity).c_str(), (long long)total_slots);
 
     std::string degraded;
+    bool mem_spares_off = false, mem_ram_tier_off = false;
     {
         int64_t gpu_total = 0;
         for (const auto &c : GpuMemoryTally::snapshot()) gpu_total += c.second;
@@ -1411,8 +1535,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
             return kExitLowMemory;
         }
         for (const std::string &l : plan.warnings) slog(LogLevel::Warning, "startup: %s", l.c_str());
-        if (plan.spares_off) cache_opts.max_spares = 0, cache_opts.prefault = false;
-        if (plan.ram_tier_off) cache_opts.ram_tier = false, cache_opts.ram_margin = kLowMemoryFloor;
+        if (plan.spares_off) cache_opts.max_spares = 0, cache_opts.prefault = false, mem_spares_off = true;
+        if (plan.ram_tier_off) cache_opts.ram_tier = false, cache_opts.ram_margin = kLowMemoryFloor, mem_ram_tier_off = true;
         cache_opts.status_note = plan.status;
         degraded = plan.status;
     }
@@ -1602,6 +1726,15 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         gpu_fatal = true;
         if (server_ptr) server_ptr->stop();
     };
+    const uint64_t m5_slot_bytes = backend.state_bytes_at(slot_capacity);
+    const std::string m5_kv_name = kv_q8 ? "q8" : "bf16";
+    const uint64_t m5_ram_margin = cache_opts.ram_margin;
+    cfg.memory_breakdown = [&model, m5_ram_margin, m5_slot_bytes, total_slots, slot_capacity, total_capacity,
+                            m5_kv_name, mem_spares_off, mem_ram_tier_off]() {
+        return build_memory_breakdown((uint64_t)model.weights().data_bytes(), (uint64_t)model.lora_bytes(),
+                                      nullptr, m5_ram_margin, m5_slot_bytes, total_slots, slot_capacity,
+                                      total_capacity, m5_kv_name, mem_spares_off, mem_ram_tier_off);
+    };
     Engine engine(backend, tok, eng_opts);
     HttpServer server(engine, tok, cfg);
     const int port = server.bind();
@@ -1652,6 +1785,11 @@ int run(int argc, char **argv) {
         std::fputs(settings.usage("faf-server").c_str(), stdout);
         return 0;
     }
+    const int64_t slot_capacity = settings.integer("slot-capacity");
+    const int64_t total_capacity = settings.integer("total-capacity");
+    FAF_CHECK(total_capacity == 0 || slot_capacity <= total_capacity,
+              "startup: slot-capacity (", slot_capacity, ") cannot exceed total-capacity (", total_capacity, ")");
+    (void)parse_log_format(settings.text("log-format"));
     if (settings.print_config()) {
         std::fputs(settings.render().c_str(), stdout);
         return 0;

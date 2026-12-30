@@ -32,7 +32,7 @@ function statusChip(entry) {
   return { label: 'Empty', color: 'default' };
 }
 
-export default function SetupWizard({ open, initialStep = 0, config, paths, profiles = [], engine, onClose, onSaved, onChooseModel, notify }) {
+export default function SetupWizard({ open, initialStep = 0, config, configError, onRetryConfig, downloadRoot, paths, profiles = [], engine, onClose, onSaved, onChooseModel, notify }) {
   const [step, setStep] = useState(initialStep);
   const [newDir, setNewDir] = useState('');
   const [busy, setBusy] = useState(false);
@@ -58,9 +58,11 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
     }
   }, [open, initialStep]);
 
+  const configReady = Boolean(config);
   const scanDirs = config?.scan_dirs ?? [];
   const statuses = config?.scan_dir_status ?? scanDirs.map((path) => ({ path, exists: false, readable: false, models: 0 }));
   const firstRun = config ? !config.setup_done : false;
+  const modelsRoot = downloadRoot || config?.default_scan_dirs?.[0];
 
   function changeStep(next) {
     setError(null);
@@ -105,11 +107,9 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
     saveConfig({ scan_dirs: scanDirs.filter((d) => d !== target) });
   }
 
-  async function chooseModel() {
-    if (await saveConfig({ setup_done: true })) {
-      onClose();
-      onChooseModel();
-    }
+  function chooseModel() {
+    onClose();
+    onChooseModel();
   }
 
   const readyProfiles = profiles.filter((p) => p.weights_ok && !p.missing?.length && !p.path_issues?.length);
@@ -153,6 +153,15 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
           ))}
         </Stepper>
 
+        {configError && (
+          <Alert
+            severity="error"
+            action={onRetryConfig ? <Button color="inherit" size="small" onClick={onRetryConfig}>Retry</Button> : undefined}
+            sx={{ flexShrink: 0 }}
+          >
+            {configError}
+          </Alert>
+        )}
         {error && <Alert ref={errorRef} severity="error" sx={{ flexShrink: 0 }}>{error}</Alert>}
 
         {step === 0 && (
@@ -189,6 +198,12 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                 <Typography variant="body2" sx={{ fontFamily: mono }}>{engine?.status || 'unknown'}</Typography>
                 <Typography variant="body2" color="md.onSurfaceVariant">Profiles dir</Typography>
                 <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{config?.profiles_dir || '—'}</Typography>
+                {modelsRoot && (
+                  <>
+                    <Typography variant="body2" color="md.onSurfaceVariant">Downloads dir</Typography>
+                    <Typography variant="body2" sx={{ fontFamily: mono, wordBreak: 'break-all' }}>{modelsRoot}</Typography>
+                  </>
+                )}
               </Box>
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, pt: 0.5 }}>
               <Typography variant="body2" color="md.onSurfaceVariant">
@@ -202,7 +217,14 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
         {step === 1 && (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
             <Typography variant="body2" color="md.onSurfaceVariant">
-              Add absolute paths to find existing model files. Downloads always use the server's model directory.
+              Add absolute paths to find existing model files. Downloads are saved to{' '}
+              {modelsRoot ? (
+                <Box component="code" sx={{ fontFamily: mono, color: 'md.onSurface', overflowWrap: 'anywhere' }}>
+                  {modelsRoot}
+                </Box>
+              ) : (
+                "the server's model directory"
+              )}.
             </Typography>
 
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -219,10 +241,10 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                     addDir();
                   }
                 }}
-                disabled={busy}
+                disabled={busy || !configReady}
                 sx={{ '& .MuiOutlinedInput-root': { borderRadius: '10px', fontFamily: mono } }}
               />
-              <Button variant="contained" startIcon={<AddRounded />} disabled={busy || !newDir.trim()} onClick={addDir} sx={{ flexShrink: 0, px: { xs: 1, sm: 2 } }}>
+              <Button variant="contained" startIcon={<AddRounded />} disabled={busy || !configReady || !newDir.trim()} onClick={addDir} sx={{ flexShrink: 0, px: { xs: 1, sm: 2 } }}>
                 Add
               </Button>
             </Box>
@@ -256,7 +278,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
                       size="small"
                       sx={{ gridColumn: -2, gridRow: 1 }}
                       aria-label={`Remove ${entry.path}`}
-                      disabled={busy || scanDirs.length <= 1}
+                      disabled={busy || !configReady || scanDirs.length <= 1}
                       onClick={() => removeDir(entry.path)}
                     >
                       <DeleteOutlineRounded fontSize="small" />
@@ -301,7 +323,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
 
       <DialogActions sx={{ px: { xs: 2, sm: 3 }, pb: 2.5, flexWrap: 'wrap', '& > button': { px: { xs: 1, sm: 2 } } }}>
         {needsModel || firstRun ? (
-          <Button disabled={busy} onClick={() => saveConfig({ setup_done: true }, true)} sx={{ mr: 'auto' }}>
+          <Button disabled={busy || !configReady} onClick={() => saveConfig({ setup_done: true }, true)} sx={{ mr: 'auto' }}>
             {needsModel ? 'Finish' : 'Skip'}
           </Button>
         ) : (
@@ -323,13 +345,13 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
             Choose a model
           </Button>
         ) : needsProfile ? (
-          <Button variant="contained" loading={busy} onClick={async () => {
+          <Button variant="contained" loading={busy} disabled={!configReady} onClick={async () => {
             if (await saveConfig({ setup_done: true }, true)) location.hash = 'models';
           }}>
             Open Models
           </Button>
         ) : (
-          <Button variant="contained" loading={busy} onClick={() => saveConfig({ setup_done: true, scan_dirs: scanDirs }, true)}>
+          <Button variant="contained" loading={busy} disabled={!configReady} onClick={() => saveConfig({ setup_done: true, scan_dirs: scanDirs }, true)}>
             Finish setup
           </Button>
         )}

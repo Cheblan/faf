@@ -85,7 +85,7 @@ With **2.3.0**, get [Hugging Face weights](https://huggingface.co/collections/Ch
 
 On `main` (`.faf` v6 / `v3.1`), all three model families — ThinkingCap Qwen4-35B-A3B (`thinkingcap-qwen4-35b-a3b`), ThinkingCap Qwen 3.8 Flash Next (`thinkingcap-qwen3.8-flash-next`), and Mistral 5 Nano Speedy HT4 (`weights_speedy_ht4.faf`) — ship `v3.1` 1M-token calibrated packs; Qwen4 defaults to Speedy (`24.24 GiB` of weights, fits comfortably on 64 GB hosts) with Near-Native (`36.05 GiB`, Q8) as an option. Original non-ThinkingCap weights remain available in the Hugging Face collection and direct repo downloads. For 64 GB machines running Mistral 5 Nano, [`abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) provides `3.00 bpw` HT3 expert packs (`37.74 GiB` weights — pick either `weights_64gb_ht3.faf` or `weights_64gb_ht3_breadchonk_v4_ht4.faf`; HT3 support is on `main` via #57). The totals above include companion files. The installer follows your profile. For a [manual download](docs/INSTALL.md#manual-downloads), match its weights filename.
 
-Sizes include the tokenizer, vision files and any n-gram table, rounded up to 0.1 GiB. Qwen 3.8 extends its native 262,144 tokens with 2× YaRN. The four slots in each profile share a [fixed KV pool](docs/README.md#memory-budget), so they cannot all reach their individual limit at once.
+Sizes include the tokenizer, vision files and any n-gram table, rounded up to 0.1 GiB. **Speedy** packs use smaller quantized experts for lower RAM use and higher decode speed than **Near-Native** (Q8). **HT3/HT4** are 3-bit / 4-bit Hadamard trellis expert quantizations. **YaRN** extends a model's native context window by scaling RoPE positions (Qwen 3.8 extends its native 262,144 tokens with 2× YaRN). The four slots in each profile share a [fixed KV pool](docs/README.md#memory-budget), so they cannot all reach their individual limit at once.
 
 ## Performance summary
 
@@ -96,11 +96,11 @@ Decode throughput splits single-slot greedy (`C1`) and 16-slot aggregate concurr
   <a href="docs/BENCHMARKS.md"><img src="docs/faf-prefill.svg" alt="Warm RAM prefill throughput at 16k, 32k, and 128k context (plus cold 4k) in faf 2.3.0" width="100%"></a>
 </p>
 
-Measured on a Ryzen AI Max+ 395 with 128 GB LPDDR5X-8533 on Arch Linux, faf **2.3.0**. `C1` = solo greedy `T = 0.0` EN mean (`P1–P6`); `C16` = aggregate wall throughput across 16 concurrent slots at `T = 0.6`; prefill = warm RAM (`chunk = 8192`, Q8 KV, `prompt-cache = off`, Qwen4 n-grams in RAM, Qwen 3.8 n-grams on SSD, Mistral Speedy HT4).
+Measured on a Ryzen AI Max+ 395 with 128 GB LPDDR5X-8533 on Arch Linux, faf **2.3.0**. `C1` = solo greedy `T = 0.0` EN mean (`P1–P6`); `C16` = aggregate wall throughput across 16 concurrent slots at `T = 0.6`; prefill = warm RAM (`chunk = 8192`, Q8 KV, `prompt-cache = off`, Qwen4 n-grams in RAM, Qwen 3.8 n-grams on SSD, Mistral Speedy HT4). Lower-TDP chassis (e.g., 65–95 W mini-PCs) will see lower sustained prefill and multi-slot throughput due to power limits; single-slot decode is mostly memory-bandwidth bound.
 
 [P1–P6 solo results and concurrency statistics](docs/BENCHMARKS.md) · [Raw runs](docs/benchmarks/2.3.0/) · [Run benchmarks](tools/faf_bench.py)
 
-> **Verify-head accuracy audit (`main`, `Subspace-Deflated Split-RaBitQ`, `z = 8.5`):** Across **`3.256T`** `(row, token)` pairs per stage (**`6.512T` total**, `12.87M` prefill + `46,976` live decode rows, `3 × Strix Halo × 7 h`), **0** `sub_hi` Cauchy–Schwarz violations, **0** `NaN`/bit-flips, **0** misses at `z = 6.0 / 7.0 / 8.0 / 8.5` across all 7 sampling criteria (`argmax, top20, top40, top64, minp005, minp05, topp95`), Gaussian residuals (`var = 0.991–0.994`, `kurt = 2.996–2.998`), peak **`+7.15σ`** (`1.35σ` below `8.50σ`), and **`0-ULP` Stage-3 parity** vs. Full Q8. [Full audit data & methodology](docs/benchmarks/rabitq-tail-audit-20261230/README.md) · [Configuration](docs/CONFIGURATION.md#5-screened-vocabulary-heads).
+> **Verify-head accuracy audit (`main`):** Subspace-Deflated Split-RaBitQ (`z = 8.5`) was audited across 6.512T `(row, token)` stage evaluations with zero misses, zero NaN/bit-flips, and `0-ULP` Stage-3 parity vs. dense Full Q8. [Architecture](docs/SPLIT_RABITQ.md) · [Audit data](docs/benchmarks/rabitq-tail-audit-20261230/README.md) · [Configuration](docs/CONFIGURATION.md#5-screened-vocabulary-heads).
 
 ## Connect an agent
 
@@ -114,7 +114,7 @@ Point OpenAI-compatible clients at `http://127.0.0.1:5300/v1`. Get the active mo
 
 - **Prefill and decode.** When one agent submits a large repository, the scheduler splits its prompt into smaller chunks so other agents can keep generating. The [shipped profiles](deploy/) switch from `8,192` tokens per chunk (Qwen) or `16,384` (Mistral 5 Nano) down to `512` under contention.
 - **Conversation state.** Paged KV reuse and RAM or NVMe snapshots let agents return to earlier turns without reprocessing the full prompt on a cache hit.
-- **Speculative decoding.** Multi-token prediction proposes continuations. Suffix drafting can reuse matching code or tool arguments from context. The verifier checks each proposal. [Configuration](docs/CONFIGURATION.md) covers the two-stage vocabulary heads, sampling options and LM-head LoRA.
+- **Speculative decoding.** Multi-token prediction proposes continuations. Suffix drafting can reuse matching code or tool arguments from context. The verifier checks each proposal. [Configuration](docs/CONFIGURATION.md) covers the two-stage vocabulary heads, sampling options, and runtime PEFT LoRA adapters (manageable via the [Web UI LoRA browser](webui/README.md#lora-browser)).
 
 [Documentation](docs/README.md) · [Deployment and permissions](docs/DEPLOYMENT.md) · [Contributing](CONTRIBUTING.md) · [Third-party software](THIRD_PARTY.md)
 

@@ -40,7 +40,7 @@ curl -fsSN http://127.0.0.1:5300/v1/chat/completions \
 
 ## Vision input
 
-Check that `/health` reports `"vision":{"enabled":true}`. The [model downloads](INSTALL.md#manual-downloads) include `vision.faf` beside the weights. Qwen also requires `config.json` and `preprocessor_config.json` beside the tokenizer. Keep `vision = on` and send a local PNG as an inline data URL on Linux.
+Check that `/health` reports `"vision":{"enabled":true}`. The [model downloads](INSTALL.md#manual-downloads) include `vision.faf` beside the weights. Qwen also requires `config.json` and `preprocessor_config.json` beside the tokenizer. Set `vision = /path/to/vision.faf` (default `off`; legacy `on` loads sibling `vision.faf` beside `--weights` or `vision.strixw` fallback on Qwen models) and send a local PNG as an inline data URL on Linux.
 
 ```bash
 {
@@ -57,7 +57,7 @@ The server preprocesses two images concurrently by default (`vision-preprocess-l
 
 ## Anthropic Messages
 
-`POST /v1/messages` and `POST /v1/messages/count_tokens` share the chat template, prompt cache, tool parser and vision path with Chat Completions. The examples use the Qwen4 profile from the [quick start](../README.md#quick-start). If you serve another model, replace `qwen4-35b-a3b` throughout with its ID from `/v1/models`.
+`POST /v1/messages` and `POST /v1/messages/count_tokens` share the chat template, prompt cache, tool parser and vision path with Chat Completions. The examples use the Qwen4 profile from the [quick start](../README.md#quick-start). If you serve another model, replace `thinkingcap-qwen4-35b-a3b` throughout with its ID from `/v1/models`.
 
 ### Claude Code
 
@@ -66,7 +66,7 @@ Point Claude Code at the server root and map each model tier to the active profi
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:5300
 export ANTHROPIC_AUTH_TOKEN=local  # replace with the configured API key when enabled
-export ANTHROPIC_MODEL=qwen4-35b-a3b
+export ANTHROPIC_MODEL=thinkingcap-qwen4-35b-a3b
 export ANTHROPIC_DEFAULT_OPUS_MODEL="$ANTHROPIC_MODEL"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="$ANTHROPIC_MODEL"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="$ANTHROPIC_MODEL"
@@ -92,7 +92,7 @@ Merge this provider into `opencode.json`. Use a provider ID other than `anthropi
       "npm": "@ai-sdk/anthropic",
       "options": { "baseURL": "http://127.0.0.1:5300/v1", "apiKey": "local" },
       "models": {
-        "qwen4-35b-a3b": {
+        "thinkingcap-qwen4-35b-a3b": {
           "tool_call": true, "reasoning": true, "temperature": true, "attachment": true,
           "modalities": { "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 131072, "output": 32768 }
@@ -100,7 +100,7 @@ Merge this provider into `opencode.json`. Use a provider ID other than `anthropi
       }
     }
   },
-  "model": "faf/qwen4-35b-a3b"
+  "model": "faf/thinkingcap-qwen4-35b-a3b"
 }
 ```
 

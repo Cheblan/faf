@@ -80,38 +80,38 @@ func TestHelpFixtureParsesIntoDocumentedGroups(t *testing.T) {
 		}
 	}
 	groups := groupOptions(options, aliases, string(doc))
-	if groups[0].Title != "Model Files & Binary Formats" || groups[len(groups)-1].Title != "Other" {
-		t.Errorf("titles %q ... %q", groups[0].Title, groups[len(groups)-1].Title)
+	if groups[0].Title != "Model Files & Binary Formats" {
+		t.Errorf("first title %q", groups[0].Title)
 	}
 	var grouped []string
+	groupOf := map[string]string{}
 	for _, g := range groups {
+		if g.Title == "Other" {
+			t.Errorf("unexpected Other group containing %+v", g.Options)
+		}
 		for _, o := range g.Options {
 			grouped = append(grouped, o.Name)
+			groupOf[o.Name] = g.Title
 		}
 	}
 	slices.Sort(grouped)
 	if !slices.Equal(grouped, slices.Sorted(maps.Keys(byName))) {
 		t.Errorf("every option must be in exactly one group: %v", grouped)
 	}
-	otherOpts := map[string]bool{}
-	for _, o := range groups[len(groups)-1].Options {
-		otherOpts[o.Name] = true
+	if groupOf["mtp-calib"] != mtpCalibGroupTitle {
+		t.Errorf("expected mtp-calib in %q, got %q", mtpCalibGroupTitle, groupOf["mtp-calib"])
 	}
-	if !otherOpts["mtp-calib"] {
-		t.Errorf("expected mtp-calib in Other group")
+	if groupOf["mtp-alpha"] != mtpCalibGroupTitle || groupOf["mtp-lut-mode"] != mtpCalibGroupTitle {
+		t.Errorf("expected mtp cost-gating flags in %q, got alpha=%q lut=%q", mtpCalibGroupTitle, groupOf["mtp-alpha"], groupOf["mtp-lut-mode"])
 	}
-	var mtpSpecFound bool
-	for _, g := range groups {
-		if g.Title == "Multi-Token Prediction (MTP) Speculative Drafting" {
-			for _, o := range g.Options {
-				if o.Name == "mtp-speculative" {
-					mtpSpecFound = true
-				}
-			}
-		}
+	if groupOf["prefix-index"] != "Persistent Multi-Tier Prompt Cache" {
+		t.Errorf("expected prefix-index in Prompt Cache group, got %q", groupOf["prefix-index"])
 	}
-	if !mtpSpecFound {
-		t.Errorf("expected mtp-speculative in MTP group")
+	if groupOf["lora"] != "Model Files & Binary Formats" || groupOf["lora-scale"] != "Model Files & Binary Formats" {
+		t.Errorf("expected lora/lora-scale in Model Files group, got lora=%q scale=%q", groupOf["lora"], groupOf["lora-scale"])
+	}
+	if groupOf["mtp-speculative"] != "Multi-Token Prediction (MTP) Speculative Drafting" {
+		t.Errorf("expected mtp-speculative in MTP group, got %q", groupOf["mtp-speculative"])
 	}
 }
 

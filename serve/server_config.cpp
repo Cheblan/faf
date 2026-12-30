@@ -17,7 +17,7 @@ namespace faf {
 namespace {
 
 std::string trim(const std::string &s) {
-    const char *ws = " \t\r";
+    const char *ws = " \t\r\n\v\f";
     const size_t b = s.find_first_not_of(ws);
     if (b == std::string::npos) return "";
     return s.substr(b, s.find_last_not_of(ws) - b + 1);
@@ -99,6 +99,11 @@ size_t ServerSettings::index(const std::string &name, const char *caller) const 
 void ServerSettings::validate(size_t i, const std::string &value, const std::string &where) const {
     const ConfigOption &o = options_[i];
     const std::string what = where + ": " + o.name;
+    auto check_enum = [&](std::initializer_list<const char *> choices, const char *desc) {
+        for (const char *c : choices)
+            if (value == c) return;
+        FAF_FAIL(what, " = '", value, "'; expected ", desc);
+    };
     switch (o.kind) {
     case ConfigOption::Kind::Int: parse_int(value, what, (long long)o.lo, (long long)o.hi); break;
     case ConfigOption::Kind::Number: parse_double(value, what, o.lo, o.hi); break;
@@ -114,6 +119,24 @@ void ServerSettings::validate(size_t i, const std::string &value, const std::str
     case ConfigOption::Kind::TextOrOff:
         FAF_CHECK(!value.empty(), what, " is empty; expected ",
                     (o.kind == ConfigOption::Kind::Text || o.kind == ConfigOption::Kind::TextOrOff) ? "text" : o.kind == ConfigOption::Kind::Path ? "a path" : "a path or off");
+        if (o.kind == ConfigOption::Kind::Path || o.kind == ConfigOption::Kind::PathOrOff) {
+            FAF_CHECK(!trim(value).empty(), what, " is blank; expected ",
+                        o.kind == ConfigOption::Kind::Path ? "a path" : "a path or off");
+        }
+        if (o.kind == ConfigOption::Kind::Text) {
+            // Note: log-format is intentionally left to parse_log_format() because test_server_config.cpp:189
+            // checks that ServerSettings::load({"--log-format", "xml"}) succeeds before parse_log_format() throws.
+            if (o.name == "prompt-cache") check_enum({"on", "ram", "off"}, "on, ram or off");
+            else if (o.name == "low-memory") check_enum({"adapt", "fail"}, "adapt or fail");
+            else if (o.name == "gdn-precision") check_enum({"exact", "fast", "half", "half-u"}, "exact, fast, half or half-u");
+            else if (o.name == "attention-precision") check_enum({"bf16", "fast", "bf16x2", "exact"}, "bf16 (alias fast) or bf16x2 (alias exact)");
+            else if (o.name == "kv-cache") check_enum({"bf16", "q8"}, "bf16 or q8");
+            else if (o.name == "mtp-gate-rule" || o.name == "sampled-gate") check_enum({"cost", "margin"}, "cost or margin");
+            else if (o.name == "mtp-lut-mode") check_enum({"auto", "static"}, "auto or static");
+            else if (o.name == "mtp-speculative") check_enum({"auto", "on", "off"}, "auto, on or off");
+            else if (o.name == "log-level") check_enum({"error", "warn", "info", "debug"}, "error, warn, info or debug");
+            else if (o.name == "think-nudge-wording") check_enum({"commit", "decide"}, "commit or decide");
+        }
         break;
     }
 }
@@ -168,7 +191,8 @@ void ServerSettings::load_file(const std::string &raw_path) {
         validate(target_i, value, where);
         const ConfigOption::Kind k = options_[target_i].kind;
         std::string resolved = value;
-        if (k == ConfigOption::Kind::Path || (k == ConfigOption::Kind::PathOrOff && value != "off")) {
+        if (k == ConfigOption::Kind::Path ||
+            (k == ConfigOption::Kind::PathOrOff && value != "off" && !(options_[target_i].name == "vision" && value == "on"))) {
             resolved = expand_tilde(value, where + ": " + key);
             FAF_CHECK(resolved[0] == '/', where, ": ", key, " = '", value,
                         "' is relative; expected an absolute path or ~/... (a file's paths can't depend on the working directory)");
@@ -236,7 +260,8 @@ void ServerSettings::load(const std::vector<std::string> &args) {
         validate(target_i, v, "command line");
         std::string resolved = v;
         const ConfigOption::Kind opt_kind = options_[target_i].kind;
-        if (opt_kind == ConfigOption::Kind::Path || (opt_kind == ConfigOption::Kind::PathOrOff && v != "off"))
+        if (opt_kind == ConfigOption::Kind::Path ||
+            (opt_kind == ConfigOption::Kind::PathOrOff && v != "off" && !(options_[target_i].name == "vision" && v == "on")))
             resolved = expand_tilde(v, "command line: " + k);
         flagged[target_i] = true;
         flagged[i] = true;
@@ -325,9 +350,9 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "converted weights (.faf); the shipping layout U - gdn_in - g128 by default"},
         {"ngram", K::Path, 0, 0, models_dir + "/converted/Qwen3.8-Flash-Next.ngram-q8/ngram.table",
          "the n-gram table (int8 rows)"},
-        {"vision", K::OnOff, 0, 0, "on",
-         "image input: load vision.faf from the weights directory and allow image parts (data: URLs only); "
-         "off rejects image parts with 400, loads no vision tower, and serves no image kernels"},
+        {"vision", K::PathOrOff, 0, 0, "off",
+         "image input: path to vision.faf / vision.strixw (off = disabled; legacy 'on' loads sibling vision.faf beside --weights, "
+         "or vision.strixw fallback on Qwen models); allows image parts (data: URLs only)"},
         {"vision-preprocess-limit", K::Int, 1, 16, "2",
          "how many images may decode / resize / pack at once (on the request threads; each one's worst case "
          "is a few hundred MB of transient host RAM): an image request past the limit is refused with a "
@@ -393,7 +418,8 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"prefix-index", K::OnOff, 0, 0, "on",
          "GPU paged KV prefix index: share page-aligned prefixes across requests (off = disable probe and publish so --prompt-cache off stays strictly cached=0 at aligned chunk sizes)"},
         {"prompt-cache-dir", K::Path, 0, 0, models_dir + "/prompt-cache", "the disk prompt cache's directory"},
-        {"prompt-cache-gib", K::Int, 0, 1 << 16, "128", "the disk prompt cache's cap in GiB; 0 = no prompt cache"},
+        {"prompt-cache-gib", K::Int, 0, 1 << 16, "128",
+         "the disk prompt cache's cap in GiB; when prompt-cache = on, 0 disables both RAM and disk tiers (use prompt-cache = ram for RAM only)"},
         {"prompt-cache-ram-margin-gib", K::Int, 0, 1 << 12, "8",
          "RAM tier: keep MemAvailable above this many GiB"},
         {"low-memory", K::Text, 0, 0, "adapt",
@@ -436,7 +462,7 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"mtp-gate-rule", K::Text, 0, 0, "cost",
          "MTP gate rule for greedy (T = 0): cost or margin (both produce identical lossless greedy output)"},
         {"sampled-gate", K::Text, 0, 0, "cost", "MTP gate rule for sampling (T > 0): cost or margin"},
-        {"mtp-lut-mode", K::Text, 0, 0, "auto", "MTP cost-gating acceptance model: auto (online LUT) or static (alpha/beta/bias)"},
+        {"mtp-lut-mode", K::Text, 0, 0, "auto", "MTP cost-gating acceptance model: auto (online LUT) or static (mtp-alpha/mtp-beta/mtp-bias)"},
         {"mtp-speculative", K::Text, 0, 0, "auto",
          "Leviathan lossless speculative sampling at T > 0 (exact target distribution; never runs at T = 0, "
          "bit-identity untouched): auto (on when T > 0 and backend exposes draft candidates; works with any "

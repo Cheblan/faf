@@ -71,9 +71,10 @@ func interfaceAddresses() ([]interfaceAddress, error) {
 func (a *app) startPanel(host string, port int) (*panelServer, error) {
 	a.configMu.Lock()
 	defer a.configMu.Unlock()
+	cfgPath := a.activeWebuiConfigPath()
 	cfg, err := a.readWebuiConfigLocked()
 	if err != nil {
-		return nil, fmt.Errorf("cannot load %s: %w", a.webuiConfigPath(), err)
+		return nil, fmt.Errorf("cannot load %s: %w", cfgPath, err)
 	}
 	a.defaultListenHost, a.defaultListenPort = host, port
 	a.listenHost, a.listenPort = a.listenAddress(cfg)
@@ -81,7 +82,7 @@ func (a *app) startPanel(host string, port int) (*panelServer, error) {
 	a.network = s
 	s.current, err = s.bind(a.listenHost, a.listenPort)
 	if err != nil {
-		return nil, fmt.Errorf("cannot listen on %s:%d (check --host, --port and %s): %w", a.listenHost, a.listenPort, a.webuiConfigPath(), err)
+		return nil, fmt.Errorf("cannot listen on %s:%d (check --host, --port and %s): %w", a.listenHost, a.listenPort, cfgPath, err)
 	}
 	if port == 0 && cfg.ListenPort == 0 {
 		_, actualPort, _ := net.SplitHostPort(s.current.Addr)

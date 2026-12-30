@@ -3,6 +3,7 @@ import CloseRounded from '@mui/icons-material/CloseRounded';
 import DeleteOutlineRounded from '@mui/icons-material/DeleteOutlineRounded';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import ErrorOutlineRounded from '@mui/icons-material/ErrorOutlineRounded';
+import ExpandMoreRounded from '@mui/icons-material/ExpandMoreRounded';
 import OpenInNewRounded from '@mui/icons-material/OpenInNewRounded';
 import SearchRounded from '@mui/icons-material/SearchRounded';
 import Alert from '@mui/material/Alert';
@@ -11,6 +12,7 @@ import Button from '@mui/material/Button';
 import Checkbox from '@mui/material/Checkbox';
 import Chip from '@mui/material/Chip';
 import CircularProgress from '@mui/material/CircularProgress';
+import Collapse from '@mui/material/Collapse';
 import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
@@ -23,7 +25,9 @@ import MenuItem from '@mui/material/MenuItem';
 import Tab from '@mui/material/Tab';
 import Tabs from '@mui/material/Tabs';
 import TextField from '@mui/material/TextField';
+import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
+import useMediaQuery from '@mui/material/useMediaQuery';
 import { useEffect, useRef, useState } from 'react';
 import { cardSurface, mono } from './theme.jsx';
 import { api, gib, usePoll } from './util.js';
@@ -43,19 +47,57 @@ function formatCount(n) {
   return String(n);
 }
 
-function RateBadge({ rateLimit }) {
-  if (!rateLimit || (rateLimit.remaining == null && !rateLimit.limited)) return null;
-  const label = rateLimit.limited
-    ? `HF API cooldown${rateLimit.reset_seconds ? ` · ${rateLimit.reset_seconds}s` : ''}`
-    : `HF API: ${rateLimit.remaining}${rateLimit.quota ? `/${rateLimit.quota}` : ''} left`;
+function formatPlural(n, singular, plural) {
+  const num = Number(n) || 0;
+  return `${formatCount(num)} ${num === 1 ? singular : plural}`;
+}
+
+function mergeLocal(prev, next) {
+  if (!prev) return next;
+  const hasDefaults = next?.defaults && (next.defaults.base || next.defaults.query);
+  return {
+    ...prev,
+    ...next,
+    resolved_arch: next?.resolved_arch || prev.resolved_arch || '',
+    defaults: hasDefaults ? next.defaults : prev.defaults,
+    arch_map: next?.arch_map || prev.arch_map,
+  };
+}
+
+function RateFooter({ rateLimit, searchRes }) {
+  const hasRate = rateLimit && (rateLimit.remaining != null || rateLimit.limited);
+  const hasSearchMeta = Boolean(searchRes);
+  if (!hasRate && !hasSearchMeta) return null;
+
+  const rateText = hasRate
+    ? rateLimit.limited
+      ? `Rate limited${rateLimit.reset_seconds ? ` (${rateLimit.reset_seconds}s reset)` : ''}`
+      : `HF API ${rateLimit.remaining}${rateLimit.quota ? `/${rateLimit.quota}` : ''} remaining`
+    : '';
+  const cacheText = hasSearchMeta
+    ? searchRes.cached
+      ? 'Cached result (0 API calls)'
+      : `${searchRes.requests_used} API ${searchRes.requests_used === 1 ? 'call' : 'calls'}`
+    : '';
+
+  const tooltip = [cacheText, rateText].filter(Boolean).join(' · ');
   return (
-    <Chip
-      size="small"
-      variant="outlined"
-      color={rateLimit.limited ? 'warning' : 'default'}
-      label={label}
-      sx={{ fontFamily: mono, fontSize: '0.72rem' }}
-    />
+    <Tooltip title={tooltip} placement="top">
+      <Typography
+        variant="caption"
+        color={rateLimit?.limited ? 'warning.main' : 'text.secondary'}
+        sx={{
+          fontSize: '0.7rem',
+          fontFamily: mono,
+          opacity: 0.85,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {[cacheText, rateText].filter(Boolean).join(' · ')}
+      </Typography>
+    </Tooltip>
   );
 }
 
@@ -93,7 +135,7 @@ function InspectDetails({ info }) {
         {info.cached && <Chip size="small" variant="outlined" label="cached" />}
       </Box>
       {info.base_model && (
-        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono }}>
+        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
           base: {info.base_model}
         </Typography>
       )}
@@ -109,21 +151,49 @@ function InspectDetails({ info }) {
   );
 }
 
+function inferLoraArch(entry) {
+  const hint = `${entry?.base_model || ''} ${entry?.name || ''} ${entry?.path || ''}`.toLowerCase();
+  if (hint.includes('mistral5') || hint.includes('nemochonk')) return 'mistral5';
+  if (hint.includes('qwen3.8') || hint.includes('qwen38') || hint.includes('flash-next') || hint.includes('qwen4exp')) return 'qwen4exp';
+  if (hint.includes('qwen4') || hint.includes('qwen4moe') || hint.includes('35b-a3b')) return 'qwen4moe';
+  return '';
+}
+
+function sameRepo(a, b) {
+  return String(a || '').toLowerCase() === String(b || '').toLowerCase();
+}
+
 export default function LoraBrowser({ open, onClose, arch, profileName, weightsPath, modelId, currentValue, onSelect, onPathsChanged }) {
+  const isMobile = useMediaQuery((theme) => theme.breakpoints.down('sm'));
   const [tab, setTab] = useState(0);
   const [local, setLocal] = useState(null);
   const [localErr, setLocalErr] = useState('');
   const [rateLimit, setRateLimit] = useState(null);
+  const [rateUpdatedAt, setRateUpdatedAt] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const autoSearchedRef = useRef('');
+  const directReqId = useRef(0);
+  const localReqId = useRef(0);
+  const contentRef = useRef(null);
+
+  function updateRateLimit(next) {
+    if (!next) return;
+    const now = Date.now();
+    setRateLimit(next);
+    setRateUpdatedAt(now);
+    setNowMs(now);
+  }
 
   const [baseRepo, setBaseRepo] = useState('');
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState('downloads');
   const [includeDeriv, setIncludeDeriv] = useState(false);
   const [showZeroDL, setShowZeroDL] = useState(false);
+  const [filtersOpenMobile, setFiltersOpenMobile] = useState(false);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchErr, setSearchErr] = useState('');
   const [searchRes, setSearchRes] = useState(null);
+  const [searchedBase, setSearchedBase] = useState('');
 
   const [directRepo, setDirectRepo] = useState('');
   const [directInfo, setDirectInfo] = useState(null);
@@ -135,51 +205,75 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   const [inspectErrs, setInspectErrs] = useState({});
   const [selectedSubs, setSelectedSubs] = useState({});
   const [dlErr, setDlErr] = useState('');
+  const [dlBusy, setDlBusy] = useState(false);
+  const dlBusyRef = useRef(false);
   const [delBusy, setDelBusy] = useState('');
   const defaultsApplied = useRef('');
+  const userEditedSearchRef = useRef(false);
+  const userSearchedRef = useRef(false);
 
   const job = local?.job;
   const downloading = job?.state === 'downloading';
   const prevState = useRef('');
 
+  function buildContextQs() {
+    const params = new URLSearchParams();
+    if (arch) params.set('arch', arch);
+    if (profileName) params.set('profile', profileName);
+    if (weightsPath) params.set('weights', weightsPath);
+    if (modelId) params.set('model_id', modelId);
+    const s = params.toString();
+    return s ? `?${s}` : '';
+  }
+
+  function applyCompletedJob(nextJob) {
+    if (!nextJob || nextJob.state !== 'complete') return;
+    onPathsChanged?.(nextJob);
+    setSearchRes((prev) => {
+      if (!prev?.items) return prev;
+      return {
+        ...prev,
+        items: prev.items.map((it) =>
+          sameRepo(it.id, nextJob.repo) && (it.subfolder || '') === (nextJob.subfolder || '')
+            ? { ...it, installed: true, local_path: nextJob.path }
+            : it,
+        ),
+      };
+    });
+    setDirectInfo((prev) =>
+      prev && sameRepo(prev.repo, nextJob.repo) && (prev.subfolder || '') === (nextJob.subfolder || '')
+        ? { ...prev, installed: true, local_path: nextJob.path }
+        : prev,
+    );
+  }
+
   async function loadLocal() {
+    const reqId = ++localReqId.current;
     try {
-      const params = new URLSearchParams();
-      if (arch) params.set('arch', arch);
-      if (profileName) params.set('profile', profileName);
-      if (weightsPath) params.set('weights', weightsPath);
-      if (modelId) params.set('model_id', modelId);
-      const qs = params.toString() ? `?${params.toString()}` : '';
-      const data = await api(`/api/loras${qs}`);
-      setLocal(data);
+      const data = await api(`/api/loras${buildContextQs()}`);
+      if (reqId !== localReqId.current) return;
+      setLocal((prev) => mergeLocal(prev, data));
       setLocalErr('');
-      if (data.rate_limit) setRateLimit(data.rate_limit);
+      if (data.rate_limit) updateRateLimit(data.rate_limit);
       const key = `${data.resolved_arch || arch || ''}|${profileName || ''}|${weightsPath || ''}`;
       if (data.defaults && defaultsApplied.current !== key) {
         defaultsApplied.current = key;
-        setBaseRepo(data.defaults.base || '');
-        setQuery(data.defaults.query || '');
-        setSearchRes(null);
-        setSearchErr('');
+        if (!userEditedSearchRef.current && !userSearchedRef.current) {
+          setBaseRepo(data.defaults.base || '');
+          setQuery(data.defaults.query || '');
+          setSearchRes(null);
+          setSearchErr('');
+        }
       }
       if (prevState.current === 'downloading' && data.job?.state && data.job.state !== 'downloading') {
-        if (data.job.state === 'complete') {
-          onPathsChanged?.();
-          setSearchRes((prev) => {
-            if (!prev?.items) return prev;
-            return {
-              ...prev,
-              items: prev.items.map((it) =>
-                it.id === data.job.repo && (it.subfolder || '') === (data.job.subfolder || '')
-                  ? { ...it, installed: true, local_path: data.job.path }
-                  : it,
-              ),
-            };
-          });
-        }
+        applyCompletedJob(data.job);
+      } else if (data.job?.state === 'complete' && data.job.path) {
+        // Also notify parent if a download finished while the dialog was closed.
+        onPathsChanged?.(data.job);
       }
       prevState.current = data.job?.state || '';
     } catch (e) {
+      if (reqId !== localReqId.current) return;
       setLocalErr(e.message || 'Could not load local LoRAs.');
     }
   }
@@ -195,10 +289,38 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     const q = local?.defaults?.query?.trim() || '';
     if (!base && !q) return;
     const key = `${local?.resolved_arch || ''}|${base}|${q}`;
-    if (autoSearchedRef.current === key) return;
+    if (autoSearchedRef.current === key || userSearchedRef.current || userEditedSearchRef.current) return;
+    if (searchRes) {
+      autoSearchedRef.current = key;
+      return;
+    }
     autoSearchedRef.current = key;
     runSearch(undefined, base, q);
   }, [open, tab, local?.resolved_arch, local?.defaults?.base, local?.defaults?.query]);
+
+  useEffect(() => {
+    if (dlErr && contentRef.current) {
+      contentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [dlErr]);
+
+  const rawReset = Number(rateLimit?.reset_seconds) || 0;
+  const elapsedSec = rateUpdatedAt ? Math.max(0, Math.floor((nowMs - rateUpdatedAt) / 1000)) : 0;
+  const remainingReset = rateLimit?.limited && rawReset > 0 ? Math.max(0, rawReset - elapsedSec) : 0;
+  const countdownActive = Boolean(open && rateLimit?.limited && remainingReset > 0);
+
+  useEffect(() => {
+    if (!countdownActive) return undefined;
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [countdownActive]);
+
+  const displayRateLimit =
+    rateLimit?.limited && rawReset > 0
+      ? remainingReset === 0
+        ? { ...rateLimit, limited: false, remaining: null, reset_seconds: null }
+        : { ...rateLimit, reset_seconds: remainingReset }
+      : rateLimit;
 
   usePoll(loadLocal, 700, open && downloading, job?.id || '');
 
@@ -210,6 +332,14 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     if (!b && !q) {
       setSearchErr('Enter a base model repo or a search query.');
       return;
+    }
+    const defBase = local?.defaults?.base?.trim() || '';
+    const defQ = local?.defaults?.query?.trim() || '';
+    if (e) {
+      userSearchedRef.current = true;
+      if (defBase || defQ) {
+        autoSearchedRef.current = `${local?.resolved_arch || ''}|${defBase}|${defQ}`;
+      }
     }
     setSearchBusy(true);
     setSearchErr('');
@@ -223,8 +353,10 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       if (includeDeriv) params.set('derivatives', '1');
       const res = await api(`/api/loras/search?${params.toString()}`);
       setSearchRes(res);
-      if (res.rate_limit) setRateLimit(res.rate_limit);
+      setSearchedBase(b);
+      if (res.rate_limit) updateRateLimit(res.rate_limit);
     } catch (err) {
+      if (err.status === 429) loadLocal();
       setSearchErr(err.message || 'Search failed.');
     } finally {
       setSearchBusy(false);
@@ -240,8 +372,9 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       if (subfolder) qs.set('subfolder', subfolder);
       const res = await api(`/api/loras/inspect?${qs.toString()}`);
       setInspections((m) => ({ ...m, [key]: res }));
-      if (res.rate_limit) setRateLimit(res.rate_limit);
+      if (res.rate_limit) updateRateLimit(res.rate_limit);
     } catch (err) {
+      if (err.status === 429) loadLocal();
       setInspectErrs((m) => ({ ...m, [key]: err.message || 'Inspect failed.' }));
     } finally {
       setInspectBusy((m) => ({ ...m, [key]: false }));
@@ -250,40 +383,57 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
 
   async function inspectDirect(e) {
     e?.preventDefault();
+    if (directBusy) return;
     const val = directRepo.trim();
     if (!val) return;
+    const reqId = ++directReqId.current;
     setDirectBusy(true);
     setDirectErr('');
     setDirectInfo(null);
     try {
       const res = await api(`/api/loras/inspect?repo=${encodeURIComponent(val)}`);
+      if (reqId !== directReqId.current) return;
       setDirectInfo(res);
-      if (res.rate_limit) setRateLimit(res.rate_limit);
+      if (res.rate_limit) updateRateLimit(res.rate_limit);
     } catch (err) {
+      if (reqId !== directReqId.current) return;
+      if (err.status === 429) loadLocal();
       setDirectErr(err.message || 'Inspect failed.');
     } finally {
-      setDirectBusy(false);
+      if (reqId === directReqId.current) setDirectBusy(false);
     }
   }
 
   async function startDownload(repo, revision = '', subfolder = '') {
+    if (dlBusyRef.current) return;
+    dlBusyRef.current = true;
+    setDlBusy(true);
     setDlErr('');
     try {
-      const next = await api('/api/loras/download', {
+      const next = await api(`/api/loras/download${buildContextQs()}`, {
         method: 'POST',
         body: { repo, revision, subfolder },
       });
-      setLocal(next);
+      localReqId.current++;
+      setLocal((prev) => mergeLocal(prev, next));
+      if (next.job?.state === 'complete') applyCompletedJob(next.job);
       prevState.current = next.job?.state || 'downloading';
     } catch (err) {
+      if (err.status === 429) loadLocal();
       setDlErr(err.message || 'Could not start download.');
+    } finally {
+      dlBusyRef.current = false;
+      setDlBusy(false);
     }
   }
 
   async function cancelDownload() {
     try {
-      const next = await api('/api/loras/download/cancel', { method: 'POST', body: {} });
-      setLocal(next);
+      const next = await api(`/api/loras/download/cancel${buildContextQs()}`, { method: 'POST', body: {} });
+      localReqId.current++;
+      setLocal((prev) => mergeLocal(prev, next));
+      if (next.job?.state === 'complete') applyCompletedJob(next.job);
+      prevState.current = next.job?.state || '';
     } catch (err) {
       setDlErr(err.message || 'Could not cancel download.');
     }
@@ -296,6 +446,28 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     try {
       await api(`/api/loras/${encodeURIComponent(entry.dir)}`, { method: 'DELETE' });
       if (currentValue === entry.path) onSelect('off');
+      setLocal((prev) =>
+        prev?.items
+          ? { ...prev, items: prev.items.filter((e) => e.path !== entry.path && e.dir !== entry.dir) }
+          : prev,
+      );
+      setSearchRes((prev) => {
+        if (!prev?.items) return prev;
+        const entrySub = entry.subfolder || '';
+        return {
+          ...prev,
+          items: prev.items.map((it) => {
+            const matchPath = Boolean(entry.path && it.local_path === entry.path);
+            const matchRepoSub = Boolean(entry.repo && sameRepo(it.id, entry.repo) && (it.subfolder || '') === entrySub);
+            return matchPath || matchRepoSub ? { ...it, installed: false, local_path: undefined } : it;
+          }),
+        };
+      });
+      setDirectInfo((prev) =>
+        prev && entry.path && prev.local_path === entry.path
+          ? { ...prev, installed: false, local_path: undefined }
+          : prev,
+      );
       onPathsChanged?.();
       await loadLocal();
     } catch (err) {
@@ -311,18 +483,29 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   }
 
   const percent = downloading && job.total > 0 ? Math.min(100, Math.floor((100 * job.bytes) / job.total)) : null;
+  const resolvedArch = local?.resolved_arch || arch;
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth scroll="paper">
-      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1.25, px: 3, py: 2 }}>
-        <Box sx={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 1 }}>
-          <Typography variant="h6" component="span" sx={{ lineHeight: 1.2 }}>LoRA Adapters</Typography>
-          {(local?.resolved_arch || arch) && (
-            <Chip size="small" variant="outlined" label={local?.resolved_arch || arch} sx={{ fontFamily: mono, fontSize: '0.72rem' }} />
+      <DialogTitle
+        sx={{
+          display: 'flex',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 1,
+          px: { xs: 2, sm: 3 },
+          py: 1.75,
+        }}
+      >
+        <Box sx={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1 }}>
+          <Typography variant="h6" component="span" sx={{ lineHeight: 1.2, whiteSpace: 'nowrap' }}>
+            LoRA Adapters
+          </Typography>
+          {resolvedArch && (
+            <Chip size="small" variant="outlined" label={resolvedArch} sx={{ fontFamily: mono, fontSize: '0.72rem' }} />
           )}
         </Box>
-        <RateBadge rateLimit={rateLimit} />
-        <IconButton aria-label="Close" onClick={onClose} size="small" sx={{ mr: -0.5 }}>
+        <IconButton aria-label="Close" onClick={onClose} size="small" sx={{ mr: -0.5, flexShrink: 0 }}>
           <CloseRounded />
         </IconButton>
       </DialogTitle>
@@ -330,374 +513,544 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       <Tabs
         value={tab}
         onChange={(_, v) => setTab(v)}
-        sx={{ px: 3, borderTop: 1, borderBottom: 1, borderColor: 'divider', minHeight: 44 }}
+        sx={{ px: { xs: 2, sm: 3 }, borderTop: 1, borderBottom: 1, borderColor: 'divider', minHeight: 44 }}
       >
-        <Tab label={`Installed (${local?.items?.length ?? 0})`} sx={{ minHeight: 44 }} />
+        <Tab label={local ? `Installed (${local.items?.length ?? 0})` : 'Installed'} sx={{ minHeight: 44 }} />
         <Tab label="Browse Hugging Face" sx={{ minHeight: 44 }} />
       </Tabs>
 
-      <DialogContent sx={{ px: 3, py: 2.5 }}>
+      <DialogContent ref={contentRef} sx={{ px: { xs: 2, sm: 3 }, py: 2.25 }}>
         <Box sx={{ display: 'grid', gap: 2 }}>
-        {/* Active / last download banner */}
-        {job?.state && (
-          <Box sx={[cardSurface('neutral'), { p: 1.5, borderRadius: '14px', display: 'grid', gap: 0.75 }]}>
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-              <Typography variant="subtitle2" sx={{ flex: 1, fontFamily: mono, overflowWrap: 'anywhere' }}>
-                {job.repo}
-                {job.state === 'downloading' && ` · ${job.phase || 'downloading'}`}
-                {job.state === 'complete' && ' · ready'}
-                {job.state === 'cancelled' && ' · cancelled'}
-                {job.state === 'failed' && ' · failed'}
-              </Typography>
+          {/* Active / last download banner */}
+          {job?.state && (
+            <Box sx={[cardSurface('neutral'), { p: 1.5, borderRadius: '14px', display: 'grid', gap: 0.75 }]}>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                <Typography variant="subtitle2" sx={{ flex: 1, fontFamily: mono, overflowWrap: 'anywhere' }}>
+                  {job.repo}
+                  {job.state === 'downloading' && ` · ${job.phase || 'downloading'}`}
+                  {job.state === 'complete' && ' · ready'}
+                  {job.state === 'cancelled' && ' · cancelled'}
+                  {job.state === 'failed' && ' · failed'}
+                </Typography>
+                {job.state === 'downloading' && (
+                  <Button size="small" color="warning" onClick={cancelDownload}>Cancel</Button>
+                )}
+                {job.state === 'complete' && job.path && (
+                  <Button size="small" variant="contained" onClick={() => pickPath(job.path)}>Use in profile</Button>
+                )}
+              </Box>
               {job.state === 'downloading' && (
-                <Button size="small" color="warning" onClick={cancelDownload}>Cancel</Button>
+                <>
+                  <LinearProgress variant={percent != null ? 'determinate' : 'indeterminate'} value={percent ?? 0} />
+                  <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono }}>
+                    {job.file}: {formatBytes(job.bytes)}{job.total > 0 ? ` / ${formatBytes(job.total)} (${percent}%)` : ''}
+                  </Typography>
+                </>
               )}
-              {job.state === 'complete' && job.path && (
-                <Button size="small" variant="contained" onClick={() => pickPath(job.path)}>Use in profile</Button>
+              {job.state === 'failed' && job.error && (
+                <Typography variant="caption" color="error">{job.error}</Typography>
               )}
             </Box>
-            {job.state === 'downloading' && (
-              <>
-                <LinearProgress variant={percent != null ? 'determinate' : 'indeterminate'} value={percent ?? 0} />
-                <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono }}>
-                  {job.file}: {formatBytes(job.bytes)}{job.total > 0 ? ` / ${formatBytes(job.total)} (${percent}%)` : ''}
-                </Typography>
-              </>
-            )}
-            {job.state === 'failed' && job.error && (
-              <Typography variant="caption" color="error">{job.error}</Typography>
-            )}
-          </Box>
-        )}
+          )}
 
-        {dlErr && <Alert severity="error">{dlErr}</Alert>}
+          {dlErr && <Alert severity="error" onClose={() => setDlErr('')}>{dlErr}</Alert>}
+          {localErr && <Alert severity="error" onClose={() => setLocalErr('')}>{localErr}</Alert>}
 
-        {tab === 0 && (
-          <Box sx={{ display: 'grid', gap: 1.25 }}>
-            {localErr && <Alert severity="error">{localErr}</Alert>}
-            {local?.managed_root && (
-              <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
-                Downloads folder: {local.managed_root}
-                {local.hf_token_set ? ' · HF_TOKEN configured' : ''}
-              </Typography>
-            )}
-            {!local?.items?.length && (
-              <Box sx={[cardSurface('neutral'), { p: 3, textAlign: 'center', borderRadius: '14px' }]}>
-                <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-                  No local LoRA adapters found yet.
+          {tab === 0 && (
+            <Box sx={{ display: 'grid', gap: 1.25 }}>
+              {local?.managed_root && (
+                <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
+                  Downloads folder: {local.managed_root}
+                  {local.hf_token_set ? ' · HF_TOKEN configured' : ''}
                 </Typography>
-                <Button variant="tonal" size="small" onClick={() => setTab(1)}>Browse Hugging Face</Button>
-              </Box>
-            )}
-            {local?.items?.map((entry) => {
-              const selected = currentValue === entry.path;
-              return (
-                <Box
-                  key={entry.path}
-                  sx={[
-                    cardSurface('neutral'),
-                    {
-                      p: 1.5,
-                      borderRadius: '14px',
-                      border: selected ? 2 : 1,
-                      borderColor: selected ? 'md.primary' : 'md.outlineVariant',
-                      display: 'grid',
-                      gap: 0.75,
-                    },
-                  ]}
-                >
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-                    <Typography variant="subtitle2" sx={{ flex: 1, minWidth: 160, fontFamily: mono, overflowWrap: 'anywhere' }}>
-                      {entry.name}
-                    </Typography>
-                    <Button
-                      size="small"
-                      variant={selected ? 'outlined' : 'contained'}
-                      onClick={() => pickPath(entry.path)}
-                    >
-                      {selected ? 'Selected' : 'Use'}
-                    </Button>
-                    {entry.deletable && (
-                      <IconButton
-                        size="small"
-                        aria-label={`Delete ${entry.name}`}
-                        disabled={delBusy === entry.dir || entry.in_use?.length > 0}
-                        title={entry.in_use?.length ? `Referenced by ${entry.in_use.join(', ')}` : 'Delete downloaded LoRA'}
-                        onClick={() => deleteLora(entry)}
-                      >
-                        {delBusy === entry.dir ? <CircularProgress size={16} /> : <DeleteOutlineRounded fontSize="small" />}
-                      </IconButton>
-                    )}
-                  </Box>
-                  <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, alignItems: 'center' }}>
-                    <Chip
-                      size="small"
-                      color={entry.compatible ? 'success' : 'error'}
-                      variant="outlined"
-                      label={entry.compatible ? 'Compatible' : 'Incompatible'}
-                    />
-                    {entry.rank > 0 && <Chip size="small" variant="outlined" label={`r=${entry.rank}`} />}
-                    {entry.alpha > 0 && <Chip size="small" variant="outlined" label={`alpha=${entry.alpha}`} />}
-                    <Chip size="small" variant="outlined" label={formatBytes(entry.size_bytes)} />
-                    <Chip size="small" variant="outlined" label={entry.managed ? 'managed' : 'external'} />
-                  </Box>
-                  <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
-                    {entry.path}
+              )}
+              {local === null && !localErr && (
+                <Box sx={[cardSurface('neutral'), { p: 3, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1.25, borderRadius: '14px' }]}>
+                  <CircularProgress size={18} />
+                  <Typography variant="body2" color="text.secondary">
+                    Loading local LoRA adapters…
                   </Typography>
-                  {entry.base_model && (
-                    <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono }}>
-                      base: {entry.base_model}
-                    </Typography>
-                  )}
-                  {entry.reasons?.length > 0 && (
-                    <Typography variant="caption" color="error">
-                      {entry.reasons.join(' · ')}
-                    </Typography>
-                  )}
                 </Box>
-              );
-            })}
-          </Box>
-        )}
+              )}
+              {local !== null && !local.items?.length && !localErr && (
+                <Box sx={[cardSurface('neutral'), { p: 3, textAlign: 'center', borderRadius: '14px' }]}>
+                  <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+                    No local LoRA adapters found yet.
+                  </Typography>
+                  <Button variant="tonal" size="small" onClick={() => setTab(1)}>Browse Hugging Face</Button>
+                </Box>
+              )}
+              {(() => {
+                const targetArch = String(local?.resolved_arch || arch || '').trim().toLowerCase();
+                const items = [...(local?.items || [])].sort((a, b) => {
+                  const aArch = inferLoraArch(a);
+                  const bArch = inferLoraArch(b);
+                  const aMis = targetArch && aArch && aArch !== targetArch ? 1 : 0;
+                  const bMis = targetArch && bArch && bArch !== targetArch ? 1 : 0;
+                  return aMis - bMis;
+                });
+                return items.map((entry) => {
+                  const selected = currentValue === entry.path;
+                  const entryArch = inferLoraArch(entry);
+                  const archMismatch = Boolean(targetArch && entryArch && entryArch !== targetArch);
+                  return (
+                    <Box
+                      key={entry.path}
+                      sx={[
+                        cardSurface('neutral'),
+                        {
+                          p: 1.5,
+                          borderRadius: '14px',
+                          border: selected ? 2 : 1,
+                          borderColor: selected ? 'md.primary' : 'md.outlineVariant',
+                          opacity: archMismatch && !selected ? 0.72 : 1,
+                          display: 'grid',
+                          gap: 0.75,
+                        },
+                      ]}
+                    >
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                        <Typography variant="subtitle2" sx={{ flex: 1, minWidth: 160, fontFamily: mono, overflowWrap: 'anywhere' }}>
+                          {entry.name}
+                        </Typography>
+                        <Button
+                          size="small"
+                          variant={selected || archMismatch ? 'outlined' : 'contained'}
+                          color={archMismatch && !selected ? 'warning' : 'primary'}
+                          onClick={() => pickPath(entry.path)}
+                        >
+                          {selected ? 'Selected' : archMismatch ? 'Use anyway' : 'Use'}
+                        </Button>
+                      {entry.deletable && (
+                        <Tooltip title={entry.in_use?.length ? `Referenced by ${entry.in_use.join(', ')}` : 'Delete downloaded LoRA'}>
+                          <span>
+                            <IconButton
+                              size="small"
+                              aria-label={`Delete ${entry.name}`}
+                              disabled={delBusy === entry.dir || entry.in_use?.length > 0}
+                              onClick={() => deleteLora(entry)}
+                            >
+                              {delBusy === entry.dir ? <CircularProgress size={16} /> : <DeleteOutlineRounded fontSize="small" />}
+                            </IconButton>
+                          </span>
+                        </Tooltip>
+                      )}
+                    </Box>
+                    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, alignItems: 'center' }}>
+                      <Chip
+                        size="small"
+                        color={!entry.compatible ? 'error' : archMismatch ? 'warning' : 'success'}
+                        variant="outlined"
+                        label={
+                          !entry.compatible
+                            ? 'Incompatible'
+                            : archMismatch
+                              ? `For ${entryArch} (not ${targetArch})`
+                              : 'Compatible'
+                        }
+                      />
+                      {entry.rank > 0 && <Chip size="small" variant="outlined" label={`r=${entry.rank}`} />}
+                      {entry.alpha > 0 && <Chip size="small" variant="outlined" label={`alpha=${entry.alpha}`} />}
+                      <Chip size="small" variant="outlined" label={formatBytes(entry.size_bytes)} />
+                      <Chip size="small" variant="outlined" label={entry.managed ? 'managed' : 'external'} />
+                    </Box>
+                    <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
+                      {entry.path}
+                    </Typography>
+                    {entry.base_model && (
+                      <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
+                        base: {entry.base_model}
+                      </Typography>
+                    )}
+                    {entry.reasons?.length > 0 && (
+                      <Typography variant="caption" color="error">
+                        {entry.reasons.join(' · ')}
+                      </Typography>
+                    )}
+                    </Box>
+                  );
+                });
+              })()}
+            </Box>
+          )}
 
-        {tab === 1 && (
-          <Box sx={{ display: 'grid', gap: 1.5 }}>
-            <Typography variant="caption" color="text.secondary">
-              Only repos containing both <code>adapter_config.json</code> and <code>adapter_model.safetensors</code> (root or subfolder) are shown — checked in 1 HF API call (2 with derivatives, 10 min cache).
-            </Typography>
+          {tab === 1 && (
+            <Box sx={{ display: 'grid', gap: 1.5 }}>
+              <Typography variant="caption" color="text.secondary">
+                Shows repos containing both <code>adapter_config.json</code> and <code>adapter_model.safetensors</code>. Default search runs once when opening this tab (results cached 10 min); change filters and click Search HF to run a new search.
+              </Typography>
 
-            {/* Structured HF search */}
-            <Box
-              component="form"
-              onSubmit={runSearch}
-              sx={[cardSurface('neutral'), { p: 1.75, pt: 2.5, borderRadius: '14px', display: 'grid', gap: 1.25 }]}
-            >
-              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1.2fr 1fr 140px' }, gap: 1.25, alignItems: 'center', '& .MuiOutlinedInput-root': { minHeight: 40 } }}>
+              {/* Structured HF search */}
+              <Box
+                component="form"
+                onSubmit={runSearch}
+                sx={[cardSurface('neutral'), { p: 1.75, borderRadius: '14px', display: 'grid', gap: 1.25 }]}
+              >
+                {(() => {
+                  const baseField = (
+                    <TextField
+                      size="small"
+                      label="Base model repo"
+                      placeholder="Qwen/Qwen4-35B-A3B"
+                      value={baseRepo}
+                      onChange={(e) => {
+                        userEditedSearchRef.current = true;
+                        setBaseRepo(e.target.value);
+                      }}
+                      slotProps={{
+                        inputLabel: { shrink: true },
+                        input: { notched: true },
+                        htmlInput: { spellCheck: false, autoComplete: 'off', style: { fontFamily: mono, fontSize: '0.8125rem' } },
+                      }}
+                    />
+                  );
+                  const queryField = (
+                    <TextField
+                      size="small"
+                      label="Search / derivative filter"
+                      placeholder="Qwen4-35B-A3B"
+                      value={query}
+                      onChange={(e) => {
+                        userEditedSearchRef.current = true;
+                        setQuery(e.target.value);
+                      }}
+                      slotProps={{
+                        inputLabel: { shrink: true },
+                        input: { notched: true },
+                        htmlInput: { spellCheck: false, autoComplete: 'off' },
+                      }}
+                    />
+                  );
+                  const sortField = (
+                    <TextField
+                      select
+                      size="small"
+                      label="Sort"
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value)}
+                      slotProps={{
+                        inputLabel: { shrink: true },
+                        input: { notched: true },
+                      }}
+                    >
+                      <MenuItem value="downloads">Downloads</MenuItem>
+                      <MenuItem value="likes">Likes</MenuItem>
+                      <MenuItem value="lastModified">Recent</MenuItem>
+                    </TextField>
+                  );
+                  const derivToggle = (
+                    <FormControlLabel
+                      control={<Checkbox size="small" checked={includeDeriv} onChange={(e) => setIncludeDeriv(e.target.checked)} />}
+                      label={<Typography variant="body2">Include derivatives</Typography>}
+                    />
+                  );
+                  const zeroDlToggle = (
+                    <FormControlLabel
+                      control={<Checkbox size="small" checked={showZeroDL} onChange={(e) => setShowZeroDL(e.target.checked)} />}
+                      label={<Typography variant="body2">Show 0-download repos</Typography>}
+                    />
+                  );
+                  const searchBtn = (
+                    <Button type="submit" size={isMobile ? 'small' : 'medium'} variant="contained" startIcon={<SearchRounded />} loading={searchBusy}>
+                      Search HF
+                    </Button>
+                  );
+
+                  if (isMobile) {
+                    return (
+                      <>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                          <Button
+                            size="small"
+                            variant="text"
+                            aria-expanded={filtersOpenMobile}
+                            onClick={() => setFiltersOpenMobile((v) => !v)}
+                            endIcon={
+                              <ExpandMoreRounded
+                                sx={{
+                                  fontSize: 18,
+                                  transform: filtersOpenMobile ? 'rotate(180deg)' : 'none',
+                                  transition: 'transform 150ms',
+                                }}
+                              />
+                            }
+                            sx={{ px: 0.75 }}
+                          >
+                            {filtersOpenMobile ? 'Hide filters' : 'Search filters'}
+                          </Button>
+                          <Box sx={{ flex: 1 }} />
+                          {searchBtn}
+                        </Box>
+                        <Collapse in={filtersOpenMobile}>
+                          <Box sx={{ display: 'grid', gap: 1.25, pt: 1, '& .MuiOutlinedInput-root': { minHeight: 40 } }}>
+                            {baseField}
+                            {queryField}
+                            {sortField}
+                            <Box sx={{ display: 'grid', gap: 0.25 }}>
+                              {derivToggle}
+                              {zeroDlToggle}
+                            </Box>
+                          </Box>
+                        </Collapse>
+                      </>
+                    );
+                  }
+
+                  return (
+                    <Box sx={{ display: 'grid', gap: 1.25, pt: 0.5 }}>
+                      <Box sx={{ display: 'grid', gridTemplateColumns: { sm: '1fr 1.1fr 120px', md: '1.2fr 1fr 140px' }, gap: 1.25, alignItems: 'center', '& .MuiOutlinedInput-root': { minHeight: 40 } }}>
+                        {baseField}
+                        {queryField}
+                        {sortField}
+                      </Box>
+                      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5 }}>
+                        {derivToggle}
+                        {zeroDlToggle}
+                        <Box sx={{ flex: 1 }} />
+                        {searchBtn}
+                      </Box>
+                    </Box>
+                  );
+                })()}
+              </Box>
+
+              {searchErr && <Alert severity="error">{searchErr}</Alert>}
+              {searchRes?.warning && <Alert severity="warning">{searchRes.warning}</Alert>}
+
+              {searchRes && (() => {
+                const allItems = searchRes.items || [];
+                const visibleItems = showZeroDL ? allItems : allItems.filter((it) => (it.downloads || 0) > 0);
+                const hiddenZero = allItems.length - visibleItems.length;
+                const displayBase = searchedBase.trim();
+                return (
+                  <Box sx={{ display: 'grid', gap: 1 }}>
+                    <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1, justifyContent: 'space-between' }}>
+                      <Typography variant="caption" color="text.secondary">
+                        {visibleItems.length} {visibleItems.length === 1 ? 'result' : 'results'}
+                        {hiddenZero > 0 ? ` (${hiddenZero} with 0 downloads hidden)` : ''}
+                      </Typography>
+                      {displayBase && (
+                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
+                          Base: {displayBase}
+                        </Typography>
+                      )}
+                    </Box>
+
+                    {visibleItems.length === 0 && (
+                      <Typography variant="body2" color="text.secondary">
+                        {hiddenZero > 0
+                          ? 'All matching repos have 0 downloads. Enable "Show 0-download repos" to inspect them.'
+                          : 'No matching PEFT LoRA repositories found. Try enabling "Include derivatives".'}
+                      </Typography>
+                    )}
+
+                    {visibleItems.map((item) => {
+                      const hasMultiSub = item.subfolders?.length > 1;
+                      const sub = hasMultiSub
+                        ? item.id in selectedSubs && item.subfolders.includes(selectedSubs[item.id])
+                          ? selectedSubs[item.id]
+                          : (item.subfolder || item.subfolders[0] || '')
+                        : (item.subfolder || '');
+                      const key = `${item.id}|${sub}`;
+                      const info = inspections[key];
+                      const isBusy = Boolean(inspectBusy[key]);
+                      const iErr = inspectErrs[key];
+                      const localMatch = local?.items?.find((e) => sameRepo(e.repo, item.id) && (e.subfolder || '') === sub);
+                      const isInstalled = hasMultiSub ? Boolean(localMatch) : (item.installed && (item.subfolder || '') === sub) || Boolean(localMatch);
+                      const installedPath = localMatch?.path || item.local_path;
+                      const showItemBase =
+                        item.base_model &&
+                        (!displayBase || item.base_model.trim().toLowerCase() !== displayBase.toLowerCase());
+
+                      return (
+                        <Box key={item.id} sx={[cardSurface('neutral'), { p: 1.5, borderRadius: '14px' }]}>
+                          <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1, flexWrap: 'wrap' }}>
+                            <Box sx={{ flex: 1, minWidth: 200 }}>
+                              <Link
+                                href={`https://huggingface.co/${item.id}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                underline="hover"
+                                sx={{ fontFamily: mono, fontSize: '0.85rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 0.4, overflowWrap: 'anywhere' }}
+                              >
+                                {item.id}
+                                <OpenInNewRounded sx={{ fontSize: 14, flexShrink: 0 }} />
+                              </Link>
+                              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, mt: 0.5, alignItems: 'center' }}>
+                                <Typography variant="caption" color="text.secondary">
+                                  {formatPlural(item.downloads, 'download', 'downloads')} · {formatPlural(item.likes, 'like', 'likes')}
+                                </Typography>
+                                {!hasMultiSub && sub && (
+                                  <Chip
+                                    size="small"
+                                    variant="outlined"
+                                    component="a"
+                                    clickable
+                                    href={`https://huggingface.co/${item.id}/tree/main/${sub}`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    label={`dir: ${sub}/`}
+                                    sx={{ fontFamily: mono, fontSize: '0.7rem' }}
+                                  />
+                                )}
+                                {item.source === 'derivative' && <Chip size="small" variant="outlined" label="derivative" />}
+                                {item.gated && <Chip size="small" color="warning" variant="outlined" label="gated" />}
+                                {isInstalled && <Chip size="small" color="success" variant="outlined" label="installed" />}
+                              </Box>
+                              {hasMultiSub && (
+                                <Box sx={{ mt: 1 }}>
+                                  <TextField
+                                    select
+                                    size="small"
+                                    label="Subfolder"
+                                    value={sub}
+                                    onChange={(e) => setSelectedSubs((m) => ({ ...m, [item.id]: e.target.value }))}
+                                    slotProps={{
+                                      inputLabel: { shrink: true },
+                                      input: { notched: true },
+                                    }}
+                                    sx={{
+                                      minWidth: 180,
+                                      maxWidth: '100%',
+                                      '& .MuiOutlinedInput-root': { height: 32, fontSize: '0.75rem', fontFamily: mono },
+                                      '& .MuiSelect-select': { py: 0.5 },
+                                    }}
+                                  >
+                                    {item.subfolders.map((sf) => (
+                                      <MenuItem key={sf || '__root__'} value={sf} sx={{ fontFamily: mono, fontSize: '0.78rem' }}>
+                                        {sf ? `${sf}/` : 'root (/)'}
+                                      </MenuItem>
+                                    ))}
+                                  </TextField>
+                                </Box>
+                              )}
+                              {showItemBase && (
+                                <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, display: 'block', mt: 0.5, overflowWrap: 'anywhere' }}>
+                                  base: {item.base_model}
+                                </Typography>
+                              )}
+                            </Box>
+                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                              <Button size="small" variant="outlined" loading={isBusy} onClick={() => inspectOne(item.id, sub)}>
+                                Check config
+                              </Button>
+                              {isInstalled ? (
+                                <Button size="small" variant="contained" onClick={() => pickPath(installedPath)}>
+                                  Use
+                                </Button>
+                              ) : (
+                                <Button
+                                  size="small"
+                                  variant="contained"
+                                  startIcon={<DownloadRounded />}
+                                  loading={dlBusy}
+                                  disabled={dlBusy || downloading || (info && !info.compatible)}
+                                  onClick={() => startDownload(item.id, '', sub)}
+                                >
+                                  Download
+                                </Button>
+                              )}
+                            </Box>
+                          </Box>
+                          {iErr && (
+                            <Typography variant="caption" color="error" sx={{ display: 'block', mt: 0.75 }}>
+                              {iErr}
+                            </Typography>
+                          )}
+                          {job?.state === 'failed' && job.error && sameRepo(job.repo, item.id) && (job.subfolder || '') === sub && (
+                            <Typography variant="caption" color="error" sx={{ display: 'block', mt: 0.75 }}>
+                              Download failed: {job.error}
+                            </Typography>
+                          )}
+                          <InspectDetails info={info} />
+                        </Box>
+                      );
+                    })}
+                  </Box>
+                );
+              })()}
+
+              {/* Direct repo / URL box */}
+              <Box
+                component="form"
+                onSubmit={inspectDirect}
+                sx={{ pt: 2.25, borderTop: '1px solid', borderColor: 'md.outlineVariant', display: 'grid', gap: 1, '& .MuiOutlinedInput-root': { minHeight: 40 } }}
+              >
                 <TextField
                   size="small"
-                  label="Base model repo"
-                  placeholder="Qwen/Qwen4-35B-A3B"
-                  value={baseRepo}
-                  onChange={(e) => setBaseRepo(e.target.value)}
+                  label="Direct Hugging Face repo or URL"
+                  placeholder="owner/repo or https://huggingface.co/owner/repo"
+                  value={directRepo}
+                  onChange={(e) => {
+                    directReqId.current += 1;
+                    setDirectBusy(false);
+                    setDirectRepo(e.target.value);
+                    setDirectInfo(null);
+                    setDirectErr('');
+                  }}
                   slotProps={{
                     inputLabel: { shrink: true },
                     input: { notched: true },
                     htmlInput: { spellCheck: false, autoComplete: 'off', style: { fontFamily: mono, fontSize: '0.8125rem' } },
                   }}
                 />
-                <TextField
-                  size="small"
-                  label="Search / derivative filter"
-                  placeholder="Qwen4-35B-A3B"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  slotProps={{
-                    inputLabel: { shrink: true },
-                    input: { notched: true },
-                    htmlInput: { spellCheck: false, autoComplete: 'off' },
-                  }}
-                />
-                <TextField
-                  select
-                  size="small"
-                  label="Sort"
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value)}
-                  slotProps={{
-                    inputLabel: { shrink: true },
-                    input: { notched: true },
-                  }}
-                >
-                  <MenuItem value="downloads">Downloads</MenuItem>
-                  <MenuItem value="likes">Likes</MenuItem>
-                  <MenuItem value="lastModified">Recent</MenuItem>
-                </TextField>
-              </Box>
-              <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1.5 }}>
-                <FormControlLabel
-                  control={<Checkbox size="small" checked={includeDeriv} onChange={(e) => setIncludeDeriv(e.target.checked)} />}
-                  label={<Typography variant="body2">Include derivatives (+1 req)</Typography>}
-                />
-                <FormControlLabel
-                  control={<Checkbox size="small" checked={showZeroDL} onChange={(e) => setShowZeroDL(e.target.checked)} />}
-                  label={<Typography variant="body2">Show 0-download repos</Typography>}
-                />
-                <Box sx={{ flex: 1 }} />
-                <Button type="submit" variant="contained" startIcon={<SearchRounded />} loading={searchBusy}>
-                  Search HF
-                </Button>
-              </Box>
-            </Box>
-
-            {searchErr && <Alert severity="error">{searchErr}</Alert>}
-            {searchRes?.warning && <Alert severity="warning">{searchRes.warning}</Alert>}
-
-            {searchRes && (() => {
-              const allItems = searchRes.items || [];
-              const visibleItems = showZeroDL ? allItems : allItems.filter((it) => (it.downloads || 0) > 0);
-              const hiddenZero = allItems.length - visibleItems.length;
-              return (
-              <Box sx={{ display: 'grid', gap: 1 }}>
-                <Typography variant="caption" color="text.secondary">
-                  {visibleItems.length} result{visibleItems.length === 1 ? '' : 's'}
-                  {hiddenZero > 0 ? ` (${hiddenZero} with 0 dl hidden)` : ''}
-                  {searchRes.cached ? ' · served from cache (0 API calls)' : ` · ${searchRes.requests_used} API call${searchRes.requests_used === 1 ? '' : 's'}`}
-                </Typography>
-                {visibleItems.length === 0 && (
-                  <Typography variant="body2" color="text.secondary">
-                    {hiddenZero > 0
-                      ? 'All matching repos have 0 downloads. Enable "Show 0-download repos" to inspect them.'
-                      : 'No matching PEFT LoRA repositories found. Try enabling "Include derivatives".'}
-                  </Typography>
-                )}
-                {visibleItems.map((item) => {
-                  const hasMultiSub = item.subfolders?.length > 1;
-                  const sub = hasMultiSub && item.id in selectedSubs ? selectedSubs[item.id] : (item.subfolder || '');
-                  const key = `${item.id}|${sub}`;
-                  const info = inspections[key];
-                  const isBusy = Boolean(inspectBusy[key]);
-                  const iErr = inspectErrs[key];
-                  const localMatch = local?.items?.find((e) => e.repo === item.id && (e.subfolder || '') === sub);
-                  const isInstalled = hasMultiSub ? Boolean(localMatch) : (item.installed && (item.subfolder || '') === sub) || Boolean(localMatch);
-                  const installedPath = localMatch?.path || item.local_path;
-                  return (
-                    <Box key={item.id} sx={[cardSurface('neutral'), { p: 1.5, borderRadius: '14px' }]}>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-                        <Box sx={{ flex: 1, minWidth: 200 }}>
-                          <Link
-                            href={sub ? `https://huggingface.co/${item.id}/tree/main/${sub}` : `https://huggingface.co/${item.id}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            underline="hover"
-                            sx={{ fontFamily: mono, fontSize: '0.85rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 0.4, overflowWrap: 'anywhere' }}
-                          >
-                            {item.id}
-                            <OpenInNewRounded sx={{ fontSize: 14 }} />
-                          </Link>
-                          <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, mt: 0.4, alignItems: 'center' }}>
-                            <Typography variant="caption" color="text.secondary">
-                              {formatCount(item.downloads)} dl · {formatCount(item.likes)} likes
-                            </Typography>
-                            {hasMultiSub ? (
-                              <TextField
-                                select
-                                size="small"
-                                label="Subfolder"
-                                value={sub}
-                                onChange={(e) => setSelectedSubs((m) => ({ ...m, [item.id]: e.target.value }))}
-                                slotProps={{
-                                  inputLabel: { shrink: true },
-                                  input: { notched: true },
-                                }}
-                                sx={{
-                                  minWidth: 150,
-                                  ml: 0.5,
-                                  '& .MuiOutlinedInput-root': { height: 28, fontSize: '0.72rem', fontFamily: mono },
-                                  '& .MuiSelect-select': { py: 0.25 },
-                                }}
-                              >
-                                {item.subfolders.map((sf) => (
-                                  <MenuItem key={sf || '__root__'} value={sf} sx={{ fontFamily: mono, fontSize: '0.78rem' }}>
-                                    {sf ? `${sf}/` : 'root (/)'}
-                                  </MenuItem>
-                                ))}
-                              </TextField>
-                            ) : (
-                              sub && <Chip size="small" variant="outlined" label={`dir: ${sub}/`} sx={{ fontFamily: mono, fontSize: '0.7rem' }} />
-                            )}
-                            {item.source === 'derivative' && <Chip size="small" variant="outlined" label="derivative" />}
-                            {item.gated && <Chip size="small" color="warning" variant="outlined" label="gated" />}
-                            {isInstalled && <Chip size="small" color="success" variant="outlined" label="installed" />}
-                          </Box>
-                          {item.base_model && (
-                            <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, display: 'block', mt: 0.25 }}>
-                              base: {item.base_model}
-                            </Typography>
-                          )}
-                        </Box>
-                        <Button size="small" variant="outlined" loading={isBusy} onClick={() => inspectOne(item.id, sub)}>
-                          Check
-                        </Button>
-                        {isInstalled ? (
-                          <Button size="small" variant="contained" onClick={() => pickPath(installedPath)}>
-                            Use
-                          </Button>
-                        ) : (
-                          <Button
-                            size="small"
-                            variant="contained"
-                            startIcon={<DownloadRounded />}
-                            disabled={downloading || (info && !info.compatible)}
-                            onClick={() => startDownload(item.id, '', sub)}
-                          >
-                            Download
-                          </Button>
-                        )}
-                      </Box>
-                      {iErr && (
-                        <Typography variant="caption" color="error" sx={{ display: 'block', mt: 0.75 }}>
-                          {iErr}
-                        </Typography>
-                      )}
-                      <InspectDetails info={info} />
-                    </Box>
-                  );
-                })}
-              </Box>
-              );
-            })()}
-
-            {/* Direct repo / URL box */}
-            <Box
-              component="form"
-              onSubmit={inspectDirect}
-              sx={{ pt: 2.25, borderTop: '1px solid', borderColor: 'md.outlineVariant', display: 'grid', gap: 1, '& .MuiOutlinedInput-root': { minHeight: 40 } }}
-            >
-              <TextField
-                size="small"
-                label="Direct Hugging Face repo or URL"
-                placeholder="owner/repo or https://huggingface.co/owner/repo"
-                value={directRepo}
-                onChange={(e) => setDirectRepo(e.target.value)}
-                slotProps={{
-                  inputLabel: { shrink: true },
-                  input: { notched: true },
-                  htmlInput: { spellCheck: false, autoComplete: 'off', style: { fontFamily: mono, fontSize: '0.8125rem' } },
-                }}
-              />
-              <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
-                <Button type="submit" size="small" variant="outlined" disabled={!directRepo.trim()} loading={directBusy}>
-                  Check config
-                </Button>
-                <Button
-                  size="small"
-                  variant="contained"
-                  startIcon={<DownloadRounded />}
-                  disabled={!directRepo.trim() || downloading || (directInfo && !directInfo.compatible)}
-                  onClick={() => startDownload(directRepo.trim(), directInfo?.revision || '', directInfo?.subfolder || '')}
-                >
-                  Download
-                </Button>
-                {directInfo?.installed && (
-                  <Button size="small" variant="tonal" onClick={() => pickPath(directInfo.local_path)}>
-                    Use installed
+                <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+                  <Button type="submit" size="small" variant="outlined" disabled={!directRepo.trim()} loading={directBusy}>
+                    Check config
                   </Button>
+                  <Button
+                    size="small"
+                    variant="contained"
+                    startIcon={<DownloadRounded />}
+                    loading={dlBusy}
+                    disabled={!directRepo.trim() || dlBusy || downloading || (directInfo && !directInfo.compatible)}
+                    onClick={() => startDownload(directRepo.trim(), directInfo?.revision || '', directInfo?.subfolder || '')}
+                  >
+                    Download
+                  </Button>
+                  {(() => {
+                    const directLocalMatch = directInfo
+                      ? local?.items?.find((e) => sameRepo(e.repo, directInfo.repo) && (e.subfolder || '') === (directInfo.subfolder || ''))
+                      : null;
+                    const directInstalled = Boolean(directInfo?.installed || directLocalMatch);
+                    const directInstalledPath = directLocalMatch?.path || directInfo?.local_path;
+                    return directInstalled && directInstalledPath ? (
+                      <Button size="small" variant="tonal" onClick={() => pickPath(directInstalledPath)}>
+                        Use installed
+                      </Button>
+                    ) : null;
+                  })()}
+                </Box>
+                {directErr && <Typography variant="caption" color="error">{directErr}</Typography>}
+                {job?.state === 'failed' && job.error && sameRepo(job.repo, directInfo?.repo || directRepo.trim()) && (job.subfolder || '') === (directInfo?.subfolder || '') && (
+                  <Typography variant="caption" color="error">Download failed: {job.error}</Typography>
                 )}
+                <InspectDetails info={directInfo} />
               </Box>
-              {directErr && <Typography variant="caption" color="error">{directErr}</Typography>}
-              <InspectDetails info={directInfo} />
             </Box>
-          </Box>
-        )}
+          )}
         </Box>
       </DialogContent>
 
-      <DialogActions sx={{ px: 3, py: 2, borderTop: 1, borderColor: 'divider', alignItems: 'center' }}>
-        {currentValue && currentValue !== 'off' && (
-          <Button color="inherit" onClick={() => pickPath('off')} sx={{ mr: 'auto' }}>
-            Disable LoRA (off)
-          </Button>
-        )}
+      <DialogActions
+        sx={{
+          px: { xs: 2, sm: 3 },
+          py: 1.5,
+          borderTop: 1,
+          borderColor: 'divider',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 1,
+        }}
+      >
+        <Box sx={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          {currentValue && currentValue !== 'off' && (
+            <Button color="inherit" size="small" onClick={() => pickPath('off')}>
+              Disable LoRA (off)
+            </Button>
+          )}
+          <RateFooter rateLimit={displayRateLimit} searchRes={tab === 1 ? searchRes : null} />
+        </Box>
         <Button onClick={onClose}>Close</Button>
       </DialogActions>
     </Dialog>

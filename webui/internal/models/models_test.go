@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -253,6 +254,271 @@ func TestFetchFileParallelAndResume(t *testing.T) {
 	}
 	if _, err := dir.Stat(stateName); err == nil {
 		t.Fatal(".state sidecar should be removed on completion")
+	}
+}
+
+func TestFetchParallelFallbackResetsProgressAndPullNoRace(t *testing.T) {
+	dirPath := t.TempDir()
+	dir, err := os.OpenRoot(dirPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	payload := strings.Repeat("abcdefgh", 32) // 256 bytes
+	sum := sha256.Sum256([]byte(payload))
+	f := File{Name: "fallback.bin", Size: int64(len(payload)), SHA256: hex.EncodeToString(sum[:])}
+	partName := f.PartialName("rev123456789")
+	if err := dir.WriteFile(partName, []byte(payload[:32]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var parCall atomic.Bool
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Range") != "" && !parCall.Swap(true) {
+			// Parallel request gets 200 OK -> errNoRangeSupport fallback.
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(payload)),
+				Body:          io.NopCloser(strings.NewReader(payload)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: int64(len(payload)),
+			Body:          io.NopCloser(strings.NewReader(payload)),
+		}, nil
+	})}
+	var total int64
+	_, err = FetchFile(t.Context(), dir, "https://example.org/fallback.bin", "rev123456789", &f, FetchConfig{
+		Client:          client,
+		Streams:         4,
+		ChunkSize:       64,
+		MinParallelSize: 128,
+		OnBytes:         func(d int64) { total += d },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != int64(len(payload)) {
+		t.Fatalf("expected counted bytes %d without double-count, got %d", len(payload), total)
+	}
+
+	// Pull parallel progress race check.
+	pdir := t.TempDir()
+	b := &Bundle{
+		ID:       "race",
+		Repo:     "owner/repo",
+		Revision: "rev123456789",
+		Dir:      "owner-repo",
+		Size:     int64(len(payload)),
+		Files:    []File{{Name: "big.bin", Size: int64(len(payload)), SHA256: hex.EncodeToString(sum[:])}},
+	}
+	t.Setenv("HF_TOKEN", "hf_secret_tok")
+	var gotAuthNonHF string
+	pullClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "" {
+			gotAuthNonHF = r.Header.Get("Authorization")
+		}
+		rg := r.Header.Get("Range")
+		if rg == "" {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(payload)),
+				Body:          io.NopCloser(strings.NewReader(payload)),
+			}, nil
+		}
+		var s, e int
+		if _, err := parseRange(rg, &s, &e); err != nil {
+			t.Fatalf("bad Range %q: %v", rg, err)
+		}
+		slice := payload[s : e+1]
+		return &http.Response{
+			StatusCode:    http.StatusPartialContent,
+			Header:        http.Header{"Content-Range": {strings.Replace(rg, "=", " ", 1) + "/" + strconvItoa(len(payload))}},
+			ContentLength: int64(len(slice)),
+			Body:          io.NopCloser(strings.NewReader(slice)),
+		}, nil
+	})}
+	var lastBytes int64
+	err = Pull(t.Context(), b, PullOptions{
+		RootDir:  pdir,
+		HFDLBase: "https://example.org",
+		Client:   pullClient,
+		Streams:  4,
+		OnProgress: func(ev ProgressEvent) {
+			lastBytes = ev.Bytes
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAuthNonHF != "" {
+		t.Fatalf("expected HF_TOKEN not sent to non-HF host, got %q", gotAuthNonHF)
+	}
+	_ = lastBytes
+
+	// Exercise parallel OnBytes concurrency directly under -race (no external mutex).
+	parDir, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parDir.Close()
+	pf := File{Name: "par.bin", Size: int64(len(payload)), SHA256: hex.EncodeToString(sum[:])}
+	var unguardedBytes int64
+	_, err = FetchFile(t.Context(), parDir, "https://example.org/par.bin", "rev123456789", &pf, FetchConfig{
+		Client:          pullClient,
+		Streams:         4,
+		ChunkSize:       64,
+		MinParallelSize: 128,
+		OnBytes:         func(d int64) { unguardedBytes += d },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unguardedBytes != int64(len(payload)) {
+		t.Fatalf("expected %d parallel bytes, got %d", len(payload), unguardedBytes)
+	}
+
+	// Confirm HF_TOKEN IS sent to huggingface.co.
+	var gotAuthHF string
+	hfClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotAuthHF = r.Header.Get("Authorization")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"sha":"abc","siblings":[]}`)),
+		}, nil
+	})}
+	if _, err := ResolveRepo(t.Context(), hfClient, "https://huggingface.co", "owner/repo"); err != nil {
+		t.Fatal(err)
+	}
+	if gotAuthHF != "Bearer hf_secret_tok" {
+		t.Fatalf("expected HF_TOKEN sent to huggingface.co, got %q", gotAuthHF)
+	}
+}
+
+func TestPartialTagSafeAndIsolated(t *testing.T) {
+	f := File{Name: "weights.faf"}
+	slashed := f.PartialTag("release/v1")
+	if strings.ContainsAny(slashed, `/\`) || len(slashed) != 12 {
+		t.Fatalf("expected 12-char safe hash for release/v1, got %q", slashed)
+	}
+	if slashed == f.PartialTag("release/v2") {
+		t.Fatal("expected distinct tags for release/v1 and release/v2")
+	}
+	if t1, t2 := f.PartialTag("abcdefghijkl/1"), f.PartialTag("abcdefghijkl/2"); strings.Contains(t1, "/") || t1 == t2 {
+		t.Fatalf("expected full slashed revision hashed distinctly, got %q and %q", t1, t2)
+	}
+	if v1, v2 := f.PartialTag("v1"), f.PartialTag("v2"); v1 == "live" || v2 == "live" || v1 == v2 {
+		t.Fatalf("expected short pinned refs hashed and isolated, got %q and %q", v1, v2)
+	}
+	if got := f.PartialTag(""); got != "live" {
+		t.Fatalf("expected empty revision tag 'live', got %q", got)
+	}
+	withSHA := File{Name: "weights.faf", SHA256: "abcdef0123456789"}
+	if got := withSHA.PartialTag("release/v1"); got != "abcdef012345" {
+		t.Fatalf("expected LFS SHA256 prefix preserved, got %q", got)
+	}
+}
+
+func TestValidDirNameAndReservedRepos(t *testing.T) {
+	if ValidDirName("prompt-cache") || ValidDirName("loras") || ValidDirName("LORAS") || ValidDirName("../x") {
+		t.Fatal("expected reserved and traversal dir names rejected")
+	}
+	if got := DirForRepo("prompt/cache"); got != "" {
+		t.Fatalf("expected reserved owner-repo dir rejected, got %q", got)
+	}
+	if got := DirForRepo("owner/loras"); got != "owner-loras" {
+		t.Fatalf("expected owner-loras allowed, got %q", got)
+	}
+}
+
+func TestParseHFURLTreeAndResolveBundleRef(t *testing.T) {
+	repo, ref, file, err := ParseHFURL("https://huggingface.co/owner/repo/tree/release/v1")
+	if err != nil || repo != "owner/repo" || ref != "release/v1" || file != "" {
+		t.Fatalf("unexpected tree parse: repo=%q ref=%q file=%q err=%v", repo, ref, file, err)
+	}
+	var gotEscaped string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotEscaped = r.URL.EscapedPath()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"sha":"deadbeef0000","siblings":[{"rfilename":"weights.faf","size":10}]}`)),
+		}, nil
+	})}
+	b, err := ResolveBundle(t.Context(), client, "https://huggingface.co", "https://huggingface.co/owner/repo/tree/release/v1", "")
+	if err != nil {
+		t.Fatalf("ResolveBundle: %v", err)
+	}
+	if !strings.Contains(gotEscaped, "/api/models/owner/repo/revision/release%2Fv1") {
+		t.Fatalf("expected revisioned API path, got %q", gotEscaped)
+	}
+	if b.Revision != "deadbeef0000" {
+		t.Fatalf("expected resolved commit SHA b.Revision=deadbeef0000, got %q", b.Revision)
+	}
+	clientNoSHA := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"sha":"","siblings":[{"rfilename":"weights.faf","size":10}]}`)),
+		}, nil
+	})}
+	bFallback, err := ResolveBundle(t.Context(), clientNoSHA, "https://huggingface.co", "https://huggingface.co/owner/repo/tree/release/v1", "")
+	if err != nil {
+		t.Fatalf("ResolveBundle fallback: %v", err)
+	}
+	if bFallback.Revision != "release/v1" {
+		t.Fatalf("expected fallback bFallback.Revision=release/v1 when sha empty, got %q", bFallback.Revision)
+	}
+}
+
+func TestHFHostHTTPSAndDefaultClientRedirect(t *testing.T) {
+	if isHFHost("http://huggingface.co/owner/repo") {
+		t.Fatal("expected http://huggingface.co rejected")
+	}
+	if !isHFHost("https://huggingface.co/owner/repo") || !isHFHost("https://www.huggingface.co/owner/repo") {
+		t.Fatal("expected https huggingface hosts accepted")
+	}
+	c := defaultHFClient(time.Second)
+	orig, _ := http.NewRequest(http.MethodGet, "https://huggingface.co/org/repo/resolve/main/a.faf", nil)
+	orig.Header.Set("Authorization", "Bearer secret")
+	cross, _ := http.NewRequest(http.MethodGet, "https://cdn.example.com/a.faf", nil)
+	cross.Header.Set("Authorization", "Bearer secret")
+	if err := c.CheckRedirect(cross, []*http.Request{orig}); err != nil {
+		t.Fatalf("unexpected error on https cross-host redirect: %v", err)
+	}
+	if got := cross.Header.Get("Authorization"); got != "" {
+		t.Fatalf("expected Authorization stripped on cross-host redirect, got %q", got)
+	}
+	downgrade, _ := http.NewRequest(http.MethodGet, "http://huggingface.co/org/repo", nil)
+	if err := c.CheckRedirect(downgrade, []*http.Request{orig}); err == nil {
+		t.Fatal("expected non-HTTPS redirect refused")
+	}
+}
+
+func TestPullEscapesFilenameInURL(t *testing.T) {
+	payload := "ok"
+	sum := sha256.Sum256([]byte(payload))
+	var gotEscaped string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotEscaped = r.URL.EscapedPath()
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: int64(len(payload)),
+			Body:          io.NopCloser(strings.NewReader(payload)),
+		}, nil
+	})}
+	b := &Bundle{
+		ID:       "esc",
+		Repo:     "owner/repo",
+		Revision: "main",
+		Dir:      "owner-repo",
+		Size:     int64(len(payload)),
+		Files:    []File{{Name: "my weights#1.bin", Size: int64(len(payload)), SHA256: hex.EncodeToString(sum[:])}},
+	}
+	if err := Pull(t.Context(), b, PullOptions{RootDir: t.TempDir(), HFDLBase: "https://example.org", Client: client, Streams: 1}); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if !strings.HasSuffix(gotEscaped, "/my%20weights%231.bin") {
+		t.Fatalf("expected escaped filename in URL, got %q", gotEscaped)
 	}
 }
 

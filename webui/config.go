@@ -229,16 +229,19 @@ func (a *app) webuiConfigResponse() webuiConfigResponse {
 	}
 }
 
+func (a *app) activeWebuiConfigPath() string {
+	if _, err := os.Stat(a.stateConfigPath()); err == nil {
+		return a.stateConfigPath()
+	}
+	return a.webuiConfigPath()
+}
+
 func (a *app) writeWebuiConfigLocked(cfg webuiConfig) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	target := a.webuiConfigPath()
-	if _, err := os.Stat(a.stateConfigPath()); err == nil {
-		target = a.stateConfigPath()
-	}
-	return atomicWrite(target, append(data, '\n'), 0o644)
+	return atomicWrite(a.activeWebuiConfigPath(), append(data, '\n'), 0o644)
 }
 
 func (a *app) saveWebuiConfig(setupDone *bool, scanDirs *[]string, listenHost *string, listenPort *int, autostartOnBoot *bool, checkUpdates *bool) (webuiConfigResponse, error) {
