@@ -2,7 +2,7 @@ import Box from '@mui/material/Box';
 import Chip from '@mui/material/Chip';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { cardSurface, mix, mono } from './theme.jsx';
 import { api, count, usePoll } from './util.js';
 
@@ -428,7 +428,10 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
     }
   }, [isLoading, memory?.system_other_bytes]);
 
-  const model = buildModel(memory, preview, idleSysRef.current);
+  const model = useMemo(
+    () => buildModel(memory, preview, idleSysRef.current),
+    [memory, preview],
+  );
   if (!model) return null;
 
   const {
@@ -631,6 +634,7 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
             height: compact ? 16 : 22,
             borderRadius: compact ? '8px' : '11px',
             overflow: 'hidden',
+            contain: 'layout paint',
             bgcolor: 'md.surfaceContainerHigh',
             boxShadow: (theme) => `inset 0 0 0 1px ${theme.vars.palette.md.outlineVariant}`,
           }}
@@ -658,7 +662,6 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
                     minWidth: pct > 0.15 ? 3 : 0,
                     bgcolor: resolveColor(theme, seg.color),
                     borderRight: `1.5px solid ${theme.vars.palette.md.surfaceContainerLow}`,
-                    transition: 'width 260ms cubic-bezier(.2, 0, 0, 1)',
                     '&:last-of-type': { borderRight: 'none' },
                     '&:hover': { filter: 'brightness(1.12)' },
                   })}
@@ -698,7 +701,6 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
                 right: 0,
                 bgcolor: mix(theme.vars.palette.md.surface, 58),
                 pointerEvents: 'none',
-                transition: 'left 260ms cubic-bezier(.2, 0, 0, 1)',
               })}
             />
           )}
@@ -724,7 +726,6 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
                 lineHeight: 1.35,
                 whiteSpace: 'nowrap',
                 fontVariantNumeric: 'tabular-nums',
-                transition: 'left 260ms cubic-bezier(.2, 0, 0, 1)',
                 pointerEvents: 'none',
                 zIndex: 4,
               })}
@@ -743,7 +744,6 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
                 borderRadius: '2px',
                 bgcolor: theme.vars.palette.md.onSurface,
                 boxShadow: `0 0 0 1px ${theme.vars.palette.md.surface}`,
-                transition: 'left 260ms cubic-bezier(.2, 0, 0, 1)',
                 pointerEvents: 'none',
                 zIndex: 3,
               })}

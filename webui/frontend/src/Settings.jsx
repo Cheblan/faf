@@ -33,7 +33,7 @@ import TextField from '@mui/material/TextField';
 import ToggleButton from '@mui/material/ToggleButton';
 import ToggleButtonGroup from '@mui/material/ToggleButtonGroup';
 import Typography from '@mui/material/Typography';
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { cardSurface, mono } from './theme.jsx';
 import { PermissionsAlert, PermissionsDialog } from './PermissionsHelp.jsx';
@@ -823,6 +823,38 @@ function Option({
     );
   }
 
+const MemoOption = memo(
+  function MemoOption({ onEdit, onBrowseLora, option, ...rest }) {
+    const browseRef = useRef(onBrowseLora);
+    browseRef.current = onBrowseLora;
+    const handleChange = useCallback((nextVal) => onEdit(option, nextVal), [onEdit, option]);
+    const handleBrowse = useCallback(() => browseRef.current?.(), []);
+    return (
+      <Option
+        {...rest}
+        option={option}
+        onChange={handleChange}
+        onBrowseLora={onBrowseLora ? handleBrowse : undefined}
+      />
+    );
+  },
+  (a, b) =>
+    a.option === b.option &&
+    a.changed === b.changed &&
+    a.value === b.value &&
+    a.disabledReason === b.disabledReason &&
+    a.warning === b.warning &&
+    a.isAdvancedBadge === b.isAdvancedBadge &&
+    a.originalUnset === b.originalUnset &&
+    a.resetKey === b.resetKey &&
+    a.paths === b.paths &&
+    a.arch === b.arch &&
+    a.layout === b.layout &&
+    a.onEdit === b.onEdit &&
+    a.validationCtx?.totalCapacity === b.validationCtx?.totalCapacity &&
+    a.validationCtx?.slotCapacity === b.validationCtx?.slotCapacity,
+);
+
 function inferLoraPathArch(p, loraArchMap) {
   if (!p || p === 'off') return '';
   if (loraArchMap?.[p]) return String(loraArchMap[p]).toLowerCase();
@@ -1198,7 +1230,7 @@ function SectionCard({ section, name, changes, docValues, paths, activeArch, lay
               ? 'Warning: 0 GiB disables the prompt cache even though mode is set to "on".'
               : null;
           return (
-            <Option
+            <MemoOption
               key={option.name}
               id={`${name}--${option.name}`}
               option={option}
@@ -1213,7 +1245,7 @@ function SectionCard({ section, name, changes, docValues, paths, activeArch, lay
               isAdvancedBadge={showAdvancedBadge && section.isAdvanced}
               originalUnset={docValues[option.name] == null}
               resetKey={resetKey}
-              onChange={(nextVal) => onEdit(option, nextVal)}
+              onEdit={onEdit}
               onBrowseLora={
                 option.name === 'lora'
                   ? () =>
@@ -1369,6 +1401,9 @@ function Editor({
       return same ? rest : { ...rest, [option.name]: next };
     });
   }
+  const editRef = useRef(edit);
+  editRef.current = edit;
+  const stableEdit = useCallback((option, value) => editRef.current(option, value), []);
 
   async function save(andRestart = false) {
     setSaving(true);
@@ -1624,11 +1659,12 @@ function Editor({
                   mx: { xs: -1.5, sm: -2 },
                   px: { xs: 1.5, sm: 2 },
                   pt: { xs: 1, sm: 1.25 },
-                  pb: 2,
-                  mb: -1.5,
-                  background: `linear-gradient(180deg, ${theme.vars.palette.md.surface} 0%, ${theme.vars.palette.md.surface} 72%, color-mix(in srgb, ${theme.vars.palette.md.surface} 0%, transparent) 100%)`,
+                  pb: 1.75,
+                  mb: -1.25,
+                  contain: 'layout style',
+                  background: `linear-gradient(180deg, ${theme.vars.palette.md.surface} 0%, ${theme.vars.palette.md.surface} 74%, color-mix(in srgb, ${theme.vars.palette.md.surface} 0%, transparent) 100%)`,
                   '& > section': {
-                    boxShadow: '0 14px 36px -6px rgb(0 0 0 / 0.8), 0 4px 12px rgb(0 0 0 / 0.5)',
+                    boxShadow: '0 10px 24px -6px rgb(0 0 0 / 0.65), 0 2px 6px rgb(0 0 0 / 0.4)',
                   },
                 })}
               >
@@ -1666,7 +1702,7 @@ function Editor({
               validationCtx={validationCtx}
               showAdvancedBadge={Boolean(needle)}
               resetKey={optionResetKey}
-              onEdit={edit}
+              onEdit={stableEdit}
               onBrowseLora={onBrowseLora}
             />
           ))}
@@ -1745,7 +1781,7 @@ function Editor({
                 validationCtx={validationCtx}
                 showAdvancedBadge={Boolean(needle)}
                 resetKey={optionResetKey}
-                onEdit={edit}
+                onEdit={stableEdit}
                 onBrowseLora={onBrowseLora}
               />
             ))}
