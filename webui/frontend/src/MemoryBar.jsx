@@ -382,8 +382,11 @@ function buildModel(memory, preview, idleSysBytes = 0) {
   };
 }
 
-export default function MemoryBar({ memory, preview = null, compact = false }) {
+export default function MemoryBar({ memory, preview = null, compact = false, onChangeMarginGiB = undefined }) {
   const idleSysRef = useRef(0);
+  const barRef = useRef(null);
+  const [dragging, setDragging] = useState(false);
+  const [hoverMargin, setHoverMargin] = useState(false);
   const liveEng = memory?.engine_running && memory?.engine ? memory.engine : null;
   const isLoading = Boolean(memory?.engine_running && !liveEng);
   useEffect(() => {
@@ -412,8 +415,60 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
   } = model;
 
   const loadingLeftPct = loadingProgressBytes != null ? Math.max(0, Math.min(100, (loadingProgressBytes / scaleDenom) * 100)) : null;
+  const canDragMargin = typeof onChangeMarginGiB === 'function' && total > 0;
+  const maxMarginGiB = Math.max(0, Math.floor(total / GIB));
+  const marginGiB = Math.round(margin / GIB);
+  const rawMarginPct = ((total - margin) / scaleDenom) * 100;
+  const marginLeftPct =
+    canDragMargin
+      ? Math.max(1, Math.min(99, rawMarginPct))
+      : margin > 0 && margin < total
+        ? Math.max(2, Math.min(98, rawMarginPct))
+        : null;
 
-  const marginLeftPct = margin > 0 && margin < total ? Math.max(2, Math.min(98, ((total - margin) / scaleDenom) * 100)) : null;
+  const marginFromClientX = (clientX) => {
+    const el = barRef.current;
+    if (!el) return marginGiB;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return marginGiB;
+    const fracFromRight = (rect.right - clientX) / rect.width;
+    const val = Math.round((fracFromRight * scaleDenom) / GIB);
+    return Math.max(0, Math.min(maxMarginGiB, val));
+  };
+
+  const handleMarginPointerDown = (e) => {
+    if (!canDragMargin) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging(true);
+    onChangeMarginGiB(marginFromClientX(e.clientX));
+  };
+
+  const handleMarginPointerMove = (e) => {
+    if (!dragging || !canDragMargin) return;
+    onChangeMarginGiB(marginFromClientX(e.clientX));
+  };
+
+  const handleMarginPointerUp = (e) => {
+    if (!dragging) return;
+    setDragging(false);
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleMarginKeyDown = (e) => {
+    if (!canDragMargin) return;
+    const step = e.shiftKey ? 4 : 1;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      onChangeMarginGiB(Math.min(maxMarginGiB, marginGiB + step));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      onChangeMarginGiB(Math.max(0, marginGiB - step));
+    }
+  };
   const resolveColor = (theme, role) => {
     const c = theme.vars.palette.md;
     if (role === 'system') return mix(c.onSurface, 34);
@@ -520,6 +575,7 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
       {/* Stacked bar + ram-margin threshold marker */}
       <Box sx={{ position: 'relative', pt: loadingLeftPct != null ? 2.75 : marginLeftPct != null ? 0.5 : 0, pb: marginLeftPct != null ? 0.5 : 0 }}>
         <Box
+          ref={barRef}
           role="img"
           aria-label={`Memory usage: ${fmtBytes(usedRaw)} of ${fmtBytes(total)}`}
           sx={{
@@ -651,26 +707,90 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
 
         {marginLeftPct != null && (
           <Tooltip
-            title={`RAM margin: ${fmtBytes(margin)}. Prompt cache stops growing and evicts to disk when free RAM drops below this line.`}
+            open={dragging ? false : undefined}
+            title={
+              canDragMargin
+                ? `RAM margin: ${fmtBytes(margin)}. Drag (or use ←/→) to adjust. Prompt cache evicts to disk below this line.`
+                : `RAM margin: ${fmtBytes(margin)}. Prompt cache stops growing and evicts to disk when free RAM drops below this line.`
+            }
             arrow
             placement="top"
             enterTouchDelay={0}
           >
             <Box
-              aria-hidden
+              role={canDragMargin ? 'slider' : undefined}
+              tabIndex={canDragMargin ? 0 : undefined}
+              aria-label={canDragMargin ? 'RAM headroom margin (GiB)' : undefined}
+              aria-valuemin={canDragMargin ? 0 : undefined}
+              aria-valuemax={canDragMargin ? maxMarginGiB : undefined}
+              aria-valuenow={canDragMargin ? marginGiB : undefined}
+              aria-hidden={!canDragMargin}
+              onPointerEnter={() => setHoverMargin(true)}
+              onPointerLeave={() => setHoverMargin(false)}
+              onPointerDown={handleMarginPointerDown}
+              onPointerMove={handleMarginPointerMove}
+              onPointerUp={handleMarginPointerUp}
+              onPointerCancel={handleMarginPointerUp}
+              onKeyDown={handleMarginKeyDown}
               sx={(theme) => ({
                 position: 'absolute',
-                top: loadingLeftPct != null ? 22 : 0,
-                bottom: 0,
+                top: loadingLeftPct != null ? 20 : -2,
+                bottom: -2,
                 left: `${marginLeftPct}%`,
-                width: '2px',
-                transform: 'translateX(-1px)',
-                borderLeft: `2px dashed ${belowMargin ? theme.vars.palette.md.warning : theme.vars.palette.md.onSurface}`,
-                opacity: belowMargin ? 0.95 : 0.65,
-                cursor: 'help',
-                zIndex: 2,
+                width: 18,
+                transform: 'translateX(-50%)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: canDragMargin ? (dragging ? 'grabbing' : 'ew-resize') : 'help',
+                touchAction: canDragMargin ? 'none' : undefined,
+                userSelect: 'none',
+                borderRadius: '6px',
+                outline: 'none',
+                bgcolor:
+                  canDragMargin && (hoverMargin || dragging)
+                    ? mix(belowMargin ? theme.vars.palette.md.warning : theme.vars.palette.md.onSurface, 12)
+                    : 'transparent',
+                '&:focus-visible': canDragMargin
+                  ? { boxShadow: `0 0 0 2px ${theme.vars.palette.md.primary}` }
+                  : undefined,
+                zIndex: 4,
               })}
-            />
+            >
+              <Box
+                sx={(theme) => ({
+                  width: 0,
+                  height: '100%',
+                  borderLeft: `${dragging || (canDragMargin && hoverMargin) ? 3 : 2}px dashed ${belowMargin ? theme.vars.palette.md.warning : theme.vars.palette.md.onSurface}`,
+                  opacity: dragging || hoverMargin ? 1 : belowMargin ? 0.95 : 0.72,
+                  pointerEvents: 'none',
+                })}
+              />
+              {canDragMargin && dragging && (
+                <Box
+                  sx={(theme) => ({
+                    position: 'absolute',
+                    top: -22,
+                    left: '50%',
+                    transform: marginLeftPct < 10 ? 'translateX(-15%)' : marginLeftPct > 90 ? 'translateX(-85%)' : 'translateX(-50%)',
+                    px: 0.75,
+                    py: '1px',
+                    borderRadius: '6px',
+                    bgcolor: belowMargin ? theme.vars.palette.md.warning : theme.vars.palette.md.onSurface,
+                    color: theme.vars.palette.md.surface,
+                    fontFamily: mono,
+                    fontSize: '0.68rem',
+                    fontWeight: 700,
+                    lineHeight: 1.35,
+                    whiteSpace: 'nowrap',
+                    fontVariantNumeric: 'tabular-nums',
+                    pointerEvents: 'none',
+                  })}
+                >
+                  margin {marginGiB}&nbsp;GiB
+                </Box>
+              )}
+            </Box>
           </Tooltip>
         )}
       </Box>

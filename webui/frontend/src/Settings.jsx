@@ -1610,18 +1610,26 @@ function Editor({
             </Alert>
           )}
 
-          {!needle && memory && !offline && (
-            <MemoryBar
-              compact
-              memory={memory}
-              preview={{
-                eff,
-                profile,
-                arch: activeArch,
-                isRunningProfile,
-              }}
-            />
-          )}
+          {!needle && memory && !offline && (() => {
+            const marginOption = flatOptions.find((o) => o.name === 'prompt-cache-ram-margin-gib');
+            return (
+              <MemoryBar
+                compact
+                memory={memory}
+                preview={{
+                  eff,
+                  profile,
+                  arch: activeArch,
+                  isRunningProfile,
+                }}
+                onChangeMarginGiB={
+                  !schemaError && !offline && marginOption
+                    ? (gib) => edit(marginOption, String(gib))
+                    : undefined
+                }
+              />
+            );
+          })()}
 
           {quickSections.map((section) => (
             <SectionCard
