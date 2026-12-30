@@ -867,7 +867,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                           <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1, flexWrap: 'wrap' }}>
                             <Box sx={{ flex: 1, minWidth: 200 }}>
                               <Link
-                                href={sub ? `https://huggingface.co/${item.id}/tree/main/${sub}` : `https://huggingface.co/${item.id}`}
+                                href={`https://huggingface.co/${item.id}`}
                                 target="_blank"
                                 rel="noreferrer"
                                 underline="hover"
@@ -881,7 +881,17 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                                   {formatPlural(item.downloads, 'download', 'downloads')} · {formatPlural(item.likes, 'like', 'likes')}
                                 </Typography>
                                 {!hasMultiSub && sub && (
-                                  <Chip size="small" variant="outlined" label={`dir: ${sub}/`} sx={{ fontFamily: mono, fontSize: '0.7rem' }} />
+                                  <Chip
+                                    size="small"
+                                    variant="outlined"
+                                    component="a"
+                                    clickable
+                                    href={`https://huggingface.co/${item.id}/tree/main/${sub}`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    label={`dir: ${sub}/`}
+                                    sx={{ fontFamily: mono, fontSize: '0.7rem' }}
+                                  />
                                 )}
                                 {item.source === 'derivative' && <Chip size="small" variant="outlined" label="derivative" />}
                                 {item.gated && <Chip size="small" color="warning" variant="outlined" label="gated" />}
