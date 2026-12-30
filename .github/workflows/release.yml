@@ -163,7 +163,7 @@ jobs:
 
   images:
     needs: [packages]
-    if: always() && (github.ref_type == 'tag' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && needs.packages.result == 'success'
+    if: always() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.ref_type == 'tag' && needs.packages.result == 'success'))
     runs-on: faf-release
     steps:
       - uses: actions/checkout@v4
