@@ -249,51 +249,53 @@ Ltx2Result convert_ltx2(const ConvertOptions &o) {
         log = stderr;
 
     const std::string src = o.src_dir;
-    const json::Value dtc = tools::read_config_json(src + "/transformer/config.json");
-    std::map<std::string, std::string> dit_meta = config_meta(src, "transformer", "dit");
-    dit_meta["derived.video_hidden"] =
-        std::to_string(jint(dtc, "num_attention_heads", "transformer") * jint(dtc, "attention_head_dim", "transformer"));
-    std::map<std::string, std::string> txt_meta = config_meta(src, "text_encoder", "txt");
-    std::map<std::string, std::string> conn_meta = config_meta(src, "connectors", "conn");
-    std::map<std::string, std::string> vae_meta = config_meta(src, "vae", "vae");
-    std::map<std::string, std::string> avae_meta = config_meta(src, "audio_vae", "avae");
-    std::map<std::string, std::string> voc_meta = config_meta(src, "vocoder", "voc");
-    std::map<std::string, std::string> dur_meta = config_meta(src, "duration_head", "dur");
 
+    // Each component is optional: a src dir that only carries some of them (e.g. a staging dir with
+    // just transformer/ symlinked to a transformer_full/ variant) converts the ones present and
+    // skips the rest, so a single component can be re-produced without the whole checkpoint.
     struct Job {
-        const char *sub, *out;
-        std::map<std::string, std::string> meta;
+        const char *sub, *out, *prefix;
     };
     const std::vector<Job> jobs = {
-        {"transformer", "ltx2_dit.faf", dit_meta},   {"text_encoder", "ltx2_txt.faf", txt_meta},
-        {"connectors", "ltx2_conn.faf", conn_meta},  {"vae", "ltx2_vae.faf", vae_meta},
-        {"audio_vae", "ltx2_avae.faf", avae_meta},   {"vocoder", "ltx2_voc.faf", voc_meta},
-        {"duration_head", "ltx2_dur.faf", dur_meta},
+        {"transformer", "ltx2_dit.faf", "dit"},   {"text_encoder", "ltx2_txt.faf", "txt"},
+        {"connectors", "ltx2_conn.faf", "conn"},  {"vae", "ltx2_vae.faf", "vae"},
+        {"audio_vae", "ltx2_avae.faf", "avae"},   {"vocoder", "ltx2_voc.faf", "voc"},
+        {"duration_head", "ltx2_dur.faf", "dur"},
     };
 
     Ltx2Result r;
     uint64_t out_bytes = 0;
     for (const auto &j : jobs) {
-        ShardSet s = ShardSet::open(src + "/" + j.sub, log);
+        const std::string sub_dir = src + "/" + j.sub;
+        if (!std::filesystem::exists(sub_dir + "/config.json")) {
+            std::fprintf(log, "  skip %s: no %s/config.json\n", j.sub, sub_dir.c_str());
+            continue;
+        }
+        std::map<std::string, std::string> meta = config_meta(src, j.sub, j.prefix);
+        const json::Value jcfg = tools::read_config_json(sub_dir + "/config.json");
         if (strcmp(j.sub, "transformer") == 0) {
-            const int64_t layers = jint(dtc, "num_layers", "transformer");
+            meta["derived.video_hidden"] = std::to_string(
+                jint(jcfg, "num_attention_heads", "transformer") * jint(jcfg, "attention_head_dim", "transformer"));
+        }
+        ShardSet s = ShardSet::open(sub_dir, log);
+        if (strcmp(j.sub, "transformer") == 0) {
+            const int64_t layers = jint(jcfg, "num_layers", "transformer");
             const int64_t got = count_blocks(s, "transformer_blocks.");
             STRIX_CHECK(got == layers, "convert_ltx2: transformer_blocks count ", got, " != num_layers ", layers);
-            STRIX_CHECK(s.need("proj_in.weight").shape[1] == jint(dtc, "in_channels", "transformer"),
+            STRIX_CHECK(s.need("proj_in.weight").shape[1] == jint(jcfg, "in_channels", "transformer"),
                         "convert_ltx2: proj_in in-ch != config in_channels");
-            STRIX_CHECK(s.need("audio_proj_in.weight").shape[1] == jint(dtc, "audio_in_channels", "transformer"),
+            STRIX_CHECK(s.need("audio_proj_in.weight").shape[1] == jint(jcfg, "audio_in_channels", "transformer"),
                         "convert_ltx2: audio_proj_in in-ch != config");
         }
         if (strcmp(j.sub, "connectors") == 0) {
-            const json::Value c = tools::read_config_json(src + "/connectors/config.json");
             STRIX_CHECK(count_blocks(s, "video_connector.transformer_blocks.") ==
-                            jint(c, "video_connector_num_layers", "connectors"),
+                            jint(jcfg, "video_connector_num_layers", "connectors"),
                         "convert_ltx2: video connector layers mismatch");
             STRIX_CHECK(count_blocks(s, "audio_connector.transformer_blocks.") ==
-                            jint(c, "audio_connector_num_layers", "connectors"),
+                            jint(jcfg, "audio_connector_num_layers", "connectors"),
                         "convert_ltx2: audio connector layers mismatch");
         }
-        out_bytes += copy_faf(o.out_dir + "/" + j.out, j.meta, s, log, o.plan_only);
+        out_bytes += copy_faf(o.out_dir + "/" + j.out, meta, s, log, o.plan_only);
         r.tensors += s.by_name.size();
         r.source_bytes += s.bytes;
     }
