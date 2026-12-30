@@ -679,6 +679,13 @@ struct GenerationResult {
     int64_t think_closed_for_call = 0;  // think blocks closed ahead of a tool call begun inside them (think_close_on_call)
     std::vector<PeerOverlap> concurrent_peers;  // other slots active during this request's turn
     int64_t shared_prefill_chunks = 0;          // prefill chunks clamped to shared_chunk due to decoding peers
+    // Prefix reuse diagnostics (serve/resume_loss.hpp; exposed under `faf.prefix_*`).
+    std::string reuse_mode;                     // live|vram_turn|vram_user|vram_sys|gpu_pages|ram|disk|cold
+    std::string miss_kind;                      // empty on clean hit, else empty_history|cache_off|diverged|no_boundary
+    int64_t lcp_tokens = 0;                     // longest common token prefix with live/nearest cached state
+    int64_t diverge_at = -1;                    // first mismatched token index when miss_kind == "diverged"
+    double prefix_wait_ms = 0;                  // time spent waiting in await_prefill()
+    int64_t realigned_tokens = 0;               // tokens recovered by lossless reply-token realignment
 };
 
 // Where the prefill stands (GenerationSink::on_prefill): `processed` of the prompt's `total` tokens are in the KV
@@ -1045,6 +1052,7 @@ private:
         SuffixIndex suffix_lookup;    // stripped-line-number tool_response index (slot's thread only)
         SuffixAcceptance suffix_acc;  // its drafts' acceptance (the slot's thread only)
         HeadRate suffix_head_rate[SuffixAcceptance::kRegimes]{};  // persistent per-regime head rate (slot's thread only)
+        int64_t reply_start = -1;     // index in seq where the previous turn's generated reply began (worker thread only)
     };
     void worker(Slot &sl);
     void run(Job &job, Slot &sl);
@@ -1072,8 +1080,9 @@ private:
     // state came from (ResumeSource) - the live session, a VRAM snapshot, a prompt cache tier, or nothing.
     // look_only: only says how many tokens that would be; nothing moves.
     int64_t resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t lcp, int &src, bool allow_shared = true,
-                         bool look_only = false);
-    bool await_prefill(Slot &sl, const std::vector<int32_t> &prompt, int64_t live_common, GenerationSink &sink);
+                         bool look_only = false, const char **mode_out = nullptr);
+    bool await_prefill(Slot &sl, const std::vector<int32_t> &prompt, int64_t live_common, GenerationSink &sink,
+                       double *waited_ms_out = nullptr);
     class KvPageReservation {
     public:
         KvPageReservation() = default;
@@ -1120,7 +1129,8 @@ private:
     // throws.
     void capture(Slot &sl, const GenerationRequest &req, const std::vector<CaptureStep> &steps, const std::string &reason);
     void report_resume_loss(const std::vector<int32_t> &raw_prompt, const std::vector<int32_t> &cache_key,
-                            int64_t start, int64_t live_common, int64_t live_n, int64_t id);
+                            int64_t start, int64_t live_common, int64_t live_n, int64_t id,
+                            GenerationResult &res);
     bool save_state(Slot &sl, const int32_t *tokens, int slot, int64_t n, PromptCache::Kind kind, const char *what,
                     bool one_shot, int64_t req_id);
 
