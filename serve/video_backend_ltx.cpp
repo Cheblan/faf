@@ -246,15 +246,26 @@ public:
             for (float &v : xa) v = dist(rng);
         }
 
-        // ---- I2V (image-to-video): when a frame-0 image latent is supplied, pin latent frame 0 to it
-        // and denoise the remaining frames around the fixed first frame. The latent is the normalized
-        // [Hp*Wp, 128] packed image encode (row = h*Wp + w), matching xv's frame-0 row layout. Fed via
-        // an env var for now; the in-engine VAE encoder will supply it from a request image.
-        const char *i2v_f0_path = std::getenv("STRIX_LTX2_I2V_FRAME0");
-        const bool i2v = i2v_f0_path && *i2v_f0_path;
+        // ---- I2V (image-to-video): when a reference image is supplied, VAE-encode it in-engine and
+        // pin latent frame 0 to it, denoising the remaining frames around the fixed first frame. The
+        // latent is the normalized [Hp*Wp, 128] packed image encode (row = h*Wp + w), matching xv's
+        // frame-0 row layout. The request image takes precedence; a pre-computed frame-0 latent can
+        // still be fed via STRIX_LTX2_I2V_FRAME0 (the offline test path).
+        std::vector<float> f0;
         const int64_t i2v_f0_rows = Hp * Wp;  // xv rows [0, i2v_f0_rows) are latent frame 0
+        if (!req.image_f32.empty()) {
+            STRIX_CHECK((int64_t)req.image_f32.size() == (int64_t)req.height * (int64_t)req.width * 3,
+                        "I2V: image_f32 has ", req.image_f32.size(), " floats, expected ",
+                        (int64_t)req.height * (int64_t)req.width * 3, " (H*W*3 for ", req.width, "x", req.height,
+                        ")");
+            f0 = vae_->encode(req.image_f32.data(), req.height, req.width, latents_mean_.data(),
+                              latents_std_.data(), stream_);
+        } else {
+            const char *i2v_f0_path = std::getenv("STRIX_LTX2_I2V_FRAME0");
+            if (i2v_f0_path && *i2v_f0_path) f0 = read_f32_file(i2v_f0_path);
+        }
+        const bool i2v = !f0.empty();
         if (i2v) {
-            const std::vector<float> f0 = read_f32_file(i2v_f0_path);
             STRIX_CHECK((int64_t)f0.size() == i2v_f0_rows * kLatentCh,
                         "I2V: frame-0 latent has ", f0.size(), " floats, expected ",
                         i2v_f0_rows * kLatentCh, " (Hp*Wp*128 for ", req.width, "x", req.height, ")");

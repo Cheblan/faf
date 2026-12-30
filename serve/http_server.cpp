@@ -9,6 +9,8 @@
 #include "serve/unicode.hpp"
 #include "serve/responses_api.hpp"
 #include "serve/suffix_draft.hpp"
+#include "serve/image_resize.hpp"
+#include "serve/vision_request.hpp"
 
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
 #define CPPHTTPLIB_THREAD_POOL_COUNT 64
@@ -20,6 +22,7 @@
 #define CPPHTTPLIB_WEBSOCKET_SERVER_READ_TIMEOUT_SECOND 3600
 #endif
 #include <httplib.h>  // third_party/cpp-httplib (vendored, SYSTEM include)
+#include <stb_image.h>  // third_party/stb (impl in third_party/stb_impl, linked via strix_serve)
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +34,8 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <fstream>
+#include <stdexcept>
 #include <sstream>
 
 namespace strix {
@@ -61,6 +66,19 @@ std::vector<int32_t> collect_suffix_lookup_tokens(const json::Value &messages, c
 }
 
 using api_json::random_id;
+
+// Decode a reference image (jpg/png/... bytes) to the [height, width, 3] channels-last fp32 [-1,1]
+// tensor the LTX-2.5 VAE encoder consumes: Lanczos-resized to the output resolution, then normalized.
+static std::vector<float> video_image_f32(const std::vector<uint8_t> &bytes, int dw, int dh) {
+    int sw = 0, sh = 0, comp = 0;
+    uint8_t *rgb = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &sw, &sh, &comp, 3);
+    if (rgb == nullptr) throw std::runtime_error("image decode failed (unsupported or corrupt image)");
+    std::vector<uint8_t> resized = strix::image::resize_lanczos(rgb, sw, sh, dw, dh);
+    stbi_image_free(rgb);
+    std::vector<float> out((size_t)dw * (size_t)dh * 3);
+    for (size_t i = 0; i < out.size(); ++i) out[i] = (float)resized[i] / 127.5f - 1.0f;
+    return out;
+}
 
 std::string fingerprint_of(const std::string &sf) {
     uint64_t h = 14695981039346656037ull;
@@ -2043,6 +2061,31 @@ void HttpServer::routes() {
         if (const json::Value *v = body.find("steps")) r.steps = (int)v->as_int("steps");
         if (const json::Value *v = body.find("seed")) r.seed = (uint64_t)v->as_int("seed");
         if (const json::Value *v = body.find("fps")) r.fps = (int)v->as_int("fps");
+        // I2V reference image: a data URL (data:<mime>;base64,...) or a server-side file path. The
+        // serving layer decodes + Lanczos-resizes it to the output resolution; the backend VAE-encodes
+        // it and pins latent frame 0. Absent = txt2vid.
+        if (const json::Value *v = body.find("image")) {
+            try {
+                const std::string img = v->as_string("image");
+                std::vector<uint8_t> bytes;
+                if (img.rfind("data:", 0) == 0) {
+                    bytes = vision::parse_data_url(img, "image").bytes;
+                } else {
+                    std::ifstream f(img, std::ios::binary);
+                    if (!f) throw std::runtime_error("cannot open image path: " + img);
+                    f.seekg(0, std::ios::end);
+                    const std::streamoff sz = f.tellg();
+                    f.seekg(0, std::ios::beg);
+                    bytes.resize((size_t)sz);
+                    if (sz > 0) f.read((char *)bytes.data(), sz);
+                }
+                if (bytes.empty()) throw std::runtime_error("empty reference image");
+                r.image_f32 = video_image_f32(bytes, r.width, r.height);
+            } catch (const std::exception &e) {
+                return send_error(res, 400, std::string("invalid 'image': ") + e.what(), "invalid_request_error",
+                                  "image");
+            }
+        }
         // Backend-specific request validation (resolution etc.): each backend owns its own constraints,
         // so this rejects a bad request immediately for both Wan (720P only) and LTX (any multiple of the
         // VAE spatial scale) instead of hardcoding one backend's sizes here.

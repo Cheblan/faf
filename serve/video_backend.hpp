@@ -44,6 +44,10 @@ struct VideoGenRequest {
     int steps = 20;
     uint64_t seed = 1234;
     int fps = 8;
+    // I2V reference image, preprocessed by the serving layer to [height, width, 3] channels-last fp32
+    // in [-1,1] (Lanczos-resized to the output resolution). Empty = txt2vid; non-empty = image-to-video
+    // (the backend VAE-encodes it and pins latent frame 0 to it).
+    std::vector<float> image_f32;
 };
 
 // A video-generation backend. Implementations must be safe to call from one worker thread at a time
