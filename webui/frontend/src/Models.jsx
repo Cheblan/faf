@@ -126,7 +126,6 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
   const hint = broken && !serving && download?.hint;
   const Lead = hint ? DownloadRounded : broken ? WarningRounded : serving ? TokenRounded : ViewInArOutlined;
   const title = profile.model_id || profile.name;
-  const isThinkingCap = /thinkingcap/i.test(`${profile.name} ${profile.weights || ''}`);
   const totalBytes = profileBytes(profile);
   const sizeLabel = gib(totalBytes);
   const sizeTitle =
@@ -230,22 +229,6 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
             <Typography variant="h6" component="h3" sx={{ overflowWrap: 'anywhere', color: 'md.onSurface' }}>
               {title}
             </Typography>
-            {isThinkingCap && (
-              <Box
-                component="span"
-                sx={{
-                  px: 1,
-                  py: 0.125,
-                  borderRadius: '8px',
-                  bgcolor: 'md.infoContainer',
-                  color: 'md.onInfoContainer',
-                  typography: 'caption',
-                  fontWeight: 600,
-                }}
-              >
-                ThinkingCap
-              </Box>
-            )}
             {/* Running, Starting and Stopping already say it. */}
             {active && (!state || state === 'Failed') && (
               <Box
