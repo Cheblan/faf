@@ -42,6 +42,7 @@
 #include "runtime/qweight.hpp"
 #include "runtime/faf_loader.hpp"
 #include "runtime/lm_head_lora.hpp"
+#include "runtime/lora_device.hpp"
 #include "kernels/ablit.hpp"
 #include "runtime/vision_tower.hpp"
 
@@ -230,10 +231,12 @@ public:
     // sessions read it without locking).
     void set_lora(const LoraAdapter &adapter);
     bool has_lm_head_lora() const { return lm_head_lora_.rank > 0; }
-    bool has_lora() const { return has_lm_head_lora(); }
     const LmHeadLoraDevice &lm_head_lora() const { return lm_head_lora_; }
-    uint64_t lora_fingerprint() const { return lm_head_lora_.fingerprint; }
-    size_t lora_bytes() const { return lm_head_lora_.bytes; }
+    bool has_lora() const { return lora_.has_any() || has_lm_head_lora(); }
+    bool has_hidden_lora() const { return lora_.has_hidden(); }
+    const LoraDevice &lora() const { return lora_; }
+    uint64_t lora_fingerprint() const { return lora_fp_ != 0 ? lora_fp_ : lm_head_lora_.fingerprint; }
+    size_t lora_bytes() const { return lora_.bytes + lm_head_lora_.bytes; }
 
 private:
     void build_head_2s(const char *fn, Head2S &out, const std::vector<uint16_t> &e_bf16, int64_t R,
@@ -257,6 +260,8 @@ private:
     Head2S draft_head_2s_;
     kernels::RabitqHead lm_head_rabitq_;
     LmHeadLoraDevice lm_head_lora_;  // set_lm_head_lora's (rank 0: none)
+    LoraDevice lora_;
+    uint64_t lora_fp_ = 0;
     bool truncated_ = false, shared_separate_ = false, has_mtp_ = false;
     MtpHead mtp_;
     Hc final_;
@@ -898,7 +903,7 @@ private:
     // LM-head LoRA (the model's set_lm_head_lora): z = A * h of a forward's logits rows, [kMaxLogits, rank] FP32 -
     // lm_head_lora_rows launches it ahead of the head and returns the kernels' view of the adapter over those rows.
     // Allocated by the first forward that finds an adapter on the model; without one, never.
-    DeviceBuffer<float> lora_z_;
+    DeviceBuffer<float> lora_z_, sh_lora_z_;
     kernels::LogitsLora lm_head_lora_rows(const void *h, int64_t rows);
     // WMMA prefill attention over the 8-bit cache reads a staged copy (kernels/kv8.hpp Kv8View::staged_k): one
     // layer's K | V rows [0, kv8_cap_) (K in F16, V in BF16), re-filled per layer and call (kv8_dequant; kv8_stage_pays). Empty

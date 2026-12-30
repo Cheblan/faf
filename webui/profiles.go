@@ -43,6 +43,7 @@ type app struct {
 	history                                                 history // sampled metrics (history.go)
 
 	downloads downloadManager
+	loras     loraManager
 	updates   updateChecker
 	profileMu sync.Mutex // serializes profile writes
 	configMu  sync.Mutex // guards .webui.json and listener changes
@@ -115,6 +116,7 @@ func newApp(dir, checker, docs, static, seed, modelsDir string, rt engineRuntime
 	if err := a.initDownloads(); err != nil {
 		return nil, err
 	}
+	a.initLoras()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}

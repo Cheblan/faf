@@ -88,7 +88,7 @@ public:
     std::vector<Top2> forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) override;
     std::vector<MtpDraftCands> forward_mtp_cands_batch(const std::vector<MtpDraftRun> &runs) override;
     bool supports_draft_cands() const override { return mtp_; }
-    bool supports_shortlist() const override { return model_.has_lm_head_rabitq(); }
+    bool supports_shortlist() const override { return model_.has_lm_head_rabitq() && !model_.has_lm_head_lora(); }
     MtpDraftCands forward_mtp_cands(int32_t token_id, int64_t step, float inv_T = 1.0f,
                                     int64_t n_valid = 0) override {
         return forward_mtp_cands(0, token_id, step, inv_T, n_valid);

@@ -773,9 +773,10 @@ std::string Mistral5Backend::state_fingerprint() const {
         std::snprintf(ubuf, sizeof ubuf, "-%016llx", static_cast<unsigned long long>(ablit_fingerprint(*ablit_)));
         out += ubuf;
     }
-    if (lora_fp_ != 0) {
+    const uint64_t eff_lora_fp = lora_fp_ != 0 ? lora_fp_ : model_.lora_fingerprint();
+    if (eff_lora_fp != 0) {
         char lbuf[32];
-        std::snprintf(lbuf, sizeof lbuf, " lora-%016llx", static_cast<unsigned long long>(lora_fp_));
+        std::snprintf(lbuf, sizeof lbuf, " lora-%016llx", static_cast<unsigned long long>(eff_lora_fp));
         out += lbuf;
     }
     return out;
@@ -792,6 +793,8 @@ std::string Mistral5Backend::describe() const {
     if (mtp_ && model_.has_draft_head_2s()) s += ", 2s-pca";
     if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
     if (model_.has_lm_head_rabitq()) s += ", lm_head_rabitq";
+    if (model_.has_hidden_lora()) s += ", lora r" + std::to_string(model_.lora().rank) + " (" + std::to_string(model_.lora().modules.size()) + " hidden" + (model_.has_lm_head_lora() ? "+lm_head" : "") + ")";
+    else if (model_.has_lm_head_lora()) s += ", lora r" + std::to_string(model_.lm_head_lora().rank) + " (lm_head)";
     if (model_.has_vision()) s += ", vision";
     if (ablit_) s += ", uncensor";
     s += ")";

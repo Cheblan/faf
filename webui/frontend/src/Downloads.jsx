@@ -258,6 +258,27 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                   </MenuItem>
                 ))}
               </TextField>
+              {(() => {
+                const isNearNative = model.files?.some((f) => f.name.includes('near_native'));
+                const isSpeedy = model.files?.some((f) => f.name.includes('speedy'));
+                const packLine = isNearNative
+                  ? 'Heavier pack: Speedy already has near-zero KLD vs baseline, so Near-Native brings little practical gain for the extra RAM and slower decode.'
+                  : isSpeedy
+                    ? 'Recommended pack: near-zero KLD vs baseline — Near-Native brings no practical quality gain for the extra RAM and slower decode.'
+                    : null;
+                return (
+                  <Box sx={{ mt: -1, px: 0.5, display: 'grid', gap: 0.75 }}>
+                    {packLine && (
+                      <Typography variant="caption" color="text.secondary">
+                        {packLine}
+                      </Typography>
+                    )}
+                    <Typography variant="caption" color="text.secondary">
+                      Decode tok/s varies with MTP draft acceptance (code/math highest, prose/translation lower).
+                    </Typography>
+                  </Box>
+                );
+              })()}
               {running && (
                 <Box>
                   <Typography variant="body2">{job.file ? `${phase} ${job.file}` : 'Preparing…'}</Typography>
