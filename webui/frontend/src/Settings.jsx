@@ -823,38 +823,6 @@ function Option({
     );
   }
 
-const MemoOption = memo(
-  function MemoOption({ onEdit, onBrowseLora, option, ...rest }) {
-    const browseRef = useRef(onBrowseLora);
-    browseRef.current = onBrowseLora;
-    const handleChange = useCallback((nextVal) => onEdit(option, nextVal), [onEdit, option]);
-    const handleBrowse = useCallback(() => browseRef.current?.(), []);
-    return (
-      <Option
-        {...rest}
-        option={option}
-        onChange={handleChange}
-        onBrowseLora={onBrowseLora ? handleBrowse : undefined}
-      />
-    );
-  },
-  (a, b) =>
-    a.option === b.option &&
-    a.changed === b.changed &&
-    a.value === b.value &&
-    a.disabledReason === b.disabledReason &&
-    a.warning === b.warning &&
-    a.isAdvancedBadge === b.isAdvancedBadge &&
-    a.originalUnset === b.originalUnset &&
-    a.resetKey === b.resetKey &&
-    a.paths === b.paths &&
-    a.arch === b.arch &&
-    a.layout === b.layout &&
-    a.onEdit === b.onEdit &&
-    a.validationCtx?.totalCapacity === b.validationCtx?.totalCapacity &&
-    a.validationCtx?.slotCapacity === b.validationCtx?.slotCapacity,
-);
-
 function inferLoraPathArch(p, loraArchMap) {
   if (!p || p === 'off') return '';
   if (loraArchMap?.[p]) return String(loraArchMap[p]).toLowerCase();
@@ -1086,6 +1054,38 @@ const isPathOption = option.kind === 'path' || option.kind === 'path_or_off';
     </Box>
   );
 }
+
+const MemoOption = memo(
+  function MemoOption({ onEdit, onBrowseLora, option, ...rest }) {
+    const browseRef = useRef(onBrowseLora);
+    browseRef.current = onBrowseLora;
+    const handleChange = useCallback((nextVal) => onEdit(option, nextVal), [onEdit, option]);
+    const handleBrowse = useCallback(() => browseRef.current?.(), []);
+    return (
+      <Option
+        {...rest}
+        option={option}
+        onChange={handleChange}
+        onBrowseLora={onBrowseLora ? handleBrowse : undefined}
+      />
+    );
+  },
+  (a, b) =>
+    a.option === b.option &&
+    a.changed === b.changed &&
+    a.value === b.value &&
+    a.disabledReason === b.disabledReason &&
+    a.warning === b.warning &&
+    a.isAdvancedBadge === b.isAdvancedBadge &&
+    a.originalUnset === b.originalUnset &&
+    a.resetKey === b.resetKey &&
+    a.paths === b.paths &&
+    a.arch === b.arch &&
+    a.layout === b.layout &&
+    a.onEdit === b.onEdit &&
+    a.validationCtx?.totalCapacity === b.validationCtx?.totalCapacity &&
+    a.validationCtx?.slotCapacity === b.validationCtx?.slotCapacity,
+);
 
 function buildSectionList(schema, arch, needle) {
   if (!schema) return { quickSections: [], advancedSections: [], advancedTotal: 0 };
