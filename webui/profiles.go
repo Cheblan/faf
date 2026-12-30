@@ -928,16 +928,43 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 		return fail(http.StatusBadRequest, "model path is not a directory: %s", dir)
 	}
 	// Resolve symlinks on both root and dir to prevent intermediate-symlink traversal outside root.
-	realRoot, rerr := filepath.EvalSymlinks(root)
-	if rerr != nil {
-		realRoot = root
+	resolveClean := func(p string) string {
+		c := filepath.Clean(p)
+		if rp, rerr := filepath.EvalSymlinks(c); rerr == nil {
+			return filepath.Clean(rp)
+		}
+		return c
 	}
+	origDir := dir
+	realRoot := resolveClean(root)
 	realDir, derr := filepath.EvalSymlinks(dir)
 	if derr != nil {
 		return derr
 	}
-	if realDir == realRoot || !strings.HasPrefix(realDir, realRoot+string(filepath.Separator)) {
+	realDir = filepath.Clean(realDir)
+	sep := string(filepath.Separator)
+	if realDir == realRoot || !strings.HasPrefix(realDir, realRoot+sep) {
 		return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
+	}
+	if filepath.Base(realDir) == "prompt-cache" {
+		return fail(http.StatusForbidden, "refusing to delete prompt-cache directory")
+	}
+	realManagedLoras := resolveClean(managedLoras)
+	if realDir == realManagedLoras || strings.HasPrefix(realManagedLoras, realDir+sep) || strings.HasPrefix(realDir, realManagedLoras+sep) {
+		return fail(http.StatusForbidden, "refusing to delete managed LoRAs directory; delete individual LoRAs via the LoRA browser")
+	}
+	matchesSubtree := func(cand string, allowParent bool) bool {
+		if cand == "" {
+			return false
+		}
+		for _, c := range []string{filepath.Clean(cand), resolveClean(cand)} {
+			for _, d := range []string{origDir, realDir} {
+				if c == d || strings.HasPrefix(c, d+sep) || (allowParent && strings.HasPrefix(d, c+sep)) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	dir = realDir
 	a.downloads.mu.Lock()
@@ -953,18 +980,15 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 		}
 	}
 	a.downloads.mu.Unlock()
-	if dlRunning && dlDir != "" && (dlDir == dir || strings.HasPrefix(dlDir, dir+string(filepath.Separator)) || strings.HasPrefix(dir, dlDir+string(filepath.Separator))) {
+	if dlRunning && matchesSubtree(dlDir, true) {
 		return fail(http.StatusConflict, "a download is running for %s; cancel it first", filepath.Base(dir))
 	}
 	a.loras.mu.Lock()
 	loraBusy := a.loras.cancel != nil || a.loras.job.State == "downloading"
 	loraJobPath := a.loras.job.Path
 	a.loras.mu.Unlock()
-	if loraBusy && loraJobPath != "" {
-		lp := filepath.Clean(loraJobPath)
-		if lp == dir || strings.HasPrefix(lp, dir+string(filepath.Separator)) {
-			return fail(http.StatusConflict, "a LoRA download is running in %s; cancel it first", filepath.Base(dir))
-		}
+	if loraBusy && matchesSubtree(loraJobPath, false) {
+		return fail(http.StatusConflict, "a LoRA download is running in %s; cancel it first", filepath.Base(dir))
 	}
 	for _, other := range a.names() {
 		odata, oerr := a.read(other)
@@ -973,21 +997,18 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 		}
 		oeff, _ := a.values(odata)
 		if ol := strings.TrimSpace(oeff["lora"]); ol != "" && ol != "off" {
-			lp := normalizeLoraPath(ol)
-			if lp == dir || strings.HasPrefix(lp, dir+string(filepath.Separator)) {
+			if matchesSubtree(normalizeLoraPath(ol), false) {
 				return fail(http.StatusConflict, "%s references a LoRA in this directory; update the profile first", other)
 			}
 		}
 		if !a.uses(other) {
 			continue
 		}
-		ow := strings.TrimSpace(oeff["weights"])
-		if ow != "" && filepath.Clean(filepath.Dir(expandHomePath(ow))) == dir {
+		if ow := strings.TrimSpace(oeff["weights"]); ow != "" && matchesSubtree(expandHomePath(ow), false) {
 			return fail(http.StatusConflict, "%s is using these weights; stop the engine first", other)
 		}
 		if ov := strings.TrimSpace(oeff["vision"]); ov != "" && ov != "off" && ov != "on" {
-			vp := filepath.Clean(expandHomePath(ov))
-			if vp == dir || strings.HasPrefix(vp, dir+string(filepath.Separator)) {
+			if matchesSubtree(expandHomePath(ov), false) {
 				return fail(http.StatusConflict, "%s is using this vision model; stop the engine first", other)
 			}
 		}

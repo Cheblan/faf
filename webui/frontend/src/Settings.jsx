@@ -310,6 +310,9 @@ function problem(option, value, ctx = {}) {
   if (option.name === 'slot-capacity' && ctx.totalCapacity > 0 && n > ctx.totalCapacity) {
     return `Must be ≤ total shared capacity (${count(ctx.totalCapacity)} tokens).`;
   }
+  if (option.name === 'total-capacity' && n > 0 && ctx.slotCapacity > 0 && n < ctx.slotCapacity) {
+    return `Must be ≥ slot context (${count(ctx.slotCapacity)} tokens), or 0 for unconstrained.`;
+  }
   return null;
 }
 
@@ -1434,8 +1437,10 @@ function Editor({
     eff[opt.name] = effectiveValue(opt.name);
   }
   const totalCapNum = Number(eff['total-capacity']);
+  const slotCapNum = Number(eff['slot-capacity']);
   const validationCtx = {
     totalCapacity: Number.isFinite(totalCapNum) && totalCapNum > 0 ? totalCapNum : 0,
+    slotCapacity: Number.isFinite(slotCapNum) && slotCapNum > 0 ? slotCapNum : 0,
   };
 
   const { quickSections, advancedSections, advancedTotal } = buildSectionList(schema, activeArch, needle);

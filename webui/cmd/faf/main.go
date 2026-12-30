@@ -1068,9 +1068,12 @@ func cmdModelsRM(o globalOpts, args []string) int {
 		return 1
 	}
 	for _, p := range profiles.List(o.profiles) {
-		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(resolveWeightsPath(p.Weights, root))) == target {
-			emitErrorMsg(o, "faf models rm", fmt.Sprintf("%s is used by active profile %s", dirName, p.Name))
-			return 1
+		if p.Active && p.Weights != "" {
+			w := resolveWeightsPath(p.Weights, absRoot)
+			if absW, werr := filepath.Abs(w); werr == nil && filepath.Clean(filepath.Dir(absW)) == target {
+				emitErrorMsg(o, "faf models rm", fmt.Sprintf("%s is used by active profile %s", dirName, p.Name))
+				return 1
+			}
 		}
 	}
 	if !*yes {

@@ -698,9 +698,9 @@ func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub string) {
 
 		t.mu.Lock()
 		isCurrent := t.loras.dlGen == myGen
+		t.loras.dlBusy = false
 		if isCurrent {
 			t.loras.dlCancel = nil
-			t.loras.dlBusy = false
 			t.loras.dlActiveRepo = ""
 			t.loras.rateLimit = client.SnapshotRateLimit()
 		}

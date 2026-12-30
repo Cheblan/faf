@@ -1066,7 +1066,7 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 					return "", fmt.Errorf("refusing to delete path outside %s", root)
 				}
 				t.mu.Lock()
-				downloading := t.dirBusyLocked(cleanTarget)
+				downloading := t.dirBusyLocked(filepath.Clean(target))
 				t.mu.Unlock()
 				if downloading {
 					return "", errors.New("cancel the active download first (press c)")
