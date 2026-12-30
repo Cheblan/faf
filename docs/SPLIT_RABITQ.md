@@ -12,15 +12,15 @@ On unified-memory hardware like AMD Strix Halo (Ryzen AI Max+ 395, `gfx1151`, 12
 In PR #93 (`03a5147`), `Cheblan/faf` replaced its legacy heuristic two-stage head (`lm_head_2s`, which relied on empirical `p98 / 6.2σ` Act-PCA guards) with **Subspace-Deflated Split-RaBitQ** (`z = 8.50`, `x_bits = 6`, deterministic `seed = 0x5241424954513132`). The design combines five mathematical and microarchitectural mechanisms:
 
 1. **Exact algebraic subspace deflation** (`Act-PCA` + FP64 Modified Gram–Schmidt + `E w_perp` folding) strips low-rank activation-sink outliers into an exact `int8` + deterministic Cauchy–Schwarz channel, cutting the residual hidden-state energy by **39%–61%**.
-2. **Exact 3-round orthogonal Walsh–Hadamard rotation (`FWHT-512`)** spreads remaining coordinates uniformly across the sphere $S^{K-1}$, restoring near-ideal Haar isotropy without storing a dense $K \times K$ rotation matrix.
-3. **Orthogonal-error 1-bit → nested 2-bit quantization** (`Stage 0` → `Stage 2`) paired with **6-bit stateless randomized rounding** of the rotated query produces a rigorous one-sided upper bound $\mathrm{ub}_s = \mathrm{est}_s + z\sigma_s + \text{sub-err} + \text{rel-slack}$ with per-pair failure probability $\le \exp(-z^2/2) \approx 2.02 \times 10^{-16} \approx 2^{-52.1}$ at $z = 8.50$.
+2. **Exact 3-round orthogonal Walsh–Hadamard rotation (`FWHT-512`)** spreads remaining coordinates uniformly across the sphere $`S^{K-1}`$, restoring near-ideal Haar isotropy without storing a dense $`K \times K`$ rotation matrix.
+3. **Orthogonal-error 1-bit → nested 2-bit quantization** (`Stage 0` → `Stage 2`) paired with **6-bit stateless randomized rounding** of the rotated query produces a rigorous one-sided upper bound $`\mathrm{ub}_s = \mathrm{est}_s + z\sigma_s + \text{sub-err} + \text{rel-slack}`$ with per-pair failure probability $`\le \exp(-z^2/2) \approx 2.02 \times 10^{-16} \approx 2^{-52.1}`$ at $`z = 8.50`$.
 4. **Bandwidth-minimized RDNA 3.5 screening** cuts Stage-0 LM-head reads **5.3×–6.9×** (`96.6–118.0 MiB` vs `515.3–816.0 MiB`), prunes **99.996%–99.999%** of vocabulary rows (median Stage-2 survivors: **2 to 9 rows** out of ~250k), and rescores survivors with **exact 0-ULP split-K Q8 kernels** (`+7.0%` to `+17.8%` production tok/s, zero VGPR/SGPR spills across 3,842 compiled HSACO kernels).
 5. **Fail-closed shortlist and fallback contracts** (`u_miss`, `Sampler::shortlist_covers`, `LazyCoalesced` batched fallback) guarantee that any overflow, `NaN`, flat-logit distribution, or `lm_head` LoRA drops safely back to exact Full Q8.
 
 **What 3.256 trillion pairs/stage (`6.512T` total) show:**
-- **Zero failures:** `0` Cauchy–Schwarz invariant violations, `0` `NaN`/`Inf` rows, `0` LPDDR5X bit-flips (every logged `z >= 6.5` outlier reproduced to `0.0` on GPU and $\le 10^{-5}$ in CPU FP64), and **`0` sampling misses from `z = 6.0` through `z = 8.5`** across all three models, seven domains, and context lengths past `32K`.
-- **Textbook bulk isotropy:** Across all three models, Stage-2 normalized residuals match a slightly conservative unit Gaussian ($\text{mean} \in [-0.00014, +0.00295]$, $\text{var} \in [0.99130, 0.99412]$, $\text{kurtosis} \in [2.9963, 2.9979]$ vs ideal $3.0000$).
-- **Key forensic discovery explaining Mistral 5 Stage 2's `6.0–7.15σ` count:** While Qwen4 35B and Qwen3.8 Flash Next remain strictly sub-Gaussian through `7.0σ` (`0` hits $\ge 7.0$), Mistral 5 Stage 2 shows `212` hits $\ge 6.5\sigma$ (`5.54×` ideal Gaussian, still **3.00× below** the $\exp(-z^2/2)$ ceiling and dropping to `0.229×E` at `7.0σ`, `5` hits, max `7.1475σ`, `0` hits $\ge 7.5\sigma$). Outlier forensics prove this is **not** fat-tail leakage or numerical drift: **33 of 39 logged `z >= 6.5` Stage-2 events come from a single obscure Tajik token (`token_id = 134602`, `' беҳтарин'`, rank `#122k–#246k`)** recurring at exact **134-token strides** in periodic `tool_calls` prompts. A single fixed-seed rotation deterministically re-samples one `~6.9σ` cosine alignment across repeated JSON template frames — a real phenomenon that mirrors repetitive agentic prompts, stays **1.35σ (~39,700× in $\exp(-z^2/2)$)** below $z = 8.50$, and occurs exclusively on irrelevant deep-tail tokens (`0` argmax or top-64 hits across all 30,000 logged outliers on all three boxes).
+- **Zero failures:** `0` Cauchy–Schwarz invariant violations, `0` `NaN`/`Inf` rows, `0` LPDDR5X bit-flips (every logged `z >= 6.5` outlier reproduced to `0.0` on GPU and $`\le 10^{-5}`$ in CPU FP64), and **`0` sampling misses from `z = 6.0` through `z = 8.5`** across all three models, seven domains, and context lengths past `32K`.
+- **Textbook bulk isotropy:** Across all three models, Stage-2 normalized residuals match a slightly conservative unit Gaussian ($`\text{mean} \in [-0.00014, +0.00295]`$, $`\text{var} \in [0.99130, 0.99412]`$, $`\text{kurtosis} \in [2.9963, 2.9979]`$ vs ideal $`3.0000`$).
+- **Key forensic discovery explaining Mistral 5 Stage 2's `6.0–7.15σ` count:** While Qwen4 35B and Qwen3.8 Flash Next remain strictly sub-Gaussian through `7.0σ` (`0` hits $`\ge 7.0`$), Mistral 5 Stage 2 shows `212` hits $`\ge 6.5\sigma`$ (`5.54×` ideal Gaussian, still **3.00× below** the $`\exp(-z^2/2)`$ ceiling and dropping to `0.229×E` at `7.0σ`, `5` hits, max `7.1475σ`, `0` hits $`\ge 7.5\sigma`$). Outlier forensics prove this is **not** fat-tail leakage or numerical drift: **33 of 39 logged `z >= 6.5` Stage-2 events come from a single obscure Tajik token (`token_id = 134602`, `' беҳтарин'`, rank `#122k–#246k`)** recurring at exact **134-token strides** in periodic `tool_calls` prompts. A single fixed-seed rotation deterministically re-samples one `~6.9σ` cosine alignment across repeated JSON template frames — a real phenomenon that mirrors repetitive agentic prompts, stays **1.35σ (~39,700× in $`\exp(-z^2/2)`$)** below $`z = 8.50`$, and occurs exclusively on irrelevant deep-tail tokens (`0` argmax or top-64 hits across all 30,000 logged outliers on all three boxes).
 
 ---
 
@@ -35,13 +35,13 @@ All three overnight boxes ran on identical AMD Strix Halo silicon (Ryzen AI Max+
 | **Layer topology** | `40` blocks (`72` sublayers): `32` Gated Delta Product (`GDP`, 3 Householder) + `8` DSA MQA `NoPE` (`topk=2048`) | `40` layers: `30` GDN linear attention + `10` QSA sparse full attention (`budget=2048`) | `48` layers: `36` GDN linear attention + `12` QSA sparse full attention (`budget=2048`) |
 | **Residual stream** | Wide residual (`num_residuals = 3`) | Hyper-Connections (`hc_count = 4, lowrank = 256`) | Hyper-Connections (`hc_count = 4, lowrank = 320`) |
 | **MoE geometry** | `28` MoE + `4` dense FFN (`512` routed `top-10`, latent `768`, `hidden=4096`, `squared_relu`, `1` shared) | `40` MoE (`256` routed `top-8`, `inter=512`, `silu`, `1` shared) | `48` MoE (`512` routed `top-10`, `inter=640`, `silu`, `1` shared) |
-| **Routed experts quant** | Native QAT **`MXFP4`** (`E2M1 + E8M0`, byte-for-byte) | 1M `v3.1` FP64 ActOrder GPTQ **`Q5_G64`** (Shrink256, $\tau=384$) | 1M `v3.1` FP64 ActOrder GPTQ **`Q4_G128`** (Shrink256, $\tau=384$) |
+| **Routed experts quant** | Native QAT **`MXFP4`** (`E2M1 + E8M0`, byte-for-byte) | 1M `v3.1` FP64 ActOrder GPTQ **`Q5_G64`** (Shrink256, $`\tau=384`$) | 1M `v3.1` FP64 ActOrder GPTQ **`Q4_G128`** (Shrink256, $`\tau=384`$) |
 | **Trunk / dense quant** | Block-16 LDLQ **`HT4`** (`FWHT-128`, 4.0 bpw) on GDP, DSA, dense FFN, shared experts; **`Q8_G64`** on `latent_proj`, `mtp` | **`Q6_G64`** GPTQ on `gdn_in/out`; **`Q8_G32`** on `attn_qkv`, `sh_gu/down`, `ple_kv`, `mtp_fc`; **`Q8_G64`** on `attn_o`, `hc` | **`Q4_G128`** on `gdn_in`; **`Q6_G64`** on `gdn_out`, `attn_qkv`, `sh_gu/down`, `ple_kv`; **`Q8_G64`** on `attn_o`, `hc`; **`Q4_G64`** on `mtp_fc` |
 | **PLE `ngram.table`** | None | `19.37 GiB` (`160M` rows, `q8`) | `48.28 GiB` (`q8`) |
 | **Embeddings / `lm_head`** | `BF16` / **`Q8_G64`** (`816.0 MiB`) | `BF16` / **`Q8_G64`** (`515.3 MiB`) | `BF16` / **`Q8_G64`** (`644.1 MiB`) |
-| **Vocab $N$ (`n_valid`)** | `262,144` (`262,144`, Tekken) | `248,320` (`248,077`, Qwen BPE) | `248,320` (`248,077`, Qwen BPE) |
-| **Hidden dim $K$ & Prefix $P$** | $K = 3072$, $P = 3072$ (`6` FWHT-512 blocks) | $K = 2048$, $P = 2048$ (`4` FWHT-512 blocks) | $K = 2560$, $P = 2560$ (`5` FWHT-512 blocks) |
-| **Act-PCA deflation (`sub_R = sub_hi`)** | **`R = 64`** (`2.08%` of $K$; `sub_lo = 0`) | **`R = 128`** (`6.25%` of $K$; `sub_lo = 0`) | **`R = 64`** (`2.50%` of $K$; `sub_lo = 0`) |
+| **Vocab $`N`$ (`n_valid`)** | `262,144` (`262,144`, Tekken) | `248,320` (`248,077`, Qwen BPE) | `248,320` (`248,077`, Qwen BPE) |
+| **Hidden dim $`K`$ & Prefix $`P`$** | $`K = 3072`$, $`P = 3072`$ (`6` FWHT-512 blocks) | $`K = 2048`$, $`P = 2048`$ (`4` FWHT-512 blocks) | $`K = 2560`$, $`P = 2560`$ (`5` FWHT-512 blocks) |
+| **Act-PCA deflation (`sub_R = sub_hi`)** | **`R = 64`** (`2.08%` of $`K`$; `sub_lo = 0`) | **`R = 128`** (`6.25%` of $`K`$; `sub_lo = 0`) | **`R = 64`** (`2.50%` of $`K`$; `sub_lo = 0`) |
 | **Stage-0 scan vs Full Q8** | **`118.0 MiB`** vs `816.0 MiB` (**`6.9×` cut**) | **`96.6 MiB`** vs `515.3 MiB` (**`5.3×` cut**) | **`96.6 MiB`** vs `644.1 MiB` (**`6.7×` cut**) |
 | **Total `RabitqHead` VRAM** | `218.4 MiB` | `161.6 MiB` | `176.5 MiB` |
 | **PR #93 Speedup (`T=0.0`)** | `+17.8%` bare AR (`58.55→68.97`), `+11.2%` solo (`93.80→104.29`) | `+7.0%` solo (`109.73→117.44`, `P1=159.53`) | `+7.8%` solo (`79.59→85.81`) |
@@ -49,84 +49,134 @@ All three overnight boxes ran on identical AMD Strix Halo silicon (Ryzen AI Max+
 *(Note: `weights_speedy_ht4.faf` for Mistral 5 Nano has since been recalibrated on the same `1M` `v3.1` corpus in PR #99 with identical geometry and `Q8_G64` `lm_head`; see [`WEIGHTS_MISTRAL5_NANO.md`](WEIGHTS_MISTRAL5_NANO.md).)*
 
 ### Why `lm_head` Quantization Format Matters to Split-RaBitQ
-In all three packs, `lm_head.weight` is stored as row-major asymmetric group-64 `Q8` (`uint8_t q[N, K]`, `bf16 scale[N, K/64]`, `bf16 minv[N, K/64]`), dequantized per element as $w_{i,k} = q_{i,k} \cdot s_{i,\lfloor k/64 \rfloor} + m_{i,\lfloor k/64 \rfloor}$. Crucially, **Split-RaBitQ does not approximate BF16 weights — it screens the exact `Q8_G64` matrix on device.** At load time (`build_rabitq_head`), it decodes `w_q8` once to build the binary/2-bit index, and at Stage 3 it evaluates the *exact same* `Q8_G64` weights using `q8_row_dot_ks_wave<KS>` — matching `linear_q_dense_kernel<8>` down to the split-K reduction order (`KS = 2` for $K = 3072$, `KS = 1` for $K \in \{2048, 2560\}$). That is why Split-RaBitQ delivers **0-ULP bit-identity** with the unmodified Q8 head whenever no candidate is wrongly pruned.
+In all three packs, `lm_head.weight` is stored as row-major asymmetric group-64 `Q8` (`uint8_t q[N, K]`, `bf16 scale[N, K/64]`, `bf16 minv[N, K/64]`), dequantized per element as $`w_{i,k} = q_{i,k} \cdot s_{i,\lfloor k/64 \rfloor} + m_{i,\lfloor k/64 \rfloor}`$. Crucially, **Split-RaBitQ does not approximate BF16 weights — it screens the exact `Q8_G64` matrix on device.** At load time (`build_rabitq_head`), it decodes `w_q8` once to build the binary/2-bit index, and at Stage 3 it evaluates the *exact same* `Q8_G64` weights using `q8_row_dot_ks_wave<KS>` — matching `linear_q_dense_kernel<8>` down to the split-K reduction order (`KS = 2` for $`K = 3072`$, `KS = 1` for $`K \in \{2048, 2560\}`$). That is why Split-RaBitQ delivers **0-ULP bit-identity** with the unmodified Q8 head whenever no candidate is wrongly pruned.
 
 ---
 
 ## 3. Why Split-RaBitQ Works: Mathematical Derivation
 
-Computing exact top-$k$ or support-covered logits requires identifying every vocab row $i \in \{0,\dots,N-1\}$ whose exact inner product $y_i = w_i^\top x$ exceeds a dynamic threshold $\tau$ (e.g., $\max_j y_j$ for greedy decoding, or $\max_j y_j + T(\ln p_{\min} - 10^{-3})$ for `min_p`). A naive low-bit approximation cannot safely prune rows unless it yields a **mathematically sound upper bound** $\mathrm{ub}_i \ge y_i$ with provably negligible failure probability.
+Computing exact top-$`k`$ or support-covered logits requires identifying every vocab row $`i \in \{0,\dots,N-1\}`$ whose exact inner product $`y_i = w_i^\top x`$ exceeds a dynamic threshold $`\tau`$ (e.g., $`\max_j y_j`$ for greedy decoding, or $`\max_j y_j + T(\ln p_{\min} - 10^{-3})`$ for `min_p`). A naive low-bit approximation cannot safely prune rows unless it yields a **mathematically sound upper bound** $`\mathrm{ub}_i \ge y_i`$ with provably negligible failure probability.
 
 ### 3.1 Pillar 1: Exact Algebraic Subspace Deflation (Fixing LLM Anisotropy)
 
-Real transformer final hidden states $x \in \mathbb{R}^K$ are highly anisotropic: attention sinks and emergent outlier channels routinely concentrate **40%–65% of $\|x\|_2^2$** into a tiny low-rank subspace (with channel spikes `17–36×` above RMS). Because RaBitQ's error standard deviation scales linearly with $\|x\|_2$, applying raw RaBitQ directly to $x$ inflates every row's error radius by `1.5–2.5×`, collapsing selectivity.
+Real transformer final hidden states $`x \in \mathbb{R}^K`$ are highly anisotropic: attention sinks and emergent outlier channels routinely concentrate **40%–65% of $`\|x\|_2^2`$** into a tiny low-rank subspace (with channel spikes `17–36×` above RMS). Because RaBitQ's error standard deviation scales linearly with $`\|x\|_2`$, applying raw RaBitQ directly to $`x`$ inflates every row's error radius by `1.5–2.5×`, collapsing selectivity.
 
-`faf` calibrates an $R_{\text{cal}} = 1024$ Activation-PCA (`SPCA v3`) basis $E_{\text{bf16}} \in \mathbb{R}^{R \times K}$ once per model pack (reusing the same cached basis used by MTP's `draft_head_2s`) and slices the top `sub_R` rows ($R = 64$ on M5/Q3.8, $R = 128$ on Q4).
+`faf` calibrates an $`R_{\text{cal}} = 1024`$ Activation-PCA (`SPCA v3`) basis $`E_{\text{bf16}} \in \mathbb{R}^{R \times K}`$ once per model pack (reusing the same cached basis used by MTP's `draft_head_2s`) and slices the top `sub_R` rows ($`R = 64`$ on M5/Q3.8, $`R = 128`$ on Q4).
 
-Because $E$ is stored in `BF16`, $E E^\top$ deviates slightly from $I_R$ by $O(10^{-3})$. A naive projection $w_\perp = w - E^\top (Ew)$ would leak $O(\|E E^\top - I\| \cdot \|w\|\|x\|)$ error — fatal at $z = 8.50$. Instead, `build_rabitq_head` performs **FP64 Modified Gram–Schmidt (MGS)** per row $w_i$ and **folds $E w_\perp$ into $c_{\text{sub}}$**:
+Because $`E`$ is stored in `BF16`, $`E E^\top`$ deviates slightly from $`I_R`$ by $`O(10^{-3})`$. A naive projection $`w_\perp = w - E^\top (Ew)`$ would leak $`O(\|E E^\top - I\| \cdot \|w\|\|x\|)`$ error — fatal at $`z = 8.50`$. Instead, `build_rabitq_head` performs **FP64 Modified Gram–Schmidt (MGS)** per row $`w_i`$ and **folds $`E w_\perp`$ into $`c_{\text{sub}}`$**:
 
-1. Compute $c_{\text{MGS}} \in \mathbb{R}^R$ and residual $w_\perp = w - E^\top c_{\text{MGS}}$ in FP64.
-2. Fold the residual's leakage back into the subspace coefficients:
-   $$c_{\text{sub}} = c_{\text{MGS}} + E w_\perp$$
-3. At inference time, compute $z = E x$ and $x_\perp = x - E^\top z$.
+**Step 1.** Compute $`c_{\text{MGS}} \in \mathbb{R}^R`$ and residual $`w_\perp = w - E^\top c_{\text{MGS}}`$ in FP64.
+
+**Step 2.** Fold the residual's leakage back into the subspace coefficients:
+
+```math
+c_{\text{sub}} = c_{\text{MGS}} + E w_\perp
+```
+
+**Step 3.** At inference time, compute $`z = E x`$ and $`x_\perp = x - E^\top z`$.
 
 Verify the resulting inner-product decomposition algebraically:
-$$w_\perp^\top x_\perp + c_{\text{sub}}^\top z = w_\perp^\top (x - E^\top E x) + (c_{\text{MGS}} + E w_\perp)^\top (E x) = w_\perp^\top x - w_\perp^\top E^\top E x + c_{\text{MGS}}^\top E x + w_\perp^\top E^\top E x = (w_\perp + E^\top c_{\text{MGS}})^\top x = w^\top x.$$
+
+```math
+w_\perp^\top x_\perp + c_{\text{sub}}^\top z = w_\perp^\top (x - E^\top E x) + (c_{\text{MGS}} + E w_\perp)^\top (E x) = w_\perp^\top x - w_\perp^\top E^\top E x + c_{\text{MGS}}^\top E x + w_\perp^\top E^\top E x = (w_\perp + E^\top c_{\text{MGS}})^\top x = w^\top x.
+```
 
 The non-orthonormality cross-terms **cancel identically** at zero extra runtime cost.
 
-Next, `c_sub` (`sub_hi` dims) is quantized to symmetric per-row `int8` ($\hat{c}_{\text{hi}} = s_{\text{hi}} q_{\text{hi}}$, $q_{\text{hi}} \in [-127, 127]$), storing the exact FP64-accumulated L2 quantization error norm $\epsilon_{\text{hi}} = \|c_{\text{hi}} - \hat{c}_{\text{hi}}\|_2$. By the **Cauchy–Schwarz inequality**, the subspace quantization error is bounded **deterministically (probability 1, zero tail risk)**:
-$$\left|(c_{\text{hi}} - \hat{c}_{\text{hi}})^\top z_{\text{hi}}\right| \le \|c_{\text{hi}} - \hat{c}_{\text{hi}}\|_2 \cdot \|z_{\text{hi}}\|_2 = \text{sub-err}.$$
+Next, `c_sub` (`sub_hi` dims) is quantized to symmetric per-row `int8` ($`\hat{c}_{\text{hi}} = s_{\text{hi}} q_{\text{hi}}`$, $`q_{\text{hi}} \in [-127, 127]`$), storing the exact FP64-accumulated L2 quantization error norm $`\epsilon_{\text{hi}} = \|c_{\text{hi}} - \hat{c}_{\text{hi}}\|_2`$. By the **Cauchy–Schwarz inequality**, the subspace quantization error is bounded **deterministically (probability 1, zero tail risk)**:
+
+```math
+\left|(c_{\text{hi}} - \hat{c}_{\text{hi}})^\top z_{\text{hi}}\right| \le \|c_{\text{hi}} - \hat{c}_{\text{hi}}\|_2 \cdot \|z_{\text{hi}}\|_2 = \text{sub-err}.
+```
 
 *(Note: `rabitq_head.hip` also implements an optional hybrid tail `sub_lo` in FWHT-64 rotated 4-bit mid-rise quantization whose error variance enters in quadrature, though all three production models currently run pure `int8` with `sub_hi = sub_R, sub_lo = 0`.)*
 
 ### 3.2 Pillar 2: Unit Mean-Vector Centering
 
-With `use_mean = true, mean_scale = 0.0`, `faf` computes the unit mean direction of the deflated weight rows, $u = \bar{w}_\perp / \|\bar{w}_\perp\|_2$, and removes the projection along $u$ from both sides:
-$$v_i = w_{\perp,i} - \alpha_i u \quad (\alpha_i = w_{\perp,i}^\top u), \qquad x_c = x_\perp - x_m u \quad (x_m = x_\perp^\top u).$$
-Because $v_i \perp u$ and $x_c \perp u$, $w_{\perp,i}^\top x_\perp = \alpha_i x_m + v_i^\top x_c$ holds exactly, removing DC skew from the vocab cloud before binary sign encoding and reducing $\|v_i\|_2$ and $\|x_c\|_2$.
+With `use_mean = true, mean_scale = 0.0`, `faf` computes the unit mean direction of the deflated weight rows, $`u = \bar{w}_\perp / \|\bar{w}_\perp\|_2`$, and removes the projection along $`u`$ from both sides:
+
+```math
+v_i = w_{\perp,i} - \alpha_i u \quad (\alpha_i = w_{\perp,i}^\top u), \qquad x_c = x_\perp - x_m u \quad (x_m = x_\perp^\top u).
+```
+
+Because $`v_i \perp u`$ and $`x_c \perp u`$, $`w_{\perp,i}^\top x_\perp = \alpha_i x_m + v_i^\top x_c`$ holds exactly, removing DC skew from the vocab cloud before binary sign encoding and reducing $`\|v_i\|_2`$ and $`\|x_c\|_2`$.
 
 ### 3.3 Pillar 3: Exact 3-Round Randomized Orthogonal Rotation (`FWHT-512`)
 
-To transform arbitrary residual vectors $v_i, x_c \in \mathbb{R}^K$ into isotropic frames without $O(K^2)$ matrix multiplies, `faf` applies a deterministic 3-round Fast Walsh–Hadamard Transform (`rabitq_rotate_host` / `prepare_inputs_kernel`):
-$$Q = \prod_{r=1}^{3} \left( \Pi \cdot \operatorname{diag}(H_{512}, \dots, H_{512}) \cdot D_r \right)$$
-where:
-- $D_r = \operatorname{diag}(s_{r,0}, \dots, s_{r,K-1})$ with deterministic Rademacher signs $s_{r,k} \in \{-1, +1\}$ from `splitmix32(seed, r, k)` (`seed = 0x5241424954513132`),
-- $H_{512}$ is the normalized $512 \times 512$ Walsh–Hadamard matrix ($H_{512}^\top H_{512} = I_{512}$, scaling factor $1/\sqrt{512}$),
-- $\Pi$ is a bijective inter-block permutation across the $n_b = K/512 \in \{4, 5, 6\}$ blocks: block $b$, offset $i \mapsto$ block $(b + (i \bmod 32)) \bmod n_b$, offset $i$.
+To transform arbitrary residual vectors $`v_i, x_c \in \mathbb{R}^K`$ into isotropic frames without $`O(K^2)`$ matrix multiplies, `faf` applies a deterministic 3-round Fast Walsh–Hadamard Transform (`rabitq_rotate_host` / `prepare_inputs_kernel`):
 
-Because each factor ($D_r$, $H_{512}$, $\Pi$) is strictly orthogonal, $Q^\top Q = I_K$ exactly, preserving inner products $(Qv_i)^\top (Qx_c) = v_i^\top x_c$ and L2 norms while mixing every coordinate across all $n_b$ blocks in $O(K \log 512)$ FLOPs inside GPU shared memory (LDS).
+```math
+Q = \prod_{r=1}^{3} \left( \Pi \cdot \mathrm{diag}(H_{512}, \dots, H_{512}) \cdot D_r \right)
+```
+
+where:
+- $`D_r = \mathrm{diag}(s_{r,0}, \dots, s_{r,K-1})`$ with deterministic Rademacher signs $`s_{r,k} \in \{-1, +1\}`$ from `splitmix32(seed, r, k)` (`seed = 0x5241424954513132`),
+- $`H_{512}`$ is the normalized $`512 \times 512`$ Walsh–Hadamard matrix ($`H_{512}^\top H_{512} = I_{512}`$, scaling factor $`1/\sqrt{512}`$),
+- $`\Pi`$ is a bijective inter-block permutation across the $`n_b = K/512 \in \{4, 5, 6\}`$ blocks: block $`b`$, offset $`i \mapsto`$ block $`(b + (i \bmod 32)) \bmod n_b`$, offset $`i`$.
+
+Because each factor ($`D_r`$, $`H_{512}`$, $`\Pi`$) is strictly orthogonal, $`Q^\top Q = I_K`$ exactly, preserving inner products $`(Qv_i)^\top (Qx_c) = v_i^\top x_c`$ and L2 norms while mixing every coordinate across all $`n_b`$ blocks in $`O(K \log 512)`$ FLOPs inside GPU shared memory (LDS).
 
 ### 3.4 Pillar 4: Orthogonal-Error 1-Bit → Nested 2-Bit Estimation & Exact Variance
 
-Let $\tilde{v} = Q v_i$ and $\tilde{x} = Q x_c$.
+Let $`\tilde{v} = Q v_i`$ and $`\tilde{x} = Q x_c`$.
 
-1. **Stage 0 (1-bit sign code over prefix $P$; in production $P = K$, eliminating Stage 1):**
-   Encode $c_0 \in \{-1, +1\}^P$ with $c_{0,k} = \operatorname{sign}(\tilde{v}_k)$. Instead of standard least-squares scaling ($c_0^\top \tilde{v} / \|c_0\|^2$), RaBitQ chooses the **orthogonal scaling factor**:
-   $$f_0 = \frac{\|\tilde{v}\|_2^2}{c_0^\top \tilde{v}}, \qquad e_0 = f_0 c_0 - \tilde{v}.$$
-   This single algebraic choice makes the error vector strictly orthogonal to the true weight vector:
-   $$e_0^\top \tilde{v} = f_0 (c_0^\top \tilde{v}) - \|\tilde{v}\|_2^2 = 0, \qquad \|e_0\|_2 = \sqrt{f_0^2 P - \|\tilde{v}\|_2^2}.$$
-   Therefore, $f_0 c_0^\top \tilde{x} = (\tilde{v} + e_0)^\top \tilde{x} = v_i^\top x_c + e_0^\top \tilde{x}$ is **exact in expectation** with zero multiplicative bias. For a random orthogonal rotation $Q$, $e_0$ is uniformly distributed on the $(K-2)$-sphere orthogonal to $\tilde{v}$, giving rotational error variance:
-   $$\operatorname{Var}_{\text{rot}}\!\left(e_0^\top \tilde{x}\right) = \frac{\|e_0\|_2^2 \, \|x_c\|_2^2}{K - 1}.$$
+#### 1. Stage 0 (1-bit sign code over prefix $`P`$; in production $`P = K`$, eliminating Stage 1)
 
-2. **Stage 2 (Nested Extended-RaBitQ 2-bit magnitude refinement — survivors only):**
-   Add a single magnitude bit $m_k = \mathbf{1}[|\tilde{v}_k| \ge \tau_{\text{mag}} \cdot \operatorname{rms}(\tilde{v})]$ ($\tau_{\text{mag}} = 1.0$) to form 4-level codes:
-   $$c_{2,k} = c_{1,k} \cdot (1 + 2 m_k) = c_{1,k} + 2(2 s_k - 1) m_k \in \{-3, -1, +1, +3\}.$$
-   Because $c_2$ nests $c_1$ additively, Stage 2 **reuses Stage 0's exact integer dot product** (`dot0`) and only evaluates two masked bit-plane dots (`s & m` and `m`). Choosing $f_2 = \|\tilde{v}\|_2^2 / (c_2^\top \tilde{v})$ and $\|e_2\|_2 = \sqrt{f_2^2 \|c_2\|_2^2 - \|\tilde{v}\|_2^2}$ cuts $\|e_2\|_2^2$ by **~3×**, tightening the error radius by $\sim 1.73\times$ and collapsing hundreds of Stage-0 survivors down to **2–9 rows**.
+Encode $`c_0 \in \{-1, +1\}^P`$ with $`c_{0,k} = \mathrm{sign}(\tilde{v}_k)`$. Instead of standard least-squares scaling ($`c_0^\top \tilde{v} / \|c_0\|^2`$), RaBitQ chooses the **orthogonal scaling factor**:
 
-3. **Unbiased 6-bit Query Quantization (`x_bits = 6`) via Stateless Randomized Rounding:**
-   To compute $c_s^\top \tilde{x}$ with pure bitwise `AND` + `POPCNT` instructions instead of FP32 multiplies, $\tilde{x}$ is quantized into $B = 6$ bit-planes ($q_k \in \{0,\dots,63\}$) with step $\Delta = (\tilde{x}_{\max} - \tilde{x}_{\min}) / (2^B - 1)$:
-   $$q_k = \operatorname{clamp}\!\left(\left\lfloor \frac{\tilde{x}_k - \tilde{x}_{\min}}{\Delta} + u_k \right\rfloor,\ 0,\ 63\right), \qquad u_k = \operatorname{uniform01}_k(\text{seed}, k) \in [0, 1).$$
-   Two critical properties follow:
-   - **Batch invariance:** $u_k$ depends *only* on `(seed, k)` — never on batch slot index `t` — guaranteeing identical screening across solo and multi-slot execution.
-   - **Bounded Hoeffding variance:** Randomized rounding makes $\mathbb{E}[\tilde{x}_{\min} + \Delta q_k] = \tilde{x}_k$ with per-coordinate residual between adjacent grid points (width $\Delta$), contributing sub-Gaussian variance parameter $\le \frac{1}{4}\Delta^2 f_s^2 \|c_s\|_2^2$. *(The true uniform variance is $\Delta^2 / 12$, whereas Hoeffding uses the worst-case Bernoulli bound $\Delta^2 / 4$ — a $3\times$ conservative cushion on the quantization term, which shows up directly in the empirical `var_z ≈ 0.991–0.994 < 1.0`.)*
+```math
+f_0 = \frac{\|\tilde{v}\|_2^2}{c_0^\top \tilde{v}}, \qquad e_0 = f_0 c_0 - \tilde{v}.
+```
 
-4. **Combined Uncertainty Radius & Production Bound ($z = 8.50$):**
-   Combining the independent rotational and query-rounding sub-Gaussian terms in quadrature, plus the deterministic Cauchy–Schwarz subspace bound and a small FP32 rounding slack:
-   $$\sigma_s = \sqrt{\frac{\|e_s\|_2^2 \, \|x_c\|_2^2}{K - 1} + \frac{f_s^2 \, \|c_s\|_2^2 \, \Delta^2}{4}}, \qquad \mathrm{ub}_s = \mathrm{est}_s + z \sigma_s + \text{sub-err} + 10^{-4}(1 + |\mathrm{est}_s|) + 10^{-4}.$$
-   Under sub-Gaussian concentration, the one-sided miss probability for any `(row, token)` pair satisfies:
-   $$\Pr\!\left[\frac{y_i - \mathrm{est}_s}{\sigma_s} > z\right] \le \exp\!\left(-\frac{z^2}{2}\right) \xrightarrow{z = 8.50} 2.02 \times 10^{-16} \approx 2^{-52.1}.$$
-   For a `262,144`-token vocabulary, the union bound per generated token is $\le 5.3 \times 10^{-11}$ — roughly **one theoretical miss per 19 billion tokens** (and even smaller under ideal Gaussian `erfc(8.5/√2)/2 ≈ 9.5e-18`).
+This single algebraic choice makes the error vector strictly orthogonal to the true weight vector:
+
+```math
+e_0^\top \tilde{v} = f_0 (c_0^\top \tilde{v}) - \|\tilde{v}\|_2^2 = 0, \qquad \|e_0\|_2 = \sqrt{f_0^2 P - \|\tilde{v}\|_2^2}.
+```
+
+Therefore, $`f_0 c_0^\top \tilde{x} = (\tilde{v} + e_0)^\top \tilde{x} = v_i^\top x_c + e_0^\top \tilde{x}`$ is **exact in expectation** with zero multiplicative bias. For a random orthogonal rotation $`Q`$, $`e_0`$ is uniformly distributed on the $`(K-2)`$-sphere orthogonal to $`\tilde{v}`$, giving rotational error variance:
+
+```math
+\mathrm{Var}_{\text{rot}}\!\left(e_0^\top \tilde{x}\right) = \frac{\|e_0\|_2^2 \, \|x_c\|_2^2}{K - 1}.
+```
+
+#### 2. Stage 2 (Nested Extended-RaBitQ 2-bit magnitude refinement — survivors only)
+
+Add a single magnitude bit $`m_k = \mathbf{1}[|\tilde{v}_k| \ge \tau_{\text{mag}} \cdot \mathrm{rms}(\tilde{v})]`$ ($`\tau_{\text{mag}} = 1.0`$) to form 4-level codes:
+
+```math
+c_{2,k} = c_{1,k} \cdot (1 + 2 m_k) = c_{1,k} + 2(2 s_k - 1) m_k \in \{-3, -1, +1, +3\}.
+```
+
+Because $`c_2`$ nests $`c_1`$ additively, Stage 2 **reuses Stage 0's exact integer dot product** (`dot0`) and only evaluates two masked bit-plane dots (`s & m` and `m`). Choosing $`f_2 = \|\tilde{v}\|_2^2 / (c_2^\top \tilde{v})`$ and $`\|e_2\|_2 = \sqrt{f_2^2 \|c_2\|_2^2 - \|\tilde{v}\|_2^2}`$ cuts $`\|e_2\|_2^2`$ by **~3×**, tightening the error radius by $`\sim 1.73\times`$ and collapsing hundreds of Stage-0 survivors down to **2–9 rows**.
+
+#### 3. Unbiased 6-bit Query Quantization (`x_bits = 6`) via Stateless Randomized Rounding
+
+To compute $`c_s^\top \tilde{x}`$ with pure bitwise `AND` + `POPCNT` instructions instead of FP32 multiplies, $`\tilde{x}`$ is quantized into $`B = 6`$ bit-planes ($`q_k \in \{0,\dots,63\}`$) with step $`\Delta = (\tilde{x}_{\max} - \tilde{x}_{\min}) / (2^B - 1)`$:
+
+```math
+q_k = \mathrm{clamp}\!\left(\left\lfloor \frac{\tilde{x}_k - \tilde{x}_{\min}}{\Delta} + u_k \right\rfloor,\ 0,\ 63\right), \qquad u_k = \mathrm{uniform01}_k(\text{seed}, k) \in [0, 1).
+```
+
+Two critical properties follow:
+- **Batch invariance:** $`u_k`$ depends *only* on `(seed, k)` — never on batch slot index `t` — guaranteeing identical screening across solo and multi-slot execution.
+- **Bounded Hoeffding variance:** Randomized rounding makes $`\mathbb{E}[\tilde{x}_{\min} + \Delta q_k] = \tilde{x}_k`$ with per-coordinate residual between adjacent grid points (width $`\Delta`$), contributing sub-Gaussian variance parameter $`\le \frac{1}{4}\Delta^2 f_s^2 \|c_s\|_2^2`$. *(The true uniform variance is $`\Delta^2 / 12`$, whereas Hoeffding uses the worst-case Bernoulli bound $`\Delta^2 / 4`$ — a $`3\times`$ conservative cushion on the quantization term, which shows up directly in the empirical `var_z ≈ 0.991–0.994 < 1.0`.)*
+
+#### 4. Combined Uncertainty Radius & Production Bound ($`z = 8.50`$)
+
+Combining the independent rotational and query-rounding sub-Gaussian terms in quadrature, plus the deterministic Cauchy–Schwarz subspace bound and a small FP32 rounding slack:
+
+```math
+\sigma_s = \sqrt{\frac{\|e_s\|_2^2 \, \|x_c\|_2^2}{K - 1} + \frac{f_s^2 \, \|c_s\|_2^2 \, \Delta^2}{4}}, \qquad \mathrm{ub}_s = \mathrm{est}_s + z \sigma_s + \text{sub-err} + 10^{-4}(1 + |\mathrm{est}_s|) + 10^{-4}.
+```
+
+Under sub-Gaussian concentration, the one-sided miss probability for any `(row, token)` pair satisfies:
+
+```math
+\Pr\!\left[\frac{y_i - \mathrm{est}_s}{\sigma_s} > z\right] \le \exp\!\left(-\frac{z^2}{2}\right) \xrightarrow{z = 8.50} 2.02 \times 10^{-16} \approx 2^{-52.1}.
+```
+
+For a `262,144`-token vocabulary, the union bound per generated token is $`\le 5.3 \times 10^{-11}`$ — roughly **one theoretical miss per 19 billion tokens** (and even smaller under ideal Gaussian `erfc(8.5/√2)/2 ≈ 9.5e-18`).
 
 ---
 
@@ -149,33 +199,38 @@ flowchart TD
 
 ### Microarchitectural Details on Strix Halo
 1. **Coalesced `uint4` Layout + Multi-Row Amortization (`MR ∈ {1, 2, 4, 8}`):**
-   `prefix_bits` is laid out as `[N_pad / 256][P / 128][256] uint4` (16 B = 128 sign bits per lane) and `sub_q8` as `[N_pad / 256][sub_hi / 16][256] uint4` (16 `int8`s per lane). Every 256-thread block issues 100% coalesced 128-bit vector loads. During MTP verification or concurrent batching ($T > 1$), `stage0_prefix_mr_kernel` evaluates up to `MR = 8` tokens per weight load, cutting Stage-0 DRAM bandwidth by $1/\text{MR}$.
+   `prefix_bits` is laid out as `[N_pad / 256][P / 128][256] uint4` (16 B = 128 sign bits per lane) and `sub_q8` as `[N_pad / 256][sub_hi / 16][256] uint4` (16 `int8`s per lane). Every 256-thread block issues 100% coalesced 128-bit vector loads. During MTP verification or concurrent batching ($`T > 1`$), `stage0_prefix_mr_kernel` evaluates up to `MR = 8` tokens per weight load, cutting Stage-0 DRAM bandwidth by $`1/\text{MR}`$.
 2. **Inline RDNA 3.5 Bit-Plane Inner Loop (`0` Register Spills):**
    `accum_prefix_uint4_dot<6>` chains four `v_and_b32` + `v_bcnt_u32_b32` inline assembly instructions per bit-plane using a **single temporary VGPR**, keeping Wave32 occupancy high and yielding **0 VGPR/SGPR spills across all 3,842 compiled HSACO kernels** on `gfx1151`.
 3. **Seeded Exact Lower Bound + Two-Pass Global Re-Check:**
-   Before scanning the full vocabulary, `stage0_seed_mr_kernel` probes 64 strided 256-row blocks (`128` rows/token) and computes their exact Q8 logits (`seed_exact_thr*_kernel<KS>`) to initialize `thr_key[t]` via order-preserving IEEE-754 integer encoding (`order_key_hd`). On flat rows with `top_k` / `top_p`, `seed_clamp_k` raises `thr_key[t]` to $\max(\text{best} + \text{margin}, \text{seed}[k_{\text{clamp}}-1])$ deterministically to avoid `surv2` overflow. Stage 0 continuously tightens `thr_key[t]` via `atomicMax` and packs survivors with `__ballot` + `__popcll` wave prefix sums. Before doing any random gather reads in Stage 2, `stage2_mag_kernel` re-checks `e0.ub0 < thr` against the *final* global threshold — eliminating **~98% of stale early-block survivors for free**.
+   Before scanning the full vocabulary, `stage0_seed_mr_kernel` probes 64 strided 256-row blocks (`128` rows/token) and computes their exact Q8 logits (`seed_exact_thr*_kernel<KS>`) to initialize `thr_key[t]` via order-preserving IEEE-754 integer encoding (`order_key_hd`). On flat rows with `top_k` / `top_p`, `seed_clamp_k` raises `thr_key[t]` to $`\max(\text{best} + \text{margin}, \text{seed}[k_{\text{clamp}}-1])`$ deterministically to avoid `surv2` overflow. Stage 0 continuously tightens `thr_key[t]` via `atomicMax` and packs survivors with `__ballot` + `__popcll` wave prefix sums. Before doing any random gather reads in Stage 2, `stage2_mag_kernel` re-checks `e0.ub0 < thr` against the *final* global threshold — eliminating **~98% of stale early-block survivors for free**.
 4. **0-ULP Split-K Parity in Stage 3:**
-   `q8_row_dot_ks_wave<KS>` mirrors `linear_q_dense_kernel<8>` instruction-for-instruction (16-element `uint4` loads, BF16 `dot2`, wave XOR reduction, ascending split-K sum including `KS = 2` on Mistral 5 $K = 3072$). That is why pre-flight selftests recorded **`diff_bits = 0, max_abs = 0.0`** across all three models.
+   `q8_row_dot_ks_wave<KS>` mirrors `linear_q_dense_kernel<8>` instruction-for-instruction (16-element `uint4` loads, BF16 `dot2`, wave XOR reduction, ascending split-K sum including `KS = 2` on Mistral 5 $`K = 3072`$). That is why pre-flight selftests recorded **`diff_bits = 0, max_abs = 0.0`** across all three models.
 5. **Fail-Closed Sampling & `LazyCoalesced` Fallback:**
-   Every skipped row strictly satisfied $\mathrm{ub} < \text{thr}$, so `u_miss[t] = decode_order_key_hd(thr_key[t] - 1)` (`nextafter(thr, -inf)`) is a tight proved upper bound on every unseen logit. In `serve/sampler.cpp`, `Sampler::shortlist_covers()` verifies `guard > u_out` strictly (supporting `min_p`, `top_k` up to 64, non-encouraging penalties `rep >= 1, pres >= 0, freq >= 0`, and Tekken control-token bans via `may_ban`). Any `NaN`, survivor cap overflow (`surv0 > 262144`, `surv1 > 16384`, `surv2 > 4096`), `u_miss = +inf`, or uncovered sampling row routes cleanly into shared **`LazyCoalesced`** exact Full Q8 fallback (skipping `16–28%` of unreached MTP verify tail rows). Likewise, active `lm_head` LoRA fail-closes Split-RaBitQ, while hidden-layer PEFT LoRA (Draft PRs #96/#97) keeps Split-RaBitQ enabled because it only alters `x`, leaving `w_q8` untouched (note: the initial draft PR #97 still sees `-16..-32%` decode until `fold_shared`/`overlap_shared` and other fast paths are restored).
+   Every skipped row strictly satisfied $`\mathrm{ub} < \text{thr}`$, so `u_miss[t] = decode_order_key_hd(thr_key[t] - 1)` (`nextafter(thr, -inf)`) is a tight proved upper bound on every unseen logit. In `serve/sampler.cpp`, `Sampler::shortlist_covers()` verifies `guard > u_out` strictly (supporting `min_p`, `top_k` up to 64, non-encouraging penalties `rep >= 1, pres >= 0, freq >= 0`, and Tekken control-token bans via `may_ban`). Any `NaN`, survivor cap overflow (`surv0 > 262144`, `surv1 > 16384`, `surv2 > 4096`), `u_miss = +inf`, or uncovered sampling row routes cleanly into shared **`LazyCoalesced`** exact Full Q8 fallback (skipping `16–28%` of unreached MTP verify tail rows). Likewise, active `lm_head` LoRA fail-closes Split-RaBitQ, while hidden-layer PEFT LoRA (Draft PRs #96/#97) keeps Split-RaBitQ enabled because it only alters `x`, leaving `w_q8` untouched (note: the initial draft PR #97 still sees `-16..-32%` decode until `fold_shared`/`overlap_shared` and other fast paths are restored).
 
 ---
 
 ## 5. Overnight Tail-Audit Methodology & Test Parameters
 
-Simply running `z = 8.50` and observing `0` misses only proves $p_{\text{row}} \lesssim 10^{-6}$, not that the tail shape obeys $\exp(-z^2/2)$ out to $10^{-16}$. Instead, `tools/audit_rabitq_tail` + `kernels/rabitq_tail_audit.hip` measure the **entire normalized error distribution** on-GPU in one pass without dumping terabytes of logits:
+Simply running `z = 8.50` and observing `0` misses only proves $`p_{\text{row}} \lesssim 10^{-6}`$, not that the tail shape obeys $`\exp(-z^2/2)`$ out to $`10^{-16}`$. Instead, `tools/audit_rabitq_tail` + `kernels/rabitq_tail_audit.hip` measure the **entire normalized error distribution** on-GPU in one pass without dumping terabytes of logits:
 
 - **Pre-flight gates (all 3 boxes 100% PASS before starting):**
   1. `0-ULP` parity check: `audit_compute_true_logits` vs `kernels::linear_q8` (`diff_bits = 0`, `max_abs = 0.0`).
   2. Cold `T = 0.0` Bit-ID precheck across 9 prompts (`P1_prose, P2_code, P3_math, P4_ru, P5_cjk, P6_tools, CJK_long, CTX_14K, CTX_32K`): **`9/9` exact argmax match, `0` mismatches** on all three Halos.
-- **Exact audited quantity:** For every sampled real hidden-state row `x` and **every** valid vocab row $i \in [0, n_{\text{valid}})$, compute `true_dot` (exact Q8) alongside Stage 0 and Stage 2 `(est_s, sigma_s, sub_err, rel_slack)` and accumulate:
-  $$z_{\text{err}}(s, t, i) = \frac{\text{true-dot} - \text{est}_s}{\sigma_s}$$
-  into 240-bin `0.05σ` histograms (`[0, 12.0)` for both one-sided $z_{\text{err}}$ and two-sided $|z_{\text{err}}|$, plus per-row $\max_i z_{\text{err}}$), four FP64 power sums (exact `mean, var, skew, kurtosis`), exact `sub_hi` Cauchy–Schwarz checks, and miss counters across **7 hypothetical cutoffs** ($z \in \{3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.5\}$) $\times$ **7 sampling criteria** (`argmax, top20, top40, top64, minp005, minp05, topp95`).
+**Exact audited quantity:** For every sampled real hidden-state row `x` and **every** valid vocab row $`i \in [0, n_{\text{valid}})`$, compute `true_dot` (exact Q8) alongside Stage 0 and Stage 2 `(est_s, sigma_s, sub_err, rel_slack)` and accumulate:
+
+```math
+z_{\text{err}}(s, t, i) = \frac{\text{true-dot} - \text{est}_s}{\sigma_s}
+```
+
+into 240-bin `0.05σ` histograms (`[0, 12.0)` for both one-sided $`z_{\text{err}}`$ and two-sided $`|z_{\text{err}}|`$, plus per-row $`\max_i z_{\text{err}}`$), four FP64 power sums (exact `mean, var, skew, kurtosis`), exact `sub_hi` Cauchy–Schwarz checks, and miss counters across **7 hypothetical cutoffs** ($`z \in \{3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.5\}`$) $`\times`$ **7 sampling criteria** (`argmax, top20, top40, top64, minp005, minp05, topp95`).
+
 - **Diverse workload & runtime schedule (`--hours 7.0 --min-rows 500000 --batch-t 16`, `prompt-cache = off`):**
   - **7 domains:** `code` (HIP/Rust/Python/diff/JSON), `prose` (long-form technical English), `math` (LaTeX theorems/proofs), `ru` (Russian technical + mixed formulas), `cjk` (Japanese/Chinese/Korean mixed script), `tool_calls` (JSON `<tool_call>` schemas + abstention), and `adversarial` (4 degenerate generators: repeated `"AAAAAAAA"`/`"0xDEADBEEF"`, base64 blocks, random printable ASCII, high-precision floats).
   - **3 context buckets:** `<4K` (4/6 of rounds, ~6k chars / up to 3.5k tokens), `16K` (1/6 of rounds, ~60k chars / up to 16.5k tokens), `32K+` (1/6 of rounds, ~124k chars / up to 33k tokens).
   - **Prefill + live autoregressive decode:** Every round captures real prefill hidden states across chunks (`1024` tokens, strided batches of `T = 16`) followed by **32 live autoregressive decode steps** cycling `T ∈ {0.0, 0.4, 0.6, 0.7, 1.0}`, `top_k ∈ {1, 20, 40, 64, 0}`, and `min_p ∈ {0, 0.005, 0.05}`.
-- **Non-ECC LPDDR5X Hardware Silent-Error Guard:** Strix Halo unified RAM has no sideband ECC. For every event with $z_{\text{err}} \ge 6.5$ (or any CS violation / `z = 8.5` miss), the harness immediately re-evaluates `(x, token_id)` **both on GPU (`repro_gpu_2`) and in exact CPU FP64 (`repro_cpu_fp64`)** from raw `Q8` bytes and `BF16` activations to separate true math outliers from transient bit-flips.
+- **Non-ECC LPDDR5X Hardware Silent-Error Guard:** Strix Halo unified RAM has no sideband ECC. For every event with $`z_{\text{err}} \ge 6.5`$ (or any CS violation / `z = 8.5` miss), the harness immediately re-evaluates `(x, token_id)` **both on GPU (`repro_gpu_2`) and in exact CPU FP64 (`repro_cpu_fp64`)** from raw `Q8` bytes and `BF16` activations to separate true math outliers from transient bit-flips.
 
 ---
 
@@ -206,9 +261,9 @@ Across `21.08` total Strix Halo box-hours, all three boxes exceeded the `500k`-r
 
 *\* `x_perp_ratio` quantiles are from the ~01:10 UTC interim diagnostic snapshot (`summary.json` omits that field).*
 
-### 6.2 Empirical One-Sided Tail CDF vs. $\exp(-z^2/2)$ Ceiling (`E`) and Ideal Gaussian (`G`)
+### 6.2 Empirical One-Sided Tail CDF vs. $`\exp(-z^2/2)`$ Ceiling (`E`) and Ideal Gaussian (`G`)
 
-Every cell shows `count (ratio to exp(-z²/2), ratio to Gaussian erfc(z/√2)/2)`. A pass requires empirical ratios **strictly $\le 1.000\times E$** continuously across the tail:
+Every cell shows `count (ratio to exp(-z²/2), ratio to Gaussian erfc(z/√2)/2)`. A pass requires empirical ratios **strictly $`\le 1.000\times E`$** continuously across the tail:
 
 | `z >=` | M5 `s0` (`952.7B`) | M5 `s2` (`952.7B`) | Q4 `s0` (`1,222.3B`) | Q4 `s2` (`1,222.3B`) | Q3.8 `s0` (`1,081.1B`) | Q3.8 `s2` (`1,081.1B`) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -237,24 +292,24 @@ Tracking exact misses across hypothetical thresholds `z ∈ {3.0 .. 8.5}` reveal
 | **`z = 6.0 – 8.5`** | **`0 \| 0 \| 0`** (all 7 criteria) | **`0 \| 0 \| 0`** (all 7 criteria) | **`0 \| 0 \| 0`** (all 7 criteria) |
 
 Notice the razor-sharp exponential cliff:
-- At **`z = 3.0`**, misses are rampant (hundreds to thousands of `argmax` and tens of thousands of `top20`/`min_p` misses) because $\sqrt{2\ln N} \approx 5.0\sigma$ guarantees hundreds of rows per token exceed $3\sigma$.
+- At **`z = 3.0`**, misses are rampant (hundreds to thousands of `argmax` and tens of thousands of `top20`/`min_p` misses) because $`\sqrt{2\ln N} \approx 5.0\sigma`$ guarantees hundreds of rows per token exceed $`3\sigma`$.
 - At **`z = 4.0`**, misses plunge ~100× but still happen (`20` `argmax` misses across all stages/models, hundreds of `top20` misses).
 - At **`z = 5.0`**, misses vanish almost entirely (`0` `argmax`/`top20`/`top40`/`minp005`/`minp05` across `3.256T` pairs/stage; `1` `top64` + `1` `topp95` miss on Qwen 3.8).
 - At **`z = 8.50`** (production), `faf` operates **`3.5σ` past the empirical miss cliff** and **`1.35σ` past the single largest residual ever observed across `3.256T` pairs/stage (`7.1475σ`)** — while still pruning **99.996%–99.999%** of rows at median (`surv2 p50 = 2, 4, 9`). Tightening `z` below `8.5` would yield negligible bandwidth savings (Stage 0 already reads all rows once and Stage 2 already collapses to single-digit survivors) while surrendering orders of magnitude of union-bound headroom.
 
 ### 6.4 Forensic Discovery: What Really Caused Mistral 5 Stage 2's `6.0–7.15σ` Tail Bump
 
-At first glance, Table 6.2 raises a sharp question: why are Qwen4 and Qwen3.8 Stage 2 deeply sub-Gaussian (`0.05×–0.12×` Gaussian at `6.5σ`, `0` hits $\ge 7.0\sigma$), while Mistral 5 Stage 2 has `2,323` hits $\ge 6.0\sigma$ (`2.47×G`), `212` hits $\ge 6.5\sigma$ (`5.54×G`), and `5` hits $\ge 7.0\sigma$ (`4.10×G`), peaking at `7.1475σ`?
+At first glance, Table 6.2 raises a sharp question: why are Qwen4 and Qwen3.8 Stage 2 deeply sub-Gaussian (`0.05×–0.12×` Gaussian at `6.5σ`, `0` hits $`\ge 7.0\sigma`$), while Mistral 5 Stage 2 has `2,323` hits $`\ge 6.0\sigma`$ (`2.47×G`), `212` hits $`\ge 6.5\sigma`$ (`5.54×G`), and `5` hits $`\ge 7.0\sigma`$ (`4.10×G`), peaking at `7.1475σ`?
 
 Inspecting the actual outlier dump (`outliers.jsonl.gz`, capped at `10,000` records per Halo ~2h into each 7h run) solves the mystery with **100% precision**:
 
-1. **Extreme token concentration:** Out of `39` logged Stage-2 events at $z \ge 6.5$ on Halo 1, **`33` (`84.6%`) belong to ONE single vocabulary token: `token_id = 134602` (`' беҳтарин'`, a Tajik Cyrillic word meaning *"best"*)**, exclusively in the `tool_calls` domain (`rank_true = #122k–#246k` out of `262,144`, `true_dot = -4.2` to `-6.2`, `repro_gpu_diff = 0.0`, `repro_cpu_fp64_diff <= 1.0e-5`).
+1. **Extreme token concentration:** Out of `39` logged Stage-2 events at $`z \ge 6.5`$ on Halo 1, **`33` (`84.6%`) belong to ONE single vocabulary token: `token_id = 134602` (`' беҳтарин'`, a Tajik Cyrillic word meaning *"best"*)**, exclusively in the `tool_calls` domain (`rank_true = #122k–#246k` out of `262,144`, `true_dot = -4.2` to `-6.2`, `repro_gpu_diff = 0.0`, `repro_cpu_fp64_diff <= 1.0e-5`).
 2. **Exact periodic `ctx_pos` stride matching prompt template length:** Token offsets form an exact arithmetic progression with stride **`134` tokens** — the exact tokenized length of the repeated `kTools` prompt template. The same lower-amplitude periodic resonance also appears on Halo 2 (`tok=192422 ' Прод'` at stride `127` in `cjk`) and Halo 3 (`tok=135034 '课程体系'` at stride `262` in `code`, `tok=10080 ' Entity'` at stride `233` in `math`).
 3. **Physical mechanism — Fixed-Seed Correlation Amplification (NOT a fat tail):**
-   - Because Split-RaBitQ builds **one fixed deterministic rotation $Q$** (`seed = 0x5241424954513132`), every vocabulary row $i$ has a **static** Stage-2 unit residual vector $u_2(i) = e_2(i) / \|e_2(i)\|_2 \in S^{K-1}$.
-   - Across `262,144` static rows $\times$ a few hundred distinct template positions, ordinary Gaussian extreme-value theory ($\sqrt{2\ln(2.6\times 10^5 \times 10^3)} \approx 6.23\sigma$) guarantees that a handful of fixed `(row i, template state p)` pairs will randomly draw cosines around `6.5–7.15σ`.
-   - When a long `16K–32K` prompt repeats a 134-token JSON tool-call block ~120–240 times, the model generates ~120–240 nearly collinear hidden-state residuals $x_\perp$ — **deterministically re-evaluating that exact same `~6.9σ` geometric coincidence hundreds of times** instead of drawing independent spherical projections.
-   - Global kurtosis stays strictly Gaussian (**`2.9979`**), variance stays strictly sub-Gaussian (**`0.9941`**), extremes are symmetric (`min_z = -7.0612`, `max_z = +7.1475`), the ratio to $\exp(-z^2/2)$ **drops from `0.333×E` at `6.5σ` to `0.229×E` at `7.0σ` and `0` at `7.5σ`**, and **`0` `argmax` or `rank <= 64` hits appear across all `30,000` logged outliers on all three models**.
+   - Because Split-RaBitQ builds **one fixed deterministic rotation $`Q`$** (`seed = 0x5241424954513132`), every vocabulary row $`i`$ has a **static** Stage-2 unit residual vector $`u_2(i) = e_2(i) / \|e_2(i)\|_2 \in S^{K-1}`$.
+   - Across `262,144` static rows $`\times`$ a few hundred distinct template positions, ordinary Gaussian extreme-value theory ($`\sqrt{2\ln(2.6\times 10^5 \times 10^3)} \approx 6.23\sigma`$) guarantees that a handful of fixed `(row i, template state p)` pairs will randomly draw cosines around `6.5–7.15σ`.
+   - When a long `16K–32K` prompt repeats a 134-token JSON tool-call block ~120–240 times, the model generates ~120–240 nearly collinear hidden-state residuals $`x_\perp`$ — **deterministically re-evaluating that exact same `~6.9σ` geometric coincidence hundreds of times** instead of drawing independent spherical projections.
+   - Global kurtosis stays strictly Gaussian (**`2.9979`**), variance stays strictly sub-Gaussian (**`0.9941`**), extremes are symmetric (`min_z = -7.0612`, `max_z = +7.1475`), the ratio to $`\exp(-z^2/2)`$ **drops from `0.333×E` at `6.5σ` to `0.229×E` at `7.0σ` and `0` at `7.5σ`**, and **`0` `argmax` or `rank <= 64` hits appear across all `30,000` logged outliers on all three models**.
 
 ### 6.5 Domain & Long-Context Behaviour
 
@@ -280,10 +335,10 @@ Three operational properties stand out:
 
 ## 7. Key Conclusions & Engineering Takeaways
 
-1. **Empirical confirmation at scale:** Across **`3.256T` `(row, token)` pairs per stage (`6.512T` total)** on three different hybrid MoE architectures and quantization schemes, `Subspace-Deflated Split-RaBitQ` obeys its theoretical concentration bound continuously from $2\sigma$ through $8.5\sigma$ with **zero invariant violations, zero numerical instabilities, and zero production-regime misses**.
+1. **Empirical confirmation at scale:** Across **`3.256T` `(row, token)` pairs per stage (`6.512T` total)** on three different hybrid MoE architectures and quantization schemes, `Subspace-Deflated Split-RaBitQ` obeys its theoretical concentration bound continuously from $`2\sigma`$ through $`8.5\sigma`$ with **zero invariant violations, zero numerical instabilities, and zero production-regime misses**.
 2. **Production parameters are dialed to the sweet spot:**
    - **`P = K` (skipping Stage 1)** avoids random tail-bit gather passes while keeping Stage-0 traffic at `96.6–118.0 MiB`.
-   - **`x_bits = 6` randomized rounding** keeps empirical Stage-2 variance at `0.991–0.994` (conservative $\Delta^2 / 4$ Hoeffding cushion), whereas `x_bits = 4` inflates $\Delta^2$ and causes survivor overflow on flat rows.
-   - **`z = 8.50`** sits `3.5σ` past the empirical miss cliff (`~5.0σ`) and `1.35σ` (`~39,700×` in $\exp(-z^2/2)$) past the worst correlated fixed-seed alignment observed in `6.512T` stage evaluations, while pruning **99.996%–99.999%** of vocabulary rows at median (`surv2 p50 = 2, 4, 9`).
-3. **Transparent note on fixed-seed resonance:** Repetitive long-context prompts deterministically re-sample the worst-case `(e_2(i), x_perp)` cosine rather than drawing independent fresh rotations. At `z = 8.50` the worst case capped at `7.1475σ` on a rank-`#122k–#246k` Tajik token (`0` hits $\ge 7.5\sigma$, `0` misses).
-4. **Hardware confidence on non-ECC Strix Halo:** Across `21.08` box-hours of sustained `61–68°C` GPU compute, **zero** LPDDR5X bit-flips occurred — every logged `z >= 6.5` outlier reproduced bit-for-bit on GPU and matched CPU FP64 to $\le 1.0 \times 10^{-5}$.
+   - **`x_bits = 6` randomized rounding** keeps empirical Stage-2 variance at `0.991–0.994` (conservative $`\Delta^2 / 4`$ Hoeffding cushion), whereas `x_bits = 4` inflates $`\Delta^2`$ and causes survivor overflow on flat rows.
+   - **`z = 8.50`** sits `3.5σ` past the empirical miss cliff (`~5.0σ`) and `1.35σ` (`~39,700×` in $`\exp(-z^2/2)`$) past the worst correlated fixed-seed alignment observed in `6.512T` stage evaluations, while pruning **99.996%–99.999%** of vocabulary rows at median (`surv2 p50 = 2, 4, 9`).
+3. **Transparent note on fixed-seed resonance:** Repetitive long-context prompts deterministically re-sample the worst-case `(e_2(i), x_perp)` cosine rather than drawing independent fresh rotations. At `z = 8.50` the worst case capped at `7.1475σ` on a rank-`#122k–#246k` Tajik token (`0` hits $`\ge 7.5\sigma`$, `0` misses).
+4. **Hardware confidence on non-ECC Strix Halo:** Across `21.08` box-hours of sustained `61–68°C` GPU compute, **zero** LPDDR5X bit-flips occurred — every logged `z >= 6.5` outlier reproduced bit-for-bit on GPU and matched CPU FP64 to $`\le 1.0 \times 10^{-5}`$.
