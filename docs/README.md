@@ -45,6 +45,7 @@ The Zen 5 CPU and RDNA 3.5 GPU share the same physical memory. With **four slots
 
 ## Tune and verify
 
-- [Configuration reference](CONFIGURATION.md) covers file precedence, scheduling, MTP, two-stage vocabulary heads, suffix drafting, sampling and LM-head LoRA.
+- [Configuration reference](CONFIGURATION.md) covers file precedence, scheduling, MTP, screened vocabulary heads, suffix drafting, sampling and LM-head LoRA.
+- [Subspace-Deflated Split-RaBitQ](SPLIT_RABITQ.md) documents the verify-head math, `gfx1151` kernel pipeline, `0-ULP` Stage-3 parity and the 3-Halo `6.512T`-pair tail audit ([raw data](benchmarks/rabitq-tail-audit-20261230/README.md)).
 - [Benchmarks](BENCHMARKS.md) report solo decoding, concurrent slots, tool calls and mixed prefill/decode latency. [Raw data](benchmarks/) is grouped by release and profile.
 - [Contribution guidelines](../CONTRIBUTING.md) cover reproducibility, bit identity and hardware validation.
