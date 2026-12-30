@@ -1624,11 +1624,11 @@ function Editor({
                   mx: { xs: -1.5, sm: -2 },
                   px: { xs: 1.5, sm: 2 },
                   pt: { xs: 1, sm: 1.25 },
-                  pb: 1.25,
-                  mb: -0.75,
-                  background: `linear-gradient(180deg, ${theme.vars.palette.md.surface} 0%, ${theme.vars.palette.md.surface} 86%, transparent 100%)`,
+                  pb: 2,
+                  mb: -1.5,
+                  background: `linear-gradient(180deg, ${theme.vars.palette.md.surface} 0%, ${theme.vars.palette.md.surface} 72%, color-mix(in srgb, ${theme.vars.palette.md.surface} 0%, transparent) 100%)`,
                   '& > section': {
-                    boxShadow: '0 10px 28px -8px rgb(0 0 0 / 0.6), 0 2px 10px rgb(0 0 0 / 0.35)',
+                    boxShadow: '0 14px 36px -6px rgb(0 0 0 / 0.8), 0 4px 12px rgb(0 0 0 / 0.5)',
                   },
                 })}
               >

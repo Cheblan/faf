@@ -518,9 +518,9 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
           ? (theme) => {
               const c = theme.vars.palette.md;
               return {
-                background: `linear-gradient(90deg, ${c.heroAmbient} 0%, ${c.neutralBg} 38%, ${c.neutralBg} 62%, ${c.prefillAmbient} 100%) padding-box,
-                             linear-gradient(90deg, ${mix(c.heroAccent, 38)} 0%, ${c.outlineVariant} 38%, ${c.outlineVariant} 62%, ${mix(c.prefillAccent, 38)} 100%) border-box`,
-                border: '1px solid transparent',
+                background: `linear-gradient(90deg, color-mix(in srgb, ${c.heroAccent} 12%, ${c.surfaceContainerHigh}) 0%, ${c.surfaceContainerHigh} 38%, ${c.surfaceContainerHigh} 62%, color-mix(in srgb, ${c.prefillAccent} 12%, ${c.surfaceContainerHigh}) 100%) padding-box,
+                             linear-gradient(90deg, ${mix(c.heroAccent, 68)} 0%, ${mix(c.secondary, 42)} 50%, ${mix(c.prefillAccent, 68)} 100%) border-box`,
+                border: '1.5px solid transparent',
                 '@media (forced-colors: active)': {
                   background: 'Canvas',
                   borderColor: 'CanvasText',
