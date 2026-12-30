@@ -154,8 +154,15 @@ function buildModel(memory, preview) {
         lora = 0;
         mode = 'estimated';
       }
+    } else if (memory?.engine_running && !liveEng) {
+      // Engine process is alive (starting up or older binary without /memory):
+      // sysOther (MemTotal - MemAvailable) already includes whatever it allocated —
+      // never stack profile.weights_bytes on top or we double-count the model!
+      mode = 'loading';
+      deltaNotes.push('Waiting for engine /memory — host usage already includes allocated model memory');
     } else if (profile) {
-      // Stopped or editing a non-running profile: show disk weight + n-gram estimates on top of host usage.
+      // Stopped (or previewing a different profile while another engine's exact usage is subtracted):
+      // show disk weight + n-gram estimates on top of non-engine host usage.
       mode = 'estimated';
       weights = profile.weights_bytes ?? 0;
       if (preview.arch !== 'mistral5' && pEff['ngram-in-ram'] === 'on' && profile.ngram_bytes) {
@@ -166,6 +173,9 @@ function buildModel(memory, preview) {
         deltaNotes.push('Weights & n-gram from profile files (KV/scratch shown when running)');
       }
     }
+  } else if (memory?.engine_running && !liveEng) {
+    mode = 'loading';
+    deltaNotes.push('Waiting for engine /memory — host usage already includes allocated model memory');
   } else if (liveEng) {
     weights = liveEng.weights_bytes ?? 0;
     kv = liveEng.kv_bytes ?? 0;
@@ -208,7 +218,7 @@ function buildModel(memory, preview) {
     { id: 'lora', label: 'LoRA', bytes: lora, color: 'md.chart5', detail: loraDetail || 'Adapter weights & per-slot scratch' },
     { id: 'vision', label: 'Vision', bytes: vision, color: 'md.tertiary', detail: 'Vision tower weights & workspace' },
     { id: 'other_gpu', label: 'GPU scratch', bytes: otherGpu, color: 'md.chart8', detail: 'Compute workspaces, activations, logits & norms' },
-    { id: 'system', label: 'System & other', bytes: sysOther, color: 'system', detail: 'Kernel, desktop, page buffers & other processes' },
+    { id: 'system', label: mode === 'loading' ? 'In use (host + engine)' : 'System & other', bytes: sysOther, color: 'system', detail: mode === 'loading' ? 'Total used host RAM, including memory already allocated by the starting engine' : 'Kernel, desktop, page buffers & other processes' },
   ].filter((s) => s.bytes > 0);
 
   return {
@@ -302,6 +312,20 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
                 fontWeight: 700,
                 bgcolor: 'md.warningContainer',
                 color: 'md.onWarningContainer',
+                '& .MuiChip-label': { px: 1 },
+              }}
+            />
+          )}
+          {mode === 'loading' && (
+            <Chip
+              size="small"
+              label="Loading"
+              sx={{
+                height: 20,
+                fontSize: '0.6875rem',
+                fontWeight: 700,
+                bgcolor: 'md.infoContainer',
+                color: 'md.onInfoContainer',
                 '& .MuiChip-label': { px: 1 },
               }}
             />
