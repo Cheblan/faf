@@ -415,7 +415,7 @@ function buildModel(memory, preview, idleSysBytes = 0) {
   };
 }
 
-export default function MemoryBar({ memory, preview = null, compact = false, role = 'neutral', onChangeMarginGiB = undefined }) {
+export default function MemoryBar({ memory, preview = null, role = 'hero', onChangeMarginGiB = undefined }) {
   const idleSysRef = useRef(0);
   const barRef = useRef(null);
   const [dragging, setDragging] = useState(false);
@@ -532,20 +532,20 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
             }
           : cardSurface(role),
         {
-          px: compact ? { xs: 1.5, sm: 2 } : { xs: 2, sm: 2.5 },
-          py: compact ? { xs: 1.25, sm: 1.5 } : { xs: 1.75, sm: 2 },
-          borderRadius: compact ? '16px' : '20px',
+          px: { xs: 2, sm: 2.5 },
+          py: { xs: 1.5, sm: 1.75 },
+          borderRadius: '20px',
           display: 'flex',
           flexDirection: 'column',
-          gap: compact ? 1 : 1.25,
+          gap: 1.125,
         },
       ]}
     >
       {/* Header */}
       <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', justifyContent: 'space-between', gap: 1 }}>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
-          <Typography variant={compact ? 'subtitle2' : 'h6'} component="h3" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
-            {compact ? 'Memory budget' : 'Unified memory'}
+          <Typography variant="subtitle1" component="h3" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
+            Unified memory
           </Typography>
           {mode === 'live' && (
             <Chip
@@ -606,7 +606,7 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
         </Box>
 
         <Typography
-          variant={compact ? 'caption' : 'body2'}
+          variant="body2"
           sx={{ fontFamily: mono, fontVariantNumeric: 'tabular-nums', color: 'md.onSurfaceVariant', whiteSpace: 'nowrap' }}
         >
           <Box component="span" sx={{ fontWeight: 700, color: overSubscribed ? 'md.error' : 'md.onSurface' }}>
@@ -631,8 +631,8 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
             position: 'relative',
             display: 'flex',
             alignItems: 'stretch',
-            height: compact ? 16 : 22,
-            borderRadius: compact ? '8px' : '11px',
+            height: 18,
+            borderRadius: '9px',
             overflow: 'hidden',
             contain: 'layout paint',
             bgcolor: 'md.surfaceContainerHigh',
@@ -842,7 +842,7 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
       </Box>
 
       {/* Legend */}
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: compact ? 1.5 : 2, rowGap: 0.5 }}>
+      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 1.75, rowGap: 0.5 }}>
         {segments.map((seg) => {
           const share = (seg.bytes / total) * 100;
           return (
@@ -852,7 +852,7 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 0.625,
-                  fontSize: compact ? '0.72rem' : '0.78rem',
+                  fontSize: '0.76rem',
                   color: 'md.onSurfaceVariant',
                   fontVariantNumeric: 'tabular-nums',
                   lineHeight: 1.3,
@@ -871,9 +871,8 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
                 <Box component="span" sx={{ color: 'md.onSurface', fontWeight: 500 }}>
                   {seg.label}
                 </Box>
-                <Box component="span" sx={{ fontFamily: mono, fontSize: compact ? '0.7rem' : '0.75rem' }}>
-                  {fmtBytes(seg.bytes)}
-                  {!compact && ` (${share.toFixed(0)}%)`}
+                <Box component="span" sx={{ fontFamily: mono, fontSize: '0.73rem' }}>
+                  {fmtBytes(seg.bytes)} ({share.toFixed(0)}%)
                 </Box>
               </Box>
             </Tooltip>
@@ -884,7 +883,7 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
             display: 'inline-flex',
             alignItems: 'center',
             gap: 0.625,
-            fontSize: compact ? '0.72rem' : '0.78rem',
+            fontSize: '0.76rem',
             color: 'md.onSurfaceVariant',
             fontVariantNumeric: 'tabular-nums',
             lineHeight: 1.3,
@@ -902,7 +901,7 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
             })}
           />
           <Box component="span">Free</Box>
-          <Box component="span" sx={{ fontFamily: mono, fontSize: compact ? '0.7rem' : '0.75rem' }}>
+          <Box component="span" sx={{ fontFamily: mono, fontSize: '0.73rem' }}>
             {fmtBytes(free)}
           </Box>
         </Box>
@@ -913,7 +912,7 @@ export default function MemoryBar({ memory, preview = null, compact = false, rol
               alignItems: 'center',
               gap: 0.625,
               ml: { sm: 'auto' },
-              fontSize: compact ? '0.7rem' : '0.75rem',
+              fontSize: '0.73rem',
               color: belowMargin ? 'md.warning' : 'md.onSurfaceVariant',
               fontFamily: mono,
               fontVariantNumeric: 'tabular-nums',

@@ -1669,7 +1669,6 @@ function Editor({
                 })}
               >
                 <MemoryBar
-                  compact
                   role="hero"
                   memory={memory}
                   preview={{
