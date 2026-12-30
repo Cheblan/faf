@@ -794,7 +794,7 @@ std::string Mistral5Backend::describe() const {
     if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
     if (model_.has_lm_head_rabitq()) s += ", lm_head_rabitq";
     if (model_.has_hidden_lora()) s += ", lora r" + std::to_string(model_.lora().rank) + " (" + std::to_string(model_.lora().modules.size()) + " hidden" + (model_.has_lm_head_lora() ? "+lm_head" : "") + ")";
-    else if (model_.has_lm_head_lora()) s += ", lm_head_lora r" + std::to_string(model_.lm_head_lora().rank);
+    else if (model_.has_lm_head_lora()) s += ", lora r" + std::to_string(model_.lm_head_lora().rank) + " (lm_head)";
     if (model_.has_vision()) s += ", vision";
     if (ablit_) s += ", uncensor";
     s += ")";

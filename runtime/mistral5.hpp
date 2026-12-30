@@ -178,7 +178,6 @@ public:
     const kernels::RabitqHead &lm_head_rabitq() const { return lm_head_rabitq_; }
     size_t draft_head_2s_bytes() const { return draft_head_2s_.bytes; }
     size_t lm_head_rabitq_bytes() const { return lm_head_rabitq_.bytes; }
-    void set_lm_head_lora(const LmHeadLora &lora);
     void set_lora(const LoraAdapter &adapter);
     bool has_lm_head_lora() const { return lm_head_lora_.rank > 0; }
     bool has_lora() const { return lora_.has_any() || has_lm_head_lora(); }
@@ -517,12 +516,10 @@ private:
     bool ablit_enabled_ = false;
     MoeLatHook moe_lat_hook_;
     int64_t cur_block_idx_ = -1;
-    DeviceBuffer<float> lora_z_;
+    DeviceBuffer<float> lora_z_, routed_lora_z_;
     std::vector<int64_t> block_mixer_sub_;
     std::vector<int64_t> block_ffn_sub_;
     void apply_lm_head_lora(const void *lm_in, float *logits_dev, int64_t rows);
-    bool block_has_attn_lora(int64_t b_idx) const;
-    bool block_has_mlp_lora(int64_t b_idx) const;
     PrefillProfiler prof_;
 };
 

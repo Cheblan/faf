@@ -387,14 +387,6 @@ void Mistral5Model::make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg, in
     lm_head_rabitq_ = kernels::build_rabitq_head(lm_head_.q8, cfg, threads);
 }
 
-void Mistral5Model::set_lm_head_lora(const LmHeadLora &lora) {
-    const char *fn = "Mistral5Model::set_lm_head_lora";
-    FAF_CHECK(!has_lora(), fn, ": an adapter is already attached (one adapter per load)");
-    LmHeadLoraDev dev = upload_lm_head_lora_dev(lora, dims_.d, dims_.vocab);
-    lm_head_lora_ = std::move(dev);
-    lora_fp_ = lm_head_lora_.fingerprint;
-}
-
 void Mistral5Model::set_lora(const LoraAdapter &adapter) {
     const char *fn = "Mistral5Model::set_lora";
     FAF_CHECK(!has_lora(), fn, ": an adapter is already attached (one adapter per load)");
@@ -462,21 +454,11 @@ void Mistral5Model::set_lora(const LoraAdapter &adapter) {
             dims_.gdp_dk, dims_.gdp_dv, dims_.gdp_nh, false);
         upload_src = &canonical_holder;
     }
-    LoraDevice dev = upload_hidden_lora_device(*upload_src, native_spec, n_sub, [](int64_t, LoraTargetKind k, bool &ia, bool &im) {
-        switch (k) {
-        case LoraTargetKind::MistralFfnW1:
-        case LoraTargetKind::MistralFfnW2:
-        case LoraTargetKind::MistralSharedW1:
-        case LoraTargetKind::MistralSharedW2:
-        case LoraTargetKind::MistralMoeDownProj:
-        case LoraTargetKind::MistralMoeUpProj:
-            im = true; break;
-        default:
-            ia = true; break;
-        }
-    });
+    LoraDevice dev = upload_hidden_lora_device(*upload_src, native_spec, n_sub);
     LmHeadLoraDev lm_dev;
-    if (adapter.has_lm_head()) lm_dev = upload_lm_head_lora_dev(adapter.to_lm_head_lora(), dims_.d, dims_.vocab);
+    if (const LoraModule *lm = adapter.find_lm_head())
+        lm_dev = upload_lm_head_lora_dev(*lm, adapter.scale, adapter.fingerprint, dims_.d, dims_.vocab,
+                                         adapter.source, adapter.base_model);
     lora_ = std::move(dev);
     if (lm_dev.rank > 0) lm_head_lora_ = std::move(lm_dev);
     lora_fp_ = adapter.fingerprint;
@@ -1132,17 +1114,6 @@ bool Mistral5Session::restore_shared_prefix(int seq, const std::vector<int32_t> 
     return true;
 }
 
-bool Mistral5Session::block_has_attn_lora(int64_t b_idx) const {
-    if (!model_.has_hidden_lora() || b_idx < 0 || (size_t)b_idx >= block_mixer_sub_.size()) return false;
-    return model_.lora().has_attn(block_mixer_sub_[(size_t)b_idx]);
-}
-
-bool Mistral5Session::block_has_mlp_lora(int64_t b_idx) const {
-    if (!model_.has_hidden_lora() || b_idx < 0 || (size_t)b_idx >= block_ffn_sub_.size()) return false;
-    const int64_t fs = block_ffn_sub_[(size_t)b_idx];
-    return fs >= 0 && model_.lora().has_mlp(fs);
-}
-
 void Mistral5Session::apply_lm_head_lora(const void *lm_in, float *logits_dev, int64_t rows) {
     if (!model_.has_lm_head_lora() || rows <= 0) return;
     const auto &l = model_.lm_head_lora();
@@ -1272,9 +1243,12 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     const auto &dm = model_.dims();
     const Act act = model_.act();
 
-    const bool attn_lora = (cur_block_idx_ >= 0) && block_has_attn_lora(cur_block_idx_);
     const int64_t m_sub = (cur_block_idx_ >= 0 && (size_t)cur_block_idx_ < block_mixer_sub_.size()) ? block_mixer_sub_[(size_t)cur_block_idx_] : -1;
-    if (!attn_lora && x_rot_ready && b.attn_qkv.bits == 10) {
+    const bool has_dsa_qkv_lora = (m_sub >= 0) && model_.has_hidden_lora() &&
+                                  model_.lora().has_any_of(m_sub, {LoraTargetKind::MistralWq, LoraTargetKind::MistralWk, LoraTargetKind::MistralWv});
+    const bool has_dsa_idx_lora = (m_sub >= 0) && model_.has_hidden_lora() && model_.lora().has(m_sub, LoraTargetKind::MistralIdxWqB);
+    const bool has_dsa_wo_lora = (m_sub >= 0) && model_.has_hidden_lora() && model_.lora().has(m_sub, LoraTargetKind::MistralWo);
+    if (x_rot_ready && b.attn_qkv.bits == 10) {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
         if (ht4_x_packed_) {
             ht4_x_packed_ = false;
@@ -1289,7 +1263,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     } else {
         run_linear(x_in, b.attn_qkv, dsa_qkv_.get(), T, act);
     }
-    if (attn_lora && m_sub >= 0) {
+    if (has_dsa_qkv_lora) {
         const int64_t qd = dm.q_dim(), kvd = dm.kv_dim(), ld = qd + 2 * kvd;
         model_.lora().apply(m_sub, LoraTargetKind::MistralWq, x_in, dsa_qkv_.get(), T, ld, 0, act, act, lora_z_, stream_);
         model_.lora().apply(m_sub, LoraTargetKind::MistralWk, x_in, dsa_qkv_.get(), T, ld, qd, act, act, lora_z_, stream_);
@@ -1316,7 +1290,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
         layernorm_f32(x_slice, b.idx_q_norm_w, b.idx_q_norm_b, idx_q_in_.get(), t_cnt, dm.d, dm.dsa_norm_eps, act, act,
                       stream_);
         run_linear(idx_q_in_.get(), b.idx_wq_b, idx_q_.get(), t_cnt, act);
-        if (attn_lora && m_sub >= 0)
+        if (has_dsa_idx_lora)
             model_.lora().apply(m_sub, LoraTargetKind::MistralIdxWqB, idx_q_in_.get(), idx_q_.get(), t_cnt, dm.idx_heads * dm.idx_dim, 0, act, act, lora_z_, stream_);
         const float w_scale = 1.0f / (std::sqrt(static_cast<float>(dm.idx_dim)) *
                                       std::sqrt(static_cast<float>(dm.idx_heads)));
@@ -1331,7 +1305,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
         }
     }
 
-    if (!attn_lora && b.attn_wo.bits == 10 && T <= 32) {
+    if (!has_dsa_wo_lora && b.attn_wo.bits == 10 && T <= 32) {
         ht4_sc_.ensure_x(T * b.attn_wo.ht4.K);
         ht4_sc_.ensure_y(T * b.attn_wo.ht4.N);
         fwht128_in_f16(dsa_ao_.get(), b.attn_wo.ht4.su, ht4_sc_.x_f16, T, b.attn_wo.ht4.K, act, stream_);
@@ -1342,7 +1316,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
         return true;
     }
     run_linear(dsa_ao_.get(), b.attn_wo, out, T, act);
-    if (attn_lora && m_sub >= 0)
+    if (has_dsa_wo_lora)
         model_.lora().apply(m_sub, LoraTargetKind::MistralWo, dsa_ao_.get(), out, T, dm.d, 0, act, act, lora_z_, stream_);
     return false;
 }
@@ -1548,25 +1522,25 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
             runtime::debug_count_uniq_experts("mistral5", moe_ids_.get(), T, dm.top_k, dm.experts, stream_);
         }
         // 2. Latent down proj -> MXFP4 routed experts -> expert_norm -> latent up proj
-        const bool mlp_lora_s = block_has_mlp_lora(cur_block_idx_);
         const int64_t f_sub_s = (cur_block_idx_ >= 0 && (size_t)cur_block_idx_ < block_ffn_sub_.size()) ? block_ffn_sub_[(size_t)cur_block_idx_] : -1;
-        if (mlp_lora_s && f_sub_s >= 0) {
+        const bool has_moe_down_lora = (f_sub_s >= 0) && model_.has_hidden_lora() && model_.lora().has(f_sub_s, LoraTargetKind::MistralMoeDownProj);
+        if (has_moe_down_lora) {
             run_linear(s_in, b.moe_down_proj, moe_lat_.get(), T, act);
-            model_.lora().apply(f_sub_s, LoraTargetKind::MistralMoeDownProj, s_in, moe_lat_.get(), T, dm.exp_latent, 0, act, act, lora_z_, stream_);
+            model_.lora().apply(f_sub_s, LoraTargetKind::MistralMoeDownProj, s_in, moe_lat_.get(), T, dm.exp_latent, 0, act, act, routed_lora_z_, stream_);
         } else {
             LaunchLanes::beside_last([&] { run_linear(s_in, b.moe_down_proj, moe_lat_.get(), T, act); });
         }
         return true;
     }
     constexpr int64_t kMxfp4GroupedMinM = 33;
-    const bool mlp_lora_u = block_has_mlp_lora(cur_block_idx_);
     const int64_t f_sub_u = (cur_block_idx_ >= 0 && (size_t)cur_block_idx_ < block_ffn_sub_.size()) ? block_ffn_sub_[(size_t)cur_block_idx_] : -1;
-    const bool pack_moe_up = (!mlp_lora_u && T >= kMxfp4GroupedMinM && act == Act::BF16 && b.moe_expert_norm != nullptr &&
+    const bool has_moe_up_lora = (f_sub_u >= 0) && model_.has_hidden_lora() && model_.lora().has(f_sub_u, LoraTargetKind::MistralMoeUpProj);
+    const bool pack_moe_up = (T >= kMxfp4GroupedMinM && act == Act::BF16 && b.moe_expert_norm != nullptr &&
                               dm.exp_latent <= 2048 && (dm.exp_latent % 64) == 0 && b.moe_up_proj.bits == 8 &&
                               (b.moe_up_proj.q8.K % 64) == 0 &&
                               (b.moe_up_proj.q8.N >= b.moe_up_proj.q8.K || T >= 29));
     uint16_t *moe_up_packed = pack_moe_up ? x_packed_.get() : nullptr;
-    void *moe_acc_dst = pack_moe_up ? nullptr : static_cast<void *>(moe_e_acc_.get());
+    void *moe_acc_dst = (!pack_moe_up || has_moe_up_lora) ? static_cast<void *>(moe_e_acc_.get()) : nullptr;
     if (step == 2) {
         if (moe_lat_hook_ && cur_block_idx_ >= 0) {
             moe_lat_hook_(cur_block_idx_, moe_lat_.get(), moe_ids_.get(), T, stream_);
@@ -1663,9 +1637,9 @@ bool Mistral5Session::moe_routed_step(const Mistral5Model::Block &b, const void 
                                   expand_ws_.size() * sizeof(uint16_t));
         } else {
             run_linear(moe_e_acc_.get(), b.moe_up_proj, routed_out_.get(), T, act);
-            if (mlp_lora_u && f_sub_u >= 0)
-                model_.lora().apply(f_sub_u, LoraTargetKind::MistralMoeUpProj, moe_e_acc_.get(), routed_out_.get(), T, dm.d, 0, act, act, lora_z_, stream_);
         }
+        if (has_moe_up_lora)
+            model_.lora().apply(f_sub_u, LoraTargetKind::MistralMoeUpProj, moe_e_acc_.get(), routed_out_.get(), T, dm.d, 0, act, act, routed_lora_z_, stream_);
         return true;
     }
     return false;
@@ -1715,7 +1689,9 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
                                     act, stream_, &ht4_sc_);
             }
         }
-    } else if (!block_has_mlp_lora(cur_block_idx_) && T > 16 && act == Act::BF16 && b.shared_w1.bits == 8 && b.shared_w2.bits == 8 &&
+    } else if (!(model_.has_hidden_lora() && cur_block_idx_ >= 0 && block_ffn_sub_[(size_t)cur_block_idx_] >= 0 &&
+                 model_.lora().has_any_of(block_ffn_sub_[(size_t)cur_block_idx_], {LoraTargetKind::MistralSharedW1, LoraTargetKind::MistralSharedW2})) &&
+               T > 16 && act == Act::BF16 && b.shared_w1.bits == 8 && b.shared_w2.bits == 8 &&
                b.shared_w1.q8.G == 64 && b.shared_w1.q8.layout == WeightLayout::Panel16 &&
                (b.shared_w1.q8.N % 64) == 0 && (b.shared_w1.q8.K % 64) == 0 && (b.shared_w2.q8.K % 64) == 0) {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
@@ -1727,14 +1703,15 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
         linear_q8_wmma_packed(reinterpret_cast<const uint16_t *>(moe_h_.get()), b.shared_w2.q8, out, T, act, stream_,
                               expand_ws_.size() ? expand_ws_.get() : nullptr, expand_ws_.size() * sizeof(uint16_t));
     } else {
-        const bool mlp_lora_sh = block_has_mlp_lora(cur_block_idx_);
         const int64_t f_sub_sh = (cur_block_idx_ >= 0 && (size_t)cur_block_idx_ < block_ffn_sub_.size()) ? block_ffn_sub_[(size_t)cur_block_idx_] : -1;
+        const bool has_sh_w1_lora = (f_sub_sh >= 0) && model_.has_hidden_lora() && model_.lora().has(f_sub_sh, LoraTargetKind::MistralSharedW1);
+        const bool has_sh_w2_lora = (f_sub_sh >= 0) && model_.has_hidden_lora() && model_.lora().has(f_sub_sh, LoraTargetKind::MistralSharedW2);
         run_linear(f_in, b.shared_w1, moe_h_.get(), T, act);
-        if (mlp_lora_sh && f_sub_sh >= 0)
+        if (has_sh_w1_lora)
             model_.lora().apply(f_sub_sh, LoraTargetKind::MistralSharedW1, f_in, moe_h_.get(), T, dm.exp_hidden, 0, act, act, lora_z_, stream_);
         clamped_relu2(moe_h_.get(), moe_h_.get(), T * dm.exp_hidden, dm.clamp_scale, act, stream_);
         run_linear(moe_h_.get(), b.shared_w2, out, T, act);
-        if (mlp_lora_sh && f_sub_sh >= 0)
+        if (has_sh_w2_lora)
             model_.lora().apply(f_sub_sh, LoraTargetKind::MistralSharedW2, moe_h_.get(), out, T, dm.d, 0, act, act, lora_z_, stream_);
     }
 }
@@ -1750,17 +1727,25 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const Mistral5BlockInfo &bi = dm.blocks[static_cast<size_t>(b_idx)];
-    const bool b_attn_lora = block_has_attn_lora(b_idx);
-    const bool b_mlp_lora = block_has_mlp_lora(b_idx);
     const int64_t b_m_sub = block_mixer_sub_[static_cast<size_t>(b_idx)];
     const int64_t b_f_sub = block_ffn_sub_[static_cast<size_t>(b_idx)];
+    const bool b_has_lora = model_.has_hidden_lora();
+    const bool has_gdp_in_lora = b_has_lora && b_m_sub >= 0 && model_.lora().has_any_of(b_m_sub, {
+        LoraTargetKind::MistralGdpInProjQkv, LoraTargetKind::MistralWq, LoraTargetKind::MistralWk,
+        LoraTargetKind::MistralWv, LoraTargetKind::MistralWoGate});
+    const bool has_gdp_wo_lora = b_has_lora && b_m_sub >= 0 && model_.lora().has(b_m_sub, LoraTargetKind::MistralWo);
+    const bool has_ffn_w1_lora = b_has_lora && b_f_sub >= 0 && model_.lora().has(b_f_sub, LoraTargetKind::MistralFfnW1);
+    const bool has_ffn_w2_lora = b_has_lora && b_f_sub >= 0 && model_.lora().has(b_f_sub, LoraTargetKind::MistralFfnW2);
+    const bool has_ffn_lora = has_ffn_w1_lora || has_ffn_w2_lora;
+    const bool has_shared_lora = b_has_lora && b_f_sub >= 0 && model_.lora().has_any_of(b_f_sub, {LoraTargetKind::MistralSharedW1, LoraTargetKind::MistralSharedW2});
+    const bool has_routed_lora = b_has_lora && b_f_sub >= 0 && model_.lora().has_any_of(b_f_sub, {LoraTargetKind::MistralMoeDownProj, LoraTargetKind::MistralMoeUpProj});
     const Mistral5Model::Block &b = model_.block(b_idx);
     // Overlap independent launches of a decode or verify forward: by default fork routed experts onto the real
     // non-blocking routed_stream_ (RoutedFork) while stream_ runs the GDP mixer (FAF_M5_DECODE_FORK=0 falls back to
     // single-stream LaunchLanes). The routed experts read only s_in_buf_, which the first launch below writes. The HT4
     // shared expert keeps to ht4_sc_ on decode (T <= 16) and reuses moe_h_ on prefill (T > 32), so prefill RoutedFork
     // joins before run_moe_ffn while decode RoutedFork / LaunchLanes join after it (before routed_out_ is read).
-    const bool shared_rot = !b_attn_lora && !b_mlp_lora && bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
+    const bool shared_rot = !has_shared_lora && bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
                             b.shared_w1.bits == 10 && b.shared_w2.bits == 10;
     RoutedFork routed(*this);
     // A prefill chunk keeps one launch after another, whatever its size.
@@ -1791,7 +1776,9 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
 
         // Large chunks are single-sequence prefill: their GDP path below reads proj_dst, not the raw ht4_sc_.y_f32.
         const bool large_prefill = T >= 32 && !(save_verify && T <= kMaxVerifyRows) && runs.size() == 1;
-        if (!b_attn_lora && b.gdp_in_proj.bits == 10) {
+        const int64_t gdp_in_ts = gdp_c + gdp_o;
+        const bool use_ht4_front = (!has_gdp_in_lora && b.gdp_in_proj.bits == 10 && T <= 32 && !large_prefill && (gdp_in_ts % 128) == 0);
+        if (b.gdp_in_proj.bits == 10) {
             ht4_sc_.ensure_x(T * b.gdp_in_proj.ht4.K);
             if (T <= 32) ht4_sc_.ensure_y(T * b.gdp_in_proj.ht4.N);
             if (!mixer_x_ready) {
@@ -1801,10 +1788,10 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                                           dm.num_res, dm.d, dm.norm_eps, act, stream_, sc_read,
                                                           sc_norm, sc_out);
             }
-            if (T <= 16) {
+            if (use_ht4_front && T <= 16) {
                 ht4_x_packed_ = false;
                 linear_ht4_raw(ht4_sc_.x_f16, b.gdp_in_proj.ht4, ht4_sc_.y_f32, T, stream_);
-            } else if (T <= 32 && !large_prefill) {
+            } else if (use_ht4_front) {
                 ht4_x_packed_ = false;
                 linear_ht4_raw_wmma(ht4_sc_.x_f16, b.gdp_in_proj.ht4, ht4_sc_.y_f32, T, stream_);
             } else if (ht4_x_packed_) {
@@ -1814,6 +1801,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                                            stream_, &ht4_sc_);
                 FAF_CHECK(ok, "mistral5: linear_ht4_from_packed_rot declined gdp_in_proj");
             } else {
+                ht4_x_packed_ = false;
                 PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
                 linear_ht4_from_rot(ht4_sc_.x_f16, b.gdp_in_proj.ht4, proj_dst,
                                     (T <= 32 && !large_prefill) ? ht4_sc_.y_f32 : nullptr, T, act, stream_, &ht4_sc_);
@@ -1823,7 +1811,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                        dm.norm_eps, act, stream_, sc_read, sc_norm, sc_out);
             run_linear(x_buf_.get(), b.gdp_in_proj, proj_dst, T, act);
         }
-        if (b_attn_lora) {
+        if (has_gdp_in_lora) {
             const int64_t gq = dm.gdp_hk * dm.gdp_dk;
             const int64_t gk = dm.gdp_hk * dm.gdp_nh * dm.gdp_dk;
             const int64_t gld = gdp_c + gdp_o;
@@ -1846,7 +1834,11 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         // in_proj stays in front of the fork: it keeps all matrix units busy and its weight strips fill the MALL.
         if (routed_stream_ != nullptr &&
             ((T > 32 && runs.size() == 1 && !save_verify) || use_decode_fork) &&
-            !b_attn_lora && !b_mlp_lora && shared_rot && b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active) {
+            shared_rot && b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active) {
+            if (has_routed_lora) {
+                const size_t need = (size_t)max_chunk_ * (size_t)model_.lora().rank;
+                if (routed_lora_z_.size() < need) routed_lora_z_ = DeviceBuffer<float>(need, "mistral5.routed_lora_z");
+            }
             routed.fork(b, T);
         }
 
@@ -1913,7 +1905,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                     return false;
                 }
             };
-            if (!b_attn_lora && b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+            if (!has_gdp_wo_lora && b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
                 const bool use_packed_wo = ht4_takes_packed(b.gdp_wo.ht4, T);
                 {
                     PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
@@ -1951,7 +1943,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                     run_gdp_prefill(b.gdp_o_norm);
                 }
                 run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
-                if (b_attn_lora) model_.lora().apply(b_m_sub, LoraTargetKind::MistralWo, gdp_normed_.get(), mixer_out_.get(), T, dm.d, 0, act, act, lora_z_, stream_);
+                if (has_gdp_wo_lora) model_.lora().apply(b_m_sub, LoraTargetKind::MistralWo, gdp_normed_.get(), mixer_out_.get(), T, dm.d, 0, act, act, lora_z_, stream_);
             }
         } else {
             // Only recurrence is sequence-local. The packed input, gate and output projections stay shared.
@@ -1959,7 +1951,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 VerifySpanGuard vg(VerifyProfiler::instance(), VerifyProfiler::kGdnAttn);
                 GdpFrontHt4Run fr[kMaxGdpBatch];
                 GdpDeltaRun dr[kMaxGdpBatch];
-                const bool use_ht4_front = (!b_attn_lora && b.gdp_in_proj.bits == 10 && T <= 32 && (fs.in_ts % 128) == 0);
+                // use_ht4_front already computed above when launching gdp_in_proj.
                 for (size_t ri = 0; ri < runs.size(); ++ri) {
                     const auto &r = runs[ri];
                     SeqState &st = seqs_[r.seq];
@@ -2001,7 +1993,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 auto *qkv = gdp_qkv_.get() + off * gdp_c;
                 auto *beta = gdp_beta_.get() + r.first * dm.gdp_hv * dm.gdp_nh;
                 auto *gate = gdp_g_.get() + r.first * dm.gdp_hv;
-                if (!b_attn_lora && b.gdp_in_proj.bits == 10 && T <= 32 && (fs.in_ts % 128) == 0) {
+                if (use_ht4_front) {
                     gdp_front_from_ht4(ht4_sc_.y_f32 + r.first * fs.in_ts, b.gdp_in_proj.ht4.sv, proj, db, fs,
                                        b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), r.pos == 0, b.gdp_A_log,
                                        b.gdp_dt_bias, qkv, beta, gate, act, stream_, save_verify && r.rows > 1);
@@ -2014,7 +2006,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                                GdpPath::PerToken);
             }
             }
-            if (!b_attn_lora && b.gdp_wo.bits == 10 && T <= 32 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+            if (!has_gdp_wo_lora && b.gdp_wo.bits == 10 && T <= 32 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
                 ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
                 ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
                 gdp_gated_rmsnorm_fwht128_in_f16(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm,
@@ -2030,7 +2022,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 gdp_gated_rmsnorm(gdp_out_.get(), proj_dst, fs.in_ts, gdp_c, b.gdp_o_norm, gdp_normed_.get(), T,
                                   dm.gdp_hv, dm.gdp_dv, dm.norm_eps, act, stream_);
                 run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
-                if (b_attn_lora) model_.lora().apply(b_m_sub, LoraTargetKind::MistralWo, gdp_normed_.get(), mixer_out_.get(), T, dm.d, 0, act, act, lora_z_, stream_);
+                if (has_gdp_wo_lora) model_.lora().apply(b_m_sub, LoraTargetKind::MistralWo, gdp_normed_.get(), mixer_out_.get(), T, dm.d, 0, act, act, lora_z_, stream_);
             }
         }
     } else {
@@ -2038,7 +2030,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         const float *sc_norm = (bi.ffn == 'E') ? b.moe_shortcut_pre_norm : nullptr;
         void *sc_out = (bi.ffn == 'E') ? s_in_buf_.get() : nullptr;
         bool x_rot_ready = false;
-        if (!b_attn_lora && b.attn_qkv.bits == 10) {
+        if (b.attn_qkv.bits == 10) {
             ht4_sc_.ensure_x(T * b.attn_qkv.ht4.K);
             if (!mixer_x_ready) {
                 ht4_x_packed_ = false;
@@ -2064,10 +2056,9 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     const bool ablit_pos_only = use_ablit ? ablit_->positive_only : true;
 
     const float ablit_mlp_w = use_ablit ? ablit_->mlp_w[static_cast<size_t>(b_idx)] : 0.0f;
-    const bool fuse_wr_prefill = (T > 32 && act == Act::BF16 && ablit_attn_w == 0.0f && ablit_mlp_w == 0.0f && !b_attn_lora && !b_mlp_lora);
-    const bool ffn_w1_ht4 = (bi.ffn == '-' && b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10);
-    const bool shared_w1_ht4 = (bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
-                                b.shared_w1.bits == 10 && b.shared_w2.bits == 10);
+    const bool fuse_wr_prefill = (T > 32 && act == Act::BF16 && ablit_attn_w == 0.0f && ablit_mlp_w == 0.0f);
+    const bool ffn_w1_ht4 = (!has_ffn_lora && bi.ffn == '-' && b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10);
+    const bool shared_w1_ht4 = shared_rot;
     const bool fused_mixer_to_ffn = fuse_wr_prefill && !mixer_y_rot_ready && (ffn_w1_ht4 || shared_w1_ht4);
     const bool fused_mixer_to_next = fuse_wr_prefill && !mixer_y_rot_ready && bi.ffn == 0 && next_block != nullptr;
 
@@ -2142,7 +2133,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     if (fused_mixer_to_next) {
         finish_write(mixer_out_.get(), nullptr, b.attn_write_logit, b.attn_ret_logit);
     } else if (bi.ffn == '-') {
-        if (!b_mlp_lora && b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10) {
+        if (!has_ffn_lora && b.ffn_w1.bits == 10 && b.ffn_w2.bits == 10) {
             ht4_sc_.ensure_x(T * std::max(b.ffn_w1.ht4.K, b.ffn_w2.ht4.K));
             if (!fused_mixer_to_ffn) {
                 ht4_x_packed_ = false;
@@ -2190,7 +2181,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
                 }
                 finish_write(ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit);
             }
-        } else if (!b_mlp_lora && T > 16 && act == Act::BF16 && b.ffn_w1.bits == 8 && b.ffn_w2.bits == 8 &&
+        } else if (!has_ffn_lora && T > 16 && act == Act::BF16 && b.ffn_w1.bits == 8 && b.ffn_w2.bits == 8 &&
                    b.ffn_w1.q8.G == 64 && b.ffn_w1.q8.layout == WeightLayout::Panel16 &&
                    (b.ffn_w1.q8.N % 64) == 0 && (b.ffn_w1.q8.K % 64) == 0 && (b.ffn_w2.q8.K % 64) == 0) {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
@@ -2213,16 +2204,16 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
                                        dm.norm_eps, act, stream_);
             run_linear(x_buf_.get(), b.ffn_w1, ffn_mid_.get(), T, act);
-            if (b_mlp_lora) model_.lora().apply(b_f_sub, LoraTargetKind::MistralFfnW1, x_buf_.get(), ffn_mid_.get(), T, dm.hidden_dim, 0, act, act, lora_z_, stream_);
+            if (has_ffn_w1_lora) model_.lora().apply(b_f_sub, LoraTargetKind::MistralFfnW1, x_buf_.get(), ffn_mid_.get(), T, dm.hidden_dim, 0, act, act, lora_z_, stream_);
             clamped_relu2(ffn_mid_.get(), ffn_mid_.get(), T * dm.hidden_dim, dm.clamp_scale, act, stream_);
             run_linear(ffn_mid_.get(), b.ffn_w2, ffn_out_.get(), T, act);
-            if (b_mlp_lora) model_.lora().apply(b_f_sub, LoraTargetKind::MistralFfnW2, ffn_mid_.get(), ffn_out_.get(), T, dm.d, 0, act, act, lora_z_, stream_);
+            if (has_ffn_w2_lora) model_.lora().apply(b_f_sub, LoraTargetKind::MistralFfnW2, ffn_mid_.get(), ffn_out_.get(), T, dm.d, 0, act, act, lora_z_, stream_);
             wide_residual_write(streams_.get(), ffn_out_.get(), nullptr, b.ffn_write_logit, b.ffn_ret_logit,
                                 dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r, ablit_mlp_w,
                                 ablit_pos_only, ablit_rank);
         }
     } else if (bi.ffn == 'E') {
-        if (!b_mlp_lora && shared_rot) {
+        if (shared_rot) {
             ht4_sc_.ensure_x(T * std::max(b.shared_w1.ht4.K, b.shared_w2.ht4.K));
             if (T <= 32) ht4_sc_.ensure_y(T * std::max(b.shared_w1.ht4.N, b.shared_w2.ht4.N));
             if (!fused_mixer_to_ffn) {
@@ -2652,17 +2643,20 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
             !ablit_active() || (ablit_->attn_w[static_cast<size_t>(i)] == 0.0f &&
                         ablit_->mlp_w[static_cast<size_t>(i)] == 0.0f &&
                         (i + 1 >= dm.n_blocks || ablit_->attn_w[static_cast<size_t>(i + 1)] == 0.0f));
-        const bool no_lora_pair = !block_has_attn_lora(i) && !block_has_mlp_lora(i) &&
-                                  (i + 1 >= dm.n_blocks || !block_has_attn_lora(i + 1));
-        const bool can_fuse_next = allow_cross_fuse && no_ablit_pair && no_lora_pair && (i + 1 < dm.n_blocks);
+        const int64_t f_sub_i = block_ffn_sub_[static_cast<size_t>(i)];
+        const bool has_ffn_lora_i = model_.has_hidden_lora() && f_sub_i >= 0 &&
+                                    model_.lora().has_any_of(f_sub_i, {LoraTargetKind::MistralFfnW1, LoraTargetKind::MistralFfnW2});
+        const bool has_shared_lora_i = model_.has_hidden_lora() && f_sub_i >= 0 &&
+                                       model_.lora().has_any_of(f_sub_i, {LoraTargetKind::MistralSharedW1, LoraTargetKind::MistralSharedW2});
+        const bool can_fuse_next = allow_cross_fuse && no_ablit_pair && (i + 1 < dm.n_blocks);
         const Mistral5Model::Block *nb = can_fuse_next ? &model_.block(i + 1) : nullptr;
         const Mistral5BlockInfo *ni = can_fuse_next ? &dm.blocks[static_cast<size_t>(i + 1)] : nullptr;
         const bool will_fuse_next =
             can_fuse_next &&
             (dm.blocks[static_cast<size_t>(i)].ffn == 0 ||
-             (dm.blocks[static_cast<size_t>(i)].ffn == '-' && model_.block(i).ffn_w1.bits == 10 &&
+             (dm.blocks[static_cast<size_t>(i)].ffn == '-' && !has_ffn_lora_i && model_.block(i).ffn_w1.bits == 10 &&
               model_.block(i).ffn_w2.bits == 10) ||
-             (dm.blocks[static_cast<size_t>(i)].ffn == 'E' && model_.block(i).moe_down_proj.bits != 10 &&
+             (dm.blocks[static_cast<size_t>(i)].ffn == 'E' && !has_shared_lora_i && model_.block(i).moe_down_proj.bits != 10 &&
               model_.block(i).moe_up_proj.bits != 10 && model_.block(i).shared_w1.bits == 10 &&
               model_.block(i).shared_w2.bits == 10)) &&
             ((ni->mixer == 'M' && nb->gdp_in_proj.bits == 10) || (ni->mixer != 'M' && nb->attn_qkv.bits == 10));

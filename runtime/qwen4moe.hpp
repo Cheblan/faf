@@ -878,7 +878,7 @@ private:
     // LM-head LoRA (the model's set_lm_head_lora): z = A * h of a forward's logits rows, [kMaxLogits, rank] FP32 -
     // lm_head_lora_rows launches it ahead of the head and returns the kernels' view of the adapter over those rows.
     // Allocated by the first forward that finds an adapter on the model; without one, never.
-    DeviceBuffer<float> lora_z_;
+    DeviceBuffer<float> lora_z_, sh_lora_z_;
     kernels::LogitsLora lm_head_lora_rows(const void *h, int64_t rows);
     // WMMA prefill attention over the 8-bit cache reads a staged copy (kernels/kv8.hpp Kv8View::staged_k): one
     // layer's K | V rows [0, kv8_cap_) (K in F16, V in BF16), re-filled per layer and call (kv8_dequant; kv8_stage_pays). Empty

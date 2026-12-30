@@ -3145,20 +3145,31 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
         const float mlp_w = ablit_active() ? ablit_->mlp_w[(size_t)i] : 0.0f;
         const bool has_shared_lora = m_.has_hidden_lora() && m_.lora().has_any_of(i, {LoraTargetKind::SharedGateProj, LoraTargetKind::SharedUpProj, LoraTargetKind::SharedDownProj});
-        const bool fold_shared = sep && fuse_inv && !has_shared_lora && T >= grouped_min_t_;
+        const bool fold_shared = sep && fuse_inv && T >= grouped_min_t_;
         const bool f16_gu = l.gate_up.bits == 4 || l.gate_up.bits == 5 || l.gate_up.bits == 8;
         const bool f16_dn = l.down.bits == 4 || l.down.bits == 5 || l.down.bits == 8;
         const kernels::MoeMath em =
             moe_math == kernels::MoeMath::WmmaBf16 && f16_gu && f16_dn ? kernels::MoeMath::WmmaF16 : moe_math;
         const bool fused_gather = (T < grouped_min_t_) || (em == kernels::MoeMath::WmmaF16 && f16_gu);
-        const bool overlap_shared = sep && !probe && !has_shared_lora && fused_gather && T <= 64 && sh_stream_ != nullptr &&
+        const bool overlap_shared = sep && !probe && fused_gather && T <= 64 && sh_stream_ != nullptr &&
                                     l.shared_gate_up.bits != 10 && l.shared_down.bits != 10;
         if (overlap_shared) {
+            if (has_shared_lora) {
+                const size_t need = (size_t)64 * (size_t)m_.lora().rank;
+                if (sh_lora_z_.size() < need) sh_lora_z_ = DeviceBuffer<float>(need, "sh_lora_z");
+            }
             FAF_HIP_CHECK(hipEventRecord(sh_start_ev_, stream_), "sh_start_ev record");
             FAF_HIP_CHECK(hipStreamWaitEvent(sh_stream_, sh_start_ev_, 0), "sh_stream wait start");
             lin_s(u_.get(), l.shared_gate_up, gu_.get(), T, act, sh_stream_);
+            if (has_shared_lora) {
+                m_.lora().apply(i, LoraTargetKind::SharedGateProj, u_.get(), gu_.get(), T, 2 * D.inter, 0, act, act, sh_lora_z_, sh_stream_);
+                m_.lora().apply(i, LoraTargetKind::SharedUpProj, u_.get(), gu_.get(), T, 2 * D.inter, D.inter, act, act, sh_lora_z_, sh_stream_);
+            }
             kernels::swiglu(gu_.get(), sh_hh_.get(), T, D.inter, act, sh_stream_);
             lin_s(sh_hh_.get(), l.shared_down, sh_y_.get(), T, act, sh_stream_);
+            if (has_shared_lora) {
+                m_.lora().apply(i, LoraTargetKind::SharedDownProj, sh_hh_.get(), sh_y_.get(), T, D.d, 0, act, act, sh_lora_z_, sh_stream_);
+            }
             FAF_HIP_CHECK(hipEventRecord(sh_done_ev_, sh_stream_), "sh_done_ev record");
         }
         // Router: logits FP32, 512 routed + the shared gate in one [T, 513] output; prefill-sized

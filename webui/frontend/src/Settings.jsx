@@ -717,8 +717,6 @@ const HIDDEN_BY_ARCH = {
     'ngram-in-ram',
     'gdn-precision',
     'rope-yarn-factor',
-    'lora',
-    'lora-scale',
     'literal-tags',
     'think-close-on-call',
   ]),
