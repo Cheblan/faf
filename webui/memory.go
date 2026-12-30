@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -256,6 +258,77 @@ func statFileBytes(p string) uint64 {
 	return uint64(st.Size())
 }
 
+// loraBF16Bytes estimates uploaded GPU bytes (BF16) by reading the safetensors JSON header.
+// FP32 tensors are halved when cast to BF16 during upload.
+func loraBF16Bytes(path string) uint64 {
+	raw := statFileBytes(path)
+	if raw == 0 {
+		return 0
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return raw
+	}
+	defer f.Close()
+	var hdrLen uint64
+	if err := binary.Read(f, binary.LittleEndian, &hdrLen); err != nil || hdrLen == 0 || hdrLen > (16<<20) {
+		return raw
+	}
+	hdr := make([]byte, hdrLen)
+	if _, err := io.ReadFull(f, hdr); err != nil {
+		return raw
+	}
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(hdr, &meta); err != nil {
+		return raw
+	}
+	var total uint64
+	for k, v := range meta {
+		if k == "__metadata__" {
+			continue
+		}
+		var info struct {
+			Dtype       string  `json:"dtype"`
+			DataOffsets []int64 `json:"data_offsets"`
+		}
+		if json.Unmarshal(v, &info) != nil || len(info.DataOffsets) != 2 || info.DataOffsets[1] <= info.DataOffsets[0] {
+			continue
+		}
+		sz := uint64(info.DataOffsets[1] - info.DataOffsets[0])
+		switch strings.ToUpper(info.Dtype) {
+		case "F32":
+			sz /= 2
+		case "F64":
+			sz /= 4
+		}
+		total += sz
+	}
+	if total == 0 {
+		return raw
+	}
+	return total
+}
+
+func resolveVisionBytes(vals map[string]string) uint64 {
+	v := strings.TrimSpace(vals["vision"])
+	low := strings.ToLower(v)
+	if low == "" || low == "off" || low == "false" || low == "0" || low == "none" {
+		return 0
+	}
+	if low == "on" || low == "true" || low == "1" {
+		w := strings.TrimSpace(vals["weights"])
+		if w == "" {
+			return 0
+		}
+		dir := filepath.Dir(w)
+		if b := statFileBytes(filepath.Join(dir, "vision.faf")); b > 0 {
+			return b
+		}
+		return statFileBytes(filepath.Join(dir, "vision.strixw"))
+	}
+	return statFileBytes(v)
+}
+
 func (a *app) profileFileSizesAll() map[string]profileFileSizes {
 	entries, err := os.ReadDir(a.dir)
 	if err != nil {
@@ -275,9 +348,9 @@ func (a *app) profileFileSizesAll() map[string]profileFileSizes {
 		}
 		vals := parseConf(string(data), aliases)
 		var fs profileFileSizes
-		fs.VisionBytes = statFileBytes(vals["vision"])
+		fs.VisionBytes = resolveVisionBytes(vals)
 		if loraDir := strings.TrimSpace(vals["lora"]); loraDir != "" && !strings.EqualFold(loraDir, "off") {
-			fs.LoraBytes = statFileBytes(filepath.Join(loraDir, "adapter_model.safetensors"))
+			fs.LoraBytes = loraBF16Bytes(filepath.Join(loraDir, "adapter_model.safetensors"))
 		}
 		if fs.VisionBytes > 0 || fs.LoraBytes > 0 {
 			out[pname] = fs

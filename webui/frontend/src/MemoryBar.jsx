@@ -2,7 +2,7 @@ import Box from '@mui/material/Box';
 import Chip from '@mui/material/Chip';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { cardSurface, mix, mono } from './theme.jsx';
 import { api, count, usePoll } from './util.js';
 
@@ -59,7 +59,7 @@ const align256 = (v) => Math.ceil(v / 256) * 256;
 
 // Exact KvPagePool::bytes_per_page() math from runtime/kv_page_pool.cpp + kernels/kv8.hip.
 const ARCH_SPECS = {
-  mistral5: { nAttn: 8, W: 256, qsaD: 128, qsaKeysPerPage: 256, fixedPerSlot: 50 * MIB, rabitqMtp: 220 * MIB, scratch: 1.8 * GIB },
+  mistral5: { nAttn: 8, W: 256, qsaD: 128, qsaKeysPerPage: 256, fixedPerSlot: 50 * MIB, rabitqMtp: 262 * MIB, scratch: 2.4 * GIB },
   qwen4exp: { nAttn: 12, W: 512, qsaD: 128, qsaKeysPerPage: 64, fixedPerSlot: 160 * MIB, rabitqMtp: 500 * MIB, scratch: 2.5 * GIB },
   qwen4moe: { nAttn: 10, W: 512, qsaD: 128, qsaKeysPerPage: 64, fixedPerSlot: 110 * MIB, rabitqMtp: 460 * MIB, scratch: 2.2 * GIB },
 };
@@ -130,14 +130,21 @@ function isEnabledSetting(val, fallback = true) {
  * Derive stacked bar segments + metadata from live /api/memory and optional
  * Settings preview overrides.
  */
-function buildModel(memory, preview) {
+function buildModel(memory, preview, idleSysBytes = 0) {
   const total = memory?.host?.total_bytes ?? 0;
   if (total <= 0) return null;
 
   const liveEng = memory?.engine_running && memory?.engine ? memory.engine : null;
-  const sysOther = memory?.system_other_bytes ?? Math.max(0, total - (memory?.host?.available_bytes ?? total));
+  const hostUsedNow = Math.max(0, total - (memory?.host?.available_bytes ?? total));
+  const isLoading = Boolean(memory?.engine_running && !liveEng);
+  // While starting up, /memory isn't answering yet so memory.system_other_bytes includes
+  // the partially loaded engine. Anchor system RAM to the last non-loading baseline so
+  // the colored target bar stays stable instead of turning grey or dropping/jumping!
+  const sysOther = isLoading
+    ? (idleSysBytes > 0 ? idleSysBytes : Math.min(hostUsedNow, 6 * GIB))
+    : (memory?.system_other_bytes ?? hostUsedNow);
 
-  let mode = liveEng ? 'live' : 'host';
+  let mode = liveEng ? 'live' : isLoading ? 'loading' : 'host';
   let weights = 0;
   let kv = 0;
   let ngram = 0;
@@ -238,15 +245,9 @@ function buildModel(memory, preview) {
       if (nextPool > 0) {
         kvDetail = `${nextSlots} ${Number(nextSlots) === 1 ? 'slot' : 'slots'} · ${count(nextPool)} pool · ${nextKvPrec}`;
       }
-    } else if (memory?.engine_running && !liveEng) {
-      // Engine process is alive (starting up or older binary without /memory):
-      // sysOther (MemTotal - MemAvailable) already includes whatever it allocated —
-      // never stack profile.weights_bytes on top or we double-count the model!
-      mode = 'loading';
-      deltaNotes.push('Waiting for engine /memory — host usage already includes allocated model memory');
     } else if (snap) {
-      // Stopped (or previewing another profile): use exact last-observed /memory snapshot + live deltas.
-      mode = 'estimated';
+      // Stopped OR actively starting: keep the full colored target breakdown from last run + live deltas.
+      mode = isLoading ? 'loading' : 'estimated';
       weights = profile?.weights_bytes ?? snap.weights_bytes ?? 0;
       const snapPool = effectivePoolTokens(snap.slots, snap.capacity, snap.total_capacity);
       const snapKvPrec = (snap.kv_cache || 'bf16').toLowerCase();
@@ -266,16 +267,18 @@ function buildModel(memory, preview) {
       rabitqMtp = snap.rabitq_mtp_bytes ?? (nextMtp && sp ? sp.rabitqMtp : 0);
       if (nextLoraOn) {
         lora = (snap.lora_bytes || fileSizes?.lora_bytes || 0) + (snap.lora_scratch_bytes || 0);
-        loraDetail = snap.lora_bytes > 0 ? 'From last run' : 'From adapter_model.safetensors';
+        loraDetail = snap.lora_bytes > 0 ? 'From last run' : 'Estimated BF16 size from safetensors header';
       }
       if (nextVisionOn) {
         vision = snap.vision_bytes || fileSizes?.vision_bytes || 0;
       }
       otherGpu = snap.other_gpu_bytes ?? (sp ? sp.scratch : 0);
-      deltaNotes.push('Predicted from last run + current settings');
+      if (!isLoading) {
+        deltaNotes.push('Predicted from last run + current settings');
+      }
     } else if (profile) {
       // Brand-new profile never started yet: analytical prediction from exact KvPagePool formula + file sizes.
-      mode = 'estimated';
+      mode = isLoading ? 'loading' : 'estimated';
       weights = profile.weights_bytes ?? 0;
       if (sp && nextPool > 0) {
         kv = estimateKvBytes(arch, nextKvPrec, nextPool, nextSlots, nextMtp);
@@ -288,17 +291,28 @@ function buildModel(memory, preview) {
       if (sp && nextMtp) rabitqMtp = sp.rabitqMtp;
       if (nextLoraOn && fileSizes?.lora_bytes) {
         lora = fileSizes.lora_bytes;
-        loraDetail = 'Estimated from adapter_model.safetensors';
+        loraDetail = 'Estimated BF16 size from safetensors header';
       }
       if (nextVisionOn && fileSizes?.vision_bytes) {
         vision = fileSizes.vision_bytes;
       }
       if (sp) otherGpu = sp.scratch;
-      deltaNotes.push('Estimated from profile settings (exact values saved after first start)');
+      if (!isLoading) {
+        deltaNotes.push('Estimated from profile settings (exact values saved after first start)');
+      }
     }
-  } else if (memory?.engine_running && !liveEng) {
-    mode = 'loading';
-    deltaNotes.push('Waiting for engine /memory — host usage already includes allocated model memory');
+  } else if (isLoading) {
+    // Status page while loading: keep last snapshot colored if available.
+    const activeSnap = memory?.snapshots && Object.values(memory.snapshots)[0];
+    if (activeSnap) {
+      weights = activeSnap.weights_bytes ?? 0;
+      kv = activeSnap.kv_bytes ?? 0;
+      ngram = activeSnap.ngram_in_ram ? (activeSnap.ngram_bytes ?? 0) : (activeSnap.ngram_row_cache_bytes ?? 0);
+      rabitqMtp = activeSnap.rabitq_mtp_bytes ?? 0;
+      lora = (activeSnap.lora_bytes ?? 0) + (activeSnap.lora_scratch_bytes ?? 0);
+      vision = activeSnap.vision_bytes ?? 0;
+      otherGpu = activeSnap.other_gpu_bytes ?? 0;
+    }
   } else if (liveEng) {
     weights = liveEng.weights_bytes ?? 0;
     kv = liveEng.kv_bytes ?? 0;
@@ -327,10 +341,15 @@ function buildModel(memory, preview) {
   }
 
   const fafTotal = weights + kv + ngram + promptCache + rabitqMtp + lora + vision + otherGpu;
-  const usedRaw = fafTotal + sysOther;
+  // When loading with a target breakdown, keep the full colored target bar steady and show a live allocation marker.
+  const effectiveUsed = isLoading && fafTotal === 0 ? hostUsedNow : fafTotal + sysOther;
+  const usedRaw = effectiveUsed;
   const overSubscribed = usedRaw > total;
   const free = Math.max(0, total - usedRaw);
   const scaleDenom = overSubscribed ? usedRaw : total;
+  if (isLoading) {
+    deltaNotes.unshift(`Loaded ${fmtBytes(hostUsedNow)} of ~${fmtBytes(usedRaw)} so far`);
+  }
 
   const rawSegments = [
     { id: 'weights', label: 'Weights', bytes: weights, color: 'md.primary', detail: 'Packed .faf weights mapped in unified memory' },
@@ -341,7 +360,7 @@ function buildModel(memory, preview) {
     { id: 'lora', label: 'LoRA', bytes: lora, color: 'md.chart5', detail: loraDetail || 'Adapter weights & per-slot scratch' },
     { id: 'vision', label: 'Vision', bytes: vision, color: 'md.tertiary', detail: 'Vision tower weights & workspace' },
     { id: 'other_gpu', label: 'GPU scratch', bytes: otherGpu, color: 'md.chart8', detail: 'Compute workspaces, activations, logits & norms' },
-    { id: 'system', label: mode === 'loading' ? 'In use (host + engine)' : 'System & other', bytes: sysOther, color: 'system', detail: mode === 'loading' ? 'Total used host RAM, including memory already allocated by the starting engine' : 'Kernel, desktop, page buffers & other processes' },
+    { id: 'system', label: isLoading && fafTotal === 0 ? 'In use (host + engine)' : 'System & other', bytes: isLoading && fafTotal === 0 ? hostUsedNow : sysOther, color: 'system', detail: isLoading && fafTotal === 0 ? 'Total used host RAM while starting' : 'Kernel, desktop, page buffers & other processes' },
   ].filter((s) => s.bytes > 0);
 
   return {
@@ -357,13 +376,23 @@ function buildModel(memory, preview) {
     deltaNotes,
     totalDelta,
     belowMargin: margin > 0 && free < margin,
+    loadingProgressBytes: isLoading && fafTotal > 0 ? Math.min(hostUsedNow, scaleDenom) : null,
     degradedSpares: Boolean(liveEng?.spares_off),
     degradedRamTier: Boolean(liveEng?.ram_tier_off),
   };
 }
 
 export default function MemoryBar({ memory, preview = null, compact = false }) {
-  const model = buildModel(memory, preview);
+  const idleSysRef = useRef(0);
+  const liveEng = memory?.engine_running && memory?.engine ? memory.engine : null;
+  const isLoading = Boolean(memory?.engine_running && !liveEng);
+  useEffect(() => {
+    if (!isLoading && memory?.system_other_bytes > 0) {
+      idleSysRef.current = memory.system_other_bytes;
+    }
+  }, [isLoading, memory?.system_other_bytes]);
+
+  const model = buildModel(memory, preview, idleSysRef.current);
   if (!model) return null;
 
   const {
@@ -377,9 +406,12 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
     segments,
     deltaNotes,
     belowMargin,
+    loadingProgressBytes,
     degradedSpares,
     degradedRamTier,
   } = model;
+
+  const loadingLeftPct = loadingProgressBytes != null ? Math.max(0, Math.min(100, (loadingProgressBytes / scaleDenom) * 100)) : null;
 
   const marginLeftPct = margin > 0 && margin < total ? Math.max(2, Math.min(98, ((total - margin) / scaleDenom) * 100)) : null;
   const resolveColor = (theme, role) => {
@@ -553,6 +585,27 @@ export default function MemoryBar({ memory, preview = null, compact = false }) {
             </Tooltip>
           )}
         </Box>
+
+        {loadingLeftPct != null && (
+          <Tooltip title={`Currently allocated in host RAM: ${fmtBytes(loadingProgressBytes)}`} arrow placement="top" enterTouchDelay={0}>
+            <Box
+              aria-hidden
+              sx={(theme) => ({
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                left: `${loadingLeftPct}%`,
+                width: '3px',
+                transform: 'translateX(-1.5px)',
+                borderRadius: '2px',
+                bgcolor: theme.vars.palette.md.onSurface,
+                boxShadow: `0 0 0 1px ${theme.vars.palette.md.surface}`,
+                transition: 'left 260ms cubic-bezier(.2, 0, 0, 1)',
+                zIndex: 3,
+              })}
+            />
+          </Tooltip>
+        )}
 
         {marginLeftPct != null && (
           <Tooltip

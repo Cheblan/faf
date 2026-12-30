@@ -122,9 +122,9 @@ ActPcaPaths resolve_act_pca_paths(const std::string &weights, const std::string 
 }
 
 ServerConfig::MemoryBreakdown build_memory_breakdown(
-    uint64_t exact_lora_bytes, const NgramTableRows *table, uint64_t ram_margin_bytes,
-    uint64_t slot_bytes, int64_t slots, int64_t capacity, int64_t total_capacity,
-    const std::string &kv_cache, bool spares_off, bool ram_tier_off) {
+    uint64_t exact_weights_bytes, uint64_t exact_lora_bytes, const NgramTableRows *table,
+    uint64_t ram_margin_bytes, uint64_t slot_bytes, int64_t slots, int64_t capacity,
+    int64_t total_capacity, const std::string &kv_cache, bool spares_off, bool ram_tier_off) {
     ServerConfig::MemoryBreakdown mb;
     mb.ram_margin_bytes = ram_margin_bytes;
     mb.slot_bytes = slot_bytes;
@@ -196,6 +196,12 @@ ServerConfig::MemoryBreakdown build_memory_breakdown(
         } else {
             mb.other_gpu_bytes += bytes;
         }
+    }
+    // Both weights.faf and vision.faf use "faf data region of '...'" which GpuMemoryTally truncates
+    // before the quote. Separate vision.faf using the exact base model.weights().data_bytes().
+    if (exact_weights_bytes > 0 && mb.weights_bytes > exact_weights_bytes) {
+        mb.vision_bytes += mb.weights_bytes - exact_weights_bytes;
+        mb.weights_bytes = exact_weights_bytes;
     }
     // GpuMemoryTally truncates category names at the first digit, so per-layer LoRA buffers
     // like "model.layers.0....lora_A" collapse into "model.layers" (other_gpu_bytes). Reconcile
@@ -1241,9 +1247,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const uint64_t qwen_ram_margin = cache_opts.ram_margin;
     cfg.memory_breakdown = [&model, qwen_ngram_table, qwen_ram_margin, qwen_slot_bytes, total_slots,
                             slot_capacity, total_capacity, qwen_kv_name, mem_spares_off, mem_ram_tier_off]() {
-        return build_memory_breakdown((uint64_t)model.lora_bytes(), qwen_ngram_table, qwen_ram_margin,
-                                      qwen_slot_bytes, total_slots, slot_capacity, total_capacity,
-                                      qwen_kv_name, mem_spares_off, mem_ram_tier_off);
+        return build_memory_breakdown((uint64_t)model.weights().data_bytes(), (uint64_t)model.lora_bytes(),
+                                      qwen_ngram_table, qwen_ram_margin, qwen_slot_bytes, total_slots,
+                                      slot_capacity, total_capacity, qwen_kv_name, mem_spares_off, mem_ram_tier_off);
     };
     Engine engine(backend, tok, eng_opts);
     HttpServer server(engine, tok, cfg);
@@ -1725,9 +1731,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const uint64_t m5_ram_margin = cache_opts.ram_margin;
     cfg.memory_breakdown = [&model, m5_ram_margin, m5_slot_bytes, total_slots, slot_capacity, total_capacity,
                             m5_kv_name, mem_spares_off, mem_ram_tier_off]() {
-        return build_memory_breakdown((uint64_t)model.lora_bytes(), nullptr, m5_ram_margin,
-                                      m5_slot_bytes, total_slots, slot_capacity, total_capacity,
-                                      m5_kv_name, mem_spares_off, mem_ram_tier_off);
+        return build_memory_breakdown((uint64_t)model.weights().data_bytes(), (uint64_t)model.lora_bytes(),
+                                      nullptr, m5_ram_margin, m5_slot_bytes, total_slots, slot_capacity,
+                                      total_capacity, m5_kv_name, mem_spares_off, mem_ram_tier_off);
     };
     Engine engine(backend, tok, eng_opts);
     HttpServer server(engine, tok, cfg);
