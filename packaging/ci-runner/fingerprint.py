@@ -10,7 +10,8 @@ import urllib.request
 
 ARCH_PACKAGES = {
     "glibc": "core",
-    "gcc-libs": "core",
+    "libgcc": "core",
+    "libstdc++": "core",
     "rocm-llvm": "extra",
     "hip-runtime-amd": "extra",
     "hsa-rocr": "extra",

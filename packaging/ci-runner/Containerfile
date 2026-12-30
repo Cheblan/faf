@@ -21,7 +21,7 @@ RUN printf 'Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch\nServer =
 
 RUN python3 - <<'EOF'
 import json, os, subprocess
-pkgs = ["glibc", "gcc-libs", "hip-runtime-amd", "hsa-rocr", "comgr", "rocm-llvm", "libdrm", "numactl", "zstd", "zlib"]
+pkgs = ["glibc", "libgcc", "libstdc++", "hip-runtime-amd", "hsa-rocr", "comgr", "rocm-llvm", "libdrm", "numactl", "zstd", "zlib"]
 versions = {}
 for p in pkgs:
     out = subprocess.check_output(["pacman", "-Q", p], text=True).strip().split()
@@ -99,7 +99,7 @@ RUN cd /tmp/bake-npm && \
 RUN python3 - <<'EOF'
 import json, os, subprocess
 pkgs = [
-    "glibc", "gcc-libs", "rocm-llvm", "hip-runtime-amd", "hsa-rocr",
+    "glibc", "libgcc", "libstdc++", "rocm-llvm", "hip-runtime-amd", "hsa-rocr",
     "comgr", "rocm-device-libs", "go", "nodejs", "cmake", "ninja",
     "ccache", "patchelf",
 ]
