@@ -171,7 +171,8 @@ ServerConfig::MemoryBreakdown build_memory_breakdown(
             mb.vision_bytes += bytes;
         } else if (starts_with(name, "PLE n-gram rows")) {
             mb.ngram_row_cache_bytes += bytes;
-        } else if (name == "kv_page_pool" || starts_with(name, "K/V tail") ||
+        } else if (name == "kv_page_pool" || name == "kv" || name == "m" ||
+                   starts_with(name, "K/V tail") ||
                    starts_with(name, "kv8_tail") || starts_with(name, "staged K | V") ||
                    starts_with(name, "recurrent state") || starts_with(name, "conv state") ||
                    name == "gdp_s" || name == "gdp_s_spare" ||
@@ -183,7 +184,8 @@ ServerConfig::MemoryBreakdown build_memory_breakdown(
                    starts_with(name, "slot block table") || name == "m5_block_table" ||
                    starts_with(name, "kv copy")) {
             mb.kv_bytes += bytes;
-        } else if (starts_with(name, "rabitq_") || starts_with(name, "draft2s") ||
+        } else if (starts_with(name, "rabitq.") || starts_with(name, "rabitq_") ||
+                   starts_with(name, "lm_head.draft_") || name == "draft" || starts_with(name, "draft2s") ||
                    name == "mtp_pick" || name == "MTP ones" ||
                    starts_with(name, "batched MTP") || starts_with(name, "batched host MTP") ||
                    starts_with(name, "gather_lm_src") || ends_with(name, ".gather_lm_src") ||

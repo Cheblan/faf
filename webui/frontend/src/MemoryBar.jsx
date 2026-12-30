@@ -16,6 +16,7 @@ const fmtBytes = (bytes) => {
   if (abs >= GIB) return `${sign}${(abs / GIB).toFixed(1)}\u00a0GiB`;
   if (abs >= MIB) return `${sign}${Math.round(abs / MIB)}\u00a0MiB`;
   if (abs === 0) return '0\u00a0MiB';
+  if (abs < 0.1 * MIB) return `${sign}<0.1\u00a0MiB`;
   return `${sign}${(abs / MIB).toFixed(1)}\u00a0MiB`;
 };
 
