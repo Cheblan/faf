@@ -45,6 +45,9 @@ All subcommands support --json (silent stderr on success; JSON error on failure)
 // matching WebUI's depth-4 walk semantics.
 func loraScanDirs(o globalOpts) (managedRoot string, scanDirs []string) {
 	modelsDir := filepath.Clean(o.modelsDir)
+	if abs, err := filepath.Abs(modelsDir); err == nil {
+		modelsDir = abs
+	}
 	managedRoot = filepath.Join(modelsDir, loras.Subdir)
 
 	roots := []string{modelsDir}
@@ -132,7 +135,14 @@ func normalizeLoraPath(p string) string {
 			p = filepath.Join(home, p[2:])
 		}
 	}
-	return loras.NormalizePath(p)
+	norm := loras.NormalizePath(p)
+	if abs, err := filepath.Abs(norm); err == nil {
+		norm = abs
+	}
+	if rp, err := filepath.EvalSymlinks(norm); err == nil {
+		return filepath.Clean(rp)
+	}
+	return filepath.Clean(norm)
 }
 
 func loraActiveStatus(ctx context.Context, o globalOpts) activeLoraStatus {
@@ -207,7 +217,7 @@ func loraActiveProfileArch(o globalOpts) string {
 		return ""
 	}
 	kv := profiles.ParseQuick(data)
-	return loras.InferArch(kv["arch"], name, kv["weights"], kv["model-id"])
+	return inferSettingsArch(name, kv["weights"], kv["model-id"], o.modelsDir)
 }
 
 func loraStatusExitCode(err error) int {

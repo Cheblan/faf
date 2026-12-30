@@ -587,11 +587,12 @@ func (s *settingsState) setValue(name, raw string) string {
 	if errMsg := validateSettingValue(opt, raw, eff); errMsg != "" {
 		return errMsg
 	}
-	if orig, inFile := s.values[name]; inFile && orig == raw {
+	trimmed := strings.TrimSpace(raw)
+	if orig, inFile := s.values[name]; inFile && orig == trimmed {
 		delete(s.changes, name)
 		return ""
 	}
-	v := raw
+	v := trimmed
 	s.changes[name] = &v
 	return ""
 }

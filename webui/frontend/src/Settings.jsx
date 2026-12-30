@@ -841,7 +841,10 @@ function Option({
           open={selectOpen}
           onOpen={() => setSelectOpen(true)}
           onClose={() => setSelectOpen(false)}
-          onChange={(_, next) => onChange(next ?? '')}
+          onChange={(_, next) => {
+            setTypedInFocus(false);
+            onChange(next ?? '');
+          }}
           onInputChange={(_, next, reason) => {
             if (reason === 'input') {
               setTypedInFocus(true);
@@ -850,7 +853,7 @@ function Option({
           }}
           filterOptions={(opts, state) => {
             const q = state.inputValue.trim().toLowerCase();
-            if (!q || opts.includes(state.inputValue)) return opts;
+            if (!q || !typedInFocus || opts.includes(state.inputValue)) return opts;
             return opts.filter((o) => o.toLowerCase().includes(q));
           }}
           renderOption={({ key, ...props }, opt) => (
@@ -901,6 +904,7 @@ function Option({
                         tabIndex={-1}
                         onMouseDown={(e) => {
                           e.preventDefault();
+                          setTypedInFocus(false);
                           setSelectOpen((v) => !v);
                         }}
                         sx={{ width: 28, height: 28 }}

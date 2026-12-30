@@ -620,8 +620,25 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 			d.job.State = "complete"
 			d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile, d.models[catalogIdx].badInfo = "", "", nil
 		case ctx.Err() != nil:
+			if !req.VerifyOnly && len(m.Files) > 0 && m.Size > 0 && d.models[catalogIdx].Size == 0 {
+				d.models[catalogIdx].Files = m.Files
+				d.models[catalogIdx].Size = m.Size
+				if m.Custom {
+					d.models[catalogIdx].pinnedRef = m.pinnedRef
+				}
+				d.models[catalogIdx].Revision = m.Revision
+			}
 			d.job.State = "cancelled"
 		default:
+			if !req.VerifyOnly && len(m.Files) > 0 && m.Size > 0 && d.models[catalogIdx].Size == 0 &&
+				!errors.Is(err, errExistingChecksum) && !errors.Is(err, errIncompatibleFaf) {
+				d.models[catalogIdx].Files = m.Files
+				d.models[catalogIdx].Size = m.Size
+				if m.Custom {
+					d.models[catalogIdx].pinnedRef = m.pinnedRef
+				}
+				d.models[catalogIdx].Revision = m.Revision
+			}
 			d.job.State, d.job.Error = "failed", err.Error()
 			if errors.Is(err, errExistingChecksum) || errors.Is(err, errIncompatibleFaf) {
 				p := filepath.Join(a.defaultScanDirs()[0], m.Dir, d.job.File)
@@ -814,7 +831,34 @@ func (m *modelBundle) inspect(base *os.Root) error {
 			return fmt.Errorf("check Web UI permissions for %s: %w", p, err)
 		}
 		if m.Size > 0 {
-			m.Remaining -= info.Size()
+			written := info.Size()
+			if partial {
+				if raw, serr := os.ReadFile(filepath.Join(root, p+".state")); serr == nil {
+					var saved struct {
+						Size      int64 `json:"size"`
+						ChunkSize int64 `json:"chunk_size"`
+						Start     int64 `json:"start"`
+						Done      []int `json:"done"`
+					}
+					if json.Unmarshal(raw, &saved) == nil && saved.Size == f.Size && saved.ChunkSize > 0 && saved.Start >= 0 && saved.Start <= f.Size {
+						written = saved.Start
+						seen := make(map[int]bool, len(saved.Done))
+						for _, idx := range saved.Done {
+							if idx < 0 || seen[idx] {
+								continue
+							}
+							seen[idx] = true
+							cs := saved.Start + int64(idx)*saved.ChunkSize
+							if cs < f.Size {
+								written += min(f.Size, cs+saved.ChunkSize) - cs
+							}
+						}
+					} else {
+						written = 0
+					}
+				}
+			}
+			m.Remaining -= written
 		}
 	}
 	if m.Remaining < 0 {

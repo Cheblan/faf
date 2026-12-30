@@ -257,6 +257,27 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 
 	if !useParallel {
 		offset := info.Size()
+		if !existing {
+			if raw, serr := dir.ReadFile(stateName); serr == nil {
+				var saved partState
+				contig := int64(0)
+				if json.Unmarshal(raw, &saved) == nil && saved.Size == f.Size && saved.ChunkSize > 0 && saved.Start >= 0 && saved.Start <= f.Size {
+					doneSet := make(map[int]bool, len(saved.Done))
+					for _, idx := range saved.Done {
+						doneSet[idx] = true
+					}
+					contig = saved.Start
+					for i := 0; doneSet[i] && contig < f.Size; i++ {
+						contig = min(f.Size, contig+saved.ChunkSize)
+					}
+				}
+				if err := file.Truncate(contig); err != nil {
+					return FetchResult{}, err
+				}
+				_ = dir.Remove(stateName)
+				offset = contig
+			}
+		}
 		if !existing && f.Size > 0 && offset > f.Size {
 			if err := file.Truncate(0); err != nil {
 				return FetchResult{}, err
@@ -394,12 +415,22 @@ func fetchParallel(
 			for _, idx := range saved.Done {
 				doneSet[idx] = true
 			}
+		} else {
+			// Stale or corrupt parallel state; drop sparse partial contents safely.
+			if err := file.Truncate(0); err != nil {
+				return err
+			}
+			st.Start = 0
 		}
 	}
 	if st.Start > f.Size {
 		st.Start = 0
 		doneSet = make(map[int]bool)
 		st.Done = nil
+	}
+	// Persist initial state before any worker WriteAt can extend the file with sparse zero holes.
+	if err := savePartState(dir, stateName, st); err != nil {
+		return err
 	}
 	rem := f.Size - st.Start
 	if rem <= 0 {

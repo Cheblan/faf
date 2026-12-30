@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"faf/webui/internal/models"
+	"faf/webui/internal/profiles"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -608,9 +609,9 @@ func (a *app) summaryWithEnv(name string, env runtimeEnvInfo) (profileSummary, e
 		s.PathIssues = append(s.PathIssues, *issue)
 	}
 	if pc := effective["prompt-cache"]; pc == "on" || pc == "disk" {
-		cacheDir := effective["prompt-cache-dir"]
+		cacheDir := expandHomePath(effective["prompt-cache-dir"])
 		if cacheDir == "" && s.Weights != nil && *s.Weights != "" {
-			cacheDir = filepath.Join(filepath.Dir(filepath.Dir(*s.Weights)), "prompt-cache")
+			cacheDir = filepath.Join(filepath.Dir(filepath.Dir(expandHomePath(*s.Weights))), "prompt-cache")
 		}
 		if cacheDir != "" {
 			checks = append(checks, pathCheckRequest{Key: "prompt-cache-dir", Path: cacheDir, Mode: "write"})
@@ -900,23 +901,17 @@ func (a *app) listDiskModels() []diskModelEntry {
 	return out
 }
 
-func (a *app) deleteModelFolderLocked(dir string) error {
+func (a *app) deleteModelFolderLocked(dir string, ignoreProfile ...string) error {
+	skipProf := ""
+	if len(ignoreProfile) > 0 {
+		skipProf = ignoreProfile[0]
+	}
 	root := a.modelsDir
 	if root == "" {
 		root = "/models"
 	}
 	root = filepath.Clean(root)
 	dir = filepath.Clean(dir)
-	if dir == root || !strings.HasPrefix(dir, root+string(filepath.Separator)) {
-		return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
-	}
-	if filepath.Base(dir) == "prompt-cache" {
-		return fail(http.StatusForbidden, "refusing to delete prompt-cache directory")
-	}
-	managedLoras := filepath.Clean(a.loras.managedRoot(a))
-	if dir == managedLoras || strings.HasPrefix(managedLoras, dir+string(filepath.Separator)) || strings.HasPrefix(dir, managedLoras+string(filepath.Separator)) {
-		return fail(http.StatusForbidden, "refusing to delete managed LoRAs directory; delete individual LoRAs via the LoRA browser")
-	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -927,7 +922,8 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 	if !info.IsDir() {
 		return fail(http.StatusBadRequest, "model path is not a directory: %s", dir)
 	}
-	// Resolve symlinks on both root and dir to prevent intermediate-symlink traversal outside root.
+	// Resolve symlinks on both root and dir to prevent intermediate-symlink traversal outside root
+	// while still accepting canonical weights paths under a symlinked modelsDir.
 	resolveClean := func(p string) string {
 		c := filepath.Clean(p)
 		if rp, rerr := filepath.EvalSymlinks(c); rerr == nil {
@@ -946,9 +942,11 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 	if realDir == realRoot || !strings.HasPrefix(realDir, realRoot+sep) {
 		return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
 	}
-	if filepath.Base(realDir) == "prompt-cache" {
+	realPromptCache := resolveClean(filepath.Join(root, "prompt-cache"))
+	if realDir == realPromptCache || strings.HasPrefix(realPromptCache, realDir+sep) || strings.HasPrefix(realDir, realPromptCache+sep) {
 		return fail(http.StatusForbidden, "refusing to delete prompt-cache directory")
 	}
+	managedLoras := filepath.Clean(a.loras.managedRoot(a))
 	realManagedLoras := resolveClean(managedLoras)
 	if realDir == realManagedLoras || strings.HasPrefix(realManagedLoras, realDir+sep) || strings.HasPrefix(realDir, realManagedLoras+sep) {
 		return fail(http.StatusForbidden, "refusing to delete managed LoRAs directory; delete individual LoRAs via the LoRA browser")
@@ -990,26 +988,50 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 	if loraBusy && matchesSubtree(loraJobPath, false) {
 		return fail(http.StatusConflict, "a LoRA download is running in %s; cancel it first", filepath.Base(dir))
 	}
+	checkRunningPaths := func(label string, eff map[string]string) error {
+		for _, key := range []string{"weights", "vision", "ngram", "tokenizer"} {
+			val := strings.TrimSpace(eff[key])
+			if val == "" || val == "off" || (key == "vision" && val == "on") {
+				continue
+			}
+			if matchesSubtree(expandHomePath(val), false) {
+				return fail(http.StatusConflict, "%s is using these %s files; stop the engine first", label, key)
+			}
+		}
+		return nil
+	}
 	for _, other := range a.names() {
 		odata, oerr := a.read(other)
 		if oerr != nil {
 			continue
 		}
 		oeff, _ := a.values(odata)
-		if ol := strings.TrimSpace(oeff["lora"]); ol != "" && ol != "off" {
-			if matchesSubtree(normalizeLoraPath(ol), false) {
-				return fail(http.StatusConflict, "%s references a LoRA in this directory; update the profile first", other)
+		if other != skipProf {
+			if ol := strings.TrimSpace(oeff["lora"]); ol != "" && ol != "off" {
+				if matchesSubtree(normalizeLoraPath(ol), false) {
+					return fail(http.StatusConflict, "%s references a LoRA in this directory; update the profile first", other)
+				}
 			}
 		}
 		if !a.uses(other) {
 			continue
 		}
-		if ow := strings.TrimSpace(oeff["weights"]); ow != "" && matchesSubtree(expandHomePath(ow), false) {
-			return fail(http.StatusConflict, "%s is using these weights; stop the engine first", other)
+		if err := checkRunningPaths(other, oeff); err != nil {
+			return err
 		}
-		if ov := strings.TrimSpace(oeff["vision"]); ov != "" && ov != "off" && ov != "on" {
-			if matchesSubtree(expandHomePath(ov), false) {
-				return fail(http.StatusConflict, "%s is using this vision model; stop the engine first", other)
+	}
+	if a.engineRunningLocked() {
+		if adata, aerr := os.ReadFile(filepath.Join(a.dir, profiles.ActiveFile)); aerr == nil {
+			aeff, _ := a.values(adata)
+			label := profiles.Active(a.dir)
+			if label == "" {
+				label = profiles.ActiveFile
+			}
+			if ol := strings.TrimSpace(aeff["lora"]); ol != "" && ol != "off" && matchesSubtree(normalizeLoraPath(ol), false) {
+				return fail(http.StatusConflict, "%s is using a LoRA in this directory; stop the engine first", label)
+			}
+			if err := checkRunningPaths(label, aeff); err != nil {
+				return err
 			}
 		}
 	}
@@ -1057,7 +1079,11 @@ func (a *app) deleteWithTarget(name, target string) error {
 		if w == "" {
 			return fail(http.StatusBadRequest, "%s has no weights path configured", name)
 		}
-		if err := a.deleteModelFolderLocked(filepath.Dir(expandHomePath(w))); err != nil {
+		ignoreProf := ""
+		if delProfile {
+			ignoreProf = name
+		}
+		if err := a.deleteModelFolderLocked(filepath.Dir(expandHomePath(w)), ignoreProf); err != nil {
 			return err
 		}
 	}

@@ -131,7 +131,19 @@ func (t *tui) refreshLoras(ctx context.Context) {
 	}
 	t.loras.local = entries
 	t.loras.localErr = ""
+	targetName := t.targetProfileNameLocked()
+	settingsLoaded := t.settings.loaded
 	t.loras.activeLoraDir = activeStatus.loraDir
+	if !settingsLoaded && targetName != "" {
+		if data, rerr := profiles.Read(o.profiles, targetName); rerr == nil {
+			p := strings.TrimSpace(profiles.ParseConf(string(data), loraConfAliases)["lora"])
+			if p != "" && p != "off" {
+				t.loras.activeLoraDir = normalizeLoraPath(p)
+			} else {
+				t.loras.activeLoraDir = ""
+			}
+		}
+	}
 	// Reconcile cached Browse HF and inspection entries against what is actually on disk.
 	installedByPath := make(map[string]string, len(entries))
 	installedByRepoSub := make(map[string]string, len(entries))

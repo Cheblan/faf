@@ -173,14 +173,16 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
     }
   };
 
+  const clearError = () => setError('');
+
   return {
-    open, show, close: () => setOpen(false), forProfile, select, submit, startCustom, collection, setCollection,
+    open, show, close: () => setOpen(false), forProfile, select, submit, startCustom, clearError, collection, setCollection,
     catalog, model, matches, suggested, job, running, phase, percent, error, loadError, busy,
   };
 }
 
 export default function Downloads({ downloads, scanDirs, engine, pending, disabled, onEdit, onCreate, onStart }) {
-  const { open, show, close, select, submit, startCustom, catalog, model, matches, job, running, phase, percent, error, loadError, busy } = downloads;
+  const { open, show, close, select, submit, startCustom, clearError, catalog, model, matches, job, running, phase, percent, error, loadError, busy } = downloads;
   const contentRef = useRef(null);
   const [tab, setTab] = useState('presets');
   const models = catalog?.models ?? [];
@@ -243,7 +245,10 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
           {model && !running && (
             <Tabs
               value={tab}
-              onChange={(_, next) => setTab(next)}
+              onChange={(_, next) => {
+                clearError();
+                setTab(next);
+              }}
               variant="scrollable"
               scrollButtons="auto"
               aria-label="Download source"
@@ -255,15 +260,18 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
             </Tabs>
           )}
           {!onPresets && !running ? (
-            <CollectionBrowser
-              key={tab}
-              mode={tab}
-              models={models}
-              onClose={closeCollection}
-              onSelectCustom={handleSelectCustom}
-              initialURL={downloads.collection}
-              remember={downloads.setCollection}
-            />
+            <>
+              {error && <Alert severity="error" sx={{ mb: 1.5 }}>{error}</Alert>}
+              <CollectionBrowser
+                key={tab}
+                mode={tab}
+                models={models}
+                onClose={closeCollection}
+                onSelectCustom={handleSelectCustom}
+                initialURL={downloads.collection}
+                remember={downloads.setCollection}
+              />
+            </>
           ) : model && (
             <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 2, pt: 1 }}>
               <TextField

@@ -601,15 +601,18 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                         {selected ? 'Selected' : 'Use'}
                       </Button>
                       {entry.deletable && (
-                        <IconButton
-                          size="small"
-                          aria-label={`Delete ${entry.name}`}
-                          disabled={delBusy === entry.dir || entry.in_use?.length > 0}
-                          title={entry.in_use?.length ? `Referenced by ${entry.in_use.join(', ')}` : 'Delete downloaded LoRA'}
-                          onClick={() => deleteLora(entry)}
-                        >
-                          {delBusy === entry.dir ? <CircularProgress size={16} /> : <DeleteOutlineRounded fontSize="small" />}
-                        </IconButton>
+                        <Tooltip title={entry.in_use?.length ? `Referenced by ${entry.in_use.join(', ')}` : 'Delete downloaded LoRA'}>
+                          <span>
+                            <IconButton
+                              size="small"
+                              aria-label={`Delete ${entry.name}`}
+                              disabled={delBusy === entry.dir || entry.in_use?.length > 0}
+                              onClick={() => deleteLora(entry)}
+                            >
+                              {delBusy === entry.dir ? <CircularProgress size={16} /> : <DeleteOutlineRounded fontSize="small" />}
+                            </IconButton>
+                          </span>
+                        </Tooltip>
                       )}
                     </Box>
                     <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, alignItems: 'center' }}>

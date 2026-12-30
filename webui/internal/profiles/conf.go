@@ -158,12 +158,21 @@ func ParseHelp(text string) ([]Option, map[string]string) {
 
 // LoadHelpOptions runs checker --help with a short timeout and parses it with ParseHelp.
 func LoadHelpOptions(checker string) ([]Option, map[string]string, error) {
+	return LoadHelpOptionsWithModelsDir(checker, "")
+}
+
+// LoadHelpOptionsWithModelsDir runs checker [--models-dir <dir>] --help and parses it with ParseHelp.
+func LoadHelpOptionsWithModelsDir(checker, modelsDir string) ([]Option, map[string]string, error) {
 	if checker == "" {
 		checker = DefaultChecker
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), helpTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, checker, "--help")
+	args := []string{"--help"}
+	if strings.TrimSpace(modelsDir) != "" {
+		args = []string{"--models-dir", modelsDir, "--help"}
+	}
+	cmd := exec.CommandContext(ctx, checker, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

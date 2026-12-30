@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"faf/webui/internal/loras"
+	"faf/webui/internal/profiles"
 )
 
 const (
@@ -160,7 +161,20 @@ func (a *app) inspectHFLora(ctx context.Context, rawRepo, rawRev, rawSub string)
 }
 
 func (a *app) loraInUseLocked(target string) string {
+	resolveClean := func(p string) string {
+		c := normalizeLoraPath(p)
+		if rp, err := filepath.EvalSymlinks(c); err == nil {
+			return filepath.Clean(rp)
+		}
+		return c
+	}
 	cleanTarget := normalizeLoraPath(target)
+	realTarget := resolveClean(target)
+	matches := func(p string) bool {
+		c := normalizeLoraPath(p)
+		rc := resolveClean(p)
+		return c == cleanTarget || c == realTarget || rc == cleanTarget || rc == realTarget
+	}
 	for _, other := range a.names() {
 		if !a.uses(other) {
 			continue
@@ -170,11 +184,34 @@ func (a *app) loraInUseLocked(target string) string {
 			continue
 		}
 		eff, _ := a.values(data)
-		if p := strings.TrimSpace(eff["lora"]); p != "" && p != "off" && normalizeLoraPath(p) == cleanTarget {
+		if p := strings.TrimSpace(eff["lora"]); p != "" && p != "off" && matches(p) {
 			return other
 		}
 	}
+	// Also inspect .active.conf so editing a running profile without restarting
+	// cannot allow deleting or overwriting the LoRA mapped by the live process.
+	if a.engineRunningLocked() {
+		if data, err := os.ReadFile(filepath.Join(a.dir, profiles.ActiveFile)); err == nil {
+			eff, _ := a.values(data)
+			if p := strings.TrimSpace(eff["lora"]); p != "" && p != "off" && matches(p) {
+				if active := profiles.Active(a.dir); active != "" {
+					return active
+				}
+				return profiles.ActiveFile
+			}
+		}
+	}
 	return ""
+}
+
+func (a *app) engineRunningLocked() bool {
+	if a.rt == nil {
+		return false
+	}
+	if c, err := a.rt.inspect(); err == nil && c != nil && c.running() {
+		return true
+	}
+	return false
 }
 
 func (a *app) startLoraDownload(req loraDownloadRequest) error {

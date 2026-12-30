@@ -144,15 +144,16 @@ func runTUI(parentCtx context.Context, o globalOpts) int {
 	t.term = ts
 	t.altScreen = true
 	defer func() {
+		t.outMu.Lock()
 		t.mu.Lock()
 		alt := t.altScreen
+		t.altScreen = false
 		term := t.term
 		t.mu.Unlock()
 		if alt {
-			t.outMu.Lock()
 			_, _ = os.Stdout.WriteString("\x1b[?2004l\x1b[?25h\x1b[?1049l")
-			t.outMu.Unlock()
 		}
+		t.outMu.Unlock()
 		term.restore()
 	}()
 	t.outMu.Lock()
@@ -752,12 +753,14 @@ func (t *tui) openHFPicker(ctx context.Context) {
 func (t *tui) pickWeightsAndDownload(ctx context.Context, ref, preselected string) {
 	t.runAsync(ctx, "inspecting "+ref, func() (string, error) {
 		repo := ref
+		urlRev := ""
 		if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://") {
-			r, _, f, err := models.ParseHFURL(ref)
+			r, rev, f, err := models.ParseHFURL(ref)
 			if err != nil {
 				return "", err
 			}
 			repo = r
+			urlRev = rev
 			if preselected == "" && f != "" && strings.HasSuffix(f, ".faf") && !strings.Contains(f, "/") {
 				preselected = f
 			}
@@ -770,7 +773,7 @@ func (t *tui) pickWeightsAndDownload(ctx context.Context, ref, preselected strin
 			}
 			return "downloading " + ref + " (" + preselected + ")", nil
 		}
-		info, err := models.ResolveRepo(ctx, nil, "", repo)
+		info, err := models.ResolveRepoRef(ctx, nil, "", repo, urlRev)
 		if err != nil {
 			return "", err
 		}
@@ -825,13 +828,11 @@ func (t *tui) promptDeleteModel(m models.LocalModel) {
 		t.mu.Unlock()
 		return
 	}
-	for _, p := range t.profList {
-		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(resolveWeightsPath(p.Weights, t.modelsDir))) == cleanPath {
-			t.notice = "cannot delete " + m.Dir + " (used by active profile " + p.Name + ")"
-			t.noticeErr = true
-			t.mu.Unlock()
-			return
-		}
+	if err := checkModelDirDeleteSafe(t.profDir, t.modelsDir, cleanPath); err != nil {
+		t.notice = err.Error()
+		t.noticeErr = true
+		t.mu.Unlock()
+		return
 	}
 	detail := m.StatusLabel()
 	if m.WeightsSize > 0 {
@@ -890,13 +891,24 @@ func (t *tui) createProfileFromModel(ctx context.Context, m models.LocalModel) {
 	if rawName == "" {
 		rawName = strings.TrimSuffix(m.Dir, "-faf")
 	}
-	weightsPath := filepath.Join(m.Path, m.DefaultW)
+	absIfSet := func(p string) string {
+		if p == "" {
+			return ""
+		}
+		if a, err := filepath.Abs(p); err == nil {
+			return a
+		}
+		return p
+	}
+	weightsPath := absIfSet(filepath.Join(m.Path, m.DefaultW))
+	ngramPath := absIfSet(m.NgramPath)
+	tokPath := absIfSet(m.TokPath)
 	t.runAsync(ctx, "creating profile "+rawName, func() (string, error) {
-		name, err := profiles.CreateForModel(t.profDir, profiles.SeedDir(), rawName, rawName, weightsPath, m.NgramPath, m.TokPath)
+		name, err := profiles.CreateForModel(t.profDir, profiles.SeedDir(), rawName, rawName, weightsPath, ngramPath, tokPath)
 		if err != nil {
 			// If base name exists, append timestamp suffix so creating another variant works.
 			alt := fmt.Sprintf("%s-%d", rawName, time.Now().Unix()%10000)
-			name, err = profiles.CreateForModel(t.profDir, profiles.SeedDir(), alt, rawName, weightsPath, m.NgramPath, m.TokPath)
+			name, err = profiles.CreateForModel(t.profDir, profiles.SeedDir(), alt, rawName, weightsPath, ngramPath, tokPath)
 			if err != nil {
 				return "", err
 			}
@@ -1070,6 +1082,9 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 				t.mu.Unlock()
 				if downloading {
 					return "", errors.New("cancel the active download first (press c)")
+				}
+				if err := checkModelDirDeleteSafe(t.profDir, t.modelsDir, cleanTarget); err != nil {
+					return "", err
 				}
 				if err := os.RemoveAll(cleanTarget); err != nil {
 					return "", err
@@ -1347,7 +1362,11 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 	case "s":
 		if tab == tabStatus || tab == tabProfiles {
 			t.runAsync(ctx, "starting engine", func() (string, error) {
-				_, err := supclient.New(t.socket).Start(ctx)
+				sup := supclient.New(t.socket)
+				if err := syncActiveConfForLifecycle(ctx, sup, t.profDir, t.checker, "start"); err != nil {
+					return "", err
+				}
+				_, err := sup.Start(ctx)
 				return "engine start requested", err
 			})
 		}
@@ -1383,7 +1402,11 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 	case "r":
 		if tab == tabStatus || tab == tabProfiles {
 			t.runAsync(ctx, "restarting engine", func() (string, error) {
-				return "engine restarted", supclient.New(t.socket).Restart(ctx)
+				sup := supclient.New(t.socket)
+				if err := syncActiveConfForLifecycle(ctx, sup, t.profDir, t.checker, "restart"); err != nil {
+					return "", err
+				}
+				return "engine restarted", sup.Restart(ctx)
 			})
 		}
 	case "a":
@@ -1709,7 +1732,7 @@ func (t *tui) render() {
 	t.outMu.Lock()
 	defer t.outMu.Unlock()
 	t.mu.Lock()
-	if t.inEditor {
+	if t.inEditor || !t.altScreen {
 		t.mu.Unlock()
 		return
 	}
@@ -1868,7 +1891,8 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 	case tabSettings:
 		return t.settings.renderSettingsLines(cols, maxRows, !t.noColor)
 	case tabLoras:
-		return t.loras.renderLoraLines(cols, maxRows, !t.noColor, t.activeLoraPathLocked(), filepath.Join(t.modelsDir, loras.Subdir), t.targetProfileNameLocked())
+		target := t.targetProfileNameLocked()
+		return t.loras.renderLoraLines(cols, maxRows, !t.noColor, t.activeLoraPathLocked(), filepath.Join(t.modelsDir, loras.Subdir), target)
 	case tabStatus:
 		st := "unreachable"
 		if t.status != nil {

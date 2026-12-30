@@ -649,7 +649,8 @@
     {
       "targets": [
         "prompt-cache-checkpoints",
-        "prompt-cache-delta-max-tokens"
+        "prompt-cache-delta-max-tokens",
+        "prompt-cache-ram-margin-gib"
       ],
       "when_key": "prompt-cache",
       "default_value": "on",
@@ -678,7 +679,8 @@
     },
     {
       "targets": [
-        "draft-head-2stage"
+        "draft-head-2stage",
+        "sampled-gate"
       ],
       "target_prefixes": [
         "mtp-"

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"faf/webui/internal/diag"
+	"faf/webui/internal/loras"
 	"faf/webui/internal/metrics"
 	"faf/webui/internal/models"
 	"faf/webui/internal/profiles"
@@ -253,6 +254,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	if opts.modelsDir != "" {
+		if abs, aerr := filepath.Abs(opts.modelsDir); aerr == nil {
+			opts.modelsDir = abs
+		}
+	}
 	rest := fs.Args()
 	if len(rest) == 0 {
 		if !opts.asJSON && isTTY(os.Stdin) && isTTY(os.Stdout) {
@@ -425,11 +431,15 @@ func cmdLifecycle(ctx context.Context, o globalOpts, action string, args []strin
 	)
 	switch action {
 	case "start":
-		changed, err = sup.Start(ctx)
+		if err = syncActiveConfForLifecycle(ctx, sup, o.profiles, o.checker, action); err == nil {
+			changed, err = sup.Start(ctx)
+		}
 	case "stop":
 		changed, err = sup.Stop(ctx)
 	case "restart":
-		err = sup.Restart(ctx)
+		if err = syncActiveConfForLifecycle(ctx, sup, o.profiles, o.checker, action); err == nil {
+			err = sup.Restart(ctx)
+		}
 	}
 	if err != nil {
 		if o.asJSON {
@@ -1063,18 +1073,13 @@ func cmdModelsRM(o globalOpts, args []string) int {
 		emitErrorMsg(o, "faf models rm", fmt.Sprintf("refusing to delete outside %s", root))
 		return 2
 	}
-	if _, err := os.Stat(target); err != nil {
+	if _, err := os.Lstat(target); err != nil {
 		emitError(o, "faf models rm", err)
 		return 1
 	}
-	for _, p := range profiles.List(o.profiles) {
-		if p.Active && p.Weights != "" {
-			w := resolveWeightsPath(p.Weights, absRoot)
-			if absW, werr := filepath.Abs(w); werr == nil && filepath.Clean(filepath.Dir(absW)) == target {
-				emitErrorMsg(o, "faf models rm", fmt.Sprintf("%s is used by active profile %s", dirName, p.Name))
-				return 1
-			}
-		}
+	if err := checkModelDirDeleteSafe(o.profiles, absRoot, target); err != nil {
+		emitError(o, "faf models rm", err)
+		return 1
 	}
 	if !*yes {
 		emitErrorMsg(o, "faf models rm", fmt.Sprintf("refusing to delete %s without -y/--yes", target))
@@ -1499,6 +1504,157 @@ func nonEmpty(s, fallback string) string {
 		return fallback
 	}
 	return s
+}
+
+// syncActiveConfForLifecycle validates and copies <active>.conf to .active.conf
+// before starting or restarting so saved settings/LoRA edits take effect.
+func syncActiveConfForLifecycle(ctx context.Context, sup *supclient.Client, profDir, checker, action string) error {
+	active := profiles.Active(profDir)
+	if active == "" {
+		return nil
+	}
+	srcPath := filepath.Join(profDir, active)
+	srcData, err := os.ReadFile(srcPath)
+	if err != nil {
+		return nil
+	}
+	dstData, dstErr := os.ReadFile(filepath.Join(profDir, profiles.ActiveFile))
+	if dstErr == nil && string(srcData) == string(dstData) {
+		return nil
+	}
+	st, serr := sup.Status(ctx)
+	if serr != nil {
+		return serr
+	}
+	if action == "start" && st.IsRunning() {
+		return nil
+	}
+	if checker != "" {
+		if _, cerr := os.Stat(checker); cerr == nil {
+			if err := profiles.Check(checker, srcPath); err != nil {
+				return err
+			}
+		}
+	}
+	return profiles.Activate(profDir, active)
+}
+
+func resolveAbsClean(p string) string {
+	p = strings.TrimSpace(p)
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	c := filepath.Clean(p)
+	if rp, err := filepath.EvalSymlinks(c); err == nil {
+		return filepath.Clean(rp)
+	}
+	return c
+}
+
+// checkModelDirDeleteSafe enforces reserved-dir, symlink, .active.conf, and
+// weights/vision/ngram/tokenizer/lora guards before deleting a model directory.
+func checkModelDirDeleteSafe(profDir, modelsDir, target string) error {
+	cleanTarget := filepath.Clean(target)
+	if !models.ValidDirName(filepath.Base(cleanTarget)) {
+		return fmt.Errorf("refusing to delete reserved directory %q", filepath.Base(cleanTarget))
+	}
+	info, err := os.Lstat(cleanTarget)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", cleanTarget)
+	}
+	absRoot, rerr := filepath.Abs(modelsDir)
+	if rerr != nil {
+		return rerr
+	}
+	realRoot := resolveAbsClean(absRoot)
+	realTarget, derr := filepath.EvalSymlinks(cleanTarget)
+	if derr != nil {
+		return derr
+	}
+	realTarget = filepath.Clean(realTarget)
+	sep := string(filepath.Separator)
+	if realTarget == realRoot || !strings.HasPrefix(realTarget, realRoot+sep) {
+		return fmt.Errorf("refusing to delete outside %s", absRoot)
+	}
+	for _, reserved := range []string{"prompt-cache", loras.Subdir} {
+		rr := resolveAbsClean(filepath.Join(absRoot, reserved))
+		if realTarget == rr || strings.HasPrefix(rr, realTarget+sep) || strings.HasPrefix(realTarget, rr+sep) {
+			return fmt.Errorf("refusing to delete reserved directory %s", reserved)
+		}
+	}
+	matchesSubtree := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw == "off" {
+			return false
+		}
+		if !strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "~/") {
+			raw = filepath.Join(absRoot, raw)
+		}
+		absCand := raw
+		if strings.HasPrefix(absCand, "~/") {
+			if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+				absCand = filepath.Join(home, absCand[2:])
+			}
+		}
+		if a, aerr := filepath.Abs(absCand); aerr == nil {
+			absCand = a
+		}
+		absCand = filepath.Clean(absCand)
+		realCand := resolveAbsClean(absCand)
+		for _, c := range []string{absCand, realCand} {
+			for _, d := range []string{cleanTarget, realTarget} {
+				if c == d || strings.HasPrefix(c, d+sep) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	checkConf := func(label string, data []byte, isActive bool) error {
+		kv := profiles.ParseConf(string(data), map[string]string{"lm-head-lora": "lora"})
+		if l := strings.TrimSpace(kv["lora"]); l != "" && l != "off" && matchesSubtree(l) {
+			return fmt.Errorf("%s references a LoRA in %s", label, filepath.Base(cleanTarget))
+		}
+		if !isActive {
+			return nil
+		}
+		for _, key := range []string{"weights", "vision", "ngram", "tokenizer"} {
+			v := strings.TrimSpace(kv[key])
+			if v == "" || v == "off" || (key == "vision" && v == "on") {
+				continue
+			}
+			if matchesSubtree(v) {
+				return fmt.Errorf("%s is using %s in %s", label, key, filepath.Base(cleanTarget))
+			}
+		}
+		return nil
+	}
+	activeName := profiles.Active(profDir)
+	for _, p := range profiles.List(profDir) {
+		if data, rerr := os.ReadFile(p.Path); rerr == nil {
+			if err := checkConf(p.Name, data, p.Active || p.Name == activeName); err != nil {
+				return err
+			}
+		}
+	}
+	if adata, aerr := os.ReadFile(filepath.Join(profDir, profiles.ActiveFile)); aerr == nil {
+		label := activeName
+		if label == "" {
+			label = profiles.ActiveFile
+		}
+		if err := checkConf(label, adata, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func fmtBytes(b int64) string {
