@@ -51,7 +51,7 @@ jobs:
 
           (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/faf-supervisor ./cmd/supervisor)
           (cd webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o ../build/stage/bin/faf-webui .)
-          (cd webui/frontend && npm ci --offline && npm run build)
+          (cd webui/frontend && npm ci --prefer-offline && npm run build)
 
       - name: Upload staged package files
         uses: actions/upload-artifact@v4
@@ -130,7 +130,7 @@ jobs:
 
   images:
     needs: [packages]
-    if: always() && (github.ref_type == 'tag' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && needs.packages.result != 'failure' && needs.packages.result != 'cancelled'
+    if: always() && (github.ref_type == 'tag' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && needs.packages.result == 'success'
     runs-on: faf-release
     steps:
       - uses: actions/checkout@v4
