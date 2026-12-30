@@ -8,6 +8,7 @@ import { api, count, usePoll } from './util.js';
 
 const GIB = 2 ** 30;
 const MIB = 2 ** 20;
+const KV_PAGE_SIZE = 256;
 
 const fmtBytes = (bytes) => {
   if (bytes == null || !Number.isFinite(bytes)) return '—';
@@ -54,6 +55,77 @@ function effectivePoolTokens(slots, slotCap, totalCap) {
   return 0;
 }
 
+const align256 = (v) => Math.ceil(v / 256) * 256;
+
+// Exact KvPagePool::bytes_per_page() math from runtime/kv_page_pool.cpp + kernels/kv8.hip.
+const ARCH_SPECS = {
+  mistral5: { nAttn: 8, W: 256, qsaD: 128, qsaKeysPerPage: 256, fixedPerSlot: 50 * MIB, rabitqMtp: 220 * MIB, scratch: 1.8 * GIB },
+  qwen4exp: { nAttn: 12, W: 512, qsaD: 128, qsaKeysPerPage: 64, fixedPerSlot: 160 * MIB, rabitqMtp: 500 * MIB, scratch: 2.5 * GIB },
+  qwen4moe: { nAttn: 10, W: 512, qsaD: 128, qsaKeysPerPage: 64, fixedPerSlot: 110 * MIB, rabitqMtp: 460 * MIB, scratch: 2.2 * GIB },
+};
+
+function kv8Bytes(cap, W) {
+  return cap * W * 2 + (cap / 32) * W * 4 + cap * (W / 32) * 4;
+}
+
+function kvPageBytes(arch, kvPrec, useMtp = true) {
+  const sp = ARCH_SPECS[arch];
+  if (!sp) return 0;
+  const q8 = String(kvPrec || '').toLowerCase() === 'q8';
+  const e = 2; // BF16
+  let cur = 0;
+  if (q8) {
+    const sz = kv8Bytes(KV_PAGE_SIZE, sp.W);
+    for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + sz;
+  } else {
+    const sz = KV_PAGE_SIZE * sp.W * e;
+    for (let i = 0; i < sp.nAttn; i++) {
+      cur = align256(cur) + sz;
+      cur = align256(cur) + sz;
+    }
+  }
+  const bkSz = sp.qsaKeysPerPage * sp.qsaD * e;
+  for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + bkSz;
+  if (useMtp) {
+    const mtpKvSz = KV_PAGE_SIZE * sp.W * e;
+    cur = align256(cur) + mtpKvSz;
+    cur = align256(cur) + mtpKvSz;
+    cur = align256(cur) + bkSz;
+  }
+  return align256(cur);
+}
+
+function estimateKvBytes(arch, kvPrec, poolTokens, slots, useMtp = true) {
+  const sp = ARCH_SPECS[arch];
+  if (!sp || poolTokens <= 0) return 0;
+  const pages = Math.ceil(poolTokens / KV_PAGE_SIZE);
+  const slotCount = Math.max(1, Number(slots) || 1);
+  return pages * kvPageBytes(arch, kvPrec, useMtp) + slotCount * sp.fixedPerSlot;
+}
+
+function scaleKvBytes(baseKv, arch, prevKvPrec, nextKvPrec, prevPool, nextPool, prevMtp = true, nextMtp = true) {
+  if (baseKv <= 0) return 0;
+  const pPrev = kvPageBytes(arch, prevKvPrec, prevMtp);
+  const pNext = kvPageBytes(arch, nextKvPrec, nextMtp);
+  let est = baseKv;
+  if (pPrev > 0 && pNext > 0 && pPrev !== pNext) {
+    est *= pNext / pPrev;
+  } else if (prevKvPrec && nextKvPrec && prevKvPrec !== nextKvPrec) {
+    if (prevKvPrec === 'bf16' && nextKvPrec === 'q8') est *= 0.62;
+    else if (prevKvPrec === 'q8' && nextKvPrec === 'bf16') est /= 0.62;
+  }
+  if (prevPool > 0 && nextPool > 0 && prevPool !== nextPool) {
+    est *= nextPool / prevPool;
+  }
+  return Math.max(0, Math.round(est));
+}
+
+function isEnabledSetting(val, fallback = true) {
+  if (val == null || String(val).trim() === '') return fallback;
+  const s = String(val).trim().toLowerCase();
+  return s !== 'off' && s !== 'false' && s !== '0' && s !== 'none';
+}
+
 /**
  * Derive stacked bar segments + metadata from live /api/memory and optional
  * Settings preview overrides.
@@ -85,12 +157,26 @@ function buildModel(memory, preview) {
   if (preview) {
     const pEff = preview.eff ?? {};
     const profile = preview.profile;
+    const arch = preview.arch;
+    const sp = ARCH_SPECS[arch];
     const isSameRunning = Boolean(liveEng && preview.isRunningProfile);
+    const snap = !isSameRunning && profile?.name ? memory?.snapshots?.[profile.name] : null;
+    const fileSizes = profile?.name ? memory?.file_sizes?.[profile.name] : null;
 
     if (pEff['prompt-cache-ram-margin-gib'] !== undefined && String(pEff['prompt-cache-ram-margin-gib']).trim() !== '') {
       const m = Number(pEff['prompt-cache-ram-margin-gib']);
       if (Number.isFinite(m) && m >= 0) margin = m * GIB;
     }
+
+    const nextKvPrec = String(pEff['kv-cache'] ?? '').toLowerCase() || (isSameRunning ? liveEng.kv_cache : snap?.kv_cache) || 'bf16';
+    const nextSlots = pEff['total-slots'] ?? (isSameRunning ? liveEng.slots : snap?.slots ?? profile?.slots) ?? 4;
+    const nextCap = pEff['slot-capacity'] ?? (isSameRunning ? liveEng.capacity : snap?.capacity ?? profile?.capacity) ?? 262144;
+    const nextTotalCap = pEff['total-capacity'] ?? (isSameRunning ? liveEng.total_capacity : snap?.total_capacity ?? profile?.total_capacity) ?? 0;
+    const nextPool = effectivePoolTokens(nextSlots, nextCap, nextTotalCap);
+    const nextMtp = isEnabledSetting(pEff.mtp, true);
+    const nextNgramOn = pEff['ngram-in-ram'] === 'on';
+    const nextLoraOn = isEnabledSetting(pEff.lora, false);
+    const nextVisionOn = isEnabledSetting(pEff.vision, false);
 
     if (isSameRunning) {
       mode = 'live';
@@ -106,20 +192,9 @@ function buildModel(memory, preview) {
       vision = liveEng.vision_bytes ?? 0;
       otherGpu = liveEng.other_gpu_bytes ?? 0;
 
-      // Apply unsaved deltas for immediate visual feedback.
       const prevKvPrec = (liveEng.kv_cache || '').toLowerCase();
-      const nextKvPrec = String(pEff['kv-cache'] ?? prevKvPrec).toLowerCase();
-      let estKv = kv;
-      if (kv > 0 && prevKvPrec && nextKvPrec && prevKvPrec !== nextKvPrec) {
-        if (prevKvPrec === 'bf16' && nextKvPrec === 'q8') estKv *= 0.56;
-        else if (prevKvPrec === 'q8' && nextKvPrec === 'bf16') estKv /= 0.56;
-      }
       const prevPool = effectivePoolTokens(liveEng.slots, liveEng.capacity, liveEng.total_capacity);
-      const nextPool = effectivePoolTokens(pEff['total-slots'] ?? liveEng.slots, pEff['slot-capacity'] ?? liveEng.capacity, pEff['total-capacity'] ?? liveEng.total_capacity);
-      if (estKv > 0 && prevPool > 0 && nextPool > 0 && prevPool !== nextPool) {
-        estKv *= nextPool / prevPool;
-      }
-      estKv = Math.max(0, Math.round(estKv));
+      const estKv = scaleKvBytes(kv, arch, prevKvPrec, nextKvPrec, prevPool, nextPool, true, nextMtp);
       if (Math.abs(estKv - kv) >= 64 * MIB) {
         const d = estKv - kv;
         totalDelta += d;
@@ -128,9 +203,8 @@ function buildModel(memory, preview) {
         mode = 'estimated';
       }
 
-      const nextNgramOn = pEff['ngram-in-ram'] === 'on';
       const knownNgramBytes = liveEng.ngram_bytes || profile?.ngram_bytes || 0;
-      if (preview.arch !== 'mistral5' && knownNgramBytes > 0 && nextNgramOn !== Boolean(liveEng.ngram_in_ram)) {
+      if (arch !== 'mistral5' && knownNgramBytes > 0 && nextNgramOn !== Boolean(liveEng.ngram_in_ram)) {
         const nextNgram = nextNgramOn ? knownNgramBytes : 0;
         const d = nextNgram - ngram;
         totalDelta += d;
@@ -148,12 +222,21 @@ function buildModel(memory, preview) {
         mode = 'estimated';
       }
 
-      const nextLora = String(pEff.lora ?? '').trim().toLowerCase();
-      if ((nextLora === '' || nextLora === 'off') && lora > 0) {
+      if (!nextLoraOn && lora > 0) {
         totalDelta -= lora;
         deltaNotes.push(`LoRA ${fmtSignedBytes(-lora)}`);
         lora = 0;
         mode = 'estimated';
+      }
+
+      if (!nextVisionOn && vision > 0) {
+        totalDelta -= vision;
+        deltaNotes.push(`Vision ${fmtSignedBytes(-vision)}`);
+        vision = 0;
+        mode = 'estimated';
+      }
+      if (nextPool > 0) {
+        kvDetail = `${nextSlots} ${Number(nextSlots) === 1 ? 'slot' : 'slots'} · ${count(nextPool)} pool · ${nextKvPrec}`;
       }
     } else if (memory?.engine_running && !liveEng) {
       // Engine process is alive (starting up or older binary without /memory):
@@ -161,18 +244,57 @@ function buildModel(memory, preview) {
       // never stack profile.weights_bytes on top or we double-count the model!
       mode = 'loading';
       deltaNotes.push('Waiting for engine /memory — host usage already includes allocated model memory');
+    } else if (snap) {
+      // Stopped (or previewing another profile): use exact last-observed /memory snapshot + live deltas.
+      mode = 'estimated';
+      weights = profile?.weights_bytes ?? snap.weights_bytes ?? 0;
+      const snapPool = effectivePoolTokens(snap.slots, snap.capacity, snap.total_capacity);
+      const snapKvPrec = (snap.kv_cache || 'bf16').toLowerCase();
+      kv = scaleKvBytes(snap.kv_bytes ?? 0, arch, snapKvPrec, nextKvPrec, snapPool, nextPool, true, nextMtp);
+      kvDetail = `Predicted (${nextSlots} ${Number(nextSlots) === 1 ? 'slot' : 'slots'} · ${count(nextPool)} pool · ${nextKvPrec})`;
+
+      if (arch !== 'mistral5') {
+        if (nextNgramOn) {
+          ngram = profile?.ngram_bytes ?? snap.ngram_bytes ?? 0;
+          ngramDetail = 'Full n-gram table in RAM';
+        } else if (!snap.ngram_in_ram && snap.ngram_row_cache_bytes > 0) {
+          ngram = snap.ngram_row_cache_bytes;
+          ngramDetail = 'LRU row cache in RAM';
+        }
+      }
+
+      rabitqMtp = snap.rabitq_mtp_bytes ?? (nextMtp && sp ? sp.rabitqMtp : 0);
+      if (nextLoraOn) {
+        lora = (snap.lora_bytes || fileSizes?.lora_bytes || 0) + (snap.lora_scratch_bytes || 0);
+        loraDetail = snap.lora_bytes > 0 ? 'From last run' : 'From adapter_model.safetensors';
+      }
+      if (nextVisionOn) {
+        vision = snap.vision_bytes || fileSizes?.vision_bytes || 0;
+      }
+      otherGpu = snap.other_gpu_bytes ?? (sp ? sp.scratch : 0);
+      deltaNotes.push('Predicted from last run + current settings');
     } else if (profile) {
-      // Stopped (or previewing a different profile while another engine's exact usage is subtracted):
-      // show disk weight + n-gram estimates on top of non-engine host usage.
+      // Brand-new profile never started yet: analytical prediction from exact KvPagePool formula + file sizes.
       mode = 'estimated';
       weights = profile.weights_bytes ?? 0;
-      if (preview.arch !== 'mistral5' && pEff['ngram-in-ram'] === 'on' && profile.ngram_bytes) {
+      if (sp && nextPool > 0) {
+        kv = estimateKvBytes(arch, nextKvPrec, nextPool, nextSlots, nextMtp);
+        kvDetail = `Estimated (${nextSlots} ${Number(nextSlots) === 1 ? 'slot' : 'slots'} · ${count(nextPool)} pool · ${nextKvPrec})`;
+      }
+      if (arch !== 'mistral5' && nextNgramOn && profile.ngram_bytes) {
         ngram = profile.ngram_bytes;
-        ngramDetail = 'Estimated full table in RAM';
+        ngramDetail = 'Full n-gram table in RAM';
       }
-      if (weights > 0) {
-        deltaNotes.push('Weights & n-gram from profile files (KV/scratch shown when running)');
+      if (sp && nextMtp) rabitqMtp = sp.rabitqMtp;
+      if (nextLoraOn && fileSizes?.lora_bytes) {
+        lora = fileSizes.lora_bytes;
+        loraDetail = 'Estimated from adapter_model.safetensors';
       }
+      if (nextVisionOn && fileSizes?.vision_bytes) {
+        vision = fileSizes.vision_bytes;
+      }
+      if (sp) otherGpu = sp.scratch;
+      deltaNotes.push('Estimated from profile settings (exact values saved after first start)');
     }
   } else if (memory?.engine_running && !liveEng) {
     mode = 'loading';

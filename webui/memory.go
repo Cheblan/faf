@@ -4,14 +4,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 const (
-	giB                  uint64 = 1 << 30
-	defaultRAMMarginGiB  uint64 = 8
-	procMeminfoPath             = "/proc/meminfo"
+	giB                 uint64 = 1 << 30
+	defaultRAMMarginGiB uint64 = 8
+	procMeminfoPath            = "/proc/meminfo"
+	memoryCacheFile            = ".memory-cache.json"
 )
 
 type hostMemory struct {
@@ -50,13 +52,20 @@ type engineMemory struct {
 	RAMTierOff            bool   `json:"ram_tier_off"`
 }
 
+type profileFileSizes struct {
+	VisionBytes uint64 `json:"vision_bytes,omitempty"`
+	LoraBytes   uint64 `json:"lora_bytes,omitempty"`
+}
+
 type memoryReply struct {
-	Host              hostMemory    `json:"host"`
-	EngineRunning     bool          `json:"engine_running"`
-	Engine            *engineMemory `json:"engine"`
-	FAFAccountedBytes uint64        `json:"faf_accounted_bytes"`
-	SystemOtherBytes  uint64        `json:"system_other_bytes"`
-	RAMMarginBytes    uint64        `json:"ram_margin_bytes"`
+	Host              hostMemory                  `json:"host"`
+	EngineRunning     bool                        `json:"engine_running"`
+	Engine            *engineMemory               `json:"engine"`
+	FAFAccountedBytes uint64                      `json:"faf_accounted_bytes"`
+	SystemOtherBytes  uint64                      `json:"system_other_bytes"`
+	RAMMarginBytes    uint64                      `json:"ram_margin_bytes"`
+	Snapshots         map[string]*engineMemory    `json:"snapshots,omitempty"`
+	FileSizes         map[string]profileFileSizes `json:"file_sizes,omitempty"`
 }
 
 func parseMeminfo(data string) hostMemory {
@@ -147,6 +156,139 @@ func computeMemoryReply(host hostMemory, running bool, eng *engineMemory, fallba
 	}
 }
 
+func (a *app) memoryCachePath() string {
+	return filepath.Join(a.dir, memoryCacheFile)
+}
+
+func (a *app) loadMemoryCacheLocked() {
+	if a.memLoaded {
+		return
+	}
+	a.memLoaded = true
+	a.memCache = map[string]*engineMemory{}
+	data, err := os.ReadFile(a.memoryCachePath())
+	if err != nil {
+		return
+	}
+	var loaded map[string]*engineMemory
+	if json.Unmarshal(data, &loaded) == nil && loaded != nil {
+		for k, v := range loaded {
+			if v != nil && v.WeightsBytes > 0 {
+				a.memCache[k] = v
+			}
+		}
+	}
+}
+
+func memoryStructEqual(a, b *engineMemory) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.WeightsBytes == b.WeightsBytes &&
+		a.KVBytes == b.KVBytes &&
+		a.NgramBytes == b.NgramBytes &&
+		a.NgramInRAM == b.NgramInRAM &&
+		a.NgramRowCacheBytes == b.NgramRowCacheBytes &&
+		a.LoraBytes == b.LoraBytes &&
+		a.LoraScratchBytes == b.LoraScratchBytes &&
+		a.RabitqMtpBytes == b.RabitqMtpBytes &&
+		a.VisionBytes == b.VisionBytes &&
+		a.OtherGPUBytes == b.OtherGPUBytes &&
+		a.Slots == b.Slots &&
+		a.Capacity == b.Capacity &&
+		a.TotalCapacity == b.TotalCapacity &&
+		a.KVCache == b.KVCache
+}
+
+func (a *app) recordMemorySnapshot(profile string, eng *engineMemory) {
+	if profile == "" || eng == nil || eng.WeightsBytes == 0 {
+		return
+	}
+	// Strip ephemeral runtime counters so the cached snapshot reflects steady static allocations.
+	clean := *eng
+	clean.PromptCacheRAMBytes = 0
+	clean.PromptCacheSpareBytes = 0
+	clean.PromptCacheRAMEntries = 0
+	clean.MemAvailableBytes = 0
+
+	a.memMu.Lock()
+	a.loadMemoryCacheLocked()
+	if memoryStructEqual(a.memCache[profile], &clean) {
+		a.memMu.Unlock()
+		return
+	}
+	a.memCache[profile] = &clean
+	data, err := json.MarshalIndent(a.memCache, "", "  ")
+	path := a.memoryCachePath()
+	a.memMu.Unlock()
+	if err == nil {
+		tmp := path + ".tmp"
+		if os.WriteFile(tmp, data, 0o644) == nil {
+			_ = os.Rename(tmp, path)
+		}
+	}
+}
+
+func (a *app) getMemorySnapshots() map[string]*engineMemory {
+	a.memMu.Lock()
+	defer a.memMu.Unlock()
+	a.loadMemoryCacheLocked()
+	if len(a.memCache) == 0 {
+		return nil
+	}
+	out := make(map[string]*engineMemory, len(a.memCache))
+	for k, v := range a.memCache {
+		cp := *v
+		out[k] = &cp
+	}
+	return out
+}
+
+func statFileBytes(p string) uint64 {
+	p = strings.TrimSpace(p)
+	if p == "" || strings.EqualFold(p, "off") || strings.EqualFold(p, "none") {
+		return 0
+	}
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() || st.Size() <= 0 {
+		return 0
+	}
+	return uint64(st.Size())
+}
+
+func (a *app) profileFileSizesAll() map[string]profileFileSizes {
+	entries, err := os.ReadDir(a.dir)
+	if err != nil {
+		return nil
+	}
+	_, aliases := a.meta()
+	out := map[string]profileFileSizes{}
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".conf") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		pname := strings.TrimSuffix(name, ".conf")
+		data, err := a.read(pname)
+		if err != nil {
+			continue
+		}
+		vals := parseConf(string(data), aliases)
+		var fs profileFileSizes
+		fs.VisionBytes = statFileBytes(vals["vision"])
+		if loraDir := strings.TrimSpace(vals["lora"]); loraDir != "" && !strings.EqualFold(loraDir, "off") {
+			fs.LoraBytes = statFileBytes(filepath.Join(loraDir, "adapter_model.safetensors"))
+		}
+		if fs.VisionBytes > 0 || fs.LoraBytes > 0 {
+			out[pname] = fs
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (a *app) profileRAMMarginBytes() uint64 {
 	name := a.active()
 	if name == "" {
@@ -181,9 +323,13 @@ func (a *app) memory() memoryReply {
 				var parsed engineMemory
 				if json.Unmarshal(body, &parsed) == nil {
 					eng = &parsed
+					a.recordMemorySnapshot(a.active(), eng)
 				}
 			}
 		}
 	}
-	return computeMemoryReply(host, running, eng, margin)
+	rep := computeMemoryReply(host, running, eng, margin)
+	rep.Snapshots = a.getMemorySnapshots()
+	rep.FileSizes = a.profileFileSizesAll()
+	return rep
 }

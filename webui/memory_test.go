@@ -88,3 +88,30 @@ func TestComputeMemoryReplyStopped(t *testing.T) {
 		t.Fatalf("RAMMarginBytes = %d, want %d", rep.RAMMarginBytes, 6*giB)
 	}
 }
+
+func TestMemorySnapshotPersistence(t *testing.T) {
+	dir := t.TempDir()
+	a := &app{dir: dir}
+	eng := &engineMemory{
+		WeightsBytes:        50 * giB,
+		KVBytes:             22 * giB,
+		RabitqMtpBytes:      220 * (1 << 20),
+		PromptCacheRAMBytes: 3 * giB,
+		Slots:               4,
+		Capacity:            262144,
+		TotalCapacity:       2097152,
+		KVCache:             "bf16",
+	}
+	a.recordMemorySnapshot("mistral5-nano", eng)
+
+	// Re-load from disk via a fresh app instance.
+	b := &app{dir: dir}
+	snaps := b.getMemorySnapshots()
+	got := snaps["mistral5-nano"]
+	if got == nil {
+		t.Fatalf("expected persisted snapshot for mistral5-nano, got %+v", snaps)
+	}
+	if got.WeightsBytes != 50*giB || got.KVBytes != 22*giB || got.PromptCacheRAMBytes != 0 {
+		t.Fatalf("unexpected persisted snapshot: %+v", got)
+	}
+}

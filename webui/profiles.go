@@ -49,6 +49,9 @@ type app struct {
 	loras     loraManager
 	updates   updateChecker
 	profileMu sync.Mutex // serializes profile writes
+	memMu     sync.Mutex // guards last-observed /memory snapshots per profile
+	memCache  map[string]*engineMemory
+	memLoaded bool
 	configMu  sync.Mutex // guards .webui.json and listener changes
 	network   *panelServer
 
