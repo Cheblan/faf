@@ -957,6 +957,11 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                               {iErr}
                             </Typography>
                           )}
+                          {job?.state === 'failed' && job.error && sameRepo(job.repo, item.id) && (job.subfolder || '') === sub && (
+                            <Typography variant="caption" color="error" sx={{ display: 'block', mt: 0.75 }}>
+                              Download failed: {job.error}
+                            </Typography>
+                          )}
                           <InspectDetails info={info} />
                         </Box>
                       );
@@ -1017,6 +1022,9 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                   })()}
                 </Box>
                 {directErr && <Typography variant="caption" color="error">{directErr}</Typography>}
+                {job?.state === 'failed' && job.error && sameRepo(job.repo, directInfo?.repo || directRepo.trim()) && (job.subfolder || '') === (directInfo?.subfolder || '') && (
+                  <Typography variant="caption" color="error">Download failed: {job.error}</Typography>
+                )}
                 <InspectDetails info={directInfo} />
               </Box>
             </Box>
