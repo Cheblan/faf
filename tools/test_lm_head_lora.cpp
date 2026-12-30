@@ -709,6 +709,102 @@ void test_memory_plan_lora() {
     std::printf("  [PASS] test_memory_plan_lora\n");
 }
 
+void test_hf_m5_and_uniform_patterns() {
+    TempDir tmp("hfm5compat");
+    constexpr int64_t r = 4, d = 8, vocab = 16;
+    const std::vector<Mistral5LoraBlockDesc> blocks = {{'M', '-'}, {'*', 'E'}};
+    const LoraModelSpec mspec_hf = make_mistral5_lora_spec(
+        "test-m5-hf", d, vocab, blocks, /*q_dim=*/8, /*kv_dim=*/4, /*idx_h=*/1, /*idx_d=*/4,
+        /*hidden=*/16, /*exp_hidden=*/12, /*exp_latent=*/6,
+        /*gdp_hk=*/1, /*gdp_hv=*/1, /*gdp_dk=*/4, /*gdp_dv=*/4, /*gdp_nh=*/2, /*hf_block_indexed=*/true);
+    const LoraModelSpec mspec_nat = make_mistral5_lora_spec(
+        "test-m5-nat", d, vocab, blocks, /*q_dim=*/8, /*kv_dim=*/4, /*idx_h=*/1, /*idx_d=*/4,
+        /*hidden=*/16, /*exp_hidden=*/12, /*exp_latent=*/6,
+        /*gdp_hk=*/1, /*gdp_hv=*/1, /*gdp_dk=*/4, /*gdp_dv=*/4, /*gdp_nh=*/2, /*hf_block_indexed=*/false);
+    const auto bf = [&](int64_t n) { return bytes_of(bf16_of(std::vector<float>((size_t)n, 0.25f))); };
+
+    // 1. Uniform rank_pattern + alpha_pattern + short layer-prefixed target_modules ("2.attention.wo")
+    {
+        const std::string cfg = config_json(r, 8, {
+            {"target_modules", R"(["0.attention.wo","shared_experts.w1"])"},
+            {"rank_pattern", R"({"layers.0.attention.wo":4,"layers.2.shared_experts.w1":4})"},
+            {"alpha_pattern", R"({"layers.0.attention.wo":8.0,"layers.2.shared_experts.w1":8})"},
+        });
+        const std::string dir = make_adapter(tmp, "unif_ok", cfg, {
+            {"base_model.model.layers.0.attention.wo.lora_A.weight", "BF16", {r, 4}, bf(r * 4)},
+            {"base_model.model.layers.0.attention.wo.lora_B.weight", "BF16", {d, r}, bf(d * r)},
+            {"base_model.model.layers.2.shared_experts.w1.lora_A.weight", "BF16", {r, d}, bf(r * d)},
+            {"base_model.model.layers.2.shared_experts.w1.lora_B.weight", "BF16", {12, r}, bf(12 * r)},
+        });
+        load_lora(dir).check_model(mspec_nat);
+    }
+    // Reject non-uniform rank_pattern
+    {
+        const std::string cfg = config_json(r, 8, {
+            {"target_modules", R"(["0.attention.wo"])"},
+            {"rank_pattern", R"({"layers.0.attention.wo":8})"},
+        });
+        const std::string dir = make_adapter(tmp, "bad_rp", cfg, {
+            {"base_model.model.layers.0.attention.wo.lora_A.weight", "BF16", {r, 4}, bf(r * 4)},
+            {"base_model.model.layers.0.attention.wo.lora_B.weight", "BF16", {d, r}, bf(d * r)},
+        });
+        expect_error("non-uniform rank_pattern", [&] { load_lora(dir); }, {"uniform rank 4"});
+    }
+    // Reject non-uniform alpha_pattern
+    {
+        const std::string cfg = config_json(r, 8, {
+            {"target_modules", R"(["0.attention.wo"])"},
+            {"alpha_pattern", R"({"layers.0.attention.wo":16.0})"},
+        });
+        const std::string dir = make_adapter(tmp, "bad_ap", cfg, {
+            {"base_model.model.layers.0.attention.wo.lora_A.weight", "BF16", {r, 4}, bf(r * 4)},
+            {"base_model.model.layers.0.attention.wo.lora_B.weight", "BF16", {d, r}, bf(d * r)},
+        });
+        expect_error("non-uniform alpha_pattern", [&] { load_lora(dir); }, {"uniform lora_alpha 8"});
+    }
+    // Reject unsupported short layer-prefixed target_modules ("21.mlp.experts")
+    {
+        const std::string cfg = config_json(r, 8, {{"target_modules", R"(["21.mlp.experts"])"}});
+        const std::string dir = make_adapter(tmp, "bad_short", cfg, {
+            {"base_model.model.layers.0.attention.wo.lora_A.weight", "BF16", {r, 4}, bf(r * 4)},
+            {"base_model.model.layers.0.attention.wo.lora_B.weight", "BF16", {d, r}, bf(d * r)},
+        });
+        expect_error("unsupported short layer target", [&] { load_lora(dir); }, {"21.mlp.experts"});
+    }
+    // 2. HF Mistral 5 fc1_latent_proj / fc2_latent_proj + mixer.{q,k,v,o}_proj on GDP (0) and DSA (1)
+    {
+        const std::string cfg = config_json(r, 8, {
+            {"target_modules", R"json("model.language_model.layers.[\\d]+.(mixer.(q_proj|k_proj|v_proj|o_proj)|mlp.(fc1_latent_proj|fc2_latent_proj))")json"},
+        });
+        const std::string dir = make_adapter(tmp, "m5_hf_mix_lat", cfg, {
+            {"base_model.model.model.language_model.layers.0.mixer.q_proj.lora_A.weight", "BF16", {r, d}, bf(r * d)},
+            {"base_model.model.model.language_model.layers.0.mixer.q_proj.lora_B.weight", "BF16", {4, r}, bf(4 * r)},
+            {"base_model.model.model.language_model.layers.0.mixer.k_proj.lora_A.weight", "BF16", {r, d}, bf(r * d)},
+            {"base_model.model.model.language_model.layers.0.mixer.k_proj.lora_B.weight", "BF16", {8, r}, bf(8 * r)},
+            {"base_model.model.model.language_model.layers.0.mixer.v_proj.lora_A.weight", "BF16", {r, d}, bf(r * d)},
+            {"base_model.model.model.language_model.layers.0.mixer.v_proj.lora_B.weight", "BF16", {8, r}, bf(8 * r)},
+            {"base_model.model.model.language_model.layers.0.mixer.o_proj.lora_A.weight", "BF16", {r, 4}, bf(r * 4)},
+            {"base_model.model.model.language_model.layers.0.mixer.o_proj.lora_B.weight", "BF16", {d, r}, bf(d * r)},
+            {"base_model.model.model.language_model.layers.1.mixer.q_proj.lora_A.weight", "BF16", {r, d}, bf(r * d)},
+            {"base_model.model.model.language_model.layers.1.mixer.q_proj.lora_B.weight", "BF16", {8, r}, bf(8 * r)},
+            {"base_model.model.model.language_model.layers.1.mixer.k_proj.lora_A.weight", "BF16", {r, d}, bf(r * d)},
+            {"base_model.model.model.language_model.layers.1.mixer.k_proj.lora_B.weight", "BF16", {4, r}, bf(4 * r)},
+            {"base_model.model.model.language_model.layers.1.mixer.v_proj.lora_A.weight", "BF16", {r, d}, bf(r * d)},
+            {"base_model.model.model.language_model.layers.1.mixer.v_proj.lora_B.weight", "BF16", {4, r}, bf(4 * r)},
+            {"base_model.model.model.language_model.layers.1.mixer.o_proj.lora_A.weight", "BF16", {r, 8}, bf(r * 8)},
+            {"base_model.model.model.language_model.layers.1.mixer.o_proj.lora_B.weight", "BF16", {d, r}, bf(d * r)},
+            {"base_model.model.model.language_model.layers.1.mlp.fc1_latent_proj.lora_A.weight", "BF16", {r, d}, bf(r * d)},
+            {"base_model.model.model.language_model.layers.1.mlp.fc1_latent_proj.lora_B.weight", "BF16", {6, r}, bf(6 * r)},
+            {"base_model.model.model.language_model.layers.1.mlp.fc2_latent_proj.lora_A.weight", "BF16", {r, 6}, bf(r * 6)},
+            {"base_model.model.model.language_model.layers.1.mlp.fc2_latent_proj.lora_B.weight", "BF16", {d, r}, bf(d * r)},
+        });
+        const LoraAdapter a = load_lora(dir);
+        FAF_CHECK(a.is_hf_block_indexed() && a.modules.size() == 10, "HF mixer/latent flags wrong");
+        a.check_model(mspec_hf);
+    }
+    std::printf("  [PASS] test_hf_m5_and_uniform_patterns\n");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -720,6 +816,7 @@ int main(int argc, char **argv) {
     test_general_lora_refusals();
     test_general_lora_reference_fp64();
     test_memory_plan_lora();
+    test_hf_m5_and_uniform_patterns();
     struct Real {
         std::string dir, ref;
         int64_t d = 0;

@@ -318,7 +318,7 @@ struct TargetNameMap {
     LoraTargetKind kind;
 };
 
-constexpr std::array<TargetNameMap, 53> kAllowedTargetNames = {{
+constexpr std::array<TargetNameMap, 64> kAllowedTargetNames = {{
     {"lm_head", LoraTargetKind::LmHead},
     {"output", LoraTargetKind::LmHead},
     {"q_proj", LoraTargetKind::QProj},
@@ -372,6 +372,17 @@ constexpr std::array<TargetNameMap, 53> kAllowedTargetNames = {{
     {"mlp.w1", LoraTargetKind::MistralFfnW1},
     {"mlp.w2", LoraTargetKind::MistralFfnW2},
     {"mlp.up_proj", LoraTargetKind::MistralFfnW1},
+    {"fc1_latent_proj", LoraTargetKind::MistralMoeDownProj},
+    {"fc2_latent_proj", LoraTargetKind::MistralMoeUpProj},
+    {"mlp.fc1_latent_proj", LoraTargetKind::MistralMoeDownProj},
+    {"mlp.fc2_latent_proj", LoraTargetKind::MistralMoeUpProj},
+    {"mixer.q_proj", LoraTargetKind::QProj},
+    {"mixer.k_proj", LoraTargetKind::KProj},
+    {"mixer.v_proj", LoraTargetKind::VProj},
+    {"mixer.o_proj", LoraTargetKind::OProj},
+    {"mixer.in_proj_qkv", LoraTargetKind::MistralGdpInProjQkv},
+    {"mixer.in_proj_z", LoraTargetKind::MistralWoGate},
+    {"mixer.out_proj", LoraTargetKind::MistralWo},
 }};
 
 // Extra aliases for bare names shared between Qwen4 and HF Mistral 5 (checked strictly against model spec).
@@ -403,7 +414,7 @@ struct SubpathMap {
     LoraTargetKind kind;
 };
 
-constexpr std::array<SubpathMap, 38> kLayerSubpaths = {{
+constexpr std::array<SubpathMap, 47> kLayerSubpaths = {{
     {"self_attn.q_proj", LoraTargetKind::QProj},
     {"self_attn.k_proj", LoraTargetKind::KProj},
     {"self_attn.v_proj", LoraTargetKind::VProj},
@@ -442,6 +453,15 @@ constexpr std::array<SubpathMap, 38> kLayerSubpaths = {{
     {"shared_experts.w2", LoraTargetKind::MistralSharedW2},
     {"routed_expert_down_proj", LoraTargetKind::MistralMoeDownProj},
     {"routed_expert_up_proj", LoraTargetKind::MistralMoeUpProj},
+    {"mlp.fc1_latent_proj", LoraTargetKind::MistralMoeDownProj},
+    {"mlp.fc2_latent_proj", LoraTargetKind::MistralMoeUpProj},
+    {"mixer.q_proj", LoraTargetKind::QProj},
+    {"mixer.k_proj", LoraTargetKind::KProj},
+    {"mixer.v_proj", LoraTargetKind::VProj},
+    {"mixer.o_proj", LoraTargetKind::OProj},
+    {"mixer.in_proj_qkv", LoraTargetKind::MistralGdpInProjQkv},
+    {"mixer.in_proj_z", LoraTargetKind::MistralWoGate},
+    {"mixer.out_proj", LoraTargetKind::MistralWo},
 }};
 
 struct ParsedTensorKey {
@@ -499,7 +519,7 @@ bool parse_base_module_path(const std::string &base, LoraTargetKind &kind, int64
         if (subpath == entry.subpath) {
             kind = entry.kind;
             layer = li;
-            if (subpath.rfind("self_attn.", 0) == 0 || subpath.rfind("mlp.", 0) == 0) hf_layout = true;
+            if (subpath.rfind("self_attn.", 0) == 0 || subpath.rfind("mixer.", 0) == 0 || subpath.rfind("mlp.", 0) == 0) hf_layout = true;
             if (subpath.rfind("attention.", 0) == 0 || subpath.rfind("ffn.ffn.", 0) == 0 ||
                 subpath.rfind("shared_experts.", 0) == 0 || subpath.rfind("routed_expert_", 0) == 0)
                 native_m5_layout = true;
@@ -582,22 +602,32 @@ LoraAdapter load_lora(const std::string &path, double strength) {
     bool unrestricted_targets = false;
     std::set<LoraTargetKind> allowed_kinds;
     std::vector<std::string> unsupported;
+    const auto resolve_target_name = [&](const std::string &name) {
+        if (lookup_target_kinds(name, allowed_kinds)) return;
+        LoraTargetKind pk_kind;
+        int64_t pk_layer = -1;
+        bool hf = false, nat = false;
+        std::string perr;
+        if (parse_base_module_path(name, pk_kind, pk_layer, hf, nat, perr)) {
+            allowed_kinds.insert(pk_kind);
+            return;
+        }
+        size_t d_end = 0;
+        while (d_end < name.size() && name[d_end] >= '0' && name[d_end] <= '9') ++d_end;
+        if (d_end > 0 && d_end < name.size() && name[d_end] == '.' &&
+            parse_base_module_path("layers." + name, pk_kind, pk_layer, hf, nat, perr)) {
+            allowed_kinds.insert(pk_kind);
+            return;
+        }
+        unsupported.push_back(name);
+    };
     if (targets_v->is_string()) {
         const std::string ts = targets_v->as_string(at("target_modules"));
         raw_targets.push_back(ts);
         if (is_regex_target_pattern(ts)) {
             unrestricted_targets = true;
         } else {
-            LoraTargetKind pk_kind;
-            int64_t pk_layer = -1;
-            bool hf = false, nat = false;
-            std::string perr;
-            if (!lookup_target_kinds(ts, allowed_kinds)) {
-                if (parse_base_module_path(ts, pk_kind, pk_layer, hf, nat, perr))
-                    allowed_kinds.insert(pk_kind);
-                else
-                    unsupported.push_back(ts);
-            }
+            resolve_target_name(ts);
         }
     } else {
         const auto &arr = targets_v->as_array(at("target_modules"));
@@ -607,16 +637,7 @@ LoraAdapter load_lora(const std::string &path, double strength) {
                       ", expected a string");
             const std::string name = arr[i].as_string(at("target_modules"));
             raw_targets.push_back(name);
-            LoraTargetKind pk_kind;
-            int64_t pk_layer = -1;
-            bool hf = false, nat = false;
-            std::string perr;
-            if (!lookup_target_kinds(name, allowed_kinds)) {
-                if (parse_base_module_path(name, pk_kind, pk_layer, hf, nat, perr))
-                    allowed_kinds.insert(pk_kind);
-                else
-                    unsupported.push_back(name);
-            }
+            resolve_target_name(name);
         }
     }
     if (!unsupported.empty()) {
@@ -652,10 +673,26 @@ LoraAdapter load_lora(const std::string &path, double strength) {
     if (const json::Value *m = field("modules_to_save"))
         FAF_CHECK(m->is_array() && m->as_array(at("modules_to_save")).empty(), kLabel, ": ",
                   at("modules_to_save"), " is ", m->dump(), ", expected none");
-    for (const char *k : {"rank_pattern", "alpha_pattern"})
-        if (const json::Value *v = field(k))
-            FAF_CHECK(v->is_object() && v->as_object(at(k)).empty(), kLabel, ": ", at(k), " is ", v->dump(),
-                      ", expected none (single rank and lora_alpha only)");
+    if (const json::Value *rp = field("rank_pattern")) {
+        FAF_CHECK(rp->is_object(), kLabel, ": ", at("rank_pattern"), " is ", rp->dump(), ", expected a JSON object");
+        for (const auto &kv : rp->as_object(at("rank_pattern"))) {
+            const std::string where = at("rank_pattern") + "['" + kv.first + "']";
+            FAF_CHECK(kv.second.is_int() && kv.second.as_int(where) == r, kLabel, ": ", where, " is ",
+                      kv.second.dump(), ", expected uniform rank ", r, " (single rank only)");
+        }
+    }
+    if (const json::Value *ap = field("alpha_pattern")) {
+        FAF_CHECK(ap->is_object(), kLabel, ": ", at("alpha_pattern"), " is ", ap->dump(), ", expected a JSON object");
+        const double tol = 1e-6 * std::max(1.0, std::fabs(alpha));
+        for (const auto &kv : ap->as_object(at("alpha_pattern"))) {
+            const std::string where = at("alpha_pattern") + "['" + kv.first + "']";
+            FAF_CHECK(kv.second.is_number(), kLabel, ": ", where, " is ", kv.second.dump(),
+                      ", expected uniform lora_alpha ", alpha);
+            const double av = kv.second.as_double(where);
+            FAF_CHECK(std::isfinite(av) && std::fabs(av - alpha) <= tol, kLabel, ": ", where, " is ", av,
+                      ", expected uniform lora_alpha ", alpha, " (single lora_alpha only)");
+        }
+    }
     const bool rslora = flag("use_rslora");
 
     LoraAdapter out;

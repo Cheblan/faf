@@ -282,14 +282,17 @@ inline LoraModelSpec make_mistral5_lora_spec(const std::string &model_name, int6
         const char *lkind = hf_block_indexed ? "block " : "sub-layer ";
         switch (kind) {
         case LoraTargetKind::QProj:
-            if (!hf_block_indexed || !has_m || mtype != '*')
-                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF DSA attention block"};
-            return {d, q_dim, true, ""};
+            if (!hf_block_indexed || !has_m)
+                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF mixer block"};
+            return {d, mtype == 'M' ? gdp_q : q_dim, true, ""};
         case LoraTargetKind::KProj:
+            if (!hf_block_indexed || !has_m)
+                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF mixer block"};
+            return {d, mtype == 'M' ? gdp_k : kv_dim, true, ""};
         case LoraTargetKind::VProj:
-            if (!hf_block_indexed || !has_m || mtype != '*')
-                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF DSA attention block"};
-            return {d, kv_dim, true, ""};
+            if (!hf_block_indexed || !has_m)
+                return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF mixer block"};
+            return {d, mtype == 'M' ? gdp_v : kv_dim, true, ""};
         case LoraTargetKind::OProj:
             if (!hf_block_indexed || !has_m)
                 return {0, 0, false, std::string(lkind) + std::to_string(layer) + " is not an HF mixer block"};
