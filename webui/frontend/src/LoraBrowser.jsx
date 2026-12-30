@@ -133,6 +133,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   const [inspections, setInspections] = useState({});
   const [inspectBusy, setInspectBusy] = useState({});
   const [inspectErrs, setInspectErrs] = useState({});
+  const [selectedSubs, setSelectedSubs] = useState({});
   const [dlErr, setDlErr] = useState('');
   const [delBusy, setDelBusy] = useState('');
   const defaultsApplied = useRef('');
@@ -550,13 +551,17 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                   </Typography>
                 )}
                 {visibleItems.map((item) => {
-                  const sub = item.subfolder || '';
+                  const hasMultiSub = item.subfolders?.length > 1;
+                  const sub = hasMultiSub && item.id in selectedSubs ? selectedSubs[item.id] : (item.subfolder || '');
                   const key = `${item.id}|${sub}`;
                   const info = inspections[key];
                   const isBusy = Boolean(inspectBusy[key]);
                   const iErr = inspectErrs[key];
+                  const localMatch = local?.items?.find((e) => e.repo === item.id && (e.subfolder || '') === sub);
+                  const isInstalled = hasMultiSub ? Boolean(localMatch) : (item.installed && (item.subfolder || '') === sub) || Boolean(localMatch);
+                  const installedPath = localMatch?.path || item.local_path;
                   return (
-                    <Box key={key} sx={[cardSurface('neutral'), { p: 1.5, borderRadius: '14px' }]}>
+                    <Box key={item.id} sx={[cardSurface('neutral'), { p: 1.5, borderRadius: '14px' }]}>
                       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
                         <Box sx={{ flex: 1, minWidth: 200 }}>
                           <Link
@@ -573,10 +578,36 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                             <Typography variant="caption" color="text.secondary">
                               {formatCount(item.downloads)} dl · {formatCount(item.likes)} likes
                             </Typography>
-                            {sub && <Chip size="small" variant="outlined" label={`dir: ${sub}/`} sx={{ fontFamily: mono, fontSize: '0.7rem' }} />}
+                            {hasMultiSub ? (
+                              <TextField
+                                select
+                                size="small"
+                                label="Subfolder"
+                                value={sub}
+                                onChange={(e) => setSelectedSubs((m) => ({ ...m, [item.id]: e.target.value }))}
+                                slotProps={{
+                                  inputLabel: { shrink: true },
+                                  input: { notched: true },
+                                }}
+                                sx={{
+                                  minWidth: 150,
+                                  ml: 0.5,
+                                  '& .MuiOutlinedInput-root': { height: 28, fontSize: '0.72rem', fontFamily: mono },
+                                  '& .MuiSelect-select': { py: 0.25 },
+                                }}
+                              >
+                                {item.subfolders.map((sf) => (
+                                  <MenuItem key={sf || '__root__'} value={sf} sx={{ fontFamily: mono, fontSize: '0.78rem' }}>
+                                    {sf ? `${sf}/` : 'root (/)'}
+                                  </MenuItem>
+                                ))}
+                              </TextField>
+                            ) : (
+                              sub && <Chip size="small" variant="outlined" label={`dir: ${sub}/`} sx={{ fontFamily: mono, fontSize: '0.7rem' }} />
+                            )}
                             {item.source === 'derivative' && <Chip size="small" variant="outlined" label="derivative" />}
                             {item.gated && <Chip size="small" color="warning" variant="outlined" label="gated" />}
-                            {item.installed && <Chip size="small" color="success" variant="outlined" label="installed" />}
+                            {isInstalled && <Chip size="small" color="success" variant="outlined" label="installed" />}
                           </Box>
                           {item.base_model && (
                             <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, display: 'block', mt: 0.25 }}>
@@ -587,8 +618,8 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                         <Button size="small" variant="outlined" loading={isBusy} onClick={() => inspectOne(item.id, sub)}>
                           Check
                         </Button>
-                        {item.installed ? (
-                          <Button size="small" variant="contained" onClick={() => pickPath(item.local_path)}>
+                        {isInstalled ? (
+                          <Button size="small" variant="contained" onClick={() => pickPath(installedPath)}>
                             Use
                           </Button>
                         ) : (

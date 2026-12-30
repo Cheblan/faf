@@ -1232,6 +1232,22 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			}
 			out = append(out, line)
 		}
+		if len(t.localModels) > 0 && t.modelSel >= 0 && t.modelSel < len(t.localModels) {
+			sel := t.localModels[t.modelSel]
+			joined := strings.ToLower(sel.DefaultW + " " + strings.Join(sel.Weights, " ") + " " + sel.CatalogID)
+			if entry, ok, _ := models.FindCatalog(sel.CatalogID); ok {
+				joined += " " + strings.ToLower(entry.Name+" "+strings.Join(entry.Files, " "))
+			}
+			isNearNative := strings.Contains(joined, "near_native")
+			isSpeedy := strings.Contains(joined, "speedy")
+			out = append(out, "")
+			if isNearNative {
+				out = append(out, t.color("90", "  Heavier pack: Speedy already has near-zero KLD vs baseline, so Near-Native brings little practical gain for the extra RAM and slower decode."))
+			} else if isSpeedy {
+				out = append(out, t.color("90", "  Recommended pack: near-zero KLD vs baseline — Near-Native brings no practical quality gain for the extra RAM and slower decode."))
+			}
+			out = append(out, t.color("90", "  Decode tok/s varies with MTP draft acceptance (code/math highest, prose/translation lower)."))
+		}
 		if t.dlActiveID != "" {
 			out = append(out, "")
 			ev := t.dlProgress
