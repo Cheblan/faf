@@ -35,7 +35,7 @@
   },
   {
     "id": "mistral5-nano",
-    "name": "Mistral 5 Nano · Speedy HT4",
+    "name": "Mistral 5 Nano · Speedy HT4 (Recommended)",
     "repo": "Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf",
     "dir": "NemoChonk-Nano-95B-A7B-Preview-faf",
     "files": [

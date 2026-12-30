@@ -1,3 +1,4 @@
+import LoraBrowser from './LoraBrowser.jsx';
 import AutostartSetting from './AutostartSetting.jsx';
 import DiagExport from './DiagExport.jsx';
 import NetworkSettings from './NetworkSettings.jsx';
@@ -253,7 +254,7 @@ function matchesDefault(option, value, def) {
   return false;
 }
 
-function Option({ id, option, value, changed, paths, arch, onChange }) {
+function Option({ id, option, value, changed, paths, arch, onChange, onBrowseLora }) {
   const [reveal, setReveal] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
   const [cleared, setCleared] = useState(false);
@@ -561,6 +562,17 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
                         sx={{ fontSize: 20, transform: selectOpen ? 'rotate(180deg)' : 'none', transition: 'transform 150ms' }}
                       />
                     </IconButton>
+                    {option.name === 'lora' && onBrowseLora && (
+                      <Button
+                        size="small"
+                        variant="tonal"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={onBrowseLora}
+                        sx={{ ml: 0.5, px: 1.25, minHeight: 28, height: 28, whiteSpace: 'nowrap', flexShrink: 0 }}
+                      >
+                        Browse
+                      </Button>
+                    )}
                     {tools}
                   </InputAdornment>
                 ),
@@ -615,6 +627,16 @@ function Option({ id, option, value, changed, paths, arch, onChange }) {
                 <IconButton size="small" aria-label={reveal ? 'Hide value' : 'Show value'} onClick={() => setReveal(!reveal)} sx={{ width: 28, height: 28 }}>
                   {reveal ? <VisibilityOffRounded sx={{ fontSize: 18 }} /> : <VisibilityRounded sx={{ fontSize: 18 }} />}
                 </IconButton>
+              )}
+              {option.name === 'lora' && onBrowseLora && (
+                <Button
+                  size="small"
+                  variant="tonal"
+                  onClick={onBrowseLora}
+                  sx={{ mr: 0.5, px: 1.25, minHeight: 28, height: 28, whiteSpace: 'nowrap', flexShrink: 0 }}
+                >
+                  Browse
+                </Button>
               )}
               {tools}
             </InputAdornment>
@@ -722,7 +744,7 @@ const HIDDEN_BY_ARCH = {
   ]),
 };
 
-function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty }) {
+function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schema, schemaError, paths, group, setGroup, query, setQuery, engine, offline, ask, notify, refresh, onAction, onDirty, onBrowseLora }) {
   const startProblem = profileProblem(profile, engine);
   const pathIssues = profile.path_issues;
   const [doc, setDoc] = useState(null);
@@ -1035,6 +1057,14 @@ function Editor({ name, visible, profile, env, onOpenPermissions, toolbar, schem
                         arch={activeArch}
                         value={changed ? changes[option.name] : doc.values[option.name]}
                         onChange={(value) => edit(option, value)}
+                        onBrowseLora={option.name === 'lora' ? () => onBrowseLora({
+                          arch: activeArch,
+                          profileName: name,
+                          weightsPath: weightsPath || '',
+                          modelId: ('model-id' in changes ? changes['model-id'] : doc.values['model-id']) || '',
+                          currentValue: option.name in changes ? changes[option.name] : doc.values[option.name],
+                          apply: (val) => edit(option, val),
+                        }) : undefined}
                       />
                     );
                   })}
@@ -1135,6 +1165,8 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
   const [editors, setEditors] = useState({});
   const [toolbar, setToolbar] = useState(null);
   const [permsOpen, setPermsOpen] = useState(false);
+  const [loraDialog, setLoraDialog] = useState(null);
+  const [localPathsTick, setLocalPathsTick] = useState(0);
 
   const names = data?.profiles.map((p) => p.name) ?? [];
   const current = [selected, data?.engine.profile].find((n) => names.includes(n)) ?? names[0];
@@ -1157,7 +1189,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
   useEffect(() => {
     if (!active || offline) return;
     api('/api/paths').then(setPaths, () => {});
-  }, [active, offline, pathsVersion]);
+  }, [active, offline, pathsVersion, localPathsTick]);
 
   const unsaved = names.some((n) => editors[n]?.dirty);
   useEffect(() => {
@@ -1182,13 +1214,14 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             // The closed field shows the name alone; the menu marks active and unsaved.
             slotProps={{ select: { renderValue: (name) => name } }}
             sx={{
-              flex: { xs: '1 1 9rem', sm: '1 1 10rem', md: '0 0 248px' },
-              minWidth: 0,
+              flex: { xs: '1 1 9rem', sm: '1 1 12rem', md: '0 0 auto' },
+              minWidth: { md: 248 },
+              maxWidth: { md: 360 },
               '& .MuiInputLabel-root': { pointerEvents: 'none' },
               '& .MuiOutlinedInput-root': { minHeight: 48, borderRadius: '12px' },
               '& .MuiOutlinedInput-root .MuiSelect-select': {
                 display: 'flex', alignItems: 'center', boxSizing: 'border-box', minHeight: 48,
-                pl: 1.5, py: 0.5, lineHeight: 1.25, whiteSpace: 'normal', textWrap: 'balance', overflowWrap: 'anywhere',
+                pl: 1.5, pr: 4, py: 0.5, lineHeight: 1.25, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
               },
             }}
           >
@@ -1276,6 +1309,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             engine={data.engine}
             offline={offline}
             onDirty={(n, value) => setEditors((d) => ({ ...d, [n]: value }))}
+            onBrowseLora={(payload) => setLoraDialog(payload)}
           />
         ))}
       <PermissionsDialog
@@ -1286,6 +1320,17 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
         cacheDir={editors[current]?.cacheDir}
         promptCache={editors[current]?.promptCache}
         issues={data?.profiles.find((p) => p.name === current)?.path_issues}
+      />
+      <LoraBrowser
+        open={Boolean(loraDialog)}
+        onClose={() => setLoraDialog(null)}
+        arch={loraDialog?.arch}
+        profileName={loraDialog?.profileName}
+        weightsPath={loraDialog?.weightsPath}
+        modelId={loraDialog?.modelId}
+        currentValue={loraDialog?.currentValue}
+        onSelect={(val) => loraDialog?.apply(val)}
+        onPathsChanged={() => setLocalPathsTick((t) => t + 1)}
       />
     </section>
   );

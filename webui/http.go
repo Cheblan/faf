@@ -259,6 +259,37 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 			return 0, nil, err
 		}
 		return http.StatusAccepted, a.downloadStatus(), nil
+	case get && path == "/api/loras":
+		q := r.URL.Query()
+		return http.StatusOK, a.listLocalLoras(q.Get("arch"), q.Get("profile"), q.Get("weights"), q.Get("model_id")), nil
+	case get && path == "/api/loras/search":
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		deriv := q.Get("derivatives") == "1" || strings.EqualFold(q.Get("derivatives"), "true")
+		res, err := a.searchHFLoras(r.Context(), q.Get("base"), q.Get("q"), q.Get("sort"), deriv, limit)
+		return http.StatusOK, res, err
+	case get && path == "/api/loras/inspect":
+		q := r.URL.Query()
+		res, err := a.inspectHFLora(r.Context(), q.Get("repo"), q.Get("rev"), q.Get("subfolder"))
+		return http.StatusOK, res, err
+	case r.Method == http.MethodPost && path == "/api/loras/download":
+		var body loraDownloadRequest
+		if err := readJSON(r, &body); err != nil {
+			return 0, nil, err
+		}
+		if err := a.startLoraDownload(body); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusAccepted, a.listLocalLoras("", "", "", ""), nil
+	case r.Method == http.MethodPost && path == "/api/loras/download/cancel":
+		a.cancelLoraDownload()
+		return http.StatusAccepted, a.listLocalLoras("", "", "", ""), nil
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/api/loras/"):
+		dirName, err := url.PathUnescape(strings.TrimPrefix(path, "/api/loras/"))
+		if err != nil {
+			return 0, nil, fail(http.StatusBadRequest, "bad LoRA directory name")
+		}
+		return http.StatusOK, done, a.deleteLocalLora(dirName)
 	case get && path == "/api/update":
 		return http.StatusOK, a.updateStatus(r.Context(), false), nil
 	case r.Method == http.MethodPost && path == "/api/update/check":
