@@ -312,6 +312,7 @@ public:
     struct VisionStats {
         int64_t images = 0, patches = 0, merged = 0, total_ns = 0, max_ns = 0;
     };
+    const void *last_hidden_buffer() const { return x_buf_.get(); }
     VisionStats vision_stats() const {
         return {vision_images_.load(), vision_patches_.load(), vision_merged_.load(), vision_ns_.load(),
                 vision_max_ns_.load()};
