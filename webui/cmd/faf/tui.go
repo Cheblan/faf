@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -618,6 +619,7 @@ func (t *tui) refresh(ctx context.Context) {
 			_ = memusage.SaveCache(t.profDir, snaps)
 		}
 	}
+	margin := memusage.DefaultRAMMarginGiB * memusage.GiB
 	fileSizes := make(map[string]memusage.ProfileFileSizes, len(list))
 	for _, p := range list {
 		if p.Unreadable {
@@ -626,6 +628,13 @@ func (t *tui) refresh(ctx context.Context) {
 		var fs memusage.ProfileFileSizes
 		if data, err := os.ReadFile(filepath.Join(t.profDir, p.Name+".conf")); err == nil {
 			vals := profiles.ParseConf(string(data), nil)
+			if p.Name == active {
+				if raw := strings.TrimSpace(vals["prompt-cache-ram-margin-gib"]); raw != "" {
+					if m, err := strconv.ParseUint(raw, 10, 64); err == nil {
+						margin = m * memusage.GiB
+					}
+				}
+			}
 			w := resolveWeightsPath(vals["weights"], t.modelsDir)
 			fs.WeightsBytes = memusage.StatFileBytes(w)
 			fs.VisionBytes = memusage.ResolveVisionBytes(vals["vision"], w)
@@ -640,7 +649,6 @@ func (t *tui) refresh(ctx context.Context) {
 			fileSizes[p.Name] = fs
 		}
 	}
-	margin := memusage.DefaultRAMMarginGiB * memusage.GiB
 	memRep := memusage.ComputeReply(hostMem, running, engMem, margin)
 	memRep.Snapshots = snaps
 	memRep.FileSizes = fileSizes
