@@ -151,10 +151,28 @@ void expect_error(const char *what, F &&call, std::initializer_list<const char *
         FAF_CHECK(msg.find(n) != std::string::npos, what, ": the error doesn't mention '", n, "': ", msg);
 }
 
+LmHeadLora as_lm_head_ref(const LoraAdapter &a) {
+    const LoraModule *m = a.find_lm_head();
+    FAF_CHECK(m != nullptr, "expected lm_head module in ", a.source);
+    LmHeadLora out;
+    out.rank = m->rank;
+    out.d = m->in_dim;
+    out.vocab = m->out_dim;
+    out.scale = a.scale;
+    out.a_bf16 = m->a_bf16;
+    out.b_bf16 = m->b_bf16;
+    out.source = a.source;
+    out.base_model = a.base_model;
+    out.fingerprint = a.fingerprint;
+    out.rounded = a.rounded;
+    out.max_rounding = a.max_rounding;
+    return out;
+}
+
 void test_load() {
     TempDir tmp("load");
     const std::string dir = make_adapter(tmp, "ok", config_json(kR, 6), synth_tensors());
-    const LmHeadLora l = load_lm_head_lora(dir);
+    const LmHeadLora l = as_lm_head_ref(load_lora(dir));
     FAF_CHECK(l.rank == kR && l.d == kD && l.vocab == kV, "shape ", l.rank, " / ", l.d, " / ", l.vocab);
     FAF_CHECK(l.scale == 2.0f, "scale ", l.scale, ", expected lora_alpha / r = 2");
     FAF_CHECK(l.a_bf16 == bf16_of(synth_a()) && l.b_bf16 == bf16_of(synth_b()), "tensor bits differ from the file's");
@@ -163,19 +181,19 @@ void test_load() {
     l.check_model(kD, kV, "the test model");
 
     // Either file of the directory names the adapter too; the strength multiplies the adapter's own factor.
-    const LmHeadLora by_cfg = load_lm_head_lora(dir + "/adapter_config.json", 0.5);
-    const LmHeadLora by_st = load_lm_head_lora(dir + "/adapter_model.safetensors", 0.5);
+    const LmHeadLora by_cfg = as_lm_head_ref(load_lora(dir + "/adapter_config.json", 0.5));
+    const LmHeadLora by_st = as_lm_head_ref(load_lora(dir + "/adapter_model.safetensors", 0.5));
     FAF_CHECK(by_cfg.scale == 1.0f && by_st.scale == 1.0f, "scale at strength 0.5: ", by_cfg.scale, " / ", by_st.scale);
     FAF_CHECK(by_cfg.a_bf16 == l.a_bf16 && by_st.b_bf16 == l.b_bf16, "the file paths loaded other tensors");
     FAF_CHECK(by_cfg.fingerprint == by_st.fingerprint, "the same adapter and strength gave two fingerprints");
     FAF_CHECK(by_cfg.fingerprint != l.fingerprint, "another strength kept the fingerprint");
-    FAF_CHECK(load_lm_head_lora(dir).fingerprint == l.fingerprint, "a reload changed the fingerprint");
+    FAF_CHECK(load_lora(dir).fingerprint == l.fingerprint, "a reload changed the fingerprint");
 
     // rsLoRA: lora_alpha / sqrt(r). target_modules as a bare string is PEFT's other spelling.
-    const LmHeadLora rs = load_lm_head_lora(
+    const LmHeadLora rs = as_lm_head_ref(load_lora(
         make_adapter(tmp, "rs", config_json(4, 6, {{"use_rslora", "true"}, {"target_modules", "\"lm_head\""}}),
                      {{kNameA, "BF16", {4, kD}, bytes_of(std::vector<uint16_t>((size_t)(4 * kD), 0x3f80))},
-                      {kNameB, "BF16", {kV, 4}, bytes_of(std::vector<uint16_t>((size_t)(kV * 4), 0xbf80))}}));
+                      {kNameB, "BF16", {kV, 4}, bytes_of(std::vector<uint16_t>((size_t)(kV * 4), 0xbf80))}})));
     FAF_CHECK(rs.scale == 3.0f && rs.rank == 4, "rsLoRA scale ", rs.scale, ", expected 6 / sqrt(4) = 3");
 
     // FP32 and FP16 files of the same (BF16-exact) numbers load to the same bits; a value BF16 doesn't hold is
@@ -191,12 +209,12 @@ void test_load() {
     };
     for (float v : synth_a()) a16.push_back(f16(v));
     for (float v : synth_b()) b16.push_back(f16(v));
-    const LmHeadLora l32 = load_lm_head_lora(make_adapter(tmp, "f32", config_json(kR, 6),
+    const LmHeadLora l32 = as_lm_head_ref(load_lora(make_adapter(tmp, "f32", config_json(kR, 6),
                                                           {{kNameA, "F32", {kR, kD}, bytes_of(synth_a())},
-                                                           {kNameB, "F32", {kV, kR}, bytes_of(synth_b())}}));
-    const LmHeadLora l16 = load_lm_head_lora(make_adapter(tmp, "f16", config_json(kR, 6),
+                                                           {kNameB, "F32", {kV, kR}, bytes_of(synth_b())}})));
+    const LmHeadLora l16 = as_lm_head_ref(load_lora(make_adapter(tmp, "f16", config_json(kR, 6),
                                                           {{kNameA, "F16", {kR, kD}, bytes_of(a16)},
-                                                           {kNameB, "F16", {kV, kR}, bytes_of(b16)}}));
+                                                           {kNameB, "F16", {kV, kR}, bytes_of(b16)}})));
     FAF_CHECK(l32.a_bf16 == l.a_bf16 && l32.b_bf16 == l.b_bf16 && l32.rounded == 0, "the FP32 file loaded other values");
     FAF_CHECK(l16.a_bf16 == l.a_bf16 && l16.b_bf16 == l.b_bf16 && l16.rounded == 0, "the FP16 file loaded other values");
     FAF_CHECK(l32.fingerprint == l.fingerprint && l16.fingerprint == l.fingerprint, "the dtypes' fingerprints differ");
@@ -213,7 +231,7 @@ void test_load() {
         uint64_t header_len = 0;
         f.read(reinterpret_cast<char *>(&header_len), 8);
         FAF_CHECK(f.good() && header_len % 2 == 1, "the odd-header file has header length ", header_len);
-        const LmHeadLora lo = load_lm_head_lora(odd);
+        const LmHeadLora lo = as_lm_head_ref(load_lora(odd));
         FAF_CHECK(lo.a_bf16 == l.a_bf16 && lo.b_bf16 == l.b_bf16 && lo.rounded == 0 && lo.fingerprint == l.fingerprint,
                     "the ", files[i][0].dtype, " file with an odd header loaded other values");
     }
@@ -221,16 +239,16 @@ void test_load() {
     // A bare file name (no directory part) names the adapter in the working directory.
     const fs::path cwd = fs::current_path();
     fs::current_path(dir);
-    const LmHeadLora bare_cfg = load_lm_head_lora("adapter_config.json");
-    const LmHeadLora bare_st = load_lm_head_lora("adapter_model.safetensors");
+    const LmHeadLora bare_cfg = as_lm_head_ref(load_lora("adapter_config.json"));
+    const LmHeadLora bare_st = as_lm_head_ref(load_lora("adapter_model.safetensors"));
     fs::current_path(cwd);
     FAF_CHECK(bare_cfg.fingerprint == l.fingerprint && bare_st.fingerprint == l.fingerprint,
                 "a bare adapter_config.json / adapter_model.safetensors loaded another adapter");
     std::vector<float> a_inexact = synth_a();
     a_inexact[5] = 1.0f + 1.0f / 1024.0f;  // 11 significant bits: BF16 keeps 8
-    const LmHeadLora lr = load_lm_head_lora(make_adapter(tmp, "f32r", config_json(kR, 6),
+    const LmHeadLora lr = as_lm_head_ref(load_lora(make_adapter(tmp, "f32r", config_json(kR, 6),
                                                          {{kNameA, "F32", {kR, kD}, bytes_of(a_inexact)},
-                                                          {kNameB, "F32", {kV, kR}, bytes_of(synth_b())}}));
+                                                          {kNameB, "F32", {kV, kR}, bytes_of(synth_b())}})));
     FAF_CHECK(lr.rounded == 1 && lr.max_rounding == 1.0f / 1024.0f && bf16_bits_to_f32(lr.a_bf16[5]) == 1.0f,
                 "rounding: ", lr.rounded, " values, largest ", lr.max_rounding, ", stored ", bf16_bits_to_f32(lr.a_bf16[5]));
     std::printf("  [PASS] test_load\n");
@@ -241,11 +259,11 @@ void test_refusals() {
     const std::vector<Tensor> ok = synth_tensors();
     const auto load = [&](const std::string &name, const std::string &cfg, const std::vector<Tensor> &t) {
         const std::string dir = make_adapter(tmp, name, cfg, t);
-        return [dir] { load_lm_head_lora(dir); };
+        return [dir] { load_lora(dir); };
     };
-    expect_error("missing directory", [&] { load_lm_head_lora(tmp.path + "/nowhere"); }, {"no such file or directory"});
+    expect_error("missing directory", [&] { load_lora(tmp.path + "/nowhere"); }, {"no such file or directory"});
     write_text(tmp.path + "/adapter.gguf", "GGUF");
-    expect_error("a .gguf file", [&] { load_lm_head_lora(tmp.path + "/adapter.gguf"); }, {"gguf", "peft/"});
+    expect_error("a .gguf file", [&] { load_lora(tmp.path + "/adapter.gguf"); }, {"gguf", "peft/"});
     expect_error("no config", load("nocfg", "", ok), {"adapter_config.json", "missing"});
     expect_error("no safetensors", load("nost", config_json(kR, 6), {}), {"adapter_model.safetensors", "missing"});
     // A config that isn't JSON: the parser's position, under the file's name.
@@ -254,10 +272,10 @@ void test_refusals() {
     expect_error("truncated JSON", load("cutjson", config_json(kR, 6).substr(0, 40), ok),
                  {"cutjson/adapter_config.json", "isn't valid JSON"});
     expect_error("peft_type", load("loha", config_json(kR, 6, {{"peft_type", "\"LOHA\""}}), ok), {"peft_type", "LORA"});
-    expect_error("another target", load("qproj", config_json(kR, 6, {{"target_modules", "[\"q_proj\"]"}}), ok),
-                 {"target_modules", "lm_head"});
-    expect_error("two targets", load("two", config_json(kR, 6, {{"target_modules", "[\"lm_head\",\"q_proj\"]"}}), ok),
-                 {"target_modules", "lm_head"});
+    expect_error("unsupported target", load("emb", config_json(kR, 6, {{"target_modules", "[\"embed_tokens\"]"}}), ok),
+                 {"embed_tokens"});
+    expect_error("unlisted target tensor", load("qproj_mismatch", config_json(kR, 6, {{"target_modules", "[\"q_proj\"]"}}), ok),
+                 {"target_modules"});
     expect_error("r = 0", load("r0", config_json(0, 6), ok), {".r = 0", "expected 1.."});
     expect_error("r past the limit", load("r300", config_json(300, 6), ok), {".r = 300", "expected 1.."});
     expect_error("r against the tensors", load("r4", config_json(4, 6), ok), {"shape [3,8]", "r = 4"});
@@ -270,12 +288,12 @@ void test_refusals() {
     expect_error("rank_pattern", load("rp", config_json(kR, 6, {{"rank_pattern", "{\"lm_head\":8}"}}), ok), {"rank_pattern"});
 
     std::vector<Tensor> extra = ok;
-    extra.push_back({"base_model.model.layers.0.q_proj.lora_A.weight", "BF16", {kR, kD}, ok[0].bytes});
-    expect_error("a tensor of another module", load("extra", config_json(kR, 6), extra), {"q_proj", "other modules"});
+    extra.push_back({"base_model.model.layers.0.self_attn.q_proj.lora_A.weight", "BF16", {kR, kD}, ok[0].bytes});
+    expect_error("a tensor of an unlisted module", load("extra", config_json(kR, 6), extra), {"q_proj", "target_modules"});
     std::vector<Tensor> other_head = ok;
     other_head[0].name = "base_model.model.my_lm_head.lora_A.weight";
     expect_error("a module that only ends in lm_head", load("myhead", config_json(kR, 6), other_head), {"my_lm_head"});
-    expect_error("no lora_B", load("nob", config_json(kR, 6), {ok[0]}), {"no lm_head.lora_B.weight"});
+    expect_error("no lora_B", load("nob", config_json(kR, 6), {ok[0]}), {"lora_B.weight"});
     expect_error("an integer tensor",
                  load("i64", config_json(kR, 6), {ok[0], {kNameB, "I64", {kV, kR}, std::vector<uint8_t>((size_t)(kV * kR * 8))}}),
                  {"I64", "BF16, F16 or F32"});
@@ -286,11 +304,15 @@ void test_refusals() {
     expect_error("a NaN", load("nan", config_json(kR, 6), {ok[0], {kNameB, "BF16", {kV, kR}, bytes_of(nan_b)}}),
                  {"value 7", "finite"});
     const std::string good = make_adapter(tmp, "good", config_json(kR, 6), ok);
-    for (double s : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
-        expect_error("strength", [&] { load_lm_head_lora(good, s); }, {"strength"});
+    {
+        const LoraAdapter z = load_lora(good, 0.0);
+        FAF_CHECK(z.is_noop() && z.scale == 0.0f && z.fingerprint == 0, "strength=0 must yield validated no-op");
+    }
+    for (double s : {-1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
+        expect_error("strength", [&] { load_lora(good, s); }, {"strength"});
 
     // The wrong model's adapter: both sides named.
-    const LmHeadLora l = load_lm_head_lora(good);
+    const LmHeadLora l = as_lm_head_ref(load_lora(good));
     expect_error("another hidden size", [&] { l.check_model(2560, kV, "the test model"); },
                  {"[3, 8]", "hidden size 2560", "another model", "Test/Model"});
     expect_error("another vocabulary", [&] { l.check_model(kD, 248320, "the test model"); },
@@ -303,7 +325,7 @@ void test_refusals() {
 void test_reference_math() {
     TempDir tmp("math");
     for (double strength : {1.0, 0.8}) {
-        const LmHeadLora l = load_lm_head_lora(make_adapter(tmp, "m", config_json(kR, 6), synth_tensors()), strength);
+        const LmHeadLora l = as_lm_head_ref(load_lora(make_adapter(tmp, "m", config_json(kR, 6), synth_tensors()), strength));
         const int64_t rows = 3, ld = kV + 4;  // a row longer than the adapter's ids: the tail must stay untouched
         std::vector<float> h((size_t)(rows * kD)), z((size_t)(rows * kR)), logits((size_t)(rows * ld)), before;
         for (size_t i = 0; i < h.size(); ++i) h[i] = std::sin(0.37f * (float)i) * 3.0f;
@@ -342,7 +364,7 @@ void test_reference_math() {
 // A published adapter: what the issue's two adapters must load as, the refusal on the other model's size, and
 // (with ref) tools/lm_head_lora_ref.py's independent NumPy numbers for the same inputs.
 void test_real_adapter(const std::string &dir, int64_t d, const std::string &ref) {
-    const LmHeadLora l = load_lm_head_lora(dir);
+    const LmHeadLora l = as_lm_head_ref(load_lora(dir));
     constexpr int64_t kVocab = 248320;
     FAF_CHECK(l.rank == 29 && l.d == d && l.vocab == kVocab, dir, ": rank ", l.rank, ", d ", l.d, ", vocab ", l.vocab,
                 ", expected 29 / ", d, " / ", kVocab);
@@ -353,7 +375,7 @@ void test_real_adapter(const std::string &dir, int64_t d, const std::string &ref
     const int64_t other_d = d == 2048 ? 2560 : 2048;
     expect_error("the other model's hidden size", [&] { l.check_model(other_d, kVocab, "the other model"); },
                  {"another model", l.base_model.c_str()});
-    FAF_CHECK(load_lm_head_lora(dir, 0.8).scale == 0.8f, dir, ": scale at strength 0.8");
+    FAF_CHECK(load_lora(dir, 0.8).scale == 0.8f, dir, ": scale at strength 0.8");
     std::printf("  [PASS] %s: %s, rank %lld, A [%lld, %lld], B [%lld, %lld], scale %g, fingerprint %016llx\n", dir.c_str(),
                 l.base_model.c_str(), (long long)l.rank, (long long)l.rank, (long long)l.d, (long long)l.vocab,
                 (long long)l.rank, (double)l.scale, (unsigned long long)l.fingerprint);
@@ -373,7 +395,7 @@ void test_real_adapter(const std::string &dir, int64_t d, const std::string &ref
     FAF_CHECK(rows >= 1 && rows <= 64 && dims[1] == l.d && dims[2] == l.vocab && dims[3] == l.rank, ref, ": made for [",
                 dims[0], " rows, d ", dims[1], ", vocab ", dims[2], ", rank ", dims[3], "], the adapter is d ", l.d,
                 ", vocab ", l.vocab, ", rank ", l.rank);
-    const LmHeadLora ls = load_lm_head_lora(dir, scale);  // at the file's strength
+    const LmHeadLora ls = as_lm_head_ref(load_lora(dir, scale));  // at the file's strength
     std::vector<float> h((size_t)(rows * l.d)), z_ref((size_t)(rows * l.rank)), d_ref((size_t)(rows * l.vocab));
     f.read(reinterpret_cast<char *>(h.data()), (std::streamsize)(h.size() * 4));
     f.read(reinterpret_cast<char *>(z_ref.data()), (std::streamsize)(z_ref.size() * 4));
@@ -465,8 +487,9 @@ void test_general_lora_load() {
         });
         const LoraAdapter a = load_lora(dir, 1.0);
         FAF_CHECK(a.has_lm_head() && a.has_hidden_layers(), "combo flags wrong");
-        const LmHeadLora lm = a.to_lm_head_lora();
-        FAF_CHECK(lm.d == d && lm.vocab == vocab && lm.rank == r && lm.scale == 2.0f, "to_lm_head_lora wrong");
+        const LoraModule *lm = a.find_lm_head();
+        FAF_CHECK(lm != nullptr && lm->in_dim == d && lm->out_dim == vocab && lm->rank == r && a.scale == 2.0f,
+                  "find_lm_head wrong");
         const LoraModelSpec qspec = make_qwen4_lora_spec(
             "test-q4", "qwen4moe", d, vocab, 2, {true, false}, /*shared_separate=*/true,
             1, 2, 8, 8, /*hq=*/2, /*hkv=1*/1, /*hd=*/4, /*idx_h=*/1, /*idx_d=*/4, /*inter=*/16);

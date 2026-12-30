@@ -15,11 +15,8 @@
 
 namespace faf {
 
-// Backwards-compatible LM-head-only reader (target_modules == ["lm_head"], strength > 0, finite).
+// Unified PEFT LoRA reader supporting lm_head and linear layer targets across Qwen4Exp, Qwen4Moe, and Mistral5.
 // Throws faf::Error naming the file, the field and what was expected.
-LmHeadLora load_lm_head_lora(const std::string &path, double strength = 1.0);
-
-// General PEFT LoRA reader supporting lm_head and linear layer targets across Qwen4Exp, Qwen4Moe, and Mistral5.
 // strength >= 0, finite: strength == 0 yields an exact Bit-ID no-op (scale = 0.0f, fingerprint = 0) after still
 // validating the adapter directory and files fail-closed.
 LoraAdapter load_lora(const std::string &path, double strength = 1.0);

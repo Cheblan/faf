@@ -948,8 +948,8 @@ func TestPathsDiscoversModelsAndLoras(t *testing.T) {
 	if slices.Contains(toStrs("weights"), filepath.Join(e.models, "m1/vision.faf")) {
 		t.Errorf("vision.faf must not be listed in weights: %v", toStrs("weights"))
 	}
-	if !slices.Equal(toStrs("lm-head-lora"), []string{"off", filepath.Join(e.models, "lora1/peft")}) {
-		t.Errorf("lm-head-lora: %v", toStrs("lm-head-lora"))
+	if !slices.Equal(toStrs("lora"), []string{"off", filepath.Join(e.models, "lora1/peft")}) {
+		t.Errorf("lora: %v", toStrs("lora"))
 	}
 	if !slices.Contains(toStrs("prompt-cache-dir"), filepath.Join(e.models, "prompt-cache")) {
 		t.Errorf("prompt-cache-dir: %v", toStrs("prompt-cache-dir"))
@@ -1047,7 +1047,7 @@ func TestWebuiConfigAndMultiRootPaths(t *testing.T) {
 		!slices.Contains(weights, filepath.Join(extra, "m2/model.faf")) {
 		t.Fatalf("expected weights from both roots, got %v", weights)
 	}
-	loras := toStrs("lm-head-lora")
+	loras := toStrs("lora")
 	if !slices.Contains(loras, filepath.Join(extra, "lora2")) {
 		t.Fatalf("expected lora from second root, got %v", loras)
 	}

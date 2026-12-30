@@ -348,31 +348,52 @@ void Qwen4ExpModel::make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg, in
     lm_head_rabitq_ = kernels::build_rabitq_head(lm_head_.q8, cfg, threads);
 }
 
-LmHeadLoraDevice upload_lm_head_lora(const LmHeadLora &lora, int64_t d, int64_t vocab) {
+LmHeadLoraDevice upload_lm_head_lora(const LoraModule &m, float scale, uint64_t fingerprint, int64_t d, int64_t vocab,
+                                     const std::string &source, const std::string &base_model) {
     static_assert(kLmHeadLoraMaxRank == kernels::kLogitsLoraMaxRank, "the loader's rank limit is the kernel's");
-    lora.check_model(d, vocab, "the loaded model");
+    FAF_CHECK(lora_target_is_lm_head(m.target) && m.rank >= 1 && m.rank <= kLmHeadLoraMaxRank &&
+                  m.in_dim >= 1 && m.out_dim >= 1 &&
+                  m.a_bf16.size() == (size_t)m.rank * (size_t)m.in_dim &&
+                  m.b_bf16.size() == (size_t)m.out_dim * (size_t)m.rank && std::isfinite(scale),
+              "LoRA '", source, "': invalid lm_head module (rank ", m.rank, ", A ", m.a_bf16.size(),
+              " values, B ", m.b_bf16.size(), " values, scale ", scale, ")");
+    const std::string made_for =
+        base_model.empty() ? std::string() : " (its adapter_config.json names base model '" + base_model + "')";
+    FAF_CHECK(m.in_dim == d, "LoRA '", source, "'", made_for, ": lora_A is [", m.rank, ", ", m.in_dim,
+              "], but the loaded model has hidden size ", d, " - this adapter is for another model");
+    FAF_CHECK(m.out_dim == vocab, "LoRA '", source, "'", made_for, ": lora_B is [", m.out_dim, ", ", m.rank,
+              "], but the loaded model's LM head has ", vocab, " rows - this adapter is for another model");
     LmHeadLoraDevice dev;
-    dev.rank = lora.rank, dev.vocab = lora.vocab, dev.scale = lora.scale, dev.fingerprint = lora.fingerprint;
-    dev.a_bf16 = DeviceBuffer<uint16_t>::from_host(lora.a_bf16, "lm_head.lora_A");
-    dev.b_bf16 = DeviceBuffer<uint16_t>::from_host(lora.b_bf16, "lm_head.lora_B");
+    dev.rank = m.rank, dev.vocab = m.out_dim, dev.scale = scale, dev.fingerprint = fingerprint;
+    dev.a_bf16 = DeviceBuffer<uint16_t>::from_host(m.a_bf16, "lm_head.lora_A");
+    dev.b_bf16 = DeviceBuffer<uint16_t>::from_host(m.b_bf16, "lm_head.lora_B");
     // The whole-row delta reads B^T ([rank, vocab]): one coalesced read per rank j, shared by a tile of logits
     // rows. The [vocab, rank] copy stays for the two-stage head's per-candidate gather.
-    std::vector<uint16_t> b_t((size_t)(lora.rank * lora.vocab));
-    for (int64_t id = 0; id < lora.vocab; ++id)
-        for (int64_t j = 0; j < lora.rank; ++j) b_t[(size_t)(j * lora.vocab + id)] = lora.b_bf16[(size_t)(id * lora.rank + j)];
+    std::vector<uint16_t> b_t((size_t)(m.rank * m.out_dim));
+    for (int64_t id = 0; id < m.out_dim; ++id)
+        for (int64_t j = 0; j < m.rank; ++j) b_t[(size_t)(j * m.out_dim + id)] = m.b_bf16[(size_t)(id * m.rank + j)];
     dev.b_t_bf16 = DeviceBuffer<uint16_t>::from_host(b_t, "lm_head.lora_B^T");
-    dev.bytes = (lora.a_bf16.size() + lora.b_bf16.size() + b_t.size()) * sizeof(uint16_t);
+    dev.bytes = (m.a_bf16.size() + m.b_bf16.size() + b_t.size()) * sizeof(uint16_t);
     return dev;
 }
 
-void Qwen4ExpModel::set_lm_head_lora(const LmHeadLora &lora) {
-    const char *fn = "Qwen4ExpModel::set_lm_head_lora";
-    FAF_CHECK(!has_lm_head_lora(), fn, ": an LM-head LoRA of rank ", lm_head_lora_.rank,
-                " is already attached (one adapter, attached once at load)");
+void Qwen4ExpModel::set_lora(const LoraAdapter &adapter) {
+    const char *fn = "Qwen4ExpModel::set_lora";
+    FAF_CHECK(!has_lora(), fn, ": an adapter is already attached (one adapter, attached once at load)");
+    const LoraModelSpec spec = make_qwen4_lora_spec(
+        "Qwen4Exp", "qwen4exp", dims_.d, dims_.vocab, dims_.layers, dims_.is_attention, shared_separate_,
+        dims_.gk, dims_.gv, dims_.conv_c, dims_.gz, dims_.hq, dims_.hkv, dims_.hd, dims_.idx_h, dims_.idx_d, dims_.inter);
+    adapter.check_model(spec);
+    if (adapter.is_noop()) return;
+    FAF_CHECK(!adapter.has_hidden_layers(), fn,
+              ": adapter targets hidden layers, which requires PR #97 runtime layer hooks");
+    const LoraModule *lm = adapter.find_lm_head();
+    if (!lm) return;
     FAF_CHECK(lm_head_.bits != 0 && lm_head_.N() == dims_.vocab && lm_head_.K() == dims_.d, fn, ": the LM head is [",
-                lm_head_.N(), ", ", lm_head_.K(), "] at ", lm_head_.bits, " bits, expected the loaded [", dims_.vocab,
-                ", ", dims_.d, "]");
-    lm_head_lora_ = upload_lm_head_lora(lora, dims_.d, dims_.vocab);
+              lm_head_.N(), ", ", lm_head_.K(), "] at ", lm_head_.bits, " bits, expected the loaded [", dims_.vocab,
+              ", ", dims_.d, "]");
+    lm_head_lora_ = upload_lm_head_lora(*lm, adapter.scale, adapter.fingerprint, dims_.d, dims_.vocab,
+                                        adapter.source, adapter.base_model);
 }
 
 const Qwen4ExpModel::Layer &Qwen4ExpModel::layer(int64_t i) const {

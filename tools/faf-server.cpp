@@ -667,39 +667,25 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
               "faf-server: uncensor on qwen only supports rank-1 direction (got rank=", ablit_spec.rank,
               ") in '", uncensor_spec_path, "'");
 
-    // LoRA (lm-head-lora or general PEFT lora; mutually exclusive): read and validated before loading weights.
-    const std::string lm_head_lora_path = settings.text("lm-head-lora");  // empty: off
-    const double lm_head_lora_strength = settings.number("lm-head-lora-scale");
+    // Unified PEFT LoRA (--lora / --lora-scale; --lm-head-lora / --lm-head-lora-scale are deprecated aliases):
+    // read and validated before loading weights.
     const std::string lora_path = settings.text("lora");  // empty: off
     const double lora_strength = settings.number("lora-scale");
-    FAF_CHECK(lm_head_lora_path.empty() || lora_path.empty(),
-              "faf-server: cannot set both --lora and --lm-head-lora (use one adapter option)");
-    std::optional<LmHeadLora> lm_head_lora;
+    std::optional<LoraAdapter> full_lora;
     uint64_t lora_est_device_bytes = 0;
     uint64_t lora_est_host_bytes = 0;
     uint64_t lora_est_scratch_bytes = 0;
-    if (!lm_head_lora_path.empty()) {
-        lm_head_lora = load_lm_head_lora(lm_head_lora_path, lm_head_lora_strength);
-        lora_est_host_bytes = (uint64_t)(lm_head_lora->a_bf16.size() + lm_head_lora->b_bf16.size()) * 2u;
-        lora_est_device_bytes =
-            (uint64_t)(lm_head_lora->a_bf16.size() + lm_head_lora->b_bf16.size() * 2u) * 2u;
-        lora_est_scratch_bytes =
-            (uint64_t)total_slots * (uint64_t)chunk * (uint64_t)lm_head_lora->rank * sizeof(float);
-    } else if (!lora_path.empty()) {
-        const LoraAdapter adapter = load_lora(lora_path, lora_strength);
-        if (adapter.is_noop()) {
-            slog(LogLevel::Info,
-                 "startup: lora: lora-scale=0 -> validated '%s' (%zu modules), running as exact Bit-ID no-op",
-                 adapter.source.c_str(), adapter.modules.size());
-        } else {
+    if (!lora_path.empty()) {
+        LoraAdapter adapter = load_lora(lora_path, lora_strength);
+        if (!adapter.is_noop()) {
             FAF_CHECK(!adapter.has_hidden_layers(),
                       "faf-server: --lora '", lora_path, "' targets hidden layers, which requires PR 2 runtime "
                       "layer hooks (this host-only PR 1 build supports lm_head-only LoRA on Qwen4)");
-            lm_head_lora = adapter.to_lm_head_lora();
             lora_est_host_bytes = adapter.host_bytes();
             lora_est_device_bytes = adapter.estimated_device_bytes();
             lora_est_scratch_bytes = adapter.estimated_scratch_bytes(chunk, total_slots);
         }
+        full_lora = std::move(adapter);
     }
 
     // Vision: the tower file is a sibling of the served weights; the preprocessor values come
@@ -769,7 +755,13 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         slog(LogLevel::Debug, "startup: YaRN factor %g: %lld positions (%lld trained), cos/sin factor %.4f",
              (double)yarn_factor, (long long)model.dims().max_positions(), (long long)model.dims().trained_positions,
              (double)model.rope_scale());
-    if (lm_head_lora) lm_head_lora->check_model(model.dims().d, model.dims().vocab, "the loaded model (" + weights + ")");
+    if (full_lora) {
+        const auto &D = model.dims();
+        const LoraModelSpec lspec = make_qwen4_lora_spec(
+            weights, is_qwen4_moe ? "qwen4moe" : "qwen4exp", D.d, D.vocab, D.layers, D.is_attention,
+            model.shared_separate(), D.gk, D.gv, D.conv_c, D.gz, D.hq, D.hkv, D.hd, D.idx_h, D.idx_d, D.inter);
+        full_lora->check_model(lspec);
+    }
     // MTP drafts score a compact / Q4 copy of the draft vocabulary's LM head rows (or two-stage Act-PCA built
     // below once Qwen4ExpSession is ready for calibration if cached file is absent).
     std::vector<int32_t> compact_ids;
@@ -1033,36 +1025,32 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     // adapter, so the cached basis - and with it lm-head-lora = off - is what it was before the option existed)
     // and before the MTP calibration below (whose verify timings and acceptance fit are the adapter's own; the
     // key below gives each adapter and strength its profile and leaves the profiles without one valid).
-    std::string lm_head_lora_key;
-    if (lm_head_lora) {
-        model.set_lm_head_lora(*lm_head_lora);
-        char fp[32];
-        std::snprintf(fp, sizeof fp, "+lmlora_%016llx", (unsigned long long)lm_head_lora->fingerprint);
-        lm_head_lora_key = fp;
-        // One info line of key=value fields (lora_A is [rank, d], lora_B [vocab, rank]; scale is the adapter's own
-        // factor times the configured strength; gpu is both tensors in BF16); what it applies to at debug.
-        if (log_enabled(LogLevel::Info)) {
-            std::string fields;
-            for (const LogField &f :
-                 {log_str("source", lm_head_lora->source),
-                  log_str("base", lm_head_lora->base_model.empty() ? "-" : lm_head_lora->base_model),
-                  log_int("rank", (long long)lm_head_lora->rank), log_int("d", (long long)lm_head_lora->d),
-                  log_int("vocab", (long long)lm_head_lora->vocab), log_num("scale", (double)lm_head_lora->scale, -1),
-                  log_num("strength", lm_head_lora_path.empty() ? lora_strength : lm_head_lora_strength, -1),
-                  log_num("gpu", (double)model.lm_head_lora().bytes / 1e6, 1, "MB")})
-                fields += ' ' + f.text;
-            slog(LogLevel::Info, "startup: lm_head_lora%s", fields.c_str());
+    std::string lora_key;
+    if (full_lora) {
+        model.set_lora(*full_lora);
+        if (full_lora->is_noop()) {
+            slog(LogLevel::Info,
+                 "startup: lora: lora-scale=0 -> validated '%s' (%zu modules), running as exact Bit-ID no-op",
+                 full_lora->source.c_str(), full_lora->modules.size());
+        } else {
+            char fp[32];
+            std::snprintf(fp, sizeof fp, "+lora_%016llx", (unsigned long long)full_lora->fingerprint);
+            lora_key = fp;
+            slog(LogLevel::Info,
+                 "startup: lora source=%s base=%s rank=%lld modules=%zu hidden=%d lm_head=%d scale=%.6g strength=%.6g gpu=%.1fMB rabitq=%s mtp=frozen",
+                 full_lora->source.c_str(), full_lora->base_model.empty() ? "-" : full_lora->base_model.c_str(),
+                 (long long)full_lora->rank, full_lora->modules.size(),
+                 full_lora->has_hidden_layers() ? 1 : 0, full_lora->has_lm_head() ? 1 : 0,
+                 (double)full_lora->scale, lora_strength, (double)model.lora_bytes() / 1e6,
+                 (model.has_lm_head_rabitq() && !model.has_lm_head_lora()) ? "on"
+                     : (model.has_lm_head_rabitq() ? "bypassed" : "off"));
+            if (full_lora->rounded > 0)
+                slog(LogLevel::Warning,
+                     "startup: lora: %lld of the adapter's values aren't BF16 values and were rounded to nearest "
+                     "(largest change %g) - the delta is kept in BF16",
+                     (long long)full_lora->rounded, (double)full_lora->max_rounding);
         }
-        slog(LogLevel::Debug,
-             "startup: LM-head LoRA: the delta is added to every verify / decode / prefill logits row%s, MTP drafts "
-             "are not corrected",
-             model.has_lm_head_rabitq() ? " (Split-RaBitQ verify head falls back to Full Q8 when LoRA active)" : "");
-        if (lm_head_lora->rounded > 0)
-            slog(LogLevel::Warning,
-                 "startup: LM-head LoRA: %lld of the adapter's values aren't BF16 values and were rounded to nearest "
-                 "(largest change %g) - the delta is kept in BF16",
-                 (long long)lm_head_lora->rounded, (double)lm_head_lora->max_rounding);
-        lm_head_lora.reset();  // both tensors are on the device now: the host copy (14.5 MB for rank 29) goes
+        full_lora.reset();  // host copy released once uploaded to device
     }
     const std::string lm_rq_key = model.has_lm_head_rabitq()
                                       ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
@@ -1076,7 +1064,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         ([] { const char *v = std::getenv("FAF_Q6_DENSE_KS1"); return !(v && v[0] == '0' && !v[1]); }()
              ? "+q6_dense_ks1"
              : "") +
-        lm_head_lora_key +
+        lora_key +
         "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
@@ -1190,7 +1178,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         slog(LogLevel::Info, "startup: features: mtp %s, suffix-draft %s, vision %s, prompt-cache %s, thinking %s, ablit %s%s",
              mtp.c_str(), eng_opts.suffix_draft ? "on" : "off", vision ? "on" : "off", pc.c_str(),
              cfg.thinking_default ? "on" : "off", cfg.uncensor_model_id.c_str(),
-             lm_head_lora_key.empty() ? "" : ", lm-head-lora on");
+             lora_key.empty() ? "" : ", lora on");
     } catch (const std::exception &e) {
         slog(LogLevel::Warning, "startup: summary incomplete: %s", e.what());
     }
@@ -1334,15 +1322,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, ActPcaTemplate::Mistral5),
                                               kLmPcaRankEarly);
     }
-    const std::string m5_lm_lora_path = settings.text("lm-head-lora");
     const std::string m5_lora_path = settings.text("lora");
     const double m5_lora_strength = settings.number("lora-scale");
-    FAF_CHECK(m5_lm_lora_path.empty() || m5_lora_path.empty(),
-              "faf-server: cannot set both --lora and --lm-head-lora (use one adapter option)");
-    if (!m5_lm_lora_path.empty()) {
-        (void)load_lm_head_lora(m5_lm_lora_path, settings.number("lm-head-lora-scale"));
-        FAF_FAIL("faf-server: Mistral5 LoRA runtime support lands in PR 2 (this host-only PR 1 build does not apply LoRA on Mistral5)");
-    }
     if (!m5_lora_path.empty()) {
         const LoraAdapter adapter = load_lora(m5_lora_path, m5_lora_strength);
         if (adapter.is_noop()) {

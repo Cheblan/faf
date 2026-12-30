@@ -123,7 +123,7 @@ export default function SetupWizard({ open, initialStep = 0, config, paths, prof
   const shortcut = firstRun && missingFiles;
   const ngramCount = paths?.ngram?.length ?? 0;
   const tokenizerCount = paths?.tokenizer?.length ?? 0;
-  const loraCount = Math.max(0, (paths?.['lm-head-lora']?.length ?? 1) - 1);
+  const loraCount = Math.max(0, (paths?.lora?.length ?? 1) - 1);
 
   return (
     <Dialog

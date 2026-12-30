@@ -465,21 +465,18 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "(guarantees exact Q8 logits on all candidate/shortlist paths; always uses full Q8 when full-row "
          "normalization is needed: top_k=0 with min_p=0, encouraging penalties, T=0 with penalties, grammars, "
          "logit_bias, FP32, or LM-head LoRA). Keep on for +5-18% faster decode vs full Q8; off forces dense full Q8"},
-        {"lm-head-lora", K::PathOrOff, 0, 0, "off",
-         "LM-head LoRA: a PEFT adapter directory (adapter_config.json + adapter_model.safetensors, target_modules "
-         "[\"lm_head\"]) whose low-rank delta is added to every logits row at run time - the quantized head is not "
-         "touched, verify / decode / prefill rows and the two-stage verify head all get it, the MTP drafts don't "
-         "(the verify decides every token). off = none: outputs and cost exactly as without the option"},
-        {"lm-head-lora-scale", K::Number, 0.01, 8, "1",
-         "LM-head LoRA strength: multiplies the adapter's lora_alpha / r; ignored while lm-head-lora = off"},
         {"lora", K::PathOrOff, 0, 0, "off",
          "PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors); applies low-rank deltas "
          "y = W*x + scale*B*(A*x) in FP32 FMA at run time without modifying quantized weights. Hidden-layer LoRAs "
          "keep Split-RaBitQ enabled; lm_head LoRA disables Split-RaBitQ fail-closed. MTP drafts remain frozen "
-         "(verify always decides every token). Mutually exclusive with lm-head-lora; off = none (exact Bit-ID)"},
+         "(verify always decides every token). off = none (exact Bit-ID)"},
         {"lora-scale", K::Number, 0, 8, "1",
          "PEFT LoRA strength: multiplies the adapter's lora_alpha / r (rsLoRA: / sqrt(r)). 0 = exact Bit-ID no-op "
          "(adapter is still validated at startup); ignored while lora = off"},
+        {"lm-head-lora", K::PathOrOff, 0, 0, "off",
+         "deprecated alias for lora (backward compatibility)", "lora"},
+        {"lm-head-lora-scale", K::Number, 0, 8, "1",
+         "deprecated alias for lora-scale (backward compatibility)", "lora-scale"},
         {"ngram-cache-rows", K::Int, 0, 1 << 26, std::to_string(kServedNgramCacheRows),
          "the n-gram table's LRU row cache in rows (Q8 raw row + ~29 B index: ~191 B on 125B / ~159 B on 35B; BF16 tables are larger); 0 = none"},
         {"ngram-in-ram", K::OnOff, 0, 0, "off",

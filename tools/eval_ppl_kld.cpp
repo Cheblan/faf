@@ -2,8 +2,8 @@
 // Compares Baseline Q8 vs Hybrid Q6 token-by-token and dumps raw logits / statistics.
 // --uncensor: phase 2 runs the SAME weights with the runtime refusal-direction projection on, so KLD
 // measures the projection's own shift relative to uncensor = off (P = off, Q = on).
-// --lm-head-lora DIR [--lm-head-lora-scale S]: phase 2 runs the SAME weights with the LM-head LoRA attached
-// (the server's lm-head-lora), so KLD / PPL measure the adapter's own shift on the corpus.
+// --lora DIR [--lora-scale S] (deprecated aliases: --lm-head-lora / --lm-head-lora-scale): phase 2 runs the SAME
+// weights with the PEFT LoRA attached, so KLD / PPL measure the adapter's own shift on the corpus.
 
 #include "formats/faf.hpp"
 #include "runtime/qwen4exp.hpp"
@@ -108,10 +108,9 @@ int main(int argc, char **argv) {
     int64_t chunk_size = 16;
     bool uncensor = false;
     std::string uncensor_spec;
-    // --lm-head-lora DIR [--lm-head-lora-scale S]: the candidate is the baseline weights plus the LM-head LoRA
-    // (the server's lm-head-lora), so the report is the adapter's own KLD / PPL shift on the corpus.
-    std::string lm_head_lora_dir;
-    double lm_head_lora_scale = 1.0;
+    // --lora DIR [--lora-scale S] (deprecated aliases: --lm-head-lora / --lm-head-lora-scale).
+    std::string lora_dir;
+    double lora_scale = 1.0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -125,14 +124,14 @@ int main(int argc, char **argv) {
         else if (arg == "--output-dir" && i + 1 < argc) output_dir = argv[++i];
         else if (arg == "--uncensor") uncensor = true;
         else if (arg == "--uncensor-spec" && i + 1 < argc) uncensor_spec = argv[++i];
-        else if (arg == "--lm-head-lora" && i + 1 < argc) lm_head_lora_dir = argv[++i];
-        else if (arg == "--lm-head-lora-scale" && i + 1 < argc) lm_head_lora_scale = std::stod(argv[++i]);
+        else if ((arg == "--lora" || arg == "--lm-head-lora") && i + 1 < argc) lora_dir = argv[++i];
+        else if ((arg == "--lora-scale" || arg == "--lm-head-lora-scale") && i + 1 < argc) lora_scale = std::stod(argv[++i]);
     }
     if (uncensor) {
         weights_q6 = weights_q8;  // same weights: the candidate differs only by the runtime projection
     }
 
-    if (!lm_head_lora_dir.empty()) weights_q6 = weights_q8;  // same weights: the candidate differs only by the adapter
+    if (!lora_dir.empty()) weights_q6 = weights_q8;  // same weights: the candidate differs only by the adapter
 
     std::filesystem::create_directories(output_dir);
     std::string q8_tmp_bin = output_dir + "/q8_logits_temp.bin";
@@ -143,8 +142,8 @@ int main(int argc, char **argv) {
     std::cout << "Q8 Baseline Weights : " << weights_q8 << std::endl;
     std::cout << "Hybrid Q6 Weights   : " << weights_q6 << (uncensor ? "  (+ uncensor projection)" : "") << std::endl;
     if (uncensor) std::cout << "Uncensor spec       : " << (uncensor_spec.empty() ? "builtin" : uncensor_spec) << std::endl;
-    if (!lm_head_lora_dir.empty())
-        std::cout << "LM-head LoRA        : " << lm_head_lora_dir << " (strength " << lm_head_lora_scale << ")" << std::endl;
+    if (!lora_dir.empty())
+        std::cout << "LoRA                : " << lora_dir << " (strength " << lora_scale << ")" << std::endl;
     std::cout << "Evaluation Corpus   : " << text_path << std::endl;
     std::cout << "Tokens to evaluate  : " << num_eval_tokens << " (chunk size: " << chunk_size << ")" << std::endl;
     std::cout << "Output Directory    : " << output_dir << std::endl;
@@ -249,7 +248,7 @@ int main(int argc, char **argv) {
                 session_q6.set_ablit(load_ablit_spec(uncensor_spec));
             }
         }
-        if (!lm_head_lora_dir.empty()) model_q6.set_lm_head_lora(load_lm_head_lora(lm_head_lora_dir, lm_head_lora_scale));
+        if (!lora_dir.empty()) model_q6.set_lora(load_lora(lora_dir, lora_scale));
 
         std::vector<float> q8_chunk_buf(chunk_size * V);
         int64_t processed = 0;

@@ -169,10 +169,10 @@ std::string QwenSessionBackend<Traits>::state_fingerprint() const {
         unc = ubuf;
     }
     std::string lora_tag;
-    if (model_.has_lm_head_lora() && model_.lm_head_lora().fingerprint != 0) {
+    if (model_.lora_fingerprint() != 0) {
         char lbuf[32];
         std::snprintf(lbuf, sizeof lbuf, " lora-%016llx",
-                      (unsigned long long)model_.lm_head_lora().fingerprint);
+                      (unsigned long long)model_.lora_fingerprint());
         lora_tag = lbuf;
     }
     // 8-bit K/V (" kv8"): another state layout - a BF16 entry is dropped at load, never misread (nothing for the
@@ -209,7 +209,7 @@ std::string QwenSessionBackend<Traits>::describe() const {
                return s;
            }() : std::string()) +
            (model_.has_lm_head_rabitq() ? ", lm_head_rabitq" : "") +
-           (model_.has_lm_head_lora() ? ", lm_head_lora r" + std::to_string(model_.lm_head_lora().rank) : std::string()) +
+           (model_.has_lm_head_lora() ? ", lora r" + std::to_string(model_.lm_head_lora().rank) + " (lm_head)" : std::string()) +
            (ablit_.has_value() ? ", uncensor" : "") +
            (model_.has_vision() ? ", vision tower on" : "") + [&] {
                const NgramTableRows *t = ngram_table();

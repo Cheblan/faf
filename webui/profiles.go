@@ -238,7 +238,7 @@ func (a *app) paths() map[string]any {
 		"ngram":                {},
 		"tokenizer":            {},
 		"prompt-cache-dir":     {},
-		"lm-head-lora":         {},
+		"lora":                 {},
 		"mtp-calib-cache-file": {},
 		"capture-dir":          {},
 	}
@@ -286,7 +286,7 @@ func (a *app) paths() map[string]any {
 			case name == "tokenizer.json" || name == "tekken.json":
 				sets["tokenizer"][p] = true
 			case name == "adapter_config.json":
-				sets["lm-head-lora"][filepath.Dir(p)] = true
+				sets["lora"][filepath.Dir(p)] = true
 			case strings.HasSuffix(name, ".json") && strings.Contains(strings.ToLower(name), "calib"):
 				sets["mtp-calib-cache-file"][p] = true
 			}
@@ -295,7 +295,7 @@ func (a *app) paths() map[string]any {
 	}
 
 	out := make(map[string]any, len(sets)+1)
-	offFirst := map[string]bool{"lm-head-lora": true, "mtp-calib-cache-file": true, "capture-dir": true}
+	offFirst := map[string]bool{"lora": true, "mtp-calib-cache-file": true, "capture-dir": true}
 	for k, m := range sets {
 		items := slices.Sorted(maps.Keys(m))
 		if offFirst[k] {

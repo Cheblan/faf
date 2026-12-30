@@ -33,11 +33,6 @@ bool ends_with(const std::string &s, const std::string &tail) {
     return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
 }
 
-bool is_lm_head_tensor(const std::string &name, const char *leaf) {
-    const std::string want = std::string("lm_head.") + leaf;
-    return name == want || ends_with(name, "." + want);
-}
-
 // Strict path-component prefix check so /tmp/foo2/... never matches /tmp/foo.
 bool is_within_dir(const fs::path &canon_dir, const fs::path &canon_file) {
     auto di = canon_dir.begin();
@@ -557,123 +552,6 @@ json::Value parse_and_check_config_json(const std::string &text, const std::stri
 }
 
 }  // namespace
-
-LmHeadLora load_lm_head_lora(const std::string &path, double strength) {
-    constexpr const char *kLabel = "LM-head LoRA";
-    FAF_CHECK(!path.empty(), kLabel, ": empty path");
-    FAF_CHECK(std::isfinite(strength) && strength > 0.0, kLabel, " '", path, "': strength ", strength,
-              ", expected a finite value > 0");
-    const AdapterFiles af = resolve_and_read_adapter_files(path, kLabel);
-    const std::string cfg_path = af.cfg_path.string();
-    const std::string st_path = af.st_path.string();
-
-    const json::Value cfg = parse_and_check_config_json(af.cfg_text, cfg_path, kLabel);
-    const auto field = [&](const char *k) -> const json::Value * {
-        const json::Value *v = cfg.find(k);
-        return v != nullptr && !v->is_null() ? v : nullptr;
-    };
-    const auto at = [&](const char *k) { return cfg_path + "." + k; };
-
-    const json::Value *peft_type = field("peft_type");
-    FAF_CHECK(peft_type != nullptr && peft_type->is_string() && peft_type->as_string(at("peft_type")) == "LORA",
-              kLabel, ": ", at("peft_type"), " is ", peft_type ? peft_type->dump() : "missing",
-              ", expected \"LORA\"");
-    const json::Value *targets = field("target_modules");
-    const bool one_target =
-        targets != nullptr && ((targets->is_string() && targets->as_string(at("target_modules")) == "lm_head") ||
-                               (targets->is_array() && targets->as_array(at("target_modules")).size() == 1 &&
-                                targets->as_array(at("target_modules"))[0].is_string() &&
-                                targets->as_array(at("target_modules"))[0].as_string(at("target_modules")) ==
-                                    "lm_head"));
-    FAF_CHECK(one_target, kLabel, ": ", at("target_modules"), " is ", targets ? targets->dump() : "missing",
-              ", expected [\"lm_head\"] - only an adapter on the LM head alone is applied");
-    const json::Value *r_v = field("r");
-    FAF_CHECK(r_v != nullptr && r_v->is_int(), kLabel, ": ", at("r"), " is ", r_v ? r_v->dump() : "missing",
-              ", expected an integer");
-    const int64_t r = r_v->as_int(at("r"));
-    FAF_CHECK(r >= 1 && r <= kLmHeadLoraMaxRank, kLabel, ": ", at("r"), " = ", r, ", expected 1..",
-              kLmHeadLoraMaxRank);
-    const json::Value *alpha_v = field("lora_alpha");
-    FAF_CHECK(alpha_v != nullptr && alpha_v->is_number(), kLabel, ": ", at("lora_alpha"), " is ",
-              alpha_v ? alpha_v->dump() : "missing", ", expected a number");
-    const double alpha = alpha_v->as_double(at("lora_alpha"));
-    FAF_CHECK(std::isfinite(alpha) && alpha > 0.0, kLabel, ": ", at("lora_alpha"), " = ", alpha,
-              ", expected a finite value > 0");
-    const auto flag = [&](const char *k) {
-        const json::Value *v = field(k);
-        if (v == nullptr) return false;
-        FAF_CHECK(v->is_bool(), kLabel, ": ", at(k), " is ", v->dump(), ", expected true or false");
-        return v->as_bool(at(k));
-    };
-    FAF_CHECK(!flag("fan_in_fan_out"), kLabel, ": ", at("fan_in_fan_out"), " is true - a transposed lora "
-              "layout isn't read; expected false");
-    FAF_CHECK(!flag("use_dora"), kLabel, ": ", at("use_dora"), " is true - DoRA rescales the head's rows, "
-              "which a logits delta can't express");
-    if (const json::Value *bias = field("bias"))
-        FAF_CHECK(bias->is_string() && bias->as_string(at("bias")) == "none", kLabel, ": ", at("bias"), " is ",
-                  bias->dump(), ", expected \"none\" (no bias tensor is applied)");
-    if (const json::Value *m = field("modules_to_save"))
-        FAF_CHECK(m->is_array() && m->as_array(at("modules_to_save")).empty(), kLabel, ": ",
-                  at("modules_to_save"), " is ", m->dump(), ", expected none (whole saved modules aren't applied)");
-    for (const char *k : {"rank_pattern", "alpha_pattern"})
-        if (const json::Value *v = field(k))
-            FAF_CHECK(v->is_object() && v->as_object(at(k)).empty(), kLabel, ": ", at(k), " is ", v->dump(),
-                      ", expected none (one rank and one alpha, the config's r and lora_alpha)");
-    const bool rslora = flag("use_rslora");
-
-    LmHeadLora out;
-    out.source = af.dir.string();
-    if (const json::Value *b = field("base_model_name_or_path"))
-        if (b->is_string()) out.base_model = b->as_string(at("base_model_name_or_path"));
-    out.rank = r;
-    const double factor = (rslora ? alpha / std::sqrt((double)r) : alpha / (double)r) * strength;
-    out.scale = (float)factor;
-    FAF_CHECK(std::isfinite(out.scale) && out.scale > 0.0f, kLabel, " '", out.source, "': scale ", factor,
-              " (lora_alpha ", alpha, ", r ", r, ", strength ", strength, ") isn't a finite FP32 value > 0");
-
-    const SafetensorsFile sf(st_path);
-    const TensorInfo *a = nullptr, *b = nullptr;
-    for (const TensorInfo &t : sf.tensors()) {
-        if (is_lm_head_tensor(t.name, "lora_A.weight")) {
-            FAF_CHECK(a == nullptr, kLabel, ": ", st_path, " has two lm_head lora_A tensors ('", a->name,
-                      "' and '", t.name, "')");
-            a = &t;
-        } else if (is_lm_head_tensor(t.name, "lora_B.weight")) {
-            FAF_CHECK(b == nullptr, kLabel, ": ", st_path, " has two lm_head lora_B tensors ('", b->name,
-                      "' and '", t.name, "')");
-            b = &t;
-        } else {
-            FAF_FAIL(kLabel, ": ", st_path, " holds tensor '", t.name, "' - only lm_head.lora_A.weight and "
-                     "lm_head.lora_B.weight are applied (an adapter on other modules isn't supported)");
-        }
-    }
-    FAF_CHECK(a != nullptr && b != nullptr, kLabel, ": ", st_path, " has no ",
-              a == nullptr ? "lm_head.lora_A.weight" : "lm_head.lora_B.weight", " (", sf.tensors().size(),
-              " tensors)");
-    FAF_CHECK(a->shape.size() == 2 && a->shape[0] == r && a->shape[1] >= 1, kLabel, ": ", st_path, " '",
-              a->name, "' has shape ", list_str(a->shape), ", expected [r = ", r, ", hidden size] (r from ",
-              cfg_path, ")");
-    FAF_CHECK(b->shape.size() == 2 && b->shape[1] == r && b->shape[0] >= 1, kLabel, ": ", st_path, " '",
-              b->name, "' has shape ", list_str(b->shape), ", expected [vocabulary, r = ", r, "] (r from ",
-              cfg_path, ")");
-    check_no_numel_overflow(a->shape[0], a->shape[1], st_path, a->name, kLabel);
-    check_no_numel_overflow(b->shape[0], b->shape[1], st_path, b->name, kLabel);
-    out.d = a->shape[1];
-    out.vocab = b->shape[0];
-    out.a_bf16 = to_bf16(sf, *a, kLabel, out.rounded, out.max_rounding);
-    out.b_bf16 = to_bf16(sf, *b, kLabel, out.rounded, out.max_rounding);
-
-    uint32_t scale_bits = 0;
-    std::memcpy(&scale_bits, &out.scale, 4);
-    const uint64_t parts[6] = {faf_hash64(out.a_bf16.data(), out.a_bf16.size() * 2),
-                               faf_hash64(out.b_bf16.data(), out.b_bf16.size() * 2),
-                               (uint64_t)out.rank,
-                               (uint64_t)out.d,
-                               (uint64_t)out.vocab,
-                               (uint64_t)scale_bits};
-    out.fingerprint = faf_hash64(parts, sizeof parts);
-    return out;
-}
 
 LoraAdapter load_lora(const std::string &path, double strength) {
     constexpr const char *kLabel = "LoRA";

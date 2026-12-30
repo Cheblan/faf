@@ -12,6 +12,7 @@ import (
 )
 
 var capacityAlias = map[string]string{"capacity": "slot-capacity"}
+var expectedAliases = map[string]string{"capacity": "slot-capacity", "lm-head-lora": "lora", "lm-head-lora-scale": "lora-scale"}
 
 func str(s string) *string { return &s }
 
@@ -49,7 +50,7 @@ func TestHelpFixtureParsesIntoDocumentedGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 	options, aliases := parseHelp(string(help))
-	if !maps.Equal(aliases, capacityAlias) {
+	if !maps.Equal(aliases, expectedAliases) {
 		t.Fatalf("aliases %v", aliases)
 	}
 	byName, kindsSeen := map[string]option{}, map[string]bool{}

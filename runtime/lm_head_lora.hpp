@@ -10,9 +10,8 @@
 // linear_bf16w takes for A, and half of FP32's bytes for B. Nothing is merged into quantized weights, so
 // without an adapter (or at lora-scale = 0) the model is bit-identical to unmodified main.
 //
-// LmHeadLora is preserved unchanged for backwards compatibility with lm-head-lora / lm-head-lora-scale.
-// LoraAdapter generalizes the same PEFT contract to multi-layer linear projections across Qwen4Exp,
-// Qwen4Moe, and Mistral5.
+// LoraAdapter is the unified PEFT contract across lm_head and multi-layer linear projections on Qwen4Exp,
+// Qwen4Moe, and Mistral5. LmHeadLora is retained only for standalone synthetic kernel tests (test_logits_lora).
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"
@@ -64,6 +63,7 @@ enum class LoraTargetKind : uint8_t {
     MistralMoeDownProj,
     MistralMoeUpProj,
 };
+constexpr size_t kNumLoraTargetKinds = static_cast<size_t>(LoraTargetKind::MistralMoeUpProj) + 1;
 
 inline const char *lora_target_name(LoraTargetKind kind) {
     switch (kind) {
@@ -374,24 +374,6 @@ struct LoraAdapter {
         for (const LoraModule &m : modules)
             if (!lora_target_is_lm_head(m.target) && m.hf_layout) return true;
         return false;
-    }
-
-    LmHeadLora to_lm_head_lora() const {
-        const LoraModule *m = find_lm_head();
-        FAF_CHECK(m != nullptr, "LoRA '", source, "': does not contain an lm_head target");
-        LmHeadLora out;
-        out.rank = m->rank;
-        out.d = m->in_dim;
-        out.vocab = m->out_dim;
-        out.scale = scale;
-        out.a_bf16 = m->a_bf16;
-        out.b_bf16 = m->b_bf16;
-        out.source = source;
-        out.base_model = base_model;
-        out.fingerprint = fingerprint;
-        out.rounded = rounded;
-        out.max_rounding = max_rounding;
-        return out;
     }
 
     uint64_t host_bytes() const {

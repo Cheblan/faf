@@ -63,8 +63,7 @@ void test_per_file_duplicate_still_fails() {
     std::printf("  [PASS] test_per_file_duplicate_still_fails\n");
 }
 
-// lm-head-lora / lm-head-lora-scale: off and 1 unless set; a config file's adapter path is absolute like every
-// path there; the strength has a range.
+// lm-head-lora / lm-head-lora-scale are deprecated aliases for canonical lora / lora-scale with unified [0, 8] range.
 void test_lm_head_lora_options() {
     TempDir dir("lmlora");
     ServerSettings def(faf_server_options("/tmp/models"));
@@ -76,11 +75,33 @@ void test_lm_head_lora_options() {
     write_file_str(conf, "lm-head-lora = /models/fix-lora/peft\nlm-head-lora-scale = 0.8\n");
     ServerSettings s(faf_server_options("/tmp/models"));
     s.load({"--config", conf});
-    FAF_CHECK(s.text("lm-head-lora") == "/models/fix-lora/peft", "lm-head-lora read as '", s.text("lm-head-lora"), "'");
-    FAF_CHECK(s.number("lm-head-lora-scale") == 0.8, "lm-head-lora-scale read as ", s.number("lm-head-lora-scale"));
+    FAF_CHECK(s.text("lm-head-lora") == "/models/fix-lora/peft" && s.text("lora") == "/models/fix-lora/peft",
+              "lm-head-lora alias did not resolve to lora");
+    FAF_CHECK(s.number("lm-head-lora-scale") == 0.8 && s.number("lora-scale") == 0.8,
+              "lm-head-lora-scale alias did not resolve to lora-scale");
+    const std::string rendered = s.render();
+    FAF_CHECK(rendered.find("\nlora = /models/fix-lora/peft") != std::string::npos &&
+                  rendered.find("\nlm-head-lora = ") == std::string::npos &&
+                  rendered.find("\nlm-head-lora-scale = ") == std::string::npos,
+              "render() must emit only canonical lora / lora-scale");
+    const std::string help = s.usage("faf-server");
+    FAF_CHECK(help.find("(alias for --lora)") != std::string::npos &&
+                  help.find("(alias for --lora-scale)") != std::string::npos,
+              "usage() must document lm-head-lora / lm-head-lora-scale as aliases");
+
+    write_file_str(conf, "lm-head-lora = /models/fix-lora/peft\nlm-head-lora-scale = 0\n");
+    ServerSettings zero(faf_server_options("/tmp/models"));
+    zero.load({"--config", conf});
+    FAF_CHECK(zero.number("lora-scale") == 0.0, "lm-head-lora-scale = 0 must be accepted via unified [0, 8] contract");
+
     ServerSettings off(faf_server_options("/tmp/models"));
-    off.load({"--config", conf, "--lm-head-lora", "off"});
-    FAF_CHECK(off.text("lm-head-lora").empty(), "--lm-head-lora off must override the file");
+    off.load({"--config", conf, "--lora", "off"});
+    FAF_CHECK(off.text("lora").empty() && off.text("lm-head-lora").empty(), "--lora off must override lm-head-lora");
+
+    ServerSettings off_alias(faf_server_options("/tmp/models"));
+    write_file_str(conf, "lora = /models/fix-lora/peft\n");
+    off_alias.load({"--config", conf, "--lm-head-lora", "off"});
+    FAF_CHECK(off_alias.text("lora").empty(), "--lm-head-lora off must override lora");
 
     const auto refused = [&](const std::string &body) {
         write_file_str(conf, body);
@@ -94,8 +115,15 @@ void test_lm_head_lora_options() {
         return false;
     };
     FAF_CHECK(refused("lm-head-lora = fix-lora/peft\n"), "a relative adapter path in a config file must be refused");
-    FAF_CHECK(refused("lm-head-lora-scale = 0\n"), "lm-head-lora-scale = 0 must be refused (off is lm-head-lora = off)");
+    FAF_CHECK(refused("lm-head-lora-scale = -0.1\n"), "negative lm-head-lora-scale must be refused");
     FAF_CHECK(refused("lm-head-lora-scale = 100\n"), "lm-head-lora-scale = 100 must be refused");
+    FAF_CHECK(refused("lora = /a\nlm-head-lora = /b\n"), "setting both lora and lm-head-lora in config must fail");
+    bool cli_dup_threw = false;
+    try {
+        ServerSettings dup(faf_server_options("/tmp/models"));
+        dup.load({"--lora", "/a", "--lm-head-lora", "/b"});
+    } catch (const std::exception &) { cli_dup_threw = true; }
+    FAF_CHECK(cli_dup_threw, "setting both --lora and --lm-head-lora on CLI must fail");
     std::printf("  [PASS] test_lm_head_lora_options\n");
 }
 
