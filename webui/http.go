@@ -392,6 +392,16 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 			return 0, nil, fail(http.StatusBadRequest, "specify 'from', 'template', or 'blank: true'")
 		}
 		return http.StatusCreated, p, err
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/api/profiles/") && strings.HasSuffix(path, "/activate"):
+		raw := strings.TrimSuffix(strings.TrimPrefix(path, "/api/profiles/"), "/activate")
+		name, err := url.PathUnescape(raw)
+		if err != nil || name == "" {
+			return 0, nil, fail(http.StatusBadRequest, "bad profile name")
+		}
+		if _, err := a.path(name); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, done, a.activateOnly(name)
 	case strings.HasPrefix(path, "/api/profiles/"):
 		name, err := url.PathUnescape(strings.TrimPrefix(path, "/api/profiles/"))
 		if err != nil {

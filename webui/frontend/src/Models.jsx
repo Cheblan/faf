@@ -116,7 +116,7 @@ function IconAction({ label, icon: Icon, disabled, onClick }) {
   );
 }
 
-function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloads, onAction, onEdit, onDuplicate, onDelete }) {
+function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloads, onAction, onActivate, onEdit, onDuplicate, onDelete }) {
   const active = engine.profile === profile.name;
   const up = ['running', 'starting', 'stopping'].includes(engine.status) || (engine.status === 'failed' && engine.exit_code == null);
   const serving = active && up;
@@ -311,6 +311,17 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
         </Typography>
 
         <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0.5 }}>
+          {!up && !active && !broken && (
+            <Button
+              variant="text"
+              size="small"
+              disabled={blocked}
+              onClick={() => onActivate(profile.name)}
+              sx={{ mr: 0.25, whiteSpace: 'nowrap', color: 'md.onSurfaceVariant' }}
+            >
+              Set active
+            </Button>
+          )}
           <Box sx={{ mr: { xs: 'auto', md: 1 } }}>
             {state ? (
               <Box
@@ -753,6 +764,15 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
               offline={offline}
               pending={pending}
               onAction={onAction}
+              onActivate={async (name) => {
+                try {
+                  await api(`/api/profiles/${encodeURIComponent(name)}/activate`, { method: 'POST', body: {} });
+                  notify(`Active profile set to ${name}`);
+                  refresh();
+                } catch (e) {
+                  notify(e.message);
+                }
+              }}
               onEdit={onEdit}
               onDuplicate={setSource}
               onDelete={setDeleting}

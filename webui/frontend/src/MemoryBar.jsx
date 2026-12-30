@@ -415,7 +415,7 @@ function buildModel(memory, preview, idleSysBytes = 0) {
   };
 }
 
-export default function MemoryBar({ memory, preview = null, compact = false, onChangeMarginGiB = undefined }) {
+export default function MemoryBar({ memory, preview = null, compact = false, role = 'neutral', onChangeMarginGiB = undefined }) {
   const idleSysRef = useRef(0);
   const barRef = useRef(null);
   const [dragging, setDragging] = useState(false);
@@ -514,7 +514,7 @@ export default function MemoryBar({ memory, preview = null, compact = false, onC
       component="section"
       aria-label="Unified memory breakdown"
       sx={[
-        cardSurface('neutral'),
+        cardSurface(role),
         {
           px: compact ? { xs: 1.5, sm: 2 } : { xs: 2, sm: 2.5 },
           py: compact ? { xs: 1.25, sm: 1.5 } : { xs: 1.75, sm: 2 },
