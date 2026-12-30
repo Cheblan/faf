@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"faf/webui/internal/loras"
+	"faf/webui/internal/memusage"
 	"faf/webui/internal/metrics"
 	"faf/webui/internal/models"
 	"faf/webui/internal/profiles"
@@ -62,8 +63,10 @@ type tui struct {
 	tab         tabID
 	status      *supclient.StatusPayload
 	statusErr   string
-	snap        metrics.Snapshot
-	active      string
+	snap         metrics.Snapshot
+	mem          memusage.Reply
+	idleSysBytes uint64
+	active       string
 	autostart   bool
 	profList         []profiles.Summary
 	profErr          string
@@ -600,6 +603,48 @@ func (t *tui) refresh(ctx context.Context) {
 	if serr == nil {
 		logs, _ = sup.Logs(ctx, 300)
 	}
+	hostMem := memusage.ReadHostMemory()
+	running := st != nil && (st.Status == "running" || st.Status == "starting" || st.Running)
+	var engMem *memusage.EngineMemory
+	if running || snap.Reachable {
+		running = true
+		engMem = memusage.FetchEngine(ctx, t.url(), 1500*time.Millisecond)
+	}
+	snaps := memusage.LoadCache(t.profDir)
+	if engMem != nil && active != "" && engMem.WeightsBytes > 0 {
+		clean := memusage.CleanSnapshot(engMem)
+		if !memusage.StructEqual(snaps[active], &clean) {
+			snaps[active] = &clean
+			_ = memusage.SaveCache(t.profDir, snaps)
+		}
+	}
+	fileSizes := make(map[string]memusage.ProfileFileSizes, len(list))
+	for _, p := range list {
+		if p.Unreadable {
+			continue
+		}
+		var fs memusage.ProfileFileSizes
+		if data, err := os.ReadFile(filepath.Join(t.profDir, p.Name+".conf")); err == nil {
+			vals := profiles.ParseConf(string(data), nil)
+			w := resolveWeightsPath(vals["weights"], t.modelsDir)
+			fs.WeightsBytes = memusage.StatFileBytes(w)
+			fs.VisionBytes = memusage.ResolveVisionBytes(vals["vision"], w)
+			if ld := strings.TrimSpace(vals["lora"]); ld != "" && !strings.EqualFold(ld, "off") {
+				fs.LoraBytes = memusage.LoraBF16Bytes(filepath.Join(memusage.ExpandHome(ld), "adapter_model.safetensors"))
+			}
+			if ng := memusage.ExpandHome(vals["ngram"]); ng != "" {
+				fs.NgramBytes = memusage.StatFileBytes(ng)
+			}
+		}
+		if fs.WeightsBytes > 0 || fs.VisionBytes > 0 || fs.LoraBytes > 0 || fs.NgramBytes > 0 {
+			fileSizes[p.Name] = fs
+		}
+	}
+	margin := memusage.DefaultRAMMarginGiB * memusage.GiB
+	memRep := memusage.ComputeReply(hostMem, running, engMem, margin)
+	memRep.Snapshots = snaps
+	memRep.FileSizes = fileSizes
+
 	t.mu.Lock()
 	t.status = st
 	if serr != nil {
@@ -608,6 +653,10 @@ func (t *tui) refresh(ctx context.Context) {
 		t.statusErr = ""
 	}
 	t.snap = snap
+	t.mem = memRep
+	if !(memRep.EngineRunning && memRep.Engine == nil) && memRep.SystemOtherBytes > 0 {
+		t.idleSysBytes = memRep.SystemOtherBytes
+	}
 	t.profList = list
 	if perr != nil {
 		if errors.Is(perr, os.ErrPermission) {
@@ -1889,6 +1938,25 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 	var out []string
 	switch t.tab {
 	case tabSettings:
+		var memLines []string
+		if t.mem.Host.TotalBytes > 0 && t.settings.loaded && maxRows >= 12 {
+			eff := t.settings.effectiveMap()
+			fs := t.mem.FileSizes[t.settings.profileName]
+			prev := &memusage.PreviewInput{
+				ProfileName:      t.settings.profileName,
+				Arch:             t.settings.arch,
+				WeightsBytes:     fs.WeightsBytes,
+				NgramBytes:       fs.NgramBytes,
+				VisionBytes:      fs.VisionBytes,
+				LoraBytes:        fs.LoraBytes,
+				IsRunningProfile: t.mem.EngineRunning && t.mem.Engine != nil && t.settings.profileName != "" && t.settings.profileName == t.active,
+				Eff:              eff,
+			}
+			if m := memusage.BuildModel(t.mem, prev, t.idleSysBytes); m != nil {
+				memLines = memusage.RenderBarLines(m, cols, !t.noColor)
+			}
+		}
+		t.settings.memLines = memLines
 		return t.settings.renderSettingsLines(cols, maxRows, !t.noColor)
 	case tabLoras:
 		target := t.targetProfileNameLocked()
@@ -1948,6 +2016,12 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			}
 		} else {
 			out = append(out, "  "+t.color("90", "Engine HTTP offline ("+t.url()+")"))
+		}
+		if t.mem.Host.TotalBytes > 0 {
+			if m := memusage.BuildModel(t.mem, nil, t.idleSysBytes); m != nil {
+				out = append(out, "")
+				out = append(out, memusage.RenderBarLines(m, cols, !t.noColor)...)
+			}
 		}
 	case tabProfiles:
 		if t.profErr != "" {

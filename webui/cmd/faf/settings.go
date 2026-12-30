@@ -228,6 +228,7 @@ type settingsState struct {
 	editBuf     string
 	filtering   bool
 	filterBuf   string
+	memLines    []string
 	loadErr     string
 	loaded      bool
 }
@@ -819,6 +820,12 @@ func (s *settingsState) renderSettingsLines(cols, maxRows int, color bool) []str
 		header += "  " + settingsColor(color, "38;2;238;119;152", "/ "+strings.TrimSpace(s.filter))
 	}
 	out := []string{truncANSI(header, cols)}
+	if len(s.memLines) > 0 && maxRows >= 12 {
+		out = append(out, "")
+		for _, ln := range s.memLines {
+			out = append(out, truncANSI(ln, cols))
+		}
+	}
 
 	if !s.loaded && s.loadErr == "" {
 		if maxRows >= 3 {
