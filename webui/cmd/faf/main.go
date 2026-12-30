@@ -1053,8 +1053,13 @@ func cmdModelsRM(o globalOpts, args []string) int {
 		return 2
 	}
 	root := filepath.Clean(*modelsDir)
-	target := filepath.Clean(filepath.Join(root, dirName))
-	if target == root || !strings.HasPrefix(target, root+string(filepath.Separator)) {
+	absRoot, rerr := filepath.Abs(root)
+	if rerr != nil {
+		emitError(o, "faf models rm", rerr)
+		return 1
+	}
+	target := filepath.Clean(filepath.Join(absRoot, dirName))
+	if target == absRoot || !strings.HasPrefix(target, absRoot+string(filepath.Separator)) {
 		emitErrorMsg(o, "faf models rm", fmt.Sprintf("refusing to delete outside %s", root))
 		return 2
 	}

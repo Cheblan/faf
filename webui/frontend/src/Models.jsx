@@ -137,11 +137,12 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
     ? ({ running: engine.stale ? 'Restart to apply' : 'Running', starting: 'Starting', stopping: 'Stopping' }[engine.status] ?? 'Failed')
     : null;
 
+  const hasTotalCap = Number(profile.total_capacity) > 0;
   const slotLabel = profile.slots
     ? `${profile.slots} concurrent ${Number(profile.slots) === 1 ? 'chat' : 'chats'}${
         profile.capacity ? ` · ${humanTokens(profile.capacity)} context each` : ''
-      }${profile.total_capacity ? ` (${humanTokens(profile.total_capacity)} shared pool)` : ''}`
-    : profile.total_capacity
+      }${hasTotalCap ? ` (${humanTokens(profile.total_capacity)} shared pool)` : ''}`
+    : hasTotalCap
       ? `${humanTokens(profile.total_capacity)} shared pool`
       : null;
 

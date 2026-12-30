@@ -546,10 +546,10 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
           )}
 
           {dlErr && <Alert severity="error" onClose={() => setDlErr('')}>{dlErr}</Alert>}
+          {localErr && <Alert severity="error" onClose={() => setLocalErr('')}>{localErr}</Alert>}
 
           {tab === 0 && (
             <Box sx={{ display: 'grid', gap: 1.25 }}>
-              {localErr && <Alert severity="error">{localErr}</Alert>}
               {local?.managed_root && (
                 <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
                   Downloads folder: {local.managed_root}

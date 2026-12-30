@@ -510,7 +510,7 @@ func (t *tui) cancelLoraDownload() {
 	cancel := t.loras.dlCancel
 	t.loras.dlCancel = nil
 	t.loras.dlGen++
-	t.loras.dlBusy = false
+	// Keep dlBusy true until the download goroutine finishes exiting/swapping.
 	t.loras.dlActiveRepo = ""
 	t.mu.Unlock()
 	if cancel != nil {
@@ -758,6 +758,9 @@ func (t *tui) applyLoraPath(ctx context.Context, path string) {
 		val := path
 		if val == "" {
 			val = "off"
+		}
+		if val != "off" && strings.ContainsAny(val, "#\r\n") {
+			return "", errors.New("LoRA path cannot contain # or line breaks")
 		}
 		var updated string
 		if err := profiles.WithLock(profDir, func() error {
@@ -1028,7 +1031,7 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 		}
 	case "K":
 		t.mu.Lock()
-		active := t.loras.dlBusy
+		active := t.loras.dlCancel != nil
 		t.mu.Unlock()
 		if !active {
 			t.setNotice("no active LoRA download", false)

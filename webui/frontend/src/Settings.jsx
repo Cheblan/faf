@@ -363,6 +363,7 @@ function Option({
   warning,
   validationCtx,
   isAdvancedBadge,
+  originalUnset = false,
   resetKey,
   onChange,
   onBrowseLora,
@@ -393,7 +394,7 @@ function Option({
   }, [option.secret, isOffSentinel]);
 
   const showReset =
-    (!unset && !isDefault) ||
+    (!unset && (!isDefault || (changed && originalUnset))) ||
     (cleared && !option.secret && (!wide || Boolean(sliderDef)) && def != null && def !== '');
 
   const header = (
@@ -1183,6 +1184,7 @@ function SectionCard({ section, name, changes, docValues, paths, activeArch, lay
               warning={warn}
               validationCtx={validationCtx}
               isAdvancedBadge={showAdvancedBadge && section.isAdvanced}
+              originalUnset={docValues[option.name] == null}
               resetKey={resetKey}
               onChange={(nextVal) => onEdit(option, nextVal)}
               onBrowseLora={

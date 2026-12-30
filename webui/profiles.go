@@ -927,6 +927,19 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 	if !info.IsDir() {
 		return fail(http.StatusBadRequest, "model path is not a directory: %s", dir)
 	}
+	// Resolve symlinks on both root and dir to prevent intermediate-symlink traversal outside root.
+	realRoot, rerr := filepath.EvalSymlinks(root)
+	if rerr != nil {
+		realRoot = root
+	}
+	realDir, derr := filepath.EvalSymlinks(dir)
+	if derr != nil {
+		return derr
+	}
+	if realDir == realRoot || !strings.HasPrefix(realDir, realRoot+string(filepath.Separator)) {
+		return fail(http.StatusForbidden, "refusing to delete weights outside %s", root)
+	}
+	dir = realDir
 	a.downloads.mu.Lock()
 	dlRunning := a.downloads.job.State == "downloading" || a.downloads.cancel != nil
 	dlID := a.downloads.job.ID
@@ -971,6 +984,12 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 		ow := strings.TrimSpace(oeff["weights"])
 		if ow != "" && filepath.Clean(filepath.Dir(expandHomePath(ow))) == dir {
 			return fail(http.StatusConflict, "%s is using these weights; stop the engine first", other)
+		}
+		if ov := strings.TrimSpace(oeff["vision"]); ov != "" && ov != "off" && ov != "on" {
+			vp := filepath.Clean(expandHomePath(ov))
+			if vp == dir || strings.HasPrefix(vp, dir+string(filepath.Separator)) {
+				return fail(http.StatusConflict, "%s is using this vision model; stop the engine first", other)
+			}
 		}
 	}
 	return os.RemoveAll(dir)

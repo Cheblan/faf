@@ -240,9 +240,17 @@ func ParseHFURL(raw string) (repo, ref, file string, err error) {
 	if u.Scheme != "https" || (host != "huggingface.co" && host != "hf.co") {
 		return "", "", "", invalidRef("only https://huggingface.co or https://hf.co URLs are allowed")
 	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) < 2 {
+	rawParts := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
+	if len(rawParts) < 2 {
 		return "", "", "", invalidRef("expected https://huggingface.co/<owner>/<repo>")
+	}
+	parts := make([]string, len(rawParts))
+	for i, rp := range rawParts {
+		dec, derr := url.PathUnescape(rp)
+		if derr != nil {
+			return "", "", "", invalidRef("invalid URL encoding in Hugging Face path")
+		}
+		parts[i] = dec
 	}
 	repo = parts[0] + "/" + parts[1]
 	if !ValidHFRepo(repo) {

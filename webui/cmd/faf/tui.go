@@ -1054,8 +1054,15 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 			t.mu.Unlock()
 			t.runAsync(ctx, "deleting "+filepath.Base(target), func() (string, error) {
 				root := filepath.Clean(t.modelsDir)
-				cleanTarget := filepath.Clean(target)
-				if cleanTarget == root || !strings.HasPrefix(cleanTarget, root+string(filepath.Separator)) {
+				absRoot, rerr := filepath.Abs(root)
+				if rerr != nil {
+					return "", rerr
+				}
+				cleanTarget, terr := filepath.Abs(target)
+				if terr != nil {
+					return "", terr
+				}
+				if cleanTarget == absRoot || !strings.HasPrefix(cleanTarget, absRoot+string(filepath.Separator)) {
 					return "", fmt.Errorf("refusing to delete path outside %s", root)
 				}
 				t.mu.Lock()

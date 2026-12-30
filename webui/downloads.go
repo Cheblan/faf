@@ -624,18 +624,18 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		default:
 			d.job.State, d.job.Error = "failed", err.Error()
 			if errors.Is(err, errExistingChecksum) || errors.Is(err, errIncompatibleFaf) {
-				d.models[catalogIdx].Files = m.Files
-				d.models[catalogIdx].Size = m.Size
-				if m.Format != "" {
-					d.models[catalogIdx].Format = m.Format
-					d.job.Format = m.Format
-				}
-				if m.Custom {
-					d.models[catalogIdx].pinnedRef = m.pinnedRef
-				}
-				d.models[catalogIdx].Revision = m.Revision
 				p := filepath.Join(a.defaultScanDirs()[0], m.Dir, d.job.File)
 				if fi, serr := os.Lstat(p); serr == nil {
+					d.models[catalogIdx].Files = m.Files
+					d.models[catalogIdx].Size = m.Size
+					if m.Format != "" {
+						d.models[catalogIdx].Format = m.Format
+						d.job.Format = m.Format
+					}
+					if m.Custom {
+						d.models[catalogIdx].pinnedRef = m.pinnedRef
+					}
+					d.models[catalogIdx].Revision = m.Revision
 					d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile, d.models[catalogIdx].badInfo = err.Error(), d.job.File, fi
 				} else {
 					d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile, d.models[catalogIdx].badInfo = "", "", nil
