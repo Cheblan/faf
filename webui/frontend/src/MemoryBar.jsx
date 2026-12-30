@@ -381,7 +381,7 @@ function buildModel(memory, preview, idleSysBytes = 0) {
   const free = Math.max(0, total - usedRaw);
   const scaleDenom = overSubscribed ? usedRaw : total;
   if (isLoading) {
-    deltaNotes.unshift(`Loaded ${fmtBytes(hostUsedNow)} of ~${fmtBytes(usedRaw)} so far`);
+    deltaNotes.unshift(`In RAM: ${fmtBytes(hostUsedNow)} of ~${fmtBytes(usedRaw)} (incl. system)`);
   }
 
   const rawSegments = [
@@ -564,7 +564,7 @@ export default function MemoryBar({ memory, preview = null, role = 'hero', onCha
           {mode === 'estimated' && (
             <Chip
               size="small"
-              label="Estimated"
+              label="Estimated usage"
               sx={{
                 height: 20,
                 fontSize: '0.6875rem',
@@ -730,7 +730,7 @@ export default function MemoryBar({ memory, preview = null, role = 'hero', onCha
                 zIndex: 4,
               })}
             >
-              {fmtBytes(loadingProgressBytes)} loaded
+              {fmtBytes(loadingProgressBytes)} in RAM
             </Box>
             <Box
               aria-hidden
