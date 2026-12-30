@@ -87,6 +87,35 @@ void ltx2_rope_split(const void *q, const float *cos, const float *sin, void *ou
 void ltx2_up_shuffle(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t Cp, int64_t st, int64_t sh,
                      int64_t sw, Act act, hipStream_t stream);
 
+// ---- LTX-2.5 VAE encoder kernels (runtime/ltx2_vae's encode; the decoder's mirror image) ----
+
+// Patchify p x p (p_t = 1): a channels-last fp32 image -> channels-last BF16 patches.
+// x [H, W, 3] fp32 ([-1,1]); out [H/p, W/p, 3*p*p] BF16:
+// out[(hh*(W/p) + ww)*(3*p*p) + c*p*p + pw*p + ph] = x[((hh*p+ph)*W + (ww*p+pw))*3 + c].
+// The channel order (c, pw, ph) matches diffusers LTX2VideoEncoder3d's
+// reshape(b,c,f',p_t,h',p,w',p).permute(0,1,3,7,5,2,4,6).flatten(1,4).
+void ltx2_patchify(const float *x, void *out, int64_t H, int64_t W, int64_t p, hipStream_t stream);
+
+// Space-to-depth: ltx2_up_shuffle's channel mapping inverted, without its temporal crop (the
+// caller prepends st-1 frames first). x [T, H, W, C] -> out [T/st, H/sh, W/sw, C*st*sh*sw]:
+// out[t2, h2, w2, c*S + it*sh*sw + ih*sw + iw] = x[t2*st+it, h2*sh+ih, w2*sw+iw, c], S = st*sh*sw.
+void ltx2_space_to_depth(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, int64_t st,
+                         int64_t sh, int64_t sw, Act act, hipStream_t stream);
+
+// Group mean: x [rows, G*gs] -> out [rows, G]; out[r, g] = the mean of x[r, g*gs .. g*gs+gs-1]
+// (LTX2VideoDownsampler3d's residual: unflatten(1, (-1, group_size)).mean(dim=2)).
+void ltx2_group_mean(const void *x, void *out, int64_t rows, int64_t G, int64_t gs, Act act, hipStream_t stream);
+
+// Temporal prepend: x [T, H, W, C] -> out [T+st-1, H, W, C]; out[t] = x[t < st-1 ? t : t-(st-1)]
+// (LTX2VideoDownsampler3d's cat([x[:, :, :st-1], x], dim=2)).
+void ltx2_temporal_prepend(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, int64_t st,
+                           Act act, hipStream_t stream);
+
+// Per-channel affine normalize + fp32 store (the encoder's final normalize + frame-0 pack):
+// x [rows, C] BF16 -> out [rows, C] fp32; out[i] = (bf16(x[i]) - mean[i%C]) / std[i%C].
+void ltx2_norm_pack(const void *x, const float *mean, const float *std, float *out, int64_t rows, int64_t C,
+                    hipStream_t stream);
+
 // ---- LTX-2.5 text-connector kernels (runtime/ltx2_conn) ----
 
 // per_token_rms_norm over the packed TE hidden states. pe is the 4D [seq, C, L] tensor flattened

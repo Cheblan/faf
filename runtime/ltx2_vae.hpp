@@ -44,6 +44,16 @@ public:
     // channels-LAST on the device, T = (Tp-1)*8 + 1, H = Hp*32, W = Wp*32.
     void decode(const void *latents_cl, int64_t Tp, int64_t Hp, int64_t Wp, void *video_cl, hipStream_t stream);
 
+    // The encoder's mirror image (diffusers LTX2VideoEncoder3d, encoder_causal=true): a single
+    // [-1,1] image -> the packed NORMALIZED frame-0 latent the I2V path pins (serve/video_backend_ltx's
+    // STRIX_LTX2_I2V_FRAME0). image_f32_cl: host fp32 [H, W, 3] channels-LAST, [-1,1]; H, W multiples
+    // of 32. latents_mean/std: the 128-channel denorm stats (ltx2_vae_norm.bin: mean[128] then
+    // std[128], fp32). Returns [Hp*Wp, 128] fp32 (host), row = h*Wp + w, Hp = H/32, Wp = W/32.
+    // T = 1 only: at T = 1 the encoder's causal convs (left-pad frame-0 replication) reduce to
+    // conv3d_k3's both-side edge replication, so the decoder's conv primitive is exact here.
+    std::vector<float> encode(const float *image_f32_cl, int64_t H, int64_t W, const float *latents_mean,
+                              const float *latents_std, hipStream_t stream);
+
     // Scratch bytes the last decode needed (for tooling / sizing checks).
     size_t last_scratch_bytes() const { return last_scratch_; }
 
@@ -84,6 +94,14 @@ private:
     void upsampler(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t Cin, int64_t Cp, int64_t st,
                    int64_t sh, int64_t sw, const std::string &pre, void *conv_out, void *xpad, void *col,
                    hipStream_t stream);
+
+    // Downsampler (LTX2VideoDownsampler3d): temporal prepend -> residual (space_to_depth + group
+    // mean) + conv -> space_to_depth -> add. x [T, H, W, Cin] -> out [T/st, H/sh, W/sw, Cout];
+    // group_size = Cin*st*sh*sw/Cout. pre names the .faf prefix ("down_blocks.0.downsamplers.0").
+    // x2/conv_out/s2d/res are reusable scratch (sized by encode()).
+    void downsampler(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t Cin, int64_t Cout,
+                     int64_t st, int64_t sh, int64_t sw, const std::string &pre, void *x2, void *conv_out,
+                     void *s2d, void *res, void *xpad, void *col, hipStream_t stream);
 };
 
 }  // namespace strix

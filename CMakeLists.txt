@@ -456,6 +456,9 @@ strix_add_exe(parity_ltx2_conn strix_serve strix_model)
 # -> packed per-layer hidden states [L,188160] vs the golden TE dump (l2_rel + cos; house gate).
 strix_add_exe(parity_ltx2_txt strix_model)
 strix_add_exe(parity_ltx2_vae strix_serve strix_model)
+# LTX-2.5 VAE ENCODE parity: lotus7.jpg -> runtime/ltx2_vae's Ltx2Vae::encode -> packed normalized
+# frame-0 latent [Hp*Wp, 128] vs the diffusers-CPU dump (l2_rel + cos; house gate).
+strix_add_exe(parity_ltx2_enc strix_serve strix_model)
 strix_add_exe(parity_ltx2_avae strix_serve strix_model)
 # LTX-2.5 vocoder parity: golden mel_out.bin -> runtime/ltx2_voc's LTX2VocoderWithBWE forward -> wav vs
 # golden wav_out.bin (l2_rel + cos; house gate l2_rel < 1e-2, cos > 0.999).

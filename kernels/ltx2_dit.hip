@@ -319,6 +319,88 @@ __global__ void __launch_bounds__(kThreads) k_up_shuffle(const uint16_t *x, uint
     }
 }
 
+// ---- LTX-2.5 VAE encoder kernels (runtime/ltx2_vae's encode) ----
+
+// Patchify p x p (p_t = 1): channels-last fp32 image [H, W, 3] -> channels-last BF16 patches
+// [H/p, W/p, 3*p*p]. Channel order (c, pw, ph) = diffusers' permute(0,1,3,7,5,2,4,6).flatten(1,4):
+// out[(hh*Wp + ww)*(3*p*p) + c*p*p + pw*p + ph] = x[((hh*p+ph)*W + (ww*p+pw))*3 + c].
+__global__ void __launch_bounds__(kThreads) k_patchify(const float *x, uint16_t *out, int64_t H, int64_t W,
+                                                       int64_t p) {
+    const int64_t Hp = H / p, Wp = W / p, C = 3, p2 = p * p;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < Hp * Wp * C * p2;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t ch = i % (C * p2);
+        const int64_t ww = (i / (C * p2)) % Wp;
+        const int64_t hh = i / (C * p2 * Wp);
+        const int64_t c = ch / p2;
+        const int64_t rem = ch % p2;
+        const int64_t pw = rem / p;
+        const int64_t ph = rem % p;
+        out[i] = f32_to_bf16_bits(x[((hh * p + ph) * W + (ww * p + pw)) * C + c]);
+    }
+}
+
+// Space-to-depth (k_up_shuffle's channel mapping inverted, no temporal crop): x [T, H, W, C] ->
+// out [T/st, H/sh, W/sw, C*S]; out[t2, h2, w2, c*S + it*sh*sw + ih*sw + iw] =
+// x[t2*st+it, h2*sh+ih, w2*sw+iw, c]. Pure data movement (BF16 copy, no arithmetic).
+__global__ void __launch_bounds__(kThreads) k_space_to_depth(const uint16_t *x, uint16_t *out, int64_t T, int64_t H,
+                                                             int64_t W, int64_t C, int64_t st, int64_t sh,
+                                                             int64_t sw) {
+    const int64_t S = st * sh * sw;
+    const int64_t T2 = T / st, H2 = H / sh, W2 = W / sw;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < T2 * H2 * W2 * C * S;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t oc = i % (C * S);
+        const int64_t w2 = (i / (C * S)) % W2;
+        const int64_t h2 = (i / (C * S * W2)) % H2;
+        const int64_t t2 = i / (C * S * W2 * H2);
+        const int64_t c = oc / S;
+        const int64_t rem = oc % S;
+        const int64_t it = rem / (sh * sw);
+        const int64_t rem2 = rem % (sh * sw);
+        const int64_t ih = rem2 / sw;
+        const int64_t iw = rem2 % sw;
+        out[i] = x[(((t2 * st + it) * H + (h2 * sh + ih)) * W + (w2 * sw + iw)) * C + c];
+    }
+}
+
+// Group mean: x [rows, G*gs] -> out [rows, G]; out[r, g] = the mean of gs consecutive channels.
+// FP32 accumulation, one rounding at the store.
+__global__ void __launch_bounds__(kThreads) k_group_mean(const uint16_t *x, uint16_t *out, int64_t rows, int64_t G,
+                                                         int64_t gs) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < rows * G;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = i / G, g = i % G;
+        const uint16_t *xp = x + (r * G + g) * gs;
+        float s = 0.0f;
+        for (int64_t j = 0; j < gs; ++j) s += bf16_bits_to_f32(xp[j]);
+        out[i] = f32_to_bf16_bits(s / (float)gs);
+    }
+}
+
+// Temporal prepend: x [T, H, W, C] -> out [T+st-1, H, W, C]; out[t] = x[t < st-1 ? t : t-(st-1)].
+// Pure data movement (frame copies).
+__global__ void __launch_bounds__(kThreads) k_temporal_prepend(const uint16_t *x, uint16_t *out, int64_t total,
+                                                               int64_t frame, int64_t st) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t t = i / frame;
+        const int64_t src = t < st - 1 ? t : t - (st - 1);
+        out[i] = x[src * frame + (i % frame)];
+    }
+}
+
+// Per-channel affine normalize + fp32 store: x [rows, C] BF16 -> out [rows, C] fp32;
+// out[i] = (bf16(x[i]) - mean[i%C]) / std[i%C].
+__global__ void __launch_bounds__(kThreads) k_norm_pack(const uint16_t *x, const float *mean, const float *std,
+                                                        float *out, int64_t n, int64_t C) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t c = i % C;
+        out[i] = (bf16_bits_to_f32(x[i]) - mean[c]) / std[c];
+    }
+}
+
 // per_token_rms_norm over the packed TE hidden states (pe [seq, C*L], L innermost). One thread per
 // (s, l); the C reduction is strided (stride L). Masked rows (mask[s] == 0) write zeros. FP32 math,
 // one rounding at the store; 1/sqrtf (correctly rounded) to match the rmsnorm_zc convention.
@@ -566,6 +648,59 @@ void ltx2_up_shuffle(const void *x, void *out, int64_t T, int64_t H, int64_t W, 
     const int64_t blocks = grid_for(n);
     k_up_shuffle<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, (uint16_t *)out, T, H, W, Cp, st, sh, sw);
     STRIX_HIP_CHECK_LAUNCH("ltx2_up_shuffle", act_name(act), " T=", T, " H=", H, " W=", W);
+}
+
+void ltx2_patchify(const float *x, void *out, int64_t H, int64_t W, int64_t p, hipStream_t stream) {
+    STRIX_CHECK(x != nullptr && out != nullptr, "ltx2_patchify: null pointer");
+    STRIX_CHECK(H >= p && W >= p && H % p == 0 && W % p == 0, "ltx2_patchify: H=", H, " W=", W, " p=", p);
+    const int64_t n = (H / p) * (W / p) * 3 * p * p;
+    const int64_t blocks = grid_for(n);
+    k_patchify<<<blocks, kThreads, 0, stream>>>(x, (uint16_t *)out, H, W, p);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_patchify", " n=", n);
+}
+
+void ltx2_space_to_depth(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, int64_t st,
+                         int64_t sh, int64_t sw, Act act, hipStream_t stream) {
+    STRIX_CHECK(x != nullptr && out != nullptr, "ltx2_space_to_depth: null pointer");
+    STRIX_CHECK(T >= st && H >= sh && W >= sw && T % st == 0 && H % sh == 0 && W % sw == 0 && C >= 1,
+                "ltx2_space_to_depth: T=", T, " H=", H, " W=", W, " C=", C, " st=", st, " sh=", sh, " sw=", sw);
+    STRIX_CHECK(act == Act::BF16, "ltx2_space_to_depth: activation dtype must be BF16, got ", (int)act);
+    const int64_t n = (T / st) * (H / sh) * (W / sw) * C * st * sh * sw;
+    const int64_t blocks = grid_for(n);
+    k_space_to_depth<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, (uint16_t *)out, T, H, W, C, st, sh, sw);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_space_to_depth", act_name(act), " T=", T, " H=", H, " W=", W);
+}
+
+void ltx2_group_mean(const void *x, void *out, int64_t rows, int64_t G, int64_t gs, Act act, hipStream_t stream) {
+    STRIX_CHECK(x != nullptr && out != nullptr, "ltx2_group_mean: null pointer");
+    STRIX_CHECK(rows >= 1 && G >= 1 && gs >= 1, "ltx2_group_mean: rows=", rows, " G=", G, " gs=", gs);
+    STRIX_CHECK(act == Act::BF16, "ltx2_group_mean: activation dtype must be BF16, got ", (int)act);
+    const int64_t blocks = grid_for(rows * G);
+    k_group_mean<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, (uint16_t *)out, rows, G, gs);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_group_mean", act_name(act), " rows=", rows, " G=", G, " gs=", gs);
+}
+
+void ltx2_temporal_prepend(const void *x, void *out, int64_t T, int64_t H, int64_t W, int64_t C, int64_t st,
+                           Act act, hipStream_t stream) {
+    STRIX_CHECK(x != nullptr && out != nullptr, "ltx2_temporal_prepend: null pointer");
+    STRIX_CHECK(T >= 1 && H >= 1 && W >= 1 && C >= 1 && st >= 1, "ltx2_temporal_prepend: T=", T, " H=", H, " W=", W,
+                " C=", C, " st=", st);
+    STRIX_CHECK(act == Act::BF16, "ltx2_temporal_prepend: activation dtype must be BF16, got ", (int)act);
+    const int64_t frame = H * W * C;
+    const int64_t total = (T + st - 1) * frame;
+    const int64_t blocks = grid_for(total);
+    k_temporal_prepend<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, (uint16_t *)out, total, frame, st);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_temporal_prepend", act_name(act), " T=", T, " st=", st);
+}
+
+void ltx2_norm_pack(const void *x, const float *mean, const float *std, float *out, int64_t rows, int64_t C,
+                    hipStream_t stream) {
+    STRIX_CHECK(x != nullptr && mean != nullptr && std != nullptr && out != nullptr, "ltx2_norm_pack: null pointer");
+    STRIX_CHECK(rows >= 1 && C >= 1, "ltx2_norm_pack: rows=", rows, " C=", C);
+    const int64_t n = rows * C;
+    const int64_t blocks = grid_for(n);
+    k_norm_pack<<<blocks, kThreads, 0, stream>>>((const uint16_t *)x, mean, std, out, n, C);
+    STRIX_HIP_CHECK_LAUNCH("ltx2_norm_pack", " rows=", rows, " C=", C);
 }
 
 void ltx2_per_token_rmsnorm(const void *pe, const float *mask, void *out, int64_t seq, int64_t C, int64_t L,
