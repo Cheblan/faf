@@ -1617,14 +1617,20 @@ function Editor({
             const marginOption = flatOptions.find((o) => o.name === 'prompt-cache-ram-margin-gib');
             return (
               <Box
-                sx={{
+                sx={(theme) => ({
                   position: 'sticky',
-                  top: { xs: 'max(6px, env(safe-area-inset-top))', sm: 10 },
-                  zIndex: 3,
-                  borderRadius: '16px',
-                  bgcolor: 'md.surface',
-                  boxShadow: (theme) => `0 8px 20px -10px color-mix(in srgb, ${theme.vars.palette.common.black} 45%, transparent)`,
-                }}
+                  top: 0,
+                  zIndex: 5,
+                  mx: { xs: -1, sm: -1.5 },
+                  px: { xs: 1, sm: 1.5 },
+                  pt: { xs: 1, sm: 1.25 },
+                  pb: 1.5,
+                  mb: -1,
+                  background: `linear-gradient(180deg, ${theme.vars.palette.md.surface} 0%, ${theme.vars.palette.md.surface} 78%, transparent 100%)`,
+                  '& > section': {
+                    boxShadow: '0 10px 28px -8px rgb(0 0 0 / 0.55), 0 2px 8px rgb(0 0 0 / 0.3)',
+                  },
+                })}
               >
                 <MemoryBar
                   compact
