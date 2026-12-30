@@ -1584,7 +1584,10 @@ function Editor({
             flexDirection: 'column',
             gap: 2,
             minWidth: 0,
-            '& :is(input, button, [role="combobox"])': { scrollMarginBottom: failure ? 'calc(20dvh + 12rem)' : '6.5rem' },
+            '& :is(input, button, [role="combobox"])': {
+              scrollMarginTop: '9.5rem',
+              scrollMarginBottom: failure ? 'calc(20dvh + 12rem)' : '6.5rem',
+            },
           }}
         >
           {needle && !quickSections.length && !advancedSections.length && !matchedDeprecated.length && (
@@ -1610,24 +1613,35 @@ function Editor({
             </Alert>
           )}
 
-          {!needle && memory && !offline && (() => {
+          {memory && !offline && (() => {
             const marginOption = flatOptions.find((o) => o.name === 'prompt-cache-ram-margin-gib');
             return (
-              <MemoryBar
-                compact
-                memory={memory}
-                preview={{
-                  eff,
-                  profile,
-                  arch: activeArch,
-                  isRunningProfile,
+              <Box
+                sx={{
+                  position: 'sticky',
+                  top: { xs: 'max(6px, env(safe-area-inset-top))', sm: 10 },
+                  zIndex: 3,
+                  borderRadius: '16px',
+                  bgcolor: 'md.surface',
+                  boxShadow: (theme) => `0 8px 20px -10px color-mix(in srgb, ${theme.vars.palette.common.black} 45%, transparent)`,
                 }}
-                onChangeMarginGiB={
-                  !schemaError && !offline && marginOption
-                    ? (gib) => edit(marginOption, String(gib))
-                    : undefined
-                }
-              />
+              >
+                <MemoryBar
+                  compact
+                  memory={memory}
+                  preview={{
+                    eff,
+                    profile,
+                    arch: activeArch,
+                    isRunningProfile,
+                  }}
+                  onChangeMarginGiB={
+                    !schemaError && !offline && marginOption
+                      ? (gib) => edit(marginOption, String(gib))
+                      : undefined
+                  }
+                />
+              </Box>
             );
           })()}
 
