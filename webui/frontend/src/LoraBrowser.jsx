@@ -151,6 +151,14 @@ function InspectDetails({ info }) {
   );
 }
 
+function inferLoraArch(entry) {
+  const hint = `${entry?.base_model || ''} ${entry?.name || ''} ${entry?.path || ''}`.toLowerCase();
+  if (hint.includes('mistral5') || hint.includes('nemochonk')) return 'mistral5';
+  if (hint.includes('qwen3.8') || hint.includes('qwen38') || hint.includes('flash-next') || hint.includes('qwen4exp')) return 'qwen4exp';
+  if (hint.includes('qwen4') || hint.includes('qwen4moe') || hint.includes('35b-a3b')) return 'qwen4moe';
+  return '';
+}
+
 function sameRepo(a, b) {
   return String(a || '').toLowerCase() === String(b || '').toLowerCase();
 }
@@ -572,34 +580,47 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                   <Button variant="tonal" size="small" onClick={() => setTab(1)}>Browse Hugging Face</Button>
                 </Box>
               )}
-              {local?.items?.map((entry) => {
-                const selected = currentValue === entry.path;
-                return (
-                  <Box
-                    key={entry.path}
-                    sx={[
-                      cardSurface('neutral'),
-                      {
-                        p: 1.5,
-                        borderRadius: '14px',
-                        border: selected ? 2 : 1,
-                        borderColor: selected ? 'md.primary' : 'md.outlineVariant',
-                        display: 'grid',
-                        gap: 0.75,
-                      },
-                    ]}
-                  >
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-                      <Typography variant="subtitle2" sx={{ flex: 1, minWidth: 160, fontFamily: mono, overflowWrap: 'anywhere' }}>
-                        {entry.name}
-                      </Typography>
-                      <Button
-                        size="small"
-                        variant={selected ? 'outlined' : 'contained'}
-                        onClick={() => pickPath(entry.path)}
-                      >
-                        {selected ? 'Selected' : 'Use'}
-                      </Button>
+              {(() => {
+                const targetArch = String(local?.resolved_arch || arch || '').trim().toLowerCase();
+                const items = [...(local?.items || [])].sort((a, b) => {
+                  const aArch = inferLoraArch(a);
+                  const bArch = inferLoraArch(b);
+                  const aMis = targetArch && aArch && aArch !== targetArch ? 1 : 0;
+                  const bMis = targetArch && bArch && bArch !== targetArch ? 1 : 0;
+                  return aMis - bMis;
+                });
+                return items.map((entry) => {
+                  const selected = currentValue === entry.path;
+                  const entryArch = inferLoraArch(entry);
+                  const archMismatch = Boolean(targetArch && entryArch && entryArch !== targetArch);
+                  return (
+                    <Box
+                      key={entry.path}
+                      sx={[
+                        cardSurface('neutral'),
+                        {
+                          p: 1.5,
+                          borderRadius: '14px',
+                          border: selected ? 2 : 1,
+                          borderColor: selected ? 'md.primary' : 'md.outlineVariant',
+                          opacity: archMismatch && !selected ? 0.72 : 1,
+                          display: 'grid',
+                          gap: 0.75,
+                        },
+                      ]}
+                    >
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                        <Typography variant="subtitle2" sx={{ flex: 1, minWidth: 160, fontFamily: mono, overflowWrap: 'anywhere' }}>
+                          {entry.name}
+                        </Typography>
+                        <Button
+                          size="small"
+                          variant={selected || archMismatch ? 'outlined' : 'contained'}
+                          color={archMismatch && !selected ? 'warning' : 'primary'}
+                          onClick={() => pickPath(entry.path)}
+                        >
+                          {selected ? 'Selected' : archMismatch ? 'Use anyway' : 'Use'}
+                        </Button>
                       {entry.deletable && (
                         <Tooltip title={entry.in_use?.length ? `Referenced by ${entry.in_use.join(', ')}` : 'Delete downloaded LoRA'}>
                           <span>
@@ -618,9 +639,15 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                     <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, alignItems: 'center' }}>
                       <Chip
                         size="small"
-                        color={entry.compatible ? 'success' : 'error'}
+                        color={!entry.compatible ? 'error' : archMismatch ? 'warning' : 'success'}
                         variant="outlined"
-                        label={entry.compatible ? 'Compatible' : 'Incompatible'}
+                        label={
+                          !entry.compatible
+                            ? 'Incompatible'
+                            : archMismatch
+                              ? `For ${entryArch} (not ${targetArch})`
+                              : 'Compatible'
+                        }
                       />
                       {entry.rank > 0 && <Chip size="small" variant="outlined" label={`r=${entry.rank}`} />}
                       {entry.alpha > 0 && <Chip size="small" variant="outlined" label={`alpha=${entry.alpha}`} />}
@@ -640,9 +667,10 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                         {entry.reasons.join(' · ')}
                       </Typography>
                     )}
-                  </Box>
-                );
-              })}
+                    </Box>
+                  );
+                });
+              })()}
             </Box>
           )}
 

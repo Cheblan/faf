@@ -935,10 +935,14 @@ func (s *loraTabState) renderLoraDetail(cols int, color bool, activeNorm string,
 		e := s.local[s.localSel]
 		insp, hasInsp, _, _ := s.lookupInspection(e.Repo, e.Subfolder)
 		var parts []string
-		if e.Compatible {
-			parts = append(parts, ansiColor(color, "38;2;168;220;180", "COMPAT"))
-		} else {
+		entryArch := loras.InferArch("", e.Name, e.Path, e.BaseModel)
+		archMismatch := s.defaultsArch != "" && entryArch != "" && entryArch != s.defaultsArch
+		if !e.Compatible {
 			parts = append(parts, ansiColor(color, "38;2;245;130;140", "INCOMPAT"))
+		} else if archMismatch {
+			parts = append(parts, ansiColor(color, "38;2;240;198;116", "FOR "+entryArch))
+		} else {
+			parts = append(parts, ansiColor(color, "38;2;168;220;180", "COMPAT"))
 		}
 		if e.Rank > 0 {
 			parts = append(parts, fmt.Sprintf("r=%d", e.Rank))

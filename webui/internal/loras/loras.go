@@ -2118,8 +2118,18 @@ func buildLocalEntry(dir, cleanManaged string, inUseFn func(dir string) []string
 	if inUseFn != nil {
 		inUse = inUseFn(clean)
 	}
+	displayName := filepath.Base(clean)
+	if !managed {
+		switch strings.ToLower(displayName) {
+		case "peft", "lora", "loras", "adapter", "adapters", "weights", "checkpoint", "checkpoints":
+			parent := filepath.Base(filepath.Dir(clean))
+			if parent != "" && parent != "." && parent != string(filepath.Separator) {
+				displayName = parent + "/" + displayName
+			}
+		}
+	}
 	entry := LocalEntry{
-		Name:      filepath.Base(clean),
+		Name:      displayName,
 		Dir:       filepath.Base(clean),
 		Path:      clean,
 		SizeBytes: dirTotalBytes(clean),
@@ -2134,7 +2144,11 @@ func buildLocalEntry(dir, cleanManaged string, inUseFn func(dir string) []string
 			entry.Revision = m.Revision
 			entry.Subfolder = m.Subfolder
 			if m.Repo != "" {
-				entry.Name = m.Repo
+				if m.Subfolder != "" {
+					entry.Name = m.Repo + " / " + m.Subfolder
+				} else {
+					entry.Name = m.Repo
+				}
 			}
 		}
 	}
