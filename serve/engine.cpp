@@ -372,16 +372,28 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
         // prefix alone (a system prompt and tool list every conversation of a client has) doesn't pick a slot: it
         // would evict another live conversation while a slot sits empty.
         // A prompt that continues a busy slot's running request (its whole prompt a prefix: the client's next turn,
-        // sent as soon as the reply streamed while the slot still saves its cache) waits for that slot - on another
-        // slot it would re-prefill from the prompt cache at best. Unrelated requests behind it are NOT blocked.
+        // A continuation whose prompt extends the busy slot's prompt (or matches through turn_pos when a client
+        // drops/re-renders a trailing [THINK][/THINK] or <think> marker while the slot still saves its cache)
+        // waits for that slot - on another slot it would re-prefill from an older checkpoint or cold.
+        // Unrelated requests behind it are NOT blocked.
         // A rewrite of an old message: re-attach to the busy slot still holding/exporting its user_pos snapshot.
         if (slots_.size() > 1) {
             const Slot *mine = nullptr;
             bool mine_user = false;
             for (const auto &sl : slots_) {
                 const auto rk = sl->running_key;
-                if (sl->busy && !rk.empty() && rk.size() < key.size() && std::equal(rk.begin(), rk.end(), key.begin()))
+                if (!sl->busy || rk.empty()) continue;
+                if (rk.size() < key.size() && std::equal(rk.begin(), rk.end(), key.begin())) {
                     mine = sl.get();
+                    break;
+                }
+                if (sl->exporting && sl->turn_pos > 0) {
+                    const int64_t c = common_token_prefix(rk, key);
+                    if (c >= sl->turn_pos && c < (int64_t)rk.size()) {
+                        mine = sl.get();
+                        break;
+                    }
+                }
             }
             if (mine == nullptr)
                 for (const auto &sl : slots_) {
@@ -398,7 +410,8 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
                         .num("for_slot", (long long)mine->index)
                         .num("behind", (long long)mine->running_id)
                         .word("why", mine_user ? "rewrite-user" : "continues")
-                        .num("at", mine_user ? mine->user_pos : (long long)mine->running_key.size())
+                        .num("at", mine_user ? mine->user_pos
+                                             : (mine->turn_pos > 0 ? mine->turn_pos : (long long)mine->running_key.size()))
                         .emit();
                 }
                 ++qi;
@@ -803,8 +816,9 @@ bool Engine::ensure_kv_pages_for(Slot &sl, int64_t target_tokens, bool replace_s
 }
 
 int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64_t lcp, int &src, bool allow_shared,
-                             bool look_only) {
+                             bool look_only, const char **mode_out) {
     src = kResumeCold;
+    if (mode_out) *mode_out = "cold";
     const int64_t P = (int64_t)prompt.size();
     // In memory: the live state if the prompt extends it, else the better of the snapshots.
     int64_t best = 0, how = -2;  // -1 = live, >= 0 = slot
@@ -828,6 +842,7 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
             }
             sl.seq.assign(prompt.begin(), prompt.begin() + dn_shared);
             src = kResumeVramSys;
+            if (mode_out) *mode_out = "gpu_pages";
             return dn_shared;
         }
     }
@@ -873,6 +888,7 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
                 }
                 sl.seq.assign(prompt.begin(), prompt.begin() + dn);
                 src = ram ? kResumeRam : kResumeDisk;
+                if (mode_out) *mode_out = ram ? "ram" : "disk";
                 return dn;
             }
             break;
@@ -888,6 +904,7 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
             slog_event(LogLevel::Debug, "resume", "%s of %s tokens from the live session (where the last request ended)",
                        fmt_n(best).c_str(), fmt_n(P).c_str());
         src = kResumeLive;
+        if (mode_out) *mode_out = "live";
         return best;
     }
     if (how == -1) {  // the live session, but nothing of it matches
@@ -905,6 +922,10 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
                                                        : "the start of the previous prompt's last user message");
         src = how == LmBackend::kTurnSlot ? kResumeVramTurn : how == LmBackend::kSystemSlot ? kResumeVramSys
                                                                                              : kResumeVramUser;
+        if (mode_out)
+            *mode_out = how == LmBackend::kTurnSlot     ? "vram_turn"
+                        : how == LmBackend::kSystemSlot ? "vram_sys"
+                                                        : "vram_user";
         return best;
     }
     sl.be->reset();
@@ -921,7 +942,8 @@ int64_t Engine::resume_point(Slot &sl, const std::vector<int32_t> &prompt, int64
 // Returns with this slot marked as the one that computes, in the same step in which it found nobody to wait for: of
 // several requests with the same start one goes first, also after the one they waited for was cancelled or failed.
 // (Nobody waits for a slot that waits, so there is no circle.) False: the request was cancelled.
-bool Engine::await_prefill(Slot &sl, const std::vector<int32_t> &prompt, int64_t live_common, GenerationSink &sink) {
+bool Engine::await_prefill(Slot &sl, const std::vector<int32_t> &prompt, int64_t live_common, GenerationSink &sink,
+                           double *waited_ms_out) {
     const double t0 = now_s();
     int64_t least = 0;  // a shorter common part isn't worth waiting for
     bool waited = false;
@@ -959,9 +981,13 @@ bool Engine::await_prefill(Slot &sl, const std::vector<int32_t> &prompt, int64_t
         lock.unlock();
         if (sink.cancelled()) return false;
     }
-    if (waited && log_enabled(LogLevel::Debug))
-        slog_event(LogLevel::Debug, "resume", "waited %s ms for another slot's prefill of the same tokens",
-                   fmt_rate((now_s() - t0) * 1e3, 0).c_str());
+    if (waited) {
+        const double waited_ms = (now_s() - t0) * 1e3;
+        if (waited_ms_out) *waited_ms_out = waited_ms;
+        if (log_enabled(LogLevel::Debug))
+            slog_event(LogLevel::Debug, "resume", "waited %s ms for another slot's prefill of the same tokens",
+                       fmt_rate(waited_ms, 0).c_str());
+    }
     return true;
 }
 
@@ -991,9 +1017,13 @@ void Engine::capture(Slot &sl, const GenerationRequest &req, const std::vector<C
 }
 
 void Engine::report_resume_loss(const std::vector<int32_t> &raw_prompt, const std::vector<int32_t> &cache_key,
-                                int64_t start, int64_t live_common, int64_t live_n, int64_t id) {
+                                int64_t start, int64_t live_common, int64_t live_n, int64_t id,
+                                GenerationResult &res) {
     const int64_t P = (int64_t)raw_prompt.size();
-    if (P - 1 - start < kResumeLossReportTokens) return;  // nothing big enough to lose: skip the cache scan
+    res.lcp_tokens = start;
+    res.diverge_at = -1;
+    res.miss_kind.clear();
+    if (start > 0 && P - 1 - start < kResumeLossReportTokens) return;  // clean hit: skip cache scan
     int64_t common = live_common, their_n = live_n;
     std::string what = "the live session";
     if (cache_) {
@@ -1005,9 +1035,30 @@ void Engine::report_resume_loss(const std::vector<int32_t> &raw_prompt, const st
                    " entry (" + (n.in_ram ? "RAM" : "disk") + ")";
         }
     }
+    res.lcp_tokens = std::max(res.lcp_tokens, common);
+    const int64_t lost = std::min(common, P - 1) - start;
+    if (start == 0) {
+        if (!cache_ && !options_.prefix_index && live_n == 0) {
+            res.miss_kind = "cache_off";
+        } else if (their_n == 0) {
+            res.miss_kind = "empty_history";
+        } else if (common < std::min(P, their_n)) {
+            res.miss_kind = "diverged";
+            res.diverge_at = common;
+        } else {
+            res.miss_kind = "no_boundary";
+        }
+    } else if (lost >= kResumeLossReportTokens) {
+        if (common < std::min(P, their_n)) {
+            res.miss_kind = "diverged";
+            res.diverge_at = common;
+        } else {
+            res.miss_kind = "no_boundary";
+        }
+    }
+    if (P - 1 - start < kResumeLossReportTokens) return;
     const std::string text = resume_loss_text(raw_prompt, start, common, their_n, what, im_start_);
     if (text.empty()) return;
-    const int64_t lost = std::min(common, P - 1) - start;
     const bool warn = lost >= kResumeLossWarnTokens;
     // "resume lost N tokens: why" - the event says "resume". A big loss is a warning, a small one resume detail.
     slog_event(warn ? LogLevel::Warning : LogLevel::Debug, "resume", "%s",
@@ -1145,6 +1196,12 @@ void log_done(const GenerationResult &r) {
     if (r.mtp_drafted_tokens > 0)
         ev.num("mtp", 100.0 * (double)r.mtp_accepted_tokens / (double)r.mtp_drafted_tokens, 1, "%");
     if (r.tool_calls > 0) ev.num("calls", (long long)r.tool_calls);
+    if (r.realigned_tokens > 0) ev.num("realigned", (long long)r.realigned_tokens);
+    if (r.prefix_wait_ms >= 10.0) ev.num("pwait", r.prefix_wait_ms / 1e3, 2, "s");
+    if (!r.miss_kind.empty() && r.miss_kind != "empty_history") {
+        ev.str("pmiss", r.miss_kind);
+        if (r.diverge_at >= 0) ev.num("diverge", (long long)r.diverge_at);
+    }
     if (!r.concurrent_peers.empty()) ev.add(log_peers_field(r.concurrent_peers));
     if (!r.error.empty()) ev.str("err", r.error);
     ev.emit();
@@ -1455,8 +1512,9 @@ void Engine::run(Job &job, Slot &sl) {
     };
     try {
         sink.on_start();
-        {  // this request decides user_pos (before its finish): nothing of the previous one carries over
+        {  // this request decides turn_pos / user_pos (before its finish): nothing of the previous one carries over
             std::lock_guard<std::mutex> lock(mu_);
+            sl.turn_pos = -1;
             sl.user_pos = -1;
         }
         // Image prompt: resume / cache matching and sl.seq run on the key stream (image_pad
@@ -1482,6 +1540,25 @@ void Engine::run(Job &job, Slot &sl) {
                             im.prefill.grid_w, ")");
         }
         sl.be->set_ablit_enabled(req.uncensor);
+        // Lossless reply-token realignment (text-only prompts): if re-tokenizing a replayed assistant turn changed
+        // BPE boundaries without changing its raw UTF-8 bytes, swap back the exact sampled tokens from sl.seq.
+        if (!has_images && sl.reply_start >= 1 && sl.reply_start < (int64_t)sl.seq.size() &&
+            sl.be->pos() == (int64_t)sl.seq.size()) {
+            std::vector<int32_t> &key_mut = !job.tagged_key.empty() ? job.tagged_key : job.req.prompt;
+            const RealignResult rr = realign_prompt_tokens(key_mut, sl.seq, tok_, sl.reply_start);
+            if (rr.changed) {
+                if (!job.tagged_key.empty()) {
+                    job.req.prompt = job.tagged_key;
+                    job.req.prompt[0] ^= 0x40000000;
+                }
+                job.common = rr.new_lcp;
+                res.realigned_tokens = rr.saved_tokens;
+                res.prompt_tokens = (int64_t)job.req.prompt.size();
+                if (log_enabled(LogLevel::Info))
+                    slog_event(LogLevel::Info, "realign", "saved %s tokens via byte-exact reply realignment (lcp=%s)",
+                               fmt_n((long long)rr.saved_tokens).c_str(), fmt_n((long long)rr.new_lcp).c_str());
+            }
+        }
         const auto &prompt = job.key();
         const int64_t P = (int64_t)prompt.size();
         // Since dispatch the worker may have cleared the slot after a failure, but never extended it.
@@ -1489,12 +1566,15 @@ void Engine::run(Job &job, Slot &sl) {
         const int64_t live_common = std::min(job.common, live_n);
         const double t_resume0 = now_s();
         const bool share = options_.share_running_prefill && !has_images && slots_.size() > 1;
-        if (share && !await_prefill(sl, prompt, live_common, sink)) {
+        if (share && !await_prefill(sl, prompt, live_common, sink, &res.prefix_wait_ms)) {
             res.prompt_ms = (now_s() - t_start) * 1e3;
             return finish("cancelled");
         }
         const int64_t still = std::min(live_common, (int64_t)sl.seq.size());  // await_prefill may have emptied the slot
-        int64_t start = resume_point(sl, prompt, still, resume_src, !has_images && options_.prefix_index);
+        const char *mode = "cold";
+        int64_t start = resume_point(sl, prompt, still, resume_src, !has_images && options_.prefix_index,
+                                     /*look_only=*/false, &mode);
+        res.reuse_mode = mode;
         cache_load_s = now_s() - t_resume0;  // the state-restore phase (wait, lookup, load; nothing for a live resume)
         if (has_images && start > 0) {  // a state saved mid-image (or a key collision): the image rows would
             bool mid_image = false;     // not be in it - prefill the whole prompt instead
@@ -1504,13 +1584,14 @@ void Engine::run(Job &job, Slot &sl) {
                 sl.be->reset();
                 sl.seq.clear();
                 resume_src = kResumeCold;  // the booked resume source must match what actually runs: a full prefill
+                res.reuse_mode = "cold";
                 if (log_enabled(LogLevel::Debug))
                     slog_event(LogLevel::Debug, "resume", "lost: a saved state ends inside an image block - all %s "
                                "tokens prefilled", fmt_n(P).c_str());
                 start = 0;
             }
         }
-        report_resume_loss(req.prompt, prompt, start, live_common, live_n, req.id);
+        report_resume_loss(req.prompt, prompt, start, live_common, live_n, req.id, res);
         res.cached_tokens = start;
         log_start(start);
         // Snapshot points: the prompt's last <|im_start|> (where the generation prompt begins; the next turn resumes
@@ -1645,6 +1726,7 @@ void Engine::run(Job &job, Slot &sl) {
             cv_.notify_all();
         };
         const double t_prefill = now_s();
+        sl.reply_start = -1;  // cleared until prefill finishes so a mid-prefill cancel never exposes a stale boundary
         const auto progress = [&](int64_t pos) { sink.on_prefill({P, start, pos, (now_s() - t_prefill) * 1e3}); };
         progress(start);
         if (start == cut)  // resumed exactly at the reply start (e.g. Tekken non-thinking P - 2): keep kTurnSlot pinned
@@ -1733,6 +1815,7 @@ void Engine::run(Job &job, Slot &sl) {
             }
         }
         announce(P, P);
+        sl.reply_start = has_images ? -1 : P;
         const double t_first = now_s();
         res.prompt_ms = (t_first - t_start) * 1e3;
         res.first_token_ms = (t_first - job.enqueued) * 1e3;
@@ -2933,13 +3016,17 @@ void Engine::run(Job &job, Slot &sl) {
         // resumes on it after (user_pos). Only a fresh kUserSlot snapshot at this turn's ust counts: can_restore
         // rules out a stale position (a reset/import leaves it set but dead), snapshot_pos == ust pins the turn.
         // A cancel before pos == ust never gets here: no unreachable position is ever advertised.
+        const int64_t tpos = cut > 0 && sl.be->can_restore_snapshot(LmBackend::kTurnSlot) &&
+                                     sl.be->snapshot_pos(LmBackend::kTurnSlot) == cut
+                                 ? cut
+                                 : -1;
         const int64_t upos = ust > 0 && sl.be->can_restore_snapshot(LmBackend::kUserSlot) &&
                                      sl.be->snapshot_pos(LmBackend::kUserSlot) == ust
                                  ? ust
                                  : -1;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            sl.exporting = true, sl.user_pos = upos;
+            sl.exporting = true, sl.turn_pos = tpos, sl.user_pos = upos;
         }
         finish(reason);
         // Captures replay token streams - an image prompt's stream carries image_pad rows without their

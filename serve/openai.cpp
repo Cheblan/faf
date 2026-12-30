@@ -473,6 +473,12 @@ json::Value faf_ext(const GenerationResult &r, bool clamped, const std::string &
     if (r.think_end_blocked > 0) s.set("think_end_blocked", json::Value::integer(r.think_end_blocked));
     if (r.text_end_blocked > 0) s.set("text_end_blocked", json::Value::integer(r.text_end_blocked));
     if (r.think_closed_for_call > 0) s.set("think_closed_for_call", json::Value::integer(r.think_closed_for_call));
+    if (!r.reuse_mode.empty()) s.set("prefix_reuse_mode", json::Value::string(r.reuse_mode));
+    if (!r.miss_kind.empty()) s.set("prefix_miss_kind", json::Value::string(r.miss_kind));
+    if (r.lcp_tokens > 0 || !r.miss_kind.empty()) s.set("prefix_lcp_tokens", json::Value::integer(r.lcp_tokens));
+    if (r.diverge_at >= 0) s.set("prefix_diverge_at", json::Value::integer(r.diverge_at));
+    if (r.prefix_wait_ms > 0) s.set("prefix_wait_ms", json::Value::number(r.prefix_wait_ms));
+    if (r.realigned_tokens > 0) s.set("prefix_realigned_tokens", json::Value::integer(r.realigned_tokens));
     if (!thinking.empty()) s.set("thinking", json::Value::string(thinking));
     if (thinking == "skipped")
         s.set("thinking_skipped_reason",
