@@ -13,7 +13,7 @@ In PR #93 (`03a5147`), `Cheblan/faf` replaced its legacy heuristic two-stage hea
 
 1. **Exact algebraic subspace deflation** (`Act-PCA` + FP64 Modified Gram–Schmidt + `E w_perp` folding) strips low-rank activation-sink outliers into an exact `int8` + deterministic Cauchy–Schwarz channel, cutting the residual hidden-state energy by **39%–61%**.
 2. **Exact 3-round orthogonal Walsh–Hadamard rotation (`FWHT-512`)** spreads remaining coordinates uniformly across the sphere $S^{K-1}$, restoring near-ideal Haar isotropy without storing a dense $K \times K$ rotation matrix.
-3. **Orthogonal-error 1-bit → nested 2-bit quantization** (`Stage 0` → `Stage 2`) paired with **6-bit stateless randomized rounding** of the rotated query produces a rigorous one-sided upper bound $\mathrm{ub}_s = \mathrm{est}_s + z\sigma_s + \text{sub\_err} + \text{rel\_slack}$ with per-pair failure probability $\le \exp(-z^2/2) \approx 2.02 \times 10^{-16} \approx 2^{-52.1}$ at $z = 8.50$.
+3. **Orthogonal-error 1-bit → nested 2-bit quantization** (`Stage 0` → `Stage 2`) paired with **6-bit stateless randomized rounding** of the rotated query produces a rigorous one-sided upper bound $\mathrm{ub}_s = \mathrm{est}_s + z\sigma_s + \text{sub-err} + \text{rel-slack}$ with per-pair failure probability $\le \exp(-z^2/2) \approx 2.02 \times 10^{-16} \approx 2^{-52.1}$ at $z = 8.50$.
 4. **Bandwidth-minimized RDNA 3.5 screening** cuts Stage-0 LM-head reads **5.3×–6.9×** (`96.6–118.0 MiB` vs `515.3–816.0 MiB`), prunes **99.996%–99.999%** of vocabulary rows (median Stage-2 survivors: **2 to 9 rows** out of ~250k), and rescores survivors with **exact 0-ULP split-K Q8 kernels** (`+7.0%` to `+17.8%` production tok/s, zero VGPR/SGPR spills across 3,842 compiled HSACO kernels).
 5. **Fail-closed shortlist and fallback contracts** (`u_miss`, `Sampler::shortlist_covers`, `LazyCoalesced` batched fallback) guarantee that any overflow, `NaN`, flat-logit distribution, or `lm_head` LoRA drops safely back to exact Full Q8.
 
@@ -76,7 +76,7 @@ $$w_\perp^\top x_\perp + c_{\text{sub}}^\top z = w_\perp^\top (x - E^\top E x) +
 The non-orthonormality cross-terms **cancel identically** at zero extra runtime cost.
 
 Next, `c_sub` (`sub_hi` dims) is quantized to symmetric per-row `int8` ($\hat{c}_{\text{hi}} = s_{\text{hi}} q_{\text{hi}}$, $q_{\text{hi}} \in [-127, 127]$), storing the exact FP64-accumulated L2 quantization error norm $\epsilon_{\text{hi}} = \|c_{\text{hi}} - \hat{c}_{\text{hi}}\|_2$. By the **Cauchy–Schwarz inequality**, the subspace quantization error is bounded **deterministically (probability 1, zero tail risk)**:
-$$\left|(c_{\text{hi}} - \hat{c}_{\text{hi}})^\top z_{\text{hi}}\right| \le \|c_{\text{hi}} - \hat{c}_{\text{hi}}\|_2 \cdot \|z_{\text{hi}}\|_2 = \text{sub\_err}.$$
+$$\left|(c_{\text{hi}} - \hat{c}_{\text{hi}})^\top z_{\text{hi}}\right| \le \|c_{\text{hi}} - \hat{c}_{\text{hi}}\|_2 \cdot \|z_{\text{hi}}\|_2 = \text{sub-err}.$$
 
 *(Note: `rabitq_head.hip` also implements an optional hybrid tail `sub_lo` in FWHT-64 rotated 4-bit mid-rise quantization whose error variance enters in quadrature, though all three production models currently run pure `int8` with `sub_hi = sub_R, sub_lo = 0`.)*
 
@@ -116,14 +116,14 @@ Let $\tilde{v} = Q v_i$ and $\tilde{x} = Q x_c$.
 
 3. **Unbiased 6-bit Query Quantization (`x_bits = 6`) via Stateless Randomized Rounding:**
    To compute $c_s^\top \tilde{x}$ with pure bitwise `AND` + `POPCNT` instructions instead of FP32 multiplies, $\tilde{x}$ is quantized into $B = 6$ bit-planes ($q_k \in \{0,\dots,63\}$) with step $\Delta = (\tilde{x}_{\max} - \tilde{x}_{\min}) / (2^B - 1)$:
-   $$q_k = \operatorname{clamp}\!\left(\left\lfloor \frac{\tilde{x}_k - \tilde{x}_{\min}}{\Delta} + u_k \right\rfloor,\ 0,\ 63\right), \qquad u_k = \text{uniform01\_k}(\text{seed}, k) \in [0, 1).$$
+   $$q_k = \operatorname{clamp}\!\left(\left\lfloor \frac{\tilde{x}_k - \tilde{x}_{\min}}{\Delta} + u_k \right\rfloor,\ 0,\ 63\right), \qquad u_k = \operatorname{uniform01}_k(\text{seed}, k) \in [0, 1).$$
    Two critical properties follow:
    - **Batch invariance:** $u_k$ depends *only* on `(seed, k)` — never on batch slot index `t` — guaranteeing identical screening across solo and multi-slot execution.
    - **Bounded Hoeffding variance:** Randomized rounding makes $\mathbb{E}[\tilde{x}_{\min} + \Delta q_k] = \tilde{x}_k$ with per-coordinate residual between adjacent grid points (width $\Delta$), contributing sub-Gaussian variance parameter $\le \frac{1}{4}\Delta^2 f_s^2 \|c_s\|_2^2$. *(The true uniform variance is $\Delta^2 / 12$, whereas Hoeffding uses the worst-case Bernoulli bound $\Delta^2 / 4$ — a $3\times$ conservative cushion on the quantization term, which shows up directly in the empirical `var_z ≈ 0.991–0.994 < 1.0`.)*
 
 4. **Combined Uncertainty Radius & Production Bound ($z = 8.50$):**
    Combining the independent rotational and query-rounding sub-Gaussian terms in quadrature, plus the deterministic Cauchy–Schwarz subspace bound and a small FP32 rounding slack:
-   $$\sigma_s = \sqrt{\frac{\|e_s\|_2^2 \, \|x_c\|_2^2}{K - 1} + \frac{f_s^2 \, \|c_s\|_2^2 \, \Delta^2}{4}}, \qquad \mathrm{ub}_s = \mathrm{est}_s + z \sigma_s + \text{sub\_err} + 10^{-4}(1 + |\mathrm{est}_s|) + 10^{-4}.$$
+   $$\sigma_s = \sqrt{\frac{\|e_s\|_2^2 \, \|x_c\|_2^2}{K - 1} + \frac{f_s^2 \, \|c_s\|_2^2 \, \Delta^2}{4}}, \qquad \mathrm{ub}_s = \mathrm{est}_s + z \sigma_s + \text{sub-err} + 10^{-4}(1 + |\mathrm{est}_s|) + 10^{-4}.$$
    Under sub-Gaussian concentration, the one-sided miss probability for any `(row, token)` pair satisfies:
    $$\Pr\!\left[\frac{y_i - \mathrm{est}_s}{\sigma_s} > z\right] \le \exp\!\left(-\frac{z^2}{2}\right) \xrightarrow{z = 8.50} 2.02 \times 10^{-16} \approx 2^{-52.1}.$$
    For a `262,144`-token vocabulary, the union bound per generated token is $\le 5.3 \times 10^{-11}$ — roughly **one theoretical miss per 19 billion tokens** (and even smaller under ideal Gaussian `erfc(8.5/√2)/2 ≈ 9.5e-18`).
@@ -169,7 +169,7 @@ Simply running `z = 8.50` and observing `0` misses only proves $p_{\text{row}} \
   1. `0-ULP` parity check: `audit_compute_true_logits` vs `kernels::linear_q8` (`diff_bits = 0`, `max_abs = 0.0`).
   2. Cold `T = 0.0` Bit-ID precheck across 9 prompts (`P1_prose, P2_code, P3_math, P4_ru, P5_cjk, P6_tools, CJK_long, CTX_14K, CTX_32K`): **`9/9` exact argmax match, `0` mismatches** on all three Halos.
 - **Exact audited quantity:** For every sampled real hidden-state row `x` and **every** valid vocab row $i \in [0, n_{\text{valid}})$, compute `true_dot` (exact Q8) alongside Stage 0 and Stage 2 `(est_s, sigma_s, sub_err, rel_slack)` and accumulate:
-  $$z_{\text{err}}(s, t, i) = \frac{\text{true\_dot} - \text{est}_s}{\sigma_s}$$
+  $$z_{\text{err}}(s, t, i) = \frac{\text{true-dot} - \text{est}_s}{\sigma_s}$$
   into 240-bin `0.05σ` histograms (`[0, 12.0)` for both one-sided $z_{\text{err}}$ and two-sided $|z_{\text{err}}|$, plus per-row $\max_i z_{\text{err}}$), four FP64 power sums (exact `mean, var, skew, kurtosis`), exact `sub_hi` Cauchy–Schwarz checks, and miss counters across **7 hypothetical cutoffs** ($z \in \{3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.5\}$) $\times$ **7 sampling criteria** (`argmax, top20, top40, top64, minp005, minp05, topp95`).
 - **Diverse workload & runtime schedule (`--hours 7.0 --min-rows 500000 --batch-t 16`, `prompt-cache = off`):**
   - **7 domains:** `code` (HIP/Rust/Python/diff/JSON), `prose` (long-form technical English), `math` (LaTeX theorems/proofs), `ru` (Russian technical + mixed formulas), `cjk` (Japanese/Chinese/Korean mixed script), `tool_calls` (JSON `<tool_call>` schemas + abstention), and `adversarial` (4 degenerate generators: repeated `"AAAAAAAA"`/`"0xDEADBEEF"`, base64 blocks, random printable ASCII, high-precision floats).
