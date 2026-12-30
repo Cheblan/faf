@@ -48,6 +48,10 @@ struct MemoryPlanInput {
     bool ngram_table_preallocated = false;  // true when MemAvailable was already measured after mapping the table
     int64_t slots = 1;                 // total-slots: conversation states allocated (each at the full capacity)
     uint64_t slot_bytes = 0;           // RAM one slot's state costs (slots > 1: the refusal names the count that fits)
+    uint64_t lora_device_bytes = 0;    // LoRA weights on device (A + B^T + lm_head B)
+    uint64_t lora_host_bytes = 0;      // LoRA host staging copy bytes (if still resident)
+    uint64_t lora_scratch_bytes = 0;   // per-slot z = A*x scratch bytes across all slots
+    bool lora_preallocated = false;    // true when LoRA device+scratch bytes are already reflected in MemAvailable
 };
 
 struct MemoryPlan {

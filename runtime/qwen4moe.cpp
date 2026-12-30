@@ -343,14 +343,23 @@ void Qwen4MoeModel::make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg, in
     lm_head_rabitq_ = kernels::build_rabitq_head(lm_head_.q8, cfg, threads);
 }
 
-void Qwen4MoeModel::set_lm_head_lora(const LmHeadLora &lora) {
-    const char *fn = "Qwen4MoeModel::set_lm_head_lora";
-    FAF_CHECK(!has_lm_head_lora(), fn, ": an LM-head LoRA of rank ", lm_head_lora_.rank,
-                " is already attached (one adapter, attached once at load)");
+void Qwen4MoeModel::set_lora(const LoraAdapter &adapter) {
+    const char *fn = "Qwen4MoeModel::set_lora";
+    FAF_CHECK(!has_lora(), fn, ": an adapter is already attached (one adapter, attached once at load)");
+    const LoraModelSpec spec = make_qwen4_lora_spec(
+        "Qwen4Moe", "qwen4moe", dims_.d, dims_.vocab, dims_.layers, dims_.is_attention, shared_separate_,
+        dims_.gk, dims_.gv, dims_.conv_c, dims_.gz, dims_.hq, dims_.hkv, dims_.hd, dims_.idx_h, dims_.idx_d, dims_.inter);
+    adapter.check_model(spec);
+    if (adapter.is_noop()) return;
+    FAF_CHECK(!adapter.has_hidden_layers(), fn,
+              ": adapter targets hidden layers, which requires PR #97 runtime layer hooks");
+    const LoraModule *lm = adapter.find_lm_head();
+    if (!lm) return;
     FAF_CHECK(lm_head_.bits != 0 && lm_head_.N() == dims_.vocab && lm_head_.K() == dims_.d, fn, ": the LM head is [",
-                lm_head_.N(), ", ", lm_head_.K(), "] at ", lm_head_.bits, " bits, expected the loaded [", dims_.vocab,
-                ", ", dims_.d, "]");
-    lm_head_lora_ = upload_lm_head_lora(lora, dims_.d, dims_.vocab);
+              lm_head_.N(), ", ", lm_head_.K(), "] at ", lm_head_.bits, " bits, expected the loaded [", dims_.vocab,
+              ", ", dims_.d, "]");
+    lm_head_lora_ = upload_lm_head_lora(*lm, adapter.scale, adapter.fingerprint, dims_.d, dims_.vocab,
+                                        adapter.source, adapter.base_model);
 }
 
 const Qwen4MoeModel::Layer &Qwen4MoeModel::layer(int64_t i) const {

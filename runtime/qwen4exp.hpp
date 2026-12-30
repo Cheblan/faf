@@ -108,9 +108,9 @@ struct LmHeadLoraDevice {
     size_t bytes = 0;
     uint64_t fingerprint = 0;       // LmHeadLora::fingerprint
 };
-// Checks the adapter against a model of hidden size d and `vocab` LM head rows (LmHeadLora::check_model), then
-// uploads both tensors.
-LmHeadLoraDevice upload_lm_head_lora(const LmHeadLora &lora, int64_t d, int64_t vocab);
+// Checks the lm_head LoraModule against a model of hidden size d and `vocab` LM head rows, then uploads A, B, and B^T.
+LmHeadLoraDevice upload_lm_head_lora(const LoraModule &m, float scale, uint64_t fingerprint, int64_t d, int64_t vocab,
+                                     const std::string &source = "", const std::string &base_model = "");
 
 class Qwen4ExpModel {
 public:
@@ -228,9 +228,12 @@ public:
     // Preconditions (each a thrown error naming the values): the adapter's d and vocab are this model's
     // (LmHeadLora::check_model); none attached yet (one adapter, attached once at load before requests run -
     // sessions read it without locking).
-    void set_lm_head_lora(const LmHeadLora &lora);
+    void set_lora(const LoraAdapter &adapter);
     bool has_lm_head_lora() const { return lm_head_lora_.rank > 0; }
+    bool has_lora() const { return has_lm_head_lora(); }
     const LmHeadLoraDevice &lm_head_lora() const { return lm_head_lora_; }
+    uint64_t lora_fingerprint() const { return lm_head_lora_.fingerprint; }
+    size_t lora_bytes() const { return lm_head_lora_.bytes; }
 
 private:
     void build_head_2s(const char *fn, Head2S &out, const std::vector<uint16_t> &e_bf16, int64_t R,
