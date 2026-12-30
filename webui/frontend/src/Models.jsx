@@ -200,8 +200,8 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
       <Box
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 88px auto' },
-          columnGap: { xs: 1.5, sm: 2 },
+          gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '48px minmax(0, 1fr) 84px auto' },
+          columnGap: { xs: 1.5, sm: 1.5 },
           rowGap: 1,
           alignItems: 'center',
           px: 2.25,
@@ -310,19 +310,21 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
           {sizeLabel ?? '—'}
         </Typography>
 
-        <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', flexWrap: { xs: 'wrap', md: 'nowrap' }, alignItems: 'center', justifyContent: 'flex-end', gap: 0.5, minWidth: { md: 344 } }}>
-          {!up && !active && !broken && (
-            <Button
-              variant="text"
-              size="small"
-              disabled={blocked}
-              onClick={() => onActivate(profile.name)}
-              sx={{ mr: 0.5, px: 1.25, flexShrink: 0, whiteSpace: 'nowrap', color: 'md.onSurfaceVariant' }}
-            >
-              Set active
-            </Button>
-          )}
-          <Box sx={{ mr: { xs: 'auto', md: 1 } }}>
+        <Box sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, display: 'flex', flexWrap: { xs: 'wrap', md: 'nowrap' }, alignItems: 'center', justifyContent: 'flex-end', gap: 1.5 }}>
+          <Box sx={{ display: { xs: !up && !active && !broken ? 'flex' : 'none', md: 'flex' }, width: { md: 88 }, justifyContent: 'center', flexShrink: 0 }}>
+            {!up && !active && !broken && (
+              <Button
+                variant="text"
+                size="small"
+                disabled={blocked}
+                onClick={() => onActivate(profile.name)}
+                sx={{ px: 1.25, whiteSpace: 'nowrap', color: 'md.onSurfaceVariant' }}
+              >
+                Set active
+              </Button>
+            )}
+          </Box>
+          <Box sx={{ mr: { xs: 'auto', md: 0 }, flexShrink: 0 }}>
             {state ? (
               <Box
                 component="span"
@@ -381,14 +383,16 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
               </Button>
             )}
           </Box>
-          <IconAction label={`Edit ${profile.name} settings`} icon={TuneRounded} onClick={() => onEdit(profile.name)} />
-          <IconAction label={`Duplicate ${profile.name}`} icon={ContentCopyRounded} disabled={offline} onClick={() => onDuplicate(profile.name)} />
-          <IconAction
-            label={serving ? 'Stop the engine to delete its profile' : `Delete ${profile.name}`}
-            icon={DeleteOutlineRounded}
-            disabled={offline || serving}
-            onClick={() => onDelete(profile)}
-          />
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.25, flexShrink: 0 }}>
+            <IconAction label={`Edit ${profile.name} settings`} icon={TuneRounded} onClick={() => onEdit(profile.name)} />
+            <IconAction label={`Duplicate ${profile.name}`} icon={ContentCopyRounded} disabled={offline} onClick={() => onDuplicate(profile.name)} />
+            <IconAction
+              label={serving ? 'Stop the engine to delete its profile' : `Delete ${profile.name}`}
+              icon={DeleteOutlineRounded}
+              disabled={offline || serving}
+              onClick={() => onDelete(profile)}
+            />
+          </Box>
         </Box>
       </Box>
     </Box>
