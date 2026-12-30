@@ -324,6 +324,8 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, res, err
 	case get && path == "/api/metrics":
 		return http.StatusOK, a.metrics(), nil
+	case get && path == "/api/memory":
+		return http.StatusOK, a.memory(), nil
 	case get && path == "/api/metrics/history":
 		query := r.URL.Query()
 		seconds := int64(900)

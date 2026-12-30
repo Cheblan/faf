@@ -13,6 +13,7 @@ import TableRow from '@mui/material/TableRow';
 import Typography from '@mui/material/Typography';
 import { Fragment, useState } from 'react';
 import Charts, { isNoisyMetric, useCharts } from './Charts.jsx';
+import MemoryBar, { useMemory } from './MemoryBar.jsx';
 import { cardSurface, mono } from './theme.jsx';
 import { Info, SearchField, segmented, srOnly } from './ui.jsx';
 import { count, duration } from './util.js';
@@ -144,6 +145,7 @@ function Metrics({ samples, help, charts }) {
 
 export default function Status({ active, data, offline, metrics = { metrics: null, help: {}, type: {} }, metricsError = null }) {
   const charts = useCharts();
+  const { memory } = useMemory(active && !offline, 2000);
   const error = metricsError;
 
   if (!active) return null;
@@ -176,6 +178,8 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
       {error && !offline && <Alert severity="error">{error}</Alert>}
       {health?.error && <Alert severity="error">{health.error}</Alert>}
       {health?.degraded && <Alert severity="warning">{health.degraded}</Alert>}
+
+      {memory && !offline && <MemoryBar memory={memory} />}
 
       {!hasHealth && !offline && !data && (
         <Typography role="status" sx={{ px: 0.5, color: 'md.onSurfaceVariant' }}>

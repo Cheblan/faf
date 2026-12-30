@@ -2047,6 +2047,49 @@ void HttpServer::routes() {
         res.set_content(b.dump(), "application/json");
     });
 
+    svr_->Get("/memory", [this](const httplib::Request &, httplib::Response &res) {
+        const ServerConfig::MemoryBreakdown mb = cfg_.memory_breakdown ? cfg_.memory_breakdown() : ServerConfig::MemoryBreakdown{};
+        const BackendStats bs = engine_.backend_stats();
+        json::Value b = json::Value::object();
+        b.set("weights_bytes", json::Value::integer((int64_t)mb.weights_bytes));
+        b.set("kv_bytes", json::Value::integer((int64_t)mb.kv_bytes));
+        const bool ngram_in_ram = mb.ngram_in_ram || bs.ngram_in_ram != 0;
+        const uint64_t ngram_bytes = mb.ngram_bytes > 0 ? mb.ngram_bytes : bs.ngram_resident_bytes;
+        b.set("ngram_bytes", json::Value::integer((int64_t)ngram_bytes));
+        b.set("ngram_in_ram", json::Value::boolean(ngram_in_ram));
+        b.set("ngram_row_cache_bytes", json::Value::integer((int64_t)mb.ngram_row_cache_bytes));
+        b.set("lora_bytes", json::Value::integer((int64_t)mb.lora_bytes));
+        b.set("lora_scratch_bytes", json::Value::integer((int64_t)mb.lora_scratch_bytes));
+        b.set("rabitq_mtp_bytes", json::Value::integer((int64_t)mb.rabitq_mtp_bytes));
+        b.set("vision_bytes", json::Value::integer((int64_t)mb.vision_bytes));
+        b.set("other_gpu_bytes", json::Value::integer((int64_t)mb.other_gpu_bytes));
+        b.set("gpu_total_bytes", json::Value::integer((int64_t)mb.gpu_total_bytes));
+        int64_t pc_ram_bytes = 0, pc_spare_bytes = 0, pc_ram_entries = 0, pc_disk_bytes = 0, pc_disk_entries = 0;
+        if (const PromptCache *pc = engine_.prompt_cache()) {
+            const PromptCacheStats d = pc->stats();
+            pc_ram_bytes = d.ram_bytes;
+            pc_spare_bytes = d.spare_bytes;
+            pc_ram_entries = d.ram_entries;
+            pc_disk_bytes = d.bytes;
+            pc_disk_entries = d.disk_entries;
+        }
+        b.set("prompt_cache_ram_bytes", json::Value::integer(pc_ram_bytes));
+        b.set("prompt_cache_spare_bytes", json::Value::integer(pc_spare_bytes));
+        b.set("prompt_cache_ram_entries", json::Value::integer(pc_ram_entries));
+        b.set("prompt_cache_disk_bytes", json::Value::integer(pc_disk_bytes));
+        b.set("prompt_cache_disk_entries", json::Value::integer(pc_disk_entries));
+        b.set("ram_margin_bytes", json::Value::integer((int64_t)mb.ram_margin_bytes));
+        b.set("mem_available_bytes", json::Value::integer((int64_t)proc_mem_available()));
+        b.set("slot_bytes", json::Value::integer((int64_t)mb.slot_bytes));
+        b.set("slots", json::Value::integer(mb.slots));
+        b.set("capacity", json::Value::integer(mb.capacity));
+        b.set("total_capacity", json::Value::integer(mb.total_capacity));
+        b.set("kv_cache", json::Value::string(mb.kv_cache));
+        b.set("spares_off", json::Value::boolean(mb.spares_off));
+        b.set("ram_tier_off", json::Value::boolean(mb.ram_tier_off));
+        res.set_content(b.dump(), "application/json");
+    });
+
     auto handle_set_mtp = [this](const httplib::Request &req, httplib::Response &res) {
         const auto parse_float = [](const std::string &raw, const char *name) -> float {
             size_t pos = 0;

@@ -1,4 +1,5 @@
 import LoraBrowser from './LoraBrowser.jsx';
+import MemoryBar, { useMemory } from './MemoryBar.jsx';
 import AutostartSetting from './AutostartSetting.jsx';
 import DiagExport from './DiagExport.jsx';
 import NetworkSettings from './NetworkSettings.jsx';
@@ -1256,6 +1257,7 @@ function Editor({
   onAction,
   onDirty,
   onBrowseLora,
+  memory,
 }) {
   const startProblem = profileProblem(profile, engine);
   const pathIssues = profile.path_issues;
@@ -1608,6 +1610,19 @@ function Editor({
             </Alert>
           )}
 
+          {!needle && memory && !offline && (
+            <MemoryBar
+              compact
+              memory={memory}
+              preview={{
+                eff,
+                profile,
+                arch: activeArch,
+                isRunningProfile,
+              }}
+            />
+          )}
+
           {quickSections.map((section) => (
             <SectionCard
               key={section.id}
@@ -1821,6 +1836,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
   const [loraDialog, setLoraDialog] = useState(null);
   const [localPathsTick, setLocalPathsTick] = useState(0);
   const lastNotifiedLoraJobRef = useRef('');
+  const { memory } = useMemory(active && !offline, 2000);
 
   const names = data?.profiles.map((p) => p.name) ?? [];
   const current = [selected, data?.engine.profile].find((n) => names.includes(n)) ?? names[0];
@@ -1927,6 +1943,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             offline={offline}
             onDirty={(n, value) => setEditors((d) => ({ ...d, [n]: value }))}
             onBrowseLora={(payload) => setLoraDialog(payload)}
+            memory={memory}
           />
         ))}
 
