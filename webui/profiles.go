@@ -502,19 +502,30 @@ func (a *app) summary(name string) (profileSummary, error) {
 	})
 }
 
+func expandHomePath(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
 func (s *profileSummary) modelFiles(effective, own map[string]string) []pathCheckRequest {
 	if weights, ok := effective["weights"]; ok {
 		s.Weights = &weights
-		if info, err := os.Stat(*s.Weights); err == nil && info.Mode().IsRegular() {
-			s.Arch = readFafArch(weights)
+		wPath := expandHomePath(weights)
+		if info, err := os.Stat(wPath); err == nil && info.Mode().IsRegular() {
+			s.Arch = readFafArch(wPath)
 			size := info.Size()
 			s.WeightsOK, s.WeightsBytes = true, &size
 		}
 	}
 	var checks []pathCheckRequest
 	checkFile := func(key, path string) {
-		checks = append(checks, pathCheckRequest{Key: key, Path: path, Mode: "read"})
-		if !isFile(path) {
+		p := expandHomePath(path)
+		checks = append(checks, pathCheckRequest{Key: key, Path: p, Mode: "read"})
+		if !isFile(p) {
 			s.Missing = append(s.Missing, key)
 		}
 	}
@@ -523,7 +534,7 @@ func (s *profileSummary) modelFiles(effective, own map[string]string) []pathChec
 	mistral := s.Arch == "mistral5"
 	if !mistral && effective["ngram-in-ram"] == "on" {
 		if ngram, ok := effective["ngram"]; ok && ngram != "" {
-			if info, err := os.Stat(ngram); err == nil && info.Mode().IsRegular() {
+			if info, err := os.Stat(expandHomePath(ngram)); err == nil && info.Mode().IsRegular() {
 				size := info.Size()
 				s.NgramBytes, s.NgramInRAM = &size, true
 			}

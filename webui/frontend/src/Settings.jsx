@@ -32,7 +32,7 @@ import TextField from '@mui/material/TextField';
 import ToggleButton from '@mui/material/ToggleButton';
 import ToggleButtonGroup from '@mui/material/ToggleButtonGroup';
 import Typography from '@mui/material/Typography';
-import { useEffect, useEffectEvent, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { cardSurface, mono } from './theme.jsx';
 import { PermissionsAlert, PermissionsDialog } from './PermissionsHelp.jsx';
@@ -840,7 +840,7 @@ function Option({
             if (!q || state.inputValue === displayedPath) return opts;
             return opts.filter((o) => o.toLowerCase().includes(q));
           }}
-          renderOption={(props, opt) => (
+          renderOption={({ key, ...props }, opt) => (
             <Box component="li" {...props} key={opt} sx={{ fontFamily: mono, fontSize: '0.8125rem' }}>
               {opt}
             </Box>
@@ -891,7 +891,10 @@ function Option({
                           size="small"
                           variant="tonal"
                           onMouseDown={(e) => e.stopPropagation()}
-                          onClick={onBrowseLora}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onBrowseLora();
+                          }}
                           sx={{ ml: 0.5, px: 1.5, minHeight: 28, height: 28, whiteSpace: 'nowrap', flexShrink: 0 }}
                         >
                           Browse
@@ -1293,7 +1296,10 @@ function Editor({
     const same =
       next === original ||
       (original === null &&
-        (option.kind === 'onoff' || option.choices?.length > 0 || option.name === 'mtp-vocab-filter') &&
+        (option.kind === 'onoff' ||
+          option.kind === 'path_or_off' ||
+          option.choices?.length > 0 ||
+          option.name === 'mtp-vocab-filter') &&
         next === def);
     setChanges((current) => {
       const { [option.name]: _, ...rest } = current;
@@ -1736,6 +1742,7 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
   const [permsOpen, setPermsOpen] = useState(false);
   const [loraDialog, setLoraDialog] = useState(null);
   const [localPathsTick, setLocalPathsTick] = useState(0);
+  const lastNotifiedLoraJobRef = useRef('');
 
   const names = data?.profiles.map((p) => p.name) ?? [];
   const current = [selected, data?.engine.profile].find((n) => names.includes(n)) ?? names[0];
@@ -1943,7 +1950,14 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
             loraDialog.apply(val);
             setLoraDialog((prev) => (prev ? { ...prev, currentValue: val } : prev));
           }}
-          onPathsChanged={() => setLocalPathsTick((t) => t + 1)}
+          onPathsChanged={(completedJob) => {
+            if (completedJob?.state === 'complete' && completedJob.path) {
+              const jobKey = `${completedJob.repo || ''}|${completedJob.subfolder || ''}|${completedJob.path}|${completedJob.finished_at || ''}`;
+              if (lastNotifiedLoraJobRef.current === jobKey) return;
+              lastNotifiedLoraJobRef.current = jobKey;
+            }
+            setLocalPathsTick((t) => t + 1);
+          }}
         />
       )}
     </section>

@@ -572,3 +572,51 @@ func TestBracketedPasteInSettingsAndLoras(t *testing.T) {
 		t.Fatalf("loraInputMode direct paste: got %q", tu.loraInputBuf)
 	}
 }
+
+func TestSettingsSecretAPIKeyMaskedAndNoticeRedacted(t *testing.T) {
+	profDir := t.TempDir()
+	conf := "weights = /models/m/w.faf\napi-key = supersecret123\n"
+	confPath := filepath.Join(profDir, "test.conf")
+	if err := os.WriteFile(confPath, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := settingsState{
+		profileName: "test.conf",
+		confPath:    confPath,
+		rawText:     conf,
+		values:      map[string]string{"weights": "/models/m/w.faf", "api-key": "supersecret123"},
+		changes:     map[string]*string{},
+		options: []profiles.Option{
+			{Name: "api-key", Kind: "text", Secret: true, Default: "off"},
+		},
+		filter: "api-key",
+		loaded: true,
+	}
+	st.move(0)
+	tu := &tui{
+		tab:       tabSettings,
+		profDir:   profDir,
+		modelsDir: t.TempDir(),
+		loras:     newLoraTabState(),
+		settings:  st,
+		cols:      100,
+		rows:      20,
+	}
+	// Enter on secret api-key must start editBuf empty.
+	tu.handleKey(context.Background(), "enter")
+	if !tu.settings.editing || tu.settings.editBuf != "" {
+		t.Fatalf("expected empty editBuf for secret api-key, editing=%v buf=%q", tu.settings.editing, tu.settings.editBuf)
+	}
+	tu.handleKey(context.Background(), "paste:newsecret999")
+	rendered := strings.Join(tu.settings.renderSettingsLines(100, 15, false), "\n")
+	if strings.Contains(rendered, "newsecret999") {
+		t.Fatalf("expected secret masked while editing, got:\n%s", rendered)
+	}
+	tu.handleKey(context.Background(), "enter")
+	if strings.Contains(tu.notice, "newsecret999") {
+		t.Fatalf("expected secret redacted from notice bar, got %q", tu.notice)
+	}
+	if ptr := tu.settings.changes["api-key"]; ptr == nil || *ptr != "newsecret999" {
+		t.Fatalf("expected api-key change recorded, got %v", ptr)
+	}
+}

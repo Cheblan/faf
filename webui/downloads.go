@@ -274,10 +274,12 @@ func applyRepoFiles(m *modelBundle, info hfRepoInfo, wantedNames []string) error
 	for _, s := range info.Siblings {
 		byName[s.RFilename] = s
 	}
-	if m.pinnedRef != "" {
+	if info.SHA != "" {
+		m.Revision = info.SHA
+	} else if m.pinnedRef != "" {
 		m.Revision = m.pinnedRef
 	} else {
-		m.Revision = info.SHA
+		m.Revision = ""
 	}
 	m.Size = 0
 	files := make([]modelFile, 0, len(wantedNames))

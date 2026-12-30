@@ -662,7 +662,9 @@ func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights s
 		if err := ApplyRepoFiles(b, info, wanted); err != nil {
 			return nil, err
 		}
-		if gitRef != "" {
+		if info.SHA != "" {
+			b.Revision = info.SHA
+		} else if gitRef != "" {
 			b.Revision = gitRef
 		}
 		return b, nil
@@ -686,7 +688,9 @@ func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights s
 	if err := ApplyRepoFiles(b, info, wanted); err != nil {
 		return nil, err
 	}
-	if gitRef != "" {
+	if info.SHA != "" {
+		b.Revision = info.SHA
+	} else if gitRef != "" {
 		b.Revision = gitRef
 	}
 	return b, nil

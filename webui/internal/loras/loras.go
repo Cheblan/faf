@@ -35,7 +35,7 @@ const (
 	Subdir          = "loras"
 	ConfigMaxBytes  = 4 << 20   // 4 MiB, matches serve/lm_head_lora.cpp
 	WeightsMaxBytes = 2 << 30   // 2 GiB safety cap per adapter_model.safetensors
-	HeaderMaxBytes  = 128 << 20 // 128 MiB safetensors JSON header cap
+	HeaderMaxBytes  = 100 * 1000 * 1000 // 100 MB safetensors JSON header cap, matches formats/safetensors.cpp
 	SearchCacheTTL  = 10 * time.Minute
 	InspectCacheTTL = 15 * time.Minute
 	MaxRank         = 256
@@ -430,6 +430,16 @@ func (c *Client) recordRateLimit(resp *http.Response) RateLimit {
 			rl.ResetSeconds = &rlResetSecs
 			c.resetAt = now.Add(time.Duration(rlResetSecs) * time.Second)
 		}
+		if now.Before(c.hardUntil) {
+			rl.Limited = true
+			if c.hardUntil.After(c.resetAt) {
+				c.resetAt = c.hardUntil
+			}
+			hardLeft := int(math.Ceil(c.hardUntil.Sub(now).Seconds()))
+			if rl.ResetSeconds == nil || hardLeft > *rl.ResetSeconds {
+				rl.ResetSeconds = &hardLeft
+			}
+		}
 		rl.UpdatedAt = now.Unix()
 	}
 	c.rateLimit = rl
@@ -441,8 +451,9 @@ func (c *Client) SnapshotRateLimit() RateLimit {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	rl := c.rateLimit
+	now := time.Now()
 	if !c.resetAt.IsZero() {
-		rem := time.Until(c.resetAt)
+		rem := c.resetAt.Sub(now)
 		if rem <= 0 {
 			rl.Limited = false
 			rl.Remaining = nil
@@ -450,6 +461,13 @@ func (c *Client) SnapshotRateLimit() RateLimit {
 		} else {
 			left := int(math.Ceil(rem.Seconds()))
 			rl.ResetSeconds = &left
+		}
+	}
+	if now.Before(c.hardUntil) {
+		rl.Limited = true
+		hardLeft := int(math.Ceil(c.hardUntil.Sub(now).Seconds()))
+		if rl.ResetSeconds == nil || hardLeft > *rl.ResetSeconds {
+			rl.ResetSeconds = &hardLeft
 		}
 	}
 	return rl
@@ -640,8 +658,14 @@ func ResolveDir(managedRoot, repo, subfolder string) (dirName, destDir string) {
 	return dirName, destDir
 }
 
-// NormalizePath maps a trailing adapter_config.json or adapter_model.safetensors path to its parent directory.
+// NormalizePath expands a leading ~/ and maps a trailing adapter_config.json or adapter_model.safetensors path to its parent directory.
 func NormalizePath(p string) string {
+	p = strings.TrimSpace(p)
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = filepath.Join(home, p[2:])
+		}
+	}
 	clean := filepath.Clean(p)
 	base := filepath.Base(clean)
 	if base == "adapter_config.json" || base == "adapter_model.safetensors" {
@@ -1318,8 +1342,9 @@ func CheckSafetensorsHeader(path string) error {
 	if _, err := io.ReadFull(f, hdr); err != nil {
 		return errors.New("truncated safetensors header")
 	}
-	if !json.Valid(hdr) {
-		return errors.New("safetensors header is not valid JSON")
+	trimmed := bytes.TrimSpace(hdr)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(hdr) {
+		return errors.New("safetensors header is not a valid JSON object")
 	}
 	return nil
 }

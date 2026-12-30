@@ -227,11 +227,17 @@ func (t *tui) handleSettingsKey(ctx context.Context, k string) bool {
 			t.settings.editing = false
 			t.settings.editBuf = ""
 			if ok {
-				if errMsg := t.settings.setValue(opt.Name, raw); errMsg != "" {
+				if opt.Secret && raw == "" {
+					t.notice = opt.Name + " unchanged (use r to clear)"
+					t.noticeErr = false
+				} else if errMsg := t.settings.setValue(opt.Name, raw); errMsg != "" {
 					t.notice = opt.Name + ": " + errMsg
 					t.noticeErr = true
 				} else if raw == "" {
 					t.notice = opt.Name + ": reset to default (unsaved)"
+					t.noticeErr = false
+				} else if opt.Secret {
+					t.notice = opt.Name + " updated (unsaved)"
 					t.noticeErr = false
 				} else {
 					t.notice = opt.Name + " = " + raw + " (unsaved)"
@@ -352,7 +358,11 @@ func (t *tui) handleSettingsKey(ctx context.Context, k string) bool {
 		}
 		cur := t.settings.effectiveValue(opt.Name)
 		t.settings.editing = true
-		t.settings.editBuf = cur
+		if opt.Secret {
+			t.settings.editBuf = ""
+		} else {
+			t.settings.editBuf = cur
+		}
 		t.mu.Unlock()
 	case "a":
 		t.mu.Lock()
@@ -399,11 +409,10 @@ func (t *tui) handleSettingsKey(ctx context.Context, k string) bool {
 			t.mu.Unlock()
 			return false
 		}
-		// Ensure editor targets the loaded profile.
+		// Ensure editor targets the loaded profile without racing refresh().
 		found := false
-		for i, p := range t.profList {
+		for _, p := range t.profList {
 			if p.Name == name {
-				t.profSel = i
 				found = true
 				break
 			}
@@ -415,7 +424,7 @@ func (t *tui) handleSettingsKey(ctx context.Context, k string) bool {
 			return false
 		}
 		t.mu.Unlock()
-		t.editSelectedProfile(ctx)
+		t.editProfileByName(ctx, name)
 		t.mu.Lock()
 		fatal := t.fatalErr != nil
 		t.mu.Unlock()
@@ -788,12 +797,14 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 			case "query":
 				t.loras.query = val
 				t.loras.queryEdited = true
+				t.loras.subtab = 1
 				t.mu.Unlock()
 				t.startLoraSearch(ctx)
 				return false
 			case "base":
 				t.loras.baseRepo = val
 				t.loras.baseEdited = true
+				t.loras.subtab = 1
 				t.mu.Unlock()
 				t.startLoraSearch(ctx)
 				return false
@@ -917,6 +928,9 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 			t.setNotice("LoRA download cancelled", false)
 		}
 	case "g":
+		t.mu.Lock()
+		t.loras.subtab = 1
+		t.mu.Unlock()
 		t.startLoraSearch(ctx)
 	case "f", "/":
 		t.mu.Lock()
@@ -936,6 +950,7 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 	case "v":
 		t.mu.Lock()
 		t.loras.includeDeriv = !t.loras.includeDeriv
+		t.loras.subtab = 1
 		t.mu.Unlock()
 		t.startLoraSearch(ctx)
 	case "s":
@@ -948,11 +963,13 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 		default:
 			t.loras.sortBy = "downloads"
 		}
+		t.loras.subtab = 1
 		t.mu.Unlock()
 		t.startLoraSearch(ctx)
 	case "z":
 		t.mu.Lock()
 		t.loras.showZeroDL = !t.loras.showZeroDL
+		t.loras.subtab = 1
 		t.loras.searchSel = 0
 		t.loras.searchOffset = 0
 		t.mu.Unlock()

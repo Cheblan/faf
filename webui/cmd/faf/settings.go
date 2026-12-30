@@ -1000,7 +1000,11 @@ func (s *settingsState) renderSettingsLines(cols, maxRows int, color bool) []str
 		valCode := ""
 		if selected && s.editing {
 			valAvail := max(4, cols-4-labelW-2-1)
-			valText = leftTrunc(s.editBuf, valAvail) + "▏"
+			shown := s.editBuf
+			if opt.Secret {
+				shown = strings.Repeat("•", utf8.RuneCountInString(s.editBuf))
+			}
+			valText = leftTrunc(shown, valAvail) + "▏"
 		} else {
 			valText, _ = s.formatSettingValue(opt, effVal, isUnset, layout)
 			switch {

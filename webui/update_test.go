@@ -116,4 +116,21 @@ func TestUpdateCheckStrictlyOptInAndETagCached(t *testing.T) {
 	if resFail.Error == "" || resFail.CheckedAt != "" {
 		t.Fatalf("expected error with empty checked_at on 429, got %+v", resFail)
 	}
+	// Non-forced retry immediately after 429 must honor retryAfter backoff.
+	var failCalls atomic.Int32
+	failSrv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		failCalls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer failSrv2.Close()
+	a3, err := newApp(t.TempDir(), checker, "", "", "", t.TempDir(), newPodman("unused", "faf"))
+	must(t, err)
+	a3.updates.apiURL = failSrv2.URL
+	_, err = a3.saveWebuiConfig(nil, nil, nil, nil, nil, &on)
+	must(t, err)
+	_ = a3.updateStatus(context.Background(), false)
+	_ = a3.updateStatus(context.Background(), false)
+	if failCalls.Load() != 1 {
+		t.Fatalf("expected 429 backoff to suppress immediate retry, got %d calls", failCalls.Load())
+	}
 }

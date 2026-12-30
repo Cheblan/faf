@@ -452,8 +452,21 @@ func TestParseHFURLTreeAndResolveBundleRef(t *testing.T) {
 	if !strings.Contains(gotEscaped, "/api/models/owner/repo/revision/release%2Fv1") {
 		t.Fatalf("expected revisioned API path, got %q", gotEscaped)
 	}
-	if b.Revision != "release/v1" {
-		t.Fatalf("expected b.Revision=release/v1, got %q", b.Revision)
+	if b.Revision != "deadbeef0000" {
+		t.Fatalf("expected resolved commit SHA b.Revision=deadbeef0000, got %q", b.Revision)
+	}
+	clientNoSHA := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"sha":"","siblings":[{"rfilename":"weights.faf","size":10}]}`)),
+		}, nil
+	})}
+	bFallback, err := ResolveBundle(t.Context(), clientNoSHA, "https://huggingface.co", "https://huggingface.co/owner/repo/tree/release/v1", "")
+	if err != nil {
+		t.Fatalf("ResolveBundle fallback: %v", err)
+	}
+	if bFallback.Revision != "release/v1" {
+		t.Fatalf("expected fallback bFallback.Revision=release/v1 when sha empty, got %q", bFallback.Revision)
 	}
 }
 

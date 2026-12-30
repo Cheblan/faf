@@ -498,3 +498,40 @@ func TestSweepOrphanDirsAndDoOncePanicAndHFToken(t *testing.T) {
 		t.Fatalf("expected HF_TOKEN sent to https://huggingface.co:443, got %q", reqHTTPS.Header.Get("Authorization"))
 	}
 }
+
+func TestNormalizePathTildeAndHeaderObjectAndHardCooldown(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	got := NormalizePath("~/models/loras/demo/adapter_config.json")
+	want := filepath.Join(home, "models", "loras", "demo")
+	if got != want {
+		t.Fatalf("NormalizePath(~/...) = %q, want %q", got, want)
+	}
+
+	if HeaderMaxBytes != 100*1000*1000 {
+		t.Fatalf("HeaderMaxBytes = %d, want 100000000", HeaderMaxBytes)
+	}
+	badST := filepath.Join(t.TempDir(), "adapter_model.safetensors")
+	hdr := []byte(`["not-an-object"]`)
+	buf := make([]byte, 8+len(hdr))
+	buf[0] = byte(len(hdr))
+	copy(buf[8:], hdr)
+	if err := os.WriteFile(badST, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckSafetensorsHeader(badST); err == nil {
+		t.Fatal("expected non-object safetensors JSON header rejected")
+	}
+
+	c := NewClient()
+	h429 := make(http.Header)
+	h429.Set("Retry-After", "120")
+	c.RecordRateLimit(&http.Response{StatusCode: http.StatusTooManyRequests, Header: h429})
+	h200 := make(http.Header)
+	h200.Set("RateLimit", `"api";r=100;t=30`)
+	c.RecordRateLimit(&http.Response{StatusCode: http.StatusOK, Header: h200})
+	snap := c.SnapshotRateLimit()
+	if !snap.Limited || snap.ResetSeconds == nil || *snap.ResetSeconds < 100 {
+		t.Fatalf("expected active 429 cooldown preserved after in-flight 200 OK, got %+v", snap)
+	}
+}

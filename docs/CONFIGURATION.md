@@ -691,7 +691,7 @@ Not measured on Strix Halo yet, and to be filled in from the standard protocol (
 ### 7.5 Determinism and Caches
 - The delta kernel is deterministic (one thread owns a token id; a fixed `fma` chain over the rank), so greedy output with the adapter on is reproducible run to run. It is a different output from `off` by design.
 - `mtp_calib_cache.json` profiles are keyed by the adapter: the vocabulary key gains `+lora_<fingerprint>` (shape, scale and both tensors), so each adapter and strength calibrates once and profiles made without an adapter stay valid for `off`.
-- The Act-PCA basis (`<weights_basename>.pca_r1024.bin`, legacy `draft2s_pca_r1024.bin` read-only compat) is computed before the adapter is attached and does not depend on it. The prompt cache stores K/V state, not logits, and is shared between `on` and `off`.
+- The Act-PCA basis (`<weights_basename>.pca_r1024.bin`, legacy `draft2s_pca_r1024.bin` read-only compat) is computed before the adapter is attached and does not depend on it. Active LoRAs append `lora-<fingerprint>` to `state_fingerprint()`, so prompt-cache entries are partitioned per adapter and strength (`on` and `off` use separate subdirectories).
 
 ### 7.6 Tests
 - `test_lm_head_lora` (host only): the PEFT reader's checks on synthetic adapters and the reference arithmetic. With a downloaded adapter it also checks an independent NumPy evaluation: `python3 -I tools/lm_head_lora_ref.py <peft dir> /tmp/ref.bin && test_lm_head_lora --adapter <peft dir> --d <2048|2560> --ref /tmp/ref.bin`.

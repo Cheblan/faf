@@ -1269,10 +1269,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
             }
             vision_weights = vision_val;
         } else {
-            const size_t slash = weights.rfind('/');
-            FAF_CHECK(slash != std::string::npos && slash > 0, "faf-server: --weights '", weights,
-                        "' is not a plain path - can't find sibling vision.faf");
-            const std::string cand = weights.substr(0, slash) + "/vision.faf";
+            const std::filesystem::path w_dir = std::filesystem::path(weights).parent_path();
+            const std::string cand = w_dir.empty() ? "vision.faf" : (w_dir / "vision.faf").string();
             if (std::filesystem::is_regular_file(cand)) {
                 vision_weights = cand;
             } else {

@@ -160,10 +160,10 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
     : null;
   const missingWeights = Boolean(profile.missing?.includes('weights'));
   const hasFixableFiles = Boolean(profile.missing?.length || profile.path_issues?.length);
-  const accessOnly = !profile.missing?.length
-    && Boolean(profile.path_issues?.length)
-    && profile.path_issues.every((i) => i.status === 'permission_denied' || i.status === 'protect_home');
-  const fixLabel = missingWeights ? 'Download files' : accessOnly ? 'Fix file access' : 'Fix missing files';
+  const hasAccessIssue = Boolean(
+    profile.path_issues?.some((i) => i.status === 'permission_denied' || i.status === 'protect_home'),
+  );
+  const fixLabel = hasAccessIssue ? 'Fix file access' : missingWeights ? 'Download files' : 'Fix missing files';
 
   return (
     <Box
@@ -334,9 +334,9 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
               <Button
                 variant="contained"
                 size="small"
-                startIcon={missingWeights ? <DownloadRounded /> : <TuneRounded />}
+                startIcon={missingWeights && !hasAccessIssue ? <DownloadRounded /> : <TuneRounded />}
                 disabled={offline}
-                onClick={() => (missingWeights && onOpenDownloads ? onOpenDownloads() : onEdit(profile.name))}
+                onClick={() => (missingWeights && !hasAccessIssue && onOpenDownloads ? onOpenDownloads() : onEdit(profile.name))}
                 aria-label={`${fixLabel} for ${profile.name}`}
                 sx={{ minWidth: 94 }}
               >
@@ -671,7 +671,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
       )}
       {data && ['missing', 'unavailable'].includes(data.engine?.status) && !offline && (() => {
         const engine = data.engine;
-        const isSystemd = engine.runtime === 'systemd' || engine.runtime === 'systemd-user';
+        const isContainer = engine.runtime === 'podman' || engine.runtime === 'docker';
         const guidance = engine.guidance || (engine.runtime === 'podman'
           ? (engine.status === 'unavailable'
             ? 'systemctl --user enable --now podman.socket && webui/up.sh'
@@ -681,7 +681,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
         return (
           <Alert severity="warning" sx={{ mb: 1.5, '& .MuiAlert-message': { width: '100%' } }}>
             <Typography variant="subtitle2" sx={{ mb: 0.25 }}>
-              {engine.status === 'missing' && isSystemd
+              {engine.status === 'missing' && !isContainer
                 ? "Background engine service isn't installed or running yet"
                 : engine.status === 'missing'
                   ? "Background engine container isn't installed or running yet"

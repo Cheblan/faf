@@ -20,17 +20,20 @@ var buildVersion = "dev"
 const (
 	defaultReleasesAPIURL = "https://api.github.com/repos/Cheblan/faf/releases/latest"
 	updateCheckInterval   = 24 * time.Hour
+	updateErrorBackoff    = 15 * time.Minute
+	updateRateLimitBackoff = time.Hour
 )
 
 type updateChecker struct {
-	mu        sync.Mutex
-	client    http.Client
-	apiURL    string
-	etag      string
-	latest    string
+	mu         sync.Mutex
+	client     http.Client
+	apiURL     string
+	etag       string
+	latest     string
 	releaseURL string
-	checkedAt time.Time
-	lastErr   string
+	checkedAt  time.Time
+	retryAfter time.Time
+	lastErr    string
 }
 
 type updateStatusResponse struct {
@@ -104,7 +107,9 @@ func (a *app) updateStatus(ctx context.Context, force bool) updateStatusResponse
 
 	u := &a.updates
 	u.mu.Lock()
-	needFetch := force || u.checkedAt.IsZero() || time.Since(u.checkedAt) >= updateCheckInterval
+	now := time.Now().UTC()
+	backoffActive := !u.retryAfter.IsZero() && now.Before(u.retryAfter)
+	needFetch := force || (!backoffActive && (u.checkedAt.IsZero() || now.Sub(u.checkedAt) >= updateCheckInterval))
 	etag := u.etag
 	client := u.client
 	apiURL := u.endpoint()
@@ -123,14 +128,17 @@ func (a *app) updateStatus(ctx context.Context, force bool) updateStatusResponse
 			}
 			resp, doErr := client.Do(req)
 			u.mu.Lock()
+			attemptAt := time.Now().UTC()
 			if doErr != nil {
 				u.lastErr = "could not reach GitHub releases"
+				u.retryAfter = attemptAt.Add(updateErrorBackoff)
 			} else {
 				func() {
 					defer resp.Body.Close()
 					switch resp.StatusCode {
 					case http.StatusNotModified:
-						u.checkedAt = time.Now().UTC()
+						u.checkedAt = attemptAt
+						u.retryAfter = time.Time{}
 						u.lastErr = ""
 					case http.StatusOK:
 						var rel struct {
@@ -139,11 +147,13 @@ func (a *app) updateStatus(ctx context.Context, force bool) updateStatusResponse
 						}
 						if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&rel); err != nil {
 							u.lastErr = "invalid release response"
+							u.retryAfter = attemptAt.Add(updateErrorBackoff)
 							return
 						}
 						tag := strings.TrimSpace(strings.TrimPrefix(rel.TagName, "v"))
 						if tag == "" {
 							u.lastErr = "missing release tag"
+							u.retryAfter = attemptAt.Add(updateErrorBackoff)
 							return
 						}
 						u.latest = tag
@@ -151,12 +161,23 @@ func (a *app) updateStatus(ctx context.Context, force bool) updateStatusResponse
 						if et := resp.Header.Get("ETag"); et != "" {
 							u.etag = et
 						}
-						u.checkedAt = time.Now().UTC()
+						u.checkedAt = attemptAt
+						u.retryAfter = time.Time{}
 						u.lastErr = ""
 					case http.StatusForbidden, http.StatusTooManyRequests:
 						u.lastErr = "GitHub rate limit reached; try again later"
+						backoff := updateRateLimitBackoff
+						if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+							if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
+								if d := time.Duration(secs) * time.Second; d > backoff && d <= 24*time.Hour {
+									backoff = d
+								}
+							}
+						}
+						u.retryAfter = attemptAt.Add(backoff)
 					default:
 						u.lastErr = "GitHub returned HTTP " + strconv.Itoa(resp.StatusCode)
+						u.retryAfter = attemptAt.Add(updateErrorBackoff)
 					}
 				}()
 			}
@@ -164,6 +185,7 @@ func (a *app) updateStatus(ctx context.Context, force bool) updateStatusResponse
 		} else {
 			u.mu.Lock()
 			u.lastErr = errors.New("invalid update endpoint").Error()
+			u.retryAfter = time.Now().UTC().Add(updateErrorBackoff)
 			u.mu.Unlock()
 		}
 	}

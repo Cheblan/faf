@@ -625,8 +625,16 @@ func TestDownloadResolveRepoAuthErrorsAndPinnedRef(t *testing.T) {
 	}
 	m := modelBundle{Repo: "org/pinned", pinnedRef: "v1.2.3"}
 	must(t, applyRepoFiles(&m, info, []string{"weights.faf"}))
-	if m.Revision != "v1.2.3" {
-		t.Fatalf("expected pinned ref preserved, got %q", m.Revision)
+	if m.Revision != "deadbeef00001111222233334444555566667777" {
+		t.Fatalf("expected resolved commit SHA preserved over mutable ref, got %q", m.Revision)
+	}
+	// Fallback to pinnedRef only when the API response omits SHA.
+	infoNoSHA := info
+	infoNoSHA.SHA = ""
+	mFallback := modelBundle{Repo: "org/pinned", pinnedRef: "v1.2.3"}
+	must(t, applyRepoFiles(&mFallback, infoNoSHA, []string{"weights.faf"}))
+	if mFallback.Revision != "v1.2.3" {
+		t.Fatalf("expected pinned ref fallback when SHA is empty, got %q", mFallback.Revision)
 	}
 }
 

@@ -909,13 +909,33 @@ func (t *tui) editSelectedProfile(ctx context.Context) {
 		t.mu.Unlock()
 		return
 	}
-	p := t.profList[t.profSel]
+	name := t.profList[t.profSel].Name
 	t.mu.Unlock()
-	if p.Unreadable {
-		t.setNotice(p.Name+" unreadable — run: "+t.chmodHint(), true)
+	t.editProfileByName(ctx, name)
+}
+
+func (t *tui) editProfileByName(ctx context.Context, name string) {
+	t.mu.Lock()
+	var (
+		unreadable bool
+		found      bool
+	)
+	for _, row := range t.profList {
+		if row.Name == name {
+			unreadable = row.Unreadable
+			found = true
+			break
+		}
+	}
+	t.mu.Unlock()
+	if !found {
+		t.setNotice(fmt.Sprintf("profile %s not found in list", name), true)
 		return
 	}
-	name := p.Name
+	if unreadable {
+		t.setNotice(name+" unreadable — run: "+t.chmodHint(), true)
+		return
+	}
 	confPath := filepath.Join(t.profDir, name)
 	editor := resolveEditor()
 	if editor == "" {
@@ -1740,6 +1760,10 @@ func (t *tui) render() {
 		}
 	} else if t.pickOpen {
 		footer = "↑/↓ select · enter confirm · esc cancel"
+	} else if t.tab == tabSettings && t.settings.editing {
+		footer = "type value · enter apply · esc cancel"
+	} else if t.tab == tabSettings && t.settings.filtering {
+		footer = "type filter · enter apply · esc clear"
 	} else {
 		switch t.tab {
 		case tabProfiles:

@@ -151,6 +151,10 @@ function InspectDetails({ info }) {
   );
 }
 
+function sameRepo(a, b) {
+  return String(a || '').toLowerCase() === String(b || '').toLowerCase();
+}
+
 export default function LoraBrowser({ open, onClose, arch, profileName, weightsPath, modelId, currentValue, onSelect, onPathsChanged }) {
   const isMobile = useMediaQuery((theme) => theme.breakpoints.down('sm'));
   const [tab, setTab] = useState(0);
@@ -161,6 +165,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   const [nowMs, setNowMs] = useState(() => Date.now());
   const autoSearchedRef = useRef('');
   const directReqId = useRef(0);
+  const localReqId = useRef(0);
   const contentRef = useRef(null);
 
   function updateRateLimit(next) {
@@ -212,8 +217,10 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   }
 
   async function loadLocal() {
+    const reqId = ++localReqId.current;
     try {
       const data = await api(`/api/loras${buildContextQs()}`);
+      if (reqId !== localReqId.current) return;
       setLocal((prev) => mergeLocal(prev, data));
       setLocalErr('');
       if (data.rate_limit) updateRateLimit(data.rate_limit);
@@ -229,27 +236,31 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       }
       if (prevState.current === 'downloading' && data.job?.state && data.job.state !== 'downloading') {
         if (data.job.state === 'complete') {
-          onPathsChanged?.();
+          onPathsChanged?.(data.job);
           setSearchRes((prev) => {
             if (!prev?.items) return prev;
             return {
               ...prev,
               items: prev.items.map((it) =>
-                it.id === data.job.repo && (it.subfolder || '') === (data.job.subfolder || '')
+                sameRepo(it.id, data.job.repo) && (it.subfolder || '') === (data.job.subfolder || '')
                   ? { ...it, installed: true, local_path: data.job.path }
                   : it,
               ),
             };
           });
           setDirectInfo((prev) =>
-            prev && prev.repo === data.job.repo && (prev.subfolder || '') === (data.job.subfolder || '')
+            prev && sameRepo(prev.repo, data.job.repo) && (prev.subfolder || '') === (data.job.subfolder || '')
               ? { ...prev, installed: true, local_path: data.job.path }
               : prev,
           );
         }
+      } else if (data.job?.state === 'complete' && data.job.path) {
+        // Also notify parent if a download finished while the dialog was closed.
+        onPathsChanged?.(data.job);
       }
       prevState.current = data.job?.state || '';
     } catch (e) {
+      if (reqId !== localReqId.current) return;
       setLocalErr(e.message || 'Could not load local LoRAs.');
     }
   }
@@ -387,6 +398,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
         method: 'POST',
         body: { repo, revision, subfolder },
       });
+      localReqId.current++;
       setLocal((prev) => mergeLocal(prev, next));
       prevState.current = next.job?.state || 'downloading';
     } catch (err) {
@@ -398,7 +410,9 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   async function cancelDownload() {
     try {
       const next = await api(`/api/loras/download/cancel${buildContextQs()}`, { method: 'POST', body: {} });
+      localReqId.current++;
       setLocal((prev) => mergeLocal(prev, next));
+      prevState.current = next.job?.state || '';
     } catch (err) {
       setDlErr(err.message || 'Could not cancel download.');
     }
@@ -418,7 +432,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
           ...prev,
           items: prev.items.map((it) => {
             const matchPath = Boolean(entry.path && it.local_path === entry.path);
-            const matchRepoSub = Boolean(entry.repo && it.id === entry.repo && (it.subfolder || '') === entrySub);
+            const matchRepoSub = Boolean(entry.repo && sameRepo(it.id, entry.repo) && (it.subfolder || '') === entrySub);
             return matchPath || matchRepoSub ? { ...it, installed: false, local_path: undefined } : it;
           }),
         };
@@ -792,7 +806,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                       const info = inspections[key];
                       const isBusy = Boolean(inspectBusy[key]);
                       const iErr = inspectErrs[key];
-                      const localMatch = local?.items?.find((e) => e.repo === item.id && (e.subfolder || '') === sub);
+                      const localMatch = local?.items?.find((e) => sameRepo(e.repo, item.id) && (e.subfolder || '') === sub);
                       const isInstalled = hasMultiSub ? Boolean(localMatch) : (item.installed && (item.subfolder || '') === sub) || Boolean(localMatch);
                       const installedPath = localMatch?.path || item.local_path;
                       const showItemBase =
