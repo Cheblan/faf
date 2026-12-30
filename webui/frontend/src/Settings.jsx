@@ -1329,8 +1329,10 @@ function Editor({
       (original === null &&
         (option.kind === 'onoff' ||
           option.kind === 'path_or_off' ||
+          option.kind === 'text_or_off' ||
           option.choices?.length > 0 ||
-          option.name === 'mtp-vocab-filter') &&
+          option.name === 'mtp-vocab-filter' ||
+          option.name === 'uncensor-spec') &&
         next === def);
     setChanges((current) => {
       const { [option.name]: _, ...rest } = current;

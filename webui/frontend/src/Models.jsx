@@ -138,7 +138,7 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
     : null;
 
   const slotLabel = profile.slots
-    ? `${profile.slots} concurrent ${profile.slots === 1 ? 'chat' : 'chats'}${
+    ? `${profile.slots} concurrent ${Number(profile.slots) === 1 ? 'chat' : 'chats'}${
         profile.capacity ? ` · ${humanTokens(profile.capacity)} context each` : ''
       }${profile.total_capacity ? ` (${humanTokens(profile.total_capacity)} shared pool)` : ''}`
     : profile.total_capacity
@@ -704,9 +704,11 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
             {isCommand ? (
               <>
                 <Typography variant="body2" sx={{ mb: 0.5 }}>
-                  Run this command on the host to start or enable the engine service:
+                  {/\bstatus\b/i.test(guidance)
+                    ? 'Run this command on the host to check the engine service:'
+                    : 'Run this command on the host to start or enable the engine service:'}
                 </Typography>
-                <CopyBlock label="Start engine service" code={guidance} />
+                <CopyBlock label={/\bstatus\b/i.test(guidance) ? 'Check engine service' : 'Start engine service'} code={guidance} />
               </>
             ) : guidance ? (
               <Typography variant="body2">{guidance}</Typography>

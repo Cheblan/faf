@@ -563,10 +563,7 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		}
 		// Keep custom entry visible in download status while active / after finishing.
 		catalogIdx = slices.IndexFunc(d.models, func(e modelBundle) bool { return e.ID == m.ID })
-		if catalogIdx < 0 {
-			d.models = append(d.models, m)
-			catalogIdx = len(d.models) - 1
-		} else if req.VerifyOnly {
+		if catalogIdx >= 0 && req.VerifyOnly {
 			existing := d.models[catalogIdx]
 			sameRev := ref == "" || ref == existing.pinnedRef || ref == existing.Revision
 			if len(existing.Files) > 0 && sameRev {
@@ -583,6 +580,10 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 					return fail(400, "missing expected size/checksum for %s; download the model first", f.Name)
 				}
 			}
+		}
+		if catalogIdx < 0 {
+			d.models = append(d.models, m)
+			catalogIdx = len(d.models) - 1
 		}
 	} else {
 		catalogIdx = slices.IndexFunc(d.models, func(e modelBundle) bool { return e.ID == req.ID })

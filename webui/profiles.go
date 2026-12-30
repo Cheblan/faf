@@ -940,7 +940,7 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 		}
 	}
 	a.downloads.mu.Unlock()
-	if dlRunning && dlDir == dir {
+	if dlRunning && dlDir != "" && (dlDir == dir || strings.HasPrefix(dlDir, dir+string(filepath.Separator)) || strings.HasPrefix(dir, dlDir+string(filepath.Separator))) {
 		return fail(http.StatusConflict, "a download is running for %s; cancel it first", filepath.Base(dir))
 	}
 	a.loras.mu.Lock()

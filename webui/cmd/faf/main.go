@@ -947,7 +947,7 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 		linked := make(map[string][]string)
 		for _, p := range profs {
 			if p.Weights != "" {
-				d := filepath.Clean(filepath.Dir(p.Weights))
+				d := filepath.Clean(filepath.Dir(resolveWeightsPath(p.Weights, o.modelsDir)))
 				linked[d] = append(linked[d], p.Name)
 			}
 		}
@@ -1063,7 +1063,7 @@ func cmdModelsRM(o globalOpts, args []string) int {
 		return 1
 	}
 	for _, p := range profiles.List(o.profiles) {
-		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(p.Weights)) == target {
+		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(resolveWeightsPath(p.Weights, root))) == target {
 			emitErrorMsg(o, "faf models rm", fmt.Sprintf("%s is used by active profile %s", dirName, p.Name))
 			return 1
 		}

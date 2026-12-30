@@ -590,7 +590,7 @@ func (t *tui) refresh(ctx context.Context) {
 	linked := make(map[string][]string)
 	for _, p := range list {
 		if p.Weights != "" {
-			d := filepath.Clean(filepath.Dir(p.Weights))
+			d := filepath.Clean(filepath.Dir(resolveWeightsPath(p.Weights, t.modelsDir)))
 			linked[d] = append(linked[d], p.Name)
 		}
 	}
@@ -826,7 +826,7 @@ func (t *tui) promptDeleteModel(m models.LocalModel) {
 		return
 	}
 	for _, p := range t.profList {
-		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(p.Weights)) == cleanPath {
+		if p.Active && p.Weights != "" && filepath.Clean(filepath.Dir(resolveWeightsPath(p.Weights, t.modelsDir))) == cleanPath {
 			t.notice = "cannot delete " + m.Dir + " (used by active profile " + p.Name + ")"
 			t.noticeErr = true
 			t.mu.Unlock()

@@ -695,7 +695,7 @@ func ResolveHFInput(raw string) (repo, rev, sub string, err error) {
 		if uerr != nil {
 			return "", "", "", errors.New("invalid URL")
 		}
-		host := strings.ToLower(u.Host)
+		host := strings.ToLower(u.Hostname())
 		if host != "huggingface.co" && host != "www.huggingface.co" && host != "hf.co" {
 			return "", "", "", errors.New("URL must point to huggingface.co")
 		}

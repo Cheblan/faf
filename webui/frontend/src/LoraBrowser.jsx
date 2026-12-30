@@ -438,6 +438,11 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     try {
       await api(`/api/loras/${encodeURIComponent(entry.dir)}`, { method: 'DELETE' });
       if (currentValue === entry.path) onSelect('off');
+      setLocal((prev) =>
+        prev?.items
+          ? { ...prev, items: prev.items.filter((e) => e.path !== entry.path && e.dir !== entry.dir) }
+          : prev,
+      );
       setSearchRes((prev) => {
         if (!prev?.items) return prev;
         const entrySub = entry.subfolder || '';

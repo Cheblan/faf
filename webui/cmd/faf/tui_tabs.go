@@ -256,7 +256,11 @@ func (t *tui) saveSettings(ctx context.Context, restart bool) {
 				return "", err
 			}
 			sup := supclient.New(t.socket)
-			if status, err := sup.Status(ctx); err == nil && status.IsRunning() {
+			status, err := sup.Status(ctx)
+			if err != nil {
+				return "", fmt.Errorf("%s saved and activated, but supervisor status failed: %w", name, err)
+			}
+			if status.IsRunning() {
 				if err := sup.Restart(ctx); err != nil {
 					return "", err
 				}
@@ -532,8 +536,10 @@ func (t *tui) startLoraSearch(ctx context.Context) {
 		Limit:        50,
 	}
 	if opts.Base == "" && opts.Query == "" {
+		t.loras.searchErr = ""
 		t.mu.Unlock()
 		t.setNotice("set base repo (B) or search query (f) first", true)
+		t.render()
 		return
 	}
 	t.loras.searchBusy = true
@@ -552,11 +558,13 @@ func (t *tui) startLoraSearch(ctx context.Context) {
 		retrigger := t.loras.searchDirty
 		t.loras.searchDirty = false
 		t.loras.rateLimit = client.SnapshotRateLimit()
-		if err != nil {
+		if retrigger {
+			t.loras.searchErr = ""
+		} else if err != nil {
 			t.loras.searchErr = err.Error()
 			t.notice = err.Error()
 			t.noticeErr = true
-		} else if !retrigger {
+		} else {
 			t.loras.searchRes = &res
 			t.loras.searchSel = 0
 			t.loras.searchOffset = 0
@@ -622,6 +630,11 @@ func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub string) {
 	if t.loras.dlBusy {
 		t.mu.Unlock()
 		t.setNotice("a LoRA download is already running (press K to cancel)", true)
+		return
+	}
+	if t.loras.delBusy {
+		t.mu.Unlock()
+		t.setNotice("wait for LoRA deletion to finish", true)
 		return
 	}
 	dlCtx, cancel := context.WithCancel(ctx)
@@ -836,12 +849,17 @@ func (t *tui) deleteLoraDir(ctx context.Context, dirName string) {
 		}
 		inUseFn := loraInUseMap(ctx, o)
 		t.mu.Lock()
-		dlBusy = t.loras.dlBusy
-		t.mu.Unlock()
-		if dlBusy {
+		if t.loras.dlBusy {
+			t.mu.Unlock()
 			return "", errors.New("cancel active LoRA download before deleting")
 		}
-		if err := loras.DeleteLocal(managedRoot, dirName, inUseFn); err != nil {
+		t.loras.delBusy = true
+		t.mu.Unlock()
+		err := loras.DeleteLocal(managedRoot, dirName, inUseFn)
+		t.mu.Lock()
+		t.loras.delBusy = false
+		t.mu.Unlock()
+		if err != nil {
 			return "", err
 		}
 		t.refreshLoras(ctx)
@@ -956,16 +974,22 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 		t.mu.Lock()
 		if subtab == 0 && len(t.loras.local) > 0 {
 			t.loras.localSel = min(max(t.loras.localSel-1, 0), len(t.loras.local)-1)
-		} else if subtab == 1 && len(filtered) > 0 {
-			t.loras.searchSel = min(max(t.loras.searchSel-1, 0), len(filtered)-1)
+		} else if subtab == 1 {
+			cur := t.loras.filteredSearchItems()
+			if len(cur) > 0 {
+				t.loras.searchSel = min(max(t.loras.searchSel-1, 0), len(cur)-1)
+			}
 		}
 		t.mu.Unlock()
 	case "down", "j":
 		t.mu.Lock()
 		if subtab == 0 && len(t.loras.local) > 0 {
 			t.loras.localSel = min(max(t.loras.localSel+1, 0), len(t.loras.local)-1)
-		} else if subtab == 1 && len(filtered) > 0 {
-			t.loras.searchSel = min(max(t.loras.searchSel+1, 0), len(filtered)-1)
+		} else if subtab == 1 {
+			cur := t.loras.filteredSearchItems()
+			if len(cur) > 0 {
+				t.loras.searchSel = min(max(t.loras.searchSel+1, 0), len(cur)-1)
+			}
 		}
 		t.mu.Unlock()
 	case "0":

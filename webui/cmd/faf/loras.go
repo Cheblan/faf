@@ -697,6 +697,7 @@ type loraTabState struct {
 	dlCancel     context.CancelFunc
 	dlGen        uint64
 	dlBusy       bool
+	delBusy      bool
 	dlProg       loras.DownloadProgress
 	dlActiveRepo string
 	client       *loras.Client
