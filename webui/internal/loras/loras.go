@@ -699,9 +699,17 @@ func ResolveHFInput(raw string) (repo, rev, sub string, err error) {
 		if host != "huggingface.co" && host != "www.huggingface.co" && host != "hf.co" {
 			return "", "", "", errors.New("URL must point to huggingface.co")
 		}
-		segs := strings.Split(strings.Trim(u.Path, "/"), "/")
-		if len(segs) < 2 {
+		rawSegs := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
+		if len(rawSegs) < 2 {
 			return "", "", "", errors.New("Hugging Face URL must include owner/repo")
+		}
+		segs := make([]string, len(rawSegs))
+		for i, rs := range rawSegs {
+			dec, derr := url.PathUnescape(rs)
+			if derr != nil {
+				return "", "", "", errors.New("invalid URL encoding")
+			}
+			segs[i] = dec
 		}
 		repo = segs[0] + "/" + segs[1]
 		if !models.ValidHFRepo(repo) {

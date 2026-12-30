@@ -35,12 +35,32 @@ func (t *tui) globalOpts() globalOpts {
 
 func (t *tui) targetProfileNameLocked() string {
 	if t.settings.profileName != "" {
-		return t.settings.profileName
+		// If profile list has been loaded cleanly and no longer contains the cached profile,
+		// avoid staying stuck on a deleted profile.
+		if t.profErr == "" && len(t.profList) > 0 {
+			found := false
+			for _, p := range t.profList {
+				if p.Name == t.settings.profileName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.settings = settingsState{}
+			} else {
+				return t.settings.profileName
+			}
+		} else {
+			return t.settings.profileName
+		}
+	}
+	if t.active != "" {
+		return t.active
 	}
 	if len(t.profList) > 0 && t.profSel >= 0 && t.profSel < len(t.profList) && t.profList[t.profSel].Name != "" {
 		return t.profList[t.profSel].Name
 	}
-	return t.active
+	return ""
 }
 
 func (t *tui) ensureSettingsLoaded(name string) {
@@ -104,12 +124,14 @@ func (t *tui) refreshLoras(ctx context.Context) {
 	managedRoot, scanDirs := loraScanDirs(o)
 	inUse := loraInUseMap(ctx, o)
 	entries := loras.ListLocal(scanDirs, managedRoot, inUse)
+	activeStatus := loraActiveStatus(ctx, o)
 	t.mu.Lock()
 	if t.loras.client == nil {
 		t.loras = newLoraTabState()
 	}
 	t.loras.local = entries
 	t.loras.localErr = ""
+	t.loras.activeLoraDir = activeStatus.loraDir
 	if t.loras.localSel >= len(entries) {
 		t.loras.localSel = max(0, len(entries)-1)
 	}
@@ -128,7 +150,7 @@ func (t *tui) activeLoraPathLocked() string {
 	if t.settings.loaded {
 		return strings.TrimSpace(t.settings.effectiveValue("lora"))
 	}
-	return ""
+	return strings.TrimSpace(t.loras.activeLoraDir)
 }
 
 func (t *tui) saveSettings(ctx context.Context, restart bool) {
@@ -181,6 +203,7 @@ func (t *tui) saveSettings(ctx context.Context, restart bool) {
 				}
 				if archChanged {
 					t.settings.move(0)
+					t.loras.applyArchDefaults(st.arch)
 				}
 			}
 			t.mu.Unlock()
@@ -725,6 +748,7 @@ func (t *tui) applyLoraPath(ctx context.Context, path string) {
 				delete(t.settings.changes, "lora")
 				if archChanged {
 					t.settings.move(0)
+					t.loras.applyArchDefaults(st.arch)
 				}
 			} else {
 				t.settings.rawText = updated

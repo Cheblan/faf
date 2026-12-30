@@ -159,11 +159,20 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
         : download.label
     : null;
   const missingWeights = Boolean(profile.missing?.includes('weights'));
+  const hasChecksumMismatch = Boolean(profile.path_issues?.some((i) => i.status === 'checksum_mismatch'));
   const hasFixableFiles = Boolean(profile.missing?.length || profile.path_issues?.length);
-  const hasAccessIssue = Boolean(
+  const canFixAccess = engine?.runtime === 'supervisor' && !['unavailable', 'missing'].includes(engine.status);
+  const hasAccessIssue = canFixAccess && Boolean(
     profile.path_issues?.some((i) => i.status === 'permission_denied' || i.status === 'protect_home'),
   );
-  const fixLabel = hasAccessIssue ? 'Fix file access' : missingWeights ? 'Download files' : 'Fix missing files';
+  const opensDownloads = !hasAccessIssue && (hasChecksumMismatch || missingWeights);
+  const fixLabel = hasAccessIssue
+    ? 'Fix file access'
+    : hasChecksumMismatch
+      ? 'Repair files'
+      : missingWeights
+        ? 'Download files'
+        : 'Fix missing files';
 
   return (
     <Box
@@ -257,7 +266,15 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
                 }}
               >
                 <CheckRounded sx={{ fontSize: 14 }} />
-                Active ({state === 'Failed' ? 'failed' : 'stopped'})
+                Active ({offline
+                  ? 'offline'
+                  : engine.status === 'failed'
+                    ? 'failed'
+                    : engine.status === 'missing'
+                      ? 'service missing'
+                      : engine.status === 'unavailable'
+                        ? 'unavailable'
+                        : 'stopped'})
               </Box>
             )}
           </Box>
@@ -334,9 +351,9 @@ function ProfileRow({ profile, engine, offline, pending, download, onOpenDownloa
               <Button
                 variant="contained"
                 size="small"
-                startIcon={missingWeights && !hasAccessIssue ? <DownloadRounded /> : <TuneRounded />}
+                startIcon={opensDownloads ? <DownloadRounded /> : <TuneRounded />}
                 disabled={offline}
-                onClick={() => (missingWeights && !hasAccessIssue && onOpenDownloads ? onOpenDownloads() : onEdit(profile.name))}
+                onClick={() => (opensDownloads && onOpenDownloads ? onOpenDownloads() : onEdit(profile.name))}
                 aria-label={`${fixLabel} for ${profile.name}`}
                 sx={{ minWidth: 94 }}
               >

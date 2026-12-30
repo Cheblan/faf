@@ -969,7 +969,7 @@ func (a *app) deleteModelFolderLocked(dir string) error {
 			continue
 		}
 		ow := strings.TrimSpace(oeff["weights"])
-		if ow != "" && filepath.Clean(filepath.Dir(ow)) == dir {
+		if ow != "" && filepath.Clean(filepath.Dir(expandHomePath(ow))) == dir {
 			return fail(http.StatusConflict, "%s is using these weights; stop the engine first", other)
 		}
 	}

@@ -689,8 +689,9 @@ type loraTabState struct {
 	inspections  map[string]loras.InspectResult
 	inspectErrs  map[string]string
 	inspectBusy  map[string]bool
-	rateLimit    loras.RateLimit
-	confirmDel   string // managed directory name pending confirmation
+	rateLimit     loras.RateLimit
+	activeLoraDir string
+	confirmDel    string // managed directory name pending confirmation
 	defaultsArch string
 	dlCancel     context.CancelFunc
 	dlGen        uint64
@@ -776,7 +777,7 @@ func (s *loraTabState) lookupInspection(repo, subfolder string) (res loras.Inspe
 	return res, false, errMsg, busy
 }
 
-func (s *loraTabState) renderLoraLines(cols, maxRows int, color bool, activeLoraPath string, managedRoot string) []string {
+func (s *loraTabState) renderLoraLines(cols, maxRows int, color bool, activeLoraPath string, managedRoot string, targetProfile ...string) []string {
 	if maxRows <= 0 {
 		return nil
 	}
@@ -799,7 +800,11 @@ func (s *loraTabState) renderLoraLines(cols, maxRows int, color bool, activeLora
 		instLabel = ansiColor(color, "37", instLabel)
 		hfLabel = ansiColor(color, "30;48;2;238;119;152;1", hfLabel)
 	}
-	out := []string{"  " + instLabel + "  " + hfLabel}
+	header := "  " + instLabel + "  " + hfLabel
+	if len(targetProfile) > 0 && targetProfile[0] != "" {
+		header += "  " + ansiColor(color, "90", "→ "+targetProfile[0])
+	}
+	out := []string{truncANSI(header, cols)}
 
 	if s.subtab == 1 && maxRows >= 4 {
 		sortVal := nonEmpty(s.sortBy, "downloads")

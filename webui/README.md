@@ -211,9 +211,7 @@ append the one-time **Confirmation path** to your new forwarded URL. For example
 local port 15381 to server port 5381, open `http://localhost:15381` followed by that path.
 Keep the original tunnel open until you confirm. The panel does not change your firewall or tunnels.
 
-**Compose.** The listed interfaces belong to the container. To change only the host address or
-external port, edit the host mapping in [compose.yaml](../compose.yaml) and recreate the Web UI
-container. Changing the internal listener does not update the published ports.
+**Compose and containers.** Listener controls are locked inside containers because the listed interfaces belong to the container namespace. To change the host address or published port, edit the port mapping or environment in [compose.yaml](../compose.yaml) (or your container run flags) and recreate the Web UI container.
 
 ## What is where
 

@@ -620,3 +620,30 @@ func TestSettingsSecretAPIKeyMaskedAndNoticeRedacted(t *testing.T) {
 		t.Fatalf("expected api-key change recorded, got %v", ptr)
 	}
 }
+
+func TestTargetProfileActiveAndDeletedAndTotalCapacityValidation(t *testing.T) {
+	tu := &tui{
+		active:   "beta.conf",
+		profList: []profiles.Summary{{Name: "alpha.conf"}, {Name: "beta.conf"}},
+		profSel:  0,
+	}
+	if got := tu.targetProfileNameLocked(); got != "beta.conf" {
+		t.Fatalf("expected active profile beta.conf preferred over profList[0], got %q", got)
+	}
+	tu.settings = settingsState{profileName: "deleted.conf", loaded: true}
+	if got := tu.targetProfileNameLocked(); got != "beta.conf" {
+		t.Fatalf("expected deleted cached profile cleared to beta.conf, got %q", got)
+	}
+	if tu.settings.loaded || tu.settings.profileName != "" {
+		t.Fatalf("expected stale settings cleared, got loaded=%v profileName=%q", tu.settings.loaded, tu.settings.profileName)
+	}
+
+	optTC := profiles.Option{Name: "total-capacity", Kind: "int"}
+	eff := map[string]string{"slot-capacity": "262144"}
+	if msg := validateSettingValue(optTC, "65536", eff); msg == "" {
+		t.Fatal("expected total-capacity < slot-capacity rejected")
+	}
+	if msg := validateSettingValue(optTC, "0", eff); msg != "" {
+		t.Fatalf("expected total-capacity=0 (unconstrained) accepted, got %q", msg)
+	}
+}

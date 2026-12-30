@@ -188,7 +188,8 @@ func ValidDirName(name string) bool {
 // entry (so alternate weight packs reuse shared files), or Owner-Repo otherwise
 // to prevent collisions across different Hugging Face owners.
 func DirForRepo(repo string) string {
-	if cat, err := LoadCatalog(); err == nil {
+	cat, err := LoadCatalog()
+	if err == nil {
 		for _, e := range cat {
 			if strings.EqualFold(e.Repo, repo) && ValidDirName(e.Dir) {
 				return e.Dir
@@ -198,6 +199,21 @@ func DirForRepo(repo string) string {
 	dir := RepoDirName(repo)
 	if !ValidDirName(dir) {
 		return ""
+	}
+	// Disambiguate if a non-catalog Owner-Repo collides with a catalog directory
+	// or with another repo's hyphenated slug (e.g. a-b/c vs a/b-c).
+	if err == nil {
+		for _, e := range cat {
+			if strings.EqualFold(e.Dir, dir) && !strings.EqualFold(e.Repo, repo) {
+				sum := sha256.Sum256([]byte(strings.ToLower(repo)))
+				suffix := "-" + hex.EncodeToString(sum[:4])
+				base := dir
+				if len(base) > 220-len(suffix) {
+					base = base[:220-len(suffix)]
+				}
+				return base + suffix
+			}
+		}
 	}
 	return dir
 }

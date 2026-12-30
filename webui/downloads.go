@@ -566,9 +566,6 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		if catalogIdx < 0 {
 			d.models = append(d.models, m)
 			catalogIdx = len(d.models) - 1
-		} else {
-			d.models[catalogIdx].Revision = m.Revision
-			d.models[catalogIdx].pinnedRef = m.pinnedRef
 		}
 	} else {
 		catalogIdx = slices.IndexFunc(d.models, func(e modelBundle) bool { return e.ID == req.ID })
@@ -591,7 +588,6 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		defer d.mu.Unlock()
 		d.cancel = nil
 		d.models[catalogIdx].Files = m.Files
-		d.models[catalogIdx].Revision = m.Revision
 		d.models[catalogIdx].Size = m.Size
 		if m.Format != "" {
 			d.models[catalogIdx].Format = m.Format
@@ -599,6 +595,10 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		}
 		switch {
 		case err == nil:
+			if m.Custom {
+				d.models[catalogIdx].pinnedRef = m.pinnedRef
+			}
+			d.models[catalogIdx].Revision = m.Revision
 			d.job.State = "complete"
 			d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile, d.models[catalogIdx].badInfo = "", "", nil
 		case ctx.Err() != nil:
@@ -606,6 +606,10 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		default:
 			d.job.State, d.job.Error = "failed", err.Error()
 			if errors.Is(err, errExistingChecksum) || errors.Is(err, errIncompatibleFaf) {
+				if m.Custom {
+					d.models[catalogIdx].pinnedRef = m.pinnedRef
+				}
+				d.models[catalogIdx].Revision = m.Revision
 				p := filepath.Join(a.defaultScanDirs()[0], m.Dir, d.job.File)
 				if fi, serr := os.Lstat(p); serr == nil {
 					d.models[catalogIdx].Blocked, d.models[catalogIdx].badFile, d.models[catalogIdx].badInfo = err.Error(), d.job.File, fi

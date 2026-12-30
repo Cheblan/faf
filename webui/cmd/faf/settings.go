@@ -159,6 +159,13 @@ func validateSettingValue(opt profiles.Option, raw string, effective map[string]
 			}
 		}
 	}
+	if opt.Name == "total-capacity" && n > 0 && effective != nil {
+		if rawSC := strings.TrimSpace(effective["slot-capacity"]); rawSC != "" {
+			if sc, err := strconv.ParseFloat(rawSC, 64); err == nil && !math.IsNaN(sc) && !math.IsInf(sc, 0) && n < sc {
+				return fmt.Sprintf("Must be ≥ slot context (%s tokens), or 0 for unconstrained.", formatSettingBound(sc))
+			}
+		}
+	}
 	return ""
 }
 
@@ -212,6 +219,7 @@ type settingsState struct {
 	options     []profiles.Option
 	aliases     map[string]string
 	arch        string
+	modelsDir   string
 	showAdv     bool
 	filter      string
 	sel         int
@@ -267,6 +275,7 @@ func (s settingsState) clone() settingsState {
 func (s *settingsState) load(profDir, name, checker, modelsDir string) error {
 	s.profileName = name
 	s.confPath = filepath.Join(profDir, name)
+	s.modelsDir = modelsDir
 	s.rawText = ""
 	s.values = map[string]string{}
 	s.changes = map[string]*string{}
@@ -677,7 +686,7 @@ func (s *settingsState) saveWithActive(profDir, checker string) (wasActive bool,
 	s.values = profiles.ParseConf(updatedText, s.aliases)
 	s.changes = map[string]*string{}
 	if archAffected {
-		s.arch = inferSettingsArch(s.profileName, s.values["weights"], s.values["model-id"], "")
+		s.arch = inferSettingsArch(s.profileName, s.values["weights"], s.values["model-id"], s.modelsDir)
 		s.move(0)
 	}
 	return wasActive, nil

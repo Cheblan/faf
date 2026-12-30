@@ -43,9 +43,10 @@ type loraDownloadJob struct {
 	State     string `json:"state,omitempty"` // "downloading", "complete", "failed", "cancelled"
 	Phase     string `json:"phase,omitempty"` // "config", "weights", "finalizing"
 	File      string `json:"file,omitempty"`
-	Bytes     int64  `json:"bytes"`
-	Total     int64  `json:"total"`
-	Error     string `json:"error,omitempty"`
+	Bytes      int64  `json:"bytes"`
+	Total      int64  `json:"total"`
+	FinishedAt int64  `json:"finished_at,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 type loraManager struct {
@@ -242,6 +243,7 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 			a.loras.job.State = "complete"
 			a.loras.job.Phase = ""
 			a.loras.job.File = ""
+			a.loras.job.FinishedAt = time.Now().UnixNano()
 			a.loras.job.Error = ""
 		}
 		a.loras.mu.Unlock()

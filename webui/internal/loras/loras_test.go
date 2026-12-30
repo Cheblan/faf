@@ -534,4 +534,9 @@ func TestNormalizePathTildeAndHeaderObjectAndHardCooldown(t *testing.T) {
 	if !snap.Limited || snap.ResetSeconds == nil || *snap.ResetSeconds < 100 {
 		t.Fatalf("expected active 429 cooldown preserved after in-flight 200 OK, got %+v", snap)
 	}
+
+	repo, rev, sub, err := ResolveHFInput("https://huggingface.co/owner/repo/tree/feature%2Ffoo/sub-dir")
+	if err != nil || repo != "owner/repo" || rev != "feature/foo" || sub != "sub-dir" {
+		t.Fatalf("ResolveHFInput(%%2F branch) = (%q, %q, %q, %v)", repo, rev, sub, err)
+	}
 }

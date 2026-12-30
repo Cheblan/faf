@@ -370,6 +370,7 @@ function Option({
   const [reveal, setReveal] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
   const [cleared, setCleared] = useState(false);
+  const [focused, setFocused] = useState(false);
   useEffect(() => {
     setCleared(false);
   }, [resetKey]);
@@ -385,6 +386,9 @@ function Option({
   const mark = changed ? (unset ? 'resets to default' : 'changed') : null;
   const limits = isNumber(option) && range(option);
   const isOffSentinel = (option.name === 'lora' || option.name === 'api-key') && (value === 'off' || value == null || value === '');
+  useEffect(() => {
+    if (option.secret && isOffSentinel) setReveal(false);
+  }, [option.secret, isOffSentinel]);
 
   const showReset =
     (!unset && !isDefault) ||
@@ -815,7 +819,7 @@ function Option({
   const isPathOption = option.kind === 'path' || option.kind === 'path_or_off';
   const pathOptions = isPathOption ? (paths?.[option.name] ?? []).filter((p) => !(option.name === 'lora' && p === 'off')) : [];
   if (isPathOption && pathOptions.length > 0) {
-    const displayedPath = option.name === 'lora' && isOffSentinel ? '' : (value ?? '');
+    const displayedPath = option.name === 'lora' && isOffSentinel && !focused ? '' : (value ?? '');
     return (
       <Box sx={wrapSx}>
         {header}
@@ -860,6 +864,14 @@ function Option({
               error={Boolean(error)}
               helperText={error || undefined}
               autoComplete="off"
+              onFocus={(e) => {
+                setFocused(true);
+                params.onFocus?.(e);
+              }}
+              onBlur={(e) => {
+                setFocused(false);
+                params.onBlur?.(e);
+              }}
               slotProps={{
                 htmlInput: {
                   ...params.slotProps?.htmlInput,
@@ -893,6 +905,7 @@ function Option({
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
+                            setSelectOpen(false);
                             onBrowseLora();
                           }}
                           sx={{ ml: 0.5, px: 1.5, minHeight: 28, height: 28, whiteSpace: 'nowrap', flexShrink: 0 }}
@@ -913,17 +926,18 @@ function Option({
   }
 
   const editableDefault = !option.secret && !isPathOption && option.name !== 'api-key' && option.name !== 'uncensor-spec' && def != null && def !== '';
+  const suppressOff = !focused && isOffSentinel;
   const displayedValue =
-    option.name === 'lora' && isOffSentinel
+    option.name === 'lora' && suppressOff
       ? ''
-      : option.name === 'api-key' && isOffSentinel
+      : option.name === 'api-key' && suppressOff
         ? ''
-        : option.name === 'uncensor-spec' && (value == null || value === '' || value === 'builtin')
+        : option.name === 'uncensor-spec' && (value == null || value === '' || (!focused && value === 'builtin'))
           ? ''
           : cleared && value == null
             ? ''
             : (value ?? (editableDefault ? def : ''));
-  const maskPassword = option.secret && !reveal && !(option.name === 'api-key' && isOffSentinel);
+  const maskPassword = option.secret && !reveal && !(option.name === 'api-key' && suppressOff);
 
   return (
     <Box sx={wrapSx}>
@@ -935,6 +949,8 @@ function Option({
         type={maskPassword ? 'password' : 'text'}
         value={displayedValue}
         placeholder={editableDefault ? (cleared ? def : undefined) : defDisplay}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
         onChange={(e) => {
           setCleared(e.target.value === '');
           onChange(e.target.value);
@@ -1955,6 +1971,8 @@ export default function Settings({ active, data, offline, selected, onSelect, sc
               const jobKey = `${completedJob.repo || ''}|${completedJob.subfolder || ''}|${completedJob.path}|${completedJob.finished_at || ''}`;
               if (lastNotifiedLoraJobRef.current === jobKey) return;
               lastNotifiedLoraJobRef.current = jobKey;
+            } else {
+              lastNotifiedLoraJobRef.current = '';
             }
             setLocalPathsTick((t) => t + 1);
           }}

@@ -1083,6 +1083,11 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 				if err := profiles.Delete(t.profDir, name); err != nil {
 					return "", err
 				}
+				t.mu.Lock()
+				if t.settings.profileName == name {
+					t.settings = settingsState{}
+				}
+				t.mu.Unlock()
 				return "deleted " + name, nil
 			})
 		} else {
@@ -1853,7 +1858,7 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 	case tabSettings:
 		return t.settings.renderSettingsLines(cols, maxRows, !t.noColor)
 	case tabLoras:
-		return t.loras.renderLoraLines(cols, maxRows, !t.noColor, t.activeLoraPathLocked(), filepath.Join(t.modelsDir, loras.Subdir))
+		return t.loras.renderLoraLines(cols, maxRows, !t.noColor, t.activeLoraPathLocked(), filepath.Join(t.modelsDir, loras.Subdir), t.targetProfileNameLocked())
 	case tabStatus:
 		st := "unreachable"
 		if t.status != nil {

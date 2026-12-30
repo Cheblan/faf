@@ -62,7 +62,7 @@ export default function SetupWizard({ open, initialStep = 0, config, configError
   const scanDirs = config?.scan_dirs ?? [];
   const statuses = config?.scan_dir_status ?? scanDirs.map((path) => ({ path, exists: false, readable: false, models: 0 }));
   const firstRun = config ? !config.setup_done : false;
-  const modelsRoot = downloadRoot || config?.models_dir;
+  const modelsRoot = downloadRoot || config?.default_scan_dirs?.[0];
 
   function changeStep(next) {
     setError(null);

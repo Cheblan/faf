@@ -236,8 +236,19 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 				verifiedHash = true
 			}
 		} else if errors.Is(perr, errNoRangeSupport) {
-			// Server rejected or ignored Range; fall back cleanly to single-stream.
+			// Server rejected or ignored Range; reset the sparse partial file and fall back cleanly to single-stream.
 			_ = dir.Remove(stateName)
+			if err := file.Truncate(0); err != nil {
+				return FetchResult{}, err
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				return FetchResult{}, err
+			}
+			st, err := file.Stat()
+			if err != nil {
+				return FetchResult{}, err
+			}
+			info = st
 			useParallel = false
 		} else {
 			return FetchResult{}, perr
