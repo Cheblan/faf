@@ -561,7 +561,6 @@ faf_add_exe(test_wan_video_backend faf_serve_video)
 # End-to-end LTX-2.5 video backend test (Gemma4 TE -> connectors -> DiT -> VAE -> GIF). FAF_LTX2_TEST_TOKENS
 # (or the golden_tokens_dir arg) optionally bypasses the TE with pre-computed connector tokens.
 faf_add_exe(test_ltx_video_backend faf_serve_video)
-faf_add_exe(bench_moe_uniq faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_dit_gemm faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_dit_attn faf_kernels faf_formats faf_runtime)
 add_executable(bench_wmma_peak tools/bench_wmma_peak.hip)
