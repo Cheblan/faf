@@ -6,7 +6,7 @@
 // Config: the same key = value format as the chat server; the video-gen* keys point at the Wan
 // stack (video-gen = on, video-gen-dir, video-tokenizer).
 //
-// Usage: faf_video --config PATH [--name value ...] | --print-config
+// Usage: faf-video --config PATH [--name value ...] | --print-config
 
 #include "serve/http_server.hpp"
 #include "serve/log.hpp"
@@ -28,7 +28,7 @@ std::string models_dir() {
     const char *env = std::getenv("FAF_MODELS_DIR");
     if (env && *env) return env;
     const char *home = std::getenv("HOME");
-    FAF_CHECK(home && *home, "faf_video: neither FAF_MODELS_DIR nor HOME is set");
+    FAF_CHECK(home && *home, "faf-video: neither FAF_MODELS_DIR nor HOME is set");
     return std::string(home) + "/models/strix-infer";
 }
 
@@ -44,14 +44,14 @@ int main(int argc, char **argv) {
         ServerSettings settings(faf_server_options(models_dir()));
         settings.load(std::vector<std::string>(argv + 1, argv + argc));
         if (settings.help()) {
-            std::fputs(settings.usage("faf_video").c_str(), stdout);
+            std::fputs(settings.usage("faf-video").c_str(), stdout);
             return 0;
         }
         if (settings.print_config()) {
             std::fputs(settings.render().c_str(), stdout);
             return 0;
         }
-        FAF_CHECK(settings.on("video-gen"), "faf_video: video-gen = on is required (this binary is the video role)");
+        FAF_CHECK(settings.on("video-gen"), "faf-video: video-gen = on is required (this binary is the video role)");
 
         ServerConfig cfg;
         cfg.host = settings.text("host");
@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
         cfg.defaults.top_p = settings.number("top-p");
 
         const std::string vid_model = settings.text("video-gen-model");
-        FAF_CHECK(vid_model == "wan" || vid_model == "ltx", "faf_video: video-gen-model must be 'wan' or 'ltx', got '",
+        FAF_CHECK(vid_model == "wan" || vid_model == "ltx", "faf-video: video-gen-model must be 'wan' or 'ltx', got '",
                     vid_model, "'");
         const std::string vid_dir = settings.text("video-gen-dir");
 
@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
             const std::string ltx_vae = vid_dir + "/ltx2_vae.faf";
             const std::string ltx_norm = vid_dir + "/ltx2_vae_norm.bin";
             for (const std::string &need : {ltx_tok, ltx_txt, ltx_conn, ltx_dit, ltx_vae, ltx_norm})
-                FAF_CHECK(std::filesystem::is_regular_file(need), "faf_video: ", need, " is missing");
+                FAF_CHECK(std::filesystem::is_regular_file(need), "faf-video: ", need, " is missing");
             video_backend = make_ltx_video_gen_backend(ltx_tok, ltx_txt, ltx_conn, ltx_dit, ltx_vae, ltx_norm);
             slog(LogLevel::Info, "startup: video role - %s (tokenizer %s)", video_backend->describe().c_str(),
                  ltx_tok.c_str());
@@ -89,7 +89,7 @@ int main(int argc, char **argv) {
             const std::string vid_dit = vid_dir + "/wan_dit.faf";
             const std::string vid_vae = vid_dir + "/wan_vae.faf";
             for (const std::string &need : {vid_tok, vid_txt, vid_dit, vid_vae})
-                FAF_CHECK(std::filesystem::is_regular_file(need), "faf_video: ", need, " is missing");
+                FAF_CHECK(std::filesystem::is_regular_file(need), "faf-video: ", need, " is missing");
             video_backend = make_wan_video_gen_backend(vid_tok, vid_txt, vid_dit, vid_vae);
             slog(LogLevel::Info, "startup: video role - %s (tokenizer %s)", video_backend->describe().c_str(),
                  vid_tok.c_str());

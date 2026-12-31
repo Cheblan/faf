@@ -7,7 +7,7 @@
 // Config: the same key = value format as the chat server; the image-gen* keys point at the
 // Qwen-Image stack (image-gen = on, image-gen-dir, image-tokenizer).
 //
-// Usage: faf_image --config PATH [--name value ...] | --print-config
+// Usage: faf-image --config PATH [--name value ...] | --print-config
 
 #include "serve/gen_backend.hpp"
 #include "serve/http_server.hpp"
@@ -29,7 +29,7 @@ std::string models_dir() {
     const char *env = std::getenv("FAF_MODELS_DIR");
     if (env && *env) return env;
     const char *home = std::getenv("HOME");
-    FAF_CHECK(home && *home, "faf_image: neither FAF_MODELS_DIR nor HOME is set");
+    FAF_CHECK(home && *home, "faf-image: neither FAF_MODELS_DIR nor HOME is set");
     return std::string(home) + "/models/strix-infer";
 }
 
@@ -45,14 +45,14 @@ int main(int argc, char **argv) {
         ServerSettings settings(faf_server_options(models_dir()));
         settings.load(std::vector<std::string>(argv + 1, argv + argc));
         if (settings.help()) {
-            std::fputs(settings.usage("faf_image").c_str(), stdout);
+            std::fputs(settings.usage("faf-image").c_str(), stdout);
             return 0;
         }
         if (settings.print_config()) {
             std::fputs(settings.render().c_str(), stdout);
             return 0;
         }
-        FAF_CHECK(settings.on("image-gen"), "faf_image: image-gen = on is required (this binary is the image role)");
+        FAF_CHECK(settings.on("image-gen"), "faf-image: image-gen = on is required (this binary is the image role)");
 
         ServerConfig cfg;
         cfg.host = settings.text("host");
@@ -73,14 +73,14 @@ int main(int argc, char **argv) {
             const std::string flux2_txt = gen_dir + "/flux2_txt.faf";
             const std::string flux2_vae = gen_dir + "/flux2_vae.faf";
             for (const std::string &need : {gen_tok, flux2_txt, flux2_dit, flux2_vae})
-                FAF_CHECK(std::filesystem::is_regular_file(need), "faf_image: ", need, " is missing");
+                FAF_CHECK(std::filesystem::is_regular_file(need), "faf-image: ", need, " is missing");
             gen_backend = make_flux2_gen_backend(gen_tok, flux2_txt, flux2_dit, flux2_vae);
         } else {
             const std::string gen_txt = gen_dir + "/qwen_image_txt.faf";
             const std::string gen_dit = gen_dir + "/qwen_image_dit.faf";
             const std::string gen_vae = gen_dir + "/qwen_image_vae.faf";
             for (const std::string &need : {gen_tok, gen_txt, gen_dit, gen_vae})
-                FAF_CHECK(std::filesystem::is_regular_file(need), "faf_image: ", need, " is missing");
+                FAF_CHECK(std::filesystem::is_regular_file(need), "faf-image: ", need, " is missing");
             gen_backend = make_qwen_image_gen_backend(gen_tok, gen_txt, gen_dit, gen_vae);
         }
         cfg.gen = gen_backend.get();
