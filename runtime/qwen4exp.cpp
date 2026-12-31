@@ -2705,7 +2705,9 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 bool all_fused_wmma = (act == Act::BF16 && wmma);
                 for (const Run &r : runs)
                     if (r.Tr < kWmmaMinTokens) all_fused_wmma = false;
-                gdn_out_packed = all_fused_wmma && !probe && !m_.has_hidden_lora() && runs.size() == 1 &&
+                gdn_out_packed = all_fused_wmma && !probe &&
+                                 !(m_.has_hidden_lora() && m_.lora().has(i, LoraTargetKind::OutProj)) &&
+                                 runs.size() == 1 &&
                                  T >= 512 && (T & 15) == 0 && (D.gz & 63) == 0 && l.out_proj.bits != 10 &&
                                  x_packed_.size() >= (size_t)(t_pad * D.gz) &&
                                  expand_ws_.size() >= (size_t)(128 * D.gz);
@@ -3131,7 +3133,9 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                     // Skip out_t_pad on 4tok_g12 (BF16 KV, G=12, pos0+T <= 32768): fused pack regressed 4tok_g12
                     // (-4.0 ms/chunk in bench_attn_pack2), while partial (KV8 or >32768) gained +10.8 ms/chunk.
                     const bool is_4tok_g12 = !q8 && ((D.hq / D.hkv) == 12) && (r.p + r.Tr <= 32768);
-                    attn_out_packed = wmma_attn && !probe && !m_.has_hidden_lora() && runs.size() == 1 &&
+                    attn_out_packed = wmma_attn && !probe &&
+                                      !(m_.has_hidden_lora() && m_.lora().has(i, LoraTargetKind::OProj)) &&
+                                      runs.size() == 1 &&
                                       !is_4tok_g12 &&
                                       T >= 512 && (T & 15) == 0 && (D.hq * hd & 63) == 0 && l.o_proj.bits != 10 &&
                                       x_packed_.size() >= (size_t)(t_pad * D.hq * hd) &&
