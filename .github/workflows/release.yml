@@ -24,7 +24,7 @@ permissions:
 jobs:
   build-packages-stage:
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    runs-on: faf-release
+    runs-on: faf-pr
     env:
       CCACHE_DIR: /tmp/ccache
     steps:
