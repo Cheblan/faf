@@ -132,7 +132,8 @@ KvPagePool::KvPagePool(const KvPoolSpec &spec, int64_t pool_capacity_tokens, boo
     page_bytes_ = L.page_bytes;
 
     total_pages_ = (pool_capacity_tokens + kKvPageSize - 1) / kKvPageSize;
-    FAF_CHECK(total_pages_ <= INT32_MAX, "KvPagePool: total_pages ", total_pages_, " exceeds int32");
+    FAF_CHECK(total_pages_ <= INT32_MAX / kKvPageSize, "KvPagePool: total_pages ", total_pages_,
+              " - the attention kernels pack page id * ", kKvPageSize, " + row into an int32");
 
     const size_t bytes = (size_t)total_pages_ * page_bytes_;
     slab_ = DeviceBuffer<uint8_t>(bytes, "kv_page_pool");
