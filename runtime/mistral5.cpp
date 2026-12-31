@@ -1706,13 +1706,20 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
         const int64_t f_sub_sh = (cur_block_idx_ >= 0 && (size_t)cur_block_idx_ < block_ffn_sub_.size()) ? block_ffn_sub_[(size_t)cur_block_idx_] : -1;
         const bool has_sh_w1_lora = (f_sub_sh >= 0) && model_.has_hidden_lora() && model_.lora().has(f_sub_sh, LoraTargetKind::MistralSharedW1);
         const bool has_sh_w2_lora = (f_sub_sh >= 0) && model_.has_hidden_lora() && model_.lora().has(f_sub_sh, LoraTargetKind::MistralSharedW2);
-        run_linear(f_in, b.shared_w1, moe_h_.get(), T, act);
+        // On decode (T <= 32) routed_stream_ may run concurrently and own moe_h_; use a tiny dedicated buffer.
+        void *sh_h = moe_h_.get();
+        if ((has_sh_w1_lora || has_sh_w2_lora) && T <= 32) {
+            const size_t need = static_cast<size_t>(32 * dm.exp_hidden) * static_cast<size_t>(elem_bytes_);
+            if (shared_lora_h_.size() < need) shared_lora_h_ = DeviceBuffer<uint8_t>(need, "mistral5.shared_lora_h");
+            sh_h = shared_lora_h_.get();
+        }
+        run_linear(f_in, b.shared_w1, sh_h, T, act);
         if (has_sh_w1_lora)
-            model_.lora().apply(f_sub_sh, LoraTargetKind::MistralSharedW1, f_in, moe_h_.get(), T, dm.exp_hidden, 0, act, act, lora_z_, stream_);
-        clamped_relu2(moe_h_.get(), moe_h_.get(), T * dm.exp_hidden, dm.clamp_scale, act, stream_);
-        run_linear(moe_h_.get(), b.shared_w2, out, T, act);
+            model_.lora().apply(f_sub_sh, LoraTargetKind::MistralSharedW1, f_in, sh_h, T, dm.exp_hidden, 0, act, act, lora_z_, stream_);
+        clamped_relu2(sh_h, sh_h, T * dm.exp_hidden, dm.clamp_scale, act, stream_);
+        run_linear(sh_h, b.shared_w2, out, T, act);
         if (has_sh_w2_lora)
-            model_.lora().apply(f_sub_sh, LoraTargetKind::MistralSharedW2, moe_h_.get(), out, T, dm.d, 0, act, act, lora_z_, stream_);
+            model_.lora().apply(f_sub_sh, LoraTargetKind::MistralSharedW2, sh_h, out, T, dm.d, 0, act, act, lora_z_, stream_);
     }
 }
 
@@ -1745,8 +1752,9 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
     // single-stream LaunchLanes). The routed experts read only s_in_buf_, which the first launch below writes. The HT4
     // shared expert keeps to ht4_sc_ on decode (T <= 16) and reuses moe_h_ on prefill (T > 32), so prefill RoutedFork
     // joins before run_moe_ffn while decode RoutedFork / LaunchLanes join after it (before routed_out_ is read).
-    const bool shared_rot = !has_shared_lora && bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
-                            b.shared_w1.bits == 10 && b.shared_w2.bits == 10;
+    const bool can_routed_fork = bi.ffn == 'E' && b.moe_down_proj.bits != 10 && b.moe_up_proj.bits != 10 &&
+                                 b.shared_w1.bits == 10 && b.shared_w2.bits == 10;
+    const bool shared_rot = !has_shared_lora && can_routed_fork;
     RoutedFork routed(*this);
     // A prefill chunk keeps one launch after another, whatever its size.
     const bool decode = (save_verify || T == 1) && T <= kMaxOverlapRows;
@@ -1755,7 +1763,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         return e == nullptr || std::strcmp(e, "0") != 0;
     }();
     const bool use_decode_fork =
-        m5_decode_fork && routed_stream_ != nullptr && decode && shared_rot && bi.mixer == 'M' &&
+        m5_decode_fork && routed_stream_ != nullptr && decode && can_routed_fork && bi.mixer == 'M' &&
         b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active;
     LaunchLanes lanes(stream_, overlap_launches_ && decode && !use_decode_fork && !VerifyProfiler::instance().active);
     const bool routed_beside = LaunchLanes::current() == &lanes && shared_rot;
@@ -1834,7 +1842,7 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         // in_proj stays in front of the fork: it keeps all matrix units busy and its weight strips fill the MALL.
         if (routed_stream_ != nullptr &&
             ((T > 32 && runs.size() == 1 && !save_verify) || use_decode_fork) &&
-            shared_rot && b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active) {
+            can_routed_fork && b.gdp_in_proj.bits == 10 && b.gdp_wo.bits == 10 && !VerifyProfiler::instance().active) {
             if (has_routed_lora) {
                 const size_t need = (size_t)max_chunk_ * (size_t)model_.lora().rank;
                 if (routed_lora_z_.size() < need) routed_lora_z_ = DeviceBuffer<float>(need, "mistral5.routed_lora_z");
@@ -2238,7 +2246,10 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
         } else {
             wide_residual_read_rmsnorm(streams_.get(), b.ffn_read_logit, b.ffn_norm, x_buf_.get(), T, dm.num_res, dm.d,
                                        dm.norm_eps, act, stream_);
-            run_moe_ffn(b, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), T, /*shared_from_rot=*/false);
+            const bool routed_done = routed.open();
+            if (routed_done && T > 32) routed.join();  // at T > 32 the shared expert reuses moe_h_
+            run_moe_ffn(b, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), T, /*shared_from_rot=*/false, routed_done);
+            if (routed_done && T <= 32) routed.join();  // decode RoutedFork: shared LoRA uses shared_lora_h_
             wide_residual_write(streams_.get(), ffn_out_.get(), routed_out_.get(), b.ffn_write_logit,
                                 b.ffn_ret_logit, dm.max_forget, T, dm.num_res, dm.d, act, stream_, ablit_r,
                                 ablit_mlp_w, ablit_pos_only, ablit_rank);
