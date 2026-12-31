@@ -73,8 +73,8 @@ int main(int argc, char **argv) {
 
     printf("Loading Qwen4ExpModel with vision tower: %s\n", vision_path.c_str());
     PrecisionOptions prec;
-    prec.gdn = parse_gdn_precision(settings.text("gdn-precision"));
-    prec.attention = parse_attention_precision(settings.text("attention-precision"));
+    prec.gdn = kernels::DrPrecision::Exact;
+    prec.attention = kernels::AttnPrecision::Exact;
     Qwen4ExpModel model(weights, ngram, kernels::Act::BF16, false, 8388608, 1.0f, vision_path);
     FAF_CHECK(model.has_vision(), "Model must have vision tower loaded");
 

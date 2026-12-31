@@ -76,8 +76,6 @@ func TestOptionChoicesParity(t *testing.T) {
 	want := map[string][]string{
 		"prompt-cache":        {"on", "ram", "off"},
 		"low-memory":          {"adapt", "fail"},
-		"gdn-precision":       {"exact", "half-u", "half", "fast"},
-		"attention-precision": {"bf16x2", "bf16"},
 		"kv-cache":            {"bf16", "q8"},
 		"mtp-gate-rule":       {"cost", "margin"},
 		"sampled-gate":        {"cost", "margin"},

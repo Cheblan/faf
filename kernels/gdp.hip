@@ -1125,23 +1125,31 @@ void gdp_exact_scan_r4_kernel(const float *__restrict__ qk_norm, const float *__
     const float *db_h = db_in + h * strip_cap * 4;
     uint16_t *out_p = out_raw + h * kDv + v_base;
 
-    for (int64_t i = 0; i < nt; ++i) {
-        const float4 db = *reinterpret_cast<const float4 *>(db_h + i * 4);
-        const float dec = db.x;
+    auto load_tok = [&](int64_t i, float4 &db, float4 &qv, float4 &k0, float4 &k1, float4 &k2,
+                        float4 &v0, float4 &v1, float4 &v2) {
+        db = *reinterpret_cast<const float4 *>(db_h + i * 4);
         const float *qk_t = qk_h + i * 4 * kDk;
         const float *v_t = v_h + i * kNh * kDv;
+        qv = *reinterpret_cast<const float4 *>(qk_t + 0 * kDk);
+        k0 = *reinterpret_cast<const float4 *>(qk_t + 1 * kDk);
+        k1 = *reinterpret_cast<const float4 *>(qk_t + 2 * kDk);
+        k2 = *reinterpret_cast<const float4 *>(qk_t + 3 * kDk);
+        v0 = *reinterpret_cast<const float4 *>(v_t + 0 * kDv);
+        v1 = *reinterpret_cast<const float4 *>(v_t + 1 * kDv);
+        v2 = *reinterpret_cast<const float4 *>(v_t + 2 * kDv);
+    };
+
+    float4 db_cur, qv_cur, k0_cur, k1_cur, k2_cur, v0_cur, v1_cur, v2_cur;
+    load_tok(0, db_cur, qv_cur, k0_cur, k1_cur, k2_cur, v0_cur, v1_cur, v2_cur);
+
+    for (int64_t i = 0; i < nt; ++i) {
+        float4 db_nxt, qv_nxt, k0_nxt, k1_nxt, k2_nxt, v0_nxt, v1_nxt, v2_nxt;
+        if (i + 1 < nt) load_tok(i + 1, db_nxt, qv_nxt, k0_nxt, k1_nxt, k2_nxt, v0_nxt, v1_nxt, v2_nxt);
+        const float dec = db_cur.x;
         s0.x *= dec; s0.y *= dec; s0.z *= dec; s0.w *= dec;
         s1.x *= dec; s1.y *= dec; s1.z *= dec; s1.w *= dec;
         s2.x *= dec; s2.y *= dec; s2.z *= dec; s2.w *= dec;
         s3.x *= dec; s3.y *= dec; s3.z *= dec; s3.w *= dec;
-
-        const float4 k0 = *reinterpret_cast<const float4 *>(qk_t + 1 * kDk);
-        const float4 k1 = *reinterpret_cast<const float4 *>(qk_t + 2 * kDk);
-        const float4 k2 = *reinterpret_cast<const float4 *>(qk_t + 3 * kDk);
-        const float4 qv = *reinterpret_cast<const float4 *>(qk_t + 0 * kDk);
-        const float4 v0 = *reinterpret_cast<const float4 *>(v_t + 0 * kDv);
-        const float4 v1 = *reinterpret_cast<const float4 *>(v_t + 1 * kDv);
-        const float4 v2 = *reinterpret_cast<const float4 *>(v_t + 2 * kDv);
 
         auto step = [&](const float4 &kv, float bt, const float4 &vv) {
             float d0_ = s0.x * kv.x + s0.y * kv.y + s0.z * kv.z + s0.w * kv.w;
@@ -1156,14 +1164,14 @@ void gdp_exact_scan_r4_kernel(const float *__restrict__ qk_norm, const float *__
             s2.x = fmaf(dl2, kv.x, s2.x); s2.y = fmaf(dl2, kv.y, s2.y); s2.z = fmaf(dl2, kv.z, s2.z); s2.w = fmaf(dl2, kv.w, s2.w);
             s3.x = fmaf(dl3, kv.x, s3.x); s3.y = fmaf(dl3, kv.y, s3.y); s3.z = fmaf(dl3, kv.z, s3.z); s3.w = fmaf(dl3, kv.w, s3.w);
         };
-        step(k0, db.y, v0);
-        step(k1, db.z, v1);
-        step(k2, db.w, v2);
+        step(k0_cur, db_cur.y, v0_cur);
+        step(k1_cur, db_cur.z, v1_cur);
+        step(k2_cur, db_cur.w, v2_cur);
 
-        float o0 = s0.x * qv.x + s0.y * qv.y + s0.z * qv.z + s0.w * qv.w;
-        float o1 = s1.x * qv.x + s1.y * qv.y + s1.z * qv.z + s1.w * qv.w;
-        float o2 = s2.x * qv.x + s2.y * qv.y + s2.z * qv.z + s2.w * qv.w;
-        float o3 = s3.x * qv.x + s3.y * qv.y + s3.z * qv.z + s3.w * qv.w;
+        float o0 = s0.x * qv_cur.x + s0.y * qv_cur.y + s0.z * qv_cur.z + s0.w * qv_cur.w;
+        float o1 = s1.x * qv_cur.x + s1.y * qv_cur.y + s1.z * qv_cur.z + s1.w * qv_cur.w;
+        float o2 = s2.x * qv_cur.x + s2.y * qv_cur.y + s2.z * qv_cur.z + s2.w * qv_cur.w;
+        float o3 = s3.x * qv_cur.x + s3.y * qv_cur.y + s3.z * qv_cur.z + s3.w * qv_cur.w;
         dpp4_sum_all(o0, o1, o2, o3);
         if (lane == 0) {
             const uint32_t b0 = f32_to_bf16_bits(o0);
@@ -1172,6 +1180,9 @@ void gdp_exact_scan_r4_kernel(const float *__restrict__ qk_norm, const float *__
             const uint32_t b3 = f32_to_bf16_bits(o3);
             *reinterpret_cast<uint2 *>(out_p + i * Hv * kDv) = make_uint2(b0 | (b1 << 16), b2 | (b3 << 16));
         }
+        db_cur = db_nxt; qv_cur = qv_nxt;
+        k0_cur = k0_nxt; k1_cur = k1_nxt; k2_cur = k2_nxt;
+        v0_cur = v0_nxt; v1_cur = v1_nxt; v2_cur = v2_nxt;
     }
 
     if (state_out != nullptr) {

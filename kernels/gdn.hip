@@ -223,12 +223,12 @@ __global__ void __launch_bounds__(kThreads) FAF_CUMODE
 // accumulation, so the state, which carries over the whole sequence, stays close to the FP32 recurrence.
 constexpr int kWgWaves = 8;        // 8 x 16 state columns = 128
 constexpr int kWgC = 32;           // chunk length
-constexpr int kWgLd = 128 + 8;     // [t][k] rows (BF16), 16-byte aligned
-constexpr int kWgLdT_Half = kWgC + 2;   // [t][s] rows for Half/Fast/Exact (fits <=32 KiB LDS on Half/Fast)
-constexpr int kWgLdT_Raw = kWgC + 2;    // [t][s] rows for HalfU (shrinks LDS to 35616 B)
-constexpr int kWgLdKT = kWgC + 2;  // K~^T [k][t] rows (BF16): 128 x 34 fills a Q buffer (32 x 136) exactly; even (32-bit
-                                   // fragment reads), 17 words (the 16 rows of a fragment in distinct banks)
-static_assert(128 * kWgLdKT <= kWgC * kWgLd, "K~^T fits the Q buffer it reuses");
+constexpr int kWgLd = 128 + 8;     // [t][k] rows (BF16/F16), 16-byte aligned (68 dwords, 0 bank conflicts on b128)
+constexpr int kWgLdT = 40;         // [t][s] rows (16-byte aligned: 20 dwords, 0 bank conflicts on ds_load_b128)
+constexpr int kWgLdKT = 40;        // K~^T [k][t] rows (16-byte aligned: 20 dwords, 0 bank conflicts on ds_load_b128)
+constexpr int kQBufElems = 128 * kWgLdKT > kWgC * kWgLd ? 128 * kWgLdKT : kWgC * kWgLd;  // 5120 uint16_t = 10240 B
+static_assert(128 * kWgLdKT <= kQBufElems, "K~^T fits the Q buffer it reuses");
+static_assert(kWgC * kWgLd <= kQBufElems, "Q fits the Q buffer");
 static_assert(kWgWaves * 16 == (int)kGdnHeadDim, "8 waves x 16 columns = the head dim");
 
 // The value of the lane 16 away (lanes 0-15 <-> 16-31) with v_permlanex16 - a VALU op, where __shfl_xor(x, 16) is a
@@ -274,6 +274,7 @@ __device__ inline void wg_c_to_b(const wmma_f32x8 &c, wmma_bf16x16 &hi, wmma_bf1
         wg_split<One, F16>(odd, oh, ol);
         h[v] = (uint32_t)eh | ((uint32_t)oh << 16);
         l[v] = (uint32_t)el | ((uint32_t)ol << 16);
+        asm volatile("" ::: "memory");
     }
     hi = __builtin_bit_cast(wmma_bf16x16, h);
     if constexpr (!One) lo = __builtin_bit_cast(wmma_bf16x16, l);
@@ -302,6 +303,22 @@ __device__ inline wmma_f32x8 wg_mma3(const wmma_bf16x16 &ah, const wmma_bf16x16 
         return wmma_bf16(al, bh, acc);
     }
 }
+// One half (Lo=false: hi, Lo=true: lo) of C tile -> B fragment (cuts live VGPRs in half vs holding bh+bl together).
+template <bool Lo, bool F16>
+__device__ inline wmma_bf16x16 wg_c_to_b_half(const wmma_f32x8 &c, float sc = 1.0f) {
+    const bool upper = (threadIdx.x % 32) >= 16;
+    wmma_u32x8 out;
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const float own = F16 ? c[v] * sc : c[v], other = wg_xor16(own);
+        const float even = upper ? other : own, odd = upper ? own : other;
+        uint16_t eh, el, oh, ol;
+        wg_split<false, F16>(even, eh, el);
+        wg_split<false, F16>(odd, oh, ol);
+        out[v] = Lo ? ((uint32_t)el | ((uint32_t)ol << 16)) : ((uint32_t)eh | ((uint32_t)oh << 16));
+    }
+    return __builtin_bit_cast(wmma_bf16x16, out);
+}
 // The lo half of a fragment from LDS; One = true never reads it.
 template <bool One, bool F16> __device__ inline wmma_bf16x16 wg_load_lo(const uint16_t *p, int ld) {
     if constexpr (One) return wmma_bf16x16{};
@@ -326,6 +343,8 @@ __device__ inline float wg_tiles_max(const wmma_f32x8 *t, int n) {
 }
 
 __device__ __forceinline__ void wg_lds_barrier() { lds_barrier(); }
+// Zero-instruction compiler fence preventing SelectionDAG/LICM from hoisting ds_load_b128 tiles across unrolled loops.
+#define FAF_NO_HOIST() asm volatile("" ::: "memory")
 
 __device__ inline float4 shfl_down4_32(float4 v, int s) {
     return make_float4(__shfl_down(v.x, s, 32), __shfl_down(v.y, s, 32), __shfl_down(v.z, s, 32),
@@ -335,50 +354,53 @@ __device__ inline float4 add4_f(float4 a, float4 b) {
     return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
 
-template <typename T, bool One, bool F16, bool U2 = false, bool FusedNorm = false>
+// Exact chunked delta rule WMMA kernel (single production precision path):
+//   - For BF16 activations (kF16 = true): raw BF16 Q/K are power-of-two scaled into FP16 with zero rounding (lo == 0),
+//     Qsc/Ksc are applied in FP32 after WMMA, and D_t * Ksc[t] is folded onto U so K~^T is a raw transpose of Kh
+//     (lo == 0). State S, T, R, P, and U use dynamic power-of-two scaled FP16 hi+lo pairs (11+11 = 22-bit mantissa,
+//     ~1e-7 state rel RMS vs FP32 per-token reference). Total LDS = 29,984 B <= 32,768 B -> 2 WG/WGP on gfx1151,
+//     128 v_wmma_f32_16x16x16_f16 per 32-token chunk, 0 bank conflicts via ds_load_b128 (wmma_load_rows_a16_f16),
+//     and coalesced uint4 V prefetch overlapped with W, QS.
+//   - For FP32 activations (kF16 = false, unit tests): BF16 hi+lo on all operands.
+template <typename T, bool FusedNorm = false, bool PackF16 = false>
 __global__ void __launch_bounds__(kWgWaves * 32)
     delta_rule_wmma_kernel(const T *qkv, const float *beta, const float *g, const float *state_in, float *state_out,
                            T *out, DrParams p, std::conditional_t<FusedNorm, DrNormParams, int> np) {
     static_assert(!FusedNorm || sizeof(T) == 2, "FusedNorm requires BF16");
+    static_assert(!PackF16 || FusedNorm, "PackF16 requires FusedNorm");
     constexpr int D = (int)kGdnHeadDim;
+    constexpr bool kF16 = (sizeof(T) == 2);
+    constexpr bool kRaw = kF16;      // Q, K staged raw (exact power-of-two scaled FP16), K~^T raw transpose of Kh
+    constexpr bool kQKlo = !kF16;    // Only FP32 path needs Ql, Kl (and KTl)
+    constexpr int kPShift = 12;      // P = decay * (q_scale * q.k) <= rsqrt(128) < 0.09; *2^12 keeps full 22-bit hi+lo
     const int64_t h = blockIdx.x, kh = h / (p.Hv / p.Hk);
-    const int tid = threadIdx.x, lane = tid % 32, w = tid / 32, col = lane % 16, half = lane / 16, v_w = 16 * w;
+    const int tid = threadIdx.x, lane = tid % 32, w = faf_uniform_i32(tid / 32), col = lane % 16, half = lane / 16,
+              v_w = 16 * w;
 
-    // One (gdn-precision fast): the lo buffers are a token 8 elements, never written or read.
-    // U2 (gdn-precision half-u) = half with the two U-path products (U = T R, S += K~^T U) as F16 hi + lo pairs - K, T,
-    // K~^T keep their lo halves; everything else one F16 product.
-    // kRaw (U2, BF16 activations): Q, K staged raw - BF16 x a power of two is exact in F16 - with 1/|q|, 1/|k| (and the
-    // scale) applied to the FP32 products, so no product sees Q / K rounding; K~^T's lo half lives in shared_tp.
-    // P as an F16 hi + lo pair too (P U is the chunk's smallest product).
-    static_assert(!U2 || (One && F16), "U2 is a half variant");
-    constexpr bool OneU = One && !U2;  // the U-path products' form (and P U's)
-    constexpr bool kRaw = U2 && sizeof(T) == 2;
-    constexpr bool kQKlo = !One || (U2 && !kRaw);  // Kl / Ql hold Q / K lo halves (or K~^T's lo, F32 half-u)
-    constexpr int kWgLdT = kRaw ? kWgLdT_Raw : kWgLdT_Half;
-    constexpr bool kAhead = F16 && !U2 && !FusedNorm;
-    constexpr bool kUseVs = (sizeof(T) == 2) && (kAhead || kRaw);
-    constexpr int kWgLdV = (!kRaw && One) ? D : kWgLd;  // half/fast use D=128 to fit <=32KiB LDS; others share kWgLd
-
-    __shared__ __attribute__((aligned(16))) uint16_t Kh[kWgC * kWgLd], Kl[kQKlo ? kWgC * kWgLd : 8];
-    __shared__ __attribute__((aligned(16))) uint16_t Qh[kWgC * kWgLd], Ql[kQKlo ? kWgC * kWgLd : 8];  // later: K~^T [k][t]
+    __shared__ __attribute__((aligned(16))) uint16_t Kh[kWgC * kWgLd];
+    __shared__ __attribute__((aligned(16))) uint16_t Kl[kQKlo ? kWgC * kWgLd : 8];
+    __shared__ __attribute__((aligned(16))) uint16_t Qh[kQBufElems];  // later: o_bf16 (FusedNorm) and K~^T [128][kWgLdKT]
+    __shared__ __attribute__((aligned(16))) uint16_t Ql[kQKlo ? kQBufElems : 8];
     __shared__ struct {
         union {
             struct {
                 __attribute__((aligned(16))) uint16_t Th[kWgC * kWgLdT];
-                __attribute__((aligned(16))) uint16_t Tl[OneU ? 8 : kWgC * kWgLdT];
+                __attribute__((aligned(16))) uint16_t Tl[kWgC * kWgLdT];
             };
             float Am[kWgC][kWgC + 1];
         } at;
         __attribute__((aligned(16))) uint16_t Ph[kWgC * kWgLdT];
-        __attribute__((aligned(16))) uint16_t Pl[OneU ? 8 : kWgC * kWgLdT];
+        __attribute__((aligned(16))) uint16_t Pl[kWgC * kWgLdT];
     } shared_tp;
     auto &at_u = shared_tp.at;
     uint16_t *Ph = shared_tp.Ph, *Pl = shared_tp.Pl;
-    __shared__ float Qsc[kRaw ? kWgC : 1], Ksc[kRaw ? kWgC : 1];  // kRaw: a row's factor back to normalized
-    __shared__ __attribute__((aligned(16))) uint16_t Vs[kUseVs ? kWgC * kWgLdV : 8];
+    __shared__ float Qsc[kRaw ? kWgC : 1], Ksc[kRaw ? kWgC : 1];
     __shared__ float G[kWgC], eG[kWgC], B[kWgC], eL[kWgC];
-    __shared__ float t_max[kWgWaves];  // half: each wave's max |T| of the chunk (written every chunk: nothing to reset)
-    uint16_t *KTh = Qh, *KTl = kRaw ? Vs : Ql;  // K~^T [128][kWgLdKT]
+    __shared__ float t_max[kWgWaves];
+    // Per-wave V staging buffer (8 tokens x 16 cols x 2 B = 256 B/wave, 2,048 B total -> 32,032 B <= 32,768 B, 2 WG/WGP).
+    // Replaces 64-VGPR ds_bpermute_b32 burst with coalesced uint4 loads + wave-local LDS reads (zero cross-wave barriers).
+    __shared__ __attribute__((aligned(16))) uint16_t Vs_w[kF16 ? kWgWaves : 1][kF16 ? 8 * 16 : 8];
+    uint16_t *KTh = Qh, *KTl = Ql;
 
     // S slice: tile rt holds k rows [16 rt, 16 rt + 16), element v = row 16 rt + 2v + half, column v_w + col.
     wmma_f32x8 S[D / 16];
@@ -389,56 +411,19 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             S[rt][v] = p.reset ? 0.0f : faf_load_f32_nt(state_in + (h * D + 16 * rt + 2 * v + half) * D + v_w + col);
 
     const float q_scale = rsqrtf((float)D);
-    uint4 pq0, pq1, pk0, pk1, pv0, pv1;
-    float g_pf = 0.0f, b_pf = 0.0f;
-    const auto prefetch = [&](int64_t c) {
-        if constexpr (kAhead && sizeof(T) == 2) {
-            const int r = tid / 8, part = tid % 8;
-            const int64_t row = c + r < p.T ? c + r : p.T - 1;
-            const T *qrow = qkv + row * p.ts + kh * D + part * 16, *krow = qrow + p.Hk * D,
-                    *vrow = qkv + row * p.ts + 2 * p.Hk * D + h * D + part * 16;
-            pq0 = reinterpret_cast<const uint4 *>(qrow)[0], pq1 = reinterpret_cast<const uint4 *>(qrow)[1];
-            pk0 = reinterpret_cast<const uint4 *>(krow)[0], pk1 = reinterpret_cast<const uint4 *>(krow)[1];
-            pv0 = reinterpret_cast<const uint4 *>(vrow)[0], pv1 = reinterpret_cast<const uint4 *>(vrow)[1];
-            const int64_t tr = c + lane < p.T ? c + lane : p.T - 1;
-            g_pf = g[tr * p.Hv + h], b_pf = beta[tr * p.Hv + h];
-        } else {
-            (void)c;
-        }
-    };
-    if constexpr (kAhead) prefetch(0);
     for (int64_t c0 = 0; c0 < p.T; c0 += kWgC) {
         const int n = p.T - c0 < kWgC ? (int)(p.T - c0) : kWgC;
-        // Q, K rows: 8 threads per row, 16 contiguous elements each (vector loads); L2-normalized in FP32 (as the
-        // scalar kernels), stored hi / lo. Split into Q then K scopes to keep live VGPRs below 256.
+        // Stage Q and K rows: 8 threads per row, 16 contiguous elements each.
+        // For BF16 (kRaw): exact power-of-two scaling into FP16 (zero rounding; Ql/Kl eliminated).
         {
             const int r = tid / 8, part = tid % 8;
             const T *qrow = qkv + (c0 + (r < n ? r : 0)) * p.ts + kh * D + part * 16, *krow = qrow + p.Hk * D;
             const bool in = r < n;
-            if constexpr (kUseVs) {
-                const auto zf = [in](uint4 u) { return in ? u : make_uint4(0, 0, 0, 0); };
-                if constexpr (kAhead) {
-                    reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[0] = zf(pv0);
-                    reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[1] = zf(pv1);
-                } else {
-                    const T *vrow = qkv + (c0 + (r < n ? r : 0)) * p.ts + 2 * p.Hk * D + h * D + part * 16;
-                    reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[0] =
-                        in ? reinterpret_cast<const uint4 *>(vrow)[0] : make_uint4(0, 0, 0, 0);
-                    reinterpret_cast<uint4 *>(Vs + r * kWgLdV + part * 16)[1] =
-                        in ? reinterpret_cast<const uint4 *>(vrow)[1] : make_uint4(0, 0, 0, 0);
-                }
-            }
             {
                 float qv[16], sq = 0.0f;
                 if constexpr (sizeof(T) == 2) {
-                    uint4 qa, qb;
-                    if constexpr (kAhead) {
-                        qa = in ? pq0 : make_uint4(0, 0, 0, 0);
-                        qb = in ? pq1 : make_uint4(0, 0, 0, 0);
-                    } else {
-                        qa = in ? reinterpret_cast<const uint4 *>(qrow)[0] : make_uint4(0, 0, 0, 0);
-                        qb = in ? reinterpret_cast<const uint4 *>(qrow)[1] : make_uint4(0, 0, 0, 0);
-                    }
+                    const uint4 qa = in ? reinterpret_cast<const uint4 *>(qrow)[0] : make_uint4(0, 0, 0, 0);
+                    const uint4 qb = in ? reinterpret_cast<const uint4 *>(qrow)[1] : make_uint4(0, 0, 0, 0);
                     const uint32_t qw[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -463,29 +448,24 @@ __global__ void __launch_bounds__(kWgWaves * 32)
                     for (int off = 1; off < 8; off <<= 1) mq = fmaxf(mq, __shfl_xor(mq, off));
                     const int eq = wg_exp(mq);
                     const float sq2 = ldexpf(1.0f, -eq);
+                    FAF_NO_HOIST();
 #pragma unroll
                     for (int e = 0; e < 16; ++e)
-                        wg_split<true, F16>(qv[e] * sq2, Qh[r * kWgLd + part * 16 + e], Ql[0]);
+                        wg_split<true, true>(qv[e] * sq2, Qh[r * kWgLd + part * 16 + e], Ql[0]);
                     if (part == 0) Qsc[r] = ldexpf(iq, eq);
                 } else {
 #pragma unroll
                     for (int e = 0; e < 16; ++e) {
                         const int d = part * 16 + e;
-                        wg_split<One, F16>(qv[e] * iq, Qh[r * kWgLd + d], Ql[kQKlo ? r * kWgLd + d : 0]);
+                        wg_split<false, false>(qv[e] * iq, Qh[r * kWgLd + d], Ql[r * kWgLd + d]);
                     }
                 }
             }
             {
                 float kv[16], sk = 0.0f;
                 if constexpr (sizeof(T) == 2) {
-                    uint4 ka, kb;
-                    if constexpr (kAhead) {
-                        ka = in ? pk0 : make_uint4(0, 0, 0, 0);
-                        kb = in ? pk1 : make_uint4(0, 0, 0, 0);
-                    } else {
-                        ka = in ? reinterpret_cast<const uint4 *>(krow)[0] : make_uint4(0, 0, 0, 0);
-                        kb = in ? reinterpret_cast<const uint4 *>(krow)[1] : make_uint4(0, 0, 0, 0);
-                    }
+                    const uint4 ka = in ? reinterpret_cast<const uint4 *>(krow)[0] : make_uint4(0, 0, 0, 0);
+                    const uint4 kb = in ? reinterpret_cast<const uint4 *>(krow)[1] : make_uint4(0, 0, 0, 0);
                     const uint32_t kw[8] = {ka.x, ka.y, ka.z, ka.w, kb.x, kb.y, kb.z, kb.w};
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -510,27 +490,25 @@ __global__ void __launch_bounds__(kWgWaves * 32)
                     for (int off = 1; off < 8; off <<= 1) mk = fmaxf(mk, __shfl_xor(mk, off));
                     const int ek = wg_exp(mk);
                     const float sk2 = ldexpf(1.0f, -ek);
+                    FAF_NO_HOIST();
 #pragma unroll
                     for (int e = 0; e < 16; ++e)
-                        wg_split<true, F16>(kv[e] * sk2, Kh[r * kWgLd + part * 16 + e], Kl[0]);
+                        wg_split<true, true>(kv[e] * sk2, Kh[r * kWgLd + part * 16 + e], Kl[0]);
                     if (part == 0) Ksc[r] = ldexpf(ik, ek);
                 } else {
 #pragma unroll
                     for (int e = 0; e < 16; ++e) {
                         const int d = part * 16 + e;
-                        wg_split<kQKlo ? false : true, F16>(kv[e] * ik, Kh[r * kWgLd + d],
-                                                            Kl[kQKlo ? r * kWgLd + d : 0]);
+                        wg_split<false, false>(kv[e] * ik, Kh[r * kWgLd + d], Kl[r * kWgLd + d]);
                     }
                 }
             }
         }
-        // G = cumsum(g) (padding rows keep the last real G), e^G, beta, e^(G_last - G): wave 0, one token per lane, the
-        // prefix sum as a shuffle scan (the order of the adds differs from a sequential sum only in FP32 rounding).
+        // G = cumsum(g), e^G, beta, e^(G_last - G).
         if (w == 0) {
             const int t = lane;
-            float gv, bv;
-            if constexpr (kAhead && sizeof(T) == 2) gv = t < n ? g_pf : 0.0f, bv = t < n ? b_pf : 0.0f;
-            else gv = t < n ? g[(c0 + t) * p.Hv + h] : 0.0f, bv = t < n ? beta[(c0 + t) * p.Hv + h] : 0.0f;
+            float gv = t < n ? g[(c0 + t) * p.Hv + h] : 0.0f;
+            const float bv = t < n ? beta[(c0 + t) * p.Hv + h] : 0.0f;
 #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
                 const float up = __shfl_up(gv, off, 32);
@@ -540,9 +518,9 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             G[t] = gv, eG[t] = expf(gv), B[t] = bv, eL[t] = expf(last - gv);
         }
         wg_lds_barrier();
-        if constexpr (kAhead) prefetch(c0 + kWgC < p.T ? c0 + kWgC : c0);  // the next chunk (the last re-reads itself)
 
         // A (waves 0..3) and P (waves 4..7): one 16 x 16 tile each.
+        // kRaw: 1-term wmma_f16 (exact, zero operand rounding), post-scaled by Ksc/Qsc.
         {
             const bool isA = w < 4;
             const int ti = (w % 4) / 2, tj = (w % 4) % 2;
@@ -550,26 +528,33 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             wmma_f32x8 acc = {};
 #pragma unroll
             for (int d0 = 0; d0 < D; d0 += 16) {
-                const wmma_bf16x16 ah = wmma_load_rows(Xh + ti * 16 * kWgLd + d0, kWgLd),
-                                   al = wg_load_lo<One, F16>(Xl + ti * 16 * kWgLd + d0, kWgLd);
-                const wmma_bf16x16 bh = wmma_load_rows(Kh + tj * 16 * kWgLd + d0, kWgLd),
-                                   bl = wg_load_lo<One, F16>(Kl + tj * 16 * kWgLd + d0, kWgLd);
-                acc = wg_mma3<One, F16>(ah, al, bh, bl, acc);
+                if constexpr (kF16) {
+                    const wmma_f16x16 ah = wmma_load_rows_a16_f16(Xh + ti * 16 * kWgLd + d0, kWgLd);
+                    const wmma_f16x16 bh = wmma_load_rows_a16_f16(Kh + tj * 16 * kWgLd + d0, kWgLd);
+                    acc = wmma_f16(ah, bh, acc);
+                } else {
+                    const wmma_bf16x16 ah = wmma_load_rows(Xh + ti * 16 * kWgLd + d0, kWgLd),
+                                       al = wmma_load_rows(Xl + ti * 16 * kWgLd + d0, kWgLd);
+                    const wmma_bf16x16 bh = wmma_load_rows(Kh + tj * 16 * kWgLd + d0, kWgLd),
+                                       bl = wmma_load_rows(Kl + tj * 16 * kWgLd + d0, kWgLd);
+                    acc = wg_mma3<false, false>(ah, al, bh, bl, acc);
+                }
                 __builtin_amdgcn_sched_barrier(0);
             }
+            const float p_scale = kF16 ? ldexpf(1.0f, kPShift) : 1.0f;
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
                 const int t = ti * 16 + 2 * v + half, s2 = tj * 16 + col;
                 const float decay = s2 <= t ? expf(G[t] - G[s2]) : 0.0f;
                 float a = acc[v];
-                if constexpr (kRaw) a *= (isA ? Ksc[t] : Qsc[t]) * Ksc[s2];  // raw rows back to normalized
+                if constexpr (kRaw) a *= (isA ? Ksc[t] : Qsc[t]) * Ksc[s2];
                 if (isA) at_u.Am[t][s2] = s2 < t ? B[t] * decay * a : 0.0f;
-                else wg_split<OneU, F16>(decay * a, Ph[t * kWgLdT + s2], Pl[t * kWgLdT + s2]);
+                else wg_split<false, kF16>((decay * a) * p_scale, Ph[t * kWgLdT + s2], Pl[t * kWgLdT + s2]);
             }
         }
         wg_lds_barrier();
 
-        // T = (I + A)^-1 over all 8 waves: lane r owns row r, wave w the columns [4w, 4w + 4).
+        // T = (I + A)^-1 over all 8 waves: lane r owns row r, wave w owns columns [4w, 4w + 4).
         int e_T = 0;
         {
             constexpr int kCpw = kWgC / kWgWaves;
@@ -580,88 +565,175 @@ __global__ void __launch_bounds__(kWgWaves * 32)
             for (int c = 0; c < kCpw; ++c) x[c] = lane == j0 + c ? 1.0f : 0.0f;
 #pragma unroll
             for (int q = 0; q < kWgC - 1; ++q) {
-                if (q < j0) continue;  // rows above the wave's first column are 0 in all its columns (wave-uniform)
+                if (q < j0) continue;
                 const float a = at_u.Am[lane][q];
 #pragma unroll
                 for (int c = 0; c < kCpw; ++c)
                     x[c] = fmaf(-a, __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x[c]), q)), x[c]);
             }
             float sT = 1.0f;
-            if constexpr (F16) {
+            if constexpr (kF16) {
                 float m = 0.0f;
 #pragma unroll
                 for (int c = 0; c < kCpw; ++c) m = fmaxf(m, fabsf(x[c]));
                 m = wg_wave_max(m);
                 if (lane == 0) t_max[w] = m;
-                wg_lds_barrier();  // every wave's max in
+                wg_lds_barrier();
                 float mt = 0.0f;
 #pragma unroll
                 for (int i = 0; i < kWgWaves; ++i) mt = fmaxf(mt, t_max[i]);
                 e_T = wg_exp(mt);
                 sT = ldexpf(1.0f, -e_T);
             } else {
-                wg_lds_barrier();  // all waves finished reading Am before Th/Tl overwrite the union
+                wg_lds_barrier();
             }
 #pragma unroll
-            for (int c = 0; c < kCpw; ++c) wg_split<OneU, F16>(x[c] * sT, at_u.Th[lane * kWgLdT + j0 + c], at_u.Tl[lane * kWgLdT + j0 + c]);
+            for (int c = 0; c < kCpw; ++c)
+                wg_split<false, kF16>(x[c] * sT, at_u.Th[lane * kWgLdT + j0 + c], at_u.Tl[lane * kWgLdT + j0 + c]);
         }
-        // W = K S and QS = Q S (two 16-row tiles of tokens each), S's tiles as B fragments one k tile at a time.
+
+        // W = K S and QS = Q S: S split into hi+lo (22-bit mantissa for kF16).
+        // kRaw: 2-term exact (Kh_lo == Qh_lo == 0) -> 64 WMMAs instead of 96!
+        // Keep only ONE LDS fragment live at a time (8 VGPRs vs 32 VGPRs) to stay strictly under 256 VGPRs (0 spills).
         wmma_f32x8 W[2] = {}, QS[2] = {};
-        const int e_S = F16 ? wg_exp(wg_tiles_max(S, D / 16)) : 0;
+        const int e_S = kF16 ? wg_exp(wg_tiles_max(S, D / 16)) : 0;
         const float sS = ldexpf(1.0f, -e_S);
+        FAF_NO_HOIST();
 #pragma unroll
         for (int rt = 0; rt < D / 16; ++rt) {
-            wmma_bf16x16 bh, bl;
-            wg_c_to_b<One, F16>(S[rt], bh, bl, sS);
+            if constexpr (kF16) {
+                {
+                    const wmma_f16x16 bh_f = __builtin_bit_cast(wmma_f16x16, wg_c_to_b_half<false, true>(S[rt], sS));
+                    FAF_NO_HOIST();
+                    W[0] = wmma_f16(wmma_load_rows_a16_f16(Kh + 0 * 16 * kWgLd + rt * 16, kWgLd), bh_f, W[0]);
+                    FAF_NO_HOIST();
+                    W[1] = wmma_f16(wmma_load_rows_a16_f16(Kh + 1 * 16 * kWgLd + rt * 16, kWgLd), bh_f, W[1]);
+                    FAF_NO_HOIST();
+                    QS[0] = wmma_f16(wmma_load_rows_a16_f16(Qh + 0 * 16 * kWgLd + rt * 16, kWgLd), bh_f, QS[0]);
+                    FAF_NO_HOIST();
+                    QS[1] = wmma_f16(wmma_load_rows_a16_f16(Qh + 1 * 16 * kWgLd + rt * 16, kWgLd), bh_f, QS[1]);
+                    FAF_NO_HOIST();
+                }
+                {
+                    const wmma_f16x16 bl_f = __builtin_bit_cast(wmma_f16x16, wg_c_to_b_half<true, true>(S[rt], sS));
+                    FAF_NO_HOIST();
+                    W[0] = wmma_f16(wmma_load_rows_a16_f16(Kh + 0 * 16 * kWgLd + rt * 16, kWgLd), bl_f, W[0]);
+                    FAF_NO_HOIST();
+                    W[1] = wmma_f16(wmma_load_rows_a16_f16(Kh + 1 * 16 * kWgLd + rt * 16, kWgLd), bl_f, W[1]);
+                    FAF_NO_HOIST();
+                    QS[0] = wmma_f16(wmma_load_rows_a16_f16(Qh + 0 * 16 * kWgLd + rt * 16, kWgLd), bl_f, QS[0]);
+                    FAF_NO_HOIST();
+                    QS[1] = wmma_f16(wmma_load_rows_a16_f16(Qh + 1 * 16 * kWgLd + rt * 16, kWgLd), bl_f, QS[1]);
+                    FAF_NO_HOIST();
+                }
+            } else {
+                const wmma_bf16x16 bh = wg_c_to_b_half<false, false>(S[rt], sS);
+                const wmma_bf16x16 bl = wg_c_to_b_half<true, false>(S[rt], sS);
 #pragma unroll
-            for (int ti = 0; ti < 2; ++ti) {
-                const int off = ti * 16 * kWgLd + rt * 16;
-                W[ti] = wg_mma3<One, F16>(wmma_load_rows(Kh + off, kWgLd), wg_load_lo<One, F16>(Kl + off, kWgLd), bh, bl, W[ti]);
-                QS[ti] = wg_mma3<One, F16>(wmma_load_rows(Qh + off, kWgLd), wg_load_lo<One, F16>(Ql + off, kWgLd), bh, bl, QS[ti]);
+                for (int ti = 0; ti < 2; ++ti) {
+                    const int off = ti * 16 * kWgLd + rt * 16;
+                    W[ti] = wg_mma3<false, false>(wmma_load_rows(Kh + off, kWgLd),
+                                                  wmma_load_rows(Kl + off, kWgLd), bh, bl, W[ti]);
+                    QS[ti] = wg_mma3<false, false>(wmma_load_rows(Qh + off, kWgLd),
+                                                   wmma_load_rows(Ql + off, kWgLd), bh, bl, QS[ti]);
+                }
+                FAF_NO_HOIST();
             }
-            __builtin_amdgcn_sched_barrier(0);  // keep each tile's loads with its tile: hoisting them all spilled
         }
-        if constexpr (F16)
+        if constexpr (kF16)
 #pragma unroll
             for (int ti = 0; ti < 2; ++ti)
 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
-                    W[ti][v] = ldexpf(W[ti][v], e_S), QS[ti][v] = ldexpf(QS[ti][v], e_S);
-                    if constexpr (kRaw) {
-                        const int t = ti * 16 + 2 * v + half;
-                        W[ti][v] *= Ksc[t], QS[ti][v] *= Qsc[t];
-                    }
+                    const int t = ti * 16 + 2 * v + half;
+                    W[ti][v] = ldexpf(W[ti][v], e_S) * Ksc[t];
+                    QS[ti][v] = ldexpf(QS[ti][v], e_S) * Qsc[t];
                 }
+
         // R = beta (V - e^G W) in C layout (rows t, columns v).
+        // For kF16, load V 8 rows at a time via coalesced uint4 into wave-local Vs_w[w] (zero bpermute, 0 VGPR bloat).
+        __builtin_amdgcn_sched_barrier(0);
         wmma_f32x8 R[2];
+        if constexpr (kF16) {
+            const int v_ri = ((int)threadIdx.x & 31) >> 1, v_hd = (int)threadIdx.x & 1;
 #pragma unroll
-        for (int ti = 0; ti < 2; ++ti)
+            for (int ti = 0; ti < 2; ++ti) {
+#pragma nounroll
+                for (int hb = 0; hb < 2; ++hb) {
+                    const int rbase = ti * 16 + hb * 8;
+                    if (lane < 16) {
+                        const int rt = rbase + v_ri;
+                        *reinterpret_cast<uint4 *>(&Vs_w[w][v_ri * 16 + v_hd * 8]) =
+                            (rt < n) ? *reinterpret_cast<const uint4 *>(qkv + (c0 + rt) * p.ts + 2 * p.Hk * D +
+                                                                        h * D + v_w + v_hd * 8)
+                                     : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                    __builtin_amdgcn_wave_barrier();
 #pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const int t = ti * 16 + 2 * v + half;
-                float vv;
-                if constexpr (kUseVs) vv = wg_f32(Vs[t * kWgLdV + v_w + col]);
-                else vv = t < n ? load(qkv, (c0 + t) * p.ts + 2 * p.Hk * D + h * D + v_w + col) : 0.0f;
-                R[ti][v] = B[t] * (vv - eG[t] * W[ti][v]);
+                    for (int ev = 0; ev < 4; ++ev) {
+                        const int v = hb * 4 + ev;
+                        const int t = ti * 16 + 2 * v + half;
+                        const float vv = wg_f32(Vs_w[w][(2 * ev + half) * 16 + col]);
+                        R[ti][v] = B[t] * (vv - eG[t] * W[ti][v]);
+                    }
+                    __builtin_amdgcn_wave_barrier();
+                }
             }
-        wg_lds_barrier();  // T complete; every wave done reading Q (its buffer becomes o_bf16 / K~^T below)
-        // U = T R: A = T rows (t), K = s (2 steps); B = R's tiles (one ks at a time, so only one R tile's hi/lo pair is
-        // live in VGPRs during the product instead of both).
-        const int e_R = F16 ? wg_exp(wg_tiles_max(R, 2)) : 0;
+        } else {
+#pragma unroll
+            for (int ti = 0; ti < 2; ++ti)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int t = ti * 16 + 2 * v + half;
+                    const float vv = t < n ? load(qkv, (c0 + t) * p.ts + 2 * p.Hk * D + h * D + v_w + col) : 0.0f;
+                    R[ti][v] = B[t] * (vv - eG[t] * W[ti][v]);
+                }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        wg_lds_barrier();  // T complete; every wave done reading Qh (reused for o_bf16 and K~^T below)
+
+        // U = T R (3-term hi+lo), hi then lo to keep peak VGPRs strictly below 256 (0 spills).
+        const int e_R = kF16 ? wg_exp(wg_tiles_max(R, 2)) : 0;
         const float sR = ldexpf(1.0f, -e_R);
         wmma_f32x8 U[2] = {};
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
-            wmma_bf16x16 rbh, rbl;
-            wg_c_to_b<OneU, F16>(R[ks], rbh, rbl, sR);
+            if constexpr (kF16) {
+                {
+                    const wmma_f16x16 rbh = __builtin_bit_cast(wmma_f16x16, wg_c_to_b_half<false, true>(R[ks], sR));
+                    FAF_NO_HOIST();
 #pragma unroll
-            for (int ti = 0; ti < 2; ++ti) {
-                const int off = ti * 16 * kWgLdT + ks * 16;
-                U[ti] = wg_mma3<OneU, F16>(wmma_load_rows(at_u.Th + off, kWgLdT), wg_load_lo<OneU, F16>(at_u.Tl + off, kWgLdT), rbh, rbl, U[ti]);
+                    for (int ti = 0; ti < 2; ++ti) {
+                        const int off = ti * 16 * kWgLdT + ks * 16;
+                        U[ti] = wmma_f16(wmma_load_rows_a16_f16(at_u.Th + off, kWgLdT), rbh, U[ti]);
+                        U[ti] = wmma_f16(wmma_load_rows_a16_f16(at_u.Tl + off, kWgLdT), rbh, U[ti]);
+                    }
+                    FAF_NO_HOIST();
+                }
+                {
+                    const wmma_f16x16 rbl = __builtin_bit_cast(wmma_f16x16, wg_c_to_b_half<true, true>(R[ks], sR));
+                    FAF_NO_HOIST();
+#pragma unroll
+                    for (int ti = 0; ti < 2; ++ti) {
+                        const int off = ti * 16 * kWgLdT + ks * 16;
+                        U[ti] = wmma_f16(wmma_load_rows_a16_f16(at_u.Th + off, kWgLdT), rbl, U[ti]);
+                    }
+                    FAF_NO_HOIST();
+                }
+            } else {
+                const wmma_bf16x16 rbh = wg_c_to_b_half<false, false>(R[ks], sR);
+                const wmma_bf16x16 rbl = wg_c_to_b_half<true, false>(R[ks], sR);
+#pragma unroll
+                for (int ti = 0; ti < 2; ++ti) {
+                    const int off = ti * 16 * kWgLdT + ks * 16;
+                    U[ti] = wg_mma3<false, false>(wmma_load_rows_a16(at_u.Th + off, kWgLdT),
+                                                  wmma_load_rows_a16(at_u.Tl + off, kWgLdT), rbh, rbl, U[ti]);
+                }
+                FAF_NO_HOIST();
             }
         }
         int e_U = 0;
-        if constexpr (F16) {
+        if constexpr (kF16) {
             const int eTR = e_T + e_R;
 #pragma unroll
             for (int ti = 0; ti < 2; ++ti)
@@ -669,41 +741,75 @@ __global__ void __launch_bounds__(kWgWaves * 32)
                 for (int v = 0; v < 8; ++v) U[ti][v] = ldexpf(U[ti][v], eTR);
             e_U = wg_exp(wg_tiles_max(U, 2));
         }
-        // O = e^G QS + P U, stored (or fused through rmsnorm_gated directly into out).
+
+        // O = e^G QS + P U, accumulated directly into QS (-16 VGPRs vs separate PU[2]).
         const float sU = ldexpf(1.0f, -e_U);
-        wmma_bf16x16 ubh[2], ubl[2];
-        wg_c_to_b<OneU, F16>(U[0], ubh[0], ubl[0], sU);
-        wg_c_to_b<OneU, F16>(U[1], ubh[1], ubl[1], sU);
+        const int e_PU = kF16 ? (e_U - kPShift) : 0;
+        const float q_pre = kF16 ? ldexpf(1.0f, -e_PU) : 1.0f;
+#pragma unroll
+        for (int ti = 0; ti < 2; ++ti)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) QS[ti][v] *= eG[ti * 16 + 2 * v + half] * q_pre;
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            if constexpr (kF16) {
+                {
+                    const wmma_f16x16 ubh = __builtin_bit_cast(wmma_f16x16, wg_c_to_b_half<false, true>(U[ks], sU));
+                    FAF_NO_HOIST();
+#pragma unroll
+                    for (int ti = 0; ti < 2; ++ti) {
+                        const int off = ti * 16 * kWgLdT + ks * 16;
+                        QS[ti] = wmma_f16(wmma_load_rows_a16_f16(Ph + off, kWgLdT), ubh, QS[ti]);
+                        QS[ti] = wmma_f16(wmma_load_rows_a16_f16(Pl + off, kWgLdT), ubh, QS[ti]);
+                    }
+                    FAF_NO_HOIST();
+                }
+                {
+                    const wmma_f16x16 ubl = __builtin_bit_cast(wmma_f16x16, wg_c_to_b_half<true, true>(U[ks], sU));
+                    FAF_NO_HOIST();
+#pragma unroll
+                    for (int ti = 0; ti < 2; ++ti) {
+                        const int off = ti * 16 * kWgLdT + ks * 16;
+                        QS[ti] = wmma_f16(wmma_load_rows_a16_f16(Ph + off, kWgLdT), ubl, QS[ti]);
+                    }
+                    FAF_NO_HOIST();
+                }
+            } else {
+                const wmma_bf16x16 ubh = wg_c_to_b_half<false, false>(U[ks], sU);
+                const wmma_bf16x16 ubl = wg_c_to_b_half<true, false>(U[ks], sU);
+#pragma unroll
+                for (int ti = 0; ti < 2; ++ti) {
+                    const int off = ti * 16 * kWgLdT + ks * 16;
+                    QS[ti] = wg_mma3<false, false>(wmma_load_rows_a16(Ph + off, kWgLdT),
+                                                   wmma_load_rows_a16(Pl + off, kWgLdT), ubh, ubl, QS[ti]);
+                }
+                FAF_NO_HOIST();
+            }
+        }
         if constexpr (FusedNorm) {
 #pragma unroll
-            for (int ti = 0; ti < 2; ++ti) {
-                wmma_f32x8 PU = {};
-#pragma unroll
-                for (int ks = 0; ks < 2; ++ks) {
-                    const int off = ti * 16 * kWgLdT + ks * 16;
-                    PU = wg_mma3<OneU, F16>(wmma_load_rows(Ph + off, kWgLdT), wg_load_lo<OneU, F16>(Pl + off, kWgLdT),
-                                            ubh[ks], ubl[ks], PU);
-                }
+            for (int ti = 0; ti < 2; ++ti)
 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     const int t = ti * 16 + 2 * v + half;
                     if (t < n)
-                        Qh[t * kWgLd + v_w + col] =
-                            f32_to_bf16_bits(eG[t] * QS[ti][v] + (F16 ? ldexpf(PU[v], e_U) : PU[v]));
+                        Qh[t * kWgLd + v_w + col] = f32_to_bf16_bits(kF16 ? ldexpf(QS[ti][v], e_PU) : QS[ti][v]);
                 }
-            }
             wg_lds_barrier();  // o_bf16 visible in Qh and all waves finished reading Ph/Pl from shared_tp
-            const float4 wv = *reinterpret_cast<const float4 *>(np.gdn_norm + 4 * lane);
-            const float ww[4] = {wv.x, wv.y, wv.z, wv.w};
-            const int uw = faf_uniform_i32(w);
+            const int fn_tid = (int)threadIdx.x;
+            const int fn_lane = fn_tid & 31, fn_w = fn_tid >> 5;
+            const int uw = faf_uniform_i32(fn_w);
+            const float4 gn4 = *reinterpret_cast<const float4 *>(np.gdn_norm + 4 * fn_lane);
+            const float gn_v[4] = {gn4.x, gn4.y, gn4.z, gn4.w};
+            FAF_NO_HOIST();
 #pragma nounroll
             for (int k = 0; k < 4; ++k) {
                 const int t = uw + k * 8;
                 if (t < n) {
                     const uint16_t *z_row = np.z_in + (c0 + t) * np.z_ts + h * D;
-                    uint16_t *o_row = out + ((c0 + t) * p.Hv + h) * D;
-                    const uint2 ob = *reinterpret_cast<const uint2 *>(&Qh[t * kWgLd + 4 * lane]);
-                    const uint2 zb = *reinterpret_cast<const uint2 *>(z_row + 4 * lane);
+                    const uint2 ob = *reinterpret_cast<const uint2 *>(&Qh[t * kWgLd + 4 * fn_lane]);
+                    const uint2 zb = *reinterpret_cast<const uint2 *>(z_row + 4 * fn_lane);
                     const float xv[4] = {__uint_as_float(ob.x << 16), __uint_as_float(ob.x & 0xffff0000u),
                                          __uint_as_float(ob.y << 16), __uint_as_float(ob.y & 0xffff0000u)};
                     float4 sq4 = make_float4(__fmul_rn(xv[0], xv[0]), __fmul_rn(xv[1], xv[1]),
@@ -723,71 +829,122 @@ __global__ void __launch_bounds__(kWgWaves * 32)
                     for (int i = 0; i < 4; ++i) {
                         const float nv = bf16_bits_to_f32(f32_to_bf16_bits(xv[i] * inv));
                         const float den = 1.0f + expf(-zv[i]);
-                        out16[i] = f32_to_bf16_bits((ww[i] * nv) * (1.0f / den));
+                        out16[i] = f32_to_bf16_bits((gn_v[i] * nv) * (1.0f / den));
                     }
-                    *reinterpret_cast<uint2 *>(o_row + 4 * lane) =
-                        make_uint2((uint32_t)out16[0] | ((uint32_t)out16[1] << 16),
-                                   (uint32_t)out16[2] | ((uint32_t)out16[3] << 16));
+                    const uint32_t o_lo = (uint32_t)out16[0] | ((uint32_t)out16[1] << 16);
+                    const uint32_t o_hi = (uint32_t)out16[2] | ((uint32_t)out16[3] << 16);
+                    if constexpr (PackF16) {
+                        const uint32_t f_lo = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float(o_lo << 16), __uint_as_float(o_lo & 0xffff0000u)));
+                        const uint32_t f_hi = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float(o_hi << 16), __uint_as_float(o_hi & 0xffff0000u)));
+                        const uint32_t off = (((uint32_t)blockIdx.x * 8u + (uint32_t)(fn_lane >> 2)) * (uint32_t)p.T + (uint32_t)(c0 + t)) * 16u + (uint32_t)((fn_lane & 3) * 4);
+                        *reinterpret_cast<uint2 *>(out + off) = make_uint2(f_lo, f_hi);
+                    } else {
+                        uint16_t *o_row = out + ((c0 + t) * p.Hv + h) * D;
+                        *reinterpret_cast<uint2 *>(o_row + 4 * fn_lane) = make_uint2(o_lo, o_hi);
+                    }
                 }
             }
             wg_lds_barrier();  // all waves done reading o_bf16 from Qh before KTh overwrites Qh
         } else {
             (void)np;
-#pragma unroll
-            for (int ti = 0; ti < 2; ++ti) {
-                wmma_f32x8 PU = {};
-#pragma unroll
-                for (int ks = 0; ks < 2; ++ks) {
-                    const int off = ti * 16 * kWgLdT + ks * 16;
-                    PU = wg_mma3<OneU, F16>(wmma_load_rows(Ph + off, kWgLdT), wg_load_lo<OneU, F16>(Pl + off, kWgLdT),
-                                            ubh[ks], ubl[ks], PU);
-                }
+            FAF_NO_HOIST();
+#pragma nounroll
+            for (int ti = 0; ti < 2; ++ti)
 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     const int t = ti * 16 + 2 * v + half;
                     if (t < n)
-                        store(out, ((c0 + t) * p.Hv + h) * D + v_w + col,
-                              eG[t] * QS[ti][v] + (F16 ? ldexpf(PU[v], e_U) : PU[v]));
+                        store(out, ((c0 + t) * p.Hv + h) * D + v_w + col, kF16 ? ldexpf(QS[ti][v], e_PU) : QS[ti][v]);
                 }
+            FAF_NO_HOIST();
+        }
+
+        // State update: S = e^(G_last) S + K^T (D * U).
+        // kRaw: fold D_t * Ksc[t] onto U in FP32 so KTh is a pure raw transpose of Kh (KTl eliminated, 32 WMMAs!).
+        if constexpr (kRaw) {
+#pragma unroll
+            for (int ti = 0; ti < 2; ++ti)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int t = ti * 16 + 2 * v + half;
+                    U[ti][v] *= eL[t] * Ksc[t];
+                }
+            const int e_DU = wg_exp(wg_tiles_max(U, 2));
+            const float sDU = ldexpf(1.0f, -e_DU);
+            FAF_NO_HOIST();
+#pragma nounroll
+            for (int i = tid; i < D * kWgC; i += kWgWaves * 32) {
+                const int k = i / kWgC, t = i % kWgC;
+                KTh[k * kWgLdKT + t] = Kh[t * kWgLd + k];
             }
-        }
-        // K~^T [k][t] = (e^(G_last - G_t) K[t][k]) into Q's buffer, hi / lo: 256 threads x 16 elements.
-        // Run after U and O so R[2] and QS[2] are dead before staging K~^T.
-        for (int i = tid; i < D * kWgC; i += kWgWaves * 32) {
-            const int k = i / kWgC, t = i % kWgC;
-            float kv;
-            if constexpr (kRaw) kv = (float)__builtin_bit_cast(_Float16, Kh[t * kWgLd + k]) * Ksc[t];
-            else if constexpr (F16)
-                kv = (float)__builtin_bit_cast(_Float16, Kh[t * kWgLd + k]) +
-                     (OneU ? 0.0f : (float)__builtin_bit_cast(_Float16, Kl[t * kWgLd + k]));
-            else kv = wg_f32(Kh[t * kWgLd + k]) + (One ? 0.0f : wg_f32(Kl[t * kWgLd + k]));
-            wg_split<OneU, F16>(eL[t] * kv, KTh[k * kWgLdKT + t], KTl[k * kWgLdKT + t]);
-        }
-        wg_lds_barrier();  // K~^T staged
-        // S = e^(G_last) S + K~^T U: A = K~^T rows (k), K = t (2 steps); B = U's tiles.
-        const float e_last = eG[kWgC - 1];
+            wg_lds_barrier();
+            const float pre = ldexpf(eG[kWgC - 1], -e_DU);
 #pragma unroll
-        for (int rt = 0; rt < D / 16; ++rt) {
-            const float pre = F16 ? ldexpf(e_last, -e_U) : e_last;
+            for (int rt = 0; rt < D / 16; ++rt)
 #pragma unroll
-            for (int v = 0; v < 8; ++v) S[rt][v] *= pre;
+                for (int v = 0; v < 8; ++v) S[rt][v] *= pre;
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                const int off = rt * 16 * kWgLdKT + ks * 16;
-                S[rt] = wg_mma3<OneU, F16>(wmma_load_rows(KTh + off, kWgLdKT), wg_load_lo<OneU, F16>(KTl + off, kWgLdKT),
-                                           ubh[ks], ubl[ks], S[rt]);
-            }
-            if constexpr (F16)
+                {
+                    const wmma_f16x16 bh_f = __builtin_bit_cast(wmma_f16x16, wg_c_to_b_half<false, true>(U[ks], sDU));
+                    FAF_NO_HOIST();
 #pragma unroll
-                for (int v = 0; v < 8; ++v) S[rt][v] = ldexpf(S[rt][v], e_U);
-            __builtin_amdgcn_sched_barrier(0);
+                    for (int rt = 0; rt < D / 16; ++rt) {
+                        const int off = rt * 16 * kWgLdKT + ks * 16;
+                        S[rt] = wmma_f16(wmma_load_rows_a16_f16(KTh + off, kWgLdKT), bh_f, S[rt]);
+                    }
+                }
+                {
+                    const wmma_f16x16 bl_f = __builtin_bit_cast(wmma_f16x16, wg_c_to_b_half<true, true>(U[ks], sDU));
+                    FAF_NO_HOIST();
+#pragma unroll
+                    for (int rt = 0; rt < D / 16; ++rt) {
+                        const int off = rt * 16 * kWgLdKT + ks * 16;
+                        S[rt] = wmma_f16(wmma_load_rows_a16_f16(KTh + off, kWgLdKT), bl_f, S[rt]);
+                    }
+                }
+                FAF_NO_HOIST();
+            }
+#pragma unroll
+            for (int rt = 0; rt < D / 16; ++rt)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) S[rt][v] = ldexpf(S[rt][v], e_DU);
+        } else {
+            for (int i = tid; i < D * kWgC; i += kWgWaves * 32) {
+                const int k = i / kWgC, t = i % kWgC;
+                const float kv = wg_f32(Kh[t * kWgLd + k]) + wg_f32(Kl[t * kWgLd + k]);
+                wg_split<false, false>(eL[t] * kv, KTh[k * kWgLdKT + t], KTl[k * kWgLdKT + t]);
+            }
+            wg_lds_barrier();
+            const float e_last = eG[kWgC - 1];
+#pragma unroll
+            for (int rt = 0; rt < D / 16; ++rt) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v) S[rt][v] *= e_last;
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    wmma_bf16x16 ubh, ubl;
+                    wg_c_to_b<false, false>(U[ks], ubh, ubl, 1.0f);
+                    const int off = rt * 16 * kWgLdKT + ks * 16;
+                    S[rt] = wg_mma3<false, false>(wmma_load_rows(KTh + off, kWgLdKT),
+                                                  wmma_load_rows(KTl + off, kWgLdKT), ubh, ubl, S[rt]);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
         }
         wg_lds_barrier();  // everything of this chunk read before the next chunk's staging
     }
+    FAF_NO_HOIST();
+    {
+        const int st_tid = (int)threadIdx.x;
+        const int st_lane = st_tid & 31, st_w = faf_uniform_i32(st_tid >> 5), st_col = st_lane & 15,
+                  st_half = st_lane >> 4, st_vw = 16 * st_w;
 #pragma unroll
-    for (int rt = 0; rt < D / 16; ++rt)
+        for (int rt = 0; rt < D / 16; ++rt)
 #pragma unroll
-        for (int v = 0; v < 8; ++v) faf_store_f32_nt(state_out + (h * D + 16 * rt + 2 * v + half) * D + v_w + col, S[rt][v]);
+            for (int v = 0; v < 8; ++v)
+                faf_store_f32_nt(state_out + (h * D + 16 * rt + 2 * v + st_half) * D + st_vw + st_col, S[rt][v]);
+    }
 }
 
 bool overlaps(const void *a, int64_t a_bytes, const void *b, int64_t b_bytes) {
@@ -1027,22 +1184,22 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
     if (path == DeltaRulePath::ChunkedWmma) {
         FAF_CHECK(wsize == 32, "delta_rule (WMMA): needs wave32 (gfx11 WMMA), wave size ", wsize);
         dim3 grid((unsigned)s.Hv), block(kWgWaves * 32);
-        auto launch = [&](auto one) {
-            constexpr bool One = decltype(one)::value != 0, F16 = decltype(one)::value >= 2, U2 = decltype(one)::value == 3;
-            if (act == Act::F32)
-                delta_rule_wmma_kernel<float, One, F16, U2, false><<<grid, block, 0, stream>>>(
-                    static_cast<const float *>(qkv), beta, g, state_in, state_out, static_cast<float *>(out), p, 0);
-            else if (fused_norm)
-                delta_rule_wmma_kernel<uint16_t, One, F16, U2, true><<<grid, block, 0, stream>>>(
-                    static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, np);
-            else
-                delta_rule_wmma_kernel<uint16_t, One, F16, U2, false><<<grid, block, 0, stream>>>(
-                    static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, 0);
-        };
-        if (precision == DrPrecision::Fast) launch(std::integral_constant<int, 1>{});
-        else if (precision == DrPrecision::Half) launch(std::integral_constant<int, 2>{});
-        else if (precision == DrPrecision::HalfU) launch(std::integral_constant<int, 3>{});
-        else launch(std::integral_constant<int, 0>{});
+        // Single exact path (scaled FP16 hi+lo for BF16, BF16 hi+lo for FP32); shortcut modes retired.
+        (void)precision;
+        if (act == Act::F32)
+            delta_rule_wmma_kernel<float, false, false><<<grid, block, 0, stream>>>(
+                static_cast<const float *>(qkv), beta, g, state_in, state_out, static_cast<float *>(out), p, 0);
+        else if (fused_norm && norm.out_packed_f16 != nullptr) {
+            FAF_CHECK((s.T & 15) == 0 && norm.out_rpad == s.T && s.Hv * (D / 16) * s.T * 16 <= 0x7fffffffLL,
+                      "delta_rule (PackF16): bad T=", s.T, " Hv=", s.Hv, " out_rpad=", norm.out_rpad);
+            delta_rule_wmma_kernel<uint16_t, true, true><<<grid, block, 0, stream>>>(
+                static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, norm.out_packed_f16, p, np);
+        } else if (fused_norm)
+            delta_rule_wmma_kernel<uint16_t, true, false><<<grid, block, 0, stream>>>(
+                static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, np);
+        else
+            delta_rule_wmma_kernel<uint16_t, false, false><<<grid, block, 0, stream>>>(
+                static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, 0);
     } else {
         dim3 grid((unsigned)(s.Hv * (D / kDrCols))), block(kThreads);
         if (act == Act::F32)

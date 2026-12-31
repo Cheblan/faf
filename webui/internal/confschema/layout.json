@@ -80,8 +80,6 @@
       "title": "Memory & Scheduling",
       "subtitle": "Cache precision, chunking, and multi-slot prefill fairness.",
       "keys": [
-        "gdn-precision",
-        "attention-precision",
         "chunk",
         "chunk-shared",
         "prefill-yield",
@@ -181,7 +179,6 @@
       "ngram",
       "ngram-cache-rows",
       "ngram-in-ram",
-      "gdn-precision",
       "rope-yarn-factor",
       "literal-tags",
       "think-close-on-call"
@@ -350,15 +347,7 @@
     },
     "kv-cache": {
       "label": "KV cache precision",
-      "desc": "Quantized q8 uses ~56% of bf16 memory for attention cache."
-    },
-    "gdn-precision": {
-      "label": "GDN prefill precision",
-      "desc": "Numeric precision used for linear-attention state products."
-    },
-    "attention-precision": {
-      "label": "Attention prefill precision",
-      "desc": "Numeric precision used for prefill P × V products."
+      "desc": "Default bf16 is lossless; q8 uses ~56% of bf16 memory for attention cache."
     },
     "chunk": {
       "label": "Prefill chunk size",

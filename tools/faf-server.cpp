@@ -705,8 +705,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     cache_opts.delta_max_tokens = settings.integer("prompt-cache-delta-max-tokens");
     cache_opts.disk_free_margin = (uint64_t)settings.integer("prompt-cache-disk-free-gib") << 30;
     PrecisionOptions precision;
-    precision.gdn = parse_gdn_precision(settings.text("gdn-precision"));  // an unknown value fails startup
-    precision.attention = parse_attention_precision(settings.text("attention-precision"));
+    precision.gdn = kernels::DrPrecision::Exact;
+    precision.attention = kernels::AttnPrecision::Exact;
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));  // an unknown value fails startup
     cfg.chat_template = is_qwen4_moe ? ChatTemplate::Qwen4 : ChatTemplate::FlashNext;
     const bool use_mtp = settings.on("mtp");
@@ -1175,7 +1175,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const MtpCalibResult calib = calibrate_mtp_profile(
         settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab,
         model.has_lm_head_rabitq(),
-        calib_vocab_key, settings.text("gdn-precision"), static_cast<int>(GroupedMinTokens), total_slots, use_mtp);
+        calib_vocab_key, "exact", static_cast<int>(GroupedMinTokens), total_slots, use_mtp);
     const MtpHardwareProfile &hw_prof = calib.hw;
     const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
 
@@ -1484,7 +1484,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
 
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
     const bool kv_q8 = (kv_format == KvFormat::Q8);
-    const kernels::AttnPrecision attn_prec = parse_attention_precision(settings.text("attention-precision"));
+    const kernels::AttnPrecision attn_prec = kernels::AttnPrecision::Exact;
     Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
     backend.set_precision(attn_prec);
     backend.set_draft_vocab_filter(filter_spec.canonical);

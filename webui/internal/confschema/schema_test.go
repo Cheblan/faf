@@ -106,7 +106,6 @@ func TestIsHidden(t *testing.T) {
 		"ngram",
 		"ngram-cache-rows",
 		"ngram-in-ram",
-		"gdn-precision",
 		"rope-yarn-factor",
 		"literal-tags",
 		"think-close-on-call",

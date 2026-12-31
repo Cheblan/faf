@@ -128,9 +128,7 @@ func validateSettingValue(opt profiles.Option, raw string, effective map[string]
 		return "Value must be on or off."
 	}
 	if len(opt.Choices) > 0 && !slices.Contains(opt.Choices, trimmed) {
-		if !(opt.Name == "attention-precision" && (trimmed == "fast" || trimmed == "exact")) {
-			return "Must be one of: " + strings.Join(opt.Choices, ", ") + "."
-		}
+		return "Must be one of: " + strings.Join(opt.Choices, ", ") + "."
 	}
 	if !isNumericKind(opt.Kind) {
 		return ""
