@@ -366,10 +366,10 @@ void test_reference_math() {
 void test_real_adapter(const std::string &dir, int64_t d, const std::string &ref) {
     const LmHeadLora l = as_lm_head_ref(load_lora(dir));
     constexpr int64_t kVocab = 248320;
-    FAF_CHECK(l.rank == 29 && l.d == d && l.vocab == kVocab, dir, ": rank ", l.rank, ", d ", l.d, ", vocab ", l.vocab,
-                ", expected 29 / ", d, " / ", kVocab);
+    FAF_CHECK((l.rank == 29 || l.rank == 37) && l.d == d && l.vocab == kVocab, dir, ": rank ", l.rank, ", d ", l.d, ", vocab ", l.vocab,
+                ", expected 29 or 37 / ", d, " / ", kVocab);
     FAF_CHECK(l.scale == 1.0f && l.rounded == 0, dir, ": scale ", l.scale, ", rounded ", l.rounded,
-                ", expected 1 (lora_alpha = r = 29) and a BF16 file");
+                ", expected 1 (lora_alpha = r) and a BF16 file");
     FAF_CHECK(!l.base_model.empty(), dir, ": no base_model_name_or_path");
     l.check_model(d, kVocab, "the model it is for");
     const int64_t other_d = d == 2048 ? 2560 : 2048;
@@ -420,7 +420,7 @@ void test_real_adapter(const std::string &dir, int64_t d, const std::string &ref
     }
     FAF_CHECK(d_max > 1e-2 && nonzero > rows * 1000, ref, ": the reference deltas are (nearly) all zero - largest ", d_max,
                 ", ", nonzero, " non-zero");
-    // FP32 fma chain over 29 terms against FP64: a few ulp of the largest partial sum.
+    // FP32 fma chain over the rank against FP64: a few ulp of the largest partial sum.
     FAF_CHECK(d_err <= 2e-5 * (1.0 + d_max), ref, ": delta off by ", d_err, " (largest |delta| ", d_max, ")");
     std::printf("  [PASS] %s vs %s: %lld rows at strength %g, z max err %.3g (max |z| %.3g), delta max err %.3g (max |delta| "
                 "%.3g, %lld non-zero)\n",

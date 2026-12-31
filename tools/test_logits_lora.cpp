@@ -72,7 +72,7 @@ void test_rows(hipStream_t stream) {
         float scale;
     };
     const Case cases[] = {{29, 1, 5000, 5000, 1.0f}, {29, 24, 5000, 5000, 0.8f}, {256, 40, 1000, 1024, 1.0f},
-                          {1, 3, 257, 300, -2.5f},   {7, 5, 1, 64, 1.0f}};
+                          {1, 3, 257, 300, -2.5f},   {7, 5, 1, 64, 1.0f},      {37, 17, 5000, 5000, 0.8f}};
     std::mt19937_64 rng(2024);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     for (const Case &c : cases) {
