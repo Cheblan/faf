@@ -17,7 +17,7 @@ apt-get install -y --no-install-recommends "$(realpath "$1")" "$(realpath "$2")"
 id -nG faf | grep -w render
 id -nG faf | grep -w video
 id -nG faf-webui | grep -E '(^| )faf( |$)'
-test "$(stat -c %U:%G:%a /var/lib/faf/profiles)" = faf-webui:faf:770
+test "$(stat -c %U:%G:%a /var/lib/faf/profiles)" = faf-webui:faf:2770
 
 # Relocate all native tools without executing the Zen 5 engine on a generic runner.
 # ldd can succeed even when a versioned symbol is missing.
