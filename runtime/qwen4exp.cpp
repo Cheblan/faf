@@ -3415,9 +3415,6 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                        static_cast<size_t>(rq.N_pad) *
                                        static_cast<size_t>(rq.P / 8 + rq.sub_hi + rq.sub_lo / 2);
                                    const size_t q8_b = static_cast<size_t>(rq.N) * static_cast<size_t>(rq.K);
-                                   // High-T wide-margin top_p=0.95 rows on Q4/Q3.8 have ~15-25% flat-row fallback:
-                                   // bypass directly to Full Q8 instead of paying RaBitQ + Full Q8 double-work.
-                                   if (!do_shortlist && rq_margin_ < -2.6f && q8_b < (750ull << 20)) return false;
                                    const size_t cost_pct = (rq_margin_ < 0.0f) ? 85u : 90u;
                                    return pass_b * 100 < q8_b * cost_pct;
                                }();

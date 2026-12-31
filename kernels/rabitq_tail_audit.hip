@@ -864,21 +864,25 @@ __global__ void __launch_bounds__(kBlock)
             if (a->sub_lo > 0) {
                 const float2 lm = a->sub_lo_meta[row];
                 sub_lo_var = lm.y * lm.y * tp.a_rot_lo;
-                const int n_ch4 = static_cast<int>(a->sub_lo / 8);
-                const int64_t row_base4 = static_cast<int64_t>(blk) * n_ch4 * kBlock + threadIdx.x;
+                const int n_ch32 = static_cast<int>(a->sub_lo / 32);
+                const int64_t row_base4 = static_cast<int64_t>(blk) * n_ch32 * kBlock + threadIdx.x;
                 const float *zlo = a->sub_lo_rot + static_cast<int64_t>(t) * a->sub_lo;
                 float lo_dot = 0.0f;
-                for (int ch = 0; ch < n_ch4; ++ch) {
-                    const uint32_t pk = a->sub_q4[row_base4 + ch * kBlock];
-                    const int r0 = ch * 8;
-                    lo_dot = fmaf(static_cast<float>(pk & 0xFu), zlo[r0 + 0], lo_dot);
-                    lo_dot = fmaf(static_cast<float>((pk >> 4) & 0xFu), zlo[r0 + 1], lo_dot);
-                    lo_dot = fmaf(static_cast<float>((pk >> 8) & 0xFu), zlo[r0 + 2], lo_dot);
-                    lo_dot = fmaf(static_cast<float>((pk >> 12) & 0xFu), zlo[r0 + 3], lo_dot);
-                    lo_dot = fmaf(static_cast<float>((pk >> 16) & 0xFu), zlo[r0 + 4], lo_dot);
-                    lo_dot = fmaf(static_cast<float>((pk >> 20) & 0xFu), zlo[r0 + 5], lo_dot);
-                    lo_dot = fmaf(static_cast<float>((pk >> 24) & 0xFu), zlo[r0 + 6], lo_dot);
-                    lo_dot = fmaf(static_cast<float>((pk >> 28) & 0xFu), zlo[r0 + 7], lo_dot);
+                for (int ch = 0; ch < n_ch32; ++ch) {
+                    const uint4 pv = a->sub_q4[row_base4 + ch * kBlock];
+                    const uint32_t pks[4] = {pv.x, pv.y, pv.z, pv.w};
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t pk = pks[w];
+                        const int r0 = ch * 32 + w * 8;
+                        lo_dot = fmaf(static_cast<float>(pk & 0xFu), zlo[r0 + 0], lo_dot);
+                        lo_dot = fmaf(static_cast<float>((pk >> 4) & 0xFu), zlo[r0 + 1], lo_dot);
+                        lo_dot = fmaf(static_cast<float>((pk >> 8) & 0xFu), zlo[r0 + 2], lo_dot);
+                        lo_dot = fmaf(static_cast<float>((pk >> 12) & 0xFu), zlo[r0 + 3], lo_dot);
+                        lo_dot = fmaf(static_cast<float>((pk >> 16) & 0xFu), zlo[r0 + 4], lo_dot);
+                        lo_dot = fmaf(static_cast<float>((pk >> 20) & 0xFu), zlo[r0 + 5], lo_dot);
+                        lo_dot = fmaf(static_cast<float>((pk >> 24) & 0xFu), zlo[r0 + 6], lo_dot);
+                        lo_dot = fmaf(static_cast<float>((pk >> 28) & 0xFu), zlo[r0 + 7], lo_dot);
+                    }
                 }
                 y_sub = fmaf(lm.x, fmaf(-7.5f, a->sub_lo_sum[t], lo_dot), y_sub);
             }

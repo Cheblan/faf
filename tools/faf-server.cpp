@@ -967,14 +967,17 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         MemoryPlanInput mi;
         mi.adapt = parse_low_memory(settings.text("low-memory"));
         mi.mem_available = proc_mem_available();
-        // Account for lm_head_rabitq weights + lazy workspace (~380-590 MiB) not yet allocated before plan_memory().
+        // Account for lm_head_rabitq weights + lazy workspace not yet allocated before plan_memory().
         if (want_lm_rq) {
             const int64_t n_pad = ((model.dims().vocab + 255) / 256) * 256;
-            const int64_t sub_r = is_qwen4_moe ? 128 : 64;
-            const size_t est_head = (size_t)n_pad * (size_t)(model.dims().d / 4 + sub_r + 40);
+            const int64_t sub_r = is_qwen4_moe ? 512 : 256;
+            const int64_t sub_hi = 64;
+            const int64_t sub_lo = sub_r - sub_hi;
+            // prefix_bits + mag_bits + prefix_mag_rm (3*d/8) + sub_q8 (sub_hi) + sub_q4 (sub_lo/2) + metas (~48 B/row).
+            const size_t est_head = (size_t)n_pad * (size_t)((3 * model.dims().d) / 8 + sub_hi + sub_lo / 2 + 48);
             const size_t est_ws = kernels::rabitq_workspace_bytes(
                 kernels::kRabitqMaxBatchT, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap,
-                kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
+                kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, sub_r, sub_lo);
             gpu_total += (int64_t)(est_head + est_ws);
         }
         mi.gpu_bytes = (uint64_t)gpu_total;
@@ -1067,13 +1070,18 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) rq_cfg.prefix_dim = std::stoll(e);
         if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) rq_cfg.x_bits = std::stoi(e);
         if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) rq_cfg.z = std::stof(e);
-        int64_t want_sub_r = is_qwen4_moe ? 128 : 64;
+        int64_t want_sub_r = is_qwen4_moe ? 512 : 256;
+        int64_t want_sub_hi = 64;
         if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) want_sub_r = std::stoll(e);
         if (want_sub_r > 0) {
             FAF_CHECK(want_sub_r <= 1024, "startup: FAF_RABITQ_SUB_R=", want_sub_r, " exceeds Act-PCA rank 1024");
             if (!e_bf16.empty()) {
                 rq_cfg.sub_R = want_sub_r;
-                if (const char *eh = std::getenv("FAF_RABITQ_SUB_HI"); eh && eh[0]) rq_cfg.sub_hi = std::stoll(eh);
+                if (const char *eh = std::getenv("FAF_RABITQ_SUB_HI"); eh && eh[0]) {
+                    rq_cfg.sub_hi = std::stoll(eh);
+                } else if (want_sub_r >= 128) {
+                    rq_cfg.sub_hi = want_sub_hi;
+                }
                 rq_cfg.sub_e_bf16 = e_bf16.data();
             } else {
                 slog(LogLevel::Warning,
@@ -1157,7 +1165,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                  free <= margin ? "; below the free margin: no entry is written" : "");
     }
     const std::string lm_rq_key = model.has_lm_head_rabitq()
-                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
+                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_h" +
+                                         std::to_string(model.lm_head_rabitq().sub_hi) + "_p" +
                                          std::to_string(model.lm_head_rabitq().P) + "_xb" +
                                          std::to_string(model.lm_head_rabitq().x_bits))
                                       : "";
@@ -1509,11 +1518,13 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         mi.mem_available = proc_mem_available();
         if (want_lm_rq) {
             const int64_t n_pad = ((model.dims().vocab + 255) / 256) * 256;
-            const int64_t sub_r = 64;
-            const size_t est_head = (size_t)n_pad * (size_t)(model.dims().d / 4 + sub_r + 40);
+            const int64_t sub_r = 256;
+            const int64_t sub_hi = 64;
+            const int64_t sub_lo = sub_r - sub_hi;
+            const size_t est_head = (size_t)n_pad * (size_t)((3 * model.dims().d) / 8 + sub_hi + sub_lo / 2 + 48);
             const size_t est_ws = kernels::rabitq_workspace_bytes(
                 32, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap, kernels::kRabitqDefaultSurv1Cap,
-                kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
+                kernels::kRabitqDefaultSurv2Cap, sub_r, sub_lo);
             gpu_total += (int64_t)(est_head + est_ws);
         }
         mi.gpu_bytes = (uint64_t)gpu_total;
@@ -1598,13 +1609,18 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) rq_cfg.prefix_dim = std::stoll(e);
         if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) rq_cfg.x_bits = std::stoi(e);
         if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) rq_cfg.z = std::stof(e);
-        int64_t want_sub_r = 64;
+        int64_t want_sub_r = 256;
+        int64_t want_sub_hi = 64;
         if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) want_sub_r = std::stoll(e);
         if (want_sub_r > 0) {
             FAF_CHECK(want_sub_r <= 1024, "startup: FAF_RABITQ_SUB_R=", want_sub_r, " exceeds Act-PCA rank 1024");
             if (!e_bf16.empty()) {
                 rq_cfg.sub_R = want_sub_r;
-                if (const char *eh = std::getenv("FAF_RABITQ_SUB_HI"); eh && eh[0]) rq_cfg.sub_hi = std::stoll(eh);
+                if (const char *eh = std::getenv("FAF_RABITQ_SUB_HI"); eh && eh[0]) {
+                    rq_cfg.sub_hi = std::stoll(eh);
+                } else if (want_sub_r >= 128) {
+                    rq_cfg.sub_hi = want_sub_hi;
+                }
                 rq_cfg.sub_e_bf16 = e_bf16.data();
             } else {
                 slog(LogLevel::Warning,
@@ -1652,7 +1668,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
              cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
     }
     const std::string lm_rq_key = model.has_lm_head_rabitq()
-                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
+                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_h" +
+                                         std::to_string(model.lm_head_rabitq().sub_hi) + "_p" +
                                          std::to_string(model.lm_head_rabitq().P) + "_xb" +
                                          std::to_string(model.lm_head_rabitq().x_bits))
                                       : "";

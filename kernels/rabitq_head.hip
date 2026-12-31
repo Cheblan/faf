@@ -163,10 +163,6 @@ __device__ __forceinline__ uint4 rq_load_u4_dlc(const uint4 *__restrict__ base, 
     return base[idx];
 }
 
-__device__ __forceinline__ uint32_t rq_load_u32_dlc(const uint32_t *__restrict__ base, uint32_t idx) {
-    return base[idx];
-}
-
 using ConstU32Ptr = const __attribute__((address_space(4))) uint32_t *;
 
 // Signed 5-bit k = 2*h + l (k in [-15, 15], l in {0, 1}, h in [-8, 7]) Stage-0 dot product using RDNA 3.5
@@ -281,6 +277,20 @@ __device__ __forceinline__ uint32_t dot_1bit_word(uint32_t w, const uint32_t *__
         acc += and_popc_add(w, pj, 0u) << j;
     }
     return acc;
+}
+
+template <int XBITS>
+__device__ __forceinline__ void dot_1bit_pair(uint32_t w0, uint32_t w1, const uint32_t *__restrict__ planes_base,
+                                              int n_words, int wi, int32_t &acc0, int32_t &acc1) {
+    uint32_t a0 = 0u, a1 = 0u;
+#pragma unroll
+    for (int j = 0; j < XBITS; ++j) {
+        const uint32_t pj = planes_base[j * n_words + wi];
+        a0 += and_popc_add(w0, pj, 0u) << j;
+        a1 += and_popc_add(w1, pj, 0u) << j;
+    }
+    acc0 += static_cast<int32_t>(a0);
+    acc1 += static_cast<int32_t>(a1);
 }
 
 // Shared per-token constants computed by prepare_inputs_kernel.
@@ -442,7 +452,7 @@ __global__ void __launch_bounds__(kBlock)
 // Compute coalesced int8 (sub_hi, uint4 = 16 int8s/load) + rot-Q4 (sub_lo) subspace dot products for MR tokens.
 template <int MR>
 __device__ __forceinline__ void sub_dot_row_mr(const uint4 *__restrict__ sub_q8,
-                                               const uint32_t *__restrict__ sub_q4, int64_t blk, int lr,
+                                               const uint4 *__restrict__ sub_q4, int64_t blk, int lr,
                                                int64_t sub_R, int64_t sub_hi, int64_t sub_lo, float scale_hi,
                                                float f_lo, const float *__restrict__ sub_z_base,
                                                const float *__restrict__ sub_lo_rot_base,
@@ -483,25 +493,30 @@ __device__ __forceinline__ void sub_dot_row_mr(const uint4 *__restrict__ sub_q8,
         float lo_dot[MR];
 #pragma unroll
         for (int r = 0; r < MR; ++r) lo_dot[r] = 0.0f;
-        const int n_ch4 = static_cast<int>(sub_lo / 8);
-        const int64_t row_base4 = blk * n_ch4 * kBlock + lr;
-        for (int ch = 0; ch < n_ch4; ++ch) {
-            const uint32_t pk = rq_load_u32_dlc(sub_q4, static_cast<uint32_t>(row_base4 + ch * kBlock));
-            const float u0 = static_cast<float>(pk & 0xFu);
-            const float u1 = static_cast<float>((pk >> 4) & 0xFu);
-            const float u2 = static_cast<float>((pk >> 8) & 0xFu);
-            const float u3 = static_cast<float>((pk >> 12) & 0xFu);
-            const float u4 = static_cast<float>((pk >> 16) & 0xFu);
-            const float u5 = static_cast<float>((pk >> 20) & 0xFu);
-            const float u6 = static_cast<float>((pk >> 24) & 0xFu);
-            const float u7 = static_cast<float>((pk >> 28) & 0xFu);
-            const int r0 = ch * 8;
+        const int n_ch32 = static_cast<int>(sub_lo / 32);
+        const int64_t row_base4 = blk * n_ch32 * kBlock + lr;
+        for (int ch = 0; ch < n_ch32; ++ch) {
+            const uint4 pv = rq_load_u4_dlc(sub_q4, static_cast<uint32_t>(row_base4 + ch * kBlock));
+            const uint32_t pks[4] = {pv.x, pv.y, pv.z, pv.w};
 #pragma unroll
-            for (int r = 0; r < MR; ++r) {
-                if (t0 + r < n_active_t) {
-                    const float *zt = sub_lo_rot_base + static_cast<int64_t>(t0 + r) * sub_lo + r0;
-                    float a = fmaf(u0, zt[0], fmaf(u1, zt[1], fmaf(u2, zt[2], fmaf(u3, zt[3], lo_dot[r]))));
-                    lo_dot[r] = fmaf(u4, zt[4], fmaf(u5, zt[5], fmaf(u6, zt[6], fmaf(u7, zt[7], a))));
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t pk = pks[w];
+                const float u0 = static_cast<float>(pk & 0xFu);
+                const float u1 = static_cast<float>((pk >> 4) & 0xFu);
+                const float u2 = static_cast<float>((pk >> 8) & 0xFu);
+                const float u3 = static_cast<float>((pk >> 12) & 0xFu);
+                const float u4 = static_cast<float>((pk >> 16) & 0xFu);
+                const float u5 = static_cast<float>((pk >> 20) & 0xFu);
+                const float u6 = static_cast<float>((pk >> 24) & 0xFu);
+                const float u7 = static_cast<float>((pk >> 28) & 0xFu);
+                const int r0 = ch * 32 + w * 8;
+#pragma unroll
+                for (int r = 0; r < MR; ++r) {
+                    if (t0 + r < n_active_t) {
+                        const float *zt = sub_lo_rot_base + static_cast<int64_t>(t0 + r) * sub_lo + r0;
+                        float a = fmaf(u0, zt[0], fmaf(u1, zt[1], fmaf(u2, zt[2], fmaf(u3, zt[3], lo_dot[r]))));
+                        lo_dot[r] = fmaf(u4, zt[4], fmaf(u5, zt[5], fmaf(u6, zt[6], fmaf(u7, zt[7], a))));
+                    }
                 }
             }
         }
@@ -514,17 +529,34 @@ __device__ __forceinline__ void sub_dot_row_mr(const uint4 *__restrict__ sub_q8,
     }
 }
 
+// Parallel subspace deflation x_perp = x - E^T z across dim3(K / kBlock, T) so prepare_inputs_kernel
+// never reads sub_e_bf16 serially on 1 CU. Preserves exact r = 0..sub_R-1 fmaf order (0-ULP bit-identical).
+__global__ void __launch_bounds__(kBlock)
+    subspace_deflate_x_kernel(const uint16_t *__restrict__ x_bf16, const uint16_t *__restrict__ sub_e_bf16,
+                              const float *__restrict__ sub_z_in, int64_t K, int64_t sub_R,
+                              float *__restrict__ x_perp_out) {
+    const int t = blockIdx.y;
+    const int64_t k = static_cast<int64_t>(blockIdx.x) * kBlock + threadIdx.x;
+    if (k >= K) return;
+    const float *zt = sub_z_in + static_cast<int64_t>(t) * sub_R;
+    float p = 0.0f;
+    for (int64_t r = 0; r < sub_R; ++r) {
+        p = fmaf(zt[r], bf16_bits_to_f32(sub_e_bf16[r * K + k]), p);
+    }
+    x_perp_out[static_cast<int64_t>(t) * K + k] = bf16_bits_to_f32(x_bf16[static_cast<int64_t>(t) * K + k]) - p;
+}
+
 // Stage 0 preparation: optional fused subspace residual (x_perp = x - E^T z, ||z_hi||), scale, mean-dot,
 // 3-round exact orthogonal FWHT-512 rotation, unbiased randomized rounding to XBITS bit-planes.
 template <int XBITS, bool DOT8_K5 = false>
 __global__ void __launch_bounds__(kBlock)
     prepare_inputs_kernel(const uint16_t *__restrict__ x_bf16, const uint16_t *__restrict__ sub_e_bf16,
-                          const float *__restrict__ sub_z_in, int64_t sub_R, int64_t sub_hi,
-                          const float *__restrict__ z_lo_norm2_in, const float *__restrict__ z_lo_sum_in,
-                          int64_t sub_lo, const float *__restrict__ mean_vec, float mean_scale,
-                          const float *__restrict__ inv_col_scale, const float *__restrict__ rot_signs,
-                          int64_t K, int64_t P, float z, float margin, uint64_t seed,
-                          uint32_t *__restrict__ planes_out, TokenPrep *__restrict__ prep_out,
+                          const float *__restrict__ x_perp_in, const float *__restrict__ sub_z_in, int64_t sub_R,
+                          int64_t sub_hi, const float *__restrict__ z_lo_norm2_in,
+                          const float *__restrict__ z_lo_sum_in, int64_t sub_lo, const float *__restrict__ mean_vec,
+                          float mean_scale, const float *__restrict__ inv_col_scale,
+                          const float *__restrict__ rot_signs, int64_t K, int64_t P, float z, float margin,
+                          uint64_t seed, uint32_t *__restrict__ planes_out, TokenPrep *__restrict__ prep_out,
                           uint32_t *__restrict__ row_nan, uint32_t *__restrict__ thr_key,
                           int32_t *__restrict__ surv0_cnt, int32_t *__restrict__ surv1_cnt,
                           int32_t *__restrict__ surv2_cnt, int32_t *__restrict__ overflow,
@@ -582,14 +614,20 @@ __global__ void __launch_bounds__(kBlock)
         s_nan = 0u;
     }
 
+    const float *xpt = (x_perp_in != nullptr) ? (x_perp_in + static_cast<int64_t>(t) * K) : nullptr;
     for (int64_t k = threadIdx.x; k < K; k += kBlock) {
-        float v = bf16_bits_to_f32(xp[k]);
-        if (sub_R > 0) {
-            float p = 0.0f;
-            for (int64_t r = 0; r < sub_R; ++r) {
-                p = fmaf(zt[r], bf16_bits_to_f32(sub_e_bf16[r * K + k]), p);
+        float v;
+        if (xpt != nullptr) {
+            v = xpt[k];
+        } else {
+            v = bf16_bits_to_f32(xp[k]);
+            if (sub_R > 0) {
+                float p = 0.0f;
+                for (int64_t r = 0; r < sub_R; ++r) {
+                    p = fmaf(zt[r], bf16_bits_to_f32(sub_e_bf16[r * K + k]), p);
+                }
+                v -= p;
             }
-            v -= p;
         }
         if (!isfinite(v)) l_nan = 1u;
         if (inv_col_scale != nullptr) v *= inv_col_scale[k];
@@ -883,7 +921,7 @@ template <int XBITS, int MR, bool DOT8_K5 = false>
 __global__ void __launch_bounds__(kBlock)
     stage0_seed_mr_kernel(const uint4 *__restrict__ prefix_bits, const float4 *__restrict__ meta0,
                           const uint4 *__restrict__ sub_q8, const float2 *__restrict__ sub_meta,
-                          const uint32_t *__restrict__ sub_q4, const float2 *__restrict__ sub_lo_meta,
+                          const uint4 *__restrict__ sub_q4, const float2 *__restrict__ sub_lo_meta,
                           const float *__restrict__ sub_z, const float *__restrict__ sub_lo_rot,
                           const float *__restrict__ sub_lo_sum, int64_t sub_R, int64_t sub_hi, int64_t sub_lo,
                           const uint32_t *__restrict__ planes, const TokenPrep *__restrict__ preps, int64_t K,
@@ -1040,80 +1078,114 @@ __global__ void __launch_bounds__(kBlock)
     }
 }
 
-// Compute exact Q8 logits for all seed rows (exact KS split-K parity) and publish:
-//   - when seed_clamp_k <= 0: the k_thr-th largest exact logit + margin.
-//   - when seed_clamp_k > 0:  max(best_seed + margin, seed_val[seed_clamp_k - 1])
-//     (exact lower bound on the top_k-th unbanned global logit -> prevents surv2 overflow on flat rows!).
+// Parallel multi-block exact Q8 seed scoring kernel (exact ascending KS split-K parity with stage3_q8_exact_kernel
+// and linear_q_dense_kernel<8>), writing exact logits in-place into seeds[].est for seed_exact_reduce_kernel.
 template <int KS>
 __global__ void __launch_bounds__(kBlock)
-    seed_exact_thr_kernel(const uint16_t *__restrict__ x_bf16, const Q8DeviceView w,
-                          const SeedEntry *__restrict__ seeds, int32_t n_seeds, int32_t k_thr,
-                          int32_t seed_clamp_k, const TokenPrep *__restrict__ preps,
-                          uint32_t *__restrict__ thr_key) {
+    seed_exact_scores_kernel(const uint16_t *__restrict__ x_bf16, const Q8DeviceView w,
+                             SeedEntry *__restrict__ seeds, int32_t n_seeds,
+                             const TokenPrep *__restrict__ preps) {
     constexpr int kWaves = kBlock / kWave;  // 8
     constexpr int kRowsPerBlock = kWaves / KS;
     __shared__ float part[kRowsPerBlock][KS];
-    __shared__ float s_val[kSeedMaxRows];
-    const int t = blockIdx.x;
+    const int t = blockIdx.y;
     const TokenPrep tp = preps[t];
     if (tp.is_nan) return;
-    const uint16_t *x_row = x_bf16 + static_cast<int64_t>(t) * w.K;
-    const SeedEntry *my_seeds = seeds + static_cast<int64_t>(t) * n_seeds;
     const int lane = threadIdx.x % kWave;
     const int wave = threadIdx.x / kWave;
     const int lr = wave / KS;
     const int ks = wave % KS;
-    for (int s_base = 0; s_base < n_seeds; s_base += kRowsPerBlock) {
-        const int s = s_base + lr;
-        const bool active = (s < n_seeds);
-        int32_t rid = -1;
-        float acc = 0.0f;
-        if (active) {
-            rid = my_seeds[s].row_id;
-            if (rid >= 0 && rid < w.N) {
-                acc = q8_row_dot_ks_wave<KS>(x_row, w, rid, ks, lane);
+    const int s = static_cast<int>(blockIdx.x) * kRowsPerBlock + lr;
+    const bool active = (s < n_seeds);
+    int32_t rid = -1;
+    float acc = 0.0f;
+    if (active) {
+        rid = seeds[static_cast<int64_t>(t) * n_seeds + s].row_id;
+        if (rid >= 0 && rid < w.N) {
+            const uint16_t *x_row = x_bf16 + static_cast<int64_t>(t) * w.K;
+            acc = q8_row_dot_ks_wave<KS>(x_row, w, rid, ks, lane);
+        }
+    }
+    if constexpr (KS > 1) {
+        if (active && lane == 0) part[lr][ks] = acc;
+        __syncthreads();
+    }
+    if (active && ks == 0 && lane == 0) {
+        float v = -INFINITY;
+        if (rid >= 0 && rid < w.N) {
+            v = acc;
+            if constexpr (KS > 1) {
+                v = 0.0f;
+                for (int i = 0; i < KS; ++i) v += part[lr][i];
             }
         }
-        if constexpr (KS > 1) {
-            if (active && lane == 0) part[lr][ks] = acc;
-            __syncthreads();
-        }
-        if (active && ks == 0 && lane == 0) {
-            float v = -INFINITY;
-            if (rid >= 0 && rid < w.N) {
-                v = acc;
-                if constexpr (KS > 1) {
-                    v = 0.0f;
-                    for (int i = 0; i < KS; ++i) v += part[lr][i];
-                }
-            }
-            s_val[s] = v;
-        }
-        if constexpr (KS > 1) __syncthreads();
+        seeds[static_cast<int64_t>(t) * n_seeds + s].est = v;
+    }
+}
+
+// Pure-LDS top-k / clamp reduction over exact seed logits produced by seed_exact_scores_kernel.
+__global__ void __launch_bounds__(kBlock)
+    seed_exact_reduce_kernel(const SeedEntry *__restrict__ seeds, int32_t n_seeds, int32_t k_thr,
+                             int32_t seed_clamp_k, const TokenPrep *__restrict__ preps,
+                             uint32_t *__restrict__ thr_key) {
+    __shared__ float s_val[kSeedMaxRows];
+    __shared__ float s_wval[8];
+    __shared__ int32_t s_wpos[8];
+    __shared__ int32_t s_bp;
+    __shared__ float s_bv;
+    const int t = blockIdx.x;
+    const TokenPrep tp = preps[t];
+    if (tp.is_nan) return;
+    const int lane = threadIdx.x % kWave;
+    const int wave = threadIdx.x / kWave;
+    const SeedEntry *my_seeds = seeds + static_cast<int64_t>(t) * n_seeds;
+    for (int s = threadIdx.x; s < n_seeds; s += kBlock) {
+        const SeedEntry e = my_seeds[s];
+        s_val[s] = (e.row_id >= 0) ? e.est : -INFINITY;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        const int want = (seed_clamp_k > 0) ? seed_clamp_k : max(1, min(k_thr, n_seeds));
-        float best = -INFINITY;
-        float kth = -INFINITY;
-        const int iters = min(want, n_seeds);
-        for (int r = 0; r < iters; ++r) {
+    const int want = (seed_clamp_k > 0) ? seed_clamp_k : max(1, min(k_thr, n_seeds));
+    const int iters = min(want, n_seeds);
+    float best = -INFINITY;
+    float kth = -INFINITY;
+    for (int r = 0; r < iters; ++r) {
+        float lv = (static_cast<int32_t>(threadIdx.x) < n_seeds) ? s_val[threadIdx.x] : -INFINITY;
+        int32_t lp = (static_cast<int32_t>(threadIdx.x) < n_seeds) ? static_cast<int32_t>(threadIdx.x) : -1;
+        for (int off = kWave / 2; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(lv, off);
+            const int32_t op = __shfl_xor(lp, off);
+            if (ov > lv || (ov == lv && op < lp && op >= 0)) {
+                lv = ov;
+                lp = op;
+            }
+        }
+        if (lane == 0) {
+            s_wval[wave] = lv;
+            s_wpos[wave] = lp;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
             float bv = -INFINITY;
-            int bp = -1;
-            for (int i = 0; i < n_seeds; ++i) {
-                if (s_val[i] > bv) {
-                    bv = s_val[i];
-                    bp = i;
+            int32_t bp = -1;
+            for (int w = 0; w < 8; ++w) {
+                if (s_wval[w] > bv || (s_wval[w] == bv && s_wpos[w] < bp && s_wpos[w] >= 0)) {
+                    bv = s_wval[w];
+                    bp = s_wpos[w];
                 }
             }
-            if (bp < 0) {
-                kth = -INFINITY;
-                break;
-            }
-            if (r == 0) best = bv;
-            kth = bv;
-            s_val[bp] = -INFINITY;
+            s_bv = bv;
+            s_bp = bp;
+            if (bp >= 0) s_val[bp] = -INFINITY;
         }
+        __syncthreads();
+        if (s_bp < 0) {
+            kth = -INFINITY;
+            break;
+        }
+        if (r == 0) best = s_bv;
+        kth = s_bv;
+    }
+    if (threadIdx.x == 0) {
         if (seed_clamp_k > 0) {
             float pub = isfinite(best) ? (best + tp.margin) : -INFINITY;
             if (seed_clamp_k <= n_seeds && isfinite(kth) && kth > pub) pub = kth;
@@ -1130,7 +1202,7 @@ template <int XBITS, int MR, bool UPDATE_LB, bool DOT8_K5 = false>
 __global__ void __launch_bounds__(kBlock)
     stage0_prefix_mr_kernel(const uint4 *__restrict__ prefix_bits, const float4 *__restrict__ meta0,
                             const uint4 *__restrict__ sub_q8, const float2 *__restrict__ sub_meta,
-                            const uint32_t *__restrict__ sub_q4, const float2 *__restrict__ sub_lo_meta,
+                            const uint4 *__restrict__ sub_q4, const float2 *__restrict__ sub_lo_meta,
                             const float *__restrict__ sub_z, const float *__restrict__ sub_lo_rot,
                             const float *__restrict__ sub_lo_sum, int64_t sub_R, int64_t sub_hi, int64_t sub_lo,
                             const uint32_t *__restrict__ planes, const TokenPrep *__restrict__ preps, int64_t K,
@@ -1336,6 +1408,85 @@ __global__ void __launch_bounds__(kBlock)
     }
 }
 
+// Stage 2 (coalesced RowMajor interleaved (prefix, mag) pairs for P == K):
+// Half-wave (16 lanes/row, 2 rows/Wave32, 16 rows/block) when ROWS_PER_WAVE == 2 (p_chunks <= 16, e.g. Qwen4 P=2048),
+// or full-wave (32 lanes/row, 1 row/Wave32, 8 rows/block) for larger P (Qwen3.8 P=2560, M5 P=3072).
+// Each row reads one strictly contiguous [p_chunks * 32 B] burst (0% wasted cache lines vs 4 KiB-strided pb[]).
+template <int XBITS, int ROWS_PER_WAVE, bool DOT8_K5 = false>
+__global__ void __launch_bounds__(kBlock)
+    stage2_mag_rm_kernel(const uint4 *__restrict__ prefix_mag_rm, const float4 *__restrict__ meta2,
+                         const uint32_t *__restrict__ planes, const TokenPrep *__restrict__ preps, int64_t K, int64_t P,
+                         const Surv0Entry *__restrict__ surv0_in, const int32_t *__restrict__ surv_cnt,
+                         int32_t surv_cap, int32_t surv2_cap, const uint32_t *__restrict__ thr_key,
+                         const int32_t *__restrict__ overflow_in, int32_t *__restrict__ surv2_out,
+                         int32_t *__restrict__ surv2_cnt, int32_t *__restrict__ overflow_out) {
+    constexpr int kLanesPerRow = kWave / ROWS_PER_WAVE;
+    constexpr int kRowsPerBlock = kBlock / kLanesPerRow;
+    const int t = blockIdx.y;
+    const TokenPrep tp = preps[t];
+    if (tp.is_nan || overflow_in[t]) return;
+    const int n_surv = min(surv_cnt[t], surv_cap);
+    const float thr = decode_order_key_hd(thr_key[t]);
+    const int group_id = threadIdx.x / kLanesPerRow;
+    const int sub_lane = threadIdx.x % kLanesPerRow;
+    const int n_words = static_cast<int>(K / 32);
+    const int p_chunks = static_cast<int>(P / 128);
+    const uint32_t *t_planes = planes + static_cast<int64_t>(t) * XBITS * n_words;
+    const int stride = static_cast<int>(gridDim.x) * kRowsPerBlock;
+
+    for (int i = static_cast<int>(blockIdx.x) * kRowsPerBlock + group_id; i < n_surv; i += stride) {
+        const Surv0Entry e0 = surv0_in[static_cast<int64_t>(t) * surv_cap + i];
+        // Re-check against final global Stage-0 threshold before touching prefix_mag_rm!
+        if (e0.ub0 < thr || e0.row_id < 0) continue;
+        const int32_t row = e0.row_id;
+        const uint4 *pm_row = prefix_mag_rm + static_cast<int64_t>(row) * p_chunks * 2;
+
+        int32_t sm_dot = 0, m_dot = 0;
+        for (int ch = sub_lane; ch < p_chunks; ch += kLanesPerRow) {
+            const uint4 pv = pm_row[ch * 2];
+            const uint4 mv = pm_row[ch * 2 + 1];
+            const uint32_t sw[4] = {pv.x, pv.y, pv.z, pv.w};
+            const uint32_t mw[4] = {mv.x, mv.y, mv.z, mv.w};
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int wi = ch * 4 + sub;
+                const uint32_t smw = sw[sub] & mw[sub];
+                if constexpr (DOT8_K5) {
+                    sm_dot += dot_k5_word(smw, t_planes, n_words, wi);
+                    m_dot += dot_k5_word(mw[sub], t_planes, n_words, wi);
+                } else {
+                    dot_1bit_pair<XBITS>(smw, mw[sub], t_planes, n_words, wi, sm_dot, m_dot);
+                }
+            }
+        }
+        for (int off = kLanesPerRow / 2; off > 0; off >>= 1) {
+            sm_dot += __shfl_xor(sm_dot, off);
+            m_dot += __shfl_xor(m_dot, off);
+        }
+        if (sub_lane == 0) {
+            const float4 m2 = meta2[row];  // (f2, e2_norm, c2_norm2, float(c2_sum))
+            const float c1_q = 2.0f * static_cast<float>(e0.dot0) - tp.q_full_sum;
+            const float extra_q = 2.0f * (2.0f * static_cast<float>(sm_dot) - static_cast<float>(m_dot));
+            const float c_x = DOT8_K5 ? (tp.delta * (c1_q + extra_q))
+                                      : (tp.x_min * m2.w + tp.delta * (c1_q + extra_q));
+            const float est2 = fmaf(m2.x, c_x, e0.y_base);
+            const float b2_scale = (tp.b_full / static_cast<float>(K)) * m2.z;
+            const float var2 = fmaf(tp.a_rot, m2.y * m2.y, fmaf(b2_scale, m2.x * m2.x, e0.sub_lo_var));
+            const float rel_slack = DOT8_K5 ? (tp.slack_scale * m2.x * sqrtf(m2.z) * tp.x_min + 2e-5f * (1.0f + fabsf(est2)))
+                                            : (tp.slack_scale * (1.0f + fabsf(est2)) + 1e-4f);
+            const float rad2 = sqrtf(fmaxf(0.0f, var2)) + e0.sub_err + rel_slack;
+            if (!(est2 + rad2 < thr)) {
+                const int32_t pos = atomicAdd(&surv2_cnt[t], 1);
+                if (pos < surv2_cap) {
+                    surv2_out[static_cast<int64_t>(t) * surv2_cap + pos] = row;
+                } else {
+                    atomicOr(&overflow_out[t], 4);
+                }
+            }
+        }
+    }
+}
+
 // Stage 2 (wave-cooperative: 1 survivor row per Wave32, 8 rows/block):
 // evaluate 2nd magnitude bit ONLY for Stage-1 (or Stage-0 when P == K) survivors using packed float4 meta2
 // and Surv0Entry/Surv1Entry.y_base (1 single metadata load, zero meta0 read, coalesced uint4 mag_bits loads).
@@ -1416,8 +1567,7 @@ __global__ void __launch_bounds__(kBlock)
                     sm_dot += dot_k5_word(smw, t_planes, n_words, wi);
                     m_dot += dot_k5_word(mw[sub], t_planes, n_words, wi);
                 } else {
-                    sm_dot += static_cast<int32_t>(dot_1bit_word<XBITS>(smw, t_planes, n_words, wi));
-                    m_dot += static_cast<int32_t>(dot_1bit_word<XBITS>(mw[sub], t_planes, n_words, wi));
+                    dot_1bit_pair<XBITS>(smw, mw[sub], t_planes, n_words, wi, sm_dot, m_dot);
                 }
             }
         }
@@ -1739,6 +1889,7 @@ struct WsLayout {
     size_t off_sub_lo_rot = 0;
     size_t off_sub_lo_norm2 = 0;
     size_t off_sub_lo_sum = 0;
+    size_t off_x_perp = 0;
     size_t total = 0;
 };
 
@@ -1769,6 +1920,7 @@ WsLayout compute_ws_layout(int64_t T, int64_t K, int x_bits, int32_t s0, int32_t
     l.off_u_miss = alloc(static_cast<size_t>(T) * sizeof(float));
     if (sub_R > 0) {
         l.off_sub_z = alloc(static_cast<size_t>(T * sub_R) * sizeof(float));
+        l.off_x_perp = alloc(static_cast<size_t>(T * K) * sizeof(float));
         if (sub_lo > 0) {
             l.off_sub_lo_rot = alloc(static_cast<size_t>(T * sub_lo) * sizeof(float));
             l.off_sub_lo_norm2 = alloc(static_cast<size_t>(T) * sizeof(float));
@@ -2007,6 +2159,7 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     std::vector<uint4> h_prefix(static_cast<size_t>(n_blocks * p_chunks * kBlock), make_uint4(0u, 0u, 0u, 0u));
     std::vector<uint32_t> h_tail(has_tail ? static_cast<size_t>(N_pad * tail_words) : 0, 0u);
     std::vector<uint32_t> h_mag(static_cast<size_t>(N_pad * n_words), 0u);
+    std::vector<uint4> h_pm_rm(!has_tail ? static_cast<size_t>(N_pad * p_chunks * 2) : 0, make_uint4(0u, 0u, 0u, 0u));
     std::vector<float4> h_meta0(static_cast<size_t>(N_pad), make_float4(0.0f, 0.0f, 0.0f, 0.0f));
     std::vector<float4> h_meta2(static_cast<size_t>(N_pad), make_float4(0.0f, 0.0f, static_cast<float>(K), 0.0f));
     std::vector<float2> h_meta1(has_tail ? static_cast<size_t>(N_pad) : 0, make_float2(0.0f, 0.0f));
@@ -2014,7 +2167,8 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     std::vector<uint4> h_sub_q8(sub_hi > 0 ? static_cast<size_t>(n_blocks * (sub_hi / 16) * kBlock) : 0,
                                 make_uint4(0u, 0u, 0u, 0u));
     std::vector<float2> h_sub_meta(sub_hi > 0 ? static_cast<size_t>(N_pad) : 0, make_float2(0.0f, 0.0f));
-    std::vector<uint32_t> h_sub_q4(sub_lo > 0 ? static_cast<size_t>(n_blocks * (sub_lo / 8) * kBlock) : 0, 0u);
+    std::vector<uint4> h_sub_q4(sub_lo > 0 ? static_cast<size_t>(n_blocks * (sub_lo / 32) * kBlock) : 0,
+                                make_uint4(0u, 0u, 0u, 0u));
     std::vector<float2> h_sub_lo_meta(sub_lo > 0 ? static_cast<size_t>(N_pad) : 0, make_float2(0.0f, 0.0f));
 
     {
@@ -2090,22 +2244,27 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
                             const float sc_l = static_cast<float>((2.5 * rms_l) / 7.5);
                             const float inv_sc_l = (sc_l > 0.0f) ? (1.0f / sc_l) : 0.0f;
                             double qv = 0.0, qq = 0.0;
-                            const int64_t n_ch4 = sub_lo / 8;
-                            for (int64_t ch = 0; ch < n_ch4; ++ch) {
-                                uint32_t pk = 0u;
-                                for (int s = 0; s < 8; ++s) {
-                                    const int64_t j = ch * 8 + s;
-                                    int u = 8;
-                                    if (sc_l > 0.0f) {
-                                        const float qf = std::max(-7.5f, std::min(7.5f, std::rint(clo[j] * inv_sc_l - 0.5f) + 0.5f));
-                                        u = std::max(0, std::min(15, static_cast<int>(qf + 7.5f)));
+                            const int64_t n_ch32 = sub_lo / 32;
+                            for (int64_t ch = 0; ch < n_ch32; ++ch) {
+                                uint32_t pks[4] = {};
+                                for (int w = 0; w < 4; ++w) {
+                                    uint32_t pk = 0u;
+                                    for (int s = 0; s < 8; ++s) {
+                                        const int64_t j = ch * 32 + w * 8 + s;
+                                        int u = 8;
+                                        if (sc_l > 0.0f) {
+                                            const float qf = std::max(-7.5f, std::min(7.5f, std::rint(clo[j] * inv_sc_l - 0.5f) + 0.5f));
+                                            u = std::max(0, std::min(15, static_cast<int>(qf + 7.5f)));
+                                        }
+                                        const double qd = static_cast<double>(u) - 7.5;
+                                        qv += qd * static_cast<double>(clo[j]);
+                                        qq += qd * qd;
+                                        pk |= (static_cast<uint32_t>(u) << (s * 4));
                                     }
-                                    const double qd = static_cast<double>(u) - 7.5;
-                                    qv += qd * static_cast<double>(clo[j]);
-                                    qq += qd * qd;
-                                    pk |= (static_cast<uint32_t>(u) << (s * 4));
+                                    pks[w] = pk;
                                 }
-                                h_sub_q4[static_cast<size_t>((blk * n_ch4 + ch) * kBlock + lr)] = pk;
+                                h_sub_q4[static_cast<size_t>((blk * n_ch32 + ch) * kBlock + lr)] =
+                                    make_uint4(pks[0], pks[1], pks[2], pks[3]);
                             }
                             const double f_lo = (qv > 1e-12) ? (vn2_l / qv) : 0.0;
                             const double e_lo = (qv > 1e-12) ? std::sqrt(std::max(0.0, f_lo * f_lo * qq - vn2_l))
@@ -2188,6 +2347,14 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
                         }
                         h_mag[static_cast<size_t>(r * n_words + wi)] = mw;
                     }
+                    if (!has_tail) {
+                        for (int64_t ch = 0; ch < p_chunks; ++ch) {
+                            const uint4 pv = h_prefix[static_cast<size_t>((blk * p_chunks + ch) * kBlock + lr)];
+                            const uint32_t *mp = h_mag.data() + static_cast<size_t>(r * n_words + ch * 4);
+                            h_pm_rm[static_cast<size_t>((r * p_chunks + ch) * 2)] = pv;
+                            h_pm_rm[static_cast<size_t>((r * p_chunks + ch) * 2 + 1)] = make_uint4(mp[0], mp[1], mp[2], mp[3]);
+                        }
+                    }
 
                     // Exact orthogonal scaling factors f_s = ||v||^2 / (c_s . v), ||e_s|| = sqrt(f_s^2 ||c_s||^2 - ||v||^2).
                     const double vn_norm = std::sqrt(vn2);
@@ -2228,6 +2395,7 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     out.prefix_bits = DeviceBuffer<uint4>::from_host(h_prefix, "rabitq.prefix_bits");
     if (!h_tail.empty()) out.tail_bits = DeviceBuffer<uint32_t>::from_host(h_tail, "rabitq.tail_bits");
     out.mag_bits = DeviceBuffer<uint32_t>::from_host(h_mag, "rabitq.mag_bits");
+    if (!h_pm_rm.empty()) out.prefix_mag_rm = DeviceBuffer<uint4>::from_host(h_pm_rm, "rabitq.prefix_mag_rm");
     out.meta0 = DeviceBuffer<float4>::from_host(h_meta0, "rabitq.meta0");
     out.meta2 = DeviceBuffer<float4>::from_host(h_meta2, "rabitq.meta2");
     if (has_tail) {
@@ -2251,15 +2419,15 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
             sub_bytes += h_sub_q8.size() * sizeof(uint4) + h_sub_meta.size() * sizeof(float2);
         }
         if (sub_lo > 0) {
-            out.sub_q4 = DeviceBuffer<uint32_t>::from_host(h_sub_q4, "rabitq.sub_q4");
+            out.sub_q4 = DeviceBuffer<uint4>::from_host(h_sub_q4, "rabitq.sub_q4");
             out.sub_lo_meta = DeviceBuffer<float2>::from_host(h_sub_lo_meta, "rabitq.sub_lo_meta");
             out.sub_lo_signs = DeviceBuffer<float>::from_host(h_sub_lo_signs, "rabitq.sub_lo_signs");
-            sub_bytes += h_sub_q4.size() * 4 + h_sub_lo_meta.size() * sizeof(float2) + h_sub_lo_signs.size() * 4;
+            sub_bytes += h_sub_q4.size() * sizeof(uint4) + h_sub_lo_meta.size() * sizeof(float2) + h_sub_lo_signs.size() * 4;
         }
     }
 
     out.bytes = h_prefix.size() * sizeof(uint4) + h_tail.size() * sizeof(uint32_t) +
-                h_mag.size() * sizeof(uint32_t) + h_meta0.size() * sizeof(float4) +
+                h_mag.size() * sizeof(uint32_t) + h_pm_rm.size() * sizeof(uint4) + h_meta0.size() * sizeof(float4) +
                 h_meta2.size() * sizeof(float4) + h_meta1.size() * sizeof(float2) +
                 h_c1_sum.size() * sizeof(int32_t) + h_signs.size() * sizeof(float) +
                 (cfg.use_mean ? h_mean.size() * sizeof(float) : 0) +
@@ -2341,12 +2509,13 @@ void rabitq_head_forward(const void *x_bf16, const RabitqHead &h, const Q8Device
     auto *exact_ids = reinterpret_cast<int32_t *>(base + l.off_exact_ids);
     auto *u_miss = out_u_miss ? out_u_miss : reinterpret_cast<float *>(base + l.off_u_miss);
     float *sub_z = (h.sub_R > 0) ? reinterpret_cast<float *>(base + l.off_sub_z) : nullptr;
+    float *x_perp = (h.sub_R > 0) ? reinterpret_cast<float *>(base + l.off_x_perp) : nullptr;
     float *sub_lo_rot = (h.sub_lo > 0) ? reinterpret_cast<float *>(base + l.off_sub_lo_rot) : nullptr;
     float *sub_lo_norm2 = (h.sub_lo > 0) ? reinterpret_cast<float *>(base + l.off_sub_lo_norm2) : nullptr;
     float *sub_lo_sum = (h.sub_lo > 0) ? reinterpret_cast<float *>(base + l.off_sub_lo_sum) : nullptr;
     const uint4 *sub_q8_p = (h.sub_hi > 0) ? h.sub_q8.get() : nullptr;
     const float2 *sub_meta_p = (h.sub_hi > 0) ? h.sub_meta.get() : nullptr;
-    const uint32_t *sub_q4_p = (h.sub_lo > 0) ? h.sub_q4.get() : nullptr;
+    const uint4 *sub_q4_p = (h.sub_lo > 0) ? h.sub_q4.get() : nullptr;
     const float2 *sub_lo_meta_p = (h.sub_lo > 0) ? h.sub_lo_meta.get() : nullptr;
     const uint16_t *sub_e_p = (h.sub_R > 0) ? h.sub_e_bf16.get() : nullptr;
 
@@ -2369,6 +2538,8 @@ void rabitq_head_forward(const void *x_bf16, const RabitqHead &h, const Q8Device
     if (h.sub_R > 0) {
         subspace_project_z_kernel<<<dim3((unsigned)((h.sub_R + 7) / 8), (unsigned)T), kBlock, 0, stream>>>(
             static_cast<const uint16_t *>(x_bf16), sub_e_p, h.K, h.sub_R, sub_z);
+        subspace_deflate_x_kernel<<<dim3((unsigned)((h.K + kBlock - 1) / kBlock), (unsigned)T), kBlock, 0, stream>>>(
+            static_cast<const uint16_t *>(x_bf16), sub_e_p, sub_z, h.K, h.sub_R, x_perp);
         if (h.sub_lo > 0) {
             const size_t lo_lds = static_cast<size_t>(2 * h.sub_lo) * sizeof(float);
             subspace_lo_rot_kernel<<<(unsigned)T, kBlock, lo_lds, stream>>>(
@@ -2378,15 +2549,16 @@ void rabitq_head_forward(const void *x_bf16, const RabitqHead &h, const Q8Device
 
     auto launch_seed_thr = [&](auto ks_c) {
         constexpr int KS = decltype(ks_c)::value;
+        constexpr int kRowsPerBlock = (kBlock / kWave) / KS;
+        const unsigned sblocks = static_cast<unsigned>((n_seeds + kRowsPerBlock - 1) / kRowsPerBlock);
         if (update_lb && !use_clamp) {
-            constexpr int kRowsPerBlock = (kBlock / kWave) / KS;
-            const unsigned sblocks = static_cast<unsigned>((n_seeds + kRowsPerBlock - 1) / kRowsPerBlock);
             seed_exact_thr_k1_kernel<KS><<<dim3(sblocks, (unsigned)T), kBlock, 0, stream>>>(
                 static_cast<const uint16_t *>(x_bf16), w_q8, seeds, n_seeds, preps, thr_key);
         } else {
-            seed_exact_thr_kernel<KS><<<(unsigned)T, kBlock, 0, stream>>>(
-                static_cast<const uint16_t *>(x_bf16), w_q8, seeds, n_seeds, k_thr, use_clamp ? seed_clamp_k : 0,
-                preps, thr_key);
+            seed_exact_scores_kernel<KS><<<dim3(sblocks, (unsigned)T), kBlock, 0, stream>>>(
+                static_cast<const uint16_t *>(x_bf16), w_q8, seeds, n_seeds, preps);
+            seed_exact_reduce_kernel<<<(unsigned)T, kBlock, 0, stream>>>(
+                seeds, n_seeds, k_thr, use_clamp ? seed_clamp_k : 0, preps, thr_key);
         }
     };
 
@@ -2394,9 +2566,9 @@ void rabitq_head_forward(const void *x_bf16, const RabitqHead &h, const Q8Device
         constexpr int XB = decltype(xb_c)::value;
         constexpr bool K5 = decltype(k5_c)::value;
         prepare_inputs_kernel<XB, K5><<<(unsigned)T, kBlock, prep_lds, stream>>>(
-            static_cast<const uint16_t *>(x_bf16), sub_e_p, sub_z, h.sub_R, h.sub_hi, sub_lo_norm2, sub_lo_sum,
-            h.sub_lo, mean_p, h.mean_scale, icol_p, h.rot_signs.get(), h.K, h.P, h.z, margin, h.seed, planes, preps,
-            row_nan, thr_key, surv0_cnt, surv1_cnt, surv2_cnt, overflow, u_miss, T);
+            static_cast<const uint16_t *>(x_bf16), sub_e_p, x_perp, sub_z, h.sub_R, h.sub_hi, sub_lo_norm2,
+            sub_lo_sum, h.sub_lo, mean_p, h.mean_scale, icol_p, h.rot_signs.get(), h.K, h.P, h.z, margin, h.seed,
+            planes, preps, row_nan, thr_key, surv0_cnt, surv1_cnt, surv2_cnt, overflow, u_miss, T);
         auto launch_mr = [&](auto mr_c) {
             constexpr int MR = decltype(mr_c)::value;
             const unsigned gy = static_cast<unsigned>((T + MR - 1) / MR);
@@ -2426,11 +2598,22 @@ void rabitq_head_forward(const void *x_bf16, const RabitqHead &h, const Q8Device
         else launch_mr(std::integral_constant<int, 8>{});
         if (h.P == h.K) {
             // Skip stage1_tail_kernel entirely when prefix covers full K (dot0 == dot1)!
-            // Wave-cooperative Stage 2 processes 8 survivor rows/block.
-            const unsigned s2_blocks = static_cast<unsigned>(std::min<int64_t>(128, (surv0_cap + 7) / 8));
-            stage2_mag_kernel<XB, true, K5><<<dim3(s2_blocks, (unsigned)T), kBlock, 0, stream>>>(
-                h.prefix_bits.get(), nullptr, h.mag_bits.get(), h.meta2.get(), planes, preps, h.K, h.P, surv0,
-                nullptr, surv0_cnt, surv0_cap, surv2_cap, thr_key, overflow, surv2, surv2_cnt, overflow);
+            if (h.prefix_mag_rm.get() != nullptr && (h.P / 128) <= 16) {
+                const unsigned s2_blocks = static_cast<unsigned>(std::min<int64_t>(160, (surv0_cap + 15) / 16));
+                stage2_mag_rm_kernel<XB, 2, K5><<<dim3(s2_blocks, (unsigned)T), kBlock, 0, stream>>>(
+                    h.prefix_mag_rm.get(), h.meta2.get(), planes, preps, h.K, h.P, surv0, surv0_cnt, surv0_cap,
+                    surv2_cap, thr_key, overflow, surv2, surv2_cnt, overflow);
+            } else if (h.prefix_mag_rm.get() != nullptr) {
+                const unsigned s2_blocks = static_cast<unsigned>(std::min<int64_t>(160, (surv0_cap + 7) / 8));
+                stage2_mag_rm_kernel<XB, 1, K5><<<dim3(s2_blocks, (unsigned)T), kBlock, 0, stream>>>(
+                    h.prefix_mag_rm.get(), h.meta2.get(), planes, preps, h.K, h.P, surv0, surv0_cnt, surv0_cap,
+                    surv2_cap, thr_key, overflow, surv2, surv2_cnt, overflow);
+            } else {
+                const unsigned s2_blocks = static_cast<unsigned>(std::min<int64_t>(128, (surv0_cap + 7) / 8));
+                stage2_mag_kernel<XB, true, K5><<<dim3(s2_blocks, (unsigned)T), kBlock, 0, stream>>>(
+                    h.prefix_bits.get(), nullptr, h.mag_bits.get(), h.meta2.get(), planes, preps, h.K, h.P, surv0,
+                    nullptr, surv0_cnt, surv0_cap, surv2_cap, thr_key, overflow, surv2, surv2_cnt, overflow);
+            }
         } else {
             const unsigned s1_blocks = static_cast<unsigned>(std::min<int64_t>(64, (surv0_cap + kBlock - 1) / kBlock));
             stage1_tail_kernel<XB, K5><<<dim3(s1_blocks, (unsigned)T), kBlock, 0, stream>>>(

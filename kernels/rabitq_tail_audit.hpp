@@ -85,7 +85,7 @@ struct AuditKernelArgs {
     const float4 *meta2;
     const uint4 *sub_q8;
     const float2 *sub_meta;
-    const uint32_t *sub_q4;
+    const uint4 *sub_q4;
     const float2 *sub_lo_meta;
     const float *c_hi_coal;
     const float *sub_z;

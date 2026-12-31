@@ -37,7 +37,7 @@ namespace faf::kernels {
 
 constexpr int32_t kRabitqDefaultSurv0Cap = 262144;
 constexpr int32_t kRabitqDefaultSurv1Cap = 16384;
-constexpr int32_t kRabitqDefaultSurv2Cap = 16384;
+constexpr int32_t kRabitqDefaultSurv2Cap = 65536;
 constexpr int32_t kRabitqMaxBatchT = 64;
 constexpr float kRabitqDefaultZ = 8.5f;  // exp(-8.5^2 / 2) ~= 2.0e-16 (~2^-52.1) per (row, input)
 constexpr uint64_t kRabitqSeed = 0x5241424954513132ull;
@@ -81,6 +81,8 @@ struct RabitqHead {
     DeviceBuffer<uint32_t> tail_bits;
     // Stage-2 magnitude bits (only read for Stage-1 survivors): [N_pad][K / 32] uint32.
     DeviceBuffer<uint32_t> mag_bits;
+    // Coalesced RowMajor interleaved (prefix, mag) pairs for P == K Stage-2: [N_pad][P / 128][2] uint4.
+    DeviceBuffer<uint4> prefix_mag_rm;
 
     // Stage-0 packed metadata (16 B/row): (f0, e0_norm, alpha, float(c0_sum)).
     DeviceBuffer<float4> meta0;
@@ -106,8 +108,8 @@ struct RabitqHead {
     // Per-row (scale, err_norm = ||c_hi - c_hi_hat||_2) for exact Cauchy-Schwarz guard on int8 subspace error.
     DeviceBuffer<float2> sub_meta;
     // Optional rotated 4-bit (16-level mid-rise RaBitQ) subspace tail [sub_hi..sub_R):
-    // Coalesced [N_pad / 256][sub_lo / 8][256] uint32_t (8 unsigned nibbles u in 0..15, q = u - 7.5f, 0.5 B/dim).
-    DeviceBuffer<uint32_t> sub_q4;
+    // Coalesced [N_pad / 256][sub_lo / 32][256] uint4 (32 unsigned nibbles u in 0..15, q = u - 7.5f, 0.5 B/dim).
+    DeviceBuffer<uint4> sub_q4;
     // Per-row (f_lo, e_lo_norm) orthogonal scaling & error norm for exact z=8.5 sub-Gaussian bound on rot-Q4 tail.
     DeviceBuffer<float2> sub_lo_meta;
     // Exact 3-round orthogonal FWHT-64 rotation signs for rot-Q4 tail ([3][sub_lo] float).
