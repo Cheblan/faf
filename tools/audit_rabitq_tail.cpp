@@ -941,7 +941,7 @@ struct QwenRunner {
     Tokenizer tok;
     int64_t valid_n = 0;
 
-    QwenRunner(const Config &cfg, ActPcaTemplate tmpl, int64_t want_sub_r)
+    QwenRunner(const Config &cfg, ActPcaTemplate tmpl, int64_t want_sub_r, int64_t want_sub_hi)
         : model(cfg.weights, cfg.ngram, kernels::Act::BF16, false, 8388608, 1.0f, "", false),
           sess(model, 36000, 4096, PrefillMath::WmmaBf16, true, KvFormat::Q8, 1, 0),
           tok(cfg.tokenizer) {
@@ -979,6 +979,7 @@ struct QwenRunner {
         rq.use_mean = true;
         rq.mean_scale = 0.0f;
         rq.sub_R = want_sub_r;
+        rq.sub_hi = want_sub_hi;
         rq.sub_e_bf16 = e_bf16.data();
         model.make_lm_head_rabitq(rq, 16);
     }
@@ -1045,7 +1046,8 @@ struct Mistral5Runner {
         rq.z = kernels::kRabitqDefaultZ;
         rq.use_mean = true;
         rq.mean_scale = 0.0f;
-        rq.sub_R = 64;
+        rq.sub_R = 256;
+        rq.sub_hi = 64;
         rq.sub_e_bf16 = e_bf16.data();
         model.make_lm_head_rabitq(rq, 16);
     }
@@ -1074,10 +1076,10 @@ int main(int argc, char **argv) {
     try {
         const Config cfg = parse_args(argc, argv);
         if (cfg.model == "qwen4moe") {
-            QwenRunner<Qwen4MoeModel, Qwen4MoeSession> runner(cfg, ActPcaTemplate::Qwen4, 128);
+            QwenRunner<Qwen4MoeModel, Qwen4MoeSession> runner(cfg, ActPcaTemplate::Qwen4, 512, 64);
             return run_audit(cfg, runner);
         } else if (cfg.model == "qwen4exp") {
-            QwenRunner<Qwen4ExpModel, Qwen4ExpSession> runner(cfg, ActPcaTemplate::Qwen38, 64);
+            QwenRunner<Qwen4ExpModel, Qwen4ExpSession> runner(cfg, ActPcaTemplate::Qwen38, 256, 64);
             return run_audit(cfg, runner);
         } else if (cfg.model == "mistral5") {
             Mistral5Runner runner(cfg);
