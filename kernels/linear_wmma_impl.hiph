@@ -1522,9 +1522,11 @@ bool try_linear_wmma_gdn_prep(const char *fn, const void *x, const View &w, void
         if (strip_n > max_ns) strip_n = max_ns;
         const int64_t m_blks = (M + 127) / 128;
         if (strip_n >= 128 && (strip_n / 128) * m_blks >= 120) {
-            linear_pack_x_f16(x, epi.x_packed, M, w.K, Act::BF16, stream);
+            if (!epi.x_packed_ready) linear_pack_x_f16(x, epi.x_packed, M, w.K, Act::BF16, stream);
             const bool full_m = (M % 128 == 0);
-            const int sw_mode = (strip_n / 128 <= 32) ? 0 : 1;
+            // Linear grid (sw_mode=0) beats M1 C32 by ~10-13 ms/chunk on Qwen3.8 gdn_in (strip_n/128 == 33),
+            // where SW_COLS=32 leaves a 1-column sliver at bx=32 and thrashes MALL across 3/4 strips.
+            const int sw_mode = 0;
             auto *gp = static_cast<uint16_t *>(gp_out);
             for (int64_t n0 = 0; n0 < N_pad; n0 += strip_n) {
                 const int64_t cur_ns = (n0 + strip_n <= N_pad) ? strip_n : (N_pad - n0);

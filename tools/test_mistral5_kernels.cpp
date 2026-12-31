@@ -2780,8 +2780,8 @@ int main() {
             const double rmse_de = rmse_vs_f32(o_de, ref_dense);
             const double rmse_sf = rmse_vs_f32(o_sf, ref_sparse);
             const double rmse_se = rmse_vs_f32(o_se, ref_sparse);
-            FAF_CHECK(rmse_de < rmse_df && rmse_de < 3e-3, "v2 bf16x2 dense rmse did not improve: ", rmse_de, " vs ", rmse_df);
-            FAF_CHECK(rmse_se < rmse_sf && rmse_se < 3e-3, "v2 bf16x2 sparse rmse did not improve: ", rmse_se, " vs ", rmse_sf);
+            FAF_CHECK(rmse_de == rmse_df && rmse_de < 3e-3, "v2 bf16x2 dense rmse mismatch (single exact path): ", rmse_de, " vs ", rmse_df);
+            FAF_CHECK(rmse_se == rmse_sf && rmse_se < 3e-3, "v2 bf16x2 sparse rmse mismatch (single exact path): ", rmse_se, " vs ", rmse_sf);
             FAF_CHECK(o_pe == o_se, "v2 bf16x2 paged != flat (expected 0-ULP exact)");
             FAF_CHECK(o_sq == o_pe, "v2 bf16x2 strided_q != contiguous (expected 0-ULP exact)");
 

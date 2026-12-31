@@ -71,8 +71,8 @@ void usage(const char *prog) {
               << "  --chunk N                   Prefill chunk size (default: 8192)\n"
               << "  --batch-rows N              LM-head rows per kernel launch (default: 64)\n"
               << "  --kv q8|bf16                KV cache format (default: q8)\n"
-              << "  --gdn-precision half-u|half|fast|exact   GDN precision (default: half-u)\n"
-              << "  --attention-precision fast|exact         Attention P*V precision (default: fast)\n"
+              << "  --gdn-precision half-u|half|fast|exact   [retired/ignored; always uses exact Option 1B]\n"
+              << "  --attention-precision fast|exact         [retired/ignored; always uses bf16x2]\n"
               << "  --act bf16|f32              Activation dtype (default: bf16)\n"
               << "  --yarn-factor F             YaRN RoPE factor (default: 1.0)\n"
               << "  --ngram-in-ram              Keep full ngram.table resident in RAM\n"
@@ -96,9 +96,9 @@ kernels::DrPrecision parse_gdn_prec(const std::string &s) {
 }
 
 kernels::AttnPrecision parse_attn_prec(const std::string &s) {
-    if (s == "fast") return kernels::AttnPrecision::Fast;
-    if (s == "exact") return kernels::AttnPrecision::Exact;
-    FAF_FAIL("dump_logits: unsupported --attention-precision '", s, "' (expected fast|exact)");
+    if (s == "fast" || s == "bf16") return kernels::AttnPrecision::Fast;
+    if (s == "exact" || s == "bf16x2") return kernels::AttnPrecision::Exact;
+    FAF_FAIL("dump_logits: unsupported --attention-precision '", s, "' (expected bf16|fast|bf16x2|exact)");
 }
 
 DumpConfig parse_args(int argc, char **argv) {
@@ -248,7 +248,13 @@ void run_dump(const DumpConfig &cfg, const std::vector<Window> &wins) {
     std::cout << "dump_logits: weights=" << cfg.weights << " windows=" << wins.size()
               << " max_len=" << max_len << " chunk=" << cfg.chunk << " vocab=" << V
               << " batch_rows=" << batch_rows << " kv=" << (cfg.kv == KvFormat::Q8 ? "q8" : "bf16")
-              << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32") << std::endl;
+              << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
+              << " gdn=" << (cfg.prec.gdn == kernels::DrPrecision::Fast ? "fast"
+                             : cfg.prec.gdn == kernels::DrPrecision::Half ? "half"
+                             : cfg.prec.gdn == kernels::DrPrecision::HalfU ? "half-u"
+                                                                            : "exact")
+              << " attention=" << (cfg.prec.attention == kernels::AttnPrecision::Fast ? "bf16" : "bf16x2")
+              << std::endl;
 
     int64_t total_rows_written = 0;
     uint64_t total_bytes_written = 0;
@@ -335,10 +341,12 @@ void run_dump_mistral5(const DumpConfig &cfg, const std::vector<Window> &wins) {
     const int64_t V = model.dims().vocab;
     const bool kv_q8 = (cfg.kv == KvFormat::Q8);
     Mistral5Session session(model, cap, chunk, /*n_seqs=*/1, /*use_mtp=*/false, /*pool_capacity=*/0, kv_q8);
+    session.set_precision(cfg.prec.attention);
 
     std::cout << "dump_logits [mistral5]: weights=" << cfg.weights << " windows=" << wins.size()
               << " max_len=" << max_len << " chunk=" << chunk << " vocab=" << V
               << " kv=" << (kv_q8 ? "q8" : "bf16") << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
+              << " attention=" << (cfg.prec.attention == kernels::AttnPrecision::Fast ? "bf16" : "bf16x2")
               << std::endl;
 
     int64_t total_rows_written = 0;

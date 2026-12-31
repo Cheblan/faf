@@ -128,8 +128,6 @@ void ServerSettings::validate(size_t i, const std::string &value, const std::str
             // checks that ServerSettings::load({"--log-format", "xml"}) succeeds before parse_log_format() throws.
             if (o.name == "prompt-cache") check_enum({"on", "ram", "off"}, "on, ram or off");
             else if (o.name == "low-memory") check_enum({"adapt", "fail"}, "adapt or fail");
-            else if (o.name == "gdn-precision") check_enum({"exact", "fast", "half", "half-u"}, "exact, fast, half or half-u");
-            else if (o.name == "attention-precision") check_enum({"bf16", "fast", "bf16x2", "exact"}, "bf16 (alias fast) or bf16x2 (alias exact)");
             else if (o.name == "kv-cache") check_enum({"bf16", "q8"}, "bf16 or q8");
             else if (o.name == "mtp-gate-rule" || o.name == "sampled-gate") check_enum({"cost", "margin"}, "cost or margin");
             else if (o.name == "mtp-lut-mode") check_enum({"auto", "static"}, "auto or static");
@@ -172,6 +170,13 @@ void ServerSettings::load_file(const std::string &raw_path) {
                  "startup: %s: option 'gdp-precision' has been removed and is ignored; Mistral 5 always uses exact FP32 "
                  "GDP scan (remove this line from your config)",
                  where.c_str());
+            continue;
+        }
+        if (key == "gdn-precision" || key == "attention-precision") {
+            slog(LogLevel::Warning,
+                 "startup: %s: option '%s' has been removed and is ignored; exact precision paths are always used "
+                 "(remove this line from your config)",
+                 where.c_str(), key.c_str());
             continue;
         }
         if (key == "uncensor" || key == "uncensor-model-id") {
@@ -243,6 +248,13 @@ void ServerSettings::load(const std::vector<std::string> &args) {
             slog(LogLevel::Warning,
                  "startup: command line: option '--gdp-precision' has been removed and is ignored; Mistral 5 always uses "
                  "exact FP32 GDP scan");
+            continue;
+        }
+        if (name == "gdn-precision" || name == "attention-precision") {
+            slog(LogLevel::Warning,
+                 "startup: command line: option '--%s' has been removed and is ignored; exact precision paths are "
+                 "always used",
+                 name.c_str());
             continue;
         }
         if (name == "uncensor" || name == "uncensor-model-id") {
@@ -437,14 +449,8 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"prompt-cache-delta-max-tokens", K::Int, 0, 1 << 24, std::to_string(cache.delta_max_tokens),
          "a turn is saved as a delta on the whole entry it extends while it adds at most this many tokens (and a "
          "quarter of the base); 0 = every entry whole"},
-        {"gdn-precision", K::Text, 0, 0, "half-u",
-         "prefill delta rule products: half-u (F16, the state-carrying products as F16 hi + lo pairs, Q / K staged "
-         "exactly; ~3% faster prefill at 120k than exact, state error ~9e-6), exact (BF16 hi + lo, near FP32), half (one "
-         "F16 product, operands power-of-two scaled; state error ~4e-4) or fast (one BF16 product, state error ~3e-3)"},
-        {"attention-precision", K::Text, 0, 0, "bf16",
-         "prefill attention's P * V: bf16 (alias fast; P as one BF16 term, as flash attention does) or bf16x2 (alias exact; P as BF16 hi + lo)"},
-        {"kv-cache", K::Text, 0, 0, "q8",
-         "attention K/V cache: q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes) or bf16"},
+        {"kv-cache", K::Text, 0, 0, "bf16",
+         "attention K/V cache: bf16 (default, lossless) or q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes)"},
         {"mtp", K::OnOff, 0, 0, "on", "MTP drafting"},
         // MTP defaults: chained drafts at margin 1.5 with mtp-vocab-filter, 7 drafts (reasons in
         // deploy/faf-server.conf).

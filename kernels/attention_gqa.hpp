@@ -155,11 +155,11 @@ void attention_gathered_wmma(const void *q, const void *gate, const void *k_cach
                              int64_t sel_ld, float scale, void *out, float *workspace, size_t workspace_bytes,
                              uint32_t *err, Act act, hipStream_t stream,
                              AttnPrecision precision = AttnPrecision::Exact, const int32_t *block_table = nullptr,
-                             int64_t page_stride = 0);
+                             int64_t page_stride = 0, int64_t out_t_pad = 0);
 void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
                              const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                              float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
-                             AttnPrecision precision = AttnPrecision::Exact);
+                             AttnPrecision precision = AttnPrecision::Exact, int64_t out_t_pad = 0);
 bool try_attention_kv8_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, const uint8_t *store, int64_t capacity,
                                   int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
                                   bool gather, int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes,

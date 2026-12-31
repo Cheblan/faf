@@ -68,7 +68,7 @@ struct MtpCalibratedProfile {
     int64_t weights_mtime = 0;
     int draft_head_bits = 8;
     std::string mtp_vocab_filter = "all";
-    std::string gdn_precision = "half-u";
+    std::string gdn_precision = "exact";
     int grouped_min_tokens = 6;
 
     MtpHardwareProfile hw;

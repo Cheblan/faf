@@ -58,6 +58,7 @@ struct GdnPrepEpi {
     uint16_t *x_packed = nullptr;    // optional [K/16][R_pad][16] F16 scratch for strip-expand fast path
     uint16_t *expand_ws = nullptr;   // optional MALL-resident F16 weight strip scratch
     size_t expand_ws_bytes = 0;
+    bool x_packed_ready = false;     // true when x_packed already holds packed F16 x (skips linear_pack_x_f16)
 };
 bool try_linear_q4_wmma_gdn_prep(const void *x, const Q4DeviceView &w, void *gp_out, int64_t M, const GdnPrepEpi &epi, hipStream_t stream);
 bool try_linear_q5_wmma_gdn_prep(const void *x, const Q5DeviceView &w, void *gp_out, int64_t M, const GdnPrepEpi &epi, hipStream_t stream);

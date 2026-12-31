@@ -775,11 +775,12 @@ hc_up_j64_bm64_q8g64_bf16(const float *__restrict__ h, const uint8_t *__restrict
                           const uint16_t *__restrict__ scale, const uint16_t *__restrict__ minv,
                           const uint16_t *__restrict__ x, const float *__restrict__ norm_w,
                           const float *__restrict__ inv, int64_t Tn, int64_t d, int64_t r,
-                          uint16_t *__restrict__ u) {
-    constexpr int BM_ = 64, BN_ = 256, kJ = 64, KC = 32, LD = 40;
+                          uint16_t *__restrict__ u,
+                          uint16_t *__restrict__ u_packed_f16, int64_t up_rpad, int64_t up_t0) {
+    constexpr int BM_ = 64, BN_ = 256, kJ = 64, kJPad = 68, KC = 32, LD = 40;
     __shared__ __attribute__((aligned(16))) uint16_t smem[(BM_ + BN_) * LD];  // 25,600 B <= 32 KiB -> 2 WG/CU
     uint16_t *xs = smem, *ws = smem + BM_ * LD;
-    float *contrib = reinterpret_cast<float *>(smem);  // 16 * 4 * 64 * 4 = 16,384 B <= 25,600 B
+    float *contrib = reinterpret_cast<float *>(smem);  // 16 * 4 * 68 * 4 = 17,408 B <= 25,600 B (0 bank conflicts!)
     const int64_t j0 = (int64_t)blockIdx.x * kJ, m0 = (int64_t)blockIdx.y * BM_, N = kH * d;
     const int rows_x = (int)(Tn - m0 < BM_ ? Tn - m0 : BM_);
     const int tid = (int)threadIdx.x, wn = tid >> 5;
@@ -839,6 +840,20 @@ hc_up_j64_bm64_q8g64_bf16(const float *__restrict__ h, const uint8_t *__restrict
     float4 nw_r[kH];
 #pragma unroll
     for (int k = 0; k < kH; ++k) nw_r[k] = *reinterpret_cast<const float4 *>(norm_w + k * d + j0 + jj0);
+    // Prefetch q16=0 x/inv before loop; pipeline q16+1 loads across lds_barrier() to hide DRAM latency (0-ULP).
+    uint2 xv_cur[kH] = {};
+    float iv_cur[kH] = {};
+    auto load_xi = [&](int q16, uint2 (&xv_out)[kH], float (&iv_out)[kH]) {
+        const int64_t t = m0 + q16 * 16 + r16;
+        if (t < Tn) {
+#pragma unroll
+            for (int k = 0; k < kH; ++k) {
+                iv_out[k] = inv[t * kH + k];
+                xv_out[k] = *reinterpret_cast<const uint2 *>(x + t * N + k * d + j0 + jj0);
+            }
+        }
+    };
+    load_xi(0, xv_cur, iv_cur);
 #pragma unroll
     for (int q16 = 0; q16 < 4; ++q16) {
         lds_barrier();
@@ -847,34 +862,44 @@ hc_up_j64_bm64_q8g64_bf16(const float *__restrict__ h, const uint8_t *__restrict
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
                 const int ri = wmma_c_row(v), jj = j_half + j * 16 + (tid & 15);
-                contrib[(s * 16 + ri) * kJ + jj] = acc[q16][j][v];
+                contrib[(s * 16 + ri) * kJPad + jj] = acc[q16][j][v];
             }
+        uint2 xv_nxt[kH] = {};
+        float iv_nxt[kH] = {};
+        if (q16 + 1 < 4) load_xi(q16 + 1, xv_nxt, iv_nxt);
         lds_barrier();
         const int64_t t = m0 + q16 * 16 + r16;
+        uint2 u_u2 = make_uint2(0u, 0u);
+        uint16_t *ub = reinterpret_cast<uint16_t *>(&u_u2);
         if (t < Tn) {
-            uint2 xv[kH];
-            float iv[kH];
-#pragma unroll
-            for (int k = 0; k < kH; ++k) {
-                iv[k] = inv[t * kH + k];
-                xv[k] = *reinterpret_cast<const uint2 *>(x + t * N + k * d + j0 + jj0);
-            }
             float sum[4] = {0.f};
 #pragma unroll
             for (int k = 0; k < kH; ++k) {
-                const float4 z4 = *reinterpret_cast<const float4 *>(&contrib[(k * 16 + r16) * kJ + jj0]);
-                const uint16_t *xbp = reinterpret_cast<const uint16_t *>(&xv[k]);
-                sum[0] = __fadd_rn(sum[0], __fmul_rn(z4.x, to_f32(xbp[0]) * iv[k] * (1.0f + nw_r[k].x)));
-                sum[1] = __fadd_rn(sum[1], __fmul_rn(z4.y, to_f32(xbp[1]) * iv[k] * (1.0f + nw_r[k].y)));
-                sum[2] = __fadd_rn(sum[2], __fmul_rn(z4.z, to_f32(xbp[2]) * iv[k] * (1.0f + nw_r[k].z)));
-                sum[3] = __fadd_rn(sum[3], __fmul_rn(z4.w, to_f32(xbp[3]) * iv[k] * (1.0f + nw_r[k].w)));
+                const float4 z4 = *reinterpret_cast<const float4 *>(&contrib[(k * 16 + r16) * kJPad + jj0]);
+                const uint16_t *xbp = reinterpret_cast<const uint16_t *>(&xv_cur[k]);
+                sum[0] = __fadd_rn(sum[0], __fmul_rn(z4.x, to_f32(xbp[0]) * iv_cur[k] * (1.0f + nw_r[k].x)));
+                sum[1] = __fadd_rn(sum[1], __fmul_rn(z4.y, to_f32(xbp[1]) * iv_cur[k] * (1.0f + nw_r[k].y)));
+                sum[2] = __fadd_rn(sum[2], __fmul_rn(z4.z, to_f32(xbp[2]) * iv_cur[k] * (1.0f + nw_r[k].z)));
+                sum[3] = __fadd_rn(sum[3], __fmul_rn(z4.w, to_f32(xbp[3]) * iv_cur[k] * (1.0f + nw_r[k].w)));
             }
-            uint2 u_u2;
-            uint16_t *ub = reinterpret_cast<uint16_t *>(&u_u2);
 #pragma unroll
             for (int e = 0; e < 4; ++e) ub[e] = wmma_f32_to_bf16(sum[e] / (float)kH);
             *reinterpret_cast<uint2 *>(u + t * d + j0 + jj0) = u_u2;
         }
+        if (u_packed_f16 != nullptr && (up_t0 + t) < up_rpad) {
+            uint2 p2 = make_uint2(0u, 0u);
+            if (t < Tn) {
+                const uint32_t lo_p = (uint32_t)ub[0] | ((uint32_t)ub[1] << 16);
+                const uint32_t hi_p = (uint32_t)ub[2] | ((uint32_t)ub[3] << 16);
+                p2 = make_uint2(
+                    __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float(lo_p << 16), __uint_as_float(lo_p & 0xffff0000u))),
+                    __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float(hi_p << 16), __uint_as_float(hi_p & 0xffff0000u))));
+            }
+            const int64_t kb = (j0 + jj0) >> 4;
+            *reinterpret_cast<uint2 *>(u_packed_f16 + (kb * up_rpad + (up_t0 + t)) * 16 + (jj0 & 15)) = p2;
+        }
+#pragma unroll
+        for (int k = 0; k < kH; ++k) { xv_cur[k] = xv_nxt[k]; iv_cur[k] = iv_nxt[k]; }
     }
 }
 
@@ -995,7 +1020,8 @@ void mix_down(const void *x, const QArrays &w, int64_t T, int64_t H, int64_t d, 
 
 template <int BITS>
 void mix_up(const float *h, const QArrays &w, const void *x, const float *norm_w, const float *inv, int64_t T,
-            int64_t H, int64_t d, void *u, Act act, hipStream_t stream) {
+            int64_t H, int64_t d, void *u, Act act, hipStream_t stream,
+            uint16_t *u_packed_f16 = nullptr, int64_t up_rpad = 0, int64_t up_t0 = 0) {
     const char *fn = "hc_mix_up_wmma";
     check_common(fn, T, H, d, w, act);
     FAF_CHECK(h != nullptr && x != nullptr && norm_w != nullptr && inv != nullptr && u != nullptr, fn,
@@ -1014,6 +1040,7 @@ void mix_up(const float *h, const QArrays &w, const void *x, const float *norm_w
         using TX = decltype(tx);
         const TX *xp = static_cast<const TX *>(x);
         TX *up = static_cast<TX *>(u);
+        bool wrote_u_packed = false;
         if (T <= 64) {
             dim3 grid_small((unsigned)(d / kUpJ), (unsigned)((T + 31) / 32)), block_small(128);
             auto go_small = [&](auto bmt_c) {
@@ -1032,8 +1059,10 @@ void mix_up(const float *h, const QArrays &w, const void *x, const float *norm_w
             if constexpr (sizeof(TX) == 2 && BITS == 8) {
                 if (w.G == 64 && (d & 63) == 0 && (w.K & 31) == 0) {
                     dim3 g64((unsigned)(d / 64), (unsigned)((T + 63) / 64));
-                    hc_up_j64_bm64_q8g64_bf16<<<g64, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up);
+                    hc_up_j64_bm64_q8g64_bf16<<<g64, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up,
+                                                                           u_packed_f16, up_rpad, up_t0);
                     launched_j64 = true;
+                    wrote_u_packed = (u_packed_f16 != nullptr);
                 }
             }
 #endif
@@ -1051,6 +1080,9 @@ void mix_up(const float *h, const QArrays &w, const void *x, const float *norm_w
                 default: hc_up_wmma_kernel<TX, BITS, 128, BM, kWmmaThreads><<<grid, block, 0, stream>>>(h, w.q, w.scale, w.minv, xp, norm_w, inv, T, d, w.K, up); break;
             }
         }
+        FAF_CHECK(u_packed_f16 == nullptr || wrote_u_packed,
+                  fn, ": u_packed_f16 requires Q8 G64 BF16 j64 path (T>=256, d%64==0, r%32==0), got T=",
+                  T, " d=", d, " r=", w.K, " G=", w.G, " BITS=", BITS);
     };
     if (act == Act::F32) run(float{});
     else run(uint16_t{});

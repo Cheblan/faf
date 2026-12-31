@@ -436,7 +436,7 @@ private:
     int64_t cap_ = 0, max_chunk_ = 0, n_seqs_ = 1, elem_bytes_ = 2;
     bool use_mtp_ = false;
     bool kv_q8_ = false;
-    kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Fast;
+    kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Exact;
     bool overlap_launches_ = false;  // FAF_M5_OVERLAP=1
     bool batch_replay_ = true;  // FAF_M5_BATCH_REPLAY=0 disables
     int64_t scores_batch_ = 64, max_logits_rows_ = 16;

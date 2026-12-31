@@ -117,6 +117,8 @@ struct DeltaRuleNorm {
     int64_t z_ts = 0;            // row stride of z in elements (>= Hv * 128, multiple of 4)
     const float *w = nullptr;    // [128] FP32 rmsnorm weight
     float eps = 0.0f;
+    uint16_t *out_packed_f16 = nullptr;  // optional [Hv*128/16][out_rpad][16] F16 packed output (skips BF16 out write)
+    int64_t out_rpad = 0;
 };
 
 // Buffers must not overlap, except state_in == state_out.

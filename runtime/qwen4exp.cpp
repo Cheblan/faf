@@ -2150,7 +2150,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     // run their own kernel (its decode/WMMA split, staged in ht4_sc_).
     PrefillProfiler prof;
     VerifyProfiler &vprof = VerifyProfiler::instance();
-    auto lin_s = [&](const void *x, const QWeightView &w, void *y, int64_t M, Act out_act, hipStream_t st) {
+    auto lin_s = [&](const void *x, const QWeightView &w, void *y, int64_t M, Act out_act, hipStream_t st,
+                     bool x_packed_ready = false) {
         const bool prof_lin = prof.enabled && st == stream_;
         const bool vprof_lin = vprof.active && st == stream_;
         const size_t sp = prof_lin ? prof.push(PrefillProfiler::kDenseLin) : 0;
@@ -2158,14 +2159,14 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         if (w.bits == 10) kernels::linear_qw(x, w, y, ht4_sc_, M, act, out_act, st);
         else if (wmma && M >= kWmmaMinTokens && st == stream_ && x_packed_.size())
             kernels::linear_qw_wmma_packed(x, x_packed_.get(), w, y, M, act, out_act, st,
-                                           expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                                           expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t), x_packed_ready);
         else if (wmma && M >= kWmmaMinTokens) kernels::linear_qw_wmma(x, w, y, M, act, out_act, st);
         else kernels::linear_qw(x, w, y, M, act, out_act, st);
         if (vprof_lin) vprof.pop(vsp);
         if (prof_lin) prof.pop(sp);
     };
-    auto lin = [&](const void *x, const QWeightView &w, void *y, int64_t M, Act out_act) {
-        lin_s(x, w, y, M, out_act, stream_);
+    auto lin = [&](const void *x, const QWeightView &w, void *y, int64_t M, Act out_act, bool x_packed_ready = false) {
+        lin_s(x, w, y, M, out_act, stream_, x_packed_ready);
     };
     const kernels::MoeMath moe_math = wmma ? kernels::MoeMath::WmmaBf16 : kernels::MoeMath::F32;
     // Expert slots per token: top-k + the shared expert's when it's stacked.
@@ -2334,7 +2335,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     };
     // inv_ready: inv_ already holds X's inverse RMS (the preceding injection was hc_inject_inv). xb: the streams
     // to mix, x_ unless given (the MTP layer's mtp_x_).
-    auto hc_mix = [&](const Qwen4ExpModel::Hc &hc, bool inject, bool inv_ready = false, uint8_t *xb = nullptr) {
+    auto hc_mix = [&](const Qwen4ExpModel::Hc &hc, bool inject, bool inv_ready = false, uint8_t *xb = nullptr,
+                      uint16_t *u_packed_f16 = nullptr, int64_t up_rpad = 0) {
         PrefillSpanGuard pg(prof, PrefillProfiler::kHcMix);
         VerifySpanGuard vg(vprof, VerifyProfiler::kHcMix);
         float *w_in = inject ? w_in_.get() : nullptr;
@@ -2351,7 +2353,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                           inv_.get(), ws, hc_ws_bytes_, act, stream_, inv_ready);
             if (hc.up.bits == 8)
                 kernels::hc_mix_up_wmma(h_.get(), hc.up.q8, X, hc.norm, inv_.get(), T, D.H, D.d, u_.get(), act,
-                                        stream_);
+                                        stream_, u_packed_f16, up_rpad, 0);
             else
                 kernels::hc_mix_up_wmma(h_.get(), hc.up.q4, X, hc.norm, inv_.get(), T, D.H, D.d, u_.get(), act,
                                         stream_);
@@ -2373,7 +2375,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     // written by hc_inject_inv stays resident in the 32 MiB MALL across hc_down and hc_up, and u_strip
     // (5-6.25 MiB) stays hot in MALL across linear_bf16w_wmma(router) + moe_router (0-ULP).
     auto hc_inject_and_mix = [&](const Qwen4ExpModel::Hc &hc, bool inject, const uint16_t *router_w = nullptr,
-                                 bool router_sep = false, uint32_t *l_router_err = nullptr) {
+                                 bool router_sep = false, uint32_t *l_router_err = nullptr,
+                                 uint16_t *u_packed_f16 = nullptr, int64_t up_rpad = 0) {
         float *w_in = inject ? w_in_.get() : nullptr;
         uint8_t *X = x_.get();
         float *ws = hc_ws_.get();
@@ -2397,7 +2400,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                     kernels::hc_mix_down_wmma(xs, hc.down.q4, tn, D.H, D.d, D.r, inject, D.eps, hs, ws_in,
                                               invs, ws, hc_ws_bytes_, act, stream_, true);
                 if (hc.up.bits == 8)
-                    kernels::hc_mix_up_wmma(hs, hc.up.q8, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
+                    kernels::hc_mix_up_wmma(hs, hc.up.q8, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_,
+                                            u_packed_f16, up_rpad, t0);
                 else
                     kernels::hc_mix_up_wmma(hs, hc.up.q4, xs, hc.norm, invs, tn, D.H, D.d, us, act, stream_);
             }
@@ -2577,7 +2581,13 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
 
         if (i == D.ple_layer) inv_ready = false;  // the PLE changed X after the last injection
         FAF_TRACE_SET(stage, "L" + std::to_string(i) + (D.is_attention[(size_t)i] ? " attn" : " gdn"));
-        hc_mix(l.hc_attn, true, inv_ready);
+        const int64_t t_pad = (T + 15) & ~int64_t(15);
+        const bool attn_u_packed = wmma && act == Act::BF16 && !probe && !m_.has_hidden_lora() && T >= 512 &&
+                                   l.hc_attn.up.bits == 8 && l.hc_attn.up.q8.G == 64 &&
+                                   (D.d & 63) == 0 && (D.r & 31) == 0 &&
+                                   x_packed_.size() >= (size_t)(t_pad * D.d) &&
+                                   expand_ws_.size() >= (size_t)(128 * D.d);
+        hc_mix(l.hc_attn, true, inv_ready, nullptr, attn_u_packed ? x_packed_.get() : nullptr, attn_u_packed ? t_pad : 0);
         show(L + "attn_in", u_.get(), D.d, pt);
         show(L + "attn_w_in", w_in_.get(), D.H, ProbeType::F32);
         if (!D.is_attention[(size_t)i]) {
@@ -2596,7 +2606,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 const kernels::GdnPrepEpi epi{l.conv_w, reinterpret_cast<uint16_t *>(qkv_.get()),
                                               reinterpret_cast<uint16_t *>(gdn_halo_.get()), D.conv_c,
                                               x_packed_.get(), expand_ws_.get(),
-                                              expand_ws_.size() * sizeof(uint16_t)};
+                                              expand_ws_.size() * sizeof(uint16_t), attn_u_packed};
                 switch (l.in_proj.bits) {
                     case 4: did_gdn_prep = kernels::try_linear_q4_wmma_gdn_prep(u_.get(), l.in_proj.q4, gp, T, epi, stream_); break;
                     case 5: did_gdn_prep = kernels::try_linear_q5_wmma_gdn_prep(u_.get(), l.in_proj.q5, gp, T, epi, stream_); break;
@@ -2605,13 +2615,14 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                     default: break;
                 }
             }
-            if (!did_gdn_prep) lin(u_.get(), l.in_proj, gp, T, act);
+            if (!did_gdn_prep) lin(u_.get(), l.in_proj, gp, T, act, attn_u_packed);
             if (has_gdn_in_lora) {
                 m_.lora().apply(i, LoraTargetKind::InProjQkv, u_.get(), gp, T, D.gstride, 0, act, act, lora_z_, stream_);
                 m_.lora().apply(i, LoraTargetKind::InProjZ, u_.get(), gp, T, D.gstride, D.conv_c, act, act, lora_z_, stream_);
                 m_.lora().apply(i, LoraTargetKind::InProjB, u_.get(), gp, T, D.gstride, D.conv_c + D.gz, act, act, lora_z_, stream_);
                 m_.lora().apply(i, LoraTargetKind::InProjA, u_.get(), gp, T, D.gstride, D.conv_c + D.gz + D.gv, act, act, lora_z_, stream_);
             }
+            bool gdn_out_packed = false;
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kGdnAttn);
             bool can_fuse_gdn = !probe && act == Act::BF16 && runs.size() <= (size_t)kernels::kMaxFusedGdnBatch;
@@ -2694,6 +2705,10 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 bool all_fused_wmma = (act == Act::BF16 && wmma);
                 for (const Run &r : runs)
                     if (r.Tr < kWmmaMinTokens) all_fused_wmma = false;
+                gdn_out_packed = all_fused_wmma && !probe && !m_.has_hidden_lora() && runs.size() == 1 &&
+                                 T >= 512 && (T & 15) == 0 && (D.gz & 63) == 0 && l.out_proj.bits != 10 &&
+                                 x_packed_.size() >= (size_t)(t_pad * D.gz) &&
+                                 expand_ws_.size() >= (size_t)(128 * D.gz);
                 const uint8_t *z_base = (direct_verify_rows ? gp : proj_.get()) + (size_t)D.conv_c * e;
                 for (Run &r : runs) {
                     Qwen4ExpSeqState &sq = *r.sq;
@@ -2724,7 +2739,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                             (sq.gdn_to_spare ? sq.rec_spare : sq.rec_state)[(size_t)i].get(), r.fresh,
                                             gnorm_.get() + (size_t)(r.base * D.gz) * e, act, stream_,
                                             kernels::DeltaRulePath::ChunkedWmma, precision_.gdn,
-                                            {z_base + (size_t)(r.base * D.gstride) * e, D.gstride, l.gdn_norm, D.eps});
+                                            {z_base + (size_t)(r.base * D.gstride) * e, D.gstride, l.gdn_norm, D.eps,
+                                             gdn_out_packed ? x_packed_.get() : nullptr, gdn_out_packed ? t_pad : 0});
                     } else {
                         kernels::delta_rule(qkv_.get() + qkv_off, beta_.get() + (size_t)(r.base * D.gv),
                                             g_.get() + (size_t)(r.base * D.gv), {r.Tr, D.gk, D.gv, D.conv_c},
@@ -2745,7 +2761,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             }
             }
             show(L + "gdn_core", gnorm_.get(), D.gz, pt);
-            lin(gnorm_.get(), l.out_proj, y_.get(), T, act);
+            lin(gnorm_.get(), l.out_proj, y_.get(), T, act, gdn_out_packed);
             if (m_.has_hidden_lora()) m_.lora().apply(i, LoraTargetKind::OutProj, gnorm_.get(), y_.get(), T, D.d, 0, act, act, lora_z_, stream_);
         } else {
             // 8-bit K/V (the served format; the plain caches are empty then): the new rows go to a staging
@@ -2754,7 +2770,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             // and writes that state's new tail.
             const bool q8 = kv_format_ == KvFormat::Q8;
             const int64_t W = D.hkv * hd;
-            lin(u_.get(), l.qkv, proj_.get(), T, act);
+            lin(u_.get(), l.qkv, proj_.get(), T, act, attn_u_packed);
             if (m_.has_hidden_lora()) {
                 m_.lora().apply(i, LoraTargetKind::QProj, u_.get(), proj_.get(), T, D.astride, 0, act, act, lora_z_, stream_);
                 m_.lora().apply(i, LoraTargetKind::KProj, u_.get(), proj_.get(), T, D.astride, D.hq * D.hd * 2, act, act, lora_z_, stream_);
@@ -2763,6 +2779,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             }
             const int ai = attn_idx_[(size_t)i];
             const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
+            bool attn_out_packed = false;
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kGdnAttn);
                 bool can_batch_prep = !probe && q8 && act == Act::BF16 && runs.size() > 1 &&
@@ -2861,7 +2878,13 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                 2 * hd, false, 0, scale, attn_ws_.get(), attn_ws_bytes_, nullptr, act, stream_);
                     } else if (all_qsa) {
                         const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
-                        const int64_t qsa_tile = std::min<int64_t>(max_tokens_, 1024);
+                        int64_t qsa_max_ld = 16;
+                        for (const Run &rr : runs)
+                            qsa_max_ld = std::max(qsa_max_ld, std::min<int64_t>(cap_blocks_, std::max<int64_t>(16, ((rr.p + rr.Tr) / kernels::kQsaBlock + 15) & ~15)));
+                        const int64_t qsa_hi = std::min<int64_t>(max_tokens_, 1024);
+                        const int64_t qsa_lo = std::min<int64_t>(128, qsa_hi);
+                        const int64_t qsa_tile = std::clamp<int64_t>(
+                            (((6 * 1024 * 1024) / qsa_max_ld) & ~127LL), qsa_lo, qsa_hi);  // 6M floats = 24 MiB
                         {
                             PrefillSpanGuard pg(prof, PrefillProfiler::kIdxTopk);
                             kernels::QsaScoresTopkRun st_runs[kernels::kMaxQsaBatch]{};
@@ -2950,7 +2973,12 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                                        attn_ws_bytes_, act, stream_);
                             } else {
                                 const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
-                                const int64_t qsa_tile = std::min<int64_t>(max_tokens_, 1024);
+                                const int64_t qsa_max_ld = std::min<int64_t>(
+                                    cap_blocks_, std::max<int64_t>(16, ((r.p + r.Tr) / kernels::kQsaBlock + 15) & ~15));
+                                const int64_t qsa_hi = std::min<int64_t>(max_tokens_, 1024);
+                                const int64_t qsa_lo = std::min<int64_t>(128, qsa_hi);
+                                const int64_t qsa_tile = std::clamp<int64_t>(
+                                    (((6 * 1024 * 1024) / qsa_max_ld) & ~127LL), qsa_lo, qsa_hi);  // 6M floats = 24 MiB
                                 {
                                     PrefillSpanGuard pg(prof, PrefillProfiler::kIdxTopk);
                                     for (int64_t off = 0; off < r.Tr; off += qsa_tile) {
@@ -3074,7 +3102,12 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                            attn_ws_.get(), attn_ws_bytes_, act, stream_, bt, page_stride);
                 } else {
                     const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
-                    const int64_t qsa_tile = std::min<int64_t>(max_tokens_, 1024);
+                    const int64_t qsa_max_ld = std::min<int64_t>(
+                        cap_blocks_, std::max<int64_t>(16, ((r.p + r.Tr) / kernels::kQsaBlock + 15) & ~15));
+                    const int64_t qsa_hi = std::min<int64_t>(max_tokens_, 1024);
+                    const int64_t qsa_lo = std::min<int64_t>(128, qsa_hi);
+                    const int64_t qsa_tile = std::clamp<int64_t>(
+                        (((6 * 1024 * 1024) / qsa_max_ld) & ~127LL), qsa_lo, qsa_hi);  // 6M floats = 24 MiB
                     {
                         PrefillSpanGuard pg(prof, PrefillProfiler::kIdxTopk);
                         for (int64_t off = 0; off < r.Tr; off += qsa_tile) {
@@ -3095,17 +3128,27 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                     stage_kv8(std::min<int64_t>(D.qsa_budget, r.p + r.Tr));
                     PrefillSpanGuard pg(prof, PrefillProfiler::kFlashAttn);
                     uint32_t *const l_attn_err = attn_err_.get() + (size_t)i * 3;
+                    // Skip out_t_pad on 4tok_g12 (BF16 KV, G=12, pos0+T <= 32768): fused pack regressed 4tok_g12
+                    // (-4.0 ms/chunk in bench_attn_pack2), while partial (KV8 or >32768) gained +10.8 ms/chunk.
+                    const bool is_4tok_g12 = !q8 && ((D.hq / D.hkv) == 12) && (r.p + r.Tr <= 32768);
+                    attn_out_packed = wmma_attn && !probe && !m_.has_hidden_lora() && runs.size() == 1 &&
+                                      !is_4tok_g12 &&
+                                      T >= 512 && (T & 15) == 0 && (D.hq * hd & 63) == 0 && l.o_proj.bits != 10 &&
+                                      x_packed_.size() >= (size_t)(t_pad * D.hq * hd) &&
+                                      expand_ws_.size() >= (size_t)(128 * D.hq * hd);
+                    void *attn_out_ptr = attn_out_packed ? static_cast<void *>(x_packed_.get()) : static_cast<void *>(core_r);
                     if (wmma_attn && q8)
                         kernels::attention_gathered_wmma(q_r, q_r + (size_t)hd * e, kv8, as,
                                                          qsa_sel_.get() + (size_t)(r.base * qsa_k),
-                                                         qsa_nsel_.get() + r.base, qsa_k, scale, core_r, attn_ws_.get(),
-                                                         attn_ws_bytes_, l_attn_err, act, stream_, precision_.attention);
+                                                         qsa_nsel_.get() + r.base, qsa_k, scale, attn_out_ptr, attn_ws_.get(),
+                                                         attn_ws_bytes_, l_attn_err, act, stream_, precision_.attention,
+                                                         attn_out_packed ? t_pad : 0);
                     else if (wmma_attn)
                         kernels::attention_gathered_wmma(q_r, q_r + (size_t)hd * e, kc, vc, kKvPageSize, as,
                                                          qsa_sel_.get() + (size_t)(r.base * qsa_k),
-                                                         qsa_nsel_.get() + r.base, qsa_k, scale, core_r, attn_ws_.get(),
+                                                         qsa_nsel_.get() + r.base, qsa_k, scale, attn_out_ptr, attn_ws_.get(),
                                                          attn_ws_bytes_, l_attn_err, act, stream_, precision_.attention,
-                                                         bt, page_stride);
+                                                         bt, page_stride, attn_out_packed ? t_pad : 0);
                     else if (q8)
                         kernels::attention_gathered(q_r, q_r + (size_t)hd * e, kv8, as,
                                                     qsa_sel_.get() + (size_t)(r.base * qsa_k), qsa_nsel_.get() + r.base,
@@ -3120,7 +3163,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             }
             }
             show(L + "attn_core", core_.get(), D.hq * D.hd, pt);
-            lin(core_.get(), l.o_proj, y_.get(), T, act);
+            lin(core_.get(), l.o_proj, y_.get(), T, act, attn_out_packed);
             if (m_.has_hidden_lora()) m_.lora().apply(i, LoraTargetKind::OProj, core_.get(), y_.get(), T, D.d, 0, act, act, lora_z_, stream_);
         }
         if (ablit_active() && ablit_->attn_w[(size_t)i] != 0.0f) {
@@ -3132,14 +3175,21 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         uint32_t *const l_router_err = router_err_.get() + (size_t)i * 3;
         uint32_t *const l_expert_err = expert_err_.get() + (size_t)i * 3;
         const bool fused_strip_router = fuse_inv && wmma && T >= 2048;
+        const bool mlp_u_packed = wmma && act == Act::BF16 && !probe && !m_.has_hidden_lora() && T >= 512 &&
+                                  l.hc_mlp.up.bits == 8 && l.hc_mlp.up.q8.G == 64 &&
+                                  (D.d & 63) == 0 && (D.r & 31) == 0 &&
+                                  x_packed_.size() >= (size_t)(t_pad * D.d) &&
+                                  expand_ws_.size() >= (size_t)(128 * D.d);
         if (fused_strip_router) {
             FAF_TRACE_SET(stage, "L" + std::to_string(i) + " moe");
-            hc_inject_and_mix(l.hc_mlp, true, l.router, sep, l_router_err);
+            hc_inject_and_mix(l.hc_mlp, true, l.router, sep, l_router_err,
+                              mlp_u_packed ? x_packed_.get() : nullptr, mlp_u_packed ? t_pad : 0);
             inv_ready = true;
         } else {
             inv_ready = inject_y();
             FAF_TRACE_SET(stage, "L" + std::to_string(i) + " moe");
-            hc_mix(l.hc_mlp, true, inv_ready);
+            hc_mix(l.hc_mlp, true, inv_ready, nullptr,
+                   mlp_u_packed ? x_packed_.get() : nullptr, mlp_u_packed ? t_pad : 0);
         }
         show(L + "mlp_in", u_.get(), D.d, pt);
         show(L + "mlp_w_in", w_in_.get(), D.H, ProbeType::F32);
@@ -3200,8 +3250,10 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         show(L + "router_coef", route_coef_.get(), A, ProbeType::F32);
         const int64_t Estack = D.experts + (sep ? 0 : 1);
         // The shared expert as dense projections (its h through gu_ / hh_ before the routed experts reuse them).
+        // Invariant: linear_bf16w_wmma (router), moe_router, and moe_grouped never overwrite x_packed_, so mlp_u_packed
+        // stays valid even when fold_shared == false runs shared_expert() after the routed MoE kernels.
         auto shared_expert = [&] {
-            lin(u_.get(), l.shared_gate_up, gu_.get(), T, act);
+            lin(u_.get(), l.shared_gate_up, gu_.get(), T, act, mlp_u_packed);
             if (has_shared_lora) {
                 m_.lora().apply(i, LoraTargetKind::SharedGateProj, u_.get(), gu_.get(), T, 2 * D.inter, 0, act, act, lora_z_, stream_);
                 m_.lora().apply(i, LoraTargetKind::SharedUpProj, u_.get(), gu_.get(), T, 2 * D.inter, D.inter, act, act, lora_z_, stream_);

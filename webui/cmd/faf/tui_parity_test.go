@@ -305,14 +305,14 @@ func TestSettingsCloneIndependence(t *testing.T) {
 }
 
 func TestValidateSettingValueAliasesAndStrictInt(t *testing.T) {
-	attn := profiles.Option{Name: "attention-precision", Kind: "text", Choices: []string{"bf16x2", "bf16"}}
-	for _, v := range []string{"bf16", "bf16x2", "fast", "exact"} {
-		if msg := validateSettingValue(attn, v, nil); msg != "" {
-			t.Fatalf("attention-precision=%q unexpectedly rejected: %s", v, msg)
+	kv := profiles.Option{Name: "kv-cache", Kind: "text", Choices: []string{"bf16", "q8"}}
+	for _, v := range []string{"bf16", "q8"} {
+		if msg := validateSettingValue(kv, v, nil); msg != "" {
+			t.Fatalf("kv-cache=%q unexpectedly rejected: %s", v, msg)
 		}
 	}
-	if msg := validateSettingValue(attn, "bogus", nil); msg == "" {
-		t.Fatal("expected bogus attention-precision to be rejected")
+	if msg := validateSettingValue(kv, "bogus", nil); msg == "" {
+		t.Fatal("expected bogus kv-cache to be rejected")
 	}
 
 	lo := 0.0

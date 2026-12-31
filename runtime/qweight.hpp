@@ -229,7 +229,8 @@ inline void linear_qw_wmma(const void *x, const QWeightView &w, void *y, int64_t
 }
 inline void linear_qw_wmma_packed(const void *x, uint16_t *x_packed, const QWeightView &w, void *y, int64_t M, Act act,
                                   Act out_act, hipStream_t stream,
-                                  uint16_t *expand_ws = nullptr, size_t expand_ws_bytes = 0) {
+                                  uint16_t *expand_ws = nullptr, size_t expand_ws_bytes = 0,
+                                  bool x_packed_ready = false) {
     const int64_t N = w.N();
     const int64_t K = w.K();
     const int64_t G = (w.bits == 4) ? w.q4.G : (w.bits == 5 ? w.q5.G : (w.bits == 6 ? w.q6.G : w.q8.G));
@@ -244,7 +245,7 @@ inline void linear_qw_wmma_packed(const void *x, uint16_t *x_packed, const QWeig
         linear_qw_wmma(x, w, y, M, act, out_act, stream);
         return;
     }
-    kernels::linear_pack_x_f16(x, x_packed, M, K, act, stream);
+    if (!x_packed_ready) kernels::linear_pack_x_f16(x, x_packed, M, K, act, stream);
     switch (w.bits) {
         case 4: linear_q4_wmma_packed(x_packed, w.q4, y, M, out_act, stream, expand_ws, expand_ws_bytes); return;
         case 5: linear_q5_wmma_packed(x_packed, w.q5, y, M, out_act, stream, expand_ws, expand_ws_bytes); return;

@@ -161,8 +161,9 @@ template <> struct PartialLoad<1> {
 template <> struct PartialLoad<8> {
     __device__ static void run(const float *p, int64_t i, bool bf16, float (&v)[8]) {
         if (bf16) {
-            const uint4 u = *reinterpret_cast<const uint4 *>(reinterpret_cast<const uint16_t *>(p) + i);
-            const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+            using nt_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+            const nt_u32x4 u = __builtin_nontemporal_load(reinterpret_cast<const nt_u32x4 *>(reinterpret_cast<const uint16_t *>(p) + i));
+            const uint32_t w[4] = {u[0], u[1], u[2], u[3]};
 #pragma unroll
             for (int j = 0; j < 4; ++j) v[2 * j] = __uint_as_float(w[j] << 16), v[2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
         } else {

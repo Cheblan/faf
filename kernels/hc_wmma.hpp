@@ -44,6 +44,7 @@ void hc_inject_inv(void *x, const float *w_in, const void *y, int64_t T, int64_t
 void hc_mix_up_wmma(const float *h, const Q4ChunkMajorView &w_up, const void *x, const float *norm_w, const float *inv,
                     int64_t T, int64_t H, int64_t d, void *u, Act act, hipStream_t stream);
 void hc_mix_up_wmma(const float *h, const Q8ChunkMajorView &w_up, const void *x, const float *norm_w, const float *inv,
-                    int64_t T, int64_t H, int64_t d, void *u, Act act, hipStream_t stream);
+                    int64_t T, int64_t H, int64_t d, void *u, Act act, hipStream_t stream,
+                    uint16_t *u_packed_f16 = nullptr, int64_t up_rpad = 0, int64_t up_t0 = 0);
 
 }  // namespace faf::kernels
