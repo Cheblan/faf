@@ -125,8 +125,8 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
       MTP cost-gating LUT step penalty deduction
   --mtp-ema-decay X [0.01, 1]  (default 0.15)
       MTP cost-gating Renewal-Reward EMA smoothing factor
-  --mtp-vocab-filter TEXT  (default en)
-      MTP draft vocabulary filter: 'en' (default, mandatory core + English/code, lossless), '+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), or 'all' (full vocab, slower drafting)
+  --mtp-vocab-filter TEXT  (default auto)
+      MTP draft vocabulary filter (lossless): 'auto' (default: core + English/code, and the full vocabulary for a conversation while its recent tokens are in another language), 'en' (always core + English/code), '+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), or 'all' (full vocab, slower drafting)
   --draft-head-2stage on|off  (default on)
       Two-stage Act-PCA MTP draft head (R=512, M=512): Q4 preview only shortlists candidates, Stage 2 scores them with original Q8 weights (drafting never alters final verified output; saves ~126 MB VRAM vs Q4). Keep on — off falls back to dense Q4/Q8 and slows drafting ~2x (~10-15% lower decode tok/s)
   --lm-head-2stage on|off  (default on)

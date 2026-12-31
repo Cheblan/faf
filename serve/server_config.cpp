@@ -482,8 +482,9 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"mtp-bias", K::Number, -100.0, 100.0, "0.0", "MTP cost-gating sigmoid bias shift"},
         {"mtp-lut-step-penalty", K::Number, 0.0, 1.0, "0.015", "MTP cost-gating LUT step penalty deduction"},
         {"mtp-ema-decay", K::Number, 0.01, 1.0, "0.15", "MTP cost-gating Renewal-Reward EMA smoothing factor"},
-        {"mtp-vocab-filter", K::Text, 0, 0, "en",
-         "MTP draft vocabulary filter: 'en' (default, mandatory core + English/code, lossless), "
+        {"mtp-vocab-filter", K::Text, 0, 0, "auto",
+         "MTP draft vocabulary filter (lossless): 'auto' (default: core + English/code, and the full vocabulary for a "
+         "conversation while its recent tokens are in another language), 'en' (always core + English/code), "
          "'+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), "
          "or 'all' (full vocab, slower drafting)"},
         {"draft-head-2stage", K::OnOff, 0, 0, "on",

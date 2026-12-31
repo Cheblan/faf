@@ -495,12 +495,12 @@ LmBackend::MtpDraftCands Mistral5Backend::forward_mtp_cands(int seq, int32_t tok
 }
 
 std::vector<Top2> Mistral5Backend::forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) {
-    if (runs.size() == 1) {
+    if (runs.size() == 1 && !runs[0].wide) {
         const auto &r = runs.front();
         return {forward_mtp_top2(r.seq, r.token_id, r.step, r.inv_T)};
     }
     std::vector<Mistral5Session::MtpDraftRun> batch;
-    for (const auto &r : runs) batch.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid});
+    for (const auto &r : runs) batch.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid, r.wide});
     std::vector<Top2> out;
     for (const auto &t : session_->forward_mtp_top2_batch(batch))
         out.push_back({t.best, t.best_v, t.second_v, t.nan, t.p_top1});
@@ -508,12 +508,12 @@ std::vector<Top2> Mistral5Backend::forward_mtp_top2_batch(const std::vector<MtpD
 }
 
 std::vector<LmBackend::MtpDraftCands> Mistral5Backend::forward_mtp_cands_batch(const std::vector<MtpDraftRun> &runs) {
-    if (runs.size() == 1) {
+    if (runs.size() == 1 && !runs[0].wide) {
         const auto &r = runs.front();
         return {forward_mtp_cands(r.seq, r.token_id, r.step, r.inv_T, r.n_valid)};
     }
     std::vector<Mistral5Session::MtpDraftRun> batch;
-    for (const auto &r : runs) batch.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid});
+    for (const auto &r : runs) batch.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid, r.wide});
     std::vector<MtpDraftCands> out;
     for (const auto &t : session_->forward_mtp_cands_batch(batch)) {
         auto &c = out.emplace_back();

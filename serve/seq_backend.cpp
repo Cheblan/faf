@@ -40,6 +40,7 @@ GpuArbiter::GpuArbiter(LmBackend &be)
     : be_(be),
       epoch_((size_t)be.n_seqs(), 0),
       seq_ablit_((size_t)be.n_seqs(), be.ablit_enabled()),
+      seq_wide_((size_t)be.n_seqs(), false),
       last_prefill_batch_(-prefill_yield_batches_),
       prefill_rows_((size_t)be.n_seqs(), 0),
       prefill_passed_((size_t)be.n_seqs(), 0),
@@ -431,15 +432,19 @@ void GpuArbiter::run_draft_batch(std::unique_lock<std::mutex> &lock) {
     std::vector<int> members;
     std::vector<LmBackend::MtpDraftRun> runs;
     bool any_cands = false;
-    for (const auto &[s, d] : pending_drafts_) {
-        if (!d.done) {
-            members.push_back(s);
-            runs.push_back(d.run);
-            any_cands |= d.want_cands;
+    // The wide runs last: the head takes one launch per stretch of the same width, so a mixed batch is two launches,
+    // and the narrow runs still read the narrow rows alone.
+    for (const bool wide : {false, true}) {
+        for (const auto &[s, d] : pending_drafts_) {
+            if (!d.done && d.run.wide == wide) {
+                members.push_back(s);
+                runs.push_back(d.run);
+                any_cands |= d.want_cands;
+            }
         }
     }
     if (runs.empty()) return;
-    float draft_extra_ms = 0.0f;
+    float draft_extra_ms = runs.back().wide && hw_prof_ ? hw_prof_->draft_wide_extra_ms : 0.0f;
     for (const auto &r : runs) {
         draft_extra_ms += be_.mtp_draft_extra_ms(be_.pos(r.seq));
     }
@@ -523,6 +528,7 @@ GpuArbiter::PendingDraft GpuArbiter::draft_wait_locked(std::unique_lock<std::mut
     FAF_CHECK(!pending_drafts_.count(seq), "GpuArbiter: seq ", seq, " drafts again before previous draft finished");
     PendingDraft &me = pending_drafts_[seq];
     me.run = run;
+    me.run.wide = seq_wide_[(size_t)seq];
     me.want_cands = want_cands;
     me.since = now_s();
     me.done = false;
@@ -817,6 +823,11 @@ int GpuArbiter::active_drafting_count() const {
     int n = (int)decoding_.size();
     int pending_v = (int)pending_.size();
     return std::max(1, n - pending_v);
+}
+
+void GpuArbiter::set_wide_draft(int seq, bool wide) {
+    std::lock_guard<std::mutex> lock(mu_);
+    seq_wide_.at((size_t)seq) = wide;
 }
 
 void GpuArbiter::set_ablit_enabled(int seq, bool enabled) {

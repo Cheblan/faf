@@ -145,7 +145,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `sampled-gate` | `Text` | `cost`, `margin` | `cost` | Gating rule for stochastic sampling (T > 0): `cost` (evaluates expected time speedup using empirical verify latency tables) or `margin`. |
 | `mtp-lut-mode` | `Text` | `auto`, `static` | `auto` | MTP cost-gating acceptance model: `auto` (online LUT) or `static` (`mtp-alpha`/`mtp-beta`/`mtp-bias`). |
 | `mtp-speculative` | `Text` | `auto`, `on`, `off` | `auto` | Leviathan lossless speculative sampling at `T > 0` (exact target distribution; never runs at `T = 0`, bit-identity untouched): `auto` (on when `T > 0` and backend exposes draft candidates; works with any `top_k`/`top_p`/`min_p`), `on` (same as `auto`), or `off` (argmax drafts only; slower at `T > 0`, keep `auto`/`on`). |
-| `mtp-vocab-filter` | `Text` | `all`, `en`, or `en+<blocks>` | `en` | Lossless draft-head vocabulary filter. Default `en` retains ~93,294 rows (core + English/code, lossless since the full 248k verifier is unchanged); `all` retains all 248,320 rows (slower drafting, emits startup warning). Filter mode requires mandatory `en` with blocks combined via `+`: `eu`, `ru` (`cyrillic`), `zh` (`cn`), `ja` (`jp`), `ko` (`kr`), `ar` (`fa`), `other`. See Section 4. |
+| `mtp-vocab-filter` | `Text` | `auto`, `all`, `en`, or `en+<blocks>` | `auto` | Lossless draft-head vocabulary filter. Default `auto` drafts from the `en` rows, and from all rows for a conversation while its recent tokens are in another language. `en` retains ~93,294 rows (core + English/code, lossless since the full 248k verifier is unchanged); `all` retains all 248,320 rows (slower drafting, emits startup warning). Filter mode requires mandatory `en` with blocks combined via `+`: `eu`, `ru` (`cyrillic`), `zh` (`cn`), `ja` (`jp`), `ko` (`kr`), `ar` (`fa`), `other`. See Section 4. |
 | `draft-head-2stage` | `OnOff` | `on`, `off` | `on` | Two-Stage Act-PCA MTP draft head (`R=512`, `M_cand=512`, `cap=1024`, exact Q8 gather). **100% lossless** (`KLD = 0.0000`). See Section 5. |
 | `lm-head-2stage` | `OnOff` | `on`, `off` | `on` | Subspace-Deflated Split-RaBitQ verify LM head (`z = 8.5`, `x_bits = 6`, `P = K` on `gfx1151`, `sub_R = 64/128/64`, exact `0-ULP` Q8 Stage-3 rescore). Replaces the legacy Act-PCA `lm_head_2s` head. Supports `top_k 1..20` candidates and `top_k 21..64` / `min_p > 0` shortlist (including non-encouraging penalties `presence >= 0, frequency >= 0, repetition >= 1` at `T > 0`); automatically falls back to Full Q8 on `top_k=0` with `min_p=0`, `top_k > 64` without `min_p`, encouraging penalties, `T=0` with penalties, grammars, `logit_bias`, `logprobs`, FP32, `lm_head` LoRA, or any fail-closed guard trigger. Verified across `3.256T` `(row, token)` pairs/stage (`6.512T` total) with `0` misses at `z = 6.0..8.5`. See Section 5. |
 | `mtp-calib` | `OnOff` | `on`, `off` | `on` | Executes automated hardware latency calibration on physical GPU silicon at server startup. |
@@ -301,7 +301,7 @@ mtp-gate-rule = cost
 sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
-mtp-vocab-filter = en
+mtp-vocab-filter = auto
 
 # --- PLE n-gram row cache ---
 ngram-cache-rows = 16777216
@@ -385,7 +385,7 @@ mtp-gate-rule = cost
 sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
-mtp-vocab-filter = en
+mtp-vocab-filter = auto
 
 # --- PLE n-gram row cache ---
 ngram-cache-rows = 16777216
@@ -471,7 +471,7 @@ mtp-gate-rule = cost
 sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
-mtp-vocab-filter = en
+mtp-vocab-filter = auto
 draft-head-2stage = on
 lm-head-2stage = on
 lora = off
@@ -509,12 +509,20 @@ uncensor-spec = builtin
 > [!NOTE]
 > The legacy `--mtp-vocab` integer flag has been removed. Passing `mtp-vocab` in a config file or CLI flag fails immediately at startup with a migration hint to use `--mtp-vocab-filter`.
 
-### Default Behavior (`en`)
+### Default Behavior (`auto`)
 The built-in default is:
 ```ini
-mtp-vocab-filter = en
+mtp-vocab-filter = auto
 ```
-This retains ~93,294 rows (`core` + English/code, lossless because the full 248,320-token base verifier is untouched), avoiding unnecessary LPDDR5X traffic on unused language blocks. Operators using non-English languages should add the corresponding blocks (e.g. `en+ru`, `en+eu`, `en+zh`, `en+ja`), or set `mtp-vocab-filter = all` (which retains all 248,320 rows / ~357.6 MB in Q4 and emits a startup warning because drafting is slower).
+Drafts are scored over ~93,294 rows (`core` + English/code), as with `en`. A conversation whose recent tokens are in another language is drafted over the full vocabulary instead, until its text is back in English:
+
+- It widens when 8 or more of its last 64 tokens are outside the `en` rows, and narrows again when 2 or fewer are. Code and English prose do not reach 8 except where they quote other scripts; Russian, Chinese, Japanese and most other text does within a sentence or two.
+- Each slot decides for itself. In a shared draft step the English slots still read the `en` rows only.
+- Output is the same as with every other value: the full 248,320-token verifier decides each token.
+- The head holds all rows, the `en` rows first: about 45 MB more GPU memory than `en` on Qwen and 40 MB on Mistral 5. A step over all rows reads 64 MB instead of 24 MB (Mistral 5: 67 instead of 32 MB), and its extra time is measured by the startup calibration.
+- It needs `draft-head-2stage = on` (the default) and a Q8 `lm_head`. Otherwise `auto` works as `en`.
+
+Every other value is a fixed vocabulary. `en` never widens, so a config file that names it keeps its old behaviour and memory use: replace it with `auto` to get the new one. `en+ru` and similar suit a server that mostly works in one other language, `all` scores every row on every step (slower drafting).
 
 ### Language Blocks & Syntax (`+`-separated)
 Whenever filtering is enabled (`!= all`), `core` + `en` are **mandatory** and cannot be omitted — Qwen 3.8 performs internal `<think>` reasoning in English, and stripping `core` special tokens (`<think>`, `</think>`, `<tool_call>`, `<|im_end|>`) or raw byte-fallback tokens breaks speculative drafting. Trying to run without `en` (e.g. `ru` or `eu` alone) fails fatally at startup.
@@ -526,6 +534,7 @@ Combine blocks with `+`:
 | Block Tag (Aliases) | Included Vocabulary Content | Qwen 3.8 Rows | Q4 Footprint (1.x ref) | Example Config |
 | :--- | :--- | :---: | :---: | :--- |
 | `all` | Full unfiltered vocabulary (emits startup warning) | 248,320 | ~357.6 MB | `mtp-vocab-filter = all` |
+| `auto` | `en`, and `all` for a conversation while its recent tokens leave `en` | 93,294 / 248,320 | — | `mtp-vocab-filter = auto` |
 | `en` | **Mandatory base:** `core` (special tokens, 256 bytes, whitespace, digits, code/math symbols, single Greek math letters) + English/code ASCII-Latin (Epoch 1) | 93,294 | ~134.3 MB | `mtp-vocab-filter = en` |
 | `+eu` | European Latin: multilingual ASCII-Latin words (auto-detected post-Han Epoch 3, `eu_ascii_start=151580`) + European Latin-1 / Latin-Ext diacritics (`de`, `fr`, `es`, `it`, `pt`, `pl`, `cs`, `hr`, `tr`, `nordic`, ...) | +47,272 | +68.1 MB | `mtp-vocab-filter = en+eu` (140,566 rows, 202.4 MB) |
 | `+ru` (`cyrillic`) | Entire Cyrillic Unicode block (Russian, Ukrainian, Belarusian, Bulgarian, Serbian, etc.) + Cyrillic partial UTF-8 BPE fragments | +18,582 | +26.8 MB | `mtp-vocab-filter = en+ru` (111,876 rows, 161.1 MB) |
@@ -564,7 +573,7 @@ lm-head-2stage = on
 
 ### 5.1 Architecture & Startup Caching
 1. **Act-PCA Basis Cache (`SPCA v3`):** Once per model weight + calibration fingerprint, the server captures real `final_mixed` BF16 hidden states (`runtime/act_pca.cpp`) and solves an exact FP64 full-rank eigensystem (`M_x`) for the orthonormal Activation-PCA basis `E` (`<weights_dir>/calibration/<weights_basename>.pca_r1024.bin`, legacy `draft2s_pca_r1024.bin` read-only compat, or `$CACHE_DIRECTORY` / `$XDG_CACHE_HOME/faf` keyed by weights path hash). This basis powers both `draft-head-2stage` and the optional low-rank subspace deflation (`sub_R`) inside `lm-head-2stage`. Before loading weights, `faf-server` checks for a valid cache hit and probes writability; if missing/stale and no location is writable, startup fails fast immediately. `<weights_basename>.mtp_calib_cache.json` isolates MTP calibration profiles across models in a flat directory.
-2. **`draft-head-2stage` (Act-PCA, `kernels/draft2s.hip`):** Projects hidden states `x_r = x * E^T`, scores compressed Q4 (`G = 64`) projection weights (`R = 512, M_cand = 512, cap = 1024`) over the `--mtp-vocab-filter` draft subset (`en` by default), and scores shortlisted candidates with exact Q8 Stage-3 dots.
+2. **`draft-head-2stage` (Act-PCA, `kernels/draft2s.hip`):** Projects hidden states `x_r = x * E^T`, scores compressed Q4 (`G = 64`) projection weights (`R = 512, M_cand = 512, cap = 1024`) over the `--mtp-vocab-filter` draft subset (`auto` by default), and scores shortlisted candidates with exact Q8 Stage-3 dots.
 3. **`lm-head-2stage` (Subspace-Deflated Split-RaBitQ, `kernels/rabitq_head.{hpp,hip}`):** Replaces the legacy Act-PCA `lm_head_2s` verify head with a clean-room multi-stage rotated screen (`arXiv:2405.12497`, `arXiv:2409.09913`, `arXiv:2610.02652`) plus exact FP64 MGS orthonormal subspace deflation (`sub_R`) and exact Q8 Stage-3 rescoring:
    - **Defaults on `gfx1151`:** `z = 8.5` (one-sided sub-Gaussian bound `exp(-z²/2) ≈ 2.0e-16 ≈ 2⁻⁵²·¹` per `(row, input)` pair), `x_bits = 6`, `P = K`, fixed deterministic seed `0x5241424954513132`, `sub_lo = 0` (`sub_R = 64` on Mistral 5 Nano `K = 3072` and Qwen 3.8 `K = 2560`; `sub_R = 128` on Qwen4-35B `K = 2048`).
    - **Stage 0 → Stage 2 → Stage 3:** 3-round orthogonal FWHT-512 rotation + 1-bit sign screen (`Stage 0`, `surv0_cap = 262,144`) → nested 2-bit magnitude refine (`Stage 1/2`, `surv2_cap = 4,096`) → exact unmodified Q8 dot-product rescore (`Stage 3`) on survivors only.

@@ -26,9 +26,11 @@ struct FilterSpec {
     bool all = false;
     uint32_t langs = 0;
     std::string canonical = "all";
+    bool follow = false;  // 'auto': draft over the English rows, and over all rows while the text leaves them
 };
 
 // Parse '--mtp-vocab-filter' specification string:
+//   - "auto": the 'en' rows, and all rows for a conversation whose recent tokens leave them (DraftScope)
 //   - "all" (or "full"): full unfiltered vocabulary
 //   - "en" or '+'-separated tags combined with 'en':
 //       en, eu, ru (alias cyrillic), zh (alias cn), ja (alias jp), ko (alias kr), ar (alias fa), other
@@ -44,6 +46,25 @@ inline bool is_all(const FilterSpec &spec) {
 // If out_eu_ascii_start != nullptr, writes the auto-detected multilingual Epoch-3 ASCII-Latin start ID.
 std::vector<int32_t> filter_vocabulary(const Tokenizer &tok, const FilterSpec &spec, int64_t max_vocab,
                                        int64_t *out_eu_ascii_start = nullptr);
+
+// 'auto': the draft head's row order - the filter's rows first, then every other id below max_vocab, both ascending. A
+// step over the first ids.size() rows reads exactly what a head built from `ids` alone holds.
+std::vector<int32_t> rows_then_rest(const std::vector<int32_t> &ids, int64_t max_vocab);
+// 1 for each id in [0, max_vocab) that is not in `ids`.
+std::vector<uint8_t> outside_mask(const std::vector<int32_t> &ids, int64_t max_vocab);
+
+// 'auto', per request: whether drafts are scored over all rows. Widens when at least kWiden of the last kWindow tokens
+// are outside the filter, narrows again when at most kNarrow are. A function of the tokens alone, so greedy runs repeat.
+class DraftScope {
+public:
+    static constexpr int kWindow = 64, kWiden = 8, kNarrow = 2;
+    // The tokens so far are seq, then id. Returns whether the scope changed.
+    bool update(const std::vector<uint8_t> &outside, const std::vector<int32_t> &seq, int32_t id);
+    bool wide() const { return wide_; }
+
+private:
+    bool wide_ = false;
+};
 
 // Deterministic calibration cache key segment combining canonical spec, row count, and 64-bit hash of retained IDs.
 std::string cache_key(const FilterSpec &spec, const std::vector<int32_t> &ids);

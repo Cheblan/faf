@@ -422,11 +422,24 @@ void preflight_mtp_calib_writable(const ServerSettings &settings, const std::str
     (void)select_writable_calibration_path(paths.primary_write, paths.fallback_write, "MTP calibration");
 }
 
+constexpr int64_t kDraftPcaRank = 512;
+constexpr int32_t kDraftShortlist = 512, kDraftShortlistCap = 1024;
+
+// Device bytes of the two-stage draft head (make_draft_head_2s) and its workspace, for the memory plan: both are
+// allocated after it. rows: all the head holds; narrow: those most steps score, with ws_rows rows of workspace.
+int64_t draft_head_2s_estimate(int64_t rows, int64_t narrow, int64_t d, int64_t ws_rows, int64_t slots) {
+    const int64_t row = kDraftPcaRank / 2 + kDraftPcaRank / 64 * 2 * (int64_t)sizeof(uint16_t) + (int64_t)sizeof(int32_t);
+    const size_t ws = std::max(
+        kernels::draft2s_workspace_bytes(std::max(ws_rows, slots), narrow, kDraftPcaRank, kDraftShortlistCap),
+        kernels::draft2s_workspace_bytes(slots, rows, kDraftPcaRank, kDraftShortlistCap));
+    return rows * row + kDraftPcaRank * d * (int64_t)sizeof(uint16_t) + (int64_t)ws;
+}
+
 MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const ServerConfig &cfg, LmBackend &backend,
                                      const Tokenizer &tok, const std::string &weights, int draft_head_bits,
                                      int64_t vocab_size, bool cal_cands, const std::string &calib_vocab_key,
                                      const std::string &gdn_precision, int grouped_min_tokens, int64_t total_slots,
-                                     bool use_mtp) {
+                                     bool use_mtp, bool wide_draft) {
     MtpCalibResult out;
     // Hardware latency profile comes from startup calibration / mtp_calib_cache.json (struct defaults as fallback).
     if (auto grid = parse_mtp_verify_latencies(settings.text("mtp-verify-latencies")); !grid.empty())
@@ -489,6 +502,19 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         }
         const float meas_draft_ms = compute_median(draft_times);
         if (meas_draft_ms > 0.1f && meas_draft_ms < 50.0f) out.hw.draft_step_ms = meas_draft_ms;
+
+        if (wide_draft) {
+            const std::vector<LmBackend::MtpDraftRun> run = {{0, 100, 0, 1.0f, 0, true}};
+            std::vector<float> w_times;
+            for (int t = 0; t < 2; ++t) backend.forward_mtp_top2_batch(run);
+            for (int t = 0; t < 5; ++t) {
+                const auto t0 = std::chrono::steady_clock::now();
+                backend.forward_mtp_top2_batch(run);
+                w_times.push_back(
+                    (float)std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            out.hw.draft_wide_extra_ms = std::clamp(compute_median(w_times) - meas_draft_ms, 0.0f, 10.0f);
+        }
 
         if (total_slots >= 2) {
             std::vector<LmBackend::MtpDraftRun> batch_runs;
@@ -871,11 +897,15 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     int64_t eu_ascii_boundary = 0;
     const bool want_draft_2s = use_mtp && model.has_mtp() && draft_head_2stage && model.lm_head().bits == 8;
     const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
+    // mtp-vocab-filter auto: the two-stage head holds every row, the filter's first. Without that head: the filter alone.
+    const bool draft_follows = filter_spec.follow && want_draft_2s;
+    std::vector<int32_t> draft_rows;
     if (use_mtp && model.has_mtp()) {
         const auto t0 = std::chrono::steady_clock::now();
         if (is_filtered) {
             const int64_t max_v = std::min((int64_t)tok.size(), model.dims().vocab);
             compact_ids = vocab_filter::filter_vocabulary(tok, filter_spec, max_v, &eu_ascii_boundary);
+            draft_rows = draft_follows ? vocab_filter::rows_then_rest(compact_ids, max_v) : compact_ids;
             if (!want_draft_2s) {
                 model.make_draft_head(compact_ids);
                 const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -977,6 +1007,11 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                 kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
             gpu_total += (int64_t)(est_head + est_ws);
         }
+        if (want_draft_2s) {
+            const int64_t all = model.dims().vocab, rows = draft_rows.empty() ? all : (int64_t)draft_rows.size();
+            gpu_total += draft_head_2s_estimate(rows, compact_ids.empty() ? all : (int64_t)compact_ids.size(),
+                                                model.dims().d, BackendT::Session::kMaxLogits, total_slots);
+        }
         mi.gpu_bytes = (uint64_t)gpu_total;
         mi.prompt_cache = use_prompt_cache;
         mi.ram_margin = cache_opts.ram_margin;
@@ -1014,7 +1049,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     }
     std::vector<uint16_t> e_bf16;
     if (want_draft_2s || want_lm_rq) {
-        constexpr int64_t kDraftPcaRank = 512;
         constexpr int64_t kLmPcaRank = 1024;
         const ActPcaTemplate pca_tmpl = is_qwen4_moe ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
         const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(pca_tmpl);
@@ -1047,13 +1081,15 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         }
         if (want_draft_2s) {
             std::vector<uint16_t> e_draft(e_bf16.begin(), e_bf16.begin() + (ptrdiff_t)(kDraftPcaRank * model.dims().d));
-            model.make_draft_head_2s(e_draft, kDraftPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
+            model.make_draft_head_2s(e_draft, kDraftPcaRank, draft_rows, kDraftShortlist, kDraftShortlistCap,
+                                     /*threads=*/16, /*narrow=*/(int64_t)compact_ids.size());
             const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_2s0).count();
             slog(LogLevel::Debug,
                  "startup: MTP draft head: two-stage Act-PCA (R=%lld, M=512, exact Q8 gather) filter '%s' "
-                 "retained %lld / %lld tokens (%.1f%%), %.1f MB, %s in %.2f s",
-                 (long long)kDraftPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V,
-                 (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V / (double)model.dims().vocab,
+                 "scores %lld / %lld tokens (%.1f%%)%s, %.1f MB, %s in %.2f s",
+                 (long long)kDraftPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V_narrow,
+                 (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V_narrow / (double)model.dims().vocab,
+                 draft_follows ? ", all of them while the text leaves these" : "",
                  (double)model.draft_head_2s_bytes() / 1e6, pca_hit ? "cache-hit" : "calibrated", dur_s);
         }
     }
@@ -1175,13 +1211,14 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const MtpCalibResult calib = calibrate_mtp_profile(
         settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab,
         model.has_lm_head_rabitq(),
-        calib_vocab_key, "exact", static_cast<int>(GroupedMinTokens), total_slots, use_mtp);
+        calib_vocab_key, "exact", static_cast<int>(GroupedMinTokens), total_slots, use_mtp, draft_follows);
     const MtpHardwareProfile &hw_prof = calib.hw;
     const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
 
     Engine::Options eng_opts;
     eng_opts.cache = cache.get();
     eng_opts.mtp_hw_profile = hw_prof;
+    if (draft_follows) eng_opts.draft_outside = vocab_filter::outside_mask(compact_ids, (int64_t)draft_rows.size());
     eng_opts.mtp_alpha = eff_alpha;
     eng_opts.mtp_beta = eff_beta;
     eng_opts.mtp_bias = eff_bias;
@@ -1470,10 +1507,14 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     int64_t eu_ascii_boundary = 0;
     const bool want_draft_2s = use_mtp && model.has_mtp() && draft_head_2stage && model.lm_head().bits == 8;
     const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
+    // mtp-vocab-filter auto: the two-stage head holds every row, the filter's first. Without that head: the filter alone.
+    const bool draft_follows = filter_spec.follow && want_draft_2s;
+    std::vector<int32_t> draft_rows;
     if (use_mtp && model.has_mtp()) {
         if (is_filtered) {
             const int64_t max_v = std::min<int64_t>(tok.size(), model.dims().vocab);
             compact_ids = vocab_filter::filter_vocabulary(tok, filter_spec, max_v, &eu_ascii_boundary);
+            draft_rows = draft_follows ? vocab_filter::rows_then_rest(compact_ids, max_v) : compact_ids;
             if (!want_draft_2s) {
                 model.make_draft_head(compact_ids);
                 slog(LogLevel::Debug, "startup: MTP draft head: compact Q8 filter '%s' retained %zu / %lld tokens",
@@ -1516,6 +1557,11 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
                 kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
             gpu_total += (int64_t)(est_head + est_ws);
         }
+        if (want_draft_2s) {
+            const int64_t all = model.dims().vocab, rows = draft_rows.empty() ? all : (int64_t)draft_rows.size();
+            gpu_total += draft_head_2s_estimate(rows, compact_ids.empty() ? all : (int64_t)compact_ids.size(),
+                                                model.dims().d, Mistral5Session::kMaxVerifyRows, total_slots);
+        }
         mi.gpu_bytes = (uint64_t)gpu_total;
         mi.prompt_cache = use_prompt_cache;
         mi.ram_margin = cache_opts.ram_margin;
@@ -1543,7 +1589,6 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
 
     std::vector<uint16_t> e_bf16;
     if (want_draft_2s || want_lm_rq) {
-        constexpr int64_t kDraftPcaRank = 512;
         constexpr int64_t kLmPcaRank = 1024;
         const auto t_2s0 = std::chrono::steady_clock::now();
         const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(ActPcaTemplate::Mistral5);
@@ -1578,13 +1623,15 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         }
         if (want_draft_2s) {
             std::vector<uint16_t> e_draft(e_bf16.begin(), e_bf16.begin() + (ptrdiff_t)(kDraftPcaRank * model.dims().d));
-            model.make_draft_head_2s(e_draft, kDraftPcaRank, compact_ids, /*M_cand=*/512, /*cap=*/1024, /*threads=*/16);
+            model.make_draft_head_2s(e_draft, kDraftPcaRank, draft_rows, kDraftShortlist, kDraftShortlistCap,
+                                     /*threads=*/16, /*narrow=*/(int64_t)compact_ids.size());
             const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_2s0).count();
             slog(LogLevel::Info,
                  "startup: MTP draft head: two-stage Act-PCA (R=%lld, M=512, exact Q8 gather) filter '%s' "
-                 "retained %lld / %lld tokens (%.1f%%), %.1f MB, %s in %.2f s",
-                 (long long)kDraftPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V,
-                 (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V / (double)model.dims().vocab,
+                 "scores %lld / %lld tokens (%.1f%%)%s, %.1f MB, %s in %.2f s",
+                 (long long)kDraftPcaRank, filter_spec.canonical.c_str(), (long long)model.draft_head_2s().V_narrow,
+                 (long long)model.dims().vocab, 100.0 * (double)model.draft_head_2s().V_narrow / (double)model.dims().vocab,
+                 draft_follows ? ", all of them while the text leaves these" : "",
                  (double)model.draft_head_2s_bytes() / 1e6, pca_hit ? "cache-hit" : "calibrated", dur_s);
         }
     }
@@ -1668,7 +1715,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const MtpCalibResult calib = calibrate_mtp_profile(
         settings, cfg, backend, tok, weights, draft_head_bits, model.dims().vocab,
         model.has_lm_head_rabitq(),
-        calib_vocab_key, "exact", 8, total_slots, use_mtp && model.has_mtp());
+        calib_vocab_key, "exact", 8, total_slots, use_mtp && model.has_mtp(), draft_follows);
     const MtpHardwareProfile &hw_prof = calib.hw;
     const float eff_alpha = calib.alpha, eff_beta = calib.beta, eff_bias = calib.bias;
 
@@ -1681,6 +1728,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
 
     Engine::Options eng_opts;
     eng_opts.mtp_hw_profile = hw_prof;
+    if (draft_follows) eng_opts.draft_outside = vocab_filter::outside_mask(compact_ids, (int64_t)draft_rows.size());
     eng_opts.mtp_alpha = eff_alpha;
     eng_opts.mtp_beta = eff_beta;
     eng_opts.mtp_bias = eff_bias;

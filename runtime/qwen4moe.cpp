@@ -327,13 +327,16 @@ void Qwen4MoeModel::build_head_2s(const char *fn, Head2S &out, const std::vector
 
 void Qwen4MoeModel::make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R,
                                        const std::vector<int32_t> &selected_rows, int32_t M_cand, int32_t cap,
-                                       int threads) {
+                                       int threads, int64_t narrow) {
     const char *fn = "Qwen4MoeModel::make_draft_head_2s";
     FAF_CHECK(has_mtp_, fn, ": the model has no MTP head");
     FAF_CHECK(!has_draft_head_2s(), fn, ": draft_head_2s was already built");
     FAF_CHECK(draft_head_.bits == 0, fn, ": dense draft_head was already built");
     build_head_2s(fn, draft_head_2s_, e_bf16, R, selected_rows, M_cand, cap, threads, "lm_head.draft_2s");
-    compact_to_vocab_ = selected_rows;
+    FAF_CHECK(narrow >= 0 && narrow <= (int64_t)selected_rows.size(), fn, ": ", narrow, " narrow rows of ",
+                selected_rows.size());
+    draft_head_2s_.V_narrow = narrow > 0 ? narrow : draft_head_2s_.V;
+    compact_to_vocab_.assign(selected_rows.begin(), narrow > 0 ? selected_rows.begin() + narrow : selected_rows.end());
 }
 
 void Qwen4MoeModel::make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg, int threads) {
@@ -4648,17 +4651,18 @@ std::vector<Qwen4MoeSession::MtpTop2> Qwen4MoeSession::forward_mtp_top2_batch(co
         const auto &h = m_.draft_head_2s();
         const int64_t T = (int64_t)runs.size();
         const int64_t max_row = std::max<int64_t>(T, n_slots());
-        const int64_t ws_v = h.V;
-        const int64_t ws_r = h.R;
-        const int32_t ws_c = h.cap;
-        ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), ws_v, ws_r, ws_c);
+        ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), h.V_narrow, h.R, h.cap);
+        ensure_draft2s_ws(max_row, h.V, h.R, h.cap);  // a wide step has a row per slot at most: it fits the above
         const float *inv_t = mtp_batch_trunk(runs, /*draft2s=*/true);
-        kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,
-                                      h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
-        const int64_t n_valid = (params.row_map != nullptr) ? h.V : std::min(h.V, mtp_vocab_);
-        kernels::draft2s_forward(u_.get(), params, T, n_valid, inv_t, router_err_.get(),
-                                 expert_err_.get(), attn_err_.get(), emb_err_.get(), nullptr, nullptr,
-                                 mtp_batch_picks_.get(), draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
+        for (int64_t r0 = 0, r1; r0 < T; r0 = r1) {  // one launch per stretch of runs of the same width
+            for (r1 = r0 + 1; r1 < T && runs[(size_t)r1].wide == runs[(size_t)r0].wide;) ++r1;
+            const kernels::Draft2SParams params = runtime::draft2s_params(h, m_.lm_head().q8, runs[(size_t)r0].wide);
+            const int64_t n_valid = (params.row_map != nullptr) ? params.V : std::min(params.V, mtp_vocab_);
+            kernels::draft2s_forward(u_.get() + (size_t)(r0 * m_.dims().d) * sizeof(uint16_t), params, r1 - r0, n_valid,
+                                     inv_t + r0, router_err_.get(), expert_err_.get(), attn_err_.get(), emb_err_.get(),
+                                     nullptr, nullptr, mtp_batch_picks_.get() + r0, draft2s_ws_.get(),
+                                     draft2s_ws_bytes_, stream_);
+        }
         auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());
         FAF_HIP_CHECK(hipMemcpyAsync(host_picks, mtp_batch_picks_.get(), (size_t)T * sizeof(kernels::MtpPick),
                                        hipMemcpyDeviceToHost, stream_),
@@ -4689,40 +4693,23 @@ std::vector<Qwen4MoeSession::MtpCands> Qwen4MoeSession::forward_mtp_cands_batch(
         const auto &h = m_.draft_head_2s();
         const int64_t T = (int64_t)runs.size();
         const int64_t max_row = std::max<int64_t>(T, n_slots());
-        const int64_t ws_v = h.V;
-        const int64_t ws_r = h.R;
-        const int32_t ws_c = h.cap;
-        ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), ws_v, ws_r, ws_c);
+        ensure_draft2s_ws(std::max<int64_t>(kMaxLogits, max_row), h.V_narrow, h.R, h.cap);
+        ensure_draft2s_ws(max_row, h.V, h.R, h.cap);  // a wide step has a row per slot at most: it fits the above
         const float *inv_t = mtp_batch_trunk(runs, /*draft2s=*/true);
-        kernels::Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), m_.lm_head().q8,
-                                      h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
-        const bool is_compact = (params.row_map != nullptr);
         auto eff_valid_for = [&](const MtpDraftRun &run) {
-            if (is_compact || run.n_valid <= 0) return h.V;
-            return std::min(h.V, run.n_valid);
+            const int64_t v = run.wide ? h.V : h.V_narrow;
+            return h.row_map.size() || run.n_valid <= 0 ? v : std::min(v, run.n_valid);
         };
-        const int64_t first_valid = eff_valid_for(runs[0]);
-        bool uniform_valid = true;
-        for (size_t r = 1; r < (size_t)T; ++r) {
-            if (eff_valid_for(runs[r]) != first_valid) {
-                uniform_valid = false;
-                break;
-            }
-        }
-        if (uniform_valid) {
-            kernels::draft2s_forward(u_.get(), params, T, first_valid, inv_t, router_err_.get(),
-                                     expert_err_.get(), attn_err_.get(), emb_err_.get(), mtp_batch_cands_.get(),
-                                     mtp_batch_cands_nan_.get(), mtp_batch_picks_.get(), draft2s_ws_.get(),
-                                     draft2s_ws_bytes_, stream_);
-        } else {
-            const int64_t d = m_.dims().d;
-            for (size_t r = 0; r < (size_t)T; ++r) {
-                kernels::draft2s_forward(u_.get() + r * (size_t)d * sizeof(uint16_t), params, 1, eff_valid_for(runs[r]),
-                                         inv_t + r, router_err_.get(), expert_err_.get(), attn_err_.get(),
-                                         emb_err_.get(), mtp_batch_cands_.get() + r * kernels::kLogitCands,
-                                         mtp_batch_cands_nan_.get() + r, mtp_batch_picks_.get() + r,
-                                         draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
-            }
+        for (int64_t r0 = 0, r1; r0 < T; r0 = r1) {  // one launch per stretch of runs of the same width and vocabulary
+            const MtpDraftRun &run = runs[(size_t)r0];
+            const int64_t n_valid = eff_valid_for(run);
+            for (r1 = r0 + 1; r1 < T && runs[(size_t)r1].wide == run.wide && eff_valid_for(runs[(size_t)r1]) == n_valid;)
+                ++r1;
+            kernels::draft2s_forward(u_.get() + (size_t)(r0 * m_.dims().d) * sizeof(uint16_t),
+                                     runtime::draft2s_params(h, m_.lm_head().q8, run.wide), r1 - r0, n_valid, inv_t + r0,
+                                     router_err_.get(), expert_err_.get(), attn_err_.get(), emb_err_.get(),
+                                     mtp_batch_cands_.get() + r0 * kernels::kLogitCands, mtp_batch_cands_nan_.get() + r0,
+                                     mtp_batch_picks_.get() + r0, draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
         }
         auto *host_cands = reinterpret_cast<kernels::LogitCand *>(host_batch_cands_.get());
         auto *host_picks = reinterpret_cast<kernels::MtpPick *>(host_batch_picks_.get());

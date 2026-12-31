@@ -185,6 +185,7 @@ public:
     //   compact draft_head_2s (M_cand=512, cap=1024) and optional lm_head_rabitq (Split-RaBitQ z=8.5).
     struct Head2S {
         int64_t R = 0, V = 0;
+        int64_t V_narrow = 0;  // the first rows, those a step scores unless its run is wide; V: all of them
         int32_t M_cand = 0, cap = 0;
         DeviceBuffer<uint16_t> E_bf16;
         Q4Device P_q4;
@@ -192,8 +193,9 @@ public:
         runtime::Head2SGuard guard{};
         size_t bytes = 0;
     };
+    // narrow: how many of selected_rows a step scores unless its MtpDraftRun is wide (0: all).
     void make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, const std::vector<int32_t> &selected_rows,
-                            int32_t M_cand = 512, int32_t cap = 1024, int threads = 16);
+                            int32_t M_cand = 512, int32_t cap = 1024, int threads = 16, int64_t narrow = 0);
     void make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg = {}, int threads = 16);
     bool has_draft_head_2s() const { return draft_head_2s_.R > 0; }
     const Head2S &draft_head_2s() const { return draft_head_2s_; }
@@ -789,6 +791,7 @@ public:
         int64_t step = 0;
         float inv_T = 1.0f;
         int64_t n_valid = 0;
+        bool wide = false;  // score every row of the two-stage draft head, not only its first V_narrow
     };
     MtpTop2 forward_mtp_top2(int32_t token_id, int64_t step = 0, float inv_T = 1.0f);
     MtpTop2 forward_mtp_top2_seq(int seq, int32_t token_id, int64_t step = 0, float inv_T = 1.0f);  // the draft's pick on a slot
