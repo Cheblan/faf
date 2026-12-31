@@ -79,8 +79,10 @@ type tui struct {
 	loraInputMode    string
 	loraInputBuf     string
 	returnToSettings bool
-	localModels      []models.LocalModel
-	modelsErr   string
+	localModels   []models.LocalModel
+	modelUpdates  map[string]models.UpdateItem
+	modelUpdBusy  bool
+	modelsErr     string
 	modelSel    int
 	modelOffset int
 	linkedProfs map[string][]string
@@ -1553,6 +1555,23 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 		if tab == tabModels {
 			t.openHFPicker(ctx)
 		}
+	case "u":
+		if tab == tabModels {
+			t.startModelUpdateCheck(ctx)
+		}
+	case "U":
+		if tab == tabModels && hasModel {
+			t.mu.Lock()
+			u, ok := t.modelUpdates[selModel.Dir]
+			t.mu.Unlock()
+			if !ok || !u.UpdateAvailable {
+				t.setNotice("no update detected for "+selModel.Dir+" (press u to check)", false)
+			} else if u.ID != "" {
+				t.startPull(ctx, u.ID, "")
+			} else {
+				t.startPull(ctx, u.Repo, "")
+			}
+		}
 	case "enter":
 		if tab == tabProfiles && hasProf {
 			if selProf.Unreadable {
@@ -1655,6 +1674,78 @@ func (t *tui) move(delta int) {
 			}
 		}
 	}
+}
+
+func (t *tui) startModelUpdateCheck(ctx context.Context) {
+	t.mu.Lock()
+	if t.modelUpdBusy {
+		t.mu.Unlock()
+		return
+	}
+	t.modelUpdBusy = true
+	local := append([]models.LocalModel(nil), t.localModels...)
+	modelsDir := t.modelsDir
+	t.notice = "checking model updates..."
+	t.noticeErr = false
+	t.mu.Unlock()
+	t.render()
+
+	go func() {
+		var fallback []models.UpdateTarget
+		for _, lm := range local {
+			if len(lm.Weights) == 0 || lm.CatalogID == "" || lm.Repo == "" {
+				continue
+			}
+			entry, ok, _ := models.FindCatalog(lm.CatalogID)
+			if !ok {
+				continue
+			}
+			files := make([]models.ManifestFile, 0, len(entry.Files))
+			for _, fn := range entry.Files {
+				files = append(files, models.ManifestFile{Name: fn})
+			}
+			fallback = append(fallback, models.UpdateTarget{
+				ID:       entry.ID,
+				Dir:      entry.Dir,
+				Name:     entry.Name,
+				Repo:     entry.Repo,
+				TrackRef: "main",
+				Files:    files,
+			})
+		}
+		resp := models.CheckUpdates(ctx, nil, "", []string{modelsDir}, fallback)
+		t.mu.Lock()
+		t.modelUpdBusy = false
+		if t.modelUpdates == nil {
+			t.modelUpdates = make(map[string]models.UpdateItem)
+		}
+		avail, failed := 0, 0
+		for _, it := range resp.Models {
+			t.modelUpdates[it.Dir] = it
+			if it.UpdateAvailable {
+				avail++
+			}
+			if it.Error != "" {
+				failed++
+			}
+		}
+		switch {
+		case len(resp.Models) == 0:
+			t.notice = "no HF-tracked model packs to check"
+			t.noticeErr = false
+		case avail > 0:
+			t.notice = fmt.Sprintf("%d model update(s) available (press U to pull)", avail)
+			t.noticeErr = false
+		case failed > 0:
+			t.notice = fmt.Sprintf("checked %d model(s); %d failed", len(resp.Models), failed)
+			t.noticeErr = true
+		default:
+			t.notice = fmt.Sprintf("all %d tracked model pack(s) up to date", len(resp.Models))
+			t.noticeErr = false
+		}
+		t.mu.Unlock()
+		t.render()
+	}()
 }
 
 func (t *tui) startPull(parent context.Context, id, weights string) bool {
@@ -1866,9 +1957,9 @@ func (t *tui) render() {
 		case tabSettings:
 			footer = "↑/↓ · ←/→ · enter edit · a adv · / search · w save · e raw · q quit"
 		case tabModels:
-			footer = "↑/↓ · d dl · f HF · c cancel · v verify · n prof · x/del rm · q"
+			footer = "↑/↓ · d dl · f HF · c cancel · v verify · u chk upd · U update · n prof · x/del rm · q"
 		case tabLoras:
-			footer = "b installed/HF · ↑/↓ · enter apply/dl · c chk · p url · f search · 0 off · x rm · K stop"
+			footer = "b installed/HF · ↑/↓ · enter apply/dl · u chk upd · U update · c insp · p url · f search · 0 off · x rm"
 		case tabLogs:
 			footer = "↑/↓/pgup/pgdn scroll · G follow tail · tab/1-6 views · q quit"
 		}
@@ -2152,6 +2243,16 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			if m.WeightsSize > 0 {
 				st += " " + fmtBytes(m.WeightsSize)
 			}
+			if u, ok := t.modelUpdates[m.Dir]; ok {
+				switch {
+				case u.Error != "":
+					st += " [ERR]"
+				case u.UpdateAvailable:
+					st += " [UPD]"
+				default:
+					st += " [CUR]"
+				}
+			}
 			ps := t.linkedProfs[filepath.Clean(m.Path)]
 			profInfo := ""
 			if len(ps) > 0 {
@@ -2203,6 +2304,17 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 				}
 				for _, ln := range wrapText(msg, cols-4) {
 					hintLines = append(hintLines, "  "+t.color("90", ln))
+				}
+			}
+			if u, ok := t.modelUpdates[sel.Dir]; ok {
+				if u.UpdateAvailable {
+					msg := "Update available"
+					if len(u.ChangedFiles) > 0 {
+						msg += ": " + strings.Join(u.ChangedFiles, ", ")
+					}
+					hintLines = append(hintLines, "  "+t.color("38;2;240;198;116", trunc(msg+" (press U to pull)", cols-4)))
+				} else if u.Error != "" {
+					hintLines = append(hintLines, "  "+t.color("38;2;245;130;140", trunc("Update check error: "+u.Error, cols-4)))
 				}
 			}
 			for _, ln := range wrapText("MTP tok/s varies with draft acceptance (code/math high, prose/translation lower).", cols-4) {

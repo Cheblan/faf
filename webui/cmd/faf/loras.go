@@ -35,6 +35,8 @@ Subcommands:
   pull <repo-or-url> [flags]    Download and validate a LoRA into <modelsDir>/loras/
                                 Flags: --revision REF, --subfolder SUB
   rm <dir>                      Delete a managed LoRA directory under <modelsDir>/loras/
+  check-updates                 Check HF-tracked local LoRAs for newer revisions
+  update <dir>                  Update a managed LoRA to the latest tracked revision
 
 All subcommands support --json (silent stderr on success; JSON error on failure).
 `)
@@ -252,6 +254,10 @@ func cmdLoras(ctx context.Context, o globalOpts, args []string) int {
 		return cmdLorasPull(ctx, o, args[1:])
 	case "rm", "delete":
 		return cmdLorasRM(ctx, o, args[1:])
+	case "check-updates", "updates":
+		return cmdLorasCheckUpdates(ctx, o, args[1:])
+	case "update":
+		return cmdLorasUpdate(ctx, o, args[1:])
 	default:
 		emitErrorMsg(o, "faf loras", fmt.Sprintf("unknown subcommand %q (try: faf loras --help)", args[0]))
 		return 2
@@ -679,6 +685,147 @@ func ansiColor(enabled bool, code, s string) string {
 	return "\x1b[" + code + "m" + s + "\x1b[0m"
 }
 
+func cmdLorasCheckUpdates(ctx context.Context, o globalOpts, args []string) int {
+	fs := newSubFlagSet(&o, "loras check-updates")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf loras check-updates [--json]")
+	}); !ok {
+		return code
+	}
+	if fs.NArg() != 0 {
+		emitErrorMsg(o, "faf loras check-updates", "usage: faf loras check-updates [--json]")
+		return 2
+	}
+	managedRoot, scanDirs := loraScanDirs(o)
+	entries := loras.ListLocal(scanDirs, managedRoot, nil)
+	resp := loras.NewClient().CheckUpdates(ctx, entries)
+	if o.asJSON {
+		return writeJSON(o.out, resp)
+	}
+	if len(resp.Items) == 0 {
+		fmt.Fprintln(o.out, "No Hugging Face-tracked local LoRAs found.")
+		return 0
+	}
+	avail := 0
+	for _, it := range resp.Items {
+		status := "UP TO DATE"
+		extra := ""
+		switch {
+		case it.Error != "":
+			status = "ERROR"
+			extra = it.Error
+		case it.UpdateAvailable:
+			status = "UPDATE"
+			avail++
+			if len(it.ChangedFiles) > 0 {
+				extra = "changed: " + strings.Join(it.ChangedFiles, ", ")
+			}
+			if len(it.LatestSHA) >= 7 {
+				if extra != "" {
+					extra += "  "
+				}
+				extra += "latest=" + it.LatestSHA[:7]
+			}
+		default:
+			if len(it.CurrentSHA) >= 7 {
+				extra = "sha=" + it.CurrentSHA[:7]
+			}
+		}
+		fmt.Fprintf(o.out, "%-10s %-42s ref=%-8s %s\n", status, it.Dir, it.TrackRef, extra)
+	}
+	if rl := formatRateLimitSummary(resp.RateLimit); rl != "" {
+		fmt.Fprintln(o.out, rl)
+	}
+	if avail > 0 {
+		fmt.Fprintf(o.out, "%d update(s) available. Run: faf loras update <dir>\n", avail)
+	}
+	return 0
+}
+
+func cmdLorasUpdate(ctx context.Context, o globalOpts, args []string) int {
+	fs := newSubFlagSet(&o, "loras update")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf loras update <dir> [--json]")
+	}); !ok {
+		return code
+	}
+	if fs.NArg() != 1 {
+		emitErrorMsg(o, "faf loras update", "usage: faf loras update <dir> [--json]")
+		return 2
+	}
+	target := strings.TrimSpace(fs.Arg(0))
+	managedRoot, scanDirs := loraScanDirs(o)
+	inUseFn := loraInUseMap(ctx, o)
+	entries := loras.ListLocal(scanDirs, managedRoot, inUseFn)
+	var match *loras.LocalEntry
+	for i := range entries {
+		e := &entries[i]
+		if e.Dir == target || e.Path == target || e.Name == target {
+			match = e
+			break
+		}
+	}
+	if match == nil {
+		emitErrorMsg(o, "faf loras update", fmt.Sprintf("local LoRA %q not found", target))
+		return 1
+	}
+	if !match.Managed {
+		emitErrorMsg(o, "faf loras update", fmt.Sprintf("%s is external/read-only (outside %s)", match.Name, managedRoot))
+		return 1
+	}
+	if match.Repo == "" {
+		emitErrorMsg(o, "faf loras update", fmt.Sprintf("%s has no Hugging Face repo metadata", match.Name))
+		return 1
+	}
+	rev := match.TrackRef
+	if rev == "" {
+		rev = "main"
+	}
+	req := loras.DownloadRequest{
+		Repo:      match.Repo,
+		Revision:  rev,
+		Subfolder: match.Subfolder,
+		DownloadOpts: loras.DownloadOpts{
+			DestDir: match.Path,
+			InUseCheck: func(destDir string) error {
+				if users := loraInUseMap(ctx, o)(destDir); len(users) > 0 {
+					return &loras.StatusError{
+						Status: http.StatusConflict,
+						Msg:    fmt.Sprintf("%s is currently using this LoRA; stop the engine first", users[0]),
+					}
+				}
+				return nil
+			},
+		},
+	}
+	var wrote bool
+	entry, err := loras.NewClient().Download(ctx, managedRoot, req, func(p loras.DownloadProgress) {
+		if o.asJSON {
+			return
+		}
+		if p.Phase == "weights" && p.Total > 0 {
+			wrote = true
+			fmt.Fprintf(o.errOut, "\r\033[K%s %s/%s", formatLoraProgress(p, 24), fmtBytes(p.Bytes), fmtBytes(p.Total))
+		}
+	})
+	if wrote && !o.asJSON {
+		fmt.Fprintln(o.errOut)
+	}
+	if err != nil {
+		emitError(o, "faf loras update", err)
+		return 1
+	}
+	if o.asJSON {
+		return writeJSON(o.out, entry)
+	}
+	sha := entry.CommitSHA
+	if len(sha) > 7 {
+		sha = sha[:7]
+	}
+	fmt.Fprintf(o.out, "updated %s -> %s (%s)\n", entry.Name, entry.Path, sha)
+	return 0
+}
+
 // loraTabState holds all state and rendering logic for the TUI LoRAs tab.
 type loraTabState struct {
 	subtab       int // 0 = Installed, 1 = Browse HF
@@ -697,9 +844,11 @@ type loraTabState struct {
 	searchDirty  bool
 	searchSel    int
 	searchOffset int
-	inspections  map[string]loras.InspectResult
-	inspectErrs  map[string]string
-	inspectBusy  map[string]bool
+	inspections   map[string]loras.InspectResult
+	inspectErrs   map[string]string
+	inspectBusy   map[string]bool
+	updates       map[string]loras.UpdateItem
+	updatesBusy   bool
 	rateLimit     loras.RateLimit
 	activeLoraDir string
 	confirmDel    string // managed directory name pending confirmation
@@ -722,6 +871,7 @@ func newLoraTabState() loraTabState {
 		inspections: make(map[string]loras.InspectResult),
 		inspectErrs: make(map[string]string),
 		inspectBusy: make(map[string]bool),
+		updates:     make(map[string]loras.UpdateItem),
 		client:      loras.NewClient(),
 	}
 }
@@ -863,7 +1013,7 @@ func (s *loraTabState) renderLoraLines(cols, maxRows int, color bool, activeLora
 	detailLines := s.renderLoraDetail(cols, color, activeNorm, filtered)
 	var hintLine string
 	if s.subtab == 0 {
-		hintLine = "  b view · ↑/↓ sel · enter apply · 0 off · x/del rm · p url · K cancel · R rescan"
+		hintLine = "  b view · ↑/↓ sel · enter apply · u check upd · U update · 0 off · x/del rm · p url · K cancel · R rescan"
 	} else {
 		hintLine = "  b view · c inspect · d/enter pull/apply · f,/ query · B base · s sort · v deriv · z 0-dl · g search · p url · 0 off · K cancel · R rescan"
 	}
@@ -955,6 +1105,23 @@ func (s *loraTabState) renderLoraDetail(cols int, color bool, activeNorm string,
 		}
 		if e.BaseModel != "" {
 			parts = append(parts, "base="+e.BaseModel)
+		}
+		if len(e.CommitSHA) >= 7 {
+			parts = append(parts, "sha="+e.CommitSHA[:7])
+		}
+		if u, ok := s.updates[e.Path]; ok {
+			switch {
+			case u.Error != "":
+				parts = append(parts, ansiColor(color, "38;2;245;130;140", "CHECK ERR"))
+			case u.UpdateAvailable:
+				lbl := "UPDATE AVAIL"
+				if len(u.LatestSHA) >= 7 {
+					lbl += " (" + u.LatestSHA[:7] + ")"
+				}
+				parts = append(parts, ansiColor(color, "38;2;240;198;116", lbl))
+			default:
+				parts = append(parts, ansiColor(color, "38;2;168;220;180", "UP TO DATE"))
+			}
 		}
 		if len(e.TargetModules) > 0 {
 			parts = append(parts, "targets="+strings.Join(e.TargetModules, ","))
@@ -1085,6 +1252,16 @@ func (s *loraTabState) renderInstalledRows(cols, listBudget int, color bool, act
 		scope := ansiColor(color, "90", "ro     ")
 		if e.Managed {
 			scope = ansiColor(color, "90", "managed")
+		}
+		if u, ok := s.updates[e.Path]; ok {
+			switch {
+			case u.Error != "":
+				scope += " " + ansiColor(color, "38;2;245;130;140", "ERR")
+			case u.UpdateAvailable:
+				scope += " " + ansiColor(color, "38;2;240;198;116", "UPD")
+			default:
+				scope += " " + ansiColor(color, "38;2;168;220;180", "CUR")
+			}
 		}
 		name := trunc(e.Name, nameW)
 		pad := strings.Repeat(" ", max(0, nameW-len([]rune(name))))

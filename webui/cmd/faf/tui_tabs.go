@@ -734,6 +734,9 @@ func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub string) {
 			t.notice = "downloaded LoRA: " + entry.Name
 			t.noticeErr = false
 		}
+		if t.loras.updates != nil {
+			delete(t.loras.updates, entry.Path)
+		}
 		if t.loras.searchRes != nil {
 			for i := range t.loras.searchRes.Items {
 				it := &t.loras.searchRes.Items[i]
@@ -882,6 +885,60 @@ func (t *tui) deleteLoraDir(ctx context.Context, dirName string) {
 	})
 }
 
+func (t *tui) startLoraUpdateCheck(ctx context.Context) {
+	t.mu.Lock()
+	if t.loras.client == nil {
+		t.loras = newLoraTabState()
+	}
+	if t.loras.updatesBusy {
+		t.mu.Unlock()
+		return
+	}
+	t.loras.updatesBusy = true
+	entries := append([]loras.LocalEntry(nil), t.loras.local...)
+	client := t.loras.client
+	t.notice = "checking LoRA updates..."
+	t.noticeErr = false
+	t.mu.Unlock()
+	t.render()
+
+	go func() {
+		resp := client.CheckUpdates(ctx, entries)
+		t.mu.Lock()
+		t.loras.updatesBusy = false
+		t.loras.rateLimit = resp.RateLimit
+		if t.loras.updates == nil {
+			t.loras.updates = make(map[string]loras.UpdateItem)
+		}
+		avail, failed := 0, 0
+		for _, it := range resp.Items {
+			t.loras.updates[it.Path] = it
+			if it.UpdateAvailable {
+				avail++
+			}
+			if it.Error != "" {
+				failed++
+			}
+		}
+		switch {
+		case len(resp.Items) == 0:
+			t.notice = "no HF-tracked LoRAs to check"
+			t.noticeErr = false
+		case avail > 0:
+			t.notice = fmt.Sprintf("%d LoRA update(s) available (press U to update)", avail)
+			t.noticeErr = false
+		case failed > 0:
+			t.notice = fmt.Sprintf("checked %d LoRA(s); %d failed", len(resp.Items), failed)
+			t.noticeErr = true
+		default:
+			t.notice = fmt.Sprintf("all %d tracked LoRA(s) up to date", len(resp.Items))
+			t.noticeErr = false
+		}
+		t.mu.Unlock()
+		t.render()
+	}()
+}
+
 func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 	t.mu.Lock()
 	if t.loras.client == nil {
@@ -1009,6 +1066,26 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 		t.mu.Unlock()
 	case "0":
 		t.applyLoraPath(ctx, "off")
+	case "u":
+		if subtab == 0 {
+			t.startLoraUpdateCheck(ctx)
+		}
+	case "U":
+		if subtab == 0 && selLocal != nil {
+			if !selLocal.Managed {
+				t.setNotice(selLocal.Name+" is read-only (outside managed loras dir)", true)
+			} else if selLocal.Repo == "" {
+				t.setNotice(selLocal.Name+" has no HF repo metadata", true)
+			} else if len(selLocal.InUse) > 0 {
+				t.setNotice(selLocal.Name+" is in use by "+strings.Join(selLocal.InUse, ", ")+"; stop engine first", true)
+			} else {
+				rev := selLocal.TrackRef
+				if rev == "" {
+					rev = "main"
+				}
+				t.startLoraDownload(ctx, selLocal.Repo, rev, selLocal.Subfolder)
+			}
+		}
 	case "enter":
 		if subtab == 0 && selLocal != nil {
 			t.applyLoraPath(ctx, selLocal.Path)

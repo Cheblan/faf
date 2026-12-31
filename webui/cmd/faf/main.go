@@ -89,6 +89,8 @@ Commands:
   loras inspect <repo-or-url>   Check PEFT adapter_config.json compatibility (--revision, --subfolder)
   loras pull <repo-or-url>      Download PEFT LoRA into <models-dir>/loras/ (--revision, --subfolder)
   loras rm <dir>                Delete a managed LoRA directory
+  loras check-updates           Check HF-tracked local LoRAs for newer revisions
+  loras update <dir>            Update a managed LoRA to the latest tracked revision
   autostart [status|on|off]     Read or toggle autostart_on_boot in state.json (also accepts enable/disable/1/0/true/false)
   diag [--out FILE]             Export sanitized diagnostic report (.md or .tar.gz; alias: doctor)
                                 Flags: --out FILE, --redact-home, --tail N (1-3000)
@@ -134,6 +136,7 @@ Subcommands:
                                 Flags: --weights FILE, --models-dir DIR | --dir DIR, --streams N (1-16), --no-retry
   verify <ref> [flags]          Verify local files read-only against Hugging Face hashes
                                 Flags: --weights FILE, --models-dir DIR | --dir DIR
+  check-updates                 Check HF-tracked local model packs for newer revisions
   rm <id|dir> [-y|--yes]        Delete local model directory (weights & .part files; --models-dir DIR)
 `)
 }
@@ -995,6 +998,8 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 		return cmdModelsPull(ctx, o, args[1:])
 	case "verify":
 		return cmdModelsVerify(ctx, o, args[1:])
+	case "check-updates", "updates":
+		return cmdModelsCheckUpdates(ctx, o, args[1:])
 	case "remote", "hf":
 		return cmdModelsRemote(ctx, o, args[1:])
 	case "rm", "delete":
@@ -1194,10 +1199,95 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 		emitError(o, "faf models pull", err)
 		return 1
 	}
+	mfiles := make([]models.ManifestFile, 0, len(b.Files))
+	for _, f := range b.Files {
+		mfiles = append(mfiles, models.ManifestFile{Name: f.Name, Size: f.Size, SHA256: f.SHA256})
+	}
+	_ = models.WriteManifestPath(dest, models.Manifest{
+		Repo:      b.Repo,
+		Revision:  models.DefaultTrackRef(b.Revision),
+		CommitSHA: b.Revision,
+		Files:     mfiles,
+	})
 	if o.asJSON {
 		return writeJSON(o.out, map[string]any{"ok": true, "id": b.ID, "repo": b.Repo, "revision": b.Revision, "dir": dest, "bytes": b.Size})
 	}
 	fmt.Fprintln(o.out, dest)
+	return 0
+}
+
+func cmdModelsCheckUpdates(ctx context.Context, o globalOpts, args []string) int {
+	fs := newSubFlagSet(&o, "models check-updates")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf models check-updates [--json]")
+	}); !ok {
+		return code
+	}
+	if fs.NArg() != 0 {
+		emitErrorMsg(o, "faf models check-updates", "usage: faf models check-updates [--json]")
+		return 2
+	}
+	local, _ := models.ScanLocalE(o.modelsDir)
+	var fallback []models.UpdateTarget
+	for _, lm := range local {
+		if len(lm.Weights) == 0 || lm.CatalogID == "" || lm.Repo == "" {
+			continue
+		}
+		entry, ok, _ := models.FindCatalog(lm.CatalogID)
+		if !ok {
+			continue
+		}
+		files := make([]models.ManifestFile, 0, len(entry.Files))
+		for _, fn := range entry.Files {
+			files = append(files, models.ManifestFile{Name: fn})
+		}
+		fallback = append(fallback, models.UpdateTarget{
+			ID:       entry.ID,
+			Dir:      entry.Dir,
+			Name:     entry.Name,
+			Repo:     entry.Repo,
+			TrackRef: "main",
+			Files:    files,
+		})
+	}
+	resp := models.CheckUpdates(ctx, nil, "", []string{o.modelsDir}, fallback)
+	if o.asJSON {
+		return writeJSON(o.out, resp)
+	}
+	if len(resp.Models) == 0 {
+		fmt.Fprintln(o.out, "No Hugging Face-tracked local model packs found.")
+		return 0
+	}
+	avail := 0
+	for _, it := range resp.Models {
+		status := "UP TO DATE"
+		extra := ""
+		switch {
+		case it.Error != "":
+			status = "ERROR"
+			extra = it.Error
+		case it.UpdateAvailable:
+			status = "UPDATE"
+			avail++
+			if len(it.ChangedFiles) > 0 {
+				extra = "changed: " + strings.Join(it.ChangedFiles, ", ")
+			}
+			if len(it.LatestSHA) >= 7 {
+				if extra != "" {
+					extra += "  "
+				}
+				extra += "latest=" + it.LatestSHA[:7]
+			}
+		default:
+			if len(it.CurrentSHA) >= 7 {
+				extra = "sha=" + it.CurrentSHA[:7]
+			}
+		}
+		fmt.Fprintf(o.out, "%-10s %-34s ref=%-8s %s\n", status, it.Dir, it.TrackRef, extra)
+	}
+	if avail > 0 {
+		fmt.Fprintf(o.out, "%d model update(s) available. Run: faf models pull <id>\n", avail)
+	}
 	return 0
 }
 

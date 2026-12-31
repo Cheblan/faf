@@ -5,6 +5,7 @@ import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import DeleteOutlineRounded from '@mui/icons-material/DeleteOutlineRounded';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import PlayArrowRounded from '@mui/icons-material/PlayArrowRounded';
+import RefreshRounded from '@mui/icons-material/RefreshRounded';
 import SwapHorizRounded from '@mui/icons-material/SwapHorizRounded';
 import TuneRounded from '@mui/icons-material/TuneRounded';
 import ViewInArOutlined from '@mui/icons-material/ViewInArOutlined';
@@ -612,8 +613,25 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
   const [deleting, setDeleting] = useState(null);
   const [diskModels, setDiskModels] = useState([]);
   const [diskError, setDiskError] = useState('');
+  const [updBusy, setUpdBusy] = useState(false);
+  const [updModels, setUpdModels] = useState(null);
+  const [updErr, setUpdErr] = useState('');
 
   const [notice, setNotice] = useState('');
+
+  const checkModelUpdates = async () => {
+    if (updBusy) return;
+    setUpdBusy(true);
+    setUpdErr('');
+    try {
+      const res = await api('/api/models/check-updates', { method: 'POST', body: {} });
+      setUpdModels(res.models || []);
+    } catch (e) {
+      setUpdErr(e.message || 'Could not check model updates.');
+    } finally {
+      setUpdBusy(false);
+    }
+  };
 
   const loadDisk = async () => {
     try {
@@ -668,6 +686,15 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
         />
         <Button
           size="small"
+          variant="outlined"
+          startIcon={<RefreshRounded />}
+          disabled={offline || !data || updBusy}
+          onClick={checkModelUpdates}
+        >
+          {updBusy ? 'Checking…' : 'Check updates'}
+        </Button>
+        <Button
+          size="small"
           variant="tonal"
           startIcon={<AddRounded />}
           disabled={offline || !data}
@@ -677,6 +704,48 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
         </Button>
       </Box>
 
+      {updErr && (
+        <Alert severity="error" onClose={() => setUpdErr('')} sx={{ mb: 1, overflowWrap: 'anywhere' }}>
+          {updErr}
+        </Alert>
+      )}
+      {updModels && (() => {
+        const avail = updModels.filter((m) => m.update_available);
+        const failed = updModels.filter((m) => m.error);
+        if (!avail.length && !failed.length) {
+          return (
+            <Alert severity="success" onClose={() => setUpdModels(null)} sx={{ mb: 1 }}>
+              {updModels.length ? `All ${updModels.length} tracked model pack${updModels.length === 1 ? ' is' : 's are'} up to date.` : 'No HF-tracked model packs found locally.'}
+            </Alert>
+          );
+        }
+        return (
+          <Alert severity={avail.length ? 'warning' : 'error'} onClose={() => setUpdModels(null)} sx={{ mb: 1.5 }}>
+            <Box sx={{ display: 'grid', gap: 0.75 }}>
+              {avail.map((m) => (
+                <Box key={m.dir} sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                    {m.name}
+                  </Typography>
+                  <Typography variant="caption" sx={{ fontFamily: mono }}>
+                    {m.changed_files?.length ? `changed: ${m.changed_files.join(', ')}` : 'new revision available'}
+                  </Typography>
+                  {m.id && (
+                    <Button size="small" variant="contained" color="warning" onClick={() => downloads.show?.(m.id)}>
+                      Review update
+                    </Button>
+                  )}
+                </Box>
+              ))}
+              {failed.map((m) => (
+                <Typography key={m.dir} variant="caption" color="error">
+                  {m.name}: {m.error}
+                </Typography>
+              ))}
+            </Box>
+          </Alert>
+        );
+      })()}
       {notice && (
         <Alert role="status" severity="success" onClose={() => setNotice('')} sx={{ mb: 1, overflowWrap: 'anywhere' }}>
           {notice}

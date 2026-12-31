@@ -242,6 +242,8 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		return http.StatusOK, map[string]any{"groups": groups, "aliases": aliases, "layout": confschema.Get()}, nil
 	case get && path == "/api/paths":
 		return http.StatusOK, a.paths(), nil
+	case r.Method == http.MethodPost && path == "/api/models/check-updates":
+		return http.StatusOK, a.checkModelUpdates(r.Context()), nil
 	case get && path == "/api/models/disk":
 		return http.StatusOK, map[string]any{"models": a.listDiskModels()}, nil
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/api/models/disk/"):
@@ -278,6 +280,9 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		q := r.URL.Query()
 		res, err := a.inspectHFLora(r.Context(), q.Get("repo"), q.Get("rev"), q.Get("subfolder"))
 		return http.StatusOK, res, err
+	case r.Method == http.MethodPost && path == "/api/loras/check-updates":
+		q := r.URL.Query()
+		return http.StatusOK, a.checkLoraUpdates(r.Context(), q.Get("arch"), q.Get("profile"), q.Get("weights"), q.Get("model_id")), nil
 	case r.Method == http.MethodPost && path == "/api/loras/download":
 		var body loraDownloadRequest
 		if err := readJSON(r, &body); err != nil {

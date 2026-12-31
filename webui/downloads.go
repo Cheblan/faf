@@ -922,6 +922,9 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 			m.Format = formatSummary
 		}
 	}
+	if !verifyOnly {
+		_ = writeModelManifest(dir, m)
+	}
 	return nil
 }
 

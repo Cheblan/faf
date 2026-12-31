@@ -1,0 +1,135 @@
+package loras
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func sha256Hex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func fakeSafetensors(payload string) []byte {
+	hdr := `{"lora_A.weight":{"dtype":"BF16","shape":[4,8],"data_offsets":[0,64]}}`
+	buf := make([]byte, 8+len(hdr)+64)
+	n := uint64(len(hdr))
+	for i := 0; i < 8; i++ {
+		buf[i] = byte(n >> (8 * i))
+	}
+	copy(buf[8:], hdr)
+	copy(buf[8+len(hdr):], payload)
+	return buf
+}
+
+func TestDownloadAndCheckUpdates(t *testing.T) {
+	const (
+		repo   = "org/demo-lora"
+		oldSHA = "1111111111111111111111111111111111111111"
+		newSHA = "2222222222222222222222222222222222222222"
+	)
+	cfgBytes := []byte(`{"peft_type":"LORA","base_model_name_or_path":"Qwen/Qwen4-35B-A3B","r":4,"lora_alpha":8,"target_modules":["q_proj"]}`)
+	oldW := fakeSafetensors("old-weights")
+	newW := fakeSafetensors("new-weights")
+	oldWSum := sha256Hex(oldW)
+	newWSum := sha256Hex(newW)
+
+	var mu sync.Mutex
+	curSHA := oldSHA
+	curWSum := oldWSum
+	curW := oldW
+	var statusOverride int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sha, wsum, wb, so := curSHA, curWSum, curW, statusOverride
+		mu.Unlock()
+		if so != 0 {
+			w.WriteHeader(so)
+			return
+		}
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/models/"+repo+"/revision/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sha": sha,
+				"siblings": []map[string]any{
+					{"rfilename": "adapter_config.json", "size": len(cfgBytes)},
+					{"rfilename": "adapter_model.safetensors", "size": len(wb), "lfs": map[string]any{"sha256": wsum}},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/adapter_config.json"):
+			_, _ = w.Write(cfgBytes)
+		case strings.HasSuffix(r.URL.Path, "/adapter_model.safetensors"):
+			_, _ = w.Write(wb)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.SetHFBase(srv.URL)
+	managed := filepath.Join(t.TempDir(), "loras")
+
+	entry, err := c.Download(context.Background(), managed, DownloadRequest{Repo: repo, Revision: oldSHA}, nil)
+	if err != nil {
+		t.Fatalf("download old commit: %v", err)
+	}
+	if entry.CommitSHA != oldSHA || entry.TrackRef != "main" || entry.WeightsSHA256 != oldWSum {
+		t.Fatalf("unexpected local entry metadata: %+v", entry)
+	}
+
+	// Up to date when main matches downloaded weights & commit.
+	res := c.CheckUpdates(context.Background(), []LocalEntry{entry})
+	if len(res.Items) != 1 || res.Items[0].UpdateAvailable || res.Items[0].Error != "" {
+		t.Fatalf("expected up to date, got %+v", res.Items)
+	}
+
+	// Unrelated README commit (new SHA, identical LFS weights hash) must NOT report false update.
+	mu.Lock()
+	curSHA = newSHA
+	mu.Unlock()
+	res = c.CheckUpdates(context.Background(), []LocalEntry{entry})
+	if len(res.Items) != 1 || res.Items[0].UpdateAvailable {
+		t.Fatalf("expected no false update on identical weights hash, got %+v", res.Items)
+	}
+
+	// Updated weights hash must report update available.
+	mu.Lock()
+	curWSum = newWSum
+	curW = newW
+	mu.Unlock()
+	res = c.CheckUpdates(context.Background(), []LocalEntry{entry})
+	if len(res.Items) != 1 || !res.Items[0].UpdateAvailable || len(res.Items[0].ChangedFiles) != 1 {
+		t.Fatalf("expected update available, got %+v", res.Items)
+	}
+
+	// Legacy .faf-lora.json without commit_sha/weights_sha256 still detects update via lazy file hash.
+	legacyMeta, _ := json.Marshal(Meta{Repo: repo, Revision: "main", DownloadedAt: "2026-01-01T00:00:00Z"})
+	if err := os.WriteFile(filepath.Join(entry.Path, MetaFile), legacyMeta, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyEntries := ListLocal(nil, managed, nil)
+	res = c.CheckUpdates(context.Background(), legacyEntries)
+	if len(res.Items) != 1 || !res.Items[0].UpdateAvailable {
+		t.Fatalf("expected legacy entry to detect update, got %+v", res.Items)
+	}
+
+	// HTTP 403 surfaces clean error without panicking.
+	mu.Lock()
+	statusOverride = http.StatusForbidden
+	mu.Unlock()
+	res = c.CheckUpdates(context.Background(), legacyEntries)
+	if len(res.Items) != 1 || res.Items[0].Error == "" {
+		t.Fatalf("expected clean error on 403, got %+v", res.Items)
+	}
+}

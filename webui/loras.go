@@ -376,6 +376,18 @@ func (a *app) listLocalLoras(arch, profileName, weightsPath, modelID string) map
 	}
 }
 
+func (a *app) checkLoraUpdates(ctx context.Context, arch, profileName, weightsPath, modelID string) loras.UpdateCheckResponse {
+	managedRoot := a.loras.managedRoot(a)
+	var scanDirs []string
+	if p := a.paths(); p != nil {
+		if raw, ok := p["lora"].([]string); ok {
+			scanDirs = raw
+		}
+	}
+	entries := loras.ListLocal(scanDirs, managedRoot, nil)
+	return a.loras.getClient().CheckUpdates(ctx, entries)
+}
+
 func (a *app) deleteLocalLora(dirName string) error {
 	if dirName == "" || dirName == "." || dirName == ".." || strings.HasPrefix(dirName, ".") || strings.ContainsAny(dirName, `/\`) {
 		return fail(http.StatusBadRequest, "invalid LoRA directory name %q", dirName)

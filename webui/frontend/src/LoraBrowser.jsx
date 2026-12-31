@@ -5,6 +5,7 @@ import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import ErrorOutlineRounded from '@mui/icons-material/ErrorOutlineRounded';
 import ExpandMoreRounded from '@mui/icons-material/ExpandMoreRounded';
 import OpenInNewRounded from '@mui/icons-material/OpenInNewRounded';
+import RefreshRounded from '@mui/icons-material/RefreshRounded';
 import SearchRounded from '@mui/icons-material/SearchRounded';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
@@ -208,6 +209,10 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   const [dlBusy, setDlBusy] = useState(false);
   const dlBusyRef = useRef(false);
   const [delBusy, setDelBusy] = useState('');
+  const [updBusy, setUpdBusy] = useState(false);
+  const [updMap, setUpdMap] = useState({});
+  const [updErr, setUpdErr] = useState('');
+  const [updSummary, setUpdSummary] = useState('');
   const defaultsApplied = useRef('');
   const userEditedSearchRef = useRef(false);
   const userSearchedRef = useRef(false);
@@ -267,6 +272,14 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       }
       if (prevState.current === 'downloading' && data.job?.state && data.job.state !== 'downloading') {
         applyCompletedJob(data.job);
+        if (data.job.state === 'complete' && data.job.path) {
+          setUpdMap((prev) => {
+            if (!prev[data.job.path]) return prev;
+            const next = { ...prev };
+            delete next[data.job.path];
+            return next;
+          });
+        }
       } else if (data.job?.state === 'complete' && data.job.path) {
         // Also notify parent if a download finished while the dialog was closed.
         onPathsChanged?.(data.job);
@@ -401,6 +414,41 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       setDirectErr(err.message || 'Inspect failed.');
     } finally {
       if (reqId === directReqId.current) setDirectBusy(false);
+    }
+  }
+
+  async function checkUpdates() {
+    if (updBusy) return;
+    setUpdBusy(true);
+    setUpdErr('');
+    setUpdSummary('');
+    try {
+      const res = await api(`/api/loras/check-updates${buildContextQs()}`, { method: 'POST', body: {} });
+      const items = res.items || [];
+      const next = {};
+      let avail = 0;
+      let failed = 0;
+      for (const it of items) {
+        next[it.path] = it;
+        if (it.update_available) avail++;
+        if (it.error) failed++;
+      }
+      setUpdMap(next);
+      if (res.rate_limit) updateRateLimit(res.rate_limit);
+      if (items.length === 0) {
+        setUpdSummary('No Hugging Face-tracked LoRAs to check.');
+      } else if (avail > 0) {
+        setUpdSummary(`${avail} update${avail === 1 ? '' : 's'} available${failed ? ` (${failed} failed)` : ''}.`);
+      } else if (failed > 0) {
+        setUpdSummary(`Checked ${items.length}; ${failed} failed.`);
+      } else {
+        setUpdSummary(`All ${items.length} tracked LoRA${items.length === 1 ? ' is' : 's are'} up to date.`);
+      }
+    } catch (err) {
+      if (err.status === 429) loadLocal();
+      setUpdErr(err.message || 'Update check failed.');
+    } finally {
+      setUpdBusy(false);
     }
   }
 
@@ -559,10 +607,32 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
           {tab === 0 && (
             <Box sx={{ display: 'grid', gap: 1.25 }}>
               {local?.managed_root && (
-                <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
-                  Downloads folder: {local.managed_root}
-                  {local.hf_token_set ? ' · HF_TOKEN configured' : ''}
-                </Typography>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                  <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere', flex: 1, minWidth: 180 }}>
+                    Downloads folder: {local.managed_root}
+                    {local.hf_token_set ? ' · HF_TOKEN configured' : ''}
+                  </Typography>
+                  {Boolean(local?.items?.some((it) => it.repo)) && (
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      startIcon={updBusy ? <CircularProgress size={14} /> : <RefreshRounded fontSize="small" />}
+                      disabled={updBusy || downloading || rateLimit?.limited}
+                      onClick={checkUpdates}
+                    >
+                      {updBusy ? 'Checking…' : 'Check updates'}
+                    </Button>
+                  )}
+                </Box>
+              )}
+              {updErr && <Alert severity="error" onClose={() => setUpdErr('')}>{updErr}</Alert>}
+              {updSummary && (
+                <Alert
+                  severity={Object.values(updMap).some((u) => u.update_available) ? 'warning' : 'info'}
+                  onClose={() => setUpdSummary('')}
+                >
+                  {updSummary}
+                </Alert>
               )}
               {local === null && !localErr && (
                 <Box sx={[cardSurface('neutral'), { p: 3, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1.25, borderRadius: '14px' }]}>
@@ -593,6 +663,9 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                   const selected = currentValue === entry.path;
                   const entryArch = inferLoraArch(entry);
                   const archMismatch = Boolean(targetArch && entryArch && entryArch !== targetArch);
+                  const upd = updMap[entry.path];
+                  const shortLocalSha = entry.commit_sha ? entry.commit_sha.slice(0, 7) : '';
+                  const shortRemoteSha = upd?.latest_sha ? upd.latest_sha.slice(0, 7) : '';
                   return (
                     <Box
                       key={entry.path}
@@ -613,6 +686,22 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                         <Typography variant="subtitle2" sx={{ flex: 1, minWidth: 160, fontFamily: mono, overflowWrap: 'anywhere' }}>
                           {entry.name}
                         </Typography>
+                        {upd?.update_available && entry.managed && (
+                          <Tooltip title={entry.in_use?.length ? `Stop engine (${entry.in_use.join(', ')}) before updating` : `Download latest from ${upd.track_ref || 'main'}`}>
+                            <span>
+                              <Button
+                                size="small"
+                                variant="contained"
+                                color="warning"
+                                startIcon={<DownloadRounded fontSize="small" />}
+                                disabled={dlBusy || downloading || entry.in_use?.length > 0}
+                                onClick={() => startDownload(entry.repo, upd.track_ref || 'main', entry.subfolder || '')}
+                              >
+                                Update
+                              </Button>
+                            </span>
+                          </Tooltip>
+                        )}
                         <Button
                           size="small"
                           variant={selected || archMismatch ? 'outlined' : 'contained'}
@@ -653,7 +742,28 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                       {entry.alpha > 0 && <Chip size="small" variant="outlined" label={`alpha=${entry.alpha}`} />}
                       <Chip size="small" variant="outlined" label={formatBytes(entry.size_bytes)} />
                       <Chip size="small" variant="outlined" label={entry.managed ? 'managed' : 'external'} />
+                      {shortLocalSha && <Chip size="small" variant="outlined" label={`sha ${shortLocalSha}`} sx={{ fontFamily: mono }} />}
+                      {upd?.update_available && (
+                        <Chip
+                          size="small"
+                          color="warning"
+                          label={`Update available${shortRemoteSha && shortRemoteSha !== shortLocalSha ? ` (${shortRemoteSha})` : ''}`}
+                        />
+                      )}
+                      {upd && !upd.update_available && !upd.error && (
+                        <Chip size="small" color="success" variant="outlined" label="Up to date" />
+                      )}
+                      {upd?.error && (
+                        <Tooltip title={upd.error}>
+                          <Chip size="small" color="error" variant="outlined" label="Check failed" />
+                        </Tooltip>
+                      )}
                     </Box>
+                    {upd?.update_available && upd.changed_files?.length > 0 && (
+                      <Typography variant="caption" color="warning.main" sx={{ fontFamily: mono }}>
+                        Changed: {upd.changed_files.join(', ')}
+                      </Typography>
+                    )}
                     <Typography variant="caption" color="text.secondary" sx={{ fontFamily: mono, overflowWrap: 'anywhere' }}>
                       {entry.path}
                     </Typography>
