@@ -1331,11 +1331,10 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     const size_t off = static_cast<size_t>(run.first) * elem_bytes_;
     auto *qkv = dsa_qkv_.get() + off * (q_dim + 2 * kv_dim);
     // A single-row segment already has contiguous Q, even inside a packed batch.
-    // The Fast KV8 prefill kernel takes the row stride of the merged projection.
+    // The BF16 prefill kernel takes the row stride of the merged projection.
     // The attention read precedes reuse of dsa_qkv_ on the same stream.
     const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
-    // Keep strided_q KV8-only: kv8_commit already accepts new_ts, whereas split_dsa_qkv_and_cache assumes contiguous K|V.
-    const bool strided_q = use_kv8 && T > 32 && act == Act::BF16 && dm.n_heads == 16 && dm.head_dim == 256;
+    const bool strided_q = T > 32 && act == Act::BF16 && dm.n_heads == 16 && dm.head_dim == 256;
     const bool direct_q = T == 1 || strided_q;
     auto *q = direct_q ? qkv : dsa_q_.get() + off * q_dim;
     auto *ao = dsa_ao_.get() + off * q_dim;
@@ -1360,12 +1359,8 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
         uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
-        if (direct_q)
-            split_dsa_qkv_and_cache(qkv + q_dim * elem_bytes_, nullptr, k_cache, v_cache, T, pos0,
-                                    0, kv_dim, act, stream_, bt, page_stride);
-        else
-            split_dsa_qkv_and_cache(qkv, q, k_cache, v_cache, T, pos0, q_dim, kv_dim, act, stream_,
-                                    bt, page_stride);
+        split_dsa_qkv_and_cache(qkv, direct_q ? nullptr : q, k_cache, v_cache, T, pos0, q_dim, kv_dim, act, stream_,
+                                bt, page_stride);
     }
 
     {
@@ -1450,10 +1445,12 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     } else {
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
         uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
-        if (!dsa_tiled_ || !dsa_mqa_attention_tiled(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
-                                                    dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride)) {
+        if (!dsa_tiled_ || strided_q ||
+            !dsa_mqa_attention_tiled(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
+                                     attn_scale, act, stream_, sws, bt, page_stride)) {
             dsa_mqa_attention(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
-                              dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride, attn_precision_);
+                              dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride, attn_precision_,
+                              strided_q ? q_dim + 2 * kv_dim : 0);
         }
     }
 }

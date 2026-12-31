@@ -1292,6 +1292,45 @@ void test_moe_mxfp4_col_major(hipStream_t stream) {
     std::printf("[PASS] moe_mxfp4_col_major (repack + M=1/2/4/8/16/32 scalar FP32 0-ULP + M=33/64 grouped 0-ULP, K=768 & K=70 tail)\n");
 }
 
+// K and V copied straight out of the merged projection (q_out = nullptr) land where the split with Q puts them.
+void test_dsa_kv_in_place(hipStream_t stream) {
+    constexpr int64_t kD = 256, kQ = 16 * kD, kPos = 254, kRows = 4 * 256;
+    std::mt19937 rng(2901);
+    std::vector<int32_t> table{2, 0, 3, 1};
+    auto d_table = DeviceBuffer<int32_t>::from_host(table, "kv_table");
+    auto check = [&](auto zero, Act act) {
+        using T = decltype(zero);
+        for (const int64_t rows : {1, 3, 4, 37}) {
+            for (const bool paged : {false, true}) {
+                for (const int64_t q_dim : {kQ, int64_t(0)}) {
+                    const int64_t row_w = q_dim + 2 * kD;
+                    std::vector<T> qkv(static_cast<size_t>(rows * row_w));
+                    for (auto &v : qkv) v = static_cast<T>(rng() & 0xffffu);
+                    std::vector<T> want_k(static_cast<size_t>(kRows * kD), T(7)), want_v = want_k;
+                    auto d_k = DeviceBuffer<T>::from_host(want_k, "kv_k");
+                    auto d_v = DeviceBuffer<T>::from_host(want_v, "kv_v");
+                    for (int64_t t = 0; t < rows; ++t) {
+                        const int64_t p = kPos + t;
+                        const int64_t dst = (paged ? table[static_cast<size_t>(p >> 8)] * 256 + (p & 255) : p) * kD;
+                        std::copy_n(qkv.begin() + t * row_w + q_dim, kD, want_k.begin() + dst);
+                        std::copy_n(qkv.begin() + t * row_w + q_dim + kD, kD, want_v.begin() + dst);
+                    }
+                    auto d_qkv = DeviceBuffer<T>::from_host(qkv, "kv_qkv");
+                    split_dsa_qkv_and_cache(d_qkv.get(), nullptr, d_k.get(), d_v.get(), rows, kPos, q_dim, kD, act,
+                                            stream, paged ? d_table.get() : nullptr,
+                                            paged ? 256 * kD * static_cast<int64_t>(sizeof(T)) : 0);
+                    FAF_HIP_CHECK(hipStreamSynchronize(stream), "kv in place");
+                    FAF_CHECK(d_k.to_host() == want_k && d_v.to_host() == want_v, "K/V copy differs: rows=", rows,
+                              " paged=", paged, " q_dim=", q_dim, " act=", act_name(act));
+                }
+            }
+        }
+    };
+    check(uint16_t{}, Act::BF16);
+    check(float{}, Act::F32);
+    std::printf("[PASS] split_dsa_qkv_and_cache without a Q copy: K/V bytes exact (BF16/F32, flat/paged)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1307,6 +1346,7 @@ int main() {
         test_mistral5_ops(stream);
         test_dsa_parallel_and_splitk(stream);
         test_dsa_tiled_bit_identity(stream);
+        test_dsa_kv_in_place(stream);
         test_gdp(stream);
         bench_mistral5(stream);
 

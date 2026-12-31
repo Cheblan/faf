@@ -283,6 +283,23 @@ void split_dsa_qkv_and_cache_kernel(const T *__restrict__ qkv, T *__restrict__ q
     }
 }
 
+// K and V alone, 16 bytes per thread: a workgroup takes four rows, one wave each for a row's K and V (longer rows loop).
+// Sizes are in 16-byte units.
+__launch_bounds__(256) __global__
+void cache_dsa_kv_kernel(const uint4 *__restrict__ qkv, uint4 *__restrict__ k_cache, uint4 *__restrict__ v_cache,
+                         int64_t T_len, int64_t pos0, int64_t q_dim, int64_t kv_dim,
+                         const int32_t *__restrict__ block_table, int64_t page_stride) {
+    const int64_t t = static_cast<int64_t>(blockIdx.x) * 4 + (threadIdx.x >> 6);
+    if (t >= T_len) return;
+    const bool is_v = threadIdx.x & 32;
+    const int64_t p = pos0 + t;
+    const int64_t dst_row = block_table ? (static_cast<int64_t>(block_table[p >> 8]) * page_stride + (p & 255) * kv_dim)
+                                        : (p * kv_dim);
+    const uint4 *src = qkv + t * (q_dim + 2 * kv_dim) + q_dim + (is_v ? kv_dim : 0);
+    uint4 *dst = (is_v ? v_cache : k_cache) + dst_row;
+    for (int64_t c = threadIdx.x & 31; c < kv_dim; c += 32) dst[c] = src[c];
+}
+
 template <bool kKv8, bool kStaged, bool kPlo>
 __launch_bounds__(256) __global__
 void dsa_mqa_prefill_wmma_v2_kernel(const uint16_t *__restrict__ q, Kv8View kv,
@@ -364,6 +381,17 @@ void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *
     if (block_table != nullptr) {
         FAF_CHECK(page_stride_bytes > 0 && (page_stride_bytes % elem_bytes) == 0,
                     "split_dsa_qkv_and_cache: invalid page_stride_bytes=", page_stride_bytes);
+    }
+    if (q_out == nullptr) {
+        FAF_CHECK((q_dim * elem_bytes) % 16 == 0 && (kv_dim * elem_bytes) % 16 == 0 && page_stride_bytes % 16 == 0,
+                    "split_dsa_qkv_and_cache: q_dim=", q_dim, ", kv_dim=", kv_dim, " and page_stride_bytes=",
+                    page_stride_bytes, " must be multiples of 16 bytes");
+        hipLaunchKernelGGL(cache_dsa_kv_kernel, dim3(static_cast<unsigned>((T + 3) / 4)), dim3(256), 0, stream,
+                           static_cast<const uint4 *>(qkv), static_cast<uint4 *>(k_cache),
+                           static_cast<uint4 *>(v_cache), T, pos0, q_dim * elem_bytes / 16, kv_dim * elem_bytes / 16,
+                           block_table, page_stride_bytes / 16);
+        FAF_HIP_CHECK(hipGetLastError(), "split_dsa_qkv_and_cache launch");
+        return;
     }
     const int64_t page_stride_elems = block_table ? (page_stride_bytes / elem_bytes) : 0;
     const int64_t total = T * (q_dim + 2 * kv_dim);

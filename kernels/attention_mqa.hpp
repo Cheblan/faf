@@ -37,6 +37,7 @@ void dsa_mqa_attention_kv8(const void *q, const Kv8View &kv, const int32_t *topk
                            AttnPrecision precision = AttnPrecision::Exact, int64_t q_ts = 0);
 
 // Split merged attn_qkv [T, q_dim + 2*kv_dim] -> q_out [T, q_dim], k_cache[pos0..], v_cache[pos0..].
+// q_out = nullptr: Q stays where it is, only K and V are copied (rows of K and V must be multiples of 16 bytes).
 void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,
                              int64_t q_dim, int64_t kv_dim, Act act, hipStream_t stream,
                              const int32_t *block_table = nullptr, int64_t page_stride_bytes = 0);
