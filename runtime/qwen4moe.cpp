@@ -4251,13 +4251,7 @@ void Qwen4MoeSession::ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t ma
 }
 
 kernels::LogitsLora Qwen4MoeSession::lm_head_lora_rows(const void *h, int64_t rows) {
-    const LmHeadLoraDevice &l = m_.lm_head_lora();
-    FAF_CHECK(rows >= 1 && rows <= kMaxLogits, "Qwen4MoeSession::lm_head_lora_rows: ", rows, " rows, expected 1..",
-                kMaxLogits);
-    const size_t need = (size_t)(kMaxLogits * l.rank);
-    if (lora_z_.size() < need) lora_z_ = DeviceBuffer<float>(need, "lm_head LoRA z");
-    kernels::linear_bf16w(h, l.a_bf16.get(), lora_z_.get(), rows, l.rank, m_.dims().d, m_.act(), Act::F32, stream_);
-    return {l.b_bf16.get(), l.b_t_bf16.get(), l.vocab, lora_z_.get(), l.rank, l.scale};
+    return m_.lm_head_lora().project(h, rows, kMaxLogits, m_.dims().d, m_.act(), lora_z_, stream_);
 }
 
 std::vector<uint16_t> Qwen4MoeSession::capture_calibration_hidden_states(const std::vector<int32_t> &prompt_ids,
