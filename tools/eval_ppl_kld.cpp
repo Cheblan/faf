@@ -177,8 +177,8 @@ int main(int argc, char **argv) {
         Qwen4ExpSession session_q8(model_q8, num_eval_tokens + 128, num_eval_tokens + 128,
                                    PrefillMath::WmmaBf16, false, KvFormat::Q8, 1);
         PrecisionOptions prec;
-        prec.gdn = kernels::DrPrecision::HalfU;
-        prec.attention = kernels::AttnPrecision::Fast;
+        prec.gdn = kernels::DrPrecision::Exact;
+        prec.attention = kernels::AttnPrecision::Exact;
         session_q8.set_precision(prec);
 
         FILE *fp_out = fopen(q8_tmp_bin.c_str(), "wb");
@@ -233,8 +233,8 @@ int main(int argc, char **argv) {
         Qwen4ExpSession session_q6(model_q6, num_eval_tokens + 128, num_eval_tokens + 128,
                                    PrefillMath::WmmaBf16, false, KvFormat::Q8, 1);
         PrecisionOptions prec;
-        prec.gdn = kernels::DrPrecision::HalfU;
-        prec.attention = kernels::AttnPrecision::Fast;
+        prec.gdn = kernels::DrPrecision::Exact;
+        prec.attention = kernels::AttnPrecision::Exact;
         session_q6.set_precision(prec);
         if (uncensor) {
             if (uncensor_spec.empty()) {

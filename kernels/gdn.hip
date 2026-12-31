@@ -242,8 +242,7 @@ __device__ inline uint16_t wg_bf16(float f) {  // round to nearest even (finite 
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 __device__ inline float wg_f32(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
-// One = false (gdn-precision exact): f as BF16 hi + lo. One = true (fast): hi only - the lo halves are neither
-// written nor read, and their LDS buffers are not allocated.
+// One = false (exact): f as hi + lo pair. One = true (retired shortcut): hi only.
 template <bool One, bool F16> __device__ inline void wg_split(float f, uint16_t &hi, uint16_t &lo) {
     // F16 (half, half-u): F16 instead of BF16 - One = true one F16 term, One = false an F16 hi + lo pair (11 + 11 bits,
     // half-u's U-path products).

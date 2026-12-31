@@ -138,8 +138,7 @@ void report_attention_error(const uint32_t e[3], const char *what);
 // (token, KV head) the Hq/Hk query heads as one 16-row WMMA tile - S = q K^T over 16 keys at a time, online softmax
 // in FP32 as above, P * V with P as two BF16 terms (hi + lo: ~2^-17 of P), FP32 accumulation. q, K, V are BF16 bits
 // (act must be BF16); the combine and output are as above.
-// P * V's precision (config attention-precision): Exact - P as BF16 hi + lo (two
-// products); Fast - P as one BF16 term (one product, as flash attention and transformers' BF16 run do).
+// AttnPrecision is retained for API compatibility and ignored: prefill kernels always use exact BF16x2 (P_hi + P_lo).
 enum class AttnPrecision { Exact, Fast };
 size_t attention_wmma_workspace_bytes(const AttentionShape &s);
 void attention_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache, int64_t capacity,
