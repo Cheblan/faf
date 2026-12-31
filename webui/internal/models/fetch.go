@@ -217,7 +217,7 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 						_ = dir.Remove(stateName)
 						return FetchResult{Format: formatSummary, Info: einfo}, nil
 					}
-					if hashed > 0 && readErr == nil {
+					if hashed > 0 {
 						progressMu.Lock()
 						if cfg.OnBytes != nil {
 							cfg.OnBytes(-hashed)
