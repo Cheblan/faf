@@ -1252,7 +1252,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                                       slot_capacity, total_capacity, qwen_kv_name, mem_spares_off, mem_ram_tier_off);
     };
     Engine engine(backend, tok, eng_opts);
-    HttpServer server(engine, tok, cfg);
+    HttpServer server(&engine, &tok, cfg);
     const int port = server.bind();
     server_ptr = &server;
     g_server = &server;
@@ -1736,7 +1736,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
                                       total_capacity, m5_kv_name, mem_spares_off, mem_ram_tier_off);
     };
     Engine engine(backend, tok, eng_opts);
-    HttpServer server(engine, tok, cfg);
+    HttpServer server(&engine, &tok, cfg);
     const int port = server.bind();
     server_ptr = &server;
     g_server = &server;

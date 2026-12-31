@@ -9,6 +9,8 @@
 #include "serve/unicode.hpp"
 #include "serve/responses_api.hpp"
 #include "serve/suffix_draft.hpp"
+#include "serve/image_resize.hpp"
+#include "serve/vision_request.hpp"
 
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
 #define CPPHTTPLIB_THREAD_POOL_COUNT 64
@@ -20,16 +22,20 @@
 #define CPPHTTPLIB_WEBSOCKET_SERVER_READ_TIMEOUT_SECOND 3600
 #endif
 #include <httplib.h>  // third_party/cpp-httplib (vendored, SYSTEM include)
+#include <stb_image.h>  // third_party/stb (impl in third_party/stb_impl, linked via faf_serve)
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <fstream>
+#include <stdexcept>
 #include <sstream>
 
 namespace faf {
@@ -60,6 +66,19 @@ std::vector<int32_t> collect_suffix_lookup_tokens(const json::Value &messages, c
 }
 
 using api_json::random_id;
+
+// Decode a reference image (jpg/png/... bytes) to the [height, width, 3] channels-last fp32 [-1,1]
+// tensor the LTX-2.5 VAE encoder consumes: Lanczos-resized to the output resolution, then normalized.
+static std::vector<float> video_image_f32(const std::vector<uint8_t> &bytes, int dw, int dh) {
+    int sw = 0, sh = 0, comp = 0;
+    uint8_t *rgb = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &sw, &sh, &comp, 3);
+    if (rgb == nullptr) throw std::runtime_error("image decode failed (unsupported or corrupt image)");
+    std::vector<uint8_t> resized = faf::image::resize_lanczos(rgb, sw, sh, dw, dh);
+    stbi_image_free(rgb);
+    std::vector<float> out((size_t)dw * (size_t)dh * 3);
+    for (size_t i = 0; i < out.size(); ++i) out[i] = (float)resized[i] / 127.5f - 1.0f;
+    return out;
+}
 
 std::string fingerprint_of(const std::string &sf) {
     uint64_t h = 14695981039346656037ull;
@@ -328,7 +347,7 @@ struct HttpServer::ResponsesPrep {
     std::shared_ptr<json::Value> tools = std::make_shared<json::Value>();
 };
 
-HttpServer::HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg)
+HttpServer::HttpServer(Engine *engine, const Tokenizer *tok, ServerConfig cfg)
     : engine_(engine), tok_(tok), cfg_(std::move(cfg)), started_(unix_now()), svr_(std::make_unique<httplib::Server>()) {
     FAF_CHECK(cfg_.port >= 0 && cfg_.port <= 65535, "HttpServer: port ", cfg_.port);
     FAF_CHECK(cfg_.keepalive_s > 0, "HttpServer: keepalive_s ", cfg_.keepalive_s);
@@ -404,6 +423,7 @@ HttpServer::HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg)
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
+    if (cfg_.video) video_jobs_ = std::make_unique<VideoJobStore>(cfg_.video);
     routes();
 }
 
@@ -450,7 +470,7 @@ std::vector<int32_t> HttpServer::responses_vision(GenerationRequest &gen, Respon
         collect(ResponsesInputItem::Kind::Message);
     }
     if (prev_images.empty() && new_images.empty())
-        return build_responses_prompt(rr, response_store_, tok_, is_continuation, prefix_len);
+        return build_responses_prompt(rr, response_store_, *tok_, is_continuation, prefix_len);
     if (cfg_.vision == nullptr)
         throw ApiError(400, "image parts need the server's vision tower (config vision)", "input");
     // What the store keeps for the next turn: every image's bytes, the stored ones first (stream order),
@@ -486,14 +506,14 @@ std::vector<int32_t> HttpServer::responses_vision(GenerationRequest &gen, Respon
     std::vector<int64_t> new_counts(counts.end() - n_new, counts.end());  // cold: prev is empty, so all of them
     std::vector<std::pair<int64_t, int64_t>> new_hw(hw_toks.end() - n_new, hw_toks.end());
     std::vector<int32_t> prompt = build_responses_prompt(
-        rr, response_store_, tok_, is_continuation, prefix_len, cfg_.vision->image_token_id, new_counts,
+        rr, response_store_, *tok_, is_continuation, prefix_len, cfg_.vision->image_token_id, new_counts,
         cfg_.vision->image_break_token_id, cfg_.vision->image_end_token_id, new_hw);
     int64_t decoded = 0;
     for (const vision::ServedImage &im : served) decoded += !im.prefill.pixel_values.empty();
     vision::VisionPromptPlan plan;
     try {
         plan = vision::plan_vision_prompt(prompt, served, cfg_.vision->cfg, cfg_.vision->image_token_id,
-                                          engine_.backend().max_positions(), cfg_.vision->image_break_token_id,
+                                          engine_->backend().max_positions(), cfg_.vision->image_break_token_id,
                                           cfg_.vision->image_end_token_id);
     } catch (const std::exception &e) {
         throw ApiError(400, e.what(), "input");
@@ -513,7 +533,7 @@ void HttpServer::attach_vision_plan(GenerationRequest &gen, std::vector<vision::
     gen.prefill_images.clear();
     for (vision::ServedImage &im : served)
         gen.prefill_images.push_back(PrefillImage{std::move(im.prefill), im.row_start, im.rows});
-    const int64_t max_block = engine_.backend().max_chunk();
+    const int64_t max_block = engine_->backend().max_chunk();
     for (const PrefillImage &im : gen.prefill_images)
         if (im.rows > max_block)
             throw ApiError(400,
@@ -531,7 +551,7 @@ void HttpServer::prepare_responses(const json::Value &body, const char *method, 
     rr = parse_responses_request(body, cfg_.defaults, cfg_.vision != nullptr, cfg_.chat_template);
     if (!cfg_.thinking_default && !rr.template_options.enable_thinking.has_value())
         rr.template_options.enable_thinking = false;
-    gen.logit_bias = checked_logit_bias(rr.logit_bias, tok_.size());
+    gen.logit_bias = checked_logit_bias(rr.logit_bias, tok_->size());
     gen.prompt = responses_vision(gen, rr, p.is_continuation, p.prefix_len, p.session_images);
     p.prompt_ids = gen.prompt;
     const bool has_tools = rr.tools.is_array() && !rr.tools.as_array("tools").empty();
@@ -553,7 +573,7 @@ void HttpServer::prepare_responses(const json::Value &body, const char *method, 
                     throw ApiError(400, "named tool '" + rr.tool_choice_name + "' was not found in 'tools'",
                                    "tool_choice");
             }
-            gen.force_tool_prefix = encode_force_tool_prefix(tok_, rr.tool_choice_name);
+            gen.force_tool_prefix = encode_force_tool_prefix(*tok_, rr.tool_choice_name);
         }
         if (rr.text_format != ResponsesRequest::TextFormat::Text)
             gen.grammar = compile_format_grammar(grammars_, rr.text_format == ResponsesRequest::TextFormat::JsonObject,
@@ -565,17 +585,17 @@ void HttpServer::prepare_responses(const json::Value &body, const char *method, 
     gen.id = id;
     gen.parallel_tool_calls = rr.parallel_tool_calls;
     if (!rr.generate) {
-        if ((int64_t)gen.prompt.size() > engine_.capacity()) {
+        if ((int64_t)gen.prompt.size() > engine_->capacity()) {
             throw ApiError(400, "prompt length (" + std::to_string(gen.prompt.size()) +
                                     " tokens) exceeds model context capacity (" +
-                                    std::to_string(engine_.capacity()) + ")",
+                                    std::to_string(engine_->capacity()) + ")",
                            "input");
         }
         gen.prefill_only = true;
         gen.max_tokens = 0;
     } else {
         bool clamped = false;
-        gen.max_tokens = clamp_max_tokens(rr.max_output_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
+        gen.max_tokens = clamp_max_tokens(rr.max_output_tokens, (int64_t)gen.prompt.size(), engine_->capacity(), clamped);
     }
 
     const bool thinking = !(rr.template_options.enable_thinking.has_value() && !*rr.template_options.enable_thinking);
@@ -648,7 +668,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
     bool &thinking_skipped = p.thinking_skipped, &thinking_defaulted_off = p.thinking_defaulted_off, &clamped = p.clamped;
     std::string &format_row = p.format_row, &vision_note = p.vision_note;
     cr = parse_chat_request(body, cfg_.defaults, /*vision_enabled=*/cfg_.vision != nullptr, cfg_.chat_template);
-    gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_.size());
+    gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_->size());
     // The server's thinking default (config `thinking`) for a request that doesn't say either way.
     if (!cfg_.thinking_default && !cr.template_options.enable_thinking.has_value() && !thinking_requested(cr)) {
         cr.template_options.enable_thinking = false;
@@ -676,8 +696,8 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
     } catch (const Error &e) {
         throw ApiError(400, e.what(), "messages");
     }
-    gen.prompt = tok_.encode(prompt, plain_spans);
-    gen.suffix_lookup_tokens = collect_suffix_lookup_tokens(cr.messages, tok_);
+    gen.prompt = tok_->encode(prompt, plain_spans);
+    gen.suffix_lookup_tokens = collect_suffix_lookup_tokens(cr.messages, *tok_);
     // A user message last (not a tool result): the disk cache keeps this turn as a checkpoint.
     if (cr.messages.is_array() && !cr.messages.as_array("messages").empty()) {
         const json::Value &last = cr.messages.as_array("messages").back();
@@ -689,7 +709,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
         gen.one_shot = cr.messages.as_array("messages").size() == 1 &&
                        (cr.tools.is_null() || (cr.tools.is_array() && cr.tools.as_array("tools").empty()));
     }
-    gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
+    gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_->capacity(), clamped);
     // No room to think (max_tokens <= the answer room, no budget asked): render without the think block.
     if (thinking_left_out(cr, gen.max_tokens)) {
         cr.template_options.enable_thinking = false;
@@ -700,8 +720,8 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
         } catch (const Error &e) {
             throw ApiError(400, e.what(), "messages");
         }
-        gen.prompt = tok_.encode(prompt, plain_spans);
-        gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
+        gen.prompt = tok_->encode(prompt, plain_spans);
+        gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_->capacity(), clamped);
     }
     if (vision) {
         // The image pipeline: decode + resize + pack on this thread for every image the server hasn't
@@ -744,7 +764,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
             }
             vision::VisionPromptPlan plan =
                 vision::plan_vision_prompt(gen.prompt, images, cfg_.vision->cfg, cfg_.vision->image_token_id,
-                                           engine_.backend().max_positions(), cfg_.vision->image_break_token_id,
+                                           engine_->backend().max_positions(), cfg_.vision->image_break_token_id,
                                            cfg_.vision->image_end_token_id);
             attach_vision_plan(gen, images, plan, "messages");
             if (pre_tokens != (int64_t)gen.prompt.size())
@@ -756,7 +776,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
                               std::to_string((long long)pre_tokens) + " -> " +
                               std::to_string((long long)gen.prompt.size()) + " tokens, rope positions to " +
                               std::to_string((long long)plan.rope_positions_reached) + ")";
-            gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(),
+            gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_->capacity(),
                                               clamped);
         } catch (const Error &e) {
             throw ApiError(400, e.what(), "messages");
@@ -800,7 +820,7 @@ void HttpServer::fill_chat_generation(const httplib::Request &req, int64_t id, C
     gen.top_logprobs = cr.top_logprobs;
     gen.parallel_tool_calls = cr.parallel_tool_calls;
     if (cr.tool_choice_required)
-        gen.force_tool_prefix = encode_force_tool_prefix(tok_, cr.tool_choice_name);
+        gen.force_tool_prefix = encode_force_tool_prefix(*tok_, cr.tool_choice_name);
     gen.sampling = cr.sampling;
     p.tools = std::make_shared<json::Value>(cr.tools);  // outlives the request inside the engine
     gen.parser.thinking = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
@@ -820,8 +840,30 @@ void HttpServer::fill_chat_generation(const httplib::Request &req, int64_t id, C
     }
 }
 
+// Standard base64 (RFC 4648, padded) for the images/generations b64_json field.
+static std::string base64_encode(const uint8_t *data, size_t n) {
+    static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((n + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= n) {
+        const uint32_t v = (uint32_t)data[i] << 16 | (uint32_t)data[i + 1] << 8 | (uint32_t)data[i + 2];
+        out += tbl[(v >> 18) & 63], out += tbl[(v >> 12) & 63], out += tbl[(v >> 6) & 63], out += tbl[v & 63];
+        i += 3;
+    }
+    const size_t rem = n - i;
+    if (rem == 1) {
+        const uint32_t v = (uint32_t)data[i] << 16;
+        out += tbl[(v >> 18) & 63], out += tbl[(v >> 12) & 63], out += "==";
+    } else if (rem == 2) {
+        const uint32_t v = (uint32_t)data[i] << 16 | (uint32_t)data[i + 1] << 8;
+        out += tbl[(v >> 18) & 63], out += tbl[(v >> 12) & 63], out += tbl[(v >> 6) & 63], out += '=';
+    }
+    return out;
+}
+
 void HttpServer::routes() {
-    svr_->Post("/v1/chat/completions", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/chat/completions", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         ChatPrep p;
         try {
@@ -847,14 +889,14 @@ void HttpServer::routes() {
         const std::string reply_model = req_uncensor ? cfg_.uncensor_model_id : cfg_.model_id;
         const ResponseMeta meta{random_id("chatcmpl-"), reply_model, unix_now(),
                                 thinking_skipped ? "skipped" : thinking_on ? "on" : "off",
-                                fingerprint_of(engine_.backend().state_fingerprint())};
+                                fingerprint_of(engine_->backend().state_fingerprint())};
         try {
             for (int ci = 0; ci < cr.n; ++ci) {
                 GenerationRequest g = gen;
                 g.sampling.seed = cr.seeded ? (cr.sampling.seed + (uint64_t)ci) : std::random_device{}();
                 g.parser.id_seed = std::random_device{}();
                 set_job_fields(g, (size_t)ci, (size_t)cr.n);
-                engine_.submit(std::move(g), sinks[(size_t)ci]);
+                engine_->submit(std::move(g), sinks[(size_t)ci]);
             }
         } catch (const std::exception &e) {
             for (auto &s : sinks) s->cancel();
@@ -886,7 +928,7 @@ void HttpServer::routes() {
                     agg.decode_ms += done.decode_ms;
                 }
             }
-            res.set_content(completion_body_multi(meta, choices, agg, clamped, cr.logprobs, &tok_), "application/json");
+            res.set_content(completion_body_multi(meta, choices, agg, clamped, cr.logprobs, tok_), "application/json");
             return;
         }
 
@@ -950,7 +992,7 @@ void HttpServer::routes() {
                             else if (e.kind == OutputEvent::Kind::Content) {
                                 d.set("content", json::Value::string(e.text));
                                 if (has_lp && !e.logprobs.empty()) {
-                                    lp_json = chat_logprobs_json(e.logprobs, tok_);
+                                    lp_json = chat_logprobs_json(e.logprobs, *tok_);
                                     attach_lp = true;
                                 }
                             } else {
@@ -1013,7 +1055,7 @@ void HttpServer::routes() {
     // (serve/anthropic_api.hpp) and prepared as the chat route's, the engine's events translated back - one message,
     // or the event stream: headers and message_start right away, a ping on every keep-alive tick and prefill step,
     // message_delta + message_stop at the end (an error event when the engine fails).
-    svr_->Post("/v1/messages", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/messages", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         ChatPrep p;
         try {
@@ -1034,7 +1076,7 @@ void HttpServer::routes() {
         const auto prompt_tokens = (int64_t)p.gen.prompt.size();
         auto sink = std::make_shared<QueueSink>();
         try {
-            engine_.submit(std::move(p.gen), sink);
+            engine_->submit(std::move(p.gen), sink);
         } catch (const std::exception &e) {  // the engine stopping or its GPU failed: nothing runs until a restart
             sink->cancel();
             log_error(id, req, 500, e.what());
@@ -1096,7 +1138,7 @@ void HttpServer::routes() {
 
     // The prompt's size for an Anthropic body: /v1/messages' preparation, nothing sent to the engine. A prompt past
     // the context is still counted (the count is what was asked; /v1/messages refuses it).
-    svr_->Post("/v1/messages/count_tokens", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/messages/count_tokens", [this](const httplib::Request &req, httplib::Response &res) {
         ChatPrep p;
         try {
             json::Value body;
@@ -1121,7 +1163,7 @@ void HttpServer::routes() {
     });
 
     // OpenAI Responses API: stateful / incremental responses route
-    svr_->Post("/v1/responses", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/responses", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         const std::string resp_id = "resp_" + random_id("");
         const int64_t created_at = unix_now();
@@ -1185,7 +1227,7 @@ void HttpServer::routes() {
 
         auto sink = std::make_shared<QueueSink>();
         try {
-            engine_.submit(std::move(gen), sink);
+            engine_->submit(std::move(gen), sink);
         } catch (const Error &e) {
             log_error(id, req, 503, e.what());
             return send_error(res, 503, e.what(), "server_error");
@@ -1294,7 +1336,7 @@ void HttpServer::routes() {
         });
     });
 
-    svr_->Get(R"(/v1/responses/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Get(R"(/v1/responses/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         const std::string rid = req.matches[1];
         auto sr = response_store_.get(rid);
         if (!sr || sr->response_json.empty()) {
@@ -1304,7 +1346,7 @@ void HttpServer::routes() {
         res.set_content(sr->response_json, "application/json");
     });
 
-    svr_->Delete(R"(/v1/responses/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Delete(R"(/v1/responses/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         const std::string rid = req.matches[1];
         if (!response_store_.erase(rid)) {
             return send_error(res, 404, "Response '" + rid + "' not found", "invalid_request_error", "response_id",
@@ -1471,7 +1513,7 @@ void HttpServer::routes() {
             }
 
             try {
-                engine_.submit(std::move(gen), sink);
+                engine_->submit(std::move(gen), sink);
             } catch (const Error &e) {
                 {
                     std::lock_guard<std::mutex> lk(state->mu);
@@ -1548,7 +1590,7 @@ void HttpServer::routes() {
         state->stop_worker();
     });
 
-    svr_->Post("/tokenize", [this](const httplib::Request &req, httplib::Response &res) {
+    if (tok_) svr_->Post("/tokenize", [this](const httplib::Request &req, httplib::Response &res) {
         try {
             json::Value body = json::Value::parse(req.body);
             if (!body.is_object()) throw ApiError(400, "request body must be a JSON object");
@@ -1565,8 +1607,8 @@ void HttpServer::routes() {
             }
             const std::string &s = c->as_string("content");
             std::vector<int32_t> ids;
-            if (parse_special) ids = tok_.encode(s);
-            else ids = tok_.encode(s, {{0, s.size()}});
+            if (parse_special) ids = tok_->encode(s);
+            else ids = tok_->encode(s, {{0, s.size()}});
             json::Value arr = json::Value::array();
             for (int32_t tid : ids) arr.push(json::Value::integer(tid));
             json::Value out = json::Value::object();
@@ -1585,7 +1627,7 @@ void HttpServer::routes() {
         }
     });
 
-    svr_->Post("/detokenize", [this](const httplib::Request &req, httplib::Response &res) {
+    if (tok_) svr_->Post("/detokenize", [this](const httplib::Request &req, httplib::Response &res) {
         try {
             json::Value body = json::Value::parse(req.body);
             if (!body.is_object()) throw ApiError(400, "request body must be a JSON object");
@@ -1596,12 +1638,12 @@ void HttpServer::routes() {
             for (const json::Value &el : t->as_array("tokens")) {
                 if (!el.is_int()) throw ApiError(400, "'tokens' elements must be integers", "tokens");
                 const int64_t id = el.as_int("tokens");
-                if (id < 0 || id >= tok_.size())
+                if (id < 0 || id >= tok_->size())
                     throw ApiError(400, "token id " + std::to_string(id) + " out of range", "tokens");
                 ids.push_back((int32_t)id);
             }
             json::Value out = json::Value::object();
-            out.set("content", json::Value::string(unicode::replace_invalid_utf8(tok_.decode(ids))));
+            out.set("content", json::Value::string(unicode::replace_invalid_utf8(tok_->decode(ids))));
             res.set_content(out.dump(), "application/json");
         } catch (const ApiError &e) {
             log_error(0, req, e.status, e.what());
@@ -1617,7 +1659,7 @@ void HttpServer::routes() {
 
     // Legacy completions: the raw prompt as is - no chat template, no
     // thinking or tool parsing; the same engine, queue, prefix reuse and prompt cache as chat.
-    svr_->Post("/v1/completions", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Post("/v1/completions", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         CompletionRequest cr;
         GenerationRequest base_gen;
@@ -1627,16 +1669,16 @@ void HttpServer::routes() {
         std::vector<std::string> echo_texts;
         try {
             cr = parse_completion_request(parse_json_body(req.body), cfg_.defaults);
-            base_gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_.size());
+            base_gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_->size());
             encoded_prompts.reserve(cr.prompts.size());
             max_tokens_per_prompt.reserve(cr.prompts.size());
             echo_texts.reserve(cr.prompts.size());
             int32_t fim_pre = -1, fim_suf = -1, fim_mid = -1;
             if (!cr.suffix.empty()) {
                 try {
-                    fim_pre = tok_.id_of("<|fim_prefix|>");
-                    fim_suf = tok_.id_of("<|fim_suffix|>");
-                    fim_mid = tok_.id_of("<|fim_middle|>");
+                    fim_pre = tok_->id_of("<|fim_prefix|>");
+                    fim_suf = tok_->id_of("<|fim_suffix|>");
+                    fim_mid = tok_->id_of("<|fim_middle|>");
                 } catch (const Error &) {
                     throw ApiError(400, "'suffix' (fill-in-the-middle) is not supported by this model's tokenizer",
                                    "suffix");
@@ -1646,14 +1688,14 @@ void HttpServer::routes() {
                 std::vector<int32_t> pids;
                 if (cp.is_tokens) {
                     for (int32_t tid : cp.tokens)
-                        if (tid < 0 || tid >= tok_.size())
+                        if (tid < 0 || tid >= tok_->size())
                             throw ApiError(400, "token id " + std::to_string(tid) + " out of range", "prompt");
                     pids = cp.tokens;
-                    echo_texts.push_back(cr.echo ? unicode::replace_invalid_utf8(tok_.decode(pids)) : std::string());
+                    echo_texts.push_back(cr.echo ? unicode::replace_invalid_utf8(tok_->decode(pids)) : std::string());
                 } else if (!cr.suffix.empty()) {
                     try {
-                        std::vector<int32_t> p_toks = tok_.encode(cp.text);
-                        std::vector<int32_t> s_toks = tok_.encode(cr.suffix);
+                        std::vector<int32_t> p_toks = tok_->encode(cp.text);
+                        std::vector<int32_t> s_toks = tok_->encode(cr.suffix);
                         pids.push_back(fim_pre);
                         pids.insert(pids.end(), p_toks.begin(), p_toks.end());
                         pids.push_back(fim_suf);
@@ -1665,7 +1707,7 @@ void HttpServer::routes() {
                     echo_texts.push_back(cr.echo ? cp.text : std::string());
                 } else {
                     try {
-                        pids = tok_.encode(cp.text);
+                        pids = tok_->encode(cp.text);
                     } catch (const Error &e) {
                         throw ApiError(400, e.what(), "prompt");
                     }
@@ -1673,7 +1715,7 @@ void HttpServer::routes() {
                 }
                 bool pc = false;
                 max_tokens_per_prompt.push_back(
-                    clamp_max_tokens(cr.max_tokens, (int64_t)pids.size(), engine_.capacity(), pc));
+                    clamp_max_tokens(cr.max_tokens, (int64_t)pids.size(), engine_->capacity(), pc));
                 clamped = clamped || pc;
                 encoded_prompts.push_back(std::move(pids));
             }
@@ -1720,7 +1762,7 @@ void HttpServer::routes() {
         base_gen.uncensor_cache_tag = req_uncensor;
         const std::string reply_model = req_uncensor ? cfg_.uncensor_model_id : cfg_.model_id;
         const ResponseMeta meta{random_id("cmpl-"), reply_model, unix_now(), "",
-                                fingerprint_of(engine_.backend().state_fingerprint())};
+                                fingerprint_of(engine_->backend().state_fingerprint())};
         try {
             for (size_t pi = 0; pi < encoded_prompts.size(); ++pi) {
                 for (int ci = 0; ci < k_per; ++ci) {
@@ -1732,7 +1774,7 @@ void HttpServer::routes() {
                     g.parser.id_seed = std::random_device{}();
                     set_start_fields(g, req.method.c_str(), req.path, cr.stream, g.max_tokens, cr.sampling.temperature);
                     set_job_fields(g, pi * (size_t)k_per + (size_t)ci, total_jobs);
-                    engine_.submit(std::move(g), sinks[pi * (size_t)k_per + (size_t)ci]);
+                    engine_->submit(std::move(g), sinks[pi * (size_t)k_per + (size_t)ci]);
                 }
             }
         } catch (const std::exception &e) {
@@ -1813,7 +1855,7 @@ void HttpServer::routes() {
                     final_choices.push_back(std::move(cands[(size_t)ci].res));
                 }
             }
-            res.set_content(text_completion_body_multi(meta, final_choices, agg, clamped, cr.logprobs.has_value(), &tok_),
+            res.set_content(text_completion_body_multi(meta, final_choices, agg, clamped, cr.logprobs.has_value(), tok_),
                             "application/json");
             return;
         }
@@ -1863,7 +1905,7 @@ void HttpServer::routes() {
                                 json::Value lp_json;
                                 bool attach_lp = false;
                                 if (has_lp && !e.logprobs.empty()) {
-                                    lp_json = text_logprobs_json(e.logprobs, tok_, text_offset);
+                                    lp_json = text_logprobs_json(e.logprobs, *tok_, text_offset);
                                     attach_lp = true;
                                 }
                                 if (!frame("data: " +
@@ -1915,7 +1957,7 @@ void HttpServer::routes() {
         });
     });
 
-    svr_->Get("/v1/models", [this](const httplib::Request &, httplib::Response &res) {
+    if (engine_) svr_->Get("/v1/models", [this](const httplib::Request &, httplib::Response &res) {
         json::Value data = json::Value::array();
         auto add_model = [&](const std::string &id) {
             json::Value m = json::Value::object();
@@ -1923,7 +1965,7 @@ void HttpServer::routes() {
             m.set("object", json::Value::string("model"));
             m.set("created", json::Value::integer(started_));
             m.set("owned_by", json::Value::string("faf"));
-            m.set("context_length", json::Value::integer(engine_.capacity()));
+            m.set("context_length", json::Value::integer(engine_->capacity()));
             data.push(std::move(m));
         };
         add_model(cfg_.model_id);
@@ -1950,34 +1992,237 @@ void HttpServer::routes() {
         res.set_content(b.dump(), "application/json");
     });
 
-    svr_->Get(R"(/v1/models/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Get(R"(/v1/models/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
         const std::string model_id = req.matches[1];
         json::Value m = json::Value::object();
         m.set("id", json::Value::string(model_id));
         m.set("object", json::Value::string("model"));
         m.set("created", json::Value::integer(started_));
         m.set("owned_by", json::Value::string("faf"));
-        m.set("context_length", json::Value::integer(engine_.capacity()));
+        m.set("context_length", json::Value::integer(engine_->capacity()));
         res.set_content(m.dump(), "application/json");
     });
 
+    // POST /v1/images/generations: txt2img (OpenAI shape + steps/seed/size). 400 when the server has no
+    // generation weights configured (cfg_.gen null) - zero behavior change for text-only servers. The render
+    // runs on the backend's own stream; Phase 1 serializes renders (no LLM interleave yet).
+    svr_->Post("/v1/images/generations", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.gen)
+            return send_error(res, 400, "image generation is not configured on this server", "invalid_request_error");
+        json::Value body;
+        try {
+            body = json::Value::parse(req.body);
+        } catch (const std::exception &e) {
+            return send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+        }
+        ImageGenRequest r;
+        const json::Value *pv = body.find("prompt");
+        if (!pv || !pv->is_string() || pv->as_string("prompt").empty())
+            return send_error(res, 400, "'prompt' is required", "invalid_request_error", "prompt");
+        r.prompt = pv->as_string("prompt");
+        if (const json::Value *v = body.find("steps"))
+            r.steps = (int)v->as_int("steps");
+        if (const json::Value *v = body.find("seed"))
+            r.seed = (uint64_t)v->as_int("seed");
+        if (const json::Value *v = body.find("size"); v && v->is_string()) {
+            const std::string s = v->as_string("size");
+            const size_t x = s.find('x');
+            if (x == std::string::npos)
+                return send_error(res, 400, "'size' must be WxH, e.g. 1024x1024", "invalid_request_error", "size");
+            r.width = std::atoi(s.substr(0, x).c_str());
+            r.height = std::atoi(s.substr(x + 1).c_str());
+        } else {
+            if (const json::Value *v = body.find("width"))
+                r.width = (int)v->as_int("width");
+            if (const json::Value *v = body.find("height"))
+                r.height = (int)v->as_int("height");
+        }
+        try {
+            const std::vector<uint8_t> png = cfg_.gen->generate_png(r);
+            json::Value item = json::Value::object();
+            item.set("b64_json", json::Value::string(base64_encode(png.data(), png.size())));
+            json::Value data = json::Value::array();
+            data.push(std::move(item));
+            json::Value out = json::Value::object();
+            out.set("created", json::Value::integer(started_));
+            out.set("data", std::move(data));
+            res.set_content(out.dump(), "application/json");
+        } catch (const std::exception &e) {
+            return send_error(res, 500, e.what(), "server_error");
+        }
+    });
+
+    // POST /v1/videos: create an async txt2vid job (Wan2.2-TI2V-5B). Returns {id, status:"queued"}
+    // immediately; the render runs on a background worker (one at a time). 400 when video generation is
+    // not configured (cfg_.video null) - zero behavior change for servers without video weights.
+    svr_->Post("/v1/videos", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        json::Value body;
+        try {
+            body = json::Value::parse(req.body);
+        } catch (const std::exception &e) {
+            return send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+        }
+        VideoGenRequest r;
+        const json::Value *pv = body.find("prompt");
+        if (!pv || !pv->is_string() || pv->as_string("prompt").empty())
+            return send_error(res, 400, "'prompt' is required", "invalid_request_error", "prompt");
+        r.prompt = pv->as_string("prompt");
+        if (const json::Value *v = body.find("negative_prompt")) r.negative_prompt = v->as_string("negative_prompt");
+        if (const json::Value *v = body.find("guidance_scale")) r.guidance_scale = v->as_double("guidance_scale");
+        if (!std::isfinite(r.guidance_scale) || r.guidance_scale < 1.0)
+            return send_error(res, 400, "'guidance_scale' must be finite and >= 1", "invalid_request_error",
+                              "guidance_scale");
+        if (const json::Value *v = body.find("width")) r.width = (int)v->as_int("width");
+        if (const json::Value *v = body.find("height")) r.height = (int)v->as_int("height");
+        if (const json::Value *v = body.find("num_frames")) r.num_frames = (int)v->as_int("num_frames");
+        if (const json::Value *v = body.find("steps")) r.steps = (int)v->as_int("steps");
+        if (const json::Value *v = body.find("seed")) r.seed = (uint64_t)v->as_int("seed");
+        if (const json::Value *v = body.find("fps")) r.fps = (int)v->as_int("fps");
+        // I2V reference image: a data URL (data:<mime>;base64,...) or a server-side file path. The
+        // serving layer decodes + Lanczos-resizes it to the output resolution; the backend VAE-encodes
+        // it and pins latent frame 0. Absent = txt2vid.
+        if (const json::Value *v = body.find("image")) {
+            try {
+                const std::string img = v->as_string("image");
+                std::vector<uint8_t> bytes;
+                if (img.rfind("data:", 0) == 0) {
+                    bytes = vision::parse_data_url(img, "image").bytes;
+                } else {
+                    std::ifstream f(img, std::ios::binary);
+                    if (!f) throw std::runtime_error("cannot open image path: " + img);
+                    f.seekg(0, std::ios::end);
+                    const std::streamoff sz = f.tellg();
+                    f.seekg(0, std::ios::beg);
+                    bytes.resize((size_t)sz);
+                    if (sz > 0) f.read((char *)bytes.data(), sz);
+                }
+                if (bytes.empty()) throw std::runtime_error("empty reference image");
+                r.image_f32 = video_image_f32(bytes, r.width, r.height);
+            } catch (const std::exception &e) {
+                return send_error(res, 400, std::string("invalid 'image': ") + e.what(), "invalid_request_error",
+                                  "image");
+            }
+        }
+        // Backend-specific request validation (resolution etc.): each backend owns its own constraints,
+        // so this rejects a bad request immediately for both Wan (720P only) and LTX (any multiple of the
+        // VAE spatial scale) instead of hardcoding one backend's sizes here.
+        try {
+            cfg_.video->validate(r);
+        } catch (const std::exception &e) {
+            return send_error(res, 400, e.what(), "invalid_request_error");
+        }
+        try {
+            const std::string id = video_jobs_->submit(r);
+            json::Value out = json::Value::object();
+            out.set("id", json::Value::string(id));
+            out.set("object", json::Value::string("video"));
+            out.set("status", json::Value::string("queued"));
+            out.set("created", json::Value::integer(started_));
+            res.set_content(out.dump(), "application/json");
+        } catch (const std::exception &e) {
+            return send_error(res, 500, e.what(), "server_error");
+        }
+    });
+
+    // GET /v1/videos/{id}/content: the finished GIF bytes (image/gif). 409 if the job isn't done yet.
+    svr_->Get(R"(/v1/videos/([^/]+)/content)", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+        VideoJobInfo info;
+        if (!video_jobs_->get(id, info))
+            return send_error(res, 404, "unknown video job id '" + id + "'", "invalid_request_error", "id");
+        if (info.status != "completed" || info.gif.empty())
+            return send_error(res, 409, "video job '" + id + "' is not completed (status: " + info.status + ")",
+                              "invalid_request_error", "status");
+        res.set_content((const char *)info.gif.data(), info.gif.size(), "image/gif");
+    });
+
+    // GET /v1/videos/{id}/audio: the finished 48 kHz stereo WAV (audio/wav). 409 if the job isn't done
+    // yet; 404 if the backend produced no audio (audio-less backends). Mirrors the /content route.
+    svr_->Get(R"(/v1/videos/([^/]+)/audio)", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+        VideoJobInfo info;
+        if (!video_jobs_->get(id, info))
+            return send_error(res, 404, "unknown video job id '" + id + "'", "invalid_request_error", "id");
+        if (info.status != "completed")
+            return send_error(res, 409, "video job '" + id + "' is not completed (status: " + info.status + ")",
+                              "invalid_request_error", "status");
+        if (info.wav.empty())
+            return send_error(res, 404, "video job '" + id + "' has no audio track", "invalid_request_error");
+        res.set_content((const char *)info.wav.data(), info.wav.size(), "audio/wav");
+    });
+
+    // GET /v1/videos/{id}/mp4: the finished h264+AAC MP4 (video/mp4). 409 if the job isn't done yet;
+    // 404 if the backend produced no MP4 (audio-less backends, or builds without FFmpeg). Mirrors /audio.
+    svr_->Get(R"(/v1/videos/([^/]+)/mp4)", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+        VideoJobInfo info;
+        if (!video_jobs_->get(id, info))
+            return send_error(res, 404, "unknown video job id '" + id + "'", "invalid_request_error", "id");
+        if (info.status != "completed")
+            return send_error(res, 409, "video job '" + id + "' is not completed (status: " + info.status + ")",
+                              "invalid_request_error", "status");
+        if (info.mp4.empty())
+            return send_error(res, 404, "video job '" + id + "' has no MP4 (backend or build lacks an MP4 path)",
+                              "invalid_request_error");
+        res.set_content((const char *)info.mp4.data(), info.mp4.size(), "video/mp4");
+    });
+
+    // GET /v1/videos/{id}: poll a job. Returns its status; when completed, video_url points at the content route.
+    svr_->Get(R"(/v1/videos/([^/]+))", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.video || !video_jobs_)
+            return send_error(res, 400, "video generation is not configured on this server", "invalid_request_error");
+        const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
+        VideoJobInfo info;
+        if (!video_jobs_->get(id, info))
+            return send_error(res, 404, "unknown video job id '" + id + "'", "invalid_request_error", "id");
+        json::Value out = json::Value::object();
+        out.set("id", json::Value::string(info.id));
+        out.set("object", json::Value::string("video"));
+        out.set("status", json::Value::string(info.status));
+        out.set("created", json::Value::integer(info.created));
+        if (info.status == "completed") {
+            out.set("width", json::Value::integer(info.width));
+            out.set("height", json::Value::integer(info.height));
+            out.set("num_frames", json::Value::integer(info.num_frames));
+            out.set("video_url", json::Value::string("/v1/videos/" + info.id + "/content"));
+            if (!info.wav.empty())
+                out.set("audio_url", json::Value::string("/v1/videos/" + info.id + "/audio"));
+            if (!info.mp4.empty())
+                out.set("mp4_url", json::Value::string("/v1/videos/" + info.id + "/mp4"));
+        } else if (info.status == "failed") {
+            out.set("error", json::Value::string(info.error));
+        }
+        res.set_content(out.dump(), "application/json");
+    });
+
     svr_->Get("/health", [this](const httplib::Request &, httplib::Response &res) {
-        const EngineStats s = engine_.stats();
-        const std::string fatal = engine_.fatal_error();
         json::Value b = json::Value::object();
+        b.set("status", json::Value::string("ok"));
+        b.set("model", json::Value::string(cfg_.model_id));
+        if (engine_) {
+        const EngineStats s = engine_->stats();
+        const std::string fatal = engine_->fatal_error();
         // After a GpuFatalError: 503 and the error, until the process exits (faf-server) or forever (no on_fatal).
         if (!fatal.empty()) res.status = 503;
         // Health status ("ok" or "error" on fatal GPU failure) and "degraded" if startup adapted low-memory settings.
         b.set("status", json::Value::string(!fatal.empty() ? "error" : "ok"));
         if (!fatal.empty()) b.set("error", json::Value::string(fatal));
-        if (!engine_.degraded().empty()) b.set("degraded", json::Value::string(engine_.degraded()));
+        if (!engine_->degraded().empty()) b.set("degraded", json::Value::string(engine_->degraded()));
         b.set("model", json::Value::string(cfg_.model_id));
-        b.set("backend", json::Value::string(engine_.backend().describe()));
+        b.set("backend", json::Value::string(engine_->backend().describe()));
         // Vision capability reported by the loaded engine.
         json::Value vis = json::Value::object();
-        vis.set("enabled", json::Value::boolean(engine_.backend().has_vision()));
+        vis.set("enabled", json::Value::boolean(engine_->backend().has_vision()));
         b.set("vision", std::move(vis));
-        b.set("context_length", json::Value::integer(engine_.capacity()));
+        b.set("context_length", json::Value::integer(engine_->capacity()));
         b.set("busy", json::Value::boolean(s.busy != 0));
         b.set("queued", json::Value::integer(s.queued));
         b.set("idle_seconds", json::Value::number(s.idle_seconds));
@@ -1994,11 +2239,21 @@ void HttpServer::routes() {
             per.push(std::move(o));
         }
         b.set("slot_states", std::move(per));
+        }
+        // Role capabilities (present even with no chat engine: the image/video role servers).
+        json::Value gen = json::Value::object();
+        gen.set("enabled", json::Value::boolean(cfg_.gen != nullptr));
+        if (cfg_.gen) gen.set("backend", json::Value::string(cfg_.gen->describe()));
+        b.set("image_gen", std::move(gen));
+        json::Value vid = json::Value::object();
+        vid.set("enabled", json::Value::boolean(cfg_.video != nullptr));
+        if (cfg_.video) vid.set("backend", json::Value::string(cfg_.video->describe()));
+        b.set("video_gen", std::move(vid));
         res.set_content(b.dump(), "application/json");
     });
 
-    svr_->Get("/cache", [this](const httplib::Request &, httplib::Response &res) {
-        const EngineStats s = engine_.stats();
+    if (engine_) svr_->Get("/cache", [this](const httplib::Request &, httplib::Response &res) {
+        const EngineStats s = engine_->stats();
         json::Value b = json::Value::object();
         int64_t resume_hits = 0;  // everything but a cold prefill
         for (int i = 0; i < kResumeCold; ++i) resume_hits += s.resume_by[i];
@@ -2011,7 +2266,7 @@ void HttpServer::routes() {
         b.set("snapshot_pos", std::move(snaps));
         b.set("ram_hits", json::Value::integer(s.resume_by[kResumeRam]));
         b.set("disk_hits", json::Value::integer(s.resume_by[kResumeDisk]));
-        if (const PromptCache *pc = engine_.prompt_cache()) {
+        if (const PromptCache *pc = engine_->prompt_cache()) {
             const PromptCacheStats d = pc->stats();
             json::Value disk = json::Value::object();
             disk.set("dir", json::Value::string(pc->dir()));
@@ -2104,7 +2359,7 @@ void HttpServer::routes() {
             return v;
         };
         try {
-            if (req.has_param("margin")) engine_.set_mtp_margin(parse_float(req.get_param_value("margin"), "margin"));
+            if (req.has_param("margin")) engine_->set_mtp_margin(parse_float(req.get_param_value("margin"), "margin"));
             if (req.has_param("draft")) {
                 const std::string raw = req.get_param_value("draft");
                 size_t pos = 0;
@@ -2116,24 +2371,24 @@ void HttpServer::routes() {
                 }
                 if (pos != raw.size() || d < 1 || d > OnlineMtpLut::kMaxK)
                     throw ApiError(400, "'draft' must be in 1.." + std::to_string(OnlineMtpLut::kMaxK) + ", got '" + raw + "'", "draft");
-                engine_.set_mtp_draft(d);
+                engine_->set_mtp_draft(d);
             }
             if (req.has_param("escalating_margin")) {
                 const std::string v = req.get_param_value("escalating_margin");
-                if (v == "1" || v == "on" || v == "true") engine_.set_mtp_escalating_margin(true);
-                else if (v == "0" || v == "off" || v == "false") engine_.set_mtp_escalating_margin(false);
+                if (v == "1" || v == "on" || v == "true") engine_->set_mtp_escalating_margin(true);
+                else if (v == "0" || v == "off" || v == "false") engine_->set_mtp_escalating_margin(false);
                 else throw ApiError(400, "invalid boolean for 'escalating_margin': '" + v + "' (expected on/off, true/false, 1/0)", "escalating_margin");
             }
             if (req.has_param("margin_slope"))
-                engine_.set_mtp_margin_slope(parse_float(req.get_param_value("margin_slope"), "margin_slope"));
-            if (req.has_param("gate_rule")) engine_.set_mtp_gate_rule(req.get_param_value("gate_rule"));
-            if (req.has_param("sampled_gate")) engine_.set_sampled_gate(req.get_param_value("sampled_gate"));
-            if (req.has_param("lut_mode")) engine_.set_mtp_lut_mode(req.get_param_value("lut_mode"));
-            if (req.has_param("speculative")) engine_.set_mtp_speculative(req.get_param_value("speculative"));
+                engine_->set_mtp_margin_slope(parse_float(req.get_param_value("margin_slope"), "margin_slope"));
+            if (req.has_param("gate_rule")) engine_->set_mtp_gate_rule(req.get_param_value("gate_rule"));
+            if (req.has_param("sampled_gate")) engine_->set_sampled_gate(req.get_param_value("sampled_gate"));
+            if (req.has_param("lut_mode")) engine_->set_mtp_lut_mode(req.get_param_value("lut_mode"));
+            if (req.has_param("speculative")) engine_->set_mtp_speculative(req.get_param_value("speculative"));
             if (req.has_param("lut_step_penalty"))
-                engine_.set_mtp_lut_step_penalty(parse_float(req.get_param_value("lut_step_penalty"), "lut_step_penalty"));
+                engine_->set_mtp_lut_step_penalty(parse_float(req.get_param_value("lut_step_penalty"), "lut_step_penalty"));
             if (req.has_param("ema_decay"))
-                engine_.set_mtp_ema_decay(parse_float(req.get_param_value("ema_decay"), "ema_decay"));
+                engine_->set_mtp_ema_decay(parse_float(req.get_param_value("ema_decay"), "ema_decay"));
         } catch (const ApiError &e) {
             send_error(res, e.status, e.what(), "invalid_request_error", e.param);
             return;
@@ -2143,26 +2398,26 @@ void HttpServer::routes() {
         }
         json::Value b = json::Value::object();
         b.set("status", json::Value::string("ok"));
-        b.set("mtp_margin", json::Value::number(engine_.mtp_margin()));
-        b.set("mtp_draft", json::Value::integer(engine_.mtp_draft()));
-        b.set("mtp_escalating_margin", json::Value::boolean(engine_.mtp_escalating_margin()));
-        b.set("mtp_margin_slope", json::Value::number(engine_.mtp_margin_slope()));
-        b.set("mtp_gate_rule", json::Value::string(engine_.mtp_gate_rule_str()));
-        b.set("sampled_gate", json::Value::string(engine_.sampled_gate_str()));
-        b.set("mtp_lut_mode", json::Value::string(engine_.mtp_lut_mode_str()));
-        b.set("mtp_speculative", json::Value::string(engine_.mtp_speculative_str()));
-        b.set("mtp_lut_step_penalty", json::Value::number(engine_.mtp_lut_step_penalty()));
-        b.set("mtp_ema_decay", json::Value::number(engine_.mtp_ema_decay()));
+        b.set("mtp_margin", json::Value::number(engine_->mtp_margin()));
+        b.set("mtp_draft", json::Value::integer(engine_->mtp_draft()));
+        b.set("mtp_escalating_margin", json::Value::boolean(engine_->mtp_escalating_margin()));
+        b.set("mtp_margin_slope", json::Value::number(engine_->mtp_margin_slope()));
+        b.set("mtp_gate_rule", json::Value::string(engine_->mtp_gate_rule_str()));
+        b.set("sampled_gate", json::Value::string(engine_->sampled_gate_str()));
+        b.set("mtp_lut_mode", json::Value::string(engine_->mtp_lut_mode_str()));
+        b.set("mtp_speculative", json::Value::string(engine_->mtp_speculative_str()));
+        b.set("mtp_lut_step_penalty", json::Value::number(engine_->mtp_lut_step_penalty()));
+        b.set("mtp_ema_decay", json::Value::number(engine_->mtp_ema_decay()));
         res.set_content(b.dump(), "application/json");
     };
-    svr_->Get("/set_mtp", handle_set_mtp);
-    svr_->Post("/set_mtp", handle_set_mtp);
+    if (engine_) svr_->Get("/set_mtp", handle_set_mtp);
+    if (engine_) svr_->Post("/set_mtp", handle_set_mtp);
 
-    svr_->Get("/hw_stats", [this](const httplib::Request &req, httplib::Response &res) {
+    if (engine_) svr_->Get("/hw_stats", [this](const httplib::Request &req, httplib::Response &res) {
         if (req.has_param("reset")) {
-            engine_.reset_hw_latency_stats();
+            engine_->reset_hw_latency_stats();
         }
-        const Engine::HwLatencyReport rep = engine_.hw_latency_report();
+        const Engine::HwLatencyReport rep = engine_->hw_latency_report();
         json::Value b = json::Value::object();
         b.set("draft_ms", json::Value::number(rep.draft_ms));
         b.set("draft_count", json::Value::integer((int64_t)rep.draft_count));
@@ -2177,8 +2432,8 @@ void HttpServer::routes() {
         res.set_content(b.dump(), "application/json");
     });
 
-    svr_->Get("/metrics", [this](const httplib::Request &, httplib::Response &res) {
-        const EngineStats s = engine_.stats();
+    if (engine_) svr_->Get("/metrics", [this](const httplib::Request &, httplib::Response &res) {
+        const EngineStats s = engine_->stats();
         std::string m;
         const auto metric = [&](const char *name, const char *type, const char *help, double v, const char *labels = "") {
             char buf[512];
@@ -2209,7 +2464,7 @@ void HttpServer::routes() {
         };
         std::vector<BackendStats> slot_bs;
         slot_bs.reserve(s.slot_stats.size());
-        for (size_t k = 0; k < s.slot_stats.size(); ++k) slot_bs.push_back(engine_.backend().backend_stats((int)k));
+        for (size_t k = 0; k < s.slot_stats.size(); ++k) slot_bs.push_back(engine_->backend().backend_stats((int)k));
 
         const auto emit_slots = [&](const char *name, const char *type, const char *help, const auto &fn) {
             if (s.slot_stats.empty()) return;
@@ -2249,8 +2504,7 @@ void HttpServer::routes() {
 
         // --- agg: the whole server as one view (every rate a ratio of sums: idle slots carry zero weight, so
         // wall_tps = agg_tps * wall_concurrency holds exactly) ---
-        const BackendStats bs = engine_.backend_stats();
-        metric("faf_agg_requests_total", "counter", "Chat completion requests by outcome.", (double)s.requests_ok,
+        const BackendStats bs = engine_->backend_stats();
                "{outcome=\"ok\"}");
         sample("faf_agg_requests_total", "{outcome=\"error\"}", (double)s.requests_error);
         sample("faf_agg_requests_total", "{outcome=\"cancelled\"}", (double)s.requests_cancelled);
@@ -2371,7 +2625,7 @@ void HttpServer::routes() {
         metric("faf_agg_populated_slots", "gauge", "Slots holding live state (live_tokens > 0).", (double)populated);
         metric("faf_agg_slots_total", "gauge", "Conversations served at once (total-slots).", (double)s.slots);
         metric("faf_agg_slot_capacity_tokens", "gauge", "Positions one slot's session holds.",
-               (double)engine_.capacity());
+               (double)engine_->capacity());
         metric("faf_agg_queue_depth", "gauge", "Requests waiting.", (double)s.queued);
         metric("faf_agg_idle_seconds", "gauge",
                "Seconds since the last request finished; 0 while one runs or waits. Batch clients: wait for a gap here.",
@@ -2487,7 +2741,7 @@ void HttpServer::routes() {
         metric("faf_prefill_waits_total", "counter",
                "Requests that waited for another slot's prefill of the same tokens (share-running-prefill).",
                (double)s.prefill_waits);
-        if (const PromptCache *pc = engine_.prompt_cache()) {
+        if (const PromptCache *pc = engine_->prompt_cache()) {
             const PromptCacheStats d = pc->stats();
             metric("faf_prompt_cache_ram_entries", "gauge", "Entries in RAM.", (double)d.ram_entries);
             metric("faf_prompt_cache_ram_bytes", "gauge", "Host memory held by RAM entries.", (double)d.ram_bytes);

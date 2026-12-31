@@ -43,6 +43,12 @@ void vision_rope_qk(void *qkv, int64_t n, int64_t heads, int64_t hd, int64_t gri
 // per-block shared scores array is n FP32 = 32 KiB at the cap; a 1080p screenshot is 8160). out must not
 // overlap qkv (every row of qkv is still read while earlier rows' outputs are written).
 constexpr int64_t kMaxVisionSeq = 8192;
+// The DiT attention cap (pixtral_vision_attn_split). Above kDitAttnMinWmma the split kernel takes the
+// tiled matrix-core path (dit_attn_split_wmma_kernel: fixed 128-row x 32-key LDS tiles, online softmax
+// over key tiles), whose shared memory is independent of n_kv - so the 8192 scalar-kernel cap (an
+// n-sized FP32 score array) does not apply. LTX-2.5 720p video self-attention is n_kv = 16*22*40 =
+// 14080; 16384 leaves headroom. flux2/qwen stay bounded by their own kMaxVisionSeq checks.
+constexpr int64_t kMaxDitAttnSeq = 16384;
 // BF16 runs a one-pass WMMA kernel (online softmax, 64-row x 64-key tiles) and needs head_dim % 8 == 0, <= 80 and
 // a 16-byte aligned qkv; F32 stays the per-row form above.
 void vision_attn(const void *qkv, void *out, int64_t n, int64_t heads, int64_t hd, Act act, hipStream_t stream);
@@ -83,6 +89,17 @@ void pixtral_rope_qk(void *q, void *k, int64_t n_patches, int64_t heads, int64_t
 // Pixtral non-causal bidirectional attention (online softmax, hd=128, separate q/k/v [n, heads * hd]).
 void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out, int64_t n, int64_t heads, int64_t hd,
                          Act act, hipStream_t stream);
+
+// The same attention with an asymmetric query/key count and per-tensor row strides (elements of
+// the activation dtype), for the Qwen-Image DiT: q/k/v slices of one fused qkv buffer and a
+// prefix KV cache (see kernels/vision.hip). out == q is allowed (each row writes only its own);
+// out must not overlap k or v (keys are read across all output rows).
+// force_attn: 0 = auto dispatch (matrix core when n_kv > kDitAttnMinWmma or the query count is
+// large enough that the scalar warp-per-row kernel would dominate), 1 = force matrix core,
+// -1 = force scalar. The bench uses the overrides to A/B the two paths at one shape.
+void pixtral_vision_attn_split(const void *q, const void *k, const void *v, void *out, int64_t n_q, int64_t n_kv,
+                               int64_t heads, int64_t hd, int64_t q_ts, int64_t k_ts, int64_t v_ts, int64_t o_ts,
+                               bool causal, Act act, hipStream_t stream, int force_attn = 0);
 
 // Pixtral channel-major F.unfold spatial merger:
 // out[bh * (grid_w/merge) + bw, c * merge*merge + dh * merge + dw] = in[(bh*merge+dh)*grid_w + bw*merge+dw, c].

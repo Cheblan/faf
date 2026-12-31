@@ -235,6 +235,45 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
     return true;  // f ran
 }
 
+// A gen quantum yields to decode (the DRR idea, applied to image work): while some seq is decoding, a quantum of
+// verify batches runs before the next gen quantum, so LLM decode keeps streaming during a render. With no decode
+// active a render runs unimpeded. The gen quantum itself holds the GPU (busy_) for its whole duration, so the yield
+// granularity is the quantum (a denoise step); decode batches are never starved by a waiting gen.
+bool GpuArbiter::can_run_gen_locked(double now) const {
+    (void)now;
+    if (busy_) return false;
+    if (!resolving_.empty()) return false;           // the batch's resolutions first (shared workspaces)
+    if (has_pending_verifies_locked()) return false;  // a waiting decode verify batch beats a gen quantum
+    if (!decoding_.empty() && stats_.verify_batches - last_gen_batch_ < gen_yield_batches_) return false;
+    return true;
+}
+
+bool GpuArbiter::run_gen(const std::function<void()> &f) {
+    std::unique_lock<std::mutex> lock(mu_);
+    for (double now = now_s(); !failed_ && !can_run_gen_locked(now); now = now_s()) cv_.wait(lock);
+    if (failed_) return false;
+    last_gen_batch_ = stats_.verify_batches;
+    busy_ = true;
+    lock.unlock();
+    try {
+        f();
+    } catch (...) {
+        lock.lock();
+        busy_ = false;
+        if (be_.failed()) fail_locked();
+        mark_gpu_free_locked();
+        lock.unlock();
+        cv_.notify_all();
+        throw;
+    }
+    lock.lock();
+    busy_ = false;
+    mark_gpu_free_locked();
+    lock.unlock();
+    cv_.notify_all();
+    return true;
+}
+
 bool GpuArbiter::run_concurrent(int seq, bool advisory, const std::function<void()> &f) {
     std::unique_lock<std::mutex> lock(mu_);
     FAF_CHECK(seq >= 0 && seq < (int)epoch_.size(), "GpuArbiter::run_concurrent: seq ", seq, ", expected 0..",

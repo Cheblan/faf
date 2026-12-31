@@ -20,4 +20,11 @@ namespace faf::kernels {
 // gu [rows, 2I] -> h [rows, I], F32 or BF16 (raw bits). h must not overlap gu.
 void swiglu(const void *gu, void *h, int64_t rows, int64_t I, Act act, hipStream_t stream);
 
+// The same with explicit row strides (element units): gu row r starts at gu + r * gu_ts (>= 2I),
+// h row r at h + r * h_ts (>= I). The FLUX.2 single-stream block reads its gate/up slice out of a
+// fused [q|k|v|gate|up] buffer and writes the swiglu result straight into the fused [attn|mlp]
+// to_out input, so neither side is contiguous (kernels/dit_adaln.hpp's FLUX.2 note).
+void swiglu_strided(const void *gu, int64_t gu_ts, void *h, int64_t h_ts, int64_t rows, int64_t I, Act act,
+                    hipStream_t stream);
+
 }  // namespace faf::kernels

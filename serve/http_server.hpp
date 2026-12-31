@@ -9,6 +9,8 @@
 
 #include "serve/chat_template.hpp"
 #include "serve/engine.hpp"
+#include "serve/gen_backend.hpp"
+#include "serve/video_backend.hpp"
 #include "serve/response_store.hpp"
 #include "serve/grammar_cache.hpp"
 #include "serve/tokenizer.hpp"
@@ -81,11 +83,21 @@ struct ServerConfig {
         bool ram_tier_off = false;
     };
     std::function<MemoryBreakdown()> memory_breakdown;
+    // Image generation (the "image.txt2img" role backend). Null when no generation weights are
+    // configured: /v1/images/generations then answers 400 and /health reports it disabled (zero
+    // behavior change). Set by the server from the image-gen* config when it loads the Qwen-Image stack.
+    const ImageGen *gen = nullptr;
+    // Video generation (the "video.txt2vid" role backend). Null when no video weights are configured:
+    // /v1/videos then answers 400 and /health reports it disabled (zero behavior change). Set by the server
+    // from the video-gen* config when it loads the Wan2.2 stack; the async job store (video_jobs_) drains it.
+    const VideoGen *video = nullptr;
 };
 
 class HttpServer {
 public:
-    HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg);
+    // Engine and tokenizer are OPTIONAL: the image/video role binaries construct the server with
+    // (nullptr, nullptr, cfg) and serve only their role's routes (chat routes answer 400 when unconfigured).
+    HttpServer(Engine *engine, const Tokenizer *tok, ServerConfig cfg);
     ~HttpServer();
     // Binds (port 0 = any free port; returns the port) - then serve() blocks until stop().
     int bind();
@@ -93,8 +105,8 @@ public:
     void stop();
 
 private:
-    Engine &engine_;
-    const Tokenizer &tok_;
+    Engine *engine_ = nullptr;
+    const Tokenizer *tok_ = nullptr;
     ServerConfig cfg_;
     int64_t started_;
     std::atomic<int64_t> next_id_{0};  // request ids for the log ("req <id> ...")
@@ -102,6 +114,7 @@ private:
     vision::PreprocessGate vision_gate_;  // image preprocesses in flight (cfg_.vision_preprocess_limit)
     vision::DecodeMemo vision_memo_;      // grids of the images already decoded (their repeats skip the decode)
     ResponseStore response_store_{256, 256ull << 20};
+    std::unique_ptr<VideoJobStore> video_jobs_;  // async /v1/videos jobs (null when video generation is off)
     std::atomic<int> active_ws_conns_{0};
     static constexpr int kMaxActiveWsConns = 16;
     std::unique_ptr<httplib::Server> svr_;
