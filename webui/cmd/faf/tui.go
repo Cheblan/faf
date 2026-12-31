@@ -79,8 +79,10 @@ type tui struct {
 	loraInputMode    string
 	loraInputBuf     string
 	returnToSettings bool
-	localModels      []models.LocalModel
-	modelsErr   string
+	localModels   []models.LocalModel
+	modelUpdates  map[string]models.UpdateItem
+	modelUpdBusy  bool
+	modelsErr     string
 	modelSel    int
 	modelOffset int
 	linkedProfs map[string][]string
@@ -825,7 +827,7 @@ func (t *tui) pickWeightsAndDownload(ctx context.Context, ref, preselected strin
 			repo = entry.Repo
 		}
 		if preselected != "" {
-			if !t.startPull(ctx, ref, preselected) {
+			if !t.startPull(ctx, ref, preselected, false, "") {
 				return "", errors.New("a download is already running (press c to cancel)")
 			}
 			return "downloading " + ref + " (" + preselected + ")", nil
@@ -839,7 +841,7 @@ func (t *tui) pickWeightsAndDownload(ctx context.Context, ref, preselected strin
 			return "", fmt.Errorf("no .faf weights files found in %s", repo)
 		}
 		if len(wfiles) == 1 {
-			if !t.startPull(ctx, ref, wfiles[0].RFilename) {
+			if !t.startPull(ctx, ref, wfiles[0].RFilename, false, "") {
 				return "", errors.New("a download is already running (press c to cancel)")
 			}
 			return "downloading " + repo + " (" + wfiles[0].RFilename + ")", nil
@@ -1258,7 +1260,7 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 				t.pickWeightsAndDownload(ctx, item.repo, "")
 			case "hf-weight":
 				t.mu.Unlock()
-				t.startPull(ctx, item.repo, item.weights)
+				t.startPull(ctx, item.repo, item.weights, false, "")
 			case "model":
 				t.mu.Unlock()
 				t.createProfileFromModel(ctx, item.model)
@@ -1553,6 +1555,41 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 		if tab == tabModels {
 			t.openHFPicker(ctx)
 		}
+	case "u":
+		if tab == tabModels {
+			t.startModelUpdateCheck(ctx)
+		}
+	case "U":
+		if tab == tabModels && hasModel {
+			key := filepath.Clean(selModel.Path)
+			t.mu.Lock()
+			u, ok := t.modelUpdates[key]
+			t.mu.Unlock()
+			if !ok || !u.UpdateAvailable {
+				t.setNotice("no update detected for "+selModel.Dir+" (press u to check)", false)
+			} else {
+				ref := u.ID
+				exactDir := ""
+				if u.LocalDir != "" {
+					exactDir = filepath.Clean(u.LocalDir)
+				}
+				if u.Repo != "" && u.TrackRef != "" && u.TrackRef != "main" {
+					ref = "https://huggingface.co/" + u.Repo + "/tree/" + u.TrackRef
+				} else if ref == "" {
+					ref = u.Repo
+				}
+				targetCheck := exactDir
+				if targetCheck == "" {
+					targetCheck = filepath.Clean(selModel.Path)
+				}
+				if err := checkModelDirReplaceSafe(ctx, t.profDir, t.modelsDir, modelScanRoots(t.globalOpts()), t.socket, targetCheck); err != nil {
+					t.setNotice(err.Error(), true)
+					return false
+				}
+				w := selModel.DefaultW
+				t.startPull(ctx, ref, w, true, exactDir)
+			}
+		}
 	case "enter":
 		if tab == tabProfiles && hasProf {
 			if selProf.Unreadable {
@@ -1657,9 +1694,73 @@ func (t *tui) move(delta int) {
 	}
 }
 
-func (t *tui) startPull(parent context.Context, id, weights string) bool {
+func (t *tui) startModelUpdateCheck(ctx context.Context) {
+	t.mu.Lock()
+	if t.modelUpdBusy {
+		t.mu.Unlock()
+		return
+	}
+	t.modelUpdBusy = true
+	local := append([]models.LocalModel(nil), t.localModels...)
+	t.notice = "checking model updates..."
+	t.noticeErr = false
+	t.mu.Unlock()
+	t.render()
+
+	go func() {
+		roots := modelScanRoots(t.globalOpts())
+		fallback := models.BuildFallbackTargets(local)
+		resp := models.CheckUpdates(ctx, nil, "", roots, fallback)
+		t.mu.Lock()
+		t.modelUpdBusy = false
+		fresh := make(map[string]models.UpdateItem, len(resp.Models))
+		avail, failed, unverified := 0, 0, 0
+		for _, it := range resp.Models {
+			key := it.LocalDir
+			if key == "" {
+				key = it.Dir
+			} else {
+				key = filepath.Clean(key)
+			}
+			fresh[key] = it
+			if it.UpdateAvailable {
+				avail++
+			}
+			if it.Error != "" {
+				failed++
+			}
+			if it.Unverified {
+				unverified++
+			}
+		}
+		t.modelUpdates = fresh
+		switch {
+		case len(resp.Models) == 0:
+			t.notice = "no HF-tracked model packs to check"
+			t.noticeErr = false
+		case avail > 0:
+			t.notice = fmt.Sprintf("%d model update(s) available (press U to pull)", avail)
+			t.noticeErr = false
+		case failed > 0:
+			t.notice = fmt.Sprintf("checked %d model(s); %d failed", len(resp.Models), failed)
+			t.noticeErr = true
+		case unverified > 0:
+			t.notice = fmt.Sprintf("checked %d model(s); %d size-only (no .faf-model.json)", len(resp.Models), unverified)
+			t.noticeErr = false
+		default:
+			t.notice = fmt.Sprintf("all %d tracked model pack(s) up to date", len(resp.Models))
+			t.noticeErr = false
+		}
+		t.mu.Unlock()
+		t.render()
+	}()
+}
+
+func (t *tui) startPull(parent context.Context, id, weights string, replace bool, exactDir string) bool {
 	initialDir := ""
-	if entry, ok, _ := models.FindCatalog(id); ok {
+	if exactDir != "" {
+		initialDir = filepath.Clean(exactDir)
+	} else if entry, ok, _ := models.FindCatalog(id); ok {
 		initialDir = filepath.Clean(filepath.Join(t.modelsDir, entry.Dir))
 	} else {
 		repo := id
@@ -1727,9 +1828,11 @@ func (t *tui) startPull(parent context.Context, id, weights string) bool {
 			return
 		}
 		opts := models.PullOptions{
-			RootDir: t.modelsDir,
-			Weights: weights,
-			Retry:   true,
+			RootDir:  t.modelsDir,
+			ExactDir: exactDir,
+			Weights:  weights,
+			Replace:  replace,
+			Retry:    true,
 		}
 		dest := filepath.Clean(models.TargetDir(b, opts))
 		t.mu.Lock()
@@ -1773,7 +1876,26 @@ func (t *tui) startPull(parent context.Context, id, weights string) bool {
 			}
 			return
 		}
-		setDlNotice("downloaded "+id+" (press n to create a profile)", false)
+		mfiles := make([]models.ManifestFile, 0, len(b.Files))
+		for _, f := range b.Files {
+			mfiles = append(mfiles, models.ManifestFile{Name: f.Name, Size: f.Size, SHA256: f.SHA256})
+		}
+		_ = models.WriteManifestPath(dest, models.Manifest{
+			Repo:      b.Repo,
+			Revision:  models.DefaultTrackRef(b.TrackRef),
+			CommitSHA: b.Revision,
+			Files:     mfiles,
+		})
+		t.mu.Lock()
+		if t.modelUpdates != nil {
+			delete(t.modelUpdates, dest)
+		}
+		t.mu.Unlock()
+		if replace {
+			setDlNotice("updated "+id, false)
+		} else {
+			setDlNotice("downloaded "+id+" (press n to create a profile)", false)
+		}
 	}()
 	return true
 }
@@ -1866,9 +1988,9 @@ func (t *tui) render() {
 		case tabSettings:
 			footer = "↑/↓ · ←/→ · enter edit · a adv · / search · w save · e raw · q quit"
 		case tabModels:
-			footer = "↑/↓ · d dl · f HF · c cancel · v verify · n prof · x/del rm · q"
+			footer = "↑/↓ · d dl · f HF · c stop · v ver · u/U upd · n prof · x rm · q"
 		case tabLoras:
-			footer = "b installed/HF · ↑/↓ · enter apply/dl · c chk · p url · f search · 0 off · x rm · K stop"
+			footer = "b tab · ↑/↓ · enter use/dl · u/U upd · c insp · p url · f find · K stop · x rm"
 		case tabLogs:
 			footer = "↑/↓/pgup/pgdn scroll · G follow tail · tab/1-6 views · q quit"
 		}
@@ -2152,6 +2274,18 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			if m.WeightsSize > 0 {
 				st += " " + fmtBytes(m.WeightsSize)
 			}
+			if u, ok := t.modelUpdates[filepath.Clean(m.Path)]; ok {
+				switch {
+				case u.Error != "":
+					st += " [ERR]"
+				case u.UpdateAvailable:
+					st += " [UPD]"
+				case u.Unverified:
+					st += " [?]"
+				default:
+					st += " [CUR]"
+				}
+			}
 			ps := t.linkedProfs[filepath.Clean(m.Path)]
 			profInfo := ""
 			if len(ps) > 0 {
@@ -2203,6 +2337,19 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 				}
 				for _, ln := range wrapText(msg, cols-4) {
 					hintLines = append(hintLines, "  "+t.color("90", ln))
+				}
+			}
+			if u, ok := t.modelUpdates[filepath.Clean(sel.Path)]; ok {
+				if u.UpdateAvailable {
+					msg := "Update available"
+					if len(u.ChangedFiles) > 0 {
+						msg += ": " + strings.Join(u.ChangedFiles, ", ")
+					}
+					hintLines = append(hintLines, "  "+t.color("38;2;240;198;116", trunc(msg+" (press U to pull)", cols-4)))
+				} else if u.Error != "" {
+					hintLines = append(hintLines, "  "+t.color("38;2;245;130;140", trunc("Update check error: "+u.Error, cols-4)))
+				} else if u.Unverified && u.Note != "" {
+					hintLines = append(hintLines, "  "+t.color("90", trunc(u.Note, cols-4)))
 				}
 			}
 			for _, ln := range wrapText("MTP tok/s varies with draft acceptance (code/math high, prose/translation lower).", cols-4) {

@@ -33,6 +33,8 @@ var (
 	ErrExistingChecksum = errors.New("checksum mismatch against Hugging Face LFS digest")
 	// ErrIncompatibleFaf is returned when a .faf weights file is incompatible with this engine build.
 	ErrIncompatibleFaf = errors.New("incompatible .faf weights file")
+	// ErrRateLimited is returned when Hugging Face API responds with HTTP 429.
+	ErrRateLimited     = errors.New("Hugging Face API rate limit reached")
 	errNoRangeSupport  = errors.New("server ignored Range header")
 )
 
@@ -76,6 +78,8 @@ func ResolveStreamsChecked(explicit int) (int, string) {
 type FetchConfig struct {
 	Client          *http.Client
 	VerifyOnly      bool
+	Replace         bool         // download to temp partial and atomically replace existing destination file
+	BeforeReplace   func() error // optional guard called immediately before atomic rename when Replace is true
 	Retry           bool
 	Streams         int   // 0 uses FAF_DL_STREAMS or DefaultParallelStreams (4)
 	ChunkSize       int64 // 0 uses defaultChunkSize (32 MiB)
@@ -127,28 +131,6 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	partName := f.PartialName(revision)
 	stateName := partName + ".state"
-	file, err := dir.OpenFile(f.Name, os.O_RDONLY|flags, 0)
-	existing := err == nil
-	if !cfg.VerifyOnly && errors.Is(err, fs.ErrNotExist) {
-		file, err = dir.OpenFile(partName, os.O_CREATE|os.O_RDWR|flags, 0o644)
-	}
-	if err != nil {
-		return FetchResult{}, err
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return FetchResult{}, err
-	}
-	if !SafeInfo(info, f.Size, !existing) {
-		return FetchResult{}, errors.New("unsafe partial or destination file")
-	}
-	if !existing {
-		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			return FetchResult{}, err
-		}
-	}
 
 	idle := cfg.Idle
 	if idle <= 0 {
@@ -159,8 +141,6 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 	timer := time.AfterFunc(idle, cancel)
 	defer timer.Stop()
 
-	hash := sha256.New()
-	needHash := f.SHA256 != ""
 	var progressMu sync.Mutex
 	setPhase := func(phase string) {
 		if cfg.OnPhase != nil {
@@ -178,6 +158,165 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 		progressMu.Unlock()
 		return ctx.Err()
 	}
+
+	var (
+		file     *os.File
+		err      error
+		existing bool
+	)
+	if cfg.Replace && !cfg.VerifyOnly {
+		// If the destination file already matches the target LFS SHA-256, skip re-downloading.
+		if f.SHA256 != "" {
+			if ef, oerr := dir.OpenFile(f.Name, os.O_RDONLY|flags, 0); oerr == nil {
+				einfo, serr := ef.Stat()
+				if serr == nil && SafeInfo(einfo, f.Size, false) {
+					setPhase("checking")
+					h := sha256.New()
+					buf := make([]byte, 4<<20)
+					var hashed int64
+					var readErr error
+					for {
+						if cerr := ctx.Err(); cerr != nil {
+							readErr = cerr
+							break
+						}
+						n, rerr := ef.Read(buf)
+						if n > 0 {
+							h.Write(buf[:n])
+							hashed += int64(n)
+							if perr := progress(int64(n)); perr != nil {
+								readErr = perr
+								break
+							}
+						}
+						if errors.Is(rerr, io.EOF) {
+							break
+						}
+						if rerr != nil {
+							readErr = rerr
+							break
+						}
+					}
+					_ = ef.Close()
+					if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+						return FetchResult{}, readErr
+					}
+					if readErr == nil && strings.EqualFold(hex.EncodeToString(h.Sum(nil)), f.SHA256) {
+						if cerr := ctx.Err(); cerr != nil {
+							return FetchResult{}, cerr
+						}
+						formatSummary := ""
+						if strings.HasSuffix(f.Name, ".faf") && f.Name != "vision.faf" {
+							hdr, herr := CheckCompat(filepath.Join(dir.Name(), f.Name))
+							if herr != nil {
+								return FetchResult{}, fmt.Errorf("%w: %v", ErrIncompatibleFaf, herr)
+							}
+							formatSummary = hdr.Summary()
+						}
+						_ = dir.Remove(partName)
+						_ = dir.Remove(stateName)
+						return FetchResult{Format: formatSummary, Info: einfo}, nil
+					}
+					if hashed > 0 {
+						progressMu.Lock()
+						if cfg.OnBytes != nil {
+							cfg.OnBytes(-hashed)
+						}
+						progressMu.Unlock()
+					}
+				} else {
+					_ = ef.Close()
+				}
+			}
+		}
+		// Check free space only for files that actually need downloading.
+		// Never trust logical Size() of sparse parallel partials; use validated
+		// partState bytes or allocated filesystem blocks instead.
+		if f.Size > 0 {
+			var disk syscall.Statfs_t
+			if syscall.Statfs(dir.Name(), &disk) == nil {
+				avail := int64(disk.Bavail) * int64(disk.Bsize)
+				need := f.Size
+				if f.SHA256 != "" {
+					if pinfo, perr := dir.Lstat(partName); perr == nil && pinfo.Mode().IsRegular() {
+						var have int64
+						if raw, serr := dir.ReadFile(stateName); serr == nil {
+							var saved partState
+							if json.Unmarshal(raw, &saved) == nil && saved.Size == f.Size && saved.ChunkSize > 0 && saved.Start >= 0 && saved.Start <= f.Size {
+								have = saved.Start
+								seen := make(map[int]bool, len(saved.Done))
+								for _, idx := range saved.Done {
+									if idx < 0 || seen[idx] {
+										continue
+									}
+									seen[idx] = true
+									cs := saved.Start + int64(idx)*saved.ChunkSize
+									if cs < f.Size {
+										have += min(f.Size, cs+saved.ChunkSize) - cs
+									}
+								}
+							}
+						} else if pinfo.Size() <= f.Size {
+							if st, ok := pinfo.Sys().(*syscall.Stat_t); ok && st.Blocks >= 0 {
+								have = min(pinfo.Size(), st.Blocks*512)
+							} else {
+								have = pinfo.Size()
+							}
+						}
+						if have < need {
+							need -= have
+						} else {
+							need = 0
+						}
+					}
+				}
+				if need > avail {
+					return FetchResult{}, fmt.Errorf("not enough free space (need %.2f GiB, have %.2f GiB)", float64(need)/(1<<30), float64(avail)/(1<<30))
+				}
+			}
+		}
+		file, err = dir.OpenFile(partName, os.O_CREATE|os.O_RDWR|flags, 0o644)
+	} else {
+		file, err = dir.OpenFile(f.Name, os.O_RDONLY|flags, 0)
+		existing = err == nil
+		if !cfg.VerifyOnly && errors.Is(err, fs.ErrNotExist) {
+			file, err = dir.OpenFile(partName, os.O_CREATE|os.O_RDWR|flags, 0o644)
+		}
+	}
+	if err != nil {
+		return FetchResult{}, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return FetchResult{}, err
+	}
+	if !SafeInfo(info, f.Size, !existing) {
+		return FetchResult{}, errors.New("unsafe partial or destination file")
+	}
+	if !existing {
+		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			return FetchResult{}, err
+		}
+		// On Replace without a SHA-256 digest, never resume a stale partial that
+		// may belong to a different commit on the same mutable branch name.
+		if cfg.Replace && f.SHA256 == "" {
+			_ = dir.Remove(stateName)
+			if err := file.Truncate(0); err != nil {
+				return FetchResult{}, err
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				return FetchResult{}, err
+			}
+			if st, err := file.Stat(); err == nil {
+				info = st
+			}
+		}
+	}
+
+	hash := sha256.New()
+	needHash := f.SHA256 != ""
 	copyBytes := func(dst io.Writer, src io.Reader, length int64) error {
 		for length > 0 {
 			n, err := io.CopyN(dst, src, min(length, 4<<20))
@@ -386,6 +525,26 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 	finalInfo, err := file.Stat()
 	if err != nil {
 		return FetchResult{}, err
+	}
+	if cfg.Replace && !cfg.VerifyOnly {
+		cleanupUnresumable := func() {
+			if f.SHA256 == "" {
+				_ = dir.Remove(partName)
+				_ = dir.Remove(stateName)
+			}
+		}
+		if cfg.BeforeReplace != nil {
+			if err := cfg.BeforeReplace(); err != nil {
+				cleanupUnresumable()
+				return FetchResult{}, err
+			}
+		}
+		// Atomically replace existing destination file after sync + verification.
+		if err := dir.Rename(partName, f.Name); err != nil {
+			cleanupUnresumable()
+			return FetchResult{}, err
+		}
+		return FetchResult{Format: formatSummary, Info: finalInfo}, nil
 	}
 	// Publish atomically without ever overwriting an existing destination file.
 	if err := dir.Link(partName, f.Name); err != nil {
