@@ -194,7 +194,7 @@ void count_tokens(httplib::Client &cli, int64_t billed_prompt) {
 void api_key(Engine &engine, const Tokenizer &tok, const ServerConfig &scfg, int64_t billed_prompt) {
     ServerConfig kcfg = scfg;
     kcfg.api_key = "sekret";
-    HttpServer keyed(engine, tok, kcfg);
+    HttpServer keyed(&engine, &tok, kcfg);
     const int kport = keyed.bind();
     FAF_CHECK(kport > 0, "failed to bind the keyed server");
     std::thread kthread([&]() { keyed.serve(); });
@@ -254,7 +254,7 @@ int main() {
     scfg.defaults.temperature = 0.0;
     scfg.defaults.top_k = 1;
     scfg.defaults.top_p = 1.0;
-    HttpServer server(engine, tok, scfg);
+    HttpServer server(&engine, &tok, scfg);
     const int port = server.bind();
     FAF_CHECK(port > 0, "failed to bind server");
     std::thread srv_thread([&]() { server.serve(); });
