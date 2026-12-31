@@ -62,28 +62,28 @@ DECODE_HDR_COLOR = "#e5bef7"
 PREFILL_HDR_COLOR = "#b4cbf7"
 PREFILL_PILL_BG = "#252630"
 
-# ── Default 2.3.0 Benchmark Data (1 representative config per family) ────────
+# ── Default 3.0.0 Benchmark Data (1 representative config per family) ────────
 DEFAULT_DATA: dict[str, Any] = {
     "decode_note_left": "prompt-cache = off",
-    "decode_note_right": "q8 KV · gfx1151",
+    "decode_note_right": "bf16 KV · exact",
     "decode_footer_left": "C1 = solo mean (P1–P6) · C16 = aggregate wall tok/s",
     "decode_c1_sub": "1 slot · T = 0.0 · EN mean",
     "decode_c16_sub": "16 slots · T = 0.6 · agg",
     "decode_rows": [
-        {"model": "Qwen4-35B-A3B",      "c1": "134.57", "c16": "396.60", "c16_sum": "482.28"},
-        {"model": "Mistral 5 Nano ht4", "c1": "107.20", "c16": "282.09", "c16_sum": "358.07"},
-        {"model": "Qwen 3.8 FN 125B",   "c1": "90.11",  "c16": "225.35", "c16_sum": "286.73"},
+        {"model": "Qwen4-35B-A3B",      "c1": "134.85", "c16": "339.48", "c16_sum": "405.49"},
+        {"model": "Mistral 5 Nano ht4", "c1": "110.71", "c16": "279.65", "c16_sum": "333.22"},
+        {"model": "Qwen 3.8 FN 125B",   "c1": "95.92",  "c16": "213.29", "c16_sum": "260.22"},
     ],
-    "prefill_note_left": "warm RAM · chunk 8192",
-    "prefill_note_right": "q8 KV · gfx1151",
+    "prefill_note_left": "warm RAM · exact",
+    "prefill_note_right": "bf16 (default) &amp; q8 KV",
     "prefill_heading": "WARM RAM PREFILL",
     "prefill_cols": ["16k ctx", "32k ctx", "128k ctx"],
     "prefill_rows": [
-        {"model": "Qwen4-35B-A3B",      "vals": ["3,948.7", "3,894.5", "3,691.7"], "cold_4k": "3,998.6"},
-        {"model": "Mistral 5 Nano ht4", "vals": ["2,632.0", "2,618.1", "2,465.5"], "cold_4k": "2,598.3"},
-        {"model": "Qwen 3.8 FN 125B",   "vals": ["2,032.9", "2,023.5", "1,970.0"], "cold_4k": "1,634.0"},
+        {"model": "Qwen4-35B-A3B",      "vals": ["3,604.0", "3,478.3", "3,245.2"], "q8": ["3,891.7", "3,818.9", "3,613.4"], "cold_4k": "3,628.2"},
+        {"model": "Mistral 5 Nano ht4", "vals": ["2,915.0", "2,864.0", "2,651.5"], "q8": ["2,906.6", "2,858.1", "2,649.0"], "cold_4k": "2,659.0"},
+        {"model": "Qwen 3.8 FN 125B",   "vals": ["1,876.1", "1,815.4", "1,791.6"], "q8": ["2,025.0", "2,020.3", "1,980.5"], "cold_4k": "1,501.9"},
     ],
-    "prefill_footer": "Cold 4k: Qwen4 3,998.6 · Mistral 5 2,598.3 · Qwen 3.8 1,634.0 tok/s (prompt-cache = off)",
+    "prefill_footer": "Cold 4k (bf16 / q8): Qwen4 3,628 / 3,817 · Mistral 5 2,659 / 2,658 · Qwen 3.8 1,502 / 1,593 tok/s",
 }
 
 # ── Hero Icons (24x24 viewBox, exact geometric centers for optical alignment) ─
@@ -284,23 +284,42 @@ def build_decode(data: dict[str, Any], y0: float, h: float, total_h: float) -> s
 def build_prefill(data: dict[str, Any], y0: float, h: float, total_h: float) -> str:
     cols = data["prefill_cols"]
     rows = data["prefill_rows"]
-    col_x = [556, 696, 836]
+    dual = any(r.get("q8") for r in rows)
+    col_x = [582, 713, 844] if dual else [556, 696, 836]
 
     hdr_els = [
-        f'<text x="298" y="64" font-family="Google Sans" font-size="10.5" font-weight="700" fill="#8b8e9c" letter-spacing="1.0">{data["prefill_heading"]}</text>',
+        f'<text x="298" y="{62 if dual else 64}" font-family="Google Sans" font-size="10.5" font-weight="700" fill="#8b8e9c" letter-spacing="1.0">{data["prefill_heading"]}</text>',
     ]
     for cx, label in zip(col_x, cols):
-        hdr_els.append(f'<rect x="{cx - 92}" y="42" width="100" height="32" rx="10" fill="{PREFILL_PILL_BG}"/>')
-        hdr_els.append(f'<text x="{cx - 42}" y="62.5" font-family="Google Sans" font-size="13" font-weight="700" fill="{PREFILL_HDR_COLOR}" text-anchor="middle">{label}</text>')
+        pw = 98 if dual else 100
+        px = cx - (94 if dual else 92)
+        py = 40 if dual else 42
+        hdr_els.append(f'<rect x="{px}" y="{py}" width="{pw}" height="32" rx="10" fill="{PREFILL_PILL_BG}"/>')
+        hdr_els.append(f'<text x="{px + pw / 2:.1f}" y="{py + 20.5:.1f}" font-family="Google Sans" font-size="13" font-weight="700" fill="{PREFILL_HDR_COLOR}" text-anchor="middle">{label}</text>')
 
     row_els = []
-    for i, r in enumerate(rows):
-        y = 114 + i * 42
-        if i > 0:
-            row_els.append(f'<line x1="298" y1="{y - 26}" x2="844" y2="{y - 26}" stroke="#2e303c" stroke-width="1"/>')
-        row_els.append(f'<text x="298" y="{y}" font-family="Google Sans" font-size="13.5" font-weight="500" fill="#c7cad6">{r["model"]}</text>')
-        for cx, val in zip(col_x, r["vals"]):
-            row_els.append(f'<text x="{cx}" y="{y + 1}" font-family="Google Sans" font-size="20.5" font-weight="700" fill="#eceef5" text-anchor="end">{val}</text>')
+    if dual:
+        for i, r in enumerate(rows):
+            y_top = 114 + i * 56
+            y_bot = y_top + 19
+            if i > 0:
+                row_els.append(f'<line x1="298" y1="{y_top - 24}" x2="844" y2="{y_top - 24}" stroke="#2e303c" stroke-width="1"/>')
+            row_els.append(f'<text x="298" y="{y_top + 7}" font-family="Google Sans" font-size="13.5" font-weight="500" fill="#c7cad6">{r["model"]}</text>')
+            row_els.append(f'<text x="476" y="{y_top}" font-family="Google Sans" font-size="10.5" font-weight="700" fill="{PREFILL_HDR_COLOR}" text-anchor="end">bf16</text>')
+            row_els.append(f'<text x="476" y="{y_bot}" font-family="Google Sans" font-size="10.5" font-weight="600" fill="#8b8e9c" text-anchor="end">q8</text>')
+            q8_vals = r.get("q8") or [""] * len(col_x)
+            for cx, vb, vq in zip(col_x, r["vals"], q8_vals):
+                row_els.append(f'<text x="{cx}" y="{y_top}" font-family="Google Sans" font-size="19" font-weight="700" fill="#eceef5" text-anchor="end">{vb}</text>')
+                if vq:
+                    row_els.append(f'<text x="{cx}" y="{y_bot}" font-family="Google Sans" font-size="13.5" font-weight="500" fill="#9aa1b2" text-anchor="end">{vq}</text>')
+    else:
+        for i, r in enumerate(rows):
+            y = 114 + i * 42
+            if i > 0:
+                row_els.append(f'<line x1="298" y1="{y - 26}" x2="844" y2="{y - 26}" stroke="#2e303c" stroke-width="1"/>')
+            row_els.append(f'<text x="298" y="{y}" font-family="Google Sans" font-size="13.5" font-weight="500" fill="#c7cad6">{r["model"]}</text>')
+            for cx, val in zip(col_x, r["vals"]):
+                row_els.append(f'<text x="{cx}" y="{y + 1}" font-family="Google Sans" font-size="20.5" font-weight="700" fill="#eceef5" text-anchor="end">{val}</text>')
 
     word_y = _centered_baseline("prefill", 54, 700, (32 + (h - 38)) / 2.0)
 
@@ -318,9 +337,9 @@ def build_prefill(data: dict[str, Any], y0: float, h: float, total_h: float) -> 
 
   <rect x="{RX}" y="0" width="{RW}" height="{int(h)}" rx="{RAD}" fill="url(#pre_bg)"/>
   {chr(10).join("  " + e for e in hdr_els)}
-  <line x1="298" y1="84" x2="844" y2="84" stroke="#363847" stroke-width="1"/>
+  <line x1="298" y1="{82 if dual else 84}" x2="844" y2="{82 if dual else 84}" stroke="#363847" stroke-width="1"/>
   {chr(10).join("  " + e for e in row_els)}
-  <text x="298" y="{int(h) - 16}" font-family="Google Sans" font-size="10.5" font-weight="500" fill="#8b8e9c">{data["prefill_footer"]}</text>
+  <text x="298" y="{int(h) - (15 if dual else 16)}" font-family="Google Sans" font-size="{10.0 if dual else 10.5}" font-weight="500" fill="#8b8e9c">{data["prefill_footer"]}</text>
   <rect x="{RX + 0.5}" y="0.5" width="{RW - 1}" height="{int(h) - 1}" rx="{RAD - 0.5}" fill="none" stroke="url(#pre_st)" stroke-width="1"/>
 </svg>
 '''
@@ -352,7 +371,8 @@ def main() -> None:
     # Dynamic vertical sizing so 5–7 model families work automatically without clipping
     h_hero = MIN_H
     h_dec = max(MIN_H, 120 + len(data["decode_rows"]) * 40)
-    h_pre = max(MIN_H, 114 + len(data["prefill_rows"]) * 42)
+    has_dual_pre = any(r.get("q8") for r in data["prefill_rows"])
+    h_pre = max(MIN_H, (124 + len(data["prefill_rows"]) * 56) if has_dual_pre else (114 + len(data["prefill_rows"]) * 42))
     total_h = h_hero + STACK_GAP + h_dec + STACK_GAP + h_pre
 
     svgs = {

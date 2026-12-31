@@ -75,7 +75,7 @@ Read the answer in `choices[0].message.content`, then [connect your client](docs
 
 ## Supported models
 
-With **2.3.0**, get [Hugging Face weights](https://huggingface.co/collections/Cheblan/faf-quantizations) through the installer or [download manually](docs/INSTALL.md#manual-downloads). In newer Web UI builds, use **Models → Download weights** and start the matching profile.
+With **3.0.0**, get [Hugging Face weights](https://huggingface.co/collections/Cheblan/faf-quantizations) through the installer or [download manually](docs/INSTALL.md#manual-downloads). In newer Web UI builds, use **Models → Download weights** and start the matching profile.
 
 | Model | Disk | Context per slot |
 |---|---:|---:|
@@ -92,15 +92,15 @@ Sizes include the tokenizer, vision files and any n-gram table, rounded up to 0.
 Decode throughput splits single-slot greedy (`C1`) and 16-slot aggregate concurrent load (`C16`). Prefill shows warm-RAM throughput across `16k`, `32k` and `128k` context with cold `4k` noted below.
 
 <p align="center">
-  <a href="docs/BENCHMARKS.md"><img src="docs/faf-decode.svg" alt="Decode throughput (C1 solo T=0.0 EN mean vs C16 aggregate T=0.6) in faf 2.3.0" width="100%"></a><br>
-  <a href="docs/BENCHMARKS.md"><img src="docs/faf-prefill.svg" alt="Warm RAM prefill throughput at 16k, 32k, and 128k context (plus cold 4k) in faf 2.3.0" width="100%"></a>
+  <a href="docs/BENCHMARKS.md"><img src="docs/faf-decode.svg" alt="Decode throughput (C1 solo T=0.0 EN mean vs C16 aggregate T=0.6) in faf 3.0.0" width="100%"></a><br>
+  <a href="docs/BENCHMARKS.md"><img src="docs/faf-prefill.svg" alt="Warm RAM prefill throughput at 16k, 32k, and 128k context on BF16 and Q8 KV (plus cold 4k) in faf 3.0.0" width="100%"></a>
 </p>
 
-Measured on a Ryzen AI Max+ 395 with 128 GB LPDDR5X-8533 on Arch Linux, faf **2.3.0**. `C1` = solo greedy `T = 0.0` EN mean (`P1–P6`); `C16` = aggregate wall throughput across 16 concurrent slots at `T = 0.6`; prefill = warm RAM (`chunk = 8192`, Q8 KV, `prompt-cache = off`, Qwen4 n-grams in RAM, Qwen 3.8 n-grams on SSD, Mistral Speedy HT4). Lower-TDP chassis (e.g., 65–95 W mini-PCs) will see lower sustained prefill and multi-slot throughput due to power limits; single-slot decode is mostly memory-bandwidth bound.
+Measured on a Ryzen AI Max+ 395 with 128 GB LPDDR5X-8533 on Arch Linux, faf **3.0.0** (`de89ba5`, `exact` GDN + `bf16x2` attention, zero precision shortcuts). `C1` = solo greedy `T = 0.0` EN mean (`P1–P6`); `C16` = aggregate wall throughput across 16 concurrent slots at `T = 0.6` (`Split-RaBitQ z = 8.5`); prefill = warm RAM on default **BF16 KV** (`chunk = 8192` Qwen / `16384` Mistral 5, `prompt-cache = off`, Qwen4 Speedy n-grams in RAM, Qwen 3.8 n-grams on SSD, Mistral Speedy HT4). With optional **`kv-cache = q8`**, `16k / 32k / 128k` prefill reaches **`3,891.7 / 3,818.9 / 3,613.4`** on Qwen4 Speedy RAM, **`2,906.6 / 2,858.1 / 2,649.0`** on Mistral 5 Speedy HT4, and **`2,025.0 / 2,020.3 / 1,980.5`** on Qwen 3.8 FN. Lower-TDP chassis (e.g., 65–95 W mini-PCs) will see lower sustained prefill and multi-slot throughput due to power limits; single-slot decode is mostly memory-bandwidth bound.
 
-[P1–P6 solo results and concurrency statistics](docs/BENCHMARKS.md) · [Raw runs](docs/benchmarks/2.3.0/) · [Run benchmarks](tools/faf_bench.py)
+[P1–P6 solo results and concurrency statistics](docs/BENCHMARKS.md) · [Raw runs](docs/benchmarks/3.0.0/) · [Run benchmarks](tools/faf_bench.py)
 
-> **Verify-head accuracy audit (`main`):** Subspace-Deflated Split-RaBitQ (`z = 8.5`) was audited across 6.512T `(row, token)` stage evaluations with zero misses, zero NaN/bit-flips, and `0-ULP` Stage-3 parity vs. dense Full Q8. [Architecture](docs/SPLIT_RABITQ.md) · [Audit data](docs/benchmarks/rabitq-tail-audit-20261230/README.md) · [Configuration](docs/CONFIGURATION.md#5-screened-vocabulary-heads).
+> **Verify-head accuracy audit (`3.0.0`):** Subspace-Deflated Split-RaBitQ (`z = 8.5`) was audited across 6.512T `(row, token)` stage evaluations with zero misses, zero NaN/bit-flips, and `0-ULP` Stage-3 parity vs. dense Full Q8. Under wide `top_p=0.95, top_k=20` Qwen sampling at `T = 0.6`, ~27% of flat rows fall back to exact Full Q8 (`~0.4%` on Mistral 5 `min_p=0.005`), accounting for the Qwen `C16` delta vs. `2.3.0`. [Architecture](docs/SPLIT_RABITQ.md) · [Audit data](docs/benchmarks/rabitq-tail-audit-20261230/README.md) · [Configuration](docs/CONFIGURATION.md#5-screened-vocabulary-heads).
 
 ## Connect an agent
 
