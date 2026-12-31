@@ -494,6 +494,25 @@ void test_general_lora_load() {
             "test-q4", "qwen4moe", d, vocab, 2, {true, false}, /*shared_separate=*/true,
             1, 2, 8, 8, /*hq=*/2, /*hkv=1*/1, /*hd=*/4, /*idx_h=*/1, /*idx_d=*/4, /*inter=*/16);
         a.check_model(qspec);
+        // PEFT may use a suffix in target_modules while retaining mlp. in the tensor keys.
+        for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
+            const auto target = "shared_expert." + proj;
+            const bool down = proj == "down_proj";
+            const auto load = [&](const std::string &name, const std::string &config, const std::string &key) {
+                const auto base = "base_model.model.layers.0." + key;
+                const auto json = config_json(r, 8, {{"target_modules", "[\"" + config + "\"]"}});
+                auto adapter = load_lora(make_adapter(tmp, name + proj, json, {
+                    {base + ".lora_A.weight", "BF16", {r, down ? 16 : d}, bytes_of(bf16_of(down ? b_q : a_q))},
+                    {base + ".lora_B.weight", "BF16", {down ? d : 16, r}, bytes_of(bf16_of(down ? a_q : b_q))},
+                }));
+                adapter.check_model(qspec);
+                return adapter.fingerprint;
+            };
+            const auto full = "mlp." + target;
+            const auto expected = load("full", full, full);
+            FAF_CHECK(load("suffix", target, full) == expected && load("short", "0." + target, target) == expected,
+                      "shared expert alias changed the adapter: ", target);
+        }
         const LoraModelSpec bad_spec = make_qwen4_lora_spec(
             "wrong-q4", "qwen4moe", 16, vocab, 2, {true, false}, true,
             1, 2, 8, 8, 2, 1, 4, 1, 4, 16);
