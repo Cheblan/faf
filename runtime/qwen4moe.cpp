@@ -2167,7 +2167,8 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         if (w.bits == 10) kernels::linear_qw(x, w, y, ht4_sc_, M, act, out_act, st);
         else if (wmma && M >= kWmmaMinTokens && st == stream_ && x_packed_.size())
             kernels::linear_qw_wmma_packed(x, x_packed_.get(), w, y, M, act, out_act, st,
-                                           expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                                           expand_ws_.size() ? expand_ws_.get() : nullptr,
+                                           expand_ws_.size() * sizeof(uint16_t));
         else if (wmma && M >= kWmmaMinTokens) kernels::linear_qw_wmma(x, w, y, M, act, out_act, st);
         else kernels::linear_qw(x, w, y, M, act, out_act, st);
         if (vprof_lin) vprof.pop(vsp);
@@ -2603,7 +2604,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 PrefillSpanGuard pg(prof, PrefillProfiler::kDenseLin);
                 const kernels::GdnPrepEpi epi{l.conv_w, reinterpret_cast<uint16_t *>(qkv_.get()),
                                               reinterpret_cast<uint16_t *>(gdn_halo_.get()), D.conv_c,
-                                              x_packed_.get(), expand_ws_.get(),
+                                              x_packed_.get(), expand_ws_.size() ? expand_ws_.get() : nullptr,
                                               expand_ws_.size() * sizeof(uint16_t)};
                 switch (l.in_proj.bits) {
                     case 4: did_gdn_prep = kernels::try_linear_q4_wmma_gdn_prep(u_.get(), l.in_proj.q4, gp, T, epi, stream_); break;
