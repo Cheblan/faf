@@ -149,6 +149,14 @@ Evaluating prefill chunk sizes solely by decode inter-token latency (ITL) is an 
 1. **Primary Metric:** The headline multi-slot metric must always be the **Grand Mean aggregate throughput** across diverse, realistic prompts (P1–P6).
 2. **Peak Throughput Disclosures:** If peak throughput figures are cited (such as up to 159.2 tok/s on P2), the citation MUST explicitly document the underlying Multi-Token Prediction (MTP) draft token acceptance rate (e.g., ~78% on structured mathematical derivation vs ~45% on natural language translation or tool calling).
 
+### 4.8 Precision Policy: Speed From Kernels, Never From Shortcuts
+> **NO PRECISION SHORTCUTS LAW:**
+> Speedups in **faf** MUST come from real hardware/kernel/scheduling/memory engineering (LDS alignment, bank-conflict elimination, VGPR budgeting, wave occupancy, operator fusion, nontemporal streaming, arithmetic scheduling) — **never** by downgrading compute precision or introducing lossy fast-math shortcuts.
+
+1. **Always-On Exact Compute Paths:** All three model families unconditionally run full-precision compute paths (`Option 1B` scaled `FP16 hi+lo` GDN, `~2.19e-7` rel L2 vs FP32 per-token ref, `0.0` replay error; `bf16x2` `P_hi + P_lo` attention; FP32 GDP scan). The retired `gdn-precision` (`half-u`/`half`/`fast`), `attention-precision` (`bf16` 1-term), and `gdp-precision` flags are **removed** (warn and ignored for backwards config compatibility) and MUST NOT be reintroduced.
+2. **Default KV Cache Precision:** `kv-cache = bf16` is the default across `server_config`, `deploy/*.conf`, WebUI, and TUI. `kv-cache = q8` remains an explicit user opt-in solely for trading KV quality (`~7e-4` KLD on Mistral 5) for 2× lower KV memory footprint and higher long-context prefill on Qwen 3.8 / Qwen 4.
+3. **Rule for Future PRs:** Never propose or merge an optimization that lowers activation, accumulator, probability, or state precision to buy throughput. If an exact path is slower than an old shortcut, optimize the kernel until the exact path matches or beats it at `0` spills and `0-ULP` parity.
+
 ---
 
 ## 5. The 6 Standardized Test Prompts

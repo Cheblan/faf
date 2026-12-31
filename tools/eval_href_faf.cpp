@@ -114,13 +114,9 @@ int main(int argc, char **argv) {
     KvFormat kv = parse_kv_format(kv_str);
     Qwen4ExpSession session(model, seq_len + 128, seq_len + 128, PrefillMath::WmmaBf16, false, kv, 1);
     PrecisionOptions prec;
-    if (prec_str == "exact") {
-        prec.gdn = kernels::DrPrecision::Exact;
-        prec.attention = kernels::AttnPrecision::Exact;
-    } else {
-        prec.gdn = kernels::DrPrecision::HalfU;
-        prec.attention = kernels::AttnPrecision::Fast;
-    }
+    prec.gdn = kernels::DrPrecision::Exact;
+    prec.attention = kernels::AttnPrecision::Exact;
+    (void)prec_str;
     session.set_precision(prec);
 
     std::vector<int32_t> ref_ids((size_t)K);

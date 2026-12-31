@@ -123,12 +123,9 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 
 ---
 
-### 2.5 Compute Precision
+### 2.5 Compute Precision (Retired Options)
 
-| Key | Type | Options | Default | Description |
-| :--- | :---: | :---: | :---: | :--- |
-| `gdn-precision` | `Text` | `half-u`, `half`, `fast`, `exact` | `half-u` | Precision for GDN linear attention recurrent gates: `half-u` (FP16 inputs with FP32 accumulator via WMMA, U-path products as F16 hi + lo), `half` (one F16 product), `fast` (one BF16 product), or `exact` (BF16 hi + lo products). |
-| `attention-precision` | `Text` | `bf16`, `bf16x2` (aliases `fast`, `exact`) | `bf16` | Precision for QSA windowed attention and Mistral 5 DSA sparse attention prefill kernels (`P * V`): `bf16` (alias `fast`; P as one BF16 term) or `bf16x2` (alias `exact`; P as BF16 hi + lo products). Mistral 5 DSA uses the `Bc=128` register-K WMMA v2 kernel for both `kv-cache=q8` and `kv-cache=bf16` across both precision modes. |
+**`gdn-precision`, `attention-precision`, and `gdp-precision` have been removed.** All model families now unconditionally run exact compute paths (scaled `FP16 hi+lo` GDN Option 1B, `bf16x2` attention `P_hi + P_lo`, and exact FP32 GDP scan). Passing any of these legacy keys in a config file or on the CLI logs a startup warning and is ignored. The default KV cache format is `kv-cache = bf16` (`q8` remains an explicit opt-in).
 
 ---
 
@@ -288,12 +285,8 @@ chunk = 8192
 chunk-shared = 512
 prefill-yield = 4
 
-# --- Precision / speed ---
-gdn-precision = half-u
-attention-precision = bf16
-
 # --- K/V cache ---
-kv-cache = q8
+kv-cache = bf16
 
 # --- MTP drafting ---
 mtp = on
@@ -376,12 +369,8 @@ chunk = 8192
 chunk-shared = 512
 prefill-yield = 4
 
-# --- Precision / speed ---
-gdn-precision = half-u
-attention-precision = bf16
-
 # --- K/V cache ---
-kv-cache = q8
+kv-cache = bf16
 
 # --- MTP drafting ---
 mtp = on
@@ -462,9 +451,8 @@ chunk = 16384
 chunk-shared = 512
 prefill-yield = 4
 
-# --- K/V cache & prefill precision ---
-kv-cache = q8
-attention-precision = bf16
+# --- K/V cache ---
+kv-cache = bf16
 
 # --- Vision ---
 vision = /models/NemoChonk-Nano-95B-A7B-Preview-faf/vision.faf

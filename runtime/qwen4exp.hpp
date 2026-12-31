@@ -285,9 +285,8 @@ using Qwen4ExpProbe =
 // Decode (and forwards below kWmmaMinTokens / kGroupedMinTokens) is the same either way.
 enum class PrefillMath { WmmaBf16 };
 
-// Per-step precision / speed choices (the server's gdn-precision and attention-precision). The defaults
-// are the exact math; every non-default choice changes the numbers a forward produces, so it is part of the prompt
-// cache's state fingerprint and of every logged result.
+// Legacy precision options struct (gdn-precision / attention-precision were retired; kernels always run Exact / BF16x2).
+// Retained in API and prompt-cache fingerprint compatibility until enum cleanup.
 struct PrecisionOptions {
     kernels::DrPrecision gdn = kernels::DrPrecision::Exact;          // the prefill delta rule's products
     kernels::AttnPrecision attention = kernels::AttnPrecision::Exact;  // the prefill attention's P * V
