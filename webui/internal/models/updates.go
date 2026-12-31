@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -49,6 +50,7 @@ type UpdateTarget struct {
 type UpdateItem struct {
 	ID              string   `json:"id,omitempty"`
 	Dir             string   `json:"dir"`
+	LocalDir        string   `json:"local_dir,omitempty"`
 	Name            string   `json:"name"`
 	Repo            string   `json:"repo"`
 	TrackRef        string   `json:"track_ref"`
@@ -80,20 +82,30 @@ func BuildFallbackTargets(local []LocalModel) []UpdateTarget {
 		if !ok {
 			continue
 		}
+		var root *os.Root
+		if lm.Path != "" {
+			root, _ = os.OpenRoot(lm.Path)
+		}
 		files := make([]ManifestFile, 0, len(entry.Files))
 		for _, fn := range entry.Files {
+			if !ValidFilename(fn) {
+				continue
+			}
 			mf := ManifestFile{Name: fn}
-			if lm.Path != "" {
-				if info, err := os.Stat(filepath.Join(lm.Path, fn)); err == nil && info.Mode().IsRegular() {
+			if root != nil {
+				if info, err := root.Stat(fn); err == nil && info.Mode().IsRegular() {
 					mf.Size = info.Size()
 				}
 			}
 			files = append(files, mf)
 		}
+		if root != nil {
+			_ = root.Close()
+		}
 		fallback = append(fallback, UpdateTarget{
 			ID:       entry.ID,
 			Dir:      entry.Dir,
-			LocalDir: lm.Path,
+			LocalDir: filepath.Clean(lm.Path),
 			Name:     entry.Name,
 			Repo:     entry.Repo,
 			TrackRef: "main",
@@ -103,8 +115,11 @@ func BuildFallbackTargets(local []LocalModel) []UpdateTarget {
 	return fallback
 }
 
-func hashLocalSmallFile(path string, maxBytes int64) (sha256Hex, blobSHA1Hex string, size int64, ok bool) {
-	info, err := os.Stat(path)
+func hashLocalSmallFileRoot(root *os.Root, name string, maxBytes int64) (sha256Hex, blobSHA1Hex string, size int64, ok bool) {
+	if root == nil || !ValidFilename(name) {
+		return "", "", 0, false
+	}
+	info, err := root.Stat(name)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", "", 0, false
 	}
@@ -112,7 +127,7 @@ func hashLocalSmallFile(path string, maxBytes int64) (sha256Hex, blobSHA1Hex str
 	if size > maxBytes {
 		return "", "", size, false
 	}
-	f, err := os.Open(path)
+	f, err := root.Open(name)
 	if err != nil {
 		return "", "", size, false
 	}
@@ -193,8 +208,16 @@ func CheckUpdates(ctx context.Context, client *http.Client, base string, scanRoo
 			if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
 				continue
 			}
-			fullDir := filepath.Join(scanRoot, de.Name())
-			raw, err := os.ReadFile(filepath.Join(fullDir, MetaFile))
+			fullDir := filepath.Clean(filepath.Join(scanRoot, de.Name()))
+			if seen[fullDir] {
+				continue
+			}
+			root, err := os.OpenRoot(fullDir)
+			if err != nil {
+				continue
+			}
+			raw, err := root.ReadFile(MetaFile)
+			_ = root.Close()
 			if err != nil {
 				continue
 			}
@@ -212,7 +235,10 @@ func CheckUpdates(ctx context.Context, client *http.Client, base string, scanRoo
 				Files:      mm.Files,
 			}
 			for _, fb := range fallback {
-				if fb.Dir == de.Name() && strings.EqualFold(fb.Repo, mm.Repo) {
+				fbPath := filepath.Clean(fb.LocalDir)
+				samePath := fb.LocalDir != "" && fbPath == fullDir
+				sameFallback := fb.LocalDir == "" && fb.Dir == de.Name()
+				if (samePath || sameFallback) && strings.EqualFold(fb.Repo, mm.Repo) {
 					t.ID = fb.ID
 					if fb.Name != "" {
 						t.Name = fb.Name
@@ -220,28 +246,44 @@ func CheckUpdates(ctx context.Context, client *http.Client, base string, scanRoo
 					break
 				}
 			}
-			seen[de.Name()] = true
+			seen[fullDir] = true
 			targets = append(targets, t)
 		}
 	}
 
 	// Add fallback targets (installed catalog bundles without .faf-model.json yet).
 	for _, fb := range fallback {
-		if seen[fb.Dir] || strings.TrimSpace(fb.Repo) == "" {
+		if strings.TrimSpace(fb.Repo) == "" {
 			continue
 		}
+		key := fb.LocalDir
+		if key != "" {
+			key = filepath.Clean(key)
+		} else {
+			key = fb.Dir
+		}
+		if seen[key] {
+			continue
+		}
+		fb.LocalDir = filepath.Clean(fb.LocalDir)
+		if key != fb.Dir && fb.LocalDir == "." {
+			fb.LocalDir = ""
+		}
 		fb.TrackRef = DefaultTrackRef(fb.TrackRef)
-		seen[fb.Dir] = true
+		seen[key] = true
 		targets = append(targets, fb)
 	}
 
 	items := make([]UpdateItem, 0, len(targets))
 	repoCache := make(map[string]HFRepoInfo)
 	repoErrs := make(map[string]error)
+	var rateLimitErr error
+
 	for _, t := range targets {
 		item := UpdateItem{
 			ID:         t.ID,
 			Dir:        t.Dir,
+			LocalDir:   t.LocalDir,
 			Name:       t.Name,
 			Repo:       t.Repo,
 			TrackRef:   t.TrackRef,
@@ -252,11 +294,18 @@ func CheckUpdates(ctx context.Context, client *http.Client, base string, scanRoo
 		info, ok := repoCache[key]
 		err := repoErrs[key]
 		if !ok && err == nil {
-			info, err = ResolveRepoRef(ctx, client, base, t.Repo, t.TrackRef)
-			if err != nil {
-				repoErrs[key] = err
+			if rateLimitErr != nil {
+				err = rateLimitErr
 			} else {
-				repoCache[key] = info
+				info, err = ResolveRepoRef(ctx, client, base, t.Repo, t.TrackRef)
+				if err != nil {
+					repoErrs[key] = err
+					if errors.Is(err, ErrRateLimited) {
+						rateLimitErr = err
+					}
+				} else {
+					repoCache[key] = info
+				}
 			}
 		}
 		if err != nil {
@@ -273,16 +322,28 @@ func CheckUpdates(ctx context.Context, client *http.Client, base string, scanRoo
 		localDir := t.LocalDir
 		if localDir == "" {
 			for _, sr := range scanRoots {
+				if strings.TrimSpace(sr) == "" || !ValidDirName(t.Dir) {
+					continue
+				}
 				cand := filepath.Join(sr, t.Dir)
 				if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
-					localDir = cand
+					localDir = filepath.Clean(cand)
+					item.LocalDir = localDir
 					break
 				}
 			}
 		}
+		var localRoot *os.Root
+		if localDir != "" {
+			localRoot, _ = os.OpenRoot(localDir)
+		}
+
 		var changed []string
-		exactCompared, sizeCompared := 0, 0
+		exactCompared, sizeOnlyNoHash := 0, 0
 		for _, lf := range t.Files {
+			if !ValidFilename(lf.Name) {
+				continue
+			}
 			rf, ok := remoteByName[lf.Name]
 			if !ok {
 				continue
@@ -291,12 +352,8 @@ func CheckUpdates(ctx context.Context, client *http.Client, base string, scanRoo
 			if rf.LFS != nil {
 				remSHA = rf.LFS.SHA256
 			}
-			localPath := ""
-			if localDir != "" {
-				localPath = filepath.Join(localDir, lf.Name)
-			}
-			if lf.Size <= 0 && localPath != "" {
-				if fi, err := os.Stat(localPath); err == nil && fi.Mode().IsRegular() {
+			if lf.Size <= 0 && localRoot != nil {
+				if fi, err := localRoot.Stat(lf.Name); err == nil && fi.Mode().IsRegular() {
 					lf.Size = fi.Size()
 				}
 			}
@@ -306,52 +363,65 @@ func CheckUpdates(ctx context.Context, client *http.Client, base string, scanRoo
 				if !strings.EqualFold(lf.SHA256, remSHA) {
 					changed = append(changed, lf.Name)
 				}
-			case remSHA != "" && localPath != "" && lf.Size > 0 && lf.Size <= maxInlineHashBytes:
-				if gotSHA256, _, _, ok := hashLocalSmallFile(localPath, maxInlineHashBytes); ok {
+			case remSHA != "" && localRoot != nil && lf.Size > 0 && lf.Size <= maxInlineHashBytes:
+				if gotSHA256, _, _, ok := hashLocalSmallFileRoot(localRoot, lf.Name, maxInlineHashBytes); ok {
 					exactCompared++
 					if !strings.EqualFold(gotSHA256, remSHA) {
 						changed = append(changed, lf.Name)
 					}
 				} else if rf.Size > 0 {
-					sizeCompared++
+					sizeOnlyNoHash++
 					if lf.Size != rf.Size {
 						changed = append(changed, lf.Name)
 					}
 				}
-			case remSHA == "" && rf.BlobID != "" && localPath != "" && lf.Size > 0 && lf.Size <= maxInlineHashBytes:
-				if _, gotBlob, _, ok := hashLocalSmallFile(localPath, maxInlineHashBytes); ok && gotBlob != "" {
+			case remSHA == "" && rf.BlobID != "" && localRoot != nil && lf.Size > 0 && lf.Size <= maxInlineHashBytes:
+				if _, gotBlob, _, ok := hashLocalSmallFileRoot(localRoot, lf.Name, maxInlineHashBytes); ok && gotBlob != "" {
 					exactCompared++
 					if !strings.EqualFold(gotBlob, rf.BlobID) {
 						changed = append(changed, lf.Name)
 					}
 				} else if rf.Size > 0 {
-					sizeCompared++
+					sizeOnlyNoHash++
 					if lf.Size != rf.Size {
 						changed = append(changed, lf.Name)
 					}
 				}
 			case rf.Size > 0 && lf.Size > 0:
-				sizeCompared++
+				sizeOnlyNoHash++
 				if lf.Size != rf.Size {
 					changed = append(changed, lf.Name)
 				}
 			}
 		}
+		if localRoot != nil {
+			_ = localRoot.Close()
+		}
+
+		sameCommit := t.CurrentSHA != "" && info.SHA != "" && strings.EqualFold(t.CurrentSHA, info.SHA)
 		switch {
 		case len(changed) > 0:
 			item.UpdateAvailable = true
 			item.ChangedFiles = changed
-		case exactCompared == 0 && t.CurrentSHA != "" && info.SHA != "" && !strings.EqualFold(t.CurrentSHA, info.SHA):
+		case sameCommit:
+			// Exact same commit SHA: guaranteed up to date.
+		case sizeOnlyNoHash > 0:
+			item.Unverified = true
+			if t.CurrentSHA == "" || info.SHA == "" {
+				item.Note = "no local manifest; file sizes match only (update/verify to track checksums)"
+			} else {
+				item.Note = "new commit, but file size matches (no SHA-256 published)"
+			}
+		case exactCompared > 0:
+			// Every compared file matched exact SHA-256 or Git Blob SHA-1.
+		case t.CurrentSHA != "" && info.SHA != "" && !sameCommit:
 			item.UpdateAvailable = true
 			if len(t.CurrentSHA) > 7 && len(info.SHA) > 7 {
 				item.ChangedFiles = []string{t.CurrentSHA[:7] + " → " + info.SHA[:7]}
 			} else {
 				item.ChangedFiles = []string{"new revision"}
 			}
-		case sizeCompared > 0 && (t.CurrentSHA == "" || info.SHA == ""):
-			item.Unverified = true
-			item.Note = "no local manifest; file sizes match only (re-pull/update to track checksums)"
-		case exactCompared == 0 && (t.CurrentSHA == "" || info.SHA == ""):
+		default:
 			item.Error = "no local manifest or file size/checksum to compare"
 		}
 		items = append(items, item)

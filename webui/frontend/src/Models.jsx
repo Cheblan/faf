@@ -724,7 +724,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
           <Alert severity={avail.length ? 'warning' : failed.length ? 'error' : 'info'} onClose={() => setUpdModels(null)} sx={{ mb: 1.5 }}>
             <Box sx={{ display: 'grid', gap: 0.75 }}>
               {avail.map((m) => (
-                <Box key={m.dir} sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                <Box key={m.local_dir || m.dir} sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
                   <Typography variant="body2" sx={{ fontWeight: 600 }}>
                     {m.name}
                   </Typography>
@@ -736,7 +736,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
                       size="small"
                       variant="contained"
                       color="warning"
-                      onClick={() => (m.id ? downloads.show?.(m.id) : downloads.show?.('', false, { repo: m.repo }))}
+                      onClick={() => (m.id ? downloads.show?.(m.id, false, { replace: true }) : downloads.show?.('', false, { repo: m.repo, replace: true }))}
                     >
                       Review update
                     </Button>
@@ -744,7 +744,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
                 </Box>
               ))}
               {unverified.map((m) => (
-                <Box key={m.dir} sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                <Box key={m.local_dir || m.dir} sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
                   <Typography variant="body2" sx={{ fontWeight: 600 }}>
                     {m.name}
                   </Typography>
@@ -754,7 +754,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
                 </Box>
               ))}
               {failed.map((m) => (
-                <Typography key={m.dir} variant="caption" color="error">
+                <Typography key={m.local_dir || m.dir} variant="caption" color="error">
                   {m.name}: {m.error}
                 </Typography>
               ))}

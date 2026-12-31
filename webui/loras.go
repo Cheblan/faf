@@ -237,7 +237,16 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 	defer a.actionMu.Unlock()
 	a.profileMu.Lock()
 	defer a.profileMu.Unlock()
-	dirName, destDir := loras.ResolveDir(managed, repo, sub)
+	var dirName, destDir string
+	if reqDir := strings.TrimSpace(req.Dir); reqDir != "" {
+		if reqDir == "." || reqDir == ".." || strings.HasPrefix(reqDir, ".") || strings.ContainsAny(reqDir, `/\`) {
+			return fail(http.StatusBadRequest, "invalid LoRA directory name %q", reqDir)
+		}
+		dirName = reqDir
+		destDir = filepath.Join(managed, reqDir)
+	} else {
+		dirName, destDir = loras.ResolveDir(managed, repo, sub)
+	}
 	if other := a.loraInUseLocked(destDir); other != "" {
 		return fail(http.StatusConflict, "%s is currently using this LoRA; stop the engine first", other)
 	}
@@ -377,15 +386,21 @@ func (a *app) listLocalLoras(arch, profileName, weightsPath, modelID string) map
 }
 
 func (a *app) checkLoraUpdates(ctx context.Context) loras.UpdateCheckResponse {
-	managedRoot := a.loras.managedRoot(a)
-	var scanDirs []string
-	if p := a.paths(); p != nil {
-		if raw, ok := p["lora"].([]string); ok {
-			scanDirs = raw
+	val, err := a.loras.getClient().DoOnce(ctx, "check-updates", func() (any, error) {
+		managedRoot := a.loras.managedRoot(a)
+		var scanDirs []string
+		if p := a.paths(); p != nil {
+			if raw, ok := p["lora"].([]string); ok {
+				scanDirs = raw
+			}
 		}
+		entries := loras.ListLocal(scanDirs, managedRoot, nil)
+		return a.loras.getClient().CheckUpdates(ctx, entries), nil
+	})
+	if err != nil {
+		return loras.UpdateCheckResponse{Items: []loras.UpdateItem{}, RateLimit: a.loras.snapshotRateLimit()}
 	}
-	entries := loras.ListLocal(scanDirs, managedRoot, nil)
-	return a.loras.getClient().CheckUpdates(ctx, entries)
+	return val.(loras.UpdateCheckResponse)
 }
 
 func (a *app) deleteLocalLora(dirName string) error {

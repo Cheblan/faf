@@ -56,13 +56,15 @@ func sha256File(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-func gitBlobSHA1File(path string) (string, int64, error) {
+const maxInlineWeightsBlobBytes = 64 << 20
+
+func gitBlobSHA1File(path string, maxBytes int64) (string, int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", 0, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > ConfigMaxBytes {
-		return "", info.Size(), errors.New("config file invalid or exceeds safety limit")
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return "", info.Size(), errors.New("file invalid or exceeds safety limit")
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -202,8 +204,14 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 			}
 		}
 
+		if remW == nil && remC == nil {
+			item.Error = fmt.Sprintf("LoRA files not found at %s (removed or renamed on Hugging Face)", trackRef)
+			items = append(items, item)
+			continue
+		}
+
 		var changed []string
-		weightsCompared, configCompared := false, false
+		weightsExact, weightsSizeOnly, configExact, configSizeOnly := false, false, false, false
 		if remW != nil && remW.LFS != nil && remW.LFS.SHA256 != "" {
 			item.LatestWeightsSHA = remW.LFS.SHA256
 			if item.CurrentWeightsSHA == "" {
@@ -212,9 +220,30 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 				}
 			}
 			if item.CurrentWeightsSHA != "" {
-				weightsCompared = true
+				weightsExact = true
 				if !strings.EqualFold(item.CurrentWeightsSHA, remW.LFS.SHA256) {
 					changed = append(changed, "adapter_model.safetensors")
+				}
+			}
+		} else if remW != nil && remW.BlobID != "" {
+			wPath := filepath.Join(e.Path, "adapter_model.safetensors")
+			if got, _, err := gitBlobSHA1File(wPath, maxInlineWeightsBlobBytes); err == nil {
+				weightsExact = true
+				if !strings.EqualFold(got, remW.BlobID) {
+					changed = append(changed, "adapter_model.safetensors")
+				}
+			} else if remW.Size > 0 {
+				localWSize := meta.WeightsSize
+				if localWSize <= 0 {
+					if info, serr := os.Stat(wPath); serr == nil && info.Mode().IsRegular() {
+						localWSize = info.Size()
+					}
+				}
+				if localWSize > 0 {
+					weightsSizeOnly = true
+					if remW.Size != localWSize {
+						changed = append(changed, "adapter_model.safetensors")
+					}
 				}
 			}
 		} else if remW != nil && remW.Size > 0 {
@@ -225,7 +254,7 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 				}
 			}
 			if localWSize > 0 {
-				weightsCompared = true
+				weightsSizeOnly = true
 				if remW.Size != localWSize {
 					changed = append(changed, "adapter_model.safetensors")
 				}
@@ -243,21 +272,21 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 					}
 				}
 				if localCSHA != "" {
-					configCompared = true
+					configExact = true
 					if !strings.EqualFold(localCSHA, remC.LFS.SHA256) {
 						changed = append(changed, "adapter_config.json")
 					}
 				}
 			case remC.BlobID != "":
-				if got, _, err := gitBlobSHA1File(cfgPath); err == nil {
-					configCompared = true
+				if got, _, err := gitBlobSHA1File(cfgPath, ConfigMaxBytes); err == nil {
+					configExact = true
 					if !strings.EqualFold(got, remC.BlobID) {
 						changed = append(changed, "adapter_config.json")
 					}
 				}
 			case remC.Size > 0:
 				if info, err := os.Stat(cfgPath); err == nil && info.Mode().IsRegular() {
-					configCompared = true
+					configSizeOnly = true
 					if info.Size() != remC.Size {
 						changed = append(changed, "adapter_config.json")
 					}
@@ -265,17 +294,30 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 			}
 		}
 
-		haveFileComparison := (weightsCompared || configCompared) &&
-			(remW == nil || weightsCompared) &&
-			(remC == nil || configCompared)
-		if len(changed) > 0 {
+		sameCommit := item.CurrentSHA != "" && item.LatestSHA != "" && strings.EqualFold(item.CurrentSHA, item.LatestSHA)
+		allExact := (weightsExact || configExact) &&
+			(remW == nil || weightsExact) &&
+			(remC == nil || configExact)
+		switch {
+		case len(changed) > 0:
 			item.UpdateAvailable = true
 			item.ChangedFiles = changed
-		} else if haveFileComparison {
+		case sameCommit:
+			// Exact same commit SHA: guaranteed up to date.
+		case weightsSizeOnly || configSizeOnly:
+			item.Unverified = true
+			if item.CurrentSHA == "" {
+				item.Note = "non-LFS file matched size only"
+			} else {
+				item.Note = "new commit, but non-LFS file size matches"
+			}
+		case allExact:
 			item.UpdateAvailable = false
-		} else if item.CurrentSHA != "" && item.LatestSHA != "" && !strings.EqualFold(item.CurrentSHA, item.LatestSHA) {
+		case item.CurrentSHA != "" && item.LatestSHA != "" && !sameCommit:
 			item.UpdateAvailable = true
 			item.ChangedFiles = []string{fmt.Sprintf("commit %s → %s", shortSHA(item.CurrentSHA), shortSHA(item.LatestSHA))}
+		default:
+			item.Error = "no local checksum or revision metadata to compare"
 		}
 		items = append(items, item)
 	}

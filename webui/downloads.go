@@ -62,6 +62,7 @@ type downloadJob struct {
 	ID         string `json:"id"`
 	State      string `json:"state"`
 	VerifyOnly bool   `json:"verify_only"`
+	Replace    bool   `json:"replace,omitempty"`
 	Phase      string `json:"phase"`
 	File       string `json:"file"`
 	Bytes      int64  `json:"bytes"`
@@ -77,6 +78,7 @@ type downloadRequest struct {
 	Weights    string `json:"weights"`
 	URL        string `json:"url"`
 	VerifyOnly bool   `json:"verify_only"`
+	Replace    bool   `json:"replace,omitempty"`
 }
 
 type hfRepoInfo struct {
@@ -106,6 +108,8 @@ type downloadManager struct {
 	job            downloadJob
 	cancel         context.CancelFunc
 	repoCache      map[string]cachedRepo
+	checkDone      chan struct{}
+	checkLast      models.UpdateCheckResponse
 }
 
 func (d *downloadManager) apiBase() string {
@@ -594,14 +598,24 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		m.Files = slices.Clone(m.Files)
 	}
 
+	if req.VerifyOnly && req.Replace {
+		return fail(400, "cannot combine verify_only and replace")
+	}
+	if req.Replace {
+		targetDir := filepath.Join(a.defaultScanDirs()[0], m.Dir)
+		if who := a.modelDirInUseLocked(targetDir); who != "" {
+			return fail(409, "%s is currently using this model; stop the engine first", who)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	d.cancel = cancel
-	d.job = downloadJob{ID: m.ID, State: "downloading", VerifyOnly: req.VerifyOnly, Phase: "resolving", Total: m.Size}
+	d.job = downloadJob{ID: m.ID, State: "downloading", VerifyOnly: req.VerifyOnly, Replace: req.Replace, Phase: "resolving", Total: m.Size}
 	unlock()
 
 	a.actions.Go(func() {
 		defer cancel()
-		err := d.runJob(ctx, a.defaultScanDirs()[0], &m, req.VerifyOnly)
+		err := d.runJob(ctx, a.defaultScanDirs()[0], &m, req.VerifyOnly, req.Replace)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.cancel = nil
@@ -663,7 +677,7 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 	return nil
 }
 
-func (d *downloadManager) runJob(ctx context.Context, root string, m *modelBundle, verifyOnly bool) error {
+func (d *downloadManager) runJob(ctx context.Context, root string, m *modelBundle, verifyOnly, replace bool) error {
 	if !verifyOnly {
 		info, err := d.resolveRepoRef(ctx, m.Repo, m.pinnedRef)
 		if err != nil {
@@ -688,7 +702,7 @@ func (d *downloadManager) runJob(ctx context.Context, root string, m *modelBundl
 		d.job.Total = m.Size
 		d.mu.Unlock()
 	}
-	return d.fetch(ctx, root, m, verifyOnly)
+	return d.fetch(ctx, root, m, verifyOnly, replace)
 }
 
 func firstWeightsName(files []modelFile) string {
@@ -881,14 +895,16 @@ func (m *modelBundle) inspect(base *os.Root) error {
 	return nil
 }
 
-func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle, verifyOnly bool) error {
+func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle, verifyOnly, replace bool) error {
 	base, err := openModelRoot(root)
 	if err != nil {
 		return err
 	}
 	defer base.Close()
-	if err := m.inspect(base); err != nil {
-		return err
+	if !replace {
+		if err := m.inspect(base); err != nil {
+			return err
+		}
 	}
 	if verifyOnly && !m.Installed {
 		return errors.New("the bundle is incomplete. Download missing files before verifying")
@@ -914,7 +930,7 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 		d.mu.Lock()
 		d.job.File, d.job.Phase = f.Name, "checking"
 		d.mu.Unlock()
-		formatSummary, err := d.fetchFile(ctx, dir, prefix+url.PathEscape(f.Name), m.Revision, f, verifyOnly)
+		formatSummary, err := d.fetchFile(ctx, dir, prefix+url.PathEscape(f.Name), m.Revision, f, verifyOnly, replace)
 		if err != nil {
 			return fmt.Errorf("%s: %w", f.Name, err)
 		}
@@ -923,16 +939,19 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 		}
 	}
 	if !verifyOnly {
-		_ = writeModelManifest(dir, m)
+		if err := writeModelManifest(dir, m); err != nil {
+			return fmt.Errorf("write %s: %w", models.MetaFile, err)
+		}
 	}
 	return nil
 }
 
-func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, f *modelFile, verifyOnly bool) (string, error) {
+func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, f *modelFile, verifyOnly, replace bool) (string, error) {
 	mf := models.File{Name: f.Name, Size: f.Size, SHA256: f.SHA256}
 	res, err := models.FetchFile(ctx, dir, downloadURL, revision, &mf, models.FetchConfig{
 		Client:     &d.client,
 		VerifyOnly: verifyOnly,
+		Replace:    replace,
 		Retry:      true,
 		Streams:    models.ResolveStreams(0),
 		Bearer:     os.Getenv("HF_TOKEN"),

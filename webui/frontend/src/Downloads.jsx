@@ -43,6 +43,7 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
   const [collection, setCollection] = useState();
   const [directRepo, setDirectRepo] = useState('');
   const [openTab, setOpenTab] = useState('presets');
+  const [updateMode, setUpdateMode] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
@@ -92,10 +93,12 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
 
   function show(id, setup = false, opts = {}) {
     setFromSetup(setup);
+    setUpdateMode(Boolean(opts.replace));
     if (opts.repo) {
       setDirectRepo(opts.repo);
       setOpenTab('direct');
     } else {
+      setDirectRepo('');
       setOpenTab(opts.tab || 'presets');
     }
     if (!busy) select(id || selected);
@@ -139,7 +142,7 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
     }
   }, running ? 1000 : 5000, !disabled && !busy && (open || running || !catalog), open);
 
-  async function submit() {
+  async function submit({ replace = false } = {}) {
     if (busy || !model) return;
     // A poll started before this action must not undo its response.
     revision.current++;
@@ -148,10 +151,12 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
     setSelected(model.id);
     try {
       const body = { id: model.id };
-      if (model.installed && !running) body.verify_only = true;
+      if (replace && !running) body.replace = true;
+      else if (model.installed && !running) body.verify_only = true;
       const next = await api(running ? '/api/downloads/cancel' : '/api/downloads', { method: 'POST', body });
       setCatalog(next);
-      if (!running && next.job && (!model.installed || (body.verify_only && next.job.state === 'complete'))) onStarted?.();
+      if (replace) setUpdateMode(false);
+      if (!running && next.job && (!model.installed || replace || (body.verify_only && next.job.state === 'complete'))) onStarted?.();
       if (next.job?.state === 'complete') refresh();
     } catch (e) {
       setError(e.message);
@@ -167,8 +172,9 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
     setBusy(true);
     setError('');
     try {
-      const next = await api('/api/downloads', { method: 'POST', body: { repo, weights, revision: pinnedRevision, url } });
+      const next = await api('/api/downloads', { method: 'POST', body: { repo, weights, revision: pinnedRevision, url, ...(updateMode ? { replace: true } : {}) } });
       setCatalog(next);
+      setUpdateMode(false);
       if (next.job) onStarted?.();
       if (next.job?.id) setSelected(next.job.id);
       return true;
@@ -185,7 +191,7 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
 
   return {
     open, show, close: () => setOpen(false), forProfile, select, submit, startCustom, clearError, collection, setCollection,
-    directRepo, setDirectRepo, openTab,
+    directRepo, setDirectRepo, openTab, updateMode,
     catalog, model, matches, suggested, job, running, phase, percent, error, loadError, busy,
   };
 }
@@ -217,12 +223,23 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
       : ['missing', 'unavailable'].includes(engine?.status) ? 'Check the engine connection in Models before starting.'
       : !stopped ? 'Manage the running engine in Models.' : '');
 
-  // Reveal progress or errors after a user scrolls down to inspect the files.
+  const wasOpen = useRef(false);
+  // Sync initial tab only on dialog open; force presets if a job/error needs attention.
   useEffect(() => {
-    if (!open || running) setTab('presets');
-    else setTab(downloads.openTab || 'presets');
+    if (open && !wasOpen.current) {
+      setTab(running ? 'presets' : (downloads.openTab || 'presets'));
+    } else if (!open || running) {
+      setTab('presets');
+    }
+    wasOpen.current = open;
     if (open) contentRef.current?.scrollTo(0, 0);
-  }, [open, running, problem, loadError, downloads.openTab]);
+  }, [open, running, downloads.openTab]);
+  useEffect(() => {
+    if (open && (problem || loadError) && tab !== 'direct') {
+      setTab('presets');
+      contentRef.current?.scrollTo(0, 0);
+    }
+  }, [problem, loadError]);
 
   function closeCollection(id) {
     if (id) select(id);
@@ -401,15 +418,16 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               Start
             </Button>
           )}
-          {onPresets && model && !verified && (
+          {onPresets && model && (!verified || downloads.updateMode) && (
             <Button
               variant="contained"
-              color={running ? 'error' : 'primary'}
+              color={running ? 'error' : downloads.updateMode && model.installed ? 'warning' : 'primary'}
               loading={busy}
               disabled={disabled || (!running && (Boolean(loadError) || (!model.installed && Boolean(model.blocked))))}
-              onClick={submit}
+              onClick={() => submit({ replace: Boolean(downloads.updateMode && model.installed && !running) })}
             >
               {running ? (job.verify_only ? 'Cancel check' : 'Cancel download')
+                : downloads.updateMode && model.installed ? 'Update files'
                 : model.installed ? 'Verify files'
                 : partial ? 'Resume'
                 : last?.state === 'failed' ? 'Retry'

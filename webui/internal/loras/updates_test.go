@@ -154,3 +154,86 @@ func TestDownloadAndCheckUpdates(t *testing.T) {
 		t.Fatalf("expected clean error on 403, got %+v", res.Items)
 	}
 }
+
+func TestCheckUpdatesNonLFSWeightsAndMissingFiles(t *testing.T) {
+	const (
+		repo   = "org/nonlfs-lora"
+		oldSHA = "1111111111111111111111111111111111111111"
+		newSHA = "2222222222222222222222222222222222222222"
+	)
+	cfgBytes := []byte(`{"peft_type":"LORA","base_model_name_or_path":"Qwen/Qwen4-35B-A3B","r":4,"lora_alpha":8,"target_modules":["q_proj"]}`)
+	oldW := fakeSafetensors("weights-AAA")
+	newW := fakeSafetensors("weights-BBB") // same byte length, different blobId
+
+	var mu sync.Mutex
+	curW := oldW
+	curSHA := oldSHA
+	emptySiblings := false
+	var resolvePaths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		wb, sha, empty := curW, curSHA, emptySiblings
+		if strings.Contains(r.URL.Path, "/resolve/") {
+			resolvePaths = append(resolvePaths, r.URL.Path)
+		}
+		mu.Unlock()
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/models/"+repo+"/revision/"):
+			sibs := []map[string]any{}
+			if !empty {
+				sibs = []map[string]any{
+					{"rfilename": "adapter_config.json", "size": len(cfgBytes), "blobId": gitBlobSHA1Bytes(cfgBytes)},
+					{"rfilename": "adapter_model.safetensors", "size": len(wb), "blobId": gitBlobSHA1Bytes(wb)},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"sha": sha, "siblings": sibs})
+		case strings.HasSuffix(r.URL.Path, "/adapter_config.json"):
+			_, _ = w.Write(cfgBytes)
+		case strings.HasSuffix(r.URL.Path, "/adapter_model.safetensors"):
+			_, _ = w.Write(wb)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.SetHFBase(srv.URL)
+	managed := filepath.Join(t.TempDir(), "loras")
+	entry, err := c.Download(context.Background(), managed, DownloadRequest{Repo: repo, Revision: "main"}, nil)
+	if err != nil {
+		t.Fatalf("download non-LFS lora: %v", err)
+	}
+	// #6: Download must pin both config & weights fetches to resolved commitSHA.
+	mu.Lock()
+	paths := append([]string(nil), resolvePaths...)
+	mu.Unlock()
+	if len(paths) < 2 {
+		t.Fatalf("expected >=2 resolve calls, got %v", paths)
+	}
+	for _, p := range paths {
+		if !strings.Contains(p, "/resolve/"+oldSHA+"/") {
+			t.Fatalf("expected immutable commit SHA in resolve URL, got %q", p)
+		}
+	}
+
+	// #5a: Same-size non-LFS weights change detected via blobId.
+	mu.Lock()
+	curW = newW
+	curSHA = newSHA
+	mu.Unlock()
+	res := c.CheckUpdates(context.Background(), []LocalEntry{entry})
+	if len(res.Items) != 1 || !res.Items[0].UpdateAvailable || len(res.Items[0].ChangedFiles) != 1 || res.Items[0].ChangedFiles[0] != "adapter_model.safetensors" {
+		t.Fatalf("expected non-LFS weights blobId change to report update, got %+v", res.Items)
+	}
+
+	// #5b: Disappeared remote files (remW == nil && remC == nil) report explicit error.
+	mu.Lock()
+	emptySiblings = true
+	mu.Unlock()
+	res = c.CheckUpdates(context.Background(), []LocalEntry{entry})
+	if len(res.Items) != 1 || res.Items[0].Error == "" {
+		t.Fatalf("expected explicit error when remote files disappeared, got %+v", res.Items)
+	}
+}

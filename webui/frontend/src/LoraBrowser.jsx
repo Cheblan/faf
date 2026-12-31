@@ -220,6 +220,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   const job = local?.job;
   const downloading = job?.state === 'downloading';
   const prevState = useRef('');
+  const lastClearedJobRef = useRef(0);
 
   function buildContextQs() {
     const params = new URLSearchParams();
@@ -270,19 +271,23 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
           setSearchErr('');
         }
       }
-      if (prevState.current === 'downloading' && data.job?.state && data.job.state !== 'downloading') {
+      const finishedNow = prevState.current === 'downloading' && data.job?.state && data.job.state !== 'downloading';
+      const completedUnseen = data.job?.state === 'complete' && data.job.path && data.job.finished_at && data.job.finished_at !== lastClearedJobRef.current;
+      if (finishedNow) {
         applyCompletedJob(data.job);
-        if (data.job.state === 'complete' && data.job.path) {
-          setUpdMap((prev) => {
-            if (!prev[data.job.path]) return prev;
-            const next = { ...prev };
-            delete next[data.job.path];
-            return next;
-          });
-        }
       } else if (data.job?.state === 'complete' && data.job.path) {
         // Also notify parent if a download finished while the dialog was closed.
         onPathsChanged?.(data.job);
+      }
+      if ((finishedNow && data.job.state === 'complete' && data.job.path) || completedUnseen) {
+        if (data.job.finished_at) lastClearedJobRef.current = data.job.finished_at;
+        setUpdMap((prev) => {
+          if (!prev[data.job.path]) return prev;
+          const next = { ...prev };
+          delete next[data.job.path];
+          return next;
+        });
+        setUpdSummary('');
       }
       prevState.current = data.job?.state || '';
     } catch (e) {
@@ -445,14 +450,13 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
         setUpdSummary(`All ${items.length} tracked LoRA${items.length === 1 ? ' is' : 's are'} up to date.`);
       }
     } catch (err) {
-      if (err.status === 429) loadLocal();
       setUpdErr(err.message || 'Update check failed.');
     } finally {
       setUpdBusy(false);
     }
   }
 
-  async function startDownload(repo, revision = '', subfolder = '') {
+  async function startDownload(repo, revision = '', subfolder = '', dir = '') {
     if (dlBusyRef.current) return;
     dlBusyRef.current = true;
     setDlBusy(true);
@@ -460,7 +464,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     try {
       const next = await api(`/api/loras/download${buildContextQs()}`, {
         method: 'POST',
-        body: { repo, revision, subfolder },
+        body: { repo, revision, subfolder, ...(dir ? { dir } : {}) },
       });
       localReqId.current++;
       setLocal((prev) => mergeLocal(prev, next));
@@ -695,7 +699,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                                 color="warning"
                                 startIcon={<DownloadRounded fontSize="small" />}
                                 disabled={dlBusy || downloading || entry.in_use?.length > 0}
-                                onClick={() => startDownload(entry.repo, upd.track_ref || 'main', entry.subfolder || '')}
+                                onClick={() => startDownload(entry.repo, upd.track_ref || 'main', entry.subfolder || '', entry.dir)}
                               >
                                 Update
                               </Button>
@@ -750,7 +754,12 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
                           label={`Update available${shortRemoteSha && shortRemoteSha !== shortLocalSha ? ` (${shortRemoteSha})` : ''}`}
                         />
                       )}
-                      {upd && !upd.update_available && !upd.error && (
+                      {upd?.unverified && !upd?.update_available && !upd?.error && (
+                        <Tooltip title={upd.note || 'Non-LFS file matched size only.'}>
+                          <Chip size="small" color="info" variant="outlined" label="Unverified" />
+                        </Tooltip>
+                      )}
+                      {upd && !upd.update_available && !upd.unverified && !upd.error && (
                         <Chip size="small" color="success" variant="outlined" label="Up to date" />
                       )}
                       {upd?.error && (

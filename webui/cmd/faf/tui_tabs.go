@@ -634,7 +634,7 @@ func (t *tui) startLoraInspect(ctx context.Context, repo, rev, sub string) {
 	}()
 }
 
-func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub string) {
+func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub, destDir string) {
 	t.mu.Lock()
 	if t.loras.client == nil {
 		t.loras = newLoraTabState()
@@ -676,6 +676,7 @@ func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub string) {
 			Revision:  rev,
 			Subfolder: sub,
 			DownloadOpts: loras.DownloadOpts{
+				DestDir: destDir,
 				InUseCheck: func(destDir string) error {
 					if dlCtx.Err() != nil {
 						return dlCtx.Err()
@@ -736,6 +737,9 @@ func (t *tui) startLoraDownload(ctx context.Context, repo, rev, sub string) {
 		}
 		if t.loras.updates != nil {
 			delete(t.loras.updates, entry.Path)
+			if destDir != "" {
+				delete(t.loras.updates, filepath.Clean(destDir))
+			}
 		}
 		if t.loras.searchRes != nil {
 			for i := range t.loras.searchRes.Items {
@@ -907,12 +911,10 @@ func (t *tui) startLoraUpdateCheck(ctx context.Context) {
 		t.mu.Lock()
 		t.loras.updatesBusy = false
 		t.loras.rateLimit = resp.RateLimit
-		if t.loras.updates == nil {
-			t.loras.updates = make(map[string]loras.UpdateItem)
-		}
+		fresh := make(map[string]loras.UpdateItem, len(resp.Items))
 		avail, failed := 0, 0
 		for _, it := range resp.Items {
-			t.loras.updates[it.Path] = it
+			fresh[it.Path] = it
 			if it.UpdateAvailable {
 				avail++
 			}
@@ -920,6 +922,7 @@ func (t *tui) startLoraUpdateCheck(ctx context.Context) {
 				failed++
 			}
 		}
+		t.loras.updates = fresh
 		switch {
 		case len(resp.Items) == 0:
 			t.notice = "no HF-tracked LoRAs to check"
@@ -993,7 +996,7 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 					t.setNotice(err.Error(), true)
 					return false
 				}
-				t.startLoraDownload(ctx, repo, rev, sub)
+				t.startLoraDownload(ctx, repo, rev, sub, "")
 				return false
 			}
 		case k == "backspace":
@@ -1083,7 +1086,7 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 				if rev == "" {
 					rev = "main"
 				}
-				t.startLoraDownload(ctx, selLocal.Repo, rev, selLocal.Subfolder)
+				t.startLoraDownload(ctx, selLocal.Repo, rev, selLocal.Subfolder, selLocal.Path)
 			}
 		}
 	case "enter":
@@ -1093,7 +1096,7 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 			if selItem.Installed && selItem.LocalPath != "" {
 				t.applyLoraPath(ctx, selItem.LocalPath)
 			} else {
-				t.startLoraDownload(ctx, selItem.ID, "", selItem.Subfolder)
+				t.startLoraDownload(ctx, selItem.ID, "", selItem.Subfolder, "")
 			}
 		}
 	case "x", "del":
@@ -1116,7 +1119,7 @@ func (t *tui) handleLorasKey(ctx context.Context, k string) bool {
 		}
 	case "d":
 		if subtab == 1 && selItem != nil {
-			t.startLoraDownload(ctx, selItem.ID, "", selItem.Subfolder)
+			t.startLoraDownload(ctx, selItem.ID, "", selItem.Subfolder, "")
 		}
 	case "K":
 		t.mu.Lock()

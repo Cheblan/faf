@@ -248,8 +248,10 @@ type UpdateItem struct {
 	CurrentSHA          string `json:"current_sha,omitempty"`
 	LatestSHA           string `json:"latest_sha,omitempty"`
 	CurrentWeightsSHA   string `json:"current_weights_sha256,omitempty"`
-	LatestWeightsSHA    string `json:"latest_weights_sha256,omitempty"`
-	UpdateAvailable     bool   `json:"update_available"`
+	LatestWeightsSHA    string   `json:"latest_weights_sha256,omitempty"`
+	UpdateAvailable     bool     `json:"update_available"`
+	Unverified          bool     `json:"unverified,omitempty"`
+	Note                string   `json:"note,omitempty"`
 	ChangedFiles        []string `json:"changed_files,omitempty"`
 	Error               string `json:"error,omitempty"`
 	CheckedAt           string `json:"checked_at"`
@@ -274,6 +276,7 @@ type DownloadRequest struct {
 	Repo         string `json:"repo"`
 	Revision     string `json:"revision"`
 	Subfolder    string `json:"subfolder"`
+	Dir          string `json:"dir,omitempty"` // optional existing managed dir name to update in place
 	DownloadOpts `json:"-"`
 }
 
@@ -1965,7 +1968,25 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 	}
 	report(DownloadProgress{Phase: "config", File: "adapter_config.json"})
 
-	cfgBytes, _, err := c.fetchConfigBytes(ctx, repo, rev, sub)
+	// Resolve ref once before fetching files so CommitSHA, adapter_config.json,
+	// and adapter_model.safetensors come from the same immutable commit.
+	trackRef := defaultTrackRef(rev)
+	fetchRev := rev
+	commitSHA := ""
+	if info, _, ierr := c.FetchRepoInfo(ctx, repo, rev); ierr == nil && info.SHA != "" {
+		commitSHA = info.SHA
+		fetchRev = info.SHA
+	} else if ierr != nil {
+		var se *StatusError
+		if errors.As(ierr, &se) && se.Status == http.StatusTooManyRequests {
+			return LocalEntry{}, ierr
+		}
+		if isHexCommitSHA(rev) {
+			commitSHA = strings.ToLower(rev)
+		}
+	}
+
+	cfgBytes, _, err := c.fetchConfigBytes(ctx, repo, fetchRev, sub)
 	if err != nil {
 		return LocalEntry{}, err
 	}
@@ -1979,13 +2000,6 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 
 	cfgSum := sha256.Sum256(cfgBytes)
 	cfgSHA := hex.EncodeToString(cfgSum[:])
-	commitSHA := ""
-	if info, _, ierr := c.FetchRepoInfo(ctx, repo, rev); ierr == nil && info.SHA != "" {
-		commitSHA = info.SHA
-	} else if isHexCommitSHA(rev) {
-		commitSHA = strings.ToLower(rev)
-	}
-	trackRef := defaultTrackRef(rev)
 
 	tmpDir, err := os.MkdirTemp(managed, ".tmp-"+filepath.Base(destDir)+"-*")
 	if err != nil {
@@ -1998,10 +2012,7 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 	}
 
 	report(DownloadProgress{Phase: "weights", File: "adapter_model.safetensors"})
-	if wait := c.hardCooldownLeft(); wait > 0 {
-		return LocalEntry{}, statusErr(http.StatusTooManyRequests, "Hugging Face API rate limit reached; try again in %ds", wait)
-	}
-	weightsURL := hfResolveURL(c.baseURL(), repo, rev, sub, "adapter_model.safetensors")
+	weightsURL := hfResolveURL(c.baseURL(), repo, fetchRev, sub, "adapter_model.safetensors")
 	hreq, cancel, err := c.newHFRequest(ctx, weightsURL, 30*time.Minute)
 	if err != nil {
 		return LocalEntry{}, err

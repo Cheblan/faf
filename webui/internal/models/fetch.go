@@ -33,6 +33,8 @@ var (
 	ErrExistingChecksum = errors.New("checksum mismatch against Hugging Face LFS digest")
 	// ErrIncompatibleFaf is returned when a .faf weights file is incompatible with this engine build.
 	ErrIncompatibleFaf = errors.New("incompatible .faf weights file")
+	// ErrRateLimited is returned when Hugging Face API responds with HTTP 429.
+	ErrRateLimited     = errors.New("Hugging Face API rate limit reached")
 	errNoRangeSupport  = errors.New("server ignored Range header")
 )
 
@@ -76,6 +78,7 @@ func ResolveStreamsChecked(explicit int) (int, string) {
 type FetchConfig struct {
 	Client          *http.Client
 	VerifyOnly      bool
+	Replace         bool // download to temp partial and atomically replace existing destination file
 	Retry           bool
 	Streams         int   // 0 uses FAF_DL_STREAMS or DefaultParallelStreams (4)
 	ChunkSize       int64 // 0 uses defaultChunkSize (32 MiB)
@@ -127,10 +130,19 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	partName := f.PartialName(revision)
 	stateName := partName + ".state"
-	file, err := dir.OpenFile(f.Name, os.O_RDONLY|flags, 0)
-	existing := err == nil
-	if !cfg.VerifyOnly && errors.Is(err, fs.ErrNotExist) {
+	var (
+		file     *os.File
+		err      error
+		existing bool
+	)
+	if cfg.Replace && !cfg.VerifyOnly {
 		file, err = dir.OpenFile(partName, os.O_CREATE|os.O_RDWR|flags, 0o644)
+	} else {
+		file, err = dir.OpenFile(f.Name, os.O_RDONLY|flags, 0)
+		existing = err == nil
+		if !cfg.VerifyOnly && errors.Is(err, fs.ErrNotExist) {
+			file, err = dir.OpenFile(partName, os.O_CREATE|os.O_RDWR|flags, 0o644)
+		}
 	}
 	if err != nil {
 		return FetchResult{}, err
@@ -386,6 +398,13 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 	finalInfo, err := file.Stat()
 	if err != nil {
 		return FetchResult{}, err
+	}
+	if cfg.Replace && !cfg.VerifyOnly {
+		// Atomically replace existing destination file after sync + verification.
+		if err := dir.Rename(partName, f.Name); err != nil {
+			return FetchResult{}, err
+		}
+		return FetchResult{Format: formatSummary, Info: finalInfo}, nil
 	}
 	// Publish atomically without ever overwriting an existing destination file.
 	if err := dir.Link(partName, f.Name); err != nil {

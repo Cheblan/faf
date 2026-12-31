@@ -827,7 +827,7 @@ func (t *tui) pickWeightsAndDownload(ctx context.Context, ref, preselected strin
 			repo = entry.Repo
 		}
 		if preselected != "" {
-			if !t.startPull(ctx, ref, preselected) {
+			if !t.startPull(ctx, ref, preselected, false, "") {
 				return "", errors.New("a download is already running (press c to cancel)")
 			}
 			return "downloading " + ref + " (" + preselected + ")", nil
@@ -841,7 +841,7 @@ func (t *tui) pickWeightsAndDownload(ctx context.Context, ref, preselected strin
 			return "", fmt.Errorf("no .faf weights files found in %s", repo)
 		}
 		if len(wfiles) == 1 {
-			if !t.startPull(ctx, ref, wfiles[0].RFilename) {
+			if !t.startPull(ctx, ref, wfiles[0].RFilename, false, "") {
 				return "", errors.New("a download is already running (press c to cancel)")
 			}
 			return "downloading " + repo + " (" + wfiles[0].RFilename + ")", nil
@@ -1260,7 +1260,7 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 				t.pickWeightsAndDownload(ctx, item.repo, "")
 			case "hf-weight":
 				t.mu.Unlock()
-				t.startPull(ctx, item.repo, item.weights)
+				t.startPull(ctx, item.repo, item.weights, false, "")
 			case "model":
 				t.mu.Unlock()
 				t.createProfileFromModel(ctx, item.model)
@@ -1561,15 +1561,28 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 		}
 	case "U":
 		if tab == tabModels && hasModel {
+			key := filepath.Clean(selModel.Path)
 			t.mu.Lock()
-			u, ok := t.modelUpdates[selModel.Dir]
+			u, ok := t.modelUpdates[key]
 			t.mu.Unlock()
 			if !ok || !u.UpdateAvailable {
 				t.setNotice("no update detected for "+selModel.Dir+" (press u to check)", false)
-			} else if u.ID != "" {
-				t.startPull(ctx, u.ID, "")
 			} else {
-				t.startPull(ctx, u.Repo, "")
+				ref := u.ID
+				exactDir := ""
+				if u.Repo != "" && u.TrackRef != "" && u.TrackRef != "main" {
+					ref = "https://huggingface.co/" + u.Repo + "/tree/" + u.TrackRef
+					exactDir = u.LocalDir
+				} else if ref == "" {
+					ref = u.Repo
+					exactDir = u.LocalDir
+				}
+				if err := checkModelDirDeleteSafe(t.profDir, t.modelsDir, filepath.Clean(selModel.Path)); err != nil {
+					t.setNotice(err.Error(), true)
+					return false
+				}
+				w := selModel.DefaultW
+				t.startPull(ctx, ref, w, true, exactDir)
 			}
 		}
 	case "enter":
@@ -1684,23 +1697,27 @@ func (t *tui) startModelUpdateCheck(ctx context.Context) {
 	}
 	t.modelUpdBusy = true
 	local := append([]models.LocalModel(nil), t.localModels...)
-	modelsDir := t.modelsDir
 	t.notice = "checking model updates..."
 	t.noticeErr = false
 	t.mu.Unlock()
 	t.render()
 
 	go func() {
+		roots := modelScanRoots(t.globalOpts())
 		fallback := models.BuildFallbackTargets(local)
-		resp := models.CheckUpdates(ctx, nil, "", []string{modelsDir}, fallback)
+		resp := models.CheckUpdates(ctx, nil, "", roots, fallback)
 		t.mu.Lock()
 		t.modelUpdBusy = false
-		if t.modelUpdates == nil {
-			t.modelUpdates = make(map[string]models.UpdateItem)
-		}
+		fresh := make(map[string]models.UpdateItem, len(resp.Models))
 		avail, failed, unverified := 0, 0, 0
 		for _, it := range resp.Models {
-			t.modelUpdates[it.Dir] = it
+			key := it.LocalDir
+			if key == "" {
+				key = it.Dir
+			} else {
+				key = filepath.Clean(key)
+			}
+			fresh[key] = it
 			if it.UpdateAvailable {
 				avail++
 			}
@@ -1711,6 +1728,7 @@ func (t *tui) startModelUpdateCheck(ctx context.Context) {
 				unverified++
 			}
 		}
+		t.modelUpdates = fresh
 		switch {
 		case len(resp.Models) == 0:
 			t.notice = "no HF-tracked model packs to check"
@@ -1733,9 +1751,11 @@ func (t *tui) startModelUpdateCheck(ctx context.Context) {
 	}()
 }
 
-func (t *tui) startPull(parent context.Context, id, weights string) bool {
+func (t *tui) startPull(parent context.Context, id, weights string, replace bool, exactDir string) bool {
 	initialDir := ""
-	if entry, ok, _ := models.FindCatalog(id); ok {
+	if exactDir != "" {
+		initialDir = filepath.Clean(exactDir)
+	} else if entry, ok, _ := models.FindCatalog(id); ok {
 		initialDir = filepath.Clean(filepath.Join(t.modelsDir, entry.Dir))
 	} else {
 		repo := id
@@ -1803,9 +1823,11 @@ func (t *tui) startPull(parent context.Context, id, weights string) bool {
 			return
 		}
 		opts := models.PullOptions{
-			RootDir: t.modelsDir,
-			Weights: weights,
-			Retry:   true,
+			RootDir:  t.modelsDir,
+			ExactDir: exactDir,
+			Weights:  weights,
+			Replace:  replace,
+			Retry:    true,
 		}
 		dest := filepath.Clean(models.TargetDir(b, opts))
 		t.mu.Lock()
@@ -1849,7 +1871,26 @@ func (t *tui) startPull(parent context.Context, id, weights string) bool {
 			}
 			return
 		}
-		setDlNotice("downloaded "+id+" (press n to create a profile)", false)
+		mfiles := make([]models.ManifestFile, 0, len(b.Files))
+		for _, f := range b.Files {
+			mfiles = append(mfiles, models.ManifestFile{Name: f.Name, Size: f.Size, SHA256: f.SHA256})
+		}
+		_ = models.WriteManifestPath(dest, models.Manifest{
+			Repo:      b.Repo,
+			Revision:  models.DefaultTrackRef(b.TrackRef),
+			CommitSHA: b.Revision,
+			Files:     mfiles,
+		})
+		t.mu.Lock()
+		if t.modelUpdates != nil {
+			delete(t.modelUpdates, dest)
+		}
+		t.mu.Unlock()
+		if replace {
+			setDlNotice("updated "+id, false)
+		} else {
+			setDlNotice("downloaded "+id+" (press n to create a profile)", false)
+		}
 	}()
 	return true
 }
@@ -1942,9 +1983,9 @@ func (t *tui) render() {
 		case tabSettings:
 			footer = "↑/↓ · ←/→ · enter edit · a adv · / search · w save · e raw · q quit"
 		case tabModels:
-			footer = "↑/↓ · d dl · f HF · c cancel · v verify · u chk upd · U update · n prof · x/del rm · q"
+			footer = "↑/↓ · d dl · f HF · c stop · v ver · u/U upd · n prof · x rm · q"
 		case tabLoras:
-			footer = "b installed/HF · ↑/↓ · enter apply/dl · u chk upd · U update · c insp · p url · f search · 0 off · x rm"
+			footer = "b tab · ↑/↓ · enter use/dl · u/U upd · c insp · p url · f find · K stop · x rm"
 		case tabLogs:
 			footer = "↑/↓/pgup/pgdn scroll · G follow tail · tab/1-6 views · q quit"
 		}
@@ -2228,7 +2269,7 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			if m.WeightsSize > 0 {
 				st += " " + fmtBytes(m.WeightsSize)
 			}
-			if u, ok := t.modelUpdates[m.Dir]; ok {
+			if u, ok := t.modelUpdates[filepath.Clean(m.Path)]; ok {
 				switch {
 				case u.Error != "":
 					st += " [ERR]"
@@ -2293,7 +2334,7 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 					hintLines = append(hintLines, "  "+t.color("90", ln))
 				}
 			}
-			if u, ok := t.modelUpdates[sel.Dir]; ok {
+			if u, ok := t.modelUpdates[filepath.Clean(sel.Path)]; ok {
 				if u.UpdateAvailable {
 					msg := "Update available"
 					if len(u.ChangedFiles) > 0 {

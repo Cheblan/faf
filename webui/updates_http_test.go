@@ -124,4 +124,37 @@ func TestCheckUpdatesEndpoints(t *testing.T) {
 	if len(mr.Models) != 1 || !mr.Models[0].UpdateAvailable {
 		t.Fatalf("expected model update available, got %+v", mr.Models)
 	}
+
+	// #2: Secondary scan_dirs folder (outside defaultScanDirs()[0]) must be scanned.
+	secondary := t.TempDir()
+	secModelDir := filepath.Join(secondary, "sec-faf")
+	if err := os.MkdirAll(secModelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := models.WriteManifestPath(secModelDir, models.Manifest{
+		Repo:      modelRepo,
+		Revision:  "main",
+		CommitSHA: oldSHA,
+		Files:     []models.ManifestFile{{Name: "weights.faf", Size: 100, SHA256: oldW}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfgJSON := `{"setup_done":true,"scan_dirs":["` + modelsDir + `","` + secondary + `"]}`
+	if err := os.WriteFile(filepath.Join(profDir, ".webui.json"), []byte(cfgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:5388/api/models/check-updates", bytes.NewReader([]byte("{}")))
+	req3.Header.Set("Content-Type", "application/json")
+	rec3 := httptest.NewRecorder()
+	a.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("secondary scan_dirs check-updates HTTP %d: %s", rec3.Code, rec3.Body.String())
+	}
+	var mr2 models.UpdateCheckResponse
+	if err := json.Unmarshal(rec3.Body.Bytes(), &mr2); err != nil {
+		t.Fatal(err)
+	}
+	if len(mr2.Models) != 2 {
+		t.Fatalf("expected 2 models (primary + secondary scan_dir), got %+v", mr2.Models)
+	}
 }

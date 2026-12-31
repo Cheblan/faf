@@ -1104,20 +1104,34 @@ func cmdModelsRM(o globalOpts, args []string) int {
 	return 0
 }
 
+func modelScanRoots(o globalOpts) []string {
+	var extra []string
+	if st, err := profiles.ReadState(o.profiles); err == nil {
+		for _, d := range st.ScanDirs {
+			d = strings.TrimSpace(d)
+			if d != "" && filepath.IsAbs(d) {
+				extra = append(extra, d)
+			}
+		}
+	}
+	return models.UniqueRoots([]string{o.modelsDir}, extra)
+}
+
 func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 	fs := newSubFlagSet(&o, "models pull")
 	modelsDir := fs.String("models-dir", o.modelsDir, "bundle root directory")
 	exactDir := fs.String("dir", "", "exact target directory (overrides --models-dir/<dir>)")
 	weights := fs.String("weights", "", "specific .faf weights file")
+	replace := fs.Bool("replace", false, "atomically replace existing files after verification")
 	noRetry := fs.Bool("no-retry", false, "disable automatic retry on network drops")
 	streams := fs.Int("streams", 0, "parallel Range streams (default FAF_DL_STREAMS or 4, range 1-16)")
 	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
-		fmt.Fprintln(w, "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--streams N] [--no-retry] [--json]")
+		fmt.Fprintln(w, "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--replace] [--streams N] [--no-retry] [--json]")
 	}); !ok {
 		return code
 	}
 	if fs.NArg() != 1 {
-		emitErrorMsg(o, "faf models pull", "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--streams N] [--no-retry]")
+		emitErrorMsg(o, "faf models pull", "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--replace] [--streams N] [--no-retry]")
 		return 2
 	}
 	streamsSet := false
@@ -1153,6 +1167,7 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 		RootDir:  *modelsDir,
 		ExactDir: *exactDir,
 		Weights:  *weights,
+		Replace:  *replace,
 		Retry:    !*noRetry,
 		Streams:  effStreams,
 		OnRetry: func(file string, offset int64, cause string, delay time.Duration) {
@@ -1195,6 +1210,12 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 		fmt.Fprintf(o.errOut, "\r\033[K[%s] %s  %.1f%% (%s / %s) %.1f MB/s",
 			ev.Phase, ev.File, pct, fmtBytes(ev.Bytes), fmtBytes(ev.Total), ev.Speed/(1024*1024))
 	}
+	if *replace {
+		if err := checkModelDirDeleteSafe(o.profiles, *modelsDir, dest); err != nil {
+			emitError(o, "faf models pull", err)
+			return 1
+		}
+	}
 	if err := models.Pull(ctx, b, opts); err != nil {
 		if !o.asJSON {
 			fmt.Fprintln(o.errOut)
@@ -1206,12 +1227,15 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 	for _, f := range b.Files {
 		mfiles = append(mfiles, models.ManifestFile{Name: f.Name, Size: f.Size, SHA256: f.SHA256})
 	}
-	_ = models.WriteManifestPath(dest, models.Manifest{
+	trackRef := models.DefaultTrackRef(b.TrackRef)
+	if err := models.WriteManifestPath(dest, models.Manifest{
 		Repo:      b.Repo,
-		Revision:  models.DefaultTrackRef(b.Revision),
+		Revision:  trackRef,
 		CommitSHA: b.Revision,
 		Files:     mfiles,
-	})
+	}); err != nil && !o.asJSON {
+		fmt.Fprintf(o.errOut, "faf models pull: warning: failed to write %s: %v\n", models.MetaFile, err)
+	}
 	if o.asJSON {
 		return writeJSON(o.out, map[string]any{"ok": true, "id": b.ID, "repo": b.Repo, "revision": b.Revision, "dir": dest, "bytes": b.Size})
 	}
@@ -1236,34 +1260,59 @@ func cmdModelsUpdate(ctx context.Context, o globalOpts, args []string) int {
 	}
 	ref := fs.Arg(0)
 	exactDir := ""
-	// Resolve local directory name (with .faf-model.json or catalog entry) to its HF repo/id.
+	inferredWeights := *weights
+	// Resolve local directory name (with .faf-model.json or catalog entry) to its HF repo/id,
+	// preserving tracked branch/tag ref and installed weights filename.
 	if models.ValidDirName(ref) {
 		candDir := filepath.Join(*modelsDir, ref)
-		if raw, err := os.ReadFile(filepath.Join(candDir, models.MetaFile)); err == nil {
-			var mm models.Manifest
-			if json.Unmarshal(raw, &mm) == nil && strings.TrimSpace(mm.Repo) != "" {
-				ref = mm.Repo
-				exactDir = candDir
-			}
-		} else if local, err := models.ScanLocalE(*modelsDir); err == nil {
-			for _, lm := range local {
-				if lm.Dir == fs.Arg(0) || lm.CatalogID == fs.Arg(0) {
-					if lm.CatalogID != "" {
-						ref = lm.CatalogID
-					} else if lm.Repo != "" {
-						ref = lm.Repo
+		if root, oerr := os.OpenRoot(candDir); oerr == nil {
+			raw, rerr := root.ReadFile(models.MetaFile)
+			_ = root.Close()
+			if rerr == nil {
+				var mm models.Manifest
+				if json.Unmarshal(raw, &mm) == nil && strings.TrimSpace(mm.Repo) != "" {
+					exactDir = candDir
+					trackRef := models.DefaultTrackRef(mm.Revision)
+					if trackRef != "main" {
+						ref = "https://huggingface.co/" + mm.Repo + "/tree/" + trackRef
+					} else {
+						ref = mm.Repo
 					}
-					break
+					if inferredWeights == "" {
+						for _, mf := range mm.Files {
+							if strings.HasSuffix(mf.Name, ".faf") && mf.Name != "vision.faf" {
+								inferredWeights = mf.Name
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		if exactDir == "" {
+			if local, err := models.ScanLocalE(*modelsDir); err == nil {
+				for _, lm := range local {
+					if lm.Dir == fs.Arg(0) || lm.CatalogID == fs.Arg(0) {
+						if lm.CatalogID != "" {
+							ref = lm.CatalogID
+						} else if lm.Repo != "" {
+							ref = lm.Repo
+						}
+						if inferredWeights == "" && lm.DefaultW != "" {
+							inferredWeights = lm.DefaultW
+						}
+						break
+					}
 				}
 			}
 		}
 	}
-	pullArgs := []string{"--models-dir", *modelsDir}
+	pullArgs := []string{"--models-dir", *modelsDir, "--replace"}
 	if exactDir != "" {
 		pullArgs = append(pullArgs, "--dir", exactDir)
 	}
-	if *weights != "" {
-		pullArgs = append(pullArgs, "--weights", *weights)
+	if inferredWeights != "" {
+		pullArgs = append(pullArgs, "--weights", inferredWeights)
 	}
 	if *noRetry {
 		pullArgs = append(pullArgs, "--no-retry")
@@ -1286,9 +1335,14 @@ func cmdModelsCheckUpdates(ctx context.Context, o globalOpts, args []string) int
 		emitErrorMsg(o, "faf models check-updates", "usage: faf models check-updates [--json]")
 		return 2
 	}
-	local, _ := models.ScanLocalE(o.modelsDir)
+	roots := modelScanRoots(o)
+	var local []models.LocalModel
+	for _, r := range roots {
+		lm, _ := models.ScanLocalE(r)
+		local = append(local, lm...)
+	}
 	fallback := models.BuildFallbackTargets(local)
-	resp := models.CheckUpdates(ctx, nil, "", []string{o.modelsDir}, fallback)
+	resp := models.CheckUpdates(ctx, nil, "", roots, fallback)
 	if o.asJSON {
 		return writeJSON(o.out, resp)
 	}

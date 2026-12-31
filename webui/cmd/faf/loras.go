@@ -526,7 +526,7 @@ func cmdLorasPull(ctx context.Context, o globalOpts, args []string) int {
 				if users := inUseFn(destDir); len(users) > 0 {
 					return &loras.StatusError{
 						Status: http.StatusConflict,
-						Msg:    fmt.Sprintf("%s is currently using this LoRA; stop the engine first", users[0]),
+						Msg:    fmt.Sprintf("%s is currently using this LoRA; stop the engine first", strings.Join(users, ", ")),
 					}
 				}
 				return nil
@@ -726,6 +726,9 @@ func cmdLorasCheckUpdates(ctx context.Context, o globalOpts, args []string) int 
 				}
 				extra += "latest=" + it.LatestSHA[:7]
 			}
+		case it.Unverified:
+			status = "UNVERIFIED"
+			extra = it.Note
 		default:
 			if len(it.CurrentSHA) >= 7 {
 				extra = "sha=" + it.CurrentSHA[:7]
@@ -754,13 +757,14 @@ func cmdLorasUpdate(ctx context.Context, o globalOpts, args []string) int {
 		return 2
 	}
 	target := strings.TrimSpace(fs.Arg(0))
+	cleanTarget := filepath.Clean(target)
 	managedRoot, scanDirs := loraScanDirs(o)
 	inUseFn := loraInUseMap(ctx, o)
 	entries := loras.ListLocal(scanDirs, managedRoot, inUseFn)
 	var match *loras.LocalEntry
 	for i := range entries {
 		e := &entries[i]
-		if e.Dir == target || e.Path == target || e.Name == target {
+		if e.Dir == target || filepath.Clean(e.Path) == cleanTarget || e.Name == target {
 			match = e
 			break
 		}
@@ -791,7 +795,7 @@ func cmdLorasUpdate(ctx context.Context, o globalOpts, args []string) int {
 				if users := loraInUseMap(ctx, o)(destDir); len(users) > 0 {
 					return &loras.StatusError{
 						Status: http.StatusConflict,
-						Msg:    fmt.Sprintf("%s is currently using this LoRA; stop the engine first", users[0]),
+						Msg:    fmt.Sprintf("%s is currently using this LoRA; stop the engine first", strings.Join(users, ", ")),
 					}
 				}
 				return nil
@@ -1119,6 +1123,8 @@ func (s *loraTabState) renderLoraDetail(cols int, color bool, activeNorm string,
 					lbl += " (" + u.LatestSHA[:7] + ")"
 				}
 				parts = append(parts, ansiColor(color, "38;2;240;198;116", lbl))
+			case u.Unverified:
+				parts = append(parts, ansiColor(color, "90", "UNVERIFIED"))
 			default:
 				parts = append(parts, ansiColor(color, "38;2;168;220;180", "UP TO DATE"))
 			}
@@ -1259,6 +1265,8 @@ func (s *loraTabState) renderInstalledRows(cols, listBudget int, color bool, act
 				scope += " " + ansiColor(color, "38;2;245;130;140", "ERR")
 			case u.UpdateAvailable:
 				scope += " " + ansiColor(color, "38;2;240;198;116", "UPD")
+			case u.Unverified:
+				scope += " " + ansiColor(color, "90", "?")
 			default:
 				scope += " " + ansiColor(color, "38;2;168;220;180", "CUR")
 			}
