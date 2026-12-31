@@ -236,4 +236,17 @@ func TestCheckUpdatesNonLFSWeightsAndMissingFiles(t *testing.T) {
 	if len(res.Items) != 1 || res.Items[0].Error == "" {
 		t.Fatalf("expected explicit error when remote files disappeared, got %+v", res.Items)
 	}
+
+	// Round-3 H4: DirMatchesStrict rejects missing metadata and symlinks.
+	manualDir := filepath.Join(t.TempDir(), "manual")
+	_ = os.MkdirAll(manualDir, 0o755)
+	if DirMatchesStrict(manualDir, repo, "") {
+		t.Fatal("expected DirMatchesStrict to reject directory without metadata")
+	}
+	symMetaDir := filepath.Join(t.TempDir(), "sym")
+	_ = os.MkdirAll(symMetaDir, 0o755)
+	_ = os.Symlink(filepath.Join(entry.Path, MetaFile), filepath.Join(symMetaDir, MetaFile))
+	if DirMatchesStrict(symMetaDir, repo, "") {
+		t.Fatal("expected DirMatchesStrict to reject symlinked metadata file")
+	}
 }

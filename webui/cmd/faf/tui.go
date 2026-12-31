@@ -1582,7 +1582,7 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 				if targetCheck == "" {
 					targetCheck = filepath.Clean(selModel.Path)
 				}
-				if err := checkModelDirReplaceSafe(ctx, t.profDir, modelScanRoots(t.globalOpts()), t.socket, targetCheck); err != nil {
+				if err := checkModelDirReplaceSafe(ctx, t.profDir, t.modelsDir, modelScanRoots(t.globalOpts()), t.socket, targetCheck); err != nil {
 					t.setNotice(err.Error(), true)
 					return false
 				}

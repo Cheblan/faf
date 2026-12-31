@@ -97,105 +97,97 @@ func (a *app) checkModelUpdates(ctx context.Context) models.UpdateCheckResponse 
 		return models.UpdateCheckResponse{Models: []models.UpdateItem{}}
 	}
 	d := &a.downloads
-	for {
-		d.mu.Lock()
-		if ch := d.checkDone; ch != nil {
-			d.mu.Unlock()
-			select {
-			case <-ch:
-				d.mu.Lock()
-				res := d.checkLast
-				d.mu.Unlock()
-				return res
-			case <-ctx.Done():
-				return models.UpdateCheckResponse{Models: []models.UpdateItem{}}
-			}
-		}
-		ch := make(chan struct{})
-		d.checkDone = ch
-		catalog := slices.Clone(d.models)
-		client := d.client
-		base := d.apiBase()
+	d.mu.Lock()
+	if f := d.checkFlight; f != nil {
 		d.mu.Unlock()
-
-		// Run the shared flight in a goroutine with a detached context so every
-		// caller (including the leader) returns immediately on its own ctx.Done()
-		// without cancelling other waiters or poisoning checkLast.
-		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		root := a.defaultScanDirs()[0]
-		scanRoots := models.UniqueRoots([]string{root}, a.scanDirs())
-		go func() {
-			defer cancel()
-			var fallback []models.UpdateTarget
-			if b, err := openModelRoot(root); err == nil {
-				defer b.Close()
-				for _, m := range catalog {
-					if m.Repo == "" {
-						continue
-					}
-					mc := m
-					mc.Files = slices.Clone(m.Files)
-					if err := mc.inspect(b); err != nil || !mc.Installed {
-						continue
-					}
-					allVerified := len(mc.Files) > 0
-					files := make([]models.ManifestFile, 0, len(mc.Files))
-					for _, f := range mc.Files {
-						mf := models.ManifestFile{Name: f.Name}
-						info, statErr := b.Lstat(filepath.Join(mc.Dir, f.Name))
-						stillChecked := statErr == nil && f.checked != nil &&
-							os.SameFile(info, f.checked) && info.ModTime().Equal(f.checked.ModTime())
-						if stillChecked {
-							// Only trust catalog hash/size when this exact local file still matches the verified FileInfo.
-							mf.Size = f.Size
-							mf.SHA256 = f.SHA256
-						} else {
-							allVerified = false
-							if statErr == nil && info.Mode().IsRegular() {
-								mf.Size = info.Size()
-							}
-						}
-						files = append(files, mf)
-					}
-					curSHA := ""
-					if allVerified {
-						curSHA = mc.Revision
-					}
-					fallback = append(fallback, models.UpdateTarget{
-						ID:         mc.ID,
-						Dir:        mc.Dir,
-						LocalDir:   filepath.Join(root, mc.Dir),
-						Name:       mc.Name,
-						Repo:       mc.Repo,
-						TrackRef:   models.DefaultTrackRef(mc.pinnedRef),
-						CurrentSHA: curSHA,
-						Files:      files,
-					})
-				}
-			}
-			res := models.CheckUpdates(flightCtx, &client, base, scanRoots, fallback)
-			flightErr := flightCtx.Err()
-			for _, it := range res.Models {
-				if it.Error != "" {
-					log.Printf("model update check %s: %s", it.Dir, it.Error)
-				}
-			}
-			d.mu.Lock()
-			if flightErr == nil {
-				d.checkLast = res
-			}
-			d.checkDone = nil
-			close(ch)
-			d.mu.Unlock()
-		}()
 		select {
-		case <-ch:
-			d.mu.Lock()
-			res := d.checkLast
-			d.mu.Unlock()
-			return res
+		case <-f.done:
+			return f.res
 		case <-ctx.Done():
 			return models.UpdateCheckResponse{Models: []models.UpdateItem{}}
 		}
+	}
+	f := &modelCheckFlight{done: make(chan struct{})}
+	d.checkFlight = f
+	catalog := slices.Clone(d.models)
+	client := d.client
+	base := d.apiBase()
+	d.mu.Unlock()
+
+	// Run the shared flight in a goroutine with a detached context so every
+	// caller (including the leader) returns immediately on its own ctx.Done()
+	// without cancelling other waiters or leaking stale results.
+	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	root := a.defaultScanDirs()[0]
+	scanRoots := models.UniqueRoots([]string{root}, a.scanDirs())
+	go func() {
+		defer cancel()
+		var fallback []models.UpdateTarget
+		if b, err := openModelRoot(root); err == nil {
+			defer b.Close()
+			for _, m := range catalog {
+				if m.Repo == "" {
+					continue
+				}
+				mc := m
+				mc.Files = slices.Clone(m.Files)
+				if err := mc.inspect(b); err != nil || !mc.Installed {
+					continue
+				}
+				allVerified := len(mc.Files) > 0
+				files := make([]models.ManifestFile, 0, len(mc.Files))
+				for _, f := range mc.Files {
+					mf := models.ManifestFile{Name: f.Name}
+					info, statErr := b.Lstat(filepath.Join(mc.Dir, f.Name))
+					stillChecked := statErr == nil && f.checked != nil &&
+						os.SameFile(info, f.checked) && info.ModTime().Equal(f.checked.ModTime())
+					if stillChecked {
+						// Only trust catalog hash/size when this exact local file still matches the verified FileInfo.
+						mf.Size = f.Size
+						mf.SHA256 = f.SHA256
+					} else {
+						allVerified = false
+						if statErr == nil && info.Mode().IsRegular() {
+							mf.Size = info.Size()
+						}
+					}
+					files = append(files, mf)
+				}
+				curSHA := ""
+				if allVerified {
+					curSHA = mc.Revision
+				}
+				fallback = append(fallback, models.UpdateTarget{
+					ID:         mc.ID,
+					Dir:        mc.Dir,
+					LocalDir:   filepath.Join(root, mc.Dir),
+					Name:       mc.Name,
+					Repo:       mc.Repo,
+					TrackRef:   models.DefaultTrackRef(mc.pinnedRef),
+					CurrentSHA: curSHA,
+					Files:      files,
+				})
+			}
+		}
+		res := models.CheckUpdates(flightCtx, &client, base, scanRoots, fallback)
+		if res.Models == nil {
+			res.Models = []models.UpdateItem{}
+		}
+		for _, it := range res.Models {
+			if it.Error != "" {
+				log.Printf("model update check %s: %s", it.Dir, it.Error)
+			}
+		}
+		f.res = res
+		d.mu.Lock()
+		d.checkFlight = nil
+		close(f.done)
+		d.mu.Unlock()
+	}()
+	select {
+	case <-f.done:
+		return f.res
+	case <-ctx.Done():
+		return models.UpdateCheckResponse{Models: []models.UpdateItem{}}
 	}
 }

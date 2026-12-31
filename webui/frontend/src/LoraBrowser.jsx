@@ -221,6 +221,8 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   const downloading = job?.state === 'downloading';
   const prevState = useRef('');
   const lastClearedJobRef = useRef(null);
+  const updMapRef = useRef(updMap);
+  updMapRef.current = updMap;
 
   function buildContextQs() {
     const params = new URLSearchParams();
@@ -285,13 +287,13 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       }
       if ((finishedNow && data.job.state === 'complete' && data.job.path) || completedUnseen) {
         if (data.job.finished_at) lastClearedJobRef.current = data.job.finished_at;
-        setUpdMap((prev) => {
-          if (!prev[data.job.path]) return prev;
-          const next = { ...prev };
+        const curMap = updMapRef.current;
+        if (curMap[data.job.path]) {
+          const next = { ...curMap };
           delete next[data.job.path];
-          setUpdSummary('');
-          return next;
-        });
+          setUpdMap(next);
+          if (Object.keys(next).length === 0) setUpdSummary('');
+        }
       }
       prevState.current = data.job?.state || '';
     } catch (e) {

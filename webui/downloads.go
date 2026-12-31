@@ -99,6 +99,11 @@ type cachedRepo struct {
 	fetchedAt time.Time
 }
 
+type modelCheckFlight struct {
+	done chan struct{}
+	res  models.UpdateCheckResponse
+}
+
 type downloadManager struct {
 	models         []modelBundle
 	client         http.Client
@@ -108,8 +113,7 @@ type downloadManager struct {
 	job            downloadJob
 	cancel         context.CancelFunc
 	repoCache      map[string]cachedRepo
-	checkDone      chan struct{}
-	checkLast      models.UpdateCheckResponse
+	checkFlight    *modelCheckFlight
 }
 
 func (d *downloadManager) apiBase() string {
@@ -617,6 +621,12 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		defer cancel()
 		root := a.defaultScanDirs()[0]
 		beforeReplace := func() error {
+			a.mu.Lock()
+			busy := a.busy
+			a.mu.Unlock()
+			if busy {
+				return fail(409, "engine is currently starting or stopping; try again once idle")
+			}
 			a.profileMu.Lock()
 			defer a.profileMu.Unlock()
 			if who := a.modelDirInUseLocked(filepath.Join(root, m.Dir)); who != "" {
@@ -930,13 +940,6 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 				return fmt.Errorf("Cannot write to %s (read-only filesystem or mount). On systemd, run: sudo faf-allow %s (in containers, mount without :ro).", target, root)
 			}
 			return fmt.Errorf("Cannot write to %s (%v). Run: sudo faf-allow %s", target, aerr, root)
-		}
-		var disk syscall.Statfs_t
-		if m.Size > 0 && syscall.Statfs(target, &disk) == nil {
-			avail := int64(disk.Bavail) * int64(disk.Bsize)
-			if m.Size > avail {
-				return fmt.Errorf("Not enough free space. Need %.2f GiB, have %.2f GiB.", float64(m.Size)/(1<<30), float64(avail)/(1<<30))
-			}
 		}
 	}
 	if verifyOnly && !m.Installed {

@@ -95,16 +95,18 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
 
   function show(id, setup = false, opts = {}) {
     setFromSetup(setup);
-    setUpdateMode(Boolean(opts.replace));
-    if (opts.repo) {
-      setDirectRepo(opts.repo);
-      setOpenTab('direct');
-    } else {
-      setDirectRepo('');
-      setOpenTab(opts.tab || 'presets');
-    }
-    if (!busy && id !== undefined) {
-      setSelected(id || selected);
+    if (!busy) {
+      setUpdateMode(Boolean(opts.replace));
+      if (opts.repo) {
+        setDirectRepo(opts.repo);
+        setOpenTab('direct');
+      } else {
+        setDirectRepo('');
+        setOpenTab(opts.tab || 'presets');
+      }
+      if (id !== undefined) {
+        setSelected(id || selected);
+      }
       setError('');
     }
     setShowSeq((n) => n + 1);
@@ -285,7 +287,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               value={tab}
               onChange={(_, next) => {
                 clearError();
-                if (next !== 'direct') downloads.setUpdateMode?.(false);
+                if (next !== tab) downloads.setUpdateMode?.(false);
                 setTab(next);
               }}
               variant="scrollable"
@@ -302,7 +304,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
             <>
               {error && <Alert severity="error" sx={{ mb: 1.5 }}>{error}</Alert>}
               <CollectionBrowser
-                key={tab}
+                key={`${tab}:${downloads.showSeq}`}
                 mode={tab}
                 models={models}
                 onClose={closeCollection}

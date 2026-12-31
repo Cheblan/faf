@@ -1211,7 +1211,9 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 			ev.Phase, ev.File, pct, fmtBytes(ev.Bytes), fmtBytes(ev.Total), ev.Speed/(1024*1024))
 	}
 	if *replace {
-		if err := checkModelDirReplaceSafe(ctx, o.profiles, modelScanRoots(o), o.socket, dest); err != nil {
+		oScan := o
+		oScan.modelsDir = *modelsDir
+		if err := checkModelDirReplaceSafe(ctx, o.profiles, *modelsDir, modelScanRoots(oScan), o.socket, dest); err != nil {
 			emitError(o, "faf models pull", err)
 			return 1
 		}
@@ -1264,7 +1266,9 @@ func cmdModelsUpdate(ctx context.Context, o globalOpts, args []string) int {
 	// Resolve local directory name (with .faf-model.json or catalog entry) across all scan roots,
 	// preserving tracked branch/tag ref and installed weights filename.
 	if models.ValidDirName(ref) {
-		roots := modelScanRoots(o)
+		oScan := o
+		oScan.modelsDir = *modelsDir
+		roots := modelScanRoots(oScan)
 		for _, r := range roots {
 			candDir := filepath.Join(r, ref)
 			if root, oerr := os.OpenRoot(candDir); oerr == nil {
@@ -1752,13 +1756,32 @@ func resolveAbsClean(p string) string {
 	if rp, err := filepath.EvalSymlinks(c); err == nil {
 		return filepath.Clean(rp)
 	}
-	return c
+	// Walk up to the deepest existing ancestor so symlink parents of non-existent
+	// targets are resolved before containment checks.
+	var suffix []string
+	cur := c
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return c
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if rp, err := filepath.EvalSymlinks(cur); err == nil {
+			res := filepath.Clean(rp)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				res = filepath.Join(res, suffix[i])
+			}
+			return filepath.Clean(res)
+		}
+	}
 }
 
 // checkModelDirReplaceSafe allows replacing files inside any allowed scan root
 // (including brand-new non-existent directories and stopped active profiles),
-// refusing only reserved dirs, path escapes, or files mapped by a running engine.
-func checkModelDirReplaceSafe(ctx context.Context, profDir string, allowedRoots []string, socket, target string) error {
+// refusing reserved dirs, symlink/path escapes, unreachable supervisor state,
+// or files mapped by a running engine.
+func checkModelDirReplaceSafe(ctx context.Context, profDir, primaryRoot string, allowedRoots []string, socket, target string) error {
 	cleanTarget := filepath.Clean(target)
 	if !models.ValidDirName(filepath.Base(cleanTarget)) {
 		return fmt.Errorf("refusing to update reserved directory %q", filepath.Base(cleanTarget))
@@ -1807,14 +1830,26 @@ func checkModelDirReplaceSafe(ctx context.Context, profDir string, allowedRoots 
 	if !exists {
 		return nil
 	}
-	// Only refuse replacing files while the engine is actually running.
-	if strings.TrimSpace(socket) != "" {
-		st, serr := supclient.New(socket).Status(ctx)
-		if serr != nil || !st.IsRunning() {
+	// Fail closed on supervisor status errors; only ENOENT / ECONNREFUSED mean no supervisor is running.
+	if strings.TrimSpace(socket) == "" {
+		return errors.New("cannot verify whether engine is running (empty supervisor socket)")
+	}
+	st, serr := supclient.New(socket).Status(ctx)
+	if serr != nil {
+		if _, statErr := os.Lstat(socket); errors.Is(statErr, os.ErrNotExist) {
 			return nil
 		}
-	} else {
+		if errors.Is(serr, os.ErrNotExist) || errors.Is(serr, syscall.ENOENT) || errors.Is(serr, syscall.ECONNREFUSED) {
+			return nil
+		}
+		return fmt.Errorf("cannot verify whether engine is running: %w", serr)
+	}
+	if !st.IsRunning() {
 		return nil
+	}
+	relBase := primaryRoot
+	if strings.TrimSpace(relBase) == "" {
+		relBase = matchedRoot
 	}
 	matchesSubtree := func(raw string) bool {
 		raw = strings.TrimSpace(raw)
@@ -1822,7 +1857,7 @@ func checkModelDirReplaceSafe(ctx context.Context, profDir string, allowedRoots 
 			return false
 		}
 		if !strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "~/") {
-			raw = filepath.Join(matchedRoot, raw)
+			raw = filepath.Join(relBase, raw)
 		}
 		if strings.HasPrefix(raw, "~/") {
 			if home, herr := os.UserHomeDir(); herr == nil && home != "" {

@@ -423,4 +423,10 @@ func TestFetchReplaceAndUpdateEdgeCases(t *testing.T) {
 	if dlHits != 0 {
 		t.Fatalf("expected 0 downloads when existing file already matches LFS SHA-256, got %d", dlHits)
 	}
+	// Round-3 H3: Pre-cancelled ctx during skip-unchanged SHA-256 check MUST return context.Canceled.
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if _, err := FetchFile(cctx, skipRoot, skipSrv.URL+"/tokenizer.json", sha2, &fSkip, FetchConfig{Client: skipSrv.Client(), Replace: true}); err == nil {
+		t.Fatal("expected cancelled ctx to abort skip-unchanged SHA-256 check")
+	}
 }

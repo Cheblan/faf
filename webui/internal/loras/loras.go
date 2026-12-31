@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -457,20 +458,17 @@ func (c *Client) recordRateLimit(resp *http.Response) RateLimit {
 		rlResetSecs = clampReset(rlResetSecs)
 		rl.ResetSeconds = &rlResetSecs
 		rl.UpdatedAt = now.Unix()
+		if rlResetSecs <= 0 {
+			// Retry-After: 0 still halts the current batch for 1s so messages and cooldown match.
+			rlResetSecs = 1
+			rl.ResetSeconds = &rlResetSecs
+		}
 		reset := now.Add(time.Duration(rlResetSecs) * time.Second)
 		if reset.After(c.resetAt) {
 			c.resetAt = reset
 		}
-		if rlResetSecs > 0 {
-			if reset.After(c.hardUntil) {
-				c.hardUntil = reset
-			}
-		} else {
-			// Retry-After: 0 still halts the current batch briefly instead of continuing immediately.
-			minReset := now.Add(time.Second)
-			if minReset.After(c.hardUntil) {
-				c.hardUntil = minReset
-			}
+		if reset.After(c.hardUntil) {
+			c.hardUntil = reset
 		}
 	} else if hasRLHeader {
 		rl.Limited = rl.Remaining != nil && *rl.Remaining <= RateLowMark
@@ -688,15 +686,44 @@ func DirName(repo, subfolder string) string {
 	return name
 }
 
+// ReadMetaNoFollow reads MetaFile inside dir using os.OpenRoot and O_NOFOLLOW.
+func ReadMetaNoFollow(dir string) (Meta, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Meta{}, err
+	}
+	defer root.Close()
+	f, err := root.OpenFile(MetaFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return Meta{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return Meta{}, errors.New("invalid metadata file")
+	}
+	var m Meta
+	if err := json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&m); err != nil {
+		return Meta{}, err
+	}
+	return m, nil
+}
+
+// DirMatchesStrict reports whether an existing directory has a readable, non-empty
+// MetaFile (without following symlinks) matching (repo, subfolder).
+func DirMatchesStrict(dir, repo, subfolder string) bool {
+	m, err := ReadMetaNoFollow(dir)
+	if err != nil || strings.TrimSpace(m.Repo) == "" {
+		return false
+	}
+	return strings.EqualFold(m.Repo, repo) && m.Subfolder == subfolder
+}
+
 // DirMatches reports whether an existing directory's MetaFile matches (repo, subfolder).
 // Missing, unreadable, or empty metadata is treated as non-conflicting.
 func DirMatches(dir, repo, subfolder string) bool {
-	metaBytes, err := os.ReadFile(filepath.Join(dir, MetaFile))
+	m, err := ReadMetaNoFollow(dir)
 	if err != nil {
-		return true
-	}
-	var m Meta
-	if json.Unmarshal(metaBytes, &m) != nil {
 		return true
 	}
 	if m.Repo == "" && m.Subfolder == "" {
@@ -2135,8 +2162,16 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 				return err
 			}
 		}
-		if !DirMatches(destDir, repo, sub) {
-			return statusErr(http.StatusConflict, "existing LoRA directory belongs to a different repository or subfolder")
+		if _, err := os.Lstat(destDir); err == nil {
+			if req.DestDir != "" {
+				if !DirMatchesStrict(destDir, repo, sub) {
+					return statusErr(http.StatusConflict, "existing LoRA directory is missing valid metadata or belongs to a different repository/subfolder")
+				}
+			} else if !DirMatches(destDir, repo, sub) {
+				return statusErr(http.StatusConflict, "existing LoRA directory belongs to a different repository or subfolder")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot inspect destination directory: %w", err)
 		}
 		if err := ctx.Err(); err != nil {
 			return err

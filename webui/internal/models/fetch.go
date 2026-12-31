@@ -131,6 +131,34 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	partName := f.PartialName(revision)
 	stateName := partName + ".state"
+
+	idle := cfg.Idle
+	if idle <= 0 {
+		idle = 3 * time.Minute
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := time.AfterFunc(idle, cancel)
+	defer timer.Stop()
+
+	var progressMu sync.Mutex
+	setPhase := func(phase string) {
+		if cfg.OnPhase != nil {
+			progressMu.Lock()
+			cfg.OnPhase(phase)
+			progressMu.Unlock()
+		}
+	}
+	progress := func(n int64) error {
+		progressMu.Lock()
+		timer.Reset(idle)
+		if cfg.OnBytes != nil {
+			cfg.OnBytes(n)
+		}
+		progressMu.Unlock()
+		return ctx.Err()
+	}
+
 	var (
 		file     *os.File
 		err      error
@@ -142,24 +170,76 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 			if ef, oerr := dir.OpenFile(f.Name, os.O_RDONLY|flags, 0); oerr == nil {
 				einfo, serr := ef.Stat()
 				if serr == nil && SafeInfo(einfo, f.Size, false) {
+					setPhase("checking")
 					h := sha256.New()
-					if _, cerr := io.Copy(h, ef); cerr == nil && strings.EqualFold(hex.EncodeToString(h.Sum(nil)), f.SHA256) {
-						_ = ef.Close()
+					buf := make([]byte, 4<<20)
+					var hashed int64
+					var readErr error
+					for {
+						if cerr := ctx.Err(); cerr != nil {
+							readErr = cerr
+							break
+						}
+						n, rerr := ef.Read(buf)
+						if n > 0 {
+							h.Write(buf[:n])
+							hashed += int64(n)
+							if perr := progress(int64(n)); perr != nil {
+								readErr = perr
+								break
+							}
+						}
+						if errors.Is(rerr, io.EOF) {
+							break
+						}
+						if rerr != nil {
+							readErr = rerr
+							break
+						}
+					}
+					_ = ef.Close()
+					if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+						return FetchResult{}, readErr
+					}
+					if readErr == nil && strings.EqualFold(hex.EncodeToString(h.Sum(nil)), f.SHA256) {
+						if cerr := ctx.Err(); cerr != nil {
+							return FetchResult{}, cerr
+						}
 						formatSummary := ""
 						if strings.HasSuffix(f.Name, ".faf") && f.Name != "vision.faf" {
 							hdr, herr := CheckCompat(filepath.Join(dir.Name(), f.Name))
-							if herr == nil {
-								formatSummary = hdr.Summary()
-								return FetchResult{Format: formatSummary, Info: einfo}, nil
+							if herr != nil {
+								return FetchResult{}, fmt.Errorf("%w: %v", ErrIncompatibleFaf, herr)
 							}
-						} else {
-							return FetchResult{Info: einfo}, nil
+							formatSummary = hdr.Summary()
 						}
-					} else {
-						_ = ef.Close()
+						_ = dir.Remove(partName)
+						_ = dir.Remove(stateName)
+						return FetchResult{Format: formatSummary, Info: einfo}, nil
+					}
+					if hashed > 0 {
+						_ = progress(-hashed)
 					}
 				} else {
 					_ = ef.Close()
+				}
+			}
+		}
+		// Check free space only for files that actually need downloading.
+		if f.Size > 0 {
+			var disk syscall.Statfs_t
+			if syscall.Statfs(dir.Name(), &disk) == nil {
+				avail := int64(disk.Bavail) * int64(disk.Bsize)
+				need := f.Size
+				if pinfo, perr := dir.Lstat(partName); perr == nil && pinfo.Mode().IsRegular() && f.SHA256 != "" {
+					if pinfo.Size() < need {
+						need -= pinfo.Size()
+					} else {
+						need = 0
+					}
+				}
+				if need > avail {
+					return FetchResult{}, fmt.Errorf("not enough free space (need %.2f GiB, have %.2f GiB)", float64(need)/(1<<30), float64(avail)/(1<<30))
 				}
 			}
 		}
@@ -203,34 +283,8 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 		}
 	}
 
-	idle := cfg.Idle
-	if idle <= 0 {
-		idle = 3 * time.Minute
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	timer := time.AfterFunc(idle, cancel)
-	defer timer.Stop()
-
 	hash := sha256.New()
 	needHash := f.SHA256 != ""
-	var progressMu sync.Mutex
-	setPhase := func(phase string) {
-		if cfg.OnPhase != nil {
-			progressMu.Lock()
-			cfg.OnPhase(phase)
-			progressMu.Unlock()
-		}
-	}
-	progress := func(n int64) error {
-		progressMu.Lock()
-		timer.Reset(idle)
-		if cfg.OnBytes != nil {
-			cfg.OnBytes(n)
-		}
-		progressMu.Unlock()
-		return ctx.Err()
-	}
 	copyBytes := func(dst io.Writer, src io.Reader, length int64) error {
 		for length > 0 {
 			n, err := io.CopyN(dst, src, min(length, 4<<20))
@@ -441,13 +495,21 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 		return FetchResult{}, err
 	}
 	if cfg.Replace && !cfg.VerifyOnly {
+		cleanupUnresumable := func() {
+			if f.SHA256 == "" {
+				_ = dir.Remove(partName)
+				_ = dir.Remove(stateName)
+			}
+		}
 		if cfg.BeforeReplace != nil {
 			if err := cfg.BeforeReplace(); err != nil {
+				cleanupUnresumable()
 				return FetchResult{}, err
 			}
 		}
 		// Atomically replace existing destination file after sync + verification.
 		if err := dir.Rename(partName, f.Name); err != nil {
+			cleanupUnresumable()
 			return FetchResult{}, err
 		}
 		return FetchResult{Format: formatSummary, Info: finalInfo}, nil

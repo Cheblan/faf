@@ -8,7 +8,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -245,13 +244,20 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 		}
 		dirName = reqDir
 		destDir = filepath.Join(managed, reqDir)
-		// Validate upfront so we never overwrite a manual metadata-less LoRA or download 2 GiB for a mismatch.
-		metaBytes, merr := os.ReadFile(filepath.Join(destDir, loraMetaFile))
-		if merr != nil {
-			return fail(http.StatusConflict, "%s has no %s metadata; refusing to overwrite manual LoRA directory", reqDir, loraMetaFile)
+		if info, serr := os.Lstat(destDir); serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				return fail(http.StatusNotFound, "LoRA directory %q not found", reqDir)
+			}
+			return fail(http.StatusBadRequest, "cannot inspect LoRA directory %q: %v", reqDir, serr)
+		} else if !info.IsDir() {
+			return fail(http.StatusBadRequest, "%s is not a directory", reqDir)
 		}
-		var meta loraMeta
-		if json.Unmarshal(metaBytes, &meta) != nil || strings.TrimSpace(meta.Repo) == "" {
+		// Validate upfront without following symlinks so we never overwrite a manual LoRA or download 2 GiB for a mismatch.
+		meta, merr := loras.ReadMetaNoFollow(destDir)
+		if merr != nil {
+			return fail(http.StatusConflict, "%s has no valid %s metadata; refusing to overwrite manual LoRA directory", reqDir, loraMetaFile)
+		}
+		if strings.TrimSpace(meta.Repo) == "" {
 			return fail(http.StatusConflict, "%s has invalid %s metadata; refusing to overwrite", reqDir, loraMetaFile)
 		}
 		if !strings.EqualFold(meta.Repo, repo) || meta.Subfolder != sub {
