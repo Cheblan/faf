@@ -2155,6 +2155,12 @@ void Engine::run(Job &job, Slot &sl) {
         std::vector<Sampler::TruncDist> q_store((size_t)spec_max);
         std::vector<LmBackend::MtpDraftCands> draft_cands_store;
         if (leviathan) draft_cands_store.resize((size_t)spec_max);
+        // T > 0: a draft the last round drew from open_q but left out of its verify (an end of turn, a <tool_call> in
+        // the think block, one the response format or the gate refused). Whether a draft is left out can depend on the
+        // token drawn, so sampling its position afresh is biased (with q = p an end of turn comes out with p^2, not p).
+        // It is settled against q like the others instead, on the row the position is sampled from anyway.
+        int32_t open_draft = -1;
+        const Sampler::TruncDist *open_q = nullptr;  // null: none
         for (;;) {
             if (sink.cancelled()) {
                 reason = "cancelled";
@@ -2189,6 +2195,7 @@ void Engine::run(Job &job, Slot &sl) {
                 res.completion_tokens += n;
                 res.fed_tokens += n;
                 logits = sl.be->forward_rows(ids, 1, cands, n_valid, masks_for({}));
+                open_q = nullptr;  // the row the open draft was for is gone
                 sl.seq.insert(sl.seq.end(), ids.begin(), ids.end());
                 step(kThinkingStopStep, 0, n);
             };
@@ -2266,6 +2273,7 @@ void Engine::run(Job &job, Slot &sl) {
                     res.fed_tokens += n_pref;
                     ++res.decode_forwards;
                     logits = sl.be->forward_rows(fed, 1, cands, n_valid, masks_for({}));
+                    open_q = nullptr;
                     sl.seq.insert(sl.seq.end(), fed.begin(), fed.end());
                     step(kThinkingStopStep, 0, (int64_t)fed.size());
                     continue;
@@ -2277,7 +2285,8 @@ void Engine::run(Job &job, Slot &sl) {
                 carry = -1;
             } else {
                 guard(logits, 0);
-                id = sampler.sample(logits, 0);
+                id = open_q ? sampler.verify_leviathan(logits, 0, open_draft, *open_q) : sampler.sample(logits, 0);
+                open_q = nullptr;
                 ++res.completion_tokens;
                 if (id == im_end_ || id == eot_) {
                     if (req.raw_completion && req.logprobs)
@@ -2475,6 +2484,7 @@ void Engine::run(Job &job, Slot &sl) {
                     avg_rb_only_ms = (float)std::clamp(avg_rb_ms - avg_d_ms, 0.0, 3.0);
                 }
 
+                int64_t drawn = 0;  // drafts drawn from the head's q: the chain's, and the one that ended it, if any
                 for (int64_t step = 0; step < steps; ++step) {
                     const int64_t k_curr = step;
                     const int m = (n_dec > 1) ? arbiter_->active_drafting_count() : 1;
@@ -2554,6 +2564,7 @@ void Engine::run(Job &job, Slot &sl) {
                                                        LmBackend::MtpDraftCands::kCands,
                                                        draft_cands.nan, t_draft_step, &q_store[(size_t)step]);
                         draft_cands_store[(size_t)step] = draft_cands;
+                        open_draft = d, drawn = step + 1;
                     }
                     if (step == 0 && suffix_on && sfx_cap > 0 && sfx_line.src >= 0 && !(sfx_k > 0 && d == sfx[0]) &&
                         d >= 0 && d < n_valid) {
@@ -2699,6 +2710,7 @@ void Engine::run(Job &job, Slot &sl) {
                     sl.be->prefetch_ple(ids, (int64_t)ids.size() - 1);
                 }
                 const int64_t k = (int64_t)ids.size() - 1;
+                if (drawn > k) open_q = &q_store[(size_t)k];
                 if (k > 0) {
                     res.mtp_drafted_tokens += k;
                     ++res.decode_forwards;
@@ -2776,6 +2788,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                     }
 
+                    if (j < k) open_q = nullptr;  // the chain stopped before the open draft's position
                     // Renewal-Reward EMA & OnlineMtpLut update after MTP verify round:
                     const int64_t acc = j;
                     if (is_auto_lut && lut_obs_n > 0) {
