@@ -217,8 +217,12 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 						_ = dir.Remove(stateName)
 						return FetchResult{Format: formatSummary, Info: einfo}, nil
 					}
-					if hashed > 0 {
-						_ = progress(-hashed)
+					if hashed > 0 && readErr == nil {
+						progressMu.Lock()
+						if cfg.OnBytes != nil {
+							cfg.OnBytes(-hashed)
+						}
+						progressMu.Unlock()
 					}
 				} else {
 					_ = ef.Close()
@@ -226,16 +230,44 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 			}
 		}
 		// Check free space only for files that actually need downloading.
+		// Never trust logical Size() of sparse parallel partials; use validated
+		// partState bytes or allocated filesystem blocks instead.
 		if f.Size > 0 {
 			var disk syscall.Statfs_t
 			if syscall.Statfs(dir.Name(), &disk) == nil {
 				avail := int64(disk.Bavail) * int64(disk.Bsize)
 				need := f.Size
-				if pinfo, perr := dir.Lstat(partName); perr == nil && pinfo.Mode().IsRegular() && f.SHA256 != "" {
-					if pinfo.Size() < need {
-						need -= pinfo.Size()
-					} else {
-						need = 0
+				if f.SHA256 != "" {
+					if pinfo, perr := dir.Lstat(partName); perr == nil && pinfo.Mode().IsRegular() {
+						var have int64
+						if raw, serr := dir.ReadFile(stateName); serr == nil {
+							var saved partState
+							if json.Unmarshal(raw, &saved) == nil && saved.Size == f.Size && saved.ChunkSize > 0 && saved.Start >= 0 && saved.Start <= f.Size {
+								have = saved.Start
+								seen := make(map[int]bool, len(saved.Done))
+								for _, idx := range saved.Done {
+									if idx < 0 || seen[idx] {
+										continue
+									}
+									seen[idx] = true
+									cs := saved.Start + int64(idx)*saved.ChunkSize
+									if cs < f.Size {
+										have += min(f.Size, cs+saved.ChunkSize) - cs
+									}
+								}
+							}
+						} else if pinfo.Size() <= f.Size {
+							if st, ok := pinfo.Sys().(*syscall.Stat_t); ok && st.Blocks >= 0 {
+								have = min(pinfo.Size(), st.Blocks*512)
+							} else {
+								have = pinfo.Size()
+							}
+						}
+						if have < need {
+							need -= have
+						} else {
+							need = 0
+						}
 					}
 				}
 				if need > avail {

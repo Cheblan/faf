@@ -890,6 +890,7 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 
 	for i := range b.Files {
 		f := &b.Files[i]
+		curPhase := "downloading"
 		downloadURL := base + "/" + b.Repo + "/resolve/" + url.PathEscape(rev) + "/" + url.PathEscape(path.Clean(f.Name))
 		_, err := FetchFile(ctx, dir, downloadURL, rev, f, FetchConfig{
 			Client:  opts.Client,
@@ -902,13 +903,14 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 			OnRetry: opts.OnRetry,
 			OnPhase: func(phase string) {
 				progressMu.Lock()
+				curPhase = phase
 				emit(phase, f.Name, doneBytes)
 				progressMu.Unlock()
 			},
 			OnBytes: func(delta int64) {
 				progressMu.Lock()
 				doneBytes += delta
-				emit("downloading", f.Name, doneBytes)
+				emit(curPhase, f.Name, doneBytes)
 				progressMu.Unlock()
 			},
 		})

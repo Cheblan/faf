@@ -108,8 +108,8 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
         setSelected(id || selected);
       }
       setError('');
+      setShowSeq((n) => n + 1);
     }
-    setShowSeq((n) => n + 1);
     location.hash = 'models';
     setOpen(true);
   }

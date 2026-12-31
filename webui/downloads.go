@@ -621,6 +621,8 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 		defer cancel()
 		root := a.defaultScanDirs()[0]
 		beforeReplace := func() error {
+			a.actionMu.Lock()
+			defer a.actionMu.Unlock()
 			a.mu.Lock()
 			busy := a.busy
 			a.mu.Unlock()

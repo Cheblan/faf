@@ -292,7 +292,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
           const next = { ...curMap };
           delete next[data.job.path];
           setUpdMap(next);
-          if (Object.keys(next).length === 0) setUpdSummary('');
+          setUpdSummary(summarizeUpdates(Object.values(next)));
         }
       }
       prevState.current = data.job?.state || '';
@@ -428,6 +428,19 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     }
   }
 
+  function summarizeUpdates(items) {
+    if (!items.length) return '';
+    let avail = 0;
+    let failed = 0;
+    for (const it of items) {
+      if (it.update_available) avail++;
+      if (it.error) failed++;
+    }
+    if (avail > 0) return `${avail} update${avail === 1 ? '' : 's'} available${failed ? ` (${failed} failed)` : ''}.`;
+    if (failed > 0) return `Checked ${items.length}; ${failed} failed.`;
+    return `All ${items.length} tracked LoRA${items.length === 1 ? ' is' : 's are'} up to date.`;
+  }
+
   async function checkUpdates() {
     if (updBusy) return;
     setUpdBusy(true);
@@ -437,24 +450,12 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
       const res = await api('/api/loras/check-updates', { method: 'POST', body: {} });
       const items = res.items || [];
       const next = {};
-      let avail = 0;
-      let failed = 0;
       for (const it of items) {
         next[it.path] = it;
-        if (it.update_available) avail++;
-        if (it.error) failed++;
       }
       setUpdMap(next);
       if (res.rate_limit) updateRateLimit(res.rate_limit);
-      if (items.length === 0) {
-        setUpdSummary('No Hugging Face-tracked LoRAs to check.');
-      } else if (avail > 0) {
-        setUpdSummary(`${avail} update${avail === 1 ? '' : 's'} available${failed ? ` (${failed} failed)` : ''}.`);
-      } else if (failed > 0) {
-        setUpdSummary(`Checked ${items.length}; ${failed} failed.`);
-      } else {
-        setUpdSummary(`All ${items.length} tracked LoRA${items.length === 1 ? ' is' : 's are'} up to date.`);
-      }
+      setUpdSummary(items.length === 0 ? 'No Hugging Face-tracked LoRAs to check.' : summarizeUpdates(items));
     } catch (err) {
       setUpdErr(err.message || 'Update check failed.');
     } finally {

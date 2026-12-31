@@ -1836,9 +1836,6 @@ func checkModelDirReplaceSafe(ctx context.Context, profDir, primaryRoot string, 
 	}
 	st, serr := supclient.New(socket).Status(ctx)
 	if serr != nil {
-		if _, statErr := os.Lstat(socket); errors.Is(statErr, os.ErrNotExist) {
-			return nil
-		}
 		if errors.Is(serr, os.ErrNotExist) || errors.Is(serr, syscall.ENOENT) || errors.Is(serr, syscall.ECONNREFUSED) {
 			return nil
 		}

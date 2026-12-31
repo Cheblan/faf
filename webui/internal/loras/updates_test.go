@@ -249,4 +249,9 @@ func TestCheckUpdatesNonLFSWeightsAndMissingFiles(t *testing.T) {
 	if DirMatchesStrict(symMetaDir, repo, "") {
 		t.Fatal("expected DirMatchesStrict to reject symlinked metadata file")
 	}
+	symRootDir := filepath.Join(t.TempDir(), "sym-root")
+	_ = os.Symlink(entry.Path, symRootDir)
+	if DirMatchesStrict(symRootDir, repo, "") {
+		t.Fatal("expected DirMatchesStrict to reject symlinked destination directory")
+	}
 }

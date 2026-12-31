@@ -90,10 +90,10 @@ func (c *Client) Call(ctx context.Context, method, path string, payload any, tim
 	defer cancel()
 	unreachable := func(err error) error {
 		if errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "permission denied") {
-			return fmt.Errorf("permission denied on %s — run: sudo usermod -aG faf $USER && newgrp faf", c.Socket)
+			return fmt.Errorf("permission denied on %s — run: sudo usermod -aG faf $USER && newgrp faf: %w", c.Socket, err)
 		}
 		if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "no such file or directory") {
-			return fmt.Errorf("supervisor socket not found at %s (is faf-server.service running?)", c.Socket)
+			return fmt.Errorf("supervisor socket not found at %s (is faf-server.service running?): %w", c.Socket, err)
 		}
 		return fmt.Errorf("cannot reach supervisor at %s: %w", c.Socket, err)
 	}

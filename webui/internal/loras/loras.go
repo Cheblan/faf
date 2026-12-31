@@ -686,8 +686,15 @@ func DirName(repo, subfolder string) string {
 	return name
 }
 
-// ReadMetaNoFollow reads MetaFile inside dir using os.OpenRoot and O_NOFOLLOW.
+// ReadMetaNoFollow reads MetaFile inside dir without following symlinks on dir or MetaFile.
 func ReadMetaNoFollow(dir string) (Meta, error) {
+	di, err := os.Lstat(dir)
+	if err != nil {
+		return Meta{}, err
+	}
+	if !di.IsDir() {
+		return Meta{}, errors.New("destination is not a directory")
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return Meta{}, err
@@ -2162,7 +2169,10 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 				return err
 			}
 		}
-		if _, err := os.Lstat(destDir); err == nil {
+		if fi, err := os.Lstat(destDir); err == nil {
+			if !fi.IsDir() {
+				return statusErr(http.StatusConflict, "existing LoRA path is not a directory (refusing to follow symlink)")
+			}
 			if req.DestDir != "" {
 				if !DirMatchesStrict(destDir, repo, sub) {
 					return statusErr(http.StatusConflict, "existing LoRA directory is missing valid metadata or belongs to a different repository/subfolder")
