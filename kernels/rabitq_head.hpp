@@ -37,7 +37,7 @@ namespace faf::kernels {
 
 constexpr int32_t kRabitqDefaultSurv0Cap = 262144;
 constexpr int32_t kRabitqDefaultSurv1Cap = 16384;
-constexpr int32_t kRabitqDefaultSurv2Cap = 4096;
+constexpr int32_t kRabitqDefaultSurv2Cap = 16384;
 constexpr int32_t kRabitqMaxBatchT = 64;
 constexpr float kRabitqDefaultZ = 8.5f;  // exp(-8.5^2 / 2) ~= 2.0e-16 (~2^-52.1) per (row, input)
 constexpr uint64_t kRabitqSeed = 0x5241424954513132ull;

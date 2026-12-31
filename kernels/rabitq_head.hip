@@ -1545,17 +1545,18 @@ __global__ void __launch_bounds__(kBlock)
                                  const uint32_t *__restrict__ attn_err, const EmbeddingError *__restrict__ emb_err,
                                  LogitCand *__restrict__ out_cands, uint32_t *__restrict__ out_cands_nan,
                                  MtpPick *__restrict__ out_picks, float *__restrict__ out_u_miss) {
-    extern __shared__ uint32_t smem_cand[];
-    float *s_val = reinterpret_cast<float *>(smem_cand);
-    int32_t *s_id = reinterpret_cast<int32_t *>(smem_cand + surv2_cap);
+    // Fixed ~2.2 KiB LDS regardless of surv2_cap (removes the old 64 KiB / 8128-row LDS ceiling).
+    __shared__ float s_top_v[kLogitCands];
+    __shared__ int32_t s_top_id[kLogitCands];
+    __shared__ float s_cand_v[kBlock];
+    __shared__ int32_t s_cand_id[kBlock];
+    __shared__ uint32_t s_cand_cnt;
+    __shared__ float s_kth_v;
+    __shared__ int32_t s_kth_id;
     __shared__ float w_best_v[8];
-    __shared__ int32_t w_best_id[8];
-    __shared__ int32_t w_best_pos[8];
     __shared__ float w_sum[8];
     __shared__ float s_max_v;
-    __shared__ float s_second_v;
     __shared__ float s_sum_exp;
-    __shared__ int32_t s_best_id;
 
     const int t = blockIdx.x;
     const uint32_t has_nan = row_nan[t] ? 1u : 0u;
@@ -1597,18 +1598,14 @@ __global__ void __launch_bounds__(kBlock)
         return;
     }
 
-    for (int i = threadIdx.x; i < n; i += kBlock) {
-        s_val[i] = vals[static_cast<int64_t>(t) * surv2_cap + i];
-        s_id[i] = ids[static_cast<int64_t>(t) * surv2_cap + i];
-    }
-    __syncthreads();
-
+    const float *vals_t = vals + static_cast<int64_t>(t) * surv2_cap;
+    const int32_t *ids_t = ids + static_cast<int64_t>(t) * surv2_cap;
     const int lane = threadIdx.x % kWave;
     const int wave = threadIdx.x / kWave;
 
     if (out_picks != nullptr) {
         float lmax = -INFINITY;
-        for (int i = threadIdx.x; i < n; i += kBlock) lmax = fmaxf(lmax, s_val[i]);
+        for (int i = threadIdx.x; i < n; i += kBlock) lmax = fmaxf(lmax, vals_t[i]);
         for (int off = kWave / 2; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off));
         if (lane == 0) w_best_v[wave] = lmax;
         __syncthreads();
@@ -1622,7 +1619,7 @@ __global__ void __launch_bounds__(kBlock)
         const float inv_T = inv_T_dev[t];
         float lsum = 0.0f;
         for (int i = threadIdx.x; i < n; i += kBlock) {
-            const float v = s_val[i];
+            const float v = vals_t[i];
             const float diff = (v == max_v) ? 0.0f : (v - max_v) * inv_T;
             lsum += isfinite(diff) ? __expf(diff) : 0.0f;
         }
@@ -1633,74 +1630,83 @@ __global__ void __launch_bounds__(kBlock)
             float gs = 0.0f;
             for (int w = 0; w < 8; ++w) gs += w_sum[w];
             s_sum_exp = gs;
-            s_second_v = -INFINITY;
         }
         __syncthreads();
     }
 
     const int k_want = (out_cands != nullptr) ? kLogitCands : 2;
-    const int k_iters = min(k_want, n);
-    for (int r = 0; r < k_iters; ++r) {
-        float bv = -INFINITY;
-        int32_t bid = INT32_MAX, bpos = -1;
-        for (int i = threadIdx.x; i < n; i += kBlock) {
-            const float v = s_val[i];
-            const int32_t id = s_id[i];
-            if (v > bv || (v == bv && id < bid)) {
-                bv = v;
-                bid = id;
-                bpos = i;
-            }
-        }
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(bv, off);
-            const int32_t oid = __shfl_xor(bid, off);
-            const int32_t opos = __shfl_xor(bpos, off);
-            if (ov > bv || (ov == bv && oid < bid)) {
-                bv = ov;
-                bid = oid;
-                bpos = opos;
-            }
-        }
-        if (lane == 0) {
-            w_best_v[wave] = bv;
-            w_best_id[wave] = bid;
-            w_best_pos[wave] = bpos;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            float fv = w_best_v[0];
-            int32_t fid = w_best_id[0], fpos = w_best_pos[0];
-            for (int w = 1; w < 8; ++w) {
-                if (w_best_v[w] > fv || (w_best_v[w] == fv && w_best_id[w] < fid)) {
-                    fv = w_best_v[w];
-                    fid = w_best_id[w];
-                    fpos = w_best_pos[w];
-                }
-            }
-            if (out_cands != nullptr) out_cands[static_cast<int64_t>(t) * kLogitCands + r] = {fv, fid};
-            if (r == 0) {
-                s_best_id = fid;
-                s_max_v = fv;
-            } else if (r == 1) {
-                s_second_v = fv;
-            }
-            if (fpos >= 0) s_val[fpos] = -INFINITY;
-        }
-        __syncthreads();
+    if (threadIdx.x < kLogitCands) {
+        s_top_v[threadIdx.x] = -INFINITY;
+        s_top_id[threadIdx.x] = INT32_MAX;
     }
     if (threadIdx.x == 0) {
-        if (out_cands != nullptr) {
-            for (int r = k_iters; r < kLogitCands; ++r) {
-                out_cands[static_cast<int64_t>(t) * kLogitCands + r] = {-INFINITY, INT32_MAX};
-            }
+        s_cand_cnt = 0u;
+        s_kth_v = -INFINITY;
+        s_kth_id = INT32_MAX;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < n; base += kBlock) {
+        const int i = base + threadIdx.x;
+        float v = -INFINITY;
+        int32_t id = INT32_MAX;
+        bool pass = false;
+        if (i < n) {
+            v = vals_t[i];
+            id = ids_t[i];
+            const float kv = s_kth_v;
+            const int32_t kid = s_kth_id;
+            pass = (v > kv) || (v == kv && id < kid);
         }
+        if (__syncthreads_or(pass)) {
+            if (pass) {
+                const uint32_t p = atomicAdd(&s_cand_cnt, 1u);
+                s_cand_v[p] = v;
+                s_cand_id[p] = id;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                const uint32_t cnt = s_cand_cnt;
+                for (uint32_t c = 0; c < cnt; ++c) {
+                    const float cv = s_cand_v[c];
+                    const int32_t cid = s_cand_id[c];
+                    const float kv = s_top_v[k_want - 1];
+                    const int32_t kid = s_top_id[k_want - 1];
+                    if (cv > kv || (cv == kv && cid < kid)) {
+                        int pos = k_want - 1;
+                        while (pos > 0) {
+                            const float pv = s_top_v[pos - 1];
+                            const int32_t pid = s_top_id[pos - 1];
+                            if (cv > pv || (cv == pv && cid < pid)) {
+                                s_top_v[pos] = pv;
+                                s_top_id[pos] = pid;
+                                --pos;
+                            } else {
+                                break;
+                            }
+                        }
+                        s_top_v[pos] = cv;
+                        s_top_id[pos] = cid;
+                    }
+                }
+                s_cand_cnt = 0u;
+                s_kth_v = s_top_v[k_want - 1];
+                s_kth_id = s_top_id[k_want - 1];
+            }
+            __syncthreads();
+        }
+    }
+
+    if (out_cands != nullptr && threadIdx.x < kLogitCands) {
+        out_cands[static_cast<int64_t>(t) * kLogitCands + threadIdx.x] = {s_top_v[threadIdx.x], s_top_id[threadIdx.x]};
+    }
+    if (threadIdx.x == 0) {
         if (out_cands_nan != nullptr) out_cands_nan[t] = 0u;
         if (out_picks != nullptr) {
             MtpPick &pk = out_picks[t];
-            pk.best = s_best_id;
-            pk.best_v = s_max_v;
-            pk.second_v = s_second_v;
+            pk.best = s_top_id[0];
+            pk.best_v = s_top_v[0];
+            pk.second_v = s_top_v[1];
             pk.nan = 0u;
             pk.p_top1 = (s_sum_exp > 0.0f && isfinite(s_sum_exp)) ? (1.0f / s_sum_exp) : 0.0f;
             for (int i = 0; i < 3; ++i) {
@@ -2307,8 +2313,7 @@ void rabitq_head_forward(const void *x_bf16, const RabitqHead &h, const Q8Device
     FAF_CHECK(T >= 1 && T <= kRabitqMaxBatchT && n_valid >= 1 && n_valid <= h.N, fn, ": bad T/n_valid");
     FAF_CHECK(k_thr >= 1 && k_thr <= kSeedMaxRows, fn, ": bad k_thr=", k_thr);
     FAF_CHECK(w_q8.N == h.N && w_q8.K == h.K, fn, ": Q8 shape mismatch");
-    FAF_CHECK(surv0_cap >= 1 && surv1_cap >= 1 && surv2_cap >= 1 && surv2_cap <= 8128, fn,
-              ": invalid surv caps (surv2_cap must fit 64 KiB LDS <= 8128)");
+    FAF_CHECK(surv0_cap >= 1 && surv1_cap >= 1 && surv2_cap >= 1, fn, ": invalid surv caps");
     FAF_CHECK(lora == nullptr, fn, ": LoRA not yet supported directly in rabitq_head_forward");
     FAF_CHECK(out_cands != nullptr || out_picks != nullptr, fn, ": output required");
     if (out_picks != nullptr) {
@@ -2465,8 +2470,7 @@ void rabitq_head_forward(const void *x_bf16, const RabitqHead &h, const Q8Device
     else if (ks == 4) launch_s3(std::integral_constant<int, 4>{});
     else launch_s3(std::integral_constant<int, 8>{});
 
-    const size_t gather_lds = static_cast<size_t>(surv2_cap) * (sizeof(float) + sizeof(int32_t));
-    rabitq_top20_and_pick_kernel<<<(unsigned)T, kBlock, gather_lds, stream>>>(
+    rabitq_top20_and_pick_kernel<<<(unsigned)T, kBlock, 0, stream>>>(
         exact_vals, exact_ids, surv2_cnt, row_nan, overflow, thr_key, surv2_cap, inv_T_dev, router_err, expert_err,
         attn_err, emb_err, out_cands, out_cands_nan, out_picks, u_miss);
 

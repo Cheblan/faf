@@ -444,17 +444,21 @@ void test_correctness_and_edge_cases(hipStream_t stream) {
         DeviceBuffer<uint32_t> d_nf(1, "nf");
         DeviceBuffer<float> d_uf(1, "uf");
         const auto slf = kernels::rabitq_shortlist(d_ws16.get(), 1, hc.N_pad, hc.K, hc.x_bits);
-        // (a) overflow fail-closed
+        // (a) overflow fail-closed (use explicit cap=4096 so this flat input reliably exercises overflow)
+        constexpr int32_t kOvCap = 4096;
+        const auto slf_ov = kernels::rabitq_shortlist(d_ws16.get(), 1, hc.N_pad, hc.K, hc.x_bits,
+                                                      kernels::kRabitqDefaultSurv0Cap, kernels::kRabitqDefaultSurv1Cap,
+                                                      kOvCap);
         kernels::rabitq_head_forward(d_xf.get(), hc, d_w.view(), 1, n_valid, 1, -5.5f, nullptr, nullptr, nullptr,
                                      nullptr, nullptr, d_cf.get(), d_nf.get(), nullptr, d_ws16.get(), ws16_b,
                                      stream, d_uf.get(), nullptr, kernels::kRabitqDefaultSurv0Cap,
-                                     kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap,
+                                     kernels::kRabitqDefaultSurv1Cap, kOvCap,
                                      /*seed_clamp_k=*/24);
         FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync flat clamp overflow");
         int32_t cnt_ov = 0;
-        FAF_HIP_CHECK(hipMemcpy(&cnt_ov, slf.cnt, sizeof(int32_t), hipMemcpyDeviceToHost), "copy flat ov cnt");
+        FAF_HIP_CHECK(hipMemcpy(&cnt_ov, slf_ov.cnt, sizeof(int32_t), hipMemcpyDeviceToHost), "copy flat ov cnt");
         FAF_CHECK(d_nf.to_host()[0] == 0 && d_uf.to_host()[0] == std::numeric_limits<float>::infinity() &&
-                      cnt_ov > kernels::kRabitqDefaultSurv2Cap,
+                      cnt_ov > kOvCap,
                   "flat clamp -5.5 expected fail-closed overflow, got u=", d_uf.to_host()[0], " cnt=", cnt_ov);
         // (b) non-overflowing row 0 with margin=-500.0f (forces seed_clamp_k=24 to actually clamp thr_key!).
         kernels::rabitq_head_forward(d_x.get(), hc, d_w.view(), 1, n_valid, 1, -500.0f, nullptr, nullptr, nullptr,
