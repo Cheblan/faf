@@ -2302,9 +2302,9 @@ void HttpServer::routes() {
         res.set_content(b.dump(), "application/json");
     });
 
-    svr_->Get("/memory", [this](const httplib::Request &, httplib::Response &res) {
+    if (engine_) svr_->Get("/memory", [this](const httplib::Request &, httplib::Response &res) {
         const ServerConfig::MemoryBreakdown mb = cfg_.memory_breakdown ? cfg_.memory_breakdown() : ServerConfig::MemoryBreakdown{};
-        const BackendStats bs = engine_.backend_stats();
+        const BackendStats bs = engine_->backend_stats();
         json::Value b = json::Value::object();
         b.set("weights_bytes", json::Value::integer((int64_t)mb.weights_bytes));
         b.set("kv_bytes", json::Value::integer((int64_t)mb.kv_bytes));
@@ -2320,7 +2320,7 @@ void HttpServer::routes() {
         b.set("other_gpu_bytes", json::Value::integer((int64_t)mb.other_gpu_bytes));
         b.set("gpu_total_bytes", json::Value::integer((int64_t)mb.gpu_total_bytes));
         int64_t pc_ram_bytes = 0, pc_spare_bytes = 0, pc_ram_entries = 0, pc_disk_bytes = 0, pc_disk_entries = 0;
-        if (const PromptCache *pc = engine_.prompt_cache()) {
+        if (const PromptCache *pc = engine_->prompt_cache()) {
             const PromptCacheStats d = pc->stats();
             pc_ram_bytes = d.ram_bytes;
             pc_spare_bytes = d.spare_bytes;
@@ -2505,6 +2505,7 @@ void HttpServer::routes() {
         // --- agg: the whole server as one view (every rate a ratio of sums: idle slots carry zero weight, so
         // wall_tps = agg_tps * wall_concurrency holds exactly) ---
         const BackendStats bs = engine_->backend_stats();
+        metric("faf_agg_requests_total", "counter", "Chat completion requests by outcome.", (double)s.requests_ok,
                "{outcome=\"ok\"}");
         sample("faf_agg_requests_total", "{outcome=\"error\"}", (double)s.requests_error);
         sample("faf_agg_requests_total", "{outcome=\"cancelled\"}", (double)s.requests_cancelled);
