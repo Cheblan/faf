@@ -363,6 +363,17 @@ public:
         reset();
     }
     virtual bool failed() const { return false; }
+    // A long text prefill may pause between two blocks, so that other seqs' calls run in the middle of it (GpuArbiter).
+    // chunk: the most rows a prefill that pauses should have (0: this backend cannot pause one). nested_rows: the most
+    // rows of a forward inside a pause.
+    struct PrefillPause {
+        int64_t chunk = 0, nested_rows = 0;
+    };
+    virtual PrefillPause prefill_pause() const { return {}; }
+    // The next forward_rows pauses `pauses` times, spread evenly over its blocks (0: not at all), and calls hook each
+    // time. Until hook returns, every call of the other seqs works as if no prefill were running. If hook throws, the
+    // forward fails with that error.
+    virtual void pause_next_prefill(int64_t pauses, std::function<void()> hook) { (void)pauses, (void)hook; }
     virtual void save_snapshot(int seq, int slot) {
         check_seq(seq, "save_snapshot");
         save_snapshot(slot);
@@ -889,7 +900,8 @@ public:
         bool think_close_on_call = true;
         // Prefill chunk while another slot is decoding (config chunk-shared; several slots only; 0 = the backend's
         // max chunk always). A chunk holds the GPU: at 16,384 tokens the other slots' decode stopped ~10 s a chunk.
-        // Read per chunk, so a prefill alone runs full chunks again as soon as the others finish.
+        // Read per chunk, so a prefill alone runs full chunks again as soon as the others finish. A backend that can
+        // pause a prefill (LmBackend::prefill_pause) gets larger chunks, with a pause for every shared_chunk tokens.
         int64_t shared_chunk = 2048;
         int64_t prefill_yield_batches = 2;
         // Use Qwen4's newline-free </think> close tokens (kThinkingStopQwen4 / kThinkCloseBeforeCallQwen4).

@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef __linux__
 #include <sched.h>
@@ -974,6 +975,239 @@ void test_kv_pool_exhausted_does_not_poison_siblings() {
     std::printf("  [PASS] test_kv_pool_exhausted_does_not_poison_siblings\n");
 }
 
+// A backend that can pause a prefill. forward_rows runs `piece`, then the hook, and so on, as the real one does.
+struct PausingBackend : FakeBackend {
+    int64_t pauses = 0;
+    std::function<void()> hook;
+    std::function<void(int seq, int64_t rows, int64_t piece)> on_piece;
+    bool paused = false;
+    PrefillPause prefill_pause() const override { return {2048, 1024}; }
+    void pause_next_prefill(int64_t n, std::function<void()> h) override { pauses = n, hook = std::move(h); }
+    LogitRows forward_rows(int seq, const std::vector<int32_t> &ids, int64_t, bool, int64_t, const LogitMasks *) override {
+        const int64_t n = std::exchange(pauses, 0);
+        const auto h = std::exchange(hook, nullptr);
+        FAF_CHECK(!paused || ids.size() <= 1024, ids.size(), " rows inside a pause");
+        for (int64_t i = 0; i <= n; ++i) {
+            if (i) {
+                paused = true;
+                struct End {
+                    bool &p;
+                    ~End() { p = false; }
+                } end{paused};
+                h();
+            }
+            if (on_piece) on_piece(seq, (int64_t)ids.size(), i);
+        }
+        return {};
+    }
+    std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool, int64_t) override {
+        return std::vector<LogitRows>(runs.size());
+    }
+};
+
+constexpr int64_t kShared = 512;
+
+struct PausedSlots {
+    PausingBackend be;
+    GpuArbiter arb{be};
+    std::vector<std::unique_ptr<SeqBackend>> s;
+    std::mutex mu;
+    std::vector<std::string> log;  // what ran, in order
+    std::atomic<int64_t> piece{-1};  // the last piece of slot 0's chunk that ran
+    std::thread big;
+    std::exception_ptr big_error;
+    PausedSlots() {
+        for (int k = 0; k < 8; ++k) s.push_back(std::make_unique<SeqBackend>(arb, k));
+        be.on_piece = [this](int seq, int64_t rows, int64_t i) {
+            note(std::to_string(seq) + ":" + std::to_string(rows) + "/" + std::to_string(i));
+            if (seq == 0) piece = i;
+        };
+    }
+    void note(const std::string &what) {
+        std::lock_guard<std::mutex> lock(mu);
+        log.push_back(what);
+    }
+    std::string ran() {
+        std::lock_guard<std::mutex> lock(mu);
+        std::string out;
+        for (const auto &x : log) out += x + " ";
+        return out;
+    }
+    bool chunk(int seq, int64_t rows) {
+        LogitRows out;
+        return s[(size_t)seq]->try_prefill(std::vector<int32_t>((size_t)rows, 1), 0, false, 0, nullptr, kShared, out);
+    }
+    void verify() {
+        s[7]->forward_verify_rows({1, 2}, 2, false, 0);
+        note("v");  // before the resolution, which lets the next call run
+        s[7]->keep_verify();
+    }
+    void quantum() {
+        for (int64_t i = 0; i < GpuArbiter::kDefaultPrefillYieldBatches; ++i) verify();
+    }
+    // Slot 7 decodes and slot 0's chunk of 2,048 rows stands in its first pause.
+    void start() {
+        arb.set_decoding(7, true);
+        quantum();
+        big = std::thread([this] {
+            try {
+                FAF_CHECK(chunk(0, 2048), "the paused chunk was declined");
+            } catch (...) {
+                big_error = std::current_exception();
+            }
+        });
+        paused_after(0);
+    }
+    void paused_after(int64_t i) {
+        wait_for("a pause", [&] { return piece == i && arb.prefill_waiting_count() >= 1; });
+    }
+    void finish() {
+        for (int64_t i = piece + 1; i < 4; ++i) {
+            quantum();
+            wait_for("the next piece", [&] { return piece == i; });
+        }
+        big.join();
+    }
+};
+
+void test_pause_runs_decode_between_pieces() {
+    PausedSlots t;
+    t.start();
+    t.finish();
+    FAF_CHECK(!t.big_error, "the paused prefill failed");
+    const std::string want = "v v 0:2048/0 v v 0:2048/1 v v 0:2048/2 v v 0:2048/3 ";
+    FAF_CHECK(t.ran() == want, "ran ", t.ran(), ", expected ", want);
+
+    // Alone, or when the last decoder stops during a pause, nothing is waited for.
+    t.quantum();
+    t.piece = -1;
+    t.big = std::thread([&] { t.chunk(0, 2048); });
+    t.paused_after(0);
+    t.arb.set_decoding(7, false);
+    within("the rest of the chunk without a decoder", 5s, [&] { t.big.join(); });
+    t.log.clear();
+    t.chunk(0, 4096);
+    FAF_CHECK(t.ran() == "0:4096/0 ", "a prefill alone was cut or paused: ", t.ran());
+    std::printf("  [PASS] test_pause_runs_decode_between_pieces\n");
+}
+
+void test_pause_lets_short_prompts_in() {
+    PausedSlots t;
+    FAF_CHECK(t.arb.shared_prefill_rows(1, 5000, kShared) == 5000, "a limit without a decoding slot");
+    t.start();
+    FAF_CHECK(t.arb.shared_prefill_rows(1, 5000, kShared) == 2048 && t.arb.shared_prefill_rows(1, 2048, kShared) == 2048 &&
+                  t.arb.shared_prefill_rows(1, 2047, kShared) == kShared && t.arb.shared_prefill_rows(1, 5000, 0) == 5000,
+              "wrong chunk sizes beside a paused prefill");
+    std::thread longer([&] { FAF_CHECK(t.chunk(1, 2048), "the longer prompt was declined"); });
+    wait_for("the longer prompt", [&] { return t.arb.prefill_waiting_count() == 2; });
+    std::thread shorter([&] {
+        FAF_CHECK(!t.chunk(2, 1500), "1,500 rows ran as one chunk inside a pause");  // cut again by the engine
+        FAF_CHECK(t.chunk(2, 512), "512 rows were declined");
+        t.s[2]->save_snapshot(0);
+    });
+    wait_for("the short prompt", [&] { return t.arb.prefill_waiting_count() == 3; });
+    t.quantum();
+    within("a short prompt inside a pause", 5s, [&] { shorter.join(); });
+    FAF_CHECK(t.piece == 0, "the paused prefill went on before the short prompt");
+    t.finish();
+    t.quantum();
+    t.arb.set_decoding(7, false);
+    longer.join();
+    const std::string want = "v v 0:2048/0 v v 2:512/0 v v 0:2048/1 v v 0:2048/2 v v 0:2048/3 v v 1:2048/0 ";
+    FAF_CHECK(t.ran().rfind(want, 0) == 0, "ran ", t.ran(), ", expected ", want);
+    std::printf("  [PASS] test_pause_lets_short_prompts_in\n");
+}
+
+void test_pause_survives_errors() {
+    // A recoverable error, or one that left the backend intact, stays with its slot.
+    for (const bool pool : {true, false}) {
+        PausedSlots t;
+        t.start();
+        bool caught = false;
+        try {
+            t.arb.run(3, GpuArbiter::Kind::Call, [&] {
+                if (pool) throw runtime::KvPoolExhaustedError("pool");
+                throw std::runtime_error("bad request");
+            });
+        } catch (const std::exception &) {
+            caught = true;
+        }
+        FAF_CHECK(caught, "the error was lost");
+        t.s[3]->reset();
+        t.finish();
+        FAF_CHECK(!t.big_error && !t.arb.stale(0) && !t.arb.stale(7), "an error of slot 3 reached another slot");
+    }
+    // An error that breaks the backend ends the paused prefill as well, and only then is the backend reset.
+    PausedSlots t;
+    t.start();
+    try {
+        t.arb.run(3, GpuArbiter::Kind::Call, [&] {
+            t.be.broken = true;
+            throw std::runtime_error("device lost");
+        });
+    } catch (const std::exception &) {
+    }
+    within("reset after a failure inside a pause", 5s, [&] {
+        t.s[3]->reset();
+        t.big.join();
+    });
+    FAF_CHECK(t.big_error && t.piece == 0, "the paused prefill went on after a fatal error");
+    FAF_CHECK(!t.arb.stale(3) && t.arb.stale(0) && t.arb.stale(7), "wrong slots are stale");
+    t.s[0]->reset(), t.s[7]->reset();
+    FAF_CHECK(!t.arb.stale(0) && !t.be.broken, "the reset did not take");
+    t.arb.set_decoding(7, false);
+    FAF_CHECK(t.chunk(0, 2048), "slot 0 cannot prefill after its reset");
+    std::printf("  [PASS] test_pause_survives_errors\n");
+}
+
+// Many slots with prompts of every length beside decoders that come and go: everything finishes, and no two calls ever
+// use the backend at once.
+void test_pause_stress() {
+    PausedSlots t;
+    std::atomic<int> inside{0};
+    t.be.on_piece = [&](int, int64_t, int64_t) {
+        FAF_CHECK(inside.fetch_add(1) == 0, "two calls at once");
+        std::this_thread::sleep_for(20us);
+        --inside;
+    };
+    within("mixed load with pauses", 60s, [&] {
+        std::vector<std::thread> threads;
+        std::atomic<int> failures{0};
+        for (int k = 0; k < 8; ++k) {
+            threads.emplace_back([&, k] {
+                std::mt19937 rng((unsigned)k);
+                try {
+                    for (int turn = 0; turn < 40; ++turn) {
+                        t.s[(size_t)k]->begin_request();
+                        for (int64_t left = 1 + (int64_t)(rng() % (rng() % 2 ? 900 : 9000)); left > 0;) {
+                            const int64_t rows = t.arb.shared_prefill_rows(k, std::min<int64_t>(left, 4096), kShared);
+                            if (t.chunk(k, rows)) left -= rows;
+                        }
+                        if (rng() % 8 == 0) prefill(*t.s[(size_t)k], 129 + (int64_t)(rng() % 2000));  // never cut: an image
+                        t.s[(size_t)k]->save_snapshot(0);
+                        t.s[(size_t)k]->set_decoding(true);
+                        for (int i = (int)(rng() % 12); i >= 0; --i) {
+                            t.s[(size_t)k]->forward_mtp_top2(1, 0);
+                            t.s[(size_t)k]->forward_verify_rows({1, 2}, 2, false, 0);
+                            if (rng() % 4) t.s[(size_t)k]->keep_verify();
+                            else t.s[(size_t)k]->drop_verify();
+                        }
+                        t.s[(size_t)k]->set_decoding(false);
+                        if (rng() % 4 == 0) t.s[(size_t)k]->reset();
+                    }
+                } catch (const std::exception &e) {
+                    std::fprintf(stderr, "slot %d: %s\n", k, e.what());
+                    ++failures;
+                    t.s[(size_t)k]->set_decoding(false);
+                }
+            });
+        }
+        for (auto &th : threads) th.join();
+        FAF_CHECK(failures == 0, failures.load(), " slots failed");
+    });
+    std::printf("  [PASS] test_pause_stress\n");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1004,6 +1238,10 @@ int main(int argc, char **argv) {
         {"fallback_row_serialized", test_fallback_row_serialized},
         {"logit_masks_slice_row", test_logit_masks_slice_row},
         {"kv_pool_exhausted_does_not_poison_siblings", test_kv_pool_exhausted_does_not_poison_siblings},
+        {"pause_runs_decode_between_pieces", test_pause_runs_decode_between_pieces},
+        {"pause_lets_short_prompts_in", test_pause_lets_short_prompts_in},
+        {"pause_survives_errors", test_pause_survives_errors},
+        {"pause_stress", test_pause_stress},
     };
     for (const auto &[name, test] : tests) {
         if (argc > 1 && name != argv[1]) continue;

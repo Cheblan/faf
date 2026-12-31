@@ -46,6 +46,14 @@ public:
     void reset() override;
     void reset(int seq) override;
 
+    PrefillPause prefill_pause() const override {
+        if (n_seqs_ < 2) return {};
+        return {std::min(max_chunk(), Mistral5Session::kPauseChunk), std::min(max_chunk(), Mistral5Session::kPauseRows)};
+    }
+    void pause_next_prefill(int64_t pauses, std::function<void()> hook) override {
+        session_->pause_next_prefill(pauses, std::move(hook));
+    }
+
     std::vector<float> forward(const std::vector<int32_t> &ids, bool want_logits) override {
         return session_->forward(ids, want_logits ? 1 : 0, 0);
     }

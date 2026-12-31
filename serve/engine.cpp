@@ -1686,24 +1686,15 @@ void Engine::run(Job &job, Slot &sl) {
             return nullptr;
         };
         auto chunk_end = [&](int64_t pos, bool *was_clamped = nullptr) {
+            const PrefillImage *at_image = has_images ? block_for(pos) : nullptr;
             int64_t step = sl.be->max_chunk();
-            bool clamped = false;
-            if (options_.shared_chunk > 0 && arbiter_->others_decoding(sl.index) && options_.shared_chunk < step) {
-                step = options_.shared_chunk;
-                clamped = true;
-            }
-            if (has_images) {
-                if (const PrefillImage *im = block_for(pos)) {
-                    step = std::max(step, im->rows);
-                    clamped = false;
-                }
-            }
+            if (at_image) step = std::max(step, at_image->rows);
             int64_t end = std::min(P, pos + step);
             if (cut > pos && cut < end) end = cut;
             if (ust > pos && ust < end) end = ust;
             if (save_sys && sys > pos && sys < end) end = sys;
             if (has_images) {
-                if (const PrefillImage *im = block_for(pos)) {
+                if (const PrefillImage *im = at_image) {
                     const int64_t blk_end = im->row_start + im->rows;
                     FAF_CHECK(blk_end <= end, "Engine::run: the image block at row ", im->row_start,
                                 " ends at ", blk_end, ", past the forward end ", end, " (max chunk ",
@@ -1713,8 +1704,10 @@ void Engine::run(Job &job, Slot &sl) {
                 for (const PrefillImage &im : req.prefill_images)
                     if (im.row_start > pos && im.row_start < end) end = im.row_start;
             }
-            if (was_clamped) *was_clamped = clamped && end < P && end == pos + step;
-            return end;
+            if (at_image) return end;  // an image block is one forward beside a decoding slot too
+            const int64_t rows = arbiter_->shared_prefill_rows(sl.index, end - pos, options_.shared_chunk);
+            if (was_clamped) *was_clamped = rows < end - pos;
+            return pos + rows;
         };
         // Tells waiting slots (await_prefill) about the chunk from `pos` to `end`. They can take its state at a page
         // border (publish_shared_prefix) and at the system prompt's end (the RAM tier).
