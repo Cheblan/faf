@@ -703,7 +703,10 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
         for (int k = 0; k < 2; ++k)
             ple_host_[k] = PinnedHostBuffer((size_t)(M * D.ple_e) * e, "PLE n-gram rows (host) " + std::to_string(k));
         ple_kv_ = act_buf(D.ple_ld, "PLE key|value");
-        ple_hist_buf_ = DeviceBuffer<uint8_t>((size_t)((S + M) * n4) * e, "PLE history");
+        // One window of S state rows per run beside the batch's rows (at most kMaxLogits): more than S + M rows only
+        // when M is small (4 slots: below 91, 16 slots: below 199).
+        const int64_t hist_rows = std::max(S + M, n_slots * S + std::min(M, kMaxLogits));
+        ple_hist_buf_ = DeviceBuffer<uint8_t>((size_t)(hist_rows * n4) * e, "PLE history");
         ple_sigma_ = DeviceBuffer<float>((size_t)(M * D.H), "PLE sigma");
     }
     const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
@@ -2204,11 +2207,12 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                             // workspace (lg_src_) and the saved verify rows cover it)
         FAF_CHECK(T <= kMaxLogits, "Qwen4ExpSession::forward: ", T, " rows across ", runs.size(),
                     " runs - a multi-run forward is decode-sized, expected <=", kMaxLogits, " total");
-        if (D.ple_layer >= 0)  // the PLE history windows are laid end to end in ple_hist_buf_ [S + rows]
-            FAF_CHECK((int64_t)runs.size() * ((D.ple_taps - 1) * D.ple_dil) + T <=
-                            (D.ple_taps - 1) * D.ple_dil + max_tokens_,
-                        "Qwen4ExpSession::forward: ", runs.size(), " runs x the PLE state window + ", T,
-                        " rows exceed the history buffer's ", (D.ple_taps - 1) * D.ple_dil + max_tokens_);
+        if (D.ple_layer >= 0) {  // the PLE history windows are laid end to end in ple_hist_buf_
+            const int64_t need = (int64_t)runs.size() * ((D.ple_taps - 1) * D.ple_dil) + T;
+            const int64_t have = (int64_t)(ple_hist_buf_.size() / ((size_t)(D.H * D.d) * e));
+            FAF_CHECK(need <= have, "Qwen4ExpSession::forward: ", runs.size(), " runs x the PLE state window + ", T,
+                        " rows exceed the history buffer's ", have);
+        }
     }
     const int64_t cand_n_valid = cand_n_valid_;  // want_candidates() covers this one forward, whatever happens
     const bool do_shortlist = want_shortlist_;
