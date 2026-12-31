@@ -78,7 +78,8 @@ func ResolveStreamsChecked(explicit int) (int, string) {
 type FetchConfig struct {
 	Client          *http.Client
 	VerifyOnly      bool
-	Replace         bool // download to temp partial and atomically replace existing destination file
+	Replace         bool         // download to temp partial and atomically replace existing destination file
+	BeforeReplace   func() error // optional guard called immediately before atomic rename when Replace is true
 	Retry           bool
 	Streams         int   // 0 uses FAF_DL_STREAMS or DefaultParallelStreams (4)
 	ChunkSize       int64 // 0 uses defaultChunkSize (32 MiB)
@@ -136,6 +137,32 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 		existing bool
 	)
 	if cfg.Replace && !cfg.VerifyOnly {
+		// If the destination file already matches the target LFS SHA-256, skip re-downloading.
+		if f.SHA256 != "" {
+			if ef, oerr := dir.OpenFile(f.Name, os.O_RDONLY|flags, 0); oerr == nil {
+				einfo, serr := ef.Stat()
+				if serr == nil && SafeInfo(einfo, f.Size, false) {
+					h := sha256.New()
+					if _, cerr := io.Copy(h, ef); cerr == nil && strings.EqualFold(hex.EncodeToString(h.Sum(nil)), f.SHA256) {
+						_ = ef.Close()
+						formatSummary := ""
+						if strings.HasSuffix(f.Name, ".faf") && f.Name != "vision.faf" {
+							hdr, herr := CheckCompat(filepath.Join(dir.Name(), f.Name))
+							if herr == nil {
+								formatSummary = hdr.Summary()
+								return FetchResult{Format: formatSummary, Info: einfo}, nil
+							}
+						} else {
+							return FetchResult{Info: einfo}, nil
+						}
+					} else {
+						_ = ef.Close()
+					}
+				} else {
+					_ = ef.Close()
+				}
+			}
+		}
 		file, err = dir.OpenFile(partName, os.O_CREATE|os.O_RDWR|flags, 0o644)
 	} else {
 		file, err = dir.OpenFile(f.Name, os.O_RDONLY|flags, 0)
@@ -159,6 +186,20 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 	if !existing {
 		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 			return FetchResult{}, err
+		}
+		// On Replace without a SHA-256 digest, never resume a stale partial that
+		// may belong to a different commit on the same mutable branch name.
+		if cfg.Replace && f.SHA256 == "" {
+			_ = dir.Remove(stateName)
+			if err := file.Truncate(0); err != nil {
+				return FetchResult{}, err
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				return FetchResult{}, err
+			}
+			if st, err := file.Stat(); err == nil {
+				info = st
+			}
 		}
 	}
 
@@ -400,6 +441,11 @@ func FetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, 
 		return FetchResult{}, err
 	}
 	if cfg.Replace && !cfg.VerifyOnly {
+		if cfg.BeforeReplace != nil {
+			if err := cfg.BeforeReplace(); err != nil {
+				return FetchResult{}, err
+			}
+		}
 		// Atomically replace existing destination file after sync + verification.
 		if err := dir.Rename(partName, f.Name); err != nil {
 			return FetchResult{}, err

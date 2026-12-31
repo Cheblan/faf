@@ -461,8 +461,16 @@ func (c *Client) recordRateLimit(resp *http.Response) RateLimit {
 		if reset.After(c.resetAt) {
 			c.resetAt = reset
 		}
-		if rlResetSecs > 0 && reset.After(c.hardUntil) {
-			c.hardUntil = reset
+		if rlResetSecs > 0 {
+			if reset.After(c.hardUntil) {
+				c.hardUntil = reset
+			}
+		} else {
+			// Retry-After: 0 still halts the current batch briefly instead of continuing immediately.
+			minReset := now.Add(time.Second)
+			if minReset.After(c.hardUntil) {
+				c.hardUntil = minReset
+			}
 		}
 	} else if hasRLHeader {
 		rl.Limited = rl.Remaining != nil && *rl.Remaining <= RateLowMark
@@ -1977,8 +1985,11 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 		commitSHA = info.SHA
 		fetchRev = info.SHA
 	} else if ierr != nil {
+		if ctx.Err() != nil {
+			return LocalEntry{}, ctx.Err()
+		}
 		var se *StatusError
-		if errors.As(ierr, &se) && se.Status == http.StatusTooManyRequests {
+		if errors.As(ierr, &se) && (se.Status == http.StatusTooManyRequests || se.Status == http.StatusUnauthorized || se.Status == http.StatusForbidden) {
 			return LocalEntry{}, ierr
 		}
 		if isHexCommitSHA(rev) {

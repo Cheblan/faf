@@ -44,6 +44,7 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
   const [directRepo, setDirectRepo] = useState('');
   const [openTab, setOpenTab] = useState('presets');
   const [updateMode, setUpdateMode] = useState(false);
+  const [showSeq, setShowSeq] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
@@ -88,6 +89,7 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
 
   function select(id) {
     setSelected(id);
+    setUpdateMode(false);
     setError('');
   }
 
@@ -101,9 +103,18 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
       setDirectRepo('');
       setOpenTab(opts.tab || 'presets');
     }
-    if (!busy) select(id || selected);
+    if (!busy && id !== undefined) {
+      setSelected(id || selected);
+      setError('');
+    }
+    setShowSeq((n) => n + 1);
     location.hash = 'models';
     setOpen(true);
+  }
+
+  function close() {
+    setUpdateMode(false);
+    setOpen(false);
   }
 
   function forProfile(profile) {
@@ -190,8 +201,8 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
   const clearError = () => setError('');
 
   return {
-    open, show, close: () => setOpen(false), forProfile, select, submit, startCustom, clearError, collection, setCollection,
-    directRepo, setDirectRepo, openTab, updateMode,
+    open, show, close, forProfile, select, submit, startCustom, clearError, collection, setCollection,
+    directRepo, setDirectRepo, openTab, updateMode, setUpdateMode, showSeq,
     catalog, model, matches, suggested, job, running, phase, percent, error, loadError, busy,
   };
 }
@@ -223,23 +234,23 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
       : ['missing', 'unavailable'].includes(engine?.status) ? 'Check the engine connection in Models before starting.'
       : !stopped ? 'Manage the running engine in Models.' : '');
 
-  const wasOpen = useRef(false);
-  // Sync initial tab only on dialog open; force presets if a job/error needs attention.
+  // Sync initial tab on open or explicit show() call; force presets while a job runs.
   useEffect(() => {
-    if (open && !wasOpen.current) {
-      setTab(running ? 'presets' : (downloads.openTab || 'presets'));
-    } else if (!open || running) {
+    if (running) {
+      setTab('presets');
+    } else if (open) {
+      setTab(downloads.openTab || 'presets');
+    } else {
       setTab('presets');
     }
-    wasOpen.current = open;
     if (open) contentRef.current?.scrollTo(0, 0);
-  }, [open, running, downloads.openTab]);
+  }, [open, running, downloads.openTab, downloads.showSeq]);
   useEffect(() => {
     if (open && (problem || loadError) && tab !== 'direct') {
       setTab('presets');
       contentRef.current?.scrollTo(0, 0);
     }
-  }, [problem, loadError]);
+  }, [open, tab, problem, loadError]);
 
   function closeCollection(id) {
     if (id) select(id);
@@ -274,6 +285,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
               value={tab}
               onChange={(_, next) => {
                 clearError();
+                if (next !== 'direct') downloads.setUpdateMode?.(false);
                 setTab(next);
               }}
               variant="scrollable"
@@ -297,6 +309,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                 onSelectCustom={handleSelectCustom}
                 initialURL={downloads.collection}
                 initialDirect={downloads.directRepo}
+                updateMode={Boolean(downloads.updateMode)}
                 remember={downloads.setCollection}
               />
             </>

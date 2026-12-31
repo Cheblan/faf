@@ -736,7 +736,16 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
                       size="small"
                       variant="contained"
                       color="warning"
-                      onClick={() => (m.id ? downloads.show?.(m.id, false, { replace: true }) : downloads.show?.('', false, { repo: m.repo, replace: true }))}
+                      onClick={() => {
+                        if (m.id) {
+                          downloads.show?.(m.id, false, { replace: true });
+                        } else {
+                          const target = m.track_ref && m.track_ref !== 'main'
+                            ? `https://huggingface.co/${m.repo}/tree/${m.track_ref}`
+                            : m.repo;
+                          downloads.show?.('', false, { repo: target, replace: true });
+                        }
+                      }}
                     >
                       Review update
                     </Button>

@@ -63,7 +63,7 @@ function repositories(data) {
   return [...repos];
 }
 
-export default function CollectionBrowser({ mode = 'both', models, onClose, onSelectCustom, initialURL, initialDirect = '', remember }) {
+export default function CollectionBrowser({ mode = 'both', models, onClose, onSelectCustom, initialURL, initialDirect = '', updateMode = false, remember }) {
   const [collections, setCollections] = useState(loadSavedCollections);
   const [url, setUrl] = useState(initialURL ?? defaultCollection);
   const [direct, setDirect] = useState(initialDirect);
@@ -267,14 +267,20 @@ export default function CollectionBrowser({ mode = 'both', models, onClose, onSe
               Companions: {inspected.companions.map((c) => c.name).join(', ')}
             </Typography>
           )}
-          <Box sx={{ display: 'flex', gap: 1, justifyContent: 'flex-end' }}>
+          <Box sx={{ display: 'flex', gap: 1, justifyContent: 'flex-end', alignItems: 'center' }}>
+            {updateMode && (
+              <Typography variant="caption" color="warning.main" sx={{ mr: 'auto' }}>
+                Existing files will be verified and replaced.
+              </Typography>
+            )}
             <Button size="small" onClick={() => setInspected(null)}>Dismiss</Button>
             <Button
               size="small"
               variant="contained"
+              color={updateMode ? 'warning' : 'primary'}
               onClick={() => onSelectCustom({ repo: inspected.repo, weights: selectedWeights, revision: inspected.revision })}
             >
-              Download pack
+              {updateMode ? 'Update & replace pack' : 'Download pack'}
             </Button>
           </Box>
         </Box>

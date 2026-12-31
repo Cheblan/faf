@@ -357,4 +357,70 @@ func TestFetchReplaceAndUpdateEdgeCases(t *testing.T) {
 	if len(mixRes.Models) != 1 || mixRes.Models[0].UpdateAvailable || !mixRes.Models[0].Unverified {
 		t.Fatalf("expected Unverified for mixed hashed small + unhashed large weights, got %+v", mixRes.Models)
 	}
+
+	// Round-2 #3: Fallback target with empty LocalDir must resolve via scanRoots (NOT CWD ".").
+	fbRoot := t.TempDir()
+	fbDir := filepath.Join(fbRoot, "fb-empty-localdir")
+	_ = os.MkdirAll(fbDir, 0o755)
+	_ = os.WriteFile(filepath.Join(fbDir, "weights.faf"), make([]byte, 55), 0o644)
+	fbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sha": sha2,
+			"siblings": []map[string]any{
+				{"rfilename": "weights.faf", "size": 99, "lfs": map[string]any{"sha256": "deadbeef"}},
+			},
+		})
+	}))
+	defer fbSrv.Close()
+	fbRes := CheckUpdates(context.Background(), fbSrv.Client(), fbSrv.URL, []string{fbRoot}, []UpdateTarget{{
+		ID:       "fb-1",
+		Dir:      "fb-empty-localdir",
+		LocalDir: "",
+		Repo:     "org/fb-faf",
+		TrackRef: "main",
+		Files:    []ManifestFile{{Name: "weights.faf"}},
+	}})
+	if len(fbRes.Models) != 1 || !fbRes.Models[0].UpdateAvailable || fbRes.Models[0].LocalDir != filepath.Clean(fbDir) {
+		t.Fatalf("expected empty LocalDir fallback to resolve inside scanRoots, got %+v", fbRes.Models)
+	}
+
+	// Round-2 #9a: Replace: true with SHA256=="" truncates stale .part instead of splicing commits.
+	noHashDir := t.TempDir()
+	noHashRoot, _ := os.OpenRoot(noHashDir)
+	defer noHashRoot.Close()
+	_ = os.WriteFile(filepath.Join(noHashDir, "tokenizer.json"), []byte("old-data"), 0o644)
+	fNoHash := File{Name: "tokenizer.json", Size: int64(len("fresh-new-data"))}
+	_ = os.WriteFile(filepath.Join(noHashDir, fNoHash.PartialName("main")), []byte("STALE-PART"), 0o644)
+	noHashSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			t.Errorf("expected Replace without SHA256 to start fresh (no Range header), got %q", r.Header.Get("Range"))
+		}
+		_, _ = w.Write([]byte("fresh-new-data"))
+	}))
+	defer noHashSrv.Close()
+	if _, err := FetchFile(context.Background(), noHashRoot, noHashSrv.URL+"/tokenizer.json", "main", &fNoHash, FetchConfig{Client: noHashSrv.Client(), Replace: true}); err != nil {
+		t.Fatalf("Replace without SHA256 failed: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(noHashDir, "tokenizer.json")); string(got) != "fresh-new-data" {
+		t.Fatalf("expected fresh-new-data, got %q", got)
+	}
+
+	// Round-2 #9b: Replace: true skips re-downloading when existing file already matches LFS SHA-256.
+	var dlHits int
+	skipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dlHits++
+		_, _ = w.Write([]byte("should-not-download"))
+	}))
+	defer skipSrv.Close()
+	skipDir := t.TempDir()
+	skipRoot, _ := os.OpenRoot(skipDir)
+	defer skipRoot.Close()
+	_ = os.WriteFile(filepath.Join(skipDir, "tokenizer.json"), newSameSize, 0o644)
+	fSkip := File{Name: "tokenizer.json", Size: int64(len(newSameSize)), SHA256: newSameSHA}
+	if _, err := FetchFile(context.Background(), skipRoot, skipSrv.URL+"/tokenizer.json", sha2, &fSkip, FetchConfig{Client: skipSrv.Client(), Replace: true}); err != nil {
+		t.Fatalf("Replace skip-unchanged failed: %v", err)
+	}
+	if dlHits != 0 {
+		t.Fatalf("expected 0 downloads when existing file already matches LFS SHA-256, got %d", dlHits)
+	}
 }

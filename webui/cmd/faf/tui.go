@@ -1570,14 +1570,19 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 			} else {
 				ref := u.ID
 				exactDir := ""
+				if u.LocalDir != "" {
+					exactDir = filepath.Clean(u.LocalDir)
+				}
 				if u.Repo != "" && u.TrackRef != "" && u.TrackRef != "main" {
 					ref = "https://huggingface.co/" + u.Repo + "/tree/" + u.TrackRef
-					exactDir = u.LocalDir
 				} else if ref == "" {
 					ref = u.Repo
-					exactDir = u.LocalDir
 				}
-				if err := checkModelDirDeleteSafe(t.profDir, t.modelsDir, filepath.Clean(selModel.Path)); err != nil {
+				targetCheck := exactDir
+				if targetCheck == "" {
+					targetCheck = filepath.Clean(selModel.Path)
+				}
+				if err := checkModelDirReplaceSafe(ctx, t.profDir, modelScanRoots(t.globalOpts()), t.socket, targetCheck); err != nil {
 					t.setNotice(err.Error(), true)
 					return false
 				}

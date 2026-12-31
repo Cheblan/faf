@@ -265,9 +265,8 @@ func CheckUpdates(ctx context.Context, client *http.Client, base string, scanRoo
 		if seen[key] {
 			continue
 		}
-		fb.LocalDir = filepath.Clean(fb.LocalDir)
-		if key != fb.Dir && fb.LocalDir == "." {
-			fb.LocalDir = ""
+		if fb.LocalDir != "" {
+			fb.LocalDir = filepath.Clean(fb.LocalDir)
 		}
 		fb.TrackRef = DefaultTrackRef(fb.TrackRef)
 		seen[key] = true

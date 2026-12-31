@@ -220,7 +220,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
   const job = local?.job;
   const downloading = job?.state === 'downloading';
   const prevState = useRef('');
-  const lastClearedJobRef = useRef(0);
+  const lastClearedJobRef = useRef(null);
 
   function buildContextQs() {
     const params = new URLSearchParams();
@@ -272,6 +272,10 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
         }
       }
       const finishedNow = prevState.current === 'downloading' && data.job?.state && data.job.state !== 'downloading';
+      // Seed lastClearedJobRef on initial load so a stale completed job does not wipe fresh update checks.
+      if (lastClearedJobRef.current === null && !finishedNow) {
+        lastClearedJobRef.current = data.job?.state === 'complete' ? (data.job.finished_at || 0) : 0;
+      }
       const completedUnseen = data.job?.state === 'complete' && data.job.path && data.job.finished_at && data.job.finished_at !== lastClearedJobRef.current;
       if (finishedNow) {
         applyCompletedJob(data.job);
@@ -285,9 +289,9 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
           if (!prev[data.job.path]) return prev;
           const next = { ...prev };
           delete next[data.job.path];
+          setUpdSummary('');
           return next;
         });
-        setUpdSummary('');
       }
       prevState.current = data.job?.state || '';
     } catch (e) {

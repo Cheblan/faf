@@ -615,7 +615,16 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 
 	a.actions.Go(func() {
 		defer cancel()
-		err := d.runJob(ctx, a.defaultScanDirs()[0], &m, req.VerifyOnly, req.Replace)
+		root := a.defaultScanDirs()[0]
+		beforeReplace := func() error {
+			a.profileMu.Lock()
+			defer a.profileMu.Unlock()
+			if who := a.modelDirInUseLocked(filepath.Join(root, m.Dir)); who != "" {
+				return fail(409, "%s is currently using this model; stop the engine first", who)
+			}
+			return nil
+		}
+		err := d.runJob(ctx, root, &m, req.VerifyOnly, req.Replace, beforeReplace)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.cancel = nil
@@ -654,7 +663,7 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 				d.models[catalogIdx].Revision = m.Revision
 			}
 			d.job.State, d.job.Error = "failed", err.Error()
-			if errors.Is(err, errExistingChecksum) || errors.Is(err, errIncompatibleFaf) {
+			if !req.Replace && (errors.Is(err, errExistingChecksum) || errors.Is(err, errIncompatibleFaf)) {
 				p := filepath.Join(a.defaultScanDirs()[0], m.Dir, d.job.File)
 				if fi, serr := os.Lstat(p); serr == nil {
 					d.models[catalogIdx].Files = m.Files
@@ -677,7 +686,7 @@ func (a *app) changeDownload(req downloadRequest, stop bool) error {
 	return nil
 }
 
-func (d *downloadManager) runJob(ctx context.Context, root string, m *modelBundle, verifyOnly, replace bool) error {
+func (d *downloadManager) runJob(ctx context.Context, root string, m *modelBundle, verifyOnly, replace bool, beforeReplace func() error) error {
 	if !verifyOnly {
 		info, err := d.resolveRepoRef(ctx, m.Repo, m.pinnedRef)
 		if err != nil {
@@ -702,7 +711,7 @@ func (d *downloadManager) runJob(ctx context.Context, root string, m *modelBundl
 		d.job.Total = m.Size
 		d.mu.Unlock()
 	}
-	return d.fetch(ctx, root, m, verifyOnly, replace)
+	return d.fetch(ctx, root, m, verifyOnly, replace, beforeReplace)
 }
 
 func firstWeightsName(files []modelFile) string {
@@ -895,7 +904,7 @@ func (m *modelBundle) inspect(base *os.Root) error {
 	return nil
 }
 
-func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle, verifyOnly, replace bool) error {
+func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle, verifyOnly, replace bool, beforeReplace func() error) error {
 	base, err := openModelRoot(root)
 	if err != nil {
 		return err
@@ -904,6 +913,30 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 	if !replace {
 		if err := m.inspect(base); err != nil {
 			return err
+		}
+	} else {
+		// On replace, still validate directory type, write permissions, and free space upfront.
+		target := root
+		if fi, serr := base.Lstat(m.Dir); serr == nil {
+			if !fi.IsDir() {
+				return fmt.Errorf("expected a directory, not a link: %s", m.Dir)
+			}
+			target = filepath.Join(root, m.Dir)
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			return serr
+		}
+		if aerr := syscall.Access(target, 0x2|0x1); aerr != nil {
+			if errors.Is(aerr, syscall.EROFS) {
+				return fmt.Errorf("Cannot write to %s (read-only filesystem or mount). On systemd, run: sudo faf-allow %s (in containers, mount without :ro).", target, root)
+			}
+			return fmt.Errorf("Cannot write to %s (%v). Run: sudo faf-allow %s", target, aerr, root)
+		}
+		var disk syscall.Statfs_t
+		if m.Size > 0 && syscall.Statfs(target, &disk) == nil {
+			avail := int64(disk.Bavail) * int64(disk.Bsize)
+			if m.Size > avail {
+				return fmt.Errorf("Not enough free space. Need %.2f GiB, have %.2f GiB.", float64(m.Size)/(1<<30), float64(avail)/(1<<30))
+			}
 		}
 	}
 	if verifyOnly && !m.Installed {
@@ -930,7 +963,7 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 		d.mu.Lock()
 		d.job.File, d.job.Phase = f.Name, "checking"
 		d.mu.Unlock()
-		formatSummary, err := d.fetchFile(ctx, dir, prefix+url.PathEscape(f.Name), m.Revision, f, verifyOnly, replace)
+		formatSummary, err := d.fetchFile(ctx, dir, prefix+url.PathEscape(f.Name), m.Revision, f, verifyOnly, replace, beforeReplace)
 		if err != nil {
 			return fmt.Errorf("%s: %w", f.Name, err)
 		}
@@ -946,12 +979,13 @@ func (d *downloadManager) fetch(ctx context.Context, root string, m *modelBundle
 	return nil
 }
 
-func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, f *modelFile, verifyOnly, replace bool) (string, error) {
+func (d *downloadManager) fetchFile(ctx context.Context, dir *os.Root, downloadURL, revision string, f *modelFile, verifyOnly, replace bool, beforeReplace func() error) (string, error) {
 	mf := models.File{Name: f.Name, Size: f.Size, SHA256: f.SHA256}
 	res, err := models.FetchFile(ctx, dir, downloadURL, revision, &mf, models.FetchConfig{
-		Client:     &d.client,
-		VerifyOnly: verifyOnly,
-		Replace:    replace,
+		Client:        &d.client,
+		VerifyOnly:    verifyOnly,
+		Replace:       replace,
+		BeforeReplace: beforeReplace,
 		Retry:      true,
 		Streams:    models.ResolveStreams(0),
 		Bearer:     os.Getenv("HF_TOKEN"),

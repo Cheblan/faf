@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -244,6 +245,18 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 		}
 		dirName = reqDir
 		destDir = filepath.Join(managed, reqDir)
+		// Validate upfront so we never overwrite a manual metadata-less LoRA or download 2 GiB for a mismatch.
+		metaBytes, merr := os.ReadFile(filepath.Join(destDir, loraMetaFile))
+		if merr != nil {
+			return fail(http.StatusConflict, "%s has no %s metadata; refusing to overwrite manual LoRA directory", reqDir, loraMetaFile)
+		}
+		var meta loraMeta
+		if json.Unmarshal(metaBytes, &meta) != nil || strings.TrimSpace(meta.Repo) == "" {
+			return fail(http.StatusConflict, "%s has invalid %s metadata; refusing to overwrite", reqDir, loraMetaFile)
+		}
+		if !strings.EqualFold(meta.Repo, repo) || meta.Subfolder != sub {
+			return fail(http.StatusConflict, "%s tracks %s (subfolder %q), not %s (subfolder %q)", reqDir, meta.Repo, meta.Subfolder, repo, sub)
+		}
 	} else {
 		dirName, destDir = loras.ResolveDir(managed, repo, sub)
 	}
@@ -289,7 +302,7 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 			a.loras.job.State = "complete"
 			a.loras.job.Phase = ""
 			a.loras.job.File = ""
-			a.loras.job.FinishedAt = time.Now().UnixNano()
+			a.loras.job.FinishedAt = time.Now().UnixMilli()
 			a.loras.job.Error = ""
 		}
 		a.loras.mu.Unlock()
@@ -386,7 +399,12 @@ func (a *app) listLocalLoras(arch, profileName, weightsPath, modelID string) map
 }
 
 func (a *app) checkLoraUpdates(ctx context.Context) loras.UpdateCheckResponse {
+	if ctx.Err() != nil {
+		return loras.UpdateCheckResponse{Items: []loras.UpdateItem{}, RateLimit: a.loras.snapshotRateLimit()}
+	}
 	val, err := a.loras.getClient().DoOnce(ctx, "check-updates", func() (any, error) {
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
 		managedRoot := a.loras.managedRoot(a)
 		var scanDirs []string
 		if p := a.paths(); p != nil {
@@ -395,7 +413,7 @@ func (a *app) checkLoraUpdates(ctx context.Context) loras.UpdateCheckResponse {
 			}
 		}
 		entries := loras.ListLocal(scanDirs, managedRoot, nil)
-		return a.loras.getClient().CheckUpdates(ctx, entries), nil
+		return a.loras.getClient().CheckUpdates(flightCtx, entries), nil
 	})
 	if err != nil {
 		return loras.UpdateCheckResponse{Items: []loras.UpdateItem{}, RateLimit: a.loras.snapshotRateLimit()}

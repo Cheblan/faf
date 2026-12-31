@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -39,12 +40,38 @@ func defaultTrackRef(rev string) string {
 	return r
 }
 
-func sha256File(path string) (string, int64, error) {
-	f, err := os.Open(path)
+func openLocalNoFollow(dir, name string) (*os.Root, *os.File, os.FileInfo, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		_ = root.Close()
+		if err == nil {
+			err = errors.New("not a regular file")
+		}
+		return nil, nil, nil, err
+	}
+	return root, f, info, nil
+}
+
+func sha256LocalFile(dir, name string) (string, int64, error) {
+	root, f, info, err := openLocalNoFollow(dir, name)
 	if err != nil {
 		return "", 0, err
 	}
+	defer root.Close()
 	defer f.Close()
+	if info.Size() > WeightsMaxBytes {
+		return "", 0, errors.New("file exceeds safety limit")
+	}
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, WeightsMaxBytes+1))
 	if err != nil {
@@ -58,19 +85,16 @@ func sha256File(path string) (string, int64, error) {
 
 const maxInlineWeightsBlobBytes = 64 << 20
 
-func gitBlobSHA1File(path string, maxBytes int64) (string, int64, error) {
-	info, err := os.Stat(path)
+func gitBlobSHA1LocalFile(dir, name string, maxBytes int64) (string, int64, error) {
+	root, f, info, err := openLocalNoFollow(dir, name)
 	if err != nil {
 		return "", 0, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+	defer root.Close()
+	defer f.Close()
+	if info.Size() > maxBytes {
 		return "", info.Size(), errors.New("file invalid or exceeds safety limit")
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", info.Size(), err
-	}
-	defer f.Close()
 	h := sha1.New()
 	if _, err := fmt.Fprintf(h, "blob %d\x00", info.Size()); err != nil {
 		return "", info.Size(), err
@@ -215,7 +239,7 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 		if remW != nil && remW.LFS != nil && remW.LFS.SHA256 != "" {
 			item.LatestWeightsSHA = remW.LFS.SHA256
 			if item.CurrentWeightsSHA == "" {
-				if sum, _, err := sha256File(filepath.Join(e.Path, "adapter_model.safetensors")); err == nil {
+				if sum, _, err := sha256LocalFile(e.Path, "adapter_model.safetensors"); err == nil {
 					item.CurrentWeightsSHA = sum
 				}
 			}
@@ -226,8 +250,7 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 				}
 			}
 		} else if remW != nil && remW.BlobID != "" {
-			wPath := filepath.Join(e.Path, "adapter_model.safetensors")
-			if got, _, err := gitBlobSHA1File(wPath, maxInlineWeightsBlobBytes); err == nil {
+			if got, _, err := gitBlobSHA1LocalFile(e.Path, "adapter_model.safetensors", maxInlineWeightsBlobBytes); err == nil {
 				weightsExact = true
 				if !strings.EqualFold(got, remW.BlobID) {
 					changed = append(changed, "adapter_model.safetensors")
@@ -235,7 +258,7 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 			} else if remW.Size > 0 {
 				localWSize := meta.WeightsSize
 				if localWSize <= 0 {
-					if info, serr := os.Stat(wPath); serr == nil && info.Mode().IsRegular() {
+					if info, serr := os.Lstat(filepath.Join(e.Path, "adapter_model.safetensors")); serr == nil && info.Mode().IsRegular() {
 						localWSize = info.Size()
 					}
 				}
@@ -249,7 +272,7 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 		} else if remW != nil && remW.Size > 0 {
 			localWSize := meta.WeightsSize
 			if localWSize <= 0 {
-				if info, err := os.Stat(filepath.Join(e.Path, "adapter_model.safetensors")); err == nil && info.Mode().IsRegular() {
+				if info, err := os.Lstat(filepath.Join(e.Path, "adapter_model.safetensors")); err == nil && info.Mode().IsRegular() {
 					localWSize = info.Size()
 				}
 			}
@@ -262,12 +285,11 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 		}
 
 		if remC != nil {
-			cfgPath := filepath.Join(e.Path, "adapter_config.json")
 			switch {
 			case remC.LFS != nil && remC.LFS.SHA256 != "":
 				localCSHA := meta.ConfigSHA256
 				if localCSHA == "" {
-					if sum, _, err := sha256File(cfgPath); err == nil {
+					if sum, _, err := sha256LocalFile(e.Path, "adapter_config.json"); err == nil {
 						localCSHA = sum
 					}
 				}
@@ -278,14 +300,14 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 					}
 				}
 			case remC.BlobID != "":
-				if got, _, err := gitBlobSHA1File(cfgPath, ConfigMaxBytes); err == nil {
+				if got, _, err := gitBlobSHA1LocalFile(e.Path, "adapter_config.json", ConfigMaxBytes); err == nil {
 					configExact = true
 					if !strings.EqualFold(got, remC.BlobID) {
 						changed = append(changed, "adapter_config.json")
 					}
 				}
 			case remC.Size > 0:
-				if info, err := os.Stat(cfgPath); err == nil && info.Mode().IsRegular() {
+				if info, err := os.Lstat(filepath.Join(e.Path, "adapter_config.json")); err == nil && info.Mode().IsRegular() {
 					configSizeOnly = true
 					if info.Size() != remC.Size {
 						changed = append(changed, "adapter_config.json")

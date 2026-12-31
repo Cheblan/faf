@@ -298,7 +298,7 @@ func TestDownloadResumeWithoutHash(t *testing.T) {
 		return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {"bytes 1-1/2"}},
 			ContentLength: 1, Body: io.NopCloser(strings.NewReader("}"))}, nil
 	})
-	_, err = d.fetchFile(t.Context(), dir, "https://example.org/config.json", "rev", &f, false, false)
+	_, err = d.fetchFile(t.Context(), dir, "https://example.org/config.json", "rev", &f, false, false, nil)
 	must(t, err)
 	got, err := dir.ReadFile(f.Name)
 	must(t, err)
@@ -737,7 +737,7 @@ func TestDownloadEscapesRevisionInURL(t *testing.T) {
 		return &http.Response{StatusCode: 200, ContentLength: int64(len(weights)), Body: io.NopCloser(bytes.NewReader(weights))}, nil
 	})
 	m := modelBundle{ID: "revtest", Repo: "owner/test", pinnedRef: "release/v1", Dir: "owner-test", Files: []modelFile{{Name: "weights.faf"}}}
-	must(t, a.downloads.runJob(t.Context(), a.modelsDir, &m, false, false))
+	must(t, a.downloads.runJob(t.Context(), a.modelsDir, &m, false, false, nil))
 	if !strings.Contains(gotEscaped, "/resolve/release%2Fv1/weights.faf") {
 		t.Fatalf("expected escaped revision in download URL, got %q", gotEscaped)
 	}
@@ -755,7 +755,7 @@ func TestDownloadFetchFileBearerAndHTTPSOnly(t *testing.T) {
 		return &http.Response{StatusCode: 200, ContentLength: 2, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})
 	f := modelFile{Name: "config.json", Size: 2}
-	_, err = d.fetchFile(t.Context(), dir, "https://huggingface.co/owner/repo/resolve/main/config.json", "main", &f, false, false)
+	_, err = d.fetchFile(t.Context(), dir, "https://huggingface.co/owner/repo/resolve/main/config.json", "main", &f, false, false, nil)
 	must(t, err)
 	if gotAuth != "Bearer hf_bearer_test" {
 		t.Fatalf("expected HF_TOKEN Bearer sent to https://huggingface.co, got %q", gotAuth)
@@ -799,7 +799,7 @@ func TestDownloadResolveRepoHTTPDateRetryAfterAndEscapedFilename(t *testing.T) {
 		return &http.Response{StatusCode: 200, ContentLength: 2, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})
 	m := modelBundle{Repo: "owner/repo", Revision: "main", Dir: "esc", Files: []modelFile{{Name: "a#b c.json", Size: 2}}}
-	must(t, d.fetch(t.Context(), root, &m, false, false))
+	must(t, d.fetch(t.Context(), root, &m, false, false, nil))
 	if !strings.HasSuffix(gotEscaped, "/a%23b%20c.json") {
 		t.Fatalf("expected escaped filename in download URL, got %q", gotEscaped)
 	}
