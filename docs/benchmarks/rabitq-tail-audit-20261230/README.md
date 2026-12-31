@@ -1,5 +1,7 @@
 # Overnight 3-Halo `Subspace-Deflated Split-RaBitQ` Tail-Audit Results (`2026-12-30`)
 
+**Executed & contributed by [@abliter8-ai](https://github.com/abliter8-ai) (`abliter8`, [PR #98](https://github.com/Cheblan/faf/pull/98)) — thanks for running all 3 AMD Strix Halo boxes in parallel (`21.08` total box-hours).**
+
 **Overall Verdict: PASS across all 3 models** — **`3.256 trillion`** `(row, token)` pairs per stage (`6.512 trillion` total stage evaluations) across **`12,919,136`** real hidden-state rows (`46,976` live decode rows), **7.0 h per AMD Strix Halo (`gfx1151`, ROCm 10.2.0)**, pinned to `Cheblan/faf` `main` **`9c94c35f66b3fac3f4e3359be0582752409f21e1`** (post-PR #94).
 
 ### Key Headlines

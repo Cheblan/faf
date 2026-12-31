@@ -2,6 +2,8 @@
 
 > [!NOTE]
 > **Snapshot & Scope:** This technical note synthesizes primary-source inspection of `Cheblan/faf` (post-PR #93 / PR #94, commit `9c94c35f66b3`), the three target `.faf` v6 model packs, the `gfx1151` (AMD Strix Halo) HIP kernels (`kernels/rabitq_head.{hpp,hip}`), the audit harness (`tools/audit_rabitq_tail.cpp`, `kernels/rabitq_tail_audit.hip`), and the **completed 7-hour overnight audit results** archived in [`docs/benchmarks/rabitq-tail-audit-20261230/`](benchmarks/rabitq-tail-audit-20261230/README.md) across **`12,919,136` real hidden-state rows** (`46,976` live decode rows) and **`3,256,062,455,264` (~3.256 trillion) `(row, token)` pairs per stage (`6.512 trillion` total stage evaluations)**.
+>
+> **Credit:** The tail-audit harness, PR #98 (`45f4ed77`), and the entire overnight 3-Halo audit (`21.08` box-hours across 3 AMD Strix Halo machines running in parallel) were built and executed by **[@abliter8-ai](https://github.com/abliter8-ai)** (`abliter8`). Huge thanks for donating the compute and running the verification.
 
 ---
 
