@@ -63,10 +63,10 @@ function repositories(data) {
   return [...repos];
 }
 
-export default function CollectionBrowser({ mode = 'both', models, onClose, onSelectCustom, initialURL, remember }) {
+export default function CollectionBrowser({ mode = 'both', models, onClose, onSelectCustom, initialURL, initialDirect = '', remember }) {
   const [collections, setCollections] = useState(loadSavedCollections);
   const [url, setUrl] = useState(initialURL ?? defaultCollection);
-  const [direct, setDirect] = useState('');
+  const [direct, setDirect] = useState(initialDirect);
   const [result, setResult] = useState(null);
   const [inspected, setInspected] = useState(null);
   const [selectedWeights, setSelectedWeights] = useState('');

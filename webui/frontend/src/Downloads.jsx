@@ -41,6 +41,8 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
   const [selected, setSelected] = useState('');
   const [fromSetup, setFromSetup] = useState(false);
   const [collection, setCollection] = useState();
+  const [directRepo, setDirectRepo] = useState('');
+  const [openTab, setOpenTab] = useState('presets');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
@@ -88,8 +90,14 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
     setError('');
   }
 
-  function show(id, setup = false) {
+  function show(id, setup = false, opts = {}) {
     setFromSetup(setup);
+    if (opts.repo) {
+      setDirectRepo(opts.repo);
+      setOpenTab('direct');
+    } else {
+      setOpenTab(opts.tab || 'presets');
+    }
     if (!busy) select(id || selected);
     location.hash = 'models';
     setOpen(true);
@@ -177,6 +185,7 @@ export function useDownloads({ data, disabled, active, refresh, notify, onStarte
 
   return {
     open, show, close: () => setOpen(false), forProfile, select, submit, startCustom, clearError, collection, setCollection,
+    directRepo, setDirectRepo, openTab,
     catalog, model, matches, suggested, job, running, phase, percent, error, loadError, busy,
   };
 }
@@ -211,8 +220,9 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
   // Reveal progress or errors after a user scrolls down to inspect the files.
   useEffect(() => {
     if (!open || running) setTab('presets');
+    else setTab(downloads.openTab || 'presets');
     if (open) contentRef.current?.scrollTo(0, 0);
-  }, [open, running, problem, loadError, tab]);
+  }, [open, running, problem, loadError, downloads.openTab]);
 
   function closeCollection(id) {
     if (id) select(id);
@@ -269,6 +279,7 @@ export default function Downloads({ downloads, scanDirs, engine, pending, disabl
                 onClose={closeCollection}
                 onSelectCustom={handleSelectCustom}
                 initialURL={downloads.collection}
+                initialDirect={downloads.directRepo}
                 remember={downloads.setCollection}
               />
             </>

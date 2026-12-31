@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"faf/webui/internal/models"
@@ -57,17 +58,34 @@ func (a *app) checkModelUpdates(ctx context.Context) models.UpdateCheckResponse 
 			if err := mc.inspect(b); err != nil || !mc.Installed {
 				continue
 			}
+			allVerified := len(mc.Files) > 0
 			files := make([]models.ManifestFile, 0, len(mc.Files))
 			for _, f := range mc.Files {
-				files = append(files, models.ManifestFile{Name: f.Name, Size: f.Size, SHA256: f.SHA256})
+				mf := models.ManifestFile{Name: f.Name}
+				if f.checked != nil {
+					// Only trust catalog hash/size when this exact local file was verified in-session.
+					mf.Size = f.Size
+					mf.SHA256 = f.SHA256
+				} else {
+					allVerified = false
+					if info, err := b.Lstat(filepath.Join(mc.Dir, f.Name)); err == nil && info.Mode().IsRegular() {
+						mf.Size = info.Size()
+					}
+				}
+				files = append(files, mf)
+			}
+			curSHA := ""
+			if allVerified {
+				curSHA = mc.Revision
 			}
 			fallback = append(fallback, models.UpdateTarget{
 				ID:         mc.ID,
 				Dir:        mc.Dir,
+				LocalDir:   filepath.Join(root, mc.Dir),
 				Name:       mc.Name,
 				Repo:       mc.Repo,
 				TrackRef:   models.DefaultTrackRef(mc.pinnedRef),
-				CurrentSHA: mc.Revision,
+				CurrentSHA: curSHA,
 				Files:      files,
 			})
 		}

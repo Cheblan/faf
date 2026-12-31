@@ -2,6 +2,7 @@ package loras
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -53,6 +54,29 @@ func sha256File(path string) (string, int64, error) {
 		return "", 0, errors.New("file exceeds safety limit")
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func gitBlobSHA1File(path string) (string, int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", 0, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > ConfigMaxBytes {
+		return "", info.Size(), errors.New("config file invalid or exceeds safety limit")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", info.Size(), err
+	}
+	defer f.Close()
+	h := sha1.New()
+	if _, err := fmt.Fprintf(h, "blob %d\x00", info.Size()); err != nil {
+		return "", info.Size(), err
+	}
+	if _, err := io.Copy(h, io.LimitReader(f, info.Size()+1)); err != nil {
+		return "", info.Size(), err
+	}
+	return hex.EncodeToString(h.Sum(nil)), info.Size(), nil
 }
 
 // FetchRepoInfo fetches commit SHA and sibling file metadata (including LFS SHA-256) from Hugging Face.
@@ -179,7 +203,7 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 		}
 
 		var changed []string
-		haveFileComparison := false
+		weightsCompared, configCompared := false, false
 		if remW != nil && remW.LFS != nil && remW.LFS.SHA256 != "" {
 			item.LatestWeightsSHA = remW.LFS.SHA256
 			if item.CurrentWeightsSHA == "" {
@@ -188,34 +212,67 @@ func (c *Client) CheckUpdates(ctx context.Context, entries []LocalEntry) UpdateC
 				}
 			}
 			if item.CurrentWeightsSHA != "" {
-				haveFileComparison = true
+				weightsCompared = true
 				if !strings.EqualFold(item.CurrentWeightsSHA, remW.LFS.SHA256) {
 					changed = append(changed, "adapter_model.safetensors")
 				}
 			}
-		} else if remW != nil && remW.Size > 0 && meta.WeightsSize > 0 && remW.Size != meta.WeightsSize {
-			haveFileComparison = true
-			changed = append(changed, "adapter_model.safetensors")
-		}
-
-		if remC != nil && remC.LFS != nil && remC.LFS.SHA256 != "" {
-			localCSHA := meta.ConfigSHA256
-			if localCSHA == "" {
-				if sum, _, err := sha256File(filepath.Join(e.Path, "adapter_config.json")); err == nil {
-					localCSHA = sum
+		} else if remW != nil && remW.Size > 0 {
+			localWSize := meta.WeightsSize
+			if localWSize <= 0 {
+				if info, err := os.Stat(filepath.Join(e.Path, "adapter_model.safetensors")); err == nil && info.Mode().IsRegular() {
+					localWSize = info.Size()
 				}
 			}
-			if localCSHA != "" {
-				haveFileComparison = true
-				if !strings.EqualFold(localCSHA, remC.LFS.SHA256) {
-					changed = append(changed, "adapter_config.json")
+			if localWSize > 0 {
+				weightsCompared = true
+				if remW.Size != localWSize {
+					changed = append(changed, "adapter_model.safetensors")
 				}
 			}
 		}
 
-		if haveFileComparison {
-			item.UpdateAvailable = len(changed) > 0
+		if remC != nil {
+			cfgPath := filepath.Join(e.Path, "adapter_config.json")
+			switch {
+			case remC.LFS != nil && remC.LFS.SHA256 != "":
+				localCSHA := meta.ConfigSHA256
+				if localCSHA == "" {
+					if sum, _, err := sha256File(cfgPath); err == nil {
+						localCSHA = sum
+					}
+				}
+				if localCSHA != "" {
+					configCompared = true
+					if !strings.EqualFold(localCSHA, remC.LFS.SHA256) {
+						changed = append(changed, "adapter_config.json")
+					}
+				}
+			case remC.BlobID != "":
+				if got, _, err := gitBlobSHA1File(cfgPath); err == nil {
+					configCompared = true
+					if !strings.EqualFold(got, remC.BlobID) {
+						changed = append(changed, "adapter_config.json")
+					}
+				}
+			case remC.Size > 0:
+				if info, err := os.Stat(cfgPath); err == nil && info.Mode().IsRegular() {
+					configCompared = true
+					if info.Size() != remC.Size {
+						changed = append(changed, "adapter_config.json")
+					}
+				}
+			}
+		}
+
+		haveFileComparison := (weightsCompared || configCompared) &&
+			(remW == nil || weightsCompared) &&
+			(remC == nil || configCompared)
+		if len(changed) > 0 {
+			item.UpdateAvailable = true
 			item.ChangedFiles = changed
+		} else if haveFileComparison {
+			item.UpdateAvailable = false
 		} else if item.CurrentSHA != "" && item.LatestSHA != "" && !strings.EqualFold(item.CurrentSHA, item.LatestSHA) {
 			item.UpdateAvailable = true
 			item.ChangedFiles = []string{fmt.Sprintf("commit %s → %s", shortSHA(item.CurrentSHA), shortSHA(item.LatestSHA))}

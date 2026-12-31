@@ -2,9 +2,11 @@ package loras
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +19,13 @@ import (
 func sha256Hex(b []byte) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
+}
+
+func gitBlobSHA1Bytes(b []byte) string {
+	h := sha1.New()
+	_, _ = fmt.Fprintf(h, "blob %d\x00", len(b))
+	_, _ = h.Write(b)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func fakeSafetensors(payload string) []byte {
@@ -38,6 +47,7 @@ func TestDownloadAndCheckUpdates(t *testing.T) {
 		newSHA = "2222222222222222222222222222222222222222"
 	)
 	cfgBytes := []byte(`{"peft_type":"LORA","base_model_name_or_path":"Qwen/Qwen4-35B-A3B","r":4,"lora_alpha":8,"target_modules":["q_proj"]}`)
+	cfgBytesNew := []byte(`{"peft_type":"LORA","base_model_name_or_path":"Qwen/Qwen4-35B-A3B","r":4,"lora_alpha":16,"target_modules":["q_proj"]}`)
 	oldW := fakeSafetensors("old-weights")
 	newW := fakeSafetensors("new-weights")
 	oldWSum := sha256Hex(oldW)
@@ -47,11 +57,12 @@ func TestDownloadAndCheckUpdates(t *testing.T) {
 	curSHA := oldSHA
 	curWSum := oldWSum
 	curW := oldW
+	curCfg := cfgBytes
 	var statusOverride int
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		sha, wsum, wb, so := curSHA, curWSum, curW, statusOverride
+		sha, wsum, wb, cb, so := curSHA, curWSum, curW, curCfg, statusOverride
 		mu.Unlock()
 		if so != 0 {
 			w.WriteHeader(so)
@@ -62,12 +73,12 @@ func TestDownloadAndCheckUpdates(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"sha": sha,
 				"siblings": []map[string]any{
-					{"rfilename": "adapter_config.json", "size": len(cfgBytes)},
+					{"rfilename": "adapter_config.json", "size": len(cb), "blobId": gitBlobSHA1Bytes(cb)},
 					{"rfilename": "adapter_model.safetensors", "size": len(wb), "lfs": map[string]any{"sha256": wsum}},
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/adapter_config.json"):
-			_, _ = w.Write(cfgBytes)
+			_, _ = w.Write(cb)
 		case strings.HasSuffix(r.URL.Path, "/adapter_model.safetensors"):
 			_, _ = w.Write(wb)
 		default:
@@ -94,7 +105,7 @@ func TestDownloadAndCheckUpdates(t *testing.T) {
 		t.Fatalf("expected up to date, got %+v", res.Items)
 	}
 
-	// Unrelated README commit (new SHA, identical LFS weights hash) must NOT report false update.
+	// Unrelated README commit (new SHA, identical LFS weights hash & config blobId) must NOT report false update.
 	mu.Lock()
 	curSHA = newSHA
 	mu.Unlock()
@@ -103,8 +114,18 @@ func TestDownloadAndCheckUpdates(t *testing.T) {
 		t.Fatalf("expected no false update on identical weights hash, got %+v", res.Items)
 	}
 
-	// Updated weights hash must report update available.
+	// Config-only change (non-LFS git blob, unchanged weights) MUST report update available.
 	mu.Lock()
+	curCfg = cfgBytesNew
+	mu.Unlock()
+	res = c.CheckUpdates(context.Background(), []LocalEntry{entry})
+	if len(res.Items) != 1 || !res.Items[0].UpdateAvailable || len(res.Items[0].ChangedFiles) != 1 || res.Items[0].ChangedFiles[0] != "adapter_config.json" {
+		t.Fatalf("expected config-only update available, got %+v", res.Items)
+	}
+
+	// Restore config and test updated weights hash.
+	mu.Lock()
+	curCfg = cfgBytes
 	curWSum = newWSum
 	curW = newW
 	mu.Unlock()

@@ -231,6 +231,7 @@ type RepoInfo struct {
 // RepoSibling describes a single file entry from Hugging Face repo metadata.
 type RepoSibling struct {
 	RFilename string `json:"rfilename"`
+	BlobID    string `json:"blobId"`
 	Size      int64  `json:"size"`
 	LFS       *struct {
 		SHA256 string `json:"sha256"`

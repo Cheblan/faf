@@ -281,8 +281,7 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		res, err := a.inspectHFLora(r.Context(), q.Get("repo"), q.Get("rev"), q.Get("subfolder"))
 		return http.StatusOK, res, err
 	case r.Method == http.MethodPost && path == "/api/loras/check-updates":
-		q := r.URL.Query()
-		return http.StatusOK, a.checkLoraUpdates(r.Context(), q.Get("arch"), q.Get("profile"), q.Get("weights"), q.Get("model_id")), nil
+		return http.StatusOK, a.checkLoraUpdates(r.Context()), nil
 	case r.Method == http.MethodPost && path == "/api/loras/download":
 		var body loraDownloadRequest
 		if err := readJSON(r, &body); err != nil {

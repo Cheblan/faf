@@ -107,4 +107,83 @@ func TestCheckUpdates(t *testing.T) {
 	if len(res.Models) != 1 || !res.Models[0].UpdateAvailable || res.Models[0].ID != "cat-1" {
 		t.Fatalf("expected fallback update available, got %+v", res.Models)
 	}
+
+	// Fallback target with empty manifest/size/SHA256 MUST NOT silently report UP TO DATE.
+	res = CheckUpdates(context.Background(), srv.Client(), srv.URL, []string{emptyRoot}, []UpdateTarget{{
+		ID:       "cat-1",
+		Dir:      "demo-faf",
+		Name:     "Demo",
+		Repo:     repo,
+		TrackRef: "main",
+		Files:    []ManifestFile{{Name: "weights.faf"}},
+	}})
+	if len(res.Models) != 1 || res.Models[0].Error == "" {
+		t.Fatalf("expected explicit error when nothing can be compared, got %+v", res.Models)
+	}
+
+	// Fallback target reading local file from disk detects size mismatch without .faf-model.json,
+	// and marks same-size file without hash/commit as Unverified instead of silently UP TO DATE.
+	noMetaRoot := t.TempDir()
+	noMetaDir := filepath.Join(noMetaRoot, "demo-faf")
+	if err := os.MkdirAll(noMetaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noMetaDir, "weights.faf"), make([]byte, 90), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = CheckUpdates(context.Background(), srv.Client(), srv.URL, []string{noMetaRoot}, []UpdateTarget{{
+		ID:       "cat-1",
+		Dir:      "demo-faf",
+		LocalDir: noMetaDir,
+		Name:     "Demo",
+		Repo:     repo,
+		TrackRef: "main",
+		Files:    []ManifestFile{{Name: "weights.faf"}},
+	}})
+	if len(res.Models) != 1 || !res.Models[0].UpdateAvailable || len(res.Models[0].ChangedFiles) != 1 {
+		t.Fatalf("expected fallback size-mismatch update via disk stat, got %+v", res.Models)
+	}
+
+	// Small file (<= 16 MiB) with same size (100 bytes) but different content is caught by inline hash.
+	if err := os.WriteFile(filepath.Join(noMetaDir, "weights.faf"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = CheckUpdates(context.Background(), srv.Client(), srv.URL, []string{noMetaRoot}, []UpdateTarget{{
+		ID:       "cat-1",
+		Dir:      "demo-faf",
+		LocalDir: noMetaDir,
+		Name:     "Demo",
+		Repo:     repo,
+		TrackRef: "main",
+		Files:    []ManifestFile{{Name: "weights.faf"}},
+	}})
+	if len(res.Models) != 1 || !res.Models[0].UpdateAvailable {
+		t.Fatalf("expected inline hash mismatch update, got %+v", res.Models)
+	}
+
+	// Large file fallback with matching size and no hash/commit -> Unverified (not silent UP TO DATE).
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sha": newSHA,
+			"siblings": []map[string]any{
+				{"rfilename": "weights.faf", "size": maxInlineHashBytes + 1, "lfs": map[string]any{"sha256": "cccc"}},
+			},
+		})
+	}))
+	defer bigSrv.Close()
+	if err := os.Truncate(filepath.Join(noMetaDir, "weights.faf"), maxInlineHashBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	res = CheckUpdates(context.Background(), bigSrv.Client(), bigSrv.URL, []string{noMetaRoot}, []UpdateTarget{{
+		ID:       "cat-1",
+		Dir:      "demo-faf",
+		LocalDir: noMetaDir,
+		Name:     "Demo",
+		Repo:     repo,
+		TrackRef: "main",
+		Files:    []ManifestFile{{Name: "weights.faf"}},
+	}})
+	if len(res.Models) != 1 || res.Models[0].UpdateAvailable || !res.Models[0].Unverified || res.Models[0].Note == "" {
+		t.Fatalf("expected Unverified for large same-size file without manifest, got %+v", res.Models)
+	}
 }

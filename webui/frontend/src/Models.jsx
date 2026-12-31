@@ -712,7 +712,8 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
       {updModels && (() => {
         const avail = updModels.filter((m) => m.update_available);
         const failed = updModels.filter((m) => m.error);
-        if (!avail.length && !failed.length) {
+        const unverified = updModels.filter((m) => m.unverified && !m.update_available && !m.error);
+        if (!avail.length && !failed.length && !unverified.length) {
           return (
             <Alert severity="success" onClose={() => setUpdModels(null)} sx={{ mb: 1 }}>
               {updModels.length ? `All ${updModels.length} tracked model pack${updModels.length === 1 ? ' is' : 's are'} up to date.` : 'No HF-tracked model packs found locally.'}
@@ -720,7 +721,7 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
           );
         }
         return (
-          <Alert severity={avail.length ? 'warning' : 'error'} onClose={() => setUpdModels(null)} sx={{ mb: 1.5 }}>
+          <Alert severity={avail.length ? 'warning' : failed.length ? 'error' : 'info'} onClose={() => setUpdModels(null)} sx={{ mb: 1.5 }}>
             <Box sx={{ display: 'grid', gap: 0.75 }}>
               {avail.map((m) => (
                 <Box key={m.dir} sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
@@ -730,11 +731,26 @@ export default function Models({ data, scanDirs, offline, pending, ask, notify, 
                   <Typography variant="caption" sx={{ fontFamily: mono }}>
                     {m.changed_files?.length ? `changed: ${m.changed_files.join(', ')}` : 'new revision available'}
                   </Typography>
-                  {m.id && (
-                    <Button size="small" variant="contained" color="warning" onClick={() => downloads.show?.(m.id)}>
+                  {(m.id || m.repo) && (
+                    <Button
+                      size="small"
+                      variant="contained"
+                      color="warning"
+                      onClick={() => (m.id ? downloads.show?.(m.id) : downloads.show?.('', false, { repo: m.repo }))}
+                    >
                       Review update
                     </Button>
                   )}
+                </Box>
+              ))}
+              {unverified.map((m) => (
+                <Box key={m.dir} sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                    {m.name}
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {m.note || 'No local manifest; file sizes match only.'}
+                  </Typography>
                 </Box>
               ))}
               {failed.map((m) => (

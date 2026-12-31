@@ -137,6 +137,7 @@ Subcommands:
   verify <ref> [flags]          Verify local files read-only against Hugging Face hashes
                                 Flags: --weights FILE, --models-dir DIR | --dir DIR
   check-updates                 Check HF-tracked local model packs for newer revisions
+  update <ref|dir> [flags]      Update a local model pack from Hugging Face (aliases: pull flags)
   rm <id|dir> [-y|--yes]        Delete local model directory (weights & .part files; --models-dir DIR)
 `)
 }
@@ -996,6 +997,8 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 		return 0
 	case "pull":
 		return cmdModelsPull(ctx, o, args[1:])
+	case "update":
+		return cmdModelsUpdate(ctx, o, args[1:])
 	case "verify":
 		return cmdModelsVerify(ctx, o, args[1:])
 	case "check-updates", "updates":
@@ -1216,6 +1219,62 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 	return 0
 }
 
+func cmdModelsUpdate(ctx context.Context, o globalOpts, args []string) int {
+	fs := newSubFlagSet(&o, "models update")
+	modelsDir := fs.String("models-dir", o.modelsDir, "bundle root directory")
+	weights := fs.String("weights", "", "specific .faf weights file")
+	noRetry := fs.Bool("no-retry", false, "disable automatic retry on network drops")
+	streams := fs.Int("streams", 0, "parallel Range streams (default FAF_DL_STREAMS or 4, range 1-16)")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf models update <id|dir|owner/repo> [--weights FILE] [--models-dir DIR] [--streams N] [--no-retry] [--json]")
+	}); !ok {
+		return code
+	}
+	if fs.NArg() != 1 {
+		emitErrorMsg(o, "faf models update", "usage: faf models update <id|dir|owner/repo> [--weights FILE] [--models-dir DIR] [--streams N] [--no-retry]")
+		return 2
+	}
+	ref := fs.Arg(0)
+	exactDir := ""
+	// Resolve local directory name (with .faf-model.json or catalog entry) to its HF repo/id.
+	if models.ValidDirName(ref) {
+		candDir := filepath.Join(*modelsDir, ref)
+		if raw, err := os.ReadFile(filepath.Join(candDir, models.MetaFile)); err == nil {
+			var mm models.Manifest
+			if json.Unmarshal(raw, &mm) == nil && strings.TrimSpace(mm.Repo) != "" {
+				ref = mm.Repo
+				exactDir = candDir
+			}
+		} else if local, err := models.ScanLocalE(*modelsDir); err == nil {
+			for _, lm := range local {
+				if lm.Dir == fs.Arg(0) || lm.CatalogID == fs.Arg(0) {
+					if lm.CatalogID != "" {
+						ref = lm.CatalogID
+					} else if lm.Repo != "" {
+						ref = lm.Repo
+					}
+					break
+				}
+			}
+		}
+	}
+	pullArgs := []string{"--models-dir", *modelsDir}
+	if exactDir != "" {
+		pullArgs = append(pullArgs, "--dir", exactDir)
+	}
+	if *weights != "" {
+		pullArgs = append(pullArgs, "--weights", *weights)
+	}
+	if *noRetry {
+		pullArgs = append(pullArgs, "--no-retry")
+	}
+	if *streams > 0 {
+		pullArgs = append(pullArgs, "--streams", fmt.Sprintf("%d", *streams))
+	}
+	pullArgs = append(pullArgs, ref)
+	return cmdModelsPull(ctx, o, pullArgs)
+}
+
 func cmdModelsCheckUpdates(ctx context.Context, o globalOpts, args []string) int {
 	fs := newSubFlagSet(&o, "models check-updates")
 	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
@@ -1228,28 +1287,7 @@ func cmdModelsCheckUpdates(ctx context.Context, o globalOpts, args []string) int
 		return 2
 	}
 	local, _ := models.ScanLocalE(o.modelsDir)
-	var fallback []models.UpdateTarget
-	for _, lm := range local {
-		if len(lm.Weights) == 0 || lm.CatalogID == "" || lm.Repo == "" {
-			continue
-		}
-		entry, ok, _ := models.FindCatalog(lm.CatalogID)
-		if !ok {
-			continue
-		}
-		files := make([]models.ManifestFile, 0, len(entry.Files))
-		for _, fn := range entry.Files {
-			files = append(files, models.ManifestFile{Name: fn})
-		}
-		fallback = append(fallback, models.UpdateTarget{
-			ID:       entry.ID,
-			Dir:      entry.Dir,
-			Name:     entry.Name,
-			Repo:     entry.Repo,
-			TrackRef: "main",
-			Files:    files,
-		})
-	}
+	fallback := models.BuildFallbackTargets(local)
 	resp := models.CheckUpdates(ctx, nil, "", []string{o.modelsDir}, fallback)
 	if o.asJSON {
 		return writeJSON(o.out, resp)
@@ -1278,6 +1316,9 @@ func cmdModelsCheckUpdates(ctx context.Context, o globalOpts, args []string) int
 				}
 				extra += "latest=" + it.LatestSHA[:7]
 			}
+		case it.Unverified:
+			status = "UNVERIFIED"
+			extra = it.Note
 		default:
 			if len(it.CurrentSHA) >= 7 {
 				extra = "sha=" + it.CurrentSHA[:7]
@@ -1286,7 +1327,7 @@ func cmdModelsCheckUpdates(ctx context.Context, o globalOpts, args []string) int
 		fmt.Fprintf(o.out, "%-10s %-34s ref=%-8s %s\n", status, it.Dir, it.TrackRef, extra)
 	}
 	if avail > 0 {
-		fmt.Fprintf(o.out, "%d model update(s) available. Run: faf models pull <id>\n", avail)
+		fmt.Fprintf(o.out, "%d model update(s) available. Run: faf models update <id|dir>\n", avail)
 	}
 	return 0
 }

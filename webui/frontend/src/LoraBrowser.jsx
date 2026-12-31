@@ -423,7 +423,7 @@ export default function LoraBrowser({ open, onClose, arch, profileName, weightsP
     setUpdErr('');
     setUpdSummary('');
     try {
-      const res = await api(`/api/loras/check-updates${buildContextQs()}`, { method: 'POST', body: {} });
+      const res = await api('/api/loras/check-updates', { method: 'POST', body: {} });
       const items = res.items || [];
       const next = {};
       let avail = 0;

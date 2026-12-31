@@ -376,7 +376,7 @@ func (a *app) listLocalLoras(arch, profileName, weightsPath, modelID string) map
 	}
 }
 
-func (a *app) checkLoraUpdates(ctx context.Context, arch, profileName, weightsPath, modelID string) loras.UpdateCheckResponse {
+func (a *app) checkLoraUpdates(ctx context.Context) loras.UpdateCheckResponse {
 	managedRoot := a.loras.managedRoot(a)
 	var scanDirs []string
 	if p := a.paths(); p != nil {

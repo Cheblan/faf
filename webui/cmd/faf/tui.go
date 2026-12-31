@@ -1691,35 +1691,14 @@ func (t *tui) startModelUpdateCheck(ctx context.Context) {
 	t.render()
 
 	go func() {
-		var fallback []models.UpdateTarget
-		for _, lm := range local {
-			if len(lm.Weights) == 0 || lm.CatalogID == "" || lm.Repo == "" {
-				continue
-			}
-			entry, ok, _ := models.FindCatalog(lm.CatalogID)
-			if !ok {
-				continue
-			}
-			files := make([]models.ManifestFile, 0, len(entry.Files))
-			for _, fn := range entry.Files {
-				files = append(files, models.ManifestFile{Name: fn})
-			}
-			fallback = append(fallback, models.UpdateTarget{
-				ID:       entry.ID,
-				Dir:      entry.Dir,
-				Name:     entry.Name,
-				Repo:     entry.Repo,
-				TrackRef: "main",
-				Files:    files,
-			})
-		}
+		fallback := models.BuildFallbackTargets(local)
 		resp := models.CheckUpdates(ctx, nil, "", []string{modelsDir}, fallback)
 		t.mu.Lock()
 		t.modelUpdBusy = false
 		if t.modelUpdates == nil {
 			t.modelUpdates = make(map[string]models.UpdateItem)
 		}
-		avail, failed := 0, 0
+		avail, failed, unverified := 0, 0, 0
 		for _, it := range resp.Models {
 			t.modelUpdates[it.Dir] = it
 			if it.UpdateAvailable {
@@ -1727,6 +1706,9 @@ func (t *tui) startModelUpdateCheck(ctx context.Context) {
 			}
 			if it.Error != "" {
 				failed++
+			}
+			if it.Unverified {
+				unverified++
 			}
 		}
 		switch {
@@ -1739,6 +1721,9 @@ func (t *tui) startModelUpdateCheck(ctx context.Context) {
 		case failed > 0:
 			t.notice = fmt.Sprintf("checked %d model(s); %d failed", len(resp.Models), failed)
 			t.noticeErr = true
+		case unverified > 0:
+			t.notice = fmt.Sprintf("checked %d model(s); %d size-only (no .faf-model.json)", len(resp.Models), unverified)
+			t.noticeErr = false
 		default:
 			t.notice = fmt.Sprintf("all %d tracked model pack(s) up to date", len(resp.Models))
 			t.noticeErr = false
@@ -2249,6 +2234,8 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 					st += " [ERR]"
 				case u.UpdateAvailable:
 					st += " [UPD]"
+				case u.Unverified:
+					st += " [?]"
 				default:
 					st += " [CUR]"
 				}
@@ -2315,6 +2302,8 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 					hintLines = append(hintLines, "  "+t.color("38;2;240;198;116", trunc(msg+" (press U to pull)", cols-4)))
 				} else if u.Error != "" {
 					hintLines = append(hintLines, "  "+t.color("38;2;245;130;140", trunc("Update check error: "+u.Error, cols-4)))
+				} else if u.Unverified && u.Note != "" {
+					hintLines = append(hintLines, "  "+t.color("90", trunc(u.Note, cols-4)))
 				}
 			}
 			for _, ln := range wrapText("MTP tok/s varies with draft acceptance (code/math high, prose/translation lower).", cols-4) {
