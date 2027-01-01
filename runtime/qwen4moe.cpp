@@ -41,6 +41,8 @@
 #include <filesystem>
 #include <limits>
 #include <thread>
+#include <tuple>
+#include <utility>
 
 namespace faf {
 
@@ -790,6 +792,13 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
     router_err_ = DeviceBuffer<uint32_t>(err_words, "router error");
     router_done_ = DeviceBuffer<uint32_t>(1, "router done counter");
     emb_err_ = DeviceBuffer<kernels::EmbeddingError>(1, "embedding error");
+    if (n_slots > 1) {
+        const int64_t rows = std::min(M, kPauseRows);
+        const size_t id_rows = mtp ? std::max((size_t)rows, 2 * (size_t)n_slots) : (size_t)rows;
+        pause_x_ = DeviceBuffer<uint8_t>((size_t)(rows * n4) * e, "pause streams");
+        pause_ids_ = DeviceBuffer<int32_t>(id_rows, "pause token ids");
+        pause_inv_ = DeviceBuffer<float>((size_t)(rows * D.H), "pause inverse RMS");
+    }
     FAF_HIP_CHECK(hipMemset(expert_err_.get(), 0, err_bytes), "zero expert error");
     FAF_HIP_CHECK(hipMemset(router_err_.get(), 0, err_bytes), "zero router error");
     FAF_HIP_CHECK(hipMemset(router_done_.get(), 0, sizeof(uint32_t)), "zero router done");
@@ -1353,6 +1362,7 @@ void Qwen4MoeSession::reset() {
         throw;
     }
     broken_ = false;
+    pause_next_ = {};
     mk_block_ = kernels::MropePos{}, mk_jobs_ = kernels::MropePos{};
     {
         std::lock_guard<std::mutex> lock(ple_lookahead_mu_);
@@ -1910,6 +1920,57 @@ std::vector<float> Qwen4MoeSession::read_back(size_t n_floats, const char *what,
     return std::vector<float>(l, l + n_floats);
 }
 
+// Between two layers of a single-run text prefill (at or after the PLE layer, so ple_ready is already uploaded into
+// ple_e_). The sequence's own states (KV pages, tails, GDN, PLE) stay untouched; x_, ids_ and inv_ swap with
+// kPauseRows-sized standby buffers so other slots run normally inside hook.
+void Qwen4MoeSession::pause_prefill(const std::function<void()> &hook, int64_t mask_rows, int64_t mask_words,
+                                    int64_t bias_n) {
+    read_back(0, ": before a pause");
+    const auto host = [&] {
+        return std::tie(rq_k_thr_, rq_seed_clamp_k_, rq_margin_, ablit_enabled_, mk_block_, mk_jobs_,
+                        last_n_logits_, last_logits_src_is_lg_src_, last_logits_src_saved_);
+    };
+    const auto mine = std::apply([](const auto &...v) { return std::make_tuple(v...); }, host());
+    std::vector<uint8_t> saved_mask, saved_bias;
+    if (mask_rows > 0) {
+        const size_t bytes = (size_t)(mask_rows * mask_words) * 4;
+        saved_mask.resize(bytes);
+        std::memcpy(saved_mask.data(), mask_host_.get(), bytes);
+    }
+    if (bias_n > 0) {
+        const size_t bytes = (size_t)bias_n * sizeof(kernels::LogitBiasEntry);
+        saved_bias.resize(bytes);
+        std::memcpy(saved_bias.data(), bias_host_.get(), bytes);
+    }
+    const auto flip = [&] {
+        std::swap(x_, pause_x_);
+        std::swap(ids_, pause_ids_);
+        std::swap(inv_, pause_inv_);
+        paused_ = !paused_;
+    };
+    flip();
+    try {
+        hook();
+    } catch (...) {
+        flip();
+        throw;
+    }
+    flip();
+    host() = mine;
+    if (!saved_mask.empty()) {
+        if (mask_upload_recorded_) FAF_HIP_CHECK(hipEventSynchronize(mask_uploaded_), "pause restore mask");
+        std::memcpy(mask_host_.get(), saved_mask.data(), saved_mask.size());
+    }
+    if (!saved_bias.empty()) {
+        if (bias_upload_recorded_) FAF_HIP_CHECK(hipEventSynchronize(bias_uploaded_), "pause restore bias");
+        std::memcpy(bias_host_.get(), saved_bias.data(), saved_bias.size());
+    }
+    cand_host_.sl_cap = 0;
+    cand_host_.sl_has_guard = false;
+    cand_host_.sl_u_miss.clear();
+    kernels::reset_embedding_error(emb_err_.get(), stream_);
+}
+
 std::vector<float> Qwen4MoeSession::last_full_logits() {
     return last_full_logits_slice(0, last_n_logits_);
 }
@@ -2131,6 +2192,7 @@ std::vector<float> Qwen4MoeSession::forward(const std::vector<int32_t> &ids, int
 // rows, no mRoPE state (checked below); the verify mechanism is per state (forward_batch_verify).
 std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, const ImageInput *image,
                                                   const Qwen4MoeProbe &probe) {
+    const auto [pauses, pause_hook] = std::exchange(pause_next_, {});
     FAF_CHECK(!broken_, "Qwen4MoeSession::forward: an earlier call failed midway; reset() the session first");
     FAF_CHECK(!batch.empty() && batch.size() <= (size_t)n_slots(), "Qwen4MoeSession::forward: ", batch.size(),
                 " runs, expected 1..", n_slots());
@@ -2194,11 +2256,13 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     runs.reserve(batch.size());
     std::vector<int32_t> all_ids;  // the runs' ids concatenated in batch order
     int64_t nL_total = 0;
+    const int64_t row_limit = paused_ ? std::min(max_tokens_, kPauseRows) : max_tokens_;
     for (auto &br : batch) {
         Qwen4MoeSeqState &sq = *seqs_[(size_t)br.seq];
         const int64_t Tr = (int64_t)br.ids.size();
-        FAF_CHECK(Tr >= 1 && (int64_t)all_ids.size() + Tr <= max_tokens_, "Qwen4MoeSession::forward: ", Tr,
-                    " tokens in a run of a forward of at most ", max_tokens_, " rows");
+        FAF_CHECK(Tr >= 1 && (int64_t)all_ids.size() + Tr <= row_limit, "Qwen4MoeSession::forward: ", Tr,
+                    " tokens in a run of a forward of at most ", row_limit, " rows",
+                    paused_ ? " inside a paused prefill" : "");
         FAF_CHECK(sq.pos + Tr <= capacity_, "Qwen4MoeSession::forward: positions [", sq.pos, ", ", sq.pos + Tr,
                     ") exceed the capacity ", capacity_);
         FAF_CHECK(br.n_logits >= 0 && br.n_logits <= std::min(Tr, kMaxLogits),
@@ -2516,6 +2580,9 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     if (image != nullptr) run_tower_and_scatter(ids, *image);
     show("embed_streams", x_.get(), n4, pt);  // [T, H * d]: the embedding in each of the H streams
 
+    const bool can_pause = pauses > 0 && T > 32 && !paused_ && n_slots() > 1 && runs.size() == 1 &&
+                           !runs[0].sq->gdn_to_spare && image == nullptr && mk_jobs_.pos3 == nullptr &&
+                           mk_block_.pos3 == nullptr && !probe && !prof.enabled && !vprof.active && act == Act::BF16;
     for (int64_t i = 0; i < D.layers; ++i) {
         const Qwen4MoeModel::Layer &l = m_.layer(i);
         const std::string L = "L" + std::to_string(i) + ".";
@@ -3351,6 +3418,9 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             inv_ready = inject_y();
         }
         show(L + "out", x_.get(), n4, pt);
+        const bool pause_after = can_pause && i >= D.ple_layer && i + 1 < D.layers &&
+                                 (i + 1) * (pauses + 1) / D.layers != i * (pauses + 1) / D.layers;
+        if (pause_after) pause_prefill(pause_hook, mask_rows, mask_words, bias_n);
     }
     // Indexer tails: every attention layer wrote tail_out = the other buffer this call, per run.
     for (Run &r : runs) r.sq->tail_cur = 1 - r.sq->tail_cur;

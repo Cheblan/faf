@@ -36,6 +36,13 @@ public:
     uint64_t state_bytes_at(int64_t n) const { return session_->state_bytes(n); }  // a whole saved state at n tokens
     void set_draft_vocab_filter(std::string filter) { draft_vocab_filter_ = std::move(filter); }
     void reset() override { session_->reset(); }
+    PrefillPause prefill_pause() const override {
+        if (n_seqs() < 2) return {};
+        return {std::min(max_chunk(), Session::kPauseChunk), std::min(max_chunk(), Session::kPauseRows)};
+    }
+    void pause_next_prefill(int64_t pauses, std::function<void()> hook) override {
+        session_->pause_next_prefill(pauses, std::move(hook));
+    }
     std::vector<float> forward(const std::vector<int32_t> &ids, bool want_logits) override {
         return session_->forward(ids, want_logits ? 1 : 0);
     }
