@@ -108,5 +108,4 @@ server holds.
 ## 5. Parity
 
 FLUX.2 text encoder vs HF golden (diffusers 0.43.0 / transformers 5.27.1, 3 prompts incl. a 512-tok
-unicode edge): aggregate bf16 parity `l2_rel = 0.0015 / 0.0018 / 0.0034`, `cos ≥ 0.999990`
-([`.notes/flux2_txt_semantics.md`](../.notes/flux2_txt_semantics.md)).
+unicode edge): aggregate bf16 parity `l2_rel = 0.0015 / 0.0018 / 0.0034`, `cos ≥ 0.999990`.

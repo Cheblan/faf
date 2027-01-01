@@ -105,9 +105,8 @@ buffer).
 | LTX vocoder | 0.0183 | 0.9998 |
 
 The vocoder gap is the cumulative BF16 accumulation floor across the 6 upsample stages, not a
-structural bug (golden itself sits 0.025 from FP32 truth; engine-vs-truth 0.023) — see
-[`.notes/ltx2_voc_plan.md`](../.notes/ltx2_voc_plan.md). LTX DiT GEMM runs at 95.8% of the measured
-matrix-core peak.
+structural bug (the FP32 golden itself sits 0.025 from truth; engine-vs-truth 0.023). LTX DiT GEMM
+runs at 95.8% of the measured matrix-core peak.
 
 ## 8. API
 

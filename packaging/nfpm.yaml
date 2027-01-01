@@ -101,16 +101,6 @@ contents:
     type: config|noreplace
     file_info:
       mode: 0644
-  - src: deploy/faf-image.conf
-    dst: /etc/faf/faf-image.conf
-    type: config|noreplace
-    file_info:
-      mode: 0644
-  - src: deploy/faf-video.conf
-    dst: /etc/faf/faf-video.conf
-    type: config|noreplace
-    file_info:
-      mode: 0644
 
   # systemd units, sysusers, tmpfiles
   - src: packaging/systemd/faf-server.service
