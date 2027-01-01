@@ -273,28 +273,28 @@ void VisionTower::forward(int64_t grid_h, int64_t grid_w, const int32_t *idx_dev
     // resampled position table add, then per block LN1 / qkv GEMM + bias / axial rope / dense attention /
     // output GEMM + bias / residual, LN2 / fc1 + bias / tanh GELU / fc2 + bias / residual; the merger's
     // LN, 2x2 regroup, fc1 + bias, erf GELU, fc2 + bias.
-    kernels::vision_linear_bias(s.pixel_values, patch_w_, patch_b_, s.x, n, h, dims_.patch_in, act_, stream);
+    kernels::vision_linear_bias(s.pixel_values, patch_w_, patch_b_, s.x, n, h, dims_.patch_in, act_, stream, true);
     kernels::vision_pos_add(s.x, pos_table_, idx_dev, w_dev, s.x, n, h, 4, act_, stream);
     for (const PerBlock &pb : blocks_) {
         kernels::vision_layernorm(s.x, pb.norm1_g, pb.norm1_b, s.ln, n, h, kLayernormEps, act_, stream);
-        kernels::vision_linear_bias(s.ln, pb.qkv_w, pb.qkv_b, s.qkv, n, 3 * h, h, act_, stream);
+        kernels::vision_linear_bias(s.ln, pb.qkv_w, pb.qkv_b, s.qkv, n, 3 * h, h, act_, stream, true);
         kernels::vision_rope_qk(s.qkv, n, dims_.heads, dims_.head_dim(), grid_h, grid_w, m,
                                 (float)kVisionRopeTheta, act_, stream);
         kernels::vision_attn(s.qkv, s.proj, n, dims_.heads, dims_.head_dim(), act_, stream);
-        kernels::vision_linear_bias(s.proj, pb.proj_w, pb.proj_b, s.ln, n, h, h, act_, stream);
+        kernels::vision_linear_bias(s.proj, pb.proj_w, pb.proj_b, s.ln, n, h, h, act_, stream, true);
         kernels::residual_add(s.x, s.ln, n * h, act_, stream);
         kernels::vision_layernorm(s.x, pb.norm2_g, pb.norm2_b, s.ln, n, h, kLayernormEps, act_, stream);
-        kernels::vision_linear_bias(s.ln, pb.fc1_w, pb.fc1_b, s.mlp, n, dims_.inter, h, act_, stream);
+        kernels::vision_linear_bias(s.ln, pb.fc1_w, pb.fc1_b, s.mlp, n, dims_.inter, h, act_, stream, true);
         kernels::vision_gelu(s.mlp, n * dims_.inter, kernels::VisionGelu::Tanh, act_, stream);
-        kernels::vision_linear_bias(s.mlp, pb.fc2_w, pb.fc2_b, s.proj, n, h, dims_.inter, act_, stream);
+        kernels::vision_linear_bias(s.mlp, pb.fc2_w, pb.fc2_b, s.proj, n, h, dims_.inter, act_, stream, true);
         kernels::residual_add(s.x, s.proj, n * h, act_, stream);
     }
     kernels::vision_layernorm(s.x, m_norm_g_, m_norm_b_, s.ln, n, h, kLayernormEps, act_, stream);
     kernels::vision_merge_regroup(s.ln, s.merg, n, h, m, act_, stream);
-    kernels::vision_linear_bias(s.merg, m_fc1_w_, m_fc1_b_, s.qkv, n / m2, m2 * h, m2 * h, act_, stream);
+    kernels::vision_linear_bias(s.merg, m_fc1_w_, m_fc1_b_, s.qkv, n / m2, m2 * h, m2 * h, act_, stream, true);
     kernels::vision_gelu(s.qkv, (n / m2) * m2 * h, kernels::VisionGelu::Erf, act_, stream);
     kernels::vision_linear_bias(s.qkv, m_fc2_w_, m_fc2_b_, s.merged, n / m2, dims_.out_hidden, m2 * h, act_,
-                                stream);
+                                stream, true);
 }
 
 void VisionScratchBuffers::ensure(const VisionTower &V, int64_t grid_h, int64_t grid_w, kernels::Act act) {

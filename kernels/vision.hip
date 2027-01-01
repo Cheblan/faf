@@ -772,7 +772,7 @@ void vision_attn(const void *qkv, void *out, int64_t n, int64_t heads, int64_t h
 }
 
 void vision_linear_bias(const void *x, const uint16_t *w, const void *bias, void *y, int64_t M, int64_t N,
-                        int64_t K, Act act, hipStream_t stream) {
+                        int64_t K, Act act, hipStream_t stream, bool sync) {
     const char *fn = "vision_linear_bias";
     FAF_CHECK(M >= 1 && N >= 1 && K >= 1, fn, ": M,N,K = ", M, ", ", N, ", ", K);
     const size_t es = act_elem_size(fn, act);
@@ -811,7 +811,7 @@ void vision_linear_bias(const void *x, const uint16_t *w, const void *bias, void
         // slices). "Sync wins at long K" was a 64-row-tile-era artifact: the 128-row pipelined kernel
         // beats sync on every long-K shape measured (ffn_dn 27280x3072x14336: 140.6 vs 171.3 ms;
         // VAE vt convs 24.2 vs 53.8; K=13824: 23.2 vs 44.2).
-        if (!force_pipe && (K % 64 != 0 || force_sync))
+        if (!force_pipe && (K % 64 != 0 || force_sync || sync))
             linear_bias_wmma_sync_kernel<<<grid, kGemmThreads, 0, stream>>>((const uint16_t *)x, w,
                                                                        (const uint16_t *)bias, (uint16_t *)y, M, N, K);
         else if (force_pipe || K > 8192 || N * K >= (1 << 24))

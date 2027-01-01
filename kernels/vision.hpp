@@ -59,8 +59,11 @@ void vision_attn(const void *qkv, void *out, int64_t n, int64_t heads, int64_t h
 // rounding points as torch's F.linear; the separate vision_bias_add keeps a double rounding (measured:
 // 7% worse than the oracle's own BF16 deviation over a 27-layer tower).
 // BF16 runs on the matrix cores and needs K % 16 == 0 and 16-byte aligned x and w; F32 stays the scalar form.
+// sync = true forces the sync-staged kernel (upstream 3.0.0's accumulation order): the LLM vision towers run
+// on it so their outputs stay bit-identical to upstream; the DiT/VAE (video/image) shapes keep the pipelined
+// fast path (their goldens were cut with it).
 void vision_linear_bias(const void *x, const uint16_t *w, const void *bias, void *y, int64_t M, int64_t N,
-                        int64_t K, Act act, hipStream_t stream);
+                        int64_t K, Act act, hipStream_t stream, bool sync = false);
 
 // The merger's 2x2 spatial regroup: rows are in merge-block order, so m*m consecutive input rows form one
 // output row: out[u, slot * d + :] = in[u * m*m + slot, :] (a copy, no arithmetic).
