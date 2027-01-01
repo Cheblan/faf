@@ -40,7 +40,9 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 
 namespace faf {
 
@@ -367,14 +369,50 @@ LmHeadLoraDevice upload_lm_head_lora(const LoraModule &m, float scale, uint64_t 
     dev.rank = m.rank, dev.vocab = m.out_dim, dev.scale = scale, dev.fingerprint = fingerprint;
     dev.a_bf16 = DeviceBuffer<uint16_t>::from_host(m.a_bf16, "lm_head.lora_A");
     dev.b_bf16 = DeviceBuffer<uint16_t>::from_host(m.b_bf16, "lm_head.lora_B");
-    // The whole-row delta reads B^T ([rank, vocab]): one coalesced read per rank j, shared by a tile of logits
-    // rows. The [vocab, rank] copy stays for the two-stage head's per-candidate gather.
-    std::vector<uint16_t> b_t((size_t)(m.rank * m.out_dim));
-    for (int64_t id = 0; id < m.out_dim; ++id)
-        for (int64_t j = 0; j < m.rank; ++j) b_t[(size_t)(j * m.out_dim + id)] = m.b_bf16[(size_t)(id * m.rank + j)];
+    // Keep the original B for gathers. Only compact the transpose when there are at least 128 ids per
+    // group on average and enough work to amortize a second launch. The dense preflight estimate then
+    // covers both the map and the session's 64 x groups FP32 scratch. Compare all BF16 bytes on a hash hit.
+    std::vector<int64_t> first;
+    if (m.rank >= 16 && vocab >= 128 * kernels::kLogitsLoraMaxGroups) {
+        std::unordered_map<std::string_view, uint16_t> seen;
+        std::vector<uint16_t> ids;
+        ids.reserve((size_t)vocab);
+        for (int64_t id = 0; id < vocab; ++id) {
+            const auto *p = reinterpret_cast<const char *>(m.b_bf16.data() + id * m.rank);
+            const std::string_view row(p, (size_t)m.rank * sizeof(uint16_t));
+            const auto [it, added] = seen.try_emplace(row, (uint16_t)first.size());
+            if (added) {
+                if (first.size() == kernels::kLogitsLoraMaxGroups) break;
+                first.push_back(id);
+            }
+            ids.push_back(it->second);
+        }
+        if (ids.size() == (size_t)vocab) {
+            dev.groups = (int)first.size();
+            dev.group_ids = DeviceBuffer<uint16_t>::from_host(ids, "lm_head.lora_group_ids");
+        }
+    }
+    const int64_t cols = dev.groups ? dev.groups : vocab;
+    std::vector<uint16_t> b_t((size_t)(m.rank * cols));
+    for (int64_t i = 0; i < cols; ++i) {
+        const int64_t id = dev.groups ? first[(size_t)i] : i;
+        for (int64_t j = 0; j < m.rank; ++j) b_t[(size_t)(j * cols + i)] = m.b_bf16[(size_t)(id * m.rank + j)];
+    }
     dev.b_t_bf16 = DeviceBuffer<uint16_t>::from_host(b_t, "lm_head.lora_B^T");
-    dev.bytes = (m.a_bf16.size() + m.b_bf16.size() + b_t.size()) * sizeof(uint16_t);
+    dev.bytes = (m.a_bf16.size() + m.b_bf16.size() + b_t.size() + dev.group_ids.size()) * sizeof(uint16_t);
     return dev;
+}
+
+kernels::LogitsLora LmHeadLoraDevice::project(const void *h, int64_t rows, int64_t max_rows, int64_t d, Act act,
+                                              DeviceBuffer<float> &scratch, hipStream_t stream) const {
+    FAF_CHECK(rows >= 1 && rows <= max_rows && max_rows <= 65535, "lm_head LoRA: invalid rows ", rows, "/", max_rows);
+    // Keep z and unscaled dots in the session's own stream-ordered scratch, never in shared model state.
+    const size_t need = (size_t)(max_rows * (rank + groups));
+    if (scratch.size() < need) scratch = DeviceBuffer<float>(need, "lm_head LoRA z");
+    float *z = scratch.get();
+    kernels::linear_bf16w(h, a_bf16.get(), z, rows, rank, d, act, Act::F32, stream);
+    return {b_bf16.get(), b_t_bf16.get(), groups ? groups : vocab, z, rank, scale,
+            groups ? group_ids.get() : nullptr, vocab, groups ? z + rows * rank : nullptr};
 }
 
 void Qwen4ExpModel::set_lora(const LoraAdapter &adapter) {
@@ -4266,13 +4304,7 @@ void Qwen4ExpSession::ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t ma
 }
 
 kernels::LogitsLora Qwen4ExpSession::lm_head_lora_rows(const void *h, int64_t rows) {
-    const LmHeadLoraDevice &l = m_.lm_head_lora();
-    FAF_CHECK(rows >= 1 && rows <= kMaxLogits, "Qwen4ExpSession::lm_head_lora_rows: ", rows, " rows, expected 1..",
-                kMaxLogits);
-    const size_t need = (size_t)(kMaxLogits * l.rank);
-    if (lora_z_.size() < need) lora_z_ = DeviceBuffer<float>(need, "lm_head LoRA z");
-    kernels::linear_bf16w(h, l.a_bf16.get(), lora_z_.get(), rows, l.rank, m_.dims().d, m_.act(), Act::F32, stream_);
-    return {l.b_bf16.get(), l.b_t_bf16.get(), l.vocab, lora_z_.get(), l.rank, l.scale};
+    return m_.lm_head_lora().project(h, rows, kMaxLogits, m_.dims().d, m_.act(), lora_z_, stream_);
 }
 
 std::vector<uint16_t> Qwen4ExpSession::capture_calibration_hidden_states(const std::vector<int32_t> &prompt_ids,

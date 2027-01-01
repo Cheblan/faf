@@ -101,13 +101,18 @@ constexpr int32_t kVisionImageTokenId = 248056;
 // An LM-head LoRA on the device (runtime/lm_head_lora.hpp; shared with Qwen4MoeModel): rank 0 = none.
 struct LmHeadLoraDevice {
     int64_t rank = 0;
-    int64_t vocab = 0;              // LM head rows (the [ids, rank] and [rank, ids] copies' id count)
+    int64_t vocab = 0;              // LM head rows
     float scale = 0.0f;             // the adapter's factor times the configured strength
     DeviceBuffer<uint16_t> a_bf16;  // lora_A [rank, d]
     DeviceBuffer<uint16_t> b_bf16;  // lora_B [vocab, rank]: the two-stage head's gathered candidates
-    DeviceBuffer<uint16_t> b_t_bf16;  // lora_B^T [rank, vocab]: the whole rows' delta (kernels/logits_lora.hip)
+    DeviceBuffer<uint16_t> b_t_bf16;  // lora_B^T [rank, groups or vocab] for the whole rows' delta
+    DeviceBuffer<uint16_t> group_ids;  // optional [vocab] map to byte-identical B rows
+    int groups = 0;
     size_t bytes = 0;
     uint64_t fingerprint = 0;       // LmHeadLora::fingerprint
+
+    kernels::LogitsLora project(const void *h, int64_t rows, int64_t max_rows, int64_t d, kernels::Act act,
+                                DeviceBuffer<float> &scratch, hipStream_t stream) const;
 };
 // Checks the lm_head LoraModule against a model of hidden size d and `vocab` LM head rows, then uploads A, B, and B^T.
 LmHeadLoraDevice upload_lm_head_lora(const LoraModule &m, float scale, uint64_t fingerprint, int64_t d, int64_t vocab,
