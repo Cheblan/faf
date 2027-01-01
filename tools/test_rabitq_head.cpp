@@ -101,11 +101,23 @@ TestRefs run_full_q8_ref(const DeviceBuffer<uint16_t> &d_x, const Q8Device &d_w,
     return {d_logits.to_host(), d_cands.to_host(), d_nan.to_host(), d_picks.to_host()};
 }
 
+int64_t gpu_bytes() {
+    int64_t total = 0;
+    for (const auto &c : faf::GpuMemoryTally::snapshot()) total += c.second;
+    return total;
+}
+
 void verify_config(const Q8Device &d_w, const DeviceBuffer<uint16_t> &d_x, const DeviceBuffer<float> &d_inv_T,
                    const DeviceBuffer<uint32_t> &d_err, const DeviceBuffer<kernels::EmbeddingError> &d_emb,
                    const TestRefs &ref, int64_t T, int64_t n_valid, int32_t k_thr, float margin,
                    const kernels::RabitqHeadConfig &cfg, const char *label, hipStream_t stream) {
+    const int64_t gpu_before = gpu_bytes();
     kernels::RabitqHead h = kernels::build_rabitq_head(d_w.view(), cfg, 8);
+    const int64_t allocated = gpu_bytes() - gpu_before;
+    const int64_t planned = (int64_t)kernels::rabitq_head_bytes(h.N, h.K, cfg);
+    FAF_CHECK(allocated == planned && (int64_t)h.bytes == planned, label, ": allocated ", allocated, " bytes, h.bytes ",
+              h.bytes, ", rabitq_head_bytes ", planned);
+    FAF_CHECK((h.mag_bits.size() > 0) == (h.P < h.K || cfg.keep_mag_bits), label, ": unexpected mag_bits");
     const size_t ws_b = kernels::rabitq_workspace_bytes(T, h.N_pad, h.K, h.x_bits, kernels::kRabitqDefaultSurv0Cap,
                                                       kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap,
                                                       h.sub_R, h.sub_lo);
@@ -313,6 +325,9 @@ void test_correctness_and_edge_cases(hipStream_t stream) {
         c_mix_pk.sub_e_bf16 = E_bf16.data();
         verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 1, 0.0f, c_mix_pk,
                       "sub_mix R=256(64q8+192q4) P=K xb=4 k=1", stream);
+        c_mix_pk.keep_mag_bits = true;
+        verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 1, 0.0f, c_mix_pk,
+                      "sub_mix P=K keep_mag_bits", stream);
 
         // Item 1: SmoothQuant x_rms_hint + partial mean subtraction (mean_scale=0.3f) on an input WITH real 8x sink channels.
         std::vector<uint16_t> x_sink = x_bf16;

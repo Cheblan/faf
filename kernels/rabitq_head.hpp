@@ -59,6 +59,9 @@ struct RabitqHeadConfig {
     const uint16_t *sub_e_bf16 = nullptr;  // [sub_R, K] row-major orthonormal BF16 basis (host pointer at build time)
     int64_t sub_R = 0;                     // 0 = pure Split-RaBitQ; else multiple of 32 (e.g. 64, 128, 256, 512, 1024)
     int64_t sub_hi = 0;                    // 0 = all sub_R in int8; else [0..sub_hi) in int8, [sub_hi..sub_R) in rot-Q4 (FWHT-64)
+    // Upload mag_bits with P == K too, where prefix_mag_rm already holds the same bits. The forward never reads them
+    // there; the tail audit does.
+    bool keep_mag_bits = false;
 };
 
 struct RabitqHead {
@@ -79,7 +82,8 @@ struct RabitqHead {
     DeviceBuffer<uint4> prefix_bits;
     // Stage-1 tail signs (only read for Stage-0 survivors): [N_pad][(K - P) / 32] uint32.
     DeviceBuffer<uint32_t> tail_bits;
-    // Stage-2 magnitude bits (only read for Stage-1 survivors): [N_pad][K / 32] uint32.
+    // Stage-2 magnitude bits (only read for Stage-1 survivors): [N_pad][K / 32] uint32. Empty with P == K unless
+    // RabitqHeadConfig::keep_mag_bits.
     DeviceBuffer<uint32_t> mag_bits;
     // Coalesced RowMajor interleaved (prefix, mag) pairs for P == K Stage-2: [N_pad][P / 128][2] uint4.
     DeviceBuffer<uint4> prefix_mag_rm;
@@ -135,6 +139,9 @@ struct RabitqShortlist {
 
 // Build Split-RaBitQ head from an existing device Q8 LM head. Requires K % 512 == 0 and K >= 512.
 RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &cfg = {}, int threads = 16);
+
+// Device bytes of the head build_rabitq_head makes from an [N, K] Q8 head (RabitqHead::bytes). Needs no basis pointer.
+size_t rabitq_head_bytes(int64_t N, int64_t K, const RabitqHeadConfig &cfg);
 
 size_t rabitq_workspace_bytes(int64_t max_T, int64_t N_pad, int64_t K, int x_bits,
                               int32_t surv0_cap = kRabitqDefaultSurv0Cap,

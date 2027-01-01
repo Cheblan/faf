@@ -1012,6 +1012,7 @@ struct QwenRunner {
         rq.sub_R = want_sub_r;
         rq.sub_hi = want_sub_hi;
         rq.sub_e_bf16 = e_bf16.data();
+        rq.keep_mag_bits = true;  // the audit kernel reads them
         model.make_lm_head_rabitq(rq, 16);
     }
 
@@ -1080,6 +1081,7 @@ struct Mistral5Runner {
         rq.sub_R = 256;
         rq.sub_hi = 64;
         rq.sub_e_bf16 = e_bf16.data();
+        rq.keep_mag_bits = true;  // the audit kernel reads them
         model.make_lm_head_rabitq(rq, 16);
     }
 
