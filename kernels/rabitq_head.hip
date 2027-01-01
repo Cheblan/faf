@@ -1128,6 +1128,7 @@ __global__ void __launch_bounds__(kBlock)
     seed_exact_reduce_kernel(const SeedEntry *__restrict__ seeds, int32_t n_seeds, int32_t k_thr,
                              int32_t seed_clamp_k, const TokenPrep *__restrict__ preps,
                              uint32_t *__restrict__ thr_key) {
+    static_assert(kSeedMaxRows <= kBlock, "seed_exact_reduce_kernel assumes kSeedMaxRows <= kBlock");
     __shared__ float s_val[kSeedMaxRows];
     __shared__ float s_wval[8];
     __shared__ int32_t s_wpos[8];
