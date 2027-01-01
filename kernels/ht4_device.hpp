@@ -60,28 +60,21 @@ __device__ __forceinline__ const T *ht4_uniform_ptr(const T *p) {
 #endif
 }
 
-// Reads a T of global memory at uniform_base + lane_byte_off (SGPR base, VGPR offset). ht4_uniform_ptr makes the base
-// from an integer, so without the address space the compiler can't tell global memory from LDS and emits flat_load. The
-// asm keeps the offset a separate 32-bit value: otherwise it is added to the base in 64-bit VGPR arithmetic.
-template <typename T>
-__device__ __forceinline__ const __attribute__((address_space(1))) T *ht4_global_ptr(const void *uniform_base,
-                                                                                     uint32_t lane_byte_off) {
+__device__ __forceinline__ uint32_t ht4_saddr_off(uint32_t byte_off) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    asm("" : "+v"(lane_byte_off));
+    asm volatile("" : "+v"(byte_off));
 #endif
-    const auto *p = (const __attribute__((address_space(1))) uint8_t *)uniform_base;
-    return reinterpret_cast<const __attribute__((address_space(1))) T *>(p + (uint64_t)lane_byte_off);
+    return byte_off;
 }
 
 __device__ __forceinline__ uint32_t ht4_load_u32_saddr(const uint32_t *uniform_base, uint32_t lane_byte_off) {
-    return *ht4_global_ptr<uint32_t>(uniform_base, lane_byte_off);
+    const auto *p = reinterpret_cast<const uint8_t *>(uniform_base);
+    return *reinterpret_cast<const uint32_t *>(p + (uint64_t)lane_byte_off);
 }
 
-// i counts 16-byte elements; a constant i becomes the instruction's immediate offset.
-__device__ __forceinline__ uint4 ht4_load_u4_saddr(const uint16_t *uniform_base, uint32_t lane_byte_off, int i = 0) {
-    typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
-    const u32x4 v = ht4_global_ptr<u32x4>(uniform_base, lane_byte_off)[i];
-    return make_uint4(v.x, v.y, v.z, v.w);
+__device__ __forceinline__ uint4 ht4_load_u4_saddr(const uint16_t *uniform_base, uint32_t lane_byte_off) {
+    const auto *p = reinterpret_cast<const uint8_t *>(uniform_base);
+    return *reinterpret_cast<const uint4 *>(p + (uint64_t)lane_byte_off);
 }
 
 template <bool HI>

@@ -281,7 +281,8 @@ void launch_ht3_in_rot_ids(const void *x, const Ht3ExpertsView &w, const int32_t
 
 __device__ __forceinline__ uint32_t ht3_load_u32_nt_saddr(const uint32_t *uniform_base, uint32_t lane_byte_off) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_nontemporal_load(ht4_global_ptr<uint32_t>(uniform_base, lane_byte_off));
+    const auto *p = reinterpret_cast<const uint8_t *>(uniform_base);
+    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(p + static_cast<uint64_t>(lane_byte_off)));
 #else
     return ht4_load_u32_saddr(uniform_base, lane_byte_off);
 #endif
@@ -306,8 +307,8 @@ __global__ void __launch_bounds__(KS * 32, (KS >= 16) ? 2 : 4) HT4_CUMODE
 
     const int64_t k_groups = K >> 6;  // K / 64 (each group = 4 K-tiles = 96 u32 words = 3 x 128B)
     const int64_t x_row = XStrideSlot ? slot : static_cast<int64_t>(blockIdx.z);
-    const uint32_t w_lane_off = static_cast<uint32_t>(lane) * 4u;
-    const uint32_t x_lane_off = (lane >= 16) ? 16u : 0u;
+    const uint32_t w_lane_off = ht4_saddr_off(static_cast<uint32_t>(lane) * 4u);
+    const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
     const uint16_t *x_ptr = ht4_uniform_ptr(x_rot_f16 + x_row * K + (static_cast<int64_t>(wave_id) << 6));
     const uint32_t *w_ptr =
         ht4_uniform_ptr(q_u32 + ((static_cast<int64_t>(id) * (N >> 4) + n_tile) * k_groups + wave_id) * 96);
@@ -393,8 +394,8 @@ __global__ void __launch_bounds__(KS * 32, (KS >= 16) ? 2 : 4) HT4_CUMODE
     }
 
     const int64_t k_groups = K >> 6;
-    const uint32_t w_lane_off = static_cast<uint32_t>(lane) * 4u;
-    const uint32_t x_lane_off = (lane >= 16) ? 16u : 0u;
+    const uint32_t w_lane_off = ht4_saddr_off(static_cast<uint32_t>(lane) * 4u);
+    const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
     const uint32_t *w_base =
         ht4_uniform_ptr(q_u32 + ((static_cast<int64_t>(id) * (N >> 4) + n_tile) * k_groups + wave_id) * 96);
 
@@ -427,7 +428,7 @@ __global__ void __launch_bounds__(KS * 32, (KS >= 16) ? 2 : 4) HT4_CUMODE
 #pragma unroll
                 for (int r = 0; r < SlotBatch; ++r) {
                     if (r < batch) {
-                        const uint4 xv = ht4_load_u4_saddr(x_ptrs[r] + x_off, x_lane_off, t * 2);
+                        const uint4 xv = ht4_load_u4_saddr(x_ptrs[r] + x_off + t * 16, x_lane_off);
                         acc[r] = ht4_fdot2_u32(p01, xv.x, acc[r]);
                         acc[r] = ht4_fdot2_u32(p23, xv.y, acc[r]);
                         acc[r] = ht4_fdot2_u32(p45, xv.z, acc[r]);
@@ -816,7 +817,7 @@ __global__ void __launch_bounds__(256, 2)
     const int wave = ht4_uniform_i32(tid >> 5), lane = tid & 31;
     const int64_t k_groups = K >> 6;  // K / 64 (4 tiles = 96 u32 words)
     const int64_t my_n_tile = static_cast<int64_t>(bucket) * (N >> 4) + (bn_base >> 4) + wave;
-    const uint32_t w_lane_off = static_cast<uint32_t>(lane) * 4u;
+    const uint32_t w_lane_off = ht4_saddr_off(static_cast<uint32_t>(lane) * 4u);
     const uint32_t *w_ptr = ht4_uniform_ptr(q_u32 + my_n_tile * k_groups * 96);
 
     const auto load_sv4 = [&]() -> float4 {

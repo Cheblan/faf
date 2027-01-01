@@ -155,8 +155,8 @@ __global__ void __launch_bounds__(KS * 32, 4) HT4_CUMODE
 
     const int64_t k_tiles = K >> 4;
     const int64_t x_row = XStrideSlot ? slot : (int64_t)blockIdx.z;
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
-    const uint32_t x_lane_off = (lane >= 16) ? 16u : 0u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
+    const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
     const uint16_t *x_ptr = ht4_uniform_ptr(x_rot_f16 + x_row * K + ((int64_t)wave_id << 4));
 
     const uint32_t *w_g_ptr = ht4_uniform_ptr(q_u32 + (((int64_t)id * (N >> 4) + n_tile) * k_tiles + wave_id) * 32);
@@ -349,7 +349,7 @@ __global__ void __launch_bounds__(256, 2)
     const int wave = ht4_uniform_i32(tid >> 5), lane = tid & 31;
     const int64_t k_tiles = K >> 4;
     const int64_t my_n_tile = (int64_t)bucket * (N >> 4) + (bn_base >> 4) + wave;
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
     const uint32_t *w_tile_ptr = ht4_uniform_ptr(q_u32 + my_n_tile * k_tiles * 32);
 
     const auto emit_fwht_strip = [&](int r, int lr, const float4 &sv4) {
@@ -637,7 +637,7 @@ __global__ void __launch_bounds__(256, 2)
     const int64_t N = 2 * I;
     const int64_t k_tiles = K >> 4;
     const int64_t exp_tile_off = (int64_t)bucket * (N >> 4);
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
     const uint32_t *wg_ptr = ht4_uniform_ptr(q_u32 + (exp_tile_off + (bi_base >> 4) + wave) * k_tiles * 32);
     const uint32_t *wu_ptr = ht4_uniform_ptr(q_u32 + (exp_tile_off + ((I + bi_base) >> 4) + wave) * k_tiles * 32);
 

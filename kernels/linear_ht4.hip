@@ -42,8 +42,8 @@ __global__ void __launch_bounds__(KS * 32, (KS <= 8 ? 4 : 2)) HT4_CUMODE
     const int wave_id = ht4_uniform_i32((int)(threadIdx.x >> 5));
     const int lane = (int)(threadIdx.x & 31);
     const int64_t k_tiles = K >> 4;
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
-    const uint32_t x_lane_off = (lane >= 16) ? 16u : 0u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
+    const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
 
     float acc_g[MR];
     float acc_u[DualTile ? MR : 1];
@@ -158,10 +158,8 @@ __global__ void __launch_bounds__(KS * 32, (KS <= 8 ? 4 : 2)) HT4_CUMODE
 
 // No-LDS-x, DPP, software-pipelined 2-N-tile (or DualTile) decode kernel for M = 9..16 (and M = 8 N-tile-batched).
 // Preserves the exact KS-wave ht4_fdot2_u32 accumulation order -> 0-ULP bit-identical to M = 1.
-// The second launch bound is the minimum of waves per SIMD and so caps the VGPRs: 16 waves = 96 VGPRs. With more, only
-// 12 waves fit and a CU can't hold two KS = 16 groups any more.
 template <int MR, int KS, int XB, bool DualTile>
-__global__ void __launch_bounds__(KS * 32, 16) HT4_CUMODE
+__global__ void __launch_bounds__(KS * 32, (KS <= 8 ? 4 : 2)) HT4_CUMODE
     linear_ht4_decode_m9_16_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                    float *__restrict__ y_rot, int64_t M, int64_t N, int64_t K) {
     (void)M;
@@ -170,8 +168,8 @@ __global__ void __launch_bounds__(KS * 32, 16) HT4_CUMODE
     const int wave_id = ht4_uniform_i32((int)(threadIdx.x >> 5));
     const int lane = (int)(threadIdx.x & 31);
     const int64_t k_tiles = K >> 4;
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
-    const uint32_t x_lane_off = (lane >= 16) ? 16u : 0u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
+    const uint32_t x_lane_off = ht4_saddr_off((lane >= 16) ? 16u : 0u);
 
     float acc0[MR], acc1[MR];
 #pragma unroll
@@ -293,7 +291,7 @@ __global__ void __launch_bounds__(256, 4) HT4_CUMODE
     const int64_t bn_base = (int64_t)blockIdx.x * BN;
     const int64_t n_tile = (bn_base >> 4) + w_col;
     const int64_t k_tiles = K >> 4;
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
 
     wmma_f32x8 acc[TM];
 #pragma unroll
@@ -386,9 +384,8 @@ __global__ void __launch_bounds__(256, 4) HT4_CUMODE
 // Path 3: Large-M WMMA kernel (BM=64 or 128, BN=128, BK=32).
 // ============================================================================
 
-// 10 waves per SIMD = at most 144 VGPRs.
 template <int BM, int BK, bool FusedOut, typename OutT = float, bool FusedClampedRelu2Rot = false, bool Bf16Act = true>
-__global__ void __launch_bounds__(256, 10) HT4_CUMODE
+__global__ void __launch_bounds__(256, 2) HT4_CUMODE
     linear_ht4_wmma_large_kernel(const uint16_t *__restrict__ x_rot_f16, const uint32_t *__restrict__ q_u32,
                                  const float *__restrict__ sv, OutT *__restrict__ y_out, int64_t M, int64_t N,
                                  int64_t K, const float *__restrict__ down_su = nullptr, float clamp_scale = 0.0f) {
@@ -432,7 +429,7 @@ __global__ void __launch_bounds__(256, 10) HT4_CUMODE
 
     const int64_t my_n_tile = (bn_base >> 4) + wave;
     const int64_t k_tiles = K >> 4;
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
     const uint32_t *w_tile_ptr = ht4_uniform_ptr(q_u32 + my_n_tile * k_tiles * 32);
 
     auto load_x_pf = [&](int64_t k_off, uint4 (&dst)[kXPerThread]) {
@@ -941,7 +938,7 @@ __global__ void __launch_bounds__(256, 2) HT4_CUMODE
     const int64_t k_tiles = K >> 4;
     const int64_t g_tile = (bi_base >> 4) + wave;
     const int64_t u_tile = ((I + bi_base) >> 4) + wave;
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
     const uint32_t *wg_ptr = ht4_uniform_ptr(q_u32 + g_tile * k_tiles * 32);
     const uint32_t *wu_ptr = ht4_uniform_ptr(q_u32 + u_tile * k_tiles * 32);
 
@@ -1205,7 +1202,7 @@ __global__ void __launch_bounds__(256, 2) HT4_CUMODE
     constexpr int kXVecsPerRow = BK / 8;
     const int64_t k_tiles = K >> 4;
     const bool loads_w = (wave < kNTiles);
-    const uint32_t w_lane_off = (uint32_t)lane * 4u;
+    const uint32_t w_lane_off = ht4_saddr_off((uint32_t)lane * 4u);
     const uint32_t *w_tile_ptr = ht4_uniform_ptr(q_u32 + ((bn_base >> 4) + (loads_w ? wave : 0)) * k_tiles * 32);
 
     auto load_x_pf = [&](int64_t k_off) -> uint4 {
