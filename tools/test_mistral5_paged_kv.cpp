@@ -12,6 +12,7 @@
 #include "runtime/kv_session_helpers.hpp"
 #include "runtime/mistral5.hpp"
 #include "serve/mistral5_backend.hpp"
+#include "serve/prompt_cache.hpp"
 #include "serve/tokenizer.hpp"
 
 #include <algorithm>
@@ -20,8 +21,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -416,12 +419,14 @@ void test_pool_cow_and_delta() {
         FAF_CHECK(qpool.page_bytes() == 1984ULL * 1024ULL, "kv_q8 page_bytes expected 1984 KiB, got ",
                     qpool.page_bytes());
         FAF_CHECK(qpool.total_bytes() == 4096ULL * 1984ULL * 1024ULL, "kv_q8 1M pool expected 7.75 GiB");
+        qspec.kv = KvFormat::Rot6;  // the MTP layer too: 1449 KiB/page, 5.66 GiB
+        FAF_CHECK(runtime::KvPagePool::bytes_per_page(qspec) == 1449ULL * 1024ULL, "rot6 page_bytes expected 1449 KiB, got ",
+                    runtime::KvPagePool::bytes_per_page(qspec));
     }
     std::printf("[PASS] pool_cow_and_delta (page-256 CoW + truncate + [from-1, n-1) delta + kv_q8 7.75 GiB/1M layout)\n");
 }
 
-void test_decode_batch(const Mistral5Model &model, bool kv_q8) {
-    const KvFormat kv = kv_q8 ? KvFormat::Q8 : KvFormat::Act;
+void test_decode_batch(const Mistral5Model &model, KvFormat kv) {
     constexpr int slots = 8;
     const int64_t vocab = model.dims().vocab;
     Mistral5Backend solo(model, 2304, 512, true, slots, 0, kv);
@@ -499,7 +504,7 @@ void test_decode_batch(const Mistral5Model &model, bool kv_q8) {
             for (int seq = 0; seq < count; ++seq)
                 FAF_CHECK(batch.pos(seq) == solo.pos(seq), "verify resolution position, seq ", seq);
         }
-        std::printf("[PASS] decode batch slots=%d kv_q8=%d max logit delta=%g\n", count, kv_q8, max_diff);
+        std::printf("[PASS] decode batch slots=%d kv=%s max logit delta=%g\n", count, kv_format_name(kv), max_diff);
     }
 }
 
@@ -587,35 +592,80 @@ void test_prefill_rows() {
     const std::string path = write_tiny_model();
     {
         Mistral5Model model(path, Act::BF16);
-        Mistral5Session sess(model, 256, 64, 1, false);
-        auto prompt = [](int64_t n, int32_t first) {
-            std::vector<int32_t> ids(static_cast<size_t>(n));
-            for (int64_t i = 0; i < n; ++i) ids[static_cast<size_t>(i)] = static_cast<int32_t>((first + 37 * i) % 512);
-            return ids;
-        };
-        std::vector<std::vector<float>> one;
-        for (int32_t id : prompt(64, 5)) one.push_back(sess.forward({id}, 1));
-        for (const int64_t T : {16, 17, 31, 32, 33, 64}) {
-            std::vector<float> got[2];
-            for (int k = 0; k < 2; ++k) {
-                sess.reset();
-                sess.forward(prompt(64, 100 + k), 0);
-                sess.reset();
-                got[k] = sess.forward(prompt(T, 5), 1);
+        for (const KvFormat kv : {KvFormat::Act, KvFormat::Rot6}) {
+            Mistral5Session sess(model, 256, 64, 1, false, 0, kv);
+            auto prompt = [](int64_t n, int32_t first) {
+                std::vector<int32_t> ids(static_cast<size_t>(n));
+                for (int64_t i = 0; i < n; ++i) ids[static_cast<size_t>(i)] = static_cast<int32_t>((first + 37 * i) % 512);
+                return ids;
+            };
+            std::vector<std::vector<float>> one;
+            for (int32_t id : prompt(64, 5)) one.push_back(sess.forward({id}, 1));
+            for (const int64_t T : {16, 17, 31, 32, 33, 64}) {
+                std::vector<float> got[2];
+                for (int k = 0; k < 2; ++k) {
+                    sess.reset();
+                    sess.forward(prompt(64, 100 + k), 0);
+                    sess.reset();
+                    got[k] = sess.forward(prompt(T, 5), 1);
+                }
+                FAF_CHECK(got[0] == got[1], "a ", T, "-token ", kv_format_name(kv), " prefill depends on the request before it");
+                const double cos = cosine_sim(got[0], one[static_cast<size_t>(T - 1)]);
+                FAF_CHECK(cos > 0.999, "a ", T, "-token ", kv_format_name(kv), " prefill differs from 1-by-1 decode, cosine ",
+                          cos);
             }
-            FAF_CHECK(got[0] == got[1], "a ", T, "-token prefill depends on the request before it");
-            const double cos = cosine_sim(got[0], one[static_cast<size_t>(T - 1)]);
-            FAF_CHECK(cos > 0.999, "a ", T, "-token prefill differs from 1-by-1 decode, cosine ", cos);
         }
     }
     std::remove(path.c_str());
-    std::printf("[PASS] prefill rows 16, 17, 31, 32, 33, 64 on a used session\n");
+    std::printf("[PASS] prefill rows 16, 17, 31, 32, 33, 64 on a used session, bf16 and rot6\n");
+}
+
+// A rot6 state through a .pcache file: read back by a new process's cache, and not found by another format.
+void test_prompt_cache_file() {
+    const std::string path = write_tiny_model(), dir = path + ".cache";
+    {
+        Mistral5Model model(path, Act::BF16);
+        std::vector<int32_t> prompt(70);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>((11 + 29 * i) % 512);
+        PromptCache::Options opt;
+        opt.ram_margin = 0;
+        opt.prefault = false;
+        opt.mem_available = opt.disk_free = []() -> uint64_t { return 64ull << 30; };
+        const auto open = [&](const Mistral5Backend &be) {
+            return std::make_unique<PromptCache>(dir, 64ull << 20, be.state_fingerprint(), opt);
+        };
+        Mistral5Backend saved(model, 512, 64, false, 1, 0, KvFormat::Rot6);
+        for (const auto &[a, b] : {std::pair{0, 64}, {64, 70}})
+            saved.forward_rows(std::vector<int32_t>(prompt.begin() + a, prompt.begin() + b), 0, false, 0);
+        saved.save_snapshot(0);
+        HostBuffer state;
+        saved.export_snapshot(0, state, 0);
+        {
+            auto cache = open(saved);
+            FAF_CHECK(cache->put(prompt, PromptCache::Kind::Checkpoint, std::move(state)), "the cache refused the state");
+        }  // written here
+        const auto want = saved.forward_rows({7}, 1, false, 0).full;
+        Mistral5Backend loaded(model, 512, 64, false, 1, 0, KvFormat::Rot6);
+        auto cache = open(loaded);
+        bool from_ram = true;
+        FAF_CHECK(cache->best(prompt, 70) == 70 &&
+                      cache->with_state(prompt, 70, [&](const HostBuffer &b) { loaded.import_state(b, 70, 0); }, &from_ram) &&
+                      !from_ram, "the rot6 state was not read from its file");
+        FAF_CHECK(loaded.forward_rows({7}, 1, false, 0).full == want, "a rot6 state from a .pcache file goes on differently");
+        for (const KvFormat kv : {KvFormat::Act, KvFormat::Q8}) {
+            Mistral5Backend other(model, 512, 64, false, 1, 0, kv);
+            FAF_CHECK(other.state_fingerprint() != loaded.state_fingerprint() && open(other)->best(prompt, 70) == 0,
+                      kv_format_name(kv), " found the rot6 state");
+        }
+    }
+    std::filesystem::remove_all(dir);
+    std::remove(path.c_str());
+    std::printf("[PASS] rot6 state through a .pcache file\n");
 }
 
 void test_with_weights(const std::string &weights_path) {
     Mistral5Model model(weights_path, Act::BF16);
-    test_decode_batch(model, false);
-    test_decode_batch(model, true);
+    for (const KvFormat kv : {KvFormat::Act, KvFormat::Q8, KvFormat::Rot6}) test_decode_batch(model, kv);
     const int64_t cap = 2048;
     const int64_t pool_cap = 4096;
 
@@ -731,23 +781,24 @@ void test_with_weights(const std::string &weights_path) {
         std::printf("[PASS] export_import_full_and_delta_from256 (0-ULP exact forward + MTP)\n");
     }
 
-    // 5. kv_q8 = true: prefill vs 1by1, partial keep_verify across pos=32 & 256, and delta export/import at from=256 & 100
-    {
+    // 5. The coded formats: prefill vs 1by1, partial keep_verify across pos=32 & 256, and delta export/import at from=256 & 100
+    for (const KvFormat kv : {KvFormat::Q8, KvFormat::Rot6}) {
+        const char *name = kv_format_name(kv);
         // 5a. Prefill T=128 vs 1by1
-        Mistral5Session s_pf(model, cap, 512, 1, false, pool_cap, KvFormat::Q8);
-        Mistral5Session s_1b1(model, cap, 512, 1, false, pool_cap, KvFormat::Q8);
+        Mistral5Session s_pf(model, cap, 512, 1, false, pool_cap, kv);
+        Mistral5Session s_1b1(model, cap, 512, 1, false, pool_cap, kv);
         std::vector<int32_t> prompt(128);
         for (int i = 0; i < 128; ++i) prompt[i] = 100 + (i * 37) % 10000;
         const auto lg_pf = s_pf.forward(prompt, 1, 0);
         std::vector<float> lg_1b1;
         for (int i = 0; i < 128; ++i) lg_1b1 = s_1b1.forward({prompt[i]}, (i == 127) ? 1 : 0, 0);
         const double cos = cosine_sim(lg_pf, lg_1b1);
-        FAF_CHECK(cos > 0.999, "kv_q8 prefill vs 1by1 cosine too low: ", cos);
-        std::printf("[PASS] kv_q8 prefill_vs_1by1 (T=128): cosine=%.6f\n", cos);
+        FAF_CHECK(cos > 0.999, name, " prefill vs 1by1 cosine too low: ", cos);
+        std::printf("[PASS] %s prefill_vs_1by1 (T=128): cosine=%.6f\n", name, cos);
 
         // 5b. Partial keep_verify across pos=30..36 (kKv8Group=32) and pos=254..260 (page=256) vs raw reference
-        Mistral5Session s_ver(model, cap, 512, 1, true, pool_cap, KvFormat::Q8);
-        Mistral5Session s_raw(model, cap, 512, 1, true, pool_cap, KvFormat::Q8);
+        Mistral5Session s_ver(model, cap, 512, 1, true, pool_cap, kv);
+        Mistral5Session s_raw(model, cap, 512, 1, true, pool_cap, kv);
         const int64_t init_free = s_ver.kv_pool_free_pages();
         std::vector<int32_t> p30(30);
         for (int i = 0; i < 30; ++i) p30[i] = 200 + i;
@@ -758,7 +809,7 @@ void test_with_weights(const std::string &weights_path) {
         s_raw.forward({10, 11, 12, 13}, 1, 0);
         const auto lg_v1 = s_ver.forward({14}, 1, 0);
         const auto lg_r1 = s_raw.forward({14}, 1, 0);
-        FAF_CHECK(max_abs_diff(lg_v1, lg_r1) == 0.0f, "kv_q8 partial keep_verify across 32 mismatch");
+        FAF_CHECK(max_abs_diff(lg_v1, lg_r1) == 0.0f, name, " partial keep_verify across 32 mismatch");
 
         std::vector<int32_t> fill(254 - 35);
         for (size_t i = 0; i < fill.size(); ++i) fill[i] = 400 + static_cast<int32_t>(i);
@@ -767,19 +818,19 @@ void test_with_weights(const std::string &weights_path) {
         s_ver.forward_verify({20, 21, 22, 23, 24, 25}, 6, 0);
         s_ver.keep_verify(0, 3);  // pos = 257 (crosses 256!)
         s_raw.forward({20, 21, 22}, 1, 0);
-        FAF_CHECK(s_ver.kv_pool_free_pages() == init_free - 2, "kv_q8 keep_verify(257) page count wrong");
+        FAF_CHECK(s_ver.kv_pool_free_pages() == init_free - 2, name, " keep_verify(257) page count wrong");
         const auto lg_v2 = s_ver.forward({23}, 1, 0);
         const auto lg_r2 = s_raw.forward({23}, 1, 0);
-        FAF_CHECK(max_abs_diff(lg_v2, lg_r2) == 0.0f, "kv_q8 partial keep_verify across 256 mismatch");
+        FAF_CHECK(max_abs_diff(lg_v2, lg_r2) == 0.0f, name, " partial keep_verify across 256 mismatch");
         s_ver.reset(0);
-        FAF_CHECK(s_ver.kv_pool_free_pages() == init_free, "kv_q8 reset leaked pages");
-        std::printf("[PASS] kv_q8 verify_rollback across pos=32 and pos=256 (0-ULP exact vs raw, 0 leaks)\n");
+        FAF_CHECK(s_ver.kv_pool_free_pages() == init_free, name, " reset leaked pages");
+        std::printf("[PASS] %s verify_rollback across pos=32 and pos=256 (0-ULP exact vs raw, 0 leaks)\n", name);
 
         // 5c. Full & delta export_snapshot / import_state at from=256 and from=100 (from % 32 != 0)
-        Mistral5Backend be_ref(model, cap, 512, true, 1, pool_cap, KvFormat::Q8);
-        Mistral5Backend be_full(model, cap, 512, true, 1, pool_cap, KvFormat::Q8);
-        Mistral5Backend be_d256(model, cap, 512, true, 1, pool_cap, KvFormat::Q8);
-        Mistral5Backend be_d100(model, cap, 512, true, 1, pool_cap, KvFormat::Q8);
+        Mistral5Backend be_ref(model, cap, 512, true, 1, pool_cap, kv);
+        Mistral5Backend be_full(model, cap, 512, true, 1, pool_cap, kv);
+        Mistral5Backend be_d256(model, cap, 512, true, 1, pool_cap, kv);
+        Mistral5Backend be_d100(model, cap, 512, true, 1, pool_cap, kv);
 
         std::vector<int32_t> p512(512);
         for (int i = 0; i < 512; ++i) p512[i] = 300 + (i * 29) % 8000;
@@ -811,23 +862,23 @@ void test_with_weights(const std::string &weights_path) {
         const auto m_full = be_full.forward_mtp(888, 0);
         const auto m_d256 = be_d256.forward_mtp(888, 0);
         const auto m_d100 = be_d100.forward_mtp(888, 0);
-        FAF_CHECK(max_abs_diff(m_ref, m_full) == 0.0f, "kv_q8 full snapshot MTP mismatch");
-        FAF_CHECK(max_abs_diff(m_ref, m_d256) == 0.0f, "kv_q8 delta(256) snapshot MTP mismatch");
-        FAF_CHECK(max_abs_diff(m_ref, m_d100) == 0.0f, "kv_q8 delta(100) snapshot MTP mismatch");
+        FAF_CHECK(max_abs_diff(m_ref, m_full) == 0.0f, name, " full snapshot MTP mismatch");
+        FAF_CHECK(max_abs_diff(m_ref, m_d256) == 0.0f, name, " delta(256) snapshot MTP mismatch");
+        FAF_CHECK(max_abs_diff(m_ref, m_d100) == 0.0f, name, " delta(100) snapshot MTP mismatch");
 
         const auto f_ref = be_ref.forward_rows({888}, 1, false, 0).full;
         const auto f_full = be_full.forward_rows({888}, 1, false, 0).full;
         const auto f_d256 = be_d256.forward_rows({888}, 1, false, 0).full;
         const auto f_d100 = be_d100.forward_rows({888}, 1, false, 0).full;
-        FAF_CHECK(max_abs_diff(f_ref, f_full) == 0.0f, "kv_q8 full snapshot forward mismatch");
-        FAF_CHECK(max_abs_diff(f_ref, f_d256) == 0.0f, "kv_q8 delta(256) snapshot forward mismatch");
-        FAF_CHECK(max_abs_diff(f_ref, f_d100) == 0.0f, "kv_q8 delta(100) snapshot forward mismatch");
-        std::printf("[PASS] kv_q8 export_import_full_and_delta (from=256 and from=100, 0-ULP exact)\n");
+        FAF_CHECK(max_abs_diff(f_ref, f_full) == 0.0f, name, " full snapshot forward mismatch");
+        FAF_CHECK(max_abs_diff(f_ref, f_d256) == 0.0f, name, " delta(256) snapshot forward mismatch");
+        FAF_CHECK(max_abs_diff(f_ref, f_d100) == 0.0f, name, " delta(100) snapshot forward mismatch");
+        std::printf("[PASS] %s export_import_full_and_delta (from=256 and from=100, 0-ULP exact)\n", name);
     }
 
     // 6. A restore ends the snapshots past it, also once the sequence has grown past them again with other tokens
-    for (const bool kv_q8 : {false, true}) {
-        Mistral5Backend be(model, cap, 512, true, 2, pool_cap, kv_q8 ? KvFormat::Q8 : KvFormat::Act);
+    for (const KvFormat kv : {KvFormat::Act, KvFormat::Q8, KvFormat::Rot6}) {
+        Mistral5Backend be(model, cap, 512, true, 2, pool_cap, kv);
         const auto run = [&](int seq, int64_t n, int32_t id) {
             return be.forward_rows(seq, std::vector<int32_t>(static_cast<size_t>(n), id), 1, false, 0).full;
         };
@@ -841,12 +892,12 @@ void test_with_weights(const std::string &weights_path) {
         be.restore_snapshot(0, LmBackend::kSystemSlot);
         run(1, 100, 10);
         FAF_CHECK(max_abs_diff(run(0, 50, 40), run(1, 50, 40)) == 0.0f, "the earlier snapshot has another state");
-        std::printf("[PASS] restore_ends_later_snapshots kv_q8=%d\n", kv_q8);
+        std::printf("[PASS] restore_ends_later_snapshots kv=%s\n", kv_format_name(kv));
     }
 }
 
 void eval_kv8_kld(const std::string &weights_path, const std::string &tok_path, const std::string &text_path,
-                  int64_t max_tokens) {
+                  int64_t max_tokens, KvFormat kv) {
     std::ifstream ifs(text_path);
     FAF_CHECK(ifs.good(), "failed to open text_path: ", text_path);
     std::ostringstream oss;
@@ -865,7 +916,7 @@ void eval_kv8_kld(const std::string &weights_path, const std::string &tok_path, 
     const int64_t cap = N + chunk;
 
     Mistral5Session s_bf16(model, cap, chunk, 1, false, cap, KvFormat::Act);
-    Mistral5Session s_q8(model, cap, chunk, 1, false, cap, KvFormat::Q8);
+    Mistral5Session s_q8(model, cap, chunk, 1, false, cap, kv);
 
     double nll_bf16 = 0.0, nll_q8 = 0.0;
     double kld_all = 0.0, kld_dense = 0.0, kld_sparse = 0.0;
@@ -939,9 +990,10 @@ void eval_kv8_kld(const std::string &weights_path, const std::string &tok_path, 
 
     const double ppl_b = std::exp(nll_bf16 / cnt_all);
     const double ppl_q = std::exp(nll_q8 / cnt_all);
-    std::printf("=== EXACT FULL-VOCAB KV-CACHE Q8 vs BF16 EVAL (%lld tokens) ===\n", (long long)cnt_all);
+    std::printf("=== EXACT FULL-VOCAB KV-CACHE %s vs bf16 EVAL (%lld tokens) ===\n", kv_format_name(kv),
+                (long long)cnt_all);
     std::printf("BF16 PPL     : %.6f\n", ppl_b);
-    std::printf("Q8   PPL     : %.6f (delta=%.6f)\n", ppl_q, ppl_q - ppl_b);
+    std::printf("%-4s PPL     : %.6f (delta=%.6f)\n", kv_format_name(kv), ppl_q, ppl_q - ppl_b);
     std::printf("Mean KLD     : %.6f (dense <2048: %.6f [%lld] | sparse >=2048: %.6f [%lld])\n",
                 kld_all / cnt_all, cnt_dense ? kld_dense / cnt_dense : 0.0, (long long)cnt_dense,
                 cnt_sparse ? kld_sparse / cnt_sparse : 0.0, (long long)cnt_sparse);
@@ -958,25 +1010,33 @@ int main(int argc, char **argv) {
         test_verify_tail();
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--tiny") {  // the sessions on a small random model alone
+        test_prefill_rows();
+        test_prompt_cache_file();
+        return 0;
+    }
     std::string weights_path, tok_path, kld_text_path;
+    KvFormat kld_kv = KvFormat::Q8;  // --kv: the format --eval-kv8-kld compares with bf16
     int64_t max_tokens = 10240;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--weights" && i + 1 < argc) weights_path = argv[++i];
         else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
         else if (a == "--eval-kv8-kld" && i + 1 < argc) kld_text_path = argv[++i];
+        else if (a == "--kv" && i + 1 < argc) kld_kv = parse_kv_format(argv[++i]);
         else if (a == "--tokens" && i + 1 < argc) max_tokens = std::stoll(argv[++i]);
     }
     if (!kld_text_path.empty()) {
         FAF_CHECK(!weights_path.empty() && !tok_path.empty(),
                     "--eval-kv8-kld requires --weights and --tokenizer");
-        eval_kv8_kld(weights_path, tok_path, kld_text_path, max_tokens);
+        eval_kv8_kld(weights_path, tok_path, kld_text_path, max_tokens, kld_kv);
         return 0;
     }
     test_verify_tail();
     test_shuffled_paged_kernels();
     test_pool_cow_and_delta();
     test_prefill_rows();
+    test_prompt_cache_file();
     if (!weights_path.empty()) {
         test_with_weights(weights_path);
     } else {
