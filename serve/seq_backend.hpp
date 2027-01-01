@@ -113,6 +113,7 @@ public:
     static constexpr double kDraftWaitMaxSeconds = 0.0010;
     static constexpr double kResolveWaitMaxSeconds = 0.0005;
     static constexpr int64_t kDefaultPrefillYieldBatches = 2;
+    static constexpr int64_t kShortPrefillFastRows = 1024;  // short turns (< 1024 rows done) yield at most 1 batch
     static constexpr int kPrefillMaxPasses = 4;  // how often in a row other prefills may run past a waiting one
     void set_prefill_yield_batches(int64_t n);
     void set_ablit_enabled(int seq, bool enabled);
@@ -167,6 +168,7 @@ private:
     bool can_run_locked(int seq, Kind kind, double now) const;
     bool has_pending_verifies_locked() const;
     bool prefill_due_locked(double now) const;
+    int64_t yield_for_locked(int seq) const;
     bool others_decoding_locked(int seq) const;
     int64_t shared_prefill_rows_locked(int seq, int64_t rows, int64_t shared_chunk) const;
     // Seq's prefill stands between two blocks, on its own thread: gives the GPU to the other slots and returns when the

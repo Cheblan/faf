@@ -1208,6 +1208,54 @@ void test_pause_stress() {
     std::printf("  [PASS] test_pause_stress\n");
 }
 
+// Short turns (< kShortPrefillFastRows attained) yield only 1 verify batch between slices at cs=256/y=4,
+// while longer prefills (>= kShortPrefillFastRows) still yield the full prefill_yield_batches_.
+void test_short_prefill_fastlane() {
+    PausedSlots t;
+    t.arb.set_prefill_yield_batches(4);
+    t.arb.set_decoding(7, true);
+    // Prime last_prefill_batch_ with a completed heavy chunk on slot 0 (2048 >= kShortPrefillFastRows).
+    t.s[0]->begin_request();
+    t.arb.set_decoding(7, false);
+    FAF_CHECK(t.chunk(0, 2048), "prime chunk failed");
+    t.arb.set_decoding(7, true);
+    t.log.clear();
+
+    // Short slot 2 (3 x 256 = 768 < 1024) finishes with only 1 verify batch before each slice.
+    t.s[2]->begin_request();
+    std::atomic<int> done{0};
+    std::thread short_t([&] {
+        for (int i = 0; i < 3; ++i) {
+            FAF_CHECK(t.chunk(2, 256), "short chunk failed");
+            done.fetch_add(1);
+        }
+    });
+    for (int step = 1; step <= 3; ++step) {
+        wait_for("short waiter", [&] { return t.arb.prefill_waiting_count() == 1; });
+        FAF_CHECK(done.load() == step - 1, "short ran with 0 verify batches");
+        t.verify();
+        wait_for("short chunk done", [&] { return done.load() == step; });
+    }
+    within("short fastlane join", 5s, [&] { short_t.join(); });
+
+    // Heavy slot 0 (already 2048 rows >= kShortPrefillFastRows) still waits the full 4 verify batches.
+    std::atomic<bool> heavy_done{false};
+    std::thread heavy_t([&] {
+        FAF_CHECK(t.chunk(0, 512), "heavy chunk failed");
+        heavy_done.store(true);
+    });
+    wait_for("heavy waiter", [&] { return t.arb.prefill_waiting_count() == 1; });
+    for (int v = 0; v < 3; ++v) {
+        t.verify();
+        std::this_thread::sleep_for(5ms);
+        FAF_CHECK(!heavy_done.load(), "heavy prefill bypassed yield=4 after ", v + 1, " batches");
+    }
+    t.verify();
+    within("heavy join", 5s, [&] { heavy_t.join(); });
+    FAF_CHECK(heavy_done.load(), "heavy did not finish after 4th verify");
+    std::printf("  [PASS] test_short_prefill_fastlane\n");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1242,6 +1290,7 @@ int main(int argc, char **argv) {
         {"pause_lets_short_prompts_in", test_pause_lets_short_prompts_in},
         {"pause_survives_errors", test_pause_survives_errors},
         {"pause_stress", test_pause_stress},
+        {"short_prefill_fastlane", test_short_prefill_fastlane},
     };
     for (const auto &[name, test] : tests) {
         if (argc > 1 && name != argv[1]) continue;

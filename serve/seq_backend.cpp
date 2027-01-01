@@ -105,13 +105,24 @@ bool GpuArbiter::fits_pause_locked(int seq) const {
     return paused_seq_ < 0 || seq == paused_seq_ || waiting_rows_[(size_t)seq] <= pause_.nested_rows;
 }
 
+// Short prefills (< kShortPrefillFastRows attained and waiting chunk < kShortPrefillFastRows) yield only 1 verify
+// batch between chunks instead of prefill_yield_batches_, so a ~550-1000-tok turn split across cs=256/512 doesn't
+// repeatedly stall behind decode, while 2048-row paused heavy chunks still yield the full quantum from chunk 0.
+int64_t GpuArbiter::yield_for_locked(int seq) const {
+    if (prefill_yield_batches_ > 1 && prefill_rows_[(size_t)seq] < kShortPrefillFastRows &&
+        waiting_rows_[(size_t)seq] < kShortPrefillFastRows)
+        return 1;
+    return prefill_yield_batches_;
+}
+
 // Do not let a stream of new drafts and verifies reclaim every GPU turn once the decode quantum is met.
 // A hold or a decoding slot's own forward must never block the verifies that let a prefill make progress.
 bool GpuArbiter::prefill_due_locked(double now) const {
-    if (prefill_waiting_.empty() || decoding_.empty() ||
-        stats_.verify_batches - last_prefill_batch_ < prefill_yield_batches_) return false;
+    if (prefill_waiting_.empty() || decoding_.empty()) return false;
     for (int seq : prefill_waiting_)
-        if (!decoding_.count(seq) && fits_pause_locked(seq) && prefill_turn_locked(seq, now)) return true;
+        if (!decoding_.count(seq) && fits_pause_locked(seq) &&
+            stats_.verify_batches - last_prefill_batch_ >= yield_for_locked(seq) && prefill_turn_locked(seq, now))
+            return true;
     return false;
 }
 
@@ -130,7 +141,7 @@ bool GpuArbiter::can_run_locked(int seq, Kind kind, double now) const {
     // it must yield until active decode slots complete their quantum of verify batches. Concurrent prefill slots then
     // take their turns (prefill_turn_locked), with or without decoding slots.
     if (kind == Kind::Prefill && !decoding_.count(seq)) {
-        if (others_decoding_locked(seq) && stats_.verify_batches - last_prefill_batch_ < prefill_yield_batches_) {
+        if (others_decoding_locked(seq) && stats_.verify_batches - last_prefill_batch_ < yield_for_locked(seq)) {
             return false;  // yield GPU until active decode slots run their verify batch quantum
         }
         return prefill_turn_locked(seq, now);
