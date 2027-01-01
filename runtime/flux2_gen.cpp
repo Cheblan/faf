@@ -49,7 +49,7 @@ void init_noise_bf16(std::vector<uint16_t> &x, uint64_t seed) {
 
 // Parity debugging: FAF_FLUX2_DBG=<dir> dumps intermediate device tensors (BF16 raw bits, one
 // file per tensor) for stage-by-stage comparison against the diffusers golden (the golden side's
-// hooks live in tools/gold_flux2_gen.py --dump-int; tools/cmp_flux2_dbg.py compares the two).
+// hooks live in tools/gold_flux2_gen.py --dump-int; diff the two dump dirs stage by stage).
 // The dumps are blocking hipMemcpys on the caller's stream, so they see the forward's state.
 void flux2_dbg_dump(const std::string &dir, const std::string &name, const void *dev, size_t bytes,
                     hipStream_t stream) {

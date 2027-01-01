@@ -103,7 +103,7 @@ def load_bn_stats(model_dir):
 
 def register_int_hooks(model, store):
     """Capture the engine-comparable intermediates (same names/shapes as the engine's
-    FAF_FLUX2_DBG dumps in runtime/flux2_gen.cpp) for tools/cmp_flux2_dbg.py."""
+    FAF_FLUX2_DBG dumps in runtime/flux2_gen.cpp)."""
 
     def mk(name, transform=None):
         def hook(mod, inp, out):
