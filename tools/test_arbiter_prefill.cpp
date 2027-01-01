@@ -1106,14 +1106,14 @@ void test_pause_lets_short_prompts_in() {
         t.s[2]->save_snapshot(0);
     });
     wait_for("the short prompt", [&] { return t.arb.prefill_waiting_count() == 3; });
-    t.quantum();
+    t.verify();  // short prompt enters via fast-lane after 1 verify batch
     within("a short prompt inside a pause", 5s, [&] { shorter.join(); });
     FAF_CHECK(t.piece == 0, "the paused prefill went on before the short prompt");
     t.finish();
     t.quantum();
     t.arb.set_decoding(7, false);
     longer.join();
-    const std::string want = "v v 0:2048/0 v v 2:512/0 v v 0:2048/1 v v 0:2048/2 v v 0:2048/3 v v 1:2048/0 ";
+    const std::string want = "v v 0:2048/0 v 2:512/0 v v 0:2048/1 v v 0:2048/2 v v 0:2048/3 v v 1:2048/0 ";
     FAF_CHECK(t.ran().rfind(want, 0) == 0, "ran ", t.ran(), ", expected ", want);
     std::printf("  [PASS] test_pause_lets_short_prompts_in\n");
 }
@@ -1208,6 +1208,86 @@ void test_pause_stress() {
     std::printf("  [PASS] test_pause_stress\n");
 }
 
+// Short turns (< kShortPrefillFastRows attained) yield only 1 verify batch between slices at cs=256/y=4,
+// while longer prefills (>= kShortPrefillFastRows) still yield the full prefill_yield_batches_.
+void test_short_prefill_fastlane() {
+    PausedSlots t;
+    t.arb.set_prefill_yield_batches(4);
+    t.arb.set_decoding(7, true);
+    // Prime last_prefill_batch_ with a completed heavy chunk on slot 0 (2048 >= kShortPrefillFastRows).
+    t.s[0]->begin_request();
+    t.arb.set_decoding(7, false);
+    FAF_CHECK(t.chunk(0, 2048), "prime chunk failed");
+    t.arb.set_decoding(7, true);
+    t.log.clear();
+
+    // Short slot 2 (3 x 256 = 768 < 1024) finishes with only 1 verify batch before each slice.
+    t.s[2]->begin_request();
+    std::atomic<int> done{0};
+    std::thread short_t([&] {
+        for (int i = 0; i < 3; ++i) {
+            FAF_CHECK(t.chunk(2, 256), "short chunk failed");
+            done.fetch_add(1);
+        }
+    });
+    for (int step = 1; step <= 3; ++step) {
+        wait_for("short waiter", [&] { return t.arb.prefill_waiting_count() == 1; });
+        FAF_CHECK(done.load() == step - 1, "short ran with 0 verify batches");
+        t.verify();
+        wait_for("short chunk done", [&] { return done.load() == step; });
+    }
+    within("short fastlane join", 5s, [&] { short_t.join(); });
+
+    // Heavy slot 0 (already 2048 rows >= kShortPrefillFastRows) still waits the full 4 verify batches.
+    std::atomic<bool> heavy_done{false};
+    std::thread heavy_t([&] {
+        FAF_CHECK(t.chunk(0, 512), "heavy chunk failed");
+        heavy_done.store(true);
+    });
+    wait_for("heavy waiter", [&] { return t.arb.prefill_waiting_count() == 1; });
+    for (int v = 0; v < 3; ++v) {
+        t.verify();
+        std::this_thread::sleep_for(5ms);
+        FAF_CHECK(!heavy_done.load(), "heavy prefill bypassed yield=4 after ", v + 1, " batches");
+    }
+    t.verify();
+    within("heavy join", 5s, [&] { heavy_t.join(); });
+    FAF_CHECK(heavy_done.load(), "heavy did not finish after 4th verify");
+
+    // Fresh 1024- and 1500-row prefills outside a pause with shared_chunk=256 must NOT trigger fast-lane
+    // (raw_waiting_rows_ is 1024 / 1500 >= 1024, even though fits_pause clamp on waiting_rows_ is 256).
+    for (const int64_t big_rows : {1024LL, 1500LL}) {
+        // Re-prime last_prefill_batch_ so an extra verify from the previous loop's pump cannot leak in.
+        t.s[0]->begin_request();
+        t.arb.set_decoding(7, false);
+        FAF_CHECK(t.chunk(0, 2048), "re-prime chunk failed");
+        t.arb.set_decoding(7, true);
+        t.piece = -1;
+        t.s[0]->begin_request();
+        std::atomic<bool> big_done{false};
+        std::thread big_t([&] {
+            LogitRows out;
+            FAF_CHECK(t.s[0]->try_prefill(std::vector<int32_t>((size_t)big_rows, 1), 0, false, 0, nullptr, 256, out),
+                      big_rows, "-row chunk was declined");
+            big_done.store(true);
+        });
+        wait_for("big waiter outside pause", [&] { return t.arb.prefill_waiting_count() == 1; });
+        for (int v = 0; v < 3; ++v) {
+            t.verify();
+            std::this_thread::sleep_for(5ms);
+            FAF_CHECK(!big_done.load() && t.piece == -1, big_rows, "-row chunk bypassed yield=4 after ", v + 1, " batches");
+        }
+        t.verify();
+        t.paused_after(0);
+        while (!big_done.load()) {
+            t.verify();
+            std::this_thread::sleep_for(1ms);
+        }
+        within("big join outside pause", 5s, [&] { big_t.join(); });
+    }
+    std::printf("  [PASS] test_short_prefill_fastlane\n");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1242,6 +1322,7 @@ int main(int argc, char **argv) {
         {"pause_lets_short_prompts_in", test_pause_lets_short_prompts_in},
         {"pause_survives_errors", test_pause_survives_errors},
         {"pause_stress", test_pause_stress},
+        {"short_prefill_fastlane", test_short_prefill_fastlane},
     };
     for (const auto &[name, test] : tests) {
         if (argc > 1 && name != argv[1]) continue;
