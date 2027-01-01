@@ -8,7 +8,6 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
-#include <type_traits>
 
 namespace faf::kernels {
 
@@ -45,13 +44,11 @@ __global__ void __launch_bounds__(WarpsPerBlk * 32)
     const int valid_j = (rank - j0) < JTile ? (rank - j0) : JTile;
 
     const int64_t in_u32 = in_dim >> 1;
-    // Typed as global memory: the compiler loses the address space of pointers kept in an array and emits flat_load.
-    // One pointer (JTile = 1) keeps it, and the plain type compiles shorter there.
-    using AU = std::conditional_t<(JTile > 1), const __attribute__((address_space(1))) uint32_t *, const uint32_t *>;
-    AU au[JTile];
+    const uint32_t *au[JTile];
     if (valid_j == JTile) {
 #pragma unroll
-        for (int jj = 0; jj < JTile; ++jj) au[jj] = (AU)(a_bf16 + (int64_t)(j0 + jj) * in_dim);
+        for (int jj = 0; jj < JTile; ++jj)
+            au[jj] = reinterpret_cast<const uint32_t *>(a_bf16 + (int64_t)(j0 + jj) * in_dim);
     }
 
     const int64_t y_step = (int64_t)gridDim.y * RowTile;

@@ -196,9 +196,7 @@ __device__ inline const P *uniform_ptr_wave(const P *p) {
     const uintptr_t u = reinterpret_cast<uintptr_t>(p);
     const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
     const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
-    // Through address space 1: for a pointer made of an integer the compiler can't tell global memory from LDS and
-    // emits flat_load, which holds up the LDS reads of qs.
-    return (const P *)reinterpret_cast<const __attribute__((address_space(1))) P *>((static_cast<uintptr_t>(hi) << 32) | lo);
+    return reinterpret_cast<const P *>((static_cast<uintptr_t>(hi) << 32) | lo);
 }
 
 constexpr int kScQ = 8;
