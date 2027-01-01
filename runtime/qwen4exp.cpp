@@ -822,8 +822,9 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
     emb_err_ = DeviceBuffer<kernels::EmbeddingError>(1, "embedding error");
     if (n_slots > 1) {
         const int64_t rows = std::min(M, kPauseRows);
+        const size_t id_rows = mtp ? std::max((size_t)rows, 2 * (size_t)n_slots) : (size_t)rows;
         pause_x_ = DeviceBuffer<uint8_t>((size_t)(rows * n4) * e, "pause streams");
-        pause_ids_ = DeviceBuffer<int32_t>((size_t)rows, "pause token ids");
+        pause_ids_ = DeviceBuffer<int32_t>(id_rows, "pause token ids");
         pause_inv_ = DeviceBuffer<float>((size_t)(rows * D.H), "pause inverse RMS");
     }
     FAF_HIP_CHECK(hipMemset(expert_err_.get(), 0, err_bytes), "zero expert error");
@@ -1389,6 +1390,7 @@ void Qwen4ExpSession::reset() {
         throw;
     }
     broken_ = false;
+    pause_next_ = {};
     mk_block_ = kernels::MropePos{}, mk_jobs_ = kernels::MropePos{};
     {
         std::lock_guard<std::mutex> lock(ple_lookahead_mu_);
@@ -2218,6 +2220,7 @@ std::vector<float> Qwen4ExpSession::forward(const std::vector<int32_t> &ids, int
 // rows, no mRoPE state (checked below); the verify mechanism is per state (forward_batch_verify).
 std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, const ImageInput *image,
                                                   const Qwen4ExpProbe &probe) {
+    const auto [pauses, pause_hook] = std::exchange(pause_next_, {});
     FAF_CHECK(!broken_, "Qwen4ExpSession::forward: an earlier call failed midway; reset() the session first");
     FAF_CHECK(!batch.empty() && batch.size() <= (size_t)n_slots(), "Qwen4ExpSession::forward: ", batch.size(),
                 " runs, expected 1..", n_slots());
@@ -2283,7 +2286,6 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
     runs.reserve(batch.size());
     std::vector<int32_t> all_ids;  // the runs' ids concatenated in batch order
     int64_t nL_total = 0;
-    const auto [pauses, pause_hook] = std::exchange(pause_next_, {});
     const int64_t row_limit = paused_ ? std::min(max_tokens_, kPauseRows) : max_tokens_;
     for (auto &br : batch) {
         Qwen4ExpSeqState &sq = *seqs_[(size_t)br.seq];
@@ -2614,7 +2616,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
 
     const bool can_pause = pauses > 0 && T > 32 && !paused_ && n_slots() > 1 && runs.size() == 1 &&
                            !runs[0].sq->gdn_to_spare && image == nullptr && mk_jobs_.pos3 == nullptr &&
-                           mk_block_.pos3 == nullptr && !probe && !prof.enabled && act == Act::BF16;
+                           mk_block_.pos3 == nullptr && !probe && !prof.enabled && !vprof.active && act == Act::BF16;
     for (int64_t i = 0; i < D.layers; ++i) {
         const Qwen4ExpModel::Layer &l = m_.layer(i);
         const std::string L = "L" + std::to_string(i) + ".";
