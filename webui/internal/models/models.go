@@ -72,6 +72,7 @@ type Bundle struct {
 	Name     string `json:"name"`
 	Repo     string `json:"repo"`
 	Revision string `json:"revision,omitempty"`
+	TrackRef string `json:"track_ref,omitempty"` // original branch/tag ref (before SHA resolution)
 	Dir      string `json:"dir"`
 	Files    []File `json:"files"`
 	Size     int64  `json:"size"`
@@ -120,6 +121,7 @@ type PullOptions struct {
 	RootDir    string // bundle root (model placed in RootDir/<bundle.Dir>)
 	ExactDir   string // if set, place files directly here instead of RootDir/<bundle.Dir>
 	Weights    string
+	Replace    bool // atomically replace existing files after verification
 	Retry      bool
 	Streams    int
 	Stall      time.Duration
@@ -440,6 +442,12 @@ func ResolveRepoRef(ctx context.Context, client *http.Client, base, repo, ref st
 		return HFRepoInfo{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			return HFRepoInfo{}, fmt.Errorf("%w (retry after %ss) for %s", ErrRateLimited, ra, repo)
+		}
+		return HFRepoInfo{}, fmt.Errorf("%w for %s", ErrRateLimited, repo)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return HFRepoInfo{}, fmt.Errorf("Hugging Face API returned HTTP %d for %s", resp.StatusCode, repo)
 	}
@@ -682,7 +690,7 @@ func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights s
 		if err != nil {
 			return nil, err
 		}
-		b := &Bundle{ID: entry.ID, Name: entry.Name, Repo: entry.Repo, Dir: entry.Dir}
+		b := &Bundle{ID: entry.ID, Name: entry.Name, Repo: entry.Repo, TrackRef: DefaultTrackRef(gitRef), Dir: entry.Dir}
 		if err := ApplyRepoFiles(b, info, wanted); err != nil {
 			return nil, err
 		}
@@ -708,7 +716,7 @@ func ResolveBundle(ctx context.Context, client *http.Client, api, ref, weights s
 	if dir == "" {
 		return nil, invalidRef(fmt.Sprintf("reserved or invalid directory name for %q", ref))
 	}
-	b := &Bundle{ID: ref, Name: ref, Repo: ref, Dir: dir, Custom: true}
+	b := &Bundle{ID: ref, Name: ref, Repo: ref, TrackRef: DefaultTrackRef(gitRef), Dir: dir, Custom: true}
 	if err := ApplyRepoFiles(b, info, wanted); err != nil {
 		return nil, err
 	}
@@ -882,9 +890,11 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 
 	for i := range b.Files {
 		f := &b.Files[i]
+		curPhase := "downloading"
 		downloadURL := base + "/" + b.Repo + "/resolve/" + url.PathEscape(rev) + "/" + url.PathEscape(path.Clean(f.Name))
 		_, err := FetchFile(ctx, dir, downloadURL, rev, f, FetchConfig{
 			Client:  opts.Client,
+			Replace: opts.Replace,
 			Retry:   opts.Retry,
 			Streams: opts.Streams,
 			Stall:   opts.Stall,
@@ -893,13 +903,14 @@ func Pull(ctx context.Context, b *Bundle, opts PullOptions) error {
 			OnRetry: opts.OnRetry,
 			OnPhase: func(phase string) {
 				progressMu.Lock()
+				curPhase = phase
 				emit(phase, f.Name, doneBytes)
 				progressMu.Unlock()
 			},
 			OnBytes: func(delta int64) {
 				progressMu.Lock()
 				doneBytes += delta
-				emit("downloading", f.Name, doneBytes)
+				emit(curPhase, f.Name, doneBytes)
 				progressMu.Unlock()
 			},
 		})

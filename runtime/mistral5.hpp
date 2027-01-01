@@ -150,6 +150,7 @@ public:
         Q4Device P_q4;
         DeviceBuffer<int32_t> row_map;
         int64_t R = 0, V = 0;
+        int64_t V_narrow = 0;  // the first rows, those a step scores unless its run is wide; V: all of them
         int32_t M_cand = 0, cap = 0;
         runtime::Head2SGuard guard{};
         size_t bytes = 0;
@@ -165,8 +166,9 @@ public:
     const MtpHead &mtp() const { return mtp_; }
 
     void make_draft_head(const std::vector<int32_t> &selected_rows);
+    // narrow: how many of selected_rows a step scores unless its MtpDraftRun is wide (0: all).
     void make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, const std::vector<int32_t> &selected_rows,
-                            int32_t M_cand, int32_t cap, int threads);
+                            int32_t M_cand, int32_t cap, int threads, int64_t narrow = 0);
     void make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg = {}, int threads = 16);
 
     const QWeightView &draft_head() const { return draft_head_.bits ? draft_head_ : lm_head_; }
@@ -258,6 +260,14 @@ public:
 
     static constexpr int64_t kMaxVerifyRows = 32;
 
+    // The next forward pauses `pauses` times, spread evenly over its blocks, and calls hook each time (serve/engine.hpp,
+    // LmBackend::pause_next_prefill). Until hook returns, the other sequences may use the session for anything but a
+    // forward of more than kPauseRows rows. Only a text prefill pauses, and only in a session of several sequences.
+    static constexpr int64_t kPauseChunk = 2048, kPauseRows = 1024;
+    void pause_next_prefill(int64_t pauses, std::function<void()> hook) { pause_next_ = {pauses, std::move(hook)}; }
+    // For tests: overwrites every buffer that a forward may use as scratch.
+    void poison_scratch();
+
     struct Candidates {
         int64_t rows = 0;
         std::vector<kernels::LogitCand> cand;
@@ -346,6 +356,7 @@ public:
         int64_t step;
         float inv_T;
         int64_t n_valid;
+        bool wide = false;  // score every row of the two-stage draft head, not only its first V_narrow
     };
 
     // Runs occupy contiguous rows in request order. Resolve each sequence before reusing it
@@ -417,6 +428,8 @@ private:
                        int64_t T, bool x_rot_ready = false, bool save_verify = false);
     void run_dsa_attention(const Mistral5Model::Block &b, int dsa_layer_idx, const Segment &run, int64_t query0,
                            bool save_verify);
+    void pause_prefill(const std::function<void()> &hook);
+    void sync_and_check(const char *what);
     void resolve_verify(SeqState &st, int64_t rows);
     void catch_up_mtp(std::span<const KeepRun> runs);
     void run_mtp_batch(std::span<const MtpDraftRun> runs);
@@ -478,6 +491,12 @@ private:
     DeviceBuffer<float> logits_buf_;
     DeviceBuffer<int32_t> ids_dev_;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
+    // Take the place of streams_ and ids_dev_ while a prefill is paused. Everything else that a prefill needs after a
+    // block is per sequence or is written again before it is read.
+    DeviceBuffer<uint8_t> pause_streams_;
+    DeviceBuffer<int32_t> pause_ids_;
+    std::pair<int64_t, std::function<void()>> pause_next_;
+    bool paused_ = false;
 
     // GPU candidate & MTP pick reduction buffers
     bool want_cands_ = false;

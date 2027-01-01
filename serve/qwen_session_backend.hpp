@@ -5,6 +5,7 @@
 #include "runtime/qwen4exp.hpp"
 #include "serve/engine.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,13 @@ public:
     uint64_t state_bytes_at(int64_t n) const { return session_->state_bytes(n); }  // a whole saved state at n tokens
     void set_draft_vocab_filter(std::string filter) { draft_vocab_filter_ = std::move(filter); }
     void reset() override { session_->reset(); }
+    PrefillPause prefill_pause() const override {
+        if (n_seqs() < 2) return {};
+        return {std::min(max_chunk(), Session::kPauseChunk), std::min(max_chunk(), Session::kPauseRows)};
+    }
+    void pause_next_prefill(int64_t pauses, std::function<void()> hook) override {
+        session_->pause_next_prefill(pauses, std::move(hook));
+    }
     std::vector<float> forward(const std::vector<int32_t> &ids, bool want_logits) override {
         return session_->forward(ids, want_logits ? 1 : 0);
     }
@@ -47,7 +55,7 @@ public:
     float mtp_draft_step_ms() const override {
         if (!session_->has_mtp()) return 1.64f;
         if (model_.has_draft_head_2s()) {
-            return 0.250f + 0.160f * (float(model_.draft_head_2s().V) / 248320.0f);
+            return 0.250f + 0.160f * (float(model_.draft_head_2s().V_narrow) / 248320.0f);
         }
         const auto &draft = model_.draft_head();
         if (draft.bits == 4 && draft.N() > 0) {
@@ -118,7 +126,7 @@ public:
         std::vector<typename Session::MtpDraftRun> sruns;
         sruns.reserve(runs.size());
         for (const auto &r : runs) {
-            sruns.push_back({r.seq, r.token_id, r.step, r.inv_T});
+            sruns.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid, r.wide});
         }
         const std::vector<typename Session::MtpTop2> pres = session_->forward_mtp_top2_batch(sruns);
         std::vector<Top2> out;
@@ -149,7 +157,7 @@ public:
         std::vector<typename Session::MtpDraftRun> sruns;
         sruns.reserve(runs.size());
         for (const auto &r : runs) {
-            sruns.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid});
+            sruns.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid, r.wide});
         }
         const std::vector<typename Session::MtpCands> pres = session_->forward_mtp_cands_batch(sruns);
         std::vector<MtpDraftCands> out;
@@ -163,7 +171,7 @@ public:
         session_->prefetch_ple(seq, ids, first);
     }
     std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) override;
-    int64_t max_verify_rows() const override { return Session::kMaxLogits; }
+    int64_t max_verify_rows() const override { return std::min(max_chunk(), Session::kMaxLogits); }
     bool batchable(int seq) const override { return session_->batchable(seq); }
     int64_t rope_delta(int seq) const { return session_->rope_delta(seq); }
     Session &session() { return *session_; }
@@ -252,6 +260,7 @@ private:
     // The session's settings, kept so renew() builds the same one again.
     const int64_t capacity_, chunk_;
     const bool mtp_;
+    const uint64_t layout_hash_;  // Fixed at load time. HTTP responses also request the fingerprint.
     const int64_t mtp_vocab_;
     const PrecisionOptions precision_;
     const KvFormat kv_;

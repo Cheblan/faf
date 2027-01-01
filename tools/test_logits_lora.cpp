@@ -17,6 +17,8 @@
 #include "runtime/lm_head_lora.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q8_device.hpp"
+#include "runtime/qwen4exp.hpp"
+#include "serve/lm_head_lora.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -72,7 +74,7 @@ void test_rows(hipStream_t stream) {
         float scale;
     };
     const Case cases[] = {{29, 1, 5000, 5000, 1.0f}, {29, 24, 5000, 5000, 0.8f}, {256, 40, 1000, 1024, 1.0f},
-                          {1, 3, 257, 300, -2.5f},   {7, 5, 1, 64, 1.0f}};
+                          {1, 3, 257, 300, -2.5f},   {7, 5, 1, 64, 1.0f},      {37, 17, 5000, 5000, 0.8f}};
     std::mt19937_64 rng(2024);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     for (const Case &c : cases) {
@@ -100,6 +102,45 @@ void test_rows(hipStream_t stream) {
         FAF_CHECK(moved > c.rows * c.n / 4, "only ", moved, " of ", c.rows * c.n, " logits moved - the case checks nothing");
     }
     std::printf("  [PASS] test_rows (bit-identical to the host reference; launch split, n < ld)\n");
+}
+
+// Force a late fallback as well as the exact group limit. +0 and -0 are distinct dictionary entries.
+void test_groups(hipStream_t stream) {
+    constexpr int n = 128 * kernels::kLogitsLoraMaxGroups, rank = 16, d = 128, rows = 3, ld = n + 7;
+    faf::LoraModule m;
+    m.rank = rank, m.in_dim = d, m.out_dim = n;
+    m.a_bf16.assign(rank * d, faf::f32_to_bf16_bits(0.013f));
+    m.b_bf16.assign(n * rank, faf::f32_to_bf16_bits(-0.11f));
+    for (int i = 0; i < n; ++i) {
+        const int g = i % kernels::kLogitsLoraMaxGroups;
+        m.b_bf16[i * rank] = (uint16_t)(g == 0 ? 0 : g == 1 ? 0x8000 : 0x3a00 + g);
+    }
+    std::vector<uint16_t> h(rows * d);
+    for (int i = 0; i < rows * d; ++i) h[i] = faf::f32_to_bf16_bits(0.7f - 0.01f * i);
+    auto dh = DeviceBuffer<uint16_t>::from_host(h, "test_h");
+    DeviceBuffer<float> scratch;
+    for (int groups : {kernels::kLogitsLoraMaxGroups, 0}) {
+        if (!groups) m.b_bf16.back() = 0;
+        const auto dev = faf::upload_lm_head_lora(m, 0.8f, 123, d, n);
+        FAF_CHECK(dev.groups == groups && dev.fingerprint == 123, "unexpected grouping or fingerprint");
+        FAF_CHECK(dev.group_ids.size() == (groups ? n : 0) &&
+                      dev.b_t_bf16.size() == (size_t)(groups ? groups : n) * rank,
+                  "unexpected map or transpose size");
+        const auto view = dev.project(dh.get(), rows, rows, d, kernels::Act::BF16, scratch, stream);
+        std::vector<float> ref(rows * ld, 0.125f);
+        auto dy = DeviceBuffer<float>::from_host(ref, "test_logits");
+        kernels::logits_lora(dy.get(), rows, ld, n - 1, view, stream);
+        const auto got = read_back(dy.get(), ref.size(), stream);
+        const auto z = scratch.to_host();
+        faf::lora_linear_delta_reference_f32_fma(m, dev.scale, z.data(), rows, ref.data(), ld);
+        for (int t = 0; t < rows; ++t) ref[t * ld + n - 1] = 0.125f;
+        FAF_CHECK(got[0] != 0.125f && !std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)),
+                  "grouped or fallback logit mismatch, groups=", groups);
+    }
+    m.out_dim = n - 1;
+    m.b_bf16.resize((size_t)m.out_dim * rank);
+    FAF_CHECK(!faf::upload_lm_head_lora(m, 0.8f, 123, d, n - 1).groups, "small vocabulary must stay dense");
+    std::printf("  [PASS] test_groups (byte equality, group cap, dense fallback, n < ld)\n");
 }
 
 // z = A * h through linear_bf16w - BF16 rows (the served activation dtype) and FP32 rows - against the FP64
@@ -231,6 +272,65 @@ void test_two_stage(hipStream_t stream) {
                 "NaN)\n", kTop, (long long)T, (long long)changed);
 }
 
+// Compare the same loaded adapter and z in both layouts. Time only the correction, including both grouped launches.
+void compare_adapter(const char *path, bool bench, hipStream_t stream) {
+    const auto adapter = faf::load_lora(path);
+    const auto *m = adapter.find_lm_head();
+    FAF_CHECK(m, "expected an lm_head adapter");
+    const int64_t d = m->in_dim, n = m->out_dim;
+    const auto dev = faf::upload_lm_head_lora(*m, adapter.scale, adapter.fingerprint, d, n);
+    FAF_CHECK(dev.groups, "adapter did not qualify for grouping");
+    auto bt = DeviceBuffer<uint16_t>::from_host(transpose_b(m->b_bf16, n, m->rank), "dense B^T");
+    std::mt19937_64 rng(2026);
+    std::normal_distribution<float> normal;
+    const int64_t max_rows = faf::Qwen4ExpSession::kMaxLogits;
+    std::vector<uint16_t> h((size_t)(max_rows * d));
+    for (auto &v : h) v = faf::f32_to_bf16_bits(normal(rng));
+    auto dh = DeviceBuffer<uint16_t>::from_host(h, "h");
+    DeviceBuffer<float> scratch;
+    std::printf("vocab=%lld rank=%lld groups=%d device_bytes=%zu\n", (long long)n, (long long)m->rank, dev.groups, dev.bytes);
+    for (int rows : {1, 4, 8, 16, 17, 24, 64}) {
+        const auto grouped = dev.project(dh.get(), rows, max_rows, d, kernels::Act::BF16, scratch, stream);
+        const kernels::LogitsLora dense{grouped.b, bt.get(), n, grouped.z, grouped.rank, grouped.scale};
+        std::vector<float> input((size_t)(rows * n));
+        for (float &v : input) v = normal(rng);
+        auto y = DeviceBuffer<float>::from_host(input, "logits");
+        auto run = [&](const kernels::LogitsLora &view) {
+            kernels::logits_lora(y.get(), rows, n, n, view, stream);
+        };
+        run(dense);
+        const auto ref = read_back(y.get(), input.size(), stream);
+        y.upload(input);
+        run(grouped);
+        const auto got = read_back(y.get(), input.size(), stream);
+        FAF_CHECK(!std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)), "logit mismatch, rows=", rows);
+        std::printf("rows=%d: %zu identical logits\n", rows, ref.size());
+        if (!bench) continue;
+        hipEvent_t start, stop;
+        FAF_HIP_CHECK(hipEventCreate(&start), "start");
+        FAF_HIP_CHECK(hipEventCreate(&stop), "stop");
+        auto measure = [&](const kernels::LogitsLora &view) {
+            constexpr int reps = 100;
+            y.upload(input);
+            for (int i = 0; i < 20; ++i) run(view);
+            FAF_HIP_CHECK(hipEventRecord(start, stream), "start");
+            for (int i = 0; i < reps; ++i) run(view);
+            FAF_HIP_CHECK(hipEventRecord(stop, stream), "stop");
+            FAF_HIP_CHECK(hipEventSynchronize(stop), "sync");
+            float ms;
+            FAF_HIP_CHECK(hipEventElapsedTime(&ms, start, stop), "elapsed");
+            return ms * 1000.f / reps;
+        };
+        for (int trial = 0; trial < 5; ++trial) {
+            const float a = measure(trial % 2 ? grouped : dense);
+            const float b = measure(trial % 2 ? dense : grouped);
+            std::printf("  trial=%d dense_us=%.3f grouped_us=%.3f\n", trial + 1, trial % 2 ? b : a, trial % 2 ? a : b);
+        }
+        FAF_HIP_CHECK(hipEventDestroy(start), "start");
+        FAF_HIP_CHECK(hipEventDestroy(stop), "stop");
+    }
+}
+
 // The served shape (248,320 ids x rank 29) at the verify depths: milliseconds per launch and the DRAM the launch
 // must move (B^T once + the rows' read-modify-write). Run: test_logits_lora bench
 void bench_rows(hipStream_t stream) {
@@ -279,7 +379,13 @@ void bench_rows(hipStream_t stream) {
 int main(int argc, char **argv) {
     hipStream_t stream = nullptr;
     FAF_HIP_CHECK(hipStreamCreate(&stream), "stream create");
-    if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {
+    const bool bench = argc > 1 && std::strcmp(argv[1], "bench") == 0;
+    if (argc == 3 && (bench || std::strcmp(argv[1], "--adapter") == 0)) {
+        compare_adapter(argv[2], bench, stream);
+        FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
+        return 0;
+    }
+    if (bench) {
         std::printf("LM-head LoRA whole-row bench (%lld ids, rank 29)...\n", (long long)248320);
         bench_rows(stream);
         FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
@@ -287,6 +393,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Running LM-head LoRA GPU tests...\n");
     test_rows(stream);
+    test_groups(stream);
     test_z(stream);
     test_two_stage(stream);
     FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");

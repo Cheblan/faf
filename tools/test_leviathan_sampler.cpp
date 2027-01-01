@@ -2,8 +2,12 @@
 // must equal the target sampler's exactly, for any draft distribution q, any draft temperature, top_k / top_p.
 // Checked statistically: for each scenario, sample_draft_cands + verify_leviathan run N times, and the empirical
 // output distribution must match the independently built truncated target distribution p (TVD + chi-square).
+// The same through Engine's decode loop, where a draft can also be left out of the verify (engine_* below).
 
 #include "common/check.hpp"
+#include "common/log.hpp"
+#include "serve/engine.hpp"
+#include "serve/json_schema.hpp"
 #include "serve/openai.hpp"
 #include "serve/responses_api.hpp"
 #include "serve/sampler.hpp"
@@ -19,7 +23,10 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -382,6 +389,177 @@ public:
 private:
     int n_;
 };
+
+// A target and a draft head that depend on the last token alone: token -> (next token, probability). A token without a
+// row of its own takes row -1.
+using Chain = std::map<int32_t, std::vector<std::pair<int32_t, double>>>;
+
+const std::vector<std::pair<int32_t, double>> &chain_row(const Chain &c, int32_t last) {
+    const auto it = c.find(last);
+    return it != c.end() ? it->second : c.at(-1);
+}
+
+class ChainBackend : public faf::test_support::StubLmBackend {
+public:
+    ChainBackend(int64_t vocab, Chain target, Chain head)
+        : vocab_(vocab), target_(std::move(target)), head_(std::move(head)) {}
+    int64_t logits_row() const override { return vocab_; }
+    int64_t pos() const override { return pos_; }
+    void reset() override { pos_ = 0; }
+    std::vector<float> forward(const std::vector<int32_t> &ids, bool want_logits) override {
+        return forward(ids, (int64_t)(want_logits ? 1 : 0));
+    }
+    std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits) override {
+        verify_pos_ = pos_, pos_ += (int64_t)ids.size();
+        std::vector<float> out;
+        for (size_t i = ids.size() - (size_t)n_logits; i < ids.size(); ++i) {
+            const std::vector<float> x = logits(target_, ids[i]);
+            out.insert(out.end(), x.begin(), x.end());
+        }
+        return out;
+    }
+    void drop_verify() override { pos_ = verify_pos_; }
+    bool has_mtp() const override { return true; }
+    bool supports_draft_cands() const override { return true; }
+    MtpDraftCands forward_mtp_cands(int32_t token_id, int64_t, float, int64_t) override {
+        std::vector<float> v;
+        std::vector<int32_t> id;
+        top_cands(logits(head_, token_id), &v, &id);
+        MtpDraftCands c;
+        std::copy(v.begin(), v.end(), c.v);
+        std::copy(id.begin(), id.end(), c.id);
+        c.best = id[0], c.best_v = v[0], c.second_v = v[1], c.p_top1 = std::exp(v[0]);
+        return c;
+    }
+
+private:
+    std::vector<float> logits(const Chain &c, int32_t last) const {
+        std::vector<float> x((size_t)vocab_, -60.0f);
+        for (const auto &[id, p] : chain_row(c, last)) x[(size_t)id] = (float)std::log(p);
+        return x;
+    }
+    static void top_cands(const std::vector<float> &x, std::vector<float> *v, std::vector<int32_t> *id) {
+        std::vector<int32_t> order(x.size());
+        for (size_t i = 0; i < x.size(); ++i) order[i] = (int32_t)i;
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return x[(size_t)a] > x[(size_t)b]; });
+        id->assign(order.begin(), order.begin() + kCands);
+        for (int32_t i : *id) v->push_back(x[(size_t)i]);
+    }
+    int64_t vocab_, pos_ = 0, verify_pos_ = 0;
+    Chain target_, head_;
+};
+
+class DoneSink : public faf::GenerationSink {
+public:
+    void on_start() override {}
+    void on_events(std::vector<faf::OutputEvent> &) override {}
+    void on_done(const faf::GenerationResult &r) override { done.set_value(r); }
+    bool cancelled() override { return false; }
+    std::promise<faf::GenerationResult> done;
+};
+
+struct EngineScenario {
+    const char *name;
+    Chain target, head;
+    std::vector<int32_t> from;  // the tokens whose successors are counted (they share one target row)
+    int64_t requests;
+    float margin = 0.0f;  // the margin gate: 0 lets every draft through, 1e9 none
+    int64_t draft = 7;
+    int64_t suffix_max = 0;  // the longest copied chain, 0: no suffix drafting
+    bool thinking = false;
+    std::shared_ptr<faf::grammar::GrammarAutomaton> grammar = nullptr;
+};
+
+// The successors of the `from` tokens over many seeded answers against the target's row. The margin gate and the static
+// cost table keep wall-clock time out of every decision, so a run is the same each time.
+void run_engine_scenario(const faf::Tokenizer &tok, const EngineScenario &s) {
+    using faf::Engine;
+    const int32_t end = tok.id_of("<|im_end|>"), think_end = tok.id_of("</think>"), call = tok.id_of("<tool_call>");
+    ChainBackend be(tok.size(), s.target, s.head);
+    Engine::Options o;
+    o.sampled_gate = Engine::Options::MtpGateRule::Margin, o.mtp_lut_mode = Engine::Options::MtpLutMode::Static;
+    o.mtp_margin = s.margin, o.mtp_escalating_margin = false, o.mtp_draft = s.draft;
+    o.suffix_draft = s.suffix_max > 0;
+    if (o.suffix_draft) o.suffix_draft_max = s.suffix_max;
+    o.think_nudge = o.tool_loop_guard = o.text_end_guard = o.think_end_guard = o.literal_tags = false;
+    Engine engine(be, tok, o);
+    std::map<int32_t, double> count;
+    double n = 0;
+    int64_t drafted = 0, accepted = 0, suffix_rounds = 0, forwards = 0;
+    for (int64_t i = 0; i < s.requests; ++i) {
+        faf::GenerationRequest req;
+        req.prompt = {tok.byte_token('x')};
+        req.max_tokens = 400;
+        req.sampling = SamplingParams{1.0, 20, 1.0, (uint64_t)(1000 + i)};
+        req.parser.thinking = s.thinking;
+        req.grammar = s.grammar;
+        req.capture_tokens = true;
+        auto sink = std::make_shared<DoneSink>();
+        auto done = sink->done.get_future();
+        engine.submit(req, sink);
+        const faf::GenerationResult r = done.get();
+        FAF_CHECK(r.error.empty(), s.name, ": ", r.error);
+        drafted += r.mtp_drafted_tokens, accepted += r.mtp_accepted_tokens, suffix_rounds += r.suffix_rounds;
+        forwards += r.decode_forwards;
+        std::vector<int32_t> t = r.tokens;
+        if (r.finish_reason == "stop") t.push_back(end);  // sampled, never forwarded
+        for (size_t j = 0; j + 1 < t.size(); ++j) {
+            if (std::find(s.from.begin(), s.from.end(), t[j]) == s.from.end()) continue;
+            count[t[j + 1] == think_end ? call : t[j + 1]] += 1.0, n += 1.0;  // the engine closed the think block for a call
+        }
+    }
+    double chi2 = 0, seen = 0;
+    const auto &p = chain_row(s.target, s.from[0]);
+    std::printf("%-28s", s.name);
+    for (const auto &[id, pr] : p) {
+        const double diff = count[id] - pr * n;
+        chi2 += diff * diff / (pr * n), seen += count[id];
+        std::printf(" %.4f/%.4f", count[id] / n, pr);
+    }
+    const double dof = (double)p.size() - 1.0, chi2_max = dof + 5.0 * std::sqrt(2.0 * dof);
+    std::printf("  n %.0f  chi2 %.1f (max %.1f)  drafts %lld/%lld, %lld suffix rounds, %lld forwards\n", n, chi2, chi2_max,
+                (long long)accepted, (long long)drafted, (long long)suffix_rounds, (long long)forwards);
+    FAF_CHECK(seen == n, s.name, ": ", n - seen, " tokens outside the target's support");
+    FAF_CHECK(accepted > 0 && (suffix_rounds > 0) == (s.suffix_max > 0), s.name, ": drafts not exercised");
+    FAF_CHECK(chi2 < chi2_max, s.name, ": chi-square ", chi2, " to the target distribution, expected < ", chi2_max);
+}
+
+// Drafts the engine draws and then leaves out of the verify, or puts into it, because of the token they are.
+void run_engine_scenarios() {
+    faf::set_log_level(faf::LogLevel::Error);  // not a line per answer
+    const faf::Tokenizer tok(faf::test_support::write_synthetic_tokenizer("leviathan"));
+    const auto t = [&](char c) { return tok.byte_token((uint8_t)c); };
+    const int32_t end = tok.id_of("<|im_end|>"), call = tok.id_of("<tool_call>");
+    const std::vector<int32_t> ab{t('a'), t('b')};
+    const Chain ends{{-1, {{end, 0.3}, {t('a'), 0.4}, {t('b'), 0.3}}}};
+    run_engine_scenario(tok, {"engine end of turn q=p", ends, ends, ab, 6000});
+    run_engine_scenario(tok, {"engine end of turn q!=p", ends, {{-1, {{end, 0.4}, {t('a'), 0.5}, {t('b'), 0.1}}}}, ab, 6000});
+    const Chain calls{{-1, {{call, 0.3}, {t('a'), 0.4}, {t('b'), 0.3}}}, {call, {{end, 1.0}}}};
+    EngineScenario think{"engine call in thinking", calls, calls, ab, 6000};
+    think.thinking = true;
+    run_engine_scenario(tok, think);
+
+    // [1,2,1,...]: the head puts half its mass after a comma on a token the format refuses.
+    const std::vector<std::pair<int32_t, double>> item{{t('1'), 0.7}, {t('2'), 0.3}}, more{{t(','), 0.95}, {t(']'), 0.05}};
+    const std::vector<std::pair<int32_t, double>> item_q{{t('1'), 0.2}, {t('2'), 0.3}, {t('z'), 0.5}};
+    Chain array{{-1, {{t('['), 1.0}}}, {t('['), item}, {t(','), item}, {t('1'), more}, {t('2'), more}, {t(']'), {{end, 1.0}}}};
+    Chain array_q = array;
+    array_q[t('[')] = array_q[t(',')] = item_q;
+    EngineScenario format{"engine response format", array, array_q, {t(',')}, 1000};
+    format.grammar = std::make_shared<faf::grammar::GrammarAutomaton>(faf::json_schema::compile(
+        faf::json::Value::parse(R"({"type":"array","items":{"enum":[1,2]}})"), "test"));
+    run_engine_scenario(tok, format);
+
+    // A text that forks after "mnop", with a gate that lets no draft of the head through: only one that agrees with
+    // the copy of an earlier pass is verified. A round writes 2 tokens (a copy of 1) and a pass is 13, so every other
+    // pass draws the head's draft right at the fork.
+    Chain fork{{-1, {{t('m'), 1.0}}}, {t('p'), {{t('A'), 0.7}, {t('a'), 0.3}}}};
+    for (const char *run : {"mnop", "ABCDEFGHIm", "abcdefghim"})
+        for (const char *c = run; c[1]; ++c) fork[t(c[0])] = {{t(c[1]), 1.0}};
+    EngineScenario copy{"engine copy past the gate", fork, fork, {t('p')}, 400, 1e9f, 1};
+    copy.suffix_max = 1;
+    run_engine_scenario(tok, copy);
+}
 
 }  // namespace
 
@@ -1529,6 +1707,7 @@ int main() {
                   "may_ban fast path must reject NaN");
         std::printf("%-28s ok\n", "shortlist_covers may_ban");
     }
+    run_engine_scenarios();
     std::printf("test_leviathan_sampler: all pass\n");
     return 0;
 }

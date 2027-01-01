@@ -1,6 +1,7 @@
 #include "common/check.hpp"
 #include "serve/engine.hpp"
 #include "serve/prompt_cache.hpp"
+#include "serve/qwen_state.hpp"
 #include "serve/server_config.hpp"
 #include "serve/token_prefix.hpp"
 #include "tools/test_support.hpp"
@@ -40,6 +41,29 @@ HostBuffer make_state(size_t bytes, uint8_t fill) {
     HostBuffer b(bytes);
     std::memset(b.data(), fill, bytes);
     return b;
+}
+
+void test_mtp_override() {
+    TempDir dir("mtp");
+    const std::string layout = "q8g64";
+    const auto original = faf_hash64(layout.data(), layout.size());
+    auto key = [&](const char *source, float value, bool mtp = true) {
+        std::map<std::string, std::string> meta{{"layout", layout}};
+        if (source) meta["mtp_source"] = source;
+        FafTensor t;
+        t.name = "mtp.pre_fc_norm_hidden.weight";
+        t.shape = {1};
+        const auto path = dir.path + "/weights.faf";
+        FafWriter writer(path, meta, {t});
+        writer.write(0, FafRole::Data, &value, sizeof value);
+        writer.finish();
+        return qwen_state_layout_hash(FafFile(path), mtp);
+    };
+    const auto a = key("head", 1);
+    FAF_CHECK(a != original && a != key("head", 2), "MTP override shares a cache key with different weights");
+    FAF_CHECK(a == key("copy", 1), "renaming an identical MTP override changed its key");
+    FAF_CHECK(key("head", 1, false) == original && key("checkpoint", 1) == original &&
+              key(nullptr, 1) == original && key("", 1) == original, "changed a non-override cache key");
 }
 
 void test_token_prefix() {
@@ -569,6 +593,7 @@ void test_shared_subdirs_preserve_and_lru_evict() {
 
 int main() {
     std::printf("Running prompt cache & slot LRU tests...\n");
+    test_mtp_override();
     test_token_prefix();
     test_bug1_write_failure_drops_base_and_delta();
     test_bug2_disk_evict_with_deferred_drop_ram();

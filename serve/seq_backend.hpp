@@ -52,6 +52,7 @@ public:
     // rows: a Prefill's token count (the ordering of waiting prefills, prefill_turn_locked).
     // A queued text prefill may become too large when another slot starts decoding. In that case
     // return false before charging a turn so the engine can recompute its chunk and lookahead.
+    // Beside a decoding slot, a prefill of more than shared_chunk rows pauses once per shared_chunk rows (pause()).
     bool run(int seq, Kind kind, const std::function<void()> &f, int64_t rows = 0, int64_t shared_chunk = 0);
     // Runs an image-generation quantum f under the GPU turn, NOT tied to a seq: it yields to active decode (a quantum
     // of verify batches runs before the next gen quantum) so LLM decode keeps streaming during a render. Returns
@@ -86,6 +87,11 @@ public:
     // Another seq than this one is running a request's decode (set_decoding): the engine then prefills in smaller
     // chunks (Engine::Options::shared_chunk) so those decode steps run between them.
     bool others_decoding(int seq) const;
+    // How many of the `rows` that seq wants to prefill next may go into one chunk now: all of them while no other slot
+    // decodes, else shared_chunk (0 = no limit), or the backend's longer chunk that pauses (LmBackend::prefill_pause).
+    // While another slot's prefill is paused, a prompt with less than such a chunk left runs inside the pauses. It does
+    // not pause itself, so it keeps to shared_chunk.
+    int64_t shared_prefill_rows(int seq, int64_t rows, int64_t shared_chunk) const;
     // How many seqs are running a request's decode (the engine sizes its draft chains so their verifies fit one batch).
     int decoding_count() const;
     // Dynamic Gufo-style draft budget: redistributes unused rows from backed-off peers to healthy slots
@@ -112,10 +118,12 @@ public:
     static constexpr double kDraftWaitMaxSeconds = 0.0010;
     static constexpr double kResolveWaitMaxSeconds = 0.0005;
     static constexpr int64_t kDefaultPrefillYieldBatches = 2;
+    static constexpr int64_t kShortPrefillFastRows = 1024;  // short turns (< 1024 attained and runnable rows) yield at most 1 batch
     static constexpr int kPrefillMaxPasses = 4;  // how often in a row other prefills may run past a waiting one
     void set_prefill_yield_batches(int64_t n);
     void set_ablit_enabled(int seq, bool enabled);
     bool ablit_enabled(int seq) const;
+    void set_wide_draft(int seq, bool wide);  // seq's draft runs from here on (LmBackend::set_wide_draft)
     // The hold: a slot between two prefill chunks is on the host, not in the queue. Prefills with more rows than it
     // leave it the GPU for kPrefillHoldSeconds after its chunk. A plain call of its own in between (the engine's
     // snapshot saves, a prompt's short tail) does not use that up: what was left when the slot queued it is given back
@@ -167,7 +175,17 @@ private:
     bool can_run_gen_locked(double now) const;  // a gen quantum may run (yields to decode, see run_gen)
     bool has_pending_verifies_locked() const;
     bool prefill_due_locked(double now) const;
+    int64_t yield_for_locked(int seq) const;
     bool others_decoding_locked(int seq) const;
+    int64_t shared_prefill_rows_locked(int seq, int64_t rows, int64_t shared_chunk) const;
+    // Seq's prefill stands between two blocks, on its own thread: gives the GPU to the other slots and returns when the
+    // prefill's turn comes again, under the same rules as between two chunks. Throws if a call failed meanwhile and
+    // left the shared state suspect.
+    void pause(int seq);
+    void wait_turn_locked(std::unique_lock<std::mutex> &lock, int seq, Kind kind);
+    // Seq's waiting prefill can run in the current pause (always true without one). The others wait for the end of the
+    // paused chunk.
+    bool fits_pause_locked(int seq) const;
     // seq's waiting prefill may run: it is next among those waiting outside decode - the fewest rows run for its
     // request (a short tool result goes before a long cold prompt), ties round-robin - and no slot with fewer rows
     // holds the GPU (kPrefillHoldSeconds). While at most 5 wait at once none is passed over more than
@@ -196,6 +214,7 @@ private:
     bool failed_ = false;             // a failure since: every seq resets before its next call
     std::vector<uint64_t> epoch_;     // per seq: the failure count at its last reset
     std::vector<bool> seq_ablit_;     // per seq: desired runtime uncensor flag
+    std::vector<bool> seq_wide_;      // per seq: its draft runs are wide
     uint64_t failures_ = 0;
     Stats stats_;
     double last_batch_seconds_ = 0;  // the last batched verify's forward time
@@ -216,6 +235,10 @@ private:
     // The hold (kPrefillHoldSeconds); set_decoding, begin_request, reset and a failed call end it early.
     int hold_seq_ = -1;                     // seq whose prefill chunk ran last, outside decode
     double hold_until_ = 0;                 // until when prefills with more rows leave it the GPU
+    const LmBackend::PrefillPause pause_;   // what the backend can do
+    int paused_seq_ = -1;                   // seq whose prefill is paused; it also counts as waiting
+    std::vector<int64_t> waiting_rows_;     // per seq: rows its waiting prefill would run (clamped for fits_pause_locked)
+    std::vector<int64_t> raw_waiting_rows_; // per seq: unclamped rows passed to run() (for yield_for_locked outside a pause)
     std::vector<int64_t> prefill_rows_;     // per seq: prefill rows run for its current request (begin_request)
     std::vector<int> prefill_passed_;       // per seq: prefill chunks run past its waiting one (0 when not waiting)
     std::vector<int> concurrent_;           // per-seq active run_concurrent calls (awaited by reset)
@@ -282,6 +305,7 @@ public:
     bool has_ablit() const override { return be().has_ablit(); }
     bool ablit_enabled() const override { return arb_.ablit_enabled(seq_); }
     void set_ablit_enabled(bool enabled) override { arb_.set_ablit_enabled(seq_, enabled); }
+    void set_wide_draft(bool wide) override { arb_.set_wide_draft(seq_, wide); }
     int64_t max_positions() const override { return be().max_positions(); }
     LogitRows forward_image_prefill(const std::vector<int32_t> &ids, const PrefillImage &image,
                                     const std::vector<int64_t> &pos3, int64_t n_logits, bool cands, int64_t n_valid,

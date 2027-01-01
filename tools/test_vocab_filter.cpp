@@ -137,6 +137,13 @@ void test_parse_filter() {
                 "no-cjk must be rejected");
     FAF_CHECK(throws_containing([] { vocab_filter::parse_filter("file:/tmp/foo"); }, "unknown filter tag"),
                 "file: must be rejected");
+    {
+        const FilterSpec s = vocab_filter::parse_filter(" Auto ");
+        FAF_CHECK(s.follow && !s.all && s.langs == (Lang::Core | Lang::En) && s.canonical == "auto", "parse 'auto' failed");
+        for (const char *fixed : {"en", "en+ru", "all"})
+            FAF_CHECK(!vocab_filter::parse_filter(fixed).follow, "'", fixed, "' must stay a fixed vocabulary");
+    }
+    FAF_CHECK(throws_containing([] { vocab_filter::parse_filter("auto+ru"); }, "cannot be combined"), "auto+ru must fail");
     FAF_CHECK(throws_containing([] { vocab_filter::parse_filter("all+ru"); }, "cannot be combined"),
                 "all+ru must be rejected");
     FAF_CHECK(throws_containing([] { vocab_filter::parse_filter("en+"); }, "empty tag"), "trailing + must fail");
@@ -311,6 +318,31 @@ void test_synthetic_classification_and_wall() {
                 "filtered cache_key mismatch: ", ck_en, " vs ", ck_ru);
 }
 
+void test_draft_scope() {
+    using vocab_filter::DraftScope;
+    const std::vector<int32_t> ids = {0, 2, 5};
+    FAF_CHECK((vocab_filter::rows_then_rest(ids, 7) == std::vector<int32_t>{0, 2, 5, 1, 3, 4, 6}), "row order");
+    const std::vector<uint8_t> outside = vocab_filter::outside_mask(ids, 7);
+    FAF_CHECK((outside == std::vector<uint8_t>{0, 1, 0, 1, 1, 0, 1}), "outside mask");
+
+    DraftScope scope;
+    std::vector<int32_t> seq;
+    int changes = 0;
+    const auto feed = [&](int32_t t, int n) {
+        for (int i = 0; i < n; ++i) changes += scope.update(outside, seq, t), seq.push_back(t);
+        return scope.wide();
+    };
+    FAF_CHECK(!feed(0, 200) && !feed(1, 7) && feed(3, 1) && changes == 1, "widens at the 8th token outside");
+    FAF_CHECK(feed(0, 61) && !feed(2, 1) && changes == 2, "narrows when 2 of the last 64 are left");
+    // A steady share between the two bounds (1 in 16: 4 of 64) keeps whichever scope is on.
+    for (int i = 0; i < 40; ++i) feed(1, 1), feed(0, 15);
+    FAF_CHECK(!scope.wide() && changes == 2, "4 of 64 does not widen");
+    feed(1, 8);
+    for (int i = 0; i < 40; ++i) feed(1, 1), feed(0, 15);
+    FAF_CHECK(scope.wide() && changes == 3, "4 of 64 does not narrow");
+    FAF_CHECK(!feed(-5, 64) && !feed(100, 64) && changes == 4, "ids that are no token count as inside");
+}
+
 void dump_live_tokenizer(const std::string &path) {
     Tokenizer tok(path);
     std::cout << "Live tokenizer: " << path << " (" << tok.size() << " tokens)\n";
@@ -339,6 +371,7 @@ int main(int argc, char **argv) {
     test_parse_filter();
     test_mtp_vocab_removed();
     test_synthetic_classification_and_wall();
+    test_draft_scope();
     std::printf("PASS: test_vocab_filter\n");
     if (argc >= 2) {
         dump_live_tokenizer(argv[1]);

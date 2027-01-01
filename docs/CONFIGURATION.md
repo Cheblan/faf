@@ -105,7 +105,7 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 | `total-slots` | `Int` | `1` to `16` | `4` | Number of concurrent sessions sharing the KV pool. |
 | `slot-capacity`<br>*(deprecated alias: `capacity`)* | `Int` | `4096` to `1048576` | `262144` | Context capacity per slot in tokens (256K tokens per active slot). |
 | `total-capacity` | `Int` | `0` to `16777216` | `1048576` | Global physical capacity ceiling across all slots (4 slots x 262,144 = 1,048,576 tokens). `0` = unconstrained by a global ceiling. |
-| `kv-cache` | `Text` | `q8`, `bf16` | `q8` | KV cache quantization format: `q8` (saves 50% DRAM vs BF16 with negligible perplexity difference) or `bf16`. |
+| `kv-cache` | `Text` | `bf16`, `q8` | `bf16` | KV cache format: `bf16` (lossless) or `q8` (~56% of BF16's KV memory with negligible perplexity difference). |
 | `rope-yarn-factor` | `Number` | `1.0` to `8.0` | `1` | Context extension multiplier using YaRN: positions = 262,144 x factor. `1` uses trained RoPE without scaling. |
 
 ---
@@ -115,8 +115,8 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `chunk` | `Int` | `1` to `16384` | `8192` | Solo prefill quantum in tokens. Matches the RDNA 3.5 compute saturation knee (40 CUs / 20 WGPs), maximizing GEMM bandwidth. |
-| `chunk-shared` | `Int` | `0` to `16384` | `512` | Prefill quantum used when another slot is actively decoding. Prevents inter-token latency (ITL) freezes on active agent turns while maintaining high MoE expert saturation. `0` = always full chunk. |
-| `prefill-yield` | `Int` | `1` to `16` | `4` | Number of decode verify batches executed between exclusive `chunk-shared` prefill chunks while other slots are actively decoding (`1` = yield after every decode batch, `4` = balanced decode responsiveness and prefill throughput). |
+| `chunk-shared` | `Int` | `0` to `16384` | `256` | Prefill quantum used when another slot is actively decoding. Text prefills run chunks of up to 2,048 tokens instead and pause each between two layers/blocks, once per `chunk-shared` tokens, so decode steps run in the pauses. A prompt with fewer than 2,048 tokens left runs in the pauses too, in chunks of `chunk-shared`. `0` = always full chunk. |
+| `prefill-yield` | `Int` | `1` to `16` | `2` | Number of decode verify batches executed between exclusive `chunk-shared` prefill chunks while other slots are actively decoding (`1` = yield after every decode batch, `2` = balanced decode responsiveness and prefill throughput; short prefills with `< 1024` attained and runnable rows yield at most `1` batch). |
 | `share-running-prefill` | `OnOff` | `on`, `off` | `off` | A text prompt whose start (1,024 tokens or more) another slot is prefilling right now waits for that state instead of computing the same tokens again. It gives up when that prefill is late by more than computing them would take. Several slots only. Helps agents that start in parallel with the same new system prompt; prompts without a common start are not affected. |
 
 Among waiting prefills, the one with the fewest rows prefilled so far for its request goes first. At most four chunks of other prompts run past a waiting one (a bound that holds while at most five prefills wait). A chunk that starts while a long prompt is between its own chunks does not count against that bound, so a stream of short prompts can slow a long one to one chunk in six when no slot is decoding (one in five when one is). After a chunk the GPU may wait up to 2 ms for the slot that just ran it, so that its next chunk can still go first.
@@ -145,7 +145,7 @@ Among waiting prefills, the one with the fewest rows prefilled so far for its re
 | `sampled-gate` | `Text` | `cost`, `margin` | `cost` | Gating rule for stochastic sampling (T > 0): `cost` (evaluates expected time speedup using empirical verify latency tables) or `margin`. |
 | `mtp-lut-mode` | `Text` | `auto`, `static` | `auto` | MTP cost-gating acceptance model: `auto` (online LUT) or `static` (`mtp-alpha`/`mtp-beta`/`mtp-bias`). |
 | `mtp-speculative` | `Text` | `auto`, `on`, `off` | `auto` | Leviathan lossless speculative sampling at `T > 0` (exact target distribution; never runs at `T = 0`, bit-identity untouched): `auto` (on when `T > 0` and backend exposes draft candidates; works with any `top_k`/`top_p`/`min_p`), `on` (same as `auto`), or `off` (argmax drafts only; slower at `T > 0`, keep `auto`/`on`). |
-| `mtp-vocab-filter` | `Text` | `all`, `en`, or `en+<blocks>` | `en` | Lossless draft-head vocabulary filter. Default `en` retains ~93,294 rows (core + English/code, lossless since the full 248k verifier is unchanged); `all` retains all 248,320 rows (slower drafting, emits startup warning). Filter mode requires mandatory `en` with blocks combined via `+`: `eu`, `ru` (`cyrillic`), `zh` (`cn`), `ja` (`jp`), `ko` (`kr`), `ar` (`fa`), `other`. See Section 4. |
+| `mtp-vocab-filter` | `Text` | `auto`, `all`, `en`, or `en+<blocks>` | `auto` | Lossless draft-head vocabulary filter. Default `auto` drafts from the `en` rows, and from all rows for a conversation while its recent tokens are in another language. `en` retains ~93,294 rows (core + English/code, lossless since the full 248k verifier is unchanged); `all` retains all 248,320 rows (slower drafting, emits startup warning). Filter mode requires mandatory `en` with blocks combined via `+`: `eu`, `ru` (`cyrillic`), `zh` (`cn`), `ja` (`jp`), `ko` (`kr`), `ar` (`fa`), `other`. See Section 4. |
 | `draft-head-2stage` | `OnOff` | `on`, `off` | `on` | Two-Stage Act-PCA MTP draft head (`R=512`, `M_cand=512`, `cap=1024`, exact Q8 gather). **100% lossless** (`KLD = 0.0000`). See Section 5. |
 | `lm-head-2stage` | `OnOff` | `on`, `off` | `on` | Subspace-Deflated Split-RaBitQ verify LM head (`z = 8.5`, `x_bits = 6`, `P = K` on `gfx1151`, `sub_R = 64/128/64`, exact `0-ULP` Q8 Stage-3 rescore). Replaces the legacy Act-PCA `lm_head_2s` head. Supports `top_k 1..20` candidates and `top_k 21..64` / `min_p > 0` shortlist (including non-encouraging penalties `presence >= 0, frequency >= 0, repetition >= 1` at `T > 0`); automatically falls back to Full Q8 on `top_k=0` with `min_p=0`, `top_k > 64` without `min_p`, encouraging penalties, `T=0` with penalties, grammars, `logit_bias`, `logprobs`, FP32, `lm_head` LoRA, or any fail-closed guard trigger. Verified across `3.256T` `(row, token)` pairs/stage (`6.512T` total) with `0` misses at `z = 6.0..8.5`. See Section 5. |
 | `mtp-calib` | `OnOff` | `on`, `off` | `on` | Executes automated hardware latency calibration on physical GPU silicon at server startup. |
@@ -301,8 +301,8 @@ total-capacity = 2097152
 # --- forward ---
 rope-yarn-factor = 1
 chunk = 8192
-chunk-shared = 512
-prefill-yield = 4
+chunk-shared = 256
+prefill-yield = 2
 
 # --- K/V cache ---
 kv-cache = bf16
@@ -320,7 +320,7 @@ mtp-gate-rule = cost
 sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
-mtp-vocab-filter = en
+mtp-vocab-filter = auto
 
 # --- PLE n-gram row cache ---
 ngram-cache-rows = 16777216
@@ -385,8 +385,8 @@ total-capacity = 1048576
 # --- forward ---
 rope-yarn-factor = 2
 chunk = 8192
-chunk-shared = 512
-prefill-yield = 4
+chunk-shared = 256
+prefill-yield = 2
 
 # --- K/V cache ---
 kv-cache = bf16
@@ -404,7 +404,7 @@ mtp-gate-rule = cost
 sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
-mtp-vocab-filter = en
+mtp-vocab-filter = auto
 
 # --- PLE n-gram row cache ---
 ngram-cache-rows = 16777216
@@ -467,8 +467,8 @@ total-capacity = 2097152
 
 # --- forward ---
 chunk = 16384
-chunk-shared = 512
-prefill-yield = 4
+chunk-shared = 256
+prefill-yield = 2
 
 # --- K/V cache ---
 kv-cache = bf16
@@ -490,7 +490,7 @@ mtp-gate-rule = cost
 sampled-gate = cost
 mtp-lut-step-penalty = 0.015
 mtp-ema-decay = 0.15
-mtp-vocab-filter = en
+mtp-vocab-filter = auto
 draft-head-2stage = on
 lm-head-2stage = on
 lora = off
@@ -528,12 +528,20 @@ uncensor-spec = builtin
 > [!NOTE]
 > The legacy `--mtp-vocab` integer flag has been removed. Passing `mtp-vocab` in a config file or CLI flag fails immediately at startup with a migration hint to use `--mtp-vocab-filter`.
 
-### Default Behavior (`en`)
+### Default Behavior (`auto`)
 The built-in default is:
 ```ini
-mtp-vocab-filter = en
+mtp-vocab-filter = auto
 ```
-This retains ~93,294 rows (`core` + English/code, lossless because the full 248,320-token base verifier is untouched), avoiding unnecessary LPDDR5X traffic on unused language blocks. Operators using non-English languages should add the corresponding blocks (e.g. `en+ru`, `en+eu`, `en+zh`, `en+ja`), or set `mtp-vocab-filter = all` (which retains all 248,320 rows / ~357.6 MB in Q4 and emits a startup warning because drafting is slower).
+Drafts are scored over ~93,294 rows (`core` + English/code), as with `en`. A conversation whose recent tokens are in another language is drafted over the full vocabulary instead, until its text is back in English:
+
+- It widens when 8 or more of its last 64 tokens are outside the `en` rows, and narrows again when 2 or fewer are. Code and English prose do not reach 8 except where they quote other scripts; Russian, Chinese, Japanese and most other text does within a sentence or two.
+- Each slot decides for itself. In a shared draft step the English slots still read the `en` rows only.
+- Output is the same as with every other value: the full 248,320-token verifier decides each token.
+- The head holds all rows, the `en` rows first: about 45 MB more GPU memory than `en` on Qwen and 40 MB on Mistral 5. A step over all rows reads 64 MB instead of 24 MB (Mistral 5: 67 instead of 32 MB), and its extra time is measured by the startup calibration.
+- It needs `draft-head-2stage = on` (the default) and a Q8 `lm_head`. Otherwise `auto` works as `en`.
+
+Every other value is a fixed vocabulary. `en` never widens, so a config file that names it keeps its old behaviour and memory use: replace it with `auto` to get the new one. `en+ru` and similar suit a server that mostly works in one other language, `all` scores every row on every step (slower drafting).
 
 ### Language Blocks & Syntax (`+`-separated)
 Whenever filtering is enabled (`!= all`), `core` + `en` are **mandatory** and cannot be omitted — Qwen 3.8 performs internal `<think>` reasoning in English, and stripping `core` special tokens (`<think>`, `</think>`, `<tool_call>`, `<|im_end|>`) or raw byte-fallback tokens breaks speculative drafting. Trying to run without `en` (e.g. `ru` or `eu` alone) fails fatally at startup.
@@ -545,6 +553,7 @@ Combine blocks with `+`:
 | Block Tag (Aliases) | Included Vocabulary Content | Qwen 3.8 Rows | Q4 Footprint (1.x ref) | Example Config |
 | :--- | :--- | :---: | :---: | :--- |
 | `all` | Full unfiltered vocabulary (emits startup warning) | 248,320 | ~357.6 MB | `mtp-vocab-filter = all` |
+| `auto` | `en`, and `all` for a conversation while its recent tokens leave `en` | 93,294 / 248,320 | — | `mtp-vocab-filter = auto` |
 | `en` | **Mandatory base:** `core` (special tokens, 256 bytes, whitespace, digits, code/math symbols, single Greek math letters) + English/code ASCII-Latin (Epoch 1) | 93,294 | ~134.3 MB | `mtp-vocab-filter = en` |
 | `+eu` | European Latin: multilingual ASCII-Latin words (auto-detected post-Han Epoch 3, `eu_ascii_start=151580`) + European Latin-1 / Latin-Ext diacritics (`de`, `fr`, `es`, `it`, `pt`, `pl`, `cs`, `hr`, `tr`, `nordic`, ...) | +47,272 | +68.1 MB | `mtp-vocab-filter = en+eu` (140,566 rows, 202.4 MB) |
 | `+ru` (`cyrillic`) | Entire Cyrillic Unicode block (Russian, Ukrainian, Belarusian, Bulgarian, Serbian, etc.) + Cyrillic partial UTF-8 BPE fragments | +18,582 | +26.8 MB | `mtp-vocab-filter = en+ru` (111,876 rows, 161.1 MB) |
@@ -583,7 +592,7 @@ lm-head-2stage = on
 
 ### 5.1 Architecture & Startup Caching
 1. **Act-PCA Basis Cache (`SPCA v3`):** Once per model weight + calibration fingerprint, the server captures real `final_mixed` BF16 hidden states (`runtime/act_pca.cpp`) and solves an exact FP64 full-rank eigensystem (`M_x`) for the orthonormal Activation-PCA basis `E` (`<weights_dir>/calibration/<weights_basename>.pca_r1024.bin`, legacy `draft2s_pca_r1024.bin` read-only compat, or `$CACHE_DIRECTORY` / `$XDG_CACHE_HOME/faf` keyed by weights path hash). This basis powers both `draft-head-2stage` and the optional low-rank subspace deflation (`sub_R`) inside `lm-head-2stage`. Before loading weights, `faf-server` checks for a valid cache hit and probes writability; if missing/stale and no location is writable, startup fails fast immediately. `<weights_basename>.mtp_calib_cache.json` isolates MTP calibration profiles across models in a flat directory.
-2. **`draft-head-2stage` (Act-PCA, `kernels/draft2s.hip`):** Projects hidden states `x_r = x * E^T`, scores compressed Q4 (`G = 64`) projection weights (`R = 512, M_cand = 512, cap = 1024`) over the `--mtp-vocab-filter` draft subset (`en` by default), and scores shortlisted candidates with exact Q8 Stage-3 dots.
+2. **`draft-head-2stage` (Act-PCA, `kernels/draft2s.hip`):** Projects hidden states `x_r = x * E^T`, scores compressed Q4 (`G = 64`) projection weights (`R = 512, M_cand = 512, cap = 1024`) over the `--mtp-vocab-filter` draft subset (`auto` by default), and scores shortlisted candidates with exact Q8 Stage-3 dots.
 3. **`lm-head-2stage` (Subspace-Deflated Split-RaBitQ, `kernels/rabitq_head.{hpp,hip}`):** Replaces the legacy Act-PCA `lm_head_2s` verify head with a clean-room multi-stage rotated screen (`arXiv:2405.12497`, `arXiv:2409.09913`, `arXiv:2610.02652`) plus exact FP64 MGS orthonormal subspace deflation (`sub_R`) and exact Q8 Stage-3 rescoring:
    - **Defaults on `gfx1151`:** `z = 8.5` (one-sided sub-Gaussian bound `exp(-z²/2) ≈ 2.0e-16 ≈ 2⁻⁵²·¹` per `(row, input)` pair), `x_bits = 6`, `P = K`, fixed deterministic seed `0x5241424954513132`, `sub_lo = 0` (`sub_R = 64` on Mistral 5 Nano `K = 3072` and Qwen 3.8 `K = 2560`; `sub_R = 128` on Qwen4-35B `K = 2048`).
    - **Stage 0 → Stage 2 → Stage 3:** 3-round orthogonal FWHT-512 rotation + 1-bit sign screen (`Stage 0`, `surv0_cap = 262,144`) → nested 2-bit magnitude refine (`Stage 1/2`, `surv2_cap = 4,096`) → exact unmodified Q8 dot-product rescore (`Stage 3`) on survivors only.
@@ -654,10 +663,10 @@ On `main`, `--lora` / `--lora-scale` support **general PEFT LoRA adapters** acro
 
 You can configure an adapter directly in your profile or via the **Web UI LoRA browser** (`Settings → Quick Settings → Model & Adapter → Browse`), which manages downloaded adapters inside `<models-dir>/loras/` (extra `scan_dirs` stay read-only).
 
-For example, the published multilingual-leak fix is a rank-29 LoRA on `lm_head` only:
+LPFchan v3.2 uses a rank-37 adapter on `lm_head` alone. The older v2.0 adapters use rank 29.
 
 ```
-logits' = W * h + scale * B * (A * h)      A = lora_A [29, d]   B = lora_B [248320, 29]   scale = lora_alpha / r * lora-scale
+logits' = W * h + scale * B * (A * h)      A = lora_A [37, d]   B = lora_B [248320, 37]   scale = lora_alpha / r * lora-scale
 ```
 
 `A` is a language probe on the LM head's input and `B` holds per-token penalties (`-4.8125 .. 0`), so tokens of the wrong script are pushed down only when the context is in a language they do not belong to. The server reads the PEFT files directly; there is no conversion step, and the default is `off`.
@@ -669,10 +678,18 @@ lora-scale = 1          # optional; e.g. 0.8 for a weaker fix
 
 | Model (`arch`) | Adapter | `lora_A` | `peft/adapter_model.safetensors` SHA-256 |
 | :--- | :--- | :---: | :--- |
-| `Qwen4-35B-A3B` (`qwen4moe`) | [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) | `[29, 2048]` | `824ba665a3c7470a0c63883e09f7917367c74f56c43fa4c3d44d076cd72aa32e` |
-| `Qwen 3.8 Flash Next` (`qwen4exp`) | [LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA) | `[29, 2560]` | `e66439a633dba399c5556fb728da58d96ea8a637c1833fe1ee075370ca3461a9` |
+| `Qwen4-35B-A3B` (`qwen4moe`) | [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/tree/7aa8b663942e660f6b672b4584799778d4dac50c) | `[37, 2048]` | `44c9f9d63173599aee0dc6cde6e71a9063450079a50f1046540afb52ec2b6ba7` |
+| `Qwen 3.8 Flash Next` (`qwen4exp`) | [LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA/tree/2e7a71b9685ceca7edb794bb0f20b0d6153beef4) | `[37, 2560]` | `b6a7dd64832eb47cd930a43ae5a19223ff240a852c78a2542e207af1342166d8` |
 
-Download only the `peft/` directory (14.5 MB): `hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA --include "peft/*" --local-dir /models/loras/Qwen4-35B-A3B-Multilingual-Fix-LoRA`. The `.gguf` file in the same repository is llama.cpp's format and is refused with a pointer to `peft/`.
+Download the `peft/` directory (~18.5 MB) at the revision linked above. For Qwen4, run
+
+```bash
+hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA \
+  --revision 7aa8b663942e660f6b672b4584799778d4dac50c --include "peft/*" \
+  --local-dir /models/loras/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+```
+
+Point `lora` at the resulting `peft/` directory. The loader rejects GGUF files.
 
 ### 7.1 Where the Delta Is Applied
 - **Run time, never merged.** Quantized weights (`Q8` / `Q6` / `Q4` / `HT3` / `HT4`) are kept intact as loaded. Adding `scale * B * (A * x)` in FP32 FMA at run time keeps the adapter a clean switch.
@@ -681,19 +698,19 @@ Download only the `peft/` directory (14.5 MB): `hf download LPFchan/Qwen4-35B-A3
 - **MTP draft heads are not corrected.** A draft only proposes; the verify row decides every token (greedy: its argmax; `T > 0`: Leviathan against the draft's actual distribution), so the output distribution is the corrected one either way. The draft step keeps its launch count and stays bit-identical with the adapter on or off. The price is a rejected draft wherever the delta moves the verify's pick away from the draft's, which is what the adapter does in the leaking contexts. The acceptance cost is not measured yet (Section 7.4).
 
 ### 7.2 Load-Time Checks
-The adapter is read before the weights (a bad path fails in under a second, not after the model load) and checked against the loaded model's architecture, dimensions, and allowlisted targets (`serve/lm_head_lora.cpp`, `runtime/lm_head_lora.hpp`). The wrong model's adapter is refused by name, e.g. `lora_A is [29, 2048], but the loaded model (...) has hidden size 2560 - this adapter is for another model`. Also refused, each with the file and field: `peft_type` other than `LORA`; unsupported/unknown `target_modules`; `r` outside `1..256` or different from the tensors; `lora_alpha <= 0`; `bias` other than `none`; `fan_in_fan_out`, `use_dora`, `modules_to_save`, non-uniform `rank_pattern` / `alpha_pattern`; symlinks escaping the adapter directory; duplicate JSON keys; dtypes other than `BF16` / `F16` / `F32`; non-finite values. `use_rslora` is honoured (`lora_alpha / sqrt(r)`). `F16` / `F32` adapters are rounded to `BF16` and the startup log reports how many values changed; the published adapters are `BF16` and load bit for bit.
+The adapter is read before the weights (a bad path fails in under a second, not after the model load) and checked against the loaded model's architecture, dimensions, and allowlisted targets (`serve/lm_head_lora.cpp`, `runtime/lm_head_lora.hpp`). The wrong model's adapter is refused by name, e.g. `lora_A is [37, 2048], but the loaded model (...) has hidden size 2560 - this adapter is for another model`. Also refused, each with the file and field: `peft_type` other than `LORA`; unsupported/unknown `target_modules`; `r` outside `1..256` or different from the tensors; `lora_alpha <= 0`; `bias` other than `none`; `fan_in_fan_out`, `use_dora`, `modules_to_save`, non-uniform `rank_pattern` / `alpha_pattern`; symlinks escaping the adapter directory; duplicate JSON keys; dtypes other than `BF16` / `F16` / `F32`; non-finite values. `use_rslora` is honoured (`lora_alpha / sqrt(r)`). `F16` / `F32` adapters are rounded to `BF16` and the startup log reports how many values changed; the published adapters are `BF16` and load bit for bit.
 
 Startup logs one `info` line when the adapter is active (`startup: lora source=...`), and `lora` / `lora-scale` set in a config file or by flag appear among the `startup: config ...` lines like any other overridden key (the path is printed as is; only `api-key` is masked).
 
 ### 7.3 Cost
 - **`off`:** nothing is loaded, allocated or launched; the hot path gains one predictable host branch per forward. Outputs stay bit-identical to the build without the option.
-- **`on`, memory:** `lora_B` 14.4 MB + `lora_A` 0.12–0.15 MB as `BF16` on the GPU (the adapters' own dtype, half of `FP32`), plus a `24 x rank` `FP32` scratch per session.
-- **`on`, compute per forward with logits:** two extra launches — `A * h` (`29 x d` multiply-adds per row) and the delta (`248,320 x 29 = 7.2 M` FMAs per row, one pass over the 14.4 MB `B` per launch; a multi-row verify reads `B` once). When `lm_head` LoRA is attached, it bypasses Split-RaBitQ fail-closed and runs on dense Full Q8 logits (only hidden-layer LoRAs without an `lm_head` target keep Split-RaBitQ active). For scale: the dense Q8 head reads roughly 0.5–0.7 GB per launch.
+- **`on`, memory:** Qwen stores two BF16 copies of `lora_B` (row-major and transposed, 18.38 MB each) and one BF16 `lora_A` (0.15–0.19 MB). The head uses `64 × rank` FP32 scratch values per session.
+- **`on`, compute per forward with logits:** two additional launches compute `A * h` and the delta. For v3.2, each row requires `37 × d` multiply-adds and `248,320 × 37 = 9.19 M` delta FMAs. The delta kernel reads the transposed `B` once per tile of up to eight rows. An active `lm_head` adapter bypasses Split-RaBitQ and uses dense Full Q8 logits. Hidden-layer-only adapters keep Split-RaBitQ available.
 
 ### 7.4 Quality: What Is Claimed and What Is Not Measured Here
-The adapters' model cards report (llama.cpp / transformers, not this engine): `Qwen4-35B-A3B` — `KL_general = 0.001436` (`+0.17%` PPL on English prose + code), `KL_korean = 0.141` (`-4.95%` PPL), MMLU `79.0% -> 78.7%` (`n = 300`, n.s.); `Qwen 3.8 Flash Next` — `KL_general = 0.001027` (`+0.44%` PPL), `KL_korean = 0.0309` (`-1.14%` PPL). The server computes the same formula on its own quantized head, so the logit delta is the adapter's; the numbers above are still the authors' and were not reproduced on faf.
+The LPFchan model cards report full-vocabulary `KL_general` on English prose and code for earlier revisions. Qwen4 v3.1 scored 0.006504 (+0.75% PPL), and Qwen 3.8 v3.0 scored 0.004673 (+0.43% PPL). The checksums above identify v3.2. These earlier measurements have not been reproduced on faf.
 
-Not measured on Strix Halo yet, and to be filled in from the standard protocol (`AGENTS.md`): the verify / decode latency added with the adapter on (two-stage and Full-Q8), end-to-end tok/s, MTP acceptance in the affected languages with uncorrected drafts, and the leakage rate against the `logit_bias` workaround.
+The verify and decode latency, end-to-end tok/s, MTP acceptance and leakage rate versus `logit_bias` remain unmeasured on Strix Halo for these adapters.
 
 ### 7.5 Determinism and Caches
 - The delta kernel is deterministic (one thread owns a token id; a fixed `fma` chain over the rank), so greedy output with the adapter on is reproducible run to run. It is a different output from `off` by design.

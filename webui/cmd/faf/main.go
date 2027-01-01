@@ -89,6 +89,8 @@ Commands:
   loras inspect <repo-or-url>   Check PEFT adapter_config.json compatibility (--revision, --subfolder)
   loras pull <repo-or-url>      Download PEFT LoRA into <models-dir>/loras/ (--revision, --subfolder)
   loras rm <dir>                Delete a managed LoRA directory
+  loras check-updates           Check HF-tracked local LoRAs for newer revisions
+  loras update <dir>            Update a managed LoRA to the latest tracked revision
   autostart [status|on|off]     Read or toggle autostart_on_boot in state.json (also accepts enable/disable/1/0/true/false)
   diag [--out FILE]             Export sanitized diagnostic report (.md or .tar.gz; alias: doctor)
                                 Flags: --out FILE, --redact-home, --tail N (1-3000)
@@ -134,6 +136,8 @@ Subcommands:
                                 Flags: --weights FILE, --models-dir DIR | --dir DIR, --streams N (1-16), --no-retry
   verify <ref> [flags]          Verify local files read-only against Hugging Face hashes
                                 Flags: --weights FILE, --models-dir DIR | --dir DIR
+  check-updates                 Check HF-tracked local model packs for newer revisions
+  update <ref|dir> [flags]      Update a local model pack from Hugging Face (aliases: pull flags)
   rm <id|dir> [-y|--yes]        Delete local model directory (weights & .part files; --models-dir DIR)
 `)
 }
@@ -993,8 +997,12 @@ func cmdModels(ctx context.Context, o globalOpts, args []string) int {
 		return 0
 	case "pull":
 		return cmdModelsPull(ctx, o, args[1:])
+	case "update":
+		return cmdModelsUpdate(ctx, o, args[1:])
 	case "verify":
 		return cmdModelsVerify(ctx, o, args[1:])
+	case "check-updates", "updates":
+		return cmdModelsCheckUpdates(ctx, o, args[1:])
 	case "remote", "hf":
 		return cmdModelsRemote(ctx, o, args[1:])
 	case "rm", "delete":
@@ -1096,20 +1104,34 @@ func cmdModelsRM(o globalOpts, args []string) int {
 	return 0
 }
 
+func modelScanRoots(o globalOpts) []string {
+	var extra []string
+	if st, err := profiles.ReadState(o.profiles); err == nil {
+		for _, d := range st.ScanDirs {
+			d = strings.TrimSpace(d)
+			if d != "" && filepath.IsAbs(d) {
+				extra = append(extra, d)
+			}
+		}
+	}
+	return models.UniqueRoots([]string{o.modelsDir}, extra)
+}
+
 func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 	fs := newSubFlagSet(&o, "models pull")
 	modelsDir := fs.String("models-dir", o.modelsDir, "bundle root directory")
 	exactDir := fs.String("dir", "", "exact target directory (overrides --models-dir/<dir>)")
 	weights := fs.String("weights", "", "specific .faf weights file")
+	replace := fs.Bool("replace", false, "atomically replace existing files after verification")
 	noRetry := fs.Bool("no-retry", false, "disable automatic retry on network drops")
 	streams := fs.Int("streams", 0, "parallel Range streams (default FAF_DL_STREAMS or 4, range 1-16)")
 	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
-		fmt.Fprintln(w, "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--streams N] [--no-retry] [--json]")
+		fmt.Fprintln(w, "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--replace] [--streams N] [--no-retry] [--json]")
 	}); !ok {
 		return code
 	}
 	if fs.NArg() != 1 {
-		emitErrorMsg(o, "faf models pull", "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--streams N] [--no-retry]")
+		emitErrorMsg(o, "faf models pull", "usage: faf models pull <id|owner/repo|https://huggingface.co/...> [--weights FILE] [--models-dir DIR | --dir DIR] [--replace] [--streams N] [--no-retry]")
 		return 2
 	}
 	streamsSet := false
@@ -1145,6 +1167,7 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 		RootDir:  *modelsDir,
 		ExactDir: *exactDir,
 		Weights:  *weights,
+		Replace:  *replace,
 		Retry:    !*noRetry,
 		Streams:  effStreams,
 		OnRetry: func(file string, offset int64, cause string, delay time.Duration) {
@@ -1187,6 +1210,14 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 		fmt.Fprintf(o.errOut, "\r\033[K[%s] %s  %.1f%% (%s / %s) %.1f MB/s",
 			ev.Phase, ev.File, pct, fmtBytes(ev.Bytes), fmtBytes(ev.Total), ev.Speed/(1024*1024))
 	}
+	if *replace {
+		oScan := o
+		oScan.modelsDir = *modelsDir
+		if err := checkModelDirReplaceSafe(ctx, o.profiles, *modelsDir, modelScanRoots(oScan), o.socket, dest); err != nil {
+			emitError(o, "faf models pull", err)
+			return 1
+		}
+	}
 	if err := models.Pull(ctx, b, opts); err != nil {
 		if !o.asJSON {
 			fmt.Fprintln(o.errOut)
@@ -1194,10 +1225,182 @@ func cmdModelsPull(ctx context.Context, o globalOpts, args []string) int {
 		emitError(o, "faf models pull", err)
 		return 1
 	}
+	mfiles := make([]models.ManifestFile, 0, len(b.Files))
+	for _, f := range b.Files {
+		mfiles = append(mfiles, models.ManifestFile{Name: f.Name, Size: f.Size, SHA256: f.SHA256})
+	}
+	trackRef := models.DefaultTrackRef(b.TrackRef)
+	if err := models.WriteManifestPath(dest, models.Manifest{
+		Repo:      b.Repo,
+		Revision:  trackRef,
+		CommitSHA: b.Revision,
+		Files:     mfiles,
+	}); err != nil && !o.asJSON {
+		fmt.Fprintf(o.errOut, "faf models pull: warning: failed to write %s: %v\n", models.MetaFile, err)
+	}
 	if o.asJSON {
 		return writeJSON(o.out, map[string]any{"ok": true, "id": b.ID, "repo": b.Repo, "revision": b.Revision, "dir": dest, "bytes": b.Size})
 	}
 	fmt.Fprintln(o.out, dest)
+	return 0
+}
+
+func cmdModelsUpdate(ctx context.Context, o globalOpts, args []string) int {
+	fs := newSubFlagSet(&o, "models update")
+	modelsDir := fs.String("models-dir", o.modelsDir, "bundle root directory")
+	weights := fs.String("weights", "", "specific .faf weights file")
+	noRetry := fs.Bool("no-retry", false, "disable automatic retry on network drops")
+	streams := fs.Int("streams", 0, "parallel Range streams (default FAF_DL_STREAMS or 4, range 1-16)")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf models update <id|dir|owner/repo> [--weights FILE] [--models-dir DIR] [--streams N] [--no-retry] [--json]")
+	}); !ok {
+		return code
+	}
+	if fs.NArg() != 1 {
+		emitErrorMsg(o, "faf models update", "usage: faf models update <id|dir|owner/repo> [--weights FILE] [--models-dir DIR] [--streams N] [--no-retry]")
+		return 2
+	}
+	ref := fs.Arg(0)
+	exactDir := ""
+	inferredWeights := *weights
+	// Resolve local directory name (with .faf-model.json or catalog entry) across all scan roots,
+	// preserving tracked branch/tag ref and installed weights filename.
+	if models.ValidDirName(ref) {
+		oScan := o
+		oScan.modelsDir = *modelsDir
+		roots := modelScanRoots(oScan)
+		for _, r := range roots {
+			candDir := filepath.Join(r, ref)
+			if root, oerr := os.OpenRoot(candDir); oerr == nil {
+				raw, rerr := root.ReadFile(models.MetaFile)
+				_ = root.Close()
+				if rerr == nil {
+					var mm models.Manifest
+					if json.Unmarshal(raw, &mm) == nil && strings.TrimSpace(mm.Repo) != "" {
+						exactDir = candDir
+						trackRef := models.DefaultTrackRef(mm.Revision)
+						if trackRef != "main" {
+							ref = "https://huggingface.co/" + mm.Repo + "/tree/" + trackRef
+						} else {
+							ref = mm.Repo
+						}
+						if inferredWeights == "" {
+							for _, mf := range mm.Files {
+								if strings.HasSuffix(mf.Name, ".faf") && mf.Name != "vision.faf" {
+									inferredWeights = mf.Name
+									break
+								}
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		if exactDir == "" {
+			for _, r := range roots {
+				if local, err := models.ScanLocalE(r); err == nil {
+					matched := false
+					for _, lm := range local {
+						if lm.Dir == fs.Arg(0) || lm.CatalogID == fs.Arg(0) {
+							if lm.CatalogID != "" {
+								ref = lm.CatalogID
+							} else if lm.Repo != "" {
+								ref = lm.Repo
+							}
+							if lm.Path != "" {
+								exactDir = filepath.Clean(lm.Path)
+							}
+							if inferredWeights == "" && lm.DefaultW != "" {
+								inferredWeights = lm.DefaultW
+							}
+							matched = true
+							break
+						}
+					}
+					if matched {
+						break
+					}
+				}
+			}
+		}
+	}
+	pullArgs := []string{"--models-dir", *modelsDir, "--replace"}
+	if exactDir != "" {
+		pullArgs = append(pullArgs, "--dir", exactDir)
+	}
+	if inferredWeights != "" {
+		pullArgs = append(pullArgs, "--weights", inferredWeights)
+	}
+	if *noRetry {
+		pullArgs = append(pullArgs, "--no-retry")
+	}
+	if *streams > 0 {
+		pullArgs = append(pullArgs, "--streams", fmt.Sprintf("%d", *streams))
+	}
+	pullArgs = append(pullArgs, ref)
+	return cmdModelsPull(ctx, o, pullArgs)
+}
+
+func cmdModelsCheckUpdates(ctx context.Context, o globalOpts, args []string) int {
+	fs := newSubFlagSet(&o, "models check-updates")
+	if ok, code := parseSubFlags(fs, &o, args, func(w io.Writer) {
+		fmt.Fprintln(w, "usage: faf models check-updates [--json]")
+	}); !ok {
+		return code
+	}
+	if fs.NArg() != 0 {
+		emitErrorMsg(o, "faf models check-updates", "usage: faf models check-updates [--json]")
+		return 2
+	}
+	roots := modelScanRoots(o)
+	var local []models.LocalModel
+	for _, r := range roots {
+		lm, _ := models.ScanLocalE(r)
+		local = append(local, lm...)
+	}
+	fallback := models.BuildFallbackTargets(local)
+	resp := models.CheckUpdates(ctx, nil, "", roots, fallback)
+	if o.asJSON {
+		return writeJSON(o.out, resp)
+	}
+	if len(resp.Models) == 0 {
+		fmt.Fprintln(o.out, "No Hugging Face-tracked local model packs found.")
+		return 0
+	}
+	avail := 0
+	for _, it := range resp.Models {
+		status := "UP TO DATE"
+		extra := ""
+		switch {
+		case it.Error != "":
+			status = "ERROR"
+			extra = it.Error
+		case it.UpdateAvailable:
+			status = "UPDATE"
+			avail++
+			if len(it.ChangedFiles) > 0 {
+				extra = "changed: " + strings.Join(it.ChangedFiles, ", ")
+			}
+			if len(it.LatestSHA) >= 7 {
+				if extra != "" {
+					extra += "  "
+				}
+				extra += "latest=" + it.LatestSHA[:7]
+			}
+		case it.Unverified:
+			status = "UNVERIFIED"
+			extra = it.Note
+		default:
+			if len(it.CurrentSHA) >= 7 {
+				extra = "sha=" + it.CurrentSHA[:7]
+			}
+		}
+		fmt.Fprintf(o.out, "%-10s %-34s ref=%-8s %s\n", status, it.Dir, it.TrackRef, extra)
+	}
+	if avail > 0 {
+		fmt.Fprintf(o.out, "%d model update(s) available. Run: faf models update <id|dir>\n", avail)
+	}
 	return 0
 }
 
@@ -1553,7 +1756,158 @@ func resolveAbsClean(p string) string {
 	if rp, err := filepath.EvalSymlinks(c); err == nil {
 		return filepath.Clean(rp)
 	}
-	return c
+	// Walk up to the deepest existing ancestor so symlink parents of non-existent
+	// targets are resolved before containment checks.
+	var suffix []string
+	cur := c
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return c
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if rp, err := filepath.EvalSymlinks(cur); err == nil {
+			res := filepath.Clean(rp)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				res = filepath.Join(res, suffix[i])
+			}
+			return filepath.Clean(res)
+		}
+	}
+}
+
+// checkModelDirReplaceSafe allows replacing files inside any allowed scan root
+// (including brand-new non-existent directories and stopped active profiles),
+// refusing reserved dirs, symlink/path escapes, unreachable supervisor state,
+// or files mapped by a running engine.
+func checkModelDirReplaceSafe(ctx context.Context, profDir, primaryRoot string, allowedRoots []string, socket, target string) error {
+	cleanTarget := filepath.Clean(target)
+	if !models.ValidDirName(filepath.Base(cleanTarget)) {
+		return fmt.Errorf("refusing to update reserved directory %q", filepath.Base(cleanTarget))
+	}
+	realTarget := resolveAbsClean(cleanTarget)
+	info, err := os.Lstat(cleanTarget)
+	exists := true
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		exists = false
+	} else {
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory", cleanTarget)
+		}
+		if rt, derr := filepath.EvalSymlinks(cleanTarget); derr == nil {
+			realTarget = filepath.Clean(rt)
+		}
+	}
+	sep := string(filepath.Separator)
+	matchedRoot := ""
+	for _, r := range allowedRoots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		absRoot, aerr := filepath.Abs(r)
+		if aerr != nil {
+			continue
+		}
+		realRoot := resolveAbsClean(absRoot)
+		if realTarget != realRoot && strings.HasPrefix(realTarget, realRoot+sep) {
+			matchedRoot = absRoot
+			break
+		}
+	}
+	if matchedRoot == "" {
+		return fmt.Errorf("refusing to update outside configured model directories")
+	}
+	for _, reserved := range []string{"prompt-cache", loras.Subdir} {
+		rr := resolveAbsClean(filepath.Join(matchedRoot, reserved))
+		if realTarget == rr || strings.HasPrefix(rr, realTarget+sep) || strings.HasPrefix(realTarget, rr+sep) {
+			return fmt.Errorf("refusing to update reserved directory %s", reserved)
+		}
+	}
+	if !exists {
+		return nil
+	}
+	// Fail closed on supervisor status errors; only ENOENT / ECONNREFUSED mean no supervisor is running.
+	if strings.TrimSpace(socket) == "" {
+		return errors.New("cannot verify whether engine is running (empty supervisor socket)")
+	}
+	st, serr := supclient.New(socket).Status(ctx)
+	if serr != nil {
+		if errors.Is(serr, os.ErrNotExist) || errors.Is(serr, syscall.ENOENT) || errors.Is(serr, syscall.ECONNREFUSED) {
+			return nil
+		}
+		return fmt.Errorf("cannot verify whether engine is running: %w", serr)
+	}
+	if !st.IsRunning() {
+		return nil
+	}
+	relBase := primaryRoot
+	if strings.TrimSpace(relBase) == "" {
+		relBase = matchedRoot
+	}
+	matchesSubtree := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw == "off" {
+			return false
+		}
+		if !strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "~/") {
+			raw = filepath.Join(relBase, raw)
+		}
+		if strings.HasPrefix(raw, "~/") {
+			if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+				raw = filepath.Join(home, raw[2:])
+			}
+		}
+		if a, aerr := filepath.Abs(raw); aerr == nil {
+			raw = a
+		}
+		absCand := filepath.Clean(raw)
+		realCand := resolveAbsClean(absCand)
+		for _, c := range []string{absCand, realCand} {
+			for _, d := range []string{cleanTarget, realTarget} {
+				if c == d || strings.HasPrefix(c, d+sep) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	checkConf := func(label string, data []byte) error {
+		kv := profiles.ParseConf(string(data), map[string]string{"lm-head-lora": "lora"})
+		for _, key := range []string{"weights", "vision", "ngram", "tokenizer", "lora"} {
+			v := strings.TrimSpace(kv[key])
+			if v == "" || v == "off" || (key == "vision" && v == "on") {
+				continue
+			}
+			if matchesSubtree(v) {
+				return fmt.Errorf("%s is currently running with %s in %s; stop the engine first", label, key, filepath.Base(cleanTarget))
+			}
+		}
+		return nil
+	}
+	activeName := profiles.Active(profDir)
+	if adata, aerr := os.ReadFile(filepath.Join(profDir, profiles.ActiveFile)); aerr == nil {
+		label := activeName
+		if label == "" {
+			label = profiles.ActiveFile
+		}
+		if err := checkConf(label, adata); err != nil {
+			return err
+		}
+	}
+	for _, p := range profiles.List(profDir) {
+		if p.Active || p.Name == activeName {
+			if data, rerr := os.ReadFile(p.Path); rerr == nil {
+				if err := checkConf(p.Name, data); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // checkModelDirDeleteSafe enforces reserved-dir, symlink, .active.conf, and

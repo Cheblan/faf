@@ -18,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -275,6 +276,85 @@ void test_shuffled_page_bit_identity_plain() {
 
     FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy stream");
     std::printf("  [PASS] test_shuffled_page_bit_identity_plain (0-ULP)\n");
+}
+
+void test_shuffled_page_attention_wmma_plain() {
+    // The WMMA attention resolves a key's page once per key chunk (gathered) or tile (dense): the paged BF16 cache
+    // against the flat one for both head groupings, 1-token and cooperative kernels, lengths around the 16-key tile,
+    // the 128-key chunk and the 256-row page. Rows past the last one hold NaN, so a stray read shows.
+    constexpr int64_t Hk = 2, D = 256, W = Hk * D, Rows = 1200, Pages = (Rows + 255) / 256;
+    constexpr int64_t PageVals = kKvPageSize * 2 * W, Stride = PageVals * 2 + 4096;  // a gap after each page
+    constexpr auto Act = kernels::Act::BF16;
+    const std::vector<int32_t> bt = {3, 0, 4, 1, 2};
+    static_assert(Pages == 5);
+    const auto h_k = make_bf16_data((size_t)(Rows * W), 7), h_v = make_bf16_data((size_t)(Rows * W), 8);
+    const float scale = 1.0f / std::sqrt((float)D);
+
+    struct Case {
+        int64_t G, T, end;   // query rows [end - T, end)
+        int64_t sel_ld = 0;  // blocks a row selects at most, 0 = dense
+    };
+    std::vector<Case> cases;
+    for (const int64_t G : {8, 12}) {
+        for (const int64_t end : {1, 16, 17, 128, 129, 255, 256, 257, 272, 513}) cases.push_back({G, 1, end});
+        cases.insert(cases.end(), {{G, 4, 258}, {G, 16, 520}, {G, 24, 300}, {G, 32, 256}, {G, 35, 290}});
+        for (const int64_t ld : {31, 32, 33})
+            for (int64_t tail = 0; tail < 4; ++tail) cases.push_back({G, 1, 1024 + tail, ld});
+        cases.insert(cases.end(), {{G, 3, 1030, 40}, {G, 16, 1100, 64}, {G, 32, 1056, 40}, {G, 35, 1199, 100}});
+    }
+    hipStream_t stream = nullptr;
+    FAF_HIP_CHECK(hipStreamCreate(&stream), "stream");
+    const auto d_bt = DeviceBuffer<int32_t>::from_host(bt, "bt");
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto [G, T, end, sel_ld] = cases[ci];
+        std::vector<uint16_t> flat_k((size_t)(end * W)), flat_v((size_t)(end * W));
+        std::vector<uint16_t> slab((size_t)(Pages * Stride / 2), 0x7fc0);
+        std::copy_n(h_k.begin(), end * W, flat_k.begin());
+        std::copy_n(h_v.begin(), end * W, flat_v.begin());
+        for (int64_t r = 0; r < end; ++r) {
+            uint16_t *row = slab.data() + bt[(size_t)(r / kKvPageSize)] * Stride / 2 + r % kKvPageSize * W;
+            std::copy_n(h_k.begin() + r * W, W, row);
+            std::copy_n(h_v.begin() + r * W, W, row + kKvPageSize * W);
+        }
+        std::mt19937 rng(300u + (unsigned)ci);
+        std::vector<int32_t> sel((size_t)(T * std::max<int64_t>(sel_ld, 1))), nsel((size_t)T);
+        for (int64_t t = 0; sel_ld && t < T; ++t) {
+            std::vector<int32_t> blocks((size_t)((end - T + t + 1) / kernels::kQsaBlock));
+            for (size_t b = 0; b < blocks.size(); ++b) blocks[b] = (int32_t)b;
+            nsel[(size_t)t] = (int32_t)(sel_ld - t % 3);
+            std::sample(blocks.begin(), blocks.end(), sel.begin() + t * sel_ld, nsel[(size_t)t], rng);  // ascending
+        }
+        const int64_t Hq = G * Hk, q_ts = Hq * 2 * D;
+        const auto h_q = make_bf16_data((size_t)(T * q_ts), 500u + (unsigned)ci, 2.0f);
+        const auto d_q = DeviceBuffer<uint16_t>::from_host(h_q, "q"), d_slab = DeviceBuffer<uint16_t>::from_host(slab, "slab");
+        const auto d_k = DeviceBuffer<uint16_t>::from_host(flat_k, "k"), d_v = DeviceBuffer<uint16_t>::from_host(flat_v, "v");
+        const auto d_sel = DeviceBuffer<int32_t>::from_host(sel, "sel");
+        const auto d_nsel = DeviceBuffer<int32_t>::from_host(nsel, "nsel");
+        const auto d_err = DeviceBuffer<uint32_t>::from_host({0, 0, 0}, "err");
+        const kernels::AttentionShape as{T, end - T, Hq, Hk, D, q_ts, 2 * D};
+        const size_t ws_bytes = sel_ld ? kernels::attention_gathered_wmma_workspace_bytes(as, sel_ld)
+                                       : kernels::attention_wmma_workspace_bytes(as);
+        DeviceBuffer<float> d_ws(ws_bytes / 4, "ws");
+        auto run = [&](const uint16_t *k, const uint16_t *v, int64_t cap, const int32_t *table, int64_t stride) {
+            DeviceBuffer<uint16_t> d_out((size_t)(T * Hq * D), "out");
+            if (sel_ld)
+                kernels::attention_gathered_wmma(d_q.get(), d_q.get() + D, k, v, cap, as, d_sel.get(), d_nsel.get(), sel_ld,
+                                                 scale, d_out.get(), d_ws.get(), ws_bytes, d_err.get(), Act, stream,
+                                                 kernels::AttnPrecision::Exact, table, stride);
+            else
+                kernels::attention_wmma(d_q.get(), d_q.get() + D, k, v, cap, as, scale, d_out.get(), d_ws.get(), ws_bytes,
+                                        Act, stream, kernels::AttnPrecision::Exact, table, stride);
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "attention");
+            return d_out.to_host();
+        };
+        const auto flat = run(d_k.get(), d_v.get(), end, nullptr, 0);
+        const auto paged = run(d_slab.get(), d_slab.get() + kKvPageSize * W, kKvPageSize, d_bt.get(), Stride);
+        FAF_CHECK(d_err.to_host()[0] == 0, "wmma paged case ", ci, ": selection flagged");
+        for (const uint16_t x : flat) FAF_CHECK((x & 0x7f80) != 0x7f80, "wmma paged case ", ci, ": non-finite output");
+        assert_exact_bytes(flat.data(), paged.data(), flat.size() * 2, ("wmma paged case " + std::to_string(ci)).c_str());
+    }
+    FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy stream");
+    std::printf("  [PASS] test_shuffled_page_attention_wmma_plain (%zu cases, 0-ULP)\n", cases.size());
 }
 
 void test_shuffled_page_bit_identity_kv8() {
@@ -845,6 +925,7 @@ int main() {
     test_branch_cache_restore_in_place();
     test_pool_lifecycle();
     test_shuffled_page_bit_identity_plain();
+    test_shuffled_page_attention_wmma_plain();
     test_shuffled_page_bit_identity_kv8();
     test_kv8_staged_2tok_g8_bit_identity();
     test_prefix_sharing_and_resurrection();

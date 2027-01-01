@@ -16,7 +16,7 @@ This document specifies the quantization geometry, `.faf` v6 binary layout, two-
   - `ngram.table`: **`19.37 GiB`** (`20,800,470,016` bytes, `160,003,584`-row, `130 B/row` `q8` PLE table, `rel_row_err_median = 0.00644`).
   - `vision.faf`: **`852.2 MiB`** (`893,612,032` bytes, `333` BF16 tensors for native image/video multimodal input).
   - **Built-in Uncensor Preset (`uncensor-spec = builtin`):** Runtime refusal-direction projection using the embedded `khimaros/hierophant` BF16 per-layer rank-1 preset (`hidden = 2048`, `n_layers = 40`, `positive_only = false`, see [`presets/qwen4-35b-a3b-uncensor/`](../presets/qwen4-35b-a3b-uncensor/)). Both `<model-id>` and `<model-id>-ablit` are always served from one weight load with isolated KV/prompt-cache keys.
-  - **Multilingual-Leak Fix (optional):** `lm-head-lora = <dir>` applies [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`peft/`, rank 29, `lora_A [29, 2048]`, 14.5 MB) to logits at run time without modifying `.faf` weights (see [CONFIGURATION.md](CONFIGURATION.md) Section 7).
+  - **Multilingual-Leak Fix (optional):** `lora = <dir>` applies [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`peft/`, v3.2 rank 37, `lora_A [37, 2048]`, ~18.5 MB) to logits at run time without modifying `.faf` weights (see [CONFIGURATION.md](CONFIGURATION.md) Section 7).
 - **Prompt Cache Isolation:** Embedded `"layout"`, `"source_fingerprint"`, and `"prebuilt_fingerprint"` headers in `.faf` v6 ensure `Qwen4MoeBackend::state_fingerprint()` (`serve/qwen_session_backend.cpp`) isolates `.pcache` and `mtp_calib_cache.json` entries across packs and checkpoints.
 
 ---

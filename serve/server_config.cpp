@@ -432,10 +432,11 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "YaRN context extension: positions as trained (262144) x this; 1 = off (RoPE as trained). A change makes "
          "the prompt cache's entries from the other setting unusable (dropped at startup)"},
         {"chunk", K::Int, 1, 16384, "8192", "prefill chunk in tokens; progress and cancellation are checked per chunk"},
-        {"chunk-shared", K::Int, 0, 16384, "512",
+        {"chunk-shared", K::Int, 0, 16384, "256",
          "prefill chunk in tokens while another slot is decoding (several slots): a slot's chunk holds the GPU, so the "
-         "other slots' decode steps run only between chunks; 0 = always the full chunk"},
-        {"prefill-yield", K::Int, 1, 16, "4",
+         "other slots' decode steps run only between chunks; text prefills run up to 2048 tokens as one chunk and let "
+         "them in once per chunk-shared tokens of it; 0 = always the full chunk"},
+        {"prefill-yield", K::Int, 1, 16, "2",
          "number of decode verify batches between exclusive prefill chunks while other slots are decoding"},
         {"share-running-prefill", K::OnOff, 0, 0, "off",
          "a text prompt whose first 1,024 tokens or more another slot is prefilling right now waits for that state "
@@ -500,8 +501,9 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"mtp-bias", K::Number, -100.0, 100.0, "0.0", "MTP cost-gating sigmoid bias shift"},
         {"mtp-lut-step-penalty", K::Number, 0.0, 1.0, "0.015", "MTP cost-gating LUT step penalty deduction"},
         {"mtp-ema-decay", K::Number, 0.01, 1.0, "0.15", "MTP cost-gating Renewal-Reward EMA smoothing factor"},
-        {"mtp-vocab-filter", K::Text, 0, 0, "en",
-         "MTP draft vocabulary filter: 'en' (default, mandatory core + English/code, lossless), "
+        {"mtp-vocab-filter", K::Text, 0, 0, "auto",
+         "MTP draft vocabulary filter (lossless): 'auto' (default: core + English/code, and the full vocabulary for a "
+         "conversation while its recent tokens are in another language), 'en' (always core + English/code), "
          "'+'-separated blocks with 'en' (eu, ru/cyrillic, zh/cn, ja/jp, ko/kr, ar/fa, other; e.g. en+ru, en+eu, en+ja), "
          "or 'all' (full vocab, slower drafting)"},
         {"draft-head-2stage", K::OnOff, 0, 0, "on",

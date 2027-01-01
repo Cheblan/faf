@@ -310,7 +310,7 @@
     },
     "mtp-vocab-filter": {
       "label": "Draft vocabulary filter",
-      "desc": "Limit fast draft tokens to selected languages without changing final output."
+      "desc": "Languages the fast draft covers (auto: follows the conversation). Never changes the final output."
     },
     "temperature": {
       "label": "Temperature",

@@ -65,6 +65,16 @@ func TestParseAndCheckAdapterConfig(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 
+	shortQwen := []byte(`{"peft_type":"LORA","r":16,"lora_alpha":32,"target_modules":["shared_expert.gate_proj","2.shared_expert.up_proj","shared_expert.down_proj"]}`)
+	if res, err := ParseAndCheckAdapterConfig(shortQwen); err != nil || !res.Compatible {
+		t.Fatalf("short Qwen shared expert targets: res=%+v err=%v", res, err)
+	}
+	for _, proj := range []string{"gate_proj", "up_proj", "down_proj"} {
+		if !ParseBaseModulePath("base_model.model.layers.2.shared_expert." + proj) {
+			t.Fatalf("rejected shared expert tensor path for %s", proj)
+		}
+	}
+
 	sharedExpAndUniform := []byte(`{
 		"peft_type":"LORA","r":64,"lora_alpha":128,"bias":"none",
 		"rank_pattern":{"21.attention.wo":64,"21.mlp.shared_experts.w2":64},

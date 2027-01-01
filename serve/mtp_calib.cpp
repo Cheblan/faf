@@ -134,6 +134,9 @@ std::optional<MtpCalibratedProfile> load_cached_profile(
         if (v_draft_b) res.hw.draft_batch_step_ms = static_cast<float>(v_draft_b->as_double("draft_batch_step_ms"));
         else res.hw.draft_batch_step_ms = res.hw.draft_step_ms;
 
+        const json::Value *v_wide = hw->find("draft_wide_extra_ms");
+        if (v_wide) res.hw.draft_wide_extra_ms = static_cast<float>(v_wide->as_double("draft_wide_extra_ms"));
+
         const json::Value *v_base = hw->find("verify_base_ms");
         if (v_base) res.hw.verify_base_ms = static_cast<float>(v_base->as_double("verify_base_ms"));
 
@@ -253,6 +256,7 @@ bool save_cached_profile(
     json::Value hw = json::Value::object();
     hw.set("draft_step_ms", json::Value::number(profile.hw.draft_step_ms));
     hw.set("draft_batch_step_ms", json::Value::number(profile.hw.draft_batch_step_ms));
+    hw.set("draft_wide_extra_ms", json::Value::number(profile.hw.draft_wide_extra_ms));
     hw.set("verify_base_ms", json::Value::number(profile.hw.verify_base_ms));
     hw.set("verify_step_ms", json::Value::number(profile.hw.verify_step_ms));
     json::Value grid = json::Value::array();

@@ -40,7 +40,11 @@ GpuArbiter::GpuArbiter(LmBackend &be)
     : be_(be),
       epoch_((size_t)be.n_seqs(), 0),
       seq_ablit_((size_t)be.n_seqs(), be.ablit_enabled()),
+      seq_wide_((size_t)be.n_seqs(), false),
       last_prefill_batch_(-prefill_yield_batches_),
+      pause_(be.prefill_pause()),
+      waiting_rows_((size_t)be.n_seqs(), 0),
+      raw_waiting_rows_((size_t)be.n_seqs(), 0),
       prefill_rows_((size_t)be.n_seqs(), 0),
       prefill_passed_((size_t)be.n_seqs(), 0),
       concurrent_((size_t)be.n_seqs(), 0),
@@ -91,13 +95,37 @@ bool GpuArbiter::others_decoding_locked(int seq) const {
     return false;
 }
 
+int64_t GpuArbiter::shared_prefill_rows_locked(int seq, int64_t rows, int64_t shared_chunk) const {
+    if (shared_chunk <= 0) return rows;
+    // Also when no slot decodes any more: the backend takes no more rows until the paused prefill goes on.
+    if (paused_seq_ >= 0 && rows < pause_.chunk) return std::min({rows, shared_chunk, pause_.nested_rows});
+    if (!others_decoding_locked(seq)) return rows;
+    return std::min(rows, std::max(shared_chunk, pause_.chunk));
+}
+
+bool GpuArbiter::fits_pause_locked(int seq) const {
+    return paused_seq_ < 0 || seq == paused_seq_ || waiting_rows_[(size_t)seq] <= pause_.nested_rows;
+}
+
+// Short prefills (< kShortPrefillFastRows attained and runnable rows) yield only 1 verify batch between chunks
+// instead of prefill_yield_batches_, so a ~550-1000-tok turn split across cs=256/512 doesn't repeatedly stall behind
+// decode. Outside a pause we check raw_waiting_rows_ so 1024..2047-row chunks still yield the full quantum.
+int64_t GpuArbiter::yield_for_locked(int seq) const {
+    const int64_t eff_rows = (paused_seq_ >= 0) ? waiting_rows_[(size_t)seq] : raw_waiting_rows_[(size_t)seq];
+    if (prefill_yield_batches_ > 1 && prefill_rows_[(size_t)seq] < kShortPrefillFastRows &&
+        eff_rows < kShortPrefillFastRows)
+        return 1;
+    return prefill_yield_batches_;
+}
+
 // Do not let a stream of new drafts and verifies reclaim every GPU turn once the decode quantum is met.
 // A hold or a decoding slot's own forward must never block the verifies that let a prefill make progress.
 bool GpuArbiter::prefill_due_locked(double now) const {
-    if (prefill_waiting_.empty() || decoding_.empty() ||
-        stats_.verify_batches - last_prefill_batch_ < prefill_yield_batches_) return false;
+    if (prefill_waiting_.empty() || decoding_.empty()) return false;
     for (int seq : prefill_waiting_)
-        if (!decoding_.count(seq) && prefill_turn_locked(seq, now)) return true;
+        if (!decoding_.count(seq) && fits_pause_locked(seq) &&
+            stats_.verify_batches - last_prefill_batch_ >= yield_for_locked(seq) && prefill_turn_locked(seq, now))
+            return true;
     return false;
 }
 
@@ -107,6 +135,8 @@ bool GpuArbiter::can_run_locked(int seq, Kind kind, double now) const {
     if (kind == Kind::Resolve || kind == Kind::Fallback) return resolving_.count(seq) > 0;
     if (!resolving_.empty()) return false;  // the batch's resolutions first (its shared workspaces)
 
+    if (kind == Kind::Prefill && !fits_pause_locked(seq)) return false;
+    if (kind == Kind::Prefill && seq == paused_seq_ && !calls_waiting_.empty()) return false;  // calls go first
     if (kind == Kind::Prefill && has_pending_verifies_locked() && !prefill_due_locked(now)) return false;
 
     // Deficit Round Robin Event-Driven Quantum Interleaving:
@@ -114,7 +144,7 @@ bool GpuArbiter::can_run_locked(int seq, Kind kind, double now) const {
     // it must yield until active decode slots complete their quantum of verify batches. Concurrent prefill slots then
     // take their turns (prefill_turn_locked), with or without decoding slots.
     if (kind == Kind::Prefill && !decoding_.count(seq)) {
-        if (others_decoding_locked(seq) && stats_.verify_batches - last_prefill_batch_ < prefill_yield_batches_) {
+        if (others_decoding_locked(seq) && stats_.verify_batches - last_prefill_batch_ < yield_for_locked(seq)) {
             return false;  // yield GPU until active decode slots run their verify batch quantum
         }
         return prefill_turn_locked(seq, now);
@@ -128,13 +158,14 @@ bool GpuArbiter::can_run_locked(int seq, Kind kind, double now) const {
 bool GpuArbiter::prefill_turn_locked(int seq, double now) const {
     // With p passes and k waiters passed over as often or more, p + k > kPrefillMaxPasses leaves no turn to give
     // away: only those k compete (several can fall due together, so this starts before p reaches the bound).
+    const auto competes = [&](int s) { return !decoding_.count(s) && fits_pause_locked(s); };
     int must = 0;
     bool due = false;  // a turn can't be given away any more
     for (int s : prefill_waiting_) {
-        if (decoding_.count(s)) continue;
+        if (!competes(s)) continue;
         const int p = prefill_passed_[(size_t)s];
         int k = 0;
-        for (int o : prefill_waiting_) k += !decoding_.count(o) && prefill_passed_[(size_t)o] >= p;
+        for (int o : prefill_waiting_) k += competes(o) && prefill_passed_[(size_t)o] >= p;
         if (p + k > kPrefillMaxPasses) due = true, must = std::max(must, p);
     }
     if (prefill_passed_[(size_t)seq] < must) return false;
@@ -143,7 +174,7 @@ bool GpuArbiter::prefill_turn_locked(int seq, double now) const {
     // so seq leaves it the GPU for a moment.
     if (!due && hold_seq_ >= 0 && now < hold_until_ && prefill_rows_[(size_t)hold_seq_] < rows) return false;
     for (int s : prefill_waiting_) {
-        if (s == seq || decoding_.count(s) || prefill_passed_[(size_t)s] < must) continue;
+        if (s == seq || !competes(s) || prefill_passed_[(size_t)s] < must) continue;
         const int64_t other = prefill_rows_[(size_t)s];
         if (other < rows || (other == rows && last_prefill_seq_ == seq)) return false;
     }
@@ -152,6 +183,33 @@ bool GpuArbiter::prefill_turn_locked(int seq, double now) const {
 
 bool GpuArbiter::poisoned_locked(int seq) const {
     return failed_ || epoch_[(size_t)seq] != failures_;
+}
+
+// One clock reading decides and sleeps: nothing signals a hold's end, so a held prefill must sleep with a deadline.
+void GpuArbiter::wait_turn_locked(std::unique_lock<std::mutex> &lock, int seq, Kind kind) {
+    for (double now = now_s(); !failed_ && !can_run_locked(seq, kind, now); now = now_s()) {
+        if (kind == Kind::Prefill && now < hold_until_)
+            cv_.wait_for(lock, std::chrono::duration<double>(hold_until_ - now));
+        else cv_.wait(lock);
+    }
+}
+
+void GpuArbiter::pause(int seq) {
+    std::unique_lock<std::mutex> lock(mu_);
+    busy_ = false;
+    paused_seq_ = seq;
+    prefill_passed_[(size_t)seq] = 0;
+    const auto waiting = prefill_waiting_.insert(seq);
+    mark_gpu_free_locked();
+    cv_.notify_all();
+    wait_turn_locked(lock, seq, Kind::Prefill);
+    cv_.wait(lock, [&] { return !busy_; });  // after a failure: the backend belongs to this thread again
+    prefill_waiting_.erase(waiting);
+    paused_seq_ = -1;
+    busy_ = true;
+    last_prefill_batch_ = stats_.verify_batches;
+    last_prefill_seq_ = seq;
+    check_ok_locked(seq);
 }
 
 bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t rows, int64_t shared_chunk) {
@@ -169,11 +227,14 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
     const double hold_left = call && seq == hold_seq_ ? hold_until_ - now_s() : 0;
     auto waiting_call = call ? calls_waiting_.insert(seq) : calls_waiting_.end();
     auto waiting_prefill = prefill ? prefill_waiting_.insert(seq) : prefill_waiting_.end();
-    // One clock reading decides and sleeps: nothing signals a hold's end, so a held prefill must sleep with a deadline.
-    for (double now = now_s(); !failed_ && !can_run_locked(seq, kind, now); now = now_s()) {
-        if (prefill && now < hold_until_) cv_.wait_for(lock, std::chrono::duration<double>(hold_until_ - now));
-        else cv_.wait(lock);
+    // Inside a pause the engine cuts a prompt's last rows again (shared_prefill_rows): what counts is what would run.
+    if (prefill) {
+        raw_waiting_rows_[(size_t)seq] = rows;
+        waiting_rows_[(size_t)seq] =
+            shared_chunk > 0 && rows < pause_.chunk ? std::min({rows, shared_chunk, pause_.nested_rows}) : rows;
     }
+    int64_t pauses = 0;
+    wait_turn_locked(lock, seq, kind);
     if (call) {
         calls_waiting_.erase(waiting_call);
     }
@@ -185,10 +246,13 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
         if (poisoned_locked(seq)) {
             cv_.notify_all();  // refused below, without running: a prefill that yielded to it has to look again
         } else if (!decoding_.count(seq)) {
-            if (shared_chunk > 0 && rows > shared_chunk && others_decoding_locked(seq)) {
+            if (shared_prefill_rows_locked(seq, rows, shared_chunk) < rows) {
+                // It had the turn inside this pause: hold it for the smaller chunk, or the paused prefill goes on.
+                if (paused_seq_ >= 0) hold_seq_ = seq, hold_until_ = now_s() + kPrefillHoldSeconds;
                 cv_.notify_all();
                 return false;
             }
+            if (shared_chunk > 0 && others_decoding_locked(seq)) pauses = (rows - 1) / shared_chunk;
             last_prefill_batch_ = stats_.verify_batches;
             last_prefill_seq_ = seq;
             prefill_rows_[(size_t)seq] += rows;
@@ -205,6 +269,7 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
     lock.unlock();
     try {
         be_.set_ablit_enabled(want_ablit);
+        if (pause_.chunk > 0) be_.pause_next_prefill(pauses, [this, seq] { pause(seq); });
         f();
     } catch (const runtime::KvPoolExhaustedError &) {
         lock.lock();
@@ -470,15 +535,19 @@ void GpuArbiter::run_draft_batch(std::unique_lock<std::mutex> &lock) {
     std::vector<int> members;
     std::vector<LmBackend::MtpDraftRun> runs;
     bool any_cands = false;
-    for (const auto &[s, d] : pending_drafts_) {
-        if (!d.done) {
-            members.push_back(s);
-            runs.push_back(d.run);
-            any_cands |= d.want_cands;
+    // The wide runs last: the head takes one launch per stretch of the same width, so a mixed batch is two launches,
+    // and the narrow runs still read the narrow rows alone.
+    for (const bool wide : {false, true}) {
+        for (const auto &[s, d] : pending_drafts_) {
+            if (!d.done && d.run.wide == wide) {
+                members.push_back(s);
+                runs.push_back(d.run);
+                any_cands |= d.want_cands;
+            }
         }
     }
     if (runs.empty()) return;
-    float draft_extra_ms = 0.0f;
+    float draft_extra_ms = runs.back().wide && hw_prof_ ? hw_prof_->draft_wide_extra_ms : 0.0f;
     for (const auto &r : runs) {
         draft_extra_ms += be_.mtp_draft_extra_ms(be_.pos(r.seq));
     }
@@ -562,6 +631,7 @@ GpuArbiter::PendingDraft GpuArbiter::draft_wait_locked(std::unique_lock<std::mut
     FAF_CHECK(!pending_drafts_.count(seq), "GpuArbiter: seq ", seq, " drafts again before previous draft finished");
     PendingDraft &me = pending_drafts_[seq];
     me.run = run;
+    me.run.wide = seq_wide_[(size_t)seq];
     me.want_cands = want_cands;
     me.since = now_s();
     me.done = false;
@@ -650,7 +720,10 @@ void GpuArbiter::reset(int seq) {
     std::unique_lock<std::mutex> lock(mu_);
     FAF_CHECK(seq >= 0 && seq < (int)epoch_.size(), "GpuArbiter::reset: seq ", seq, ", expected 0..",
                 epoch_.size() - 1);
-    cv_.wait(lock, [&] { return !busy_ && (failed_ ? concurrent_total_ == 0 : concurrent_[(size_t)seq] == 0); });
+    // A paused prefill fails first, then the whole backend can be reset.
+    cv_.wait(lock, [&] {
+        return !busy_ && (failed_ ? concurrent_total_ == 0 && paused_seq_ < 0 : concurrent_[(size_t)seq] == 0);
+    });
     busy_ = true;
     const bool whole = failed_;
     const bool drop = !whole && resolving_.count(seq) > 0;  // a request failed between its verify and its resolution
@@ -858,6 +931,11 @@ int GpuArbiter::active_drafting_count() const {
     return std::max(1, n - pending_v);
 }
 
+void GpuArbiter::set_wide_draft(int seq, bool wide) {
+    std::lock_guard<std::mutex> lock(mu_);
+    seq_wide_.at((size_t)seq) = wide;
+}
+
 void GpuArbiter::set_ablit_enabled(int seq, bool enabled) {
     std::lock_guard<std::mutex> lock(mu_);
     seq_ablit_[(size_t)seq] = enabled && be_.has_ablit();
@@ -970,6 +1048,11 @@ bool GpuArbiter::others_decoding(int seq) const {
     FAF_CHECK(seq >= 0 && seq < (int)epoch_.size(), "GpuArbiter::others_decoding: seq ", seq, ", expected 0..",
                 epoch_.size() - 1);
     return others_decoding_locked(seq);
+}
+
+int64_t GpuArbiter::shared_prefill_rows(int seq, int64_t rows, int64_t shared_chunk) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return shared_prefill_rows_locked(seq, rows, shared_chunk);
 }
 
 GpuArbiter::Stats GpuArbiter::stats() const {

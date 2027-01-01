@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -192,6 +193,9 @@ type LocalEntry struct {
 	Path          string   `json:"path"`
 	Repo          string   `json:"repo,omitempty"`
 	Revision      string   `json:"revision,omitempty"`
+	TrackRef      string   `json:"track_ref,omitempty"`
+	CommitSHA     string   `json:"commit_sha,omitempty"`
+	WeightsSHA256 string   `json:"weights_sha256,omitempty"`
 	Subfolder     string   `json:"subfolder,omitempty"`
 	SizeBytes     int64    `json:"size_bytes"`
 	Managed       bool     `json:"managed"`
@@ -208,10 +212,57 @@ type LocalEntry struct {
 
 // Meta is persisted as MetaFile (.faf-lora.json) inside managed LoRA directories.
 type Meta struct {
-	Repo         string `json:"repo"`
-	Revision     string `json:"revision"`
-	Subfolder    string `json:"subfolder,omitempty"`
-	DownloadedAt string `json:"downloaded_at"`
+	Repo          string `json:"repo"`
+	Revision      string `json:"revision"`
+	TrackRef      string `json:"track_ref,omitempty"`
+	CommitSHA     string `json:"commit_sha,omitempty"`
+	ConfigSHA256  string `json:"config_sha256,omitempty"`
+	WeightsSHA256 string `json:"weights_sha256,omitempty"`
+	WeightsSize   int64  `json:"weights_size,omitempty"`
+	Subfolder     string `json:"subfolder,omitempty"`
+	DownloadedAt  string `json:"downloaded_at"`
+}
+
+// RepoInfo holds the subset of Hugging Face /api/models/<repo> needed for update checks.
+type RepoInfo struct {
+	SHA      string         `json:"sha"`
+	Siblings []RepoSibling  `json:"siblings"`
+}
+
+// RepoSibling describes a single file entry from Hugging Face repo metadata.
+type RepoSibling struct {
+	RFilename string `json:"rfilename"`
+	BlobID    string `json:"blobId"`
+	Size      int64  `json:"size"`
+	LFS       *struct {
+		SHA256 string `json:"sha256"`
+	} `json:"lfs"`
+}
+
+// UpdateItem reports whether a locally installed LoRA has a newer revision on Hugging Face.
+type UpdateItem struct {
+	Path                string `json:"path"`
+	Dir                 string `json:"dir"`
+	Repo                string `json:"repo"`
+	Subfolder           string `json:"subfolder,omitempty"`
+	TrackRef            string `json:"track_ref"`
+	CurrentSHA          string `json:"current_sha,omitempty"`
+	LatestSHA           string `json:"latest_sha,omitempty"`
+	CurrentWeightsSHA   string `json:"current_weights_sha256,omitempty"`
+	LatestWeightsSHA    string   `json:"latest_weights_sha256,omitempty"`
+	UpdateAvailable     bool     `json:"update_available"`
+	Unverified          bool     `json:"unverified,omitempty"`
+	Note                string   `json:"note,omitempty"`
+	ChangedFiles        []string `json:"changed_files,omitempty"`
+	Error               string `json:"error,omitempty"`
+	CheckedAt           string `json:"checked_at"`
+}
+
+// UpdateCheckResponse wraps per-LoRA update status alongside rate-limit metadata.
+type UpdateCheckResponse struct {
+	Items     []UpdateItem `json:"items"`
+	RateLimit RateLimit    `json:"rate_limit"`
+	CheckedAt string       `json:"checked_at"`
 }
 
 // DownloadOpts carries optional hooks for Client.Download.
@@ -226,6 +277,7 @@ type DownloadRequest struct {
 	Repo         string `json:"repo"`
 	Revision     string `json:"revision"`
 	Subfolder    string `json:"subfolder"`
+	Dir          string `json:"dir,omitempty"` // optional existing managed dir name to update in place
 	DownloadOpts `json:"-"`
 }
 
@@ -406,11 +458,16 @@ func (c *Client) recordRateLimit(resp *http.Response) RateLimit {
 		rlResetSecs = clampReset(rlResetSecs)
 		rl.ResetSeconds = &rlResetSecs
 		rl.UpdatedAt = now.Unix()
+		if rlResetSecs <= 0 {
+			// Retry-After: 0 still halts the current batch for 1s so messages and cooldown match.
+			rlResetSecs = 1
+			rl.ResetSeconds = &rlResetSecs
+		}
 		reset := now.Add(time.Duration(rlResetSecs) * time.Second)
 		if reset.After(c.resetAt) {
 			c.resetAt = reset
 		}
-		if rlResetSecs > 0 && reset.After(c.hardUntil) {
+		if reset.After(c.hardUntil) {
 			c.hardUntil = reset
 		}
 	} else if hasRLHeader {
@@ -629,15 +686,51 @@ func DirName(repo, subfolder string) string {
 	return name
 }
 
+// ReadMetaNoFollow reads MetaFile inside dir without following symlinks on dir or MetaFile.
+func ReadMetaNoFollow(dir string) (Meta, error) {
+	di, err := os.Lstat(dir)
+	if err != nil {
+		return Meta{}, err
+	}
+	if !di.IsDir() {
+		return Meta{}, errors.New("destination is not a directory")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Meta{}, err
+	}
+	defer root.Close()
+	f, err := root.OpenFile(MetaFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return Meta{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return Meta{}, errors.New("invalid metadata file")
+	}
+	var m Meta
+	if err := json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&m); err != nil {
+		return Meta{}, err
+	}
+	return m, nil
+}
+
+// DirMatchesStrict reports whether an existing directory has a readable, non-empty
+// MetaFile (without following symlinks) matching (repo, subfolder).
+func DirMatchesStrict(dir, repo, subfolder string) bool {
+	m, err := ReadMetaNoFollow(dir)
+	if err != nil || strings.TrimSpace(m.Repo) == "" {
+		return false
+	}
+	return strings.EqualFold(m.Repo, repo) && m.Subfolder == subfolder
+}
+
 // DirMatches reports whether an existing directory's MetaFile matches (repo, subfolder).
 // Missing, unreadable, or empty metadata is treated as non-conflicting.
 func DirMatches(dir, repo, subfolder string) bool {
-	metaBytes, err := os.ReadFile(filepath.Join(dir, MetaFile))
+	m, err := ReadMetaNoFollow(dir)
 	if err != nil {
-		return true
-	}
-	var m Meta
-	if json.Unmarshal(metaBytes, &m) != nil {
 		return true
 	}
 	if m.Repo == "" && m.Subfolder == "" {
@@ -795,8 +888,11 @@ var allowedLoraTargetNames = map[string]bool{
 	"linear_attn.in_proj_b":        true,
 	"linear_attn.in_proj_a":        true,
 	"linear_attn.out_proj":         true,
+	"shared_expert.gate_proj":      true,
 	"mlp.shared_expert.gate_proj":  true,
+	"shared_expert.up_proj":        true,
 	"mlp.shared_expert.up_proj":    true,
+	"shared_expert.down_proj":      true,
 	"mlp.shared_expert.down_proj":  true,
 	"wq":                           true,
 	"wk":                           true,
@@ -850,8 +946,11 @@ var loraLayerSubpaths = map[string]bool{
 	"linear_attn.in_proj_b":           true,
 	"linear_attn.in_proj_a":           true,
 	"linear_attn.out_proj":            true,
+	"shared_expert.gate_proj":         true,
 	"mlp.shared_expert.gate_proj":     true,
+	"shared_expert.up_proj":           true,
 	"mlp.shared_expert.up_proj":       true,
+	"shared_expert.down_proj":         true,
 	"mlp.shared_expert.down_proj":     true,
 	"mlp.shared_experts.w1":           true,
 	"mlp.shared_experts.w2":           true,
@@ -1917,7 +2016,28 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 	}
 	report(DownloadProgress{Phase: "config", File: "adapter_config.json"})
 
-	cfgBytes, _, err := c.fetchConfigBytes(ctx, repo, rev, sub)
+	// Resolve ref once before fetching files so CommitSHA, adapter_config.json,
+	// and adapter_model.safetensors come from the same immutable commit.
+	trackRef := defaultTrackRef(rev)
+	fetchRev := rev
+	commitSHA := ""
+	if info, _, ierr := c.FetchRepoInfo(ctx, repo, rev); ierr == nil && info.SHA != "" {
+		commitSHA = info.SHA
+		fetchRev = info.SHA
+	} else if ierr != nil {
+		if ctx.Err() != nil {
+			return LocalEntry{}, ctx.Err()
+		}
+		var se *StatusError
+		if errors.As(ierr, &se) && (se.Status == http.StatusTooManyRequests || se.Status == http.StatusUnauthorized || se.Status == http.StatusForbidden) {
+			return LocalEntry{}, ierr
+		}
+		if isHexCommitSHA(rev) {
+			commitSHA = strings.ToLower(rev)
+		}
+	}
+
+	cfgBytes, _, err := c.fetchConfigBytes(ctx, repo, fetchRev, sub)
 	if err != nil {
 		return LocalEntry{}, err
 	}
@@ -1928,6 +2048,9 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 	if !insp.Compatible {
 		return LocalEntry{}, fmt.Errorf("incompatible LoRA: %s", strings.Join(insp.Reasons, "; "))
 	}
+
+	cfgSum := sha256.Sum256(cfgBytes)
+	cfgSHA := hex.EncodeToString(cfgSum[:])
 
 	tmpDir, err := os.MkdirTemp(managed, ".tmp-"+filepath.Base(destDir)+"-*")
 	if err != nil {
@@ -1940,10 +2063,7 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 	}
 
 	report(DownloadProgress{Phase: "weights", File: "adapter_model.safetensors"})
-	if wait := c.hardCooldownLeft(); wait > 0 {
-		return LocalEntry{}, statusErr(http.StatusTooManyRequests, "Hugging Face API rate limit reached; try again in %ds", wait)
-	}
-	weightsURL := hfResolveURL(c.baseURL(), repo, rev, sub, "adapter_model.safetensors")
+	weightsURL := hfResolveURL(c.baseURL(), repo, fetchRev, sub, "adapter_model.safetensors")
 	hreq, cancel, err := c.newHFRequest(ctx, weightsURL, 30*time.Minute)
 	if err != nil {
 		return LocalEntry{}, err
@@ -1988,6 +2108,7 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 		return LocalEntry{}, err
 	}
 	buf := make([]byte, 256<<10)
+	hWeights := sha256.New()
 	var written int64
 	for {
 		n, rerr := resp.Body.Read(buf)
@@ -2001,6 +2122,7 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 				_ = f.Close()
 				return LocalEntry{}, werr
 			}
+			_, _ = hWeights.Write(buf[:n])
 			report(DownloadProgress{Phase: "weights", File: "adapter_model.safetensors", Bytes: written, Total: total})
 		}
 		if rerr == io.EOF {
@@ -2025,11 +2147,17 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 	}
 
 	report(DownloadProgress{Phase: "finalizing", Bytes: written, Total: total})
+	weightsSHA := hex.EncodeToString(hWeights.Sum(nil))
 	metaBytes, err := json.MarshalIndent(Meta{
-		Repo:         repo,
-		Revision:     rev,
-		Subfolder:    sub,
-		DownloadedAt: time.Now().UTC().Format(time.RFC3339),
+		Repo:          repo,
+		Revision:      rev,
+		TrackRef:      trackRef,
+		CommitSHA:     commitSHA,
+		ConfigSHA256:  cfgSHA,
+		WeightsSHA256: weightsSHA,
+		WeightsSize:   written,
+		Subfolder:     sub,
+		DownloadedAt:  time.Now().UTC().Format(time.RFC3339),
 	}, "", "  ")
 	if err != nil {
 		return LocalEntry{}, fmt.Errorf("cannot encode LoRA metadata: %w", err)
@@ -2047,8 +2175,19 @@ func (c *Client) Download(ctx context.Context, managedRoot string, req DownloadR
 				return err
 			}
 		}
-		if !DirMatches(destDir, repo, sub) {
-			return statusErr(http.StatusConflict, "existing LoRA directory belongs to a different repository or subfolder")
+		if fi, err := os.Lstat(destDir); err == nil {
+			if !fi.IsDir() {
+				return statusErr(http.StatusConflict, "existing LoRA path is not a directory (refusing to follow symlink)")
+			}
+			if req.DestDir != "" {
+				if !DirMatchesStrict(destDir, repo, sub) {
+					return statusErr(http.StatusConflict, "existing LoRA directory is missing valid metadata or belongs to a different repository/subfolder")
+				}
+			} else if !DirMatches(destDir, repo, sub) {
+				return statusErr(http.StatusConflict, "existing LoRA directory belongs to a different repository or subfolder")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot inspect destination directory: %w", err)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2142,7 +2281,16 @@ func buildLocalEntry(dir, cleanManaged string, inUseFn func(dir string) []string
 		if json.Unmarshal(metaBytes, &m) == nil {
 			entry.Repo = m.Repo
 			entry.Revision = m.Revision
+			entry.TrackRef = m.TrackRef
+			entry.CommitSHA = m.CommitSHA
+			entry.WeightsSHA256 = m.WeightsSHA256
 			entry.Subfolder = m.Subfolder
+			if entry.CommitSHA == "" && isHexCommitSHA(m.Revision) {
+				entry.CommitSHA = strings.ToLower(m.Revision)
+			}
+			if entry.TrackRef == "" && m.Repo != "" {
+				entry.TrackRef = defaultTrackRef(m.Revision)
+			}
 			if m.Repo != "" {
 				if m.Subfolder != "" {
 					entry.Name = m.Repo + " / " + m.Subfolder

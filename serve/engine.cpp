@@ -4,6 +4,7 @@
 #include "serve/seq_backend.hpp"
 #include "serve/think_nudge.hpp"
 #include "serve/token_prefix.hpp"
+#include "serve/vocab_filter.hpp"
 
 #include "serve/capture.hpp"
 #include "serve/log.hpp"
@@ -1686,24 +1687,15 @@ void Engine::run(Job &job, Slot &sl) {
             return nullptr;
         };
         auto chunk_end = [&](int64_t pos, bool *was_clamped = nullptr) {
+            const PrefillImage *at_image = has_images ? block_for(pos) : nullptr;
             int64_t step = sl.be->max_chunk();
-            bool clamped = false;
-            if (options_.shared_chunk > 0 && arbiter_->others_decoding(sl.index) && options_.shared_chunk < step) {
-                step = options_.shared_chunk;
-                clamped = true;
-            }
-            if (has_images) {
-                if (const PrefillImage *im = block_for(pos)) {
-                    step = std::max(step, im->rows);
-                    clamped = false;
-                }
-            }
+            if (at_image) step = std::max(step, at_image->rows);
             int64_t end = std::min(P, pos + step);
             if (cut > pos && cut < end) end = cut;
             if (ust > pos && ust < end) end = ust;
             if (save_sys && sys > pos && sys < end) end = sys;
             if (has_images) {
-                if (const PrefillImage *im = block_for(pos)) {
+                if (const PrefillImage *im = at_image) {
                     const int64_t blk_end = im->row_start + im->rows;
                     FAF_CHECK(blk_end <= end, "Engine::run: the image block at row ", im->row_start,
                                 " ends at ", blk_end, ", past the forward end ", end, " (max chunk ",
@@ -1713,8 +1705,10 @@ void Engine::run(Job &job, Slot &sl) {
                 for (const PrefillImage &im : req.prefill_images)
                     if (im.row_start > pos && im.row_start < end) end = im.row_start;
             }
-            if (was_clamped) *was_clamped = clamped && end < P && end == pos + step;
-            return end;
+            if (at_image) return end;  // an image block is one forward beside a decoding slot too
+            const int64_t rows = arbiter_->shared_prefill_rows(sl.index, end - pos, options_.shared_chunk);
+            if (was_clamped) *was_clamped = rows < end - pos;
+            return pos + rows;
         };
         // Tells waiting slots (await_prefill) about the chunk from `pos` to `end`. They can take its state at a page
         // border (publish_shared_prefix) and at the system prompt's end (the RAM tier).
@@ -2093,15 +2087,17 @@ void Engine::run(Job &job, Slot &sl) {
         // either way; the draft side only needs the head's candidates.
         const bool leviathan = !is_greedy && sl.be->supports_draft_cands() &&
                                mtp_cfg.speculative != Options::MtpSpec::Off;
-        OnlineMtpLut &active_lut = leviathan ? mtp_lut_leviathan_ : mtp_lut_;
+        // mtp-vocab-filter auto: which rows this request's drafts are scored over. The narrow and the wide head keep
+        // their own acceptance tables, draft temperatures and head rates.
+        const bool follow_text = !options_.draft_outside.empty() && sl.be->has_mtp();
+        vocab_filter::DraftScope scope;
+        if (follow_text) sl.be->set_wide_draft(false);
         // Draft temperature per step: tuned online from counterfactual TVD overlap sum(min(p, q_scale)) over
         // verified positions; falls back to 1.15 - 0.45*T until a (regime, step_group) bucket finishes warmup.
         // Suffix drafting (serve/suffix_draft.hpp): the slot's index follows sl.seq (synced here, appended per step -
         // sl.seq only grows inside this loop).
         const bool suffix_on = options_.suffix_draft && sl.be->has_mtp();
         const int suffix_regime = is_greedy ? 0 : 1;
-        // Persists per slot/regime across turns so short tool-call turns inherit the model's observed head rate.
-        HeadRate &head_rate = sl.suffix_head_rate[suffix_regime];
         const bool has_lookup_view = suffix_on && !req.suffix_lookup_tokens.empty();
         if (suffix_on) {
             sl.suffix.sync(sl.seq);
@@ -2155,6 +2151,12 @@ void Engine::run(Job &job, Slot &sl) {
         std::vector<Sampler::TruncDist> q_store((size_t)spec_max);
         std::vector<LmBackend::MtpDraftCands> draft_cands_store;
         if (leviathan) draft_cands_store.resize((size_t)spec_max);
+        // T > 0: a draft the last round drew from open_q but left out of its verify (an end of turn, a <tool_call> in
+        // the think block, one the response format or the gate refused). Whether a draft is left out can depend on the
+        // token drawn, so sampling its position afresh is biased (with q = p an end of turn comes out with p^2, not p).
+        // It is settled against q like the others instead, on the row the position is sampled from anyway.
+        int32_t open_draft = -1;
+        const Sampler::TruncDist *open_q = nullptr;  // null: none
         for (;;) {
             if (sink.cancelled()) {
                 reason = "cancelled";
@@ -2189,6 +2191,7 @@ void Engine::run(Job &job, Slot &sl) {
                 res.completion_tokens += n;
                 res.fed_tokens += n;
                 logits = sl.be->forward_rows(ids, 1, cands, n_valid, masks_for({}));
+                open_q = nullptr;  // the row the open draft was for is gone
                 sl.seq.insert(sl.seq.end(), ids.begin(), ids.end());
                 step(kThinkingStopStep, 0, n);
             };
@@ -2266,6 +2269,7 @@ void Engine::run(Job &job, Slot &sl) {
                     res.fed_tokens += n_pref;
                     ++res.decode_forwards;
                     logits = sl.be->forward_rows(fed, 1, cands, n_valid, masks_for({}));
+                    open_q = nullptr;
                     sl.seq.insert(sl.seq.end(), fed.begin(), fed.end());
                     step(kThinkingStopStep, 0, (int64_t)fed.size());
                     continue;
@@ -2277,7 +2281,8 @@ void Engine::run(Job &job, Slot &sl) {
                 carry = -1;
             } else {
                 guard(logits, 0);
-                id = sampler.sample(logits, 0);
+                id = open_q ? sampler.verify_leviathan(logits, 0, open_draft, *open_q) : sampler.sample(logits, 0);
+                open_q = nullptr;
                 ++res.completion_tokens;
                 if (id == im_end_ || id == eot_) {
                     if (req.raw_completion && req.logprobs)
@@ -2329,6 +2334,18 @@ void Engine::run(Job &job, Slot &sl) {
                 // arbiter splits the batch in two forwards, and each slot's longer chain runs alone on the GPU.
                 const int64_t n = std::max<int64_t>(1, arbiter_->decoding_count());
                 (void)n;
+                if (follow_text && scope.update(options_.draft_outside, sl.seq, id)) {
+                    // Another head drafts from here on: the back-off's record is the old one's.
+                    sl.be->set_wide_draft(scope.wide());
+                    mtp_step0_ema = 0.65f, mtp_step0_hit_streak = 0;
+                    mtp_backoff_tier = 0, mtp_backoff_off_tokens = 0, mtp_backoff_probe_interval = 12;
+                    mtp_backoff_obs_rounds = 0, mtp_backoff_cooldown = 0;
+                }
+                const size_t scope_i = scope.wide() ? 1 : 0;
+                OnlineMtpLut &active_lut = leviathan ? mtp_lut_leviathan_[scope_i] : mtp_lut_[scope_i];
+                OnlineDraftTempTuner &draft_temp_tuner = draft_temp_tuner_[scope_i];
+                // Persists per slot/regime across turns so short tool-call turns inherit the model's observed head rate.
+                HeadRate &head_rate = sl.suffix_head_rate[scope_i][suffix_regime];
                 int64_t draft_max =
                     arbiter_->suggested_draft_max(sl.index, mtp_cfg.draft, arbiter_->backend().max_verify_rows());
                 if (active_gate == Options::MtpGateRule::Cost && mtp_backoff_obs_rounds >= 3) {
@@ -2366,7 +2383,8 @@ void Engine::run(Job &job, Slot &sl) {
                 const float sd = use_arbiter_timing ? arbiter_->scale_draft() : 1.0f;
                 const float draft_step_ms = (mtp_cfg.hw_profile.draft_step_ms > 0.0f) ? mtp_cfg.hw_profile.draft_step_ms : (sl.be ? sl.be->mtp_draft_step_ms() : kDefaultMtpDraftStepMs);
                 const int64_t cur_pos = sl.be ? sl.be->pos() : 0;
-                const float pos_draft_extra = sl.be ? sl.be->mtp_draft_extra_ms(cur_pos) : 0.0f;
+                const float pos_draft_extra = (sl.be ? sl.be->mtp_draft_extra_ms(cur_pos) : 0.0f) +
+                                              (scope.wide() ? mtp_cfg.hw_profile.draft_wide_extra_ms : 0.0f);
                 const float eff_draft_step_ms = draft_step_ms + pos_draft_extra;
                 const auto verify_cost_at = [&](int64_t rows, bool solo) {
                     return mtp_cfg.hw_profile.get_verify_cost(rows, solo) +
@@ -2475,6 +2493,7 @@ void Engine::run(Job &job, Slot &sl) {
                     avg_rb_only_ms = (float)std::clamp(avg_rb_ms - avg_d_ms, 0.0, 3.0);
                 }
 
+                int64_t drawn = 0;  // drafts drawn from the head's q: the chain's, and the one that ended it, if any
                 for (int64_t step = 0; step < steps; ++step) {
                     const int64_t k_curr = step;
                     const int m = (n_dec > 1) ? arbiter_->active_drafting_count() : 1;
@@ -2549,11 +2568,12 @@ void Engine::run(Job &job, Slot &sl) {
                     if (leviathan) {
                         const double t_draft_step =
                             req.sampling.temperature *
-                            static_cast<double>(draft_temp_tuner_.scale_for(req.sampling.temperature, step));
+                            static_cast<double>(draft_temp_tuner.scale_for(req.sampling.temperature, step));
                         d = sampler.sample_draft_cands(draft_cands.v, draft_cands.id,
                                                        LmBackend::MtpDraftCands::kCands,
                                                        draft_cands.nan, t_draft_step, &q_store[(size_t)step]);
                         draft_cands_store[(size_t)step] = draft_cands;
+                        open_draft = d, drawn = step + 1;
                     }
                     if (step == 0 && suffix_on && sfx_cap > 0 && sfx_line.src >= 0 && !(sfx_k > 0 && d == sfx[0]) &&
                         d >= 0 && d < n_valid) {
@@ -2699,6 +2719,7 @@ void Engine::run(Job &job, Slot &sl) {
                     sl.be->prefetch_ple(ids, (int64_t)ids.size() - 1);
                 }
                 const int64_t k = (int64_t)ids.size() - 1;
+                if (drawn > k) open_q = &q_store[(size_t)k];
                 if (k > 0) {
                     res.mtp_drafted_tokens += k;
                     ++res.decode_forwards;
@@ -2742,7 +2763,7 @@ void Engine::run(Job &job, Slot &sl) {
                                     p_row, draft_cands_store[(size_t)j].v, draft_cands_store[(size_t)j].id,
                                     LmBackend::MtpDraftCands::kCands, td_cf));
                             }
-                            draft_temp_tuner_.update(mtp_regime, j, overlaps);
+                            draft_temp_tuner.update(mtp_regime, j, overlaps);
                         }
                         if (v != ids[(size_t)j + 1]) {
                             if (row_ptr == &full_row_j) {
@@ -2776,6 +2797,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                     }
 
+                    if (j < k) open_q = nullptr;  // the chain stopped before the open draft's position
                     // Renewal-Reward EMA & OnlineMtpLut update after MTP verify round:
                     const int64_t acc = j;
                     if (is_auto_lut && lut_obs_n > 0) {
@@ -2948,7 +2970,9 @@ void Engine::run(Job &job, Slot &sl) {
             const float decay = mtp_cfg.ema_decay;
             ema_T = (1.0f - decay) * ema_T + decay * mtp_cfg.hw_profile.get_verify_cost(1, true);
             ema_E = (1.0f - decay) * ema_E + decay * 1.0f;
-            if (sfx_declined) head_rate.observe(1.0, (double)mtp_cfg.hw_profile.get_verify_cost(1, true), (double)decay);
+            if (sfx_declined)
+                sl.suffix_head_rate[scope.wide() ? 1 : 0][suffix_regime].observe(
+                    1.0, (double)mtp_cfg.hw_profile.get_verify_cost(1, true), (double)decay);
             arbiter_->report_slot_acceptance(sl.index, 1);
         }
         const double t_dec_end = now_s();

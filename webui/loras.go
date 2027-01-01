@@ -237,7 +237,35 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 	defer a.actionMu.Unlock()
 	a.profileMu.Lock()
 	defer a.profileMu.Unlock()
-	dirName, destDir := loras.ResolveDir(managed, repo, sub)
+	var dirName, destDir string
+	if reqDir := strings.TrimSpace(req.Dir); reqDir != "" {
+		if reqDir == "." || reqDir == ".." || strings.HasPrefix(reqDir, ".") || strings.ContainsAny(reqDir, `/\`) {
+			return fail(http.StatusBadRequest, "invalid LoRA directory name %q", reqDir)
+		}
+		dirName = reqDir
+		destDir = filepath.Join(managed, reqDir)
+		if info, serr := os.Lstat(destDir); serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				return fail(http.StatusNotFound, "LoRA directory %q not found", reqDir)
+			}
+			return fail(http.StatusBadRequest, "cannot inspect LoRA directory %q: %v", reqDir, serr)
+		} else if !info.IsDir() {
+			return fail(http.StatusBadRequest, "%s is not a directory", reqDir)
+		}
+		// Validate upfront without following symlinks so we never overwrite a manual LoRA or download 2 GiB for a mismatch.
+		meta, merr := loras.ReadMetaNoFollow(destDir)
+		if merr != nil {
+			return fail(http.StatusConflict, "%s has no valid %s metadata; refusing to overwrite manual LoRA directory", reqDir, loraMetaFile)
+		}
+		if strings.TrimSpace(meta.Repo) == "" {
+			return fail(http.StatusConflict, "%s has invalid %s metadata; refusing to overwrite", reqDir, loraMetaFile)
+		}
+		if !strings.EqualFold(meta.Repo, repo) || meta.Subfolder != sub {
+			return fail(http.StatusConflict, "%s tracks %s (subfolder %q), not %s (subfolder %q)", reqDir, meta.Repo, meta.Subfolder, repo, sub)
+		}
+	} else {
+		dirName, destDir = loras.ResolveDir(managed, repo, sub)
+	}
 	if other := a.loraInUseLocked(destDir); other != "" {
 		return fail(http.StatusConflict, "%s is currently using this LoRA; stop the engine first", other)
 	}
@@ -280,7 +308,7 @@ func (a *app) startLoraDownload(req loraDownloadRequest) error {
 			a.loras.job.State = "complete"
 			a.loras.job.Phase = ""
 			a.loras.job.File = ""
-			a.loras.job.FinishedAt = time.Now().UnixNano()
+			a.loras.job.FinishedAt = time.Now().UnixMilli()
 			a.loras.job.Error = ""
 		}
 		a.loras.mu.Unlock()
@@ -374,6 +402,29 @@ func (a *app) listLocalLoras(arch, profileName, weightsPath, modelID string) map
 		"job":           job,
 		"hf_token_set":  strings.TrimSpace(os.Getenv("HF_TOKEN")) != "",
 	}
+}
+
+func (a *app) checkLoraUpdates(ctx context.Context) loras.UpdateCheckResponse {
+	if ctx.Err() != nil {
+		return loras.UpdateCheckResponse{Items: []loras.UpdateItem{}, RateLimit: a.loras.snapshotRateLimit()}
+	}
+	val, err := a.loras.getClient().DoOnce(ctx, "check-updates", func() (any, error) {
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		managedRoot := a.loras.managedRoot(a)
+		var scanDirs []string
+		if p := a.paths(); p != nil {
+			if raw, ok := p["lora"].([]string); ok {
+				scanDirs = raw
+			}
+		}
+		entries := loras.ListLocal(scanDirs, managedRoot, nil)
+		return a.loras.getClient().CheckUpdates(flightCtx, entries), nil
+	})
+	if err != nil {
+		return loras.UpdateCheckResponse{Items: []loras.UpdateItem{}, RateLimit: a.loras.snapshotRateLimit()}
+	}
+	return val.(loras.UpdateCheckResponse)
 }
 
 func (a *app) deleteLocalLora(dirName string) error {
