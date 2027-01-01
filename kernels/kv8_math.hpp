@@ -297,6 +297,20 @@ struct PlainReader {
     int64_t W;
     const int32_t *block_table = nullptr;
     int64_t page_stride = 0;
+    // A row resolved ahead of its loads: page id << 8 | row in the page (the row itself without a page table). Page ids
+    // are below 2^23 (KvPagePool), page_stride below 2^32 (check_kv). k_at / v_at address a resolved row with no table
+    // load, so a caller that resolves its keys first has nothing to wait for between its K / V loads.
+    __device__ inline int32_t resolve(int32_t row) const {
+        return block_table ? (int32_t)((uint32_t)block_table[row >> 8] << 8 | (uint32_t)(row & 255)) : row;
+    }
+    __device__ inline const uint4 *at(const T *base, int32_t resolved, uint32_t col) const {
+        const uint32_t r = (uint32_t)resolved, rb = (uint32_t)W * (uint32_t)sizeof(T), cb = col * (uint32_t)sizeof(T);
+        const uint64_t off = block_table ? (uint64_t)(r >> 8) * (uint32_t)page_stride + ((r & 255) * rb + cb)
+                                         : (uint64_t)r * rb + cb;
+        return reinterpret_cast<const uint4 *>(reinterpret_cast<const uint8_t *>(base) + off);
+    }
+    __device__ inline const uint4 *k_at(int32_t resolved, uint32_t col) const { return at(kc, resolved, col); }
+    __device__ inline const uint4 *v_at(int32_t resolved, uint32_t col) const { return at(vc, resolved, col); }
     __device__ inline uint4 k(int64_t row, int64_t col, int64_t) const {
         if (!block_table) return *reinterpret_cast<const uint4 *>(kc + row * W + col);
         const T *p = reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(kc) +
