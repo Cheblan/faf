@@ -121,7 +121,8 @@ ActPcaPaths resolve_act_pca_paths(const std::string &weights, const std::string 
     return out;
 }
 
-// The RaBitQ verify head's configuration with the FAF_RABITQ_* overrides. prefix_dim stays -1 without FAF_RABITQ_P: the caller sets it to the model's d, and sub_e_bf16
+// The RaBitQ verify head's configuration with the FAF_RABITQ_* overrides. Called before the weights load, so a bad
+// subspace fails at once. prefix_dim stays -1 without FAF_RABITQ_P: the caller sets it to the model's d, and sub_e_bf16
 // once the basis exists.
 kernels::RabitqHeadConfig rabitq_config_from_env(int64_t default_sub_r) {
     kernels::RabitqHeadConfig c;
@@ -132,10 +133,10 @@ kernels::RabitqHeadConfig rabitq_config_from_env(int64_t default_sub_r) {
     int64_t sub_r = default_sub_r;
     if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) sub_r = std::stoll(e);
     if (sub_r > 0) {
-        FAF_CHECK(sub_r <= 1024, "startup: FAF_RABITQ_SUB_R=", sub_r, " exceeds Act-PCA rank 1024");
         c.sub_R = sub_r;
         if (const char *e = std::getenv("FAF_RABITQ_SUB_HI"); e && e[0]) c.sub_hi = std::stoll(e);
         else if (sub_r >= 128) c.sub_hi = 64;
+        kernels::check_rabitq_subspace("startup: FAF_RABITQ_SUB_R / FAF_RABITQ_SUB_HI", c.sub_R, c.sub_hi);
     }
     return c;
 }

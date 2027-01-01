@@ -1971,6 +1971,16 @@ void rabitq_rotate_host(float *v, int64_t K, const float *signs) {
     }
 }
 
+void check_rabitq_subspace(const char *who, int64_t sub_R, int64_t sub_hi) {
+    FAF_CHECK(sub_R >= 0 && sub_R <= 1024 && (sub_R % 32) == 0, who, ": bad sub_R=", sub_R,
+              " (must be a multiple of 32 in [0, 1024])");
+    FAF_CHECK(sub_hi >= 0 && sub_hi <= sub_R && (sub_hi % 32) == 0, who, ": bad sub_hi=", sub_hi,
+              " (must be a multiple of 32 in [0, sub_R=", sub_R, "])");
+    const int64_t sub_lo = sub_hi > 0 ? sub_R - sub_hi : 0;
+    FAF_CHECK((sub_lo % kSubLoBlock) == 0, who, ": bad sub_lo = sub_R - sub_hi = ", sub_R, " - ", sub_hi, " = ", sub_lo,
+              " (must be 0 or a multiple of ", kSubLoBlock, ")");
+}
+
 size_t rabitq_head_bytes(int64_t N, int64_t K, const RabitqHeadConfig &cfg) {
     const int64_t N_pad = ((N + kBlock - 1) / kBlock) * kBlock;
     const int64_t P = (cfg.prefix_dim > 0) ? cfg.prefix_dim : pick_default_prefix(N_pad, K);
@@ -2020,11 +2030,8 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     const int64_t sub_hi = (sub_R > 0) ? ((cfg.sub_hi > 0) ? cfg.sub_hi : sub_R) : 0;
     const int64_t sub_lo = sub_R - sub_hi;
     if (sub_R > 0) {
-        FAF_CHECK(cfg.sub_e_bf16 != nullptr && (sub_R % 32) == 0 && sub_R <= 1024 && sub_R < K, fn,
-                  ": bad sub_R=", sub_R, " (must be multiple of 32 in [32, min(1024, K-1)])");
-        FAF_CHECK(sub_hi >= 0 && (sub_hi % 32) == 0 && sub_hi <= sub_R, fn, ": bad sub_hi=", sub_hi);
-        FAF_CHECK(sub_lo == 0 || (sub_lo >= kSubLoBlock && (sub_lo % kSubLoBlock) == 0), fn,
-                  ": bad sub_lo=", sub_lo, " (must be 0 or multiple of 64)");
+        FAF_CHECK(cfg.sub_e_bf16 != nullptr && sub_R < K, fn, ": sub_R=", sub_R, " needs a basis and K > sub_R, K=", K);
+        check_rabitq_subspace(fn, sub_R, cfg.sub_hi);
     }
     std::vector<float> h_sub_E;
     std::vector<float> h_sub_lo_signs;

@@ -107,6 +107,24 @@ int64_t gpu_bytes() {
     return total;
 }
 
+void test_subspace_check() {
+    auto accepts = [](int64_t sub_R, int64_t sub_hi) {
+        try {
+            kernels::check_rabitq_subspace("test", sub_R, sub_hi);
+            return true;
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+    const int64_t good[][2] = {{0, 0}, {32, 0}, {96, 0}, {160, 0}, {160, 32}, {160, 96}, {160, 160}, {128, 64}, {256, 64},
+                               {512, 64}, {1024, 64}};
+    const int64_t bad[][2] = {{160, 64}, {224, 64}, {256, 32}, {100, 0}, {1056, 0}, {256, 288}, {256, 48}, {256, -64},
+                              {-32, 0}};
+    for (const auto &c : good) FAF_CHECK(accepts(c[0], c[1]), "sub_R=", c[0], " sub_hi=", c[1], " was rejected");
+    for (const auto &c : bad) FAF_CHECK(!accepts(c[0], c[1]), "sub_R=", c[0], " sub_hi=", c[1], " was accepted");
+    std::cout << "  PASS subspace split check\n";
+}
+
 void verify_config(const Q8Device &d_w, const DeviceBuffer<uint16_t> &d_x, const DeviceBuffer<float> &d_inv_T,
                    const DeviceBuffer<uint32_t> &d_err, const DeviceBuffer<kernels::EmbeddingError> &d_emb,
                    const TestRefs &ref, int64_t T, int64_t n_valid, int32_t k_thr, float margin,
@@ -570,6 +588,7 @@ int main() {
     hipStream_t stream{};
     FAF_HIP_CHECK(hipStreamCreate(&stream), "create stream");
     test_rotation_orthogonality();
+    test_subspace_check();
     test_correctness_and_edge_cases(stream);
     FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy stream");
     std::cout << "[test_rabitq_head] ALL TESTS PASSED\n";
