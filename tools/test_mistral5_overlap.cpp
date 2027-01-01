@@ -1,7 +1,9 @@
 // FAF_M5_OVERLAP=1 must not change a byte: a small random Mistral 5 (no real weights needed) runs the same decode and
 // verify forwards with the overlap off and on, and every logit and the whole exported state are compared.
-//   test_mistral5_overlap [--production] [--hash] [--replay]
+//   test_mistral5_overlap [--production] [--hash] [--replay | --pause]
 // --replay: hold overlap fixed and compare serial and batched GDP replay after partial verifies.
+// --pause: a prefill that pauses between its blocks while other slots work in the pauses, against the same calls one
+// after another.
 // --production: production widths with 16 experts (~0.4 GB file). --hash: overlap off only, print one digest per step
 // (to compare with another build).
 
@@ -35,7 +37,7 @@ struct Shape {
 };
 
 // Random weights in the encodings of the two packs: HT4 or Q8 body, Q8 latent projections and head, MXFP4 experts.
-void write_random_model(const std::string &path, const Shape &s, bool q8_body) {
+void write_random_model(const std::string &path, const Shape &s, bool q8_body, bool mtp = false) {
     const std::string pattern = "M-M*EMEM*E";  // dense, bare, DSA + MoE, GDP + MoE, ...
     const std::vector<std::string> mixers = {"M-", "M", "*E", "ME", "M", "*E"};
     const int64_t hk = s.heads_gdp, conv_c = hk * 128 * 4 + hk * 3 * 64, o = hk * 64, q_dim = 16 * 256, kv = 256;
@@ -98,6 +100,12 @@ void write_random_model(const std::string &path, const Shape &s, bool q8_body) {
         if (mixers[i][1] == 'E') moe(p, true);
         else body(p + "ffn_w1", s.hidden, s.d), body(p + "ffn_w2", s.d, s.hidden);
     }
+    if (mtp) {
+        q8("mtp.linear", s.d, 2 * s.d);
+        for (const char *n : {"mtp.norm", "mtp.norm_e", "mtp.norm_h", "mtp.0.attn_norm", "mtp.0.ffn_norm"})
+            f32(n, {s.d});
+        dsa("mtp.0."), moe("mtp.0.", false);
+    }
 
     FafWriter w(path, meta, ts);
     std::mt19937_64 rng(20261224);
@@ -145,6 +153,20 @@ void keep(std::vector<Record> &out, std::string what, const std::vector<T> &v) {
     out.push_back(std::move(r));
 }
 
+void keep_state(std::vector<Record> &out, const std::string &what, const Mistral5Session &sess,
+                const Mistral5Model &model, int s) {
+    Mistral5Snapshot snap = sess.make_snapshot(s);
+    // A KV8 tail holds the rows of the unfinished group. The rows behind them are never written, so they show
+    // whatever the memory held before.
+    const size_t half = (size_t)(kernels::kKv8Group * model.dims().kv_dim()) * 2;
+    const size_t used = (size_t)(sess.pos(s) % kernels::kKv8Group * model.dims().kv_dim()) * 2;
+    for (auto &tail : snap.kv8_tails)
+        for (size_t h = 0; h < 2; ++h) std::fill(tail.begin() + h * half + used, tail.begin() + (h + 1) * half, 0);
+    std::vector<uint8_t> st(sess.state_bytes(sess.pos(s)));
+    sess.export_state(s, snap, st.data(), st.size());
+    keep(out, what + "state of slot " + std::to_string(s), st);
+}
+
 std::vector<Record> run(const Mistral5Model &model, const std::string &tag, int slots, bool kv_q8, bool replay, bool on,
                         const std::vector<int> &row_counts) {
     setenv(replay ? "FAF_M5_BATCH_REPLAY" : "FAF_M5_OVERLAP", on ? "1" : "0", 1);
@@ -179,20 +201,223 @@ std::vector<Record> run(const Mistral5Model &model, const std::string &tag, int 
             keep(out, step + "logits", sess.forward_batch_verify(runs));
             sess.keep_verify_batch(kept);
         }
-        for (int s = 0; s < slots; ++s) {
-            Mistral5Snapshot snap = sess.make_snapshot(s);
-            // A KV8 tail holds the rows of the unfinished group. The rows behind them are never written, so they show
-            // whatever the memory held before.
-            const size_t half = (size_t)(kernels::kKv8Group * model.dims().kv_dim()) * 2;
-            const size_t used = (size_t)(sess.pos(s) % kernels::kKv8Group * model.dims().kv_dim()) * 2;
-            for (auto &tail : snap.kv8_tails)
-                for (size_t h = 0; h < 2; ++h) std::fill(tail.begin() + h * half + used, tail.begin() + (h + 1) * half, 0);
-            std::vector<uint8_t> st(sess.state_bytes(sess.pos(s)));
-            sess.export_state(s, snap, st.data(), st.size());
-            keep(out, step + "state of slot " + std::to_string(s), st);
-        }
+        for (int s = 0; s < slots; ++s) keep_state(out, step, sess, model, s);
     }
     return out;
+}
+
+enum class Extra { None, Ablit, Lora };
+
+// Slot 0 prefills in chunks. The other slots take five steps per chunk: slots 1 and 2 draft, verify and keep a part,
+// slot 3 starts over with a short prompt. With `pause`, slot 0 stops after each of its first five blocks, all scratch
+// memory is overwritten and one step runs there. Without it the steps follow the chunk. The slots share no state, so
+// every output has to be the same.
+std::vector<Record> run_pause(const Mistral5Model &model, const std::string &tag, bool kv_q8, bool ablit,
+                              const std::vector<int> &chunks, bool pause) {
+    Mistral5Session sess(model, /*capacity=*/4096, /*max_chunk=*/2048, /*n_seqs=*/4, /*use_mtp=*/true,
+                         /*pool_capacity=*/0, kv_q8);
+    const auto &dm = model.dims();
+    if (ablit) {  // for slot 0 only, switched before every call as the arbiter does
+        AblitSpec a;
+        a.hidden = dm.d, a.attn_w.assign((size_t)dm.n_blocks, 0.0f), a.mlp_w = a.attn_w;
+        a.attn_w[2] = 0.7f, a.mlp_w[3] = 0.4f;
+        a.r.assign((size_t)dm.d, 1.0f / std::sqrt((float)dm.d));
+        sess.set_ablit(a);
+    }
+    std::mt19937 rng0(7), rng(8);  // slot 0's tokens and the others'
+    const auto ids = [&](std::mt19937 &g, int64_t n) {
+        std::vector<int32_t> v((size_t)n);
+        for (auto &x : v) x = (int32_t)(g() % (uint64_t)dm.vocab);
+        return v;
+    };
+    std::vector<Record> out, others;
+    const auto keep_cands = [&](std::vector<Record> &to, const std::string &what) {
+        const auto &c = sess.candidates();
+        keep(to, what + "candidates", std::vector<kernels::LogitCand>(c.cand.begin(), c.cand.begin() + c.rows * kernels::kLogitCands));
+    };
+    sess.set_ablit_enabled(false);
+    for (int s = 1; s < 4; ++s) keep(others, tag + "first prompt", sess.forward(ids(rng, 30 + 11 * s), 1, s));
+    int step = 0;
+    const auto other_slots = [&] {
+        sess.set_ablit_enabled(false);
+        const std::string at = tag + "step " + std::to_string(step) + " ";
+        const int kind = step++ % 5;
+        if (kind == 0) {
+            sess.reset(3);
+            keep(others, at + "prompt of 100 tokens", sess.forward(ids(rng, 100), 1, 3));
+            keep(others, at + "its short tail", sess.forward(ids(rng, 9), 1, 3));
+            return keep_state(others, at, sess, model, 3);
+        }
+        const std::vector<int> rows = kind == 1 ? std::vector<int>{3, 5} : kind == 2 ? std::vector<int>{12, 13}
+                                    : kind == 3 ? std::vector<int>{1} : std::vector<int>{1, 1};
+        std::vector<std::vector<int32_t>> tok;
+        std::vector<Mistral5Session::BatchRun> runs;
+        std::vector<Mistral5Session::MtpDraftRun> drafts;
+        for (size_t i = 0; i < rows.size(); ++i) tok.push_back(ids(rng, rows[i]));
+        for (size_t i = 0; i < rows.size(); ++i) {
+            runs.push_back({(int)i + 1, tok[i]});
+            drafts.push_back({(int)i + 1, tok[i][0], 0, 1.0f, 0});
+        }
+        for (int64_t s = 0; s < 2; ++s) {  // the second draft step reads the first one's hidden state
+            for (auto &d : drafts) d.step = s;
+            for (const auto &p : sess.forward_mtp_top2_batch(drafts))
+                keep(others, at + "draft", std::vector<float>{(float)p.best, p.best_v, p.second_v, p.p_top1});
+        }
+        if (kind == 2) sess.want_candidates(dm.vocab);
+        const auto logits = sess.forward_batch_verify(runs);
+        if (kind == 2) keep_cands(others, at);
+        else keep(others, at + "logits", logits);
+        std::vector<Mistral5Session::KeepRun> kept;
+        for (size_t i = 0; i < rows.size(); ++i)
+            kept.push_back({(int)i + 1, std::max<int64_t>(1, rows[i] - 2 * (int64_t)i), kind == 4 && i == 1});
+        sess.keep_verify_batch(kept);
+    };
+    const auto steps_per_chunk = dm.n_blocks - 1;
+    for (const int T : chunks) {
+        const std::string at = tag + "pos=" + std::to_string(sess.pos(0)) + " T=" + std::to_string(T) + " ";
+        const std::vector<uint32_t> mask((size_t)(dm.vocab + 31) / 32, 0x7FFFFFFFu);
+        const kernels::LogitBiasEntry bias{0, 1, 5, 40.0f};
+        const bool cands = out.size() % 4 == 0;  // the request for them is kept on the host until the last block
+        const auto tokens = ids(rng0, T);
+        int paused = 0;
+        if (pause) {
+            sess.pause_next_prefill(steps_per_chunk, [&] {
+                ++paused;
+                sess.poison_scratch();
+                other_slots();
+                sess.poison_scratch();
+            });
+        }
+        if (cands) sess.want_candidates(dm.vocab, mask.data(), 1, (int64_t)mask.size(), &bias, 1);
+        sess.set_ablit_enabled(ablit);
+        keep(out, at + "logits", sess.forward(tokens, 1, 0));
+        if (cands) keep_cands(out, at);
+        FAF_CHECK(paused == (pause ? steps_per_chunk : 0), at, ": ", paused, " pauses");
+        for (int64_t k = 0; !pause && k < steps_per_chunk; ++k) other_slots();
+        keep_state(out, at, sess, model, 0);
+    }
+    const auto p = sess.forward_mtp_top2(0, 3, 0);
+    keep(out, tag + "slot 0 draft", std::vector<float>{(float)p.best, p.best_v, p.second_v, p.p_top1});
+    for (int s = 1; s < 4; ++s) keep_state(others, tag + "end ", sess, model, s);
+    out.insert(out.end(), others.begin(), others.end());
+    return out;
+}
+
+// Errors in a pause stay with the call that made them. Returns the number of wrong outcomes.
+int pause_errors(const Mistral5Model &model, bool kv_q8) {
+    const std::vector<int32_t> prompt(200, 7), bad_id(40, (int32_t)model.dims().vocab);
+    int bad = 0;
+    const auto expect = [&](bool ok, const char *what) {
+        if (!ok) ++bad, std::printf("WRONG: %s\n", what);
+    };
+    const auto throws = [](const auto &f) {
+        try {
+            f();
+        } catch (const std::exception &) {
+            return true;
+        }
+        return false;
+    };
+    // The pool holds slot 0's prompt, slot 1 and little else.
+    Mistral5Session sess(model, /*capacity=*/4096, /*max_chunk=*/2048, /*n_seqs=*/3, /*use_mtp=*/true,
+                         /*pool_capacity=*/1024, kv_q8);
+    std::vector<Record> want, got;
+    keep(want, "logits", sess.forward(prompt, 1, 0));
+    keep_state(want, "", sess, model, 0);
+    sess.reset(0);
+    sess.forward(std::vector<int32_t>(40, 3), 1, 1);
+    int calls = 0;
+    sess.pause_next_prefill(3, [&] {
+        ++calls;
+        sess.reset(2);
+        expect(throws([&] { sess.forward(std::vector<int32_t>(900, 5), 1, 2); }), "the pool did not run out");
+        sess.reset(2);
+        expect(throws([&] { sess.forward(std::vector<int32_t>(1025, 5), 1, 2); }), "a long forward ran in a pause");
+        sess.forward(std::vector<int32_t>(1, 3), 1, 1);
+        // Last and without a reset: slot 0 must not find this error when it goes on.
+        expect(throws([&] { sess.forward(bad_id, 1, 2); }), "a token outside the vocabulary was accepted");
+    });
+    keep(got, "logits", sess.forward(prompt, 1, 0));
+    keep_state(got, "", sess, model, 0);
+    expect(calls == 3, "not every pause was taken");
+    for (size_t i = 0; i < want.size(); ++i) expect(want[i].bytes == got[i].bytes, "slot 0 changed by another slot's errors");
+    // The prefill's own error ends it at the first pause, before another slot can see it.
+    sess.reset(0);
+    std::vector<int32_t> wrong = prompt;
+    wrong[150] = (int32_t)model.dims().vocab;
+    calls = 0;
+    sess.pause_next_prefill(3, [&] { ++calls; });
+    expect(throws([&] { sess.forward(wrong, 1, 0); }) && calls == 0, "a wrong token was not found before the pause");
+    expect(!throws([&] { sess.forward(std::vector<int32_t>(1, 3), 1, 1); }), "slot 1 reports slot 0's error");
+    // A hook that throws ends the prefill. After a reset the slot works as before.
+    sess.reset(0);
+    sess.pause_next_prefill(3, [&] { FAF_FAIL("stop"); });
+    expect(throws([&] { sess.forward(prompt, 1, 0); }), "the hook's error was lost");
+    sess.reset(0);
+    got.clear();
+    keep(got, "logits", sess.forward(prompt, 1, 0));
+    keep_state(got, "", sess, model, 0);
+    for (size_t i = 0; i < want.size(); ++i) expect(want[i].bytes == got[i].bytes, "slot 0 differs after an aborted prefill");
+    return bad;
+}
+
+// One adapter module of each kind that breaks a fused path or writes the shared LoRA scratch.
+LoraAdapter random_lora(const Mistral5Dims &dm) {
+    LoraAdapter a;
+    a.rank = 4, a.scale = 0.5f, a.fingerprint = 1, a.source = "random";
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<float> u(-0.05f, 0.05f);
+    const auto add = [&](LoraTargetKind t, int64_t block, int64_t in, int64_t out) {
+        LoraModule m;
+        m.target = t, m.layer = block, m.peft_name = "m" + std::to_string(a.modules.size()), m.hf_layout = true;
+        m.rank = a.rank, m.in_dim = in, m.out_dim = out;
+        m.a_bf16.resize((size_t)(a.rank * in)), m.b_bf16.resize((size_t)(a.rank * out));
+        for (auto &x : m.a_bf16) x = f32_to_bf16_bits(u(rng));
+        for (auto &x : m.b_bf16) x = f32_to_bf16_bits(u(rng));
+        a.modules.push_back(std::move(m));
+    };
+    add(LoraTargetKind::MistralGdpInProjQkv, 0, dm.d, dm.gdp_conv_c());
+    add(LoraTargetKind::MistralFfnW1, 0, dm.d, dm.hidden_dim);
+    add(LoraTargetKind::MistralWo, 1, dm.gdp_o_dim(), dm.d);
+    add(LoraTargetKind::MistralIdxWqB, 2, dm.d, dm.idx_heads * dm.idx_dim);
+    add(LoraTargetKind::MistralSharedW2, 2, dm.exp_hidden, dm.d);
+    add(LoraTargetKind::MistralMoeDownProj, 3, dm.d, dm.exp_latent);
+    add(LoraTargetKind::MistralMoeUpProj, 3, dm.exp_latent, dm.d);
+    return a;
+}
+
+int test_pause() {
+    struct Config {
+        bool q8_body, kv_q8;
+        Extra extra;
+        std::vector<int> chunks;
+    };
+    // 640 rows and more take the packed HT4 input, 300 and 47 do not. 256: the next chunk starts on a new KV page.
+    const std::vector<Config> configs = {{false, false, Extra::None, {256, 640, 47}}, {false, true, Extra::None, {47, 640, 300}},
+                                         {true, false, Extra::None, {256, 300}},      {true, true, Extra::None, {47, 300}},
+                                         {false, false, Extra::Ablit, {300}},         {false, false, Extra::Lora, {300}}};
+    size_t compared = 0, bad = 0;
+    for (const Config &c : configs) {
+        const std::string path =
+            (std::filesystem::temp_directory_path() / ("m5_pause_" + std::to_string(getpid()) + ".faf")).string();
+        write_random_model(path, Shape{}, c.q8_body, /*mtp=*/true);
+        Mistral5Model model(path, kernels::Act::BF16, /*allow_truncated=*/true);
+        std::filesystem::remove(path);
+        if (c.extra == Extra::Lora) model.set_lora(random_lora(model.dims()));
+        const std::string tag = std::string(c.q8_body ? "Q8" : "HT4") + (c.kv_q8 ? " kv8 " : " bf16 ") +
+                                (c.extra == Extra::Ablit ? "ablit " : c.extra == Extra::Lora ? "lora " : "");
+        if (c.extra == Extra::None && !c.q8_body) bad += (size_t)pause_errors(model, c.kv_q8);
+        const auto off = run_pause(model, tag, c.kv_q8, c.extra == Extra::Ablit, c.chunks, false);
+        const auto on = run_pause(model, tag, c.kv_q8, c.extra == Extra::Ablit, c.chunks, true);
+        FAF_CHECK(on.size() == off.size(), "different number of outputs");
+        for (size_t i = 0; i < off.size(); ++i, ++compared) {
+            if (off[i].bytes == on[i].bytes) continue;
+            ++bad;
+            std::printf("DIFFERS: %s\n", off[i].what.c_str());
+        }
+    }
+    std::printf("[%s] prefill with and without pauses: %zu outputs, %zu differ\n", bad ? "FAIL" : "PASS", compared, bad);
+    return bad != 0;
 }
 
 }  // namespace
@@ -206,7 +431,8 @@ int main(int argc, char **argv) {
             if (a == "--production") production = true;
             else if (a == "--hash") print_digests = true;
             else if (a == "--replay") replay = true;
-            else FAF_FAIL("usage: test_mistral5_overlap [--production] [--hash] [--replay]");
+            else if (a == "--pause") return test_pause();
+            else FAF_FAIL("usage: test_mistral5_overlap [--production] [--hash] [--replay | --pause]");
         }
         Shape shape;
         if (production) shape = {3072, 12288, 4096, 768, 16, 24, 1024, 2048};

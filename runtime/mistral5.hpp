@@ -258,6 +258,14 @@ public:
 
     static constexpr int64_t kMaxVerifyRows = 32;
 
+    // The next forward pauses `pauses` times, spread evenly over its blocks, and calls hook each time (serve/engine.hpp,
+    // LmBackend::pause_next_prefill). Until hook returns, the other sequences may use the session for anything but a
+    // forward of more than kPauseRows rows. Only a text prefill pauses, and only in a session of several sequences.
+    static constexpr int64_t kPauseChunk = 2048, kPauseRows = 1024;
+    void pause_next_prefill(int64_t pauses, std::function<void()> hook) { pause_next_ = {pauses, std::move(hook)}; }
+    // For tests: overwrites every buffer that a forward may use as scratch.
+    void poison_scratch();
+
     struct Candidates {
         int64_t rows = 0;
         std::vector<kernels::LogitCand> cand;
@@ -417,6 +425,8 @@ private:
                        int64_t T, bool x_rot_ready = false, bool save_verify = false);
     void run_dsa_attention(const Mistral5Model::Block &b, int dsa_layer_idx, const Segment &run, int64_t query0,
                            bool save_verify);
+    void pause_prefill(const std::function<void()> &hook);
+    void sync_and_check(const char *what);
     void resolve_verify(SeqState &st, int64_t rows);
     void catch_up_mtp(std::span<const KeepRun> runs);
     void run_mtp_batch(std::span<const MtpDraftRun> runs);
@@ -478,6 +488,12 @@ private:
     DeviceBuffer<float> logits_buf_;
     DeviceBuffer<int32_t> ids_dev_;
     DeviceBuffer<kernels::EmbeddingError> emb_err_;
+    // Take the place of streams_ and ids_dev_ while a prefill is paused. Everything else that a prefill needs after a
+    // block is per sequence or is written again before it is read.
+    DeviceBuffer<uint8_t> pause_streams_;
+    DeviceBuffer<int32_t> pause_ids_;
+    std::pair<int64_t, std::function<void()>> pause_next_;
+    bool paused_ = false;
 
     // GPU candidate & MTP pick reduction buffers
     bool want_cands_ = false;

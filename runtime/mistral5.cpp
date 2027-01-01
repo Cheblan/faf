@@ -44,6 +44,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <tuple>
+#include <utility>
 
 namespace faf {
 
@@ -667,6 +669,11 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     logits_buf_ = DeviceBuffer<float>(static_cast<size_t>(max_logits_rows_ * dm.vocab), "logits_buf");
     ids_dev_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_), "ids_dev");
     emb_err_ = DeviceBuffer<EmbeddingError>(1, "emb_err");
+    if (n_seqs_ > 1) {
+        const int64_t rows = std::min(max_chunk_, kPauseRows);
+        pause_streams_ = alloc_act(rows * dm.num_res * dm.d, "pause_streams");
+        pause_ids_ = DeviceBuffer<int32_t>(static_cast<size_t>(rows), "pause_ids");
+    }
     mtp_pick_dev_ = DeviceBuffer<MtpPick>(kMaxVerifyRows, "mtp_pick");
     inv_T_dev_ = DeviceBuffer<float>(kMaxVerifyRows, "inv_T");
     zero_err_ = DeviceBuffer<uint32_t>(3, "zero_err");
@@ -2537,7 +2544,9 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                                                  std::vector<std::vector<float>> *out_block_residuals, Segments runs) {
     const int64_t T = static_cast<int64_t>(ids.size());
     SeqState &st = seqs_.at(static_cast<size_t>(seq));
-    FAF_CHECK(T > 0 && T <= max_chunk_, "Mistral5Session::forward: invalid T=", T);
+    FAF_CHECK(T > 0 && T <= (paused_ ? std::min(max_chunk_, kPauseRows) : max_chunk_),
+              "Mistral5Session::forward: invalid T=", T, paused_ ? " inside a paused prefill" : "");
+    const auto [pauses, pause_hook] = std::exchange(pause_next_, {});
     FAF_CHECK(n_logits >= 0 && n_logits <= T, "Mistral5Session::forward: invalid n_logits");
 
     const auto &dm = model_.dims();
@@ -2649,7 +2658,11 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     }
     bool next_mixer_ready = false;
     const bool allow_cross_fuse = (T > 32 && act == Act::BF16 && !out_block_residuals);
+    const bool can_pause = pauses > 0 && T > 32 && !save_verify && !image && !out_block_residuals && !paused_ &&
+                           n_seqs_ > 1 && !prof_.enabled;
     for (int64_t i = 0; i < dm.n_blocks; ++i) {
+        const bool pause_after = can_pause && i + 1 < dm.n_blocks &&
+                                 (i + 1) * (pauses + 1) / dm.n_blocks != i * (pauses + 1) / dm.n_blocks;
         const bool no_ablit_pair =
             !ablit_active() || (ablit_->attn_w[static_cast<size_t>(i)] == 0.0f &&
                         ablit_->mlp_w[static_cast<size_t>(i)] == 0.0f &&
@@ -2659,7 +2672,9 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                                     model_.lora().has_any_of(f_sub_i, {LoraTargetKind::MistralFfnW1, LoraTargetKind::MistralFfnW2});
         const bool has_shared_lora_i = model_.has_hidden_lora() && f_sub_i >= 0 &&
                                        model_.lora().has_any_of(f_sub_i, {LoraTargetKind::MistralSharedW1, LoraTargetKind::MistralSharedW2});
-        const bool can_fuse_next = allow_cross_fuse && no_ablit_pair && (i + 1 < dm.n_blocks);
+        // Before a pause the residual write and the next block's read run as two kernels. The fused one would leave
+        // x_buf_, s_in_buf_ and the rotated input live as well.
+        const bool can_fuse_next = allow_cross_fuse && no_ablit_pair && (i + 1 < dm.n_blocks) && !pause_after;
         const Mistral5Model::Block *nb = can_fuse_next ? &model_.block(i + 1) : nullptr;
         const Mistral5BlockInfo *ni = can_fuse_next ? &dm.blocks[static_cast<size_t>(i + 1)] : nullptr;
         const bool will_fuse_next =
@@ -2674,6 +2689,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
         run_block(runs, i, T, save_verify, next_mixer_ready, will_fuse_next ? nb : nullptr,
                   will_fuse_next ? ni : nullptr);
         next_mixer_ready = will_fuse_next;
+        if (pause_after) pause_prefill(pause_hook);
         if (out_block_residuals) {
             std::vector<uint16_t> host_s(static_cast<size_t>(dm.num_res * dm.d));
             const size_t last_off = static_cast<size_t>((T - 1) * dm.num_res * dm.d) * elem_bytes_;
@@ -2976,6 +2992,12 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
     if (!save_verify) truncate_rows(st, st.pos);
     prof_.end_and_report();
     vprof.mark_stop_before_sync();
+    sync_and_check("Mistral5Session::forward");
+    return out_logits;
+}
+
+void Mistral5Session::sync_and_check(const char *what) {
+    const auto &dm = model_.dims();
     EmbeddingError err_host{};
     FAF_HIP_CHECK(hipMemcpyAsync(&err_host, emb_err_.get(), sizeof(err_host), hipMemcpyDeviceToHost, stream_),
                     "emb_err d2h");
@@ -2987,12 +3009,67 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                         "kv8_err d2h");
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "forward sync");
-    vprof.finish_after_sync();
+    VerifyProfiler::instance().finish_after_sync();
     report_embedding_error(err_host, dm.vocab);
     for (int d = 0; kv_q8_ && d < dm.n_dsa; ++d) {
-        report_kv8_error(kv8_err_host.data() + static_cast<size_t>(d) * 3, "Mistral5Session::forward");
+        report_kv8_error(kv8_err_host.data() + static_cast<size_t>(d) * 3, what);
     }
-    return out_logits;
+}
+
+// Between two blocks of a prefill, the second not started. The rows live on in the sequence's own state, in streams_ and
+// in ids_dev_ (the MTP catch-up reads the ids again).
+void Mistral5Session::pause_prefill(const std::function<void()> &hook) {
+    // The error words are shared: a forward inside the pause would report this prefill's errors as its own, and a
+    // reset would clear them. So they are checked here and start clean afterwards.
+    sync_and_check("Mistral5Session::forward, before a pause");
+    // What this forward still reads after its last block: the request for its own logits, and the ablit switch.
+    const auto host = [&] {
+        return std::tie(want_cands_, want_shortlist_, rq_k_thr_, rq_seed_clamp_k_, rq_margin_, cand_n_valid_,
+                        mask_bits_host_, mask_rows_, mask_words_, bias_host_, ablit_enabled_);
+    };
+    const auto mine = std::apply([](const auto &...v) { return std::make_tuple(v...); }, host());
+    want_cands_ = want_shortlist_ = false;
+    const auto flip = [&] {
+        std::swap(streams_, pause_streams_);
+        std::swap(ids_dev_, pause_ids_);
+        paused_ = !paused_;
+    };
+    flip();
+    try {
+        hook();
+    } catch (...) {
+        flip();
+        throw;
+    }
+    flip();
+    host() = mine;
+    reset_embedding_error(emb_err_.get(), stream_);
+}
+
+void Mistral5Session::poison_scratch() {
+    FAF_HIP_CHECK(hipStreamSynchronize(stream_), "poison sync");
+    const auto fill = [&](void *p, size_t bytes) {
+        if (bytes) FAF_HIP_CHECK(hipMemsetAsync(p, 0xFF, bytes, stream_), "poison");  // NaN as BF16, FP16 and FP32
+    };
+    const auto one = [&](auto &b) {
+        if (b.size()) fill(b.get(), b.size() * sizeof(*b.get()));  // what this model doesn't use was never allocated
+    };
+    const auto each = [&](auto &...b) { (one(b), ...); };
+    each(streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_, gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_,
+         gdp_normed_, gdp_beta_, gdp_g_, verify_h_post_, kv8_stage_, dsa_qkv_, dsa_q_, dsa_ao_, idx_q_in_, idx_q_,
+         idx_k_, idx_w_, idx_scores_, idx_topk_, idx_topk_ws_, dsa_split_ws_, ffn_mid_, moe_logits_, moe_weights_,
+         moe_partial_, moe_ids_, moe_lat_, moe_h_, moe_e_acc_, moe_ws_, shared_lora_h_, mtp_emb_batch_, mtp_h_batch_,
+         mtp_cat_batch_, x_packed_, expand_ws_, logits_buf_, ids_dev_, gather_lm_src_, cand_dev_, cand_ws_, draft2s_ws_,
+         rabitq_ws_, rabitq_umiss_dev_, mask_dev_, bias_dev_, mtp_pick_dev_, inv_T_dev_, lora_z_, routed_lora_z_);
+    for (auto *v : {&verify_gdp_proj_, &verify_gdp_db_, &verify_dsa_kv_})
+        for (auto &b : *v) each(b);
+    fill(ht4_sc_.x_f16, ht4_sc_.x_cap * sizeof(uint16_t));
+    fill(ht4_sc_.y_f32, ht4_sc_.y_cap * sizeof(float));
+    fill(ht4_sc_.x_packed_f16, ht4_sc_.x_packed_cap * sizeof(uint16_t));
+    fill(ht4_sc_.w_exp_f16, ht4_sc_.w_exp_cap * sizeof(uint16_t));
+    fill(moe_ht3_sc_.x_f16, moe_ht3_sc_.x_cap * sizeof(uint16_t));
+    fill(moe_ht3_sc_.y_f32, moe_ht3_sc_.y_cap * sizeof(float));
+    FAF_HIP_CHECK(hipStreamSynchronize(stream_), "poison sync");
 }
 
 void Mistral5Session::run_embedding_lookup(const int32_t *ids, int64_t n, void *out, int64_t copies,
