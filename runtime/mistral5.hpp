@@ -229,7 +229,7 @@ struct Mistral5Snapshot {
 
 class Mistral5Session {
 public:
-    static constexpr bool kHasRot6 = false;  // the attention paths for KvFormat::Rot6 are still missing
+    static constexpr bool kHasRot6 = true;
     Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs = 1,
                     bool use_mtp = true, int64_t pool_capacity = 0, KvFormat kv = KvFormat::Act);
     ~Mistral5Session();
@@ -431,6 +431,8 @@ private:
                        int64_t T, bool x_rot_ready = false, bool save_verify = false);
     void run_dsa_attention(const Mistral5Model::Block &b, int dsa_layer_idx, const Segment &run, int64_t query0,
                            bool save_verify);
+    void write_mtp_kv(const SeqState &st, const uint8_t *kv, int64_t T, int64_t pos0);
+    void write_rot6(const SeqState &st, int dsa_layer_idx, const uint8_t *kv, int64_t ts, int64_t T, int64_t pos0);
     void pause_prefill(const std::function<void()> &hook);
     void sync_and_check(const char *what);
     void resolve_verify(SeqState &st, int64_t rows);
@@ -473,8 +475,8 @@ private:
     DeviceBuffer<float> gdp_beta_, gdp_g_;
     std::vector<DeviceBuffer<uint8_t>> verify_gdp_proj_, verify_gdp_db_, verify_dsa_kv_;
     DeviceBuffer<uint8_t> verify_h_post_;
-    DeviceBuffer<uint8_t> kv8_stage_;
-    DeviceBuffer<uint32_t> kv8_err_;
+    DeviceBuffer<uint8_t> kv_stage_;  // a BF16 copy of the quantized rows for prefill kernels, K then V
+    DeviceBuffer<uint32_t> kv_err_;  // of the quantized formats, 3 words a layer
     DeviceBuffer<uint8_t> dsa_qkv_, dsa_q_, dsa_ao_;
     DeviceBuffer<uint8_t> idx_q_in_, idx_q_, idx_k_;
     DeviceBuffer<float> idx_w_;

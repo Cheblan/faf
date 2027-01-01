@@ -52,53 +52,59 @@ int main(int argc, char **argv) {
 
         // 2. 4-block real-weights Mistral 5 forward
         Mistral5Model model(faf_path, kernels::Act::BF16, /*allow_truncated=*/true);
-        Mistral5Session sess(model, /*capacity=*/256, /*max_chunk=*/64, /*n_seqs=*/1);
-
         std::vector<int32_t> prompt = {1};  // <s>
         auto p_ids = tok.encode("The capital of France is");
         prompt.insert(prompt.end(), p_ids.begin(), p_ids.end());
 
-        // Prefill all tokens at once
-        auto logits_pf = sess.forward(prompt, /*n_logits=*/1, /*seq=*/0);
-        FAF_CHECK(logits_pf.size() == static_cast<size_t>(model.dims().vocab), "bad logits size");
+        std::vector<float> dump;  // the prefill's logits with BF16 K/V
+        for (const KvFormat kv : {KvFormat::Act, KvFormat::Rot6}) {
+            Mistral5Session sess(model, /*capacity=*/256, /*max_chunk=*/64, /*n_seqs=*/1, /*use_mtp=*/true,
+                                 /*pool_capacity=*/0, kv);
 
-        // Save snapshot after prompt[:-1] and test 1-by-1 incremental decode + snapshot restore
-        sess.reset(0);
-        Mistral5Snapshot snap = sess.make_snapshot(0);
-        std::vector<float> logits_dec;
-        for (size_t i = 0; i < prompt.size(); ++i) {
-            if (i + 1 == prompt.size()) sess.save_snapshot(snap, 0);
-            logits_dec = sess.forward({prompt[i]}, /*n_logits=*/(i + 1 == prompt.size()) ? 1 : 0, /*seq=*/0);
+            // Prefill all tokens at once
+            auto logits_pf = sess.forward(prompt, /*n_logits=*/1, /*seq=*/0);
+            FAF_CHECK(logits_pf.size() == static_cast<size_t>(model.dims().vocab), "bad logits size");
+
+            // Save snapshot after prompt[:-1] and test 1-by-1 incremental decode + snapshot restore
+            sess.reset(0);
+            Mistral5Snapshot snap = sess.make_snapshot(0);
+            std::vector<float> logits_dec;
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                if (i + 1 == prompt.size()) sess.save_snapshot(snap, 0);
+                logits_dec = sess.forward({prompt[i]}, /*n_logits=*/(i + 1 == prompt.size()) ? 1 : 0, /*seq=*/0);
+            }
+
+            // Restore snapshot before last token and re-run last token -> must be bit-identical to logits_dec!
+            sess.restore_snapshot(snap, 0);
+            auto logits_replay = sess.forward({prompt.back()}, /*n_logits=*/1, /*seq=*/0);
+
+            double dot = 0.0, np = 0.0, nd = 0.0;
+            float max_replay = 0.0f;
+            for (size_t i = 0; i < logits_pf.size(); ++i) {
+                dot += static_cast<double>(logits_pf[i]) * logits_dec[i];
+                np += static_cast<double>(logits_pf[i]) * logits_pf[i];
+                nd += static_cast<double>(logits_dec[i]) * logits_dec[i];
+                max_replay = std::max(max_replay, std::abs(logits_dec[i] - logits_replay[i]));
+            }
+            double cos_pf_dec = dot / (std::sqrt(np) * std::sqrt(nd));
+
+            auto top1 = [](const std::vector<float> &v) {
+                return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
+            };
+            int32_t t_pf = top1(logits_pf), t_dec = top1(logits_dec), t_rep = top1(logits_replay);
+            std::printf("[4BLK %s] prefill top1=%d ('%s'), decode top1=%d, replay top1=%d, cos(pf,dec)=%.6f, "
+                        "max|dec-replay|=%.3e\n",
+                        kv_format_name(kv), t_pf, tok.token_bytes(t_pf).c_str(), t_dec, t_rep, cos_pf_dec, max_replay);
+            FAF_CHECK(cos_pf_dec > 0.999, "prefill vs decode cosine too low: ", cos_pf_dec);
+            FAF_CHECK(max_replay == 0.0f, "snapshot replay not bit-identical: ", max_replay);
+
+            if (kv == KvFormat::Act) dump = std::move(logits_pf);
         }
-
-        // Restore snapshot before last token and re-run last token -> must be bit-identical to logits_dec!
-        sess.restore_snapshot(snap, 0);
-        auto logits_replay = sess.forward({prompt.back()}, /*n_logits=*/1, /*seq=*/0);
-
-        double dot = 0.0, np = 0.0, nd = 0.0;
-        float max_replay = 0.0f;
-        for (size_t i = 0; i < logits_pf.size(); ++i) {
-            dot += static_cast<double>(logits_pf[i]) * logits_dec[i];
-            np += static_cast<double>(logits_pf[i]) * logits_pf[i];
-            nd += static_cast<double>(logits_dec[i]) * logits_dec[i];
-            max_replay = std::max(max_replay, std::abs(logits_dec[i] - logits_replay[i]));
-        }
-        double cos_pf_dec = dot / (std::sqrt(np) * std::sqrt(nd));
-
-        auto top1 = [](const std::vector<float> &v) {
-            return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
-        };
-        int32_t t_pf = top1(logits_pf), t_dec = top1(logits_dec), t_rep = top1(logits_replay);
-        std::printf("[4BLK] prefill top1=%d ('%s'), decode top1=%d, replay top1=%d, cos(pf,dec)=%.6f, "
-                    "max|dec-replay|=%.3e\n",
-                    t_pf, tok.token_bytes(t_pf).c_str(), t_dec, t_rep, cos_pf_dec, max_replay);
-        FAF_CHECK(cos_pf_dec > 0.999, "prefill vs decode cosine too low: ", cos_pf_dec);
-        FAF_CHECK(max_replay == 0.0f, "snapshot replay not bit-identical: ", max_replay);
 
         if (!dump_path.empty()) {
             std::ofstream ofs(dump_path, std::ios::binary);
-            ofs.write(reinterpret_cast<const char *>(logits_pf.data()),
-                      static_cast<std::streamsize>(logits_pf.size() * sizeof(float)));
+            ofs.write(reinterpret_cast<const char *>(dump.data()),
+                      static_cast<std::streamsize>(dump.size() * sizeof(float)));
         }
         std::printf("ALL MISTRAL 5 RUNTIME TESTS PASSED!\n");
         return 0;

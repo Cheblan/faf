@@ -103,6 +103,11 @@ Mistral 5 Nano stores `K` and `V` (`kv_dim = 256`) for its 8 stem DSA layers in 
 - **Pool Footprint:** **`7.75 GiB`** per 1M-token pool (**`15.50 GiB`** per 2M-token pool) vs. `12.75 GiB` / `25.50 GiB` in `BF16`.
 - **Accuracy vs. `BF16` KV:** **`Mean KLD = 0.00138`**, **`100%` Top-5**, **`5 / 5`** on **128K 5-Needle NIAH** (`CRITICAL SECRET RECORD / PASSCODE`), and `100.000%` `raw == MTP` `0-ULP` SHA-256 bit-identity.
 
+### `--kv-cache rot6` (`kernels/rot6.hpp`)
+`K` and `V` of the 8 stem layers and of `mtp_dsa` in 6-bit codes after a rotation; `k_idx` stays in `BF16`. Each query rotates `Q` once and turns the attention output back once.
+- **Pool footprint (computed):** `5.66 GiB` per 1M-token pool. A prefill of 32 rows or more attends over a `BF16` copy of the rows so far, a scratch buffer allocated at startup: `1 KiB` per token of `slot-capacity` (`256 MiB` at 262,144, `1 GiB` at 1,048,576), shared by all slots. Decode and verify read the codes directly.
+- **Needs** `BF16` activations. Accuracy on the real weights and speed: not measured yet.
+
 ---
 
 ## 4. Runtime Uncensor Preset (`presets/mistral5-nano-uncensor/`, built-in)

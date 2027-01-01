@@ -19,6 +19,7 @@
 #include "kernels/moe_router.hpp"
 #include "kernels/norm.hpp"
 #include "kernels/residual.hpp"
+#include "kernels/rot6_math.hpp"
 #include "kernels/vision.hpp"
 #include "kernels/wide_residual.hpp"
 #include "runtime/device_buffer.hpp"
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace faf;
@@ -931,6 +933,164 @@ void test_dsa_tiled_bit_identity(hipStream_t stream) {
                 static_cast<long long>(values));
 }
 
+// Sparse attention over a rot6 store. The reference is the BF16 kernel of the same kind on rows that the host codec
+// encoded and decoded, so the outputs must be equal bit for bit: tiled (FP32 partials too), one key at a time, and the
+// WMMA kernel on the expanded copy. Nothing bounds this model's K, so most rows carry outliers of some kind.
+void test_dsa_rot6(hipStream_t stream) {
+    constexpr int64_t H = 16, D = 256, P = 256, kRows = 1024, kMaxT = 40;
+    const float scale = 1.0f / 16.0f;
+    std::mt19937 rng(66);
+    std::normal_distribution<float> normal;
+    std::vector<uint16_t> h_k(kRows * D), h_v(kRows * D), h_q(kMaxT * H * D);
+    for (int64_t r = 0; r < kRows; ++r)
+        for (int64_t d = 0; d < D; ++d) {
+            float k = normal(rng), v = normal(rng);
+            switch (r % 8) {
+            case 1: if (d % 32 == 0) k = (d % 64 ? -1.f : 1.f) * (50.f + 45.f * (float)((r * 17 + d) % 11)); break;  // 50..500
+            case 2: if (d == r % D) k = -3e4f, v = 2e3f; break;  // one value far above the rest
+            case 3: k += 20.f, v -= 7.f; break;                  // an offset
+            case 4: k *= 1e-3f, v *= 1e4f; break;
+            case 5: if (r % 16 == 5) k = v = 0.f; break;
+            case 6: k = d % 3 ? 0.f : 300.f * k; break;
+            }
+            h_k[r * D + d] = f32_to_bf16(k), h_v[r * D + d] = f32_to_bf16(v);
+        }
+    for (auto &q : h_q) q = rng() % 20 == 0 ? 0x8000 : f32_to_bf16(0.05f * normal(rng));
+
+    // What every reader must see.
+    std::vector<uint16_t> ref_k(kRows * D), ref_v(kRows * D);
+    for (int64_t r = 0; r < kRows; ++r)
+        for (const bool v : {false, true}) {
+            uint8_t codes[kRot6KRow];
+            uint16_t sc = 0;
+            FAF_CHECK(rot6_math::encode_head((v ? h_v : h_k).data() + r * D, codes, sc), "row ", r, " can't be stored");
+            rot6_math::decode_head(codes, sc, (v ? ref_v : ref_k).data() + r * D);
+        }
+    auto d_k = DeviceBuffer<uint16_t>::from_host(h_k, "k"), d_v = DeviceBuffer<uint16_t>::from_host(h_v, "v");
+    auto d_rk = DeviceBuffer<uint16_t>::from_host(ref_k, "ref k"), d_rv = DeviceBuffer<uint16_t>::from_host(ref_v, "ref v");
+    auto d_q = DeviceBuffer<uint16_t>::from_host(h_q, "q");
+    DeviceBuffer<uint16_t> d_qr(h_q.size(), "rotated q");
+    rot6_rotate(d_q.get(), H * D, D, d_qr.get(), H * D, D, kMaxT, H, Act::BF16, stream);
+
+    auto d_bt = DeviceBuffer<int32_t>::from_host({5, 2, 7, 0}, "bt");
+    const int64_t stride = static_cast<int64_t>(rot6_bytes(P, 1)) + 4096;
+    DeviceBuffer<uint8_t> d_pool(8 * stride, "pool"), d_flat(rot6_bytes(kRows, 1), "flat store");
+    DeviceBuffer<uint32_t> d_err(3, "err");
+    FAF_HIP_CHECK(hipMemsetAsync(d_err.get(), 0, 12, stream), "z");
+    FAF_HIP_CHECK(hipMemsetAsync(d_pool.get(), 0xff, d_pool.size(), stream), "fill");
+    const Rot6View paged{d_pool.get(), P, 1, d_bt.get(), stride}, flat{d_flat.get(), kRows, 1};
+    for (const Rot6View &kv : {paged, flat})
+        rot6_commit(d_k.get(), d_v.get(), D, D, kRows, 0, const_cast<uint8_t *>(kv.store), kv.capacity, 1, Act::BF16,
+                    d_err.get(), stream, kv.block_table, kv.page_stride);
+
+    const auto relative = [](const std::vector<uint16_t> &a, const std::vector<uint16_t> &ref) {
+        double e = 0, n = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double x = bf16_to_f32(ref[i]), d = x - bf16_to_f32(a[i]);
+            e += d * d, n += x * x;
+        }
+        return std::sqrt(e / n);
+    };
+    int64_t values = 0;
+    double worst_order = 0, worst_quality = 0, not_turned_back = 1e9;
+    const auto check = [&](int64_t T, int64_t pos0, int64_t topk) {
+        const std::string at = " T=" + std::to_string(T) + " pos0=" + std::to_string(pos0) + " topk=" + std::to_string(topk);
+        std::vector<int32_t> h_tk(T * topk, -1);
+        for (int64_t t = 0; t < T; ++t) {
+            const int32_t p = static_cast<int32_t>(pos0 + t);
+            if (p + 1 <= topk) continue;
+            std::vector<int32_t> all(p + 1);
+            for (int32_t i = 0; i <= p; ++i) all[i] = i;
+            std::shuffle(all.begin(), all.end(), rng);
+            all[0] = p;  // the query's own row, stored like the rest
+            if (t % 3 == 1) all[1] = p + 1, all[topk - 1] = -1;  // no such key
+            std::copy_n(all.begin(), topk, &h_tk[t * topk]);
+        }
+        auto d_tk = DeviceBuffer<int32_t>::from_host(h_tk, "tk");
+        const size_t n_ws = dsa_mqa_split_workspace_bytes(T, H, D) / sizeof(float);
+        DeviceBuffer<uint16_t> out(T * H * D, "out");
+        DeviceBuffer<float> ws(n_ws, "ws");
+        const auto run = [&](const auto &attend) {
+            FAF_HIP_CHECK(hipMemsetAsync(out.get(), 0x7f, out.size() * 2, stream), "fill");
+            FAF_HIP_CHECK(hipMemsetAsync(ws.get(), 0x7f, n_ws * 4, stream), "fill");
+            attend();
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+            return out.to_host();
+        };
+        const auto bf16 = [&](const uint16_t *q, const uint16_t *k, const uint16_t *v) {
+            return run([&] {
+                dsa_mqa_attention(q, k, v, d_tk.get(), out.get(), T, pos0, H, D, topk, scale, Act::BF16, stream);
+            });
+        };
+        const auto want = bf16(d_qr.get(), d_rk.get(), d_rv.get());  // T < 32: one key at a time; else WMMA
+        std::vector<uint16_t> one_key;
+        for (const Rot6View &kv : {paged, flat}) {
+            const char *pages = kv.block_table ? "paged" : "flat";
+            one_key = run([&] {
+                dsa_mqa_attention_rot6(d_qr.get(), kv, d_tk.get(), out.get(), T, pos0, H, D, topk, scale, Act::BF16,
+                                       stream);
+            });
+            if (T < 32) {
+                FAF_CHECK(one_key == want, "rot6 one key at a time, ", pages, at, ": differs from decoded rows");
+            } else {
+                const int64_t rows = pos0 + T;
+                DeviceBuffer<uint16_t> sk(rows * D, "sk"), sv(rows * D, "sv");
+                rot6_expand(kv, 0, rows, sk.get(), sv.get(), stream);
+                FAF_CHECK(bf16(d_qr.get(), sk.get(), sv.get()) == want, "rot6 expanded, ", pages, at,
+                          ": differs from decoded rows");
+            }
+            if (T <= 16 && pos0 + 1 >= 32) {
+                const auto a = run([&] {
+                    FAF_CHECK(dsa_mqa_attention_tiled(d_qr.get(), d_rk.get(), d_rv.get(), d_tk.get(), out.get(), T, pos0,
+                                                      H, D, topk, scale, Act::BF16, stream, ws.get()), "not covered", at);
+                });
+                const auto ws_a = ws.to_host();
+                const auto b = run([&] {
+                    FAF_CHECK(dsa_mqa_attention_rot6_tiled(d_qr.get(), kv, d_tk.get(), out.get(), T, pos0, H, D, topk,
+                                                           scale, Act::BF16, stream, ws.get()), "not covered", at);
+                });
+                const auto ws_b = ws.to_host();
+                FAF_CHECK(std::memcmp(ws_a.data(), ws_b.data(), n_ws * 4) == 0, "rot6 tiled, ", pages, at,
+                          ": split partials differ from decoded rows");
+                FAF_CHECK(a == b, "rot6 tiled, ", pages, at, ": outputs differ from decoded rows");
+                values += static_cast<int64_t>(n_ws);
+                worst_order = std::max(worst_order, relative(b, one_key));
+            }
+        }
+        // Another order of the sums, so close and not equal.
+        worst_order = std::max(worst_order, relative(one_key, want));
+        // Turned back, the output is near the one over the rows as they came; not turned back, it is unrelated.
+        auto back = DeviceBuffer<uint16_t>::from_host(want, "back");
+        rot6_unrotate(back.get(), Act::BF16, H * D, D, back.get(), H * D, D, T, H, stream);
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync");
+        const auto plain = bf16(d_q.get(), d_k.get(), d_v.get());
+        worst_quality = std::max(worst_quality, relative(back.to_host(), plain));
+        not_turned_back = std::min(not_turned_back, relative(want, plain));
+    };
+    for (const int64_t T : {1, 2, 3, 7, 16}) check(T, 300 + 37 * T, 200);
+    for (const int64_t pos0 : {0, 5, 30, 31, 255, 256, 700}) check(1, pos0, 2048);
+    check(16, 20, 2048);   // starts below 32 keys: one key at a time
+    check(16, 248, 2048);  // over a page's end
+    check(16, 190, 200);   // dense and sparse rows in one call
+    for (const int64_t T : {17, 31}) check(T, 240, 250);
+    for (const int64_t T : {32, 33, 40}) check(T, 240, 250);
+    check(40, 0, 2048);
+    const auto err = d_err.to_host();
+    report_rot6_error(err.data(), "test_dsa_rot6");
+    FAF_CHECK(worst_order < 4e-3, "rot6: two kernels differ by ", worst_order);
+    // Loose on purpose: with scores this large the softmax magnifies every error. tools/test_rot6.cpp has normal rows.
+    FAF_CHECK(worst_quality < 0.4 && not_turned_back > 1, "rot6 attention is off by ", worst_quality,
+              ", without the last rotation by ", not_turned_back);
+    FAF_CHECK(!dsa_mqa_attention_rot6_tiled(d_qr.get(), paged, nullptr, d_qr.get(), 17, 100, H, D, 2048, scale, Act::BF16,
+                                            stream, reinterpret_cast<float *>(d_pool.get())) &&
+                  !dsa_mqa_attention_rot6_tiled(d_qr.get(), paged, nullptr, d_qr.get(), 1, 30, H, D, 2048, scale,
+                                                Act::BF16, stream, reinterpret_cast<float *>(d_pool.get())),
+              "the tiled kernel took a call it does not cover");
+    std::printf("[PASS] sparse attention over rot6, T=1..40: %lld FP32 partials bit-identical to decoded rows, kernels "
+                "within %.1e of each other, outlier rows within %.3f of BF16 K/V\n", static_cast<long long>(values),
+                worst_order, worst_quality);
+}
+
 void bench_mistral5(hipStream_t stream) {
     auto time_ms = [&](auto &&fn, int trials) {
         fn();  // untimed warmup
@@ -1294,11 +1454,16 @@ void test_moe_mxfp4_col_major(hipStream_t stream) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {  // --dsa-rot6: that test alone
     try {
         FAF_HIP_CHECK(hipSetDevice(0), "set device");
         hipStream_t stream = nullptr;
         FAF_HIP_CHECK(hipStreamCreate(&stream), "stream create");
+        if (argc == 2 && std::string(argv[1]) == "--dsa-rot6") {
+            test_dsa_rot6(stream);
+            FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
+            return 0;
+        }
 
         test_moe_mxfp4(stream);
         test_moe_mxfp4_dedup_bit_identity(stream);
@@ -1307,6 +1472,7 @@ int main() {
         test_mistral5_ops(stream);
         test_dsa_parallel_and_splitk(stream);
         test_dsa_tiled_bit_identity(stream);
+        test_dsa_rot6(stream);
         test_gdp(stream);
         bench_mistral5(stream);
 

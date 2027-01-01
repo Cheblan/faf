@@ -474,6 +474,10 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     : model_(model), cap_(capacity), max_chunk_(max_chunk), n_seqs_(n_seqs),
       elem_bytes_(model.act() == Act::BF16 ? 2 : 4), use_mtp_(use_mtp && model.has_mtp()), kv_format_(kv) {
     check_kv_format("Mistral 5", kv, kHasRot6);
+    FAF_CHECK(kv != KvFormat::Rot6 || (model.act() == Act::BF16 && model.dims().head_dim == kRot6Dim &&
+                                       model.dims().n_kv_heads == 1),
+              "kv-cache = rot6 needs BF16 activations and one K/V head of ", kRot6Dim, " values, got ",
+              act_name(model.act()), ", ", model.dims().n_kv_heads, " heads of ", model.dims().head_dim);
     FAF_CHECK(cap_ > 0 && max_chunk_ > 0 && n_seqs_ >= 1, "Mistral5Session: invalid dims");
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
     block_mixer_sub_.assign(model_.dims().blocks.size(), -1);
@@ -604,10 +608,13 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
             verify_dsa_kv_.push_back(alloc_act(v_rows * 2 * dm.kv_dim(), "v_dsa_kv"));
         }
         if (model_.act() == Act::BF16) {
-            kv8_stage_ = alloc_act(2 * kKv8StageMaxRows * dm.kv_dim(), "kv8_stage");
+            kv_stage_ = alloc_act(2 * kKv8StageMaxRows * dm.kv_dim(), "kv8_stage");
         }
-        kv8_err_ = DeviceBuffer<uint32_t>(static_cast<size_t>(dm.n_dsa * 3), "kv8_err");
-        FAF_HIP_CHECK(hipMemsetAsync(kv8_err_.get(), 0, kv8_err_.size() * sizeof(uint32_t), stream_), "kv8_err zero");
+        kv_err_ = DeviceBuffer<uint32_t>(static_cast<size_t>(dm.n_dsa * 3), "kv8_err");
+    } else if (kv_format_ == KvFormat::Rot6) {
+        // Room for every row a prefill can see, K then V: 1 KiB per token of the slot capacity.
+        kv_stage_ = alloc_act(2 * cap_ * dm.kv_dim(), "staged K | V");
+        kv_err_ = DeviceBuffer<uint32_t>(static_cast<size_t>((dm.n_dsa + 1) * 3), "rot6_err");  // the last for MTP
     }
 
     dsa_qkv_ = alloc_act(max_chunk_ * (dm.q_dim() + 2 * dm.kv_dim()), "dsa_qkv");
@@ -749,8 +756,8 @@ void Mistral5Session::reset(int seq) {
         FAF_HIP_CHECK(hipMemsetAsync(gs.conv.get(), 0, gs.conv.size(), stream_), "gdp conv zero");
         FAF_HIP_CHECK(hipMemsetAsync(gs.s.get(), 0, gs.s.size() * sizeof(float), stream_), "gdp s zero");
     }
-    if (kv_q8()) {
-        FAF_HIP_CHECK(hipMemsetAsync(kv8_err_.get(), 0, kv8_err_.size() * sizeof(uint32_t), stream_), "kv8_err zero");
+    if (kv_err_.size()) {
+        FAF_HIP_CHECK(hipMemsetAsync(kv_err_.get(), 0, kv_err_.size() * sizeof(uint32_t), stream_), "K/V errors zero");
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "reset sync");
 }
@@ -852,6 +859,12 @@ size_t Mistral5Session::state_bytes(int64_t n, int64_t from) const {
     const size_t idx_row = static_cast<size_t>(dm.idx_dim) * e;
     const size_t trunk_rows = static_cast<size_t>(n - from);
 
+    // K and V of rows [r0, r1) of one layer; the MTP layer is BF16 with Q8 as well.
+    const auto act_or_rot6 = [&](int64_t r1, int64_t r0) {
+        return kv_format_ == KvFormat::Rot6 ? runtime::KvPagePool::rot6_state_bytes(r1, r0, dm.kv_dim())
+                                            : static_cast<size_t>(r1 - r0) * 2 * kv_row;
+    };
+
     size_t b = sizeof(Mistral5StateHeader);
     b += static_cast<size_t>(dm.n_gdp) *
          (static_cast<size_t>((dm.gdp_conv - 1) * dm.gdp_conv_c()) * e +
@@ -864,12 +877,12 @@ size_t Mistral5Session::state_bytes(int64_t n, int64_t from) const {
         b += static_cast<size_t>(dm.n_dsa) *
              (static_cast<size_t>(gb - ga) * kv8_grp_bytes + tail_b + trunk_rows * idx_row);
     } else {
-        b += static_cast<size_t>(dm.n_dsa) * trunk_rows * (2 * kv_row + idx_row);
+        b += static_cast<size_t>(dm.n_dsa) * (act_or_rot6(n, from) + trunk_rows * idx_row);
     }
     if (use_mtp_) {
         const int64_t m_from = (from > 0) ? (from - 1) : 0;
         const int64_t m_to = (n > 0) ? (n - 1) : 0;
-        b += static_cast<size_t>(m_to - m_from) * (2 * kv_row + idx_row);
+        b += act_or_rot6(m_to, m_from) + static_cast<size_t>(m_to - m_from) * idx_row;
     }
     return b;
 }
@@ -918,6 +931,9 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
                 const auto &tail = snap.kv8_tails[static_cast<size_t>(i)];
                 std::memcpy(cur, tail.data(), tail.size());
                 cur += tail.size();
+            } else if (kv_format_ == KvFormat::Rot6) {
+                kv_pool_->copy_rot6(st.block_table, kv_pool_->attn_kv_base(i), cur, n, from, dm.kv_dim(), true,
+                                    st.copy_stream);
             } else {
                 kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_k_base(i), cur, n, from, kv_row, true,
                                         st.copy_stream, "DSA K");
@@ -930,10 +946,15 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
         if (use_mtp_) {
             const int64_t m_from = (from > 0) ? (from - 1) : 0;
             const int64_t m_to = (n > 0) ? (n - 1) : 0;
-            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, true,
-                                    st.copy_stream, "MTP K");
-            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, true,
-                                    st.copy_stream, "MTP V");
+            if (kv_format_ == KvFormat::Rot6) {
+                kv_pool_->copy_rot6(st.block_table, kv_pool_->mtp_kv_base(), cur, m_to, m_from, dm.kv_dim(), true,
+                                    st.copy_stream);
+            } else {
+                kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, true,
+                                        st.copy_stream, "MTP K");
+                kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, true,
+                                        st.copy_stream, "MTP V");
+            }
             kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_bk_base(), cur, m_to, m_from, idx_row, true,
                                     st.copy_stream, "MTP k_idx");
         }
@@ -996,6 +1017,8 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
             kv_pool_->copy_kv8(st.block_table, i, cur, n, from, dm.kv_dim(), false, stream_);
             auto &tail = st.kv8_tail[static_cast<size_t>(i)];
             host_copy_m5(cur, tail.get(), tail.size(), false, stream_, "DSA kv8_tail");
+        } else if (kv_format_ == KvFormat::Rot6) {
+            kv_pool_->copy_rot6(st.block_table, kv_pool_->attn_kv_base(i), cur, n, from, dm.kv_dim(), false, stream_);
         } else {
             kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_k_base(i), cur, n, from, kv_row, false, stream_,
                                     "DSA K");
@@ -1008,10 +1031,14 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
     if (use_mtp_) {
         const int64_t m_from = (from > 0) ? (from - 1) : 0;
         const int64_t m_to = (n > 0) ? (n - 1) : 0;
-        kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, false, stream_,
-                                "MTP K");
-        kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, false, stream_,
-                                "MTP V");
+        if (kv_format_ == KvFormat::Rot6) {
+            kv_pool_->copy_rot6(st.block_table, kv_pool_->mtp_kv_base(), cur, m_to, m_from, dm.kv_dim(), false, stream_);
+        } else {
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, false, stream_,
+                                    "MTP K");
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, false, stream_,
+                                    "MTP V");
+        }
         kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_bk_base(), cur, m_to, m_from, idx_row, false, stream_,
                                 "MTP k_idx");
     }
@@ -1316,6 +1343,11 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
             run_dsa_attention(b, dsa_layer_idx, {r.seq, r.first + off, n, r.pos + off}, query0, save_verify);
         }
     }
+    if (kv_format_ == KvFormat::Rot6) {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kFlashAttn);
+        rot6_unrotate(dsa_ao_.get(), act, dm.q_dim(), dm.head_dim, dsa_ao_.get(), dm.q_dim(), dm.head_dim, T,
+                      dm.n_heads, stream_);
+    }
 
     if (!has_dsa_wo_lora && b.attn_wo.bits == 10 && T <= 32) {
         ht4_sc_.ensure_x(T * b.attn_wo.ht4.K);
@@ -1333,6 +1365,27 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     return false;
 }
 
+// T rows of [K | V] into the MTP layer's cache.
+void Mistral5Session::write_mtp_kv(const SeqState &st, const uint8_t *kv, int64_t T, int64_t pos0) {
+    const int64_t W = model_.dims().kv_dim(), page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
+    if (kv_format_ == KvFormat::Rot6)
+        write_rot6(st, -1, kv, 2 * W, T, pos0);
+    else
+        split_dsa_qkv_and_cache(kv, nullptr, kv_pool_->mtp_k_base(), kv_pool_->mtp_v_base(), T, pos0, /*q_dim=*/0, W,
+                                model_.act(), stream_, st.dev_block_table.get(), page_stride);
+}
+
+// The same with a row stride of ts elements into the rot6 store of a DSA layer (-1: MTP).
+void Mistral5Session::write_rot6(const SeqState &st, int dsa_layer_idx, const uint8_t *kv, int64_t ts, int64_t T,
+                                 int64_t pos0) {
+    const auto &dm = model_.dims();
+    const bool mtp = dsa_layer_idx < 0;
+    rot6_commit(kv, kv + dm.kv_dim() * elem_bytes_, ts, dm.head_dim, T, pos0,
+                mtp ? kv_pool_->mtp_kv_base() : kv_pool_->attn_kv_base(dsa_layer_idx), runtime::kKvPageSize,
+                dm.n_kv_heads, model_.act(), kv_err_.get() + (mtp ? dm.n_dsa : dsa_layer_idx) * 3, stream_,
+                st.dev_block_table.get(), static_cast<int64_t>(kv_pool_->page_bytes()));
+}
+
 void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_layer_idx, const Segment &run,
                                         int64_t query0, bool save_verify) {
     const auto &dm = model_.dims();
@@ -1348,7 +1401,8 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     const bool use_kv8 = (kv_q8() && dsa_layer_idx >= 0);
     // Keep strided_q KV8-only: kv8_commit already accepts new_ts, whereas split_dsa_qkv_and_cache assumes contiguous K|V.
     const bool strided_q = use_kv8 && T > 32 && act == Act::BF16 && dm.n_heads == 16 && dm.head_dim == 256;
-    const bool direct_q = T == 1 || strided_q;
+    const bool rot6 = kv_format_ == KvFormat::Rot6;  // the MTP layer too
+    const bool direct_q = (T == 1 && !rot6) || strided_q;
     auto *q = direct_q ? qkv : dsa_q_.get() + off * q_dim;
     auto *ao = dsa_ao_.get() + off * q_dim;
     uint8_t *k_idx_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_bk_base(dsa_layer_idx) : kv_pool_->mtp_bk_base();
@@ -1367,7 +1421,14 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
                    st.kv8_tail[static_cast<size_t>(dsa_layer_idx)].get(),
                    st.kv8_tail_spare[static_cast<size_t>(dsa_layer_idx)].get(),
                    kv_pool_->attn_kv_base(dsa_layer_idx), runtime::kKvPageSize, kv_dim, act,
-                   kv8_err_.get() + static_cast<size_t>(dsa_layer_idx) * 3, stream_, bt, page_stride);
+                   kv_err_.get() + static_cast<size_t>(dsa_layer_idx) * 3, stream_, bt, page_stride);
+    } else if (rot6) {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
+        const int64_t ts = q_dim + 2 * kv_dim;
+        write_rot6(st, dsa_layer_idx, qkv + q_dim * elem_bytes_, ts, T, pos0);
+        LaunchLanes::beside_last([&] {  // reads the projection too and writes Q elsewhere
+            rot6_rotate(qkv, ts, dm.head_dim, q, q_dim, dm.head_dim, T, dm.n_heads, act, stream_);
+        });
     } else {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
@@ -1438,7 +1499,7 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         if (act == Act::BF16 && T >= 32 && exact_rows > 0 && exact_rows <= kKv8StageMaxRows &&
             (exact_rows <= 32768 || exact_rows <= T * 512)) {
             PrefillSpanGuard pg(prof_, PrefillProfiler::kKvDequant);
-            auto *k_stage = reinterpret_cast<uint16_t *>(kv8_stage_.get());
+            auto *k_stage = reinterpret_cast<uint16_t *>(kv_stage_.get());
             auto *v_stage = k_stage + static_cast<size_t>(kKv8StageMaxRows * kv_dim);
             kv8_dequant(kv.store, runtime::kKvPageSize, kv_dim, /*r0=*/0, /*r1=*/exact_rows, k_stage, v_stage, act,
                         /*k_f16=*/false, stream_, bt, page_stride);
@@ -1458,6 +1519,26 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         if (!save_verify) {
             std::swap(st.kv8_tail[static_cast<size_t>(dsa_layer_idx)],
                       st.kv8_tail_spare[static_cast<size_t>(dsa_layer_idx)]);
+        }
+    } else if (rot6) {
+        // Every row comes from the pages, this call's own too. Q and the output stay rotated; run_dsa_block turns the
+        // output back. A verify never expands the cache, whatever its size.
+        const Rot6View kv{dsa_layer_idx >= 0 ? kv_pool_->attn_kv_base(dsa_layer_idx) : kv_pool_->mtp_kv_base(),
+                          runtime::kKvPageSize, dm.n_kv_heads, bt, page_stride};
+        if (T >= 32 && !save_verify) {
+            const int64_t rows = pos0 + T;
+            auto *k_stage = reinterpret_cast<uint16_t *>(kv_stage_.get()), *v_stage = k_stage + cap_ * kv_dim;
+            {
+                PrefillSpanGuard pg(prof_, PrefillProfiler::kKvDequant);
+                rot6_expand(kv, 0, rows, k_stage, v_stage, stream_);
+            }
+            PrefillSpanGuard pg(prof_, PrefillProfiler::kFlashAttn);
+            dsa_mqa_attention(q, k_stage, v_stage, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
+                              attn_scale, act, stream_);
+        } else if (!dsa_tiled_ || !dsa_mqa_attention_rot6_tiled(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
+                                                                dm.dsa_topk, attn_scale, act, stream_, sws)) {
+            dsa_mqa_attention_rot6(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk, attn_scale, act,
+                                   stream_);
         }
     } else {
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
@@ -2421,7 +2502,7 @@ void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
                 kv8_commit(k_new, v_new, 2 * dm.kv_dim(), rows, st.verify_pos0,
                            st.kv8_tail[static_cast<size_t>(d)].get(), st.kv8_tail_spare[static_cast<size_t>(d)].get(),
                            kv_pool_->attn_kv_base(d), runtime::kKvPageSize, dm.kv_dim(), act,
-                           kv8_err_.get() + static_cast<size_t>(d) * 3, stream_, st.dev_block_table.get(), page_stride);
+                           kv_err_.get() + static_cast<size_t>(d) * 3, stream_, st.dev_block_table.get(), page_stride);
             }
         }
         st.pos = st.verify_pos0 + rows;
@@ -2522,8 +2603,7 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
         const auto &p = pairs[i];
         const auto *bt = seqs_[p.seq].dev_block_table.get();
         const size_t off = p.first * elem_bytes_;
-        split_dsa_qkv_and_cache(dsa_qkv_.get() + off * 2 * dm.kv_dim(), nullptr, kv_pool_->mtp_k_base(),
-                                kv_pool_->mtp_v_base(), p.rows, p.pos, 0, dm.kv_dim(), act, stream_, bt, page_stride);
+        write_mtp_kv(seqs_[p.seq], dsa_qkv_.get() + off * 2 * dm.kv_dim(), p.rows, p.pos);
         copy_k_idx(idx_k_.get() + off * dm.idx_dim, kv_pool_->mtp_bk_base(), p.rows, p.pos, dm.idx_dim, act,
                    stream_, bt, page_stride);
     }
@@ -2816,13 +2896,10 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                     rmsnorm_standard(mtp_h_batch_.get(), mtp.block.attn_norm, mtp_h_batch_.get(), cn, dm.d, dm.norm_eps,
                                      act, stream_);
                     run_linear(mtp_h_batch_.get(), kv_proj, dsa_qkv_.get(), cn, act);
-                    uint8_t *mtp_k = kv_pool_->mtp_k_base();
-                    uint8_t *mtp_v = kv_pool_->mtp_v_base();
                     uint8_t *mtp_ki = kv_pool_->mtp_bk_base();
                     const int32_t *bt = st.dev_block_table.get();
                     const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
-                    split_dsa_qkv_and_cache(dsa_qkv_.get(), nullptr, mtp_k, mtp_v, cn, mtp_pos0 + off, /*q_dim=*/0,
-                                            dm.kv_dim(), act, stream_, bt, page_stride);
+                    write_mtp_kv(st, dsa_qkv_.get(), cn, mtp_pos0 + off);
                     if (cn >= 16 && (dm.d % 64) == 0) {
                         linear_bf16w_wmma(mtp_h_batch_.get(), mtp.block.idx_wk, idx_k_.get(), cn, dm.idx_dim, dm.d, act,
                                           act, stream_);
@@ -3006,18 +3083,19 @@ void Mistral5Session::sync_and_check(const char *what) {
     EmbeddingError err_host{};
     FAF_HIP_CHECK(hipMemcpyAsync(&err_host, emb_err_.get(), sizeof(err_host), hipMemcpyDeviceToHost, stream_),
                     "emb_err d2h");
-    std::vector<uint32_t> kv8_err_host;
-    if (kv_q8()) {
-        kv8_err_host.resize(static_cast<size_t>(dm.n_dsa * 3));
-        FAF_HIP_CHECK(hipMemcpyAsync(kv8_err_host.data(), kv8_err_.get(), kv8_err_host.size() * sizeof(uint32_t),
+    std::vector<uint32_t> kv_err_host(kv_err_.size());
+    if (!kv_err_host.empty()) {
+        FAF_HIP_CHECK(hipMemcpyAsync(kv_err_host.data(), kv_err_.get(), kv_err_host.size() * sizeof(uint32_t),
                                        hipMemcpyDeviceToHost, stream_),
-                        "kv8_err d2h");
+                        "K/V errors d2h");
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "forward sync");
     VerifyProfiler::instance().finish_after_sync();
     report_embedding_error(err_host, dm.vocab);
-    for (int d = 0; kv_q8() && d < dm.n_dsa; ++d) {
-        report_kv8_error(kv8_err_host.data() + static_cast<size_t>(d) * 3, what);
+    for (size_t d = 0; d < kv_err_host.size() / 3; ++d) {
+        const uint32_t *e = kv_err_host.data() + d * 3;
+        if (kv_q8()) report_kv8_error(e, what);
+        else report_rot6_error(e, static_cast<int64_t>(d) < dm.n_dsa ? what : "Mistral5Session, MTP layer");
     }
 }
 
@@ -3061,7 +3139,7 @@ void Mistral5Session::poison_scratch() {
     };
     const auto each = [&](auto &...b) { (one(b), ...); };
     each(streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_, gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_,
-         gdp_normed_, gdp_beta_, gdp_g_, verify_h_post_, kv8_stage_, dsa_qkv_, dsa_q_, dsa_ao_, idx_q_in_, idx_q_,
+         gdp_normed_, gdp_beta_, gdp_g_, verify_h_post_, kv_stage_, dsa_qkv_, dsa_q_, dsa_ao_, idx_q_in_, idx_q_,
          idx_k_, idx_w_, idx_scores_, idx_topk_, idx_topk_ws_, dsa_split_ws_, ffn_mid_, moe_logits_, moe_weights_,
          moe_partial_, moe_ids_, moe_lat_, moe_h_, moe_e_acc_, moe_ws_, shared_lora_h_, mtp_emb_batch_, mtp_h_batch_,
          mtp_cat_batch_, x_packed_, expand_ws_, logits_buf_, ids_dev_, gather_lm_src_, cand_dev_, cand_ws_, draft2s_ws_,

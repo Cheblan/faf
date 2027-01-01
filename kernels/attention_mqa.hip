@@ -4,6 +4,7 @@
 #include "common/hip_check.hpp"
 #include "kernels/kv8_math.hpp"
 #include "kernels/math_utils.hpp"
+#include "kernels/rot6_math.hpp"
 #include "kernels/wmma.hpp"
 
 #include <cfloat>
@@ -942,6 +943,54 @@ void split_dsa_q_kv8_kernel(const T *__restrict__ qkv, T *__restrict__ q_out, T 
     }
 }
 
+// dsa_mqa_attention_kernel<uint16_t> over a rot6 store, the same arithmetic. Its own kernel: with a reader type in the
+// kv8 one that one compiles to other code.
+__launch_bounds__(32) __global__
+void dsa_mqa_attention_rot6_kernel(const uint16_t *__restrict__ q, Rot6View kv, const int32_t *__restrict__ topk_idx,
+                                   uint16_t *__restrict__ out, int64_t Hq, int64_t pos0, int64_t topk, float scale) {
+    const int lane = threadIdx.x & 31;
+    const int64_t t = blockIdx.y, head = (t * Hq + blockIdx.x) * kRot6Dim + lane * 8, p = pos0 + t;
+    const uint4 q4 = *reinterpret_cast<const uint4 *>(q + head);
+    const uint32_t qw[4] = {q4.x, q4.y, q4.z, q4.w};
+    float q_reg[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        q_reg[i * 2 + 0] = __uint_as_float(qw[i] << 16);
+        q_reg[i * 2 + 1] = __uint_as_float(qw[i] & 0xFFFF0000u);
+        acc[i] = acc[4 + i] = 0.0f;
+    }
+    const rot6_math::Rot6Reader reader(kv);
+    const bool sparse = topk_idx != nullptr && p + 1 > topk;
+    const int64_t n_keys = sparse ? topk : p + 1;
+    float m_i = -FLT_MAX, l_i = 0.0f;
+    for (int64_t j = 0; j < n_keys; ++j) {
+        const int64_t s = sparse ? static_cast<int64_t>(topk_idx[t * topk + j]) : j;
+        if (s < 0 || s > p) continue;
+        const uint4 k4 = reader.k(s, lane * 8), v4 = reader.v(s, lane * 8);
+        const uint32_t kw[4] = {k4.x, k4.y, k4.z, k4.w}, vw[4] = {v4.x, v4.y, v4.z, v4.w};
+        float dot = 0.0f, v_reg[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dot += q_reg[i * 2 + 0] * __uint_as_float(kw[i] << 16);
+            dot += q_reg[i * 2 + 1] * __uint_as_float(kw[i] & 0xFFFF0000u);
+            v_reg[i * 2 + 0] = __uint_as_float(vw[i] << 16);
+            v_reg[i * 2 + 1] = __uint_as_float(vw[i] & 0xFFFF0000u);
+        }
+        dot = __shfl(wave32_sum(dot) * scale, 0, 32);
+
+        const float m_new = fmaxf(m_i, dot);
+        const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
+        const float pv = expf(dot - m_new);
+        l_i = l_i * alpha + pv;
+        m_i = m_new;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = acc[i] * alpha + pv * v_reg[i];
+    }
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) store(out + head, i, acc[i] * inv_l);
+}
+
 }  // namespace
 
 void dsa_mqa_attention_kv8(const void *q, const Kv8View &kv, const int32_t *topk_idx, void *out, int64_t T,
@@ -995,6 +1044,18 @@ void dsa_mqa_attention_kv8(const void *q, const Kv8View &kv, const int32_t *topk
         }
     }
     FAF_HIP_CHECK(hipGetLastError(), "dsa_mqa_attention_kv8 launch");
+}
+
+void dsa_mqa_attention_rot6(const void *q, const Rot6View &kv, const int32_t *topk_idx, void *out, int64_t T,
+                            int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                            hipStream_t stream) {
+    if (T <= 0) return;
+    FAF_CHECK(act == Act::BF16 && D == kRot6Dim && kv.H == 1, "dsa_mqa_attention_rot6: expected BF16, D = ", kRot6Dim,
+              " and one K/V head, got ", act_name(act), ", ", D, " and ", kv.H);
+    hipLaunchKernelGGL(dsa_mqa_attention_rot6_kernel, dim3(static_cast<unsigned>(Hq), static_cast<unsigned>(T)),
+                       dim3(32), 0, stream, static_cast<const uint16_t *>(q), kv, topk_idx,
+                       static_cast<uint16_t *>(out), Hq, pos0, topk, scale);
+    FAF_HIP_CHECK(hipGetLastError(), "dsa_mqa_attention_rot6 launch");
 }
 
 void split_dsa_q_kv8(const void *qkv, void *q_out, void *verify_kv_out, int64_t T, int64_t q_dim, int64_t kv_dim,

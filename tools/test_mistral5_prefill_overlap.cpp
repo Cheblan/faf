@@ -18,8 +18,10 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -135,10 +137,10 @@ struct Record {
     std::vector<uint8_t> bytes;
 };
 
-std::vector<Record> run(const Mistral5Model &model, bool kv_q8, bool overlap) {
+std::vector<Record> run(const Mistral5Model &model, KvFormat kv, bool overlap) {
     setenv("FAF_M5_PREFILL_OVERLAP", overlap ? "1" : "0", 1);  // read when the session is made
     Mistral5Session sess(model, /*capacity=*/1024, /*max_chunk=*/640, /*n_seqs=*/1, /*use_mtp=*/false,
-                         /*pool_capacity=*/0, kv_q8 ? KvFormat::Q8 : KvFormat::Act);
+                         /*pool_capacity=*/0, kv);
     std::mt19937 rng(7);
     std::vector<Record> out;
     auto keep = [&](const std::string &what, const void *p, size_t n) {
@@ -170,17 +172,22 @@ std::vector<Record> run(const Mistral5Model &model, bool kv_q8, bool overlap) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
     const std::string path =
         (std::filesystem::temp_directory_path() / ("m5_prefill_overlap_" + std::to_string(getpid()) + ".faf")).string();
     int rc = 1;
     try {
+        std::optional<KvFormat> only;  // --kv F: the case with this K/V cache alone
+        if (argc == 3 && std::string(argv[1]) == "--kv") only = parse_kv_format(argv[2]);
+        else FAF_CHECK(argc == 1, "usage: test_mistral5_prefill_overlap [--kv bf16|q8|rot6]");
         size_t compared = 0, bad = 0;
-        for (const bool q8_body : {false, true}) {  // the Q8 body shares x_packed_, so there nothing may overlap
+        // The Q8 body shares x_packed_, so there nothing may overlap.
+        for (const auto &[q8_body, kv] : {std::pair{false, KvFormat::Q8}, {true, KvFormat::Act}, {false, KvFormat::Rot6}}) {
+            if (only && *only != kv) continue;
             write_random_model(path, Shape{}, q8_body);
             const Mistral5Model model(path, kernels::Act::BF16, /*allow_truncated=*/true);
-            std::printf("%s body\n", q8_body ? "Q8" : "HT4");
-            const auto off = run(model, !q8_body, false), on = run(model, !q8_body, true);
+            std::printf("%s body, K/V in %s\n", q8_body ? "Q8" : "HT4", kv_format_name(kv));
+            const auto off = run(model, kv, false), on = run(model, kv, true);
             for (size_t i = 0; i < off.size(); ++i, ++compared) {
                 if (off[i].bytes == on[i].bytes) continue;
                 ++bad;

@@ -4,6 +4,7 @@
 
 #include "kernels/attention_gqa.hpp"
 #include "kernels/kv8.hpp"
+#include "kernels/rot6.hpp"
 #include "kernels/types.hpp"
 
 #include "common/hip_runtime.hpp"
@@ -35,6 +36,13 @@ void dsa_mqa_attention_kv8(const void *q, const Kv8View &kv, const int32_t *topk
                            int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
                            hipStream_t stream, float *split_ws = nullptr,
                            AttnPrecision precision = AttnPrecision::Exact, int64_t q_ts = 0);
+
+// The same over a rot6 store: q and out are rotated (rot6_rotate before, rot6_unrotate after), BF16 only. Any T and
+// any number of keys, one key at a time in every wave, so it is for what dsa_mqa_attention_rot6_tiled leaves (17 to 31
+// rows, fewer than 32 keys). From 32 rows on rot6_expand and dsa_mqa_attention on the copy are much faster.
+void dsa_mqa_attention_rot6(const void *q, const Rot6View &kv, const int32_t *topk_idx, void *out, int64_t T,
+                            int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                            hipStream_t stream);
 
 // Split merged attn_qkv [T, q_dim + 2*kv_dim] -> q_out [T, q_dim], k_cache[pos0..], v_cache[pos0..].
 void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,
