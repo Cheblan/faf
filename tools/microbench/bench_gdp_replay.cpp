@@ -37,7 +37,7 @@ void run(int layers, int heads, int rows, bool special, bool bench, hipStream_t 
     const int64_t C = s.channels(), S = heads * s.Dv * s.Dk;
     s.in_ts = C + heads * s.Dv;
     s.db_ts = heads * (1 + s.nh);
-    const int group = std::min<int>(layers, (kGdpWyStripTokens + kGdpWyStripTail) / rows);
+    const int group = std::min<int>(layers, 512 / rows);  // kGdpWyStripTokens+Tail (retired upstream): replay batch
     std::mt19937 rng(747 + rows * 37 + layers);
     auto fill = [&]<typename U>(size_t n) {
         std::vector<U> v(n);

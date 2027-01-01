@@ -82,7 +82,7 @@ int main() {
     scfg.defaults.top_k = 1;
     scfg.defaults.top_p = 1.0;
 
-    HttpServer server(engine, tok, scfg);
+    HttpServer server(&engine, &tok, scfg);
     const int port = server.bind();
     FAF_CHECK(port > 0, "failed to bind server");
     std::thread srv_thread([&]() { server.serve(); });

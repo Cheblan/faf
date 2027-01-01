@@ -43,6 +43,7 @@ public:
         Fallback, // lazy per-row full-logits recompute while seq's verify awaits resolution (keeps seq in resolving_)
         Resolve,  // keep / drop of the seq's run of the batched verify awaiting resolution
         Hint,     // prefetch / lookahead / reads: never blocked by a chain or a pending batch
+        Gen,      // an image-generation quantum (a denoise step / text-encode / VAE decode): yields to decode
     };
     // Runs f for seq under the GPU turn (see the rules above). Returns whether f ran.
     // A failed call poisons the shared backend until each seq resets it: Call / Draft / Resolve throw then (a real
@@ -53,6 +54,10 @@ public:
     // return false before charging a turn so the engine can recompute its chunk and lookahead.
     // Beside a decoding slot, a prefill of more than shared_chunk rows pauses once per shared_chunk rows (pause()).
     bool run(int seq, Kind kind, const std::function<void()> &f, int64_t rows = 0, int64_t shared_chunk = 0);
+    // Runs an image-generation quantum f under the GPU turn, NOT tied to a seq: it yields to active decode (a quantum
+    // of verify batches runs before the next gen quantum) so LLM decode keeps streaming during a render. Returns
+    // whether f ran. This is the Phase 1 arbiter interleave (PHASE1_DESIGN gate 2).
+    bool run_gen(const std::function<void()> &f);
     // Runs a per-seq read or export (export_snapshot, export_small_snapshot, snapshot/pos metadata reads) without
     // acquiring or blocking on busy_, so concurrent forwards/verifies on other slots never stall or wait for it.
     // Whole-backend reset() waits until every concurrent call finishes; per-seq reset(seq) waits on seq's own.
@@ -167,6 +172,7 @@ private:
     bool poisoned_locked(int seq) const;  // a failure since seq's last reset (check_ok_locked's condition, inverted)
     void fail_locked();  // a call failed with the backend failed(): every seq refuses until its reset
     bool can_run_locked(int seq, Kind kind, double now) const;
+    bool can_run_gen_locked(double now) const;  // a gen quantum may run (yields to decode, see run_gen)
     bool has_pending_verifies_locked() const;
     bool prefill_due_locked(double now) const;
     int64_t yield_for_locked(int seq) const;
@@ -221,6 +227,10 @@ private:
     std::multiset<int> prefill_waiting_;
     int64_t prefill_yield_batches_ = kDefaultPrefillYieldBatches;
     int64_t last_prefill_batch_ = -kDefaultPrefillYieldBatches;  // stats_.verify_batches when the last prefill chunk ran
+    // Gen quanta yield to decode the same way: after decode runs gen_yield_batches_ verify batches since the last
+    // gen quantum the next gen quantum may run (only while some seq is decoding; idle decode never blocks a render).
+    int64_t gen_yield_batches_ = 2;
+    int64_t last_gen_batch_ = -2;  // stats_.verify_batches when the last gen quantum ran
     int last_prefill_seq_ = -1;             // seq that ran the last prefill chunk (for round-robin)
     // The hold (kPrefillHoldSeconds); set_decoding, begin_request, reset and a failed call end it early.
     int hold_seq_ = -1;                     // seq whose prefill chunk ran last, outside decode

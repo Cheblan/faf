@@ -369,6 +369,24 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "how many images may decode / resize / pack at once (on the request threads; each one's worst case "
          "is a few hundred MB of transient host RAM): an image request past the limit is refused with a "
          "retryable 503, never queued into a memory spike"},
+        {"image-gen", K::OnOff, 0, 0, "off",
+         "image generation (txt2img): load the Qwen-Image-2.1 text-encoder / DiT / VAE and serve "
+         "POST /v1/images/generations; off (the default) loads nothing and the route answers 400"},
+        {"image-gen-dir", K::Path, 0, 0, models_dir + "/Qwen-Image-2.1-faf",
+         "directory holding qwen_image_txt.faf / qwen_image_dit.faf / qwen_image_vae.faf"},
+        {"image-tokenizer", K::Path, 0, 0, models_dir + "/Qwen-Image-2.1/processor/tokenizer.json",
+         "the Qwen BPE tokenizer.json for image prompts"},
+        {"video-gen", K::OnOff, 0, 0, "off",
+         "video generation (txt2vid): load a txt2vid backend and serve POST /v1/videos (async job + GIF "
+         "output); off (the default) loads nothing and the route answers 400"},
+        {"video-gen-model", K::Text, 0, 0, "wan",
+         "which txt2vid backend video-gen loads: 'wan' (Wan2.2-TI2V-5B) or 'ltx' (LTX-2.5); video-gen-dir "
+         "must point at the matching model directory"},
+        {"video-gen-dir", K::Path, 0, 0, models_dir + "/Wan2.2-TI2V-5B-faf",
+         "directory holding the selected backend's .faf files: wan -> wan_txt/wan_dit/wan_vae.faf; "
+         "ltx -> ltx2_conn/ltx2_dit/ltx2_vae.faf + ltx2_vae_norm.bin"},
+        {"video-tokenizer", K::Path, 0, 0, models_dir + "/Wan2.2-TI2V-5B-Diffusers/tokenizer/tokenizer.json",
+         "the Wan UMT5 sentencepiece tokenizer.json for video prompts"},
         {"tokenizer", K::Path, 0, 0, ckpt + "/tokenizer.json", "tokenizer.json"},
         // Sampling defaults: when the option is left unset, each model gets its own values instead (tools/
         // faf-server.cpp sampling_defaults): Qwen T 0.6 / top_p 0.95 / top_k 20 / min_p 0, Mistral 5 Nano

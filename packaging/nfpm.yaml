@@ -15,6 +15,14 @@ contents:
     dst: /usr/bin/faf-server
     file_info:
       mode: 0755
+  - src: build/stage/bin/faf-image
+    dst: /usr/bin/faf-image
+    file_info:
+      mode: 0755
+  - src: build/stage/bin/faf-video
+    dst: /usr/bin/faf-video
+    file_info:
+      mode: 0755
   - src: build/stage/bin/faf-supervisor
     dst: /usr/bin/faf-supervisor
     file_info:
@@ -45,6 +53,22 @@ contents:
       mode: 0755
   - src: build/stage/bin/convert_mistral5
     dst: /usr/bin/convert_mistral5
+    file_info:
+      mode: 0755
+  - src: build/stage/bin/convert_qwen_image
+    dst: /usr/bin/convert_qwen_image
+    file_info:
+      mode: 0755
+  - src: build/stage/bin/convert_flux2
+    dst: /usr/bin/convert_flux2
+    file_info:
+      mode: 0755
+  - src: build/stage/bin/convert_wan
+    dst: /usr/bin/convert_wan
+    file_info:
+      mode: 0755
+  - src: build/stage/bin/convert_ltx2
+    dst: /usr/bin/convert_ltx2
     file_info:
       mode: 0755
   - src: build/stage/bin/convert_ngram_table

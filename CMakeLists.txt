@@ -153,7 +153,11 @@ add_library(faf_formats STATIC
     formats/convert_common.cpp
     formats/convert_qwen4exp.cpp
     formats/convert_qwen4moe.cpp
-    formats/convert_mistral5.cpp)
+    formats/convert_mistral5.cpp
+    formats/convert_flux2.cpp
+    formats/convert_qwen_image.cpp
+    formats/convert_wan.cpp
+    formats/convert_ltx2.cpp)
 target_include_directories(faf_formats PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(faf_formats PUBLIC Threads::Threads)
 
@@ -168,6 +172,32 @@ target_link_libraries(convert_qwen4moe PRIVATE faf_formats)
 add_executable(convert_mistral5 tools/convert_mistral5.cpp)
 target_sources(convert_mistral5 PRIVATE serve/json.cpp)
 target_link_libraries(convert_mistral5 PRIVATE faf_formats)
+
+add_executable(convert_qwen_image tools/convert_qwen_image.cpp)
+target_sources(convert_qwen_image PRIVATE serve/json.cpp)  # config.json parsing (dit/text/vae)
+target_link_libraries(convert_qwen_image PRIVATE faf_formats)
+add_executable(convert_flux2 tools/convert_flux2.cpp)
+target_sources(convert_flux2 PRIVATE serve/json.cpp)  # config.json parsing (dit/text/vae)
+target_link_libraries(convert_flux2 PRIVATE faf_formats)
+# Parity debugging: dump one .faf tensor to a raw .bin for element-wise comparison vs the source.
+add_executable(dump_flux2_tensor tools/dump_flux2_tensor.cpp)
+target_link_libraries(dump_flux2_tensor PRIVATE faf_formats)
+add_executable(convert_wan tools/convert_wan.cpp)
+target_sources(convert_wan PRIVATE serve/json.cpp)  # config.json parsing (dit/vae)
+target_link_libraries(convert_wan PRIVATE faf_formats)
+add_executable(convert_ltx2 tools/convert_ltx2.cpp)
+target_sources(convert_ltx2 PRIVATE serve/json.cpp)  # config.json parsing (dit/vae/connectors/...)
+target_link_libraries(convert_ltx2 PRIVATE faf_formats)
+
+add_executable(verify_qwen_image tools/verify_qwen_image.cpp)
+target_link_libraries(verify_qwen_image PRIVATE faf_formats)
+# CPU parity harness for the FLUX.2 VAE (runtime/flux2_vae): host-only mirror of the engine forward over
+# the same flux2_vae.faf weights, FP32 + OpenMP (the golden diffusers side runs CPU-only too; see
+# tools/ref_flux2_vae.py). No kernels, no HIP - just formats (FafFile) + the mirror.
+add_executable(parity_flux2_vae tools/parity_flux2_vae.cpp)
+target_link_libraries(parity_flux2_vae PRIVATE faf_formats)
+# NOTE: no -fopenmp here - the ci-runner image has no libomp; the OpenMP pragmas in the mirror are
+# ignored without the flag (parity runs single-threaded, which is fine at the parity sizes).
 
 add_executable(convert_ngram_table tools/convert_ngram_table.cpp)
 target_link_libraries(convert_ngram_table PRIVATE faf_formats)
@@ -192,8 +222,11 @@ add_executable(transcode_ngram_table tools/transcode_ngram_table.cpp)
 target_link_libraries(transcode_ngram_table PRIVATE faf_model)
 
 add_library(faf_kernels STATIC)
+# DIAT_ABL: timing-only ablation switch for the self-attn kernel ablations (0 = shipped build).
+set(DIAT_ABL "0" CACHE STRING "self-attn ablation mode (0=shipped, 4=Q-fragments-reloaded-per-tile)")
+target_compile_definitions(faf_kernels PRIVATE DIAT_ABL=${DIAT_ABL})
 faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linear.hip kernels/linear_q4.hip kernels/linear_q5.hip kernels/linear_q6.hip kernels/linear_q8.hip
-    kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip
+    kernels/swiglu.hip kernels/rope.hip kernels/attention_gqa.hip kernels/gdn.hip kernels/dit_adaln.hip kernels/dit_rope.hip
     kernels/residual.hip kernels/copy_pieces.hip kernels/ablit.hip kernels/moe_router.hip
     kernels/moe_grouped.hip
     kernels/moe_grouped_q4_gather.hip kernels/moe_grouped_q4_swiglu.hip kernels/moe_grouped_q4_combine.hip
@@ -209,7 +242,8 @@ faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linea
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip kernels/moe_ht3.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
     kernels/attention_mqa_tiled.hip
-    kernels/clamped_relu2.hip kernels/gdp.hip)
+    kernels/clamped_relu2.hip kernels/gdp.hip kernels/txt_attn.hip kernels/vae.hip kernels/wan_vae.hip
+    kernels/wan_dit.hip kernels/wan_txt.hip kernels/ltx2_dit.hip kernels/ltx2_voc.hip kernels/gif_quant.hip)
 # Launches pass through kernels/launch_lanes.cpp, which hands them on to hipLaunchKernel unless lanes are in use.
 target_sources(faf_kernels PRIVATE kernels/launch_lanes.cpp)
 target_link_options(faf_kernels INTERFACE "-Wl,--wrap=hipLaunchKernel")
@@ -235,16 +269,28 @@ add_library(ht_trellis_cpu SHARED EXCLUDE_FROM_ALL tools/ht_trellis/ht_trellis.c
 target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
-add_library(faf_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
+add_library(faf_model_base STATIC runtime/faf_loader.cpp runtime/act_pca.cpp)
+target_link_libraries(faf_model_base PUBLIC faf_kernels faf_formats faf_runtime)
+add_library(faf_model_llm STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
     runtime/head_build.cpp
-    runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
-target_link_libraries(faf_model PUBLIC faf_kernels faf_formats faf_runtime)
+    runtime/ngram_rows.cpp runtime/ngram_table.cpp)
+target_link_libraries(faf_model_llm PUBLIC faf_model_base)
+add_library(faf_model_image STATIC runtime/qwen_image.cpp runtime/qwen_image_txt.cpp runtime/flux2_txt.cpp
+    runtime/qwen_image_vae.cpp runtime/flux2_vae.cpp runtime/qwen_image_gen.cpp runtime/flux2_gen.cpp)
+target_link_libraries(faf_model_image PUBLIC faf_model_base)
+add_library(faf_model_video STATIC runtime/wan_vae.cpp runtime/wan_dit.cpp runtime/wan_txt.cpp runtime/wan_gen.cpp
+    runtime/ltx2_gen.cpp runtime/ltx2_conn.cpp runtime/ltx2_txt.cpp runtime/ltx2_vae.cpp runtime/ltx2_avae.cpp runtime/ltx2_voc.cpp)
+target_link_libraries(faf_model_video PUBLIC faf_model_base)
+# Aggregate for tools/tests that want everything (the role binaries link the split libs directly so the
+# linker drops the unused roles' kernels).
+add_library(faf_model INTERFACE)
+target_link_libraries(faf_model INTERFACE faf_model_llm faf_model_image faf_model_video)
 # ROCTX ranges (common/trace.hpp) for profiler timelines - off in every shipping build.
 option(FAF_ROCTX "Compile in ROCTX ranges (forward / layer / sublayer) for rocprofv3 --marker-trace" OFF)
 if(FAF_ROCTX)
     find_package(rocprofiler-sdk-roctx REQUIRED PATHS "${FAF_ROCM_ROOT}/lib/cmake" NO_DEFAULT_PATH)
-    target_link_libraries(faf_model PUBLIC rocprofiler-sdk-roctx::rocprofiler-sdk-roctx)
-    target_compile_definitions(faf_model PUBLIC FAF_ROCTX=1)
+    target_link_libraries(faf_model_base PUBLIC rocprofiler-sdk-roctx::rocprofiler-sdk-roctx)
+    target_compile_definitions(faf_model_base PUBLIC FAF_ROCTX=1)
 endif()
 
 
@@ -258,6 +304,10 @@ add_library(faf_serve STATIC
     serve/grammar_cache.cpp
     serve/unicode.cpp
     serve/tokenizer.cpp
+    serve/gif_encoder.cpp
+    serve/wan_tokenizer.cpp
+    serve/gemma_tokenizer.cpp
+    serve/video_backend.cpp
     serve/chat_template.cpp
     serve/sampler.cpp
     serve/output_parser.cpp
@@ -327,13 +377,37 @@ add_custom_command(
     VERBATIM
 )
 
-# The server on the real model (HIP runtime via faf_model).
-add_library(faf_serve_model STATIC
-    serve/qwen_session_backend.cpp
-    serve/mistral5_backend.cpp
-    "${FAF_BUILTIN_ABLIT_CPP}"
-)
-target_link_libraries(faf_serve_model PUBLIC faf_serve faf_model)
+# The server roles, split so each binary links only its own backends (and their kernels):
+#   faf-server  = chat/LLM   -> faf_serve_model_llm  + faf_model_llm
+#   faf-image   = txt2img    -> faf_serve_image      + faf_model_image
+#   faf-video   = txt2vid    -> faf_serve_video      + faf_model_video
+add_library(faf_serve_model_llm STATIC serve/qwen_session_backend.cpp serve/mistral5_backend.cpp
+    "${FAF_BUILTIN_ABLIT_CPP}")
+target_link_libraries(faf_serve_model_llm PUBLIC faf_serve faf_model_llm)
+add_library(faf_serve_image STATIC serve/gen_backend_impl.cpp serve/gen_backend_flux2.cpp)
+target_link_libraries(faf_serve_image PUBLIC faf_serve faf_model_image)
+add_library(faf_serve_video STATIC serve/video_backend_impl.cpp serve/video_backend_ltx.cpp)
+target_link_libraries(faf_serve_video PUBLIC faf_serve faf_model_video)
+# Optional in-process MP4 output: when the FFmpeg libraries are present, compile the MP4 muxer into the
+# video backend so it can emit h264+AAC MP4s without shelling out to an ffmpeg binary (the serving
+# layer stays self-contained). Without them FAF_HAVE_MP4 is undefined and the backend stays GIF-only.
+find_package(PkgConfig QUIET)
+if(PKG_CONFIG_FOUND)
+    pkg_check_modules(FFMPEG QUIET libavcodec libavformat libavutil libswscale)
+endif()
+if(FFMPEG_FOUND)
+    message(STATUS "FFMPEG probe: libs=[${FFMPEG_LIBRARIES}] dirs=[${FFMPEG_LIBRARY_DIRS}] inc=[${FFMPEG_INCLUDE_DIRS}] linklibs=[${FFMPEG_LINK_LIBRARIES}]")
+    target_sources(faf_serve_video PRIVATE serve/mp4_encoder.cpp)
+    target_include_directories(faf_serve_video SYSTEM PUBLIC ${FFMPEG_INCLUDE_DIRS})
+    target_link_directories(faf_serve_video PUBLIC ${FFMPEG_LIBRARY_DIRS})
+    target_link_libraries(faf_serve_video PUBLIC ${FFMPEG_LIBRARIES})
+    target_compile_definitions(faf_serve_video PUBLIC FAF_HAVE_MP4)
+    message(STATUS "FFmpeg ${FFMPEG_VERSION} found - MP4 output enabled")
+else()
+    message(STATUS "FFmpeg not found - MP4 output disabled (GIF-only)")
+endif()
+add_library(faf_serve_model INTERFACE)
+target_link_libraries(faf_serve_model INTERFACE faf_serve_model_llm faf_serve_image faf_serve_video)
 
 
 # Streamed tool calls against the buffered parser, host only (no model, no GPU; the model's tokenizer.json):
@@ -353,6 +427,12 @@ faf_add_exe(check_stream_calls faf_serve)
 faf_add_exe(check_text_end_guard faf_serve)
 faf_add_exe(test_token_mask faf_serve)
 faf_add_exe(test_tokenizer faf_serve)
+faf_add_exe(check_qwen_tokenizer faf_serve)
+faf_add_exe(check_wan_tokenizer faf_serve)
+faf_add_exe(check_gemma_tokenizer faf_serve)
+faf_add_exe(test_gif_encoder faf_serve)
+faf_add_exe(bench_gif faf_serve)
+faf_add_exe(test_gif_quant faf_serve faf_kernels)
 faf_add_microbench(bench_token_mask faf_serve)
 faf_add_exe(test_online_mtp_lut faf_serve)
 faf_add_exe(test_leviathan_sampler faf_serve)
@@ -378,7 +458,12 @@ faf_add_exe(test_responses_api faf_serve)
 target_include_directories(test_responses_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
 faf_add_exe(test_messages_api faf_serve)
 target_include_directories(test_messages_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib")
-faf_add_exe(faf-server faf_serve_model)
+faf_add_exe(faf-server faf_serve_model_llm)
+faf_add_exe(faf-image faf_serve_image)
+faf_add_exe(faf-video faf_serve_video)
+if(FFMPEG_FOUND)
+    faf_add_exe(test_mp4_encoder faf_serve_video)
+endif()
 faf_add_exe(test_split_invariance faf_serve_model)
 faf_add_exe(test_vision_batchable_edge_cases faf_serve_model)
 faf_add_exe(test_qwen_ple_state faf_serve_model)
@@ -429,6 +514,63 @@ faf_add_exe(test_share_prefill faf_serve)
 faf_add_exe(test_moe_hybrid faf_kernels faf_formats faf_runtime)
 faf_add_microbench(bench_moe_small_t faf_kernels faf_formats faf_runtime)
 faf_add_microbench(bench_ht4 faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_wan_vae_kernels faf_kernels)
+faf_add_exe(test_ltx2_voc_kernels faf_kernels)
+# test_ltx2_attn -- CPU-vs-GPU check of k_attn_scalar (ltx2_attn_scalar) at the connector audio
+# geometry (hd=64) and a few others; the connector parity mismatch localized here.
+faf_add_exe(test_ltx2_attn faf_kernels)
+faf_add_exe(smoke_qwen_image faf_model)
+faf_add_exe(smoke_qwen_image_txt faf_model)
+faf_add_exe(smoke_flux2_txt faf_serve faf_model)
+# FLUX.2 DiT parity / dump tool: Flux2Txt conditioning (or an injected golden emb bin) -> the
+# distilled 4-step denoise -> packed-latent dumps for tools/gold_flux2_gen.py's comparison.
+faf_add_exe(parity_flux2_gen faf_serve faf_model)
+faf_add_exe(parity_ltx2_gen faf_serve faf_model)
+# LTX-2.5 engine denoise-loop driver: chain the DiT across the golden's scheduler steps -> the
+# engine's own final packed latents (for VAE decode + golden-vs-engine video side-by-side).
+faf_add_exe(ltx2_denoise faf_serve faf_model)
+# LTX-2.5 connector parity: golden TE dump (prompt_embeds + prompt_mask) -> runtime/ltx2_conn's
+# Ltx2Conn forward -> video_tokens / audio_tokens vs golden (l2_rel + cos; house gate).
+faf_add_exe(parity_ltx2_conn faf_serve faf_model)
+# LTX-2.5 Gemma4 text-encoder parity: prompt real token ids -> runtime/ltx2_txt's Ltx2Txt forward
+# -> packed per-layer hidden states [L,188160] vs the golden TE dump (l2_rel + cos; house gate).
+faf_add_exe(parity_ltx2_txt faf_model)
+faf_add_exe(parity_ltx2_vae faf_serve faf_model)
+# LTX-2.5 VAE ENCODE parity: lotus7.jpg -> runtime/ltx2_vae's Ltx2Vae::encode -> packed normalized
+# frame-0 latent [Hp*Wp, 128] vs the diffusers-CPU dump (l2_rel + cos; house gate).
+faf_add_exe(parity_ltx2_enc faf_serve faf_model)
+faf_add_exe(parity_ltx2_avae faf_serve faf_model)
+# LTX-2.5 vocoder parity: golden mel_out.bin -> runtime/ltx2_voc's LTX2VocoderWithBWE forward -> wav vs
+# golden wav_out.bin (l2_rel + cos; house gate l2_rel < 1e-2, cos > 0.999).
+faf_add_exe(parity_ltx2_voc faf_serve faf_model)
+# LTX-2.5 wall-time tool: 8-step DiT denoise + video VAE decode at a given resolution (synthetic latents).
+faf_add_exe(time_ltx2_gen faf_serve faf_model)
+faf_add_exe(smoke_qwen_image_vae faf_model)
+faf_add_exe(smoke_wan_vae faf_model)
+faf_add_exe(smoke_wan_dit faf_model)
+faf_add_exe(smoke_wan_txt faf_model)
+faf_add_exe(gen_wan_video faf_model)
+faf_add_exe(frames_to_gif faf_serve)
+# Host-only flow-match schedule dumper (no GPU); cross-checked by ref_qwen_image_scheduler.py.
+faf_add_exe(dump_qwen_scheduler faf_formats)
+faf_add_exe(dump_wan_unipc faf_formats)
+# End-to-end txt2img: tokenizer -> text encoder -> DiT denoise loop -> VAE decode -> PNG.
+faf_add_exe(gen_qwen_image faf_serve faf_model)
+faf_add_exe(test_gen_backend faf_serve_model)
+faf_add_exe(test_wan_video_backend faf_serve_video)
+# End-to-end LTX-2.5 video backend test (Gemma4 TE -> connectors -> DiT -> VAE -> GIF). FAF_LTX2_TEST_TOKENS
+# (or the golden_tokens_dir arg) optionally bypasses the TE with pre-computed connector tokens.
+faf_add_exe(test_ltx_video_backend faf_serve_video)
+faf_add_exe(bench_dit_gemm faf_kernels faf_formats faf_runtime)
+faf_add_exe(bench_dit_attn faf_kernels faf_formats faf_runtime)
+add_executable(bench_wmma_peak tools/bench_wmma_peak.hip)
+faf_hip_sources(bench_wmma_peak tools/bench_wmma_peak.hip)
+target_link_libraries(bench_wmma_peak PRIVATE faf_kernels)
+faf_add_exe(test_attn_kernel faf_kernels)
+add_executable(bench_vae_im2col tools/bench_vae_im2col.hip)
+faf_hip_sources(bench_vae_im2col tools/bench_vae_im2col.hip)
+target_link_libraries(bench_vae_im2col PRIVATE faf_kernels)
+faf_add_exe(bench_dit_quant faf_kernels faf_formats faf_runtime)
 
 add_custom_target(tools DEPENDS
     convert_qwen4exp

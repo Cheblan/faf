@@ -49,14 +49,14 @@ RUN cmake --preset prod && \
 
 # Stage binaries and configs
 RUN mkdir -p /opt/faf/bin /opt/faf/libexec /opt/faf/share && \
-    for b in faf-server inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do \
+    for b in faf-server faf-image faf-video inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_qwen_image convert_flux2 convert_wan convert_ltx2 convert_ngram_table transcode_ngram_table; do \
         test -x build/prod/$b || { echo "Containerfile: build/prod/$b missing"; exit 1; }; \
         cp build/prod/$b /opt/faf/bin/; \
     done && \
     (cd /src/webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /opt/faf/bin/faf-supervisor ./cmd/supervisor) && \
     (cd /src/webui && CGO_ENABLED=0 GOPROXY=off go build -trimpath -ldflags="-s -w" -o /opt/faf/bin/faf ./cmd/faf) && \
     g++ -O2 -std=c++20 -static-libstdc++ -static-libgcc -I. webui/cfgcheck.cpp serve/server_config.cpp -o /opt/faf/libexec/cfgcheck && \
-    cp deploy/faf-server*.conf /opt/faf/ && \
+    cp deploy/faf-*.conf /opt/faf/ && \
     cp -r presets /opt/faf/ && \
     cp LICENSE THIRD_PARTY.md /opt/faf/share/
 

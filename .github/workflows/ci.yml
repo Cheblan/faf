@@ -195,11 +195,23 @@ jobs:
           cmake --preset prod \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build/prod --target faf-server tools -j"$(nproc)"
+          cmake --build build/prod --target faf-server faf-image faf-video tools -j"$(nproc)"
       - name: Audit HIP kernels (0 spills required)
         run: |
           python3 tools/audit_kernels.py build/prod/faf-server --max-spills 0
           ccache -s
+      - name: Run weightless generation kernel tests (GPU runners only)
+        run: |
+          set -euo pipefail
+          if [[ ! -e /dev/kfd ]]; then echo "no GPU on runner - skipping"; exit 0; fi
+          for t in test_gif_quant test_wan_vae_kernels test_ltx2_attn test_attn_kernel; do
+            echo "=== Running $t ==="
+            "./build/prod/$t"
+          done
+          if [[ -x build/prod/test_mp4_encoder ]]; then
+            echo "=== Running test_mp4_encoder ==="
+            "./build/prod/test_mp4_encoder"
+          fi
 
   webui-go:
     needs: [changes]
