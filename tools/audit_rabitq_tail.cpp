@@ -454,7 +454,7 @@ struct Config {
     std::string out_dir;
     double hours = 7.0;
     uint64_t min_rows = 500000;
-    int batch_t = 16;
+    int batch_t = 32;
     bool skip_bitid = false;
     uint64_t max_batches = 0;
 };
@@ -722,7 +722,7 @@ int run_audit(const Config &cfg, Runner &r) {
         if (ids.size() < static_cast<size_t>(cfg.batch_t)) continue;
 
         r.reset();
-        const int64_t chunk_sz = 1024;
+        const int64_t chunk_sz = 4096;
         for (size_t off = 0; off < ids.size() && !g_stop && !hard_fail; off += static_cast<size_t>(chunk_sz)) {
             const size_t cnt = std::min<size_t>(static_cast<size_t>(chunk_sz), ids.size() - off);
             std::vector<int32_t> chunk(ids.begin() + static_cast<ptrdiff_t>(off),
@@ -730,27 +730,37 @@ int run_audit(const Config &cfg, Runner &r) {
             auto h_bf16 = r.capture_chunk_bf16(chunk);
             const int64_t n_rows = static_cast<int64_t>(h_bf16.size()) / K;
             if (n_rows < 1) continue;
-            const int64_t stride = std::max<int64_t>(cfg.batch_t, n_rows / (cfg.batch_t * 4));
+            const int64_t stride = cfg.batch_t;
+            std::vector<uint8_t> host_fb(static_cast<size_t>(cfg.batch_t));
+            std::vector<float> single_row_logits;
             for (int64_t r0 = 0; r0 + cfg.batch_t <= n_rows && !g_stop && !hard_fail; r0 += stride) {
                 if (cfg.max_batches > 0 && batch_idx >= cfg.max_batches) break;
                 const int64_t T = cfg.batch_t;
                 const int64_t ctx_pos = static_cast<int64_t>(off) + r0 + T / 2;
                 const int cb = ctx_bucket_of(ctx_pos);
+                const float ref_T = T_eff > 0.0f ? T_eff : 0.6f;
                 FAF_HIP_CHECK(hipMemcpyAsync(d_batch_x.get(), h_bf16.data() + r0 * K,
                                              static_cast<size_t>(T * K) * sizeof(uint16_t),
                                              hipMemcpyHostToDevice, stream), "upload batch_x");
                 kernels::audit_compute_true_logits(st, d_batch_x.get(), w_q8, T, n_valid, stream);
-                FAF_HIP_CHECK(hipMemcpyAsync(host_logits.data(), st.true_logits.get(),
-                                             static_cast<size_t>(T * N) * sizeof(float),
-                                             hipMemcpyDeviceToHost, stream), "d2h true_logits");
                 FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync true_logits");
 
-                std::vector<kernels::AuditRowRef> refs;
-                compute_row_refs_host(host_logits.data(), N, T, n_valid, T_eff > 0.0f ? T_eff : 0.6f, refs);
+                kernels::audit_compute_row_refs_gpu(st, T, n_valid, ref_T, host_fb.data(), stream);
+                for (int64_t t = 0; t < T; ++t) {
+                    if (!host_fb[static_cast<size_t>(t)]) continue;
+                    single_row_logits.resize(static_cast<size_t>(N));
+                    FAF_HIP_CHECK(hipMemcpy(single_row_logits.data(), st.true_logits.get() + t * N,
+                                            static_cast<size_t>(n_valid) * sizeof(float), hipMemcpyDeviceToHost),
+                                  "fb row logits d2h");
+                    std::vector<kernels::AuditRowRef> one_ref;
+                    compute_row_refs_host(single_row_logits.data(), N, 1, n_valid, ref_T, one_ref);
+                    FAF_HIP_CHECK(hipMemcpy(st.row_refs.get() + t, one_ref.data(), sizeof(kernels::AuditRowRef),
+                                            hipMemcpyHostToDevice), "fb row ref h2d");
+                }
 
                 kernels::AuditBatchCounters bc;
                 std::vector<kernels::AuditOutlier> outs;
-                kernels::audit_collect_batch(st, d_batch_x.get(), rq, w_q8, T, n_valid, refs.data(), bc, outs, stream);
+                kernels::audit_collect_batch(st, d_batch_x.get(), rq, w_q8, T, n_valid, nullptr, true, bc, outs, stream);
 
                 kernels::rabitq_head_forward(d_batch_x.get(), rq, w_q8, T, n_valid, 1, 0.0f, nullptr, nullptr, nullptr,
                                              nullptr, nullptr, d_rq_cd.get(), d_rq_nan.get(), nullptr, d_rq_ws.get(),
@@ -814,12 +824,19 @@ int run_audit(const Config &cfg, Runner &r) {
                         fail_reason = "sub_hi_cs_violation";
                     }
                     if (!bitflip && (o.flags & 4u)) {
-                        const auto &rr = refs[static_cast<size_t>(o.t)];
+                        kernels::AuditRowRef rr{};
+                        FAF_HIP_CHECK(hipMemcpy(&rr, st.row_refs.get() + o.t, sizeof(rr), hipMemcpyDeviceToHost),
+                                      "diag ref d2h");
+                        float lg_tok = 0.0f, lg_am = 0.0f;
+                        FAF_HIP_CHECK(hipMemcpy(&lg_tok, st.true_logits.get() + static_cast<int64_t>(o.t) * N + o.token_id,
+                                                sizeof(float), hipMemcpyDeviceToHost), "diag lg_tok");
+                        FAF_HIP_CHECK(hipMemcpy(&lg_am, st.true_logits.get() + static_cast<int64_t>(o.t) * N + rr.argmax_id,
+                                                sizeof(float), hipMemcpyDeviceToHost), "diag lg_am");
                         std::cerr << "[z85_miss_diag] t=" << o.t << " stage=" << o.stage << " tok=" << o.token_id
                                   << " is_am=" << o.is_argmax << " rank=" << rank_t
                                   << " ref.am=" << rr.argmax_id << " ref.vmax=" << rr.v_max
-                                  << " host_lg[t,tok]=" << host_logits[static_cast<size_t>(o.t * N + o.token_id)]
-                                  << " host_lg[t,ref.am]=" << host_logits[static_cast<size_t>(o.t * N + rr.argmax_id)]
+                                  << " host_lg[t,tok]=" << lg_tok
+                                  << " host_lg[t,ref.am]=" << lg_am
                                   << " true_dot=" << o.true_dot << " ub85=" << o.ub_at_8_5 << " z_err=" << o.z_err << std::endl;
                         hard_fail = true;
                         fail_reason = "reproducible_z85_miss";
@@ -872,6 +889,10 @@ int run_audit(const Config &cfg, Runner &r) {
         if (!g_stop && !hard_fail && !(cfg.max_batches > 0 && batch_idx >= cfg.max_batches)) {
             const int dec_top_k = kTopKs[round_idx % 5];
             const float dec_min_p = kMinPs[round_idx % 3];
+            FAF_HIP_CHECK(hipMemcpyAsync(host_logits.data(), st.true_logits.get(),
+                                         static_cast<size_t>(n_valid) * sizeof(float),
+                                         hipMemcpyDeviceToHost, stream), "dec seed lg");
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "dec seed sync");
             int32_t next_tok = sample_next_tok(host_logits.data(), n_valid, T_eff, dec_top_k, dec_min_p, decode_rng);
             std::vector<uint16_t> dec_h;
             dec_h.reserve(32 * static_cast<size_t>(K));
@@ -891,22 +912,32 @@ int run_audit(const Config &cfg, Runner &r) {
             }
             const int64_t n_dec = static_cast<int64_t>(dec_h.size()) / K;
             const int dec_cb = ctx_bucket_of(static_cast<int64_t>(ids.size()) + n_dec / 2);
+            std::vector<uint8_t> dec_fb(static_cast<size_t>(cfg.batch_t));
+            std::vector<float> dec_row_lg;
             for (int64_t d0 = 0; d0 + cfg.batch_t <= n_dec && !g_stop && !hard_fail; d0 += cfg.batch_t) {
                 if (cfg.max_batches > 0 && batch_idx >= cfg.max_batches) break;
                 const int64_t T = cfg.batch_t;
+                const float ref_T = T_eff > 0.0f ? T_eff : 0.6f;
                 FAF_HIP_CHECK(hipMemcpyAsync(d_batch_x.get(), dec_h.data() + d0 * K,
                                              static_cast<size_t>(T * K) * sizeof(uint16_t),
                                              hipMemcpyHostToDevice, stream), "dec batch_x");
                 kernels::audit_compute_true_logits(st, d_batch_x.get(), w_q8, T, n_valid, stream);
-                FAF_HIP_CHECK(hipMemcpyAsync(host_logits.data(), st.true_logits.get(),
-                                             static_cast<size_t>(T * N) * sizeof(float),
-                                             hipMemcpyDeviceToHost, stream), "dec batch lg");
                 FAF_HIP_CHECK(hipStreamSynchronize(stream), "dec batch sync");
-                std::vector<kernels::AuditRowRef> drefs;
-                compute_row_refs_host(host_logits.data(), N, T, n_valid, T_eff > 0.0f ? T_eff : 0.6f, drefs);
+                kernels::audit_compute_row_refs_gpu(st, T, n_valid, ref_T, dec_fb.data(), stream);
+                for (int64_t t = 0; t < T; ++t) {
+                    if (!dec_fb[static_cast<size_t>(t)]) continue;
+                    dec_row_lg.resize(static_cast<size_t>(N));
+                    FAF_HIP_CHECK(hipMemcpy(dec_row_lg.data(), st.true_logits.get() + t * N,
+                                            static_cast<size_t>(n_valid) * sizeof(float), hipMemcpyDeviceToHost),
+                                  "dec fb row lg");
+                    std::vector<kernels::AuditRowRef> one_ref;
+                    compute_row_refs_host(dec_row_lg.data(), N, 1, n_valid, ref_T, one_ref);
+                    FAF_HIP_CHECK(hipMemcpy(st.row_refs.get() + t, one_ref.data(), sizeof(kernels::AuditRowRef),
+                                            hipMemcpyHostToDevice), "dec fb row ref");
+                }
                 kernels::AuditBatchCounters dbc;
                 std::vector<kernels::AuditOutlier> douts;
-                kernels::audit_collect_batch(st, d_batch_x.get(), rq, w_q8, T, n_valid, drefs.data(), dbc, douts, stream);
+                kernels::audit_collect_batch(st, d_batch_x.get(), rq, w_q8, T, n_valid, nullptr, true, dbc, douts, stream);
                 for (const auto &o : douts) {
                     if ((o.flags & 1u) != 0u) { hard_fail = true; fail_reason = "sub_hi_cs_violation_decode"; }
                     if ((o.flags & 4u) != 0u) {
