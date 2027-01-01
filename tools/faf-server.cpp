@@ -896,10 +896,10 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     std::vector<int32_t> compact_ids;
     int64_t eu_ascii_boundary = 0;
     const bool want_draft_2s = use_mtp && model.has_mtp() && draft_head_2stage && model.lm_head().bits == 8;
-    const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
     // mtp-vocab-filter auto: the two-stage head holds every row, the filter's first. Without that head: the filter alone.
     const bool draft_follows = filter_spec.follow && want_draft_2s;
     std::vector<int32_t> draft_rows;
+    const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
     if (use_mtp && model.has_mtp()) {
         const auto t0 = std::chrono::steady_clock::now();
         if (is_filtered) {
@@ -992,6 +992,11 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         // The startup memory check (serve/memory_plan.hpp, upstream issue #6): every GPU buffer is allocated now.
         int64_t gpu_total = 0;
         for (const auto &c : GpuMemoryTally::snapshot()) gpu_total += c.second;
+        if (want_draft_2s) {
+            const int64_t all = model.dims().vocab, rows = draft_rows.empty() ? all : (int64_t)draft_rows.size();
+            gpu_total += draft_head_2s_estimate(rows, compact_ids.empty() ? all : (int64_t)compact_ids.size(),
+                                                model.dims().d, BackendT::Session::kMaxLogits, total_slots);
+        }
         const NgramTableRows *table =
             model.has_ngram_rows() ? dynamic_cast<const NgramTableRows *>(&model.ngram_rows()) : nullptr;
         MemoryPlanInput mi;
@@ -1006,11 +1011,6 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                 kernels::kRabitqMaxBatchT, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap,
                 kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
             gpu_total += (int64_t)(est_head + est_ws);
-        }
-        if (want_draft_2s) {
-            const int64_t all = model.dims().vocab, rows = draft_rows.empty() ? all : (int64_t)draft_rows.size();
-            gpu_total += draft_head_2s_estimate(rows, compact_ids.empty() ? all : (int64_t)compact_ids.size(),
-                                                model.dims().d, BackendT::Session::kMaxLogits, total_slots);
         }
         mi.gpu_bytes = (uint64_t)gpu_total;
         mi.prompt_cache = use_prompt_cache;
@@ -1506,10 +1506,10 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     std::vector<int32_t> compact_ids;
     int64_t eu_ascii_boundary = 0;
     const bool want_draft_2s = use_mtp && model.has_mtp() && draft_head_2stage && model.lm_head().bits == 8;
-    const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
     // mtp-vocab-filter auto: the two-stage head holds every row, the filter's first. Without that head: the filter alone.
     const bool draft_follows = filter_spec.follow && want_draft_2s;
     std::vector<int32_t> draft_rows;
+    const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
     if (use_mtp && model.has_mtp()) {
         if (is_filtered) {
             const int64_t max_v = std::min<int64_t>(tok.size(), model.dims().vocab);
@@ -1545,6 +1545,11 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     {
         int64_t gpu_total = 0;
         for (const auto &c : GpuMemoryTally::snapshot()) gpu_total += c.second;
+        if (want_draft_2s) {
+            const int64_t all = model.dims().vocab, rows = draft_rows.empty() ? all : (int64_t)draft_rows.size();
+            gpu_total += draft_head_2s_estimate(rows, compact_ids.empty() ? all : (int64_t)compact_ids.size(),
+                                                model.dims().d, Mistral5Session::kMaxVerifyRows, total_slots);
+        }
         MemoryPlanInput mi;
         mi.adapt = parse_low_memory(settings.text("low-memory"));
         mi.mem_available = proc_mem_available();
@@ -1556,11 +1561,6 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
                 32, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap, kernels::kRabitqDefaultSurv1Cap,
                 kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
             gpu_total += (int64_t)(est_head + est_ws);
-        }
-        if (want_draft_2s) {
-            const int64_t all = model.dims().vocab, rows = draft_rows.empty() ? all : (int64_t)draft_rows.size();
-            gpu_total += draft_head_2s_estimate(rows, compact_ids.empty() ? all : (int64_t)compact_ids.size(),
-                                                model.dims().d, Mistral5Session::kMaxVerifyRows, total_slots);
         }
         mi.gpu_bytes = (uint64_t)gpu_total;
         mi.prompt_cache = use_prompt_cache;
