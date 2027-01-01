@@ -127,15 +127,20 @@ ActPcaPaths resolve_act_pca_paths(const std::string &weights, const std::string 
 kernels::RabitqHeadConfig rabitq_config_from_env(int64_t default_sub_r) {
     kernels::RabitqHeadConfig c;
     c.prefix_dim = -1;
-    if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) c.prefix_dim = std::stoll(e);
+    if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) {
+        c.prefix_dim = std::stoll(e);
+        FAF_CHECK(c.prefix_dim >= 0, "startup: FAF_RABITQ_P=", c.prefix_dim, " (must be >= 0)");
+    }
     if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) c.x_bits = std::stoi(e);
     if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) c.z = std::stof(e);
     int64_t sub_r = default_sub_r;
     if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) sub_r = std::stoll(e);
-    if (sub_r > 0) {
-        c.sub_R = sub_r;
-        if (const char *e = std::getenv("FAF_RABITQ_SUB_HI"); e && e[0]) c.sub_hi = std::stoll(e);
-        else if (sub_r >= 128) c.sub_hi = 64;
+    const char *hi_env = std::getenv("FAF_RABITQ_SUB_HI");
+    const bool has_hi = (hi_env && hi_env[0]);
+    c.sub_R = sub_r;
+    if (has_hi) c.sub_hi = std::stoll(hi_env);
+    else if (sub_r >= 128) c.sub_hi = 64;
+    if (sub_r != 0 || has_hi) {
         kernels::check_rabitq_subspace("startup: FAF_RABITQ_SUB_R / FAF_RABITQ_SUB_HI", c.sub_R, c.sub_hi);
     }
     return c;

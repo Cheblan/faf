@@ -119,7 +119,7 @@ void test_subspace_check() {
     const int64_t good[][2] = {{0, 0}, {32, 0}, {96, 0}, {160, 0}, {160, 32}, {160, 96}, {160, 160}, {128, 64}, {256, 64},
                                {512, 64}, {1024, 64}};
     const int64_t bad[][2] = {{160, 64}, {224, 64}, {256, 32}, {100, 0}, {1056, 0}, {256, 288}, {256, 48}, {256, -64},
-                              {-32, 0}};
+                              {-32, 0}, {0, 64}};
     for (const auto &c : good) FAF_CHECK(accepts(c[0], c[1]), "sub_R=", c[0], " sub_hi=", c[1], " was rejected");
     for (const auto &c : bad) FAF_CHECK(!accepts(c[0], c[1]), "sub_R=", c[0], " sub_hi=", c[1], " was accepted");
     std::cout << "  PASS subspace split check\n";
@@ -329,6 +329,13 @@ void test_correctness_and_edge_cases(hipStream_t stream) {
         c_q8.sub_e_bf16 = E_bf16.data();
         verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 20, 0.0f, c_q8,
                       "sub_q8 R=64 P=1024 xb=6 k=20", stream);
+
+        kernels::RabitqHeadConfig c_q8_auto{1024, 6, 8.5f, 1.0f, true, 0.0f, false};
+        c_q8_auto.sub_R = 64;
+        c_q8_auto.sub_hi = 0;  // all-int8 subspace branch
+        c_q8_auto.sub_e_bf16 = E_bf16.data();
+        verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 20, 0.0f, c_q8_auto,
+                      "sub_q8 R=64 sub_hi=0 P=1024 xb=6 k=20", stream);
 
         kernels::RabitqHeadConfig c_mix{1024, 6, 8.5f, 1.0f, true, 0.0f, false};
         c_mix.sub_R = 256;

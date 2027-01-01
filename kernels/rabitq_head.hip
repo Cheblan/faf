@@ -2029,9 +2029,11 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     const int64_t sub_R = cfg.sub_R;
     const int64_t sub_hi = (sub_R > 0) ? ((cfg.sub_hi > 0) ? cfg.sub_hi : sub_R) : 0;
     const int64_t sub_lo = sub_R - sub_hi;
+    if (sub_R != 0 || cfg.sub_hi != 0) {
+        check_rabitq_subspace(fn, sub_R, cfg.sub_hi);
+    }
     if (sub_R > 0) {
         FAF_CHECK(cfg.sub_e_bf16 != nullptr && sub_R < K, fn, ": sub_R=", sub_R, " needs a basis and K > sub_R, K=", K);
-        check_rabitq_subspace(fn, sub_R, cfg.sub_hi);
     }
     std::vector<float> h_sub_E;
     std::vector<float> h_sub_lo_signs;
