@@ -4,6 +4,7 @@
 #include "common/hip_check.hpp"
 #include "kernels/kv8_math.hpp"
 #include "kernels/math_utils.hpp"
+#include "kernels/rot6_math.hpp"
 #include "kernels/wmma.hpp"
 
 #include <cfloat>
@@ -67,7 +68,7 @@ __device__ __forceinline__ V read(uint64_t base, uint32_t offset) {
     return *reinterpret_cast<const __attribute__((address_space(1))) V *>(base + offset);
 }
 
-// The cache of one layer in either format. A key takes three steps, so that several can be under way: locate() finds
+// The cache of one layer in any format. A key takes three steps, so that several can be under way: locate() finds
 // the kReads places a key is read from, load() issues the lane's reads of 8 K and 8 V values, unpack() makes BF16 of
 // them. row = -1: no key; it is read from idle (512 readable bytes) and dropped later, because a branch around the
 // loads makes the compiler wait for the first key's before it issues the second's.
@@ -141,6 +142,45 @@ struct Kv8Rows {
         }
         k4 = bf16x8(r.kc, {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w});
         v4 = bf16x8(r.vc, {r.vp, r.vp, r.vp, r.vp, r.vp, r.vp, r.vp, r.vp});
+    }
+};
+
+// Every row is coded, the query's own too, so g0 and `codes` say nothing here.
+struct Rot6Rows {
+    Rot6View kv;
+    const int32_t *table;
+    static constexpr int kReads = 3;
+    struct Raw {
+        u32x2 kc, vc;
+        uint32_t s, shift;  // the scale word; where the lane's 48 bits start
+    };
+    __device__ __forceinline__ void locate(int row, int page, int64_t, const uint16_t *idle,
+                                           uint64_t (&at)[kReads]) const {
+        const rot6_math::Rot6Reader rd(kv);
+        const auto u = [](const void *x) { return reinterpret_cast<uint64_t>(x); };
+        at[0] = at[1] = at[2] = u(idle);
+        if (row >= 0) {
+            const uint8_t *base = table ? kv.store + (int64_t)page * kv.page_stride : kv.store;
+            const uint32_t in = table ? (uint32_t)row & 255u : (uint32_t)row;
+            const auto kr = rd.krow_in(base, in);
+            at[0] = u(kr.c), at[1] = u(rd.vrow_in(base, in).c), at[2] = u(kr.s);
+        }
+    }
+    // Rot6Reader::codes_at in two steps: a shift here would wait for the first key before the second one's loads.
+    __device__ __forceinline__ static void load(Raw &r, const uint64_t (&at)[kReads], bool, int lane) {
+        const uint32_t o = (uint32_t)lane * 6;
+        r.kc = read<u32x2>(at[0], o & ~3u);
+        r.vc = read<u32x2>(at[1], o & ~3u);
+        r.s = read<uint32_t>(at[2], 0);
+        r.shift = 8 * (o & 3u);
+    }
+    __device__ __forceinline__ static u32x4 bf16x8(u32x2 c, uint32_t shift, float scale) {
+        const uint4 w = rot6_math::bf16x8(((uint64_t)c.y << 32 | c.x) >> shift, scale);
+        return {w.x, w.y, w.z, w.w};
+    }
+    __device__ __forceinline__ static void unpack(const Raw &r, bool, u32x4 &k4, u32x4 &v4) {
+        k4 = bf16x8(r.kc, r.shift, rot6_math::Rot6Reader::k_scale(r.s));
+        v4 = bf16x8(r.vc, r.shift, rot6_math::Rot6Reader::v_scale(r.s));
     }
 };
 
@@ -333,6 +373,15 @@ bool dsa_mqa_attention_kv8_tiled(const void *q, const Kv8View &kv, const int32_t
     if (!covered(T, pos0, Hq, D, topk_idx, topk, act, split_ws)) return false;
     FAF_CHECK(kv.W == D, "dsa_mqa_attention_kv8_tiled: expected kv.W=", D, ", got ", kv.W);
     launch(q, Kv8Rows{kv, kv.block_table}, topk_idx, out, T, pos0, topk, scale, stream, split_ws);
+    return true;
+}
+
+bool dsa_mqa_attention_rot6_tiled(const void *q, const Rot6View &kv, const int32_t *topk_idx, void *out, int64_t T,
+                                  int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                                  hipStream_t stream, float *split_ws) {
+    if (!covered(T, pos0, Hq, D, topk_idx, topk, act, split_ws)) return false;
+    FAF_CHECK(kv.H == 1, "dsa_mqa_attention_rot6_tiled: expected one K/V head, got ", kv.H);
+    launch(q, Rot6Rows{kv, kv.block_table}, topk_idx, out, T, pos0, topk, scale, stream, split_ws);
     return true;
 }
 

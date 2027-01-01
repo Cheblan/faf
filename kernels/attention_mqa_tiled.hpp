@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/kv8.hpp"
+#include "kernels/rot6.hpp"
 #include "kernels/types.hpp"
 
 #include "common/hip_runtime.hpp"
@@ -23,5 +24,10 @@ bool dsa_mqa_attention_tiled(const void *q, const void *k_cache, const void *v_c
 bool dsa_mqa_attention_kv8_tiled(const void *q, const Kv8View &kv, const int32_t *topk_idx, void *out, int64_t T,
                                  int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
                                  hipStream_t stream, float *split_ws);
+// The same over a rot6 store: q and out are rotated (kernels/rot6.hpp). Bit for bit dsa_mqa_attention_tiled on the
+// store's rot6_expand copy. There is no shipped split kernel behind it: dsa_mqa_attention_rot6 takes the calls left.
+bool dsa_mqa_attention_rot6_tiled(const void *q, const Rot6View &kv, const int32_t *topk_idx, void *out, int64_t T,
+                                  int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                                  hipStream_t stream, float *split_ws);
 
 }  // namespace faf::kernels
