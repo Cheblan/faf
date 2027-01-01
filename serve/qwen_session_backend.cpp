@@ -1,5 +1,6 @@
 #include "serve/builtin_ablit_presets.hpp"
 #include "serve/qwen_session_backend.hpp"
+#include "serve/qwen_state.hpp"
 #include "serve/qwen4exp_backend.hpp"
 #include "serve/qwen4moe_backend.hpp"
 
@@ -33,6 +34,7 @@ QwenSessionBackend<Traits>::QwenSessionBackend(const typename Traits::Model &mod
       capacity_(capacity),
       chunk_(chunk),
       mtp_(use_mtp && model.has_mtp()),
+      layout_hash_(qwen_state_layout_hash(model.weights().file(), mtp_)),
       mtp_vocab_(mtp_vocab),
       precision_(precision),
       kv_(kv),
@@ -147,8 +149,6 @@ void QwenSessionBackend<Traits>::import_state(int seq, const HostBuffer &state, 
 template <typename Traits>
 std::string QwenSessionBackend<Traits>::state_fingerprint() const {
     const FafFile &f = model_.weights().file();
-    // The layout string is long; its hash keeps the fingerprint short (the header holds < 192 chars).
-    const std::string &layout = f.meta("layout");
     // v2: the MTP head's state follows the trunk's when MTP is on ("mtp" - a state from a session without it lacks it).
     // YaRN: the K caches and indexer block keys hold keys rotated with the factor's table, so a state is only valid
     // under the same factor (" yarn<f>"; nothing without YaRN, so the plain entries stay valid).
@@ -179,7 +179,7 @@ std::string QwenSessionBackend<Traits>::state_fingerprint() const {
     // activation dtype's K/V, so those entries stay valid).
     char buf[256];
     const int n = std::snprintf(buf, sizeof buf, "%s-state-v2 %s layout-%016llx %s L%lld%s%s%s%s%s%s%s",
-                                Traits::kArchName, f.meta("source_fingerprint").c_str(), (unsigned long long)faf_hash64(layout.data(), layout.size()),
+                                Traits::kArchName, f.meta("source_fingerprint").c_str(), (unsigned long long)layout_hash_,
                                 kernels::act_name(model_.act()), (long long)model_.dims().layers,
                                 session_->has_mtp() ? " mtp" : "", yarn, prec.c_str(),
                                 session_->kv_format() == KvFormat::Q8 ? " kv8" : "", cal.c_str(), unc.c_str(),

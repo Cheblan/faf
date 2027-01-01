@@ -635,10 +635,10 @@ On `main`, `--lora` / `--lora-scale` support **general PEFT LoRA adapters** acro
 
 You can configure an adapter directly in your profile or via the **Web UI LoRA browser** (`Settings → Quick Settings → Model & Adapter → Browse`), which manages downloaded adapters inside `<models-dir>/loras/` (extra `scan_dirs` stay read-only).
 
-For example, the published multilingual-leak fix is a rank-29 LoRA on `lm_head` only:
+LPFchan v3.2 uses a rank-37 adapter on `lm_head` alone. The older v2.0 adapters use rank 29.
 
 ```
-logits' = W * h + scale * B * (A * h)      A = lora_A [29, d]   B = lora_B [248320, 29]   scale = lora_alpha / r * lora-scale
+logits' = W * h + scale * B * (A * h)      A = lora_A [37, d]   B = lora_B [248320, 37]   scale = lora_alpha / r * lora-scale
 ```
 
 `A` is a language probe on the LM head's input and `B` holds per-token penalties (`-4.8125 .. 0`), so tokens of the wrong script are pushed down only when the context is in a language they do not belong to. The server reads the PEFT files directly; there is no conversion step, and the default is `off`.
@@ -650,10 +650,18 @@ lora-scale = 1          # optional; e.g. 0.8 for a weaker fix
 
 | Model (`arch`) | Adapter | `lora_A` | `peft/adapter_model.safetensors` SHA-256 |
 | :--- | :--- | :---: | :--- |
-| `Qwen4-35B-A3B` (`qwen4moe`) | [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) | `[29, 2048]` | `824ba665a3c7470a0c63883e09f7917367c74f56c43fa4c3d44d076cd72aa32e` |
-| `Qwen 3.8 Flash Next` (`qwen4exp`) | [LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA) | `[29, 2560]` | `e66439a633dba399c5556fb728da58d96ea8a637c1833fe1ee075370ca3461a9` |
+| `Qwen4-35B-A3B` (`qwen4moe`) | [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/tree/7aa8b663942e660f6b672b4584799778d4dac50c) | `[37, 2048]` | `44c9f9d63173599aee0dc6cde6e71a9063450079a50f1046540afb52ec2b6ba7` |
+| `Qwen 3.8 Flash Next` (`qwen4exp`) | [LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA/tree/2e7a71b9685ceca7edb794bb0f20b0d6153beef4) | `[37, 2560]` | `b6a7dd64832eb47cd930a43ae5a19223ff240a852c78a2542e207af1342166d8` |
 
-Download only the `peft/` directory (14.5 MB): `hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA --include "peft/*" --local-dir /models/loras/Qwen4-35B-A3B-Multilingual-Fix-LoRA`. The `.gguf` file in the same repository is llama.cpp's format and is refused with a pointer to `peft/`.
+Download the `peft/` directory (~18.5 MB) at the revision linked above. For Qwen4, run
+
+```bash
+hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA \
+  --revision 7aa8b663942e660f6b672b4584799778d4dac50c --include "peft/*" \
+  --local-dir /models/loras/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+```
+
+Point `lora` at the resulting `peft/` directory. The loader rejects GGUF files.
 
 ### 7.1 Where the Delta Is Applied
 - **Run time, never merged.** Quantized weights (`Q8` / `Q6` / `Q4` / `HT3` / `HT4`) are kept intact as loaded. Adding `scale * B * (A * x)` in FP32 FMA at run time keeps the adapter a clean switch.
@@ -662,19 +670,19 @@ Download only the `peft/` directory (14.5 MB): `hf download LPFchan/Qwen4-35B-A3
 - **MTP draft heads are not corrected.** A draft only proposes; the verify row decides every token (greedy: its argmax; `T > 0`: Leviathan against the draft's actual distribution), so the output distribution is the corrected one either way. The draft step keeps its launch count and stays bit-identical with the adapter on or off. The price is a rejected draft wherever the delta moves the verify's pick away from the draft's, which is what the adapter does in the leaking contexts. The acceptance cost is not measured yet (Section 7.4).
 
 ### 7.2 Load-Time Checks
-The adapter is read before the weights (a bad path fails in under a second, not after the model load) and checked against the loaded model's architecture, dimensions, and allowlisted targets (`serve/lm_head_lora.cpp`, `runtime/lm_head_lora.hpp`). The wrong model's adapter is refused by name, e.g. `lora_A is [29, 2048], but the loaded model (...) has hidden size 2560 - this adapter is for another model`. Also refused, each with the file and field: `peft_type` other than `LORA`; unsupported/unknown `target_modules`; `r` outside `1..256` or different from the tensors; `lora_alpha <= 0`; `bias` other than `none`; `fan_in_fan_out`, `use_dora`, `modules_to_save`, non-uniform `rank_pattern` / `alpha_pattern`; symlinks escaping the adapter directory; duplicate JSON keys; dtypes other than `BF16` / `F16` / `F32`; non-finite values. `use_rslora` is honoured (`lora_alpha / sqrt(r)`). `F16` / `F32` adapters are rounded to `BF16` and the startup log reports how many values changed; the published adapters are `BF16` and load bit for bit.
+The adapter is read before the weights (a bad path fails in under a second, not after the model load) and checked against the loaded model's architecture, dimensions, and allowlisted targets (`serve/lm_head_lora.cpp`, `runtime/lm_head_lora.hpp`). The wrong model's adapter is refused by name, e.g. `lora_A is [37, 2048], but the loaded model (...) has hidden size 2560 - this adapter is for another model`. Also refused, each with the file and field: `peft_type` other than `LORA`; unsupported/unknown `target_modules`; `r` outside `1..256` or different from the tensors; `lora_alpha <= 0`; `bias` other than `none`; `fan_in_fan_out`, `use_dora`, `modules_to_save`, non-uniform `rank_pattern` / `alpha_pattern`; symlinks escaping the adapter directory; duplicate JSON keys; dtypes other than `BF16` / `F16` / `F32`; non-finite values. `use_rslora` is honoured (`lora_alpha / sqrt(r)`). `F16` / `F32` adapters are rounded to `BF16` and the startup log reports how many values changed; the published adapters are `BF16` and load bit for bit.
 
 Startup logs one `info` line when the adapter is active (`startup: lora source=...`), and `lora` / `lora-scale` set in a config file or by flag appear among the `startup: config ...` lines like any other overridden key (the path is printed as is; only `api-key` is masked).
 
 ### 7.3 Cost
 - **`off`:** nothing is loaded, allocated or launched; the hot path gains one predictable host branch per forward. Outputs stay bit-identical to the build without the option.
-- **`on`, memory:** `lora_B` 14.4 MB + `lora_A` 0.12–0.15 MB as `BF16` on the GPU (the adapters' own dtype, half of `FP32`), plus a `24 x rank` `FP32` scratch per session.
-- **`on`, compute per forward with logits:** two extra launches — `A * h` (`29 x d` multiply-adds per row) and the delta (`248,320 x 29 = 7.2 M` FMAs per row, one pass over the 14.4 MB `B` per launch; a multi-row verify reads `B` once). When `lm_head` LoRA is attached, it bypasses Split-RaBitQ fail-closed and runs on dense Full Q8 logits (only hidden-layer LoRAs without an `lm_head` target keep Split-RaBitQ active). For scale: the dense Q8 head reads roughly 0.5–0.7 GB per launch.
+- **`on`, memory:** Qwen stores two BF16 copies of `lora_B` (row-major and transposed, 18.38 MB each) and one BF16 `lora_A` (0.15–0.19 MB). The head uses `64 × rank` FP32 scratch values per session.
+- **`on`, compute per forward with logits:** two additional launches compute `A * h` and the delta. For v3.2, each row requires `37 × d` multiply-adds and `248,320 × 37 = 9.19 M` delta FMAs. The delta kernel reads the transposed `B` once per tile of up to eight rows. An active `lm_head` adapter bypasses Split-RaBitQ and uses dense Full Q8 logits. Hidden-layer-only adapters keep Split-RaBitQ available.
 
 ### 7.4 Quality: What Is Claimed and What Is Not Measured Here
-The adapters' model cards report (llama.cpp / transformers, not this engine): `Qwen4-35B-A3B` — `KL_general = 0.001436` (`+0.17%` PPL on English prose + code), `KL_korean = 0.141` (`-4.95%` PPL), MMLU `79.0% -> 78.7%` (`n = 300`, n.s.); `Qwen 3.8 Flash Next` — `KL_general = 0.001027` (`+0.44%` PPL), `KL_korean = 0.0309` (`-1.14%` PPL). The server computes the same formula on its own quantized head, so the logit delta is the adapter's; the numbers above are still the authors' and were not reproduced on faf.
+The LPFchan model cards report full-vocabulary `KL_general` on English prose and code for earlier revisions. Qwen4 v3.1 scored 0.006504 (+0.75% PPL), and Qwen 3.8 v3.0 scored 0.004673 (+0.43% PPL). The checksums above identify v3.2. These earlier measurements have not been reproduced on faf.
 
-Not measured on Strix Halo yet, and to be filled in from the standard protocol (`AGENTS.md`): the verify / decode latency added with the adapter on (two-stage and Full-Q8), end-to-end tok/s, MTP acceptance in the affected languages with uncorrected drafts, and the leakage rate against the `logit_bias` workaround.
+The verify and decode latency, end-to-end tok/s, MTP acceptance and leakage rate versus `logit_bias` remain unmeasured on Strix Halo for these adapters.
 
 ### 7.5 Determinism and Caches
 - The delta kernel is deterministic (one thread owns a token id; a fixed `fma` chain over the rank), so greedy output with the adapter on is reproducible run to run. It is a different output from `off` by design.

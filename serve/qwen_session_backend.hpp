@@ -260,6 +260,7 @@ private:
     // The session's settings, kept so renew() builds the same one again.
     const int64_t capacity_, chunk_;
     const bool mtp_;
+    const uint64_t layout_hash_;  // Fixed at load time. HTTP responses also request the fingerprint.
     const int64_t mtp_vocab_;
     const PrecisionOptions precision_;
     const KvFormat kv_;
