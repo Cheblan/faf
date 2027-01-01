@@ -1972,6 +1972,39 @@ void rabitq_rotate_host(float *v, int64_t K, const float *signs) {
     }
 }
 
+void check_rabitq_subspace(const char *who, int64_t sub_R, int64_t sub_hi) {
+    FAF_CHECK(sub_R >= 0 && sub_R <= 1024 && (sub_R % 32) == 0, who, ": bad sub_R=", sub_R,
+              " (must be a multiple of 32 in [0, 1024])");
+    FAF_CHECK(sub_hi >= 0 && sub_hi <= sub_R && (sub_hi % 32) == 0, who, ": bad sub_hi=", sub_hi,
+              " (must be a multiple of 32 in [0, sub_R=", sub_R, "])");
+    const int64_t sub_lo = sub_hi > 0 ? sub_R - sub_hi : 0;
+    FAF_CHECK((sub_lo % kSubLoBlock) == 0, who, ": bad sub_lo = sub_R - sub_hi = ", sub_R, " - ", sub_hi, " = ", sub_lo,
+              " (must be 0 or a multiple of ", kSubLoBlock, ")");
+}
+
+size_t rabitq_head_bytes(int64_t N, int64_t K, const RabitqHeadConfig &cfg) {
+    const int64_t N_pad = ((N + kBlock - 1) / kBlock) * kBlock;
+    const int64_t P = (cfg.prefix_dim > 0) ? cfg.prefix_dim : pick_default_prefix(N_pad, K);
+    const bool has_tail = P < K;
+    int64_t row = P / 8 + 2 * sizeof(float4);                                          // prefix_bits, meta0, meta2
+    if (has_tail) row += (K - P) / 8 + sizeof(float2) + sizeof(int32_t);               // tail_bits, meta1, c1_sum
+    else row += P / 4;                                                                 // prefix_mag_rm
+    if (has_tail || cfg.keep_mag_bits) row += K / 8;                                   // mag_bits
+    int64_t fixed = kRotRounds * K * sizeof(float);                                    // rot_signs
+    if (cfg.use_mean) fixed += K * sizeof(float);                                      // mean_vec
+    if (cfg.use_col_scale || cfg.x_rms_hint != nullptr) fixed += K * sizeof(float);    // inv_col_scale
+    if (cfg.sub_R > 0) {
+        const int64_t sub_hi = cfg.sub_hi > 0 ? cfg.sub_hi : cfg.sub_R, sub_lo = cfg.sub_R - sub_hi;
+        row += sub_hi + sizeof(float2);                                                // sub_q8, sub_meta
+        fixed += cfg.sub_R * K * sizeof(uint16_t);                                     // sub_e_bf16
+        if (sub_lo > 0) {
+            row += sub_lo / 2 + sizeof(float2);                                        // sub_q4, sub_lo_meta
+            fixed += kRotRounds * sub_lo * sizeof(float);                              // sub_lo_signs
+        }
+    }
+    return static_cast<size_t>(N_pad * row + fixed);
+}
+
 RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &cfg, int threads) {
     const char *fn = "build_rabitq_head";
     FAF_CHECK(w_q8.q && w_q8.scale && w_q8.minv, fn, ": null Q8DeviceView");
@@ -1997,12 +2030,11 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     const int64_t sub_R = cfg.sub_R;
     const int64_t sub_hi = (sub_R > 0) ? ((cfg.sub_hi > 0) ? cfg.sub_hi : sub_R) : 0;
     const int64_t sub_lo = sub_R - sub_hi;
+    if (sub_R != 0 || cfg.sub_hi != 0) {
+        check_rabitq_subspace(fn, sub_R, cfg.sub_hi);
+    }
     if (sub_R > 0) {
-        FAF_CHECK(cfg.sub_e_bf16 != nullptr && (sub_R % 32) == 0 && sub_R <= 1024 && sub_R < K, fn,
-                  ": bad sub_R=", sub_R, " (must be multiple of 32 in [32, min(1024, K-1)])");
-        FAF_CHECK(sub_hi >= 0 && (sub_hi % 32) == 0 && sub_hi <= sub_R, fn, ": bad sub_hi=", sub_hi);
-        FAF_CHECK(sub_lo == 0 || (sub_lo >= kSubLoBlock && (sub_lo % kSubLoBlock) == 0), fn,
-                  ": bad sub_lo=", sub_lo, " (must be 0 or multiple of 64)");
+        FAF_CHECK(cfg.sub_e_bf16 != nullptr && sub_R < K, fn, ": sub_R=", sub_R, " needs a basis and K > sub_R, K=", K);
     }
     std::vector<float> h_sub_E;
     std::vector<float> h_sub_lo_signs;
@@ -2395,7 +2427,7 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
 
     out.prefix_bits = DeviceBuffer<uint4>::from_host(h_prefix, "rabitq.prefix_bits");
     if (!h_tail.empty()) out.tail_bits = DeviceBuffer<uint32_t>::from_host(h_tail, "rabitq.tail_bits");
-    out.mag_bits = DeviceBuffer<uint32_t>::from_host(h_mag, "rabitq.mag_bits");
+    if (has_tail || cfg.keep_mag_bits) out.mag_bits = DeviceBuffer<uint32_t>::from_host(h_mag, "rabitq.mag_bits");
     if (!h_pm_rm.empty()) out.prefix_mag_rm = DeviceBuffer<uint4>::from_host(h_pm_rm, "rabitq.prefix_mag_rm");
     out.meta0 = DeviceBuffer<float4>::from_host(h_meta0, "rabitq.meta0");
     out.meta2 = DeviceBuffer<float4>::from_host(h_meta2, "rabitq.meta2");
@@ -2409,30 +2441,21 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     out.sub_R = sub_R;
     out.sub_hi = sub_hi;
     out.sub_lo = sub_lo;
-    size_t sub_bytes = 0;
     if (sub_R > 0) {
         std::vector<uint16_t> h_e_copy(cfg.sub_e_bf16, cfg.sub_e_bf16 + static_cast<size_t>(sub_R * K));
         out.sub_e_bf16 = DeviceBuffer<uint16_t>::from_host(h_e_copy, "rabitq.sub_e");
-        sub_bytes += h_e_copy.size() * 2;
         if (sub_hi > 0) {
             out.sub_q8 = DeviceBuffer<uint4>::from_host(h_sub_q8, "rabitq.sub_q8");
             out.sub_meta = DeviceBuffer<float2>::from_host(h_sub_meta, "rabitq.sub_meta");
-            sub_bytes += h_sub_q8.size() * sizeof(uint4) + h_sub_meta.size() * sizeof(float2);
         }
         if (sub_lo > 0) {
             out.sub_q4 = DeviceBuffer<uint4>::from_host(h_sub_q4, "rabitq.sub_q4");
             out.sub_lo_meta = DeviceBuffer<float2>::from_host(h_sub_lo_meta, "rabitq.sub_lo_meta");
             out.sub_lo_signs = DeviceBuffer<float>::from_host(h_sub_lo_signs, "rabitq.sub_lo_signs");
-            sub_bytes += h_sub_q4.size() * sizeof(uint4) + h_sub_lo_meta.size() * sizeof(float2) + h_sub_lo_signs.size() * 4;
         }
     }
 
-    out.bytes = h_prefix.size() * sizeof(uint4) + h_tail.size() * sizeof(uint32_t) +
-                h_mag.size() * sizeof(uint32_t) + h_pm_rm.size() * sizeof(uint4) + h_meta0.size() * sizeof(float4) +
-                h_meta2.size() * sizeof(float4) + h_meta1.size() * sizeof(float2) +
-                h_c1_sum.size() * sizeof(int32_t) + h_signs.size() * sizeof(float) +
-                (cfg.use_mean ? h_mean.size() * sizeof(float) : 0) +
-                (eff_use_col ? h_inv_col.size() * sizeof(float) : 0) + sub_bytes;
+    out.bytes = rabitq_head_bytes(N, K, cfg);
     return out;
 }
 

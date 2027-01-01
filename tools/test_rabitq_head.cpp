@@ -101,11 +101,41 @@ TestRefs run_full_q8_ref(const DeviceBuffer<uint16_t> &d_x, const Q8Device &d_w,
     return {d_logits.to_host(), d_cands.to_host(), d_nan.to_host(), d_picks.to_host()};
 }
 
+int64_t gpu_bytes() {
+    int64_t total = 0;
+    for (const auto &c : faf::GpuMemoryTally::snapshot()) total += c.second;
+    return total;
+}
+
+void test_subspace_check() {
+    auto accepts = [](int64_t sub_R, int64_t sub_hi) {
+        try {
+            kernels::check_rabitq_subspace("test", sub_R, sub_hi);
+            return true;
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+    const int64_t good[][2] = {{0, 0}, {32, 0}, {96, 0}, {160, 0}, {160, 32}, {160, 96}, {160, 160}, {128, 64}, {256, 64},
+                               {512, 64}, {1024, 64}};
+    const int64_t bad[][2] = {{160, 64}, {224, 64}, {256, 32}, {100, 0}, {1056, 0}, {256, 288}, {256, 48}, {256, -64},
+                              {-32, 0}, {0, 64}};
+    for (const auto &c : good) FAF_CHECK(accepts(c[0], c[1]), "sub_R=", c[0], " sub_hi=", c[1], " was rejected");
+    for (const auto &c : bad) FAF_CHECK(!accepts(c[0], c[1]), "sub_R=", c[0], " sub_hi=", c[1], " was accepted");
+    std::cout << "  PASS subspace split check\n";
+}
+
 void verify_config(const Q8Device &d_w, const DeviceBuffer<uint16_t> &d_x, const DeviceBuffer<float> &d_inv_T,
                    const DeviceBuffer<uint32_t> &d_err, const DeviceBuffer<kernels::EmbeddingError> &d_emb,
                    const TestRefs &ref, int64_t T, int64_t n_valid, int32_t k_thr, float margin,
                    const kernels::RabitqHeadConfig &cfg, const char *label, hipStream_t stream) {
+    const int64_t gpu_before = gpu_bytes();
     kernels::RabitqHead h = kernels::build_rabitq_head(d_w.view(), cfg, 8);
+    const int64_t allocated = gpu_bytes() - gpu_before;
+    const int64_t planned = (int64_t)kernels::rabitq_head_bytes(h.N, h.K, cfg);
+    FAF_CHECK(allocated == planned && (int64_t)h.bytes == planned, label, ": allocated ", allocated, " bytes, h.bytes ",
+              h.bytes, ", rabitq_head_bytes ", planned);
+    FAF_CHECK((h.mag_bits.size() > 0) == (h.P < h.K || cfg.keep_mag_bits), label, ": unexpected mag_bits");
     const size_t ws_b = kernels::rabitq_workspace_bytes(T, h.N_pad, h.K, h.x_bits, kernels::kRabitqDefaultSurv0Cap,
                                                       kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap,
                                                       h.sub_R, h.sub_lo);
@@ -300,6 +330,13 @@ void test_correctness_and_edge_cases(hipStream_t stream) {
         verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 20, 0.0f, c_q8,
                       "sub_q8 R=64 P=1024 xb=6 k=20", stream);
 
+        kernels::RabitqHeadConfig c_q8_auto{1024, 6, 8.5f, 1.0f, true, 0.0f, false};
+        c_q8_auto.sub_R = 64;
+        c_q8_auto.sub_hi = 0;  // all-int8 subspace branch
+        c_q8_auto.sub_e_bf16 = E_bf16.data();
+        verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 20, 0.0f, c_q8_auto,
+                      "sub_q8 R=64 sub_hi=0 P=1024 xb=6 k=20", stream);
+
         kernels::RabitqHeadConfig c_mix{1024, 6, 8.5f, 1.0f, true, 0.0f, false};
         c_mix.sub_R = 256;
         c_mix.sub_hi = 64;
@@ -313,6 +350,9 @@ void test_correctness_and_edge_cases(hipStream_t stream) {
         c_mix_pk.sub_e_bf16 = E_bf16.data();
         verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 1, 0.0f, c_mix_pk,
                       "sub_mix R=256(64q8+192q4) P=K xb=4 k=1", stream);
+        c_mix_pk.keep_mag_bits = true;
+        verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 1, 0.0f, c_mix_pk,
+                      "sub_mix P=K keep_mag_bits", stream);
 
         // Item 1: SmoothQuant x_rms_hint + partial mean subtraction (mean_scale=0.3f) on an input WITH real 8x sink channels.
         std::vector<uint16_t> x_sink = x_bf16;
@@ -555,6 +595,7 @@ int main() {
     hipStream_t stream{};
     FAF_HIP_CHECK(hipStreamCreate(&stream), "create stream");
     test_rotation_orthogonality();
+    test_subspace_check();
     test_correctness_and_edge_cases(stream);
     FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy stream");
     std::cout << "[test_rabitq_head] ALL TESTS PASSED\n";

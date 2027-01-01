@@ -1396,6 +1396,7 @@ void audit_init_state(AuditStageState &st, const RabitqHead &h, const Q8DeviceVi
                       hipStream_t stream) {
     FAF_CHECK(h.valid() && h.x_bits == kXBits && !h.use_dot8_k5,
               "audit_init_state: expected production Split-RaBitQ (x_bits=6, dot8_k5=false)");
+    FAF_CHECK(h.mag_bits.size() > 0, "audit_init_state: the head has no mag_bits (RabitqHeadConfig::keep_mag_bits)");
     FAF_CHECK(max_T >= 1 && max_T <= kAuditMaxBatchT, "audit_init_state: bad max_T=", max_T);
     st.max_T = max_T;
     st.N = h.N;
