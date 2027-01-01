@@ -600,6 +600,11 @@ public:
     // Runs ids at positions pos()..pos()+T-1, advances pos(), returns the last n_logits tokens' logits
     // [n_logits, vocab] FP32. If it throws, the session refuses further calls until reset().
     static constexpr int64_t kMaxLogits = 64;
+    // The next single-run text prefill pauses `pauses` times, spread evenly over its layers at or after the PLE layer,
+    // and calls hook each time (serve/engine.hpp, LmBackend::pause_next_prefill). Until hook returns, the other slots
+    // may use the session for anything except a forward of more than kPauseRows rows.
+    static constexpr int64_t kPauseChunk = 2048, kPauseRows = 1024;
+    void pause_next_prefill(int64_t pauses, std::function<void()> hook) { pause_next_ = {pauses, std::move(hook)}; }
     // Forwards of at least this many tokens run the MoE experts grouped by expert (each expert's weights read
     // once per tile, kernels/moe_grouped); shorter ones (decode, MTP verify) the per-slot kernels (grouped measured
     // slower there: +5 ms a 2-token verify). Swept on the served layout (prefill): T = 16 124 vs 99 t/s, 32 136 vs 131, 64 142 vs 154, 128 141 vs 166
@@ -889,6 +894,12 @@ private:
     // Workspaces [max_tokens, ...], activation dtype unless noted.
     DeviceBuffer<int32_t> ids_, route_ids_;
     DeviceBuffer<uint8_t> x_, u_, y_, sh_y_, sh_hh_, proj_, qkv_, gdn_halo_, core_, gnorm_, gu_, hh_, ple_e_, ple_kv_, ple_hist_buf_;
+    // Take the place of x_, ids_ and inv_ while a prefill is paused between layers.
+    DeviceBuffer<uint8_t> pause_x_;
+    DeviceBuffer<int32_t> pause_ids_;
+    DeviceBuffer<float> pause_inv_;
+    std::pair<int64_t, std::function<void()>> pause_next_;
+    bool paused_ = false;
     DeviceBuffer<uint16_t> x_packed_;
     DeviceBuffer<uint16_t> expand_ws_;
     DeviceBuffer<float> h_, w_in_, inv_, beta_, g_, router_logits_, route_coef_, ple_sigma_, attn_ws_, logits_;
@@ -995,6 +1006,7 @@ private:
     // n_cand_rows > 0: the candidates (cand_dev_: [rows, kLogitCands] then rows NaN words) come back in place of the
     // logits, into cand_host_.
     std::vector<float> read_back(size_t n_floats, const char *what, int64_t n_cand_rows = 0);
+    void pause_prefill(const std::function<void()> &hook, int64_t mask_rows, int64_t mask_words, int64_t bias_n);
     int64_t cand_n_valid_ = 0;  // want_candidates() for the next forward; 0 = full rows
     bool want_shortlist_ = false;
     int32_t rq_k_thr_ = 1;

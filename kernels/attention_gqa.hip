@@ -341,6 +341,25 @@ __device__ __forceinline__ uint16_t bf16_to_f16_rtz(uint16_t bf) {
     const uint32_t p = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float((uint32_t)bf << 16), 0.0f));
     return (uint16_t)(p & 0xffffu);
 }
+// A lane's K / V loads of the 16-key tile at t0 from the BF16 cache. row(j): key j's resolved row
+// (kv8_math::PlainReader::resolve), looked up before the tile, so no load here waits for a page id. Past the last key
+// K reads key t0 (its S is masked) and V is zero.
+template <int NK, int NV, typename R, typename Row>
+__device__ __forceinline__ void load_tile_resolved(const R &kv, Row &&row, int32_t t0, int32_t end, int col, int kp2,
+                                                   int grp, int64_t c0, uint4 (&k)[NK], uint4 (&va)[NV],
+                                                   uint4 (&vb)[NV]) {
+    const int32_t j = t0 + col, ja = t0 + 2 * kp2, jb = ja + 1;
+    const uint32_t ck = (uint32_t)c0, cv = ck + 8 * (uint32_t)grp;
+    const uint4 *pk = kv.k_at(row(j < end ? j : t0), ck);
+#pragma unroll
+    for (int i = 0; i < NK; ++i) k[i] = pk[i];
+    const uint4 *pa = kv.v_at(row(ja < end ? ja : t0), cv), *pb = kv.v_at(row(jb < end ? jb : t0), cv);
+#pragma unroll
+    for (int i = 0; i < NV; ++i) {
+        va[i] = ja < end ? pa[4 * i] : make_uint4(0, 0, 0, 0);
+        vb[i] = jb < end ? pb[4 * i] : make_uint4(0, 0, 0, 0);
+    }
+}
 // Exact BF16x2 prefill/decode attention body (P as BF16 hi + lo; shortcut One=true mode retired).
 // Defer: kDeferK below (wmma_attention_launch picks it by the call's size).
 template <bool GATHER, bool Defer, bool SingleSplit, typename R>
@@ -439,9 +458,11 @@ __device__ __forceinline__ void
     // A key's position: through the chunk table (GATHER) or the key index itself. j >= kb, so the unsigned slot is
     // the same one - a mask, where the signed 64-bit modulo took ~8 instructions.
     auto kpos_of = [&](int32_t j) -> int32_t { return GATHER ? kpos[(uint32_t)(j - kb32) % kKeyChunk] : j; };
-    auto fill_table = [&](int64_t j0) {  // positions of keys [j0, j0 + kKeyChunk) - all threads, caller syncs
+    // Positions (BF16 cache: resolved rows) of keys [j0, j0 + kKeyChunk) - all threads, caller syncs.
+    auto fill_table = [&](int64_t j0) {
         for (int64_t j = j0 + threadIdx.x; j < min(ke, j0 + kKeyChunk); j += kWWaves * 32)
-            kpos[(uint32_t)(j - kb) % kKeyChunk] = (int32_t)key_pos(j);
+            if constexpr (R::kKF16) kpos[(uint32_t)(j - kb) % kKeyChunk] = (int32_t)key_pos(j);
+            else kpos[(uint32_t)(j - kb) % kKeyChunk] = kv.resolve((int32_t)key_pos(j));
     };
     // Software-pipelined: tile k0 + 16's K rows (this lane's key column, the wave's dims) and V chunks (keys 2 kp2,
     // 2 kp2 + 1 of the lane's dim group) are loaded into registers while tile k0 computes.
@@ -449,7 +470,14 @@ __device__ __forceinline__ void
     constexpr int kKLoads = kDW / 8, kVLoads = kDW / 32;  // 16-byte loads per lane per tile
     const int64_t c0 = kh * kD + d_w;
     uint4 kr[kKLoads], va_r[kVLoads], vb_r[kVLoads];
+    int32_t dense_off = 0;  // !GATHER, BF16 cache: resolved row - position, for the page of the tile being loaded
     auto load_tile = [&](int32_t t0) {
+        if constexpr (!R::kKF16) {
+            // Tiles start at multiples of 16 (kps is one), so a dense tile lies in one page.
+            if (!GATHER && (t0 == kb32 || (t0 & 255) == 0)) dense_off = kv.resolve(t0) - t0;
+            return load_tile_resolved(kv, [&](int32_t j) { return kpos_of(j) + dense_off; }, t0, ke32, col, kp2, grp, c0,
+                                      kr, va_r, vb_r);
+        }
         const int32_t krow = t0 + col < ke32 ? kpos_of(t0 + col) : pos32;
         const int32_t ka = t0 + 2 * kp2, kb2 = ka + 1;
         const int64_t c0 = kh * kD + d_w;
@@ -500,7 +528,6 @@ __device__ __forceinline__ void
 #pragma unroll
             for (int i = 0; i < kKLoads; ++i) {
                 if constexpr (R::kKF16) kr[i] = kv.k16(krow, c0 + 8 * i, g0q);
-                else kr[i] = kv.k(krow, c0 + 8 * i, g0q);
             }
         }
         const int32_t ra = ka < ke32 ? kpos_of(ka) : -1, rb2 = kb2 < ke32 ? kpos_of(kb2) : -1;
@@ -946,7 +973,9 @@ void check_kv(const char *fn, const KvArg &kv, int64_t capacity, const Attention
         FAF_CHECK(reinterpret_cast<uintptr_t>(kv.k) % 16 == 0 && reinterpret_cast<uintptr_t>(kv.v) % 16 == 0, fn,
                     ": K/V caches (", kv.k, ", ", kv.v, ") must be 16-byte aligned for vector loads");
         if (kv.block_table) {
-            FAF_CHECK(capacity == 256 && kv.page_stride > 0, fn, ": paged KV requires page size 256 and page_stride > 0");
+            FAF_CHECK(capacity == 256 && kv.page_stride > 0 && kv.page_stride <= (int64_t)UINT32_MAX, fn,
+                        ": paged KV requires page size 256 and page_stride in 1..2^32 - 1, got ", capacity, " and ",
+                        kv.page_stride);
         } else {
             FAF_CHECK(capacity >= s.pos0 + s.T, fn, ": KV cache capacity ", capacity, " < pos0 + T = ", s.pos0 + s.T);
         }
@@ -1259,6 +1288,14 @@ attention_wmma_2tok_g8_kernel(const uint16_t *__restrict__ q, const uint16_t *__
                 s_i0 = i0; s_i1 = i1; s_chunk_n = cnt;
             }
             lds_barrier();
+            if constexpr (!R::kKF16) {
+                const int n = s_chunk_n;
+                if (kv.block_table) {
+                    if ((int)threadIdx.x < n) kpos[threadIdx.x] = kv.resolve(kpos[threadIdx.x]);
+                    lds_barrier();
+                }
+                return n;
+            }
             return s_chunk_n;
         } else {
             return 0;
@@ -1270,7 +1307,13 @@ attention_wmma_2tok_g8_kernel(const uint16_t *__restrict__ q, const uint16_t *__
     uint4 kr[kKLoads], va_r[kVLoads], vb_r[kVLoads];
 
     auto kpos_at = [&](int32_t idx) -> int32_t { return GATHER ? kpos[idx] : idx; };
+    int32_t dense_off = 0;  // as in attention_partial_wmma_body
     auto load_tile = [&](int32_t t0k, int32_t cn) {
+        if constexpr (!R::kKF16) {
+            if (!GATHER && (t0k & 255) == 0) dense_off = kv.resolve(t0k) - t0k;
+            return load_tile_resolved(kv, [&](int32_t j) { return kpos_at(j) + dense_off; }, t0k, cn, col, kp2, grp, c0,
+                                      kr, va_r, vb_r);
+        }
         const int32_t krow = (t0k + col < cn) ? kpos_at(t0k + col) : pos32;
         const int32_t ka = t0k + 2 * kp2, kb2 = ka + 1;
         if constexpr (R::kStaged) {
@@ -1292,7 +1335,6 @@ attention_wmma_2tok_g8_kernel(const uint16_t *__restrict__ q, const uint16_t *__
 #pragma unroll
         for (int i = 0; i < kKLoads; ++i) {
             if constexpr (R::kKF16) kr[i] = kv.k16(krow, c0 + 8 * i, g032);
-            else kr[i] = kv.k(krow, c0 + 8 * i, g032);
         }
         const int32_t ra = ka < cn ? kpos_at(ka) : -1, rb2 = kb2 < cn ? kpos_at(kb2) : -1;
 #pragma unroll
@@ -1629,6 +1671,14 @@ attention_wmma_4tok_g12_kernel(const uint16_t *__restrict__ q, const uint16_t *_
                 s_chunk_n = cnt;
             }
             lds_barrier();
+            if constexpr (!R::kKF16) {
+                const int n = s_chunk_n;
+                if (kv.block_table) {
+                    if ((int)threadIdx.x < n) kpos[threadIdx.x] = kv.resolve(kpos[threadIdx.x]);
+                    lds_barrier();
+                }
+                return n;
+            }
             return s_chunk_n;
         } else {
             return 0;
@@ -1639,7 +1689,13 @@ attention_wmma_4tok_g12_kernel(const uint16_t *__restrict__ q, const uint16_t *_
     uint4 kr[k4KLoads], va_r[k4VLoads], vb_r[k4VLoads];
 
     auto kpos_at = [&](int32_t idx) -> int32_t { return GATHER ? kpos[idx] : idx; };
+    int32_t dense_off = 0;  // as in attention_partial_wmma_body
     auto load_tile = [&](int32_t t0k, int32_t cn) {
+        if constexpr (!R::kKF16) {
+            if (!GATHER && (t0k & 255) == 0) dense_off = kv.resolve(t0k) - t0k;
+            return load_tile_resolved(kv, [&](int32_t j) { return kpos_at(j) + dense_off; }, t0k, cn, col, kp2, grp, c0,
+                                      kr, va_r, vb_r);
+        }
         const int32_t krow = (t0k + col < cn) ? kpos_at(t0k + col) : pos_max32;
         const int32_t ka = t0k + 2 * kp2, kb2 = ka + 1;
         if constexpr (R::kStaged) {
@@ -1661,7 +1717,6 @@ attention_wmma_4tok_g12_kernel(const uint16_t *__restrict__ q, const uint16_t *_
 #pragma unroll
         for (int i = 0; i < k4KLoads; ++i) {
             if constexpr (R::kKF16) kr[i] = kv.k16(krow, c0 + 8 * i, g032);
-            else kr[i] = kv.k(krow, c0 + 8 * i, g032);
         }
         const int32_t ra = ka < cn ? kpos_at(ka) : -1, rb2 = kb2 < cn ? kpos_at(kb2) : -1;
 #pragma unroll

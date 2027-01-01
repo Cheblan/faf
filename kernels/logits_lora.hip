@@ -44,6 +44,30 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// Preserve the dense chain, including its initial +0 and the separate scale FMA. Storing a scaled delta
+// instead would round the product before adding the original logit.
+__global__ void __launch_bounds__(kThreads)
+    dots_kernel(float *__restrict__ dots, const uint16_t *__restrict__ b_t, const float *__restrict__ z,
+                int groups, int rank) {
+    const int g = blockIdx.x * kThreads + threadIdx.x;
+    if (g >= groups) return;
+    const int t = blockIdx.y;
+    float acc = 0.f;
+    for (int j = 0; j < rank; ++j)
+        acc = fmaf(bf16_bits_to_f32(b_t[j * groups + g]), z[t * rank + j], acc);
+    dots[t * groups + g] = acc;
+}
+
+__global__ void __launch_bounds__(kThreads)
+    add_kernel(float *__restrict__ logits, int64_t ld, int64_t n, const uint16_t *__restrict__ ids,
+               const float *__restrict__ dots, int groups, float scale) {
+    const int64_t id = (int64_t)blockIdx.x * kThreads + threadIdx.x;
+    if (id >= n) return;
+    const int t = blockIdx.y;
+    float *p = logits + t * ld + id;
+    *p = fmaf(scale, dots[t * groups + ids[id]], *p);
+}
+
 }  // namespace
 
 void logits_lora(float *logits, int64_t rows, int64_t ld, int64_t n, const LogitsLora &l, hipStream_t stream) {
@@ -54,11 +78,24 @@ void logits_lora(float *logits, int64_t rows, int64_t ld, int64_t n, const Logit
     FAF_CHECK(rows >= 1 && rows <= INT32_MAX, fn, ": rows = ", rows, ", expected 1..", INT32_MAX);
     FAF_CHECK(ld >= 1 && ld <= INT32_MAX, fn, ": ld = ", ld, ", expected 1..", INT32_MAX);
     FAF_CHECK(n >= 1 && n <= ld, fn, ": n = ", n, " ids, expected 1..ld = ", ld);
-    FAF_CHECK(l.b_t_ld >= n, fn, ": B^T stride ", l.b_t_ld, " < ", n, " ids");
     FAF_CHECK(l.rank >= 1 && l.rank <= kLogitsLoraMaxRank, fn, ": rank = ", l.rank, ", expected 1..",
                 kLogitsLoraMaxRank);
     FAF_CHECK(std::isfinite(l.scale), fn, ": non-finite scale ", l.scale);
     const int64_t blocks = (n + kThreads - 1) / kThreads;
+    if (l.group_ids) {
+        FAF_CHECK(l.group_dots && l.group_vocab >= n && l.b_t_ld >= 1 &&
+                      l.b_t_ld <= kLogitsLoraMaxGroups && rows <= 65535,
+                  fn, ": invalid grouped layout (groups=", l.b_t_ld, ", vocab=", l.group_vocab, ", rows=", rows, ")");
+        const int groups = (int)l.b_t_ld;
+        dots_kernel<<<dim3((groups + kThreads - 1) / kThreads, rows), kThreads, 0, stream>>>(
+            l.group_dots, l.b_t, l.z, groups, (int)l.rank);
+        FAF_HIP_CHECK_LAUNCH("logits_lora dots rows=", rows, " groups=", groups);
+        add_kernel<<<dim3(blocks, rows), kThreads, 0, stream>>>(
+            logits, ld, n, l.group_ids, l.group_dots, groups, l.scale);
+        FAF_HIP_CHECK_LAUNCH("logits_lora add rows=", rows, " n=", n);
+        return;
+    }
+    FAF_CHECK(l.b_t_ld >= n, fn, ": B^T stride ", l.b_t_ld, " < ", n, " ids");
     lora_kernel<<<(unsigned)blocks, kThreads, 0, stream>>>(logits, ld, n, l.b_t, l.b_t_ld, l.z, rows, (int)l.rank,
                                                           l.scale);
     FAF_HIP_CHECK_LAUNCH("logits_lora rows=", rows, " n=", n, " rank=", l.rank);

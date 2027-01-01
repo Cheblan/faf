@@ -41,6 +41,8 @@
 #include <filesystem>
 #include <limits>
 #include <thread>
+#include <tuple>
+#include <utility>
 
 namespace faf {
 
@@ -713,7 +715,10 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
         for (int k = 0; k < 2; ++k)
             ple_host_[k] = PinnedHostBuffer((size_t)(M * D.ple_e) * e, "PLE n-gram rows (host) " + std::to_string(k));
         ple_kv_ = act_buf(D.ple_ld, "PLE key|value");
-        ple_hist_buf_ = DeviceBuffer<uint8_t>((size_t)((S + M) * n4) * e, "PLE history");
+        // One window of S state rows per run beside the batch's rows (at most kMaxLogits): more than S + M rows only
+        // when M is small (4 slots: below 91, 16 slots: below 199).
+        const int64_t hist_rows = std::max(S + M, n_slots * S + std::min(M, kMaxLogits));
+        ple_hist_buf_ = DeviceBuffer<uint8_t>((size_t)(hist_rows * n4) * e, "PLE history");
         ple_sigma_ = DeviceBuffer<float>((size_t)(M * D.H), "PLE sigma");
     }
     const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
@@ -787,6 +792,13 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
     router_err_ = DeviceBuffer<uint32_t>(err_words, "router error");
     router_done_ = DeviceBuffer<uint32_t>(1, "router done counter");
     emb_err_ = DeviceBuffer<kernels::EmbeddingError>(1, "embedding error");
+    if (n_slots > 1) {
+        const int64_t rows = std::min(M, kPauseRows);
+        const size_t id_rows = mtp ? std::max((size_t)rows, 2 * (size_t)n_slots) : (size_t)rows;
+        pause_x_ = DeviceBuffer<uint8_t>((size_t)(rows * n4) * e, "pause streams");
+        pause_ids_ = DeviceBuffer<int32_t>(id_rows, "pause token ids");
+        pause_inv_ = DeviceBuffer<float>((size_t)(rows * D.H), "pause inverse RMS");
+    }
     FAF_HIP_CHECK(hipMemset(expert_err_.get(), 0, err_bytes), "zero expert error");
     FAF_HIP_CHECK(hipMemset(router_err_.get(), 0, err_bytes), "zero router error");
     FAF_HIP_CHECK(hipMemset(router_done_.get(), 0, sizeof(uint32_t)), "zero router done");
@@ -1350,6 +1362,7 @@ void Qwen4MoeSession::reset() {
         throw;
     }
     broken_ = false;
+    pause_next_ = {};
     mk_block_ = kernels::MropePos{}, mk_jobs_ = kernels::MropePos{};
     {
         std::lock_guard<std::mutex> lock(ple_lookahead_mu_);
@@ -1907,6 +1920,57 @@ std::vector<float> Qwen4MoeSession::read_back(size_t n_floats, const char *what,
     return std::vector<float>(l, l + n_floats);
 }
 
+// Between two layers of a single-run text prefill (at or after the PLE layer, so ple_ready is already uploaded into
+// ple_e_). The sequence's own states (KV pages, tails, GDN, PLE) stay untouched; x_, ids_ and inv_ swap with
+// kPauseRows-sized standby buffers so other slots run normally inside hook.
+void Qwen4MoeSession::pause_prefill(const std::function<void()> &hook, int64_t mask_rows, int64_t mask_words,
+                                    int64_t bias_n) {
+    read_back(0, ": before a pause");
+    const auto host = [&] {
+        return std::tie(rq_k_thr_, rq_seed_clamp_k_, rq_margin_, ablit_enabled_, mk_block_, mk_jobs_,
+                        last_n_logits_, last_logits_src_is_lg_src_, last_logits_src_saved_);
+    };
+    const auto mine = std::apply([](const auto &...v) { return std::make_tuple(v...); }, host());
+    std::vector<uint8_t> saved_mask, saved_bias;
+    if (mask_rows > 0) {
+        const size_t bytes = (size_t)(mask_rows * mask_words) * 4;
+        saved_mask.resize(bytes);
+        std::memcpy(saved_mask.data(), mask_host_.get(), bytes);
+    }
+    if (bias_n > 0) {
+        const size_t bytes = (size_t)bias_n * sizeof(kernels::LogitBiasEntry);
+        saved_bias.resize(bytes);
+        std::memcpy(saved_bias.data(), bias_host_.get(), bytes);
+    }
+    const auto flip = [&] {
+        std::swap(x_, pause_x_);
+        std::swap(ids_, pause_ids_);
+        std::swap(inv_, pause_inv_);
+        paused_ = !paused_;
+    };
+    flip();
+    try {
+        hook();
+    } catch (...) {
+        flip();
+        throw;
+    }
+    flip();
+    host() = mine;
+    if (!saved_mask.empty()) {
+        if (mask_upload_recorded_) FAF_HIP_CHECK(hipEventSynchronize(mask_uploaded_), "pause restore mask");
+        std::memcpy(mask_host_.get(), saved_mask.data(), saved_mask.size());
+    }
+    if (!saved_bias.empty()) {
+        if (bias_upload_recorded_) FAF_HIP_CHECK(hipEventSynchronize(bias_uploaded_), "pause restore bias");
+        std::memcpy(bias_host_.get(), saved_bias.data(), saved_bias.size());
+    }
+    cand_host_.sl_cap = 0;
+    cand_host_.sl_has_guard = false;
+    cand_host_.sl_u_miss.clear();
+    kernels::reset_embedding_error(emb_err_.get(), stream_);
+}
+
 std::vector<float> Qwen4MoeSession::last_full_logits() {
     return last_full_logits_slice(0, last_n_logits_);
 }
@@ -2128,6 +2192,7 @@ std::vector<float> Qwen4MoeSession::forward(const std::vector<int32_t> &ids, int
 // rows, no mRoPE state (checked below); the verify mechanism is per state (forward_batch_verify).
 std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, const ImageInput *image,
                                                   const Qwen4MoeProbe &probe) {
+    const auto [pauses, pause_hook] = std::exchange(pause_next_, {});
     FAF_CHECK(!broken_, "Qwen4MoeSession::forward: an earlier call failed midway; reset() the session first");
     FAF_CHECK(!batch.empty() && batch.size() <= (size_t)n_slots(), "Qwen4MoeSession::forward: ", batch.size(),
                 " runs, expected 1..", n_slots());
@@ -2167,7 +2232,8 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         if (w.bits == 10) kernels::linear_qw(x, w, y, ht4_sc_, M, act, out_act, st);
         else if (wmma && M >= kWmmaMinTokens && st == stream_ && x_packed_.size())
             kernels::linear_qw_wmma_packed(x, x_packed_.get(), w, y, M, act, out_act, st,
-                                           expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t));
+                                           expand_ws_.size() ? expand_ws_.get() : nullptr,
+                                           expand_ws_.size() * sizeof(uint16_t));
         else if (wmma && M >= kWmmaMinTokens) kernels::linear_qw_wmma(x, w, y, M, act, out_act, st);
         else kernels::linear_qw(x, w, y, M, act, out_act, st);
         if (vprof_lin) vprof.pop(vsp);
@@ -2190,11 +2256,13 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     runs.reserve(batch.size());
     std::vector<int32_t> all_ids;  // the runs' ids concatenated in batch order
     int64_t nL_total = 0;
+    const int64_t row_limit = paused_ ? std::min(max_tokens_, kPauseRows) : max_tokens_;
     for (auto &br : batch) {
         Qwen4MoeSeqState &sq = *seqs_[(size_t)br.seq];
         const int64_t Tr = (int64_t)br.ids.size();
-        FAF_CHECK(Tr >= 1 && (int64_t)all_ids.size() + Tr <= max_tokens_, "Qwen4MoeSession::forward: ", Tr,
-                    " tokens in a run of a forward of at most ", max_tokens_, " rows");
+        FAF_CHECK(Tr >= 1 && (int64_t)all_ids.size() + Tr <= row_limit, "Qwen4MoeSession::forward: ", Tr,
+                    " tokens in a run of a forward of at most ", row_limit, " rows",
+                    paused_ ? " inside a paused prefill" : "");
         FAF_CHECK(sq.pos + Tr <= capacity_, "Qwen4MoeSession::forward: positions [", sq.pos, ", ", sq.pos + Tr,
                     ") exceed the capacity ", capacity_);
         FAF_CHECK(br.n_logits >= 0 && br.n_logits <= std::min(Tr, kMaxLogits),
@@ -2211,11 +2279,12 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                             // workspace (lg_src_) and the saved verify rows cover it)
         FAF_CHECK(T <= kMaxLogits, "Qwen4MoeSession::forward: ", T, " rows across ", runs.size(),
                     " runs - a multi-run forward is decode-sized, expected <=", kMaxLogits, " total");
-        if (D.ple_layer >= 0)  // the PLE history windows are laid end to end in ple_hist_buf_ [S + rows]
-            FAF_CHECK((int64_t)runs.size() * ((D.ple_taps - 1) * D.ple_dil) + T <=
-                            (D.ple_taps - 1) * D.ple_dil + max_tokens_,
-                        "Qwen4MoeSession::forward: ", runs.size(), " runs x the PLE state window + ", T,
-                        " rows exceed the history buffer's ", (D.ple_taps - 1) * D.ple_dil + max_tokens_);
+        if (D.ple_layer >= 0) {  // the PLE history windows are laid end to end in ple_hist_buf_
+            const int64_t need = (int64_t)runs.size() * ((D.ple_taps - 1) * D.ple_dil) + T;
+            const int64_t have = (int64_t)(ple_hist_buf_.size() / ((size_t)(D.H * D.d) * e));
+            FAF_CHECK(need <= have, "Qwen4MoeSession::forward: ", runs.size(), " runs x the PLE state window + ", T,
+                        " rows exceed the history buffer's ", have);
+        }
     }
     const int64_t cand_n_valid = cand_n_valid_;  // want_candidates() covers this one forward, whatever happens
     const bool do_shortlist = want_shortlist_;
@@ -2511,6 +2580,9 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
     if (image != nullptr) run_tower_and_scatter(ids, *image);
     show("embed_streams", x_.get(), n4, pt);  // [T, H * d]: the embedding in each of the H streams
 
+    const bool can_pause = pauses > 0 && T > 32 && !paused_ && n_slots() > 1 && runs.size() == 1 &&
+                           !runs[0].sq->gdn_to_spare && image == nullptr && mk_jobs_.pos3 == nullptr &&
+                           mk_block_.pos3 == nullptr && !probe && !prof.enabled && !vprof.active && act == Act::BF16;
     for (int64_t i = 0; i < D.layers; ++i) {
         const Qwen4MoeModel::Layer &l = m_.layer(i);
         const std::string L = "L" + std::to_string(i) + ".";
@@ -2603,7 +2675,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
                 PrefillSpanGuard pg(prof, PrefillProfiler::kDenseLin);
                 const kernels::GdnPrepEpi epi{l.conv_w, reinterpret_cast<uint16_t *>(qkv_.get()),
                                               reinterpret_cast<uint16_t *>(gdn_halo_.get()), D.conv_c,
-                                              x_packed_.get(), expand_ws_.get(),
+                                              x_packed_.get(), expand_ws_.size() ? expand_ws_.get() : nullptr,
                                               expand_ws_.size() * sizeof(uint16_t)};
                 switch (l.in_proj.bits) {
                     case 4: did_gdn_prep = kernels::try_linear_q4_wmma_gdn_prep(u_.get(), l.in_proj.q4, gp, T, epi, stream_); break;
@@ -3346,6 +3418,9 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
             inv_ready = inject_y();
         }
         show(L + "out", x_.get(), n4, pt);
+        const bool pause_after = can_pause && i >= D.ple_layer && i + 1 < D.layers &&
+                                 (i + 1) * (pauses + 1) / D.layers != i * (pauses + 1) / D.layers;
+        if (pause_after) pause_prefill(pause_hook, mask_rows, mask_words, bias_n);
     }
     // Indexer tails: every attention layer wrote tail_out = the other buffer this call, per run.
     for (Run &r : runs) r.sq->tail_cur = 1 - r.sq->tail_cur;
@@ -4251,13 +4326,7 @@ void Qwen4MoeSession::ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t ma
 }
 
 kernels::LogitsLora Qwen4MoeSession::lm_head_lora_rows(const void *h, int64_t rows) {
-    const LmHeadLoraDevice &l = m_.lm_head_lora();
-    FAF_CHECK(rows >= 1 && rows <= kMaxLogits, "Qwen4MoeSession::lm_head_lora_rows: ", rows, " rows, expected 1..",
-                kMaxLogits);
-    const size_t need = (size_t)(kMaxLogits * l.rank);
-    if (lora_z_.size() < need) lora_z_ = DeviceBuffer<float>(need, "lm_head LoRA z");
-    kernels::linear_bf16w(h, l.a_bf16.get(), lora_z_.get(), rows, l.rank, m_.dims().d, m_.act(), Act::F32, stream_);
-    return {l.b_bf16.get(), l.b_t_bf16.get(), l.vocab, lora_z_.get(), l.rank, l.scale};
+    return m_.lm_head_lora().project(h, rows, kMaxLogits, m_.dims().d, m_.act(), lora_z_, stream_);
 }
 
 std::vector<uint16_t> Qwen4MoeSession::capture_calibration_hidden_states(const std::vector<int32_t> &prompt_ids,
