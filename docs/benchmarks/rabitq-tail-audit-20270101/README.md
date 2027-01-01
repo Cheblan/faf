@@ -2,6 +2,8 @@
 
 **Overall Verdict: PASS (3/3 models)** — **`7.525 trillion`** `(row, token)` pairs per stage (**`15.049 trillion`** total stage evaluations) across **`29,789,920`** real hidden-state rows (`108,352` live decode rows) on AMD Strix Halo (`gfx1151`, ROCm `10.2.0`), auditing [`Cheblan/faf` PR #115](https://github.com/Cheblan/faf/pull/115) (`perf/rabitq-sampled` @ `385c57447a3102ca68fa713d774a45c979635e81`).
 
+**Credit:** Built and executed end-to-end by **[@abliter8-ai](https://github.com/abliter8-ai)** (`abliter8`) across `12.69` AMD Strix Halo box-hours (on top of the earlier `21.08`-box-hour `6.512T` overnight audit in [`rabitq-tail-audit-20261230/`](../rabitq-tail-audit-20261230/README.md) — `33.77` box-hours / `21.56T` total stage evaluations across both campaigns). Huge thanks for donating the compute and running the full certification.
+
 ### Key Headlines (All 3 Models, `15.049T` Stage Evaluations)
 - **Build & kernels:** `cmake --preset prod`, single shared `audit_rabitq_tail` binary (SHA-256 `848c7c3e5f4207d2d7c0249f5b43126b86d34e4a3786097879e037505ba47e7f`), `tools/audit_kernels.py --max-spills 0`: **`3,861 / 3,861` kernels, `0` warnings, `0` spills**.
 - **Pre-flight gates (all 3 models):** `exact_q8` vs `linear_q8` selftest **`diff_bits=0, max_abs=0`**; cold `T=0.0` Bit-ID precheck (`short/CJK/14K/32K`): **`9/9` matched, `0` mismatches** on every model.

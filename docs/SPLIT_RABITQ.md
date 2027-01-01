@@ -1,9 +1,9 @@
-# Subspace-Deflated Split-RaBitQ in `faf`: Mathematics, Kernel Architecture, Quantization Geometry, and 3.26-Trillion-Pair Empirical Analysis
+# Subspace-Deflated Split-RaBitQ in `faf`: Mathematics, Kernel Architecture, Quantization Geometry, and 21.56-Trillion-Eval Empirical Analysis
 
 > [!NOTE]
-> **Snapshot & Scope:** This technical note synthesizes primary-source inspection of `Cheblan/faf` (post-PR #93 / PR #94, commit `9c94c35f66b3`), the three target `.faf` v6 model packs, the `gfx1151` (AMD Strix Halo) HIP kernels (`kernels/rabitq_head.{hpp,hip}`), the audit harness (`tools/audit_rabitq_tail.cpp`, `kernels/rabitq_tail_audit.hip`), and the **completed 7-hour overnight audit results** archived in [`docs/benchmarks/rabitq-tail-audit-20261230/`](benchmarks/rabitq-tail-audit-20261230/README.md) across **`12,919,136` real hidden-state rows** (`46,976` live decode rows) and **`3,256,062,455,264` (~3.256 trillion) `(row, token)` pairs per stage (`6.512 trillion` total stage evaluations)**.
+> **Snapshot & Scope:** Sections 1–7 preserve the primary-source analysis of `Cheblan/faf` (post-PR #93 / PR #94, commit `9c94c35f66b3`, `R=64/128/64`, `sub_lo=0`) and the **initial 7-hour overnight audit** archived in [`docs/benchmarks/rabitq-tail-audit-20261230/`](benchmarks/rabitq-tail-audit-20261230/README.md) (`12,919,136` rows, `3.256T` pairs/stage, **`6.512T`** stage evaluations). **Section 8** documents the **PR #115 (`R512_64 / R256_64`, `sub_hi=64` int8 + `sub_lo` rot-Q4, `surv2_cap=65,536`) certification audit** archived in [`docs/benchmarks/rabitq-tail-audit-20270101/`](benchmarks/rabitq-tail-audit-20270101/README.md) (`29,789,920` rows, `7.525T` pairs/stage, **`15.049T`** stage evaluations, **3/3 PASS**).
 >
-> **Credit:** The tail-audit harness, PR #98 (`45f4ed77`), and the entire overnight 3-Halo audit (`21.08` box-hours across 3 AMD Strix Halo machines running in parallel) were built and executed by **[@abliter8-ai](https://github.com/abliter8-ai)** (`abliter8`). Huge thanks for donating the compute and running the verification.
+> **Credit:** The tail-audit harness, PR #98 (`45f4ed77`), the initial `6.512T` overnight 3-Halo audit (`21.08` box-hours), **and** the full `15.049T` PR #115 certification audit (`12.69` box-hours — **`33.77` AMD Strix Halo box-hours / `21.56T` stage evaluations total**) were built and executed by **[@abliter8-ai](https://github.com/abliter8-ai)** (`abliter8`). Huge thanks for donating the compute and running both verification campaigns.
 
 ---
 
@@ -344,3 +344,33 @@ Three operational properties stand out:
    - **`z = 8.50`** sits `3.5σ` past the empirical miss cliff (`~5.0σ`) and `1.35σ` (`~39,700×` in $`\exp(-z^2/2)`$) past the worst correlated fixed-seed alignment observed in `6.512T` stage evaluations, while pruning **99.996%–99.999%** of vocabulary rows at median (`surv2 p50 = 2, 4, 9`).
 3. **Transparent note on fixed-seed resonance:** Repetitive long-context prompts deterministically re-sample the worst-case `(e_2(i), x_perp)` cosine rather than drawing independent fresh rotations. At `z = 8.50` the worst case capped at `7.1475σ` on a rank-`#122k–#246k` Tajik token (`0` hits $`\ge 7.5\sigma`$, `0` misses).
 4. **Hardware confidence on non-ECC Strix Halo:** Across `21.08` box-hours of sustained `61–68°C` GPU compute, **zero** LPDDR5X bit-flips occurred — every logged `z >= 6.5` outlier reproduced bit-for-bit on GPU and matched CPU FP64 to $`\le 1.0 \times 10^{-5}`$.
+
+---
+
+## 8. PR #115 Certification Audit (`15.049T` Stage Evaluations, `R512_64 / R256_64` — PASS)
+
+To certify the expanded Act-PCA deflation defaults introduced in PR #115 (`perf/rabitq-sampled` @ `385c574`: `sub_hi = 64` int8 + `sub_lo` rot-Q4, `R = 512` on `qwen4moe`, `R = 256` on `qwen4exp`/`mistral5`, `prefix_mag_rm`, `surv2_cap = 65,536`, `batch_t = 32`, `z = 8.50`, `x_bits = 6`), **[@abliter8-ai](https://github.com/abliter8-ai)** (`abliter8`) re-ran the full audit harness across `12.69` AMD Strix Halo box-hours (`gfx1151`, ROCm `10.2.0`, single shared `audit_rabitq_tail` binary SHA-256 `848c7c3e...`, `3,861/3,861` kernels, `0` warnings, `0` spills). Full CSV histograms, outlier logs, and `run.log` files are archived in [`docs/benchmarks/rabitq-tail-audit-20270101/`](benchmarks/rabitq-tail-audit-20270101/README.md).
+
+- **Pre-flight gates (all 3 models):** `exact_q8` vs `linear_q8` selftest **`diff_bits = 0, max_abs = 0`**; cold `T = 0.0` Bit-ID precheck (`short / CJK / 14K / 32K`): **`9/9` matched, `0` mismatches** on every model.
+- **Totals:** **`29,789,920`** real hidden-state rows (`108,352` live decode rows), **`7,524,546,212,800` (~`7.525T`) `(row, token)` pairs per stage (`15.049T` total stage evaluations)**.
+
+| Metric (PR #115 Certification Run) | `qwen4-35b-a3b-speedy` (`qwen4moe`) | `qwen3.8-flash-next` (`qwen4exp`) | `mistral5-speedy-ht4` (`mistral5`) |
+| :--- | :---: | :---: | :---: |
+| **Config (`N / K / R / hi / lo`)** | `248,320 / 2048 / 512 / 64 / 448` | `248,320 / 2560 / 256 / 64 / 192` | `262,144 / 3072 / 256 / 64 / 192` |
+| **Elapsed / Rows (`decode_rows`)** | `3.61 h` / `10,119,520` (`36,192`) | `4.58 h` / `10,119,520` (`36,192`) | `4.51 h` / `9,550,880` (`35,968`) |
+| **Pairs per stage (`s0`, `s2`)** | **`2,510,420,163,040`** | **`2,510,420,163,040`** | **`2,503,705,886,720`** |
+| **Rate (`rows/s` / `M pairs/s`)** | `779.3` / `193.3` | `614.3` / `152.4` | `588.3` / `154.2` |
+| **`fb` / `cs_viol` / `NaN` / Bit-flips** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** |
+| **`surv0` (`p50 / p95 / p99 / max`)** | `11 / 3,703 / 22,764 / 106,118` | `33 / 5,771 / 40,885 / 186,163` | `335 / 9,456 / 20,447 / 137,021` |
+| **`surv2` (`p50 / p95 / p99 / max`)** | **`1`** `/ 159 / 581 / 6,295` | **`3`** `/ 405 / 1,012 / 23,838` | **`1`** `/ 3,645 / 4,063 / 5,536` |
+| **`s0` (`mean / var / skew / kurt`)** | `+0.00039 / 0.99659 / +0.00023 / 2.99702` | `+0.00064 / 0.99730 / -0.00029 / 2.99745` | `+0.00230 / 0.99891 / -0.00029 / 2.99426` |
+| **`s0` `[min_z, max_z]`** | `[-6.5995, +6.7146]` | `[-6.7349, +7.0188]` | `[-6.9595, +6.8208]` |
+| **`s2` (`mean / var / skew / kurt`)** | **`+0.00152 / 0.99283 / -0.00062 / 2.99708`** | **`+0.00039 / 0.99221 / -0.00073 / 2.99690`** | **`+0.00391 / 0.99265 / +0.00016 / 2.99529`** |
+| **`s2` `[min_z, max_z]`** | `[-7.0346, +6.9397]` | `[-7.1540, +6.7440]` | `[-6.7532, +6.8523]` |
+| **Misses (`z = 6.0 / 7.0 / 8.0 / 8.5`)** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** |
+
+**Delta vs. initial `R=64/128/64` baseline (Section 6):**
+1. **Zero fallbacks everywhere (including `mistral5` `adversarial`):** Raising `R` to `512/256/256` with `sub_lo` rot-Q4 and `surv2_cap = 65,536` eliminated every fallback across all `29,789,920` rows and all 7 domains (`0 / 1,631,200` on `mistral5` `adversarial`, down from **`11.97%`** at `R=64, sub_lo=0`).
+2. **Tighter selectivity across the board:** Median Stage-2 survivors dropped `4 → 1` (`qwen4moe`), `9 → 3` (`qwen4exp`), and `2 → 1` (`mistral5`); `surv0` median dropped `227 → 11` (`qwen4moe`), `159 → 33` (`qwen4exp`), and `926 → 335` (`mistral5`).
+3. **Clean tails with `1.35σ–1.54σ` headroom to `z = 8.50`:** Zero misses at `z = 6.0..8.5` across all 7 criteria on both stages, zero events `>= 7.5σ`, worst residual `-7.1540σ` (`qwen4exp s2`, **`1.35σ` below `8.50`**). On `mistral5 s0`, the local bump at `z >= 6.0` is `2.421×G` (`0.157×E`, well under `E`), drops back to `0.686×G` (`0.041×E`) at `z >= 6.5`, and hits **`0`** at `z >= 7.0` (`s2` also `0` at `z >= 7.0`, peak `+6.8523σ`).
+4. **Hardware & repro:** `max_gpu_diff = 0.00e+00` across all `30,000` logged outlier records (`max_cpu_fp64_diff <= 1.00e-05`), `0` suspected bit-flips across `12.69` box-hours (`71–76°C`), and `0` hard stops tripped.

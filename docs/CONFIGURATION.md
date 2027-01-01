@@ -576,24 +576,24 @@ lm-head-2stage = on
   - **Greedy (`T = 0.0`):** exact **SHA-256 bit-identity** with Full Q8 (`0-ULP` Stage-3 parity; `q8_row_dot_ks_wave<KS>` and `seed_exact_thr*_kernel<KS>` mirror `linear_q_dense_kernel<8>` including ascending `KS` reduction, e.g. `KS = 2` on Mistral 5 `K = 3072`).
   - **Automatic Full-Q8 Fallback:** `top_p`-only (`top_k = 0, min_p = 0`), `top_k > 64` without `min_p`, encouraging penalties, `T = 0` with penalties, structured output / JSON grammars, `logit_bias`, `logprobs`, FP32, or any fail-closed guard trigger above.
 
-### 5.3 Overnight 3-Halo Tail Audit (`6.512T` Stage Evaluations — PASS)
-Pinned to `Cheblan/faf` `main` `9c94c35` (`gfx1151`, ROCm 10.2.0, `z = 8.5, x_bits = 6, P = K, sub_lo = 0`, 7.0 h per box). Full CSV histograms, outlier logs, and reproducible harness live in [`docs/benchmarks/rabitq-tail-audit-20261230/README.md`](benchmarks/rabitq-tail-audit-20261230/README.md) (`audit_rabitq_tail`).
+### 5.3 Full 3-Model Tail Audit (`15.049T` Stage Evaluations — PASS)
+Pinned to PR #115 (`perf/rabitq-sampled` @ `385c574`, `gfx1151`, ROCm `10.2.0`, `z = 8.5, x_bits = 6, P = K, batch_t = 32`, `sub_hi = 64` int8 + `sub_lo` rot-Q4, `surv2_cap = 65,536`, `12.69` Strix Halo box-hours). Full CSV histograms, outlier logs, and `run.log` files live in [`docs/benchmarks/rabitq-tail-audit-20270101/README.md`](benchmarks/rabitq-tail-audit-20270101/README.md) (`audit_rabitq_tail`, run by **[@abliter8-ai](https://github.com/abliter8-ai)**).
 
 | Metric | Mistral 5 Nano (`95B`) | ThinkingCap Qwen4 (`35B`) | ThinkingCap Qwen3.8 (`125B`) |
 | :--- | :---: | :---: | :---: |
-| **Config (`N / K / sub_R`)** | `262,144 / 3072 / 64` | `248,320 / 2048 / 128` | `248,320 / 2560 / 64` |
-| **Rows (`live decode_rows`)** | `3,634,176` (`13,440`) | `4,927,008` (`17,600`) | `4,357,952` (`15,936`) |
-| **Pairs per stage (`s0`, `s2`)** | `952.7B` | `1,222.3B` | `1,081.1B` |
-| **`sub_hi` CS violations / `NaN` / Bit-flips** | `0 / 0 / 0` | `0 / 0 / 0` | `0 / 0 / 0` |
-| **Misses (`z = 6.0 / 7.0 / 8.0 / 8.5`)**\* | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` |
-| **`s2` (`var / kurt`)** | `0.9941 / 2.9979` | `0.9913 / 2.9963` | `0.9917 / 2.9973` |
-| **`s2` `[min_z, max_z]`** | `[-7.0612, +7.1475]`† | `[-6.9142, +6.6475]` | `[-7.0260, +6.7319]` |
-| **`surv2` (`p50 / p95 / p99`)** | `2 / 4,103 / 4,380` | `4 / 1,605 / 2,140` | `9 / 1,309 / 2,365` |
-| **Fallback (6 real domains)** | `0.02%–0.08%` (`0.035%` avg)‡ | `0.00%–1.24%` | `0.02%–2.25%` |
+| **Config (`N / K / R / hi / lo`)** | `262,144 / 3072 / 256 / 64 / 192` | `248,320 / 2048 / 512 / 64 / 448` | `248,320 / 2560 / 256 / 64 / 192` |
+| **Rows (`live decode_rows`)** | `9,550,880` (`35,968`) | `10,119,520` (`36,192`) | `10,119,520` (`36,192`) |
+| **Pairs per stage (`s0`, `s2`)** | **`2,503.7B`** | **`2,510.4B`** | **`2,510.4B`** |
+| **`fb` / `cs_viol` / `NaN` / Bit-flips** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** |
+| **Misses (`z = 6.0 / 7.0 / 8.0 / 8.5`)**\* | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** |
+| **`s2` (`var / kurt`)** | `0.9927 / 2.9953` | `0.9928 / 2.9971` | `0.9922 / 2.9969` |
+| **`s2` `[min_z, max_z]`** | `[-6.7532, +6.8523]`† | `[-7.0346, +6.9397]` | `[-7.1540, +6.7440]` |
+| **`surv2` (`p50 / p95 / p99`)** | `1 / 3,645 / 4,063` | `1 / 159 / 581` | `3 / 405 / 1,012` |
+| **Fallback (all 7 domains, incl. `adversarial`)** | **`0.00%`** (`0`) | **`0.00%`** (`0`) | **`0.00%`** (`0`) |
 
-*\* Evaluated across all 7 sampling criteria (`argmax, top20, top40, top64, minp005, minp05, topp95`) on both Stage 0 and Stage 2. At `z = 5.0`, Mistral 5 and Qwen4 had `0` misses; Qwen3.8 had `1` `top64` + `1` `topp95` (`0` `argmax`/`top20`/`top40`/`minp005`/`minp05`). Note row mix: `12,872,160` prefill hidden-state rows + `46,976` live decode rows across `code, prose, math, ru, cjk, tool_calls, adversarial` and `<4K / 16K / 32K+` context buckets.*
-*† Mistral 5 Stage 2 (`212` hits `>= 6.5σ`, `5` hits `>= 7.0σ`, `0` hits `>= 7.5σ`, still **`1.35σ` below `8.50σ`**): `33 / 39` logged `z >= 6.5` events belong to a single rare Tajik token (`token_id = 134602`, `' беҳтарин'`, `rank = #122k–#246k`, `true_dot = -4.2..-6.2`) in `tool_calls` at exact 134-token strides matching the repeated `kTools` template — deterministic fixed-seed resonance on collinear `x_perp`, not a heavy tail (`kurt = 2.9979`, `0` `argmax` or `rank <= 64` outliers).*
-*‡ Including degenerate `adversarial` junk (flat repeated ASCII/base64/random), overall Mistral 5 fallback is `2.08%` (`74,534 / 75,579` from `adversarial`).*
+*\* Evaluated across all 7 sampling criteria (`argmax, top20, top40, top64, minp005, minp05, topp95`) on both Stage 0 and Stage 2 across `29,789,920` rows (`108,352` live decode rows), all 7 domains (`code, prose, math, ru, cjk, tool_calls, adversarial`), and `<4K / 16K / 32K+` context buckets (`3,307,264` `ctx_32k+` rows). Pre-flight `0-ULP` selftest (`diff_bits = 0, max_abs = 0`) and cold `T = 0.0` Bit-ID (`9/9` per model) passed on all 3 models.*
+*† Worst residual across all `15.049T` stage evaluations was `-7.1540σ` (`qwen4exp s2`, **`1.35σ` below `8.50`**); zero events `>= 7.5σ` anywhere. On `mistral5 s0`, the local bump at `z >= 6.0` (`2.421×G`, `0.157×E`, well under `E`) drops to `0.686×G` (`0.041×E`) at `z >= 6.5` and `0` at `z >= 7.0` (`adversarial`: `0` fallbacks across `1,631,200` rows, vs `11.97%` at `R = 64, sub_lo = 0`).*
+*‡ The earlier `6.512T` overnight audit (`R = 64/128/64`, `sub_lo = 0`, `21.08` box-hours, also by [@abliter8-ai](https://github.com/abliter8-ai)) remains archived in [`docs/benchmarks/rabitq-tail-audit-20261230/README.md`](benchmarks/rabitq-tail-audit-20261230/README.md).*
 
 ### 5.4 When to Disable (`off`)
 - **`--lm-head-2stage off`:** Only if you run strict full-vocab reference perplexity/KLD evals against Full Q8, want strictly unconditional dense Q8 evaluation (bypassing even the `z = 8.5` screen), or send exclusively auto-fallback traffic (`top_k = 0` with `min_p = 0`, grammars, `logit_bias`, or `logprobs`) and want to reclaim the Split-RaBitQ sidecar buffers.
