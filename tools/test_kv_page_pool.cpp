@@ -357,6 +357,166 @@ void test_shuffled_page_attention_wmma_plain() {
     std::printf("  [PASS] test_shuffled_page_attention_wmma_plain (%zu cases, 0-ULP)\n", cases.size());
 }
 
+// Several slots' runs in one attention layer over the paged BF16 cache: the batched launches against each run's own
+// calls, every byte of the projection, the K / V pages, the saved indexer keys, the selection and the output.
+// Random batches of 2..16 runs: runs of one split, page borders, dense and gathered runs mixed, pages shared between
+// slots, a run of 32 rows or more, lengths far apart, a workspace that holds only part of the batch.
+void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t seed) {
+    using namespace kernels;
+    constexpr int64_t Hk = 2, D = 256, W = Hk * D, IdxH = 4, IdxD = 128, Pages = 96, Page = kKvPageSize;
+    constexpr int64_t KvVals = Page * 2 * W, Stride = (KvVals + kKvPageQsaBlocks * IdxD) * 2;  // K, V, block keys
+    constexpr auto Act = kernels::Act::BF16;
+    const int64_t limit = sel_ld * kQsaBlock + 3, max_ld = 4096;
+    const float scale = 1.0f / std::sqrt((float)D);
+    std::mt19937 rng(seed);
+    auto pick = [&](int64_t lo, int64_t hi) { return lo + (int64_t)(rng() % (uint64_t)(hi - lo + 1)); };
+    std::vector<float> weights((size_t)D), freq(32);
+    for (float &x : weights) x = 0.001f * (float)pick(-100, 100);
+    for (size_t i = 0; i < freq.size(); ++i) freq[i] = std::pow(1e7f, -(float)i / 32.0f);
+    const auto d_w = DeviceBuffer<float>::from_host(weights, "norm"), d_freq = DeviceBuffer<float>::from_host(freq, "freq");
+    hipStream_t stream = nullptr;
+    FAF_HIP_CHECK(hipStreamCreate(&stream), "stream");
+    size_t rows_total = 0, gathered = 0;
+    for (int b = 0; b < batches; ++b) {
+        const int64_t Hq = (b % 2 ? 12 : 8) * Hk, idx_col = Hq * 2 * D + 2 * W, astride = idx_col + (IdxH + 1) * IdxD;
+        struct Run {
+            int64_t T, pos, base;
+            std::vector<int32_t> table;
+        };
+        std::vector<Run> runs;
+        int64_t T = 0;
+        size_t page = 0;
+        std::vector<int32_t> pids((size_t)Pages);
+        for (size_t i = 0; i < pids.size(); ++i) pids[i] = (int32_t)i;
+        std::shuffle(pids.begin(), pids.end(), rng);
+        const int64_t want = b < 2 ? 16 : pick(2, 16);
+        for (int64_t i = 0; i < want; ++i) {
+            const int64_t left = kMaxAttnBatchRows - T - (want - i - 1);
+            const int64_t rows = std::min(left, i == 1 && b % 4 == 3 ? pick(17, 40) : pick(1, 8));
+            int64_t pos = 0;
+            switch (pick(0, 5)) {
+            case 0: pos = pick(0, 127); break;                          // one split
+            case 1: pos = Page * pick(1, 2) - pick(0, rows); break;     // a page border
+            case 2: pos = std::max<int64_t>(0, limit - pick(0, 12)); break;
+            case 3: pos = limit + pick(0, 300); break;
+            case 4: pos = pick(128, limit); break;
+            default: pos = i == 0 ? 20 * Page + pick(0, 99) : pick(0, limit + 99); break;
+            }
+            Run r{rows, pos, T, {}};
+            const size_t need = (size_t)((pos + rows + Page - 1) / Page);
+            if (!runs.empty() && pick(0, 2) == 0)  // the complete pages before this run, from another slot
+                for (size_t k = 0; k < std::min({need, (size_t)(pos / Page), (size_t)(runs.back().pos / Page)}); ++k)
+                    r.table.push_back(runs.back().table[k]);
+            if (page + need - r.table.size() > pids.size()) break;
+            while (r.table.size() < need) r.table.push_back(pids[page++]);
+            T += rows;
+            runs.push_back(std::move(r));
+        }
+        const int n = (int)runs.size();
+        if (n < 2) continue;
+        auto h_proj = make_bf16_data((size_t)(T * astride), rng(), 2.0f);
+        auto h_slab = make_bf16_data((size_t)(Pages * Stride / 2), rng(), 1.0f);
+        for (int i = 0; i < 2000; ++i) h_slab[rng() % h_slab.size()] = i % 2 ? 0x8000 : 0;
+        if (b % 5 == 4)
+            for (int i = 0; i < 4; ++i) h_slab[rng() % h_slab.size()] = i % 2 ? 0x7f80 : 0x7fc0;
+        std::vector<DeviceBuffer<int32_t>> tables;
+        for (const Run &r : runs) tables.push_back(DeviceBuffer<int32_t>::from_host(r.table, "page table"));
+
+        // The workspace of the largest run alone, or room for everything.
+        size_t ws_bytes = 0;
+        for (const Run &r : runs) {
+            const AttentionShape s{r.T, r.pos, Hq, Hk, D, astride, 2 * D};
+            const size_t own = r.pos + r.T > limit ? attention_gathered_wmma_workspace_bytes(s, sel_ld)
+                                                   : attention_wmma_workspace_bytes(s);
+            ws_bytes = b % 3 == 2 ? std::max(ws_bytes, own) : ws_bytes + own;
+        }
+        DeviceBuffer<float> ws(ws_bytes / 4, "workspace"), scores((size_t)(kMaxAttnBatchRows * max_ld), "scores");
+        const size_t topk_bytes = qsa_topk_workspace_bytes(kMaxAttnBatchRows);
+        DeviceBuffer<uint8_t> topk(topk_bytes, "top-k workspace");
+        FAF_HIP_CHECK(hipMemset(topk.get(), 0, topk_bytes), "zero top-k workspace");
+
+        std::vector<std::vector<uint8_t>> bytes[2];
+        for (const bool batched : {false, true}) {
+            auto proj = DeviceBuffer<uint16_t>::from_host(h_proj, "proj"), slab = DeviceBuffer<uint16_t>::from_host(h_slab, "slab");
+            auto saved = DeviceBuffer<uint16_t>::from_host(std::vector<uint16_t>((size_t)(T * IdxD)), "saved keys");
+            auto out = DeviceBuffer<uint16_t>::from_host(std::vector<uint16_t>((size_t)(T * Hq * D)), "out");
+            auto sel = DeviceBuffer<int32_t>::from_host(std::vector<int32_t>((size_t)(T * sel_ld)), "sel");
+            auto nsel = DeviceBuffer<int32_t>::from_host(std::vector<int32_t>((size_t)T), "nsel");
+            const auto err = DeviceBuffer<uint32_t>::from_host({0, 0, 0}, "err");
+            uint16_t *kb = slab.get(), *vb = kb + Page * W, *bk = kb + KvVals;
+            NormRopeBatchRun nr[kMaxAttnBatch];
+            const int32_t *host_tables[kMaxAttnBatch];
+            QsaScoresTopkRun st[kMaxQsaBatch];
+            AttentionKv8BatchRun at[kMaxAttnBatch];
+            int n_qsa = 0;
+            for (int i = 0; i < n; ++i) {
+                const Run &r = runs[(size_t)i];
+                const int32_t *bt = tables[(size_t)i].get();
+                uint16_t *q = proj.get() + r.base * astride, *o = out.get() + r.base * Hq * D;
+                uint16_t *keys = i % 3 ? saved.get() + r.base * IdxD : nullptr;
+                int32_t *s_r = sel.get() + r.base * sel_ld, *n_r = nsel.get() + r.base;
+                const bool qsa = r.pos + r.T > limit;
+                const int64_t rope = r.pos + 5 * i;
+                if (batched) {
+                    nr[i] = {q, kb, vb, keys, (int32_t)r.T, (int32_t)r.pos, (int32_t)rope, (int32_t)W, (uint8_t)qsa};
+                    host_tables[i] = r.table.data();
+                    at[i] = {q, q + D, nullptr, nullptr, nullptr, bt, o, qsa ? s_r : nullptr, qsa ? n_r : nullptr,
+                             (int32_t)r.T, (int32_t)r.pos, 0};
+                    if (qsa) st[n_qsa++] = {q + idx_col, bt, s_r, n_r, (int32_t)r.T, (int32_t)r.pos};
+                    continue;
+                }
+                rows_total += (size_t)r.T;
+                gathered += qsa;
+                NormRopeJob jobs[5] = {{q, astride, 2 * D, q, astride, 2 * D, Hq, D, d_w.get()},
+                                       {q + Hq * 2 * D, astride, D, kb, W, D, Hk, D, d_w.get(), bt, Stride, r.pos},
+                                       {q + Hq * 2 * D + W, astride, D, vb, W, D, Hk, D, nullptr, bt, Stride, r.pos}};
+                int nj = 3;
+                if (qsa) jobs[nj++] = {q + idx_col, astride, IdxD, q + idx_col, astride, IdxD, IdxH, IdxD, d_w.get()};
+                if (keys) jobs[nj++] = {q + idx_col + IdxH * IdxD, astride, IdxD, keys, IdxD, IdxD, 1, IdxD, nullptr};
+                qk_norm_rope_jobs(jobs, nj, r.T, 1e-6f, 64, rope, d_freq.get(), Act, stream);
+                const AttentionShape as{r.T, r.pos, Hq, Hk, D, astride, 2 * D};
+                if (qsa) {
+                    const int64_t ld = std::max<int64_t>(16, ((r.pos + r.T) / kQsaBlock + 15) & ~15);
+                    qsa_scores(q + idx_col, astride, IdxD, r.T, r.pos, IdxH, IdxD, bk, kKvPageQsaBlocks, scores.get(), ld,
+                               Act, stream, ScoresPath::Auto, bt, Stride);
+                    qsa_topk(scores.get(), ld, r.T, r.pos, sel_ld, s_r, n_r, topk.get(), topk_bytes, stream);
+                    attention_gathered_wmma(q, q + D, kb, vb, Page, as, s_r, n_r, sel_ld, scale, o, ws.get(), ws_bytes,
+                                            err.get(), Act, stream, AttnPrecision::Exact, bt, Stride);
+                } else {
+                    attention_wmma(q, q + D, kb, vb, Page, as, scale, o, ws.get(), ws_bytes, Act, stream,
+                                   AttnPrecision::Exact, bt, Stride);
+                }
+            }
+            if (batched) {
+                qk_norm_rope_batch_paged(nr, host_tables, n, Stride,
+                                         {astride, Hq, Hk, D, idx_col, IdxH, IdxD, 64, 1e-6f, 1.0f, d_w.get(), d_w.get(),
+                                          d_w.get(), d_freq.get()},
+                                         Act, stream);
+                if (n_qsa)
+                    qsa_scores_topk_runs(st, n_qsa, astride, IdxD, IdxH, IdxD, bk, kKvPageQsaBlocks, scores.get(),
+                                         scores.size(), max_ld, sel_ld, topk.get(), topk_bytes, Act, stream, Stride);
+                attention_bf16_wmma_batch(at, n, kb, vb, Stride, Hq, Hk, D, astride, 2 * D, sel_ld, scale, ws.get(),
+                                          ws_bytes, err.get(), Act, stream);
+            }
+            FAF_HIP_CHECK(hipStreamSynchronize(stream), "batch");
+            FAF_CHECK(err.to_host()[0] == 0, "bf16 batch ", b, ": selection flagged");
+            auto add = [&](const auto &v) {
+                const auto *p = reinterpret_cast<const uint8_t *>(v.data());
+                bytes[batched].emplace_back(p, p + v.size() * sizeof(v[0]));
+            };
+            add(proj.to_host()), add(slab.to_host()), add(saved.to_host()), add(nsel.to_host()), add(sel.to_host());
+            add(out.to_host());
+        }
+        const char *what[] = {"projection", "K / V pages", "saved keys", "nsel", "sel", "output"};
+        for (size_t i = 0; i < bytes[0].size(); ++i)
+            assert_exact_bytes(bytes[0][i].data(), bytes[1][i].data(), bytes[0][i].size(),
+                               ("bf16 batch " + std::to_string(b) + " " + what[i]).c_str());
+    }
+    FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy stream");
+    std::printf("  [PASS] test_bf16_batch_matches_single_runs (%d batches, %zu rows, %zu gathered runs, 0-ULP)\n", batches,
+                rows_total, gathered);
+}
+
 void test_shuffled_page_bit_identity_kv8() {
     constexpr int64_t Hq = 16, Hk = 2, D = 256, W = Hk * D;
     constexpr int64_t QStride = Hq * 2 * D;
@@ -926,6 +1086,7 @@ int main() {
     test_pool_lifecycle();
     test_shuffled_page_bit_identity_plain();
     test_shuffled_page_attention_wmma_plain();
+    test_bf16_batch_matches_single_runs(12, 64, 31);
     test_shuffled_page_bit_identity_kv8();
     test_kv8_staged_2tok_g8_bit_identity();
     test_prefix_sharing_and_resurrection();

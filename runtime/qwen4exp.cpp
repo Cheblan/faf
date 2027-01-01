@@ -5,6 +5,7 @@
 #include "runtime/mtp_inputs.hpp"
 #include "runtime/ngram_table.hpp"
 #include "runtime/prefill_profile.hpp"
+#include "runtime/qwen_attn_batch.hpp"
 #include "runtime/qwen_verify.hpp"
 #include "runtime/uniq_experts_debug.hpp"
 #include "runtime/verify_profile.hpp"
@@ -2822,7 +2823,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             bool attn_out_packed = false;
             {
                 VerifySpanGuard vg(vprof, VerifyProfiler::kGdnAttn);
-                bool can_batch_prep = !probe && q8 && act == Act::BF16 && runs.size() > 1 &&
+                bool can_batch_prep = !probe && act == Act::BF16 && runs.size() > 1 &&
                                       runs.size() <= (size_t)kernels::kMaxAttnBatch && T <= kernels::kMaxAttnBatchRows &&
                                       mk_jobs_.pos3 == nullptr && mk_block_.pos3 == nullptr &&
                                       hd == 256 && kKvPageSize == 256 && kKvPageQsaBlocks == 64;
@@ -2834,7 +2835,14 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                     any_wmma_attn |= wa;
                 }
                 bool batched_done = false;
-                if (can_batch_prep) {
+                if (can_batch_prep && !q8 && all_wmma_attn) {
+                    runtime::qwen_attention_batch_bf16(
+                        runs, (size_t)i, ai, D, l, m_, *kv_pool_,
+                        {proj_, core_, attn_ws_, attn_ws_bytes_, qsa_scores_, cap_blocks_, qsa_sel_, qsa_nsel_, qsa_topk_ws_,
+                         qsa_topk_ws_bytes_, attn_err_.get() + (size_t)i * 3},
+                        stream_);
+                    batched_done = true;
+                } else if (can_batch_prep && q8) {
                     const size_t li = (size_t)i;
                     uint8_t *bk_base = kv_pool_->attn_bk_base(ai);
                     uint8_t *kv_base = kv_pool_->attn_kv_base(ai);

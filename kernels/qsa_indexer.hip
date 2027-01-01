@@ -1304,4 +1304,43 @@ bool try_qsa_scores_topk_batch(const QsaScoresTopkRun *runs, int n_runs, int64_t
     return true;
 }
 
+void qsa_scores_topk_runs(const QsaScoresTopkRun *runs, int n_runs, int64_t q_ts, int64_t q_hs, int64_t H, int64_t D,
+                          const void *block_keys, int64_t cap_blocks, float *scores, size_t scores_cap_floats,
+                          int64_t max_ld, int64_t k, void *workspace, size_t workspace_bytes, Act act,
+                          hipStream_t stream, int64_t page_stride) {
+    FAF_CHECK(runs && n_runs >= 1 && n_runs <= kMaxQsaBatch, "qsa_scores_topk_runs: ", n_runs, " runs, expected 1..",
+              kMaxQsaBatch);
+    auto blocks = [](const QsaScoresTopkRun &r) { return ((int64_t)r.pos0 + r.T) / kQsaBlock; };
+    auto single = [&](const QsaScoresTopkRun &r) {
+        const int64_t ld = std::min(max_ld, std::max<int64_t>(16, (blocks(r) + 15) & ~15LL));
+        qsa_scores(r.q, q_ts, q_hs, r.T, r.pos0, H, D, block_keys, cap_blocks, scores, ld, act, stream, ScoresPath::Auto,
+                   r.block_table, page_stride);
+        qsa_topk(scores, ld, r.T, r.pos0, k, r.sel, r.nsel, workspace, workspace_bytes, stream);
+    };
+    QsaScoresTopkRun order[kMaxQsaBatch], group[kMaxQsaBatch];
+    int n = 0;
+    for (int i = 0; i < n_runs; ++i) {
+        const int64_t nb = blocks(runs[i]);
+        const bool row = nb <= kQsaTopkRowMaxBlocks || (runs[i].T <= kQsaTopkRowSmallMaxT && nb <= kQsaTopkRowSmallMaxBlocks);
+        if (row && runs[i].T <= 2 * kScQ) order[n++] = runs[i];
+        else single(runs[i]);
+    }
+    std::stable_sort(order, order + n, [&](const auto &a, const auto &b) { return blocks(a) > blocks(b); });
+    for (int i = 0; i < n;) {
+        const int64_t longest = (blocks(order[i]) + kThreads - 1) / kThreads;
+        int64_t useful = 0, empty = 0;
+        int m = 0;
+        for (; i < n; ++i) {
+            const int64_t own = (blocks(order[i]) + kThreads - 1) / kThreads, q_groups = (order[i].T + kScQ - 1) / kScQ;
+            if (empty + (longest - own) * q_groups > useful + own * q_groups) break;
+            useful += own * q_groups;
+            empty += (longest - own) * q_groups;
+            group[m++] = order[i];
+        }
+        if (!try_qsa_scores_topk_batch(group, m, q_ts, q_hs, H, D, block_keys, cap_blocks, scores, scores_cap_floats, k,
+                                       act, stream, page_stride))
+            for (int j = 0; j < m; ++j) single(group[j]);
+    }
+}
+
 }  // namespace faf::kernels

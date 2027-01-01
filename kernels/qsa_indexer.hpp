@@ -113,5 +113,13 @@ struct QsaScoresTopkRun {
 bool try_qsa_scores_topk_batch(const QsaScoresTopkRun *runs, int n_runs, int64_t q_ts, int64_t q_hs, int64_t H,
                                int64_t D, const void *block_keys, int64_t cap_blocks, float *scores,
                                size_t scores_cap_floats, int64_t k, Act act, hipStream_t stream, int64_t page_stride);
+// qsa_scores + qsa_topk (Auto paths) for every run, batched where that is the same work: the runs whose own top-k is Row
+// and that fit try_qsa_scores_topk_batch, longest first, in groups of similar length. A group's score launch covers its
+// longest row for every run, so a run joins only while the launch's empty workgroups stay below its useful ones. The
+// others run one by one. scores [T, max_ld] and workspace as the two single calls take them.
+void qsa_scores_topk_runs(const QsaScoresTopkRun *runs, int n_runs, int64_t q_ts, int64_t q_hs, int64_t H, int64_t D,
+                          const void *block_keys, int64_t cap_blocks, float *scores, size_t scores_cap_floats,
+                          int64_t max_ld, int64_t k, void *workspace, size_t workspace_bytes, Act act,
+                          hipStream_t stream, int64_t page_stride);
 
 }  // namespace faf::kernels
