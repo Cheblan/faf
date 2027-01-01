@@ -20,6 +20,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace faf;
@@ -360,13 +361,19 @@ void test_shuffled_page_attention_wmma_plain() {
 // Several slots' runs in one attention layer over the paged BF16 cache: the batched launches against each run's own
 // calls, every byte of the projection, the K / V pages, the saved indexer keys, the selection and the output.
 // Random batches of 2..16 runs: runs of one split, page borders, dense and gathered runs mixed, pages shared between
-// slots, a run of 32 rows or more, lengths far apart, a workspace that holds only part of the batch.
-void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t seed) {
+// slots, a run of 32 rows or more, lengths far apart, a workspace that holds only part of the batch. Then the fixed
+// batches, whose long contexts repeat the slab's pages.
+struct Bf16Batch {
+    const char *what;
+    int64_t G;  // query heads per K / V head
+    std::vector<std::pair<int64_t, int64_t>> runs;  // rows, position
+};
+void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t seed, const std::vector<Bf16Batch> &fixed) {
     using namespace kernels;
     constexpr int64_t Hk = 2, D = 256, W = Hk * D, IdxH = 4, IdxD = 128, Pages = 96, Page = kKvPageSize;
     constexpr int64_t KvVals = Page * 2 * W, Stride = (KvVals + kKvPageQsaBlocks * IdxD) * 2;  // K, V, block keys
     constexpr auto Act = kernels::Act::BF16;
-    const int64_t limit = sel_ld * kQsaBlock + 3, max_ld = 4096;
+    const int64_t limit = sel_ld * kQsaBlock + 3, max_ld = kQsaTopkRowSmallMaxBlocks + 1024;
     const float scale = 1.0f / std::sqrt((float)D);
     std::mt19937 rng(seed);
     auto pick = [&](int64_t lo, int64_t hi) { return lo + (int64_t)(rng() % (uint64_t)(hi - lo + 1)); };
@@ -376,9 +383,11 @@ void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t s
     const auto d_w = DeviceBuffer<float>::from_host(weights, "norm"), d_freq = DeviceBuffer<float>::from_host(freq, "freq");
     hipStream_t stream = nullptr;
     FAF_HIP_CHECK(hipStreamCreate(&stream), "stream");
-    size_t rows_total = 0, gathered = 0;
-    for (int b = 0; b < batches; ++b) {
-        const int64_t Hq = (b % 2 ? 12 : 8) * Hk, idx_col = Hq * 2 * D + 2 * W, astride = idx_col + (IdxH + 1) * IdxD;
+    size_t rows_total = 0, gathered = 0, filtered = 0;
+    for (int b = 0; b < batches + (int)fixed.size(); ++b) {
+        const Bf16Batch *fix = b < batches ? nullptr : &fixed[(size_t)(b - batches)];
+        const std::string name = "bf16 batch " + std::to_string(b) + (fix ? std::string(" (") + fix->what + ")" : "");
+        const int64_t Hq = (fix ? fix->G : b % 2 ? 12 : 8) * Hk, idx_col = Hq * 2 * D + 2 * W, astride = idx_col + (IdxH + 1) * IdxD;
         struct Run {
             int64_t T, pos, base;
             std::vector<int32_t> table;
@@ -389,7 +398,17 @@ void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t s
         std::vector<int32_t> pids((size_t)Pages);
         for (size_t i = 0; i < pids.size(); ++i) pids[i] = (int32_t)i;
         std::shuffle(pids.begin(), pids.end(), rng);
-        const int64_t want = b < 2 ? 16 : pick(2, 16);
+        if (fix) {
+            for (const auto &[rows, pos] : fix->runs) {
+                runs.push_back({rows, pos, T, std::vector<int32_t>((size_t)((pos + rows + Page - 1) / Page))});
+                T += rows;
+                for (size_t k = (size_t)(pos / Page); k < runs.back().table.size(); ++k)  // the written pages: its own
+                    runs.back().table[k] = pids.at(page++);
+            }
+            for (Run &r : runs)
+                for (size_t k = 0; k < (size_t)(r.pos / Page); ++k) r.table[k] = pids.at(page + k % (pids.size() - page));
+        }
+        const int64_t want = fix ? 0 : b < 2 ? 16 : pick(2, 16);
         for (int64_t i = 0; i < want; ++i) {
             const int64_t left = kMaxAttnBatchRows - T - (want - i - 1);
             const int64_t rows = std::min(left, i == 1 && b % 4 == 3 ? pick(17, 40) : pick(1, 8));
@@ -433,7 +452,6 @@ void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t s
         DeviceBuffer<float> ws(ws_bytes / 4, "workspace"), scores((size_t)(kMaxAttnBatchRows * max_ld), "scores");
         const size_t topk_bytes = qsa_topk_workspace_bytes(kMaxAttnBatchRows);
         DeviceBuffer<uint8_t> topk(topk_bytes, "top-k workspace");
-        FAF_HIP_CHECK(hipMemset(topk.get(), 0, topk_bytes), "zero top-k workspace");
 
         std::vector<std::vector<uint8_t>> bytes[2];
         for (const bool batched : {false, true}) {
@@ -443,6 +461,8 @@ void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t s
             auto sel = DeviceBuffer<int32_t>::from_host(std::vector<int32_t>((size_t)(T * sel_ld)), "sel");
             auto nsel = DeviceBuffer<int32_t>::from_host(std::vector<int32_t>((size_t)T), "nsel");
             const auto err = DeviceBuffer<uint32_t>::from_host({0, 0, 0}, "err");
+            FAF_HIP_CHECK(hipMemset(topk.get(), 0, topk_bytes), "zero top-k workspace");
+            bool filter = false;
             uint16_t *kb = slab.get(), *vb = kb + Page * W, *bk = kb + KvVals;
             NormRopeBatchRun nr[kMaxAttnBatch];
             const int32_t *host_tables[kMaxAttnBatch];
@@ -456,7 +476,8 @@ void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t s
                 uint16_t *keys = i % 3 ? saved.get() + r.base * IdxD : nullptr;
                 int32_t *s_r = sel.get() + r.base * sel_ld, *n_r = nsel.get() + r.base;
                 const bool qsa = r.pos + r.T > limit;
-                const int64_t rope = r.pos + 5 * i;
+                const int64_t rope = r.pos + 5 * i, blocks = (r.pos + r.T) / kQsaBlock;
+                filter |= blocks > (r.T <= kQsaTopkRowSmallMaxT ? kQsaTopkRowSmallMaxBlocks : kQsaTopkRowMaxBlocks);
                 if (batched) {
                     nr[i] = {q, kb, vb, keys, (int32_t)r.T, (int32_t)r.pos, (int32_t)rope, (int32_t)W, (uint8_t)qsa};
                     host_tables[i] = r.table.data();
@@ -499,7 +520,11 @@ void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t s
                                           ws_bytes, err.get(), Act, stream);
             }
             FAF_HIP_CHECK(hipStreamSynchronize(stream), "batch");
-            FAF_CHECK(err.to_host()[0] == 0, "bf16 batch ", b, ": selection flagged");
+            FAF_CHECK(err.to_host()[0] == 0, name, ": selection flagged");
+            const auto ws_bytes_left = topk.to_host();  // only the filter path writes there, the row path doesn't
+            FAF_CHECK(filter == std::any_of(ws_bytes_left.begin(), ws_bytes_left.end(), [](uint8_t x) { return x != 0; }),
+                      name, batched ? ", batched" : ", single", ": top-k filter path ", filter ? "not taken" : "taken");
+            filtered += filter && batched;
             auto add = [&](const auto &v) {
                 const auto *p = reinterpret_cast<const uint8_t *>(v.data());
                 bytes[batched].emplace_back(p, p + v.size() * sizeof(v[0]));
@@ -510,11 +535,31 @@ void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t s
         const char *what[] = {"projection", "K / V pages", "saved keys", "nsel", "sel", "output"};
         for (size_t i = 0; i < bytes[0].size(); ++i)
             assert_exact_bytes(bytes[0][i].data(), bytes[1][i].data(), bytes[0][i].size(),
-                               ("bf16 batch " + std::to_string(b) + " " + what[i]).c_str());
+                               (name + " " + what[i]).c_str());
     }
     FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy stream");
-    std::printf("  [PASS] test_bf16_batch_matches_single_runs (%d batches, %zu rows, %zu gathered runs, 0-ULP)\n", batches,
-                rows_total, gathered);
+    std::printf("  [PASS] test_bf16_batch_matches_single_runs (%d batches, %zu rows, %zu gathered runs, %zu batches with "
+                "the top-k filter, 0-ULP)\n", batches + (int)fixed.size(), rows_total, gathered, filtered);
+}
+
+// The batches the random ones don't reach, for a selection of 64 blocks (dense up to 259 tokens).
+std::vector<Bf16Batch> bf16_edge_batches() {
+    using namespace kernels;
+    constexpr int64_t P = kKvPageSize, row = kQsaTopkRowMaxBlocks * kQsaBlock, small = kQsaTopkRowSmallMaxBlocks * kQsaBlock;
+    std::vector<Bf16Batch> out{
+        {"G 8, 33 rows gathered, 17 dense", 8, {{2, 200}, {33, 700}, {17, 150}, {3, 900}, {9, 1000}}},
+        {"G 8, 34 rows dense, 18 gathered", 8, {{34, 180}, {18, 600}, {4, 400}, {8, 130}}},
+        {"G 8, 9 to 16 rows", 8, {{9, 300}, {16, 1000}, {10, 200}, {13, 511}, {16, 140}}},
+        {"G 12, 9 to 16 rows", 12, {{16, 200}, {9, 640}, {15, 333}, {11, 131}, {13, 1021}}},
+        // Past the row path's blocks, each next to runs that stay on it (8 rows do so at the first depth).
+        {"top-k filter, 9 rows at 49K", 8, {{4, 600}, {9, row + 5}, {1, 200}, {8, row + 5}, {3, 700}}},
+        {"top-k filter, 2 rows at 82K", 8, {{4, 600}, {2, small + 5}, {3, 700}}},
+    };
+    // 12 runs over a border, one up to it, one from it on: 26 pieces, two launches.
+    Bf16Batch border{"page borders", 12, {{4, P - 4}, {4, P}}};
+    for (int64_t i = 0; i < 12; ++i) border.runs.push_back({4, P * (1 + i % 3) - 1 - i % 3});
+    out.push_back(std::move(border));
+    return out;
 }
 
 // What the batched calls refuse, and that they do it before their first launch: the good runs come first, and no byte
@@ -1213,7 +1258,7 @@ int main() {
     test_pool_lifecycle();
     test_shuffled_page_bit_identity_plain();
     test_shuffled_page_attention_wmma_plain();
-    test_bf16_batch_matches_single_runs(12, 64, 31);
+    test_bf16_batch_matches_single_runs(12, 64, 31, bf16_edge_batches());
     test_bf16_batch_bad_runs();
     test_shuffled_page_bit_identity_kv8();
     test_kv8_staged_2tok_g8_bit_identity();
