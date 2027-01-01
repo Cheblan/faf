@@ -1253,6 +1253,33 @@ void test_short_prefill_fastlane() {
     t.verify();
     within("heavy join", 5s, [&] { heavy_t.join(); });
     FAF_CHECK(heavy_done.load(), "heavy did not finish after 4th verify");
+
+    // Fresh 1024- and 1500-row prefills outside a pause with shared_chunk=256 must NOT trigger fast-lane
+    // (raw_waiting_rows_ is 1024 / 1500 >= 1024, even though fits_pause clamp on waiting_rows_ is 256).
+    for (const int64_t big_rows : {1024LL, 1500LL}) {
+        t.piece = -1;
+        t.s[0]->begin_request();
+        std::atomic<bool> big_done{false};
+        std::thread big_t([&] {
+            LogitRows out;
+            FAF_CHECK(t.s[0]->try_prefill(std::vector<int32_t>((size_t)big_rows, 1), 0, false, 0, nullptr, 256, out),
+                      big_rows, "-row chunk was declined");
+            big_done.store(true);
+        });
+        wait_for("big waiter outside pause", [&] { return t.arb.prefill_waiting_count() == 1; });
+        for (int v = 0; v < 3; ++v) {
+            t.verify();
+            std::this_thread::sleep_for(5ms);
+            FAF_CHECK(!big_done.load() && t.piece == -1, big_rows, "-row chunk bypassed yield=4 after ", v + 1, " batches");
+        }
+        t.verify();
+        t.paused_after(0);
+        while (!big_done.load()) {
+            t.verify();
+            std::this_thread::sleep_for(1ms);
+        }
+        within("big join outside pause", 5s, [&] { big_t.join(); });
+    }
     std::printf("  [PASS] test_short_prefill_fastlane\n");
 }
 

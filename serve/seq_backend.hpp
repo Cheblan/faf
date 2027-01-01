@@ -113,7 +113,7 @@ public:
     static constexpr double kDraftWaitMaxSeconds = 0.0010;
     static constexpr double kResolveWaitMaxSeconds = 0.0005;
     static constexpr int64_t kDefaultPrefillYieldBatches = 2;
-    static constexpr int64_t kShortPrefillFastRows = 1024;  // short turns (< 1024 rows done) yield at most 1 batch
+    static constexpr int64_t kShortPrefillFastRows = 1024;  // short turns (< 1024 attained and runnable rows) yield at most 1 batch
     static constexpr int kPrefillMaxPasses = 4;  // how often in a row other prefills may run past a waiting one
     void set_prefill_yield_batches(int64_t n);
     void set_ablit_enabled(int seq, bool enabled);
@@ -225,7 +225,8 @@ private:
     double hold_until_ = 0;                 // until when prefills with more rows leave it the GPU
     const LmBackend::PrefillPause pause_;   // what the backend can do
     int paused_seq_ = -1;                   // seq whose prefill is paused; it also counts as waiting
-    std::vector<int64_t> waiting_rows_;     // per seq: rows its waiting prefill would run
+    std::vector<int64_t> waiting_rows_;     // per seq: rows its waiting prefill would run (clamped for fits_pause_locked)
+    std::vector<int64_t> raw_waiting_rows_; // per seq: unclamped rows passed to run() (for yield_for_locked outside a pause)
     std::vector<int64_t> prefill_rows_;     // per seq: prefill rows run for its current request (begin_request)
     std::vector<int> prefill_passed_;       // per seq: prefill chunks run past its waiting one (0 when not waiting)
     std::vector<int> concurrent_;           // per-seq active run_concurrent calls (awaited by reset)

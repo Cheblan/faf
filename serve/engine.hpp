@@ -902,7 +902,7 @@ public:
         // max chunk always). A chunk holds the GPU: at 16,384 tokens the other slots' decode stopped ~10 s a chunk.
         // Read per chunk, so a prefill alone runs full chunks again as soon as the others finish. A backend that can
         // pause a prefill (LmBackend::prefill_pause) gets larger chunks, with a pause for every shared_chunk tokens.
-        int64_t shared_chunk = 2048;
+        int64_t shared_chunk = 256;
         int64_t prefill_yield_batches = 2;
         // Use Qwen4's newline-free </think> close tokens (kThinkingStopQwen4 / kThinkCloseBeforeCallQwen4).
         bool qwen4_think_close = false;

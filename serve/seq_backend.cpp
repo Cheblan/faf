@@ -43,6 +43,7 @@ GpuArbiter::GpuArbiter(LmBackend &be)
       last_prefill_batch_(-prefill_yield_batches_),
       pause_(be.prefill_pause()),
       waiting_rows_((size_t)be.n_seqs(), 0),
+      raw_waiting_rows_((size_t)be.n_seqs(), 0),
       prefill_rows_((size_t)be.n_seqs(), 0),
       prefill_passed_((size_t)be.n_seqs(), 0),
       concurrent_((size_t)be.n_seqs(), 0),
@@ -105,12 +106,13 @@ bool GpuArbiter::fits_pause_locked(int seq) const {
     return paused_seq_ < 0 || seq == paused_seq_ || waiting_rows_[(size_t)seq] <= pause_.nested_rows;
 }
 
-// Short prefills (< kShortPrefillFastRows attained and waiting chunk < kShortPrefillFastRows) yield only 1 verify
-// batch between chunks instead of prefill_yield_batches_, so a ~550-1000-tok turn split across cs=256/512 doesn't
-// repeatedly stall behind decode, while 2048-row paused heavy chunks still yield the full quantum from chunk 0.
+// Short prefills (< kShortPrefillFastRows attained and runnable rows) yield only 1 verify batch between chunks
+// instead of prefill_yield_batches_, so a ~550-1000-tok turn split across cs=256/512 doesn't repeatedly stall behind
+// decode. Outside a pause we check raw_waiting_rows_ so 1024..2047-row chunks still yield the full quantum.
 int64_t GpuArbiter::yield_for_locked(int seq) const {
+    const int64_t eff_rows = (paused_seq_ >= 0) ? waiting_rows_[(size_t)seq] : raw_waiting_rows_[(size_t)seq];
     if (prefill_yield_batches_ > 1 && prefill_rows_[(size_t)seq] < kShortPrefillFastRows &&
-        waiting_rows_[(size_t)seq] < kShortPrefillFastRows)
+        eff_rows < kShortPrefillFastRows)
         return 1;
     return prefill_yield_batches_;
 }
@@ -226,6 +228,7 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
     auto waiting_prefill = prefill ? prefill_waiting_.insert(seq) : prefill_waiting_.end();
     // Inside a pause the engine cuts a prompt's last rows again (shared_prefill_rows): what counts is what would run.
     if (prefill) {
+        raw_waiting_rows_[(size_t)seq] = rows;
         waiting_rows_[(size_t)seq] =
             shared_chunk > 0 && rows < pause_.chunk ? std::min({rows, shared_chunk, pause_.nested_rows}) : rows;
     }
