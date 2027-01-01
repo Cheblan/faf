@@ -517,6 +517,133 @@ void test_bf16_batch_matches_single_runs(int batches, int64_t sel_ld, uint32_t s
                 rows_total, gathered);
 }
 
+// What the batched calls refuse, and that they do it before their first launch: the good runs come first, and no byte
+// of the buffers may change. Then a selection that is out of range in one run: the error words of that run's own call.
+void test_bf16_batch_bad_runs() {
+    using namespace kernels;
+    constexpr int64_t Hk = 2, Hq = 8 * Hk, D = 256, W = Hk * D, IdxH = 4, IdxD = 128, Page = kKvPageSize, SelLd = 64;
+    constexpr int64_t IdxCol = Hq * 2 * D + 2 * W, AStride = IdxCol + (IdxH + 1) * IdxD, Stride = Page * 2 * W * 2;
+    constexpr int64_t Rows = 72;
+    constexpr auto Act = kernels::Act::BF16;
+    const float scale = 1.0f / std::sqrt((float)D);
+    const auto h_proj = make_bf16_data((size_t)(Rows * AStride), 7, 2.0f), h_slab = make_bf16_data((size_t)(4 * Stride / 2), 8, 1.0f);
+    auto proj = DeviceBuffer<uint16_t>::from_host(h_proj, "proj"), slab = DeviceBuffer<uint16_t>::from_host(h_slab, "slab");
+    const std::vector<uint16_t> h_out((size_t)(Rows * Hq * D), 0x1234);
+    auto out = DeviceBuffer<uint16_t>::from_host(h_out, "out");
+    const std::vector<int32_t> table{2, 0, 3, 1};
+    const auto d_table = DeviceBuffer<int32_t>::from_host(table, "page table");
+    const auto d_w = DeviceBuffer<float>::from_host(std::vector<float>((size_t)D, 0.01f), "norm");
+    const auto d_freq = DeviceBuffer<float>::from_host(std::vector<float>(32, 0.5f), "freq");
+    uint16_t *kb = slab.get(), *vb = kb + Page * W;
+    hipStream_t stream = nullptr;
+    FAF_HIP_CHECK(hipStreamCreate(&stream), "stream");
+    int n_refused = 0;
+    auto refused = [&](const std::string &what, const char *needle, auto &&call) {
+        std::string msg;
+        try {
+            call();
+        } catch (const Error &e) {
+            msg = e.what();
+        }
+        FAF_CHECK(msg.find(needle) != std::string::npos, what, ": expected an error with '", needle, "', got '", msg, "'");
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "refused call");
+        FAF_CHECK(proj.to_host() == h_proj && slab.to_host() == h_slab && out.to_host() == h_out, what,
+                  ": refused after a launch");
+        ++n_refused;
+    };
+
+    // 16 good runs, a launch of their own, then the run in question.
+    const int32_t *tables[kMaxAttnBatch + 1];
+    auto norms = [&](const NormRopeBatchRun &last, const int32_t *last_table, int32_t rows, int64_t stride) {
+        NormRopeBatchRun nr[kMaxAttnBatch + 1];
+        for (int i = 0; i < kMaxAttnBatch; ++i) {
+            nr[i] = {proj.get() + i * rows * AStride, kb, vb, nullptr, rows, 8 * i, 8 * i, (int32_t)W, 0};
+            tables[i] = table.data();
+        }
+        nr[kMaxAttnBatch] = last, tables[kMaxAttnBatch] = last_table;
+        qk_norm_rope_batch_paged(nr, tables, kMaxAttnBatch + 1, stride,
+                                 {AStride, Hq, Hk, D, IdxCol, IdxH, IdxD, 64, 1e-6f, 1.0f, d_w.get(), d_w.get(), d_w.get(),
+                                  d_freq.get()},
+                                 Act, stream);
+    };
+    const NormRopeBatchRun good{proj.get() + 64 * AStride, kb, vb, nullptr, 2, 300, 300, (int32_t)W, 0};
+    auto bad_norms = [&](const char *what, auto &&edit) {
+        NormRopeBatchRun r = good;
+        edit(r);
+        refused(what, "invalid run 16", [&] { norms(r, table.data(), 2, Stride); });
+    };
+    bad_norms("norms, T = 0", [](auto &r) { r.T = 0; });
+    bad_norms("norms, T = -1", [](auto &r) { r.T = -1; });
+    bad_norms("norms, pos0 = -1", [](auto &r) { r.pos0 = -1; });
+    bad_norms("norms, null K", [](auto &r) { r.k_out = nullptr; });
+    refused("norms, null page table", "invalid run 16", [&] { norms(good, nullptr, 2, Stride); });
+    refused("norms, 66 rows", "invalid run 16", [&] { norms(good, table.data(), 4, Stride); });
+    refused("norms, odd page stride", "invalid batch args", [&] { norms(good, table.data(), 2, Stride + 1); });
+
+    // A dense run of 3 rows, then gathered ones of 2, 3 and 24 rows (the last in one split, its own call).
+    struct Row {
+        int32_t T, pos, base;
+    };
+    const Row rows[] = {{3, 200, 0}, {2, 600, 3}, {3, 700, 5}, {24, 900, 8}};
+    constexpr int N = 4;
+    std::vector<int32_t> h_sel((size_t)(Rows * SelLd)), h_nsel((size_t)Rows, (int32_t)SelLd);
+    for (size_t i = 0; i < h_sel.size(); ++i) h_sel[i] = (int32_t)((int64_t)i % SelLd * 2);
+    DeviceBuffer<float> ws(attention_gathered_wmma_workspace_bytes({24, 1000, Hq, Hk, D, AStride, 2 * D}, SelLd) / 4, "workspace");
+    const size_t ws_bytes = ws.size() * 4;
+    // All of them in one batch, or each in its own call.
+    auto attend = [&](bool batched, int64_t sel_ld, const int32_t *sel, const int32_t *nsel, uint32_t *err) {
+        AttentionKv8BatchRun at[N];
+        for (int i = 0; i < N; ++i) {
+            const Row &r = rows[i];
+            uint16_t *q = proj.get() + r.base * AStride, *o = out.get() + r.base * Hq * D;
+            const int32_t *s = i ? sel + r.base * SelLd : nullptr, *n = i ? nsel + r.base : nullptr;
+            at[i] = {q, q + D, nullptr, nullptr, nullptr, d_table.get(), o, s, n, r.T, r.pos, 0};
+            const AttentionShape as{r.T, r.pos, Hq, Hk, D, AStride, 2 * D};
+            if (batched) continue;
+            if (i)
+                attention_gathered_wmma(q, q + D, kb, vb, Page, as, s, n, sel_ld, scale, o, ws.get(), ws_bytes, err, Act,
+                                        stream, AttnPrecision::Exact, d_table.get(), Stride);
+            else
+                attention_wmma(q, q + D, kb, vb, Page, as, scale, o, ws.get(), ws_bytes, Act, stream,
+                               AttnPrecision::Exact, d_table.get(), Stride);
+        }
+        if (batched)
+            attention_bf16_wmma_batch(at, N, kb, vb, Stride, Hq, Hk, D, AStride, 2 * D, sel_ld, scale, ws.get(), ws_bytes,
+                                      err, Act, stream);
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "attention");
+    };
+    const auto d_sel = DeviceBuffer<int32_t>::from_host(h_sel, "sel"), d_nsel = DeviceBuffer<int32_t>::from_host(h_nsel, "nsel");
+    const auto d_err = DeviceBuffer<uint32_t>::from_host({0, 0, 0}, "err");
+    for (const int64_t ld : {(int64_t)-64, (int64_t)0, (int64_t)65537})
+        refused("attention, sel_ld = " + std::to_string(ld), "expected 1..65536",
+                [&] { attend(true, ld, d_sel.get(), d_nsel.get(), d_err.get()); });
+    refused("attention, no error words", "null pointer in run 1",
+            [&] { attend(true, SelLd, d_sel.get(), d_nsel.get(), nullptr); });
+
+    // token: of the run. block: which entry of the token's row is bad, -1 for its count.
+    struct Bad {
+        int run, token, block;
+        int32_t value;
+    };
+    const Bad bads[] = {{1, 1, 5, -1}, {2, 2, 63, 1 << 20}, {2, 1, -1, -3}, {1, 0, -1, (int32_t)SelLd + 1}, {3, 17, 40, -7}};
+    for (const Bad &bad : bads) {
+        const size_t t = (size_t)(rows[bad.run].base + bad.token);
+        auto sel = h_sel, nsel = h_nsel;
+        (bad.block < 0 ? nsel[t] : sel[t * (size_t)SelLd + (size_t)bad.block]) = bad.value;
+        const auto b_sel = DeviceBuffer<int32_t>::from_host(sel, "sel"), b_nsel = DeviceBuffer<int32_t>::from_host(nsel, "nsel");
+        for (const bool batched : {false, true}) {
+            const auto err = DeviceBuffer<uint32_t>::from_host({0, 0, 0}, "err");
+            attend(batched, SelLd, b_sel.get(), b_nsel.get(), err.get());
+            const auto e = err.to_host();
+            FAF_CHECK(e[0] == 1 && e[1] == (uint32_t)bad.token && (int32_t)e[2] == bad.value, "run ", bad.run, " token ",
+                      bad.token, " value ", bad.value, batched ? ", batched" : ", single", ": error words ", e[0], " ", e[1],
+                      " ", (int32_t)e[2]);
+        }
+    }
+    FAF_HIP_CHECK(hipStreamDestroy(stream), "destroy stream");
+    std::printf("  [PASS] test_bf16_batch_bad_runs (%d refused calls, %zu flagged selections)\n", n_refused, std::size(bads));
+}
+
 void test_shuffled_page_bit_identity_kv8() {
     constexpr int64_t Hq = 16, Hk = 2, D = 256, W = Hk * D;
     constexpr int64_t QStride = Hq * 2 * D;
@@ -1087,6 +1214,7 @@ int main() {
     test_shuffled_page_bit_identity_plain();
     test_shuffled_page_attention_wmma_plain();
     test_bf16_batch_matches_single_runs(12, 64, 31);
+    test_bf16_batch_bad_runs();
     test_shuffled_page_bit_identity_kv8();
     test_kv8_staged_2tok_g8_bit_identity();
     test_prefix_sharing_and_resurrection();

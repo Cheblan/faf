@@ -953,7 +953,17 @@ void qk_norm_rope_batch(const NormRopeBatchRun *runs, int n_runs, const NormRope
 
 void qk_norm_rope_batch_paged(const NormRopeBatchRun *runs, const int32_t *const *host_tables, int n_runs,
                               int64_t page_stride, const NormRopeBatchShape &s, Act act, hipStream_t stream) {
-    FAF_CHECK(runs && host_tables && n_runs >= 1 && page_stride > 0, "qk_norm_rope_batch_paged: invalid batch args");
+    const char *fn = "qk_norm_rope_batch_paged";
+    FAF_CHECK(runs && host_tables && n_runs >= 1 && page_stride > 0 && page_stride % 2 == 0, fn,
+              ": invalid batch args");
+    int64_t total_t = 0;
+    for (int i = 0; i < n_runs; ++i) {  // all of them before the first launch
+        const NormRopeBatchRun &rn = runs[i];
+        FAF_CHECK(rn.proj && rn.k_out && rn.v_out && host_tables[i] && rn.T >= 1 && rn.pos0 >= 0 &&
+                      (int64_t)rn.pos0 + rn.T <= kMaxPos && total_t + rn.T <= kMaxAttnBatchRows,
+                  fn, ": invalid run ", i, ": T = ", rn.T, ", pos0 = ", rn.pos0, ", ", total_t, " rows before it");
+        total_t += rn.T;
+    }
     NormRopeBatchRun part[kMaxAttnBatch];
     int n = 0;
     for (int i = 0; i < n_runs; ++i)
@@ -2393,6 +2403,16 @@ void attention_bf16_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, con
                                Act act, hipStream_t stream) {
     const char *fn = "attention_bf16_wmma_batch";
     FAF_CHECK(runs && n_runs >= 1 && n_runs <= kMaxAttnBatch, fn, ": ", n_runs, " runs, expected 1..", kMaxAttnBatch);
+    for (int i = 0; i < n_runs; ++i) {  // all of them before the first launch
+        const AttentionKv8BatchRun &rn = runs[i];
+        const AttentionShape s{rn.T, rn.pos0, Hq, Hk, D, q_ts, q_hs};
+        wmma_attention_checks(fn, rn.q, rn.gate, KvArg{k_base, v_base, nullptr, rn.block_table, page_stride}, rn.out,
+                              workspace, 256, s, scale, act);
+        FAF_CHECK(rn.block_table && (!rn.sel || (rn.nsel && err)), fn, ": null pointer in run ", i);
+        const size_t need = rn.sel ? attention_gathered_wmma_workspace_bytes(s, sel_ld) : attention_wmma_workspace_bytes(s);
+        FAF_CHECK(rn.T <= kMaxAttnBatchRows && need <= workspace_bytes, fn, ": a run of ", rn.T, " rows, workspace ",
+                  workspace_bytes, " bytes, need ", need);
+    }
     const auto *kb = static_cast<const uint16_t *>(k_base), *vb = static_cast<const uint16_t *>(v_base);
     for (const bool gather : {false, true}) {
         AttnKv8BatchArg arg{};
@@ -2416,9 +2436,6 @@ void attention_bf16_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, con
             const AttentionKv8BatchRun &rn = runs[i];
             if ((rn.sel != nullptr) != gather) continue;
             const AttentionShape s{rn.T, rn.pos0, Hq, Hk, D, q_ts, q_hs};
-            wmma_attention_checks(fn, rn.q, rn.gate, KvArg{k_base, v_base, nullptr, rn.block_table, page_stride}, rn.out,
-                                  workspace, 256, s, scale, act);
-            FAF_CHECK(rn.block_table && (!gather || (rn.nsel && err)), fn, ": null pointer in run ", i);
             const int64_t keys = gather ? gathered_max_keys(s, sel_ld) : s.pos0 + s.T;
             const int64_t kps = keys_per_split(s, keys), splits = (keys + kps - 1) / kps;
             if (splits == 1) {
@@ -2432,8 +2449,6 @@ void attention_bf16_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, con
                 continue;
             }
             const int64_t need = rn.T * Hq * splits * (kD + 2);
-            FAF_CHECK(rn.T <= kMaxAttnBatchRows && (size_t)need * 4 <= workspace_bytes, fn, ": a run of ", rn.T,
-                      " rows, workspace ", workspace_bytes, " bytes, need ", need * 4);
             if (rows + rn.T > kMaxAttnBatchRows || (size_t)(ws_off + need) * 4 > workspace_bytes) launch();
             arg.r[n] = {rn.q, rn.gate, nullptr, nullptr, nullptr, rn.block_table, rn.out, rn.sel, rn.nsel, rn.pos0, 0,
                         (int32_t)kps, (int32_t)splits, (int32_t)ws_off, (int32_t)wgs};

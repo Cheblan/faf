@@ -74,7 +74,8 @@ void qk_norm_rope_batch(const NormRopeBatchRun *runs, int n_runs, const NormRope
                         hipStream_t stream);
 // The same into a paged BF16 K/V cache: every run's k_out / v_out are the layer's K / V bases, and its rows go to the
 // pages of host_tables[run] (the slot's page table on the host). The same launch and kernel; a run that crosses a page
-// border counts as two, so a batch over kMaxAttnBatch takes another launch.
+// border counts as two, so a batch over kMaxAttnBatch takes another launch. At most kMaxAttnBatchRows rows in all; every
+// run is checked before the first launch.
 void qk_norm_rope_batch_paged(const NormRopeBatchRun *runs, const int32_t *const *host_tables, int n_runs,
                               int64_t page_stride, const NormRopeBatchShape &s, Act act, hipStream_t stream);
 
@@ -173,7 +174,8 @@ bool try_attention_kv8_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, 
 // v_new and kv_ts are unused. Each form takes one launch for its runs' splits - exactly the runs' own workgroups, none
 // empty, whatever their lengths - and one to combine them, more only when the workspace is full. Runs of one split keep
 // their own call: one launch that writes the output itself, without the combine's arithmetic (x * 1 + 0, not the identity
-// for a -0.0), and from 32 rows with several tokens in a workgroup.
+// for a -0.0), and from 32 rows with several tokens in a workgroup. At most kMaxAttnBatchRows rows a run; every run is
+// checked before the first launch.
 void attention_bf16_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, const void *k_base, const void *v_base,
                                int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
                                int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes, uint32_t *err,
