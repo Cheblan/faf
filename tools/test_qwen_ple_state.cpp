@@ -105,7 +105,7 @@ void write_random_model(const std::string &path, const std::string &arch, const 
     const std::string lm = "model.language_model.", fingerprint = "random";
     const int64_t n4 = D.H * D.d, slots = D.experts + 1;
     std::map<std::string, std::string> meta = {{"arch", arch}, {"globals", "yes"}, {"layers", "all"},
-        {"shared_expert", "stacked"}, {"source_fingerprint", fingerprint}, {"top_k", std::to_string(D.top_k)},
+        {"layout", "random"}, {"shared_expert", "stacked"}, {"source_fingerprint", fingerprint}, {"top_k", std::to_string(D.top_k)},
         {"qsa_budget", std::to_string(D.qsa_budget)}, {"ple_taps", std::to_string(D.ple_taps)},
         {"ple_dil", std::to_string(D.ple_dil)}, {"trained_positions", std::to_string(D.trained_positions)},
         {"rope_theta", "10000000"}, {"rms_norm_eps", "0.000001"}};
