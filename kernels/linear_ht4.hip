@@ -616,10 +616,12 @@ expand_ht4_f16_kernel(const uint32_t *__restrict__ q_u32, uint16_t *__restrict__
                       int64_t n0, int64_t N_strip, int64_t K) {
     const int64_t np_s = N_strip >> 4;
     const int64_t kt = K >> 4;
-    // Each block writes eight adjacent 16 x 16 FP16 tiles in the same K slice (4 KiB).
+    const int64_t total_tiles = np_s * kt;
+    const int64_t wave_global = (int64_t)blockIdx.x * 8 + (int64_t)(threadIdx.x >> 5);
+    if (wave_global >= total_tiles) return;
     const int lane = (int)(threadIdx.x & 31);
-    const int64_t k_t = blockIdx.y;
-    const int64_t p_local = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int64_t k_t = wave_global % kt;
+    const int64_t p_local = wave_global / kt;
     const int64_t p = (n0 >> 4) + p_local;
 
     const uint32_t cur = q_u32[(p * kt + k_t) * 32 + lane];
@@ -636,9 +638,11 @@ expand_ht4_f16_kernel(const uint32_t *__restrict__ q_u32, uint16_t *__restrict__
 __global__ void __launch_bounds__(256)
 ht4_pack_f16_kernel(const uint16_t *__restrict__ x, uint16_t *__restrict__ xp,
                     int64_t M, int64_t R_pad, int64_t K) {
-    // One wave writes 16 consecutive packed rows for a single 16-column K tile.
-    const int64_t m = (int64_t)blockIdx.y * 16 + ((threadIdx.x >> 1) & 15);
-    const int64_t c8 = (int64_t)blockIdx.x * 16 + (threadIdx.x >> 5) * 2 + (threadIdx.x & 1);
+    const int64_t k8 = K >> 3;
+    const int64_t total = R_pad * k8;
+    const int64_t idx = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t m = idx / k8, c8 = idx % k8;
     const int64_t kb = c8 >> 1, half = c8 & 1;
     const uint4 v = (m < M) ? *reinterpret_cast<const uint4 *>(x + m * K + c8 * 8) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4 *>(xp + (kb * R_pad + m) * 16 + half * 8) = v;
@@ -843,14 +847,8 @@ bool try_launch_ht4_strip_expand_4x4(const uint16_t *x_rot_f16, const Ht4DeviceV
         sc->ensure_prefill_ws(0, kHt4StripElems);
     } else {
         sc->ensure_prefill_ws(R_pad * w.K, kHt4StripElems);
-        // K is a multiple of 128. Keep the full destination stride when splitting a large grid.y.
-        constexpr int64_t rows_per_grid = 65535LL * 16;
-        for (int64_t row = 0; row < R_pad; row += rows_per_grid) {
-            const int64_t rows = std::min(rows_per_grid, R_pad - row);
-            const dim3 pack_grid((unsigned)(w.K / 128), (unsigned)(rows / 16));
-            ht4_pack_f16_kernel<<<pack_grid, 256, 0, stream>>>(
-                x_rot_f16 + row * w.K, sc->x_packed_f16 + row * 16, M - row, R_pad, w.K);
-        }
+        ht4_pack_f16_kernel<<<(unsigned)((R_pad * (w.K >> 3) + 255) / 256), 256, 0, stream>>>(
+            x_rot_f16, sc->x_packed_f16, M, R_pad, w.K);
         xp_use = sc->x_packed_f16;
     }
     const auto *q_u32 = reinterpret_cast<const uint32_t *>(w.q);
@@ -859,8 +857,8 @@ bool try_launch_ht4_strip_expand_4x4(const uint16_t *x_rot_f16, const Ht4DeviceV
 
     for (int64_t n0 = 0; n0 < w.N; n0 += strip_n) {
         const int64_t ns = (n0 + strip_n <= w.N) ? strip_n : (w.N - n0);
-        const dim3 expand_grid((unsigned)(ns / 128), (unsigned)(w.K / 16));
-        expand_ht4_f16_kernel<<<expand_grid, 256, 0, stream>>>(
+        const int64_t tiles = (ns >> 4) * (w.K >> 4);
+        expand_ht4_f16_kernel<<<(unsigned)((tiles + 7) / 8), 256, 0, stream>>>(
             q_u32, sc->w_exp_f16, n0, ns, w.K);
         const dim3 grid((unsigned)(ns / 128), (unsigned)m_blks);
         if (full_m) {

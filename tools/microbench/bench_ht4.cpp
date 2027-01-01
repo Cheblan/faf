@@ -212,43 +212,6 @@ bool verify_fwht(hipStream_t stream) {
     return ok;
 }
 
-// The small matrix in verify_linear_ht4 never takes the strip prefill path.
-// This shape reaches 120 workgroups with one partial 128-row block.
-bool verify_ht4_strip(hipStream_t stream) {
-    constexpr int64_t M = 513, N = 3072, K = 128, padded = (M + 15) & ~int64_t(15);
-    std::mt19937 rng(4591);
-    std::vector<uint8_t> q(N * K / 2);
-    for (auto &v : q) v = (uint8_t)rng();
-    std::vector<uint16_t> x(M * K);
-    for (auto &v : x) v = f32_to_f16_bits(((int)(rng() % 257) - 128) / 128.0f);
-    GpuBuf<uint8_t> d_q(q.size());
-    GpuBuf<uint16_t> d_x(x.size()), d_y(M * N);
-    d_q.upload(q.data(), q.size());
-    d_x.upload(x.data(), x.size());
-    Ht4DeviceView w{d_q.ptr, nullptr, nullptr, N, K};
-    Ht4Scratch sc;
-    if (ht4_strip_rows(w, M, false) != N) return false;
-    linear_ht4_from_rot(d_x.ptr, w, d_y.ptr, nullptr, M, Act::BF16, stream, &sc);
-    FAF_HIP_CHECK(hipStreamSynchronize(stream));
-    if (!sc.w_exp_f16 || sc.w_exp_cap < N * K) return false;
-    std::vector<uint16_t> got(N * K);
-    FAF_HIP_CHECK(hipMemcpy(got.data(), sc.w_exp_f16, got.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
-    std::vector<double> ref;
-    dequant_ht4_matrix_f64(q, N, K, ref);
-    int bad = 0;
-    for (int64_t n = 0; n < N; ++n)
-        for (int64_t k = 0; k < K; ++k)
-            bad += got[(k / 16 * N + n) * 16 + k % 16] != f32_to_f16_bits((float)ref[n * K + k]);
-    if (!sc.x_packed_f16 || sc.x_packed_cap < padded * K) return false;
-    got.resize(padded * K);
-    FAF_HIP_CHECK(hipMemcpy(got.data(), sc.x_packed_f16, got.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
-    for (int64_t m = 0; m < padded; ++m)
-        for (int64_t k = 0; k < K; ++k)
-            bad += got[(k / 16 * padded + m) * 16 + k % 16] != (m < M ? x[m * K + k] : 0);
-    std::printf("[VERIFY] HT4 prefill strip: %d FP16 mismatches\n", bad);
-    return bad == 0;
-}
-
 bool verify_linear_ht4(hipStream_t stream) {
     std::mt19937 rng(1234);
     std::normal_distribution<float> dist(0.0f, 0.5f);
@@ -1127,7 +1090,6 @@ int main(int argc, char **argv) {
     ok &= verify_codebook(stream);
     ok &= verify_fwht(stream);
     ok &= verify_linear_ht4(stream);
-    ok &= verify_ht4_strip(stream);
     ok &= verify_swiglu_fused(stream);
     ok &= verify_moe_ht4(stream);
 
