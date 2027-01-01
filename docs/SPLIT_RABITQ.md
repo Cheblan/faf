@@ -193,7 +193,7 @@ flowchart TD
     P2 --> SSeed["stage0_seed_mr_kernel: 64 shards x 2 seeds = 128 candidates/token"]
     SSeed --> SExact["seed_exact_thr_kernel: exact Q8 (KS split-K) -> atomicMax thr_key"]
     SExact --> S0["stage0_prefix_mr_kernel (MR=1/2/4/8): 1-bit v_and_b32 + v_bcnt_u32_b32 + int8 sub_q8"]
-    S0 -->|"P == K skips Stage 1; median 159-926 survivors"| S2["stage2_mag_kernel (Wave32): re-check ub0 vs final thr -> 2-bit mag_bits"]
+    S0 -->|"P == K skips Stage 1; median 159-926 survivors"| S2["stage2_mag_rm_kernel (Wave32): re-check ub0 vs final thr -> 2-bit codes from prefix_mag_rm"]
     S2 -->|"median 2-9 survivors (cap 4096)"| S3["stage3_q8_exact_kernel: exact 0-ULP Q8 (KS parity w/ linear_q8)"]
     S3 --> Gather["rabitq_top20_and_pick_kernel: exact LogitCand / MtpPick + u_miss = nextafter(thr, -inf)"]
     Gather --> Check{"Overflow / NaN / !shortlist_covers(u_miss)?"}
