@@ -14,6 +14,7 @@ namespace faf {
 struct MtpHardwareProfile {
     float draft_step_ms = 1.64f;            // solo draft latency (m = 1)
     float draft_batch_step_ms = 1.64f;      // batched draft latency (m = n_slots)
+    float draft_wide_extra_ms = 0.0f;       // more for a step over all rows (mtp-vocab-filter auto)
     float verify_base_ms = 25.10f;
     float verify_step_ms = 2.50f;
     std::vector<float> verify_latencies = {

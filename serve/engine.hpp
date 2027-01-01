@@ -255,7 +255,11 @@ public:
         int64_t step = 0;
         float inv_T = 1.0f;
         int64_t n_valid = 0;
+        bool wide = false;  // set_wide_draft
     };
+    // mtp-vocab-filter auto: this conversation's draft steps score every row of the draft head from here on, not only
+    // the filter's. Only for a backend whose head holds them (Engine::Options::draft_outside).
+    virtual void set_wide_draft(bool wide) { (void)wide; }
     virtual std::vector<Top2> forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) {
         std::vector<Top2> out;
         out.reserve(runs.size());
@@ -858,6 +862,9 @@ public:
         float mtp_beta = -0.04f;
         float mtp_bias = 0.0f;
         MtpHardwareProfile mtp_hw_profile;
+        // mtp-vocab-filter auto: 1 for each id outside the draft vocabulary (vocab_filter::DraftScope). Empty: the
+        // drafts' vocabulary is fixed.
+        std::vector<uint8_t> draft_outside;
         // Non-empty: every finished request's token ids and MTP steps are written there (serve/capture.hpp). The
         // directory must exist.
         std::string capture_dir;
@@ -1063,7 +1070,8 @@ private:
         SuffixIndex suffix;           // seq's suffix drafting index (the slot's thread only)
         SuffixIndex suffix_lookup;    // stripped-line-number tool_response index (slot's thread only)
         SuffixAcceptance suffix_acc;  // its drafts' acceptance (the slot's thread only)
-        HeadRate suffix_head_rate[SuffixAcceptance::kRegimes]{};  // persistent per-regime head rate (slot's thread only)
+        // Persistent head rate per draft scope (narrow, wide) and regime (slot's thread only).
+        HeadRate suffix_head_rate[2][SuffixAcceptance::kRegimes]{};
         int64_t reply_start = -1;     // index in seq where the previous turn's generated reply began (worker thread only)
     };
     void worker(Slot &sl);
@@ -1170,9 +1178,11 @@ private:
     static constexpr double kFastPrefillSPerTok = 0.3e-3;
     double prefill_s_per_tok_ = kFastPrefillSPerTok;
     mutable std::mutex mtp_mu_;
-    OnlineMtpLut mtp_lut_;
-    OnlineMtpLut mtp_lut_leviathan_{OnlineMtpLut::PriorMode::Leviathan};
-    OnlineDraftTempTuner draft_temp_tuner_;
+    // [0] narrow drafts, [1] wide ones (vocab_filter::DraftScope): what one head learns says nothing about the other.
+    OnlineMtpLut mtp_lut_[2];
+    OnlineMtpLut mtp_lut_leviathan_[2]{OnlineMtpLut(OnlineMtpLut::PriorMode::Leviathan),
+                                       OnlineMtpLut(OnlineMtpLut::PriorMode::Leviathan)};
+    OnlineDraftTempTuner draft_temp_tuner_[2];
     std::condition_variable cv_;
     std::deque<Job> queue_;
     bool stop_ = false;

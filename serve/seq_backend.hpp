@@ -118,6 +118,7 @@ public:
     void set_prefill_yield_batches(int64_t n);
     void set_ablit_enabled(int seq, bool enabled);
     bool ablit_enabled(int seq) const;
+    void set_wide_draft(int seq, bool wide);  // seq's draft runs from here on (LmBackend::set_wide_draft)
     // The hold: a slot between two prefill chunks is on the host, not in the queue. Prefills with more rows than it
     // leave it the GPU for kPrefillHoldSeconds after its chunk. A plain call of its own in between (the engine's
     // snapshot saves, a prompt's short tail) does not use that up: what was left when the slot queued it is given back
@@ -207,6 +208,7 @@ private:
     bool failed_ = false;             // a failure since: every seq resets before its next call
     std::vector<uint64_t> epoch_;     // per seq: the failure count at its last reset
     std::vector<bool> seq_ablit_;     // per seq: desired runtime uncensor flag
+    std::vector<bool> seq_wide_;      // per seq: its draft runs are wide
     uint64_t failures_ = 0;
     Stats stats_;
     double last_batch_seconds_ = 0;  // the last batched verify's forward time
@@ -293,6 +295,7 @@ public:
     bool has_ablit() const override { return be().has_ablit(); }
     bool ablit_enabled() const override { return arb_.ablit_enabled(seq_); }
     void set_ablit_enabled(bool enabled) override { arb_.set_ablit_enabled(seq_, enabled); }
+    void set_wide_draft(bool wide) override { arb_.set_wide_draft(seq_, wide); }
     int64_t max_positions() const override { return be().max_positions(); }
     LogitRows forward_image_prefill(const std::vector<int32_t> &ids, const PrefillImage &image,
                                     const std::vector<int64_t> &pos3, int64_t n_logits, bool cands, int64_t n_valid,

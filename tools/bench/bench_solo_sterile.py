@@ -96,7 +96,7 @@ def run_solo_sterile(base_url: str, n_trials: int = 5, output_json: str = None) 
         })
         print()
 
-    # Grand Mean (EN: P1-P3, P5-P6; excl. P4 under default mtp-vocab-filter=en)
+    # Grand Mean (EN: P1-P3, P5-P6; excl. P4, comparable since mtp-vocab-filter=en was the default)
     en_rows = [r for r in table_rows if r["pid"] != "P4"]
     en_mean_tps = [r["tps_mean"] for r in en_rows]
     en_mean_ttft = [r["ttft_mean"] for r in en_rows]

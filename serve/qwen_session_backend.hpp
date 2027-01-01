@@ -55,7 +55,7 @@ public:
     float mtp_draft_step_ms() const override {
         if (!session_->has_mtp()) return 1.64f;
         if (model_.has_draft_head_2s()) {
-            return 0.250f + 0.160f * (float(model_.draft_head_2s().V) / 248320.0f);
+            return 0.250f + 0.160f * (float(model_.draft_head_2s().V_narrow) / 248320.0f);
         }
         const auto &draft = model_.draft_head();
         if (draft.bits == 4 && draft.N() > 0) {
@@ -126,7 +126,7 @@ public:
         std::vector<typename Session::MtpDraftRun> sruns;
         sruns.reserve(runs.size());
         for (const auto &r : runs) {
-            sruns.push_back({r.seq, r.token_id, r.step, r.inv_T});
+            sruns.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid, r.wide});
         }
         const std::vector<typename Session::MtpTop2> pres = session_->forward_mtp_top2_batch(sruns);
         std::vector<Top2> out;
@@ -157,7 +157,7 @@ public:
         std::vector<typename Session::MtpDraftRun> sruns;
         sruns.reserve(runs.size());
         for (const auto &r : runs) {
-            sruns.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid});
+            sruns.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid, r.wide});
         }
         const std::vector<typename Session::MtpCands> pres = session_->forward_mtp_cands_batch(sruns);
         std::vector<MtpDraftCands> out;

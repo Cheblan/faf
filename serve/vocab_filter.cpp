@@ -279,6 +279,7 @@ FilterSpec parse_filter(const std::string &spec_raw) {
     if (lower.empty() || lower == "all") {
         return FilterSpec{true, 0, "all"};
     }
+    if (lower == "auto") return FilterSpec{false, Lang::Core | Lang::En, "auto", true};
 
     FAF_CHECK(trimmed.find(',') == std::string::npos,
                 "vocab_filter::parse_filter: use '+' instead of ',' in --mtp-vocab-filter '", spec_raw,
@@ -293,6 +294,7 @@ FilterSpec parse_filter(const std::string &spec_raw) {
     while (std::getline(ss, item, '+')) {
         const std::string t = trim(item);
         FAF_CHECK(!t.empty(), "vocab_filter::parse_filter: empty tag in '", spec_raw, "'");
+        FAF_CHECK(t != "auto", "vocab_filter::parse_filter: 'auto' cannot be combined with other tags in '", spec_raw, "'");
         if (t == "all") {
             saw_all = true;
         } else if (t == "core") {
@@ -315,7 +317,7 @@ FilterSpec parse_filter(const std::string &spec_raw) {
             langs |= Lang::Other;
         } else {
             FAF_FAIL("vocab_filter::parse_filter: unknown filter tag '", t,
-                       "'; expected 'all' or '+'-separated tags from {en, eu, ru (cyrillic), zh (cn), ja (jp), "
+                       "'; expected 'auto', 'all' or '+'-separated tags from {en, eu, ru (cyrillic), zh (cn), ja (jp), "
                        "ko (kr), ar (fa), other}");
         }
     }
@@ -324,7 +326,7 @@ FilterSpec parse_filter(const std::string &spec_raw) {
 
     if (!(langs & Lang::Core) || !(langs & Lang::En)) {
         FAF_FAIL("vocab_filter::parse_filter: --mtp-vocab-filter '", spec_raw,
-                   "' must include 'en' (mandatory core + English/code base); use 'all', 'en', or 'en+<lang>'");
+                   "' must include 'en' (mandatory core + English/code base); use 'auto', 'all', 'en', or 'en+<lang>'");
     }
 
     return FilterSpec{false, langs, canonical_spec_for(langs)};
@@ -442,6 +444,33 @@ std::vector<int32_t> filter_vocabulary(const Tokenizer &tok, const FilterSpec &s
     }
 
     return compact_to_vocab;
+}
+
+std::vector<uint8_t> outside_mask(const std::vector<int32_t> &ids, int64_t max_vocab) {
+    std::vector<uint8_t> outside(static_cast<size_t>(max_vocab), 1);
+    for (int32_t id : ids) outside.at(static_cast<size_t>(id)) = 0;
+    return outside;
+}
+
+std::vector<int32_t> rows_then_rest(const std::vector<int32_t> &ids, int64_t max_vocab) {
+    const std::vector<uint8_t> outside = outside_mask(ids, max_vocab);
+    std::vector<int32_t> rows = ids;
+    rows.reserve(outside.size());
+    for (size_t id = 0; id < outside.size(); ++id) {
+        if (outside[id]) rows.push_back(static_cast<int32_t>(id));
+    }
+    return rows;
+}
+
+bool DraftScope::update(const std::vector<uint8_t> &outside, const std::vector<int32_t> &seq, int32_t id) {
+    // Image keys and other ids that are no token count as inside.
+    const auto out = [&](int32_t t) { return t >= 0 && static_cast<size_t>(t) < outside.size() && outside[(size_t)t]; };
+    int n = out(id);
+    const size_t from = seq.size() - std::min<size_t>(seq.size(), kWindow - 1);
+    for (size_t i = from; i < seq.size(); ++i) n += out(seq[i]);
+    const bool before = wide_;
+    wide_ = n >= (wide_ ? kNarrow + 1 : kWiden);
+    return wide_ != before;
 }
 
 std::string cache_key(const FilterSpec &spec, const std::vector<int32_t> &ids) {

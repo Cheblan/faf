@@ -150,6 +150,7 @@ public:
         Q4Device P_q4;
         DeviceBuffer<int32_t> row_map;
         int64_t R = 0, V = 0;
+        int64_t V_narrow = 0;  // the first rows, those a step scores unless its run is wide; V: all of them
         int32_t M_cand = 0, cap = 0;
         runtime::Head2SGuard guard{};
         size_t bytes = 0;
@@ -165,8 +166,9 @@ public:
     const MtpHead &mtp() const { return mtp_; }
 
     void make_draft_head(const std::vector<int32_t> &selected_rows);
+    // narrow: how many of selected_rows a step scores unless its MtpDraftRun is wide (0: all).
     void make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R, const std::vector<int32_t> &selected_rows,
-                            int32_t M_cand, int32_t cap, int threads);
+                            int32_t M_cand, int32_t cap, int threads, int64_t narrow = 0);
     void make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg = {}, int threads = 16);
 
     const QWeightView &draft_head() const { return draft_head_.bits ? draft_head_ : lm_head_; }
@@ -354,6 +356,7 @@ public:
         int64_t step;
         float inv_T;
         int64_t n_valid;
+        bool wide = false;  // score every row of the two-stage draft head, not only its first V_narrow
     };
 
     // Runs occupy contiguous rows in request order. Resolve each sequence before reusing it

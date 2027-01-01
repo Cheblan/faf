@@ -59,6 +59,7 @@ const VOCAB_ALIASES = { cyrillic: 'ru', cn: 'zh', jp: 'ja', kr: 'ko', fa: 'ar' }
 function parseVocabFilter(raw) {
   const s = (raw ?? '').trim().toLowerCase();
   if (!s || s === 'all') return ['all'];
+  if (s === 'auto') return ['auto'];
   const picked = new Set(['en']);
   for (const part of s.split('+')) {
     const t = VOCAB_ALIASES[part.trim()] ?? part.trim();
@@ -69,8 +70,10 @@ function parseVocabFilter(raw) {
 }
 
 function nextVocabFilter(prev, nextArr) {
-  if (!prev.includes('all') && nextArr.includes('all')) return 'all';
-  const picked = new Set(nextArr.filter((t) => t !== 'all' && VOCAB_ORDER.has(t)));
+  for (const single of ['auto', 'all']) {
+    if (!prev.includes(single) && nextArr.includes(single)) return single;
+  }
+  const picked = new Set(nextArr.filter((t) => VOCAB_ORDER.has(t)));
   if (picked.size === 0) return 'en';
   picked.add('en');
   return [...picked].sort((a, b) => VOCAB_ORDER.get(a) - VOCAB_ORDER.get(b)).join('+');
@@ -715,6 +718,7 @@ function Option({
   if (option.name === 'mtp-vocab-filter') {
     const selected = parseVocabFilter(value ?? def);
     const allSelected = selected.includes('all');
+    const single = allSelected || selected.includes('auto');
     return (
       <Box sx={wrapSx}>
         {header}
@@ -753,6 +757,11 @@ function Option({
             input: { sx: { minHeight: 40 } },
           }}
         >
+          <MenuItem value="auto" dense>
+            <Checkbox size="small" checked={selected.includes('auto')} sx={{ p: 0.5, mr: 1 }} />
+            <Typography variant="body2" sx={{ fontFamily: mono, fontWeight: 600, mr: 1 }}>auto</Typography>
+            <Typography variant="caption" color="md.onSurfaceVariant">Follows the conversation</Typography>
+          </MenuItem>
           <MenuItem value="all" dense>
             <Checkbox size="small" checked={allSelected} sx={{ p: 0.5, mr: 1 }} />
             <Typography variant="body2" sx={{ fontFamily: mono, fontWeight: 600, mr: 1 }}>all</Typography>
@@ -763,8 +772,8 @@ function Option({
             <MenuItem key={b.id} value={b.id} dense>
               <Checkbox
                 size="small"
-                checked={!allSelected && selected.includes(b.id)}
-                disabled={!allSelected && b.id === 'en'}
+                checked={!single && selected.includes(b.id)}
+                disabled={!single && b.id === 'en'}
                 sx={{ p: 0.5, mr: 1 }}
               />
               <Typography variant="body2" sx={{ fontFamily: mono, fontWeight: 600, minWidth: 52 }}>{b.id}</Typography>

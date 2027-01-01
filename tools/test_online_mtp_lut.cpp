@@ -3,9 +3,11 @@
 #include "serve/seq_backend.hpp"
 #include "tools/test_support.hpp"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <random>
 #include <thread>
 #include <vector>
@@ -142,6 +144,12 @@ public:
     }
     std::vector<Top2> forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) override {
         if (sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+        last_runs = runs;
+        if (echo_token) {
+            std::vector<Top2> out;
+            for (const auto &r : runs) out.push_back({r.token_id, 5.0f, 1.0f, false, 0.9f});
+            return out;
+        }
         return std::vector<Top2>(runs.size(), Top2{1, 5.0f, 1.0f, false, 0.9f});
     }
     std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) override {
@@ -161,6 +169,8 @@ public:
 
     int sleep_ms = 0;
     int verify_sleep_ms = 0;
+    bool echo_token = false;  // a draft is its run's token
+    std::vector<MtpDraftRun> last_runs;
 
 private:
     int n_ = 1;
@@ -265,6 +275,32 @@ void test_gpu_arbiter_zero_wait_and_buckets() {
         FAF_CHECK(t_hot.p_top1 > 0.21f && t_hot.p_top1 < 0.25f, "T=1.0 flat tail p_top1 ~0.23, got ", t_hot.p_top1);
         FAF_CHECK(t_cool.p_top1 > 0.35f && t_cool.p_top1 < 0.39f, "T=0.6 flat tail p_top1 ~0.37, got ", t_cool.p_top1);
     }
+}
+
+// A batch of narrow and wide drafts: the narrow runs come first (two launches at most), each slot gets its own draft.
+void test_mixed_draft_scopes() {
+    MockLmBackend be(4);
+    be.echo_token = true;
+    GpuArbiter arb(be);
+    std::vector<std::unique_ptr<faf::SeqBackend>> sb;
+    for (int s = 0; s < 4; ++s) sb.push_back(std::make_unique<faf::SeqBackend>(arb, s)), arb.set_decoding(s, true);
+    sb[0]->set_wide_draft(true), sb[2]->set_wide_draft(true);
+    bool full = false;
+    for (int round = 0; round < 50 && !full; ++round) {
+        std::vector<std::thread> threads;
+        std::array<int32_t, 4> got{};
+        for (int s = 0; s < 4; ++s)
+            threads.emplace_back([&, s] { got[(size_t)s] = sb[(size_t)s]->forward_mtp_top2(100 + s, 0).best; });
+        for (auto &t : threads) t.join();
+        for (int s = 0; s < 4; ++s) FAF_CHECK(got[(size_t)s] == 100 + s, "slot ", s, " got draft ", got[(size_t)s]);
+        full = be.last_runs.size() == 4;
+        for (size_t i = 0; i < be.last_runs.size(); ++i) {
+            const auto &r = be.last_runs[i];
+            FAF_CHECK(r.wide == (r.seq % 2 == 0), "seq ", r.seq, " has the wrong width");
+            FAF_CHECK(i == 0 || be.last_runs[i - 1].wide <= r.wide, "a narrow run after a wide one");
+        }
+    }
+    FAF_CHECK(full, "the four drafts never met in one batch");
 }
 
 void test_leviathan_prior_mode() {
@@ -421,6 +457,7 @@ int main() {
     test_bernoulli_convergence();
     test_regimes_and_bins();
     test_gpu_arbiter_zero_wait_and_buckets();
+    test_mixed_draft_scopes();
     test_leviathan_prior_mode();
     test_calib_fingerprint_grouped_threshold();
     test_online_draft_temp_tuner();

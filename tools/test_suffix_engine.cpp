@@ -4,7 +4,8 @@
 // and suffix rounds must replace forwards. A second target writes a scripted unified diff of a file in the prompt:
 // every line starts with a mark of its own, so the chains there are source lines under a line prefix. A third writes a
 // scripted tool call after an earlier one, with a head that is always right: short repeats must not take its rounds.
-// A fourth rewrites a file with a head that is wrong only inside the edits: the copied runs must stay drafted.
+// A fourth rewrites a file with a head that is wrong only inside the edits: the copied runs must stay drafted. A fifth
+// writes a text that leaves the draft vocabulary and comes back (mtp-vocab-filter auto).
 //
 // Usage: test_suffix_engine <tokenizer.json>   (any Qwen tokenizer.json: <think>, </think>, <tool_call>, <|im_end|>)
 
@@ -81,12 +82,18 @@ public:
         if (step == 0) chain_ = ctx_;
         chain_.push_back(token_id);
         int32_t t = next(chain_);
-        if (exact_head_ ? head_misses_.count(chain_.size()) != 0
+        if (!wide_ && narrow_below > 0 && t >= narrow_below) t = kPool0;  // the narrow head cannot say it
+        else if (exact_head_ ? head_misses_.count(chain_.size()) != 0
                         : mix((uint64_t)chain_.size() * 31 + (uint64_t)t) % 4 == 0)
             t = kPool0 + (int32_t)((uint32_t)(t + 7) % kPoolN);
         std::vector<float> row((size_t)vocab_, 0.0f);
         put(row.data(), t);
         return row;
+    }
+    std::vector<Top2> forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) override {
+        wide_ = runs.at(0).wide;
+        ++(wide_ ? wide_steps : narrow_steps);
+        return LmBackend::forward_mtp_top2_batch(runs);
     }
     void save_snapshot(int slot) override { snaps_[slot] = ctx_; }
     int64_t snapshot_pos(int slot) const override {
@@ -100,7 +107,8 @@ public:
     std::string state_fingerprint() const override { return "fake"; }
     std::string describe() const override { return "fake copy model"; }
 
-    int64_t forwards = 0;
+    int64_t forwards = 0, narrow_steps = 0, wide_steps = 0;
+    int32_t narrow_below = 0;  // ids from here on only the wide head can draft (0: no such)
 
 private:
     static void put(float *row, int32_t best) {
@@ -117,6 +125,7 @@ private:
     std::vector<int32_t> script_;
     bool exact_head_;
     std::set<size_t> head_misses_;
+    bool wide_ = false;
     std::vector<int32_t> ctx_, chain_;
     std::map<int, std::vector<int32_t>> snaps_;
 };
@@ -137,20 +146,25 @@ struct Run {
     std::vector<int32_t> tokens;
     std::string text;
     GenerationResult res;
-    int64_t forwards = 0;
+    int64_t forwards = 0, narrow_steps = 0, wide_steps = 0;
 };
 
 Run generate(const Tokenizer &tok, bool suffix, const std::vector<int32_t> &prompt, int64_t max_tokens,
              const std::vector<int32_t> &script = {}, bool exact_head = false,
-             const std::set<size_t> &head_misses = {}) {
+             const std::set<size_t> &head_misses = {}, int32_t narrow_below = 0, bool follow = false) {
     FakeBackend be(tok.size(), script, exact_head, head_misses);
+    be.narrow_below = narrow_below;
     Engine::Options o;
     o.mtp_draft = 7;
     o.suffix_draft = suffix;
     o.suffix_draft_max = 10;
     o.think_nudge = false;
+    if (follow) {
+        o.draft_outside.assign((size_t)tok.size(), 0);
+        std::fill(o.draft_outside.begin() + narrow_below, o.draft_outside.end(), 1);
+    }
     // The auto gate prices rounds by wall clock, and these forwards take none: the back-off needs the cost table.
-    if (!head_misses.empty()) o.mtp_lut_mode = Engine::Options::MtpLutMode::Static;
+    if (!head_misses.empty() || narrow_below > 0) o.mtp_lut_mode = Engine::Options::MtpLutMode::Static;
     Run out;
     {
         Engine engine(be, tok, o);
@@ -168,7 +182,7 @@ Run generate(const Tokenizer &tok, bool suffix, const std::vector<int32_t> &prom
     }
     FAF_CHECK(out.res.error.empty(), "generate: ", out.res.error);
     out.tokens = out.res.tokens;
-    out.forwards = be.forwards;
+    out.forwards = be.forwards, out.narrow_steps = be.narrow_steps, out.wide_steps = be.wide_steps;
     return out;
 }
 
@@ -314,6 +328,33 @@ int main(int argc, char **argv) {
     // 120 forwards for the new tokens and about 20 for each copied run at full length, plus the wait for a probe.
     FAF_CHECK(w_on.res.decode_forwards < 120 + 3 * 80, "rewrite: the back-off stopped drafting copied runs (",
                 w_on.res.decode_forwards, " forwards for ", w_answer, " tokens)");
+
+    // Tokens inside the draft vocabulary, then ones outside it, then inside again, nothing repeated. With a fixed
+    // vocabulary the middle part gets no useful draft; with auto it does, and the parts around it are drafted alike.
+    std::vector<int32_t> f_script = tok.encode("<|im_start|>user\nTranslate:<|im_end|>\n<|im_start|>assistant\n");
+    const std::vector<int32_t> f_prompt = f_script;
+    const int32_t f_first = 20000;  // the draft vocabulary: ids below it
+    for (int i = 0; i < 900; ++i) f_script.push_back((i / 300 == 1 ? f_first : 5000) + i);
+    const Run f_fixed = generate(tok, true, f_prompt, 900, f_script, true, {}, f_first);
+    const Run f_auto = generate(tok, true, f_prompt, 900, f_script, true, {}, f_first, true);
+    const size_t f_common = std::min(f_fixed.tokens.size(), f_auto.tokens.size());
+    FAF_CHECK(f_common + 1 >= f_script.size() && f_fixed.text == f_auto.text &&
+                    std::equal(f_auto.tokens.begin(), f_auto.tokens.begin() + (std::ptrdiff_t)f_common, f_script.begin()) &&
+                    std::equal(f_fixed.tokens.begin(), f_fixed.tokens.begin() + (std::ptrdiff_t)f_common, f_script.begin()),
+                "auto: the draft vocabulary changed the greedy output");
+    std::printf("auto: output identical; decode forwards %lld -> %lld, draft steps %lld narrow, %lld wide\n",
+                (long long)f_fixed.res.decode_forwards, (long long)f_auto.res.decode_forwards,
+                (long long)f_auto.narrow_steps, (long long)f_auto.wide_steps);
+    FAF_CHECK(f_fixed.wide_steps == 0 && f_auto.wide_steps > 0 && f_auto.narrow_steps > 0, "auto: draft step widths");
+    FAF_CHECK(f_auto.res.decode_forwards + 150 < f_fixed.res.decode_forwards, "auto: wide drafts save forwards");
+    // Text inside the vocabulary: the same drafts, step for step.
+    const std::vector<int32_t> f_plain(f_script.begin(), f_script.begin() + (std::ptrdiff_t)(f_prompt.size() + 300));
+    const Run p_fixed = generate(tok, true, f_prompt, 300, f_plain, true, {}, f_first);
+    const Run p_auto = generate(tok, true, f_prompt, 300, f_plain, true, {}, f_first, true);
+    FAF_CHECK(p_auto.wide_steps == 0 && p_auto.narrow_steps == p_fixed.narrow_steps &&
+                    p_auto.res.decode_forwards == p_fixed.res.decode_forwards &&
+                    p_auto.res.mtp_drafted_tokens == p_fixed.res.mtp_drafted_tokens,
+                "auto: text inside the vocabulary must be drafted as before");
     std::printf("test_suffix_engine: all tests passed\n");
     return 0;
 }

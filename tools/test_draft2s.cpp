@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 using faf::DeviceBuffer;
@@ -338,6 +339,93 @@ void test_draft2s_gpu(hipStream_t stream) {
     std::cout << "  PASS (T=1/4, row_map remap, p_top1, top-20, NaN)\n";
 }
 
+// mtp-vocab-filter auto: a head of all rows, the filter's first. A step over those must give the bytes of a head built
+// from them alone, also as a stretch of a mixed batch; over all rows it must find the rows after them. p_top1 is
+// compared with a tolerance: the shortlist is filled in atomic order, and its FP32 sum follows that order.
+void test_draft2s_narrow_prefix(hipStream_t stream) {
+    std::cout << "[test_draft2s_narrow_prefix] a narrow step against a head of the narrow rows alone...\n";
+    constexpr int64_t N = 4096, K = 2560, G = 64, R = 512, V = 2051, T = 4;  // V: past the shortlist, inside a 16-row panel
+    std::mt19937_64 rng(7);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<int32_t> ids((size_t)N);
+    for (int64_t i = 0; i < N; ++i) ids[(size_t)i] = (int32_t)i;
+    std::shuffle(ids.begin(), ids.end(), rng);
+    std::sort(ids.begin(), ids.begin() + V), std::sort(ids.begin() + V, ids.end());
+    std::vector<float> W((size_t)(N * K), 0.0f), P((size_t)(N * R));
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < R; ++k) W[(size_t)(n * K + k)] = 0.25f * gauss(rng);
+    for (int64_t i = 0; i < N; ++i)
+        std::memcpy(&P[(size_t)(i * R)], &W[(size_t)(ids[(size_t)i] * K)], (size_t)R * sizeof(float));
+    std::vector<uint16_t> E((size_t)(R * K), 0), x((size_t)(T * K));
+    for (int64_t r = 0; r < R; ++r) E[(size_t)(r * K + r)] = faf::f32_to_bf16_bits(1.0f);
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = faf::f32_to_bf16_bits(i % 97 == 0 ? 0.0f : i % 101 == 0 ? -0.0f : gauss(rng));
+
+    Q8Device d_w = Q8Device::upload(faf::quantize_q8(W.data(), N, K, G), "prefix_w");
+    Q4Device d_all = Q4Device::upload(faf::quantize_q4(P.data(), N, R, G), "prefix_all");
+    Q4Device d_own = Q4Device::upload(faf::quantize_q4(P.data(), V, R, G), "prefix_own");
+    auto d_E = DeviceBuffer<uint16_t>::from_host(E, "prefix_E");
+    auto d_x = DeviceBuffer<uint16_t>::from_host(x, "prefix_x");
+    auto d_map = DeviceBuffer<int32_t>::from_host(ids, "prefix_map");
+    auto d_inv_T = DeviceBuffer<float>::from_host({1.0f, 1.0f / 0.6f, 1.0f, 1.25f}, "prefix_inv_T");
+    DeviceBuffer<uint32_t> d_err(16, "prefix_err");
+    FAF_HIP_CHECK(hipMemset(d_err.get(), 0, 16 * 4), "zero err");
+    const size_t ws_bytes = kernels::draft2s_workspace_bytes(T, N, R, 1024);
+    DeviceBuffer<uint8_t> d_ws(ws_bytes, "prefix_ws");
+
+    struct Launch { int64_t t0, t1, v; };
+    struct Out {
+        std::vector<std::vector<uint8_t>> rows;  // all but p_top1
+        std::vector<float> p_top1;
+    };
+    // The outputs of T rows, one launch per entry.
+    const auto run = [&](const Q4Device &p, const std::vector<Launch> &launches) {
+        DeviceBuffer<kernels::LogitCand> cands((size_t)(T * kernels::kLogitCands), "prefix_cands");
+        DeviceBuffer<uint32_t> nan((size_t)T, "prefix_nan");
+        DeviceBuffer<kernels::MtpPick> picks((size_t)T, "prefix_picks");
+        FAF_HIP_CHECK(hipMemset(cands.get(), 0, cands.size() * sizeof(kernels::LogitCand)), "zero cands");
+        FAF_HIP_CHECK(hipMemset(nan.get(), 0, nan.size() * sizeof(uint32_t)), "zero nan");
+        FAF_HIP_CHECK(hipMemset(picks.get(), 0, picks.size() * sizeof(kernels::MtpPick)), "zero picks");
+        FAF_HIP_CHECK(hipMemset(d_ws.get(), 0xA5, ws_bytes), "dirty workspace");
+        for (const Launch &l : launches) {
+            faf::Q4DeviceView view = p.view();
+            view.N = l.v;
+            const kernels::Draft2SParams params{d_E.get(), view, d_w.view(), d_map.get(), R, l.v, 512, 1024};
+            kernels::draft2s_forward(d_x.get() + l.t0 * K, params, l.t1 - l.t0, l.v, d_inv_T.get() + l.t0, d_err.get(),
+                                     d_err.get() + 3, d_err.get() + 6,
+                                     reinterpret_cast<const kernels::EmbeddingError *>(d_err.get() + 9),
+                                     cands.get() + l.t0 * kernels::kLogitCands, nan.get() + l.t0, picks.get() + l.t0,
+                                     d_ws.get(), ws_bytes, stream);
+        }
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync prefix");
+        Out out{std::vector<std::vector<uint8_t>>((size_t)T), {}};
+        const auto c = cands.to_host();
+        const auto n = nan.to_host();
+        auto p_host = picks.to_host();
+        for (size_t t = 0; t < (size_t)T; ++t) {
+            out.p_top1.push_back(std::exchange(p_host[t].p_top1, 0.0f));
+            const auto put = [&](const void *s, size_t bytes) {
+                out.rows[t].insert(out.rows[t].end(), (const uint8_t *)s, (const uint8_t *)s + bytes);
+            };
+            put(&c[t * kernels::kLogitCands], kernels::kLogitCands * sizeof(kernels::LogitCand));
+            put(&n[t], sizeof(n[t])), put(&p_host[t], sizeof(p_host[t]));
+        }
+        return out;
+    };
+    const auto same = [](const Out &a, const Out &b, size_t t) {
+        return a.rows[t] == b.rows[t] && std::abs(a.p_top1[t] - b.p_top1[t]) <= 1e-5f * std::abs(b.p_top1[t]);
+    };
+    const auto own = run(d_own, {{0, T, V}});
+    const auto narrow = run(d_all, {{0, T, V}}), wide = run(d_all, {{0, T, N}});
+    const auto mixed = run(d_all, {{0, 3, V}, {3, T, N}});
+    for (size_t t = 0; t < (size_t)T; ++t) {
+        FAF_CHECK(same(narrow, own, t), "row ", t, ": a narrow step differs from the narrow rows' own head");
+        FAF_CHECK(wide.rows[t] != own.rows[t], "row ", t, ": the wide step found nothing new");
+        FAF_CHECK(same(mixed, t < 3 ? own : wide, t), "mixed batch, row ", t);
+    }
+    std::cout << "  PASS\n";
+}
+
 }  // namespace
 
 int main() {
@@ -345,6 +433,7 @@ int main() {
     FAF_HIP_CHECK(hipStreamCreate(&stream), "stream create");
     test_act_pca();
     test_draft2s_gpu(stream);
+    test_draft2s_narrow_prefix(stream);
     FAF_HIP_CHECK(hipStreamDestroy(stream), "stream destroy");
     std::cout << "ALL DRAFT2S TESTS PASSED.\n";
     return 0;

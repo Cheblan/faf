@@ -367,19 +367,22 @@ void Mistral5Model::make_draft_head(const std::vector<int32_t> &selected_rows) {
 
 void Mistral5Model::make_draft_head_2s(const std::vector<uint16_t> &e_bf16, int64_t R,
                                       const std::vector<int32_t> &selected_rows, int32_t M_cand, int32_t cap,
-                                      int threads) {
+                                      int threads, int64_t narrow) {
     const char *fn = "Mistral5Model::make_draft_head_2s";
     FAF_CHECK(has_mtp_, fn, ": model has no MTP head");
     FAF_CHECK(!has_draft_head_2s(), fn, ": draft_head_2s already built");
     FAF_CHECK(lm_head_.bits == 8, fn, ": Q8 LM head required, got bits=", lm_head_.bits);
     draft_head_2s_.R = R;
     draft_head_2s_.V = selected_rows.empty() ? lm_head_.q8.N : static_cast<int64_t>(selected_rows.size());
+    FAF_CHECK(narrow >= 0 && narrow <= static_cast<int64_t>(selected_rows.size()), fn, ": ", narrow,
+                " narrow rows of ", selected_rows.size());
+    draft_head_2s_.V_narrow = narrow > 0 ? narrow : draft_head_2s_.V;
     draft_head_2s_.M_cand = M_cand;
     draft_head_2s_.cap = cap;
     runtime::build_head_2s_impl(fn, lm_head_.q8, dims_.vocab, e_bf16, R, selected_rows, M_cand, cap, threads,
                                 "lm_head.draft_2s", draft_head_2s_.E_bf16, draft_head_2s_.P_q4,
                                 draft_head_2s_.row_map, draft_head_2s_.bytes, &draft_head_2s_.guard);
-    compact_to_vocab_ = selected_rows;
+    compact_to_vocab_.assign(selected_rows.begin(), narrow > 0 ? selected_rows.begin() + narrow : selected_rows.end());
 }
 
 void Mistral5Model::make_lm_head_rabitq(const kernels::RabitqHeadConfig &cfg, int threads) {
@@ -3216,7 +3219,8 @@ void Mistral5Session::pick_mtp_batch(std::span<const MtpDraftRun> runs, std::spa
     const int64_t vocab = two_stage ? h.V : dw.N();
     const bool compact = two_stage ? h.row_map.size() > 0 : !model_.compact_to_vocab().empty();
     auto valid = [&](int64_t i) {
-        return compact || runs[i].n_valid <= 0 || cands.empty() ? vocab : std::min(vocab, runs[i].n_valid);
+        const int64_t v = two_stage && !runs[i].wide ? h.V_narrow : vocab;
+        return compact || runs[i].n_valid <= 0 || cands.empty() ? v : std::min(v, runs[i].n_valid);
     };
     std::array<float, kMaxVerifyRows> temps;
     for (int64_t i = 0; i < n; ++i) {
@@ -3227,16 +3231,17 @@ void Mistral5Session::pick_mtp_batch(std::span<const MtpDraftRun> runs, std::spa
     auto *cd = cands.empty() ? nullptr : reinterpret_cast<LogitCand *>(cand_dev_.get());
     auto *nan = cd ? reinterpret_cast<uint32_t *>(cd + n * kLogitCands) : nullptr;
     if (two_stage) {
-        ensure_draft2s_ws(kMaxVerifyRows, h.V, h.R, h.cap);
+        ensure_draft2s_ws(kMaxVerifyRows, h.V_narrow, h.R, h.cap);
+        ensure_draft2s_ws(std::max<int64_t>(n, n_seqs_), h.V, h.R, h.cap);  // wide: a row per slot at most, it fits
         FAF_HIP_CHECK(hipMemcpyAsync(inv_T_dev_.get(), temps.data(), n * sizeof(float), hipMemcpyHostToDevice,
                                        stream_), "MTP temperatures");
-        Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), model_.lm_head().q8,
-                             h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
-        // The shortlist kernel takes one vocabulary bound per launch.
+        // The shortlist kernel takes one width and one vocabulary bound per launch.
         for (int64_t i = 0; i < n;) {
             int64_t end = i + 1;
-            while (end < n && valid(end) == valid(i)) ++end;
-            draft2s_forward(x_buf_.get() + i * dm.d * elem_bytes_, params, end - i, valid(i), inv_T_dev_.get() + i,
+            while (end < n && runs[end].wide == runs[i].wide && valid(end) == valid(i)) ++end;
+            draft2s_forward(x_buf_.get() + i * dm.d * elem_bytes_,
+                            runtime::draft2s_params(h, model_.lm_head().q8, runs[i].wide), end - i, valid(i),
+                            inv_T_dev_.get() + i,
                             zero_err_.get(), zero_err_.get(), zero_err_.get(), emb_err_.get(),
                             cd ? cd + i * kLogitCands : nullptr, nan ? nan + i : nullptr, mtp_pick_dev_.get() + i,
                             draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
