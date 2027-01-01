@@ -1167,30 +1167,22 @@ void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out,
     check_aligned(out, es, fn, "out");
     const float scale = (float)(1.0 / std::sqrt((double)hd));
     const int64_t ts = heads * 128;
-    const dim3 grid((unsigned)n, (unsigned)heads);
-    if (act == Act::F32)
+    if (act == Act::BF16 && n >= 32 && ((uintptr_t)q % 16 == 0) && ((uintptr_t)k % 16 == 0) &&
+        ((uintptr_t)v % 16 == 0)) {
+        const dim3 grid((unsigned)((n + kPxRows - 1) / kPxRows), (unsigned)heads);
+        pixtral_attn_hd128_wmma_kernel<<<grid, dim3(kPxThreads), 0, stream>>>(
+            (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, heads, scale);
+    } else if (act == Act::F32) {
+        const dim3 grid((unsigned)n, (unsigned)heads);
         pixtral_attn_hd128_kernel<float><<<grid, dim3(32), 0, stream>>>((const float *)q, (const float *)k,
                                                                         (const float *)v, (float *)out, n, n, heads,
                                                                         ts, ts, ts, ts, scale, -1);
-    else if (n > kDitAttnMinWmma && ((uintptr_t)q % 16 == 0) && ((uintptr_t)k % 16 == 0) &&
-             ((uintptr_t)v % 16 == 0))
-        // Tiled matrix-core path (same kernel the split variant uses above the threshold): one block
-        // per 128 query rows x head, 32-key tiles, online softmax. The scalar hd128 kernel is one
-        // warp per (row, head) scanning every key with strided global loads - measured 0.23 TFLOPS
-        // at n=2304 vs 10.5 TFLOPS here (45x); the Wan DiT self-attention is 77% of the forward.
-        dit_attn_split_wmma_kernel<128><<<dim3((unsigned)((n + kDitRows - 1) / kDitRows), (unsigned)heads), kDitThreads,
-                                     0, stream>>>(
-            (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, n, ts, ts, ts, ts,
-            scale, -1);
-    else if (act == Act::BF16 && n >= 32 && ((uintptr_t)q % 16 == 0) && ((uintptr_t)k % 16 == 0) &&
-             ((uintptr_t)v % 16 == 0)) {
-        const dim3 wgrid((unsigned)((n + kPxRows - 1) / kPxRows), (unsigned)heads);
-        pixtral_attn_hd128_wmma_kernel<<<wgrid, dim3(kPxThreads), 0, stream>>>(
-            (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, heads, scale);
-    } else
+    } else {
+        const dim3 grid((unsigned)n, (unsigned)heads);
         pixtral_attn_hd128_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
             (const uint16_t *)q, (const uint16_t *)k, (const uint16_t *)v, (uint16_t *)out, n, n, heads, ts, ts,
             ts, ts, scale, -1);
+    }
     FAF_HIP_CHECK_LAUNCH(fn, " n=", n);
 }
 

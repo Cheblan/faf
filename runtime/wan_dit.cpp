@@ -261,8 +261,10 @@ void WanDiT::forward(const WanDiTStep &step, hipStream_t stream) const {
                                 inv_freq_.get(), dims_.a0, dims_.a1, ts, ts, act_, stream);
         kernels::dit_rope_apply(k.get(), k.get(), tokens, dims_.heads, dims_.head_dim, pos3_dev.get(), inv_freq_.get(),
                                 dims_.a0, dims_.a1, ts, ts, act_, stream);
-        kernels::pixtral_vision_attn(q.get(), k.get(), v.get(), attn.get(), tokens, dims_.heads, dims_.head_dim, act_,
-                                     stream);
+        // Self-attention through the split entry with force_attn=1: the video-role WMMA kernel (parity-verified
+        // at these n), not the shared pixtral_vision_attn entry whose WMMA path upstream tuned for pixtral vision.
+        kernels::pixtral_vision_attn_split(q.get(), k.get(), v.get(), attn.get(), tokens, tokens, dims_.heads,
+                                           dims_.head_dim, ts, ts, ts, ts, false, act_, stream, 1);
         kernels::vision_linear_bias(attn.get(), L.o1, weight((bp + "attn1.to_out.0.bias").c_str()), proj.get(), tokens,
                                     H, H, act_, stream);
         kernels::wan_gated_add(x.get(), proj.get(), gate_msa, x.get(), tokens, H, act_, stream);
