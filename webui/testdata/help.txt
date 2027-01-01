@@ -82,7 +82,7 @@ usage: faf-server [--config PATH]... [--print-config] [--help] [--name VALUE]...
   --prompt-cache-delta-max-tokens N [0, 16777216]  (default 65536)
       a turn is saved as a delta on the whole entry it extends while it adds at most this many tokens (and a quarter of the base); 0 = every entry whole
   --kv-cache TEXT  (default bf16)
-      attention K/V cache: bf16 (default, lossless) or q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes)
+      attention K/V cache: bf16 (default, lossless), q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes) or rot6 (6 bits after a rotation, the MTP layer too: ~38%)
   --mtp on|off  (default on)
       MTP drafting
   --mtp-draft N [1, 15]  (default 7)

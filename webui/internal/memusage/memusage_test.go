@@ -19,6 +19,18 @@ func TestKVPageBytesMatchesMistral5(t *testing.T) {
 	}
 }
 
+// The pool's page sizes with rot6, MTP layer included (tools/test_rot6.cpp checks the engine against the same numbers).
+func TestKVPageBytesRot6(t *testing.T) {
+	for arch, want := range map[string]uint64{"mistral5": 1483776, "qwen4exp": 2795520, "qwen4moe": 2365440} {
+		if got := KVPageBytes(arch, " Rot6 ", true); got != want {
+			t.Errorf("%s rot6 page = %d, want %d", arch, got, want)
+		}
+	}
+	if got := KVPageBytes("qwen4moe", "rot6", false); got != 2365440-2*99328-16384 {
+		t.Errorf("qwen4moe rot6 page without MTP = %d", got)
+	}
+}
+
 func TestBuildModelAndRenderBar(t *testing.T) {
 	rep := ComputeReply(HostMemory{TotalBytes: 128 * GiB, AvailableBytes: 40 * GiB}, true, &EngineMemory{
 		WeightsBytes:   50 * GiB,

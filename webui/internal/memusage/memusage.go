@@ -377,16 +377,22 @@ func kv8Bytes(cap, w int64) uint64 {
 	return uint64(cap*w)*2 + uint64((cap/32)*w)*4 + uint64(cap*(w/32))*4
 }
 
+// rot6Bytes is kernels/rot6.hpp's rot6_bytes: a head of 256 values takes 192 + 192 bytes of codes and 4 of scales.
+func rot6Bytes(rows, w int64) uint64 { return uint64(rows * (w / 256) * (192 + 192 + 4)) }
+
 func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 	sp, ok := ArchSpecs[arch]
 	if !ok {
 		return 0
 	}
-	q8 := strings.EqualFold(strings.TrimSpace(kvPrec), "q8")
+	kvPrec = strings.ToLower(strings.TrimSpace(kvPrec))
 	const e uint64 = 2
 	var cur uint64
-	if q8 {
+	if kvPrec == "q8" || kvPrec == "rot6" {
 		sz := kv8Bytes(KVPageSize, sp.W)
+		if kvPrec == "rot6" {
+			sz = rot6Bytes(KVPageSize, sp.W)
+		}
 		for i := 0; i < sp.NAttn; i++ {
 			cur = align256(cur) + sz
 		}
@@ -402,9 +408,13 @@ func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 		cur = align256(cur) + bkSz
 	}
 	if useMtp {
-		mtpKvSz := uint64(KVPageSize*sp.W) * e
-		cur = align256(cur) + mtpKvSz
-		cur = align256(cur) + mtpKvSz
+		if kvPrec == "rot6" {
+			cur = align256(cur) + rot6Bytes(KVPageSize, sp.W)
+		} else {
+			mtpKvSz := uint64(KVPageSize*sp.W) * e
+			cur = align256(cur) + mtpKvSz
+			cur = align256(cur) + mtpKvSz
+		}
 		cur = align256(cur) + bkSz
 	}
 	return align256(cur)

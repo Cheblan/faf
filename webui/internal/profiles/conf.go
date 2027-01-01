@@ -38,7 +38,7 @@ var (
 	OptionChoices = map[string][]string{
 		"prompt-cache":        {"on", "ram", "off"},
 		"low-memory":          {"adapt", "fail"},
-		"kv-cache":            {"bf16", "q8"},
+		"kv-cache":            {"bf16", "q8", "rot6"},
 		"mtp-gate-rule":       {"cost", "margin"},
 		"sampled-gate":        {"cost", "margin"},
 		"mtp-lut-mode":        {"auto", "static"},

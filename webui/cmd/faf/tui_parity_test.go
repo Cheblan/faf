@@ -305,8 +305,8 @@ func TestSettingsCloneIndependence(t *testing.T) {
 }
 
 func TestValidateSettingValueAliasesAndStrictInt(t *testing.T) {
-	kv := profiles.Option{Name: "kv-cache", Kind: "text", Choices: []string{"bf16", "q8"}}
-	for _, v := range []string{"bf16", "q8"} {
+	kv := profiles.Option{Name: "kv-cache", Kind: "text", Choices: []string{"bf16", "q8", "rot6"}}
+	for _, v := range []string{"bf16", "q8", "rot6"} {
 		if msg := validateSettingValue(kv, v, nil); msg != "" {
 			t.Fatalf("kv-cache=%q unexpectedly rejected: %s", v, msg)
 		}

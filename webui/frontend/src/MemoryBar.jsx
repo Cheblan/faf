@@ -57,7 +57,7 @@ function effectivePoolTokens(slots, slotCap, totalCap) {
 
 const align256 = (v) => Math.ceil(v / 256) * 256;
 
-// Exact KvPagePool::bytes_per_page() math from runtime/kv_page_pool.cpp + kernels/kv8.hip.
+// Exact KvPagePool::bytes_per_page() math from runtime/kv_page_pool.cpp + kernels/kv8.hip + kernels/rot6.hpp.
 const DEFAULT_NGRAM_CACHE_ROWS = 16777216;
 const ARCH_SPECS = {
   mistral5: { nAttn: 8, W: 256, qsaD: 128, qsaKeysPerPage: 256, fixedPerSlot: 50 * MIB, rabitqMtp: 262 * MIB, scratch: 2.4 * GIB, ngramRowBytes: 0 },
@@ -77,14 +77,19 @@ function kv8Bytes(cap, W) {
   return cap * W * 2 + (cap / 32) * W * 4 + cap * (W / 32) * 4;
 }
 
+// rot6_bytes: a head of 256 values takes 192 + 192 bytes of codes and 4 of scales.
+function rot6Bytes(rows, W) {
+  return rows * (W / 256) * (192 + 192 + 4);
+}
+
 function kvPageBytes(arch, kvPrec, useMtp = true) {
   const sp = ARCH_SPECS[arch];
   if (!sp) return 0;
-  const q8 = String(kvPrec || '').toLowerCase() === 'q8';
+  const prec = String(kvPrec || '').trim().toLowerCase();
   const e = 2; // BF16
   let cur = 0;
-  if (q8) {
-    const sz = kv8Bytes(KV_PAGE_SIZE, sp.W);
+  if (prec === 'q8' || prec === 'rot6') {
+    const sz = prec === 'rot6' ? rot6Bytes(KV_PAGE_SIZE, sp.W) : kv8Bytes(KV_PAGE_SIZE, sp.W);
     for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + sz;
   } else {
     const sz = KV_PAGE_SIZE * sp.W * e;
@@ -96,9 +101,13 @@ function kvPageBytes(arch, kvPrec, useMtp = true) {
   const bkSz = sp.qsaKeysPerPage * sp.qsaD * e;
   for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + bkSz;
   if (useMtp) {
-    const mtpKvSz = KV_PAGE_SIZE * sp.W * e;
-    cur = align256(cur) + mtpKvSz;
-    cur = align256(cur) + mtpKvSz;
+    if (prec === 'rot6') {
+      cur = align256(cur) + rot6Bytes(KV_PAGE_SIZE, sp.W);
+    } else {
+      const mtpKvSz = KV_PAGE_SIZE * sp.W * e;
+      cur = align256(cur) + mtpKvSz;
+      cur = align256(cur) + mtpKvSz;
+    }
     cur = align256(cur) + bkSz;
   }
   return align256(cur);

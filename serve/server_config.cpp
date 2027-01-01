@@ -2,6 +2,7 @@
 
 #include "common/args.hpp"
 #include "common/check.hpp"
+#include "common/kv_format.hpp"
 #include "serve/http_server.hpp"
 #include "serve/log.hpp"
 #include "serve/prompt_cache.hpp"
@@ -128,7 +129,8 @@ void ServerSettings::validate(size_t i, const std::string &value, const std::str
             // checks that ServerSettings::load({"--log-format", "xml"}) succeeds before parse_log_format() throws.
             if (o.name == "prompt-cache") check_enum({"on", "ram", "off"}, "on, ram or off");
             else if (o.name == "low-memory") check_enum({"adapt", "fail"}, "adapt or fail");
-            else if (o.name == "kv-cache") check_enum({"bf16", "q8"}, "bf16 or q8");
+            else if (o.name == "kv-cache")
+                FAF_CHECK(is_kv_format(value), what, " = '", value, "'; expected ", kKvFormatChoices);
             else if (o.name == "mtp-gate-rule" || o.name == "sampled-gate") check_enum({"cost", "margin"}, "cost or margin");
             else if (o.name == "mtp-lut-mode") check_enum({"auto", "static"}, "auto or static");
             else if (o.name == "mtp-speculative") check_enum({"auto", "on", "off"}, "auto, on or off");
@@ -451,7 +453,8 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "a turn is saved as a delta on the whole entry it extends while it adds at most this many tokens (and a "
          "quarter of the base); 0 = every entry whole"},
         {"kv-cache", K::Text, 0, 0, "bf16",
-         "attention K/V cache: bf16 (default, lossless) or q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes)"},
+         "attention K/V cache: bf16 (default, lossless), q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache "
+         "bytes) or rot6 (6 bits after a rotation, the MTP layer too: ~38%)"},
         {"mtp", K::OnOff, 0, 0, "on", "MTP drafting"},
         // MTP defaults: chained drafts at margin 1.5 with mtp-vocab-filter, 7 drafts (reasons in
         // deploy/faf-server.conf).
