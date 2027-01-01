@@ -13,7 +13,7 @@
 | Supply your own model files | [Download one pack](INSTALL.md#manual-downloads) · [Permissions and disk cache](DEPLOYMENT.md) |
 | Switch models and monitor requests | [Add a model](INSTALL.md#add-a-model-later) · [Web UI](../webui/README.md) · [Logs](CONFIGURATION.md#221-log-lines) · [Troubleshooting](INSTALL.md#troubleshooting) |
 | Connect an agent | [OpenAI-compatible clients](CLIENTS.md#responses) · [Claude Code](CLIENTS.md#claude-code) · [opencode](CLIENTS.md#opencode) · [Vision](CLIENTS.md#vision-input) |
-| Generate images or video | [Image packs and converter](WEIGHTS_IMAGE.md) · [video packs and converter](WEIGHTS_VIDEO.md) · [profiles](../deploy/) · [API examples](CLIENTS.md#image-generation) |
+| Generate images or video | [Image packs and converter](WEIGHTS_IMAGE.md) · [video packs and converter](WEIGHTS_VIDEO.md) · [profiles](../deploy/) · [API examples](CLIENTS.md#image-generation) · [role profiles](../deploy/) |
 
 ## Choose a model
 

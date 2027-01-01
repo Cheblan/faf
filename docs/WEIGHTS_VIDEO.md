@@ -67,7 +67,7 @@ Both accept `--plan` (log the conversion plan, write nothing). Verify output wit
 
 ## 5. `faf-video` configuration
 
-Start with `faf-video --config deploy/faf-video.conf`. Wan backend (default profile):
+Start with a per-model profile: `faf-video --config deploy/faf-video.wan2.2-ti2v-5b.conf` or `deploy/faf-video.ltx-2.5.conf` (`deploy/faf-video.conf` is the generic template).
 
 ```ini
 video-gen = on

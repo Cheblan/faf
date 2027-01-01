@@ -57,8 +57,8 @@ The server preprocesses two images concurrently by default (`vision-preprocess-l
 
 ## Image generation
 
-Txt2img runs on the separate `faf-image` role server (profile [`deploy/faf-image.conf`](../deploy/faf-image.conf),
-port 5310; packs and converters in [WEIGHTS_IMAGE.md](WEIGHTS_IMAGE.md)). It serves one stack,
+Txt2img runs on the separate `faf-image` role server (profiles [`deploy/faf-image.qwen-image-2.1.conf`](../deploy/faf-image.qwen-image-2.1.conf) /
+[`flux2-klein-9b.conf`](../deploy/faf-image.flux2-klein-9b.conf), port 5310; packs and converters in [WEIGHTS_IMAGE.md](WEIGHTS_IMAGE.md)). It serves one stack,
 auto-detected from `image-gen-dir`: FLUX.2-klein-9B when `flux2_dit.faf` is present, else Qwen-Image-2.1.
 
 ```bash
@@ -73,7 +73,8 @@ curl -fsS http://127.0.0.1:5310/v1/images/generations -H 'Content-Type: applicat
 ## Video generation
 
 Txt2vid and image-to-video run on the separate `faf-video` role server (profile
-[`deploy/faf-video.conf`](../deploy/faf-video.conf), port 5320; packs in [WEIGHTS_VIDEO.md](WEIGHTS_VIDEO.md)).
+[`deploy/faf-video.wan2.2-ti2v-5b.conf`](../deploy/faf-video.wan2.2-ti2v-5b.conf) /
+[`ltx-2.5.conf`](../deploy/faf-video.ltx-2.5.conf), port 5320; packs in [WEIGHTS_VIDEO.md](WEIGHTS_VIDEO.md)).
 Rendering is slow, so `POST /v1/videos` returns a job immediately and you poll:
 
 ```bash

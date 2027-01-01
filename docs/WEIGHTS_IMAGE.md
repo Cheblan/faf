@@ -3,7 +3,7 @@
 This document specifies the two txt2img weight packs served by the `faf-image` role server on AMD
 Strix Halo (`gfx1151`): which files each pack contains, how to convert a HuggingFace checkpoint,
 and how the server picks the stack. For the HTTP API see [CLIENTS.md](CLIENTS.md); for the role
-config see [`deploy/faf-image.conf`](../deploy/faf-image.conf).
+config see [`deploy/faf-image.qwen-image-2.1.conf`](../deploy/faf-image.qwen-image-2.1.conf) / [`deploy/faf-image.flux2-klein-9b.conf`](../deploy/faf-image.flux2-klein-9b.conf).
 
 Both packs are **BF16 pass-through** — no quantization in this pass. GPTQ/HT4 compression of the
 DiT is Phase 2.
@@ -78,7 +78,7 @@ without writing anything.
 engine, no LLM tokenizer, no video kernels linked in.
 
 ```bash
-faf-image --config deploy/faf-image.conf
+faf-image --config deploy/faf-image.qwen-image-2.1.conf   # or deploy/faf-image.flux2-klein-9b.conf
 ```
 
 The stack is auto-detected from `image-gen-dir`: **`flux2_dit.faf` present → FLUX.2-klein-9B,

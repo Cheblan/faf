@@ -319,8 +319,8 @@ Image and video generation run as separate role servers, each with its own profi
 ([WEIGHTS_IMAGE.md](WEIGHTS_IMAGE.md), [WEIGHTS_VIDEO.md](WEIGHTS_VIDEO.md)):
 
 ```bash
-build/prod/faf-image --config deploy/faf-image.conf --host 127.0.0.1
-build/prod/faf-video --config deploy/faf-video.conf --host 127.0.0.1
+build/prod/faf-image --config deploy/faf-image.qwen-image-2.1.conf --host 127.0.0.1
+build/prod/faf-video --config deploy/faf-video.ltx-2.5.conf --host 127.0.0.1
 ```
 
 To override individual settings, add a second `--config /path/to/my.conf`. Later files take precedence and CLI flags win. See the [configuration reference](CONFIGURATION.md).
