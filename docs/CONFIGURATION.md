@@ -105,7 +105,7 @@ With `log-format = json`, each line is one JSON object (`<N>` still precedes it 
 | `total-slots` | `Int` | `1` to `16` | `4` | Number of concurrent sessions sharing the KV pool. |
 | `slot-capacity`<br>*(deprecated alias: `capacity`)* | `Int` | `4096` to `1048576` | `262144` | Context capacity per slot in tokens (256K tokens per active slot). |
 | `total-capacity` | `Int` | `0` to `16777216` | `1048576` | Global physical capacity ceiling across all slots (4 slots x 262,144 = 1,048,576 tokens). `0` = unconstrained by a global ceiling. |
-| `kv-cache` | `Text` | `bf16`, `q8`, `rot6` | `bf16` | KV cache format: `bf16` (lossless), `q8` (~56% of BF16's KV memory with negligible perplexity difference) or `rot6` (~38%: 6-bit codes of rotated K and V, the MTP layer included; lower precision than `q8`). A model without a `rot6` attention path refuses it at startup. |
+| `kv-cache` | `Text` | `bf16`, `q8`, `rot6` | `bf16` | KV cache format: `bf16` (lossless), `q8` (~56% of BF16's KV memory with negligible perplexity difference) or `rot6` (~38%: 6-bit codes of rotated K and V, the MTP layer included; lower quality than `q8`: about 1.6× its KLD against `bf16` in a simulation on Qwen 4 weights, speed not measured yet). `rot6` also allocates one scratch buffer for long prefills: 1 KiB (Mistral 5) or 2 KiB (Qwen) per token of `slot-capacity`. |
 | `rope-yarn-factor` | `Number` | `1.0` to `8.0` | `1` | Context extension multiplier using YaRN: positions = 262,144 x factor. `1` uses trained RoPE without scaling. |
 
 ---
