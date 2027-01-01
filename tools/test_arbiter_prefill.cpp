@@ -1106,14 +1106,14 @@ void test_pause_lets_short_prompts_in() {
         t.s[2]->save_snapshot(0);
     });
     wait_for("the short prompt", [&] { return t.arb.prefill_waiting_count() == 3; });
-    t.quantum();
+    t.verify();  // short prompt enters via fast-lane after 1 verify batch
     within("a short prompt inside a pause", 5s, [&] { shorter.join(); });
     FAF_CHECK(t.piece == 0, "the paused prefill went on before the short prompt");
     t.finish();
     t.quantum();
     t.arb.set_decoding(7, false);
     longer.join();
-    const std::string want = "v v 0:2048/0 v v 2:512/0 v v 0:2048/1 v v 0:2048/2 v v 0:2048/3 v v 1:2048/0 ";
+    const std::string want = "v v 0:2048/0 v 2:512/0 v v 0:2048/1 v v 0:2048/2 v v 0:2048/3 v v 1:2048/0 ";
     FAF_CHECK(t.ran().rfind(want, 0) == 0, "ran ", t.ran(), ", expected ", want);
     std::printf("  [PASS] test_pause_lets_short_prompts_in\n");
 }
