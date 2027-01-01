@@ -19,6 +19,15 @@ constexpr bool kv_verify_reuse_tail(int64_t pos, int64_t verified_rows, int64_t 
     return verified_rows < group - pos % group;
 }
 
+// Whether a T-token forward over `rows` rot6 rows, whose queries read keys_per_query of them, expands them first
+// (kernels/rot6.hpp rot6_expand) instead of decoding in the attention. Both give the same bits, so this is about speed
+// only. Estimated, not measured, from instruction counts on gfx1151 at 232 G wave instructions/s and 200 GB/s: decoding
+// costs 0.7 (four tokens a group) to 2.5 ns (one) a query and key, expanding 15 ns a row (776 bytes read, 2048 written).
+constexpr int64_t kRot6StageMinTokens = 128;
+constexpr bool rot6_stage_pays(int64_t T, int64_t keys_per_query, int64_t rows) {
+    return T >= kRot6StageMinTokens && (double)T * (double)keys_per_query * 1.0 >= (double)rows * 15.0;
+}
+
 template <typename SeqState>
 void kv_ensure_rows(KvPagePool &pool, SeqState &sq, int64_t end, hipStream_t stream, const char *who) {
     if (end <= 0) return;

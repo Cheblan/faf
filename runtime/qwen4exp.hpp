@@ -509,7 +509,7 @@ struct Qwen4ExpSeqState {
 // Runtime directional ablation spec (uncensor): per-layer weights + unit direction vector r [D.d].
 class Qwen4ExpSession {
 public:
-    static constexpr bool kHasRot6 = false;  // the attention paths for KvFormat::Rot6 are still missing
+    static constexpr bool kHasRot6 = true;  // KvFormat::Rot6 works on every path, with BF16 activations
     // One serving slot = one Qwen4ExpSeqState; n_slots >= 1 (today's server: n_slots 1, the forward API is
     // unchanged; the multi-sequence build addresses slots by run). mtp: keep the MTP draft head's state (its KV
     // cache, filled for every position a forward runs) so forward_mtp can draft; needs a model with the head.
@@ -891,7 +891,7 @@ private:
     hipStream_t sh_stream_ = nullptr;
     hipEvent_t sh_start_ev_ = nullptr, sh_done_ev_ = nullptr;
     // KvFormat::Q8 (the states' k_cache / v_cache empty then): kv_new_ [max_tokens][2W] the forward's new
-    // K | V rows before kv8_commit; kv8_err_ the fp16-overflow flag; per attention layer the 8-bit storage
+    // K | V rows before kv8_commit; kv_err_ its fp16-overflow flags; per attention layer the 8-bit storage
     // (kernels/kv8.hpp, for kv8_cap_ rows: the capacity rounded up to whole groups) lives in the state.
     KvFormat kv_format_ = KvFormat::Act;
     int64_t kv8_cap_ = 0;
@@ -899,6 +899,10 @@ private:
     // and the tail (its rows past n % 32 exported as zeros). kv8_copy moves them between the host cursor and the
     // layer's storage / `tail` (to_host: export, else import) and records the unused tail bytes for zeroing.
     size_t kv8_state_bytes(int64_t n, int64_t from) const;
+    // KvFormat::Rot6 follows the BF16 paths - no tails, nothing to replay - except that every writer, the MTP layer's too,
+    // goes through kv_new_ and this commit of T of its rows, and the queries are rotated. kv_err_ has one more entry
+    // then, for the MTP layer.
+    void rot6_commit_rows(const uint8_t *rows, int64_t T, int64_t pos0, const kernels::Rot6View &kv, uint32_t *err);
     void kv8_copy(const Qwen4ExpSeqState &sq, uint8_t *&cur, size_t layer, int64_t n, int64_t from,
                   const DeviceBuffer<uint8_t> &tail, bool to_host, std::vector<std::pair<uint8_t *, size_t>> *unused,
                   hipStream_t stream, bool paged = true);  // paged = false: only the tail (the small half of a parked
@@ -915,9 +919,9 @@ private:
     // WMMA prefill attention over the 8-bit cache reads a staged copy (kernels/kv8.hpp Kv8View::staged_k): one
     // layer's K | V rows [0, kv8_cap_) (K in F16, V in BF16), re-filled per layer and call (kv8_dequant; kv8_stage_pays). Empty
     // unless the session has the 8-bit cache, WMMA prefill and BF16 activations, and forwards of kKv8StageMinTokens
-    // or more.
+    // or more. With rot6 rows in all of it, both BF16 (rot6_expand; runtime::rot6_stage_pays).
     DeviceBuffer<uint8_t> kv8_stage_;
-    DeviceBuffer<uint32_t> kv8_err_;
+    DeviceBuffer<uint32_t> kv_err_;
     // Workspaces [max_tokens, ...], activation dtype unless noted.
     DeviceBuffer<int32_t> ids_, route_ids_;
     DeviceBuffer<uint8_t> x_, u_, y_, sh_y_, sh_hh_, proj_, qkv_, gdn_halo_, core_, gnorm_, gu_, hh_, ple_e_, ple_kv_, ple_hist_buf_;
@@ -1027,7 +1031,7 @@ private:
     // over the embedding's rows in x_ at the image_token_id positions. Called from forward_impl right
     // after the embedding launch.
     void run_tower_and_scatter(const std::vector<int32_t> &ids, const ImageInput &image);
-    // Pinned: per-layer error words (err_slots() * 12 bytes each for router, experts, attention, 8-bit K/V),
+    // Pinned: per-layer error words (err_slots() * 12 bytes each for router, experts, attention, K/V),
     // embedding error at emb_off, logits from logits_off. read_back fills and checks them at the end of a forward.
     size_t err_slots() const;
     size_t readback_emb_off() const;

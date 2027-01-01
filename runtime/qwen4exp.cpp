@@ -664,7 +664,7 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
         sh_hh_ = DeviceBuffer<uint8_t>((size_t)(sh_rows * D.inter) * e, "shared expert h");
     }
     cap_blocks_ = capacity / kernels::kQsaBlock + 1;
-    const bool q8 = kv == KvFormat::Q8;
+    const bool q8 = kv == KvFormat::Q8, rot6 = kv == KvFormat::Rot6;
     kv8_cap_ = (capacity + kernels::kKv8Group - 1) / kernels::kKv8Group * kernels::kKv8Group;
     const int64_t W = D.hkv * D.hd;
     // Slot 0's state first: everything below and every single-sequence call is per-forward workspace, but st() and
@@ -771,10 +771,12 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
     FAF_HIP_CHECK(hipMemset(attn_err_.get(), 0, err_bytes), "zero attention error");
     if (q8 && prefill_math_ == PrefillMath::WmmaBf16 && m_.act() == Act::BF16 && max_tokens >= kKv8StageMinTokens)
         kv8_stage_ = DeviceBuffer<uint8_t>((size_t)(2 * kv8_cap_ * W) * 2, "staged K | V (8-bit prefill)");
-    if (q8) {
+    if (rot6 && max_tokens >= runtime::kRot6StageMinTokens)
+        kv8_stage_ = DeviceBuffer<uint8_t>((size_t)(2 * kv8_cap_ * W) * 2, "staged K | V (rot6 prefill)");
+    if (q8 || rot6) {
         kv_new_ = act_buf(2 * W, "new K | V rows");
-        kv8_err_ = DeviceBuffer<uint32_t>(err_words, "8-bit K/V error");
-        FAF_HIP_CHECK(hipMemset(kv8_err_.get(), 0, err_bytes), "zero 8-bit K/V error");
+        kv_err_ = DeviceBuffer<uint32_t>(err_words, "K/V encoding error");
+        FAF_HIP_CHECK(hipMemset(kv_err_.get(), 0, err_bytes), "zero K/V encoding error");
     }
     // The batched path's logits-row workspace (feat/multi-sequence): the compacted logits rows of a
     // multi-run forward, so the LM head's weights are read once for the batch. (A batched verify's q8 new
@@ -931,7 +933,9 @@ void Qwen4ExpSession::PleWorker::loop() {
     }
 }
 
-size_t Qwen4ExpSession::err_slots() const { return (size_t)m_.dims().layers; }
+size_t Qwen4ExpSession::err_slots() const {
+    return (size_t)m_.dims().layers + (kv_format_ == KvFormat::Rot6 && mtp_ ? 1 : 0);  // the last: the MTP layer's rot6 K/V
+}
 
 size_t Qwen4ExpSession::readback_emb_off() const {
     return ((4 * err_slots() * 12) + 15) & ~size_t(15);
@@ -1372,8 +1376,8 @@ void Qwen4ExpSession::reset() {
     FAF_HIP_CHECK(hipMemset(router_err_.get(), 0, err_bytes), "Qwen4ExpSession::reset: zero router error");
     FAF_HIP_CHECK(hipMemset(expert_err_.get(), 0, err_bytes), "Qwen4ExpSession::reset: zero expert error");
     FAF_HIP_CHECK(hipMemset(attn_err_.get(), 0, err_bytes), "Qwen4ExpSession::reset: zero attention error");
-    if (kv_format_ == KvFormat::Q8)
-        FAF_HIP_CHECK(hipMemset(kv8_err_.get(), 0, err_bytes), "Qwen4ExpSession::reset: zero 8-bit K/V error");
+    if (kv_format_ != KvFormat::Act)
+        FAF_HIP_CHECK(hipMemset(kv_err_.get(), 0, err_bytes), "Qwen4ExpSession::reset: zero K/V encoding error");
     // Every state (the slots) back to position 0; the error words / position upload machinery above are per-forward.
     try {
         for (size_t k = 0; k < seqs_.size(); ++k) reset_seq_state(*seqs_[k]);
@@ -1608,7 +1612,8 @@ size_t Qwen4ExpSession::state_bytes(int64_t n, int64_t from) const {
     const size_t e = es(m_.act());
     // Compute sizes from model geometry rather than st()'s vectors (keep_verify_full swaps seq 0's conv_state /
     // rec_state while another seq may call state_bytes concurrently).
-    const size_t kv = 2 * (size_t)((n - from) * D.hkv * D.hd) * e,
+    const size_t kv = kv_format_ == KvFormat::Rot6 ? KvPagePool::rot6_state_bytes(n, from, D.hkv * D.hd)
+                                                   : 2 * (size_t)((n - from) * D.hkv * D.hd) * e,
                  keys = (size_t)((n / kernels::kQsaBlock - from / kernels::kQsaBlock) * D.idx_d) * e,
                  tail_b = (size_t)(3 * D.idx_d) * e,
                  conv_b = (size_t)((kernels::kGdnConvWidth - 1) * D.conv_c) * e,
@@ -1618,7 +1623,7 @@ size_t Qwen4ExpSession::state_bytes(int64_t n, int64_t from) const {
     size_t b = sizeof(PleHistory) + sizeof(Qwen4ExpStateHeader);
     for (int64_t l = 0; l < D.layers; ++l) {
         if (D.is_attention[(size_t)l])
-            b += (kv_format_ == KvFormat::Q8 ? kv8_state_bytes(n, from) : kv) + keys + tail_b;
+            b += (kv_format_ == KvFormat::Q8 ? kv8_state_bytes(n, from) : kv) + keys + tail_b;  // kv: BF16 or rot6
         else
             b += conv_b + rec_b;
     }
@@ -1638,6 +1643,14 @@ void host_copy(uint8_t *&cur, const void *dev, size_t bytes, bool to_host, hipSt
     cur += bytes;
 }
 }  // namespace
+
+void Qwen4ExpSession::rot6_commit_rows(const uint8_t *rows, int64_t T, int64_t pos0, const kernels::Rot6View &kv,
+                                       uint32_t *err) {
+    const int64_t W = m_.dims().hkv * m_.dims().hd;
+    kernels::rot6_commit(rows, rows + (size_t)W * es(m_.act()), 2 * W, m_.dims().hd, T, pos0,
+                         const_cast<uint8_t *>(kv.store), kv.capacity, kv.H, m_.act(), err, stream_, kv.block_table,
+                         kv.page_stride);
+}
 
 size_t Qwen4ExpSession::kv8_state_bytes(int64_t n, int64_t from) const {
     FAF_CHECK(kv_format_ == KvFormat::Q8, "Qwen4ExpSession::kv8_state_bytes: the session's K/V is ",
@@ -1717,6 +1730,9 @@ void Qwen4ExpSession::export_state(int seq, const Qwen4ExpSnapshot &s, uint8_t *
                 const size_t row = (size_t)(D.hkv * D.hd) * e;
                 if (kv_format_ == KvFormat::Q8) {
                     kv8_copy(sq, cur, l, n, from, s.kv8_tail_[l], true, &tail_unused, sq.copy_stream);
+                } else if (kv_format_ == KvFormat::Rot6) {
+                    kv_pool_->copy_rot6(sq.block_table, kv_pool_->attn_kv_base(ai), cur, n, from, D.hkv * D.hd, true,
+                                        sq.copy_stream);
                 } else {
                     kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->attn_k_base(ai), cur, n, from, row, true,
                                             sq.copy_stream, "K cache");
@@ -1737,11 +1753,15 @@ void Qwen4ExpSession::export_state(int seq, const Qwen4ExpSnapshot &s, uint8_t *
         }
         host_copy(cur, s.ple_state_.get(), s.ple_state_.size(), true, sq.copy_stream, "PLE conv state");
         if (mtp_) {
-            const size_t row = (size_t)(D.hkv * D.hd) * e;
-            kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->mtp_k_base(), cur, n, from, row, true, sq.copy_stream,
-                                    "MTP K cache");
-            kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->mtp_v_base(), cur, n, from, row, true, sq.copy_stream,
-                                    "MTP V cache");
+            if (kv_format_ == KvFormat::Rot6) {
+                kv_pool_->copy_rot6(sq.block_table, kv_pool_->mtp_kv_base(), cur, n, from, D.hkv * D.hd, true, sq.copy_stream);
+            } else {
+                const size_t row = (size_t)(D.hkv * D.hd) * e;
+                kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->mtp_k_base(), cur, n, from, row, true, sq.copy_stream,
+                                        "MTP K cache");
+                kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->mtp_v_base(), cur, n, from, row, true, sq.copy_stream,
+                                        "MTP V cache");
+            }
             kv_pool_->copy_block_keys(sq.block_table, kv_pool_->mtp_bk_base(), cur, b0, b1, D.idx_d, e, true,
                                       sq.copy_stream);
             FAF_CHECK(s.mtp_tail_.size() >= tail_valid, "Qwen4ExpSession::export_state: MTP indexer tail of ",
@@ -1830,6 +1850,8 @@ void Qwen4ExpSession::import_state(int seq, const uint8_t *in, size_t bytes, int
             const size_t row = (size_t)(D.hkv * D.hd) * e;
             if (kv_format_ == KvFormat::Q8) {
                 kv8_copy(sq, cur, l, n, from, sq.kv8_tail[sq.tail_cur][l], false, nullptr, stream_);
+            } else if (kv_format_ == KvFormat::Rot6) {
+                kv_pool_->copy_rot6(sq.block_table, kv_pool_->attn_kv_base(ai), cur, n, from, D.hkv * D.hd, false, stream_);
             } else {
                 kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->attn_k_base(ai), cur, n, from, row, false, stream_,
                                         "K cache");
@@ -1846,11 +1868,15 @@ void Qwen4ExpSession::import_state(int seq, const uint8_t *in, size_t bytes, int
     }
     host_copy(cur, sq.ple_state.get(), sq.ple_state.size(), false, stream_, "PLE conv state");
     if (mtp_) {
-        const size_t row = (size_t)(D.hkv * D.hd) * e;
-        kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->mtp_k_base(), cur, n, from, row, false, stream_,
-                                "MTP K cache");
-        kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->mtp_v_base(), cur, n, from, row, false, stream_,
-                                "MTP V cache");
+        if (kv_format_ == KvFormat::Rot6) {
+            kv_pool_->copy_rot6(sq.block_table, kv_pool_->mtp_kv_base(), cur, n, from, D.hkv * D.hd, false, stream_);
+        } else {
+            const size_t row = (size_t)(D.hkv * D.hd) * e;
+            kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->mtp_k_base(), cur, n, from, row, false, stream_,
+                                    "MTP K cache");
+            kv_pool_->copy_plain_kv(sq.block_table, kv_pool_->mtp_v_base(), cur, n, from, row, false, stream_,
+                                    "MTP V cache");
+        }
         kv_pool_->copy_block_keys(sq.block_table, kv_pool_->mtp_bk_base(), cur, b0, b1, D.idx_d, e, false, stream_);
         host_copy(cur, sq.tail_mtp[sq.mtp_tail_cur].get(), sq.tail_mtp[sq.mtp_tail_cur].size(), false, stream_,
                   "MTP indexer tail");
@@ -1885,7 +1911,7 @@ std::vector<float> Qwen4ExpSession::read_back(size_t n_floats, const char *what,
     FAF_CHECK(cand_bytes + (size_t)n_cand_rows * 4 <= cand_dev_.size(), "Qwen4ExpSession::read_back: ", n_cand_rows,
                 " candidate rows, the device area holds ", cand_dev_.size(), " bytes");
     auto *host = static_cast<uint8_t *>(readback_.get());
-    auto *words = reinterpret_cast<uint32_t *>(host);  // 4 blocks of err_slots_n * 3 words: router, experts, attn, kv8
+    auto *words = reinterpret_cast<uint32_t *>(host);  // 4 blocks of err_slots_n * 3 words: router, experts, attn, K/V
     const size_t err_words = err_slots_n * 3;
     uint32_t *r_words = words, *e_words = words + err_words, *a_words = words + 2 * err_words,
              *k_words = words + 3 * err_words;
@@ -1897,19 +1923,19 @@ std::vector<float> Qwen4ExpSession::read_back(size_t n_floats, const char *what,
     d2h(r_words, router_err_.get(), err_bytes, "router error");
     d2h(e_words, expert_err_.get(), err_bytes, "expert error");
     d2h(a_words, attn_err_.get(), err_bytes, "attention error");
-    if (kv_format_ == KvFormat::Q8) d2h(k_words, kv8_err_.get(), err_bytes, "8-bit K/V error");
+    if (kv_format_ != KvFormat::Act) d2h(k_words, kv_err_.get(), err_bytes, "K/V encoding error");
     else std::memset(k_words, 0, err_bytes);
     d2h(emb, emb_err_.get(), sizeof(kernels::EmbeddingError), "embedding error");
     if (n_floats) d2h(host + logits_off, logits_.get(), n_floats * 4, "logits");
     if (n_cand_rows) d2h(host + logits_off, cand_dev_.get(), cand_bytes + (size_t)n_cand_rows * 4, "candidates");
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Qwen4ExpSession::read_back", what, ": end of the forward");
     const std::string tag = std::string("Qwen4ExpSession") + what;
-    // Check in causal pipeline order (embedding -> per-layer kv8 -> QSA attention -> experts -> router) so a downstream
+    // Check in causal pipeline order (embedding -> per-layer K/V -> QSA attention -> experts -> router) so a downstream
     // router NaN cannot mask the originating layer or kernel; log any extra active errors before throwing on the first.
     int first_layer = -1, first_kind = -1;
     for (size_t s = 0; s < err_slots_n; ++s) {
         const uint32_t *ptrs[4] = {k_words + s * 3, a_words + s * 3, e_words + s * 3, r_words + s * 3};
-        const char *kinds[4] = {"kv8", "QSA attention", "experts", "router"};
+        const char *kinds[4] = {kv_format_ == KvFormat::Rot6 ? "rot6" : "kv8", "QSA attention", "experts", "router"};
         for (int k = 0; k < 4; ++k) {
             if (ptrs[k][0] == 0) continue;
             if (first_layer < 0) {
@@ -1923,8 +1949,10 @@ std::vector<float> Qwen4ExpSession::read_back(size_t n_floats, const char *what,
     kernels::report_embedding_error(*emb, m_.dims().vocab);
     if (first_layer >= 0) {
         const size_t off = (size_t)first_layer * 3;
-        const std::string ltag = tag + " layer " + std::to_string(first_layer);
-        if (first_kind == 0) kernels::report_kv8_error(k_words + off, (ltag + " K/V cache").c_str());
+        const std::string ltag = tag + (first_layer < m_.dims().layers ? " layer " + std::to_string(first_layer) : " MTP layer");
+        if (first_kind == 0)
+            (kv_format_ == KvFormat::Rot6 ? kernels::report_rot6_error : kernels::report_kv8_error)(
+                k_words + off, (ltag + " K/V cache").c_str());
         if (first_kind == 1) kernels::report_attention_error(a_words + off, (ltag + " QSA attention").c_str());
         if (first_kind == 2) kernels::report_expert_error(e_words + off, (ltag + " experts").c_str());
         kernels::report_router_error(r_words + off, (ltag + " router").c_str());
@@ -2871,8 +2899,9 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
             // 8-bit K/V (the served format; the plain caches are empty then): the new rows go to a staging
             // area first - a run's into kv_new_, or (verify, any batch size) straight into its own saved
             // rows for keep_verify_prefix - and kv8_commit per run then quantizes the groups it completes
-            // and writes that state's new tail.
-            const bool q8 = kv_format_ == KvFormat::Q8;
+            // and writes that state's new tail. rot6: the same staging, but always in kv_new_ (a partial keep has nothing
+            // to replay), then rot6_commit; the attention reads every row, these too, from the pages.
+            const bool q8 = kv_format_ == KvFormat::Q8, rot6 = kv_format_ == KvFormat::Rot6, coded = q8 || rot6;
             const int64_t W = D.hkv * hd;
             lin(u_.get(), l.qkv, proj_.get(), T, act, attn_u_packed);
             if (m_.has_hidden_lora()) {
@@ -2966,7 +2995,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                                       D.eps, m_.inv_freq(), D.rot, bk_base, kKvPageQsaBlocks, act,
                                                       stream_, m_.rope_scale(), page_stride);
                         kernels::kv8_commit_batch(kv_runs, (int)runs.size(), 2 * W, kv_base, kKvPageSize, W, act,
-                                                  kv8_err_.get() + li * 3, stream_, page_stride);
+                                                  kv_err_.get() + li * 3, stream_, page_stride);
                     }
                     const float scale = 1.0f / std::sqrt((float)hd);
                     if (!any_qsa) {
@@ -3122,19 +3151,20 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 if (!batched_done) for (const Run &r : runs) {
                 Qwen4ExpSeqState &sq = *r.sq;
                 const int32_t *bt = sq.d_block_table.get();
-                uint8_t *kc = !q8 ? kv_pool_->attn_k_base(ai) : nullptr,
-                        *vc = !q8 ? kv_pool_->attn_v_base(ai) : nullptr;
-                uint8_t *kv_rows = !q8 ? nullptr
-                                   : sq.gdn_to_spare ? sq.verify_in[(size_t)i].get() +
-                                                             (size_t)(kMaxLogits * D.idx_d) * e
-                                                     : kv_new_.get() + (size_t)(r.base * 2 * W) * e;
-                uint8_t *k_out = q8 ? kv_rows : kc, *v_out = q8 ? kv_rows + (size_t)W * e : vc;
-                const int64_t kv_ts = q8 ? 2 * W : W;
-                const int32_t *kv_bt = q8 ? nullptr : bt;
-                const int64_t kv_ps = q8 ? 0 : page_stride;
-                const int64_t kv_pos0 = q8 ? 0 : r.p;
+                uint8_t *kc = !coded ? kv_pool_->attn_k_base(ai) : nullptr,
+                        *vc = !coded ? kv_pool_->attn_v_base(ai) : nullptr;
+                uint8_t *kv_rows = !coded ? nullptr
+                                   : q8 && sq.gdn_to_spare ? sq.verify_in[(size_t)i].get() +
+                                                                 (size_t)(kMaxLogits * D.idx_d) * e
+                                                           : kv_new_.get() + (size_t)(r.base * 2 * W) * e;
+                uint8_t *k_out = coded ? kv_rows : kc, *v_out = coded ? kv_rows + (size_t)W * e : vc;
+                const int64_t kv_ts = coded ? 2 * W : W;
+                const int32_t *kv_bt = coded ? nullptr : bt;
+                const int64_t kv_ps = coded ? 0 : page_stride;
+                const int64_t kv_pos0 = coded ? 0 : r.p;
                 const bool qsa_layer = r.p + r.Tr > D.dense_key_limit();
                 kernels::Kv8View kv8;
+                kernels::Rot6Attention kv6;
                 uint8_t *bk_base = kv_pool_->attn_bk_base(ai);
                 {
                     PrefillSpanGuard pg(prof, PrefillProfiler::kKvWrite);
@@ -3167,10 +3197,16 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                         kernels::kv8_commit(k_out, v_out, kv_ts, r.Tr, r.p,
                                             r.p % kernels::kKv8Group ? sq.kv8_tail[sq.tail_cur][li].get() : nullptr,
                                             sq.kv8_tail[1 - sq.tail_cur][li].get(), kv_base, kKvPageSize, W, act,
-                                            kv8_err_.get() + li * 3, stream_, bt, page_stride);
+                                            kv_err_.get() + li * 3, stream_, bt, page_stride);
                         kv8 = {kv_base, kKvPageSize, W,
                                r.p % kernels::kKv8Group ? sq.kv8_tail[sq.tail_cur][li].get() : nullptr, k_out, v_out, kv_ts,
                                r.p, nullptr, nullptr, 0, bt, page_stride};
+                    }
+                    if (rot6) {
+                        kv6.kv = {kv_pool_->attn_kv_base(ai), kKvPageSize, D.hkv, bt, page_stride};
+                        rot6_commit_rows(k_out, r.Tr, r.p, kv6.kv, kv_err_.get() + (size_t)i * 3);
+                        kernels::rot6_rotate(nr[0].out, D.astride, 2 * hd, nr[0].out, D.astride, 2 * hd, r.Tr, D.hq, act,
+                                             stream_);
                     }
                 }
                 const kernels::AttentionShape as{r.Tr, r.p, D.hq, D.hkv, hd, D.astride, 2 * hd};
@@ -3188,10 +3224,24 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                          page_stride);  // F16 K
                     kv8.staged_k = sk, kv8.staged_v = sv, kv8.staged_rows = rows;
                 };
+                const auto stage_rot6 = [&](int64_t keys_per_query) {
+                    const int64_t rows = r.p + r.Tr;
+                    if (!runtime::rot6_stage_pays(r.Tr, keys_per_query, rows)) return;
+                    PrefillSpanGuard pg(prof, PrefillProfiler::kKvDequant);
+                    FAF_CHECK(rows <= kv8_cap_ && kv8_stage_.size() >= (size_t)(2 * kv8_cap_ * W) * 2, "Qwen4ExpSession::forward: ",
+                                "rot6 staging buffer of ", kv8_stage_.size(), " bytes for ", rows, " rows");
+                    uint8_t *sk = kv8_stage_.get(), *sv = sk + (size_t)(kv8_cap_ * W) * 2;
+                    kernels::rot6_expand(kv6.kv, 0, rows, sk, sv, stream_);
+                    kv6.copy_k = sk, kv6.copy_v = sv, kv6.copy_rows = rows;
+                };
                 if (!qsa_layer) {
-                    stage_kv8(r.p + r.Tr);  // a dense query reads every row up to its own
+                    if (rot6) stage_rot6(r.p + r.Tr);
+                    else stage_kv8(r.p + r.Tr);  // a dense query reads every row up to its own
                     PrefillSpanGuard pg(prof, PrefillProfiler::kFlashAttn);
-                    if (wmma_attn && q8)
+                    if (rot6)
+                        kernels::attention_wmma(q_r, q_r + (size_t)hd * e, kv6, as, scale, core_r, attn_ws_.get(),
+                                                attn_ws_bytes_, act, stream_);
+                    else if (wmma_attn && q8)
                         kernels::attention_wmma(q_r, q_r + (size_t)hd * e, kv8, as, scale, core_r, attn_ws_.get(),
                                                 attn_ws_bytes_, act, stream_, precision_.attention);
                     else if (wmma_attn)
@@ -3229,7 +3279,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                     }
                     show(L + "qsa_sel", qsa_sel_.get() + (size_t)(r.base * qsa_k), qsa_k, ProbeType::I32);
                     show(L + "qsa_nsel", qsa_nsel_.get() + r.base, 1, ProbeType::I32);
-                    stage_kv8(std::min<int64_t>(D.qsa_budget, r.p + r.Tr));
+                    if (rot6) stage_rot6(std::min<int64_t>(D.qsa_budget, r.p + r.Tr));
+                    else stage_kv8(std::min<int64_t>(D.qsa_budget, r.p + r.Tr));
                     PrefillSpanGuard pg(prof, PrefillProfiler::kFlashAttn);
                     uint32_t *const l_attn_err = attn_err_.get() + (size_t)i * 3;
                     // Skip out_t_pad on 4tok_g12 (BF16 KV, G=12, pos0+T <= 32768): fused pack regressed 4tok_g12
@@ -3243,7 +3294,12 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                                       x_packed_.size() >= (size_t)(t_pad * D.hq * hd) &&
                                       expand_ws_.size() >= (size_t)(128 * D.hq * hd);
                     void *attn_out_ptr = attn_out_packed ? static_cast<void *>(x_packed_.get()) : static_cast<void *>(core_r);
-                    if (wmma_attn && q8)
+                    if (rot6)
+                        kernels::attention_gathered_wmma(q_r, q_r + (size_t)hd * e, kv6, as,
+                                                         qsa_sel_.get() + (size_t)(r.base * qsa_k),
+                                                         qsa_nsel_.get() + r.base, qsa_k, scale, attn_out_ptr, attn_ws_.get(),
+                                                         attn_ws_bytes_, l_attn_err, act, stream_, attn_out_packed ? t_pad : 0);
+                    else if (wmma_attn && q8)
                         kernels::attention_gathered_wmma(q_r, q_r + (size_t)hd * e, kv8, as,
                                                          qsa_sel_.get() + (size_t)(r.base * qsa_k),
                                                          qsa_nsel_.get() + r.base, qsa_k, scale, attn_out_ptr, attn_ws_.get(),
@@ -3674,13 +3730,23 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         for (Run &r : runs) {
             Qwen4ExpSeqState &sq = *r.sq;
             const int32_t *bt = sq.d_block_table.get();
+            // BF16 K and V go straight into the pages (also with 8-bit trunk K/V), rot6 through kv_new_.
+            const bool rot6 = kv_format_ == KvFormat::Rot6;
+            uint8_t *const rows = rot6 ? kv_new_.get() + (size_t)(r.base * 2 * D.hkv * hd) * e : nullptr;
+            uint8_t *k_out = rot6 ? rows : kv_pool_->mtp_k_base(),
+                    *v_out = rot6 ? rows + (size_t)(D.hkv * hd) * e : kv_pool_->mtp_v_base();
+            const int64_t kv_ts = (rot6 ? 2 : 1) * D.hkv * hd;
+            const int32_t *kv_bt = rot6 ? nullptr : bt;
             const kernels::NormRopeJob nr[2] = {
                 {at(proj_, r.base * mtp_qkv_stride + mtp_k_offset), mtp_qkv_stride, hd,
-                 kv_pool_->mtp_k_base(), D.hkv * hd, hd, D.hkv, hd, ml.k_norm, bt, page_stride, r.p},
+                 k_out, kv_ts, hd, D.hkv, hd, ml.k_norm, kv_bt, page_stride, r.p},
                 {at(proj_, r.base * mtp_qkv_stride + mtp_v_offset), mtp_qkv_stride, hd,
-                 kv_pool_->mtp_v_base(), D.hkv * hd, hd, D.hkv, hd, nullptr, bt, page_stride, r.p}};
+                 v_out, kv_ts, hd, D.hkv, hd, nullptr, kv_bt, page_stride, r.p}};
             kernels::qk_norm_rope_jobs(nr, 2, r.Tr, D.eps, D.rot, r.rope0, m_.inv_freq(), act, stream_,
                                        m_.rope_scale(), mk_jobs_);  // k, v into the MTP cache (at row base)
+            if (rot6)
+                rot6_commit_rows(rows, r.Tr, r.p, {kv_pool_->mtp_kv_base(), kKvPageSize, D.hkv, bt, page_stride},
+                                 kv_err_.get() + (size_t)D.layers * 3);
             kernels::qsa_block_keys(at(proj_, r.base * mtp_qkv_stride + mtp_idx_k_offset), mtp_qkv_stride,
                                     r.Tr, r.p,
                                     r.p % kernels::kQsaBlock ? sq.tail_mtp[sq.mtp_tail_cur].get() : nullptr,
@@ -4076,7 +4142,7 @@ void Qwen4ExpSession::keep_verify_batch(const std::vector<KeepRun> &runs) {
                             kernels::kv8_commit(rows_kv, rows_kv + (size_t)W * e, 2 * W, r.rows, p0,
                                                 p0 % kernels::kKv8Group ? sq.kv8_tail[sq.verify_tail_cur][li].get() : nullptr,
                                                 sq.kv8_tail[1 - sq.verify_tail_cur][li].get(),
-                                                kv_pool_->attn_kv_base(ai), kKvPageSize, W, act, kv8_err_.get() + li * 3,
+                                                kv_pool_->attn_kv_base(ai), kKvPageSize, W, act, kv_err_.get() + li * 3,
                                                 stream_, bt, page_stride);
                         }
                     }
@@ -4211,7 +4277,7 @@ void Qwen4ExpSession::keep_verify_prefix_seq(Qwen4ExpSeqState &sq, int64_t rows)
                 kernels::kv8_commit(rows_kv, rows_kv + (size_t)W * e, 2 * W, rows, p0,
                                     p0 % kernels::kKv8Group ? sq.kv8_tail[sq.verify_tail_cur][li].get() : nullptr,
                                     sq.kv8_tail[1 - sq.verify_tail_cur][li].get(), kv_pool_->attn_kv_base(ai),
-                                    kKvPageSize, W, act, kv8_err_.get() + li * 3, stream_, bt, page_stride);
+                                    kKvPageSize, W, act, kv_err_.get() + li * 3, stream_, bt, page_stride);
             }
         }
     }
@@ -4531,21 +4597,31 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
         void *tail_out = step == 0 ? sq.tail_mtp[1 - sq.mtp_tail_cur].get()
                                    : sq.mtp_chain_tail[(step + 1) % 2].get();
 
-        uint8_t *kc = kv_pool_->mtp_k_base(), *vc = kv_pool_->mtp_v_base();
+        const bool rot6 = kv_format_ == KvFormat::Rot6;
+        uint8_t *const rows = rot6 ? kv_new_.get() + (size_t)((int64_t)r * 2 * D.hkv * hd) * e : nullptr;
+        uint8_t *kc = rot6 ? rows : kv_pool_->mtp_k_base(),
+                *vc = rot6 ? rows + (size_t)(D.hkv * hd) * e : kv_pool_->mtp_v_base();
+        const int64_t kv_ts = (rot6 ? 2 : 1) * D.hkv * hd;
         const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
         const int32_t *bt = sq.d_block_table.get();
+        const int32_t *kv_bt = rot6 ? nullptr : bt;
         uint8_t *proj_r = proj_.get() + (size_t)(r * D.astride) * e;
         uint8_t *core_r = core_.get() + (size_t)(r * D.hq * hd) * e;
         auto at_r = [&](size_t col) { return proj_r + col * e; };
 
         const kernels::NormRopeJob nr[4] = {
             {proj_r, D.astride, 2 * hd, proj_r, D.astride, 2 * hd, D.hq, hd, l.q_norm},
-            {at_r(D.hq * 2 * hd), D.astride, hd, kc, D.hkv * hd, hd, D.hkv, hd, l.k_norm, bt, page_stride, p},
-            {at_r(D.hq * 2 * hd + D.hkv * hd), D.astride, hd, vc, D.hkv * hd, hd, D.hkv, hd, nullptr, bt, page_stride, p},
+            {at_r(D.hq * 2 * hd), D.astride, hd, kc, kv_ts, hd, D.hkv, hd, l.k_norm, kv_bt, page_stride, p},
+            {at_r(D.hq * 2 * hd + D.hkv * hd), D.astride, hd, vc, kv_ts, hd, D.hkv, hd, nullptr, kv_bt, page_stride, p},
             {at_r(D.idx_col), D.astride, D.idx_d, at_r(D.idx_col), D.astride, D.idx_d, D.idx_h, D.idx_d, l.idx_q_norm}
         };
         kernels::qk_norm_rope_jobs(nr, qsa_layer ? 4 : 3, 1, D.eps, D.rot, rope_p, m_.inv_freq(), act, stream_,
                                    m_.rope_scale(), no_mrope);
+        const kernels::Rot6Attention kv6{{rot6 ? kv_pool_->mtp_kv_base() : nullptr, kKvPageSize, D.hkv, bt, page_stride}};
+        if (rot6) {
+            rot6_commit_rows(rows, 1, p, kv6.kv, kv_err_.get() + (size_t)D.layers * 3);
+            kernels::rot6_rotate(proj_r, D.astride, 2 * hd, proj_r, D.astride, 2 * hd, 1, D.hq, act, stream_);
+        }
         kernels::qsa_block_keys(at_r(D.idx_col + D.idx_h * D.idx_d), D.astride, 1, p,
                                 p % kernels::kQsaBlock ? tail_in : nullptr, tail_out, D.idx_d, l.idx_k_norm, D.eps, m_.inv_freq(),
                                 D.rot, kv_pool_->mtp_bk_base(), kKvPageQsaBlocks, act, stream_, m_.rope_scale(), no_mrope,
@@ -4555,7 +4631,10 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
         const bool wmma_attn = prefill_math_ == PrefillMath::WmmaBf16 && act == Act::BF16 && 1 >= kWmmaAttnMinTokens;
 
         if (!qsa_layer) {
-            if (wmma_attn)
+            if (rot6)
+                kernels::attention_wmma(proj_r, at_r(hd), kv6, as, scale, core_r, attn_ws_.get(), attn_ws_bytes_, act,
+                                        stream_);
+            else if (wmma_attn)
                 kernels::attention_wmma(proj_r, at_r(hd), kc, vc, kKvPageSize, as, scale, core_r,
                                         attn_ws_.get(), attn_ws_bytes_, act, stream_, precision_.attention, bt,
                                         page_stride);
@@ -4573,7 +4652,10 @@ const float *Qwen4ExpSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
                                 page_stride);
             kernels::qsa_topk(slot_scores, cap_blocks_, 1, p, qsa_k, slot_sel, slot_nsel,
                               qsa_topk_ws_.get(), qsa_topk_ws_bytes_, stream_);
-            if (wmma_attn)
+            if (rot6)
+                kernels::attention_gathered_wmma(proj_r, at_r(hd), kv6, as, slot_sel, slot_nsel, qsa_k, scale, core_r,
+                                                 attn_ws_.get(), attn_ws_bytes_, attn_err_.get(), act, stream_);
+            else if (wmma_attn)
                 kernels::attention_gathered_wmma(proj_r, at_r(hd), kc, vc, kKvPageSize, as, slot_sel,
                                                   slot_nsel, qsa_k, scale, core_r, attn_ws_.get(), attn_ws_bytes_,
                                                   attn_err_.get(), act, stream_, precision_.attention, bt, page_stride);
