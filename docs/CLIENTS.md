@@ -55,6 +55,39 @@ Responses accepts `input_image` parts in user messages and `function_call_output
 
 The server preprocesses two images concurrently by default (`vision-preprocess-limit`, maximum 16). Retry HTTP 503 if that limit is reached. Check `faf_agg_vision_images_total` and `faf_agg_vision_seconds_total` on `/metrics`, or `vision=` in debug logs.
 
+## Image generation
+
+Txt2img runs on the separate `faf-image` role server (profile [`deploy/faf-image.conf`](../deploy/faf-image.conf),
+port 5310; packs and converters in [WEIGHTS_IMAGE.md](WEIGHTS_IMAGE.md)). It serves one stack,
+auto-detected from `image-gen-dir`: FLUX.2-klein-9B when `flux2_dit.faf` is present, else Qwen-Image-2.1.
+
+```bash
+curl -fsS http://127.0.0.1:5310/v1/images/generations -H 'Content-Type: application/json' \
+  -d '{"prompt":"a red bicycle leaning against a white wall","size":"1024x1024","steps":28,"seed":7}' \
+  | jq -r '.data[0].b64_json' | base64 -d > out.png
+```
+
+`size` (`WxH`) or `width`/`height`; `steps` and `seed` optional. The reply is the OpenAI shape: PNG bytes in
+`data[0].b64_json`. Sides are multiples of 16, bounded by the joint-sequence cap (see WEIGHTS_IMAGE.md).
+
+## Video generation
+
+Txt2vid and image-to-video run on the separate `faf-video` role server (profile
+[`deploy/faf-video.conf`](../deploy/faf-video.conf), port 5320; packs in [WEIGHTS_VIDEO.md](WEIGHTS_VIDEO.md)).
+Rendering is slow, so `POST /v1/videos` returns a job immediately and you poll:
+
+```bash
+id=$(curl -fsS http://127.0.0.1:5320/v1/videos -H 'Content-Type: application/json' \
+  -d '{"prompt":"a violinist on a rain-soaked stage","width":512,"height":512,"num_frames":121,"steps":8,"seed":42}' | jq -er '.id')
+curl -fsS "http://127.0.0.1:5320/v1/videos/$id"            # {id, status: queued|running|completed|failed}
+curl -fsS "http://127.0.0.1:5320/v1/videos/$id/mp4"    -o out.mp4   # h264 + AAC (LTX)
+curl -fsS "http://127.0.0.1:5320/v1/videos/$id/content" -o out.gif   # GIF
+```
+
+- **Fields.** `prompt` required; `negative_prompt`, `guidance_scale` (>= 1), `width`/`height`, `num_frames`, `steps`, `seed`, `fps` optional. One render runs at a time; jobs queue.
+- **Image-to-video.** Add `"image"` as a `data:` URL or a server-side file path; it is resized to the output resolution and becomes frame 0.
+- **Audio.** The LTX-2.5 backend renders 48 kHz stereo; fetch it with `GET /v1/videos/{id}/audio` (404 on audio-less backends). `GET /v1/videos/{id}/content` serves the GIF.
+
 ## Anthropic Messages
 
 `POST /v1/messages` and `POST /v1/messages/count_tokens` share the chat template, prompt cache, tool parser and vision path with Chat Completions. The examples use the Qwen4 profile from the [quick start](../README.md#quick-start). If you serve another model, replace `thinkingcap-qwen4-35b-a3b` throughout with its ID from `/v1/models`.

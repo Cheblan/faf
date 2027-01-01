@@ -251,6 +251,25 @@ Used when a request omits `temperature`, `top_p`, or `top_k`. Explicit request f
 
 ---
 
+### 2.11 Image & Video Generation (role servers)
+
+These keys configure the `faf-image` and `faf-video` role binaries, which read the same config syntax as
+`faf-server` (each ignores the other roles' keys). Packs, converters and tokenizers:
+[WEIGHTS_IMAGE.md](WEIGHTS_IMAGE.md), [WEIGHTS_VIDEO.md](WEIGHTS_VIDEO.md). Profiles:
+[`deploy/faf-image.conf`](../deploy/faf-image.conf), [`deploy/faf-video.conf`](../deploy/faf-video.conf).
+
+| Key | Type | Options | Default | Description |
+| :--- | :---: | :---: | :---: | :--- |
+| `image-gen` | `OnOff` | `on` / `off` | `off` | Txt2img: load the image text-encoder / DiT / VAE and serve `POST /v1/images/generations`; `off` loads nothing and the route answers 400. |
+| `image-gen-dir` | `Path` | Valid directory | `<models_dir>/Qwen-Image-2.1-faf` | Directory holding the pack. Auto-detect: `flux2_dit.faf` present -> FLUX.2-klein-9B (`flux2_{txt,dit,vae}.faf`), else Qwen-Image-2.1 (`qwen_image_{txt,dit,vae}.faf`). |
+| `image-tokenizer` | `Path` | Valid file | `<models_dir>/Qwen-Image-2.1/processor/tokenizer.json` | BPE `tokenizer.json` for image prompts (must match the detected stack). |
+| `video-gen` | `OnOff` | `on` / `off` | `off` | Txt2vid: load a video backend and serve `POST /v1/videos` (async job + MP4/GIF); `off` loads nothing and the route answers 400. |
+| `video-gen-model` | `Text` | `wan` / `ltx` | `wan` | Which backend to load: `wan` (Wan2.2-TI2V-5B) or `ltx` (LTX-2.5, video + 48 kHz audio). |
+| `video-gen-dir` | `Path` | Valid directory | `<models_dir>/Wan2.2-TI2V-5B-faf` | Directory holding the selected backend's `.faf` pack: `wan_{txt,dit,vae}.faf` or `ltx2_{dit,txt,conn,vae,avae,voc,dur}.faf` + `ltx2_vae_norm.bin`. |
+| `video-tokenizer` | `Path` | Valid file | `<models_dir>/Wan2.2-TI2V-5B-Diffusers/tokenizer/tokenizer.json` | Prompt tokenizer for the selected backend (UMT5 sentencepiece for `wan`, Gemma `tokenizer.json` for `ltx`). |
+
+---
+
 ## 3. Production Golden Configurations (`deploy/`)
 
 The repository ships three model-specific default configurations for **AMD Strix Halo (128 GB LPDDR5X-8533, 40 CUs RDNA 3.5)** (`deploy/faf-server.conf` remains available for generic `/models/` container mounts):

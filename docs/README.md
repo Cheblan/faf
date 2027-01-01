@@ -13,6 +13,7 @@
 | Supply your own model files | [Download one pack](INSTALL.md#manual-downloads) · [Permissions and disk cache](DEPLOYMENT.md) |
 | Switch models and monitor requests | [Add a model](INSTALL.md#add-a-model-later) · [Web UI](../webui/README.md) · [Logs](CONFIGURATION.md#221-log-lines) · [Troubleshooting](INSTALL.md#troubleshooting) |
 | Connect an agent | [OpenAI-compatible clients](CLIENTS.md#responses) · [Claude Code](CLIENTS.md#claude-code) · [opencode](CLIENTS.md#opencode) · [Vision](CLIENTS.md#vision-input) |
+| Generate images or video | [Image packs and converter](WEIGHTS_IMAGE.md) · [video packs and converter](WEIGHTS_VIDEO.md) · [profiles](../deploy/) · [API examples](CLIENTS.md#image-generation) |
 
 ## Choose a model
 
@@ -23,8 +24,10 @@ Each link covers the model's tensor layout, quantization recipe and quality meas
 | [Qwen4-35B-A3B](WEIGHTS_QWEN4_35B_A3B.md) | `qwen4moe` | 35B / 3B | 40 | 256, top 8 | Q5 experts, Q6 GDN, Q8 `attn_o` (Speedy `v3.1`) or Near-Native Q8 |
 | [Mistral 5 Nano](WEIGHTS_MISTRAL5_NANO.md) | `mistral5` | 95.2B / 6.7B | 32 GDP + 8 DSA | 512, top 10 | Native MXFP4 experts + HT4 or Q8 body, or community 64 GB HT3 experts |
 | [Qwen 3.8 Flash Next](WEIGHTS_QWEN3.8_FLASH_NEXT.md) | `qwen4exp` | 125B / 6B | 48 | 512, top 10 | Q4 experts, Q6 QKV/GDN/shared, Q8 `attn_o` & LM head (`.faf` v6) |
+| [Qwen-Image-2.1 & FLUX.2-klein-9B](WEIGHTS_IMAGE.md) | `faf-image` | 7B / 9B DiT | — | — | BF16 txt2img packs (DiT + text encoder + VAE) |
+| [Wan2.2-TI2V-5B & LTX-2.5](WEIGHTS_VIDEO.md) | `faf-video` | 5B / 18B DiT | — | — | BF16 txt2vid packs (DiT + text encoder + VAE, LTX audio chain) |
 
-For custom checkpoints, see the FP64 ActOrder GPTQ scripts for Qwen4-35B ([`quantize_qwen4moe_pareto_gptq.py`](../tools/quantize_qwen4moe_pareto_gptq.py) / [`quantize_qwen4moe_gptq.py`](../tools/quantize_qwen4moe_gptq.py)), Qwen 3.8-125B ([`quantize_qwen_gptq.py`](../tools/quantize_qwen_gptq.py)), and Mistral 5 HT3 ([`quantize_mistral5_ht3_experts.py`](../tools/quantize_mistral5_ht3_experts.py)). The [tools build](INSTALL.md#build-from-source) provides `convert_qwen4moe`, `convert_qwen4exp`, `convert_mistral5` and `inspect_faf`.
+For custom checkpoints, see the FP64 ActOrder GPTQ scripts for Qwen4-35B ([`quantize_qwen4moe_pareto_gptq.py`](../tools/quantize_qwen4moe_pareto_gptq.py) / [`quantize_qwen4moe_gptq.py`](../tools/quantize_qwen4moe_gptq.py)), Qwen 3.8-125B ([`quantize_qwen_gptq.py`](../tools/quantize_qwen_gptq.py)), and Mistral 5 HT3 ([`quantize_mistral5_ht3_experts.py`](../tools/quantize_mistral5_ht3_experts.py)). The [tools build](INSTALL.md#build-from-source) provides `convert_qwen4moe`, `convert_qwen4exp`, `convert_mistral5`, `inspect_faf` and, for the media packs, `convert_qwen_image`, `convert_flux2`, `convert_wan` and `convert_ltx2`.
 
 ## Memory budget
 

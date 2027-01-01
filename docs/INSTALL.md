@@ -315,12 +315,20 @@ build/prod/faf-server --config deploy/faf-server.mistral5-nano.conf --host 127.0
 build/prod/faf-server --config deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf --host 127.0.0.1 --prompt-cache ram
 ```
 
+Image and video generation run as separate role servers, each with its own profile and weight pack
+([WEIGHTS_IMAGE.md](WEIGHTS_IMAGE.md), [WEIGHTS_VIDEO.md](WEIGHTS_VIDEO.md)):
+
+```bash
+build/prod/faf-image --config deploy/faf-image.conf --host 127.0.0.1
+build/prod/faf-video --config deploy/faf-video.conf --host 127.0.0.1
+```
+
 To override individual settings, add a second `--config /path/to/my.conf`. Later files take precedence and CLI flags win. See the [configuration reference](CONFIGURATION.md).
 
 | Build preset | Output |
 |---|---|
 | `prod` | Release server in `build/prod/` |
-| `tools` | Conversion and inspection utilities in `build/prod/` after configuring `prod` |
+| `tools` | Conversion and inspection utilities in `build/prod/` after configuring `prod` (`convert_qwen4moe`, `convert_qwen4exp`, `convert_mistral5`, `convert_qwen_image`, `convert_flux2`, `convert_wan`, `convert_ltx2`, `inspect_faf`) |
 | `quant` | HT4 trellis encoders after configuring `prod` (GCC 16 / libstdc++ 16) |
 | `test` | Server and test suite in `build/test/` after configuring `test` |
 | `profile` | Release build with ROCTX ranges in `build/profile/` after configuring `profile` |

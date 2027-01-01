@@ -2,7 +2,7 @@
   <a href="#performance-summary"><img src="docs/faf-hero.svg" alt="faf — LLM inference engine for AMD Strix Halo (gfx1151)" width="100%"></a>
 </p>
 
-**faf** runs Qwen or Mistral on **AMD Strix Halo** (`gfx1151`). The C++ and HIP engine shares one model across concurrent coding sessions on a single unified-memory APU (**Qwen4-35B-A3B** and the community **Mistral 5 Nano HT3** pack fit on 64 GB machines; 128 GB hosts run all shipped packs including 125B Qwen 3.8).
+**faf** runs Qwen or Mistral on **AMD Strix Halo** (`gfx1151`). The C++ and HIP engine shares one model across concurrent coding sessions on a single unified-memory APU (**Qwen4-35B-A3B** and the community **Mistral 5 Nano HT3** pack fit on 64 GB machines; 128 GB hosts run all shipped packs including 125B Qwen 3.8). Separate role servers generate media on the same engine: **`faf-image`** (Qwen-Image-2.1, FLUX.2-klein-9B txt2img) and **`faf-video`** (Wan2.2-TI2V-5B, LTX-2.5 txt2vid / image-to-video with audio).
 
 <table>
   <tr>
@@ -82,6 +82,8 @@ With **3.0.0**, get [Hugging Face weights](https://huggingface.co/collections/Ch
 | [ThinkingCap Qwen4-35B-A3B](docs/WEIGHTS_QWEN4_35B_A3B.md) *(recommended)* · [profile](deploy/faf-server.thinkingcap-qwen4-35b-a3b.conf) | 44.5 GiB (Speedy) · 56.3 GiB (Near-Native) | 1M |
 | [Mistral 5 Nano](docs/WEIGHTS_MISTRAL5_NANO.md) · [profile](deploy/faf-server.mistral5-nano.conf) | 53.5 GiB (Speedy HT4) · 40.9 GiB ([HT3](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) by `@abliter8-ai`, 64 GB) | 1M |
 | [ThinkingCap Qwen 3.8 Flash Next](docs/WEIGHTS_QWEN3.8_FLASH_NEXT.md) *(recommended)* · [profile](deploy/faf-server.thinkingcap-qwen3.8-flash-next.conf) | 114.7 GiB | 512K |
+| [Qwen-Image-2.1 · FLUX.2-klein-9B](docs/WEIGHTS_IMAGE.md) (`faf-image`) · [profile](deploy/faf-image.conf) | 29.6 GiB · 32.2 GiB | txt2img |
+| [Wan2.2-TI2V-5B · LTX-2.5](docs/WEIGHTS_VIDEO.md) (`faf-video`) · [profile](deploy/faf-video.conf) | 21.8 GiB · 66 GiB | txt2vid + I2V |
 
 On `main` (`.faf` v6 / `v3.1`), all three model families — ThinkingCap Qwen4-35B-A3B (`thinkingcap-qwen4-35b-a3b`), ThinkingCap Qwen 3.8 Flash Next (`thinkingcap-qwen3.8-flash-next`), and Mistral 5 Nano Speedy HT4 (`weights_speedy_ht4.faf`) — ship `v3.1` 1M-token calibrated packs; Qwen4 defaults to Speedy (`24.24 GiB` of weights, fits comfortably on 64 GB hosts) with Near-Native (`36.05 GiB`, Q8) as an option. Original non-ThinkingCap weights remain available in the Hugging Face collection and direct repo downloads. For 64 GB machines running Mistral 5 Nano, [`abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF`](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-HT3-FAF) provides `3.00 bpw` HT3 expert packs (`37.74 GiB` weights — pick either `weights_64gb_ht3.faf` or `weights_64gb_ht3_breadchonk_v4_ht4.faf`; HT3 support is on `main` via #57). The totals above include companion files. The installer follows your profile. For a [manual download](docs/INSTALL.md#manual-downloads), match its weights filename.
 
@@ -109,6 +111,8 @@ Point OpenAI-compatible clients at `http://127.0.0.1:5300/v1`. Get the active mo
 - **[OpenAI Responses](docs/CLIENTS.md#responses)** · `/v1/responses` over HTTP, SSE or WebSocket. Continue a session with `previous_response_id`.
 - **[Chat and Completions](docs/CLIENTS.md#chat-and-completions)** · `/v1/chat/completions` and `/v1/completions`. Chat accepts [images](docs/CLIENTS.md#vision-input) and tool calls.
 - **Anthropic Messages** · `/v1/messages` and `/v1/messages/count_tokens`. See [Claude Code](docs/CLIENTS.md#claude-code) and [opencode](docs/CLIENTS.md#opencode) setup.
+- **[Image generation](docs/CLIENTS.md#image-generation)** · `faf-image` serves `POST /v1/images/generations` (PNG, OpenAI shape).
+- **[Video generation](docs/CLIENTS.md#video-generation)** · `faf-video` serves `POST /v1/videos` (async job; MP4 / GIF / WAV, image-to-video).
 
 ## How faf shares the GPU
 
