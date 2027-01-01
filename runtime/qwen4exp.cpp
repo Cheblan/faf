@@ -741,7 +741,10 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
         for (int k = 0; k < 2; ++k)
             ple_host_[k] = PinnedHostBuffer((size_t)(M * D.ple_e) * e, "PLE n-gram rows (host) " + std::to_string(k));
         ple_kv_ = act_buf(D.ple_ld, "PLE key|value");
-        ple_hist_buf_ = DeviceBuffer<uint8_t>((size_t)((S + M) * n4) * e, "PLE history");
+        // One window of S state rows per run beside the batch's rows (at most kMaxLogits): more than S + M rows only
+        // when M is small (4 slots: below 91, 16 slots: below 199).
+        const int64_t hist_rows = std::max(S + M, n_slots * S + std::min(M, kMaxLogits));
+        ple_hist_buf_ = DeviceBuffer<uint8_t>((size_t)(hist_rows * n4) * e, "PLE history");
         ple_sigma_ = DeviceBuffer<float>((size_t)(M * D.H), "PLE sigma");
     }
     const int64_t qsa_k = D.qsa_budget / kernels::kQsaBlock;
@@ -2197,7 +2200,8 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         if (w.bits == 10) kernels::linear_qw(x, w, y, ht4_sc_, M, act, out_act, st);
         else if (wmma && M >= kWmmaMinTokens && st == stream_ && x_packed_.size())
             kernels::linear_qw_wmma_packed(x, x_packed_.get(), w, y, M, act, out_act, st,
-                                           expand_ws_.get(), expand_ws_.size() * sizeof(uint16_t), x_packed_ready);
+                                           expand_ws_.size() ? expand_ws_.get() : nullptr,
+                                           expand_ws_.size() * sizeof(uint16_t), x_packed_ready);
         else if (wmma && M >= kWmmaMinTokens) kernels::linear_qw_wmma(x, w, y, M, act, out_act, st);
         else kernels::linear_qw(x, w, y, M, act, out_act, st);
         if (vprof_lin) vprof.pop(vsp);
@@ -2241,11 +2245,12 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                             // workspace (lg_src_) and the saved verify rows cover it)
         FAF_CHECK(T <= kMaxLogits, "Qwen4ExpSession::forward: ", T, " rows across ", runs.size(),
                     " runs - a multi-run forward is decode-sized, expected <=", kMaxLogits, " total");
-        if (D.ple_layer >= 0)  // the PLE history windows are laid end to end in ple_hist_buf_ [S + rows]
-            FAF_CHECK((int64_t)runs.size() * ((D.ple_taps - 1) * D.ple_dil) + T <=
-                            (D.ple_taps - 1) * D.ple_dil + max_tokens_,
-                        "Qwen4ExpSession::forward: ", runs.size(), " runs x the PLE state window + ", T,
-                        " rows exceed the history buffer's ", (D.ple_taps - 1) * D.ple_dil + max_tokens_);
+        if (D.ple_layer >= 0) {  // the PLE history windows are laid end to end in ple_hist_buf_
+            const int64_t need = (int64_t)runs.size() * ((D.ple_taps - 1) * D.ple_dil) + T;
+            const int64_t have = (int64_t)(ple_hist_buf_.size() / ((size_t)(D.H * D.d) * e));
+            FAF_CHECK(need <= have, "Qwen4ExpSession::forward: ", runs.size(), " runs x the PLE state window + ", T,
+                        " rows exceed the history buffer's ", have);
+        }
     }
     const int64_t cand_n_valid = cand_n_valid_;  // want_candidates() covers this one forward, whatever happens
     const bool do_shortlist = want_shortlist_;
@@ -2643,7 +2648,7 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
                 PrefillSpanGuard pg(prof, PrefillProfiler::kDenseLin);
                 const kernels::GdnPrepEpi epi{l.conv_w, reinterpret_cast<uint16_t *>(qkv_.get()),
                                               reinterpret_cast<uint16_t *>(gdn_halo_.get()), D.conv_c,
-                                              x_packed_.get(), expand_ws_.get(),
+                                              x_packed_.get(), expand_ws_.size() ? expand_ws_.get() : nullptr,
                                               expand_ws_.size() * sizeof(uint16_t), attn_u_packed};
                 switch (l.in_proj.bits) {
                     case 4: did_gdn_prep = kernels::try_linear_q4_wmma_gdn_prep(u_.get(), l.in_proj.q4, gp, T, epi, stream_); break;

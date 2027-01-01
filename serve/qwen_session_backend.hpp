@@ -5,6 +5,7 @@
 #include "runtime/qwen4exp.hpp"
 #include "serve/engine.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -163,7 +164,7 @@ public:
         session_->prefetch_ple(seq, ids, first);
     }
     std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) override;
-    int64_t max_verify_rows() const override { return Session::kMaxLogits; }
+    int64_t max_verify_rows() const override { return std::min(max_chunk(), Session::kMaxLogits); }
     bool batchable(int seq) const override { return session_->batchable(seq); }
     int64_t rope_delta(int seq) const { return session_->rope_delta(seq); }
     Session &session() { return *session_; }

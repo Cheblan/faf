@@ -381,7 +381,7 @@ target_include_directories(test_messages_api SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}
 faf_add_exe(faf-server faf_serve_model)
 faf_add_exe(test_split_invariance faf_serve_model)
 faf_add_exe(test_vision_batchable_edge_cases faf_serve_model)
-faf_add_exe(test_qwen_ple_state faf_kernels)
+faf_add_exe(test_qwen_ple_state faf_serve_model)
 faf_add_exe(eval_ppl_kld faf_serve_model)
 faf_add_exe(eval_href_faf faf_serve_model)
 faf_add_exe(dump_logits faf_serve_model)
