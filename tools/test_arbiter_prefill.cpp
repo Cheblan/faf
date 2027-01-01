@@ -1257,6 +1257,11 @@ void test_short_prefill_fastlane() {
     // Fresh 1024- and 1500-row prefills outside a pause with shared_chunk=256 must NOT trigger fast-lane
     // (raw_waiting_rows_ is 1024 / 1500 >= 1024, even though fits_pause clamp on waiting_rows_ is 256).
     for (const int64_t big_rows : {1024LL, 1500LL}) {
+        // Re-prime last_prefill_batch_ so an extra verify from the previous loop's pump cannot leak in.
+        t.s[0]->begin_request();
+        t.arb.set_decoding(7, false);
+        FAF_CHECK(t.chunk(0, 2048), "re-prime chunk failed");
+        t.arb.set_decoding(7, true);
         t.piece = -1;
         t.s[0]->begin_request();
         std::atomic<bool> big_done{false};
