@@ -6,6 +6,7 @@
 //   - 4 Dense FFNs (clamped_relu2) + 28 Latent-Shortcut MXFP4 MoE (512 experts, top-10) + 1 shared expert
 //   - Optional 1-layer MTP draft head
 
+#include "common/kv_format.hpp"
 #include "kernels/ablit.hpp"
 #include "kernels/attention_gqa.hpp"
 #include "kernels/embedding.hpp"
@@ -228,15 +229,17 @@ struct Mistral5Snapshot {
 
 class Mistral5Session {
 public:
+    static constexpr bool kHasRot6 = false;  // the attention paths for KvFormat::Rot6 are still missing
     Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs = 1,
-                    bool use_mtp = true, int64_t pool_capacity = 0, bool kv_q8 = false);
+                    bool use_mtp = true, int64_t pool_capacity = 0, KvFormat kv = KvFormat::Act);
     ~Mistral5Session();
     Mistral5Session(const Mistral5Session &) = delete;
     Mistral5Session &operator=(const Mistral5Session &) = delete;
 
     int64_t capacity() const { return cap_; }
     int64_t max_tokens() const { return max_chunk_; }
-    bool kv_q8() const { return kv_q8_; }
+    KvFormat kv_format() const { return kv_format_; }
+    bool kv_q8() const { return kv_format_ == KvFormat::Q8; }
     int64_t pos(int seq = 0) const;
     void reset(int seq = 0);
     void reset_all();
@@ -448,7 +451,7 @@ private:
     const Mistral5Model &model_;
     int64_t cap_ = 0, max_chunk_ = 0, n_seqs_ = 1, elem_bytes_ = 2;
     bool use_mtp_ = false;
-    bool kv_q8_ = false;
+    KvFormat kv_format_ = KvFormat::Act;
     kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Exact;
     bool overlap_launches_ = false;  // FAF_M5_OVERLAP=1
     bool batch_replay_ = true;  // FAF_M5_BATCH_REPLAY=0 disables

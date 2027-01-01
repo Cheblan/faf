@@ -55,7 +55,7 @@ void test_pool_lifecycle() {
     KvPoolSpec spec;
     spec.n_attn_layers = 2;
     spec.act = kernels::Act::BF16;
-    spec.kv_q8 = true;
+    spec.kv = KvFormat::Q8;
     spec.W = 2 * 256;
     spec.has_qsa = true;
     spec.qsa_d = 128;
@@ -109,7 +109,7 @@ void test_shuffled_page_bit_identity_plain() {
     KvPoolSpec spec;
     spec.n_attn_layers = 1;
     spec.act = Act;
-    spec.kv_q8 = false;
+    spec.kv = KvFormat::Act;
     spec.W = W;
     spec.has_qsa = true;
     spec.qsa_d = IdxD;
@@ -367,7 +367,7 @@ void test_shuffled_page_bit_identity_kv8() {
     KvPoolSpec spec;
     spec.n_attn_layers = 1;
     spec.act = Act;
-    spec.kv_q8 = true;
+    spec.kv = KvFormat::Q8;
     spec.W = W;
     KvPagePool pool(spec, 2048, /*precommit=*/true);  // 8 pages
 
@@ -624,7 +624,7 @@ void test_prefix_sharing_and_resurrection() {
     KvPoolSpec spec;
     spec.n_attn_layers = 1;
     spec.act = kernels::Act::BF16;
-    spec.kv_q8 = true;
+    spec.kv = KvFormat::Q8;
     spec.W = 256;
     KvPagePool pool(spec, /*pool_capacity_tokens=*/1024, /*precommit=*/false);
 
@@ -695,7 +695,7 @@ void test_cow_ensure_private_page() {
     KvPoolSpec spec;
     spec.n_attn_layers = 1;
     spec.act = kernels::Act::BF16;
-    spec.kv_q8 = false;
+    spec.kv = KvFormat::Act;
     spec.W = 64;
     KvPagePool pool(spec, /*pool_capacity_tokens=*/1024, /*precommit=*/false);
 
@@ -750,7 +750,7 @@ void test_staged_copies() {
     for (const bool q8 : {true, false})
         for (const kernels::Act act : {kernels::Act::BF16, kernels::Act::F32}) {
             KvPoolSpec spec;
-            spec.n_attn_layers = 2, spec.act = act, spec.kv_q8 = q8, spec.W = 64, spec.has_qsa = true, spec.qsa_d = 24;
+            spec.n_attn_layers = 2, spec.act = act, spec.kv = q8 ? KvFormat::Q8 : KvFormat::Act, spec.W = 64, spec.has_qsa = true, spec.qsa_d = 24;
             const KvPagePool direct(spec, 8 * kKvPageSize, false, 0), small(spec, 8 * kKvPageSize, false, 5 << 10),
                 usual(spec, 8 * kKvPageSize, false);
             const size_t e = act == kernels::Act::F32 ? 4 : 2;
@@ -802,7 +802,7 @@ void test_pool_exhaustion_no_crash() {
     KvPoolSpec spec;
     spec.n_attn_layers = 1;
     spec.act = kernels::Act::BF16;
-    spec.kv_q8 = true;
+    spec.kv = KvFormat::Q8;
     spec.W = 256;
     KvPagePool pool(spec, /*pool_capacity_tokens=*/1024, /*precommit=*/false);
 

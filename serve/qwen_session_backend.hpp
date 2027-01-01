@@ -23,7 +23,7 @@ public:
     using Snapshot = typename Traits::Snapshot;
     // mtp_vocab: the draft's vocabulary (Session::set_mtp_vocab), 0 = the whole one.
     // precision: the kernel-step choices (runtime/qwen4exp.hpp PrecisionOptions; all exact by default).
-    // kv: the attention layers' K/V cache format (runtime/qwen4exp.hpp KvFormat).
+    // kv: the attention layers' K/V cache format (common/kv_format.hpp).
     // n_seqs: conversations held at once (Session's slots).
     // pool_capacity: shared KvPagePool capacity in tokens (0 = capacity * n_seqs).
     QwenSessionBackend(const Model &model, int64_t capacity, int64_t chunk, bool use_mtp = true,

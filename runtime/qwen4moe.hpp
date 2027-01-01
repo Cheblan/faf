@@ -485,6 +485,7 @@ struct Qwen4MoeSeqState {
 
 class Qwen4MoeSession {
 public:
+    static constexpr bool kHasRot6 = false;  // the attention paths for KvFormat::Rot6 are still missing
     // One serving slot = one Qwen4MoeSeqState; n_slots >= 1 (today's server: n_slots 1, the forward API is
     // unchanged; the multi-sequence build addresses slots by run). mtp: keep the MTP draft head's state (its KV
     // cache, filled for every position a forward runs) so forward_mtp can draft; needs a model with the head.

@@ -16,7 +16,7 @@ namespace faf {
 class Mistral5Backend : public LmBackend {
 public:
     Mistral5Backend(const Mistral5Model &model, int64_t capacity, int64_t chunk, bool use_mtp = true,
-                    int64_t n_seqs = 1, int64_t pool_capacity = 0, bool kv_q8 = false);
+                    int64_t n_seqs = 1, int64_t pool_capacity = 0, KvFormat kv = KvFormat::Act);
 
     Mistral5Session &session() { return *session_; }
     void set_draft_vocab_filter(std::string f) { draft_vocab_filter_ = std::move(f); }

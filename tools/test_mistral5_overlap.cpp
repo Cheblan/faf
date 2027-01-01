@@ -170,7 +170,8 @@ void keep_state(std::vector<Record> &out, const std::string &what, const Mistral
 std::vector<Record> run(const Mistral5Model &model, const std::string &tag, int slots, bool kv_q8, bool replay, bool on,
                         const std::vector<int> &row_counts) {
     setenv(replay ? "FAF_M5_BATCH_REPLAY" : "FAF_M5_OVERLAP", on ? "1" : "0", 1);
-    Mistral5Session sess(model, /*capacity=*/512, /*max_chunk=*/256, slots, /*use_mtp=*/false, /*pool_capacity=*/0, kv_q8);
+    Mistral5Session sess(model, /*capacity=*/512, /*max_chunk=*/256, slots, /*use_mtp=*/false,
+                         /*pool_capacity=*/0, kv_q8 ? KvFormat::Q8 : KvFormat::Act);
     const int64_t vocab = model.dims().vocab;
     std::mt19937 rng(7);
     auto ids = [&](int n) {
@@ -215,7 +216,7 @@ enum class Extra { None, Ablit, Lora };
 std::vector<Record> run_pause(const Mistral5Model &model, const std::string &tag, bool kv_q8, bool ablit,
                               const std::vector<int> &chunks, bool pause) {
     Mistral5Session sess(model, /*capacity=*/4096, /*max_chunk=*/2048, /*n_seqs=*/4, /*use_mtp=*/true,
-                         /*pool_capacity=*/0, kv_q8);
+                         /*pool_capacity=*/0, kv_q8 ? KvFormat::Q8 : KvFormat::Act);
     const auto &dm = model.dims();
     if (ablit) {  // for slot 0 only, switched before every call as the arbiter does
         AblitSpec a;
@@ -320,7 +321,7 @@ int pause_errors(const Mistral5Model &model, bool kv_q8) {
     };
     // The pool holds slot 0's prompt, slot 1 and little else.
     Mistral5Session sess(model, /*capacity=*/4096, /*max_chunk=*/2048, /*n_seqs=*/3, /*use_mtp=*/true,
-                         /*pool_capacity=*/1024, kv_q8);
+                         /*pool_capacity=*/1024, kv_q8 ? KvFormat::Q8 : KvFormat::Act);
     std::vector<Record> want, got;
     keep(want, "logits", sess.forward(prompt, 1, 0));
     keep_state(want, "", sess, model, 0);

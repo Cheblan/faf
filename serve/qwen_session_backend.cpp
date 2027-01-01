@@ -175,14 +175,14 @@ std::string QwenSessionBackend<Traits>::state_fingerprint() const {
                       (unsigned long long)model_.lora_fingerprint());
         lora_tag = lbuf;
     }
-    // 8-bit K/V (" kv8"): another state layout - a BF16 entry is dropped at load, never misread (nothing for the
-    // activation dtype's K/V, so those entries stay valid).
+    // The K/V format (" kv8", " rot6.1"): another state layout - a BF16 entry is dropped at load, never misread
+    // (nothing for the activation dtype's K/V, so those entries stay valid).
     char buf[256];
     const int n = std::snprintf(buf, sizeof buf, "%s-state-v2 %s layout-%016llx %s L%lld%s%s%s%s%s%s%s",
                                 Traits::kArchName, f.meta("source_fingerprint").c_str(), (unsigned long long)layout_hash_,
                                 kernels::act_name(model_.act()), (long long)model_.dims().layers,
                                 session_->has_mtp() ? " mtp" : "", yarn, prec.c_str(),
-                                session_->kv_format() == KvFormat::Q8 ? " kv8" : "", cal.c_str(), unc.c_str(),
+                                kv_format_names(session_->kv_format()).qwen_tag, cal.c_str(), unc.c_str(),
                                 lora_tag.c_str());
     FAF_CHECK(n > 0 && n < (int)sizeof buf, Traits::kClassName, "::state_fingerprint: ", n, " characters, expected < ", sizeof buf);
     return buf;

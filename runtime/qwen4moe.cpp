@@ -623,7 +623,7 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
                                  int64_t pool_capacity)
     : m_(model), capacity_(capacity), max_tokens_(max_tokens), prefill_math_(prefill_math), kv_format_(kv),
       mtp_(mtp), ple_prefetcher_(2) {
-    FAF_CHECK(kv == KvFormat::Act || kv == KvFormat::Q8, "Qwen4MoeSession: unknown KV format ", (int)kv);
+    check_kv_format("Qwen 4", kv, kHasRot6);
     FAF_CHECK(prefill_math == PrefillMath::WmmaBf16,
                 "Qwen4MoeSession: unknown prefill math ", (int)prefill_math);
     FAF_CHECK(!mtp || model.has_mtp(), "Qwen4MoeSession: MTP asked for, but the loaded weights have no MTP head "
@@ -663,7 +663,7 @@ Qwen4MoeSession::Qwen4MoeSession(const Qwen4MoeModel &model, int64_t capacity, i
     KvPoolSpec pool_spec;
     pool_spec.n_attn_layers = n_attn;
     pool_spec.act = m_.act();
-    pool_spec.kv_q8 = q8;
+    pool_spec.kv = kv;
     pool_spec.W = W;
     pool_spec.has_qsa = true;
     pool_spec.qsa_d = D.idx_d;

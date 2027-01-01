@@ -16,9 +16,9 @@
 namespace faf {
 
 Mistral5Backend::Mistral5Backend(const Mistral5Model &model, int64_t capacity, int64_t chunk, bool use_mtp,
-                                 int64_t n_seqs, int64_t pool_capacity, bool kv_q8)
+                                 int64_t n_seqs, int64_t pool_capacity, KvFormat kv)
     : model_(model), n_seqs_(n_seqs), mtp_(use_mtp && model.has_mtp()) {
-    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_, pool_capacity, kv_q8);
+    session_ = std::make_unique<Mistral5Session>(model_, capacity, chunk, n_seqs_, mtp_, pool_capacity, kv);
     snapshots_.resize(static_cast<size_t>(n_seqs_));
     snap_valid_.resize(static_cast<size_t>(n_seqs_));
     for (int64_t s = 0; s < n_seqs_; ++s) {
@@ -762,7 +762,7 @@ std::string Mistral5Backend::state_fingerprint() const {
     char buf[224];
     const int n = std::snprintf(buf, sizeof buf, "mistral5-state-v1 %s w-%016llx %s %s B%lld%s%s %s%s", pack.c_str(),
                                 static_cast<unsigned long long>(wh), kernels::act_name(model_.act()),
-                                session_->kv_q8() ? "kv-q8" : "kv-bf16",
+                                kv_format_names(session_->kv_format()).mistral_tag,
                                 static_cast<long long>(model_.dims().n_blocks), mtp_ ? " mtp" : "",
                                 model_.has_vision() ? " vis" : "", prec.c_str(),
                                 ablit_ ? (ablit_per_request_ ? " uncensor-req" : " uncensor") : "");
@@ -789,7 +789,7 @@ std::string Mistral5Backend::describe() const {
     std::string s = "Mistral5Backend (" + pack + ", " + std::to_string(model_.dims().n_blocks) + " blocks, layout " +
                     f.summarize_layout() + ", " +
                     std::to_string(n_seqs_) + " seqs, cap=" + std::to_string(capacity()) + ", kv=" +
-                    (session_->kv_q8() ? "q8" : "bf16") + ", mtp=" + (mtp_ ? "on" : "off");
+                    kv_format_name(session_->kv_format()) + ", mtp=" + (mtp_ ? "on" : "off");
     if (mtp_ && model_.has_draft_head_2s()) s += ", 2s-pca";
     if (mtp_ && !draft_vocab_filter_.empty()) s += ", filter=" + draft_vocab_filter_;
     if (model_.has_lm_head_rabitq()) s += ", lm_head_rabitq";

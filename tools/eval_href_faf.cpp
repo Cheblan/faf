@@ -80,7 +80,7 @@ int main(int argc, char **argv) {
         else if (a == "--precision" && i + 1 < argc) prec_str = argv[++i];
     }
     FAF_CHECK(!weights_path.empty() && !ngram_path.empty() && !ids_path.empty() && !ref_path.empty(),
-                "Usage: eval_href_faf --weights W --ngram N --ids IDS.bin --ref REF.href [--seq 2048] [--chunk 24] [--kv q8|bf16] [--precision prod|exact]");
+                "Usage: eval_href_faf --weights W --ngram N --ids IDS.bin --ref REF.href [--seq 2048] [--chunk 24] [--kv q8|bf16|rot6] [--precision prod|exact]");
 
     // Read IDs
     FILE *fids = std::fopen(ids_path.c_str(), "rb");

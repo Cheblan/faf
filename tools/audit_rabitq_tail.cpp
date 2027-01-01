@@ -1012,7 +1012,7 @@ struct Mistral5Runner {
 
     explicit Mistral5Runner(const Config &cfg)
         : model(cfg.weights, kernels::Act::BF16, false, ""),
-          sess(model, 36000, 4096, 1, true, 0, true),
+          sess(model, 36000, 4096, 1, true, 0, KvFormat::Q8),
           tok(cfg.tokenizer) {
         valid_n = std::min<int64_t>(tok.size(), model.dims().vocab);
         std::vector<uint16_t> e_bf16;

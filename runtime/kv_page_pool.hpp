@@ -5,8 +5,10 @@
 // Each physical page `pid` holds `kKvPageSize` (256) sequence positions for all full-attention layers,
 // QSA block keys (64 blocks of 4 tokens per page), and optional MTP attention K/V + block keys.
 // `kKvPageSize = 256` divides both `kKv8Group = 32` and `kQsaBlock = 4` cleanly, so no KV8 group or
-// QSA block ever crosses a page boundary.
+// QSA block ever crosses a page boundary. rot6 rows stand alone.
 
+#include "common/check.hpp"
+#include "common/kv_format.hpp"
 #include "common/kv_pool_error.hpp"
 #include "kernels/kv8.hpp"
 #include "kernels/types.hpp"
@@ -26,7 +28,7 @@ namespace faf::runtime {
 struct KvPoolSpec {
     int n_attn_layers = 0;
     kernels::Act act = kernels::Act::BF16;
-    bool kv_q8 = false;
+    KvFormat kv = KvFormat::Act;  // Q8: the MTP layer stays in act. Rot6: both, BF16 act and heads of 256 only
     int64_t W = 0;            // Hk * D values per row
     bool has_qsa = false;
     int64_t qsa_d = 0;        // indexer head dim (multiple of 8)
@@ -79,20 +81,25 @@ public:
 
     // Base pointers for page 0 of each array; page `pid` is at `+ (int64_t)pid * page_bytes_`.
     uint8_t *slab_base() const { return slab_.get(); }
-    uint8_t *attn_kv_base(int attn_idx) const { return slab_.get() + attn_kv_off_[(size_t)attn_idx]; }
-    uint8_t *attn_k_base(int attn_idx) const { return slab_.get() + attn_k_off_[(size_t)attn_idx]; }
-    uint8_t *attn_v_base(int attn_idx) const { return slab_.get() + attn_v_off_[(size_t)attn_idx]; }
+    // Each throws for an array the pool's format doesn't have: Q8 and Rot6 keep a layer's K and V in one store
+    // (attn_kv_base: kv8_bytes / rot6_bytes), Act in two arrays (attn_k_base, attn_v_base). The MTP layer: mtp_kv_base
+    // with Rot6, else mtp_k_base and mtp_v_base.
+    uint8_t *attn_kv_base(int attn_idx) const { return slab_.get() + attn_kv_offset(attn_idx); }
+    uint8_t *attn_k_base(int attn_idx) const { return slab_.get() + attn_k_offset(attn_idx); }
+    uint8_t *attn_v_base(int attn_idx) const { return slab_.get() + attn_v_offset(attn_idx); }
     uint8_t *attn_bk_base(int attn_idx) const { return slab_.get() + attn_bk_off_[(size_t)attn_idx]; }
-    uint8_t *mtp_k_base() const { return slab_.get() + mtp_k_off_; }
-    uint8_t *mtp_v_base() const { return slab_.get() + mtp_v_off_; }
+    uint8_t *mtp_kv_base() const { return slab_.get() + mtp_kv_offset(); }
+    uint8_t *mtp_k_base() const { return slab_.get() + mtp_k_offset(); }
+    uint8_t *mtp_v_base() const { return slab_.get() + mtp_v_offset(); }
     uint8_t *mtp_bk_base() const { return slab_.get() + mtp_bk_off_; }
 
-    size_t attn_kv_offset(int attn_idx) const { return attn_kv_off_[(size_t)attn_idx]; }
-    size_t attn_k_offset(int attn_idx) const { return attn_k_off_[(size_t)attn_idx]; }
-    size_t attn_v_offset(int attn_idx) const { return attn_v_off_[(size_t)attn_idx]; }
+    size_t attn_kv_offset(int attn_idx) const { return layer_offset(attn_kv_off_, attn_idx, "one K/V store"); }
+    size_t attn_k_offset(int attn_idx) const { return layer_offset(attn_k_off_, attn_idx, "a K array"); }
+    size_t attn_v_offset(int attn_idx) const { return layer_offset(attn_v_off_, attn_idx, "a V array"); }
     size_t attn_bk_offset(int attn_idx) const { return attn_bk_off_[(size_t)attn_idx]; }
-    size_t mtp_k_offset() const { return mtp_k_off_; }
-    size_t mtp_v_offset() const { return mtp_v_off_; }
+    size_t mtp_kv_offset() const { return mtp_offset(true, mtp_kv_off_); }
+    size_t mtp_k_offset() const { return mtp_offset(false, mtp_k_off_); }
+    size_t mtp_v_offset() const { return mtp_offset(false, mtp_v_off_); }
     size_t mtp_bk_offset() const { return mtp_bk_off_; }
 
     // Bytes per token across all pooled arrays (for memory_plan estimates).
@@ -109,6 +116,13 @@ public:
     // whole windows (copy_spans). The caller synchronizes the stream at the end.
     void copy_kv8(const std::vector<int32_t> &bt, int attn_idx, uint8_t *&cur, int64_t n, int64_t from, int64_t W,
                   bool to_host, hipStream_t stream) const;
+    // Rows [from, n) of a Rot6 store (attn_kv_base or mtp_kv_base): K codes, V codes, then the scales of whole groups
+    // of 4 rows - a copy works in units of 16 bytes - from the group of `from` to that of n - 1. The rows before `from`
+    // are the base state's own, so loading them changes nothing; those from n on are saved as zeros (an export waits
+    // for the stream to do that), so the bytes depend on the state alone. rot6_state_bytes: the size.
+    void copy_rot6(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from, int64_t W,
+                   bool to_host, hipStream_t stream) const;
+    static size_t rot6_state_bytes(int64_t n, int64_t from, int64_t W);
     void copy_plain_kv(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from,
                        size_t row_bytes, bool to_host, hipStream_t stream, const char *what) const;
     void copy_block_keys(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t b0, int64_t b1,
@@ -123,9 +137,21 @@ private:
     std::vector<size_t> attn_k_off_;
     std::vector<size_t> attn_v_off_;
     std::vector<size_t> attn_bk_off_;
+    size_t mtp_kv_off_ = 0;
     size_t mtp_k_off_ = 0;
     size_t mtp_v_off_ = 0;
     size_t mtp_bk_off_ = 0;
+
+    size_t layer_offset(const std::vector<size_t> &off, int i, const char *what) const {
+        FAF_CHECK(i >= 0 && (size_t)i < off.size(), "KvPagePool: attention layer ", i, " has no ", what, " (format ",
+                  kv_format_name(spec_.kv), ", ", spec_.n_attn_layers, " layers)");
+        return off[(size_t)i];
+    }
+    size_t mtp_offset(bool one_store, size_t off) const {
+        FAF_CHECK(one_store == (spec_.kv == KvFormat::Rot6), "KvPagePool: the MTP layer's K/V in format ",
+                  kv_format_name(spec_.kv), one_store ? " is not one store" : " is one store, not two arrays");
+        return off;
+    }
 
     DeviceBuffer<uint8_t> slab_;
 

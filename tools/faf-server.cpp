@@ -734,6 +734,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     precision.gdn = kernels::DrPrecision::Exact;
     precision.attention = kernels::AttnPrecision::Exact;
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));  // an unknown value fails startup
+    // Before the weights load.
+    check_kv_format(is_qwen4_moe ? "Qwen 4" : "Qwen 3.8", kv_format, BackendT::Session::kHasRot6);
     cfg.chat_template = is_qwen4_moe ? ChatTemplate::Qwen4 : ChatTemplate::FlashNext;
     const bool use_mtp = settings.on("mtp");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
@@ -1205,6 +1207,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
              ? "+q6_dense_ks1"
              : "") +
         lora_key +
+        (kv_format == KvFormat::Rot6 ? kv_format_names(kv_format).calib_key : "") +  // bf16 and q8 share a profile
         "+solo16";  // the solo verify grid covers 1..16 rows (deeper MTP chains): older 1..12/1..8 caches recalibrate once
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
@@ -1371,6 +1374,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.model_aliases = settings.text("model-aliases");
     cfg.uncensor_model_id = cfg.model_id + "-ablit";
     cfg.api_key = settings.text("api-key");
+    const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
+    check_kv_format("Mistral 5", kv_format, Mistral5Session::kHasRot6);  // before the weights load
     const int64_t slot_capacity = settings.integer("slot-capacity");
     const int64_t total_capacity = settings.integer("total-capacity");
     const int64_t chunk = (settings.setting("chunk").source == "default") ? 16384 : settings.integer("chunk");
@@ -1523,10 +1528,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         }
     }
 
-    const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
-    const bool kv_q8 = (kv_format == KvFormat::Q8);
     const kernels::AttnPrecision attn_prec = kernels::AttnPrecision::Exact;
-    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
+    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_format);
     backend.set_precision(attn_prec);
     backend.set_draft_vocab_filter(filter_spec.canonical);
     backend.set_ablit(ablit_spec);
@@ -1536,7 +1539,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
          cfg.uncensor_model_id.c_str(), uncensor_spec_path.c_str(),
          (long long)ablit_spec.hidden, ablit_spec.attn_w.size());
     slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s, %s pool tokens, max %s/slot, %lld slots)",
-         kv_q8 ? "q8" : "bf16",
+         kv_format_name(kv_format),
          fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
          fmt_n(slot_capacity).c_str(), (long long)total_slots);
 
@@ -1707,7 +1710,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         vocab_filter::cache_key(filter_spec, compact_ids) +
         (model.has_draft_head_2s() ? "+2s_r512_m512" : "") +
         lm_rq_key +
-        (kv_q8 ? "+kvq8" : "") +
+        kv_format_names(kv_format).calib_key +
         (model.lora_fingerprint() != 0 ? [&] { char b[32]; std::snprintf(b, sizeof b, "+lora_%016llx", (unsigned long long)model.lora_fingerprint()); return std::string(b); }() : std::string()) +
         "+mistral5_solo16_batch16";
 
@@ -1775,7 +1778,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         if (server_ptr) server_ptr->stop();
     };
     const uint64_t m5_slot_bytes = backend.state_bytes_at(slot_capacity);
-    const std::string m5_kv_name = kv_q8 ? "q8" : "bf16";
+    const std::string m5_kv_name = kv_format_name(kv_format);
     const uint64_t m5_ram_margin = cache_opts.ram_margin;
     cfg.memory_breakdown = [&model, m5_ram_margin, m5_slot_bytes, total_slots, slot_capacity, total_capacity,
                             m5_kv_name, mem_spares_off, mem_ram_tier_off]() {

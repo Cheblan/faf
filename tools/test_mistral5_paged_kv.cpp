@@ -134,7 +134,7 @@ void test_shuffled_paged_kernels() {
     runtime::KvPoolSpec spec;
     spec.n_attn_layers = 1;
     spec.act = Act::BF16;
-    spec.kv_q8 = false;
+    spec.kv = KvFormat::Act;
     spec.W = D;
     spec.has_qsa = true;
     spec.qsa_d = D_idx;
@@ -235,7 +235,7 @@ void test_shuffled_paged_kernels() {
     // Shuffled physical pages test for dsa_mqa_attention_kv8 (T=4 sparse & T=32 sparse at pos0=2400)
     {
         runtime::KvPoolSpec qspec = spec;
-        qspec.kv_q8 = true;
+        qspec.kv = KvFormat::Q8;
         runtime::KvPagePool qpool_contig(qspec, P);
         runtime::KvPagePool qpool_shuf(qspec, P);
         std::vector<int32_t> bt_contig(bt.size());
@@ -334,7 +334,7 @@ void test_pool_cow_and_delta() {
     runtime::KvPoolSpec spec;
     spec.n_attn_layers = 1;
     spec.act = Act::BF16;
-    spec.kv_q8 = false;
+    spec.kv = KvFormat::Act;
     spec.W = 256;
     spec.has_qsa = true;
     spec.qsa_d = 128;
@@ -411,7 +411,7 @@ void test_pool_cow_and_delta() {
     {
         runtime::KvPoolSpec qspec = spec;
         qspec.n_attn_layers = 8;
-        qspec.kv_q8 = true;
+        qspec.kv = KvFormat::Q8;
         runtime::KvPagePool qpool(qspec, 4096LL * runtime::kKvPageSize);
         FAF_CHECK(qpool.page_bytes() == 1984ULL * 1024ULL, "kv_q8 page_bytes expected 1984 KiB, got ",
                     qpool.page_bytes());
@@ -421,10 +421,11 @@ void test_pool_cow_and_delta() {
 }
 
 void test_decode_batch(const Mistral5Model &model, bool kv_q8) {
+    const KvFormat kv = kv_q8 ? KvFormat::Q8 : KvFormat::Act;
     constexpr int slots = 8;
     const int64_t vocab = model.dims().vocab;
-    Mistral5Backend solo(model, 2304, 512, true, slots, 0, kv_q8);
-    Mistral5Backend batch(model, 2304, 512, true, slots, 0, kv_q8);
+    Mistral5Backend solo(model, 2304, 512, true, slots, 0, kv);
+    Mistral5Backend batch(model, 2304, 512, true, slots, 0, kv);
     // Cross a KV8 group, a physical page and the dense-to-sparse DSA transition in different slots.
     const int lengths[slots] = {31, 255, 17, 127, 2047, 2050, 62, 512};
     for (int seq = 0; seq < slots; ++seq) {
@@ -733,8 +734,8 @@ void test_with_weights(const std::string &weights_path) {
     // 5. kv_q8 = true: prefill vs 1by1, partial keep_verify across pos=32 & 256, and delta export/import at from=256 & 100
     {
         // 5a. Prefill T=128 vs 1by1
-        Mistral5Session s_pf(model, cap, 512, 1, false, pool_cap, /*kv_q8=*/true);
-        Mistral5Session s_1b1(model, cap, 512, 1, false, pool_cap, /*kv_q8=*/true);
+        Mistral5Session s_pf(model, cap, 512, 1, false, pool_cap, KvFormat::Q8);
+        Mistral5Session s_1b1(model, cap, 512, 1, false, pool_cap, KvFormat::Q8);
         std::vector<int32_t> prompt(128);
         for (int i = 0; i < 128; ++i) prompt[i] = 100 + (i * 37) % 10000;
         const auto lg_pf = s_pf.forward(prompt, 1, 0);
@@ -745,8 +746,8 @@ void test_with_weights(const std::string &weights_path) {
         std::printf("[PASS] kv_q8 prefill_vs_1by1 (T=128): cosine=%.6f\n", cos);
 
         // 5b. Partial keep_verify across pos=30..36 (kKv8Group=32) and pos=254..260 (page=256) vs raw reference
-        Mistral5Session s_ver(model, cap, 512, 1, true, pool_cap, /*kv_q8=*/true);
-        Mistral5Session s_raw(model, cap, 512, 1, true, pool_cap, /*kv_q8=*/true);
+        Mistral5Session s_ver(model, cap, 512, 1, true, pool_cap, KvFormat::Q8);
+        Mistral5Session s_raw(model, cap, 512, 1, true, pool_cap, KvFormat::Q8);
         const int64_t init_free = s_ver.kv_pool_free_pages();
         std::vector<int32_t> p30(30);
         for (int i = 0; i < 30; ++i) p30[i] = 200 + i;
@@ -775,10 +776,10 @@ void test_with_weights(const std::string &weights_path) {
         std::printf("[PASS] kv_q8 verify_rollback across pos=32 and pos=256 (0-ULP exact vs raw, 0 leaks)\n");
 
         // 5c. Full & delta export_snapshot / import_state at from=256 and from=100 (from % 32 != 0)
-        Mistral5Backend be_ref(model, cap, 512, true, 1, pool_cap, /*kv_q8=*/true);
-        Mistral5Backend be_full(model, cap, 512, true, 1, pool_cap, /*kv_q8=*/true);
-        Mistral5Backend be_d256(model, cap, 512, true, 1, pool_cap, /*kv_q8=*/true);
-        Mistral5Backend be_d100(model, cap, 512, true, 1, pool_cap, /*kv_q8=*/true);
+        Mistral5Backend be_ref(model, cap, 512, true, 1, pool_cap, KvFormat::Q8);
+        Mistral5Backend be_full(model, cap, 512, true, 1, pool_cap, KvFormat::Q8);
+        Mistral5Backend be_d256(model, cap, 512, true, 1, pool_cap, KvFormat::Q8);
+        Mistral5Backend be_d100(model, cap, 512, true, 1, pool_cap, KvFormat::Q8);
 
         std::vector<int32_t> p512(512);
         for (int i = 0; i < 512; ++i) p512[i] = 300 + (i * 29) % 8000;
@@ -826,7 +827,7 @@ void test_with_weights(const std::string &weights_path) {
 
     // 6. A restore ends the snapshots past it, also once the sequence has grown past them again with other tokens
     for (const bool kv_q8 : {false, true}) {
-        Mistral5Backend be(model, cap, 512, true, 2, pool_cap, kv_q8);
+        Mistral5Backend be(model, cap, 512, true, 2, pool_cap, kv_q8 ? KvFormat::Q8 : KvFormat::Act);
         const auto run = [&](int seq, int64_t n, int32_t id) {
             return be.forward_rows(seq, std::vector<int32_t>(static_cast<size_t>(n), id), 1, false, 0).full;
         };
@@ -863,8 +864,8 @@ void eval_kv8_kld(const std::string &weights_path, const std::string &tok_path, 
     const int64_t chunk = 256;
     const int64_t cap = N + chunk;
 
-    Mistral5Session s_bf16(model, cap, chunk, 1, false, cap, /*kv_q8=*/false);
-    Mistral5Session s_q8(model, cap, chunk, 1, false, cap, /*kv_q8=*/true);
+    Mistral5Session s_bf16(model, cap, chunk, 1, false, cap, KvFormat::Act);
+    Mistral5Session s_q8(model, cap, chunk, 1, false, cap, KvFormat::Q8);
 
     double nll_bf16 = 0.0, nll_q8 = 0.0;
     double kld_all = 0.0, kld_dense = 0.0, kld_sparse = 0.0;

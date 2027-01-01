@@ -70,7 +70,7 @@ void usage(const char *prog) {
               << "Options:\n"
               << "  --chunk N                   Prefill chunk size (default: 8192)\n"
               << "  --batch-rows N              LM-head rows per kernel launch (default: 64)\n"
-              << "  --kv q8|bf16                KV cache format (default: q8)\n"
+              << "  --kv q8|bf16|rot6           KV cache format (default: q8)\n"
               << "  --gdn-precision half-u|half|fast|exact   [retired/ignored; always uses exact Option 1B]\n"
               << "  --attention-precision fast|exact         [retired/ignored; always uses bf16x2]\n"
               << "  --act bf16|f32              Activation dtype (default: bf16)\n"
@@ -82,9 +82,7 @@ void usage(const char *prog) {
 }
 
 KvFormat parse_kv(const std::string &s) {
-    if (s == "q8") return KvFormat::Q8;
-    if (s == "bf16" || s == "act") return KvFormat::Act;
-    FAF_FAIL("dump_logits: unsupported --kv '", s, "' (expected q8|bf16)");
+    return s == "act" ? KvFormat::Act : parse_kv_format(s);
 }
 
 kernels::DrPrecision parse_gdn_prec(const std::string &s) {
@@ -247,7 +245,7 @@ void run_dump(const DumpConfig &cfg, const std::vector<Window> &wins) {
 
     std::cout << "dump_logits: weights=" << cfg.weights << " windows=" << wins.size()
               << " max_len=" << max_len << " chunk=" << cfg.chunk << " vocab=" << V
-              << " batch_rows=" << batch_rows << " kv=" << (cfg.kv == KvFormat::Q8 ? "q8" : "bf16")
+              << " batch_rows=" << batch_rows << " kv=" << kv_format_name(cfg.kv)
               << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
               << " gdn=" << (cfg.prec.gdn == kernels::DrPrecision::Fast ? "fast"
                              : cfg.prec.gdn == kernels::DrPrecision::Half ? "half"
@@ -339,13 +337,12 @@ void run_dump_mistral5(const DumpConfig &cfg, const std::vector<Window> &wins) {
 
     Mistral5Model model(cfg.weights, cfg.act);
     const int64_t V = model.dims().vocab;
-    const bool kv_q8 = (cfg.kv == KvFormat::Q8);
-    Mistral5Session session(model, cap, chunk, /*n_seqs=*/1, /*use_mtp=*/false, /*pool_capacity=*/0, kv_q8);
+    Mistral5Session session(model, cap, chunk, /*n_seqs=*/1, /*use_mtp=*/false, /*pool_capacity=*/0, cfg.kv);
     session.set_precision(cfg.prec.attention);
 
     std::cout << "dump_logits [mistral5]: weights=" << cfg.weights << " windows=" << wins.size()
               << " max_len=" << max_len << " chunk=" << chunk << " vocab=" << V
-              << " kv=" << (kv_q8 ? "q8" : "bf16") << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
+              << " kv=" << kv_format_name(cfg.kv) << " act=" << (cfg.act == kernels::Act::BF16 ? "bf16" : "f32")
               << " attention=" << (cfg.prec.attention == kernels::AttnPrecision::Fast ? "bf16" : "bf16x2")
               << std::endl;
 

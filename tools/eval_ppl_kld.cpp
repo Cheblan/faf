@@ -106,6 +106,7 @@ int main(int argc, char **argv) {
     std::string output_dir = "/models/ppl_kld_eval";
     int64_t num_eval_tokens = 2048;
     int64_t chunk_size = 16;
+    KvFormat kv_ref = KvFormat::Q8, kv = KvFormat::Q8;  // --kv-ref: the baseline's K/V cache, --kv: the candidate's
     bool uncensor = false;
     std::string uncensor_spec;
     // --lora DIR [--lora-scale S] (deprecated aliases: --lm-head-lora / --lm-head-lora-scale).
@@ -121,6 +122,8 @@ int main(int argc, char **argv) {
         else if (arg == "--text" && i + 1 < argc) text_path = argv[++i];
         else if (arg == "--tokens" && i + 1 < argc) num_eval_tokens = std::stoll(argv[++i]);
         else if (arg == "--chunk-size" && i + 1 < argc) { chunk_size = std::stoll(argv[++i]); if (chunk_size > 16) chunk_size = 16; }  // forward() caps n_logits at kMaxLogits=24
+        else if (arg == "--kv-ref" && i + 1 < argc) kv_ref = parse_kv_format(argv[++i]);
+        else if (arg == "--kv" && i + 1 < argc) kv = parse_kv_format(argv[++i]);
         else if (arg == "--output-dir" && i + 1 < argc) output_dir = argv[++i];
         else if (arg == "--uncensor") uncensor = true;
         else if (arg == "--uncensor-spec" && i + 1 < argc) uncensor_spec = argv[++i];
@@ -144,6 +147,8 @@ int main(int argc, char **argv) {
     if (uncensor) std::cout << "Uncensor spec       : " << (uncensor_spec.empty() ? "builtin" : uncensor_spec) << std::endl;
     if (!lora_dir.empty())
         std::cout << "LoRA                : " << lora_dir << " (strength " << lora_scale << ")" << std::endl;
+    std::cout << "K/V cache           : " << kv_format_name(kv_ref) << " (baseline), " << kv_format_name(kv)
+              << " (candidate)" << std::endl;
     std::cout << "Evaluation Corpus   : " << text_path << std::endl;
     std::cout << "Tokens to evaluate  : " << num_eval_tokens << " (chunk size: " << chunk_size << ")" << std::endl;
     std::cout << "Output Directory    : " << output_dir << std::endl;
@@ -175,7 +180,7 @@ int main(int argc, char **argv) {
         std::cout << "      Vocabulary size: " << V << " classes" << std::endl;
 
         Qwen4ExpSession session_q8(model_q8, num_eval_tokens + 128, num_eval_tokens + 128,
-                                   PrefillMath::WmmaBf16, false, KvFormat::Q8, 1);
+                                   PrefillMath::WmmaBf16, false, kv_ref, 1);
         PrecisionOptions prec;
         prec.gdn = kernels::DrPrecision::Exact;
         prec.attention = kernels::AttnPrecision::Exact;
@@ -231,7 +236,7 @@ int main(int argc, char **argv) {
         Qwen4ExpModel model_q6(weights_q6, ngram_path, kernels::Act::BF16, false,
                                8388608, 1.0f);
         Qwen4ExpSession session_q6(model_q6, num_eval_tokens + 128, num_eval_tokens + 128,
-                                   PrefillMath::WmmaBf16, false, KvFormat::Q8, 1);
+                                   PrefillMath::WmmaBf16, false, kv, 1);
         PrecisionOptions prec;
         prec.gdn = kernels::DrPrecision::Exact;
         prec.attention = kernels::AttnPrecision::Exact;

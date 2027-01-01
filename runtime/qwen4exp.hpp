@@ -22,6 +22,7 @@
 // Qwen4ExpSession is one conversation: KV cache + indexer block keys per attention layer, conv + recurrent
 // state per GDN layer, the PLE conv state and n-gram id history, the position.
 
+#include "common/kv_format.hpp"
 #include "kernels/embedding.hpp"
 #include "kernels/logits_topk.hpp"
 #include "kernels/logits_bias.hpp"
@@ -375,13 +376,6 @@ private:
 // runs the tower over these rows and scatters its merged rows at the image_token_id positions of ids -
 // the caller expands the placeholders first and pairs the call with set_positions (the (t,h,w) triples
 // of the image rows: t = the block start, h/w its within-block indices, the walk's rule).
-// The full-attention layers' K/V cache: in the activation dtype, or 8 bits (kernels/kv8.hpp). Q8 keeps ~56% of the
-// bytes; the rows of the newest incomplete 32-token group stay in a small tail in the activation dtype.
-// KvFormat; the attention layers' K/V cache format. The MTP head's own K/V stays in the activation dtype either way.
-enum class KvFormat { Act, Q8 };
-const char *kv_format_name(KvFormat f);  // "bf16" / "q8" (Act is named by the config as bf16)
-KvFormat parse_kv_format(const std::string &v);  // "bf16" -> Act, "q8" -> Q8; anything else throws
-
 // The model's dimensions from a faf file's header + index alone (no weights loaded): the layer count and the
 // attention / GDN kind pattern read off the tensors, the rest the qwen4exp family's fixed dims. The model's
 // loader uses it; so does the hand-off check, which needs the real layout without uploading 68 GB.
@@ -515,6 +509,7 @@ struct Qwen4ExpSeqState {
 // Runtime directional ablation spec (uncensor): per-layer weights + unit direction vector r [D.d].
 class Qwen4ExpSession {
 public:
+    static constexpr bool kHasRot6 = false;  // the attention paths for KvFormat::Rot6 are still missing
     // One serving slot = one Qwen4ExpSeqState; n_slots >= 1 (today's server: n_slots 1, the forward API is
     // unchanged; the multi-sequence build addresses slots by run). mtp: keep the MTP draft head's state (its KV
     // cache, filled for every position a forward runs) so forward_mtp can draft; needs a model with the head.

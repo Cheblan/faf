@@ -4,6 +4,7 @@
 #include "common/hip_check.hpp"
 #include "common/log.hpp"
 #include "kernels/copy_pieces.hpp"
+#include "kernels/rot6.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -30,6 +31,7 @@ struct PoolLayout {
     std::vector<size_t> attn_k_off;
     std::vector<size_t> attn_v_off;
     std::vector<size_t> attn_bk_off;
+    size_t mtp_kv_off = 0;
     size_t mtp_k_off = 0;
     size_t mtp_v_off = 0;
     size_t mtp_bk_off = 0;
@@ -58,16 +60,26 @@ PoolLayout compute_layout(const KvPoolSpec &spec) {
     }
 
     const size_t e = act_elem_bytes(spec.act);
+    (void)kv_format_name(spec.kv);  // an unknown format throws
+    const bool rot6 = spec.kv == KvFormat::Rot6;
+    if (rot6) {
+        FAF_CHECK(spec.act == kernels::Act::BF16, "KvPagePool: rot6 K/V needs BF16 activations, got ",
+                    kernels::act_name(spec.act));
+        FAF_CHECK(spec.W % kernels::kRot6Dim == 0 && (!spec.has_mtp || spec.mtp_W % kernels::kRot6Dim == 0),
+                    "KvPagePool: rot6 K/V needs heads of ", kernels::kRot6Dim, " values, got W = ", spec.W,
+                    ", mtp_W = ", spec.mtp_W);
+    }
     PoolLayout L;
     size_t cur = 0;
 
-    if (spec.kv_q8) {
+    if (spec.kv != KvFormat::Act) {
         L.attn_kv_off.resize((size_t)spec.n_attn_layers);
-        const size_t kv8_sz = kernels::kv8_bytes(kKvPageSize, spec.W);
+        const size_t kv_sz = rot6 ? kernels::rot6_bytes(kKvPageSize, spec.W / kernels::kRot6Dim)
+                                  : kernels::kv8_bytes(kKvPageSize, spec.W);
         for (int i = 0; i < spec.n_attn_layers; ++i) {
             cur = align_up(cur);
             L.attn_kv_off[(size_t)i] = cur;
-            cur += kv8_sz;
+            cur += kv_sz;
         }
     } else {
         L.attn_k_off.resize((size_t)spec.n_attn_layers);
@@ -94,13 +106,18 @@ PoolLayout compute_layout(const KvPoolSpec &spec) {
     }
 
     if (spec.has_mtp) {
-        const size_t mtp_kv_sz = (size_t)kKvPageSize * (size_t)spec.mtp_W * e;
         cur = align_up(cur);
-        L.mtp_k_off = cur;
-        cur += mtp_kv_sz;
-        cur = align_up(cur);
-        L.mtp_v_off = cur;
-        cur += mtp_kv_sz;
+        if (rot6) {
+            L.mtp_kv_off = cur;
+            cur += kernels::rot6_bytes(kKvPageSize, spec.mtp_W / kernels::kRot6Dim);
+        } else {
+            const size_t mtp_kv_sz = (size_t)kKvPageSize * (size_t)spec.mtp_W * e;
+            L.mtp_k_off = cur;
+            cur += mtp_kv_sz;
+            cur = align_up(cur);
+            L.mtp_v_off = cur;
+            cur += mtp_kv_sz;
+        }
         if (spec.mtp_has_qsa) {
             const size_t mtp_bk_sz = (size_t)spec.qsa_keys_per_page * (size_t)spec.mtp_qsa_d * e;
             cur = align_up(cur);
@@ -126,6 +143,7 @@ KvPagePool::KvPagePool(const KvPoolSpec &spec, int64_t pool_capacity_tokens, boo
     attn_k_off_ = std::move(L.attn_k_off);
     attn_v_off_ = std::move(L.attn_v_off);
     attn_bk_off_ = std::move(L.attn_bk_off);
+    mtp_kv_off_ = L.mtp_kv_off;
     mtp_k_off_ = L.mtp_k_off;
     mtp_v_off_ = L.mtp_v_off;
     mtp_bk_off_ = L.mtp_bk_off;
@@ -528,6 +546,41 @@ void KvPagePool::copy_kv8(const std::vector<int32_t> &bt, int attn_idx, uint8_t 
     pass(vc_off, (size_t)(G * W), "8-bit V codes");
     pass(vp_off, (size_t)G * nb * 4, "8-bit V params");
     copy_spans(spans, cur, to_host, stream);
+}
+
+size_t KvPagePool::rot6_state_bytes(int64_t n, int64_t from, int64_t W) {
+    if (n <= from) return 0;
+    constexpr int64_t G = kernels::kRot6ScaleGroup;
+    const int64_t H = W / kernels::kRot6Dim, scale_rows = (n + G - 1) / G * G - from / G * G;
+    return (size_t)((n - from) * H * (kernels::kRot6KRow + kernels::kRot6VRow) + scale_rows * H * 4);
+}
+
+void KvPagePool::copy_rot6(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from,
+                           int64_t W, bool to_host, hipStream_t stream) const {
+    FAF_CHECK(spec_.kv == KvFormat::Rot6 && W % kernels::kRot6Dim == 0, "KvPagePool::copy_rot6: format ",
+                kv_format_name(spec_.kv), ", W = ", W);
+    if (n <= from) return;
+    constexpr int64_t G = kernels::kRot6ScaleGroup;
+    const int64_t H = W / kernels::kRot6Dim, s0 = from / G * G, s1 = (n + G - 1) / G * G;
+    std::vector<Span> spans;
+    auto pass = [&](int64_t plane, int64_t r0, int64_t r1, int64_t row_bytes, const char *what) {
+        for (int64_t r = r0; r < r1;) {
+            const int64_t p = r >> kKvPageShift, rp = r & kKvPageMask, cnt = std::min(r1 - r, kKvPageSize - rp);
+            FAF_CHECK(p >= 0 && (size_t)p < bt.size(), "KvPagePool::copy_rot6: page ", p, " out of bounds (", bt.size(),
+                        ")");
+            spans.push_back({base + (size_t)bt[(size_t)p] * page_bytes_ + plane + rp * row_bytes,
+                             (size_t)(cnt * row_bytes), what});
+            r += cnt;
+        }
+    };
+    pass(0, from, n, H * kernels::kRot6KRow, "rot6 K codes");
+    pass(kernels::rot6_v_offset(kKvPageSize, H), from, n, H * kernels::kRot6VRow, "rot6 V codes");
+    pass(kernels::rot6_scale_offset(kKvPageSize, H), s0, s1, H * 4, "rot6 scales");
+    copy_spans(spans, cur, to_host, stream);
+    if (to_host && s1 > n) {
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "KvPagePool::copy_rot6");
+        std::memset(cur - (s1 - n) * H * 4, 0, (size_t)((s1 - n) * H * 4));
+    }
 }
 
 void KvPagePool::copy_plain_kv(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from,

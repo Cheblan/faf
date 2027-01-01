@@ -138,7 +138,7 @@ struct Record {
 std::vector<Record> run(const Mistral5Model &model, bool kv_q8, bool overlap) {
     setenv("FAF_M5_PREFILL_OVERLAP", overlap ? "1" : "0", 1);  // read when the session is made
     Mistral5Session sess(model, /*capacity=*/1024, /*max_chunk=*/640, /*n_seqs=*/1, /*use_mtp=*/false,
-                         /*pool_capacity=*/0, kv_q8);
+                         /*pool_capacity=*/0, kv_q8 ? KvFormat::Q8 : KvFormat::Act);
     std::mt19937 rng(7);
     std::vector<Record> out;
     auto keep = [&](const std::string &what, const void *p, size_t n) {

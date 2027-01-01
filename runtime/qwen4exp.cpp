@@ -481,17 +481,6 @@ void Qwen4ExpSession::set_precision(const PrecisionOptions &p) {
     precision_ = p;
 }
 
-const char *kv_format_name(KvFormat f) {
-    FAF_CHECK(f == KvFormat::Act || f == KvFormat::Q8, "kv_format_name: unknown KvFormat ", (int)f);
-    return f == KvFormat::Q8 ? "q8" : "bf16";
-}
-
-KvFormat parse_kv_format(const std::string &v) {
-    if (v == "bf16") return KvFormat::Act;
-    if (v == "q8") return KvFormat::Q8;
-    FAF_FAIL("parse_kv_format: '", v, "', expected bf16 or q8");
-}
-
 // --------------------------------------------------------------------------- the unified K/V reservation (L2a)
 int64_t qwen4exp_routed_experts(const FafTensor *gate_up, const Qwen4ExpDims &D, bool shared_separate,
                                 const std::string &where) {
@@ -651,7 +640,7 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
                                  int64_t pool_capacity)
     : m_(model), capacity_(capacity), max_tokens_(max_tokens), prefill_math_(prefill_math), kv_format_(kv),
       mtp_(mtp), ple_prefetcher_(2) {
-    FAF_CHECK(kv == KvFormat::Act || kv == KvFormat::Q8, "Qwen4ExpSession: unknown KV format ", (int)kv);
+    check_kv_format("Qwen 3.8", kv, kHasRot6);
     FAF_CHECK(prefill_math == PrefillMath::WmmaBf16,
                 "Qwen4ExpSession: unknown prefill math ", (int)prefill_math);
     FAF_CHECK(!mtp || model.has_mtp(), "Qwen4ExpSession: MTP asked for, but the loaded weights have no MTP head "
@@ -691,7 +680,7 @@ Qwen4ExpSession::Qwen4ExpSession(const Qwen4ExpModel &model, int64_t capacity, i
     KvPoolSpec pool_spec;
     pool_spec.n_attn_layers = n_attn;
     pool_spec.act = m_.act();
-    pool_spec.kv_q8 = q8;
+    pool_spec.kv = kv;
     pool_spec.W = W;
     pool_spec.has_qsa = true;
     pool_spec.qsa_d = D.idx_d;

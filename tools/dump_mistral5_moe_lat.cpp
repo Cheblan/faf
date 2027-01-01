@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
 
     // Session sized tightly for 1 sequence of seq_len tokens (minimal KV pool memory!)
     Mistral5Session sess(model, /*capacity=*/seq_len + 64, /*max_chunk=*/seq_len, /*n_seqs=*/1,
-                         /*use_mtp=*/false, /*pool_capacity=*/0, /*kv_q8=*/false);
+                         /*use_mtp=*/false, /*pool_capacity=*/0, KvFormat::Act);
 
     std::vector<uint16_t> host_lat(static_cast<size_t>(seq_len * dm.exp_latent));
     std::vector<int32_t> host_ids32(static_cast<size_t>(seq_len * dm.top_k));
