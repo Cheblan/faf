@@ -426,6 +426,7 @@ faf_add_exe(test_ablit faf_serve_model)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_rot6_codec faf_formats faf_rocm)  # host only: HIP headers, no kernels
 faf_add_exe(test_rot6 faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_rot6_gqa faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_eviction faf_serve)
 faf_add_exe(test_share_prefill faf_serve)
 faf_add_exe(test_moe_hybrid faf_kernels faf_formats faf_runtime)
@@ -481,6 +482,7 @@ add_custom_target(tests DEPENDS
     test_kv_page_pool
     test_rot6_codec
     test_rot6
+    test_rot6_gqa
     test_kv_eviction
     test_share_prefill
     test_moe_hybrid

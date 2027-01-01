@@ -20,6 +20,7 @@
 // KV cache: [capacity, Hk, D] per layer for K and V, activation dtype.
 
 #include "kernels/kv8.hpp"   // Kv8View
+#include "kernels/rot6.hpp"  // Rot6View
 #include "kernels/types.hpp"
 #include "kernels/rope.hpp"  // MropePos (interleaved mRoPE triples)
 
@@ -148,6 +149,18 @@ void attention_wmma(const void *q, const void *gate, const void *k_cache, const 
 void attention_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s, float scale,
                     void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
                     AttnPrecision precision = AttnPrecision::Exact);
+// The same over a rot6 cache (kernels/rot6.hpp). q holds rotated rows (rot6_rotate), the gate is the model's; out is in
+// the model's basis, turned back before the gate. Every key comes from the store, the call's own rows too: commit them
+// first. The kernels and splits are BF16's for the same shape. copy_k / copy_v: rows [0, copy_rows) of the store
+// expanded by rot6_expand, copy_rows >= pos0 + T, read instead of the codes - the same output bits, so a caller may
+// decide by speed alone.
+struct Rot6Attention {
+    Rot6View kv;
+    const void *copy_k = nullptr, *copy_v = nullptr;
+    int64_t copy_rows = 0;
+};
+void attention_wmma(const void *q, const void *gate, const Rot6Attention &kv, const AttentionShape &s, float scale,
+                    void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream);
 size_t attention_gathered_wmma_workspace_bytes(const AttentionShape &s, int64_t sel_ld);
 void attention_gathered_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache,
                              int64_t capacity, const AttentionShape &s, const int32_t *sel, const int32_t *nsel,
@@ -159,6 +172,10 @@ void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv,
                              const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                              float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
                              AttnPrecision precision = AttnPrecision::Exact, int64_t out_t_pad = 0);
+void attention_gathered_wmma(const void *q, const void *gate, const Rot6Attention &kv, const AttentionShape &s,
+                             const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
+                             float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
+                             int64_t out_t_pad = 0);
 bool try_attention_kv8_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, const uint8_t *store, int64_t capacity,
                                   int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
                                   bool gather, int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes,

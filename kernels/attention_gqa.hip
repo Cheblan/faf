@@ -4,6 +4,7 @@
 #include "kernels/device_info.hpp"
 #include "kernels/kv8_math.hpp"
 #include "kernels/rope_math.hpp"
+#include "kernels/rot6_math.hpp"
 #include "kernels/wmma.hpp"
 
 #include <cmath>
@@ -293,6 +294,60 @@ __global__ void __launch_bounds__(kD) attention_combine_kernel(const float *ws, 
     store(out, t * Hq * kD + h * kD + d, (a / L) * (1.0f / (1.0f + expf(-g))));
 }
 
+__device__ __forceinline__ uint16_t bf16_to_f16_rtz(uint16_t bf) {
+    const uint32_t p = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float((uint32_t)bf << 16), 0.0f));
+    return (uint16_t)(p & 0xffffu);
+}
+
+// attention_combine_kernel for rotated sums, one wave per (token, query head): the same merge in the same order, then
+// the output turned back to the model's basis, and only then the gate. out_t_pad: as in the WMMA kernels below.
+__global__ void __launch_bounds__(32)
+    attention_rot6_finish_kernel(const float *ws, int64_t splits, const uint16_t *gate, int64_t q_ts, int64_t q_hs,
+                                 int64_t Hq, uint16_t *out, int64_t out_t_pad) {
+    __shared__ float wgt[kMaxSplits];
+    const int64_t h = blockIdx.x, t = blockIdx.y;
+    const float *p = ws + (t * Hq + h) * splits * (kD + 2);
+    const int lane = threadIdx.x;
+    float M = -INFINITY;
+    for (int64_t i = lane; i < splits; i += 32) M = fmaxf(M, p[i * (kD + 2)]);
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) M = fmaxf(M, __shfl_xor(M, s));
+    float r[8] = {};  // r[k]: the sum thread lane + 32 k of attention_combine_kernel holds
+    for (int64_t i = lane; i < splits; i += 32) {
+        const float mi = p[i * (kD + 2)], f = mi == -INFINITY ? 0.f : expf(mi - M);
+        wgt[i] = f;
+        float &x = r[(i >> 5) & 7];
+        x = fmaf(p[i * (kD + 2) + 1], f, x);
+    }
+#pragma unroll
+    for (int s = 4; s > 0; s >>= 1)
+#pragma unroll
+        for (int k = 0; k < s; ++k) r[k] += r[k + s];
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) r[0] += __shfl_xor(r[0], s);
+    const float L = r[0];
+    __syncthreads();  // wgt complete
+    float v[8] = {};  // rot6_math's wave layout: v[j + 4 half] is dim 128 half + 4 lane + j
+    for (int64_t i = 0; i < splits; ++i) {
+        const float wi = wgt[i], *a = p + i * (kD + 2) + 2 + 4 * lane;
+        if (wi != 0.f)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] = fmaf(a[j], wi, v[j]), v[4 + j] = fmaf(a[128 + j], wi, v[4 + j]);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = v[j] / L;
+    rot6_math::unrotate_wave(v, lane);
+    const uint16_t *g = gate + t * q_ts + h * q_hs + 4 * lane;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = 128 * (j >> 2) + (j & 3);
+        const uint16_t bf = f32_to_bf16_bits(v[j] * (1.0f / (1.0f + expf(-bf16_bits_to_f32(g[d])))));
+        const int64_t c = h * kD + 4 * lane + d;
+        if (out_t_pad > 0) out[((c >> 4) * out_t_pad + t) * 16 + (c & 15)] = bf16_to_f16_rtz(bf);
+        else out[t * Hq * kD + c] = bf;
+    }
+}
+
 // ---- attention on the matrix units (BF16, multi-token forwards) ----------------------------------
 
 // Block = kWWaves waves for one (split, KV head, token); all waves walk the split's keys together, 16 per tile, and
@@ -337,10 +392,6 @@ __device__ __forceinline__ float row_xor(float x) {
     static_assert(M > 0 && M < 16, "row_xor: a lane mask within one 16-lane row");
     return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x160 + M, 0xf, 0xf, false));
 }
-__device__ __forceinline__ uint16_t bf16_to_f16_rtz(uint16_t bf) {
-    const uint32_t p = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float((uint32_t)bf << 16), 0.0f));
-    return (uint16_t)(p & 0xffffu);
-}
 // A lane's K / V loads of the 16-key tile at t0 from the BF16 cache. row(j): key j's resolved row
 // (kv8_math::PlainReader::resolve), looked up before the tile, so no load here waits for a page id. Past the last key
 // K reads key t0 (its S is masked) and V is zero.
@@ -359,6 +410,79 @@ __device__ __forceinline__ void load_tile_resolved(const R &kv, Row &&row, int32
         va[i] = ja < end ? pa[4 * i] : make_uint4(0, 0, 0, 0);
         vb[i] = jb < end ? pb[4 * i] : make_uint4(0, 0, 0, 0);
     }
+}
+// rot6 K/V (kernels/rot6.hpp) in the kernels below: the BF16 control flow over the decoded rows, every row from the
+// store, the query's own too. Two readers that give the same bits - Rot6Rows decodes a tile's codes itself, Rot6Copy
+// reads rows rot6_expand decoded before. K, V and q are rotated, so these kernels always leave the unnormalized sums in
+// the workspace, one split or many, and attention_rot6_finish_kernel turns the output back before the gate.
+struct Rot6Copy : kv8_math::PlainReader<uint16_t> {};
+struct Rot6Rows : rot6_math::Rot6Reader {
+    static constexpr bool kRows = false;  // no exact rows: nothing here takes the 8-bit cache's branches
+    // As PlainReader::resolve: page id << 8 | row in the page, or the row itself without a table.
+    __device__ inline int32_t resolve(int32_t row) const {
+        return block_table ? (int32_t)((uint32_t)block_table[row >> 8] << 8 | (uint32_t)(row & 255)) : row;
+    }
+    __device__ inline const uint8_t *page_of(int32_t resolved) const {
+        return block_table ? store + (uint64_t)((uint32_t)resolved >> 8) * (uint32_t)page_stride : store;
+    }
+    __device__ inline uint32_t row_of(int32_t resolved) const {
+        return block_table ? (uint32_t)resolved & 255u : (uint32_t)resolved;
+    }
+};
+template <typename R>
+inline constexpr bool kRot6Codes = std::is_same_v<R, Rot6Rows>;
+template <typename R>
+inline constexpr bool kRotated = kRot6Codes<R> || std::is_same_v<R, Rot6Copy>;
+// A lane's codes of a 16-key tile, decoded only when the tile's turn comes, so its loads are in flight during the tile
+// before it: NK x 8 values of one K row, NV x 8 values of two V rows, and each row's scale word.
+template <int NK, int NV>
+struct Rot6Tile {
+    static constexpr int kWords = NK / 2 * 3;  // 16 codes are 3 words
+    static_assert(NK % 2 == 0, "a lane's K in units of 16 codes");
+    uint32_t k[kWords];
+    uint64_t a[NV], b[NV];
+    uint32_t sk, sa, sb;
+    __device__ __forceinline__ void decode(uint4 (&kr)[NK], uint4 (&va)[NV], uint4 (&vb)[NV]) const {
+        using rot6_math::bf16x8;
+        const float ks = rot6_math::Rot6Reader::k_scale(sk), as = rot6_math::Rot6Reader::v_scale(sa),
+                    bs = rot6_math::Rot6Reader::v_scale(sb);
+#pragma unroll
+        for (int i = 0; i < NK / 2; ++i) {
+            kr[2 * i] = bf16x8((uint64_t)k[3 * i + 1] << 32 | k[3 * i], ks);
+            kr[2 * i + 1] = bf16x8(((uint64_t)k[3 * i + 2] << 32 | k[3 * i + 1]) >> 16, ks);
+        }
+#pragma unroll
+        for (int i = 0; i < NV; ++i) va[i] = bf16x8(a[i], as), vb[i] = bf16x8(b[i], bs);
+    }
+};
+struct NoTile {};
+// Where the two kernels below, which take no workspace, put the sums of query head `at` (t Hq + h) with a rotated
+// reader: `out` is the workspace then, in attention_partial_wmma_body's layout for one split.
+__device__ inline float *one_split_sums(uint16_t *out, int64_t at) {
+    return reinterpret_cast<float *>(out) + at * (kD + 2);
+}
+template <typename R, int NK, int NV>
+using TileCodes = std::conditional_t<kRot6Codes<R>, Rot6Tile<NK, NV>, NoTile>;
+// load_tile_resolved for the codes: the same keys, K of key t0 past the end and V zero there.
+template <int NK, int NV, typename Row>
+__device__ __forceinline__ void load_tile_codes(const Rot6Rows &kv, Row &&row, int32_t t0, int32_t end, int col,
+                                                int kp2, int grp, int64_t c0, Rot6Tile<NK, NV> &t) {
+    const int32_t j = t0 + col, ja = t0 + 2 * kp2, jb = ja + 1;
+    const uint32_t ck = (uint32_t)c0, cv = ck + 8 * (uint32_t)grp, h = ck >> 8;
+    const int32_t rk = row(j < end ? j : t0);
+    const auto xk = kv.krow_in(kv.page_of(rk), kv.row_of(rk));
+    const uint32_t *pk = reinterpret_cast<const uint32_t *>(xk.c + ck / 8 * 6);
+#pragma unroll
+    for (int i = 0; i < Rot6Tile<NK, NV>::kWords; ++i) t.k[i] = pk[i];
+    t.sk = xk.s[h];
+    const auto v = [&](int32_t key, uint64_t (&c)[NV], uint32_t &s) {
+        const int32_t rv = row(key < end ? key : t0);
+        const auto x = kv.vrow_in(kv.page_of(rv), kv.row_of(rv));
+#pragma unroll
+        for (int i = 0; i < NV; ++i) c[i] = key < end ? kv.codes_at(x.c, cv + 32 * (uint32_t)i) : 0x820820820820ull;
+        s = key < end ? x.s[h] : 0u;  // code 32 at scale 0: +0
+    };
+    v(ja, t.a, t.sa), v(jb, t.b, t.sb);
 }
 // Exact BF16x2 prefill/decode attention body (P as BF16 hi + lo; shortcut One=true mode retired).
 // Defer: kDeferK below (wmma_attention_launch picks it by the call's size).
@@ -470,13 +594,15 @@ __device__ __forceinline__ void
     constexpr int kKLoads = kDW / 8, kVLoads = kDW / 32;  // 16-byte loads per lane per tile
     const int64_t c0 = kh * kD + d_w;
     uint4 kr[kKLoads], va_r[kVLoads], vb_r[kVLoads];
+    [[maybe_unused]] TileCodes<R, kKLoads, kVLoads> codes;
     int32_t dense_off = 0;  // !GATHER, BF16 cache: resolved row - position, for the page of the tile being loaded
     auto load_tile = [&](int32_t t0) {
         if constexpr (!R::kKF16) {
             // Tiles start at multiples of 16 (kps is one), so a dense tile lies in one page.
             if (!GATHER && (t0 == kb32 || (t0 & 255) == 0)) dense_off = kv.resolve(t0) - t0;
-            return load_tile_resolved(kv, [&](int32_t j) { return kpos_of(j) + dense_off; }, t0, ke32, col, kp2, grp, c0,
-                                      kr, va_r, vb_r);
+            const auto row = [&](int32_t j) { return kpos_of(j) + dense_off; };
+            if constexpr (kRot6Codes<R>) return load_tile_codes(kv, row, t0, ke32, col, kp2, grp, c0, codes);
+            else return load_tile_resolved(kv, row, t0, ke32, col, kp2, grp, c0, kr, va_r, vb_r);
         }
         const int32_t krow = t0 + col < ke32 ? kpos_of(t0 + col) : pos32;
         const int32_t ka = t0 + 2 * kp2, kb2 = ka + 1;
@@ -555,6 +681,7 @@ __device__ __forceinline__ void
     if (kb < ke) load_tile(kb32);
     for (int32_t k0 = kb32; k0 < ke32; k0 += 16) {
         const bool valid = k0 + col < ke32;
+        if constexpr (kRot6Codes<R>) codes.decode(kr, va_r, vb_r);
         if constexpr (kDeferK) {
             // Load this tile's params directly into sp[w] (1 KB = 4 quads x kDW words) without keeping them in VGPR across tiles
             const int32_t jq = k0 + 4 * (lane / 8), prow = jq < ke32 ? kpos_of(jq) : g032;
@@ -957,17 +1084,37 @@ size_t attention_workspace_bytes(const AttentionShape &s) {
 
 namespace {
 
-// The K/V a call reads: the BF16 / FP32 cache (k, v: [capacity, Hk, D]) or the 8-bit one (q8).
+// The K/V a call reads: the BF16 / FP32 cache (k, v: [capacity, Hk, D]), the 8-bit one (q8) or the rot6 one.
 struct KvArg {
     const void *k = nullptr, *v = nullptr;
     const Kv8View *q8 = nullptr;
     const int32_t *block_table = nullptr;
     int64_t page_stride = 0;
+    const Rot6Attention *rot6 = nullptr;
 };
+
+void check_rot6(const char *fn, const Rot6Attention &x, const AttentionShape &s) {
+    const auto a16 = [](const void *p) { return p != nullptr && reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+    FAF_CHECK(a16(x.kv.store) && x.kv.H == s.Hk, fn, ": rot6 K/V at ", (const void *)x.kv.store, " with ", x.kv.H,
+                " heads, expected a 16-byte aligned store of Hk = ", s.Hk);
+    if (x.kv.block_table)
+        FAF_CHECK(x.kv.capacity == 256 && x.kv.page_stride > 0 && x.kv.page_stride <= (int64_t)UINT32_MAX, fn,
+                    ": paged rot6 K/V needs pages of 256 rows and a stride in 1..2^32 - 1, got ", x.kv.capacity, " and ",
+                    x.kv.page_stride);
+    else  // Rot6Reader's offsets inside a store are 32-bit
+        FAF_CHECK(x.kv.capacity >= s.pos0 + s.T && rot6_bytes(x.kv.capacity, x.kv.H) <= (size_t)UINT32_MAX, fn,
+                    ": rot6 K/V capacity ", x.kv.capacity, ", expected >= pos0 + T = ", s.pos0 + s.T,
+                    " and a store below 4 GiB");
+    if (x.copy_k || x.copy_v || x.copy_rows)
+        FAF_CHECK(a16(x.copy_k) && a16(x.copy_v) && x.copy_rows >= s.pos0 + s.T, fn, ": an expanded rot6 copy (", x.copy_k,
+                    ", ", x.copy_v, ") of ", x.copy_rows, " rows, expected 16-byte aligned copies of every row below ",
+                    s.pos0 + s.T);
+}
 
 // Pointers, alignment and - for the 8-bit view - that it holds every row [0, pos0 + T): storage below g0, the tail
 // from g0 on (at most kKv8Group rows).
 void check_kv(const char *fn, const KvArg &kv, int64_t capacity, const AttentionShape &s) {
+    if (kv.rot6) return check_rot6(fn, *kv.rot6, s);
     if (kv.q8 == nullptr) {
         FAF_CHECK(kv.k != nullptr && kv.v != nullptr, fn, ": null K/V cache (k=", kv.k, ", v=", kv.v, ")");
         FAF_CHECK(reinterpret_cast<uintptr_t>(kv.k) % 16 == 0 && reinterpret_cast<uintptr_t>(kv.v) % 16 == 0, fn,
@@ -1023,6 +1170,10 @@ template <typename T, bool Staged, typename F>
 void with_reader(const KvArg &kv, int64_t W, F &&f) {
     if constexpr (Staged) {
         if (kv.q8 && kv.q8->staged_k) return f(kv8_math::StagedReader<T>(*kv.q8));
+        if (kv.rot6 && kv.rot6->copy_k)
+            return f(Rot6Copy{{static_cast<const uint16_t *>(kv.rot6->copy_k),
+                               static_cast<const uint16_t *>(kv.rot6->copy_v), W}});
+        if (kv.rot6) return f(Rot6Rows{kv.rot6->kv});
     }
     if (kv.q8) f(kv8_math::Kv8Reader<T>(*kv.q8));
     else f(kv8_math::PlainReader<T>{static_cast<const T *>(kv.k), static_cast<const T *>(kv.v), W, kv.block_table,
@@ -1307,12 +1458,14 @@ attention_wmma_2tok_g8_kernel(const uint16_t *__restrict__ q, const uint16_t *__
     uint4 kr[kKLoads], va_r[kVLoads], vb_r[kVLoads];
 
     auto kpos_at = [&](int32_t idx) -> int32_t { return GATHER ? kpos[idx] : idx; };
+    [[maybe_unused]] TileCodes<R, kKLoads, kVLoads> codes;
     int32_t dense_off = 0;  // as in attention_partial_wmma_body
     auto load_tile = [&](int32_t t0k, int32_t cn) {
         if constexpr (!R::kKF16) {
             if (!GATHER && (t0k & 255) == 0) dense_off = kv.resolve(t0k) - t0k;
-            return load_tile_resolved(kv, [&](int32_t j) { return kpos_at(j) + dense_off; }, t0k, cn, col, kp2, grp, c0,
-                                      kr, va_r, vb_r);
+            const auto row = [&](int32_t j) { return kpos_at(j) + dense_off; };
+            if constexpr (kRot6Codes<R>) return load_tile_codes(kv, row, t0k, cn, col, kp2, grp, c0, codes);
+            else return load_tile_resolved(kv, row, t0k, cn, col, kp2, grp, c0, kr, va_r, vb_r);
         }
         const int32_t krow = (t0k + col < cn) ? kpos_at(t0k + col) : pos32;
         const int32_t ka = t0k + 2 * kp2, kb2 = ka + 1;
@@ -1352,6 +1505,7 @@ attention_wmma_2tok_g8_kernel(const uint16_t *__restrict__ q, const uint16_t *__
         int next_cn = 0;
         for (int32_t k0 = 0; k0 < cn; k0 += 16) {
             const bool in_c = (k0 + col < cn);
+            if constexpr (kRot6Codes<R>) codes.decode(kr, va_r, vb_r);
             const uint8_t m_key = GATHER ? (in_c ? kmask[k0 + col] : 0u)
                                          : (in_c ? (uint8_t)((k0 + col <= pos0_32 ? 1u : 0u) | (has_t1 ? 2u : 0u)) : 0u);
             wmma_f32x8 s0 = {}, s1 = {};
@@ -1474,6 +1628,13 @@ attention_wmma_2tok_g8_kernel(const uint16_t *__restrict__ q, const uint16_t *__
         const int tk = r >> 3, hh = r & 7;
         if (tk == 1 && !has_t1) continue;
         const int64_t tr = t0 + tk;
+        if constexpr (kRotated<R>) {
+            float *p = one_split_sums(out, tr * Hq + kh * 8 + hh);
+            if (v / kEPW == w && col == 0) p[0] = m[v % kEPW], p[1] = l[v % kEPW];
+#pragma unroll
+            for (int j = 0; j < kDW / 16; ++j) p[2 + d_w + j * 16 + col] = o[j][v];
+            continue;
+        }
         const float L = s_alpha[r];
 #pragma unroll
         for (int j = 0; j < kDW / 16; ++j) {
@@ -1689,12 +1850,14 @@ attention_wmma_4tok_g12_kernel(const uint16_t *__restrict__ q, const uint16_t *_
     uint4 kr[k4KLoads], va_r[k4VLoads], vb_r[k4VLoads];
 
     auto kpos_at = [&](int32_t idx) -> int32_t { return GATHER ? kpos[idx] : idx; };
+    [[maybe_unused]] TileCodes<R, k4KLoads, k4VLoads> codes;
     int32_t dense_off = 0;  // as in attention_partial_wmma_body
     auto load_tile = [&](int32_t t0k, int32_t cn) {
         if constexpr (!R::kKF16) {
             if (!GATHER && (t0k & 255) == 0) dense_off = kv.resolve(t0k) - t0k;
-            return load_tile_resolved(kv, [&](int32_t j) { return kpos_at(j) + dense_off; }, t0k, cn, col, kp2, grp, c0,
-                                      kr, va_r, vb_r);
+            const auto row = [&](int32_t j) { return kpos_at(j) + dense_off; };
+            if constexpr (kRot6Codes<R>) return load_tile_codes(kv, row, t0k, cn, col, kp2, grp, c0, codes);
+            else return load_tile_resolved(kv, row, t0k, cn, col, kp2, grp, c0, kr, va_r, vb_r);
         }
         const int32_t krow = (t0k + col < cn) ? kpos_at(t0k + col) : pos_max32;
         const int32_t ka = t0k + 2 * kp2, kb2 = ka + 1;
@@ -1739,6 +1902,7 @@ attention_wmma_4tok_g12_kernel(const uint16_t *__restrict__ q, const uint16_t *_
         int next_cn = 0;
         for (int32_t k0 = 0; k0 < cn; k0 += 16) {
             const bool in_c = (k0 + col < cn);
+            if constexpr (kRot6Codes<R>) codes.decode(kr, va_r, vb_r);
             uint8_t m_key = 0u;
             if constexpr (GATHER) {
                 m_key = in_c ? kmask[k0 + col] : 0u;
@@ -1878,6 +2042,13 @@ attention_wmma_4tok_g12_kernel(const uint16_t *__restrict__ q, const uint16_t *_
             const int tk = row / 12, hh = row - tk * 12;
             if (!has_t[tk]) continue;
             const int64_t tr = t0 + tk;
+            if constexpr (kRotated<R>) {
+                float *p = one_split_sums(out, tr * Hq + kh * 12 + hh);
+                if (v == w && col == 0) p[0] = m[mt], p[1] = l[mt];
+#pragma unroll
+                for (int j = 0; j < k4Steps; ++j) p[2 + d_w + j * 16 + col] = o[mt][j][v];
+                continue;
+            }
             const float L = s_alpha[row];
 #pragma unroll
             for (int j = 0; j < k4Steps; ++j) {
@@ -1911,6 +2082,8 @@ void wmma_attention_launch(bool gather, const void *q, const void *gate, const K
     // Single exact BF16x2 path; shortcut One=true (bf16 one-term P*V) retired.
     (void)precision;
     const bool defer = s.T <= kDeferKMaxTokens;
+    // rot6: the one-split kernels for several tokens get the workspace as their output (one_split_sums).
+    auto *ob1 = kv.rot6 ? reinterpret_cast<uint16_t *>(workspace) : ob;
     with_reader<uint16_t, true>(kv, s.Hk * kD, [&](auto rd) {
         using R = decltype(rd);
         // 2-token cooperative packing for G=8 (Qwen 4) and 4-token packing for G=12 (Qwen 3.8)
@@ -1920,10 +2093,10 @@ void wmma_attention_launch(bool gather, const void *q, const void *gate, const K
                 const dim3 g2(1u, (unsigned)s.Hk, (unsigned)((s.T + 1) / 2));
                 if (gather) {
                     attention_wmma_2tok_g8_kernel<true, R><<<g2, block, 0, stream>>>(
-                        qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, sel, nsel, sel_ld, err, ob, out_t_pad);
+                        qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, sel, nsel, sel_ld, err, ob1, out_t_pad);
                 } else {
                     attention_wmma_2tok_g8_kernel<false, R><<<g2, block, 0, stream>>>(
-                        qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, nullptr, nullptr, 0, nullptr, ob, out_t_pad);
+                        qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, nullptr, nullptr, 0, nullptr, ob1, out_t_pad);
                 }
                 return;
             }
@@ -1935,10 +2108,10 @@ void wmma_attention_launch(bool gather, const void *q, const void *gate, const K
                     const dim3 b4(8u * 32u);
                     if (gather) {
                         attention_wmma_4tok_g12_kernel<true, R><<<g4, b4, 0, stream>>>(
-                            qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, sel, nsel, sel_ld, err, ob, out_t_pad);
+                            qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, sel, nsel, sel_ld, err, ob1, out_t_pad);
                     } else {
                         attention_wmma_4tok_g12_kernel<false, R><<<g4, b4, 0, stream>>>(
-                            qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, nullptr, nullptr, 0, nullptr, ob, out_t_pad);
+                            qb, gb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.T, s.pos0, scale, nullptr, nullptr, 0, nullptr, ob1, out_t_pad);
                     }
                     return;
                 }
@@ -1946,7 +2119,15 @@ void wmma_attention_launch(bool gather, const void *q, const void *gate, const K
         }
         auto partial = [&](auto def) {
             constexpr bool Defer = decltype(def)::value;
-            if (splits == 1) {
+            if constexpr (kRotated<R>) {
+                if (gather)
+                    attention_partial_wmma_kernel<true, Defer, false, R><<<grid, block, 0, stream>>>(
+                        qb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace, splits, sel, nsel, sel_ld, err);
+                else
+                    attention_partial_wmma_kernel<false, Defer, false, R><<<grid, block, 0, stream>>>(
+                        qb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace, splits, nullptr, nullptr, 0,
+                        nullptr);
+            } else if (splits == 1) {
                 if (gather)
                     attention_partial_wmma_kernel<true, Defer, true, R><<<grid, block, 0, stream>>>(
                         qb, s.q_ts, s.q_hs, rd, s.Hq, s.Hk, s.pos0, kps, scale, workspace, splits, sel, nsel, sel_ld, err, gb, ob, out_t_pad);
@@ -1969,7 +2150,9 @@ void wmma_attention_launch(bool gather, const void *q, const void *gate, const K
         }
         partial(std::false_type{});
     });
-    if (splits > 1) {
+    if (kv.rot6) {
+        attention_rot6_finish_kernel<<<cgrid, 32, 0, stream>>>(workspace, splits, gb, s.q_ts, s.q_hs, s.Hq, ob, out_t_pad);
+    } else if (splits > 1) {
         attention_combine_kernel<uint16_t><<<cgrid, cblock, 0, stream>>>(workspace, splits,
                                                                          static_cast<const uint16_t *>(gate), s.q_ts,
                                                                          s.q_hs, s.Hq, static_cast<uint16_t *>(out));
@@ -2007,7 +2190,7 @@ void attention_wmma_dispatch(const char *fn, const void *q, const void *gate, co
     const int64_t max_keys = GATHER ? gathered_max_keys(s, sel_ld) : s.pos0 + s.T;
     wmma_attention_launch(GATHER, q, gate, kv, s, max_keys, sel, nsel, sel_ld, scale, out, workspace, err, stream,
                           precision, out_t_pad);
-    FAF_HIP_CHECK_LAUNCH(fn, kv.q8 ? " kv8" : "", " T=", s.T, " pos0=", s.pos0, " Hq=", s.Hq, " Hk=", s.Hk);
+    FAF_HIP_CHECK_LAUNCH(fn, kv.q8 ? " kv8" : kv.rot6 ? " rot6" : "", " T=", s.T, " pos0=", s.pos0, " Hq=", s.Hq, " Hk=", s.Hk);
 }
 }  // namespace
 
@@ -2029,6 +2212,12 @@ void attention_wmma(const void *q, const void *gate, const Kv8View &kv, const At
                     AttnPrecision precision) {
     attention_wmma_dispatch<false>("attention_wmma", q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, nullptr,
                                    nullptr, 0, scale, out, workspace, workspace_bytes, nullptr, act, stream, precision);
+}
+
+void attention_wmma(const void *q, const void *gate, const Rot6Attention &kv, const AttentionShape &s, float scale,
+                    void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream) {
+    attention_wmma_dispatch<false>("attention_wmma", q, gate, KvArg{.rot6 = &kv}, kv.kv.capacity, s, nullptr, nullptr, 0,
+                                   scale, out, workspace, workspace_bytes, nullptr, act, stream, AttnPrecision::Exact);
 }
 
 size_t attention_gathered_wmma_workspace_bytes(const AttentionShape &s, int64_t sel_ld) {
@@ -2357,6 +2546,15 @@ void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv,
                              AttnPrecision precision, int64_t out_t_pad) {
     attention_wmma_dispatch<true>("attention_gathered_wmma", q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel,
                                   nsel, sel_ld, scale, out, workspace, workspace_bytes, err, act, stream, precision, out_t_pad);
+}
+
+void attention_gathered_wmma(const void *q, const void *gate, const Rot6Attention &kv, const AttentionShape &s,
+                             const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
+                             float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
+                             int64_t out_t_pad) {
+    attention_wmma_dispatch<true>("attention_gathered_wmma", q, gate, KvArg{.rot6 = &kv}, kv.kv.capacity, s, sel, nsel,
+                                  sel_ld, scale, out, workspace, workspace_bytes, err, act, stream, AttnPrecision::Exact,
+                                  out_t_pad);
 }
 
 }  // namespace faf::kernels
