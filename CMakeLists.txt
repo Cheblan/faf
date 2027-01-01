@@ -205,7 +205,7 @@ faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linea
     kernels/hc_wmma.hip
     kernels/hc_wmma_q4_down.hip kernels/hc_wmma_q4_up.hip kernels/hc_wmma_q8_down.hip kernels/hc_wmma_q8_up.hip
     kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
-    kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/lora_linear.hip kernels/draft2s.hip kernels/rabitq_head.hip kernels/vision.hip kernels/kv8.hip
+    kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/lora_linear.hip kernels/draft2s.hip kernels/rabitq_head.hip kernels/vision.hip kernels/kv8.hip kernels/rot6.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip kernels/moe_ht3.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
     kernels/attention_mqa_tiled.hip
@@ -424,6 +424,7 @@ faf_add_exe(test_logits_lora faf_serve faf_model faf_kernels faf_formats faf_run
 faf_add_exe(test_lora_layers faf_serve_model)
 faf_add_exe(test_ablit faf_serve_model)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_rot6_codec faf_formats faf_rocm)  # host only: HIP headers, no kernels
 faf_add_exe(test_kv_eviction faf_serve)
 faf_add_exe(test_share_prefill faf_serve)
 faf_add_exe(test_moe_hybrid faf_kernels faf_formats faf_runtime)
@@ -477,6 +478,7 @@ add_custom_target(tests DEPENDS
     test_logits_lora
     test_ablit
     test_kv_page_pool
+    test_rot6_codec
     test_kv_eviction
     test_share_prefill
     test_moe_hybrid

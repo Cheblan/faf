@@ -73,6 +73,10 @@ jobs:
                 host_tests=true
                 hip_build=true
                 ;;
+              kernels/rot6*)
+                host_tests=true
+                hip_build=true
+                ;;
               kernels/*|runtime/*)
                 hip_build=true
                 ;;
@@ -147,6 +151,7 @@ jobs:
             test_online_mtp_lut \
             test_leviathan_sampler \
             test_kv_eviction \
+            test_rot6_codec \
             test_mistral5_serve \
             -j"$(nproc)"
       - name: Run standalone host tests
@@ -168,6 +173,7 @@ jobs:
             test_online_mtp_lut \
             test_leviathan_sampler \
             test_kv_eviction \
+            test_rot6_codec \
             test_mistral5_serve; do
             echo "=== Running $t ==="
             "./build/prod/$t"
