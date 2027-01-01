@@ -416,8 +416,8 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"chunk", K::Int, 1, 16384, "8192", "prefill chunk in tokens; progress and cancellation are checked per chunk"},
         {"chunk-shared", K::Int, 0, 16384, "512",
          "prefill chunk in tokens while another slot is decoding (several slots): a slot's chunk holds the GPU, so the "
-         "other slots' decode steps run only between chunks; Mistral 5 runs up to 2048 tokens as one chunk and lets them "
-         "in once per chunk-shared tokens of it; 0 = always the full chunk"},
+         "other slots' decode steps run only between chunks; text prefills run up to 2048 tokens as one chunk and let "
+         "them in once per chunk-shared tokens of it; 0 = always the full chunk"},
         {"prefill-yield", K::Int, 1, 16, "4",
          "number of decode verify batches between exclusive prefill chunks while other slots are decoding"},
         {"share-running-prefill", K::OnOff, 0, 0, "off",
