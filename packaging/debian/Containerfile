@@ -12,10 +12,10 @@ RUN --mount=type=bind,from=sysroot,target=/trixie \
     gcc_dir=/trixie/usr/lib/gcc/x86_64-linux-gnu/14 && \
     cmake --preset prod -DCMAKE_SYSROOT=/trixie \
         -DFAF_GCC_INSTALL_DIR="$gcc_dir" && \
-    cmake --build build/prod --target faf-server tools -j"$(nproc)" && \
+    cmake --build build/prod --target faf-server faf-image faf-video tools -j"$(nproc)" && \
     python3 tools/audit_kernels.py build/prod/faf-server --max-spills 0 && \
     mkdir -p /out/bin /out/libexec && \
-    for b in faf-server inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do \
+    for b in faf-server faf-image faf-video inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_qwen_image convert_flux2 convert_wan convert_ltx2 convert_ngram_table transcode_ngram_table; do \
         cp "build/prod/$b" /out/bin/ || exit 1; \
     done && \
     clang++ --sysroot=/trixie --gcc-install-dir="$gcc_dir" \

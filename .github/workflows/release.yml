@@ -39,11 +39,11 @@ jobs:
           cmake --preset prod \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build/prod --target faf-server tools -j"$(nproc)"
+          cmake --build build/prod --target faf-server faf-image faf-video tools -j"$(nproc)"
           python3 tools/audit_kernels.py build/prod/faf-server --max-spills 0
 
           mkdir -p build/stage/bin build/stage/libexec
-          for b in faf-server inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_ngram_table transcode_ngram_table; do
+          for b in faf-server faf-image faf-video inspect_faf convert_qwen4exp convert_qwen4moe convert_mistral5 convert_qwen_image convert_flux2 convert_wan convert_ltx2 convert_ngram_table transcode_ngram_table; do
             cp "build/prod/$b" build/stage/bin/
           done
 
