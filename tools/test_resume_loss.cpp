@@ -481,6 +481,15 @@ int main() {
         opt.text_end_guard = false;
         Engine eng(dqb, tok, opt);
 
+        // Fresh never-used slots report idle_seconds relative to Engine start, not monotonic host epoch 0.
+        {
+            const auto init_st = eng.stats();
+            for (size_t k = 0; k < init_st.slot_stats.size(); ++k) {
+                FAF_CHECK(init_st.slot_stats[k].idle_seconds >= 0.0 && init_st.slot_stats[k].idle_seconds < 60.0,
+                          "slot ", k, " initial idle_seconds out of range: ", init_st.slot_stats[k].idle_seconds);
+            }
+        }
+
         // Slot 0 holds main agent conversation.
         dqb.set_next_reply({im_end});
         const GenerationResult main0 = run_req(eng, {im_start, 'M', 'A', 'I', 'N', im_end, im_start, 'u'}, 1);

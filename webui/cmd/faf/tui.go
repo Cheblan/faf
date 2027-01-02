@@ -2224,6 +2224,8 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 					state := fmt.Sprintf("Idle (%ds)", int(sl.IdleSeconds))
 					if sl.Busy || sl.Request != 0 {
 						state = fmt.Sprintf("Request %d", sl.Request)
+					} else if sl.LiveTokens <= 0 {
+						state = "Empty"
 					}
 					tokStr := fmt.Sprintf("%d tok", sl.LiveTokens)
 					if ctxLen > 0 {

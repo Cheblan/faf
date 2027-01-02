@@ -265,6 +265,7 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     for (int k = 0; k < n; ++k) {
         auto sl = std::make_unique<Slot>();
         sl->index = k;
+        sl->last_used = idle_since_;
         sl->proxy = std::make_unique<SeqBackend>(*arbiter_, k), sl->be = sl->proxy.get();
         slots_.push_back(std::move(sl));
     }
