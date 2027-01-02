@@ -6,9 +6,11 @@
 #include "kernels/rope_math.hpp"
 #include "kernels/wmma.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace faf::kernels {
@@ -947,6 +949,40 @@ void qk_norm_rope_batch(const NormRopeBatchRun *runs, int n_runs, const NormRope
     qk_norm_rope_batch_kernel<<<dim3((unsigned)heads_per_tok, (unsigned)total_t), kNormThreads, lds, stream>>>(
         arg, s, max_d, s.rot_dim / 2);
     FAF_HIP_CHECK_LAUNCH(fn, " bf16 n_runs=", n_runs, " T=", total_t);
+}
+
+void qk_norm_rope_batch_paged(const NormRopeBatchRun *runs, const int32_t *const *host_tables, int n_runs,
+                              int64_t page_stride, const NormRopeBatchShape &s, Act act, hipStream_t stream) {
+    const char *fn = "qk_norm_rope_batch_paged";
+    FAF_CHECK(runs && host_tables && n_runs >= 1 && page_stride > 0 && page_stride % 2 == 0, fn,
+              ": invalid batch args");
+    int64_t total_t = 0;
+    for (int i = 0; i < n_runs; ++i) {  // all of them before the first launch
+        const NormRopeBatchRun &rn = runs[i];
+        FAF_CHECK(rn.proj && rn.k_out && rn.v_out && host_tables[i] && rn.T >= 1 && rn.pos0 >= 0 &&
+                      (int64_t)rn.pos0 + rn.T <= kMaxPos && total_t + rn.T <= kMaxAttnBatchRows,
+                  fn, ": invalid run ", i, ": T = ", rn.T, ", pos0 = ", rn.pos0, ", ", total_t, " rows before it");
+        total_t += rn.T;
+    }
+    NormRopeBatchRun part[kMaxAttnBatch];
+    int n = 0;
+    for (int i = 0; i < n_runs; ++i)
+        for (int32_t t = 0; t < runs[i].T;) {
+            const int32_t p = runs[i].pos0 + t, row = p % 256;
+            const int64_t page = (int64_t)host_tables[i][p / 256] * page_stride;
+            const int64_t out = page / 2 + (int64_t)row * runs[i].kv_ts;
+            NormRopeBatchRun &r = part[n++] = runs[i];
+            r.proj = static_cast<uint16_t *>(r.proj) + t * s.astride;
+            r.k_out = static_cast<uint16_t *>(r.k_out) + out;
+            r.v_out = static_cast<uint16_t *>(r.v_out) + out;
+            if (r.verify_idx_k) r.verify_idx_k = static_cast<uint16_t *>(r.verify_idx_k) + t * s.idx_d;
+            r.T = std::min(runs[i].T - t, 256 - row);
+            r.pos0 += t;
+            r.rope0 += t;
+            t += r.T;
+            if (n == kMaxAttnBatch) qk_norm_rope_batch(part, std::exchange(n, 0), s, act, stream);
+        }
+    if (n) qk_norm_rope_batch(part, n, s, act, stream);
 }
 
 size_t attention_workspace_bytes(const AttentionShape &s) {
@@ -2053,6 +2089,7 @@ struct AttnKv8BatchItem {
     int32_t kps;
     int32_t splits;
     int32_t ws_off;
+    int32_t wg_off = 0;  // the run's first workgroup (attention_bf16_wmma_batch)
 };
 
 struct AttnKv8BatchArg {
@@ -2339,6 +2376,89 @@ bool try_attention_kv8_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, 
     FAF_HIP_CHECK_LAUNCH(fn, gather ? " gather" : " dense", " n_runs=", n_runs, " T=", total_t,
                          " max_splits=", max_splits);
     return true;
+}
+
+// The runs' own workgroups end to end in one 1-D grid, each run's in its own launch's order (split, KV head, token).
+template <bool GATHER>
+__global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_eu(4, 6)))
+    attention_bf16_partial_wmma_batch_kernel(AttnKv8BatchArg arg, int n_runs, const uint16_t *k_base,
+                                             const uint16_t *v_base, int64_t page_stride, int64_t Hq, int64_t Hk,
+                                             int64_t q_ts, int64_t q_hs, float scale, float *ws, int64_t sel_ld,
+                                             uint32_t *err) {
+    const int32_t wg = (int32_t)blockIdx.x;
+    int i = 0;
+    while (i + 1 < n_runs && wg >= arg.r[i + 1].wg_off) ++i;
+    const AttnKv8BatchItem &rn = arg.r[i];
+    const uint32_t u = (uint32_t)(wg - rn.wg_off), splits = (uint32_t)rn.splits, heads = u / splits;
+    const uint32_t sp = u - heads * splits, t = heads / (uint32_t)Hk, kh = heads - t * (uint32_t)Hk;
+    const kv8_math::PlainReader<uint16_t> kv{k_base, v_base, Hk * kD, rn.block_table, page_stride};
+    attention_partial_wmma_body<GATHER, false, false, kv8_math::PlainReader<uint16_t>>(
+        static_cast<const uint16_t *>(rn.q), q_ts, q_hs, kv, Hq, Hk, (int64_t)rn.pos0, (int64_t)rn.kps, scale,
+        ws + (int64_t)rn.ws_off, (int64_t)rn.splits, rn.sel, rn.nsel, sel_ld, err, nullptr, nullptr, sp, kh, t);
+}
+
+void attention_bf16_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, const void *k_base, const void *v_base,
+                               int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
+                               int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes, uint32_t *err,
+                               Act act, hipStream_t stream) {
+    const char *fn = "attention_bf16_wmma_batch";
+    FAF_CHECK(runs && n_runs >= 1 && n_runs <= kMaxAttnBatch, fn, ": ", n_runs, " runs, expected 1..", kMaxAttnBatch);
+    for (int i = 0; i < n_runs; ++i) {  // all of them before the first launch
+        const AttentionKv8BatchRun &rn = runs[i];
+        const AttentionShape s{rn.T, rn.pos0, Hq, Hk, D, q_ts, q_hs};
+        wmma_attention_checks(fn, rn.q, rn.gate, KvArg{k_base, v_base, nullptr, rn.block_table, page_stride}, rn.out,
+                              workspace, 256, s, scale, act);
+        FAF_CHECK(rn.block_table && (!rn.sel || (rn.nsel && err)), fn, ": null pointer in run ", i);
+        const size_t need = rn.sel ? attention_gathered_wmma_workspace_bytes(s, sel_ld) : attention_wmma_workspace_bytes(s);
+        FAF_CHECK(rn.T <= kMaxAttnBatchRows && need <= workspace_bytes, fn, ": a run of ", rn.T, " rows, workspace ",
+                  workspace_bytes, " bytes, need ", need);
+    }
+    const auto *kb = static_cast<const uint16_t *>(k_base), *vb = static_cast<const uint16_t *>(v_base);
+    for (const bool gather : {false, true}) {
+        AttnKv8BatchArg arg{};
+        int n = 0;
+        int64_t rows = 0, wgs = 0, ws_off = 0;
+        auto launch = [&] {
+            if (n == 0) return;
+            const dim3 block(kWWaves * 32), cgrid((unsigned)Hq, (unsigned)rows);
+            if (gather)
+                attention_bf16_partial_wmma_batch_kernel<true><<<(unsigned)wgs, block, 0, stream>>>(
+                    arg, n, kb, vb, page_stride, Hq, Hk, q_ts, q_hs, scale, workspace, sel_ld, err);
+            else
+                attention_bf16_partial_wmma_batch_kernel<false><<<(unsigned)wgs, block, 0, stream>>>(
+                    arg, n, kb, vb, page_stride, Hq, Hk, q_ts, q_hs, scale, workspace, 0, nullptr);
+            attention_kv8_combine_batch_kernel<<<cgrid, kD, 0, stream>>>(arg, workspace, q_ts, q_hs, Hq);
+            FAF_HIP_CHECK_LAUNCH(fn, gather ? " gather" : " dense", " n_runs=", n, " T=", rows, " workgroups=", wgs);
+            n = 0;
+            rows = wgs = ws_off = 0;
+        };
+        for (int i = 0; i < n_runs; ++i) {
+            const AttentionKv8BatchRun &rn = runs[i];
+            if ((rn.sel != nullptr) != gather) continue;
+            const AttentionShape s{rn.T, rn.pos0, Hq, Hk, D, q_ts, q_hs};
+            const int64_t keys = gather ? gathered_max_keys(s, sel_ld) : s.pos0 + s.T;
+            const int64_t kps = keys_per_split(s, keys), splits = (keys + kps - 1) / kps;
+            if (splits == 1) {
+                if (gather)
+                    attention_gathered_wmma(rn.q, rn.gate, k_base, v_base, 256, s, rn.sel, rn.nsel, sel_ld, scale, rn.out,
+                                            workspace, workspace_bytes, err, act, stream, AttnPrecision::Exact,
+                                            rn.block_table, page_stride);
+                else
+                    attention_wmma(rn.q, rn.gate, k_base, v_base, 256, s, scale, rn.out, workspace, workspace_bytes, act,
+                                   stream, AttnPrecision::Exact, rn.block_table, page_stride);
+                continue;
+            }
+            const int64_t need = rn.T * Hq * splits * (kD + 2);
+            if (rows + rn.T > kMaxAttnBatchRows || (size_t)(ws_off + need) * 4 > workspace_bytes) launch();
+            arg.r[n] = {rn.q, rn.gate, nullptr, nullptr, nullptr, rn.block_table, rn.out, rn.sel, rn.nsel, rn.pos0, 0,
+                        (int32_t)kps, (int32_t)splits, (int32_t)ws_off, (int32_t)wgs};
+            for (int32_t t = 0; t < rn.T; ++t, ++rows) arg.row_run[rows] = (uint8_t)n, arg.row_t[rows] = (uint8_t)t;
+            ++n;
+            wgs += rn.T * Hk * splits;
+            ws_off += need;
+        }
+        launch();
+    }
 }
 
 void attention_gathered_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache,
