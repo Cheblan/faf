@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace httplib {
 class Server;
@@ -26,6 +27,12 @@ struct Request;
 }
 
 namespace faf {
+
+// Hash a raw session ID header (trimmed, non-empty, <= 256 bytes) via FNV-1a 64-bit (0 mapped to 1).
+// Returns 0 if empty or oversized. Raw values are never stored or logged.
+uint64_t hash_session_id(std::string_view raw);
+// Extract session affinity key from HTTP headers (priority: X-Session-Id -> X-Ons-Session-Id -> Session-Id).
+uint64_t extract_session_key(const httplib::Request &req);
 
 struct ResponsesRequest;
 

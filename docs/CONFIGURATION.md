@@ -201,6 +201,18 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 - `heat` resets to `0` when a request finishes with `stop` or `cancelled` (e.g. a completed subagent), and is preserved across `tool_calls`, `length`, and `error` so active agentic loops stay pinned.
 - Because `heat` decays exponentially (`tau = 300 s`), abandoned hot slots never stick indefinitely.
 
+#### Session Affinity, Slot Routing Priority, and Manual Slot Reset
+
+Idle-slot selection follows the strict priority order `cont → sess → soft → empty → lru` (logged on `start` as `why=<...>`):
+
+1. **`cont`:** Exact or saved-`RealignPatch` prefix continuation (`c == n && n < key.size()`, `c >= turn_pos`, or `c >= user_pos`). Ties prefer matching `session_key`. Saved byte-exact `RealignPatch` diffs survive across turns so re-tokenized assistant replies never bounce a conversation onto a neighbor slot.
+2. **`sess`:** Optional session affinity header (`X-Session-Id` → `X-Ons-Session-Id` → `Session-Id`, case-insensitive, trimmed, `<= 256` bytes). Hashed with 64-bit FNV-1a (`0` mapped to `1`); raw header values are **never** stored or logged (only `sid=<8hex>` on `start`). Ignored for multi-choice requests (`n > 1`) and never causes parallel requests sharing a header to block on a busy slot.
+3. **`soft`:** When no header is provided, matches an idle slot with `>= 16,384` tokens only when `c > system_pos + 1,024` and `c > n / 2`, so a new conversation sharing only `system + tools` never steals a live slot.
+4. **`empty` / `lru`:** Unused slot, then size+frequency-aware LRU above.
+
+- **Manual idle-slot reset:** `POST /slots/{id}/reset` (same API-key auth as `/set_mtp`; proxied via WebUI `POST /api/slots/{id}/reset` and the `Reset` button on idle slots) atomically clears an idle slot's KV state, `realign_patches`, and `session_key` (`409 Conflict` if busy, `404` if out of range). `GET /health` reports per-slot `busy`, `idle_s`, `tokens`, and `has_session` (no raw session IDs).
+- **SSD-safe prompt caching:** `prompt-cache = on` already writes incremental delta states (`delta_base`) bounded by `write-gib-per-hour`, preventing 200K+ contexts from being discarded during `RAM-only` eviction without excessive NVMe wear.
+
 ---
 
 ### 2.9 Reasoning & Tool-Calling Guards (Thinking Engine)

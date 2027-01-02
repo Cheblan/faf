@@ -328,6 +328,39 @@ struct HttpServer::ResponsesPrep {
     std::shared_ptr<json::Value> tools = std::make_shared<json::Value>();
 };
 
+uint64_t hash_session_id(std::string_view raw) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n'))
+        raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n'))
+        raw.remove_suffix(1);
+    if (raw.empty() || raw.size() > 256) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : raw) {
+        h ^= (uint64_t)c;
+        h *= 1099511628211ULL;
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+uint64_t extract_session_key(const httplib::Request &req) {
+    static constexpr const char *kHeaders[] = {"X-Session-Id", "X-Ons-Session-Id", "Session-Id"};
+    auto iequals = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (::tolower((unsigned char)a[i]) != ::tolower((unsigned char)b[i])) return false;
+        return true;
+    };
+    for (const char *name : kHeaders) {
+        for (const auto &kv : req.headers) {
+            if (iequals(kv.first, name)) {
+                const uint64_t k = hash_session_id(kv.second);
+                if (k != 0) return k;
+            }
+        }
+    }
+    return 0;
+}
+
 HttpServer::HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg)
     : engine_(engine), tok_(tok), cfg_(std::move(cfg)), started_(unix_now()), svr_(std::make_unique<httplib::Server>()) {
     FAF_CHECK(cfg_.port >= 0 && cfg_.port <= 65535, "HttpServer: port ", cfg_.port);
@@ -356,7 +389,8 @@ HttpServer::HttpServer(Engine &engine, const Tokenizer &tok, ServerConfig cfg)
     svr_->set_default_headers({
         {"Access-Control-Allow-Origin", "*"},
         {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"},
-        {"Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version, openai-beta, *"},
+        {"Access-Control-Allow-Headers",
+         "Content-Type, Authorization, x-api-key, anthropic-version, openai-beta, X-Session-Id, X-Ons-Session-Id, Session-Id, *"},
         {"Access-Control-Max-Age", "86400"},
     });
 
@@ -844,6 +878,7 @@ void HttpServer::routes() {
         const bool req_uncensor = !cfg_.uncensor_model_id.empty() && cr.model == cfg_.uncensor_model_id;
         gen.uncensor = req_uncensor;
         gen.uncensor_cache_tag = req_uncensor;
+        gen.session_key = cr.n > 1 ? 0 : extract_session_key(req);
         const std::string reply_model = req_uncensor ? cfg_.uncensor_model_id : cfg_.model_id;
         const ResponseMeta meta{random_id("chatcmpl-"), reply_model, unix_now(),
                                 thinking_skipped ? "skipped" : thinking_on ? "on" : "off",
@@ -1029,6 +1064,7 @@ void HttpServer::routes() {
         const bool msg_uncensor = !cfg_.uncensor_model_id.empty() && p.cr.model == cfg_.uncensor_model_id;
         p.gen.uncensor = msg_uncensor;
         p.gen.uncensor_cache_tag = msg_uncensor;
+        p.gen.session_key = extract_session_key(req);
         const std::string msg_reply_model = msg_uncensor ? cfg_.uncensor_model_id : p.cr.model;
         p.gen.sampling.seed = p.cr.seeded ? p.cr.sampling.seed : std::random_device{}();  // as the chat route's choice 0
         const auto prompt_tokens = (int64_t)p.gen.prompt.size();
@@ -1141,6 +1177,7 @@ void HttpServer::routes() {
         const bool resp_uncensor = !cfg_.uncensor_model_id.empty() && rr.model == cfg_.uncensor_model_id;
         gen.uncensor = resp_uncensor;
         gen.uncensor_cache_tag = resp_uncensor;
+        gen.session_key = extract_session_key(req);
         const std::string reply_model = resp_uncensor ? cfg_.uncensor_model_id : cfg_.model_id;
         std::vector<StoredImage> &session_images = p.session_images;
         std::vector<int32_t> &prompt_ids = p.prompt_ids;
@@ -1471,6 +1508,7 @@ void HttpServer::routes() {
             }
 
             try {
+                gen.session_key = extract_session_key(req);
                 engine_.submit(std::move(gen), sink);
             } catch (const Error &e) {
                 {
@@ -1718,6 +1756,7 @@ void HttpServer::routes() {
         const bool req_uncensor = !cfg_.uncensor_model_id.empty() && cr.model == cfg_.uncensor_model_id;
         base_gen.uncensor = req_uncensor;
         base_gen.uncensor_cache_tag = req_uncensor;
+        base_gen.session_key = total_jobs > 1 ? 0 : extract_session_key(req);
         const std::string reply_model = req_uncensor ? cfg_.uncensor_model_id : cfg_.model_id;
         const ResponseMeta meta{random_id("cmpl-"), reply_model, unix_now(), "",
                                 fingerprint_of(engine_.backend().state_fingerprint())};
@@ -1988,12 +2027,38 @@ void HttpServer::routes() {
         json::Value per = json::Value::array();
         for (size_t k = 0; k < s.slot_request.size(); ++k) {
             json::Value o = json::Value::object();
+            const int64_t live_tok = k < s.slot_live_tokens.size() ? s.slot_live_tokens[k] : 0;
+            const bool busy = k < s.slot_stats.size() ? s.slot_stats[k].busy : (s.slot_request[k] != 0);
+            const double idle_s = k < s.slot_stats.size() ? s.slot_stats[k].idle_seconds : 0.0;
+            const bool has_sess = k < s.slot_stats.size() ? s.slot_stats[k].has_session : false;
             o.set("request", json::Value::integer(s.slot_request[k]));
-            o.set("live_tokens", json::Value::integer(k < s.slot_live_tokens.size() ? s.slot_live_tokens[k] : 0));
+            o.set("live_tokens", json::Value::integer(live_tok));
+            o.set("tokens", json::Value::integer(live_tok));
+            o.set("busy", json::Value::boolean(busy));
+            o.set("idle_s", json::Value::number(idle_s));
+            o.set("has_session", json::Value::boolean(has_sess));
             o.set("snapshot_pos", json::Value::integer(k < s.slot_snapshot_pos.size() ? s.slot_snapshot_pos[k] : -1));
             per.push(std::move(o));
         }
         b.set("slot_states", std::move(per));
+        res.set_content(b.dump(), "application/json");
+    });
+
+    svr_->Post(R"(/slots/(\d+)/reset)", [this](const httplib::Request &req, httplib::Response &res) {
+        int idx = -1;
+        try {
+            idx = std::stoi(req.matches[1].str());
+        } catch (...) {
+            return send_error(res, 404, "Slot not found.", "invalid_request_error", "slot");
+        }
+        const auto st = engine_.reset_idle_slot(idx);
+        if (st == Engine::SlotResetStatus::NotFound)
+            return send_error(res, 404, "Slot " + std::to_string(idx) + " not found.", "invalid_request_error", "slot");
+        if (st == Engine::SlotResetStatus::Busy)
+            return send_error(res, 409, "Slot " + std::to_string(idx) + " is busy.", "invalid_request_error", "slot");
+        json::Value b = json::Value::object();
+        b.set("status", json::Value::string("ok"));
+        b.set("slot", json::Value::integer(idx));
         res.set_content(b.dump(), "application/json");
     });
 
