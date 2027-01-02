@@ -229,7 +229,7 @@ struct Mistral5Snapshot {
 class Mistral5Session {
 public:
     Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs = 1,
-                    bool use_mtp = true, int64_t pool_capacity = 0, bool kv_q8 = false);
+                    bool use_mtp = true, int64_t pool_capacity = 0, bool kv_q8 = false, bool kv_bf16z = false);
     ~Mistral5Session();
     Mistral5Session(const Mistral5Session &) = delete;
     Mistral5Session &operator=(const Mistral5Session &) = delete;
@@ -237,6 +237,7 @@ public:
     int64_t capacity() const { return cap_; }
     int64_t max_tokens() const { return max_chunk_; }
     bool kv_q8() const { return kv_q8_; }
+    bool kv_bf16z() const { return kv_bf16z_; }
     int64_t pos(int seq = 0) const;
     void reset(int seq = 0);
     void reset_all();
@@ -247,6 +248,7 @@ public:
     void restore_snapshot(const Mistral5Snapshot &snap, int seq = 0);
 
     size_t state_bytes(int64_t n, int64_t from = 0) const;
+    size_t state_bytes_for_seq(int seq, const Mistral5Snapshot &snap, int64_t from = 0) const;
     void export_state(int seq, const Mistral5Snapshot &snap, uint8_t *out, size_t bytes, int64_t from = 0) const;
     void import_state(int seq, const uint8_t *in, size_t bytes, int64_t n, int64_t from = 0);
 
@@ -449,6 +451,7 @@ private:
     int64_t cap_ = 0, max_chunk_ = 0, n_seqs_ = 1, elem_bytes_ = 2;
     bool use_mtp_ = false;
     bool kv_q8_ = false;
+    bool kv_bf16z_ = false;
     kernels::AttnPrecision attn_precision_ = kernels::AttnPrecision::Exact;
     bool overlap_launches_ = false;  // FAF_M5_OVERLAP=1
     bool batch_replay_ = true;  // FAF_M5_BATCH_REPLAY=0 disables
@@ -471,6 +474,8 @@ private:
     std::vector<DeviceBuffer<uint8_t>> verify_gdp_proj_, verify_gdp_db_, verify_dsa_kv_;
     DeviceBuffer<uint8_t> verify_h_post_;
     DeviceBuffer<uint8_t> kv8_stage_;
+    DeviceBuffer<uint8_t> bf16z_stage_;
+    int64_t bf16z_cap_ = 0;
     DeviceBuffer<uint32_t> kv8_err_;
     DeviceBuffer<uint8_t> dsa_qkv_, dsa_q_, dsa_ao_;
     DeviceBuffer<uint8_t> idx_q_in_, idx_q_, idx_k_;

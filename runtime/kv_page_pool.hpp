@@ -8,6 +8,7 @@
 // QSA block ever crosses a page boundary.
 
 #include "common/kv_pool_error.hpp"
+#include "kernels/bf16z.hpp"
 #include "kernels/kv8.hpp"
 #include "kernels/types.hpp"
 #include "runtime/device_buffer.hpp"
@@ -27,6 +28,8 @@ struct KvPoolSpec {
     int n_attn_layers = 0;
     kernels::Act act = kernels::Act::BF16;
     bool kv_q8 = false;
+    bool kv_bf16z = false;
+    uint32_t bf16z_e_base = kernels::kBf16zDefaultBase;
     int64_t W = 0;            // Hk * D values per row
     bool has_qsa = false;
     int64_t qsa_d = 0;        // indexer head dim (multiple of 8)
@@ -111,6 +114,38 @@ public:
                   bool to_host, hipStream_t stream) const;
     void copy_plain_kv(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from,
                        size_t row_bytes, bool to_host, hipStream_t stream, const char *what) const;
+    void copy_bf16z_kv(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from,
+                       bool to_host, hipStream_t stream, const char *what) const;
+    // Native compressed bf16z .pcache layout for rows [from, n):
+    //   head [from, min(n, p_first*256)) as raw BF16,
+    //   full pages [p_first, p_last) as verbatim bf16z_plane_bytes(W) compressed pages (zero encode/expand!),
+    //   tail [max(from, p_last*256), n) as raw BF16.
+    // Rare full pages with raw_slot >= 0 are appended via `ovf_out` so even noise pages stay 100% 0-ULP lossless.
+    struct Bf16zNativeOvfHdr {
+        uint32_t plane_id = 0;
+        uint32_t page_idx = 0;
+    };
+    struct Bf16zNativeFooter {
+        static constexpr uint32_t kMagic = 0x5A363142u;  // "B16Z"
+        uint32_t magic = kMagic;
+        uint32_t n_ovf = 0;
+    };
+    static size_t bf16z_native_bytes(int64_t W, int64_t n, int64_t from);
+    size_t bf16z_native_ovf_bytes(const std::vector<int32_t> &bt, uint8_t *base, int64_t n, int64_t from,
+                                  hipStream_t stream) const;
+    void export_bf16z_kv_native(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from,
+                                uint32_t plane_id, std::vector<std::pair<Bf16zNativeOvfHdr, std::vector<uint16_t>>> &ovf_out,
+                                hipStream_t stream, const char *what) const;
+    void import_bf16z_kv_native(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t n, int64_t from,
+                                hipStream_t stream, const char *what) const;
+    void import_bf16z_native_ovf(const std::vector<int32_t> &bt, uint8_t *base, uint32_t page_idx,
+                                 const uint8_t *raw_bf16, hipStream_t stream, const char *what) const;
+    kernels::Bf16zOverflow bf16z_overflow() const { return bf16z_ovf_; }
+    size_t bf16z_overflow_bytes() const { return bf16z_raw_slab_.size() * sizeof(uint16_t); }
+    // Reads bf16z_err_flag_ back on `stream` (no-op when !spec_.kv_bf16z). Throws if the overflow slab exhausted.
+    void check_bf16z_overflow(const char *what, hipStream_t stream = nullptr) const;
+    // Resets bf16z overflow allocator & error flag (and zeroes slab headers). ONLY call when all slots are reset/idle!
+    void reset_bf16z_overflow(hipStream_t stream = nullptr);
     void copy_block_keys(const std::vector<int32_t> &bt, uint8_t *base, uint8_t *&cur, int64_t b0, int64_t b1,
                          int64_t D, size_t e, bool to_host, hipStream_t stream) const;
 
@@ -128,6 +163,11 @@ private:
     size_t mtp_bk_off_ = 0;
 
     DeviceBuffer<uint8_t> slab_;
+    DeviceBuffer<uint16_t> bf16z_raw_slab_;
+    DeviceBuffer<uint32_t> bf16z_next_slot_;
+    DeviceBuffer<uint32_t> bf16z_err_flag_;
+    DeviceBuffer<uint32_t> bf16z_slot_state_;
+    kernels::Bf16zOverflow bf16z_ovf_;
 
     // Device pieces that follow each other in the host buffer.
     struct Span {
@@ -140,6 +180,10 @@ private:
         std::mutex mu;
         DeviceBuffer<uint8_t> window;
         PinnedHostBuffer pieces;  // the window's CopyPiece list
+        DeviceBuffer<int32_t> bf16z_bt;
+        DeviceBuffer<int32_t> bf16z_slots;
+        PinnedHostBuffer bf16z_bt_host;
+        PinnedHostBuffer bf16z_err_host;
     };
     mutable Staging export_, import_;
     void copy_spans(const std::vector<Span> &spans, uint8_t *&cur, bool to_host, hipStream_t stream) const;

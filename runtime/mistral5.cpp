@@ -8,6 +8,7 @@
 #include "kernels/ablit.hpp"
 #include "kernels/attention_mqa.hpp"
 #include "kernels/attention_mqa_tiled.hpp"
+#include "kernels/bf16z.hpp"
 #include "kernels/clamped_relu2.hpp"
 #include "kernels/draft2s.hpp"
 #include "kernels/dsa_indexer.hpp"
@@ -470,9 +471,12 @@ void Mistral5Model::set_lora(const LoraAdapter &adapter) {
 }
 
 Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, int64_t max_chunk, int64_t n_seqs,
-                                 bool use_mtp, int64_t pool_capacity, bool kv_q8)
+                                 bool use_mtp, int64_t pool_capacity, bool kv_q8, bool kv_bf16z)
     : model_(model), cap_(capacity), max_chunk_(max_chunk), n_seqs_(n_seqs),
-      elem_bytes_(model.act() == Act::BF16 ? 2 : 4), use_mtp_(use_mtp && model.has_mtp()), kv_q8_(kv_q8) {
+      elem_bytes_(model.act() == Act::BF16 ? 2 : 4), use_mtp_(use_mtp && model.has_mtp()),
+      kv_q8_(kv_q8), kv_bf16z_(kv_bf16z) {
+    FAF_CHECK(!(kv_q8_ && kv_bf16z_), "Mistral5Session: kv_q8 and kv_bf16z are mutually exclusive");
+    FAF_CHECK(!kv_bf16z_ || model.act() == Act::BF16, "Mistral5Session: kv-cache bf16z requires BF16 activations");
     FAF_CHECK(cap_ > 0 && max_chunk_ > 0 && n_seqs_ >= 1, "Mistral5Session: invalid dims");
     FAF_HIP_CHECK(hipStreamCreate(&stream_), "Mistral5Session stream");
     block_mixer_sub_.assign(model_.dims().blocks.size(), -1);
@@ -508,6 +512,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     pool_spec.n_attn_layers = static_cast<int>(dm.n_dsa);
     pool_spec.act = model_.act();
     pool_spec.kv_q8 = kv_q8_;
+    pool_spec.kv_bf16z = kv_bf16z_;
+    pool_spec.bf16z_e_base = kBf16zMistral5Base;
     pool_spec.W = dm.kv_dim();
     pool_spec.has_qsa = true;
     pool_spec.qsa_d = dm.idx_dim;
@@ -607,6 +613,10 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
         }
         kv8_err_ = DeviceBuffer<uint32_t>(static_cast<size_t>(dm.n_dsa * 3), "kv8_err");
         FAF_HIP_CHECK(hipMemsetAsync(kv8_err_.get(), 0, kv8_err_.size() * sizeof(uint32_t), stream_), "kv8_err zero");
+    } else if (kv_bf16z_) {
+        bf16z_cap_ = std::min<int64_t>((cap_ + runtime::kKvPageSize - 1) / runtime::kKvPageSize * runtime::kKvPageSize,
+                                       kKv8StageMaxRows);
+        bf16z_stage_ = alloc_act(2 * bf16z_cap_ * dm.kv_dim(), "bf16z_stage");
     }
 
     dsa_qkv_ = alloc_act(max_chunk_ * (dm.q_dim() + 2 * dm.kv_dim()), "dsa_qkv");
@@ -756,6 +766,7 @@ void Mistral5Session::reset(int seq) {
 
 void Mistral5Session::reset_all() {
     for (int64_t s = 0; s < n_seqs_; ++s) reset(static_cast<int>(s));
+    if (kv_bf16z_) kv_pool_->reset_bf16z_overflow(stream_);
 }
 
 Mistral5Snapshot Mistral5Session::make_snapshot(int seq) const {
@@ -862,13 +873,41 @@ size_t Mistral5Session::state_bytes(int64_t n, int64_t from) const {
         const size_t tail_b = kv8_tail_bytes(dm.kv_dim(), model_.act());
         b += static_cast<size_t>(dm.n_dsa) *
              (static_cast<size_t>(gb - ga) * kv8_grp_bytes + tail_b + trunk_rows * idx_row);
+    } else if (kv_bf16z_) {
+        const size_t kvz = 2 * runtime::KvPagePool::bf16z_native_bytes(dm.kv_dim(), n, from);
+        b += static_cast<size_t>(dm.n_dsa) * (kvz + trunk_rows * idx_row);
     } else {
         b += static_cast<size_t>(dm.n_dsa) * trunk_rows * (2 * kv_row + idx_row);
     }
     if (use_mtp_) {
         const int64_t m_from = (from > 0) ? (from - 1) : 0;
         const int64_t m_to = (n > 0) ? (n - 1) : 0;
-        b += static_cast<size_t>(m_to - m_from) * (2 * kv_row + idx_row);
+        if (kv_bf16z_) {
+            b += 2 * runtime::KvPagePool::bf16z_native_bytes(dm.kv_dim(), m_to, m_from) +
+                 static_cast<size_t>(m_to - m_from) * idx_row;
+        } else {
+            b += static_cast<size_t>(m_to - m_from) * (2 * kv_row + idx_row);
+        }
+    }
+    if (kv_bf16z_) b += sizeof(runtime::KvPagePool::Bf16zNativeFooter);
+    return b;
+}
+
+size_t Mistral5Session::state_bytes_for_seq(int seq, const Mistral5Snapshot &snap, int64_t from) const {
+    const int64_t n = snap.pos;
+    size_t b = state_bytes(n, from);
+    if (!kv_bf16z_) return b;
+    const SeqState &st = seqs_.at(static_cast<size_t>(seq));
+    const auto &dm = model_.dims();
+    for (int i = 0; i < dm.n_dsa; ++i) {
+        b += kv_pool_->bf16z_native_ovf_bytes(st.block_table, kv_pool_->attn_k_base(i), n, from, st.copy_stream);
+        b += kv_pool_->bf16z_native_ovf_bytes(st.block_table, kv_pool_->attn_v_base(i), n, from, st.copy_stream);
+    }
+    if (use_mtp_) {
+        const int64_t m_from = (from > 0) ? (from - 1) : 0;
+        const int64_t m_to = (n > 0) ? (n - 1) : 0;
+        b += kv_pool_->bf16z_native_ovf_bytes(st.block_table, kv_pool_->mtp_k_base(), m_to, m_from, st.copy_stream);
+        b += kv_pool_->bf16z_native_ovf_bytes(st.block_table, kv_pool_->mtp_v_base(), m_to, m_from, st.copy_stream);
     }
     return b;
 }
@@ -881,8 +920,13 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
                 " is not valid for seq ", seq);
     const int64_t n = snap.pos;
     FAF_CHECK(from >= 0 && from < n, "Mistral5Session::export_state: from=", from, ", expected 0..", n - 1);
-    FAF_CHECK(bytes == state_bytes(n, from), "Mistral5Session::export_state: buffer ", bytes, " B != expected ",
-                state_bytes(n, from), " B");
+    const size_t base_bytes = state_bytes(n, from);
+    if (kv_bf16z_) {
+        FAF_CHECK(bytes >= base_bytes, "Mistral5Session::export_state: buffer ", bytes, " B < base ", base_bytes, " B");
+    } else {
+        FAF_CHECK(bytes == base_bytes, "Mistral5Session::export_state: buffer ", bytes, " B != expected ",
+                    base_bytes, " B");
+    }
 
     const auto &dm = model_.dims();
     const size_t e = static_cast<size_t>(elem_bytes_);
@@ -894,7 +938,7 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
     hdr.pos = n;
     hdr.mtp_pos = snap.mtp_pos;
     hdr.has_mtp = use_mtp_ ? 1u : 0u;
-    hdr.kv_q8 = kv_q8_ ? 1u : 0u;
+    hdr.kv_q8 = kv_q8_ ? 1u : (kv_bf16z_ ? 2u : 0u);
     std::memcpy(cur, &hdr, sizeof(hdr));
     cur += sizeof(hdr);
 
@@ -910,6 +954,7 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
         cur += snap.last_h.size();
     }
 
+    std::vector<std::pair<runtime::KvPagePool::Bf16zNativeOvfHdr, std::vector<uint16_t>>> bf16z_ovf_out;
     try {
         for (int i = 0; i < dm.n_dsa; ++i) {
             if (kv_q8_) {
@@ -917,6 +962,13 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
                 const auto &tail = snap.kv8_tails[static_cast<size_t>(i)];
                 std::memcpy(cur, tail.data(), tail.size());
                 cur += tail.size();
+            } else if (kv_bf16z_) {
+                kv_pool_->export_bf16z_kv_native(st.block_table, kv_pool_->attn_k_base(i), cur, n, from,
+                                                 static_cast<uint32_t>(i * 2), bf16z_ovf_out, st.copy_stream,
+                                                 "DSA K (bf16z)");
+                kv_pool_->export_bf16z_kv_native(st.block_table, kv_pool_->attn_v_base(i), cur, n, from,
+                                                 static_cast<uint32_t>(i * 2 + 1), bf16z_ovf_out, st.copy_stream,
+                                                 "DSA V (bf16z)");
             } else {
                 kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_k_base(i), cur, n, from, kv_row, true,
                                         st.copy_stream, "DSA K");
@@ -929,10 +981,18 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
         if (use_mtp_) {
             const int64_t m_from = (from > 0) ? (from - 1) : 0;
             const int64_t m_to = (n > 0) ? (n - 1) : 0;
-            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, true,
-                                    st.copy_stream, "MTP K");
-            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, true,
-                                    st.copy_stream, "MTP V");
+            if (kv_bf16z_) {
+                const uint32_t mtp_pid = static_cast<uint32_t>(dm.n_dsa * 2);
+                kv_pool_->export_bf16z_kv_native(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, mtp_pid,
+                                                 bf16z_ovf_out, st.copy_stream, "MTP K (bf16z)");
+                kv_pool_->export_bf16z_kv_native(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from,
+                                                 mtp_pid + 1u, bf16z_ovf_out, st.copy_stream, "MTP V (bf16z)");
+            } else {
+                kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, true,
+                                        st.copy_stream, "MTP K");
+                kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, true,
+                                        st.copy_stream, "MTP V");
+            }
             kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_bk_base(), cur, m_to, m_from, idx_row, true,
                                     st.copy_stream, "MTP k_idx");
         }
@@ -940,6 +1000,21 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
     } catch (...) {
         (void)hipStreamSynchronize(st.copy_stream);
         throw;
+    }
+    if (kv_bf16z_) {
+        for (const auto &[oh, raw] : bf16z_ovf_out) {
+            const size_t raw_b = raw.size() * sizeof(uint16_t);
+            FAF_CHECK(static_cast<size_t>(cur - out) + sizeof(oh) + raw_b + sizeof(runtime::KvPagePool::Bf16zNativeFooter) <= bytes,
+                      "Mistral5Session::export_state: bf16z overflow exceeds buffer");
+            std::memcpy(cur, &oh, sizeof(oh));
+            cur += sizeof(oh);
+            std::memcpy(cur, raw.data(), raw_b);
+            cur += raw_b;
+        }
+        runtime::KvPagePool::Bf16zNativeFooter footer{runtime::KvPagePool::Bf16zNativeFooter::kMagic,
+                                             static_cast<uint32_t>(bf16z_ovf_out.size())};
+        std::memcpy(cur, &footer, sizeof(footer));
+        cur += sizeof(footer);
     }
     FAF_CHECK(static_cast<size_t>(cur - out) == bytes, "Mistral5Session::export_state: wrote ", cur - out,
                 " of ", bytes, " bytes");
@@ -961,10 +1036,26 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
     FAF_CHECK(hdr.pos == n, "Mistral5Session::import_state: header pos=", hdr.pos, " != n=", n);
     FAF_CHECK(hdr.has_mtp == (use_mtp_ ? 1u : 0u), "Mistral5Session::import_state: has_mtp mismatch (",
                 hdr.has_mtp, " vs ", use_mtp_ ? 1u : 0u, ")");
-    FAF_CHECK(hdr.kv_q8 == (kv_q8_ ? 1u : 0u), "Mistral5Session::import_state: kv_q8 mismatch (", hdr.kv_q8,
-                " vs ", kv_q8_ ? 1u : 0u, ")");
-    FAF_CHECK(bytes == state_bytes(n, from), "Mistral5Session::import_state: ", bytes, " B != expected ",
-                state_bytes(n, from), " B");
+    const uint32_t want_kv = kv_q8_ ? 1u : (kv_bf16z_ ? 2u : 0u);
+    FAF_CHECK(hdr.kv_q8 == want_kv, "Mistral5Session::import_state: kv format mismatch (", hdr.kv_q8,
+                " vs ", want_kv, ")");
+    const size_t base_bytes = state_bytes(n, from);
+    uint32_t bf16z_n_ovf = 0;
+    if (kv_bf16z_) {
+        FAF_CHECK(bytes >= base_bytes, "Mistral5Session::import_state: ", bytes, " B < base ", base_bytes, " B");
+        runtime::KvPagePool::Bf16zNativeFooter footer{};
+        std::memcpy(&footer, in + bytes - sizeof(footer), sizeof(footer));
+        FAF_CHECK(footer.magic == runtime::KvPagePool::Bf16zNativeFooter::kMagic,
+                    "Mistral5Session::import_state: invalid bf16z native footer magic");
+        bf16z_n_ovf = footer.n_ovf;
+        const size_t entry_b = sizeof(runtime::KvPagePool::Bf16zNativeOvfHdr) + kernels::bf16z_raw_plane_bytes(model_.dims().kv_dim());
+        FAF_CHECK(bytes == base_bytes + static_cast<size_t>(bf16z_n_ovf) * entry_b,
+                    "Mistral5Session::import_state: bf16z size mismatch (", bytes, " vs ",
+                    base_bytes + static_cast<size_t>(bf16z_n_ovf) * entry_b, ")");
+    } else {
+        FAF_CHECK(bytes == base_bytes, "Mistral5Session::import_state: ", bytes, " B != expected ",
+                    base_bytes, " B");
+    }
 
     if (from == 0) {
         reset(seq);
@@ -994,6 +1085,11 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
             kv_pool_->copy_kv8(st.block_table, i, cur, n, from, dm.kv_dim(), false, stream_);
             auto &tail = st.kv8_tail[static_cast<size_t>(i)];
             host_copy_m5(cur, tail.get(), tail.size(), false, stream_, "DSA kv8_tail");
+        } else if (kv_bf16z_) {
+            kv_pool_->import_bf16z_kv_native(st.block_table, kv_pool_->attn_k_base(i), cur, n, from, stream_,
+                                             "DSA K (bf16z)");
+            kv_pool_->import_bf16z_kv_native(st.block_table, kv_pool_->attn_v_base(i), cur, n, from, stream_,
+                                             "DSA V (bf16z)");
         } else {
             kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_k_base(i), cur, n, from, kv_row, false, stream_,
                                     "DSA K");
@@ -1006,12 +1102,43 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
     if (use_mtp_) {
         const int64_t m_from = (from > 0) ? (from - 1) : 0;
         const int64_t m_to = (n > 0) ? (n - 1) : 0;
-        kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, false, stream_,
-                                "MTP K");
-        kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, false, stream_,
-                                "MTP V");
+        if (kv_bf16z_) {
+            kv_pool_->import_bf16z_kv_native(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, stream_,
+                                             "MTP K (bf16z)");
+            kv_pool_->import_bf16z_kv_native(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, stream_,
+                                             "MTP V (bf16z)");
+        } else {
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, false, stream_,
+                                    "MTP K");
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, false, stream_,
+                                    "MTP V");
+        }
         kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_bk_base(), cur, m_to, m_from, idx_row, false, stream_,
                                 "MTP k_idx");
+    }
+    if (kv_bf16z_) {
+        const uint32_t n_dsa_u = static_cast<uint32_t>(dm.n_dsa);
+        const size_t raw_b = kernels::bf16z_raw_plane_bytes(dm.kv_dim());
+        for (uint32_t i = 0; i < bf16z_n_ovf; ++i) {
+            runtime::KvPagePool::Bf16zNativeOvfHdr oh{};
+            std::memcpy(&oh, cur, sizeof(oh));
+            cur += sizeof(oh);
+            uint8_t *plane_base = nullptr;
+            if (oh.plane_id < n_dsa_u * 2u) {
+                const int di = static_cast<int>(oh.plane_id / 2u);
+                plane_base = (oh.plane_id & 1u) ? kv_pool_->attn_v_base(di) : kv_pool_->attn_k_base(di);
+            } else if (use_mtp_ && oh.plane_id == n_dsa_u * 2u) {
+                plane_base = kv_pool_->mtp_k_base();
+            } else if (use_mtp_ && oh.plane_id == n_dsa_u * 2u + 1u) {
+                plane_base = kv_pool_->mtp_v_base();
+            } else {
+                FAF_FAIL("Mistral5Session::import_state: invalid bf16z ovf plane_id=", oh.plane_id);
+            }
+            kv_pool_->import_bf16z_native_ovf(st.block_table, plane_base, oh.page_idx, cur, stream_,
+                                              "bf16z native ovf");
+            cur += raw_b;
+        }
+        cur += sizeof(runtime::KvPagePool::Bf16zNativeFooter);
     }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Mistral5Session::import_state");
     FAF_CHECK(static_cast<size_t>(cur - in) == bytes, "Mistral5Session::import_state: read ", cur - in, " of ",
@@ -1344,6 +1471,7 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     // The Fast KV8 prefill kernel takes the row stride of the merged projection.
     // The attention read precedes reuse of dsa_qkv_ on the same stream.
     const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
+    const bool use_bf16z = kv_bf16z_;
     // Keep strided_q KV8-only: kv8_commit already accepts new_ts, whereas split_dsa_qkv_and_cache assumes contiguous K|V.
     const bool strided_q = use_kv8 && T > 32 && act == Act::BF16 && dm.n_heads == 16 && dm.head_dim == 256;
     const bool direct_q = T == 1 || strided_q;
@@ -1366,6 +1494,15 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
                    st.kv8_tail_spare[static_cast<size_t>(dsa_layer_idx)].get(),
                    kv_pool_->attn_kv_base(dsa_layer_idx), runtime::kKvPageSize, kv_dim, act,
                    kv8_err_.get() + static_cast<size_t>(dsa_layer_idx) * 3, stream_, bt, page_stride);
+    } else if (use_bf16z) {
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
+        if (!direct_q) split_dsa_q_kv8(qkv, q, nullptr, T, q_dim, kv_dim, act, stream_);
+        const void *k_new = qkv + static_cast<size_t>(q_dim) * elem_bytes_;
+        const void *v_new = qkv + static_cast<size_t>(q_dim + kv_dim) * elem_bytes_;
+        uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
+        uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
+        bf16z_encode_paged_kv(k_new, v_new, q_dim + 2 * kv_dim, T, pos0, k_cache, v_cache,
+                              page_stride, bt, kv_dim, kBf16zMistral5Base, kv_pool_->bf16z_overflow(), stream_);
     } else {
         PrefillSpanGuard pg(prof_, PrefillProfiler::kKvWrite);
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
@@ -1456,6 +1593,27 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
         if (!save_verify) {
             std::swap(st.kv8_tail[static_cast<size_t>(dsa_layer_idx)],
                       st.kv8_tail_spare[static_cast<size_t>(dsa_layer_idx)]);
+        }
+    } else if (use_bf16z) {
+        const auto ovf = kv_pool_->bf16z_overflow();
+        uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
+        uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
+        const Bf16zView zv{k_cache, v_cache, bt, page_stride, kv_dim, ovf};
+        PrefillSpanGuard pg(prof_, PrefillProfiler::kFlashAttn);
+        if (!dsa_tiled_ ||
+            !dsa_mqa_attention_bf16z_tiled(q, zv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
+                                           attn_scale, act, stream_, sws)) {
+            if (pos0 + T <= bf16z_cap_) {
+                uint8_t *sk = bf16z_stage_.get();
+                uint8_t *sv = sk + static_cast<size_t>(bf16z_cap_ * kv_dim) * elem_bytes_;
+                bf16z_expand_paged_plane(zv.k_base, page_stride, bt, kv_dim, 0, pos0 + T, sk, kv_dim, ovf, stream_);
+                bf16z_expand_paged_plane(zv.v_base, page_stride, bt, kv_dim, 0, pos0 + T, sv, kv_dim, ovf, stream_);
+                dsa_mqa_attention(q, sk, sv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk, attn_scale,
+                                  act, stream_, sws, nullptr, 0, attn_precision_);
+            } else {
+                dsa_mqa_attention_bf16z(q, zv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk, attn_scale,
+                                        act, stream_);
+            }
         }
     } else {
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
@@ -2520,8 +2678,17 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
         const auto &p = pairs[i];
         const auto *bt = seqs_[p.seq].dev_block_table.get();
         const size_t off = p.first * elem_bytes_;
-        split_dsa_qkv_and_cache(dsa_qkv_.get() + off * 2 * dm.kv_dim(), nullptr, kv_pool_->mtp_k_base(),
-                                kv_pool_->mtp_v_base(), p.rows, p.pos, 0, dm.kv_dim(), act, stream_, bt, page_stride);
+        if (kv_bf16z_) {
+            const uint8_t *k_new = dsa_qkv_.get() + off * 2 * dm.kv_dim();
+            const uint8_t *v_new = k_new + static_cast<size_t>(dm.kv_dim()) * elem_bytes_;
+            bf16z_encode_paged_kv(k_new, v_new, 2 * dm.kv_dim(), p.rows, p.pos, kv_pool_->mtp_k_base(),
+                                  kv_pool_->mtp_v_base(), page_stride, bt, dm.kv_dim(), kBf16zMistral5Base,
+                                  kv_pool_->bf16z_overflow(), stream_);
+        } else {
+            split_dsa_qkv_and_cache(dsa_qkv_.get() + off * 2 * dm.kv_dim(), nullptr, kv_pool_->mtp_k_base(),
+                                    kv_pool_->mtp_v_base(), p.rows, p.pos, 0, dm.kv_dim(), act, stream_, bt,
+                                    page_stride);
+        }
         copy_k_idx(idx_k_.get() + off * dm.idx_dim, kv_pool_->mtp_bk_base(), p.rows, p.pos, dm.idx_dim, act,
                    stream_, bt, page_stride);
     }
@@ -2819,8 +2986,16 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                     uint8_t *mtp_ki = kv_pool_->mtp_bk_base();
                     const int32_t *bt = st.dev_block_table.get();
                     const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
-                    split_dsa_qkv_and_cache(dsa_qkv_.get(), nullptr, mtp_k, mtp_v, cn, mtp_pos0 + off, /*q_dim=*/0,
-                                            dm.kv_dim(), act, stream_, bt, page_stride);
+                    if (kv_bf16z_) {
+                        const uint8_t *k_new = dsa_qkv_.get();
+                        const uint8_t *v_new = k_new + static_cast<size_t>(dm.kv_dim()) * elem_bytes_;
+                        bf16z_encode_paged_kv(k_new, v_new, 2 * dm.kv_dim(), cn, mtp_pos0 + off, mtp_k, mtp_v,
+                                              page_stride, bt, dm.kv_dim(), kBf16zMistral5Base,
+                                              kv_pool_->bf16z_overflow(), stream_);
+                    } else {
+                        split_dsa_qkv_and_cache(dsa_qkv_.get(), nullptr, mtp_k, mtp_v, cn, mtp_pos0 + off, /*q_dim=*/0,
+                                                dm.kv_dim(), act, stream_, bt, page_stride);
+                    }
                     if (cn >= 16 && (dm.d % 64) == 0) {
                         linear_bf16w_wmma(mtp_h_batch_.get(), mtp.block.idx_wk, idx_k_.get(), cn, dm.idx_dim, dm.d, act,
                                           act, stream_);
@@ -3011,8 +3186,16 @@ void Mistral5Session::sync_and_check(const char *what) {
                                        hipMemcpyDeviceToHost, stream_),
                         "kv8_err d2h");
     }
+    uint32_t bf16z_err_host = 0u;
+    if (kv_bf16z_) {
+        FAF_HIP_CHECK(hipMemcpyAsync(&bf16z_err_host, kv_pool_->bf16z_overflow().err_flag, sizeof(uint32_t),
+                                     hipMemcpyDeviceToHost, stream_),
+                      "bf16z_err d2h");
+    }
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "forward sync");
     VerifyProfiler::instance().finish_after_sync();
+    FAF_CHECK(bf16z_err_host == 0u, what, ": bf16z raw overflow slab exhausted (max_slots=",
+              kv_pool_->bf16z_overflow().max_slots, ")");
     report_embedding_error(err_host, dm.vocab);
     for (int d = 0; kv_q8_ && d < dm.n_dsa; ++d) {
         report_kv8_error(kv8_err_host.data() + static_cast<size_t>(d) * 3, what);
@@ -3059,7 +3242,7 @@ void Mistral5Session::poison_scratch() {
     };
     const auto each = [&](auto &...b) { (one(b), ...); };
     each(streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_, gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_,
-         gdp_normed_, gdp_beta_, gdp_g_, verify_h_post_, kv8_stage_, dsa_qkv_, dsa_q_, dsa_ao_, idx_q_in_, idx_q_,
+         gdp_normed_, gdp_beta_, gdp_g_, verify_h_post_, kv8_stage_, bf16z_stage_, dsa_qkv_, dsa_q_, dsa_ao_, idx_q_in_, idx_q_,
          idx_k_, idx_w_, idx_scores_, idx_topk_, idx_topk_ws_, dsa_split_ws_, ffn_mid_, moe_logits_, moe_weights_,
          moe_partial_, moe_ids_, moe_lat_, moe_h_, moe_e_acc_, moe_ws_, shared_lora_h_, mtp_emb_batch_, mtp_h_batch_,
          mtp_cat_batch_, x_packed_, expand_ws_, logits_buf_, ids_dev_, gather_lm_src_, cand_dev_, cand_ws_, draft2s_ws_,
