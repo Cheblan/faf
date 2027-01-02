@@ -558,6 +558,7 @@ void test_kv_pool_native_pcache_and_mtp(hipStream_t stream) {
     spec.W = W;
     spec.has_qsa = false;
     spec.has_mtp = true;
+    spec.mtp_bf16z = true;  // explicitly exercise the opt-in mtp_bf16z hook
     spec.mtp_W = W;
     spec.mtp_has_qsa = false;
 

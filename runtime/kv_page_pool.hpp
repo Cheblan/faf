@@ -35,7 +35,7 @@ struct KvPoolSpec {
     int64_t qsa_d = 0;        // indexer head dim (multiple of 8)
     int64_t qsa_keys_per_page = kKvPageQsaBlocks;  // 64 for 4-tok blocks (qwen4), 256 for per-token (mistral5)
     bool has_mtp = false;
-    bool mtp_bf16z = true;    // compress MTP K/V when kv_bf16z is on (off on qwen4exp whose MTP K has exp=133 outliers)
+    bool mtp_bf16z = false;   // hook kept off by default pending multi-domain MTP K/V histogram sweep + auto-grace
     int64_t mtp_W = 0;        // Hk * D for MTP layer
     bool mtp_has_qsa = false;
     int64_t mtp_qsa_d = 0;

@@ -414,10 +414,8 @@ func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 		cur = align256(cur) + bkSz
 	}
 	if useMtp {
+		// mtp_bf16z defaults to false across all models pending multi-domain MTP K/V histogram sweep + auto-grace.
 		mtpKvSz := uint64(KVPageSize*sp.W) * e
-		if bf16z && arch != "qwen4exp" {
-			mtpKvSz = bf16zPlaneBytes(sp.W)
-		}
 		cur = align256(cur) + mtpKvSz
 		cur = align256(cur) + mtpKvSz
 		cur = align256(cur) + bkSz
@@ -431,9 +429,6 @@ func bf16zExtraBytes(arch string, pages uint64, useMtp bool) uint64 {
 		return 0
 	}
 	planes := uint64(sp.NAttn * 2)
-	if useMtp && arch != "qwen4exp" {
-		planes += 2
-	}
 	maxSlots := (pages*planes + 63) / 64
 	if maxSlots < 16 {
 		maxSlots = 16

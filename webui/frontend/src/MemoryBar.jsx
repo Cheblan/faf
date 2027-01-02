@@ -108,7 +108,8 @@ function kvPageBytes(arch, kvPrec, useMtp = true) {
   const bkSz = sp.qsaKeysPerPage * sp.qsaD * e;
   for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + bkSz;
   if (useMtp) {
-    const mtpKvSz = bf16z && arch !== 'qwen4exp' ? bf16zPlaneBytes(sp.W) : KV_PAGE_SIZE * sp.W * e;
+    // mtp_bf16z defaults to false across all models pending multi-domain MTP K/V histogram sweep + auto-grace.
+    const mtpKvSz = KV_PAGE_SIZE * sp.W * e;
     cur = align256(cur) + mtpKvSz;
     cur = align256(cur) + mtpKvSz;
     cur = align256(cur) + bkSz;
@@ -119,7 +120,7 @@ function kvPageBytes(arch, kvPrec, useMtp = true) {
 function bf16zExtraBytes(arch, pages, useMtp = true) {
   const sp = ARCH_SPECS[arch];
   if (!sp || pages <= 0) return 0;
-  const planes = sp.nAttn * 2 + (useMtp && arch !== 'qwen4exp' ? 2 : 0);
+  const planes = sp.nAttn * 2;
   const maxSlots = Math.max(16, Math.ceil((pages * planes) / 64));
   const rawSlab = maxSlots * KV_PAGE_SIZE * sp.W * 2;
   const stageRows = arch === 'mistral5' ? 262144 : 65536;

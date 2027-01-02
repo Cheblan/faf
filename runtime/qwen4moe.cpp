@@ -1624,7 +1624,8 @@ size_t Qwen4MoeSession::state_bytes(int64_t n, int64_t from) const {
         }
     }
     b += ple_b;
-    if (mtp_) b += (kv_format_ == KvFormat::Bf16z ? kvz : kv) + keys + tail_b + mtp_prev_b;
+    const bool mtp_z = mtp_ && kv_format_ == KvFormat::Bf16z && kv_pool_ && kv_pool_->spec().mtp_bf16z;
+    if (mtp_) b += (mtp_z ? kvz : kv) + keys + tail_b + mtp_prev_b;
     if (kv_format_ == KvFormat::Bf16z) b += sizeof(KvPagePool::Bf16zNativeFooter);
     return b;
 }
@@ -1642,7 +1643,7 @@ size_t Qwen4MoeSession::state_bytes_for_seq(int seq, const Qwen4MoeSnapshot &s, 
         b += kv_pool_->bf16z_native_ovf_bytes(sq.block_table, kv_pool_->attn_k_base(ai), n, from, sq.copy_stream);
         b += kv_pool_->bf16z_native_ovf_bytes(sq.block_table, kv_pool_->attn_v_base(ai), n, from, sq.copy_stream);
     }
-    if (mtp_) {
+    if (mtp_ && kv_pool_->spec().mtp_bf16z) {
         b += kv_pool_->bf16z_native_ovf_bytes(sq.block_table, kv_pool_->mtp_k_base(), n, from, sq.copy_stream);
         b += kv_pool_->bf16z_native_ovf_bytes(sq.block_table, kv_pool_->mtp_v_base(), n, from, sq.copy_stream);
     }
@@ -1775,7 +1776,7 @@ void Qwen4MoeSession::export_state(int seq, const Qwen4MoeSnapshot &s, uint8_t *
         host_copy(cur, s.ple_state_.get(), s.ple_state_.size(), true, sq.copy_stream, "PLE conv state");
         if (mtp_) {
             const size_t row = (size_t)(D.hkv * D.hd) * e;
-            if (kv_format_ == KvFormat::Bf16z) {
+            if (kv_format_ == KvFormat::Bf16z && kv_pool_->spec().mtp_bf16z) {
                 const uint32_t mtp_pid = static_cast<uint32_t>(kv_pool_->spec().n_attn_layers * 2);
                 kv_pool_->export_bf16z_kv_native(sq.block_table, kv_pool_->mtp_k_base(), cur, n, from, mtp_pid,
                                                  bf16z_ovf_out, sq.copy_stream, "MTP K cache (bf16z)");
@@ -1864,7 +1865,8 @@ void Qwen4MoeSession::import_state(int seq, const uint8_t *in, size_t bytes, int
         // Pre-validate every overflow header (plane_id, full-page range, no duplicates) before touching slot state.
         int64_t p_first = 0, p_last = 0;
         KvPagePool::bf16z_full_page_range(from, n, p_first, p_last);
-        const uint32_t max_planes = static_cast<uint32_t>(kv_pool_->spec().n_attn_layers * 2 + (mtp_ ? 2 : 0));
+        const bool mtp_z = mtp_ && kv_pool_->spec().mtp_bf16z;
+        const uint32_t max_planes = static_cast<uint32_t>(kv_pool_->spec().n_attn_layers * 2 + (mtp_z ? 2 : 0));
         std::vector<uint64_t> seen;
         seen.reserve(bf16z_n_ovf);
         const uint8_t *ovf_scan = in + base_bytes - sizeof(KvPagePool::Bf16zNativeFooter);
@@ -1953,7 +1955,7 @@ void Qwen4MoeSession::import_state(int seq, const uint8_t *in, size_t bytes, int
     host_copy(cur, sq.ple_state.get(), sq.ple_state.size(), false, stream_, "PLE conv state");
     if (mtp_) {
         const size_t row = (size_t)(D.hkv * D.hd) * e;
-        if (kv_format_ == KvFormat::Bf16z) {
+        if (kv_format_ == KvFormat::Bf16z && kv_pool_->spec().mtp_bf16z) {
             kv_pool_->import_bf16z_kv_native(sq.block_table, kv_pool_->mtp_k_base(), cur, n, from, stream_,
                                              "MTP K cache (bf16z)");
             kv_pool_->import_bf16z_kv_native(sq.block_table, kv_pool_->mtp_v_base(), cur, n, from, stream_,
@@ -1980,9 +1982,9 @@ void Qwen4MoeSession::import_state(int seq, const uint8_t *in, size_t bytes, int
             if (oh.plane_id < n_attn_u * 2u) {
                 const int ai = static_cast<int>(oh.plane_id / 2u);
                 plane_base = (oh.plane_id & 1u) ? kv_pool_->attn_v_base(ai) : kv_pool_->attn_k_base(ai);
-            } else if (mtp_ && oh.plane_id == n_attn_u * 2u) {
+            } else if (mtp_ && kv_pool_->spec().mtp_bf16z && oh.plane_id == n_attn_u * 2u) {
                 plane_base = kv_pool_->mtp_k_base();
-            } else if (mtp_ && oh.plane_id == n_attn_u * 2u + 1u) {
+            } else if (mtp_ && kv_pool_->spec().mtp_bf16z && oh.plane_id == n_attn_u * 2u + 1u) {
                 plane_base = kv_pool_->mtp_v_base();
             } else {
                 FAF_FAIL("Qwen4MoeSession::import_state: invalid bf16z ovf plane_id=", oh.plane_id);
@@ -3859,7 +3861,7 @@ std::vector<float> Qwen4MoeSession::forward_batch(std::vector<BatchRun> &batch, 
         for (Run &r : runs) {
             Qwen4MoeSeqState &sq = *r.sq;
             const int32_t *bt = sq.d_block_table.get();
-            if (kv_format_ == KvFormat::Bf16z) {
+            if (kv_format_ == KvFormat::Bf16z && kv_pool_->spec().mtp_bf16z) {
                 const int64_t W = D.hkv * hd;
                 uint8_t *k_out = kv_new_.get() + (size_t)(r.base * 2 * W) * e;
                 uint8_t *v_out = k_out + (size_t)W * e;
@@ -4743,7 +4745,7 @@ const float *Qwen4MoeSession::mtp_batch_trunk(const std::vector<MtpDraftRun> &ru
         uint8_t *core_r = core_.get() + (size_t)(r * D.hq * hd) * e;
         auto at_r = [&](size_t col) { return proj_r + col * e; };
 
-        const bool mtp_bf16z = kv_format_ == KvFormat::Bf16z;
+        const bool mtp_bf16z = kv_format_ == KvFormat::Bf16z && kv_pool_->spec().mtp_bf16z;
         const int64_t W = D.hkv * hd;
         uint8_t *k_tmp = mtp_bf16z ? kv_new_.get() : kc;
         uint8_t *v_tmp = mtp_bf16z ? (kv_new_.get() + (size_t)W * e) : vc;

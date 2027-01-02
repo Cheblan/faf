@@ -882,7 +882,7 @@ size_t Mistral5Session::state_bytes(int64_t n, int64_t from) const {
     if (use_mtp_) {
         const int64_t m_from = (from > 0) ? (from - 1) : 0;
         const int64_t m_to = (n > 0) ? (n - 1) : 0;
-        if (kv_bf16z_) {
+        if (kv_bf16z_ && kv_pool_ && kv_pool_->spec().mtp_bf16z) {
             b += 2 * runtime::KvPagePool::bf16z_native_bytes(dm.kv_dim(), m_to, m_from) +
                  static_cast<size_t>(m_to - m_from) * idx_row;
         } else {
@@ -903,7 +903,7 @@ size_t Mistral5Session::state_bytes_for_seq(int seq, const Mistral5Snapshot &sna
         b += kv_pool_->bf16z_native_ovf_bytes(st.block_table, kv_pool_->attn_k_base(i), n, from, st.copy_stream);
         b += kv_pool_->bf16z_native_ovf_bytes(st.block_table, kv_pool_->attn_v_base(i), n, from, st.copy_stream);
     }
-    if (use_mtp_) {
+    if (use_mtp_ && kv_pool_->spec().mtp_bf16z) {
         const int64_t m_from = (from > 0) ? (from - 1) : 0;
         const int64_t m_to = (n > 0) ? (n - 1) : 0;
         b += kv_pool_->bf16z_native_ovf_bytes(st.block_table, kv_pool_->mtp_k_base(), m_to, m_from, st.copy_stream);
@@ -982,7 +982,7 @@ void Mistral5Session::export_state(int seq, const Mistral5Snapshot &snap, uint8_
         if (use_mtp_) {
             const int64_t m_from = (from > 0) ? (from - 1) : 0;
             const int64_t m_to = (n > 0) ? (n - 1) : 0;
-            if (kv_bf16z_) {
+            if (kv_bf16z_ && kv_pool_->spec().mtp_bf16z) {
                 const uint32_t mtp_pid = static_cast<uint32_t>(dm.n_dsa * 2);
                 kv_pool_->export_bf16z_kv_native(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, mtp_pid,
                                                  bf16z_ovf_out, st.copy_stream, "MTP K (bf16z)");
@@ -1057,7 +1057,8 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
         const uint32_t n_dsa_u = static_cast<uint32_t>(model_.dims().n_dsa);
         int64_t tp_first = 0, tp_last = 0, mp_first = 0, mp_last = 0;
         runtime::KvPagePool::bf16z_full_page_range(from, n, tp_first, tp_last);
-        if (use_mtp_) {
+        const bool mtp_z = use_mtp_ && kv_pool_->spec().mtp_bf16z;
+        if (mtp_z) {
             const int64_t m_from = (from > 0) ? (from - 1) : 0;
             const int64_t m_to = (n > 0) ? (n - 1) : 0;
             runtime::KvPagePool::bf16z_full_page_range(m_from, m_to, mp_first, mp_last);
@@ -1069,7 +1070,7 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
             runtime::KvPagePool::Bf16zNativeOvfHdr oh{};
             std::memcpy(&oh, ovf_scan + static_cast<size_t>(i) * entry_b, sizeof(oh));
             const bool is_trunk = oh.plane_id < n_dsa_u * 2u;
-            const bool is_mtp = use_mtp_ && (oh.plane_id == n_dsa_u * 2u || oh.plane_id == n_dsa_u * 2u + 1u);
+            const bool is_mtp = mtp_z && (oh.plane_id == n_dsa_u * 2u || oh.plane_id == n_dsa_u * 2u + 1u);
             FAF_CHECK(is_trunk || is_mtp, "Mistral5Session::import_state: invalid bf16z ovf plane_id=", oh.plane_id);
             const int64_t pf = is_trunk ? tp_first : mp_first;
             const int64_t pl = is_trunk ? tp_last : mp_last;
@@ -1131,7 +1132,7 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
     if (use_mtp_) {
         const int64_t m_from = (from > 0) ? (from - 1) : 0;
         const int64_t m_to = (n > 0) ? (n - 1) : 0;
-        if (kv_bf16z_) {
+        if (kv_bf16z_ && kv_pool_->spec().mtp_bf16z) {
             kv_pool_->import_bf16z_kv_native(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, stream_,
                                              "MTP K (bf16z)");
             kv_pool_->import_bf16z_kv_native(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, stream_,
@@ -1157,11 +1158,11 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
             if (oh.plane_id < n_dsa_u * 2u) {
                 const int di = static_cast<int>(oh.plane_id / 2u);
                 plane_base = (oh.plane_id & 1u) ? kv_pool_->attn_v_base(di) : kv_pool_->attn_k_base(di);
-            } else if (use_mtp_ && oh.plane_id == n_dsa_u * 2u) {
+            } else if (use_mtp_ && kv_pool_->spec().mtp_bf16z && oh.plane_id == n_dsa_u * 2u) {
                 plane_base = kv_pool_->mtp_k_base();
                 oh_from = (from > 0) ? (from - 1) : 0;
                 oh_n = (n > 0) ? (n - 1) : 0;
-            } else if (use_mtp_ && oh.plane_id == n_dsa_u * 2u + 1u) {
+            } else if (use_mtp_ && kv_pool_->spec().mtp_bf16z && oh.plane_id == n_dsa_u * 2u + 1u) {
                 plane_base = kv_pool_->mtp_v_base();
                 oh_from = (from > 0) ? (from - 1) : 0;
                 oh_n = (n > 0) ? (n - 1) : 0;
@@ -1510,7 +1511,7 @@ void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_l
     // The Fast KV8 prefill kernel takes the row stride of the merged projection.
     // The attention read precedes reuse of dsa_qkv_ on the same stream.
     const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
-    const bool use_bf16z = kv_bf16z_;
+    const bool use_bf16z = kv_bf16z_ && (dsa_layer_idx >= 0 || kv_pool_->spec().mtp_bf16z);
     // Keep strided_q KV8-only: kv8_commit already accepts new_ts, whereas split_dsa_qkv_and_cache assumes contiguous K|V.
     const bool strided_q = use_kv8 && T > 32 && act == Act::BF16 && dm.n_heads == 16 && dm.head_dim == 256;
     const bool direct_q = T == 1 || strided_q;
@@ -2729,7 +2730,7 @@ void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
         const auto &p = pairs[i];
         const auto *bt = seqs_[p.seq].dev_block_table.get();
         const size_t off = p.first * elem_bytes_;
-        if (kv_bf16z_) {
+        if (kv_bf16z_ && kv_pool_->spec().mtp_bf16z) {
             const uint8_t *k_new = dsa_qkv_.get() + off * 2 * dm.kv_dim();
             const uint8_t *v_new = k_new + static_cast<size_t>(dm.kv_dim()) * elem_bytes_;
             bf16z_encode_paged_kv(k_new, v_new, 2 * dm.kv_dim(), p.rows, p.pos, kv_pool_->mtp_k_base(),
@@ -3037,7 +3038,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
                     uint8_t *mtp_ki = kv_pool_->mtp_bk_base();
                     const int32_t *bt = st.dev_block_table.get();
                     const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
-                    if (kv_bf16z_) {
+                    if (kv_bf16z_ && kv_pool_->spec().mtp_bf16z) {
                         const uint8_t *k_new = dsa_qkv_.get();
                         const uint8_t *v_new = k_new + static_cast<size_t>(dm.kv_dim()) * elem_bytes_;
                         bf16z_encode_paged_kv(k_new, v_new, 2 * dm.kv_dim(), cn, mtp_pos0 + off, mtp_k, mtp_v,
