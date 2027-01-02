@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/bf16z.hpp"
 #include "kernels/kv8.hpp"
 #include "kernels/types.hpp"
 
@@ -23,5 +24,8 @@ bool dsa_mqa_attention_tiled(const void *q, const void *k_cache, const void *v_c
 bool dsa_mqa_attention_kv8_tiled(const void *q, const Kv8View &kv, const int32_t *topk_idx, void *out, int64_t T,
                                  int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
                                  hipStream_t stream, float *split_ws);
+bool dsa_mqa_attention_bf16z_tiled(const void *q, const Bf16zView &kv, const int32_t *topk_idx, void *out, int64_t T,
+                                   int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                                   hipStream_t stream, float *split_ws);
 
 }  // namespace faf::kernels

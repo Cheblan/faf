@@ -3,6 +3,7 @@
 // NoPE Sparse/Dense MQA Attention HIP kernels for mistral5 (Hq=16, Hkv=1, D=256).
 
 #include "kernels/attention_gqa.hpp"
+#include "kernels/bf16z.hpp"
 #include "kernels/kv8.hpp"
 #include "kernels/types.hpp"
 
@@ -35,6 +36,11 @@ void dsa_mqa_attention_kv8(const void *q, const Kv8View &kv, const int32_t *topk
                            int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
                            hipStream_t stream, float *split_ws = nullptr,
                            AttnPrecision precision = AttnPrecision::Exact, int64_t q_ts = 0);
+
+// Inline BF16z fallback for Mistral 5 when pos0 + T exceeds bf16z_stage_ capacity or tiled kernel declines.
+void dsa_mqa_attention_bf16z(const void *q, const Bf16zView &kv, const int32_t *topk_idx, void *out, int64_t T,
+                             int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                             hipStream_t stream);
 
 // Split merged attn_qkv [T, q_dim + 2*kv_dim] -> q_out [T, q_dim], k_cache[pos0..], v_cache[pos0..].
 void split_dsa_qkv_and_cache(const void *qkv, void *q_out, void *k_cache, void *v_cache, int64_t T, int64_t pos0,

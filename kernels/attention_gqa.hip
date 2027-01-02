@@ -343,23 +343,37 @@ __device__ __forceinline__ uint16_t bf16_to_f16_rtz(uint16_t bf) {
     const uint32_t p = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float((uint32_t)bf << 16), 0.0f));
     return (uint16_t)(p & 0xffffu);
 }
-// A lane's K / V loads of the 16-key tile at t0 from the BF16 cache. row(j): key j's resolved row
-// (kv8_math::PlainReader::resolve), looked up before the tile, so no load here waits for a page id. Past the last key
-// K reads key t0 (its S is masked) and V is zero.
+template <typename R>
+struct IsBf16zReader : std::false_type {};
+template <>
+struct IsBf16zReader<Bf16zReader> : std::true_type {};
+template <typename R>
+constexpr bool kIsBf16z = IsBf16zReader<std::decay_t<R>>::value;
+
+// A lane's K / V loads of the 16-key tile at t0 from the BF16 / bf16z cache. row(j): key j's resolved row
+// (kv8_math::PlainReader::resolve / Bf16zReader::resolve), looked up before the tile, so no load here waits for a page
+// id. Past the last key K reads key t0 (its S is masked) and V is zero.
 template <int NK, int NV, typename R, typename Row>
 __device__ __forceinline__ void load_tile_resolved(const R &kv, Row &&row, int32_t t0, int32_t end, int col, int kp2,
                                                    int grp, int64_t c0, uint4 (&k)[NK], uint4 (&va)[NV],
                                                    uint4 (&vb)[NV]) {
     const int32_t j = t0 + col, ja = t0 + 2 * kp2, jb = ja + 1;
     const uint32_t ck = (uint32_t)c0, cv = ck + 8 * (uint32_t)grp;
-    const uint4 *pk = kv.k_at(row(j < end ? j : t0), ck);
+    if constexpr (kIsBf16z<R>) {
+        kv.template load_k_resolved<NK>(row(j < end ? j : t0), ck, k);
+        kv.template load_v_resolved<NV>(row(ja < end ? ja : t0), cv, ja < end, va);
+        kv.template load_v_resolved<NV>(row(jb < end ? jb : t0), cv, jb < end, vb);
+        return;
+    } else {
+        const uint4 *pk = kv.k_at(row(j < end ? j : t0), ck);
 #pragma unroll
-    for (int i = 0; i < NK; ++i) k[i] = pk[i];
-    const uint4 *pa = kv.v_at(row(ja < end ? ja : t0), cv), *pb = kv.v_at(row(jb < end ? jb : t0), cv);
+        for (int i = 0; i < NK; ++i) k[i] = pk[i];
+        const uint4 *pa = kv.v_at(row(ja < end ? ja : t0), cv), *pb = kv.v_at(row(jb < end ? jb : t0), cv);
 #pragma unroll
-    for (int i = 0; i < NV; ++i) {
-        va[i] = ja < end ? pa[4 * i] : make_uint4(0, 0, 0, 0);
-        vb[i] = jb < end ? pb[4 * i] : make_uint4(0, 0, 0, 0);
+        for (int i = 0; i < NV; ++i) {
+            va[i] = ja < end ? pa[4 * i] : make_uint4(0, 0, 0, 0);
+            vb[i] = jb < end ? pb[4 * i] : make_uint4(0, 0, 0, 0);
+        }
     }
 }
 // Exact BF16x2 prefill/decode attention body (P as BF16 hi + lo; shortcut One=true mode retired).
@@ -999,11 +1013,26 @@ struct KvArg {
     const Kv8View *q8 = nullptr;
     const int32_t *block_table = nullptr;
     int64_t page_stride = 0;
+    const Bf16zView *bf16z = nullptr;
 };
 
 // Pointers, alignment and - for the 8-bit view - that it holds every row [0, pos0 + T): storage below g0, the tail
 // from g0 on (at most kKv8Group rows).
 void check_kv(const char *fn, const KvArg &kv, int64_t capacity, const AttentionShape &s) {
+    if (kv.bf16z != nullptr) {
+        const auto a16 = [](const void *p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+        FAF_CHECK(kv.bf16z->k_base && kv.bf16z->v_base, fn, ": null bf16z base pointers");
+        FAF_CHECK(a16(kv.bf16z->k_base) && a16(kv.bf16z->v_base) && (kv.bf16z->page_stride % 16) == 0,
+                    fn, ": bf16z base pointers and page_stride must be 16-byte aligned");
+        FAF_CHECK(kv.bf16z->W >= 32 && kv.bf16z->W <= 1024 && (kv.bf16z->W % 32) == 0 && kv.bf16z->W == s.Hk * kD &&
+                      kv.bf16z->page_stride >= (int64_t)bf16z_plane_bytes(kv.bf16z->W),
+                  fn, ": bad bf16z geometry W=", kv.bf16z->W, " page_stride=", kv.bf16z->page_stride);
+        if (!kv.bf16z->block_table) {
+            FAF_CHECK(s.pos0 + s.T <= kBf16zPageRows, fn, ": unpaged bf16z pos0 + T = ", s.pos0 + s.T,
+                      " > ", kBf16zPageRows);
+        }
+        return;
+    }
     if (kv.q8 == nullptr) {
         FAF_CHECK(kv.k != nullptr && kv.v != nullptr, fn, ": null K/V cache (k=", kv.k, ", v=", kv.v, ")");
         FAF_CHECK(reinterpret_cast<uintptr_t>(kv.k) % 16 == 0 && reinterpret_cast<uintptr_t>(kv.v) % 16 == 0, fn,
@@ -1057,6 +1086,9 @@ void check_kv(const char *fn, const KvArg &kv, int64_t capacity, const Attention
 // kv8_math::StagedReader); the vector kernels refuse one (refuse_staged), so they never instantiate it.
 template <typename T, bool Staged, typename F>
 void with_reader(const KvArg &kv, int64_t W, F &&f) {
+    if constexpr (sizeof(T) == 2) {
+        if (kv.bf16z) return f(Bf16zReader(*kv.bf16z));
+    }
     if constexpr (Staged) {
         if (kv.q8 && kv.q8->staged_k) return f(kv8_math::StagedReader<T>(*kv.q8));
     }
@@ -1147,6 +1179,14 @@ void attention(const void *q, const void *gate, const Kv8View &kv, const Attenti
                               workspace, workspace_bytes, nullptr, act, stream);
 }
 
+void attention(const void *q, const void *gate, const Bf16zView &kv, const AttentionShape &s, float scale, void *out,
+               float *workspace, size_t workspace_bytes, Act act, hipStream_t stream) {
+    FAF_CHECK(act == Act::BF16, "attention(bf16z): requires BF16 activations");
+    KvArg arg{nullptr, nullptr, nullptr, kv.block_table, kv.page_stride, &kv};
+    attention_dispatch<false>(q, gate, arg, kBf16zPageRows, s, nullptr, nullptr, 0, scale, out, workspace,
+                              workspace_bytes, nullptr, act, stream);
+}
+
 size_t attention_gathered_workspace_bytes(const AttentionShape &s, int64_t sel_ld) {
     check_shape(s);
     FAF_CHECK(sel_ld >= 1 && sel_ld <= 65536, "attention_gathered_workspace_bytes: sel_ld = ", sel_ld,
@@ -1168,6 +1208,15 @@ void attention_gathered(const void *q, const void *gate, const Kv8View &kv, cons
                         float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream) {
     attention_dispatch<true>(q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel, nsel, sel_ld, scale, out,
                              workspace, workspace_bytes, err, act, stream);
+}
+
+void attention_gathered(const void *q, const void *gate, const Bf16zView &kv, const AttentionShape &s,
+                        const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
+                        float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream) {
+    FAF_CHECK(act == Act::BF16, "attention_gathered(bf16z): requires BF16 activations");
+    KvArg arg{nullptr, nullptr, nullptr, kv.block_table, kv.page_stride, &kv};
+    attention_dispatch<true>(q, gate, arg, kBf16zPageRows, s, sel, nsel, sel_ld, scale, out, workspace,
+                             workspace_bytes, err, act, stream);
 }
 
 void report_attention_error(const uint32_t e[3], const char *what) {
@@ -1951,7 +2000,7 @@ void wmma_attention_launch(bool gather, const void *q, const void *gate, const K
         using R = decltype(rd);
         // 2-token cooperative packing for G=8 (Qwen 4) and 4-token packing for G=12 (Qwen 3.8)
         // on both staged KV8 and plain BF16, gathered or dense!
-        if constexpr (R::kStaged || !R::kKF16) {
+        if constexpr (R::kStaged || (!R::kKF16 && !kIsBf16z<R>)) {
             if (splits == 1 && s.T >= 32 && (s.Hq / s.Hk) == 8) {
                 const dim3 g2(1u, (unsigned)s.Hk, (unsigned)((s.T + 1) / 2));
                 if (gather) {
@@ -2065,6 +2114,15 @@ void attention_wmma(const void *q, const void *gate, const Kv8View &kv, const At
                     AttnPrecision precision) {
     attention_wmma_dispatch<false>("attention_wmma", q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, nullptr,
                                    nullptr, 0, scale, out, workspace, workspace_bytes, nullptr, act, stream, precision);
+}
+
+void attention_wmma(const void *q, const void *gate, const Bf16zView &kv, const AttentionShape &s, float scale,
+                    void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
+                    AttnPrecision precision) {
+    FAF_CHECK(act == Act::BF16, "attention_wmma(bf16z): requires BF16 activations");
+    KvArg arg{nullptr, nullptr, nullptr, kv.block_table, kv.page_stride, &kv};
+    attention_wmma_dispatch<false>("attention_wmma", q, gate, arg, kBf16zPageRows, s, nullptr, nullptr, 0, scale, out,
+                                   workspace, workspace_bytes, nullptr, act, stream, precision);
 }
 
 size_t attention_gathered_wmma_workspace_bytes(const AttentionShape &s, int64_t sel_ld) {
@@ -2461,6 +2519,92 @@ void attention_bf16_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, con
     }
 }
 
+template <bool GATHER>
+__global__ void __launch_bounds__(kWWaves * 32) __attribute__((amdgpu_waves_per_eu(4, 6)))
+    attention_bf16z_partial_wmma_batch_kernel(AttnKv8BatchArg arg, int n_runs, const uint8_t *k_base,
+                                              const uint8_t *v_base, int64_t page_stride, Bf16zOverflow ovf,
+                                              int64_t Hq, int64_t Hk, int64_t q_ts, int64_t q_hs, float scale,
+                                              float *ws, int64_t sel_ld, uint32_t *err) {
+    const int32_t wg = (int32_t)blockIdx.x;
+    int i = 0;
+    while (i + 1 < n_runs && wg >= arg.r[i + 1].wg_off) ++i;
+    const AttnKv8BatchItem &rn = arg.r[i];
+    const uint32_t u = (uint32_t)(wg - rn.wg_off), splits = (uint32_t)rn.splits, heads = u / splits;
+    const uint32_t sp = u - heads * splits, t = heads / (uint32_t)Hk, kh = heads - t * (uint32_t)Hk;
+    const Bf16zView view{k_base, v_base, rn.block_table, page_stride, Hk * kD, ovf};
+    const Bf16zReader kv(view);
+    attention_partial_wmma_body<GATHER, false, false, Bf16zReader>(
+        static_cast<const uint16_t *>(rn.q), q_ts, q_hs, kv, Hq, Hk, (int64_t)rn.pos0, (int64_t)rn.kps, scale,
+        ws + (int64_t)rn.ws_off, (int64_t)rn.splits, rn.sel, rn.nsel, sel_ld, err, nullptr, nullptr, sp, kh, t);
+}
+
+void attention_bf16z_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, const void *k_base, const void *v_base,
+                                int64_t page_stride, const Bf16zOverflow &ovf, int64_t Hq, int64_t Hk, int64_t D,
+                                int64_t q_ts, int64_t q_hs, int64_t sel_ld, float scale, float *workspace,
+                                size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream) {
+    const char *fn = "attention_bf16z_wmma_batch";
+    FAF_CHECK(runs && n_runs >= 1 && n_runs <= kMaxAttnBatch, fn, ": ", n_runs, " runs, expected 1..", kMaxAttnBatch);
+    FAF_CHECK(k_base && v_base && act == Act::BF16 && D == kD && page_stride >= (int64_t)bf16z_plane_bytes(Hk * kD),
+              fn, ": invalid bf16z geometry");
+    const auto *kb = static_cast<const uint8_t *>(k_base), *vb = static_cast<const uint8_t *>(v_base);
+    for (int i = 0; i < n_runs; ++i) {
+        const AttentionKv8BatchRun &rn = runs[i];
+        const AttentionShape s{rn.T, rn.pos0, Hq, Hk, D, q_ts, q_hs};
+        const Bf16zView zv{kb, vb, rn.block_table, page_stride, Hk * kD, ovf};
+        wmma_attention_checks(fn, rn.q, rn.gate, KvArg{nullptr, nullptr, nullptr, rn.block_table, page_stride, &zv},
+                              rn.out, workspace, kBf16zPageRows, s, scale, act);
+        FAF_CHECK(rn.block_table && (!rn.sel || (rn.nsel && err)), fn, ": null pointer in run ", i);
+        const size_t need = rn.sel ? attention_gathered_wmma_workspace_bytes(s, sel_ld) : attention_wmma_workspace_bytes(s);
+        FAF_CHECK(rn.T <= kMaxAttnBatchRows && need <= workspace_bytes, fn, ": a run of ", rn.T, " rows, workspace ",
+                  workspace_bytes, " bytes, need ", need);
+    }
+    for (const bool gather : {false, true}) {
+        AttnKv8BatchArg arg{};
+        int n = 0;
+        int64_t rows = 0, wgs = 0, ws_off = 0;
+        auto launch = [&] {
+            if (n == 0) return;
+            const dim3 block(kWWaves * 32), cgrid((unsigned)Hq, (unsigned)rows);
+            if (gather)
+                attention_bf16z_partial_wmma_batch_kernel<true><<<(unsigned)wgs, block, 0, stream>>>(
+                    arg, n, kb, vb, page_stride, ovf, Hq, Hk, q_ts, q_hs, scale, workspace, sel_ld, err);
+            else
+                attention_bf16z_partial_wmma_batch_kernel<false><<<(unsigned)wgs, block, 0, stream>>>(
+                    arg, n, kb, vb, page_stride, ovf, Hq, Hk, q_ts, q_hs, scale, workspace, 0, nullptr);
+            attention_kv8_combine_batch_kernel<<<cgrid, kD, 0, stream>>>(arg, workspace, q_ts, q_hs, Hq);
+            FAF_HIP_CHECK_LAUNCH(fn, gather ? " gather" : " dense", " n_runs=", n, " T=", rows, " workgroups=", wgs);
+            n = 0;
+            rows = wgs = ws_off = 0;
+        };
+        for (int i = 0; i < n_runs; ++i) {
+            const AttentionKv8BatchRun &rn = runs[i];
+            if ((rn.sel != nullptr) != gather) continue;
+            const AttentionShape s{rn.T, rn.pos0, Hq, Hk, D, q_ts, q_hs};
+            const int64_t keys = gather ? gathered_max_keys(s, sel_ld) : s.pos0 + s.T;
+            const int64_t kps = keys_per_split(s, keys), splits = (keys + kps - 1) / kps;
+            if (splits == 1) {
+                const Bf16zView zv{kb, vb, rn.block_table, page_stride, Hk * kD, ovf};
+                if (gather)
+                    attention_gathered_wmma(rn.q, rn.gate, zv, s, rn.sel, rn.nsel, sel_ld, scale, rn.out, workspace,
+                                            workspace_bytes, err, act, stream, AttnPrecision::Exact);
+                else
+                    attention_wmma(rn.q, rn.gate, zv, s, scale, rn.out, workspace, workspace_bytes, act, stream,
+                                   AttnPrecision::Exact);
+                continue;
+            }
+            const int64_t need = rn.T * Hq * splits * (kD + 2);
+            if (rows + rn.T > kMaxAttnBatchRows || (size_t)(ws_off + need) * 4 > workspace_bytes) launch();
+            arg.r[n] = {rn.q, rn.gate, nullptr, nullptr, nullptr, rn.block_table, rn.out, rn.sel, rn.nsel, rn.pos0, 0,
+                        (int32_t)kps, (int32_t)splits, (int32_t)ws_off, (int32_t)wgs};
+            for (int32_t t = 0; t < rn.T; ++t, ++rows) arg.row_run[rows] = (uint8_t)n, arg.row_t[rows] = (uint8_t)t;
+            ++n;
+            wgs += rn.T * Hk * splits;
+            ws_off += need;
+        }
+        launch();
+    }
+}
+
 void attention_gathered_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache,
                              int64_t capacity, const AttentionShape &s, const int32_t *sel, const int32_t *nsel,
                              int64_t sel_ld, float scale, void *out, float *workspace, size_t workspace_bytes,
@@ -2477,6 +2621,16 @@ void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv,
                              AttnPrecision precision, int64_t out_t_pad) {
     attention_wmma_dispatch<true>("attention_gathered_wmma", q, gate, KvArg{nullptr, nullptr, &kv}, kv.capacity, s, sel,
                                   nsel, sel_ld, scale, out, workspace, workspace_bytes, err, act, stream, precision, out_t_pad);
+}
+
+void attention_gathered_wmma(const void *q, const void *gate, const Bf16zView &kv, const AttentionShape &s,
+                             const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
+                             float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
+                             AttnPrecision precision, int64_t out_t_pad) {
+    FAF_CHECK(act == Act::BF16, "attention_gathered_wmma(bf16z): requires BF16 activations");
+    KvArg arg{nullptr, nullptr, nullptr, kv.block_table, kv.page_stride, &kv};
+    attention_wmma_dispatch<true>("attention_gathered_wmma", q, gate, arg, kBf16zPageRows, s, sel, nsel, sel_ld, scale,
+                                  out, workspace, workspace_bytes, err, act, stream, precision, out_t_pad);
 }
 
 }  // namespace faf::kernels

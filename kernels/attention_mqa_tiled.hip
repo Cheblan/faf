@@ -85,11 +85,100 @@ struct Bf16Rows {
         at[0] = reinterpret_cast<uint64_t>(row < 0 ? idle : k + o);
         at[1] = reinterpret_cast<uint64_t>(row < 0 ? idle : v + o);
     }
-    __device__ __forceinline__ static void load(Raw &r, const uint64_t (&at)[kReads], bool, int lane) {
+    __device__ __forceinline__ static void load(Raw &r, const uint64_t (&at)[kReads], int, bool, int lane) {
         r.k = read<u32x4>(at[0], lane * 16);
         r.v = read<u32x4>(at[1], lane * 16);
     }
     __device__ __forceinline__ static void unpack(const Raw &r, bool, u32x4 &k4, u32x4 &v4) { k4 = r.k, v4 = r.v; }
+};
+
+struct Bf16zRows {
+    const uint8_t *k_base, *v_base;
+    const int32_t *table;
+    int64_t page_stride;
+    Bf16zOverflow ovf;
+    static constexpr int kReads = 2;
+    struct Raw {
+        u32x2 ksm, vsm;
+        uint32_t knb, vnb;
+        uint32_t ke_base, ve_base;
+        uint64_t kre, vre;
+        u32x4 k_ovf, v_ovf;
+        uint8_t k_is_ovf, v_is_ovf;
+    };
+    __device__ __forceinline__ void locate(int row, int page, int64_t, const uint16_t *, uint64_t (&at)[kReads]) const {
+        if (row < 0) {
+            at[0] = at[1] = 0;
+            return;
+        }
+        const int64_t pid = table ? static_cast<int64_t>(page) : static_cast<int64_t>(row >> 8);
+        const int64_t off = pid * page_stride;
+        at[0] = reinterpret_cast<uint64_t>(k_base + off);
+        at[1] = reinterpret_cast<uint64_t>(v_base + off);
+    }
+    __device__ __forceinline__ void load_one(uint64_t page_u, int key, int lane, u32x2 &sm, uint32_t &nb,
+                                             uint32_t &e_base, uint64_t &re, u32x4 &ovf_v, uint8_t &is_ovf) const {
+        const uint8_t *page = reinterpret_cast<const uint8_t *>(page_u);
+        const uint32_t r = static_cast<uint32_t>(key & 255);
+        const uint32_t elem = r * static_cast<uint32_t>(kDim) + static_cast<uint32_t>(lane * 8);
+        // Issue hdr, sm, and nb unconditionally back-to-back to avoid a serial vmcnt stall on hdr per tile.
+        const u32x4 hdr = read<u32x4>(page_u, 0);
+        sm = read<u32x2>(page_u + bf16z_sm_offset(), elem);
+        nb = read<uint32_t>(page_u + bf16z_p0_offset(kDim), elem >> 1);
+        const int32_t raw_slot = static_cast<int32_t>(hdr.z);
+        if (__builtin_expect(raw_slot >= 0, 0)) {
+            is_ovf = 1u;
+            const uint64_t sptr = reinterpret_cast<uint64_t>(
+                ovf.slab + static_cast<size_t>(raw_slot) * static_cast<size_t>(kBf16zPageRows * kDim) + elem);
+            ovf_v = read<u32x4>(sptr, 0);
+            return;
+        }
+        is_ovf = 0u;
+        e_base = hdr.x;
+        re = 0ull;
+        if (__builtin_expect(Bf16zReader::swar_has_esc(nb) != 0u, 0)) {
+            const uint64_t rre = read<uint64_t>(page_u + bf16z_row_esc_offset(kDim), r * 8u);
+            re = rre;
+            // For ultra-rare >=4-escape rows, handle via page pointer directly using patch_k_row.
+            if (__builtin_expect((rre & 1ull) != 0ull, 0)) {
+                uint4 v[1] = {Bf16zReader::decode8(make_uint2(sm.x, sm.y), nb, e_base)};
+                Bf16zReader rd(Bf16zView{k_base, v_base, table, page_stride, kDim, ovf});
+                rd.template patch_k_row<1>(page, r, static_cast<uint32_t>(lane * 8), v);
+                ovf_v = {v[0].x, v[0].y, v[0].z, v[0].w};
+                is_ovf = 1u;
+            }
+        }
+    }
+    __device__ __forceinline__ void load(Raw &r, const uint64_t (&at)[kReads], int key, bool, int lane) const {
+        if (key < 0) return;
+        load_one(at[0], key, lane, r.ksm, r.knb, r.ke_base, r.kre, r.k_ovf, r.k_is_ovf);
+        load_one(at[1], key, lane, r.vsm, r.vnb, r.ve_base, r.vre, r.v_ovf, r.v_is_ovf);
+    }
+    __device__ __forceinline__ static u32x4 unpack_one(u32x2 sm, uint32_t nb, uint32_t e_base, uint64_t re,
+                                                       u32x4 ovf_v, uint8_t is_ovf, int lane) {
+        if (is_ovf) return ovf_v;
+        uint4 v = Bf16zReader::decode8(make_uint2(sm.x, sm.y), nb, e_base);
+        if (__builtin_expect(re != 0ull, 0)) {
+            const uint32_t col = static_cast<uint32_t>(lane * 8);
+            const uint32_t cnt = static_cast<uint32_t>((re >> 1) & 3ull);
+            uint64_t bits = re >> 3;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                if (k < cnt) {
+                    const uint32_t e_col = static_cast<uint32_t>(bits & 0x3FFull);
+                    const uint32_t raw_exp = static_cast<uint32_t>((bits >> 10) & 0xFFull);
+                    const uint32_t off = e_col - col;
+                    Bf16zReader::patch_vec_masked(v, off, raw_exp, off < 8u);
+                }
+                bits >>= 18;
+            }
+        }
+        return {v.x, v.y, v.z, v.w};
+    }
+    __device__ __forceinline__ static void unpack(const Raw &r, bool, u32x4 &k4, u32x4 &v4, int lane) {
+        k4 = unpack_one(r.ksm, r.knb, r.ke_base, r.kre, r.k_ovf, r.k_is_ovf, lane);
+        v4 = unpack_one(r.vsm, r.vnb, r.ve_base, r.vre, r.v_ovf, r.v_is_ovf, lane);
+    }
 };
 
 struct Kv8Rows {
@@ -116,7 +205,7 @@ struct Kv8Rows {
             at[0] = u(kr.p), at[1] = u(kr.p + 4), at[2] = u(kr.c), at[3] = u(vr.c), at[4] = u(vr.p);
         }
     }
-    __device__ __forceinline__ static void load(Raw &r, const uint64_t (&at)[kReads], bool codes, int lane) {
+    __device__ __forceinline__ static void load(Raw &r, const uint64_t (&at)[kReads], int, bool codes, int lane) {
         const uint32_t o = (uint32_t)lane << (codes ? 5 : 4);
         r.a = read<u32x4>(at[0], o);
         r.b = read<u32x4>(at[1], o);
@@ -189,7 +278,10 @@ void dsa_mqa_tiled_kernel(const uint16_t *__restrict__ q, Rows rows, const int32
 #pragma unroll
             for (int r = 0; r < Rows::kReads; ++r) at[r] = from_lane(key_at[r], 2 * tile + i);
             const int key = __builtin_amdgcn_readlane(row, 2 * tile + i);
-            Rows::load(raw[i], at, key >= 0 && key < g0, lane);
+            if constexpr (std::is_same_v<Rows, Bf16zRows>)
+                rows.load(raw[i], at, key, key >= 0 && key < g0, lane);
+            else
+                Rows::load(raw[i], at, key, key >= 0 && key < g0, lane);
         }
     };
     const int tiles = (n + kTile - 1) / kTile;  // at least one: 32 keys or more are 4 or more a split
@@ -207,7 +299,12 @@ void dsa_mqa_tiled_kernel(const uint16_t *__restrict__ q, Rows rows, const int32
             const int key = __builtin_amdgcn_readlane(row, 2 * tile + i);
             // A slot without a key leaves the sums alone: weight 0 (see below) times -0.
             u32x4 k4 = {0, 0, 0, 0}, v4 = {0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u};
-            if (key >= 0) Rows::unpack(raw[i], key < g0, k4, v4);
+            if (key >= 0) {
+                if constexpr (std::is_same_v<Rows, Bf16zRows>)
+                    Bf16zRows::unpack(raw[i], key < g0, k4, v4, lane);
+                else
+                    Rows::unpack(raw[i], key < g0, k4, v4);
+            }
             s_k[b][wave + 8 * i][lane] = k4;
             s_v[b][wave + 8 * i][lane] = v4;
         }
@@ -333,6 +430,17 @@ bool dsa_mqa_attention_kv8_tiled(const void *q, const Kv8View &kv, const int32_t
     if (!covered(T, pos0, Hq, D, topk_idx, topk, act, split_ws)) return false;
     FAF_CHECK(kv.W == D, "dsa_mqa_attention_kv8_tiled: expected kv.W=", D, ", got ", kv.W);
     launch(q, Kv8Rows{kv, kv.block_table}, topk_idx, out, T, pos0, topk, scale, stream, split_ws);
+    return true;
+}
+
+bool dsa_mqa_attention_bf16z_tiled(const void *q, const Bf16zView &kv, const int32_t *topk_idx, void *out, int64_t T,
+                                   int64_t pos0, int64_t Hq, int64_t D, int64_t topk, float scale, Act act,
+                                   hipStream_t stream, float *split_ws) {
+    if (!covered(T, pos0, Hq, D, topk_idx, topk, act, split_ws)) return false;
+    FAF_CHECK(kv.W == D && kv.page_stride >= static_cast<int64_t>(bf16z_plane_bytes(D)),
+              "dsa_mqa_attention_bf16z_tiled: bad bf16z geometry W=", kv.W, " page_stride=", kv.page_stride);
+    launch(q, Bf16zRows{kv.k_base, kv.v_base, kv.block_table, kv.page_stride, kv.ovf},
+           topk_idx, out, T, pos0, topk, scale, stream, split_ws);
     return true;
 }
 
