@@ -146,6 +146,9 @@ size_t rabitq_head_bytes(int64_t N, int64_t K, const RabitqHeadConfig &cfg);
 // Throws, naming `who`, unless the head can split a rank-sub_R subspace at sub_hi (as in RabitqHeadConfig).
 void check_rabitq_subspace(const char *who, int64_t sub_R, int64_t sub_hi);
 
+// Throws, naming `who`, on a prefix_dim, x_bits, z, mag_tau or mean_scale that a head of width K can't be built with.
+void check_rabitq_config(const char *who, int64_t K, const RabitqHeadConfig &cfg);
+
 size_t rabitq_workspace_bytes(int64_t max_T, int64_t N_pad, int64_t K, int x_bits,
                               int32_t surv0_cap = kRabitqDefaultSurv0Cap,
                               int32_t surv1_cap = kRabitqDefaultSurv1Cap,

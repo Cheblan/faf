@@ -1982,6 +1982,18 @@ void check_rabitq_subspace(const char *who, int64_t sub_R, int64_t sub_hi) {
               " (must be 0 or a multiple of ", kSubLoBlock, ")");
 }
 
+void check_rabitq_config(const char *who, int64_t K, const RabitqHeadConfig &cfg) {
+    const int x_bits = cfg.use_dot8_k5 ? 5 : cfg.x_bits;
+    FAF_CHECK(x_bits == 4 || x_bits == 5 || x_bits == 6 || x_bits == 8, who, ": bad x_bits=", x_bits,
+              " (must be 4, 5, 6 or 8)");
+    FAF_CHECK(std::isfinite(cfg.z) && cfg.z > 0.0f && std::isfinite(cfg.mag_tau) && cfg.mag_tau >= 0.0f, who,
+              ": bad z=", cfg.z, " mag_tau=", cfg.mag_tau, " (must be finite, z > 0, mag_tau >= 0)");
+    FAF_CHECK(cfg.mean_scale == 0.0f || (std::isfinite(cfg.mean_scale) && cfg.mean_scale > 0.0f && cfg.mean_scale <= 1.0f),
+              who, ": bad mean_scale=", cfg.mean_scale);
+    FAF_CHECK(cfg.prefix_dim <= 0 || (cfg.prefix_dim <= K && (cfg.prefix_dim % kRotBlock) == 0), who, ": bad prefix_dim=",
+              cfg.prefix_dim, " (must be 0 = auto or a multiple of ", kRotBlock, " up to K=", K, ")");
+}
+
 size_t rabitq_head_bytes(int64_t N, int64_t K, const RabitqHeadConfig &cfg) {
     const int64_t N_pad = ((N + kBlock - 1) / kBlock) * kBlock;
     const int64_t P = (cfg.prefix_dim > 0) ? cfg.prefix_dim : pick_default_prefix(N_pad, K);
@@ -2012,13 +2024,8 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     FAF_CHECK(w_q8.N >= 1 && w_q8.K >= kRotBlock && w_q8.K <= 4096 && (w_q8.K % kRotBlock) == 0, fn, ": invalid N=",
               w_q8.N, " K=", w_q8.K, " (must be multiple of 512 in [512, 4096])");
     FAF_CHECK(w_q8.K % w_q8.G == 0 && w_q8.G >= 1, fn, ": invalid G=", w_q8.G);
+    check_rabitq_config(fn, w_q8.K, cfg);
     const int eff_x_bits = cfg.use_dot8_k5 ? 5 : cfg.x_bits;
-    FAF_CHECK(eff_x_bits == 4 || eff_x_bits == 5 || eff_x_bits == 6 || eff_x_bits == 8, fn,
-              ": unsupported x_bits=", eff_x_bits);
-    FAF_CHECK(std::isfinite(cfg.z) && cfg.z > 0.0f && std::isfinite(cfg.mag_tau) && cfg.mag_tau >= 0.0f, fn,
-              ": bad z=", cfg.z, " mag_tau=", cfg.mag_tau);
-    FAF_CHECK(cfg.mean_scale == 0.0f || (std::isfinite(cfg.mean_scale) && cfg.mean_scale > 0.0f && cfg.mean_scale <= 1.0f),
-              fn, ": bad mean_scale=", cfg.mean_scale);
     const bool eff_use_col = cfg.use_col_scale || (cfg.x_rms_hint != nullptr);
     FAF_CHECK(threads >= 1 && threads <= 64, fn, ": bad threads=", threads);
 
@@ -2026,7 +2033,6 @@ RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &c
     const int64_t K = w_q8.K;
     const int64_t N_pad = ((N + kBlock - 1) / kBlock) * kBlock;
     const int64_t P = (cfg.prefix_dim > 0) ? cfg.prefix_dim : pick_default_prefix(N_pad, K);
-    FAF_CHECK(P >= kRotBlock && P <= K && (P % kRotBlock) == 0, fn, ": bad prefix_dim=", P);
     const int64_t sub_R = cfg.sub_R;
     const int64_t sub_hi = (sub_R > 0) ? ((cfg.sub_hi > 0) ? cfg.sub_hi : sub_R) : 0;
     const int64_t sub_lo = sub_R - sub_hi;

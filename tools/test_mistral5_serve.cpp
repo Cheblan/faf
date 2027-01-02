@@ -1,6 +1,7 @@
 // Unit tests for Mistral 5 serving stack: ChatTemplate::Mistral5, Tekken OutputParser, and Engine integration.
 
 #include "common/check.hpp"
+#include "kernels/rabitq_head.hpp"
 #include "runtime/mistral5.hpp"
 #include "serve/chat_template.hpp"
 #include "serve/engine.hpp"
@@ -20,6 +21,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -244,6 +246,45 @@ void test_precision_fingerprint() {
     std::printf("[PASS] precisions are named in the state fingerprint\n");
 }
 
+// The rules faf-server applies to FAF_RABITQ_* before the weights load, and build_rabitq_head after it.
+void test_rabitq_config_checks() {
+    auto accepts = [](auto &&check) {
+        try {
+            check();
+            return true;
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+    auto subspace = [&](int64_t sub_R, int64_t sub_hi) {
+        return accepts([&] { kernels::check_rabitq_subspace("test", sub_R, sub_hi); });
+    };
+    const int64_t good[][2] = {{0, 0}, {32, 0}, {96, 0}, {160, 0}, {160, 32}, {160, 96}, {160, 160}, {128, 64}, {256, 64},
+                               {512, 64}, {1024, 64}};
+    const int64_t bad[][2] = {{160, 64}, {224, 64}, {256, 32}, {100, 0}, {1056, 0}, {256, 288}, {256, 48}, {256, -64},
+                              {-32, 0}, {0, 64}};
+    for (const auto &c : good) FAF_CHECK(subspace(c[0], c[1]), "sub_R=", c[0], " sub_hi=", c[1], " was rejected");
+    for (const auto &c : bad) FAF_CHECK(!subspace(c[0], c[1]), "sub_R=", c[0], " sub_hi=", c[1], " was accepted");
+
+    auto config = [&](int64_t K, int64_t P, int x_bits, float z) {
+        kernels::RabitqHeadConfig c;
+        c.prefix_dim = P;
+        c.x_bits = x_bits;
+        c.z = z;
+        return accepts([&] { kernels::check_rabitq_config("test", K, c); });
+    };
+    for (const int64_t K : {2048, 2560, 3072})
+        for (const int64_t P : {(int64_t)-1, (int64_t)0, (int64_t)512, (int64_t)2048, K})  // -1 and 0: automatic
+            FAF_CHECK(config(K, P, 6, 8.5f), "K=", K, " prefix_dim=", P, " was rejected");
+    for (const int64_t P : {1, 256, 1000, 2560, 4096})
+        FAF_CHECK(!config(2048, P, 6, 8.5f), "K=2048 prefix_dim=", P, " was accepted");
+    for (const int b : {4, 5, 6, 8}) FAF_CHECK(config(2048, 2048, b, 8.5f), "x_bits=", b, " was rejected");
+    for (const int b : {-1, 0, 3, 7, 9}) FAF_CHECK(!config(2048, 2048, b, 8.5f), "x_bits=", b, " was accepted");
+    FAF_CHECK(config(2048, 2048, 6, 0.5f), "z=0.5 was rejected");
+    for (const float z : {0.0f, -1.0f, INFINITY, NAN}) FAF_CHECK(!config(2048, 2048, 6, z), "z=", z, " was accepted");
+    std::printf("[PASS] RaBitQ head settings are checked\n");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -274,6 +315,7 @@ int main(int argc, char **argv) {
         }
         test_ablit_fingerprint();
         test_precision_fingerprint();
+        test_rabitq_config_checks();
         {
             // Number groups end at the right edge, including across Unicode number categories.
             const auto cps = unicode::decode_utf8("1234x١२Ⅲ４5!678901", "numbers");

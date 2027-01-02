@@ -122,9 +122,9 @@ ActPcaPaths resolve_act_pca_paths(const std::string &weights, const std::string 
 }
 
 // The RaBitQ verify head's configuration with the FAF_RABITQ_* overrides. Called before the weights load, so a bad
-// subspace fails at once. prefix_dim stays -1 without FAF_RABITQ_P: the caller sets it to the model's d, and sub_e_bf16
-// once the basis exists.
-kernels::RabitqHeadConfig rabitq_config_from_env(int64_t default_sub_r) {
+// value fails at once; the LM head's width and encoding come from the file's index. prefix_dim stays -1 without
+// FAF_RABITQ_P: the caller sets it to the model's d, and sub_e_bf16 once the basis exists.
+kernels::RabitqHeadConfig rabitq_config_from_env(const std::string &weights, int64_t default_sub_r) {
     kernels::RabitqHeadConfig c;
     c.prefix_dim = -1;
     if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) {
@@ -143,6 +143,10 @@ kernels::RabitqHeadConfig rabitq_config_from_env(int64_t default_sub_r) {
     if (sub_r != 0 || has_hi) {
         kernels::check_rabitq_subspace("startup: FAF_RABITQ_SUB_R / FAF_RABITQ_SUB_HI", c.sub_R, c.sub_hi);
     }
+    // Only a Q8 LM head gets a RaBitQ head; with any other, these three stay unused.
+    const FafFile file(weights);
+    if (const FafTensor &t = file.get("lm_head.weight"); t.encoding == FafEncoding::Q8RowMajor && t.shape.size() == 2)
+        kernels::check_rabitq_config("startup: FAF_RABITQ_P / FAF_RABITQ_XBITS / FAF_RABITQ_Z", t.shape[1], c);
     return c;
 }
 
@@ -756,7 +760,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     }();
     const bool want_lm_rq_mode = (lm_head_mode == "rabitq");
     kernels::RabitqHeadConfig rq_cfg;
-    if (want_lm_rq_mode) rq_cfg = rabitq_config_from_env(is_qwen4_moe ? 512 : 256);
+    if (want_lm_rq_mode) rq_cfg = rabitq_config_from_env(weights, is_qwen4_moe ? 512 : 256);
     const int64_t mtp_draft = settings.integer("mtp-draft");
     const float mtp_margin = (float)settings.number("mtp-margin");
     const std::string mtp_gate_rule = settings.text("mtp-gate-rule");
@@ -1445,7 +1449,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     }();
     const bool want_lm_rq_mode = (lm_head_mode == "rabitq");
     kernels::RabitqHeadConfig rq_cfg;
-    if (want_lm_rq_mode) rq_cfg = rabitq_config_from_env(256);
+    if (want_lm_rq_mode) rq_cfg = rabitq_config_from_env(weights, 256);
     const int64_t mtp_draft = settings.integer("mtp-draft");
     const std::string vocab_filter_spec_raw = settings.text("mtp-vocab-filter");
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
