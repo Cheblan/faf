@@ -11,13 +11,24 @@ import (
 	"time"
 )
 
+type SlotState struct {
+	Request     int64   `json:"request"`
+	Busy        bool    `json:"busy"`
+	LiveTokens  int64   `json:"live_tokens"`
+	IdleSeconds float64 `json:"idle_s"`
+	HasSession  bool    `json:"has_session"`
+	SnapshotPos int64   `json:"snapshot_pos"`
+}
+
 type Health struct {
-	OK      bool   `json:"ok"`
-	Status  string `json:"status"`
-	Model   string `json:"model"`
-	ModelID string `json:"model_id"`
-	Backend string `json:"backend"`
-	Version string `json:"version"`
+	OK            bool        `json:"ok"`
+	Status        string      `json:"status"`
+	Model         string      `json:"model"`
+	ModelID       string      `json:"model_id"`
+	Backend       string      `json:"backend"`
+	Version       string      `json:"version"`
+	ContextLength int64       `json:"context_length,omitempty"`
+	SlotStates    []SlotState `json:"slot_states,omitempty"`
 }
 
 type Sample struct {
@@ -108,6 +119,45 @@ func Fetch(ctx context.Context, baseURL string, timeout time.Duration) Snapshot 
 	snap.Samples = parsePrometheusOrJSON(mbody)
 	applySamples(&snap)
 	return snap
+}
+
+// FlushSlot resets an idle slot via POST /slots/{slot}/reset.
+func FlushSlot(ctx context.Context, baseURL string, slot int, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := &http.Client{Timeout: timeout}
+	url := fmt.Sprintf("%s/slots/%d/reset", normalizeBaseURL(baseURL), slot)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		var msg struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(body, &msg) == nil && msg.Error.Message != "" {
+			return fmt.Errorf("%s", msg.Error.Message)
+		}
+		return fmt.Errorf("flush slot %d failed (HTTP %d)", slot, resp.StatusCode)
+	}
+	return nil
 }
 
 func parsePrometheusOrJSON(body []byte) []Sample {

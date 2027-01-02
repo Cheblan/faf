@@ -428,6 +428,8 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
         {"api-key", K::TextOrOff, 0, 0, "off", "optional bearer API key for authorization (off = open without auth)"},
         {"prompt-cache", K::Text, 0, 0, "on",
          "prompt cache mode: on (RAM + disk), ram (RAM only, zero disk I/O), or off (disabled without purging disk files)"},
+        {"prompt-cache-save-on-shutdown", K::OnOff, 0, 0, "off",
+         "save live slot states to the prompt cache on clean shutdown (only when prompt-cache = on; off by default)"},
         {"prefix-index", K::OnOff, 0, 0, "on",
          "GPU paged KV prefix index: share page-aligned prefixes across requests (off = disable probe and publish so --prompt-cache off stays strictly cached=0 at aligned chunk sizes)"},
         {"prompt-cache-dir", K::Path, 0, 0, models_dir + "/prompt-cache", "the disk prompt cache's directory"},

@@ -823,6 +823,99 @@ int main() {
         (void)fp2.get();
     }
 
+    // 10. Opt-in save_slots_on_shutdown exports live slot KV state into PromptCache on clean Engine destruction.
+    {
+        class SaveBackend final : public LmBackend {
+        public:
+            explicit SaveBackend(int64_t vocab, int64_t cap = 4096) : vocab_(vocab), cap_(cap) {}
+            int64_t capacity() const override { return cap_; }
+            int64_t max_chunk() const override { return 512; }
+            int64_t logits_row() const override { return vocab_; }
+            int64_t pos() const override { return pos_; }
+            void reset() override {
+                pos_ = 0;
+                snaps_[0] = snaps_[1] = snaps_[2] = snaps_[3] = -1;
+            }
+            void save_snapshot(int slot) override {
+                if (slot >= 0 && slot < 4) snaps_[slot] = pos_;
+            }
+            int64_t snapshot_pos(int slot) const override { return (slot >= 0 && slot < 4) ? snaps_[slot] : -1; }
+            bool can_restore_snapshot(int slot) const override { return snapshot_pos(slot) >= 0; }
+            void restore_snapshot(int slot) override {
+                if (slot >= 0 && slot < 4 && snaps_[slot] >= 0) pos_ = snaps_[slot];
+            }
+            void set_ablit_enabled(bool) override {}
+            void set_next_reply(std::vector<int32_t> tokens) { reply_ = std::move(tokens), reply_idx_ = 0; }
+            std::vector<float> forward(const std::vector<int32_t> &ids, bool want_logits) override {
+                pos_ += (int64_t)ids.size();
+                if (!want_logits) return {};
+                std::vector<float> logits((size_t)vocab_, -10.0f);
+                const int32_t pick = (reply_idx_ < reply_.size()) ? reply_[reply_idx_++] : 0;
+                logits[(size_t)pick] = 10.0f;
+                return logits;
+            }
+            void export_snapshot(int, HostBuffer &out, int64_t = 0) override {
+                out.resize(16);
+                std::fill_n(out.data(), 16, uint8_t{0x5a});
+            }
+            uint64_t snapshot_bytes(int, int64_t = 0) const override { return 16; }
+            void import_state(const HostBuffer &, int64_t, int64_t = 0) override {}
+            std::string state_fingerprint() const override { return "savefake"; }
+            std::string describe() const override { return "savefake"; }
+        private:
+            int64_t vocab_ = 0, cap_ = 0, pos_ = 0;
+            int64_t snaps_[4] = {-1, -1, -1, -1};
+            std::vector<int32_t> reply_;
+            size_t reply_idx_ = 0;
+        };
+
+        auto make_cache = [&](const std::string &dir) {
+            PromptCache::Options co;
+            co.disk = true;
+            co.ram_margin = 0;
+            co.disk_free_margin = 0;
+            co.mem_available = [] { return 64ull << 30; };
+            co.disk_free = [] { return 64ull << 30; };
+            return std::make_unique<PromptCache>(dir, 64ull << 20, "savefake", co);
+        };
+
+        const auto run_case = [&](bool save_on_shutdown, bool one_shot, const std::string &tag) -> bool {
+            const test_support::TempDir dir("test_resume_loss_shutdown", tag);
+            auto cache = make_cache(dir.path);
+            SaveBackend sb(tok.size());
+            sb.set_next_reply({'x', 'y', im_end});
+            std::vector<int32_t> live_tokens;
+            {
+                Engine::Options opt;
+                opt.cache = cache.get();
+                opt.prefix_index = false;
+                opt.think_end_guard = false;
+                opt.text_end_guard = false;
+                opt.save_slots_on_shutdown = save_on_shutdown;
+                Engine eng(sb, tok, opt);
+
+                GenerationRequest r;
+                r.id = 42;
+                r.prompt = {im_start, 'S', 'D', im_end, im_start, 'u'};
+                r.one_shot = one_shot;
+                r.sampling.temperature = 0.0;
+                r.max_tokens = 3;
+                r.capture_tokens = true;
+                auto s = std::make_shared<SyncSink>();
+                auto f = s->done.get_future();
+                eng.submit(std::move(r), s);
+                const auto res = f.get();
+                live_tokens = res.tokens;
+                FAF_CHECK(live_tokens.size() == 8, "expected 8 live tokens, got ", live_tokens.size());
+            }  // Engine destructor runs shutdown save here before cache goes out of scope.
+            return cache->contains(live_tokens.data(), (int64_t)live_tokens.size());
+        };
+
+        FAF_CHECK(run_case(true, false, "on"), "save_slots_on_shutdown=true must save live slot state");
+        FAF_CHECK(!run_case(false, false, "off"), "save_slots_on_shutdown=false must not save live slot state");
+        FAF_CHECK(!run_case(true, true, "oneshot"), "one_shot slot must not be persisted on shutdown");
+    }
+
     std::printf("test_resume_loss: OK\n");
     return 0;
 }

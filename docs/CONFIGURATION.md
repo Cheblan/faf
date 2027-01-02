@@ -177,6 +177,7 @@ Matching formats and servers with more slots keep the usual wait.
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `prompt-cache` | `Text` | `on`, `ram`, `off` | `on` | Multi-tier prompt cache mode: `on` (RAM + NVMe), `ram` (RAM-only, zero disk I/O and no shutdown flush), or `off` (disabled without purging disk files). |
+| `prompt-cache-save-on-shutdown` | `OnOff` | `on`, `off` | `off` | Exports live slot KV states to the prompt cache before clean shutdown (only active when `prompt-cache = on`; skips `one_shot` requests). |
 | `prefix-index` | `OnOff` | `on`, `off` | `on` | GPU paged KV prefix index: shares page-aligned prefixes across requests (`off` disables probe and publish so `--prompt-cache off` stays strictly `cached=0` at aligned chunk sizes). |
 | `prompt-cache-dir` | `Path` | Valid directory path | `/models/prompt-cache` | Writable directory on NVMe storage (`O_DIRECT` required) for persistent session state snapshots. Each model/state fingerprint uses its own `<backend>-<pack>-<hash>/` subdirectory so switching models preserves other models' caches; stale entries across models (and legacy root `*.pcache` files) are evicted oldest-first by `mtime` only when total usage exceeds `prompt-cache-gib` or `prompt-cache-disk-free-gib`. Startup probes writability and fails fast if read-only; in containers with `:ro` `/models`, mount a separate `:rw` volume and pass `--prompt-cache-dir /cache`. |
 | `prompt-cache-gib` | `Int` | `0` to `65536` | `128` | Maximum combined disk storage allocation (in GiB) across all model subdirectories in `prompt-cache-dir`. When `prompt-cache = on`, setting `0` disables **both** RAM and disk tiers (use `prompt-cache = ram` for RAM only). |
@@ -212,7 +213,7 @@ Idle-slot selection follows the strict priority order `cont → sess → soft �
 3. **`soft`:** When no header is provided, matches an idle slot with `>= 16,384` tokens only when `c > system_pos + 1,024` and `c > n / 2`, so a new conversation sharing only `system + tools` never steals a live slot.
 4. **`empty` / `lru`:** Unused slot, then size+frequency-aware LRU above.
 
-- **Manual idle-slot reset:** `POST /slots/{id}/reset` (same API-key auth as `/set_mtp`; proxied via WebUI `POST /api/slots/{id}/reset` and the `Reset` button on idle slots) atomically clears an idle slot's KV state, `realign_patches`, and `session_key` (`409 Conflict` if busy, `404` if out of range). `GET /health` reports per-slot `busy`, `idle_s`, `tokens`, and `has_session` (no raw session IDs).
+- **Manual idle-slot reset / flush:** `POST /slots/{id}/reset` (same API-key auth as `/set_mtp`; proxied via WebUI `POST /api/slots/{id}/reset`, the `Flush slot` button in WebUI Status, and `f` on the Status tab in `faf tui`) atomically clears an idle slot's KV state, `realign_patches`, and `session_key` (`409 Conflict` if busy, `404` if out of range). `GET /health` reports per-slot `busy`, `idle_s`, `tokens`, and `has_session` (no raw session IDs).
 - **SSD-safe prompt caching:** `prompt-cache = on` already writes incremental delta states (`delta_base`) bounded by `write-gib-per-hour`, preventing 200K+ contexts from being discarded during `RAM-only` eviction without excessive NVMe wear.
 
 ---

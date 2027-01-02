@@ -29,6 +29,7 @@
       "subtitle": "Reuse repeated prompt prefixes in RAM and optionally on disk.",
       "keys": [
         "prompt-cache",
+        "prompt-cache-save-on-shutdown",
         "prompt-cache-gib",
         "prompt-cache-ram-margin-gib",
         "prompt-cache-write-gib-per-hour",
@@ -268,6 +269,10 @@
         "ram": "ram (RAM only)",
         "off": "off (disabled)"
       }
+    },
+    "prompt-cache-save-on-shutdown": {
+      "label": "Save slots on shutdown",
+      "desc": "Export live slot states to disk prompt cache on clean shutdown (only when mode is on)."
     },
     "prompt-cache-gib": {
       "label": "Disk cache size limit",
@@ -609,6 +614,7 @@
     },
     {
       "targets": [
+        "prompt-cache-save-on-shutdown",
         "prompt-cache-dir",
         "prompt-cache-gib",
         "prompt-cache-idle-s",
@@ -623,6 +629,7 @@
     },
     {
       "targets": [
+        "prompt-cache-save-on-shutdown",
         "prompt-cache-dir",
         "prompt-cache-gib",
         "prompt-cache-idle-s",

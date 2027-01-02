@@ -16,6 +16,7 @@ import (
 
 	"faf/webui/internal/confschema"
 	"faf/webui/internal/loras"
+	"faf/webui/internal/metrics"
 	"faf/webui/internal/profiles"
 )
 
@@ -684,5 +685,68 @@ func TestModelsRMRefusesReservedDirsAndReorderFlagsPreservesDashDash(t *testing.
 	}
 	if gotVal := st.effectiveValue("prompt-cache-idle-s"); gotVal != "30000" {
 		t.Fatalf("expected out-of-range prompt-cache-idle-s preserved at 30000, got %q", gotVal)
+	}
+}
+
+func TestSaveOnShutdownPlacementAndStatusFlushSlot(t *testing.T) {
+	layout := confschema.Get()
+	foundQuick := false
+	for _, g := range layout.QuickGroups {
+		if g.ID == "quick-cache" {
+			foundQuick = true
+			if len(g.Keys) < 2 || g.Keys[0] != "prompt-cache" || g.Keys[1] != "prompt-cache-save-on-shutdown" {
+				t.Fatalf("expected prompt-cache-save-on-shutdown right after prompt-cache in quick-cache, got %v", g.Keys)
+			}
+		}
+	}
+	if !foundQuick {
+		t.Fatal("missing quick-cache group in layout")
+	}
+
+	var gotPath, gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","slot":0}`))
+	}))
+	defer srv.Close()
+
+	tu := &tui{
+		tab:       tabStatus,
+		engineURL: srv.URL,
+		noColor:   true,
+		snap: metrics.Snapshot{
+			Reachable: true,
+			Health: &metrics.Health{
+				OK:            true,
+				Status:        "ok",
+				ModelID:       "demo",
+				ContextLength: 32768,
+				SlotStates: []metrics.SlotState{
+					{LiveTokens: 4096, IdleSeconds: 12, HasSession: true},
+					{Request: 9, Busy: true, LiveTokens: 1024},
+				},
+			},
+		},
+	}
+	lines := strings.Join(tu.renderBody(100, 30), "\n")
+	if !strings.Contains(lines, "Slot 0") || !strings.Contains(lines, "[sess]") || !strings.Contains(lines, "f flush slot") {
+		t.Fatalf("unexpected status slot rendering:\n%s", lines)
+	}
+	tu.move(1)
+	if tu.slotSel != 1 {
+		t.Fatalf("expected slotSel=1 after down, got %d", tu.slotSel)
+	}
+	tu.handleKey(context.Background(), "f")
+	if !tu.noticeErr || !strings.Contains(tu.notice, "slot 1 is busy") {
+		t.Fatalf("expected busy slot error notice, got err=%v notice=%q", tu.noticeErr, tu.notice)
+	}
+	tu.move(-1)
+	if err := metrics.FlushSlot(context.Background(), srv.URL, tu.slotSel, 2*time.Second); err != nil {
+		t.Fatalf("FlushSlot: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/slots/0/reset" {
+		t.Fatalf("FlushSlot hit %s %s, want POST /slots/0/reset", gotMethod, gotPath)
 	}
 }

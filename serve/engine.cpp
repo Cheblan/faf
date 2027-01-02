@@ -636,6 +636,7 @@ void Engine::worker(Slot &sl) {
     for (;;) {
         std::unique_ptr<Job> job;
         bool do_evict = false;
+        bool do_shutdown_save = false;
         {
             std::unique_lock<std::mutex> lock(mu_);
             cv_.wait(lock, [&] {
@@ -644,15 +645,40 @@ void Engine::worker(Slot &sl) {
             if (sl.evict_requested && sl.job == nullptr) {
                 do_evict = true;
             } else {
-                if (sl.job == nullptr) return;  // stopping: an assigned job still runs
-                job = std::move(sl.job);
+                if (sl.job == nullptr) {
+                    do_shutdown_save = options_.save_slots_on_shutdown && cache_ && cache_->options().disk &&
+                                       fatal_.empty() && !sl.needs_reset && !(sl.proxy && sl.proxy->stale()) &&
+                                       !sl.last_one_shot && !sl.seq.empty();
+                } else {
+                    job = std::move(sl.job);
+                }
             }
+        }
+        if (job == nullptr && !do_evict) {
+            if (do_shutdown_save) {
+                const LogScope log_scope(0, sl.index);
+                try {
+                    const int64_t live_n = (int64_t)sl.seq.size();
+                    if (live_n > 0 && !cache_->contains(sl.seq.data(), live_n) && sl.be->pos() == live_n) {
+                        sl.be->save_snapshot(LmBackend::kTurnSlot);
+                        if (save_state(sl, sl.seq.data(), LmBackend::kTurnSlot, live_n, PromptCache::Kind::Turn,
+                                       "live slot at shutdown", /*one_shot=*/false, /*req_id=*/0)) {
+                            slog(LogLevel::Info, "shutdown: slot %d saved %s live tokens to prompt cache",
+                                 sl.index, fmt_n(live_n).c_str());
+                        }
+                    }
+                } catch (const std::exception &ex) {
+                    slog(LogLevel::Warning, "shutdown: slot %d failed to save live state: %s", sl.index, ex.what());
+                }
+            }
+            return;  // stopping: an assigned job already ran
         }
         if (do_evict) {
             const LogScope log_scope(0, sl.index);
             sl.be->reset();
             sl.seq.clear();
             sl.reply_start = -1;
+            sl.last_one_shot = false;
             sl.suffix_acc.reset();
             std::vector<Job> cancelled_jobs;
             {
@@ -742,10 +768,12 @@ void Engine::worker(Slot &sl) {
                 }
                 sl.seq.clear();
                 sl.reply_start = -1;
+                sl.last_one_shot = false;
                 std::lock_guard<std::mutex> lock(mu_);  // under mu_ like every dispatcher-read field
                 sl.user_pos = -1, sl.system_pos = -1, sl.session_key = 0, sl.exporting = false;
                 sl.realign_patches.clear();
             }
+            sl.last_one_shot = job->req.one_shot;
             run(*job, sl);
             if (!sl.fatal_pending.empty()) {
                 std::deque<Job> failed;

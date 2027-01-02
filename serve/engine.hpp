@@ -925,6 +925,8 @@ public:
         // A text prompt whose start another slot is prefilling right now waits for that state instead of computing the
         // same tokens again (config share-running-prefill; several slots only): Engine::await_prefill.
         bool share_running_prefill = false;
+        // Export live slot KV states into the prompt cache on clean shutdown (only when prompt-cache = on).
+        bool save_slots_on_shutdown = false;
     };
 
     Engine(LmBackend &backend, const Tokenizer &tok, const Options &options);
@@ -1059,6 +1061,7 @@ private:
         std::string fatal_pending;    // set by run()'s handler (the slot's thread only)
         bool needs_reset = false;     // the worker's guard saw an error escape the request path: reset before the
                                       // next job (the slot's thread only) - an unclean state must not carry over
+        bool last_one_shot = false;   // last request on this slot was one_shot (never persist on shutdown)
         bool evict_requested = false; // another slot needs KV pages from the pool; under mu_
         int64_t kv_reserved_pages = 0;  // pages admitted by ensure_kv_pages_for and not yet consumed/released; under mu_
         // share_running_prefill, under mu_: the running prefill chunk takes this slot's prompt from share_from to

@@ -157,10 +157,10 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
       const res = await fetch(`/api/slots/${idx}/reset`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        setResetError(body?.error || `Failed to reset slot ${idx} (HTTP ${res.status})`);
+        setResetError(body?.error || `Failed to flush slot ${idx} (HTTP ${res.status})`);
       }
     } catch (e) {
-      setResetError(`Failed to reset slot ${idx}: ${e.message}`);
+      setResetError(`Failed to flush slot ${idx}: ${e.message}`);
     } finally {
       setResettingSlot(null);
     }
@@ -290,9 +290,9 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
                         variant="outlined"
                         disabled={Boolean(slot.busy || slot.request || !(slot.live_tokens > 0) || resettingSlot === i || offline)}
                         onClick={() => resetSlot(i)}
-                        sx={{ justifySelf: 'end', minWidth: 68 }}
+                        sx={{ justifySelf: 'end', minWidth: 96, whiteSpace: 'nowrap' }}
                       >
-                        {resettingSlot === i ? '…' : 'Reset'}
+                        {resettingSlot === i ? '…' : 'Flush slot'}
                       </Button>
                     </Box>
                   </Box>
