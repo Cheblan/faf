@@ -18,6 +18,7 @@
 #include "serve/capture.hpp"
 #include "serve/output_parser.hpp"
 #include "serve/prompt_cache.hpp"
+#include "serve/resume_loss.hpp"
 #include "serve/mtp_calib.hpp"
 #include "serve/grammar.hpp"
 #include "serve/sampler.hpp"
@@ -518,6 +519,9 @@ struct GenerationRequest {
     bool raw_completion = false;  // /v1/completions: no text_end_guard, emit logprobs on EOS/flushed tokens
     std::vector<int32_t> force_tool_prefix;  // forced <tool_call>\n<function=... prefix for tool_choice="required"/named
     bool parallel_tool_calls = true;         // false: ban <tool_call> after first completed call
+    // Hashed session affinity key (FNV-1a 64-bit of X-Session-Id / X-Ons-Session-Id / Session-Id; 0 = none).
+    // Raw header strings are never stored or logged.
+    uint64_t session_key = 0;
     // Optional stripped-line-number tool-response tokens (separated by -1 sentinels) for SuffixIndex lookup_view.
     std::vector<int32_t> suffix_lookup_tokens;
     int64_t id = 0;       // the HTTP layer's request id, every log line's req=<id>; 0 = none given
@@ -775,6 +779,9 @@ struct EngineStats {
         int64_t prefill_tokens = 0, decode_tokens = 0, verify_steps = 0;
         double last_prefill_tps = 0, last_decode_tps = 0;
         int64_t mtp_drafted = 0, mtp_accepted = 0;
+        double idle_seconds = 0;
+        bool busy = false;
+        bool has_session = false;
     };
     std::vector<SlotStats> slot_stats;
     int64_t resume_by[kResumeSources] = {};  // where each request's state came from
@@ -918,6 +925,8 @@ public:
         // A text prompt whose start another slot is prefilling right now waits for that state instead of computing the
         // same tokens again (config share-running-prefill; several slots only): Engine::await_prefill.
         bool share_running_prefill = false;
+        // Export live slot KV states into the prompt cache on clean shutdown (only when prompt-cache = on).
+        bool save_slots_on_shutdown = false;
     };
 
     Engine(LmBackend &backend, const Tokenizer &tok, const Options &options);
@@ -931,6 +940,8 @@ public:
     // which batches their MTP verifies.
 
     void submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink);
+    enum class SlotResetStatus { Ok, NotFound, Busy };
+    SlotResetStatus reset_idle_slot(int index);
     EngineStats stats() const;
     BackendStats backend_stats() const { return be_.backend_stats(); }  // thread-safe per the backend's contract
     int64_t capacity() const { return capacity_; }
@@ -1012,6 +1023,7 @@ private:
         std::shared_ptr<GenerationSink> sink;
         double enqueued;
         std::string slot_why;  // why dispatch picked its slot (the debug "slot" line; several slots only)
+        const char *dispatch_why = "";  // cont|sess|soft|empty|lru for start log
         // Set right before on_done is called (run()'s finish, or the worker's last-line guard): the guard
         // delivers the error result only when no delivery has happened, so a request gets it exactly once.
         bool result_sent = false;
@@ -1041,11 +1053,15 @@ private:
         double heat = 1.0;            // exponentially decayed session continuation frequency; under mu_
         int64_t turn_pos = -1;        // its turn snapshot's position after its last request (-1: none); under mu_
         int64_t user_pos = -1;        // its user-turn snapshot's position, fresh and validated (-1: none); under mu_
+        int64_t system_pos = -1;      // end of system + tools prefix (-1: none); under mu_
+        uint64_t session_key = 0;     // hashed session affinity key (0: none); under mu_
+        std::vector<RealignPatch> realign_patches;  // saved client->live BPE diff patches; under mu_
         bool exporting = false;       // the response went out, the post-turn cache export still runs (the slot is
                                       // busy): a prompt rewriting the last user message waits for it; under mu_
         std::string fatal_pending;    // set by run()'s handler (the slot's thread only)
         bool needs_reset = false;     // the worker's guard saw an error escape the request path: reset before the
                                       // next job (the slot's thread only) - an unclean state must not carry over
+        bool last_one_shot = false;   // last request on this slot was one_shot (never persist on shutdown)
         bool evict_requested = false; // another slot needs KV pages from the pool; under mu_
         int64_t kv_reserved_pages = 0;  // pages admitted by ensure_kv_pages_for and not yet consumed/released; under mu_
         // share_running_prefill, under mu_: the running prefill chunk takes this slot's prompt from share_from to

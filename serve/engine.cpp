@@ -265,6 +265,7 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     for (int k = 0; k < n; ++k) {
         auto sl = std::make_unique<Slot>();
         sl->index = k;
+        sl->last_used = idle_since_;
         sl->proxy = std::make_unique<SeqBackend>(*arbiter_, k), sl->be = sl->proxy.get();
         slots_.push_back(std::move(sl));
     }
@@ -384,23 +385,25 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
             for (const auto &sl : slots_) {
                 const auto rk = sl->running_key;
                 if (!sl->busy || rk.empty()) continue;
-                if (rk.size() < key.size() && std::equal(rk.begin(), rk.end(), key.begin())) {
+                const int64_t c = sl->realign_patches.empty()
+                                      ? common_token_prefix(rk, key)
+                                      : common_prefix_with_patches(rk, key, sl->realign_patches);
+                if (c == (int64_t)rk.size() && rk.size() < key.size()) {
                     mine = sl.get();
                     break;
                 }
-                if (sl->exporting && sl->turn_pos > 0) {
-                    const int64_t c = common_token_prefix(rk, key);
-                    if (c >= sl->turn_pos && c < (int64_t)rk.size()) {
-                        mine = sl.get();
-                        break;
-                    }
+                if (sl->exporting && sl->turn_pos > 0 && c >= sl->turn_pos && c < (int64_t)rk.size()) {
+                    mine = sl.get();
+                    break;
                 }
             }
             if (mine == nullptr)
                 for (const auto &sl : slots_) {
                     const auto rk = sl->running_key;
                     if (!sl->busy || !sl->exporting || sl->user_pos <= 0 || rk.empty()) continue;
-                    const int64_t c = common_token_prefix(rk, key);
+                    const int64_t c = sl->realign_patches.empty()
+                                          ? common_token_prefix(rk, key)
+                                          : common_prefix_with_patches(rk, key, sl->realign_patches);
                     if (c >= sl->user_pos && c < (int64_t)rk.size()) { mine = sl.get(), mine_user = true; break; }
                 }
             if (mine != nullptr) {
@@ -420,8 +423,9 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
             }
         }
         const double now = now_s();
-        Slot *cont = nullptr, *empty = nullptr, *lru = nullptr;
-        int64_t cont_common = 0, lru_common = 0;
+        Slot *cont = nullptr, *sess = nullptr, *soft = nullptr, *empty = nullptr, *lru = nullptr;
+        int64_t cont_common = 0, sess_common = 0, soft_common = 0, lru_common = 0;
+        bool cont_sess_match = false;
         double lru_score = 0.0, lru_idle = 0.0, lru_heat_now = 0.0;
         const double bonus_scale = (cache_ && cache_->options().disk) ? 0.2 : 1.0;
         for (auto &sl : slots_) {
@@ -431,10 +435,24 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
                 if (!empty) empty = sl.get();
                 continue;
             }
-            const int64_t c = common_token_prefix(sl->seq, key);
+            const int64_t c = sl->realign_patches.empty()
+                                  ? common_token_prefix(sl->seq, key)
+                                  : common_prefix_with_patches(sl->seq, key, sl->realign_patches);
             const bool same = (c == (int64_t)n && n < key.size()) || (sl->turn_pos > 0 && c >= sl->turn_pos) ||
                               (sl->user_pos > 0 && c >= sl->user_pos);
-            if (same && (!cont || c > cont_common)) cont = sl.get(), cont_common = c;
+            const bool smatch = req.session_key != 0 && sl->session_key == req.session_key;
+            if (same && (!cont || c > cont_common || (c == cont_common && smatch && !cont_sess_match) ||
+                         (c == cont_common && smatch == cont_sess_match && sl->last_used > cont->last_used))) {
+                cont = sl.get(), cont_common = c, cont_sess_match = smatch;
+            }
+            if (smatch && (!sess || c > sess_common || (c == sess_common && sl->last_used > sess->last_used))) {
+                sess = sl.get(), sess_common = c;
+            }
+            if (req.session_key == 0 && (int64_t)n >= 16384 && sl->system_pos > 0 &&
+                c > sl->system_pos + 1024 && c > (int64_t)n / 2 &&
+                (!soft || c > soft_common || (c == soft_common && sl->last_used > soft->last_used))) {
+                soft = sl.get(), soft_common = c;
+            }
             const double sl_idle = std::max(0.0, now - sl->last_used);
             double sl_heat_now = 0.0;
             const double sl_score = slot_evict_effective_idle(sl_idle, (int64_t)n, sl->heat, &sl_heat_now, bonus_scale);
@@ -446,8 +464,19 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
                 lru_heat_now = sl_heat_now;
             }
         }
-        Slot *best = cont ? cont : empty ? empty : lru;
+        Slot *best = cont ? cont : sess ? sess : soft ? soft : empty ? empty : lru;
         if (best == nullptr) return;  // no idle slot at all
+        const bool keep_slot_state = (best == cont || best == sess || best == soft);
+        const char *dispatch_why = best == cont ? "cont"
+                                 : best == sess ? "sess"
+                                 : best == soft ? "soft"
+                                 : best == empty ? "empty"
+                                                 : "lru";
+        const int64_t best_common = best == cont ? cont_common
+                                  : best == sess ? sess_common
+                                  : best == soft ? soft_common
+                                  : best == empty ? 0
+                                                  : lru_common;
         std::string why;  // the debug "slot" line's text: built only when it prints
         if (slots_.size() > 1 && log_enabled(LogLevel::Debug)) {
             std::string idle;  // the other idle slots and what they hold
@@ -459,6 +488,10 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
                                                                : "goes back to the prompt cache";
             why = best == cont   ? "continues its live conversation (" + fmt_n(cont_common) + " of " + fmt_n((long long)best->seq.size()) +
                                        " tokens match)"
+                  : best == sess ? "matches session affinity (" + fmt_n(sess_common) + " of " + fmt_n((long long)best->seq.size()) +
+                                       " tokens match)"
+                  : best == soft ? "soft-continues live conversation (" + fmt_n(soft_common) + " of " + fmt_n((long long)best->seq.size()) +
+                                       " tokens match past system+1024)"
                   : best == empty ? std::string("an empty slot")
                                   : "size-aware LRU (idle " + fmt_rate(lru_idle, 0) + " s, heat " +
                                         fmt_rate(lru_heat_now, 1) + ", eff " + fmt_rate(lru_score, 0) + " s): its " +
@@ -468,9 +501,17 @@ void Engine::dispatch_locked(std::vector<Job> *cancelled_out) {
         best->job = std::make_unique<Job>(std::move(queue_[qi]));
         queue_.erase(queue_.begin() + (std::ptrdiff_t)qi);
         best->running_key = best->job->key();
-        best->job->common = cont ? cont_common : empty ? 0 : lru_common;
+        best->job->common = best_common;
         best->job->slot_why = std::move(why);
-        if (best == cont)
+        best->job->dispatch_why = dispatch_why;
+        if (!keep_slot_state) {
+            best->realign_patches.clear();
+            best->system_pos = -1;
+            best->session_key = best->job->req.session_key;
+        } else if (best->job->req.session_key != 0) {
+            best->session_key = best->job->req.session_key;
+        }
+        if (keep_slot_state)
             best->heat = std::min(kSlotLruHeatCap, slot_heat_decay(best->heat, std::max(0.0, now - best->last_used)) + 1.0);
         else
             best->heat = 1.0;
@@ -528,6 +569,9 @@ EngineStats Engine::stats() const {
             ss.last_decode_tps = sp.last_decode_tps;
             ss.mtp_drafted = sp.mtp_drafted;
             ss.mtp_accepted = sp.mtp_accepted;
+            ss.busy = sp.busy;
+            ss.idle_seconds = sp.busy ? 0.0 : std::max(0.0, now - sp.last_used);
+            ss.has_session = sp.session_key != 0;
             ss.ttft_seconds = sp.ttft_seconds;
             ss.last_ttft_seconds = sp.last_ttft_seconds;
             ss.queue_seconds = sp.queue_seconds;
@@ -560,6 +604,17 @@ EngineStats Engine::stats() const {
     return s;
 }
 
+Engine::SlotResetStatus Engine::reset_idle_slot(int index) {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (index < 0 || index >= (int)slots_.size()) return SlotResetStatus::NotFound;
+    Slot &sl = *slots_[(size_t)index];
+    if (stop_ || sl.busy || sl.evict_requested) return SlotResetStatus::Busy;
+    sl.evict_requested = true;
+    cv_.notify_all();
+    cv_.wait(lock, [&] { return stop_ || !sl.evict_requested; });
+    return SlotResetStatus::Ok;
+}
+
 void Engine::deliver(Job &job, const GenerationResult &r) {
     // result_sent first: a sink that throws from on_done loses that response and must not get a second
     // delivery attempt (GenerationSink's contract, serve/engine.hpp).
@@ -582,6 +637,7 @@ void Engine::worker(Slot &sl) {
     for (;;) {
         std::unique_ptr<Job> job;
         bool do_evict = false;
+        bool do_shutdown_save = false;
         {
             std::unique_lock<std::mutex> lock(mu_);
             cv_.wait(lock, [&] {
@@ -590,22 +646,53 @@ void Engine::worker(Slot &sl) {
             if (sl.evict_requested && sl.job == nullptr) {
                 do_evict = true;
             } else {
-                if (sl.job == nullptr) return;  // stopping: an assigned job still runs
-                job = std::move(sl.job);
+                if (sl.job == nullptr) {
+                    do_shutdown_save = options_.save_slots_on_shutdown && cache_ && cache_->options().disk &&
+                                       fatal_.empty() && !sl.needs_reset && !(sl.proxy && sl.proxy->stale()) &&
+                                       !sl.last_one_shot && !sl.seq.empty();
+                } else {
+                    job = std::move(sl.job);
+                }
             }
+        }
+        if (job == nullptr && !do_evict) {
+            if (do_shutdown_save) {
+                const LogScope log_scope(0, sl.index);
+                try {
+                    const int64_t live_n = (int64_t)sl.seq.size();
+                    if (live_n > 0 && !cache_->contains(sl.seq.data(), live_n) && sl.be->pos() == live_n) {
+                        sl.be->save_snapshot(LmBackend::kTurnSlot);
+                        if (save_state(sl, sl.seq.data(), LmBackend::kTurnSlot, live_n, PromptCache::Kind::Turn,
+                                       "live slot at shutdown", /*one_shot=*/false, /*req_id=*/0)) {
+                            slog(LogLevel::Info, "shutdown: slot %d saved %s live tokens to prompt cache",
+                                 sl.index, fmt_n(live_n).c_str());
+                        }
+                    }
+                } catch (const std::exception &ex) {
+                    slog(LogLevel::Warning, "shutdown: slot %d failed to save live state: %s", sl.index, ex.what());
+                }
+            }
+            return;  // stopping: an assigned job already ran
         }
         if (do_evict) {
             const LogScope log_scope(0, sl.index);
             sl.be->reset();
             sl.seq.clear();
+            sl.reply_start = -1;
+            sl.last_one_shot = false;
             sl.suffix_acc.reset();
             std::vector<Job> cancelled_jobs;
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 sl.turn_pos = -1;
                 sl.user_pos = -1;
+                sl.system_pos = -1;
+                sl.session_key = 0;
+                sl.heat = 1.0;
+                sl.realign_patches.clear();
                 sl.evict_requested = false;
                 stats_.slot_live_tokens[(size_t)sl.index] = 0;
+                stats_.slot_snapshot_pos[(size_t)sl.index] = -1;
                 stats_.live_tokens = 0;
                 for (int64_t v : stats_.slot_live_tokens) stats_.live_tokens += v;
                 dispatch_locked(&cancelled_jobs);
@@ -627,7 +714,12 @@ void Engine::worker(Slot &sl) {
                 const double t_idle = now_s();
                 sl.last_used = t_idle;
                 idle_since_ = t_idle;
-                if (reset_heat) sl.heat = 0.0;
+                if (sl.needs_reset) {
+            sl.realign_patches.clear();
+            sl.system_pos = -1;
+            sl.session_key = 0;
+        }
+        if (reset_heat) sl.heat = 0.0;
                 sl.turn_pos = snap;
                 // The dispatcher may keep routing by the user-turn snapshot only while a fresh kUserSlot snapshot
                 // still sits at that position (user_snap was checked outside the lock, like snap).
@@ -676,9 +768,13 @@ void Engine::worker(Slot &sl) {
                          ex.what());
                 }
                 sl.seq.clear();
+                sl.reply_start = -1;
+                sl.last_one_shot = false;
                 std::lock_guard<std::mutex> lock(mu_);  // under mu_ like every dispatcher-read field
-                sl.user_pos = -1, sl.exporting = false;
+                sl.user_pos = -1, sl.system_pos = -1, sl.session_key = 0, sl.exporting = false;
+                sl.realign_patches.clear();
             }
+            sl.last_one_shot = job->req.one_shot;
             run(*job, sl);
             if (!sl.fatal_pending.empty()) {
                 std::deque<Job> failed;
@@ -688,7 +784,8 @@ void Engine::worker(Slot &sl) {
                     failed.swap(queue_);
                     stats_.queued = 0, --stats_.busy;
                     sl.busy = false, sl.running_id = 0, sl.running_key = {}, stats_.slot_request[(size_t)sl.index] = 0;
-                    sl.user_pos = -1, sl.exporting = false;  // nothing of this slot's state is trustworthy now
+                    sl.user_pos = -1, sl.system_pos = -1, sl.session_key = 0, sl.exporting = false;  // nothing of this slot's state is trustworthy now
+                    sl.realign_patches.clear();
                 }
                 released = true;  // that was this slot's idle bookkeeping; the guard must not redo it
                 for (Job &j : failed) {
@@ -1399,6 +1496,12 @@ void Engine::run(Job &job, Slot &sl) {
         if (!ev.on()) return;
         ev.add(req.log.route).num("prompt", (long long)req.prompt.size());
         if (cached >= 0) ev.num("cached", (long long)cached);
+        if (job.dispatch_why && job.dispatch_why[0]) ev.word("why", job.dispatch_why);
+        if (req.session_key != 0) {
+            char sid_buf[16];
+            snprintf(sid_buf, sizeof(sid_buf), "%08x", (unsigned)(req.session_key & 0xffffffffULL));
+            ev.word("sid", sid_buf);
+        }
         ev.add(req.log.start);
         const auto active = snapshot_active_peers(sl);
         if (!active.empty()) ev.add(log_peers_field(active));
@@ -1541,23 +1644,72 @@ void Engine::run(Job &job, Slot &sl) {
                             im.prefill.grid_w, ")");
         }
         sl.be->set_ablit_enabled(req.uncensor);
-        // Lossless reply-token realignment (text-only prompts): if re-tokenizing a replayed assistant turn changed
-        // BPE boundaries without changing its raw UTF-8 bytes, swap back the exact sampled tokens from sl.seq.
-        if (!has_images && sl.reply_start >= 1 && sl.reply_start < (int64_t)sl.seq.size() &&
-            sl.be->pos() == (int64_t)sl.seq.size()) {
-            std::vector<int32_t> &key_mut = !job.tagged_key.empty() ? job.tagged_key : job.req.prompt;
-            const RealignResult rr = realign_prompt_tokens(key_mut, sl.seq, tok_, sl.reply_start);
-            if (rr.changed) {
-                if (!job.tagged_key.empty()) {
-                    job.req.prompt = job.tagged_key;
-                    job.req.prompt[0] ^= 0x40000000;
+        // Lossless reply-token realignment (text-only prompts): first replay saved client->live BPE diff patches
+        // from earlier turns (so sl.reply_start advancing never breaks prefix continuity), then realign the newest
+        // reply against sl.seq and append any new minimal diff patches.
+        if (!has_images && sl.be->pos() == (int64_t)sl.seq.size() && sl.seq.size() >= 2) {
+            std::vector<RealignPatch> patches_local;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                patches_local = sl.realign_patches;
+            }
+            const bool can_new_realign = sl.reply_start >= 1 && sl.reply_start < (int64_t)sl.seq.size();
+            if (!patches_local.empty() || can_new_realign) {
+                std::vector<int32_t> &key_mut = !job.tagged_key.empty() ? job.tagged_key : job.req.prompt;
+                // Clear sl.running_key under mu_ before any possible vector reallocation so dispatch_locked never reads
+                // a dangling span.
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    sl.running_key = {};
                 }
-                job.common = rr.new_lcp;
-                res.realigned_tokens = rr.saved_tokens;
-                res.prompt_tokens = (int64_t)job.req.prompt.size();
-                if (log_enabled(LogLevel::Info))
-                    slog_event(LogLevel::Info, "realign", "saved %s tokens via byte-exact reply realignment (lcp=%s)",
-                               fmt_n((long long)rr.saved_tokens).c_str(), fmt_n((long long)rr.new_lcp).c_str());
+                int64_t applied_tokens = 0, last_live_end = 0;
+                size_t applied_count = 0;
+                bool rewrote = false;
+                if (!patches_local.empty()) {
+                    const bool ok = apply_realign_patches(key_mut, patches_local, &applied_tokens, &applied_count,
+                                                          &last_live_end);
+                    if (applied_count < patches_local.size()) patches_local.resize(applied_count);
+                    if (ok) rewrote = true;
+                }
+                RealignResult rr;
+                if (can_new_realign) {
+                    const int64_t min_lcp = std::max(sl.reply_start, last_live_end);
+                    if (min_lcp < (int64_t)sl.seq.size()) {
+                        rr = realign_prompt_tokens(key_mut, sl.seq, tok_, min_lcp);
+                        if (rr.changed) {
+                            rewrote = true;
+                            size_t tok_used = realign_patch_tokens(patches_local);
+                            for (RealignPatch &np : rr.patches) {
+                                const size_t nt = np.client_ids.size() + np.live_ids.size();
+                                if (patches_local.size() >= kMaxRealignPatches ||
+                                    tok_used + nt > kMaxRealignPatchTokens)
+                                    break;
+                                tok_used += nt;
+                                patches_local.push_back(std::move(np));
+                            }
+                        }
+                    }
+                }
+                if (rewrote) {
+                    if (!job.tagged_key.empty()) {
+                        job.req.prompt = job.tagged_key;
+                        job.req.prompt[0] ^= 0x40000000;
+                    }
+                    const int64_t new_common = rr.changed ? rr.new_lcp : common_token_prefix(sl.seq, key_mut);
+                    job.common = new_common;
+                    res.realigned_tokens = applied_tokens + rr.saved_tokens;
+                    res.prompt_tokens = (int64_t)job.req.prompt.size();
+                    if (log_enabled(LogLevel::Info))
+                        slog_event(LogLevel::Info, "realign",
+                                   "saved %s tokens via byte-exact reply realignment (lcp=%s, patches=%zu)",
+                                   fmt_n((long long)res.realigned_tokens).c_str(), fmt_n((long long)new_common).c_str(),
+                                   patches_local.size());
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    sl.running_key = job.key();
+                    sl.realign_patches = std::move(patches_local);
+                }
             }
         }
         const auto &prompt = job.key();
@@ -1616,11 +1768,13 @@ void Engine::run(Job &job, Slot &sl) {
         } else {
             cut = last_marker(P);
         }
-        if (cache_) {
-            // The last [INST] for Tekken, or the last <|im_start|> before the reply for Qwen.
-            ustart = last_marker(tok_.is_tekken() ? P : cut);
-            if (ustart > 0)
-                sys = std::find(prompt.begin() + 1, prompt.begin() + ustart, im_start_) - prompt.begin();
+        // Compute system-prefix end unconditionally so soft slot affinity works even with prompt-cache = off.
+        ustart = last_marker(tok_.is_tekken() ? P : cut);
+        if (ustart > 0)
+            sys = std::find(prompt.begin() + 1, prompt.begin() + ustart, im_start_) - prompt.begin();
+        if (sys > 0 && sys < cut) {
+            std::lock_guard<std::mutex> lock(mu_);
+            sl.system_pos = sys;
         }
         // A raw completion has no role markers. The next request can resume at its end.
         if (cut < 0) cut = P;
@@ -3085,6 +3239,13 @@ void Engine::run(Job &job, Slot &sl) {
         slog_event(LogLevel::Warning, "kv_pool", "KV page pool exhausted: %s - resetting slot", e.what());
         sl.be->reset();
         sl.seq.clear();
+        sl.reply_start = -1;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            sl.realign_patches.clear();
+            sl.system_pos = -1;
+            sl.session_key = 0;
+        }
         res.error = e.what();
         res.error_type = kErrorKvBudget;
         finish("error");

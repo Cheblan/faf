@@ -55,6 +55,20 @@ func getFromEngine(address, path string) (int, []byte, error) {
 	return response.StatusCode, body, err
 }
 
+func postToEngine(address, path string) (int, []byte, error) {
+	req, err := http.NewRequest(http.MethodPost, "http://"+address+path, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	response, err := engineClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	return response.StatusCode, body, err
+}
+
 // fetchHealth returns nil unless something that looks like the engine answers /health.
 func fetchHealth(address string) *health {
 	if address == "" {

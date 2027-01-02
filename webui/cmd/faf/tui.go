@@ -64,8 +64,12 @@ type tui struct {
 	tab         tabID
 	status      *supclient.StatusPayload
 	statusErr   string
-	snap         metrics.Snapshot
-	mem          memusage.Reply
+	snap               metrics.Snapshot
+	slotSel            int
+	confirmFlushArmed  bool
+	confirmFlushSlot   int
+	confirmFlushUntil  time.Time
+	mem                memusage.Reply
 	idleSysBytes uint64
 	active       string
 	autostart   bool
@@ -1295,6 +1299,14 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 	inSubInput := inTextInput || (tab == tabLoras && t.loras.confirmDel != "")
 	hasOverlay := t.confirmStop || t.confirmModel != "" || t.confirmDel != "" || t.pathInput || t.pickOpen
 
+	if t.confirmFlushArmed && (tab != tabStatus || k != "f" || time.Now().After(t.confirmFlushUntil)) {
+		t.confirmFlushArmed = false
+		if strings.HasPrefix(t.notice, "press f again ") {
+			t.notice = ""
+			t.noticeErr = false
+		}
+	}
+
 	// Ignore bracketed paste outside text inputs so pasted URLs/paths never trigger hotkeys.
 	if strings.HasPrefix(k, "paste:") && !inTextInput {
 		t.mu.Unlock()
@@ -1554,6 +1566,51 @@ func (t *tui) handleKey(ctx context.Context, k string) bool {
 	case "f", "F", "+":
 		if tab == tabModels {
 			t.openHFPicker(ctx)
+		} else if tab == tabStatus && k == "f" {
+			t.mu.Lock()
+			var slots []metrics.SlotState
+			if t.snap.Health != nil {
+				slots = t.snap.Health.SlotStates
+			}
+			sel := t.slotSel
+			if sel < 0 {
+				sel = 0
+			}
+			if sel >= len(slots) && len(slots) > 0 {
+				sel = len(slots) - 1
+			}
+			armed := t.confirmFlushArmed && t.confirmFlushSlot == sel && time.Now().Before(t.confirmFlushUntil)
+			if len(slots) == 0 {
+				t.confirmFlushArmed = false
+				t.mu.Unlock()
+				t.setNotice("no live slots reported by engine", false)
+			} else if slots[sel].Busy || slots[sel].Request != 0 {
+				t.confirmFlushArmed = false
+				t.mu.Unlock()
+				t.setNotice(fmt.Sprintf("slot %d is busy", sel), true)
+			} else if slots[sel].LiveTokens <= 0 {
+				t.confirmFlushArmed = false
+				t.mu.Unlock()
+				t.setNotice(fmt.Sprintf("slot %d is already empty", sel), false)
+			} else if !armed {
+				t.confirmFlushArmed = true
+				t.confirmFlushSlot = sel
+				t.confirmFlushUntil = time.Now().Add(4 * time.Second)
+				t.notice = fmt.Sprintf("press f again within 4s to flush slot %d (any other key cancels)", sel)
+				t.noticeErr = false
+				t.mu.Unlock()
+			} else {
+				t.confirmFlushArmed = false
+				t.mu.Unlock()
+				idx := sel
+				url := t.url()
+				t.runAsync(ctx, fmt.Sprintf("flushing slot %d", idx), func() (string, error) {
+					if err := metrics.FlushSlot(ctx, url, idx, 2*time.Second); err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("flushed slot %d", idx), nil
+				})
+			}
 		}
 	case "u":
 		if tab == tabModels {
@@ -1671,6 +1728,11 @@ func (t *tui) move(delta int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	switch t.tab {
+	case tabStatus:
+		if t.snap.Health == nil || len(t.snap.Health.SlotStates) == 0 {
+			return
+		}
+		t.slotSel = min(max(t.slotSel+delta, 0), len(t.snap.Health.SlotStates)-1)
 	case tabProfiles:
 		if len(t.profList) == 0 {
 			return
@@ -1983,6 +2045,8 @@ func (t *tui) render() {
 		footer = "type filter · enter apply · esc clear"
 	} else {
 		switch t.tab {
+		case tabStatus:
+			footer = "tab/1-6 views · ↑/↓ slot · f flush slot · s start · X stop · r restart · a auto · q"
 		case tabProfiles:
 			footer = "↑/↓ · enter use · S settings · n new · e edit · x/del rm · v chk · s/r/X srv · q"
 		case tabSettings:
@@ -2143,6 +2207,49 @@ func (t *tui) renderBody(cols, maxRows int) []string {
 			if t.snap.TotalSlots > 0 || t.snap.KVTotalTokens > 0 {
 				out = append(out, fmt.Sprintf("  Slots:       %d/%d active  Queued: %d", t.snap.ActiveSlots, t.snap.TotalSlots, t.snap.QueuedRequests))
 				out = append(out, fmt.Sprintf("  KV tokens:   %d / %d", t.snap.KVUsedTokens, t.snap.KVTotalTokens))
+			}
+			if t.snap.Health != nil && len(t.snap.Health.SlotStates) > 0 {
+				slots := t.snap.Health.SlotStates
+				sel := min(max(t.slotSel, 0), len(slots)-1)
+				ctxLen := t.snap.Health.ContextLength
+				out = append(out, "")
+				out = append(out, "  "+t.color("1", "Slot states")+" "+t.color("90", "(↑/↓ select, f flush slot)"))
+				for i, sl := range slots {
+					markPlain := "  "
+					mark := "  "
+					if i == sel {
+						markPlain = "> "
+						mark = t.color("1;38;2;238;119;152", "> ")
+					}
+					state := fmt.Sprintf("Idle (%ds)", int(sl.IdleSeconds))
+					if sl.Busy || sl.Request != 0 {
+						state = fmt.Sprintf("Request %d", sl.Request)
+					} else if sl.LiveTokens <= 0 {
+						state = "Empty"
+					}
+					tokStr := fmt.Sprintf("%d tok", sl.LiveTokens)
+					if ctxLen > 0 {
+						pct := int(min(max((sl.LiveTokens*100)/ctxLen, 0), 100))
+						tokStr = fmt.Sprintf("%d / %d tok (%d%%)", sl.LiveTokens, ctxLen, pct)
+					}
+					sess := ""
+					if sl.HasSession {
+						sess = " [sess]"
+					}
+					confirmPlain := ""
+					confirmStyled := ""
+					if t.confirmFlushArmed && t.confirmFlushSlot == i && time.Now().Before(t.confirmFlushUntil) &&
+						!sl.Busy && sl.Request == 0 && sl.LiveTokens > 0 {
+						confirmPlain = " [confirm?]"
+						confirmStyled = " " + t.color("1;38;2;245;130;140", "[confirm?]")
+					}
+					body := fmt.Sprintf("Slot %-2d  %-16s  %s%s", i, state, tokStr, sess)
+					plain := "  " + markPlain + body + confirmPlain
+					if len([]rune(plain)) > cols && cols > 4+len([]rune(confirmPlain)) {
+						body = trunc(body, max(1, cols-4-len([]rune(confirmPlain))))
+					}
+					out = append(out, "  "+mark+body+confirmStyled)
+				}
 			}
 		} else {
 			out = append(out, "  "+t.color("90", "Engine HTTP offline ("+t.url()+")"))

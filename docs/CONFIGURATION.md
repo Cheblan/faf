@@ -177,6 +177,7 @@ Matching formats and servers with more slots keep the usual wait.
 | Key | Type | Options | Default | Description |
 | :--- | :---: | :---: | :---: | :--- |
 | `prompt-cache` | `Text` | `on`, `ram`, `off` | `on` | Multi-tier prompt cache mode: `on` (RAM + NVMe), `ram` (RAM-only, zero disk I/O and no shutdown flush), or `off` (disabled without purging disk files). |
+| `prompt-cache-save-on-shutdown` | `OnOff` | `on`, `off` | `off` | Exports live slot KV states to the prompt cache before clean shutdown (only active when `prompt-cache = on`; skips `one_shot` requests). |
 | `prefix-index` | `OnOff` | `on`, `off` | `on` | GPU paged KV prefix index: shares page-aligned prefixes across requests (`off` disables probe and publish so `--prompt-cache off` stays strictly `cached=0` at aligned chunk sizes). |
 | `prompt-cache-dir` | `Path` | Valid directory path | `/models/prompt-cache` | Writable directory on NVMe storage (`O_DIRECT` required) for persistent session state snapshots. Each model/state fingerprint uses its own `<backend>-<pack>-<hash>/` subdirectory so switching models preserves other models' caches; stale entries across models (and legacy root `*.pcache` files) are evicted oldest-first by `mtime` only when total usage exceeds `prompt-cache-gib` or `prompt-cache-disk-free-gib`. Startup probes writability and fails fast if read-only; in containers with `:ro` `/models`, mount a separate `:rw` volume and pass `--prompt-cache-dir /cache`. |
 | `prompt-cache-gib` | `Int` | `0` to `65536` | `128` | Maximum combined disk storage allocation (in GiB) across all model subdirectories in `prompt-cache-dir`. When `prompt-cache = on`, setting `0` disables **both** RAM and disk tiers (use `prompt-cache = ram` for RAM only). |
@@ -200,6 +201,20 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 - Smaller idle contexts are evicted before large ones, while active (`heat`, capped at `8.0`) sessions are protected.
 - `heat` resets to `0` when a request finishes with `stop` or `cancelled` (e.g. a completed subagent), and is preserved across `tool_calls`, `length`, and `error` so active agentic loops stay pinned.
 - Because `heat` decays exponentially (`tau = 300 s`), abandoned hot slots never stick indefinitely.
+
+#### Session Affinity, Slot Routing Priority, and Manual Slot Reset
+
+Idle-slot selection follows the strict priority order `cont → sess → soft → empty → lru` (logged on `start` as `why=<...>`):
+
+1. **`cont`:** Exact or saved-`RealignPatch` prefix continuation (`c == n && n < key.size()`, `c >= turn_pos`, or `c >= user_pos`). Ties prefer matching `session_key`. Saved byte-exact `RealignPatch` diffs survive across turns so re-tokenized assistant replies never bounce a conversation onto a neighbor slot.
+2. **`sess`:** Optional session affinity (case-insensitive, trimmed, `<= 256` bytes), hashed with 64-bit FNV-1a (`0` mapped to `1`). Raw values are **never** stored or logged (only `sid=<8hex>` on `start`). Ignored for multi-choice requests (`n > 1`) and never causes parallel requests sharing a key to block on a busy slot. Checked in priority order:
+   - **HTTP headers:** `X-Session-Id` → `X-Claude-Code-Session-Id` → `X-Opencode-Session` → `X-Session-Affinity` → `X-Ons-Session-Id` → `X-Litellm-Session-Id` → `Helicone-Session-Id` → `X-Conversation-Id` → `X-Task-Id` → `Session-Id` → `Session_Id` → `Thread-Id` → `Conversation_Id`.
+   - **JSON body fallbacks** (when no header matches): `prompt_cache_key` → `session_id` → `litellm_session_id` → `metadata.session_id`.
+3. **`soft`:** When no header is provided, matches an idle slot with `>= 16,384` tokens only when `c > system_pos + 1,024` and `c > n / 2`, so a new conversation sharing only `system + tools` never steals a live slot.
+4. **`empty` / `lru`:** Unused slot, then size+frequency-aware LRU above.
+
+- **Manual idle-slot reset / flush:** `POST /slots/{id}/reset` (same API-key auth as `/set_mtp`; proxied via WebUI `POST /api/slots/{id}/reset`, the `Flush slot` button in WebUI Status, and `f` on the Status tab in `faf tui`) atomically clears an idle slot's KV state, `realign_patches`, and `session_key` (`409 Conflict` if busy, `404` if out of range). `GET /health` reports per-slot `busy`, `idle_s`, `tokens`, and `has_session` (no raw session IDs).
+- **SSD-safe prompt caching:** `prompt-cache = on` already writes incremental delta states (`delta_base`) bounded by `write-gib-per-hour`, preventing 200K+ contexts from being discarded during `RAM-only` eviction without excessive NVMe wear.
 
 ---
 

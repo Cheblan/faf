@@ -240,6 +240,24 @@ func TestDisabledReason(t *testing.T) {
 			want:      "",
 		},
 		{
+			desc:      "prompt-cache ram disables save-on-shutdown",
+			name:      "prompt-cache-save-on-shutdown",
+			effective: map[string]string{"prompt-cache": "ram"},
+			want:      "Not used in RAM-only prompt cache mode.",
+		},
+		{
+			desc:      "prompt-cache off disables save-on-shutdown",
+			name:      "prompt-cache-save-on-shutdown",
+			effective: map[string]string{"prompt-cache": "off"},
+			want:      "Prompt cache is disabled.",
+		},
+		{
+			desc:      "prompt-cache on enables save-on-shutdown",
+			name:      "prompt-cache-save-on-shutdown",
+			effective: map[string]string{"prompt-cache": "on"},
+			want:      "",
+		},
+		{
 			desc:      "ngram-in-ram on disables ngram-cache-rows",
 			name:      "ngram-cache-rows",
 			effective: map[string]string{"ngram-in-ram": "on"},

@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace httplib {
 class Server;
@@ -26,6 +27,18 @@ struct Request;
 }
 
 namespace faf {
+
+namespace json {
+class Value;
+}
+
+// Hash a raw session ID header/body value (trimmed, non-empty, <= 256 bytes) via FNV-1a 64-bit (0 mapped to 1).
+// Returns 0 if empty or oversized. Raw values are never stored or logged.
+uint64_t hash_session_id(std::string_view raw);
+// Extract session affinity key from HTTP headers across popular coding agents/gateways, falling back to JSON body
+// fields (prompt_cache_key -> session_id -> litellm_session_id -> metadata.session_id) when body is provided.
+uint64_t extract_session_key_from_json(const json::Value &body);
+uint64_t extract_session_key(const httplib::Request &req, const json::Value *body = nullptr);
 
 struct ResponsesRequest;
 

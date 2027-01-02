@@ -2,6 +2,7 @@ import AddchartRounded from '@mui/icons-material/AddchartRounded';
 import CheckRounded from '@mui/icons-material/CheckRounded';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';
 import FormControlLabel from '@mui/material/FormControlLabel';
 import IconButton from '@mui/material/IconButton';
 import Switch from '@mui/material/Switch';
@@ -11,7 +12,7 @@ import TableCell from '@mui/material/TableCell';
 import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
 import Typography from '@mui/material/Typography';
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import Charts, { isNoisyMetric, useCharts } from './Charts.jsx';
 import MemoryBar, { useMemory } from './MemoryBar.jsx';
 import { cardSurface, mono } from './theme.jsx';
@@ -146,7 +147,49 @@ function Metrics({ samples, help, charts }) {
 export default function Status({ active, data, offline, metrics = { metrics: null, help: {}, type: {} }, metricsError = null }) {
   const charts = useCharts();
   const { memory } = useMemory(active && !offline, 2000);
-  const error = metricsError;
+  const [resettingSlot, setResettingSlot] = useState(null);
+  const [confirmSlot, setConfirmSlot] = useState(null);
+  const confirmTimerRef = useRef(null);
+  const [resetError, setResetError] = useState(null);
+  const error = metricsError || resetError;
+  const clearConfirm = () => {
+    if (confirmTimerRef.current != null) {
+      clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setConfirmSlot(null);
+  };
+  useEffect(() => () => {
+    if (confirmTimerRef.current != null) clearTimeout(confirmTimerRef.current);
+  }, []);
+  const handleFlushClick = (idx) => {
+    if (confirmSlot !== idx) {
+      clearConfirm();
+      setConfirmSlot(idx);
+      confirmTimerRef.current = setTimeout(() => {
+        confirmTimerRef.current = null;
+        setConfirmSlot(null);
+      }, 4000);
+      return;
+    }
+    clearConfirm();
+    resetSlot(idx);
+  };
+  const resetSlot = async (idx) => {
+    setResettingSlot(idx);
+    setResetError(null);
+    try {
+      const res = await fetch(`/api/slots/${idx}/reset`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setResetError(body?.error || `Failed to flush slot ${idx} (HTTP ${res.status})`);
+      }
+    } catch (e) {
+      setResetError(`Failed to flush slot ${idx}: ${e.message}`);
+    } finally {
+      setResettingSlot(null);
+    }
+  };
 
   if (!active) return null;
 
@@ -248,7 +291,7 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
                     <Box
                       sx={{
                         display: 'grid',
-                        gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '64px 160px minmax(0, 1fr) auto' },
+                        gridTemplateColumns: { xs: 'auto minmax(0, 1fr)', md: '64px 160px minmax(0, 1fr) auto auto' },
                         alignItems: 'center',
                         columnGap: 2,
                         rowGap: 0.5,
@@ -267,6 +310,32 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
                       <Typography sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, textAlign: 'right' }}>
                         {slot.live_tokens != null ? `${count(slot.live_tokens)} tokens, ${Math.round(fraction * 100)}%` : '—'}
                       </Typography>
+                      {(() => {
+                        const flushDisabled = Boolean(slot.busy || slot.request || !(slot.live_tokens > 0) || resettingSlot === i || offline);
+                        const armed = !flushDisabled && confirmSlot === i;
+                        return (
+                          <Button
+                            size="small"
+                            variant={armed ? 'contained' : 'outlined'}
+                            color={armed ? 'error' : 'primary'}
+                            disabled={flushDisabled}
+                            onClick={() => handleFlushClick(i)}
+                            onBlur={() => {
+                              if (confirmSlot === i) clearConfirm();
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape' && confirmSlot === i) {
+                                e.stopPropagation();
+                                clearConfirm();
+                              }
+                            }}
+                            aria-label={armed ? `Confirm flush slot ${i}` : `Flush slot ${i}`}
+                            sx={{ justifySelf: 'end', minWidth: 96, whiteSpace: 'nowrap' }}
+                          >
+                            {resettingSlot === i ? '…' : armed ? 'Confirm?' : 'Flush slot'}
+                          </Button>
+                        );
+                      })()}
                     </Box>
                   </Box>
                 );

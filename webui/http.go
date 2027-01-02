@@ -354,6 +354,32 @@ func (a *app) api(r *http.Request, path string) (int, any, error) {
 		}
 		lines, err := a.logs(tail)
 		return http.StatusOK, lines, err
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/api/slots/") && strings.HasSuffix(path, "/reset"):
+		raw := strings.TrimSuffix(strings.TrimPrefix(path, "/api/slots/"), "/reset")
+		idx, err := strconv.Atoi(raw)
+		if err != nil || idx < 0 || raw != strconv.Itoa(idx) {
+			return 0, nil, fail(http.StatusBadRequest, "invalid slot id")
+		}
+		addr := a.engineAddress()
+		if addr == "" {
+			return 0, nil, fail(http.StatusServiceUnavailable, "engine is not running")
+		}
+		code, body, err := postToEngine(addr, fmt.Sprintf("/slots/%d/reset", idx))
+		if err != nil {
+			return 0, nil, fail(http.StatusBadGateway, "engine unreachable: %s", err.Error())
+		}
+		if code >= 400 {
+			var msg struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(body, &msg) == nil && msg.Error.Message != "" {
+				return 0, nil, fail(code, "%s", msg.Error.Message)
+			}
+			return 0, nil, fail(code, "slot reset failed")
+		}
+		return code, json.RawMessage(body), nil
 	case r.Method == http.MethodPost && path == "/api/engine":
 		var body struct {
 			Action  string  `json:"action"`
