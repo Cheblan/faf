@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -703,10 +704,26 @@ func TestSaveOnShutdownPlacementAndStatusFlushSlot(t *testing.T) {
 		t.Fatal("missing quick-cache group in layout")
 	}
 
-	var gotPath, gotMethod string
+	var (
+		srvMu              sync.Mutex
+		gotPath, gotMethod string
+		flushHits          int
+		mu                 = make(chan struct{}, 1)
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod = r.Method
-		gotPath = r.URL.Path
+		if r.Method == http.MethodPost {
+			srvMu.Lock()
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			if r.URL.Path == "/slots/0/reset" {
+				flushHits++
+				select {
+				case mu <- struct{}{}:
+				default:
+				}
+			}
+			srvMu.Unlock()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok","slot":0}`))
 	}))
@@ -743,10 +760,46 @@ func TestSaveOnShutdownPlacementAndStatusFlushSlot(t *testing.T) {
 		t.Fatalf("expected busy slot error notice, got err=%v notice=%q", tu.noticeErr, tu.notice)
 	}
 	tu.move(-1)
+	// First f arms inline confirmation without calling the endpoint.
+	tu.handleKey(context.Background(), "f")
+	if !tu.confirmFlushArmed || tu.confirmFlushSlot != 0 || gotPath != "" {
+		t.Fatalf("expected first f to arm flush without calling API: armed=%v slot=%d path=%q", tu.confirmFlushArmed, tu.confirmFlushSlot, gotPath)
+	}
+	armedLines := strings.Join(tu.renderBody(100, 30), "\n")
+	if !strings.Contains(armedLines, "[confirm?]") || !strings.Contains(tu.notice, "press f again") {
+		t.Fatalf("expected inline [confirm?] prompt, notice=%q lines=\n%s", tu.notice, armedLines)
+	}
+	// Moving away disarms confirmation.
+	tu.handleKey(context.Background(), "down")
+	if tu.confirmFlushArmed {
+		t.Fatal("expected navigation key to disarm flush confirmation")
+	}
+	tu.handleKey(context.Background(), "up")
+	// Direct FlushSlot check + double-press via handleKey.
 	if err := metrics.FlushSlot(context.Background(), srv.URL, tu.slotSel, 2*time.Second); err != nil {
 		t.Fatalf("FlushSlot: %v", err)
 	}
 	if gotMethod != http.MethodPost || gotPath != "/slots/0/reset" {
 		t.Fatalf("FlushSlot hit %s %s, want POST /slots/0/reset", gotMethod, gotPath)
+	}
+	srvMu.Lock()
+	gotPath = ""
+	prevHits := flushHits
+	srvMu.Unlock()
+	select {
+	case <-mu:
+	default:
+	}
+	tu.handleKey(context.Background(), "f")
+	tu.handleKey(context.Background(), "f")
+	select {
+	case <-mu:
+	case <-time.After(2 * time.Second):
+	}
+	srvMu.Lock()
+	dh, dp := flushHits-prevHits, gotPath
+	srvMu.Unlock()
+	if dh != 1 || dp != "/slots/0/reset" {
+		t.Fatalf("expected double-press f to POST /slots/0/reset, got hits=%d path=%q", dh, dp)
 	}
 }

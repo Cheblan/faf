@@ -12,7 +12,7 @@ import TableCell from '@mui/material/TableCell';
 import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
 import Typography from '@mui/material/Typography';
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import Charts, { isNoisyMetric, useCharts } from './Charts.jsx';
 import MemoryBar, { useMemory } from './MemoryBar.jsx';
 import { cardSurface, mono } from './theme.jsx';
@@ -148,8 +148,33 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
   const charts = useCharts();
   const { memory } = useMemory(active && !offline, 2000);
   const [resettingSlot, setResettingSlot] = useState(null);
+  const [confirmSlot, setConfirmSlot] = useState(null);
+  const confirmTimerRef = useRef(null);
   const [resetError, setResetError] = useState(null);
   const error = metricsError || resetError;
+  const clearConfirm = () => {
+    if (confirmTimerRef.current != null) {
+      clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setConfirmSlot(null);
+  };
+  useEffect(() => () => {
+    if (confirmTimerRef.current != null) clearTimeout(confirmTimerRef.current);
+  }, []);
+  const handleFlushClick = (idx) => {
+    if (confirmSlot !== idx) {
+      clearConfirm();
+      setConfirmSlot(idx);
+      confirmTimerRef.current = setTimeout(() => {
+        confirmTimerRef.current = null;
+        setConfirmSlot(null);
+      }, 4000);
+      return;
+    }
+    clearConfirm();
+    resetSlot(idx);
+  };
   const resetSlot = async (idx) => {
     setResettingSlot(idx);
     setResetError(null);
@@ -285,15 +310,32 @@ export default function Status({ active, data, offline, metrics = { metrics: nul
                       <Typography sx={{ gridColumn: { xs: '1 / -1', md: 'auto' }, textAlign: 'right' }}>
                         {slot.live_tokens != null ? `${count(slot.live_tokens)} tokens, ${Math.round(fraction * 100)}%` : '—'}
                       </Typography>
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        disabled={Boolean(slot.busy || slot.request || !(slot.live_tokens > 0) || resettingSlot === i || offline)}
-                        onClick={() => resetSlot(i)}
-                        sx={{ justifySelf: 'end', minWidth: 96, whiteSpace: 'nowrap' }}
-                      >
-                        {resettingSlot === i ? '…' : 'Flush slot'}
-                      </Button>
+                      {(() => {
+                        const flushDisabled = Boolean(slot.busy || slot.request || !(slot.live_tokens > 0) || resettingSlot === i || offline);
+                        const armed = !flushDisabled && confirmSlot === i;
+                        return (
+                          <Button
+                            size="small"
+                            variant={armed ? 'contained' : 'outlined'}
+                            color={armed ? 'error' : 'primary'}
+                            disabled={flushDisabled}
+                            onClick={() => handleFlushClick(i)}
+                            onBlur={() => {
+                              if (confirmSlot === i) clearConfirm();
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape' && confirmSlot === i) {
+                                e.stopPropagation();
+                                clearConfirm();
+                              }
+                            }}
+                            aria-label={armed ? `Confirm flush slot ${i}` : `Flush slot ${i}`}
+                            sx={{ justifySelf: 'end', minWidth: 96, whiteSpace: 'nowrap' }}
+                          >
+                            {resettingSlot === i ? '…' : armed ? 'Confirm?' : 'Flush slot'}
+                          </Button>
+                        );
+                      })()}
                     </Box>
                   </Box>
                 );
