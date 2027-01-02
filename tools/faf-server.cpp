@@ -121,6 +121,44 @@ ActPcaPaths resolve_act_pca_paths(const std::string &weights, const std::string 
     return out;
 }
 
+// The RaBitQ verify head's configuration with the FAF_RABITQ_* overrides. Called before the weights load, so a bad
+// value fails at once; the LM head's width and encoding come from the file's index. prefix_dim stays -1 without
+// FAF_RABITQ_P: the caller sets it to the model's d, and sub_e_bf16 once the basis exists.
+kernels::RabitqHeadConfig rabitq_config_from_env(const std::string &weights, int64_t default_sub_r) {
+    kernels::RabitqHeadConfig c;
+    c.prefix_dim = -1;
+    if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) {
+        c.prefix_dim = std::stoll(e);
+        FAF_CHECK(c.prefix_dim >= 0, "startup: FAF_RABITQ_P=", c.prefix_dim, " (must be >= 0)");
+    }
+    if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) c.x_bits = std::stoi(e);
+    if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) c.z = std::stof(e);
+    int64_t sub_r = default_sub_r;
+    if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) sub_r = std::stoll(e);
+    const char *hi_env = std::getenv("FAF_RABITQ_SUB_HI");
+    const bool has_hi = (hi_env && hi_env[0]);
+    c.sub_R = sub_r;
+    if (has_hi) c.sub_hi = std::stoll(hi_env);
+    else if (sub_r >= 128) c.sub_hi = 64;
+    if (sub_r != 0 || has_hi) {
+        kernels::check_rabitq_subspace("startup: FAF_RABITQ_SUB_R / FAF_RABITQ_SUB_HI", c.sub_R, c.sub_hi);
+    }
+    // Only a Q8 LM head gets a RaBitQ head; with any other, these three stay unused.
+    const FafFile file(weights);
+    if (const FafTensor &t = file.get("lm_head.weight"); t.encoding == FafEncoding::Q8RowMajor && t.shape.size() == 2)
+        kernels::check_rabitq_config("startup: FAF_RABITQ_P / FAF_RABITQ_XBITS / FAF_RABITQ_Z", t.shape[1], c);
+    return c;
+}
+
+// What the verify head and its lazy workspace will allocate after the memory plan.
+int64_t rabitq_planned_bytes(const kernels::RabitqHeadConfig &c, int64_t vocab, int64_t d, int64_t max_t) {
+    const int64_t n_pad = ((vocab + 255) / 256) * 256, sub_lo = c.sub_hi > 0 ? c.sub_R - c.sub_hi : 0;
+    return (int64_t)(kernels::rabitq_head_bytes(vocab, d, c) +
+                     kernels::rabitq_workspace_bytes(max_t, n_pad, d, c.x_bits, kernels::kRabitqDefaultSurv0Cap,
+                                                     kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap,
+                                                     c.sub_R, sub_lo));
+}
+
 ServerConfig::MemoryBreakdown build_memory_breakdown(
     uint64_t exact_weights_bytes, uint64_t exact_lora_bytes, const NgramTableRows *table,
     uint64_t ram_margin_bytes, uint64_t slot_bytes, int64_t slots, int64_t capacity,
@@ -747,6 +785,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         return "rabitq";
     }();
     const bool want_lm_rq_mode = (lm_head_mode == "rabitq");
+    kernels::RabitqHeadConfig rq_cfg;
+    if (want_lm_rq_mode) rq_cfg = rabitq_config_from_env(weights, is_qwen4_moe ? 512 : 256);
     const int64_t mtp_draft = settings.integer("mtp-draft");
     const float mtp_margin = (float)settings.number("mtp-margin");
     const std::string mtp_gate_rule = settings.text("mtp-gate-rule");
@@ -900,6 +940,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const bool draft_follows = filter_spec.follow && want_draft_2s;
     std::vector<int32_t> draft_rows;
     const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
+    if (rq_cfg.prefix_dim < 0) rq_cfg.prefix_dim = model.dims().d;  // P == K skips stage1_tail_kernel completely
     if (use_mtp && model.has_mtp()) {
         const auto t0 = std::chrono::steady_clock::now();
         if (is_filtered) {
@@ -1002,16 +1043,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         MemoryPlanInput mi;
         mi.adapt = parse_low_memory(settings.text("low-memory"));
         mi.mem_available = proc_mem_available();
-        // Account for lm_head_rabitq weights + lazy workspace (~380-590 MiB) not yet allocated before plan_memory().
-        if (want_lm_rq) {
-            const int64_t n_pad = ((model.dims().vocab + 255) / 256) * 256;
-            const int64_t sub_r = is_qwen4_moe ? 128 : 64;
-            const size_t est_head = (size_t)n_pad * (size_t)(model.dims().d / 4 + sub_r + 40);
-            const size_t est_ws = kernels::rabitq_workspace_bytes(
-                kernels::kRabitqMaxBatchT, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap,
-                kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
-            gpu_total += (int64_t)(est_head + est_ws);
-        }
+        // Account for lm_head_rabitq weights + lazy workspace not yet allocated before plan_memory().
+        if (want_lm_rq)
+            gpu_total += rabitq_planned_bytes(rq_cfg, model.dims().vocab, model.dims().d, kernels::kRabitqMaxBatchT);
         mi.gpu_bytes = (uint64_t)gpu_total;
         mi.prompt_cache = use_prompt_cache;
         mi.ram_margin = cache_opts.ram_margin;
@@ -1094,24 +1128,11 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         }
     }
     if (want_lm_rq) {
-        kernels::RabitqHeadConfig rq_cfg;
-        rq_cfg.prefix_dim = model.dims().d;  // P == K skips stage1_tail_kernel completely
-        rq_cfg.x_bits = 6;
-        rq_cfg.z = kernels::kRabitqDefaultZ;
-        rq_cfg.use_mean = true;
-        rq_cfg.mean_scale = 0.0f;
-        if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) rq_cfg.prefix_dim = std::stoll(e);
-        if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) rq_cfg.x_bits = std::stoi(e);
-        if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) rq_cfg.z = std::stof(e);
-        int64_t want_sub_r = is_qwen4_moe ? 128 : 64;
-        if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) want_sub_r = std::stoll(e);
-        if (want_sub_r > 0) {
-            FAF_CHECK(want_sub_r <= 1024, "startup: FAF_RABITQ_SUB_R=", want_sub_r, " exceeds Act-PCA rank 1024");
+        if (rq_cfg.sub_R > 0) {
             if (!e_bf16.empty()) {
-                rq_cfg.sub_R = want_sub_r;
-                if (const char *eh = std::getenv("FAF_RABITQ_SUB_HI"); eh && eh[0]) rq_cfg.sub_hi = std::stoll(eh);
                 rq_cfg.sub_e_bf16 = e_bf16.data();
             } else {
+                rq_cfg.sub_R = rq_cfg.sub_hi = 0;
                 slog(LogLevel::Warning,
                      "startup: Act-PCA basis unavailable; building Split-RaBitQ with sub_R=0 (higher fallback rate expected)");
             }
@@ -1193,7 +1214,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
                  free <= margin ? "; below the free margin: no entry is written" : "");
     }
     const std::string lm_rq_key = model.has_lm_head_rabitq()
-                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
+                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_h" +
+                                         std::to_string(model.lm_head_rabitq().sub_hi) + "_p" +
                                          std::to_string(model.lm_head_rabitq().P) + "_xb" +
                                          std::to_string(model.lm_head_rabitq().x_bits))
                                       : "";
@@ -1463,6 +1485,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         return "rabitq";
     }();
     const bool want_lm_rq_mode = (lm_head_mode == "rabitq");
+    kernels::RabitqHeadConfig rq_cfg;
+    if (want_lm_rq_mode) rq_cfg = rabitq_config_from_env(weights, 256);
     const int64_t mtp_draft = settings.integer("mtp-draft");
     const std::string vocab_filter_spec_raw = settings.text("mtp-vocab-filter");
     const vocab_filter::FilterSpec filter_spec = vocab_filter::parse_filter(vocab_filter_spec_raw);
@@ -1510,6 +1534,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     const bool draft_follows = filter_spec.follow && want_draft_2s;
     std::vector<int32_t> draft_rows;
     const bool want_lm_rq = want_lm_rq_mode && model.lm_head().bits == 8;
+    if (rq_cfg.prefix_dim < 0) rq_cfg.prefix_dim = model.dims().d;  // P == K skips stage1_tail_kernel completely
     if (use_mtp && model.has_mtp()) {
         if (is_filtered) {
             const int64_t max_v = std::min<int64_t>(tok.size(), model.dims().vocab);
@@ -1553,15 +1578,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         MemoryPlanInput mi;
         mi.adapt = parse_low_memory(settings.text("low-memory"));
         mi.mem_available = proc_mem_available();
-        if (want_lm_rq) {
-            const int64_t n_pad = ((model.dims().vocab + 255) / 256) * 256;
-            const int64_t sub_r = 64;
-            const size_t est_head = (size_t)n_pad * (size_t)(model.dims().d / 4 + sub_r + 40);
-            const size_t est_ws = kernels::rabitq_workspace_bytes(
-                32, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap, kernels::kRabitqDefaultSurv1Cap,
-                kernels::kRabitqDefaultSurv2Cap, sub_r, 0);
-            gpu_total += (int64_t)(est_head + est_ws);
-        }
+        if (want_lm_rq) gpu_total += rabitq_planned_bytes(rq_cfg, model.dims().vocab, model.dims().d, 32);
         mi.gpu_bytes = (uint64_t)gpu_total;
         mi.prompt_cache = use_prompt_cache;
         mi.ram_margin = cache_opts.ram_margin;
@@ -1636,24 +1653,11 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         }
     }
     if (want_lm_rq) {
-        kernels::RabitqHeadConfig rq_cfg;
-        rq_cfg.prefix_dim = model.dims().d;  // P == K skips stage1_tail_kernel completely
-        rq_cfg.x_bits = 6;
-        rq_cfg.z = kernels::kRabitqDefaultZ;
-        rq_cfg.use_mean = true;
-        rq_cfg.mean_scale = 0.0f;
-        if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) rq_cfg.prefix_dim = std::stoll(e);
-        if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) rq_cfg.x_bits = std::stoi(e);
-        if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) rq_cfg.z = std::stof(e);
-        int64_t want_sub_r = 64;
-        if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) want_sub_r = std::stoll(e);
-        if (want_sub_r > 0) {
-            FAF_CHECK(want_sub_r <= 1024, "startup: FAF_RABITQ_SUB_R=", want_sub_r, " exceeds Act-PCA rank 1024");
+        if (rq_cfg.sub_R > 0) {
             if (!e_bf16.empty()) {
-                rq_cfg.sub_R = want_sub_r;
-                if (const char *eh = std::getenv("FAF_RABITQ_SUB_HI"); eh && eh[0]) rq_cfg.sub_hi = std::stoll(eh);
                 rq_cfg.sub_e_bf16 = e_bf16.data();
             } else {
+                rq_cfg.sub_R = rq_cfg.sub_hi = 0;
                 slog(LogLevel::Warning,
                      "startup: Act-PCA basis unavailable; building Split-RaBitQ with sub_R=0 (higher fallback rate expected)");
             }
@@ -1699,7 +1703,8 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
              cache_dir.c_str(), (long long)s.entries, (double)s.bytes / (1ull << 30), (long long)cache_gib, (long long)s.invalid);
     }
     const std::string lm_rq_key = model.has_lm_head_rabitq()
-                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_p" +
+                                      ? ("+rabitq_r" + std::to_string(model.lm_head_rabitq().sub_R) + "_h" +
+                                         std::to_string(model.lm_head_rabitq().sub_hi) + "_p" +
                                          std::to_string(model.lm_head_rabitq().P) + "_xb" +
                                          std::to_string(model.lm_head_rabitq().x_bits))
                                       : "";

@@ -18,7 +18,7 @@ constexpr int kAuditZCount = 7;
 constexpr float kAuditZThrs[kAuditZCount] = {3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 8.5f};
 constexpr int kAuditTopKs = 4;
 constexpr int kAuditTopKVals[kAuditTopKs] = {1, 20, 40, 64};
-constexpr int kAuditMaxBatchT = 16;
+constexpr int kAuditMaxBatchT = 32;
 constexpr int kAuditMaxOutliersPerBatch = 4096;
 
 struct AuditRowRef {
@@ -85,7 +85,7 @@ struct AuditKernelArgs {
     const float4 *meta2;
     const uint4 *sub_q8;
     const float2 *sub_meta;
-    const uint32_t *sub_q4;
+    const uint4 *sub_q4;
     const float2 *sub_lo_meta;
     const float *c_hi_coal;
     const float *sub_z;
@@ -115,6 +115,7 @@ struct AuditStageState {
     DeviceBuffer<float> c_hi_coalesced;
     DeviceBuffer<float> true_logits;
     DeviceBuffer<AuditRowRef> row_refs;
+    DeviceBuffer<uint8_t> row_refs_fb;
     DeviceBuffer<uint8_t> ws;
     size_t ws_bytes = 0;
     DeviceBuffer<uint64_t> counters_dev;
@@ -126,7 +127,6 @@ struct AuditStageState {
     DeviceBuffer<float> repro_out;
     DeviceBuffer<int32_t> rank_out;
     DeviceBuffer<AuditKernelArgs> args_dev;
-    DeviceBuffer<float4> s01_buf;
     int64_t max_T = 0;
     int64_t n_blocks_max = 0;
     int64_t N = 0;
@@ -142,9 +142,15 @@ void audit_init_state(AuditStageState &st, const RabitqHead &h, const Q8DeviceVi
 void audit_compute_true_logits(AuditStageState &st, const void *x_bf16, const Q8DeviceView &w_q8, int64_t T,
                                int64_t n_valid, hipStream_t stream);
 
+// Computes exact AuditRowRef on GPU directly from st.true_logits without copying logits D2H.
+// Writes host_fb[t]=1 for any rare row that fell outside the LDS candidate window so the caller can
+// copy only that single row and run compute_row_refs_host.
+void audit_compute_row_refs_gpu(AuditStageState &st, int64_t T, int64_t n_valid, float T_eff,
+                                uint8_t *host_fb, hipStream_t stream);
+
 void audit_collect_batch(AuditStageState &st, const void *x_bf16, const RabitqHead &h, const Q8DeviceView &w_q8,
-                         int64_t T, int64_t n_valid, const AuditRowRef *host_refs, AuditBatchCounters &out_counts,
-                         std::vector<AuditOutlier> &out_outliers, hipStream_t stream);
+                         int64_t T, int64_t n_valid, const AuditRowRef *host_refs, bool refs_on_device,
+                         AuditBatchCounters &out_counts, std::vector<AuditOutlier> &out_outliers, hipStream_t stream);
 
 float audit_repro_q8_gpu(AuditStageState &st, const void *x_row_bf16, const Q8DeviceView &w_q8, int32_t token_id,
                          hipStream_t stream);

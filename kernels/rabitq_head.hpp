@@ -37,7 +37,7 @@ namespace faf::kernels {
 
 constexpr int32_t kRabitqDefaultSurv0Cap = 262144;
 constexpr int32_t kRabitqDefaultSurv1Cap = 16384;
-constexpr int32_t kRabitqDefaultSurv2Cap = 4096;
+constexpr int32_t kRabitqDefaultSurv2Cap = 65536;
 constexpr int32_t kRabitqMaxBatchT = 64;
 constexpr float kRabitqDefaultZ = 8.5f;  // exp(-8.5^2 / 2) ~= 2.0e-16 (~2^-52.1) per (row, input)
 constexpr uint64_t kRabitqSeed = 0x5241424954513132ull;
@@ -59,6 +59,9 @@ struct RabitqHeadConfig {
     const uint16_t *sub_e_bf16 = nullptr;  // [sub_R, K] row-major orthonormal BF16 basis (host pointer at build time)
     int64_t sub_R = 0;                     // 0 = pure Split-RaBitQ; else multiple of 32 (e.g. 64, 128, 256, 512, 1024)
     int64_t sub_hi = 0;                    // 0 = all sub_R in int8; else [0..sub_hi) in int8, [sub_hi..sub_R) in rot-Q4 (FWHT-64)
+    // Upload mag_bits with P == K too, where prefix_mag_rm already holds the same bits. The forward never reads them
+    // there; the tail audit does.
+    bool keep_mag_bits = false;
 };
 
 struct RabitqHead {
@@ -79,8 +82,11 @@ struct RabitqHead {
     DeviceBuffer<uint4> prefix_bits;
     // Stage-1 tail signs (only read for Stage-0 survivors): [N_pad][(K - P) / 32] uint32.
     DeviceBuffer<uint32_t> tail_bits;
-    // Stage-2 magnitude bits (only read for Stage-1 survivors): [N_pad][K / 32] uint32.
+    // Stage-2 magnitude bits (only read for Stage-1 survivors): [N_pad][K / 32] uint32. Empty with P == K unless
+    // RabitqHeadConfig::keep_mag_bits.
     DeviceBuffer<uint32_t> mag_bits;
+    // Coalesced RowMajor interleaved (prefix, mag) pairs for P == K Stage-2: [N_pad][P / 128][2] uint4.
+    DeviceBuffer<uint4> prefix_mag_rm;
 
     // Stage-0 packed metadata (16 B/row): (f0, e0_norm, alpha, float(c0_sum)).
     DeviceBuffer<float4> meta0;
@@ -106,8 +112,8 @@ struct RabitqHead {
     // Per-row (scale, err_norm = ||c_hi - c_hi_hat||_2) for exact Cauchy-Schwarz guard on int8 subspace error.
     DeviceBuffer<float2> sub_meta;
     // Optional rotated 4-bit (16-level mid-rise RaBitQ) subspace tail [sub_hi..sub_R):
-    // Coalesced [N_pad / 256][sub_lo / 8][256] uint32_t (8 unsigned nibbles u in 0..15, q = u - 7.5f, 0.5 B/dim).
-    DeviceBuffer<uint32_t> sub_q4;
+    // Coalesced [N_pad / 256][sub_lo / 32][256] uint4 (32 unsigned nibbles u in 0..15, q = u - 7.5f, 0.5 B/dim).
+    DeviceBuffer<uint4> sub_q4;
     // Per-row (f_lo, e_lo_norm) orthogonal scaling & error norm for exact z=8.5 sub-Gaussian bound on rot-Q4 tail.
     DeviceBuffer<float2> sub_lo_meta;
     // Exact 3-round orthogonal FWHT-64 rotation signs for rot-Q4 tail ([3][sub_lo] float).
@@ -133,6 +139,15 @@ struct RabitqShortlist {
 
 // Build Split-RaBitQ head from an existing device Q8 LM head. Requires K % 512 == 0 and K >= 512.
 RabitqHead build_rabitq_head(const Q8DeviceView &w_q8, const RabitqHeadConfig &cfg = {}, int threads = 16);
+
+// Device bytes of the head build_rabitq_head makes from an [N, K] Q8 head (RabitqHead::bytes). Needs no basis pointer.
+size_t rabitq_head_bytes(int64_t N, int64_t K, const RabitqHeadConfig &cfg);
+
+// Throws, naming `who`, unless the head can split a rank-sub_R subspace at sub_hi (as in RabitqHeadConfig).
+void check_rabitq_subspace(const char *who, int64_t sub_R, int64_t sub_hi);
+
+// Throws, naming `who`, on a prefix_dim, x_bits, z, mag_tau or mean_scale that a head of width K can't be built with.
+void check_rabitq_config(const char *who, int64_t K, const RabitqHeadConfig &cfg);
 
 size_t rabitq_workspace_bytes(int64_t max_T, int64_t N_pad, int64_t K, int x_bits,
                               int32_t surv0_cap = kRabitqDefaultSurv0Cap,

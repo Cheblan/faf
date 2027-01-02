@@ -256,8 +256,11 @@ void merge_rq_params_q(const LogitMasks *m, int32_t &k_thr, float &margin, int32
         // while keeping the tighter ln(tail) margin and live Stage-0 UPDATE_LB pruning.
         if (tail > 1e-6) {
             seed_clamp_k = std::max(seed_clamp_k, std::min<int32_t>(128, (int32_t)p->top_k + n_ban));
-            constexpr double kMgExtra = 0.15;
-            double mg_d = p->temperature * std::log(tail) - kMgExtra;
+            // Match cand_guard_covered's worst-case missing_k factor so sharp rows (u_cnt=1..18)
+            // satisfy cum >= p_guard * (cum + missing_k * exp(margin / T)) without false fallbacks.
+            const double miss_n = std::max(1.0, static_cast<double>(p->top_k - 1));
+            constexpr double kMgExtra = 0.05;
+            double mg_d = p->temperature * std::log(tail / (p_guard * miss_n)) - kMgExtra;
             if (p->min_p > 0.0) {
                 const double mp_d = p->temperature * (std::log(p->min_p) - 1e-3) - 0.05;
                 if (mp_d > mg_d) mg_d = mp_d;

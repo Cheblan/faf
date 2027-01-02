@@ -101,11 +101,23 @@ TestRefs run_full_q8_ref(const DeviceBuffer<uint16_t> &d_x, const Q8Device &d_w,
     return {d_logits.to_host(), d_cands.to_host(), d_nan.to_host(), d_picks.to_host()};
 }
 
+int64_t gpu_bytes() {
+    int64_t total = 0;
+    for (const auto &c : faf::GpuMemoryTally::snapshot()) total += c.second;
+    return total;
+}
+
 void verify_config(const Q8Device &d_w, const DeviceBuffer<uint16_t> &d_x, const DeviceBuffer<float> &d_inv_T,
                    const DeviceBuffer<uint32_t> &d_err, const DeviceBuffer<kernels::EmbeddingError> &d_emb,
                    const TestRefs &ref, int64_t T, int64_t n_valid, int32_t k_thr, float margin,
                    const kernels::RabitqHeadConfig &cfg, const char *label, hipStream_t stream) {
+    const int64_t gpu_before = gpu_bytes();
     kernels::RabitqHead h = kernels::build_rabitq_head(d_w.view(), cfg, 8);
+    const int64_t allocated = gpu_bytes() - gpu_before;
+    const int64_t planned = (int64_t)kernels::rabitq_head_bytes(h.N, h.K, cfg);
+    FAF_CHECK(allocated == planned && (int64_t)h.bytes == planned, label, ": allocated ", allocated, " bytes, h.bytes ",
+              h.bytes, ", rabitq_head_bytes ", planned);
+    FAF_CHECK((h.mag_bits.size() > 0) == (h.P < h.K || cfg.keep_mag_bits), label, ": unexpected mag_bits");
     const size_t ws_b = kernels::rabitq_workspace_bytes(T, h.N_pad, h.K, h.x_bits, kernels::kRabitqDefaultSurv0Cap,
                                                       kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap,
                                                       h.sub_R, h.sub_lo);
@@ -300,6 +312,13 @@ void test_correctness_and_edge_cases(hipStream_t stream) {
         verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 20, 0.0f, c_q8,
                       "sub_q8 R=64 P=1024 xb=6 k=20", stream);
 
+        kernels::RabitqHeadConfig c_q8_auto{1024, 6, 8.5f, 1.0f, true, 0.0f, false};
+        c_q8_auto.sub_R = 64;
+        c_q8_auto.sub_hi = 0;  // all-int8 subspace branch
+        c_q8_auto.sub_e_bf16 = E_bf16.data();
+        verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 20, 0.0f, c_q8_auto,
+                      "sub_q8 R=64 sub_hi=0 P=1024 xb=6 k=20", stream);
+
         kernels::RabitqHeadConfig c_mix{1024, 6, 8.5f, 1.0f, true, 0.0f, false};
         c_mix.sub_R = 256;
         c_mix.sub_hi = 64;
@@ -313,6 +332,9 @@ void test_correctness_and_edge_cases(hipStream_t stream) {
         c_mix_pk.sub_e_bf16 = E_bf16.data();
         verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 1, 0.0f, c_mix_pk,
                       "sub_mix R=256(64q8+192q4) P=K xb=4 k=1", stream);
+        c_mix_pk.keep_mag_bits = true;
+        verify_config(d_w, d_x, d_inv_T, d_err, d_emb, ref, T, n_valid, 1, 0.0f, c_mix_pk,
+                      "sub_mix P=K keep_mag_bits", stream);
 
         // Item 1: SmoothQuant x_rms_hint + partial mean subtraction (mean_scale=0.3f) on an input WITH real 8x sink channels.
         std::vector<uint16_t> x_sink = x_bf16;
@@ -444,17 +466,21 @@ void test_correctness_and_edge_cases(hipStream_t stream) {
         DeviceBuffer<uint32_t> d_nf(1, "nf");
         DeviceBuffer<float> d_uf(1, "uf");
         const auto slf = kernels::rabitq_shortlist(d_ws16.get(), 1, hc.N_pad, hc.K, hc.x_bits);
-        // (a) overflow fail-closed
+        // (a) overflow fail-closed (use explicit cap=4096 so this flat input reliably exercises overflow)
+        constexpr int32_t kOvCap = 4096;
+        const auto slf_ov = kernels::rabitq_shortlist(d_ws16.get(), 1, hc.N_pad, hc.K, hc.x_bits,
+                                                      kernels::kRabitqDefaultSurv0Cap, kernels::kRabitqDefaultSurv1Cap,
+                                                      kOvCap);
         kernels::rabitq_head_forward(d_xf.get(), hc, d_w.view(), 1, n_valid, 1, -5.5f, nullptr, nullptr, nullptr,
                                      nullptr, nullptr, d_cf.get(), d_nf.get(), nullptr, d_ws16.get(), ws16_b,
                                      stream, d_uf.get(), nullptr, kernels::kRabitqDefaultSurv0Cap,
-                                     kernels::kRabitqDefaultSurv1Cap, kernels::kRabitqDefaultSurv2Cap,
+                                     kernels::kRabitqDefaultSurv1Cap, kOvCap,
                                      /*seed_clamp_k=*/24);
         FAF_HIP_CHECK(hipStreamSynchronize(stream), "sync flat clamp overflow");
         int32_t cnt_ov = 0;
-        FAF_HIP_CHECK(hipMemcpy(&cnt_ov, slf.cnt, sizeof(int32_t), hipMemcpyDeviceToHost), "copy flat ov cnt");
+        FAF_HIP_CHECK(hipMemcpy(&cnt_ov, slf_ov.cnt, sizeof(int32_t), hipMemcpyDeviceToHost), "copy flat ov cnt");
         FAF_CHECK(d_nf.to_host()[0] == 0 && d_uf.to_host()[0] == std::numeric_limits<float>::infinity() &&
-                      cnt_ov > kernels::kRabitqDefaultSurv2Cap,
+                      cnt_ov > kOvCap,
                   "flat clamp -5.5 expected fail-closed overflow, got u=", d_uf.to_host()[0], " cnt=", cnt_ov);
         // (b) non-overflowing row 0 with margin=-500.0f (forces seed_clamp_k=24 to actually clamp thr_key!).
         kernels::rabitq_head_forward(d_x.get(), hc, d_w.view(), 1, n_valid, 1, -500.0f, nullptr, nullptr, nullptr,

@@ -50,6 +50,8 @@ All three overnight boxes ran on identical AMD Strix Halo silicon (Ryzen AI Max+
 
 *(Note: `weights_speedy_ht4.faf` for Mistral 5 Nano has since been recalibrated on the same `1M` `v3.1` corpus in PR #99 with identical geometry and `Q8_G64` `lm_head`; see [`WEIGHTS_MISTRAL5_NANO.md`](WEIGHTS_MISTRAL5_NANO.md).)*
 
+*(Note: Since the initial PR #93 / 3-Halo audit baseline above (`R=64/128/64`, `sub_lo=0`, `surv2_cap=4096`), production defaults on `gfx1151` were raised without changing `z = 8.50` / `est` / `rad`: `sub_hi = 64` int8 + `sub_lo` rot-Q4 (`uint4`-vectorized) with `R = 256` on M5/Q3.8 (`341.5 / 277.9 MiB`) and `R = 512` on Q4 (`263.5 MiB`), RowMajor interleaved `prefix_mag_rm` for Stage 2 (with `P = K` it replaces `mag_bits`, which the server then does not upload), parallel `subspace_deflate_x_kernel` + `seed_exact_scores_kernel`, and `surv2_cap = 65,536` with fixed `~2.2 KiB` LDS top-20.)*
+
 ### Why `lm_head` Quantization Format Matters to Split-RaBitQ
 In all three packs, `lm_head.weight` is stored as row-major asymmetric group-64 `Q8` (`uint8_t q[N, K]`, `bf16 scale[N, K/64]`, `bf16 minv[N, K/64]`), dequantized per element as $`w_{i,k} = q_{i,k} \cdot s_{i,\lfloor k/64 \rfloor} + m_{i,\lfloor k/64 \rfloor}`$. Crucially, **Split-RaBitQ does not approximate BF16 weights — it screens the exact `Q8_G64` matrix on device.** At load time (`build_rabitq_head`), it decodes `w_q8` once to build the binary/2-bit index, and at Stage 3 it evaluates the *exact same* `Q8_G64` weights using `q8_row_dot_ks_wave<KS>` — matching `linear_q_dense_kernel<8>` down to the split-K reduction order (`KS = 2` for $`K = 3072`$, `KS = 1` for $`K \in \{2048, 2560\}`$). That is why Split-RaBitQ delivers **0-ULP bit-identity** with the unmodified Q8 head whenever no candidate is wrongly pruned.
 
@@ -191,7 +193,7 @@ flowchart TD
     P2 --> SSeed["stage0_seed_mr_kernel: 64 shards x 2 seeds = 128 candidates/token"]
     SSeed --> SExact["seed_exact_thr_kernel: exact Q8 (KS split-K) -> atomicMax thr_key"]
     SExact --> S0["stage0_prefix_mr_kernel (MR=1/2/4/8): 1-bit v_and_b32 + v_bcnt_u32_b32 + int8 sub_q8"]
-    S0 -->|"P == K skips Stage 1; median 159-926 survivors"| S2["stage2_mag_kernel (Wave32): re-check ub0 vs final thr -> 2-bit mag_bits"]
+    S0 -->|"P == K skips Stage 1; median 159-926 survivors"| S2["stage2_mag_rm_kernel (Wave32): re-check ub0 vs final thr -> 2-bit codes from prefix_mag_rm"]
     S2 -->|"median 2-9 survivors (cap 4096)"| S3["stage3_q8_exact_kernel: exact 0-ULP Q8 (KS parity w/ linear_q8)"]
     S3 --> Gather["rabitq_top20_and_pick_kernel: exact LogitCand / MtpPick + u_miss = nextafter(thr, -inf)"]
     Gather --> Check{"Overflow / NaN / !shortlist_covers(u_miss)?"}
@@ -209,7 +211,7 @@ flowchart TD
 4. **0-ULP Split-K Parity in Stage 3:**
    `q8_row_dot_ks_wave<KS>` mirrors `linear_q_dense_kernel<8>` instruction-for-instruction (16-element `uint4` loads, BF16 `dot2`, wave XOR reduction, ascending split-K sum including `KS = 2` on Mistral 5 $`K = 3072`$). That is why pre-flight selftests recorded **`diff_bits = 0, max_abs = 0.0`** across all three models.
 5. **Fail-Closed Sampling & `LazyCoalesced` Fallback:**
-   Every skipped row strictly satisfied $`\mathrm{ub} < \text{thr}`$, so `u_miss[t] = decode_order_key_hd(thr_key[t] - 1)` (`nextafter(thr, -inf)`) is a tight proved upper bound on every unseen logit. In `serve/sampler.cpp`, `Sampler::shortlist_covers()` verifies `guard > u_out` strictly (supporting `min_p`, `top_k` up to 64, non-encouraging penalties `rep >= 1, pres >= 0, freq >= 0`, and Tekken control-token bans via `may_ban`). Any `NaN`, survivor cap overflow (`surv0 > 262144`, `surv1 > 16384`, `surv2 > 4096`), `u_miss = +inf`, or uncovered sampling row routes cleanly into shared **`LazyCoalesced`** exact Full Q8 fallback (skipping `16–28%` of unreached MTP verify tail rows). Likewise, active `lm_head` LoRA fail-closes Split-RaBitQ, while hidden-layer PEFT LoRA (Draft PRs #96/#97) keeps Split-RaBitQ enabled because it only alters `x`, leaving `w_q8` untouched (note: the initial draft PR #97 still sees `-16..-32%` decode until `fold_shared`/`overlap_shared` and other fast paths are restored).
+   Every skipped row strictly satisfied $`\mathrm{ub} < \text{thr}`$, so `u_miss[t] = decode_order_key_hd(thr_key[t] - 1)` (`nextafter(thr, -inf)`) is a tight proved upper bound on every unseen logit. In `serve/sampler.cpp`, `Sampler::shortlist_covers()` verifies `guard > u_out` strictly (supporting `min_p`, `top_k` up to 64, non-encouraging penalties `rep >= 1, pres >= 0, freq >= 0`, and Tekken control-token bans via `may_ban`). Any `NaN`, survivor cap overflow (`surv0 > 262144`, `surv1 > 16384`, `surv2 > 65536`), `u_miss = +inf`, or uncovered sampling row routes cleanly into shared **`LazyCoalesced`** exact Full Q8 fallback (skipping `16–28%` of unreached MTP verify tail rows). Likewise, active `lm_head` LoRA fail-closes Split-RaBitQ, while hidden-layer PEFT LoRA (Draft PRs #96/#97) keeps Split-RaBitQ enabled because it only alters `x`, leaving `w_q8` untouched (note: the initial draft PR #97 still sees `-16..-32%` decode until `fold_shared`/`overlap_shared` and other fast paths are restored).
 
 ---
 
