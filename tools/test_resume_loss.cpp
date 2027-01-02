@@ -570,17 +570,51 @@ int main() {
                   "slot 1 must be empty after reset_idle_slot");
     }
 
-    // 12. Session header extraction (priority, case-insensitivity, trimming, >256B, empty, non-zero).
+    // 12. Session header & JSON body extraction (priority, case-insensitivity, trimming, >256B, empty, non-zero).
     {
         httplib::Request req;
         FAF_CHECK(extract_session_key(req) == 0, "empty headers must yield 0");
+        req.headers.emplace("conversation_id", "conv-u");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("conv-u"), "conversation_id mismatch");
+        req.headers.emplace("thread-id", "thr-1");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("thr-1"), "thread-id must beat conversation_id");
+        req.headers.emplace("session_id", "sess-u");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("sess-u"), "session_id must beat thread-id");
         req.headers.emplace("session-id", "  abc  ");
         const uint64_t k_s = extract_session_key(req);
         FAF_CHECK(k_s != 0 && k_s == hash_session_id("abc"), "Session-Id trim/hash mismatch");
+        req.headers.emplace("x-task-id", "task-1");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("task-1"), "X-Task-Id must beat Session-Id");
+        req.headers.emplace("x-conversation-id", "xconv-1");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("xconv-1"), "X-Conversation-Id must beat X-Task-Id");
+        req.headers.emplace("helicone-session-id", "heli-1");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("heli-1"), "Helicone-Session-Id must beat X-Conversation-Id");
+        req.headers.emplace("x-litellm-session-id", "lite-1");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("lite-1"), "X-Litellm-Session-Id must beat Helicone");
         req.headers.emplace("x-ons-session-id", "ons-1");
-        FAF_CHECK(extract_session_key(req) == hash_session_id("ons-1"), "X-Ons-Session-Id must beat Session-Id");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("ons-1"), "X-Ons-Session-Id must beat X-Litellm-Session-Id");
+        req.headers.emplace("x-session-affinity", "aff-1");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("aff-1"), "X-Session-Affinity must beat X-Ons-Session-Id");
+        req.headers.emplace("x-opencode-session", "ses_oc1");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("ses_oc1"), "X-Opencode-Session must beat X-Session-Affinity");
+        req.headers.emplace("x-claude-code-session-id", "cc-1");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("cc-1"), "X-Claude-Code-Session-Id must beat X-Opencode-Session");
         req.headers.emplace("X-SESSION-ID", "primary-1");
-        FAF_CHECK(extract_session_key(req) == hash_session_id("primary-1"), "X-Session-Id must beat X-Ons-Session-Id");
+        FAF_CHECK(extract_session_key(req) == hash_session_id("primary-1"), "X-Session-Id must beat X-Claude-Code-Session-Id");
+
+        // JSON body fallbacks when no header matches:
+        httplib::Request empty_req;
+        const json::Value b_meta = json::Value::parse(R"({"metadata":{"session_id":"m-1"}})");
+        FAF_CHECK(extract_session_key(empty_req, &b_meta) == hash_session_id("m-1"), "metadata.session_id mismatch");
+        const json::Value b_lite = json::Value::parse(R"({"litellm_session_id":"l-1","metadata":{"session_id":"m-1"}})");
+        FAF_CHECK(extract_session_key(empty_req, &b_lite) == hash_session_id("l-1"), "litellm_session_id must beat metadata");
+        const json::Value b_sid = json::Value::parse(R"({"session_id":"s-1","litellm_session_id":"l-1"})");
+        FAF_CHECK(extract_session_key(empty_req, &b_sid) == hash_session_id("s-1"), "session_id must beat litellm_session_id");
+        const json::Value b_pck = json::Value::parse(R"({"prompt_cache_key":"pck-1","session_id":"s-1"})");
+        FAF_CHECK(extract_session_key(empty_req, &b_pck) == hash_session_id("pck-1"), "prompt_cache_key must beat session_id");
+        // Header always wins over JSON body:
+        FAF_CHECK(extract_session_key(req, &b_pck) == hash_session_id("primary-1"), "header must beat body prompt_cache_key");
+
         FAF_CHECK(hash_session_id("") == 0 && hash_session_id("   ") == 0, "blank must yield 0");
         FAF_CHECK(hash_session_id(std::string(257, 'x')) == 0, ">256B must yield 0");
         FAF_CHECK(hash_session_id(std::string(256, 'x')) != 0, "256B must be accepted");

@@ -206,7 +206,9 @@ eff_idle = idle - bonus_scale * (45 * log2(max(N, 4096) / 4096) + 60 * log2(1 + 
 Idle-slot selection follows the strict priority order `cont → sess → soft → empty → lru` (logged on `start` as `why=<...>`):
 
 1. **`cont`:** Exact or saved-`RealignPatch` prefix continuation (`c == n && n < key.size()`, `c >= turn_pos`, or `c >= user_pos`). Ties prefer matching `session_key`. Saved byte-exact `RealignPatch` diffs survive across turns so re-tokenized assistant replies never bounce a conversation onto a neighbor slot.
-2. **`sess`:** Optional session affinity header (`X-Session-Id` → `X-Ons-Session-Id` → `Session-Id`, case-insensitive, trimmed, `<= 256` bytes). Hashed with 64-bit FNV-1a (`0` mapped to `1`); raw header values are **never** stored or logged (only `sid=<8hex>` on `start`). Ignored for multi-choice requests (`n > 1`) and never causes parallel requests sharing a header to block on a busy slot.
+2. **`sess`:** Optional session affinity (case-insensitive, trimmed, `<= 256` bytes), hashed with 64-bit FNV-1a (`0` mapped to `1`). Raw values are **never** stored or logged (only `sid=<8hex>` on `start`). Ignored for multi-choice requests (`n > 1`) and never causes parallel requests sharing a key to block on a busy slot. Checked in priority order:
+   - **HTTP headers:** `X-Session-Id` → `X-Claude-Code-Session-Id` → `X-Opencode-Session` → `X-Session-Affinity` → `X-Ons-Session-Id` → `X-Litellm-Session-Id` → `Helicone-Session-Id` → `X-Conversation-Id` → `X-Task-Id` → `Session-Id` → `Session_Id` → `Thread-Id` → `Conversation_Id`.
+   - **JSON body fallbacks** (when no header matches): `prompt_cache_key` → `session_id` → `litellm_session_id` → `metadata.session_id`.
 3. **`soft`:** When no header is provided, matches an idle slot with `>= 16,384` tokens only when `c > system_pos + 1,024` and `c > n / 2`, so a new conversation sharing only `system + tools` never steals a live slot.
 4. **`empty` / `lru`:** Unused slot, then size+frequency-aware LRU above.
 
