@@ -220,7 +220,8 @@ ServerConfig::MemoryBreakdown build_memory_breakdown(
                    starts_with(name, "PLE conv state") || starts_with(name, "snapshot PLE conv state") ||
                    starts_with(name, "spare PLE conv state") || starts_with(name, "PLE history") ||
                    starts_with(name, "slot block table") || name == "m5_block_table" ||
-                   starts_with(name, "kv copy")) {
+                   starts_with(name, "kv copy") || name == "bf" ||
+                   starts_with(name, "new K | V rows (bf")) {
             mb.kv_bytes += bytes;
         } else if (starts_with(name, "rabitq.") || starts_with(name, "rabitq_") ||
                    starts_with(name, "lm_head.draft_") || name == "draft" || starts_with(name, "draft2s") ||
@@ -1550,8 +1551,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
 
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));
     const bool kv_q8 = (kv_format == KvFormat::Q8);
+    const bool kv_bf16z = (kv_format == KvFormat::Bf16z);
     const kernels::AttnPrecision attn_prec = kernels::AttnPrecision::Exact;
-    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8);
+    Mistral5Backend backend(model, slot_capacity, chunk, use_mtp, total_slots, total_capacity, kv_q8, kv_bf16z);
     backend.set_precision(attn_prec);
     backend.set_draft_vocab_filter(filter_spec.canonical);
     backend.set_ablit(ablit_spec);
@@ -1561,7 +1563,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
          cfg.uncensor_model_id.c_str(), uncensor_spec_path.c_str(),
          (long long)ablit_spec.hidden, ablit_spec.attn_w.size());
     slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s, %s pool tokens, max %s/slot, %lld slots)",
-         kv_q8 ? "q8" : "bf16",
+         kv_q8 ? "q8" : (kv_bf16z ? "bf16z" : "bf16"),
          fmt_n(total_capacity > 0 ? total_capacity : slot_capacity * total_slots).c_str(),
          fmt_n(slot_capacity).c_str(), (long long)total_slots);
 
@@ -1780,7 +1782,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         if (server_ptr) server_ptr->stop();
     };
     const uint64_t m5_slot_bytes = backend.state_bytes_at(slot_capacity);
-    const std::string m5_kv_name = kv_q8 ? "q8" : "bf16";
+    const std::string m5_kv_name = kv_q8 ? "q8" : (kv_bf16z ? "bf16z" : "bf16");
     const uint64_t m5_ram_margin = cache_opts.ram_margin;
     cfg.memory_breakdown = [&model, m5_ram_margin, m5_slot_bytes, total_slots, slot_capacity, total_capacity,
                             m5_kv_name, mem_spares_off, mem_ram_tier_off]() {

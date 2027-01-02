@@ -592,6 +592,7 @@ public:
     // delta needs the base imported just before (pos() == from, no forward or restore since): import_state(base,
     // .., from), then import_state(delta, .., n, from). from = 0 is the whole state.
     size_t state_bytes(int64_t n, int64_t from = 0) const;
+    size_t state_bytes_for_seq(int seq, const Qwen4MoeSnapshot &s, int64_t from = 0) const;
     void export_state(const Qwen4MoeSnapshot &s, uint8_t *out, size_t bytes, int64_t from = 0);
     void import_state(const uint8_t *in, size_t bytes, int64_t n, int64_t from = 0);
     // The per-slot forms (feat/multi-sequence): the state of slot seq (its KV, tails, GDN, PLE, MTP); the calls above
@@ -633,6 +634,17 @@ public:
     // Whether a T-token forward whose queries each read keys_per_query of the `rows` 8-bit rows stages them.
     static bool kv8_stage_pays(int64_t T, int64_t keys_per_query, int64_t rows) {
         return T >= kKv8StageMinTokens && (double)T * (double)keys_per_query * kKv8UnpackNs >= (double)rows * kKv8StageNs;
+    }
+    // bf16z staging cap (128 MiB at W=512): matches 2tok_g8/4tok_g12 threshold (T >= 32) for 0-ULP parity with bf16
+    // for rows <= 16384 (and when cost pays up to kBf16zStageMaxRows), avoiding O(N^2/chunk) expand on long ctx.
+    static constexpr int64_t kBf16zStageMaxRows = 65536;
+    static constexpr int64_t kBf16zStageMinTokens = 32;
+    static constexpr int64_t kBf16zStageAlwaysRows = 16384;
+    static constexpr double kBf16zUnpackNs = 20.0, kBf16zStageNs = 80.0;
+    static bool bf16z_stage_pays(int64_t T, int64_t keys_per_query, int64_t rows) {
+        return T >= kBf16zStageMinTokens &&
+               (rows <= kBf16zStageAlwaysRows ||
+                (double)T * (double)keys_per_query * kBf16zUnpackNs >= (double)rows * kBf16zStageNs);
     }
     std::vector<float> forward(const std::vector<int32_t> &ids, int64_t n_logits, const Qwen4MoeProbe &probe = nullptr);
     // The image forward (the vision build's forward extension): runs the tower over the image and
@@ -893,6 +905,8 @@ private:
     // unless the session has the 8-bit cache, WMMA prefill and BF16 activations, and forwards of kKv8StageMinTokens
     // or more.
     DeviceBuffer<uint8_t> kv8_stage_;
+    DeviceBuffer<uint8_t> bf16z_stage_;
+    int64_t bf16z_cap_ = 0;
     DeviceBuffer<uint32_t> kv8_err_;
     // Workspaces [max_tokens, ...], activation dtype unless noted.
     DeviceBuffer<int32_t> ids_, route_ids_;

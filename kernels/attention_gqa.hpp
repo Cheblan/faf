@@ -19,6 +19,7 @@
 //
 // KV cache: [capacity, Hk, D] per layer for K and V, activation dtype.
 
+#include "kernels/bf16z.hpp"
 #include "kernels/kv8.hpp"   // Kv8View
 #include "kernels/types.hpp"
 #include "kernels/rope.hpp"  // MropePos (interleaved mRoPE triples)
@@ -102,6 +103,8 @@ void attention(const void *q, const void *gate, const void *k_cache, const void 
 // Likewise for the three below.
 void attention(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s, float scale, void *out,
                float *workspace, size_t workspace_bytes, Act act, hipStream_t stream);
+void attention(const void *q, const void *gate, const Bf16zView &kv, const AttentionShape &s, float scale, void *out,
+               float *workspace, size_t workspace_bytes, Act act, hipStream_t stream);
 
 // QSA sparse attention (full attention with the QSA indexer): as attention(), but query t
 // attends only to the tokens of its selected blocks - sel [T, sel_ld] int32 block indices, nsel [T] their counts
@@ -115,6 +118,9 @@ void attention_gathered(const void *q, const void *gate, const void *k_cache, co
                         void *out, float *workspace, size_t workspace_bytes, uint32_t *err, Act act,
                         hipStream_t stream, const int32_t *block_table = nullptr, int64_t page_stride = 0);
 void attention_gathered(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
+                        const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
+                        float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream);
+void attention_gathered(const void *q, const void *gate, const Bf16zView &kv, const AttentionShape &s,
                         const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                         float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream);
 // Batched non-WMMA Kv8 attention (dense or gathered) across up to kMaxAttnBatch BF16 runs sharing store/cap/W/page_stride.
@@ -154,6 +160,9 @@ void attention_wmma(const void *q, const void *gate, const void *k_cache, const 
 void attention_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s, float scale,
                     void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
                     AttnPrecision precision = AttnPrecision::Exact);
+void attention_wmma(const void *q, const void *gate, const Bf16zView &kv, const AttentionShape &s, float scale,
+                    void *out, float *workspace, size_t workspace_bytes, Act act, hipStream_t stream,
+                    AttnPrecision precision = AttnPrecision::Exact);
 size_t attention_gathered_wmma_workspace_bytes(const AttentionShape &s, int64_t sel_ld);
 void attention_gathered_wmma(const void *q, const void *gate, const void *k_cache, const void *v_cache,
                              int64_t capacity, const AttentionShape &s, const int32_t *sel, const int32_t *nsel,
@@ -162,6 +171,10 @@ void attention_gathered_wmma(const void *q, const void *gate, const void *k_cach
                              AttnPrecision precision = AttnPrecision::Exact, const int32_t *block_table = nullptr,
                              int64_t page_stride = 0, int64_t out_t_pad = 0);
 void attention_gathered_wmma(const void *q, const void *gate, const Kv8View &kv, const AttentionShape &s,
+                             const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
+                             float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
+                             AttnPrecision precision = AttnPrecision::Exact, int64_t out_t_pad = 0);
+void attention_gathered_wmma(const void *q, const void *gate, const Bf16zView &kv, const AttentionShape &s,
                              const int32_t *sel, const int32_t *nsel, int64_t sel_ld, float scale, void *out,
                              float *workspace, size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream,
                              AttnPrecision precision = AttnPrecision::Exact, int64_t out_t_pad = 0);
@@ -180,5 +193,11 @@ void attention_bf16_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, con
                                int64_t page_stride, int64_t Hq, int64_t Hk, int64_t D, int64_t q_ts, int64_t q_hs,
                                int64_t sel_ld, float scale, float *workspace, size_t workspace_bytes, uint32_t *err,
                                Act act, hipStream_t stream);
+
+// Same as attention_bf16_wmma_batch, reading 12.19-bpw paged bf16z pages directly inline (ZERO expand, 0-ULP vs bf16).
+void attention_bf16z_wmma_batch(const AttentionKv8BatchRun *runs, int n_runs, const void *k_base, const void *v_base,
+                                int64_t page_stride, const Bf16zOverflow &ovf, int64_t Hq, int64_t Hk, int64_t D,
+                                int64_t q_ts, int64_t q_hs, int64_t sel_ld, float scale, float *workspace,
+                                size_t workspace_bytes, uint32_t *err, Act act, hipStream_t stream);
 
 }  // namespace faf::kernels

@@ -377,17 +377,29 @@ func kv8Bytes(cap, w int64) uint64 {
 	return uint64(cap*w)*2 + uint64((cap/32)*w)*4 + uint64(cap*(w/32))*4
 }
 
+func bf16zPlaneBytes(w int64) uint64 {
+	return 16 + uint64(KVPageSize*w) + uint64(KVPageSize*w/2) + uint64(KVPageSize)*8 + 256*4
+}
+
 func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 	sp, ok := ArchSpecs[arch]
 	if !ok {
 		return 0
 	}
-	q8 := strings.EqualFold(strings.TrimSpace(kvPrec), "q8")
+	kvMode := strings.ToLower(strings.TrimSpace(kvPrec))
+	q8 := kvMode == "q8"
+	bf16z := kvMode == "bf16z"
 	const e uint64 = 2
 	var cur uint64
 	if q8 {
 		sz := kv8Bytes(KVPageSize, sp.W)
 		for i := 0; i < sp.NAttn; i++ {
+			cur = align256(cur) + sz
+		}
+	} else if bf16z {
+		sz := bf16zPlaneBytes(sp.W)
+		for i := 0; i < sp.NAttn; i++ {
+			cur = align256(cur) + sz
 			cur = align256(cur) + sz
 		}
 	} else {
@@ -402,12 +414,32 @@ func KVPageBytes(arch, kvPrec string, useMtp bool) uint64 {
 		cur = align256(cur) + bkSz
 	}
 	if useMtp {
+		// mtp_bf16z defaults to false across all models pending multi-domain MTP K/V histogram sweep + auto-grace.
 		mtpKvSz := uint64(KVPageSize*sp.W) * e
 		cur = align256(cur) + mtpKvSz
 		cur = align256(cur) + mtpKvSz
 		cur = align256(cur) + bkSz
 	}
 	return align256(cur)
+}
+
+func bf16zExtraBytes(arch string, pages uint64, useMtp bool) uint64 {
+	sp, ok := ArchSpecs[arch]
+	if !ok || pages == 0 {
+		return 0
+	}
+	planes := uint64(sp.NAttn * 2)
+	maxSlots := (pages*planes + 63) / 64
+	if maxSlots < 16 {
+		maxSlots = 16
+	}
+	rawSlab := maxSlots * uint64(KVPageSize*sp.W) * 2
+	stageRows := uint64(65536)
+	if arch == "mistral5" {
+		stageRows = 262144
+	}
+	stageBuf := 2 * stageRows * uint64(sp.W) * 2
+	return rawSlab + stageBuf
 }
 
 func EstimateKVBytes(arch, kvPrec string, poolTokens, slots int64, useMtp bool) uint64 {
@@ -419,7 +451,11 @@ func EstimateKVBytes(arch, kvPrec string, poolTokens, slots int64, useMtp bool) 
 	if slots < 1 {
 		slots = 1
 	}
-	return pages*KVPageBytes(arch, kvPrec, useMtp) + uint64(slots)*sp.FixedPerSlot
+	var extra uint64
+	if strings.EqualFold(kvPrec, "bf16z") {
+		extra = bf16zExtraBytes(arch, pages, useMtp)
+	}
+	return pages*KVPageBytes(arch, kvPrec, useMtp) + extra + uint64(slots)*sp.FixedPerSlot
 }
 
 func ScaleKVBytes(base uint64, arch, prevKv, nextKv string, prevPool, nextPool int64, prevMtp, nextMtp bool) uint64 {
@@ -432,11 +468,17 @@ func ScaleKVBytes(base uint64, arch, prevKv, nextKv string, prevPool, nextPool i
 	if pPrev > 0 && pNext > 0 && pPrev != pNext {
 		est *= float64(pNext) / float64(pPrev)
 	} else if prevKv != "" && nextKv != "" && !strings.EqualFold(prevKv, nextKv) {
-		if strings.EqualFold(prevKv, "bf16") && strings.EqualFold(nextKv, "q8") {
-			est *= 0.62
-		} else if strings.EqualFold(prevKv, "q8") && strings.EqualFold(nextKv, "bf16") {
-			est /= 0.62
+		ratio := func(k string) float64 {
+			switch strings.ToLower(k) {
+			case "q8":
+				return 0.62
+			case "bf16z":
+				return 0.78
+			default:
+				return 1.0
+			}
 		}
+		est *= ratio(nextKv) / ratio(prevKv)
 	}
 	if prevPool > 0 && nextPool > 0 && prevPool != nextPool {
 		est *= float64(nextPool) / float64(prevPool)

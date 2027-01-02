@@ -39,6 +39,27 @@ void kv_ensure_rows(KvPagePool &pool, SeqState &sq, int64_t end, hipStream_t str
     sq.ensured_rows = std::max(sq.ensured_rows, end);
 }
 
+// Ensures every page covering [start, end) is allocated AND private (refcount == 1) before in-place overwrite.
+template <typename SeqState>
+void kv_ensure_rows_for_write(KvPagePool &pool, SeqState &sq, int64_t start, int64_t end, hipStream_t stream,
+                              const char *who) {
+    if (end <= 0) return;
+    if (!pool.ensure_pages(sq.block_table, end)) {
+        throw KvPoolExhaustedError(std::string(who) + ": KV page pool exhausted (needs pages for " +
+                                   std::to_string(end) + " tokens, free " + std::to_string(pool.free_pages()) +
+                                   " / " + std::to_string(pool.total_pages()) + ")");
+    }
+    const size_t first_pg = start > 0 ? static_cast<size_t>(start >> kKvPageShift) : 0u;
+    const size_t last_pg = static_cast<size_t>((end - 1) >> kKvPageShift);
+    for (size_t pg = first_pg; pg <= last_pg && pg < sq.block_table.size(); ++pg) {
+        bool replaced = false;
+        if (!pool.ensure_private_page(sq.block_table, pg, stream, &replaced))
+            throw KvPoolExhaustedError(std::string(who) + ": KV page pool exhausted on CoW page");
+        if (replaced) sq.synced_pages = std::min(sq.synced_pages, pg);
+    }
+    sq.ensured_rows = std::max(sq.ensured_rows, end);
+}
+
 inline int64_t kv_probe_shared_prefix(const KvPagePool &pool, const GdnBranchCache &cache,
                                       const std::vector<int32_t> &tokens, int64_t max_tokens) {
     const int64_t lim = std::min<int64_t>((int64_t)tokens.size(), max_tokens);
@@ -98,6 +119,7 @@ template <typename SeqState>
 void kv_truncate_rows(KvPagePool &pool, SeqState &sq, int64_t keep) {
     pool.truncate_pages(sq.block_table, keep);
     sq.synced_pages = std::min(sq.synced_pages, sq.block_table.size());
+    sq.ensured_rows = std::min<int64_t>(sq.ensured_rows, static_cast<int64_t>(sq.block_table.size()) * kKvPageSize);
 }
 
 }  // namespace faf::runtime

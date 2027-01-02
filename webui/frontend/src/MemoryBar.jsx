@@ -77,15 +77,27 @@ function kv8Bytes(cap, W) {
   return cap * W * 2 + (cap / 32) * W * 4 + cap * (W / 32) * 4;
 }
 
+function bf16zPlaneBytes(W) {
+  return 16 + KV_PAGE_SIZE * W + (KV_PAGE_SIZE * W) / 2 + KV_PAGE_SIZE * 8 + 256 * 4;
+}
+
 function kvPageBytes(arch, kvPrec, useMtp = true) {
   const sp = ARCH_SPECS[arch];
   if (!sp) return 0;
-  const q8 = String(kvPrec || '').toLowerCase() === 'q8';
+  const kvMode = String(kvPrec || '').toLowerCase();
+  const q8 = kvMode === 'q8';
+  const bf16z = kvMode === 'bf16z';
   const e = 2; // BF16
   let cur = 0;
   if (q8) {
     const sz = kv8Bytes(KV_PAGE_SIZE, sp.W);
     for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + sz;
+  } else if (bf16z) {
+    const sz = bf16zPlaneBytes(sp.W);
+    for (let i = 0; i < sp.nAttn; i++) {
+      cur = align256(cur) + sz;
+      cur = align256(cur) + sz;
+    }
   } else {
     const sz = KV_PAGE_SIZE * sp.W * e;
     for (let i = 0; i < sp.nAttn; i++) {
@@ -96,6 +108,7 @@ function kvPageBytes(arch, kvPrec, useMtp = true) {
   const bkSz = sp.qsaKeysPerPage * sp.qsaD * e;
   for (let i = 0; i < sp.nAttn; i++) cur = align256(cur) + bkSz;
   if (useMtp) {
+    // mtp_bf16z defaults to false across all models pending multi-domain MTP K/V histogram sweep + auto-grace.
     const mtpKvSz = KV_PAGE_SIZE * sp.W * e;
     cur = align256(cur) + mtpKvSz;
     cur = align256(cur) + mtpKvSz;
@@ -104,12 +117,24 @@ function kvPageBytes(arch, kvPrec, useMtp = true) {
   return align256(cur);
 }
 
+function bf16zExtraBytes(arch, pages, useMtp = true) {
+  const sp = ARCH_SPECS[arch];
+  if (!sp || pages <= 0) return 0;
+  const planes = sp.nAttn * 2;
+  const maxSlots = Math.max(16, Math.ceil((pages * planes) / 64));
+  const rawSlab = maxSlots * KV_PAGE_SIZE * sp.W * 2;
+  const stageRows = arch === 'mistral5' ? 262144 : 65536;
+  const stageBuf = 2 * stageRows * sp.W * 2;
+  return rawSlab + stageBuf;
+}
+
 function estimateKvBytes(arch, kvPrec, poolTokens, slots, useMtp = true) {
   const sp = ARCH_SPECS[arch];
   if (!sp || poolTokens <= 0) return 0;
   const pages = Math.ceil(poolTokens / KV_PAGE_SIZE);
   const slotCount = Math.max(1, Number(slots) || 1);
-  return pages * kvPageBytes(arch, kvPrec, useMtp) + slotCount * sp.fixedPerSlot;
+  const extra = String(kvPrec || '').toLowerCase() === 'bf16z' ? bf16zExtraBytes(arch, pages, useMtp) : 0;
+  return pages * kvPageBytes(arch, kvPrec, useMtp) + extra + slotCount * sp.fixedPerSlot;
 }
 
 function scaleKvBytes(baseKv, arch, prevKvPrec, nextKvPrec, prevPool, nextPool, prevMtp = true, nextMtp = true) {
@@ -120,8 +145,8 @@ function scaleKvBytes(baseKv, arch, prevKvPrec, nextKvPrec, prevPool, nextPool, 
   if (pPrev > 0 && pNext > 0 && pPrev !== pNext) {
     est *= pNext / pPrev;
   } else if (prevKvPrec && nextKvPrec && prevKvPrec !== nextKvPrec) {
-    if (prevKvPrec === 'bf16' && nextKvPrec === 'q8') est *= 0.62;
-    else if (prevKvPrec === 'q8' && nextKvPrec === 'bf16') est /= 0.62;
+    const ratio = (k) => (k === 'q8' ? 0.62 : k === 'bf16z' ? 0.78 : 1.0);
+    est *= ratio(String(nextKvPrec).toLowerCase()) / ratio(String(prevKvPrec).toLowerCase());
   }
   if (prevPool > 0 && nextPool > 0 && prevPool !== nextPool) {
     est *= nextPool / prevPool;
@@ -184,7 +209,7 @@ function buildModel(memory, preview, idleSysBytes = 0) {
       if (Number.isFinite(m) && m >= 0) margin = m * GIB;
     }
 
-    const nextKvPrec = String(pEff['kv-cache'] ?? '').toLowerCase() || (isSameRunning ? liveEng.kv_cache : snap?.kv_cache) || 'bf16';
+    const nextKvPrec = String(pEff['kv-cache'] ?? '').toLowerCase() || (isSameRunning ? liveEng.kv_cache : snap?.kv_cache) || 'bf16z';
     const nextSlots = pEff['total-slots'] ?? (isSameRunning ? liveEng.slots : snap?.slots ?? profile?.slots) ?? 4;
     const nextCap = pEff['slot-capacity'] ?? (isSameRunning ? liveEng.capacity : snap?.capacity ?? profile?.capacity) ?? 262144;
     const nextTotalCap = pEff['total-capacity'] ?? (isSameRunning ? liveEng.total_capacity : snap?.total_capacity ?? profile?.total_capacity) ?? 0;

@@ -435,8 +435,8 @@ void test_removed_options_warn_and_ignore() {
     f.load({"--config", conf});
     FAF_CHECK(f.text("model-id") == "test-model",
               "removed chat-template / gdp-precision / gdn-precision / attention-precision / uncensor / uncensor-model-id in config must warn and be skipped, not fail");
-    FAF_CHECK(f.text("kv-cache") == "bf16",
-              "kv-cache default must be bf16, got '", f.text("kv-cache"), "'");
+    FAF_CHECK(f.text("kv-cache") == "bf16z",
+              "kv-cache default must be bf16z, got '", f.text("kv-cache"), "'");
 
     ServerSettings cli(faf_server_options("/tmp/models"));
     cli.load({"--chat-template", "qwen4", "--gdp-precision", "half-u", "--gdn-precision", "half-u",
